@@ -25,6 +25,8 @@ const USAGE: &str = "shifu — 多 agent 终端工作台
   shifu resume <对话名>         恢复进程已退出的桌面会话
   shifu workspace help         Git 工作区、并行撞车提示、合并环节与只读回收计划
   shifu help                   显示这段
+  shifu sign [--task 任务] [--commit 提交] [--changes] 检查了什么…
+                               记一次签字（在对话里签的是这个对话，对话外签的是你）；shifu signs [任务] 列出
   shifu added [--context]      Shifu 加给你的 Agent 的所有东西（hook 文件、改过的配置、启动参数、加进对话的文字）和怎么去掉
   shifu version                这份命令行的源码指纹，桌面应用用它核对两者是否配套
   shifu computer help          看窗口、点击、输入（macOS，不依赖 Orca）
@@ -71,6 +73,7 @@ fn subcommand_usage(cmd: &str) -> Option<&'static str> {
         "read" => "用法: shifu read <对话> [行数]",
         "agents" => shifu::clis::AGENTS_USAGE,
         "added" => shifu::added::USAGE,
+        "sign" | "signs" => shifu::sign::USAGE,
         _ => return None,
     })
 }
@@ -132,6 +135,14 @@ fn dispatch(args: &[String]) -> Result<(), String> {
             bridge::cmd_read(&args[1..])
         }
         Some("sidebar") => sidebar::run(),
+        Some("sign") => {
+            bridge::default_to_app();
+            shifu::sign::cmd_sign(&args[1..])
+        }
+        Some("signs") => {
+            bridge::default_to_app();
+            shifu::sign::cmd_signs(&args[1..])
+        }
         Some("added") => {
             bridge::default_to_app();
             shifu::added::cmd_added(&args[1..])

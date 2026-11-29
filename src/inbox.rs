@@ -362,6 +362,30 @@ fn styled(line: &str) -> Vec<(char, bool)> {
     out
 }
 
+/// Why a queued message has not gone in yet, kept on it as `reason` while it waits (see `waiting`). Without
+/// it a message could sit for a quarter of an hour with nothing anywhere saying so (2026-11-29).
+pub const WAIT_COMPOSER: &str = "input box has text in it, or Shifu does not recognize this input box";
+pub const WAIT_PANE: &str = "its pane now shows something else";
+pub const WAIT_STATE: &str = "conversation is";
+
+/// Records why `input` is still queued; written only when the reason changes, so a waiting message costs no
+/// write per tick.
+fn note_wait(dest: &Path, input: &mut Input, why: &str) -> Res<()> {
+    if input.reason.as_deref() != Some(why) {
+        input.reason = Some(why.to_string());
+        save(dest, input)?;
+    }
+    Ok(())
+}
+
+/// Messages to `name` still queued: how many, when the oldest was queued, and why it waits (the last reason the
+/// delivery loop recorded; `None` until it has looked).
+pub fn waiting(home: &Path, name: &str) -> Res<Option<(usize, u64, Option<String>)>> {
+    let mut queued: Vec<Input> = inputs(home, name)?.into_iter().map(|(_, input)| input).filter(|i| i.phase == Phase::Queued).collect();
+    queued.sort_by_key(|i| i.created_at);
+    Ok(queued.first().map(|oldest| (queued.len(), oldest.created_at, oldest.reason.clone())))
+}
+
 pub fn composer_empty(kind: Kind, screen: &str) -> bool {
     composer_empty_at(kind, screen, None)
 }
@@ -619,16 +643,17 @@ impl InboxPump {
                 agent.status,
                 Status::Running | Status::Idle | Status::NeedsReply
             ) {
+                note_wait(&dest, &mut input, &format!("{} {}", WAIT_STATE, agent.status.name()))?;
                 break;
             }
             let pane = input.pane.clone();
             serialize(&pane, &mut || {
                 let screen = tmux.run(["capture-pane", "-e", "-p", "-t", &input.pane])?;
                 if !composer_empty_at(agent.kind, &screen, cursor(tmux, &input.pane)) {
-                    return Ok(());
+                    return note_wait(&dest, &mut input, WAIT_COMPOSER);
                 }
                 if !current_target(&input, tmux)? {
-                    return Ok(());
+                    return note_wait(&dest, &mut input, WAIT_PANE);
                 }
                 // Persist before any bytes: a crash/ambiguous send can never cause an automatic retry.
                 if input.expires_at.is_some_and(|end| now_secs() >= end)

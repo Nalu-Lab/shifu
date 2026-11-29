@@ -24,6 +24,7 @@ pub mod launch_failure;
 pub mod menu;
 pub mod remote;
 pub mod sidebar;
+pub mod sign;
 pub mod status;
 pub mod supervision;
 pub mod stepfun;

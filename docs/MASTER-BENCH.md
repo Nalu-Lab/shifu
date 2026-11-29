@@ -26,8 +26,8 @@ Shifu is the master's bench for coding agents. The agents are the apprentices, e
 
 - [x] `shifu added`: own hook files, the person's config files Shifu changed, exact launch commands, and the text put into new conversations, each with how to remove it (round 1)
 - [ ] The same list in the app (one page under Settings)
-- [ ] A stuck message becomes a visible warning within a minute, with the reason (the queue to Codex sat for 15 minutes unnoticed on 2026-11-29)
-- [ ] `shifu sign`: record a sign-off on a piece of work (who, what was checked, at which commit); the master's sign-off is last
+- [x] A stuck message becomes a visible warning within a minute, with the reason (the queue to Codex sat for 15 minutes unnoticed on 2026-11-29): `shifu status` shows it, `--json` carries `queued` (round 2; the app's sidebar still to come)
+- [x] `shifu sign`: record a sign-off on a piece of work (who, what was checked, at which commit); the master's sign-off is last; `shifu signs` lists them, `shifu status` shows each task's latest; new conversations are told about it (round 2)
 - [ ] Sidebar shows work as assigned / done / in review / signed
 - [ ] Handoffs (`tell` / `ask` between agents) shown as one line each under their task
 - [ ] Move add-ons out of the main README story; rewrite the opening around the master and apprentices
@@ -35,4 +35,5 @@ Shifu is the master's bench for coding agents. The agents are the apprentices, e
 
 ## Rounds
 
-- **Round 1 (2026-11-29):** `shifu added`, and this file.
+- **Round 1 (2026-11-29):** `shifu added`, and this file. Eddie: too small to judge ("just 4 min round").
+- **Round 2 (2026-11-29):** stuck-message warnings, `shifu sign` / `shifu signs`, the sign-off line in `shifu status`, and one sentence about signing in the context new conversations get (kept under the 500-character budget).

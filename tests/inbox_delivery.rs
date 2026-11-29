@@ -103,6 +103,15 @@ elif a[0]=='send-keys':
         inbox::receipt(&home, &agent.name, "z-first").unwrap().phase,
         Phase::Queued
     );
+    // Why it waits is kept on the message, and `shifu status` can report it (see bridge::stuck_line).
+    let held = inbox::receipt(&home, &agent.name, "z-first").unwrap();
+    assert_eq!(held.reason.as_deref(), Some(inbox::WAIT_COMPOSER));
+    let (count, _, reason) = inbox::waiting(&home, &agent.name).unwrap().unwrap();
+    assert_eq!((count, reason.as_deref()), (2, Some(inbox::WAIT_COMPOSER)));
+    let file = home.join("inbox/codex-demo/z-first.json");
+    let before = fs::read(&file).unwrap();
+    inbox::pump_one(&home, &[agent.clone()], &Tmux::from_env()).unwrap();
+    assert_eq!(fs::read(&file).unwrap(), before, "an unchanged reason is not written again");
     fs::write(
         root.join("screen"),
         "Working\n› Ask Codex to do anything\n\nGPT-6\n? for shortcuts",

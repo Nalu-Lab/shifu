@@ -31,9 +31,24 @@ pub struct Row {
     pub cwd: String,
     pub progress: Option<crate::supervision::Progress>,
     pub progress_error: Option<String>,
+    /// Messages sent to it that are still waiting to go in (`inbox::waiting`); none when nothing waits.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub queued: Option<Queued>,
     #[serde(skip)]
     pub pane: Option<String>,
 }
+
+#[derive(Clone, Debug, Serialize)]
+pub struct Queued {
+    pub count: usize,
+    /// When the oldest one was queued (Unix seconds).
+    pub oldest: u64,
+    /// Why the oldest has not gone in, as the delivery loop last saw it.
+    pub reason: Option<String>,
+}
+
+/// A message waiting this long is reported in `shifu status`: delivery normally takes a few seconds.
+pub const STUCK_AFTER: u64 = 60;
 
 /// 没设 SHIFU_HOME 就指向桌面应用。只在单线程的命令行开头调用。
 pub fn default_to_app() {
@@ -102,6 +117,8 @@ pub fn rows() -> Vec<Row> {
                 waiting_for: a.waiting_for.clone().filter(|_| status.is_waiting()),
                 cwd: a.cwd.clone(),
                 pane: a.pane_id.clone(),
+                queued: crate::inbox::waiting(&shifu_home(), &a.name).ok().flatten()
+                    .map(|(count, oldest, reason)| Queued { count, oldest, reason }),
                 name: a.name,
             }
         })
@@ -137,6 +154,23 @@ const GROUPS: [(Status, &str); 6] = [
     (Status::Exited, "已结束"),
 ];
 
+/// "N 条消息排队 X 没送进去：why", once the oldest has waited `STUCK_AFTER`.
+fn stuck_line(row: &Row, now: u64) -> Option<String> {
+    let q = row.queued.as_ref()?;
+    let waited = now.saturating_sub(q.oldest);
+    if waited < STUCK_AFTER {
+        return None;
+    }
+    let why = match q.reason.as_deref() {
+        Some(crate::inbox::WAIT_COMPOSER) => "输入框里有字，或 Shifu 认不出它的输入框".to_string(),
+        Some(crate::inbox::WAIT_PANE) => "它的窗格现在显示的是别的东西".to_string(),
+        Some(other) if other.starts_with(crate::inbox::WAIT_STATE) => format!("对话现在是 {}", other.trim_start_matches(crate::inbox::WAIT_STATE).trim()),
+        Some(other) => other.to_string(),
+        None => "还没轮到它（桌面应用开着时会送）".to_string(),
+    };
+    Some(format!("⚠ {} 条消息排队 {} 没送进去：{why}（shifu inbox {} 查看或取消）", q.count, format_age(waited), row.name))
+}
+
 fn one_line(text: &str, max: usize) -> String {
     let flat = text.split_whitespace().collect::<Vec<_>>().join(" ");
     if flat.chars().count() <= max { flat } else { format!("{}…", flat.chars().take(max).collect::<String>()) }
@@ -163,6 +197,9 @@ pub fn status_text(rows: &[Row], now: u64) -> String {
             }
             if let Some(last) = r.last_message.as_deref().filter(|l| !l.trim().is_empty()) {
                 out.push_str(&format!("    最后一句：{}\n", one_line(last, 140)));
+            }
+            if let Some(line) = stuck_line(r, now) {
+                out.push_str(&format!("    {line}\n"));
             }
         }
     }
@@ -222,7 +259,14 @@ pub fn cmd_status(args: &[String]) -> Res<()> {
     let rows = rows();
     let report = match args.first().map(String::as_str) {
         Some("--json") => serde_json::to_string_pretty(&rows).map_err(|e| e.to_string())?,
-        None => status_text(&rows, now_secs()),
+        None => {
+            let now = now_secs();
+            let mut text = status_text(&rows, now);
+            if let Some(signed) = crate::sign::status_section(&shifu_home(), now) {
+                text.push_str(&format!("\n{signed}"));
+            }
+            text
+        }
         Some(other) => return Err(format!("shifu status 不认识 {other:?}；可以加 --json")),
     };
     crate::commands::write_report(|out| writeln!(out, "{report}"))
@@ -478,6 +522,31 @@ pub fn cmd_inbox(args: &[String]) -> Res<()> {
 }
 
 #[cfg(test)]
+mod stuck_tests {
+    use super::*;
+
+    fn with_queue(oldest: u64, reason: Option<&str>) -> Row {
+        Row {
+            name: "codex-review".into(), kind: "codex".into(), title: "codex review".into(), task: None, task_id: None, task_title: None,
+            status: Status::NeedsReply, since: 0, last_message: None, waiting_for: None, cwd: "/w".into(), progress: None, progress_error: None,
+            queued: Some(Queued { count: 2, oldest, reason: reason.map(Into::into) }), pane: None,
+        }
+    }
+
+    #[test]
+    fn a_message_waiting_over_a_minute_is_reported_with_its_reason() {
+        assert_eq!(stuck_line(&with_queue(1000, Some(crate::inbox::WAIT_COMPOSER)), 1030), None, "a few seconds is normal");
+        let line = stuck_line(&with_queue(100, Some(crate::inbox::WAIT_COMPOSER)), 1000).unwrap();
+        assert!(line.contains("2 条消息") && line.contains("认不出它的输入框") && line.contains("shifu inbox codex-review"), "{line}");
+        let busy = stuck_line(&with_queue(100, Some(&format!("{} needs_approval", crate::inbox::WAIT_STATE))), 1000).unwrap();
+        assert!(busy.contains("对话现在是 needs_approval"), "{busy}");
+        assert!(stuck_line(&with_queue(100, None), 1000).unwrap().contains("还没轮到"));
+        let text = status_text(&[with_queue(100, Some(crate::inbox::WAIT_PANE))], 1000);
+        assert!(text.contains("⚠ 2 条消息排队"), "{text}");
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -497,6 +566,7 @@ mod tests {
             waiting_for: None,
             cwd: "/w".into(),
             pane: Some("%1".into()),
+            queued: None,
         }
     }
 
