@@ -1,0 +1,258 @@
+//! Background programs left running by a build signed with another certificate (F28).
+//!
+//! macOS ties folder grants to the code signature. After an update that changes the signing certificate,
+//! programs the previous build started (its terminal server, browser helpers, remote gateway) keep running and
+//! keep asking for folder access on the old build's behalf; each Allow is stored for whichever signature asked,
+//! so old and new take turns asking forever. On launch, when the signature differs from the one recorded last
+//! time (or nothing was recorded and a program predates this install), the helpers are stopped or restarted, and
+//! an old terminal server is reported so the window can offer to restart the chats: they hold running work, so
+//! they are never stopped without the user.
+
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::time::{Duration, SystemTime};
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Proc {
+    pub pid: i32,
+    pub ppid: i32,
+    pub started: SystemTime,
+    pub command: String,
+}
+
+#[derive(Debug, Default, PartialEq)]
+pub struct Plan {
+    /// Browser helpers orphaned under launchd: stopped, they start again on the next `shifu browser` call.
+    pub stop: Vec<i32>,
+    /// The remote gateway's launchd job is restarted when its process predates the change.
+    pub restart_remote: bool,
+    /// The chats' terminal server predates the change.
+    pub old_terminal_server: bool,
+}
+
+/// `[[dd-]hh:]mm:ss` from `ps -o etime=`.
+pub fn parse_etime(s: &str) -> Option<Duration> {
+    let s = s.trim();
+    let (days, rest) = match s.split_once('-') {
+        Some((d, r)) => (d.parse::<u64>().ok()?, r),
+        None => (0, s),
+    };
+    let parts: Vec<u64> = rest.split(':').map(|p| p.parse().ok()).collect::<Option<_>>()?;
+    let secs = match parts.as_slice() {
+        [m, s] => m * 60 + s,
+        [h, m, s] => h * 3600 + m * 60 + s,
+        _ => return None,
+    };
+    Some(Duration::from_secs(days * 86_400 + secs))
+}
+
+/// One line of `ps -axo pid=,ppid=,etime=,command=`.
+pub fn parse_ps_line(line: &str, now: SystemTime) -> Option<Proc> {
+    let mut it = line.split_whitespace();
+    let pid = it.next()?.parse().ok()?;
+    let ppid = it.next()?.parse().ok()?;
+    let started = now.checked_sub(parse_etime(it.next()?)?)?;
+    let command = it.collect::<Vec<_>>().join(" ");
+    Some(Proc { pid, ppid, started, command })
+}
+
+fn is_browser_helper(command: &str) -> bool {
+    command.contains("/.shifu/")
+        && ["playwright", "browser.cjs", "chrome-session"].iter().any(|k| command.contains(k))
+        // Started by Chrome for the extension, not by Shifu.
+        && !command.contains("native-host")
+}
+
+/// What to do, given the processes, whether the signature is known to have changed (`None`: no record yet),
+/// when this build was put in place, and the chats' terminal server pid with its recorded signature state.
+pub fn plan(procs: &[Proc], changed: Option<bool>, installed_at: SystemTime, terminal_server: Option<i32>, terminal_server_old: bool) -> Plan {
+    let mut out = Plan::default();
+    if changed == Some(false) {
+        // Same signature: only a terminal server recorded as started under the old one is still old.
+        out.old_terminal_server = terminal_server_old && terminal_server.is_some();
+        return out;
+    }
+    // A known change makes everything running stale; with no record, only what predates this install.
+    let stale = |p: &Proc| changed == Some(true) || p.started < installed_at;
+    for p in procs.iter().filter(|p| stale(p)) {
+        if p.ppid == 1 && is_browser_helper(&p.command) {
+            out.stop.push(p.pid);
+        } else if p.command.contains("shifu-remote serve") {
+            out.restart_remote = true;
+        } else if Some(p.pid) == terminal_server {
+            out.old_terminal_server = true;
+        }
+    }
+    out
+}
+
+/// The leaf signing authority (`Developer ID Application: …`, `Apple Development: …`) or `adhoc`.
+fn signer(bundle: &Path) -> Option<String> {
+    let out = Command::new("/usr/bin/codesign").arg("-dvv").arg(bundle).output().ok()?;
+    let text = String::from_utf8_lossy(&out.stderr);
+    if let Some(a) = text.lines().find_map(|l| l.strip_prefix("Authority=")) {
+        return Some(a.trim().to_string());
+    }
+    text.contains("Signature=adhoc").then(|| "adhoc".into())
+}
+
+/// When this bundle was put in place: its folder's change time is set by the move or copy into place,
+/// unlike the modification time, which archives and `ditto` keep from the build.
+fn installed_at(bundle: &Path) -> Option<SystemTime> {
+    use std::os::unix::fs::MetadataExt;
+    let m = std::fs::metadata(bundle).ok()?;
+    Some(SystemTime::UNIX_EPOCH + Duration::from_secs(m.ctime().max(0) as u64))
+}
+
+fn bundle_of(exe: &Path) -> Option<PathBuf> {
+    let contents = exe.parent()?.parent()?;
+    (contents.file_name()? == "Contents").then(|| contents.parent().map(Path::to_path_buf)).flatten()
+}
+
+fn processes() -> Vec<Proc> {
+    let Ok(out) = Command::new("/bin/ps").args(["-xo", "pid=,ppid=,etime=,command="]).output() else { return vec![] };
+    let now = SystemTime::now();
+    String::from_utf8_lossy(&out.stdout).lines().filter_map(|l| parse_ps_line(l, now)).collect()
+}
+
+fn terminal_server_pid(socket: &str) -> Option<i32> {
+    let tmux = shifu::tmux::tmux_bin_for(socket);
+    let out = Command::new(tmux).args(["-L", socket, "display-message", "-p", "#{pid}"]).output().ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    String::from_utf8_lossy(&out.stdout).trim().parse().ok()
+}
+
+#[derive(serde::Serialize, serde::Deserialize, Default)]
+struct Record {
+    signer: String,
+    /// The terminal server found running under a previous signature, until it is replaced.
+    #[serde(default)]
+    old_terminal_server: Option<i32>,
+}
+
+fn record_file(home: &Path) -> PathBuf {
+    home.join("signature.json")
+}
+
+/// Runs once at launch. Returns whether the chats' terminal server still runs under the previous signature.
+pub fn sweep(home: &Path, socket: &str) -> bool {
+    let Some(bundle) = std::env::current_exe().ok().and_then(|e| bundle_of(&e)) else { return false };
+    let (Some(now_signer), Some(installed)) = (signer(&bundle), installed_at(&bundle)) else { return false };
+    let previous: Option<Record> = std::fs::read(record_file(home)).ok().and_then(|b| serde_json::from_slice(&b).ok());
+    let changed = previous.as_ref().map(|r| r.signer != now_signer);
+    let server = terminal_server_pid(socket);
+    let recorded_old = previous.as_ref().and_then(|r| r.old_terminal_server);
+    let p = plan(&processes(), changed, installed, server, recorded_old.is_some() && recorded_old == server);
+    for pid in &p.stop {
+        // SAFETY: plain signal to a process of this user, chosen above.
+        unsafe { libc::kill(*pid, libc::SIGTERM) };
+    }
+    if !p.stop.is_empty() {
+        eprintln!("shifu-app: stopped {} browser helper(s) left by a build with another signature", p.stop.len());
+    }
+    if p.restart_remote {
+        let uid = unsafe { libc::getuid() };
+        let target = format!("gui/{uid}/dev.longado.shifu.remote");
+        let _ = Command::new("/bin/launchctl").args(["kickstart", "-k", &target]).output();
+    }
+    let record = Record { signer: now_signer, old_terminal_server: if p.old_terminal_server { server } else { None } };
+    if let Ok(bytes) = serde_json::to_string(&record) {
+        let _ = crate::config::write_atomic(&record_file(home), &bytes);
+    }
+    p.old_terminal_server
+}
+
+/// Stops the chats' terminal server; each chat comes back when it is opened.
+pub fn restart_terminal_server(home: &Path, socket: &str) -> Result<(), String> {
+    let tmux = shifu::tmux::tmux_bin_for(socket);
+    let out = Command::new(tmux).args(["-L", socket, "kill-server"]).output().map_err(|e| e.to_string())?;
+    if !out.status.success() {
+        return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
+    }
+    forget_old_terminal_server(home);
+    Ok(())
+}
+
+/// "Not now": the notice is not shown again for this terminal server.
+pub fn forget_old_terminal_server(home: &Path) {
+    if let Ok(bytes) = std::fs::read(record_file(home)) {
+        if let Ok(mut r) = serde_json::from_slice::<Record>(&bytes) {
+            r.old_terminal_server = None;
+            if let Ok(bytes) = serde_json::to_string(&r) {
+                let _ = crate::config::write_atomic(&record_file(home), &bytes);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn at(secs: u64) -> SystemTime {
+        SystemTime::UNIX_EPOCH + Duration::from_secs(secs)
+    }
+    fn proc(pid: i32, ppid: i32, started: u64, command: &str) -> Proc {
+        Proc { pid, ppid, started: at(started), command: command.into() }
+    }
+
+    #[test]
+    fn elapsed_times_from_ps() {
+        assert_eq!(parse_etime("47:41"), Some(Duration::from_secs(47 * 60 + 41)));
+        assert_eq!(parse_etime("01:02:03"), Some(Duration::from_secs(3723)));
+        assert_eq!(parse_etime("9-00:00:01"), Some(Duration::from_secs(9 * 86_400 + 1)));
+        assert_eq!(parse_etime("x"), None);
+        let p = parse_ps_line("57724     1 01:00 /opt/homebrew/bin/tmux -L shifu-app new-session", at(1000)).unwrap();
+        assert_eq!((p.pid, p.ppid, p.started), (57724, 1, at(940)));
+        assert_eq!(p.command, "/opt/homebrew/bin/tmux -L shifu-app new-session");
+    }
+
+    // The leftovers found on 11-29, in the four batches it took by hand.
+    fn leftovers() -> Vec<Proc> {
+        vec![
+            proc(10, 1, 100, "/opt/homebrew/bin/tmux -L shifu-app new-session -d"),
+            proc(11, 1, 200, "/Users/u/.shifu/remote/bin/shifu-remote serve --port 3842"),
+            proc(12, 1, 300, "node /Users/u/.shifu/browser/runtime/node_modules/playwright/cli.js run-server"),
+            proc(13, 1, 400, "node /Users/u/.shifu/browser/browser.cjs serve"),
+            // Started the same day, before the install: the filter "before today" missed it.
+            proc(14, 1, 900, "node /Users/u/.shifu/browser/runtime/node_modules/playwright/daemon"),
+            // Chrome's extension host, and a chat's own child: never touched.
+            proc(15, 44555, 100, "node /Users/u/.shifu/browser-component/runtime/native-host.mjs chrome-extension://x"),
+            proc(16, 10, 100, "/Users/u/.shifu/remote/bin/shifu-remote mcp"),
+        ]
+    }
+
+    #[test]
+    fn with_no_record_everything_from_before_the_install_is_handled_at_once() {
+        let p = plan(&leftovers(), None, at(1000), Some(10), false);
+        assert_eq!(p, Plan { stop: vec![12, 13, 14], restart_remote: true, old_terminal_server: true });
+    }
+
+    #[test]
+    fn with_no_record_what_started_after_the_install_is_this_build() {
+        let p = plan(&leftovers(), None, at(50), Some(10), false);
+        assert_eq!(p, Plan::default());
+    }
+
+    #[test]
+    fn the_same_signature_touches_nothing() {
+        assert_eq!(plan(&leftovers(), Some(false), at(1000), Some(10), false), Plan::default());
+        // …but a terminal server already reported as old stays reported until it is replaced.
+        assert!(plan(&leftovers(), Some(false), at(1000), Some(10), true).old_terminal_server);
+    }
+
+    #[test]
+    fn a_known_change_makes_running_helpers_stale_even_after_the_install_time() {
+        let p = plan(&leftovers(), Some(true), at(0), Some(10), false);
+        assert_eq!(p.stop, vec![12, 13, 14]);
+        assert!(p.restart_remote && p.old_terminal_server);
+    }
+
+    #[test]
+    fn bundle_from_executable() {
+        assert_eq!(bundle_of(Path::new("/A/Shifu.app/Contents/MacOS/shifu-app")), Some(PathBuf::from("/A/Shifu.app")));
+        assert_eq!(bundle_of(Path::new("/target/debug/shifu-app")), None);
+    }
+}

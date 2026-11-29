@@ -71,6 +71,10 @@ export const botOpen = (id: BotId, kind: string, pick: PickArgs) => starting<Cha
 export const pmDir = () => invoke<string>("pm_dir");
 /** Why the installed `shifu` CLI does not match this app, or null when it does. */
 export const cliMismatch = () => invoke<string | null>("cli_mismatch");
+/** After an update that changed the signing certificate: whether the chats still run under the old build (F28). */
+export const staleTerminalCheck = () => invoke<boolean>("stale_terminal_check");
+export const staleTerminalRestart = () => invoke<void>("stale_terminal_restart");
+export const staleTerminalDismiss = () => invoke<void>("stale_terminal_dismiss");
 export const pmOpen = (kind: string, pick: { model: string | null; effort: string | null }) =>
   starting<Changed>(kind, "pm_open", { kind, ...pick });
 export const dailyDir = () => invoke<string>("daily_dir");

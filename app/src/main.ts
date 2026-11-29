@@ -28,6 +28,9 @@ import {
   notifySend,
   pathReveal,
   cliMismatch,
+  staleTerminalCheck,
+  staleTerminalRestart,
+  staleTerminalDismiss,
   pmDir,
   pmOpen,
   dailyDir,
@@ -404,6 +407,14 @@ async function main() {
   }
   void pmDir().then((dir) => sidebar.setRoleDir("pm", dir)).catch(reportError);
   void cliMismatch().then((why) => why && sidebar.setNotice(why)).catch(reportError);
+  void staleTerminalCheck().then((old) => old && sidebar.setNotice(
+    tr("这些对话还在旧版 Shifu 的签名下运行。macOS 若反复询问文件夹权限，重启对话即可停止；每个对话在点开时恢复。",
+      "These chats still run under the previous Shifu build's signature. If macOS keeps asking for folder access, restart the chats to stop it; each chat comes back when you open it."),
+    [
+      { label: tr("重启对话", "Restart chats"), run: staleTerminalRestart },
+      { label: tr("以后再说", "Not now"), run: staleTerminalDismiss },
+    ],
+  )).catch(reportError);
   startUpdateChecks((why) => sidebar.setNotice(why));
   // Preview mocks answer unknown commands with null; the 每日分析 row then stays hidden.
   void dailyDir().then((dir) => dir && sidebar.setRoleDir("daily", dir)).catch(reportError);
