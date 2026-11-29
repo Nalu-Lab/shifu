@@ -368,7 +368,7 @@ export async function showNewTaskPopover(anchor: HTMLElement, opts: NewTaskOptio
       ...folders.map((dir, i) => {
         // Two folders with one name are told apart by their path.
         const clash = names.indexOf(names[i]) !== names.lastIndexOf(names[i]);
-        const option = new Option(clash ? `${names[i]}（${shortPath(dir)}）` : names[i], dir, false, dir === selected);
+        const option = new Option(clash ? tr(`${names[i]}（${shortPath(dir)}）`, `${names[i]} (${shortPath(dir)})`) : names[i], dir, false, dir === selected);
         option.title = dir;
         return option;
       }),

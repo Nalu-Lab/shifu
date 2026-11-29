@@ -3,15 +3,16 @@ import { taskGoalAssign, taskGoalSave, taskGoalTell, type GoalNotification } fro
 import { type AgentView, agentLabel, statusLabel, viewKey, sortAgents } from "./format";
 import { getAgentOrder, reportError } from "./store";
 import { inDraggedOrder, projectName, type Task, taskAgents, taskLabel } from "./tasks";
+import { tr } from "./i18n";
 
 function goalNotificationText(rows: GoalNotification[]): string {
   const labels = {
-    queued: "已排队，等待发送",
-    written: "已写入终端，可打开对话查看",
-    unknown: "发送结果未确认，请在原对话核对",
-    unavailable: "当前收不到消息",
+    queued: tr("已排队，等待发送", "queued, waiting to send"),
+    written: tr("已写入终端，可打开对话查看", "written to the terminal, open the conversation to see it"),
+    unknown: tr("发送结果未确认，请在原对话核对", "delivery not confirmed, check the conversation"),
+    unavailable: tr("当前收不到消息", "can't receive messages right now"),
   };
-  return rows.map(row => `${row.previous ? "原负责人 " : ""}${row.agent} ${labels[row.state]}`).join("。");
+  return rows.map(row => `${row.previous ? tr("原负责人 ", "Previous owner ") : ""}${row.agent} ${labels[row.state]}`).join(tr("。", ". "));
 }
 
 export interface GoalFile {
@@ -164,6 +165,10 @@ export interface Row {
   tag?: "正在做" | "下一步" | "停在这" | "卡住";
 }
 
+/** A row's tag as the page shows it; the tag itself stays the Chinese key. */
+const tagText = (tag: NonNullable<Row["tag"]>): string =>
+  ({ 正在做: tr("正在做", "In progress"), 下一步: tr("下一步", "Next"), 停在这: tr("停在这", "Stopped here"), 卡住: tr("卡住", "Blocked") })[tag];
+
 /** GOALS.md: the first unchecked item is the next step. */
 export function goalRows(items: readonly GoalItem[]): Row[] {
   const next = items.findIndex((i) => !i.done);
@@ -222,7 +227,7 @@ export function todoProjects(rows: readonly TodoRow[]): TodoProject[] {
       total: tasks.length,
       nextDue: dues[0] ?? null,
       rows: open.map((t): Row => {
-        const row: Row = { done: false, text: t.due ? `${t.title}  ${shortDate(t.due)} 截止` : t.title };
+        const row: Row = { done: false, text: t.due ? tr(`${t.title}  ${shortDate(t.due)} 截止`, `${t.title}  due ${shortDate(t.due)}`) : t.title };
         if (t.status === "doing") row.tag = "正在做";
         else if (t.status === "blocked") row.tag = "卡住";
         return row;
@@ -231,14 +236,17 @@ export function todoProjects(rows: readonly TodoRow[]): TodoProject[] {
   }).sort((a, b) => byDue(a.nextDue, b.nextDue) || a.project.localeCompare(b.project));
 }
 
-const WB_STATUS: Record<string, string> = { planning: "在规划", working: "进行中", completed: "已结束" };
+const wbStatus = (status: string): string =>
+  ({ planning: tr("在规划", "Planning"), working: tr("进行中", "In progress"), completed: tr("已结束", "Ended") } as Record<string, string>)[status] ?? status;
 
 /** "今天 14:15" or "8月13日". */
 export function wbWhen(ms: number, nowMs: number): string {
   const d = new Date(ms);
   const today = new Date(nowMs);
   const pad = (n: number) => String(n).padStart(2, "0");
-  return d.toDateString() === today.toDateString() ? `今天 ${pad(d.getHours())}:${pad(d.getMinutes())}` : `${d.getMonth() + 1}月${d.getDate()}日`;
+  const time = `${pad(d.getHours())}:${pad(d.getMinutes())}`;
+  return d.toDateString() === today.toDateString() ? tr(`今天 ${time}`, `Today ${time}`)
+    : tr(`${d.getMonth() + 1}月${d.getDate()}日`, d.toLocaleDateString("en-US", { month: "short", day: "numeric" }));
 }
 
 export const percent = (done: number, total: number): number => (total === 0 ? 0 : Math.round((done / total) * 100));
@@ -330,7 +338,7 @@ export class ProgressPage {
       ? (active as HTMLButtonElement).title : null;
     const projects = projectProgress(this.goals, this.agents);
     const body = el("div", "progress-body");
-    body.append(el("h1", "progress-title", "进度"));
+    body.append(el("h1", "progress-title", tr("进度", "Progress")));
     const todos = todoProjects(this.goals.todos ?? []);
     const sessions = wbShown(this.goals.workbuddy ?? []);
     // Tasks that say where they are going come first; the rest fold under one line until someone writes theirs.
@@ -351,7 +359,7 @@ export class ProgressPage {
     if (this.bareOpen) for (const c of bare) body.append(c.card());
     const other = projects.length + todos.length + sessions.length;
     const otherError = this.goals.todos_error || this.goals.workbuddy_error;
-    if (cards.length === 0 && other === 0 && !otherError) body.append(el("div", "progress-empty", "还没有任务"));
+    if (cards.length === 0 && other === 0 && !otherError) body.append(el("div", "progress-empty", tr("还没有任务", "No tasks yet")));
     if (other > 0 || otherError) body.append(this.othersHead(projects.length, todos.length, sessions.length));
     if (this.others) this.renderOthers(body, projects, todos, sessions);
     this.element.replaceChildren(body);
@@ -369,7 +377,7 @@ export class ProgressPage {
     head.title = "bare";
     head.setAttribute("aria-expanded", String(this.bareOpen));
     const name = el("div", "goal-name");
-    name.append(el("span", "goal-caret", this.bareOpen ? "▾" : "▸"), `${count} 个任务还没写终点`);
+    name.append(el("span", "goal-caret", this.bareOpen ? "▾" : "▸"), tr(`${count} 个任务还没写终点`, `${count} ${count === 1 ? "task has" : "tasks have"} no goal yet`));
     head.append(name);
     head.addEventListener("click", () => { this.bareOpen = !this.bareOpen; this.render(); });
     return head;
@@ -382,22 +390,23 @@ export class ProgressPage {
     head.title = "others";
     head.setAttribute("aria-expanded", String(this.others));
     const name = el("div", "goal-name");
-    name.append(el("span", "goal-caret", this.others ? "▾" : "▸"), "其他清单");
-    const parts = [["项目清单", projects], ["待办", todos], ["WorkBuddy", sessions]].filter(([, n]) => n).map(([l, n]) => `${l} ${n}`);
-    head.append(name, el("div", "goal-frac", parts.join("　")));
+    name.append(el("span", "goal-caret", this.others ? "▾" : "▸"), tr("其他清单", "Other Lists"));
+    const parts = [[tr("项目清单", "Project lists"), projects], [tr("待办", "To-dos"), todos], ["WorkBuddy", sessions]].filter(([, n]) => n).map(([l, n]) => `${l} ${n}`);
+    head.append(name, el("div", "goal-frac", parts.join(tr("　", "   "))));
     head.addEventListener("click", () => { this.others = !this.others; this.render(); });
     return head;
   }
 
   private renderOthers(body: HTMLElement, projects: ProjectProgress[], todos: TodoProject[], sessions: WbSession[]): void {
-    if (projects.length > 0) body.append(el("h2", "progress-section", "项目清单（GOALS.md）"));
+    if (projects.length > 0) body.append(el("h2", "progress-section", tr("项目清单（GOALS.md）", "Project Lists (GOALS.md)")));
     for (const p of projects) body.append(this.card({ key: p.dir, title: p.list.title, sub: null, rows: goalRows(p.list.items), agents: p.agents }));
 
     if (todos.length > 0 || this.goals.todos_error) {
-      body.append(el("h2", "progress-section", "待办"));
+      body.append(el("h2", "progress-section", tr("待办", "To-dos")));
       if (this.goals.todos_error) body.append(el("div", "progress-empty", this.goals.todos_error));
       for (const t of todos) {
-        const sub = `${t.rows.length} 件没做完${t.nextDue ? `  最近 ${t.nextDue.slice(5, 10)} 截止` : ""}`;
+        const sub = tr(`${t.rows.length} 件没做完${t.nextDue ? `  最近 ${t.nextDue.slice(5, 10)} 截止` : ""}`,
+          `${t.rows.length} open${t.nextDue ? `  next due ${t.nextDue.slice(5, 10)}` : ""}`);
         body.append(this.card({ key: `todo:${t.project}`, title: t.project, sub, rows: t.rows, agents: [], done: t.done, total: t.total }));
       }
     }
@@ -407,8 +416,8 @@ export class ProgressPage {
       if (this.goals.workbuddy_error) body.append(el("div", "progress-empty", this.goals.workbuddy_error));
       const now = Date.now();
       for (const s of sessions) {
-        const sub = `${WB_STATUS[s.status] ?? s.status}  ${wbWhen(s.updated_at, now)}${s.tasks.length === 0 ? "  还没拆成任务" : ""}`;
-        body.append(this.card({ key: s.id, title: s.title || "（没有标题）", sub, rows: wbRows(s.tasks, s.status === "completed"), agents: [] }));
+        const sub = `${wbStatus(s.status)}  ${wbWhen(s.updated_at, now)}${s.tasks.length === 0 ? tr("  还没拆成任务", "  not split into tasks yet") : ""}`;
+        body.append(this.card({ key: s.id, title: s.title || tr("（没有标题）", "(Untitled)"), sub, rows: wbRows(s.tasks, s.status === "completed"), agents: [] }));
       }
     }
   }
@@ -429,7 +438,7 @@ export class ProgressPage {
     head.append(name, el("div", "goal-frac", !unwritten && total > 0 ? `${done}/${total}` : ""));
     box.append(head);
     if (goal?.readError) {
-      box.append(el("div", "goal-sub", opened ? goal.readError : "任务文件读取失败"));
+      box.append(el("div", "goal-sub", opened ? goal.readError : tr("任务文件读取失败", "Couldn't read the task file")));
       if (opened && this.editing?.id === goal.id) box.append(this.editing.form);
       return box;
     }
@@ -440,8 +449,8 @@ export class ProgressPage {
       if (!opened) {
         if (focus || end) box.append(el("div", "goal-gist", focus || end));
       } else {
-        if (end) box.append(this.goalLine("终点", end));
-        if (focus) box.append(this.goalLine("重点", focus));
+        if (end) box.append(this.goalLine(tr("终点", "Goal"), end));
+        if (focus) box.append(this.goalLine(tr("重点", "Focus"), focus));
       }
     }
 
@@ -467,7 +476,7 @@ export class ProgressPage {
       const mark = el("span", "goal-mark");
       if (row.done) mark.innerHTML = CHECK;
       li.append(mark, el("span", "goal-text", row.text));
-      if (row.tag) li.append(el("span", "goal-tag", row.tag));
+      if (row.tag) li.append(el("span", "goal-tag", tagText(row.tag)));
       list.append(li);
       if (!goal || (row.done && !row.owner)) return;
       const owner = agents.find((a) => a.name === row.owner);
@@ -483,10 +492,10 @@ export class ProgressPage {
         return;
       }
       const pickKey = `${goal.id}:${index}`;
-      const give = el("button", who ? "goal-owner goal-give" : "goal-give", who ?? "交给…") as HTMLButtonElement;
+      const give = el("button", who ? "goal-owner goal-give" : "goal-give", who ?? tr("交给…", "Assign…")) as HTMLButtonElement;
       give.type = "button";
       give.disabled = this.pendingActions.has(pickKey);
-      give.title = who ? "换一个对话来做" : "把这一条交给任务里的一个对话";
+      give.title = who ? tr("换一个对话来做", "Give it to another conversation") : tr("把这一条交给任务里的一个对话", "Give this item to a conversation in the task");
       give.addEventListener("click", () => {
         this.picking = this.picking === pickKey ? null : pickKey;
         this.render();
@@ -502,7 +511,8 @@ export class ProgressPage {
         chip.addEventListener("click", () => void this.submitAction(pickKey, async () => {
           const saved = await taskGoalAssign(goal.id, index, row.text, a.name);
           if (this.picking === pickKey) this.picking = null;
-          this.told.set(goal.id, `已保存分工。「${row.text}」由${called(a)}负责。${goalNotificationText(saved.notifications)}`);
+          this.told.set(goal.id, tr(`已保存分工。「${row.text}」由${called(a)}负责。${goalNotificationText(saved.notifications)}`,
+            `Assignment saved: "${row.text}" goes to ${called(a)}. ${goalNotificationText(saved.notifications)}`));
           if (this.taskGoals[goal.id]?.text === goal.text) {
             this.taskGoals = { ...this.taskGoals, [goal.id]: saved.goal };
           }
@@ -514,7 +524,7 @@ export class ProgressPage {
     });
     box.append(list);
     if (goal && goal.parsed.notes.length > 0) {
-      box.append(el("div", "goal-notes-label", "记录"));
+      box.append(el("div", "goal-notes-label", tr("记录", "Notes")));
       const notes = el("ul", "goal-notes");
       for (const note of goal.parsed.notes) notes.append(el("li", "goal-note", note));
       box.append(notes);
@@ -538,14 +548,14 @@ export class ProgressPage {
       b.addEventListener("click", run);
       bar.append(b);
     };
-    button(isWritten ? "编辑" : "自己写", () => {
+    button(isWritten ? tr("编辑", "Edit") : tr("自己写", "Write It Myself"), () => {
       this.editing = { id, form: this.editor(id, this.taskGoals[id]?.text ?? "") };
       this.render();
     });
     const key = `tell:${id}`;
-    button(isWritten ? "告诉这个任务的会话" : "让会话起草", () => void this.submitAction(key, async () => {
+    button(isWritten ? tr("告诉这个任务的会话", "Tell This Task's Conversations") : tr("让会话起草", "Ask a Conversation to Draft"), () => void this.submitAction(key, async () => {
       const result = await taskGoalTell(id, !isWritten);
-      this.told.set(id, `${isWritten ? "" : "起草请求已处理。"}${goalNotificationText(result.notifications)}`);
+      this.told.set(id, `${isWritten ? "" : tr("起草请求已处理。", "Draft request handled. ")}${goalNotificationText(result.notifications)}`);
       this.reloadTaskGoals();
     }), this.pendingActions.has(key));
     const note = this.told.get(id);
@@ -559,9 +569,9 @@ export class ProgressPage {
     area.value = text.trim() ? text : GOAL_TEMPLATE;
     area.rows = 12;
     area.spellcheck = false;
-    const save = el("button", "goal-action primary", "保存") as HTMLButtonElement;
+    const save = el("button", "goal-action primary", tr("保存", "Save")) as HTMLButtonElement;
     save.type = "submit";
-    const cancel = el("button", "goal-action", "取消") as HTMLButtonElement;
+    const cancel = el("button", "goal-action", tr("取消", "Cancel")) as HTMLButtonElement;
     cancel.type = "button";
     const done = () => {
       if (this.editing?.form !== form) return;
@@ -601,14 +611,15 @@ export class ProgressPage {
         expected = goal.text;
         if (saved) {
           if (area.value === submitted) { done(); return; }
-          conflict.replaceChildren(el("div", "goal-conflict-note", "上一版已保存。可以继续编辑，再保存刚输入的内容。"));
+          conflict.replaceChildren(el("div", "goal-conflict-note", tr("上一版已保存。可以继续编辑，再保存刚输入的内容。", "The previous version was saved. Keep editing, then save what you just typed.")));
         } else {
           const now = el("textarea", "goal-editor-text") as HTMLTextAreaElement;
           now.value = goal.text;
           now.readOnly = true;
           now.rows = 8;
-          now.setAttribute("aria-label", "文件现在的内容");
-          conflict.replaceChildren(el("div", "goal-conflict-note", "会话在你编辑时改了这份文件，还没保存。下面是文件现在的内容，把要留的并进上面再保存。"), now);
+          now.setAttribute("aria-label", tr("文件现在的内容", "Current file contents"));
+          conflict.replaceChildren(el("div", "goal-conflict-note", tr("会话在你编辑时改了这份文件，还没保存。下面是文件现在的内容，把要留的并进上面再保存。",
+            "A conversation changed this file while you were editing, so it wasn't saved. Below is the file as it is now; merge what you want to keep into the editor above, then save.")), now);
         }
         conflict.hidden = false;
       } catch (error) {

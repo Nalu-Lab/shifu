@@ -1,4 +1,5 @@
 import { type WaitingSeen, type WaitingAgent, unseenWaitingAgent } from "./waitingseen";
+import { tr } from "./i18n";
 import { type AgentView, approvalSummary, clip, displayKey, needsYou, sortAgents, statusLabel, waitingFor, type ViewKey } from "./format";
 
 /** Mirrors `Task` / `TaskFile` in app/src-tauri/src/tasks.rs. */
@@ -145,9 +146,9 @@ export function waitingPresentation(agent: WaitingAgent, nowSecs?: number): { st
 /** How urgent a waiting row is, most urgent first: blocked on an approval, asking the user something, finished
  *  with a result to look at. `label` is the quiet heading the sidebar shows over each group. */
 export const WAITING_GROUPS = [
-  { key: "needs_approval", label: statusLabel("needs_approval") },
-  { key: "asked", label: statusLabel("asked") },
-  { key: "new", label: statusLabel("new") },
+  { key: "needs_approval", get label() { return statusLabel("needs_approval"); } },
+  { key: "asked", get label() { return statusLabel("asked"); } },
+  { key: "new", get label() { return statusLabel("new"); } },
 ] as const;
 export type WaitingGroup = (typeof WAITING_GROUPS)[number]["key"];
 
@@ -168,7 +169,7 @@ export function waitingSummary(agent: WaitingAgent, nowSecs?: number): { status:
   const { status, text } = waitingPresentation(agent, nowSecs);
   const approval = agent.status === "needs_approval" && !agent.waiting_state_seen;
   let items = text ? text.split("\n") : [];
-  if (approval) items = items.length ? [approvalSummary(items[0]), ...items.slice(1)] : ["要你批准一个操作"];
+  if (approval) items = items.length ? [approvalSummary(items[0]), ...items.slice(1)] : [tr("要你批准一个操作", "Needs your approval for an action")];
   // An older record or a long reply leaves no closing line; its saved start still says what happened.
   if (!items.length && agent.last_message?.trim()) items = [agent.last_message];
   const line = items.map((item, i) => clip(item, SUMMARY_CHARS, approval && i === 0 ? "start" : "end")).join("\n");

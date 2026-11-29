@@ -61,7 +61,7 @@ pub fn parse_rows(json: &str) -> Result<Vec<(String, String, String, i64)>, Stri
     if json.trim().is_empty() {
         return Ok(Vec::new()); // sqlite3 -json prints nothing for no rows
     }
-    let rows: Vec<Row> = serde_json::from_str(json).map_err(|e| format!("WorkBuddy 对话列表读不懂: {e}"))?;
+    let rows: Vec<Row> = serde_json::from_str(json).map_err(|e| crate::trf!("WorkBuddy 对话列表读不懂: {e}", "Could not read the WorkBuddy conversation list: {e}"))?;
     Ok(rows
         .into_iter()
         .map(|r| (r.id, r.title.unwrap_or_default(), r.status.unwrap_or_default(), r.updated_at))
@@ -83,9 +83,9 @@ pub fn read(home: &Path) -> Result<Vec<WbSession>, String> {
         .arg(&db)
         .arg(sql)
         .output()
-        .map_err(|e| format!("sqlite3 没能启动: {e}"))?;
+        .map_err(|e| crate::trf!("sqlite3 没能启动: {e}", "sqlite3 did not start: {e}"))?;
     if !out.status.success() {
-        return Err(format!("读 WorkBuddy 数据库失败: {}", String::from_utf8_lossy(&out.stderr).trim()));
+        return Err(crate::trf!("读 WorkBuddy 数据库失败: {}", "Could not read the WorkBuddy database: {}", String::from_utf8_lossy(&out.stderr).trim()));
     }
     let rows = parse_rows(&String::from_utf8_lossy(&out.stdout))?;
     Ok(rows

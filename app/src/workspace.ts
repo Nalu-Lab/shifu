@@ -79,20 +79,20 @@ class GroupActions implements IHeaderActionsRenderer {
     this.element.className = "group-actions";
     const add = document.createElement("button");
     add.className = "icon-btn";
-    add.title = "在当前任务里加 agent";
-    add.setAttribute("aria-label", "在当前任务里加 agent");
+    add.title = tr("在当前任务里加 agent", "Add an agent to this task");
+    add.setAttribute("aria-label", add.title);
     add.innerHTML = plusIcon;
     add.addEventListener("click", () => this.hooks.requestAddAgent(add, this.group));
     const split = document.createElement("button");
     split.className = "icon-btn";
-    split.title = "分屏";
-    split.setAttribute("aria-label", "分屏");
+    split.title = tr("分屏", "Split");
+    split.setAttribute("aria-label", split.title);
     split.innerHTML = splitIcon;
     split.addEventListener("click", () => {
       const r = split.getBoundingClientRect();
       showMenu(r.left, r.bottom + 4, [
-        { label: "上下分屏", hint: "⇧⌘D", run: () => this.hooks.requestSplit(split, this.group, "below") },
-        { label: "左右分屏", hint: "⌘D", run: () => this.hooks.requestSplit(split, this.group, "right") },
+        { label: tr("上下分屏", "Split Down"), hint: "⇧⌘D", run: () => this.hooks.requestSplit(split, this.group, "below") },
+        { label: tr("左右分屏", "Split Right"), hint: "⌘D", run: () => this.hooks.requestSplit(split, this.group, "right") },
       ]);
     });
     this.element.append(split, add);
@@ -317,7 +317,7 @@ export class Workspace {
     this.closed.push(closed);
     if (this.closed.length > 20) this.closed.shift();
     const agent = findAgent(id);
-    this.hooks.tabClosed(agent ? `已收起 ${agentLabel(agent)}` : `已关闭 ${panel.title ?? id}`);
+    this.hooks.tabClosed(agent ? tr(`已收起 ${agentLabel(agent)}`, `Collapsed ${agentLabel(agent)}`) : tr(`已关闭 ${panel.title ?? id}`, `Closed ${panel.title ?? id}`));
   }
 
   /** Restore one tab without replacing any layout changes made after it was closed. */

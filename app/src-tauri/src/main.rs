@@ -250,10 +250,13 @@ fn tasks_load(cfg: State<Config>, tasks: State<Tasks>) -> Result<TaskFile, Strin
 /// A CLI from before the command existed fails it, which is a mismatch too.
 fn cli_notice(bin: &str, reported: std::io::Result<std::process::Output>) -> Option<String> {
     const FIX: &str = "请用和 App 同一个安装包里的 bin/shifu 替换它，或从安装包重新把 Shifu.app 拖进「应用程序」（App 里自带配套的命令行），然后重开 Shifu。";
+    const FIX_EN: &str = "Replace it with bin/shifu from the same package as the app, or drag Shifu.app from the package into Applications again (the app carries its own command line), then reopen Shifu.";
     match reported {
         Ok(out) if out.status.success() && String::from_utf8_lossy(&out.stdout).trim() == shifu::SOURCE => None,
-        Ok(_) => Some(format!("命令行 {bin} 和这个 App 不是同一版：对话状态、提醒和项目经理可能出错。{FIX}")),
-        Err(e) => Some(format!("命令行 {bin} 运行不了（{e}）：对话状态不会更新，不会有提醒，项目经理也开不了。{FIX}")),
+        Ok(_) => Some(trf!("命令行 {bin} 和这个 App 不是同一版：对话状态、提醒和项目经理可能出错。{FIX}",
+            "The command line {bin} is not the same version as this app: conversation status, alerts and the Project Manager may go wrong. {FIX_EN}")),
+        Err(e) => Some(trf!("命令行 {bin} 运行不了（{e}）：对话状态不会更新，不会有提醒，项目经理也开不了。{FIX}",
+            "The command line {bin} does not run ({e}): conversation status will not update, there will be no alerts, and the Project Manager cannot open. {FIX_EN}")),
     }
 }
 
@@ -262,7 +265,7 @@ fn cli_notice(bin: &str, reported: std::io::Result<std::process::Output>) -> Opt
 #[tauri::command(async)]
 fn cli_mismatch(cfg: State<Config>) -> Option<String> {
     if !shifu::clis::shifu_usable(&cfg.shifu_bin) {
-        return Some(pm::NO_CLI.into());
+        return Some(tr(pm::NO_CLI, pm::NO_CLI_EN).into());
     }
     cli_notice(&cfg.shifu_bin, std::process::Command::new(&cfg.shifu_bin).arg("version").output())
 }
@@ -526,7 +529,7 @@ fn file_save(path: String, expected: String, text: String) -> Result<(), String>
 /// Body: the dropped file's bytes; header `x-name`: its file name (percent-encoded, headers are ASCII).
 #[tauri::command]
 fn drop_save(cfg: State<Config>, request: tauri::ipc::Request) -> Result<String, String> {
-    let tauri::ipc::InvokeBody::Raw(bytes) = request.body() else { return Err("没有收到文件内容".into()) };
+    let tauri::ipc::InvokeBody::Raw(bytes) = request.body() else { return Err(tr("没有收到文件内容", "No file content received").into()) };
     let name = request.headers().get("x-name").and_then(|v| v.to_str().ok()).unwrap_or("");
     let name = percent_decode(name);
     let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
@@ -670,15 +673,31 @@ fn preferred_language() -> Option<String> {
 }
 
 /// The menu bar follows the system language, as macOS's own items (About, Hide, Quit) do: Chinese for a Chinese
-/// system, English for anything else. The page follows it only on the first-run screens (`ui_chinese`).
+/// system, English for anything else. The page follows it too (`ui_chinese`).
 fn menu_in_chinese(preferred: Option<&str>) -> bool {
     preferred.is_some_and(|l| l.starts_with("zh"))
 }
 
-/// The first-run guide, the new-task form and the empty page follow the same rule as the menu (i18n.ts).
+/// The page follows the same rule as the menu (i18n.ts), and so do the messages this side sends it (`tr`, `trf!`).
+/// Read once per launch, as the menu is; Chinese in unit tests, whose expectations are written in Chinese.
 #[tauri::command]
 fn ui_chinese() -> bool {
-    menu_in_chinese(preferred_language().as_deref())
+    if cfg!(test) { return true; }
+    static CHINESE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *CHINESE.get_or_init(|| menu_in_chinese(preferred_language().as_deref()))
+}
+
+/// A message the page shows, in the system language.
+pub(crate) fn tr(zh: &'static str, en: &'static str) -> &'static str {
+    if ui_chinese() { zh } else { en }
+}
+
+/// `format!` with a Chinese and an English template, picked like `tr`.
+#[macro_export]
+macro_rules! trf {
+    ($zh:literal, $en:literal $(, $arg:expr)* $(,)?) => {
+        if $crate::ui_chinese() { format!($zh $(, $arg)*) } else { format!($en $(, $arg)*) }
+    };
 }
 
 /// Cmd+N / Cmd+T / Cmd+W / Cmd+J / Cmd+O (and Cmd+K, Cmd+B, Cmd+D, Shift+Cmd+D) live in the native menu: macOS handles menu shortcuts before the page sees the key,

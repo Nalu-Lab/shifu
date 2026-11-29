@@ -46,7 +46,7 @@ impl Session {
         let result = serde_json::to_string(&preferences).map_err(|e| e.to_string())
             .and_then(|text| crate::config::write_atomic(&self.preferences, &text));
         if let Err(error) = result {
-            let error = format!("电源设置未能保存：{error}");
+            let error = crate::trf!("电源设置未能保存：{error}", "Power settings were not saved: {error}");
             self.lid.status.error = Some(error.clone());
             return Err(error);
         }
@@ -96,8 +96,8 @@ impl Power {
         };
         let preferences = match preferences {
             Ok(value) if value.minutes.is_none_or(|m| (1..=10_080).contains(&m)) && value.until.is_some() == value.minutes.is_some() => value,
-            Ok(_) => { session.lid.status.error = Some("保存的电源定时设置无效，请重新选择".into()); return Self(Mutex::new(session)); }
-            Err(error) => { session.lid.status.error = Some(format!("无法读取电源设置：{error}")); return Self(Mutex::new(session)); }
+            Ok(_) => { session.lid.status.error = Some(crate::tr("保存的电源定时设置无效，请重新选择", "The saved power timer is invalid; choose it again").into()); return Self(Mutex::new(session)); }
+            Err(error) => { session.lid.status.error = Some(crate::trf!("无法读取电源设置：{error}", "Could not read power settings: {error}")); return Self(Mutex::new(session)); }
         };
         let expired = preferences.until.is_some_and(|end| now_millis() >= end);
         session.until = if expired { None } else { preferences.until };
@@ -128,7 +128,7 @@ impl Power {
     }
 
     pub fn timer(&self, minutes: Option<u32>) -> Result<Status, String> {
-        if minutes.is_some_and(|m| !(1..=10_080).contains(&m)) { return Err("定时时长应为 1 到 10080 分钟".into()); }
+        if minutes.is_some_and(|m| !(1..=10_080).contains(&m)) { return Err(crate::tr("定时时长应为 1 到 10080 分钟", "The timer must be 1 to 10080 minutes").into()); }
         let mut s = self.0.lock().map_err(|e| e.to_string())?;
         let until = minutes.map(|m| now_millis() + u64::from(m) * 60_000);
         if s.hold.is_none() { s.set(Mode::System)?; }
@@ -166,7 +166,7 @@ impl Power {
         let ready = platform.ready();
         let mut s = self.0.lock().map_err(|e| e.to_string())?;
         s.lid.status.ready = ready;
-        if !ready { return Err("合盖运行授权未生效".into()); }
+        if !ready { return Err(crate::tr("合盖运行授权未生效", "Lid-closed permission has not taken effect").into()); }
         Ok(s.status())
     }
 
@@ -304,7 +304,7 @@ impl Assertion {
         let kind = match mode {
             Mode::System => c"PreventUserIdleSystemSleep",
             Mode::Display => c"PreventUserIdleDisplaySleep",
-            Mode::Off => return Err("正常睡眠不需要保持唤醒".into()),
+            Mode::Off => return Err(crate::tr("正常睡眠不需要保持唤醒", "Normal sleep needs no keep-awake").into()),
         };
         let name = std::ffi::CString::new(format!("Shifu keep awake {}", std::process::id())).unwrap();
         // Both CF strings are owned here and released after IOKit copies them.
@@ -314,27 +314,27 @@ impl Assertion {
             if k.is_null() || n.is_null() {
                 if !k.is_null() { CFRelease(k); }
                 if !n.is_null() { CFRelease(n); }
-                return Err("无法创建保持唤醒设置".into());
+                return Err(crate::tr("无法创建保持唤醒设置", "Could not create the keep-awake setting").into());
             }
             let mut id = 0;
             let result = IOPMAssertionCreateWithName(k, 255, n, &mut id);
             CFRelease(k);
             CFRelease(n);
-            if result != 0 { return Err(format!("无法保持唤醒（系统错误 {result}）")); }
+            if result != 0 { return Err(crate::trf!("无法保持唤醒（系统错误 {result}）", "Could not keep the Mac awake (system error {result})")); }
             Ok(Self(Some(id)))
         }
     }
 
     #[cfg(not(target_os = "macos"))]
     fn create(_mode: Mode) -> Result<Self, String> {
-        Err("保持唤醒目前只支持 macOS".into())
+        Err(crate::tr("保持唤醒目前只支持 macOS", "Keep-awake works only on macOS for now").into())
     }
 
     fn release(&self) -> Result<(), String> {
         #[cfg(target_os = "macos")]
         if let Some(id) = self.0 {
             let result = unsafe { IOPMAssertionRelease(id) };
-            if result != 0 { return Err(format!("无法恢复正常睡眠（系统错误 {result}）")); }
+            if result != 0 { return Err(crate::trf!("无法恢复正常睡眠（系统错误 {result}）", "Could not restore normal sleep (system error {result})")); }
         }
         Ok(())
     }

@@ -3,6 +3,7 @@
  *  last model/effort chosen per agent. "" means the CLI's own default (nothing is passed). */
 import { type CliReport, clisDetect, modelsList } from "./api";
 import type { Mark } from "./vendoricons";
+import { tr } from "./i18n";
 
 /** A built-in agent with its own mark, or the id of another one the report found (a plain agent from the table
  *  or the user's agents.json), drawn with the neutral mark (`markFor`). */
@@ -24,7 +25,8 @@ export const AGENTS: AgentSpec[] = [
   { kind: "opencode", name: "opencode" },
   { kind: "pi", name: "Pi" },
   { kind: "gemini", name: "Gemini CLI" },
-  { kind: "terminal", name: "终端" },
+  // Read when shown, so it follows the system language set after this module loads.
+  { kind: "terminal", get name() { return tr("终端", "Terminal"); } },
 ];
 
 /** The built-in list, with the agents only the report knows (extra plain agents, the user's own) before the
@@ -124,16 +126,16 @@ export async function refreshModels(): Promise<void> {
   localStorage.setItem(MODELS_KEY, JSON.stringify(catalog));
 }
 
-const EFFORT_LABELS: Record<string, string> = {
-  minimal: "最低",
-  low: "低",
-  medium: "中",
-  high: "高",
-  xhigh: "很高",
-  max: "最高",
-  ultra: "极限",
-};
-export const effortLabel = (id: string): string => EFFORT_LABELS[id] ?? id;
+const EFFORT_LABELS = (): Record<string, string> => ({
+  minimal: tr("最低", "Minimal"),
+  low: tr("低", "Low"),
+  medium: tr("中", "Medium"),
+  high: tr("高", "High"),
+  xhigh: tr("很高", "Extra High"),
+  max: tr("最高", "Max"),
+  ultra: tr("极限", "Ultra"),
+});
+export const effortLabel = (id: string): string => EFFORT_LABELS()[id] ?? id;
 
 /** Levels on offer: the chosen model's, or with the default model every level any model takes, in order. */
 export function effortsFor(models: readonly ModelInfo[], model: string): string[] {

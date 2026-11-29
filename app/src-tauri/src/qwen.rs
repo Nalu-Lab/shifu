@@ -150,9 +150,9 @@ fn part(key: &str) -> Option<(u64, bool)> {
 }
 
 pub fn parse_quota(text: &str, now: u64) -> Result<VendorLimits, String> {
-    let invalid = || "Token Plan 暂无可读取的额度".to_string();
+    let invalid = || crate::tr("Token Plan 暂无可读取的额度", "Token Plan has no limits to read yet").to_string();
     let report: Value =
-        serde_json::from_str(text.trim()).map_err(|_| "读不懂 bl 的额度回答，可能要更新百炼 CLI".to_string())?;
+        serde_json::from_str(text.trim()).map_err(|_| crate::tr("读不懂 bl 的额度回答，可能要更新百炼 CLI", "Could not read bl's limits answer; the Bailian CLI may need an update").to_string())?;
     let Some(entries) = report.as_object() else { return Err(invalid()) };
     // A window's two keys can arrive in either order, so each is collected per window first.
     let mut uses: Vec<(u64, f64)> = Vec::new();
@@ -199,13 +199,15 @@ fn locate() -> Option<PathBuf> {
         .or_else(|| std::env::var_os("HOME").map(PathBuf::from).and_then(|h| here(h.join(".local/bin"))))
 }
 
-const NOT_FOUND: &str = "找不到 bl 命令，装一下百炼 CLI 才能看 Token Plan 额度";
+fn not_found() -> String {
+    crate::tr("找不到 bl 命令，装一下百炼 CLI 才能看 Token Plan 额度", "bl not found; install the Bailian CLI to see Token Plan limits").to_string()
+}
 const TIMEOUT: Duration = Duration::from_secs(30);
 
 pub fn read_quota() -> Result<VendorLimits, String> {
     let now = secs(SystemTime::now());
-    let program = locate().ok_or(NOT_FOUND)?;
-    let out = ask(&program).map_err(|e| if e == NOT_FOUND { e.to_string() } else { e })?;
+    let program = locate().ok_or_else(not_found)?;
+    let out = ask(&program)?;
     if !out.status.success() {
         let text = String::from_utf8_lossy(&out.stderr)
             .lines()
@@ -215,9 +217,9 @@ pub fn read_quota() -> Result<VendorLimits, String> {
             .to_string();
         // The CLI says this when only the API key is configured: the quota lives behind a console login.
         return Err(if text.contains("console access token") {
-            "百炼控制台未登录，终端里跑一次 bl auth login --console".into()
+            crate::tr("百炼控制台未登录，终端里跑一次 bl auth login --console", "Not signed in to the Bailian console; run bl auth login --console once in Terminal").into()
         } else {
-            format!("Token Plan 额度查询失败：{text}")
+            crate::trf!("Token Plan 额度查询失败：{text}", "Token Plan limits check failed: {text}")
         });
     }
     parse_quota(&String::from_utf8_lossy(&out.stdout), now)
@@ -233,16 +235,16 @@ fn ask(program: &Path) -> Result<std::process::Output, String> {
         .stderr(Stdio::piped())
         .process_group(0)
         .spawn()
-        .map_err(|_| NOT_FOUND.to_string())?;
-    let mut stdout = child.stdout.take().ok_or(NOT_FOUND.to_string())?;
-    let mut stderr = child.stderr.take().ok_or(NOT_FOUND.to_string())?;
+        .map_err(|_| not_found())?;
+    let mut stdout = child.stdout.take().ok_or_else(not_found)?;
+    let mut stderr = child.stderr.take().ok_or_else(not_found)?;
     // Nonblocking reads bound the whole call, including a client that never prints anything.
     for fd in [stdout.as_raw_fd(), stderr.as_raw_fd()] {
         // SAFETY: fcntl on the pipes this child was spawned with; O_NONBLOCK only changes how reads answer.
         unsafe {
             let flags = libc::fcntl(fd, libc::F_GETFL);
             if flags < 0 || libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) < 0 {
-                return Err("无法准备 Token Plan 额度查询".into());
+                return Err(crate::tr("无法准备 Token Plan 额度查询", "Could not prepare the Token Plan limits check").into());
             }
         }
     }
@@ -254,17 +256,17 @@ fn ask(program: &Path) -> Result<std::process::Output, String> {
             match stream.read(&mut bytes) {
                 Ok(n) if n > 0 => buffer.extend_from_slice(&bytes[..n]),
                 Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
-                Err(_) => return Err("Token Plan 额度读取失败".into()),
+                Err(_) => return Err(crate::tr("Token Plan 额度读取失败", "Could not read Token Plan limits").into()),
                 _ => {}
             }
         }
-        if let Some(status) = child.try_wait().map_err(|_| "无法读取 bl 进程状态".to_string())? {
+        if let Some(status) = child.try_wait().map_err(|_| crate::tr("无法读取 bl 进程状态", "Could not read the bl process status").to_string())? {
             break status;
         }
         if start.elapsed() >= TIMEOUT {
             // SAFETY: process_group(0) made this child the leader of a group holding only this call.
             unsafe { libc::kill(-(child.id() as i32), libc::SIGKILL) };
-            return Err("Token Plan 额度查询超时".into());
+            return Err(crate::tr("Token Plan 额度查询超时", "Token Plan limits check timed out").into());
         }
         std::thread::sleep(Duration::from_millis(50));
     };

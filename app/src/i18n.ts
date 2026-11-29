@@ -1,6 +1,7 @@
-/** The first-run screens, the new-task form and the empty page follow the system language, as the menu does
- *  (`menu_in_chinese` in app/src-tauri/src/main.rs): Chinese on a Chinese Mac, English otherwise. The rest of the
- *  page stays Chinese for now. Chinese until the backend answers, and in tests. */
+/** The page follows the system language, as the menu does (`menu_in_chinese` in app/src-tauri/src/main.rs): Chinese
+ *  on a Chinese Mac, English otherwise. Every Chinese text the page shows goes through `tr` (i18n.test.ts checks).
+ *  The answer arrives early in `main()`, so text is picked when it is drawn, never at module load. Chinese until the
+ *  backend answers, and in tests. */
 let chinese = true;
 
 export function setChinese(value: boolean): void {

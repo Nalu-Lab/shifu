@@ -122,12 +122,12 @@ pub fn running_bundle_id() -> Option<String> {
     out.status.success().then(|| String::from_utf8_lossy(&out.stdout).trim().to_string()).filter(|s| !s.is_empty())
 }
 
-/// the user's own app is "Shifu"; any other bundle (the acceptance copy) says "Shifu 测试" in its window title and
+/// the user's own app is "Shifu"; any other bundle (the acceptance copy) says "Shifu 测试" ("Shifu Test" in English) in its window title and
 /// sidebar, so the two cannot be mistaken for each other (11-08).
 pub fn name_for(bundle_id: Option<&str>) -> &'static str {
     match bundle_id {
         None | Some("dev.longado.shifu") => "Shifu",
-        Some(_) => "Shifu 测试",
+        Some(_) => crate::tr("Shifu 测试", "Shifu Test"),
     }
 }
 

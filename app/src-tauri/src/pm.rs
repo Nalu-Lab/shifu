@@ -40,10 +40,11 @@ fn brief(shifu: &str) -> String {
 
 /// What the user is told when no `shifu` CLI can be run at all (sidebar notice, and why the 项目经理 does not start).
 pub const NO_CLI: &str = "找不到 shifu 命令行：对话状态不会更新，不会有提醒，项目经理也开不了。请从安装包重新把 Shifu.app 拖进「应用程序」（App 里自带配套的命令行），然后重开 Shifu。";
+pub const NO_CLI_EN: &str = "The shifu command line was not found: conversation status will not update, there will be no alerts, and the Project Manager cannot open. Drag Shifu.app from the package into Applications again (the app carries its own command line), then reopen Shifu.";
 
 /// The 项目经理 starts only with a `shifu` it can run: its instructions begin with `shifu status`.
 pub fn require_cli(cfg: &Config) -> Result<(), String> {
-    if shifu::clis::shifu_usable(&cfg.shifu_bin) { Ok(()) } else { Err(NO_CLI.into()) }
+    if shifu::clis::shifu_usable(&cfg.shifu_bin) { Ok(()) } else { Err(crate::tr(NO_CLI, NO_CLI_EN).into()) }
 }
 
 /// The folder exists and its instructions are current (rewritten when the text or the `shifu` path changed).

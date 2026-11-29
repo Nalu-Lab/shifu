@@ -25,14 +25,94 @@ export function notesFor(notes: string | null, zh: boolean): string {
   return text.trim();
 }
 
+/** A run of text inside a note line: plain, `code` or **bold**. */
+export type Inline = { kind: "text" | "code" | "bold"; text: string };
+/** A paragraph or a "- " bullet list: the only structure release notes get. */
+export type NoteBlock = { kind: "p"; spans: Inline[] } | { kind: "ul"; items: Inline[][] };
+
+export function parseInline(line: string): Inline[] {
+  const spans: Inline[] = [];
+  for (const part of line.split(/(`[^`\n]+`|\*\*[^*\n]+\*\*)/)) {
+    if (!part) continue;
+    if (part.length > 2 && part.startsWith("`") && part.endsWith("`")) spans.push({ kind: "code", text: part.slice(1, -1) });
+    else if (part.length > 4 && part.startsWith("**") && part.endsWith("**")) spans.push({ kind: "bold", text: part.slice(2, -2) });
+    else spans.push({ kind: "text", text: part });
+  }
+  return spans;
+}
+
+/** Wrapped lines join with a space, except between two Chinese characters. */
+const joinLine = (a: string, b: string): string => (/[\u3000-\u9fff\uff00-\uffef]$/.test(a) && /^[\u3000-\u9fff\uff00-\uffef]/.test(b) ? a + b : `${a} ${b}`);
+
+/** Blank lines separate paragraphs; "- " (or "* ") lines make a list, an indented line continues the item above.
+ *  A "#" heading becomes a bold paragraph. */
+export function parseNotes(text: string): NoteBlock[] {
+  const blocks: NoteBlock[] = [];
+  let para: string[] = [];
+  let items: string[] | null = null;
+  const flush = () => {
+    if (para.length) blocks.push({ kind: "p", spans: parseInline(para.reduce(joinLine)) });
+    if (items) blocks.push({ kind: "ul", items: items.map(parseInline) });
+    para = [];
+    items = null;
+  };
+  for (const raw of text.split(/\r?\n/)) {
+    const line = raw.trim();
+    const bullet = /^[-*]\s+(.*)$/.exec(line);
+    if (!line) flush();
+    else if (bullet) {
+      if (para.length) flush();
+      (items ??= []).push(bullet[1]);
+    } else if (/^#{1,6}\s/.test(line)) {
+      flush();
+      blocks.push({ kind: "p", spans: [{ kind: "bold", text: line.replace(/^#+\s+/, "") }] });
+    } else if (items && /^\s/.test(raw)) items[items.length - 1] = joinLine(items[items.length - 1], line);
+    else {
+      if (items) flush();
+      para.push(line);
+    }
+  }
+  flush();
+  return blocks;
+}
+
+/** Release notes come from the release feed: built as elements with textContent, never as HTML. */
+export function renderNotes(text: string, doc: Pick<Document, "createElement"> = document): HTMLElement {
+  const box = doc.createElement("div");
+  box.className = "update-notes";
+  const fill = (parent: HTMLElement, spans: Inline[]) => {
+    for (const s of spans) {
+      const node = doc.createElement(s.kind === "code" ? "code" : s.kind === "bold" ? "strong" : "span");
+      node.textContent = s.text;
+      parent.append(node);
+    }
+  };
+  for (const block of parseNotes(text)) {
+    if (block.kind === "p") {
+      const p = doc.createElement("p");
+      fill(p, block.spans);
+      box.append(p);
+    } else {
+      const ul = doc.createElement("ul");
+      for (const item of block.items) {
+        const li = doc.createElement("li");
+        fill(li, item);
+        ul.append(li);
+      }
+      box.append(ul);
+    }
+  }
+  return box;
+}
+
 export function progressText(p: Progress): string {
-  const t = tr;
-  if (p.phase === "install") return t("正在安装…", "Installing…");
-  if (p.phase === "restart") return t("正在重启…", "Restarting…");
+
+  if (p.phase === "install") return tr("正在安装…", "Installing…");
+  if (p.phase === "restart") return tr("正在重启…", "Restarting…");
   const mb = (n: number) => (n / 1048576).toFixed(1);
-  if (p.total) return t(`正在下载 ${Math.floor((p.downloaded / p.total) * 100)}%（${mb(p.downloaded)} / ${mb(p.total)} MB）`,
+  if (p.total) return tr(`正在下载 ${Math.floor((p.downloaded / p.total) * 100)}%（${mb(p.downloaded)} / ${mb(p.total)} MB）`,
     `Downloading ${Math.floor((p.downloaded / p.total) * 100)}% (${mb(p.downloaded)} / ${mb(p.total)} MB)`);
-  return t(`正在下载 ${mb(p.downloaded)} MB`, `Downloading ${mb(p.downloaded)} MB`);
+  return tr(`正在下载 ${mb(p.downloaded)} MB`, `Downloading ${mb(p.downloaded)} MB`);
 }
 
 let card: HTMLElement | null = null;
@@ -76,25 +156,20 @@ function showMessage(text: string): void {
 }
 
 function showAvailable(check: UpdateCheck): void {
-  const t = tr;
+
   showCard((body) => {
     const title = document.createElement("div");
     title.className = "update-title";
-    title.textContent = t(`Shifu ${check.version} 可以更新了`, `Shifu ${check.version} is available`);
+    title.textContent = tr(`Shifu ${check.version} 可以更新了`, `Shifu ${check.version} is available`);
     const sub = document.createElement("div");
     sub.className = "update-sub";
-    sub.textContent = t(`现在是 ${check.current}`, `You have ${check.current}`) + (check.date ? ` · ${check.date}` : "");
+    sub.textContent = tr(`现在是 ${check.current}`, `You have ${check.current}`) + (check.date ? ` · ${check.date}` : "");
     body.append(title, sub);
     const notes = notesFor(check.notes, isChinese());
-    if (notes) {
-      const pre = document.createElement("div");
-      pre.className = "update-notes";
-      pre.textContent = notes;
-      body.append(pre);
-    }
+    if (notes) body.append(renderNotes(notes));
     const safe = document.createElement("p");
     safe.className = "update-hint";
-    safe.textContent = t("更新时 Shifu 会重启。Agent 对话在 tmux 里继续运行，重启后照常接上，不会中断。",
+    safe.textContent = tr("更新时 Shifu 会重启。Agent 对话在 tmux 里继续运行，重启后照常接上，不会中断。",
       "Shifu restarts to update. Agent conversations keep running in tmux and reconnect after the restart.");
     const status = document.createElement("p");
     status.className = "update-status";
@@ -104,8 +179,8 @@ function showAvailable(check: UpdateCheck): void {
     bar.hidden = true;
     const row = document.createElement("div");
     row.className = "update-actions";
-    const later = button(t("以后", "Later"), false, closeCard);
-    const go = button(t("更新并重启", "Update and Restart"), true, () => void install());
+    const later = button(tr("以后", "Later"), false, closeCard);
+    const go = button(tr("更新并重启", "Update and Restart"), true, () => void install());
     row.append(later, go);
     body.append(safe, bar, status, row);
 
@@ -114,7 +189,7 @@ function showAvailable(check: UpdateCheck): void {
       later.disabled = go.disabled = true;
       status.hidden = bar.hidden = false;
       status.classList.remove("error");
-      status.textContent = t("正在连接…", "Connecting…");
+      status.textContent = tr("正在连接…", "Connecting…");
       const stop = await listen<Progress>("update-progress", ({ payload }) => {
         status.textContent = progressText(payload);
         if (payload.phase === "download" && payload.total) bar.value = payload.downloaded / payload.total;
@@ -127,9 +202,9 @@ function showAvailable(check: UpdateCheck): void {
         later.disabled = go.disabled = false;
         bar.hidden = true;
         status.classList.add("error");
-        status.textContent = t(`更新没有完成：${String(error)}。Shifu 还是原来的版本，可以再试一次。`,
+        status.textContent = tr(`更新没有完成：${String(error)}。Shifu 还是原来的版本，可以再试一次。`,
           `The update did not finish: ${String(error)}. Shifu is unchanged; you can try again.`);
-        go.textContent = t("再试一次", "Try Again");
+        go.textContent = tr("再试一次", "Try Again");
       } finally {
         stop();
       }

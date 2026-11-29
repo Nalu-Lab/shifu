@@ -61,16 +61,16 @@ pub fn read_todos(root: &Path) -> Result<Vec<TodoRow>, String> {
         .arg(&db)
         .arg(TODO_SQL)
         .output()
-        .map_err(|e| format!("读不了待办表：{e}"))?;
+        .map_err(|e| crate::trf!("读不了待办表：{e}", "Could not read the to-do list: {e}"))?;
     if !out.status.success() {
-        return Err(format!("读不了待办表：{}", String::from_utf8_lossy(&out.stderr).trim()));
+        return Err(crate::trf!("读不了待办表：{}", "Could not read the to-do list: {}", String::from_utf8_lossy(&out.stderr).trim()));
     }
     let text = String::from_utf8_lossy(&out.stdout);
     // sqlite3 -json prints nothing at all when no row matches.
     if text.trim().is_empty() {
         return Ok(Vec::new());
     }
-    serde_json::from_str(&text).map_err(|e| format!("待办表格式不对：{e}"))
+    serde_json::from_str(&text).map_err(|e| crate::trf!("待办表格式不对：{e}", "The to-do list has an unexpected format: {e}"))
 }
 
 pub fn root() -> PathBuf {

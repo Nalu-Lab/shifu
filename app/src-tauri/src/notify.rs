@@ -140,7 +140,7 @@ mod mac {
 
     pub fn send(app: AppHandle, agent: String, title: String, body: String) -> Result<(), String> {
         if center().is_none() {
-            return Err("通知只在装好的 Shifu.app 里能用（现在这份不在 App 包里运行）".to_string());
+            return Err(crate::tr("通知只在装好的 Shifu.app 里能用（现在这份不在 App 包里运行）", "Notifications work only in an installed Shifu.app (this copy is not running from an app bundle).").to_string());
         }
         ensure_application(&app)?;
         // One notification per agent: a newer state replaces the older one.

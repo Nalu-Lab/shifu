@@ -117,13 +117,13 @@ fn wake() -> Result<(), String> {
     unsafe {
         let name = CFStringCreateWithCString(std::ptr::null(), c"Shifu wakes the external screen with the lid closed".as_ptr(), 0x08000100);
         if name.is_null() {
-            return Err("无法创建唤醒请求".into());
+            return Err(crate::tr("无法创建唤醒请求", "Could not create the wake request").into());
         }
         let mut id = 0;
         let result = IOPMAssertionDeclareUserActivity(name, 0, &mut id);
         CFRelease(name);
         if result != 0 {
-            return Err(format!("系统错误 {result}"));
+            return Err(crate::trf!("系统错误 {result}", "System error {result}"));
         }
         IOPMAssertionRelease(id);
     }

@@ -456,7 +456,7 @@ pub fn parse_kimi(text: &str) -> Result<Vec<Window>, String> {
         })
         .collect();
     found.extend(window(&v["usage"], 7 * 1440));
-    if found.is_empty() { Err("没有用量窗口".into()) } else { Ok(found) }
+    if found.is_empty() { Err(crate::tr("没有用量窗口", "No usage windows").into()) } else { Ok(found) }
 }
 
 /// The token goes to curl on stdin, not in its arguments, where any process could read it.
@@ -468,12 +468,12 @@ fn ask_kimi(token: &str) -> Result<VendorLimits, String> {
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
-        .map_err(|e| format!("启动 curl 失败: {e}"))?;
+        .map_err(|e| crate::trf!("启动 curl 失败: {e}", "Could not start curl: {e}"))?;
     let config = format!("url = \"{}/usages\"\nheader = \"Authorization: Bearer {token}\"\n", base.trim_end_matches('/'));
-    child.stdin.take().ok_or("curl 没有输入")?.write_all(config.as_bytes()).map_err(|e| e.to_string())?;
+    child.stdin.take().ok_or(crate::tr("curl 没有输入", "curl has no input"))?.write_all(config.as_bytes()).map_err(|e| e.to_string())?;
     let out = child.wait_with_output().map_err(|e| e.to_string())?;
     if !out.status.success() {
-        return Err(format!("查用量失败: {}", String::from_utf8_lossy(&out.stderr).trim()));
+        return Err(crate::trf!("查用量失败: {}", "Usage check failed: {}", String::from_utf8_lossy(&out.stderr).trim()));
     }
     let windows = parse_kimi(&String::from_utf8_lossy(&out.stdout))?;
     Ok(VendorLimits { windows, credits: None, updated_at: secs(SystemTime::now()), error: None })
@@ -557,7 +557,7 @@ pub fn spawn_watcher(app: AppHandle) {
                     keep_result(&slot.kimi, Ok(v));
                 }
                 Some(Err(e)) => keep_result(&slot.kimi, Err(e)),
-                None => keep_result(&slot.kimi, Err("Kimi 登录已过期或不可用，请先打开 Kimi Code 更新登录".into())),
+                None => keep_result(&slot.kimi, Err(crate::tr("Kimi 登录已过期或不可用，请先打开 Kimi Code 更新登录", "Kimi sign-in expired or unavailable; open Kimi Code to sign in again").into())),
             }
         }, move || clear(&empty.kimi));
     }
