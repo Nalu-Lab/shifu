@@ -22,6 +22,13 @@ use tauri_plugin_updater::{Update, UpdaterExt};
 /// The quiet check at launch runs at most this often.
 const BACKGROUND_EVERY: Duration = Duration::from_secs(24 * 60 * 60);
 const HELPER: &str = "Shifu Computer Use.app";
+const HELPER_ID: &str = "dev.longado.shifu.computer-use";
+/// Helpers from the releases signed with Shifu's own "Shifu Release Signing" certificate (0.4.1 to the last release
+/// before notarization) are tied to this certificate.
+const OLD_RELEASE_LEAF: &str = "656f84a16146cebd29c641a87c361defa0c45e53";
+/// The Apple Developer team whose Developer ID signs this build (package.sh exports it when it signs with one).
+/// Only then may an installed helper move from the old certificate to this team's signature.
+const APPLE_TEAM: Option<&str> = option_env!("SHIFU_APPLE_TEAM_ID");
 
 /// `HOME` and the `SHIFU_*` variables this process was started with, before `config::init` exports its own:
 /// the relaunch goes through LaunchServices, which would otherwise drop them (and with them a test's
@@ -197,7 +204,10 @@ exec /usr/bin/open -n "$@""#;
 /// installed the helper (`~/Applications/Shifu Computer Use.app`, from the download package) and it differs from
 /// the one inside this app, it is replaced, so an in-app update brings the helper along. Only a helper with the
 /// same designated requirement (same certificate and identifier) is replaced: macOS then keeps its Accessibility
-/// and Screen Recording permissions. `Some(notice)` when it should have been updated and could not be.
+/// and Screen Recording permissions. The one exception is the move to Apple's Developer ID: a helper signed with
+/// the old Shifu Release Signing certificate is replaced by one signed by this build's own team, once, and the
+/// person is told that macOS will ask for both permissions again. `Some(notice)` after that move, and when the
+/// helper should have been updated and could not be.
 #[tauri::command]
 pub async fn computer_helper_sync(cfg: State<'_, Config>) -> Result<Option<String>, String> {
     let cli = cfg.shifu_bin.clone();
@@ -207,9 +217,17 @@ pub async fn computer_helper_sync(cfg: State<'_, Config>) -> Result<Option<Strin
         let Some(bundled) = bundle_of(&exe).map(|b| b.join("Contents/Resources/helpers").join(HELPER)) else { return Ok(None) };
         let installed = installed_helper();
         match sync_helper(&bundled, &installed, &computer_home(), &cli) {
-            Ok(Some(backup)) => {
+            Ok(Some(Replaced { backup, new_signature: false })) => {
                 eprintln!("shifu-app: updated {} (previous copy in {})", installed.display(), backup.display());
                 Ok(None)
+            }
+            Ok(Some(Replaced { backup, new_signature: true })) => {
+                eprintln!("shifu-app: moved {} to the Developer ID signature (previous copy in {})", installed.display(), backup.display());
+                Ok(Some(if zh {
+                    "电脑操作组件已换成 Apple 公证过的新签名，macOS 会把它当成新程序：下次用电脑操作时，请在「系统设置 → 隐私与安全性」里给 Shifu Computer Use 重新打开「辅助功能」和「屏幕录制」（列表里旧的那一项可以先用“−”删掉）。只需这一次，以后更新都会保留。".into()
+                } else {
+                    "The Computer Use helper now carries Apple's notarized signature, so macOS treats it as a new app: the next time you use Computer Use, turn Accessibility and Screen Recording back on for Shifu Computer Use in System Settings → Privacy & Security (remove the old entry with − first). This happens once; later updates keep them.".into()
+                }))
             }
             Ok(None) => Ok(None),
             Err(e) => {
@@ -238,17 +256,26 @@ fn computer_home() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join(".shifu/computer"))
 }
 
-/// `Ok(Some(backup))` after a replacement; `Ok(None)` when there is nothing to do.
-fn sync_helper(bundled: &Path, installed: &Path, computer_home: &Path, cli: &str) -> Result<Option<PathBuf>, String> {
+#[derive(Debug, PartialEq)]
+struct Replaced {
+    /// The folder holding the previous copy.
+    backup: PathBuf,
+    /// The helper moved from the old certificate to the Developer ID one: macOS asks for its permissions again.
+    new_signature: bool,
+}
+
+/// `Ok(Some(_))` after a replacement; `Ok(None)` when there is nothing to do.
+fn sync_helper(bundled: &Path, installed: &Path, computer_home: &Path, cli: &str) -> Result<Option<Replaced>, String> {
     if !bundled.is_dir() || !installed.is_dir() || same_helper(bundled, installed) {
         return Ok(None);
     }
-    match (designated(bundled), designated(installed)) {
-        (Ok(a), Ok(b)) if a == b => {}
+    let new_signature = match (designated(bundled), designated(installed)) {
+        (Ok(a), Ok(b)) if a == b => false,
+        _ if moves_to_developer_id(bundled, installed, APPLE_TEAM) => true,
         // Another signature (a local build, an old ad-hoc copy): replacing it would cost the person their
         // permissions, so it is left to them.
         _ => return Ok(None),
-    }
+    };
     let parent = installed.parent().ok_or("no folder")?;
     let stage = parent.join(format!(".shifu-computer-update.{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&stage);
@@ -257,6 +284,10 @@ fn sync_helper(bundled: &Path, installed: &Path, computer_home: &Path, cli: &str
         let staged = stage.join(HELPER);
         run(Command::new("/usr/bin/ditto").arg(bundled).arg(&staged))?;
         run(Command::new("/usr/bin/codesign").args(["--verify", "--deep", "--strict"]).arg(&staged))?;
+        // The copy that is about to be installed, checked again (the bundled one could change in between).
+        if new_signature && !APPLE_TEAM.and_then(developer_id_requirement).is_some_and(|r| satisfies(&staged, &r)) {
+            return Err("the new helper is not signed by this build's Apple team".into());
+        }
         // The bridge runs the old helper until stopped; the next `shifu computer` starts the new one.
         run(Command::new(cli).args(["computer", "stop"]))?;
         let backups = computer_home.join("backups");
@@ -278,7 +309,37 @@ fn sync_helper(bundled: &Path, installed: &Path, computer_home: &Path, cli: &str
         Ok(backup)
     })();
     let _ = std::fs::remove_dir_all(&stage);
-    result.map(Some)
+    result.map(|backup| Some(Replaced { backup, new_signature }))
+}
+
+/// The one change of signature that is allowed: the installed helper is the old Shifu Release Signing build and the
+/// bundled one is signed with Apple's Developer ID by `team`, the team this app was built for. Both are checked by
+/// codesign against pinned requirements, not taken from what the helpers say about themselves.
+fn moves_to_developer_id(bundled: &Path, installed: &Path, team: Option<&str>) -> bool {
+    let Some(new) = team.and_then(developer_id_requirement) else { return false };
+    satisfies(installed, &old_release_requirement()) && satisfies(bundled, &new)
+}
+
+fn old_release_requirement() -> String {
+    format!("identifier \"{HELPER_ID}\" and certificate leaf = H\"{OLD_RELEASE_LEAF}\"")
+}
+
+/// A Developer ID Application signature of `team` (Apple's anchor, Apple's Developer ID intermediate and leaf
+/// markers); `None` for anything that is not a ten-character team id.
+fn developer_id_requirement(team: &str) -> Option<String> {
+    (team.len() == 10 && team.bytes().all(|b| b.is_ascii_uppercase() || b.is_ascii_digit())).then(|| {
+        format!(
+            "identifier \"{HELPER_ID}\" and anchor apple generic and certificate 1[field.1.2.840.113635.100.6.2.6] exists \
+             and certificate leaf[field.1.2.840.113635.100.6.1.13] exists and certificate leaf[subject.OU] = \"{team}\""
+        )
+    })
+}
+
+/// Whether `app` has a valid signature that meets `requirement`.
+fn satisfies(app: &Path, requirement: &str) -> bool {
+    Command::new("/usr/bin/codesign").args(["--verify", "--strict"]).arg(format!("-R={requirement}")).arg(app)
+        .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null())
+        .status().is_ok_and(|s| s.success())
 }
 
 fn run(command: &mut Command) -> Result<(), String> {
@@ -352,6 +413,21 @@ mod tests {
         assert_eq!(parse_designated(signed).as_deref(), Some("identifier \"dev.longado.shifu.computer-use\" and certificate leaf = H\"ab\""));
         assert_eq!(parse_designated("designated => cdhash H\"0123\""), None);
         assert_eq!(parse_designated("nothing"), None);
+    }
+
+    #[test]
+    fn only_a_developer_id_team_may_take_over_the_old_certificate() {
+        assert_eq!(
+            developer_id_requirement("AB12CD34EF").as_deref(),
+            Some("identifier \"dev.longado.shifu.computer-use\" and anchor apple generic and certificate 1[field.1.2.840.113635.100.6.2.6] exists and certificate leaf[field.1.2.840.113635.100.6.1.13] exists and certificate leaf[subject.OU] = \"AB12CD34EF\"")
+        );
+        for bad in ["", "ab12cd34ef", "AB12CD34E", "AB12CD34EF1", "AB12\" or 1"] {
+            assert_eq!(developer_id_requirement(bad), None, "{bad}");
+        }
+        assert!(old_release_requirement().ends_with("certificate leaf = H\"656f84a16146cebd29c641a87c361defa0c45e53\""));
+        let dir = std::env::temp_dir().join(format!("shifu-helper-move-test-{}", std::process::id()));
+        assert!(!moves_to_developer_id(&dir.join("a.app"), &dir.join("b.app"), None), "no team built in: never");
+        assert!(!moves_to_developer_id(&dir.join("a.app"), &dir.join("b.app"), Some("AB12CD34EF")), "unsigned: never");
     }
 
     #[test]

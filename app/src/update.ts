@@ -228,7 +228,8 @@ export function checkForUpdates(): void {
 }
 
 /** Once after launch; failures stay quiet (the menu item reports them). The Computer Use helper inside this app
- *  replaces an installed older one; `notice` gets a message when that should have happened and could not. */
+ *  replaces an installed older one; `notice` gets a message when that should have happened and could not, and once
+ *  when the helper moved to the Developer ID signature (macOS then asks for its permissions again). */
 export function startUpdateChecks(notice: (text: string) => void): void {
   void invoke<string | null>("computer_helper_sync").then((why) => why && notice(why)).catch(() => {});
   window.setTimeout(() => void check(false).catch((error) => console.warn("update check:", error)), LAUNCH_DELAY_MS);

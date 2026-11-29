@@ -29,6 +29,15 @@ PLIST
 # A fixed identity keeps macOS permissions across rebuilds; see scripts/local-signing.sh.
 signing_identity="${SHIFU_SIGNING_IDENTITY:-$(bash "$repo_dir/scripts/local-signing.sh" name)}"
 if [ "$signing_identity" = "-" ]; then signing_identity=$(/usr/bin/plutil -extract bundle.macOS.signingIdentity raw "$repo_dir/app/src-tauri/tauri.conf.json"); fi
-/usr/bin/codesign --force --deep --sign "$signing_identity" "$app_dir"
+# A real certificate signs with the hardened runtime (needed for notarization; the entitlements file says why it
+# needs no exceptions). SHIFU_SIGN_TIMESTAMP=1 adds Apple's secure timestamp, which a Developer ID release needs.
+if [ "$signing_identity" = "-" ]; then
+  /usr/bin/codesign --force --deep --sign - "$app_dir"
+else
+  timestamp=--timestamp=none
+  [ "${SHIFU_SIGN_TIMESTAMP:-}" = 1 ] && timestamp=--timestamp
+  /usr/bin/codesign --force --sign "$signing_identity" --options runtime "$timestamp" \
+    --entitlements "$package_dir/ShifuComputerUse.entitlements" "$app_dir"
+fi
 /usr/bin/codesign --verify --deep --strict "$app_dir"
 printf '%s\n' "$app_dir"
