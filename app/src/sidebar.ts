@@ -1027,8 +1027,19 @@ export class Sidebar {
   }
 
   /** A problem that lasts until the user fixes it outside the app; unlike an error it does not fade. */
-  setNotice(message: string): void {
-    this.noticeBox.textContent = message;
+  setNotice(message: string, actions: { label: string; run: () => Promise<void> }[] = []): void {
+    this.noticeBox.replaceChildren(message);
+    for (const action of actions) {
+      const button = el("button", "notice-action", action.label);
+      button.addEventListener("click", () => {
+        button.disabled = true;
+        void action.run().then(() => (this.noticeBox.hidden = true), (error) => {
+          button.disabled = false;
+          this.showError(String(error));
+        });
+      });
+      this.noticeBox.append(button);
+    }
     this.noticeBox.hidden = false;
   }
 
