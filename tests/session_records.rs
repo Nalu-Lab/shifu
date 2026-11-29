@@ -107,6 +107,31 @@ fn scenario(name: &str) {
             let outcome = app_session::resume_agent(&cfg, "claude-proj");
             fs::write(home.join(format!("result-{}", std::process::id())), format!("{outcome:?}")).unwrap();
         }
+        // Three launches of one agent: the one that waited is visible once it holds the lock, and a third waits.
+        "launch-lock" => {
+            use std::sync::{Arc, atomic::{AtomicBool, Ordering}, mpsc};
+            use std::time::Duration;
+            let wait = || std::thread::sleep(Duration::from_millis(300));
+            let first = agent::Launch::begin("x").unwrap();
+            let (b_got, b_holds) = (Arc::new(AtomicBool::new(false)), mpsc::channel::<()>());
+            let b = { let got = b_got.clone(); let done = b_holds.1;
+                std::thread::spawn(move || { let held = agent::Launch::begin("x").unwrap(); got.store(true, Ordering::SeqCst); done.recv().unwrap(); drop(held); }) };
+            wait();
+            assert!(!b_got.load(Ordering::SeqCst), "B got in while A held the launch");
+            drop(first);
+            wait();
+            assert!(b_got.load(Ordering::SeqCst), "B never got the launch");
+            assert!(agent::launching("x"), "B holds the launch but it does not show");
+            let c_got = Arc::new(AtomicBool::new(false));
+            let c = { let got = c_got.clone(); std::thread::spawn(move || { let _held = agent::Launch::begin("x").unwrap(); got.store(true, Ordering::SeqCst); }) };
+            wait();
+            assert!(!c_got.load(Ordering::SeqCst), "C got in while B held the launch");
+            b_holds.0.send(()).unwrap();
+            b.join().unwrap();
+            c.join().unwrap();
+            assert!(c_got.load(Ordering::SeqCst));
+            assert!(!agent::launching("x"));
+        }
         other => panic!("unknown scenario {other}"),
     }
 }
@@ -202,7 +227,7 @@ fn session_records() {
         return scenario(&name);
     }
     let fx = Fixture::new("session-records");
-    for (name, list_panes) in [("query-fails", "fail"), ("query-fails-once", "fail-once"), ("no-server", "none"), ("release-own", ""), ("abandoned", "cold")] {
+    for (name, list_panes) in [("query-fails", "fail"), ("query-fails-once", "fail-once"), ("no-server", "none"), ("release-own", ""), ("abandoned", "cold"), ("launch-lock", "")] {
         let home = fx.home(name, list_panes);
         let out = fx.child(name, &home).output().unwrap();
         assert!(out.status.success(), "{name}: {}\n{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));

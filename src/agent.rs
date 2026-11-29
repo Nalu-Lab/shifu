@@ -262,10 +262,12 @@ pub fn reserve(also_taken: &[String], command: &str, cwd: &Path, build: impl Fn(
 }
 
 /// A launch of the named agent in progress: an exclusive lock on `agents/.launch-<name>.lock`, held by the
-/// launching process. A record still `Starting` with no pane and no launch holding this is left from a launch
-/// that died before its session existed.
+/// launching process until dropped. A record still `Starting` with no pane and no launch holding this is left
+/// from a launch that died before its session existed.
+///
+/// The file stays: only the lock says a launch runs. Removed on release, a launch already waiting on it would
+/// get the old, unlinked file, invisible to `launching`, while a third launch locked a new one at the same path.
 pub struct Launch {
-    path: PathBuf,
     _file: fs::File,
 }
 
@@ -276,14 +278,14 @@ impl Launch {
     pub fn begin(name: &str) -> Res<Launch> {
         let (path, file) = Self::open(name)?;
         file.lock().map_err(|e| format!("锁 {} 失败: {e}", path.display()))?;
-        Ok(Launch { path, _file: file })
+        Ok(Launch { _file: file })
     }
 
     /// `None` when another launch of this agent is in progress.
     fn try_begin(name: &str) -> Res<Option<Launch>> {
         let (path, file) = Self::open(name)?;
         match file.try_lock() {
-            Ok(()) => Ok(Some(Launch { path, _file: file })),
+            Ok(()) => Ok(Some(Launch { _file: file })),
             Err(fs::TryLockError::WouldBlock) => Ok(None),
             Err(fs::TryLockError::Error(e)) => Err(format!("锁 {} 失败: {e}", path.display())),
         }
@@ -296,12 +298,6 @@ impl Launch {
         let file = fs::OpenOptions::new().create(true).truncate(false).write(true).open(&path)
             .map_err(|e| format!("打开 {} 失败: {e}", path.display()))?;
         Ok((path, file))
-    }
-}
-
-impl Drop for Launch {
-    fn drop(&mut self) {
-        let _ = fs::remove_file(&self.path);
     }
 }
 
