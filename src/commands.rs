@@ -85,12 +85,14 @@ pub fn cmd_new(args: &[String]) -> Res<()> {
     let shifu_str = shifu.to_string_lossy().to_string();
     let tmux = Tmux::from_env();
     let caller_cwd = std::env::current_dir().unwrap_or_else(|_| dir.clone());
+    // From the look at the server through the new pane's record (or its rollback); see `Tmux::start_lock`.
+    let starting = tmux.start_lock()?;
     tmux.ensure_session(&caller_cwd, &shifu)?;
 
     let kind = Kind::of_command(&parsed.agent);
     let settings_path = write_claude_hooks(kind, &shifu_str)?;
     let now = now_secs();
-    let record = agent::reserve(&[], &parsed.agent, &dir, |name| Agent {
+    let (record, launching) = agent::reserve(&[], &parsed.agent, &dir, |name| Agent {
         name,
         kind,
         command: parsed.agent.clone(),
@@ -115,6 +117,7 @@ pub fn cmd_new(args: &[String]) -> Res<()> {
             return Err(e);
         }
     };
+    drop((starting, launching));
     if let Err(e) = record_recent(&record.cwd) {
         eprintln!("shifu: 最近目录没记上: {e}");
     }

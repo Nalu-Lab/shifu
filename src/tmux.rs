@@ -137,6 +137,25 @@ impl Tmux {
         run_command(cmd)
     }
 
+    /// Held by every launch on this socket from its look at the panes (or at whether the server runs) until its
+    /// new pane is on its record, or rolled back: the desktop's `start_session` and `shifu new` alike. Otherwise a
+    /// launch holding a "no server" answer from a moment ago takes a pane another launch just recorded for lost.
+    /// The file sits beside tmux's socket, so every Shifu home using this server shares it. Released on drop or
+    /// when the process dies.
+    pub fn start_lock(&self) -> Res<fs::File> {
+        use std::os::unix::fs::DirBuilderExt;
+        let socket = socket_path(&self.socket);
+        let dir = socket.parent().map(Path::to_path_buf).unwrap_or_else(|| PathBuf::from("/tmp"));
+        // tmux makes this folder itself with these permissions, and refuses one others can open.
+        std::fs::DirBuilder::new().recursive(true).mode(0o700).create(&dir)
+            .map_err(|e| format!("create {} failed: {e}", dir.display()))?;
+        let path = dir.join(format!("{}.shifu-start.lock", self.socket));
+        let file = fs::OpenOptions::new().create(true).truncate(false).write(true).open(&path)
+            .map_err(|e| format!("open {} failed: {e}", path.display()))?;
+        file.lock().map_err(|e| format!("lock {} failed: {e}", path.display()))?;
+        Ok(file)
+    }
+
     /// 当前进程就在这个 tmux 服务里（`TMUX` 的 socket 路径以 `/<socket>` 结尾）。
     pub fn inside(&self) -> bool {
         let var = std::env::var("TMUX").unwrap_or_default();

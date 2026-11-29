@@ -215,10 +215,8 @@ fn write_conf(cfg: &Config) -> Res<()> {
 fn start_session(cfg: &Config, record: &Agent, launch: &str) -> Res<()> {
     write_conf(cfg)?;
     let tmux = Tmux::from_env();
-    // From the look at the panes until this launch's pane is on its record, no other launch on this socket may
-    // look: one that saw "no server" a moment before this session started it would otherwise take this agent for
-    // lost and clear it. Held over new-session only, which returns once the session exists.
-    let _starting = server_start_lock(cfg)?;
+    // See `Tmux::start_lock`. Held over new-session, which returns once the session exists.
+    let _starting = tmux.start_lock()?;
     forget_lost_panes(&tmux, &record.name)?;
     let mut cmd = tmux.server_command();
     cmd.args(new_session_args(&record.name, &record.cwd, launch));
@@ -230,16 +228,6 @@ fn start_session(cfg: &Config, record: &Agent, launch: &str) -> Res<()> {
     agent::save(&Agent { pane_id: Some(pane.to_string()), window_id: Some(window.to_string()), ..current })
 }
 
-/// Serializes launches on one tmux socket across processes (two app windows, the app and a hook); see
-/// `start_session`. Released when the file is dropped or the process dies.
-fn server_start_lock(cfg: &Config) -> Res<std::fs::File> {
-    std::fs::create_dir_all(&cfg.home).map_err(|e| format!("create {} failed: {e}", cfg.home.display()))?;
-    let path = cfg.home.join(format!(".tmux-start-{}.lock", session_name(&cfg.socket)));
-    let file = std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(&path)
-        .map_err(|e| format!("open {} failed: {e}", path.display()))?;
-    file.lock().map_err(|e| format!("lock {} failed: {e}", path.display()))?;
-    Ok(file)
-}
 
 /// With no pane left, the tmux server is gone (the Mac restarted, or tmux was killed) and the session about to be
 /// created starts a new one that numbers its panes from %0 again. The other records still name panes of the old
@@ -259,8 +247,9 @@ fn forget_lost_panes(tmux: &Tmux, starting: &str) -> Res<()> {
     let _lock = agent::lock()?;
     for name in agent::list().0.into_iter().map(|a| a.name).filter(|n| n != starting) {
         let Some(lost) = agent::load(&name)? else { continue };
-        // Starting with no pane yet: another launch waiting for `server_start_lock`, which will give it its pane.
-        let launching = lost.pane_id.is_none() && lost.status == Status::Starting;
+        // Starting with no pane, and its launch still running (waiting for `Tmux::start_lock`): it gets its pane
+        // from that launch. One whose launch died is cleared like the rest.
+        let launching = lost.pane_id.is_none() && lost.status == Status::Starting && agent::launching(&lost.name);
         if !launching && (lost.pane_id.is_some() || lost.status != Status::Exited) {
             agent::save(&Agent { pane_id: None, window_id: None, status: Status::Exited, status_since: now, ..lost })?;
         }
@@ -313,7 +302,7 @@ pub fn create_agent(cfg: &Config, command: &str, cwd: &str, model: Option<&str>,
     let kind = Kind::of_command(command);
     let now = now_secs();
     // A task may still list an agent whose record is gone; reusing that name would put the new agent in two tasks.
-    let record = agent::reserve(&names_in_tasks(&cfg.home), command, &dir, |name| Agent {
+    let (record, _launch) = agent::reserve(&names_in_tasks(&cfg.home), command, &dir, |name| Agent {
         name,
         kind,
         command: command.to_string(),
@@ -360,7 +349,8 @@ fn restart_agent(cfg: &Config, name: &str, fresh: bool) -> Res<()> {
     let tmux = Tmux::from_env();
     // An unanswered query is not an exited agent: restarting a live one would collide with its session.
     let panes = tmux.known_panes()?;
-    if record.effective_status(&panes) != Status::Exited {
+    // A launch that died before its session existed left it Starting with no pane: nothing runs.
+    if record.effective_status(&panes) != Status::Exited && !agent::abandoned(&record) {
         return Err(format!("{name} is still running"));
     }
     let settings = write_settings(cfg, record.kind)?;

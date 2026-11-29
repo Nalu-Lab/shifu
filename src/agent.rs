@@ -237,17 +237,61 @@ pub fn save_new(agent: &Agent) -> Res<bool> {
 /// (two app windows, the app and `shifu new`) cannot both take it: the second sees the first's file. The file
 /// itself is created exclusively, in case a writer that does not take the lock got there first. `also_taken`:
 /// names that are not free though no record has them.
-pub fn reserve(also_taken: &[String], command: &str, cwd: &Path, build: impl Fn(String) -> Agent) -> Res<Agent> {
+///
+/// The returned `Launch` marks the launch as in progress until it is dropped, or its process dies (see
+/// `launching`): keep it until the new pane is on the record, or the record is released.
+pub fn reserve(also_taken: &[String], command: &str, cwd: &Path, build: impl Fn(String) -> Agent) -> Res<(Agent, Launch)> {
     let _lock = lock()?;
     let mut taken: Vec<String> = list().0.into_iter().map(|a| a.name).collect();
     taken.extend_from_slice(also_taken);
     loop {
         let record = build(make_name(command, cwd, &taken));
+        // Taken before the record exists, so nobody sees the record without its launch marked.
+        let launch = Launch::begin(&record.name)?;
         if save_new(&record)? {
-            return Ok(record);
+            return Ok((record, launch));
         }
         taken.push(record.name);
     }
+}
+
+/// A launch of the named agent in progress: an exclusive lock on `agents/.launch-<name>.lock`, held by the
+/// launching process. A record still `Starting` with no pane and no launch holding this is left from a launch
+/// that died before its session existed.
+pub struct Launch {
+    path: PathBuf,
+    _file: fs::File,
+}
+
+impl Launch {
+    fn begin(name: &str) -> Res<Launch> {
+        let path = launch_lock_path(name);
+        let file = fs::OpenOptions::new().create(true).truncate(false).write(true).open(&path)
+            .map_err(|e| format!("打开 {} 失败: {e}", path.display()))?;
+        file.lock().map_err(|e| format!("锁 {} 失败: {e}", path.display()))?;
+        Ok(Launch { path, _file: file })
+    }
+}
+
+impl Drop for Launch {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.path);
+    }
+}
+
+fn launch_lock_path(name: &str) -> PathBuf {
+    agents_dir().join(format!(".launch-{name}.lock"))
+}
+
+/// Whether some process is launching the named agent right now (holds its `Launch`).
+pub fn launching(name: &str) -> bool {
+    let Ok(file) = fs::OpenOptions::new().write(true).open(launch_lock_path(name)) else { return false };
+    matches!(file.try_lock(), Err(fs::TryLockError::WouldBlock))
+}
+
+/// A record left `Starting` with no pane by a launch that is no longer running: it never got a session.
+pub fn abandoned(agent: &Agent) -> bool {
+    agent.pane_id.is_none() && agent.status == Status::Starting && !launching(&agent.name)
 }
 
 /// Undoes `reserve` after a failed start, only while the file is still that launch's: same creation, command and

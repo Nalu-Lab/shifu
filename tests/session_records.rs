@@ -64,10 +64,13 @@ fn scenario(name: &str) {
         // A failed launch takes back only its own reservation.
         "release-own" => {
             let fresh = |n: String| Agent { name: n, pane_id: None, window_id: None, ..live(&home, "", "") };
-            let record = agent::reserve(&[], "claude", &project, fresh).unwrap();
+            let (record, _launch) = agent::reserve(&[], "claude", &project, fresh).unwrap();
             assert_eq!(record.name, "claude-proj");
             // The name is already taken: the next reservation moves on.
-            let next = agent::reserve(&[], "claude", &project, fresh).unwrap();
+            let (next, launch) = agent::reserve(&[], "claude", &project, fresh).unwrap();
+            assert!(agent::launching(&next.name), "a held reservation reads as a launch in progress");
+            drop(launch);
+            assert!(!agent::launching(&next.name));
             assert_eq!(next.name, "claude-proj-2");
             // Someone else's successful start now owns claude-proj (a pane is recorded): release leaves it.
             let other = Agent { pane_id: Some("%7".into()), ..record.clone() };
@@ -77,6 +80,20 @@ fn scenario(name: &str) {
             // Still this launch's own: released.
             agent::release(&next).unwrap();
             assert_eq!(agent::load("claude-proj-2").unwrap(), None);
+        }
+        // A launcher died after reserving its name, before tmux: Starting, no pane, nobody launching it.
+        "abandoned" => {
+            let left = Agent { name: "claude-left".into(), pane_id: None, window_id: None, status: Status::Starting, ..live(&home, "", "") };
+            agent::save(&left).unwrap();
+            fs::write(home.join("agents/.launch-claude-left.lock"), "").unwrap(); // its lock file, no longer held
+            assert!(agent::abandoned(&left));
+            app_session::create_agent(&cfg, "claude", project.to_str().unwrap(), None, None).unwrap();
+            let cleared = agent::load("claude-left").unwrap().unwrap();
+            assert_eq!((cleared.pane_id, cleared.status), (None, Status::Exited));
+            // Even without a cold start, Resume does not call it running.
+            agent::save(&left).unwrap();
+            app_session::resume_agent(&cfg, "claude-left").unwrap();
+            assert!(agent::load("claude-left").unwrap().unwrap().pane_id.is_some());
         }
         other => panic!("unknown scenario {other}"),
     }
@@ -93,7 +110,7 @@ case " $* " in
       # A real server: none until a session exists, then one live pane per session.
       if [ -z "$(ls "$SHIFU_HOME/sessions")" ]; then
         # The launcher that holds this answer while another starts the server (see `cold_start_race`).
-        [ -n "$SHIFU_TEST_SLOW_PROBE" ] && sleep 0.8
+        if [ -n "$SHIFU_TEST_SLOW_PROBE" ]; then sleep 0.8; fi
         echo "no server running on /private/tmp/tmux-501/isolated-test" >&2; exit 1
       fi
       for s in "$SHIFU_HOME"/sessions/*; do cat "$s/pane"; done
@@ -118,8 +135,16 @@ case " $* " in
     else
       printf '%%new @new\n'
     fi ;;
-  *" new-window "*) printf '@7 %%7\n' ;;
-  *" split-window "*) echo "create pane failed: pane too small" >&2; exit 1 ;;
+  *" new-window "*)
+    if [ "$(cat "$state")" = cold ]; then
+      n=$(( $(ls "$SHIFU_HOME/sessions" | wc -l | tr -d ' ') + 1 ))
+      mkdir "$SHIFU_HOME/sessions/window-$n"; echo "%$n 0 @$n 0" > "$SHIFU_HOME/sessions/window-$n/pane"
+      printf '@%s %%%s\n' "$n" "$n"
+    else
+      printf '@7 %%7\n'
+    fi ;;
+  *" split-window "*)
+    if [ -n "$SHIFU_TEST_SPLIT_FAILS" ]; then echo "create pane failed: pane too small" >&2; exit 1; fi ;;
   *" kill-window "*) echo "$*" >> "$SHIFU_HOME/killed.log" ;;
 esac
 "#;
@@ -163,7 +188,7 @@ fn session_records() {
         return scenario(&name);
     }
     let fx = Fixture::new("session-records");
-    for (name, list_panes) in [("query-fails", "fail"), ("query-fails-once", "fail-once"), ("no-server", "none"), ("release-own", "")] {
+    for (name, list_panes) in [("query-fails", "fail"), ("query-fails-once", "fail-once"), ("no-server", "none"), ("release-own", ""), ("abandoned", "cold")] {
         let home = fx.home(name, list_panes);
         let out = fx.child(name, &home).output().unwrap();
         assert!(out.status.success(), "{name}: {}\n{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
@@ -235,7 +260,7 @@ fn cli_launch_that_fails_after_its_pane_leaves_no_record() {
     for _ in 0..2 {
         let out = Command::new(env!("CARGO_BIN_EXE_shifu"))
             .args(["new", "sh", project.to_str().unwrap()])
-            .env("SHIFU_HOME", &home).env("SHIFU_SOCKET", "isolated-test").env("SHIFU_TMUX", &fx.tmux)
+            .env("SHIFU_TEST_SPLIT_FAILS", "1").env("SHIFU_HOME", &home).env("SHIFU_SOCKET", "isolated-test").env("SHIFU_TMUX", &fx.tmux)
             .env_remove("TMUX").env_remove("TMUX_PANE").env_remove("SHIFU_ID")
             .output().unwrap();
         assert!(!out.status.success());
@@ -247,4 +272,31 @@ fn cli_launch_that_fails_after_its_pane_leaves_no_record() {
     let killed = fs::read_to_string(home.join("killed.log")).unwrap();
     assert_eq!(killed.lines().count(), 2);
     assert!(killed.lines().all(|l| l.contains("@7")));
+}
+
+/// The same as `cold_start_race`, with the second launch made by `shifu new` (the CLI) on the same home and socket.
+#[test]
+fn cold_start_race_between_desktop_and_cli() {
+    if std::env::var_os("SHIFU_TEST_SESSION_RECORDS").is_some() {
+        return;
+    }
+    let fx = Fixture::new("cold-start-mixed");
+    let home = fx.home("launch", "cold");
+    let desktop = fx.child("launch", &home).env("SHIFU_TEST_SLOW_PROBE", "1")
+        .stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped()).spawn().unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(200));
+    let cli = Command::new(env!("CARGO_BIN_EXE_shifu"))
+        .args(["new", "sh", home.join("proj").to_str().unwrap()])
+        .env("SHIFU_HOME", &home).env("SHIFU_SOCKET", "isolated-test").env("SHIFU_TMUX", &fx.tmux)
+        .env_remove("TMUX").env_remove("TMUX_PANE").env_remove("SHIFU_ID")
+        .stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped()).spawn().unwrap();
+    for child in [desktop, cli] {
+        let out = child.wait_with_output().unwrap();
+        assert!(out.status.success(), "{}\n{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+    }
+    let load = |name: &str| -> Agent { serde_json::from_str(&fs::read_to_string(home.join("agents").join(format!("{name}.json"))).unwrap()).unwrap() };
+    for name in ["claude-proj", "sh-proj"] {
+        let record = load(name);
+        assert!(record.pane_id.is_some() && record.status != Status::Exited, "{name} was taken for lost: {record:?}");
+    }
 }
