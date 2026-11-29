@@ -215,6 +215,10 @@ fn write_conf(cfg: &Config) -> Res<()> {
 fn start_session(cfg: &Config, record: &Agent, launch: &str) -> Res<()> {
     write_conf(cfg)?;
     let tmux = Tmux::from_env();
+    // From the look at the panes until this launch's pane is on its record, no other launch on this socket may
+    // look: one that saw "no server" a moment before this session started it would otherwise take this agent for
+    // lost and clear it. Held over new-session only, which returns once the session exists.
+    let _starting = server_start_lock(cfg)?;
     forget_lost_panes(&tmux, &record.name)?;
     let mut cmd = tmux.server_command();
     cmd.args(new_session_args(&record.name, &record.cwd, launch));
@@ -224,6 +228,17 @@ fn start_session(cfg: &Config, record: &Agent, launch: &str) -> Res<()> {
     let _lock = agent::lock()?;
     let current = agent::load(&record.name)?.unwrap_or_else(|| record.clone());
     agent::save(&Agent { pane_id: Some(pane.to_string()), window_id: Some(window.to_string()), ..current })
+}
+
+/// Serializes launches on one tmux socket across processes (two app windows, the app and a hook); see
+/// `start_session`. Released when the file is dropped or the process dies.
+fn server_start_lock(cfg: &Config) -> Res<std::fs::File> {
+    std::fs::create_dir_all(&cfg.home).map_err(|e| format!("create {} failed: {e}", cfg.home.display()))?;
+    let path = cfg.home.join(format!(".tmux-start-{}.lock", session_name(&cfg.socket)));
+    let file = std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(&path)
+        .map_err(|e| format!("open {} failed: {e}", path.display()))?;
+    file.lock().map_err(|e| format!("lock {} failed: {e}", path.display()))?;
+    Ok(file)
 }
 
 /// With no pane left, the tmux server is gone (the Mac restarted, or tmux was killed) and the session about to be
@@ -240,8 +255,13 @@ fn forget_lost_panes(tmux: &Tmux, starting: &str) -> Res<()> {
         return Ok(());
     }
     let now = now_secs();
-    for lost in agent::list().0 {
-        if lost.name != starting && (lost.pane_id.is_some() || lost.status != Status::Exited) {
+    // Each record is read again under the agents lock: a hook may be writing it.
+    let _lock = agent::lock()?;
+    for name in agent::list().0.into_iter().map(|a| a.name).filter(|n| n != starting) {
+        let Some(lost) = agent::load(&name)? else { continue };
+        // Starting with no pane yet: another launch waiting for `server_start_lock`, which will give it its pane.
+        let launching = lost.pane_id.is_none() && lost.status == Status::Starting;
+        if !launching && (lost.pane_id.is_some() || lost.status != Status::Exited) {
             agent::save(&Agent { pane_id: None, window_id: None, status: Status::Exited, status_since: now, ..lost })?;
         }
     }

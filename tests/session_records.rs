@@ -89,6 +89,16 @@ state="$SHIFU_HOME/list-panes"
 case " $* " in
   *" list-panes "*)
     mode=$(cat "$state" 2>/dev/null)
+    if [ "$mode" = cold ]; then
+      # A real server: none until a session exists, then one live pane per session.
+      if [ -z "$(ls "$SHIFU_HOME/sessions")" ]; then
+        # The launcher that holds this answer while another starts the server (see `cold_start_race`).
+        [ -n "$SHIFU_TEST_SLOW_PROBE" ] && sleep 0.8
+        echo "no server running on /private/tmp/tmux-501/isolated-test" >&2; exit 1
+      fi
+      for s in "$SHIFU_HOME"/sessions/*; do cat "$s/pane"; done
+      exit 0
+    fi
     case "$mode" in
       fail) echo "server exited unexpectedly" >&2; exit 1 ;;
       fail-once) echo "%1 0 @1 0" > "$state"; echo "lost server" >&2; exit 1 ;;
@@ -101,7 +111,16 @@ case " $* " in
     sleep 0.2
     mkdir "$SHIFU_HOME/sessions/$session" 2>/dev/null || { echo "duplicate session: $session" >&2; exit 1; }
     echo "$session" >> "$SHIFU_HOME/new-session.log"
-    printf '%%new @new\n' ;;
+    if [ "$(cat "$state")" = cold ]; then
+      n=$(ls "$SHIFU_HOME/sessions" | wc -l | tr -d ' ')
+      echo "%$n 0 @$n 0" > "$SHIFU_HOME/sessions/$session/pane"
+      printf '%%%s @%s\n' "$n" "$n"
+    else
+      printf '%%new @new\n'
+    fi ;;
+  *" new-window "*) printf '@7 %%7\n' ;;
+  *" split-window "*) echo "create pane failed: pane too small" >&2; exit 1 ;;
+  *" kill-window "*) echo "$*" >> "$SHIFU_HOME/killed.log" ;;
 esac
 "#;
 
@@ -175,4 +194,57 @@ fn concurrent_launches_get_distinct_names() {
         .map(|e| serde_json::from_str(&fs::read_to_string(e.path()).unwrap()).unwrap()).collect();
     assert_eq!(records.len(), 4);
     assert!(records.iter().all(|r| r.pane_id.as_deref() == Some("%new")));
+}
+
+/// Launcher A gets tmux's genuine "no server" answer and holds it while launcher B starts the server and records
+/// its pane; then A goes on. A must not take B for lost (review #2, follow-up to item 1).
+#[test]
+fn cold_start_race() {
+    if std::env::var_os("SHIFU_TEST_SESSION_RECORDS").is_some() {
+        return;
+    }
+    let fx = Fixture::new("cold-start-race");
+    let home = fx.home("launch", "cold");
+    let mut slow = fx.child("launch", &home);
+    let a = slow.env("SHIFU_TEST_SLOW_PROBE", "1").stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped()).spawn().unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(200));
+    let b = fx.child("launch", &home).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped()).spawn().unwrap();
+    for child in [a, b] {
+        let out = child.wait_with_output().unwrap();
+        assert!(out.status.success(), "{}\n{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+    }
+    let load = |name: &str| -> Agent { serde_json::from_str(&fs::read_to_string(home.join("agents").join(format!("{name}.json"))).unwrap()).unwrap() };
+    for name in ["claude-proj", "claude-proj-2"] {
+        let record = load(name);
+        assert!(record.pane_id.is_some() && record.status != Status::Exited, "{name} was taken for lost: {record:?}");
+    }
+    assert_ne!(load("claude-proj").pane_id, load("claude-proj-2").pane_id);
+}
+
+/// `shifu new` whose window fails after its pane was recorded (the sidebar split): the window is rolled back and
+/// so is the record, and the next launch takes the same name (review #2, follow-up to item 2).
+#[test]
+fn cli_launch_that_fails_after_its_pane_leaves_no_record() {
+    if std::env::var_os("SHIFU_TEST_SESSION_RECORDS").is_some() {
+        return;
+    }
+    let fx = Fixture::new("cli-rollback");
+    let home = fx.home("cli", "");
+    let project = home.join("cat-demo");
+    fs::create_dir_all(&project).unwrap();
+    for _ in 0..2 {
+        let out = Command::new(env!("CARGO_BIN_EXE_shifu"))
+            .args(["new", "sh", project.to_str().unwrap()])
+            .env("SHIFU_HOME", &home).env("SHIFU_SOCKET", "isolated-test").env("SHIFU_TMUX", &fx.tmux)
+            .env_remove("TMUX").env_remove("TMUX_PANE").env_remove("SHIFU_ID")
+            .output().unwrap();
+        assert!(!out.status.success());
+        assert!(String::from_utf8_lossy(&out.stderr).contains("split") || String::from_utf8_lossy(&out.stderr).contains("pane"), "{}", String::from_utf8_lossy(&out.stderr));
+        let left: Vec<_> = fs::read_dir(home.join("agents")).unwrap().flatten()
+            .filter(|e| e.path().extension().is_some_and(|x| x == "json")).map(|e| e.file_name()).collect();
+        assert!(left.is_empty(), "records left behind: {left:?}");
+    }
+    let killed = fs::read_to_string(home.join("killed.log")).unwrap();
+    assert_eq!(killed.lines().count(), 2);
+    assert!(killed.lines().all(|l| l.contains("@7")));
 }

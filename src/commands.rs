@@ -252,7 +252,14 @@ pub fn open_agent_window(tmux: &Tmux, shifu: &str, record: &Agent, launch: &str)
     };
     if let Err(e) = finish() {
         // 半成品窗口留着只会让侧栏里多一个不能用的 agent
-        let _ = tmux.run(["kill-window", "-t", &window_id]);
+        if tmux.run(["kill-window", "-t", &window_id]).is_ok() {
+            // The window is gone: take its ids back off the record (if they are still ours) and say it exited, so
+            // a new launch's `agent::release` can remove it and a failed resume can be resumed again.
+            let _lock = agent::lock()?;
+            if let Some(current) = agent::load(name)?.filter(|c| c.pane_id.as_deref() == Some(pane_id.as_str())) {
+                agent::save(&Agent { pane_id: None, window_id: None, status: Status::Exited, status_since: now_secs(), ..current })?;
+            }
+        }
         return Err(format!("agent 窗口没建好（命令可能一启动就退出了）: {e}"));
     }
     Ok((window_id, pane_id))
