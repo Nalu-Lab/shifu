@@ -3,6 +3,15 @@
 # Output: target/release-package.noindex/Shifu-remote-v<version>-apple-silicon.zip and SHA256SUMS; with an updater key
 # (TAURI_SIGNING_PRIVATE_KEY or TAURI_SIGNING_PRIVATE_KEY_PATH, plus TAURI_SIGNING_PRIVATE_KEY_PASSWORD) also the in-app
 # updater's Shifu-remote-v<version>-apple-silicon.app.tar.gz, its .sig and latest.json.
+#
+# Signing (docs/RELEASING.md):
+#   SHIFU_RELEASE_IDENTITY  codesign identity; "-" or unset = ad-hoc. A "Developer ID Application: … (TEAMID)" identity
+#                           also gets Apple's secure timestamp, and its team id is built into the app (update.rs).
+#   SHIFU_NOTARY_KEY, SHIFU_NOTARY_KEY_ID, SHIFU_NOTARY_ISSUER
+#                           App Store Connect API key (.p8 path, key id, issuer id): with a Developer ID identity the
+#                           helper and the app are notarized and stapled before anything is packed. All three or none.
+# Every certificate signature uses the hardened runtime, inside out: the loose executables in Resources, the
+# Computer Use helper (signed and stapled before it is copied in), then Shifu.app with its entitlements.
 set -euo pipefail
 tag=${1:?usage: package.sh <tag, e.g. remote-v0.3.8-preview.1>}
 version=$(printf '%s' "$tag" | sed -E 's/^remote-v([0-9]+\.[0-9]+\.[0-9]+).*/\1/')
@@ -12,7 +21,7 @@ root=$(cd "$(dirname "$0")/../.." && pwd)
 name="Shifu-remote-v$version-apple-silicon"
 out="$root/target/release-package.noindex"
 pkg="$out/$name"
-rm -rf "$pkg" "$out/$name.zip" "$out/SHA256SUMS"
+rm -rf "$pkg" "$out/$name.zip" "$out/SHA256SUMS" "$out/notarization"
 mkdir -p "$pkg/bin" "$pkg/helpers" "$pkg/scripts" "$pkg/docs"
 
 # One fixed certificate for every release (imported by the release workflow) keeps macOS
@@ -20,15 +29,73 @@ mkdir -p "$pkg/bin" "$pkg/helpers" "$pkg/scripts" "$pkg/docs"
 identity=${SHIFU_RELEASE_IDENTITY:--}
 rm -f "$out"/*.app.tar.gz "$out"/*.app.tar.gz.sig "$out/latest.json"
 
+# Developer ID and notarization: a Developer ID identity names its team; notarizing needs one and all three key values.
+team=""
+if [[ $identity =~ ^Developer\ ID\ Application:.*\(([A-Z0-9]{10})\)$ ]]; then team=${BASH_REMATCH[1]}; fi
+notary_set=0
+for v in SHIFU_NOTARY_KEY SHIFU_NOTARY_KEY_ID SHIFU_NOTARY_ISSUER; do [ -n "${!v:-}" ] && notary_set=$((notary_set + 1)); done
+case "$notary_set" in
+  0) notarize=0 ;;
+  3) notarize=1
+     [ -n "$team" ] || { echo "Notarizing needs a Developer ID Application identity, not: $identity" >&2; exit 1; }
+     [ -f "$SHIFU_NOTARY_KEY" ] || { echo "SHIFU_NOTARY_KEY is not a file: $SHIFU_NOTARY_KEY" >&2; exit 1; } ;;
+  *) echo 'SHIFU_NOTARY_KEY, SHIFU_NOTARY_KEY_ID and SHIFU_NOTARY_ISSUER go together: set all three or none.' >&2; exit 1 ;;
+esac
+# The app's helper sync (update.rs) moves an installed helper from the old Shifu Release Signing certificate to
+# this team's signature, and only to this team's.
+if [ -n "$team" ]; then export SHIFU_APPLE_TEAM_ID="$team"; else unset SHIFU_APPLE_TEAM_ID; fi
+# Tauri notarizes by itself when it sees these; here notarization happens once, after the inside-out signing.
+unset APPLE_API_KEY APPLE_API_ISSUER APPLE_API_KEY_PATH APPLE_ID APPLE_PASSWORD APPLE_TEAM_ID
+if [ -n "$team" ]; then export SHIFU_SIGN_TIMESTAMP=1; else unset SHIFU_SIGN_TIMESTAMP; fi
+timestamp=--timestamp=none
+[ -n "$team" ] && timestamp=--timestamp
+
+# codesign with the hardened runtime, and the secure timestamp for Developer ID.
+sign() { /usr/bin/codesign --force --sign "$identity" --options runtime "$timestamp" "$@"; }
+is_macho() { file -b "$1" | grep -q '^Mach-O'; }
+
+# `xcrun notarytool submit --wait` for one zip; the log goes to target/release-package.noindex/notarization/.
+notarize_zip() {
+  local zip=$1 label=$2 result id status
+  mkdir -p "$out/notarization"
+  result=$(xcrun notarytool submit "$zip" --key "$SHIFU_NOTARY_KEY" --key-id "$SHIFU_NOTARY_KEY_ID" \
+    --issuer "$SHIFU_NOTARY_ISSUER" --wait --timeout 2h --output-format json) || true
+  printf '%s\n' "$result" > "$out/notarization/$label-submit.json"
+  id=$(python3 -c 'import json,sys; print(json.loads(sys.stdin.read() or "{}").get("id",""))' <<<"$result" 2>/dev/null || true)
+  status=$(python3 -c 'import json,sys; print(json.loads(sys.stdin.read() or "{}").get("status",""))' <<<"$result" 2>/dev/null || true)
+  if [ -n "$id" ]; then
+    xcrun notarytool log "$id" --key "$SHIFU_NOTARY_KEY" --key-id "$SHIFU_NOTARY_KEY_ID" \
+      --issuer "$SHIFU_NOTARY_ISSUER" "$out/notarization/$label-log.json" >/dev/null 2>&1 || true
+  fi
+  if [ "$status" != Accepted ]; then
+    echo "Notarization of $label: ${status:-no answer} (submission ${id:-none})." >&2
+    [ -f "$out/notarization/$label-log.json" ] && cat "$out/notarization/$label-log.json" >&2
+    printf '%s\n' "$result" >&2
+    exit 1
+  fi
+  echo "Notarized $label (submission $id)." >&2
+}
+
 # Computer Use helper first: Shifu.app carries a copy (Resources/helpers) so that an in-app update can refresh an
 # installed helper too (app/src-tauri/src/update.rs). The bundle folder is emptied again afterwards, so a later
-# local build does not pick up this copy.
+# local build does not pick up this copy. A notarized helper is stapled here, before it is copied anywhere, so the
+# copy in Shifu.app, the zip's helpers/ and an installed one are the same bytes.
+helper="$root/target/computer-use.noindex/Shifu Computer Use.app"
 SHIFU_SIGNING_IDENTITY="$identity" bash "$root/native/computer-use-macos/build-app.sh" >/dev/null
+if [ "$notarize" = 1 ]; then
+  helper_zip="$out/notarization/helper.zip"
+  mkdir -p "$out/notarization"
+  ditto -c -k --keepParent --norsrc "$helper" "$helper_zip"
+  notarize_zip "$helper_zip" helper
+  xcrun stapler staple "$helper"
+  xcrun stapler validate "$helper"
+  rm -f "$helper_zip"
+fi
 helpers_bundle="$root/app/src-tauri/helpers-bundle"
 clear_helpers() { find "$helpers_bundle" -mindepth 1 -maxdepth 1 ! -name README.md -exec rm -rf {} +; }
 trap clear_helpers EXIT
 clear_helpers
-ditto "$root/target/computer-use.noindex/Shifu Computer Use.app" "$helpers_bundle/Shifu Computer Use.app"
+ditto "$helper" "$helpers_bundle/Shifu Computer Use.app"
 
 # Desktop app (prepare-desktop.sh, run by tauri, builds the frontend and the bundled remote relay).
 APPLE_SIGNING_IDENTITY="$identity" npm --prefix "$root/app" run build:desktop -- --config "{\"version\":\"$version\"}"
@@ -38,13 +105,59 @@ app="$cache/release/bundle/macos/Shifu.app"
 [ -d "$app" ] || app=""
 [ -n "$app" ] || { echo 'Shifu.app not found after build' >&2; exit 1; }
 ditto "$app" "$pkg/Shifu.app"
+clear_helpers
 [ "$(/usr/libexec/PlistBuddy -c 'Print CFBundleShortVersionString' "$pkg/Shifu.app/Contents/Info.plist")" = "$version" ]
 [ -x "$pkg/Shifu.app/Contents/Resources/helpers/Shifu Computer Use.app/Contents/MacOS/shifu-computer-use-macos" ]
 # The bundled tmux runs with macOS's own libraries only (no Homebrew).
 "$pkg/Shifu.app/Contents/Resources/bin/tmux" -V >/dev/null
 if otool -L "$pkg/Shifu.app/Contents/Resources/bin/tmux" | tail -n +2 | awk '{print $1}' | grep -vE '^(/usr/lib/|/System/)' | grep -q .; then echo 'bundled tmux links outside macOS' >&2; exit 1; fi
+
+# Inside out: Tauri signs the app bundle but leaves the executables in Resources (CLI, tmux, remote relay) with the
+# linker's ad-hoc signature, which notarization refuses. The helper keeps its own (stapled) signature.
+if [ "$identity" != - ]; then
+  while IFS= read -r -d '' f; do
+    if is_macho "$f"; then sign "$f"; fi
+  done < <(find "$pkg/Shifu.app/Contents/Resources" -path '*/helpers/*.app' -prune -o -type f -print0)
+  sign --entitlements "$root/app/src-tauri/entitlements/Shifu.entitlements" "$pkg/Shifu.app"
+fi
 /usr/bin/codesign --verify --deep --strict "$pkg/Shifu.app"
-clear_helpers
+
+# Matching CLI for terminal use (the app already carries one, so installing it is optional): the same signed bytes
+# as the app's, so notarizing the app covers them too. The same tmux as the app's, so the terminal CLI also works
+# on a Mac without one.
+install -m 755 "$pkg/Shifu.app/Contents/Resources/bin/shifu" "$pkg/bin/shifu"
+install -m 755 "$pkg/Shifu.app/Contents/Resources/bin/tmux" "$pkg/bin/tmux"
+# shifu web looks for web/cli.mjs next to the CLI; ship it with its one pinned dependency (pure JS).
+mkdir -p "$pkg/bin/web"
+cp "$root"/web/*.mjs "$root/web/package.json" "$root/web/package-lock.json" "$pkg/bin/web/"
+npm --prefix "$pkg/bin/web" ci --ignore-scripts --omit=dev --no-audit --no-fund >/dev/null
+# Should a dependency ever bring native code, it is signed like the rest (and notarized with the app below).
+if [ "$identity" != - ]; then
+  while IFS= read -r -d '' f; do
+    if is_macho "$f"; then sign "$f"; fi
+  done < <(find "$pkg/bin/web" -type f -print0)
+fi
+# Optional Computer Use helper, the same (stapled) copy as the app's.
+ditto "$helper" "$pkg/helpers/Shifu Computer Use.app"
+
+# Notarize Shifu.app together with the loose executables in bin/, then staple the app. The zip and the updater
+# package below are made from this stapled app.
+if [ "$notarize" = 1 ]; then
+  app_zip="$out/notarization/app.zip"
+  stage="$out/notarization/app"
+  rm -rf "$stage" && mkdir -p "$stage"
+  ditto "$pkg/Shifu.app" "$stage/Shifu.app"
+  ditto "$pkg/bin" "$stage/bin"
+  ditto -c -k --keepParent --norsrc "$stage" "$app_zip"
+  notarize_zip "$app_zip" app
+  rm -rf "$stage" "$app_zip"
+  xcrun stapler staple "$pkg/Shifu.app"
+  xcrun stapler validate "$pkg/Shifu.app"
+  xcrun stapler validate "$pkg/Shifu.app/Contents/Resources/helpers/Shifu Computer Use.app"
+  spctl -a -vv --type exec "$pkg/Shifu.app"
+  spctl -a -vv --type exec "$pkg/helpers/Shifu Computer Use.app"
+fi
+/usr/bin/codesign --verify --deep --strict "$pkg/Shifu.app"
 
 # In-app updater package: the same signed Shifu.app as a .tar.gz (top folder Shifu.app, no macOS metadata files),
 # signed with the updater key for this version, and the latest.json that names it.
@@ -57,17 +170,6 @@ else
   echo 'No updater key (TAURI_SIGNING_PRIVATE_KEY); building without the in-app update package.' >&2
 fi
 
-# Matching CLI for terminal use (the app already carries one, so installing it is optional) and optional Computer Use helper (signed with the same identity, not notarized).
-cargo build --locked --release --manifest-path "$root/Cargo.toml" --bin shifu
-install -m 755 "$root/target/release/shifu" "$pkg/bin/shifu"
-# The same tmux as the app's, so the terminal CLI also works on a Mac without one.
-install -m 755 "$pkg/Shifu.app/Contents/Resources/bin/tmux" "$pkg/bin/tmux"
-# shifu web looks for web/cli.mjs next to the CLI; ship it with its one pinned dependency (pure JS).
-mkdir -p "$pkg/bin/web"
-cp "$root"/web/*.mjs "$root/web/package.json" "$root/web/package-lock.json" "$pkg/bin/web/"
-npm --prefix "$pkg/bin/web" ci --ignore-scripts --omit=dev --no-audit --no-fund >/dev/null
-ditto "$root/target/computer-use.noindex/Shifu Computer Use.app" "$pkg/helpers/Shifu Computer Use.app"
-
 cp "$root/scripts/autopilot.py" "$pkg/scripts/"
 for doc in AUTOPILOT BROWSER-USE BUILD-CACHE COMPUTER-USE INSTALL INSTALL.en REMOTE-RELAY REMOTE-RELAY.en STEPFUN WEB-POOL; do
   cp "$root/docs/$doc.md" "$pkg/docs/"
@@ -78,6 +180,8 @@ cp "$root/LICENSE" "$root/THIRD_PARTY_NOTICES.md" "$pkg/"
 commit=$(git -C "$root" rev-parse HEAD)
 signature=ad-hoc
 [ "$identity" != - ] && signature="certificate: $identity"
+notarized=false
+[ "$notarize" = 1 ] && notarized=true
 built_by=local
 [ -n "${GITHUB_RUN_ID:-}" ] && built_by="GitHub Actions run $GITHUB_RUN_ID"
 cat > "$pkg/BUILD-INFO.json" <<JSON
@@ -88,7 +192,8 @@ cat > "$pkg/BUILD-INFO.json" <<JSON
   "source_tree": "$(git -C "$root" rev-parse 'HEAD^{tree}')",
   "platform": "macOS-arm64",
   "signature": "$signature",
-  "notarized": false,
+  "hardened_runtime": $([ "$identity" != - ] && echo true || echo false),
+  "notarized": $notarized,
   "built_by": "$built_by",
   "built_at_utc": "$(date -u +%Y-%m-%dT%H:%M:%SZ)",
   "included": ["Shifu.app (with the matching CLI at Contents/Resources/bin/shifu and Computer Use helper at Contents/Resources/helpers)", "tmux at Contents/Resources/bin/tmux and bin/tmux (used when no tmux is installed)", "bin/shifu (optional, for terminal use)", "helpers/Shifu Computer Use.app", "scripts/autopilot.py", "public instructions and licenses"],

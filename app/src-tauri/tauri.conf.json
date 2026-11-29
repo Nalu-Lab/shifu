@@ -53,7 +53,9 @@
       "icons/icon.png"
     ],
     "macOS": {
-      "signingIdentity": "-"
+      "signingIdentity": "-",
+      "hardenedRuntime": true,
+      "entitlements": "entitlements/Shifu.entitlements"
     },
     "resources": {
       "remote-bundle/": "remote/",
