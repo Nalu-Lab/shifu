@@ -57,11 +57,14 @@ pub fn parse_ps_line(line: &str, now: SystemTime) -> Option<Proc> {
     Some(Proc { pid, ppid, started, command })
 }
 
-fn is_browser_helper(command: &str) -> bool {
-    command.contains("/.shifu/")
+/// Helpers that hold no chat: browser daemons, and the Computer Use helper (signed like the app, so an old copy
+/// asks for permission under the old signature too). Each starts again when next used.
+fn is_helper(command: &str) -> bool {
+    let browser = command.contains("/.shifu/")
         && ["playwright", "browser.cjs", "chrome-session"].iter().any(|k| command.contains(k))
         // Started by Chrome for the extension, not by Shifu.
-        && !command.contains("native-host")
+        && !command.contains("native-host");
+    browser || command.contains("Shifu Computer Use.app/")
 }
 
 /// What to do, given the processes, whether the signature is known to have changed (`None`: no record yet),
@@ -76,7 +79,7 @@ pub fn plan(procs: &[Proc], changed: Option<bool>, installed_at: SystemTime, ter
     // A known change makes everything running stale; with no record, only what predates this install.
     let stale = |p: &Proc| changed == Some(true) || p.started < installed_at;
     for p in procs.iter().filter(|p| stale(p)) {
-        if p.ppid == 1 && is_browser_helper(&p.command) {
+        if p.ppid == 1 && is_helper(&p.command) {
             out.stop.push(p.pid);
         } else if p.command.contains("shifu-remote serve") {
             out.restart_remote = true;
@@ -149,7 +152,7 @@ fn act(p: &Plan) {
         unsafe { libc::kill(*pid, libc::SIGTERM) };
     }
     if !p.stop.is_empty() {
-        eprintln!("shifu-app: stopped {} browser helper(s) left by an older build; agent browser sessions in them end", p.stop.len());
+        eprintln!("shifu-app: stopped {} helper(s) left by an older build; agent browser sessions in them end", p.stop.len());
     }
     if p.restart_remote {
         let uid = unsafe { libc::getuid() };
@@ -256,13 +259,16 @@ mod tests {
             // Chrome's extension host, and a chat's own child: never touched.
             proc(15, 44555, 100, "node /Users/u/.shifu/browser-component/runtime/native-host.mjs chrome-extension://x"),
             proc(16, 10, 100, "/Users/u/.shifu/remote/bin/shifu-remote mcp"),
+            proc(17, 1, 500, "/Users/u/Applications/Shifu Computer Use.app/Contents/MacOS/shifu-computer-use-macos --agent /tmp/x"),
+            // Another vendor's helper with a similar name: not ours.
+            proc(18, 1, 100, "/Applications/Orca.app/Contents/Resources/Orca Computer Use.app/Contents/MacOS/orca-computer-use-macos"),
         ]
     }
 
     #[test]
     fn with_no_record_everything_from_before_the_install_is_handled_at_once() {
         let p = plan(&leftovers(), None, at(1000), Some(10), false);
-        assert_eq!(p, Plan { stop: vec![12, 13, 14], restart_remote: true, old_terminal_server: true });
+        assert_eq!(p, Plan { stop: vec![12, 13, 14, 17], restart_remote: true, old_terminal_server: true });
     }
 
     #[test]
@@ -281,7 +287,7 @@ mod tests {
     #[test]
     fn a_known_change_makes_running_helpers_stale_even_after_the_install_time() {
         let p = plan(&leftovers(), Some(true), at(0), Some(10), false);
-        assert_eq!(p.stop, vec![12, 13, 14]);
+        assert_eq!(p.stop, vec![12, 13, 14, 17]);
         assert!(p.restart_remote && p.old_terminal_server);
     }
 
