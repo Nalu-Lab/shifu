@@ -16,7 +16,7 @@ use tokio_tungstenite::{
 type Result<T> = super::Result<T>;
 type Socket = WebSocketStream<MaybeTlsStream<tokio::net::TcpStream>>;
 
-pub const HELP: &str = "控制已配对的远端 Mac（不改动本机 Shifu 窗口）\n\nshifu remote macs                                   列出桌面 App 已保存的远端 Mac\nshifu remote agents [--all] [--json]                列出远端会话及状态（--all 含已退出的）\nshifu remote new 项目 [claude|codex]                在远端已有项目里新开一个会话\nshifu remote tell 会话 文字… [--done [秒]]          发文字并回车；--done 等它停下再返回屏幕（- 表示从标准输入读）\nshifu remote keys 会话 键… [--done [秒]]            按键：enter esc tab up down left right space backspace ctrl-c，或单个字符\nshifu remote wait 会话… [--all] [--timeout 秒]      等会话停下（等你回复、待批准或退出）再返回屏幕；已停着的立即返回；默认任一个停下就返回\nshifu remote read 会话 [--wait 秒]                  读取远端会话当前屏幕\nshifu remote close 会话                             让该会话里的 Agent 退出\nshifu remote mcp                                    以 MCP 服务（stdio）提供以上能力\n\n通用：--mac 名称，或 --mac id:主机ID（只保存一台时可省略；同名的几台用 shifu remote macs 第三列的 id:…）。会话可写名字（claude-Workspace-7）或标题。";
+pub const HELP: &str = "控制已配对的远端 Mac（不改动本机 Shifu 窗口）\n\nshifu remote macs                                   列出桌面 App 已保存的远端 Mac\nshifu remote agents [--all] [--json]                列出远端会话及状态（--all 含已退出的）\nshifu remote new 项目 [claude|codex]                在远端已有项目里新开一个会话\nshifu remote tell 会话 文字… [--done [秒]]          发文字并回车；--done 等它停下再返回屏幕（- 表示从标准输入读）\nshifu remote keys 会话 键… [--done [秒]]            按键：enter esc tab up down left right space backspace ctrl-c，或单个字符\nshifu remote wait 会话… [--all] [--timeout 秒]      等会话停下（等你回复、待批准或退出）再返回屏幕；已停着的立即返回；默认任一个停下就返回\nshifu remote read 会话 [--wait 秒]                  读取远端会话当前屏幕\nshifu remote close 会话                             让该会话里的 Agent 退出\nshifu remote mcp                                    以 MCP 服务（stdio）提供以上能力\n\n通用：--mac 名称 或 --mac-id 主机ID（只保存一台时都可省略；同名的几台用 --mac-id，ID 见 shifu remote macs 第三列，写前 6 位以上即可）。会话可写名字（claude-Workspace-7）或标题。";
 
 #[derive(Deserialize)]
 struct Credential {
@@ -60,38 +60,46 @@ fn load() -> Result<Vec<Mac>> {
     Ok(macs)
 }
 
-fn pick(selector: Option<&str>) -> Result<Mac> {
+fn pick(name: Option<&str>, id: Option<&str>) -> Result<Mac> {
     let mut macs = load()?;
-    let index = select(&macs, selector)?;
+    let index = select(&macs, name, id)?;
     Ok(macs.swap_remove(index))
 }
 
-/// Which saved Mac `--mac` means. A plain value is a name, and must be the name of exactly one Mac. `id:` and a
-/// host id (as `shifu remote macs` prints it), or a prefix of at least 6 characters only one has, is that Mac.
-/// The two never mix: a name that looks like another Mac's id still means the Mac with that name.
-fn select(macs: &[Mac], selector: Option<&str>) -> Result<usize> {
-    let listing = |found: &mut dyn Iterator<Item = &Mac>| found.map(|m| format!("{}（id:{}）", m.name, m.host)).collect::<Vec<_>>().join("、");
-    let Some(selector) = selector.map(str::trim).filter(|s| !s.is_empty()) else {
-        return match macs.len() {
-            1 => Ok(0),
-            0 => Err("还没有保存远端 Mac，请先在桌面 Shifu 的「远程连接」里配对".into()),
-            _ => Err(format!("保存了多台远端 Mac，请用 --mac 名称 或 --mac id:主机ID 指定：{}", listing(&mut macs.iter()))),
-        };
-    };
-    let found: Vec<usize> = match selector.strip_prefix("id:").map(str::trim) {
-        Some(id) => {
-            let id = id.to_ascii_lowercase();
+/// Which saved Mac the command means. `--mac` (MCP `mac`) is a name, exactly as saved, and must belong to one
+/// Mac only; `--mac-id` (`mac_id`) is a host id as `shifu remote macs` prints it, or a prefix of at least 6
+/// characters that only one has. Separate options, so a name can never be read as an id or the other way round.
+/// Given neither, the only saved Mac; given an empty value, an error (an unset shell variable is not "default").
+fn select(macs: &[Mac], name: Option<&str>, id: Option<&str>) -> Result<usize> {
+    let listing = |found: &mut dyn Iterator<Item = &Mac>| found.map(|m| format!("{}（--mac-id {}）", m.name, m.host)).collect::<Vec<_>>().join("、");
+    let found: Vec<usize> = match (name, id) {
+        (Some(_), Some(_)) => return Err("--mac 和 --mac-id 只能给一个".into()),
+        (None, None) => {
+            return match macs.len() {
+                1 => Ok(0),
+                0 => Err("还没有保存远端 Mac，请先在桌面 Shifu 的「远程连接」里配对".into()),
+                _ => Err(format!("保存了多台远端 Mac，请用 --mac 名称 或 --mac-id 主机ID 指定：{}", listing(&mut macs.iter()))),
+            };
+        }
+        (Some(name), None) => {
+            if name.trim().is_empty() {
+                return Err("--mac 是空的：写远端 Mac 的名称，或不给 --mac（只保存一台时）".into());
+            }
+            macs.iter().enumerate().filter(|(_, m)| m.name == name).map(|(i, _)| i).collect()
+        }
+        (None, Some(id)) => {
+            let id = id.trim().to_ascii_lowercase();
             if id.len() < 6 || !hex(&id, id.len()) {
-                return Err(format!("{selector:?} 不是主机 ID：id: 后面写 shifu remote macs 列出的 ID，至少 6 位"));
+                return Err(format!("{id:?} 不是主机 ID：--mac-id 写 shifu remote macs 第三列的 ID，至少 6 位"));
             }
             macs.iter().enumerate().filter(|(_, m)| m.host.to_ascii_lowercase().starts_with(&id)).map(|(i, _)| i).collect()
         }
-        None => macs.iter().enumerate().filter(|(_, m)| m.name == selector).map(|(i, _)| i).collect(),
     };
+    let asked = name.or(id).unwrap_or_default();
     match found[..] {
         [one] => Ok(one),
-        [] => Err(format!("没有对得上 {selector:?} 的远端 Mac。已保存：{}", listing(&mut macs.iter()))),
-        _ => Err(format!("有 {} 台远端 Mac 都对得上 {selector:?}，请改用 --mac id:主机ID：{}", found.len(), listing(&mut found.iter().map(|&i| &macs[i])))),
+        [] => Err(format!("没有对得上 {asked:?} 的远端 Mac。已保存：{}", listing(&mut macs.iter()))),
+        _ => Err(format!("有 {} 台远端 Mac 都对得上 {asked:?}，请改用 --mac-id：{}", found.len(), listing(&mut found.iter().map(|&i| &macs[i])))),
     }
 }
 
@@ -289,6 +297,7 @@ fn text(screen: &Option<vt100::Parser>) -> String {
 #[derive(Default)]
 struct Options {
     mac: Option<String>,
+    mac_id: Option<String>,
     json: bool,
     wait: f64,
     done: Option<f64>,
@@ -305,7 +314,8 @@ fn options(args: &[String]) -> Result<Options> {
     let seconds = |v: Option<&String>, max: f64, flag: &str| v.and_then(|v| v.parse().ok()).filter(|v: &f64| (0.0..=max).contains(v)).ok_or(format!("{flag} 需要 0 到 {max} 之间的秒数"));
     while let Some(arg) = iter.next() {
         match arg.as_str() {
-            "--mac" => o.mac = Some(iter.next().ok_or("--mac 缺少名称或 id:主机ID")?.clone()),
+            "--mac" => o.mac = Some(iter.next().ok_or("--mac 缺少名称")?.clone()),
+            "--mac-id" => o.mac_id = Some(iter.next().ok_or("--mac-id 缺少主机 ID")?.clone()),
             "--json" => o.json = true,
             "--all" => o.all = true,
             "--wait" => o.wait = seconds(iter.next(), 60.0, "--wait")?,
@@ -351,9 +361,9 @@ pub fn run(command: &str, args: &[String]) -> Result<()> {
 
 fn execute(command: &str, o: &Options) -> Result<String> {
     if command == "macs" {
-        return Ok(load()?.iter().map(|m| format!("{}\t{}\tid:{}", m.name, m.relay, m.host)).collect::<Vec<_>>().join("\n"));
+        return Ok(load()?.iter().map(|m| format!("{}\t{}\t{}", m.name, m.relay, m.host)).collect::<Vec<_>>().join("\n"));
     }
-    let mac = pick(o.mac.as_deref())?;
+    let mac = pick(o.mac.as_deref(), o.mac_id.as_deref())?;
     tokio::runtime::Runtime::new().map_err(|e| e.to_string())?.block_on(async move {
         let mut link = Link::open(&mac).await?;
         let result = act(&mut link, command, o).await;
@@ -523,16 +533,17 @@ async fn act(link: &mut Link, command: &str, o: &Options) -> Result<String> {
 
 fn tools() -> Value {
     let session = json!({"type": "string", "description": "会话名（如 claude-Workspace-7）或完整标题"});
-    let mac = json!({"type": "string", "description": "远端 Mac 名称，或 id:主机ID（shifu remote macs 第三列）；只保存一台时可省略；同名的几台要用 id:主机ID"});
+    let mac = json!({"type": "string", "description": "远端 Mac 名称（与保存的完全一致）；只保存一台时可省略；同名的几台改用 mac_id"});
+    let mac_id = json!({"type": "string", "description": "远端 Mac 的主机 ID（shifu remote macs 第三列，或其中只属于一台的前 6 位以上）；不要和 mac 同时给"});
     let done = json!({"type": "number", "description": "等会话停下（等回复、待批准或退出）的最长秒数；给了就等它做完再返回屏幕"});
     json!([
-        {"name": "remote_agents", "description": "列出远端 Mac 上的会话：名字、状态、任务、标题。默认不含已退出的。", "inputSchema": {"type": "object", "properties": {"include_exited": {"type": "boolean"}, "mac": mac}}},
-        {"name": "remote_read", "description": "读取远端会话当前一屏的文字。", "inputSchema": {"type": "object", "properties": {"session": session, "mac": mac}, "required": ["session"]}},
-        {"name": "remote_tell", "description": "给远端会话发一段文字并回车（回答它的追问也用这个）。给 done_seconds 时，等它做完停下再返回结果屏幕，无需轮询。", "inputSchema": {"type": "object", "properties": {"session": session, "text": {"type": "string"}, "done_seconds": done, "mac": mac}, "required": ["session", "text"]}},
-        {"name": "remote_keys", "description": "在远端会话里按键，用于确认框或选项：enter esc tab up down left right space backspace ctrl-c，或单个字符如 1、y。", "inputSchema": {"type": "object", "properties": {"session": session, "keys": {"type": "array", "items": {"type": "string"}}, "done_seconds": done, "mac": mac}, "required": ["session", "keys"]}},
-        {"name": "remote_wait", "description": "等一个或多个远端会话停下再返回它们的屏幕；已停着的立即返回。刚发完消息请改用 remote_tell 的 done_seconds。默认任一个停下就返回，all=true 时等全部。", "inputSchema": {"type": "object", "properties": {"sessions": {"type": "array", "items": {"type": "string"}}, "all": {"type": "boolean"}, "timeout_seconds": {"type": "number"}, "mac": mac}, "required": ["sessions"]}},
-        {"name": "remote_new", "description": "在远端已登记的项目里新开一个 Claude 或 Codex 会话，返回会话名。", "inputSchema": {"type": "object", "properties": {"project": {"type": "string"}, "kind": {"type": "string", "enum": ["claude", "codex"]}, "mac": mac}, "required": ["project"]}},
-        {"name": "remote_close", "description": "让远端会话里的 Agent 退出。", "inputSchema": {"type": "object", "properties": {"session": session, "mac": mac}, "required": ["session"]}}
+        {"name": "remote_agents", "description": "列出远端 Mac 上的会话：名字、状态、任务、标题。默认不含已退出的。", "inputSchema": {"type": "object", "properties": {"include_exited": {"type": "boolean"}, "mac": mac, "mac_id": mac_id}}},
+        {"name": "remote_read", "description": "读取远端会话当前一屏的文字。", "inputSchema": {"type": "object", "properties": {"session": session, "mac": mac, "mac_id": mac_id}, "required": ["session"]}},
+        {"name": "remote_tell", "description": "给远端会话发一段文字并回车（回答它的追问也用这个）。给 done_seconds 时，等它做完停下再返回结果屏幕，无需轮询。", "inputSchema": {"type": "object", "properties": {"session": session, "text": {"type": "string"}, "done_seconds": done, "mac": mac, "mac_id": mac_id}, "required": ["session", "text"]}},
+        {"name": "remote_keys", "description": "在远端会话里按键，用于确认框或选项：enter esc tab up down left right space backspace ctrl-c，或单个字符如 1、y。", "inputSchema": {"type": "object", "properties": {"session": session, "keys": {"type": "array", "items": {"type": "string"}}, "done_seconds": done, "mac": mac, "mac_id": mac_id}, "required": ["session", "keys"]}},
+        {"name": "remote_wait", "description": "等一个或多个远端会话停下再返回它们的屏幕；已停着的立即返回。刚发完消息请改用 remote_tell 的 done_seconds。默认任一个停下就返回，all=true 时等全部。", "inputSchema": {"type": "object", "properties": {"sessions": {"type": "array", "items": {"type": "string"}}, "all": {"type": "boolean"}, "timeout_seconds": {"type": "number"}, "mac": mac, "mac_id": mac_id}, "required": ["sessions"]}},
+        {"name": "remote_new", "description": "在远端已登记的项目里新开一个 Claude 或 Codex 会话，返回会话名。", "inputSchema": {"type": "object", "properties": {"project": {"type": "string"}, "kind": {"type": "string", "enum": ["claude", "codex"]}, "mac": mac, "mac_id": mac_id}, "required": ["project"]}},
+        {"name": "remote_close", "description": "让远端会话里的 Agent 退出。", "inputSchema": {"type": "object", "properties": {"session": session, "mac": mac, "mac_id": mac_id}, "required": ["session"]}}
     ])
 }
 
@@ -540,7 +551,13 @@ fn call(name: &str, args: &Value) -> Result<String> {
     let s = |k: &str| args[k].as_str().map(str::to_string);
     let list = |k: &str| args[k].as_array().map(|a| a.iter().filter_map(|v| v.as_str().map(str::to_string)).collect::<Vec<_>>()).unwrap_or_default();
     let seconds = |k: &str| args[k].as_f64().map(|v| v.clamp(1.0, DONE_LIMIT));
-    let mut o = Options { mac: s("mac"), wait: 2.0, ..Default::default() };
+    // Present but not a string is a mistake, not "no Mac given".
+    let text = |k: &str| match &args[k] {
+        Value::Null => Ok(None),
+        Value::String(v) => Ok(Some(v.clone())),
+        _ => Err(format!("参数 {k} 要是字符串")),
+    };
+    let mut o = Options { mac: text("mac")?, mac_id: text("mac_id")?, wait: 2.0, ..Default::default() };
     let need = |k: &str| s(k).ok_or(format!("缺少参数 {k}"));
     let command = match name {
         "remote_agents" => { o.all = args["include_exited"].as_bool().unwrap_or(false); "agents" }
@@ -608,30 +625,34 @@ mod tests {
     #[test]
     fn two_macs_with_the_default_name_are_told_apart_by_host_id() {
         let macs = [saved("远程 Mac", 'a'), saved("远程 Mac", 'b'), saved("Office", 'c')];
-        let err = select(&macs, Some("远程 Mac")).unwrap_err();
-        assert!(err.contains("2 台") && err.contains(&format!("id:{}", "a".repeat(32))) && err.contains(&format!("id:{}", "b".repeat(32))), "{err}");
-        assert_eq!(select(&macs, Some(&format!("id:{}", "b".repeat(32)))).unwrap(), 1);
-        assert_eq!(select(&macs, Some(&format!("id:{}", "B".repeat(32)))).unwrap(), 1);
-        assert_eq!(select(&macs, Some("id:bbbbbb")).unwrap(), 1);
-        assert!(select(&macs, Some("id:bbb")).unwrap_err().contains("至少 6 位"));
-        assert!(select(&macs, Some("id:Office")).is_err());
-        assert_eq!(select(&macs, Some("Office")).unwrap(), 2);
-        assert!(select(&macs, None).unwrap_err().contains("--mac"));
-        assert!(select(&macs, Some("加州 Mac")).unwrap_err().contains("没有对得上"));
-        assert_eq!(select(&macs[2..], None).unwrap(), 0);
+        let name = |n: &str| select(&macs, Some(n), None);
+        let id = |i: &str| select(&macs, None, Some(i));
+        let err = name("远程 Mac").unwrap_err();
+        assert!(err.contains("2 台") && err.contains(&format!("--mac-id {}", "a".repeat(32))) && err.contains(&format!("--mac-id {}", "b".repeat(32))), "{err}");
+        assert_eq!(id(&"b".repeat(32)).unwrap(), 1);
+        assert_eq!(id(&"B".repeat(32)).unwrap(), 1);
+        assert_eq!(id("bbbbbb").unwrap(), 1);
+        assert!(id("bbb").unwrap_err().contains("至少 6 位"));
+        assert!(id("Office").is_err());
+        assert_eq!(name("Office").unwrap(), 2);
+        assert!(select(&macs, None, None).unwrap_err().contains("--mac"));
+        assert!(select(&macs, Some("Office"), Some("cccccc")).unwrap_err().contains("只能给一个"));
+        assert!(name("加州 Mac").unwrap_err().contains("没有对得上"));
+        assert_eq!(select(&macs[2..], None, None).unwrap(), 0);
         let shared_prefix = [saved("x", 'a'), Mac { host: format!("{}{}", "a".repeat(8), "f".repeat(24)), ..saved("y", 'a') }];
-        assert!(select(&shared_prefix, Some("id:aaaaaaaa")).unwrap_err().contains("2 台"));
+        assert!(select(&shared_prefix, None, Some("aaaaaaaa")).unwrap_err().contains("2 台"));
     }
 
     #[test]
-    fn a_name_that_looks_like_another_macs_id_still_means_the_named_mac() {
-        // Mac A is named with Mac B's full id; Mac C with B's six-character prefix.
+    fn names_and_host_ids_never_stand_for_each_other() {
+        // A is named with B's full id, C with B's prefix, D with the old `id:` spelling of it.
         let b = saved("Lab", 'b');
-        let macs = [saved(&b.host, 'a'), b, saved("bbbbbb", 'c')];
-        assert_eq!(select(&macs, Some(&"b".repeat(32))).unwrap(), 0, "the plain value is A's name");
-        assert_eq!(select(&macs, Some(&format!("id:{}", "b".repeat(32)))).unwrap(), 1);
-        assert_eq!(select(&macs, Some("bbbbbb")).unwrap(), 2, "the plain value is C's name");
-        assert_eq!(select(&macs, Some("id:bbbbbb")).unwrap(), 1);
+        let macs = [saved(&b.host, 'a'), b, saved("bbbbbb", 'c'), saved("id:bbbbbb", 'd')];
+        assert_eq!(select(&macs, Some(&"b".repeat(32)), None).unwrap(), 0);
+        assert_eq!(select(&macs, None, Some(&"b".repeat(32))).unwrap(), 1);
+        assert_eq!(select(&macs, Some("bbbbbb"), None).unwrap(), 2);
+        assert_eq!(select(&macs, None, Some("bbbbbb")).unwrap(), 1);
+        assert_eq!(select(&macs, Some("id:bbbbbb"), None).unwrap(), 3, "a saved name that starts with id: is still a name");
     }
 
     #[test]
@@ -641,6 +662,18 @@ mod tests {
         assert!(!o.json);
         assert_eq!(o.rest, ["claude-1", "你好", "--json"]);
         assert!(options(&["--wait".into(), "99".into()]).is_err());
+    }
+
+    #[test]
+    fn an_explicit_empty_mac_is_an_error_even_with_one_saved() {
+        let one = [saved("Office", 'c')];
+        assert!(select(&one, Some(""), None).unwrap_err().contains("空"));
+        assert!(select(&one, Some("  "), None).is_err());
+        assert!(select(&one, None, Some("")).is_err());
+        assert_eq!(select(&one, None, None).unwrap(), 0);
+        let o = options(&["agents".into(), "--mac".into(), "".into()]).unwrap();
+        assert_eq!(o.mac.as_deref(), Some(""));
+        assert!(call("remote_agents", &json!({"mac": 7})).unwrap_err().contains("字符串"));
     }
 
     #[test]
