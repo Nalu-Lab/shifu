@@ -1,4 +1,5 @@
 import { reportError } from "./store";
+import { tr } from "./i18n";
 
 /** Each requested end has its own five-second grace period; hovering never extends it. */
 export class EndNotices {
@@ -17,15 +18,16 @@ export class EndNotices {
     const message = document.createElement("span");
     message.setAttribute("role", "status");
     const undo = document.createElement("button");
-    undo.textContent = "撤销";
-    undo.title = `取消结束 ${label}`;
+    undo.textContent = tr("撤销", "Undo");
+    undo.title = tr(`取消结束 ${label}`, `Don't end ${label}`);
     notice.append(message, undo);
     this.element.append(notice);
     this.element.hidden = false;
 
     const deadline = Date.now() + 5000;
     const paint = () => {
-      message.textContent = `${Math.max(1, Math.ceil((deadline - Date.now()) / 1000))} 秒后结束 ${label}`;
+      const secs = Math.max(1, Math.ceil((deadline - Date.now()) / 1000));
+      message.textContent = tr(`${secs} 秒后结束 ${label}`, `Ending ${label} in ${secs}s`);
     };
     paint();
     const clock = window.setInterval(paint, 250);

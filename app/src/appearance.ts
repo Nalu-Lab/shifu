@@ -1,11 +1,12 @@
 import { present } from "./newpopover";
+import { tr } from "./i18n";
 import { SIDEBAR_RANGE, TERMINAL_RANGE, getFontSizes, setFontSizes, type FontSizes } from "./fontsize";
 import { PRESETS, type Theme, getTheme, resetTheme, sameTheme, setTheme } from "./theme";
 
-const FIELDS: { key: keyof Theme; name: string }[] = [
-  { key: "bg", name: "背景" },
-  { key: "text", name: "文字" },
-  { key: "accent", name: "强调色" },
+const FIELDS = (): { key: keyof Theme; name: string }[] => [
+  { key: "bg", name: tr("背景", "Background") },
+  { key: "text", name: tr("文字", "Text") },
+  { key: "accent", name: tr("强调色", "Accent") },
 ];
 
 /** Shifu 菜单「外观…」: four presets, the three colors everything else is mixed from, then text sizes. Changes apply
@@ -33,7 +34,7 @@ export function showAppearancePopover(anchor: HTMLElement): void {
     return [p.theme, b] as const;
   });
 
-  const inputs = FIELDS.map(({ key, name }) => {
+  const inputs = FIELDS().map(({ key, name }) => {
     const row = document.createElement("label");
     row.className = "theme-color";
     const input = document.createElement("input");
@@ -56,15 +57,15 @@ export function showAppearancePopover(anchor: HTMLElement): void {
       const b = document.createElement("button");
       b.className = "btn font-size-step";
       b.textContent = text;
-      b.setAttribute("aria-label", `${name}${label}`);
+      b.setAttribute("aria-label", tr(`${name}${label}`, `${label} ${name}`));
       b.addEventListener("click", () => {
         setFontSizes({ [key]: getFontSizes()[key] + sign * range.step });
         paint();
       });
       return b;
     };
-    const smaller = step(-1, "−", "缩小");
-    const bigger = step(1, "+", "放大");
+    const smaller = step(-1, "−", tr("缩小", "Smaller"));
+    const bigger = step(1, "+", tr("放大", "Larger"));
     const controls = document.createElement("span");
     controls.className = "font-size-controls";
     controls.append(smaller, value, bigger);
@@ -77,13 +78,13 @@ export function showAppearancePopover(anchor: HTMLElement): void {
     };
     return { row, update };
   };
-  const sizes = [sizeRow("终端", "terminal", TERMINAL_RANGE, ""), sizeRow("侧栏", "sidebar", SIDEBAR_RANGE, "%")];
+  const sizes = [sizeRow(tr("终端", "Terminal"), "terminal", TERMINAL_RANGE, ""), sizeRow(tr("侧栏", "Sidebar"), "sidebar", SIDEBAR_RANGE, "%")];
 
   const foot = document.createElement("div");
   foot.className = "pop-foot";
   const reset = document.createElement("button");
   reset.className = "btn";
-  reset.textContent = "恢复默认";
+  reset.textContent = tr("恢复默认", "Restore Defaults");
   reset.addEventListener("click", () => {
     resetTheme();
     paint();
@@ -101,11 +102,11 @@ export function showAppearancePopover(anchor: HTMLElement): void {
   paint();
 
   pop.append(
-    label("配色"),
+    label(tr("配色", "Colors")),
     presets,
-    label("自定义"),
+    label(tr("自定义", "Custom")),
     ...inputs.map(([, , row]) => row),
-    label("字号（终端也可用 ⌘= ⌘- ⌘0）"),
+    label(tr("字号（终端也可用 ⌘= ⌘- ⌘0）", "Text Size (terminal also ⌘= ⌘- ⌘0)")),
     ...sizes.map((size) => size.row),
     foot,
   );

@@ -263,7 +263,7 @@ async function main() {
   /** Add an agent to the current task and open it (in `group` if given, or split off it toward `direction`). */
   const addAgent = async (kind: string, group?: DockviewGroupPanel, direction?: "below" | "right") => {
     const id = getCurrentId();
-    if (!id) throw new Error("先新建一个任务");
+    if (!id) throw new Error(tr("先新建一个任务", "Create a task first"));
     const { file, agent } = await taskAddAgent(id, kind, pickArgs(pickFor(kind)));
     setTaskFile(file);
     if (agent && getCurrentId() === id) workspace.open(agent, { group, direction });
@@ -312,7 +312,7 @@ async function main() {
       setTaskFile(file);
       const task = file.tasks.find((item) => item.project === bot.dir);
       const name = agent ?? task?.agents[0];
-      if (!task || !name) throw new Error(`无法打开${bot.name}的对话`);
+      if (!task || !name) throw new Error(tr(`无法打开${bot.name}的对话`, `Couldn't open ${bot.name}'s conversation`));
       localStorage.setItem(kindKey, kind);
       await focusAgent(task.id, name);
     };
@@ -410,7 +410,7 @@ async function main() {
   body.className = "app-body";
   const statusbar = document.createElement("footer");
   statusbar.className = "statusbar";
-  statusbar.setAttribute("aria-label", "用量与进程监控");
+  statusbar.setAttribute("aria-label", tr("用量与进程监控", "Usage & Process Monitor"));
   const usage = document.createElement("div");
   usage.className = "status-usage";
   const limitsBar = new LimitsBar(() => setSidebarHidden(false));
@@ -461,12 +461,12 @@ async function main() {
   const undoMessage = document.createElement("span");
   undoMessage.setAttribute("role", "status");
   const undoButton = document.createElement("button");
-  undoButton.textContent = "撤销";
-  undoButton.title = "重新打开关闭的标签（⇧⌘T）";
+  undoButton.textContent = tr("撤销", "Undo");
+  undoButton.title = tr("重新打开关闭的标签（⇧⌘T）", "Reopen closed tab (⇧⌘T)");
   const dismissUndo = document.createElement("button");
   dismissUndo.textContent = "×";
   dismissUndo.className = "undo-dismiss";
-  dismissUndo.setAttribute("aria-label", "关闭撤销提示");
+  dismissUndo.setAttribute("aria-label", tr("关闭撤销提示", "Dismiss undo notice"));
   undoNotice.append(undoMessage, undoButton, dismissUndo);
   const endNotices = new EndNotices(async (name) => {
     const file = await agentKill(name);
@@ -497,7 +497,7 @@ async function main() {
   dismissUndo.addEventListener("click", hideUndo);
   /** File > Open File (Cmd+O): the picked files open as tabs beside the current conversation, or alone with no task. */
   const openPickedFiles = async () => {
-    const picked = await openPanel({ multiple: true, directory: false, title: "打开文件", defaultPath: getCurrentTask()?.project });
+    const picked = await openPanel({ multiple: true, directory: false, title: tr("打开文件", "Open File"), defaultPath: getCurrentTask()?.project });
     const paths = pickedPaths(picked);
     if (paths.length) hideProgress();
     for (const path of paths) workspace.openFile(path, undefined);
@@ -549,8 +549,8 @@ async function main() {
   const setSidebarHidden = (hidden: boolean) => {
     if (hidden) limitsBar.close();
     document.body.classList.toggle("side-hidden", hidden);
-    sideToggle.title = hidden ? "显示侧栏  ⌘B" : "隐藏侧栏  ⌘B";
-    sideToggle.setAttribute("aria-label", hidden ? "显示侧栏" : "隐藏侧栏");
+    sideToggle.title = hidden ? tr("显示侧栏  ⌘B", "Show Sidebar  ⌘B") : tr("隐藏侧栏  ⌘B", "Hide Sidebar  ⌘B");
+    sideToggle.setAttribute("aria-label", hidden ? tr("显示侧栏", "Show Sidebar") : tr("隐藏侧栏", "Hide Sidebar"));
     localStorage.setItem(SIDEBAR_KEY, hidden ? "1" : "0");
   };
   sideToggle.addEventListener("click", () => setSidebarHidden(!document.body.classList.contains("side-hidden")));
@@ -641,5 +641,6 @@ async function main() {
 }
 
 main().catch((e) => {
-  document.body.textContent = `Shifu 没能启动: ${e instanceof Error ? e.message : String(e)}`;
+  const why = e instanceof Error ? e.message : String(e);
+  document.body.textContent = tr(`Shifu 没能启动: ${why}`, `Shifu couldn't start: ${why}`);
 });

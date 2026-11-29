@@ -47,7 +47,7 @@ pub fn path(home: &Path, task_id: &str) -> PathBuf {
 fn read_text(home: &Path, task_id: &str) -> Res<String> {
     let file = path(home, task_id);
     read_optional_text(&file).map(Option::unwrap_or_default)
-        .map_err(|e| format!("无法读取任务文件 {}（{e}）", file.display()))
+        .map_err(|e| crate::trf!("无法读取任务文件 {}（{e}）", "Could not read the task file {} ({e})", file.display()))
 }
 
 /// A file counts once it says more than the empty template.
@@ -192,7 +192,7 @@ fn as_shown(text: &str) -> String {
 /// changed since is refused.
 fn with_owner(text: &str, index: usize, expect: &str, name: &str) -> Res<(String, Option<String>)> {
     let mut lines: Vec<String> = text.split('\n').map(str::to_string).collect();
-    let stale = || "清单刚被改过，再点一次".to_string();
+    let stale = || crate::tr("清单刚被改过，再点一次", "The checklist just changed; click again").to_string();
     let (at, (done, start)) =
         lines.iter().enumerate().filter_map(|(n, l)| Some((n, item(l)?))).nth(index).ok_or_else(stale)?;
     let body = &lines[at][start..];
@@ -200,7 +200,7 @@ fn with_owner(text: &str, index: usize, expect: &str, name: &str) -> Res<(String
         return Err(stale());
     }
     if done {
-        return Err("这一条已经做完了".into());
+        return Err(crate::tr("这一条已经做完了", "This item is already done").into());
     }
     let owner = owner_start(body);
     let before = owner.map(|o| body[o..].trim().replace("**", "").replace('`', "").trim_start_matches('@').to_string());
@@ -298,7 +298,7 @@ pub fn tell(cfg: &Config, file: &TaskFile, task_id: &str, draft: bool, records: 
     let mut agents: Vec<(Agent, Way)> =
         live(&task.agents, records).into_iter().filter_map(|a| way(&a, tmux).map(|w| (a, w))).collect();
     if draft && agents.is_empty() {
-        return Err("这个任务里没有能收消息的 Claude 或 Codex 会话".into());
+        return Err(crate::tr("这个任务里没有能收消息的 Claude 或 Codex 会话", "No Claude or Codex conversation in this task can take messages").into());
     }
     if draft {
         // A conversation nobody has talked to has nothing to draft from; it writes only when it is the only one.
@@ -331,8 +331,8 @@ pub fn tell(cfg: &Config, file: &TaskFile, task_id: &str, draft: bool, records: 
 pub fn assign(cfg: &Config, file: &TaskFile, task_id: &str, index: usize, expect: &str, name: &str, records: &[Agent], tmux: &Tmux, ptys: &crate::pty::Ptys) -> Res<Assigned> {
     let task = file.tasks.iter().find(|t| t.id == task_id).ok_or("task not found")?;
     let members = live(&task.agents, records);
-    let agent = members.iter().find(|a| a.name == name).ok_or("这个对话不在这个任务里")?;
-    let way = way(agent, tmux).ok_or("这个对话现在收不了消息")?;
+    let agent = members.iter().find(|a| a.name == name).ok_or(crate::tr("这个对话不在这个任务里", "This conversation is not in this task"))?;
+    let way = way(agent, tmux).ok_or(crate::tr("这个对话现在收不了消息", "This conversation cannot take messages right now"))?;
     let target = path(&cfg.home, task_id);
     let (text, before) = {
         let _files = GOAL_FILES.lock().unwrap();

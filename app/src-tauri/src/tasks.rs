@@ -148,9 +148,9 @@ pub fn repair_names(mut file: TaskFile, agents: &[AgentRef], gone: impl Fn(&str)
     file
 }
 
-/// "任务 N", N = the project's task count plus one.
+/// "任务 N" ("Task N" in English), N = the project's task count plus one.
 pub fn default_name(file: &TaskFile, project: &str) -> String {
-    format!("任务 {}", file.tasks.iter().filter(|t| t.project == project).count() + 1)
+    crate::trf!("任务 {}", "Task {}", file.tasks.iter().filter(|t| t.project == project).count() + 1)
 }
 
 /// Drops the task. When it was the current one, the newest task of the same project takes over, else the newest

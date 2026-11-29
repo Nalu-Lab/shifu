@@ -1,3 +1,5 @@
+import { tr } from "./i18n";
+
 export interface RemoteAgent {
   name: string;
   title: string;
@@ -9,15 +11,20 @@ export interface RemoteAgent {
   cwd: string;
 }
 
-export const remoteStatuses: Record<string, string> = {
-  starting: "启动中", idle: "空闲", running: "运行中", needs_approval: "待批准", needs_reply: "等待输入", exited: "已退出",
-};
+/** The status word for a remote conversation, read at render time so it follows the system language. */
+export function remoteStatus(status: string): string | undefined {
+  const words: Record<string, string> = {
+    starting: tr("启动中", "Starting"), idle: tr("空闲", "Idle"), running: tr("运行中", "Running"),
+    needs_approval: tr("待批准", "Needs approval"), needs_reply: tr("等待输入", "Waiting for input"), exited: tr("已退出", "Exited"),
+  };
+  return Object.hasOwn(words, status) ? words[status] : undefined;
+}
 
 export function remoteAgents(value: unknown): RemoteAgent[] {
   if (!Array.isArray(value) || value.some(v => !v
     || ["name", "title", "kind", "status", "cwd"].some(k => typeof v[k] !== "string")
     || ["task", "task_id", "task_title"].some(k => !(v[k] == null || typeof v[k] === "string")))) {
-    throw new Error("远端返回了无效的会话列表");
+    throw new Error(tr("远端返回了无效的会话列表", "The remote returned an invalid conversation list"));
   }
   return value;
 }

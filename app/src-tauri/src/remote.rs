@@ -12,22 +12,23 @@ fn run(binary: &Path, web: &Path, action: &Value) -> Result<Value, String> {
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
-        .map_err(|e| format!("无法启动远程组件：{e}"))?;
+        .map_err(|e| crate::trf!("无法启动远程组件：{e}", "Could not start the remote component: {e}"))?;
     // Credentials must never become process arguments or shell history.
     child
         .stdin
         .take()
         .unwrap()
         .write_all(&serde_json::to_vec(action).map_err(|e| e.to_string())?)
-        .map_err(|e| format!("无法提交远程设置：{e}"))?;
+        .map_err(|e| crate::trf!("无法提交远程设置：{e}", "Could not submit the remote settings: {e}"))?;
     let output = child.wait_with_output().map_err(|e| e.to_string())?;
     if !output.status.success() {
-        return Err(format!(
+        return Err(crate::trf!(
             "远程操作失败：{}",
+            "Remote action failed: {}",
             String::from_utf8_lossy(&output.stderr).trim()
         ));
     }
-    serde_json::from_slice(&output.stdout).map_err(|_| "远程组件返回了无效状态".into())
+    serde_json::from_slice(&output.stdout).map_err(|_| crate::tr("远程组件返回了无效状态", "The remote component returned an invalid state").into())
 }
 
 fn runtime(app: &tauri::AppHandle) -> Result<(PathBuf, PathBuf), String> {
@@ -48,7 +49,7 @@ fn runtime(app: &tauri::AppHandle) -> Result<(PathBuf, PathBuf), String> {
 async fn control(app: tauri::AppHandle, action: Value) -> Result<Value, String> {
     let (binary, web) = runtime(&app)?;
     if !binary.is_file() {
-        return Err("本版Shifu缺少远程组件，请使用包含远程模块的安装包".into());
+        return Err(crate::tr("本版Shifu缺少远程组件，请使用包含远程模块的安装包", "This Shifu build has no remote component; use a package that includes it").into());
     }
     tauri::async_runtime::spawn_blocking(move || run(&binary, &web, &action))
         .await

@@ -185,7 +185,7 @@ fn collect(branches: &Branches, pending: &PendingQuestions, tmux: &Tmux) -> (Vec
 
 pub fn window_title(waiting: usize) -> String {
     let name = crate::config::app_name();
-    if waiting == 0 { name.to_string() } else { format!("{name} — {waiting} 个在等你") }
+    if waiting == 0 { name.to_string() } else { crate::trf!("{name} — {waiting} 个在等你", "{name} — {waiting} waiting") }
 }
 
 /// Window title and Dock badge for the number of agents that need the user. The frontend counts (it alone knows

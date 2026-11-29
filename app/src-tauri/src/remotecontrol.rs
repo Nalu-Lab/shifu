@@ -25,7 +25,7 @@ fn hex(value: &str, length: usize) -> bool {
 }
 
 fn validate(mac: &RemoteMac) -> Result<(), String> {
-    let url = tauri::Url::parse(&mac.relay).map_err(|_| "远端地址无效")?;
+    let url = tauri::Url::parse(&mac.relay).map_err(|_| crate::tr("远端地址无效", "Invalid remote address"))?;
     let local = matches!(url.host_str(), Some("localhost" | "127.0.0.1" | "[::1]"));
     if !(url.scheme() == "https" || (url.scheme() == "http" && local))
         || !url.username().is_empty() || url.password().is_some()
@@ -34,7 +34,7 @@ fn validate(mac: &RemoteMac) -> Result<(), String> {
         || mac.name.trim().is_empty() || mac.name.chars().count() > 80
         || !hex(&mac.host, 32) || !hex(&mac.credential.id, 32) || !hex(&mac.credential.key, 64)
     {
-        return Err("远端连接资料无效，请重新配对".into());
+        return Err(crate::tr("远端连接资料无效，请重新配对", "The remote connection details are invalid; pair again").into());
     }
     Ok(())
 }
@@ -43,9 +43,9 @@ fn load(path: &Path) -> Result<Vec<RemoteMac>, String> {
     let bytes = match fs::read(path) {
         Ok(bytes) => bytes,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
-        Err(e) => return Err(format!("无法读取远端连接：{e}")),
+        Err(e) => return Err(crate::trf!("无法读取远端连接：{e}", "Could not read the remote connections: {e}")),
     };
-    let macs: Vec<RemoteMac> = serde_json::from_slice(&bytes).map_err(|_| "远端连接资料损坏，请保留文件并检查")?;
+    let macs: Vec<RemoteMac> = serde_json::from_slice(&bytes).map_err(|_| crate::tr("远端连接资料损坏，请保留文件并检查", "The remote connection file is damaged; keep it and check it"))?;
     for mac in &macs { validate(mac)?; }
     Ok(macs)
 }
@@ -55,10 +55,10 @@ fn write(path: &Path, macs: &[RemoteMac]) -> Result<(), String> {
     let temporary = path.with_extension("json.tmp");
     let bytes = serde_json::to_vec(macs).map_err(|e| e.to_string())?;
     let mut file = fs::OpenOptions::new().create(true).truncate(true).write(true).mode(0o600)
-        .open(&temporary).map_err(|e| format!("无法保存远端连接：{e}"))?;
+        .open(&temporary).map_err(|e| crate::trf!("无法保存远端连接：{e}", "Could not save the remote connections: {e}"))?;
     file.set_permissions(fs::Permissions::from_mode(0o600)).map_err(|e| e.to_string())?;
-    file.write_all(&bytes).map_err(|e| format!("无法保存远端连接：{e}"))?;
-    fs::rename(temporary, path).map_err(|e| format!("无法保存远端连接：{e}"))
+    file.write_all(&bytes).map_err(|e| crate::trf!("无法保存远端连接：{e}", "Could not save the remote connections: {e}"))?;
+    fs::rename(temporary, path).map_err(|e| crate::trf!("无法保存远端连接：{e}", "Could not save the remote connections: {e}"))
 }
 
 fn save(path: &Path, mac: RemoteMac) -> Result<(), String> {

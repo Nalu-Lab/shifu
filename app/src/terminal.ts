@@ -18,6 +18,7 @@ import { getFontSizes, onFontSizesChange } from "./fontsize";
 import { beginPtyAttach, register, unregister } from "./ptybus";
 import { findAgent, reportError, subscribe } from "./store";
 import { paintBanner } from "./launchfailure";
+import { tr } from "./i18n";
 
 /** Keys the app owns through the native menu; the terminal must not turn them into input. */
 const APP_KEYS = new Set(["t", "w", "j"]);
@@ -297,7 +298,7 @@ export class TerminalPanel implements IContentRenderer {
     if (link.kind === "url") return pathOpen(link.target);
     const paths = await pathsResolve(pathCandidates(link.target), findAgent(this.name)?.cwd ?? "");
     const hit = paths.find((p) => p !== null);
-    if (!hit) throw new Error(`文件不存在：${link.target}`);
+    if (!hit) throw new Error(tr(`文件不存在：${link.target}`, `File not found: ${link.target}`));
     this.pathMenu(e, hit.path, hit.is_dir, link.line);
   }
 
@@ -316,16 +317,16 @@ export class TerminalPanel implements IContentRenderer {
     const items: MenuItem[] = [];
     if (this.term.hasSelection()) {
       const selection = this.term.getSelection();
-      items.push({ label: "复制", run: () => copy(selection) });
+      items.push({ label: tr("复制", "Copy"), run: () => copy(selection) });
     }
     const session = findAgent(this.name)?.session_id;
     // Antigravity starts its conversation, and so sends its ID, only with the first message; say so rather than
     // leave the item out.
     items.push(session
-      ? { label: "复制会话 ID", run: () => copy(session) }
-      : { label: "复制会话 ID", hint: "发出第一条消息后才有", run: () => {} });
+      ? { label: tr("复制会话 ID", "Copy Session ID"), run: () => copy(session) }
+      : { label: tr("复制会话 ID", "Copy Session ID"), hint: tr("发出第一条消息后才有", "Available after the first message"), run: () => {} });
     const name = this.name;
-    items.push({ label: "复制终端 ID", run: () => copy(name) });
+    items.push({ label: tr("复制终端 ID", "Copy Terminal ID"), run: () => copy(name) });
     showMenu(e.clientX, e.clientY, items);
   }
 
@@ -342,7 +343,7 @@ export class TerminalPanel implements IContentRenderer {
       const inShifu = !opensOutsideShifu(path) || wordFormat(path) !== null;
       return {
         label: path.split("/").pop() ?? path,
-        hint: inShifu ? "在 Shifu 里打开" : "用默认程序打开",
+        hint: inShifu ? tr("在 Shifu 里打开", "Open in Shifu") : tr("用默认程序打开", "Open with Default App"),
         run: () => inShifu ? openFile(path, undefined, this.group) : pathOpen(path).catch(reportError),
       };
     }));
@@ -351,10 +352,10 @@ export class TerminalPanel implements IContentRenderer {
   private pathMenu(e: MouseEvent, path: string, isDir: boolean, line?: number): void {
     const view = () => openFile(path, line, this.group);
     showMenu(e.clientX, e.clientY, [
-      ...(isDir || opensOutsideShifu(path) ? [] : [{ label: "在 Shifu 里查看", run: view }]),
-      { label: isDir ? "在 Finder 中打开" : "用默认程序打开", run: () => pathOpen(path).catch(reportError) },
-      ...(!isDir && wordFormat(path) !== null ? [{ label: "在 Shifu 中预览", run: view }] : []),
-      { label: "在 Finder 中显示", run: () => pathReveal(path).catch(reportError) },
+      ...(isDir || opensOutsideShifu(path) ? [] : [{ label: tr("在 Shifu 里查看", "View in Shifu"), run: view }]),
+      { label: isDir ? tr("在 Finder 中打开", "Open in Finder") : tr("用默认程序打开", "Open with Default App"), run: () => pathOpen(path).catch(reportError) },
+      ...(!isDir && wordFormat(path) !== null ? [{ label: tr("在 Shifu 中预览", "Preview in Shifu"), run: view }] : []),
+      { label: tr("在 Finder 中显示", "Show in Finder"), run: () => pathReveal(path).catch(reportError) },
     ]);
   }
 
@@ -475,7 +476,7 @@ export class TerminalPanel implements IContentRenderer {
           this.strip.setConnection(false, null);
           this.strip.reset();
           this.needsReattach = true;
-          this.term.write(`\r\n[已断开 ${code ?? "?"}]\r\n`);
+          this.term.write(tr(`\r\n[已断开 ${code ?? "?"}]\r\n`, `\r\n[Disconnected ${code ?? "?"}]\r\n`));
           // One retry for a client that died while its agent is still running.
           setTimeout(() => this.onAgents(), 1000);
         },

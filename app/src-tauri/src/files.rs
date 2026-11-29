@@ -37,7 +37,7 @@ pub fn resolve(written: &str, cwd: &str, home: &str) -> Option<Resolved> {
 pub fn open(target: &str) -> Result<(), String> {
     let web = target.starts_with("https://") || target.starts_with("http://");
     if !web && !(target.starts_with('/') && Path::new(target).exists()) {
-        return Err(format!("打不开：{target}"));
+        return Err(crate::trf!("打不开：{target}", "Cannot open: {target}"));
     }
     let mut cmd = Command::new("open");
     cmd.arg(target);
@@ -45,14 +45,14 @@ pub fn open(target: &str) -> Result<(), String> {
 }
 
 pub fn read(path: &str) -> Result<Vec<u8>, String> {
-    let meta = std::fs::metadata(path).map_err(|e| format!("读不了 {path}：{e}"))?;
+    let meta = std::fs::metadata(path).map_err(|e| crate::trf!("读不了 {path}：{e}", "Cannot read {path}: {e}"))?;
     if !meta.is_file() {
-        return Err(format!("{path} 不是文件"));
+        return Err(crate::trf!("{path} 不是文件", "{path} is not a file"));
     }
     if meta.len() > MAX_READ {
-        return Err(format!("文件有 {} MB，太大，请用默认程序打开", meta.len() / 1024 / 1024));
+        return Err(crate::trf!("文件有 {} MB，太大，请用默认程序打开", "The file is {} MB, too large; open it with the default app", meta.len() / 1024 / 1024));
     }
-    std::fs::read(path).map_err(|e| format!("读不了 {path}：{e}"))
+    std::fs::read(path).map_err(|e| crate::trf!("读不了 {path}：{e}", "Cannot read {path}: {e}"))
 }
 
 /// The `textutil -format` name for a word-processor file, by extension (`.rtfd` is a folder, so it is left out).
@@ -66,38 +66,38 @@ pub fn docx_preview(path: &str) -> Result<String, String> {
     let written = Path::new(path);
     let format = match word_format(written) {
         Some(format) if written.is_absolute() => format,
-        _ => return Err("请选择完整路径的 Word、RTF 或 ODT 文件预览".into()),
+        _ => return Err(crate::tr("请选择完整路径的 Word、RTF 或 ODT 文件预览", "Choose a Word, RTF or ODT file by its full path to preview").into()),
     };
-    let meta = std::fs::metadata(written).map_err(|e| format!("读不了 {path}：{e}"))?;
+    let meta = std::fs::metadata(written).map_err(|e| crate::trf!("读不了 {path}：{e}", "Cannot read {path}: {e}"))?;
     if !meta.is_file() {
-        return Err(format!("{path} 不是文件"));
+        return Err(crate::trf!("{path} 不是文件", "{path} is not a file"));
     }
     if meta.len() > MAX_READ {
-        return Err("文件超过 30 MB，请用默认程序打开".into());
+        return Err(crate::tr("文件超过 30 MB，请用默认程序打开", "The file is over 30 MB; open it with the default app").into());
     }
     let mut child = Command::new("/usr/bin/textutil")
         .args(["-format", format, "-convert", "html", "-encoding", "UTF-8", "-strip", "-noload", "-nostore", "-stdout", "--"])
         .arg(written)
         .stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null())
         .spawn()
-        .map_err(|e| format!("无法生成文档预览，请用默认程序打开：{e}"))?;
+        .map_err(|e| crate::trf!("无法生成文档预览，请用默认程序打开：{e}", "Could not build a document preview; open it with the default app: {e}"))?;
     let mut bytes = Vec::new();
     let read = child.stdout.take().unwrap().take((MAX_DOCX_PREVIEW + 1) as u64).read_to_end(&mut bytes);
     if read.is_err() || bytes.len() > MAX_DOCX_PREVIEW {
         let _ = child.kill();
         let _ = child.wait();
         return Err(if bytes.len() > MAX_DOCX_PREVIEW {
-            "文档预览内容过大，请用默认程序打开".into()
-        } else { "无法读取文档预览，请用默认程序打开".into() });
+            crate::tr("文档预览内容过大，请用默认程序打开", "The document preview is too large; open it with the default app").into()
+        } else { crate::tr("无法读取文档预览，请用默认程序打开", "Could not read the document preview; open it with the default app").into() });
     }
-    let status = child.wait().map_err(|e| format!("无法生成文档预览，请用默认程序打开：{e}"))?;
+    let status = child.wait().map_err(|e| crate::trf!("无法生成文档预览，请用默认程序打开：{e}", "Could not build a document preview; open it with the default app: {e}"))?;
     // textutil can report a corrupt document on stderr while returning success with empty stdout.
     if !status.success() || bytes.is_empty() {
-        return Err("无法预览这个文档，请用默认程序打开".into());
+        return Err(crate::tr("无法预览这个文档，请用默认程序打开", "Cannot preview this document; open it with the default app").into());
     }
-    let html = String::from_utf8(bytes).map_err(|_| "文档预览文字解码失败，请用默认程序打开".to_string())?;
+    let html = String::from_utf8(bytes).map_err(|_| crate::tr("文档预览文字解码失败，请用默认程序打开", "Could not decode the document preview text; open it with the default app").to_string())?;
     if !html.contains("<html") || !html.contains("<body") || !html.contains("</html>") {
-        return Err("无法预览这个文档，请用默认程序打开".into());
+        return Err(crate::tr("无法预览这个文档，请用默认程序打开", "Cannot preview this document; open it with the default app").into());
     }
     Ok(html)
 }
@@ -106,23 +106,23 @@ pub fn save_markdown(path: &str, expected: &str, text: &str) -> Result<(), Strin
     let written = Path::new(path);
     let ext = written.extension().and_then(|s| s.to_str()).unwrap_or("").to_ascii_lowercase();
     if !written.is_absolute() || !matches!(ext.as_str(), "md" | "markdown" | "mdown") {
-        return Err("只能保存已打开的 Markdown 文件".into());
+        return Err(crate::tr("只能保存已打开的 Markdown 文件", "Only an open Markdown file can be saved").into());
     }
     if expected.len() > MAX_EDIT || text.len() > MAX_EDIT {
-        return Err("文件超过 2 MB，请用默认程序编辑".into());
+        return Err(crate::tr("文件超过 2 MB，请用默认程序编辑", "The file is over 2 MB; edit it with the default app").into());
     }
     // Follow a link to its target, so an atomic save does not replace the symlink itself.
-    let target = written.canonicalize().map_err(|e| format!("读不了 {path}：{e}"))?;
-    let meta = std::fs::metadata(&target).map_err(|e| format!("读不了 {path}：{e}"))?;
+    let target = written.canonicalize().map_err(|e| crate::trf!("读不了 {path}：{e}", "Cannot read {path}: {e}"))?;
+    let meta = std::fs::metadata(&target).map_err(|e| crate::trf!("读不了 {path}：{e}", "Cannot read {path}: {e}"))?;
     if !meta.is_file() || meta.permissions().readonly() {
-        return Err(format!("文件不可写：{path}"));
+        return Err(crate::trf!("文件不可写：{path}", "The file is not writable: {path}"));
     }
     if meta.len() > MAX_EDIT as u64 {
-        return Err("文件超过 2 MB，请用默认程序编辑".into());
+        return Err(crate::tr("文件超过 2 MB，请用默认程序编辑", "The file is over 2 MB; edit it with the default app").into());
     }
-    let current = std::fs::read(&target).map_err(|e| format!("读不了 {path}：{e}"))?;
+    let current = std::fs::read(&target).map_err(|e| crate::trf!("读不了 {path}：{e}", "Cannot read {path}: {e}"))?;
     if current != expected.as_bytes() {
-        return Err("文件已被其他程序修改；你的修改已保留，请复制需要的内容后重新载入并合并".into());
+        return Err(crate::tr("文件已被其他程序修改；你的修改已保留，请复制需要的内容后重新载入并合并", "Another program changed the file. Your edits are kept: copy what you need, reload, and merge.").into());
     }
     let tmp = target.with_file_name(format!(".{}.shifu-{}.tmp", target.file_name().unwrap().to_string_lossy(), std::process::id()));
     let mut options = std::fs::OpenOptions::new();
@@ -132,7 +132,7 @@ pub fn save_markdown(path: &str, expected: &str, text: &str) -> Result<(), Strin
         use std::os::unix::fs::OpenOptionsExt;
         options.mode(0o600);
     }
-    let mut file = options.open(&tmp).map_err(|e| format!("保存不了 {path}：{e}"))?;
+    let mut file = options.open(&tmp).map_err(|e| crate::trf!("保存不了 {path}：{e}", "Cannot save {path}: {e}"))?;
     let result = (|| {
         file.write_all(text.as_bytes())?;
         file.set_permissions(meta.permissions())?;
@@ -140,7 +140,7 @@ pub fn save_markdown(path: &str, expected: &str, text: &str) -> Result<(), Strin
         std::fs::rename(&tmp, &target)
     })();
     if result.is_err() { let _ = std::fs::remove_file(&tmp); }
-    result.map_err(|e| format!("保存不了 {path}：{e}"))
+    result.map_err(|e| crate::trf!("保存不了 {path}：{e}", "Cannot save {path}: {e}"))
 }
 
 /// A file dropped onto a terminal: the webview gets its bytes but not its path, so keep a copy in `dir` and hand
@@ -153,9 +153,9 @@ pub fn save_drop(dir: &Path, name: &str, bytes: &[u8], stamp: u64) -> Result<Str
         .map(|c| if c.is_alphanumeric() || matches!(c, '.' | '_' | '-') { c } else { '-' })
         .collect();
     let clean = if clean.trim_matches(|c| c == '-' || c == '.').is_empty() { "dropped".to_string() } else { clean };
-    std::fs::create_dir_all(dir).map_err(|e| format!("建不了 {}：{e}", dir.display()))?;
+    std::fs::create_dir_all(dir).map_err(|e| crate::trf!("建不了 {}：{e}", "Cannot create {}: {e}", dir.display()))?;
     let path = dir.join(format!("{stamp}-{clean}"));
-    std::fs::write(&path, bytes).map_err(|e| format!("存不了 {}：{e}", path.display()))?;
+    std::fs::write(&path, bytes).map_err(|e| crate::trf!("存不了 {}：{e}", "Cannot save {}: {e}", path.display()))?;
     Ok(path.to_string_lossy().into_owned())
 }
 

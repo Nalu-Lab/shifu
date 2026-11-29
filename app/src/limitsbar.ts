@@ -1,6 +1,7 @@
 import { listen } from "@tauri-apps/api/event";
 import { limitsGet, limitsRefresh } from "./api";
-import { arrangePanel, codebuddySegments, fullTime, resetCountdown, resetText, type LimitLine, type LimitSegment, type Limits, type Vendor, limitLines } from "./limits";
+import { arrangePanel, codebuddySegments, fullTime, resetCountdown, resetText, type LimitLine, type LimitSegment, type Limits, type Vendor, limitLines, staleMark } from "./limits";
+import { tr } from "./i18n";
 import { mascot } from "./mascots";
 import { vendorIcon } from "./vendoricons";
 import { antigravityLines } from "./antigravity";
@@ -86,14 +87,14 @@ export class LimitsBar {
     const now = Math.floor(Date.now() / 1000);
     const running = (kind: string) => getAgents().some((a) => a.kind === kind && a.status === "running");
     const blocks: Block[] = limitLines(this.limits, now).map((line) => vendorBlock(line, running(line.vendor), now, this.unfolded,
-      line.vendor === "kimi" && this.limits.kimi?.error?.startsWith("Kimi 登录已过期") ? "待登录" : undefined));
+      line.vendor === "kimi" && /^Kimi (登录已过期|sign-in expired)/.test(this.limits.kimi?.error ?? "") ? tr("待登录", "Sign in needed") : undefined));
     const codebuddy = this.limits.codebuddy ? codebuddySegments(this.limits.codebuddy, now) : [];
     blocks.push({ ...agentsBlock("codebuddy", "CodeBuddy", codebuddy, now, this.unfolded), empty: codebuddy.length === 0 });
     if (!this.limits.kimi) blocks.push({ ...agentsBlock("kimi", "Kimi", [], now, this.unfolded), empty: true });
     for (const line of antigravityLines(this.limits.antigravity, now)) {
       const element = row(null, line.label, false, line.segments, now, line.message, this.unfolded);
       element.classList.add("limit-antigravity");
-      element.title = `${line.label.replace("（旧数据）", "")}\n${line.title}`;
+      element.title = `${line.label.replace(staleMark(), "")}\n${line.title}`;
       if (this.unfolded) element.setAttribute("aria-label", element.title);
       blocks.push({ key: line.key, vendor: "antigravity", element, empty: this.limits.antigravity.groups.length === 0 });
     }
@@ -110,14 +111,15 @@ export class LimitsBar {
     }
     this.element.hidden = full.length + empty.length === 0;
     this.element.classList.toggle("unfolded", this.unfolded);
-    this.element.title = this.unfolded ? "点一下收起" : "点一下看全部";
+    this.element.title = this.unfolded ? tr("点一下收起", "Click to collapse") : tr("点一下看全部", "Click to see all");
     const children = shown.map((b) => b.element);
     if (this.unfolded) {
       const head = el("div", "limit-head");
-      head.append(el("span", "", "用量"), el("span", "", "周"), el("span", "", "5h"));
+      head.append(el("span", "", tr("用量", "Usage")), el("span", "", tr("周", "wk")), el("span", "", "5h"));
       children.unshift(head);
       if (empty.length > 0) {
-        const more = el("button", "limit-nodata", this.showEmpty ? "收起暂无数据的" : `另有 ${empty.length} 家暂无数据`);
+        const more = el("button", "limit-nodata", this.showEmpty ? tr("收起暂无数据的", "Hide those without data")
+          : tr(`另有 ${empty.length} 家暂无数据`, `${empty.length} more without data`));
         more.setAttribute("aria-expanded", String(this.showEmpty));
         more.addEventListener("click", (event) => {
           event.stopPropagation();
@@ -129,10 +131,11 @@ export class LimitsBar {
       const footer = el("div", "limit-footer");
       const updated = Math.max(this.limits.claude?.updated_at ?? 0, this.limits.codex?.updated_at ?? 0,
         this.limits.kimi?.updated_at ?? 0, this.limits.antigravity.updated_at, this.limits.qwen_quota?.updated_at ?? 0);
-      footer.append(el("span", "limit-updated", updated > 0 ? `最近更新 ${resetText(updated, now)}` : "暂无更新"));
-      const refresh = el("button", "limit-refresh", "刷新");
-      refresh.setAttribute("aria-label", "刷新用量");
-      refresh.title = `${updated > 0 ? `最近更新 ${resetText(updated, now)}。` : ""}查询最新额度，每家最多每分钟一次`;
+      footer.append(el("span", "limit-updated", updated > 0 ? tr(`最近更新 ${resetText(updated, now)}`, `Updated ${resetText(updated, now)}`) : tr("暂无更新", "No updates yet")));
+      const refresh = el("button", "limit-refresh", tr("刷新", "Refresh"));
+      refresh.setAttribute("aria-label", tr("刷新用量", "Refresh usage"));
+      refresh.title = tr(`${updated > 0 ? `最近更新 ${resetText(updated, now)}。` : ""}查询最新额度，每家最多每分钟一次`,
+        `${updated > 0 ? `Updated ${resetText(updated, now)}. ` : ""}Check the latest quota, at most once a minute per provider`);
       refresh.addEventListener("click", (event) => { event.stopPropagation(); this.refresh(); });
       footer.append(refresh);
       children.push(footer);
@@ -164,7 +167,7 @@ function vendorBlock(line: LimitLine, busy: boolean, now: number, table: boolean
   block.title = line.title;
   if (table) block.setAttribute("aria-label", line.title);
   const credits = line.segments.find((s) => s.credits);
-  if (table && credits) block.append(el("div", "limit-more", `${credits.label} 余额 ${credits.value}`));
+  if (table && credits) block.append(el("div", "limit-more", tr(`${credits.label} 余额 ${credits.value}`, `${credits.label} balance ${credits.value}`)));
   return { key: line.vendor, vendor: line.vendor, element: block, empty: line.segments.length === 0 };
 }
 
@@ -174,15 +177,15 @@ function agentsBlock(kind: "codebuddy" | "kimi", label: string, segments: LimitS
   const bar = segments.find((s) => s.fill !== undefined) ?? null;
   const spent = segments.find((s) => s.credits);
   const block = row(kind, label, getAgents().some((a) => a.kind === kind && a.status === "running"),
-    bar ? [bar] : [], now, spent ? `${spent.label} ${spent.value}` : "暂无数据", table);
-  block.title = segments.map((s) => `${s.label} ${s.value ?? ""}${s.resetsAt ? `，${fullTime(s.resetsAt)} 重置` : ""}`)
-    .join("\n") || `还没有 ${label} 的用量`;
+    bar ? [bar] : [], now, spent ? `${spent.label} ${spent.value}` : tr("暂无数据", "No data yet"), table);
+  block.title = segments.map((s) => `${s.label} ${s.value ?? ""}${s.resetsAt ? tr(`，${fullTime(s.resetsAt)} 重置`, `, resets ${fullTime(s.resetsAt)}`) : ""}`)
+    .join("\n") || tr(`还没有 ${label} 的用量`, `No ${label} usage yet`);
   if (table) block.setAttribute("aria-label", block.title);
   return { key: kind, vendor: kind, element: block };
 }
 
 /** Short names on the one line: "周" for the week (Claude and Kimi say 7天, Codex 本周), "5h" for five hours. */
-const SHORT: Record<string, string> = { "7天": "周", 本周: "周", "5小时": "5h", "30天": "月" };
+const SHORT: Record<string, string> = { "7天": "周", 本周: "周", "5小时": "5h", "30天": "月", "7d": "wk", "This week": "wk", "30d": "mo" };
 
 /** "[mark] Claude      周 13%  5h 35%" ; with no window, the text
  *  alone. A window at ACCENT_AT or more is in the accent colour. */
@@ -199,14 +202,14 @@ function row(kind: Vendor | "codebuddy" | null, label: string, busy: boolean, ba
   else if (table) {
     name.append(vendorIcon("antigravity", "limit-brand"));
   }
-  const stale = label.endsWith("（旧数据）");
-  name.append(el("span", "limit-name", table ? label.replace("（旧数据）", "") : label));
-  if (table && (status || stale)) name.append(el("span", "limit-state", status || "旧数据"));
+  const stale = label.endsWith(staleMark());
+  name.append(el("span", "limit-name", table ? label.replace(staleMark(), "") : label));
+  if (table && (status || stale)) name.append(el("span", "limit-state", status || tr("旧数据", "Stale")));
   block.classList.toggle("limit-stale", stale);
   const resets = bars.flatMap(({ label, resetsAt }) => resetsAt === undefined ? [] : [{ label, at: resetsAt }]);
   if (table) {
     line.append(name);
-    const week = bars.find((bar) => ["周", "本周", "7天"].includes(bar.label));
+    const week = bars.find((bar) => ["周", "本周", "7天", "wk", "This week", "7d"].includes(bar.label));
     const five = bars.find((bar) => ["5h", "5小时"].includes(bar.label));
     if (bars.length && bars.every((bar) => bar === week || bar === five)) {
       for (const [className, bar] of [["limit-week", week], ["limit-five", five]] as const) {
@@ -217,7 +220,7 @@ function row(kind: Vendor | "codebuddy" | null, label: string, busy: boolean, ba
       // duration (Eddie 11-22).
       if (resets.length > 0) {
         const times = el("div", "limit-reset-cols");
-        times.append(el("span", "", "重置"));
+        times.append(el("span", "", tr("重置", "Resets")));
         for (const bar of [week, five]) {
           times.append(el("span", "", bar?.resetsAt === undefined ? "" : resetCountdown(bar.resetsAt, now)));
         }
@@ -234,7 +237,7 @@ function row(kind: Vendor | "codebuddy" | null, label: string, busy: boolean, ba
     block.append(line);
     if (resets.length > 0) {
       const times = el("div", "limit-resets");
-      times.append(el("span", "", "重置"));
+      times.append(el("span", "", tr("重置", "Resets")));
       for (const reset of resets) {
         const countdown = resetCountdown(reset.at, now);
         times.append(el("span", "", resets.length === 1 ? countdown : `${SHORT[reset.label] ?? reset.label} ${countdown}`));
@@ -249,7 +252,7 @@ function row(kind: Vendor | "codebuddy" | null, label: string, busy: boolean, ba
     values.append(el("span", bar.hot ? "limit-num hot" : "limit-num", `${SHORT[bar.label] ?? bar.label} ${bar.value}`));
   });
   const next = resets.sort((a, b) => a.at - b.at)[0];
-  if (next) values.append(el("span", "limit-next-reset", `${resetCountdown(next.at, now)} 重置`));
+  if (next) values.append(el("span", "limit-next-reset", tr(`${resetCountdown(next.at, now)} 重置`, `resets in ${resetCountdown(next.at, now)}`)));
   line.append(name, values);
   block.append(line);
   return block;

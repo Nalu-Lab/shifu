@@ -37,8 +37,8 @@ fn strs(v: &Value) -> Vec<String> {
 
 /// `models_cache.json`: the entries Codex shows (`visibility: "list"`), with their reasoning levels.
 pub fn parse_codex(text: &str) -> Result<Vec<ModelInfo>, String> {
-    let v: Value = serde_json::from_str(text).map_err(|e| format!("Codex 模型列表读不懂: {e}"))?;
-    let models = v["models"].as_array().ok_or("Codex 模型列表里没有 models")?;
+    let v: Value = serde_json::from_str(text).map_err(|e| crate::trf!("Codex 模型列表读不懂: {e}", "Could not read the Codex model list: {e}"))?;
+    let models = v["models"].as_array().ok_or(crate::tr("Codex 模型列表里没有 models", "The Codex model list has no models"))?;
     Ok(models
         .iter()
         .filter(|m| m["visibility"].as_str() == Some("list"))
@@ -91,7 +91,7 @@ pub fn parse_codebuddy(models: &[Value]) -> Vec<ModelInfo> {
 /// by Kimi itself). No levels: Kimi Code takes none on the command line (`support_efforts` is for its own /model).
 /// The name falls back to `model`, as in Kimi.
 pub fn parse_kimi(text: &str) -> Result<Vec<ModelInfo>, String> {
-    let table: toml::Table = text.parse().map_err(|e| format!("Kimi 的 config.toml 读不懂: {e}"))?;
+    let table: toml::Table = text.parse().map_err(|e| crate::trf!("Kimi 的 config.toml 读不懂: {e}", "Could not read Kimi's config.toml: {e}"))?;
     let Some(models) = table.get("models").and_then(toml::Value::as_table) else {
         return Ok(Vec::new());
     };
@@ -108,14 +108,14 @@ pub fn parse_kimi(text: &str) -> Result<Vec<ModelInfo>, String> {
 pub fn parse_antigravity(text: &str) -> Result<Vec<ModelInfo>, String> {
     let mut models = Vec::new();
     for line in text.lines().filter(|l| !l.trim().is_empty()) {
-        let (id, label) = line.split_once('\t').ok_or("Antigravity 模型列表格式无效")?;
+        let (id, label) = line.split_once('\t').ok_or(crate::tr("Antigravity 模型列表格式无效", "Invalid Antigravity model list"))?;
         if id.is_empty() || !id.chars().all(|c| c.is_ascii_alphanumeric() || "._-/".contains(c)) || label.trim().is_empty() {
-            return Err("Antigravity 模型列表格式无效".into());
+            return Err(crate::tr("Antigravity 模型列表格式无效", "Invalid Antigravity model list").into());
         }
         models.push(ModelInfo { id: id.into(), label: label.trim().into(),
             efforts: ["low", "medium", "high", "xhigh", "max"].iter().map(|e| e.to_string()).collect() });
     }
-    if models.is_empty() { return Err("Antigravity 暂无可用模型".into()); }
+    if models.is_empty() { return Err(crate::tr("Antigravity 暂无可用模型", "Antigravity has no models available yet").into()); }
     Ok(models)
 }
 
@@ -136,7 +136,7 @@ pub fn handshake_models(line: &str) -> Option<Result<Vec<Value>, String>> {
     let resp = &v["response"];
     Some(match resp["subtype"].as_str() {
         Some("success") => Ok(resp["response"]["models"].as_array().cloned().unwrap_or_default()),
-        _ => Err(format!("握手失败: {}", resp["error"].as_str().unwrap_or("没有说明"))),
+        _ => Err(crate::trf!("握手失败: {}", "Handshake failed: {}", resp["error"].as_str().unwrap_or(crate::tr("没有说明", "no reason given")))),
     })
 }
 
@@ -150,7 +150,7 @@ fn probe(cli: &str, dir: &Path) -> Result<Vec<Value>, String> {
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .spawn()
-        .map_err(|e| format!("{cli} 没能启动: {e}"))?;
+        .map_err(|e| crate::trf!("{cli} 没能启动: {e}", "{cli} did not start: {e}"))?;
     let request = r#"{"type":"control_request","request_id":"shifu-models","request":{"subtype":"initialize"}}"#;
     let wrote = child.stdin.as_mut().map(|s| writeln!(s, "{request}"));
     let stdout = child.stdout.take();
@@ -165,8 +165,8 @@ fn probe(cli: &str, dir: &Path) -> Result<Vec<Value>, String> {
         }
     });
     let result = match wrote {
-        Some(Ok(())) => rx.recv_timeout(PROBE_TIMEOUT).unwrap_or_else(|_| Err(format!("{cli} 没在 {} 秒内回答", PROBE_TIMEOUT.as_secs()))),
-        _ => Err(format!("{cli} 的输入写不进去")),
+        Some(Ok(())) => rx.recv_timeout(PROBE_TIMEOUT).unwrap_or_else(|_| Err(crate::trf!("{cli} 没在 {} 秒内回答", "{cli} did not answer within {} seconds", PROBE_TIMEOUT.as_secs()))),
+        _ => Err(crate::trf!("{cli} 的输入写不进去", "Could not write to {cli}'s input")),
     };
     // It would wait for a prompt; nothing more is wanted from it.
     let _ = child.kill();
@@ -182,7 +182,7 @@ pub fn parse_opencode(text: &str) -> Result<Vec<ModelInfo>, String> {
         .filter(|l| l.contains('/') && !l.contains(char::is_whitespace))
         .map(|id| ModelInfo { id: id.to_string(), label: id.to_string(), efforts: Vec::new() })
         .collect();
-    if models.is_empty() { Err("opencode 没有列出模型".into()) } else { Ok(models) }
+    if models.is_empty() { Err(crate::tr("opencode 没有列出模型", "opencode listed no models").into()) } else { Ok(models) }
 }
 
 /// Pi's thinking levels (`--thinking`), offered for models whose `thinking` column says yes.
@@ -200,7 +200,7 @@ pub fn parse_pi(text: &str) -> Result<Vec<ModelInfo>, String> {
             Some(ModelInfo { label: id.clone(), id, efforts })
         })
         .collect();
-    if models.is_empty() { Err("Pi 没有可用的模型".into()) } else { Ok(models) }
+    if models.is_empty() { Err(crate::tr("Pi 没有可用的模型", "Pi has no models available").into()) } else { Ok(models) }
 }
 
 /// Runs a listing command in `dir` and returns what it printed, giving up after `PROBE_TIMEOUT`.
@@ -209,15 +209,15 @@ fn listing(mut command: Command, dir: &Path) -> Result<String, String> {
     std::fs::create_dir_all(dir).map_err(|e| format!("create {} failed: {e}", dir.display()))?;
     let name = command.get_program().to_string_lossy().into_owned();
     let mut child = command.current_dir(dir).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null())
-        .spawn().map_err(|e| format!("{name} 没能启动: {e}"))?;
-    let mut out = child.stdout.take().ok_or("没有输出管道")?;
+        .spawn().map_err(|e| crate::trf!("{name} 没能启动: {e}", "{name} did not start: {e}"))?;
+    let mut out = child.stdout.take().ok_or(crate::tr("没有输出管道", "No output pipe"))?;
     let (tx, rx) = mpsc::channel();
     std::thread::spawn(move || {
         let mut text = String::new();
         let _ = out.read_to_string(&mut text);
         let _ = tx.send(text);
     });
-    let result = rx.recv_timeout(PROBE_TIMEOUT).map_err(|_| format!("{name} 没在 {} 秒内回答", PROBE_TIMEOUT.as_secs()));
+    let result = rx.recv_timeout(PROBE_TIMEOUT).map_err(|_| crate::trf!("{name} 没在 {} 秒内回答", "{name} did not answer within {} seconds", PROBE_TIMEOUT.as_secs()));
     let _ = child.kill();
     let _ = child.wait();
     result
@@ -245,10 +245,10 @@ pub fn collect(scratch: &Path) -> Vec<AgentModels> {
     let claude = std::thread::spawn(move || probe("claude", &claude_dir).map(|m| parse_claude(&m)));
     let codebuddy = std::thread::spawn(move || probe("codebuddy", &cb_dir).map(|m| parse_codebuddy(&m)));
     let cache = codex_home().join("models_cache.json");
-    let codex = std::fs::read_to_string(&cache).map_err(|e| format!("读 {} 失败: {e}", cache.display())).and_then(|t| parse_codex(&t));
-    let joined = |h: std::thread::JoinHandle<Result<Vec<ModelInfo>, String>>| h.join().unwrap_or_else(|_| Err("探测线程崩了".to_string()));
+    let codex = std::fs::read_to_string(&cache).map_err(|e| crate::trf!("读 {} 失败: {e}", "Could not read {}: {e}", cache.display())).and_then(|t| parse_codex(&t));
+    let joined = |h: std::thread::JoinHandle<Result<Vec<ModelInfo>, String>>| h.join().unwrap_or_else(|_| Err(crate::tr("探测线程崩了", "The probe thread crashed").to_string()));
     let kimi_file = kimi_config_path();
-    let kimi = std::fs::read_to_string(&kimi_file).map_err(|e| format!("读 {} 失败: {e}", kimi_file.display())).and_then(|t| parse_kimi(&t));
+    let kimi = std::fs::read_to_string(&kimi_file).map_err(|e| crate::trf!("读 {} 失败: {e}", "Could not read {}: {e}", kimi_file.display())).and_then(|t| parse_kimi(&t));
     let stepfun = serde_json::from_str(shifu::stepfun::MODELS).map_err(|e| e.to_string());
     let qwen = serde_json::from_str(shifu::qwen::MODELS).map_err(|e| e.to_string());
     // An empty OPENCODE_CONFIG_CONTENT keeps opencode from writing a starter ~/.config/opencode/opencode.json.

@@ -1,4 +1,5 @@
 import type { ITheme } from "@xterm/xterm";
+import { tr } from "./i18n";
 
 /** Three picked colors; every other interface color is mixed from them so any choice stays consistent. */
 export interface Theme {
@@ -7,20 +8,28 @@ export interface Theme {
   accent: string;
 }
 
-export const PRESETS: { name: string; theme: Theme }[] = [
-  { name: "夜灰", theme: { bg: "#1e1f24", text: "#dcdee3", accent: "#5b9cf5" } },
-  { name: "纯黑", theme: { bg: "#0f0f10", text: "#e4e4e6", accent: "#43a5a5" } },
+const INK: Theme = { bg: "#0a0b0c", text: "#eeeeef", accent: "#5b9cf5" };
+const MOCHA: Theme = { bg: "#1e1e2e", text: "#cdd6f4", accent: "#89b4fa" };
+
+/** `name` is read when shown, so it follows the system language set after this module loads. */
+const preset = (zh: string, en: string, theme: Theme): { readonly name: string; theme: Theme } => ({
+  get name() { return tr(zh, en); },
+  theme,
+});
+
+export const PRESETS: { readonly name: string; theme: Theme }[] = [
+  preset("夜灰", "Night Gray", { bg: "#1e1f24", text: "#dcdee3", accent: "#5b9cf5" }),
+  preset("纯黑", "Pure Black", { bg: "#0f0f10", text: "#e4e4e6", accent: "#43a5a5" }),
   // The default: near-black with the blue accent the interface has always used. A blacker
   // background also raises contrast against the same light text.
-  { name: "墨黑", theme: { bg: "#0a0b0c", text: "#eeeeef", accent: "#5b9cf5" } },
-  { name: "暖棕", theme: { bg: "#24201c", text: "#e3dcd2", accent: "#c9785d" } },
-  { name: "浅色", theme: { bg: "#f6f5f2", text: "#26272b", accent: "#2f6fd6" } },
+  preset("墨黑", "Ink Black", INK),
+  preset("暖棕", "Warm Brown", { bg: "#24201c", text: "#e3dcd2", accent: "#c9785d" }),
+  preset("浅色", "Light", { bg: "#f6f5f2", text: "#26272b", accent: "#2f6fd6" }),
   // Catppuccin Mocha, a Ghostty theme; the previous default.
-  { name: "Mocha", theme: { bg: "#1e1e2e", text: "#cdd6f4", accent: "#89b4fa" } },
+  { name: "Mocha", theme: MOCHA },
 ];
 
-const MOCHA = PRESETS.find((p) => p.name === "Mocha")!.theme;
-const DEFAULT = PRESETS.find((p) => p.name === "墨黑")!.theme;
+const DEFAULT = INK;
 
 /** Catppuccin Mocha's 16 terminal colors, so Claude's and Codex's colored output looks as it does in Ghostty. */
 const DARK_ANSI: ITheme = {

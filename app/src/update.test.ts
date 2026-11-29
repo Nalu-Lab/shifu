@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it } from "vitest";
 import { setChinese } from "./i18n";
-import { notesFor, progressText } from "./update";
+import { notesFor, parseInline, parseNotes, progressText, renderNotes } from "./update";
 
 afterEach(() => setChinese(true));
 
@@ -23,5 +23,33 @@ describe("progressText", () => {
     setChinese(false);
     expect(progressText({ phase: "download", downloaded: 1048576, total: null })).toBe("Downloading 1.0 MB");
     expect(progressText({ phase: "restart" })).toBe("Restarting…");
+  });
+});
+
+describe("release notes", () => {
+  const notes = "Shifu now **updates itself**.\nRestart when asked.\n\n- Run `shifu doctor`\n  to check\n- <b>not html</b>\n\n## Fixes\nDone.";
+  it("keeps paragraphs, bullets, code and bold apart", () => {
+    expect(parseNotes(notes)).toEqual([
+      { kind: "p", spans: [{ kind: "text", text: "Shifu now " }, { kind: "bold", text: "updates itself" }, { kind: "text", text: ". Restart when asked." }] },
+      { kind: "ul", items: [
+        [{ kind: "text", text: "Run " }, { kind: "code", text: "shifu doctor" }, { kind: "text", text: " to check" }],
+        [{ kind: "text", text: "<b>not html</b>" }],
+      ] },
+      { kind: "p", spans: [{ kind: "bold", text: "Fixes" }] },
+      { kind: "p", spans: [{ kind: "text", text: "Done." }] },
+    ]);
+    expect(parseNotes("应用内\n更新")).toEqual([{ kind: "p", spans: [{ kind: "text", text: "应用内更新" }] }]);
+    expect(parseInline("a ` b ** c")).toEqual([{ kind: "text", text: "a ` b ** c" }]);
+  });
+
+  it("builds elements with textContent, so markup in the notes stays text", () => {
+    type Node = { tag: string; className: string; textContent: string; children: Node[]; append(n: Node): void };
+    const make = (tag: string): Node => ({ tag, className: "", textContent: "", children: [], append(n) { this.children.push(n); } });
+    const box = renderNotes(notes, { createElement: make } as unknown as Document) as unknown as Node;
+    const shape = (n: Node): unknown => (n.children.length ? [n.tag, ...n.children.map(shape)] : [n.tag, n.textContent]);
+    expect(box.className).toBe("update-notes");
+    expect(box.children.map((n) => n.tag)).toEqual(["p", "ul", "p", "p"]);
+    expect(shape(box.children[0])).toEqual(["p", ["span", "Shifu now "], ["strong", "updates itself"], ["span", ". Restart when asked."]]);
+    expect(shape(box.children[1])).toEqual(["ul", ["li", ["span", "Run "], ["code", "shifu doctor"], ["span", " to check"]], ["li", ["span", "<b>not html</b>"]]]);
   });
 });

@@ -1,4 +1,5 @@
 import { resourcesGet } from "./api";
+import { tr } from "./i18n";
 import { agentLabel } from "./format";
 import { findAgent, getTasks, reportError } from "./store";
 
@@ -29,7 +30,8 @@ export function formatCpu(cpu: number): string {
 
 export function summary(r: Resources): string {
   const total = r.agents.reduce((s, a) => s + a.bytes, 0);
-  return `${r.agents.length} 个对话 · ${formatBytes(total)}`;
+  const n = r.agents.length;
+  return tr(`${n} 个对话 · ${formatBytes(total)}`, `${n} conversation${n === 1 ? "" : "s"} · ${formatBytes(total)}`);
 }
 
 export interface MemoryActions {
@@ -56,7 +58,7 @@ export class MemoryBar {
     this.line.setAttribute("aria-controls", this.list.id);
     this.element.append(this.list, this.line);
     this.element.hidden = true;
-    this.line.title = "每个对话占的内存（和活动监视器的「内存」一列同一个数），点一下看明细";
+    this.line.title = tr("每个对话占的内存（和活动监视器的「内存」一列同一个数），点一下看明细", "Memory per conversation (the same number as Activity Monitor's Memory column). Click for details");
     this.line.addEventListener("click", () => {
       this.unfolded = !this.unfolded;
       this.render();
@@ -96,21 +98,21 @@ export class MemoryBar {
     this.element.hidden = false;
     const host = document.createElement("span");
     host.className = `membar-host${r.pressure >= 4 ? " critical" : r.pressure >= 2 ? " tight" : ""}`;
-    host.textContent = `本机 ${r.host_used_percent}%`;
-    host.title = `本机 ${formatBytes(r.host_total)} 内存用了 ${r.host_used_percent}%`;
+    host.textContent = tr(`本机 ${r.host_used_percent}%`, `Mac ${r.host_used_percent}%`);
+    host.title = tr(`本机 ${formatBytes(r.host_total)} 内存用了 ${r.host_used_percent}%`, `${r.host_used_percent}% of this Mac's ${formatBytes(r.host_total)} memory in use`);
     const text = document.createElement("span");
     text.className = "membar-text";
     text.textContent = summary(r);
     if (r.strays.length) {
       const stray = document.createElement("span");
       stray.className = "membar-stray-count";
-      stray.textContent = ` · 无主 ${r.strays.length}`;
+      stray.textContent = tr(` · 无主 ${r.strays.length}`, ` · ${r.strays.length} orphaned`);
       text.append(stray);
     }
     const icon = document.createElement("span");
     icon.innerHTML = '<svg width="15" height="15" viewBox="0 0 15 15" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M1 8h3l2-5 3 9 2-4h3"/></svg>';
     this.line.replaceChildren(icon, text, host);
-    this.line.setAttribute("aria-label", `进程监控，${summary(r)}，本机内存 ${r.host_used_percent}%`);
+    this.line.setAttribute("aria-label", tr(`进程监控，${summary(r)}，本机内存 ${r.host_used_percent}%`, `Process Monitor, ${summary(r)}, Mac memory ${r.host_used_percent}%`));
     this.line.setAttribute("aria-expanded", String(this.unfolded));
     this.list.hidden = !this.unfolded;
     if (!this.unfolded) return;
@@ -130,12 +132,12 @@ export class MemoryBar {
       e.title = hint;
       return e;
     };
-    const head = row("", 0, 0, "CPU：100% 是一个核满负荷；内存：和活动监视器同一个数", "membar-head");
+    const head = row("", 0, 0, tr("CPU：100% 是一个核满负荷；内存：和活动监视器同一个数", "CPU: 100% is one core fully busy. Memory: the same number as Activity Monitor"), "membar-head");
     head.children[1].textContent = "CPU";
-    head.children[2].textContent = "内存";
+    head.children[2].textContent = tr("内存", "Memory");
     const agents = r.agents.map((a) => {
       const agent = findAgent(a.name);
-      const e = row(agent ? agentLabel(agent) : a.name, a.bytes, a.cpu, `${a.name}，${a.processes} 个进程（它自己和它开的工具、子进程）。点一下打开`, "membar-agent");
+      const e = row(agent ? agentLabel(agent) : a.name, a.bytes, a.cpu, tr(`${a.name}，${a.processes} 个进程（它自己和它开的工具、子进程）。点一下打开`, `${a.name}, ${a.processes} process${a.processes === 1 ? "" : "es"} (itself plus the tools and subprocesses it started). Click to open`), "membar-agent");
       e.addEventListener("click", () => this.open(a.name));
       e.tabIndex = 0;
       e.setAttribute("role", "button");
@@ -148,14 +150,14 @@ export class MemoryBar {
       return e;
     });
     const strays = r.strays.map((s) =>
-      row(`无主终端 ${s.session}`, s.bytes, s.cpu, "Shifu 的 tmux 里有这个终端，但没有哪个对话认领它。确认没用的话可以在终端里关掉", "membar-stray"),
+      row(tr(`无主终端 ${s.session}`, `Orphaned terminal ${s.session}`), s.bytes, s.cpu, tr("Shifu 的 tmux 里有这个终端，但没有哪个对话认领它。确认没用的话可以在终端里关掉", "This terminal is in Shifu's tmux, but no conversation claims it. If it's unused, you can close it in a terminal"), "membar-stray"),
     );
     const s = r.shifu;
     const shifu = [
-      row("Shifu 自己", s.app + s.web + s.tmux, s.cpu, "应用、它的网页进程和托管对话的 tmux 加起来"),
-      row("程序", s.app, 0, "Shifu 主进程", "membar-sub"),
-      row("页面", s.web, 0, "WebKit 替 Shifu 跑页面、图形和网络的几个进程", "membar-sub"),
-      row("tmux", s.tmux, 0, "托管所有对话终端的 tmux 服务", "membar-sub"),
+      row(tr("Shifu 自己", "Shifu itself"), s.app + s.web + s.tmux, s.cpu, tr("应用、它的网页进程和托管对话的 tmux 加起来", "The app, its web processes and the tmux that hosts conversations, combined")),
+      row(tr("程序", "App"), s.app, 0, tr("Shifu 主进程", "Shifu main process"), "membar-sub"),
+      row(tr("页面", "Pages"), s.web, 0, tr("WebKit 替 Shifu 跑页面、图形和网络的几个进程", "WebKit processes running Shifu's pages, graphics and networking"), "membar-sub"),
+      row("tmux", s.tmux, 0, tr("托管所有对话终端的 tmux 服务", "The tmux server hosting all conversation terminals"), "membar-sub"),
     ];
     this.list.replaceChildren(head, ...agents, ...strays, ...shifu);
   }
