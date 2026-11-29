@@ -40,8 +40,10 @@ pub fn setup_run(
     task: Option<String>,
     label: String,
 ) -> Result<Changed, String> {
-    let found = shifu::clis::detect(&shifu::clis::agent_path().unwrap_or_default());
-    let command = terminal_command(&found, &kind, &action, &cfg.shifu_bin);
+    let path = shifu::clis::agent_path().unwrap_or_default();
+    let found = shifu::clis::detect(&path);
+    let command = terminal_command(&found, &kind, &action, &cfg.shifu_bin)
+        .map(|c| if action == "install" { shifu::clis::install_line_here(&c, &path, &user_home()) } else { c });
     let opens = match (&command, action.as_str()) {
         (Some(_), _) => "terminal",
         (None, "login") if found.iter().any(|a| a.kind == kind && a.path.is_some()) => kind.as_str(),
@@ -69,6 +71,25 @@ fn type_line(name: &str, command: &str, label: &str) -> Result<(), String> {
     let tmux = shifu::tmux::Tmux::from_env();
     tmux.run(["send-keys", "-t", &pane, "-l", command])?;
     tmux.run(["send-keys", "-t", &pane, "Enter"]).map(|_| ())
+}
+
+/// Whether the shell in terminal tab `agent` is waiting at its prompt: the command typed there has exited (or not
+/// started yet). The tab's shell is its pane's process, which holds the terminal's foreground exactly when nothing
+/// it started does. `None` when the tab or its pane is gone.
+#[tauri::command]
+pub fn setup_tab_idle(agent: String) -> Option<bool> {
+    let pane = shifu::agent::load(&agent).ok()??.pane_id?;
+    let pid = shifu::tmux::Tmux::from_env().run(["display-message", "-p", "-t", &pane, "#{pane_pid}"]).ok()?;
+    let pid = pid.trim().to_string();
+    let out = Command::new("ps").args(["-o", "tpgid=", "-p", &pid]).stdin(Stdio::null()).output().ok()?;
+    shell_idle(&pid, &String::from_utf8_lossy(&out.stdout))
+}
+
+/// `tpgid` (`ps -o tpgid=` of the pane's shell `pid`) is the terminal's foreground process group: the shell's own
+/// when it is at its prompt.
+fn shell_idle(pid: &str, tpgid: &str) -> Option<bool> {
+    let (pid, tpgid) = (pid.trim(), tpgid.trim());
+    (!pid.is_empty() && !tpgid.is_empty()).then(|| pid == tpgid)
 }
 
 #[derive(Serialize, Debug, Default)]
@@ -148,5 +169,45 @@ mod tests {
         assert_eq!(terminal_command(&found, "nobody", "install", "/s"), None);
         assert_eq!(terminal_command(&found, "claude", "rm -rf", "/s"), None);
         assert_eq!(terminal_command(&found, "", "browser", "/a b/shifu").as_deref(), Some("'/a b/shifu' browser install"));
+    }
+
+    #[test]
+    fn a_tab_is_idle_when_its_shell_holds_the_foreground() {
+        assert_eq!(shell_idle("91308\n", "91308\n"), Some(true));
+        assert_eq!(shell_idle("91308", " 91353"), Some(false));
+        assert_eq!(shell_idle("91308", ""), None);
+    }
+
+    /// The real thing: a shell in a tmux pane, while a typed pipeline runs and after it exits.
+    #[test]
+    fn a_pane_shell_is_idle_only_between_commands() {
+        let tmux = shifu::tmux::find_tmux_bin();
+        let socket = format!("shifu-idle-{}", std::process::id());
+        let t = |args: &[&str]| {
+            Command::new(&tmux).arg("-L").arg(&socket).args(args).output().map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+        };
+        if !t(&["new-session", "-d", "-s", "p", "/bin/sh"]).is_ok_and(|_| t(&["has-session", "-t", "p"]).is_ok()) {
+            return; // no tmux here
+        }
+        let idle = || {
+            let pid = t(&["display-message", "-p", "-t", "p", "#{pane_pid}"]).unwrap_or_default();
+            let out = Command::new("ps").args(["-o", "tpgid=", "-p", &pid]).output().unwrap();
+            shell_idle(&pid, &String::from_utf8_lossy(&out.stdout))
+        };
+        let wait_for = |want: bool| {
+            (0..100).any(|_| {
+                let hit = idle() == Some(want);
+                if !hit {
+                    std::thread::sleep(std::time::Duration::from_millis(50));
+                }
+                hit
+            })
+        };
+        assert!(wait_for(true));
+        t(&["send-keys", "-t", "p", "sleep 2 | cat", "Enter"]).unwrap();
+        let busy = wait_for(false);
+        let back = wait_for(true);
+        let _ = t(&["kill-server"]);
+        assert!(busy && back);
     }
 }

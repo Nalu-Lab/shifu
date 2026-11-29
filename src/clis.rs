@@ -170,6 +170,64 @@ pub fn install_command(id: &str, table: Option<&str>) -> Option<String> {
     std::env::var(key).ok().filter(|c| !c.trim().is_empty()).or_else(|| table.map(Into::into))
 }
 
+/// Where `npm install -g` falls back to when npm's own global folder is not this user's to write: the per-user prefix
+/// npm's docs suggest. Its `bin` is in `fallback_dirs`, so what lands there is found and started without a restart.
+pub const USER_NPM_PREFIX: &str = "~/.npm-global";
+
+/// The global prefix of the npm at `npm` (as found on the PATH, not resolved): `NPM_CONFIG_PREFIX`, else `prefix=`
+/// in `~/.npmrc`, else the folder above npm's `bin` (`/usr/local` for the nodejs.org installer, `/opt/homebrew`,
+/// an nvm version folder). Read from files, so nothing is run.
+pub fn npm_global_prefix(npm: &Path, home: &str, var: impl Fn(&str) -> Option<String>) -> Option<PathBuf> {
+    let expand = |p: &str| match p.strip_prefix("~/") {
+        Some(rest) => PathBuf::from(home).join(rest),
+        None => PathBuf::from(p.replace("${HOME}", home).replace("$HOME", home)),
+    };
+    if let Some(p) = var("NPM_CONFIG_PREFIX").or_else(|| var("npm_config_prefix")).filter(|p| !p.trim().is_empty()) {
+        return Some(expand(p.trim()));
+    }
+    let npmrc = std::fs::read_to_string(Path::new(home).join(".npmrc")).unwrap_or_default();
+    let configured = npmrc.lines().find_map(|line| {
+        let (key, value) = line.split_once('=')?;
+        (key.trim() == "prefix").then(|| value.trim().trim_matches('"').to_string()).filter(|v| !v.is_empty())
+    });
+    if let Some(p) = configured {
+        return Some(expand(&p));
+    }
+    npm.parent()?.parent().map(Path::to_path_buf)
+}
+
+/// This user may create files in `dir`, or (when it is not there yet) in the nearest folder above it that is.
+pub fn dir_writable(dir: &Path) -> bool {
+    use std::os::unix::ffi::OsStrExt;
+    let Some(existing) = dir.ancestors().find(|d| d.exists()) else { return false };
+    let Ok(c) = std::ffi::CString::new(existing.as_os_str().as_bytes()) else { return false };
+    // SAFETY: `c` is a valid NUL-terminated path for the duration of the call.
+    unsafe { libc::access(c.as_ptr(), libc::W_OK) == 0 }
+}
+
+/// `npm install -g` can write under `prefix`: its `lib/node_modules` and its `bin`.
+pub fn npm_prefix_writable(prefix: &Path) -> bool {
+    dir_writable(&prefix.join("lib/node_modules")) && dir_writable(&prefix.join("bin"))
+}
+
+/// The line the one-click install types. An `npm install -g …` whose global folder this user cannot write (Node
+/// from the nodejs.org installer puts it in root-owned `/usr/local`, so it fails with EACCES) installs into
+/// `USER_NPM_PREFIX` instead; never with sudo. Every other command is typed as it is.
+pub fn install_line(command: &str, global_writable: bool) -> String {
+    match command.strip_prefix("npm install -g ") {
+        Some(rest) if !global_writable => format!("npm install -g --prefix {USER_NPM_PREFIX} {rest}"),
+        _ => command.to_string(),
+    }
+}
+
+/// `install_line` for the npm found in `path` (none found: as it is).
+pub fn install_line_here(command: &str, path: &str, home: &str) -> String {
+    let writable = find_program(path, &["npm"])
+        .and_then(|npm| npm_global_prefix(&npm, home, |k| std::env::var(k).ok()))
+        .is_none_or(|prefix| npm_prefix_writable(&prefix));
+    install_line(command, writable)
+}
+
 /// Every agent in `agents_spec::AGENTS`, then the user's own from `<SHIFU_HOME>/agents.json`, with where each was
 /// found in `path`. StepFun counts as installed when node is there and Shifu's Pi runtime is set up; Qwen honours
 /// `SHIFU_QWEN_BIN` as `shifu qwen` does.
@@ -382,6 +440,46 @@ mod tests {
         assert_eq!(signed_in("claude", &home, moved), Some(false));
         let keyed = |key: &str| (key == "ANTHROPIC_API_KEY" || key == "CLAUDE_CONFIG_DIR").then(|| if key == "ANTHROPIC_API_KEY" { "k".to_string() } else { elsewhere.to_string_lossy().into_owned() });
         assert_eq!(signed_in("claude", &home, keyed), Some(true));
+        std::fs::remove_dir_all(&home).unwrap();
+    }
+
+    #[test]
+    fn npm_installs_go_to_the_user_prefix_when_the_global_folder_is_not_writable() {
+        let codex = "npm install -g @openai/codex";
+        assert_eq!(install_line(codex, true), codex);
+        assert_eq!(install_line(codex, false), "npm install -g --prefix ~/.npm-global @openai/codex");
+        let script = "curl -fsSL https://claude.ai/install.sh | bash";
+        assert_eq!(install_line(script, false), script);
+        // Where the user prefix lands is one of the folders detection and sessions look in.
+        assert!(fallback_dirs("/Users/e").contains(&"/Users/e/.npm-global/bin".to_string()));
+        assert!(fallback_dirs("/Users/e").contains(&"/Users/e/.local/bin".to_string()));
+    }
+
+    #[test]
+    fn the_npm_prefix_is_the_variable_then_npmrc_then_the_folder_above_npm() {
+        let home = std::env::temp_dir().join(format!("shifu-npmprefix-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&home);
+        std::fs::create_dir_all(&home).unwrap();
+        let h = home.to_string_lossy().into_owned();
+        let none = |_: &str| None;
+        let npm = Path::new("/usr/local/bin/npm");
+        assert_eq!(npm_global_prefix(npm, &h, none), Some(PathBuf::from("/usr/local")));
+        std::fs::write(home.join(".npmrc"), "fund=false\nprefix = ~/.npm-global\n").unwrap();
+        assert_eq!(npm_global_prefix(npm, &h, none), Some(home.join(".npm-global")));
+        let set = |k: &str| (k == "NPM_CONFIG_PREFIX").then(|| "/opt/n".to_string());
+        assert_eq!(npm_global_prefix(npm, &h, set), Some(PathBuf::from("/opt/n")));
+        // A root-owned prefix, as /usr/local is after the nodejs.org installer.
+        assert!(!npm_prefix_writable(Path::new("/usr")));
+        // A folder that is not there yet counts by the nearest one above it.
+        assert!(npm_prefix_writable(&home.join("not-yet")));
+        let locked = home.join("locked");
+        std::fs::create_dir_all(locked.join("lib/node_modules")).unwrap();
+        std::fs::create_dir_all(locked.join("bin")).unwrap();
+        assert!(npm_prefix_writable(&locked));
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(locked.join("lib/node_modules"), std::fs::Permissions::from_mode(0o555)).unwrap();
+        assert!(!npm_prefix_writable(&locked));
+        std::fs::set_permissions(locked.join("lib/node_modules"), std::fs::Permissions::from_mode(0o755)).unwrap();
         std::fs::remove_dir_all(&home).unwrap();
     }
 
