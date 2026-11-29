@@ -274,7 +274,7 @@ fn cli_mismatch(cfg: State<Config>) -> Option<String> {
 /// Run once by the window at launch: cleans up after an update that changed the signing certificate (F28) and
 /// says whether the chats' terminal server still runs under the old signature.
 #[tauri::command]
-async fn stale_terminal_check(cfg: State<'_, Config>) -> Result<bool, String> {
+async fn stale_terminal_check(cfg: State<'_, Config>) -> Result<Option<stale::Notice>, String> {
     let (home, socket) = (cfg.home.clone(), cfg.socket.clone());
     tauri::async_runtime::spawn_blocking(move || stale::sweep(&home, &socket)).await.map_err(|e| e.to_string())
 }

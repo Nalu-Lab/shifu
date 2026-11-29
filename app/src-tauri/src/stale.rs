@@ -4,9 +4,10 @@
 //! programs the previous build started (its terminal server, browser helpers, remote gateway) keep running and
 //! keep asking for folder access on the old build's behalf; each Allow is stored for whichever signature asked,
 //! so old and new take turns asking forever. On launch, when the signature differs from the one recorded last
-//! time (or nothing was recorded and a program predates this install), the helpers are stopped or restarted, and
-//! an old terminal server is reported so the window can offer to restart the chats: they hold running work, so
-//! they are never stopped without the user.
+//! time, the helpers are stopped or restarted and an old terminal server is reported so the window can offer to
+//! restart the chats: they hold running work, so they are never stopped without the user. With no record yet
+//! (the first launch of a build with this check) the previous signer is unknown: programs that predate this
+//! install only produce the notice.
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -136,40 +137,74 @@ fn record_file(home: &Path) -> PathBuf {
     home.join("signature.json")
 }
 
-/// Runs once at launch. Returns whether the chats' terminal server still runs under the previous signature.
-pub fn sweep(home: &Path, socket: &str) -> bool {
-    let Some(bundle) = std::env::current_exe().ok().and_then(|e| bundle_of(&e)) else { return false };
-    let (Some(now_signer), Some(installed)) = (signer(&bundle), installed_at(&bundle)) else { return false };
-    let previous: Option<Record> = std::fs::read(record_file(home)).ok().and_then(|b| serde_json::from_slice(&b).ok());
-    let changed = previous.as_ref().map(|r| r.signer != now_signer);
-    let server = terminal_server_pid(socket);
-    let recorded_old = previous.as_ref().and_then(|r| r.old_terminal_server);
-    let p = plan(&processes(), changed, installed, server, recorded_old.is_some() && recorded_old == server);
+fn terminal_chats(socket: &str) -> usize {
+    let tmux = shifu::tmux::tmux_bin_for(socket);
+    Command::new(tmux).args(["-L", socket, "list-sessions", "-F", "x"]).output()
+        .map(|o| String::from_utf8_lossy(&o.stdout).lines().count()).unwrap_or(0)
+}
+
+fn act(p: &Plan) {
     for pid in &p.stop {
-        // SAFETY: plain signal to a process of this user, chosen above.
+        // SAFETY: plain signal to a process of this user, chosen by `plan`.
         unsafe { libc::kill(*pid, libc::SIGTERM) };
     }
     if !p.stop.is_empty() {
-        eprintln!("shifu-app: stopped {} browser helper(s) left by a build with another signature", p.stop.len());
+        eprintln!("shifu-app: stopped {} browser helper(s) left by an older build; agent browser sessions in them end", p.stop.len());
     }
     if p.restart_remote {
         let uid = unsafe { libc::getuid() };
         let target = format!("gui/{uid}/dev.longado.shifu.remote");
         let _ = Command::new("/bin/launchctl").args(["kickstart", "-k", &target]).output();
     }
-    let record = Record { signer: now_signer, old_terminal_server: if p.old_terminal_server { server } else { None } };
-    if let Ok(bytes) = serde_json::to_string(&record) {
-        let _ = crate::config::write_atomic(&record_file(home), &bytes);
-    }
-    p.old_terminal_server
 }
 
-/// Stops the chats' terminal server; each chat comes back when it is opened.
+/// What the window shows after launch: leftovers from an older build need the user, and how many chats
+/// a restart would stop.
+#[derive(serde::Serialize, Debug, PartialEq)]
+pub struct Notice {
+    pub chats: usize,
+}
+
+/// Runs once at launch. On a known signature change the browser helpers and remote server are handled at once.
+/// With no record yet the previous signer is unknown, so nothing is stopped: leftovers from before this install
+/// only produce the notice, and the user decides.
+pub fn sweep(home: &Path, socket: &str) -> Option<Notice> {
+    let bundle = std::env::current_exe().ok().and_then(|e| bundle_of(&e))?;
+    let (now_signer, installed) = (signer(&bundle)?, installed_at(&bundle)?);
+    let previous: Option<Record> = std::fs::read(record_file(home)).ok().and_then(|b| serde_json::from_slice(&b).ok());
+    let changed = previous.as_ref().map(|r| r.signer != now_signer);
+    let server = terminal_server_pid(socket);
+    let recorded_old = previous.as_ref().and_then(|r| r.old_terminal_server);
+    let p = plan(&processes(), changed, installed, server, recorded_old.is_some() && recorded_old == server);
+    let leftovers = match changed {
+        Some(true) => {
+            act(&p);
+            p.old_terminal_server
+        }
+        Some(false) => p.old_terminal_server,
+        None => p != Plan::default(),
+    };
+    // With no record and leftovers, the server is remembered as "maybe old" until the user answers.
+    let old = (leftovers && p.old_terminal_server).then_some(server).flatten();
+    let record = Record { signer: now_signer, old_terminal_server: old };
+    if let Ok(text) = serde_json::to_string(&record) {
+        let _ = crate::config::write_atomic(&record_file(home), &text);
+    }
+    leftovers.then(|| Notice { chats: if p.old_terminal_server { terminal_chats(socket) } else { 0 } })
+}
+
+/// The notice's button: everything from before this install stops (browser helpers, remote server restart)
+/// and the chats' terminal server ends; each chat comes back when it is opened, work in progress does not.
 pub fn restart_terminal_server(home: &Path, socket: &str) -> Result<(), String> {
+    if let Some(installed) = std::env::current_exe().ok().and_then(|e| bundle_of(&e)).and_then(|b| installed_at(&b)) {
+        act(&plan(&processes(), None, installed, None, false));
+    }
     let tmux = shifu::tmux::tmux_bin_for(socket);
-    let out = Command::new(tmux).args(["-L", socket, "kill-server"]).output().map_err(|e| e.to_string())?;
-    if !out.status.success() {
-        return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
+    if terminal_server_pid(socket).is_some() {
+        let out = Command::new(tmux).args(["-L", socket, "kill-server"]).output().map_err(|e| e.to_string())?;
+        if !out.status.success() {
+            return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
+        }
     }
     forget_old_terminal_server(home);
     Ok(())

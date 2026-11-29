@@ -407,11 +407,14 @@ async function main() {
   }
   void pmDir().then((dir) => sidebar.setRoleDir("pm", dir)).catch(reportError);
   void cliMismatch().then((why) => why && sidebar.setNotice(why)).catch(reportError);
-  void staleTerminalCheck().then((old) => old && sidebar.setNotice(
-    tr("这些对话还在旧版 Shifu 的签名下运行。macOS 若反复询问文件夹权限，重启对话即可停止；每个对话在点开时恢复。",
-      "These chats still run under the previous Shifu build's signature. If macOS keeps asking for folder access, restart the chats to stop it; each chat comes back when you open it."),
+  void staleTerminalCheck().then((found) => found && sidebar.setNotice(
+    found.chats > 0
+      ? tr(`更新前的旧版 Shifu 留下了后台程序，${found.chats} 个对话也还在旧版下运行。macOS 若反复询问文件夹权限，点「重启对话」：正在进行的工作会停下，每个对话点开时恢复。`,
+        `Programs from the Shifu build before this update are still running, including ${found.chats} chat(s). If macOS keeps asking for folder access, click "Restart chats": work in progress stops, and each chat comes back when you open it.`)
+      : tr("更新前的旧版 Shifu 留下了后台程序。macOS 若反复询问文件夹权限，点「清理」。",
+        "Programs from the Shifu build before this update are still running. If macOS keeps asking for folder access, click \"Clean up\"."),
     [
-      { label: tr("重启对话", "Restart chats"), run: staleTerminalRestart },
+      { label: found.chats > 0 ? tr("重启对话", "Restart chats") : tr("清理", "Clean up"), run: staleTerminalRestart },
       { label: tr("以后再说", "Not now"), run: staleTerminalDismiss },
     ],
   )).catch(reportError);
