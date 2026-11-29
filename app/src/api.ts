@@ -230,6 +230,8 @@ export interface SetupExtras {
 }
 export const setupExtras = () => invoke<SetupExtras>("setup_extras");
 export const setupOpen = (what: "computer" | "notifications") => invoke<void>("setup_open", { what });
+/** Whether terminal tab `agent`'s shell is back at its prompt (the typed command exited); null when the tab is gone. */
+export const setupTabIdle = (agent: string) => invoke<boolean | null>("setup_tab_idle", { agent });
 /** Which agent CLIs (and tmux) are installed here: file checks only, nothing is started. */
 export const clisDetect = () => invoke<CliReport>("clis_detect");
 

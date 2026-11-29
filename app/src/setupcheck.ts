@@ -5,7 +5,7 @@
  *  checklist steps aside meanwhile and comes back by itself once the detection sees the result. Nothing runs
  *  without a click. Shown on the empty page and in the first-run guide until ready, and from the app menu any
  *  time. */
-import { type CliFound, type CliReport, type SetupExtras, clipboardWrite, pathOpen, setupExtras, setupOpen } from "./api";
+import { type CliFound, type CliReport, type SetupExtras, clipboardWrite, pathOpen, setupExtras, setupOpen, setupTabIdle } from "./api";
 import { getClis, onClisChange, refreshClis, splitAgents } from "./models";
 import { missingLine } from "./newpopover";
 import { reportError } from "./store";
@@ -163,8 +163,8 @@ export function tabLabel(action: SetupAction): string {
   return tr("设置浏览器", "Browser Setup");
 }
 
-/** Opens a terminal action's tab (main.ts: setup_run, then shows it). */
-type OpenTab = (kind: string, action: "install" | "login" | "browser", label: string) => Promise<void>;
+/** Opens a terminal action's tab (main.ts: setup_run, then shows it); the tab's agent name. */
+type OpenTab = (kind: string, action: "install" | "login" | "browser", label: string) => Promise<string | null>;
 let openTab: OpenTab = () => Promise.reject(new Error("not ready"));
 export function setSetupTabOpener(open: OpenTab): void {
   openTab = open;
@@ -180,8 +180,20 @@ function done(action: SetupAction, extras: SetupExtras | null): boolean {
 
 const POLL_MS = 3000;
 const POLL_FOR_MS = 20 * 60 * 1000;
+/** A shell that never looked busy may still be loading its rc files when the command is typed. */
+const START_GRACE_MS = 10_000;
 /** Which action is under way, shown on its row. */
 let running: SetupAction | null = null;
+/** The install whose command exited without the agent showing up (offline, a proxy, an npm error). */
+let stalled: SetupAction | null = null;
+
+/** An install has stopped short: its tab's shell is back at the prompt (after it was seen busy, or after the grace
+ *  time for a command that failed at once) and the agent is still not found. */
+export function installStalled(idle: boolean | null, seenBusy: boolean, elapsedMs: number): boolean {
+  return idle === true && (seenBusy || elapsedMs >= START_GRACE_MS);
+}
+
+const STALLED = (): string => tr("没装完，见标签页", "Install didn't finish — see the tab");
 
 /** Runs `action`. Terminal ones hide `overlay` behind a small 返回 button and check every few seconds; once the
  *  agent is found (signed in, the runtime installed) the overlay comes back by itself. */
@@ -191,17 +203,25 @@ export async function runAction(action: SetupAction, overlay: HTMLElement, repai
     repaint();
     return;
   }
-  await openTab(action.kind, action.do, tabLabel(action));
+  const tab = await openTab(action.kind, action.do, tabLabel(action));
   running = action;
+  stalled = null;
   overlay.hidden = true;
-  const back = button(tr("返回准备情况", "Back to Setup"), "btn primary setup-back", () => finish());
+  const backText = tr("返回准备情况", "Back to Setup");
+  const back = button(backText, "btn primary setup-back", () => finish());
   document.body.append(back);
   const started = Date.now();
+  let seenBusy = false;
   const timer = window.setInterval(() => {
     if (Date.now() - started > POLL_FOR_MS) return window.clearInterval(timer);
     const extras = action.do === "browser" ? setupExtras().catch(() => null) : Promise.resolve(null);
-    void Promise.all([refreshClis(), extras]).then(([, e]) => {
-      if (done(action, e)) finish();
+    // Asked before the detection, so a command that exited after installing is seen installed, not stalled.
+    const idle = action.do === "install" && tab ? setupTabIdle(tab).catch(() => null) : Promise.resolve(null);
+    void idle.then((i) => Promise.all([i, refreshClis(), extras])).then(([i, , e]) => {
+      if (done(action, e)) return finish();
+      if (i === false) seenBusy = true;
+      stalled = installStalled(i, seenBusy, Date.now() - started) ? action : null;
+      back.textContent = stalled ? `${STALLED()} · ${backText}` : backText;
     }).catch(() => undefined);
   }, POLL_MS);
   function finish(): void {
@@ -218,11 +238,12 @@ function row(item: CheckItem, overlay: HTMLElement | null, repaint: () => void):
   li.className = `setup-item ${item.state}`;
   const head = document.createElement("div");
   head.className = "setup-item-head";
-  const busy = item.action && running?.do === item.action.do && running.kind === item.action.kind;
+  const same = (a: SetupAction | null): boolean => Boolean(item.action && a?.do === item.action.do && a.kind === item.action.kind);
+  const detail = same(stalled) ? STALLED() : same(running) ? tr("进行中…", "In progress…") : item.detail;
   head.append(
     Object.assign(document.createElement("span"), { className: "setup-mark", textContent: MARKS[item.state], ariaHidden: "true" }),
     Object.assign(document.createElement("span"), { className: "setup-label", textContent: item.label }),
-    Object.assign(document.createElement("span"), { className: "setup-detail", textContent: busy ? tr("进行中…", "In progress…") : item.detail }),
+    Object.assign(document.createElement("span"), { className: "setup-detail", textContent: detail }),
   );
   if (item.action && overlay) {
     const action = item.action;

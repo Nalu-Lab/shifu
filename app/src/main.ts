@@ -221,6 +221,7 @@ async function main() {
     setAgents(await agentsList());
     setTaskFile(file);
     if (file.current && agent) await focusAgent(file.current, agent);
+    return agent ?? null;
   });
 
   const createTask = async (project: string, name: string, kind: string) => {

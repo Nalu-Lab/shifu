@@ -230,7 +230,9 @@ pub const AGENTS: &[AgentSpec] = &[
         detect: &["opencode"],
         label: "opencode",
         install_url: "https://opencode.ai/docs/",
-        install_command: Some("npm install -g opencode-ai"),
+        // Its postinstall puts the native binary in place; npm 12 skips install scripts unless allowed, which
+        // leaves an `opencode` that only prints an error. Older npm accepts the flag too (checked 10.9, 11.20, 12.2).
+        install_command: Some("npm install -g --allow-scripts=opencode-ai opencode-ai"),
         login_command: None,
         bypass_args: &["--auto"],
         own_args: NONE,
@@ -296,12 +298,12 @@ pub const AGENTS: &[AgentSpec] = &[
     // cursor.com/install links both `agent` and `cursor-agent`, the Homebrew cask cursor-cli only `cursor-agent`;
     // `agent` alone is too common a name to mean Cursor.
     plain(&["cursor-agent"], "Cursor CLI", "https://cursor.com/docs/cli/installation", Some("curl https://cursor.com/install -fsS | bash")),
-    // npm @factory/cli 1.23.0 (bin `droid`).
-    plain(&["droid"], "Factory Droid", "https://docs.factory.com/droid-cli/quickstart", Some("npm install -g @factory/cli")),
+    // npm @factory/cli 1.23.0 (bin `droid`); its postinstall fetches the binary (see opencode for the flag).
+    plain(&["droid"], "Factory Droid", "https://docs.factory.com/droid-cli/quickstart", Some("npm install -g --allow-scripts=@factory/cli @factory/cli")),
     // npm @github/copilot 1.0.117 (bin `copilot`).
     plain(&["copilot"], "GitHub Copilot CLI", "https://docs.github.com/en/copilot/how-tos/copilot-cli/set-up-copilot-cli/install-copilot-cli", Some("npm install -g @github/copilot")),
-    // npm @charmland/crush 0.104.0.
-    plain(&["crush"], "Crush", "https://github.com/charmbracelet/crush", Some("npm install -g @charmland/crush")),
+    // npm @charmland/crush 0.104.0; postinstall as Factory Droid.
+    plain(&["crush"], "Crush", "https://github.com/charmbracelet/crush", Some("npm install -g --allow-scripts=@charmland/crush @charmland/crush")),
 ];
 
 /// An `extra` plain agent named after its program (`id` is `commands[0]`): found by that name, started as it is,

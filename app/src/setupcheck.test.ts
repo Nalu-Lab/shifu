@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import type { CliFound, CliReport } from "./api";
-import { actionText, installItems, pageOnly, setupChecks, setupReady, signInItems, tabLabel } from "./setupcheck";
+import { actionText, installItems, installStalled, pageOnly, setupChecks, setupReady, signInItems, tabLabel } from "./setupcheck";
 
 const agent = (kind: string, found: boolean, extra: Partial<CliFound> = {}): CliFound => ({
   kind,
@@ -102,5 +102,15 @@ describe("setup checklist", () => {
     expect(actionText({ ...claude, do: "allow" })).toBe("授权");
     expect(tabLabel(claude)).toBe("安装 Claude Code");
     expect(tabLabel({ ...claude, do: "login" })).toBe("登录 Claude Code");
+  });
+});
+
+describe("installStalled", () => {
+  it("is an install whose shell is back at the prompt, after it ran or after the start grace", () => {
+    expect(installStalled(true, true, 3000)).toBe(true);
+    expect(installStalled(true, false, 3000)).toBe(false); // the shell may still be starting
+    expect(installStalled(true, false, 12_000)).toBe(true); // failed at once (offline)
+    expect(installStalled(false, true, 60_000)).toBe(false); // still running
+    expect(installStalled(null, true, 60_000)).toBe(false); // tab gone, or not an install
   });
 });

@@ -869,6 +869,7 @@ fn main() {
             setup::setup_run,
             setup::setup_extras,
             setup::setup_open,
+            setup::setup_tab_idle,
             projectscan::projects_scan,
             ui_chinese,
             agent_new,
