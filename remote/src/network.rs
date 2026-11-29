@@ -144,10 +144,26 @@ const FRAME_PLAINTEXT: usize = 65519;
 /// Room left in each part for the envelope (`type`, `id`, `part`, `more`) and the brackets.
 const PART_BUDGET: usize = FRAME_PLAINTEXT - 256;
 
+/// What answers a `list` request. A controller that asked for `parts` gets `agent_parts`. One that did not
+/// (older Shifu) reads exactly one `agents` reply as the whole list and would take a further part for the answer
+/// to its next request, so it gets the list in one reply as before, or, when that does not fit one frame, a
+/// `request_error`: the old browser client shows it, the old CLI waits for an `agents` reply until it times out.
+/// Never a partial list that could look whole (a title unique in the first part may not be unique at all).
+fn list_replies(request: u32, parts: bool, rows: &[Value]) -> Vec<Value> {
+    if parts {
+        return agent_parts(request, rows);
+    }
+    let whole = json!({"type":"agents","id":request,"agents":rows});
+    if whole.to_string().len() <= FRAME_PLAINTEXT {
+        return vec![whole];
+    }
+    vec![json!({"type":"request_error","id":request,
+        "message":"远端会话太多，这个版本的 Shifu 一次收不下：请更新本机 Shifu。The remote has more sessions than this version of Shifu can receive at once; update Shifu here."})]
+}
+
 /// The session list as one or more `agents` replies to request `request`, each small enough for one frame: every
-/// part but the last says `"more": true`, and the controller joins them. A controller that predates parts takes
-/// the first and ignores the rest, which beats a reply too large to send (the connection closes, and every
-/// reconnect asks for the same list again). A row that cannot fit even alone is cut down to what identifies it.
+/// part but the last says `"more": true`, and the controller joins them (only for a controller that asked, see
+/// `list_replies`). A row that cannot fit even alone is cut down to what identifies it.
 fn agent_parts(request: u32, rows: &[Value]) -> Vec<Value> {
     let mut parts: Vec<Vec<Value>> = vec![Vec::new()];
     let mut used = 0;
@@ -195,6 +211,9 @@ async fn encrypted(
 enum Operation {
     List {
         id: u32,
+        /// The controller joins a list sent in parts (`agent_parts`). Older controllers do not send it.
+        #[serde(default)]
+        parts: bool,
     },
     Catalog {
         id: u32,
@@ -285,10 +304,11 @@ async fn client(
             let clear=cipher.read(&wire)?;
             let command:Operation=serde_json::from_slice(&clear).map_err(|e|e.to_string())?;
             match command {
-                Operation::List{id:request}=>{
+                Operation::List{id:request,parts}=>{
                     let rows=tokio::task::spawn_blocking(||shifu::bridge::rows().into_iter().map(|mut row|{row.last_message=None;row}).collect::<Vec<_>>()).await.map_err(|e|e.to_string())?;
                     let rows=serde_json::to_value(rows).map_err(|e|e.to_string())?;
-                    for part in agent_parts(request,rows.as_array().map(Vec::as_slice).unwrap_or_default()){encrypted(&output,id,&mut cipher,part).await?;}
+                    let rows=rows.as_array().map(Vec::as_slice).unwrap_or_default();
+                    for reply in list_replies(request,parts,rows){encrypted(&output,id,&mut cipher,reply).await?;}
                 },
                 Operation::Catalog{id:request}=>{
                     let result=tokio::task::spawn_blocking(super::session_creation::catalog).await.map_err(|e|e.to_string())?;
@@ -377,6 +397,37 @@ mod tests {
             joined.extend(received["agents"].as_array().unwrap().iter().cloned());
         }
         assert_eq!(joined, rows);
+    }
+
+    #[test]
+    fn an_older_controller_gets_the_whole_list_in_one_reply_or_an_error_never_a_part() {
+        // 65,480 bytes in the old shape: fits one frame, but would be split into parts.
+        let size = |rows: &[Value]| json!({"type":"agents","id":1,"agents":rows}).to_string().len();
+        let mut rows = history(250);
+        while size(&rows) > 65480 {
+            rows.pop();
+        }
+        while size(&rows) < 65480 {
+            rows[0]["title"] = json!(format!("{}x", rows[0]["title"].as_str().unwrap()));
+        }
+        assert_eq!(size(&rows), 65480);
+        let fits = list_replies(1, false, &rows);
+        assert_eq!(fits, vec![json!({"type":"agents","id":1,"agents":rows})]);
+        assert!(fits[0].to_string().len() <= FRAME_PLAINTEXT);
+        assert!(list_replies(1, true, &rows).len() >= 2);
+        // Too long for one frame: an error, with no `agents` reply an old controller could read as the list.
+        let too_long = list_replies(1, false, &history(250));
+        assert_eq!(too_long.len(), 1);
+        assert_eq!((too_long[0]["type"].as_str(), too_long[0]["id"].as_u64()), (Some("request_error"), Some(1)));
+        assert!(too_long[0].to_string().len() <= FRAME_PLAINTEXT);
+    }
+
+    #[test]
+    fn a_list_request_without_parts_reads_as_before() {
+        let old: Operation = serde_json::from_str(r#"{"op":"list","id":1}"#).unwrap();
+        assert!(matches!(old, Operation::List { id: 1, parts: false }));
+        let new: Operation = serde_json::from_str(r#"{"op":"list","id":4,"parts":true}"#).unwrap();
+        assert!(matches!(new, Operation::List { id: 4, parts: true }));
     }
 
     #[test]

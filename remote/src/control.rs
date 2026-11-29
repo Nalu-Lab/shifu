@@ -16,7 +16,7 @@ use tokio_tungstenite::{
 type Result<T> = super::Result<T>;
 type Socket = WebSocketStream<MaybeTlsStream<tokio::net::TcpStream>>;
 
-pub const HELP: &str = "控制已配对的远端 Mac（不改动本机 Shifu 窗口）\n\nshifu remote macs                                   列出桌面 App 已保存的远端 Mac\nshifu remote agents [--all] [--json]                列出远端会话及状态（--all 含已退出的）\nshifu remote new 项目 [claude|codex]                在远端已有项目里新开一个会话\nshifu remote tell 会话 文字… [--done [秒]]          发文字并回车；--done 等它停下再返回屏幕（- 表示从标准输入读）\nshifu remote keys 会话 键… [--done [秒]]            按键：enter esc tab up down left right space backspace ctrl-c，或单个字符\nshifu remote wait 会话… [--all] [--timeout 秒]      等会话停下（等你回复、待批准或退出）再返回屏幕；已停着的立即返回；默认任一个停下就返回\nshifu remote read 会话 [--wait 秒]                  读取远端会话当前屏幕\nshifu remote close 会话                             让该会话里的 Agent 退出\nshifu remote mcp                                    以 MCP 服务（stdio）提供以上能力\n\n通用：--mac 名称或主机 ID（只保存一台时可省略；同名的几台用 shifu remote macs 列出的主机 ID）。会话可写名字（claude-Workspace-7）或标题。";
+pub const HELP: &str = "控制已配对的远端 Mac（不改动本机 Shifu 窗口）\n\nshifu remote macs                                   列出桌面 App 已保存的远端 Mac\nshifu remote agents [--all] [--json]                列出远端会话及状态（--all 含已退出的）\nshifu remote new 项目 [claude|codex]                在远端已有项目里新开一个会话\nshifu remote tell 会话 文字… [--done [秒]]          发文字并回车；--done 等它停下再返回屏幕（- 表示从标准输入读）\nshifu remote keys 会话 键… [--done [秒]]            按键：enter esc tab up down left right space backspace ctrl-c，或单个字符\nshifu remote wait 会话… [--all] [--timeout 秒]      等会话停下（等你回复、待批准或退出）再返回屏幕；已停着的立即返回；默认任一个停下就返回\nshifu remote read 会话 [--wait 秒]                  读取远端会话当前屏幕\nshifu remote close 会话                             让该会话里的 Agent 退出\nshifu remote mcp                                    以 MCP 服务（stdio）提供以上能力\n\n通用：--mac 名称，或 --mac id:主机ID（只保存一台时可省略；同名的几台用 shifu remote macs 第三列的 id:…）。会话可写名字（claude-Workspace-7）或标题。";
 
 #[derive(Deserialize)]
 struct Credential {
@@ -66,35 +66,33 @@ fn pick(selector: Option<&str>) -> Result<Mac> {
     Ok(macs.swap_remove(index))
 }
 
-/// Which saved Mac `--mac` means: its host id (as `shifu remote macs` prints it, or a prefix of at least 6
-/// characters that only one has), or its name when only one Mac has that name. Never a guess between several.
+/// Which saved Mac `--mac` means. A plain value is a name, and must be the name of exactly one Mac. `id:` and a
+/// host id (as `shifu remote macs` prints it), or a prefix of at least 6 characters only one has, is that Mac.
+/// The two never mix: a name that looks like another Mac's id still means the Mac with that name.
 fn select(macs: &[Mac], selector: Option<&str>) -> Result<usize> {
-    let listing = || macs.iter().map(|m| format!("{}（{}）", m.name, m.host)).collect::<Vec<_>>().join("、");
+    let listing = |found: &mut dyn Iterator<Item = &Mac>| found.map(|m| format!("{}（id:{}）", m.name, m.host)).collect::<Vec<_>>().join("、");
     let Some(selector) = selector.map(str::trim).filter(|s| !s.is_empty()) else {
         return match macs.len() {
             1 => Ok(0),
             0 => Err("还没有保存远端 Mac，请先在桌面 Shifu 的「远程连接」里配对".into()),
-            _ => Err(format!("保存了多台远端 Mac，请用 --mac 指定名称或主机 ID：{}", listing())),
+            _ => Err(format!("保存了多台远端 Mac，请用 --mac 名称 或 --mac id:主机ID 指定：{}", listing(&mut macs.iter()))),
         };
     };
-    let only = |found: Vec<usize>| -> Option<Result<usize>> {
-        match found.len() {
-            0 => None,
-            1 => Some(Ok(found[0])),
-            _ => Some(Err(format!(
-                "有 {} 台远端 Mac 都对得上 {selector:?}，请用 --mac 写主机 ID：{}",
-                found.len(),
-                found.iter().map(|&i| format!("{}（{}）", macs[i].name, macs[i].host)).collect::<Vec<_>>().join("、")
-            ))),
+    let found: Vec<usize> = match selector.strip_prefix("id:").map(str::trim) {
+        Some(id) => {
+            let id = id.to_ascii_lowercase();
+            if id.len() < 6 || !hex(&id, id.len()) {
+                return Err(format!("{selector:?} 不是主机 ID：id: 后面写 shifu remote macs 列出的 ID，至少 6 位"));
+            }
+            macs.iter().enumerate().filter(|(_, m)| m.host.to_ascii_lowercase().starts_with(&id)).map(|(i, _)| i).collect()
         }
+        None => macs.iter().enumerate().filter(|(_, m)| m.name == selector).map(|(i, _)| i).collect(),
     };
-    let positions = |hit: &dyn Fn(&Mac) -> bool| macs.iter().enumerate().filter(|(_, m)| hit(m)).map(|(i, _)| i).collect::<Vec<_>>();
-    let id = selector.to_ascii_lowercase();
-    let is_id = id.len() >= 6 && hex(&id, id.len());
-    only(positions(&|m| m.host.eq_ignore_ascii_case(&id)))
-        .or_else(|| only(positions(&|m| m.name == selector)))
-        .or_else(|| is_id.then(|| only(positions(&|m| m.host.to_ascii_lowercase().starts_with(&id)))).flatten())
-        .unwrap_or_else(|| Err(format!("没有叫 {selector:?} 的远端 Mac。已保存：{}", listing())))
+    match found[..] {
+        [one] => Ok(one),
+        [] => Err(format!("没有对得上 {selector:?} 的远端 Mac。已保存：{}", listing(&mut macs.iter()))),
+        _ => Err(format!("有 {} 台远端 Mac 都对得上 {selector:?}，请改用 --mac id:主机ID：{}", found.len(), listing(&mut found.iter().map(|&i| &macs[i])))),
+    }
 }
 
 /// Joins the parts of one `agents` reply (see `agent_parts` on the remote side). A remote that predates parts
@@ -183,12 +181,15 @@ impl Link {
     }
 
     async fn agents(&mut self) -> Result<Vec<Value>> {
-        self.send(json!({"op": "list", "id": 1})).await?;
+        self.send(json!({"op": "list", "id": 1, "parts": true})).await?;
         let mut list = AgentList::default();
         loop {
             let v = self.next(Duration::from_secs(15)).await?;
             if v["type"] == "agents" && v["id"] == 1 && let Some(agents) = list.take(&v)? {
                 return Ok(agents);
+            }
+            if v["type"] == "request_error" && v["id"] == 1 {
+                return Err(v["message"].as_str().unwrap_or("远端没能给出会话列表").to_string());
             }
         }
     }
@@ -304,7 +305,7 @@ fn options(args: &[String]) -> Result<Options> {
     let seconds = |v: Option<&String>, max: f64, flag: &str| v.and_then(|v| v.parse().ok()).filter(|v: &f64| (0.0..=max).contains(v)).ok_or(format!("{flag} 需要 0 到 {max} 之间的秒数"));
     while let Some(arg) = iter.next() {
         match arg.as_str() {
-            "--mac" => o.mac = Some(iter.next().ok_or("--mac 缺少名称或主机 ID")?.clone()),
+            "--mac" => o.mac = Some(iter.next().ok_or("--mac 缺少名称或 id:主机ID")?.clone()),
             "--json" => o.json = true,
             "--all" => o.all = true,
             "--wait" => o.wait = seconds(iter.next(), 60.0, "--wait")?,
@@ -350,7 +351,7 @@ pub fn run(command: &str, args: &[String]) -> Result<()> {
 
 fn execute(command: &str, o: &Options) -> Result<String> {
     if command == "macs" {
-        return Ok(load()?.iter().map(|m| format!("{}\t{}\t{}", m.name, m.relay, m.host)).collect::<Vec<_>>().join("\n"));
+        return Ok(load()?.iter().map(|m| format!("{}\t{}\tid:{}", m.name, m.relay, m.host)).collect::<Vec<_>>().join("\n"));
     }
     let mac = pick(o.mac.as_deref())?;
     tokio::runtime::Runtime::new().map_err(|e| e.to_string())?.block_on(async move {
@@ -522,7 +523,7 @@ async fn act(link: &mut Link, command: &str, o: &Options) -> Result<String> {
 
 fn tools() -> Value {
     let session = json!({"type": "string", "description": "会话名（如 claude-Workspace-7）或完整标题"});
-    let mac = json!({"type": "string", "description": "远端 Mac 名称或主机 ID（shifu remote macs 第三列）；只保存一台时可省略；同名的几台要用主机 ID"});
+    let mac = json!({"type": "string", "description": "远端 Mac 名称，或 id:主机ID（shifu remote macs 第三列）；只保存一台时可省略；同名的几台要用 id:主机ID"});
     let done = json!({"type": "number", "description": "等会话停下（等回复、待批准或退出）的最长秒数；给了就等它做完再返回屏幕"});
     json!([
         {"name": "remote_agents", "description": "列出远端 Mac 上的会话：名字、状态、任务、标题。默认不含已退出的。", "inputSchema": {"type": "object", "properties": {"include_exited": {"type": "boolean"}, "mac": mac}}},
@@ -608,17 +609,29 @@ mod tests {
     fn two_macs_with_the_default_name_are_told_apart_by_host_id() {
         let macs = [saved("远程 Mac", 'a'), saved("远程 Mac", 'b'), saved("Office", 'c')];
         let err = select(&macs, Some("远程 Mac")).unwrap_err();
-        assert!(err.contains("2 台") && err.contains(&"a".repeat(32)) && err.contains(&"b".repeat(32)), "{err}");
-        assert_eq!(select(&macs, Some(&"b".repeat(32))).unwrap(), 1);
-        assert_eq!(select(&macs, Some(&"B".repeat(32))).unwrap(), 1);
-        assert_eq!(select(&macs, Some("bbbbbb")).unwrap(), 1);
-        assert!(select(&macs, Some("bbb")).is_err(), "a prefix too short to be an id");
+        assert!(err.contains("2 台") && err.contains(&format!("id:{}", "a".repeat(32))) && err.contains(&format!("id:{}", "b".repeat(32))), "{err}");
+        assert_eq!(select(&macs, Some(&format!("id:{}", "b".repeat(32)))).unwrap(), 1);
+        assert_eq!(select(&macs, Some(&format!("id:{}", "B".repeat(32)))).unwrap(), 1);
+        assert_eq!(select(&macs, Some("id:bbbbbb")).unwrap(), 1);
+        assert!(select(&macs, Some("id:bbb")).unwrap_err().contains("至少 6 位"));
+        assert!(select(&macs, Some("id:Office")).is_err());
         assert_eq!(select(&macs, Some("Office")).unwrap(), 2);
         assert!(select(&macs, None).unwrap_err().contains("--mac"));
-        assert!(select(&macs, Some("加州 Mac")).unwrap_err().contains("没有叫"));
+        assert!(select(&macs, Some("加州 Mac")).unwrap_err().contains("没有对得上"));
         assert_eq!(select(&macs[2..], None).unwrap(), 0);
         let shared_prefix = [saved("x", 'a'), Mac { host: format!("{}{}", "a".repeat(8), "f".repeat(24)), ..saved("y", 'a') }];
-        assert!(select(&shared_prefix, Some("aaaaaaaa")).unwrap_err().contains("2 台"));
+        assert!(select(&shared_prefix, Some("id:aaaaaaaa")).unwrap_err().contains("2 台"));
+    }
+
+    #[test]
+    fn a_name_that_looks_like_another_macs_id_still_means_the_named_mac() {
+        // Mac A is named with Mac B's full id; Mac C with B's six-character prefix.
+        let b = saved("Lab", 'b');
+        let macs = [saved(&b.host, 'a'), b, saved("bbbbbb", 'c')];
+        assert_eq!(select(&macs, Some(&"b".repeat(32))).unwrap(), 0, "the plain value is A's name");
+        assert_eq!(select(&macs, Some(&format!("id:{}", "b".repeat(32)))).unwrap(), 1);
+        assert_eq!(select(&macs, Some("bbbbbb")).unwrap(), 2, "the plain value is C's name");
+        assert_eq!(select(&macs, Some("id:bbbbbb")).unwrap(), 1);
     }
 
     #[test]

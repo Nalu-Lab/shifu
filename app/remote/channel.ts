@@ -117,7 +117,7 @@ export class RemoteChannel {
           if (value.type === "created" && typeof value.name !== "string") throw new Error("无效的新会话");
           this.requests.get(value.id)?.resolve(value.type === "catalog" ? value.catalog : value.name); this.requests.delete(value.id);
         } else if (value.type === "request_error") {
-          this.requests.get(value.id)?.reject(new RequestRejected(String(value.message || "远端请求失败"))); this.requests.delete(value.id);
+          this.requests.get(value.id)?.reject(new RequestRejected(String(value.message || "远端请求失败"))); this.requests.delete(value.id); this.listParts.delete(value.id);
         } else if (value.type === "terminal") {
           const data = value.binary ? Uint8Array.from(atob(value.binary), b => b.charCodeAt(0)).buffer : value.text;
           this.terminal?.onmessage?.(new MessageEvent("message", { data }));
@@ -153,7 +153,7 @@ export class RemoteChannel {
   open(name: string): TerminalSocket { return new CloudTerminal(this, name); }
   async list() {
     await this.ready(); const id = ++this.sequence;
-    return new Promise<any[]>((resolve, reject) => { this.requests.set(id, { resolve, reject }); this.send({ op: "list", id }); });
+    return new Promise<any[]>((resolve, reject) => { this.requests.set(id, { resolve, reject }); this.send({ op: "list", id, parts: true }); });
   }
   private async sessionRequest(op: "catalog" | "create", fields: Record<string, string>) {
     await this.ready();
