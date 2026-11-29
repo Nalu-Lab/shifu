@@ -41,7 +41,29 @@ pub fn open(target: &str) -> Result<(), String> {
     }
     let mut cmd = Command::new("open");
     cmd.arg(target);
-    run_command(cmd).map(|_| ())
+    let Err(first) = run_command(cmd).map(|_| ()) else { return Ok(()) };
+    // No app claims this file type (e.g. a .csr, .pem or .log): open text in the default text editor, and show
+    // anything else in Finder, rather than leaving the click with LaunchServices' error.
+    let path = Path::new(target);
+    if web || path.is_dir() {
+        return Err(first);
+    }
+    let mut fallback = Command::new("open");
+    fallback.arg(if looks_like_text(path) { "-t" } else { "-R" }).arg(target);
+    run_command(fallback).map(|_| ()).map_err(|_| first)
+}
+
+/// Whether the start of `path` reads as text: valid UTF-8 (a character cut at the end is fine) with no NUL bytes.
+fn looks_like_text(path: &Path) -> bool {
+    let Ok(file) = std::fs::File::open(path) else { return false };
+    let mut head = Vec::new();
+    if file.take(8192).read_to_end(&mut head).is_err() || head.contains(&0) {
+        return false;
+    }
+    match std::str::from_utf8(&head) {
+        Ok(_) => true,
+        Err(e) => e.error_len().is_none() && head.len() == 8192,
+    }
 }
 
 pub fn read(path: &str) -> Result<Vec<u8>, String> {
@@ -161,6 +183,23 @@ pub fn save_drop(dir: &Path, name: &str, bytes: &[u8], stamp: u64) -> Result<Str
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn text_files_are_told_from_binary_ones_for_the_open_fallback() {
+        let dir = std::env::temp_dir().join(format!("shifu-files-text-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let csr = dir.join("developer-id.csr");
+        std::fs::write(&csr, "-----BEGIN CERTIFICATE REQUEST-----\nMIIC\n-----END CERTIFICATE REQUEST-----\n").unwrap();
+        let bin = dir.join("blob.bin");
+        std::fs::write(&bin, [0u8, 1, 2, 255, 0]).unwrap();
+        let utf = dir.join("中文.log");
+        std::fs::write(&utf, "日志：正常\n").unwrap();
+        assert!(looks_like_text(&csr));
+        assert!(looks_like_text(&utf));
+        assert!(!looks_like_text(&bin));
+        assert!(!looks_like_text(&dir.join("missing")));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
     use super::*;
 
     #[cfg(target_os = "macos")]
