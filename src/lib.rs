@@ -5,6 +5,7 @@
 pub const SOURCE: &str = env!("SHIFU_SOURCE");
 
 pub mod actions;
+pub mod added;
 pub mod app_session;
 pub mod app_statusline;
 pub mod agent;
