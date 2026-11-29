@@ -33,6 +33,20 @@ export class CreationUnconfirmed extends Error {
 }
 class RequestRejected extends Error {}
 export interface CredentialStore { save(credential: Credential): Promise<void>; remove(): Promise<void> }
+export interface AgentParts { agents: unknown[]; next: number; done: boolean }
+
+/**
+ * Adds one `agents` reply to the parts of its list received so far. The remote Mac splits a long session history
+ * into parts that each fit one encrypted frame; every part but the last has `more: true`. A remote that predates
+ * parts sends one reply without `more`: the whole list. Null when a part is missing or malformed.
+ */
+export function joinAgentPart(sofar: AgentParts | undefined, reply: {part?: unknown; more?: unknown; agents?: unknown}): AgentParts | null {
+  const expected = sofar?.next ?? 0;
+  const part = reply.part === undefined ? 0 : reply.part;
+  if (part !== expected || !Array.isArray(reply.agents)) return null;
+  return {agents: [...(sofar?.agents ?? []), ...reply.agents], next: expected + 1, done: reply.more !== true};
+}
+
 export function parsePairLink(link: string): {target: RelayTarget; credential: Credential} {
   let url: URL;
   try { url = new URL(link); } catch { throw new Error("请粘贴远端 Shifu 生成的完整配对地址"); }
@@ -54,6 +68,8 @@ export class RemoteChannel {
   terminal: CloudTerminal | null = null;
   waiters: Array<{ resolve: () => void; reject: (e: Error) => void }> = [];
   requests = new Map<number, { resolve: (value: any) => void; reject: (e: Error) => void }>();
+  /** Parts of a session list received so far, by request id (see `joinAgentPart`). */
+  private listParts = new Map<number, AgentParts>();
   sequence = 0;
   proposed: Credential = { id: random(16), key: random(32), name: "我的浏览器" };
   constructor(public target: RelayTarget, public credential: Credential, public temporary: boolean, private store: CredentialStore, private report: (text: string, reset?: boolean) => void, deviceName = "我的浏览器") { this.proposed.name = deviceName; void this.connect(); }
@@ -90,7 +106,13 @@ export class RemoteChannel {
           this.supportsSessionCreate = Array.isArray(value.capabilities) && value.capabilities.includes("session_create");
           this.authorized = true; this.retry = 800; this.report(""); this.waiters.splice(0).forEach(w => w.resolve());
         } else if (value.type === "agents") {
-          this.requests.get(value.id)?.resolve(value.agents); this.requests.delete(value.id);
+          const request = this.requests.get(value.id);
+          if (request) {
+            const joined = joinAgentPart(this.listParts.get(value.id), value);
+            if (!joined) { this.listParts.delete(value.id); this.requests.delete(value.id); request.reject(new Error("远端会话列表不完整，请重试")); }
+            else if (joined.done) { this.listParts.delete(value.id); this.requests.delete(value.id); request.resolve(joined.agents); }
+            else this.listParts.set(value.id, joined);
+          }
         } else if (value.type === "catalog" || value.type === "created") {
           if (value.type === "created" && typeof value.name !== "string") throw new Error("无效的新会话");
           this.requests.get(value.id)?.resolve(value.type === "catalog" ? value.catalog : value.name); this.requests.delete(value.id);
@@ -109,14 +131,14 @@ export class RemoteChannel {
     ws.onclose = () => {
       cipher.free(); if (this.socket !== ws) return;
       this.socket = null; this.cipher = null; this.authorized = false; this.supportsSessionCreate = false; this.terminal?.disconnected();
-      this.requests.forEach(r => r.reject(new Error("连接已中断"))); this.requests.clear();
+      this.requests.forEach(r => r.reject(new Error("连接已中断"))); this.requests.clear(); this.listParts.clear();
       if (!this.stopped) { this.report("重新连接远端 Mac"); this.timer = window.setTimeout(() => void this.connect(), this.retry); this.retry = Math.min(10000, this.retry * 2); }
     };
   }
   fail(text: string, stop: boolean) {
     this.stopped = stop; this.stoppedReason = text; this.authorized = false; this.report(text, stop);
     this.waiters.splice(0).forEach(w => w.reject(new Error(text)));
-    this.requests.forEach(r => r.reject(new Error(text))); this.requests.clear();
+    this.requests.forEach(r => r.reject(new Error(text))); this.requests.clear(); this.listParts.clear();
     this.socket?.close(); clearTimeout(this.timer);
   }
   async ready() {
