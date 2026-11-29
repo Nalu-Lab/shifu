@@ -213,6 +213,60 @@ pub fn save(agent: &Agent) -> Res<()> {
     fs::rename(&tmp, &dest).map_err(|e| format!("改名到 {} 失败: {e}", dest.display()))
 }
 
+/// Like `save`, but only when no record of that name exists yet; `Ok(false)` when one does. The whole file
+/// appears at once (written aside, then hard-linked into place, which fails if the name is taken).
+pub fn save_new(agent: &Agent) -> Res<bool> {
+    let dir = agents_dir();
+    fs::create_dir_all(&dir).map_err(|e| format!("创建 {} 失败: {e}", dir.display()))?;
+    let text = serde_json::to_string_pretty(agent).map_err(|e| format!("序列化失败: {e}"))?;
+    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let tmp = dir.join(format!(".{}.{}.{seq}.new.tmp", agent.name, std::process::id()));
+    fs::write(&tmp, text).map_err(|e| format!("写 {} 失败: {e}", tmp.display()))?;
+    let dest = agent_path(&agent.name);
+    let linked = fs::hard_link(&tmp, &dest);
+    let _ = fs::remove_file(&tmp);
+    match linked {
+        Ok(()) => Ok(true),
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Ok(false),
+        Err(e) => Err(format!("建 {} 失败: {e}", dest.display())),
+    }
+}
+
+/// Picks a free name and writes its record in one step under the agents lock, so two launches at the same moment
+/// (two app windows, the app and `shifu new`) cannot both take it: the second sees the first's file. The file
+/// itself is created exclusively, in case a writer that does not take the lock got there first. `also_taken`:
+/// names that are not free though no record has them.
+pub fn reserve(also_taken: &[String], command: &str, cwd: &Path, build: impl Fn(String) -> Agent) -> Res<Agent> {
+    let _lock = lock()?;
+    let mut taken: Vec<String> = list().0.into_iter().map(|a| a.name).collect();
+    taken.extend_from_slice(also_taken);
+    loop {
+        let record = build(make_name(command, cwd, &taken));
+        if save_new(&record)? {
+            return Ok(record);
+        }
+        taken.push(record.name);
+    }
+}
+
+/// Undoes `reserve` after a failed start, only while the file is still that launch's: same creation, command and
+/// folder, and no pane recorded (a pane means some other start succeeded under the name).
+pub fn release(reserved: &Agent) -> Res<()> {
+    let _lock = lock()?;
+    match load(&reserved.name) {
+        Ok(Some(current))
+            if current.pane_id.is_none()
+                && current.created_at == reserved.created_at
+                && current.command == reserved.command
+                && current.cwd == reserved.cwd =>
+        {
+            remove(&reserved.name)
+        }
+        _ => Ok(()),
+    }
+}
+
 /// 文件不存在返回 `Ok(None)`。
 pub fn load(name: &str) -> Res<Option<Agent>> {
     let path = agent_path(name);

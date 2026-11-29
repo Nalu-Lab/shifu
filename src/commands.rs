@@ -1,7 +1,7 @@
 //! 命令实现：new、ls、jump、打开工作台。
 
 use crate::actions::{self, Action};
-use crate::agent::{self, Agent, Kind, Res, make_name, now_secs, shifu_home};
+use crate::agent::{self, Agent, Kind, Res, now_secs, shifu_home};
 use crate::launch::{OPENCODE_PLUGIN, PI_EXTENSION, agent_command, antigravity_config, claude_hooks_json, codebuddy_hooks_json, kimi_config, status_script};
 use crate::menu::record_recent;
 use crate::status::{Status, format_age};
@@ -88,16 +88,10 @@ pub fn cmd_new(args: &[String]) -> Res<()> {
     tmux.ensure_session(&caller_cwd, &shifu)?;
 
     let kind = Kind::of_command(&parsed.agent);
-    let (existing, _) = agent::list();
-    let taken: Vec<String> = existing.into_iter().map(|a| a.name).collect();
-    let name = make_name(&parsed.agent, &dir, &taken);
-
     let settings_path = write_claude_hooks(kind, &shifu_str)?;
-    let launch = agent_command(kind, &parsed.agent, &shifu_str, &settings_path, &parsed.extra, perms);
-
     let now = now_secs();
-    let record = Agent {
-        name: name.clone(),
+    let record = agent::reserve(&[], &parsed.agent, &dir, |name| Agent {
+        name,
         kind,
         command: parsed.agent.clone(),
         cwd: dir.to_string_lossy().to_string(),
@@ -111,12 +105,13 @@ pub fn cmd_new(args: &[String]) -> Res<()> {
         model: None,
         effort: None,
         label: None,
-    };
-    agent::save(&record)?;
+    })?;
+    let name = record.name.clone();
+    let launch = agent_command(kind, &parsed.agent, &shifu_str, &settings_path, &parsed.extra, perms);
     let window_id = match open_agent_window(&tmux, &shifu_str, &record, &launch) {
         Ok((window_id, _)) => window_id,
         Err(e) => {
-            agent::remove(&name)?;
+            agent::release(&record)?;
             return Err(e);
         }
     };
