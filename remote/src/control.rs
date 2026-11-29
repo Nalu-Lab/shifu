@@ -551,11 +551,11 @@ fn call(name: &str, args: &Value) -> Result<String> {
     let s = |k: &str| args[k].as_str().map(str::to_string);
     let list = |k: &str| args[k].as_array().map(|a| a.iter().filter_map(|v| v.as_str().map(str::to_string)).collect::<Vec<_>>()).unwrap_or_default();
     let seconds = |k: &str| args[k].as_f64().map(|v| v.clamp(1.0, DONE_LIMIT));
-    // Present but not a string is a mistake, not "no Mac given".
-    let text = |k: &str| match &args[k] {
-        Value::Null => Ok(None),
-        Value::String(v) => Ok(Some(v.clone())),
-        _ => Err(format!("参数 {k} 要是字符串")),
+    // Left out means "no Mac given"; present but not a string (null included) is a mistake.
+    let text = |k: &str| match args.get(k) {
+        None => Ok(None),
+        Some(Value::String(v)) => Ok(Some(v.clone())),
+        Some(_) => Err(format!("参数 {k} 要是字符串")),
     };
     let mut o = Options { mac: text("mac")?, mac_id: text("mac_id")?, wait: 2.0, ..Default::default() };
     let need = |k: &str| s(k).ok_or(format!("缺少参数 {k}"));
@@ -674,6 +674,8 @@ mod tests {
         let o = options(&["agents".into(), "--mac".into(), "".into()]).unwrap();
         assert_eq!(o.mac.as_deref(), Some(""));
         assert!(call("remote_agents", &json!({"mac": 7})).unwrap_err().contains("字符串"));
+        assert!(call("remote_agents", &json!({"mac": null})).unwrap_err().contains("字符串"));
+        assert!(call("remote_agents", &json!({"mac_id": null})).unwrap_err().contains("字符串"));
     }
 
     #[test]
