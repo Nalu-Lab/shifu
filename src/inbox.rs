@@ -362,6 +362,22 @@ fn styled(line: &str) -> Vec<(char, bool)> {
     out
 }
 
+/// The input box's first line and the prompt mark it starts with: the last line on screen that starts with one.
+/// Codex drew `›` and from its "← for agents" footer draws `»`; its earlier messages in the scrollback still start
+/// with `›`, so knowing only `›` took an old message above for the box, read it as a draft, and every queued
+/// message waited for good.
+fn composer_line(kind: Kind, lines: &[&str]) -> Option<(usize, char)> {
+    let marks: &[char] = match kind {
+        Kind::Codex => &['›', '»'],
+        Kind::Claude => &['❯'],
+        _ => return None,
+    };
+    lines.iter().enumerate().rev().find_map(|(at, line)| {
+        let first = line.trim_start().chars().next()?;
+        marks.contains(&first).then_some((at, first))
+    })
+}
+
 pub fn composer_empty(kind: Kind, screen: &str) -> bool {
     composer_empty_at(kind, screen, None)
 }
@@ -381,15 +397,7 @@ pub fn composer_empty_at(kind: Kind, screen: &str, cursor: Option<(usize, usize)
     let styled: Vec<Vec<(char, bool)>> = screen.lines().map(styled).collect();
     let plain: Vec<String> = styled.iter().map(|line| line.iter().map(|(c, _)| c).collect()).collect();
     let lines: Vec<&str> = plain.iter().map(String::as_str).collect();
-    let marker = match kind {
-        Kind::Codex => '›',
-        Kind::Claude => '❯',
-        _ => return false,
-    };
-    let Some(at) = lines
-        .iter()
-        .rposition(|line| line.trim_start().starts_with(marker))
-    else {
+    let Some((at, marker)) = composer_line(kind, &lines) else {
         return false;
     };
     let prompt = lines[at].trim().strip_prefix(marker).unwrap().trim();
@@ -430,16 +438,8 @@ fn rendered_prefix<'a>(mut expected: &'a str, mut line: &str) -> Option<&'a str>
 }
 
 pub fn composer_contains(kind: Kind, screen: &str, expected: &str) -> bool {
-    let marker = match kind {
-        Kind::Codex => '›',
-        Kind::Claude => '❯',
-        _ => return false,
-    };
     let lines: Vec<_> = screen.lines().collect();
-    let Some(at) = lines
-        .iter()
-        .rposition(|line| line.trim_start().starts_with(marker))
-    else {
+    let Some((at, marker)) = composer_line(kind, &lines) else {
         return false;
     };
     let mut rest = expected.trim();
@@ -1138,6 +1138,24 @@ mod tests {
         assert_eq!((short.text.as_str(), short.full_text.is_none()), ("（组长转来）测完告诉我", true));
         fs::remove_dir_all(home).unwrap();
     }
+    #[test]
+    fn codex_with_the_agents_footer_marks_its_box_with_a_double_angle() {
+        // Captured with `capture-pane -e` from Codex with the "← for agents" footer (2026-11-29): an earlier
+        // message in the scrollback starts with `›`, the empty box with `»` and a dim placeholder.
+        let screen = "\x1b[1;2m› \x1b[0mreview these fixes for the other session\n\n\x1b[2m• \x1b[0mSent all 11 findings.\n\n\
+            \x1b[1m»\x1b[0m \x1b[2mAsk Codex to do anything\x1b[0m\n\n\
+            \x20 GPT-6.2-Sol ultra · ~/Desktop/Workspace/nalu-dev · Review code · Main [default]\n\
+            \x20 \x1b[1m←\x1b[0m for agents · \x1b[1m?\x1b[0m for shortcuts      ⚠ 1 warning · \x1b[1mf2\x1b[0m to view\n";
+        assert!(composer_empty(Kind::Codex, screen));
+        let drafted = screen.replace("\x1b[2mAsk Codex to do anything\x1b[0m", "half-written reply");
+        assert!(!composer_empty(Kind::Codex, &drafted));
+        let pasted = "› review these fixes\n\n» Please recheck the two PRs\n\n  GPT-6.2-Sol ultra · Main\n  ← for agents · ? for shortcuts\n";
+        assert!(composer_contains(Kind::Codex, pasted, "Please recheck the two PRs"));
+        assert!(!composer_contains(Kind::Codex, pasted, "review these fixes"));
+        // Claude does not take Codex's marks.
+        assert!(!composer_empty(Kind::Claude, "» \n? for shortcuts"));
+    }
+
     #[test]
     fn only_recognized_empty_composers_are_writable() {
         assert!(composer_empty(
