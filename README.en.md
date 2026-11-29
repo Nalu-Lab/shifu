@@ -1,8 +1,8 @@
 <p align="center"><img src="app/src-tauri/icons/128x128@2x.png" width="112" alt="Shifu"></p>
 
-<h1 align="center">Shifu — a macOS coding agent workbench</h1>
-<p align="center"><strong>Run Claude Code and Codex together. See which conversation needs you.</strong></p>
-<p align="center">Group terminals by project, see live status, and keep sessions running after closing the window.</p>
+<h1 align="center">Shifu</h1>
+<p align="center"><strong>Run a team of coding agents on your Mac. Shifu tells you which one needs you.</strong></p>
+<p align="center">Claude Code, Codex, Kimi, Antigravity, opencode, Pi and more, each in its own real terminal, in one window.</p>
 
 <p align="center">
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-blue" alt="License: MIT"></a>
@@ -16,51 +16,25 @@
   <a href="https://github.com/Nalu-Lab/shifu/releases/tag/remote-v0.4.6-preview.1">Download preview</a> ·
   <a href="#quick-start">Quick start</a> ·
   <a href="#things-to-try">Things to try</a> ·
+  <a href="#privacy">Privacy</a> ·
   <a href="#build-with-us">Build with us</a> ·
   <a href="docs/ARCHITECTURE.md">Architecture</a> ·
   <a href="docs/UPDATES.md#english">Updates</a>
 </p>
 
-When more agents are running, Shifu brings the conversations that need you together so you can stop checking terminals one by one.
+<p align="center"><img src="docs/images/shifu-workspace-en.png" width="960" alt="Shifu with demo sessions: the sidebar's “Waiting for you” lists a Codex approval and a question from Claude; Claude Code, Kimi and Codex work on one task in split terminals."></p>
+<p align="center"><sub>Shifu 0.4.6 with demo sessions: the projects, terminal output and states are staged.</sub></p>
 
-**Each agent keeps its own terminal** · **Sessions keep running when the window closes** · **Tasks and layouts stay on your Mac**
+## Why Shifu
+
+- **What needs you comes first.** When an agent stops for an approval or a reply, it moves to “Waiting for you” at the top of the sidebar. ⌘J jumps to the next one, approvals first.
+- **Real terminals, untouched.** Each agent runs its own CLI with its own controls. Shifu adds status hooks, not a layer on top.
+- **Closing the window stops nothing.** A dedicated tmux server owns the sessions. Reopen Shifu and your tasks and split layouts come back.
+- **Stays on your Mac.** No account, no telemetry. See [Privacy](#privacy).
+
+Works with **Claude Code · Codex · Kimi · CodeBuddy · Antigravity · opencode · Pi**, plus optional **StepFun** and **Qwen Code**. Your own CLI can be added in [`agents.json`](docs/AGENTS.md).
 
 > **Early version.** Primarily used on Apple Silicon Macs, available as an Apple Silicon preview package or source build, and not notarized. Before the first conversation Shifu asks once how agents may act, with each agent's own settings preselected. Only if you choose no-confirmation mode do Claude, Codex, CodeBuddy, Kimi, Qwen Code and opencode edit files and run commands without individual approval (upgrades keep their existing setting, see [permission mode](docs/INSTALL.en.md)). Read the [launch instructions](#quick-start) and [known issues](#known-issues) before installing.
-
-<p align="center"><img src="docs/images/shifu-workspace.png" width="960" alt="A simulated demonstration of the current Shifu interface, with conversation states in the sidebar and two agents' terminals side by side."></p>
-<p align="center"><sub>Simulated conversations in the current UI. Terminal content, conversation states and quotas are demo data. The interface is in Chinese.</sub></p>
-
-## What it is
-
-Shifu puts Claude Code, Codex, Kimi, CodeBuddy, Antigravity, opencode, Pi, plus optional StepFun and Qwen Code, in one macOS window. The sidebar groups conversations by project and task and shows who is running, waiting for approval or waiting for your reply. Each agent's own terminal stays on the right, with tabs you can drag into horizontal or vertical splits.
-
-A dedicated tmux server owns the sessions; the desktop app displays and controls them. Closing or reopening the window does not end an agent. Tasks and split layouts return when you reopen it. The CLI also works on its own; see [Architecture](docs/ARCHITECTURE.md).
-
-## How it works
-
-| You… | It… |
-|---|---|
-| Create a task and select an agent, folder and model | Starts a session in the dedicated tmux server and receives that agent's state |
-| An agent stops for approval or a reply | Marks its state in the sidebar and brings it into “waiting for you” |
-| Press ⌘J or click a waiting conversation | Switches to its task and activates the original terminal |
-| Drag a tab or choose a split direction from its menu | Arranges terminals side by side or above each other, preserving their own controls |
-| Click a file path in a terminal | URI-encoded names, Markdown and terminal file labels, quoted names with spaces or brackets, and wrapped paths open in Shifu, the default app, or Finder |
-| Quit Shifu and reopen it | Agents keep running, and tasks and split layouts return |
-
-Remote Mac sessions also support task grouping and search. Update the remote gateway for grouping; older gateways keep the ungrouped list. [Remote setup](docs/REMOTE-RELAY.en.md).
-
-You can also drive the remote Mac without opening a window: the `shifu remote` CLI lists sessions, sends messages, presses keys to answer prompts and waits until an agent finishes before returning its screen; `shifu remote mcp` exposes the same tools to Claude Code, Codex and other agents. [CLI and MCP](docs/REMOTE-RELAY.en.md#cli-and-mcp).
-
-## Things to try
-
-| Try | You'll see |
-|---|---|
-| Open two agents in one task, then right-click a tab → “移到右边” (move right) | The two agents' terminal interfaces sit side by side |
-| Click a different conversation under “在等你” (waiting for you) | Its task opens and its terminal becomes active |
-| Click “+” at the top left, then switch agents | One form for selecting the project, agent, model and thinking level; available choices come from your local setup |
-
-<p align="center"><img src="docs/images/shifu-workflow.gif" width="960" alt="UI demo: split Claude Code and Codex, switch to a waiting conversation, then choose an agent for a new task."></p>
-<p align="center"><sub>UI recording with example sessions, terminal content and quotas.</sub></p>
 
 ## Quick start
 
@@ -131,6 +105,30 @@ npm run build:desktop -- --debug
 
 From 0.4.4 on, Shifu updates itself: Shifu → Check for Updates…, plus a quiet check once a day after opening; Update and Restart does the rest while agent conversations keep running in tmux. The CLI inside the app and an installed Computer Use helper come along. 0.4.3 and earlier need one last manual download (Option B above), then update in the app from then on. See [Upgrading in the install guide](docs/INSTALL.en.md#upgrading).
 
+## How it works
+
+| You… | Shifu… |
+|---|---|
+| Create a task and pick an agent, folder and model | Starts a session in its own tmux server and listens for that agent's state |
+| Let an agent work until it stops for approval or a reply | Marks it in the sidebar and lists it under “Waiting for you” |
+| Press ⌘J, or click a waiting conversation | Opens its task and activates the original terminal |
+| Drag a tab to the side or bottom of another panel | Puts terminals side by side or above each other, each keeping its own controls |
+| Click a file path in a terminal | Opens it in Shifu, the default app or Finder; URI-encoded names, Markdown and terminal file labels, quoted names with spaces or brackets and wrapped paths all work |
+| Quit Shifu and reopen it | Finds the agents still running and restores tasks and split layouts |
+
+The CLI works on its own too: `shifu` opens the workbench, `shifu new claude ~/proj` starts an agent, `shifu ls` lists sessions and `shifu jump` goes to the one that is waiting. Design notes in [Architecture](docs/ARCHITECTURE.md).
+
+## Things to try
+
+| Try | You'll see |
+|---|---|
+| Open two agents in one task, then drag one tab to the right edge | The two agents' terminals side by side |
+| Click another conversation under “Waiting for you” | Its task opens and its terminal becomes active |
+| Click “+” at the top left, then switch agents | One form for the project, agent, model and thinking level; the choices come from what is installed on this Mac |
+
+<p align="center"><img src="docs/images/shifu-workflow.gif" width="960" alt="UI demo: split Claude Code and Codex, switch to a waiting conversation, then choose an agent for a new task."></p>
+<p align="center"><sub>Recorded with an earlier version, in Chinese, with example sessions, terminal content and quotas.</sub></p>
+
 ## Shortcuts
 
 | Key | Does |
@@ -138,44 +136,56 @@ From 0.4.4 on, Shifu updates itself: Shifu → Check for Updates…, plus a quie
 | Cmd+N | New task |
 | Cmd+T | Add an agent to the current task |
 | Cmd+W | Close the current panel (the agent keeps running) |
-| Cmd+J | Jump to a waiting conversation, prioritizing approvals |
+| Cmd+J | Jump to a waiting conversation, approvals first |
 | Cmd+, | Appearance |
 | Double-click a tab | Rename the agent; leave it empty to go back to the topic name |
-| × on a tab | Choose to hide the tab while the agent keeps running, or end it; ending a running agent needs another confirmation |
+| × on a tab | Hide the tab while the agent keeps running, or end it; ending a running agent asks again |
 
-## Connections
+## More you can do
+
+Conversation search, quotas and process usage live in the same window. The rest is optional and set up only when you want it:
+
+<details>
+<summary><strong>Remote Macs, phone, browser and Computer Use, background follow-up and more</strong></summary>
 
 | What you want to do | Where to start |
 |---|---|
-| Use Bailian Token Plan with Qwen Code | [Qwen setup](docs/QWEN.md#english), requiring your own Qwen CLI and key |
-| Record Git worktree handoffs or restore an exited session | [`workspace` / `resume`](docs/WORKSPACES.md) |
-| Use a Step Plan subscription with StepFun | [StepFun setup](docs/STEPFUN.md#english), with Node/Pi and your own key |
-| View daily analysis | “每日分析” in the sidebar, with your own data sources; [scheduling and missed-report catch-up](docs/DAILY-ANALYSIS.md#english) |
+| Enter another Mac's agent terminals from local Shifu | [Remote setup and pairing](docs/REMOTE-RELAY.en.md), using your own HTTPS relay; remote sessions are grouped by task and searchable too (update the remote gateway for grouping) |
+| Drive a remote Mac without opening a window | `shifu remote` lists sessions, sends messages, answers prompts and waits for an agent to finish; `shifu remote mcp` gives the same tools to Claude Code, Codex and other agents. [CLI and MCP](docs/REMOTE-RELAY.en.md#cli-and-mcp) |
+| Return to a running session from your phone | [Phone access](docs/REMOTE.md), with a separately installed local service and private network |
 | Let agents inspect and operate local windows | [`shifu computer`](docs/COMPUTER-USE.md), an independent macOS helper |
 | Let agents inspect pages, operate elements and manage tabs | [`shifu browser`](docs/BROWSER-USE.md), the pinned official Playwright CLI; supports isolated browsers and explicit attachment to existing Chrome |
 | Attach existing Chrome task tabs after one-time enablement | [Chrome bridge](docs/CHROME-BRIDGE.md), up to three exact bindings, no per-page click, with global pause |
 | Let several agents research the web at once | [`shifu web`](docs/WEB-POOL.md): headless pages sized to free memory, queued when full, released by the agent when done (guide in Chinese) |
-| Enter another Mac's agent terminals from local Shifu | [Remote setup and pairing](docs/REMOTE-RELAY.en.md), using your own HTTPS relay |
-| Return to a running session from your phone | [Phone access](docs/REMOTE.md), with a separately installed local service and private network |
 | Keep long tasks running | [The cup menu](docs/STEAMCUP.md), with display modes, timers and closed-lid operation |
 | See the overall state or relay a message | The project manager in the sidebar; relaying still requires your explicit instruction |
-| Add an animal companion | Click “＋” next to “我的 Bot” in the sidebar. Choose a companion or use “随机动物” (Random Animal) before deciding whether to join. |
+| View daily analysis | Daily Analysis in the sidebar, with your own data sources; [scheduling and missed-report catch-up](docs/DAILY-ANALYSIS.md#english) |
 | Follow up on existing Codex sessions while away | [Bounded background follow-up](docs/AUTOPILOT.md#english), a script requiring reviewed goals, authorization and a deadline; also included in the preview package |
 | Add input to a working conversation and track actual batch outcomes | A durable input queue and receipt-based task progress, with stalled outcomes reported to the original controller. [Setup and limits](docs/AUTOPILOT.md#queued-input-and-outcome-progress-current-source); needs the matching app and CLI |
+| Record Git worktree handoffs or restore an exited session | [`workspace` / `resume`](docs/WORKSPACES.md) |
+| Use Bailian Token Plan with Qwen Code | [Qwen setup](docs/QWEN.md#english), requiring your own Qwen CLI and key |
+| Use a Step Plan subscription with StepFun | [StepFun setup](docs/STEPFUN.md#english), with Node/Pi and your own key |
+| Add an animal companion | Click “＋” next to My Bots in the sidebar. Choose a companion, or use Random Animal before deciding whether to add it |
 
-Conversation search, quotas and process usage live in the same window.
+</details>
 
 ## Privacy
 
-- Shifu provides no public hosted account and collects no telemetry. State, tasks and layouts stay on your Mac in `~/.shifu/app` (`~/.shifu` for the CLI). The local phone gateway listens on `127.0.0.1`; the new remote module can use your own HTTPS relay, with terminal data and requests in an end-to-end encrypted channel. Use a relay whose web client you trust. [Connection guide](docs/REMOTE-RELAY.en.md).
+Shifu provides no public hosted account and collects no telemetry. State, tasks and layouts stay on your Mac in `~/.shifu/app` (`~/.shifu` for the CLI). It uses its own tmux socket (`shifu-app`, `shifu` for the CLI) and leaves your usual tmux alone.
+
+<details>
+<summary><strong>What Shifu touches for each agent, quotas, remote and background follow-up</strong></summary>
+
 - Hooks for Claude Code, Codex and CodeBuddy are passed as launch arguments to the processes Shifu starts. Shifu does **not** change your `~/.claude/settings.json` or `~/.codex/config.toml`.
 - **Kimi**: Kimi only reads its own config file, so Shifu writes hooks into `~/.kimi-code/config.toml`. Your own hooks stay, and the file is backed up to `config.toml.before-shifu` before the first write. Kimi sessions started outside Shifu call these hooks too, but they do nothing when the session was not started by Shifu.
 - **Qwen Code**: configuration and sessions use an isolated `SHIFU_HOME/qwen` directory. Credentials come from the environment, an optional user-managed local file or a compatible vault; key values are not written into generated settings. [Setup](docs/QWEN.md#english).
 - **opencode**: the status plugin lives in `SHIFU_HOME/opencode` and is loaded through `OPENCODE_CONFIG_CONTENT`, merged with your config; `~/.config/opencode` and a project's `.opencode/` are not edited. **Pi**: your own `pi`, extensions and models, plus one `--extension` (Shifu's status extension in `SHIFU_HOME/pi`).
 - **Antigravity**: writes a `shifu-status` group in `~/.gemini/config/hooks.json`, keeping other groups. An existing file is backed up to `hooks.json.before-shifu` before its first update. Its tool hook approves calls only for an Antigravity that Shifu started in no-confirmation mode; elsewhere, including Antigravity run outside Shifu, it stays neutral and Antigravity asks as usual.
 - Quotas: Claude's come from the data Claude hands to its statusLine (your own statusLine still shows as before); Codex's and CodeBuddy's are read from local session logs. Kimi's are queried using Kimi Code's current local login token without storing a separate copy. Antigravity usage comes from the signed-in `agy` CLI.
-- Shifu uses its own tmux socket (`shifu-app`, `shifu` for the CLI) and leaves your usual tmux alone.
+- The local phone gateway listens on `127.0.0.1`; the new remote module can use your own HTTPS relay, with terminal data and requests in an end-to-end encrypted channel. Use a relay whose web client you trust. [Connection guide](docs/REMOTE-RELAY.en.md).
 - Optional background follow-up sends necessary conversation and artifact content to the current Codex model. State, dispatched messages and receipts remain in the private run directory. See [operation and stopping boundaries](docs/AUTOPILOT.md#english).
+
+</details>
 
 ## Known issues
 
@@ -183,10 +193,6 @@ Conversation search, quotas and process usage live in the same window.
 - Expired Kimi Code credentials prevent quota refreshes. Shifu keeps the last result until running Kimi refreshes its login.
 - Phone access from outside the Mac requires a separately configured private network.
 - Two optional local data sources are wired in: the progress page reads each project's `GOALS.md` and WorkBuddy's local tasks, and new-reply notifications first check a local judgement log from a tool called Jev. Without those files they are skipped.
-
-## Also by the author
-
-[OntoPoc](https://github.com/Longado/ontopoc) is an ontology tool for MCP / Claude: draft and check ontology definitions from business tables. [Docs](https://longado.github.io/ontopoc/).
 
 ## Build with us
 
@@ -197,11 +203,12 @@ Conversation search, quotas and process usage live in the same window.
 | Terminals and xterm.js | Search inside a terminal |
 | Wiring up agents | Gemini CLI, Cursor CLI and others: adapt their hooks so their state shows in the sidebar |
 | Cross-platform work | Notifications, drag and drop and packaging on Linux |
-| Interaction design | How to order "waiting for you", when to notify and when not to interrupt |
+| Interaction design | How to order “Waiting for you”, when to notify and when not to interrupt |
 
 Issues and pull requests are welcome.
 
-## Development
+<details>
+<summary><strong>Development</strong></summary>
 
 ```bash
 cargo test && cargo clippy -- -D warnings           # CLI and hooks
@@ -214,7 +221,13 @@ cd app && npm run tauri dev                          # dev mode
 
 Developer build caches default to 8 GiB / 3 idle days; see [build-cache documentation](docs/BUILD-CACHE.md).
 
-Set `SHIFU_APP_HOME` and `SHIFU_APP_SOCKET` while developing so test data stays apart from the agents you are using.
+Set `SHIFU_APP_HOME` and `SHIFU_APP_SOCKET` while developing so test data stays apart from the agents you are using. The README screenshots come from `python3 site/tools/readme_shot.py en|zh`, which stages demo sessions in an isolated copy of the installed app.
+
+</details>
+
+## Also by the author
+
+[OntoPoc](https://github.com/Longado/ontopoc) is an ontology tool for MCP / Claude: draft and check ontology definitions from business tables. [Docs](https://longado.github.io/ontopoc/).
 
 ## License
 
