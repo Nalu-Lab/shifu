@@ -85,9 +85,6 @@ pub fn cmd_new(args: &[String]) -> Res<()> {
     let shifu_str = shifu.to_string_lossy().to_string();
     let tmux = Tmux::from_env();
     let caller_cwd = std::env::current_dir().unwrap_or_else(|_| dir.clone());
-    // From the look at the server through the new pane's record (or its rollback); see `Tmux::start_lock`.
-    let starting = tmux.start_lock()?;
-    tmux.ensure_session(&caller_cwd, &shifu)?;
 
     let kind = Kind::of_command(&parsed.agent);
     let settings_path = write_claude_hooks(kind, &shifu_str)?;
@@ -110,6 +107,15 @@ pub fn cmd_new(args: &[String]) -> Res<()> {
     })?;
     let name = record.name.clone();
     let launch = agent_command(kind, &parsed.agent, &shifu_str, &settings_path, &parsed.extra, perms);
+    // After the name's `Launch` (lock order in `agent::Launch`), from the look at the server through the new
+    // pane's record or its rollback; see `Tmux::start_lock`.
+    let starting = match tmux.start_lock().and_then(|lock| tmux.ensure_session(&caller_cwd, &shifu).map(|()| lock)) {
+        Ok(lock) => lock,
+        Err(e) => {
+            agent::release(&record)?;
+            return Err(e);
+        }
+    };
     let window_id = match open_agent_window(&tmux, &shifu_str, &record, &launch) {
         Ok((window_id, _)) => window_id,
         Err(e) => {

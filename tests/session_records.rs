@@ -87,6 +87,8 @@ fn scenario(name: &str) {
             agent::save(&left).unwrap();
             fs::write(home.join("agents/.launch-claude-left.lock"), "").unwrap(); // its lock file, no longer held
             assert!(agent::abandoned(&left));
+            // Shown as exited in every status view, not only after a cold start.
+            assert_eq!(left.effective_status(&Default::default()), Status::Exited);
             app_session::create_agent(&cfg, "claude", project.to_str().unwrap(), None, None).unwrap();
             let cleared = agent::load("claude-left").unwrap().unwrap();
             assert_eq!((cleared.pane_id, cleared.status), (None, Status::Exited));
@@ -94,6 +96,16 @@ fn scenario(name: &str) {
             agent::save(&left).unwrap();
             app_session::resume_agent(&cfg, "claude-left").unwrap();
             assert!(agent::load("claude-left").unwrap().unwrap().pane_id.is_some());
+        }
+        // Resume `claude-proj` once its record exists, whatever it says then; report the outcome.
+        "resume" => {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            while agent::load("claude-proj").unwrap().is_none() {
+                assert!(std::time::Instant::now() < deadline, "no record to resume");
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            let outcome = app_session::resume_agent(&cfg, "claude-proj");
+            fs::write(home.join(format!("result-{}", std::process::id())), format!("{outcome:?}")).unwrap();
         }
         other => panic!("unknown scenario {other}"),
     }
@@ -110,7 +122,7 @@ case " $* " in
       # A real server: none until a session exists, then one live pane per session.
       if [ -z "$(ls "$SHIFU_HOME/sessions")" ]; then
         # The launcher that holds this answer while another starts the server (see `cold_start_race`).
-        if [ -n "$SHIFU_TEST_SLOW_PROBE" ]; then sleep 0.8; fi
+        if [ -n "$SHIFU_TEST_SLOW_PROBE" ]; then sleep "$SHIFU_TEST_SLOW_PROBE"; fi
         echo "no server running on /private/tmp/tmux-501/isolated-test" >&2; exit 1
       fi
       for s in "$SHIFU_HOME"/sessions/*; do cat "$s/pane"; done
@@ -126,6 +138,8 @@ case " $* " in
     session=""; prev=""
     for a do [ "$prev" = "-s" ] && session="$a"; prev="$a"; done
     sleep 0.2
+    # The launch held just before its session exists (see `resume_waits_for_a_launch_in_progress`).
+    if [ -n "$SHIFU_TEST_SLOW_NEW" ]; then sleep 0.8; fi
     mkdir "$SHIFU_HOME/sessions/$session" 2>/dev/null || { echo "duplicate session: $session" >&2; exit 1; }
     echo "$session" >> "$SHIFU_HOME/new-session.log"
     if [ "$(cat "$state")" = cold ]; then
@@ -231,7 +245,7 @@ fn cold_start_race() {
     let fx = Fixture::new("cold-start-race");
     let home = fx.home("launch", "cold");
     let mut slow = fx.child("launch", &home);
-    let a = slow.env("SHIFU_TEST_SLOW_PROBE", "1").stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped()).spawn().unwrap();
+    let a = slow.env("SHIFU_TEST_SLOW_PROBE", "0.8").stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped()).spawn().unwrap();
     std::thread::sleep(std::time::Duration::from_millis(200));
     let b = fx.child("launch", &home).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped()).spawn().unwrap();
     for child in [a, b] {
@@ -282,7 +296,7 @@ fn cold_start_race_between_desktop_and_cli() {
     }
     let fx = Fixture::new("cold-start-mixed");
     let home = fx.home("launch", "cold");
-    let desktop = fx.child("launch", &home).env("SHIFU_TEST_SLOW_PROBE", "1")
+    let desktop = fx.child("launch", &home).env("SHIFU_TEST_SLOW_PROBE", "0.8")
         .stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped()).spawn().unwrap();
     std::thread::sleep(std::time::Duration::from_millis(200));
     let cli = Command::new(env!("CARGO_BIN_EXE_shifu"))
@@ -299,4 +313,66 @@ fn cold_start_race_between_desktop_and_cli() {
         let record = load(name);
         assert!(record.pane_id.is_some() && record.status != Status::Exited, "{name} was taken for lost: {record:?}");
     }
+}
+
+fn results(home: &Path) -> Vec<String> {
+    let mut found: Vec<String> = fs::read_dir(home).unwrap().flatten()
+        .filter(|e| e.file_name().to_string_lossy().starts_with("result-"))
+        .map(|e| fs::read_to_string(e.path()).unwrap()).collect();
+    found.sort();
+    found
+}
+
+/// A create is held just before its session exists; a Resume of the same agent reads its Starting record and
+/// looks at tmux (no server yet) meanwhile. Resume must wait for that launch and then see the agent running.
+#[test]
+fn resume_waits_for_a_launch_in_progress() {
+    if std::env::var_os("SHIFU_TEST_SESSION_RECORDS").is_some() {
+        return;
+    }
+    let fx = Fixture::new("resume-vs-create");
+    let home = fx.home("launch", "cold");
+    let create = fx.child("launch", &home).env("SHIFU_TEST_SLOW_NEW", "1")
+        .stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped()).spawn().unwrap();
+    // Resume's "no server" answer is held until well after the create has finished.
+    let resume = fx.child("resume", &home).env("SHIFU_TEST_SLOW_PROBE", "2")
+        .stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped()).spawn().unwrap();
+    for child in [create, resume] {
+        let out = child.wait_with_output().unwrap();
+        assert!(out.status.success(), "{}\n{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+    }
+    let outcomes = results(&home);
+    assert!(outcomes.iter().any(|o| o.contains("still running")), "{outcomes:?}");
+    let record: Agent = serde_json::from_str(&fs::read_to_string(home.join("agents/claude-proj.json")).unwrap()).unwrap();
+    assert!(record.pane_id.is_some() && record.status != Status::Exited, "the live agent was overwritten: {record:?}");
+    assert_eq!(fs::read_to_string(home.join("new-session.log")).unwrap().lines().count(), 1);
+}
+
+/// Two Resumes of one exited agent with no pane: the first is held just before its session exists. The second
+/// must not take the first one's Starting record for abandoned and start it again.
+#[test]
+fn two_resumes_start_the_agent_once() {
+    if std::env::var_os("SHIFU_TEST_SESSION_RECORDS").is_some() {
+        return;
+    }
+    let fx = Fixture::new("resume-vs-resume");
+    let home = fx.home("launch", "cold");
+    fs::create_dir_all(home.join("agents")).unwrap();
+    let exited = Agent { name: "claude-proj".into(), pane_id: None, window_id: None, status: Status::Exited, ..live(&home, "", "") };
+    fs::write(home.join("agents/claude-proj.json"), serde_json::to_string(&exited).unwrap()).unwrap();
+    let first = fx.child("resume", &home).env("SHIFU_TEST_SLOW_NEW", "1")
+        .stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped()).spawn().unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(300));
+    let second = fx.child("resume", &home)
+        .stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped()).spawn().unwrap();
+    for child in [first, second] {
+        let out = child.wait_with_output().unwrap();
+        assert!(out.status.success(), "{}\n{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+    }
+    let outcomes = results(&home);
+    assert_eq!(outcomes.iter().filter(|o| *o == "Ok(())").count(), 1, "{outcomes:?}");
+    assert!(outcomes.iter().any(|o| o.contains("still running")), "{outcomes:?}");
+    let record: Agent = serde_json::from_str(&fs::read_to_string(home.join("agents/claude-proj.json")).unwrap()).unwrap();
+    assert!(record.pane_id.is_some() && record.status != Status::Exited, "the live agent was overwritten: {record:?}");
+    assert_eq!(fs::read_to_string(home.join("new-session.log")).unwrap().lines().count(), 1);
 }
