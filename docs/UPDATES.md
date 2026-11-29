@@ -4,7 +4,7 @@
 
 ## 0.4.7 预发布 · 2026-11-29
 
-- 经 Apple 公证：下载包改用 Apple 开发者证书（Developer ID）签名并经 Apple 公证：第一次打开时 macOS 只问一句是否打开，不用再去「隐私与安全性」里放行。签名换了一次，所以从 0.4.6 及更早的版本升级时，macOS 会把电脑操作组件当成新程序：新版第一次打开时 Shifu 会提示一次，请在「系统设置 → 隐私与安全性」里给 Shifu Computer Use 重新打开「辅助功能」和「屏幕录制」（旧的那一项可以先用“−”删掉）；Shifu 访问「桌面」「文稿」等文件夹的授权也可能再问一次。只需这一次，以后各版签名相同，授权保留；应用内更新照常可用，Agent 对话不受影响。
+- 经 Apple 公证：下载包改用 Apple 开发者证书（Developer ID）签名并经 Apple 公证：第一次打开时 macOS 只问一句是否打开，不用再去「隐私与安全性」里放行。签名换了一次，所以从 0.4.6 及更早的版本升级时，macOS 会把电脑操作组件当成新程序：新版第一次打开时 Shifu 会提示一次，请在「系统设置 → 隐私与安全性」里给 Shifu Computer Use 重新打开「辅助功能」和「屏幕录制」（旧的那一项可以先用“−”删掉）；Shifu 访问「桌面」「文稿」等文件夹的授权也可能再问一次。只需这一次，以后各版签名相同，授权保留；应用内更新照常可用。如果点了「允许」仍反复询问「桌面」等文件夹，是旧版拉起的后台程序还在用旧签名：退出 Shifu、重启一次 Mac 即可，对话点开会接着原来的会话（详见[跨版本的 macOS 授权](MACOS-PERMISSIONS.md)）。
 - 打开没有默认程序的文件（如 .csr、.pem、.log）时，文本文件用默认文本编辑器打开，其他文件在访达里显示，不再报错。
 - 0.4.4 及之后的版本可以在 App 里直接更新到这一版。
 
@@ -216,7 +216,7 @@ Finder 的独立改名输入框现已可读取、输入并提交；操作结果�
 
 ### 0.4.7 preview · November 29, 2026
 
-- Notarized by Apple: Downloads are now signed with Apple's Developer ID and notarized by Apple: on first open macOS only asks whether to open Shifu, with no trip to Privacy & Security. Because the signature changes once, upgrading from 0.4.6 or earlier makes macOS treat the Computer Use helper as a new app: the new version says so once when it first opens; turn Accessibility and Screen Recording back on for Shifu Computer Use in System Settings → Privacy & Security (remove the old entry with − first); macOS may also ask again before Shifu reads folders such as Desktop or Documents. This happens only once; later releases keep the same signature and the permissions. In-app updates work as before, and agent conversations are not affected.
+- Notarized by Apple: Downloads are now signed with Apple's Developer ID and notarized by Apple: on first open macOS only asks whether to open Shifu, with no trip to Privacy & Security. Because the signature changes once, upgrading from 0.4.6 or earlier makes macOS treat the Computer Use helper as a new app: the new version says so once when it first opens; turn Accessibility and Screen Recording back on for Shifu Computer Use in System Settings → Privacy & Security (remove the old entry with − first); macOS may also ask again before Shifu reads folders such as Desktop or Documents. This happens only once; later releases keep the same signature and the permissions. In-app updates work as before. If macOS keeps asking about Desktop or other folders after you click Allow, background programs started by the old version are still running with the old signature: quit Shifu and restart your Mac once, and chats pick up their saved sessions when you click them (see [macOS permissions across updates](MACOS-PERMISSIONS.md)).
 - Opening a file no app claims (such as .csr, .pem or .log) now opens text files in the default text editor and shows other files in Finder, instead of an error.
 - 0.4.4 and later can update to this version from inside the app.
 
