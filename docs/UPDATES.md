@@ -2,6 +2,15 @@
 
 [回到 Shifu](../README.md)　[English](#english)
 
+## 0.4.6 预发布 · 2026-11-28
+
+- 英文系统上整个窗口都显示英文：侧栏、状态、标签、右键菜单、终端面板、用量、通知和更新卡片。中文系统不变。
+- 更新卡片里的说明分段、分条显示。
+- 一键安装 Agent 更可靠：npm 的全局目录不能写（用 nodejs.org 安装包装的 Node）时，改装到 `~/.npm-global`，不用管理员密码；opencode、Factory Droid、Crush 在新版 npm 下也能装上真正的程序；安装没成功时显示「没装完，见标签页」，可以再装一次，不会一直停在「进行中…」。
+- 0.4.4 及之后的版本可以在 App 里直接更新到这一版。
+
+本包由 GitHub 云端从公开源码构建，用 Shifu 自己的固定证书签名、未公证；构建来源见包内 BUILD-INFO.json。
+
 ## 0.4.5 预发布 · 2026-11-28
 
 新 Mac 上开箱即用：
@@ -196,6 +205,15 @@
 Finder 的独立改名输入框现已可读取、输入并提交；操作结果仍应核对文件路径。浏览器后台可能只有工具栏，等待文字时应选正文中的明确片段；目前没有 DOM 操作通道。
 
 ## English
+
+### 0.4.6 preview · November 28, 2026
+
+- On an English Mac the whole window is in English: sidebar, statuses, tabs, right-click menus, terminal panels, usage, notifications and the update card. Chinese Macs are unchanged.
+- Release notes in the update card show as paragraphs and lists.
+- One-click agent installs are more reliable: when npm's global folder isn't writable (Node from the nodejs.org installer), agents go into `~/.npm-global` with no admin password; opencode, Factory Droid and Crush get their real program with newer npm; a failed install says "Install didn't finish — see the tab" and offers Install again instead of staying on "In progress…".
+- 0.4.4 and later can update to this version from inside the app.
+
+Built by GitHub from the public source, signed with Shifu's own fixed certificate, not notarized; see BUILD-INFO.json in the package.
 
 ### 0.4.5 preview · November 28, 2026
 
