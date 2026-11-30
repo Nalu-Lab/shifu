@@ -1,0 +1,2 @@
+- 下载更新时卡片可以收起：「以后」变成「隐藏」，点了下载照常进行；右下角的更新图标保持蓝色，点它（或菜单「检查更新…」）就能再看到进度。只需更新 App。
+- While an update downloads, the card can be put away: "Later" becomes "Hide", and the download keeps going. The update icon at the lower right stays blue; clicking it (or Check for Updates… in the menu) shows the progress again. Needs only the app updated.
