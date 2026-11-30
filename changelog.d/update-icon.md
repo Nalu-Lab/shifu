@@ -1,0 +1,2 @@
+- 窗口右下角加了更新图标：点它检查更新；有新版时图标变蓝并带一个小圆点，点「以后」关掉卡片后，再点图标就能重新打开。换签名后的那条侧栏提示改用普通文字颜色，按钮单独一行，不再像报错。只需更新 App。
+- An update icon now sits at the window's lower right: click it to check for updates. When a new version is waiting it turns blue with a small dot, and after "Later" closes the card, clicking the icon brings it back. The sidebar notice after a signing change now uses the ordinary text colour with its buttons on their own row, so it no longer looks like an error. Needs only the app updated.

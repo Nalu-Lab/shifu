@@ -117,6 +117,9 @@ export function progressText(p: Progress): string {
 
 let card: HTMLElement | null = null;
 let installing = false;
+/** The newest update found, so the status bar icon can bring the card back after 「以后」. */
+let waiting: UpdateCheck | null = null;
+let entry: HTMLButtonElement | null = null;
 
 function closeCard(): void {
   if (installing) return;
@@ -216,10 +219,37 @@ async function check(manual: boolean): Promise<void> {
   if (installing) return;
   const result = await invoke<UpdateCheck | null>("update_check", { manual });
   if (!result) return; // preview mocks
-  if (result.status === "available") showAvailable(result);
+  if (result.status === "available") {
+    waiting = result;
+    paintEntry();
+    showAvailable(result);
+  }
   else if (manual && result.status === "latest")
     showMessage(tr(`Shifu ${result.current} 已是最新版本。`, `Shifu ${result.current} is up to date.`));
   else if (manual && result.message) showMessage(result.message);
+}
+
+function paintEntry(): void {
+  if (!entry) return;
+  entry.classList.toggle("available", waiting !== null);
+  entry.title = waiting
+    ? tr(`Shifu ${waiting.version} 可以更新了`, `Shifu ${waiting.version} is available`)
+    : tr("检查更新…", "Check for Updates…");
+  entry.setAttribute("aria-label", entry.title);
+}
+
+/** The status bar icon: shows the waiting update's card again, otherwise checks like the menu item. */
+export function updateButton(): HTMLButtonElement {
+  entry = document.createElement("button");
+  entry.className = "icon-btn update-button";
+  entry.innerHTML = '<svg width="18" height="18" viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9 2.5v8.5M5.5 7.5 9 11l3.5-3.5M3 12.5v1a2 2 0 0 0 2 2h8a2 2 0 0 0 2-2v-1"/></svg>';
+  paintEntry();
+  entry.addEventListener("click", () => {
+    if (installing) return;
+    if (waiting) showAvailable(waiting);
+    else checkForUpdates();
+  });
+  return entry;
 }
 
 /** The menu item: always asks, and says so when there is nothing new or the check failed. */
