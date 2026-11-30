@@ -1,0 +1,2 @@
+- 窗口最左侧新增工具栏，可开关侧栏、搜索对话和查看更新。点更新卡上的「收起」，下载会继续，再点左下角的更新图标即可查看进度。（还没装）
+- The left toolbar holds the sidebar toggle, conversation search and updates. Minimize the update card at any time, then click the update icon to see the ongoing download.
