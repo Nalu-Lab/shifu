@@ -2,6 +2,14 @@
 
 [回到 Shifu](../README.md)　[English](#english)
 
+## 0.4.9 预发布 · 2026-11-30
+
+- 窗口右下角加了更新图标：点它检查更新；有新版时图标变蓝并带一个小圆点，点「以后」关掉卡片后，再点图标就能重新打开。
+- 换签名后的那条侧栏提示改用普通文字颜色，按钮单独一行，不再像报错。
+- 0.4.4 及之后的版本可以在 App 里直接更新到这一版；与 0.4.7、0.4.8 签名相同，授权全部保留。
+
+本包由 GitHub 云端从公开源码构建，用 Apple 开发者证书签名并经 Apple 公证；构建来源见包内 BUILD-INFO.json。
+
 ## 0.4.8 预发布 · 2026-11-30
 
 - 换了签名证书的更新后，不再因旧版留下的后台程序反复弹「访问桌面文件夹」：Shifu 启动时停掉旧版留下的网页助手和电脑操作组件、重启远程服务；对话若还跑在旧版下，侧栏提示有几个对话，可点「重启对话」（正在进行的工作会停下，点开对话即恢复）或「以后再说」。第一次装上这一版时还不知道旧版用的什么签名，只提示、不自动停；以后同一证书的更新什么都不动。
@@ -221,6 +229,14 @@
 Finder 的独立改名输入框现已可读取、输入并提交；操作结果仍应核对文件路径。浏览器后台可能只有工具栏，等待文字时应选正文中的明确片段；目前没有 DOM 操作通道。
 
 ## English
+
+### 0.4.9 preview · November 30, 2026
+
+- An update icon now sits at the window's lower right: click it to check for updates. When a new version is waiting it turns blue with a small dot, and after "Later" closes the card, clicking the icon brings it back.
+- The sidebar notice after a signing change now uses the ordinary text colour with its buttons on their own row, so it no longer looks like an error.
+- 0.4.4 and later can update to this version from inside the app; it shares the 0.4.7 and 0.4.8 signature, so every permission is kept.
+
+Built by GitHub from the public source, signed with Apple's Developer ID and notarized by Apple; see BUILD-INFO.json in the package.
 
 ### 0.4.8 preview · November 30, 2026
 
