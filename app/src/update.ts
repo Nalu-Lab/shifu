@@ -121,8 +121,12 @@ let installing = false;
 let waiting: UpdateCheck | null = null;
 let entry: HTMLButtonElement | null = null;
 
+/** During a download the card only hides: the download goes on, and the status bar icon or the menu shows it again. */
 function closeCard(): void {
-  if (installing) return;
+  if (installing) {
+    if (card) card.hidden = true;
+    return;
+  }
   card?.remove();
   card = null;
 }
@@ -189,7 +193,9 @@ function showAvailable(check: UpdateCheck): void {
 
     const install = async () => {
       installing = true;
-      later.disabled = go.disabled = true;
+      paintEntry();
+      later.textContent = tr("隐藏", "Hide");
+      go.disabled = true;
       status.hidden = bar.hidden = false;
       status.classList.remove("error");
       status.textContent = tr("正在连接…", "Connecting…");
@@ -202,7 +208,10 @@ function showAvailable(check: UpdateCheck): void {
         await invoke("update_install");
       } catch (error) {
         installing = false;
-        later.disabled = go.disabled = false;
+        paintEntry();
+        card?.removeAttribute("hidden");
+        later.textContent = tr("以后", "Later");
+        go.disabled = false;
         bar.hidden = true;
         status.classList.add("error");
         status.textContent = tr(`更新没有完成：${String(error)}。Shifu 还是原来的版本，可以再试一次。`,
@@ -216,7 +225,10 @@ function showAvailable(check: UpdateCheck): void {
 }
 
 async function check(manual: boolean): Promise<void> {
-  if (installing) return;
+  if (installing) {
+    card?.removeAttribute("hidden");
+    return;
+  }
   const result = await invoke<UpdateCheck | null>("update_check", { manual });
   if (!result) return; // preview mocks
   if (result.status === "available") {
@@ -231,8 +243,10 @@ async function check(manual: boolean): Promise<void> {
 
 function paintEntry(): void {
   if (!entry) return;
-  entry.classList.toggle("available", waiting !== null);
-  entry.title = waiting
+  entry.classList.toggle("available", waiting !== null || installing);
+  entry.title = installing
+    ? tr("正在更新 Shifu：点这里看进度", "Updating Shifu: click to see progress")
+    : waiting
     ? tr(`Shifu ${waiting.version} 可以更新了`, `Shifu ${waiting.version} is available`)
     : tr("检查更新…", "Check for Updates…");
   entry.setAttribute("aria-label", entry.title);
@@ -245,8 +259,8 @@ export function updateButton(): HTMLButtonElement {
   entry.innerHTML = '<svg width="18" height="18" viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9 2.5v8.5M5.5 7.5 9 11l3.5-3.5M3 12.5v1a2 2 0 0 0 2 2h8a2 2 0 0 0 2-2v-1"/></svg>';
   paintEntry();
   entry.addEventListener("click", () => {
-    if (installing) return;
-    if (waiting) showAvailable(waiting);
+    if (installing) card?.removeAttribute("hidden");
+    else if (waiting) showAvailable(waiting);
     else checkForUpdates();
   });
   return entry;
