@@ -6,7 +6,7 @@ import "@xterm/xterm/css/xterm.css";
 import "dockview/dist/styles/dockview.css";
 import "./style.css";
 import { showAppearancePopover } from "./appearance";
-import { checkForUpdates, startUpdateChecks } from "./update";
+import { checkForUpdates, startUpdateChecks, updateButton } from "./update";
 import { applyStoredTheme } from "./theme";
 import { ProgressPage } from "./progress";
 import { progressReader } from "./progressrefresh";
@@ -417,6 +417,7 @@ async function main() {
       { label: found.chats > 0 ? tr("重启对话", "Restart chats") : tr("清理", "Clean up"), run: staleTerminalRestart },
       { label: tr("以后再说", "Not now"), run: staleTerminalDismiss },
     ],
+    true,
   )).catch(reportError);
   startUpdateChecks((why) => sidebar.setNotice(why));
   // Preview mocks answer unknown commands with null; the 每日分析 row then stays hidden.
@@ -434,7 +435,7 @@ async function main() {
   statusbar.append(usage, new MemoryBar({
     focusAgent: (id, name) => void focusAgent(id, name).catch(reportError),
     openAgent: (name) => { hideProgress(); workspace.open(name); },
-  }).element, new RemoteButton().element, new PowerButton().element);
+  }).element, new RemoteButton().element, updateButton(), new PowerButton().element);
   app.append(body, statusbar);
 
   // 进度 covers the task layout without touching it; picking any task or agent brings the layout back.

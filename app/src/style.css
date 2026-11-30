@@ -334,6 +334,26 @@ button {
   opacity: 0.5;
 }
 
+/* The update entry: always there; a dot when a new version is waiting. */
+.update-button {
+  position: relative;
+}
+
+.update-button.available {
+  color: var(--blue);
+}
+
+.update-button.available::after {
+  content: "";
+  position: absolute;
+  top: 4px;
+  right: 4px;
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--blue);
+}
+
 .icon-btn.power-button {
   width: auto;
   min-width: 28px;
@@ -984,6 +1004,11 @@ body.fullscreen.side-hidden .under-lights .dv-tabs-and-actions-container {
   overflow-wrap: anywhere;
   max-height: 30%;
   overflow-y: auto;
+}
+
+/* A notice is information, not a failure: ordinary text colour, the same box as an error. */
+.sidebar-notice {
+  color: var(--text);
 }
 
 /* ---------- limits (sidebar footer) ---------- */
