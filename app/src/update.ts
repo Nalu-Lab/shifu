@@ -1,7 +1,7 @@
 /** Updating Shifu from inside the app: a quiet check soon after launch (at most once a day, `update_check: false`
  *  in settings.json turns it off) and 「检查更新…」 in the Shifu menu. Text follows the system language (i18n.ts). */
 import { invoke } from "@tauri-apps/api/core";
-import { listen } from "@tauri-apps/api/event";
+import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { isChinese, tr } from "./i18n";
 
 export interface UpdateCheck {
@@ -117,18 +117,18 @@ export function progressText(p: Progress): string {
 
 let card: HTMLElement | null = null;
 let installing = false;
-/** The newest update found, so the status bar icon can bring the card back after 「以后」. */
-let waiting: UpdateCheck | null = null;
+let availableVersion: string | null = null;
 let entry: HTMLButtonElement | null = null;
 
-/** During a download the card only hides: the download goes on, and the status bar icon or the menu shows it again. */
-function closeCard(): void {
-  if (installing) {
-    if (card) card.hidden = true;
-    return;
+/** Keep the same card and its live progress listener when it is tucked into the toolbar. */
+function setCardOpen(open: boolean, moveFocus = true): void {
+  if (!card) return;
+  card.hidden = !open;
+  paintEntry();
+  if (moveFocus) {
+    const target = open ? card.querySelector<HTMLButtonElement>(".update-collapse") : entry;
+    target?.focus({ preventScroll: true });
   }
-  card?.remove();
-  card = null;
 }
 
 function button(label: string, primary: boolean, run: () => void): HTMLButtonElement {
@@ -139,39 +139,61 @@ function button(label: string, primary: boolean, run: () => void): HTMLButtonEle
   return b;
 }
 
-/** A small card in the bottom-right corner; nothing else is blocked while it shows. */
-function showCard(fill: (body: HTMLElement) => void): void {
+function showCard(heading: string, fill: (body: HTMLElement) => void): void {
   card?.remove();
   card = document.createElement("div");
   card.className = "update-card";
+  card.id = "update-card";
   card.setAttribute("role", "dialog");
+  card.setAttribute("aria-labelledby", "update-card-title");
   card.setAttribute("aria-live", "polite");
+  const head = document.createElement("div");
+  head.className = "update-head";
+  const title = document.createElement("strong");
+  title.className = "update-title";
+  title.id = "update-card-title";
+  title.textContent = heading;
+  const collapse = button(tr("收起", "Minimize"), false, () => setCardOpen(false));
+  collapse.classList.add("update-collapse");
+  collapse.title = tr("收起到左侧工具栏", "Minimize to the left toolbar");
+  head.append(title, collapse);
+  card.append(head);
+  card.addEventListener("keydown", (event) => {
+    if (event.key === "Escape") {
+      event.stopPropagation();
+      setCardOpen(false);
+    }
+  });
   fill(card);
   document.body.append(card);
+  paintEntry();
 }
 
 function showMessage(text: string): void {
-  showCard((body) => {
+  availableVersion = null;
+  showCard(tr("Shifu 更新", "Shifu Updates"), (body) => {
     const p = document.createElement("p");
     p.className = "update-message";
     p.textContent = text;
     const row = document.createElement("div");
     row.className = "update-actions";
-    row.append(button(tr("好", "OK"), true, closeCard));
+    row.append(button(tr("好", "OK"), true, () => {
+      body.remove();
+      card = null;
+      paintEntry();
+      entry?.focus({ preventScroll: true });
+    }));
     body.append(p, row);
   });
 }
 
 function showAvailable(check: UpdateCheck): void {
-
-  showCard((body) => {
-    const title = document.createElement("div");
-    title.className = "update-title";
-    title.textContent = tr(`Shifu ${check.version} 可以更新了`, `Shifu ${check.version} is available`);
+  availableVersion = check.version;
+  showCard(tr(`Shifu ${check.version} 可以更新了`, `Shifu ${check.version} is available`), (body) => {
     const sub = document.createElement("div");
     sub.className = "update-sub";
     sub.textContent = tr(`现在是 ${check.current}`, `You have ${check.current}`) + (check.date ? ` · ${check.date}` : "");
-    body.append(title, sub);
+    body.append(sub);
     const notes = notesFor(check.notes, isChinese());
     if (notes) body.append(renderNotes(notes));
     const safe = document.createElement("p");
@@ -186,81 +208,90 @@ function showAvailable(check: UpdateCheck): void {
     bar.hidden = true;
     const row = document.createElement("div");
     row.className = "update-actions";
-    const later = button(tr("以后", "Later"), false, closeCard);
     const go = button(tr("更新并重启", "Update and Restart"), true, () => void install());
-    row.append(later, go);
+    row.append(go);
     body.append(safe, bar, status, row);
 
     const install = async () => {
       installing = true;
       paintEntry();
-      later.textContent = tr("隐藏", "Hide");
-      go.disabled = true;
+      row.hidden = true;
       status.hidden = bar.hidden = false;
       status.classList.remove("error");
       status.textContent = tr("正在连接…", "Connecting…");
-      const stop = await listen<Progress>("update-progress", ({ payload }) => {
-        status.textContent = progressText(payload);
-        if (payload.phase === "download" && payload.total) bar.value = payload.downloaded / payload.total;
-        else if (payload.phase !== "download") bar.removeAttribute("value");
-      });
+      let stop: UnlistenFn | undefined;
       try {
+        stop = await listen<Progress>("update-progress", ({ payload }) => {
+          status.textContent = progressText(payload);
+          if (payload.phase === "download" && payload.total) bar.value = payload.downloaded / payload.total;
+          else bar.removeAttribute("value");
+        });
         await invoke("update_install");
       } catch (error) {
         installing = false;
-        paintEntry();
-        card?.removeAttribute("hidden");
-        later.textContent = tr("以后", "Later");
-        go.disabled = false;
+        setCardOpen(true, false);
+        row.hidden = false;
         bar.hidden = true;
         status.classList.add("error");
         status.textContent = tr(`更新没有完成：${String(error)}。Shifu 还是原来的版本，可以再试一次。`,
           `The update did not finish: ${String(error)}. Shifu is unchanged; you can try again.`);
         go.textContent = tr("再试一次", "Try Again");
       } finally {
-        stop();
+        stop?.();
       }
     };
   });
 }
 
 async function check(manual: boolean): Promise<void> {
-  if (installing) {
-    card?.removeAttribute("hidden");
+  if (installing || (!manual && card)) {
+    if (manual) setCardOpen(true);
     return;
   }
-  const result = await invoke<UpdateCheck | null>("update_check", { manual });
-  if (!result) return; // preview mocks
-  if (result.status === "available") {
-    waiting = result;
-    paintEntry();
-    showAvailable(result);
+  const previous = card;
+  const wasOpen = previous && !previous.hidden;
+  // A late check must not replace a card the user has already opened, minimized or started downloading.
+  const superseded = () => card !== previous || installing || (wasOpen && previous.hidden);
+  let result: UpdateCheck | null;
+  try {
+    result = await invoke<UpdateCheck | null>("update_check", { manual });
+  } catch (error) {
+    if (!manual) console.warn("update check:", error);
+    else if (!superseded()) showMessage(String(error));
+    return;
   }
+  if (!result || superseded()) return;
+  if (result.status === "available") showAvailable(result);
   else if (manual && result.status === "latest")
     showMessage(tr(`Shifu ${result.current} 已是最新版本。`, `Shifu ${result.current} is up to date.`));
   else if (manual && result.message) showMessage(result.message);
+  if (manual && card !== previous) setCardOpen(true);
 }
 
 function paintEntry(): void {
   if (!entry) return;
-  entry.classList.toggle("available", waiting !== null || installing);
-  entry.title = installing
-    ? tr("正在更新 Shifu：点这里看进度", "Updating Shifu: click to see progress")
-    : waiting
-    ? tr(`Shifu ${waiting.version} 可以更新了`, `Shifu ${waiting.version} is available`)
-    : tr("检查更新…", "Check for Updates…");
+  const open = !!card && !card.hidden;
+  entry.classList.toggle("available", availableVersion !== null || installing);
+  entry.setAttribute("aria-expanded", String(open));
+  if (card) entry.setAttribute("aria-controls", card.id);
+  else entry.removeAttribute("aria-controls");
+  if (open) entry.title = tr("收起更新卡", "Minimize update card");
+  else if (installing) entry.title = tr("查看更新进度", "Show update progress");
+  else if (availableVersion) entry.title = tr(`Shifu ${availableVersion} 可以更新了`, `Shifu ${availableVersion} is available`);
+  else if (card) entry.title = tr("显示更新信息", "Show update information");
+  else entry.title = tr("检查更新…", "Check for Updates…");
   entry.setAttribute("aria-label", entry.title);
 }
 
-/** The status bar icon: shows the waiting update's card again, otherwise checks like the menu item. */
+/** The toolbar entry toggles the same card, or starts a check when there is no card yet. */
 export function updateButton(): HTMLButtonElement {
   entry = document.createElement("button");
   entry.className = "icon-btn update-button";
+  entry.setAttribute("aria-haspopup", "dialog");
   entry.innerHTML = '<svg width="18" height="18" viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9 2.5v8.5M5.5 7.5 9 11l3.5-3.5M3 12.5v1a2 2 0 0 0 2 2h8a2 2 0 0 0 2-2v-1"/></svg>';
   paintEntry();
   entry.addEventListener("click", () => {
-    if (installing) card?.removeAttribute("hidden");
-    else if (waiting) showAvailable(waiting);
+    if (card) setCardOpen(card.hidden);
     else checkForUpdates();
   });
   return entry;
@@ -268,7 +299,7 @@ export function updateButton(): HTMLButtonElement {
 
 /** The menu item: always asks, and says so when there is nothing new or the check failed. */
 export function checkForUpdates(): void {
-  void check(true).catch((error) => showMessage(String(error)));
+  void check(true);
 }
 
 /** Once after launch; failures stay quiet (the menu item reports them). The Computer Use helper inside this app
@@ -276,5 +307,5 @@ export function checkForUpdates(): void {
  *  when the helper moved to the Developer ID signature (macOS then asks for its permissions again). */
 export function startUpdateChecks(notice: (text: string) => void): void {
   void invoke<string | null>("computer_helper_sync").then((why) => why && notice(why)).catch(() => {});
-  window.setTimeout(() => void check(false).catch((error) => console.warn("update check:", error)), LAUNCH_DELAY_MS);
+  window.setTimeout(() => void check(false), LAUNCH_DELAY_MS);
 }

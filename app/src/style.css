@@ -21,6 +21,7 @@
   --red: #e5645f;
   --radius: 6px;
   --ease: 150ms ease-out;
+  --tool-rail-width: 40px;
   --sidebar-width: 248px;
   /* 12 meta, 13 interface and brand (15 was too big beside the traffic lights, 11-09); the terminal is 14 */
   font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", "Microsoft YaHei", sans-serif;
@@ -125,6 +126,7 @@ button {
   flex: none;
   height: 30px;
   padding: 0 10px;
+  padding-left: calc(var(--tool-rail-width) + 10px);
   border-top: 0.5px solid var(--line);
   background: var(--bg-side);
   z-index: 60;
@@ -371,6 +373,30 @@ button {
 
 /* ---------- sidebar ---------- */
 
+.tool-rail {
+  flex: 0 0 var(--tool-rail-width);
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 4px;
+  padding: 46px 0 6px;
+  border-right: 0.5px solid var(--line);
+  background: var(--bg-side);
+}
+
+.tool-rail .icon-btn {
+  width: 30px;
+  height: 30px;
+}
+
+.tool-rail .icon-btn[aria-expanded="true"] {
+  background: var(--bg-active);
+}
+
+.tool-rail .update-button {
+  margin-top: auto;
+}
+
 .sidebar {
   flex: none;
   width: var(--sidebar-width);
@@ -394,16 +420,7 @@ button {
   align-items: center;
   justify-content: space-between;
   height: 44px;
-  padding: 0 10px 0 116px;
-}
-
-/* The sidebar's show/hide button sits right of the traffic lights, in the same place whether the sidebar is shown
-   or not. */
-.side-toggle {
-  position: fixed;
-  left: 82px;
-  top: 10px;
-  z-index: 50;
+  padding: 0 10px 0 calc(82px - var(--tool-rail-width));
 }
 
 .lights-drag {
@@ -411,7 +428,7 @@ button {
   position: fixed;
   left: 0;
   top: 0;
-  width: 112px;
+  width: 80px;
   height: 44px;
   z-index: 40;
 }
@@ -425,7 +442,7 @@ body.side-hidden .sidebar {
 }
 
 body.side-hidden .under-lights .dv-tabs-and-actions-container {
-  padding-left: 116px;
+  padding-left: calc(82px - var(--tool-rail-width));
 }
 
 /* Full screen: the traffic lights move into macOS's own strip above the page, so their corner is free; the page
@@ -436,13 +453,11 @@ body.fullscreen {
 }
 
 body.fullscreen .sidebar-head {
-  padding-left: 44px;
+  padding-left: 10px;
 }
 
-body.fullscreen .side-toggle {
-  left: 12px;
-  top: calc(var(--fullscreen-top, 0px) + 10px);
-  transition: top 0.2s ease;
+body.fullscreen .tool-rail {
+  padding-top: 8px;
 }
 
 body.fullscreen .lights-drag {
@@ -450,7 +465,7 @@ body.fullscreen .lights-drag {
 }
 
 body.fullscreen.side-hidden .under-lights .dv-tabs-and-actions-container {
-  padding-left: 44px;
+  padding-left: 0;
 }
 
 
@@ -1352,19 +1367,35 @@ body.fullscreen.side-hidden .under-lights .dv-tabs-and-actions-container {
 
 .update-card {
   position: fixed;
-  right: 16px;
-  bottom: 44px;
+  left: calc(var(--tool-rail-width) + 6px);
+  bottom: 36px;
   z-index: 960; /* above the first-run guide (900) and permission question (950), under popups (1000) */
   display: flex;
   flex-direction: column;
   gap: 8px;
   width: 360px;
-  max-width: calc(100vw - 32px);
+  max-width: calc(100vw - var(--tool-rail-width) - 14px);
+  max-height: calc(100% - var(--fullscreen-top, 0px) - 48px);
+  overflow-y: auto;
   padding: 12px 14px;
   border: 0.5px solid var(--line-strong);
   border-radius: var(--radius);
   background: var(--bg-pop);
   box-shadow: 0 6px 24px var(--shadow);
+}
+
+.update-head {
+  position: sticky;
+  top: 0;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  background: var(--bg-pop);
+}
+
+.update-collapse {
+  flex: none;
 }
 
 .update-title {
