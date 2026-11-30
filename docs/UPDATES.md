@@ -2,6 +2,13 @@
 
 [回到 Shifu](../README.md)　[English](#english)
 
+## 0.4.10 预发布 · 2026-11-30
+
+- 下载更新时卡片可以收起：「以后」变成「隐藏」，点了下载照常进行；右下角的更新图标保持蓝色，点它（或菜单「检查更新…」）就能再看到进度。
+- 0.4.4 及之后的版本可以在 App 里直接更新到这一版；与 0.4.7 起的版本签名相同，授权全部保留。
+
+本包由 GitHub 云端从公开源码构建，用 Apple 开发者证书签名并经 Apple 公证；构建来源见包内 BUILD-INFO.json。
+
 ## 0.4.9 预发布 · 2026-11-30
 
 - 窗口右下角加了更新图标：点它检查更新；有新版时图标变蓝并带一个小圆点，点「以后」关掉卡片后，再点图标就能重新打开。
@@ -229,6 +236,13 @@
 Finder 的独立改名输入框现已可读取、输入并提交；操作结果仍应核对文件路径。浏览器后台可能只有工具栏，等待文字时应选正文中的明确片段；目前没有 DOM 操作通道。
 
 ## English
+
+### 0.4.10 preview · November 30, 2026
+
+- While an update downloads, the card can be put away: "Later" becomes "Hide", and the download keeps going. The update icon at the lower right stays blue; clicking it (or Check for Updates… in the menu) shows the progress again.
+- 0.4.4 and later can update to this version from inside the app; it shares the signature used since 0.4.7, so every permission is kept.
+
+Built by GitHub from the public source, signed with Apple's Developer ID and notarized by Apple; see BUILD-INFO.json in the package.
 
 ### 0.4.9 preview · November 30, 2026
 
