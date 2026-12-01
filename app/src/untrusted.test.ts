@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import confText from "../src-tauri/tauri.conf.json?raw";
-import { PAGE_SANDBOX, assetUrl, fileGrant, markdownImageAllowed, pageGrant, svgImageUrl } from "./untrusted";
+import { PAGE_SANDBOX, TabGrants, markdownImageAllowed, previewUrl, svgImageUrl, type Grant, type PreviewKind } from "./untrusted";
 
 const conf = JSON.parse(confText);
 const security = conf.app.security;
@@ -14,14 +14,37 @@ describe("previewed web pages", () => {
     expect(PAGE_SANDBOX).not.toContain("allow-popups-to-escape-sandbox");
   });
 
-  it("open their own folder to the asset protocol; media and images only the one file", () => {
-    expect(pageGrant("/Users/me/site/index.html")).toEqual({ path: "/Users/me/site/index.html", folder: true });
-    expect(fileGrant("/Users/me/clip.mp4")).toEqual({ path: "/Users/me/clip.mp4", folder: false });
+  it("are opened once per tab and given back when the tab closes, even if the answer comes later", async () => {
+    const log: string[] = [];
+    let answer!: () => void;
+    const pending = new Promise<void>((resolve) => { answer = resolve; });
+    const allow = async (path: string, kind: PreviewKind): Promise<Grant> => {
+      log.push(`allow ${kind} ${path}`);
+      if (kind === "media") await pending;
+      if (path.endsWith("bad.png")) throw new Error("refused");
+      return { type: kind === "page" ? "folder" : "file", path: kind === "page" ? "/site" : path };
+    };
+    const release = async (grant: Grant) => { log.push(`release ${grant.type} ${grant.path}`); };
+    const tab = new TabGrants(allow, release);
+    await tab.open("/site/index.html", "page");
+    await tab.open("/site/index.html", "page"); // redrawn: not asked again
+    await tab.open("/notes/a.png", "image");
+    await expect(tab.open("/notes/bad.png", "image")).rejects.toThrow("refused");
+    const media = tab.open("/clip.mp4", "media");
+    tab.close();
+    answer();
+    await expect(media).resolves.toBeUndefined();
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(log).toEqual([
+      "allow page /site/index.html", "allow image /notes/a.png", "allow image /notes/bad.png", "allow media /clip.mp4",
+      "release folder /site", "release file /notes/a.png", "release file /clip.mp4",
+    ]);
+    await expect(tab.open("/site/index.html", "page")).rejects.toThrow();
   });
 
   it("keep folders as real URL segments so relative links resolve beside the page", () => {
-    expect(assetUrl("asset://localhost/", "/Users/me/my site/index.html")).toBe("asset://localhost/%2FUsers/me/my%20site/index.html");
-    expect(new URL("style.css", assetUrl("asset://localhost/", "/Users/me/site/index.html")).href).toBe("asset://localhost/%2FUsers/me/site/style.css");
+    expect(previewUrl("preview://localhost/", "/Users/me/my site/index.html")).toBe("preview://localhost/%2FUsers/me/my%20site/index.html");
+    expect(new URL("chart.js", previewUrl("preview://localhost/", "/Users/me/site/index.html")).href).toBe("preview://localhost/%2FUsers/me/site/chart.js");
   });
 });
 
@@ -44,10 +67,8 @@ describe("pairing QR code", () => {
 });
 
 describe("tauri.conf.json", () => {
-  it("serves nothing over the asset protocol until a preview opens it, and never dot-files by wildcard", () => {
-    expect(security.assetProtocol.enable).toBe(true);
-    expect(security.assetProtocol.scope.allow).toEqual([]);
-    expect(security.assetProtocol.scope.requireLiteralLeadingDot).toBe(true);
+  it("has no asset protocol: previews go through preview: (preview.rs), which serves only what a tab opened", () => {
+    expect(security.assetProtocol?.enable ?? false).toBe(false);
   });
 
   it("has a real content security policy", () => {
@@ -58,14 +79,15 @@ describe("tauri.conf.json", () => {
     expect(sources("script-src")).toEqual(["'self'", "'wasm-unsafe-eval'"]);
     // IPC, plus the remote relay's WebSocket.
     expect(sources("connect-src")).toEqual(expect.arrayContaining(["ipc:", "http://ipc.localhost", "wss:"]));
-    expect(sources("media-src")).toEqual(expect.arrayContaining(["asset:", "http://asset.localhost"]));
-    expect(sources("img-src")).toEqual(expect.arrayContaining(["'self'", "data:", "blob:", "asset:", "http://asset.localhost"]));
+    expect(sources("media-src")).toEqual(expect.arrayContaining(["preview:", "http://preview.localhost"]));
+    expect(sources("img-src")).toEqual(expect.arrayContaining(["'self'", "data:", "blob:", "preview:", "http://preview.localhost"]));
+    expect(JSON.stringify(security.csp)).not.toContain("asset");
     expect(sources("form-action")).toEqual(["'none'"]);
   });
 
   it("lets frames show previews but never load the app's own pages", () => {
     const frames = sources("frame-src");
-    expect(frames).toEqual(expect.arrayContaining(["asset:", "http://asset.localhost", "blob:"]));
+    expect(frames).toEqual(expect.arrayContaining(["preview:", "http://preview.localhost", "blob:"]));
     expect(frames).not.toContain("'self'");
     expect(frames).not.toContain("tauri:");
     expect(frames).not.toContain("*");

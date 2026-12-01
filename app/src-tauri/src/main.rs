@@ -809,6 +809,7 @@ fn main() {
     }
     // Read before the window can start an agent: one new session and the tmux server no longer looks gone.
     let power = power::Power::new(&cfg.home);
+    let preview_home = cfg.home.clone();
     let mut context = tauri::generate_context!();
     update::configure(&mut context);
     tauri::Builder::default()
@@ -825,6 +826,13 @@ fn main() {
         .manage(search::SearchCache::default())
         .manage(power)
         .manage(remotecontrol::RemoteMacs::default())
+        .manage(preview::Grants::new(&preview_home))
+        .register_asynchronous_uri_scheme_protocol(preview::SCHEME, |ctx, request, responder| {
+            let app = ctx.app_handle().clone();
+            tauri::async_runtime::spawn_blocking(move || {
+                responder.respond(preview::respond(&app.state::<preview::Grants>(), &request));
+            });
+        })
         .menu(build_menu)
         .on_menu_event(|app, event| {
             if let Err(e) = app.emit("menu", event.id().as_ref()) {
@@ -944,6 +952,7 @@ fn main() {
             file_read,
             docx_preview,
             preview::preview_allow,
+            preview::preview_release,
             file_save,
             drop_save,
             app_name,

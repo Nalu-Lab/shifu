@@ -8,6 +8,7 @@ import type { Goals, TaskGoal } from "./progress";
 import type { AgentModels } from "./models";
 import type { Changed, TaskFile } from "./tasks";
 import type { CatAppearance } from "./cattraits";
+import type { Grant, PreviewKind } from "./untrusted";
 
 export const agentsList = () => invoke<AgentView[]>("agents_list");
 /** Runs before every command that starts an agent's process: on a fresh install it asks the permission question
@@ -130,8 +131,9 @@ export const codexFileLinkLabels = (name: string, sessionId: string) =>
 export const pathOpen = (target: string) => invoke<void>("path_open", { target });
 export const fileRead = (path: string) => invoke<ArrayBuffer>("file_read", { path });
 export const docxPreview = (path: string) => invoke<string>("docx_preview", { path });
-/** Opens `path` (or, with `folder`, the folder it sits in) to the asset protocol, which starts with nothing in scope. */
-export const previewAllow = (path: string, folder: boolean) => invoke<void>("preview_allow", { path, folder });
+/** Opens what showing `path` as `kind` needs on the `preview:` protocol, which serves nothing otherwise (preview.rs). */
+export const previewAllow = (path: string, kind: PreviewKind) => invoke<Grant>("preview_allow", { path, kind });
+export const previewRelease = (grant: Grant) => invoke<void>("preview_release", { grant });
 export const fileSave = (path: string, expected: string, text: string) => invoke<void>("file_save", { path, expected, text });
 /** Raw bytes in the body; the name in a header, percent-encoded because headers are ASCII. */
 export const dropSave = (name: string, bytes: ArrayBuffer) =>

@@ -9,28 +9,55 @@ const connector = process.env.SHIFU_TEST_CONNECTOR;
 const csp = JSON.parse(readFileSync(new URL("../src-tauri/tauri.conf.json", import.meta.url), "utf8")).app.security.csp;
 const cspHeader = csp && Object.entries(csp).map(([name, value]) => `${name} ${value}`).join("; ");
 
-// Files on "disk", served the way Tauri's asset protocol serves them: allowed for the app window's origin only.
+// Files on "disk", answered the way preview.rs answers (its Rust tests pin these rules): only inside an open grant,
+// never dot-files, and the opaque origin ("null") only for a page's own .js/.mjs module scripts, never to fetch().
 const SECRET = "ssh-ed25519 do-not-leak";
 const files = {
   "/fixture/secret.txt": { type: "text/plain", body: SECRET },
   "/fixture/site/style.css": { type: "text/css", body: "body { background: rgb(1, 2, 3); }" },
+  "/fixture/site/data.json": { type: "application/json", body: '{"points": [1, 2, 3]}' },
+  "/fixture/site/lib.js": { type: "text/javascript", body: "export const draw = points => points.length;" },
+  "/fixture/site/chart.js": {
+    type: "text/javascript",
+    body: `import { draw } from "./lib.js";
+      const report = (key, value) => parent.postMessage({ key, value }, "*");
+      report("module", draw([1, 2, 3]));
+      fetch("./data.json").then(r => r.text()).then(t => report("data", t), () => report("data", "blocked"));
+      fetch("./chart.js").then(r => r.text()).then(t => report("source", t.slice(0, 6)), () => report("source", "blocked"));`,
+  },
   "/fixture/site/index.html": {
     type: "text/html",
-    body: `<!doctype html><link rel="stylesheet" href="style.css"><body><script>
+    body: `<!doctype html><link rel="stylesheet" href="style.css"><body>
+    <script type="module" src="./chart.js"></script>
+    <script>
       const report = (key, value) => parent.postMessage({ key, value }, "*");
       report("script", "ran");
       try { report("parent", parent.document.title); } catch { report("parent", "blocked"); }
-      fetch("http://asset.localhost/%2Ffixture/secret.txt").then(r => r.text()).then(t => report("secret", t), () => report("secret", "blocked"));
+      fetch("http://preview.localhost/%2Ffixture/secret.txt").then(r => r.text()).then(t => report("secret", t), () => report("secret", "blocked"));
       addEventListener("load", () => {
         report("css", getComputedStyle(document.body).backgroundColor);
         // Last: try to turn the frame into one of the app's own pages.
-        setTimeout(() => { location.href = APP + "app-page"; }, 50);
+        setTimeout(() => { location.href = APP + "app-page"; }, 300);
       });
     </script>`,
   },
 };
+const open = new Set();
+function answer(url, headers) {
+  const path = decodeURIComponent(new URL(url).pathname.slice(1));
+  const folder = [...open].find(dir => path.startsWith(dir + "/"));
+  const file = files[path];
+  const refused = { "Access-Control-Allow-Origin": "tauri://localhost" };
+  if (!file) return { status: 404, headers: refused, body: "" };
+  if (!folder || path.slice(folder.length).split("/").some(part => part.startsWith("."))) return { status: 403, headers: refused, body: "" };
+  // preview.rs sends no CORS header here; Playwright's fulfill would add a permissive one, so name another origin.
+  const out = { "X-Content-Type-Options": "nosniff", "Access-Control-Allow-Origin": "tauri://localhost" };
+  const dest = headers["sec-fetch-dest"];
+  if (/\.m?js$/.test(path) && (!dest || dest === "script")) out["Access-Control-Allow-Origin"] = "null";
+  return { status: 200, headers: out, body: file.body, contentType: file.type };
+}
 
-it.skipIf(!connector)("a previewed web page runs its scripts and CSS but cannot read other files or reach the app", async () => {
+it.skipIf(!connector)("a previewed web page runs its scripts, module charts and CSS, but reads no other file and cannot reach the app; closing it gives the folder back", async () => {
   const browser = await createRequire(import.meta.url)(connector).connect();
   const server = await createServer({
     configFile: false,
@@ -50,14 +77,12 @@ it.skipIf(!connector)("a previewed web page runs its scripts and CSS but cannot 
       body: `<title>Shifu</title><div id="tab"></div>`,
     }));
     await page.route("**/app-page", route => route.fulfill({ contentType: "text/html", body: "<p>app page</p>" }));
-    await page.route("http://asset.localhost/**", route => {
-      const path = decodeURIComponent(new URL(route.request().url()).pathname.slice(1));
-      const file = files[path];
-      const headers = { "Access-Control-Allow-Origin": appOrigin };
-      if (!file) return route.fulfill({ status: 404, headers, body: "" });
-      const body = file.type === "text/html" ? file.body.replace("APP +", `${JSON.stringify(app)} +`) : file.body;
-      return route.fulfill({ status: 200, contentType: file.type, headers, body });
+    await page.route("http://preview.localhost/**", route => {
+      const reply = answer(route.request().url(), route.request().headers());
+      if (reply.contentType === "text/html") reply.body = reply.body.replace("APP +", `${JSON.stringify(app)} +`);
+      return route.fulfill(reply);
     });
+    await page.exposeFunction("grantFolder", (path, add) => { if (add) open.add(path); else open.delete(path); });
     await page.goto(app + "preview-test");
     await page.evaluate(`(async () => {
       window.violations = [];
@@ -65,14 +90,20 @@ it.skipIf(!connector)("a previewed web page runs its scripts and CSS but cannot 
       document.addEventListener("securitypolicyviolation", e => violations.push(e.violatedDirective + " " + e.blockedURI));
       addEventListener("message", e => { messages[e.data.key] = e.data.value; });
       const { mockIPC, mockConvertFileSrc } = await import("/node_modules/@tauri-apps/api/mocks.js");
-      window.grants = [];
-      mockIPC((cmd, args) => {
-        if (cmd === "preview_allow") { grants.push(args); return null; }
+      window.calls = [];
+      mockIPC(async (cmd, args) => {
+        calls.push([cmd, args]);
+        if (cmd === "preview_allow" && args.kind === "page") {
+          const grant = { type: "folder", path: args.path.slice(0, args.path.lastIndexOf("/")) };
+          await grantFolder(grant.path, true);
+          return grant;
+        }
+        if (cmd === "preview_release") return grantFolder(args.grant.path, false);
         throw new Error("unexpected " + cmd);
       });
       mockConvertFileSrc("windows");
       const { FilePanel } = await import("/src/preview.ts");
-      const panel = new FilePanel();
+      const panel = window.panel = new FilePanel();
       panel.init({ params: { path: "/fixture/site/index.html" } });
       document.querySelector("#tab").append(panel.element);
     })()`);
@@ -80,13 +111,21 @@ it.skipIf(!connector)("a previewed web page runs its scripts and CSS but cannot 
     const frame = page.locator("iframe.file-page");
     await frame.waitFor();
     expect((await frame.getAttribute("sandbox")).split(" ")).not.toContain("allow-same-origin");
-    await page.waitForFunction(() => "css" in window.messages && "secret" in window.messages, null, { timeout: 10000 });
+    await page.waitForFunction(() => ["css", "secret", "module", "data", "source"].every(k => k in window.messages), null, { timeout: 10000 });
     const messages = await page.evaluate(() => window.messages);
-    expect(messages.script).toBe("ran");
-    expect(messages.css).toBe("rgb(1, 2, 3)");
-    expect(messages.parent).toBe("blocked");
-    expect(messages.secret).toBe("blocked");
-    expect(await page.evaluate(() => window.grants)).toEqual([{ path: "/fixture/site/index.html", folder: true }]);
+    expect(messages).toEqual({
+      script: "ran",
+      css: "rgb(1, 2, 3)",
+      // A module chart and its sibling import load in the sandbox...
+      module: 3,
+      // ...but the page reads no data: not another file, not its own data file, not the window.
+      parent: "blocked",
+      secret: "blocked",
+      data: "blocked",
+      // The source of its own scripts stays readable where the browser does not say a request is a script load
+      // (Sec-Fetch-Dest; not visible to Playwright's interception, and maybe not sent by WebKit to custom schemes).
+      source: "import",
+    });
 
     // The page tried to navigate its frame to the app's own origin; the window's frame-src refuses it.
     await page.waitForTimeout(500);
@@ -95,6 +134,15 @@ it.skipIf(!connector)("a previewed web page runs its scripts and CSS but cannot 
     // Nothing else the app itself did tripped the policy.
     const violations = await page.evaluate(() => window.violations);
     expect(violations.filter(v => !v.startsWith("frame-src " + appOrigin))).toEqual([]);
+
+    // Closing the tab gives its folder back: the next request for the page's files is refused.
+    await page.evaluate(() => window.panel.dispose());
+    await expect.poll(() => open.size).toBe(0);
+    expect(await page.evaluate(() => calls.map(([cmd, args]) => [cmd, args.kind ?? args.grant]))).toEqual([
+      ["preview_allow", "page"],
+      ["preview_release", { type: "folder", path: "/fixture/site" }],
+    ]);
+    expect(answer("http://preview.localhost/%2Ffixture/site/style.css", {}).status).toBe(403);
   } finally {
     await browser.close();
     await server.close();
