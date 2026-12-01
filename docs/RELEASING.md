@@ -10,7 +10,9 @@ when something fails. The scripts are the source of truth: `.github/workflows/re
    README / `docs/INSTALL*.md` download links at the new tag, rebuild the site (`python3 site/tools/build.py`), fold
    `changelog.d/*.md` into `docs/UPDATES.md`. `python3 scripts/release/check-docs.py --tag <tag>` must print `ok`.
 2. Push a tag `remote-v<version>-preview.<n>`. The `release` workflow (macOS runner) then:
-   - imports the signing certificate into a temporary keychain (see [Signing modes](#signing-modes));
+   - imports the signing certificate into a temporary keychain (see [Signing modes](#signing-modes)); the decoded
+     `.p12` is written owner-only and removed whatever fails, and the keychain and API key are removed by an
+     always-run step;
    - runs `check-docs.py --tag`;
    - runs `scripts/release/package.sh <tag>`: helper → app → inside-out signing → notarization and stapling →
      the zip, the in-app update package (`.app.tar.gz` + `.sig`) and `latest.json`, all from the stapled app;
@@ -22,6 +24,36 @@ when something fails. The scripts are the source of truth: `.github/workflows/re
    `update-feed-preview` release, which is where installed apps look for updates.
 
 Nothing is public until the draft is published. A broken draft can simply be deleted together with its tag.
+
+### What the feed refuses
+
+`update-feed.yml` runs `scripts/release/update-manifest.py feed`, which puts a release on the feed only if:
+
+- its `latest.json` names a package that is an asset of `Nalu-Lab/shifu` at that tag, with a signature;
+- it is not older than the release the feed offers now. Releases are ordered by tag, preview number included
+  (`0.4.4-preview.1` < `0.4.4-preview.2` < `0.4.4` < `0.4.10-preview.1`); `latest.json` itself says only `0.4.4`, so
+  the current release is read from its package URL. The same tag again is accepted (to refresh its notes).
+
+A refused release fails the run with the reason and leaves the feed as it is. To move the feed back on purpose (a
+withdrawn release), run the workflow by hand with that tag and **force**. If the feed's `latest.json` cannot be listed
+or downloaded the run fails rather than skip the check. Tests: `python3 scripts/release/test_update_manifest.py`
+(also run by `checks.yml`).
+
+## Pinned actions
+
+Every `uses:` in `.github/workflows/*.yml` names a full commit SHA, with the release it was taken from in a comment
+(`actions/checkout@<sha> # v4.4.0`), so a moved or hijacked tag cannot change what runs next to the signing secrets.
+To update one, take the new release's commit (dereference an annotated tag) and replace SHA and comment everywhere:
+
+```sh
+gh api repos/actions/checkout/git/ref/tags/v4.4.0 --jq '.object.type + " " + .object.sha'
+# type "tag": gh api repos/actions/checkout/git/tags/<sha> --jq .object.sha
+```
+
+The release job does not restore a cached `wasm-bindgen` executable: the desktop build installs `wasm-bindgen-cli`
+with `cargo install --locked`. Apple's Developer ID G2 intermediate, downloaded only when the runner lacks it, is
+checked against its SHA-256 in `release.yml` before it is imported (it expires 2031-09-17; Apple's replacement needs
+a new hash).
 
 ## Signing modes
 

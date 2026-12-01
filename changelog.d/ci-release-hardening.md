@@ -1,0 +1,2 @@
+- 发布流程更稳妥：构建用的 GitHub Actions 固定到具体提交，签名证书在任何失败下都会被删除，Apple 中间证书按 SHA-256 校验；应用内更新源不会再被同一版本的较旧预览版或下载出错时的漏检带回旧版本。
+- Safer releases: the GitHub Actions used to build them are pinned to exact commits, the signing certificate is removed whatever fails, and Apple's intermediate certificate is checked by SHA-256; the in-app update feed can no longer be moved back to an older release by an older preview of the same version or by a failed download skipping the check.
