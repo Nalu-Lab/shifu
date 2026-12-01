@@ -1,0 +1,2 @@
+- 合并前的检查更可靠：命令行和桌面前端的测试改在 Linux 上跑，不再因为 GitHub 的 macOS 机器排不上队、15 分钟后被取消而要手动重跑；完整的 macOS 测试在每次合并到 main 后、每周一次和手动触发时照跑。
+- More reliable pre-merge checks: the CLI and desktop frontend tests now run on Linux, so they are no longer cancelled after 15 minutes waiting for one of GitHub's scarce macOS machines and rerun by hand; the full macOS test suite still runs after every merge to main, weekly, and on demand.

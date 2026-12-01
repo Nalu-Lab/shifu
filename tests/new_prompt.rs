@@ -22,6 +22,10 @@ fn wait_for(what: &str, mut ready: impl FnMut() -> bool) {
 }
 
 #[test]
+#[cfg_attr(
+    not(target_os = "macos"),
+    ignore = "Ubuntu's tmux 3.4 reports #{pane_current_path} with `$` escaped as `\\$`, so the pane never seems to enter the folder; the macOS run with Homebrew tmux covers it"
+)]
 fn new_prompt_passes_awkward_folder_unchanged() {
     let dir = std::env::temp_dir().join(format!("shifu-new-prompt-{}", std::process::id()));
     let _ = fs::remove_dir_all(&dir);

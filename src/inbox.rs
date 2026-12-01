@@ -1021,6 +1021,10 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(
+        not(target_os = "macos"),
+        ignore = "Linux stamps directory changes with a coarse clock, so a receipt written within the same few milliseconds as the last scan leaves the inbox folder's stamp unchanged; macOS (APFS) stamps every change"
+    )]
     fn quiet_history_wakes_for_changed_receipts_and_a_bad_inbox_is_isolated() {
         let home = std::env::temp_dir().join(format!("shifu-pump-wakeup-{}", std::process::id()));
         let dir = home.join("inbox/demo");

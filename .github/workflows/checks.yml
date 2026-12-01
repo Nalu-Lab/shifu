@@ -4,6 +4,10 @@ on:
   pull_request:
   push:
     branches: [main]
+  workflow_dispatch:
+  schedule:
+    # Weekly, so macOS keeps being exercised even in a quiet week (Mondays 06:00 UTC).
+    - cron: "0 6 * * 1"
 
 permissions:
   contents: read
@@ -11,12 +15,13 @@ permissions:
 # Third-party actions are pinned to commits, with the release in a comment (docs/RELEASING.md, "Pinned actions").
 
 concurrency:
-  group: checks-${{ github.ref }}
+  group: checks-${{ github.event_name }}-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:
   supervision:
     name: Background supervision with local fixtures
+    if: github.event_name != 'schedule'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
@@ -24,20 +29,37 @@ jobs:
       # The update feed's ordering and downgrade guard (update-feed.yml runs update-manifest.py).
       - run: python3 scripts/release/test_update_manifest.py
 
+  # Pull requests test the CLI on Linux: GitHub's macOS runners are often unavailable for 15 minutes and the run is
+  # cancelled before a step runs. The few tests that need macOS say why they are ignored elsewhere (`ignore = "..."`).
   cli:
     name: CLI (cargo test)
-    runs-on: macos-latest
+    if: github.event_name != 'schedule'
+    runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - run: rustup toolchain install stable --profile minimal && rustup default stable
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       # The terminal session tests drive a real, isolated tmux server.
+      - run: sudo apt-get update && sudo apt-get install -y tmux
+      - run: cargo test --locked
+
+  # The same suite on macOS, the platform Shifu ships on, including the macOS-only tests. Not run for pull requests
+  # and not a required check: it runs after each merge to main, weekly, and on demand (Actions > checks > Run workflow).
+  cli-macos:
+    name: CLI on macOS (cargo test)
+    if: github.event_name != 'pull_request'
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - run: rustup toolchain install stable --profile minimal && rustup default stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - run: brew install tmux
       - run: cargo test --locked
 
   app:
     name: Desktop frontend (test + build)
-    runs-on: macos-latest
+    if: github.event_name != 'schedule'
+    runs-on: ubuntu-latest
     defaults:
       run:
         working-directory: app
@@ -65,6 +87,7 @@ jobs:
 
   web:
     name: shifu web runtime (real headless Chromium)
+    if: github.event_name != 'schedule'
     runs-on: ubuntu-latest
     defaults:
       run:
