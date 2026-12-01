@@ -1,2 +1,0 @@
-- 同时开几个 Claude 对话时，偶尔有一个启动失败（「claude-hooks.json is not valid JSON」）：Shifu 正在重写这个文件，另一个启动恰好读到一半。现在整份写好才替换。
-- Starting several Claude conversations at once occasionally failed one of them ("claude-hooks.json is not valid JSON"): Shifu was rewriting the file while another launch read it half-written. It is now replaced only once fully written.

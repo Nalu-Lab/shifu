@@ -2,6 +2,20 @@
 
 [回到 Shifu](../README.md)　[English](#english)
 
+## 0.4.12 预发布 · 2026-11-30
+
+- 在 Shifu 里让一个 Agent 用 `shifu new` 开的新对话，现在和 App 里新建的一样有自己的会话，App 能直接打开。以前它被放进终端工作台的窗口里，App 报「can't find session」或「会话还未接回」，对话看着像没在工作；已经这样的 Agent 对话，打开时会自动接回。终端工作台里旧的纯终端标签（系统自带的 shell）Shifu 认不出身份，不会自动搬，提示会说怎么在工作台里继续用它。
+- 打不开对话时的提示会说明是哪个对话、该怎么办，并跟随菜单语言；几条提示各自显示，可以单独关掉，不再互相覆盖。
+- 左侧栏可以调宽窄：拖它的右边缘，松手后记住；双击边缘恢复默认宽度。窗口窄时侧栏会让出终端分屏需要的宽度。「外观…」里也多了「侧栏宽度」，侧栏字号还可以用 ⌥⌘= / ⌥⌘- / ⌥⌘0（菜单「显示」里有）。
+- 在英文系统的 Mac 上，Shifu 命令行和它给 Agent 的说明也是英文了：新对话收到的说明、`shifu status`、`tell`、`ask`、`reply`、`read` 的输出和转发前缀。settings.json 里写 `"language": "zh"` 或 `"en"` 可以自己指定。
+- 刚开、还没人输入过的 Codex 对话（Codex 0.171 起的新欢迎画面）显示为「空闲」，能收到 `shifu tell`、`shifu ask` 和第一条排队消息。
+- tmux 重启后，新对话不会占用旧对话的记录；关闭对话时若无法确认窗格状态，Shifu 会保留记录并提示错误。
+- 同时开几个 Claude 对话时偶尔有一个启动失败（「claude-hooks.json is not valid JSON」），已修好。
+- 同一台远程 Mac 在两个中继上都留有连接时，命令行会列明两个中继和保存名称，提示按名称连接。
+- 0.4.4 及之后的版本可以在 App 里直接更新到这一版。从 0.4.7 起签名相同，授权全部保留；从 0.4.4–0.4.6 更新过来时，Computer Use 助手要在「系统设置 → 隐私与安全性」里重新打开「辅助功能」和「屏幕录制」。
+
+本包由 GitHub 云端从公开源码构建，用 Apple 开发者证书签名并经 Apple 公证；构建来源见包内 BUILD-INFO.json。
+
 ## 0.4.11 预发布 · 2026-11-30
 
 - 窗口最左侧新增一条窄工具栏，放着侧栏开关、搜索对话和更新；对话列表收起时它也一直在。
@@ -246,6 +260,20 @@
 Finder 的独立改名输入框现已可读取、输入并提交；操作结果仍应核对文件路径。浏览器后台可能只有工具栏，等待文字时应选正文中的明确片段；目前没有 DOM 操作通道。
 
 ## English
+
+### 0.4.12 preview · November 30, 2026
+
+- A conversation an agent starts with `shifu new` inside Shifu now gets its own session, like one made in the app, so the app opens it. It used to land in the terminal workbench's window, where the app failed with "can't find session" and the conversation looked stuck; agent conversations left there are moved back when opened. Old plain terminal tabs in the workbench (the system's own shell) carry no identity Shifu can read, so they are not moved; the message says how to keep using them in the workbench.
+- When a conversation can't be opened, the message names it and says what to do, in the menu language; several errors each get their own notice, closable one by one, instead of replacing one another.
+- The left sidebar can be resized: drag its right edge, and the width is remembered; double-click the edge for the default. In a narrow window it gives the terminal splits the room they need. Appearance… has Sidebar Width, and sidebar text size also has Option-Cmd-= / - / 0 (in the View menu).
+- On a Mac set to English, the Shifu CLI and what it tells agents are English too: the note new conversations get, the output of `shifu status`, `tell`, `ask`, `reply` and `read`, and the relay prefix. `"language": "en"` or `"zh"` in settings.json sets it by hand.
+- A Codex conversation that was just opened and never prompted (the new welcome screen from Codex 0.171) shows as idle and receives `shifu tell`, `shifu ask` and its first queued message.
+- After tmux restarts, a new conversation no longer picks up an old conversation's pane record; when Shifu cannot confirm a pane's state during Close, it keeps the record and reports the error.
+- Starting several Claude conversations at once occasionally failed one of them ("claude-hooks.json is not valid JSON"); fixed.
+- When a remote Mac is saved on two relays, the CLI lists both relay addresses and saved names so you can pick the connection by name.
+- 0.4.4 and later can update to this version from inside the app. From 0.4.7 on the signature is the same and every permission is kept; coming from 0.4.4–0.4.6, turn Accessibility and Screen Recording back on for the Computer Use helper in System Settings → Privacy & Security.
+
+Built by GitHub from the public source, signed with Apple's Developer ID and notarized by Apple; see BUILD-INFO.json in the package.
 
 ### 0.4.11 preview · November 30, 2026
 
