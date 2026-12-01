@@ -430,9 +430,13 @@ pub fn cmd_ask(args: &[String]) -> Res<()> {
     Ok(())
 }
 
-/// What a late answer says in the asking conversation.
-fn late_answer(ask: &Ask, answer: &str) -> String {
-    crate::trf!("（{}回复你之前的提问「{}」）{answer}", "({} answers your question \"{}\") {answer}", ask.target_title, ask.question)
+/// What a late answer says in the asking conversation. An answer too long for the queue is already saved whole in
+/// the reply file, so the message points there instead.
+fn late_answer(ask: &Ask, answer: &str, reply: &Path) -> String {
+    let full = crate::trf!("（{}回复你之前的提问「{}」）{answer}", "({} answers your question \"{}\") {answer}", ask.target_title, ask.question);
+    if full.len() <= crate::inbox::MAX_TEXT { return full; }
+    crate::trf!("（{}回复你之前的提问「{}」）答复太长，全文在 {}，先读完再处理。", "({} answers your question \"{}\") The answer is long; the full text is in {}. Read it first.",
+        ask.target_title, ask.question, reply.display())
 }
 
 /// The asker claimed the answer but could not print it (its output was closed): `shifu reply` already counts it
@@ -443,7 +447,7 @@ fn hand_on_unprinted(ask: &Ask, answer: &str, reply: &Path, error: std::io::Erro
     let Some(asker) = ask.asker.as_deref() else { return Err(saved) };
     let rows = rows();
     let row = rows.iter().find(|r| r.name == asker).ok_or_else(|| saved.clone())?;
-    let input = enqueue_to(row, &late_answer(ask, answer)).map_err(|e| format!("{saved}; {e}"))?;
+    let input = enqueue_to(row, &late_answer(ask, answer, reply)).map_err(|e| format!("{saved}; {e}"))?;
     Err(crate::trf!("答复没能输出（{error}），已排队送进这个对话（编号 {}）", "Could not print the answer ({error}); it is queued into this conversation (id {})", input.id))
 }
 
@@ -498,7 +502,7 @@ pub fn cmd_reply(args: &[String]) -> Res<()> {
     };
     let rows = rows();
     let row = rows.iter().find(|r| r.name == asker).ok_or_else(|| crate::trf!("提问的对话 {asker} 已经不在了；答复存在 {}", "The conversation that asked, {asker}, is gone; the answer is saved in {}", reply.display()))?;
-    let input = enqueue_to(row, &late_answer(&ask, &answer))?;
+    let input = enqueue_to(row, &late_answer(&ask, &answer, &reply))?;
     println!("{}", delivery_report(row, &await_delivery(&input, 20)));
     Ok(())
 }

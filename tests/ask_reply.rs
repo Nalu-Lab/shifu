@@ -75,6 +75,14 @@ impl Home {
         walk(&self.root.join("inbox").join(name), text)
     }
 
+    /// The original text of every row queued to `name`, read the way the app reads it.
+    fn queued_texts(&self, name: &str) -> Vec<String> {
+        fs::read_dir(self.root.join("inbox").join(name)).into_iter().flatten().flatten()
+            .filter(|e| e.path().extension().is_some_and(|x| x == "json"))
+            .map(|e| shifu::inbox::original_text(&serde_json::from_slice(&fs::read(e.path()).unwrap()).unwrap()).unwrap())
+            .collect()
+    }
+
     /// The single ask the target was sent.
     fn asked_id(&self) -> String {
         let deadline = Instant::now() + Duration::from_secs(10);
@@ -228,4 +236,47 @@ fn an_asker_that_cannot_print_the_answer_still_gets_it_once_in_its_conversation(
     let ask = finish_within(ask, 20).expect("ask hung");
     assert!(!ask.status.success(), "ask could not print, yet reported success: {ask:?}");
     assert_eq!(home.times_queued("claude-asker", "use the blue file"), 1, "reply: {reply:?}\nask: {ask:?}");
+}
+
+/// A long answer cannot go through the queue whole; the asking conversation gets one note pointing at the reply file,
+/// which holds all of it.
+fn assert_pointed_once(home: &Home, id: &str, answer: &str) {
+    let reply = home.reply_path(id);
+    assert_eq!(fs::read_to_string(&reply).unwrap(), answer);
+    let texts = home.queued_texts("claude-asker");
+    assert_eq!(texts.len(), 1, "{texts:?}");
+    assert!(texts[0].contains(&reply.display().to_string()) && texts[0].contains("Which file?"), "{}", texts[0]);
+}
+
+#[test]
+fn a_long_answer_the_asker_cannot_print_reaches_its_conversation_as_a_pointer() {
+    let home = Home::new("closed-long");
+    let answer = "y".repeat(20 * 1024);
+    let mut ask = home.cli(&["ask", "claude-target", "--wait", "3", "Which file?"]).env("SHIFU_ID", "claude-asker").spawn().unwrap();
+    drop(ask.stdout.take());
+    let id = home.asked_id();
+    let reply = finish_within(home.cli(&["reply", &id, &answer]).spawn().unwrap(), 20).expect("reply hung");
+    assert!(reply.status.success(), "{reply:?}");
+    let ask = finish_within(ask, 20).expect("ask hung");
+    assert!(!ask.status.success(), "{ask:?}");
+    assert_pointed_once(&home, &id, &answer);
+}
+
+#[test]
+fn a_long_late_answer_reaches_the_asker_as_a_pointer() {
+    let home = Home::new("late-long");
+    let answer = "z".repeat(20 * 1024);
+    home.record("ask-3-1", Some("claude-asker"), gone_pid());
+    let mut child = home.cli(&["reply", "ask-3-1", &answer]).spawn().unwrap();
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while home.queued_texts("claude-asker").is_empty() {
+        if let Some(status) = child.try_wait().unwrap() {
+            panic!("reply finished ({status}) without queueing anything: {:?}", child.wait_with_output());
+        }
+        assert!(Instant::now() < deadline, "nothing queued to the asker");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    child.kill().unwrap();
+    child.wait().unwrap();
+    assert_pointed_once(&home, "ask-3-1", &answer);
 }
