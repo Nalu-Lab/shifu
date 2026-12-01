@@ -1,7 +1,7 @@
 //! One agent = one tmux session on the app's own socket. Creating, resuming and ending them.
 
 use crate::app_statusline as statusline;
-use crate::agent::{self, Agent, Kind, Res, make_name, now_secs};
+use crate::agent::{self, Agent, Kind, Res, now_secs};
 use crate::commands::write_claude_hooks;
 use crate::launch::{agent_command, model_flags, resume_command};
 use crate::menu::record_recent;
@@ -215,7 +215,14 @@ fn write_conf(cfg: &Config) -> Res<()> {
 fn start_session(cfg: &Config, record: &Agent, launch: &str) -> Res<()> {
     write_conf(cfg)?;
     let tmux = Tmux::from_env();
-    forget_lost_panes(&tmux, &record.name)?;
+    // See `Tmux::start_lock`. Held over new-session, which returns once the session exists.
+    let _starting = tmux.start_lock()?;
+    start_session_locked(&tmux, record, launch)
+}
+
+/// `start_session` for a caller already holding `Tmux::start_lock` (Resume holds it from its decision on).
+fn start_session_locked(tmux: &Tmux, record: &Agent, launch: &str) -> Res<()> {
+    forget_lost_panes(tmux, &record.name)?;
     let mut cmd = tmux.server_command();
     cmd.args(new_session_args(&record.name, &record.cwd, launch));
     let created = run_command(cmd)?;
@@ -226,17 +233,29 @@ fn start_session(cfg: &Config, record: &Agent, launch: &str) -> Res<()> {
     agent::save(&Agent { pane_id: Some(pane.to_string()), window_id: Some(window.to_string()), ..current })
 }
 
+
 /// With no pane left, the tmux server is gone (the Mac restarted, or tmux was killed) and the session about to be
 /// created starts a new one that numbers its panes from %0 again. The other records still name panes of the old
 /// server; left alone, such an id soon belongs to another agent, whose live pane would then make a lost agent look
 /// alive and take its restart. So they are marked exited with no pane, before the new server exists.
+///
+/// Only a confirmed loss counts: a query that failed for another reason (a busy server, a timeout) says nothing
+/// about the panes, and clearing live agents' ids then would show them exited and let Resume collide with their
+/// still-running sessions. It is asked again once; still unknown, nothing is started.
 fn forget_lost_panes(tmux: &Tmux, starting: &str) -> Res<()> {
-    if !tmux.panes().is_empty() {
+    let panes = tmux.known_panes().or_else(|_| tmux.known_panes())?;
+    if !panes.is_empty() {
         return Ok(());
     }
     let now = now_secs();
-    for lost in agent::list().0 {
-        if lost.name != starting && (lost.pane_id.is_some() || lost.status != Status::Exited) {
+    // Each record is read again under the agents lock: a hook may be writing it.
+    let _lock = agent::lock()?;
+    for name in agent::list().0.into_iter().map(|a| a.name).filter(|n| n != starting) {
+        let Some(lost) = agent::load(&name)? else { continue };
+        // Starting with no pane, and its launch still running (waiting for `Tmux::start_lock`): it gets its pane
+        // from that launch. One whose launch died is cleared like the rest.
+        let launching = lost.pane_id.is_none() && lost.status == Status::Starting && agent::launching(&lost.name);
+        if !launching && (lost.pane_id.is_some() || lost.status != Status::Exited) {
             agent::save(&Agent { pane_id: None, window_id: None, status: Status::Exited, status_since: now, ..lost })?;
         }
     }
@@ -287,16 +306,10 @@ pub fn create_agent(cfg: &Config, command: &str, cwd: &str, model: Option<&str>,
         return Err(format!("{} is not a directory", dir.display()));
     }
     let kind = Kind::of_command(command);
-    let (existing, _) = agent::list();
-    let mut taken: Vec<String> = existing.into_iter().map(|a| a.name).collect();
-    // A task may still list an agent whose record is gone; reusing that name would put the new agent in two tasks.
-    taken.extend(names_in_tasks(&cfg.home));
-    let name = make_name(command, &dir, &taken);
-    let settings = write_settings(cfg, kind)?;
-    let launch = agent_command(kind, command, &cfg.shifu_bin, &settings, &model_flags(kind, model, effort), crate::launch::permissions());
     let now = now_secs();
-    let record = Agent {
-        name: name.clone(),
+    // A task may still list an agent whose record is gone; reusing that name would put the new agent in two tasks.
+    let (record, _launch) = agent::reserve(&names_in_tasks(&cfg.home), command, &dir, |name| Agent {
+        name,
         kind,
         command: command.to_string(),
         cwd: dir.to_string_lossy().to_string(),
@@ -310,10 +323,14 @@ pub fn create_agent(cfg: &Config, command: &str, cwd: &str, model: Option<&str>,
         model: model.map(str::to_string),
         effort: effort.map(str::to_string),
         label: (command == "terminal").then(|| "终端".to_string()),
-    };
-    agent::save(&record)?;
-    if let Err(e) = start_session(cfg, &record, &launch) {
-        agent::remove(&name)?;
+    })?;
+    let name = record.name.clone();
+    let started = write_settings(cfg, kind).and_then(|settings| {
+        let launch = agent_command(kind, command, &cfg.shifu_bin, &settings, &model_flags(kind, model, effort), crate::launch::permissions());
+        start_session(cfg, &record, &launch)
+    });
+    if let Err(e) = started {
+        agent::release(&record)?;
         return Err(e);
     }
     if let Err(e) = record_recent(&record.cwd) {
@@ -334,10 +351,20 @@ pub fn retry_agent(cfg: &Config, name: &str) -> Res<()> {
 }
 
 fn restart_agent(cfg: &Config, name: &str, fresh: bool) -> Res<()> {
-    let record = agent::load(name)?.ok_or_else(|| format!("no agent named {name}"))?;
+    agent::load(name)?.ok_or_else(|| format!("no agent named {name}"))?;
+    // Decided and carried out as one launch: a create or another Resume of this agent finishes first, and no
+    // launch on the socket looks at the panes until this one's pane is recorded (see `agent::Launch`).
+    let _launch = agent::Launch::begin(name)?;
+    write_conf(cfg)?;
     let tmux = Tmux::from_env();
-    let panes = tmux.panes();
-    if record.effective_status(&panes) != Status::Exited {
+    let _starting = tmux.start_lock()?;
+    // Read now, not before the wait: the launch waited for may have given it a live pane.
+    let record = agent::load(name)?.ok_or_else(|| format!("no agent named {name}"))?;
+    // An unanswered query is not an exited agent: restarting a live one would collide with its session.
+    let panes = tmux.known_panes()?;
+    // Starting with no pane, while this holds its `Launch`: no launch of it is running, so one died.
+    let abandoned = record.pane_id.is_none() && record.status == Status::Starting;
+    if !abandoned && record.effective_status(&panes) != Status::Exited {
         return Err(format!("{name} is still running"));
     }
     let settings = write_settings(cfg, record.kind)?;
@@ -367,7 +394,7 @@ fn restart_agent(cfg: &Config, name: &str, fresh: bool) -> Res<()> {
             args.push(launch.clone());
             tmux.run(args).map(|_| ())
         }
-        None => start_session(cfg, &restarted, &launch),
+        None => start_session_locked(&tmux, &restarted, &launch),
     };
     if launched.is_err() {
         // Nothing was started: say so, and keep only a pane that is really there to restart in.
