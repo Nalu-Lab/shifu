@@ -53,6 +53,10 @@ export async function fixture() {
       // A stylesheet/script in <head> never arrives, so the browser never builds <body>.
       response.setHeader('content-type', 'text/html; charset=utf-8');
       response.end('<!doctype html><html><head><script src="/slow"></script><style>x{}</style></head><body><nav>NAV-ONLY</nav><main><h1>头部卡住</h1><p>HEAD-BLOCKED-TEXT 正文已到。</p><script>var HIDDEN_SCRIPT_TEXT=1</script></main></body></html>');
+    } else if (request.url === '/hang') {
+      // Loads normally, then its own script never yields the main thread again.
+      response.setHeader('content-type', 'text/html; charset=utf-8');
+      response.end('<main><h1>卡住的页面</h1><button>按钮</button></main><script>setTimeout(() => { for (;;) {} }, 300)</script>');
     } else if (request.url === '/slow') {
       slow.add(response);
       response.on('close', () => slow.delete(response));

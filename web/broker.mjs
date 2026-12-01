@@ -9,6 +9,10 @@ export const MAX_REQUEST = 64 * 1024;
 export const MAX_RESULT = 32 * 1024;
 const MAX_RECOVERY = 32;
 const SLOT_WAIT = 30000;
+// How long a caller waits for one answer. It must cover the slowest valid open: waiting for a slot (30 s),
+// connecting (8 s), navigating (15 s) and settling (5 s), plus saving state, so a queued open is never
+// orphaned by the caller giving up first. The service keeps its socket a little longer than the caller.
+export const REQUEST_TIMEOUT = 90000;
 const fail = (code, message, phase) => { throw new BrowserError(code, message, phase); };
 const object = value => value && typeof value === 'object' && !Array.isArray(value);
 const string = (value, max = 128) => typeof value === 'string' && value.length > 0 && value.length <= max;
@@ -75,6 +79,7 @@ export class Broker {
     this.receipts = new Map();
     this.recovery = [];
     this.saves = Promise.resolve();
+    this.stopping = false;
   }
 
   async init() {
@@ -164,14 +169,20 @@ export class Broker {
 
   used() { return this.tasks.size + this.recovery.length; }
 
-  // Waits until this machine has room for one more task environment. The check and the
-  // reservation by the caller happen without an await in between, so waiters cannot overbook.
+  // Waits until this machine has room for one more task environment, then records the task as 'opening'
+  // before returning. The check and the insert happen with no await in between: several waiters woken by
+  // one release resume in separate microtasks, and each must see the slots the earlier ones took.
   async reserveSlot(request) {
     const deadline = Date.now() + (request.wait === false ? 0 : SLOT_WAIT);
     for (;;) {
+      if (this.stopping) fail('SERVICE_STOPPING', tr('网页服务正在停止，未打开新任务。', 'The web service is stopping; no new task was opened.'));
       if (this.tasks.has(request.task) || this.recovery.some(task => task.task === request.task)) fail('TASK_EXISTS', tr('任务已存在，不能覆盖页面或未核对记录。', 'The task already exists; its page or unchecked records cannot be overwritten.'));
       const capacity = this.capacity();
-      if (this.used() < capacity.limit) return;
+      if (this.used() < capacity.limit) {
+        const task = { id: request.task, actors: new Map(), owner: null, generation: 0, queue: [], waiters: new Map(), state: 'opening', pending: null, inFlight: true, resource: null };
+        this.tasks.set(task.id, task);
+        return task;
+      }
       const left = deadline - Date.now();
       if (left <= 0) fail('CAPACITY_REACHED', tr(`本机当前最多同时${capacity.limit}个任务环境，已满；等任务释放后再打开。`, `This machine allows at most ${capacity.limit} task environments at once and all are in use; open again after a task is released.`));
       // Memory may also free up without a release, so recheck periodically.
@@ -196,17 +207,38 @@ export class Broker {
     }
   }
 
-  async dispatch(request) {
-    if (request.method === 'status') return { version: 1, epoch: this.epoch, mode: 'headless-owned-contexts',
+  // Status must always fit in one answer, or the person is locked out of the very view meant for checking.
+  // Within the permitted limits (32 tasks, 32 actors each, 32 recovery records) the full view can pass
+  // MAX_RESULT, so it is shortened step by step and marked truncated; status with a task gives one task in full.
+  status(request) {
+    let tasks = [...this.tasks.values()];
+    if (request.task !== undefined) {
+      if (!id(request.task)) fail('INVALID_REQUEST', tr('task使用1到80位字母、数字、下划线或短横线。', 'task must be 1 to 80 letters, digits, underscores or hyphens.'));
+      tasks = tasks.filter(task => task.id === request.task);
+    }
+    const base = { version: 1, epoch: this.epoch, mode: 'headless-owned-contexts',
       capacity: { ...this.capacity(), used: this.used(), waiting: this.slotWaiters.size },
-      tasks: [...this.tasks.values()].map(task => this.summary(task)), recovery: this.recovery,
       coverage: tr('仅管理本入口创建的独立任务页，不管理本人浏览器或外部工具。', 'Manages only the separate task pages created through this entry, not your own browser or outside tools.') };
+    const recovery = request.task === undefined ? this.recovery : this.recovery.filter(task => task.task === request.task);
+    const full = { ...base, tasks: tasks.map(task => this.summary(task)), recovery };
+    const budget = MAX_RESULT - 2048; // Room for the response envelope.
+    if (Buffer.byteLength(JSON.stringify(full)) <= budget) return full;
+    const note = tr('状态过长，已截短；用status加task查看单个任务的完整状态。', 'The status is too long and was shortened; use status with a task to see one task in full.');
+    const shorter = { ...base, truncated: true, note,
+      tasks: full.tasks.map(summary => ({ ...summary, queue: summary.queue.slice(0, 3), queueLength: summary.queue.length })), recovery };
+    if (Buffer.byteLength(JSON.stringify(shorter)) <= budget) return shorter;
+    return { ...base, truncated: true, note,
+      tasks: full.tasks.map(summary => ({ ...summary, owner: summary.owner?.slice(0, 16) ?? null, queue: [], queueLength: summary.queue.length })),
+      recovery: recovery.map(task => ({ task: task.task, state: task.state, previousEpoch: task.previousEpoch,
+        pendingRequestId: task.pending?.requestId?.slice(0, 32) ?? null, pendingPhase: task.pending?.phase ?? null })) };
+  }
+
+  async dispatch(request) {
+    if (request.method === 'status') return this.status(request);
     if (request.method === 'open') {
       if (!id(request.task)) fail('INVALID_REQUEST', tr('task使用1到80位字母、数字、下划线或短横线。', 'task must be 1 to 80 letters, digits, underscores or hyphens.'));
       const destination = url(request.url);
-      await this.reserveSlot(request);
-      const task = { id: request.task, actors: new Map(), owner: null, generation: 0, queue: [], waiters: new Map(), state: 'opening', pending: null, inFlight: true, resource: null };
-      this.tasks.set(task.id, task);
+      const task = await this.reserveSlot(request);
       try {
         await this.persist();
         task.resource = await this.provider.open(destination);
@@ -316,21 +348,32 @@ export class Broker {
       if (byControl) this.control(request);
       else this.lease(task, request, false);
       if (request.discard !== true) fail('CONFIRM_DISCARD', tr('释放会关闭本任务全部页面；请明确discard:true。', 'Releasing closes every page of this task; pass discard:true explicitly.'));
-      if (task.inFlight) fail('BUSY', tr('原调用仍在途，先等待结果。', 'The earlier call is still in flight; wait for its result first.'));
+      // The owner may force a release while a call is still in flight (a page stuck in a script); closing the
+      // page ends that call. A task that is still opening has no page to close yet.
+      const force = byControl && request.force === true && task.state !== 'opening' && task.state !== 'disposing';
+      if (task.inFlight && !force) fail('BUSY', tr('原调用仍在途，先等待结果；本人可用force:true强制释放。', 'The earlier call is still in flight; wait for its result first. The owner can force the release with force:true.'));
       if (task.pending && !byControl) fail('REVIEW_REQUIRED', tr('有未知结果，须由本人核对后释放。', 'There is an unknown result; the owner must check it before releasing.'));
       if (task.pending && !['checked', 'abandon_unknown'].includes(request.outcome)) fail('REVIEW_REQUIRED', tr('未知结果须先明确核对或处置。', 'The unknown result must be explicitly checked or abandoned first.'));
+      const previous = { state: task.state, inFlight: task.inFlight };
       task.state = 'disposing';
       task.inFlight = true;
       try {
         await this.persist();
         await this.provider.close(task.resource);
-        task.state = 'disposed';
-        this.notify(task);
-        this.tasks.delete(task.id);
-        this.releaseSlot();
-        await this.persist();
-        return { task: task.id, disposed: true, remainingTasks: this.tasks.size };
-      } finally { task.inFlight = false; }
+      } catch (error) {
+        // Not closed: go back to where the task was, so it can be checked or released again rather than
+        // staying in 'disposing' and blocking stop.
+        task.state = previous.state;
+        task.inFlight = previous.inFlight;
+        throw error;
+      }
+      task.state = 'disposed';
+      task.inFlight = false;
+      this.notify(task);
+      this.tasks.delete(task.id);
+      this.releaseSlot();
+      await this.persist();
+      return { task: task.id, disposed: true, remainingTasks: this.tasks.size };
     }
     if (request.method === 'observe' || request.method === 'inspect' || request.method === 'find') {
       if (request.method === 'inspect') this.control(request);

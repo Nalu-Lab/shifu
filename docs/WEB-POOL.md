@@ -38,4 +38,6 @@ shifu web serve --endpoint ws://127.0.0.1:9339/pw
 
 动作开始后结果不明会返回 `phase:"outcome_unknown"`，任务暂停，旧动作不自动重发。由本人用 `shifu web request --control` 核对后 `resume` 或 `close`。同一任务可由多个执行者排队交接（`wait`、`yield`），旧执行者交出后不能再写。
 
+页面卡在脚本里不响应时，读取和派发前检查最多等 5 秒，返回 `PAGE_UNRESPONSIVE`（`not_dispatched`），任务不会一直处于在途。仍有调用在途时，本人可用 `close` 加 `"force":true` 强制释放。任务和排队者很多时 `status` 会截短并标 `truncated:true`；加 `"task":"t1"` 查看单个任务的完整状态。
+
 本工具只记录任务和页面编号及执行阶段，不保存页面正文、填写内容、Cookie 或截图。它不是多用户安全沙箱：同一系统用户的程序都能访问本机控制入口。
