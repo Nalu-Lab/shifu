@@ -286,12 +286,10 @@ const READ_BYTES: usize = 16 * 1024;
 /// Reads held between the reader and the emitter. When it is full the reader stops reading, the kernel's PTY
 /// buffer fills, and the program writing (the `tmux attach` client) waits: output never piles up in this process.
 const READ_QUEUE: usize = 8;
-/// Output emitted but not yet acknowledged by the page. Past it the emitter waits for the terminal to catch up, so
-/// a flood cannot queue unbounded events between the main thread and the page. Ten full events: ordinary output
-/// never comes near it, and a page that keeps up never waits.
+/// The most output emitted and not yet acknowledged by the page, never exceeded: the emitter sends only what fits
+/// and otherwise waits for the terminal to catch up, however long that takes (the reader pauses meanwhile, and a
+/// kill ends the wait). Ten full events: ordinary output never comes near it, and a page that keeps up never waits.
 const IN_FLIGHT: u64 = 10 * MAX_EVENT_BYTES as u64;
-/// A page that stops acknowledging (a bug, a lost call) still gets one event per this long: slowed, never frozen.
-const ACK_STALL: Duration = Duration::from_secs(2);
 
 /// Flow control between the emitter and the page. `sent` counts emitted bytes; the page acknowledges the `seq` of the
 /// last event its terminal has written. A `Flow::default()` waits for nothing until its first acknowledgement; the
@@ -335,11 +333,31 @@ impl Flow {
         self.changed.notify_all();
     }
 
-    /// Waits while more than `limit` bytes are unacknowledged, for at most `stall`. False when it gave up waiting.
-    fn wait_for_room(&self, limit: u64, stall: Duration) -> bool {
-        let behind = |s: &mut FlowState| !s.closed && s.acked.is_some_and(|acked| s.sent - acked > limit);
-        let (_state, waited) = self.changed.wait_timeout_while(self.state.lock().unwrap(), stall, behind).unwrap();
-        !waited.timed_out()
+    /// How many more bytes may be emitted without more than `limit` unacknowledged; `u64::MAX` when nothing is
+    /// limited (no flow control yet, or the PTY was killed).
+    fn room_now(s: &FlowState, limit: u64) -> u64 {
+        match s.acked {
+            Some(acked) if !s.closed => limit.saturating_sub(s.sent - acked),
+            _ => u64::MAX,
+        }
+    }
+
+    /// Waits until at least `at_least` bytes fit in the window (for at most `give_up`, if given), and returns the
+    /// room there is. `None` when it gave up.
+    fn room(&self, limit: u64, at_least: u64, give_up: Option<Duration>) -> Option<u64> {
+        let short = |s: &mut FlowState| Self::room_now(s, limit) < at_least;
+        let state = self.state.lock().unwrap();
+        let state = match give_up {
+            None => self.changed.wait_while(state, short).unwrap(),
+            Some(limit_time) => {
+                let (state, waited) = self.changed.wait_timeout_while(state, limit_time, short).unwrap();
+                if waited.timed_out() {
+                    return None;
+                }
+                state
+            }
+        };
+        Some(Self::room_now(&state, limit))
     }
 }
 
@@ -381,12 +399,25 @@ fn pump_output(mut reader: Box<dyn Read + Send>, flow: &Flow, mut emit: impl FnM
             emit(data, seq);
         }
     };
+    // Each piece is sent only once the window has room for all of it: a batch larger than the room left goes out
+    // in parts, cut between characters.
+    let mut send_within = |data: String| {
+        let mut rest = data.as_str();
+        while let Some(first) = rest.chars().next() {
+            let room = flow.room(IN_FLIGHT, first.len_utf8() as u64, None).unwrap_or(0);
+            let mut cut = rest.len().min(usize::try_from(room).unwrap_or(usize::MAX));
+            while !rest.is_char_boundary(cut) {
+                cut -= 1;
+            }
+            send(rest[..cut].to_string());
+            rest = &rest[cut..];
+        }
+    };
     // Ends when the reader thread has hit EOF and dropped its sender.
     while let Some(batch) = next_batch(&rx, COALESCE, MAX_EVENT_BYTES) {
-        flow.wait_for_room(IN_FLIGHT, ACK_STALL);
-        send(chunker.push(&batch));
+        send_within(chunker.push(&batch));
     }
-    send(chunker.finish());
+    send_within(chunker.finish());
 }
 
 /// Turns a byte stream read in arbitrary chunks into Strings without splitting a
@@ -618,10 +649,10 @@ mod backpressure {
             })
         };
         std::thread::sleep(Duration::from_millis(300));
-        // Emitted: up to the in-flight window plus one event; read: that plus what the bounded queue and the reader hold.
-        let bound = IN_FLIGHT as usize + MAX_EVENT_BYTES + (READ_QUEUE + 2) * READ_BYTES + MAX_EVENT_BYTES;
+        // Emitted: up to the window; read: that plus one batch being cut and what the bounded queue and reader hold.
+        let bound = IN_FLIGHT as usize + MAX_EVENT_BYTES + (READ_QUEUE + 2) * READ_BYTES;
         let (got, out) = (read.load(Ordering::SeqCst), emitted.load(Ordering::SeqCst));
-        assert!(out <= IN_FLIGHT as usize + MAX_EVENT_BYTES, "emitted {out} without acknowledgement");
+        assert!(out <= IN_FLIGHT as usize, "emitted {out} without acknowledgement");
         assert!(got <= bound, "read {got} bytes ahead of a page that is behind (bound {bound})");
         assert!(got < TOTAL);
         // The page catches up: the rest comes through, every byte once.
@@ -651,31 +682,69 @@ mod backpressure {
     }
 
     #[test]
-    fn a_quiet_pty_that_starts_flooding_stays_within_the_window_before_any_ack() {
+    fn a_stalled_page_never_has_more_than_the_window_unacknowledged_and_everything_flows_after() {
+        const TOTAL: usize = 2 * 1024 * 1024;
         let read = Arc::new(AtomicUsize::new(0));
-        // As `Ptys::spawn` makes it: no acknowledgement has arrived yet.
+        // As `Ptys::spawn` makes it: no acknowledgement has arrived yet, and none will for over two old stall periods.
         let flow = Arc::new(Flow::controlled());
         let emitted = Arc::new(AtomicUsize::new(0));
-        {
-            let (reader, flow, emitted) = (QuietThenFlood(Flood { left: 8 << 20, read: read.clone() }, false), flow.clone(), emitted.clone());
-            std::thread::spawn(move || pump_output(Box::new(reader), &flow, |data, _| { emitted.fetch_add(data.len(), Ordering::SeqCst); }));
+        let pump = {
+            let (reader, flow, emitted) = (QuietThenFlood(Flood { left: TOTAL, read: read.clone() }, false), flow.clone(), emitted.clone());
+            std::thread::spawn(move || {
+                let mut last = 0;
+                pump_output(Box::new(reader), &flow, |data, seq| {
+                    assert_eq!(seq, last + data.len() as u64);
+                    last = seq;
+                    emitted.fetch_add(data.len(), Ordering::SeqCst);
+                });
+            })
+        };
+        let stalled = Instant::now();
+        let mut most = 0;
+        while stalled.elapsed() < Duration::from_millis(4500) {
+            most = most.max(emitted.load(Ordering::SeqCst));
+            assert!(most <= IN_FLIGHT as usize, "{most} bytes delivered and unacknowledged at {:?}", stalled.elapsed());
+            std::thread::sleep(Duration::from_millis(20));
         }
-        std::thread::sleep(Duration::from_millis(500));
-        let out = emitted.load(Ordering::SeqCst);
-        assert!(out > 0, "the flood started");
-        assert!(out <= IN_FLIGHT as usize + MAX_EVENT_BYTES, "emitted {out} before the page acknowledged anything");
-        flow.close();
+        // The window filled exactly, the reader paused, and the pump is still alive.
+        assert_eq!(most, IN_FLIGHT as usize);
+        assert!(read.load(Ordering::SeqCst) < TOTAL, "the reader kept reading for a stalled page");
+        assert!(!pump.is_finished());
+        // The terminal writes again: everything comes through, once, and the output ends normally.
+        while !pump.is_finished() {
+            flow.ack(u64::MAX);
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        pump.join().unwrap();
+        assert_eq!(read.load(Ordering::SeqCst), TOTAL);
+        assert_eq!(emitted.load(Ordering::SeqCst), TOTAL);
+    }
+
+    #[test]
+    fn a_batch_bigger_than_the_room_left_is_cut_between_characters() {
+        // Room for 5 bytes: "ab" then half of a 4-byte character would overshoot, so only "ab你" (5 bytes) goes.
+        let flow = Arc::new(Flow::controlled());
+        flow.sent(IN_FLIGHT as usize - 5);
+        let pieces = Arc::new(Mutex::new(Vec::new()));
+        let pump = {
+            let (flow, pieces) = (flow.clone(), pieces.clone());
+            let reader: Box<dyn Read + Send> = Box::new(std::io::Cursor::new("ab你😀z".as_bytes().to_vec()));
+            std::thread::spawn(move || pump_output(reader, &flow, |data, _| pieces.lock().unwrap().push(data)))
+        };
+        std::thread::sleep(Duration::from_millis(100));
+        assert_eq!(*pieces.lock().unwrap(), ["ab你"]);
+        flow.ack(u64::MAX);
+        pump.join().unwrap();
+        assert_eq!(pieces.lock().unwrap().concat(), "ab你😀z");
     }
 
     #[test]
     fn nothing_waits_until_the_page_first_acknowledges() {
         let flow = Flow::default();
         flow.sent(10 * IN_FLIGHT as usize);
-        assert!(flow.wait_for_room(IN_FLIGHT, Duration::from_secs(5)));
+        assert_eq!(flow.room(IN_FLIGHT, 1, Some(Duration::from_secs(5))), Some(u64::MAX));
         flow.ack(0);
-        let started = Instant::now();
-        assert!(!flow.wait_for_room(IN_FLIGHT, Duration::from_millis(50)), "behind after the first acknowledgement");
-        assert!(started.elapsed() >= Duration::from_millis(50));
+        assert_eq!(flow.room(IN_FLIGHT, 1, Some(Duration::from_millis(50))), None, "behind after the first acknowledgement");
     }
 
     #[test]
@@ -684,18 +753,18 @@ mod backpressure {
             let flow = Arc::new(Flow::default());
             flow.sent(2 * IN_FLIGHT as usize);
             flow.ack(0);
-            let waiter = { let flow = flow.clone(); std::thread::spawn(move || flow.wait_for_room(IN_FLIGHT, Duration::from_secs(10))) };
+            let waiter = { let flow = flow.clone(); std::thread::spawn(move || flow.room(IN_FLIGHT, 1, None)) };
             std::thread::sleep(Duration::from_millis(30));
             release(&flow);
-            assert!(waiter.join().unwrap());
+            assert!(waiter.join().unwrap().is_some_and(|room| room > 0));
         }
         // An acknowledgement past what was sent, or an older one, cannot open the window wider than real.
         let flow = Flow::default();
         flow.sent(100);
         flow.ack(1_000_000);
         flow.ack(5);
-        flow.sent(IN_FLIGHT as usize + 1);
-        assert!(!flow.wait_for_room(IN_FLIGHT, Duration::from_millis(10)));
+        flow.sent(IN_FLIGHT as usize);
+        assert_eq!(flow.room(IN_FLIGHT, 1, Some(Duration::from_millis(10))), None);
     }
 
     #[test]
