@@ -41,6 +41,14 @@ export interface SessionCatalog {
   projects: {path: string; name: string}[];
   agents: {kind: "claude" | "codex"; name: string; installed: boolean}[];
 }
+/** What the login form shows for a refused sign-in. A 401 carries the gateway's own message, in the language it
+ *  speaks; an empty (or oddly long) body falls back to the page's default. */
+export function loginFailure(status: number, body: string): string {
+  const text = body.trim();
+  if (status === 401) return text && text.length <= 200 ? text : "访问码不正确";
+  return "连接未成功，请稍后重试";
+}
+
 export function parseSessionCatalog(value: unknown): SessionCatalog {
   const v = value as SessionCatalog;
   if (!v || !Array.isArray(v.projects) || !Array.isArray(v.agents)

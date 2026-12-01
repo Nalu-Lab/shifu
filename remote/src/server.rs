@@ -40,7 +40,7 @@ impl Gateway {
         let mut sessions = self.sessions.lock().unwrap();
         sessions.retain(|_, expires| *expires > Instant::now());
         if sessions.len() >= SESSIONS {
-            return Err("登录的连接太多，请稍后再试。".into());
+            return Err(crate::lang::tr("登录的连接太多，请稍后再试。", "Too many sign-ins at once; try again in a moment.").into());
         }
         sessions.insert(
             token.clone(),
@@ -116,7 +116,7 @@ async fn login(
         return StatusCode::FORBIDDEN.into_response();
     }
     if !equal_key(&g.code, &login.code) {
-        return (StatusCode::UNAUTHORIZED, "访问码不正确").into_response();
+        return (StatusCode::UNAUTHORIZED, crate::lang::tr("访问码不正确", "The access code is not correct")).into_response();
     }
     let token = match g.grant() {
         Ok(token) => token,
@@ -228,7 +228,7 @@ async fn terminal(
     let Ok(permit) = g.terminals.clone().try_acquire_owned() else {
         return (
             StatusCode::SERVICE_UNAVAILABLE,
-            "打开的终端太多，请先关闭一些。",
+            crate::lang::tr("打开的终端太多，请先关闭一些。", "Too many terminals are open; close some first."),
         )
             .into_response();
     };
@@ -299,7 +299,7 @@ async fn stream(
         _ => {
             let _ = socket
                 .send(Message::Text(
-                    json!({"type":"error","message":"无法连接原会话，请刷新对话列表。"})
+                    json!({"type":"error","message":crate::lang::tr("无法连接原会话，请刷新对话列表。", "Cannot reach the session; refresh the conversation list.")})
                         .to_string()
                         .into(),
                 ))
@@ -352,7 +352,7 @@ async fn stream(
                             }
                         }
                     }
-                    _ => Err("输入格式或长度不支持。".into()),
+                    _ => Err(crate::lang::tr("输入格式或长度不支持。", "This input's format or length is not supported.").into()),
                 };
                 if let Err(error) = result {let _=socket.send(Message::Text(json!({"type":"error","message":error}).to_string().into())).await;break}
             }

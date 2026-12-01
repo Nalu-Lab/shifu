@@ -1,5 +1,5 @@
 import { afterEach, describe, it, expect, vi } from "vitest";
-import { joinAgentPart, pairingPage, parsePairLink, parseSessionCatalog, RemoteChannel, REQUEST_TIMEOUT_MS } from "../remote/channel";
+import { joinAgentPart, loginFailure, pairingPage, parsePairLink, parseSessionCatalog, RemoteChannel, REQUEST_TIMEOUT_MS } from "../remote/channel";
 
 const host = "1".repeat(32);
 const credential = { id: "2".repeat(32), key: "3".repeat(64), expires: 2000000000 };
@@ -126,5 +126,15 @@ describe("remote page pairing (link.ts)", () => {
     link.pairFromLink(address);
     expect(assign).toHaveBeenCalledWith(address);
     await expect(link.cloudAgents()).rejects.toThrow("请从远端 Mac 获取配对地址");
+  });
+});
+
+describe("management page sign-in", () => {
+  it("shows the gateway's own message for a wrong access code, else the page's defaults", () => {
+    expect(loginFailure(401, "The access code is not correct\n")).toBe("The access code is not correct");
+    expect(loginFailure(401, "访问码不正确")).toBe("访问码不正确");
+    expect(loginFailure(401, "")).toBe("访问码不正确");
+    expect(loginFailure(401, "x".repeat(500))).toBe("访问码不正确");
+    expect(loginFailure(500, "boom")).toBe("连接未成功，请稍后重试");
   });
 });

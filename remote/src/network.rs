@@ -1,4 +1,5 @@
 use super::pairing::{Device, Network, Store};
+use crate::lang::{tr, trf};
 use axum::http::{StatusCode, header};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use futures_util::{SinkExt, StreamExt};
@@ -25,7 +26,7 @@ fn status(state: &str, error: Option<&str>) {
         &super::home().join("network-status.json"),
         value.to_string().as_bytes(),
     ) {
-        eprintln!("远程连接状态无法保存: {e}");
+        eprintln!("{}", trf!("远程连接状态无法保存: {e}", "Cannot save the remote connection state: {e}"));
     }
 }
 
@@ -54,8 +55,8 @@ where
             && let Err(error) = connection.await
         {
             let message = match error {
-                RelayFailure::CredentialsRejected => "接入凭证被中继拒绝，请检查后重新保存。",
-                RelayFailure::Unavailable => "无法连接中继，正在重试。",
+                RelayFailure::CredentialsRejected => tr("接入凭证被中继拒绝，请检查后重新保存。", "The relay refused the access credential; check it and save it again."),
+                RelayFailure::Unavailable => tr("无法连接中继，正在重试。", "Cannot reach the relay; retrying."),
             };
             status("offline", Some(message));
         }
@@ -232,8 +233,8 @@ async fn send(socket: &mut Socket, message: Message) -> bool {
 async fn receive(input: &mut mpsc::Receiver<Vec<u8>>) -> super::Result<Vec<u8>> {
     tokio::time::timeout(Duration::from_secs(20), input.recv())
         .await
-        .map_err(|_| "连接验证超时")?
-        .ok_or_else(|| "连接已关闭".into())
+        .map_err(|_| tr("连接验证超时", "Verifying the connection timed out"))?
+        .ok_or_else(|| tr("连接已关闭", "The connection closed").into())
 }
 async fn packet(output: &mpsc::Sender<Message>, id: u64, bytes: Vec<u8>) -> super::Result<()> {
     let mut data = id.to_be_bytes().to_vec();
@@ -241,7 +242,7 @@ async fn packet(output: &mpsc::Sender<Message>, id: u64, bytes: Vec<u8>) -> supe
     output
         .send(Message::Binary(data.into()))
         .await
-        .map_err(|_| "中继已断开".into())
+        .map_err(|_| tr("中继已断开", "The relay disconnected").into())
 }
 /// Largest plaintext one encrypted frame carries (`shifu_channel::Channel::write`).
 const FRAME_PLAINTEXT: usize = 65519;
@@ -381,7 +382,7 @@ async fn client(
         &format!("shifu-relay-v1/{}/{}", cfg.host, credential),
     )?;
     if !cipher.read(&receive(&mut input).await?)?.is_empty() {
-        return Err("握手负载无效".into());
+        return Err(tr("握手负载无效", "Invalid handshake payload").into());
     }
     packet(&output, id, cipher.write(&[])?).await?;
     if temporary {
@@ -389,7 +390,7 @@ async fn client(
         let Operation::Pair { device, key, name } =
             serde_json::from_slice(&value).map_err(|e| e.to_string())?
         else {
-            return Err("需要申请配对".into());
+            return Err(tr("需要申请配对", "This device needs to ask to pair").into());
         };
         let pending = credential.to_string();
         let request = blocking(move || {
@@ -416,7 +417,7 @@ async fn client(
                 return Ok(());
             }
             if request.expires <= super::pairing::now() {
-                return Err("配对申请已过期".into());
+                return Err(tr("配对申请已过期", "The pairing request expired").into());
             }
             tokio::select! {message=input.recv()=>{if message.is_none(){return Ok(())}},_=tokio::time::sleep(Duration::from_millis(300))=>{}}
         }
@@ -468,7 +469,7 @@ async fn client(
                     if let Some(mut old)=local.take(){let _=old.close(None).await;}
                     if let Some(old)=cookie.take(){g.revoke_session(&old);}
                     let wanted=name.clone();
-                    if !tokio::task::spawn_blocking(move||shifu::bridge::rows().iter().any(|r|r.name==wanted)).await.map_err(|e|e.to_string())?{return Err("会话不存在".into())}
+                    if !tokio::task::spawn_blocking(move||shifu::bridge::rows().iter().any(|r|r.name==wanted)).await.map_err(|e|e.to_string())?{return Err(tr("会话不存在", "No such session").into())}
                     let token=g.grant()?;
                     let encoded:String=name.bytes().map(|b|if b.is_ascii_alphanumeric()||b==b'-'||b==b'_' {(b as char).to_string()}else{format!("%{b:02X}")}).collect();
                     let mut request=format!("ws://127.0.0.1:{}/api/terminal/{encoded}",g.port).into_client_request().map_err(|e|e.to_string())?;
@@ -481,7 +482,7 @@ async fn client(
                     if let Some(mut old)=local.take(){let _=old.close(None).await;}
                     if let Some(old)=cookie.take(){g.revoke_session(&old);}
                 },
-                _=>return Err("请求不支持".into()),
+                _=>return Err(tr("请求不支持", "Unsupported request").into()),
             }
         },
         event=async{if let Some(local)=&mut local{local.next().await}else{std::future::pending().await}}=>{
