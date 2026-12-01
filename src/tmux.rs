@@ -297,9 +297,11 @@ pub fn sidebar_command(shifu: &str) -> String {
 }
 
 /// `command-prompt` 用的模板：把两个回答交给 `shifu new`。
-/// 回答里含 `'` `"` `$` `;` 时会坏掉，这条路径只用于键盘输入的常规目录。
+/// 回答不直接拼进 shell 命令：`%1%` 由 tmux 转义后存进选项，run-shell 再用 `#{q:…}` 取出并按 shell 规则转义，
+/// 所以目录里的 `'` `"` `$` `;` `#` 和空格都原样传到 `shifu new`，跑不出 shell。
 pub fn new_prompt_template(shifu: &str) -> String {
-    format!("run-shell {}", tmux_dq(&format!("{} new '%1' '%2' --focus", sh_quote(shifu))))
+    let run = format!("{} new #{{q:@shifu_new_agent}} #{{q:@shifu_new_dir}} --focus", sh_quote(&shifu.replace('#', "##")));
+    format!("set -g @shifu_new_agent \"%1%\" ; set -g @shifu_new_dir \"%2%\" ; run-shell {}", tmux_dq(&run))
 }
 
 pub fn conf_text(shifu: &str, tmux_bin: &str) -> String {
@@ -502,7 +504,20 @@ mod tests {
 
     #[test]
     fn prompt_template_shape() {
-        assert_eq!(new_prompt_template("/p/shifu"), "run-shell \"'/p/shifu' new '%1' '%2' --focus\"");
+        assert_eq!(
+            new_prompt_template("/p/shifu"),
+            "set -g @shifu_new_agent \"%1%\" ; set -g @shifu_new_dir \"%2%\" ; run-shell \"'/p/shifu' new #{q:@shifu_new_agent} #{q:@shifu_new_dir} --focus\""
+        );
+    }
+
+    #[test]
+    fn prompt_answers_never_land_in_the_shell_command() {
+        // 回答只经 tmux 转义后的选项和 #{q:…} 进入 shell，模板里没有直接拼进去的 %1 %2
+        let t = new_prompt_template("/p/it's #x/shifu");
+        let run = t.split(" ; ").last().unwrap();
+        assert!(run.starts_with("run-shell ") && !run.contains("%1") && !run.contains("%2"), "{run}");
+        // shifu 的路径本身也加引号，`#` 不被 run-shell 当成格式
+        assert!(run.contains(r#"'/p/it'\\''s ##x/shifu' new"#), "{run}");
     }
 
     #[test]
@@ -528,7 +543,7 @@ mod tests {
         assert!(c.contains("bind j run-shell \"'/p/shifu' jump\"\n"));
         assert!(c.contains("bind s select-pane -t :.0\n"));
         assert!(c.contains(
-            "bind n command-prompt -p \"agent:,目录:\" -I \"claude,#{pane_current_path}\" \"run-shell \\\"'/p/shifu' new '%1' '%2' --focus\\\"\"\n"
+            "bind n command-prompt -p \"agent:,目录:\" -I \"claude,#{pane_current_path}\" \"set -g @shifu_new_agent \\\"%1%\\\" ; set -g @shifu_new_dir \\\"%2%\\\" ; run-shell \\\"'/p/shifu' new #{q:@shifu_new_agent} #{q:@shifu_new_dir} --focus\\\"\"\n"
         ));
         // 窗口大小变了（attach、拖动窗口、切到别的 agent 窗口）都把侧栏拉回固定宽度，不按比例拉伸
         for hook in ["client-attached", "window-resized", "after-select-window"] {

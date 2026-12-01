@@ -677,8 +677,12 @@ fn own_pane(tmux: &Tmux, name: &str) -> Res<String> {
 pub fn leave_scroll(name: &str) -> Res<()> {
     let tmux = Tmux::from_env();
     let pane = own_pane(&tmux, name)?;
-    let cancel = format!("send-keys -t '{pane}' -X cancel");
-    tmux.run(["if-shell", "-F", "-t", &pane, "#{pane_in_mode}", &cancel]).map(|_| ())
+    tmux.run(["if-shell", "-F", "-t", &pane, "#{pane_in_mode}", &cancel_scroll(&pane)]).map(|_| ())
+}
+
+/// The inner command is parsed by tmux again, so the target goes in a tmux double-quoted string: a `'` in it can't end it.
+fn cancel_scroll(target: &str) -> String {
+    format!("send-keys -t {} -X cancel", crate::launch::tmux_dq(target))
 }
 
 pub fn reveal(cwd: &str) -> Res<()> {
@@ -690,6 +694,12 @@ pub fn reveal(cwd: &str) -> Res<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cancel_scroll_quotes_the_target() {
+        assert_eq!(cancel_scroll("=claude-a:"), "send-keys -t \"=claude-a:\" -X cancel");
+        assert_eq!(cancel_scroll("=a'b \"c\" $d; e:"), "send-keys -t \"=a'b \\\"c\\\" \\$d; e:\" -X cancel");
+    }
 
     #[test]
     fn only_the_workbench_sidebar_counts_as_one() {
