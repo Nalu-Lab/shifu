@@ -367,15 +367,36 @@ export function opensOutsideShifu(path: string): boolean {
   return dot > 0 && OUTSIDE.has(name.slice(dot + 1).toLowerCase());
 }
 
-/** A path as typed at a shell prompt (what Terminal.app inserts for a dropped file): risky characters get a backslash. */
+// C0 controls, DEL and the C1 controls (U+0080..U+009F, which some terminals read as ESC sequences).
+const CONTROL = /[\u0000-\u001f\u007f-\u009f]/;
+
+/**
+ * A path as typed at a shell prompt (what Terminal.app inserts for a dropped file): risky characters get a backslash.
+ * A backslash does not neutralise a control character (a newline still submits the line when bracketed paste is
+ * off), so a path holding one is written in ANSI-C quotes instead, `$'…'`, with every control as an escape.
+ */
 export function shellEscape(path: string): string {
+  if (CONTROL.test(path)) {
+    const body = path.replace(/[\\'\u0000-\u001f\u007f-\u009f]/g, (c) => {
+      if (c === "\\" || c === "'") return `\\${c}`;
+      const code = c.charCodeAt(0);
+      return code < 0x80 ? `\\x${code.toString(16).padStart(2, "0")}` : `\\u${code.toString(16).padStart(4, "0")}`;
+    });
+    return `$'${body}'`;
+  }
   return path.replace(/[^\w\-.,/:@%+=\u0080-\uffff]/g, "\\$&");
 }
 
-/** Local paths from a drop's `text/uri-list` (one URI per line, `#` lines are comments). */
+/** Local paths from a drop's `text/uri-list` (one URI per line, `#` lines are comments). A malformed URI is skipped. */
 export function fileUris(uriList: string): string[] {
   return uriList
     .split(/\r?\n/)
     .filter((u) => u.startsWith("file://"))
-    .map((u) => decodeURIComponent(new URL(u).pathname));
+    .flatMap((u) => {
+      try {
+        return [decodeURIComponent(new URL(u).pathname)];
+      } catch {
+        return [];
+      }
+    });
 }

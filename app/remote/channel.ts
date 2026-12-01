@@ -16,6 +16,13 @@ export function parseCredential(value: unknown): Credential {
   if (!v || !/^[a-f0-9]{32}$/i.test(v.id) || !/^[a-f0-9]{64}$/i.test(v.key)) throw new Error("配对地址无效");
   return v;
 }
+/** A credential saved by an earlier visit, or null when there is none or it does not parse as one. */
+export function savedCredential(raw: string | null): Credential | null {
+  if (raw === null) return null;
+  try { return parseCredential(JSON.parse(raw)); } catch { return null; }
+}
+/** How long a request to the remote Mac may take, connecting included, before it fails. */
+export const REQUEST_TIMEOUT_MS = 15000;
 export interface RelayTarget { relay: string; host: string }
 export interface SessionCatalog {
   projects: {path: string; name: string}[];
@@ -151,9 +158,23 @@ export class RemoteChannel {
     this.socket.send(this.cipher.write(new TextEncoder().encode(JSON.stringify(value))));
   }
   open(name: string): TerminalSocket { return new CloudTerminal(this, name); }
-  async list() {
-    await this.ready(); const id = ++this.sequence;
-    return new Promise<any[]>((resolve, reject) => { this.requests.set(id, { resolve, reject }); this.send({ op: "list", id, parts: true }); });
+  /** The remote Mac's sessions. Fails after `REQUEST_TIMEOUT_MS` rather than waiting on a remote that never answers. */
+  list(): Promise<any[]> {
+    const id = ++this.sequence;
+    return new Promise<any[]>((resolve, reject) => {
+      let settled = false;
+      const settle = (error: Error | null, value?: any[]) => {
+        if (settled) return;
+        settled = true; clearTimeout(timer); this.requests.delete(id); this.listParts.delete(id);
+        if (error) reject(error); else resolve(value!);
+      };
+      const timer = setTimeout(() => settle(new Error("远端响应超时")), REQUEST_TIMEOUT_MS);
+      this.ready().then(() => {
+        if (settled) return;
+        this.requests.set(id, {resolve: value => settle(null, value), reject: error => settle(error)});
+        this.send({ op: "list", id, parts: true });
+      }).catch(error => settle(error instanceof Error ? error : new Error(String(error))));
+    });
   }
   private async sessionRequest(op: "catalog" | "create", fields: Record<string, string>) {
     await this.ready();

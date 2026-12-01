@@ -184,6 +184,8 @@ const POLL_FOR_MS = 20 * 60 * 1000;
 const START_GRACE_MS = 10_000;
 /** Which action is under way, shown on its row. */
 let running: SetupAction | null = null;
+/** A terminal action's tab is being opened: a second click meanwhile would open a second tab. */
+let opening = false;
 /** The install whose command exited without the agent showing up (offline, a proxy, an npm error). */
 let stalled: SetupAction | null = null;
 
@@ -203,7 +205,14 @@ export async function runAction(action: SetupAction, overlay: HTMLElement, repai
     repaint();
     return;
   }
-  const tab = await openTab(action.kind, action.do, tabLabel(action));
+  if (running || opening) return;
+  opening = true;
+  let tab: string | null;
+  try {
+    tab = await openTab(action.kind, action.do, tabLabel(action));
+  } finally {
+    opening = false;
+  }
   running = action;
   stalled = null;
   overlay.hidden = true;
@@ -213,7 +222,8 @@ export async function runAction(action: SetupAction, overlay: HTMLElement, repai
   const started = Date.now();
   let seenBusy = false;
   const timer = window.setInterval(() => {
-    if (Date.now() - started > POLL_FOR_MS) return window.clearInterval(timer);
+    // Given up: bring the overlay back rather than leave the row "in progress" and the 返回 button up for good.
+    if (Date.now() - started > POLL_FOR_MS) return finish();
     const extras = action.do === "browser" ? setupExtras().catch(() => null) : Promise.resolve(null);
     // Asked before the detection, so a command that exited after installing is seen installed, not stalled.
     const idle = action.do === "install" && tab ? setupTabIdle(tab).catch(() => null) : Promise.resolve(null);

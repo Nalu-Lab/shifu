@@ -6,7 +6,7 @@ import type { GroupPanelPartInitParameters, IContentRenderer } from "dockview";
 import { attachErrorText } from "./attacherror";
 import { agentLaunchFailure, clipboardWrite, codexFileLinkLabels, dropSave, pathOpen, pathReveal, pathsResolve, ptyKill, ptyResize, ptyWrite, termAttach, termLeaveScroll, termShiftEnter } from "./api";
 import { TerminalInput } from "./terminalinput";
-import { decodeOsc52 } from "./clipboard";
+import { decodeOsc52, osc52Allowed } from "./clipboard";
 import { catchDroppedInput } from "./imeinput";
 import { saveDroppedFiles } from "./drops";
 import { mouseReport } from "./mousereport";
@@ -70,6 +70,10 @@ export class TerminalPanel implements IContentRenderer {
   /** Keys go out in order, also when one first waits for tmux to leave scroll mode. */
   private readonly outbox = new TerminalInput();
   private destroyed = false;
+  /** When the user last clicked or typed in this terminal (see `osc52Allowed`). */
+  private lastInput = -Infinity;
+  /** The one reconnect check after the client exited; cancelled when the panel goes. */
+  private retryTimer: number | undefined;
   /** The start time of the exited agent the banner was last painted for (null: running); a change repaints it. */
   private shownExited: number | null = null;
   /** Bumped per question to the backend, so an older answer never paints over a newer one. */
@@ -143,9 +147,14 @@ export class TerminalPanel implements IContentRenderer {
     this.term.attachCustomKeyEventHandler((e) => this.onKey(e));
     // The OSC 52 arrives after the mouse button is up, outside any click or key, so the page may not be allowed
     // to write the clipboard itself; the backend can.
+    // Only the terminal the user is working in may write the clipboard (see `osc52Allowed`).
+    for (const type of ["pointerdown", "pointerup", "keydown"])
+      this.host.addEventListener(type, () => (this.lastInput = Date.now()), true);
     this.term.parser.registerOscHandler(52, (data) => {
       const text = decodeOsc52(data);
-      if (text !== null) void clipboardWrite(text).catch(reportError);
+      const focused = document.activeElement !== null && this.host.contains(document.activeElement);
+      if (text !== null && osc52Allowed(this.element.isConnected, focused, Date.now() - this.lastInput))
+        void clipboardWrite(text).catch(reportError);
       return true;
     });
     this.term.registerLinkProvider({ provideLinks: (y, done) => void this.provideLinks(y).then(done, () => done(undefined)) });
@@ -480,7 +489,10 @@ export class TerminalPanel implements IContentRenderer {
           this.needsReattach = true;
           this.term.write(tr(`\r\n[已断开 ${code ?? "?"}]\r\n`, `\r\n[Disconnected ${code ?? "?"}]\r\n`));
           // One retry for a client that died while its agent is still running.
-          setTimeout(() => this.onAgents(), 1000);
+          window.clearTimeout(this.retryTimer);
+          this.retryTimer = window.setTimeout(() => {
+            if (!this.destroyed) this.onAgents();
+          }, 1000);
         },
       });
     } catch (e) {
@@ -542,6 +554,7 @@ export class TerminalPanel implements IContentRenderer {
 
   private destroy(): void {
     this.destroyed = true;
+    window.clearTimeout(this.retryTimer);
     this.outbox.invalidate();
     this.unsubscribe?.();
     this.unsubscribeTheme();

@@ -1,5 +1,5 @@
-import { describe, it, expect } from "vitest";
-import { joinAgentPart, parsePairLink, parseSessionCatalog } from "../remote/channel";
+import { afterEach, describe, it, expect, vi } from "vitest";
+import { joinAgentPart, parsePairLink, parseSessionCatalog, RemoteChannel, REQUEST_TIMEOUT_MS } from "../remote/channel";
 
 const host = "1".repeat(32);
 const credential = { id: "2".repeat(32), key: "3".repeat(64), expires: 2000000000 };
@@ -37,5 +37,41 @@ describe("session list in parts", () => {
     const first = joinAgentPart(undefined, {part: 0, more: true, agents: []});
     expect(joinAgentPart(first!, {part: 2, more: false, agents: []})).toBeNull();
     expect(joinAgentPart(undefined, {part: 0, more: false, agents: "x"})).toBeNull();
+  });
+});
+
+describe("RemoteChannel.list", () => {
+  class Offline extends RemoteChannel {
+    async connect() {}
+  }
+  const channel = () => new Offline({relay: "https://relay.example", host}, credential, false, {save: async () => {}, remove: async () => {}}, () => {});
+  afterEach(() => vi.useRealTimers());
+
+  it("fails after the timeout when the remote never answers, and forgets the request", async () => {
+    vi.useFakeTimers();
+    const c = channel();
+    c.authorized = true;
+    c.socket = {readyState: WebSocket.OPEN, send: () => {}} as unknown as WebSocket;
+    c.cipher = {ready: () => true, write: (b: Uint8Array) => b} as never;
+    const listed = c.list();
+    const settled = expect(listed).rejects.toThrow("远端响应超时");
+    await vi.advanceTimersByTimeAsync(REQUEST_TIMEOUT_MS);
+    await settled;
+    expect(c.requests.size).toBe(0);
+  });
+
+  it("fails after the timeout while still connecting", async () => {
+    vi.useFakeTimers();
+    const listed = channel().list();
+    const settled = expect(listed).rejects.toThrow("远端响应超时");
+    await vi.advanceTimersByTimeAsync(REQUEST_TIMEOUT_MS);
+    await settled;
+  });
+
+  it("rejects at once and forgets the request when sending fails", async () => {
+    const c = channel();
+    c.authorized = true;
+    await expect(c.list()).rejects.toThrow("连接未就绪");
+    expect(c.requests.size).toBe(0);
   });
 });

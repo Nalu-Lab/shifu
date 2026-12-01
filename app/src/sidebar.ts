@@ -1,5 +1,6 @@
 import { botPortraits, residentPortrait } from "./botportraits";
 import { tr } from "./i18n";
+import { parseHiddenRoles } from "./storedjson";
 import { type PickerRole, showBotPicker } from "./botpicker";
 import { progressSummary } from "./supervision";
 import { getPanelData } from "dockview";
@@ -705,7 +706,7 @@ export class Sidebar {
   private readonly catImage = el("img", "header-cat-portrait");
   private readonly botSection = el("div", "resident-section");
   private readonly addBot = el("button", "icon-btn side-label-add");
-  private hiddenRoles = new Set<Role>(JSON.parse(localStorage.getItem(HIDDEN_ROLES_KEY) ?? "[]"));
+  private hiddenRoles = parseHiddenRoles(localStorage.getItem(HIDDEN_ROLES_KEY), Object.keys(ROLE_ICONS) as Role[]);
   private readonly botRows = el("div", "resident-bots");
   private bots: readonly ResidentBot[] = [];
   private readonly waitingLabel = el("div", "side-label", tr("在等你", "Waiting for you"));
