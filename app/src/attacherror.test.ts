@@ -22,12 +22,15 @@ describe("attachErrorText", () => {
 });
 
 describe("workbenchOnlyText", () => {
-  it("tells how to free a conversation from a workbench split, in either language", () => {
+  it("gives the commands to run inside the right workbench session, in either language", () => {
     expect(workbenchOnlyText("boom")).toBeNull();
-    expect(workbenchOnlyText("workbench-only:terminal-project")).toContain("shifu act own terminal-project");
+    const zh = workbenchOnlyText("workbench-only:shifu-app:sh-proj")!;
+    expect(zh).toContain("tmux -L shifu-app attach -t =shifu");
+    expect(zh).toContain("shifu act own sh-proj");
     setChinese(false);
-    const english = attachErrorText("terminal-project", "workbench-only:terminal-project");
-    expect(english).toBe("terminal-project is still in a split in the terminal workbench, where Shifu can't confirm it is this conversation. Run shifu act own terminal-project in a terminal to give it a page of its own, then open or close it here again.");
+    expect(attachErrorText("sh-proj", "workbench-only:review-desk:sh-proj")).toBe(
+      "sh-proj is still in the terminal workbench, where Shifu can't confirm that pane is this conversation. In a terminal, run tmux -L review-desk attach -t =shifu to open the workbench, run shifu act own sh-proj on its home page, then open or close it here again.",
+    );
   });
 });
 

@@ -10,20 +10,26 @@ const FAILED = " 失败: ";
  * in the page's language; not tmux's raw "…/tmux 失败: can't find session: …". Each failure names its conversation,
  * so several shown at once stay apart.
  */
-/** Starts the backend's error for a conversation only the terminal workbench can move (`WORKBENCH_ONLY`). */
+/** Starts the backend's error for a conversation only the terminal workbench can move:
+ *  `workbench-only:<tmux socket>:<name>` (`WORKBENCH_ONLY` in src/app_session.rs). */
 const WORKBENCH_ONLY = "workbench-only:";
 
 /**
- * A conversation still inside a split in the terminal workbench, which Shifu cannot confirm as its own: what to run
- * so it can be opened here. `null` for any other error.
+ * A conversation still in the terminal workbench that Shifu cannot confirm as its own (a shell restarted since it
+ * was created): the two commands that move it from inside that workbench session, where `shifu act own` has to run.
+ * `null` for any other error.
  */
 export function workbenchOnlyText(raw: string): string | null {
   const at = raw.indexOf(WORKBENCH_ONLY);
   if (at < 0) return null;
-  const name = raw.slice(at + WORKBENCH_ONLY.length).trim();
+  const rest = raw.slice(at + WORKBENCH_ONLY.length).trim();
+  const split = rest.indexOf(":");
+  const [socket, name] = split < 0 ? ["shifu-app", rest] : [rest.slice(0, split), rest.slice(split + 1)];
+  const attach = `tmux -L ${socket} attach -t =shifu`;
+  const own = `shifu act own ${name}`;
   return tr(
-    `「${name}」还在终端工作台的分屏里，Shifu 没法确认那就是它。在终端运行 shifu act own ${name}，让它单独占一页，再回来打开或关闭。`,
-    `${name} is still in a split in the terminal workbench, where Shifu can't confirm it is this conversation. Run shifu act own ${name} in a terminal to give it a page of its own, then open or close it here again.`,
+    `「${name}」还在终端工作台里，Shifu 没法确认那个窗格就是它。在终端运行 ${attach} 打开工作台，在它的 home 页运行 ${own}，再回来打开或关闭它。`,
+    `${name} is still in the terminal workbench, where Shifu can't confirm that pane is this conversation. In a terminal, run ${attach} to open the workbench, run ${own} on its home page, then open or close it here again.`,
   );
 }
 

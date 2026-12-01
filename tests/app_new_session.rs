@@ -186,6 +186,7 @@ fn app_conversations_get_their_own_session() {
     let mut term = started.clone();
     term.name = "legacy-term".into();
     term.pane_id = Some(shell.clone());
+    term.created_at = agent::now_secs();
     agent::save(&term).unwrap();
     app_session::attachment_target(&tmux_here, &term).unwrap();
     assert!(has_session(&socket, "legacy-term"));
@@ -203,34 +204,37 @@ fn app_conversations_get_their_own_session() {
         tmux(&socket, &["set-option", "-p", "-t", &pane, "@shifu_status", "running"]);
         pane
     };
-    let record_for = |name: &str, pane: &str| {
+    let record_for = |name: &str, pane: &str, created_at: u64| {
         let mut r = started.clone();
         r.name = name.into();
         r.pane_id = Some(pane.into());
+        r.created_at = created_at;
         agent::save(&r).unwrap();
         r
     };
+    let now = agent::now_secs();
     let peer = shell_in("sh-peer + sh-proj", true);
     let project_pane = shell_in("sh-peer + sh-proj", false);
-    record_for("sh-peer", &peer);
-    let split = record_for("sh-proj", &project_pane);
+    record_for("sh-peer", &peer, now);
+    let split = record_for("sh-proj", &project_pane, now);
     app_session::attachment_target(&tmux_here, &split).unwrap();
     assert!(has_session(&socket, "sh-proj"));
 
-    // 7f. Deeper in a split of three ("first +2"), Shifu cannot confirm it: the error says to use the workbench.
-    let first = shell_in("trio-a +2", true);
-    let second = shell_in("trio-a +2", false);
-    record_for("trio-a", &first);
-    let deep = record_for("trio-b", &second);
-    let err = app_session::attachment_target(&tmux_here, &deep).unwrap_err();
-    assert_eq!(err, "workbench-only:trio-b");
-    assert!(app_session::kill_agent("trio-b").unwrap_err().starts_with("workbench-only:"));
-    assert!(agent::load("trio-b").unwrap().is_some(), "an unconfirmed Close kept the record");
+    // 7f. A stale record (created long ago) whose pane id a newer marked shell now has, in a window whose title
+    //     names it (titles come from the same records): not its own, so neither moved nor ended; the error gives the
+    //     workbench commands.
+    let newer = shell_in("old-term +2", true);
+    let stale = record_for("old-term", &newer, now - 3600);
+    let err = app_session::attachment_target(&tmux_here, &stale).unwrap_err();
+    assert_eq!(err, format!("workbench-only:{socket}:old-term"));
+    assert!(app_session::kill_agent("old-term").unwrap_err().starts_with("workbench-only:"));
+    assert!(agent::load("old-term").unwrap().is_some(), "an unconfirmed Close kept the record");
+    assert_eq!(tmux(&socket, &["display-message", "-p", "-t", &newer, "#{session_name}"]), "shifu", "the newer shell was moved or ended");
 
     // 7g. A pane whose environment names another conversation is not taken, whatever its window says.
     let (_, someone_else) = workbench_window("not-mine");
     tmux(&socket, &["rename-window", "-t", &someone_else, "mine"]);
-    let mine = record_for("mine", &someone_else);
+    let mine = record_for("mine", &someone_else, now);
     assert!(!app_session::reclaim_moved(&tmux_here, &mine).unwrap());
 
     // 7b. Close of a stale record naming another live conversation's pane ends nothing and keeps the record.
