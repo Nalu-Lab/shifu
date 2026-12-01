@@ -152,8 +152,7 @@ export class TerminalPanel implements IContentRenderer {
       this.host.addEventListener(type, () => (this.lastInput = Date.now()), true);
     this.term.parser.registerOscHandler(52, (data) => {
       const text = decodeOsc52(data);
-      const focused = document.activeElement !== null && this.host.contains(document.activeElement);
-      if (text !== null && osc52Allowed(this.element.isConnected, focused, Date.now() - this.lastInput))
+      if (text !== null && osc52Allowed(document, this.host, Date.now() - this.lastInput))
         void clipboardWrite(text).catch(reportError);
       return true;
     });

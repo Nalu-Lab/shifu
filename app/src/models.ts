@@ -4,7 +4,7 @@
 import { type CliReport, clisDetect, modelsList } from "./api";
 import type { Mark } from "./vendoricons";
 import { tr } from "./i18n";
-import { readStoredJson } from "./storedjson";
+import { readStoredJson, storedItem } from "./storedjson";
 
 /** A built-in agent with its own mark, or the id of another one the report found (a plain agent from the table
  *  or the user's agents.json), drawn with the neutral mark (`markFor`). */
@@ -128,11 +128,8 @@ export const parseModels = (raw: string | null): Record<string, ModelInfo[]> =>
 /** The saved picks; an entry that is not a model and effort is dropped. */
 export const parsePicks = (raw: string | null): Record<string, Pick> => storedRecord(raw, isPick);
 
-/** localStorage is missing outside the window (tests). */
-const stored = (key: string): string | null => (typeof localStorage === "undefined" ? null : localStorage.getItem(key));
-
 function loadModels(): Record<string, ModelInfo[]> {
-  return parseModels(stored(MODELS_KEY));
+  return parseModels(storedItem(MODELS_KEY));
 }
 
 let catalog = loadModels();
@@ -179,7 +176,7 @@ export interface Pick {
 const PICKS_KEY = "shifu.picks";
 
 function loadPicks(): Record<string, Pick> {
-  return parsePicks(stored(PICKS_KEY));
+  return parsePicks(storedItem(PICKS_KEY));
 }
 
 /** The pick still has to be on offer; with no list yet (first launch) it is kept as saved. */

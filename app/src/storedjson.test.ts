@@ -1,5 +1,5 @@
-import { describe, expect, it } from "vitest";
-import { parseHiddenRoles, readStoredJson } from "./storedjson";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { parseHiddenRoles, readStoredJson, storedItem } from "./storedjson";
 import { parseModels, parsePicks } from "./models";
 import { readSizes } from "./fontsize";
 import { loadWaitingSeen } from "./waitingseen";
@@ -42,5 +42,29 @@ describe("startup reads of saved values", () => {
     const credential = { id: "2".repeat(32), key: "3".repeat(64) };
     expect(savedCredential(JSON.stringify(credential))).toEqual(credential);
     for (const raw of [null, ...CORRUPT, '{"id":"x","key":"y"}']) expect(savedCredential(raw)).toBeNull();
+    // The hex tests coerce: an array holding the right digits used to pass them and break later.
+    expect(savedCredential(JSON.stringify({ id: ["2".repeat(32)], key: "3".repeat(64) }))).toBeNull();
+    expect(savedCredential(JSON.stringify({ id: "2".repeat(32), key: ["3".repeat(64)] }))).toBeNull();
+  });
+});
+
+describe("storage that refuses to be read", () => {
+  afterEach(() => {
+    vi.unstubAllGlobals();
+    vi.resetModules();
+  });
+  const refusing = { getItem: () => { throw new DOMException("denied", "SecurityError"); } };
+
+  it("storedItem reads as nothing saved", () => {
+    vi.stubGlobal("localStorage", refusing);
+    expect(storedItem("shifu.models")).toBeNull();
+  });
+
+  it("the model preferences still load, with defaults", async () => {
+    vi.stubGlobal("localStorage", refusing);
+    vi.resetModules();
+    const models = await import("./models");
+    expect(models.modelsOf("claude")).toEqual([]);
+    expect(models.pickFor("claude")).toEqual({ model: "", effort: "" });
   });
 });

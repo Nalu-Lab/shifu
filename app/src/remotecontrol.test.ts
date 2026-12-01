@@ -1,5 +1,5 @@
 import { afterEach, describe, it, expect, vi } from "vitest";
-import { joinAgentPart, parsePairLink, parseSessionCatalog, RemoteChannel, REQUEST_TIMEOUT_MS } from "../remote/channel";
+import { joinAgentPart, pairingPage, parsePairLink, parseSessionCatalog, RemoteChannel, REQUEST_TIMEOUT_MS } from "../remote/channel";
 
 const host = "1".repeat(32);
 const credential = { id: "2".repeat(32), key: "3".repeat(64), expires: 2000000000 };
@@ -60,12 +60,16 @@ describe("RemoteChannel.list", () => {
     expect(c.requests.size).toBe(0);
   });
 
-  it("fails after the timeout while still connecting", async () => {
+  it("fails after the timeout while still connecting, and leaves no waiter behind", async () => {
     vi.useFakeTimers();
-    const listed = channel().list();
-    const settled = expect(listed).rejects.toThrow("远端响应超时");
-    await vi.advanceTimersByTimeAsync(REQUEST_TIMEOUT_MS);
-    await settled;
+    const c = channel();
+    for (let i = 0; i < 3; i++) {
+      const settled = expect(c.list()).rejects.toThrow("远端响应超时");
+      await vi.advanceTimersByTimeAsync(REQUEST_TIMEOUT_MS);
+      await settled;
+    }
+    expect(c.waiters).toHaveLength(0);
+    expect(c.requests.size).toBe(0);
   });
 
   it("rejects at once and forgets the request when sending fails", async () => {
@@ -73,5 +77,48 @@ describe("RemoteChannel.list", () => {
     c.authorized = true;
     await expect(c.list()).rejects.toThrow("连接未就绪");
     expect(c.requests.size).toBe(0);
+  });
+});
+
+describe("pairing another Mac", () => {
+  const other = "a".repeat(32);
+  it("opens another Mac's or relay's address on its own page, this page's here", () => {
+    const link = `https://relay.example/h/${other}#pair=${fragment}`;
+    const {target} = parsePairLink(link);
+    expect(pairingPage(link, target, {origin: "https://relay.example", host})).toBe(link);
+    expect(pairingPage(link, target, {origin: "https://other.example", host: other})).toBe(link);
+    expect(pairingPage(link, target, {origin: "https://relay.example", host: other.toUpperCase()})).toBeNull();
+  });
+});
+
+describe("remote page pairing (link.ts)", () => {
+  const assign = vi.fn();
+  async function page(hash: string) {
+    vi.resetModules();
+    assign.mockReset();
+    const storage = new Map<string, string>();
+    vi.stubGlobal("location", {pathname: `/h/${host}`, hash, origin: "https://relay.example", assign});
+    vi.stubGlobal("history", {replaceState: () => {}});
+    vi.stubGlobal("localStorage", {getItem: (k: string) => storage.get(k) ?? null, setItem: (k: string, v: string) => storage.set(k, v), removeItem: (k: string) => storage.delete(k)});
+    return import("../remote/link");
+  }
+  afterEach(() => { vi.unstubAllGlobals(); vi.resetModules(); });
+
+  it("keeps a malformed address's reason instead of the invitation to pair", async () => {
+    const link = await page("#pair=garbage");
+    const shown: string[] = [];
+    link.cloudStatus((text) => shown.push(text));
+    link.startCloud();
+    expect(shown).toEqual(["配对地址无效，请从远端 Mac 重新生成"]);
+    await expect(link.cloudAgents()).rejects.toThrow("配对地址无效，请从远端 Mac 重新生成");
+    await expect(link.cloudAgents()).rejects.toThrow("配对地址无效，请从远端 Mac 重新生成");
+  });
+
+  it("sends another Mac's address to that Mac's page", async () => {
+    const link = await page("");
+    const address = `https://relay.example/h/${"b".repeat(32)}#pair=${fragment}`;
+    link.pairFromLink(address);
+    expect(assign).toHaveBeenCalledWith(address);
+    await expect(link.cloudAgents()).rejects.toThrow("请从远端 Mac 获取配对地址");
   });
 });

@@ -3,6 +3,16 @@
  * hand must not stop the window from opening: whatever does not parse, or does not have the expected shape, reads as
  * the default instead.
  */
+/** A saved value, or null when there is none or storage cannot be read (missing outside the window, as in tests,
+ *  or refused with a SecurityError): a startup read falls back to its default either way. */
+export function storedItem(key: string): string | null {
+  try {
+    return localStorage.getItem(key);
+  } catch {
+    return null;
+  }
+}
+
 export function readStoredJson<T>(raw: string | null, valid: (value: unknown) => value is T, fallback: T): T {
   if (raw === null) return fallback;
   try {

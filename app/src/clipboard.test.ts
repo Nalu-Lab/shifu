@@ -43,13 +43,35 @@ describe("decodeOsc52 bounds", () => {
 });
 
 describe("osc52Allowed", () => {
-  it("lets the terminal the user is in write the clipboard", () => {
-    expect(osc52Allowed(true, true, Infinity)).toBe(true);
-    expect(osc52Allowed(true, false, 100)).toBe(true);
+  const textarea = {} as Element;
+  const doc = (over: Partial<{ hasFocus: boolean; visibilityState: string; activeElement: Element | null }> = {}) => ({
+    hasFocus: () => over.hasFocus ?? true,
+    visibilityState: over.visibilityState ?? "visible",
+    activeElement: over.activeElement === undefined ? textarea : over.activeElement,
+  });
+  const panel = (over: Partial<{ isConnected: boolean; clientWidth: number; clientHeight: number }> = {}) => ({
+    isConnected: true, clientWidth: 800, clientHeight: 600, ...over,
+    contains: (n: Node | null) => n === textarea,
   });
 
-  it("keeps a background or parked terminal from overwriting it", () => {
-    expect(osc52Allowed(true, false, OSC52_USER_MS + 1)).toBe(false);
-    expect(osc52Allowed(false, true, 0)).toBe(false);
+  it("lets the terminal the user is in write the clipboard", () => {
+    expect(osc52Allowed(doc(), panel(), Infinity)).toBe(true);
+    expect(osc52Allowed(doc({ activeElement: null }), panel(), 100)).toBe(true);
+  });
+
+  it("keeps a terminal the user is not in from overwriting it", () => {
+    expect(osc52Allowed(doc({ activeElement: null }), panel(), OSC52_USER_MS + 1)).toBe(false);
+  });
+
+  it("refuses a background window whose textarea is still the active element", () => {
+    // WKWebView: another window took the keyboard; this one's xterm textarea stays connected and active.
+    expect(osc52Allowed(doc({ hasFocus: false }), panel(), Infinity)).toBe(false);
+    expect(osc52Allowed(doc({ hasFocus: false }), panel(), 0)).toBe(false);
+    expect(osc52Allowed(doc({ visibilityState: "hidden" }), panel(), 0)).toBe(false);
+  });
+
+  it("refuses a parked or hidden panel, even with recent input", () => {
+    expect(osc52Allowed(doc(), panel({ isConnected: false }), 0)).toBe(false);
+    expect(osc52Allowed(doc(), panel({ clientWidth: 0, clientHeight: 0 }), 0)).toBe(false);
   });
 });

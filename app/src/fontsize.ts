@@ -1,3 +1,4 @@
+import { storedItem } from "./storedjson";
 /** Text size of the terminals (points) and the sidebar (percent), and the sidebar's width (pixels on screen), set in
  *  外观…, with Cmd+= / Cmd+- / Cmd+0 (the terminals), Option-Cmd+= / - / 0 (the sidebar's text) and by dragging the
  *  sidebar's edge. Kept in localStorage like the theme; changes apply live. */
@@ -35,8 +36,7 @@ export function readSizes(stored: string | null): FontSizes {
   };
 }
 
-/** localStorage is missing outside the window (tests). */
-const stored = (): string | null => (typeof localStorage === "undefined" ? null : localStorage.getItem(KEY));
+const stored = (): string | null => storedItem(KEY);
 
 let current = readSizes(stored());
 

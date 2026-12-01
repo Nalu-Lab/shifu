@@ -23,12 +23,29 @@ export function decodeOsc52(data: string): string | null {
   }
 }
 
+/** What the gate reads from the page: `document` in the app. */
+export interface CopyDocument {
+  hasFocus(): boolean;
+  readonly visibilityState: string;
+  readonly activeElement: Element | null;
+}
+/** What the gate reads from the terminal: its xterm host element in the app. */
+export interface CopyPanel {
+  readonly isConnected: boolean;
+  readonly clientWidth: number;
+  readonly clientHeight: number;
+  contains(other: Node | null): boolean;
+}
+
 /**
  * Whether a terminal may write the clipboard now: only the one the user is working in. Any program in any of the
- * terminals (parked ones included, see `TerminalPanel.parked`) can send OSC 52; one in the background does not get
- * to overwrite what the user copied. `shown`: the panel is in the window; `focused`: its xterm has the keyboard;
- * `sinceInput`: ms since the last click or key in it (a tmux selection arrives on mouse release).
+ * terminals (parked ones and hidden tabs included, see `TerminalPanel.parked`) can send OSC 52; one in the background
+ * does not get to overwrite what the user copied. The window must have the keyboard and be on screen (WKWebView keeps
+ * a background window's textarea as `activeElement`), the panel must be laid out in it, and then either its xterm has
+ * focus or the user clicked or typed in it within `OSC52_USER_MS` (a tmux selection arrives on mouse release).
  */
-export function osc52Allowed(shown: boolean, focused: boolean, sinceInput: number): boolean {
-  return shown && (focused || sinceInput <= OSC52_USER_MS);
+export function osc52Allowed(doc: CopyDocument, panel: CopyPanel, sinceInput: number): boolean {
+  if (!doc.hasFocus() || doc.visibilityState !== "visible") return false;
+  if (!panel.isConnected || panel.clientWidth <= 0 || panel.clientHeight <= 0) return false;
+  return (doc.activeElement !== null && panel.contains(doc.activeElement)) || sinceInput <= OSC52_USER_MS;
 }
