@@ -235,7 +235,9 @@ case " $* " in
     if [ -n "$SHIFU_TEST_SPLIT_FAILS" ]; then echo "create pane failed: pane too small" >&2; exit 1; fi ;;
   *" kill-pane "*|*" kill-session "*)
     if [ -e "$SHIFU_HOME/reject-close" ]; then echo "close failed" >&2; exit 1; fi
-    echo "$*" >> "$SHIFU_HOME/killed.log" ;;
+    echo "$*" >> "$SHIFU_HOME/killed.log"
+    # As in tmux, the killed pane is no longer listed (one-pane servers here; `cold` lists its sessions).
+    if [ "$(cat "$state")" != cold ]; then : > "$state"; fi ;;
   *" kill-window "*) echo "$*" >> "$SHIFU_HOME/killed.log" ;;
 esac
 "#;

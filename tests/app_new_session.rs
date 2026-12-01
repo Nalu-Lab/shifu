@@ -179,6 +179,19 @@ fn app_conversations_get_their_own_session() {
     assert_eq!(tmux(&socket, &["display-message", "-p", "-t", &dotted_pane, "#{session_name}"]), "x_y", "x.y's session was ended");
     assert_eq!(tmux(&socket, &["display-message", "-p", "-t", &under_pane, "#{pane_id}"]), under_pane);
 
+    // 7d. An older terminal conversation runs the system's own shell, whose environment macOS hides: the window
+    //     the workbench opened for it (its name, Shifu's @shifu_status mark on the pane) shows it is its own.
+    let shell = tmux(&socket, &["new-window", "-d", "-P", "-F", "#{pane_id}", "-t", "=shifu:", "-n", "legacy-term", "/bin/sh"]);
+    tmux(&socket, &["set-option", "-p", "-t", &shell, "@shifu_status", "running"]);
+    let mut term = started.clone();
+    term.name = "legacy-term".into();
+    term.pane_id = Some(shell.clone());
+    agent::save(&term).unwrap();
+    app_session::attachment_target(&tmux_here, &term).unwrap();
+    assert!(has_session(&socket, "legacy-term"));
+    app_session::kill_agent("legacy-term").unwrap();
+    assert!(agent::load("legacy-term").unwrap().is_none() && !has_session(&socket, "legacy-term"));
+
     // 7b. Close of a stale record naming another live conversation's pane ends nothing and keeps the record.
     let mut impostor = started.clone();
     impostor.name = "impostor".into();

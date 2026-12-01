@@ -225,11 +225,7 @@ fn reclaim_locked(tmux: &Tmux, record: &Agent) -> Res<bool> {
     if !plain_name(name) || tmux.run(["has-session", "-t", &own]).is_ok() {
         return Ok(false);
     }
-    // Positive evidence it is this conversation's pane, not one a restarted server gave the same id (the
-    // workbench's home pane, another conversation): Shifu starts every conversation with SHIFU_ID=<name>.
-    if agent::list().0.iter().filter(|a| a.pane_id.as_deref() == Some(pane.as_str())).count() != 1
-        || pane_owner(tmux, &pane).as_deref() != Some(name.as_str())
-    {
+    if agent::list().0.iter().filter(|a| a.pane_id.as_deref() == Some(pane.as_str())).count() != 1 || !owns(tmux, &pane, name) {
         return Ok(false);
     }
     let Ok(found) = tmux.run(["display-message", "-p", "-t", &pane, "#{pane_dead} #{window_id} #{session_name}"]) else {
@@ -270,6 +266,19 @@ fn reclaim_locked(tmux: &Tmux, record: &Agent) -> Res<bool> {
         agent::save(&Agent { window_id: Some(window), ..latest })?;
     }
     Ok(true)
+}
+
+/// Positive evidence that `pane` is `name`'s, not one a restarted server gave the same id (the workbench's home
+/// pane, another conversation): SHIFU_ID=<name> in its process's environment, which every launch sets; or, for a
+/// process whose environment macOS does not show (its own binaries, such as the stock /bin/zsh of a terminal
+/// conversation), the window the workbench opened for it: named after the conversation, with the `@shifu_status`
+/// mark Shifu puts on its panes.
+fn owns(tmux: &Tmux, pane: &str, name: &str) -> bool {
+    if pane_owner(tmux, pane).as_deref() == Some(name) {
+        return true;
+    }
+    let found = tmux.run(["display-message", "-p", "-t", pane, "#{window_name}\t#{@shifu_status}"]).unwrap_or_default();
+    matches!(found.trim_end().split_once('\t'), Some((window, mark)) if window == name && !mark.is_empty())
 }
 
 /// The conversation a pane was started for: `SHIFU_ID` in the environment of the pane's process (`new_session_args`,
@@ -552,13 +561,21 @@ pub fn kill_agent(name: &str) -> Res<()> {
         && tmux.known_panes()?.contains_key(pane)
     {
         reclaim_locked(&tmux, &record)?;
-        // Two names can share one session name (`a.b` and `a_b`, see `session_name`): end the session only when
-        // it holds this conversation's pane; otherwise both records and panes stay.
-        let holder = tmux.run(["display-message", "-p", "-t", pane, "#{session_name}"]).unwrap_or_default();
-        if !holder.trim().is_empty() && holder.trim() != session_name(name) {
-            return Err(format!("{name}'s pane is not in its own session; nothing was closed"));
+        // Two names can share one session name (`a.b` and `a_b`, see `session_name`). The session is ended only if
+        // tmux finds this conversation's pane in it at that moment: the check and the kill are one tmux command.
+        let own = session_name(name);
+        if !plain_name(name) {
+            return Err(format!("{name} is not a name Shifu makes; nothing was closed"));
         }
-        tmux.run(["kill-session", "-t", &exact_target(name)])?;
+        let holds = format!("#{{==:#{{session_name}},{own}}}");
+        let ended = tmux.run(["if-shell", "-F", "-t", pane, &holds, &format!("kill-session -t ={own}"), ""]);
+        let still_there = tmux.known_panes()?.contains_key(pane);
+        match ended {
+            // The pane is gone (its session ended, or it vanished meanwhile): only its record is left to remove.
+            _ if !still_there => {}
+            Ok(_) => return Err(format!("{name}'s pane is not in its own session; nothing was closed")),
+            Err(e) => return Err(e),
+        }
     }
     // A hook that is already saving finishes first. Later hooks see that the record is gone.
     let _lock = agent::lock()?;
