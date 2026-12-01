@@ -139,6 +139,59 @@ async fn packet(output: &mpsc::Sender<Message>, id: u64, bytes: Vec<u8>) -> supe
         .await
         .map_err(|_| "中继已断开".into())
 }
+/// Largest plaintext one encrypted frame carries (`shifu_channel::Channel::write`).
+const FRAME_PLAINTEXT: usize = 65519;
+/// Room left in each part for the envelope (`type`, `id`, `part`, `more`) and the brackets.
+const PART_BUDGET: usize = FRAME_PLAINTEXT - 256;
+
+/// What answers a `list` request. A controller that asked for `parts` gets `agent_parts`. One that did not
+/// (older Shifu) reads exactly one `agents` reply as the whole list and would take a further part for the answer
+/// to its next request, so it gets the list in one reply as before, or, when that does not fit one frame, a
+/// `request_error`: the old browser client shows it, the old CLI waits for an `agents` reply until it times out.
+/// Never a partial list that could look whole (a title unique in the first part may not be unique at all).
+fn list_replies(request: u32, parts: bool, rows: &[Value]) -> Vec<Value> {
+    if parts {
+        return agent_parts(request, rows);
+    }
+    let whole = json!({"type":"agents","id":request,"agents":rows});
+    if whole.to_string().len() <= FRAME_PLAINTEXT {
+        return vec![whole];
+    }
+    vec![json!({"type":"request_error","id":request,
+        "message":"远端会话太多，这个版本的 Shifu 一次收不下：请更新本机 Shifu。The remote has more sessions than this version of Shifu can receive at once; update Shifu here."})]
+}
+
+/// The session list as one or more `agents` replies to request `request`, each small enough for one frame: every
+/// part but the last says `"more": true`, and the controller joins them (only for a controller that asked, see
+/// `list_replies`). A row that cannot fit even alone is cut down to what identifies it.
+fn agent_parts(request: u32, rows: &[Value]) -> Vec<Value> {
+    let mut parts: Vec<Vec<Value>> = vec![Vec::new()];
+    let mut used = 0;
+    for row in rows {
+        let mut row = row.clone();
+        let mut size = row.to_string().len() + 1;
+        if size > PART_BUDGET {
+            row = brief_row(&row);
+            size = row.to_string().len() + 1;
+        }
+        if used + size > PART_BUDGET && !parts.last().is_some_and(Vec::is_empty) {
+            parts.push(Vec::new());
+            used = 0;
+        }
+        parts.last_mut().expect("one part at least").push(row);
+        used += size;
+    }
+    let last = parts.len() - 1;
+    parts.into_iter().enumerate().map(|(i, agents)| json!({"type":"agents","id":request,"part":i,"more":i < last,"agents":agents})).collect()
+}
+
+fn brief_row(row: &Value) -> Value {
+    let short = |key: &str| Value::String(row[key].as_str().unwrap_or_default().chars().take(512).collect());
+    json!({"name": short("name"), "kind": short("kind"), "title": short("title"), "status": row["status"].clone(),
+        "since": row["since"].clone(), "cwd": short("cwd"), "task": Value::Null, "task_id": Value::Null, "task_title": Value::Null,
+        "last_message": Value::Null, "progress": Value::Null, "progress_error": Value::Null})
+}
+
 async fn encrypted(
     output: &mpsc::Sender<Message>,
     id: u64,
@@ -158,6 +211,9 @@ async fn encrypted(
 enum Operation {
     List {
         id: u32,
+        /// The controller joins a list sent in parts (`agent_parts`). Older controllers do not send it.
+        #[serde(default)]
+        parts: bool,
     },
     Catalog {
         id: u32,
@@ -248,9 +304,11 @@ async fn client(
             let clear=cipher.read(&wire)?;
             let command:Operation=serde_json::from_slice(&clear).map_err(|e|e.to_string())?;
             match command {
-                Operation::List{id:request}=>{
+                Operation::List{id:request,parts}=>{
                     let rows=tokio::task::spawn_blocking(||shifu::bridge::rows().into_iter().map(|mut row|{row.last_message=None;row}).collect::<Vec<_>>()).await.map_err(|e|e.to_string())?;
-                    encrypted(&output,id,&mut cipher,json!({"type":"agents","id":request,"agents":rows})).await?;
+                    let rows=serde_json::to_value(rows).map_err(|e|e.to_string())?;
+                    let rows=rows.as_array().map(Vec::as_slice).unwrap_or_default();
+                    for reply in list_replies(request,parts,rows){encrypted(&output,id,&mut cipher,reply).await?;}
                 },
                 Operation::Catalog{id:request}=>{
                     let result=tokio::task::spawn_blocking(super::session_creation::catalog).await.map_err(|e|e.to_string())?;
@@ -304,4 +362,97 @@ async fn client(
         g.revoke_session(&token);
     }
     result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Rows shaped like `shifu::bridge::Row` after `last_message` is dropped, most of them exited.
+    fn history(count: usize) -> Vec<Value> {
+        (0..count).map(|i| json!({
+            "name": format!("claude-Workspace-{i}"), "kind": "claude",
+            "title": format!("Review the relay pagination change and its tests, round {i}"),
+            "task": "t-1795161330040", "task_id": "t-1795161330040", "task_title": "Nalu Lab",
+            "status": if i % 5 == 0 { "idle" } else { "exited" }, "since": 1795949839u64 + i as u64,
+            "last_message": null, "cwd": format!("/Users/someone/Desktop/Workspace/project-{i}/subfolder"),
+            "progress": null, "progress_error": null,
+        })).collect()
+    }
+
+    #[test]
+    fn a_long_history_is_sent_in_parts_that_each_fit_one_frame() {
+        let rows = history(250);
+        let whole = json!({"type":"agents","id":7,"agents":rows}).to_string();
+        assert!(whole.len() > FRAME_PLAINTEXT, "fixture no longer exceeds a frame: {}", whole.len());
+        let parts = agent_parts(7, &rows);
+        assert!(parts.len() >= 2);
+        let (mut host, mut viewer) = pair();
+        let mut joined = Vec::new();
+        for (i, part) in parts.iter().enumerate() {
+            let clear = part.to_string();
+            assert!(clear.len() <= FRAME_PLAINTEXT, "part {i}: {}", clear.len());
+            let received: Value = serde_json::from_slice(&viewer.read(&host.write(clear.as_bytes()).unwrap()).unwrap()).unwrap();
+            assert_eq!((received["id"].as_u64(), received["part"].as_u64(), received["more"].as_bool()), (Some(7), Some(i as u64), Some(i + 1 < parts.len())));
+            joined.extend(received["agents"].as_array().unwrap().iter().cloned());
+        }
+        assert_eq!(joined, rows);
+    }
+
+    #[test]
+    fn an_older_controller_gets_the_whole_list_in_one_reply_or_an_error_never_a_part() {
+        // 65,480 bytes in the old shape: fits one frame, but would be split into parts.
+        let size = |rows: &[Value]| json!({"type":"agents","id":1,"agents":rows}).to_string().len();
+        let mut rows = history(250);
+        while size(&rows) > 65480 {
+            rows.pop();
+        }
+        while size(&rows) < 65480 {
+            rows[0]["title"] = json!(format!("{}x", rows[0]["title"].as_str().unwrap()));
+        }
+        assert_eq!(size(&rows), 65480);
+        let fits = list_replies(1, false, &rows);
+        assert_eq!(fits, vec![json!({"type":"agents","id":1,"agents":rows})]);
+        assert!(fits[0].to_string().len() <= FRAME_PLAINTEXT);
+        assert!(list_replies(1, true, &rows).len() >= 2);
+        // Too long for one frame: an error, with no `agents` reply an old controller could read as the list.
+        let too_long = list_replies(1, false, &history(250));
+        assert_eq!(too_long.len(), 1);
+        assert_eq!((too_long[0]["type"].as_str(), too_long[0]["id"].as_u64()), (Some("request_error"), Some(1)));
+        assert!(too_long[0].to_string().len() <= FRAME_PLAINTEXT);
+    }
+
+    #[test]
+    fn a_list_request_without_parts_reads_as_before() {
+        let old: Operation = serde_json::from_str(r#"{"op":"list","id":1}"#).unwrap();
+        assert!(matches!(old, Operation::List { id: 1, parts: false }));
+        let new: Operation = serde_json::from_str(r#"{"op":"list","id":4,"parts":true}"#).unwrap();
+        assert!(matches!(new, Operation::List { id: 4, parts: true }));
+    }
+
+    #[test]
+    fn an_empty_or_short_list_is_one_final_part() {
+        assert_eq!(agent_parts(1, &[]), vec![json!({"type":"agents","id":1,"part":0,"more":false,"agents":[]})]);
+        let parts = agent_parts(2, &history(3));
+        assert_eq!((parts.len(), parts[0]["more"].as_bool(), parts[0]["agents"].as_array().unwrap().len()), (1, Some(false), 3));
+    }
+
+    #[test]
+    fn a_row_too_large_alone_is_cut_down_not_dropped() {
+        let mut rows = history(2);
+        rows[1]["waiting_for"] = json!("x".repeat(FRAME_PLAINTEXT));
+        let parts = agent_parts(3, &rows);
+        assert!(parts.iter().all(|p| p.to_string().len() <= FRAME_PLAINTEXT));
+        let names: Vec<_> = parts.iter().flat_map(|p| p["agents"].as_array().unwrap().iter().map(|a| a["name"].clone())).collect();
+        assert_eq!(names, [json!("claude-Workspace-0"), json!("claude-Workspace-1")]);
+    }
+
+    fn pair() -> (shifu_channel::Channel, shifu_channel::Channel) {
+        let key = [3u8; 32];
+        let mut viewer = shifu_channel::Channel::new(true, &key, "shifu-relay-v1/test").unwrap();
+        let mut host = shifu_channel::Channel::new(false, &key, "shifu-relay-v1/test").unwrap();
+        host.read(&viewer.write(&[]).unwrap()).unwrap();
+        viewer.read(&host.write(&[]).unwrap()).unwrap();
+        (host, viewer)
+    }
 }

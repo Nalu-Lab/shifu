@@ -1,5 +1,5 @@
 import { describe, it, expect } from "vitest";
-import { parsePairLink, parseSessionCatalog } from "../remote/channel";
+import { joinAgentPart, parsePairLink, parseSessionCatalog } from "../remote/channel";
 
 const host = "1".repeat(32);
 const credential = { id: "2".repeat(32), key: "3".repeat(64), expires: 2000000000 };
@@ -21,5 +21,21 @@ describe("remote controller pairing boundary", () => {
     for (const link of ["not a URL", "https://relay.example/", `http://relay.example/h/${host}#pair=${fragment}`, `https://relay.example/h/${host}?token=secret#pair=${fragment}`, `https://relay.example/h/${host}#pair=${btoa(JSON.stringify({id: "wrong", key: "wrong"}))}`]) {
       expect(() => parsePairLink(link)).toThrow();
     }
+  });
+});
+
+describe("session list in parts", () => {
+  it("joins parts in order and finishes on the last", () => {
+    const first = joinAgentPart(undefined, {part: 0, more: true, agents: [{name: "a"}]});
+    expect(first).toEqual({agents: [{name: "a"}], next: 1, done: false});
+    expect(joinAgentPart(first!, {part: 1, more: false, agents: [{name: "b"}]})).toEqual({agents: [{name: "a"}, {name: "b"}], next: 2, done: true});
+  });
+  it("reads a remote that sends the whole list in one reply", () => {
+    expect(joinAgentPart(undefined, {agents: [{name: "c"}]})).toEqual({agents: [{name: "c"}], next: 1, done: true});
+  });
+  it("refuses a missing part or a malformed one", () => {
+    const first = joinAgentPart(undefined, {part: 0, more: true, agents: []});
+    expect(joinAgentPart(first!, {part: 2, more: false, agents: []})).toBeNull();
+    expect(joinAgentPart(undefined, {part: 0, more: false, agents: "x"})).toBeNull();
   });
 });
