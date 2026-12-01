@@ -1,2 +1,0 @@
-- 左侧栏可以调宽窄：拖它的右边缘，松手后记住；双击边缘恢复默认宽度。「外观…」里也多了「侧栏宽度」。侧栏字号除了在「外观…」里调，也可以用 ⌥⌘= / ⌥⌘- / ⌥⌘0（菜单「显示」里有）。
-- The left sidebar can be resized: drag its right edge, and the width is remembered; double-click the edge for the default. Appearance… also has Sidebar Width. Sidebar text size, besides Appearance…, now has Option-Cmd-= / - / 0 (in the View menu).

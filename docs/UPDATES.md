@@ -2,12 +2,18 @@
 
 [回到 Shifu](../README.md)　[English](#english)
 
-## 0.4.11 预发布 · 2026-11-30
+## 0.4.11 预发布 · 2026-12-01
 
 - 窗口最左侧新增一条窄工具栏，放着侧栏开关、搜索对话和更新；对话列表收起时它也一直在。
 - 更新卡片在工具栏的更新图标旁打开，随时可以点「收起」：有新版提示时、下载中、已是最新时都行。下载照常继续，再点更新图标就能看到同一张卡片和实时进度；安装失败时仍会出现重试。
 - 新建对话时选 Claude 的长上下文模型（如「Opus 1M」）不再报「model "opus[1m]" is not a model id」，可以正常开出对话。
 - 对话记录更可靠：tmux 偶尔一次查询失败时，不再把还在运行的对话当成已退出；同时新建两个对话也不会抢到同一个名字。
+- 左侧栏可以拖右边缘调宽，宽度会记住；侧栏字号也能在「显示」菜单用 Option-Cmd-= / - / 0 调。
+- 发给 Codex 对话的消息不再一直卡在队列里：新版 Codex 输入框以 `»` 开头、欢迎画面换成 Logo，Shifu 现在都认得，刚开的 Codex 对话也能收到第一条消息。
+- 同时开几个 Claude 对话时不再偶尔有一个报「claude-hooks.json is not valid JSON」。
+- tmux 重启后，新对话不会占用旧对话的记录；关闭对话时若无法确认窗格状态，会保留记录并提示错误。
+- 远程控制：没起名的几台 Mac 不再都叫「Remote Mac」；同名时会报错并列出来，可用 `--mac-id` 按主机选；很长的对话列表分段传，不再反复断线重连。
+- 英文系统的 Mac 上，命令行和发给 Agent 的说明也是英文。
 - 0.4.4 及之后的版本可以在 App 里直接更新到这一版。0.4.7 及之后版本的 macOS 授权会保留。从 0.4.4–0.4.6 升级时，macOS 可能要求重新授予文件夹访问、辅助功能和屏幕录制权限。详见 [跨版本的 macOS 授权](MACOS-PERMISSIONS.md)。
 
 本包由 GitHub 云端从公开源码构建，用 Apple 开发者证书签名并经 Apple 公证；构建来源见包内 BUILD-INFO.json。
@@ -247,12 +253,18 @@ Finder 的独立改名输入框现已可读取、输入并提交；操作结果�
 
 ## English
 
-### 0.4.11 preview · November 30, 2026
+### 0.4.11 preview · December 1, 2026
 
 - A narrow toolbar on the window's far left holds the sidebar toggle, conversation search and updates; it stays when the conversation list is collapsed.
 - The update card opens next to the toolbar's update icon and can be minimized at any time: on a new-version notice, during a download and on the up-to-date message. The download keeps going; clicking the update icon shows the same card with live progress, and a failed install still offers Retry.
 - Picking one of Claude's long-context models (such as Opus 1M) when starting a conversation no longer fails with `model "opus[1m]" is not a model id`.
 - Conversation records are more reliable: a single failed tmux query no longer marks running conversations as exited, and two conversations started at once no longer take the same name.
+- The left sidebar can be resized by dragging its right edge (the width is remembered); sidebar text size is also in the View menu (Option-Cmd-= / - / 0).
+- Messages to Codex no longer wait in the queue forever: Shifu now recognizes newer Codex's `»` input box and logo welcome screen, so a just-opened Codex conversation receives its first message too.
+- Starting several Claude conversations at once no longer occasionally fails one with "claude-hooks.json is not valid JSON".
+- After tmux restarts, a new conversation no longer picks up an old conversation's pane record; when Close cannot confirm a pane's state, it keeps the record and reports the error.
+- Remote control: unnamed Macs no longer all show as "Remote Mac"; a shared name is an error that lists them, and `--mac-id` picks by host; long conversation lists are sent in parts instead of dropping the connection.
+- On a Mac set to English, the CLI and the notes agents get are in English too.
 - You can update directly from 0.4.4 or later inside the app. macOS permissions carry over from 0.4.7 and later. When updating from 0.4.4–0.4.6, macOS may ask you to grant folder access, Accessibility, and Screen Recording again. See [macOS permissions across updates](MACOS-PERMISSIONS.md).
 
 Built by GitHub from the public source, signed with Apple's Developer ID and notarized by Apple; see BUILD-INFO.json in the package.

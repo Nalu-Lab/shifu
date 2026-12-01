@@ -1,2 +1,0 @@
-- 刚开、还没人输入过的 Codex 对话现在显示为「空闲」，`shifu tell` 也能发给它。Codex 0.171 起欢迎画面里换成了 Logo，Shifu 认不出，一直当它「还在启动」，发消息时回「稍后再发」。
-- A Codex conversation that was just opened and never prompted now shows as idle, and `shifu tell` reaches it. From Codex 0.171 its welcome screen draws a logo instead of the "To get started" line, so Shifu did not recognize it and kept answering "still starting, send later".

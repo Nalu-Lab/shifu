@@ -1,6 +1,0 @@
-- tmux 重启后，新对话不会占用旧对话的记录。关闭对话时，若暂时无法确认窗格状态，Shifu 会保留记录并提示错误。（还没装）
-- After tmux restarts, a new conversation no longer picks up an old conversation's pane record. When Shifu cannot confirm a pane's state during Close, it keeps the record and reports the error.
-- 新开的 Codex 对话可以接收第一条排队消息，包括通过 `shifu ask` 发来的提问。（还没装）
-- A new Codex conversation can receive its first queued message, including a question from `shifu ask`.
-- 同一台远程 Mac 在两个中继上都留有连接时，命令行会列明两个中继和保存名称，提示按名称连接。（还没装）
-- When a remote Mac is saved on two relays, the CLI lists both relay addresses and saved names so you can select the connection by name.
