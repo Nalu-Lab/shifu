@@ -21,6 +21,44 @@ export function bounded(promise, ms, error) {
 }
 
 const READ_LIMIT = 256 * 1024;
+// Most the broker accepts from the browser for one snapshot before checking its exact size against READ_LIMIT.
+const TRANSFER_LIMIT = 1024 * 1024;
+
+// Runs in the page (self-contained). An upper estimate of the serialized AI snapshot of root, in bytes;
+// returns early once past cap. Text under k ancestors that take their name from content can appear k+1
+// times; labels, aria-labelledby/-describedby targets, control values and naming attributes count too.
+function snapshotEstimate(root, { cap, read }) {
+  if (!root) return 0;
+  const encoder = new TextEncoder();
+  const size = value => (value ? encoder.encode(JSON.stringify(String(value))).length : 0);
+  if (encoder.encode(root.innerText ?? '').length > read) return Number.MAX_SAFE_INTEGER;
+  const nameTags = new Set(['A', 'BUTTON', 'H1', 'H2', 'H3', 'H4', 'H5', 'H6', 'TD', 'TH', 'TR', 'OPTION', 'SUMMARY', 'LABEL', 'LEGEND', 'CAPTION', 'FIGCAPTION', 'LI', 'DT', 'DD', 'OUTPUT']);
+  const nameRoles = /^(button|link|heading|cell|gridcell|columnheader|rowheader|row|option|tab|menuitem|menuitemcheckbox|menuitemradio|treeitem|checkbox|radio|switch|tooltip|listitem|term|definition|caption|legend|label|status)$/;
+  const skip = new Set(['SCRIPT', 'STYLE', 'TEMPLATE', 'NOSCRIPT']);
+  const attributes = ['aria-label', 'title', 'alt', 'placeholder', 'aria-placeholder', 'aria-valuetext', 'aria-description', 'aria-roledescription', 'href', 'src', 'value'];
+  let total = 0;
+  const stack = [[root, 1]];
+  while (stack.length) {
+    const [node, times] = stack.pop();
+    if (skip.has(node.tagName)) continue;
+    const own = times + (nameTags.has(node.tagName) || nameRoles.test(node.getAttribute('role') ?? '') ? 1 : 0);
+    total += 64;
+    for (const attribute of attributes) total += size(node.getAttribute(attribute)) * own;
+    if (typeof node.value === 'string') total += size(node.value) * own;
+    for (const reference of ['aria-labelledby', 'aria-describedby']) {
+      for (const id of (node.getAttribute(reference) ?? '').split(/\s+/)) if (id) total += size(node.ownerDocument.getElementById(id)?.textContent) * own;
+    }
+    if (node.labels) for (const label of node.labels) total += size(label.textContent) * own;
+    if (total > cap) return total;
+    const children = node.shadowRoot ? [...node.childNodes, ...node.shadowRoot.childNodes] : node.childNodes;
+    for (const child of children) {
+      if (child.nodeType === 3) total += size(child.data) * own;
+      else if (child.nodeType === 1) stack.push([child, own]);
+    }
+    if (total > cap) return total;
+  }
+  return total;
+}
 const HTML_LIMIT = 4 * 1024 * 1024;
 const observationTooLarge = () => new BrowserError('OBSERVATION_TOO_LARGE', tr('观察内容超过256 KiB，请指定正文等区域，例如scope:{role:"main",name:""}。', 'The observation exceeds 256 KiB; narrow it to a region such as the main content, e.g. scope:{role:"main",name:""}.'));
 const readTooLarge = () => new BrowserError('READ_TOO_LARGE', tr('正文超过256 KiB，请缩小scope后查找。', 'The text exceeds 256 KiB; narrow the scope and search again.'));
@@ -39,8 +77,10 @@ export class PlaywrightProvider {
     this.connectTimeout = connectTimeout;
     this.openTimeout = openTimeout;
     this.owned = new Set();
-    // Contexts whose creation outlived the open deadline: they may still appear, and hold a slot until closed.
-    this.lingering = new Set();
+    // Cleanup records for contexts whose creation outlived the open deadline: each holds a slot until the
+    // browser confirms the context closed. A failed close stays as 'failed' for sweep() to retry.
+    this.lingering = new Map();
+    this.onFreed = null; // Set by the broker: a slot was returned.
   }
 
   // One shared connection. A failed attempt or a browser that went away is forgotten, so the next open
@@ -107,10 +147,10 @@ export class PlaywrightProvider {
     const creating = browser.newContext({ acceptDownloads: false });
     let context;
     try { context = await bounded(creating, left(), late); } catch (error) {
-      const marker = {};
-      this.lingering.add(marker);
+      const record = { id: randomUUID(), context: null, state: 'creating' };
+      this.lingering.set(record.id, record);
       // Dropped only once the browser confirms the late context closed (or it never came, or the browser went).
-      creating.then(arrived => { this.owned.add(arrived); return this.dispose(arrived); }, () => true).then(closed => { if (closed) this.lingering.delete(marker); });
+      creating.then(arrived => { record.context = arrived; this.owned.add(arrived); this.closeRecord(record); }, () => this.forget(record));
       throw error;
     }
     this.owned.add(context);
@@ -134,12 +174,31 @@ export class PlaywrightProvider {
     }
   }
 
-  // Closes a context; true once the browser confirms it. Ownership is only dropped then.
+  // Closes a context; true if the browser confirms it within the timeout. Ownership is dropped when the close
+  // is confirmed, even if that comes after the timeout.
   async dispose(context, timeout = this.navigationTimeout) {
-    try { await bounded(context.close(), timeout, unresponsive); } catch { return false; }
-    this.owned.delete(context);
+    const closing = context.close();
+    closing.then(() => this.owned.delete(context), () => {});
+    try { await bounded(closing, timeout, unresponsive); } catch { return false; }
     return true;
   }
+
+  // No deadline here: the record holds its slot until the close is confirmed, however late, or failed.
+  closeRecord(record) {
+    record.state = 'closing';
+    record.context.close().then(() => { this.owned.delete(record.context); this.forget(record); }, () => { record.state = 'failed'; });
+  }
+
+  forget(record) {
+    if (this.lingering.delete(record.id)) this.onFreed?.();
+  }
+
+  // Retries cleanup records whose close failed. Called by the broker while opens wait and on owner request.
+  sweep() {
+    for (const record of this.lingering.values()) if (record.state === 'failed') this.closeRecord(record);
+  }
+
+  cleanup() { return [...this.lingering.values()].map(({ id, state }) => ({ id, state })); }
 
   // Counts the decoded bytes of the main document as they arrive, so the HTML fallback can refuse an
   // oversized page before transferring its body (content-length is absent or compressed on many pages).
@@ -148,11 +207,22 @@ export class PlaywrightProvider {
     const { frameTree } = await cdp.send('Page.getFrameTree');
     const mainFrame = frameTree.frame.id;
     cdp.on('Network.responseReceived', event => {
-      if (event.type === 'Document' && event.frameId === mainFrame) resource.document = { requestId: event.requestId, url: event.response.url, bytes: 0 };
+      if (event.type !== 'Document' || event.frameId !== mainFrame) return;
+      let finish;
+      const done = new Promise(resolve => { finish = resolve; });
+      resource.document = { requestId: event.requestId, url: event.response.url, bytes: 0, finished: false, failed: false, done, finish };
     });
     cdp.on('Network.dataReceived', event => {
       if (resource.document?.requestId === event.requestId) resource.document.bytes += event.dataLength;
     });
+    for (const [name, failed] of [['Network.loadingFinished', false], ['Network.loadingFailed', true]]) {
+      cdp.on(name, event => {
+        const document = resource.document;
+        if (document?.requestId !== event.requestId) return;
+        Object.assign(document, { finished: true, failed });
+        document.finish();
+      });
+    }
     await cdp.send('Network.enable', { maxTotalBufferSize: 0, maxResourceBufferSize: 0 });
   }
 
@@ -174,14 +244,7 @@ export class PlaywrightProvider {
       throw new BrowserError('PAGE_NOT_READY', tr('页面主体尚未建成，暂不能观察控件；可用find读取已到正文，或稍后再观察。', 'The page body is not built yet, so controls cannot be observed; use find to read the text that has arrived, or observe again later.'), 'not_dispatched');
     }
     const locator = scope ? resource.page.getByRole(scope.role, { name: scope.name, exact: true }) : resource.page.locator('body');
-    // The snapshot holds at least the visible text and one entry per element; refuse in the page when either
-    // alone passes the limit, before the whole tree is built and sent here.
-    const measured = await bounded(locator.evaluate((root, cap) => {
-      const elements = root.getElementsByTagName('*').length;
-      const bytes = new TextEncoder().encode(root.innerText ?? '').length;
-      return elements > cap / 16 || bytes > cap;
-    }, READ_LIMIT, { timeout: this.actionTimeout }), this.actionTimeout + 1000, unresponsive);
-    if (measured) throw observationTooLarge();
+    await this.snapshotBound(resource, locator, scope);
     const tree = await bounded(locator.ariaSnapshotJSON({ mode: 'ai', timeout: this.actionTimeout }), this.actionTimeout + 1000, unresponsive);
     await this.requireDocument(resource, documentId);
     const targets = new Map();
@@ -203,6 +266,34 @@ export class PlaywrightProvider {
     if (Buffer.byteLength(text) > READ_LIMIT) throw observationTooLarge();
     resource.observation = { id: randomUUID(), pageId: resource.pageId, documentId, text, targets, refs, locator, scope };
     return resource.observation;
+  }
+
+  // The snapshot is built and sent whole, so its size is bounded before it is asked for: in the page, an
+  // upper estimate of the serialized snapshot (text, names from content, labels and aria references, control
+  // values, attributes, per-element overhead, open shadow roots, and child frames in scope) is summed and
+  // the observation refused once it passes TRANSFER_LIMIT. Visible text over READ_LIMIT alone also refuses.
+  async snapshotBound(resource, locator, scope) {
+    const timeout = { timeout: this.actionTimeout };
+    let total = await bounded(locator.evaluate(snapshotEstimate, { cap: TRANSFER_LIMIT, read: READ_LIMIT }, timeout), this.actionTimeout + 1000, unresponsive);
+    if (total > TRANSFER_LIMIT) throw observationTooLarge();
+    const main = resource.page.mainFrame();
+    const frames = resource.page.frames().filter(frame => frame !== main);
+    if (frames.length > 64) throw observationTooLarge();
+    const inScope = new Map();
+    for (const frame of frames) {
+      let top = frame;
+      while (top.parentFrame() && top.parentFrame() !== main) top = top.parentFrame();
+      if (scope && !inScope.has(top)) {
+        const element = await bounded(top.frameElement(), this.actionTimeout, unresponsive).catch(() => null);
+        inScope.set(top, element ? await bounded(locator.evaluate((root, node) => root.contains(node), element, timeout), this.actionTimeout + 1000, unresponsive).finally(() => element.dispose().catch(() => {})) : false);
+      }
+      if (scope && !inScope.get(top)) continue;
+      const left = TRANSFER_LIMIT - total;
+      const expression = `(${snapshotEstimate})(document.body ?? document.documentElement, { cap: ${left}, read: Number.MAX_SAFE_INTEGER })`;
+      // A frame that went away meanwhile adds nothing to the snapshot.
+      total += await bounded(frame.evaluate(expression).catch(() => 0), this.actionTimeout, unresponsive);
+      if (total > TRANSFER_LIMIT) throw observationTooLarge();
+    }
   }
 
   async find(resource, queries, scope) {
@@ -283,7 +374,13 @@ export class PlaywrightProvider {
     // browser has received for this document. Without that count the size is unknown, so it is not read.
     if (Number(response.headers()['content-length']) > HTML_LIMIT) throw tooLarge();
     if (resource.document?.url !== response.url()) throw new BrowserError('PAGE_NOT_READY', tr('无法确认页面HTML大小，未读取；可稍后再读或换页。', 'The size of the page HTML cannot be confirmed, so it was not read; read again later or go to another page.'), 'not_dispatched');
-    if (resource.document.bytes > HTML_LIMIT) throw tooLarge();
+    const document = resource.document;
+    if (document.bytes > HTML_LIMIT) throw tooLarge();
+    // The count is final only once the browser has finished receiving this document.
+    const notArrived = () => new BrowserError('PAGE_NOT_READY', tr('页面HTML尚未接收完；可稍后再读或换页。', 'The page HTML has not fully arrived; read again later or go to another page.'), 'not_dispatched');
+    if (!document.finished) await bounded(document.done, this.actionTimeout, notArrived);
+    if (document.failed) throw notArrived();
+    if (document.bytes > HTML_LIMIT) throw tooLarge();
     const html = await bounded(response.text(), this.actionTimeout, () => new BrowserError(
       'PAGE_NOT_READY', tr('页面HTML尚未接收完；可稍后再读或换页。', 'The page HTML has not fully arrived; read again later or go to another page.'), 'not_dispatched'));
     if (Buffer.byteLength(html) > HTML_LIMIT) throw tooLarge();

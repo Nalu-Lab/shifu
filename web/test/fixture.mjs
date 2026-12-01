@@ -59,6 +59,17 @@ export async function fixture() {
       response.write('<!doctype html><html><head><script src="/slow"></script></head><body><main>');
       for (let i = 0; i < 80; i++) response.write('<p>' + '巨大的正文'.repeat(4400) + '</p>');
       response.end('</main></body></html>');
+    } else if (request.url === '/many-names') {
+      // Little visible text and few elements, but every button is named by the same long paragraph: about 2 MB of names.
+      response.setHeader('content-type', 'text/html; charset=utf-8');
+      response.end('<main><p id="big">' + 'L'.repeat(2000) + '</p>' + '<button aria-labelledby="big">x</button>'.repeat(1000) + '</main>');
+    } else if (request.url === '/framed') {
+      // The main document is small; a child frame holds about 1.2 MB of text.
+      response.setHeader('content-type', 'text/html; charset=utf-8');
+      response.end('<main><h1>框架</h1><iframe srcdoc="<p>' + '框架正文'.repeat(100000) + '</p>"></iframe></main>');
+    } else if (request.url === '/framed-small') {
+      response.setHeader('content-type', 'text/html; charset=utf-8');
+      response.end('<main><h1>小框架</h1><iframe srcdoc="<button>框内按钮</button>"></iframe><button>框外按钮</button></main>');
     } else if (request.url === '/hang') {
       // Loads normally, then its own script never yields the main thread again.
       response.setHeader('content-type', 'text/html; charset=utf-8');

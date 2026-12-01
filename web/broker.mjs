@@ -80,6 +80,8 @@ export class Broker {
     this.recovery = [];
     this.saves = Promise.resolve();
     this.stopping = false;
+    // A late page the provider has finally closed returns its slot to waiting opens at once.
+    if (provider && typeof provider === 'object') provider.onFreed = () => this.releaseSlot();
   }
 
   async init() {
@@ -139,8 +141,22 @@ export class Broker {
     if (active && task.state !== 'active') fail('TASK_PAUSED', tr('任务已暂停或正在交接，未派发新动作。', 'The task is paused or being handed over; no new action was dispatched.'));
   }
 
+  // A release in progress is marked by task.disposal, independent of task.state: a call that was still
+  // running when the owner forced the release may finish meanwhile, and its outcome must neither reopen the
+  // task to other requests nor be lost if the release fails.
   notDisposing(task) {
-    if (task.state === 'disposing') fail('BUSY', tr('任务正在释放，先等待结果。', 'The task is being released; wait for the result first.'));
+    if (task.disposal) fail('BUSY', tr('任务正在释放，先等待结果。', 'The task is being released; wait for the result first.'));
+  }
+
+  // Where a finishing call moves the task. During a release this is kept for the rollback instead.
+  settle(task, state) {
+    if (task.disposal) task.disposal.state = state;
+    else if (task.state !== 'disposed') task.state = state;
+  }
+
+  // Removes exactly this task, never a newer one that reuses its id.
+  remove(task) {
+    if (this.tasks.get(task.id) === task) this.tasks.delete(task.id);
   }
 
   summary(task) {
@@ -183,6 +199,7 @@ export class Broker {
     for (;;) {
       if (this.stopping) fail('SERVICE_STOPPING', tr('网页服务正在停止，未打开新任务。', 'The web service is stopping; no new task was opened.'));
       if (this.tasks.has(request.task) || this.recovery.some(task => task.task === request.task)) fail('TASK_EXISTS', tr('任务已存在，不能覆盖页面或未核对记录。', 'The task already exists; its page or unchecked records cannot be overwritten.'));
+      this.provider.sweep?.(); // Retry closing late pages whose close failed; each holds a slot until closed.
       const capacity = this.capacity();
       if (this.used() < capacity.limit) {
         const task = { id: request.task, actors: new Map(), owner: null, generation: 0, queue: [], waiters: new Map(), state: 'opening', pending: null, inFlight: true, resource: null };
@@ -223,8 +240,11 @@ export class Broker {
       if (!id(request.task)) fail('INVALID_REQUEST', tr('task使用1到80位字母、数字、下划线或短横线。', 'task must be 1 to 80 letters, digits, underscores or hyphens.'));
       tasks = tasks.filter(task => task.id === request.task);
     }
+    const cleanup = this.provider.cleanup?.() ?? [];
     const base = { version: 1, epoch: this.epoch, mode: 'headless-owned-contexts',
       capacity: { ...this.capacity(), used: this.used(), waiting: this.slotWaiters.size },
+      // Pages left over from failed opens that still hold a slot until the browser confirms they closed.
+      ...(cleanup.length ? { cleanup: cleanup.slice(0, 32), cleanupCount: cleanup.length } : {}),
       coverage: tr('仅管理本入口创建的独立任务页，不管理本人浏览器或外部工具。', 'Manages only the separate task pages created through this entry, not your own browser or outside tools.') };
     const recovery = request.task === undefined ? this.recovery : this.recovery.filter(task => task.task === request.task);
     const full = { ...base, tasks: tasks.map(task => this.summary(task)), recovery };
@@ -289,11 +309,17 @@ export class Broker {
           task.inFlight = false;
           fail('STORAGE_ERROR', tr('任务页已创建，但状态保存失败；保留该页和额度，修复存储后核对或释放。', 'The task page was created, but saving its state failed; the page and its slot are kept. Fix storage, then check or release it.'), 'outcome_unknown');
         }
-        this.tasks.delete(task.id);
+        this.remove(task);
         this.releaseSlot();
         await this.persist();
         throw error;
       }
+    }
+    if (request.method === 'cleanup') {
+      // The owner asks to retry closing leftover pages from failed opens now (also retried while opens wait).
+      this.control(request);
+      this.provider.sweep?.();
+      return { cleanup: (this.provider.cleanup?.() ?? []).slice(0, 32), used: this.used() };
     }
     if (request.method === 'resolve_lost') {
       this.control(request);
@@ -356,6 +382,7 @@ export class Broker {
         this.control(request);
         if (!['active', 'draining'].includes(task.state)) fail('TASK_PAUSED', tr('先核对暂停任务，再转交操作权。', 'Check the paused task before handing over control.'));
       } else this.lease(task, request);
+      this.notDisposing(task);
       task.state = 'draining';
       if (!task.inFlight) this.handoff(task);
       await this.persist();
@@ -371,6 +398,7 @@ export class Broker {
     }
     if (request.method === 'resume') {
       this.control(request);
+      this.notDisposing(task);
       if (task.inFlight) fail('BUSY', tr('原调用仍在途，不能恢复写入。', 'The earlier call is still in flight; writing cannot resume.'));
       if (task.state !== 'paused' || !['checked', 'abandon_unknown'].includes(request.outcome)) fail('INVALID_REQUEST', tr('只可在暂停且明确核对/处置后恢复。', 'Resume only works on a paused task after it is explicitly checked or abandoned.'));
       task.pending = null;
@@ -393,30 +421,35 @@ export class Broker {
       if (task.inFlight && !force) fail('BUSY', tr('原调用仍在途，先等待结果；本人可用force:true强制释放。', 'The earlier call is still in flight; wait for its result first. The owner can force the release with force:true.'));
       if (task.pending && !byControl) fail('REVIEW_REQUIRED', tr('有未知结果，须由本人核对后释放。', 'There is an unknown result; the owner must check it before releasing.'));
       if (task.pending && !['checked', 'abandon_unknown'].includes(request.outcome)) fail('REVIEW_REQUIRED', tr('未知结果须先明确核对或处置。', 'The unknown result must be explicitly checked or abandoned first.'));
-      // Disposal is tracked by the state alone. inFlight belongs to the call that may still be running (on a
-      // forced close) and is left for that call to clear, so a rollback cannot resurrect a finished call.
-      const previous = task.state;
+      // inFlight belongs to the call that may still be running (on a forced close) and is left for that call
+      // to clear, so a rollback cannot resurrect a finished call.
+      const disposal = { state: task.state };
+      task.disposal = disposal;
       task.state = 'disposing';
       try {
         await this.persist();
         await this.provider.close(task.resource);
       } catch (error) {
-        // Not closed: go back to where the task was, so it can be checked or released again rather than
-        // staying in 'disposing' and blocking stop. A call that ended meanwhile may have moved it on (paused).
-        if (task.state === 'disposing') task.state = previous;
+        // Not closed: go back to where the task was, or to where a call that ended meanwhile moved it
+        // (paused after an unknown write), so it can be checked or released again.
+        task.disposal = null;
+        task.state = disposal.state;
+        this.notify(task);
         if (task.state === 'draining' && !task.inFlight) this.handoff(task);
         throw error;
       }
+      task.disposal = null;
       task.state = 'disposed';
       this.notify(task);
-      this.tasks.delete(task.id);
+      this.remove(task);
       this.releaseSlot();
       await this.persist();
       return { task: task.id, disposed: true, remainingTasks: this.tasks.size };
     }
     if (request.method === 'observe' || request.method === 'inspect' || request.method === 'find') {
-      if (request.method === 'inspect') { this.control(request); this.notDisposing(task); }
+      if (request.method === 'inspect') this.control(request);
       else this.lease(task, request);
+      this.notDisposing(task);
       if (task.inFlight) fail('BUSY', tr('原页面调用未结束，暂不可观察。', 'The earlier page call has not finished; observing is not possible yet.'));
       if (!task.resource) fail('TASK_NOT_READY', tr('页面尚未准备好。', 'The page is not ready yet.'));
       if (request.cursor !== undefined) {
@@ -448,6 +481,7 @@ export class Broker {
     }
     if (request.method === 'act') {
       this.lease(task, request);
+      this.notDisposing(task);
       const actor = this.actor(task, request);
       const op = operation(request.operation);
       if (!string(request.requestId, 128) || !Number.isSafeInteger(request.sequence) || request.sequence < 1) fail('INVALID_REQUEST', tr('动作需要requestId与递增的sequence。', 'Actions need a requestId and an increasing sequence.'));
@@ -475,7 +509,7 @@ export class Broker {
       try { await this.persist(); }
       catch {
         task.inFlight = false;
-        task.state = 'paused';
+        this.settle(task, 'paused');
         this.notify(task);
         task.pending.phase = 'not_dispatched';
         fail('STORAGE_ERROR', tr('未能保存动作摘要，动作未派发。修复存储后核对再恢复。', 'Could not save the action summary; the action was not dispatched. Fix storage, check, then resume.'));
@@ -498,7 +532,7 @@ export class Broker {
           result = { ...receipt, phase: 'not_dispatched', code: error.code, message: error.message };
           task.pending = null;
         } else {
-          task.state = 'paused';
+          this.settle(task, 'paused');
           this.notify(task);
           task.pending.phase = 'outcome_unknown';
           result = { ...receipt, phase: 'outcome_unknown',
