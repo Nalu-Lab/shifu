@@ -316,17 +316,6 @@ pub fn save_guide_done() -> Result<(), String> {
     save_setting_in(&settings_path(), "guide_done", json!(true))
 }
 
-/// Records the Mac's language (`en-US`, `zh-Hans-CN`, …) for the CLI and the agents' hooks (see `lang`). Written
-/// only when it changed, so a launch does not rewrite settings.json for nothing.
-pub fn save_system_language(tag: &str) -> Result<(), String> {
-    let path = settings_path();
-    let saved = std::fs::read_to_string(&path).ok().and_then(|t| serde_json::from_str::<Value>(&t).ok());
-    if saved.as_ref().and_then(|v| v["system_language"].as_str()) == Some(tag) {
-        return Ok(());
-    }
-    save_setting_in(&path, "system_language", json!(tag))
-}
-
 /// Sets one key of settings.json, keeping the others.
 fn save_setting_in(path: &std::path::Path, key: &str, value: Value) -> Result<(), String> {
     if let Some(dir) = path.parent() {

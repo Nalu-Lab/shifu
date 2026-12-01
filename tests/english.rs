@@ -1,4 +1,4 @@
-//! On an English Mac the app records `system_language` in settings.json, and what the CLI says to agents and
+//! On an English Mac the app records `system-language` beside settings.json, and what the CLI says to agents and
 //! people is English: the note new conversations get, `status`, `tell`. Real subprocesses; tmux is a stub.
 use serde_json::{Value, json};
 use std::fs;
@@ -15,7 +15,8 @@ fn an_english_mac_gets_english_from_the_cli_and_the_session_note() {
     let home = std::env::temp_dir().join(format!("shifu-english-{}", std::process::id()));
     let _ = fs::remove_dir_all(&home);
     fs::create_dir_all(home.join("agents")).unwrap();
-    fs::write(home.join("settings.json"), r#"{"agent_permissions":"bypass","system_language":"en-US"}"#).unwrap();
+    fs::write(home.join("settings.json"), r#"{"agent_permissions":"bypass"}"#).unwrap();
+    shifu::lang::save_system_language(&home, "en-US").unwrap();
     for (name, status) in [("claude-a", "needs_reply"), ("codex-b", "idle")] {
         fs::write(home.join(format!("agents/{name}.json")), json!({
             "name":name, "kind":name.split('-').next().unwrap(), "command":"x", "cwd":"/tmp", "created_at":100,
@@ -29,7 +30,7 @@ fn an_english_mac_gets_english_from_the_cli_and_the_session_note() {
     fs::set_permissions(&tmux, fs::Permissions::from_mode(0o755)).unwrap();
     let cli = |args: &[&str]| {
         let out = Command::new(env!("CARGO_BIN_EXE_shifu")).args(args).env("SHIFU_HOME", &home).env("SHIFU_SOCKET", "isolated-test")
-            .env("SHIFU_TMUX", &tmux).env_remove("SHIFU_LANG").env_remove("TMUX").env_remove("TMUX_PANE").output().unwrap();
+            .env("SHIFU_TMUX", &tmux).env_remove("TMUX").env_remove("TMUX_PANE").output().unwrap();
         assert!(out.status.success(), "{args:?}: {}", String::from_utf8_lossy(&out.stderr));
         String::from_utf8(out.stdout).unwrap()
     };
@@ -45,7 +46,7 @@ fn an_english_mac_gets_english_from_the_cli_and_the_session_note() {
 
     let mut hook = Command::new(env!("CARGO_BIN_EXE_shifu"));
     hook.args(["hook", "claude", "SessionStart"]).env("SHIFU_HOME", &home).env("SHIFU_ID", "claude-a")
-        .env_remove("SHIFU_LANG").env_remove("TMUX").env_remove("TMUX_PANE")
+        .env_remove("TMUX").env_remove("TMUX_PANE")
         .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
     let mut child = hook.spawn().unwrap();
     child.stdin.take().unwrap().write_all(br#"{"session_id":"s-1"}"#).unwrap();

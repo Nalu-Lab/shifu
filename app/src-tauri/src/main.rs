@@ -792,7 +792,7 @@ fn main() {
     std::fs::create_dir_all(&cfg.home).unwrap_or_else(|e| panic!("cannot create {}: {e}", cfg.home.display()));
     // The CLI and the agents' hooks speak the Mac's language too (`shifu::lang`).
     if let Some(tag) = preferred_language()
-        && let Err(e) = shifu::launch::save_system_language(&tag)
+        && let Err(e) = shifu::lang::save_system_language(&cfg.home, &tag)
     {
         eprintln!("shifu-app: system language not recorded: {e}");
     }
