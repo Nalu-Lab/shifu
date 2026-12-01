@@ -1,6 +1,6 @@
 import { present } from "./newpopover";
 import { tr } from "./i18n";
-import { SIDEBAR_RANGE, TERMINAL_RANGE, getFontSizes, setFontSizes, type FontSizes } from "./fontsize";
+import { SIDEBAR_RANGE, SIDEBAR_WIDTH_RANGE, TERMINAL_RANGE, getFontSizes, onFontSizesChange, setFontSizes, type FontSizes } from "./fontsize";
 import { PRESETS, type Theme, getTheme, resetTheme, sameTheme, setTheme } from "./theme";
 
 const FIELDS = (): { key: keyof Theme; name: string }[] => [
@@ -47,7 +47,7 @@ export function showAppearancePopover(anchor: HTMLElement): void {
     return [key, input, row] as const;
   });
 
-  // − value +, for the terminals (points) and the sidebar (percent).
+  // − value +, for the terminals (points), the sidebar's text (percent) and its width (pixels).
   const sizeRow = (name: string, key: keyof FontSizes, range: { min: number; max: number; step: number }, unit: string) => {
     const row = document.createElement("div");
     row.className = "theme-color font-size-row";
@@ -78,7 +78,7 @@ export function showAppearancePopover(anchor: HTMLElement): void {
     };
     return { row, update };
   };
-  const sizes = [sizeRow(tr("终端", "Terminal"), "terminal", TERMINAL_RANGE, ""), sizeRow(tr("侧栏", "Sidebar"), "sidebar", SIDEBAR_RANGE, "%")];
+  const sizes = [sizeRow(tr("终端", "Terminal"), "terminal", TERMINAL_RANGE, ""), sizeRow(tr("侧栏", "Sidebar"), "sidebar", SIDEBAR_RANGE, "%"), sizeRow(tr("侧栏宽度", "Sidebar Width"), "sidebarWidth", SIDEBAR_WIDTH_RANGE, "px")];
 
   const foot = document.createElement("div");
   foot.className = "pop-foot";
@@ -100,13 +100,18 @@ export function showAppearancePopover(anchor: HTMLElement): void {
     sizes.forEach((size) => size.update());
   };
   paint();
+  // ⌥⌘= / ⌥⌘- and ⌘= / ⌘- change sizes while this is open; its rows follow. Ends with the popover.
+  const stop = onFontSizesChange(() => {
+    if (!pop.isConnected) return stop();
+    sizes.forEach((size) => size.update());
+  });
 
   pop.append(
     label(tr("配色", "Colors")),
     presets,
     label(tr("自定义", "Custom")),
     ...inputs.map(([, , row]) => row),
-    label(tr("字号（终端也可用 ⌘= ⌘- ⌘0）", "Text Size (terminal also ⌘= ⌘- ⌘0)")),
+    label(tr("字号（终端 ⌘= ⌘- ⌘0，侧栏 ⌥⌘= ⌥⌘- ⌥⌘0）", "Text Size (terminal ⌘= ⌘- ⌘0, sidebar ⌥⌘= ⌥⌘- ⌥⌘0)")),
     ...sizes.map((size) => size.row),
     foot,
   );

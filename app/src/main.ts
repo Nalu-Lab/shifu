@@ -1,11 +1,12 @@
 import { listen } from "@tauri-apps/api/event";
 import { open as openPanel } from "@tauri-apps/plugin-dialog";
 import { pickedPaths } from "./filekind";
-import { applyStoredFontSizes, stepTerminal } from "./fontsize";
+import { applyStoredFontSizes, stepSidebar, stepTerminal } from "./fontsize";
 import "@xterm/xterm/css/xterm.css";
 import "dockview/dist/styles/dockview.css";
 import "./style.css";
 import { showAppearancePopover } from "./appearance";
+import { bindSidebarResize } from "./sidebarresize";
 import { checkForUpdates, startUpdateChecks, updateButton } from "./update";
 import { applyStoredTheme } from "./theme";
 import { ProgressPage } from "./progress";
@@ -449,6 +450,7 @@ async function main() {
   usage.className = "status-usage";
   const limitsBar = new LimitsBar(() => setSidebarHidden(false));
   body.append(tools, sidebar.element, dock);
+  bindSidebarResize(sidebar.element);
   usage.append(limitsBar.element);
   statusbar.append(usage, new MemoryBar({
     focusAgent: (id, name) => void focusAgent(id, name).catch(reportError),
@@ -604,6 +606,10 @@ async function main() {
     });
   };
   workspace.api.onDidLayoutChange(markCorner);
+  // The sidebar's width gives way to what the dock's groups need side by side (style.css `.sidebar`).
+  const dockMinimum = () => document.documentElement.style.setProperty("--dock-min", `${workspace.api.minimumWidth}px`);
+  workspace.api.onDidLayoutChange(dockMinimum);
+  dockMinimum();
   markCorner();
   setSidebarHidden(localStorage.getItem(SIDEBAR_KEY) === "1");
   // In full screen macOS draws the menu bar and the title bar strip (traffic lights) over the top of the page, and
@@ -665,6 +671,9 @@ async function main() {
     else if (payload === "font-bigger") stepTerminal(1);
     else if (payload === "font-smaller") stepTerminal(-1);
     else if (payload === "font-default") stepTerminal(0);
+    else if (payload === "sidebar-font-bigger") stepSidebar(1);
+    else if (payload === "sidebar-font-smaller") stepSidebar(-1);
+    else if (payload === "sidebar-font-default") stepSidebar(0);
     else if (payload === "search") focusSearch();
     else if (payload === "appearance") showAppearancePopover(sidebar.newButton);
     else if (payload === "check-update") checkForUpdates();

@@ -399,13 +399,40 @@ button {
 
 .sidebar {
   flex: none;
-  width: var(--sidebar-width);
+  position: relative;
+  /* However wide it was set, the dock keeps the room its side-by-side groups need: --dock-min is Dockview's own
+     minimum width for the current layout (main.ts), and at least 240 px. At the narrowest window (720 px) a
+     520 px sidebar pushed the right group off-screen. */
+  width: min(var(--sidebar-width), calc(100vw - var(--tool-rail-width) - max(240px, var(--dock-min, 0px) + 20px)));
   display: flex;
   flex-direction: column;
   background: var(--bg-side);
   border-right: 0.5px solid var(--line);
   user-select: none;
   -webkit-user-select: none;
+}
+
+/* The right edge: drag to resize (sidebarresize.ts). Over the border, above the rows. */
+.sidebar-resizer {
+  position: absolute;
+  top: 0;
+  right: -3px;
+  bottom: 0;
+  width: 6px;
+  cursor: col-resize;
+  z-index: 5;
+  zoom: 1;
+}
+
+.sidebar-resizer:hover,
+body.sidebar-resizing .sidebar-resizer {
+  background: var(--line);
+}
+
+body.sidebar-resizing,
+body.sidebar-resizing * {
+  cursor: col-resize !important;
+  user-select: none !important;
 }
 
 /* 外观… text size: everything under the header scales; the header keeps the traffic lights where macOS draws them. */
