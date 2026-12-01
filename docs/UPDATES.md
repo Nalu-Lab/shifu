@@ -12,7 +12,7 @@
 - tmux 重启后，新对话不会占用旧对话的记录；关闭对话时若无法确认窗格状态，Shifu 会保留记录并提示错误。
 - 同时开几个 Claude 对话时偶尔有一个启动失败（「claude-hooks.json is not valid JSON」），已修好。
 - 同一台远程 Mac 在两个中继上都留有连接时，命令行会列明两个中继和保存名称，提示按名称连接。
-- 0.4.4 及之后的版本可以在 App 里直接更新到这一版。从 0.4.7 起签名相同，授权全部保留；从 0.4.4–0.4.6 更新过来时，Computer Use 助手要在「系统设置 → 隐私与安全性」里重新打开「辅助功能」和「屏幕录制」。
+- 0.4.4 及之后的版本可以在 App 里直接更新到这一版。从 0.4.7 起签名相同，授权全部保留；从 0.4.4–0.4.6 更新过来时，Computer Use 助手要在「系统设置 → 隐私与安全性」里重新打开「辅助功能」和「屏幕录制」，macOS 也可能再问一次桌面等文件夹的访问；反复弹出时见 [macOS 权限说明](MACOS-PERMISSIONS.md)。
 
 本包由 GitHub 云端从公开源码构建，用 Apple 开发者证书签名并经 Apple 公证；构建来源见包内 BUILD-INFO.json。
 
@@ -271,7 +271,7 @@ Finder 的独立改名输入框现已可读取、输入并提交；操作结果�
 - After tmux restarts, a new conversation no longer picks up an old conversation's pane record; when Shifu cannot confirm a pane's state during Close, it keeps the record and reports the error.
 - Starting several Claude conversations at once occasionally failed one of them ("claude-hooks.json is not valid JSON"); fixed.
 - When a remote Mac is saved on two relays, the CLI lists both relay addresses and saved names so you can pick the connection by name.
-- 0.4.4 and later can update to this version from inside the app. From 0.4.7 on the signature is the same and every permission is kept; coming from 0.4.4–0.4.6, turn Accessibility and Screen Recording back on for the Computer Use helper in System Settings → Privacy & Security.
+- 0.4.4 and later can update to this version from inside the app. From 0.4.7 on the signature is the same and every permission is kept; coming from 0.4.4–0.4.6, turn Accessibility and Screen Recording back on for the Computer Use helper in System Settings → Privacy & Security, and macOS may ask again for folders such as Desktop. If the prompts keep coming, see [macOS permissions across updates](MACOS-PERMISSIONS.md).
 
 Built by GitHub from the public source, signed with Apple's Developer ID and notarized by Apple; see BUILD-INFO.json in the package.
 
