@@ -1,0 +1,34 @@
+import { tr } from "./i18n";
+
+/** Backend wording of "this conversation has no session to open" (tmux's own, `attachment_target`, `term_attach`). */
+const GONE = ["can't find session", "会话还未接回", "conversation not found"];
+const CHANGED = "会话窗格已经改变";
+
+/**
+ * What to tell the person when a conversation's terminal could not be opened: which conversation, and what to do,
+ * in the page's language; not tmux's raw "…/tmux 失败: can't find session: …". Each failure names its conversation,
+ * so several shown at once stay apart.
+ */
+export function attachErrorText(name: string, raw: string): string {
+  if (GONE.some((s) => raw.includes(s))) {
+    return tr(`「${name}」的终端会话不在了。它若已结束，在侧栏里恢复它。`, `${name}: its terminal session is gone. If it has ended, resume it from the sidebar.`);
+  }
+  if (raw.includes(CHANGED)) {
+    return tr(`「${name}」的终端换了窗格，正在重新连接。`, `${name}: its terminal moved to another pane; reconnecting.`);
+  }
+  return tr(`打不开「${name}」的终端：${raw}`, `Couldn't open ${name}'s terminal: ${raw}`);
+}
+
+/** A notice on screen: its text, and the id that tells two notices with the same text apart in time. */
+export type Notice = { id: number; text: string };
+
+/** At most this many notices are shown at once; older ones give way. */
+export const MAX_NOTICES = 4;
+
+/**
+ * The notices after `text` arrives: a new one is added at the end; the same text again replaces its earlier copy
+ * (shown once, its timer restarted) instead of stacking up repeats; the oldest go beyond `MAX_NOTICES`.
+ */
+export function withNotice(list: readonly Notice[], text: string, id: number): Notice[] {
+  return [...list.filter((n) => n.text !== text), { id, text }].slice(-MAX_NOTICES);
+}

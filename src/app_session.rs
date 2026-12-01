@@ -124,6 +124,32 @@ pub fn write_atomic(dest: &Path, text: &str) -> Result<(), String> {
     result.map_err(|e| format!("save {} failed: {e}", dest.display()))
 }
 
+/// The desktop app's tmux server: `shifu-app`, or a `shifu-app-…` one an app was pointed at for development or
+/// tests. A conversation there lives in a session of its own name; the terminal workbench's layout (one `shifu`
+/// session, a sidebar pane in every window) is for the workbench's own server.
+pub fn app_socket(socket: &str) -> bool {
+    socket == "shifu-app" || socket.starts_with("shifu-app-")
+}
+
+/// The app's settings as a CLI started inside it sees them (`SHIFU_HOME`, `SHIFU_SOCKET`, `SHIFU_APP_SHIFU`).
+pub fn cli_config() -> Config {
+    let var = |k: &str| std::env::var(k).ok().filter(|v| !v.is_empty());
+    let user_home = var("HOME").unwrap_or_default();
+    Config {
+        home: var("SHIFU_HOME").map(Into::into).unwrap_or_else(|| Path::new(&user_home).join(".shifu/app")),
+        socket: var("SHIFU_SOCKET").unwrap_or_else(|| "shifu-app".into()),
+        // This CLI itself runs, so it stands in for the app's bundled copy when nothing is set.
+        shifu_bin: crate::clis::resolve_shifu(
+            var("SHIFU_APP_SHIFU").as_deref(),
+            std::env::current_exe().ok().as_deref(),
+            &user_home,
+            &var("PATH").unwrap_or_default(),
+        )
+        .unwrap_or_else(|| "shifu".into()),
+        user_statusline: statusline::user_command_from_file(&Path::new(&user_home).join(".claude/settings.json")),
+    }
+}
+
 /// Size of a freshly created session; the first attached terminal resizes it.
 const NEW_COLS: &str = "120";
 const NEW_ROWS: &str = "40";
@@ -141,6 +167,9 @@ pub fn exact_target(agent_name: &str) -> String {
 /// Resolve the named conversation and its active pane together. For a missing target,
 /// tmux display-message can succeed with empty output; attaching to "" picks another session.
 pub fn attachment_target(tmux: &Tmux, agent: &Agent) -> Res<(String, String)> {
+    if let Err(e) = reclaim_moved(tmux, agent) {
+        eprintln!("shifu-app: could not give {} its own session back: {e}", agent.name);
+    }
     let target = format!("{}:", exact_target(&agent.name));
     let actual = tmux.run(["display-message", "-p", "-t", &target, "#{session_id} #{pane_id}"])?;
     let (session, pane) = actual.trim().split_once(' ').ok_or("会话还未接回")?;
@@ -148,6 +177,53 @@ pub fn attachment_target(tmux: &Tmux, agent: &Agent) -> Res<(String, String)> {
         return Err("会话窗格已经改变，请重新连接".into());
     }
     Ok((session.to_string(), pane.to_string()))
+}
+
+/// A conversation whose own session is gone while its pane still runs elsewhere on the server: the terminal
+/// workbench's `shifu` session, where `shifu new` used to put conversations it started on the app's server (and
+/// where the workbench's "own" and "close" actions still move panes). The app opens a conversation by its session
+/// name, so such a pane could not be opened ("can't find session"). The pane moves into a session of its name
+/// again; a window left holding only the workbench's sidebar goes with it. Returns whether it moved one.
+pub fn reclaim_moved(tmux: &Tmux, agent: &Agent) -> Res<bool> {
+    let Some(pane) = agent.pane_id.as_deref() else { return Ok(false) };
+    let own = exact_target(&agent.name);
+    if tmux.run(["has-session", "-t", &own]).is_ok() {
+        return Ok(false);
+    }
+    // Held like a launch: nothing else creates or moves a session of this name meanwhile.
+    let _starting = tmux.start_lock()?;
+    if tmux.run(["has-session", "-t", &own]).is_ok() {
+        return Ok(false);
+    }
+    // Only out of the workbench's session: a pane in any other session belongs to that session's conversation.
+    let Ok(found) = tmux.run(["display-message", "-p", "-t", pane, "#{pane_dead} #{window_id} #{session_name}"]) else { return Ok(false) };
+    let [dead, old_window, session] = found.trim().splitn(3, ' ').collect::<Vec<_>>()[..] else { return Ok(false) };
+    if dead != "0" || session != crate::tmux::SESSION {
+        return Ok(false);
+    }
+    let old_window = old_window.to_string();
+    // The session needs a window to exist; a placeholder holds it while the pane moves in, then goes.
+    let placeholder = tmux.run([
+        "new-session", "-d", "-P", "-F", "#{window_id}", "-s", &session_name(&agent.name), "-x", NEW_COLS, "-y", NEW_ROWS,
+        "-c", &agent.cwd, "sleep 30",
+    ])?;
+    let moved = tmux.run(["break-pane", "-d", "-P", "-F", "#{window_id}", "-s", pane, "-t", &format!("{own}:")]);
+    let _ = tmux.run(["kill-window", "-t", placeholder.trim()]);
+    let window = moved?.trim().to_string();
+    for option in ["allow-rename", "automatic-rename"] {
+        let _ = tmux.run(["set-option", "-w", "-t", &window, option, "off"]);
+    }
+    let left = tmux.run(["list-panes", "-t", &old_window, "-F", "#{pane_start_command}"]).unwrap_or_default();
+    if !left.is_empty() && left.lines().all(|command| command.contains(" sidebar")) {
+        let _ = tmux.run(["kill-window", "-t", &old_window]);
+    }
+    let _lock = agent::lock()?;
+    if let Some(current) = agent::load(&agent.name)?
+        && current.pane_id.as_deref() == Some(pane)
+    {
+        agent::save(&Agent { window_id: Some(window), ..current })?;
+    }
+    Ok(true)
 }
 
 /// Config the app writes before it starts a tmux server (APP-SPEC-A1 §1).
@@ -271,6 +347,11 @@ fn names_in_tasks(home: &Path) -> Vec<String> {
 }
 
 pub fn create_agent(cfg: &Config, command: &str, cwd: &str, model: Option<&str>, effort: Option<&str>) -> Res<String> {
+    create_agent_with(cfg, command, cwd, model, effort, &[])
+}
+
+/// `create_agent`, with `extra` words passed on to the agent after the model flags (`shifu new … -- <extra>`).
+pub fn create_agent_with(cfg: &Config, command: &str, cwd: &str, model: Option<&str>, effort: Option<&str>, extra: &[String]) -> Res<String> {
     check_pick("model", model)?;
     check_pick("effort", effort)?;
     let dir = Path::new(cwd).canonicalize().map_err(|e| format!("directory {cwd} unusable: {e}"))?;
@@ -298,7 +379,9 @@ pub fn create_agent(cfg: &Config, command: &str, cwd: &str, model: Option<&str>,
     })?;
     let name = record.name.clone();
     let started = write_settings(cfg, kind).and_then(|settings| {
-        let launch = agent_command(kind, command, &cfg.shifu_bin, &settings, &model_flags(kind, model, effort), crate::launch::permissions());
+        let mut flags = model_flags(kind, model, effort);
+        flags.extend(extra.iter().cloned());
+        let launch = agent_command(kind, command, &cfg.shifu_bin, &settings, &flags, crate::launch::permissions());
         start_session(cfg, &record, &launch)
     });
     if let Err(e) = started {

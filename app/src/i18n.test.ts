@@ -13,6 +13,7 @@ const ZH_ARG: Record<string, number> = { tr: 0, preset: 0, option: 1 };
 /** Chinese that is data, not text the page shows: keys, parsing patterns, the Chinese-only branch of a format.
  *  An empty `texts` allows the whole file's. */
 const DATA: { file: string; texts: string[]; why: string }[] = [
+  { file: "attacherror.ts", texts: ["会话还未接回", "会话窗格已经改变"], why: "backend error wording, matched" },
   { file: "limits.ts", texts: ["周日", "周一", "周二", "周三", "周四", "周五", "周六"], why: "weekday names of the Chinese date format" },
   { file: "limitsbar.ts", texts: ["7天", "周", "本周", "5小时", "30天", "月"], why: "window labels as the backend sends them, matched and shortened" },
   { file: "links.ts", texts: [], why: "patterns that find paths in agent output (full-width punctuation ends a path)" },

@@ -81,9 +81,17 @@ pub fn cmd_new(args: &[String]) -> Res<()> {
     // Read before anything is written into SHIFU_HOME: a home this version has not seen is judged by what is in it.
     let perms = crate::launch::permissions();
     let dir = resolve_dir(parsed.dir.as_deref())?;
+    let tmux = Tmux::from_env();
+    if crate::app_session::app_socket(&tmux.socket) {
+        // Run from inside the desktop app (an agent starting another): the conversation gets its own session, as
+        // the app makes them, so the app can open it. The workbench layout here left it unopenable.
+        let cfg = crate::app_session::cli_config();
+        let name = crate::app_session::create_agent_with(&cfg, &parsed.agent, &dir.to_string_lossy(), None, None, &parsed.extra)?;
+        println!("已开 {name}，在 Shifu 窗口里打开它。");
+        return Ok(());
+    }
     let shifu = shifu_exe()?;
     let shifu_str = shifu.to_string_lossy().to_string();
-    let tmux = Tmux::from_env();
     let caller_cwd = std::env::current_dir().unwrap_or_else(|_| dir.clone());
 
     let kind = Kind::of_command(&parsed.agent);

@@ -3,6 +3,7 @@ import { PtySize } from "./ptysize";
 import { Terminal } from "@xterm/xterm";
 import type { IBufferCellPosition, ILink } from "@xterm/xterm";
 import type { GroupPanelPartInitParameters, IContentRenderer } from "dockview";
+import { attachErrorText } from "./attacherror";
 import { agentLaunchFailure, clipboardWrite, codexFileLinkLabels, dropSave, pathOpen, pathReveal, pathsResolve, ptyKill, ptyResize, ptyWrite, termAttach, termLeaveScroll, termShiftEnter } from "./api";
 import { TerminalInput } from "./terminalinput";
 import { decodeOsc52 } from "./clipboard";
@@ -486,7 +487,7 @@ export class TerminalPanel implements IContentRenderer {
       // Drop keys intended for the failed attachment and reconnect on a live-agent update.
       this.outbox.invalidate();
       this.needsReattach = true;
-      if (!this.destroyed && !findAgent(this.name)?.exited) reportError(e);
+      if (!this.destroyed && !findAgent(this.name)?.exited) reportError(attachErrorText(this.name, e instanceof Error ? e.message : String(e)));
     } finally {
       finish();
       this.attaching = false;

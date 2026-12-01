@@ -1802,6 +1802,45 @@ body.fullscreen.side-hidden .under-lights .dv-tabs-and-actions-container {
   cursor: pointer;
 }
 
+.sidebar-errors {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin-bottom: 10px;
+  max-height: 40%;
+  overflow-y: auto;
+}
+
+.sidebar-errors .sidebar-error {
+  display: flex;
+  align-items: flex-start;
+  gap: 6px;
+  margin-bottom: 0;
+  max-height: none;
+}
+
+.sidebar-errors .sidebar-error > span {
+  flex: 1;
+  min-width: 0;
+}
+
+.sidebar-error-close {
+  flex: none;
+  border: 0;
+  background: none;
+  color: inherit;
+  font-size: 14px;
+  line-height: 1;
+  padding: 0 2px;
+  cursor: pointer;
+  opacity: 0.7;
+}
+
+.sidebar-error-close:hover {
+  opacity: 1;
+}
+
+.sidebar-errors[hidden],
 .sidebar-error[hidden],
 .row-msg[hidden] {
   display: none;
