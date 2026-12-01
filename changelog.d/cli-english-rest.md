@@ -1,0 +1,2 @@
+- 英文系统的 Mac 上，其余命令也是英文了：`shifu help` 和各命令用法、`new`、`act` 和终端工作台（侧栏、菜单、标签）、`find`、`computer`、`browser`、`web`、`workspace`，以及它们的报错和给 Agent 的指南。Shifu 用来识别屏幕内容和 App 读取的文字保持不变。
+- On a Mac set to English, the rest of the CLI is English too: `shifu help` and every command's usage, `new`, `act` and the terminal workbench (sidebar, menus, tabs), `find`, `computer`, `browser`, `web` and `workspace`, with their errors and the guides agents read. Text Shifu matches on screen or the app reads back stays as it is.

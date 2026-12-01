@@ -15,7 +15,7 @@ const MAX_REQUEST: u64 = 6 * 1024 * 1024 + 64 * 1024;
 
 pub(super) fn home() -> Result<PathBuf, String> {
     if let Some(path) = std::env::var_os("SHIFU_COMPUTER_HOME") { return Ok(path.into()); }
-    let user = std::env::var_os("HOME").ok_or("找不到用户目录")?;
+    let user = std::env::var_os("HOME").ok_or(crate::lang::tr("找不到用户目录", "Cannot find the home folder"))?;
     Ok(PathBuf::from(user).join(".shifu/computer"))
 }
 
@@ -24,16 +24,20 @@ fn helper() -> Result<PathBuf, String> {
     let path = helper_path();
     if !path.is_file() {
         if bundled_helper().is_none() {
-            return Err(MISSING.into());
+            return Err(missing().into());
         }
         let installed = install()?;
-        eprintln!("已安装 Shifu Computer Use：{}；首次使用还需本人授权：shifu computer permissions", installed["result"]["helper"].as_str().unwrap_or_default());
+        let helper = installed["result"]["helper"].as_str().unwrap_or_default();
+        eprintln!("{}", crate::trf!("已安装 Shifu Computer Use：{helper}；首次使用还需本人授权：shifu computer permissions", "Installed Shifu Computer Use: {helper}; on first use the person still needs to grant access: shifu computer permissions"));
     }
     Ok(path)
 }
 
 const HELPER_APP: &str = "Shifu Computer Use.app";
 const MISSING: &str = "还没安装 Shifu Computer Use 辅助程序，这份 Shifu 也没带它；从下载包的 helpers/ 拖到 ~/Applications，或在 Shifu 仓库运行 bash scripts/install-computer.sh";
+const MISSING_EN: &str = "The Shifu Computer Use helper is not installed, and this copy of Shifu does not include it; drag it from helpers/ in the download into ~/Applications, or run bash scripts/install-computer.sh in the Shifu repository";
+
+fn missing() -> &'static str { crate::lang::tr(MISSING, MISSING_EN) }
 
 /// The helper Shifu ships: `Shifu.app/Contents/Resources/helpers` beside the bundled CLI (or the app itself), the
 /// download package's `helpers/` beside its `bin/shifu`, else an installed Shifu.app's.
@@ -52,29 +56,29 @@ fn bundled_helper() -> Option<PathBuf> {
 /// in step. Permissions are the person's to grant afterwards (`permissions`).
 pub fn install() -> Result<Value, String> {
     let path = helper_path();
-    let app = path.parent().and_then(Path::parent).and_then(Path::parent).ok_or("辅助程序路径不在 .app 中")?.to_path_buf();
+    let app = path.parent().and_then(Path::parent).and_then(Path::parent).ok_or(crate::lang::tr("辅助程序路径不在 .app 中", "The helper path is not inside an .app"))?.to_path_buf();
     if path.is_file() {
         return Ok(json!({"ok":true,"result":{"helper":path,"application":app,"installed":"already","nextStep":"shifu computer doctor"}}));
     }
-    let source = bundled_helper().ok_or(MISSING)?;
-    let parent = app.parent().ok_or("没有安装目录")?;
-    fs::create_dir_all(parent).map_err(|e| format!("创建 {} 失败：{e}", parent.display()))?;
+    let source = bundled_helper().ok_or(missing())?;
+    let parent = app.parent().ok_or(crate::lang::tr("没有安装目录", "No install folder"))?;
+    fs::create_dir_all(parent).map_err(|e| crate::trf!("创建 {} 失败：{e}", "Could not create {}: {e}", parent.display()))?;
     let stage = parent.join(format!(".shifu-computer-install.{}", std::process::id()));
     let _ = fs::remove_dir_all(&stage);
     fs::create_dir_all(&stage).map_err(|e| e.to_string())?;
     let staged = stage.join(HELPER_APP);
     let result = (|| -> Result<(), String> {
         let copied = Command::new("/usr/bin/ditto").arg(&source).arg(&staged).stdin(Stdio::null()).status().map_err(|e| e.to_string())?;
-        if !copied.success() { return Err("复制辅助程序失败".into()); }
+        if !copied.success() { return Err(crate::lang::tr("复制辅助程序失败", "Copying the helper failed").into()); }
         let signed = Command::new("/usr/bin/codesign").args(["--verify", "--deep", "--strict"]).arg(&staged)
             .stdin(Stdio::null()).stderr(Stdio::null()).status().map_err(|e| e.to_string())?;
-        if !signed.success() { return Err(format!("{} 的签名无效，未安装", source.display())); }
-        fs::rename(&staged, &app).map_err(|e| format!("放到 {} 失败：{e}", app.display()))
+        if !signed.success() { return Err(crate::trf!("{} 的签名无效，未安装", "{} has an invalid signature; not installed", source.display())); }
+        fs::rename(&staged, &app).map_err(|e| crate::trf!("放到 {} 失败：{e}", "Could not move it to {}: {e}", app.display()))
     })();
     let _ = fs::remove_dir_all(&stage);
     result?;
     Ok(json!({"ok":true,"result":{"helper":path,"application":app,"installed":"now","source":source,
-        "nextStep":"运行 shifu computer permissions，由本人在系统设置里授权"}}))
+        "nextStep":crate::lang::tr("运行 shifu computer permissions，由本人在系统设置里授权", "Run shifu computer permissions, and the person grants access in System Settings")}}))
 }
 
 fn helper_path() -> PathBuf {
@@ -89,22 +93,22 @@ pub fn doctor() -> Result<Value, String> {
     let path = helper_path();
     if !path.is_file() {
         let next = if bundled_helper().is_some() {
-            "运行 shifu computer install（任何 shifu computer 操作也会自动安装）；之后运行 shifu computer permissions，由本人授权"
+            crate::lang::tr("运行 shifu computer install（任何 shifu computer 操作也会自动安装）；之后运行 shifu computer permissions，由本人授权", "Run shifu computer install (any shifu computer action also installs it); then run shifu computer permissions, and the person grants access")
         } else {
-            "在 Shifu 仓库运行 bash scripts/install-computer.sh；之后运行 shifu computer permissions，由本人授权"
+            crate::lang::tr("在 Shifu 仓库运行 bash scripts/install-computer.sh；之后运行 shifu computer permissions，由本人授权", "Run bash scripts/install-computer.sh in the Shifu repository; then run shifu computer permissions, and the person grants access")
         };
         return Ok(json!({"ok":false,"result":{"installed":false,"helper":path,"nextStep":next}}));
     }
-    let app = path.parent().and_then(Path::parent).and_then(Path::parent).ok_or("辅助程序不在 .app 中")?;
+    let app = path.parent().and_then(Path::parent).and_then(Path::parent).ok_or(crate::lang::tr("辅助程序不在 .app 中", "The helper is not inside an .app"))?;
     let signature = Command::new("/usr/bin/codesign").args(["--verify", "--deep", "--strict"]).arg(app)
         .output().map_err(|e| e.to_string())?;
     if !signature.status.success() {
-        return Ok(json!({"ok":false,"result":{"installed":true,"signatureValid":false,"helper":path,"nextStep":"重新运行 scripts/install-computer.sh 修复辅助程序签名"}}));
+        return Ok(json!({"ok":false,"result":{"installed":true,"signatureValid":false,"helper":path,"nextStep":crate::lang::tr("重新运行 scripts/install-computer.sh 修复辅助程序签名", "Run scripts/install-computer.sh again to repair the helper's signature")}}));
     }
     let permissions = permission_status(app)?;
     let ready = permissions["accessibility"] == "granted" && permissions["screenshots"] == "granted";
     Ok(json!({"ok":ready,"result":{"installed":true,"signatureValid":true,"helper":path,"application":app,"permissions":permissions,
-        "nextStep":if ready { "已就绪；先列应用和窗口，再选择目标" } else { "运行 shifu computer permissions；在系统设置中亲自授权 application 指定的 Shifu Computer Use.app，而非 Shifu 主程序或旧副本。若已勾选仍未就绪，可用＋重新添加该路径并启用" }}}))
+        "nextStep":if ready { crate::lang::tr("已就绪；先列应用和窗口，再选择目标", "Ready; list apps and windows first, then choose a target") } else { crate::lang::tr("运行 shifu computer permissions；在系统设置中亲自授权 application 指定的 Shifu Computer Use.app，而非 Shifu 主程序或旧副本。若已勾选仍未就绪，可用＋重新添加该路径并启用", "Run shifu computer permissions; in System Settings the person grants access to the Shifu Computer Use.app named by application, not the main Shifu app or an old copy. If it is already checked but still not ready, add that path again with + and turn it on") }}}))
 }
 
 /// macOS attributes a child process's Accessibility and Screen Recording to whoever launched it:
@@ -126,8 +130,8 @@ fn permission_status(app: &Path) -> Result<Value, String> {
         .stdin(Stdio::null()).stdout(Stdio::null()).status().map_err(|e| e.to_string())?;
     let text = fs::read_to_string(&path);
     let _ = fs::remove_file(&path);
-    if !status.success() { return Err("辅助程序没能报告权限状态".into()); }
-    serde_json::from_str(&text.map_err(|e| format!("无法读取辅助程序权限状态：{e}"))?).map_err(|e| format!("无法读取辅助程序权限状态：{e}"))
+    if !status.success() { return Err(crate::lang::tr("辅助程序没能报告权限状态", "The helper could not report its permission status").into()); }
+    serde_json::from_str(&text.map_err(|e| crate::trf!("无法读取辅助程序权限状态：{e}", "Cannot read the helper's permission status: {e}"))?).map_err(|e| crate::trf!("无法读取辅助程序权限状态：{e}", "Cannot read the helper's permission status: {e}"))
 }
 
 fn private_dir(path: &Path) -> Result<(), String> {
@@ -141,17 +145,17 @@ fn private_file(path: &Path) -> std::io::Result<File> {
 
 pub fn permissions() -> Result<(), String> {
     let binary = helper()?;
-    let app = binary.parent().and_then(Path::parent).and_then(Path::parent).ok_or("辅助程序不在 .app 中")?;
+    let app = binary.parent().and_then(Path::parent).and_then(Path::parent).ok_or(crate::lang::tr("辅助程序不在 .app 中", "The helper is not inside an .app"))?;
     let status = Command::new("/usr/bin/open").arg("-n").arg(app).args(["--args", "--permissions"])
         .status().map_err(|e| e.to_string())?;
-    if !status.success() { return Err("打不开 Shifu Computer Use 权限窗口".into()); }
-    println!("已打开 Shifu Computer Use 权限窗口；请在系统设置中亲自授权辅助功能和屏幕录制。");
+    if !status.success() { return Err(crate::lang::tr("打不开 Shifu Computer Use 权限窗口", "Cannot open the Shifu Computer Use permissions window").into()); }
+    println!("{}", crate::lang::tr("已打开 Shifu Computer Use 权限窗口；请在系统设置中亲自授权辅助功能和屏幕录制。", "Opened the Shifu Computer Use permissions window; the person grants Accessibility and Screen Recording in System Settings."));
     Ok(())
 }
 
 pub fn call(request: Value) -> Result<Value, String> {
     if request.to_string().len() as u64 + 1 > MAX_REQUEST {
-        return Err("请求超过传输上限，未执行任何操作".into());
+        return Err(crate::lang::tr("请求超过传输上限，未执行任何操作", "The request is over the transfer limit; nothing was done").into());
     }
     let home = home()?;
     private_dir(&home)?;
@@ -174,7 +178,7 @@ pub fn call(request: Value) -> Result<Value, String> {
                 match UnixStream::connect(&socket) {
                     Ok(s) => break s,
                     Err(_) if Instant::now() < until => std::thread::sleep(Duration::from_millis(50)),
-                    Err(e) => return Err(format!("辅助程序没能启动：{e}；见 {}", home.join("runtime.log").display())),
+                    Err(e) => return Err(crate::trf!("辅助程序没能启动：{e}；见 {}", "The helper did not start: {e}; see {}", home.join("runtime.log").display())),
                 }
             }
         }
@@ -205,7 +209,7 @@ pub fn serve() -> Result<(), String> {
     }
     let socket = home.join("bridge.sock");
     if let Ok(meta) = fs::symlink_metadata(&socket) {
-        if !meta.file_type().is_socket() { return Err("bridge.sock 不是 socket，未覆盖该文件".into()); }
+        if !meta.file_type().is_socket() { return Err(crate::lang::tr("bridge.sock 不是 socket，未覆盖该文件", "bridge.sock is not a socket; the file was left alone").into()); }
         fs::remove_file(&socket).map_err(|e| e.to_string())?;
     }
     let listener = UnixListener::bind(&socket).map_err(|e| e.to_string())?;
@@ -219,7 +223,7 @@ pub fn serve() -> Result<(), String> {
             Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                 if last.elapsed() > Duration::from_secs(300) { break Ok(()); }
                 if let Some(status) = native.child.try_wait().map_err(|e| e.to_string())? {
-                    break Err(format!("原生辅助程序已退出：{status}"));
+                    break Err(crate::trf!("原生辅助程序已退出：{status}", "The native helper exited: {status}"));
                 }
                 std::thread::sleep(Duration::from_millis(50));
                 continue;
@@ -268,10 +272,10 @@ struct Native {
 fn read_request(reader: impl Read) -> Result<Value, String> {
     let mut line = String::new();
     BufReader::new(reader).take(MAX_REQUEST + 1).read_line(&mut line).map_err(|e| e.to_string())?;
-    if line.len() as u64 > MAX_REQUEST { return Err("请求超过传输上限，未执行任何操作".into()); }
-    let request: Value = serde_json::from_str(&line).map_err(|e| format!("请求 JSON 无效，未执行任何操作：{e}"))?;
+    if line.len() as u64 > MAX_REQUEST { return Err(crate::lang::tr("请求超过传输上限，未执行任何操作", "The request is over the transfer limit; nothing was done").into()); }
+    let request: Value = serde_json::from_str(&line).map_err(|e| crate::trf!("请求 JSON 无效，未执行任何操作：{e}", "Invalid request JSON; nothing was done: {e}"))?;
     if !request.is_object() || !request["method"].is_string() {
-        return Err("请求缺少 method，未执行任何操作".into());
+        return Err(crate::lang::tr("请求缺少 method，未执行任何操作", "The request has no method; nothing was done").into());
     }
     Ok(request)
 }
@@ -287,7 +291,7 @@ impl Native {
         private_file(&token_path).and_then(|mut f| f.write_all(token.as_bytes())).map_err(|e| e.to_string())?;
         let socket = directory.join("provider.sock");
         let binary = helper()?;
-        let app = binary.parent().and_then(Path::parent).and_then(Path::parent).ok_or("辅助程序不在 .app 中")?;
+        let app = binary.parent().and_then(Path::parent).and_then(Path::parent).ok_or(crate::lang::tr("辅助程序不在 .app 中", "The helper is not inside an .app"))?;
         let owner = std::process::id().to_string();
         // `open -W` stays alive while the helper runs, so `child` still tracks the helper's lifetime.
         let mut child = open_helper(app, &[std::ffi::OsStr::new("--agent"), socket.as_os_str(), std::ffi::OsStr::new("--token-file"),
@@ -300,7 +304,7 @@ impl Native {
                 Err(_) if Instant::now() < until && child.try_wait().map_err(|e| e.to_string())?.is_none() => {
                     std::thread::sleep(Duration::from_millis(50));
                 }
-                Err(e) => break Err(format!("连接原生辅助程序失败：{e}")),
+                Err(e) => break Err(crate::trf!("连接原生辅助程序失败：{e}", "Could not connect to the native helper: {e}")),
             }
         };
         let _ = fs::remove_file(&token_path);
@@ -335,12 +339,12 @@ fn exchange(stream: &mut UnixStream, request: &Value) -> Result<Value, String> {
     stream.set_write_timeout(Some(TIMEOUT)).map_err(|e| e.to_string())?;
     writeln!(stream, "{request}").map_err(|e| e.to_string())?;
     let mut line = String::new();
-    BufReader::new(stream).take(MAX_RESPONSE + 1).read_line(&mut line).map_err(|e| format!("读取操作结果失败，操作可能已发生，请先重新观察：{e}"))?;
-    if line.len() as u64 > MAX_RESPONSE { return Err("操作结果超过 64 MB，请使用 --no-screenshot".into()); }
-    if line.is_empty() { return Err("辅助程序断开，操作结果未知；请先重新观察".into()); }
-    let response: Value = serde_json::from_str(&line).map_err(|e| format!("操作结果不完整或格式错误，请先重新观察窗口：{e}"))?;
-    if response["ok"].as_bool().is_none() { return Err("辅助程序返回的结果缺少状态".into()); }
-    if !response["id"].is_null() && response["id"] != request["id"] { return Err("操作结果编号不匹配".into()); }
+    BufReader::new(stream).take(MAX_RESPONSE + 1).read_line(&mut line).map_err(|e| crate::trf!("读取操作结果失败，操作可能已发生，请先重新观察：{e}", "Could not read the result; the action may have happened, observe again first: {e}"))?;
+    if line.len() as u64 > MAX_RESPONSE { return Err(crate::lang::tr("操作结果超过 64 MB，请使用 --no-screenshot", "The result is over 64 MB; use --no-screenshot").into()); }
+    if line.is_empty() { return Err(crate::lang::tr("辅助程序断开，操作结果未知；请先重新观察", "The helper disconnected and the result is unknown; observe again first").into()); }
+    let response: Value = serde_json::from_str(&line).map_err(|e| crate::trf!("操作结果不完整或格式错误，请先重新观察窗口：{e}", "The result is incomplete or malformed; observe the window again first: {e}"))?;
+    if response["ok"].as_bool().is_none() { return Err(crate::lang::tr("辅助程序返回的结果缺少状态", "The helper's result has no status").into()); }
+    if !response["id"].is_null() && response["id"] != request["id"] { return Err(crate::lang::tr("操作结果编号不匹配", "The result ID does not match the request").into()); }
     Ok(response)
 }
 
@@ -349,7 +353,7 @@ fn save_screenshot(response: &mut Value, home: &Path) -> Result<(), String> {
     let extension = match response["result"]["screenshot"]["format"].as_str() {
         None | Some("png") => "png",
         Some("jpeg") => "jpg",
-        Some(_) => return Err("截图格式无法识别".into()),
+        Some(_) => return Err(crate::lang::tr("截图格式无法识别", "Unknown screenshot format").into()),
     };
     let directory = home.join("screenshots");
     private_dir(&directory)?;
@@ -360,7 +364,7 @@ fn save_screenshot(response: &mut Value, home: &Path) -> Result<(), String> {
         .spawn().map_err(|e| e.to_string())?;
     decode.stdin.take().unwrap().write_all(encoded.as_bytes()).map_err(|e| e.to_string())?;
     let result = decode.wait_with_output().map_err(|e| e.to_string())?;
-    if !result.status.success() { return Err("截图解码失败".into()); }
+    if !result.status.success() { return Err(crate::lang::tr("截图解码失败", "Decoding the screenshot failed").into()); }
     let shot = response["result"]["screenshot"].as_object_mut().unwrap();
     shot.remove("data");
     shot.insert("path".into(), json!(path));

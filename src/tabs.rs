@@ -39,7 +39,10 @@ pub fn window_status_current_format() -> String {
 
 /// `shifu tally` 的输出：等批准和等回复各自的数量，带 tmux 颜色标记；都没有就是空。
 pub fn tally_text(approval: usize, reply: usize) -> String {
-    let parts: Vec<String> = [(approval, "yellow", "等你批准"), (reply, "brightblue", "等你回复")]
+    let parts: Vec<String> = [
+        (approval, "yellow", crate::lang::tr("等你批准", "Needs approval")),
+        (reply, "brightblue", crate::lang::tr("等你回复", "Needs reply")),
+    ]
         .into_iter()
         .filter(|(count, _, _)| *count > 0)
         .map(|(count, colour, label)| format!("#[fg={colour}]{label} {count}#[default]"))

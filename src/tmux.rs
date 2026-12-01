@@ -172,7 +172,7 @@ impl Tmux {
     pub fn exec_attach(&self) -> String {
         use std::os::unix::process::CommandExt;
         let err = self.command().args(["attach", "-t", &format!("={SESSION}")]).env_remove("TMUX").exec();
-        format!("无法 attach tmux: {err}")
+        crate::trf!("无法 attach tmux: {err}", "Could not attach tmux: {err}")
     }
 
     /// 全部窗格；服务没起时返回空表（所有窗格当作不存在）。A failed query also reads as empty here: use
@@ -231,15 +231,15 @@ impl Tmux {
         if self.run(["has-session", "-t", &format!("={SESSION}")]).is_ok() {
             // 服务已在跑：升级后配置变了就写回并重新载入，不用重启 tmux（agent 照跑）
             if fs::read_to_string(&self.conf).ok().as_deref() != Some(conf.as_str()) {
-                fs::write(&self.conf, &conf).map_err(|e| format!("写 {} 失败: {e}", self.conf.display()))?;
+                fs::write(&self.conf, &conf).map_err(|e| crate::trf!("写 {} 失败: {e}", "Could not write {}: {e}", self.conf.display()))?;
                 self.run(["source-file".to_string(), self.conf.to_string_lossy().to_string()])?;
             }
             return Ok(());
         }
         self.forget_lost_panes(None)?;
         let home = shifu_home();
-        fs::create_dir_all(&home).map_err(|e| format!("创建 {} 失败: {e}", home.display()))?;
-        fs::write(&self.conf, &conf).map_err(|e| format!("写 {} 失败: {e}", self.conf.display()))?;
+        fs::create_dir_all(&home).map_err(|e| crate::trf!("创建 {} 失败: {e}", "Could not create {}: {e}", home.display()))?;
+        fs::write(&self.conf, &conf).map_err(|e| crate::trf!("写 {} 失败: {e}", "Could not write {}: {e}", self.conf.display()))?;
 
         let mut cmd = self.server_command();
         cmd.args(["new-session", "-d", "-P", "-F", "#{pane_id}", "-s", SESSION, "-n", "home", "-c"]).arg(cwd);
@@ -279,16 +279,16 @@ fn server_env_changes(vars: &[(String, String)]) -> (Vec<String>, Option<String>
 
 fn crossterm_size() -> std::io::Result<(u16, u16)> {
     let (w, h) = ratatui::crossterm::terminal::size()?;
-    if w == 0 || h == 0 { Err(std::io::Error::other("终端大小为 0")) } else { Ok((w, h)) }
+    if w == 0 || h == 0 { Err(std::io::Error::other(crate::lang::tr("终端大小为 0", "The terminal size is 0"))) } else { Ok((w, h)) }
 }
 
 pub fn run_command(mut cmd: Command) -> Res<String> {
-    let out = cmd.output().map_err(|e| format!("无法运行 {:?}: {e}", cmd.get_program()))?;
+    let out = cmd.output().map_err(|e| crate::trf!("无法运行 {:?}: {e}", "Could not run {:?}: {e}", cmd.get_program()))?;
     if out.status.success() {
         Ok(String::from_utf8_lossy(&out.stdout).trim_end_matches('\n').to_string())
     } else {
         let err = String::from_utf8_lossy(&out.stderr);
-        Err(format!("{:?} 失败: {}", cmd.get_program(), err.trim()))
+        Err(crate::trf!("{:?} 失败: {}", "{:?} failed: {}", cmd.get_program(), err.trim()))
     }
 }
 
@@ -319,6 +319,7 @@ pub fn conf_text(shifu: &str, tmux_bin: &str) -> String {
     let tally = tmux_dq(&format!("#({} tally) ", sh_quote(shifu)));
     let tab = tmux_dq(&window_status_format());
     let tab_current = tmux_dq(&window_status_current_format());
+    let dir_prompt = crate::lang::tr("agent:,目录:", "agent:,folder:");
     format!(
         r##"set -g mouse on
 set -s escape-time 10
@@ -345,7 +346,7 @@ bind j run-shell {jump}
 bind s select-pane -t :.0
 bind -n MouseDown1Status select-window -t= \; set -gF @shifu_drag_src "#{{window_id}}" \; set -gF @shifu_drag_idx "#{{window_index}}"
 bind -n MouseDragEnd1Status run-shell {drag_end}
-bind n command-prompt -p "agent:,目录:" -I "claude,#{{pane_current_path}}" {new_binding}
+bind n command-prompt -p "{dir_prompt}" -I "claude,#{{pane_current_path}}" {new_binding}
 set-hook -g client-attached "resize-pane -t :.0 -x {SIDEBAR_WIDTH}"
 set-hook -g window-resized "resize-pane -t :.0 -x {SIDEBAR_WIDTH}"
 set-hook -g after-select-window "resize-pane -t :.0 -x {SIDEBAR_WIDTH}"

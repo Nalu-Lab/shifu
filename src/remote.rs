@@ -14,12 +14,17 @@ pub fn run(args: &[String]) -> Res<()> {
         });
     if !binary.is_file() {
         return Err(
-            "手机远程入口还没安装。请在 Shifu 项目中运行 bash scripts/install-remote.sh。".into(),
+            crate::lang::tr(
+                "手机远程入口还没安装。请在 Shifu 项目中运行 bash scripts/install-remote.sh。",
+                "The phone remote is not installed. Run bash scripts/install-remote.sh in the Shifu project.",
+            )
+            .into(),
         );
     }
     use std::os::unix::process::CommandExt;
-    Err(format!(
+    Err(crate::trf!(
         "启动远程入口失败: {}",
+        "Starting the remote failed: {}",
         Command::new(binary).args(args).exec()
     ))
 }

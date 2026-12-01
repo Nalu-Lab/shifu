@@ -63,7 +63,7 @@ const TYPED_LIMIT: usize = 200;
 fn pointer(text: &str, file: &Path) -> String {
     let first = text.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or("");
     let head: String = first.chars().take(60).collect();
-    format!("{head}…（全文在 {}，先读完再处理）", file.display())
+    crate::trf!("{head}…（全文在 {}，先读完再处理）", "{head}… (full text in {}; read all of it before acting)", file.display())
 }
 
 /// What the sender wrote, whether it was typed or saved to a file.

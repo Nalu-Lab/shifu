@@ -24,6 +24,16 @@ pub const NEW_USAGE: &str = "用法: shifu new <agent> [目录] [--focus] [-- �
   --focus   建好后切到它
   --        之后的参数原样交给 agent";
 
+pub const NEW_USAGE_EN: &str = "usage: shifu new <agent> [dir] [--focus] [-- extra args...]
+  <agent>   claude, codex or any command name
+  [dir]     defaults to the current directory
+  --focus   switch to it once it is up
+  --        arguments after it go to the agent as they are";
+
+fn new_usage() -> &'static str {
+    crate::lang::tr(NEW_USAGE, NEW_USAGE_EN)
+}
+
 /// `Ok(None)` 表示用户要看用法（-h / --help），调用方打印 [`NEW_USAGE`]，不建会话。
 pub fn parse_new(args: &[String]) -> Res<Option<NewArgs>> {
     let mut positional: Vec<String> = Vec::new();
@@ -39,23 +49,23 @@ pub fn parse_new(args: &[String]) -> Res<Option<NewArgs>> {
             "-h" | "--help" => return Ok(None),
             // 不认识的选项不能当成 agent 名或目录，否则会开出 help-<目录> 这样的会话
             a if a.starts_with('-') && a.len() > 1 => {
-                return Err(format!("shifu new 不认识选项 {a:?}；给 agent 的参数请放在 -- 后面\n{NEW_USAGE}"));
+                return Err(crate::trf!("shifu new 不认识选项 {a:?}；给 agent 的参数请放在 -- 后面\n{}", "shifu new does not know the option {a:?}; put arguments for the agent after --\n{}", new_usage()));
             }
             _ => positional.push(arg.clone()),
         }
     }
     let mut positional = positional.into_iter();
-    let agent = positional.next().filter(|a| !a.is_empty()).ok_or(NEW_USAGE)?;
+    let agent = positional.next().filter(|a| !a.is_empty()).ok_or(new_usage())?;
     let dir = positional.next().filter(|d| !d.is_empty());
     if let Some(extra_arg) = positional.next() {
-        return Err(format!("多余的参数 {extra_arg:?}；额外参数请放在 -- 后面"));
+        return Err(crate::trf!("多余的参数 {extra_arg:?}；额外参数请放在 -- 后面", "Extra argument {extra_arg:?}; put extra arguments after --"));
     }
     Ok(Some(NewArgs { agent, dir, focus, extra }))
 }
 
 /// 相对路径按当前目录解析，`~/` 展开；不存在就报错。
 fn resolve_dir(dir: Option<&str>) -> Res<PathBuf> {
-    let cwd = std::env::current_dir().map_err(|e| format!("取不到当前目录: {e}"))?;
+    let cwd = std::env::current_dir().map_err(|e| crate::trf!("取不到当前目录: {e}", "Cannot get the current directory: {e}"))?;
     let raw = match dir {
         None => return Ok(cwd),
         Some(d) => d,
@@ -65,17 +75,17 @@ fn resolve_dir(dir: Option<&str>) -> Res<PathBuf> {
         None => PathBuf::from(raw),
     };
     let full = cwd.join(expanded);
-    let canonical = full.canonicalize().map_err(|e| format!("目录 {} 不可用: {e}", full.display()))?;
-    if canonical.is_dir() { Ok(canonical) } else { Err(format!("{} 不是目录", canonical.display())) }
+    let canonical = full.canonicalize().map_err(|e| crate::trf!("目录 {} 不可用: {e}", "Directory {} is not usable: {e}", full.display()))?;
+    if canonical.is_dir() { Ok(canonical) } else { Err(crate::trf!("{} 不是目录", "{} is not a directory", canonical.display())) }
 }
 
 pub fn shifu_exe() -> Res<PathBuf> {
-    std::env::current_exe().and_then(|p| p.canonicalize()).map_err(|e| format!("找不到 shifu 自己的路径: {e}"))
+    std::env::current_exe().and_then(|p| p.canonicalize()).map_err(|e| crate::trf!("找不到 shifu 自己的路径: {e}", "Cannot find shifu's own path: {e}"))
 }
 
 pub fn cmd_new(args: &[String]) -> Res<()> {
     let Some(parsed) = parse_new(args)? else {
-        println!("{NEW_USAGE}");
+        println!("{}", new_usage());
         return Ok(());
     };
     // Read before anything is written into SHIFU_HOME: a home this version has not seen is judged by what is in it.
@@ -87,7 +97,7 @@ pub fn cmd_new(args: &[String]) -> Res<()> {
         // the app makes them, so the app can open it. The workbench layout here left it unopenable.
         let cfg = crate::app_session::cli_config();
         let name = crate::app_session::create_agent_with(&cfg, &parsed.agent, &dir.to_string_lossy(), None, None, &parsed.extra)?;
-        println!("已开 {name}，在 Shifu 窗口里打开它。");
+        println!("{}", crate::trf!("已开 {name}，在 Shifu 窗口里打开它。", "Started {name}; open it in the Shifu window."));
         return Ok(());
     }
     let shifu = shifu_exe()?;
@@ -133,13 +143,13 @@ pub fn cmd_new(args: &[String]) -> Res<()> {
     };
     drop((starting, launching));
     if let Err(e) = record_recent(&record.cwd) {
-        eprintln!("shifu: 最近目录没记上: {e}");
+        eprintln!("{}", crate::trf!("shifu: 最近目录没记上: {e}", "shifu: could not record the recent directory: {e}"));
     }
 
     if parsed.focus {
         tmux.run(["select-window", "-t", &window_id])?;
     } else {
-        println!("已开 {name}。运行 shifu 打开工作台。");
+        println!("{}", crate::trf!("已开 {name}。运行 shifu 打开工作台。", "Started {name}. Run shifu to open the workbench."));
     }
     Ok(())
 }
@@ -172,7 +182,7 @@ pub fn write_claude_hooks(kind: Kind, shifu: &str) -> Res<String> {
 fn write_status_script(file: &str, template: &str, shifu: &str) -> Res<String> {
     let path = shifu_home().join(file);
     if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir).map_err(|e| format!("建 {} 失败: {e}", dir.display()))?;
+        std::fs::create_dir_all(dir).map_err(|e| crate::trf!("建 {} 失败: {e}", "Creating {} failed: {e}", dir.display()))?;
     }
     crate::app_session::write_atomic(&path, &status_script(template, shifu))?;
     Ok(path.to_string_lossy().to_string())
@@ -188,17 +198,17 @@ fn install_antigravity_hooks(shifu: &str) -> Res<String> {
     let user = match std::fs::read_to_string(&path) {
         Ok(text) => text,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
-        Err(e) => return Err(format!("读 {} 失败: {e}", path.display())),
+        Err(e) => return Err(crate::trf!("读 {} 失败: {e}", "Reading {} failed: {e}", path.display())),
     };
     if let Some(text) = antigravity_config(&user, shifu)? {
-        std::fs::create_dir_all(&dir).map_err(|e| format!("建 {} 失败: {e}", dir.display()))?;
+        std::fs::create_dir_all(&dir).map_err(|e| crate::trf!("建 {} 失败: {e}", "Creating {} failed: {e}", dir.display()))?;
         let backup = dir.join("hooks.json.before-shifu");
         if !user.is_empty() && !backup.exists() {
-            std::fs::write(&backup, &user).map_err(|e| format!("备份 {} 失败: {e}", path.display()))?;
+            std::fs::write(&backup, &user).map_err(|e| crate::trf!("备份 {} 失败: {e}", "Backing up {} failed: {e}", path.display()))?;
         }
         let tmp = dir.join(format!("hooks.json.shifu-{}.tmp", std::process::id()));
         std::fs::write(&tmp, text).and_then(|_| std::fs::rename(&tmp, &path))
-            .map_err(|e| format!("写 {} 失败: {e}", path.display()))?;
+            .map_err(|e| crate::trf!("写 {} 失败: {e}", "Writing {} failed: {e}", path.display()))?;
     }
     Ok(path.to_string_lossy().to_string())
 }
@@ -216,15 +226,15 @@ fn install_kimi_hooks(shifu: &str) -> Res<String> {
     let user = match std::fs::read_to_string(&path) {
         Ok(text) => text,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
-        Err(e) => return Err(format!("读 {shown} 失败: {e}")),
+        Err(e) => return Err(crate::trf!("读 {shown} 失败: {e}", "Reading {shown} failed: {e}")),
     };
     if let Some(text) = kimi_config(&user, shifu)? {
         let backup = dir.join("config.toml.before-shifu");
         if !user.is_empty() && !backup.exists() {
-            std::fs::write(&backup, &user).map_err(|e| format!("备份 {shown} 失败: {e}"))?;
+            std::fs::write(&backup, &user).map_err(|e| crate::trf!("备份 {shown} 失败: {e}", "Backing up {shown} failed: {e}"))?;
         }
-        std::fs::create_dir_all(&dir).map_err(|e| format!("建 {} 失败: {e}", dir.display()))?;
-        std::fs::write(&path, text).map_err(|e| format!("写 {shown} 失败: {e}"))?;
+        std::fs::create_dir_all(&dir).map_err(|e| crate::trf!("建 {} 失败: {e}", "Creating {} failed: {e}", dir.display()))?;
+        std::fs::write(&path, text).map_err(|e| crate::trf!("写 {shown} 失败: {e}", "Writing {shown} failed: {e}"))?;
     }
     Ok(path.to_string_lossy().to_string())
 }
@@ -251,7 +261,7 @@ pub fn open_agent_window(tmux: &Tmux, shifu: &str, record: &Agent, launch: &str)
     ])?;
     let (window_id, pane_id) = match created.split_once(' ') {
         Some((w, p)) => (w.to_string(), p.to_string()),
-        None => return Err(format!("tmux new-window 输出看不懂: {created:?}")),
+        None => return Err(crate::trf!("tmux new-window 输出看不懂: {created:?}", "Cannot make sense of tmux new-window's output: {created:?}")),
     };
 
     let finish = || -> Res<()> {
@@ -279,7 +289,7 @@ pub fn open_agent_window(tmux: &Tmux, shifu: &str, record: &Agent, launch: &str)
                 agent::save(&Agent { pane_id: None, window_id: None, status: Status::Exited, status_since: now_secs(), ..current })?;
             }
         }
-        return Err(format!("agent 窗口没建好（命令可能一启动就退出了）: {e}"));
+        return Err(crate::trf!("agent 窗口没建好（命令可能一启动就退出了）: {e}", "The agent window was not set up (the command may have exited right after starting): {e}"));
     }
     Ok((window_id, pane_id))
 }
@@ -290,7 +300,7 @@ pub(crate) fn write_report(write: impl FnOnce(&mut io::StdoutLock<'_>) -> io::Re
     match write(&mut out).and_then(|()| out.flush()) {
         Ok(()) => Ok(()),
         Err(error) if error.kind() == io::ErrorKind::BrokenPipe => Ok(()),
-        Err(error) => Err(format!("写出会话列表失败：{error}")),
+        Err(error) => Err(crate::trf!("写出会话列表失败：{error}", "Writing the session list failed: {error}")),
     }
 }
 
@@ -301,7 +311,7 @@ pub fn cmd_ls() -> Res<()> {
     }
     write_report(|out| {
         if agents.is_empty() {
-            return writeln!(out, "还没有 agent。用 shifu new claude 开一个。");
+            return writeln!(out, "{}", crate::lang::tr("还没有 agent。用 shifu new claude 开一个。", "No agents yet. Start one with shifu new claude."));
         }
         let panes = Tmux::from_env().panes();
         let now = now_secs();
@@ -326,7 +336,7 @@ pub fn cmd_jump() -> Res<()> {
     match entries.iter().find(|e| e.status.is_waiting()) {
         Some(entry) => actions::jump(&tmux, entry.window.as_deref(), &entry.agent),
         None => {
-            let message = "没有在等你的 agent";
+            let message = crate::lang::tr("没有在等你的 agent", "No agent is waiting for you");
             if tmux.run(["display-message", message]).is_err() {
                 println!("{message}");
             }
@@ -347,9 +357,9 @@ pub fn cmd_tally() -> Res<()> {
 /// `shifu act <动作> <名字>`：菜单和按键共用的动作入口。
 pub fn cmd_act(args: &[String]) -> Res<()> {
     let (Some(action), Some(name), None) = (args.first(), args.get(1), args.get(3)) else {
-        return Err("用法: shifu act jump|right|below|own|even|finder|resume|close <名字> [页]".to_string());
+        return Err(crate::lang::tr("用法: shifu act jump|right|below|own|even|finder|resume|close <名字> [页]", "usage: shifu act jump|right|below|own|even|finder|resume|close <name> [page]").to_string());
     };
-    let action = Action::parse(action).ok_or_else(|| format!("不认识的动作 {action:?}"))?;
+    let action = Action::parse(action).ok_or_else(|| crate::trf!("不认识的动作 {action:?}", "Unknown action {action:?}"))?;
     let tmux = Tmux::from_env();
     let shifu = shifu_exe()?.to_string_lossy().to_string();
     // 菜单会把打开它的那一页带进来；命令行直接调用时才去问 tmux 当前页
@@ -362,13 +372,13 @@ pub fn cmd_act(args: &[String]) -> Res<()> {
 
 pub fn cmd_open() -> Res<()> {
     let tmux = Tmux::from_env();
-    let cwd = std::env::current_dir().map_err(|e| format!("取不到当前目录: {e}"))?;
+    let cwd = std::env::current_dir().map_err(|e| crate::trf!("取不到当前目录: {e}", "Cannot get the current directory: {e}"))?;
     {
         let _starting = tmux.start_lock()?;
         tmux.ensure_session(&cwd, &shifu_exe()?)?;
     }
     if tmux.inside() {
-        println!("已经在 Shifu 里了。prefix j 跳到等你的 agent，prefix n 新建。");
+        println!("{}", crate::lang::tr("已经在 Shifu 里了。prefix j 跳到等你的 agent，prefix n 新建。", "Already in Shifu. prefix j jumps to a waiting agent, prefix n starts a new one."));
         return Ok(());
     }
     Err(tmux.exec_attach())

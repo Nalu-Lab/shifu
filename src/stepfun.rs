@@ -17,7 +17,10 @@ pub fn runtime_path() -> PathBuf {
 pub fn run(args: &[String]) -> Res<()> {
     let runtime = runtime_path();
     if !runtime.is_file() {
-        return Err("StepFun 会话引擎尚未准备，请按 integrations/stepfun/README.md 配置 Pi 0.73.1".into());
+        return Err(crate::lang::tr(
+            "StepFun 会话引擎尚未准备，请按 integrations/stepfun/README.md 配置 Pi 0.73.1",
+            "The StepFun session engine is not set up yet; configure Pi 0.73.1 as integrations/stepfun/README.md says",
+        ).into());
     }
     let executable = std::env::current_exe().map_err(|e| e.to_string())?;
     if std::env::var_os("STEP_API_KEY").is_none_or(|key| key.is_empty()) {
@@ -43,7 +46,7 @@ pub fn run(args: &[String]) -> Res<()> {
         .env("SHIFU_STEPFUN_BIN", executable);
     if !args.iter().any(|a| a == "--session") {
         if let Ok(id) = std::env::var("SHIFU_ID") {
-            if !is_safe_name(&id) { return Err("SHIFU_ID 不是合法名字".into()); }
+            if !is_safe_name(&id) { return Err(crate::lang::tr("SHIFU_ID 不是合法名字", "SHIFU_ID is not a valid name").into()); }
             cmd.arg("--session").arg(sessions.join(format!("{id}.jsonl")));
         }
     }
@@ -60,6 +63,6 @@ fn execute(mut cmd: Command) -> Res<()> {
     #[cfg(not(unix))]
     {
         let status = cmd.status().map_err(|e| e.to_string())?;
-        if status.success() { Ok(()) } else { Err(format!("StepFun 退出: {status}")) }
+        if status.success() { Ok(()) } else { Err(crate::trf!("StepFun 退出: {status}", "StepFun exited: {status}")) }
     }
 }

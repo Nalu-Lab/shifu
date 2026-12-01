@@ -116,33 +116,44 @@ pub fn classify_with(agent: &Agent, status: Option<i32>, screen: &str, users: &[
         || (spec.is_some_and(|s| s.launch == Launch::Shifu) && text.contains("(os error 2)"));
     if not_found {
         let command = spec.and_then(|s| s.install_command).map(str::to_string);
-        let how = if command.is_some() { "在终端里运行下面的命令装好" } else { "按安装说明装好" };
+        let how = if command.is_some() {
+            crate::lang::tr("在终端里运行下面的命令装好", "Install it by running the command below in a terminal")
+        } else {
+            crate::lang::tr("按安装说明装好", "Install it as its install guide says")
+        };
         return LaunchFailure {
             reason: Reason::NotFound,
-            message: format!("没找到 {program} 命令，{label} 可能还没装。{how}，再点「重试」。"),
+            message: crate::trf!("没找到 {program} 命令，{label} 可能还没装。{how}，再点「重试」。", "The {program} command was not found; {label} may not be installed. {how}, then click \"Retry\"."),
             command, install_url, output,
         };
     }
     if LOGIN_WORDS.iter().any(|w| text.contains(w)) {
         let command = spec.and_then(|s| s.login_command).map(str::to_string);
-        let how = if command.is_some() { "在终端里运行下面的命令登录" } else { "按它的提示登录" };
+        let how = if command.is_some() {
+            crate::lang::tr("在终端里运行下面的命令登录", "Log in by running the command below in a terminal")
+        } else {
+            crate::lang::tr("按它的提示登录", "Log in as it asks")
+        };
         return LaunchFailure {
             reason: Reason::Login,
-            message: format!("{label} 好像还没登录。{how}，再点「重试」。"),
+            message: crate::trf!("{label} 好像还没登录。{how}，再点「重试」。", "{label} does not seem to be logged in. {how}, then click \"Retry\"."),
             command, install_url, output,
         };
     }
     if let Some(version) = node_version(&output) {
         return LaunchFailure {
             reason: Reason::Node,
-            message: format!("{label} 在 Node.js {version} 上出错退出了，常见原因是 Node.js 版本太旧。升级 Node.js 后再点「重试」。"),
+            message: crate::trf!(
+                "{label} 在 Node.js {version} 上出错退出了，常见原因是 Node.js 版本太旧。升级 Node.js 后再点「重试」。",
+                "{label} failed and exited on Node.js {version}; usually that Node.js is too old. Upgrade Node.js, then click \"Retry\".",
+            ),
             command: None, install_url, output,
         };
     }
-    let code = status.map(|c| format!("（退出码 {c}）")).unwrap_or_default();
+    let code = status.map(|c| crate::trf!("（退出码 {c}）", " (exit code {c})")).unwrap_or_default();
     LaunchFailure {
         reason: Reason::Other,
-        message: format!("{label} 启动后马上退出了{code}。下面是它最后的输出。"),
+        message: crate::trf!("{label} 启动后马上退出了{code}。下面是它最后的输出。", "{label} exited right after starting{code}. Its last output is below."),
         command: None, install_url, output,
     }
 }

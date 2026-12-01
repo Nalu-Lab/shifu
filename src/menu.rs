@@ -32,9 +32,9 @@ fn recent_path() -> std::path::PathBuf {
 pub fn load_recent() -> Res<Vec<String>> {
     let path = recent_path();
     match std::fs::read_to_string(&path) {
-        Ok(text) => serde_json::from_str(&text).map_err(|e| format!("{} 格式不对: {e}", path.display())),
+        Ok(text) => serde_json::from_str(&text).map_err(|e| crate::trf!("{} 格式不对: {e}", "{} is malformed: {e}", path.display())),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
-        Err(e) => Err(format!("读 {} 失败: {e}", path.display())),
+        Err(e) => Err(crate::trf!("读 {} 失败: {e}", "Could not read {}: {e}", path.display())),
     }
 }
 
@@ -43,9 +43,9 @@ pub fn record_recent(dir: &str) -> Res<()> {
     let list = push_recent(&load_recent().unwrap_or_default(), dir);
     let path = recent_path();
     let tmp = path.with_extension(format!("json.{}.tmp", std::process::id()));
-    let text = serde_json::to_string_pretty(&list).map_err(|e| format!("序列化失败: {e}"))?;
-    std::fs::write(&tmp, text).map_err(|e| format!("写 {} 失败: {e}", tmp.display()))?;
-    std::fs::rename(&tmp, &path).map_err(|e| format!("改名到 {} 失败: {e}", path.display()))
+    let text = serde_json::to_string_pretty(&list).map_err(|e| crate::trf!("序列化失败: {e}", "Could not serialize: {e}"))?;
+    std::fs::write(&tmp, text).map_err(|e| crate::trf!("写 {} 失败: {e}", "Could not write {}: {e}", tmp.display()))?;
+    std::fs::rename(&tmp, &path).map_err(|e| crate::trf!("改名到 {} 失败: {e}", "Could not rename to {}: {e}", path.display()))
 }
 
 fn base_name(dir: &str) -> &str {
@@ -79,11 +79,11 @@ pub fn new_menu(shifu: &str, base_dir: &str, recent: &[String]) -> Vec<MenuItem>
     let initial = if menu_safe(base_dir) { base_dir } else { "" };
     let prompt = format!(
         "command-prompt -p {} -I {} {}",
-        tmux_dq("agent:,目录:"),
+        tmux_dq(crate::lang::tr("agent:,目录:", "agent:,folder:")),
         tmux_dq(&format!("claude,{initial}")),
         tmux_dq(&new_prompt_template(shifu))
     );
-    items.push(item("其他目录…".to_string(), "o", prompt));
+    items.push(item(crate::lang::tr("其他目录…", "Other folder…").to_string(), "o", prompt));
     items
 }
 
@@ -93,18 +93,18 @@ pub fn new_menu(shifu: &str, base_dir: &str, recent: &[String]) -> Vec<MenuItem>
 pub fn agent_menu(shifu: &str, name: &str, exited: bool, page: &str) -> Vec<MenuItem> {
     let act = |action: &str| run_shell(&format!("{} act {action} {name} {page}", sh_quote(shifu)));
     let mut items = vec![
-        item("跳过去".to_string(), "j", act("jump")),
-        item("并排到右边".to_string(), "v", act("right")),
-        item("并排到下面".to_string(), "b", act("below")),
-        item("单独成页".to_string(), "u", act("own")),
-        item("平均排列".to_string(), "=", act("even")),
-        item("在 Finder 打开".to_string(), "o", act("finder")),
+        item(crate::lang::tr("跳过去", "Jump to").to_string(), "j", act("jump")),
+        item(crate::lang::tr("并排到右边", "Split right").to_string(), "v", act("right")),
+        item(crate::lang::tr("并排到下面", "Split below").to_string(), "b", act("below")),
+        item(crate::lang::tr("单独成页", "Own page").to_string(), "u", act("own")),
+        item(crate::lang::tr("平均排列", "Even out").to_string(), "=", act("even")),
+        item(crate::lang::tr("在 Finder 打开", "Open in Finder").to_string(), "o", act("finder")),
     ];
     if exited {
-        items.push(item("恢复会话".to_string(), "R", act("resume")));
+        items.push(item(crate::lang::tr("恢复会话", "Resume session").to_string(), "R", act("resume")));
     }
     items.push(item(String::new(), "", String::new()));
-    items.push(item("关闭".to_string(), "X", act("close")));
+    items.push(item(crate::lang::tr("关闭", "Close").to_string(), "X", act("close")));
     items
 }
 

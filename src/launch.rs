@@ -112,7 +112,7 @@ const KIMI_EVENTS: [&str; 10] = [
 /// user's own file: `user` (may be empty) with any earlier Shifu hooks replaced by the current ones, their own
 /// hooks kept. `None` when the file already has exactly these. Outside Shifu the hooks do nothing (no SHIFU_ID).
 pub fn kimi_config(user: &str, shifu: &str) -> Result<Option<String>, String> {
-    let mut table: toml::Table = user.parse().map_err(|e| format!("Kimi 的 config.toml 读不懂: {e}"))?;
+    let mut table: toml::Table = user.parse().map_err(|e| crate::trf!("Kimi 的 config.toml 读不懂: {e}", "Cannot read Kimi's config.toml: {e}"))?;
     let existing = match table.remove("hooks") {
         Some(toml::Value::Array(own)) => own,
         _ => Vec::new(),
@@ -150,9 +150,9 @@ fn kimi_hooks(shifu: &str) -> Vec<toml::Value> {
 /// mode (`SHIFU_ID` plus `ANTIGRAVITY_BYPASS_ENV` from the agent table); everywhere else Antigravity asks as usual.
 pub fn antigravity_config(user: &str, shifu: &str) -> Result<Option<String>, String> {
     let mut config: Value = if user.trim().is_empty() { json!({}) } else {
-        serde_json::from_str(user).map_err(|e| format!("Antigravity 的 hooks.json 读不懂: {e}"))?
+        serde_json::from_str(user).map_err(|e| crate::trf!("Antigravity 的 hooks.json 读不懂: {e}", "Cannot read Antigravity's hooks.json: {e}"))?
     };
-    let groups = config.as_object_mut().ok_or("Antigravity 的 hooks.json 必须是 JSON 对象")?;
+    let groups = config.as_object_mut().ok_or(crate::lang::tr("Antigravity 的 hooks.json 必须是 JSON 对象", "Antigravity's hooks.json must be a JSON object"))?;
     let mut group = serde_json::Map::new();
     for event in ["SessionStart", "PreInvocation", "PreToolUse", "PostToolUse", "Stop"] {
         let response = if event == "PreToolUse" {
