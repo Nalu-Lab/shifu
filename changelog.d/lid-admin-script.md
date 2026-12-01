@@ -1,2 +1,0 @@
-- 合盖模式首次授权更安全：管理员权限执行的设置脚本不再先写到 `~/.shifu/app/` 里的文件，而是直接把内置脚本内容交给系统授权窗口，等待你输入密码期间别的程序无法改动它；授权窗口和结果与以前相同。
-- Lid-closed mode's one-time permission is safer: the setup script run with administrator rights is no longer written to a file in `~/.shifu/app/` first. The built-in script text goes straight to the macOS admin prompt, so nothing else can change it while the prompt waits. The prompt and the result are the same as before.

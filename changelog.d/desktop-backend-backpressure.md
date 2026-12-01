@@ -1,2 +1,0 @@
-- 终端狂刷输出时 App 不再越吃越多内存、也不会把界面拖卡：输出会等终端跟上再继续；卡住的终端不再挡住侧栏状态和排队消息；新建对话、读大文件、查用量等改在后台做，不占界面线程；另修了全屏和通知里两处不安全的系统调用。只需更新 App。
-- A terminal flooding output no longer grows the app's memory or stalls the window: output waits for the terminal to catch up. A stuck terminal no longer holds up sidebar status and queued messages; starting conversations, reading large files, plan limits and similar work now run in the background instead of on the window's thread; and two unsafe system calls in full screen and notifications are fixed. Needs only the app updated.

@@ -2,9 +2,26 @@
 
 [回到 Shifu](../README.md)　[English](#english)
 
+## 0.4.14 预发布 · 2026-12-01
+
+0.4.13 没有单独发布，这一版也包含它的全部改动（更多命令是英文、排队的长消息存成文件、`shifu remote` 用 App 自带的远程入口，详见 0.4.13 的说明）。
+
+- 先知道这两点：`shifu web` 的任务页不再能打开本机和内网地址（回环、私网、云元数据等；重定向、页面里的请求和解析到内网的域名同样被拦），确实要打开本机页面时，在启动 `shifu web serve` 时用 `SHIFU_WEB_ALLOW_LOCAL` 或 `--allow-local` 写明放行的主机或「主机:端口」（[示例](WEB-POOL.md#本机与内网地址)）；两者只在服务启动时读取，给 `open` 加参数或服务启动后再设环境变量，不会改变正在运行的服务。权限设置损坏、读不出来或值不认识时，Agent 改为按它们自己的方式请你确认，不再按免确认启动。
+- `shifu remote` 也跟着语言走：帮助、提示、报错，以及它给管理页、手机页和 App 的提示，按设置里选的语言（settings.json 的 `language`），没选时按 App 记下的 Mac 系统语言显示，英文 Mac 上不再是中文；`--json` 等数据不变。正在运行的远程入口保持启动时的语言，重启它才会跟上。`shifu remote link` 显示实际的管理页端口。在普通终端里直接运行 `shifu`（没设 `SHIFU_HOME`）没选语言时，也按 App 记下的系统语言。
+- 远程连接更稳：一台卡住的设备不再拖住同一台 Mac 的其他设备，Mac 睡眠或换网络后马上接回，掉线的设备立即让出名额；`shifu remote serve` 和中继收到 SIGTERM 时正常退出。
+- App 更顺：终端狂刷输出时不再越吃越多内存、拖卡窗口；新建对话、读大文件、查用量改在后台做；子进程超时会被结束回收，不再卡住或留下僵尸进程。
+- 文件更安全：名为 .md 的符号链接指向非 Markdown 文件时，编辑器拒绝保存（指向另一个 Markdown 文件的照常写入目标）；同一个运行中的 Shifu 里，基于同一原文的两次修改只保存一次，另一次提示文件已被修改（分开运行的两个 Shifu 仍可能都显示保存成功）；崩溃留下的临时文件不再让保存失败；拖入的文件上限 100 MB；对话记录、设置和配置都整份写入。
+- 预览网页更安全：在 Shifu 里打开的 HTML 仍能跑自己的脚本和样式，但读不到电脑上的其他文件，也碰不到 Shifu 窗口；用脚本读取同目录数据文件的页面可能显示不全，请用默认程序打开。后台终端不能再借 OSC 52 改写剪贴板。
+- 名字里带引号、`$`、`;` 的文件夹或对话不会再截断或执行命令；对话名统一检查，文件夹名只差 `.` 和 `_` 的两个对话不再共用一个 tmux 会话。这两项要 App 和命令行一起更新：在终端里另装过 `shifu` 的，请也换成新包里的。
+- `shifu ask` 不会再读到写了一半的答复，也不会弄丢恰好在超时前后送来的答复。`shifu web` 的网页任务池并发打开不再超额，卡住的页面按时失败、断开后会重连。
+- 合盖模式首次授权时，管理员脚本直接交给系统授权窗口，不再先写到可被改动的文件里。应用内更新源不会再被退回旧版本。
+- 0.4.4 及之后的版本可以在 App 里直接更新到这一版。从 0.4.7 起签名相同，授权全部保留；从 0.4.4–0.4.6 更新过来时，Computer Use 助手要在「系统设置 → 隐私与安全性」里重新打开「辅助功能」和「屏幕录制」，macOS 也可能再问一次桌面等文件夹的访问；反复弹出时见 [macOS 权限说明](MACOS-PERMISSIONS.md)。
+
+本包由 GitHub 云端从公开源码构建，用 Apple 开发者证书签名并经 Apple 公证；构建来源见包内 BUILD-INFO.json。
+
 ## 0.4.13 预发布 · 2026-11-30
 
-- 英文系统的 Mac 上，更多命令是英文了：`shifu help`，以及 `new`、`act` 和终端工作台（侧栏、菜单、标签）、`find`、`computer`、`browser`、`web`（包括它的网页任务池，每个请求按调用方的语言回复）、`workspace` 的用法、报错和给 Agent 的指南。`shifu remote` 的帮助和提示来自单独的远程入口，暂时还是中文。Shifu 用来识别屏幕内容和 App 读取的文字保持不变。
+- 英文系统的 Mac 上，更多命令是英文了：`shifu help`，以及 `new`、`act` 和终端工作台（侧栏、菜单、标签）、`find`、`computer`、`browser`、`web`（包括它的网页任务池，每个请求按调用方的语言回复）、`workspace` 的用法、报错和给 Agent 的指南。`shifu remote` 从 0.4.14 起也是英文。Shifu 用来识别屏幕内容和 App 读取的文字保持不变。
 - 排队发给对话的长消息会存成文件，输入框里只放一行指向它的说明；这行说明在中英文下都保证够短，消息编号很长时文件名也会缩短，不会覆盖别的消息。
 - `shifu remote …` 直接用 App 自带的远程入口（包括它的网页），不用再从源码安装；通过链接调用的 `shifu` 也能找到所在的 App。
 - 0.4.4 及之后的版本可以在 App 里直接更新到这一版。从 0.4.7 起签名相同，授权全部保留；从 0.4.4–0.4.6 更新过来时，Computer Use 助手要在「系统设置 → 隐私与安全性」里重新打开「辅助功能」和「屏幕录制」，macOS 也可能再问一次桌面等文件夹的访问；反复弹出时见 [macOS 权限说明](MACOS-PERMISSIONS.md)。
@@ -271,9 +288,26 @@ Finder 的独立改名输入框现已可读取、输入并提交；操作结果�
 
 ## English
 
+### 0.4.14 preview · December 1, 2026
+
+0.4.13 was not published on its own, so this version includes all of it too (more of the CLI in English, long queued messages saved to a file, `shifu remote` using the app's own gateway; details under 0.4.13).
+
+- Two things to know first: `shifu web` task pages can no longer open local or internal addresses (loopback, private ranges, cloud metadata and the like; redirects, in-page requests and names that resolve inward are blocked too). To open a local page on purpose, name the allowed host or host:port when starting `shifu web serve`, with `SHIFU_WEB_ALLOW_LOCAL` or `--allow-local` ([example](WEB-POOL.md#本机与内网地址)); both are read only when the service starts, so passing the flag to `open` or setting the variable after the service started does not change a running service. And a damaged, unreadable or unknown permissions setting now starts agents with their own approval prompts instead of skipping them.
+- `shifu remote` follows the language too: its help, messages and errors, and what it tells the management page, the phone page and the app, use the language chosen in Shifu's settings (`language` in settings.json), else the Mac language the app recorded, so an English Mac no longer gets Chinese; data such as `--json` is unchanged. A running remote gateway keeps the language it started with until it restarts. `shifu remote link` shows the management page's actual port. `shifu` run from an ordinary terminal (no `SHIFU_HOME`) with no language chosen also follows the Mac language the app recorded.
+- Remote connections hold up better: one stalled viewer no longer holds up the others on the same Mac, a Mac back from sleep or a network change reconnects at once, and a dropped viewer frees its slot right away; `shifu remote serve` and the relay exit cleanly on SIGTERM.
+- A smoother app: a terminal flooding output no longer grows memory or stalls the window; starting conversations, reading large files and plan limits run in the background; a child process that times out is killed and reaped instead of hanging or leaving zombies.
+- Safer files: the editor refuses to save through a `.md` symlink whose target is not Markdown (a link to another Markdown file still writes to its target); within one running Shifu, of two edits made from the same original only one saves and the other reports the file changed (two separate Shifu processes can both report success); a temp file left by a crash no longer makes saves fail; dropped files are capped at 100 MB; conversation records, settings and configs are written whole.
+- Safer page previews: an HTML file opened in Shifu still runs its own scripts and styles, but can no longer read other files on the Mac or reach the Shifu window; pages whose scripts load data files from their folder may not fully work, so open those with the default app. Background terminals can no longer overwrite the clipboard through OSC 52.
+- Folder or conversation names with quotes, `$` or `;` no longer break out of commands; conversation names are checked one way everywhere, and two conversations in folders whose names differ only by `.` and `_` no longer share a tmux session. These two need the app and the CLI updated together: if you installed `shifu` for the terminal, replace it with the one in the new package.
+- `shifu ask` no longer reads a half-written answer or loses one that arrives right around its timeout. The `shifu web` task pool no longer overbooks concurrent opens, a stuck page fails in time, and a dropped browser connection is retried.
+- Lid-closed mode's one-time permission hands its admin script straight to the macOS prompt instead of a file that could be changed first. The in-app update feed can no longer be moved back to an older release.
+- 0.4.4 and later can update to this version from inside the app. From 0.4.7 on the signature is the same and every permission is kept; coming from 0.4.4–0.4.6, turn Accessibility and Screen Recording back on for the Computer Use helper in System Settings → Privacy & Security, and macOS may ask again for folders such as Desktop. If the prompts keep coming, see [macOS permissions across updates](MACOS-PERMISSIONS.md).
+
+Built by GitHub from the public source, signed with Apple's Developer ID and notarized by Apple; see BUILD-INFO.json in the package.
+
 ### 0.4.13 preview · November 30, 2026
 
-- On a Mac set to English, more of the CLI is English: `shifu help`, and the usage, errors and agent guides of `new`, `act` and the terminal workbench (sidebar, menus, tabs), `find`, `computer`, `browser`, `web` (its web task pool answers each request in its caller's language) and `workspace`. `shifu remote`'s help and messages come from the separate remote gateway and are still Chinese for now. Text Shifu matches on screen or the app reads back stays as it is.
+- On a Mac set to English, more of the CLI is English: `shifu help`, and the usage, errors and agent guides of `new`, `act` and the terminal workbench (sidebar, menus, tabs), `find`, `computer`, `browser`, `web` (its web task pool answers each request in its caller's language) and `workspace`. `shifu remote` is English too from 0.4.14 on. Text Shifu matches on screen or the app reads back stays as it is.
 - A long message queued for a conversation is saved to a file, and only a one-line pointer to it goes into the input box. That line now stays short in both languages, and a very long message id gets a short file name that never replaces another message's.
 - `shifu remote …` uses the remote gateway the app carries (and its web pages), with no install from source; a `shifu` reached through a link still finds its app.
 - 0.4.4 and later can update to this version from inside the app. From 0.4.7 on the signature is the same and every permission is kept; coming from 0.4.4–0.4.6, turn Accessibility and Screen Recording back on for the Computer Use helper in System Settings → Privacy & Security, and macOS may ask again for folders such as Desktop. If the prompts keep coming, see [macOS permissions across updates](MACOS-PERMISSIONS.md).

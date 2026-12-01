@@ -1,2 +1,0 @@
-- 编辑器不再通过 .md 符号链接改写非 Markdown 文件；同时保存或崩溃留下的临时文件不再让保存一直失败，同一文件的两次同时修改只会保存一次，另一次提示文件已被修改；拖入的文件上限 100 MB（读取前就拒绝），同一秒拖入的同名文件不再互相覆盖。
-- The editor no longer overwrites a non-Markdown file through a .md symlink; concurrent saves or a temp file left by a crash no longer make saves fail, and of two edits to the same file saved at once only one lands while the other reports the file changed; dropped files are capped at 100 MB (refused before they are read), and same-name drops in the same second no longer overwrite each other.
