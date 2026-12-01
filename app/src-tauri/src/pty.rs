@@ -35,6 +35,13 @@ struct Started {
     flow: Arc<Flow>,
 }
 
+/// What the output pump of a registered attachment needs.
+struct Pumped {
+    reader: Box<dyn Read + Send>,
+    child: Box<dyn portable_pty::Child + Send + Sync>,
+    flow: Arc<Flow>,
+}
+
 fn reap(child: &mut Box<dyn portable_pty::Child + Send + Sync>) {
     if let Err(e) = child.kill() {
         eprintln!("shifu-app: ending an unregistered terminal client: {e}");
@@ -59,8 +66,9 @@ pub struct Ptys {
     next_id: Arc<AtomicU32>,
     sessions: Arc<Mutex<HashMap<u32, Arc<Session>>>>,
     inputs: Arc<Mutex<HashMap<String, Arc<PaneGate>>>>,
-    /// The page instance whose attachments are live. A reloaded page is a new instance.
-    owner: Arc<Mutex<Option<String>>>,
+    /// The page instance whose attachments are live, with when its document's navigation started. A reloaded page
+    /// is a new instance with a later start.
+    owner: Arc<Mutex<Option<(String, f64)>>>,
 }
 
 impl Ptys {
@@ -75,8 +83,7 @@ impl Ptys {
         pane: &str,
         owner: &str,
     ) -> Result<u32, String> {
-        let Started { session, reader, mut child, flow } = self.start(program, args, size, cwd, env, pane, owner)?;
-        let id = self.register(owner, session, &mut child)?;
+        let (id, Pumped { reader, mut child, flow }) = self.register(owner, self.start(program, args, size, cwd, env, pane, owner)?)?;
         let sessions = Arc::clone(&self.sessions);
         std::thread::spawn(move || {
             pump_output(reader, &flow, |data, seq| {
@@ -149,33 +156,46 @@ impl Ptys {
     }
 
     /// Registers a started attachment if `owner` is still the current page, deciding under the lock `claim` takes,
-    /// so a reload either retires it or refuses it, never both or neither. Refused: its client is killed and reaped
-    /// (no second client, no zombie) and the old page, which is gone, gets an error nobody reads.
-    fn register(&self, owner: &str, session: Session, child: &mut Box<dyn portable_pty::Child + Send + Sync>) -> Result<u32, String> {
+    /// so a reload either retires it or refuses it, never both or neither. Refused: every handle on its PTY (the
+    /// master, the input writer, the output reader) is closed first, then its client is killed and reaped, so no
+    /// second client or zombie is left and the worker never waits on a client blocked writing to a PTY nobody
+    /// reads; the old page, which is gone, gets an error nobody reads. Registered: the session is in the registry
+    /// and the rest is handed back for the output pump.
+    fn register(&self, owner: &str, started: Started) -> Result<(u32, Pumped), String> {
         let current = self.owner.lock().unwrap();
         // Before any page has claimed (tests, a page whose claim failed) the attachment is taken as it is.
-        if current.as_deref().is_some_and(|current| current != owner) {
+        if current.as_ref().is_some_and(|(current, _)| current != owner) {
             drop(current);
-            drop(session);
-            reap(child);
+            let Started { session, reader, mut child, flow } = started;
+            drop((session, reader, flow));
+            // Its own thread: the attach command returns at once whatever the client does on its way out.
+            std::thread::spawn(move || reap(&mut child));
             return Err("the page that asked for this terminal was reloaded".into());
         }
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        let Started { session, reader, child, flow } = started;
         self.sessions.lock().unwrap().insert(id, Arc::new(session));
-        Ok(id)
+        Ok((id, Pumped { reader, child, flow }))
     }
 
     /// A page instance takes over (only the page's start-up `pty_claim` calls this; attaches never do): every
     /// attachment owned by an earlier one (a document since reloaded) is retired at once. Its `tmux attach` client is killed and its PTY forgotten without waiting for its output pump, which
     /// may be stalled on acknowledgements the old page will never send; the tmux session and its conversation keep
     /// running.
-    pub fn claim(&self, owner: &str) {
+    ///
+    /// Claims are ordered by `navigated_at`, the document's navigation start (`performance.timeOrigin`): a claim
+    /// from an older document arriving late (two reloads in a row) is refused and changes nothing.
+    pub fn claim(&self, owner: &str, navigated_at: f64) -> Result<(), String> {
         let retired: Vec<Arc<Session>> = {
             let mut current = self.owner.lock().unwrap();
-            if current.as_deref() == Some(owner) {
-                return;
+            match current.as_ref() {
+                Some((id, _)) if id == owner => return Ok(()),
+                Some((_, newest)) if *newest > navigated_at => {
+                    return Err("an older page asked for the terminals after a newer one loaded".into());
+                }
+                _ => {}
             }
-            *current = Some(owner.to_string());
+            *current = Some((owner.to_string(), navigated_at));
             let mut sessions = self.sessions.lock().unwrap();
             let old: Vec<u32> = sessions.iter().filter(|(_, s)| s.owner != owner).map(|(id, _)| *id).collect();
             old.iter().filter_map(|id| sessions.remove(id)).collect()
@@ -186,6 +206,7 @@ impl Ptys {
                 eprintln!("shifu-app: retiring an old page's terminal client: {e}");
             }
         }
+        Ok(())
     }
 
     fn session(&self, id: u32) -> Result<Arc<Session>, String> {
@@ -995,7 +1016,7 @@ mod owners {
     #[test]
     fn a_new_page_retires_the_old_pages_attachments_including_a_stalled_one() {
         let ptys = Ptys::default();
-        ptys.claim("page-1");
+        ptys.claim("page-1", 1.0).unwrap();
         let mut quiet = attach(&ptys, 1, "page-1", "cat", &[]);
         let mut stalled = attach(&ptys, 2, "page-1", "cat", &[]);
         // Its page stopped acknowledging with the window full: its pump would wait for good.
@@ -1003,11 +1024,11 @@ mod owners {
         flow.sent(IN_FLIGHT as usize);
         let waiting = { let flow = Arc::clone(&flow); std::thread::spawn(move || flow.room(IN_FLIGHT, 1, None)) };
         // The same page attaching again keeps what it has.
-        ptys.claim("page-1");
+        ptys.claim("page-1", 1.0).unwrap();
         assert_eq!(ptys.sessions.lock().unwrap().len(), 2);
         // The page reloads.
         let started = Instant::now();
-        ptys.claim("page-2");
+        ptys.claim("page-2", 2.0).unwrap();
         assert!(started.elapsed() < Duration::from_secs(1), "retiring waited on a pump");
         assert!(ptys.sessions.lock().unwrap().is_empty());
         assert!(waiting.join().unwrap().is_some(), "the stalled pump was not released");
@@ -1023,59 +1044,78 @@ mod owners {
     #[test]
     fn an_old_pages_attach_finishing_after_a_reload_never_retires_the_new_pages_terminal() {
         let ptys = Ptys::default();
-        ptys.claim("old");
+        ptys.claim("old", 1.0).unwrap();
         // The old page asks; its tmux lookup is slow. Meanwhile the page reloads and the new one attaches.
-        ptys.claim("new");
-        let Started { session, mut child, .. } = start(&ptys, "new", "cat", &[]);
-        let new_id = ptys.register("new", session, &mut child).unwrap();
+        ptys.claim("new", 2.0).unwrap();
+        let (new_id, Pumped { child: mut new_child, .. }) = ptys.register("new", start(&ptys, "new", "cat", &[])).unwrap();
         // The old attach now goes on: it starts its client and tries to register.
-        let Started { session: late, child: mut late_child, .. } = start(&ptys, "old", "cat", &[]);
-        assert!(ptys.register("old", late, &mut late_child).is_err());
-        assert!(late_child.try_wait().unwrap().is_some(), "the refused client was not reaped");
+        assert!(ptys.register("old", start(&ptys, "old", "cat", &[])).is_err());
         assert_eq!(ptys.sessions.lock().unwrap().keys().copied().collect::<Vec<_>>(), [new_id]);
         assert!(ptys.write(new_id, "still mine").is_ok());
-        assert!(child.try_wait().unwrap().is_none(), "the new page's client was retired");
-        reap(&mut child);
+        assert!(new_child.try_wait().unwrap().is_none(), "the new page's client was retired");
+        reap(&mut new_child);
     }
 
     #[test]
     fn an_old_pages_client_started_before_a_reload_is_not_registered_after_it() {
         let ptys = Ptys::default();
-        ptys.claim("old");
+        ptys.claim("old", 1.0).unwrap();
         // The old page's client exists, not yet registered, when the reload claims.
-        let Started { session, mut child, .. } = start(&ptys, "old", "cat", &[]);
-        ptys.claim("new");
-        assert!(ptys.register("old", session, &mut child).is_err());
-        assert!(child.try_wait().unwrap().is_some(), "the refused client was not reaped");
+        let pending = start(&ptys, "old", "cat", &[]);
+        let pid = pending.child.process_id().unwrap();
+        ptys.claim("new", 2.0).unwrap();
+        assert!(ptys.register("old", pending).is_err());
+        // Reaped: the pid soon names no process (not even a zombie).
+        let gone = || unsafe { libc::kill(pid as i32, 0) } == -1;
+        assert!((0..300).any(|_| gone() || { std::thread::sleep(Duration::from_millis(10)); false }), "the refused client is still there");
         assert!(ptys.sessions.lock().unwrap().is_empty());
     }
 
+    #[test]
+    fn a_late_claim_from_an_older_document_changes_nothing() {
+        let ptys = Ptys::default();
+        // Two reloads: the newest document claims first, the one in between is delayed.
+        ptys.claim("newest", 3.0).unwrap();
+        let (id, Pumped { mut child, .. }) = ptys.register("newest", start(&ptys, "newest", "cat", &[])).unwrap();
+        assert!(ptys.claim("between", 2.0).is_err());
+        assert!(ptys.write(id, "still here").is_ok());
+        assert!(child.try_wait().unwrap().is_none(), "the newest page's client was retired");
+        // Its attaches are refused, the newest page's still go in.
+        assert!(ptys.register("between", start(&ptys, "between", "cat", &[])).is_err());
+        let (second, Pumped { child: mut second_child, .. }) = ptys.register("newest", start(&ptys, "newest", "cat", &[])).unwrap();
+        assert_eq!(ptys.sessions.lock().unwrap().len(), 2);
+        assert!(ptys.write(second, "x").is_ok());
+        reap(&mut child);
+        reap(&mut second_child);
+    }
+
     /// With tmux installed: a reload leaves exactly one client, the new page's; the session and what runs in it stay.
+    /// The refused client is reaped while its reader is still in hand, as `spawn` holds it.
     #[test]
     fn a_reload_leaves_one_tmux_client_and_keeps_the_session() {
         let Some(tmux) = find_tmux() else { eprintln!("tmux not installed; skipped"); return };
         let socket = format!("shifu-owner-test-{}", std::process::id());
         let run = |args: &[&str]| std::process::Command::new(&tmux).arg("-L").arg(&socket).args(args).output().unwrap();
-        assert!(run(&["new-session", "-d", "-s", "conv", "sleep 60"]).status.success());
+        assert!(run(&["new-session", "-d", "-s", "conv", "-x", "200", "-y", "60", "yes shifu-output-that-keeps-coming"]).status.success());
         let clients = || String::from_utf8_lossy(&run(&["list-clients"]).stdout).lines().count();
         let settles = |n: usize| (0..300).any(|_| clients() == n || { std::thread::sleep(Duration::from_millis(10)); false });
         let attach_args = ["-L", socket.as_str(), "attach", "-t", "conv"];
         let ptys = Ptys::default();
-        ptys.claim("page-1");
-        let Started { session, child: mut old, .. } = start(&ptys, "page-1", &tmux, &attach_args);
-        ptys.register("page-1", session, &mut old).unwrap();
+        ptys.claim("page-1", 1.0).unwrap();
+        let (_, Pumped { child: mut old, .. }) = ptys.register("page-1", start(&ptys, "page-1", &tmux, &attach_args)).unwrap();
         assert!(settles(1));
         // The old page has a second attach under way, its client already running, when the page reloads.
-        let Started { session: pending, child: mut pending_child, .. } = start(&ptys, "page-1", &tmux, &attach_args);
+        let pending = start(&ptys, "page-1", &tmux, &attach_args);
         assert!(settles(2));
-        ptys.claim("page-2");
-        assert!(ptys.register("page-1", pending, &mut pending_child).is_err());
-        let Started { session: fresh, child: mut fresh_child, .. } = start(&ptys, "page-2", &tmux, &attach_args);
-        ptys.register("page-2", fresh, &mut fresh_child).unwrap();
+        ptys.claim("page-2", 2.0).unwrap();
+        let refused_at = Instant::now();
+        assert!(ptys.register("page-1", pending).is_err());
+        assert!(refused_at.elapsed() < Duration::from_millis(500), "refusing waited {:?} on the client", refused_at.elapsed());
+        let (_, Pumped { child: mut fresh, .. }) = ptys.register("page-2", start(&ptys, "page-2", &tmux, &attach_args)).unwrap();
         assert!(settles(1), "{} clients after the reload", clients());
-        assert!(old.try_wait().unwrap().is_some() || (0..200).any(|_| old.try_wait().unwrap().is_some() || { std::thread::sleep(Duration::from_millis(10)); false }));
+        assert!((0..200).any(|_| old.try_wait().unwrap().is_some() || { std::thread::sleep(Duration::from_millis(10)); false }));
         assert!(run(&["has-session", "-t", "conv"]).status.success(), "the conversation's session ended");
-        reap(&mut fresh_child);
+        reap(&mut fresh);
         run(&["kill-server"]);
     }
 

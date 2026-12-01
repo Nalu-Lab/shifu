@@ -1,6 +1,6 @@
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
-import { PAGE_OWNER } from "./api";
+import { ptyClaim } from "./api";
 
 /** `seq` counts the bytes the native side has emitted for this PTY, this event included. */
 type PtyData = { id: number; data: string; seq: number };
@@ -126,9 +126,38 @@ function deliver(id: number, item: PtyEvent): void {
   }
 }
 
+/** Claim attempts per round, and the first pause between them (doubling). */
+export const CLAIM_TRIES = 5;
+const CLAIM_RETRY_MS = 100;
+let claiming: Promise<void> | null = null;
+
+/**
+ * This document's claim on the window's terminals (a reload retires what an earlier document attached; attaches are
+ * refused until it is made). Retried with backoff; when a round runs out the promise rejects and the next call
+ * starts a new round, so every attach (a reopened tab, a reconnect) tries again instead of staying dead.
+ */
+export function ensurePtyClaim(): Promise<void> {
+  claiming ??= (async () => {
+    for (let attempt = 1; ; attempt++) {
+      try {
+        await ptyClaim();
+        return;
+      } catch (e) {
+        if (attempt >= CLAIM_TRIES) throw e;
+        await new Promise((r) => setTimeout(r, CLAIM_RETRY_MS * 2 ** (attempt - 1)));
+      }
+    }
+  })().catch((e: unknown) => {
+    claiming = null;
+    throw e;
+  });
+  return claiming;
+}
+
 export async function startPtyBus(): Promise<void> {
   // A reload: whatever an earlier document of this window attached is retired before anything attaches again.
-  await invoke("pty_claim", { owner: PAGE_OWNER }).catch(() => undefined);
+  // Not awaited: attaches wait for it themselves, and a failure shows on the terminal that needed it.
+  ensurePtyClaim().catch((e: unknown) => console.error("shifu: claiming the terminals failed", e));
   await listen<PtyData>("pty-data", ({ payload }) => deliver(payload.id, { data: payload.data, seq: payload.seq }));
   await listen<PtyExit>("pty-exit", ({ payload }) => deliver(payload.id, { exit: payload.code }));
 }

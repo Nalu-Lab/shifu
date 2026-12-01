@@ -83,11 +83,12 @@ async fn pty_ack(ptys: State<'_, Ptys>, id: u32, seq: u64) -> Result<(), String>
     Ok(())
 }
 
-/// A newly loaded page (`owner`: its instance id) retires the terminals an earlier document attached.
+/// A newly loaded page (`owner`: its instance id; `navigated_at`: its `performance.timeOrigin`) retires the
+/// terminals an earlier document attached. A claim from an older document than the current owner is refused.
 #[tauri::command]
-async fn pty_claim(ptys: State<'_, Ptys>, owner: String) -> Result<(), String> {
+async fn pty_claim(ptys: State<'_, Ptys>, owner: String, navigated_at: f64) -> Result<(), String> {
     let ptys = ptys.inner().clone();
-    off_main(move || ptys.claim(&owner)).await
+    off_main(move || ptys.claim(&owner, navigated_at)).await?
 }
 
 #[tauri::command]
