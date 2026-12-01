@@ -70,6 +70,12 @@ async fn off_main<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) 
     tauri::async_runtime::spawn_blocking(work).await.map_err(|e| e.to_string())
 }
 
+/// A task-list (or bot) operation on the blocking pool: a launch can hold their locks for seconds, and the main
+/// thread must never be the one waiting.
+async fn with_state<T: Send + 'static>(app: AppHandle, work: impl FnOnce(&Config, &Tasks, &bots::Bots) -> Result<T, String> + Send + 'static) -> Result<T, String> {
+    off_main(move || work(&app.state::<Config>(), &app.state::<Tasks>(), &app.state::<bots::Bots>())).await?
+}
+
 /// The page's terminal has written this PTY's output up to `seq` (flow control, see `pty::Flow`).
 #[tauri::command]
 async fn pty_ack(ptys: State<'_, Ptys>, id: u32, seq: u64) -> Result<(), String> {
@@ -261,8 +267,8 @@ fn limits_refresh(slow: State<limits::SlowLimits>) {
 }
 
 #[tauri::command]
-fn tasks_load(cfg: State<Config>, tasks: State<Tasks>) -> Result<TaskFile, String> {
-    tasks.load(&cfg)
+async fn tasks_load(app: AppHandle) -> Result<TaskFile, String> {
+    with_state(app, |cfg, tasks, _| tasks.load(cfg)).await
 }
 
 /// What to tell the user when the CLI the hooks call is not this app's match, given what `<bin> version` said.
@@ -321,23 +327,23 @@ fn stale_terminal_dismiss(cfg: State<Config>) {
 
 /// Personal resident bots can be joined without starting a CLI session.
 #[tauri::command]
-fn bot_list(cfg: State<Config>, bots: State<bots::Bots>) -> Result<Vec<bots::ResidentBot>, String> {
-    bots.list(&cfg)
+async fn bot_list(app: AppHandle) -> Result<Vec<bots::ResidentBot>, String> {
+    with_state(app, |cfg, _, bots| bots.list(cfg)).await
 }
 
 #[tauri::command]
-fn bot_join(cfg: State<Config>, bots: State<bots::Bots>, id: String) -> Result<Vec<bots::ResidentBot>, String> {
-    bots.join(&cfg, &id)
+async fn bot_join(app: AppHandle, id: String) -> Result<Vec<bots::ResidentBot>, String> {
+    with_state(app, move |cfg, _, bots| bots.join(cfg, &id)).await
 }
 
 #[tauri::command]
-fn bot_leave(cfg: State<Config>, bots: State<bots::Bots>, id: String) -> Result<Vec<bots::ResidentBot>, String> {
-    bots.leave(&cfg, &id)
+async fn bot_leave(app: AppHandle, id: String) -> Result<Vec<bots::ResidentBot>, String> {
+    with_state(app, move |cfg, _, bots| bots.leave(cfg, &id)).await
 }
 
 #[tauri::command]
-fn bot_save(cfg: State<Config>, bots: State<bots::Bots>, id: String, profile: bots::Profile) -> Result<Vec<bots::ResidentBot>, String> {
-    bots.save(&cfg, &id, profile)
+async fn bot_save(app: AppHandle, id: String, profile: bots::Profile) -> Result<Vec<bots::ResidentBot>, String> {
+    with_state(app, move |cfg, _, bots| bots.save(cfg, &id, profile)).await
 }
 
 #[tauri::command]
@@ -345,7 +351,7 @@ async fn bot_open(app: AppHandle, id: String, kind: String, model: Option<String
     off_main(move || {
         let (cfg, tasks) = (app.state::<Config>(), app.state::<Tasks>());
         app.state::<bots::Bots>().open(&cfg, &id, |bot| {
-            open_pinned(&cfg, &tasks, &bot.dir, &bot.name, &kind,
+            tasks.open_pinned(&cfg, &bot.dir, &bot.name, &kind,
                 Pick { model: model.as_deref(), effort: effort.as_deref() })
         })
     }).await?
@@ -365,7 +371,7 @@ async fn pm_open(app: AppHandle, kind: String, model: Option<String>, effort: Op
         let (cfg, tasks) = (app.state::<Config>(), app.state::<Tasks>());
         pm::require_cli(&cfg)?;
         let dir = pm::ensure_dir(&cfg)?;
-        open_pinned(&cfg, &tasks, &dir, pm::TASK_NAME, &kind, Pick { model: model.as_deref(), effort: effort.as_deref() })
+        tasks.open_pinned(&cfg, &dir, pm::TASK_NAME, &kind, Pick { model: model.as_deref(), effort: effort.as_deref() })
     }).await?
 }
 
@@ -381,23 +387,8 @@ async fn daily_open(app: AppHandle, kind: String, model: Option<String>, effort:
     off_main(move || {
         let (cfg, tasks) = (app.state::<Config>(), app.state::<Tasks>());
         let dir = daily::ensure_dir(&cfg)?;
-        open_pinned(&cfg, &tasks, &dir, daily::TASK_NAME, &kind, Pick { model: model.as_deref(), effort: effort.as_deref() })
+        tasks.open_pinned(&cfg, &dir, daily::TASK_NAME, &kind, Pick { model: model.as_deref(), effort: effort.as_deref() })
     }).await?
-}
-
-/// A pinned role's task (the one whose project is `dir`): created the first time, given an agent again after it was
-/// ended, left alone while it has one.
-fn open_pinned(cfg: &Config, tasks: &Tasks, dir: &str, name: &str, kind: &str, pick: Pick) -> Result<Changed, String> {
-    let file = tasks.load(cfg)?;
-    match file.tasks.iter().find(|t| t.project == dir) {
-        // Ending it (the tab's 叉) leaves the task empty; a click on the row starts it again.
-        Some(t) if t.agents.is_empty() => {
-            let id = t.id.clone();
-            tasks.add_agent(cfg, &id, kind, pick)
-        }
-        Some(_) => Ok(Changed { file, agent: None }),
-        None => tasks.create(cfg, dir, name, kind, pick),
-    }
 }
 
 /// `name` may be empty (the task is then called "任务 N").
@@ -415,39 +406,36 @@ async fn task_add_agent(app: AppHandle, id: String, kind: String, model: Option<
 
 /// The user's own name for an agent (its tab); blank goes back to the conversation topic.
 #[tauri::command]
-fn agent_rename(name: String, label: String) -> Result<(), String> {
-    shifu::agent::check_name(&name)?;
-    let _lock = shifu::agent::lock()?;
-    let mut record = shifu::agent::load(&name)?.ok_or_else(|| format!("no agent named {name}"))?;
-    let label = label.trim();
-    record.label = (!label.is_empty()).then(|| label.to_string());
-    shifu::agent::save(&record)
+async fn agent_rename(name: String, label: String) -> Result<(), String> {
+    off_main(move || {
+        shifu::agent::check_name(&name)?;
+        let _lock = shifu::agent::lock()?;
+        let mut record = shifu::agent::load(&name)?.ok_or_else(|| format!("no agent named {name}"))?;
+        let label = label.trim();
+        record.label = (!label.is_empty()).then(|| label.to_string());
+        shifu::agent::save(&record)
+    }).await?
 }
 
 #[tauri::command]
-fn task_rename(cfg: State<Config>, tasks: State<Tasks>, id: String, name: String) -> Result<TaskFile, String> {
-    tasks.rename(&cfg, &id, &name)
+async fn task_rename(app: AppHandle, id: String, name: String) -> Result<TaskFile, String> {
+    with_state(app, move |cfg, tasks, _| tasks.rename(cfg, &id, &name)).await
 }
 
 #[tauri::command]
-fn task_set_current(cfg: State<Config>, tasks: State<Tasks>, id: String) -> Result<TaskFile, String> {
-    tasks.set_current(&cfg, &id)
+async fn task_set_current(app: AppHandle, id: String) -> Result<TaskFile, String> {
+    with_state(app, move |cfg, tasks, _| tasks.set_current(cfg, &id)).await
 }
 
 #[tauri::command]
-fn task_move_agent(
-    cfg: State<Config>,
-    tasks: State<Tasks>,
-    name: String,
-    to_id: String,
-) -> Result<TaskFile, String> {
-    tasks.move_agent(&cfg, &name, &to_id)
+async fn task_move_agent(app: AppHandle, name: String, to_id: String) -> Result<TaskFile, String> {
+    with_state(app, move |cfg, tasks, _| tasks.move_agent(cfg, &name, &to_id)).await
 }
 
 /// A conversation dropped on a folder without tasks: a new task there takes it over.
 #[tauri::command]
-fn task_new_with_agent(cfg: State<Config>, tasks: State<Tasks>, project: String, name: String) -> Result<TaskFile, String> {
-    tasks.create_with_agent(&cfg, &project, &name)
+async fn task_new_with_agent(app: AppHandle, project: String, name: String) -> Result<TaskFile, String> {
+    with_state(app, move |cfg, tasks, _| tasks.create_with_agent(cfg, &project, &name)).await
 }
 
 #[tauri::command]
@@ -456,13 +444,13 @@ async fn task_delete(app: AppHandle, id: String) -> Result<TaskFile, String> {
 }
 
 #[tauri::command]
-fn project_reorder(cfg: State<Config>, tasks: State<Tasks>, paths: Vec<String>) -> Result<TaskFile, String> {
-    tasks.reorder_projects(&cfg, &paths)
+async fn project_reorder(app: AppHandle, paths: Vec<String>) -> Result<TaskFile, String> {
+    with_state(app, move |cfg, tasks, _| tasks.reorder_projects(cfg, &paths)).await
 }
 
 #[tauri::command]
-fn task_reorder(cfg: State<Config>, tasks: State<Tasks>, project: String, ids: Vec<String>) -> Result<TaskFile, String> {
-    tasks.reorder_tasks(&cfg, &project, &ids)
+async fn task_reorder(app: AppHandle, project: String, ids: Vec<String>) -> Result<TaskFile, String> {
+    with_state(app, move |cfg, tasks, _| tasks.reorder_tasks(cfg, &project, &ids)).await
 }
 
 fn task_file(cfg: &Config) -> Result<TaskFile, String> {
@@ -515,9 +503,9 @@ async fn task_goal_assign(cfg: State<'_, Config>, ptys: State<'_, pty::Ptys>, id
 }
 
 #[tauri::command]
-fn agent_reorder(cfg: State<Config>, tasks: State<Tasks>, task: String, names: Vec<String>) -> Result<TaskFile, String> {
+async fn agent_reorder(app: AppHandle, task: String, names: Vec<String>) -> Result<TaskFile, String> {
     names.iter().try_for_each(|name| shifu::agent::check_name(name))?;
-    tasks.reorder_agents(&cfg, &task, &names)
+    with_state(app, move |cfg, tasks, _| tasks.reorder_agents(cfg, &task, &names)).await
 }
 
 #[tauri::command]
@@ -663,7 +651,7 @@ async fn term_shift_enter(ptys: State<'_, Ptys>, name: String, id: Option<u32>) 
         shifu::agent::check_name(&name)?;
         let record = shifu::agent::load(&name)?.ok_or("conversation not found")?;
         let pane = record.pane_id.ok_or("conversation has no pane")?;
-        ptys.serialize_input(&pane, || session::send_shift_enter(&name))
+        ptys.serialize_input(&pane, || session::send_shift_enter(&name)).and_then(|sent| sent)
     }).await.map_err(|e| e.to_string())?
 }
 

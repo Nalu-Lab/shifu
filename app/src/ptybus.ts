@@ -37,24 +37,55 @@ const handlers = new Map<number, PtyHandler | null>();
 const early = new Map<number, PtyEvent[]>();
 let pendingAttaches = 0;
 
+/**
+ * Output held for an attach that has not answered yet, per PTY. It is not acknowledged until the terminal writes
+ * it, so the native side stops after its in-flight window; past this many characters the oldest is dropped anyway.
+ */
+export const EARLY_LIMIT = 1 << 20;
+
+/** Output no terminal will write is acknowledged at once, so it never holds the PTY back. */
+function discard(id: number, items: PtyEvent[] | undefined): void {
+  for (const item of items ?? []) if ("data" in item) ack(id, item.seq);
+}
+
 /** The native pump can emit before term_attach returns its id. Release unused events when all requests settle. */
 export function beginPtyAttach(): () => void {
   pendingAttaches++;
-  return () => { if (--pendingAttaches === 0) early.clear(); };
+  return () => {
+    if (--pendingAttaches !== 0) return;
+    for (const [id, items] of early) discard(id, items);
+    early.clear();
+  };
+}
+
+function hold(id: number, item: PtyEvent): void {
+  const queued = early.get(id) ?? [];
+  if (!early.has(id)) {
+    early.set(id, queued);
+    // Turn on flow control for this PTY now (nothing written yet): its pump then waits for the terminal instead of
+    // filling this queue while the attach is slow.
+    if ("data" in item) ack(id, 0);
+  }
+  queued.push(item);
+  let size = queued.reduce((n, q) => n + ("data" in q ? q.data.length : 0), 0);
+  while (size > EARLY_LIMIT) {
+    const oldest = queued.findIndex((q) => "data" in q);
+    const [gone] = queued.splice(oldest, 1);
+    if ("data" in gone) {
+      size -= gone.data.length;
+      ack(id, gone.seq);
+    }
+  }
 }
 
 function deliver(id: number, item: PtyEvent): void {
   const h = handlers.get(id);
-  // Output no terminal will write (dropped, held for an attach, or for a detached panel) is acknowledged at once,
-  // so it never holds the PTY back.
-  if ("data" in item && !h) ack(id, item.seq);
   if (h === undefined) {
-    if (!pendingAttaches) return;
-    const queued = early.get(id);
-    if (queued) queued.push(item);
-    else early.set(id, [item]);
+    if (pendingAttaches) hold(id, item);
+    else discard(id, [item]);
   } else if ("data" in item) {
-    h?.data(item.data, () => ack(id, item.seq));
+    if (h) h.data(item.data, () => ack(id, item.seq));
+    else discard(id, [item]);
   } else {
     handlers.delete(id);
     h?.exit(item.exit);
@@ -78,5 +109,6 @@ export function unregister(id: number): void {
   const last = early.get(id)?.at(-1);
   if (last && "exit" in last) handlers.delete(id);
   else handlers.set(id, null);
+  discard(id, early.get(id));
   early.delete(id);
 }

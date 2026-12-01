@@ -271,7 +271,7 @@ fn deliver(cfg: &Config, agent: &Agent, task_id: &str, text: &str, way: &Way, tm
             // Codex may fold a long first prompt into a paste summary. Its visible text is not
             // a receipt of the complete prompt; retain the established welcome-page first send.
             Ok(if shifu::bridge::send(tmux, pane, text).is_ok() { DeliveryState::Written } else { DeliveryState::Unknown })
-        }),
+        }).and_then(|sent| sent),
     }
 }
 
@@ -761,7 +761,7 @@ elif a[0]=='send-keys':
             let held = GOAL_FILES.lock().unwrap();
             threads.spawn(|| { done_tx.send(save(&cfg, &file, "t-1", "", "# 清单\n- [ ] one\n- [ ] two\n")).unwrap(); });
             // A file-lock waiter must not hold the pane gate (or any PTY registry lock).
-            ptys.serialize_input("%other", || ());
+            ptys.serialize_input("%other", || ()).unwrap();
             assert!(done_rx.recv_timeout(Duration::from_millis(30)).is_err());
             drop(held);
             assert!(done_rx.recv_timeout(Duration::from_secs(2)).unwrap().unwrap().saved);

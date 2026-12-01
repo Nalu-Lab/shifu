@@ -219,7 +219,11 @@ pub fn spawn_watcher(app: AppHandle) {
                 }
                 last = Some(views);
             }
-            let result = inbox.tick(&agent::shifu_home(), &records, &tmux, |pane, send| app.state::<crate::pty::Ptys>().serialize_input(pane, send));
+            let result = inbox.tick(&agent::shifu_home(), &records, &tmux, |pane, send| {
+                // A pane whose gate is held (a keystroke still being written) keeps its message queued for a later
+                // tick; the other conversations are served meanwhile.
+                app.state::<crate::pty::Ptys>().try_serialize_input(pane, send).unwrap_or(Ok(()))
+            });
             let goals = newcomers.tick(&app.state::<crate::config::Config>(), &records);
             let error = result.and(goals).err();
             if error != input_error {

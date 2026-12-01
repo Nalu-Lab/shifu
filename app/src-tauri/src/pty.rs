@@ -28,7 +28,7 @@ struct PtyExit {
 struct Session {
     master: Mutex<Box<dyn MasterPty + Send>>,
     writer: InputQueue,
-    input: Arc<Mutex<()>>,
+    input: Arc<PaneGate>,
     pane: String,
     killer: Mutex<Box<dyn ChildKiller + Send + Sync>>,
     flow: Arc<Flow>,
@@ -39,7 +39,7 @@ struct Session {
 pub struct Ptys {
     next_id: Arc<AtomicU32>,
     sessions: Arc<Mutex<HashMap<u32, Arc<Session>>>>,
-    inputs: Arc<Mutex<HashMap<String, Arc<Mutex<()>>>>>,
+    inputs: Arc<Mutex<HashMap<String, Arc<PaneGate>>>>,
 }
 
 impl Ptys {
@@ -106,16 +106,29 @@ impl Ptys {
         self.sessions.lock().unwrap().get(&id).cloned().ok_or_else(|| "no such pty".into())
     }
 
-    fn input_lock(&self, pane: &str) -> Arc<Mutex<()>> {
+    fn input_lock(&self, pane: &str) -> Arc<PaneGate> {
         self.inputs.lock().unwrap().entry(pane.to_string()).or_default().clone()
     }
 
-    /// Holds the pane's input gate for at most `INPUT_WAIT`: a terminal that stopped reading its input (a wedged
-    /// `tmux attach`) answers with an error instead of keeping pastes, and the agents watcher's queued input for
-    /// that pane, waiting behind it for good.
+    /// Types `data` into the PTY. The caller waits at most `INPUT_WAIT`; a terminal that stopped reading its input
+    /// (a wedged `tmux attach`) answers with an error instead. The pane's gate stays held until the bytes are
+    /// really written (or the write fails as the terminal closes), so late keys can never land inside a queued
+    /// message's composer check, paste and submit.
     pub fn write(&self, id: u32, data: &str) -> Result<(), String> {
+        self.write_within(id, data, INPUT_WAIT)
+    }
+
+    fn write_within(&self, id: u32, data: &str, wait: Duration) -> Result<(), String> {
         let s = self.session(id)?;
-        self.session_input(id, |_| s.writer.write(data.as_bytes(), INPUT_WAIT))
+        let held = s.input.acquire(wait).ok_or_else(not_taking_input)?;
+        if !self.is_current(id, &s) {
+            return Err("pty detached while input was waiting".into());
+        }
+        s.writer.write(data.as_bytes(), Some(held), wait)
+    }
+
+    fn is_current(&self, id: u32, s: &Arc<Session>) -> bool {
+        self.sessions.lock().unwrap().get(&id).is_some_and(|current| Arc::ptr_eq(current, s))
     }
 
     /// The page has taken in this PTY's output up to `seq` (see `PtyData::seq`). An unknown id is a terminal that
@@ -127,17 +140,24 @@ impl Ptys {
     }
 
     /// All attachments of a pane share its final composer-check/paste/submit gate.
-    /// The registry lock is released before waiting; unrelated panes remain usable.
-    pub fn serialize_input<T>(&self, pane: &str, action: impl FnOnce() -> T) -> T {
-        let input = self.input_lock(pane);
-        let _input = input.lock().unwrap();
-        action()
+    /// The registry lock is released before waiting; unrelated panes remain usable. Waits at most `INPUT_WAIT`
+    /// for a pane whose terminal is not taking a keystroke.
+    pub fn serialize_input<T>(&self, pane: &str, action: impl FnOnce() -> T) -> Result<T, String> {
+        let _held = self.input_lock(pane).acquire(INPUT_WAIT).ok_or_else(not_taking_input)?;
+        Ok(action())
+    }
+
+    /// `serialize_input` without waiting: `None` when the pane is busy, so a caller with other panes to serve
+    /// (the agents watcher's queued input) comes back to this one later.
+    pub fn try_serialize_input<T>(&self, pane: &str, action: impl FnOnce() -> T) -> Option<T> {
+        let _held = self.input_lock(pane).acquire(Duration::ZERO)?;
+        Some(action())
     }
 
     pub fn session_input<T>(&self, id: u32, action: impl FnOnce(&str) -> Result<T, String>) -> Result<T, String> {
         let s = self.session(id)?;
-        let _input = s.input.lock().unwrap();
-        if !self.sessions.lock().unwrap().get(&id).is_some_and(|current| Arc::ptr_eq(current, &s)) {
+        let _held = s.input.acquire(INPUT_WAIT).ok_or_else(not_taking_input)?;
+        if !self.is_current(id, &s) {
             return Err("pty detached while input was waiting".into());
         }
         action(&s.pane)
@@ -174,11 +194,47 @@ const INPUT_WAIT: Duration = Duration::from_secs(5);
 /// Writes queued behind one that has not finished; more are refused at once.
 const INPUT_QUEUE: usize = 64;
 
-type InputJob = (Vec<u8>, SyncSender<std::io::Result<()>>);
+type InputJob = (Vec<u8>, SyncSender<std::io::Result<()>>, Option<GateHeld>);
+
+fn not_taking_input() -> String {
+    crate::tr("终端没有在接收输入，这次的按键没有送出", "The terminal is not taking input; these keys were not sent").to_string()
+}
+
+/// One pane's input gate: whoever holds it is the only one typing into or pasting into that pane. Unlike a
+/// `MutexGuard`, the hold (`GateHeld`) can move to another thread, so a write that outlives its caller's wait keeps
+/// the pane until the bytes are really in.
+#[derive(Default)]
+pub(crate) struct PaneGate {
+    busy: Mutex<bool>,
+    freed: Condvar,
+}
+
+pub(crate) struct GateHeld(Arc<PaneGate>);
+
+impl PaneGate {
+    /// Takes the gate, waiting at most `wait` for it; `None` when it stayed busy.
+    fn acquire(self: &Arc<Self>, wait: Duration) -> Option<GateHeld> {
+        let busy = self.busy.lock().unwrap_or_else(|e| e.into_inner());
+        let (mut busy, _) = self.freed.wait_timeout_while(busy, wait, |busy| *busy).unwrap_or_else(|e| e.into_inner());
+        if *busy {
+            return None;
+        }
+        *busy = true;
+        Some(GateHeld(Arc::clone(self)))
+    }
+}
+
+impl Drop for GateHeld {
+    fn drop(&mut self) {
+        *self.0.busy.lock().unwrap_or_else(|e| e.into_inner()) = false;
+        self.0.freed.notify_one();
+    }
+}
 
 /// Input for one PTY, written in order by its own thread. A write into a PTY blocks while the program on the other
 /// end does not read, and the descriptor shares its open file with the output reader, so it cannot be made
-/// non-blocking; instead the caller waits a bounded time for its write to finish.
+/// non-blocking; instead the caller waits a bounded time for its write to finish, while the job carries the
+/// pane's gate until it is done.
 struct InputQueue {
     jobs: SyncSender<InputJob>,
 }
@@ -188,19 +244,22 @@ impl InputQueue {
         let (jobs, queue) = sync_channel::<InputJob>(INPUT_QUEUE);
         // Ends once the session (the only sender) is dropped and the queue is drained.
         std::thread::spawn(move || {
-            for (bytes, done) in queue {
-                let _ = done.send(writer.write_all(&bytes).and_then(|()| writer.flush()));
+            for (bytes, done, held) in queue {
+                let result = writer.write_all(&bytes).and_then(|()| writer.flush());
+                // The pane is free again only once the bytes are in (or the write failed).
+                drop(held);
+                let _ = done.send(result);
             }
         });
         InputQueue { jobs }
     }
 
-    /// Queues `bytes` and waits up to `wait` for them to be written. After a timeout they stay queued and still go
-    /// in, in order, if the terminal starts reading again.
-    fn write(&self, bytes: &[u8], wait: Duration) -> Result<(), String> {
+    /// Queues `bytes` with the pane's gate and waits up to `wait` for them to be written. After a timeout they stay
+    /// queued, still holding the gate, and go in, in order, if the terminal starts reading again.
+    fn write(&self, bytes: &[u8], held: Option<GateHeld>, wait: Duration) -> Result<(), String> {
         let stuck = || crate::tr("终端没有在接收输入，按键可能稍后才到", "The terminal is not taking input; keys may arrive late").to_string();
         let (done, finished) = sync_channel(1);
-        match self.jobs.try_send((bytes.to_vec(), done)) {
+        match self.jobs.try_send((bytes.to_vec(), done, held)) {
             Ok(()) => {}
             Err(TrySendError::Full(_)) => return Err(stuck()),
             Err(TrySendError::Disconnected(_)) => return Err("pty closed".into()),
@@ -382,16 +441,16 @@ mod tests {
             ptys.serialize_input("%1", || {
                 threads.spawn(|| {
                     started_tx.send(()).unwrap();
-                    ptys.serialize_input("%1", || same_tx.send(()).unwrap());
+                    ptys.serialize_input("%1", || same_tx.send(()).unwrap()).unwrap();
                 });
                 started_rx.recv().unwrap();
                 threads.spawn(|| {
-                    ptys.serialize_input("%2", || other_tx.send(()).unwrap());
+                    ptys.serialize_input("%2", || other_tx.send(()).unwrap()).unwrap();
                 });
                 other_rx.recv_timeout(Duration::from_secs(2)).unwrap();
                 assert!(ptys.sessions.try_lock().is_ok());
                 assert!(same_rx.recv_timeout(Duration::from_millis(30)).is_err());
-            });
+            }).unwrap();
             same_rx.recv_timeout(Duration::from_secs(2)).unwrap();
         });
     }
@@ -425,7 +484,7 @@ mod tests {
                 });
                 other_rx.recv_timeout(Duration::from_secs(2)).unwrap();
                 assert!(same_rx.recv_timeout(Duration::from_millis(30)).is_err());
-            });
+            }).unwrap();
             same_rx.recv_timeout(Duration::from_secs(2)).unwrap().unwrap();
         });
         for mut child in children { child.kill().ok(); child.wait().ok(); }
@@ -631,12 +690,12 @@ mod backpressure {
         let (wrote, written) = channel();
         let queue = InputQueue::spawn(Stuck(held, wrote));
         let started = std::time::Instant::now();
-        assert!(queue.write(b"first", Duration::from_millis(50)).is_err());
-        assert!(queue.write(b"second", Duration::from_millis(50)).is_err());
+        assert!(queue.write(b"first", None, Duration::from_millis(50)).is_err());
+        assert!(queue.write(b"second", None, Duration::from_millis(50)).is_err());
         assert!(started.elapsed() < Duration::from_secs(2));
         // The terminal reads again: what was typed goes in once, in order.
         for _ in 0..3 { release.send(()).unwrap(); }
-        assert_eq!(queue.write(b"third", Duration::from_secs(2)), Ok(()));
+        assert_eq!(queue.write(b"third", None, Duration::from_secs(2)), Ok(()));
         let got: Vec<Vec<u8>> = written.try_iter().collect();
         assert_eq!(got, [b"first".to_vec(), b"second".to_vec(), b"third".to_vec()]);
     }
@@ -647,17 +706,17 @@ mod backpressure {
         let (wrote, _written) = channel();
         let queue = InputQueue::spawn(Stuck(held, wrote));
         // One write is in progress, INPUT_QUEUE wait behind it.
-        for _ in 0..=INPUT_QUEUE { let _ = queue.write(b"k", Duration::from_millis(1)); }
+        for _ in 0..=INPUT_QUEUE { let _ = queue.write(b"k", None, Duration::from_millis(1)); }
         let started = std::time::Instant::now();
-        assert!(queue.write(b"k", Duration::from_secs(5)).is_err());
+        assert!(queue.write(b"k", None, Duration::from_secs(5)).is_err());
         assert!(started.elapsed() < Duration::from_secs(1));
     }
 
     #[test]
-    fn a_stuck_write_frees_the_pane_gate_for_queued_input() {
+    fn a_timed_out_write_never_lands_inside_another_holders_critical_section() {
         let ptys = Ptys::default();
-        let (_release, held) = channel();
-        let (wrote, _written) = channel();
+        let (release, held) = channel();
+        let (wrote, written) = channel();
         let pair = native_pty_system().openpty(PtySize { rows: 24, cols: 80, pixel_width: 0, pixel_height: 0 }).unwrap();
         let mut child = pair.slave.spawn_command(CommandBuilder::new("cat")).unwrap();
         drop(pair.slave);
@@ -665,13 +724,25 @@ mod backpressure {
             master: Mutex::new(pair.master), writer: InputQueue::spawn(Stuck(held, wrote)),
             killer: Mutex::new(child.clone_killer()), input: ptys.input_lock("%9"), pane: "%9".into(), flow: Arc::default(),
         }));
-        // What the agents watcher does for queued input, while a keystroke into the stuck terminal is pending.
-        let (done_tx, done_rx) = channel();
+        // The keystroke's caller gives up; its bytes are still on their way and keep the pane.
+        assert!(ptys.write_within(1, "typed", Duration::from_millis(50)).is_err());
+        // The agents watcher defers this pane and still serves another.
+        assert_eq!(ptys.try_serialize_input("%9", || ()), None);
+        assert_eq!(ptys.try_serialize_input("%8", || "served"), Some("served"));
+        let written = Mutex::new(written);
+        let landed = || written.lock().unwrap().try_iter().count();
         std::thread::scope(|threads| {
-            threads.spawn(|| { let _ = ptys.write(1, "typed"); });
+            // A queued paste waits for the pane: whatever the late keystroke does, it is not inside this section.
+            let section = threads.spawn(|| ptys.serialize_input("%9", || {
+                let at_entry = landed();
+                std::thread::sleep(Duration::from_millis(50));
+                (at_entry, landed())
+            }).unwrap());
             std::thread::sleep(Duration::from_millis(50));
-            threads.spawn(|| ptys.serialize_input("%9", || done_tx.send(()).unwrap()));
-            done_rx.recv_timeout(INPUT_WAIT + Duration::from_secs(3)).expect("the pane's gate stayed held by a stuck write");
+            release.send(()).unwrap();
+            let (at_entry, during) = section.join().unwrap();
+            assert_eq!(at_entry, 1, "the late keystroke had landed before the section began");
+            assert_eq!(during, 0, "nothing landed inside the section");
         });
         child.kill().ok();
         child.wait().ok();

@@ -1,5 +1,5 @@
 import { beforeAll, expect, it, vi } from "vitest";
-import { beginPtyAttach, register, startPtyBus, unregister } from "./ptybus";
+import { EARLY_LIMIT, beginPtyAttach, register, startPtyBus, unregister } from "./ptybus";
 
 type Payload = { id: number; data?: string; seq?: number; code?: number | null };
 const listeners = vi.hoisted(() => new Map<string, (e: { payload: Payload }) => void>());
@@ -133,6 +133,61 @@ it("acknowledges at once output that no terminal will write, so it never holds a
     expect(invoked).toContainEqual(["pty_ack", { id: 21, seq: sent.get(21) }]);
     expect(invoked).toContainEqual(["pty_ack", { id: 22, seq: sent.get(22) }]);
     exit(21);
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+it("holds output for a pending attach unacknowledged until xterm writes it, within a bound", async () => {
+  await new Promise((r) => setTimeout(r, 20));
+  vi.useFakeTimers();
+  try {
+    invoked.length = 0;
+    const acked = (id: number) => invoked.filter(([, a]) => (a as { id: number }).id === id).map(([, a]) => (a as { seq: number }).seq);
+    const finish = beginPtyAttach();
+    data(30, "0123456789");
+    await vi.advanceTimersByTimeAsync(50);
+    // Only the opt-in (seq 0): the held text is not acknowledged, so the native pump waits for the terminal.
+    expect(acked(30)).toEqual([0]);
+
+    // A slow attach: the queue never grows past its bound; what it drops is acknowledged.
+    const chunk = "x".repeat(EARLY_LIMIT / 4);
+    for (let i = 0; i < 8; i++) data(31, chunk);
+    await vi.advanceTimersByTimeAsync(50);
+    expect(Math.max(...acked(31))).toBeGreaterThan(0);
+
+    const written: string[] = [];
+    const done: (() => void)[] = [];
+    const writer = { data: (d: string, ok: () => void) => { written.push(d); done.push(ok); }, exit: () => undefined };
+    register(30, writer);
+    expect(written).toEqual(["0123456789"]);
+    await vi.advanceTimersByTimeAsync(50);
+    expect(acked(30)).not.toContain(10);
+    done.forEach((ok) => ok());
+    await vi.advanceTimersByTimeAsync(50);
+    expect(acked(30)).toContain(10);
+
+    written.length = 0;
+    register(31, writer);
+    expect(written.join("").length).toBeLessThanOrEqual(EARLY_LIMIT);
+    finish();
+    exit(30);
+    exit(31);
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+it("acknowledges held output that no attach claims once the attaches settle", async () => {
+  await new Promise((r) => setTimeout(r, 20));
+  vi.useFakeTimers();
+  try {
+    invoked.length = 0;
+    const finish = beginPtyAttach();
+    data(32, "unclaimed");
+    finish();
+    await vi.advanceTimersByTimeAsync(50);
+    expect(invoked).toContainEqual(["pty_ack", { id: 32, seq: sent.get(32) }]);
   } finally {
     vi.useRealTimers();
   }
