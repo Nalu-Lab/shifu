@@ -410,8 +410,7 @@ export class FilePanel implements IContentRenderer {
 
   /** The `preview:` protocol only serves what a tab has opened, so open it first, then point the element at it. */
   private async showFile(path: string, kind: PreviewKind, show: (url: string) => void): Promise<void> {
-    await this.grants.open(path, kind);
-    show(previewUrl(convertFileSrc("", "preview"), path));
+    show(previewUrl(convertFileSrc("", "preview"), await this.grants.open(path, kind)));
   }
 
   dispose(): void {

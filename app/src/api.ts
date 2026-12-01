@@ -133,7 +133,7 @@ export const fileRead = (path: string) => invoke<ArrayBuffer>("file_read", { pat
 export const docxPreview = (path: string) => invoke<string>("docx_preview", { path });
 /** Opens what showing `path` as `kind` needs on the `preview:` protocol, which serves nothing otherwise (preview.rs). */
 export const previewAllow = (path: string, kind: PreviewKind) => invoke<Grant>("preview_allow", { path, kind });
-export const previewRelease = (grant: Grant) => invoke<void>("preview_release", { grant });
+export const previewRelease = (id: string) => invoke<void>("preview_release", { id });
 export const fileSave = (path: string, expected: string, text: string) => invoke<void>("file_save", { path, expected, text });
 /** Raw bytes in the body; the name in a header, percent-encoded because headers are ASCII. */
 export const dropSave = (name: string, bytes: ArrayBuffer) =>

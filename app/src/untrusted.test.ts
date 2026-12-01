@@ -22,29 +22,32 @@ describe("previewed web pages", () => {
       log.push(`allow ${kind} ${path}`);
       if (kind === "media") await pending;
       if (path.endsWith("bad.png")) throw new Error("refused");
-      return { type: kind === "page" ? "folder" : "file", path: kind === "page" ? "/site" : path };
+      return { id: `id-${path}`, name: path.split("/").pop()! };
     };
-    const release = async (grant: Grant) => { log.push(`release ${grant.type} ${grant.path}`); };
+    const release = async (id: string) => { log.push(`release ${id}`); };
     const tab = new TabGrants(allow, release);
-    await tab.open("/site/index.html", "page");
+    expect(await tab.open("/site/index.html", "page")).toEqual({ id: "id-/site/index.html", name: "index.html" });
     await tab.open("/site/index.html", "page"); // redrawn: not asked again
     await tab.open("/notes/a.png", "image");
     await expect(tab.open("/notes/bad.png", "image")).rejects.toThrow("refused");
     const media = tab.open("/clip.mp4", "media");
     tab.close();
     answer();
-    await expect(media).resolves.toBeUndefined();
+    await expect(media).resolves.toEqual({ id: "id-/clip.mp4", name: "clip.mp4" });
     await new Promise((resolve) => setTimeout(resolve, 0));
     expect(log).toEqual([
       "allow page /site/index.html", "allow image /notes/a.png", "allow image /notes/bad.png", "allow media /clip.mp4",
-      "release folder /site", "release file /notes/a.png", "release file /clip.mp4",
+      "release id-/site/index.html", "release id-/notes/a.png", "release id-/clip.mp4",
     ]);
     await expect(tab.open("/site/index.html", "page")).rejects.toThrow();
   });
 
-  it("keep folders as real URL segments so relative links resolve beside the page", () => {
-    expect(previewUrl("preview://localhost/", "/Users/me/my site/index.html")).toBe("preview://localhost/%2FUsers/me/my%20site/index.html");
-    expect(new URL("chart.js", previewUrl("preview://localhost/", "/Users/me/site/index.html")).href).toBe("preview://localhost/%2FUsers/me/site/chart.js");
+  it("are addressed through their own grant, so relative links stay inside it", () => {
+    const grant = { id: "0f1e2d3c4b5a69788796a5b4c3d2e1f0", name: "my report.html" };
+    expect(previewUrl("preview://localhost/", grant)).toBe("preview://localhost/0f1e2d3c4b5a69788796a5b4c3d2e1f0/my%20report.html");
+    expect(new URL("lib/chart.js", previewUrl("preview://localhost/", grant)).href).toBe("preview://localhost/0f1e2d3c4b5a69788796a5b4c3d2e1f0/lib/chart.js");
+    // The URL carries no file system path at all.
+    expect(previewUrl("http://preview.localhost/", grant)).not.toContain("Users");
   });
 });
 
