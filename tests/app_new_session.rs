@@ -22,6 +22,10 @@ fn has_session(socket: &str, name: &str) -> bool {
 #[test]
 fn sleeper() {
     if std::env::var_os("SHIFU_TEST_SLEEPER").is_some() {
+        // Running now, so the pane's process shows this environment (SHIFU_ID), not the one before exec.
+        if let Some(ready) = std::env::var_os("SHIFU_TEST_SLEEPER_READY") {
+            fs::write(ready, "").unwrap();
+        }
         std::thread::sleep(std::time::Duration::from_secs(600));
     }
 }
@@ -77,7 +81,15 @@ fn app_conversations_get_their_own_session() {
         // The pane runs this test program as a sleeper (`sleeper`): macOS does not show the environment of its own
         // system binaries such as /bin/sleep, while an agent's process (node, codex) shows it like this one.
         let sleeper = format!("'{}' --exact sleeper --nocapture", std::env::current_exe().unwrap().display());
-        let created = tmux(&socket, &["new-window", "-d", "-P", "-F", "#{window_id} #{pane_id}", "-t", "=shifu:", "-n", name, "-e", &id, "-e", "SHIFU_TEST_SLEEPER=1", &sleeper]);
+        let ready = home.join(format!("sleeper-ready-{name}"));
+        let ready_var = format!("SHIFU_TEST_SLEEPER_READY={}", ready.display());
+        let created = tmux(&socket, &["new-window", "-d", "-P", "-F", "#{window_id} #{pane_id}", "-t", "=shifu:", "-n", name, "-e", &id, "-e", "SHIFU_TEST_SLEEPER=1", "-e", &ready_var, &sleeper]);
+        // Until the sleeper runs, the pane's process can still be tmux's fork without SHIFU_ID (seen on Linux).
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while !ready.exists() {
+            assert!(std::time::Instant::now() < deadline, "the sleeper in {name} did not start");
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
         let (window, pane) = created.split_once(' ').unwrap();
         (window.to_string(), pane.to_string())
     };
