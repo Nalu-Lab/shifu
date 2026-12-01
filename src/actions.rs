@@ -52,6 +52,7 @@ pub fn current_window(tmux: &Tmux) -> Res<String> {
 
 /// 对名叫 `name` 的 agent 做 `action`；`page` 是当前页（窗口 id）。
 pub fn run(tmux: &Tmux, shifu: &str, action: Action, name: &str, page: &str) -> Res<()> {
+    agent::check_name(name)?;
     let agent = agent::load(name)?.ok_or_else(|| crate::trf!("没有叫 {name} 的 agent", "No agent named {name}"))?;
     match action {
         Action::Jump => jump(tmux, window_of(&agent, &tmux.panes()), &agent),

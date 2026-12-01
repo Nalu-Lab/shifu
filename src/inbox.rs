@@ -972,6 +972,17 @@ mod tests {
     use super::*;
 
     #[test]
+    fn an_inbox_is_always_a_folder_inside_inbox() {
+        let home = Path::new("/home/someone/.shifu");
+        assert_eq!(directory(home, "claude-x.y").unwrap(), home.join("inbox/claude-x.y"));
+        // `..` would be <SHIFU_HOME> itself, `.` the inbox folder that holds every conversation's.
+        for bad in [".", "..", "../agents", ".hidden", "a/b", ""] {
+            assert!(directory(home, bad).is_err(), "{bad:?}");
+            assert!(path(home, bad, "receipt-1").is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
     fn the_pointer_fits_the_typed_limit_in_both_languages() {
         let long = format!("Please review the release notes for 0.4.12 and check every link. {}", "detail ".repeat(100));
         let file = Path::new("/Users/someone/.shifu/app/inbox/codex-nalu-dev/full/tell-13549-1796106239871254000.md");

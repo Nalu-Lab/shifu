@@ -211,10 +211,9 @@ pub fn reclaim_moved(tmux: &Tmux, agent: &Agent) -> Res<bool> {
     reclaim_locked(tmux, &current)
 }
 
-/// Agent names are letters, digits, `-`, `_` and `.` (`agent::unique_name`); only such a name goes into the tmux
-/// format and command below.
+/// Only a name `agent::is_safe_name` accepts goes into the tmux format and command below.
 fn plain_name(name: &str) -> bool {
-    !name.is_empty() && name.chars().all(|c| c.is_ascii_alphanumeric() || "-_.".contains(c))
+    agent::is_safe_name(name)
 }
 
 /// `reclaim_moved` for a caller holding `Tmux::start_lock` (launches, Resume and Close hold it too), with `record`
@@ -523,6 +522,7 @@ pub fn retry_agent(cfg: &Config, name: &str) -> Res<()> {
 }
 
 fn restart_agent(cfg: &Config, name: &str, fresh: bool) -> Res<()> {
+    agent::check_name(name)?;
     agent::load(name)?.ok_or_else(|| format!("no agent named {name}"))?;
     // Decided and carried out as one launch: a create or another Resume of this agent finishes first, and no
     // launch on the socket looks at the panes until this one's pane is recorded (see `agent::Launch`).
@@ -580,6 +580,7 @@ fn restart_agent(cfg: &Config, name: &str, fresh: bool) -> Res<()> {
 /// Keep the record until the conversation ends. A live workbench pane must be reclaimed before its session can
 /// be ended. An exited workbench pane has no process left to identify, so Close dismisses only the record.
 pub fn kill_agent(name: &str) -> Res<()> {
+    agent::check_name(name)?;
     let record = agent::load(name)?.ok_or_else(|| format!("no agent named {name}"))?;
     let _launch = agent::Launch::begin(&record.name)?;
     let tmux = Tmux::from_env();
@@ -628,8 +629,26 @@ const SHIFT_ENTER: &str = "\x1b[13;2u";
 /// Written straight into the agent's pane. Sent through the attached terminal instead, tmux parses it as a key and,
 /// for programs that did not ask for extended keys (Codex), turns it into a plain Enter, which submits.
 pub fn send_shift_enter(name: &str) -> Res<()> {
+    let tmux = Tmux::from_env();
+    let pane = own_pane(&tmux, name)?;
+    tmux.run(["send-keys", "-t", &pane, "-l", SHIFT_ENTER]).map(|_| ())
+}
+
+/// The pane of the conversation `name`, once its session (`exact_target`) is seen to hold that pane. Keys go to that
+/// pane only: two names can share a session name (`claude-my.proj` and `claude-my_proj`, from before `make_name`
+/// kept them apart), and then the session found by name may be the other conversation's.
+fn own_pane(tmux: &Tmux, name: &str) -> Res<String> {
+    let record = agent::load(name)?.ok_or_else(|| crate::trf!("没有叫 {name} 的对话", "No conversation named {name}"))?;
+    let pane = record.pane_id.ok_or_else(|| crate::trf!("{name} 没有窗格", "{name} has no pane"))?;
     let target = format!("{}:", exact_target(name));
-    Tmux::from_env().run(["send-keys", "-t", &target, "-l", SHIFT_ENTER]).map(|_| ())
+    let active = tmux.run(["display-message", "-p", "-t", &target, "#{pane_id}"]).unwrap_or_default();
+    if active.trim() != pane {
+        return Err(crate::trf!(
+            "{name} 的会话里不是它自己的窗格，按键没有发出",
+            "{name}'s session does not hold its own pane; no keys were sent"
+        ));
+    }
+    Ok(pane)
 }
 
 /// Leaves tmux's scroll mode, if the pane is in it. A wheel turn over a program that does not take the mouse
@@ -637,9 +656,10 @@ pub fn send_shift_enter(name: &str) -> Res<()> {
 /// The inner command names the pane too: left bare it goes to whichever session tmux thinks is current, which with
 /// several agents open is another one, and that one answers "not in a mode".
 pub fn leave_scroll(name: &str) -> Res<()> {
-    let target = format!("{}:", exact_target(name));
-    let cancel = format!("send-keys -t '{target}' -X cancel");
-    Tmux::from_env().run(["if-shell", "-F", "-t", &target, "#{pane_in_mode}", &cancel]).map(|_| ())
+    let tmux = Tmux::from_env();
+    let pane = own_pane(&tmux, name)?;
+    let cancel = format!("send-keys -t '{pane}' -X cancel");
+    tmux.run(["if-shell", "-F", "-t", &pane, "#{pane_in_mode}", &cancel]).map(|_| ())
 }
 
 pub fn reveal(cwd: &str) -> Res<()> {

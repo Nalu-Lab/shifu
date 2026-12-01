@@ -98,9 +98,7 @@ async fn search_conversations(cache: State<'_, search::SearchCache>, query: Stri
 #[tauri::command]
 async fn codex_file_link_labels(app: AppHandle, name: String, session_id: String) -> Result<Vec<search::CodexFileLink>, String> {
     tauri::async_runtime::spawn_blocking(move || {
-        if !shifu::agent::is_safe_name(&name) {
-            return Err("invalid conversation name".to_string());
-        }
+        shifu::agent::check_name(&name)?;
         let record = shifu::agent::load(&name)?.ok_or("conversation not found")?;
         if record.kind != shifu::agent::Kind::Codex || record.session_id.as_deref() != Some(session_id.as_str()) {
             return Err("conversation changed".to_string());
@@ -187,6 +185,7 @@ async fn models_list(cfg: State<'_, Config>) -> Result<Vec<models::AgentModels>,
 
 #[tauri::command]
 fn agent_new(cfg: State<Config>, kind: String, cwd: String) -> Result<String, String> {
+    shifu::agents_spec::check_offered(&kind)?;
     session::create_agent(&cfg, &kind, &cwd, None, None)
 }
 
@@ -411,6 +410,7 @@ fn task_add_agent(
 /// The user's own name for an agent (its tab); blank goes back to the conversation topic.
 #[tauri::command]
 fn agent_rename(name: String, label: String) -> Result<(), String> {
+    shifu::agent::check_name(&name)?;
     let _lock = shifu::agent::lock()?;
     let mut record = shifu::agent::load(&name)?.ok_or_else(|| format!("no agent named {name}"))?;
     let label = label.trim();
@@ -510,6 +510,7 @@ async fn task_goal_assign(cfg: State<'_, Config>, ptys: State<'_, pty::Ptys>, id
 
 #[tauri::command]
 fn agent_reorder(cfg: State<Config>, tasks: State<Tasks>, task: String, names: Vec<String>) -> Result<TaskFile, String> {
+    names.iter().try_for_each(|name| shifu::agent::check_name(name))?;
     tasks.reorder_agents(&cfg, &task, &names)
 }
 
@@ -582,17 +583,20 @@ fn app_name() -> &'static str {
 
 #[tauri::command]
 fn agent_resume(cfg: State<Config>, name: String) -> Result<(), String> {
+    shifu::agent::check_name(&name)?;
     session::resume_agent(&cfg, &name)
 }
 
 #[tauri::command]
 fn agent_retry(cfg: State<Config>, name: String) -> Result<(), String> {
+    shifu::agent::check_name(&name)?;
     session::retry_agent(&cfg, &name)
 }
 
 /// Why `name` ended right after it started; `None` when it did not (or its dead pane is gone).
 #[tauri::command]
 async fn agent_launch_failure(name: String) -> Result<Option<shifu::launch_failure::LaunchFailure>, String> {
+    shifu::agent::check_name(&name)?;
     tauri::async_runtime::spawn_blocking(move || {
         let Some(record) = shifu::agent::load(&name)? else { return Ok(None) };
         Ok(shifu::launch_failure::check(&shifu::tmux::Tmux::from_env(), &record))
@@ -603,6 +607,7 @@ async fn agent_launch_failure(name: String) -> Result<Option<shifu::launch_failu
 
 #[tauri::command]
 fn agent_reveal(name: String) -> Result<(), String> {
+    shifu::agent::check_name(&name)?;
     let record = shifu::agent::load(&name)?.ok_or_else(|| format!("no agent named {name}"))?;
     session::reveal(&record.cwd)
 }
@@ -623,6 +628,7 @@ async fn term_attach(
     cols: u16,
     rows: u16,
 ) -> Result<u32, String> {
+    shifu::agent::check_name(&name)?;
     let ptys = ptys.inner().clone();
     let socket = cfg.socket.clone();
     tauri::async_runtime::spawn_blocking(move || {
@@ -646,6 +652,7 @@ async fn term_shift_enter(ptys: State<'_, Ptys>, name: String, id: Option<u32>) 
             return ptys.session_input(id, |pane| shifu::tmux::Tmux::from_env()
                 .run(["send-keys", "-t", pane, "-l", "\x1b[13;2u"]).map(|_| ()));
         }
+        shifu::agent::check_name(&name)?;
         let record = shifu::agent::load(&name)?.ok_or("conversation not found")?;
         let pane = record.pane_id.ok_or("conversation has no pane")?;
         ptys.serialize_input(&pane, || session::send_shift_enter(&name))
@@ -662,6 +669,7 @@ async fn term_leave_scroll(ptys: State<'_, Ptys>, name: String, id: Option<u32>)
                 shifu::tmux::Tmux::from_env().run(["if-shell", "-F", "-t", pane, "#{pane_in_mode}", &cancel]).map(|_| ())
             });
         }
+        shifu::agent::check_name(&name)?;
         session::leave_scroll(&name)
     }).await.map_err(|e| e.to_string())?
 }

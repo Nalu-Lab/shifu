@@ -147,7 +147,8 @@ fn agents_dir() -> PathBuf {
     shifu_home().join("agents")
 }
 
-/// 名字只留 `[A-Za-z0-9._-]`，其他换成 `-`；连续的 `-` 合并，首尾的 `-` 去掉，空了用 `agent`。
+/// 名字只留 `[A-Za-z0-9._-]`，其他换成 `-`；连续的 `-` 合并，开头的 `-`、`.` 和结尾的 `-` 去掉，空了用 `agent`。
+/// The result always passes `is_safe_name`.
 pub fn sanitize_name(raw: &str) -> String {
     let mut out = String::new();
     for c in raw.chars() {
@@ -157,31 +158,52 @@ pub fn sanitize_name(raw: &str) -> String {
         }
         out.push(c);
     }
-    let trimmed = out.trim_matches('-');
+    let trimmed = out.trim_start_matches(['-', '.']).trim_end_matches('-');
     if trimmed.is_empty() { "agent".to_string() } else { trimmed.to_string() }
 }
 
 /// `<agent>-<目录名>`，与已有名字重名就加 `-2`、`-3`……
+/// A name also counts as taken when its tmux session name (`app_session::session_name`, which turns `.` into `_`) is
+/// another name's: `claude-my.proj` and `claude-my_proj` would share one session.
 pub fn make_name(command: &str, cwd: &Path, taken: &[String]) -> String {
     let program = Path::new(command).file_name().and_then(|s| s.to_str()).unwrap_or(command);
     let dir = cwd.file_name().and_then(|s| s.to_str()).unwrap_or("");
     let base = sanitize_name(&format!("{program}-{dir}"));
-    if !taken.contains(&base) {
+    let sessions: Vec<String> = taken.iter().map(|t| crate::app_session::session_name(t)).collect();
+    let free = |candidate: &String| !taken.contains(candidate) && !sessions.contains(&crate::app_session::session_name(candidate));
+    if free(&base) {
         return base;
     }
     (2..)
         .map(|n| format!("{base}-{n}"))
-        .find(|candidate| !taken.contains(candidate))
+        .find(free)
         .expect("无限序列一定有空位")
 }
 
-/// hook 从环境变量拿到的名字要能安全拼成文件名。
+/// The one rule for an agent name, wherever it comes from (a hook's `SHIFU_ID`, the app, the command line, a record
+/// on disk): letters, digits, `.`, `_` and `-`, not starting with `.` or `-`. So it is a plain file name in
+/// `agents/` and `inbox/` (never `.`, `..`, a path or a hidden file) and never read as an option by tmux.
 pub fn is_safe_name(name: &str) -> bool {
-    !name.is_empty() && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '_' || c == '-')
+    !name.is_empty()
+        && !name.starts_with(['.', '-'])
+        && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '_' || c == '-')
 }
 
-fn agent_path(name: &str) -> PathBuf {
-    agents_dir().join(format!("{name}.json"))
+/// `is_safe_name` as an error for the caller to pass on.
+pub fn check_name(name: &str) -> Res<()> {
+    if is_safe_name(name) {
+        Ok(())
+    } else {
+        Err(crate::trf!(
+            "{name:?} 不是合法的对话名：只能用字母、数字、.、_、-，且不能以 . 或 - 开头",
+            "{name:?} is not a valid conversation name: only letters, digits, ., _ and -, not starting with . or -"
+        ))
+    }
+}
+
+fn agent_path(name: &str) -> Res<PathBuf> {
+    check_name(name)?;
+    Ok(agents_dir().join(format!("{name}.json")))
 }
 
 /// An exclusive lock on `<dir>/.lock`, released when the file is dropped (or its process dies).
@@ -208,18 +230,19 @@ pub fn lock() -> Res<fs::File> {
 
 /// 先写临时文件再 rename，读的人不会读到半个文件。
 pub fn save(agent: &Agent) -> Res<()> {
+    let dest = agent_path(&agent.name)?;
     let dir = agents_dir();
     fs::create_dir_all(&dir).map_err(|e| crate::trf!("创建 {} 失败: {e}", "Creating {} failed: {e}", dir.display()))?;
     let text = serde_json::to_string_pretty(agent).map_err(|e| crate::trf!("序列化失败: {e}", "Serializing failed: {e}"))?;
     let tmp = dir.join(format!(".{}.{}.tmp", agent.name, std::process::id()));
     fs::write(&tmp, text).map_err(|e| crate::trf!("写 {} 失败: {e}", "Writing {} failed: {e}", tmp.display()))?;
-    let dest = agent_path(&agent.name);
     fs::rename(&tmp, &dest).map_err(|e| crate::trf!("改名到 {} 失败: {e}", "Renaming to {} failed: {e}", dest.display()))
 }
 
 /// Like `save`, but only when no record of that name exists yet; `Ok(false)` when one does. The whole file
 /// appears at once (written aside, then hard-linked into place, which fails if the name is taken).
 pub fn save_new(agent: &Agent) -> Res<bool> {
+    let dest = agent_path(&agent.name)?;
     let dir = agents_dir();
     fs::create_dir_all(&dir).map_err(|e| crate::trf!("创建 {} 失败: {e}", "Creating {} failed: {e}", dir.display()))?;
     let text = serde_json::to_string_pretty(agent).map_err(|e| crate::trf!("序列化失败: {e}", "Serializing failed: {e}"))?;
@@ -227,7 +250,6 @@ pub fn save_new(agent: &Agent) -> Res<bool> {
     let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let tmp = dir.join(format!(".{}.{}.{seq}.new.tmp", agent.name, std::process::id()));
     fs::write(&tmp, text).map_err(|e| crate::trf!("写 {} 失败: {e}", "Writing {} failed: {e}", tmp.display()))?;
-    let dest = agent_path(&agent.name);
     let linked = fs::hard_link(&tmp, &dest);
     let _ = fs::remove_file(&tmp);
     match linked {
@@ -292,6 +314,7 @@ impl Launch {
     }
 
     fn open(name: &str) -> Res<(PathBuf, fs::File)> {
+        check_name(name)?;
         let dir = agents_dir();
         fs::create_dir_all(&dir).map_err(|e| crate::trf!("创建 {} 失败: {e}", "Creating {} failed: {e}", dir.display()))?;
         let path = launch_lock_path(name);
@@ -307,6 +330,9 @@ fn launch_lock_path(name: &str) -> PathBuf {
 
 /// Whether some process is launching the named agent right now (holds its `Launch`).
 pub fn launching(name: &str) -> bool {
+    if !is_safe_name(name) {
+        return false;
+    }
     let Ok(file) = fs::OpenOptions::new().write(true).open(launch_lock_path(name)) else { return false };
     matches!(file.try_lock(), Err(fs::TryLockError::WouldBlock))
 }
@@ -335,7 +361,7 @@ pub fn release(reserved: &Agent) -> Res<()> {
 
 /// 文件不存在返回 `Ok(None)`。
 pub fn load(name: &str) -> Res<Option<Agent>> {
-    let path = agent_path(name);
+    let path = agent_path(name)?;
     match fs::read_to_string(&path) {
         Ok(text) => serde_json::from_str(&text)
             .map(Some)
@@ -346,7 +372,7 @@ pub fn load(name: &str) -> Res<Option<Agent>> {
 }
 
 pub fn remove(name: &str) -> Res<()> {
-    match fs::remove_file(agent_path(name)) {
+    match fs::remove_file(agent_path(name)?) {
         Ok(()) => Ok(()),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
         Err(e) => Err(crate::trf!("删 {name} 失败: {e}", "Deleting {name} failed: {e}")),
@@ -370,6 +396,13 @@ pub fn list() -> (Vec<Agent>, Vec<String>) {
         }
         match fs::read_to_string(&path) {
             Ok(text) => match serde_json::from_str::<Agent>(&text) {
+                // A record whose name is not one Shifu makes would be joined into paths and tmux commands: left out.
+                Ok(agent) if !is_safe_name(&agent.name) => problems.push(crate::trf!(
+                    "{} 里的名字 {:?} 不合法，已跳过",
+                    "{} names the conversation {:?}, which is not a valid name; skipped",
+                    path.display(),
+                    agent.name
+                )),
                 Ok(agent) => agents.push(agent),
                 Err(e) => problems.push(crate::trf!("{} 格式不对: {e}", "{} is malformed: {e}", path.display())),
             },
@@ -476,8 +509,50 @@ mod tests {
     #[test]
     fn safe_names() {
         assert!(is_safe_name("claude-a.b_c"));
-        assert!(!is_safe_name("../x"));
-        assert!(!is_safe_name(""));
+        assert!(is_safe_name("claude-my_proj-2"));
+        for bad in ["", ".", "..", "../x", "..x", ".hidden", "-t", "a/b", "a b", "a\\b", "x:y", "名字"] {
+            assert!(!is_safe_name(bad), "{bad:?}");
+            assert!(check_name(bad).is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn sanitized_names_are_always_safe() {
+        assert_eq!(sanitize_name(".."), "agent");
+        assert_eq!(sanitize_name("."), "agent");
+        assert_eq!(sanitize_name("../etc"), "etc");
+        assert_eq!(sanitize_name(".config"), "config");
+        assert_eq!(sanitize_name("-.-x"), "x");
+        for raw in ["", ".", "..", "../..", "-.", ".-.", "a/../b", "中文", "x.", "_x"] {
+            assert!(is_safe_name(&sanitize_name(raw)), "{raw:?} -> {:?}", sanitize_name(raw));
+        }
+    }
+
+    #[test]
+    fn load_save_remove_and_launch_refuse_unsafe_names() {
+        // Refused before any path is built: nothing under SHIFU_HOME is read, written or deleted.
+        for bad in [".", "..", "../x", "../agents/x", ".x", "a/b"] {
+            assert!(load(bad).is_err(), "load {bad:?}");
+            assert!(remove(bad).is_err(), "remove {bad:?}");
+            assert!(Launch::begin(bad).is_err(), "launch {bad:?}");
+            assert!(!launching(bad), "launching {bad:?}");
+            let record = sample(bad, Status::Idle, 1, "%1");
+            assert!(save(&record).is_err(), "save {bad:?}");
+            assert!(save_new(&record).is_err(), "save_new {bad:?}");
+        }
+    }
+
+    #[test]
+    fn names_that_share_a_tmux_session_are_kept_apart() {
+        // tmux turns `.` into `_`: claude-my.proj and claude-my_proj would both be session claude-my_proj.
+        let taken = vec!["claude-my.proj".to_string()];
+        assert_eq!(make_name("claude", Path::new("/w/my_proj"), &taken), "claude-my_proj-2");
+        let taken = vec!["claude-my_proj".to_string()];
+        assert_eq!(make_name("claude", Path::new("/w/my.proj"), &taken), "claude-my.proj-2");
+        let taken = vec!["claude-my_proj".to_string(), "claude-my.proj-2".to_string()];
+        assert_eq!(make_name("claude", Path::new("/w/my.proj"), &taken), "claude-my.proj-3");
+        // Unrelated names are unaffected.
+        assert_eq!(make_name("claude", Path::new("/w/my.proj"), &["claude-other".to_string()]), "claude-my.proj");
     }
 
     #[test]

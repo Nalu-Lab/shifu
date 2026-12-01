@@ -309,7 +309,7 @@ impl Tasks {
         let refs: Vec<AgentRef> =
             agents.into_iter().map(|a| AgentRef { name: a.name, cwd: a.cwd, created_at: a.created_at }).collect();
         // A record that cannot be read is not gone: only a missing file drops its name.
-        let repaired = repair_names(file.clone(), &refs, |name| matches!(agent::load(name), Ok(None)));
+        let repaired = repair_names(file.clone(), &refs, |name| !agent::is_safe_name(name) || matches!(agent::load(name), Ok(None)));
         let adopted = adopt_orphans(repaired, &refs, now_ms());
         if adopted != file {
             write(cfg, &adopted)?;
@@ -319,6 +319,7 @@ impl Tasks {
 
     /// New task in `project` with its first agent; becomes the current task.
     pub fn create(&self, cfg: &Config, project: &str, name: &str, kind: &str, pick: Pick) -> Res<Changed> {
+        shifu::agents_spec::check_offered(kind)?;
         let _held = self.guard();
         let project = canonical_dir(project)?;
         let mut file = Self::current_file(cfg)?;
@@ -337,6 +338,7 @@ impl Tasks {
     /// A conversation dropped on a folder that has no task yet: a new task there, named after the folder, takes it
     /// over from its old task. No new session starts.
     pub fn create_with_agent(&self, cfg: &Config, project: &str, agent: &str) -> Res<TaskFile> {
+        agent::check_name(agent)?;
         let _held = self.guard();
         let project = canonical_dir(project)?;
         let file = Self::current_file(cfg)?;
@@ -349,6 +351,7 @@ impl Tasks {
     }
 
     pub fn add_agent(&self, cfg: &Config, task_id: &str, kind: &str, pick: Pick) -> Res<Changed> {
+        shifu::agents_spec::check_offered(kind)?;
         let _held = self.guard();
         let mut file = Self::current_file(cfg)?;
         let task = file.tasks.iter_mut().find(|t| t.id == task_id).ok_or_else(|| format!("no task {task_id}"))?;
@@ -390,7 +393,8 @@ impl Tasks {
         let file = Self::current_file(cfg)?;
         let task = file.tasks.iter().find(|t| t.id == task_id).ok_or_else(|| format!("no task {task_id}"))?;
         for name in &task.agents {
-            if agent::load(name)?.is_some() {
+            // A name no record can have (not `is_safe_name`) has nothing to end.
+            if agent::is_safe_name(name) && agent::load(name)?.is_some() {
                 session::kill_agent(name)?;
             }
         }
@@ -402,6 +406,7 @@ impl Tasks {
 
     /// Ends one agent and takes its name off its task.
     pub fn kill_agent(&self, cfg: &Config, name: &str) -> Res<TaskFile> {
+        agent::check_name(name)?;
         let _held = self.guard();
         session::kill_agent(name)?;
         let file = forget_agent(Self::current_file(cfg)?, name);
@@ -412,6 +417,7 @@ impl Tasks {
     /// Dragging an agent's tab onto another task changes only its ownership: the agent keeps running and no
     /// layout file is touched. `current` stays put, so the dock keeps showing whatever it was showing.
     pub fn move_agent(&self, cfg: &Config, name: &str, to_id: &str) -> Res<TaskFile> {
+        agent::check_name(name)?;
         let _held = self.guard();
         let file = Self::current_file(cfg)?;
         if !file.tasks.iter().any(|t| t.id == to_id) {
