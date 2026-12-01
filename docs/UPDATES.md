@@ -10,6 +10,7 @@
 - 在英文系统的 Mac 上，Shifu 命令行和它给 Agent 的说明也是英文了：新对话收到的说明、`shifu status`、`tell`、`ask`、`reply`、`read` 的输出和转发前缀。settings.json 里写 `"language": "zh"` 或 `"en"` 可以自己指定。
 - 刚开、还没人输入过的 Codex 对话（Codex 0.171 起的新欢迎画面）显示为「空闲」，能收到 `shifu tell`、`shifu ask` 和第一条排队消息。
 - tmux 重启后，新对话不会占用旧对话的记录；关闭对话时若无法确认窗格状态，Shifu 会保留记录并提示错误。
+- 桌面版可以关闭旧工作台里已退出的对话；两条记录指向同一个窗格时，Shifu 会保护仍在运行的对话。
 - 同时开几个 Claude 对话时偶尔有一个启动失败（「claude-hooks.json is not valid JSON」），已修好。
 - 同一台远程 Mac 在两个中继上都留有连接时，命令行会列明两个中继和保存名称，提示按名称连接。
 - 0.4.4 及之后的版本可以在 App 里直接更新到这一版。从 0.4.7 起签名相同，授权全部保留；从 0.4.4–0.4.6 更新过来时，Computer Use 助手要在「系统设置 → 隐私与安全性」里重新打开「辅助功能」和「屏幕录制」，macOS 也可能再问一次桌面等文件夹的访问；反复弹出时见 [macOS 权限说明](MACOS-PERMISSIONS.md)。
@@ -269,6 +270,7 @@ Finder 的独立改名输入框现已可读取、输入并提交；操作结果�
 - On a Mac set to English, the Shifu CLI and what it tells agents are English too: the note new conversations get, the output of `shifu status`, `tell`, `ask`, `reply` and `read`, and the relay prefix. `"language": "en"` or `"zh"` in settings.json sets it by hand.
 - A Codex conversation that was just opened and never prompted (the new welcome screen from Codex 0.171) shows as idle and receives `shifu tell`, `shifu ask` and its first queued message.
 - After tmux restarts, a new conversation no longer picks up an old conversation's pane record; when Shifu cannot confirm a pane's state during Close, it keeps the record and reports the error.
+- The desktop can dismiss exited conversations left in the old terminal workbench, and Close protects the running conversation when two records point to the same pane.
 - Starting several Claude conversations at once occasionally failed one of them ("claude-hooks.json is not valid JSON"); fixed.
 - When a remote Mac is saved on two relays, the CLI lists both relay addresses and saved names so you can pick the connection by name.
 - 0.4.4 and later can update to this version from inside the app. From 0.4.7 on the signature is the same and every permission is kept; coming from 0.4.4–0.4.6, turn Accessibility and Screen Recording back on for the Computer Use helper in System Settings → Privacy & Security, and macOS may ask again for folders such as Desktop. If the prompts keep coming, see [macOS permissions across updates](MACOS-PERMISSIONS.md).
