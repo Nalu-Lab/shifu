@@ -125,3 +125,19 @@ fn app_commands_follow_the_app_s_own_choice_with_shifu_home_unset() {
     }
     fs::remove_dir_all(&home).unwrap();
 }
+
+/// A CLI-only install (no desktop app, SHIFU_HOME unset) keeps the terminal edition's own settings for Computer Use,
+/// as docs/COMPUTER-USE.md says: its `~/.shifu/settings.json` choice of language shows that home was used.
+#[test]
+fn a_cli_only_install_keeps_its_own_computer_settings() {
+    let home = std::env::temp_dir().join(format!("shifu-english-cli-only-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&home);
+    fs::create_dir_all(home.join(".shifu")).unwrap();
+    fs::write(home.join(".shifu/settings.json"), r#"{"language":"en"}"#).unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_shifu")).args(["computer", "help"]).env("HOME", &home).env_remove("SHIFU_HOME")
+        .env_remove("SHIFU_SOCKET").output().unwrap();
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(!home.join(".shifu/app").exists(), "computer created an app home on a CLI-only install");
+    assert!(text.contains("shifu computer") && !has_cjk(&text), "{text}");
+    fs::remove_dir_all(&home).unwrap();
+}

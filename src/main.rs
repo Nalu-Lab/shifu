@@ -105,13 +105,24 @@ fn wants_help(args: &[String]) -> bool {
 
 /// Commands that work on the desktop app's conversations and settings. They choose its home before anything else,
 /// in particular before any text is put into a language: `shifu::lang` decides once, from the home in effect, so
-/// the app's own language choice counts. Computer Use reads its foreground policy from that home's settings too.
-const APP_COMMANDS: [&str; 10] = ["agents", "status", "tell", "resume", "inbox", "ask", "reply", "read", "remote", "computer"];
+/// the app's own language choice counts.
+const APP_COMMANDS: [&str; 9] = ["agents", "status", "tell", "resume", "inbox", "ask", "reply", "read", "remote"];
 
-fn dispatch(args: &[String]) -> Result<(), String> {
-    if args.first().is_some_and(|c| APP_COMMANDS.contains(&c.as_str())) {
+/// Picks the home for this run, once, at the real entry point (it sets environment variables, which is only safe
+/// while the process is single-threaded; `dispatch` itself never does, so tests can call it). App commands use the
+/// desktop app's home. `computer` uses it only where the app is installed: its foreground policy lives in that
+/// home's settings.json, and a CLI-only install keeps `~/.shifu/settings.json`, as docs/COMPUTER-USE.md says.
+fn choose_home(args: &[String]) {
+    let Some(cmd) = args.first().map(String::as_str) else { return };
+    let app_installed = || {
+        std::path::Path::new(&std::env::var_os("HOME").unwrap_or_default()).join(".shifu/app").is_dir()
+    };
+    if APP_COMMANDS.contains(&cmd) || (cmd == "computer" && app_installed()) {
         bridge::default_to_app();
     }
+}
+
+fn dispatch(args: &[String]) -> Result<(), String> {
     if let Some(usage) = args.first().and_then(|c| subcommand_usage(c)).filter(|_| wants_help(args)) {
         println!("{usage}");
         return Ok(());
@@ -202,6 +213,7 @@ fn main() -> ExitCode {
         hook::run(args.get(1).map(String::as_str).unwrap_or(""), args.get(2).map(String::as_str).unwrap_or(""));
         return ExitCode::SUCCESS;
     }
+    choose_home(&args);
     match dispatch(&args) {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
