@@ -26,11 +26,23 @@ pub fn english_in(settings: &str) -> Option<bool> {
     v["language"].as_str().and_then(english_tag)
 }
 
-fn decide(home: &Path) -> bool {
+/// The choice in `home`, else the Mac's language as the desktop app recorded it in `app_home` (when given). The terminal
+/// edition's home (`~/.shifu`, used when SHIFU_HOME is unset) has no recorded language of its own, and the language
+/// is decided before a command may switch to the app's home (`bridge::default_to_app`), so it used to stay Chinese
+/// on an English Mac.
+fn decide(home: &Path, app_home: Option<&Path>) -> bool {
     let chosen = std::fs::read_to_string(home.join("settings.json")).ok().and_then(|text| english_in(&text));
-    chosen
-        .or_else(|| std::fs::read_to_string(home.join(SYSTEM_LANGUAGE_FILE)).ok().and_then(|tag| english_tag(&tag)))
-        .unwrap_or(false)
+    let recorded = |dir: &Path| std::fs::read_to_string(dir.join(SYSTEM_LANGUAGE_FILE)).ok().and_then(|tag| english_tag(&tag));
+    chosen.or_else(|| recorded(home)).or_else(|| app_home.and_then(recorded)).unwrap_or(false)
+}
+
+/// The desktop app's home, where it records the Mac's language: consulted only when SHIFU_HOME is not set. A home
+/// set on purpose (by the app for its agents, or by a test) answers for itself.
+fn app_home() -> Option<std::path::PathBuf> {
+    if std::env::var_os("SHIFU_HOME").is_some_and(|v| !v.is_empty()) {
+        return None;
+    }
+    Some(std::path::PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join(".shifu/app"))
 }
 
 /// Whether to speak English. Decided once per process. Unit tests always get the Chinese default their
@@ -41,7 +53,7 @@ pub fn english() -> bool {
         return false;
     }
     static ENGLISH: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ENGLISH.get_or_init(|| decide(&crate::agent::shifu_home()))
+    *ENGLISH.get_or_init(|| decide(&crate::agent::shifu_home(), app_home().as_deref()))
 }
 
 /// Records the Mac's language (`en-US`, `zh-Hans-CN`, …) for the CLI and the agents' hooks; written whole, and only
@@ -80,15 +92,29 @@ mod tests {
         assert_eq!(english_in("not json"), None);
         let home = std::env::temp_dir().join(format!("shifu-lang-{}", std::process::id()));
         std::fs::create_dir_all(&home).unwrap();
-        assert!(!decide(&home));
+        assert!(!decide(&home, None));
         save_system_language(&home, "en-US").unwrap();
-        assert!(decide(&home));
+        assert!(decide(&home, None));
         std::fs::write(home.join("settings.json"), r#"{"language":"zh"}"#).unwrap();
-        assert!(!decide(&home));
+        assert!(!decide(&home, None));
         std::fs::write(home.join("settings.json"), "{not json").unwrap();
-        assert!(decide(&home), "an unreadable settings.json falls back to the Mac's language");
+        assert!(decide(&home, None), "an unreadable settings.json falls back to the Mac's language");
         save_system_language(&home, "zh-Hans-CN").unwrap();
-        assert!(!decide(&home));
+        assert!(!decide(&home, None));
         std::fs::remove_dir_all(&home).unwrap();
+    }
+
+    #[test]
+    fn a_home_without_a_recorded_language_follows_the_app_s_record() {
+        let base = std::env::temp_dir().join(format!("shifu-lang-app-{}", std::process::id()));
+        let (terminal, app) = (base.join("terminal"), base.join("app"));
+        std::fs::create_dir_all(&terminal).unwrap();
+        std::fs::create_dir_all(&app).unwrap();
+        assert!(!decide(&terminal, Some(&app)));
+        save_system_language(&app, "en-US").unwrap();
+        assert!(decide(&terminal, Some(&app)), "the terminal edition's home follows the Mac's recorded language");
+        std::fs::write(terminal.join("settings.json"), r#"{"language":"zh"}"#).unwrap();
+        assert!(!decide(&terminal, Some(&app)), "a choice in the home itself still wins");
+        std::fs::remove_dir_all(&base).unwrap();
     }
 }

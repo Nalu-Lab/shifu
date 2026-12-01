@@ -103,6 +103,28 @@ fn wants_help(args: &[String]) -> bool {
     matches!(args.get(1).map(String::as_str), Some("-h" | "--help"))
 }
 
+/// Commands that work on the desktop app's conversations and settings. They choose its home before anything else,
+/// in particular before any text is put into a language: `shifu::lang` decides once, from the home in effect, so
+/// the app's own language choice counts.
+const APP_COMMANDS: [&str; 9] = ["agents", "status", "tell", "resume", "inbox", "ask", "reply", "read", "remote"];
+
+/// Picks the home for this run, once, at the real entry point (it sets environment variables, which is only safe
+/// while the process is single-threaded; `dispatch` itself never does, so tests can call it). App commands use the
+/// desktop app's home. `computer` uses it only where the app has been set up (`app_installed`): its foreground policy lives in that
+/// home's settings.json, and a CLI-only install keeps `~/.shifu/settings.json`, as docs/COMPUTER-USE.md says.
+fn choose_home(args: &[String]) {
+    let Some(cmd) = args.first().map(String::as_str) else { return };
+    // Files only the desktop app writes into its home when it starts (its permissions choice in settings.json, the
+    // Mac's language), not the folder: the CLI itself can create `~/.shifu/app` and its subfolders (`shifu ask`).
+    let app_installed = || {
+        let app = std::path::Path::new(&std::env::var_os("HOME").unwrap_or_default()).join(".shifu/app");
+        app.join("settings.json").is_file() || app.join(shifu::lang::SYSTEM_LANGUAGE_FILE).is_file()
+    };
+    if APP_COMMANDS.contains(&cmd) || (cmd == "computer" && app_installed()) {
+        bridge::default_to_app();
+    }
+}
+
 fn dispatch(args: &[String]) -> Result<(), String> {
     if let Some(usage) = args.first().and_then(|c| subcommand_usage(c)).filter(|_| wants_help(args)) {
         println!("{usage}");
@@ -113,7 +135,6 @@ fn dispatch(args: &[String]) -> Result<(), String> {
         Some("new") => commands::cmd_new(&args[1..]),
         Some("ls") => commands::cmd_ls(),
         Some("agents") => {
-            bridge::default_to_app();
             shifu::clis::cmd_agents(&args[1..])
         }
         Some("jump") => commands::cmd_jump(),
@@ -128,31 +149,24 @@ fn dispatch(args: &[String]) -> Result<(), String> {
         Some("tally") => commands::cmd_tally(),
         Some("act") => commands::cmd_act(&args[1..]),
         Some("status") => {
-            bridge::default_to_app();
             bridge::cmd_status(&args[1..])
         }
         Some("tell") => {
-            bridge::default_to_app();
             bridge::cmd_tell(&args[1..])
         }
         Some("resume") => {
-            bridge::default_to_app();
             cmd_resume(&args[1..])
         }
         Some("inbox") => {
-            bridge::default_to_app();
             bridge::cmd_inbox(&args[1..])
         }
         Some("ask") => {
-            bridge::default_to_app();
             bridge::cmd_ask(&args[1..])
         }
         Some("reply") => {
-            bridge::default_to_app();
             bridge::cmd_reply(&args[1..])
         }
         Some("read") => {
-            bridge::default_to_app();
             bridge::cmd_read(&args[1..])
         }
         Some("sidebar") => sidebar::run(),
@@ -202,6 +216,7 @@ fn main() -> ExitCode {
         hook::run(args.get(1).map(String::as_str).unwrap_or(""), args.get(2).map(String::as_str).unwrap_or(""));
         return ExitCode::SUCCESS;
     }
+    choose_home(&args);
     match dispatch(&args) {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
