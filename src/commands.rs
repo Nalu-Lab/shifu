@@ -152,7 +152,9 @@ pub fn write_claude_hooks(kind: Kind, shifu: &str) -> Res<String> {
     };
     let path = shifu_home().join(file);
     if let Some(text) = text {
-        std::fs::write(&path, text).map_err(|e| format!("写 {} 失败: {e}", path.display()))?;
+        // Whole or not at all: several launches at once rewrite it while another reads it (`statusline::install`),
+        // and a half-written file read as "not valid JSON" failed that launch.
+        crate::app_session::write_atomic(&path, &text)?;
     }
     Ok(path.to_string_lossy().to_string())
 }
