@@ -1034,12 +1034,14 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("shifu-stamp-age-{}", std::process::id()));
         fs::create_dir_all(&dir).unwrap();
         fs::write(dir.join("a.json"), "{}").unwrap();
-        let now = std::time::SystemTime::now();
+        // Measured from the folder's own time, not this process's clock: a coarse file system (FAT's two seconds)
+        // or a paused runner can make the stamp already old when the test reads the clock.
         let fresh = FileStamp::read(&dir).unwrap();
-        assert!(fresh.may_hide_changes(now));
-        assert!(fresh.may_hide_changes(now + Duration::from_secs(1)));
-        assert!(!fresh.may_hide_changes(now + Duration::from_secs(5)));
-        assert!(!fresh.may_hide_changes(now - Duration::from_secs(5)), "stamped well ahead of the clock");
+        let changed = fs::metadata(&dir).unwrap().modified().unwrap();
+        assert!(fresh.may_hide_changes(changed));
+        assert!(fresh.may_hide_changes(changed + Duration::from_secs(1)));
+        assert!(!fresh.may_hide_changes(changed + Duration::from_secs(5)));
+        assert!(!fresh.may_hide_changes(changed - Duration::from_secs(5)), "stamped well ahead of the clock");
         settle(&dir);
         assert!(!FileStamp::read(&dir).unwrap().may_hide_changes(std::time::SystemTime::now()));
         fs::remove_dir_all(dir).unwrap();
