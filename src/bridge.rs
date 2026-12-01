@@ -120,8 +120,9 @@ pub fn codex_welcome(tmux: &Tmux, pane: &str) -> bool {
 }
 
 fn codex_startup_prompt(screen: &str) -> bool {
+    // Codex 0.171 dropped the "To get started, describe a task" line under its header (it draws its logo there),
+    // so the header and the empty box with its footer are what a fresh one shows in every version.
     screen.contains(">_ OpenAI Codex (")
-        && screen.contains("To get started, describe a task")
         // `»` from the Codex with the "← for agents" footer, `›` before it (see `inbox::composer_line`).
         && screen.lines().any(|line| matches!(line.trim(), "› Ask Codex to do anything" | "» Ask Codex to do anything"))
         && screen.contains("? for shortcuts")
@@ -489,6 +490,11 @@ mod tests {
         assert!(codex_startup_prompt(&welcome("»")));
         assert!(!codex_startup_prompt(&welcome("»").replace("Ask Codex to do anything", "half-typed")));
         assert!(!codex_startup_prompt(&format!("{}\nDo you trust the files in this folder?", welcome("»"))));
+        // Codex 0.171: no "To get started" line, its logo in its place, and only the shortcuts hint below the box.
+        let logo = ">_ OpenAI Codex (v0.171.0-alpha.13.2)\n   ~/Desktop/Workspace/nalu-dev\n\n        ⣀⣤⣤⣤⣀⣀\n     ⣠⣶⣿⣿⣿⣿⣿⣿\n\n› Ask Codex to do anything\n  ? for shortcuts";
+        assert!(codex_startup_prompt(logo));
+        assert!(!codex_startup_prompt(&logo.replace("Ask Codex to do anything", "half-typed")));
+        assert!(!codex_startup_prompt(&format!("{logo}\nesc to interrupt")));
     }
 
     fn row(name: &str, title: &str, task: Option<&str>, status: Status, since: u64, last: Option<&str>) -> Row {
