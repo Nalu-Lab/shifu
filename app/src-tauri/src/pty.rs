@@ -4,6 +4,8 @@ use std::collections::HashMap;
 use std::fs::File;
 use std::io::{Read, Write};
 use std::os::fd::BorrowedFd;
+#[cfg(test)]
+use std::path::Path;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, SyncSender, TrySendError, sync_channel};
 use std::sync::{Arc, Condvar, Mutex};
@@ -32,6 +34,8 @@ struct Session {
     pane: String,
     killer: Mutex<Box<dyn ChildKiller + Send + Sync>>,
     flow: Arc<Flow>,
+    /// The page instance (one loaded document) that attached it; see `Ptys::claim`.
+    owner: String,
 }
 
 /// All live PTYs, keyed by the id handed to the frontend.
@@ -40,6 +44,8 @@ pub struct Ptys {
     next_id: Arc<AtomicU32>,
     sessions: Arc<Mutex<HashMap<u32, Arc<Session>>>>,
     inputs: Arc<Mutex<HashMap<String, Arc<PaneGate>>>>,
+    /// The page instance whose attachments are live. A reloaded page is a new instance.
+    owner: Arc<Mutex<Option<String>>>,
 }
 
 impl Ptys {
@@ -52,7 +58,9 @@ impl Ptys {
         cwd: Option<&str>,
         env: &[(String, String)],
         pane: &str,
+        owner: &str,
     ) -> Result<u32, String> {
+        self.claim(owner);
         let pair = native_pty_system().openpty(size).map_err(|e| e.to_string())?;
 
         let mut cmd = CommandBuilder::new(program);
@@ -89,6 +97,7 @@ impl Ptys {
                 input: self.input_lock(pane),
                 pane: pane.to_string(),
                 flow: Arc::clone(&flow),
+                owner: owner.to_string(),
             }),
         );
 
@@ -102,6 +111,29 @@ impl Ptys {
             let _ = app.emit("pty-exit", PtyExit { id, code });
         });
         Ok(id)
+    }
+
+    /// A page instance takes over: every attachment owned by an earlier one (a document since reloaded) is retired
+    /// at once. Its `tmux attach` client is killed and its PTY forgotten without waiting for its output pump, which
+    /// may be stalled on acknowledgements the old page will never send; the tmux session and its conversation keep
+    /// running.
+    pub fn claim(&self, owner: &str) {
+        let retired: Vec<Arc<Session>> = {
+            let mut current = self.owner.lock().unwrap();
+            if current.as_deref() == Some(owner) {
+                return;
+            }
+            *current = Some(owner.to_string());
+            let mut sessions = self.sessions.lock().unwrap();
+            let old: Vec<u32> = sessions.iter().filter(|(_, s)| s.owner != owner).map(|(id, _)| *id).collect();
+            old.iter().filter_map(|id| sessions.remove(id)).collect()
+        };
+        for s in retired {
+            s.flow.close();
+            if let Err(e) = s.killer.lock().unwrap().kill() {
+                eprintln!("shifu-app: retiring an old page's terminal client: {e}");
+            }
+        }
     }
 
     fn session(&self, id: u32) -> Result<Arc<Session>, String> {
@@ -507,7 +539,7 @@ mod tests {
             ptys.sessions.lock().unwrap().insert(id, Arc::new(Session {
                 master: Mutex::new(pair.master), writer: InputQueue::spawn(writer),
                 killer: Mutex::new(child.clone_killer()), input: ptys.input_lock(pane), pane: pane.to_string(),
-                flow: Arc::default(),
+                flow: Arc::default(), owner: "page".into(),
             }));
             children.push(child);
         }
@@ -830,7 +862,7 @@ mod backpressure {
         drop(pair.slave);
         ptys.sessions.lock().unwrap().insert(1, Arc::new(Session {
             master: Mutex::new(pair.master), writer: InputQueue::spawn(Stuck(held, wrote)),
-            killer: Mutex::new(child.clone_killer()), input: ptys.input_lock("%7"), pane: "%7".into(), flow: Arc::default(),
+            killer: Mutex::new(child.clone_killer()), input: ptys.input_lock("%7"), pane: "%7".into(), flow: Arc::default(), owner: "page".into(),
         }));
         std::thread::scope(|threads| {
             let (holding, held_now) = channel();
@@ -859,7 +891,7 @@ mod backpressure {
         drop(pair.slave);
         ptys.sessions.lock().unwrap().insert(1, Arc::new(Session {
             master: Mutex::new(pair.master), writer: InputQueue::spawn(Stuck(held, wrote)),
-            killer: Mutex::new(child.clone_killer()), input: ptys.input_lock("%9"), pane: "%9".into(), flow: Arc::default(),
+            killer: Mutex::new(child.clone_killer()), input: ptys.input_lock("%9"), pane: "%9".into(), flow: Arc::default(), owner: "page".into(),
         }));
         // The keystroke's caller gives up; its bytes are still on their way and keep the pane.
         assert!(ptys.write_within(1, "typed", Duration::from_millis(50)).is_err());
@@ -883,5 +915,75 @@ mod backpressure {
         });
         child.kill().ok();
         child.wait().ok();
+    }
+}
+
+#[cfg(test)]
+mod owners {
+    use super::*;
+
+    fn attach(ptys: &Ptys, id: u32, owner: &str, program: &str, args: &[&str]) -> Box<dyn portable_pty::Child + Send + Sync> {
+        let pair = native_pty_system().openpty(PtySize { rows: 24, cols: 80, pixel_width: 0, pixel_height: 0 }).unwrap();
+        let mut cmd = CommandBuilder::new(program);
+        cmd.args(args);
+        let child = pair.slave.spawn_command(cmd).unwrap();
+        drop(pair.slave);
+        let writer = InputQueue::spawn(input_writer(&*pair.master).unwrap());
+        ptys.sessions.lock().unwrap().insert(id, Arc::new(Session {
+            master: Mutex::new(pair.master), writer, killer: Mutex::new(child.clone_killer()),
+            input: ptys.input_lock("%1"), pane: "%1".into(), flow: Arc::new(Flow::controlled()), owner: owner.into(),
+        }));
+        child
+    }
+
+    fn exits(child: &mut Box<dyn portable_pty::Child + Send + Sync>) -> bool {
+        (0..200).any(|_| child.try_wait().unwrap().is_some() || { std::thread::sleep(Duration::from_millis(10)); false })
+    }
+
+    #[test]
+    fn a_new_page_retires_the_old_pages_attachments_including_a_stalled_one() {
+        let ptys = Ptys::default();
+        ptys.claim("page-1");
+        let mut quiet = attach(&ptys, 1, "page-1", "cat", &[]);
+        let mut stalled = attach(&ptys, 2, "page-1", "cat", &[]);
+        // Its page stopped acknowledging with the window full: its pump would wait for good.
+        let flow = Arc::clone(&ptys.session(2).unwrap().flow);
+        flow.sent(IN_FLIGHT as usize);
+        let waiting = { let flow = Arc::clone(&flow); std::thread::spawn(move || flow.room(IN_FLIGHT, 1, None)) };
+        // The same page attaching again keeps what it has.
+        ptys.claim("page-1");
+        assert_eq!(ptys.sessions.lock().unwrap().len(), 2);
+        // The page reloads.
+        let started = Instant::now();
+        ptys.claim("page-2");
+        assert!(started.elapsed() < Duration::from_secs(1), "retiring waited on a pump");
+        assert!(ptys.sessions.lock().unwrap().is_empty());
+        assert!(waiting.join().unwrap().is_some(), "the stalled pump was not released");
+        assert!(exits(&mut quiet) && exits(&mut stalled), "an old client is still attached");
+        assert!(ptys.write(1, "x").is_err());
+    }
+
+    /// With tmux installed: the old page's `tmux attach` client goes, the session and what runs in it stay.
+    #[test]
+    fn retiring_detaches_the_tmux_client_and_keeps_the_session() {
+        let tmux = find_tmux();
+        let Some(tmux) = tmux else { eprintln!("tmux not installed; skipped"); return };
+        let socket = format!("shifu-owner-test-{}", std::process::id());
+        let run = |args: &[&str]| std::process::Command::new(&tmux).arg("-L").arg(&socket).args(args).output().unwrap();
+        assert!(run(&["new-session", "-d", "-s", "conv", "sleep 60"]).status.success());
+        let ptys = Ptys::default();
+        ptys.claim("page-1");
+        let mut client = attach(&ptys, 1, "page-1", &tmux, &["-L", &socket, "attach", "-t", "conv"]);
+        let clients = || String::from_utf8_lossy(&run(&["list-clients"]).stdout).lines().count();
+        assert!((0..200).any(|_| clients() == 1 || { std::thread::sleep(Duration::from_millis(10)); false }));
+        ptys.claim("page-2");
+        assert!(exits(&mut client));
+        assert!((0..200).any(|_| clients() == 0 || { std::thread::sleep(Duration::from_millis(10)); false }));
+        assert!(run(&["has-session", "-t", "conv"]).status.success(), "the conversation's session ended");
+        run(&["kill-server"]);
+    }
+
+    fn find_tmux() -> Option<String> {
+        ["/opt/homebrew/bin/tmux", "/usr/local/bin/tmux", "/usr/bin/tmux"].iter().find(|p| Path::new(p).exists()).map(|p| p.to_string())
     }
 }

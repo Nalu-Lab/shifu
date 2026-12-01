@@ -83,6 +83,13 @@ async fn pty_ack(ptys: State<'_, Ptys>, id: u32, seq: u64) -> Result<(), String>
     Ok(())
 }
 
+/// A newly loaded page (`owner`: its instance id) retires the terminals an earlier document attached.
+#[tauri::command]
+async fn pty_claim(ptys: State<'_, Ptys>, owner: String) -> Result<(), String> {
+    let ptys = ptys.inner().clone();
+    off_main(move || ptys.claim(&owner)).await
+}
+
 #[tauri::command]
 async fn pty_kill(ptys: State<'_, Ptys>, id: u32) -> Result<(), String> {
     let ptys = ptys.inner().clone();
@@ -623,6 +630,7 @@ async fn term_attach(
     name: String,
     cols: u16,
     rows: u16,
+    owner: String,
 ) -> Result<u32, String> {
     shifu::agent::check_name(&name)?;
     let ptys = ptys.inner().clone();
@@ -636,7 +644,7 @@ async fn term_attach(
         let (target, pane) = session::attachment_target(&tmux, &record)?;
         let program = find_tmux_bin().to_string_lossy().into_owned();
         let args = vec!["-L".into(), socket, "attach".into(), "-t".into(), target];
-        ptys.spawn(app, &program, &args, size(cols, rows), None, &[], &pane)
+        ptys.spawn(app, &program, &args, size(cols, rows), None, &[], &pane, &owner)
     }).await.map_err(|e| e.to_string())?
 }
 
@@ -887,6 +895,7 @@ fn main() {
             power_lid_setup,
             pty_write,
             pty_ack,
+            pty_claim,
             pty_resize,
             pty_kill,
             agents_list,

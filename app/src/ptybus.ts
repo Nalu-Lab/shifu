@@ -1,5 +1,6 @@
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
+import { PAGE_OWNER } from "./api";
 
 /** `seq` counts the bytes the native side has emitted for this PTY, this event included. */
 type PtyData = { id: number; data: string; seq: number };
@@ -15,22 +16,55 @@ type PtyEvent = { data: string; seq: number } | { exit: number | null };
 /**
  * Flow control: the native pump stops reading a PTY while too much of its output is unacknowledged, so a flood
  * waits in the program writing it instead of piling up between the main thread and this page. Acknowledgements are
- * batched: the highest `seq` written per PTY goes back at most once per `ACK_MS`.
+ * batched: the highest `seq` written per PTY goes back at most once per `ACK_MS`. It stays pending until the native
+ * side confirms it; a failed call is retried with backoff while the PTY is still attached here, since one lost
+ * acknowledgement would otherwise leave a full window, and the terminal, stalled for good.
  */
 const ACK_MS = 5;
+const ACK_RETRY_MAX_MS = 2000;
 const acks = new Map<number, number>();
+const sending = new Set<number>();
 let ackTimer: ReturnType<typeof setTimeout> | null = null;
+let ackFailures = 0;
 
 function ack(id: number, seq: number): void {
   if ((acks.get(id) ?? -1) >= seq) return;
   acks.set(id, seq);
-  ackTimer ??= setTimeout(flushAcks, ACK_MS);
+  scheduleAcks(ACK_MS);
+}
+
+function scheduleAcks(ms: number): void {
+  ackTimer ??= setTimeout(flushAcks, ms);
+}
+
+/** Still worth acknowledging: a panel owns it, or an attach may claim its held output. */
+function attachedHere(id: number): boolean {
+  return handlers.has(id) || early.has(id);
 }
 
 function flushAcks(): void {
   ackTimer = null;
-  for (const [id, seq] of acks) void invoke("pty_ack", { id, seq }).catch(() => undefined);
-  acks.clear();
+  for (const [id, seq] of acks) {
+    if (sending.has(id)) continue;
+    sending.add(id);
+    invoke("pty_ack", { id, seq }).then(
+      () => {
+        sending.delete(id);
+        ackFailures = 0;
+        if (acks.get(id) === seq) acks.delete(id);
+        else scheduleAcks(ACK_MS);
+      },
+      () => {
+        sending.delete(id);
+        if (!attachedHere(id)) {
+          if (acks.get(id) === seq) acks.delete(id);
+          return;
+        }
+        ackFailures++;
+        scheduleAcks(Math.min(ACK_RETRY_MAX_MS, ACK_MS * 2 ** ackFailures));
+      },
+    );
+  }
 }
 // A detached client can still emit output before the native pump's final exit event.
 const handlers = new Map<number, PtyHandler | null>();
@@ -93,6 +127,8 @@ function deliver(id: number, item: PtyEvent): void {
 }
 
 export async function startPtyBus(): Promise<void> {
+  // A reload: whatever an earlier document of this window attached is retired before anything attaches again.
+  await invoke("pty_claim", { owner: PAGE_OWNER }).catch(() => undefined);
   await listen<PtyData>("pty-data", ({ payload }) => deliver(payload.id, { data: payload.data, seq: payload.seq }));
   await listen<PtyExit>("pty-exit", ({ payload }) => deliver(payload.id, { exit: payload.code }));
 }

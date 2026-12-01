@@ -1,14 +1,23 @@
 import { beforeAll, expect, it, vi } from "vitest";
 import { EARLY_LIMIT, beginPtyAttach, register, startPtyBus, unregister } from "./ptybus";
+import { PAGE_OWNER, termAttach } from "./api";
 
 type Payload = { id: number; data?: string; seq?: number; code?: number | null };
 const listeners = vi.hoisted(() => new Map<string, (e: { payload: Payload }) => void>());
 const invoked = vi.hoisted(() => [] as [string, unknown][]);
+const failing = vi.hoisted(() => ({ acks: 0, attempts: [] as unknown[] }));
 vi.mock("@tauri-apps/api/event", () => ({
   listen: async (name: string, fn: (e: { payload: Payload }) => void) => listeners.set(name, fn),
 }));
 vi.mock("@tauri-apps/api/core", () => ({
-  invoke: async (cmd: string, args: unknown) => { invoked.push([cmd, args]); },
+  invoke: async (cmd: string, args: unknown) => {
+    if (cmd === "pty_ack" && failing.acks > 0) {
+      failing.acks--;
+      failing.attempts.push(args);
+      throw new Error("ipc dropped");
+    }
+    invoked.push([cmd, args]);
+  },
 }));
 beforeAll(startPtyBus);
 const sent = new Map<number, number>();
@@ -213,6 +222,70 @@ it("turns flow control on when a quiet PTY is registered, before any output or w
     await vi.advanceTimersByTimeAsync(50);
     expect(invoked).toEqual([["pty_ack", { id: 40, seq: 0 }]]);
     exit(40);
+  } finally {
+    vi.runOnlyPendingTimers();
+    vi.useRealTimers();
+  }
+});
+
+it("claims this page's terminals at startup and attaches under the same owner", async () => {
+  // startPtyBus ran in beforeAll: its claim was the first call.
+  invoked.length = 0;
+  await termAttach("claude-a", 80, 24);
+  expect(invoked).toEqual([["term_attach", { name: "claude-a", cols: 80, rows: 24, owner: PAGE_OWNER }]]);
+  expect(PAGE_OWNER).toMatch(/\S{8,}/);
+});
+
+it("keeps a failed acknowledgement and retries it until the native side has the latest seq", async () => {
+  await new Promise((r) => setTimeout(r, 20));
+  vi.useFakeTimers();
+  try {
+    invoked.length = 0;
+    failing.attempts.length = 0;
+    const done: (() => void)[] = [];
+    register(60, { data: (_d, ok) => done.push(ok), exit: () => undefined });
+    await vi.advanceTimersByTimeAsync(50);
+    invoked.length = 0;
+    data(60, "abc");
+    done.splice(0).forEach((ok) => ok());
+    failing.acks = 1;
+    await vi.advanceTimersByTimeAsync(10);
+    expect(failing.attempts).toEqual([{ id: 60, seq: 3 }]);
+    expect(invoked).toEqual([]);
+    // That was the last output: without a retry the native side would wait for it for good.
+    await vi.advanceTimersByTimeAsync(100);
+    expect(invoked).toEqual([["pty_ack", { id: 60, seq: 3 }]]);
+    // Output resumes; a failure while more is written is retried with the latest seq.
+    failing.acks = 1;
+    data(60, "defg");
+    done.splice(0).forEach((ok) => ok());
+    await vi.advanceTimersByTimeAsync(10);
+    data(60, "h");
+    done.splice(0).forEach((ok) => ok());
+    await vi.advanceTimersByTimeAsync(100);
+    expect(invoked.at(-1)).toEqual(["pty_ack", { id: 60, seq: 8 }]);
+    // Confirmed: nothing more is sent.
+    const sent = invoked.length;
+    await vi.advanceTimersByTimeAsync(3000);
+    expect(invoked).toHaveLength(sent);
+    exit(60);
+  } finally {
+    vi.runOnlyPendingTimers();
+    vi.useRealTimers();
+  }
+});
+
+it("stops retrying acknowledgements for a PTY no longer attached here", async () => {
+  await new Promise((r) => setTimeout(r, 20));
+  vi.useFakeTimers();
+  try {
+    invoked.length = 0;
+    failing.attempts.length = 0;
+    failing.acks = 100;
+    data(61, "nobody");
+    await vi.advanceTimersByTimeAsync(5000);
+    expect(failing.attempts).toHaveLength(1);
+    failing.acks = 0;
   } finally {
     vi.runOnlyPendingTimers();
     vi.useRealTimers();
