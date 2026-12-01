@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it } from "vitest";
-import { attachErrorText, MAX_NOTICES, withNotice, workbenchOnlyText } from "./attacherror";
+import { attachErrorText, MAX_NOTICES, shellWord, withNotice, workbenchOnlyText } from "./attacherror";
 import { setChinese } from "./i18n";
 
 afterEach(() => setChinese(true));
@@ -22,15 +22,23 @@ describe("attachErrorText", () => {
 });
 
 describe("workbenchOnlyText", () => {
-  it("says where to keep using or close a workbench shell, in either language", () => {
+  const raw = (o: object) => `workbench-only:${JSON.stringify(o)}`;
+  it("says how to reach the workbench with its own tmux, and to end the shell from inside it, in either language", () => {
     expect(workbenchOnlyText("boom")).toBeNull();
-    const zh = workbenchOnlyText("workbench-only:shifu-app:sh-proj")!;
-    expect(zh).toContain("tmux -L shifu-app attach -t =shifu");
-    expect(zh).toContain("shifu act close sh-proj");
+    const bundled = "/Users/me/Applications/Shifu.app/Contents/Resources/bin/tmux";
+    const zh = workbenchOnlyText(raw({ name: "sh-proj", socket: "shifu-app", tmux: bundled }))!;
+    expect(zh).toContain(`${bundled} -L shifu-app attach -t =shifu`);
+    expect(zh).not.toContain("act close");
     setChinese(false);
-    expect(attachErrorText("sh-proj", "workbench-only:review-desk:sh-proj")).toBe(
-      "sh-proj is still in the terminal workbench. It runs the system's own shell, whose identity Shifu can't read, so Shifu won't move it here or close it for you. To keep using it, run tmux -L review-desk attach -t =shifu in a terminal; to close it, run shifu act close sh-proj in that workbench.",
+    const spaced = "/Users/me/My Apps/Shifu.app/Contents/Resources/bin/tmux";
+    expect(attachErrorText("sh-proj", raw({ name: "sh-proj", socket: "review desk", tmux: spaced }))).toBe(
+      "sh-proj is still in the terminal workbench. It runs the system's own shell, whose identity Shifu can't read, so Shifu won't move it here or close it for you. Run '/Users/me/My Apps/Shifu.app/Contents/Resources/bin/tmux' -L 'review desk' attach -t =shifu in a terminal to open the workbench and find that shell to keep using it; to end it, type exit in it.",
     );
+  });
+
+  it("quotes words for the shell", () => {
+    expect(shellWord("shifu-app")).toBe("shifu-app");
+    expect(shellWord("it's here")).toBe(`'it'\\''s here'`);
   });
 });
 

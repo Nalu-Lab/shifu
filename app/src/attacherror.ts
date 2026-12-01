@@ -10,26 +10,35 @@ const FAILED = " 失败: ";
  * in the page's language; not tmux's raw "…/tmux 失败: can't find session: …". Each failure names its conversation,
  * so several shown at once stay apart.
  */
-/** Starts the backend's error for a conversation only the terminal workbench can move:
- *  `workbench-only:<tmux socket>:<name>` (`WORKBENCH_ONLY` in src/app_session.rs). */
+/** Starts the backend's error for a conversation left to the terminal workbench, followed by JSON
+ *  `{"name", "socket", "tmux"}` (`WORKBENCH_ONLY` in src/app_session.rs). */
 const WORKBENCH_ONLY = "workbench-only:";
+
+/** A word for a POSIX shell: in single quotes unless it is plainly safe. */
+export function shellWord(word: string): string {
+  return /^[A-Za-z0-9_./=:@%+-]+$/.test(word) ? word : `'${word.replaceAll("'", `'\\''`)}'`;
+}
 
 /**
  * A conversation still in the terminal workbench whose pane carries no identity Shifu can read (a stock shell): the
- * app leaves it there. Say where to keep using it, and how to close it there, in the workbench session that has it.
- * `null` for any other error.
+ * app leaves it there and names no command that acts on it by its saved pane, since that pane may be another shell.
+ * The person opens the workbench with the tmux that runs it and uses, or ends, the shell they see there. `null` for
+ * any other error.
  */
 export function workbenchOnlyText(raw: string): string | null {
   const at = raw.indexOf(WORKBENCH_ONLY);
   if (at < 0) return null;
-  const rest = raw.slice(at + WORKBENCH_ONLY.length).trim();
-  const split = rest.indexOf(":");
-  const [socket, name] = split < 0 ? ["shifu-app", rest] : [rest.slice(0, split), rest.slice(split + 1)];
-  const attach = `tmux -L ${socket} attach -t =shifu`;
-  const close = `shifu act close ${name}`;
+  let detail: { name?: string; socket?: string; tmux?: string } = {};
+  try {
+    detail = JSON.parse(raw.slice(at + WORKBENCH_ONLY.length));
+  } catch {
+    // an older backend: fall back to plain words
+  }
+  const name = detail.name ?? "";
+  const attach = `${shellWord(detail.tmux || "tmux")} -L ${shellWord(detail.socket || "shifu-app")} attach -t =shifu`;
   return tr(
-    `「${name}」还在终端工作台里。它是系统自带的 shell，Shifu 读不到它的身份，所以不会把它搬到这里，也不会替你关掉。要继续用，在终端运行 ${attach}；要关掉，在那个工作台里运行 ${close}。`,
-    `${name} is still in the terminal workbench. It runs the system's own shell, whose identity Shifu can't read, so Shifu won't move it here or close it for you. To keep using it, run ${attach} in a terminal; to close it, run ${close} in that workbench.`,
+    `「${name}」还在终端工作台里。它是系统自带的 shell，Shifu 读不到它的身份，所以不会把它搬到这里，也不会替你关掉。在终端运行 ${attach} 打开工作台，找到这个 shell 继续用；不要了就在它里面输入 exit。`,
+    `${name} is still in the terminal workbench. It runs the system's own shell, whose identity Shifu can't read, so Shifu won't move it here or close it for you. Run ${attach} in a terminal to open the workbench and find that shell to keep using it; to end it, type exit in it.`,
   );
 }
 

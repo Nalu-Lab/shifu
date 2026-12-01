@@ -241,7 +241,10 @@ fn reclaim_locked(tmux: &Tmux, record: &Agent) -> Res<bool> {
     match owns(tmux, &pane, record) {
         Owner::Yes => {}
         Owner::No => return Ok(false),
-        Owner::Unconfirmed => return Err(format!("{WORKBENCH_ONLY}{}:{name}", tmux.socket)),
+        Owner::Unconfirmed => {
+            let detail = serde_json::json!({ "name": name, "socket": tmux.socket, "tmux": tmux.bin().to_string_lossy() });
+            return Err(format!("{WORKBENCH_ONLY}{detail}"));
+        }
     }
     let old_window = old_window.to_string();
     // The session needs a window to exist; a placeholder holds it while the pane moves in, then goes.
@@ -285,8 +288,9 @@ enum Owner {
     Unconfirmed,
 }
 
-/// Starts the error `reclaim_locked` gives for an `Owner::Unconfirmed` pane, `workbench-only:<socket>:<name>`; the app
-/// turns it into how to keep using it in the workbench, or close it there (app/src/attacherror.ts).
+/// Starts the error `reclaim_locked` gives for an `Owner::Unconfirmed` pane, followed by JSON with the conversation's
+/// `name`, the server's `socket` and the `tmux` program driving it; the app turns it into how to open the workbench
+/// and use or end that shell there (app/src/attacherror.ts).
 pub const WORKBENCH_ONLY: &str = "workbench-only:";
 
 /// Positive evidence that `pane` is `record`'s, not one a restarted server gave the same id (the workbench's home

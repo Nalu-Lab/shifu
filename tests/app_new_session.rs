@@ -209,7 +209,10 @@ fn app_conversations_get_their_own_session() {
     record_for("sh-peer", &peer, now);
     for (name, pane) in [("legacy-term", &fresh), ("sh-proj", &split), ("old-term", &taken_over)] {
         let record = record_for(name, pane, now);
-        assert_eq!(app_session::attachment_target(&tmux_here, &record).unwrap_err(), format!("workbench-only:{socket}:{name}"));
+        let err = app_session::attachment_target(&tmux_here, &record).unwrap_err();
+        let detail: serde_json::Value = serde_json::from_str(err.strip_prefix("workbench-only:").unwrap()).unwrap();
+        assert_eq!((detail["name"].as_str(), detail["socket"].as_str()), (Some(name), Some(socket.as_str())));
+        assert_eq!(detail["tmux"].as_str().map(std::path::PathBuf::from), Some(Tmux::from_env().bin().to_path_buf()));
         assert!(app_session::kill_agent(name).unwrap_err().starts_with("workbench-only:"), "{name}");
         assert!(agent::load(name).unwrap().is_some(), "{name}: Close kept the record");
         assert!(!has_session(&socket, name), "{name} was moved");
