@@ -84,14 +84,16 @@ fn pointer_in(text: &str, file: &Path, english: bool) -> Res<String> {
     Ok(format!("{head}{note}"))
 }
 
-/// The file a long message is saved in: `<id>.md`, or for a long id its first 16 characters and a hash of the whole,
-/// so the path, and with it the pointer, stays short (`pointer_in`). Read back through `Input::full_text`.
-fn body_file_name(id: &str) -> String {
+/// Where a long message is saved, relative to its conversation's inbox: `<id>.md` as before for an id of up to 24
+/// characters; a longer id gets a short name (its first 16 characters and a hash of the whole) in `full/`, so the
+/// path, and with it the pointer, stays short (`pointer_in`). Ids cannot contain `/`, so nothing in `full/` can be
+/// another message's `<id>.md`. Read back through `Input::full_text`.
+fn body_file(id: &str) -> PathBuf {
     if id.len() <= 24 {
-        return format!("{id}.md");
+        return PathBuf::from(format!("{id}.md"));
     }
     let hash = id.bytes().fold(0xcbf2_9ce4_8422_2325u64, |h, b| (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3));
-    format!("{}-{hash:016x}.md", &id[..16])
+    Path::new("full").join(format!("{}-{hash:016x}.md", &id[..16]))
 }
 
 /// What the sender wrote, whether it was typed or saved to a file.
@@ -238,9 +240,16 @@ fn enqueue_input(home: &Path, agent: &Agent, id: &str, text: &str, expires_at: O
         };
     }
     let (typed, full_text) = if text.contains('\n') || text.chars().count() > TYPED_LIMIT {
-        let file = dir.join(body_file_name(id));
+        let file = dir.join(body_file(id));
         // The pointer first: a path too long to point at stores nothing.
         let pointer = pointer(text, &file)?;
+        // Never replace a body another message points at (a hash collision, or a file left behind).
+        if file.exists() && fs::read_to_string(&file).ok().as_deref() != Some(text) {
+            return Err(format!("{} already holds another message; nothing was queued", file.display()));
+        }
+        if let Some(parent) = file.parent() {
+            fs::create_dir_all(parent).map_err(|e| format!("create {} failed: {e}", parent.display()))?;
+        }
         write_atomic(&file, text)?;
         (pointer, Some(file))
     } else {
@@ -985,12 +994,16 @@ mod tests {
     }
 
     #[test]
-    fn long_ids_get_short_body_files() {
-        assert_eq!(body_file_name("long"), "long.md");
+    fn long_ids_get_short_body_files_of_their_own() {
+        assert_eq!(body_file("long"), PathBuf::from("long.md"));
         let id = format!("tell-{}", "9".repeat(75));
-        let name = body_file_name(&id);
-        assert!(name.len() <= 37 && name.starts_with(&id[..16]), "{name}");
-        assert_ne!(name, body_file_name(&format!("tell-{}8", "9".repeat(74))), "ids sharing a start get different files");
+        let file = body_file(&id);
+        let name = file.file_name().unwrap().to_string_lossy().into_owned();
+        assert!(file.starts_with("full") && name.len() <= 37 && name.starts_with(&id[..16]), "{}", file.display());
+        assert_ne!(file, body_file(&format!("tell-{}8", "9".repeat(74))), "ids sharing a start get different files");
+        // A shortened name is itself a valid id; its own body is `<that>.md` beside `full/`, never inside it.
+        let as_id = name.trim_end_matches(".md");
+        assert_ne!(body_file(as_id), file);
     }
 
     #[test]

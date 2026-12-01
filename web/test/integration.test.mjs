@@ -10,6 +10,7 @@ import { once } from 'node:events';
 import { fileURLToPath } from 'node:url';
 import { createService, call } from '../service.mjs';
 import { inLanguage } from '../lang.mjs';
+import { MAX_REQUEST } from '../broker.mjs';
 import { fixture } from './fixture.mjs';
 import { machineCapacity, readCapacity } from '../capacity.mjs';
 
@@ -626,5 +627,20 @@ test('同一服务按每个调用方的语言回复，错误码和阶段不变',
     assert.deepEqual([en.error.code, en.error.phase], [zh.error.code, zh.error.phase]);
     assert.match(zh.error.message, /[一-鿿]/);
     assert.doesNotMatch(en.error.message, /[一-鿿]/, en.error.message);
+  } finally { await s.cleanup(); }
+});
+
+test('语言字段不占请求上限：正好64 KiB的请求仍送到服务', required, async () => {
+  const s = await setup();
+  try {
+    const request = { method: 'join', task: 'no-such-task', label: 'A', note: '' };
+    request.note = 'x'.repeat(MAX_REQUEST - Buffer.byteLength(JSON.stringify(request) + '\n'));
+    assert.equal(Buffer.byteLength(JSON.stringify(request) + '\n'), MAX_REQUEST);
+    for (const language of ['zh', 'en']) {
+      const reply = await inLanguage(language, () => s.request(request));
+      assert.equal(reply.error.code, 'TASK_NOT_FOUND', JSON.stringify(reply.error));
+    }
+    request.note += 'x';
+    await assert.rejects(s.request(request), error => error.code === 'REQUEST_TOO_LARGE');
   } finally { await s.cleanup(); }
 });

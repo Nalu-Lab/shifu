@@ -9,6 +9,10 @@ const current = new AsyncLocalStorage();
 /** The field a request line carries the caller's language in; the service removes it before anything else. */
 export const LANGUAGE_FIELD = 'shifuLanguage';
 
+/** Bytes the field adds to a request line (`,"shifuLanguage":"en"`), allowed on top of the request size limit so
+ *  that a request that fit before still does. */
+export const LANGUAGE_ALLOWANCE = Buffer.byteLength(`,"${LANGUAGE_FIELD}":"en"`);
+
 /** Whether to speak English here: the request being served, else this process's own setting. */
 export const english = () => current.getStore() ?? fromEnv;
 

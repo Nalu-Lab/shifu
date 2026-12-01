@@ -3,7 +3,7 @@ import { randomUUID, randomBytes } from 'node:crypto';
 import { mkdir, open, readFile, writeFile, unlink, lstat, chmod } from 'node:fs/promises';
 import { join } from 'node:path';
 import { StringDecoder } from 'node:string_decoder';
-import { LANGUAGE_FIELD, callerLanguage, inLanguage, tr } from './lang.mjs';
+import { LANGUAGE_ALLOWANCE, LANGUAGE_FIELD, callerLanguage, inLanguage, tr } from './lang.mjs';
 import { Broker, MAX_REQUEST, MAX_RESULT } from './broker.mjs';
 import { BrowserError, PlaywrightProvider } from './playwright.mjs';
 
@@ -83,7 +83,7 @@ export async function createService({ home, endpoint, connect, providerOptions, 
       socket.on('data', chunk => {
         if (accepted) return;
         size += chunk.length;
-        if (size > MAX_REQUEST) { socket.end(JSON.stringify({ ok: false, error: { code: 'REQUEST_TOO_LARGE', phase: 'not_dispatched' } }) + '\n'); accepted = true; return; }
+        if (size > MAX_REQUEST + LANGUAGE_ALLOWANCE) { socket.end(JSON.stringify({ ok: false, error: { code: 'REQUEST_TOO_LARGE', phase: 'not_dispatched' } }) + '\n'); accepted = true; return; }
         buffer += decoder.write(chunk);
         const end = buffer.indexOf('\n');
         if (end < 0) return;
@@ -125,9 +125,10 @@ export async function createService({ home, endpoint, connect, providerOptions, 
 }
 
 export function call(home, request, { timeout = 45000 } = {}) {
+  // The limit is for the request itself, as before; the language field rides on top of it (LANGUAGE_ALLOWANCE).
+  if (Buffer.byteLength(JSON.stringify(request) + '\n') > MAX_REQUEST) return Promise.reject(new BrowserError('REQUEST_TOO_LARGE', tr('请求超过64 KiB。', 'The request exceeds 64 KiB.')));
   // The service answers in the caller's language (lang.mjs); the field is removed before the request is handled.
   const line = JSON.stringify({ ...request, [LANGUAGE_FIELD]: callerLanguage() }) + '\n';
-  if (Buffer.byteLength(line) > MAX_REQUEST) return Promise.reject(new BrowserError('REQUEST_TOO_LARGE', tr('请求超过64 KiB。', 'The request exceeds 64 KiB.')));
   return new Promise((resolve, reject) => {
     let buffer = '';
     let size = 0;
