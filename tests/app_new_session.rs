@@ -58,9 +58,19 @@ fn app_conversations_get_their_own_session() {
     assert_eq!(Some(&pane), started.pane_id.as_ref());
 
     // 2. One already in the workbench's session (made by an older `shifu new`), with its sidebar beside it.
-    let created = tmux(&socket, &["new-window", "-d", "-P", "-F", "#{window_id} #{pane_id}", "-t", "=shifu:", "-n", "moved", "sleep 601"]);
-    let (old_window, moved_pane) = created.split_once(' ').unwrap();
-    tmux(&socket, &["split-window", "-h", "-b", "-t", moved_pane, "sh -c 'sleep 602' sidebar"]);
+    let fake_shifu = home.join("bin/shifu");
+    fs::create_dir_all(fake_shifu.parent().unwrap()).unwrap();
+    fs::write(&fake_shifu, "#!/bin/sh\nexec sleep 600\n").unwrap();
+    fs::set_permissions(&fake_shifu, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+    let sidebar = format!("'{}' sidebar", fake_shifu.display());
+    let workbench_window = |name: &str| {
+        let created = tmux(&socket, &["new-window", "-d", "-P", "-F", "#{window_id} #{pane_id}", "-t", "=shifu:", "-n", name, "sleep 601"]);
+        let (window, pane) = created.split_once(' ').unwrap();
+        (window.to_string(), pane.to_string())
+    };
+    let (old_window, moved_pane) = workbench_window("moved");
+    let (old_window, moved_pane) = (old_window.as_str(), moved_pane.as_str());
+    tmux(&socket, &["split-window", "-h", "-b", "-t", moved_pane, &sidebar]);
     let mut moved = started.clone();
     moved.name = "moved".into();
     moved.pane_id = Some(moved_pane.to_string());
@@ -73,6 +83,81 @@ fn app_conversations_get_their_own_session() {
     assert_eq!(tmux(&socket, &["list-windows", "-t", "=shifu", "-F", "#{window_name}"]), "home", "sidebar-only window left behind");
     let saved = agent::load("moved").unwrap().unwrap();
     assert_eq!(saved.window_id.unwrap(), tmux(&socket, &["display-message", "-p", "-t", moved_pane, "#{window_id}"]));
+
+    // 4. Only the workbench's own sidebar is cleared away: any other pane left in the old window stays.
+    let (_, kept_pane) = workbench_window("kept");
+    let neighbour = tmux(&socket, &["split-window", "-h", "-P", "-F", "#{pane_id}", "-t", &kept_pane, "sh -c 'sleep 603' notes sidebar"]);
+    let mut kept = started.clone();
+    kept.name = "kept".into();
+    kept.pane_id = Some(kept_pane.clone());
+    agent::save(&kept).unwrap();
+    app_session::attachment_target(&tmux_here, &kept).unwrap();
+    assert_eq!(tmux(&socket, &["display-message", "-p", "-t", &neighbour, "#{session_name}"]), "shifu", "a non-sidebar pane was killed");
+
+    // 5. The record changed before the lock (a launch after a tmux restart cleared its pane): nothing moves.
+    let (_, stale_pane) = workbench_window("cleared");
+    let mut cleared = started.clone();
+    cleared.name = "cleared".into();
+    cleared.pane_id = None;
+    agent::save(&cleared).unwrap();
+    let snapshot = agent::Agent { pane_id: Some(stale_pane.clone()), ..cleared.clone() };
+    assert!(!app_session::reclaim_moved(&tmux_here, &snapshot).unwrap());
+    assert_eq!(tmux(&socket, &["display-message", "-p", "-t", &stale_pane, "#{session_name}"]), "shifu");
+
+    // 6. A pane two records claim (left from an earlier restart) is not taken by either.
+    let (_, shared_pane) = workbench_window("shared");
+    for claimant in ["claim-one", "claim-two"] {
+        let mut claim = started.clone();
+        claim.name = claimant.into();
+        claim.pane_id = Some(shared_pane.clone());
+        agent::save(&claim).unwrap();
+    }
+    assert!(!app_session::reclaim_moved(&tmux_here, &agent::load("claim-one").unwrap().unwrap()).unwrap());
+    assert!(!has_session(&socket, "claim-one"));
+    for claimant in ["claim-one", "claim-two"] {
+        agent::remove(claimant).unwrap();
+    }
+
+    // 6b. A name with a period, in a window the workbench's split renamed: still its own pane, so it moves.
+    let (split_window, split_pane) = workbench_window("terminal-demo.repo");
+    tmux(&socket, &["rename-window", "-t", &split_window, "peer + moved"]);
+    let mut dotted = started.clone();
+    dotted.name = "terminal-demo.repo".into();
+    dotted.pane_id = Some(split_pane.clone());
+    agent::save(&dotted).unwrap();
+    app_session::attachment_target(&tmux_here, &dotted).unwrap();
+    assert!(has_session(&socket, "terminal-demo_repo"));
+
+    // 7. Close of a conversation still in the workbench ends its own pane, not just its record.
+    let (_, closing_pane) = workbench_window("closing");
+    let mut closing = started.clone();
+    closing.name = "closing".into();
+    closing.pane_id = Some(closing_pane.clone());
+    agent::save(&closing).unwrap();
+    app_session::kill_agent("closing").unwrap();
+    assert!(agent::load("closing").unwrap().is_none());
+    assert_eq!(tmux(&socket, &["display-message", "-p", "-t", &closing_pane, "#{pane_id}"]), "", "the closed conversation's pane still runs");
+
+    // 7b. Close of a stale record naming another live conversation's pane ends nothing and keeps the record.
+    let mut impostor = started.clone();
+    impostor.name = "impostor".into();
+    agent::save(&impostor).unwrap();
+    assert!(app_session::kill_agent("impostor").is_err());
+    assert!(agent::load("impostor").unwrap().is_some());
+    assert!(has_session(&socket, &started.name), "Close ended another conversation");
+    agent::remove("impostor").unwrap();
+
+    // 8. The app's server under a name of its own (`SHIFU_APP_SOCKET`): its mark says it is the app's.
+    let custom = format!("review-custom-desktop-{}", std::process::id());
+    tmux(&custom, &["-f", "/dev/null", "new-session", "-d", "-s", "shifu", "-n", "home", "sleep 600"]);
+    tmux(&custom, &["set-option", "-g", "@shifu_app", "1"]);
+    let out = Command::new(env!("CARGO_BIN_EXE_shifu")).args(["new", "terminal", project]).env("SHIFU_SOCKET", &custom).output().unwrap();
+    let custom_windows = tmux(&custom, &["list-windows", "-t", "=shifu", "-F", "#{window_name}"]);
+    let custom_sessions = tmux(&custom, &["list-sessions", "-F", "#{session_name}"]);
+    let _ = Command::new(shifu::tmux::find_tmux_bin()).args(["-L", &custom, "kill-server"]).output();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    assert_eq!(custom_windows, "home", "workbench window made on the app's server");
+    assert_eq!(custom_sessions.lines().count(), 2, "{custom_sessions}");
 
     // 3. A record naming another conversation's pane does not take it.
     let mut stale = started.clone();

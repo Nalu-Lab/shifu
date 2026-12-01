@@ -82,7 +82,7 @@ pub fn cmd_new(args: &[String]) -> Res<()> {
     let perms = crate::launch::permissions();
     let dir = resolve_dir(parsed.dir.as_deref())?;
     let tmux = Tmux::from_env();
-    if crate::app_session::app_socket(&tmux.socket) {
+    if crate::app_session::is_app_server(&tmux) {
         // Run from inside the desktop app (an agent starting another): the conversation gets its own session, as
         // the app makes them, so the app can open it. The workbench layout here left it unopenable.
         let cfg = crate::app_session::cli_config();

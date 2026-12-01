@@ -3,6 +3,7 @@ import { tr } from "./i18n";
 /** Backend wording of "this conversation has no session to open" (tmux's own, `attachment_target`, `term_attach`). */
 const GONE = ["can't find session", "会话还未接回", "conversation not found"];
 const CHANGED = "会话窗格已经改变";
+const FAILED = " 失败: ";
 
 /**
  * What to tell the person when a conversation's terminal could not be opened: which conversation, and what to do,
@@ -16,7 +17,9 @@ export function attachErrorText(name: string, raw: string): string {
   if (raw.includes(CHANGED)) {
     return tr(`「${name}」的终端换了窗格，正在重新连接。`, `${name}: its terminal moved to another pane; reconnecting.`);
   }
-  return tr(`打不开「${name}」的终端：${raw}`, `Couldn't open ${name}'s terminal: ${raw}`);
+  // tmux's own errors come wrapped as `"…/tmux" 失败: <tmux's English>` (`tmux::run_command`).
+  const english = raw.replaceAll(FAILED, " failed: ");
+  return tr(`打不开「${name}」的终端：${raw}`, `Couldn't open ${name}'s terminal: ${english}`);
 }
 
 /** A notice on screen: its text, and the id that tells two notices with the same text apart in time. */

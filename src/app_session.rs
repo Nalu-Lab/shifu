@@ -131,6 +131,18 @@ pub fn app_socket(socket: &str) -> bool {
     socket == "shifu-app" || socket.starts_with("shifu-app-")
 }
 
+/// Marks the app's server (`conf_text`, and again at every launch for a server an older app started), so a CLI
+/// pointed at it under another name (`SHIFU_APP_SOCKET`) knows it too.
+const APP_MARK: &str = "@shifu_app";
+
+/// Whether `tmux` is the desktop app's server: by its name (`app_socket`), the app's own socket setting, or the mark
+/// the app leaves on it.
+pub fn is_app_server(tmux: &Tmux) -> bool {
+    app_socket(&tmux.socket)
+        || std::env::var("SHIFU_APP_SOCKET").is_ok_and(|s| s == tmux.socket)
+        || tmux.run(["show-options", "-gqv", APP_MARK]).is_ok_and(|v| v.trim() == "1")
+}
+
 /// The app's settings as a CLI started inside it sees them (`SHIFU_HOME`, `SHIFU_SOCKET`, `SHIFU_APP_SHIFU`).
 pub fn cli_config() -> Config {
     let var = |k: &str| std::env::var(k).ok().filter(|v| !v.is_empty());
@@ -180,23 +192,45 @@ pub fn attachment_target(tmux: &Tmux, agent: &Agent) -> Res<(String, String)> {
 }
 
 /// A conversation whose own session is gone while its pane still runs elsewhere on the server: the terminal
-/// workbench's `shifu` session, where `shifu new` used to put conversations it started on the app's server (and
-/// where the workbench's "own" and "close" actions still move panes). The app opens a conversation by its session
-/// name, so such a pane could not be opened ("can't find session"). The pane moves into a session of its name
-/// again; a window left holding only the workbench's sidebar goes with it. Returns whether it moved one.
+/// workbench's `shifu` session, where `shifu new` used to put conversations it started on the app's server (and where
+/// the workbench's split actions move panes). The app opens a conversation by its session name, so such a pane could
+/// not be opened ("can't find session"). The pane moves into a session of its name again, and a workbench sidebar
+/// left alone in its old window goes. Returns whether it moved one.
 pub fn reclaim_moved(tmux: &Tmux, agent: &Agent) -> Res<bool> {
-    let Some(pane) = agent.pane_id.as_deref() else { return Ok(false) };
-    let own = exact_target(&agent.name);
-    if tmux.run(["has-session", "-t", &own]).is_ok() {
+    if agent.pane_id.is_none() || !plain_name(&agent.name) || tmux.run(["has-session", "-t", &exact_target(&agent.name)]).is_ok() {
         return Ok(false);
     }
-    // Held like a launch: nothing else creates or moves a session of this name meanwhile.
     let _starting = tmux.start_lock()?;
-    if tmux.run(["has-session", "-t", &own]).is_ok() {
+    let Some(current) = agent::load(&agent.name)? else { return Ok(false) };
+    if current.pane_id != agent.pane_id {
         return Ok(false);
     }
-    // Only out of the workbench's session: a pane in any other session belongs to that session's conversation.
-    let Ok(found) = tmux.run(["display-message", "-p", "-t", pane, "#{pane_dead} #{window_id} #{session_name}"]) else { return Ok(false) };
+    reclaim_locked(tmux, &current)
+}
+
+/// Agent names are letters, digits, `-`, `_` and `.` (`agent::unique_name`); only such a name goes into the tmux
+/// format and command below.
+fn plain_name(name: &str) -> bool {
+    !name.is_empty() && name.chars().all(|c| c.is_ascii_alphanumeric() || "-_.".contains(c))
+}
+
+/// `reclaim_moved` for a caller holding `Tmux::start_lock` (launches, Resume and Close hold it too), with `record`
+/// read under that lock: after a tmux restart a launch clears pane ids the new server may reuse (`forget_lost_panes`),
+/// so the id is current. The pane must be in the workbench's session and claimed by no other record; that check and
+/// the move are one tmux command, so nothing moves it in between.
+fn reclaim_locked(tmux: &Tmux, record: &Agent) -> Res<bool> {
+    let name = &record.name;
+    let own = exact_target(name);
+    let Some(pane) = record.pane_id.clone() else { return Ok(false) };
+    if !plain_name(name) || tmux.run(["has-session", "-t", &own]).is_ok() {
+        return Ok(false);
+    }
+    if agent::list().0.iter().filter(|a| a.pane_id.as_deref() == Some(pane.as_str())).count() != 1 {
+        return Ok(false);
+    }
+    let Ok(found) = tmux.run(["display-message", "-p", "-t", &pane, "#{pane_dead} #{window_id} #{session_name}"]) else {
+        return Ok(false);
+    };
     let [dead, old_window, session] = found.trim().splitn(3, ' ').collect::<Vec<_>>()[..] else { return Ok(false) };
     if dead != "0" || session != crate::tmux::SESSION {
         return Ok(false);
@@ -204,32 +238,52 @@ pub fn reclaim_moved(tmux: &Tmux, agent: &Agent) -> Res<bool> {
     let old_window = old_window.to_string();
     // The session needs a window to exist; a placeholder holds it while the pane moves in, then goes.
     let placeholder = tmux.run([
-        "new-session", "-d", "-P", "-F", "#{window_id}", "-s", &session_name(&agent.name), "-x", NEW_COLS, "-y", NEW_ROWS,
-        "-c", &agent.cwd, "sleep 30",
+        "new-session", "-d", "-P", "-F", "#{window_id}", "-s", &session_name(name), "-x", NEW_COLS, "-y", NEW_ROWS,
+        "-c", &record.cwd, "sleep 30",
     ])?;
-    let moved = tmux.run(["break-pane", "-d", "-P", "-F", "#{window_id}", "-s", pane, "-t", &format!("{own}:")]);
+    let in_workbench = format!("#{{==:#{{session_name}},{}}}", crate::tmux::SESSION);
+    let moved = tmux.run(["if-shell", "-F", "-t", &pane, &in_workbench, &format!("break-pane -d -s {pane} -t '{own}:'"), ""]);
+    let now = tmux.run(["display-message", "-p", "-t", &pane, "#{session_name} #{window_id}"]).unwrap_or_default();
+    let window = now.trim().strip_prefix(&format!("{} ", session_name(name))).map(str::to_string);
     let _ = tmux.run(["kill-window", "-t", placeholder.trim()]);
-    let window = moved?.trim().to_string();
+    moved?;
+    let Some(window) = window else { return Ok(false) };
     for option in ["allow-rename", "automatic-rename"] {
         let _ = tmux.run(["set-option", "-w", "-t", &window, option, "off"]);
     }
-    let left = tmux.run(["list-panes", "-t", &old_window, "-F", "#{pane_start_command}"]).unwrap_or_default();
-    if !left.is_empty() && left.lines().all(|command| command.contains(" sidebar")) {
-        let _ = tmux.run(["kill-window", "-t", &old_window]);
+    // A workbench sidebar now alone in the old window goes. Whether it is still alone is asked again by tmux when it
+    // removes it, so a conversation joined there meanwhile keeps its sidebar.
+    let left = tmux.run(["list-panes", "-t", &old_window, "-F", "#{pane_id} #{pane_start_command}"]).unwrap_or_default();
+    if let [(sidebar, command)] = left.lines().filter_map(|l| l.split_once(' ')).collect::<Vec<_>>()[..]
+        && workbench_sidebar(command)
+    {
+        let _ = tmux.run(["if-shell", "-F", "-t", &old_window, "#{==:#{window_panes},1}", &format!("kill-pane -t {sidebar}"), ""]);
     }
     let _lock = agent::lock()?;
-    if let Some(current) = agent::load(&agent.name)?
-        && current.pane_id.as_deref() == Some(pane)
+    if let Some(latest) = agent::load(name)?
+        && latest.pane_id.as_deref() == Some(pane.as_str())
     {
-        agent::save(&Agent { window_id: Some(window), ..current })?;
+        agent::save(&Agent { window_id: Some(window), ..latest })?;
     }
     Ok(true)
+}
+
+/// The workbench's sidebar pane as tmux reports its start command: `"'<…>/shifu' sidebar"`, the
+/// `tmux::sidebar_command` text in double quotes.
+fn workbench_sidebar(command: &str) -> bool {
+    let command = command.trim();
+    let command = command.strip_prefix('"').and_then(|c| c.strip_suffix('"')).unwrap_or(command);
+    command
+        .strip_suffix(" sidebar")
+        .and_then(|program| program.strip_prefix('\'').and_then(|p| p.strip_suffix('\'')))
+        .is_some_and(|path| Path::new(path).file_name().is_some_and(|f| f == "shifu"))
 }
 
 /// Config the app writes before it starts a tmux server (APP-SPEC-A1 §1).
 pub fn conf_text() -> String {
     "\
 set -g mouse on
+set -g @shifu_app 1
 set -g status off
 set -s escape-time 10
 set -g history-limit 50000
@@ -302,6 +356,7 @@ fn start_session_locked(tmux: &Tmux, record: &Agent, launch: &str) -> Res<()> {
     let mut cmd = tmux.server_command();
     cmd.args(new_session_args(&record.name, &record.cwd, launch));
     let created = run_command(cmd)?;
+    let _ = tmux.run(["set-option", "-g", APP_MARK, "1"]);
     let (pane, window) = created.split_once(' ').ok_or_else(|| format!("unexpected new-session output: {created:?}"))?;
     // Re-read under the lock so a hook that already fired, or fires now, is not overwritten.
     let _lock = agent::lock()?;
@@ -460,7 +515,9 @@ fn restart_agent(cfg: &Config, name: &str, fresh: bool) -> Res<()> {
     launched
 }
 
-/// Keep the record until tmux confirms the pane is gone or ends the session.
+/// Keep the record until tmux confirms the pane is gone or ends the session. A conversation still in the terminal
+/// workbench's session (`reclaim_moved`) gets its own session first, through the same ownership checks, so ending
+/// that session ends it; one whose pane cannot be confirmed as its own keeps its record and an error.
 pub fn kill_agent(name: &str) -> Res<()> {
     let record = agent::load(name)?.ok_or_else(|| format!("no agent named {name}"))?;
     let _launch = agent::Launch::begin(&record.name)?;
@@ -470,6 +527,7 @@ pub fn kill_agent(name: &str) -> Res<()> {
     if let Some(pane) = &record.pane_id
         && tmux.known_panes()?.contains_key(pane)
     {
+        reclaim_locked(&tmux, &record)?;
         tmux.run(["kill-session", "-t", &exact_target(name)])?;
     }
     // A hook that is already saving finishes first. Later hooks see that the record is gone.
@@ -506,6 +564,16 @@ pub fn reveal(cwd: &str) -> Res<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_the_workbench_sidebar_counts_as_one() {
+        assert!(workbench_sidebar("\"'/Users/me/.cargo/bin/shifu' sidebar\""));
+        assert!(workbench_sidebar("'/Applications/Shifu.app/Contents/Resources/bin/shifu' sidebar"));
+        assert!(!workbench_sidebar("\"tail -f sidebar-notes.txt\""));
+        assert!(!workbench_sidebar("\"sh -c 'sleep 603' notes sidebar\""));
+        assert!(!workbench_sidebar("\"'/usr/bin/vim' sidebar\""));
+        assert!(!workbench_sidebar(""));
+    }
 
     #[test]
     fn model_picks_allow_claude_long_context_ids_but_not_shell_text() {

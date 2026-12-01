@@ -15,6 +15,9 @@ describe("attachErrorText", () => {
     expect(attachErrorText("a", "会话还未接回")).toContain("session is gone");
     expect(attachErrorText("a", "会话窗格已经改变，请重新连接")).toBe("a: its terminal moved to another pane; reconnecting.");
     expect(attachErrorText("a", "boom")).toBe("Couldn't open a's terminal: boom");
+    const unmapped = attachErrorText("a", "\"/opt/homebrew/bin/tmux\" 失败: server exited unexpectedly");
+    expect(unmapped).toBe("Couldn't open a's terminal: \"/opt/homebrew/bin/tmux\" failed: server exited unexpectedly");
+    expect(unmapped).not.toMatch(/[一-鿿]/);
   });
 });
 
