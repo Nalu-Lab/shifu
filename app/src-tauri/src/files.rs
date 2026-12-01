@@ -5,11 +5,19 @@ use shifu::tmux::run_command;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 /// Big enough for screenshots and PDFs, small enough not to stall the window.
 const MAX_READ: u64 = 30 * 1024 * 1024;
 const MAX_EDIT: usize = 2 * 1024 * 1024;
 const MAX_DOCX_PREVIEW: usize = 8 * 1024 * 1024;
+/// A dropped file is copied into Shifu's home, so a stray drag of a disk image does not fill the disk.
+const MAX_DROP: usize = 100 * 1024 * 1024;
+/// How many names to try before giving up on a temp file or a dropped copy.
+const NAME_TRIES: u64 = 1000;
+
+/// Numbers each save's temp file, so saves running at once in this process never share one.
+static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Serialize, Debug, PartialEq)]
 pub struct Resolved {
@@ -126,8 +134,7 @@ pub fn docx_preview(path: &str) -> Result<String, String> {
 
 pub fn save_markdown(path: &str, expected: &str, text: &str) -> Result<(), String> {
     let written = Path::new(path);
-    let ext = written.extension().and_then(|s| s.to_str()).unwrap_or("").to_ascii_lowercase();
-    if !written.is_absolute() || !matches!(ext.as_str(), "md" | "markdown" | "mdown") {
+    if !written.is_absolute() || !is_markdown(written) {
         return Err(crate::tr("只能保存已打开的 Markdown 文件", "Only an open Markdown file can be saved").into());
     }
     if expected.len() > MAX_EDIT || text.len() > MAX_EDIT {
@@ -135,6 +142,10 @@ pub fn save_markdown(path: &str, expected: &str, text: &str) -> Result<(), Strin
     }
     // Follow a link to its target, so an atomic save does not replace the symlink itself.
     let target = written.canonicalize().map_err(|e| crate::trf!("读不了 {path}：{e}", "Cannot read {path}: {e}"))?;
+    // A link named `.md` must not let the editor overwrite whatever it points at.
+    if !is_markdown(&target) {
+        return Err(crate::tr("只能保存已打开的 Markdown 文件", "Only an open Markdown file can be saved").into());
+    }
     let meta = std::fs::metadata(&target).map_err(|e| crate::trf!("读不了 {path}：{e}", "Cannot read {path}: {e}"))?;
     if !meta.is_file() || meta.permissions().readonly() {
         return Err(crate::trf!("文件不可写：{path}", "The file is not writable: {path}"));
@@ -146,15 +157,8 @@ pub fn save_markdown(path: &str, expected: &str, text: &str) -> Result<(), Strin
     if current != expected.as_bytes() {
         return Err(crate::tr("文件已被其他程序修改；你的修改已保留，请复制需要的内容后重新载入并合并", "Another program changed the file. Your edits are kept: copy what you need, reload, and merge.").into());
     }
-    let tmp = target.with_file_name(format!(".{}.shifu-{}.tmp", target.file_name().unwrap().to_string_lossy(), std::process::id()));
-    let mut options = std::fs::OpenOptions::new();
-    options.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
-    }
-    let mut file = options.open(&tmp).map_err(|e| crate::trf!("保存不了 {path}：{e}", "Cannot save {path}: {e}"))?;
+    let (mut file, tmp) = open_temp(&target, TEMP_SEQ.fetch_add(1, Ordering::Relaxed))
+        .map_err(|e| crate::trf!("保存不了 {path}：{e}", "Cannot save {path}: {e}"))?;
     let result = (|| {
         file.write_all(text.as_bytes())?;
         file.set_permissions(meta.permissions())?;
@@ -165,10 +169,41 @@ pub fn save_markdown(path: &str, expected: &str, text: &str) -> Result<(), Strin
     result.map_err(|e| crate::trf!("保存不了 {path}：{e}", "Cannot save {path}: {e}"))
 }
 
+fn is_markdown(path: &Path) -> bool {
+    let ext = path.extension().and_then(|s| s.to_str()).unwrap_or("").to_ascii_lowercase();
+    matches!(ext.as_str(), "md" | "markdown" | "mdown")
+}
+
+/// A fresh temp file beside `target`, named by pid and `seq`. A name already taken (another save, or one left by a
+/// crash under a reused pid) is skipped for the next number rather than failing the save.
+fn open_temp(target: &Path, seq: u64) -> std::io::Result<(std::fs::File, PathBuf)> {
+    let name = target.file_name().unwrap_or_default().to_string_lossy();
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut last = None;
+    for n in 0..NAME_TRIES {
+        let tmp = target.with_file_name(format!(".{name}.shifu-{}-{}.tmp", std::process::id(), seq.wrapping_add(n)));
+        match options.open(&tmp) {
+            Ok(file) => return Ok((file, tmp)),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => last = Some(e),
+            Err(e) => return Err(e),
+        }
+    }
+    Err(last.unwrap_or_else(|| std::io::ErrorKind::AlreadyExists.into()))
+}
+
 /// A file dropped onto a terminal: the webview gets its bytes but not its path, so keep a copy in `dir` and hand
 /// back that path. The name keeps its stem and extension; spaces and shell characters become `-`, so the path can be
 /// typed into a prompt as is.
 pub fn save_drop(dir: &Path, name: &str, bytes: &[u8], stamp: u64) -> Result<String, String> {
+    if bytes.len() > MAX_DROP {
+        return Err(crate::trf!("拖入的文件有 {} MB，超过 {} MB 上限", "The dropped file is {} MB, over the {} MB limit", bytes.len() / 1024 / 1024, MAX_DROP / 1024 / 1024));
+    }
     let base = Path::new(name).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
     let clean: String = base
         .chars()
@@ -176,9 +211,22 @@ pub fn save_drop(dir: &Path, name: &str, bytes: &[u8], stamp: u64) -> Result<Str
         .collect();
     let clean = if clean.trim_matches(|c| c == '-' || c == '.').is_empty() { "dropped".to_string() } else { clean };
     std::fs::create_dir_all(dir).map_err(|e| crate::trf!("建不了 {}：{e}", "Cannot create {}: {e}", dir.display()))?;
-    let path = dir.join(format!("{stamp}-{clean}"));
-    std::fs::write(&path, bytes).map_err(|e| crate::trf!("存不了 {}：{e}", "Cannot save {}: {e}", path.display()))?;
-    Ok(path.to_string_lossy().into_owned())
+    // Two drops of the same name in one second get `{stamp}-{clean}`, then `{stamp}-2-{clean}`, and so on.
+    for n in 1..=NAME_TRIES {
+        let path = if n == 1 { dir.join(format!("{stamp}-{clean}")) } else { dir.join(format!("{stamp}-{n}-{clean}")) };
+        let mut file = match std::fs::OpenOptions::new().write(true).create_new(true).open(&path) {
+            Ok(file) => file,
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(crate::trf!("存不了 {}：{e}", "Cannot save {}: {e}", path.display())),
+        };
+        if let Err(e) = file.write_all(bytes) {
+            drop(file);
+            let _ = std::fs::remove_file(&path);
+            return Err(crate::trf!("存不了 {}：{e}", "Cannot save {}: {e}", path.display()));
+        }
+        return Ok(path.to_string_lossy().into_owned());
+    }
+    Err(crate::trf!("存不了 {}：同名文件太多", "Cannot save {}: too many files with this name", dir.join(format!("{stamp}-{clean}")).display()))
 }
 
 #[cfg(test)]
@@ -342,6 +390,82 @@ mod tests {
         assert_eq!(std::fs::read(&path).unwrap(), b"png");
         assert!(save_drop(&dir, "../../etc/x y.txt", b"", 8).unwrap().ends_with("/8-x-y.txt"));
         assert!(save_drop(&dir, "", b"", 9).unwrap().ends_with("/9-dropped"));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn markdown_save_refuses_a_md_link_to_a_non_markdown_file() {
+        use std::os::unix::fs::symlink;
+        let dir = std::env::temp_dir().join(format!("shifu-edit-link-ext-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let target = dir.join("secret.txt");
+        std::fs::write(&target, "keep").unwrap();
+        let link = dir.join("notes.md");
+        symlink(&target, &link).unwrap();
+        assert!(save_markdown(link.to_str().unwrap(), "keep", "overwritten").unwrap_err().contains("Markdown"));
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "keep");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn markdown_saves_at_once_each_get_their_own_temp_file() {
+        let dir = std::env::temp_dir().join(format!("shifu-edit-concurrent-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("shared.md");
+        std::fs::write(&path, "same").unwrap();
+        let path = path.to_str().unwrap().to_string();
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(8));
+        let threads: Vec<_> = (0..8).map(|_| {
+            let (path, barrier) = (path.clone(), barrier.clone());
+            std::thread::spawn(move || {
+                barrier.wait();
+                (0..50).map(|_| save_markdown(&path, "same", "same")).collect::<Vec<_>>()
+            })
+        }).collect();
+        for thread in threads {
+            for result in thread.join().unwrap() {
+                result.unwrap();
+            }
+        }
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "same");
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1, "no temp file is left behind");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn markdown_save_steps_past_a_temp_file_left_by_a_crash() {
+        let dir = std::env::temp_dir().join(format!("shifu-edit-stale-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("doc.md");
+        std::fs::write(&path, "old").unwrap();
+        let target = path.canonicalize().unwrap();
+        let pid = std::process::id();
+        // The old fixed name, and the next names this save could pick.
+        std::fs::write(target.with_file_name(format!(".doc.md.shifu-{pid}.tmp")), "stale").unwrap();
+        let next = TEMP_SEQ.load(Ordering::Relaxed);
+        for n in next..next + 3 {
+            std::fs::write(target.with_file_name(format!(".doc.md.shifu-{pid}-{n}.tmp")), "stale").unwrap();
+        }
+        save_markdown(path.to_str().unwrap(), "old", "new").unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "new");
+        let (_, tmp) = open_temp(&target, next).unwrap();
+        assert_eq!(tmp.file_name().unwrap().to_string_lossy(), format!(".doc.md.shifu-{pid}-{}.tmp", next + 3));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn dropped_files_are_size_capped_and_never_overwrite_each_other() {
+        let dir = std::env::temp_dir().join(format!("shifu-drops-limits-{}", std::process::id()));
+        let big = vec![0u8; MAX_DROP + 1];
+        assert!(save_drop(&dir, "huge.mov", &big, 1).unwrap_err().contains("MB"));
+        assert!(!dir.join("1-huge.mov").exists());
+        let first = save_drop(&dir, "a b.txt", b"first", 5).unwrap();
+        let second = save_drop(&dir, "a?b.txt", b"second", 5).unwrap();
+        assert_ne!(first, second);
+        assert!(second.ends_with("/5-2-a-b.txt"), "{second}");
+        assert_eq!(std::fs::read(&first).unwrap(), b"first");
+        assert_eq!(std::fs::read(&second).unwrap(), b"second");
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
