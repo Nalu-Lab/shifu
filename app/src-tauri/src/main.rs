@@ -28,6 +28,7 @@ mod search;
 mod seen;
 mod session;
 mod setup;
+mod stale;
 mod statusline;
 mod tasks;
 mod taskgoals;
@@ -268,6 +269,25 @@ fn cli_mismatch(cfg: State<Config>) -> Option<String> {
         return Some(tr(pm::NO_CLI, pm::NO_CLI_EN).into());
     }
     cli_notice(&cfg.shifu_bin, std::process::Command::new(&cfg.shifu_bin).arg("version").output())
+}
+
+/// Run once by the window at launch: cleans up after an update that changed the signing certificate (F28) and
+/// says whether the chats' terminal server still runs under the old signature.
+#[tauri::command]
+async fn stale_terminal_check(cfg: State<'_, Config>) -> Result<Option<stale::Notice>, String> {
+    let (home, socket) = (cfg.home.clone(), cfg.socket.clone());
+    tauri::async_runtime::spawn_blocking(move || stale::sweep(&home, &socket)).await.map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn stale_terminal_restart(cfg: State<'_, Config>) -> Result<(), String> {
+    let (home, socket) = (cfg.home.clone(), cfg.socket.clone());
+    tauri::async_runtime::spawn_blocking(move || stale::restart_terminal_server(&home, &socket)).await.map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+fn stale_terminal_dismiss(cfg: State<Config>) {
+    stale::forget_old_terminal_server(&cfg.home);
 }
 
 /// Personal resident bots can be joined without starting a CLI session.
@@ -849,6 +869,9 @@ fn main() {
             search_conversations,
             codex_file_link_labels,
             cli_mismatch,
+            stale_terminal_check,
+            stale_terminal_restart,
+            stale_terminal_dismiss,
             bot_list,
             bot_join,
             bot_leave,
