@@ -134,10 +134,20 @@ fn a_cli_only_install_keeps_its_own_computer_settings() {
     let _ = fs::remove_dir_all(&home);
     fs::create_dir_all(home.join(".shifu")).unwrap();
     fs::write(home.join(".shifu/settings.json"), r#"{"language":"en"}"#).unwrap();
-    let out = Command::new(env!("CARGO_BIN_EXE_shifu")).args(["computer", "help"]).env("HOME", &home).env_remove("SHIFU_HOME")
-        .env_remove("SHIFU_SOCKET").output().unwrap();
-    let text = String::from_utf8_lossy(&out.stdout);
+    let help = || {
+        let out = Command::new(env!("CARGO_BIN_EXE_shifu")).args(["computer", "help"]).env("HOME", &home)
+            .env_remove("SHIFU_HOME").env_remove("SHIFU_SOCKET").output().unwrap();
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    };
+    let text = help();
     assert!(!home.join(".shifu/app").exists(), "computer created an app home on a CLI-only install");
     assert!(text.contains("shifu computer") && !has_cjk(&text), "{text}");
+    // A partial app home the CLI itself can leave behind (an empty folder, `shifu ask`'s asks/) is not the desktop.
+    fs::create_dir_all(home.join(".shifu/app/asks")).unwrap();
+    let text = help();
+    assert!(!has_cjk(&text), "a partial app home displaced the terminal settings: {text}");
+    // Once the desktop app has set up its home, its settings count.
+    fs::write(home.join(".shifu/app/settings.json"), r#"{"language":"zh"}"#).unwrap();
+    assert!(has_cjk(&help()), "the desktop app's settings were not used");
     fs::remove_dir_all(&home).unwrap();
 }

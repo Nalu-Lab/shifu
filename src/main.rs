@@ -110,12 +110,15 @@ const APP_COMMANDS: [&str; 9] = ["agents", "status", "tell", "resume", "inbox", 
 
 /// Picks the home for this run, once, at the real entry point (it sets environment variables, which is only safe
 /// while the process is single-threaded; `dispatch` itself never does, so tests can call it). App commands use the
-/// desktop app's home. `computer` uses it only where the app is installed: its foreground policy lives in that
+/// desktop app's home. `computer` uses it only where the app has been set up (`app_installed`): its foreground policy lives in that
 /// home's settings.json, and a CLI-only install keeps `~/.shifu/settings.json`, as docs/COMPUTER-USE.md says.
 fn choose_home(args: &[String]) {
     let Some(cmd) = args.first().map(String::as_str) else { return };
+    // Files only the desktop app writes into its home when it starts (its permissions choice in settings.json, the
+    // Mac's language), not the folder: the CLI itself can create `~/.shifu/app` and its subfolders (`shifu ask`).
     let app_installed = || {
-        std::path::Path::new(&std::env::var_os("HOME").unwrap_or_default()).join(".shifu/app").is_dir()
+        let app = std::path::Path::new(&std::env::var_os("HOME").unwrap_or_default()).join(".shifu/app");
+        app.join("settings.json").is_file() || app.join(shifu::lang::SYSTEM_LANGUAGE_FILE).is_file()
     };
     if APP_COMMANDS.contains(&cmd) || (cmd == "computer" && app_installed()) {
         bridge::default_to_app();
