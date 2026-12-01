@@ -3,7 +3,7 @@
 //! Each run uses its own temporary homes; nothing touches ~/.shifu and no service is started.
 
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output};
+use std::process::{Command, Output, Stdio};
 
 fn temporary(name: &str) -> PathBuf {
     let dir = std::env::temp_dir().join(format!("shifu-remote-lang-{name}-{}", std::process::id()));
@@ -103,5 +103,54 @@ fn data_stays_the_same_in_english() {
     let macs = gateway(&base, Some(&app), &["macs"]);
     assert!(macs.status.success(), "{}", stderr(&macs));
     assert_eq!(stdout(&macs).trim(), "");
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+/// `link` names the management page of the gateway actually running (here on a free port, not 3842), and points to
+/// `shifu remote status` when none is. The relay is a closed local port; nothing leaves this machine.
+#[test]
+fn link_names_the_running_gateway_s_port() {
+    let base = temporary("link");
+    let app = base.join("app");
+    let web = base.join("web");
+    std::fs::create_dir_all(&app).unwrap();
+    std::fs::create_dir_all(&web).unwrap();
+    std::fs::write(web.join("index.html"), "<!doctype html>").unwrap();
+    std::fs::write(app.join("system-language"), "en-US").unwrap();
+    let key = base.join("relay-token");
+    std::fs::write(&key, "k".repeat(40)).unwrap();
+    let link = |shifu_home: &Path| gateway(&base, Some(shifu_home), &["link", "http://127.0.0.1:9", "--key-file", key.to_str().unwrap()]);
+
+    let idle = link(&app);
+    assert!(idle.status.success(), "{}", stderr(&idle));
+    assert!(stdout(&idle).contains("run shifu remote status once the gateway is running"), "{}", stdout(&idle));
+    assert!(!stdout(&idle).contains("3842"), "{}", stdout(&idle));
+
+    let mut serve = Command::new(env!("CARGO_BIN_EXE_shifu-remote"))
+        .args(["serve", "--port", "0", "--web-root", web.to_str().unwrap()])
+        .env("HOME", &base).env("SHIFU_REMOTE_HOME", base.join("remote")).env("SHIFU_HOME", &app)
+        .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null())
+        .spawn().unwrap();
+    let service = base.join("remote/service.json");
+    let end = std::time::Instant::now() + std::time::Duration::from_secs(15);
+    let port = loop {
+        if let Ok(text) = std::fs::read_to_string(&service)
+            && let Ok(v) = serde_json::from_str::<serde_json::Value>(&text)
+            && let Some(port) = v["port"].as_u64()
+        {
+            break port;
+        }
+        assert!(std::time::Instant::now() < end, "the gateway did not start");
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    };
+    assert_ne!(port, 3842);
+    let english = link(&app);
+    let zh = base.join("zh");
+    std::fs::create_dir_all(&zh).unwrap();
+    let chinese = link(&zh);
+    let _ = Command::new("kill").args(["-TERM", &serve.id().to_string()]).status();
+    let _ = serve.wait();
+    assert!(stdout(&english).contains(&format!("Management page on this Mac: http://127.0.0.1:{port}")), "{}", stdout(&english));
+    assert!(stdout(&chinese).contains(&format!("本机管理入口：http://127.0.0.1:{port}")), "{}", stdout(&chinese));
     let _ = std::fs::remove_dir_all(&base);
 }

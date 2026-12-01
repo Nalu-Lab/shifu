@@ -451,6 +451,7 @@ fn label(status: &str) -> &str {
         "idle" => tr("空闲", "idle"),
         "exited" => tr("已退出", "exited"),
         "running" => tr("运行中", "running"),
+        "starting" => tr("启动中", "starting"),
         other => other,
     }
 }
@@ -656,6 +657,14 @@ fn mcp() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn every_known_state_has_a_label_and_unknown_ones_pass_through() {
+        assert_eq!(label("starting"), "启动中");
+        assert_eq!(label("running"), "运行中");
+        assert_eq!(label("needs_reply"), "等你回复");
+        assert_eq!(label("something_new"), "something_new");
+    }
 
     fn saved(name: &str, host: char) -> Mac {
         Mac { name: name.into(), relay: "https://relay.example".into(), host: host.to_string().repeat(32),

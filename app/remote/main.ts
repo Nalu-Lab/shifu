@@ -1,6 +1,7 @@
 import { Terminal } from "@xterm/xterm";
 import "./style.css";
 import { cloudHost, cloudStatus, startCloud, pairFromLink, cloudAgents, terminalSocket, forgetCloud, type TerminalSocket } from "./link";
+import { loginFailure } from "./channel";
 
 interface Agent { name: string; title: string; kind: string; task: string | null; status: string; cwd: string }
 const el = <T extends HTMLElement>(id: string) => document.getElementById(id) as T;
@@ -145,7 +146,7 @@ loginForm.onsubmit = async event => {
   try {
     if (cloudHost) { pairFromLink(codeInput.value.trim()); codeInput.value = ""; await refreshAgents(); return; }
     const response = await fetch("/api/login", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ code: codeInput.value.trim() }) });
-    if (!response.ok) throw new Error(response.status === 401 ? "访问码不正确" : "连接未成功，请稍后重试");
+    if (!response.ok) throw new Error(loginFailure(response.status, response.status === 401 ? await response.text().catch(() => "") : ""));
     codeInput.value = ""; await refreshAgents();
     if (authenticated && selected && !socket && !ended) connectTerminal();
   } catch (error) {loginError.textContent = error instanceof Error ? error.message : "连接失败"; loginError.hidden = false;}

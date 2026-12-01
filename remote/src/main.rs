@@ -258,11 +258,16 @@ fn run() -> Result<()> {
             }
             let token = fs::read_to_string(file).map_err(|e| e.to_string())?;
             let cfg = pairing::Store::new(home()).configure(url, token.trim())?;
+            // The page of the gateway actually running, found as `status` finds it; the default port may not be it.
+            let page = match running() {
+                Ok(s) => trf!("本机管理入口：http://127.0.0.1:{}", "Management page on this Mac: http://127.0.0.1:{}", s.port),
+                Err(_) => tr("本机管理入口：远程入口启动后运行 shifu remote status 查看", "Management page on this Mac: run shifu remote status once the gateway is running").to_string(),
+            };
             println!(
                 "{}",
                 trf!(
-                    "中继已配置：{}\n本机管理入口：http://127.0.0.1:3842\n生成配对码：shifu remote pair",
-                    "Relay set up: {}\nManagement page on this Mac: http://127.0.0.1:3842\nMake a pairing code: shifu remote pair",
+                    "中继已配置：{}\n{page}\n生成配对码：shifu remote pair",
+                    "Relay set up: {}\n{page}\nMake a pairing code: shifu remote pair",
                     cfg.relay
                 )
             );
