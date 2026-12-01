@@ -37,9 +37,9 @@ function scheduleAcks(ms: number): void {
   ackTimer ??= setTimeout(flushAcks, ms);
 }
 
-/** Still worth acknowledging: a panel owns it, or an attach may claim its held output. */
+/** Still worth retrying: a live panel shows it. A disposed panel's PTY is being killed, which releases its pump. */
 function attachedHere(id: number): boolean {
-  return handlers.has(id) || early.has(id);
+  return !!handlers.get(id);
 }
 
 function flushAcks(): void {

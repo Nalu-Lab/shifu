@@ -27,6 +27,21 @@ struct PtyExit {
     code: Option<u32>,
 }
 
+/// A started attachment not yet registered.
+struct Started {
+    session: Session,
+    reader: Box<dyn Read + Send>,
+    child: Box<dyn portable_pty::Child + Send + Sync>,
+    flow: Arc<Flow>,
+}
+
+fn reap(child: &mut Box<dyn portable_pty::Child + Send + Sync>) {
+    if let Err(e) = child.kill() {
+        eprintln!("shifu-app: ending an unregistered terminal client: {e}");
+    }
+    let _ = child.wait();
+}
+
 struct Session {
     master: Mutex<Box<dyn MasterPty + Send>>,
     writer: InputQueue,
@@ -60,7 +75,32 @@ impl Ptys {
         pane: &str,
         owner: &str,
     ) -> Result<u32, String> {
-        self.claim(owner);
+        let Started { session, reader, mut child, flow } = self.start(program, args, size, cwd, env, pane, owner)?;
+        let id = self.register(owner, session, &mut child)?;
+        let sessions = Arc::clone(&self.sessions);
+        std::thread::spawn(move || {
+            pump_output(reader, &flow, |data, seq| {
+                let _ = app.emit("pty-data", PtyData { id, data, seq });
+            });
+            let code = child.wait().ok().map(|s| s.exit_code());
+            sessions.lock().unwrap().remove(&id);
+            let _ = app.emit("pty-exit", PtyExit { id, code });
+        });
+        Ok(id)
+    }
+
+    /// Starts `program` on a new PTY; nothing is registered yet (`register`).
+    #[allow(clippy::too_many_arguments)]
+    fn start(
+        &self,
+        program: &str,
+        args: &[String],
+        size: PtySize,
+        cwd: Option<&str>,
+        env: &[(String, String)],
+        pane: &str,
+        owner: &str,
+    ) -> Result<Started, String> {
         let pair = native_pty_system().openpty(size).map_err(|e| e.to_string())?;
 
         let mut cmd = CommandBuilder::new(program);
@@ -81,40 +121,52 @@ impl Ptys {
         let mut child = pair.slave.spawn_command(cmd).map_err(|e| e.to_string())?;
         // Keeping our copy of the slave open would stop the reader from ever seeing EOF.
         drop(pair.slave);
-        let reader = pair.master.try_clone_reader().map_err(|e| e.to_string())?;
-        let writer = InputQueue::spawn(input_writer(&*pair.master)?);
+        let opened = (|| {
+            let reader = pair.master.try_clone_reader().map_err(|e| e.to_string())?;
+            let writer = InputQueue::spawn(input_writer(&*pair.master)?);
+            Ok::<_, String>((reader, writer))
+        })();
+        let (reader, writer) = match opened {
+            Ok(opened) => opened,
+            Err(e) => {
+                reap(&mut child);
+                return Err(e);
+            }
+        };
         // Flow-controlled from the start: the page owns this PTY from the moment it asked for it, so even a quiet
         // PTY that later floods stays within the window before the terminal's first write completes.
         let flow = Arc::new(Flow::controlled());
+        let session = Session {
+            master: Mutex::new(pair.master),
+            writer,
+            killer: Mutex::new(child.clone_killer()),
+            input: self.input_lock(pane),
+            pane: pane.to_string(),
+            flow: Arc::clone(&flow),
+            owner: owner.to_string(),
+        };
+        Ok(Started { session, reader, child, flow })
+    }
 
+    /// Registers a started attachment if `owner` is still the current page, deciding under the lock `claim` takes,
+    /// so a reload either retires it or refuses it, never both or neither. Refused: its client is killed and reaped
+    /// (no second client, no zombie) and the old page, which is gone, gets an error nobody reads.
+    fn register(&self, owner: &str, session: Session, child: &mut Box<dyn portable_pty::Child + Send + Sync>) -> Result<u32, String> {
+        let current = self.owner.lock().unwrap();
+        // Before any page has claimed (tests, a page whose claim failed) the attachment is taken as it is.
+        if current.as_deref().is_some_and(|current| current != owner) {
+            drop(current);
+            drop(session);
+            reap(child);
+            return Err("the page that asked for this terminal was reloaded".into());
+        }
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
-        self.sessions.lock().unwrap().insert(
-            id,
-            Arc::new(Session {
-                master: Mutex::new(pair.master),
-                writer,
-                killer: Mutex::new(child.clone_killer()),
-                input: self.input_lock(pane),
-                pane: pane.to_string(),
-                flow: Arc::clone(&flow),
-                owner: owner.to_string(),
-            }),
-        );
-
-        let sessions = Arc::clone(&self.sessions);
-        std::thread::spawn(move || {
-            pump_output(reader, &flow, |data, seq| {
-                let _ = app.emit("pty-data", PtyData { id, data, seq });
-            });
-            let code = child.wait().ok().map(|s| s.exit_code());
-            sessions.lock().unwrap().remove(&id);
-            let _ = app.emit("pty-exit", PtyExit { id, code });
-        });
+        self.sessions.lock().unwrap().insert(id, Arc::new(session));
         Ok(id)
     }
 
-    /// A page instance takes over: every attachment owned by an earlier one (a document since reloaded) is retired
-    /// at once. Its `tmux attach` client is killed and its PTY forgotten without waiting for its output pump, which
+    /// A page instance takes over (only the page's start-up `pty_claim` calls this; attaches never do): every
+    /// attachment owned by an earlier one (a document since reloaded) is retired at once. Its `tmux attach` client is killed and its PTY forgotten without waiting for its output pump, which
     /// may be stalled on acknowledgements the old page will never send; the tmux session and its conversation keep
     /// running.
     pub fn claim(&self, owner: &str) {
@@ -963,23 +1015,67 @@ mod owners {
         assert!(ptys.write(1, "x").is_err());
     }
 
-    /// With tmux installed: the old page's `tmux attach` client goes, the session and what runs in it stay.
+    fn start(ptys: &Ptys, owner: &str, program: &str, args: &[&str]) -> Started {
+        let args: Vec<String> = args.iter().map(|a| a.to_string()).collect();
+        ptys.start(program, &args, PtySize { rows: 24, cols: 80, pixel_width: 0, pixel_height: 0 }, None, &[], "%1", owner).unwrap()
+    }
+
     #[test]
-    fn retiring_detaches_the_tmux_client_and_keeps_the_session() {
-        let tmux = find_tmux();
-        let Some(tmux) = tmux else { eprintln!("tmux not installed; skipped"); return };
+    fn an_old_pages_attach_finishing_after_a_reload_never_retires_the_new_pages_terminal() {
+        let ptys = Ptys::default();
+        ptys.claim("old");
+        // The old page asks; its tmux lookup is slow. Meanwhile the page reloads and the new one attaches.
+        ptys.claim("new");
+        let Started { session, mut child, .. } = start(&ptys, "new", "cat", &[]);
+        let new_id = ptys.register("new", session, &mut child).unwrap();
+        // The old attach now goes on: it starts its client and tries to register.
+        let Started { session: late, child: mut late_child, .. } = start(&ptys, "old", "cat", &[]);
+        assert!(ptys.register("old", late, &mut late_child).is_err());
+        assert!(late_child.try_wait().unwrap().is_some(), "the refused client was not reaped");
+        assert_eq!(ptys.sessions.lock().unwrap().keys().copied().collect::<Vec<_>>(), [new_id]);
+        assert!(ptys.write(new_id, "still mine").is_ok());
+        assert!(child.try_wait().unwrap().is_none(), "the new page's client was retired");
+        reap(&mut child);
+    }
+
+    #[test]
+    fn an_old_pages_client_started_before_a_reload_is_not_registered_after_it() {
+        let ptys = Ptys::default();
+        ptys.claim("old");
+        // The old page's client exists, not yet registered, when the reload claims.
+        let Started { session, mut child, .. } = start(&ptys, "old", "cat", &[]);
+        ptys.claim("new");
+        assert!(ptys.register("old", session, &mut child).is_err());
+        assert!(child.try_wait().unwrap().is_some(), "the refused client was not reaped");
+        assert!(ptys.sessions.lock().unwrap().is_empty());
+    }
+
+    /// With tmux installed: a reload leaves exactly one client, the new page's; the session and what runs in it stay.
+    #[test]
+    fn a_reload_leaves_one_tmux_client_and_keeps_the_session() {
+        let Some(tmux) = find_tmux() else { eprintln!("tmux not installed; skipped"); return };
         let socket = format!("shifu-owner-test-{}", std::process::id());
         let run = |args: &[&str]| std::process::Command::new(&tmux).arg("-L").arg(&socket).args(args).output().unwrap();
         assert!(run(&["new-session", "-d", "-s", "conv", "sleep 60"]).status.success());
+        let clients = || String::from_utf8_lossy(&run(&["list-clients"]).stdout).lines().count();
+        let settles = |n: usize| (0..300).any(|_| clients() == n || { std::thread::sleep(Duration::from_millis(10)); false });
+        let attach_args = ["-L", socket.as_str(), "attach", "-t", "conv"];
         let ptys = Ptys::default();
         ptys.claim("page-1");
-        let mut client = attach(&ptys, 1, "page-1", &tmux, &["-L", &socket, "attach", "-t", "conv"]);
-        let clients = || String::from_utf8_lossy(&run(&["list-clients"]).stdout).lines().count();
-        assert!((0..200).any(|_| clients() == 1 || { std::thread::sleep(Duration::from_millis(10)); false }));
+        let Started { session, child: mut old, .. } = start(&ptys, "page-1", &tmux, &attach_args);
+        ptys.register("page-1", session, &mut old).unwrap();
+        assert!(settles(1));
+        // The old page has a second attach under way, its client already running, when the page reloads.
+        let Started { session: pending, child: mut pending_child, .. } = start(&ptys, "page-1", &tmux, &attach_args);
+        assert!(settles(2));
         ptys.claim("page-2");
-        assert!(exits(&mut client));
-        assert!((0..200).any(|_| clients() == 0 || { std::thread::sleep(Duration::from_millis(10)); false }));
+        assert!(ptys.register("page-1", pending, &mut pending_child).is_err());
+        let Started { session: fresh, child: mut fresh_child, .. } = start(&ptys, "page-2", &tmux, &attach_args);
+        ptys.register("page-2", fresh, &mut fresh_child).unwrap();
+        assert!(settles(1), "{} clients after the reload", clients());
+        assert!(old.try_wait().unwrap().is_some() || (0..200).any(|_| old.try_wait().unwrap().is_some() || { std::thread::sleep(Duration::from_millis(10)); false }));
         assert!(run(&["has-session", "-t", "conv"]).status.success(), "the conversation's session ended");
+        reap(&mut fresh_child);
         run(&["kill-server"]);
     }
 

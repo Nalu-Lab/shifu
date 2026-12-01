@@ -291,3 +291,32 @@ it("stops retrying acknowledgements for a PTY no longer attached here", async ()
     vi.useRealTimers();
   }
 });
+
+it("stops retrying a rejected acknowledgement once its panel is disposed", async () => {
+  await new Promise((r) => setTimeout(r, 20));
+  vi.useFakeTimers();
+  try {
+    invoked.length = 0;
+    failing.attempts.length = 0;
+    const done: (() => void)[] = [];
+    register(70, { data: (_d, ok) => done.push(ok), exit: () => undefined });
+    data(70, "last words");
+    done.splice(0).forEach((ok) => ok());
+    failing.acks = 1000;
+    await vi.advanceTimersByTimeAsync(100);
+    const whileLive = failing.attempts.length;
+    expect(whileLive).toBeGreaterThan(1);
+    unregister(70);
+    await vi.advanceTimersByTimeAsync(5000);
+    // At most the call already on its way when the panel went; then nothing.
+    expect(failing.attempts.length).toBeLessThanOrEqual(whileLive + 1);
+    exit(70);
+    const atExit = failing.attempts.length;
+    await vi.advanceTimersByTimeAsync(5000);
+    expect(failing.attempts.length).toBe(atExit);
+    failing.acks = 0;
+  } finally {
+    vi.runOnlyPendingTimers();
+    vi.useRealTimers();
+  }
+});
