@@ -21,6 +21,11 @@ const connect = connector ? createRequire(import.meta.url)(connector).connect : 
 const required = { skip: !connect && '需要SHIFU_TEST_CONNECTOR指向共用无界面浏览器连接器；未执行真实浏览器测试。', timeout: 30000 };
 const ok = response => { assert.equal(response.ok, true, JSON.stringify(response)); return response.result; };
 const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
+// Waits for a fake provider to be reached: the broker saves its state first, which can take a while on a slow disk.
+async function until(ready, ms = 5000) {
+  const deadline = Date.now() + ms;
+  while (!ready()) { if (Date.now() > deadline) throw new Error('timed out waiting for the provider call'); await sleep(5); }
+}
 const token = 'c'.repeat(64);
 const url = 'http://127.0.0.1:9/';
 
@@ -244,7 +249,7 @@ test('sysctl缺失或输出异常时回退到空闲内存，不让服务失败',
 async function realService(options = {}) {
   const home = await mkdtemp(join(tmpdir(), 'sf-r-'));
   const web = await fixture();
-  const service = await createService({ home, connect, ...options });
+  const service = await createService({ home, connect, allowLocal: new URL(web.url).host, ...options });
   return { home, web, service, request: value => call(home, value),
     cleanup: async () => { await service.close(); await web.close(); await rm(home, { recursive: true, force: true }); } };
 }
@@ -297,9 +302,9 @@ test('强制释放失败回滚时不改写已结束调用的在途状态：读�
     const actorId = ok(await b.request({ method: 'join', task: 't', label: 'A' })).actorId;
     const { lease } = ok(await b.request({ method: 'claim', task: 't', actorId }));
     const read = b.request({ method: 'observe', task: 't', actorId, lease });
-    await sleep(10);
+    await until(() => finishRead); // The read is in the provider.
     const close = b.request({ method: 'close', task: 't', controlToken: token, discard: true, force: true });
-    await sleep(10);
+    await until(() => failClose); // The forced release is in the provider too.
     assert.equal((await b.request({ method: 'close', task: 't', controlToken: token, discard: true, force: true })).error.code, 'BUSY');
     finishRead();
     ok(await read);
@@ -501,10 +506,10 @@ test('强制释放进行中：未知结果的写入结束也不重新开放任�
     const { lease } = ok(await b.request({ method: 'claim', task: 't', actorId }));
     const observed = ok(await b.request({ method: 'observe', task: 't', actorId, lease }));
     const write = b.request({ method: 'act', task: 't', actorId, lease, requestId: 'w1', sequence: 1, observationId: observed.observationId, operation: { type: 'click', target } });
-    await sleep(10);
+    await until(() => failWrite); // The write is in the provider.
     const close = { method: 'close', task: 't', controlToken: token, discard: true, force: true, outcome: 'abandon_unknown' };
     const first = b.request(close);
-    await sleep(10);
+    await until(() => finishClose); // The forced release is in the provider too.
     failWrite();
     assert.equal(ok(await write).phase, 'outcome_unknown');
     assert.equal((await b.request({ method: 'inspect', task: 't', controlToken: token })).error.code, 'BUSY');
@@ -516,8 +521,9 @@ test('强制释放进行中：未知结果的写入结束也不重新开放任�
     const status = ok(await b.request({ method: 'status' })).tasks[0];
     assert.deepEqual([status.state, status.inFlight, status.pendingRequestId], ['paused', false, 'w1']);
     // Released for real now; a new task with the same name is not touched by anything left over.
+    finishClose = null;
     const second = b.request(close);
-    await sleep(10);
+    await until(() => finishClose);
     finishClose(true);
     ok(await second);
     ok(await b.request({ method: 'open', task: 't', url }));

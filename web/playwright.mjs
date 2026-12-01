@@ -69,8 +69,10 @@ export class PlaywrightProvider {
   // The defaults keep the slowest valid open inside the caller's REQUEST_TIMEOUT (90 s): slot wait 30 s,
   // connect 10 s, version check 5 s, page setup and first load within openTimeout 30 s.
   constructor(connect, { actionTimeout = 5000, navigationTimeout = 15000, settleTimeout = 5000, connectTimeout = 10000,
-    openTimeout = navigationTimeout + settleTimeout + 2 * actionTimeout } = {}) {
+    openTimeout = navigationTimeout + settleTimeout + 2 * actionTimeout, egress = null } = {}) {
     this.connect = connect;
+    // Where task pages may connect (egress.mjs): each context goes through its proxy. Null only in unit tests.
+    this.egress = egress;
     this.actionTimeout = actionTimeout;
     this.navigationTimeout = navigationTimeout;
     this.settleTimeout = settleTimeout;
@@ -140,11 +142,16 @@ export class PlaywrightProvider {
   // setup fails and the context then cannot be closed either, it stays owned and the error carries it, so
   // the broker keeps the task and its slot for the person to release.
   async open(url) {
+    // An internal address is refused before any page is set up; redirects and later requests meet the proxy.
+    await this.egress?.check(url);
     const browser = await this.browser();
     const deadline = Date.now() + this.openTimeout;
     const left = () => Math.max(0, deadline - Date.now());
     const late = () => new BrowserError('PAGE_UNRESPONSIVE', tr('浏览器没有及时建好任务页；未打开任务，可稍后再试。', 'The browser did not set up the task page in time; the task was not opened. Try again later.'), 'not_dispatched');
-    const creating = browser.newContext({ acceptDownloads: false });
+    const lease = this.egress?.lease() ?? null;
+    const creating = browser.newContext({ acceptDownloads: false, ...(lease ? { proxy: lease.proxy } : {}) });
+    // The proxy keeps a context's record until the browser reports that context closed.
+    if (lease) creating.then(arrived => arrived.once('close', () => lease.release()), () => lease.release());
     let context;
     try { context = await bounded(creating, left(), late); } catch (error) {
       const record = { id: randomUUID(), context: null, state: 'creating' };
@@ -160,7 +167,7 @@ export class PlaywrightProvider {
     try {
       const page = await bounded(context.newPage(), left(), late);
       const cdp = await bounded(context.newCDPSession(page), left(), late);
-      resource = { context, page, cdp, pageId: randomUUID(), observation: null, document: null };
+      resource = { context, page, cdp, pageId: randomUUID(), observation: null, document: null, lease };
       await bounded(this.track(resource), left(), late);
       // Popups stay in this owned context and are included in its eventual disposal.
       // A popup is never silently selected as the task's page.
@@ -354,9 +361,21 @@ export class PlaywrightProvider {
   // Some real pages (e.g. MDN behind slow third-party scripts) take 15s+ to reach DOMContentLoaded
   // although their text has arrived. Navigation succeeds once the response commits; a short settle
   // wait then reports whether loading finished, instead of turning the task into an unknown result.
+  // Internal addresses are refused before navigating; one reached by a redirect is refused by the proxy, which
+  // either answers for it (http) or refuses the tunnel (https), and is reported as ADDRESS_BLOCKED too.
   async goto(resource, url) {
     resource.response = null;
-    resource.response = await resource.page.goto(url, { waitUntil: 'commit' });
+    await this.egress?.check(url);
+    const { lease } = resource;
+    const mark = lease?.mark();
+    let response;
+    try { response = await resource.page.goto(url, { waitUntil: 'commit' }); } catch (error) {
+      const host = lease?.blockedSince(mark);
+      if (host) throw lease.blockedError(host);
+      throw error;
+    }
+    if (lease && this.egress.refused(response)) throw lease.blockedError(lease.blockedSince(mark) ?? new URL(response.url()).hostname);
+    resource.response = response;
     resource.loaded = await resource.page.waitForLoadState('domcontentloaded', { timeout: this.settleTimeout }).then(() => true, () => false);
   }
 

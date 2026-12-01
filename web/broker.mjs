@@ -526,7 +526,8 @@ export class Broker {
           // A navigation only loads a page; it does not submit anything on the site, so a timeout or
           // refused page is an ordinary failure. The task stays active and the actor may go elsewhere.
           result = { ...receipt, phase: 'navigation_failed',
-            message: tr('页面没有响应或无法打开；任务仍可用，可跳到其他页面。', 'The page did not respond or could not be opened; the task is still usable and can go to another page.') };
+            ...(error instanceof BrowserError && error.code === 'ADDRESS_BLOCKED' ? { code: error.code, message: error.message } : {
+              message: tr('页面没有响应或无法打开；任务仍可用，可跳到其他页面。', 'The page did not respond or could not be opened; the task is still usable and can go to another page.') }) };
           task.pending = null;
         } else if (error instanceof BrowserError && error.phase === 'not_dispatched') {
           result = { ...receipt, phase: 'not_dispatched', code: error.code, message: error.message };
