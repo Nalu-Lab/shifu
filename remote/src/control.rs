@@ -52,12 +52,16 @@ fn load() -> Result<Vec<Mac>> {
         Err(e) => return Err(format!("无法读取已保存的远端 Mac：{e}")),
     };
     let macs: Vec<Mac> = serde_json::from_slice(&bytes).map_err(|_| "已保存的远端 Mac 资料损坏")?;
-    if macs.iter().any(|m| !hex(&m.host, 32) || !hex(&m.credential.id, 32) || !hex(&m.credential.key, 64)
-        || !(m.relay.starts_with("https://") || m.relay.starts_with("http://127.0.0.1") || m.relay.starts_with("http://localhost")))
-    {
+    if !macs.iter().all(usable) {
         return Err("已保存的远端 Mac 资料无效，请在桌面 App 里重新配对".into());
     }
     Ok(macs)
+}
+
+/// A saved Mac is used only with well-formed ids and key, and a relay address that passes the same check as
+/// `shifu remote link` (so `http://localhost.example` is not taken for this machine).
+fn usable(m: &Mac) -> bool {
+    hex(&m.host, 32) && hex(&m.credential.id, 32) && hex(&m.credential.key, 64) && super::pairing::relay_address(&m.relay).is_ok()
 }
 
 fn pick(name: Option<&str>, id: Option<&str>) -> Result<Mac> {
@@ -429,10 +433,24 @@ fn label(status: &str) -> &str {
     match status { "needs_reply" => "等你回复", "needs_approval" => "待批准", "idle" => "空闲", "exited" => "已退出", "running" => "运行中", other => other }
 }
 
+/// Largest plaintext one encrypted frame carries (`shifu_channel::Channel::write`).
+const FRAME_PLAINTEXT: usize = 65519;
+
+/// The `input` request carrying `data` to the remote terminal. The terminal message is JSON inside JSON, so
+/// quotes, backslashes and control characters grow with each layer: 16 KB of text can come out larger than one
+/// encrypted frame. Such text is refused here, with a reason, before anything is sent.
+fn input_op(data: &Value) -> Result<Value> {
+    let op = json!({"op": "input", "data": data.to_string()});
+    if op.to_string().len() > FRAME_PLAINTEXT {
+        return Err("这段文字转义后超过单条加密消息的上限（约 64 KB），请分几次发送".into());
+    }
+    Ok(op)
+}
+
 async fn send_and_maybe_wait(link: &mut Link, name: &str, before: &std::collections::HashMap<String, (String, i64)>, data: Value, ack: bool, o: &Options) -> Result<String> {
     let mut screen = None;
     link.attach(name, &mut screen).await?;
-    link.send(json!({"op": "input", "data": data.to_string()})).await?;
+    link.send(input_op(&data)?).await?;
     if ack {
         let deadline = Instant::now() + Duration::from_secs(10);
         loop {
@@ -478,10 +496,12 @@ async fn act(link: &mut Link, command: &str, o: &Options) -> Result<String> {
             let message = words.join(" ").trim_end().to_string();
             if message.is_empty() { return Err("没有要发送的文字".into()); }
             if message.len() > 16 * 1024 { return Err("每次最多发送 16 KB".into()); }
+            // Same paste-then-Enter path the desktop reply box uses, so multi-line text arrives as one message.
+            let paste = json!({"type": "paste", "id": 1, "text": message});
+            input_op(&paste)?;
             let agents = link.agents().await?;
             let name = resolve(&agents, wanted)?;
-            // Same paste-then-Enter path the desktop reply box uses, so multi-line text arrives as one message.
-            send_and_maybe_wait(link, &name, &snapshot(&agents), json!({"type": "paste", "id": 1, "text": message}), true, o).await
+            send_and_maybe_wait(link, &name, &snapshot(&agents), paste, true, o).await
         }
         "keys" => {
             let (wanted, keys) = o.rest.split_first().ok_or("用法：shifu remote keys 会话 键…")?;
@@ -727,6 +747,35 @@ mod tests {
         parser.process("第一行\r\n  second  \r\n".as_bytes());
         assert_eq!(text(&Some(parser)), "第一行\n  second");
         assert_eq!(text(&None), "");
+    }
+
+    #[test]
+    fn a_saved_relay_is_checked_by_host_not_by_prefix() {
+        let mac = |relay: &str| Mac { relay: relay.into(), ..saved("m", 'a') };
+        for good in ["https://relay.example", "http://127.0.0.1:3843", "http://localhost:3843", "http://[::1]:3843"] {
+            assert!(usable(&mac(good)), "{good}");
+        }
+        for bad in ["http://localhost.attacker.example", "http://127.0.0.1.attacker.example", "http://localhost@attacker.example", "https://relay.example/?q", "http://relay.example"] {
+            assert!(!usable(&mac(bad)), "{bad}");
+        }
+    }
+
+    #[test]
+    fn a_paste_too_large_once_escaped_is_refused_before_sending() {
+        let plain = json!({"type": "paste", "id": 1, "text": "a".repeat(16 * 1024)});
+        assert!(input_op(&plain).is_ok());
+        // 16 KB of control characters: each becomes \u0001 inside the inner JSON and \\u0001 in the outer.
+        let escaped = json!({"type": "paste", "id": 1, "text": "\u{1}".repeat(16 * 1024)});
+        let refused = input_op(&escaped).unwrap_err();
+        assert!(refused.contains("64 KB"), "{refused}");
+        // What is accepted always fits one encrypted frame.
+        let binding = "shifu-relay-v1/test";
+        let mut controller = shifu_channel::Channel::new(true, &[1u8; 32], binding).unwrap();
+        let mut host = shifu_channel::Channel::new(false, &[1u8; 32], binding).unwrap();
+        host.read(&controller.write(&[]).unwrap()).unwrap();
+        controller.read(&host.write(&[]).unwrap()).unwrap();
+        let quotes = json!({"type": "paste", "id": 1, "text": "\"".repeat(16 * 1024 - 64)});
+        assert!(controller.write(input_op(&quotes).unwrap().to_string().as_bytes()).is_ok());
     }
 
     #[test]
