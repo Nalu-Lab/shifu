@@ -1027,8 +1027,23 @@ export class Sidebar {
   }
 
   /** A problem that lasts until the user fixes it outside the app; unlike an error it does not fade. */
-  setNotice(message: string): void {
-    this.noticeBox.textContent = message;
+  /** `info`: a heads-up rather than a problem, shown in the ordinary text colour. */
+  setNotice(message: string, actions: { label: string; run: () => Promise<void> }[] = [], info = false): void {
+    this.noticeBox.classList.toggle("sidebar-notice", info);
+    this.noticeBox.replaceChildren(message);
+    const row = el("div", "notice-actions");
+    for (const action of actions) {
+      const button = el("button", "notice-action", action.label);
+      button.addEventListener("click", () => {
+        button.disabled = true;
+        void action.run().then(() => (this.noticeBox.hidden = true), (error) => {
+          button.disabled = false;
+          this.showError(String(error));
+        });
+      });
+      row.append(button);
+    }
+    if (actions.length) this.noticeBox.append(row);
     this.noticeBox.hidden = false;
   }
 

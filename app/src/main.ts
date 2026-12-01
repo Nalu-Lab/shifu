@@ -6,7 +6,7 @@ import "@xterm/xterm/css/xterm.css";
 import "dockview/dist/styles/dockview.css";
 import "./style.css";
 import { showAppearancePopover } from "./appearance";
-import { checkForUpdates, startUpdateChecks } from "./update";
+import { checkForUpdates, startUpdateChecks, updateButton } from "./update";
 import { applyStoredTheme } from "./theme";
 import { ProgressPage } from "./progress";
 import { progressReader } from "./progressrefresh";
@@ -28,6 +28,9 @@ import {
   notifySend,
   pathReveal,
   cliMismatch,
+  staleTerminalCheck,
+  staleTerminalRestart,
+  staleTerminalDismiss,
   pmDir,
   pmOpen,
   dailyDir,
@@ -404,18 +407,48 @@ async function main() {
   }
   void pmDir().then((dir) => sidebar.setRoleDir("pm", dir)).catch(reportError);
   void cliMismatch().then((why) => why && sidebar.setNotice(why)).catch(reportError);
+  void staleTerminalCheck().then((found) => found && sidebar.setNotice(
+    found.chats > 0
+      ? tr(`更新前的旧版 Shifu 留下了后台程序，${found.chats} 个对话也还在旧版下运行。macOS 若反复询问文件夹权限，点「重启对话」：正在进行的工作会停下，每个对话点开时恢复。`,
+        `Programs from the Shifu build before this update are still running, including ${found.chats} chat(s). If macOS keeps asking for folder access, click "Restart chats": work in progress stops, and each chat comes back when you open it.`)
+      : tr("更新前的旧版 Shifu 留下了后台程序。macOS 若反复询问文件夹权限，点「清理」。",
+        "Programs from the Shifu build before this update are still running. If macOS keeps asking for folder access, click \"Clean up\"."),
+    [
+      { label: found.chats > 0 ? tr("重启对话", "Restart chats") : tr("清理", "Clean up"), run: staleTerminalRestart },
+      { label: tr("以后再说", "Not now"), run: staleTerminalDismiss },
+    ],
+    true,
+  )).catch(reportError);
   startUpdateChecks((why) => sidebar.setNotice(why));
   // Preview mocks answer unknown commands with null; the 每日分析 row then stays hidden.
   void dailyDir().then((dir) => dir && sidebar.setRoleDir("daily", dir)).catch(reportError);
   const body = document.createElement("div");
   body.className = "app-body";
+  const tools = document.createElement("nav");
+  tools.className = "tool-rail";
+  tools.setAttribute("aria-label", tr("工作区工具栏", "Workspace tools"));
+  const sideToggle = document.createElement("button");
+  sideToggle.className = "icon-btn side-toggle";
+  sideToggle.innerHTML =
+    '<svg width="18" height="18" viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="1.4" aria-hidden="true"><rect x="2" y="3" width="14" height="12" rx="2"/><path d="M7 3v12"/></svg>';
+  const search = document.createElement("button");
+  search.className = "icon-btn";
+  search.title = tr("搜索对话  ⌘K", "Search Conversations  ⌘K");
+  search.setAttribute("aria-label", tr("搜索对话", "Search conversations"));
+  search.innerHTML = '<svg width="18" height="18" viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" aria-hidden="true"><circle cx="7.5" cy="7.5" r="4.8"/><path d="m11 11 4.3 4.3"/></svg>';
+  const focusSearch = () => {
+    setSidebarHidden(false);
+    sidebar.focusSearch();
+  };
+  search.addEventListener("click", focusSearch);
+  tools.append(sideToggle, search, updateButton());
   const statusbar = document.createElement("footer");
   statusbar.className = "statusbar";
   statusbar.setAttribute("aria-label", tr("用量与进程监控", "Usage & Process Monitor"));
   const usage = document.createElement("div");
   usage.className = "status-usage";
   const limitsBar = new LimitsBar(() => setSidebarHidden(false));
-  body.append(sidebar.element, dock);
+  body.append(tools, sidebar.element, dock);
   usage.append(limitsBar.element);
   statusbar.append(usage, new MemoryBar({
     focusAgent: (id, name) => void focusAgent(id, name).catch(reportError),
@@ -537,26 +570,22 @@ async function main() {
     showAddAgentPopover(at, (kind) => addAgent(kind, group, direction));
   }
 
-  // The sidebar can be hidden (button by the traffic lights, Cmd+B); the choice survives a restart.
+  // Hiding the conversation list leaves the tools accessible. The choice survives a restart.
   const SIDEBAR_KEY = "shifu.sidebarHidden";
-  const sideToggle = document.createElement("button");
-  sideToggle.className = "icon-btn side-toggle";
-  sideToggle.innerHTML =
-    '<svg width="15" height="15" viewBox="0 0 15 15" fill="none" stroke="currentColor" stroke-width="1.3"><rect x="1.5" y="2.5" width="12" height="10" rx="1.8"/><path d="M5.5 2.5v10"/></svg>';
   const lightsDrag = document.createElement("div");
   lightsDrag.className = "lights-drag";
   lightsDrag.dataset.tauriDragRegion = "";
-  document.body.append(lightsDrag, sideToggle);
+  document.body.append(lightsDrag);
   const setSidebarHidden = (hidden: boolean) => {
     if (hidden) limitsBar.close();
     document.body.classList.toggle("side-hidden", hidden);
     sideToggle.title = hidden ? tr("显示侧栏  ⌘B", "Show Sidebar  ⌘B") : tr("隐藏侧栏  ⌘B", "Hide Sidebar  ⌘B");
     sideToggle.setAttribute("aria-label", hidden ? tr("显示侧栏", "Show Sidebar") : tr("隐藏侧栏", "Hide Sidebar"));
+    sideToggle.setAttribute("aria-expanded", String(!hidden));
     localStorage.setItem(SIDEBAR_KEY, hidden ? "1" : "0");
   };
   sideToggle.addEventListener("click", () => setSidebarHidden(!document.body.classList.contains("side-hidden")));
-  // With the sidebar hidden the traffic lights and this button sit over the top-left group's tab bar; that group
-  // (the first in document order) leaves them room.
+  // With the sidebar hidden, the top-left tab group leaves room for the macOS traffic lights.
   const markCorner = () => {
     dock.querySelectorAll(".under-lights").forEach((g) => g.classList.remove("under-lights"));
     dock.querySelector(".dv-groupview")?.classList.add("under-lights");
@@ -636,10 +665,7 @@ async function main() {
     else if (payload === "font-bigger") stepTerminal(1);
     else if (payload === "font-smaller") stepTerminal(-1);
     else if (payload === "font-default") stepTerminal(0);
-    else if (payload === "search") {
-      setSidebarHidden(false);
-      sidebar.focusSearch();
-    }
+    else if (payload === "search") focusSearch();
     else if (payload === "appearance") showAppearancePopover(sidebar.newButton);
     else if (payload === "check-update") checkForUpdates();
     else if (payload === "setup-check") {

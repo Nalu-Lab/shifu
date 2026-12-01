@@ -232,8 +232,15 @@ fn open_in_finder(agent: &Agent) -> Res<()> {
 }
 
 /// 恢复已退出的会话。窗格还在（remain-on-exit 留下的死窗格）就原地重开，pane_id 不变；窗格没了就新开一页。
-fn resume(tmux: &Tmux, shifu: &str, agent: &Agent, panes: &HashMap<String, PaneInfo>) -> Res<()> {
-    if agent.effective_status(panes) != Status::Exited {
+fn resume(tmux: &Tmux, shifu: &str, agent: &Agent, _seen: &HashMap<String, PaneInfo>) -> Res<()> {
+    // One launch at a time, decided on what is there now (see `agent::Launch`): what the caller saw may predate a
+    // create or another Resume that has since given this agent a live pane.
+    let _launch = agent::Launch::begin(&agent.name)?;
+    let _starting = tmux.start_lock()?;
+    let agent = &agent::load(&agent.name)?.ok_or_else(|| format!("{} 已不在", agent.name))?;
+    let panes = &tmux.known_panes()?;
+    let abandoned = agent.pane_id.is_none() && agent.status == Status::Starting;
+    if !abandoned && agent.effective_status(panes) != Status::Exited {
         return Err(format!("{} 还在运行", agent.name));
     }
     let settings = write_claude_hooks(agent.kind, shifu)?;
