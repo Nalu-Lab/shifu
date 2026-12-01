@@ -26,9 +26,16 @@ what is written down, not read from the account.
 
 ## 4. Merging
 
-- `main` takes changes only through pull requests whose four CI checks pass (ruleset "main moves only through pull requests").
-- Once the latest head has `Verdict: ready to merge` and CI is green, the author turns on auto-merge: `gh pr merge <n> --auto --squash`. GitHub merges when the checks finish. Eddie can stop any of them by turning auto-merge off, or merge or close himself.
-- Pull requests built on another (a release on a fix) wait for that one; auto-merge on both merges them in order.
+- `main` takes changes only through pull requests whose four CI checks pass (ruleset "main moves only through pull requests"). The ruleset does not ask for approvals: the reviewer's verdict is the gate, and the author checks it.
+- Once the reviewer's latest review says `Verdict: ready to merge` **for the current head commit** and CI is green, the author merges exactly that commit:
+
+  ```sh
+  gh pr merge <n> --squash --match-head-commit <reviewed commit>
+  ```
+
+  It merges at once; if anything was pushed after the review, GitHub refuses, and the new head needs its own review. Do not use `--auto`: with green checks it merges at once anyway, and it would merge a later head nobody reviewed.
+- Eddie can hold any pull request by saying so on it (or in Shifu); then nobody merges it until he says go. He can also merge or close it himself.
+- **A pull request built on another** (a release on a fix) is not merged before that one: GitHub does not enforce the order. When the first is merged, rebase the second on `main`, push, and ask for a review of its new head.
 
 ## 5. Releases
 
