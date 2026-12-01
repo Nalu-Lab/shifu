@@ -179,6 +179,32 @@ fn app_conversations_get_their_own_session() {
     assert_eq!(tmux(&socket, &["display-message", "-p", "-t", &dotted_pane, "#{session_name}"]), "x_y", "x.y's session was ended");
     assert_eq!(tmux(&socket, &["display-message", "-p", "-t", &under_pane, "#{pane_id}"]), under_pane);
 
+    // A stale alias must not end the live pane even when both names normalize to its session name.
+    xy_under.pane_id = Some(dotted_pane.clone());
+    agent::save(&xy_under).unwrap();
+    let alias_close = app_session::kill_agent("x_y");
+    let alias_kept = agent::load("x_y").unwrap().is_some() && agent::load("x.y").unwrap().is_some()
+        && has_session(&socket, "x_y");
+
+    // An exited legacy pane has no process identity left to inspect. Dismiss its record without taking the pane.
+    let dead_pane = tmux(&socket, &["new-window", "-d", "-P", "-F", "#{pane_id}", "-t", "=shifu:", "sleep 600"]);
+    tmux(&socket, &["set-option", "-p", "-t", &dead_pane, "remain-on-exit", "on"]);
+    tmux(&socket, &["respawn-pane", "-k", "-t", &dead_pane, "exit 0"]);
+    for _ in 0..100 {
+        if tmux(&socket, &["display-message", "-p", "-t", &dead_pane, "#{pane_dead}"]) == "1" { break; }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    assert_eq!(tmux(&socket, &["display-message", "-p", "-t", &dead_pane, "#{pane_dead}"]), "1");
+    let mut dead = started.clone();
+    dead.name = "exited-legacy".into();
+    dead.pane_id = Some(dead_pane.clone());
+    agent::save(&dead).unwrap();
+    let dead_close = app_session::kill_agent(&dead.name);
+    let dead_removed = agent::load(&dead.name).unwrap().is_none();
+    let dead_preserved = tmux(&socket, &["display-message", "-p", "-t", &dead_pane, "#{pane_dead} #{session_name}"]) == "1 shifu";
+    assert!(alias_close.is_err() && alias_kept && dead_close.is_ok() && dead_removed && dead_preserved,
+        "alias close={alias_close:?}, alias kept={alias_kept}; dead close={dead_close:?}, record removed={dead_removed}, pane preserved={dead_preserved}");
+
     // 7d. Stock shells (an older terminal conversation runs the system's own /bin/sh or /bin/zsh, whose environment
     //     macOS hides) carry no identity Shifu can read. Whether fresh, in a Split Right ("a + b"), or a newer shell
     //     that took over a stale record's pane id in the same second, the app neither moves nor ends one: Open and

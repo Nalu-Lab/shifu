@@ -577,9 +577,8 @@ fn restart_agent(cfg: &Config, name: &str, fresh: bool) -> Res<()> {
     launched
 }
 
-/// Keep the record until tmux confirms the pane is gone or ends the session. A conversation still in the terminal
-/// workbench's session (`reclaim_moved`) gets its own session first, through the same ownership checks, so ending
-/// that session ends it; one whose pane cannot be confirmed as its own keeps its record and an error.
+/// Keep the record until the conversation ends. A live workbench pane must be reclaimed before its session can
+/// be ended. An exited workbench pane has no process left to identify, so Close dismisses only the record.
 pub fn kill_agent(name: &str) -> Res<()> {
     let record = agent::load(name)?.ok_or_else(|| format!("no agent named {name}"))?;
     let _launch = agent::Launch::begin(&record.name)?;
@@ -587,28 +586,40 @@ pub fn kill_agent(name: &str) -> Res<()> {
     let _starting = tmux.start_lock()?;
     let record = agent::load(name)?.ok_or_else(|| format!("no agent named {name}"))?;
     if let Some(pane) = &record.pane_id
-        && tmux.known_panes()?.contains_key(pane)
+        && let Some(info) = tmux.known_panes()?.get(pane)
     {
-        reclaim_locked(&tmux, &record)?;
-        // Two names can share one session name (`a.b` and `a_b`, see `session_name`). The session is ended only if
-        // tmux finds this conversation's pane in it at that moment: the check and the kill are one tmux command.
-        let own = session_name(name);
-        if !plain_name(name) {
-            return Err(format!("{name} is not a name Shifu makes; nothing was closed"));
-        }
-        let holds = format!("#{{==:#{{session_name}},{own}}}");
-        let ended = tmux.run(["if-shell", "-F", "-t", pane, &holds, &format!("kill-session -t ={own}"), ""]);
-        let still_there = tmux.known_panes()?.contains_key(pane);
-        match ended {
-            // The pane is gone (its session ended, or it vanished meanwhile): only its record is left to remove.
-            _ if !still_there => {}
-            Ok(_) => return Err(format!("{name}'s pane is not in its own session; nothing was closed")),
-            Err(e) => return Err(e),
+        let exited_workbench = info.dead
+            && tmux.run(["display-message", "-p", "-t", pane, "#{pane_dead} #{session_name}"])?
+                == format!("1 {}", crate::tmux::SESSION);
+        if !exited_workbench {
+            end_conversation_pane(&tmux, &record, pane)?;
         }
     }
     // A hook that is already saving finishes first. Later hooks see that the record is gone.
     let _lock = agent::lock()?;
     agent::remove(name)
+}
+
+/// End a pane under the socket lock. Older records can point to the same pane, even when their names normalize
+/// to the same tmux session name. Check the record claim before relying on the session name.
+fn end_conversation_pane(tmux: &Tmux, record: &Agent, pane: &str) -> Res<()> {
+    let name = &record.name;
+    if agent::list().0.iter().any(|other| other.name != *name && other.pane_id.as_deref() == Some(pane)) {
+        return Err(format!("{name}: multiple conversations refer to pane {pane}; cannot close it safely"));
+    }
+    reclaim_locked(tmux, record)?;
+    let own = session_name(name);
+    if !plain_name(name) {
+        return Err(format!("{name} is not a name Shifu makes; nothing was closed"));
+    }
+    // tmux checks that the pane is still in the intended session when it ends the session.
+    let holds = format!("#{{==:#{{session_name}},{own}}}");
+    let ended = tmux.run(["if-shell", "-F", "-t", pane, &holds, &format!("kill-session -t ={own}"), ""]);
+    match ended {
+        _ if !tmux.known_panes()?.contains_key(pane) => Ok(()),
+        Ok(_) => Err(format!("{name}'s pane is not in its own session; nothing was closed")),
+        Err(e) => Err(e),
+    }
 }
 
 /// Shift+Enter in the CSI u form, which Claude Code and Codex both read as "new line".
