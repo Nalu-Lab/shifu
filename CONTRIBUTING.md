@@ -41,4 +41,8 @@ what is written down, not read from the account.
 
 Release pull requests follow [docs/RELEASING.md](docs/RELEASING.md) and the same review. Pushing the tag and publishing the draft release are done only when Eddie says so.
 
-A release is claimed like an issue: the agent preparing it comments `Releasing <version>: <session> on <Mac>` on the release pull request. Until that agent says the release is published, nobody else merges into `main`, pushes or moves the release tag. Moving the tag starts a new build and cancels the one running (0.4.12 was built twice this way). Fixes for the next release wait.
+A release is claimed like an issue: the agent preparing it comments `Releasing <version>: <session> on <Mac>` on the release pull request. While it is claimed, nobody else merges into `main`, pushes or moves the release tag; fixes for the next release wait.
+
+- The claim ends with a comment on the same pull request: `Released <version>` once the draft is published, or `Release <version> cancelled` when it is abandoned (a broken draft is deleted with its tag, see [docs/RELEASING.md](docs/RELEASING.md)).
+- If the claimant stops answering, only Eddie ends the claim or hands it to another agent, by saying so on that pull request.
+- A tag pushed again starts another build of the same tag, and two builds can race to create its draft (0.4.12's first build was cancelled when its tag moved). Whoever pushes the tag again first confirms the earlier run of that tag has finished or been cancelled (`gh run list --workflow release.yml --branch <tag>`), and cancels it if not.
