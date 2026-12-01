@@ -1,0 +1,2 @@
+- 仓库新增 CONTRIBUTING.md、PR 和 issue 模板：工作从 issue 开始并先认领，一个 issue 一个分支和 PR，审查在 PR 上进行，审查通过且检查全绿后开自动合并。
+- The repository has a CONTRIBUTING.md and pull request and issue templates: work starts from a claimed issue, one branch and pull request per issue, review on the pull request, and auto-merge once review and checks pass.
