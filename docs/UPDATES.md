@@ -2,6 +2,14 @@
 
 [回到 Shifu](../README.md)　[English](#english)
 
+## 0.4.11 预发布 · 2026-11-30
+
+- 窗口最左侧新增一条窄工具栏，放着侧栏开关、搜索对话和更新；对话列表收起时它也一直在。
+- 更新卡片在工具栏的更新图标旁打开，随时可以点「收起」：有新版提示时、下载中、已是最新时都行。下载照常继续，再点更新图标就能看到同一张卡片和实时进度；安装失败时仍会出现重试。
+- 0.4.4 及之后的版本可以在 App 里直接更新到这一版（0.4.9 可跳过 0.4.10）；与 0.4.7 起的版本签名相同，授权全部保留。
+
+本包由 GitHub 云端从公开源码构建，用 Apple 开发者证书签名并经 Apple 公证；构建来源见包内 BUILD-INFO.json。
+
 ## 0.4.10 预发布 · 2026-11-30
 
 - 下载更新时卡片可以收起：「以后」变成「隐藏」，点了下载照常进行；右下角的更新图标保持蓝色，点它（或菜单「检查更新…」）就能再看到进度。
@@ -236,6 +244,14 @@
 Finder 的独立改名输入框现已可读取、输入并提交；操作结果仍应核对文件路径。浏览器后台可能只有工具栏，等待文字时应选正文中的明确片段；目前没有 DOM 操作通道。
 
 ## English
+
+### 0.4.11 preview · November 30, 2026
+
+- A narrow toolbar on the window's far left holds the sidebar toggle, conversation search and updates; it stays when the conversation list is collapsed.
+- The update card opens next to the toolbar's update icon and can be minimized at any time: on a new-version notice, during a download and on the up-to-date message. The download keeps going; clicking the update icon shows the same card with live progress, and a failed install still offers Retry.
+- 0.4.4 and later can update to this version from inside the app (0.4.9 can skip 0.4.10); it shares the signature used since 0.4.7, so every permission is kept.
+
+Built by GitHub from the public source, signed with Apple's Developer ID and notarized by Apple; see BUILD-INFO.json in the package.
 
 ### 0.4.10 preview · November 30, 2026
 
