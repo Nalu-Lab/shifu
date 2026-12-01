@@ -244,7 +244,7 @@ test('sysctl缺失或输出异常时回退到空闲内存，不让服务失败',
 async function realService(options = {}) {
   const home = await mkdtemp(join(tmpdir(), 'sf-r-'));
   const web = await fixture();
-  const service = await createService({ home, connect, ...options });
+  const service = await createService({ home, connect, allowLocal: new URL(web.url).host, ...options });
   return { home, web, service, request: value => call(home, value),
     cleanup: async () => { await service.close(); await web.close(); await rm(home, { recursive: true, force: true }); } };
 }

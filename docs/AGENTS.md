@@ -59,7 +59,7 @@
 ## 两边共同的保护
 
 - 插件和扩展只在 `SHIFU_ID` 存在时回报；在 Shifu 外面用同一个 opencode/Pi 不受影响（它们本来也不会加载这些文件）。
-- Agent 在自己的 shell 工具里再开一个 opencode/pi 时，子进程会继承 `SHIFU_ID`。插件第一次加载时设 `SHIFU_STATUS_OWNER=<自己的 pid>`，子进程看到别人的 pid 就不回报，不会把父会话的 id 换掉。
+- Agent 在自己的 shell 工具里再开一个 opencode/pi/StepFun 时，子进程会继承 `SHIFU_ID`。插件第一次加载时设 `SHIFU_STATUS_OWNER=<自己的 pid>`，子进程看到别人的 pid 就不回报，不会把父会话的 id 换掉。
 - `shifu hook opencode|pi …` 只改同类的记录（`hook::foreign_caller`），比如 Claude 里跑的 opencode 不会改 Claude 对话的状态。
 
 ## 普通 Agent：表里的和用户自己加的（hooks: none）

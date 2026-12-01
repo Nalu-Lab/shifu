@@ -1,12 +1,13 @@
 import net from 'node:net';
 import { randomUUID, randomBytes, createHash } from 'node:crypto';
 import { constants } from 'node:fs';
-import { mkdir, open, readFile, writeFile, unlink, lstat, chmod, link, rmdir, stat, realpath } from 'node:fs/promises';
+import { mkdir, open, readFile, writeFile, unlink, lstat, chmod, link, rmdir, stat, realpath, rename } from 'node:fs/promises';
 import { join } from 'node:path';
 import { StringDecoder } from 'node:string_decoder';
 import { LANGUAGE_ALLOWANCE, LANGUAGE_FIELD, callerLanguage, inLanguage, tr } from './lang.mjs';
 import { Broker, MAX_REQUEST, MAX_RESULT, REQUEST_TIMEOUT } from './broker.mjs';
 import { BrowserError, PlaywrightProvider } from './playwright.mjs';
+import { Egress } from './egress.mjs';
 
 // A lock left by a crash mid-write (an older version wrote it in two steps) is empty or not JSON. It is
 // only treated as stale once it is clearly not someone's lock being written right now.
@@ -101,9 +102,33 @@ async function takeLock(home, lockPath, socketPath, marker) {
   } finally { await unlink(temporary).catch(() => {}); }
 }
 
-export async function createService({ home, endpoint, connect, providerOptions, maxReceipts, capacity }) {
+// The runtime folder holds the socket and control token: a real directory of this user, closed to others
+// before anything is created in it. mkdir's mode only applies to a folder it creates, so an existing one is
+// tightened here too.
+async function privateHome(home) {
   await mkdir(home, { recursive: true, mode: 0o700 });
-  if (!(await lstat(home)).isDirectory()) throw new Error(tr('运行目录必须是真实目录。', 'The runtime folder must be a real directory.'));
+  const info = await lstat(home);
+  if (!info.isDirectory()) throw new Error(tr('运行目录必须是真实目录。', 'The runtime folder must be a real directory.'));
+  if (typeof process.getuid === 'function' && info.uid !== process.getuid()) {
+    throw new Error(tr(`运行目录${home}不属于当前用户，未使用。`, `The runtime folder ${home} does not belong to the current user; it was not used.`));
+  }
+  if ((info.mode & 0o777) !== 0o700) await chmod(home, 0o700);
+}
+
+// Written whole (temporary file, then rename) with 0600, so a reader never sees a partial token and the file
+// is never readable by others, whatever was there before.
+async function writePrivate(path, text) {
+  const temporary = `${path}.${randomUUID()}.tmp`;
+  try {
+    await writeFile(temporary, text, { mode: 0o600, flag: 'wx' });
+    await chmod(temporary, 0o600);
+    await rename(temporary, path);
+  } catch (error) { await unlink(temporary).catch(() => {}); throw error; }
+}
+
+export async function createService({ home, endpoint, connect, providerOptions, maxReceipts, capacity, allowLocal = process.env.SHIFU_WEB_ALLOW_LOCAL, lookup }) {
+  await privateHome(home);
+  const egress = new Egress({ allowLocal, lookup }); // Parses the opt-in first, so a bad value fails before anything starts.
   const socketPath = join(home, 'browser.sock');
   if (Buffer.byteLength(socketPath) > 100) throw new Error(tr('运行目录路径过长，请用较短的SHIFU_WEB_HOME。', 'The runtime folder path is too long; use a shorter SHIFU_WEB_HOME.'));
   const lockPath = join(home, 'runtime.lock');
@@ -122,6 +147,7 @@ export async function createService({ home, endpoint, connect, providerOptions, 
   const cleanup = async () => {
     await closeServer();
     if (provider) await provider.disconnect();
+    await egress.close();
     const current = (await readLock(lockPath))?.value;
     if (current?.nonce === marker.nonce) {
       if (bound) {
@@ -135,7 +161,8 @@ export async function createService({ home, endpoint, connect, providerOptions, 
       await lstat(socketPath);
       throw new Error(tr('socket路径已存在且没有可确认的旧实例归属，未删除原文件。', 'The socket path already exists and no old instance can be confirmed as its owner; the file was not removed.'));
     } catch (error) { if (error.code !== 'ENOENT') throw error; }
-    await writeFile(join(home, 'control.json'), JSON.stringify({ token: controlToken }), { mode: 0o600 });
+    await writePrivate(join(home, 'control.json'), JSON.stringify({ token: controlToken }));
+    await egress.start();
     provider = new PlaywrightProvider(connect ?? (async () => {
       const url = new URL(endpoint);
       if (!['ws:', 'wss:'].includes(url.protocol) || !['127.0.0.1', 'localhost', '[::1]'].includes(url.hostname)) {
@@ -147,7 +174,7 @@ export async function createService({ home, endpoint, connect, providerOptions, 
       return chromium.connect(endpoint, { timeout: 8000 }).catch(() => {
         throw new BrowserError('CONNECTION_UNAVAILABLE', tr('未连上本机Playwright端点；检查服务、地址和客户端版本，不会自行启动浏览器。', 'Could not connect to the local Playwright endpoint; check the service, address and client version. No browser is started automatically.'));
       });
-    }), providerOptions);
+    }), { ...providerOptions, egress });
     const broker = new Broker({ home, provider, controlToken, maxReceipts, capacity });
     await broker.init();
     let closedResolve;
@@ -219,7 +246,7 @@ export async function createService({ home, endpoint, connect, providerOptions, 
     await new Promise((resolve, reject) => { server.once('error', reject); server.listen(socketPath, resolve); });
     bound = true;
     await chmod(socketPath, 0o600);
-    return { broker, provider, socketPath, controlToken, closed, close: stop };
+    return { broker, provider, egress, socketPath, controlToken, closed, close: stop };
   } catch (error) {
     await cleanup();
     throw error;

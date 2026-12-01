@@ -23,7 +23,8 @@ const ok = response => { assert.equal(response.ok, true, JSON.stringify(response
 async function setup(options = {}) {
   const home = await mkdtemp(join(tmpdir(), 'sf-b-'));
   const web = await fixture();
-  const service = await createService({ home, connect, ...options });
+  // The fixture is on loopback, which task pages may only reach when opted in; only its own port is allowed.
+  const service = await createService({ home, connect, allowLocal: new URL(web.url).host, ...options });
   const request = value => call(home, value);
   const open = async task => ok(await request({ method: 'open', task, url: web.url }));
   const actor = async (task, label) => ok(await request({ method: 'join', task, label })).actorId;
@@ -445,9 +446,9 @@ test('大观察按需分页且UTF-8完整；回执轮转后旧顺序号仍不重
   } finally { await s.cleanup(); }
 });
 
-async function startWorker(home) {
+async function startWorker(home, allowLocal) {
   const child = spawn(process.execPath, [fileURLToPath(new URL('./worker.mjs', import.meta.url))], {
-    env: { ...process.env, SHIFU_WEB_HOME: home }, stdio: ['ignore', 'pipe', 'pipe'],
+    env: { ...process.env, SHIFU_WEB_HOME: home, SHIFU_WEB_ALLOW_LOCAL: allowLocal }, stdio: ['ignore', 'pipe', 'pipe'],
   });
   let stderr = '';
   child.stderr.on('data', chunk => { stderr += chunk.toString(); });
@@ -468,7 +469,7 @@ test('真实服务崩溃：未决记录保留、临时页丢失不伪造恢复�
   const request = value => call(home, value);
   const admin = async value => request({ ...value, controlToken: JSON.parse(await readFile(join(home, 'control.json'), 'utf8')).token });
   try {
-    worker = await startWorker(home);
+    worker = await startWorker(home, new URL(web.url).host);
     ok(await request({ method: 'open', task: 'crash', url: web.url }));
     const actorId = ok(await request({ method: 'join', task: 'crash', label: '崩溃测试A' })).actorId;
     const lease = ok(await request({ method: 'claim', task: 'crash', actorId })).lease;
@@ -489,7 +490,7 @@ test('真实服务崩溃：未决记录保留、临时页丢失不伪造恢复�
     });
     worker.kill('SIGKILL'); await once(worker, 'exit'); assert.equal((await pending).phase, 'outcome_unknown'); await destroyed;
     assert(!(await inventory.send('Target.getBrowserContexts')).browserContextIds.includes(info.browserContextId));
-    worker = await startWorker(home);
+    worker = await startWorker(home, new URL(web.url).host);
     const status = ok(await request({ method: 'status' }));
     assert.equal(status.tasks.length, 0);
     assert.equal(status.recovery[0].pending.phase, 'outcome_unknown');
