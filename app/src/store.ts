@@ -1,3 +1,4 @@
+import { workbenchOnlyText } from "./attacherror";
 import { markAgents, recordViewed, type Seen } from "./attention";
 import { type AgentView, needsYou } from "./format";
 import { type Task, type TaskFile, waitingList } from "./tasks";
@@ -192,6 +193,8 @@ export const onAttentionChange = (l: (count: number) => void) => attentionListen
 const errorListeners = new Set<(message: string) => void>();
 export const onError = (l: (message: string) => void) => errorListeners.add(l);
 export function reportError(e: unknown): void {
-  const message = e instanceof Error ? e.message : String(e);
+  const raw = e instanceof Error ? e.message : String(e);
+  // Close and other actions can meet a conversation only the workbench can move; say what to run.
+  const message = workbenchOnlyText(raw) ?? raw;
   for (const l of errorListeners) l(message);
 }

@@ -179,8 +179,11 @@ pub fn exact_target(agent_name: &str) -> String {
 /// Resolve the named conversation and its active pane together. For a missing target,
 /// tmux display-message can succeed with empty output; attaching to "" picks another session.
 pub fn attachment_target(tmux: &Tmux, agent: &Agent) -> Res<(String, String)> {
-    if let Err(e) = reclaim_moved(tmux, agent) {
-        eprintln!("shifu-app: could not give {} its own session back: {e}", agent.name);
+    match reclaim_moved(tmux, agent) {
+        // Only the workbench can move this one: say how, instead of "can't find session".
+        Err(e) if e.starts_with(WORKBENCH_ONLY) => return Err(e),
+        Err(e) => eprintln!("shifu-app: could not give {} its own session back: {e}", agent.name),
+        Ok(_) => {}
     }
     let target = format!("{}:", exact_target(&agent.name));
     let actual = tmux.run(["display-message", "-p", "-t", &target, "#{session_id} #{pane_id}"])?;
@@ -225,7 +228,7 @@ fn reclaim_locked(tmux: &Tmux, record: &Agent) -> Res<bool> {
     if !plain_name(name) || tmux.run(["has-session", "-t", &own]).is_ok() {
         return Ok(false);
     }
-    if agent::list().0.iter().filter(|a| a.pane_id.as_deref() == Some(pane.as_str())).count() != 1 || !owns(tmux, &pane, name) {
+    if agent::list().0.iter().filter(|a| a.pane_id.as_deref() == Some(pane.as_str())).count() != 1 {
         return Ok(false);
     }
     let Ok(found) = tmux.run(["display-message", "-p", "-t", &pane, "#{pane_dead} #{window_id} #{session_name}"]) else {
@@ -234,6 +237,11 @@ fn reclaim_locked(tmux: &Tmux, record: &Agent) -> Res<bool> {
     let [dead, old_window, session] = found.trim().splitn(3, ' ').collect::<Vec<_>>()[..] else { return Ok(false) };
     if dead != "0" || session != crate::tmux::SESSION {
         return Ok(false);
+    }
+    match owns(tmux, &pane, name) {
+        Owner::Yes => {}
+        Owner::No => return Ok(false),
+        Owner::Unconfirmed => return Err(format!("{WORKBENCH_ONLY}{name}")),
     }
     let old_window = old_window.to_string();
     // The session needs a window to exist; a placeholder holds it while the pane moves in, then goes.
@@ -268,17 +276,40 @@ fn reclaim_locked(tmux: &Tmux, record: &Agent) -> Res<bool> {
     Ok(true)
 }
 
+/// What tmux shows about whether a workbench pane is a conversation's own.
+#[derive(Debug, PartialEq, Eq)]
+enum Owner {
+    Yes,
+    No,
+    /// Most likely its own, but only the workbench can confirm it: see `WORKBENCH_ONLY`.
+    Unconfirmed,
+}
+
+/// Starts the error `reclaim_locked` gives for an `Owner::Unconfirmed` pane; the app turns it into a message saying
+/// what to run (app/src/attacherror.ts).
+pub const WORKBENCH_ONLY: &str = "workbench-only:";
+
 /// Positive evidence that `pane` is `name`'s, not one a restarted server gave the same id (the workbench's home
-/// pane, another conversation): SHIFU_ID=<name> in its process's environment, which every launch sets; or, for a
-/// process whose environment macOS does not show (its own binaries, such as the stock /bin/zsh of a terminal
-/// conversation), the window the workbench opened for it: named after the conversation, with the `@shifu_status`
-/// mark Shifu puts on its panes.
-fn owns(tmux: &Tmux, pane: &str, name: &str) -> bool {
-    if pane_owner(tmux, pane).as_deref() == Some(name) {
-        return true;
+/// pane, another conversation). SHIFU_ID in its process's environment says whose it is, either way. A process whose
+/// environment macOS does not show (its own binaries, such as the stock /bin/zsh of a terminal conversation) is
+/// judged by its window instead: the `@shifu_status` mark Shifu puts on conversation panes, and a window title that
+/// names it (the workbench's `tabs::page_name`: `name`, `a + b`, or `first +N` for its first pane). A marked pane
+/// whose title does not name it (deeper in a split of three or more) is `Unconfirmed`.
+fn owns(tmux: &Tmux, pane: &str, name: &str) -> Owner {
+    match pane_owner(tmux, pane) {
+        Some(owner) if owner == name => return Owner::Yes,
+        Some(_) => return Owner::No,
+        None => {}
     }
     let found = tmux.run(["display-message", "-p", "-t", pane, "#{window_name}\t#{@shifu_status}"]).unwrap_or_default();
-    matches!(found.trim_end().split_once('\t'), Some((window, mark)) if window == name && !mark.is_empty())
+    let Some((title, mark)) = found.trim_end().split_once('\t') else { return Owner::No };
+    if mark.is_empty() {
+        return Owner::No;
+    }
+    let named = title == name
+        || title.split_once(" + ").is_some_and(|(a, b)| a == name || b == name)
+        || title.rsplit_once(" +").is_some_and(|(first, n)| first == name && n.parse::<u32>().is_ok());
+    if named { Owner::Yes } else { Owner::Unconfirmed }
 }
 
 /// The conversation a pane was started for: `SHIFU_ID` in the environment of the pane's process (`new_session_args`,

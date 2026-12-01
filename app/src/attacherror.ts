@@ -10,7 +10,26 @@ const FAILED = " 失败: ";
  * in the page's language; not tmux's raw "…/tmux 失败: can't find session: …". Each failure names its conversation,
  * so several shown at once stay apart.
  */
+/** Starts the backend's error for a conversation only the terminal workbench can move (`WORKBENCH_ONLY`). */
+const WORKBENCH_ONLY = "workbench-only:";
+
+/**
+ * A conversation still inside a split in the terminal workbench, which Shifu cannot confirm as its own: what to run
+ * so it can be opened here. `null` for any other error.
+ */
+export function workbenchOnlyText(raw: string): string | null {
+  const at = raw.indexOf(WORKBENCH_ONLY);
+  if (at < 0) return null;
+  const name = raw.slice(at + WORKBENCH_ONLY.length).trim();
+  return tr(
+    `「${name}」还在终端工作台的分屏里，Shifu 没法确认那就是它。在终端运行 shifu act own ${name}，让它单独占一页，再回来打开或关闭。`,
+    `${name} is still in a split in the terminal workbench, where Shifu can't confirm it is this conversation. Run shifu act own ${name} in a terminal to give it a page of its own, then open or close it here again.`,
+  );
+}
+
 export function attachErrorText(name: string, raw: string): string {
+  const workbench = workbenchOnlyText(raw);
+  if (workbench) return workbench;
   if (GONE.some((s) => raw.includes(s))) {
     return tr(`「${name}」的终端会话不在了。它若已结束，在侧栏里恢复它。`, `${name}: its terminal session is gone. If it has ended, resume it from the sidebar.`);
   }

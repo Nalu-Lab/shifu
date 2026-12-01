@@ -192,6 +192,47 @@ fn app_conversations_get_their_own_session() {
     app_session::kill_agent("legacy-term").unwrap();
     assert!(agent::load("legacy-term").unwrap().is_none() && !has_session(&socket, "legacy-term"));
 
+    // 7e. After the workbench's Split Right, two stock shells share a window titled "a + b" (`tabs::page_name`).
+    let shell_in = |window: &str, first: bool| -> String {
+        let pane = if first {
+            tmux(&socket, &["new-window", "-d", "-P", "-F", "#{pane_id}", "-t", "=shifu:", "-n", window, "/bin/sh"])
+        } else {
+            let target = tmux(&socket, &["list-panes", "-t", &format!("=shifu:{window}"), "-F", "#{pane_id}"]);
+            tmux(&socket, &["split-window", "-d", "-P", "-F", "#{pane_id}", "-t", target.lines().next().unwrap(), "/bin/sh"])
+        };
+        tmux(&socket, &["set-option", "-p", "-t", &pane, "@shifu_status", "running"]);
+        pane
+    };
+    let record_for = |name: &str, pane: &str| {
+        let mut r = started.clone();
+        r.name = name.into();
+        r.pane_id = Some(pane.into());
+        agent::save(&r).unwrap();
+        r
+    };
+    let peer = shell_in("sh-peer + sh-proj", true);
+    let project_pane = shell_in("sh-peer + sh-proj", false);
+    record_for("sh-peer", &peer);
+    let split = record_for("sh-proj", &project_pane);
+    app_session::attachment_target(&tmux_here, &split).unwrap();
+    assert!(has_session(&socket, "sh-proj"));
+
+    // 7f. Deeper in a split of three ("first +2"), Shifu cannot confirm it: the error says to use the workbench.
+    let first = shell_in("trio-a +2", true);
+    let second = shell_in("trio-a +2", false);
+    record_for("trio-a", &first);
+    let deep = record_for("trio-b", &second);
+    let err = app_session::attachment_target(&tmux_here, &deep).unwrap_err();
+    assert_eq!(err, "workbench-only:trio-b");
+    assert!(app_session::kill_agent("trio-b").unwrap_err().starts_with("workbench-only:"));
+    assert!(agent::load("trio-b").unwrap().is_some(), "an unconfirmed Close kept the record");
+
+    // 7g. A pane whose environment names another conversation is not taken, whatever its window says.
+    let (_, someone_else) = workbench_window("not-mine");
+    tmux(&socket, &["rename-window", "-t", &someone_else, "mine"]);
+    let mine = record_for("mine", &someone_else);
+    assert!(!app_session::reclaim_moved(&tmux_here, &mine).unwrap());
+
     // 7b. Close of a stale record naming another live conversation's pane ends nothing and keeps the record.
     let mut impostor = started.clone();
     impostor.name = "impostor".into();

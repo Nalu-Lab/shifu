@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it } from "vitest";
-import { attachErrorText, MAX_NOTICES, withNotice } from "./attacherror";
+import { attachErrorText, MAX_NOTICES, withNotice, workbenchOnlyText } from "./attacherror";
 import { setChinese } from "./i18n";
 
 afterEach(() => setChinese(true));
@@ -18,6 +18,16 @@ describe("attachErrorText", () => {
     const unmapped = attachErrorText("a", "\"/opt/homebrew/bin/tmux\" 失败: server exited unexpectedly");
     expect(unmapped).toBe("Couldn't open a's terminal: \"/opt/homebrew/bin/tmux\" failed: server exited unexpectedly");
     expect(unmapped).not.toMatch(/[一-鿿]/);
+  });
+});
+
+describe("workbenchOnlyText", () => {
+  it("tells how to free a conversation from a workbench split, in either language", () => {
+    expect(workbenchOnlyText("boom")).toBeNull();
+    expect(workbenchOnlyText("workbench-only:terminal-project")).toContain("shifu act own terminal-project");
+    setChinese(false);
+    const english = attachErrorText("terminal-project", "workbench-only:terminal-project");
+    expect(english).toBe("terminal-project is still in a split in the terminal workbench, where Shifu can't confirm it is this conversation. Run shifu act own terminal-project in a terminal to give it a page of its own, then open or close it here again.");
   });
 });
 
