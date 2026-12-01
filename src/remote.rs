@@ -56,7 +56,9 @@ pub fn run(args: &[String]) -> Res<()> {
 fn with_web_root(binary: &Path, args: &[String]) -> Vec<String> {
     let mut args = args.to_vec();
     let serving = matches!(args.first().map(String::as_str), Some("start" | "serve"));
-    let web = binary.parent().map(|dir| dir.join("web"));
+    // Beside the real file: an installed gateway may be a link to the app's (as on the Mac mini, 2026-11-30).
+    let real = binary.canonicalize().unwrap_or_else(|_| binary.to_path_buf());
+    let web = real.parent().map(|dir| dir.join("web"));
     if let Some(web) = web.filter(|w| serving && w.join("index.html").is_file())
         && !args.iter().any(|a| a == "--web-root" || a.starts_with("--web-root="))
     {
@@ -94,6 +96,14 @@ mod tests {
         assert_eq!(with_web_root(&gateway, &s(&["start", "--web-root", "/mine"])), s(&["start", "--web-root", "/mine"]));
         assert_eq!(with_web_root(&gateway, &s(&["agents"])), s(&["agents"]));
         assert_eq!(with_web_root(Path::new("/nowhere/shifu-remote"), &s(&["start"])), s(&["start"]));
+        // A linked gateway (~/.shifu/remote/bin/shifu-remote -> the app's) uses the web pages beside its target.
+        let linked = dir.join("bin/shifu-remote");
+        std::fs::create_dir_all(dir.join("bin")).unwrap();
+        std::fs::write(&gateway, "").unwrap();
+        std::os::unix::fs::symlink(&gateway, &linked).unwrap();
+        let real_web = dir.canonicalize().unwrap().join("web").to_string_lossy().into_owned();
+        assert_eq!(with_web_root(&linked, &s(&["serve"])), s(&["serve", "--web-root", &real_web]));
+        assert_eq!(with_web_root(&linked, &s(&["serve", "--web-root=/mine"])), s(&["serve", "--web-root=/mine"]));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }
