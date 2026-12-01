@@ -29,22 +29,35 @@ fn status(state: &str, error: Option<&str>) {
     }
 }
 
-pub async fn run(g: Arc<super::server::Gateway>, mut shutdown: watch::Receiver<bool>) {
+pub async fn run(g: Arc<super::server::Gateway>, shutdown: watch::Receiver<bool>) {
+    run_with(shutdown, |connection_shutdown| {
+        let cfg = store().network().ok()?;
+        status("connecting", None);
+        Some(connected(g.clone(), cfg, connection_shutdown))
+    })
+    .await
+}
+
+/// Keeps a relay connection up until shutdown. `attempt` returns `None` while no relay is configured. An attempt
+/// is awaited to its end, never dropped: it watches the shutdown itself, so an established connection always
+/// stops its viewers and sends the relay a Close frame.
+async fn run_with<F, A>(mut shutdown: watch::Receiver<bool>, mut attempt: F)
+where
+    F: FnMut(watch::Receiver<bool>) -> Option<A>,
+    A: std::future::Future<Output = Result<(), RelayFailure>>,
+{
     loop {
         if *shutdown.borrow() {
             return;
         }
-        if let Ok(cfg) = store().network() {
-            status("connecting", None);
-            let connection_shutdown = shutdown.clone();
-            let attempt = tokio::select! {_=shutdown.changed()=>return,result=connected(g.clone(),cfg,connection_shutdown)=>result};
-            if let Err(error) = attempt {
-                let message = match error {
-                    RelayFailure::CredentialsRejected => "接入凭证被中继拒绝，请检查后重新保存。",
-                    RelayFailure::Unavailable => "无法连接中继，正在重试。",
-                };
-                status("offline", Some(message));
-            }
+        if let Some(connection) = attempt(shutdown.clone())
+            && let Err(error) = connection.await
+        {
+            let message = match error {
+                RelayFailure::CredentialsRejected => "接入凭证被中继拒绝，请检查后重新保存。",
+                RelayFailure::Unavailable => "无法连接中继，正在重试。",
+            };
+            status("offline", Some(message));
         }
         tokio::select! {_=shutdown.changed()=>return,_=tokio::time::sleep(Duration::from_secs(2))=>{}}
     }
@@ -71,8 +84,13 @@ async fn connected(
             .parse()
             .map_err(|_| RelayFailure::Unavailable)?,
     );
-    let (socket, _) = tokio::time::timeout(Duration::from_secs(15), connect_async(request))
-        .await
+    // Only the dial is cut short by a shutdown; once connected, `multiplex` sees the shutdown and closes cleanly.
+    let dial = tokio::time::timeout(Duration::from_secs(15), connect_async(request));
+    let dialed = tokio::select! {
+        _ = shutdown.changed() => return Ok(()),
+        dialed = dial => dialed,
+    };
+    let (socket, _) = dialed
         .map_err(|_| RelayFailure::Unavailable)?
         .map_err(|error| match error {
             Error::Http(response) if response.status() == StatusCode::UNAUTHORIZED => {
@@ -151,6 +169,7 @@ async fn multiplex(
             _ = heartbeat.tick() => if heard.elapsed() > silence { break Err(RelayFailure::Unavailable) },
             Some(done) = jobs.join_next_with_id(), if !jobs.is_empty() => {
                 let task = match done { Ok((task, ())) => task, Err(error) => error.id() };
+                // One task per id at a time (a join for an id still running is ignored), so this entry is its own.
                 if let Some(id) = tasks.remove(&task) { clients.remove(&id); }
             },
             message = rx.recv() => if let Some(message) = message && !send(&mut socket, message).await { break Err(RelayFailure::Unavailable) },
@@ -170,8 +189,10 @@ async fn multiplex(
                         let Some(id) = value["id"].as_u64() else { continue };
                         if value["op"] == "close" {
                             clients.remove(&id);
-                        } else if value["op"] == "join" && !clients.contains_key(&id) {
-                            if clients.len() >= CLIENTS {
+                        } else if value["op"] == "join" && !tasks.values().any(|&running| running == id) {
+                            // Counted by running work, not open queues: a viewer whose queue was closed may
+                            // still be finishing (a session lookup, a pairing read).
+                            if tasks.len() >= CLIENTS {
                                 // Turned away, not left waiting.
                                 if !send(&mut socket, close(id)).await { break Err(RelayFailure::Unavailable) }
                                 continue;
@@ -655,6 +676,55 @@ mod tests {
             }
         }).await.expect("the other viewer was held up");
         assert_eq!(&echoed[..], [2u64.to_be_bytes().as_slice(), b"echo"].concat().as_slice());
+    }
+
+    #[tokio::test]
+    async fn viewers_still_finishing_count_against_the_limit() {
+        let (mut relay, mac) = relay_pair().await;
+        let running = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counted = running.clone();
+        // Work that keeps going after its queue is closed, like a session lookup still in flight.
+        serve(mac, Arc::new(move |_, _, input, _| {
+            let running = counted.clone();
+            Box::pin(async move {
+                running.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                drop(input);
+                std::future::pending::<()>().await
+            })
+        }));
+        for id in 1..=CLIENTS as u64 {
+            relay.send(join(id)).await.unwrap();
+            relay.send(Message::Text(json!({"op":"close","id":id}).to_string().into())).await.unwrap();
+        }
+        relay.send(join(99)).await.unwrap();
+        assert_eq!(closed(&mut relay, Duration::from_secs(5)).await, Some(99), "a 33rd viewer was let in");
+        assert_eq!(running.load(std::sync::atomic::Ordering::SeqCst), CLIENTS);
+    }
+
+    #[tokio::test]
+    async fn shutting_down_closes_the_relay_connection_cleanly() {
+        let (mut relay, mac) = relay_pair().await;
+        let (stop, shutdown) = watch::channel(false);
+        let mut socket = Some(mac);
+        tokio::spawn(run_with(shutdown, move |mut shutdown| {
+            let socket = socket.take()?;
+            // A viewer whose work is still running when the shutdown comes.
+            let spawn: Spawn = Arc::new(|_, _, input, _| Box::pin(async move { let _input = input; std::future::pending::<()>().await }));
+            Some(multiplex(socket, spawn, async move { let _ = shutdown.changed().await; }, SILENCE))
+        }));
+        relay.send(join(1)).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        stop.send(true).unwrap();
+        let end = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                match relay.next().await {
+                    Some(Ok(Message::Close(_))) => return true,
+                    Some(Ok(_)) => continue,
+                    _ => return false,
+                }
+            }
+        }).await;
+        assert_eq!(end, Ok(true), "the relay saw no Close frame");
     }
 
     fn pair() -> (shifu_channel::Channel, shifu_channel::Channel) {

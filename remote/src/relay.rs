@@ -73,13 +73,17 @@ impl View {
         true
     }
 }
+/// What a queued frame costs against `VIEW_BYTES`: its payload plus a fixed charge for the queue entry, so
+/// a flood of tiny frames is bounded by count as well as by bytes.
 fn frame_size(message: &Message) -> usize {
-    match message {
-        Message::Binary(bytes) => bytes.len(),
-        Message::Text(text) => text.len(),
-        _ => 0,
-    }
+    FRAME_OVERHEAD
+        + match message {
+            Message::Binary(bytes) => bytes.len(),
+            Message::Text(text) => text.len(),
+            _ => 0,
+        }
 }
+const FRAME_OVERHEAD: usize = 64;
 struct Relay {
     key: String,
     web: PathBuf,
@@ -239,17 +243,19 @@ async fn view_stream(
     let cut = Arc::new(Notify::new());
     {
         let mut views = r.views.lock().unwrap();
-        if views.keys().filter(|(h, _)| h == &host).count() >= VIEWS_PER_HOST {
+        // Viewers of a socket this Mac has just replaced are on their way out and do not count.
+        if views.iter().filter(|((h, _), v)| h == &host && v.generation == generation).count() >= VIEWS_PER_HOST {
             return;
         }
         let view = View { generation, tx, queued: queued.clone(), cut: cut.clone() };
         views.insert((host.clone(), id), view);
     }
     let join = serde_json::json!({"op":"join","id":id,"credential":intro.credential}).to_string();
-    if matches!(
+    let joined = matches!(
         tokio::time::timeout(t.send, to_host.send(Message::Text(join.into()))).await,
         Ok(Ok(()))
-    ) {
+    );
+    if joined {
         // Reading and writing run side by side: a viewer waiting for room in the Mac's queue still takes
         // what the Mac sends it, so the two directions can never wait on each other.
         let (mut sink, mut stream) = socket.split();
@@ -296,8 +302,10 @@ async fn view_stream(
         tokio::select! { _ = outgoing => {}, _ = incoming => {} }
     }
     r.views.lock().unwrap().remove(&(host, id));
-    let close = serde_json::json!({"op":"close","id":id}).to_string();
-    let _ = tokio::time::timeout(t.send, to_host.send(Message::Text(close.into()))).await;
+    if joined {
+        let close = serde_json::json!({"op":"close","id":id}).to_string();
+        let _ = tokio::time::timeout(t.send, to_host.send(Message::Text(close.into()))).await;
+    }
 }
 
 /// Hands a frame to a viewer without waiting. A viewer too far behind is dropped: its stream closes and tells
@@ -578,6 +586,18 @@ mod stream_tests {
         tokio::time::sleep(Duration::from_millis(200)).await;
         let _view = viewer(&base, &id).await;
         assert!(joined(&mut fresh).await > 0);
+    }
+
+    #[test]
+    fn a_flood_of_tiny_frames_is_bounded_by_count() {
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let view = View { generation: 1, tx, queued: Arc::new(AtomicUsize::new(0)), cut: Arc::new(Notify::new()) };
+        let mut taken = 0;
+        while view.offer(Message::Binary(vec![0u8].into())) {
+            taken += 1;
+            assert!(taken <= VIEW_BYTES, "never dropped");
+        }
+        assert!(taken <= VIEW_BYTES / 64, "{taken} one-byte frames queued");
     }
 
     #[tokio::test]
