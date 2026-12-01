@@ -1,2 +1,0 @@
-- `shifu remote …` 现在直接用发布版 App 自带的远程入口；以前它只找单独安装的那份，提示去源码里运行安装脚本。
-- `shifu remote …` now uses the remote gateway the release app carries; it used to look only for a separately installed one and asked you to run an install script from the source.
