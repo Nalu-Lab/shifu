@@ -1,7 +1,7 @@
 //! 命令实现：new、ls、jump、打开工作台。
 
 use crate::actions::{self, Action};
-use crate::agent::{self, Agent, Kind, Res, make_name, now_secs, shifu_home};
+use crate::agent::{self, Agent, Kind, Res, now_secs, shifu_home};
 use crate::launch::{OPENCODE_PLUGIN, PI_EXTENSION, agent_command, antigravity_config, claude_hooks_json, codebuddy_hooks_json, kimi_config, status_script};
 use crate::menu::record_recent;
 use crate::status::{Status, format_age};
@@ -85,19 +85,12 @@ pub fn cmd_new(args: &[String]) -> Res<()> {
     let shifu_str = shifu.to_string_lossy().to_string();
     let tmux = Tmux::from_env();
     let caller_cwd = std::env::current_dir().unwrap_or_else(|_| dir.clone());
-    tmux.ensure_session(&caller_cwd, &shifu)?;
 
     let kind = Kind::of_command(&parsed.agent);
-    let (existing, _) = agent::list();
-    let taken: Vec<String> = existing.into_iter().map(|a| a.name).collect();
-    let name = make_name(&parsed.agent, &dir, &taken);
-
     let settings_path = write_claude_hooks(kind, &shifu_str)?;
-    let launch = agent_command(kind, &parsed.agent, &shifu_str, &settings_path, &parsed.extra, perms);
-
     let now = now_secs();
-    let record = Agent {
-        name: name.clone(),
+    let (record, launching) = agent::reserve(&[], &parsed.agent, &dir, |name| Agent {
+        name,
         kind,
         command: parsed.agent.clone(),
         cwd: dir.to_string_lossy().to_string(),
@@ -111,15 +104,26 @@ pub fn cmd_new(args: &[String]) -> Res<()> {
         model: None,
         effort: None,
         label: None,
-    };
-    agent::save(&record)?;
-    let window_id = match open_agent_window(&tmux, &shifu_str, &record, &launch) {
-        Ok((window_id, _)) => window_id,
+    })?;
+    let name = record.name.clone();
+    let launch = agent_command(kind, &parsed.agent, &shifu_str, &settings_path, &parsed.extra, perms);
+    // After the name's `Launch` (lock order in `agent::Launch`), from the look at the server through the new
+    // pane's record or its rollback; see `Tmux::start_lock`.
+    let starting = match tmux.start_lock().and_then(|lock| tmux.ensure_session(&caller_cwd, &shifu).map(|()| lock)) {
+        Ok(lock) => lock,
         Err(e) => {
-            agent::remove(&name)?;
+            agent::release(&record)?;
             return Err(e);
         }
     };
+    let window_id = match open_agent_window(&tmux, &shifu_str, &record, &launch) {
+        Ok((window_id, _)) => window_id,
+        Err(e) => {
+            agent::release(&record)?;
+            return Err(e);
+        }
+    };
+    drop((starting, launching));
     if let Err(e) = record_recent(&record.cwd) {
         eprintln!("shifu: 最近目录没记上: {e}");
     }
@@ -257,7 +261,14 @@ pub fn open_agent_window(tmux: &Tmux, shifu: &str, record: &Agent, launch: &str)
     };
     if let Err(e) = finish() {
         // 半成品窗口留着只会让侧栏里多一个不能用的 agent
-        let _ = tmux.run(["kill-window", "-t", &window_id]);
+        if tmux.run(["kill-window", "-t", &window_id]).is_ok() {
+            // The window is gone: take its ids back off the record (if they are still ours) and say it exited, so
+            // a new launch's `agent::release` can remove it and a failed resume can be resumed again.
+            let _lock = agent::lock()?;
+            if let Some(current) = agent::load(name)?.filter(|c| c.pane_id.as_deref() == Some(pane_id.as_str())) {
+                agent::save(&Agent { pane_id: None, window_id: None, status: Status::Exited, status_since: now_secs(), ..current })?;
+            }
+        }
         return Err(format!("agent 窗口没建好（命令可能一启动就退出了）: {e}"));
     }
     Ok((window_id, pane_id))

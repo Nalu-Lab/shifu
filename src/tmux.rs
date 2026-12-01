@@ -137,6 +137,25 @@ impl Tmux {
         run_command(cmd)
     }
 
+    /// Held by every launch on this socket from its look at the panes (or at whether the server runs) until its
+    /// new pane is on its record, or rolled back: the desktop's `start_session` and `shifu new` alike. Otherwise a
+    /// launch holding a "no server" answer from a moment ago takes a pane another launch just recorded for lost.
+    /// The file sits beside tmux's socket, so every Shifu home using this server shares it. Released on drop or
+    /// when the process dies.
+    pub fn start_lock(&self) -> Res<fs::File> {
+        use std::os::unix::fs::DirBuilderExt;
+        let socket = socket_path(&self.socket);
+        let dir = socket.parent().map(Path::to_path_buf).unwrap_or_else(|| PathBuf::from("/tmp"));
+        // tmux makes this folder itself with these permissions, and refuses one others can open.
+        std::fs::DirBuilder::new().recursive(true).mode(0o700).create(&dir)
+            .map_err(|e| format!("create {} failed: {e}", dir.display()))?;
+        let path = dir.join(format!("{}.shifu-start.lock", self.socket));
+        let file = fs::OpenOptions::new().create(true).truncate(false).write(true).open(&path)
+            .map_err(|e| format!("open {} failed: {e}", path.display()))?;
+        file.lock().map_err(|e| format!("lock {} failed: {e}", path.display()))?;
+        Ok(file)
+    }
+
     /// 当前进程就在这个 tmux 服务里（`TMUX` 的 socket 路径以 `/<socket>` 结尾）。
     pub fn inside(&self) -> bool {
         let var = std::env::var("TMUX").unwrap_or_default();
@@ -150,10 +169,21 @@ impl Tmux {
         format!("无法 attach tmux: {err}")
     }
 
-    /// 全部窗格；服务没起时返回空表（所有窗格当作不存在）。
+    /// 全部窗格；服务没起时返回空表（所有窗格当作不存在）。A failed query also reads as empty here: use
+    /// `known_panes` before acting on a pane's absence (rewriting records, restarting an agent).
     pub fn panes(&self) -> HashMap<String, PaneInfo> {
-        let out = self.run(["list-panes", "-a", "-F", "#{pane_id} #{pane_dead} #{window_id} #{pane_index}"]).unwrap_or_default();
-        parse_panes(&out)
+        self.known_panes().unwrap_or_default()
+    }
+
+    /// Every pane, or an error when tmux could not say. Empty only when the query worked and listed none, or tmux
+    /// reported that no server runs on this socket: a timeout, a busy server or any other failure is unknown
+    /// liveness, not a lost server.
+    pub fn known_panes(&self) -> Res<HashMap<String, PaneInfo>> {
+        match self.run(["list-panes", "-a", "-F", "#{pane_id} #{pane_dead} #{window_id} #{pane_index}"]) {
+            Ok(out) => Ok(parse_panes(&out)),
+            Err(e) if reports_no_server(&e) => Ok(HashMap::new()),
+            Err(e) => Err(format!("tmux could not list panes: {e}")),
+        }
     }
 
     /// Read liveness and titles from the same tmux observation when conversations have panes.
@@ -294,6 +324,14 @@ set-hook -g after-select-window "resize-pane -t :.0 -x {SIDEBAR_WIDTH}"
     )
 }
 
+/// tmux's own words when nothing listens on the socket: a socket file nobody serves ("no server running on …"),
+/// or no socket file at all (tmux 3.8: "error connecting to … (No such file or directory)").
+fn reports_no_server(error: &str) -> bool {
+    error.contains("no server running on")
+        || (error.contains("error connecting to")
+            && (error.contains("(No such file or directory)") || error.contains("(Connection refused)")))
+}
+
 fn pane_row(line: &str) -> Option<(String, PaneInfo)> {
     let mut parts = line.split(' ');
     let pane = parts.next()?;
@@ -367,6 +405,15 @@ mod tests {
         let (removed, path) = server_env_changes(&env);
         assert!(removed.is_empty());
         assert_eq!(path, None);
+    }
+
+    #[test]
+    fn only_a_missing_server_counts_as_no_panes() {
+        assert!(reports_no_server("\"tmux\" 失败: no server running on /private/tmp/tmux-501/shifu"));
+        assert!(reports_no_server("\"tmux\" 失败: error connecting to /private/tmp/tmux-501/shifu (No such file or directory)"));
+        assert!(!reports_no_server("\"tmux\" 失败: lost server"));
+        assert!(!reports_no_server("\"tmux\" 失败: error connecting to /private/tmp/tmux-501/shifu (Resource temporarily unavailable)"));
+        assert!(!reports_no_server("无法运行 \"tmux\": Too many open files (os error 24)"));
     }
 
     #[test]

@@ -86,6 +86,10 @@ impl Agent {
     /// 显示用状态：用 tmux 窗格校正（窗格没了或已死 → 已退出）。
     /// 「其他」类命令没有 hook，启动中就当运行中。
     pub fn effective_status(&self, panes: &HashMap<String, PaneInfo>) -> Status {
+        // Left by a launch that died before its session existed: nothing runs, and Resume should be offered.
+        if abandoned(self) {
+            return Status::Exited;
+        }
         if let Some(pane) = &self.pane_id {
             match panes.get(pane) {
                 None => return Status::Exited,
@@ -211,6 +215,122 @@ pub fn save(agent: &Agent) -> Res<()> {
     fs::write(&tmp, text).map_err(|e| format!("写 {} 失败: {e}", tmp.display()))?;
     let dest = agent_path(&agent.name);
     fs::rename(&tmp, &dest).map_err(|e| format!("改名到 {} 失败: {e}", dest.display()))
+}
+
+/// Like `save`, but only when no record of that name exists yet; `Ok(false)` when one does. The whole file
+/// appears at once (written aside, then hard-linked into place, which fails if the name is taken).
+pub fn save_new(agent: &Agent) -> Res<bool> {
+    let dir = agents_dir();
+    fs::create_dir_all(&dir).map_err(|e| format!("创建 {} 失败: {e}", dir.display()))?;
+    let text = serde_json::to_string_pretty(agent).map_err(|e| format!("序列化失败: {e}"))?;
+    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let tmp = dir.join(format!(".{}.{}.{seq}.new.tmp", agent.name, std::process::id()));
+    fs::write(&tmp, text).map_err(|e| format!("写 {} 失败: {e}", tmp.display()))?;
+    let dest = agent_path(&agent.name);
+    let linked = fs::hard_link(&tmp, &dest);
+    let _ = fs::remove_file(&tmp);
+    match linked {
+        Ok(()) => Ok(true),
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Ok(false),
+        Err(e) => Err(format!("建 {} 失败: {e}", dest.display())),
+    }
+}
+
+/// Picks a free name and writes its record in one step under the agents lock, so two launches at the same moment
+/// (two app windows, the app and `shifu new`) cannot both take it: the second sees the first's file. The file
+/// itself is created exclusively, in case a writer that does not take the lock got there first. `also_taken`:
+/// names that are not free though no record has them.
+///
+/// The returned `Launch` marks the launch as in progress until it is dropped, or its process dies (see
+/// `launching`): keep it until the new pane is on the record, or the record is released.
+pub fn reserve(also_taken: &[String], command: &str, cwd: &Path, build: impl Fn(String) -> Agent) -> Res<(Agent, Launch)> {
+    let _lock = lock()?;
+    let mut taken: Vec<String> = list().0.into_iter().map(|a| a.name).collect();
+    taken.extend_from_slice(also_taken);
+    loop {
+        let record = build(make_name(command, cwd, &taken));
+        // Taken before the record exists, so nobody sees the record without its launch marked. Only tried: the
+        // agents lock is held here, and a Resume holding this launch takes the agents lock next.
+        if let Some(launch) = Launch::try_begin(&record.name)?
+            && save_new(&record)?
+        {
+            return Ok((record, launch));
+        }
+        taken.push(record.name);
+    }
+}
+
+/// A launch of the named agent in progress: an exclusive lock on `agents/.launch-<name>.lock`, held by the
+/// launching process until dropped. A record still `Starting` with no pane and no launch holding this is left
+/// from a launch that died before its session existed.
+///
+/// The file stays: only the lock says a launch runs. Removed on release, a launch already waiting on it would
+/// get the old, unlinked file, invisible to `launching`, while a third launch locked a new one at the same path.
+pub struct Launch {
+    _file: fs::File,
+}
+
+/// Locks, in the order every launch takes them: the agent's `Launch`, then the socket's `Tmux::start_lock`,
+/// then, briefly, the agents `lock`. `reserve` holds the agents lock and only tries a `Launch`.
+impl Launch {
+    /// Waits for any other launch of this agent (a create or a Resume) to finish first.
+    pub fn begin(name: &str) -> Res<Launch> {
+        let (path, file) = Self::open(name)?;
+        file.lock().map_err(|e| format!("锁 {} 失败: {e}", path.display()))?;
+        Ok(Launch { _file: file })
+    }
+
+    /// `None` when another launch of this agent is in progress.
+    fn try_begin(name: &str) -> Res<Option<Launch>> {
+        let (path, file) = Self::open(name)?;
+        match file.try_lock() {
+            Ok(()) => Ok(Some(Launch { _file: file })),
+            Err(fs::TryLockError::WouldBlock) => Ok(None),
+            Err(fs::TryLockError::Error(e)) => Err(format!("锁 {} 失败: {e}", path.display())),
+        }
+    }
+
+    fn open(name: &str) -> Res<(PathBuf, fs::File)> {
+        let dir = agents_dir();
+        fs::create_dir_all(&dir).map_err(|e| format!("创建 {} 失败: {e}", dir.display()))?;
+        let path = launch_lock_path(name);
+        let file = fs::OpenOptions::new().create(true).truncate(false).write(true).open(&path)
+            .map_err(|e| format!("打开 {} 失败: {e}", path.display()))?;
+        Ok((path, file))
+    }
+}
+
+fn launch_lock_path(name: &str) -> PathBuf {
+    agents_dir().join(format!(".launch-{name}.lock"))
+}
+
+/// Whether some process is launching the named agent right now (holds its `Launch`).
+pub fn launching(name: &str) -> bool {
+    let Ok(file) = fs::OpenOptions::new().write(true).open(launch_lock_path(name)) else { return false };
+    matches!(file.try_lock(), Err(fs::TryLockError::WouldBlock))
+}
+
+/// A record left `Starting` with no pane by a launch that is no longer running: it never got a session.
+pub fn abandoned(agent: &Agent) -> bool {
+    agent.pane_id.is_none() && agent.status == Status::Starting && !launching(&agent.name)
+}
+
+/// Undoes `reserve` after a failed start, only while the file is still that launch's: same creation, command and
+/// folder, and no pane recorded (a pane means some other start succeeded under the name).
+pub fn release(reserved: &Agent) -> Res<()> {
+    let _lock = lock()?;
+    match load(&reserved.name) {
+        Ok(Some(current))
+            if current.pane_id.is_none()
+                && current.created_at == reserved.created_at
+                && current.command == reserved.command
+                && current.cwd == reserved.cwd =>
+        {
+            remove(&reserved.name)
+        }
+        _ => Ok(()),
+    }
 }
 
 /// 文件不存在返回 `Ok(None)`。
@@ -412,8 +532,11 @@ mod tests {
         assert_eq!(a.effective_status(&HashMap::new()), Status::Exited);
         let dead = HashMap::from([("%7".to_string(), PaneInfo { dead: true, window_id: "@1".to_string(), index: 0 })]);
         assert_eq!(a.effective_status(&dead), Status::Exited);
+        // Starting with no pane and no launch holding it (`abandoned`): left by a launch that died. A launch
+        // still running keeps it Starting; tests/session_records.rs covers that with a real reservation.
         a.pane_id = None;
-        assert_eq!(a.effective_status(&live(&["%7"])), Status::Starting);
+        a.name = format!("no-launch-holds-this-{}", std::process::id());
+        assert_eq!(a.effective_status(&live(&["%7"])), Status::Exited);
     }
 
     #[test]

@@ -1,0 +1,2 @@
+- 新建对话时选 Claude 的长上下文模型（如「Opus 1M」）不再报「model "opus[1m]" is not a model id」，可以正常开出对话。
+- Picking one of Claude's long-context models (such as Opus 1M) when starting a conversation no longer fails with `model "opus[1m]" is not a model id`.
