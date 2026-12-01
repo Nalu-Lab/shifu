@@ -38,21 +38,7 @@ const USAGE: &str = "shifu — 多 agent 终端工作台
 /// Restore an exited desktop agent without restarting the application or another live pane.
 fn cmd_resume(args: &[String]) -> Result<(), String> {
     let name = args.first().ok_or("用法：shifu resume <对话名>")?;
-    let var = |k: &str| std::env::var(k).ok().filter(|v| !v.is_empty());
-    let user_home = var("HOME").unwrap_or_default();
-    let cfg = shifu::app_session::Config {
-        home: var("SHIFU_HOME").map(Into::into).unwrap_or_else(|| std::path::Path::new(&user_home).join(".shifu/app")),
-        socket: var("SHIFU_SOCKET").unwrap_or_else(|| "shifu-app".into()),
-        // This CLI itself runs, so it stands in for the app's bundled copy when nothing is set.
-        shifu_bin: shifu::clis::resolve_shifu(
-            var("SHIFU_APP_SHIFU").as_deref(),
-            std::env::current_exe().ok().as_deref(),
-            &user_home,
-            &var("PATH").unwrap_or_default(),
-        )
-        .unwrap_or_else(|| "shifu".into()),
-        user_statusline: shifu::app_statusline::user_command_from_file(&std::path::Path::new(&user_home).join(".claude/settings.json")),
-    };
+    let cfg = shifu::app_session::cli_config();
     shifu::app_session::resume_agent(&cfg, name)
 }
 

@@ -94,6 +94,11 @@ fn started_with_file() -> PathBuf {
 }
 
 impl Tmux {
+    /// The tmux program this server is driven with (Shifu's bundled one, when that is the one in use).
+    pub fn bin(&self) -> &Path {
+        &self.bin
+    }
+
     pub fn from_env() -> Tmux {
         let socket = std::env::var("SHIFU_SOCKET").ok().filter(|s| !s.is_empty()).unwrap_or_else(|| "shifu".to_string());
         Tmux { bin: tmux_bin_for(&socket), socket, conf: shifu_home().join("tmux.conf") }

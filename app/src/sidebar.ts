@@ -8,6 +8,7 @@ import { findAgents, type Found, highlight, type Hit } from "./search";
 import { type AgentView, agentLabel, ageText, displayKey, statusHint, statusLabel, statusLine } from "./format";
 import { type Mark, vendorIcon } from "./vendoricons";
 import { type MenuItem, showMenu } from "./menu";
+import { type Notice, withNotice } from "./attacherror";
 import { getAgentOrder, getAgents, getCurrentId, getPickedFolders, getPinnedTasks, getProjectOrder, getTaskOrder, getTasks, getWaitingList, onError, reportError, subscribe } from "./store";
 import { agentMenuItems, renameAgent } from "./tab";
 import { pinItem, unreadItem } from "./marks";
@@ -710,7 +711,10 @@ export class Sidebar {
   private readonly waitingLabel = el("div", "side-label", tr("在等你", "Waiting for you"));
   private readonly waitingBox = el("div", "waiting");
   private readonly projectBox = el("div", "projects");
-  private readonly errorBox = el("div", "sidebar-error");
+  /** Errors, one notice each (see `withNotice`); the box itself has no frame. */
+  private readonly errorBox = el("div", "sidebar-errors");
+  private errors: Notice[] = [];
+  private nextErrorId = 0;
   private readonly noticeBox = el("div", "sidebar-error");
   private readonly waitingRows = new Map<string, WaitingRow>();
   /** One quiet heading per urgency group in 在等你 (等你批准, 待回复, 做完了), shown when the group has rows. */
@@ -720,7 +724,6 @@ export class Sidebar {
   private readonly projectViews = new Map<string, ProjectView>();
   private readonly collapsed = new Set<string>();
   private activeName: string | null = null;
-  private errorTimer: number | undefined;
   readonly newButton = el("button", "icon-btn new-task");
   private readonly progressRow = el("div", "row nav-row", tr("进度", "Progress"));
   private readonly pinned: Record<Role, PinnedRow>;
@@ -1047,10 +1050,31 @@ export class Sidebar {
     this.noticeBox.hidden = false;
   }
 
+  /** Each error is its own notice, gone after `ERROR_SHOW_MS` or its ×; a later one no longer hides it. */
   private showError(message: string): void {
-    this.errorBox.textContent = message;
-    this.errorBox.hidden = false;
-    window.clearTimeout(this.errorTimer);
-    this.errorTimer = window.setTimeout(() => (this.errorBox.hidden = true), ERROR_SHOW_MS);
+    const id = ++this.nextErrorId;
+    this.errors = withNotice(this.errors, message, id);
+    window.setTimeout(() => this.dropError(id), ERROR_SHOW_MS);
+    this.renderErrors();
+  }
+
+  private dropError(id: number): void {
+    const left = this.errors.filter((n) => n.id !== id);
+    if (left.length === this.errors.length) return;
+    this.errors = left;
+    this.renderErrors();
+  }
+
+  private renderErrors(): void {
+    this.errorBox.replaceChildren(...this.errors.map((notice) => {
+      const item = el("div", "sidebar-error");
+      const close = el("button", "sidebar-error-close", "×");
+      close.title = tr("关闭", "Close");
+      close.setAttribute("aria-label", close.title);
+      close.addEventListener("click", () => this.dropError(notice.id));
+      item.append(el("span", "", notice.text), close);
+      return item;
+    }));
+    this.errorBox.hidden = this.errors.length === 0;
   }
 }
