@@ -8,6 +8,7 @@ import { agentLaunchFailure, clipboardWrite, codexFileLinkLabels, dropSave, path
 import { TerminalInput } from "./terminalinput";
 import { decodeOsc52 } from "./clipboard";
 import { catchDroppedInput } from "./imeinput";
+import { saveDroppedFiles } from "./drops";
 import { mouseReport } from "./mousereport";
 import { pageNotches, ScrollStrip, wheelNotches, wheelReport } from "./scrollstrip";
 import { type Cell, CodexFileLinkLabelCache, fileUris, glueRows, linkColumns, linkChoices, needsCodexFileLinkLabels, opensOutsideShifu, parseLinkTarget, pathCandidates, shellEscape, underlinedFileLinks } from "./links";
@@ -305,7 +306,7 @@ export class TerminalPanel implements IContentRenderer {
 
   /** Real paths when the drop names them; otherwise WebKit only hands over bytes, so save a copy and use its path. */
   private async dropFiles(paths: string[], files: File[]): Promise<void> {
-    const all = paths.length ? paths : await Promise.all(files.map(async (f) => dropSave(f.name, await f.arrayBuffer())));
+    const all = paths.length ? paths : await saveDroppedFiles(files, dropSave);
     if (all.length === 0) return;
     this.term.paste(all.map(shellEscape).join(" ") + " ");
     this.term.focus();
