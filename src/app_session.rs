@@ -222,7 +222,7 @@ fn start_session(cfg: &Config, record: &Agent, launch: &str) -> Res<()> {
 
 /// `start_session` for a caller already holding `Tmux::start_lock` (Resume holds it from its decision on).
 fn start_session_locked(tmux: &Tmux, record: &Agent, launch: &str) -> Res<()> {
-    forget_lost_panes(tmux, &record.name)?;
+    tmux.forget_lost_panes(Some(&record.name))?;
     let mut cmd = tmux.server_command();
     cmd.args(new_session_args(&record.name, &record.cwd, launch));
     let created = run_command(cmd)?;
@@ -233,34 +233,6 @@ fn start_session_locked(tmux: &Tmux, record: &Agent, launch: &str) -> Res<()> {
     agent::save(&Agent { pane_id: Some(pane.to_string()), window_id: Some(window.to_string()), ..current })
 }
 
-
-/// With no pane left, the tmux server is gone (the Mac restarted, or tmux was killed) and the session about to be
-/// created starts a new one that numbers its panes from %0 again. The other records still name panes of the old
-/// server; left alone, such an id soon belongs to another agent, whose live pane would then make a lost agent look
-/// alive and take its restart. So they are marked exited with no pane, before the new server exists.
-///
-/// Only a confirmed loss counts: a query that failed for another reason (a busy server, a timeout) says nothing
-/// about the panes, and clearing live agents' ids then would show them exited and let Resume collide with their
-/// still-running sessions. It is asked again once; still unknown, nothing is started.
-fn forget_lost_panes(tmux: &Tmux, starting: &str) -> Res<()> {
-    let panes = tmux.known_panes().or_else(|_| tmux.known_panes())?;
-    if !panes.is_empty() {
-        return Ok(());
-    }
-    let now = now_secs();
-    // Each record is read again under the agents lock: a hook may be writing it.
-    let _lock = agent::lock()?;
-    for name in agent::list().0.into_iter().map(|a| a.name).filter(|n| n != starting) {
-        let Some(lost) = agent::load(&name)? else { continue };
-        // Starting with no pane, and its launch still running (waiting for `Tmux::start_lock`): it gets its pane
-        // from that launch. One whose launch died is cleared like the rest.
-        let launching = lost.pane_id.is_none() && lost.status == Status::Starting && agent::launching(&lost.name);
-        if !launching && (lost.pane_id.is_some() || lost.status != Status::Exited) {
-            agent::save(&Agent { pane_id: None, window_id: None, status: Status::Exited, status_since: now, ..lost })?;
-        }
-    }
-    Ok(())
-}
 
 /// The shared library writes Claude's hooks file; the app adds its `statusLine` to it (APP-SPEC-B3).
 fn write_settings(cfg: &Config, kind: Kind) -> Res<String> {
@@ -405,16 +377,21 @@ fn restart_agent(cfg: &Config, name: &str, fresh: bool) -> Res<()> {
     launched
 }
 
-/// Deletes the record first (the hooks of a dying process must not recreate state), then the session.
+/// Keep the record until tmux confirms the pane is gone or ends the session.
 pub fn kill_agent(name: &str) -> Res<()> {
     let record = agent::load(name)?.ok_or_else(|| format!("no agent named {name}"))?;
-    agent::remove(name)?;
+    let _launch = agent::Launch::begin(&record.name)?;
     let tmux = Tmux::from_env();
-    let session_alive = record.pane_id.as_ref().is_some_and(|p| tmux.panes().contains_key(p));
-    if session_alive {
+    let _starting = tmux.start_lock()?;
+    let record = agent::load(name)?.ok_or_else(|| format!("no agent named {name}"))?;
+    if let Some(pane) = &record.pane_id
+        && tmux.known_panes()?.contains_key(pane)
+    {
         tmux.run(["kill-session", "-t", &exact_target(name)])?;
     }
-    Ok(())
+    // A hook that is already saving finishes first. Later hooks see that the record is gone.
+    let _lock = agent::lock()?;
+    agent::remove(name)
 }
 
 /// Shift+Enter in the CSI u form, which Claude Code and Codex both read as "new line".

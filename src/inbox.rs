@@ -1,4 +1,4 @@
-//! Durable input for an existing desktop conversation. Native input stays on the same pane.
+//! Durable input for a desktop conversation. Native input stays on the same pane.
 use crate::agent::{Agent, Kind, Res, now_secs};
 use crate::app_session::{FileStamp, write_atomic};
 use crate::status::Status;
@@ -25,7 +25,10 @@ pub enum Phase {
 pub struct Input {
     pub id: String,
     pub agent: String,
-    pub session_id: String,
+    pub session_id: Option<String>,
+    /// The Codex process at the welcome prompt, before it has a native session ID. A respawn can reuse the pane.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub startup_pane_pid: Option<u32>,
     pub pane: String,
     pub cwd: String,
     pub agent_created_at: u64,
@@ -105,11 +108,12 @@ fn save(path: &Path, input: &Input) -> Res<()> {
     )
 }
 fn matches(input: &Input, agent: &Agent) -> bool {
-    input.agent == agent.name
-        && Some(input.session_id.as_str()) == agent.session_id.as_deref()
-        && Some(input.pane.as_str()) == agent.pane_id.as_deref()
-        && input.cwd == agent.cwd
-        && input.agent_created_at == agent.created_at
+    same_conversation(input, agent) && agent.pane_id.as_deref() == Some(input.pane.as_str())
+}
+
+fn pane_pid(tmux: &Tmux, pane: &str) -> Res<u32> {
+    let out = tmux.run(["display-message", "-p", "-t", pane, "#{pane_pid}"])?;
+    out.parse::<u32>().ok().filter(|&pid| pid > 0).ok_or_else(|| format!("tmux could not identify the process in pane {pane}"))
 }
 
 pub fn enqueue(
@@ -132,14 +136,16 @@ pub fn enqueue_introduction(home: &Path, agent: &Agent, task_id: &str, text: &st
     enqueue_input(home, agent, &id, text, None, None, Some(&prefix))
 }
 
-fn previous_introduction(dir: &Path, prefix: &str, agent: &Agent, text: &str) -> Res<Option<Input>> {
+fn previous_introduction(dir: &Path, prefix: &str, agent: &Agent, startup_pane_pid: Option<u32>, text: &str) -> Res<Option<Input>> {
     for entry in fs::read_dir(dir).map_err(|e| e.to_string())? {
         let entry = entry.map_err(|e| e.to_string())?;
         let p = entry.path();
         let Some(id) = p.file_name().and_then(|n| n.to_str()).and_then(|n| n.strip_suffix(".json")) else { continue };
         if !id.starts_with(prefix) { continue; }
         let old = read(&p)?;
-        if old.id == id && same_conversation(&old, agent) && original_text(&old).is_ok_and(|t| t == text) && old.expires_at.is_none() && old.stop_file.is_none() {
+        if old.id == id && same_conversation(&old, agent) && old.startup_pane_pid == startup_pane_pid
+            && original_text(&old).is_ok_and(|t| t == text) && old.expires_at.is_none() && old.stop_file.is_none()
+        {
             return Ok(Some(old));
         }
     }
@@ -168,12 +174,17 @@ fn enqueue_input(home: &Path, agent: &Agent, id: &str, text: &str, expires_at: O
                 .into(),
         );
     }
-    let session_id = agent
-        .session_id
-        .clone()
-        .filter(|s| !s.is_empty())
-        .ok_or("conversation has no native session yet")?;
+    let session_id = agent.session_id.as_ref().filter(|id| !id.is_empty()).cloned();
     let pane = agent.pane_id.clone().ok_or("conversation has no pane")?;
+    let startup_pane_pid = if session_id.is_none() {
+        let tmux = Tmux::from_env();
+        if agent.kind != Kind::Codex || agent.status != Status::Idle || !crate::bridge::codex_welcome(&tmux, &pane) {
+            return Err("conversation has no native session yet".into());
+        }
+        Some(pane_pid(&tmux, &pane)?)
+    } else {
+        None
+    };
     if stop_file.is_some_and(|p| !p.is_absolute()) {
         return Err("stop file must be absolute".into());
     }
@@ -181,13 +192,14 @@ fn enqueue_input(home: &Path, agent: &Agent, id: &str, text: &str, expires_at: O
     let dir = dest.parent().unwrap();
     let _lock = lock(dir)?;
     if let Some(prefix) = introduction_prefix
-        && let Some(old) = previous_introduction(dir, prefix, agent, text)?
+        && let Some(old) = previous_introduction(dir, prefix, agent, startup_pane_pid, text)?
     {
         return Ok(old);
     }
     if dest.exists() {
         let old = read(&dest)?;
         return if matches(&old, agent)
+            && old.startup_pane_pid == startup_pane_pid
             && original_text(&old)? == text
             && old.expires_at == expires_at
             && old.stop_file.as_deref() == stop_file
@@ -204,7 +216,7 @@ fn enqueue_input(home: &Path, agent: &Agent, id: &str, text: &str, expires_at: O
     } else {
         (text.to_string(), None)
     };
-    let transcript = transcript_path(agent.kind, &session_id);
+    let transcript = session_id.as_deref().and_then(|id| transcript_path(agent.kind, id));
     let transcript_offset = transcript
         .as_ref()
         .and_then(|p| p.metadata().ok())
@@ -213,6 +225,7 @@ fn enqueue_input(home: &Path, agent: &Agent, id: &str, text: &str, expires_at: O
         id: id.into(),
         agent: agent.name.clone(),
         session_id,
+        startup_pane_pid,
         pane,
         cwd: agent.cwd.clone(),
         agent_created_at: agent.created_at,
@@ -262,18 +275,26 @@ fn current_conversation(home: &Path, name: &str) -> Res<Agent> {
     serde_json::from_slice(&data).map_err(|e| e.to_string())
 }
 
-// Agent deletion preserves inbox history. Resume preserves the native session but can change pane.
-// Include the native id so reusing a name within one timestamp second cannot expose old input.
-fn same_conversation(input: &Input, agent: &Agent) -> bool {
+fn same_agent(input: &Input, agent: &Agent) -> bool {
     input.agent == agent.name && input.agent_created_at == agent.created_at && input.cwd == agent.cwd
-        && Some(input.session_id.as_str()) == agent.session_id.as_deref()
+}
+
+// Agent deletion preserves inbox history. Resume preserves the native session but can change pane.
+fn same_conversation(input: &Input, agent: &Agent) -> bool {
+    same_agent(input, agent) && input.session_id == agent.session_id
+}
+
+fn visible_receipt(input: &Input, agent: &Agent) -> bool {
+    same_conversation(input, agent) && (input.session_id.is_some()
+        || (agent.pane_id.as_deref() == Some(input.pane.as_str())
+            && input.startup_pane_pid.is_some_and(|pid| pane_pid(&Tmux::from_env(), &input.pane) == Ok(pid))))
 }
 
 /// Recent receipts for the current conversation, newest first; no transcript access.
 pub fn recent(home: &Path, name: &str) -> Res<Vec<ReceiptSummary>> {
     let agent = current_conversation(home, name)?;
     let mut rows: Vec<Input> = inputs(home, name)?.into_iter().map(|(_, row)| row)
-        .filter(|row| same_conversation(row, &agent)).collect();
+        .filter(|row| visible_receipt(row, &agent)).collect();
     rows.sort_by(|a, b| {
         let time = |row: &Input| if row.queued_at_ns == 0 {
             row.created_at.saturating_mul(1_000_000_000)
@@ -286,7 +307,7 @@ pub fn recent(home: &Path, name: &str) -> Res<Vec<ReceiptSummary>> {
 /// Desktop cancellation is scoped to the currently visible conversation identity.
 pub fn cancel_current(home: &Path, name: &str, id: &str) -> Res<ReceiptSummary> {
     cancel_checked(home, name, id, |input| {
-        if same_conversation(input, &current_conversation(home, name)?) {
+        if visible_receipt(input, &current_conversation(home, name)?) {
             Ok(())
         } else {
             Err("message belongs to an earlier conversation".into())
@@ -455,11 +476,15 @@ fn current_target(input: &Input, tmux: &Tmux) -> Res<bool> {
     let Some(agent) = crate::agent::load(&input.agent)? else {
         return Ok(false);
     };
-    Ok(matches(input, &agent)
-        && matches!(
-            agent.effective_status(&tmux.panes()),
-            Status::Running | Status::Idle | Status::NeedsReply
-        ))
+    if !matches(input, &agent) {
+        return Ok(false);
+    }
+    let status = agent.effective_status(&tmux.known_panes()?);
+    if let Some(pid) = input.startup_pane_pid {
+        return Ok(agent.kind == Kind::Codex && matches!(status, Status::Starting | Status::Idle)
+            && pane_pid(tmux, &input.pane)? == pid);
+    }
+    Ok(matches!(status, Status::Running | Status::Idle | Status::NeedsReply))
 }
 
 fn inputs(home: &Path, name: &str) -> Res<Vec<(PathBuf, Input)>> {
@@ -476,6 +501,32 @@ fn inputs(home: &Path, name: &str) -> Res<Vec<(PathBuf, Input)>> {
     }
     found.sort_by(|a, b| (a.1.queued_at_ns, &a.1.id).cmp(&(b.1.queued_at_ns, &b.1.id)));
     Ok(found)
+}
+
+/// Bind welcome-screen messages to the real native ID as soon as it appears in the same Codex process.
+/// The pump needs this for the next message in line, and the submit hook can arrive before the next pump tick.
+fn bind_startup_inputs(history: &mut [(PathBuf, Input)], agent: &Agent, tmux: &Tmux) -> Res<Option<u32>> {
+    let Some(pane) = agent.pane_id.as_deref().filter(|_| agent.kind == Kind::Codex) else {
+        return Ok(None);
+    };
+    let on_pane = |row: &Input| row.startup_pane_pid.is_some() && row.pane == pane && same_agent(row, agent);
+    if !history.iter().any(|(_, row)| on_pane(row)) || !tmux.known_panes()?.get(pane).is_some_and(|info| !info.dead) {
+        return Ok(None);
+    }
+    let pid = pane_pid(tmux, pane)?;
+    if let Some(id) = agent.session_id.as_deref() {
+        let transcript = transcript_path(agent.kind, id);
+        for (dest, row) in history {
+            if on_pane(row) && row.startup_pane_pid == Some(pid) {
+                row.session_id = Some(id.to_string());
+                row.startup_pane_pid = None;
+                // This was a new native session. A submitted first prompt can be confirmed from the start of its log.
+                row.transcript = transcript.clone();
+                save(dest, row)?;
+            }
+        }
+    }
+    Ok(Some(pid))
 }
 
 /// Called with desktop keyboard writes serialized by the PTY owner. At most one message per tick.
@@ -559,6 +610,10 @@ impl InboxPump {
             self.quiet.insert(dir, (before_scan, Instant::now()));
             return Ok(false);
         }
+        let startup_pid = bind_startup_inputs(&mut history, agent, tmux)?;
+        let waiting_for_session = history.iter().any(|(_, row)| {
+            row.startup_pane_pid.is_some() && row.startup_pane_pid == startup_pid && row.phase == Phase::Written && matches(row, agent)
+        });
         let awaiting: std::collections::HashSet<String> = history.iter()
             .filter(|(_, row)| row.phase == Phase::Written && matches(row, agent))
             .map(|(_, row)| row.text.trim().to_owned()).collect();
@@ -609,22 +664,37 @@ impl InboxPump {
                 save(&dest, &input)?;
                 continue;
             }
-            if !matches(&input, agent) {
+            let startup = input.session_id.is_none();
+            let same_startup = input.startup_pane_pid.is_some() && input.startup_pane_pid == startup_pid;
+            let same_target = matches(&input, agent);
+            if !same_target && agent.session_id.is_none()
+                && current_conversation(home, &input.agent).is_ok_and(|current| matches(&input, &current))
+            {
+                // A native hook can bind the input after the watcher took its agent snapshot.
+                break;
+            }
+            if !same_target || (startup && !same_startup) {
                 input.phase = Phase::Cancelled;
                 input.reason = Some("conversation identity changed".into());
                 save(&dest, &input)?;
                 continue;
             }
+            if startup && waiting_for_session {
+                break;
+            }
             if !matches!(
                 agent.status,
                 Status::Running | Status::Idle | Status::NeedsReply
-            ) {
+            ) && !(startup && agent.status == Status::Starting) {
                 break;
             }
             let pane = input.pane.clone();
             serialize(&pane, &mut || {
                 let screen = tmux.run(["capture-pane", "-e", "-p", "-t", &input.pane])?;
                 if !composer_empty_at(agent.kind, &screen, cursor(tmux, &input.pane)) {
+                    return Ok(());
+                }
+                if startup && !crate::bridge::codex_welcome(tmux, &input.pane) {
                     return Ok(());
                 }
                 if !current_target(&input, tmux)? {
@@ -824,6 +894,7 @@ pub fn acknowledge(home: &Path, agent: &Agent, prompt: &str) -> Res<()> {
     }
     let _lock = lock(&dir)?;
     let mut history = inputs(home, &agent.name)?;
+    bind_startup_inputs(&mut history, agent, &Tmux::from_env())?;
     let mut written = history.iter().enumerate().filter(|(_, (_, row))| {
         matches(row, agent) && row.phase == Phase::Written && row.text.trim() == prompt.trim()
     });
@@ -936,7 +1007,7 @@ mod tests {
         fs::write(&log, format!("{event}{event}")).unwrap();
         // A foreign session and different text never reserve this conversation's evidence.
         let mut foreign = old.clone();
-        foreign.session_id = "other".into();
+        foreign.session_id = Some("other".into());
         let mut different = old.clone();
         different.text = "different".into();
         let history = vec![(PathBuf::new(), next.clone()), (PathBuf::new(), foreign), (PathBuf::new(), different)];

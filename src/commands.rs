@@ -353,7 +353,10 @@ pub fn cmd_act(args: &[String]) -> Res<()> {
 pub fn cmd_open() -> Res<()> {
     let tmux = Tmux::from_env();
     let cwd = std::env::current_dir().map_err(|e| format!("取不到当前目录: {e}"))?;
-    tmux.ensure_session(&cwd, &shifu_exe()?)?;
+    {
+        let _starting = tmux.start_lock()?;
+        tmux.ensure_session(&cwd, &shifu_exe()?)?;
+    }
     if tmux.inside() {
         println!("已经在 Shifu 里了。prefix j 跳到等你的 agent，prefix n 新建。");
         return Ok(());
