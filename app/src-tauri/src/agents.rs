@@ -375,10 +375,15 @@ mod tests {
     }
 
     #[test]
-    fn agent_without_a_pane_yet_is_not_exited() {
-        let v = build_view(&agent("a", Status::Starting, None), &panes(&[]), None, None);
-        assert!(!v.exited);
-        assert_eq!(v.status, Status::Starting);
+    fn a_start_with_no_pane_and_no_launch_running_shows_as_exited() {
+        // Since #195 such a record is abandoned (its launch died before its session existed), so the view offers
+        // Resume. A start whose launch is still running stays Starting; the CLI's session_records tests hold a
+        // real launch lock in a temporary home, which this crate's tests cannot do without touching ~/.shifu.
+        let v = build_view(&agent("never-launched", Status::Starting, None), &panes(&[]), None, None);
+        assert!(v.exited);
+        assert_eq!(v.status, Status::Exited);
+        let started = build_view(&agent("a", Status::Starting, Some("%1")), &panes(&[("%1", false)]), None, None);
+        assert!(!started.exited);
     }
 
     #[test]
