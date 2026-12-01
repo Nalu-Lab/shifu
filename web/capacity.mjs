@@ -7,12 +7,18 @@ export const TASK_MEMORY = 256 * 2 ** 20;
 // Browser tasks may use at most this share of currently available memory; agents and apps need the rest.
 export const MEMORY_SHARE = 0.25;
 
-function availableMemory() {
-  if (process.platform === 'darwin') {
+const sysctl = name => execFileSync('/usr/sbin/sysctl', ['-n', name], { encoding: 'utf8', timeout: 2000 });
+
+// sysctl may be missing, hang or print something unexpected (sandboxes, other Unix systems); the plain
+// free-memory figure is then the safe fallback, never a crash of the service or of status.
+export function availableMemory({ platform = process.platform, read = sysctl } = {}) {
+  if (platform === 'darwin') {
     // os.freemem() on macOS counts only free pages and ignores reclaimable cache; this is the
     // same "free percentage" that memory_pressure reports.
-    const level = Number(execFileSync('sysctl', ['-n', 'kern.memorystatus_level'], { encoding: 'utf8' }).trim());
-    if (Number.isFinite(level) && level > 0 && level <= 100) return os.totalmem() * level / 100;
+    try {
+      const level = Number(String(read('kern.memorystatus_level')).trim());
+      if (Number.isFinite(level) && level > 0 && level <= 100) return os.totalmem() * level / 100;
+    } catch { /* fall back below */ }
   }
   return os.freemem();
 }
