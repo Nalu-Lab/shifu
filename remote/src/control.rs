@@ -71,7 +71,9 @@ fn pick(name: Option<&str>, id: Option<&str>) -> Result<Mac> {
 /// characters that only one has. Separate options, so a name can never be read as an id or the other way round.
 /// Given neither, the only saved Mac; given an empty value, an error (an unset shell variable is not "default").
 fn select(macs: &[Mac], name: Option<&str>, id: Option<&str>) -> Result<usize> {
-    let listing = |found: &mut dyn Iterator<Item = &Mac>| found.map(|m| format!("{}（--mac-id {}）", m.name, m.host)).collect::<Vec<_>>().join("、");
+    let listing = |found: &mut dyn Iterator<Item = &Mac>| {
+        found.map(|m| format!("{:?}（{}，--mac-id {}）", m.name, m.relay, m.host)).collect::<Vec<_>>().join("、")
+    };
     let found: Vec<usize> = match (name, id) {
         (Some(_), Some(_)) => return Err("--mac 和 --mac-id 只能给一个".into()),
         (None, None) => {
@@ -99,7 +101,15 @@ fn select(macs: &[Mac], name: Option<&str>, id: Option<&str>) -> Result<usize> {
     match found[..] {
         [one] => Ok(one),
         [] => Err(format!("没有对得上 {asked:?} 的远端 Mac。已保存：{}", listing(&mut macs.iter()))),
-        _ => Err(format!("有 {} 台远端 Mac 都对得上 {asked:?}，请改用 --mac-id：{}", found.len(), listing(&mut found.iter().map(|&i| &macs[i])))),
+        _ => {
+            let same_host = found.iter().all(|&i| macs[i].host.eq_ignore_ascii_case(&macs[found[0]].host));
+            let hint = if same_host {
+                "这些连接使用同一个主机 ID。请用 --mac 指定唯一的连接名称；若名称也相同，可在桌面 App 忘记旧中继"
+            } else {
+                "请用唯一的完整 --mac-id，或用 --mac 指定唯一的连接名称"
+            };
+            Err(format!("有 {} 台远端 Mac 都对得上 {asked:?}。{hint}：{}", found.len(), listing(&mut found.iter().map(|&i| &macs[i]))))
+        }
     }
 }
 
@@ -653,6 +663,20 @@ mod tests {
         assert_eq!(select(&macs, Some("bbbbbb"), None).unwrap(), 2);
         assert_eq!(select(&macs, None, Some("bbbbbb")).unwrap(), 1);
         assert_eq!(select(&macs, Some("id:bbbbbb"), None).unwrap(), 3, "a saved name that starts with id: is still a name");
+    }
+
+    #[test]
+    fn a_host_saved_on_two_relays_can_be_selected_by_connection_name() {
+        let old = saved("Lab", 'a');
+        let current = Mac { relay: "https://new-relay.example".into(), ..saved("Lab 2", 'a') };
+        let macs = [old, current];
+        let error = select(&macs, None, Some(&macs[0].host)).unwrap_err();
+        assert!(error.contains("使用同一个主机 ID"), "{error}");
+        assert!(error.contains("--mac 指定唯一的连接名称"), "{error}");
+        for mac in &macs {
+            assert!(error.contains(&mac.name) && error.contains(&mac.relay), "{error}");
+        }
+        assert_eq!(select(&macs, Some("Lab 2"), None).unwrap(), 1);
     }
 
     #[test]

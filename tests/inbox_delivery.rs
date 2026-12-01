@@ -27,6 +27,8 @@ fn queued_native_input_preserves_drafts_and_never_retries_an_ambiguous_send() {
         r##"#!/usr/bin/env python3
 import os, pathlib, sys
 p=pathlib.Path(os.environ['INBOX_FIXTURE']); a=sys.argv[5:]
+pane=a[a.index('-t')+1] if '-t' in a else None
+screen=p/('welcome' if pane=='%3' else 'screen')
 if a[0]=='list-panes':
  def row(pane, window, title):
   fields=f'{pane} 0 {window} 0'
@@ -34,18 +36,20 @@ if a[0]=='list-panes':
   return fields+'\t'+title if 'pane_dead' in a[-1] else pane+' '+title
  print(row('%1','@1','Task'))
  if (p/'both-ready').exists(): print(row('%2','@2','Second'))
-elif a[0]=='capture-pane': print('› keep my draft' if a[-1]=='%2' and not (p/'both-ready').exists() else (p/'screen').read_text())
+ if (p/'welcome').exists(): print(row('%3','@3','Fresh Codex'))
+elif a[0]=='display-message' and a[-1]=='#{pane_pid}': print((p/'welcome-pid').read_text())
+elif a[0]=='capture-pane': print('› keep my draft' if pane=='%2' and not (p/'both-ready').exists() else screen.read_text())
 elif a[0]=='set-buffer': (p/'buffer').write_text(a[a.index('--')+1])
 elif a[0]=='paste-buffer':
  with (p/'pastes').open('a') as f: f.write((p/'buffer').read_text()+'\n')
  text=(p/'buffer').read_text()
  if (p/'edit-after-paste').exists(): text=text.replace('blue file','bluefile')
- (p/'screen').write_text('Working\n› '+text+'\nGPT-6')
+ screen.write_text('Working\n'+('»' if pane=='%3' else '›')+' '+text+'\nGPT-6')
  if (p/'stop-on-paste').exists(): (p/'STOP').touch()
 elif a[0]=='send-keys':
  with (p/'enters').open('a') as f: f.write('Enter\n')
  if (p/'fail').exists(): sys.exit(1)
- (p/'screen').write_text('Working\n› Ask Codex to do anything\nGPT-6')
+ screen.write_text('Working\n'+('»' if pane=='%3' else '›')+' Ask Codex to do anything\nGPT-6')
 "##,
     )
     .unwrap();
@@ -334,5 +338,75 @@ elif a[0]=='send-keys':
     tick();
     assert_eq!(inbox::receipt(&home, "codex-demo", "spacing").unwrap().phase, Phase::Unknown);
     assert_eq!(fs::read(root.join("enters")).unwrap(), submitted);
+
+    let fresh = Agent {
+        name: "codex-fresh".into(),
+        pane_id: Some("%3".into()),
+        window_id: Some("@3".into()),
+        created_at: 2,
+        session_id: None,
+        status: Status::Starting,
+        ..agents[0].clone()
+    };
+    shifu::agent::save(&fresh).unwrap();
+    let welcome = ">_ OpenAI Codex (v0.200.0)\nTo get started, describe a task\n\n» Ask Codex to do anything\n\n← for agents · ? for shortcuts\n";
+    fs::write(root.join("welcome"), welcome).unwrap();
+    fs::write(root.join("welcome-pid"), "333").unwrap();
+    let out = cli(&["tell", &fresh.name, "--queue", "--id", "first", "Start with this note."]);
+    assert!(out.status.success(), "{out:?}");
+    assert!(inbox::receipt(&home, &fresh.name, "first").unwrap().session_id.is_none());
+    let out = cli(&["ask", &fresh.name, "--wait", "0", "What should we look at next?"]);
+    assert!(out.status.success(), "{out:?}");
+    let asked = inbox::recent(&home, &fresh.name).unwrap().into_iter().find(|row| row.id != "first").unwrap().id;
+    let before = fs::read(root.join("enters")).unwrap();
+    fs::write(root.join("welcome"), welcome.replace("Ask Codex to do anything", "unfinished draft")).unwrap();
+    let pump_fresh = || inbox::pump_one(&home, std::slice::from_ref(&fresh), &Tmux::from_env()).unwrap();
+    pump_fresh();
+    assert_eq!(fs::read(root.join("enters")).unwrap(), before);
+    assert_eq!(inbox::receipt(&home, &fresh.name, "first").unwrap().phase, Phase::Queued);
+    fs::write(root.join("welcome"), welcome).unwrap();
+    pump_fresh();
+    assert_eq!(inbox::receipt(&home, &fresh.name, "first").unwrap().phase, Phase::Written);
+    // Even if the welcome screen still shows, wait for the native session before submitting the next row.
+    fs::write(root.join("welcome"), welcome).unwrap();
+    pump_fresh();
+    assert_eq!(inbox::receipt(&home, &fresh.name, &asked).unwrap().phase, Phase::Queued);
+    assert_eq!(fs::read(root.join("enters")).unwrap(), [before, b"Enter\n".to_vec()].concat());
+    fs::remove_file(root.join("edit-after-paste")).unwrap();
+    let hook = |event, payload: &[u8]| {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_shifu"))
+            .args(["hook", "codex", event])
+            .env("SHIFU_ID", &fresh.name)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .spawn()
+            .unwrap();
+        child.stdin.take().unwrap().write_all(payload).unwrap();
+        assert!(child.wait().unwrap().success());
+    };
+    hook("SessionStart", br#"{"session_id":"native-fresh"}"#);
+    hook("UserPromptSubmit", br#"{"session_id":"native-fresh","prompt":"Start with this note."}"#);
+    let first = inbox::receipt(&home, &fresh.name, "first").unwrap();
+    assert_eq!((first.phase, first.session_id.as_deref()), (Phase::Received, Some("native-fresh")));
+    pump_fresh(); // The watcher can still have a snapshot from before the submit hook.
+    assert_eq!(inbox::receipt(&home, &fresh.name, &asked).unwrap().phase, Phase::Queued);
+    let native = shifu::agent::load(&fresh.name).unwrap().unwrap();
+    inbox::pump_one(&home, &[native], &Tmux::from_env()).unwrap();
+    let followup = inbox::receipt(&home, &fresh.name, &asked).unwrap();
+    assert_eq!(followup.phase, Phase::Written);
+    assert_eq!(followup.session_id.as_deref(), Some("native-fresh"));
+    assert!(inbox::original_text(&followup).unwrap().contains("What should we look at next?"));
+
+    // Retrying a dead launch can keep the same pane ID but starts a different process.
+    let replacement = Agent { created_at: 3, ..fresh };
+    shifu::agent::save(&replacement).unwrap();
+    fs::write(root.join("welcome"), welcome).unwrap();
+    let out = cli(&["tell", &replacement.name, "--queue", "--id", "stale", "For that launch only."]);
+    assert!(out.status.success(), "{out:?}");
+    fs::write(root.join("welcome-pid"), "334").unwrap();
+    let before = fs::read(root.join("enters")).unwrap();
+    inbox::pump_one(&home, std::slice::from_ref(&replacement), &Tmux::from_env()).unwrap();
+    assert_eq!(inbox::receipt(&home, &replacement.name, "stale").unwrap().phase, Phase::Cancelled);
+    assert_eq!(fs::read(root.join("enters")).unwrap(), before);
     fs::remove_dir_all(root).unwrap();
 }

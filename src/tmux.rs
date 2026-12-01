@@ -1,7 +1,8 @@
 //! 和 tmux 打交道：专用 socket、专用配置、起服务、窗格查询。
 
-use crate::agent::{Agent, PaneInfo, Res, shifu_home};
+use crate::agent::{self, Agent, PaneInfo, Res, now_secs, shifu_home};
 use crate::launch::{sh_quote, tmux_dq};
+use crate::status::Status;
 use crate::tabs::{window_status_current_format, window_status_format};
 use std::collections::HashMap;
 use std::ffi::OsStr;
@@ -186,6 +187,28 @@ impl Tmux {
         }
     }
 
+    /// Called under `start_lock` before a command that can start tmux. A new server reuses pane IDs, so clear
+    /// records from the old one before any pane exists. An unanswered query must leave those records alone.
+    pub(crate) fn forget_lost_panes(&self, starting: Option<&str>) -> Res<()> {
+        if !self.known_panes().or_else(|_| self.known_panes())?.is_empty() {
+            return Ok(());
+        }
+        let now = now_secs();
+        let _lock = agent::lock()?;
+        let (records, _) = agent::list();
+        for record in records {
+            if Some(record.name.as_str()) == starting {
+                continue;
+            }
+            // Another launch can already have reserved a name while waiting for the socket lock.
+            let launching = record.pane_id.is_none() && record.status == Status::Starting && agent::launching(&record.name);
+            if !launching && (record.pane_id.is_some() || record.status != Status::Exited) {
+                agent::save(&Agent { pane_id: None, window_id: None, status: Status::Exited, status_since: now, ..record })?;
+            }
+        }
+        Ok(())
+    }
+
     /// Read liveness and titles from the same tmux observation when conversations have panes.
     pub fn pane_snapshot(&self, agents: &[Agent]) -> PaneSnapshot {
         if agents.iter().all(|agent| agent.pane_id.is_none()) {
@@ -196,7 +219,7 @@ impl Tmux {
         parse_snapshot(&out)
     }
 
-    /// 确保 `shifu` 会话在；没起就写配置、清环境、起服务，并建 home 窗口。
+    /// Ensure the CLI workbench exists, starting tmux if needed. The caller holds `start_lock`.
     pub fn ensure_session(&self, cwd: &Path, shifu: &Path) -> Res<()> {
         let shifu_str = shifu.to_string_lossy();
         let conf = conf_text(&shifu_str, &self.bin.to_string_lossy());
@@ -208,6 +231,7 @@ impl Tmux {
             }
             return Ok(());
         }
+        self.forget_lost_panes(None)?;
         let home = shifu_home();
         fs::create_dir_all(&home).map_err(|e| format!("创建 {} 失败: {e}", home.display()))?;
         fs::write(&self.conf, &conf).map_err(|e| format!("写 {} 失败: {e}", self.conf.display()))?;

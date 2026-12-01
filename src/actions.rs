@@ -53,16 +53,15 @@ pub fn current_window(tmux: &Tmux) -> Res<String> {
 /// 对名叫 `name` 的 agent 做 `action`；`page` 是当前页（窗口 id）。
 pub fn run(tmux: &Tmux, shifu: &str, action: Action, name: &str, page: &str) -> Res<()> {
     let agent = agent::load(name)?.ok_or_else(|| format!("没有叫 {name} 的 agent"))?;
-    let panes = tmux.panes();
     match action {
-        Action::Jump => jump(tmux, window_of(&agent, &panes), &agent),
-        Action::Right => join(tmux, &agent, &panes, page, "-h"),
-        Action::Below => join(tmux, &agent, &panes, page, "-v"),
-        Action::Own => own(tmux, shifu, &agent, &panes),
+        Action::Jump => jump(tmux, window_of(&agent, &tmux.panes()), &agent),
+        Action::Right => join(tmux, &agent, &tmux.panes(), page, "-h"),
+        Action::Below => join(tmux, &agent, &tmux.panes(), page, "-v"),
+        Action::Own => own(tmux, shifu, &agent, &tmux.panes()),
         Action::Even => even(tmux, page),
         Action::Finder => open_in_finder(&agent),
-        Action::Resume => resume(tmux, shifu, &agent, &panes),
-        Action::Close => close(tmux, &agent, &panes),
+        Action::Resume => resume(tmux, shifu, &agent),
+        Action::Close => close(tmux, &agent.name),
     }
 }
 
@@ -232,7 +231,7 @@ fn open_in_finder(agent: &Agent) -> Res<()> {
 }
 
 /// 恢复已退出的会话。窗格还在（remain-on-exit 留下的死窗格）就原地重开，pane_id 不变；窗格没了就新开一页。
-fn resume(tmux: &Tmux, shifu: &str, agent: &Agent, _seen: &HashMap<String, PaneInfo>) -> Res<()> {
+fn resume(tmux: &Tmux, shifu: &str, agent: &Agent) -> Res<()> {
     // One launch at a time, decided on what is there now (see `agent::Launch`): what the caller saw may predate a
     // create or another Resume that has since given this agent a live pane.
     let _launch = agent::Launch::begin(&agent.name)?;
@@ -260,12 +259,29 @@ fn resume(tmux: &Tmux, shifu: &str, agent: &Agent, _seen: &HashMap<String, PaneI
     }
 }
 
-/// 关闭：先删文件（关最后一个窗格会连侧栏进程一起带走），再关窗格，页里只剩侧栏就关页。
-fn close(tmux: &Tmux, agent: &Agent, panes: &HashMap<String, PaneInfo>) -> Res<()> {
-    agent::remove(&agent.name)?;
-    if let Ok((pane, info)) = live(agent, panes) {
+/// Keep the record until the pane is gone, then close the window if only the sidebar remains.
+fn close(tmux: &Tmux, name: &str) -> Res<()> {
+    let _launch = agent::Launch::begin(name)?;
+    let _starting = tmux.start_lock()?;
+    let agent = agent::load(name)?.ok_or_else(|| format!("{name} 已不在"))?;
+    let window = if let Some(pane) = agent.pane_id.as_deref()
+        && let Some(info) = tmux.known_panes()?.remove(pane)
+    {
+        // An earlier release could already have stored the same pane for two conversations after a restart.
+        if agent::list().0.iter().any(|other| other.name != name && other.pane_id.as_deref() == Some(pane)) {
+            return Err(format!("{name}: multiple conversations refer to pane {pane}; cannot close it safely"));
+        }
         tmux.run(["kill-pane", "-t", pane])?;
-        settle_pages(tmux, &[&info.window_id])?;
+        Some(info.window_id)
+    } else {
+        None
+    };
+    {
+        let _lock = agent::lock()?;
+        agent::remove(name)?;
+    }
+    if let Some(window) = window {
+        settle_pages(tmux, &[&window])?;
     }
     Ok(())
 }

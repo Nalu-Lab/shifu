@@ -1,7 +1,7 @@
 //! Records of live agents survive a tmux query that failed, and simultaneous launches each get their own name.
 //! Only tmux is replaced: a script that answers like tmux and counts what it was asked.
 
-use shifu::{agent::{self, Agent, Kind}, app_session::{self, Config}, status::Status};
+use shifu::{actions::{self, Action}, agent::{self, Agent, Kind}, app_session::{self, Config}, status::Status, tmux::Tmux};
 use std::{fs, os::unix::fs::PermissionsExt, path::{Path, PathBuf}, process::Command};
 
 const TEST: &str = "session_records";
@@ -39,6 +39,12 @@ fn scenario(name: &str) {
             assert!(err.contains("could not list panes"), "{err}");
             assert_eq!(agent::load("claude-first").unwrap().unwrap(), first);
             assert!(!home.join("new-session.log").exists(), "a session was started");
+            let close = actions::run(&Tmux::from_env(), &cfg.shifu_bin, Action::Close, &first.name, "@1");
+            assert!(close.unwrap_err().contains("could not list panes"));
+            assert_eq!(agent::load(&first.name).unwrap().unwrap(), first);
+            assert!(app_session::kill_agent(&first.name).unwrap_err().contains("could not list panes"));
+            assert_eq!(agent::load(&first.name).unwrap().unwrap(), first);
+            assert!(!home.join("killed.log").exists());
         }
         // One failed query, then tmux answers again and lists the first agent's pane.
         "query-fails-once" => {
@@ -54,6 +60,47 @@ fn scenario(name: &str) {
             let lost = agent::load("claude-first").unwrap().unwrap();
             assert_eq!((lost.pane_id, lost.status), (None, Status::Exited));
             assert_eq!(lost.session_id.as_deref(), Some("first-conversation"));
+        }
+        "cli-cold-start" | "workbench-cold-start" => {
+            let first = live(&home, "claude-first", "%2");
+            agent::save(&first).unwrap();
+            let mut cli = Command::new(&cfg.shifu_bin);
+            if name == "cli-cold-start" {
+                cli.args(["new", "sh", project.to_str().unwrap()]);
+            } else {
+                // Exercise the workbench startup without attaching a foreground tmux client.
+                cli.env("TMUX", "/tmp/isolated-test,1,0");
+            }
+            let out = cli.output().unwrap();
+            assert!(out.status.success(), "{out:?}");
+            let old = agent::load(&first.name).unwrap().unwrap();
+            assert_eq!((old.pane_id, old.window_id, old.status), (None, None, Status::Exited));
+            assert_eq!(old.session_id, first.session_id);
+            if name == "cli-cold-start" {
+                let new = agent::load("sh-proj").unwrap().unwrap();
+                assert_eq!(new.pane_id.as_deref(), Some("%2"), "the new server reused the pane ID");
+            }
+        }
+        "close-fails" => {
+            agent::save(&first).unwrap();
+            fs::write(home.join("reject-close"), "").unwrap();
+            let close = || actions::run(&Tmux::from_env(), &cfg.shifu_bin, Action::Close, &first.name, "@1");
+            assert!(close().unwrap_err().contains("close failed"));
+            assert_eq!(agent::load(&first.name).unwrap().unwrap(), first);
+            assert!(app_session::kill_agent(&first.name).unwrap_err().contains("close failed"));
+            assert_eq!(agent::load(&first.name).unwrap().unwrap(), first);
+            fs::remove_file(home.join("reject-close")).unwrap();
+            // Duplicate pane IDs can survive an upgrade from a previously affected release.
+            let newer = live(&home, "claude-second", "%1");
+            agent::save(&newer).unwrap();
+            assert!(close().unwrap_err().contains("multiple conversations"));
+            assert!(!home.join("killed.log").exists());
+            agent::remove(&newer.name).unwrap();
+            close().unwrap();
+            assert!(agent::load(&first.name).unwrap().is_none());
+            agent::save(&first).unwrap();
+            app_session::kill_agent(&first.name).unwrap();
+            assert!(agent::load(&first.name).unwrap().is_none());
         }
         // Several launches at once in one folder (see `concurrent_launches_get_distinct_names`).
         "launch" => {
@@ -159,6 +206,8 @@ case " $* " in
       none) echo "no server running on /private/tmp/tmux-501/isolated-test" >&2; exit 1 ;;
       *) printf '%s\n' "$mode" ;;
     esac ;;
+  *" has-session "*)
+    if [ "$(cat "$state")" = cold ]; then [ -d "$SHIFU_HOME/sessions/shifu" ]; fi ;;
   *" new-session "*)
     session=""; prev=""
     for a do [ "$prev" = "-s" ] && session="$a"; prev="$a"; done
@@ -184,6 +233,9 @@ case " $* " in
     fi ;;
   *" split-window "*)
     if [ -n "$SHIFU_TEST_SPLIT_FAILS" ]; then echo "create pane failed: pane too small" >&2; exit 1; fi ;;
+  *" kill-pane "*|*" kill-session "*)
+    if [ -e "$SHIFU_HOME/reject-close" ]; then echo "close failed" >&2; exit 1; fi
+    echo "$*" >> "$SHIFU_HOME/killed.log" ;;
   *" kill-window "*) echo "$*" >> "$SHIFU_HOME/killed.log" ;;
 esac
 "#;
@@ -227,7 +279,11 @@ fn session_records() {
         return scenario(&name);
     }
     let fx = Fixture::new("session-records");
-    for (name, list_panes) in [("query-fails", "fail"), ("query-fails-once", "fail-once"), ("no-server", "none"), ("release-own", ""), ("abandoned", "cold"), ("launch-lock", "")] {
+    for (name, list_panes) in [
+        ("query-fails", "fail"), ("query-fails-once", "fail-once"), ("no-server", "none"),
+        ("cli-cold-start", "cold"), ("workbench-cold-start", "cold"), ("close-fails", "%1 0 @1 0"),
+        ("release-own", ""), ("abandoned", "cold"), ("launch-lock", ""),
+    ] {
         let home = fx.home(name, list_panes);
         let out = fx.child(name, &home).output().unwrap();
         assert!(out.status.success(), "{name}: {}\n{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
