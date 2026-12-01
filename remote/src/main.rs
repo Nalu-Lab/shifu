@@ -37,6 +37,32 @@ fn home() -> PathBuf {
         })
 }
 
+/// Resolves on Ctrl-C (SIGINT) or SIGTERM, which is how launchd (`launchctl bootout`) and Docker stop a
+/// service: both get the same clean shutdown.
+async fn stop_signal() {
+    let terminate = async {
+        match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+            Ok(mut signal) => {
+                signal.recv().await;
+            }
+            Err(_) => std::future::pending().await,
+        }
+    };
+    tokio::select! {
+        _ = tokio::signal::ctrl_c() => {}
+        _ = terminate => {}
+    }
+}
+
+/// Runs a service to completion, then gives blocking work still in flight (a PTY write that will not finish)
+/// a moment instead of waiting on it forever.
+fn block_on(service: impl std::future::Future<Output = Result<()>>) -> Result<()> {
+    let runtime = tokio::runtime::Runtime::new().map_err(|e| e.to_string())?;
+    let result = runtime.block_on(service);
+    runtime.shutdown_timeout(Duration::from_secs(2));
+    result
+}
+
 fn private_dir(path: &Path) -> Result<()> {
     fs::create_dir_all(path).map_err(|e| e.to_string())?;
     fs::set_permissions(path, fs::Permissions::from_mode(0o700)).map_err(|e| e.to_string())
@@ -204,9 +230,7 @@ fn run() -> Result<()> {
             if token.len() < 32 || token.bytes().any(|b| b.is_ascii_whitespace()) {
                 return Err("中继接入凭证无效".into());
             }
-            tokio::runtime::Runtime::new()
-                .map_err(|e| e.to_string())?
-                .block_on(relay::serve(port, web, token, bind))?;
+            block_on(relay::serve(port, web, token, bind))?;
         }
         "link" => {
             let (Some(url), Some(flag), Some(file)) = (args.get(1), args.get(2), args.get(3))
@@ -334,9 +358,7 @@ fn run() -> Result<()> {
             let (port, web) = options(&args[1..])?;
             private_dir(&home())?;
             let code = access_code(&home())?;
-            tokio::runtime::Runtime::new()
-                .map_err(|e| e.to_string())?
-                .block_on(server::serve(port, web, code))?;
+            block_on(server::serve(port, web, code))?;
         }
         other => return Err(format!("不认识 {other:?}。shifu remote help 看用法。")),
     }

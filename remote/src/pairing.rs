@@ -15,6 +15,24 @@ pub fn now() -> u64 {
 pub fn id(value: &str) -> bool {
     value.len() == 32 && value.bytes().all(|b| b.is_ascii_hexdigit())
 }
+/// Checks a relay address by its parsed parts: HTTPS, or plain HTTP to this machine only (127.0.0.1,
+/// localhost, [::1]); nothing but scheme, host and port. A prefix check would let `http://localhost.example`
+/// through as local.
+pub fn relay_address(relay: &str) -> super::Result<()> {
+    let invalid = || "中继地址无效".to_string();
+    if relay.contains(['@', '#', '?']) || relay.bytes().any(|b| b.is_ascii_whitespace() || b.is_ascii_control()) {
+        return Err(invalid());
+    }
+    let uri: axum::http::Uri = relay.parse().map_err(|_| invalid())?;
+    let local = matches!(uri.host(), Some("127.0.0.1" | "localhost" | "[::1]"));
+    if uri.scheme_str() != Some("https") && !(local && uri.scheme_str() == Some("http")) {
+        return Err("公网中继必须使用HTTPS".into());
+    }
+    if uri.host().is_none_or(str::is_empty) || !matches!(uri.path(), "" | "/") {
+        return Err(invalid());
+    }
+    Ok(())
+}
 pub fn key(value: &str) -> super::Result<[u8; 32]> {
     if value.len() != 64 || !value.bytes().all(|b| b.is_ascii_hexdigit()) {
         return Err("设备密钥无效".into());
@@ -79,17 +97,8 @@ impl Store {
         self.read("network.json")
     }
     pub fn configure(&self, relay: &str, token: &str) -> super::Result<Network> {
-        let uri: axum::http::Uri = relay.parse().map_err(|_| "中继地址无效")?;
-        let local = matches!(uri.host(), Some("127.0.0.1" | "localhost" | "[::1]"));
-        if uri.scheme_str() != Some("https") && !(local && uri.scheme_str() == Some("http")) {
-            return Err("公网中继必须使用HTTPS".into());
-        }
-        if uri.authority().is_none()
-            || uri.query().is_some()
-            || !matches!(uri.path(), "" | "/")
-            || token.len() < 32
-            || token.bytes().any(|b| b.is_ascii_whitespace())
-        {
+        relay_address(relay)?;
+        if token.len() < 32 || token.bytes().any(|b| b.is_ascii_whitespace()) {
             return Err("中继地址或接入凭证无效".into());
         }
         let cfg = Network {
@@ -218,6 +227,17 @@ impl Store {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn relay_addresses_are_checked_by_host_not_by_prefix() {
+        for good in ["https://relay.example", "https://relay.example/", "https://relay.example:8443", "http://127.0.0.1:3843", "http://localhost:3843", "http://[::1]:3843", "http://[::1]"] {
+            assert_eq!(super::relay_address(good), Ok(()), "{good}");
+        }
+        for bad in ["http://localhost.attacker.example", "http://127.0.0.1.attacker.example", "http://localhost@attacker.example", "https://user:pw@relay.example",
+            "https://relay.example/?x=1", "https://relay.example/#x", "https://relay.example/prefix", "http://relay.example", "ws://localhost", "https://", "relay.example", "https://relay.example /"] {
+            assert!(super::relay_address(bad).is_err(), "{bad}");
+        }
+    }
+
     use super::*;
     #[test]
     fn device_is_inactive_until_approved_and_can_be_revoked() {
