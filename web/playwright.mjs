@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { findText } from './find.mjs';
+import { tr } from './lang.mjs';
 
 export class BrowserError extends Error {
   constructor(code, message, phase = 'not_dispatched') {
@@ -28,7 +29,7 @@ export class PlaywrightProvider {
           try {
             const version = await session.send('Browser.getVersion');
             if (!version.userAgent.includes('HeadlessChrome')) {
-              throw new BrowserError('HEADLESS_REQUIRED', '最小版只连接独立无界面 Chromium，不接管本人浏览器。');
+              throw new BrowserError('HEADLESS_REQUIRED', tr('最小版只连接独立无界面 Chromium，不接管本人浏览器。', 'This version only connects to a separate headless Chromium; it does not take over your own browser.'));
             }
           } finally { await session.detach(); }
           return browser;
@@ -70,7 +71,7 @@ export class PlaywrightProvider {
 
   async requireDocument(resource, documentId) {
     if (await this.documentId(resource) !== documentId) {
-      throw new BrowserError('PAGE_CHANGED', '页面已跳转或重载，请重新观察后再操作。');
+      throw new BrowserError('PAGE_CHANGED', tr('页面已跳转或重载，请重新观察后再操作。', 'The page navigated or reloaded; observe it again before acting.'));
     }
   }
 
@@ -78,7 +79,7 @@ export class PlaywrightProvider {
     resource.observation = null;
     const documentId = await this.documentId(resource);
     if (await resource.page.evaluate(() => document.body === null)) {
-      throw new BrowserError('PAGE_NOT_READY', '页面主体尚未建成，暂不能观察控件；可用find读取已到正文，或稍后再观察。', 'not_dispatched');
+      throw new BrowserError('PAGE_NOT_READY', tr('页面主体尚未建成，暂不能观察控件；可用find读取已到正文，或稍后再观察。', 'The page body is not built yet, so controls cannot be observed; use find to read the text that has arrived, or observe again later.'), 'not_dispatched');
     }
     const locator = scope ? resource.page.getByRole(scope.role, { name: scope.name, exact: true }) : resource.page.locator('body');
     const tree = await locator.ariaSnapshotJSON({ mode: 'ai', timeout: this.actionTimeout });
@@ -100,7 +101,7 @@ export class PlaywrightProvider {
     visit(tree);
     const text = JSON.stringify(tree, null, 2);
     if (Buffer.byteLength(text) > 256 * 1024) {
-      throw new BrowserError('OBSERVATION_TOO_LARGE', '观察内容超过256 KiB，请指定正文等区域，例如scope:{role:"main",name:""}。');
+      throw new BrowserError('OBSERVATION_TOO_LARGE', tr('观察内容超过256 KiB，请指定正文等区域，例如scope:{role:"main",name:""}。', 'The observation exceeds 256 KiB; narrow it to a region such as the main content, e.g. scope:{role:"main",name:""}.'));
     }
     resource.observation = { id: randomUUID(), pageId: resource.pageId, documentId, text, targets, refs, locator, scope };
     return resource.observation;
@@ -110,16 +111,16 @@ export class PlaywrightProvider {
     const url = resource.page.url();
     const fallback = await this.htmlText(resource, scope);
     if (fallback !== null) {
-      if (Buffer.byteLength(fallback) > 256 * 1024) throw new BrowserError('READ_TOO_LARGE', '正文超过256 KiB，请缩小scope后查找。');
+      if (Buffer.byteLength(fallback) > 256 * 1024) throw new BrowserError('READ_TOO_LARGE', tr('正文超过256 KiB，请缩小scope后查找。', 'The text exceeds 256 KiB; narrow the scope and search again.'));
       return { url, source: 'html', results: findText(fallback, queries) };
     }
     const locator = scope ? resource.page.getByRole(scope.role, { name: scope.name, exact: true }) : resource.page.locator('body');
     const text = await locator.innerText({ timeout: this.actionTimeout });
     if (resource.page.url() !== url) {
-      throw new BrowserError('PAGE_CHANGED', '读取期间页面已跳转，请在当前页重新查找。');
+      throw new BrowserError('PAGE_CHANGED', tr('读取期间页面已跳转，请在当前页重新查找。', 'The page navigated while it was being read; search the current page again.'));
     }
     if (Buffer.byteLength(text) > 256 * 1024) {
-      throw new BrowserError('READ_TOO_LARGE', '正文超过256 KiB，请缩小scope后查找。');
+      throw new BrowserError('READ_TOO_LARGE', tr('正文超过256 KiB，请缩小scope后查找。', 'The text exceeds 256 KiB; narrow the scope and search again.'));
     }
     return { url, results: findText(text, queries) };
   }
@@ -137,13 +138,13 @@ export class PlaywrightProvider {
       for (const target of targets) {
         const key = targetKey(target);
         const ref = observation.refs.get(key);
-        if (!ref) throw new BrowserError('TARGET_CHANGED', '原控件已无法定位，请重新观察。');
+        if (!ref) throw new BrowserError('TARGET_CHANGED', tr('原控件已无法定位，请重新观察。', 'The original control can no longer be found; observe again.'));
         const named = observation.scope && targetKey(observation.scope) === key
           ? observation.locator : observation.locator.getByRole(target.role, { name: target.name, exact: true });
         const matches = await named.and(resource.page.locator(`aria-ref=${ref}`)).elementHandles();
         handles.push(...matches);
         if (matches.length !== 1) {
-          throw new BrowserError('TARGET_CHANGED', '原控件已更换，或已离开观察范围，请重新观察。');
+          throw new BrowserError('TARGET_CHANGED', tr('原控件已更换，或已离开观察范围，请重新观察。', 'The original control was replaced or left the observed scope; observe again.'));
         }
       }
       await this.requireDocument(resource, observation.documentId);
@@ -175,11 +176,11 @@ export class PlaywrightProvider {
     const { page, response } = resource;
     if (await page.evaluate(() => document.body !== null)) return null;
     if (!response || response.url() !== page.url() || scope && !(scope.role === 'main' && scope.name === '')) {
-      throw new BrowserError('PAGE_NOT_READY', '页面主体尚未建成，暂不能按此范围读取；可稍后再读、改用整页或正文主区域查找，或换页。', 'not_dispatched');
+      throw new BrowserError('PAGE_NOT_READY', tr('页面主体尚未建成，暂不能按此范围读取；可稍后再读、改用整页或正文主区域查找，或换页。', 'The page body is not built yet, so this scope cannot be read; read again later, search the whole page or the main content, or go to another page.'), 'not_dispatched');
     }
     const html = await Promise.race([response.text(), new Promise((_, reject) => setTimeout(() => reject(new BrowserError(
-      'PAGE_NOT_READY', '页面HTML尚未接收完；可稍后再读或换页。', 'not_dispatched')), this.actionTimeout))]);
-    if (Buffer.byteLength(html) > 4 * 1024 * 1024) throw new BrowserError('READ_TOO_LARGE', '页面HTML过大，未解析。');
+      'PAGE_NOT_READY', tr('页面HTML尚未接收完；可稍后再读或换页。', 'The page HTML has not fully arrived; read again later or go to another page.'), 'not_dispatched')), this.actionTimeout))]);
+    if (Buffer.byteLength(html) > 4 * 1024 * 1024) throw new BrowserError('READ_TOO_LARGE', tr('页面HTML过大，未解析。', 'The page HTML is too large; it was not parsed.'));
     return page.evaluate(([source, main]) => {
       const document = new DOMParser().parseFromString(source, 'text/html');
       document.querySelectorAll('script, style, noscript, template').forEach(element => element.remove());
@@ -191,7 +192,7 @@ export class PlaywrightProvider {
   async close(resource) {
     await resource.context.close();
     if (!resource.context.pages().every(page => page.isClosed())) {
-      throw new BrowserError('DISPOSE_FAILED', '任务页面仍未关闭，未归还资源额度。', 'outcome_unknown');
+      throw new BrowserError('DISPOSE_FAILED', tr('任务页面仍未关闭，未归还资源额度。', 'The task page is still open; its resource slot was not returned.'), 'outcome_unknown');
     }
     this.owned.delete(resource.context);
   }

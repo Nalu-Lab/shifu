@@ -1,9 +1,17 @@
 use std::process::Command;
 
+/// A home of its own for the CLI: the shell running the tests may point SHIFU_HOME at a real one, whose recorded
+/// language would change the text these tests read.
+fn own_home() -> std::path::PathBuf {
+    let home = std::env::temp_dir().join(format!("shifu-test-home-{}", std::process::id()));
+    std::fs::create_dir_all(&home).unwrap();
+    home
+}
+
 #[test]
 fn common_guide_is_available_without_a_native_helper() {
     let run = |extra: &[&str]| {
-        Command::new(env!("CARGO_BIN_EXE_shifu"))
+        Command::new(env!("CARGO_BIN_EXE_shifu")).env("SHIFU_HOME", own_home())
             .args(["computer", "guide"])
             .args(extra)
             .env("SHIFU_COMPUTER_HELPER", "/nonexistent/shifu-guide-helper")
@@ -32,7 +40,7 @@ fn background_only_rejects_foreground_routes_without_starting_a_helper() {
         vec!["paste-text", "--app", "test", "--text", "hello", "--background-only"],
         vec!["get-app-state", "--app", "test", "--restore-window", "--background-only"],
     ] {
-        let output = Command::new(env!("CARGO_BIN_EXE_shifu"))
+        let output = Command::new(env!("CARGO_BIN_EXE_shifu")).env("SHIFU_HOME", own_home())
             .arg("computer").args(&args)
             .env("SHIFU_COMPUTER_HELPER", "/nonexistent/strict-background-helper")
             .output().unwrap();
@@ -71,7 +79,7 @@ fn background_only_stops_after_the_real_cli_sees_an_old_helper() {
         assert_eq!(request["method"], "handshake", "an action was sent before capability negotiation");
         writeln!(stream, "{}", serde_json::json!({"ok":true,"result":{"supports":{"input":{"background":true}}}})).unwrap();
     });
-    let output = Command::new(env!("CARGO_BIN_EXE_shifu"))
+    let output = Command::new(env!("CARGO_BIN_EXE_shifu")).env("SHIFU_HOME", own_home())
         .args(["computer", "set-value", "--app", "test", "--element-index", "1", "--value", "hello", "--background-only"])
         .env("SHIFU_COMPUTER_HOME", &home)
         .env("SHIFU_COMPUTER_HELPER", "/nonexistent/strict-background-helper")
@@ -88,7 +96,7 @@ fn background_only_stops_after_the_real_cli_sees_an_old_helper() {
 #[cfg(target_os = "macos")]
 #[test]
 fn doctor_reports_the_missing_helper_without_opening_permissions() {
-    let output = Command::new(env!("CARGO_BIN_EXE_shifu"))
+    let output = Command::new(env!("CARGO_BIN_EXE_shifu")).env("SHIFU_HOME", own_home())
         .args(["computer", "doctor", "--json"])
         .env("SHIFU_COMPUTER_HELPER", "/nonexistent/shifu-doctor-helper")
         .output().unwrap();

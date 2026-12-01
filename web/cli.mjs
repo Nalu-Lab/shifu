@@ -3,8 +3,9 @@ import { join } from 'node:path';
 import { readFile } from 'node:fs/promises';
 import { call, createService } from './service.mjs';
 import { MAX_REQUEST } from './broker.mjs';
+import { tr } from './lang.mjs';
 
-const help = `Shifu web：多个 Agent 共用的无界面网页任务池（按本机内存限额，不接管本人浏览器）
+const help = tr(`Shifu web：多个 Agent 共用的无界面网页任务池（按本机内存限额，不接管本人浏览器）
 
   shifu web serve --endpoint ws://127.0.0.1:9339/pw
                               连接已存在的Playwright端点，不自行启动浏览器
@@ -15,18 +16,29 @@ const help = `Shifu web：多个 Agent 共用的无界面网页任务池（按�
 
 运行目录：SHIFU_WEB_HOME，默认~/.shifu/web。
 关键词正文查找：request的JSON使用method:"find"、queries:["关键词"]。
-任务协议与例子见docs/WEB-POOL.md。需要Node.js与web目录的固定依赖。`;
+任务协议与例子见docs/WEB-POOL.md。需要Node.js与web目录的固定依赖。`, `Shifu web: a headless web task pool shared by several agents (sized to this machine's memory; it does not take over your own browser)
+
+  shifu web serve --endpoint ws://127.0.0.1:9339/pw
+                              connect to an existing Playwright endpoint; no browser is started
+  shifu web status            show tasks, slots in use, waiters and unresolved results
+  shifu web request           read one JSON request from stdin, so filled-in content stays out of process arguments
+  shifu web request --control
+                              owner control entry: pause, resume after checking, release after review, stop
+
+Runtime folder: SHIFU_WEB_HOME, default ~/.shifu/web.
+Keyword text search: in the request JSON use method:"find", queries:["keyword"].
+Task protocol and examples: docs/WEB-POOL.md. Needs Node.js and the pinned dependencies in the web folder.`);
 
 async function main() {
   const [command = 'help', ...args] = process.argv.slice(2);
   if (['help', '--help', '-h'].includes(command)) { console.log(help); return; }
   const home = process.env.SHIFU_WEB_HOME || join(homedir(), '.shifu/web');
   if (command === 'serve') {
-    if (args.length !== 2 || args[0] !== '--endpoint') throw new Error('需要serve --endpoint <本机Playwright端点>。');
+    if (args.length !== 2 || args[0] !== '--endpoint') throw new Error(tr('需要serve --endpoint <本机Playwright端点>。', 'Needs serve --endpoint <local Playwright endpoint>.'));
     const service = await createService({ home, endpoint: args[1] });
     console.log(JSON.stringify({ listening: true, home, pid: process.pid }));
     for (const signal of ['SIGINT', 'SIGTERM']) process.on(signal, () => {
-      if (service.broker.tasks.size) { process.stderr.write('仍有任务页，未关闭；请先逐项复核释放，再停止服务。\n'); return; }
+      if (service.broker.tasks.size) { process.stderr.write(tr('仍有任务页，未关闭；请先逐项复核释放，再停止服务。\n', 'Task pages remain, so the service did not close; check and release each one, then stop the service.\n')); return; }
       void service.close().catch(error => { process.stderr.write(error.message + '\n'); process.exitCode = 1; });
     });
     await service.closed;
@@ -39,14 +51,14 @@ async function main() {
     const chunks = [];
     for await (const chunk of process.stdin) {
       bytes += chunk.length;
-      if (bytes > MAX_REQUEST) throw new Error('请求超过64 KiB。');
+      if (bytes > MAX_REQUEST) throw new Error(tr('请求超过64 KiB。', 'The request exceeds 64 KiB.'));
       chunks.push(chunk);
     }
     request = JSON.parse(Buffer.concat(chunks).toString());
-    if (!request || typeof request !== 'object' || Array.isArray(request)) throw new Error('需要JSON对象。');
-    if ('controlToken' in request) throw new Error('stdin不能携带控制凭证；本人控制操作使用--control。');
+    if (!request || typeof request !== 'object' || Array.isArray(request)) throw new Error(tr('需要JSON对象。', 'Needs a JSON object.'));
+    if ('controlToken' in request) throw new Error(tr('stdin不能携带控制凭证；本人控制操作使用--control。', 'stdin cannot carry the control token; use --control for owner control actions.'));
     if (args[0] === '--control') request.controlToken = JSON.parse(await readFile(join(home, 'control.json'), 'utf8')).token;
-  } else throw new Error('不支持的参数；运行shifu web help。');
+  } else throw new Error(tr('不支持的参数；运行shifu web help。', 'Unsupported arguments; run shifu web help.'));
   const response = await call(home, request);
   console.log(JSON.stringify(response));
   if (!response.ok) process.exitCode = 1;

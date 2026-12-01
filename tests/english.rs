@@ -44,6 +44,22 @@ fn an_english_mac_gets_english_from_the_cli_and_the_session_note() {
     let sent = fs::read_to_string(home.join("sent.txt")).unwrap();
     assert!(sent.contains("(from claude-a) please review"), "{sent}");
 
+    // A long message is queued as a one-line pointer to its file: English, and short enough to type. Queuing needs
+    // the conversation's native session.
+    let record_path = home.join("agents/codex-b.json");
+    let mut codex: Value = serde_json::from_str(&fs::read_to_string(&record_path).unwrap()).unwrap();
+    codex["session_id"] = json!("s-b");
+    fs::write(&record_path, codex.to_string()).unwrap();
+    let long = format!("Please review the 0.4.12 notes and every link in them. {}", "More detail. ".repeat(60));
+    cli(&["tell", "codex-b", "--queue", "--id", "long-1", &long]);
+    let queued = fs::read_dir(home.join("inbox/codex-b")).unwrap().filter_map(|e| e.ok())
+        .map(|e| e.path()).find(|p| p.extension().is_some_and(|x| x == "json") && p.to_string_lossy().contains("long-1"))
+        .expect("the queued message");
+    let record: Value = serde_json::from_str(&fs::read_to_string(&queued).unwrap()).unwrap();
+    let pointer = record["text"].as_str().unwrap();
+    assert!(pointer.starts_with("Please review") && pointer.ends_with("; read it first)"), "{pointer}");
+    assert!(pointer.chars().count() < 200 && !has_cjk(pointer), "{} characters: {pointer}", pointer.chars().count());
+
     let mut hook = Command::new(env!("CARGO_BIN_EXE_shifu"));
     hook.args(["hook", "claude", "SessionStart"]).env("SHIFU_HOME", &home).env("SHIFU_ID", "claude-a")
         .env_remove("TMUX").env_remove("TMUX_PANE")

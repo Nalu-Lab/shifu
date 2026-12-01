@@ -57,6 +57,11 @@ fn text_width(s: &str) -> usize {
 }
 
 /// 按显示宽度截断，超出时末尾放 `…`。
+/// The keys hint at the bottom. The English one fits the sidebar's default width whole (tmux::SIDEBAR_WIDTH),
+/// so no key loses its action; the Chinese one was written for it and ends with what may be cut.
+const FOOTER: &str = "⏎ 跳  v 右  b 下  u 拆  n 新建  右键 更多";
+const FOOTER_EN: &str = "⏎ go v right b down u own n new";
+
 pub fn fit(s: &str, max: usize) -> String {
     if text_width(s) <= max {
         return s.to_string();
@@ -261,7 +266,7 @@ impl App {
         let footer = match (&self.pending_kill, &self.notice) {
             (Some((name, _)), _) => Line::styled(fit(&crate::trf!("再按 X 关闭 {name}", "Press X again to close {name}"), width as usize), Style::default().fg(Color::Yellow)),
             (None, Some((msg, _))) => Line::styled(fit(msg, width as usize), Style::default().fg(Color::Red)),
-            _ => Line::styled(fit(crate::lang::tr("⏎ 跳  v 右  b 下  u 拆  n 新建  右键 更多", "⏎ go  v right  b down  u own  n new  right-click more"), width as usize), Style::default().fg(Color::DarkGray)),
+            _ => Line::styled(fit(crate::lang::tr(FOOTER, FOOTER_EN), width as usize), Style::default().fg(Color::DarkGray)),
         };
         View { lines, offset, waiting, footer }
     }
@@ -511,6 +516,13 @@ mod cursor_tests {
             label: None,
         };
         Item { entry: Entry { agent, status: Status::Running, window: window.map(str::to_string) }, branch: None }
+    }
+
+    #[test]
+    fn the_english_keys_hint_fits_the_sidebar() {
+        let width: usize = crate::tmux::SIDEBAR_WIDTH.parse().unwrap();
+        assert!(text_width(FOOTER_EN) <= width, "{} columns", text_width(FOOTER_EN));
+        assert_eq!(fit(FOOTER_EN, width), FOOTER_EN);
     }
 
     #[test]

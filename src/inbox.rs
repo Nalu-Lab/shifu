@@ -61,9 +61,21 @@ pub struct Input {
 const TYPED_LIMIT: usize = 200;
 
 fn pointer(text: &str, file: &Path) -> String {
+    pointer_in(text, file, crate::lang::english())
+}
+
+/// The one-line pointer in either language. It stays under `TYPED_LIMIT` (it is typed into the composer and
+/// matched there): the quoted start of the message gets what the note and the path leave, up to 60 characters.
+fn pointer_in(text: &str, file: &Path, english: bool) -> String {
     let first = text.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or("");
-    let head: String = first.chars().take(60).collect();
-    crate::trf!("{head}…（全文在 {}，先读完再处理）", "{head}… (full text in {}; read all of it before acting)", file.display())
+    let note = if english {
+        format!("… (full text: {}; read it first)", file.display())
+    } else {
+        format!("…（全文在 {}，先读完再处理）", file.display())
+    };
+    let room = TYPED_LIMIT.saturating_sub(note.chars().count() + 1).min(60);
+    let head: String = first.chars().take(room).collect();
+    format!("{head}{note}")
 }
 
 /// What the sender wrote, whether it was typed or saved to a file.
@@ -931,6 +943,18 @@ pub fn acknowledge(home: &Path, agent: &Agent, prompt: &str) -> Res<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_pointer_fits_the_typed_limit_in_both_languages() {
+        let long = format!("Please review the release notes for 0.4.12 and check every link. {}", "detail ".repeat(100));
+        let file = Path::new("/Users/someone/.shifu/app/inbox/codex-nalu-dev/full/tell-13549-1796106239871254000.md");
+        for english in [false, true] {
+            let p = pointer_in(&long, file, english);
+            assert!(p.chars().count() < TYPED_LIMIT, "{} characters: {p}", p.chars().count());
+            assert!(p.starts_with("Please review") && p.contains(&*file.to_string_lossy()), "{p}");
+        }
+        assert!(pointer_in(&long, file, true).ends_with("; read it first)"));
+    }
 
     #[test]
     fn quiet_history_wakes_for_changed_receipts_and_a_bad_inbox_is_isolated() {
