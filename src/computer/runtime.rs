@@ -357,24 +357,149 @@ fn save_screenshot(response: &mut Value, home: &Path) -> Result<(), String> {
     };
     let directory = home.join("screenshots");
     private_dir(&directory)?;
-    let stamp = SystemTime::now().duration_since(UNIX_EPOCH).map_err(|e| e.to_string())?.as_nanos();
-    let path = directory.join(format!("{stamp}.{extension}"));
-    let file = private_file(&path).map_err(|e| e.to_string())?;
-    let mut decode = Command::new("/usr/bin/base64").arg("-D").stdin(Stdio::piped()).stdout(file).stderr(Stdio::piped())
-        .spawn().map_err(|e| e.to_string())?;
-    decode.stdin.take().unwrap().write_all(encoded.as_bytes()).map_err(|e| e.to_string())?;
-    let result = decode.wait_with_output().map_err(|e| e.to_string())?;
-    if !result.status.success() { return Err(crate::lang::tr("截图解码失败", "Decoding the screenshot failed").into()); }
+    // Decoded here, not by a `base64` child: nothing to deadlock on, and no file at all for bad data.
+    let bytes = decode_base64(encoded).ok_or_else(|| crate::lang::tr("截图解码失败", "Decoding the screenshot failed"))?;
+    let (path, mut file) = unique_file(&directory, extension)?;
+    if let Err(e) = file.write_all(&bytes).and_then(|()| file.sync_all()) {
+        let _ = fs::remove_file(&path);
+        return Err(e.to_string());
+    }
     let shot = response["result"]["screenshot"].as_object_mut().unwrap();
     shot.remove("data");
     shot.insert("path".into(), json!(path));
     Ok(())
 }
 
+/// A new private file in `directory`. The name carries the time, this process and a counter, so two
+/// screenshots saved in the same clock tick (macOS gives microseconds) never collide.
+fn unique_file(directory: &Path, extension: &str) -> Result<(PathBuf, File), String> {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let stamp = SystemTime::now().duration_since(UNIX_EPOCH).map_err(|e| e.to_string())?.as_nanos();
+    loop {
+        let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let path = directory.join(format!("{stamp}-{}-{n}.{extension}", std::process::id()));
+        match private_file(&path) {
+            Ok(file) => return Ok((path, file)),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e.to_string()),
+        }
+    }
+}
+
+/// Standard base64 (`+/`, `=` padding), whitespace ignored, as `base64 -D` reads it. `None` for anything else.
+fn decode_base64(text: &str) -> Option<Vec<u8>> {
+    fn value(c: u8) -> Option<u32> {
+        Some(match c {
+            b'A'..=b'Z' => c - b'A',
+            b'a'..=b'z' => c - b'a' + 26,
+            b'0'..=b'9' => c - b'0' + 52,
+            b'+' => 62,
+            b'/' => 63,
+            _ => return None,
+        } as u32)
+    }
+    let mut out = Vec::with_capacity(text.len() / 4 * 3);
+    let (mut acc, mut bits, mut padding) = (0u32, 0u32, 0usize);
+    for c in text.bytes().filter(|c| !c.is_ascii_whitespace()) {
+        if c == b'=' {
+            padding += 1;
+            continue;
+        }
+        if padding > 0 { return None; }
+        acc = (acc << 6) | value(c)?;
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push((acc >> bits) as u8);
+            acc &= (1 << bits) - 1;
+        }
+    }
+    // Leftover bits must be zero padding of a 2- or 3-byte tail; `=` only fills that tail to four characters.
+    let ok = acc == 0 && match bits { 0 => padding == 0, 2 => padding <= 1, 4 => padding == 0 || padding == 2, _ => false };
+    ok.then_some(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::json;
+
+    fn screenshot_home(name: &str) -> PathBuf {
+        let home = std::env::temp_dir().join(format!("shifu-shots-{}-{name}", std::process::id()));
+        let _ = fs::remove_dir_all(&home);
+        home
+    }
+
+    fn shots(home: &Path) -> Vec<PathBuf> {
+        fs::read_dir(home.join("screenshots")).map(|d| d.map(|e| e.unwrap().path()).collect()).unwrap_or_default()
+    }
+
+    #[test]
+    fn base64_decodes_like_the_system_tool() {
+        assert_eq!(decode_base64("aGVsbG8=").unwrap(), b"hello");
+        assert_eq!(decode_base64("aGVsbG8").unwrap(), b"hello");
+        assert_eq!(decode_base64("aGk=\n").unwrap(), b"hi");
+        assert_eq!(decode_base64("aA==").unwrap(), b"h");
+        assert_eq!(decode_base64("").unwrap(), b"");
+        assert_eq!(decode_base64("YWJj").unwrap(), b"abc");
+        for bad in ["a", "aGk=x", "a===", "aGVsbG8!", "aB=="] {
+            assert_eq!(decode_base64(bad), None, "{bad}");
+        }
+        let all: Vec<u8> = (0..=255).collect();
+        let encoded = "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8gISIjJCUmJygpKissLS4vMDEyMzQ1Njc4OTo7PD0+P0BBQkNERUZHSElKS0xNTk9QUVJTVFVWV1hZWltcXV5fYGFiY2RlZmdoaWprbG1ub3BxcnN0dXZ3eHl6e3x9fn+AgYKDhIWGh4iJiouMjY6PkJGSk5SVlpeYmZqbnJ2en6ChoqOkpaanqKmqq6ytrq+wsbKztLW2t7i5uru8vb6/wMHCw8TFxsfIycrLzM3Oz9DR0tPU1dbX2Nna29zd3t/g4eLj5OXm5+jp6uvs7e7v8PHy8/T19vf4+fr7/P3+/w==";
+        assert_eq!(decode_base64(encoded).unwrap(), all);
+    }
+
+    #[test]
+    fn screenshots_saved_at_once_each_get_their_own_file() {
+        let home = screenshot_home("concurrent");
+        let saved: Vec<(Value, String)> = std::thread::scope(|scope| {
+            let workers: Vec<_> = (0..16).map(|i| {
+                let home = &home;
+                scope.spawn(move || {
+                    let data = format!("shot number {i}");
+                    let encoded = json!({"result":{"screenshot":{"format":"png","data":b64(data.as_bytes())}}});
+                    let mut response = encoded;
+                    save_screenshot(&mut response, home).unwrap();
+                    (response, data)
+                })
+            }).collect();
+            workers.into_iter().map(|w| w.join().unwrap()).collect()
+        });
+        let mut paths: Vec<String> = Vec::new();
+        for (response, data) in saved {
+            let shot = &response["result"]["screenshot"];
+            assert!(shot["data"].is_null());
+            let path = shot["path"].as_str().unwrap().to_string();
+            assert_eq!(fs::read(&path).unwrap(), data.as_bytes());
+            paths.push(path);
+        }
+        paths.sort();
+        paths.dedup();
+        assert_eq!(paths.len(), 16);
+        let _ = fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn an_undecodable_screenshot_leaves_no_file_behind() {
+        let home = screenshot_home("bad");
+        let mut response = json!({"result":{"screenshot":{"format":"png","data":"not base64 at all!"}}});
+        assert!(save_screenshot(&mut response, &home).is_err());
+        assert!(shots(&home).is_empty(), "{:?}", shots(&home));
+        let _ = fs::remove_dir_all(&home);
+    }
+
+    fn b64(bytes: &[u8]) -> String {
+        const ABC: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        let mut out = String::new();
+        for chunk in bytes.chunks(3) {
+            let n = chunk.iter().enumerate().fold(0u32, |n, (i, b)| n | (*b as u32) << (16 - 8 * i));
+            for i in 0..4 {
+                out.push(if i <= chunk.len() { ABC[(n >> (18 - 6 * i) & 63) as usize] as char } else { '=' });
+            }
+        }
+        out
+    }
 
     #[test]
     fn accepted_stdin_survives_json_escaping() {

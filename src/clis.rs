@@ -9,7 +9,7 @@
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::RwLock;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 // Which agents exist, their names, programs and install pages: `agents_spec::AGENTS`, in the picker's order.
 
@@ -100,31 +100,22 @@ pub fn parse_shell_output(out: &str) -> Option<String> {
 /// fails, prints no PATH, or takes longer than `timeout` (it is killed). Runs rc files, so call it off the UI thread.
 pub fn login_shell_path(shell: &str, timeout: Duration) -> Option<String> {
     let script = format!("printf '%s%s%s' '{START}' \"$PATH\" '{END}'");
-    let mut child = Command::new(shell)
+    let mut command = Command::new(shell);
+    command
         .args(["-ilc", &script])
         .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
         // Some rc files only skip their interactive extras (prompts, auto-updates) for a dumb terminal.
-        .env("TERM", "dumb")
-        .spawn()
-        .ok()?;
-    let started = Instant::now();
-    loop {
-        match child.try_wait() {
-            Ok(Some(_)) => break,
-            Ok(None) if started.elapsed() < timeout => std::thread::sleep(Duration::from_millis(20)),
-            _ => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return None;
-            }
-        }
-    }
-    let mut out = String::new();
-    std::io::Read::read_to_string(child.stdout.as_mut()?, &mut out).ok()?;
-    parse_shell_output(&out)
+        .env("TERM", "dumb");
+    // Both streams are read while the shell runs, so a chatty rc file cannot fill a pipe and stall it.
+    // No own process group: an interactive shell may want the terminal's foreground.
+    let limits = crate::subprocess::Limits { timeout, max_bytes: SHELL_OUTPUT_LIMIT, own_group: false };
+    let out = crate::subprocess::run(&mut command, &limits).ok()?;
+    out.status?;
+    parse_shell_output(&String::from_utf8_lossy(&out.stdout))
 }
+
+/// What is kept of a login shell's output; an rc file printing more than this hides the PATH (`None`).
+const SHELL_OUTPUT_LIMIT: usize = 4 * 1024 * 1024;
 
 /// `path` is a file this user may run (symlinks followed).
 pub fn is_executable(path: &Path) -> bool {
@@ -421,6 +412,7 @@ pub fn agent_path() -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::Instant;
 
     #[test]
     fn sign_in_is_read_only_from_the_files_each_cli_keeps() {
@@ -535,6 +527,19 @@ mod tests {
         assert_eq!(login_shell_path(&hung.to_string_lossy(), Duration::from_millis(300)), None);
         assert!(started.elapsed() < Duration::from_secs(5));
         std::fs::remove_file(&hung).unwrap();
+    }
+
+    #[test]
+    fn a_shell_that_prints_more_than_a_pipe_holds_still_answers() {
+        use std::os::unix::fs::PermissionsExt;
+        let chatty = std::env::temp_dir().join(format!("shifu-chatty-shell-{}", std::process::id()));
+        // 256 KiB of rc-file noise on each stream before the PATH, far past any pipe buffer.
+        std::fs::write(&chatty, format!("#!/bin/sh\nhead -c 262144 /dev/zero | tr '\\0' x >&2\nhead -c 262144 /dev/zero | tr '\\0' x\nprintf '%s' '{START}/chatty/bin{END}'\n")).unwrap();
+        std::fs::set_permissions(&chatty, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let started = Instant::now();
+        assert_eq!(login_shell_path(&chatty.to_string_lossy(), Duration::from_secs(5)).as_deref(), Some("/chatty/bin"));
+        assert!(started.elapsed() < Duration::from_secs(4));
+        std::fs::remove_file(&chatty).unwrap();
     }
 
     #[test]
