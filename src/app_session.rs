@@ -81,8 +81,19 @@ pub(crate) fn read_bounded_record(path: &Path, limit: usize, too_large: &'static
     Ok(bytes)
 }
 
-/// Publish one complete version, even when multiple threads save in the same directory.
+/// Publish one complete version, even when multiple threads save in the same directory. A reader sees the old
+/// file or the new one, never part of one. An existing file keeps its mode.
 pub fn write_atomic(dest: &Path, text: &str) -> Result<(), String> {
+    write_atomic_mode(dest, text, None)
+}
+
+/// `write_atomic` for a file only its owner may read (credentials): the new version is `0600` from its first byte,
+/// whatever mode the old one had.
+pub fn write_atomic_private(dest: &Path, text: &str) -> Result<(), String> {
+    write_atomic_mode(dest, text, Some(0o600))
+}
+
+fn write_atomic_mode(dest: &Path, text: &str, forced: Option<u32>) -> Result<(), String> {
     use std::fs::{self, OpenOptions, Permissions};
     use std::io::{ErrorKind, Write};
     use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
@@ -91,6 +102,7 @@ pub fn write_atomic(dest: &Path, text: &str) -> Result<(), String> {
     static NEXT_TEMP: AtomicU64 = AtomicU64::new(0);
     let parent = dest.parent().ok_or_else(|| format!("missing parent for {}", dest.display()))?;
     let mode = match dest.symlink_metadata() {
+        _ if forced.is_some() => forced,
         Ok(meta) if meta.is_file() => Some(meta.permissions().mode() & 0o777),
         Ok(_) => None,
         Err(e) if e.kind() == ErrorKind::NotFound => None,
@@ -397,8 +409,8 @@ fn path_env() -> Vec<String> {
 
 fn write_conf(cfg: &Config) -> Res<()> {
     std::fs::create_dir_all(&cfg.home).map_err(|e| format!("create {} failed: {e}", cfg.home.display()))?;
-    let path = cfg.home.join("tmux.conf");
-    std::fs::write(&path, conf_text()).map_err(|e| format!("write {} failed: {e}", path.display()))
+    // Whole or not at all: a tmux server another launch is starting at this moment may be reading it.
+    write_atomic(&cfg.home.join("tmux.conf"), &conf_text())
 }
 
 /// Starts the session (and the tmux server if it is not running) and records pane/window ids on the agent file.
@@ -426,13 +438,19 @@ fn start_session_locked(tmux: &Tmux, record: &Agent, launch: &str) -> Res<()> {
 }
 
 
-/// The shared library writes Claude's hooks file; the app adds its `statusLine` to it (APP-SPEC-B3).
+/// The shared library writes the agent's hooks file. Claude's gets the app's `statusLine` too (APP-SPEC-B3), in the
+/// same single write: a Claude starting meanwhile reads the file with both or with the previous version, never the
+/// hooks without the status line.
 fn write_settings(cfg: &Config, kind: Kind) -> Res<String> {
-    let path = write_claude_hooks(kind, &cfg.shifu_bin)?;
-    if kind == Kind::Claude {
-        statusline::install(cfg, &path)?;
+    if kind != Kind::Claude {
+        return write_claude_hooks(kind, &cfg.shifu_bin);
     }
-    Ok(path)
+    let path = crate::agent::shifu_home().join("claude-hooks.json");
+    let mut settings = crate::launch::claude_hooks_json(&cfg.shifu_bin);
+    statusline::install(cfg, &mut settings)?;
+    let text = serde_json::to_string_pretty(&settings).map_err(|e| e.to_string())?;
+    write_atomic(&path, &text)?;
+    Ok(path.to_string_lossy().to_string())
 }
 
 /// `kind` is `claude`, `codex`, or any other program name. Returns the agent's name.
@@ -757,6 +775,21 @@ mod tests {
         assert_eq!(text.unwrap_err().kind(), std::io::ErrorKind::InvalidData);
         assert!(fs::metadata(&pipe).unwrap().file_type().is_fifo());
         fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_private_save_is_owner_only_even_over_a_readable_file() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("shifu-private-write-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("keys.json");
+        std::fs::write(&path, "old").unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        write_atomic_private(&path, "new").unwrap();
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        let text = std::fs::read_to_string(&path).unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!((mode, text.as_str()), (0o600, "new"));
     }
 
     #[test]

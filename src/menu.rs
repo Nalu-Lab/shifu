@@ -38,14 +38,16 @@ pub fn load_recent() -> Res<Vec<String>> {
     }
 }
 
-/// `shifu new` 成功后调用。原子写入，和 agent 文件一样。
+/// `shifu new` 成功后调用。读、改、写在 recent.json 所在目录的锁里做，两个同时开的对话不会互相吞掉记录；
+/// 写入是原子的，读的人不会读到半个文件。
 pub fn record_recent(dir: &str) -> Res<()> {
-    let list = push_recent(&load_recent().unwrap_or_default(), dir);
     let path = recent_path();
-    let tmp = path.with_extension(format!("json.{}.tmp", std::process::id()));
+    let home = shifu_home();
+    std::fs::create_dir_all(&home).map_err(|e| crate::trf!("创建 {} 失败: {e}", "Creating {} failed: {e}", home.display()))?;
+    let _lock = crate::agent::lock_in(&home)?;
+    let list = push_recent(&load_recent().unwrap_or_default(), dir);
     let text = serde_json::to_string_pretty(&list).map_err(|e| crate::trf!("序列化失败: {e}", "Could not serialize: {e}"))?;
-    std::fs::write(&tmp, text).map_err(|e| crate::trf!("写 {} 失败: {e}", "Could not write {}: {e}", tmp.display()))?;
-    std::fs::rename(&tmp, &path).map_err(|e| crate::trf!("改名到 {} 失败: {e}", "Could not rename to {}: {e}", path.display()))
+    crate::app_session::write_atomic(&path, &text).map_err(|e| crate::trf!("写 {} 失败: {e}", "Could not write {}: {e}", path.display()))
 }
 
 fn base_name(dir: &str) -> &str {

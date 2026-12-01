@@ -77,7 +77,7 @@
   - 已经存了 `agent_permissions`：照用。
   - 没存，但目录里已经有东西（对话记录、`settings.json`、`shell-path` 缓存、任务等，旧版运行过就会有）：说明用过旧版，而旧版没存设置时就是免确认，于是写入 `agent_permissions: "bypass"`，以后也不问。
   - 目录不存在或是空的（隐藏文件不算）：全新安装，写入 `permissions_ask: true`，之后读到它就按 `own` 并等窗口来问；回答后删掉这个标记。标记写好以后，引导、缓存、对话记录再往目录里写东西，也不会被误当成老用户。
-  - `settings.json` 读不出来：按以前的免确认，不覆盖那个文件。
+  - `settings.json` 读不出来（读不了、不是 JSON、不是对象），或 `agent_permissions` 是不认识的值：按 `own` 启动，不覆盖那个文件（12-01 起；之前按免确认）。坏掉的文件不算同意全权。
 - 终端版（`~/.shifu`）同样处理，`shifu new` 在写任何文件之前先判断；`~/.shifu` 里只有 App 的 `app/` 目录不算用过终端版。
 
 ## 第 6 阶段：准备情况清单（已完成，分支 `improve/firstrun`）

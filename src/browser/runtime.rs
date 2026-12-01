@@ -75,6 +75,26 @@ fn node_license(bin: &Path) -> Option<PathBuf> {
 /// Node's LICENSE. An existing runtime is kept in `backups/` until the new one is in place. npm's output goes to
 /// stderr, so stdout stays one JSON answer.
 pub(super) fn install() -> Result<Value, String> {
+    let home = home()?;
+    private_dir(&home)?;
+    let _lock = crate::agent::lock_in(&home)?;
+    install_locked()
+}
+
+/// Installs under `home`'s lock unless `ready` says the runtime is there, checked again once the lock is held: a
+/// concurrent first use that waited gets the runtime the other one put in place, instead of a second `npm ci` into
+/// the same folders.
+fn install_once(home: &Path, ready: impl Fn() -> bool, install: impl FnOnce() -> Result<Value, String>) -> Result<Value, String> {
+    private_dir(home)?;
+    let _lock = crate::agent::lock_in(home)?;
+    if ready() {
+        return Ok(json!({"ok":true}));
+    }
+    install()
+}
+
+/// `install` for a caller that holds `home`'s lock.
+fn install_locked() -> Result<Value, String> {
     let Some((node_src, npm)) = system_node() else {
         return Ok(json!({"ok":false,"error":{"code":"node_missing","message":needs_node()}}));
     };
@@ -198,7 +218,8 @@ pub(super) fn call(request: &Request) -> Result<Value, String> {
         if std::env::var_os("SHIFU_BROWSER_RUNTIME").is_some() || std::env::var_os("SHIFU_BROWSER_NODE").is_some() {
             return Ok(json!({"ok":false,"error":{"code":"runtime_missing","message":crate::lang::tr("SHIFU_BROWSER_RUNTIME / SHIFU_BROWSER_NODE 指向的运行时不存在", "The runtime SHIFU_BROWSER_RUNTIME / SHIFU_BROWSER_NODE points to does not exist")}}));
         }
-        let installed = install()?;
+        // Several first commands at once (parallel agents): one installs, the others wait for it and use its runtime.
+        let installed = install_once(&home, || node.is_file() && cli.is_file(), install_locked)?;
         if installed["ok"] != true {
             return Ok(json!({"ok":false,"error":{"code":"runtime_missing","message":installed["error"]["message"]}}));
         }
@@ -310,7 +331,7 @@ pub(super) fn call(request: &Request) -> Result<Value, String> {
     let ok = status.success() && raw["isError"] != true && raw["result"]["isError"] != true;
     normalize_files(&mut raw, &workspace);
     if request.args[0] == "screenshot"
-        && let Some(path) = screenshot_path(&raw, &workspace)
+        && let Some(path) = screenshot_path(&raw, &workspace, &args)
     {
         raw["screenshot"] = json!({"path":path});
     }
@@ -449,12 +470,45 @@ fn normalize_files(value: &mut Value, base: &Path) {
     }
 }
 
-fn screenshot_path(raw: &Value, base: &Path) -> Option<PathBuf> {
+/// The screenshot file named in the result's last Markdown link, reported only when it is where a screenshot can be:
+/// inside the session's `.playwright-cli/` (the same rule as `normalize_files`), or exactly the `--filename` this
+/// command asked for. Any other path (`..`, another absolute path, link text a page put in the result) is not
+/// reported as the screenshot.
+fn screenshot_path(raw: &Value, base: &Path, args: &[String]) -> Option<PathBuf> {
     let result = raw["result"].as_str()?;
     let (_, link) = result.rsplit_once("](")?;
     let (file, _) = link.rsplit_once(')')?;
-    let path = absolute(base, file);
-    path.is_file().then_some(path)
+    let in_workspace = file.starts_with(".playwright-cli/") && !Path::new(file).components().any(|c| c == Component::ParentDir);
+    let path = lexical(&absolute(base, file));
+    let asked = requested_filename(args).is_some_and(|asked| lexical(&asked) == path);
+    ((in_workspace || asked) && path.is_file()).then_some(path)
+}
+
+/// `path` with `.` and `..` resolved by name alone (no symlinks followed).
+fn lexical(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for c in path.components() {
+        match c {
+            Component::CurDir => {}
+            Component::ParentDir => { out.pop(); }
+            other => out.push(other),
+        }
+    }
+    out
+}
+
+/// The `--filename` among prepared `args` (already absolute, see `prepare_args`), before any `--`.
+fn requested_filename(args: &[String]) -> Option<PathBuf> {
+    let mut it = args.iter().take_while(|a| *a != "--");
+    while let Some(arg) = it.next() {
+        if arg == "--filename" {
+            return it.next().map(PathBuf::from);
+        }
+        if let Some(value) = arg.strip_prefix("--filename=") {
+            return Some(PathBuf::from(value));
+        }
+    }
+    None
 }
 
 #[cfg(test)]
@@ -473,6 +527,53 @@ mod tests {
         let mut traversal = json!({"file":".playwright-cli/../../private"});
         normalize_files(&mut traversal, Path::new("/private/session"));
         assert!(traversal["path"].is_null());
+    }
+
+    #[test]
+    fn a_screenshot_is_reported_only_inside_the_workspace_or_where_it_was_asked_for() {
+        let dir = std::env::temp_dir().join(format!("shifu-browser-shot-{}", std::process::id()));
+        let base = dir.join("session");
+        fs::create_dir_all(base.join(".playwright-cli")).unwrap();
+        fs::write(base.join(".playwright-cli/page.png"), b"png").unwrap();
+        fs::write(dir.join("secret.png"), b"png").unwrap();
+        fs::write(dir.join("asked.png"), b"png").unwrap();
+        let result = |file: &str| json!({"result": format!("### Result\n- [Screenshot of viewport]({file})")});
+        let none: [String; 1] = ["screenshot".into()];
+        assert_eq!(screenshot_path(&result(".playwright-cli/page.png"), &base, &none), Some(base.join(".playwright-cli/page.png")));
+        let secret = dir.join("secret.png");
+        for file in [secret.to_str().unwrap(), "../secret.png", ".playwright-cli/../../secret.png", "/etc/hosts"] {
+            assert_eq!(screenshot_path(&result(file), &base, &none), None, "{file}");
+        }
+        let asked = dir.join("asked.png");
+        let args = ["screenshot".to_string(), format!("--filename={}", asked.display())];
+        assert_eq!(screenshot_path(&result(asked.to_str().unwrap()), &base, &args), Some(asked.clone()));
+        assert_eq!(screenshot_path(&result(secret.to_str().unwrap()), &base, &args), None);
+        let split = ["screenshot".to_string(), "--filename".to_string(), asked.display().to_string()];
+        assert_eq!(screenshot_path(&result(asked.to_str().unwrap()), &base, &split), Some(asked.clone()));
+        // Reported relative to the session folder, it is still the file that was asked for.
+        assert_eq!(screenshot_path(&result("../asked.png"), &base, &split), Some(asked));
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn concurrent_first_uses_install_the_runtime_once() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let home = std::env::temp_dir().join(format!("shifu-browser-install-{}", std::process::id()));
+        let installed = AtomicUsize::new(0);
+        std::thread::scope(|scope| {
+            for _ in 0..8 {
+                scope.spawn(|| {
+                    let answer = install_once(&home, || installed.load(Ordering::SeqCst) > 0, || {
+                        std::thread::sleep(Duration::from_millis(50));
+                        installed.fetch_add(1, Ordering::SeqCst);
+                        Ok(json!({"ok":true}))
+                    }).unwrap();
+                    assert_eq!(answer["ok"], true);
+                });
+            }
+        });
+        assert_eq!(installed.load(Ordering::SeqCst), 1);
+        fs::remove_dir_all(&home).unwrap();
     }
 
     #[test]

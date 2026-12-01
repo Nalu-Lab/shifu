@@ -777,9 +777,22 @@ fn overlaps(cwd: &Path, base: &str, scope: &[String]) -> Res<Vec<(String, String
     Ok(found)
 }
 
-fn today(format: &str) -> Res<String> {
-    let out = Command::new("date").arg(format).output().map_err(|e| crate::trf!("无法取日期：{e}", "Could not get the date: {e}"))?;
-    Ok(String::from_utf8_lossy(&out.stdout).trim().to_owned())
+/// Today's local date as `YYYY-MM-DD` (`full`) or `MM-DD`. Read in-process: the `date` command it replaces could
+/// fail and leave an empty heading.
+fn today(full: bool) -> Res<String> {
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0);
+    local_day(now, full)
+}
+
+fn local_day(t: i64, full: bool) -> Res<String> {
+    let secs = t as libc::time_t;
+    // SAFETY: localtime_r fills the struct we own from a value we own, and returns null when it cannot.
+    let mut tm: libc::tm = unsafe { std::mem::zeroed() };
+    if unsafe { libc::localtime_r(&secs, &mut tm) }.is_null() {
+        return Err(crate::lang::tr("无法取日期", "Could not get the date").into());
+    }
+    let (month, day) = (tm.tm_mon + 1, tm.tm_mday);
+    Ok(if full { format!("{:04}-{month:02}-{day:02}", tm.tm_year as i64 + 1900) } else { format!("{month:02}-{day:02}") })
 }
 
 /// Where a heading carries its date: a full YYYY-MM-DD, or else a bare MM-DD. Returns the byte range and whether it is full.
@@ -801,7 +814,7 @@ fn insert_today(log: &str, text: &str) -> Res<String> {
     let mut offset = 0;
     for line in log.split_inclusive('\n') {
         if let (true, Some((a, b, full))) = (line.starts_with("## "), date_in(line)) {
-            let day = today(if full { "+%Y-%m-%d" } else { "+%m-%d" })?;
+            let day = today(full)?;
             let after = offset + line.len();
             if line[a..b] == day {
                 return Ok(format!("{}\n{text}{}", &log[..after], &log[after..]));
@@ -811,7 +824,7 @@ fn insert_today(log: &str, text: &str) -> Res<String> {
         }
         offset += line.len();
     }
-    Ok(format!("{}\n\n## {}\n\n{text}", log.trim_end(), today("+%m-%d")?))
+    Ok(format!("{}\n\n## {}\n\n{text}", log.trim_end(), today(false)?))
 }
 
 /// Moves every changelog.d/*.md note under today's heading in CHANGELOG.md and commits. Returns whether it did.
@@ -1040,5 +1053,22 @@ pub fn run(args: &[String]) -> Res<()> {
         "plan" => plan(&cwd, &args),
         "merge" => merge(&cwd, &args),
         _ => Err(crate::lang::tr("运行 shifu workspace help 查看命令。", "Run shifu workspace help to see the commands.").into()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn today_is_a_real_date_or_an_error() {
+        let full = today(true).unwrap();
+        let short = today(false).unwrap();
+        assert_eq!(full.len(), 10, "{full}");
+        assert!(full.ends_with(&short), "{full} {short}");
+        assert!(full.bytes().enumerate().all(|(i, b)| if i == 4 || i == 7 { b == b'-' } else { b.is_ascii_digit() }), "{full}");
+        assert!(local_day(i64::MAX, true).is_err());
+        let log = insert_today("# Log\n", "did a thing").unwrap();
+        assert!(log.ends_with(&format!("## {short}\n\ndid a thing")), "{log}");
     }
 }

@@ -202,15 +202,27 @@ fn install_antigravity_hooks(shifu: &str) -> Res<String> {
     };
     if let Some(text) = antigravity_config(&user, shifu)? {
         std::fs::create_dir_all(&dir).map_err(|e| crate::trf!("建 {} 失败: {e}", "Creating {} failed: {e}", dir.display()))?;
-        let backup = dir.join("hooks.json.before-shifu");
-        if !user.is_empty() && !backup.exists() {
-            std::fs::write(&backup, &user).map_err(|e| crate::trf!("备份 {} 失败: {e}", "Backing up {} failed: {e}", path.display()))?;
-        }
-        let tmp = dir.join(format!("hooks.json.shifu-{}.tmp", std::process::id()));
-        std::fs::write(&tmp, text).and_then(|_| std::fs::rename(&tmp, &path))
+        keep_first_backup(&dir.join("hooks.json.before-shifu"), &user, &path)?;
+        crate::app_session::write_atomic(&path, &text)
             .map_err(|e| crate::trf!("写 {} 失败: {e}", "Writing {} failed: {e}", path.display()))?;
     }
     Ok(path.to_string_lossy().to_string())
+}
+
+/// The user's own file as it was before Shifu first changed it, kept once: created only if there is none yet
+/// (`create_new`), so two launches at once cannot both write it; a failed write removes it, so no half copy stays.
+fn keep_first_backup(backup: &std::path::Path, user: &str, of: &std::path::Path) -> Res<()> {
+    use std::io::Write;
+    if user.is_empty() {
+        return Ok(());
+    }
+    let failed = |e: std::io::Error| crate::trf!("备份 {} 失败: {e}", "Backing up {} failed: {e}", of.display());
+    let mut file = match std::fs::OpenOptions::new().write(true).create_new(true).open(backup) {
+        Ok(file) => file,
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => return Ok(()),
+        Err(e) => return Err(failed(e)),
+    };
+    file.write_all(user.as_bytes()).inspect_err(|_| { let _ = std::fs::remove_file(backup); }).map_err(failed)
 }
 
 /// `<KIMI_CODE_HOME or ~/.kimi-code>/config.toml` gets Shifu's hooks, written only when they are missing or point at
@@ -229,12 +241,10 @@ fn install_kimi_hooks(shifu: &str) -> Res<String> {
         Err(e) => return Err(crate::trf!("读 {shown} 失败: {e}", "Reading {shown} failed: {e}")),
     };
     if let Some(text) = kimi_config(&user, shifu)? {
-        let backup = dir.join("config.toml.before-shifu");
-        if !user.is_empty() && !backup.exists() {
-            std::fs::write(&backup, &user).map_err(|e| crate::trf!("备份 {shown} 失败: {e}", "Backing up {shown} failed: {e}"))?;
-        }
         std::fs::create_dir_all(&dir).map_err(|e| crate::trf!("建 {} 失败: {e}", "Creating {} failed: {e}", dir.display()))?;
-        std::fs::write(&path, text).map_err(|e| crate::trf!("写 {shown} 失败: {e}", "Writing {shown} failed: {e}"))?;
+        keep_first_backup(&dir.join("config.toml.before-shifu"), &user, &path)?;
+        // Kimi reads it at start; another launch may be starting one right now.
+        crate::app_session::write_atomic(&path, &text).map_err(|e| crate::trf!("写 {shown} 失败: {e}", "Writing {shown} failed: {e}"))?;
     }
     Ok(path.to_string_lossy().to_string())
 }
