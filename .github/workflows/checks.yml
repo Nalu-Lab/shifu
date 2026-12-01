@@ -8,6 +8,8 @@ on:
 permissions:
   contents: read
 
+# Third-party actions are pinned to commits, with the release in a comment (docs/RELEASING.md, "Pinned actions").
+
 concurrency:
   group: checks-${{ github.ref }}
   cancel-in-progress: true
@@ -17,16 +19,18 @@ jobs:
     name: Background supervision with local fixtures
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - run: python3 tests/test_autopilot.py
+      # The update feed's ordering and downgrade guard (update-feed.yml runs update-manifest.py).
+      - run: python3 scripts/release/test_update_manifest.py
 
   cli:
     name: CLI (cargo test)
     runs-on: macos-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - run: rustup toolchain install stable --profile minimal && rustup default stable
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       # The terminal session tests drive a real, isolated tmux server.
       - run: brew install tmux
       - run: cargo test --locked
@@ -38,19 +42,19 @@ jobs:
       run:
         working-directory: app
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - run: rustup toolchain install stable --profile minimal && rustup default stable
-      - uses: actions/cache@v4
+      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
         with:
           path: target/remote-tools
           key: wasm-bindgen-0.2.130-${{ runner.os }}
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           workspaces: remote/crypto
       # The remote channel imports a WASM crypto module built from remote/crypto.
       - run: bash scripts/build-remote-crypto.sh
         working-directory: .
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: 22
           cache: npm
@@ -66,8 +70,8 @@ jobs:
       run:
         working-directory: web
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: 22
           cache: npm

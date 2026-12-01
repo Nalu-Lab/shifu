@@ -184,22 +184,33 @@ notarized=false
 [ "$notarize" = 1 ] && notarized=true
 built_by=local
 [ -n "${GITHUB_RUN_ID:-}" ] && built_by="GitHub Actions run $GITHUB_RUN_ID"
-cat > "$pkg/BUILD-INFO.json" <<JSON
-{
-  "release_version": "$version",
-  "release_tag": "$tag",
-  "source_commit": "$commit",
-  "source_tree": "$(git -C "$root" rev-parse 'HEAD^{tree}')",
-  "platform": "macOS-arm64",
-  "signature": "$signature",
-  "hardened_runtime": $([ "$identity" != - ] && echo true || echo false),
-  "notarized": $notarized,
-  "built_by": "$built_by",
-  "built_at_utc": "$(date -u +%Y-%m-%dT%H:%M:%SZ)",
-  "included": ["Shifu.app (with the matching CLI at Contents/Resources/bin/shifu and Computer Use helper at Contents/Resources/helpers)", "tmux at Contents/Resources/bin/tmux and bin/tmux (used when no tmux is installed)", "bin/shifu (optional, for terminal use)", "helpers/Shifu Computer Use.app", "scripts/autopilot.py", "public instructions and licenses"],
-  "external_runtimes": ["chosen agents", "Node/Pi for StepFun", "browser runtime for Browser Use"]
+hardened_runtime=false
+[ "$identity" != - ] && hardened_runtime=true
+# Written by json.dumps, so a tag or identity holding quotes or backslashes cannot break the JSON.
+SHIFU_INFO_VERSION="$version" SHIFU_INFO_TAG="$tag" SHIFU_INFO_COMMIT="$commit" \
+SHIFU_INFO_TREE="$(git -C "$root" rev-parse 'HEAD^{tree}')" SHIFU_INFO_SIGNATURE="$signature" \
+SHIFU_INFO_HARDENED="$hardened_runtime" SHIFU_INFO_NOTARIZED="$notarized" SHIFU_INFO_BUILT_BY="$built_by" \
+SHIFU_INFO_BUILT_AT="$(date -u +%Y-%m-%dT%H:%M:%SZ)" python3 - "$pkg/BUILD-INFO.json" <<'PY'
+import json, os, sys
+e = os.environ
+info = {
+    "release_version": e["SHIFU_INFO_VERSION"],
+    "release_tag": e["SHIFU_INFO_TAG"],
+    "source_commit": e["SHIFU_INFO_COMMIT"],
+    "source_tree": e["SHIFU_INFO_TREE"],
+    "platform": "macOS-arm64",
+    "signature": e["SHIFU_INFO_SIGNATURE"],
+    "hardened_runtime": e["SHIFU_INFO_HARDENED"] == "true",
+    "notarized": e["SHIFU_INFO_NOTARIZED"] == "true",
+    "built_by": e["SHIFU_INFO_BUILT_BY"],
+    "built_at_utc": e["SHIFU_INFO_BUILT_AT"],
+    "included": ["Shifu.app (with the matching CLI at Contents/Resources/bin/shifu and Computer Use helper at Contents/Resources/helpers)", "tmux at Contents/Resources/bin/tmux and bin/tmux (used when no tmux is installed)", "bin/shifu (optional, for terminal use)", "helpers/Shifu Computer Use.app", "scripts/autopilot.py", "public instructions and licenses"],
+    "external_runtimes": ["chosen agents", "Node/Pi for StepFun", "browser runtime for Browser Use"],
 }
-JSON
+with open(sys.argv[1], "w", encoding="utf-8") as fh:
+    json.dump(info, fh, ensure_ascii=False, indent=2)
+    fh.write("\n")
+PY
 
 (cd "$pkg" && find . -type f ! -name SHA256SUMS | sed 's#^\./##' | LC_ALL=C sort | tr '\n' '\0' | xargs -0 shasum -a 256 > SHA256SUMS)
 # SHA256SUMS lists the zip only, so `shasum -c SHA256SUMS` next to a downloaded zip keeps working; the updater

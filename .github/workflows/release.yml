@@ -6,21 +6,23 @@ on:
   push:
     tags: ['remote-v*']
 
-permissions:
-  contents: write
+# Nothing by default; the one job below gets only what it needs. Every action is pinned to a commit (docs/RELEASING.md).
+permissions: {}
 
 jobs:
   package:
     runs-on: macos-latest
+    permissions:
+      contents: write  # creates the draft release
     steps:
-      - uses: actions/checkout@v4
-      - run: rustup toolchain install stable --profile minimal --target wasm32-unknown-unknown && rustup default stable
-      - uses: actions/cache@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
-          path: target/remote-tools
-          key: wasm-bindgen-0.2.130-${{ runner.os }}
-      - uses: Swatinem/rust-cache@v2
-      - uses: actions/setup-node@v4
+          persist-credentials: false
+      - run: rustup toolchain install stable --profile minimal --target wasm32-unknown-unknown && rustup default stable
+      # No cached wasm-bindgen executable here: the desktop build (build-cache.py -> build-remote-crypto.sh) installs
+      # wasm-bindgen-cli with `cargo install --locked` into its own folder, from crates.io with checksums.
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: 22
           cache: npm
@@ -40,6 +42,9 @@ jobs:
           # to the self-signed certificate would cost every user their Computer Use permissions again.
           REQUIRE_NOTARIZATION: ${{ vars.SHIFU_REQUIRE_NOTARIZATION }}
         run: |
+          # The decoded .p12 and Apple's intermediate never outlive this step, whatever fails; the keychain and the
+          # API key are removed by the always-run step below.
+          trap 'rm -f "$RUNNER_TEMP/release.p12" "$RUNNER_TEMP/DeveloperIDG2CA.cer"' EXIT
           # With the five Apple secrets: Developer ID signature, hardened runtime, notarized and stapled
           # (docs/RELEASING.md). Otherwise one self-signed certificate for every release, so macOS keeps granted
           # permissions across updates; without that secret either the package is ad-hoc signed as before.
@@ -58,21 +63,32 @@ jobs:
           else echo 'No release certificate; building ad-hoc.'; exit 0; fi
           kc="$RUNNER_TEMP/release.keychain-db"
           kp=$(openssl rand -hex 16)
+          echo "::add-mask::$kp"
           security create-keychain -p "$kp" "$kc"
           security set-keychain-settings -lut 21600 "$kc"
           security unlock-keychain -p "$kp" "$kc"
-          printf '%s' "$p12" | base64 --decode > "$RUNNER_TEMP/release.p12"
+          ( umask 077; printf '%s' "$p12" | base64 --decode > "$RUNNER_TEMP/release.p12" )
           security import "$RUNNER_TEMP/release.p12" -k "$kc" -P "$pass" -T /usr/bin/codesign
           rm -f "$RUNNER_TEMP/release.p12"
           security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$kp" "$kc" >/dev/null
-          security list-keychains -d user -s "$kc" $(security list-keychains -d user | tr -d '"')
+          # The temporary keychain first, then the user's existing ones (one quoted path per line, may hold spaces).
+          keychains=("$kc")
+          while IFS= read -r k; do
+            k=${k#"${k%%[![:space:]]*}"}; k=${k#\"}; k=${k%\"}
+            if [ -n "$k" ]; then keychains+=("$k"); fi
+          done < <(security list-keychains -d user)
+          security list-keychains -d user -s "${keychains[@]}"
           if [ "$apple" -ne 5 ]; then
             echo "SHIFU_RELEASE_IDENTITY=Shifu Release Signing" >> "$GITHUB_ENV"
             exit 0
           fi
           # Apple's Developer ID intermediate, in case the .p12 does not carry it and the runner lacks it.
+          # Pinned by SHA-256: Developer ID Certification Authority (OU=G2), issued by Apple Root CA, valid to 2031-09-17.
+          g2ca_sha256=f16cd3c54c7f83cea4bf1a3e6a0819c8aaa8e4a1528fd144715f350643d2df3a
           if ! security find-certificate -c 'Developer ID Certification Authority' >/dev/null 2>&1; then
             curl -fsSL https://www.apple.com/certificateauthority/DeveloperIDG2CA.cer -o "$RUNNER_TEMP/DeveloperIDG2CA.cer"
+            got=$(shasum -a 256 "$RUNNER_TEMP/DeveloperIDG2CA.cer" | awk '{print $1}')
+            [ "$got" = "$g2ca_sha256" ] || { echo "::error::DeveloperIDG2CA.cer has SHA-256 $got, expected $g2ca_sha256; not importing it."; exit 1; }
             security import "$RUNNER_TEMP/DeveloperIDG2CA.cer" -k "$kc"
           fi
           identity=$(security find-identity -v -p codesigning "$kc" | sed -n 's/.*"\(Developer ID Application: .*\)"$/\1/p' | head -n 1)
@@ -99,8 +115,16 @@ jobs:
           # package is built as before, with no in-app update package: users of earlier versions are not offered it.
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+          REQUIRE_NOTARIZATION: ${{ vars.SHIFU_REQUIRE_NOTARIZATION }}
         run: |
-          [ -n "$TAURI_SIGNING_PRIVATE_KEY" ] || echo '::warning::No TAURI_SIGNING_PRIVATE_KEY secret: this release has no in-app update package.'
+          if [ -z "$TAURI_SIGNING_PRIVATE_KEY" ]; then
+            # A required-notarized release without the update package would leave installed apps on their version.
+            if [ "$REQUIRE_NOTARIZATION" = true ]; then
+              echo '::error::SHIFU_REQUIRE_NOTARIZATION is true but the TAURI_SIGNING_PRIVATE_KEY secret is missing; refusing to build a release without the in-app update package.'
+              exit 1
+            fi
+            echo '::warning::No TAURI_SIGNING_PRIVATE_KEY secret: this release has no in-app update package.'
+          fi
           bash scripts/release/package.sh "$GITHUB_REF_NAME"
       - name: Check the package
         run: |
@@ -150,11 +174,11 @@ jobs:
           # The updater package is the same app as the zip's.
           diff -r updater-check/Shifu.app check/Shifu-remote-v*-apple-silicon/Shifu.app
           python3 ../../scripts/release/update-manifest.py check --tag "$GITHUB_REF_NAME" --manifest latest.json --package "$tarball"
-      - name: Remove the signing keychain and API key
+      - name: Remove the signing keychain, certificate and API key
         if: always()
         run: |
           security delete-keychain "$RUNNER_TEMP/release.keychain-db" 2>/dev/null || true
-          rm -f "$RUNNER_TEMP"/AuthKey_*.p8
+          rm -f "$RUNNER_TEMP"/AuthKey_*.p8 "$RUNNER_TEMP/release.p12" "$RUNNER_TEMP/DeveloperIDG2CA.cer"
       - name: Create draft release
         env:
           GH_TOKEN: ${{ github.token }}
@@ -163,8 +187,11 @@ jobs:
           out=target/release-package.noindex
           # The in-app update package and latest.json go up with the zip; update-feed.yml offers them to the app
           # once this draft is published.
-          updater=$(ls "$out"/Shifu-remote-v*-apple-silicon.app.tar.gz "$out"/Shifu-remote-v*-apple-silicon.app.tar.gz.sig "$out"/latest.json 2>/dev/null || true)
+          updater=()
+          for f in "$out"/Shifu-remote-v*-apple-silicon.app.tar.gz "$out"/Shifu-remote-v*-apple-silicon.app.tar.gz.sig "$out"/latest.json; do
+            if [ -f "$f" ]; then updater+=("$f"); fi
+          done
           gh release create "$GITHUB_REF_NAME" --draft --prerelease \
             --title "Shifu $version Preview" \
             --notes "Built in GitHub Actions from $GITHUB_SHA (run $GITHUB_RUN_ID). Edit these notes, then publish: Chinese, a line with ---, then English; the app's update card shows the half in the menu language. See docs/UPDATES.md for what changed." \
-            "$out"/Shifu-remote-v*-apple-silicon.zip "$out"/SHA256SUMS $updater
+            "$out"/Shifu-remote-v*-apple-silicon.zip "$out"/SHA256SUMS "${updater[@]}"
