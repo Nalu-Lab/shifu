@@ -1,0 +1,2 @@
+- 没设 `SHIFU_HOME` 时（比如在普通终端里直接运行 `shifu`），命令行也会跟随 App 记下的系统语言；以前英文系统上它一直是中文。
+- With `SHIFU_HOME` unset (running `shifu` from an ordinary terminal), the CLI now follows the system language the app recorded; on an English Mac it used to stay Chinese.

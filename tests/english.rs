@@ -88,3 +88,20 @@ fn an_english_mac_gets_english_from_the_cli_and_the_session_note() {
     assert!(!has_cjk(&without_headings), "{context}");
     fs::remove_dir_all(&home).unwrap();
 }
+
+/// #244: with SHIFU_HOME unset the CLI starts in the terminal edition's home (`~/.shifu`), which records no language,
+/// and decides the language before switching to the app's home. It now follows what the app recorded.
+#[test]
+fn an_unset_shifu_home_still_follows_the_mac_s_language() {
+    let home = std::env::temp_dir().join(format!("shifu-english-unset-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&home);
+    fs::create_dir_all(home.join(".shifu/app")).unwrap();
+    shifu::lang::save_system_language(&home.join(".shifu/app"), "en-US").unwrap();
+    for args in [&["tell", "--help"][..], &["status", "--bogus"][..]] {
+        let out = Command::new(env!("CARGO_BIN_EXE_shifu")).args(args).env("HOME", &home).env_remove("SHIFU_HOME")
+            .env_remove("SHIFU_SOCKET").env_remove("TMUX").env_remove("TMUX_PANE").output().unwrap();
+        let text = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+        assert!(!has_cjk(&text), "{args:?}: {text}");
+    }
+    fs::remove_dir_all(&home).unwrap();
+}
