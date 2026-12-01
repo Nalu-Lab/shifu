@@ -185,8 +185,7 @@ async fn models_list(cfg: State<'_, Config>) -> Result<Vec<models::AgentModels>,
 
 #[tauri::command]
 fn agent_new(cfg: State<Config>, kind: String, cwd: String) -> Result<String, String> {
-    shifu::agents_spec::check_offered(&kind)?;
-    session::create_agent(&cfg, &kind, &cwd, None, None)
+    session::create_offered_agent(&cfg, &kind, &cwd, None, None)
 }
 
 /// Ends the agent and takes it off its task.

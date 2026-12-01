@@ -391,6 +391,21 @@ fn permission_words(spec: &AgentSpec, perms: Permissions) -> impl Iterator<Item 
 /// `claude_settings` is the file `write_claude_hooks` wrote for this kind: Claude's settings, the Pi extension,
 /// the opencode plugin (Kimi and Antigravity take none on the command line).
 pub fn agent_command(kind: Kind, command: &str, shifu: &str, claude_settings: &str, extra: &[String], perms: Permissions) -> String {
+    agent_command_with(kind, command, shifu, claude_settings, extra, perms, None)
+}
+
+/// `agent_command` with the user's agents (`<SHIFU_HOME>/agents.json`) already read: a launch that checked `command`
+/// against that list resolves it from the same list, so an entry removed in between cannot turn its id into a
+/// program name. `None` reads the file now.
+pub fn agent_command_with(
+    kind: Kind,
+    command: &str,
+    shifu: &str,
+    claude_settings: &str,
+    extra: &[String],
+    perms: Permissions,
+    users: Option<&[crate::user_agents::UserAgent]>,
+) -> String {
     let spec = match agents_spec::of_kind(kind) {
         Some(spec) => spec,
         None if command == "terminal" => {
@@ -399,7 +414,10 @@ pub fn agent_command(kind: Kind, command: &str, shifu: &str, claude_settings: &s
         }
         // A plain agent: its table row's program, an agents.json entry's command and args, or the command as given.
         None => {
-            let (program, own) = agents_spec::plain_launch(command);
+            let (program, own) = match users {
+                Some(users) => agents_spec::plain_launch_with(command, users),
+                None => agents_spec::plain_launch(command),
+            };
             let mut words = vec![sh_quote(&program)];
             words.extend(own.iter().chain(extra).map(|a| sh_quote(a)));
             return words.join(" ");
@@ -751,6 +769,16 @@ mod tests {
         assert_eq!(c.matches(" -c ").count(), 7);
         assert!(c.ends_with("hook codex SessionEnd\"}]}]' --dangerously-bypass-approvals-and-sandbox"));
         assert!(!c.contains("bypass-hook-trust"));
+    }
+
+    #[test]
+    fn a_checked_user_agent_launches_from_the_list_it_was_checked_against() {
+        use crate::user_agents::UserAgent;
+        let users = [UserAgent { id: "mybot".into(), label: "My Bot".into(), command: "/opt/my bot/run".into(), args: vec!["--foo".into()], install_url: None }];
+        // Whatever agents.json holds now (this test does not write one), the snapshot decides.
+        let c = agent_command_with(Kind::Other, "mybot", "/s", "", &[], Permissions::Bypass, Some(&users));
+        assert_eq!(c, "'/opt/my bot/run' '--foo'");
+        assert_eq!(agent_command_with(Kind::Other, "mybot", "/s", "", &[], Permissions::Bypass, Some(&[])), "'mybot'");
     }
 
     #[test]

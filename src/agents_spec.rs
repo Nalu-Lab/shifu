@@ -389,13 +389,22 @@ pub fn offered_with(kind: &str, users: &[crate::user_agents::UserAgent]) -> bool
     kind == "terminal" || AGENTS.iter().any(|s| s.id == kind || s.commands.contains(&kind)) || users.iter().any(|u| u.id == kind)
 }
 
-/// `offered_with` against the user's agents.json, as an error for the caller to pass on.
-pub fn check_offered(kind: &str) -> Result<(), String> {
+/// The user's agents (`<SHIFU_HOME>/agents.json`, read once) when the app may start `kind` (`offered_with`), for the
+/// launch to resolve `kind` from the same read (`launch::agent_command_with`). An error when it may not, including
+/// when `kind` was the id of an agents.json entry that is gone.
+pub fn offered_snapshot(kind: &str) -> Result<Vec<crate::user_agents::UserAgent>, String> {
     let (users, _) = crate::user_agents::load();
+    check_offered_in(kind, users)
+}
+
+fn check_offered_in(kind: &str, users: Vec<crate::user_agents::UserAgent>) -> Result<Vec<crate::user_agents::UserAgent>, String> {
     if offered_with(kind, &users) {
-        Ok(())
+        Ok(users)
     } else {
-        Err(crate::trf!("不认识的 Agent：{kind:?}", "Unknown agent: {kind:?}"))
+        Err(crate::trf!(
+            "不认识的 Agent {kind:?}，或它在 agents.json 里的条目已经没了",
+            "Unknown agent {kind:?}, or its agents.json entry is gone"
+        ))
     }
 }
 
@@ -474,5 +483,8 @@ mod tests {
             assert!(!offered_with(kind, &users), "{kind}");
         }
         assert!(!offered_with("mybot", &[]));
+        // The list that was checked is the list handed on for the launch.
+        assert_eq!(check_offered_in("mybot", users.to_vec()).unwrap(), users);
+        assert!(check_offered_in("mybot", Vec::new()).is_err());
     }
 }

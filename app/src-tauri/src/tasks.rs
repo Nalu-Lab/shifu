@@ -319,11 +319,10 @@ impl Tasks {
 
     /// New task in `project` with its first agent; becomes the current task.
     pub fn create(&self, cfg: &Config, project: &str, name: &str, kind: &str, pick: Pick) -> Res<Changed> {
-        shifu::agents_spec::check_offered(kind)?;
         let _held = self.guard();
         let project = canonical_dir(project)?;
         let mut file = Self::current_file(cfg)?;
-        let agent = session::create_agent(cfg, kind, &project, pick.model, pick.effort)?;
+        let agent = session::create_offered_agent(cfg, kind, &project, pick.model, pick.effort)?;
         let (name, auto_name) = match name.trim() {
             "" => (default_name(&file, &project), true),
             n => (n.to_string(), false),
@@ -351,11 +350,10 @@ impl Tasks {
     }
 
     pub fn add_agent(&self, cfg: &Config, task_id: &str, kind: &str, pick: Pick) -> Res<Changed> {
-        shifu::agents_spec::check_offered(kind)?;
         let _held = self.guard();
         let mut file = Self::current_file(cfg)?;
         let task = file.tasks.iter_mut().find(|t| t.id == task_id).ok_or_else(|| format!("no task {task_id}"))?;
-        let agent = session::create_agent(cfg, kind, &task.project, pick.model, pick.effort)?;
+        let agent = session::create_offered_agent(cfg, kind, &task.project, pick.model, pick.effort)?;
         task.agents.push(agent.clone());
         write(cfg, &file)?;
         Ok(Changed { file, agent: Some(agent) })

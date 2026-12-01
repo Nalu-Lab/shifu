@@ -3,7 +3,7 @@
 use crate::app_statusline as statusline;
 use crate::agent::{self, Agent, Kind, Res, now_secs};
 use crate::commands::write_claude_hooks;
-use crate::launch::{agent_command, model_flags, resume_command};
+use crate::launch::{agent_command, agent_command_with, model_flags, resume_command};
 use crate::menu::record_recent;
 use crate::status::Status;
 use crate::tmux::{Tmux, run_command};
@@ -466,8 +466,27 @@ pub fn create_agent(cfg: &Config, command: &str, cwd: &str, model: Option<&str>,
     create_agent_with(cfg, command, cwd, model, effort, &[])
 }
 
+/// `create_agent` for the app's pickers: only an agent the app offers (`agents_spec::offered_with`), resolved from the
+/// same read of agents.json it was checked against, so it runs the chosen entry or reports that the entry is gone.
+pub fn create_offered_agent(cfg: &Config, kind: &str, cwd: &str, model: Option<&str>, effort: Option<&str>) -> Res<String> {
+    let users = crate::agents_spec::offered_snapshot(kind)?;
+    create_agent_in(cfg, kind, cwd, model, effort, &[], Some(&users))
+}
+
 /// `create_agent`, with `extra` words passed on to the agent after the model flags (`shifu new … -- <extra>`).
 pub fn create_agent_with(cfg: &Config, command: &str, cwd: &str, model: Option<&str>, effort: Option<&str>, extra: &[String]) -> Res<String> {
+    create_agent_in(cfg, command, cwd, model, effort, extra, None)
+}
+
+fn create_agent_in(
+    cfg: &Config,
+    command: &str,
+    cwd: &str,
+    model: Option<&str>,
+    effort: Option<&str>,
+    extra: &[String],
+    users: Option<&[crate::user_agents::UserAgent]>,
+) -> Res<String> {
     check_pick("model", model)?;
     check_pick("effort", effort)?;
     let dir = Path::new(cwd).canonicalize().map_err(|e| format!("directory {cwd} unusable: {e}"))?;
@@ -497,7 +516,7 @@ pub fn create_agent_with(cfg: &Config, command: &str, cwd: &str, model: Option<&
     let started = write_settings(cfg, kind).and_then(|settings| {
         let mut flags = model_flags(kind, model, effort);
         flags.extend(extra.iter().cloned());
-        let launch = agent_command(kind, command, &cfg.shifu_bin, &settings, &flags, crate::launch::permissions());
+        let launch = agent_command_with(kind, command, &cfg.shifu_bin, &settings, &flags, crate::launch::permissions(), users);
         start_session(cfg, &record, &launch)
     });
     if let Err(e) = started {

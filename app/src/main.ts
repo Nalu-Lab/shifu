@@ -12,7 +12,7 @@ import { applyStoredTheme } from "./theme";
 import { ProgressPage } from "./progress";
 import { progressReader } from "./progressrefresh";
 import { EndNotices } from "./endnotices";
-import { getClis, onClisChange, pickArgs, pickFor, refreshClis, refreshModels, setClis } from "./models";
+import { getClis, onClisChange, pickArgs, pickFor, refreshClis, refreshModels, setClis, usableKind } from "./models";
 import {
   agentKill,
   agentResume,
@@ -298,7 +298,8 @@ async function main() {
       if (getCurrentId() === running.id && active) openedByUser(active);
       return;
     }
-    const kind = localStorage.getItem(ROLES[role].kindKey);
+    // A saved agent that is gone (its agents.json entry removed, the CLI uninstalled) is asked for again.
+    const kind = usableKind(getClis(), localStorage.getItem(ROLES[role].kindKey));
     if (kind) return startRole(role, kind);
     showAddAgentPopover(anchor, async (picked) => {
       localStorage.setItem(ROLES[role].kindKey, picked);
@@ -321,7 +322,7 @@ async function main() {
       localStorage.setItem(kindKey, kind);
       await focusAgent(task.id, name);
     };
-    const kind = localStorage.getItem(kindKey);
+    const kind = usableKind(getClis(), localStorage.getItem(kindKey));
     if (kind) await start(kind);
     else showAddAgentPopover(anchor, start, { agentsOnly: true });
   };
