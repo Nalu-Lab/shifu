@@ -52,7 +52,7 @@ pub fn current_window(tmux: &Tmux) -> Res<String> {
 
 /// 对名叫 `name` 的 agent 做 `action`；`page` 是当前页（窗口 id）。
 pub fn run(tmux: &Tmux, shifu: &str, action: Action, name: &str, page: &str) -> Res<()> {
-    let agent = agent::load(name)?.ok_or_else(|| format!("没有叫 {name} 的 agent"))?;
+    let agent = agent::load(name)?.ok_or_else(|| crate::trf!("没有叫 {name} 的 agent", "No agent named {name}"))?;
     match action {
         Action::Jump => jump(tmux, window_of(&agent, &tmux.panes()), &agent),
         Action::Right => join(tmux, &agent, &tmux.panes(), page, "-h"),
@@ -75,13 +75,13 @@ fn live<'a>(agent: &'a Agent, panes: &'a HashMap<String, PaneInfo>) -> Res<(&'a 
         .pane_id
         .as_deref()
         .and_then(|p| panes.get(p).map(|info| (p, info)))
-        .ok_or_else(|| format!("{} 的窗格已经没了", agent.name))
+        .ok_or_else(|| crate::trf!("{} 的窗格已经没了", "The pane of {} is gone", agent.name))
 }
 
 /// 跳到某个 agent：先选窗口再选窗格。`window` 是从 tmux 查到的，不是文件里存的。
 pub fn jump(tmux: &Tmux, window: Option<&str>, agent: &Agent) -> Res<()> {
     let (Some(window), Some(pane)) = (window, agent.pane_id.as_deref()) else {
-        return Err(format!("{} 的窗格已经没了", agent.name));
+        return Err(crate::trf!("{} 的窗格已经没了", "The pane of {} is gone", agent.name));
     };
     tmux.run(["select-window", "-t", window])?;
     tmux.run(["select-pane", "-t", pane])?;
@@ -97,11 +97,11 @@ fn restore_sidebar(tmux: &Tmux, sidebar: &str) -> Res<()> {
 fn join(tmux: &Tmux, agent: &Agent, panes: &HashMap<String, PaneInfo>, page: &str, direction: &str) -> Res<()> {
     let (pane, info) = live(agent, panes)?;
     if info.window_id == page {
-        return Err("已经在这一页了".to_string());
+        return Err(crate::lang::tr("已经在这一页了", "Already on this page").to_string());
     }
     let here = page_panes(panes, page);
     let Some((_, sidebar)) = here.first() else {
-        return Err(format!("{page} 这一页没有侧栏，不能并排"));
+        return Err(crate::trf!("{page} 这一页没有侧栏，不能并排", "Page {page} has no sidebar, so nothing can join it"));
     };
     let target = if here.len() > 1 { &here[here.len() - 1].1 } else { sidebar };
     tmux.run(["join-pane", direction, "-d", "-s", pane, "-t", target])?;
@@ -116,7 +116,7 @@ fn own(tmux: &Tmux, shifu: &str, agent: &Agent, panes: &HashMap<String, PaneInfo
     let (pane, info) = live(agent, panes)?;
     let neighbours = page_panes(panes, &info.window_id).iter().filter(|(index, id)| *index != 0 && id != pane).count();
     if neighbours == 0 {
-        return Err("已经是单独一页".to_string());
+        return Err(crate::lang::tr("已经是单独一页", "Already on its own page").to_string());
     }
     let new_window = tmux.run(["break-pane", "-d", "-P", "-F", "#{window_id}", "-s", pane])?;
     tmux.run(["set-option", "-w", "-t", &new_window, "allow-rename", "off"])?;
@@ -196,7 +196,7 @@ fn even(tmux: &Tmux, page: &str) -> Res<()> {
     let panes = tmux.panes();
     let here = page_panes(&panes, page);
     let Some((_, sidebar)) = here.first() else {
-        return Err(format!("{page} 这一页没有侧栏"));
+        return Err(crate::trf!("{page} 这一页没有侧栏", "Page {page} has no sidebar"));
     };
     let listing = tmux.run(["list-panes", "-t", page, "-F", "#{pane_id} #{pane_left} #{pane_top} #{pane_width} #{pane_height}"])?;
     let agents: Vec<Geometry> = parse_geometry(&listing).into_iter().filter(|g| g.pane != *sidebar).collect();
@@ -204,7 +204,7 @@ fn even(tmux: &Tmux, page: &str) -> Res<()> {
     let (width, height) = size
         .split_once(' ')
         .and_then(|(w, h)| Some((w.parse().ok()?, h.parse().ok()?)))
-        .ok_or_else(|| format!("看不懂窗口大小: {size:?}"))?;
+        .ok_or_else(|| crate::trf!("看不懂窗口大小: {size:?}", "Could not read the window size: {size:?}"))?;
     let sidebar_width = SIDEBAR_WIDTH.parse().expect("侧栏宽度是常量");
     match plan_even(&agents, width, height, sidebar_width) {
         EvenPlan::Widths(sizes) => resize_in_order(tmux, "-x", &sizes)?,
@@ -236,11 +236,11 @@ fn resume(tmux: &Tmux, shifu: &str, agent: &Agent) -> Res<()> {
     // create or another Resume that has since given this agent a live pane.
     let _launch = agent::Launch::begin(&agent.name)?;
     let _starting = tmux.start_lock()?;
-    let agent = &agent::load(&agent.name)?.ok_or_else(|| format!("{} 已不在", agent.name))?;
+    let agent = &agent::load(&agent.name)?.ok_or_else(|| crate::trf!("{} 已不在", "{} is gone", agent.name))?;
     let panes = &tmux.known_panes()?;
     let abandoned = agent.pane_id.is_none() && agent.status == Status::Starting;
     if !abandoned && agent.effective_status(panes) != Status::Exited {
-        return Err(format!("{} 还在运行", agent.name));
+        return Err(crate::trf!("{} 还在运行", "{} is still running", agent.name));
     }
     let settings = write_claude_hooks(agent.kind, shifu)?;
     let pick = model_flags(agent.kind, agent.model.as_deref(), agent.effort.as_deref());
@@ -263,7 +263,7 @@ fn resume(tmux: &Tmux, shifu: &str, agent: &Agent) -> Res<()> {
 fn close(tmux: &Tmux, name: &str) -> Res<()> {
     let _launch = agent::Launch::begin(name)?;
     let _starting = tmux.start_lock()?;
-    let agent = agent::load(name)?.ok_or_else(|| format!("{name} 已不在"))?;
+    let agent = agent::load(name)?.ok_or_else(|| crate::trf!("{name} 已不在", "{name} is gone"))?;
     let window = if let Some(pane) = agent.pane_id.as_deref()
         && let Some(info) = tmux.known_panes()?.remove(pane)
     {

@@ -35,9 +35,46 @@ const USAGE: &str = "shifu — 多 agent 终端工作台
 快捷键（在 Shifu 的 tmux 里，先按 Ctrl-b）:
   j  跳到等你的 agent    s  光标回侧栏    n  新建 agent";
 
+
+const USAGE_EN: &str = "shifu — a terminal workbench for many agents
+
+usage:
+  shifu                        open the workbench (creates a session if there is none)
+  shifu new <agent> [dir] [-- extra args...]
+                               start an agent: claude, codex or any command name
+                               --focus switch to it once it is up
+  shifu ls                     list all agents
+  shifu agents [--json]        which agent CLIs this Mac has, whether they are logged in, how they report status (including your own in agents.json)
+  shifu jump                   jump to the most urgent agent waiting for you (approvals, then questions, then finished ones)
+  shifu status [--json]        what each conversation in the Shifu app is doing, how long it has waited, what for, its last line
+  shifu tell <conversation> [--from who] <message>
+                               send a message to a conversation that has stopped; add --queue --id <ID> to queue it for that session
+  shifu ask <conversation> [--wait seconds] <question>
+                               ask another conversation and wait for its shifu reply; if it comes late, the answer is sent to your conversation
+  shifu reply <question id> <answer>
+                               answer a question another conversation asked you with shifu ask
+  shifu read <conversation> [lines]
+                               see what another conversation showed lately, without opening it on screen
+  shifu inbox <conversation> [message id] [--cancel]
+                               see receipts of queued messages, or cancel one not yet delivered
+  shifu stepfun                start or continue a StepFun session with the Step Plan subscription
+  shifu qwen                   start or continue a Qwen Code session with the Bailian Token Plan
+  shifu resume <conversation>  resume a desktop session whose process has exited
+  shifu workspace help         Git workspaces, warnings about parallel collisions, the merge step and the read-only cleanup plan
+  shifu help                   show this
+  shifu version                this CLI's source fingerprint, which the desktop app uses to check the two match
+  shifu computer help          see windows, click, type (macOS, no Orca needed)
+  shifu find help              find files on this Mac from the user's description: dropped into Shifu, received in WeChat, downloaded, Spotlight
+  shifu browser help           browser DOM, tabs, screenshots (Playwright)
+  shifu web help               web lookups for many agents in parallel: within this Mac's memory limit, queued, released when done
+  shifu remote help            connect from a phone to existing sessions in the desktop app
+
+Shortcuts (in Shifu's tmux, press Ctrl-b first):
+  j  jump to a waiting agent    s  cursor back to the sidebar    n  new agent";
+
 /// Restore an exited desktop agent without restarting the application or another live pane.
 fn cmd_resume(args: &[String]) -> Result<(), String> {
-    let name = args.first().ok_or("用法：shifu resume <对话名>")?;
+    let name = args.first().ok_or(shifu::lang::tr("用法：shifu resume <对话名>", "usage: shifu resume <conversation>"))?;
     let cfg = shifu::app_session::cli_config();
     shifu::app_session::resume_agent(&cfg, name)
 }
@@ -45,16 +82,19 @@ fn cmd_resume(args: &[String]) -> Result<(), String> {
 /// 会建、改或发东西的子命令：第一个参数是 -h/--help 时只打印用法，不能把它当成对话名或 agent 名。
 fn subcommand_usage(cmd: &str) -> Option<&'static str> {
     Some(match cmd {
-        "new" => commands::NEW_USAGE,
-        "tell" => "用法: shifu tell <对话名或话题里的几个字> [--from 谁] <要说的话>\n  加 --queue --id <ID> [--expires-at 秒] [--stop-file 路径] 可向原会话排队追加",
-        "resume" => "用法: shifu resume <对话名>\n  恢复进程已退出的桌面会话",
-        "inbox" => "用法: shifu inbox <对话名> [消息ID] [--cancel]",
-        "act" => "用法: shifu act jump|right|below|own|even|finder|resume|close <名字> [页]",
-        "status" => "用法: shifu status [--json]",
-        "ask" => "用法: shifu ask <对话> [--wait 秒] <问题>",
-        "reply" => "用法: shifu reply <提问编号> <答复>",
-        "read" => "用法: shifu read <对话> [行数]",
-        "agents" => shifu::clis::AGENTS_USAGE,
+        "new" => shifu::lang::tr(commands::NEW_USAGE, commands::NEW_USAGE_EN),
+        "tell" => shifu::lang::tr(
+            "用法: shifu tell <对话名或话题里的几个字> [--from 谁] <要说的话>\n  加 --queue --id <ID> [--expires-at 秒] [--stop-file 路径] 可向原会话排队追加",
+            "usage: shifu tell <conversation name or words from its topic> [--from who] <message>\n  add --queue --id <ID> [--expires-at seconds] [--stop-file path] to queue it for that session",
+        ),
+        "resume" => shifu::lang::tr("用法: shifu resume <对话名>\n  恢复进程已退出的桌面会话", "usage: shifu resume <conversation>\n  resume a desktop session whose process has exited"),
+        "inbox" => shifu::lang::tr("用法: shifu inbox <对话名> [消息ID] [--cancel]", "usage: shifu inbox <conversation> [message id] [--cancel]"),
+        "act" => shifu::lang::tr("用法: shifu act jump|right|below|own|even|finder|resume|close <名字> [页]", "usage: shifu act jump|right|below|own|even|finder|resume|close <name> [page]"),
+        "status" => shifu::lang::tr("用法: shifu status [--json]", "usage: shifu status [--json]"),
+        "ask" => shifu::lang::tr("用法: shifu ask <对话> [--wait 秒] <问题>", "usage: shifu ask <conversation> [--wait seconds] <question>"),
+        "reply" => shifu::lang::tr("用法: shifu reply <提问编号> <答复>", "usage: shifu reply <question id> <answer>"),
+        "read" => shifu::lang::tr("用法: shifu read <对话> [行数]", "usage: shifu read <conversation> [lines]"),
+        "agents" => shifu::lang::tr(shifu::clis::AGENTS_USAGE, shifu::clis::AGENTS_USAGE_EN),
         _ => return None,
     })
 }
@@ -121,10 +161,10 @@ fn dispatch(args: &[String]) -> Result<(), String> {
             Ok(())
         }
         Some("help" | "-h" | "--help") => {
-            println!("{USAGE}");
+            println!("{}", shifu::lang::tr(USAGE, USAGE_EN));
             Ok(())
         }
-        Some(other) => Err(format!("不认识的命令 {other:?}。运行 shifu help 看用法。")),
+        Some(other) => Err(shifu::trf!("不认识的命令 {other:?}。运行 shifu help 看用法。", "Unknown command {other:?}. Run shifu help for usage.")),
     }
 }
 

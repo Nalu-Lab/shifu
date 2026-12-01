@@ -78,9 +78,14 @@ fn git(cwd: &Path, args: &[&str]) -> String {
 }
 
 fn run(cwd: &Path, args: &[&str]) -> Output {
+    // A home of its own: the shell running the tests may point SHIFU_HOME at a real one, whose recorded language
+    // would change what these expectations read.
+    let home = std::env::temp_dir().join(format!("shifu-workspace-test-home-{}", std::process::id()));
+    std::fs::create_dir_all(&home).unwrap();
     Command::new(env!("CARGO_BIN_EXE_shifu"))
         .arg("workspace")
         .args(args)
+        .env("SHIFU_HOME", &home)
         .current_dir(cwd)
         .output()
         .unwrap()

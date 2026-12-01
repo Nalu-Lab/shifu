@@ -47,19 +47,57 @@ SHIFU_COMPUTER_FOREGROUND=never 或 settings.json 的 \"computer_foreground\": \
 SHIFU_COMPUTER_IDLE_SECONDS / \"computer_idle_seconds\" 调整空闲秒数。
 首次使用运行 permissions，由本人在系统设置给 Shifu Computer Use 授权。";
 
+pub const HELP_EN: &str = "shifu computer — operate windows on this Mac, without Orca
+
+  doctor [--json]               check the helper, its signature and system permissions; opens no permission prompt
+  guide [--json]
+  install                       install the helper Shifu ships into ~/Applications (also done on first use)
+  capabilities / list-apps / permissions / stop
+  list-windows --app <bundle-id|pid:PID|app name>
+  get-app-state --app <app> [--window-id ID] [--no-screenshot]
+    [--match text] [--role type[,type]] [--within element-index] [--ancestors] [--limit count] [--wait-for element text] [--wait-for-gone element text] [--timeout-ms 5000]
+    [--wait-for-enabled element text] [--wait-for-window window title]
+    [--screenshot-format png|jpeg] [--screenshot-scale ratio] [--screenshot-max-edge pixels]
+    [--foreground-fallback]
+  click --app <app> --element-index N
+  click --app <app> --x X --y Y
+  set-value --app <app> --element-index N --value <text>
+  type-text / paste-text --app <app> --text <text>
+  press-key / hotkey --app <app> --key <Return|CmdOrCtrl+A>
+  scroll --app <app> --element-index N --direction <up|down|left|right>
+  drag --app <app> --from-element-index N --to-element-index N
+
+Every action returns JSON; screenshots are saved as local files. Read the window first, then use the element indexes it returns.
+--text-stdin / --value-stdin read the text from standard input. --session picks a separate operation context.
+--full-tree makes an action return the full element tree; by default it may return the changes since the last full snapshot.
+--match / --limit narrow the element output and keep the original indexes. --role keeps one kind of element (e.g. button, or 'text field,link');
+--within reads one element and what is under it; --ancestors adds the parents of matched elements. --wait-for waits for element text to appear.
+--wait-for-gone waits for element text to disappear; a truncated element tree never counts as gone.
+--wait-for-enabled checks the accessibility enabled state of the matched element.
+--wait-for-window waits for a matching window when reading; after an action, for a newly opened matching window.
+--expect-path / --expect-missing-path check an absolute path; a timeout reports failure and the action is not repeated.
+--foreground-fallback reads once briefly in the foreground just before a waiting read times out, then restores the previous app; skipped while the person is using the computer.
+--background-only allows only reads and AXSetValue on text fields; refuses foreground restore, clicks, synthetic input and the clipboard.
+Actions run in the background by default: no switching apps, no moving the mouse, no clipboard. --restore-window and paste-text take the foreground or the clipboard:
+they run only once the person has not touched keyboard or mouse for 10 seconds: by default wait up to 90 seconds (--idle-wait-ms changes it, up to 600000; with only --timeout-ms, that is used), and return user_active if they are still busy; afterwards the previous app, window and mouse position are restored.
+A middle step of a multi-step foreground flow may add --keep-foreground to keep the foreground for now (the mouse is still restored).
+SHIFU_COMPUTER_FOREGROUND=never or \"computer_foreground\": \"never\" in settings.json forbids the foreground entirely;
+SHIFU_COMPUTER_IDLE_SECONDS / \"computer_idle_seconds\" sets the idle seconds.
+On first use run permissions, and the person grants Shifu Computer Use access in System Settings.";
+
 pub fn run(args: &[String]) -> Result<(), String> {
     if args.is_empty() || matches!(args[0].as_str(), "help" | "--help" | "-h") {
-        println!("{HELP}");
+        println!("{}", crate::lang::tr(HELP, HELP_EN));
         return Ok(());
     }
     if args[0] == "guide" { return guide::run(&args[1..]); }
     #[cfg(target_os = "macos")]
     {
         if args[0] == "doctor" {
-            if !args[1..].iter().all(|arg| arg == "--json") { return Err("computer doctor 只接受 --json".into()); }
+            if !args[1..].iter().all(|arg| arg == "--json") { return Err(crate::lang::tr("computer doctor 只接受 --json", "computer doctor only takes --json").into()); }
             let response = runtime::doctor()?;
             println!("{}", serde_json::to_string_pretty(&response).map_err(|e| e.to_string())?);
-            if response["ok"] != true { return Err("Computer Use 尚未就绪，下一步见上方 JSON".into()); }
+            if response["ok"] != true { return Err(crate::lang::tr("Computer Use 尚未就绪，下一步见上方 JSON", "Computer Use is not ready yet; see the next step in the JSON above").into()); }
             return Ok(());
         }
         if args[0] == "_serve" { return runtime::serve(); }
@@ -70,7 +108,7 @@ pub fn run(args: &[String]) -> Result<(), String> {
         }
         if args[0] == "permissions" {
             if args.iter().any(|arg| arg == "--background-only") {
-                return Err("--background-only 不会打开权限窗口；请由本人单独处理权限".into());
+                return Err(crate::lang::tr("--background-only 不会打开权限窗口；请由本人单独处理权限", "--background-only does not open the permissions window; the person should handle permissions separately").into());
             }
             return runtime::permissions();
         }
@@ -80,22 +118,22 @@ pub fn run(args: &[String]) -> Result<(), String> {
         let mut response = observation::execute_gated(r, &gate, runtime::call)?;
         runtime::persist_screenshot(&mut response);
         println!("{}", serde_json::to_string_pretty(&response).map_err(|e| e.to_string())?);
-        if response["ok"] == false { return Err("操作未完成，原因见上方 error".into()); }
+        if response["ok"] == false { return Err(crate::lang::tr("操作未完成，原因见上方 error", "The action did not complete; see error above").into()); }
         Ok(())
     }
     #[cfg(not(target_os = "macos"))]
-    Err("computer use 目前只支持 macOS".into())
+    Err(crate::lang::tr("computer use 目前只支持 macOS", "computer use only supports macOS for now").into())
 }
 
 pub fn request(args: &[String], namespace: &str) -> Result<Value, String> {
-    let command = args.first().ok_or("缺少 computer 子命令")?.as_str();
+    let command = args.first().ok_or(crate::lang::tr("缺少 computer 子命令", "Missing computer subcommand"))?.as_str();
     let method = match command {
         "capabilities" => "handshake", "list-apps" => "listApps", "list-windows" => "listWindows",
         "get-app-state" => "getAppState", "click" => "click", "set-value" => "setValue",
         "type-text" => "typeText", "paste-text" => "pasteText", "press-key" => "pressKey",
         "hotkey" => "hotkey", "scroll" => "scroll", "drag" => "drag",
         "perform-secondary-action" => "performSecondaryAction", "stop" => "stop",
-        _ => return Err(format!("不认识的 computer 子命令 {command}")),
+        _ => return Err(crate::trf!("不认识的 computer 子命令 {command}", "Unknown computer subcommand {command}")),
     };
     let mut params = json!({"session": namespace});
     let mut seen = HashSet::new();
@@ -131,24 +169,24 @@ pub fn request(args: &[String], namespace: &str) -> Result<Value, String> {
             "--expect-path" => ("expectPath", "text"), "--expect-missing-path" => ("expectMissingPath", "text"),
             "--foreground-fallback" => ("foregroundFallback", "bool"),
             "--text-stdin" => ("text", "stdin"), "--value-stdin" => ("value", "stdin"),
-            _ => return Err(format!("不认识的选项 {flag}")),
+            _ => return Err(crate::trf!("不认识的选项 {flag}", "Unknown option {flag}")),
         };
-        if !seen.insert(key) { return Err(format!("选项重复：{flag}")); }
+        if !seen.insert(key) { return Err(crate::trf!("选项重复：{flag}", "Repeated option: {flag}")); }
         let value = match kind {
             "bool" => json!(true),
             "stdin" => {
                 let mut text = String::new();
                 std::io::stdin().take(1024 * 1024 + 1).read_to_string(&mut text).map_err(|e| e.to_string())?;
-                if text.len() > 1024 * 1024 { return Err("输入文字超过 1 MB".into()); }
+                if text.len() > 1024 * 1024 { return Err(crate::lang::tr("输入文字超过 1 MB", "Input text is over 1 MB").into()); }
                 json!(text)
             }
             _ => {
-                let text = words.next().ok_or_else(|| format!("{flag} 缺少值"))?;
+                let text = words.next().ok_or_else(|| crate::trf!("{flag} 缺少值", "{flag} needs a value"))?;
                 match kind {
-                    "integer" => json!(text.parse::<u32>().map_err(|_| format!("{flag} 需要非负整数"))?),
+                    "integer" => json!(text.parse::<u32>().map_err(|_| crate::trf!("{flag} 需要非负整数", "{flag} needs a non-negative integer"))?),
                     "number" => {
-                        let n = text.parse::<f64>().map_err(|_| format!("{flag} 需要数字"))?;
-                        if !n.is_finite() || n < 0.0 { return Err(format!("{flag} 需要非负有限数字")); }
+                        let n = text.parse::<f64>().map_err(|_| crate::trf!("{flag} 需要数字", "{flag} needs a number"))?;
+                        if !n.is_finite() || n < 0.0 { return Err(crate::trf!("{flag} 需要非负有限数字", "{flag} needs a non-negative finite number")); }
                         json!(n)
                     }
                     _ => json!(text),
@@ -158,10 +196,10 @@ pub fn request(args: &[String], namespace: &str) -> Result<Value, String> {
         params[key] = value;
     }
     if !matches!(command, "capabilities" | "list-apps" | "stop") && params["app"].as_str().is_none_or(|s| s.trim().is_empty()) {
-        return Err("请用 --app 明确要操作的应用".into());
+        return Err(crate::lang::tr("请用 --app 明确要操作的应用", "Name the app to operate with --app").into());
     }
     if seen.contains("windowId") && seen.contains("windowIndex") {
-        return Err("--window-id 和 --window-index 只能选一个".into());
+        return Err(crate::lang::tr("--window-id 和 --window-index 只能选一个", "Use either --window-id or --window-index, not both").into());
     }
     observation::validate(method, &params)?;
     Ok(json!({"id": 1, "method": method, "params": params}))

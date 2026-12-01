@@ -317,6 +317,15 @@ pub const AGENTS_USAGE: &str = "用法: shifu agents [--json]
     [{\"id\":\"mybot\",\"label\":\"My Bot\",\"command\":\"mybot\",\"args\":[\"--foo\"],\"install_url\":\"https://…\"}]
   写错的条目会被跳过，并在这里列出原因。";
 
+pub const AGENTS_USAGE_EN: &str = "usage: shifu agents [--json]
+  lists every agent Shifu knows: where it was found (or not installed), whether it is logged in (yes / no / unknown),
+  how it reports status (hook type, or none = only whether its pane is running), and its source (built-in / plain / agents.json).
+  Looks where the desktop app does: the login shell's PATH, the current PATH, common install folders (nvm, volta, bun…);
+  it only looks at files and runs nothing.
+  Your own agents go in <SHIFU_HOME>/agents.json (the desktop app's is ~/.shifu/app/agents.json):
+    [{\"id\":\"mybot\",\"label\":\"My Bot\",\"command\":\"mybot\",\"args\":[\"--foo\"],\"install_url\":\"https://…\"}]
+  Malformed entries are skipped and listed here with the reason.";
+
 /// The PATH `shifu agents` looks in, as the app builds it: the login shell's (asked now; last saved answer if it
 /// does not reply), the inherited one, then the usual install folders.
 fn cli_path() -> String {
@@ -334,10 +343,10 @@ pub fn cmd_agents(args: &[String]) -> Result<(), String> {
         None => false,
         Some("--json") if args.len() == 1 => true,
         Some("-h" | "--help") => {
-            println!("{AGENTS_USAGE}");
+            println!("{}", crate::lang::tr(AGENTS_USAGE, AGENTS_USAGE_EN));
             return Ok(());
         }
-        Some(other) => return Err(format!("shifu agents 不认识 {other:?}。{AGENTS_USAGE}")),
+        Some(other) => return Err(crate::trf!("shifu agents 不认识 {other:?}。{}", "shifu agents does not know {other:?}. {}", crate::lang::tr(AGENTS_USAGE, AGENTS_USAGE_EN))),
     };
     let file = crate::user_agents::path_in(&crate::agent::shifu_home());
     let (users, warnings) = crate::user_agents::load_from(&file);
@@ -352,8 +361,12 @@ pub fn cmd_agents(args: &[String]) -> Result<(), String> {
         return Ok(());
     }
     print!("{}", agents_table(&agents));
-    let shown = if file.is_file() { format!("{}（{} 个）", file.display(), users.len()) } else { format!("{}（没有这个文件）", file.display()) };
-    println!("\n自己的 Agent：{shown}");
+    let shown = if file.is_file() {
+        crate::trf!("{}（{} 个）", "{} ({})", file.display(), users.len())
+    } else {
+        crate::trf!("{}（没有这个文件）", "{} (no such file)", file.display())
+    };
+    println!("{}", crate::trf!("\n自己的 Agent：{shown}", "\nYour own agents: {shown}"));
     for warning in &warnings {
         eprintln!("shifu: {warning}");
     }

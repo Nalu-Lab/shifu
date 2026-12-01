@@ -33,8 +33,13 @@ fn decide(home: &Path) -> bool {
         .unwrap_or(false)
 }
 
-/// Whether to speak English. Decided once per process.
+/// Whether to speak English. Decided once per process. Unit tests always get the Chinese default their
+/// expectations are written in, whatever home the shell running them points at (a shell inside Shifu exports
+/// `SHIFU_HOME=~/.shifu/app`, whose `system-language` is the Mac's), as the app's `ui_chinese` does.
 pub fn english() -> bool {
+    if cfg!(test) {
+        return false;
+    }
     static ENGLISH: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ENGLISH.get_or_init(|| decide(&crate::agent::shifu_home()))
 }

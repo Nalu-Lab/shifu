@@ -274,7 +274,7 @@ pub fn run(kind: &str, event: &str) {
     let error = match outcome {
         Ok(Ok(())) => return,
         Ok(Err(e)) => e,
-        Err(_) => "hook 内部 panic".to_string(),
+        Err(_) => crate::lang::tr("hook 内部 panic", "panic inside the hook").to_string(),
     };
     log_error(event, &error);
 }
@@ -284,11 +284,11 @@ fn handle(kind: &str, event: &str) -> Res<()> {
         return Ok(());
     };
     if !agent::is_safe_name(&name) {
-        return Err(format!("SHIFU_ID 不是合法名字: {name:?}"));
+        return Err(crate::trf!("SHIFU_ID 不是合法名字: {name:?}", "SHIFU_ID is not a valid name: {name:?}"));
     }
     let mut raw = String::new();
     if let Err(e) = std::io::stdin().read_to_string(&mut raw) {
-        log_error(event, &format!("读 stdin 失败: {e}"));
+        log_error(event, &crate::trf!("读 stdin 失败: {e}", "Reading stdin failed: {e}"));
     }
     let input = parse_input(&raw);
     let lock = agent::lock()?;
@@ -309,7 +309,7 @@ fn handle(kind: &str, event: &str) -> Res<()> {
         announce_status(updated.status)?;
     }
     if let Some(context) = guide_context(kind, event, &name, &agent, &input)? {
-        writeln!(std::io::stdout().lock(), "{context}").map_err(|e| format!("写指南上下文失败: {e}"))?;
+        writeln!(std::io::stdout().lock(), "{context}").map_err(|e| crate::trf!("写指南上下文失败: {e}", "Writing the guide context failed: {e}"))?;
     }
     Ok(())
 }
@@ -410,8 +410,8 @@ struct TaskEntry {
 /// (`goals/<id>.md`, the app's `taskgoals.rs`). Told at every start, so a conversation never works without it.
 fn task_note(home: &std::path::Path, name: &str) -> Res<Option<String>> {
     let Some(text) = crate::app_session::read_optional_text(&home.join("tasks.json"))
-        .map_err(|e| format!("读 tasks.json 失败: {e}"))? else { return Ok(None) };
-    let list: TaskList = serde_json::from_str(&text).map_err(|e| format!("tasks.json 解析失败: {e}"))?;
+        .map_err(|e| crate::trf!("读 tasks.json 失败: {e}", "Reading tasks.json failed: {e}"))? else { return Ok(None) };
+    let list: TaskList = serde_json::from_str(&text).map_err(|e| crate::trf!("tasks.json 解析失败: {e}", "Parsing tasks.json failed: {e}"))?;
     let Some(task) = list.tasks.into_iter().find(|t| t.agents.iter().any(|a| a == name)) else {
         return Ok(None);
     };

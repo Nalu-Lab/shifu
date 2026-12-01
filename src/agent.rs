@@ -191,8 +191,8 @@ pub(crate) fn lock_in(dir: &Path) -> Res<fs::File> {
         .truncate(false)
         .write(true)
         .open(dir.join(".lock"))
-        .map_err(|e| format!("打开 {} 的锁失败: {e}", dir.display()))?;
-    file.lock().map_err(|e| format!("锁 {} 失败: {e}", dir.display()))?;
+        .map_err(|e| crate::trf!("打开 {} 的锁失败: {e}", "Opening the lock of {} failed: {e}", dir.display()))?;
+    file.lock().map_err(|e| crate::trf!("锁 {} 失败: {e}", "Locking {} failed: {e}", dir.display()))?;
     Ok(file)
 }
 
@@ -202,38 +202,38 @@ pub(crate) fn lock_in(dir: &Path) -> Res<fs::File> {
 /// between the two: every hook of every agent waits here.
 pub fn lock() -> Res<fs::File> {
     let dir = agents_dir();
-    fs::create_dir_all(&dir).map_err(|e| format!("创建 {} 失败: {e}", dir.display()))?;
+    fs::create_dir_all(&dir).map_err(|e| crate::trf!("创建 {} 失败: {e}", "Creating {} failed: {e}", dir.display()))?;
     lock_in(&dir)
 }
 
 /// 先写临时文件再 rename，读的人不会读到半个文件。
 pub fn save(agent: &Agent) -> Res<()> {
     let dir = agents_dir();
-    fs::create_dir_all(&dir).map_err(|e| format!("创建 {} 失败: {e}", dir.display()))?;
-    let text = serde_json::to_string_pretty(agent).map_err(|e| format!("序列化失败: {e}"))?;
+    fs::create_dir_all(&dir).map_err(|e| crate::trf!("创建 {} 失败: {e}", "Creating {} failed: {e}", dir.display()))?;
+    let text = serde_json::to_string_pretty(agent).map_err(|e| crate::trf!("序列化失败: {e}", "Serializing failed: {e}"))?;
     let tmp = dir.join(format!(".{}.{}.tmp", agent.name, std::process::id()));
-    fs::write(&tmp, text).map_err(|e| format!("写 {} 失败: {e}", tmp.display()))?;
+    fs::write(&tmp, text).map_err(|e| crate::trf!("写 {} 失败: {e}", "Writing {} failed: {e}", tmp.display()))?;
     let dest = agent_path(&agent.name);
-    fs::rename(&tmp, &dest).map_err(|e| format!("改名到 {} 失败: {e}", dest.display()))
+    fs::rename(&tmp, &dest).map_err(|e| crate::trf!("改名到 {} 失败: {e}", "Renaming to {} failed: {e}", dest.display()))
 }
 
 /// Like `save`, but only when no record of that name exists yet; `Ok(false)` when one does. The whole file
 /// appears at once (written aside, then hard-linked into place, which fails if the name is taken).
 pub fn save_new(agent: &Agent) -> Res<bool> {
     let dir = agents_dir();
-    fs::create_dir_all(&dir).map_err(|e| format!("创建 {} 失败: {e}", dir.display()))?;
-    let text = serde_json::to_string_pretty(agent).map_err(|e| format!("序列化失败: {e}"))?;
+    fs::create_dir_all(&dir).map_err(|e| crate::trf!("创建 {} 失败: {e}", "Creating {} failed: {e}", dir.display()))?;
+    let text = serde_json::to_string_pretty(agent).map_err(|e| crate::trf!("序列化失败: {e}", "Serializing failed: {e}"))?;
     static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let tmp = dir.join(format!(".{}.{}.{seq}.new.tmp", agent.name, std::process::id()));
-    fs::write(&tmp, text).map_err(|e| format!("写 {} 失败: {e}", tmp.display()))?;
+    fs::write(&tmp, text).map_err(|e| crate::trf!("写 {} 失败: {e}", "Writing {} failed: {e}", tmp.display()))?;
     let dest = agent_path(&agent.name);
     let linked = fs::hard_link(&tmp, &dest);
     let _ = fs::remove_file(&tmp);
     match linked {
         Ok(()) => Ok(true),
         Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Ok(false),
-        Err(e) => Err(format!("建 {} 失败: {e}", dest.display())),
+        Err(e) => Err(crate::trf!("建 {} 失败: {e}", "Creating {} failed: {e}", dest.display())),
     }
 }
 
@@ -277,7 +277,7 @@ impl Launch {
     /// Waits for any other launch of this agent (a create or a Resume) to finish first.
     pub fn begin(name: &str) -> Res<Launch> {
         let (path, file) = Self::open(name)?;
-        file.lock().map_err(|e| format!("锁 {} 失败: {e}", path.display()))?;
+        file.lock().map_err(|e| crate::trf!("锁 {} 失败: {e}", "Locking {} failed: {e}", path.display()))?;
         Ok(Launch { _file: file })
     }
 
@@ -287,16 +287,16 @@ impl Launch {
         match file.try_lock() {
             Ok(()) => Ok(Some(Launch { _file: file })),
             Err(fs::TryLockError::WouldBlock) => Ok(None),
-            Err(fs::TryLockError::Error(e)) => Err(format!("锁 {} 失败: {e}", path.display())),
+            Err(fs::TryLockError::Error(e)) => Err(crate::trf!("锁 {} 失败: {e}", "Locking {} failed: {e}", path.display())),
         }
     }
 
     fn open(name: &str) -> Res<(PathBuf, fs::File)> {
         let dir = agents_dir();
-        fs::create_dir_all(&dir).map_err(|e| format!("创建 {} 失败: {e}", dir.display()))?;
+        fs::create_dir_all(&dir).map_err(|e| crate::trf!("创建 {} 失败: {e}", "Creating {} failed: {e}", dir.display()))?;
         let path = launch_lock_path(name);
         let file = fs::OpenOptions::new().create(true).truncate(false).write(true).open(&path)
-            .map_err(|e| format!("打开 {} 失败: {e}", path.display()))?;
+            .map_err(|e| crate::trf!("打开 {} 失败: {e}", "Opening {} failed: {e}", path.display()))?;
         Ok((path, file))
     }
 }
@@ -339,9 +339,9 @@ pub fn load(name: &str) -> Res<Option<Agent>> {
     match fs::read_to_string(&path) {
         Ok(text) => serde_json::from_str(&text)
             .map(Some)
-            .map_err(|e| format!("{} 格式不对: {e}", path.display())),
+            .map_err(|e| crate::trf!("{} 格式不对: {e}", "{} is malformed: {e}", path.display())),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
-        Err(e) => Err(format!("读 {} 失败: {e}", path.display())),
+        Err(e) => Err(crate::trf!("读 {} 失败: {e}", "Reading {} failed: {e}", path.display())),
     }
 }
 
@@ -349,7 +349,7 @@ pub fn remove(name: &str) -> Res<()> {
     match fs::remove_file(agent_path(name)) {
         Ok(()) => Ok(()),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Err(e) => Err(format!("删 {name} 失败: {e}")),
+        Err(e) => Err(crate::trf!("删 {name} 失败: {e}", "Deleting {name} failed: {e}")),
     }
 }
 
@@ -371,9 +371,9 @@ pub fn list() -> (Vec<Agent>, Vec<String>) {
         match fs::read_to_string(&path) {
             Ok(text) => match serde_json::from_str::<Agent>(&text) {
                 Ok(agent) => agents.push(agent),
-                Err(e) => problems.push(format!("{} 格式不对: {e}", path.display())),
+                Err(e) => problems.push(crate::trf!("{} 格式不对: {e}", "{} is malformed: {e}", path.display())),
             },
-            Err(e) => problems.push(format!("读 {} 失败: {e}", path.display())),
+            Err(e) => problems.push(crate::trf!("读 {} 失败: {e}", "Reading {} failed: {e}", path.display())),
         }
     }
     (agents, problems)
