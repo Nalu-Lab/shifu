@@ -2,10 +2,18 @@
 //!
 //! It serves nothing by default. A tab asks for what it shows (`preview_allow`) and gets an unguessable grant id of
 //! its own; every URL it uses is `preview://localhost/<id>/<path inside the grant>`, and the id is given back when
-//! the tab closes (`preview_release`). A request is answered only from its own grant's root, so one tab's page can
-//! never reach what another tab opened, even a file in the same folder.
+//! the tab closes (`preview_release`). A request is answered only from its own grant's root: one tab's page can
+//! never reach a folder or file that only another tab opened. (Two grants on the same folder naturally cover the
+//! same ordinary files in it; each still reaches them only through its own id.)
 //!
-//! Rust decides what a grant covers from the canonical path (symlinks resolved), never from what the window says:
+//! A grant holds open file handles, not paths. The shown file is opened once, read-only, and what is checked is
+//! where that very handle points (`F_GETPATH` on macOS): its canonical path, kind and hidden-ness. A file grant then
+//! answers every request from that handle (`fstat`, positional reads), so replacing the file or swapping a symlink
+//! afterwards cannot make it serve anything else. A page's grant holds its folder's directory handle; each request is
+//! opened from it one component at a time with `openat(O_NOFOLLOW)`, so a request can only reach regular, non-hidden
+//! files inside that directory: never a symlink (into or out of the folder), never `..`, whatever changes on disk.
+//!
+//! Rust decides what a grant covers from the opened file, never from what the window says:
 //! - a web page (.html/.htm) opens the folder it sits in, so its relative CSS, scripts, modules and images load;
 //! - a video or audio file, or a Markdown image, opens just that file, and only if it is one by extension;
 //! - nothing dot-named is opened or served (.ssh, .env, .git). Folders the person works in are trusted roots: Shifu's
@@ -19,9 +27,13 @@
 //! is sent, only script loads get that answer.
 
 use std::collections::HashMap;
-use std::io::{Read, Seek, SeekFrom};
+use std::ffi::CString;
+use std::fs::File;
+use std::io::Read;
+use std::os::fd::{AsRawFd, FromRawFd};
+use std::os::unix::fs::{FileExt, OpenOptionsExt};
 use std::path::{Component, Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use tauri::http::{Method, Request, Response, StatusCode, header};
 
 pub const SCHEME: &str = "preview";
@@ -43,11 +55,56 @@ pub enum Kind {
     Image,
 }
 
-/// What one grant serves: a page's folder, or one file.
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// What one grant serves, as open handles: a page's folder, or one file (with the path it was checked at).
+#[derive(Clone, Debug)]
 pub enum Root {
-    Folder(PathBuf),
-    File(PathBuf),
+    Folder { dir: Arc<File> },
+    File { file: Arc<File>, path: PathBuf },
+}
+
+/// The path an open handle refers to, from the handle itself (no symlinks in it).
+#[cfg(target_os = "macos")]
+fn handle_path(file: &File) -> Option<PathBuf> {
+    use std::os::unix::ffi::OsStrExt;
+    let mut buf = vec![0u8; libc::PATH_MAX as usize];
+    if unsafe { libc::fcntl(file.as_raw_fd(), libc::F_GETPATH, buf.as_mut_ptr()) } < 0 {
+        return None;
+    }
+    let end = buf.iter().position(|&b| b == 0)?;
+    Some(PathBuf::from(std::ffi::OsStr::from_bytes(&buf[..end])))
+}
+
+#[cfg(not(target_os = "macos"))]
+fn handle_path(file: &File) -> Option<PathBuf> {
+    std::fs::read_link(format!("/proc/self/fd/{}", file.as_raw_fd())).ok()
+}
+
+/// Read-only, and never waiting on a FIFO or device.
+fn open_read(path: &Path, extra: i32) -> std::io::Result<File> {
+    std::fs::OpenOptions::new().read(true).custom_flags(libc::O_NONBLOCK | libc::O_CLOEXEC | extra).open(path)
+}
+
+/// `rest` inside the directory `dir`, opened component by component from the handle: no symlink is followed, no
+/// `..` or dot-named entry is taken, and the end must be a regular file.
+fn open_inside(dir: &File, rest: &str) -> Option<File> {
+    let parts: Vec<&str> = rest.split('/').collect();
+    if parts.iter().any(|p| p.is_empty() || p.starts_with('.')) {
+        return None;
+    }
+    let mut current: Option<File> = None;
+    for (i, part) in parts.iter().enumerate() {
+        let name = CString::new(*part).ok()?;
+        let last = i + 1 == parts.len();
+        let flags = libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC | if last { libc::O_NONBLOCK } else { libc::O_DIRECTORY };
+        let base = current.as_ref().unwrap_or(dir).as_raw_fd();
+        let fd = unsafe { libc::openat(base, name.as_ptr(), flags) };
+        if fd < 0 {
+            return None;
+        }
+        current = Some(unsafe { File::from_raw_fd(fd) });
+    }
+    let file = current?;
+    file.metadata().ok()?.is_file().then_some(file)
 }
 
 /// The window's handle on a grant: its id, and the shown file's path inside it (for the URL).
@@ -114,16 +171,17 @@ fn trusted_roots(cfg: &crate::config::Config) -> Vec<PathBuf> {
     roots.into_iter().filter_map(|r| std::fs::canonicalize(r).ok()).collect()
 }
 
-/// What showing `path` as `kind` needs opened, checked on the canonical path; the root and the shown file's name in it.
+/// What showing `path` as `kind` needs opened, checked on the opened file itself; the root and the shown file's name.
 pub fn root_for(path: &str, kind: Kind, roots: &[PathBuf]) -> Result<(Root, String), String> {
     let written = Path::new(path);
     if !written.is_absolute() {
         return Err(format!("not an absolute path: {path}"));
     }
-    let real = std::fs::canonicalize(written).map_err(|e| format!("{path}: {e}"))?;
-    if !real.is_file() {
+    let file = open_read(written, 0).map_err(|e| format!("{path}: {e}"))?;
+    if !file.metadata().map(|m| m.is_file()).unwrap_or(false) {
         return Err(format!("not a file: {path}"));
     }
+    let real = handle_path(&file).ok_or_else(|| format!("{path}: cannot tell where it is"))?;
     let allowed = match kind {
         Kind::Page => PAGE,
         Kind::Media => MEDIA,
@@ -136,10 +194,15 @@ pub fn root_for(path: &str, kind: Kind, roots: &[PathBuf]) -> Result<(Root, Stri
         return Err(format!("hidden files are not previewed: {}", real.display()));
     }
     let name = real.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-    Ok(match (kind, real.parent()) {
-        (Kind::Page, Some(dir)) => (Root::Folder(dir.to_path_buf()), name),
-        _ => (Root::File(real), name),
-    })
+    let Some(folder) = real.parent().filter(|_| kind == Kind::Page) else {
+        return Ok((Root::File { file: Arc::new(file), path: real }, name));
+    };
+    // The folder's own handle, checked to be the folder the page was found in.
+    let dir = open_read(folder, libc::O_DIRECTORY | libc::O_NOFOLLOW).map_err(|e| format!("{}: {e}", folder.display()))?;
+    if handle_path(&dir).as_deref() != Some(folder) {
+        return Err(format!("{path}: the folder changed while opening it"));
+    }
+    Ok((Root::Folder { dir: Arc::new(dir) }, name))
 }
 
 fn new_id() -> std::io::Result<String> {
@@ -164,16 +227,12 @@ impl Grants {
         self.open.lock().unwrap().remove(id);
     }
 
-    /// The canonical file `rest` names inside grant `id`, if that grant is open and covers it.
-    fn resolve(&self, id: &str, rest: &str) -> Option<(PathBuf, bool)> {
+    /// The open file `rest` names inside grant `id`, if that grant is open and covers it; and whether from a folder.
+    fn resolve(&self, id: &str, rest: &str) -> Option<(Arc<File>, bool)> {
         let root = self.open.lock().unwrap().get(id).cloned()?;
         match root {
-            Root::File(file) => (file.file_name()? == std::ffi::OsStr::new(rest)).then_some((file, false)),
-            Root::Folder(dir) => {
-                let real = std::fs::canonicalize(dir.join(rest)).ok()?;
-                let inside = real.strip_prefix(&dir).ok()?;
-                (!dot_named(inside) && real.is_file()).then_some((real, true))
-            }
+            Root::File { file, path } => (path.file_name()? == std::ffi::OsStr::new(rest)).then_some((file, false)),
+            Root::Folder { dir, .. } => open_inside(&dir, rest).map(|f| (Arc::new(f), true)),
         }
     }
 }
@@ -226,8 +285,10 @@ pub fn respond(grants: &Grants, request: &Request<Vec<u8>>) -> Response<Vec<u8>>
     let raw = request.uri().path().trim_start_matches('/');
     let Some((id, rest)) = raw.split_once('/') else { return status(StatusCode::NOT_FOUND) };
     let Ok(rest) = String::from_utf8(percent_decode(rest)) else { return status(StatusCode::BAD_REQUEST) };
-    let Some((real, in_folder)) = grants.resolve(id, &rest) else { return status(StatusCode::FORBIDDEN) };
-    let Ok(len) = std::fs::metadata(&real).map(|m| m.len()) else { return status(StatusCode::NOT_FOUND) };
+    let Some((file, in_folder)) = grants.resolve(id, &rest) else { return status(StatusCode::FORBIDDEN) };
+    // The handle's own fstat: the file that was authorized, whatever its path names now.
+    let Ok(len) = file.metadata().map(|m| m.len()) else { return status(StatusCode::NOT_FOUND) };
+    let real = Path::new(&rest);
     let mut response = Response::builder()
         .header(header::CONTENT_TYPE, mime(&real))
         .header("X-Content-Type-Options", "nosniff")
@@ -256,17 +317,22 @@ pub fn respond(grants: &Grants, request: &Request<Vec<u8>>) -> Response<Vec<u8>>
         response = response.header(header::CONTENT_RANGE, format!("bytes {start}-{end}/{len}"));
     }
     let size = if len == 0 { 0 } else { end - start + 1 };
-    // HEAD: the headers from the file's metadata; the file is not even opened.
+    // HEAD: the headers from the file's metadata; nothing is read.
     if request.method() == Method::HEAD {
         return response.status(code).header(header::CONTENT_LENGTH, size).body(Vec::new()).unwrap();
     }
-    let mut body = Vec::new();
-    if size > 0 {
-        let Ok(mut file) = std::fs::File::open(&real) else { return status(StatusCode::FORBIDDEN) };
-        if file.seek(SeekFrom::Start(start)).is_err() || file.take(size).read_to_end(&mut body).is_err() {
-            return status(StatusCode::INTERNAL_SERVER_ERROR);
+    // Positional reads on the handle: requests on one grant share it without moving each other's offset.
+    let mut body = vec![0u8; size as usize];
+    let mut filled = 0;
+    while filled < body.len() {
+        match file.read_at(&mut body[filled..], start + filled as u64) {
+            Ok(0) => break,
+            Ok(n) => filled += n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(_) => return status(StatusCode::INTERNAL_SERVER_ERROR),
         }
     }
+    body.truncate(filled);
     response.status(code).header(header::CONTENT_LENGTH, body.len()).body(body).unwrap()
 }
 
@@ -285,6 +351,14 @@ pub fn preview_release(grants: tauri::State<Grants>, id: String) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Where the grant's handle points now.
+    fn root_path(root: &Root) -> PathBuf {
+        match root {
+            Root::Folder { dir } => handle_path(dir).unwrap(),
+            Root::File { file, .. } => handle_path(file).unwrap(),
+        }
+    }
 
     struct Dir(PathBuf);
     impl Drop for Dir {
@@ -343,8 +417,9 @@ mod tests {
     fn grants_follow_the_canonical_target_and_its_type() {
         let dir = fixture("kind");
         let none: &[PathBuf] = &[];
-        assert_eq!(root_for(&path(&dir, "site/index.html"), Kind::Page, none), Ok((Root::Folder(dir.0.join("site")), "index.html".into())));
-        assert_eq!(root_for(&path(&dir, "clip.mp4"), Kind::Media, none), Ok((Root::File(dir.0.join("clip.mp4")), "clip.mp4".into())));
+        let seen = |file: &str, kind| root_for(&path(&dir, file), kind, none).map(|(root, name)| (matches!(root, Root::Folder { .. }), root_path(&root), name));
+        assert_eq!(seen("site/index.html", Kind::Page), Ok((true, dir.0.join("site"), "index.html".into())));
+        assert_eq!(seen("clip.mp4", Kind::Media), Ok((false, dir.0.join("clip.mp4"), "clip.mp4".into())));
         // The window's word is not enough: the target must be that kind of file.
         assert!(root_for(&path(&dir, "other.txt"), Kind::Image, none).is_err());
         assert!(root_for(&path(&dir, "site/index.html"), Kind::Image, none).is_err());
@@ -368,10 +443,8 @@ mod tests {
         let worktree = dir.0.join("proj/.claude/worktrees/wt");
         // Shifu's home, the task's project and the conversation's worktree, as trusted_roots gives them.
         let roots = vec![dir.0.join("home-missing"), dir.0.join("proj"), worktree.clone()];
-        assert_eq!(
-            root_for(&path(&dir, "proj/.claude/worktrees/wt/report.html"), Kind::Page, &roots),
-            Ok((Root::Folder(worktree.clone()), "report.html".into()))
-        );
+        let (root, name) = root_for(&path(&dir, "proj/.claude/worktrees/wt/report.html"), Kind::Page, &roots).unwrap();
+        assert_eq!((root_path(&root), name.as_str()), (worktree.clone(), "report.html"));
         assert!(root_for(&path(&dir, "proj/.claude/worktrees/wt/clip.mp4"), Kind::Media, &roots).is_ok());
         assert!(root_for(&path(&dir, "proj/.claude/worktrees/wt/.cache/x.html"), Kind::Page, &roots).is_err());
         // The project being a root does not open its other dot-folders.
@@ -489,5 +562,53 @@ mod tests {
         assert!(ranged.body().is_empty());
         assert_eq!(ranged.headers()[header::CONTENT_LENGTH], "4");
         std::fs::set_permissions(dir.0.join("clip.mp4"), std::fs::Permissions::from_mode(0o644)).unwrap();
+    }
+
+    #[test]
+    fn a_file_grant_keeps_serving_the_file_it_checked_when_the_path_changes() {
+        let dir = fixture("swap-file");
+        let grants = Grants::default();
+        // Replaced in place: a new file at the same path.
+        let clip = open(&grants, &dir, "clip.mp4", Kind::Media);
+        std::fs::remove_file(dir.0.join("clip.mp4")).unwrap();
+        std::fs::write(dir.0.join("clip.mp4"), "SWAPPED!!!").unwrap();
+        assert_eq!(get(&grants, &clip.id, "clip.mp4", &[]).body(), b"0123456789");
+        assert_eq!(get(&grants, &clip.id, "clip.mp4", &[("range", "bytes=2-5")]).body(), b"2345");
+        // Opened through a symlink that is then pointed at a key: still the image it was.
+        std::fs::write(dir.0.join("a.png"), "picture").unwrap();
+        let link = dir.0.join("link.png");
+        std::os::unix::fs::symlink(dir.0.join("a.png"), &link).unwrap();
+        let (root, name) = root_for(link.to_str().unwrap(), Kind::Image, &[]).unwrap();
+        assert_eq!(name, "a.png", "named by where the handle points");
+        let id = grants.allow(root).unwrap();
+        std::fs::remove_file(&link).unwrap();
+        std::os::unix::fs::symlink(dir.0.join(".ssh/id_ed25519"), &link).unwrap();
+        std::fs::remove_file(dir.0.join("a.png")).unwrap();
+        std::os::unix::fs::symlink(dir.0.join(".ssh/id_ed25519"), dir.0.join("a.png")).unwrap();
+        assert_eq!(get(&grants, &id, "a.png", &[]).body(), b"picture");
+    }
+
+    #[test]
+    fn a_folder_grant_refuses_symlinks_swapped_in_after_it_was_granted() {
+        let dir = fixture("swap-folder");
+        std::fs::create_dir_all(dir.0.join("site/assets")).unwrap();
+        std::fs::write(dir.0.join("site/assets/style.css"), "body{}").unwrap();
+        let grants = Grants::default();
+        let site = open(&grants, &dir, "site/index.html", Kind::Page);
+        assert_eq!(get(&grants, &site.id, "assets/style.css", &[]).body(), b"body{}");
+        // A folder on the way swapped for a link out of the root.
+        std::fs::rename(dir.0.join("site/assets"), dir.0.join("site/assets-old")).unwrap();
+        std::os::unix::fs::symlink(dir.0.join(".ssh"), dir.0.join("site/assets")).unwrap();
+        assert_eq!(get(&grants, &site.id, "assets/id_ed25519", &[]).status(), StatusCode::FORBIDDEN);
+        assert_eq!(get(&grants, &site.id, "assets/notes.png", &[]).status(), StatusCode::FORBIDDEN);
+        // The file itself swapped for a link out.
+        std::fs::remove_file(dir.0.join("site/chart.js")).unwrap();
+        std::os::unix::fs::symlink(dir.0.join("other/secret.js"), dir.0.join("site/chart.js")).unwrap();
+        assert_eq!(get(&grants, &site.id, "chart.js", &[]).status(), StatusCode::FORBIDDEN);
+        // The folder's own path pointed elsewhere: the grant still means the folder it opened.
+        std::fs::rename(dir.0.join("site"), dir.0.join("site-moved")).unwrap();
+        std::os::unix::fs::symlink(dir.0.join("other"), dir.0.join("site")).unwrap();
+        assert_eq!(get(&grants, &site.id, "secret.js", &[]).status(), StatusCode::FORBIDDEN);
+        assert_eq!(get(&grants, &site.id, "index.html", &[]).body(), b"<p>hi</p>");
     }
 }
