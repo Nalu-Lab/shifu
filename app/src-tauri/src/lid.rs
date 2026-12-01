@@ -233,14 +233,35 @@ impl Platform for System {
     }
 
     fn authorize(&self) -> Result<(), String> {
-        let script = self.home.join("setup-lid-mode.sh");
-        std::fs::write(&script, include_str!("setup-lid-mode.sh")).map_err(|e| crate::trf!("无法准备合盖授权：{e}", "Could not prepare the lid permission: {e}"))?;
+        // Older versions left the script here; it is no longer read or run.
+        let _ = std::fs::remove_file(self.home.join("setup-lid-mode.sh"));
         let user = run("/usr/bin/id", &["-un"], true)?;
-        let cmd = format!("/bin/zsh {} {}", shifu::launch::sh_quote(&script.to_string_lossy()), shifu::launch::sh_quote(user.trim()));
-        let literal = cmd.replace('\\', "\\\\").replace('"', "\\\"");
-        run("/usr/bin/osascript", &["-e", &format!("do shell script \"{literal}\" with administrator privileges")], false)?;
+        let args = authorize_args(SETUP_SCRIPT, user.trim());
+        run("/usr/bin/osascript", &args.iter().map(String::as_str).collect::<Vec<_>>(), false)?;
         Ok(())
     }
+}
+
+const SETUP_SCRIPT: &str = include_str!("setup-lid-mode.sh");
+
+/// The osascript arguments that run `script` as root for `user`.
+/// The script text itself goes to `zsh -c`, so no file another process could change while
+/// the administrator prompt waits is executed. Both values reach AppleScript through
+/// `on run argv` and are shell-quoted by AppleScript's `quoted form of`, never spliced into source.
+fn authorize_args(script: &str, user: &str) -> Vec<String> {
+    [
+        "-e", "on run argv",
+        "-e", r#"do shell script "/bin/zsh -c " & quoted form of (item 1 of argv) & " setup-lid-mode.sh " & quoted form of (item 2 of argv) with administrator privileges"#,
+        "-e", "end run",
+        script, user,
+    ].into_iter().map(String::from).collect()
+}
+
+/// A recorded owner PID that can safely be probed with `kill(pid, 0)`.
+/// Values that don't fit a positive PID (wrapping to negative would address process groups,
+/// and -1 every process) or name the kernel/launchd are not an owner.
+fn owner_pid(pid: u32) -> Option<i32> {
+    i32::try_from(pid).ok().filter(|&p| p > 1)
 }
 
 fn xml(s: &str) -> String { s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;").replace('\'', "&apos;") }
@@ -312,7 +333,7 @@ pub(crate) fn recover(file: &Path, platform: &dyn Platform) -> Result<(), String
     };
     let mut record: Record = serde_json::from_str(&text).map_err(|e| e.to_string())?;
     if !record.active { return Ok(()); }
-    let alive = record.pid > 1 && (unsafe { libc::kill(record.pid as i32, 0) } == 0 || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM));
+    let alive = owner_pid(record.pid).is_some_and(|pid| unsafe { libc::kill(pid, 0) } == 0 || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM));
     let observed = observe_with_retry(file, platform);
     let restore = match &observed {
         Ok(o) => needs_recovery(&record, alive, o.health, crate::power::now_millis()),
@@ -589,6 +610,53 @@ mod tests {
         std::fs::write(&lid.file, "invalid json").unwrap();
         assert!(recover(&lid.file, &*lid.platform).is_err());
         assert_eq!(state.lock().unwrap().switches.len(), switches);
+    }
+
+    #[test]
+    fn admin_setup_runs_the_embedded_script_text_not_a_file() {
+        let args = authorize_args(SETUP_SCRIPT, "o'brien \"x\"");
+        assert_eq!(args[..6], ["-e", "on run argv", "-e", args[3].as_str(), "-e", "end run"]);
+        assert!(args[3].starts_with("do shell script ") && args[3].ends_with(" with administrator privileges"));
+        assert!(args[3].contains("quoted form of (item 1 of argv)") && args[3].contains("quoted form of (item 2 of argv)"));
+        // Values only arrive as argv items, exactly as given; the AppleScript source holds neither.
+        assert_eq!(args[6..], [SETUP_SCRIPT, "o'brien \"x\""]);
+        assert!(!args[3].contains("o'brien"));
+        // The only path run as root is the system shell; no script file is involved.
+        assert_eq!(args[3].replace("/bin/zsh", "").matches('/').count(), 0);
+    }
+
+    /// Runs the same AppleScript without the administrator clause: argv must reach zsh unchanged,
+    /// including quotes, `$`, backslashes and newlines.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn admin_setup_argv_reaches_zsh_unchanged_without_asking_for_admin() {
+        let script = "printf '%s|%s|' \"$0\" \"$1\"; print -rn -- 'it'\\''s \"$HOME\" \\n'\necho -n ' ok'";
+        let user = "a b'c\"$(touch /nonexistent)";
+        let mut args = authorize_args(script, user);
+        args[3] = args[3].strip_suffix(" with administrator privileges").unwrap().to_string();
+        let out = run("/usr/bin/osascript", &args.iter().map(String::as_str).collect::<Vec<_>>(), true).unwrap();
+        assert_eq!(out.trim_end(), format!("setup-lid-mode.sh|{user}|it's \"$HOME\" \\n ok"));
+    }
+
+    #[test]
+    fn owner_pid_rejects_values_that_are_not_a_single_process() {
+        assert_eq!(owner_pid(4242), Some(4242));
+        assert_eq!(owner_pid(i32::MAX as u32), Some(i32::MAX));
+        for pid in [0, 1, 1 << 31, u32::MAX] { assert_eq!(owner_pid(pid), None, "{pid}"); }
+    }
+
+    #[test]
+    fn a_corrupt_owner_pid_counts_as_dead_and_restores_sleep() {
+        // u32::MAX used to become kill(-1, 0), which succeeds and kept a dead owner's hold on.
+        for pid in [u32::MAX, 1 << 31] {
+            let (lid, state) = fixture(&format!("corrupt-pid-{pid}"));
+            state.lock().unwrap().disabled = true;
+            std::fs::write(&lid.file, format!(r#"{{"pid":{pid},"until":null,"active":true}}"#)).unwrap();
+            recover(&lid.file, &*lid.platform).unwrap();
+            assert!(!state.lock().unwrap().disabled, "{pid}");
+            let record: Record = serde_json::from_str(&std::fs::read_to_string(&lid.file).unwrap()).unwrap();
+            assert!(!record.active, "{pid}");
+        }
     }
 
     #[cfg(target_os = "macos")]
