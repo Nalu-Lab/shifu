@@ -18,6 +18,7 @@ mod notify;
 mod daily;
 mod pm;
 mod power;
+mod preview;
 mod projectscan;
 mod lid;
 mod pty;
@@ -942,6 +943,7 @@ fn main() {
             path_open,
             file_read,
             docx_preview,
+            preview::preview_allow,
             file_save,
             drop_save,
             app_name,

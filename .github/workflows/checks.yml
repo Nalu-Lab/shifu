@@ -85,6 +85,6 @@ jobs:
         run: |
           npm ci
           # One file at a time: both start Vite in app/ and share its dependency cache.
-          npm test -- --no-file-parallelism tests/update-card.test.mjs tests/sidebar-resize.test.mjs
+          npm test -- --no-file-parallelism tests/update-card.test.mjs tests/sidebar-resize.test.mjs tests/preview-sandbox.test.mjs
         env:
           SHIFU_TEST_CONNECTOR: ${{ github.workspace }}/web/test/ci-connector.cjs

@@ -130,6 +130,8 @@ export const codexFileLinkLabels = (name: string, sessionId: string) =>
 export const pathOpen = (target: string) => invoke<void>("path_open", { target });
 export const fileRead = (path: string) => invoke<ArrayBuffer>("file_read", { path });
 export const docxPreview = (path: string) => invoke<string>("docx_preview", { path });
+/** Opens `path` (or, with `folder`, the folder it sits in) to the asset protocol, which starts with nothing in scope. */
+export const previewAllow = (path: string, folder: boolean) => invoke<void>("preview_allow", { path, folder });
 export const fileSave = (path: string, expected: string, text: string) => invoke<void>("file_save", { path, expected, text });
 /** Raw bytes in the body; the name in a header, percent-encoded because headers are ASCII. */
 export const dropSave = (name: string, bytes: ArrayBuffer) =>
