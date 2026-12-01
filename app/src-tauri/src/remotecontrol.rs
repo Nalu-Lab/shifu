@@ -1,6 +1,6 @@
 use crate::config::Config;
 use serde::{Deserialize, Serialize};
-use std::{fs, io::Write, os::unix::fs::OpenOptionsExt, path::Path, sync::Mutex};
+use std::{fs, path::Path, sync::Mutex};
 use tauri::State;
 
 #[derive(Default)]
@@ -50,15 +50,11 @@ fn load(path: &Path) -> Result<Vec<RemoteMac>, String> {
     Ok(macs)
 }
 
+/// Whole or not at all, and readable only by this user from the first byte (it holds the pairing keys).
 fn write(path: &Path, macs: &[RemoteMac]) -> Result<(), String> {
-    use std::os::unix::fs::PermissionsExt;
-    let temporary = path.with_extension("json.tmp");
-    let bytes = serde_json::to_vec(macs).map_err(|e| e.to_string())?;
-    let mut file = fs::OpenOptions::new().create(true).truncate(true).write(true).mode(0o600)
-        .open(&temporary).map_err(|e| crate::trf!("无法保存远端连接：{e}", "Could not save the remote connections: {e}"))?;
-    file.set_permissions(fs::Permissions::from_mode(0o600)).map_err(|e| e.to_string())?;
-    file.write_all(&bytes).map_err(|e| crate::trf!("无法保存远端连接：{e}", "Could not save the remote connections: {e}"))?;
-    fs::rename(temporary, path).map_err(|e| crate::trf!("无法保存远端连接：{e}", "Could not save the remote connections: {e}"))
+    let text = serde_json::to_string(macs).map_err(|e| e.to_string())?;
+    shifu::app_session::write_atomic_private(path, &text)
+        .map_err(|e| crate::trf!("无法保存远端连接：{e}", "Could not save the remote connections: {e}"))
 }
 
 fn save(path: &Path, mac: RemoteMac) -> Result<(), String> {

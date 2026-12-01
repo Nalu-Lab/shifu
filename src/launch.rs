@@ -244,7 +244,9 @@ pub fn settle_permissions() -> Option<Permissions> {
 ///
 /// - `agent_permissions` saved: that.
 /// - `permissions_ask` saved (a fresh install that has not answered yet): `None`.
-/// - settings.json there but unreadable: `Bypass`, as before, and nothing is written over it.
+/// - settings.json there but unreadable (cannot be read, not JSON, not an object) or `agent_permissions` holding a
+///   value this version does not know: `Own`, and nothing is written over it. A damaged file is not taken as
+///   permission to skip every approval (until 12-01 it gave `Bypass`).
 /// - Otherwise the home is seen by this version for the first time. Anything already in it (agent records,
 ///   settings, the shell PATH cache, ...) means an earlier version was used, which started agents with `Bypass`
 ///   when nothing was saved: `Bypass` is saved, so an upgrade changes nothing. An empty or missing home is a fresh
@@ -254,16 +256,19 @@ pub fn settle_permissions() -> Option<Permissions> {
 /// (`.DS_Store`) do not count either.
 fn settle_permissions_in(home: &std::path::Path) -> Option<Permissions> {
     let path = home.join("settings.json");
-    let text = std::fs::read_to_string(&path).ok();
-    let settings = text.as_deref().and_then(|t| serde_json::from_str::<Value>(t).ok());
-    if let Some(saved) = settings.as_ref().and_then(|v| serde_json::from_value(v["agent_permissions"].clone()).ok()) {
-        return Some(saved);
+    let settings = match std::fs::read_to_string(&path) {
+        Ok(text) => match serde_json::from_str::<Value>(&text) {
+            Ok(v) if v.is_object() => Some(v),
+            _ => return Some(Permissions::Own),
+        },
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(_) => return Some(Permissions::Own),
+    };
+    if let Some(saved) = settings.as_ref().and_then(|v| v.get("agent_permissions")) {
+        return Some(serde_json::from_value(saved.clone()).unwrap_or(Permissions::Own));
     }
     if settings.as_ref().is_some_and(|v| v[ASK_KEY] == json!(true)) {
         return None;
-    }
-    if text.is_some() && settings.is_none() {
-        return Some(Permissions::Bypass);
     }
     if used_before(home) {
         if let Err(e) = save_permissions_in(&path, Permissions::Bypass) {
@@ -625,9 +630,31 @@ mod tests {
         assert_eq!(settle_permissions_in(&home), Some(Permissions::Own));
         save_permissions_in(&path, Permissions::Bypass).unwrap();
         assert_eq!(settings(&home), json!({"other": 1, "agent_permissions": "bypass"}));
-        std::fs::write(&path, "not json").unwrap();
-        assert_eq!(settle_permissions_in(&home), Some(Permissions::Bypass));
-        assert_eq!(std::fs::read_to_string(&path).unwrap(), "not json");
+        std::fs::remove_dir_all(&home).unwrap();
+    }
+
+    #[test]
+    fn a_damaged_or_unknown_setting_starts_agents_with_their_own_prompts() {
+        use std::os::unix::fs::PermissionsExt;
+        let home = temp_home("damaged");
+        std::fs::create_dir_all(home.join("agents")).unwrap();
+        let path = home.join("settings.json");
+        for text in ["not json", "", r#"{"agent_permissions": "bypass""#, "[]", "null",
+            r#"{"agent_permissions": "yolo"}"#, r#"{"agent_permissions": true}"#, r#"{"agent_permissions": null}"#] {
+            std::fs::write(&path, text).unwrap();
+            assert_eq!(settle_permissions_in(&home), Some(Permissions::Own), "{text:?}");
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), text, "{text:?} is left as it was");
+        }
+        // Present but unreadable (not a permission to read, or not a file).
+        std::fs::write(&path, r#"{"agent_permissions": "bypass"}"#).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o000)).unwrap();
+        if std::fs::read_to_string(&path).is_err() {
+            assert_eq!(settle_permissions_in(&home), Some(Permissions::Own));
+        }
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        std::fs::create_dir(&path).unwrap();
+        assert_eq!(settle_permissions_in(&home), Some(Permissions::Own));
         std::fs::remove_dir_all(&home).unwrap();
     }
 

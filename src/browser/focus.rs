@@ -44,18 +44,27 @@ pub fn activate(pid: i32) -> bool {
         fn objc_getClass(name: *const c_char) -> *mut c_void;
         fn sel_registerName(name: *const c_char) -> *mut c_void;
         fn objc_msgSend();
+        fn objc_autoreleasePoolPush() -> *mut c_void;
+        fn objc_autoreleasePoolPop(pool: *mut c_void);
     }
     // SAFETY: Objective-C messages with the exact signatures of +[NSRunningApplication
     // runningApplicationWithProcessIdentifier:] (pid_t -> id) and -[NSRunningApplication activateWithOptions:]
-    // (NSUInteger -> BOOL); a nil app is checked before the second message.
+    // (NSUInteger -> BOOL); a nil app is checked before the second message. BOOL is a C `signed char` on macOS: it is
+    // read as `i8` and compared with 0, never taken as a Rust `bool` (any byte other than 0 or 1 would be undefined
+    // behaviour). The looked-up app is autoreleased; the pool around the calls frees it here, since a CLI thread has
+    // no pool of its own and `Guard::poll` calls this repeatedly.
     unsafe {
         let class = objc_getClass(c"NSRunningApplication".as_ptr());
         if class.is_null() { return false; }
+        let pool = objc_autoreleasePoolPush();
         let lookup: extern "C" fn(*mut c_void, *mut c_void, i32) -> *mut c_void = std::mem::transmute(objc_msgSend as *const ());
         let app = lookup(class, sel_registerName(c"runningApplicationWithProcessIdentifier:".as_ptr()), pid);
-        if app.is_null() { return false; }
-        let send: extern "C" fn(*mut c_void, *mut c_void, usize) -> bool = std::mem::transmute(objc_msgSend as *const ());
-        send(app, sel_registerName(c"activateWithOptions:".as_ptr()), 0)
+        let accepted = !app.is_null() && {
+            let send: extern "C" fn(*mut c_void, *mut c_void, usize) -> i8 = std::mem::transmute(objc_msgSend as *const ());
+            send(app, sel_registerName(c"activateWithOptions:".as_ptr()), 0) != 0
+        };
+        objc_autoreleasePoolPop(pool);
+        accepted
     }
 }
 
@@ -113,5 +122,14 @@ mod tests {
         assert_eq!(parse_pid("\n"), None);
         assert!(is_automation_args("/Applications/Google Chrome.app/Contents/MacOS/Google Chrome --remote-debugging-pipe --user-data-dir=/x"));
         assert!(!is_automation_args("/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"));
+    }
+
+    #[test]
+    fn activating_a_process_that_is_not_there_is_refused_without_a_crash() {
+        // Many calls: each lookup's autoreleased result is freed by the pool, and the BOOL answer is read as i8.
+        for _ in 0..200 {
+            assert!(!activate(i32::MAX));
+            assert!(!activate(-1));
+        }
     }
 }

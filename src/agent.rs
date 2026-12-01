@@ -230,13 +230,17 @@ pub fn lock() -> Res<fs::File> {
 
 /// 先写临时文件再 rename，读的人不会读到半个文件。
 pub fn save(agent: &Agent) -> Res<()> {
-    let dest = agent_path(&agent.name)?;
-    let dir = agents_dir();
-    fs::create_dir_all(&dir).map_err(|e| crate::trf!("创建 {} 失败: {e}", "Creating {} failed: {e}", dir.display()))?;
+    check_name(&agent.name)?;
+    save_in(&agents_dir(), agent)
+}
+
+fn save_in(dir: &Path, agent: &Agent) -> Res<()> {
+    let dest = dir.join(format!("{}.json", agent.name));
+    fs::create_dir_all(dir).map_err(|e| crate::trf!("创建 {} 失败: {e}", "Creating {} failed: {e}", dir.display()))?;
     let text = serde_json::to_string_pretty(agent).map_err(|e| crate::trf!("序列化失败: {e}", "Serializing failed: {e}"))?;
-    let tmp = dir.join(format!(".{}.{}.tmp", agent.name, std::process::id()));
-    fs::write(&tmp, text).map_err(|e| crate::trf!("写 {} 失败: {e}", "Writing {} failed: {e}", tmp.display()))?;
-    fs::rename(&tmp, &dest).map_err(|e| crate::trf!("改名到 {} 失败: {e}", "Renaming to {} failed: {e}", dest.display()))
+    // A temporary file of its own per save: two threads of one process saving the same record once shared
+    // `.<name>.<pid>.tmp`, so one could rename the other's half-written file into place.
+    crate::app_session::write_atomic(&dest, &text).map_err(|e| crate::trf!("写 {} 失败: {e}", "Writing {} failed: {e}", dest.display()))
 }
 
 /// Like `save`, but only when no record of that name exists yet; `Ok(false)` when one does. The whole file
@@ -540,6 +544,45 @@ mod tests {
             assert!(save(&record).is_err(), "save {bad:?}");
             assert!(save_new(&record).is_err(), "save_new {bad:?}");
         }
+    }
+
+    #[test]
+    fn threads_saving_one_record_never_publish_a_partial_file() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let dir = std::env::temp_dir().join(format!("shifu-agent-saves-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let path = dir.join("claude-x.json");
+        let done = AtomicBool::new(false);
+        let broken = std::thread::scope(|scope| {
+            let reader = scope.spawn(|| {
+                let mut broken = Vec::new();
+                while !done.load(Ordering::SeqCst) {
+                    if let Ok(text) = fs::read_to_string(&path)
+                        && serde_json::from_str::<Agent>(&text).is_err()
+                    {
+                        broken.push(text.len());
+                    }
+                }
+                broken
+            });
+            let writers: Vec<_> = (0..8).map(|n| {
+                let dir = &dir;
+                scope.spawn(move || {
+                    let mut record = sample("claude-x", Status::Idle, n, "%1");
+                    record.last_message = Some(format!("{n}").repeat(64 * 1024 * (n as usize + 1)));
+                    (0..20).filter_map(|_| save_in(dir, &record).err()).collect::<Vec<_>>()
+                })
+            }).collect();
+            let failed: Vec<_> = writers.into_iter().flat_map(|w| w.join().unwrap_or_default()).collect();
+            done.store(true, Ordering::SeqCst);
+            (reader.join().unwrap(), failed)
+        });
+        let (broken, failed) = broken;
+        let leftovers: Vec<_> = fs::read_dir(&dir).unwrap().filter_map(Result::ok).map(|e| e.file_name()).collect();
+        fs::remove_dir_all(&dir).unwrap();
+        assert!(broken.is_empty(), "partial records seen, lengths {broken:?}");
+        assert!(failed.is_empty(), "{failed:?}");
+        assert_eq!(leftovers.len(), 1, "{leftovers:?}");
     }
 
     #[test]

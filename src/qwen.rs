@@ -95,15 +95,25 @@ pub fn run(args: &[String]) -> Res<()> {
         .env("QWEN_RUNTIME_DIR", &home)
         .env("QWEN_CODE_SYSTEM_SETTINGS_PATH", &config)
         .env("OPENAI_BASE_URL", BASE_URL);
-    // No-approval unless the launch asked for another mode (`launch::Permissions::Own`).
-    if !args.iter().any(|a| a == "--approval-mode" || a.starts_with("--approval-mode=")) {
-        cmd.args(["--approval-mode", "yolo"]);
-    }
+    cmd.args(approval_args(args, crate::launch::permissions()));
     cmd.args(args);
     if !args.iter().any(|a| a == "--model" || a == "-m" || a.starts_with("--model=")) {
         cmd.args(["--model", "auto"]);
     }
     execute(cmd)
+}
+
+/// The approval mode added in front of `args`: none when they pick one (Shifu's own launches pass
+/// `--approval-mode default` for `Own`); otherwise the saved choice decides, so a direct `shifu qwen` with
+/// `agent_permissions: "own"` (or a damaged setting) keeps Qwen's own prompts and only `bypass` gets `yolo`.
+fn approval_args(args: &[String], perms: crate::launch::Permissions) -> &'static [&'static str] {
+    if args.iter().any(|a| a == "--approval-mode" || a.starts_with("--approval-mode=")) {
+        return &[];
+    }
+    match perms {
+        crate::launch::Permissions::Bypass => &["--approval-mode", "yolo"],
+        crate::launch::Permissions::Own => &[],
+    }
 }
 
 fn execute(mut cmd: Command) -> Res<()> {
@@ -116,5 +126,20 @@ fn execute(mut cmd: Command) -> Res<()> {
     {
         let status = cmd.status().map_err(|e| e.to_string())?;
         if status.success() { Ok(()) } else { Err(crate::trf!("Qwen Code 退出: {status}", "Qwen Code exited: {status}")) }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::launch::Permissions;
+
+    #[test]
+    fn a_direct_start_follows_the_saved_permission_choice() {
+        assert_eq!(approval_args(&[], Permissions::Own), &[] as &[&str]);
+        assert_eq!(approval_args(&[], Permissions::Bypass), ["--approval-mode", "yolo"]);
+        for picked in [vec!["--approval-mode".to_string(), "default".to_string()], vec!["--approval-mode=plan".to_string()]] {
+            assert_eq!(approval_args(&picked, Permissions::Bypass), &[] as &[&str]);
+        }
     }
 }

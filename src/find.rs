@@ -130,11 +130,11 @@ fn kind_exts(kind: &str) -> Vec<String> {
 /// `30m`, `36h`, `7d`, or a local date `2026-11-20`, as an absolute epoch second.
 fn parse_since(text: &str, now: i64) -> Res<i64> {
     let bad = || crate::trf!("看不懂时间 {text:?}：用 30m、36h、7d 或 2026-11-20", "Cannot read the time {text:?}: use 30m, 36h, 7d or 2026-11-20");
-    if let Some((num, unit)) = text.char_indices().last().map(|(i, c)| (&text[..i], c)) {
-        if let (Ok(n), Some(secs)) = (num.parse::<i64>(), match unit { 'm' => Some(60), 'h' => Some(3600), 'd' => Some(86_400), _ => None }) {
-            if n < 0 { return Err(bad()); }
-            return Ok(now - n * secs);
-        }
+    if let Some((num, unit)) = text.char_indices().last().map(|(i, c)| (&text[..i], c))
+        && let (Ok(n), Some(secs)) = (num.parse::<i64>(), match unit { 'm' => Some(60), 'h' => Some(3600), 'd' => Some(86_400), _ => None })
+    {
+        // Checked: `99999999999999999d` is an unreadable time, not an overflow panic or a wrapped date.
+        return n.checked_mul(secs).filter(|_| n >= 0).and_then(|ago| now.checked_sub(ago)).ok_or_else(bad);
     }
     let parts: Vec<&str> = text.split('-').collect();
     if let [y, m, d] = parts[..] {
@@ -340,11 +340,17 @@ fn local_time(t: i64) -> String {
     format!("{:04}-{:02}-{:02} {:02}:{:02}", tm.tm_year + 1900, tm.tm_mon + 1, tm.tm_mday, tm.tm_hour, tm.tm_min)
 }
 
+/// `t` split into calendar fields; the epoch (1970-01-01 00:00 UTC) when the C library cannot represent it.
 fn broken_down(t: i64, local: bool) -> libc::tm {
     let secs = t as libc::time_t;
-    // SAFETY: both functions fill the struct we own from a value we own.
+    // SAFETY: both functions fill the struct we own from a value we own, and return null when they cannot.
     let mut tm: libc::tm = unsafe { std::mem::zeroed() };
-    unsafe { if local { libc::localtime_r(&secs, &mut tm) } else { libc::gmtime_r(&secs, &mut tm) } };
+    let filled = unsafe { if local { libc::localtime_r(&secs, &mut tm) } else { libc::gmtime_r(&secs, &mut tm) } };
+    if filled.is_null() {
+        tm = unsafe { std::mem::zeroed() };
+        tm.tm_year = 70;
+        tm.tm_mday = 1;
+    }
     tm
 }
 
@@ -414,6 +420,21 @@ mod tests {
         assert_eq!(parse_since("2026-11-21", 0).unwrap() - day, 86_400);
         assert!(parse_since("yesterday", 0).is_err());
         assert!(parse_since("2026-13-01", 0).is_err());
+    }
+
+    #[test]
+    fn since_too_far_back_is_an_error_not_an_overflow() {
+        assert!(parse_since("9223372036854775807d", 0).is_err());
+        assert!(parse_since("200000000000000000m", 0).is_err());
+        assert!(parse_since("1d", i64::MIN).is_err());
+        assert!(parse_since("-1d", 0).is_err());
+    }
+
+    #[test]
+    fn a_time_the_c_library_cannot_split_shows_as_the_epoch() {
+        assert_eq!(iso_utc(i64::MAX), "1970-01-01T00:00:00Z");
+        assert_eq!(iso_utc(0), "1970-01-01T00:00:00Z");
+        assert_eq!(iso_utc(86_400), "1970-01-02T00:00:00Z");
     }
 
     #[test]

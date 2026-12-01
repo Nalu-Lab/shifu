@@ -67,19 +67,17 @@ exit $rc
     )
 }
 
-/// Adds `statusLine` to the settings file `write_claude_hooks` just wrote and writes the script it points at.
-pub fn install(cfg: &Config, settings_path: &str) -> Result<(), String> {
+/// Writes the status line script and adds the `statusLine` that runs it to `settings` (Claude's hooks file, which
+/// the caller writes).
+pub fn install(cfg: &Config, settings: &mut Value) -> Result<(), String> {
     let script = script_path(cfg);
     write_atomic(&script, &script_text(&cfg.home, cfg.user_statusline.as_deref()))?;
-    let text = std::fs::read_to_string(settings_path).map_err(|e| format!("read {settings_path} failed: {e}"))?;
-    let mut settings: Value = serde_json::from_str(&text).map_err(|e| format!("{settings_path} is not valid JSON: {e}"))?;
-    let object = settings.as_object_mut().ok_or_else(|| format!("{settings_path} is not a JSON object"))?;
+    let object = settings.as_object_mut().ok_or("Claude's hooks settings are not a JSON object")?;
     object.insert(
         "statusLine".to_string(),
         json!({ "type": "command", "command": format!("sh {}", shell_quote(&script.to_string_lossy())) }),
     );
-    let out = serde_json::to_string_pretty(&settings).map_err(|e| format!("encode settings failed: {e}"))?;
-    write_atomic(Path::new(settings_path), &out)
+    Ok(())
 }
 
 #[cfg(test)]
@@ -165,10 +163,8 @@ mod tests {
     fn install_adds_status_line_and_keeps_the_hooks() {
         let home = temp_dir("install");
         let cfg = Config { home: home.clone(), socket: "s".into(), shifu_bin: "shifu".into(), user_statusline: Some("echo x".into()) };
-        let settings = home.join("claude-hooks.json");
-        std::fs::write(&settings, r#"{"hooks":{"Stop":[]}}"#).unwrap();
-        install(&cfg, settings.to_str().unwrap()).unwrap();
-        let v: Value = serde_json::from_str(&std::fs::read_to_string(&settings).unwrap()).unwrap();
+        let mut v = json!({"hooks":{"Stop":[]}});
+        install(&cfg, &mut v).unwrap();
         assert_eq!(v["hooks"], json!({"Stop": []}));
         assert_eq!(v["statusLine"]["type"], "command");
         let command = v["statusLine"]["command"].as_str().unwrap();
