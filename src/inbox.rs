@@ -60,22 +60,38 @@ pub struct Input {
 /// Longest message typed into a composer as it is; anything longer, or with a line break, goes by file.
 const TYPED_LIMIT: usize = 200;
 
-fn pointer(text: &str, file: &Path) -> String {
+fn pointer(text: &str, file: &Path) -> Res<String> {
     pointer_in(text, file, crate::lang::english())
 }
 
 /// The one-line pointer in either language. It stays under `TYPED_LIMIT` (it is typed into the composer and
 /// matched there): the quoted start of the message gets what the note and the path leave, up to 60 characters.
-fn pointer_in(text: &str, file: &Path, english: bool) -> String {
+/// A path too long even for the bare note gets a shorter note; one too long for that is refused, before anything
+/// is stored, rather than typing an oversized line.
+fn pointer_in(text: &str, file: &Path, english: bool) -> Res<String> {
     let first = text.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or("");
-    let note = if english {
-        format!("… (full text: {}; read it first)", file.display())
+    let path = file.display();
+    let notes = if english {
+        [format!("… (full text: {path}; read it first)"), format!("… (full text: {path})")]
     } else {
-        format!("…（全文在 {}，先读完再处理）", file.display())
+        [format!("…（全文在 {path}，先读完再处理）"), format!("…（全文 {path}）")]
     };
-    let room = TYPED_LIMIT.saturating_sub(note.chars().count() + 1).min(60);
+    let Some(note) = notes.into_iter().find(|n| n.chars().count() + 1 < TYPED_LIMIT) else {
+        return Err(crate::trf!("消息的存放路径太长，没法在输入框里指向它：{path}", "The path to the saved message is too long to point at from the input box: {path}"));
+    };
+    let room = (TYPED_LIMIT - 1 - note.chars().count()).min(60);
     let head: String = first.chars().take(room).collect();
-    format!("{head}{note}")
+    Ok(format!("{head}{note}"))
+}
+
+/// The file a long message is saved in: `<id>.md`, or for a long id its first 16 characters and a hash of the whole,
+/// so the path, and with it the pointer, stays short (`pointer_in`). Read back through `Input::full_text`.
+fn body_file_name(id: &str) -> String {
+    if id.len() <= 24 {
+        return format!("{id}.md");
+    }
+    let hash = id.bytes().fold(0xcbf2_9ce4_8422_2325u64, |h, b| (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3));
+    format!("{}-{hash:016x}.md", &id[..16])
 }
 
 /// What the sender wrote, whether it was typed or saved to a file.
@@ -222,9 +238,11 @@ fn enqueue_input(home: &Path, agent: &Agent, id: &str, text: &str, expires_at: O
         };
     }
     let (typed, full_text) = if text.contains('\n') || text.chars().count() > TYPED_LIMIT {
-        let file = dir.join(format!("{id}.md"));
+        let file = dir.join(body_file_name(id));
+        // The pointer first: a path too long to point at stores nothing.
+        let pointer = pointer(text, &file)?;
         write_atomic(&file, text)?;
-        (pointer(text, &file), Some(file))
+        (pointer, Some(file))
     } else {
         (text.to_string(), None)
     };
@@ -949,11 +967,30 @@ mod tests {
         let long = format!("Please review the release notes for 0.4.12 and check every link. {}", "detail ".repeat(100));
         let file = Path::new("/Users/someone/.shifu/app/inbox/codex-nalu-dev/full/tell-13549-1796106239871254000.md");
         for english in [false, true] {
-            let p = pointer_in(&long, file, english);
+            let p = pointer_in(&long, file, english).unwrap();
             assert!(p.chars().count() < TYPED_LIMIT, "{} characters: {p}", p.chars().count());
             assert!(p.starts_with("Please review") && p.contains(&*file.to_string_lossy()), "{p}");
         }
-        assert!(pointer_in(&long, file, true).ends_with("; read it first)"));
+        assert!(pointer_in(&long, file, true).unwrap().ends_with("; read it first)"));
+        // The reviewer's case: a 178-character path. Both languages still fit, with the shorter note if needed.
+        let deep = PathBuf::from(format!("/Users/someone/{}/inbox/codex-nalu-dev/{}.md", "x".repeat(78), "y".repeat(60)));
+        assert_eq!(deep.to_string_lossy().chars().count(), 178);
+        for english in [false, true] {
+            let p = pointer_in(&long, &deep, english).unwrap();
+            assert!(p.chars().count() < TYPED_LIMIT && p.contains(&*deep.to_string_lossy()), "{} characters: {p}", p.chars().count());
+        }
+        // A path no note can fit is refused rather than stored oversized.
+        let too_deep = PathBuf::from(format!("/{}.md", "z".repeat(200)));
+        assert!(pointer_in(&long, &too_deep, true).is_err() && pointer_in(&long, &too_deep, false).is_err());
+    }
+
+    #[test]
+    fn long_ids_get_short_body_files() {
+        assert_eq!(body_file_name("long"), "long.md");
+        let id = format!("tell-{}", "9".repeat(75));
+        let name = body_file_name(&id);
+        assert!(name.len() <= 37 && name.starts_with(&id[..16]), "{name}");
+        assert_ne!(name, body_file_name(&format!("tell-{}8", "9".repeat(74))), "ids sharing a start get different files");
     }
 
     #[test]

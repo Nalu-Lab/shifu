@@ -9,6 +9,7 @@ import { spawn } from 'node:child_process';
 import { once } from 'node:events';
 import { fileURLToPath } from 'node:url';
 import { createService, call } from '../service.mjs';
+import { inLanguage } from '../lang.mjs';
 import { fixture } from './fixture.mjs';
 import { machineCapacity, readCapacity } from '../capacity.mjs';
 
@@ -612,5 +613,18 @@ test('读取失败是普通失败：范围不存在时不报未知结果，任�
     assert.equal(failed.error.phase, 'not_dispatched');
     assert.equal(ok(await s.request({ method: 'find', task: 'scope', actorId: a, lease, queries: ['ONLY-NEXT-PAGE'] })).results[0].found, true);
     ok(await s.request({ method: 'close', task: 'scope', actorId: a, lease, discard: true }));
+  } finally { await s.cleanup(); }
+});
+
+test('同一服务按每个调用方的语言回复，错误码和阶段不变', required, async () => {
+  const s = await setup();
+  try {
+    const missing = { method: 'join', task: 'no-such-task', label: 'A' };
+    const zh = await inLanguage('zh', () => s.request(missing));
+    const en = await inLanguage('en', () => s.request(missing));
+    assert.equal(zh.ok, false);
+    assert.deepEqual([en.error.code, en.error.phase], [zh.error.code, zh.error.phase]);
+    assert.match(zh.error.message, /[一-鿿]/);
+    assert.doesNotMatch(en.error.message, /[一-鿿]/, en.error.message);
   } finally { await s.cleanup(); }
 });

@@ -3,7 +3,7 @@ import { randomUUID, randomBytes } from 'node:crypto';
 import { mkdir, open, readFile, writeFile, unlink, lstat, chmod } from 'node:fs/promises';
 import { join } from 'node:path';
 import { StringDecoder } from 'node:string_decoder';
-import { tr } from './lang.mjs';
+import { LANGUAGE_FIELD, callerLanguage, inLanguage, tr } from './lang.mjs';
 import { Broker, MAX_REQUEST, MAX_RESULT } from './broker.mjs';
 import { BrowserError, PlaywrightProvider } from './playwright.mjs';
 
@@ -88,11 +88,16 @@ export async function createService({ home, endpoint, connect, providerOptions, 
         const end = buffer.indexOf('\n');
         if (end < 0) return;
         accepted = true;
-        void (async () => {
+        let parsed;
+        try { parsed = JSON.parse(buffer.slice(0, end)); } catch { parsed = undefined; }
+        const language = parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed[LANGUAGE_FIELD] : undefined;
+        if (language !== undefined) delete parsed[LANGUAGE_FIELD];
+        void inLanguage(language, async () => {
           let response;
           let shouldStop = false;
           try {
-            const request = JSON.parse(buffer.slice(0, end));
+            if (parsed === undefined) throw new SyntaxError('invalid JSON');
+            const request = parsed;
             if (request.method === 'stop') {
               broker.control(request);
               if (broker.tasks.size > 0) throw new BrowserError('TASKS_RETAINED', tr('仍有任务页；先逐项复核释放，不自动关闭草稿。', 'Task pages remain; check and release each one first. Drafts are not closed automatically.'));
@@ -106,7 +111,7 @@ export async function createService({ home, endpoint, connect, providerOptions, 
           if (Buffer.byteLength(line) > MAX_RESULT) line = JSON.stringify({ ok: false, error: { code: 'RESULT_TOO_LARGE', message: tr('结果超过32 KiB，先查任务状态，不自动重发动作。', 'The result exceeds 32 KiB; check the task status first. Actions are not resent automatically.'), phase: 'outcome_unknown' } }) + '\n';
           if (shouldStop) socket.once('close', () => { void stop().catch(error => { process.stderr.write(tr(`网页服务停止失败：${error.message}\n`, `The web service failed to stop: ${error.message}\n`)); process.exitCode = 1; }); });
           socket.end(line);
-        })();
+        });
       });
     });
     await new Promise((resolve, reject) => { server.once('error', reject); server.listen(socketPath, resolve); });
@@ -120,7 +125,8 @@ export async function createService({ home, endpoint, connect, providerOptions, 
 }
 
 export function call(home, request, { timeout = 45000 } = {}) {
-  const line = JSON.stringify(request) + '\n';
+  // The service answers in the caller's language (lang.mjs); the field is removed before the request is handled.
+  const line = JSON.stringify({ ...request, [LANGUAGE_FIELD]: callerLanguage() }) + '\n';
   if (Buffer.byteLength(line) > MAX_REQUEST) return Promise.reject(new BrowserError('REQUEST_TOO_LARGE', tr('请求超过64 KiB。', 'The request exceeds 64 KiB.')));
   return new Promise((resolve, reject) => {
     let buffer = '';
