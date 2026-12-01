@@ -18,6 +18,14 @@ fn has_session(socket: &str, name: &str) -> bool {
         .success()
 }
 
+/// A pane's process in the test above; does nothing in a normal run.
+#[test]
+fn sleeper() {
+    if std::env::var_os("SHIFU_TEST_SLEEPER").is_some() {
+        std::thread::sleep(std::time::Duration::from_secs(600));
+    }
+}
+
 #[test]
 fn app_conversations_get_their_own_session() {
     if std::env::var_os("SHIFU_APP_NEW_TEST_CHILD").is_none() {
@@ -64,7 +72,12 @@ fn app_conversations_get_their_own_session() {
     fs::set_permissions(&fake_shifu, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
     let sidebar = format!("'{}' sidebar", fake_shifu.display());
     let workbench_window = |name: &str| {
-        let created = tmux(&socket, &["new-window", "-d", "-P", "-F", "#{window_id} #{pane_id}", "-t", "=shifu:", "-n", name, "sleep 601"]);
+        // As `open_agent_window` starts one: named after the conversation, SHIFU_ID in its environment.
+        let id = format!("SHIFU_ID={name}");
+        // The pane runs this test program as a sleeper (`sleeper`): macOS does not show the environment of its own
+        // system binaries such as /bin/sleep, while an agent's process (node, codex) shows it like this one.
+        let sleeper = format!("'{}' --exact sleeper --nocapture", std::env::current_exe().unwrap().display());
+        let created = tmux(&socket, &["new-window", "-d", "-P", "-F", "#{window_id} #{pane_id}", "-t", "=shifu:", "-n", name, "-e", &id, "-e", "SHIFU_TEST_SLEEPER=1", &sleeper]);
         let (window, pane) = created.split_once(' ').unwrap();
         (window.to_string(), pane.to_string())
     };
@@ -137,6 +150,34 @@ fn app_conversations_get_their_own_session() {
     app_session::kill_agent("closing").unwrap();
     assert!(agent::load("closing").unwrap().is_none());
     assert_eq!(tmux(&socket, &["display-message", "-p", "-t", &closing_pane, "#{pane_id}"]), "", "the closed conversation's pane still runs");
+
+    // 6c. A stale record whose id a restarted server gave to the workbench's home pane: no SHIFU_ID of its own, so
+    //     it is not taken.
+    let home_pane = tmux(&socket, &["list-panes", "-t", "=shifu:home", "-F", "#{pane_id}"]);
+    let mut legacy = started.clone();
+    legacy.name = "legacy".into();
+    legacy.pane_id = Some(home_pane.clone());
+    agent::save(&legacy).unwrap();
+    assert!(!app_session::reclaim_moved(&tmux_here, &legacy).unwrap());
+    assert_eq!(tmux(&socket, &["display-message", "-p", "-t", &home_pane, "#{session_name}"]), "shifu");
+    agent::remove("legacy").unwrap();
+
+    // 7c. `x.y` and `x_y` share the session name `x_y`. Closing `x_y` while that session holds `x.y` ends nothing.
+    let (_, dotted_pane) = workbench_window("x.y");
+    let mut xy_dot = started.clone();
+    xy_dot.name = "x.y".into();
+    xy_dot.pane_id = Some(dotted_pane.clone());
+    agent::save(&xy_dot).unwrap();
+    app_session::attachment_target(&tmux_here, &xy_dot).unwrap();
+    let (_, under_pane) = workbench_window("x_y");
+    let mut xy_under = started.clone();
+    xy_under.name = "x_y".into();
+    xy_under.pane_id = Some(under_pane.clone());
+    agent::save(&xy_under).unwrap();
+    assert!(app_session::kill_agent("x_y").is_err());
+    assert!(agent::load("x_y").unwrap().is_some() && agent::load("x.y").unwrap().is_some());
+    assert_eq!(tmux(&socket, &["display-message", "-p", "-t", &dotted_pane, "#{session_name}"]), "x_y", "x.y's session was ended");
+    assert_eq!(tmux(&socket, &["display-message", "-p", "-t", &under_pane, "#{pane_id}"]), under_pane);
 
     // 7b. Close of a stale record naming another live conversation's pane ends nothing and keeps the record.
     let mut impostor = started.clone();

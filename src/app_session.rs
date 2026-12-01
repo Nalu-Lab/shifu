@@ -225,7 +225,11 @@ fn reclaim_locked(tmux: &Tmux, record: &Agent) -> Res<bool> {
     if !plain_name(name) || tmux.run(["has-session", "-t", &own]).is_ok() {
         return Ok(false);
     }
-    if agent::list().0.iter().filter(|a| a.pane_id.as_deref() == Some(pane.as_str())).count() != 1 {
+    // Positive evidence it is this conversation's pane, not one a restarted server gave the same id (the
+    // workbench's home pane, another conversation): Shifu starts every conversation with SHIFU_ID=<name>.
+    if agent::list().0.iter().filter(|a| a.pane_id.as_deref() == Some(pane.as_str())).count() != 1
+        || pane_owner(tmux, &pane).as_deref() != Some(name.as_str())
+    {
         return Ok(false);
     }
     let Ok(found) = tmux.run(["display-message", "-p", "-t", &pane, "#{pane_dead} #{window_id} #{session_name}"]) else {
@@ -266,6 +270,26 @@ fn reclaim_locked(tmux: &Tmux, record: &Agent) -> Res<bool> {
         agent::save(&Agent { window_id: Some(window), ..latest })?;
     }
     Ok(true)
+}
+
+/// The conversation a pane was started for: `SHIFU_ID` in the environment of the pane's process (`new_session_args`,
+/// `open_agent_window` and Resume all set it). `None` when it has none or it cannot be read.
+fn pane_owner(tmux: &Tmux, pane: &str) -> Option<String> {
+    let pid = tmux.run(["display-message", "-p", "-t", pane, "#{pane_pid}"]).ok()?;
+    let pid: u32 = pid.trim().parse().ok()?;
+    let environ = std::fs::read(format!("/proc/{pid}/environ")).map(|bytes| {
+        bytes.split(|b| *b == 0).map(|v| String::from_utf8_lossy(v).into_owned()).collect::<Vec<_>>()
+    });
+    let vars = match environ {
+        Ok(vars) => vars,
+        // macOS has no /proc: `ps -E` prints the command followed by its environment.
+        Err(_) => {
+            let mut ps = Command::new("ps");
+            ps.args(["-E", "-ww", "-o", "command=", "-p", &pid.to_string()]);
+            run_command(ps).ok()?.split_whitespace().map(str::to_string).collect()
+        }
+    };
+    vars.iter().rev().find_map(|v| v.strip_prefix("SHIFU_ID=")).map(str::to_string)
 }
 
 /// The workbench's sidebar pane as tmux reports its start command: `"'<…>/shifu' sidebar"`, the
@@ -528,6 +552,12 @@ pub fn kill_agent(name: &str) -> Res<()> {
         && tmux.known_panes()?.contains_key(pane)
     {
         reclaim_locked(&tmux, &record)?;
+        // Two names can share one session name (`a.b` and `a_b`, see `session_name`): end the session only when
+        // it holds this conversation's pane; otherwise both records and panes stay.
+        let holder = tmux.run(["display-message", "-p", "-t", pane, "#{session_name}"]).unwrap_or_default();
+        if !holder.trim().is_empty() && holder.trim() != session_name(name) {
+            return Err(format!("{name}'s pane is not in its own session; nothing was closed"));
+        }
         tmux.run(["kill-session", "-t", &exact_target(name)])?;
     }
     // A hook that is already saving finishes first. Later hooks see that the record is gone.
