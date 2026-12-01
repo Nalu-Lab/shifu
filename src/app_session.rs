@@ -257,8 +257,9 @@ fn write_settings(cfg: &Config, kind: Kind) -> Res<String> {
 /// `claude-opus-5-5`, `gpt-6.1-sol` or `high` are expected.
 fn check_pick(what: &str, value: Option<&str>) -> Res<()> {
     match value {
-        // '/' for Kimi's, opencode's and Pi's ids (`kimi-code/k3`, `openrouter/x:free`).
-        Some(v) if v.is_empty() || !v.chars().all(|c| c.is_ascii_alphanumeric() || "._-/:".contains(c)) => {
+        // '/' for Kimi's, opencode's and Pi's ids (`kimi-code/k3`, `openrouter/x:free`);
+        // '[' ']' for Claude's long-context ids (`opus[1m]`), which its own model list offers.
+        Some(v) if v.is_empty() || !v.chars().all(|c| c.is_ascii_alphanumeric() || "._-/:[]".contains(c)) => {
             Err(format!("{what} {v:?} is not a model id"))
         }
         _ => Ok(()),
@@ -418,6 +419,14 @@ pub fn reveal(cwd: &str) -> Res<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn model_picks_allow_claude_long_context_ids_but_not_shell_text() {
+        assert!(check_pick("model", Some("opus[1m]")).is_ok());
+        assert!(check_pick("model", Some("kimi-code/k3")).is_ok());
+        assert!(check_pick("model", Some("opus; rm -rf ~")).is_err());
+        assert!(check_pick("model", Some("")).is_err());
+    }
 
     #[test]
     fn names_a_task_still_lists_count_as_taken() {
