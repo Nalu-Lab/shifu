@@ -43,9 +43,11 @@ export interface CopyPanel {
  * does not get to overwrite what the user copied. The window must have the keyboard and be on screen (WKWebView keeps
  * a background window's textarea as `activeElement`), the panel must be laid out in it, and then either its xterm has
  * focus or the user clicked or typed in it within `OSC52_USER_MS` (a tmux selection arrives on mouse release).
+ * `visibility`: the panel's computed CSS visibility, or "hidden" when Dockview says the panel is not visible. With
+ * the `always` renderer an inactive tab stays connected and keeps its size; only its visibility gives it away.
  */
-export function osc52Allowed(doc: CopyDocument, panel: CopyPanel, sinceInput: number): boolean {
+export function osc52Allowed(doc: CopyDocument, panel: CopyPanel, visibility: string, sinceInput: number): boolean {
   if (!doc.hasFocus() || doc.visibilityState !== "visible") return false;
-  if (!panel.isConnected || panel.clientWidth <= 0 || panel.clientHeight <= 0) return false;
+  if (!panel.isConnected || panel.clientWidth <= 0 || panel.clientHeight <= 0 || visibility !== "visible") return false;
   return (doc.activeElement !== null && panel.contains(doc.activeElement)) || sinceInput <= OSC52_USER_MS;
 }

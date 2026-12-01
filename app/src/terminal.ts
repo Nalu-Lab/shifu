@@ -72,6 +72,8 @@ export class TerminalPanel implements IContentRenderer {
   private destroyed = false;
   /** When the user last clicked or typed in this terminal (see `osc52Allowed`). */
   private lastInput = -Infinity;
+  /** Dockview's view of whether this panel is on screen (an inactive tab is not), read by the OSC 52 gate. */
+  private dockVisible: () => boolean = () => true;
   /** The one reconnect check after the client exited; cancelled when the panel goes. */
   private retryTimer: number | undefined;
   /** The start time of the exited agent the banner was last painted for (null: running); a change repaints it. */
@@ -111,6 +113,7 @@ export class TerminalPanel implements IContentRenderer {
   init(params: GroupPanelPartInitParameters): void {
     this.name = params.params?.agent ?? params.api.id;
     this.group = params.api.group;
+    this.dockVisible = () => params.api.isVisible;
     params.api.onDidGroupChange(() => (this.group = params.api.group));
     if (!this.opened) this.open();
     params.api.onDidActiveChange(({ isActive }) => {
@@ -152,7 +155,8 @@ export class TerminalPanel implements IContentRenderer {
       this.host.addEventListener(type, () => (this.lastInput = Date.now()), true);
     this.term.parser.registerOscHandler(52, (data) => {
       const text = decodeOsc52(data);
-      if (text !== null && osc52Allowed(document, this.host, Date.now() - this.lastInput))
+      const visibility = this.dockVisible() ? getComputedStyle(this.host).visibility : "hidden";
+      if (text !== null && osc52Allowed(document, this.host, visibility, Date.now() - this.lastInput))
         void clipboardWrite(text).catch(reportError);
       return true;
     });

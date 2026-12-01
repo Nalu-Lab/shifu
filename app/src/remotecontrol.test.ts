@@ -87,7 +87,13 @@ describe("pairing another Mac", () => {
     const {target} = parsePairLink(link);
     expect(pairingPage(link, target, {origin: "https://relay.example", host})).toBe(link);
     expect(pairingPage(link, target, {origin: "https://other.example", host: other})).toBe(link);
-    expect(pairingPage(link, target, {origin: "https://relay.example", host: other.toUpperCase()})).toBeNull();
+    expect(pairingPage(link, target, {origin: "https://relay.example", host: other})).toBeNull();
+  });
+
+  it("opens the address's exact Mac ID when this page's differs only in case", () => {
+    const link = `https://relay.example/h/${other}#pair=${fragment}`;
+    const {target} = parsePairLink(link);
+    expect(pairingPage(link, target, {origin: "https://relay.example", host: other.toUpperCase()})).toBe(link);
   });
 });
 

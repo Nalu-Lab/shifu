@@ -30,10 +30,11 @@ export interface RelayTarget { relay: string; host: string }
 /**
  * Where a pairing address has to be opened. Each remote Mac's page (relay origin and `/h/<host>`) keeps its own
  * saved device and reopens it on reload, so an address for another Mac or relay is opened on its own page and
- * paired there. Null: it is for this page.
+ * paired there; so is one whose Mac ID differs from this page's only in case. Null: it is for this page.
  */
 export function pairingPage(link: string, target: RelayTarget, here: {origin: string; host: string | null}): string | null {
-  if (target.relay === here.origin && target.host.toLowerCase() === here.host?.toLowerCase()) return null;
+  // Exact Mac ID, case included: it names the page, the relay connection and the saved device's key alike.
+  if (target.relay === here.origin && target.host === here.host) return null;
   return `${target.relay}/h/${target.host}${new URL(link).hash}`;
 }
 export interface SessionCatalog {
