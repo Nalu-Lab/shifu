@@ -103,7 +103,15 @@ fn wants_help(args: &[String]) -> bool {
     matches!(args.get(1).map(String::as_str), Some("-h" | "--help"))
 }
 
+/// Commands that work on the desktop app's conversations and settings. They choose its home before anything else,
+/// in particular before any text is put into a language: `shifu::lang` decides once, from the home in effect, so
+/// the app's own language choice counts. Computer Use reads its foreground policy from that home's settings too.
+const APP_COMMANDS: [&str; 10] = ["agents", "status", "tell", "resume", "inbox", "ask", "reply", "read", "remote", "computer"];
+
 fn dispatch(args: &[String]) -> Result<(), String> {
+    if args.first().is_some_and(|c| APP_COMMANDS.contains(&c.as_str())) {
+        bridge::default_to_app();
+    }
     if let Some(usage) = args.first().and_then(|c| subcommand_usage(c)).filter(|_| wants_help(args)) {
         println!("{usage}");
         return Ok(());
@@ -113,7 +121,6 @@ fn dispatch(args: &[String]) -> Result<(), String> {
         Some("new") => commands::cmd_new(&args[1..]),
         Some("ls") => commands::cmd_ls(),
         Some("agents") => {
-            bridge::default_to_app();
             shifu::clis::cmd_agents(&args[1..])
         }
         Some("jump") => commands::cmd_jump(),
@@ -128,31 +135,24 @@ fn dispatch(args: &[String]) -> Result<(), String> {
         Some("tally") => commands::cmd_tally(),
         Some("act") => commands::cmd_act(&args[1..]),
         Some("status") => {
-            bridge::default_to_app();
             bridge::cmd_status(&args[1..])
         }
         Some("tell") => {
-            bridge::default_to_app();
             bridge::cmd_tell(&args[1..])
         }
         Some("resume") => {
-            bridge::default_to_app();
             cmd_resume(&args[1..])
         }
         Some("inbox") => {
-            bridge::default_to_app();
             bridge::cmd_inbox(&args[1..])
         }
         Some("ask") => {
-            bridge::default_to_app();
             bridge::cmd_ask(&args[1..])
         }
         Some("reply") => {
-            bridge::default_to_app();
             bridge::cmd_reply(&args[1..])
         }
         Some("read") => {
-            bridge::default_to_app();
             bridge::cmd_read(&args[1..])
         }
         Some("sidebar") => sidebar::run(),

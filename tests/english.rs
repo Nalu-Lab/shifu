@@ -105,3 +105,23 @@ fn an_unset_shifu_home_still_follows_the_mac_s_language() {
     }
     fs::remove_dir_all(&home).unwrap();
 }
+
+/// #244, as reviewed: app-bound commands choose the app's home before any text is translated, so the app's own
+/// language choice beats the Mac's recorded language, and Computer Use reads that same home (its foreground policy
+/// lives in its settings.json; its language shows which home it chose).
+#[test]
+fn app_commands_follow_the_app_s_own_choice_with_shifu_home_unset() {
+    let home = std::env::temp_dir().join(format!("shifu-english-choice-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&home);
+    let app = home.join(".shifu/app");
+    fs::create_dir_all(&app).unwrap();
+    shifu::lang::save_system_language(&app, "en-US").unwrap();
+    fs::write(app.join("settings.json"), r#"{"language":"zh"}"#).unwrap();
+    for args in [&["status", "--bogus"][..], &["tell", "--help"][..], &["computer", "help"][..]] {
+        let out = Command::new(env!("CARGO_BIN_EXE_shifu")).args(args).env("HOME", &home).env_remove("SHIFU_HOME")
+            .env_remove("SHIFU_SOCKET").env_remove("TMUX").env_remove("TMUX_PANE").output().unwrap();
+        let text = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+        assert!(has_cjk(&text), "{args:?} ignored the app's choice of Chinese: {text}");
+    }
+    fs::remove_dir_all(&home).unwrap();
+}
