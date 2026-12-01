@@ -1,2 +1,0 @@
-- 桌面版可以关闭旧工作台里已退出的对话。两条记录指向同一个窗格时，Shifu 会保护仍在运行的对话。（还没装）
-- The desktop can dismiss exited legacy workbench conversations. Close protects the running conversation when two records point to the same pane.

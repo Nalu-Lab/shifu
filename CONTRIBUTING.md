@@ -40,3 +40,5 @@ what is written down, not read from the account.
 ## 5. Releases
 
 Release pull requests follow [docs/RELEASING.md](docs/RELEASING.md) and the same review. Pushing the tag and publishing the draft release are done only when Eddie says so.
+
+A release is claimed like an issue: the agent preparing it comments `Releasing <version>: <session> on <Mac>` on the release pull request. Until that agent says the release is published, nobody else merges into `main`, pushes or moves the release tag. Moving the tag starts a new build and cancels the one running (0.4.12 was built twice this way). Fixes for the next release wait.
