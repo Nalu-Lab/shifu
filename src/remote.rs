@@ -22,21 +22,48 @@ fn candidates(env: Option<PathBuf>, home: &Path, exe: Option<&Path>) -> Vec<Path
 pub fn run(args: &[String]) -> Res<()> {
     crate::bridge::default_to_app();
     let home = PathBuf::from(std::env::var_os("HOME").unwrap_or_default());
-    let exe = std::env::current_exe().ok();
-    let env = std::env::var_os("SHIFU_REMOTE_BIN").map(PathBuf::from);
-    let explicit = env.is_some();
-    let list = candidates(env, &home, exe.as_deref());
-    // A path set on purpose is used or reported, never skipped for another.
-    let binary = if explicit { list.into_iter().next() } else { list.into_iter().find(|p| p.is_file()) };
-    let Some(binary) = binary.filter(|p| p.is_file()) else {
-        return Err(crate::lang::tr(
-            "找不到远程入口。用发布版 Shifu.app（自带远程入口），或在 Shifu 源码里运行 bash scripts/install-remote.sh。",
-            "The remote gateway was not found. Use the release Shifu.app (it carries one), or run bash scripts/install-remote.sh in the Shifu source.",
-        )
-        .into());
+    // The real path: a `shifu` on PATH is often a symlink to the one inside the app.
+    let exe = crate::commands::shifu_exe().ok();
+    let binary = match std::env::var_os("SHIFU_REMOTE_BIN").map(PathBuf::from) {
+        // A path set on purpose is used, or reported; never skipped for another.
+        Some(set) if set.is_file() => set,
+        Some(set) => {
+            return Err(crate::trf!(
+                "SHIFU_REMOTE_BIN 指向的远程入口不存在：{}。改成正确的路径，或去掉这个变量。",
+                "SHIFU_REMOTE_BIN points at no remote gateway: {}. Correct the path, or unset it.",
+                set.display()
+            ));
+        }
+        None => match candidates(None, &home, exe.as_deref()).into_iter().find(|p| p.is_file()) {
+            Some(found) => found,
+            None => {
+                return Err(crate::lang::tr(
+                    "找不到远程入口。用发布版 Shifu.app（自带远程入口），或在 Shifu 源码里运行 bash scripts/install-remote.sh。",
+                    "The remote gateway was not found. Use the release Shifu.app (it carries one), or run bash scripts/install-remote.sh in the Shifu source.",
+                )
+                .into());
+            }
+        },
     };
+    let args = with_web_root(&binary, args);
     use std::os::unix::process::CommandExt;
-    Err(crate::trf!("启动远程入口失败: {}", "Starting the remote gateway failed: {}", Command::new(binary).args(args).exec()))
+    Err(crate::trf!("启动远程入口失败: {}", "Starting the remote gateway failed: {}", Command::new(&binary).args(&args).exec()))
+}
+
+/// `start` and `serve` of a gateway that has its web pages beside it (the app's `Resources/remote/web`) get
+/// `--web-root` to them, unless one was given: the gateway's own default is under its state folder, which a fresh
+/// install does not have.
+fn with_web_root(binary: &Path, args: &[String]) -> Vec<String> {
+    let mut args = args.to_vec();
+    let serving = matches!(args.first().map(String::as_str), Some("start" | "serve"));
+    let web = binary.parent().map(|dir| dir.join("web"));
+    if let Some(web) = web.filter(|w| serving && w.join("index.html").is_file())
+        && !args.iter().any(|a| a == "--web-root" || a.starts_with("--web-root="))
+    {
+        args.push("--web-root".into());
+        args.push(web.to_string_lossy().into_owned());
+    }
+    args
 }
 
 #[cfg(test)]
@@ -52,5 +79,21 @@ mod tests {
         assert_eq!(list[1], PathBuf::from("/Users/me/Applications/Shifu.app/Contents/Resources/remote/shifu-remote"));
         let set = candidates(Some(PathBuf::from("/opt/gw")), home, Some(exe));
         assert_eq!(set[0], PathBuf::from("/opt/gw"));
+    }
+
+    #[test]
+    fn the_gateway_s_own_web_pages_are_used_unless_given() {
+        let dir = std::env::temp_dir().join(format!("shifu-remote-web-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("web")).unwrap();
+        std::fs::write(dir.join("web/index.html"), "").unwrap();
+        let gateway = dir.join("shifu-remote");
+        let s = |v: &[&str]| v.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+        let web = dir.join("web").to_string_lossy().into_owned();
+        assert_eq!(with_web_root(&gateway, &s(&["start"])), s(&["start", "--web-root", &web]));
+        assert_eq!(with_web_root(&gateway, &s(&["serve", "--port", "1"])), s(&["serve", "--port", "1", "--web-root", &web]));
+        assert_eq!(with_web_root(&gateway, &s(&["start", "--web-root", "/mine"])), s(&["start", "--web-root", "/mine"]));
+        assert_eq!(with_web_root(&gateway, &s(&["agents"])), s(&["agents"]));
+        assert_eq!(with_web_root(Path::new("/nowhere/shifu-remote"), &s(&["start"])), s(&["start"]));
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }
