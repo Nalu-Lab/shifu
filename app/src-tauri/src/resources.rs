@@ -11,7 +11,7 @@ use serde::Serialize;
 use shifu::agent;
 use shifu::status::Status;
 use shifu::tmux::Tmux;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::process::Command;
 
 #[derive(Serialize, Debug, PartialEq)]
@@ -71,13 +71,15 @@ pub fn parse_ps(ps: &str) -> (HashMap<i32, Vec<i32>>, HashMap<i32, f32>) {
     (kids, cpu)
 }
 
-/// `root` and everything under it.
+/// `root` and everything under it, each once. `ps` is not one consistent snapshot (a pid can be reused while it
+/// runs) and lists `kernel_task` as its own parent, so the parent links can loop.
 pub fn tree(root: i32, kids: &HashMap<i32, Vec<i32>>) -> Vec<i32> {
     let mut all = vec![root];
+    let mut seen = HashSet::from([root]);
     let mut i = 0;
     while i < all.len() {
         if let Some(k) = kids.get(&all[i]) {
-            all.extend(k);
+            all.extend(k.iter().copied().filter(|pid| seen.insert(*pid)));
         }
         i += 1;
     }
@@ -194,6 +196,21 @@ mod tests {
         assert_eq!(tree(99, &kids), [99]);
         let total: f32 = t.iter().filter_map(|p| cpu.get(p)).sum();
         assert!((total - 113.8).abs() < 0.01, "{total}");
+    }
+
+    #[test]
+    fn looping_parent_links_end_and_list_each_process_once() {
+        // kernel_task is its own parent; 30 and 31 name each other after a pid was reused mid-listing.
+        let (kids, _) = parse_ps("  0     0   0.0\n  1     0   0.0\n 30    31   0.0\n 31    30   0.0\n 32    31   0.0\n 32    30   0.0\n");
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send((tree(0, &kids), tree(30, &kids)));
+        });
+        let (mut a, mut b) = rx.recv_timeout(std::time::Duration::from_secs(5)).expect("tree never finished on a loop");
+        a.sort();
+        b.sort();
+        assert_eq!(a, [0, 1]);
+        assert_eq!(b, [30, 31, 32]);
     }
 
     #[test]

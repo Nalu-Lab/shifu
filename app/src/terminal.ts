@@ -481,7 +481,7 @@ export class TerminalPanel implements IContentRenderer {
       this.outbox.attach(id);
       this.syncScrollStrip();
       register(id, {
-        data: (data) => this.term.write(data),
+        data: (data, done) => this.term.write(data, done),
         exit: (code) => {
           if (this.ptyId !== id) return;
           this.outbox.invalidate();

@@ -64,6 +64,19 @@ async fn pty_resize(ptys: State<'_, Ptys>, id: u32, cols: u16, rows: u16) -> Res
     tauri::async_runtime::spawn_blocking(move || ptys.resize(id, size(cols, rows))).await.map_err(|e| e.to_string())?
 }
 
+/// Runs `work` on the blocking pool, so neither the main thread (sync commands run there) nor an async worker waits
+/// on tmux, a subprocess or the disk.
+async fn off_main<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) -> Result<T, String> {
+    tauri::async_runtime::spawn_blocking(work).await.map_err(|e| e.to_string())
+}
+
+/// The page's terminal has written this PTY's output up to `seq` (flow control, see `pty::Flow`).
+#[tauri::command]
+async fn pty_ack(ptys: State<'_, Ptys>, id: u32, seq: u64) -> Result<(), String> {
+    ptys.ack(id, seq);
+    Ok(())
+}
+
 #[tauri::command]
 async fn pty_kill(ptys: State<'_, Ptys>, id: u32) -> Result<(), String> {
     let ptys = ptys.inner().clone();
@@ -90,9 +103,11 @@ async fn goals_get() -> Result<goals::Goals, String> {
 
 /// The live agents whose conversations mention `query`. Reads transcripts, so it runs off the main thread.
 #[tauri::command]
-async fn search_conversations(cache: State<'_, search::SearchCache>, query: String) -> Result<Vec<search::Hit>, String> {
-    let agents = shifu::agent::list().0;
-    Ok(cache.search(&search_sessions(&agents), &query))
+async fn search_conversations(app: AppHandle, query: String) -> Result<Vec<search::Hit>, String> {
+    off_main(move || {
+        let agents = shifu::agent::list().0;
+        app.state::<search::SearchCache>().search(&search_sessions(&agents), &query)
+    }).await
 }
 
 /// Fetch only the requested Codex session's file labels, using the existing incremental transcript cache.
@@ -119,33 +134,33 @@ fn search_sessions(agents: &[shifu::agent::Agent]) -> Vec<search::Session<'_>> {
 
 /// Memory per live agent and for the machine. Spawns `ps` and tmux, so off the main thread.
 #[tauri::command]
-async fn resources_get() -> resources::Resources {
-    resources::collect()
+async fn resources_get() -> Result<resources::Resources, String> {
+    off_main(resources::collect).await
 }
 
 #[tauri::command]
-async fn power_get(power: State<'_, power::Power>) -> Result<power::Status, String> {
-    power.get()
+async fn power_get(app: AppHandle) -> Result<power::Status, String> {
+    off_main(move || app.state::<power::Power>().get()).await?
 }
 
 #[tauri::command]
-async fn power_set(power: State<'_, power::Power>, mode: power::Mode) -> Result<power::Status, String> {
-    power.set(mode)
+async fn power_set(app: AppHandle, mode: power::Mode) -> Result<power::Status, String> {
+    off_main(move || app.state::<power::Power>().set(mode)).await?
 }
 
 #[tauri::command]
-async fn power_timer(power: State<'_, power::Power>, minutes: Option<u32>) -> Result<power::Status, String> {
-    power.timer(minutes)
+async fn power_timer(app: AppHandle, minutes: Option<u32>) -> Result<power::Status, String> {
+    off_main(move || app.state::<power::Power>().timer(minutes)).await?
 }
 
 #[tauri::command]
-async fn power_lid(power: State<'_, power::Power>, enabled: bool) -> Result<power::Status, String> {
-    power.set_lid(enabled)
+async fn power_lid(app: AppHandle, enabled: bool) -> Result<power::Status, String> {
+    off_main(move || app.state::<power::Power>().set_lid(enabled)).await?
 }
 
 #[tauri::command]
-async fn power_lid_setup(power: State<'_, power::Power>) -> Result<power::Status, String> {
-    power.authorize_lid()
+async fn power_lid_setup(app: AppHandle) -> Result<power::Status, String> {
+    off_main(move || app.state::<power::Power>().authorize_lid()).await?
 }
 
 /// How new and resumed agents start: "bypass" (no-approval flags) or "own" (each agent's own settings). A fresh
@@ -181,18 +196,19 @@ fn guide_done_set() -> Result<(), String> {
 /// Models each agent CLI offers here (Claude, Codex, CodeBuddy). Starts two CLIs briefly, so off the main thread.
 #[tauri::command]
 async fn models_list(cfg: State<'_, Config>) -> Result<Vec<models::AgentModels>, String> {
-    Ok(models::collect(&cfg.home.join("model-probe")))
+    let probe = cfg.home.join("model-probe");
+    off_main(move || models::collect(&probe)).await
 }
 
 #[tauri::command]
-fn agent_new(cfg: State<Config>, kind: String, cwd: String) -> Result<String, String> {
-    session::create_offered_agent(&cfg, &kind, &cwd, None, None)
+async fn agent_new(app: AppHandle, kind: String, cwd: String) -> Result<String, String> {
+    off_main(move || session::create_offered_agent(&app.state::<Config>(), &kind, &cwd, None, None)).await?
 }
 
 /// Ends the agent and takes it off its task.
 #[tauri::command]
-fn agent_kill(cfg: State<Config>, tasks: State<Tasks>, name: String) -> Result<TaskFile, String> {
-    tasks.kill_agent(&cfg, &name)
+async fn agent_kill(app: AppHandle, name: String) -> Result<TaskFile, String> {
+    off_main(move || app.state::<Tasks>().kill_agent(&app.state::<Config>(), &name)).await?
 }
 
 /// `null` before the first start of this version.
@@ -230,10 +246,13 @@ fn jev_log_tail() -> Option<String> {
     jev::log_tail()
 }
 
-/// Plan limits for the sidebar footer; later changes arrive as the `limits` event.
+/// Plan limits for the sidebar footer; later changes arrive as the `limits` event. Shares the watcher's Codex cache.
 #[tauri::command]
-fn limits_get(cfg: State<Config>, slow: State<limits::SlowLimits>) -> limits::Limits {
-    limits::collect(&cfg, &mut limits::CodexCache::default(), &slow)
+async fn limits_get(app: AppHandle) -> Result<limits::Limits, String> {
+    off_main(move || {
+        let slow = app.state::<limits::SlowLimits>();
+        limits::collect(&app.state::<Config>(), &mut slow.codex_cache(), &slow)
+    }).await
 }
 
 #[tauri::command]
@@ -262,12 +281,15 @@ fn cli_notice(bin: &str, reported: std::io::Result<std::process::Output>) -> Opt
 
 /// Hooks and the 项目经理 run `cfg.shifu_bin`: the CLI inside the app, or one installed apart from it. A missing
 /// one, or one from another build, goes unnoticed until a status looks wrong. `None` when it runs and matches.
-#[tauri::command(async)]
-fn cli_mismatch(cfg: State<Config>) -> Option<String> {
-    if !shifu::clis::shifu_usable(&cfg.shifu_bin) {
-        return Some(tr(pm::NO_CLI, pm::NO_CLI_EN).into());
-    }
-    cli_notice(&cfg.shifu_bin, std::process::Command::new(&cfg.shifu_bin).arg("version").output())
+#[tauri::command]
+async fn cli_mismatch(cfg: State<'_, Config>) -> Result<Option<String>, String> {
+    let bin = cfg.shifu_bin.clone();
+    off_main(move || {
+        if !shifu::clis::shifu_usable(&bin) {
+            return Some(tr(pm::NO_CLI, pm::NO_CLI_EN).into());
+        }
+        cli_notice(&bin, std::process::Command::new(&bin).arg("version").output())
+    }).await
 }
 
 /// Run once by the window at launch: cleans up after an update that changed the signing certificate (F28) and
@@ -311,19 +333,14 @@ fn bot_save(cfg: State<Config>, bots: State<bots::Bots>, id: String, profile: bo
 }
 
 #[tauri::command]
-fn bot_open(
-    cfg: State<Config>,
-    tasks: State<Tasks>,
-    bots: State<bots::Bots>,
-    id: String,
-    kind: String,
-    model: Option<String>,
-    effort: Option<String>,
-) -> Result<Changed, String> {
-    bots.open(&cfg, &id, |bot| {
-        open_pinned(&cfg, &tasks, &bot.dir, &bot.name, &kind,
-            Pick { model: model.as_deref(), effort: effort.as_deref() })
-    })
+async fn bot_open(app: AppHandle, id: String, kind: String, model: Option<String>, effort: Option<String>) -> Result<Changed, String> {
+    off_main(move || {
+        let (cfg, tasks) = (app.state::<Config>(), app.state::<Tasks>());
+        app.state::<bots::Bots>().open(&cfg, &id, |bot| {
+            open_pinned(&cfg, &tasks, &bot.dir, &bot.name, &kind,
+                Pick { model: model.as_deref(), effort: effort.as_deref() })
+        })
+    }).await?
 }
 
 /// The project manager's folder (its task is the one whose project is this folder).
@@ -335,16 +352,13 @@ fn pm_dir(cfg: State<Config>) -> Result<String, String> {
 /// The project manager's task with an agent in it (`kind`, as picked the first time): started the first time and
 /// again after it was ended. It works in its own folder, which holds its instructions.
 #[tauri::command]
-fn pm_open(
-    cfg: State<Config>,
-    tasks: State<Tasks>,
-    kind: String,
-    model: Option<String>,
-    effort: Option<String>,
-) -> Result<Changed, String> {
-    pm::require_cli(&cfg)?;
-    let dir = pm::ensure_dir(&cfg)?;
-    open_pinned(&cfg, &tasks, &dir, pm::TASK_NAME, &kind, Pick { model: model.as_deref(), effort: effort.as_deref() })
+async fn pm_open(app: AppHandle, kind: String, model: Option<String>, effort: Option<String>) -> Result<Changed, String> {
+    off_main(move || {
+        let (cfg, tasks) = (app.state::<Config>(), app.state::<Tasks>());
+        pm::require_cli(&cfg)?;
+        let dir = pm::ensure_dir(&cfg)?;
+        open_pinned(&cfg, &tasks, &dir, pm::TASK_NAME, &kind, Pick { model: model.as_deref(), effort: effort.as_deref() })
+    }).await?
 }
 
 /// The 每日分析 folder (its task is pinned under 项目经理).
@@ -355,15 +369,12 @@ fn daily_dir(cfg: State<Config>) -> Result<String, String> {
 
 /// The 每日分析 task with an agent in it, started like the project manager's. Scheduling is user-configured.
 #[tauri::command]
-fn daily_open(
-    cfg: State<Config>,
-    tasks: State<Tasks>,
-    kind: String,
-    model: Option<String>,
-    effort: Option<String>,
-) -> Result<Changed, String> {
-    let dir = daily::ensure_dir(&cfg)?;
-    open_pinned(&cfg, &tasks, &dir, daily::TASK_NAME, &kind, Pick { model: model.as_deref(), effort: effort.as_deref() })
+async fn daily_open(app: AppHandle, kind: String, model: Option<String>, effort: Option<String>) -> Result<Changed, String> {
+    off_main(move || {
+        let (cfg, tasks) = (app.state::<Config>(), app.state::<Tasks>());
+        let dir = daily::ensure_dir(&cfg)?;
+        open_pinned(&cfg, &tasks, &dir, daily::TASK_NAME, &kind, Pick { model: model.as_deref(), effort: effort.as_deref() })
+    }).await?
 }
 
 /// A pinned role's task (the one whose project is `dir`): created the first time, given an agent again after it was
@@ -383,28 +394,15 @@ fn open_pinned(cfg: &Config, tasks: &Tasks, dir: &str, name: &str, kind: &str, p
 
 /// `name` may be empty (the task is then called "任务 N").
 #[tauri::command]
-fn task_new(
-    cfg: State<Config>,
-    tasks: State<Tasks>,
-    project: String,
-    name: String,
-    kind: String,
-    model: Option<String>,
-    effort: Option<String>,
-) -> Result<Changed, String> {
-    tasks.create(&cfg, &project, &name, &kind, Pick { model: model.as_deref(), effort: effort.as_deref() })
+async fn task_new(app: AppHandle, project: String, name: String, kind: String, model: Option<String>, effort: Option<String>) -> Result<Changed, String> {
+    off_main(move || app.state::<Tasks>().create(&app.state::<Config>(), &project, &name, &kind,
+        Pick { model: model.as_deref(), effort: effort.as_deref() })).await?
 }
 
 #[tauri::command]
-fn task_add_agent(
-    cfg: State<Config>,
-    tasks: State<Tasks>,
-    id: String,
-    kind: String,
-    model: Option<String>,
-    effort: Option<String>,
-) -> Result<Changed, String> {
-    tasks.add_agent(&cfg, &id, &kind, Pick { model: model.as_deref(), effort: effort.as_deref() })
+async fn task_add_agent(app: AppHandle, id: String, kind: String, model: Option<String>, effort: Option<String>) -> Result<Changed, String> {
+    off_main(move || app.state::<Tasks>().add_agent(&app.state::<Config>(), &id, &kind,
+        Pick { model: model.as_deref(), effort: effort.as_deref() })).await?
 }
 
 /// The user's own name for an agent (its tab); blank goes back to the conversation topic.
@@ -445,8 +443,8 @@ fn task_new_with_agent(cfg: State<Config>, tasks: State<Tasks>, project: String,
 }
 
 #[tauri::command]
-fn task_delete(cfg: State<Config>, tasks: State<Tasks>, id: String) -> Result<TaskFile, String> {
-    tasks.delete(&cfg, &id)
+async fn task_delete(app: AppHandle, id: String) -> Result<TaskFile, String> {
+    off_main(move || app.state::<Tasks>().delete(&app.state::<Config>(), &id)).await?
 }
 
 #[tauri::command]
@@ -515,8 +513,8 @@ fn agent_reorder(cfg: State<Config>, tasks: State<Tasks>, task: String, names: V
 }
 
 #[tauri::command]
-fn path_reveal(path: String) -> Result<(), String> {
-    session::reveal(&path)
+async fn path_reveal(path: String) -> Result<(), String> {
+    off_main(move || session::reveal(&path)).await?
 }
 
 /// Which of the paths written in a terminal exist; relative ones are taken from the agent's directory.
@@ -527,14 +525,14 @@ fn paths_resolve(paths: Vec<String>, cwd: String) -> Vec<Option<files::Resolved>
 }
 
 #[tauri::command]
-fn path_open(target: String) -> Result<(), String> {
-    files::open(&target)
+async fn path_open(target: String) -> Result<(), String> {
+    off_main(move || files::open(&target)).await?
 }
 
-/// Raw bytes, so a screenshot is not inflated into a JSON number array.
+/// Raw bytes, so a screenshot is not inflated into a JSON number array. Up to 30 MB: off the main thread.
 #[tauri::command]
-fn file_read(path: String) -> Result<tauri::ipc::Response, String> {
-    files::read(&path).map(tauri::ipc::Response::new)
+async fn file_read(path: String) -> Result<tauri::ipc::Response, String> {
+    off_main(move || files::read(&path).map(tauri::ipc::Response::new)).await?
 }
 
 #[tauri::command]
@@ -582,15 +580,15 @@ fn app_name() -> &'static str {
 }
 
 #[tauri::command]
-fn agent_resume(cfg: State<Config>, name: String) -> Result<(), String> {
+async fn agent_resume(app: AppHandle, name: String) -> Result<(), String> {
     shifu::agent::check_name(&name)?;
-    session::resume_agent(&cfg, &name)
+    off_main(move || session::resume_agent(&app.state::<Config>(), &name)).await?
 }
 
 #[tauri::command]
-fn agent_retry(cfg: State<Config>, name: String) -> Result<(), String> {
+async fn agent_retry(app: AppHandle, name: String) -> Result<(), String> {
     shifu::agent::check_name(&name)?;
-    session::retry_agent(&cfg, &name)
+    off_main(move || session::retry_agent(&app.state::<Config>(), &name)).await?
 }
 
 /// Why `name` ended right after it started; `None` when it did not (or its dead pane is gone).
@@ -606,10 +604,12 @@ async fn agent_launch_failure(name: String) -> Result<Option<shifu::launch_failu
 }
 
 #[tauri::command]
-fn agent_reveal(name: String) -> Result<(), String> {
+async fn agent_reveal(name: String) -> Result<(), String> {
     shifu::agent::check_name(&name)?;
-    let record = shifu::agent::load(&name)?.ok_or_else(|| format!("no agent named {name}"))?;
-    session::reveal(&record.cwd)
+    off_main(move || {
+        let record = shifu::agent::load(&name)?.ok_or_else(|| format!("no agent named {name}"))?;
+        session::reveal(&record.cwd)
+    }).await?
 }
 
 /// Recently used directories that still exist.
@@ -676,7 +676,11 @@ async fn term_leave_scroll(ptys: State<'_, Ptys>, name: String, id: Option<u32>)
 
 /// Text a mouse selection in tmux handed over (OSC 52). `pbcopy` reads UTF-8 because `config::init` set LANG.
 #[tauri::command]
-fn clipboard_write(text: String) -> Result<(), String> {
+async fn clipboard_write(text: String) -> Result<(), String> {
+    off_main(move || pbcopy(&text)).await?
+}
+
+fn pbcopy(text: &str) -> Result<(), String> {
     let mut child = Command::new("pbcopy").stdin(Stdio::piped()).spawn().map_err(|e| format!("pbcopy failed to start: {e}"))?;
     let mut stdin = child.stdin.take().ok_or("pbcopy has no stdin")?;
     stdin.write_all(text.as_bytes()).map_err(|e| format!("pbcopy write failed: {e}"))?;
@@ -886,6 +890,7 @@ fn main() {
             power_lid,
             power_lid_setup,
             pty_write,
+            pty_ack,
             pty_resize,
             pty_kill,
             agents_list,

@@ -1,13 +1,22 @@
 import { beforeAll, expect, it, vi } from "vitest";
 import { beginPtyAttach, register, startPtyBus, unregister } from "./ptybus";
 
-type Payload = { id: number; data?: string; code?: number | null };
+type Payload = { id: number; data?: string; seq?: number; code?: number | null };
 const listeners = vi.hoisted(() => new Map<string, (e: { payload: Payload }) => void>());
+const invoked = vi.hoisted(() => [] as [string, unknown][]);
 vi.mock("@tauri-apps/api/event", () => ({
   listen: async (name: string, fn: (e: { payload: Payload }) => void) => listeners.set(name, fn),
 }));
+vi.mock("@tauri-apps/api/core", () => ({
+  invoke: async (cmd: string, args: unknown) => { invoked.push([cmd, args]); },
+}));
 beforeAll(startPtyBus);
-const data = (id: number, text: string) => listeners.get("pty-data")!({ payload: { id, data: text } });
+const sent = new Map<number, number>();
+const data = (id: number, text: string) => {
+  const seq = (sent.get(id) ?? 0) + text.length;
+  sent.set(id, seq);
+  listeners.get("pty-data")!({ payload: { id, data: text, seq } });
+};
 const exit = (id: number, code: number | null = 0) => listeners.get("pty-exit")!({ payload: { id, code } });
 const recorder = () => {
   const events: (string | number | null)[] = [];
@@ -86,4 +95,45 @@ it("disposes clients that ended before their panel received the attach reply", (
   expect(b.events).toEqual([]);
   exit(7);
   exit(8);
+});
+
+it("acknowledges output once the terminal has written it, batched to the highest seq per PTY", async () => {
+  // Let acknowledgements left by earlier tests go out on the real clock first.
+  await new Promise((r) => setTimeout(r, 20));
+  vi.useFakeTimers();
+  try {
+    invoked.length = 0;
+    const done: (() => void)[] = [];
+    register(20, { data: (_d, ok) => done.push(ok), exit: () => undefined });
+    data(20, "aaaa");
+    data(20, "bb");
+    await vi.advanceTimersByTimeAsync(50);
+    // Not written yet: nothing is acknowledged, so the native side may hold the PTY back.
+    expect(invoked).toEqual([]);
+    done.forEach((ok) => ok());
+    await vi.advanceTimersByTimeAsync(50);
+    expect(invoked).toEqual([["pty_ack", { id: 20, seq: 6 }]]);
+    exit(20);
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+it("acknowledges at once output that no terminal will write, so it never holds a PTY back", async () => {
+  // Let acknowledgements left by earlier tests go out on the real clock first.
+  await new Promise((r) => setTimeout(r, 20));
+  vi.useFakeTimers();
+  try {
+    invoked.length = 0;
+    register(21, recorder());
+    unregister(21);
+    data(21, "after the panel closed");
+    data(22, "nobody attaching");
+    await vi.advanceTimersByTimeAsync(50);
+    expect(invoked).toContainEqual(["pty_ack", { id: 21, seq: sent.get(21) }]);
+    expect(invoked).toContainEqual(["pty_ack", { id: 22, seq: sent.get(22) }]);
+    exit(21);
+  } finally {
+    vi.useRealTimers();
+  }
 });
