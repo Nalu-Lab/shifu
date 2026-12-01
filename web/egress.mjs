@@ -11,7 +11,8 @@ import { BrowserError } from './playwright.mjs';
 import { tr } from './lang.mjs';
 
 const BLOCKED_HEADER = 'x-shifu-egress';
-const HOP_BY_HOP = /^(connection|keep-alive|transfer-encoding|upgrade|proxy-.*)$/i;
+// Dropped from upstream responses: hop-by-hop headers, and the proxy's own refusal marker.
+const HOP_BY_HOP = new RegExp(`^(connection|keep-alive|transfer-encoding|upgrade|proxy-.*|${BLOCKED_HEADER})$`, 'i');
 
 function ipv4Parts(ip) {
   const parts = ip.split('.').map(Number);
@@ -54,9 +55,10 @@ const embedded = (high, low) => `${high >> 8}.${high & 255}.${low >> 8}.${low & 
 function internalIPv6(ip) {
   const g = ipv6Groups(ip);
   if (!g) return true; // Unparseable: never treat as public.
-  if (g.slice(0, 5).every(x => x === 0) && (g[5] === 0 || g[5] === 0xffff)) {
-    // ::, ::1, IPv4-compatible ::a.b.c.d and IPv4-mapped ::ffff:a.b.c.d: judged by the IPv4 address.
-    return g[5] === 0 && g[6] === 0 ? true : internalIPv4(embedded(g[6], g[7]));
+  if (g.slice(0, 4).every(x => x === 0) && (g[4] === 0 && (g[5] === 0 || g[5] === 0xffff) || g[4] === 0xffff && g[5] === 0)) {
+    // ::, ::1, IPv4-compatible ::a.b.c.d, IPv4-mapped ::ffff:a.b.c.d and IPv4-translated ::ffff:0:a.b.c.d
+    // (RFC 2765): judged by the IPv4 address they carry.
+    return g[4] === 0 && g[5] === 0 && g[6] === 0 ? true : internalIPv4(embedded(g[6], g[7]));
   }
   if (g[0] === 0x64 && g[1] === 0xff9b) return g[2] !== 0 || internalIPv4(embedded(g[6], g[7])); // NAT64 (local-use always)
   if (g[0] === 0x2002) return internalIPv4(embedded(g[1], g[2])); // 6to4
@@ -108,15 +110,19 @@ export class Egress {
     this.allow = typeof allowLocal === 'string' ? parseAllowLocal(allowLocal) : allowLocal;
     this.lookup = lookup;
     this.secret = randomBytes(24).toString('hex');
+    this.marker = randomBytes(16).toString('hex'); // Only this proxy's refusals carry it; pages cannot forge it.
     this.leases = new Map(); // proxy username -> { blocked: [host...], count }
     this.server = null;
     this.port = 0;
   }
 
-  allowed(host, port, addresses) {
+  // Whether one internal address is opted in for this host and port: by that address itself, or because the
+  // person named this host (a name they trust, such as localhost or a dev box). An allowed address does not
+  // let any other name's other addresses through.
+  allowed(host, port, address) {
     if (this.allow === '*') return true;
     return this.allow.some(entry => (entry.port === null || entry.port === port)
-      && (entry.host === host || addresses.some(address => sameAddress(address, entry.host))));
+      && (entry.host === host || sameAddress(address, entry.host)));
   }
 
   // Resolves host and decides. Returns { address, blocked }; DNS failures are thrown.
@@ -127,7 +133,10 @@ export class Egress {
     else if (host === 'localhost' || host.endsWith('.localhost')) addresses = ['127.0.0.1', '::1'];
     else addresses = (await this.lookup(host)).map(entry => typeof entry === 'string' ? entry : entry.address);
     if (!addresses.length) throw Object.assign(new Error('no address'), { code: 'ENOTFOUND' });
-    const blocked = addresses.some(internalAddress) && !this.allowed(host, port, addresses);
+    // Every internal address in the answer must be opted in on its own; otherwise the whole name is refused,
+    // so a mixed answer cannot steer the connection to one that was not.
+    const blocked = addresses.some(address => internalAddress(address) && !this.allowed(host, port, address));
+    // Not blocked means every address passed (public or opted in), so the first is one that passed.
     return { address: addresses[0], blocked };
   }
 
@@ -142,7 +151,7 @@ export class Egress {
   }
 
   /** Whether a page response is this proxy's own refusal (a redirect or link to an internal address). */
-  refused(response) { return response?.headers?.()[BLOCKED_HEADER] === 'blocked'; }
+  refused(response) { return response?.status?.() === 403 && response.headers()[BLOCKED_HEADER] === this.marker; }
 
   /** Proxy settings for one browser context, and what the proxy refused for it. */
   lease() {
@@ -209,10 +218,11 @@ export class Egress {
     }
     if (verdict.blocked) {
       this.refuse(record, hostOf(target.hostname));
-      response.writeHead(403, { 'content-type': 'text/plain; charset=utf-8', [BLOCKED_HEADER]: 'blocked' })
+      response.writeHead(403, { 'content-type': 'text/plain; charset=utf-8', [BLOCKED_HEADER]: this.marker })
         .end('Shifu web: local and internal addresses are blocked for task pages (SHIFU_WEB_ALLOW_LOCAL).\n');
       return;
     }
+    if (response.destroyed || request.destroyed) return; // The browser went away during the lookup.
     const headers = { ...request.headers };
     delete headers['proxy-authorization'];
     delete headers['proxy-connection'];
@@ -234,6 +244,13 @@ export class Egress {
 
   async tunnel(request, socket, head) {
     socket.on('error', () => {});
+    // Read (and keep) whatever arrives while the host is looked up, so a browser that hangs up is noticed.
+    let gone = false;
+    const early = head?.length ? [head] : [];
+    const keep = chunk => early.push(chunk);
+    socket.on('data', keep);
+    socket.once('end', () => { gone = true; });
+    socket.once('close', () => { gone = true; });
     const record = this.authorized(request.headers['proxy-authorization']);
     if (!record) { socket.end('HTTP/1.1 407 Proxy Authentication Required\r\nProxy-Authenticate: Basic realm="shifu-web"\r\nConnection: close\r\nContent-Length: 0\r\n\r\n'); return; }
     // host:port; the host is normalized as a browser would (new URL drops a default port, so it is read here).
@@ -249,16 +266,19 @@ export class Egress {
     }
     if (verdict.blocked) {
       this.refuse(record, hostOf(target.hostname));
-      socket.end(`HTTP/1.1 403 Forbidden\r\n${BLOCKED_HEADER}: blocked\r\nContent-Length: 0\r\n\r\n`);
+      socket.end(`HTTP/1.1 403 Forbidden\r\n${BLOCKED_HEADER}: ${this.marker}\r\nContent-Length: 0\r\n\r\n`);
       return;
     }
+    if (gone || socket.destroyed) { socket.destroy(); return; } // The browser went away during the lookup.
+    socket.off('data', keep);
+    socket.pause();
     const upstream = net.connect({ host: verdict.address, port });
     let connected = false;
     upstream.on('error', () => { if (!connected && socket.writable) socket.end('HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\n\r\n'); else socket.destroy(); });
     upstream.on('connect', () => {
       connected = true;
       socket.write('HTTP/1.1 200 Connection Established\r\n\r\n');
-      if (head?.length) upstream.write(head);
+      for (const chunk of early) upstream.write(chunk);
       upstream.pipe(socket);
       socket.pipe(upstream);
     });

@@ -8,6 +8,7 @@ import { mkdtemp, mkdir, rm, readdir, stat, writeFile, chmod } from 'node:fs/pro
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import http from 'node:http';
+import net from 'node:net';
 import { Egress, internalAddress, parseAllowLocal } from '../egress.mjs';
 import { createService, call } from '../service.mjs';
 
@@ -29,11 +30,11 @@ async function counter(handler = (_request, response) => response.end('internal 
 test('内网地址判定：回环、私网、链路本地与元数据、IPv6及IPv4映射形式都算内网', () => {
   for (const ip of ['127.0.0.1', '127.8.9.10', '10.1.2.3', '172.16.0.1', '172.31.255.255', '192.168.1.1', '169.254.169.254',
     '100.64.0.1', '0.0.0.0', '224.0.0.1', '255.255.255.255', '::', '::1', '[::1]', 'fe80::1', 'fe80::1%en0', 'fc00::1',
-    'fd00:ec2::254', '::ffff:127.0.0.1', '::ffff:7f00:1', '::ffff:169.254.169.254', '::ffff:a9fe:a9fe', '::127.0.0.1',
+    'fd00:ec2::254', '::ffff:127.0.0.1', '::ffff:7f00:1', '::ffff:0:127.0.0.1', '::ffff:0:a9fe:a9fe', '::ffff:0:10.0.0.1', '::ffff:169.254.169.254', '::ffff:a9fe:a9fe', '::127.0.0.1',
     '64:ff9b::a9fe:a9fe', '2002:7f00:1::', 'ff02::1', 'not-an-ip']) {
     assert.equal(internalAddress(ip), true, ip);
   }
-  for (const ip of ['8.8.8.8', '1.1.1.1', '172.32.0.1', '100.128.0.1', '2606:4700:4700::1111', '::ffff:8.8.8.8', '64:ff9b::808:808']) {
+  for (const ip of ['8.8.8.8', '1.1.1.1', '172.32.0.1', '100.128.0.1', '2606:4700:4700::1111', '::ffff:8.8.8.8', '::ffff:0:8.8.8.8', '64:ff9b::808:808']) {
     assert.equal(internalAddress(ip), false, ip);
   }
 });
@@ -89,7 +90,7 @@ test('代理每次连接都自己解析并拒绝内网：重新解析到内网�
   try {
     const plain = await viaProxy(egress, { target: `http://rebind.example:${internal.port}/admin` });
     assert.equal(plain.status, 403);
-    assert.equal(plain.headers['x-shifu-egress'], 'blocked');
+    assert.equal(plain.headers['x-shifu-egress'], egress.marker);
     assert.equal((await viaProxy(egress, { method: 'CONNECT', target: `rebind.example:${internal.port}` })).status, 403);
     assert.equal((await viaProxy(egress, { method: 'CONNECT', target: `[::ffff:127.0.0.1]:${internal.port}` })).status, 403);
     assert.equal((await viaProxy(egress, { method: 'CONNECT', target: `169.254.169.254:80` })).status, 403);
@@ -109,6 +110,70 @@ test('代理每次连接都自己解析并拒绝内网：重新解析到内网�
     assert.deepEqual(allowed.hits, ['/ok']);
     assert.deepEqual(other.hits, []);
   } finally { await opted.close(); await allowed.close(); await other.close(); }
+});
+
+test('多条解析结果里有一条未放行的内网地址就整体拒绝，不论顺序；放行地址不替别的名字担保', async () => {
+  const allowed = await counter();
+  for (const answer of [['169.254.169.254', '127.0.0.1'], ['127.0.0.1', '169.254.169.254'], ['10.0.0.7', '127.0.0.1']]) {
+    const egress = new Egress({ allowLocal: allowed.host, lookup: async () => answer.map(address => ({ address, family: 4 })) });
+    await egress.start();
+    try {
+      assert.equal((await egress.resolve('evil.example', allowed.port)).blocked, true, answer.join());
+      await assert.rejects(egress.check(`http://evil.example:${allowed.port}/`), error => error.code === 'ADDRESS_BLOCKED');
+      assert.equal((await viaProxy(egress, { target: `http://evil.example:${allowed.port}/` })).status, 403, answer.join());
+      assert.equal((await viaProxy(egress, { method: 'CONNECT', target: `evil.example:${allowed.port}` })).status, 403, answer.join());
+    } finally { await egress.close(); }
+  }
+  // Only the allowed address itself (or public ones beside it) passes, and that is what is connected to.
+  const single = new Egress({ allowLocal: allowed.host, lookup: async () => [{ address: '127.0.0.1', family: 4 }] });
+  await single.start();
+  try {
+    assert.deepEqual(await single.resolve('dev.example', allowed.port), { address: '127.0.0.1', blocked: false });
+    assert.equal((await viaProxy(single, { target: `http://dev.example:${allowed.port}/one` })).status, 200);
+    assert.deepEqual(allowed.hits, ['/one']);
+  } finally { await single.close(); await allowed.close(); }
+});
+
+test('页面自己发出的x-shifu-egress头被代理去掉，不会被当成拦截', async () => {
+  const site = await counter((_request, response) => response.writeHead(403, { 'x-shifu-egress': 'blocked', 'content-type': 'text/plain' }).end('page'));
+  const egress = new Egress({ allowLocal: site.host });
+  await egress.start();
+  try {
+    const reply = await viaProxy(egress, { target: `http://${site.host}/` });
+    assert.equal(reply.status, 403);
+    assert.equal(reply.headers['x-shifu-egress'], undefined);
+    const fake = { status: () => 403, headers: () => ({ 'x-shifu-egress': 'blocked' }) };
+    assert.equal(egress.refused(fake), false);
+    assert.equal(egress.refused({ status: () => 200, headers: () => ({ 'x-shifu-egress': egress.marker }) }), false);
+    assert.equal(egress.refused({ status: () => 403, headers: () => ({ 'x-shifu-egress': egress.marker }) }), true);
+  } finally { await egress.close(); await site.close(); }
+});
+
+test('浏览器在解析期间断开时不再向外连接', async () => {
+  const target = await counter();
+  let release;
+  const gate = new Promise(resolve => { release = resolve; });
+  const egress = new Egress({ allowLocal: '*', lookup: async () => { await gate; return [{ address: '127.0.0.1', family: 4 }]; } });
+  await egress.start();
+  const connections = [];
+  const server = net.createServer(socket => { connections.push(socket); socket.destroy(); });
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+  try {
+    const { proxy } = egress.lease();
+    const auth = 'Basic ' + Buffer.from(`${proxy.username}:${proxy.password}`).toString('base64');
+    for (const [method, path] of [['GET', `http://slow.example:${target.port}/late`], ['CONNECT', `slow.example:${server.address().port}`]]) {
+      const request = http.request({ host: '127.0.0.1', port: egress.port, method, path, headers: { 'proxy-authorization': auth } });
+      request.on('error', () => {});
+      request.end();
+      await new Promise(resolve => setTimeout(resolve, 100));
+      request.destroy();
+    }
+    await new Promise(resolve => setTimeout(resolve, 100));
+    release();
+    await new Promise(resolve => setTimeout(resolve, 300));
+    assert.deepEqual(target.hits, []);
+    assert.equal(connections.length, 0);
+  } finally { await egress.close(); await target.close(); server.close(); }
 });
 
 test('运行目录收紧为0700，control.json整份写入且为0600（已有宽权限文件也一样）', { skip: process.platform === 'win32' }, async () => {
@@ -138,6 +203,7 @@ test('真实页：重定向和页面资源都到不了内网；换页到内网�
   // The allowed page stands in for a public site: it redirects inward and embeds an internal image and frame.
   const site = await counter((request, response) => {
     if (request.url === '/redirect') { response.writeHead(302, { location: `http://${internal.host}/secret` }).end(); return; }
+    if (request.url === '/forged') { response.writeHead(403, { 'x-shifu-egress': 'blocked', 'content-type': 'text/html' }).end('<main>forged</main>'); return; }
     if (request.url === '/redirect-https') { response.writeHead(302, { location: `https://${internal.host}/tls` }).end(); return; }
     if (request.url === '/redirect-meta') { response.writeHead(302, { location: 'http://169.254.169.254/latest/meta-data/' }).end(); return; }
     response.setHeader('content-type', 'text/html; charset=utf-8');
@@ -153,6 +219,10 @@ test('真实页：重定向和页面资源都到不了内网；换页到内网�
       assert.equal(refused.ok, false, JSON.stringify(refused));
       assert.equal(refused.error.code, 'ADDRESS_BLOCKED', JSON.stringify(refused));
     }
+    // A page that sends the proxy's header name itself is not mistaken for a refusal.
+    ok(await request({ method: 'open', task: 'f', url: `http://${site.host}/forged` }));
+    const forger = ok(await request({ method: 'join', task: 'f', label: 'F' })).actorId;
+    ok(await request({ method: 'close', task: 'f', actorId: forger, lease: ok(await request({ method: 'claim', task: 'f', actorId: forger })).lease, discard: true }));
     ok(await request({ method: 'open', task: 'p', url: `http://${site.host}/` }));
     const actorId = ok(await request({ method: 'join', task: 'p', label: 'A' })).actorId;
     const { lease } = ok(await request({ method: 'claim', task: 'p', actorId }));
