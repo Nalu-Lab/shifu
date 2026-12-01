@@ -238,8 +238,18 @@ pub struct Slow {
     pub qwen: Mutex<Option<crate::qwen::QwenUse>>,
     pub qwen_quota: Mutex<Option<VendorLimits>>,
     pub refresh: Refresh,
+    /// The newest Codex rollout's last read, shared by the watcher and `limits_get` so neither walks the sessions
+    /// folder and re-reads the file when nothing changed.
+    codex_files: Mutex<CodexCache>,
 }
 pub type SlowLimits = Arc<Slow>;
+
+impl Slow {
+    pub fn codex_cache(&self) -> std::sync::MutexGuard<'_, CodexCache> {
+        // A panic mid-read leaves at worst a stale key: the next newer file replaces it.
+        self.codex_files.lock().unwrap_or_else(|e| e.into_inner())
+    }
+}
 
 /// All explicit requests wake the existing reader threads; a client is never queried concurrently.
 /// Repeated opens/focus events coalesce to at most one query per minute per provider.
@@ -600,10 +610,9 @@ pub fn spawn_watcher(app: AppHandle) {
     }
     std::thread::spawn(move || {
         let cfg = app.state::<Config>();
-        let mut cache = CodexCache::default();
         let mut last: Option<Limits> = None;
         loop {
-            let limits = collect(&cfg, &mut cache, &slow);
+            let limits = collect(&cfg, &mut slow.codex_cache(), &slow);
             if last.as_ref() != Some(&limits) {
                 if let Err(e) = app.emit("limits", &limits) {
                     eprintln!("shifu-app: emit limits failed: {e}");

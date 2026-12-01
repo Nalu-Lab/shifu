@@ -153,8 +153,17 @@ export interface LaunchFailure {
 export const agentLaunchFailure = (name: string) => invoke<LaunchFailure | null>("agent_launch_failure", { name });
 export const agentReveal = (name: string) => invoke<void>("agent_reveal", { name });
 export const recentDirs = () => invoke<string[]>("recent_dirs");
+/**
+ * This loaded document. Each attachment carries it, so after a reload the native side retires the terminal clients
+ * the previous document attached (they would otherwise stay attached, stalled on acknowledgements nobody sends).
+ */
+export const PAGE_OWNER: string =
+  globalThis.crypto?.randomUUID?.() ?? `${Date.now().toString(36)}-${Math.random().toString(36).slice(2)}`;
+/** When this document's navigation started: orders claims, so a late claim from an older document cannot win. */
+export const PAGE_STARTED: number = globalThis.performance?.timeOrigin ?? Date.now();
+export const ptyClaim = () => invoke<void>("pty_claim", { owner: PAGE_OWNER, navigatedAt: PAGE_STARTED });
 export const termAttach = (name: string, cols: number, rows: number) =>
-  invoke<number>("term_attach", { name, cols, rows });
+  invoke<number>("term_attach", { name, cols, rows, owner: PAGE_OWNER });
 export const ptyWrite = (id: number, data: string) => invoke<void>("pty_write", { id, data });
 export const ptyResize = (id: number, cols: number, rows: number) => invoke<void>("pty_resize", { id, cols, rows });
 export const ptyKill = (id: number) => invoke<void>("pty_kill", { id });

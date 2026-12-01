@@ -8,7 +8,7 @@ use crate::tasks::{Changed, Pick, Tasks};
 use serde::Serialize;
 use shifu::launch::sh_quote;
 use std::process::{Command, Stdio};
-use tauri::State;
+use tauri::{AppHandle, Manager, State};
 
 /// What a checklist click runs in a terminal tab, or `None` when that agent has no such command.
 pub fn terminal_command(found: &[shifu::clis::Found], kind: &str, action: &str, shifu_bin: &str) -> Option<String> {
@@ -32,31 +32,31 @@ fn user_home() -> String {
 /// it and its progress and can answer its questions; an agent without a sign-in command is opened itself, since it
 /// asks to sign in when it starts.
 #[tauri::command]
-pub fn setup_run(
-    cfg: State<Config>,
-    tasks: State<Tasks>,
-    kind: String,
-    action: String,
-    task: Option<String>,
-    label: String,
-) -> Result<Changed, String> {
+pub async fn setup_run(app: AppHandle, kind: String, action: String, task: Option<String>, label: String) -> Result<Changed, String> {
+    // It starts a terminal through tmux and types into it: off the main thread.
+    tauri::async_runtime::spawn_blocking(move || run_in_tab(&app.state::<Config>(), &app.state::<Tasks>(), &kind, &action, task, &label))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+fn run_in_tab(cfg: &Config, tasks: &Tasks, kind: &str, action: &str, task: Option<String>, label: &str) -> Result<Changed, String> {
     let path = shifu::clis::agent_path().unwrap_or_default();
     let found = shifu::clis::detect(&path);
-    let command = terminal_command(&found, &kind, &action, &cfg.shifu_bin)
+    let command = terminal_command(&found, kind, action, &cfg.shifu_bin)
         .map(|c| if action == "install" { shifu::clis::install_line_here(&c, &path, &user_home()) } else { c });
-    let opens = match (&command, action.as_str()) {
+    let opens = match (&command, action) {
         (Some(_), _) => "terminal",
-        (None, "login") if found.iter().any(|a| a.kind == kind && a.path.is_some()) => kind.as_str(),
+        (None, "login") if found.iter().any(|a| a.kind == kind && a.path.is_some()) => kind,
         _ => return Err(format!("nothing to run for {kind} {action}")),
     };
     let pick = Pick { model: None, effort: None };
-    let existing = task.filter(|id| tasks.load(&cfg).is_ok_and(|f| f.tasks.iter().any(|t| &t.id == id)));
+    let existing = task.filter(|id| tasks.load(cfg).is_ok_and(|f| f.tasks.iter().any(|t| &t.id == id)));
     let changed = match existing {
-        Some(id) => tasks.add_agent(&cfg, &id, opens, pick)?,
-        None => tasks.create(&cfg, &user_home(), &label, opens, pick)?,
+        Some(id) => tasks.add_agent(cfg, &id, opens, pick)?,
+        None => tasks.create(cfg, &user_home(), label, opens, pick)?,
     };
     if let (Some(command), Some(name)) = (command, changed.agent.as_deref()) {
-        type_line(name, &command, &label)?;
+        type_line(name, &command, label)?;
     }
     Ok(changed)
 }
@@ -77,11 +77,17 @@ fn type_line(name: &str, command: &str, label: &str) -> Result<(), String> {
 /// started yet). The tab's shell is its pane's process, which holds the terminal's foreground exactly when nothing
 /// it started does. `None` when the tab or its pane is gone.
 #[tauri::command]
-pub fn setup_tab_idle(agent: String) -> Option<bool> {
-    let pane = shifu::agent::load(&agent).ok()??.pane_id?;
+pub async fn setup_tab_idle(agent: String) -> Result<Option<bool>, String> {
+    // tmux and `ps`: off the main thread.
+    tauri::async_runtime::spawn_blocking(move || tab_idle(&agent)).await.map_err(|e| e.to_string())
+}
+
+fn tab_idle(agent: &str) -> Option<bool> {
+    let pane = shifu::agent::load(agent).ok()??.pane_id?;
     let pid = shifu::tmux::Tmux::from_env().run(["display-message", "-p", "-t", &pane, "#{pane_pid}"]).ok()?;
     let pid = pid.trim().to_string();
-    let out = Command::new("ps").args(["-o", "tpgid=", "-p", &pid]).stdin(Stdio::null()).output().ok()?;
+    let limits = shifu::subprocess::Limits { timeout: std::time::Duration::from_secs(5), max_bytes: 4096, own_group: true };
+    let out = shifu::subprocess::run(Command::new("ps").args(["-o", "tpgid=", "-p", &pid]).stdin(Stdio::null()), &limits).ok()?;
     shell_idle(&pid, &String::from_utf8_lossy(&out.stdout))
 }
 

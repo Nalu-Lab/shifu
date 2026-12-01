@@ -3,6 +3,7 @@
 //! click. Each notification waits in its own thread; only a real click brings the window forward and names the agent.
 
 use serde::Serialize;
+use std::sync::{Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 use tauri::AppHandle;
 
@@ -85,11 +86,31 @@ impl Registry {
     }
 }
 
+/// Nothing inside the lock leaves the registry half-changed, so a poisoned lock is safe to reuse.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn lock(registry: &Mutex<Registry>) -> MutexGuard<'_, Registry> {
+    registry.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Held by the sweeping thread: if a pass panics, unwinding clears `sweeping` so a later `remove` starts a new
+/// sweeper. A normal stop clears it itself, under the lock, and this does nothing.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+struct SweepingGuard<'a>(&'a Mutex<Registry>);
+
+impl Drop for SweepingGuard<'_> {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            lock(self.0).sweeping = false;
+        }
+    }
+}
+
 #[cfg(target_os = "macos")]
 mod mac {
     use super::Jump;
     use mac_notification_sys::{Notification, NotificationResponse, set_application};
-    use super::Registry;
+    use super::{Registry, SweepingGuard, lock};
+    use objc2::rc::autoreleasepool;
     use std::sync::{Mutex, MutexGuard, OnceLock};
     use std::time::{Duration, Instant};
     use tauri::{AppHandle, Emitter, Manager};
@@ -125,9 +146,10 @@ mod mac {
         }
     }
 
+    static REGISTRY: Mutex<Registry> = Mutex::new(Registry::new());
+
     fn registry() -> MutexGuard<'static, Registry> {
-        static REGISTRY: Mutex<Registry> = Mutex::new(Registry::new());
-        REGISTRY.lock().unwrap_or_else(|e| e.into_inner())
+        lock(&REGISTRY)
     }
 
     /// Outside an app bundle (`tauri dev`, the bare release binary) macOS may give no notification centre, or one
@@ -152,7 +174,8 @@ mod mac {
                 registry().finished(id);
                 return;
             }
-            let sent = Notification::new().title(&title).message(&body).default_sound().wait_for_click(true).send();
+            // This raw thread has no autorelease pool of its own.
+            let sent = autoreleasepool(|_| Notification::new().title(&title).message(&body).default_sound().wait_for_click(true).send());
             // Clicked, dismissed or removed: it is out of Notification Center, nothing is left to take out.
             registry().finished(id);
             match sent {
@@ -186,45 +209,61 @@ mod mac {
         sweep_until_done();
     }
 
-    /// One pass over Notification Center; true while a withdrawn notification may still show up there.
+    /// One pass over Notification Center: `None` when there is no centre to ask, else whether a withdrawn
+    /// notification may still show up there. The registry is locked only to pick what to take out; the centre's
+    /// calls (synchronous XPC to the notification service) run without it, so `send` and `remove` never wait on
+    /// them. The pool drains the autoreleased objects those calls return: on the sweeping thread nothing else would.
     #[allow(deprecated)] // NSUserNotification is what mac-notification-sys delivers through.
-    fn sweep(registry: &mut Registry) -> bool {
-        let Some(center) = center() else { return false };
-        // Outside an app bundle the centre exists but answers nil here; the binding would panic on that.
-        let list: Option<objc2::rc::Retained<objc2_foundation::NSArray<objc2_foundation::NSUserNotification>>> =
-            unsafe { objc2::msg_send![&*center, deliveredNotifications] };
-        let Some(list) = list else { return false };
-        let delivered: Vec<_> = list.iter().collect();
-        let words: Vec<(String, String)> = delivered
-            .iter()
-            .map(|n| {
-                let title = n.title().map(|t| t.to_string()).unwrap_or_default();
-                let body = n.informativeText().map(|t| t.to_string()).unwrap_or_default();
-                (title, body)
-            })
-            .collect();
-        for i in registry.take_out(&words, Instant::now()) {
-            center.removeDeliveredNotification(&delivered[i]);
-        }
-        registry.pending()
+    fn sweep() -> Option<bool> {
+        autoreleasepool(|_| {
+            let center = center()?;
+            // Outside an app bundle the centre exists but answers nil here; the binding would panic on that.
+            let list: Option<objc2::rc::Retained<objc2_foundation::NSArray<objc2_foundation::NSUserNotification>>> =
+                unsafe { objc2::msg_send![&*center, deliveredNotifications] };
+            let list = list?;
+            let delivered: Vec<_> = list.iter().collect();
+            let words: Vec<(String, String)> = delivered
+                .iter()
+                .map(|n| {
+                    let title = n.title().map(|t| t.to_string()).unwrap_or_default();
+                    let body = n.informativeText().map(|t| t.to_string()).unwrap_or_default();
+                    (title, body)
+                })
+                .collect();
+            let gone = registry().take_out(&words, Instant::now());
+            for i in gone {
+                center.removeDeliveredNotification(&delivered[i]);
+            }
+            Some(registry().pending())
+        })
     }
 
     /// Sweeps now, and again every 250 ms while a withdrawn notification has not gone yet: one that was withdrawn
     /// before macOS listed it as delivered is taken out when it shows up.
     fn sweep_until_done() {
+        if sweep() != Some(true) {
+            return;
+        }
         {
             let mut registry = registry();
-            if !sweep(&mut registry) || registry.sweeping {
+            if registry.sweeping {
                 return;
             }
             registry.sweeping = true;
         }
-        std::thread::spawn(|| loop {
-            std::thread::sleep(Duration::from_millis(250));
-            let mut registry = registry();
-            if !sweep(&mut registry) {
-                registry.sweeping = false;
-                return;
+        std::thread::spawn(|| {
+            // A panic in a pass must not leave `sweeping` set, or no thread would sweep again.
+            let _cleared_on_panic = SweepingGuard(&REGISTRY);
+            loop {
+                std::thread::sleep(Duration::from_millis(250));
+                let more = sweep();
+                let mut registry = registry();
+                // Stopping is decided under the lock that `sweep_until_done` checks: a withdrawal made since the
+                // pass is swept by this thread, not left behind a flag that says one is running.
+                if more.is_none() || (more == Some(false) && !registry.pending()) {
+                    registry.sweeping = false;
+                    return;
+                }
             }
         });
     }
@@ -325,5 +364,28 @@ mod tests {
         registry.withdraw(&["a".to_string()], now);
         sweep(&mut registry, &mut Vec::new(), now + WITHDRAWN_FOR);
         assert!(!registry.pending());
+    }
+
+    #[test]
+    fn a_sweeper_that_panics_does_not_leave_sweeping_set() {
+        static REGISTRY: Mutex<Registry> = Mutex::new(Registry::new());
+        lock(&REGISTRY).sweeping = true;
+        let crashed = std::thread::spawn(|| {
+            let _guard = SweepingGuard(&REGISTRY);
+            let _held = lock(&REGISTRY);
+            panic!("a pass failed");
+        })
+        .join();
+        assert!(crashed.is_err());
+        // The lock was poisoned by the panic and is still usable; the flag is clear for the next sweeper.
+        assert!(!lock(&REGISTRY).sweeping);
+    }
+
+    #[test]
+    fn a_sweeper_that_stops_normally_leaves_the_flag_to_its_owner() {
+        static REGISTRY: Mutex<Registry> = Mutex::new(Registry::new());
+        lock(&REGISTRY).sweeping = true;
+        drop(SweepingGuard(&REGISTRY));
+        assert!(lock(&REGISTRY).sweeping);
     }
 }

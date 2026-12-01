@@ -8,6 +8,7 @@ use shifu::agent::{self, Res};
 use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Task {
@@ -286,9 +287,30 @@ fn canonical_dir(path: &str) -> Res<String> {
 }
 
 /// Every change reads, edits and writes `tasks.json` while holding the lock; commands may arrive in parallel.
+/// Starting an agent (tmux, the CLI: up to seconds) happens outside it, so loading and editing the task list never
+/// waits on a launch; `launching` counts those in flight.
 #[derive(Default)]
 pub struct Tasks {
     lock: Mutex<()>,
+    launching: AtomicUsize,
+    /// Opening a pinned role (项目经理, 每日分析, a bot): its lookup and its creation are one step.
+    pinned: Mutex<()>,
+}
+
+/// Counts a launch in flight while held.
+struct Launching<'a>(&'a AtomicUsize);
+
+impl<'a> Launching<'a> {
+    fn start(count: &'a AtomicUsize) -> Self {
+        count.fetch_add(1, Ordering::SeqCst);
+        Launching(count)
+    }
+}
+
+impl Drop for Launching<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
 }
 
 impl Tasks {
@@ -310,7 +332,8 @@ impl Tasks {
             agents.into_iter().map(|a| AgentRef { name: a.name, cwd: a.cwd, created_at: a.created_at }).collect();
         // A record that cannot be read is not gone: only a missing file drops its name.
         let repaired = repair_names(file.clone(), &refs, |name| !agent::is_safe_name(name) || matches!(agent::load(name), Ok(None)));
-        let adopted = adopt_orphans(repaired, &refs, now_ms());
+        // An agent being launched has a record but is not in the file until its launch finishes: not an orphan.
+        let adopted = if self.launching.load(Ordering::SeqCst) == 0 { adopt_orphans(repaired, &refs, now_ms()) } else { repaired };
         if adopted != file {
             write(cfg, &adopted)?;
         }
@@ -319,10 +342,18 @@ impl Tasks {
 
     /// New task in `project` with its first agent; becomes the current task.
     pub fn create(&self, cfg: &Config, project: &str, name: &str, kind: &str, pick: Pick) -> Res<Changed> {
-        let _held = self.guard();
+        self.create_via(cfg, project, name, |project| session::create_offered_agent(cfg, kind, project, pick.model, pick.effort))
+    }
+
+    fn create_via(&self, cfg: &Config, project: &str, name: &str, launch: impl FnOnce(&str) -> Res<String>) -> Res<Changed> {
         let project = canonical_dir(project)?;
+        // The file lock is taken before the launch stops counting, so no `load` sees the new agent as an orphan.
+        let (agent, _held) = {
+            let _launching = Launching::start(&self.launching);
+            let agent = launch(&project)?;
+            (agent, self.guard())
+        };
         let mut file = Self::current_file(cfg)?;
-        let agent = session::create_offered_agent(cfg, kind, &project, pick.model, pick.effort)?;
         let (name, auto_name) = match name.trim() {
             "" => (default_name(&file, &project), true),
             n => (n.to_string(), false),
@@ -350,13 +381,47 @@ impl Tasks {
     }
 
     pub fn add_agent(&self, cfg: &Config, task_id: &str, kind: &str, pick: Pick) -> Res<Changed> {
-        let _held = self.guard();
+        self.add_agent_via(cfg, task_id, |project| session::create_offered_agent(cfg, kind, project, pick.model, pick.effort))
+    }
+
+    /// A task deleted while its new agent was starting leaves that agent without a task: the next `load` adopts it
+    /// into a task of its folder, as any orphan.
+    fn add_agent_via(&self, cfg: &Config, task_id: &str, launch: impl FnOnce(&str) -> Res<String>) -> Res<Changed> {
+        let project = {
+            let _held = self.guard();
+            let file = Self::current_file(cfg)?;
+            file.tasks.iter().find(|t| t.id == task_id).ok_or_else(|| format!("no task {task_id}"))?.project.clone()
+        };
+        let (agent, _held) = {
+            let _launching = Launching::start(&self.launching);
+            let agent = launch(&project)?;
+            (agent, self.guard())
+        };
         let mut file = Self::current_file(cfg)?;
         let task = file.tasks.iter_mut().find(|t| t.id == task_id).ok_or_else(|| format!("no task {task_id}"))?;
-        let agent = session::create_offered_agent(cfg, kind, &task.project, pick.model, pick.effort)?;
         task.agents.push(agent.clone());
         write(cfg, &file)?;
         Ok(Changed { file, agent: Some(agent) })
+    }
+
+    /// A pinned role's task (the one whose project is `dir`): created the first time, given an agent again after it
+    /// was ended, left alone while it has one. Two opens at once give one task.
+    pub fn open_pinned(&self, cfg: &Config, dir: &str, name: &str, kind: &str, pick: Pick) -> Res<Changed> {
+        self.open_pinned_via(cfg, dir, name, |project| session::create_offered_agent(cfg, kind, project, pick.model, pick.effort))
+    }
+
+    fn open_pinned_via(&self, cfg: &Config, dir: &str, name: &str, launch: impl FnOnce(&str) -> Res<String>) -> Res<Changed> {
+        let _pinned = self.pinned.lock().unwrap_or_else(|e| e.into_inner());
+        let file = self.load(cfg)?;
+        match file.tasks.iter().find(|t| t.project == dir) {
+            // Ending it (the tab's 叉) leaves the task empty; a click on the row starts it again.
+            Some(t) if t.agents.is_empty() => {
+                let id = t.id.clone();
+                self.add_agent_via(cfg, &id, launch)
+            }
+            Some(_) => Ok(Changed { file, agent: None }),
+            None => self.create_via(cfg, dir, name, launch),
+        }
     }
 
     pub fn rename(&self, cfg: &Config, task_id: &str, name: &str) -> Res<TaskFile> {
@@ -694,5 +759,66 @@ mod tests {
         // A second, unrelated drag on the repaired file still works.
         let got = move_agent_file(got, "stray", "t-3");
         assert_eq!(got.tasks[2].agents, ["r", "stray"]);
+    }
+
+    fn scratch(tag: &str) -> (Config, String) {
+        let home = std::env::temp_dir().join(format!("shifu-tasks-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&home);
+        let project = home.join("project");
+        std::fs::create_dir_all(&project).unwrap();
+        let project = project.canonicalize().unwrap().to_string_lossy().into_owned();
+        (Config { home, socket: "s".into(), shifu_bin: "shifu".into(), user_statusline: None }, project)
+    }
+
+    #[test]
+    fn a_slow_launch_does_not_hold_up_loading_or_editing_the_task_list() {
+        let (cfg, project) = scratch("slow-launch");
+        let tasks = Tasks::default();
+        let (release, held) = std::sync::mpsc::channel::<()>();
+        let (started, starts) = std::sync::mpsc::channel::<()>();
+        std::thread::scope(|threads| {
+            let (tasks, cfg, project) = (&tasks, &cfg, &project);
+            let launch = threads.spawn(move || tasks.create_via(cfg, project, "slow", move |_| {
+                started.send(()).unwrap();
+                held.recv().ok();
+                Ok("shifu-test-slow-launch".to_string())
+            }));
+            starts.recv().unwrap();
+            // tmux is still starting the agent: the window's own reads and edits answer at once.
+            let (done, finished) = std::sync::mpsc::channel();
+            threads.spawn(move || {
+                done.send(tasks.load(cfg).map(|f| f.tasks.len())).unwrap();
+            });
+            let loaded = finished.recv_timeout(std::time::Duration::from_secs(2)).expect("load waited for the launch");
+            assert_eq!(loaded, Ok(0));
+            release.send(()).unwrap();
+            let changed = launch.join().unwrap().unwrap();
+            assert_eq!(changed.agent.as_deref(), Some("shifu-test-slow-launch"));
+            let file = read(cfg).unwrap().unwrap();
+            assert_eq!(file.tasks.len(), 1);
+            assert_eq!(file.tasks[0].agents, ["shifu-test-slow-launch"]);
+        });
+        let _ = std::fs::remove_dir_all(&cfg.home);
+    }
+
+    #[test]
+    fn two_opens_of_a_pinned_role_at_once_give_one_task() {
+        let (cfg, project) = scratch("pinned");
+        let tasks = Tasks::default();
+        let launches = std::sync::atomic::AtomicUsize::new(0);
+        let launch = |_: &str| {
+            let n = launches.fetch_add(1, Ordering::SeqCst);
+            std::thread::sleep(std::time::Duration::from_millis(150));
+            Ok(format!("shifu-test-pinned-{n}"))
+        };
+        std::thread::scope(|threads| {
+            let a = threads.spawn(|| tasks.open_pinned_via(&cfg, &project, "PM", launch));
+            let b = threads.spawn(|| tasks.open_pinned_via(&cfg, &project, "PM", launch));
+            a.join().unwrap().unwrap();
+            b.join().unwrap().unwrap();
+        });
+        let file = read(&cfg).unwrap().unwrap();
+        assert_eq!(file.tasks.iter().filter(|t| t.project == project).count(), 1, "{:?}", file.tasks);
+        let _ = std::fs::remove_dir_all(&cfg.home);
     }
 }

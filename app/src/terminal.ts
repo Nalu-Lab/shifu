@@ -17,7 +17,7 @@ import { wordFormat } from "./filekind";
 import { openFile } from "./preview";
 import { getTheme, isDark, onThemeChange, terminalTheme, type Theme } from "./theme";
 import { getFontSizes, onFontSizesChange } from "./fontsize";
-import { beginPtyAttach, register, unregister } from "./ptybus";
+import { beginPtyAttach, ensurePtyClaim, register, unregister } from "./ptybus";
 import { findAgent, reportError, subscribe } from "./store";
 import { paintBanner } from "./launchfailure";
 import { tr } from "./i18n";
@@ -469,6 +469,7 @@ export class TerminalPanel implements IContentRenderer {
     const finish = beginPtyAttach();
     try {
       const [cols, rows] = [this.term.cols, this.term.rows];
+      await ensurePtyClaim();
       const id = await termAttach(this.name, cols, rows);
       if (this.destroyed) {
         unregister(id);
@@ -481,7 +482,7 @@ export class TerminalPanel implements IContentRenderer {
       this.outbox.attach(id);
       this.syncScrollStrip();
       register(id, {
-        data: (data) => this.term.write(data),
+        data: (data, done) => this.term.write(data, done),
         exit: (code) => {
           if (this.ptyId !== id) return;
           this.outbox.invalidate();

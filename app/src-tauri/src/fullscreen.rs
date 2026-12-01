@@ -51,10 +51,19 @@ pub fn spawn_watcher(app: AppHandle) {
 }
 
 #[cfg(target_os = "macos")]
-fn ns_window(window: &tauri::WebviewWindow) -> Option<&objc2_app_kit::NSWindow> {
-    let ptr = window.ns_window().ok()?;
-    // SAFETY: Tauri hands out the live NSWindow of this webview window, and callers run on the main thread.
-    Some(unsafe { &*(ptr as *const objc2_app_kit::NSWindow) })
+fn ns_window(window: &tauri::WebviewWindow) -> Option<objc2::rc::Retained<objc2_app_kit::NSWindow>> {
+    // AppKit objects may only be touched on the main thread; the watcher hops there before calling this.
+    objc2::MainThreadMarker::new()?;
+    retain_window(window.ns_window().ok()?)
+}
+
+/// A strong reference to the NSWindow behind `ptr`, or `None` for a null pointer (a window being torn down).
+#[cfg(target_os = "macos")]
+fn retain_window(ptr: *mut std::ffi::c_void) -> Option<objc2::rc::Retained<objc2_app_kit::NSWindow>> {
+    // SAFETY: `ptr` is null or what tao's `ns_window()` returns: a pointer to a live NSWindow, which it keeps alive
+    // until we return. `Retained::retain` checks for null and takes its own +1 reference, so the result stays
+    // valid for as long as it is held, with no lifetime borrowed from `window`.
+    unsafe { objc2::rc::Retained::retain(ptr.cast::<objc2_app_kit::NSWindow>()) }
 }
 
 /// The view holding the traffic lights, and the strip window it lives in when that is not the main window.
@@ -71,6 +80,7 @@ fn strip_of(ns: &objc2_app_kit::NSWindow) -> Option<(objc2::rc::Retained<objc2_a
 #[cfg(target_os = "macos")]
 fn covered_top(window: &tauri::WebviewWindow) -> f64 {
     let Some(ns) = ns_window(window) else { return 0.0 };
+    let ns = &*ns;
     let Some(screen) = ns.screen() else { return 0.0 };
     let frame = screen.frame();
     let screen_top = frame.origin.y + frame.size.height;
@@ -85,7 +95,7 @@ fn covered_top(window: &tauri::WebviewWindow) -> f64 {
 #[cfg(target_os = "macos")]
 fn restore_strip_buttons(window: &tauri::WebviewWindow) {
     let Some(ns) = ns_window(window) else { return };
-    let Some((container, _)) = strip_of(ns) else { return };
+    let Some((container, _)) = strip_of(&ns) else { return };
     // SAFETY: plain view hierarchy access on the main thread.
     let Some(parent) = (unsafe { container.superview() }) else { return };
     let bounds = parent.bounds();
@@ -101,3 +111,11 @@ fn covered_top(_window: &tauri::WebviewWindow) -> f64 {
 
 #[cfg(not(target_os = "macos"))]
 fn restore_strip_buttons(_window: &tauri::WebviewWindow) {}
+
+#[cfg(all(test, target_os = "macos"))]
+mod tests {
+    #[test]
+    fn a_null_window_pointer_is_no_window_not_a_dereference() {
+        assert!(super::retain_window(std::ptr::null_mut()).is_none());
+    }
+}
