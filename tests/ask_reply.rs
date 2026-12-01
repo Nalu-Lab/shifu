@@ -61,11 +61,16 @@ impl Home {
 
     /// Whether a row queued to `name` carries `text`.
     fn queued_to(&self, name: &str, text: &str) -> bool {
-        fn walk(dir: &Path, text: &str) -> bool {
-            fs::read_dir(dir).into_iter().flatten().flatten().any(|entry| {
+        self.times_queued(name, text) > 0
+    }
+
+    /// How many files under `name`'s inbox carry `text`.
+    fn times_queued(&self, name: &str, text: &str) -> usize {
+        fn walk(dir: &Path, text: &str) -> usize {
+            fs::read_dir(dir).into_iter().flatten().flatten().map(|entry| {
                 let path = entry.path();
-                if path.is_dir() { walk(&path, text) } else { fs::read_to_string(&path).is_ok_and(|s| s.contains(text)) }
-            })
+                if path.is_dir() { walk(&path, text) } else { usize::from(fs::read_to_string(&path).is_ok_and(|s| s.contains(text))) }
+            }).sum()
         }
         walk(&self.root.join("inbox").join(name), text)
     }
@@ -178,4 +183,49 @@ fn a_reply_around_the_asker_deadline_is_taken_once_never_dropped() {
         if printed { assert!(said.contains("it is waiting"), "offset {offset}: {said}"); }
     })).collect();
     for run in runs { run.join().unwrap(); }
+}
+
+/// Wait for `child` to exit, killing it after `seconds`; `None` when it had to be killed.
+fn finish_within(mut child: Child, seconds: u64) -> Option<std::process::Output> {
+    let deadline = Instant::now() + Duration::from_secs(seconds);
+    while child.try_wait().unwrap().is_none() {
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            return None;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    Some(child.wait_with_output().unwrap())
+}
+
+#[test]
+fn a_reply_returns_even_while_nobody_reads_the_askers_output_yet() {
+    let home = Home::new("undrained");
+    // Longer than a pipe holds, so the asker's print waits for its reader.
+    let answer = "x".repeat(100_000);
+    let mut ask = home.cli(&["ask", "claude-target", "--wait", "3", "Which file?"]).env("SHIFU_ID", "claude-asker").spawn().unwrap();
+    let id = home.asked_id();
+    // A caller that reads the answer only after `shifu reply` returns.
+    let reply = finish_within(home.cli(&["reply", &id, &answer]).spawn().unwrap(), 20);
+    let mut printed = String::new();
+    std::io::Read::read_to_string(&mut ask.stdout.take().unwrap(), &mut printed).unwrap();
+    assert!(ask.wait().unwrap().success());
+    let reply = reply.expect("shifu reply blocked until the asker's output was read");
+    assert!(String::from_utf8_lossy(&reply.stdout).contains("it is waiting"), "{reply:?}");
+    assert!(printed.contains(&answer), "the asker did not print the whole answer");
+    assert!(!home.queued_to("claude-asker", "xxxxxxxxxx"));
+}
+
+#[test]
+fn an_asker_that_cannot_print_the_answer_still_gets_it_once_in_its_conversation() {
+    let home = Home::new("closed");
+    let mut ask = home.cli(&["ask", "claude-target", "--wait", "3", "Which file?"]).env("SHIFU_ID", "claude-asker").spawn().unwrap();
+    drop(ask.stdout.take()); // Whoever ran `shifu ask` stopped reading: printing fails with a broken pipe.
+    let id = home.asked_id();
+    let reply = finish_within(home.cli(&["reply", &id, "use the blue file"]).spawn().unwrap(), 20).expect("reply hung");
+    assert!(reply.status.success(), "{reply:?}");
+    let ask = finish_within(ask, 20).expect("ask hung");
+    assert!(!ask.status.success(), "ask could not print, yet reported success: {ask:?}");
+    assert_eq!(home.times_queued("claude-asker", "use the blue file"), 1, "reply: {reply:?}\nask: {ask:?}");
 }

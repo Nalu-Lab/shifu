@@ -402,24 +402,49 @@ pub fn cmd_ask(args: &[String]) -> Res<()> {
     }
     let end = std::time::Instant::now() + std::time::Duration::from_secs(wait);
     loop {
-        // Checked once more after the deadline, still under the lock: a reply is either taken here (and marked so)
-        // or, once the lock is released, handed on by `shifu reply`; never neither.
+        // Checked once more after the deadline, still under the lock: a reply is either claimed here (marked
+        // `.got`) or, once the lock is released, handed on by `shifu reply`; never neither, never both.
         if let Ok(answer) = std::fs::read_to_string(&reply) {
-            // Should this mark fail, `shifu reply` queues the answer too: twice is better than never.
-            let _ = std::fs::write(reply.with_extension("got"), "");
-            println!("{}", crate::trf!("「{}」回复：\n{answer}", "\"{}\" replied:\n{answer}", row.title));
-            return Ok(());
+            if let Err(e) = std::fs::write(reply.with_extension("got"), "") {
+                // Not claimed: `shifu reply` hands it on once the lock is released.
+                drop(waiting);
+                return Err(e.to_string());
+            }
+            // Released before printing, so a reader slow to drain this output never holds up `shifu reply`.
+            drop(waiting);
+            let text = crate::trf!("「{}」回复：\n{answer}", "\"{}\" replied:\n{answer}", row.title);
+            let mut out = std::io::stdout().lock();
+            let printed = writeln!(out, "{text}").and_then(|()| out.flush());
+            drop(out);
+            return printed.or_else(|e| hand_on_unprinted(&ask, &answer, &reply, e));
         }
         if std::time::Instant::now() >= end { break; }
         std::thread::sleep(std::time::Duration::from_millis(250));
     }
+    drop(waiting);
     if ask.asker.is_some() {
         println!("{}", crate::trf!("「{}」还没回（编号 {id}）。它回复后会自动送进你这个对话，不用守着。", "\"{}\" has not answered yet (id {id}). Its answer will come into this conversation by itself; no need to wait.", row.title));
     } else {
         println!("{}", crate::trf!("「{}」还没回（编号 {id}）。回复后存在 {}", "\"{}\" has not answered yet (id {id}). The answer will be saved in {}", row.title, reply.display()));
     }
-    drop(waiting);
     Ok(())
+}
+
+/// What a late answer says in the asking conversation.
+fn late_answer(ask: &Ask, answer: &str) -> String {
+    crate::trf!("（{}回复你之前的提问「{}」）{answer}", "({} answers your question \"{}\") {answer}", ask.target_title, ask.question)
+}
+
+/// The asker claimed the answer but could not print it (its output was closed): `shifu reply` already counts it
+/// as taken, so the asker itself queues it into its conversation, as a late answer would be; outside Shifu it
+/// stays saved in the reply file.
+fn hand_on_unprinted(ask: &Ask, answer: &str, reply: &Path, error: std::io::Error) -> Res<()> {
+    let saved = crate::trf!("答复没能输出（{error}），存在 {}", "Could not print the answer ({error}); it is saved in {}", reply.display());
+    let Some(asker) = ask.asker.as_deref() else { return Err(saved) };
+    let rows = rows();
+    let row = rows.iter().find(|r| r.name == asker).ok_or_else(|| saved.clone())?;
+    let input = enqueue_to(row, &late_answer(ask, answer)).map_err(|e| format!("{saved}; {e}"))?;
+    Err(crate::trf!("答复没能输出（{error}），已排队送进这个对话（编号 {}）", "Could not print the answer ({error}); it is queued into this conversation (id {})", input.id))
 }
 
 /// Put the answer in place whole: written to a temp file, then linked in, so a reader never sees half of it and
@@ -440,7 +465,8 @@ fn write_reply(id: &str, reply: &Path, answer: &str) -> Res<()> {
 }
 
 /// Whether the asking `shifu ask` took the answer. Waits for it to finish its current look (it holds the lock
-/// while it waits), so an answer that lands right at its deadline is decided one way or the other. A dead or
+/// while it looks, never while it prints), so an answer that lands right at its deadline is decided one way or
+/// the other. Once it has claimed the answer, getting it to the asker (printed, or queued) is the asker's job. A dead or
 /// reused PID cannot fool this: the lock goes away with the process that held it.
 fn asker_took(reply: &Path) -> Res<bool> {
     match std::fs::OpenOptions::new().write(true).open(reply.with_extension("wait")) {
@@ -472,7 +498,7 @@ pub fn cmd_reply(args: &[String]) -> Res<()> {
     };
     let rows = rows();
     let row = rows.iter().find(|r| r.name == asker).ok_or_else(|| crate::trf!("提问的对话 {asker} 已经不在了；答复存在 {}", "The conversation that asked, {asker}, is gone; the answer is saved in {}", reply.display()))?;
-    let input = enqueue_to(row, &crate::trf!("（{}回复你之前的提问「{}」）{answer}", "({} answers your question \"{}\") {answer}", ask.target_title, ask.question))?;
+    let input = enqueue_to(row, &late_answer(&ask, &answer))?;
     println!("{}", delivery_report(row, &await_delivery(&input, 20)));
     Ok(())
 }
