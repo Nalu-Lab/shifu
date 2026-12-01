@@ -86,7 +86,8 @@ fn tab_idle(agent: &str) -> Option<bool> {
     let pane = shifu::agent::load(agent).ok()??.pane_id?;
     let pid = shifu::tmux::Tmux::from_env().run(["display-message", "-p", "-t", &pane, "#{pane_pid}"]).ok()?;
     let pid = pid.trim().to_string();
-    let out = Command::new("ps").args(["-o", "tpgid=", "-p", &pid]).stdin(Stdio::null()).output().ok()?;
+    let limits = shifu::subprocess::Limits { timeout: std::time::Duration::from_secs(5), max_bytes: 4096, own_group: true };
+    let out = shifu::subprocess::run(Command::new("ps").args(["-o", "tpgid=", "-p", &pid]).stdin(Stdio::null()), &limits).ok()?;
     shell_idle(&pid, &String::from_utf8_lossy(&out.stdout))
 }
 

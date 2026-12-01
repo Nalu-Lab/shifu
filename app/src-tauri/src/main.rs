@@ -288,8 +288,16 @@ async fn cli_mismatch(cfg: State<'_, Config>) -> Result<Option<String>, String> 
         if !shifu::clis::shifu_usable(&bin) {
             return Some(tr(pm::NO_CLI, pm::NO_CLI_EN).into());
         }
-        cli_notice(&bin, std::process::Command::new(&bin).arg("version").output())
+        cli_notice(&bin, cli_version(&bin))
     }).await
+}
+
+/// `<bin> version`, given at most 10 s: a CLI that hangs reads as one that does not run.
+fn cli_version(bin: &str) -> std::io::Result<std::process::Output> {
+    let limits = shifu::subprocess::Limits { timeout: std::time::Duration::from_secs(10), max_bytes: 4096, own_group: true };
+    let out = shifu::subprocess::run(Command::new(bin).arg("version").stdin(Stdio::null()), &limits)?;
+    let status = out.status.ok_or_else(|| std::io::Error::new(std::io::ErrorKind::TimedOut, "no answer within 10 s"))?;
+    Ok(std::process::Output { status, stdout: out.stdout, stderr: out.stderr })
 }
 
 /// Run once by the window at launch: cleans up after an update that changed the signing certificate (F28) and
