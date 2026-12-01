@@ -80,3 +80,10 @@ jobs:
       - run: npm test
         env:
           SHIFU_TEST_CONNECTOR: ${{ github.workspace }}/web/test/ci-connector.cjs
+      - name: Exercise the desktop update card in the shared browser
+        working-directory: app
+        run: |
+          npm ci
+          npm test -- tests/update-card.test.mjs
+        env:
+          SHIFU_TEST_CONNECTOR: ${{ github.workspace }}/web/test/ci-connector.cjs
