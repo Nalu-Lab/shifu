@@ -58,6 +58,23 @@ it.skipIf(!connector)("drags the sidebar's edge to a remembered width; double-cl
     expect(await width()).toBe(520);
     await page.locator(".sidebar-resizer").dblclick();
     expect(await width()).toBe(248);
+
+    // With the real stylesheet, at the narrowest window, the widest setting still leaves the dock its room.
+    const narrow = await browser.newPage();
+    await narrow.setViewportSize({ width: 720, height: 600 });
+    await narrow.route("**/sidebar-narrow", route => route.fulfill({
+      contentType: "text/html",
+      body: `<div style="display:flex;height:100vh"><nav style="flex:0 0 var(--tool-rail-width)"></nav><aside class="sidebar"></aside><main style="flex:1;min-width:0"></main></div>`,
+    }));
+    await narrow.goto(server.resolvedUrls.local[0] + "sidebar-narrow");
+    await narrow.evaluate(`(async () => {
+      await import("/src/style.css");
+      localStorage.setItem("shifu.fontSizes", JSON.stringify({ terminal: 14, sidebar: 100, sidebarWidth: 520 }));
+      const { setFontSizes } = await import("/src/fontsize.ts");
+      setFontSizes({ sidebarWidth: 520 });
+    })()`);
+    const main = await narrow.locator("main").evaluate(el => el.getBoundingClientRect().width);
+    expect(main).toBeGreaterThanOrEqual(240);
   } finally {
     await browser.close();
     await server.close();

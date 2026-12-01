@@ -84,6 +84,6 @@ jobs:
         working-directory: app
         run: |
           npm ci
-          npm test -- tests/update-card.test.mjs
+          npm test -- tests/update-card.test.mjs tests/sidebar-resize.test.mjs
         env:
           SHIFU_TEST_CONNECTOR: ${{ github.workspace }}/web/test/ci-connector.cjs

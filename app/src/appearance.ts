@@ -1,6 +1,6 @@
 import { present } from "./newpopover";
 import { tr } from "./i18n";
-import { SIDEBAR_RANGE, SIDEBAR_WIDTH_RANGE, TERMINAL_RANGE, getFontSizes, setFontSizes, type FontSizes } from "./fontsize";
+import { SIDEBAR_RANGE, SIDEBAR_WIDTH_RANGE, TERMINAL_RANGE, getFontSizes, onFontSizesChange, setFontSizes, type FontSizes } from "./fontsize";
 import { PRESETS, type Theme, getTheme, resetTheme, sameTheme, setTheme } from "./theme";
 
 const FIELDS = (): { key: keyof Theme; name: string }[] => [
@@ -100,13 +100,18 @@ export function showAppearancePopover(anchor: HTMLElement): void {
     sizes.forEach((size) => size.update());
   };
   paint();
+  // ⌥⌘= / ⌥⌘- and ⌘= / ⌘- change sizes while this is open; its rows follow. Ends with the popover.
+  const stop = onFontSizesChange(() => {
+    if (!pop.isConnected) return stop();
+    sizes.forEach((size) => size.update());
+  });
 
   pop.append(
     label(tr("配色", "Colors")),
     presets,
     label(tr("自定义", "Custom")),
     ...inputs.map(([, , row]) => row),
-    label(tr("字号（终端也可用 ⌘= ⌘- ⌘0）", "Text Size (terminal also ⌘= ⌘- ⌘0)")),
+    label(tr("字号（终端 ⌘= ⌘- ⌘0，侧栏 ⌥⌘= ⌥⌘- ⌥⌘0）", "Text Size (terminal ⌘= ⌘- ⌘0, sidebar ⌥⌘= ⌥⌘- ⌥⌘0)")),
     ...sizes.map((size) => size.row),
     foot,
   );
