@@ -649,7 +649,11 @@ impl InboxPump {
         let before_scan = FileStamp::read(&dir).map_err(|e| e.to_string())?;
         let mut history = inputs(home, &agent.name)?;
         if history.iter().all(|(_, row)| matches!(row.phase, Phase::Received | Phase::Cancelled | Phase::Unknown)) {
-            self.quiet.insert(dir, (before_scan, Instant::now()));
+            // A folder changed moments ago may change again without a new stamp (a coarse file system clock); it is
+            // scanned again next tick until its last change is old enough for the stamp to show the next one.
+            if !before_scan.may_hide_changes(std::time::SystemTime::now()) {
+                self.quiet.insert(dir, (before_scan, Instant::now()));
+            }
             return Ok(false);
         }
         let startup_pid = bind_startup_inputs(&mut history, agent, tmux)?;
@@ -1020,11 +1024,58 @@ mod tests {
         assert_ne!(body_file(as_id), file);
     }
 
+    /// Moves a folder's last change into the past, as if nothing had touched it for a while.
+    fn settle(dir: &Path) {
+        File::open(dir).unwrap().set_modified(std::time::SystemTime::now() - Duration::from_secs(60)).unwrap();
+    }
+
     #[test]
-    #[cfg_attr(
-        not(target_os = "macos"),
-        ignore = "Linux stamps directory changes with a coarse clock, so a receipt written within the same few milliseconds as the last scan leaves the inbox folder's stamp unchanged; macOS (APFS) stamps every change"
-    )]
+    fn a_stamp_is_trusted_only_once_its_last_change_is_a_clock_tick_old() {
+        let dir = std::env::temp_dir().join(format!("shifu-stamp-age-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("a.json"), "{}").unwrap();
+        let now = std::time::SystemTime::now();
+        let fresh = FileStamp::read(&dir).unwrap();
+        assert!(fresh.may_hide_changes(now));
+        assert!(fresh.may_hide_changes(now + Duration::from_secs(1)));
+        assert!(!fresh.may_hide_changes(now + Duration::from_secs(5)));
+        assert!(!fresh.may_hide_changes(now - Duration::from_secs(5)), "stamped well ahead of the clock");
+        settle(&dir);
+        assert!(!FileStamp::read(&dir).unwrap().may_hide_changes(std::time::SystemTime::now()));
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_receipt_written_in_the_same_clock_tick_as_the_scan_is_not_missed() {
+        let home = std::env::temp_dir().join(format!("shifu-pump-same-tick-{}", std::process::id()));
+        let dir = home.join("inbox/demo");
+        fs::create_dir_all(&dir).unwrap();
+        let agent: Agent = serde_json::from_value(serde_json::json!({
+            "name":"demo", "kind":"codex", "command":"codex", "status":"idle", "status_since":1,
+            "cwd":"/work", "created_at":1, "session_id":"s", "pane_id":"%1"
+        })).unwrap();
+        let mut row: Input = serde_json::from_value(serde_json::json!({
+            "id":"one", "agent":"demo", "session_id":"s", "pane":"%1", "cwd":"/work",
+            "agent_created_at":1, "created_at":1, "text":"fixture", "phase":"received"
+        })).unwrap();
+        save(&dir.join("one.json"), &row).unwrap();
+        let mut pump = InboxPump::default();
+        let tmux = Tmux::from_env();
+        pump.tick(&home, std::slice::from_ref(&agent), &tmux, |_, _| panic!("expired input reached a pane")).unwrap();
+        row.id = "two".into();
+        row.phase = Phase::Queued;
+        row.expires_at = Some(1);
+        save(&dir.join("two.json"), &row).unwrap();
+        // What a coarse clock does to a write right after the scan: the folder's stamp is the one already seen.
+        if let Some((stamp, _)) = pump.quiet.get_mut(&dir) {
+            *stamp = FileStamp::read(&dir).unwrap();
+        }
+        pump.tick(&home, std::slice::from_ref(&agent), &tmux, |_, _| panic!("expired input reached a pane")).unwrap();
+        assert_eq!(receipt(&home, "demo", "two").unwrap().phase, Phase::Cancelled);
+        fs::remove_dir_all(home).unwrap();
+    }
+
+    #[test]
     fn quiet_history_wakes_for_changed_receipts_and_a_bad_inbox_is_isolated() {
         let home = std::env::temp_dir().join(format!("shifu-pump-wakeup-{}", std::process::id()));
         let dir = home.join("inbox/demo");
@@ -1039,6 +1090,8 @@ mod tests {
         })).unwrap();
         let dest = dir.join("one.json");
         save(&dest, &row).unwrap();
+        drop(lock(&dir).unwrap()); // The pump's lock file, which its first look at the folder would add.
+        settle(&dir);
         let mut pump = InboxPump::default();
         let tmux = Tmux::from_env();
         let tick = |pump: &mut InboxPump, agents: &[Agent]| pump.tick(&home, agents, &tmux, |_, _| panic!("expired input reached a pane"));
@@ -1059,6 +1112,7 @@ mod tests {
         assert!(error.contains("broken"));
         assert_eq!(receipt(&home, "demo", "two").unwrap().phase, Phase::Cancelled);
 
+        settle(&dir);
         tick(&mut pump, std::slice::from_ref(&agent)).unwrap();
         let mut interrupted = read(&dest).unwrap();
         interrupted.phase = Phase::Delivering;

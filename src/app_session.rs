@@ -51,6 +51,21 @@ impl FileStamp {
         Ok(Self { device: m.dev(), inode: m.ino(), size: m.len(),
             modified: (m.mtime(), m.mtime_nsec()), changed: (m.ctime(), m.ctime_nsec()) })
     }
+
+    /// Whether a change made after this stamp was read could leave it as it is. File systems stamp with a clock
+    /// that may be coarse (Linux updates a folder's times every few milliseconds, some file systems every second or
+    /// two), so a change in the same tick as the last one keeps the same time; one well after it cannot.
+    pub fn may_hide_changes(&self, now: std::time::SystemTime) -> bool {
+        const CLOCK_TICK: std::time::Duration = std::time::Duration::from_secs(2);
+        let (secs, nanos) = self.modified;
+        let Ok(secs) = u64::try_from(secs) else { return false };
+        let modified = std::time::UNIX_EPOCH + std::time::Duration::new(secs, nanos.clamp(0, 999_999_999) as u32);
+        match now.duration_since(modified) {
+            Ok(age) => age < CLOCK_TICK,
+            // Stamped ahead of this clock: a change now gets an earlier time, unless it is within the same tick.
+            Err(ahead) => ahead.duration() < CLOCK_TICK,
+        }
+    }
 }
 
 fn open_regular_file(path: &Path) -> std::io::Result<(std::fs::File, u64)> {
