@@ -22,14 +22,14 @@ describe("attachErrorText", () => {
 });
 
 describe("workbenchOnlyText", () => {
-  it("gives the commands to run inside the right workbench session, in either language", () => {
+  it("says where to keep using or close a workbench shell, in either language", () => {
     expect(workbenchOnlyText("boom")).toBeNull();
     const zh = workbenchOnlyText("workbench-only:shifu-app:sh-proj")!;
     expect(zh).toContain("tmux -L shifu-app attach -t =shifu");
-    expect(zh).toContain("shifu act own sh-proj");
+    expect(zh).toContain("shifu act close sh-proj");
     setChinese(false);
     expect(attachErrorText("sh-proj", "workbench-only:review-desk:sh-proj")).toBe(
-      "sh-proj is still in the terminal workbench, where Shifu can't confirm that pane is this conversation. In a terminal, run tmux -L review-desk attach -t =shifu to open the workbench, run shifu act own sh-proj on its home page, then open or close it here again.",
+      "sh-proj is still in the terminal workbench. It runs the system's own shell, whose identity Shifu can't read, so Shifu won't move it here or close it for you. To keep using it, run tmux -L review-desk attach -t =shifu in a terminal; to close it, run shifu act close sh-proj in that workbench.",
     );
   });
 });

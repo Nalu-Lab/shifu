@@ -179,21 +179,10 @@ fn app_conversations_get_their_own_session() {
     assert_eq!(tmux(&socket, &["display-message", "-p", "-t", &dotted_pane, "#{session_name}"]), "x_y", "x.y's session was ended");
     assert_eq!(tmux(&socket, &["display-message", "-p", "-t", &under_pane, "#{pane_id}"]), under_pane);
 
-    // 7d. An older terminal conversation runs the system's own shell, whose environment macOS hides: the window
-    //     the workbench opened for it (its name, Shifu's @shifu_status mark on the pane) shows it is its own.
-    let shell = tmux(&socket, &["new-window", "-d", "-P", "-F", "#{pane_id}", "-t", "=shifu:", "-n", "legacy-term", "/bin/sh"]);
-    tmux(&socket, &["set-option", "-p", "-t", &shell, "@shifu_status", "running"]);
-    let mut term = started.clone();
-    term.name = "legacy-term".into();
-    term.pane_id = Some(shell.clone());
-    term.created_at = agent::now_secs();
-    agent::save(&term).unwrap();
-    app_session::attachment_target(&tmux_here, &term).unwrap();
-    assert!(has_session(&socket, "legacy-term"));
-    app_session::kill_agent("legacy-term").unwrap();
-    assert!(agent::load("legacy-term").unwrap().is_none() && !has_session(&socket, "legacy-term"));
-
-    // 7e. After the workbench's Split Right, two stock shells share a window titled "a + b" (`tabs::page_name`).
+    // 7d. Stock shells (an older terminal conversation runs the system's own /bin/sh or /bin/zsh, whose environment
+    //     macOS hides) carry no identity Shifu can read. Whether fresh, in a Split Right ("a + b"), or a newer shell
+    //     that took over a stale record's pane id in the same second, the app neither moves nor ends one: Open and
+    //     Close say where to keep using or close it, and the record stays.
     let shell_in = |window: &str, first: bool| -> String {
         let pane = if first {
             tmux(&socket, &["new-window", "-d", "-P", "-F", "#{pane_id}", "-t", "=shifu:", "-n", window, "/bin/sh"])
@@ -213,23 +202,19 @@ fn app_conversations_get_their_own_session() {
         r
     };
     let now = agent::now_secs();
+    let fresh = shell_in("legacy-term", true);
     let peer = shell_in("sh-peer + sh-proj", true);
-    let project_pane = shell_in("sh-peer + sh-proj", false);
+    let split = shell_in("sh-peer + sh-proj", false);
+    let taken_over = shell_in("old-term", true);
     record_for("sh-peer", &peer, now);
-    let split = record_for("sh-proj", &project_pane, now);
-    app_session::attachment_target(&tmux_here, &split).unwrap();
-    assert!(has_session(&socket, "sh-proj"));
-
-    // 7f. A stale record (created long ago) whose pane id a newer marked shell now has, in a window whose title
-    //     names it (titles come from the same records): not its own, so neither moved nor ended; the error gives the
-    //     workbench commands.
-    let newer = shell_in("old-term +2", true);
-    let stale = record_for("old-term", &newer, now - 3600);
-    let err = app_session::attachment_target(&tmux_here, &stale).unwrap_err();
-    assert_eq!(err, format!("workbench-only:{socket}:old-term"));
-    assert!(app_session::kill_agent("old-term").unwrap_err().starts_with("workbench-only:"));
-    assert!(agent::load("old-term").unwrap().is_some(), "an unconfirmed Close kept the record");
-    assert_eq!(tmux(&socket, &["display-message", "-p", "-t", &newer, "#{session_name}"]), "shifu", "the newer shell was moved or ended");
+    for (name, pane) in [("legacy-term", &fresh), ("sh-proj", &split), ("old-term", &taken_over)] {
+        let record = record_for(name, pane, now);
+        assert_eq!(app_session::attachment_target(&tmux_here, &record).unwrap_err(), format!("workbench-only:{socket}:{name}"));
+        assert!(app_session::kill_agent(name).unwrap_err().starts_with("workbench-only:"), "{name}");
+        assert!(agent::load(name).unwrap().is_some(), "{name}: Close kept the record");
+        assert!(!has_session(&socket, name), "{name} was moved");
+        assert_eq!(tmux(&socket, &["display-message", "-p", "-t", pane, "#{session_name}"]), "shifu", "{name} was moved or ended");
+    }
 
     // 7g. A pane whose environment names another conversation is not taken, whatever its window says.
     let (_, someone_else) = workbench_window("not-mine");

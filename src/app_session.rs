@@ -281,57 +281,29 @@ fn reclaim_locked(tmux: &Tmux, record: &Agent) -> Res<bool> {
 enum Owner {
     Yes,
     No,
-    /// Most likely its own, but only the workbench can confirm it: see `WORKBENCH_ONLY`.
+    /// Marked as a conversation's, with no identity to read: left to the workbench, see `WORKBENCH_ONLY`.
     Unconfirmed,
 }
 
 /// Starts the error `reclaim_locked` gives for an `Owner::Unconfirmed` pane, `workbench-only:<socket>:<name>`; the app
-/// turns it into the commands that move it from inside the workbench session (app/src/attacherror.ts).
+/// turns it into how to keep using it in the workbench, or close it there (app/src/attacherror.ts).
 pub const WORKBENCH_ONLY: &str = "workbench-only:";
 
 /// Positive evidence that `pane` is `record`'s, not one a restarted server gave the same id (the workbench's home
-/// pane, another conversation). SHIFU_ID in its process's environment says whose it is, either way. A process whose
-/// environment macOS does not show (its own binaries, such as the stock /bin/zsh of a terminal conversation) needs
-/// evidence that does not come from Shifu's records (window titles are built from them): Shifu's `@shifu_status`
-/// mark on the pane, and its process started when the conversation was created (`STARTED_WITH`). A shell that
-/// took over a stale id started at another time; one restarted since cannot be told apart and is `Unconfirmed`.
+/// pane, another conversation): SHIFU_ID in its process's environment, which every launch sets, says whose it is.
+/// A process whose environment macOS does not show (its own binaries, such as the stock /bin/zsh of a terminal
+/// conversation) carries no identity Shifu can read: window titles and status marks come from the same records,
+/// and start times can match a shell that took over a stale id. Such a marked pane is `Unconfirmed`: the app does
+/// not move or end it, and says how to keep using or close it in the workbench.
 fn owns(tmux: &Tmux, pane: &str, record: &Agent) -> Owner {
     match pane_owner(tmux, pane) {
-        Some(owner) if owner == record.name => return Owner::Yes,
-        Some(_) => return Owner::No,
-        None => {}
+        Some(owner) if owner == record.name => Owner::Yes,
+        Some(_) => Owner::No,
+        None => {
+            let mark = tmux.run(["display-message", "-p", "-t", pane, "#{@shifu_status}"]).unwrap_or_default();
+            if mark.trim().is_empty() { Owner::No } else { Owner::Unconfirmed }
+        }
     }
-    let found = tmux.run(["display-message", "-p", "-t", pane, "#{@shifu_status}\t#{pane_pid}"]).unwrap_or_default();
-    let Some((mark, pid)) = found.trim_end().split_once('\t') else { return Owner::No };
-    if mark.is_empty() {
-        return Owner::No;
-    }
-    match pid.trim().parse().ok().and_then(process_started) {
-        Some(started) if started.abs_diff(record.created_at) <= STARTED_WITH => Owner::Yes,
-        _ => Owner::Unconfirmed,
-    }
-}
-
-/// How close a pane's process must have started to its conversation's `created_at` to be the one launched for it.
-const STARTED_WITH: u64 = 10;
-
-/// When a process started (Unix seconds), from `ps -o etime=` (`[[dd-]hh:]mm:ss`), which macOS shows for every
-/// process.
-fn process_started(pid: u32) -> Option<u64> {
-    let mut ps = Command::new("ps");
-    ps.args(["-o", "etime=", "-p", &pid.to_string()]);
-    let text = run_command(ps).ok()?;
-    let (days, clock) = match text.trim().split_once('-') {
-        Some((d, rest)) => (d.parse::<u64>().ok()?, rest.to_string()),
-        None => (0, text.trim().to_string()),
-    };
-    let parts: Vec<u64> = clock.split(':').map(|p| p.parse().ok()).collect::<Option<_>>()?;
-    let secs = match parts[..] {
-        [m, s] => m * 60 + s,
-        [h, m, s] => h * 3600 + m * 60 + s,
-        _ => return None,
-    };
-    Some(now_secs().saturating_sub(days * 86_400 + secs))
 }
 
 /// The conversation a pane was started for: `SHIFU_ID` in the environment of the pane's process (`new_session_args`,

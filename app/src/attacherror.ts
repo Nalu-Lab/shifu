@@ -15,8 +15,8 @@ const FAILED = " 失败: ";
 const WORKBENCH_ONLY = "workbench-only:";
 
 /**
- * A conversation still in the terminal workbench that Shifu cannot confirm as its own (a shell restarted since it
- * was created): the two commands that move it from inside that workbench session, where `shifu act own` has to run.
+ * A conversation still in the terminal workbench whose pane carries no identity Shifu can read (a stock shell): the
+ * app leaves it there. Say where to keep using it, and how to close it there, in the workbench session that has it.
  * `null` for any other error.
  */
 export function workbenchOnlyText(raw: string): string | null {
@@ -26,10 +26,10 @@ export function workbenchOnlyText(raw: string): string | null {
   const split = rest.indexOf(":");
   const [socket, name] = split < 0 ? ["shifu-app", rest] : [rest.slice(0, split), rest.slice(split + 1)];
   const attach = `tmux -L ${socket} attach -t =shifu`;
-  const own = `shifu act own ${name}`;
+  const close = `shifu act close ${name}`;
   return tr(
-    `「${name}」还在终端工作台里，Shifu 没法确认那个窗格就是它。在终端运行 ${attach} 打开工作台，在它的 home 页运行 ${own}，再回来打开或关闭它。`,
-    `${name} is still in the terminal workbench, where Shifu can't confirm that pane is this conversation. In a terminal, run ${attach} to open the workbench, run ${own} on its home page, then open or close it here again.`,
+    `「${name}」还在终端工作台里。它是系统自带的 shell，Shifu 读不到它的身份，所以不会把它搬到这里，也不会替你关掉。要继续用，在终端运行 ${attach}；要关掉，在那个工作台里运行 ${close}。`,
+    `${name} is still in the terminal workbench. It runs the system's own shell, whose identity Shifu can't read, so Shifu won't move it here or close it for you. To keep using it, run ${attach} in a terminal; to close it, run ${close} in that workbench.`,
   );
 }
 
