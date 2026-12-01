@@ -1,6 +1,6 @@
 import { present } from "./newpopover";
 import { tr } from "./i18n";
-import { SIDEBAR_RANGE, TERMINAL_RANGE, getFontSizes, setFontSizes, type FontSizes } from "./fontsize";
+import { SIDEBAR_RANGE, SIDEBAR_WIDTH_RANGE, TERMINAL_RANGE, getFontSizes, setFontSizes, type FontSizes } from "./fontsize";
 import { PRESETS, type Theme, getTheme, resetTheme, sameTheme, setTheme } from "./theme";
 
 const FIELDS = (): { key: keyof Theme; name: string }[] => [
@@ -47,7 +47,7 @@ export function showAppearancePopover(anchor: HTMLElement): void {
     return [key, input, row] as const;
   });
 
-  // − value +, for the terminals (points) and the sidebar (percent).
+  // − value +, for the terminals (points), the sidebar's text (percent) and its width (pixels).
   const sizeRow = (name: string, key: keyof FontSizes, range: { min: number; max: number; step: number }, unit: string) => {
     const row = document.createElement("div");
     row.className = "theme-color font-size-row";
@@ -78,7 +78,7 @@ export function showAppearancePopover(anchor: HTMLElement): void {
     };
     return { row, update };
   };
-  const sizes = [sizeRow(tr("终端", "Terminal"), "terminal", TERMINAL_RANGE, ""), sizeRow(tr("侧栏", "Sidebar"), "sidebar", SIDEBAR_RANGE, "%")];
+  const sizes = [sizeRow(tr("终端", "Terminal"), "terminal", TERMINAL_RANGE, ""), sizeRow(tr("侧栏", "Sidebar"), "sidebar", SIDEBAR_RANGE, "%"), sizeRow(tr("侧栏宽度", "Sidebar Width"), "sidebarWidth", SIDEBAR_WIDTH_RANGE, "px")];
 
   const foot = document.createElement("div");
   foot.className = "pop-foot";
