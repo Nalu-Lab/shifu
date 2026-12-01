@@ -45,7 +45,10 @@ fn run_hook_env(home: &Path, shifu_id: Option<&str>, event: &str, stdin: &str, e
         cmd.env("SHIFU_ID", id);
     }
     let mut child = cmd.spawn().unwrap();
-    child.stdin.take().unwrap().write_all(stdin.as_bytes()).unwrap();
+    // A hook that refuses at once (an unsafe SHIFU_ID) may exit before reading stdin; its exit code is what counts.
+    if let Err(e) = child.stdin.take().unwrap().write_all(stdin.as_bytes()) {
+        assert_eq!(e.kind(), std::io::ErrorKind::BrokenPipe, "{e}");
+    }
     let out = child.wait_with_output().unwrap();
     (out.status.code().unwrap(), out.stdout, out.stderr)
 }

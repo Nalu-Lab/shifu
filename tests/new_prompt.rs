@@ -41,7 +41,10 @@ fn new_prompt_passes_awkward_folder_unchanged() {
     fs::write(&conf_file, format!("{bind}\n")).unwrap();
 
     let socket = format!("shifu-new-prompt-{}", std::process::id());
-    tmux(&socket, &["new-session", "-d", "-s", "main", "-x", "120", "-y", "30", "-e", &format!("WD={}", folder.display()), "cd \"$WD\" && exec sleep 600"]);
+    // The pane says when it is in the folder: tmux's own report of the folder may spell it differently (Ubuntu's
+    // tmux 3.4 shows `$` as `\$`), while the binding still passes it exactly.
+    let entered = dir.join("entered");
+    tmux(&socket, &["new-session", "-d", "-s", "main", "-x", "120", "-y", "30", "-e", &format!("WD={}", folder.display()), "-e", &format!("ENTERED={}", entered.display()), "cd \"$WD\" && : > \"$ENTERED\" && exec sleep 600"]);
     tmux(&socket, &["source-file", conf_file.to_str().unwrap()]);
     // An attached client is needed for the prompt; `script` gives it a terminal.
     let mut script = Command::new("script");
@@ -82,7 +85,7 @@ fn new_prompt_passes_awkward_folder_unchanged() {
         }
         std::thread::sleep(Duration::from_millis(50));
     };
-    wait_for("the pane to enter the folder", || tmux(&socket, &["display-message", "-p", "-t", "main", "#{pane_current_path}"]) == folder.to_str().unwrap());
+    wait_for("the pane to enter the folder", || entered.exists());
     // Not waited on: the key that opens the prompt returns only once the prompt is answered.
     let mut senders = Vec::new();
     for key in ["C-b", "n", "Enter", "Enter"] {

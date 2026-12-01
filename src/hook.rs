@@ -713,9 +713,12 @@ mod tests {
         let memories = parse_input(r#"{"session_id":"memory","cwd":"/Users/x/.codex/memories","hook_event_name":"SessionEnd"}"#);
         assert_eq!(memories.cwd.as_deref(), Some("/Users/x/.codex/memories"));
         assert!(foreign_thread("codex", "/tmp", &memories));
-        // The conversation itself, also when macOS names the same folder through its symlink.
+        // The conversation itself, also when macOS names the same folder through its symlink. Skipped elsewhere:
+        // only macOS has /tmp as a symlink to /private/tmp, so on Linux the two are different folders.
         let own = parse_input(r#"{"session_id":"chat","cwd":"/private/tmp"}"#);
-        assert!(!foreign_thread("codex", "/tmp", &own));
+        if cfg!(target_os = "macos") {
+            assert!(!foreign_thread("codex", "/tmp", &own));
+        }
         assert!(!foreign_thread("codex", "/tmp", &parse_input(r#"{"session_id":"chat"}"#)));
         // Claude's hook cwd follows `cd` inside the conversation, so it says nothing about which thread it is.
         assert!(!foreign_thread("claude", "/tmp", &memories));
