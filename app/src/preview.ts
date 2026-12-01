@@ -2,10 +2,11 @@
 import { convertFileSrc } from "@tauri-apps/api/core";
 import type { GroupPanelPartInitParameters, IContentRenderer, PanelUpdateEvent, Parameters } from "dockview";
 import MarkdownIt from "markdown-it";
-import { docxPreview, fileRead, fileSave, pathOpen, pathReveal } from "./api";
+import { docxPreview, fileRead, fileSave, pathOpen, pathReveal, previewAllow, previewRelease } from "./api";
 import { CANNOT_SHOW, cannotShow, wordFormat } from "./filekind";
 import { reportError } from "./store";
 import { tr } from "./i18n";
+import { PAGE_SANDBOX, TabGrants, markdownImageAllowed, previewUrl, type PreviewKind } from "./untrusted";
 
 const IMAGE: Record<string, string> = {
   png: "image/png",
@@ -22,7 +23,7 @@ const MARKDOWN = new Set(["md", "markdown", "mdown"]);
 // File contents run in the app's own document: raw HTML must stay escaped.
 const markdown = new MarkdownIt({ html: false, linkify: true });
 /**
- * Played straight from disk over the asset protocol, which answers range requests: a 100 MB video starts at once,
+ * Played straight from disk over the `preview:` protocol (preview.rs), which answers range requests: a 100 MB video starts at once,
  * seeks, and never goes through `file_read` (that copies the whole file over IPC and refuses anything past 30 MB).
  */
 const MEDIA: Record<string, "video" | "audio"> = {
@@ -54,6 +55,8 @@ export class FilePanel implements IContentRenderer {
   readonly element = document.createElement("div");
   private readonly body = document.createElement("div");
   private readonly urls: string[] = [];
+  /** What this tab opened on the `preview:` protocol; given back when it closes. */
+  private readonly grants = new TabGrants(previewAllow, previewRelease);
   private loaded = false;
   private markdownToggle: HTMLButtonElement | null = null;
   private markdownSource = false;
@@ -221,8 +224,13 @@ export class FilePanel implements IContentRenderer {
     const base = new URL(`file://${path.split("/").map(encodeURIComponent).join("/")}`);
     article.querySelectorAll("img").forEach((img) => {
       const target = markdownUrl(img.getAttribute("src") ?? "", base);
-      if (!target) img.removeAttribute("src");
-      else img.src = target.protocol === "file:" ? assetUrl(decodeURIComponent(target.pathname)) : target.href;
+      img.removeAttribute("src");
+      if (!target) return;
+      if (target.protocol !== "file:") img.src = target.href;
+      else {
+        const file = decodeURIComponent(target.pathname);
+        if (markdownImageAllowed(file)) void this.showFile(file, "image", (url) => { img.src = url; }).catch(() => {});
+      }
     });
     article.addEventListener("click", (event) => {
       const link = (event.target as Element).closest<HTMLAnchorElement>("a[href]");
@@ -236,15 +244,16 @@ export class FilePanel implements IContentRenderer {
   }
 
   /**
-   * Loaded from the file's own location (asset protocol), so its relative CSS, scripts and images come along.
-   * Sandboxed without top navigation, so a page's script cannot move the Shifu window away.
+   * Loaded from the file's own location (`preview:` protocol), so its relative CSS, scripts and modules come along.
+   * Sandboxed without top navigation or an origin of its own (see PAGE_SANDBOX): its scripts run, but cannot read
+   * other files, move the Shifu window away, or reach the app.
    */
   private showPage(path: string): void {
     const frame = document.createElement("iframe");
     frame.className = "file-page";
-    frame.sandbox.add("allow-scripts", "allow-same-origin", "allow-forms", "allow-modals");
-    frame.src = assetUrl(path);
+    frame.sandbox.add(...PAGE_SANDBOX);
     this.body.append(frame);
+    void this.showFile(path, "page", (url) => { frame.src = url; }).catch((error) => frame.replaceWith(note(String(error))));
   }
 
   private showMedia(path: string, kind: "video" | "audio"): void {
@@ -257,8 +266,8 @@ export class FilePanel implements IContentRenderer {
       () => this.body.replaceChildren(note(tr("这个文件 Shifu 里放不了，请用默认程序打开。", "Shifu can't play this file. Open it with the default app."))),
       { once: true },
     );
-    media.src = assetUrl(path);
     this.body.append(media);
+    void this.showFile(path, "media", (url) => { media.src = url; }).catch((error) => media.replaceWith(note(String(error))));
   }
 
   private async load(path: string, line?: number): Promise<void> {
@@ -399,8 +408,14 @@ export class FilePanel implements IContentRenderer {
     if (this.loaded) (this.editor ?? this.body).scrollTop = Math.max(0, (line - 4) * LINE_HEIGHT);
   }
 
+  /** The `preview:` protocol only serves what a tab has opened, so open it first, then point the element at it. */
+  private async showFile(path: string, kind: PreviewKind, show: (url: string) => void): Promise<void> {
+    show(previewUrl(convertFileSrc("", "preview"), await this.grants.open(path, kind)));
+  }
+
   dispose(): void {
     this.urls.forEach((u) => URL.revokeObjectURL(u));
+    this.grants.close();
   }
 }
 
@@ -412,14 +427,6 @@ function markdownUrl(value: string, base: URL): URL | null {
   }
 }
 
-/**
- * convertFileSrc encodes every `/` as %2F, so the page's relative links resolve to the protocol root. Keep the
- * folders as real segments; only the leading slash stays encoded, since Tauri strips one `/` before decoding.
- */
-function assetUrl(path: string): string {
-  const base = convertFileSrc("");
-  return base + "%2F" + path.replace(/^\/+/, "").split("/").map(encodeURIComponent).join("/");
-}
 
 function note(text: string): HTMLElement {
   const p = document.createElement("p");

@@ -5,6 +5,7 @@ import {
 import { present } from "./newpopover";
 import { showRemoteController } from "./remotecontrol";
 import { tr } from "./i18n";
+import { svgImageUrl } from "./untrusted";
 import "./remote.css";
 
 function button(text: string): HTMLButtonElement {
@@ -85,7 +86,12 @@ export class RemoteButton {
       pop.style.bottom = `${Math.max(4, window.innerHeight - rect.top + 4)}px`;
       pop.style.left = `${Math.max(4, Math.min(rect.left, window.innerWidth - pop.offsetWidth - 4))}px`;
     };
-    const clearPair = () => { pairing = null; qr.replaceChildren(); qr.hidden = true; };
+    let qrUrl = "";
+    const clearPair = () => {
+      pairing = null; qr.replaceChildren(); qr.hidden = true;
+      if (qrUrl) URL.revokeObjectURL(qrUrl);
+      qrUrl = "";
+    };
     const paint = () => {
       if (!status) { toggle.disabled = true; save.disabled = true; autostart.disabled = true; pair.disabled = true; return; }
       const s = status;
@@ -167,9 +173,13 @@ export class RemoteButton {
       void change(() => remoteAutostart(enabled));
     });
     pair.addEventListener("click", () => void change(async () => {
-      pairing = await remotePair();
+      const next = await remotePair();
+      clearPair();
+      pairing = next;
       qr.hidden = false;
-      qr.innerHTML = pairing.svg;
+      // An <img> renders the SVG as a picture: nothing in it can run in, or reach into, the app's own document.
+      qrUrl = svgImageUrl(pairing.svg);
+      qr.append(Object.assign(document.createElement("img"), {className: "remote-qr-code", src: qrUrl, alt: tr("配对二维码", "Pairing QR code")}));
       const address = Object.assign(document.createElement("input"), {type: "text", value: pairing.url, readOnly: true});
       address.setAttribute("aria-label", tr("配对地址", "Pairing address")); address.className = "remote-pair-address";
       qr.append(address, Object.assign(document.createElement("p"), {className: "remote-note", textContent: tr("在控制端 Shifu 粘贴配对地址，或用手机扫码。十分钟内在这里批准。",
@@ -178,7 +188,7 @@ export class RemoteButton {
     paint(); place();
     void refresh().catch(showError);
     const timer = window.setInterval(() => {
-      if (!pop.isConnected) { window.clearInterval(timer); window.removeEventListener("resize", place); return; }
+      if (!pop.isConnected) { window.clearInterval(timer); window.removeEventListener("resize", place); clearPair(); return; }
       if (!busy) void refresh().catch(showError);
     }, 2000);
     window.addEventListener("resize", place);
