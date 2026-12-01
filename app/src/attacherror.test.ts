@@ -27,17 +27,19 @@ describe("workbenchOnlyText", () => {
     expect(workbenchOnlyText("boom")).toBeNull();
     const bundled = "/Users/me/Applications/Shifu.app/Contents/Resources/bin/tmux";
     const zh = workbenchOnlyText(raw({ name: "sh-proj", socket: "shifu-app", tmux: bundled }))!;
-    expect(zh).toContain(`${bundled} -L shifu-app attach -t =shifu`);
+    expect(zh).toContain(`${bundled} -L shifu-app attach -t '=shifu'`);
     expect(zh).not.toContain("act close");
     setChinese(false);
     const spaced = "/Users/me/My Apps/Shifu.app/Contents/Resources/bin/tmux";
     expect(attachErrorText("sh-proj", raw({ name: "sh-proj", socket: "review desk", tmux: spaced }))).toBe(
-      "sh-proj is still in the terminal workbench. It runs the system's own shell, whose identity Shifu can't read, so Shifu won't move it here or close it for you. Run '/Users/me/My Apps/Shifu.app/Contents/Resources/bin/tmux' -L 'review desk' attach -t =shifu in a terminal to open the workbench and find that shell to keep using it; to end it, type exit in it.",
+      "sh-proj is still in the terminal workbench. It runs the system's own shell, whose identity Shifu can't read, so Shifu won't move it here or close it for you. Run '/Users/me/My Apps/Shifu.app/Contents/Resources/bin/tmux' -L 'review desk' attach -t '=shifu' in a terminal to open the workbench and find that shell to keep using it; to end it, type exit in it.",
     );
   });
 
   it("quotes words for the shell", () => {
     expect(shellWord("shifu-app")).toBe("shifu-app");
+    expect(shellWord("=shifu")).toBe("'=shifu'");
+    expect(shellWord("a=b")).toBe("a=b");
     expect(shellWord("it's here")).toBe(`'it'\\''s here'`);
   });
 });

@@ -14,9 +14,10 @@ const FAILED = " 失败: ";
  *  `{"name", "socket", "tmux"}` (`WORKBENCH_ONLY` in src/app_session.rs). */
 const WORKBENCH_ONLY = "workbench-only:";
 
-/** A word for a POSIX shell: in single quotes unless it is plainly safe. */
+/** A word for a POSIX shell or zsh: in single quotes unless it is plainly safe. A leading `=` is not: zsh turns
+ *  `=name` into the path of the command `name` (`=shifu` failed with "shifu not found"). */
 export function shellWord(word: string): string {
-  return /^[A-Za-z0-9_./=:@%+-]+$/.test(word) ? word : `'${word.replaceAll("'", `'\\''`)}'`;
+  return /^[A-Za-z0-9_./:@%+-][A-Za-z0-9_./=:@%+-]*$/.test(word) ? word : `'${word.replaceAll("'", `'\\''`)}'`;
 }
 
 /**
@@ -35,7 +36,7 @@ export function workbenchOnlyText(raw: string): string | null {
     // an older backend: fall back to plain words
   }
   const name = detail.name ?? "";
-  const attach = `${shellWord(detail.tmux || "tmux")} -L ${shellWord(detail.socket || "shifu-app")} attach -t =shifu`;
+  const attach = `${shellWord(detail.tmux || "tmux")} -L ${shellWord(detail.socket || "shifu-app")} attach -t ${shellWord("=shifu")}`;
   return tr(
     `「${name}」还在终端工作台里。它是系统自带的 shell，Shifu 读不到它的身份，所以不会把它搬到这里，也不会替你关掉。在终端运行 ${attach} 打开工作台，找到这个 shell 继续用；不要了就在它里面输入 exit。`,
     `${name} is still in the terminal workbench. It runs the system's own shell, whose identity Shifu can't read, so Shifu won't move it here or close it for you. Run ${attach} in a terminal to open the workbench and find that shell to keep using it; to end it, type exit in it.`,
