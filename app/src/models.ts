@@ -4,6 +4,7 @@
 import { type CliReport, clisDetect, modelsList } from "./api";
 import type { Mark } from "./vendoricons";
 import { tr } from "./i18n";
+import { readStoredJson, storedItem } from "./storedjson";
 
 /** A built-in agent with its own mark, or the id of another one the report found (a plain agent from the table
  *  or the user's agents.json), drawn with the neutral mark (`markFor`). */
@@ -108,13 +109,27 @@ export interface AgentModels {
 
 const MODELS_KEY = "shifu.models";
 
+const isStrings = (v: unknown): v is string[] => Array.isArray(v) && v.every((s) => typeof s === "string");
+const isModel = (m: unknown): m is ModelInfo =>
+  typeof m === "object" && m !== null && typeof (m as ModelInfo).id === "string" && typeof (m as ModelInfo).label === "string" && isStrings((m as ModelInfo).efforts);
+const isPick = (p: unknown): p is Pick =>
+  typeof p === "object" && p !== null && typeof (p as Pick).model === "string" && typeof (p as Pick).effort === "string";
+
+/** A saved record by agent kind, keeping only the entries of the right shape (see storedjson.ts). */
+function storedRecord<T>(raw: string | null, valid: (v: unknown) => v is T): Record<string, T> {
+  const v = readStoredJson(raw, (x): x is Record<string, unknown> => typeof x === "object" && x !== null && !Array.isArray(x), {});
+  return Object.fromEntries(Object.entries(v).filter(([, e]) => valid(e))) as Record<string, T>;
+}
+
+/** The saved model lists; an entry that is not a list of models is dropped. */
+export const parseModels = (raw: string | null): Record<string, ModelInfo[]> =>
+  storedRecord(raw, (v): v is ModelInfo[] => Array.isArray(v) && v.every(isModel));
+
+/** The saved picks; an entry that is not a model and effort is dropped. */
+export const parsePicks = (raw: string | null): Record<string, Pick> => storedRecord(raw, isPick);
+
 function loadModels(): Record<string, ModelInfo[]> {
-  try {
-    const v: unknown = JSON.parse(localStorage.getItem(MODELS_KEY) ?? "{}");
-    return typeof v === "object" && v !== null ? (v as Record<string, ModelInfo[]>) : {};
-  } catch {
-    return {};
-  }
+  return parseModels(storedItem(MODELS_KEY));
 }
 
 let catalog = loadModels();
@@ -161,12 +176,7 @@ export interface Pick {
 const PICKS_KEY = "shifu.picks";
 
 function loadPicks(): Record<string, Pick> {
-  try {
-    const v: unknown = JSON.parse(localStorage.getItem(PICKS_KEY) ?? "{}");
-    return typeof v === "object" && v !== null ? (v as Record<string, Pick>) : {};
-  } catch {
-    return {};
-  }
+  return parsePicks(storedItem(PICKS_KEY));
 }
 
 /** The pick still has to be on offer; with no list yet (first launch) it is kept as saved. */

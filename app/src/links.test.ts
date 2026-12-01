@@ -431,6 +431,21 @@ describe("dropped files", () => {
     expect(shellEscape("/w/it's&me.md")).toBe("/w/it\\'s\\&me.md");
   });
 
+  it("escapes shell specials in a dropped path", () => {
+    expect(shellEscape("/w/$HOME `id` \"q\".md")).toBe("/w/\\$HOME\\ \\`id\\`\\ \\\"q\\\".md");
+  });
+
+  it("writes a path holding a control character in ANSI-C quotes, with no raw control left", () => {
+    expect(shellEscape("/w/a\nrm -rf ~\r.md")).toBe("$'/w/a\\x0arm -rf ~\\x0d.md'");
+    expect(shellEscape("/w/it's\x1b[31m\\x\x03")).toBe("$'/w/it\\'s\\x1b[31m\\\\x\\x03'");
+    expect(shellEscape("/w/\u009b2J\x7f")).toBe("$'/w/\\u009b2J\\x7f'");
+    for (const p of ["/a\nb", "/a\u0000b", "/a\u009bb"]) expect(shellEscape(p)).not.toMatch(/[\u0000-\u001f\u007f-\u009f]/);
+  });
+
+  it("skips a malformed file URI instead of throwing", () => {
+    expect(fileUris("file:///w/bad%E0%A4%A.png\nfile:///w/ok.png\nfile://[bad")).toEqual(["/w/ok.png"]);
+  });
+
   it("reads file paths out of a uri list", () => {
     expect(fileUris("# c\r\nfile:///Users/example/a%20b.png\r\nhttps://x.com\nfile:///w/%E6%88%AA.png")).toEqual([
       "/Users/example/a b.png",

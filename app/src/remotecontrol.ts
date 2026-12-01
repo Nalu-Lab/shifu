@@ -207,7 +207,9 @@ class RemoteView {
     ws.onmessage = event => {
       if (this.socket !== ws) return;
       if (event.data instanceof ArrayBuffer) {this.term.write(new Uint8Array(event.data)); return;}
-      const message = JSON.parse(event.data);
+      let message;
+      try {message = JSON.parse(event.data);} catch {return;}
+      if (!message || typeof message !== "object") return;
       if (message.type === "ready") {
         this.empty.hidden = true;
         this.term.reset(); this.term.resize(message.cols, message.rows); this.ready = true; this.resize(); this.controls();

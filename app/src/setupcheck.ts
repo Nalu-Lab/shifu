@@ -184,6 +184,8 @@ const POLL_FOR_MS = 20 * 60 * 1000;
 const START_GRACE_MS = 10_000;
 /** Which action is under way, shown on its row. */
 let running: SetupAction | null = null;
+/** A terminal action's tab is being opened: a second click meanwhile would open a second tab. */
+let opening = false;
 /** The install whose command exited without the agent showing up (offline, a proxy, an npm error). */
 let stalled: SetupAction | null = null;
 
@@ -191,6 +193,30 @@ let stalled: SetupAction | null = null;
  *  time for a command that failed at once) and the agent is still not found. */
 export function installStalled(idle: boolean | null, seenBusy: boolean, elapsedMs: number): boolean {
   return idle === true && (seenBusy || elapsedMs >= START_GRACE_MS);
+}
+
+/** One terminal action's run. Its polls answer late: one may land after 返回 and a newer action has started. */
+export interface SetupRun {
+  /** Still the latest run and not finished: its poll results still count. */
+  live(): boolean;
+  /** Ends the run once; later calls do nothing. */
+  finish(): void;
+}
+let latestRun = 0;
+
+/** Starts a run; `end` is called once, told whether the run is still the latest (only then may it touch the shared
+ *  setup state: `running`, the overlay). */
+export function startSetupRun(end: (latest: boolean) => void): SetupRun {
+  const token = ++latestRun;
+  let over = false;
+  return {
+    live: () => !over && token === latestRun,
+    finish: () => {
+      if (over) return;
+      over = true;
+      end(token === latestRun);
+    },
+  };
 }
 
 const STALLED = (): string => tr("没装完，见标签页", "Install didn't finish — see the tab");
@@ -203,34 +229,46 @@ export async function runAction(action: SetupAction, overlay: HTMLElement, repai
     repaint();
     return;
   }
-  const tab = await openTab(action.kind, action.do, tabLabel(action));
+  if (running || opening) return;
+  opening = true;
+  let tab: string | null;
+  try {
+    tab = await openTab(action.kind, action.do, tabLabel(action));
+  } finally {
+    opening = false;
+  }
   running = action;
   stalled = null;
   overlay.hidden = true;
   const backText = tr("返回准备情况", "Back to Setup");
-  const back = button(backText, "btn primary setup-back", () => finish());
+  const run = startSetupRun((latest) => {
+    window.clearInterval(timer);
+    back.remove();
+    if (!latest) return;
+    running = null;
+    overlay.hidden = false;
+    repaint();
+  });
+  const back = button(backText, "btn primary setup-back", () => run.finish());
   document.body.append(back);
   const started = Date.now();
   let seenBusy = false;
   const timer = window.setInterval(() => {
-    if (Date.now() - started > POLL_FOR_MS) return window.clearInterval(timer);
+    if (!run.live()) return window.clearInterval(timer);
+    // Given up: bring the overlay back rather than leave the row "in progress" and the 返回 button up for good.
+    if (Date.now() - started > POLL_FOR_MS) return run.finish();
     const extras = action.do === "browser" ? setupExtras().catch(() => null) : Promise.resolve(null);
     // Asked before the detection, so a command that exited after installing is seen installed, not stalled.
     const idle = action.do === "install" && tab ? setupTabIdle(tab).catch(() => null) : Promise.resolve(null);
     void idle.then((i) => Promise.all([i, refreshClis(), extras])).then(([i, , e]) => {
-      if (done(action, e)) return finish();
+      // A poll that answers after 返回 (or after a newer action started) changes nothing.
+      if (!run.live()) return;
+      if (done(action, e)) return run.finish();
       if (i === false) seenBusy = true;
       stalled = installStalled(i, seenBusy, Date.now() - started) ? action : null;
       back.textContent = stalled ? `${STALLED()} · ${backText}` : backText;
     }).catch(() => undefined);
   }, POLL_MS);
-  function finish(): void {
-    window.clearInterval(timer);
-    back.remove();
-    running = null;
-    overlay.hidden = false;
-    repaint();
-  }
 }
 
 function row(item: CheckItem, overlay: HTMLElement | null, repaint: () => void): HTMLElement {

@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import type { CliFound, CliReport } from "./api";
-import { actionText, installItems, installStalled, pageOnly, setupChecks, setupReady, signInItems, tabLabel } from "./setupcheck";
+import { actionText, installItems, installStalled, pageOnly, setupChecks, setupReady, signInItems, startSetupRun, tabLabel } from "./setupcheck";
 
 const agent = (kind: string, found: boolean, extra: Partial<CliFound> = {}): CliFound => ({
   kind,
@@ -112,5 +112,29 @@ describe("installStalled", () => {
     expect(installStalled(true, false, 12_000)).toBe(true); // failed at once (offline)
     expect(installStalled(false, true, 60_000)).toBe(false); // still running
     expect(installStalled(null, true, 60_000)).toBe(false); // tab gone, or not an install
+  });
+});
+
+describe("startSetupRun", () => {
+  it("ignores a poll that finishes after 返回 and a newer action started", () => {
+    const ends: string[] = [];
+    const first = startSetupRun((latest) => ends.push(`first ${latest}`));
+    first.finish(); // 返回
+    const second = startSetupRun((latest) => ends.push(`second ${latest}`));
+    expect(first.live()).toBe(false);
+    first.finish(); // the first action's poll lands late
+    expect(ends).toEqual(["first true"]);
+    expect(second.live()).toBe(true);
+  });
+
+  it("lets an older run end without touching the newer one's state", () => {
+    const ends: boolean[] = [];
+    const first = startSetupRun((latest) => ends.push(latest));
+    const second = startSetupRun((latest) => ends.push(latest));
+    expect(first.live()).toBe(false);
+    first.finish(); // its 20-minute timeout
+    second.finish();
+    second.finish();
+    expect(ends).toEqual([false, true]);
   });
 });

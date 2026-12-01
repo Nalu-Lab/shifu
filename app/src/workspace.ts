@@ -253,9 +253,11 @@ export class Workspace {
       existing.api.setActive();
       return;
     }
-    this.pending.set(name, Date.now());
+    const opened = Date.now();
+    this.pending.set(name, opened);
     setTimeout(() => {
-      this.pending.delete(name);
+      // A reopen meanwhile has its own grace; leave its time alone.
+      if (this.pending.get(name) === opened) this.pending.delete(name);
       this.reconcile();
     }, GRACE_MS);
     this.api.addPanel({

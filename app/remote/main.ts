@@ -53,7 +53,9 @@ function connectTerminal() {
   ws.onmessage = event => {
     if (socket !== ws) return;
     if (event.data instanceof ArrayBuffer) { term.write(new Uint8Array(event.data)); return; }
-    const message = JSON.parse(event.data);
+    let message;
+    try { message = JSON.parse(event.data); } catch { return; }
+    if (!message || typeof message !== "object") return;
     if (message.type === "ready") {
       term.reset(); term.resize(message.cols, message.rows); ready = true; retryDelay = 800;
       setConnection("已连接", "ready"); fitRows(); controls();
