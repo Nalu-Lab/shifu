@@ -400,9 +400,10 @@ button {
 .sidebar {
   flex: none;
   position: relative;
-  /* However wide it was set, the dock keeps room for two side-by-side groups (Dockview needs 100 px each) and
-     their tab bars: at the narrowest window (720 px) a 520 px sidebar pushed the right group off-screen. */
-  width: min(var(--sidebar-width), calc(100vw - var(--tool-rail-width) - 240px));
+  /* However wide it was set, the dock keeps the room its side-by-side groups need: --dock-min is Dockview's own
+     minimum width for the current layout (main.ts), and at least 240 px. At the narrowest window (720 px) a
+     520 px sidebar pushed the right group off-screen. */
+  width: min(var(--sidebar-width), calc(100vw - var(--tool-rail-width) - max(240px, var(--dock-min, 0px) + 20px)));
   display: flex;
   flex-direction: column;
   background: var(--bg-side);

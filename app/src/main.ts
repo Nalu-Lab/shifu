@@ -606,6 +606,10 @@ async function main() {
     });
   };
   workspace.api.onDidLayoutChange(markCorner);
+  // The sidebar's width gives way to what the dock's groups need side by side (style.css `.sidebar`).
+  const dockMinimum = () => document.documentElement.style.setProperty("--dock-min", `${workspace.api.minimumWidth}px`);
+  workspace.api.onDidLayoutChange(dockMinimum);
+  dockMinimum();
   markCorner();
   setSidebarHidden(localStorage.getItem(SIDEBAR_KEY) === "1");
   // In full screen macOS draws the menu bar and the title bar strip (traffic lights) over the top of the page, and

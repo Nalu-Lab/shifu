@@ -73,8 +73,19 @@ it.skipIf(!connector)("drags the sidebar's edge to a remembered width; double-cl
       const { setFontSizes } = await import("/src/fontsize.ts");
       setFontSizes({ sidebarWidth: 520 });
     })()`);
-    const main = await narrow.locator("main").evaluate(el => el.getBoundingClientRect().width);
-    expect(main).toBeGreaterThanOrEqual(240);
+    const main = () => narrow.locator("main").evaluate(el => el.getBoundingClientRect().width);
+    expect(await main()).toBeGreaterThanOrEqual(240);
+    // Three groups side by side need more: the dock's own minimum (main.ts sets --dock-min from Dockview).
+    await narrow.evaluate(() => document.documentElement.style.setProperty("--dock-min", "300px"));
+    expect(await main()).toBeGreaterThanOrEqual(320);
+
+    // A click on the edge without dragging leaves the saved width as it was, though less is shown.
+    await narrow.evaluate(`(async () => {
+      const { bindSidebarResize } = await import("/src/sidebarresize.ts");
+      bindSidebarResize(document.querySelector(".sidebar"));
+    })()`);
+    await narrow.locator(".sidebar-resizer").click();
+    expect(JSON.parse(await narrow.evaluate(() => localStorage.getItem("shifu.fontSizes"))).sidebarWidth).toBe(520);
   } finally {
     await browser.close();
     await server.close();

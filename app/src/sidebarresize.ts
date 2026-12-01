@@ -22,9 +22,13 @@ export function bindSidebarResize(sidebar: HTMLElement): void {
     down.preventDefault();
     const startWidth = sidebar.getBoundingClientRect().width;
     let width = startWidth;
+    // A click without a drag saves nothing: the shown width may be capped below the saved one (style.css).
+    let dragged = false;
     handle.setPointerCapture(down.pointerId);
     document.body.classList.add("sidebar-resizing");
     const move = (e: PointerEvent) => {
+      if (e.clientX === down.clientX && !dragged) return;
+      dragged = true;
       width = draggedWidth(startWidth, down.clientX, e.clientX);
     };
     const end = () => {
@@ -32,6 +36,7 @@ export function bindSidebarResize(sidebar: HTMLElement): void {
       handle.removeEventListener("pointerup", end);
       handle.removeEventListener("pointercancel", end);
       document.body.classList.remove("sidebar-resizing");
+      if (!dragged) return;
       setFontSizes({ sidebarWidth: width });
       window.dispatchEvent(new Event("resize"));
     };
