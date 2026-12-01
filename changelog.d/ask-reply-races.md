@@ -1,2 +1,0 @@
-- `shifu ask` 不再读到写了一半的答复，也不再弄丢恰好在等待超时前后送来的答复：答复整份写好才放进去；提问的进程是否还在等改看它持有的锁，不再看 PID（PID 可能已被别的进程占用），所以晚到的答复一定送进提问的对话，或存在超时提示说的位置。
-- `shifu ask` no longer reads a half-written answer or loses one that arrives right around its timeout. The answer is put in place only once fully written, and whether the asker is still waiting is told by a lock it holds rather than its PID (which another process may have taken), so a late answer always reaches the asking conversation or is saved where the timeout notice says.
