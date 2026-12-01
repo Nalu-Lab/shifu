@@ -57,6 +57,9 @@ pub struct Input {
     pub full_text: Option<PathBuf>,
 }
 
+/// Longest message the queue takes; a longer one has to be saved elsewhere and pointed at.
+pub const MAX_TEXT: usize = 16 * 1024;
+
 /// Longest message typed into a composer as it is; anything longer, or with a line break, goes by file.
 const TYPED_LIMIT: usize = 200;
 
@@ -194,7 +197,7 @@ fn enqueue_input(home: &Path, agent: &Agent, id: &str, text: &str, expires_at: O
         return Err("conversation cannot receive queued input in its current state".into());
     }
     if text.trim().is_empty()
-        || text.len() > 16 * 1024
+        || text.len() > MAX_TEXT
         || text
             .chars()
             .any(|c| c.is_control() && c != '\n' && c != '\t')
