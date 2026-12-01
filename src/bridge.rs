@@ -122,7 +122,8 @@ pub fn codex_welcome(tmux: &Tmux, pane: &str) -> bool {
 fn codex_startup_prompt(screen: &str) -> bool {
     screen.contains(">_ OpenAI Codex (")
         && screen.contains("To get started, describe a task")
-        && screen.lines().any(|line| line.trim() == "› Ask Codex to do anything")
+        // `»` from the Codex with the "← for agents" footer, `›` before it (see `inbox::composer_line`).
+        && screen.lines().any(|line| matches!(line.trim(), "› Ask Codex to do anything" | "» Ask Codex to do anything"))
         && screen.contains("? for shortcuts")
         && !["esc to interrupt", "Do you trust", "Would you like", "Enter to confirm", "› 1."]
             .iter().any(|text| screen.contains(text))
@@ -480,6 +481,15 @@ pub fn cmd_inbox(args: &[String]) -> Res<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_fresh_codex_welcome_is_recognized_with_either_prompt_mark() {
+        let welcome = |mark: &str| format!(">_ OpenAI Codex (v0.200.0)\n\nTo get started, describe a task or try one of these commands:\n\n{mark} Ask Codex to do anything\n\n  ? for shortcuts");
+        assert!(codex_startup_prompt(&welcome("›")));
+        assert!(codex_startup_prompt(&welcome("»")));
+        assert!(!codex_startup_prompt(&welcome("»").replace("Ask Codex to do anything", "half-typed")));
+        assert!(!codex_startup_prompt(&format!("{}\nDo you trust the files in this folder?", welcome("»"))));
+    }
 
     fn row(name: &str, title: &str, task: Option<&str>, status: Status, since: u64, last: Option<&str>) -> Row {
         Row {
