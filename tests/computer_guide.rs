@@ -72,6 +72,9 @@ fn background_only_stops_after_the_real_cli_sees_an_old_helper() {
                 Err(e) => panic!("CLI did not connect: {e}"),
             }
         };
+        // On macOS an accepted socket inherits the listener's O_NONBLOCK: a read before the CLI has written its
+        // handshake failed with WouldBlock. Read blocking, bounded by the timeout.
+        stream.set_nonblocking(false).unwrap();
         stream.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
         let mut line = String::new();
         BufReader::new(stream.try_clone().unwrap()).read_line(&mut line).unwrap();
