@@ -1,0 +1,64 @@
+//! On an English Mac the app records `system_language` in settings.json, and what the CLI says to agents and
+//! people is English: the note new conversations get, `status`, `tell`. Real subprocesses; tmux is a stub.
+use serde_json::{Value, json};
+use std::fs;
+use std::io::Write;
+use std::os::unix::fs::PermissionsExt;
+use std::process::{Command, Stdio};
+
+fn has_cjk(text: &str) -> bool {
+    text.chars().any(|c| ('\u{4e00}'..='\u{9fff}').contains(&c) || ('\u{3000}'..='\u{303f}').contains(&c) || ('\u{ff00}'..='\u{ffef}').contains(&c))
+}
+
+#[test]
+fn an_english_mac_gets_english_from_the_cli_and_the_session_note() {
+    let home = std::env::temp_dir().join(format!("shifu-english-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&home);
+    fs::create_dir_all(home.join("agents")).unwrap();
+    fs::write(home.join("settings.json"), r#"{"agent_permissions":"bypass","system_language":"en-US"}"#).unwrap();
+    for (name, status) in [("claude-a", "needs_reply"), ("codex-b", "idle")] {
+        fs::write(home.join(format!("agents/{name}.json")), json!({
+            "name":name, "kind":name.split('-').next().unwrap(), "command":"x", "cwd":"/tmp", "created_at":100,
+            "status":status, "status_since":100, "window_id":"@1", "pane_id": if name == "claude-a" { "%1" } else { "%2" },
+            "session_id":null, "last_message":"done"
+        }).to_string()).unwrap();
+    }
+    fs::write(home.join("tasks.json"), r#"{"tasks":[{"id":"t-1","name":"Demo","project":"/tmp","agents":["claude-a"]}]}"#).unwrap();
+    let tmux = home.join("tmux");
+    fs::write(&tmux, "#!/bin/sh\ncase \" $* \" in\n  *\" list-panes \"*) printf '%%1 0 @1 0\\tA\\n%%2 0 @2 0\\tB\\n' ;;\n  *\" set-buffer \"*|*\" paste-buffer \"*|*\" send-keys \"*) printf '%s\\n' \"$*\" >> \"$SHIFU_HOME/sent.txt\" ;;\nesac\n").unwrap();
+    fs::set_permissions(&tmux, fs::Permissions::from_mode(0o755)).unwrap();
+    let cli = |args: &[&str]| {
+        let out = Command::new(env!("CARGO_BIN_EXE_shifu")).args(args).env("SHIFU_HOME", &home).env("SHIFU_SOCKET", "isolated-test")
+            .env("SHIFU_TMUX", &tmux).env_remove("SHIFU_LANG").env_remove("TMUX").env_remove("TMUX_PANE").output().unwrap();
+        assert!(out.status.success(), "{args:?}: {}", String::from_utf8_lossy(&out.stderr));
+        String::from_utf8(out.stdout).unwrap()
+    };
+
+    let status = cli(&["status"]);
+    assert!(status.contains("Needs reply (1)") && status.contains("Idle (1)") && status.contains("task \"Demo\""), "{status}");
+    assert!(status.contains("Last said: done") && !has_cjk(&status), "{status}");
+
+    let told = cli(&["tell", "codex-b", "--from", "claude-a", "please review"]);
+    assert!(told.starts_with("Sent to") && !has_cjk(&told), "{told}");
+    let sent = fs::read_to_string(home.join("sent.txt")).unwrap();
+    assert!(sent.contains("(from claude-a) please review"), "{sent}");
+
+    let mut hook = Command::new(env!("CARGO_BIN_EXE_shifu"));
+    hook.args(["hook", "claude", "SessionStart"]).env("SHIFU_HOME", &home).env("SHIFU_ID", "claude-a")
+        .env_remove("SHIFU_LANG").env_remove("TMUX").env_remove("TMUX_PANE")
+        .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
+    let mut child = hook.spawn().unwrap();
+    child.stdin.take().unwrap().write_all(br#"{"session_id":"s-1"}"#).unwrap();
+    let out = child.wait_with_output().unwrap();
+    let value: Value = serde_json::from_slice(&out.stdout).expect("SessionStart context");
+    let context = value["hookSpecificOutput"]["additionalContext"].as_str().unwrap();
+    assert!(context.contains("Below, shifu means") && context.contains("shifu reply <id>"), "{context}");
+    assert!(context.contains("you belong to the task \"Demo\""), "{context}");
+    // Kept short: agents read it at every start. With the task note about 1,900 characters, roughly the tokens of
+    // the Chinese note (English runs about four characters a token).
+    assert!(context.chars().count() < 2200, "{} characters", context.chars().count());
+    // Only the task file's own headings stay Chinese: the app reads them from the file.
+    let without_headings = ["# 终点", "# 重点", "# 清单", "# 记录"].iter().fold(context.to_string(), |c, h| c.replace(h, ""));
+    assert!(!has_cjk(&without_headings), "{context}");
+    fs::remove_dir_all(&home).unwrap();
+}

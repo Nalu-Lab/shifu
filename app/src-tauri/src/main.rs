@@ -790,6 +790,12 @@ fn main() {
     // a fresh one is marked so the window asks before its first agent (`shifu::launch::settle_permissions_in`).
     shifu::launch::settle_permissions();
     std::fs::create_dir_all(&cfg.home).unwrap_or_else(|e| panic!("cannot create {}: {e}", cfg.home.display()));
+    // The CLI and the agents' hooks speak the Mac's language too (`shifu::lang`).
+    if let Some(tag) = preferred_language()
+        && let Err(e) = shifu::launch::save_system_language(&tag)
+    {
+        eprintln!("shifu-app: system language not recorded: {e}");
+    }
     // Read before the window can start an agent: one new session and the tmux server no longer looks gone.
     let power = power::Power::new(&cfg.home);
     let mut context = tauri::generate_context!();

@@ -130,13 +130,13 @@ fn codex_startup_prompt(screen: &str) -> bool {
             .iter().any(|text| screen.contains(text))
 }
 
-const GROUPS: [(Status, &str); 6] = [
-    (Status::NeedsApproval, "等你批准"),
-    (Status::NeedsReply, "等你回复"),
-    (Status::Running, "在干活"),
-    (Status::Starting, "启动中"),
-    (Status::Idle, "空闲"),
-    (Status::Exited, "已结束"),
+const GROUPS: [(Status, &str, &str); 6] = [
+    (Status::NeedsApproval, "等你批准", "Needs approval"),
+    (Status::NeedsReply, "等你回复", "Needs reply"),
+    (Status::Running, "在干活", "Working"),
+    (Status::Starting, "启动中", "Starting"),
+    (Status::Idle, "空闲", "Idle"),
+    (Status::Exited, "已结束", "Ended"),
 ];
 
 fn one_line(text: &str, max: usize) -> String {
@@ -147,24 +147,25 @@ fn one_line(text: &str, max: usize) -> String {
 /// 按急迫程度分组，组里等得最久的在前。
 pub fn status_text(rows: &[Row], now: u64) -> String {
     if rows.is_empty() {
-        return "Shifu 里没有对话。".to_string();
+        return crate::lang::tr("Shifu 里没有对话。", "No conversations in Shifu.").to_string();
     }
     let mut out = String::new();
-    for (status, heading) in GROUPS {
+    for (status, zh, en) in GROUPS {
+        let heading = crate::lang::tr(zh, en);
         let mut group: Vec<&Row> = rows.iter().filter(|r| r.status == status).collect();
         if group.is_empty() {
             continue;
         }
         group.sort_by_key(|r| r.since);
-        out.push_str(&format!("{heading}（{}）\n", group.len()));
+        out.push_str(&crate::trf!("{heading}（{}）\n", "{heading} ({})\n", group.len()));
         for r in group {
-            let task = r.task.as_deref().map(|t| format!("  任务「{t}」")).unwrap_or_default();
+            let task = r.task.as_deref().map(|t| crate::trf!("  任务「{t}」", "  task \"{t}\"")).unwrap_or_default();
             out.push_str(&format!("  {}{}  {}  {}  [{}]\n", r.title, task, r.kind, format_age(now.saturating_sub(r.since)), r.name));
             if let Some(what) = r.waiting_for.as_deref() {
-                out.push_str(&format!("    在等：{}\n", one_line(what, 140)));
+                out.push_str(&crate::trf!("    在等：{}\n", "    Waiting on: {}\n", one_line(what, 140)));
             }
             if let Some(last) = r.last_message.as_deref().filter(|l| !l.trim().is_empty()) {
-                out.push_str(&format!("    最后一句：{}\n", one_line(last, 140)));
+                out.push_str(&crate::trf!("    最后一句：{}\n", "    Last said: {}\n", one_line(last, 140)));
             }
         }
     }
@@ -183,11 +184,12 @@ pub fn resolve<'a>(rows: &'a [Row], query: &str) -> Res<&'a Row> {
         .collect();
     match hits.as_slice() {
         [one] => Ok(one),
-        [] => Err(format!("没有叫「{query}」的对话。shifu status 看全部。")),
-        many => Err(format!(
+        [] => Err(crate::trf!("没有叫「{query}」的对话。shifu status 看全部。", "No conversation called \"{query}\". shifu status lists them all.")),
+        many => Err(crate::trf!(
             "「{query}」对上了 {} 个对话，用方括号里的名字指定：{}",
+            "\"{query}\" matches {} conversations; name one by what is in brackets: {}",
             many.len(),
-            many.iter().map(|r| format!("{}[{}]", r.title, r.name)).collect::<Vec<_>>().join("、")
+            many.iter().map(|r| format!("{}[{}]", r.title, r.name)).collect::<Vec<_>>().join(crate::lang::tr("、", ", "))
         )),
     }
 }
@@ -196,16 +198,16 @@ pub fn resolve<'a>(rows: &'a [Row], query: &str) -> Res<&'a Row> {
 pub fn can_tell(r: &Row) -> Res<()> {
     match r.status {
         Status::Idle | Status::NeedsReply => Ok(()),
-        Status::Running => Err(format!("「{}」还在干活，等它停下再发，不然会插进它手上的事。", r.title)),
-        Status::NeedsApproval => Err(format!("「{}」在等 用户 批准，先处理批准再发。", r.title)),
-        Status::Starting => Err(format!("「{}」还在启动，稍后再发。", r.title)),
-        Status::Exited => Err(format!("「{}」已经结束了。", r.title)),
+        Status::Running => Err(crate::trf!("「{}」还在干活，等它停下再发，不然会插进它手上的事。", "\"{}\" is still working; send when it stops, or it would cut into what it is doing.", r.title)),
+        Status::NeedsApproval => Err(crate::trf!("「{}」在等 用户 批准，先处理批准再发。", "\"{}\" is waiting for the user's approval; deal with that first.", r.title)),
+        Status::Starting => Err(crate::trf!("「{}」还在启动，稍后再发。", "\"{}\" is still starting; send it later.", r.title)),
+        Status::Exited => Err(crate::trf!("「{}」已经结束了。", "\"{}\" has ended.", r.title)),
     }
 }
 
 pub fn message(from: Option<&str>, text: &str) -> String {
     match from {
-        Some(f) => format!("（{f}转来）{text}"),
+        Some(f) => crate::trf!("（{f}转来）{text}", "(from {f}) {text}"),
         None => text.to_string(),
     }
 }
@@ -225,7 +227,7 @@ pub fn cmd_status(args: &[String]) -> Res<()> {
     let report = match args.first().map(String::as_str) {
         Some("--json") => serde_json::to_string_pretty(&rows).map_err(|e| e.to_string())?,
         None => status_text(&rows, now_secs()),
-        Some(other) => return Err(format!("shifu status 不认识 {other:?}；可以加 --json")),
+        Some(other) => return Err(crate::trf!("shifu status 不认识 {other:?}；可以加 --json", "shifu status does not know {other:?}; it takes --json")),
     };
     crate::commands::write_report(|out| writeln!(out, "{report}"))
 }
@@ -248,13 +250,13 @@ pub fn cmd_tell(args: &[String]) -> Res<()> {
         } else if a == "--id" {
             id = Some(iter.next().ok_or("--id needs a message id")?.clone());
         } else if a == "--from" {
-            from = Some(iter.next().ok_or("--from 后面要写是谁")?.clone());
+            from = Some(iter.next().ok_or_else(|| crate::lang::tr("--from 后面要写是谁", "--from needs a name"))?.clone());
         } else {
             rest.push(a.clone());
         }
     }
     let (Some(target), true) = (rest.first(), rest.len() > 1) else {
-        return Err("用法: shifu tell <对话名或话题里的几个字> [--from 谁] <要说的话>".to_string());
+        return Err(crate::lang::tr("用法: shifu tell <对话名或话题里的几个字> [--from 谁] <要说的话>", "usage: shifu tell <conversation name or words from its topic> [--from who] <message>").to_string());
     };
     let text = rest[1..].join(" ");
     let rows = rows();
@@ -276,9 +278,9 @@ pub fn cmd_tell(args: &[String]) -> Res<()> {
         return Ok(());
     }
     can_tell(row)?;
-    let pane = row.pane.as_deref().ok_or_else(|| format!("「{}」没有终端窗格", row.title))?;
+    let pane = row.pane.as_deref().ok_or_else(|| crate::trf!("「{}」没有终端窗格", "\"{}\" has no terminal pane", row.title))?;
     send(&Tmux::from_env(), pane, &message(from.as_deref(), &text))?;
-    println!("已发给「{}」[{}]", row.title, row.name);
+    println!("{}", crate::trf!("已发给「{}」[{}]", "Sent to \"{}\" [{}]", row.title, row.name));
     Ok(())
 }
 
@@ -312,10 +314,10 @@ fn delivery_report(row: &Row, input: &crate::inbox::Input) -> String {
     use crate::inbox::Phase;
     let who = format!("「{}」[{}]", row.title, row.name);
     match input.phase {
-        Phase::Written | Phase::Received => format!("已送进{who}"),
-        Phase::Queued | Phase::Delivering => format!("已排队，{who}输入框空出来、Shifu 桌面版开着时送进去（编号 {}，shifu inbox {} {} 查）", input.id, input.agent, input.id),
-        Phase::Cancelled => format!("没送进{who}：{}", input.reason.as_deref().unwrap_or("已取消")),
-        Phase::Unknown => format!("不确定是否送进{who}：{}。去那个对话看一眼，别重发", input.reason.as_deref().unwrap_or("送的过程被打断")),
+        Phase::Written | Phase::Received => crate::trf!("已送进{who}", "Delivered to {who}"),
+        Phase::Queued | Phase::Delivering => crate::trf!("已排队，{who}输入框空出来、Shifu 桌面版开着时送进去（编号 {}，shifu inbox {} {} 查）", "Queued; it goes into {who} when its input box is free and the Shifu app is open (id {}, check with shifu inbox {} {})", input.id, input.agent, input.id),
+        Phase::Cancelled => crate::trf!("没送进{who}：{}", "Not delivered to {who}: {}", input.reason.as_deref().unwrap_or(crate::lang::tr("已取消", "cancelled"))),
+        Phase::Unknown => crate::trf!("不确定是否送进{who}：{}。去那个对话看一眼，别重发", "Not sure it reached {who}: {}. Look at that conversation before sending again", input.reason.as_deref().unwrap_or(crate::lang::tr("送的过程被打断", "delivery was interrupted"))),
     }
 }
 
@@ -343,7 +345,7 @@ fn asks_dir() -> Res<std::path::PathBuf> {
 
 fn ask_files(id: &str) -> Res<(std::path::PathBuf, std::path::PathBuf)> {
     if !id.starts_with("ask-") || !id.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-') {
-        return Err(format!("不是提问编号：{id}"));
+        return Err(crate::trf!("不是提问编号：{id}", "Not a question id: {id}"));
     }
     let dir = asks_dir()?;
     Ok((dir.join(format!("{id}.json")), dir.join(format!("{id}.reply"))))
@@ -354,7 +356,7 @@ fn self_command() -> String {
 }
 
 fn question_text(asker_title: &str, id: &str, question: &str) -> String {
-    format!("（{asker_title}问你，编号 {id}）{question}\n\n答完运行 {} reply {id} \"你的答复\"，答复会直接回到它那里。", self_command())
+    crate::trf!("（{asker_title}问你，编号 {id}）{question}\n\n答完运行 {} reply {id} \"你的答复\"，答复会直接回到它那里。", "({asker_title} asks you, id {id}) {question}\n\nWhen you have the answer, run {} reply {id} \"your answer\"; it goes straight back to the one who asked.", self_command())
 }
 
 /// `shifu ask`: put a question to another conversation and wait for its `shifu reply`.
@@ -364,24 +366,24 @@ pub fn cmd_ask(args: &[String]) -> Res<()> {
     let mut iter = args.iter();
     while let Some(a) = iter.next() {
         if a == "--wait" {
-            wait = iter.next().and_then(|v| v.parse().ok()).ok_or("--wait 后面写秒数")?;
+            wait = iter.next().and_then(|v| v.parse().ok()).ok_or_else(|| crate::lang::tr("--wait 后面写秒数", "--wait needs seconds"))?;
         } else {
             rest.push(a.clone());
         }
     }
     let (Some(target), true) = (rest.first(), rest.len() > 1) else {
-        return Err("用法: shifu ask <对话> [--wait 秒] <问题>".into());
+        return Err(crate::lang::tr("用法: shifu ask <对话> [--wait 秒] <问题>", "usage: shifu ask <conversation> [--wait seconds] <question>").into());
     };
     let question = rest[1..].join(" ");
     let rows = rows();
     let row = resolve(&rows, target)?;
     let asker = std::env::var("SHIFU_ID").ok().filter(|n| !n.is_empty());
     if asker.as_deref() == Some(row.name.as_str()) {
-        return Err("不能问自己".into());
+        return Err(crate::lang::tr("不能问自己", "cannot ask yourself").into());
     }
     let asker_title = asker.as_deref()
         .map(|n| rows.iter().find(|r| r.name == n && r.title != n).map_or(n.to_string(), |r| format!("{n}（{}）", r.title)))
-        .unwrap_or_else(|| "Shifu 外的程序".into());
+        .unwrap_or_else(|| crate::lang::tr("Shifu 外的程序", "a program outside Shifu").into());
     let id = new_id("ask");
     let (record, reply) = ask_files(&id)?;
     let ask = Ask { id: id.clone(), asker, asker_title: asker_title.clone(), target_title: row.title.clone(),
@@ -397,16 +399,16 @@ pub fn cmd_ask(args: &[String]) -> Res<()> {
     loop {
         // Checked once more after the deadline: a reply written before this process exits is never lost.
         if let Ok(answer) = std::fs::read_to_string(&reply) {
-            println!("「{}」回复：\n{answer}", row.title);
+            println!("{}", crate::trf!("「{}」回复：\n{answer}", "\"{}\" replied:\n{answer}", row.title));
             return Ok(());
         }
         if std::time::Instant::now() >= end { break; }
         std::thread::sleep(std::time::Duration::from_secs(1));
     }
     if ask.asker.is_some() {
-        println!("「{}」还没回（编号 {id}）。它回复后会自动送进你这个对话，不用守着。", row.title);
+        println!("{}", crate::trf!("「{}」还没回（编号 {id}）。它回复后会自动送进你这个对话，不用守着。", "\"{}\" has not answered yet (id {id}). Its answer will come into this conversation by itself; no need to wait.", row.title));
     } else {
-        println!("「{}」还没回（编号 {id}）。回复后存在 {}", row.title, reply.display());
+        println!("{}", crate::trf!("「{}」还没回（编号 {id}）。回复后存在 {}", "\"{}\" has not answered yet (id {id}). The answer will be saved in {}", row.title, reply.display()));
     }
     Ok(())
 }
@@ -419,28 +421,28 @@ fn alive(pid: u32) -> bool {
 /// `shifu reply`: answer a `shifu ask`. A waiting asker gets it at once; otherwise it is queued to the asker.
 pub fn cmd_reply(args: &[String]) -> Res<()> {
     let (Some(id), true) = (args.first(), args.len() > 1) else {
-        return Err("用法: shifu reply <提问编号> <答复>".into());
+        return Err(crate::lang::tr("用法: shifu reply <提问编号> <答复>", "usage: shifu reply <question id> <answer>").into());
     };
     let answer = args[1..].join(" ");
-    if answer.trim().is_empty() { return Err("答复是空的".into()); }
+    if answer.trim().is_empty() { return Err(crate::lang::tr("答复是空的", "the answer is empty").into()); }
     let (record, reply) = ask_files(id)?;
-    let ask: Ask = serde_json::from_str(&std::fs::read_to_string(&record).map_err(|_| format!("没有编号 {id} 的提问"))?)
+    let ask: Ask = serde_json::from_str(&std::fs::read_to_string(&record).map_err(|_| crate::trf!("没有编号 {id} 的提问", "No question with id {id}"))?)
         .map_err(|e| e.to_string())?;
     let mut file = std::fs::OpenOptions::new().write(true).create_new(true).open(&reply)
-        .map_err(|_| format!("编号 {id} 已经回复过了"))?;
+        .map_err(|_| crate::trf!("编号 {id} 已经回复过了", "Question {id} was already answered"))?;
     file.write_all(answer.as_bytes()).map_err(|e| e.to_string())?;
     drop(file);
     if alive(ask.pid) {
-        println!("已回给{}（它正在等）", ask.asker_title);
+        println!("{}", crate::trf!("已回给{}（它正在等）", "Answered {} (it is waiting)", ask.asker_title));
         return Ok(());
     }
     let Some(asker) = ask.asker.as_deref() else {
-        println!("已存下答复；提问的程序已经不在等了");
+        println!("{}", crate::lang::tr("已存下答复；提问的程序已经不在等了", "Answer saved; the program that asked is no longer waiting"));
         return Ok(());
     };
     let rows = rows();
-    let row = rows.iter().find(|r| r.name == asker).ok_or_else(|| format!("提问的对话 {asker} 已经不在了；答复存在 {}", reply.display()))?;
-    let input = enqueue_to(row, &format!("（{}回复你之前的提问「{}」）{answer}", ask.target_title, ask.question))?;
+    let row = rows.iter().find(|r| r.name == asker).ok_or_else(|| crate::trf!("提问的对话 {asker} 已经不在了；答复存在 {}", "The conversation that asked, {asker}, is gone; the answer is saved in {}", reply.display()))?;
+    let input = enqueue_to(row, &crate::trf!("（{}回复你之前的提问「{}」）{answer}", "({} answers your question \"{}\") {answer}", ask.target_title, ask.question))?;
     println!("{}", delivery_report(row, &await_delivery(&input, 20)));
     Ok(())
 }
@@ -448,12 +450,12 @@ pub fn cmd_reply(args: &[String]) -> Res<()> {
 /// `shifu read`: the last lines another conversation shows, so an agent never has to open it on screen.
 pub fn cmd_read(args: &[String]) -> Res<()> {
     let (Some(target), true) = (args.first(), args.len() <= 2) else {
-        return Err("用法: shifu read <对话> [行数]".into());
+        return Err(crate::lang::tr("用法: shifu read <对话> [行数]", "usage: shifu read <conversation> [lines]").into());
     };
-    let lines: u32 = match args.get(1) { Some(n) => n.parse().map_err(|_| "行数要是数字")?, None => 80 };
+    let lines: u32 = match args.get(1) { Some(n) => n.parse().map_err(|_| crate::lang::tr("行数要是数字", "lines must be a number"))?, None => 80 };
     let rows = rows();
     let row = resolve(&rows, target)?;
-    let pane = row.pane.as_deref().ok_or_else(|| format!("「{}」没有终端窗格", row.title))?;
+    let pane = row.pane.as_deref().ok_or_else(|| crate::trf!("「{}」没有终端窗格", "\"{}\" has no terminal pane", row.title))?;
     let start = format!("-{}", lines.clamp(1, 2000));
     let screen = Tmux::from_env().run(["capture-pane", "-J", "-p", "-S", &start, "-t", pane])?;
     println!("「{}」[{}] {}\n{}", row.title, row.name, row.status.label(), screen.trim_end());
