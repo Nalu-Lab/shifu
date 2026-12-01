@@ -3,13 +3,12 @@ use serde_json::{Value, json};
 use std::fs::{self, OpenOptions};
 use std::io::Read;
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
-use std::os::unix::process::CommandExt;
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 const CLI: &str = "node_modules/@playwright/cli/playwright-cli.js";
-const MAX_OUTPUT: u64 = 16 * 1024 * 1024;
+const MAX_OUTPUT: usize = 16 * 1024 * 1024;
 
 fn home() -> Result<PathBuf, String> {
     let path = if let Some(path) = std::env::var_os("SHIFU_BROWSER_HOME") {
@@ -242,7 +241,8 @@ pub(super) fn call(request: &Request) -> Result<Value, String> {
     }
     #[cfg(target_os = "macos")]
     let mut focus_guard = visible_marker.exists().then(super::focus::Guard::start);
-    let mut child = Command::new(&node)
+    let mut command = Command::new(&node);
+    command
         .arg(&cli)
         .arg(format!("-s={}", request.session))
         .arg("--json")
@@ -261,37 +261,23 @@ pub(super) fn call(request: &Request) -> Result<Value, String> {
                 std::env::var("PATH").unwrap_or_default()
             ),
         )
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .process_group(0)
-        .spawn()
-        .map_err(|e| crate::trf!("无法启动浏览器运行时：{e}", "Cannot start the browser runtime: {e}"))?;
-    let stdout = child.stdout.take().unwrap();
-    let stderr = child.stderr.take().unwrap();
-    let out = std::thread::spawn(move || capture(stdout));
-    let err = std::thread::spawn(move || capture(stderr));
-    let deadline = Instant::now() + Duration::from_millis(request.timeout_ms);
+        .stdin(Stdio::null());
+    // Its own process group, killed whole on timeout: a page or driver process left behind cannot hold the pipes.
+    let limits = crate::subprocess::Limits {
+        timeout: Duration::from_millis(request.timeout_ms),
+        max_bytes: MAX_OUTPUT,
+        own_group: true,
+    };
     #[cfg(target_os = "macos")]
     let mut ticks = 0u32;
-    let status = loop {
-        match child.try_wait().map_err(|e| e.to_string())? {
-            Some(status) => break Some(status),
-            None if Instant::now() < deadline => {
-                std::thread::sleep(Duration::from_millis(25));
-                #[cfg(target_os = "macos")]
-                {
-                    ticks += 1;
-                    if ticks.is_multiple_of(4) && let Some(guard) = focus_guard.as_mut() { guard.poll(); }
-                }
-            }
-            None => {
-                let _ = child.kill();
-                let _ = child.wait();
-                break None;
-            }
+    let captured = crate::subprocess::run_ticking(&mut command, &limits, || {
+        #[cfg(target_os = "macos")]
+        {
+            ticks += 1;
+            if ticks.is_multiple_of(5) && let Some(guard) = focus_guard.as_mut() { guard.poll(); }
         }
-    };
+    })
+    .map_err(|e| crate::trf!("无法启动浏览器运行时：{e}", "Cannot start the browser runtime: {e}"))?;
     #[cfg(target_os = "macos")]
     let focus = focus_guard.as_mut().map(|guard| {
         // Chrome may activate just after the command returns (a window finishing its launch).
@@ -304,8 +290,10 @@ pub(super) fn call(request: &Request) -> Result<Value, String> {
     if request.args[0] == "close" {
         let _ = fs::remove_file(&visible_marker);
     }
-    let stdout = out.join().map_err(|_| crate::lang::tr("读取浏览器结果失败", "Reading the browser result failed"))??;
-    let stderr = err.join().map_err(|_| crate::lang::tr("读取浏览器错误失败", "Reading the browser errors failed"))??;
+    if captured.stdout_truncated || captured.stderr_truncated {
+        return Err(too_large());
+    }
+    let crate::subprocess::Captured { status, stdout, stderr, .. } = captured;
     let Some(status) = status else {
         return Ok(
             json!({"ok":false,"session":request.session,"error":{"code":"result_unknown","message":crate::lang::tr("等待超时；页面动作可能已经发生，请先 snapshot/tab-list 观察，不能盲目重试", "Timed out; the page action may have happened. Observe with snapshot/tab-list first and do not retry blindly")},"result":{"recovery":{"automaticRetry":false}}}),
@@ -339,16 +327,8 @@ pub(super) fn call(request: &Request) -> Result<Value, String> {
     Ok(response)
 }
 
-fn capture(reader: impl Read) -> Result<Vec<u8>, String> {
-    let mut bytes = Vec::new();
-    reader
-        .take(MAX_OUTPUT + 1)
-        .read_to_end(&mut bytes)
-        .map_err(|e| e.to_string())?;
-    if bytes.len() as u64 > MAX_OUTPUT {
-        return Err(crate::lang::tr("浏览器结果超过 16 MiB；不要重试动作，请缩小 snapshot 范围后重新观察", "The browser result is over 16 MiB; do not retry the action, narrow the snapshot and observe again").into());
-    }
-    Ok(bytes)
+fn too_large() -> String {
+    crate::lang::tr("浏览器结果超过 16 MiB；不要重试动作，请缩小 snapshot 范围后重新观察", "The browser result is over 16 MiB; do not retry the action, narrow the snapshot and observe again").into()
 }
 
 fn prepare_args(args: &[String], caller: &Path) -> Result<Vec<String>, String> {

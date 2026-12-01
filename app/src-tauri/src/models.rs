@@ -7,6 +7,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
+use std::os::unix::process::CommandExt;
 use std::process::{Command, Stdio};
 use std::sync::mpsc;
 use std::time::Duration;
@@ -149,6 +150,8 @@ fn probe(cli: &str, dir: &Path) -> Result<Vec<Value>, String> {
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
+        // Its own process group, so whatever it starts is killed with it below.
+        .process_group(0)
         .spawn()
         .map_err(|e| crate::trf!("{cli} 没能启动: {e}", "{cli} did not start: {e}"))?;
     let request = r#"{"type":"control_request","request_id":"shifu-models","request":{"subtype":"initialize"}}"#;
@@ -168,9 +171,8 @@ fn probe(cli: &str, dir: &Path) -> Result<Vec<Value>, String> {
         Some(Ok(())) => rx.recv_timeout(PROBE_TIMEOUT).unwrap_or_else(|_| Err(crate::trf!("{cli} 没在 {} 秒内回答", "{cli} did not answer within {} seconds", PROBE_TIMEOUT.as_secs()))),
         _ => Err(crate::trf!("{cli} 的输入写不进去", "Could not write to {cli}'s input")),
     };
-    // It would wait for a prompt; nothing more is wanted from it.
-    let _ = child.kill();
-    let _ = child.wait();
+    // It would wait for a prompt; nothing more is wanted from it or anything it started.
+    shifu::subprocess::kill_and_reap(&mut child, true);
     result
 }
 
@@ -203,24 +205,28 @@ pub fn parse_pi(text: &str) -> Result<Vec<ModelInfo>, String> {
     if models.is_empty() { Err(crate::tr("Pi 没有可用的模型", "Pi has no models available").into()) } else { Ok(models) }
 }
 
-/// Runs a listing command in `dir` and returns what it printed, giving up after `PROBE_TIMEOUT`.
-fn listing(mut command: Command, dir: &Path) -> Result<String, String> {
-    use std::io::Read;
+/// What is kept of a listing; far more than any model list.
+const LISTING_LIMIT: usize = 4 * 1024 * 1024;
+
+/// Runs a listing command in `dir` and returns what it printed, giving up after `PROBE_TIMEOUT` (it and
+/// everything it started are killed then).
+fn listing(command: Command, dir: &Path) -> Result<String, String> {
+    listing_within(command, dir, PROBE_TIMEOUT)
+}
+
+fn listing_within(mut command: Command, dir: &Path, timeout: Duration) -> Result<String, String> {
     std::fs::create_dir_all(dir).map_err(|e| format!("create {} failed: {e}", dir.display()))?;
     let name = command.get_program().to_string_lossy().into_owned();
-    let mut child = command.current_dir(dir).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null())
-        .spawn().map_err(|e| crate::trf!("{name} 没能启动: {e}", "{name} did not start: {e}"))?;
-    let mut out = child.stdout.take().ok_or(crate::tr("没有输出管道", "No output pipe"))?;
-    let (tx, rx) = mpsc::channel();
-    std::thread::spawn(move || {
-        let mut text = String::new();
-        let _ = out.read_to_string(&mut text);
-        let _ = tx.send(text);
-    });
-    let result = rx.recv_timeout(PROBE_TIMEOUT).map_err(|_| crate::trf!("{name} 没在 {} 秒内回答", "{name} did not answer within {} seconds", PROBE_TIMEOUT.as_secs()));
-    let _ = child.kill();
-    let _ = child.wait();
-    result
+    command.current_dir(dir).stdin(Stdio::null());
+    let limits = shifu::subprocess::Limits { timeout, max_bytes: LISTING_LIMIT, own_group: true };
+    let out = shifu::subprocess::run(&mut command, &limits).map_err(|e| crate::trf!("{name} 没能启动: {e}", "{name} did not start: {e}"))?;
+    if out.timed_out() {
+        return Err(crate::trf!("{name} 没在 {} 秒内回答", "{name} did not answer within {} seconds", timeout.as_secs()));
+    }
+    if out.stdout_truncated {
+        return Err(crate::trf!("{name} 的输出超过 {} MiB，没有读取", "{name} printed more than {} MiB; it was not read", LISTING_LIMIT >> 20));
+    }
+    Ok(String::from_utf8_lossy(&out.stdout).into_owned())
 }
 
 fn codex_home() -> PathBuf {
@@ -366,5 +372,28 @@ model = "fast"
         assert_eq!(ok.unwrap().unwrap().len(), 1);
         let err = handshake_models(r#"{"type":"control_response","response":{"subtype":"error","error":"not logged in"}}"#);
         assert!(err.unwrap().unwrap_err().contains("not logged in"));
+    }
+
+    #[test]
+    fn a_listing_reads_both_outputs_and_a_stalled_one_takes_its_children_along() {
+        let root = std::env::temp_dir().join(format!("shifu-models-listing-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let mut chatty = Command::new("/bin/sh");
+        chatty.arg("-c").arg("head -c 300000 /dev/zero >&2; echo a/b");
+        assert_eq!(listing_within(chatty, &root, Duration::from_secs(10)).unwrap(), "a/b\n");
+
+        let child = root.join("child");
+        let mut stalled = Command::new("/bin/sh");
+        stalled.arg("-c").arg(format!("sleep 30 & echo $! > '{}'; wait", child.display()));
+        let err = listing_within(stalled, &root, Duration::from_millis(500)).unwrap_err();
+        assert!(err.contains("/bin/sh"), "{err}");
+        let id: i32 = std::fs::read_to_string(&child).unwrap().trim().parse().unwrap();
+        let gone = (0..100).any(|_| {
+            let dead = unsafe { libc::kill(id, 0) } != 0 && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH);
+            if !dead { std::thread::sleep(Duration::from_millis(20)); }
+            dead
+        });
+        assert!(gone, "the listing's child outlived the timeout");
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
