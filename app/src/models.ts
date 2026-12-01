@@ -57,11 +57,18 @@ export async function refreshClis(): Promise<void> {
   setClis(await clisDetect());
 }
 
-/** The terminal is always there; an agent the report does not know about is not hidden. */
+/** The terminal is always there; a built-in agent the report does not list is not hidden. Any other agent the
+ *  report does not list (an agents.json entry since removed or renamed) is gone: the app no longer starts it. */
 export function isInstalled(report: CliReport | null, kind: string): boolean {
   if (kind === "terminal" || report === null) return true;
   const found = report.agents.find((a) => a.kind === kind);
-  return !found || found.path !== null;
+  return found ? found.path !== null : AGENTS.some((a) => a.kind === kind);
+}
+
+/** A remembered choice (a pinned role's or a resident bot's agent) while it can still start; `null` when there is
+ *  none or it is gone, so the caller asks again. Before the first report it is kept. */
+export function usableKind(report: CliReport | null, saved: string | null): string | null {
+  return saved && isInstalled(report, saved) ? saved : null;
 }
 
 /** Offered only when found: a missing one is not named under 未安装 (`Found::extra` in clis.rs). */
