@@ -108,13 +108,15 @@ it("acknowledges output once the terminal has written it, batched to the highest
     data(20, "aaaa");
     data(20, "bb");
     await vi.advanceTimersByTimeAsync(50);
-    // Not written yet: nothing is acknowledged, so the native side may hold the PTY back.
-    expect(invoked).toEqual([]);
+    // Not written yet: only the registration's opt-in, so the native side may hold the PTY back.
+    expect(invoked).toEqual([["pty_ack", { id: 20, seq: 0 }]]);
+    invoked.length = 0;
     done.forEach((ok) => ok());
     await vi.advanceTimersByTimeAsync(50);
     expect(invoked).toEqual([["pty_ack", { id: 20, seq: 6 }]]);
     exit(20);
   } finally {
+    vi.runOnlyPendingTimers();
     vi.useRealTimers();
   }
 });
@@ -134,6 +136,7 @@ it("acknowledges at once output that no terminal will write, so it never holds a
     expect(invoked).toContainEqual(["pty_ack", { id: 22, seq: sent.get(22) }]);
     exit(21);
   } finally {
+    vi.runOnlyPendingTimers();
     vi.useRealTimers();
   }
 });
@@ -174,6 +177,7 @@ it("holds output for a pending attach unacknowledged until xterm writes it, with
     exit(30);
     exit(31);
   } finally {
+    vi.runOnlyPendingTimers();
     vi.useRealTimers();
   }
 });
@@ -189,6 +193,28 @@ it("acknowledges held output that no attach claims once the attaches settle", as
     await vi.advanceTimersByTimeAsync(50);
     expect(invoked).toContainEqual(["pty_ack", { id: 32, seq: sent.get(32) }]);
   } finally {
+    vi.runOnlyPendingTimers();
+    vi.useRealTimers();
+  }
+});
+
+it("turns flow control on when a quiet PTY is registered, before any output or write", async () => {
+  await new Promise((r) => setTimeout(r, 20));
+  vi.useFakeTimers();
+  try {
+    invoked.length = 0;
+    const finish = beginPtyAttach();
+    register(40, { data: () => undefined, exit: () => undefined });
+    finish();
+    await vi.advanceTimersByTimeAsync(50);
+    expect(invoked).toEqual([["pty_ack", { id: 40, seq: 0 }]]);
+    // Streaming then starts: nothing more is acknowledged until the terminal writes it.
+    data(40, "a".repeat(4096));
+    await vi.advanceTimersByTimeAsync(50);
+    expect(invoked).toEqual([["pty_ack", { id: 40, seq: 0 }]]);
+    exit(40);
+  } finally {
+    vi.runOnlyPendingTimers();
     vi.useRealTimers();
   }
 });

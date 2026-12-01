@@ -99,6 +99,9 @@ export async function startPtyBus(): Promise<void> {
 
 export function register(id: number, h: PtyHandler): void {
   handlers.set(id, h);
+  // This page owns the PTY now, output or not: flow control is on before its first write (the native side starts
+  // that way too; this says so for a PTY that has been quiet).
+  ack(id, 0);
   const queued = early.get(id);
   early.delete(id);
   if (queued) for (const item of queued) deliver(id, item);

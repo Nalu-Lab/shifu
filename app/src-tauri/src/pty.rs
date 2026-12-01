@@ -7,7 +7,7 @@ use std::os::fd::BorrowedFd;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, SyncSender, TrySendError, sync_channel};
 use std::sync::{Arc, Condvar, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tauri::{AppHandle, Emitter};
 
 #[derive(Clone, Serialize)]
@@ -75,7 +75,9 @@ impl Ptys {
         drop(pair.slave);
         let reader = pair.master.try_clone_reader().map_err(|e| e.to_string())?;
         let writer = InputQueue::spawn(input_writer(&*pair.master)?);
-        let flow = Arc::new(Flow::default());
+        // Flow-controlled from the start: the page owns this PTY from the moment it asked for it, so even a quiet
+        // PTY that later floods stays within the window before the terminal's first write completes.
+        let flow = Arc::new(Flow::controlled());
 
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         self.sessions.lock().unwrap().insert(
@@ -118,13 +120,16 @@ impl Ptys {
         self.write_within(id, data, INPUT_WAIT)
     }
 
+    /// `wait` covers the whole call: waiting for the pane and then for the write share one deadline.
     fn write_within(&self, id: u32, data: &str, wait: Duration) -> Result<(), String> {
+        let deadline = Instant::now() + wait;
         let s = self.session(id)?;
         let held = s.input.acquire(wait).ok_or_else(not_taking_input)?;
         if !self.is_current(id, &s) {
             return Err("pty detached while input was waiting".into());
         }
-        s.writer.write(data.as_bytes(), Some(held), wait)
+        // Queued with the pane even when no time is left: the bytes keep the pane until they are in.
+        s.writer.write(data.as_bytes(), Some(held), deadline.saturating_duration_since(Instant::now()))
     }
 
     fn is_current(&self, id: u32, s: &Arc<Session>) -> bool {
@@ -289,8 +294,8 @@ const IN_FLIGHT: u64 = 10 * MAX_EVENT_BYTES as u64;
 const ACK_STALL: Duration = Duration::from_secs(2);
 
 /// Flow control between the emitter and the page. `sent` counts emitted bytes; the page acknowledges the `seq` of the
-/// last event its terminal has written. Nothing waits before the first acknowledgement, so a page that never sends
-/// one is served as before.
+/// last event its terminal has written. A `Flow::default()` waits for nothing until its first acknowledgement; the
+/// app's PTYs start `controlled`, as if 0 had been acknowledged.
 #[derive(Default)]
 struct Flow {
     state: Mutex<FlowState>,
@@ -305,6 +310,10 @@ struct FlowState {
 }
 
 impl Flow {
+    fn controlled() -> Self {
+        Flow { state: Mutex::new(FlowState { acked: Some(0), ..FlowState::default() }), changed: Condvar::new() }
+    }
+
     /// Records `bytes` more emitted; returns the event's `seq`.
     fn sent(&self, bytes: usize) -> u64 {
         let mut s = self.state.lock().unwrap();
@@ -628,13 +637,43 @@ mod backpressure {
         assert_eq!(emitted.load(Ordering::SeqCst), TOTAL);
     }
 
+    /// Output that starts after a quiet spell.
+    struct QuietThenFlood(Flood, bool);
+
+    impl Read for QuietThenFlood {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            if !self.1 {
+                self.1 = true;
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            self.0.read(buf)
+        }
+    }
+
+    #[test]
+    fn a_quiet_pty_that_starts_flooding_stays_within_the_window_before_any_ack() {
+        let read = Arc::new(AtomicUsize::new(0));
+        // As `Ptys::spawn` makes it: no acknowledgement has arrived yet.
+        let flow = Arc::new(Flow::controlled());
+        let emitted = Arc::new(AtomicUsize::new(0));
+        {
+            let (reader, flow, emitted) = (QuietThenFlood(Flood { left: 8 << 20, read: read.clone() }, false), flow.clone(), emitted.clone());
+            std::thread::spawn(move || pump_output(Box::new(reader), &flow, |data, _| { emitted.fetch_add(data.len(), Ordering::SeqCst); }));
+        }
+        std::thread::sleep(Duration::from_millis(500));
+        let out = emitted.load(Ordering::SeqCst);
+        assert!(out > 0, "the flood started");
+        assert!(out <= IN_FLIGHT as usize + MAX_EVENT_BYTES, "emitted {out} before the page acknowledged anything");
+        flow.close();
+    }
+
     #[test]
     fn nothing_waits_until_the_page_first_acknowledges() {
         let flow = Flow::default();
         flow.sent(10 * IN_FLIGHT as usize);
         assert!(flow.wait_for_room(IN_FLIGHT, Duration::from_secs(5)));
         flow.ack(0);
-        let started = std::time::Instant::now();
+        let started = Instant::now();
         assert!(!flow.wait_for_room(IN_FLIGHT, Duration::from_millis(50)), "behind after the first acknowledgement");
         assert!(started.elapsed() >= Duration::from_millis(50));
     }
@@ -689,7 +728,7 @@ mod backpressure {
         let (release, held) = channel();
         let (wrote, written) = channel();
         let queue = InputQueue::spawn(Stuck(held, wrote));
-        let started = std::time::Instant::now();
+        let started = Instant::now();
         assert!(queue.write(b"first", None, Duration::from_millis(50)).is_err());
         assert!(queue.write(b"second", None, Duration::from_millis(50)).is_err());
         assert!(started.elapsed() < Duration::from_secs(2));
@@ -707,9 +746,38 @@ mod backpressure {
         let queue = InputQueue::spawn(Stuck(held, wrote));
         // One write is in progress, INPUT_QUEUE wait behind it.
         for _ in 0..=INPUT_QUEUE { let _ = queue.write(b"k", None, Duration::from_millis(1)); }
-        let started = std::time::Instant::now();
+        let started = Instant::now();
         assert!(queue.write(b"k", None, Duration::from_secs(5)).is_err());
         assert!(started.elapsed() < Duration::from_secs(1));
+    }
+
+    #[test]
+    fn waiting_for_the_pane_and_for_the_write_share_one_allowance() {
+        let ptys = Ptys::default();
+        let (_release, held) = channel();
+        let (wrote, _written) = channel();
+        let pair = native_pty_system().openpty(PtySize { rows: 24, cols: 80, pixel_width: 0, pixel_height: 0 }).unwrap();
+        let mut child = pair.slave.spawn_command(CommandBuilder::new("cat")).unwrap();
+        drop(pair.slave);
+        ptys.sessions.lock().unwrap().insert(1, Arc::new(Session {
+            master: Mutex::new(pair.master), writer: InputQueue::spawn(Stuck(held, wrote)),
+            killer: Mutex::new(child.clone_killer()), input: ptys.input_lock("%7"), pane: "%7".into(), flow: Arc::default(),
+        }));
+        std::thread::scope(|threads| {
+            let (holding, held_now) = channel();
+            let ptys = &ptys;
+            threads.spawn(move || ptys.serialize_input("%7", || {
+                holding.send(()).unwrap();
+                std::thread::sleep(Duration::from_millis(80));
+            }).unwrap());
+            held_now.recv().unwrap();
+            let started = Instant::now();
+            assert!(ptys.write_within(1, "k", Duration::from_millis(120)).is_err());
+            let took = started.elapsed();
+            assert!(took < Duration::from_millis(170), "one keystroke took {took:?} of a 120 ms allowance");
+        });
+        child.kill().ok();
+        child.wait().ok();
     }
 
     #[test]
