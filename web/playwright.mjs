@@ -20,37 +20,57 @@ export function bounded(promise, ms, error) {
   return Promise.race([promise, expired]).finally(() => clearTimeout(timer));
 }
 
+const READ_LIMIT = 256 * 1024;
+const HTML_LIMIT = 4 * 1024 * 1024;
+const observationTooLarge = () => new BrowserError('OBSERVATION_TOO_LARGE', tr('观察内容超过256 KiB，请指定正文等区域，例如scope:{role:"main",name:""}。', 'The observation exceeds 256 KiB; narrow it to a region such as the main content, e.g. scope:{role:"main",name:""}.'));
+const readTooLarge = () => new BrowserError('READ_TOO_LARGE', tr('正文超过256 KiB，请缩小scope后查找。', 'The text exceeds 256 KiB; narrow the scope and search again.'));
 const unavailable = () => new BrowserError('CONNECTION_UNAVAILABLE', tr('本机Playwright端点没有及时响应；检查服务，不会自行启动浏览器。', 'The local Playwright endpoint did not respond in time; check the service. No browser is started automatically.'));
 const unresponsive = () => new BrowserError('PAGE_UNRESPONSIVE', tr('页面长时间没有响应（可能卡在脚本里）；本次未派发动作。可稍后再试、换页，或由本人释放任务。', 'The page did not respond in time (it may be stuck in a script); nothing was dispatched this time. Try again later, go to another page, or have the owner release the task.'), 'not_dispatched');
 
 export class PlaywrightProvider {
-  constructor(connect, { actionTimeout = 5000, navigationTimeout = 15000, settleTimeout = 5000 } = {}) {
+  // The defaults keep the slowest valid open inside the caller's REQUEST_TIMEOUT (90 s): slot wait 30 s,
+  // connect 10 s, version check 5 s, page setup and first load within openTimeout 30 s.
+  constructor(connect, { actionTimeout = 5000, navigationTimeout = 15000, settleTimeout = 5000, connectTimeout = 10000,
+    openTimeout = navigationTimeout + settleTimeout + 2 * actionTimeout } = {}) {
     this.connect = connect;
     this.actionTimeout = actionTimeout;
     this.navigationTimeout = navigationTimeout;
     this.settleTimeout = settleTimeout;
+    this.connectTimeout = connectTimeout;
+    this.openTimeout = openTimeout;
     this.owned = new Set();
+    // Contexts whose creation outlived the open deadline: they may still appear, and hold a slot until closed.
+    this.lingering = new Set();
   }
 
   // One shared connection. A failed attempt or a browser that went away is forgotten, so the next open
   // connects again instead of failing forever on the cached rejection or dead Browser.
   browser() {
     if (!this.connection) {
-      const connection = Promise.resolve().then(() => this.connect()).then(async browser => {
+      const connected = Promise.resolve().then(() => this.connect());
+      // A connection that arrives after the deadline is closed, not left open behind a failed open.
+      const timed = bounded(connected, this.connectTimeout, unavailable);
+      timed.catch(() => connected.then(late => late.close().catch(() => {}), () => {}));
+      const connection = timed.then(async browser => {
         try {
-          const session = await bounded(browser.newBrowserCDPSession(), this.actionTimeout, unavailable);
-          try {
-            const version = await bounded(session.send('Browser.getVersion'), this.actionTimeout, unavailable);
-            if (!version.userAgent.includes('HeadlessChrome')) {
-              throw new BrowserError('HEADLESS_REQUIRED', tr('最小版只连接独立无界面 Chromium，不接管本人浏览器。', 'This version only connects to a separate headless Chromium; it does not take over your own browser.'));
-            }
-          } finally { await bounded(session.detach(), this.actionTimeout, unavailable).catch(() => {}); }
+          // One deadline for the whole check; a session that arrives late is detached when it does.
+          const opening = browser.newBrowserCDPSession();
+          const userAgent = await bounded(opening.then(async session => {
+            try { return (await session.send('Browser.getVersion')).userAgent; }
+            finally { session.detach().catch(() => {}); }
+          }), this.actionTimeout, unavailable);
+          if (!userAgent.includes('HeadlessChrome')) {
+            throw new BrowserError('HEADLESS_REQUIRED', tr('最小版只连接独立无界面 Chromium，不接管本人浏览器。', 'This version only connects to a separate headless Chromium; it does not take over your own browser.'));
+          }
         } catch (error) {
           // This Browser was connected, never launched: close only our connection.
-          await browser.close().catch(() => {});
+          await bounded(browser.close(), this.actionTimeout, unavailable).catch(() => {});
           throw error;
         }
-        browser.on('disconnected', () => { if (this.connection === connection) this.connection = null; });
+        browser.on('disconnected', () => {
+          if (this.connection === connection) this.connection = null;
+          this.lingering.clear(); // Everything in that browser is gone with it.
+        });
         if (browser.isConnected && !browser.isConnected()) throw unavailable();
         return browser;
       });
@@ -75,25 +95,65 @@ export class PlaywrightProvider {
     return result.value;
   }
 
+  // Page setup has one overall deadline (newContext, newPage and newCDPSession have no timeout of their own).
+  // A context that arrives after the deadline is closed when it does, and counts as used until then. If the
+  // setup fails and the context then cannot be closed either, it stays owned and the error carries it, so
+  // the broker keeps the task and its slot for the person to release.
   async open(url) {
     const browser = await this.browser();
-    const context = await browser.newContext({ acceptDownloads: false });
+    const deadline = Date.now() + this.openTimeout;
+    const left = () => Math.max(0, deadline - Date.now());
+    const late = () => new BrowserError('PAGE_UNRESPONSIVE', tr('浏览器没有及时建好任务页；未打开任务，可稍后再试。', 'The browser did not set up the task page in time; the task was not opened. Try again later.'), 'not_dispatched');
+    const creating = browser.newContext({ acceptDownloads: false });
+    let context;
+    try { context = await bounded(creating, left(), late); } catch (error) {
+      const marker = {};
+      this.lingering.add(marker);
+      // Dropped only once the browser confirms the late context closed (or it never came, or the browser went).
+      creating.then(arrived => { this.owned.add(arrived); return this.dispose(arrived); }, () => true).then(closed => { if (closed) this.lingering.delete(marker); });
+      throw error;
+    }
     this.owned.add(context);
     context.setDefaultTimeout(this.actionTimeout);
     context.setDefaultNavigationTimeout(this.navigationTimeout);
+    let resource;
     try {
-      const page = await context.newPage();
-      const cdp = await context.newCDPSession(page);
-      const resource = { context, page, cdp, pageId: randomUUID(), observation: null };
+      const page = await bounded(context.newPage(), left(), late);
+      const cdp = await bounded(context.newCDPSession(page), left(), late);
+      resource = { context, page, cdp, pageId: randomUUID(), observation: null, document: null };
+      await bounded(this.track(resource), left(), late);
       // Popups stay in this owned context and are included in its eventual disposal.
       // A popup is never silently selected as the task's page.
-      await this.goto(resource, url);
+      await bounded(this.goto(resource, url), left(), late);
       return resource;
     } catch (error) {
-      await bounded(context.close(), this.navigationTimeout, unresponsive).catch(() => {});
-      this.owned.delete(context);
+      if (!await this.dispose(context, this.actionTimeout)) {
+        error.resource = resource ?? { context, page: null, cdp: null, pageId: randomUUID(), observation: null, document: null };
+      }
       throw error;
     }
+  }
+
+  // Closes a context; true once the browser confirms it. Ownership is only dropped then.
+  async dispose(context, timeout = this.navigationTimeout) {
+    try { await bounded(context.close(), timeout, unresponsive); } catch { return false; }
+    this.owned.delete(context);
+    return true;
+  }
+
+  // Counts the decoded bytes of the main document as they arrive, so the HTML fallback can refuse an
+  // oversized page before transferring its body (content-length is absent or compressed on many pages).
+  async track(resource) {
+    const { cdp } = resource;
+    const { frameTree } = await cdp.send('Page.getFrameTree');
+    const mainFrame = frameTree.frame.id;
+    cdp.on('Network.responseReceived', event => {
+      if (event.type === 'Document' && event.frameId === mainFrame) resource.document = { requestId: event.requestId, url: event.response.url, bytes: 0 };
+    });
+    cdp.on('Network.dataReceived', event => {
+      if (resource.document?.requestId === event.requestId) resource.document.bytes += event.dataLength;
+    });
+    await cdp.send('Network.enable', { maxTotalBufferSize: 0, maxResourceBufferSize: 0 });
   }
 
   async documentId(resource) {
@@ -114,6 +174,14 @@ export class PlaywrightProvider {
       throw new BrowserError('PAGE_NOT_READY', tr('页面主体尚未建成，暂不能观察控件；可用find读取已到正文，或稍后再观察。', 'The page body is not built yet, so controls cannot be observed; use find to read the text that has arrived, or observe again later.'), 'not_dispatched');
     }
     const locator = scope ? resource.page.getByRole(scope.role, { name: scope.name, exact: true }) : resource.page.locator('body');
+    // The snapshot holds at least the visible text and one entry per element; refuse in the page when either
+    // alone passes the limit, before the whole tree is built and sent here.
+    const measured = await bounded(locator.evaluate((root, cap) => {
+      const elements = root.getElementsByTagName('*').length;
+      const bytes = new TextEncoder().encode(root.innerText ?? '').length;
+      return elements > cap / 16 || bytes > cap;
+    }, READ_LIMIT, { timeout: this.actionTimeout }), this.actionTimeout + 1000, unresponsive);
+    if (measured) throw observationTooLarge();
     const tree = await bounded(locator.ariaSnapshotJSON({ mode: 'ai', timeout: this.actionTimeout }), this.actionTimeout + 1000, unresponsive);
     await this.requireDocument(resource, documentId);
     const targets = new Map();
@@ -132,9 +200,7 @@ export class PlaywrightProvider {
     };
     visit(tree);
     const text = JSON.stringify(tree, null, 2);
-    if (Buffer.byteLength(text) > 256 * 1024) {
-      throw new BrowserError('OBSERVATION_TOO_LARGE', tr('观察内容超过256 KiB，请指定正文等区域，例如scope:{role:"main",name:""}。', 'The observation exceeds 256 KiB; narrow it to a region such as the main content, e.g. scope:{role:"main",name:""}.'));
-    }
+    if (Buffer.byteLength(text) > READ_LIMIT) throw observationTooLarge();
     resource.observation = { id: randomUUID(), pageId: resource.pageId, documentId, text, targets, refs, locator, scope };
     return resource.observation;
   }
@@ -143,16 +209,18 @@ export class PlaywrightProvider {
     const url = resource.page.url();
     const fallback = await this.htmlText(resource, scope);
     if (fallback !== null) {
-      if (Buffer.byteLength(fallback) > 256 * 1024) throw new BrowserError('READ_TOO_LARGE', tr('正文超过256 KiB，请缩小scope后查找。', 'The text exceeds 256 KiB; narrow the scope and search again.'));
+      if (Buffer.byteLength(fallback) > READ_LIMIT) throw readTooLarge();
       return { url, source: 'html', results: findText(fallback, queries) };
     }
     const locator = scope ? resource.page.getByRole(scope.role, { name: scope.name, exact: true }) : resource.page.locator('body');
-    const text = await bounded(locator.innerText({ timeout: this.actionTimeout }), this.actionTimeout + 1000, unresponsive);
+    // The text is measured in the page; only text within the limit is sent here.
+    const text = await bounded(locator.evaluate((root, cap) => {
+      const value = root.innerText ?? '';
+      return new TextEncoder().encode(value).length > cap ? null : value;
+    }, READ_LIMIT, { timeout: this.actionTimeout }), this.actionTimeout + 1000, unresponsive);
+    if (text === null) throw readTooLarge();
     if (resource.page.url() !== url) {
       throw new BrowserError('PAGE_CHANGED', tr('读取期间页面已跳转，请在当前页重新查找。', 'The page navigated while it was being read; search the current page again.'));
-    }
-    if (Buffer.byteLength(text) > 256 * 1024) {
-      throw new BrowserError('READ_TOO_LARGE', tr('正文超过256 KiB，请缩小scope后查找。', 'The text exceeds 256 KiB; narrow the scope and search again.'));
     }
     return { url, results: findText(text, queries) };
   }
@@ -211,11 +279,14 @@ export class PlaywrightProvider {
       throw new BrowserError('PAGE_NOT_READY', tr('页面主体尚未建成，暂不能按此范围读取；可稍后再读、改用整页或正文主区域查找，或换页。', 'The page body is not built yet, so this scope cannot be read; read again later, search the whole page or the main content, or go to another page.'), 'not_dispatched');
     }
     const tooLarge = () => new BrowserError('READ_TOO_LARGE', tr('页面HTML过大，未解析。', 'The page HTML is too large; it was not parsed.'));
-    // Refuse a declared oversize body before buffering it.
-    if (Number(response.headers()['content-length']) > 4 * 1024 * 1024) throw tooLarge();
+    // Refuse an oversized body before transferring it: by its declared length, and by the decoded bytes the
+    // browser has received for this document. Without that count the size is unknown, so it is not read.
+    if (Number(response.headers()['content-length']) > HTML_LIMIT) throw tooLarge();
+    if (resource.document?.url !== response.url()) throw new BrowserError('PAGE_NOT_READY', tr('无法确认页面HTML大小，未读取；可稍后再读或换页。', 'The size of the page HTML cannot be confirmed, so it was not read; read again later or go to another page.'), 'not_dispatched');
+    if (resource.document.bytes > HTML_LIMIT) throw tooLarge();
     const html = await bounded(response.text(), this.actionTimeout, () => new BrowserError(
       'PAGE_NOT_READY', tr('页面HTML尚未接收完；可稍后再读或换页。', 'The page HTML has not fully arrived; read again later or go to another page.'), 'not_dispatched'));
-    if (Buffer.byteLength(html) > 4 * 1024 * 1024) throw tooLarge();
+    if (Buffer.byteLength(html) > HTML_LIMIT) throw tooLarge();
     return this.isolated(resource, ([source, main]) => {
       const document = new DOMParser().parseFromString(source, 'text/html');
       document.querySelectorAll('script, style, noscript, template').forEach(element => element.remove());
@@ -225,6 +296,10 @@ export class PlaywrightProvider {
   }
 
   async close(resource) {
+    if (!resource.page) { // Setup failed before a page existed; only the context is left to close.
+      if (!await this.dispose(resource.context)) throw new BrowserError('DISPOSE_FAILED', tr('任务页面没有及时关闭，未归还资源额度；可再次释放。', 'The task page did not close in time; its resource slot was not returned. Release it again.'), 'outcome_unknown');
+      return;
+    }
     await bounded(resource.context.close(), this.navigationTimeout, () => new BrowserError('DISPOSE_FAILED', tr('任务页面没有及时关闭，未归还资源额度；可再次释放。', 'The task page did not close in time; its resource slot was not returned. Release it again.'), 'outcome_unknown'));
     if (!resource.context.pages().every(page => page.isClosed())) {
       throw new BrowserError('DISPOSE_FAILED', tr('任务页面仍未关闭，未归还资源额度。', 'The task page is still open; its resource slot was not returned.'), 'outcome_unknown');
@@ -239,6 +314,7 @@ export class PlaywrightProvider {
     await Promise.allSettled(contexts.map(context => bounded(context.close(), this.navigationTimeout, unresponsive)));
     const connection = this.connection;
     this.connection = null;
+    this.lingering.clear();
     if (connection) {
       let browser;
       try { browser = await connection; } catch { return; } // Failed connections already reported and closed in browser().

@@ -53,6 +53,12 @@ export async function fixture() {
       // A stylesheet/script in <head> never arrives, so the browser never builds <body>.
       response.setHeader('content-type', 'text/html; charset=utf-8');
       response.end('<!doctype html><html><head><script src="/slow"></script><style>x{}</style></head><body><nav>NAV-ONLY</nav><main><h1>头部卡住</h1><p>HEAD-BLOCKED-TEXT 正文已到。</p><script>var HIDDEN_SCRIPT_TEXT=1</script></main></body></html>');
+    } else if (request.url === '/blocked-head-huge') {
+      // Body never built (blocked head), sent chunked with no content-length: about 5 MiB of text.
+      response.setHeader('content-type', 'text/html; charset=utf-8');
+      response.write('<!doctype html><html><head><script src="/slow"></script></head><body><main>');
+      for (let i = 0; i < 80; i++) response.write('<p>' + '巨大的正文'.repeat(4400) + '</p>');
+      response.end('</main></body></html>');
     } else if (request.url === '/hang') {
       // Loads normally, then its own script never yields the main thread again.
       response.setHeader('content-type', 'text/html; charset=utf-8');

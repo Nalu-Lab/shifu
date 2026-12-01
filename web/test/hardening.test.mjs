@@ -282,3 +282,200 @@ test('真实浏览器连接断开后，下一次open重新连接', required, asy
     ok(await s.request({ method: 'close', task: 'second', controlToken: s.service.controlToken, discard: true }));
   } finally { await s.cleanup(); }
 });
+
+// ---- Review round 2 (#267) ----
+
+test('强制释放失败回滚时不改写已结束调用的在途状态：读取结束后任务不再BUSY', { timeout: 10000 }, async () => {
+  let finishRead;
+  let failClose;
+  const provider = { ...fakeProvider(),
+    async observe() { if (!finishRead) await new Promise(resolve => { finishRead = resolve; }); return { id: 'o', pageId: 'p', documentId: 'd', text: '{}' }; },
+    async close() { await new Promise((_, reject) => { failClose = () => reject(new BrowserError('DISPOSE_FAILED', 'x', 'outcome_unknown')); }); } };
+  const b = await broker(provider, 2);
+  try {
+    ok(await b.request({ method: 'open', task: 't', url }));
+    const actorId = ok(await b.request({ method: 'join', task: 't', label: 'A' })).actorId;
+    const { lease } = ok(await b.request({ method: 'claim', task: 't', actorId }));
+    const read = b.request({ method: 'observe', task: 't', actorId, lease });
+    await sleep(10);
+    const close = b.request({ method: 'close', task: 't', controlToken: token, discard: true, force: true });
+    await sleep(10);
+    assert.equal((await b.request({ method: 'close', task: 't', controlToken: token, discard: true, force: true })).error.code, 'BUSY');
+    finishRead();
+    ok(await read);
+    failClose();
+    assert.equal((await close).error.code, 'DISPOSE_FAILED');
+    const status = ok(await b.request({ method: 'status' })).tasks[0];
+    assert.deepEqual([status.state, status.inFlight], ['active', false]);
+    ok(await b.request({ method: 'observe', task: 't', actorId, lease }));
+  } finally { await b.done(); }
+});
+
+function fakeBrowser(context) {
+  return { newBrowserCDPSession: async () => ({ send: async () => ({ userAgent: 'HeadlessChrome/1' }), detach: async () => {} }),
+    on: () => {}, isConnected: () => true, close: async () => {}, newContext: () => context() };
+}
+function fakeContext({ newPage = async () => ({}), close = async () => {} } = {}) {
+  const context = { closed: 0, setDefaultTimeout() {}, setDefaultNavigationTimeout() {}, pages: () => [], newPage,
+    newCDPSession: async () => ({ send: async () => ({ frameTree: { frame: { id: 'F', loaderId: 'L' } } }), on() {} }),
+    close: async () => { await close(); context.closed++; } };
+  return context;
+}
+
+test('建页有总时限：迟到的上下文到达后被关闭，关闭前仍占额度', { timeout: 10000 }, async () => {
+  const context = fakeContext();
+  let arrive;
+  const browser = fakeBrowser(() => new Promise(resolve => { arrive = () => resolve(context); }));
+  const provider = new PlaywrightProvider(async () => browser, { actionTimeout: 100, openTimeout: 200 });
+  const b = await broker(provider, 1);
+  try {
+    const started = Date.now();
+    assert.equal((await b.request({ method: 'open', task: 'slow', url })).error.code, 'PAGE_UNRESPONSIVE');
+    assert(Date.now() - started < 2000);
+    assert.equal(b.broker.tasks.size, 0);
+    assert.equal(ok(await b.request({ method: 'status' })).capacity.used, 1);
+    assert.equal((await b.request({ method: 'open', task: 'next', url, wait: false })).error.code, 'CAPACITY_REACHED');
+    arrive();
+    await sleep(50);
+    assert.equal(context.closed, 1);
+    assert.equal(ok(await b.request({ method: 'status' })).capacity.used, 0);
+    assert.equal(provider.owned.size, 0);
+  } finally { await b.done(); }
+});
+
+test('建页失败且无法关闭时保留页面归属和额度，本人释放成功后才归还', { timeout: 10000 }, async () => {
+  let closeWorks = false;
+  const context = fakeContext({ newPage: async () => { throw new Error('newPage failed'); },
+    close: async () => { if (!closeWorks) throw new Error('close failed'); } });
+  const provider = new PlaywrightProvider(async () => fakeBrowser(async () => context), { actionTimeout: 100, openTimeout: 500 });
+  const b = await broker(provider, 2);
+  try {
+    assert.equal((await b.request({ method: 'open', task: 'stuck', url })).error.code, 'DISPOSE_FAILED');
+    assert.equal(provider.owned.has(context), true);
+    const status = ok(await b.request({ method: 'status' }));
+    assert.deepEqual([status.capacity.used, status.tasks[0].state], [1, 'paused']);
+    assert.equal((await b.request({ method: 'close', task: 'stuck', controlToken: token, discard: true })).error.code, 'DISPOSE_FAILED');
+    assert.equal(b.broker.used(), 1);
+    closeWorks = true;
+    ok(await b.request({ method: 'close', task: 'stuck', controlToken: token, discard: true }));
+    assert.deepEqual([b.broker.used(), provider.owned.size], [0, 0]);
+  } finally { await b.done(); }
+});
+
+test('启动保护由进程持有：再旧也不会被按路径抢走，持有进程退出后自动释放', { timeout: 20000 }, async () => {
+  const service = await import('../service.mjs');
+  assert.equal(typeof service.takeoverGuard, 'function');
+  const home = await mkdtemp(join(tmpdir(), 'sf-guard-'));
+  const lockPath = join(home, 'runtime.lock');
+  const options = { home, connect: async () => { throw new Error('不应连接'); } };
+  let holder;
+  try {
+    const pid = await deadPid(join(home, 'browser.sock'));
+    await writeFile(lockPath, JSON.stringify({ kind: 'shifu-browser-v1', pid, nonce: randomUUID() }));
+    // A holder in this process that is merely slow: however old, its guard is not taken away.
+    const release = await service.takeoverGuard(home);
+    const old = new Date(Date.now() - 3600000);
+    for (const name of ['runtime.lock.guard', 'runtime.lock.takeover']) await utimes(join(home, name), old, old).catch(() => {});
+    await assert.rejects(createService(options), /正在启动或接管|starting or taking over/);
+    assert((await lstat(join(home, 'browser.sock'))).isSocket()); // The stale socket was not touched meanwhile.
+    await release();
+
+    // A holder that dies (SIGKILL) releases it with its process.
+    holder = spawn(process.execPath, ['--input-type=module', '-e',
+      `const { takeoverGuard } = await import(${JSON.stringify(new URL('../service.mjs', import.meta.url).href)}); await takeoverGuard(${JSON.stringify(home)}); console.log('held'); setInterval(() => {}, 1000);`],
+      { stdio: ['ignore', 'pipe', 'inherit'] });
+    await once(holder.stdout, 'data');
+    await assert.rejects(createService(options), /正在启动或接管|starting or taking over/);
+    const exited = once(holder, 'exit');
+    holder.kill('SIGKILL');
+    await exited;
+    holder = null;
+    const started = await createService(options);
+    assert.equal(JSON.parse(await readFile(lockPath, 'utf8')).pid, process.pid);
+    await started.close();
+  } finally { holder?.kill('SIGKILL'); await rm(home, { recursive: true, force: true }); }
+});
+
+test('自动容量超过32时status仍不超过32 KiB，按cursor分页取到全部任务', { timeout: 30000 }, async () => {
+  const home = await mkdtemp(join(tmpdir(), 'sf-page-'));
+  const service = await createService({ home, connect: async () => { throw new Error('不应连接'); }, capacity: () => ({ limit: 256, basis: { cpus: 128 } }) });
+  Object.assign(service.provider, fakeProvider());
+  try {
+    const names = Array.from({ length: 200 }, (_, i) => `research-task-${String(i).padStart(3, '0')}-${'x'.repeat(40)}`);
+    for (const task of names) ok(await call(home, { method: 'open', task, url }));
+    const seen = [];
+    let cursor;
+    let pages = 0;
+    do {
+      const page = ok(await call(home, { method: 'status', ...(cursor === undefined ? {} : { cursor }) }));
+      assert.equal(page.truncated, true);
+      assert.equal(page.total.tasks, 200);
+      seen.push(...page.tasks.map(task => task.task));
+      cursor = page.nextCursor;
+      pages++;
+    } while (cursor !== null && pages < 50);
+    assert(pages > 1);
+    assert.deepEqual(seen, names);
+    assert.equal((await call(home, { method: 'status', cursor: -1 })).error.code, 'INVALID_REQUEST');
+    for (const task of names) ok(await call(home, { method: 'close', task, controlToken: service.controlToken, discard: true }));
+  } finally { await service.close(); await rm(home, { recursive: true, force: true }); }
+});
+
+// A page whose frame and isolated world answer, with the given body state, locator and response.
+function readableResource({ bodyBuilt = true, locator, response = null, document = null }) {
+  return { pageId: 'p', observation: null, response, document,
+    page: { url: () => url, evaluate: async () => !bodyBuilt ? true : false, locator: () => locator, getByRole: () => locator },
+    cdp: { send: async method => method === 'Page.getFrameTree' ? { frameTree: { frame: { id: 'F', loaderId: 'L' } } }
+      : method === 'Page.createIsolatedWorld' ? { executionContextId: 1 } : { result: { value: bodyBuilt } } } };
+}
+
+test('读取上限在源头生效：超限正文、观察和HTML不先整体传回再检查', { timeout: 10000 }, async () => {
+  const provider = new PlaywrightProvider(null, { actionTimeout: 500 });
+  const huge = '大'.repeat(100 * 1024); // 300 KiB in UTF-8
+  const locator = {
+    evaluate: async (fn, arg) => fn({ innerText: huge, getElementsByTagName: () => ({ length: 10 }) }, arg),
+    innerText: async () => { throw new Error('the whole text was transferred'); },
+    ariaSnapshotJSON: async () => { throw new Error('the whole tree was built'); },
+  };
+  await assert.rejects(provider.find(readableResource({ locator }), ['大'], null), error => error.code === 'READ_TOO_LARGE');
+  await assert.rejects(provider.observe(readableResource({ locator }), null), error => error.code === 'OBSERVATION_TOO_LARGE');
+  const response = { url: () => url, headers: () => ({}), text: async () => { throw new Error('the whole body was transferred'); } };
+  await assert.rejects(provider.find(readableResource({ bodyBuilt: false, response, document: { url, bytes: 5 * 1024 * 1024 } }), ['x'], null),
+    error => error.code === 'READ_TOO_LARGE');
+  await assert.rejects(provider.find(readableResource({ bodyBuilt: false, response, document: null }), ['x'], null),
+    error => error.code === 'PAGE_NOT_READY');
+});
+
+test('真实页：超大正文、观察和未建成主体的分块HTML都在传回前拒绝', required, async () => {
+  const s = await realService();
+  try {
+    for (const [task, path] of [['huge', 'read-huge'], ['huge-html', 'blocked-head-huge']]) {
+      ok(await s.request({ method: 'open', task, url: s.web.url + path }));
+    }
+    const lease = async task => {
+      const actorId = ok(await s.request({ method: 'join', task, label: 'A' })).actorId;
+      return { actorId, lease: ok(await s.request({ method: 'claim', task, actorId })).lease };
+    };
+    const resource = s.service.broker.tasks.get('huge').resource;
+    const Locator = Object.getPrototypeOf(resource.page.locator('body'));
+    const calls = { innerText: 0, ariaSnapshotJSON: 0, text: 0 };
+    const spies = {};
+    for (const name of ['innerText', 'ariaSnapshotJSON']) {
+      spies[name] = Locator[name];
+      Locator[name] = function (...args) { calls[name]++; return spies[name].apply(this, args); };
+    }
+    try {
+      const a = await lease('huge');
+      assert.equal((await s.request({ method: 'find', task: 'huge', ...a, queries: ['过长'] })).error.code, 'READ_TOO_LARGE');
+      assert.equal((await s.request({ method: 'observe', task: 'huge', ...a })).error.code, 'OBSERVATION_TOO_LARGE');
+      const html = s.service.broker.tasks.get('huge-html').resource;
+      await html.page.waitForTimeout(500);
+      const original = html.response.text.bind(html.response);
+      html.response.text = () => { calls.text++; return original(); };
+      const b = await lease('huge-html');
+      assert.equal((await s.request({ method: 'find', task: 'huge-html', ...b, queries: ['巨大'] })).error.code, 'READ_TOO_LARGE');
+      assert.deepEqual(calls, { innerText: 0, ariaSnapshotJSON: 0, text: 0 });
+    } finally { for (const name of Object.keys(spies)) Locator[name] = spies[name]; }
+    for (const task of ['huge', 'huge-html']) ok(await s.request({ method: 'close', task, controlToken: s.service.controlToken, discard: true }));
+  } finally { s.web.releaseSlow(); await s.cleanup(); }
+});

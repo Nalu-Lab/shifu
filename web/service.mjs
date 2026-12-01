@@ -1,6 +1,7 @@
 import net from 'node:net';
-import { randomUUID, randomBytes } from 'node:crypto';
-import { mkdir, readFile, writeFile, unlink, lstat, chmod, link, rmdir, stat } from 'node:fs/promises';
+import { randomUUID, randomBytes, createHash } from 'node:crypto';
+import { constants } from 'node:fs';
+import { mkdir, open, readFile, writeFile, unlink, lstat, chmod, link, rmdir, stat, realpath } from 'node:fs/promises';
 import { join } from 'node:path';
 import { StringDecoder } from 'node:string_decoder';
 import { LANGUAGE_ALLOWANCE, LANGUAGE_FIELD, callerLanguage, inLanguage, tr } from './lang.mjs';
@@ -10,8 +11,55 @@ import { BrowserError, PlaywrightProvider } from './playwright.mjs';
 // A lock left by a crash mid-write (an older version wrote it in two steps) is empty or not JSON. It is
 // only treated as stale once it is clearly not someone's lock being written right now.
 const UNREADABLE_LOCK_AGE = 5000;
-// The takeover guard is held for a few file operations; one older than this was left by a crash.
-const TAKEOVER_GUARD_AGE = 30000;
+// How long a starter waits for another starter's guard before giving up.
+const GUARD_WAIT = 3000;
+const O_EXLOCK = 0x20; // macOS/BSD open(2): take flock(LOCK_EX) on the new descriptor; not exported by Node.
+
+const guardBusy = () => new Error(tr('另一个网页服务正在启动或接管旧运行锁；未重复启动。', 'Another web service is starting or taking over the old run lock; it was not started again.'));
+
+// Mutual exclusion for starting up, held by this process and released by the OS when it exits or crashes,
+// so it never goes stale and can never be taken away by path while its holder is merely slow:
+// macOS holds flock on runtime.lock.guard (the file is never removed); Linux binds an abstract socket
+// named after the runtime folder. Elsewhere a guard directory is used and a crash leaves it for the
+// person to remove. Resolves to a release function.
+export async function takeoverGuard(home) {
+  const deadline = Date.now() + GUARD_WAIT;
+  for (;;) {
+    try { return await tryGuard(home); } catch (error) {
+      if (error.code !== 'GUARD_BUSY') throw error;
+      if (Date.now() >= deadline) throw guardBusy();
+      await new Promise(resolve => setTimeout(resolve, 25 + Math.random() * 50));
+    }
+  }
+}
+
+async function tryGuard(home) {
+  const busy = () => Object.assign(new Error('guard busy'), { code: 'GUARD_BUSY' });
+  if (process.platform === 'darwin' || process.platform === 'freebsd') {
+    let handle;
+    try { handle = await open(join(home, 'runtime.lock.guard'), constants.O_RDWR | constants.O_CREAT | O_EXLOCK | constants.O_NONBLOCK, 0o600); }
+    catch (error) { if (error.code === 'EAGAIN' || error.code === 'EWOULDBLOCK') throw busy(); throw error; }
+    return () => handle.close();
+  }
+  if (process.platform === 'linux') {
+    const name = '\0shifu-web-' + createHash('sha256').update(await realpath(home)).digest('hex').slice(0, 40);
+    const server = net.createServer();
+    await new Promise((resolve, reject) => {
+      server.once('error', error => reject(error.code === 'EADDRINUSE' ? busy() : error));
+      server.listen(name, resolve);
+    });
+    return () => new Promise(resolve => server.close(() => resolve()));
+  }
+  const guard = join(home, 'runtime.lock.takeover');
+  try { await mkdir(guard, { mode: 0o700 }); } catch (error) {
+    if (error.code !== 'EEXIST') throw error;
+    if (Date.now() - (await stat(guard).catch(() => ({ mtimeMs: Date.now() }))).mtimeMs > 30000) {
+      throw new Error(tr(`启动保护目录可能是崩溃遗留：确认没有网页服务在启动后删除${guard}。`, `The startup guard may be left from a crash: make sure no web service is starting, then remove ${guard}.`));
+    }
+    throw busy();
+  }
+  return () => rmdir(guard).catch(() => {});
+}
 
 async function readLock(lockPath) {
   let text;
@@ -19,13 +67,16 @@ async function readLock(lockPath) {
   try { return { text, value: JSON.parse(text) }; } catch { return { text, value: undefined }; }
 }
 
-// Takes runtime.lock without split-brain. The lock is created complete in one step (link of a written temp
-// file, which fails if the lock exists). A stale lock (dead pid, or an old unreadable one) is removed only
-// under a takeover guard (mkdir, atomic) and only if it is still exactly the stale lock that was read, so a
-// second starter can never unlink a lock or socket that a concurrent starter has just created.
+// Takes runtime.lock without split-brain. The whole check-and-take runs under takeoverGuard, so only one
+// starter at a time reads, judges and removes a stale lock and socket. The lock is created complete in one
+// step (link of a written temp file, which fails if the lock exists), so it is never seen half-written.
 async function acquireLock(home, lockPath, socketPath, marker) {
+  const release = await takeoverGuard(home);
+  try { await takeLock(home, lockPath, socketPath, marker); } finally { await release(); }
+}
+
+async function takeLock(home, lockPath, socketPath, marker) {
   const temporary = join(home, `runtime-${marker.nonce}.lock.tmp`);
-  const guard = join(home, 'runtime.lock.takeover');
   await writeFile(temporary, JSON.stringify(marker), { mode: 0o600 });
   try {
     for (let attempt = 0; attempt < 5; attempt++) {
@@ -40,21 +91,11 @@ async function acquireLock(home, lockPath, socketPath, marker) {
       } else if (Date.now() - (await stat(lockPath).catch(() => ({ mtimeMs: 0 }))).mtimeMs < UNREADABLE_LOCK_AGE) {
         throw new Error(tr('网页服务正在启动；未重复启动。', 'The web service is starting; it was not started again.'));
       }
-      try { await mkdir(guard, { mode: 0o700 }); } catch (error) {
-        if (error.code !== 'EEXIST') throw error;
-        const age = Date.now() - (await stat(guard).catch(() => ({ mtimeMs: Date.now() }))).mtimeMs;
-        if (age > TAKEOVER_GUARD_AGE) { await rmdir(guard).catch(() => {}); continue; }
-        throw new Error(tr('另一个网页服务正在接管旧运行锁；未重复启动。', 'Another web service is taking over the old run lock; it was not started again.'));
-      }
       try {
-        const current = await readLock(lockPath);
-        if (current?.text !== previous.text) continue; // Someone else already took it over.
-        try {
-          if (!(await lstat(socketPath)).isSocket()) throw new Error(tr('socket路径不是旧服务的socket，未删除。', 'The socket path is not the old service\'s socket; it was not removed.'));
-          await unlink(socketPath);
-        } catch (error) { if (error.code !== 'ENOENT') throw error; }
-        await unlink(lockPath);
-      } finally { await rmdir(guard).catch(() => {}); }
+        if (!(await lstat(socketPath)).isSocket()) throw new Error(tr('socket路径不是旧服务的socket，未删除。', 'The socket path is not the old service\'s socket; it was not removed.'));
+        await unlink(socketPath);
+      } catch (error) { if (error.code !== 'ENOENT') throw error; }
+      await unlink(lockPath);
     }
     throw new Error(tr('网页服务正在启动；未重复启动。', 'The web service is starting; it was not started again.'));
   } finally { await unlink(temporary).catch(() => {}); }

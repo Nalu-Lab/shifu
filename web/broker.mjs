@@ -139,6 +139,10 @@ export class Broker {
     if (active && task.state !== 'active') fail('TASK_PAUSED', tr('任务已暂停或正在交接，未派发新动作。', 'The task is paused or being handed over; no new action was dispatched.'));
   }
 
+  notDisposing(task) {
+    if (task.state === 'disposing') fail('BUSY', tr('任务正在释放，先等待结果。', 'The task is being released; wait for the result first.'));
+  }
+
   summary(task) {
     return { task: task.id, state: task.state, pageId: task.resource?.pageId ?? null, loaded: task.resource?.loaded ?? null,
       owner: task.owner ? task.actors.get(task.owner)?.label : null, generation: task.generation,
@@ -167,7 +171,9 @@ export class Broker {
     }
   }
 
-  used() { return this.tasks.size + this.recovery.length; }
+  // Pages the provider is still closing after a failed open also hold memory, so they keep their slot
+  // until the browser confirms they are gone.
+  used() { return this.tasks.size + this.recovery.length + (this.provider.lingering?.size ?? 0); }
 
   // Waits until this machine has room for one more task environment, then records the task as 'opening'
   // before returning. The check and the insert happen with no await in between: several waiters woken by
@@ -207,9 +213,10 @@ export class Broker {
     }
   }
 
-  // Status must always fit in one answer, or the person is locked out of the very view meant for checking.
-  // Within the permitted limits (32 tasks, 32 actors each, 32 recovery records) the full view can pass
-  // MAX_RESULT, so it is shortened step by step and marked truncated; status with a task gives one task in full.
+  // Status must always fit in one answer (MAX_RESULT, envelope included), or the person is locked out of the
+  // very view meant for checking. When the full view does not fit, whole entries (tasks, then recovery
+  // records, each with its queue shortened) are packed into pages: truncated:true, and nextCursor gives the
+  // next page as status {cursor}. status with a task gives that task in full.
   status(request) {
     let tasks = [...this.tasks.values()];
     if (request.task !== undefined) {
@@ -221,16 +228,34 @@ export class Broker {
       coverage: tr('仅管理本入口创建的独立任务页，不管理本人浏览器或外部工具。', 'Manages only the separate task pages created through this entry, not your own browser or outside tools.') };
     const recovery = request.task === undefined ? this.recovery : this.recovery.filter(task => task.task === request.task);
     const full = { ...base, tasks: tasks.map(task => this.summary(task)), recovery };
-    const budget = MAX_RESULT - 2048; // Room for the response envelope.
-    if (Buffer.byteLength(JSON.stringify(full)) <= budget) return full;
-    const note = tr('状态过长，已截短；用status加task查看单个任务的完整状态。', 'The status is too long and was shortened; use status with a task to see one task in full.');
-    const shorter = { ...base, truncated: true, note,
-      tasks: full.tasks.map(summary => ({ ...summary, queue: summary.queue.slice(0, 3), queueLength: summary.queue.length })), recovery };
-    if (Buffer.byteLength(JSON.stringify(shorter)) <= budget) return shorter;
-    return { ...base, truncated: true, note,
-      tasks: full.tasks.map(summary => ({ ...summary, owner: summary.owner?.slice(0, 16) ?? null, queue: [], queueLength: summary.queue.length })),
-      recovery: recovery.map(task => ({ task: task.task, state: task.state, previousEpoch: task.previousEpoch,
-        pendingRequestId: task.pending?.requestId?.slice(0, 32) ?? null, pendingPhase: task.pending?.phase ?? null })) };
+    const budget = MAX_RESULT - Buffer.byteLength('{"ok":true,"result":}\n') - 16;
+    const size = value => Buffer.byteLength(JSON.stringify(value));
+    if (request.cursor === undefined && size(full) <= budget) return full;
+    const entries = [...full.tasks.map(summary => ['tasks', { ...summary, queue: summary.queue.slice(0, 3), queueLength: summary.queue.length }]),
+      ...recovery.map(record => ['recovery', record])];
+    const cursor = request.cursor ?? 0;
+    if (!Number.isSafeInteger(cursor) || cursor < 0 || cursor > entries.length) fail('INVALID_REQUEST', tr('无效的状态游标。', 'Invalid status cursor.'));
+    const page = { ...base, truncated: true,
+      note: tr('状态过长，已分页；用status加cursor取下一页，或加task查看单个任务的完整状态。', 'The status is too long and was split into pages; use status with cursor for the next page, or with a task to see one task in full.'),
+      total: { tasks: full.tasks.length, recovery: recovery.length }, cursor, nextCursor: Number.MAX_SAFE_INTEGER, tasks: [], recovery: [] };
+    let used = size(page);
+    let next = cursor;
+    for (; next < entries.length; next++) {
+      const [list, entry] = entries[next];
+      const cost = size(entry) + 1; // plus the separating comma
+      if (used + cost > budget) break;
+      page[list].push(entry);
+      used += cost;
+    }
+    if (next === cursor && next < entries.length) {
+      // A single entry too large even alone (very long labels): keep its identity and state only.
+      const [list, entry] = entries[next];
+      page[list].push(list === 'tasks' ? { task: entry.task, state: entry.state, inFlight: entry.inFlight, queueLength: entry.queueLength }
+        : { task: entry.task, state: entry.state });
+      next++;
+    }
+    page.nextCursor = next < entries.length ? next : null;
+    return page;
   }
 
   async dispatch(request) {
@@ -241,12 +266,24 @@ export class Broker {
       const task = await this.reserveSlot(request);
       try {
         await this.persist();
-        task.resource = await this.provider.open(destination);
+        try { task.resource = await this.provider.open(destination); } catch (error) {
+          if (error.resource) {
+            // The page could neither be set up nor closed. It is still live in the browser, so the task keeps
+            // it and its slot until the person releases it.
+            task.resource = error.resource;
+            task.state = 'paused';
+            task.inFlight = false;
+            await this.persist().catch(() => {});
+            fail('DISPOSE_FAILED', tr('任务页未能建好，也未能关闭；已保留该页和额度，请由本人释放。', 'The task page could not be set up or closed; the page and its slot are kept. The owner should release it.'), 'outcome_unknown');
+          }
+          throw error;
+        }
         task.state = 'active';
         task.inFlight = false;
         await this.persist();
         return this.summary(task);
       } catch (error) {
+        if (error instanceof BrowserError && error.code === 'DISPOSE_FAILED' && task.resource) throw error;
         if (task.resource) {
           task.state = 'paused';
           task.inFlight = false;
@@ -326,6 +363,7 @@ export class Broker {
     }
     if (request.method === 'pause') {
       this.control(request);
+      this.notDisposing(task);
       task.state = 'paused';
       this.notify(task);
       await this.persist();
@@ -350,25 +388,26 @@ export class Broker {
       if (request.discard !== true) fail('CONFIRM_DISCARD', tr('释放会关闭本任务全部页面；请明确discard:true。', 'Releasing closes every page of this task; pass discard:true explicitly.'));
       // The owner may force a release while a call is still in flight (a page stuck in a script); closing the
       // page ends that call. A task that is still opening has no page to close yet.
-      const force = byControl && request.force === true && task.state !== 'opening' && task.state !== 'disposing';
+      this.notDisposing(task);
+      const force = byControl && request.force === true && task.state !== 'opening';
       if (task.inFlight && !force) fail('BUSY', tr('原调用仍在途，先等待结果；本人可用force:true强制释放。', 'The earlier call is still in flight; wait for its result first. The owner can force the release with force:true.'));
       if (task.pending && !byControl) fail('REVIEW_REQUIRED', tr('有未知结果，须由本人核对后释放。', 'There is an unknown result; the owner must check it before releasing.'));
       if (task.pending && !['checked', 'abandon_unknown'].includes(request.outcome)) fail('REVIEW_REQUIRED', tr('未知结果须先明确核对或处置。', 'The unknown result must be explicitly checked or abandoned first.'));
-      const previous = { state: task.state, inFlight: task.inFlight };
+      // Disposal is tracked by the state alone. inFlight belongs to the call that may still be running (on a
+      // forced close) and is left for that call to clear, so a rollback cannot resurrect a finished call.
+      const previous = task.state;
       task.state = 'disposing';
-      task.inFlight = true;
       try {
         await this.persist();
         await this.provider.close(task.resource);
       } catch (error) {
         // Not closed: go back to where the task was, so it can be checked or released again rather than
-        // staying in 'disposing' and blocking stop.
-        task.state = previous.state;
-        task.inFlight = previous.inFlight;
+        // staying in 'disposing' and blocking stop. A call that ended meanwhile may have moved it on (paused).
+        if (task.state === 'disposing') task.state = previous;
+        if (task.state === 'draining' && !task.inFlight) this.handoff(task);
         throw error;
       }
       task.state = 'disposed';
-      task.inFlight = false;
       this.notify(task);
       this.tasks.delete(task.id);
       this.releaseSlot();
@@ -376,7 +415,7 @@ export class Broker {
       return { task: task.id, disposed: true, remainingTasks: this.tasks.size };
     }
     if (request.method === 'observe' || request.method === 'inspect' || request.method === 'find') {
-      if (request.method === 'inspect') this.control(request);
+      if (request.method === 'inspect') { this.control(request); this.notDisposing(task); }
       else this.lease(task, request);
       if (task.inFlight) fail('BUSY', tr('原页面调用未结束，暂不可观察。', 'The earlier page call has not finished; observing is not possible yet.'));
       if (!task.resource) fail('TASK_NOT_READY', tr('页面尚未准备好。', 'The page is not ready yet.'));
