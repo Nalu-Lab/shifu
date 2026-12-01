@@ -2,6 +2,15 @@
 
 [回到 Shifu](../README.md)　[English](#english)
 
+## 0.4.13 预发布 · 2026-11-30
+
+- 英文系统的 Mac 上，更多命令是英文了：`shifu help`，以及 `new`、`act` 和终端工作台（侧栏、菜单、标签）、`find`、`computer`、`browser`、`web`（包括它的网页任务池，每个请求按调用方的语言回复）、`workspace` 的用法、报错和给 Agent 的指南。`shifu remote` 的帮助和提示来自单独的远程入口，暂时还是中文。Shifu 用来识别屏幕内容和 App 读取的文字保持不变。
+- 排队发给对话的长消息会存成文件，输入框里只放一行指向它的说明；这行说明在中英文下都保证够短，消息编号很长时文件名也会缩短，不会覆盖别的消息。
+- `shifu remote …` 直接用 App 自带的远程入口（包括它的网页），不用再从源码安装；通过链接调用的 `shifu` 也能找到所在的 App。
+- 0.4.4 及之后的版本可以在 App 里直接更新到这一版。从 0.4.7 起签名相同，授权全部保留；从 0.4.4–0.4.6 更新过来时，Computer Use 助手要在「系统设置 → 隐私与安全性」里重新打开「辅助功能」和「屏幕录制」，macOS 也可能再问一次桌面等文件夹的访问；反复弹出时见 [macOS 权限说明](MACOS-PERMISSIONS.md)。
+
+本包由 GitHub 云端从公开源码构建，用 Apple 开发者证书签名并经 Apple 公证；构建来源见包内 BUILD-INFO.json。
+
 ## 0.4.12 预发布 · 2026-11-30
 
 - 在 Shifu 里让一个 Agent 用 `shifu new` 开的新对话，现在和 App 里新建的一样有自己的会话，App 能直接打开。以前它被放进终端工作台的窗口里，App 报「can't find session」或「会话还未接回」，对话看着像没在工作；已经这样的 Agent 对话，打开时会自动接回。终端工作台里旧的纯终端标签（系统自带的 shell）Shifu 认不出身份，不会自动搬，提示会说怎么在工作台里继续用它。
@@ -261,6 +270,15 @@
 Finder 的独立改名输入框现已可读取、输入并提交；操作结果仍应核对文件路径。浏览器后台可能只有工具栏，等待文字时应选正文中的明确片段；目前没有 DOM 操作通道。
 
 ## English
+
+### 0.4.13 preview · November 30, 2026
+
+- On a Mac set to English, more of the CLI is English: `shifu help`, and the usage, errors and agent guides of `new`, `act` and the terminal workbench (sidebar, menus, tabs), `find`, `computer`, `browser`, `web` (its web task pool answers each request in its caller's language) and `workspace`. `shifu remote`'s help and messages come from the separate remote gateway and are still Chinese for now. Text Shifu matches on screen or the app reads back stays as it is.
+- A long message queued for a conversation is saved to a file, and only a one-line pointer to it goes into the input box. That line now stays short in both languages, and a very long message id gets a short file name that never replaces another message's.
+- `shifu remote …` uses the remote gateway the app carries (and its web pages), with no install from source; a `shifu` reached through a link still finds its app.
+- 0.4.4 and later can update to this version from inside the app. From 0.4.7 on the signature is the same and every permission is kept; coming from 0.4.4–0.4.6, turn Accessibility and Screen Recording back on for the Computer Use helper in System Settings → Privacy & Security, and macOS may ask again for folders such as Desktop. If the prompts keep coming, see [macOS permissions across updates](MACOS-PERMISSIONS.md).
+
+Built by GitHub from the public source, signed with Apple's Developer ID and notarized by Apple; see BUILD-INFO.json in the package.
 
 ### 0.4.12 preview · November 30, 2026
 
