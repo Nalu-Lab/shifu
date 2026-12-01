@@ -5,7 +5,9 @@ use shifu::tmux::run_command;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, LazyLock, Mutex};
 
 /// Big enough for screenshots and PDFs, small enough not to stall the window.
 const MAX_READ: u64 = 30 * 1024 * 1024;
@@ -18,6 +20,15 @@ const NAME_TRIES: u64 = 1000;
 
 /// Numbers each save's temp file, so saves running at once in this process never share one.
 static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// One lock per real document, held from the "unchanged since loaded" check through the rename, so of two edits
+/// made from the same text one lands and the other is told the file changed, rather than both reporting success.
+static SAVE_LOCKS: LazyLock<Mutex<HashMap<PathBuf, Arc<Mutex<()>>>>> = LazyLock::new(Default::default);
+
+fn save_lock(target: &Path) -> Arc<Mutex<()>> {
+    let mut locks = SAVE_LOCKS.lock().unwrap_or_else(|e| e.into_inner());
+    locks.entry(target.to_path_buf()).or_default().clone()
+}
 
 #[derive(Serialize, Debug, PartialEq)]
 pub struct Resolved {
@@ -146,6 +157,8 @@ pub fn save_markdown(path: &str, expected: &str, text: &str) -> Result<(), Strin
     if !is_markdown(&target) {
         return Err(crate::tr("只能保存已打开的 Markdown 文件", "Only an open Markdown file can be saved").into());
     }
+    let lock = save_lock(&target);
+    let _held = lock.lock().unwrap_or_else(|e| e.into_inner());
     let meta = std::fs::metadata(&target).map_err(|e| crate::trf!("读不了 {path}：{e}", "Cannot read {path}: {e}"))?;
     if !meta.is_file() || meta.permissions().readonly() {
         return Err(crate::trf!("文件不可写：{path}", "The file is not writable: {path}"));
@@ -430,6 +443,31 @@ mod tests {
         }
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "same");
         assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1, "no temp file is left behind");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn different_edits_saved_at_once_never_both_succeed() {
+        let dir = std::env::temp_dir().join(format!("shifu-edit-race-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("race.md");
+        for round in 0..50 {
+            std::fs::write(&path, "base").unwrap();
+            let barrier = Arc::new(std::sync::Barrier::new(2));
+            let threads: Vec<_> = ["edit A", "edit B"].into_iter().map(|text| {
+                let (path, barrier) = (path.to_str().unwrap().to_string(), barrier.clone());
+                std::thread::spawn(move || {
+                    barrier.wait();
+                    (text, save_markdown(&path, "base", text))
+                })
+            }).collect();
+            let results: Vec<_> = threads.into_iter().map(|t| t.join().unwrap()).collect();
+            let saved: Vec<_> = results.iter().filter(|(_, r)| r.is_ok()).map(|(t, _)| *t).collect();
+            assert_eq!(saved.len(), 1, "round {round}: exactly one edit lands, got {results:?}");
+            let refused = results.iter().find(|(_, r)| r.is_err()).unwrap();
+            assert!(refused.1.as_ref().unwrap_err().contains("其他程序"), "round {round}: {:?}", refused.1);
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), saved[0], "round {round}");
+        }
         std::fs::remove_dir_all(dir).unwrap();
     }
 
