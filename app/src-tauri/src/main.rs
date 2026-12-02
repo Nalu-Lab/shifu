@@ -14,6 +14,7 @@ mod limits;
 mod quota;
 mod qwen;
 mod jev;
+mod language;
 mod notify;
 mod daily;
 mod pm;
@@ -709,22 +710,25 @@ fn preferred_language() -> Option<String> {
     objc2_foundation::NSLocale::preferredLanguages().firstObject().map(|l| l.to_string())
 }
 
-/// The menu bar follows the system language, as macOS's own items (About, Hide, Quit) do: Chinese for a Chinese
-/// system, English for anything else. The page follows it too (`ui_chinese`).
+/// Chinese for a Chinese system, English for anything else, as macOS's own menu items (About, Hide, Quit) do: what
+/// "Follow the Mac" means for the window and the menu bar (`language::chinese_for`).
 fn menu_in_chinese(preferred: Option<&str>) -> bool {
     preferred.is_some_and(|l| l.starts_with("zh"))
 }
 
-/// The page follows the same rule as the menu (i18n.ts), and so do the messages this side sends it (`tr`, `trf!`).
-/// Read once per launch, as the menu is; Chinese in unit tests, whose expectations are written in Chinese.
+/// The language of the window (i18n.ts), the menu bar and the messages this side sends (`tr`, `trf!`): the choice
+/// in the app's home (Shifu → Language), else the Mac's language; precedence in `shifu::lang`. Read once per launch,
+/// so a new choice applies after a restart. Chinese in unit tests, whose expectations are written in Chinese.
 #[tauri::command]
 fn ui_chinese() -> bool {
     if cfg!(test) { return true; }
     static CHINESE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *CHINESE.get_or_init(|| menu_in_chinese(preferred_language().as_deref()))
+    *CHINESE.get_or_init(|| {
+        language::chinese_for(shifu::lang::choice_in(&shifu::agent::shifu_home()), preferred_language().as_deref())
+    })
 }
 
-/// A message the page shows, in the system language.
+/// A message the page shows, in the chosen language.
 pub(crate) fn tr(zh: &'static str, en: &'static str) -> &'static str {
     if ui_chinese() { zh } else { en }
 }
@@ -740,7 +744,7 @@ macro_rules! trf {
 /// Cmd+N / Cmd+T / Cmd+W / Cmd+J / Cmd+O (and Cmd+K, Cmd+B, Cmd+D, Shift+Cmd+D) live in the native menu: macOS handles menu shortcuts before the page sees the key,
 /// and the stock menu would make Cmd+W close the whole window.
 fn build_menu(app: &AppHandle) -> tauri::Result<Menu<tauri::Wry>> {
-    let chinese = menu_in_chinese(preferred_language().as_deref());
+    let chinese = ui_chinese();
     let tr = |zh: &'static str, en: &'static str| if chinese { zh } else { en };
     let item = |id: &str, text: &str, accel: &str| MenuItemBuilder::with_id(id, text).accelerator(accel).build(app);
     let app_menu = SubmenuBuilder::new(app, "Shifu")
@@ -748,6 +752,7 @@ fn build_menu(app: &AppHandle) -> tauri::Result<Menu<tauri::Wry>> {
         .item(&MenuItemBuilder::with_id("check-update", tr("检查更新…", "Check for Updates…")).build(app)?)
         .separator()
         .item(&item("appearance", tr("外观…", "Appearance…"), "CmdOrCtrl+,")?)
+        .item(&language::submenu(app, chinese)?)
         .item(&MenuItemBuilder::with_id("setup-check", tr("准备情况…", "Setup Checklist…")).build(app)?)
         .separator()
         .hide()
@@ -810,7 +815,7 @@ fn main() {
     // a fresh one is marked so the window asks before its first agent (`shifu::launch::settle_permissions_in`).
     shifu::launch::settle_permissions();
     std::fs::create_dir_all(&cfg.home).unwrap_or_else(|e| panic!("cannot create {}: {e}", cfg.home.display()));
-    // The CLI and the agents' hooks speak the Mac's language too (`shifu::lang`).
+    // Recorded for the CLI and the agents' hooks, which follow the Mac when no language is chosen (`shifu::lang`).
     if let Some(tag) = preferred_language()
         && let Err(e) = shifu::lang::save_system_language(&cfg.home, &tag)
     {
@@ -930,6 +935,9 @@ fn main() {
             setup::setup_tab_idle,
             projectscan::projects_scan,
             ui_chinese,
+            language::language_get,
+            language::language_set,
+            language::app_relaunch,
             agent_new,
             agent_kill,
             seen_load,

@@ -38,7 +38,7 @@
 
 ## 快速开始
 
-下载、拷进 `~/Applications`、打开、勾选项目点「开始」，四步就能开出第一条对话。不需要 Rust 或 tmux（App 自带 tmux），也不用事先装好、登录 Agent：多数 Agent 能在第一次打开的那一屏安装；Claude 和 Codex 能在第一屏登录；其他 Agent 按各自的设置来（StepFun 和 Qwen 要先有 API 密钥，见 [StepFun](docs/STEPFUN.md) 和 [Qwen](docs/QWEN.md) 的说明）。窗口跟随系统语言。
+下载、拷进 `~/Applications`、打开、勾选项目点「开始」，四步就能开出第一条对话。不需要 Rust 或 tmux（App 自带 tmux），也不用事先装好、登录 Agent：多数 Agent 能在第一次打开的那一屏安装；Claude 和 Codex 能在第一屏登录；其他 Agent 按各自的设置来（StepFun 和 Qwen 要先有 API 密钥，见 [StepFun](docs/STEPFUN.md) 和 [Qwen](docs/QWEN.md) 的说明）。窗口默认跟随系统语言，也可以在菜单「Shifu → 语言」里选 English 或中文，命令行跟着一起变。
 
 ### 方式 A：让你的 AI 帮你装
 

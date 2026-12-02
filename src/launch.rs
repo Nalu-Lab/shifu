@@ -322,7 +322,7 @@ pub fn save_guide_done() -> Result<(), String> {
 }
 
 /// Sets one key of settings.json, keeping the others.
-fn save_setting_in(path: &std::path::Path, key: &str, value: Value) -> Result<(), String> {
+pub(crate) fn save_setting_in(path: &std::path::Path, key: &str, value: Value) -> Result<(), String> {
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir).map_err(|e| format!("create {} failed: {e}", dir.display()))?;
     }
@@ -337,7 +337,7 @@ fn save_setting_in(path: &std::path::Path, key: &str, value: Value) -> Result<()
 }
 
 /// Takes one key out of settings.json, keeping the others; nothing to do when it is not there.
-fn remove_setting_in(path: &std::path::Path, key: &str) -> Result<(), String> {
+pub(crate) fn remove_setting_in(path: &std::path::Path, key: &str) -> Result<(), String> {
     let Some(mut settings) = std::fs::read_to_string(path).ok().and_then(|text| serde_json::from_str::<Value>(&text).ok()) else {
         return Ok(());
     };

@@ -179,7 +179,7 @@ pub async fn update_install(app: AppHandle, pending: State<'_, Pending>) -> Resu
 }
 
 /// Opens the (now replaced) bundle again once this process has exited, through LaunchServices as Finder would.
-fn relaunch(app: &AppHandle) -> Result<(), String> {
+pub(crate) fn relaunch(app: &AppHandle) -> Result<(), String> {
     let exe = std::env::current_exe().map_err(|e| e.to_string())?;
     let bundle = bundle_of(&exe).ok_or("not running from Shifu.app")?;
     let mut command = Command::new("/bin/sh");

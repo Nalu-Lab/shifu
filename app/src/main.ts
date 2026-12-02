@@ -58,7 +58,10 @@ import {
   setBeforeAgentStart,
   setupRun,
   uiChinese,
+  languageGet,
+  languageSet,
 } from "./api";
+import { LANGUAGE_MENU, chooseLanguage, initLanguage } from "./language";
 import { setChinese, tr } from "./i18n";
 import { baselineSeen } from "./attention";
 import { agentLabel, type AgentView } from "./format";
@@ -122,8 +125,9 @@ import type { DockviewGroupPanel } from "dockview";
 async function main() {
   // A fresh install is asked how agents may act before the first one starts (permissions.ts).
   setBeforeAgentStart(ensurePermissionsChosen);
-  // The first-run screens, the new-task form and the empty page follow the system language (i18n.ts).
+  // The page follows the language chosen in Shifu → Language, else the Mac's (i18n.ts, language.ts).
   setChinese(await uiChinese().catch(() => true));
+  initLanguage(await languageGet().catch(() => "system" as const));
   applyStoredTheme();
   applyStoredFontSizes();
   // The picker uses last launch's list until this answers (a couple of seconds).
@@ -680,6 +684,13 @@ async function main() {
     else if (payload === "sidebar-font-default") stepSidebar(0);
     else if (payload === "search") focusSearch();
     else if (payload === "appearance") showAppearancePopover(sidebar.newButton);
+    else if (Object.hasOwn(LANGUAGE_MENU, payload)) {
+      // Shifu → Language: stored at once; when the window needs a restart to show it, the Appearance panel says so
+      // and offers the restart.
+      void chooseLanguage(LANGUAGE_MENU[payload], languageSet)
+        .then((restart) => { if (restart && !document.querySelector(".theme-pop")) showAppearancePopover(sidebar.newButton); })
+        .catch(reportError);
+    }
     else if (payload === "check-update") checkForUpdates();
     else if (payload === "setup-check") {
       void refreshClis().catch(reportError);

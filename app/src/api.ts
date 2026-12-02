@@ -263,8 +263,15 @@ export const permissionsSet = (mode: Permissions) => invoke<void>("permissions_s
 export const guideDoneGet = () => invoke<boolean>("guide_done_get");
 export const guideDoneSet = () => invoke<void>("guide_done_set");
 
-/** Whether the system language is Chinese (the same rule as the menu); see i18n.ts. */
+/** Whether the window is Chinese: the language chosen in Shifu → Language, else the Mac's; see i18n.ts. */
 export const uiChinese = () => invoke<boolean>("ui_chinese");
+/** The stored language choice (language.ts): follow the Mac, English or Chinese. */
+export type LanguageChoice = "system" | "en" | "zh";
+export const languageGet = () => invoke<LanguageChoice>("language_get");
+/** Stores the choice; answers whether the window will be Chinese after a restart. */
+export const languageSet = (choice: LanguageChoice) => invoke<boolean>("language_set", { choice });
+/** Restarts Shifu (agents keep running in tmux). */
+export const appRelaunch = () => invoke<void>("app_relaunch");
 
 /** A folder the first-run scan found (projectscan.rs): only names and times were read. */
 export interface FoundProject {
