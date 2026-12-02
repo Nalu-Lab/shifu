@@ -1,3 +1,4 @@
+import "./fixtures/running-role.mjs";
 import { createRequire } from "node:module";
 import { expect, it } from "vitest";
 import { createServer } from "vite";

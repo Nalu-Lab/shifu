@@ -1,4 +1,4 @@
-// Run with SHIFU_TEST_CONNECTOR and the desktop build's generated remote crypto module.
+// Run with SHIFU_TEST_CONNECTOR. The fixture exercises the local workspace only.
 import { createRequire } from "node:module";
 import { expect, it } from "vitest";
 import { createServer } from "vite";
@@ -6,7 +6,17 @@ import { createServer } from "vite";
 const connector = process.env.SHIFU_TEST_CONNECTOR;
 it.skipIf(!connector)("opens the working member of a pinned role from its saved empty layout", async () => {
   const browser = await createRequire(import.meta.url)(connector).connect();
-  const server = await createServer({ configFile: false, server: { host: "127.0.0.1", port: 0, hmr: false }, logLevel: "error" });
+  const unusedCrypto = "\0running-role-unused-crypto";
+  const server = await createServer({
+    configFile: false, server: { host: "127.0.0.1", port: 0, hmr: false }, logLevel: "error",
+    plugins: [{
+      name: "running-role-unused-crypto",
+      resolveId(id) { if (id.endsWith("/crypto/pkg/shifu_channel.js")) return unusedCrypto; },
+      load(id) {
+        if (id === unusedCrypto) return 'export default function init() { throw Error("Unexpected remote connection"); } export class Channel {}';
+      },
+    }],
+  });
   try {
     await server.listen();
     const page = await browser.newPage();
