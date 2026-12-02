@@ -29,6 +29,7 @@ pub enum QueueWait {
     Starting,
     Exited,
     Composer,
+    InputBusy,
     Welcome,
     Session,
     Target,
@@ -45,6 +46,7 @@ impl QueueWait {
             Self::Starting => tr("对话正在启动", "the conversation is starting"),
             Self::Exited => tr("对话已结束", "the conversation has ended"),
             Self::Composer => tr("输入框里有草稿，或 Shifu 无法识别输入框", "the input box has a draft or could not be recognized"),
+            Self::InputBusy => tr("窗格正在接收其他输入", "the pane is busy receiving other input"),
             Self::Welcome => tr("Codex 的欢迎输入框尚未就绪", "the Codex welcome prompt is not ready"),
             Self::Session => tr("正在等待 Codex 确认上一条消息的会话", "Codex has yet to identify the session for the previous message"),
             Self::Target => tr("目标窗格尚未就绪", "the target pane is not ready"),
@@ -379,15 +381,18 @@ fn visible_with_pid(input: &Input, agent: &Agent, pid: impl FnOnce() -> Option<u
             && input.startup_pane_pid.is_some_and(|expected| pid() == Some(expected))))
 }
 
-/// Only the front of the FIFO has been checked by the delivery worker.
+/// The delivery worker checks the front of the FIFO. A legacy FIFO can be in ID order,
+/// so use the earliest creation time across the queue for the age of the warning.
 pub fn queued(home: &Path, agent: &Agent, pane_pid: Option<i32>) -> Res<Option<Queued>> {
     let mut count = 0;
+    let mut oldest = u64::MAX;
     let mut first: Option<Input> = None;
     scan_inputs(home, &agent.name, |_, input| {
         if input.phase == Phase::Queued
             && visible_with_pid(&input, agent, || pane_pid.and_then(|pid| u32::try_from(pid).ok()))
         {
             count += 1;
+            oldest = oldest.min(input.created_at);
             if first.as_ref().is_none_or(|oldest| fifo_key(&input) < fifo_key(oldest)) {
                 first = Some(input);
             }
@@ -395,7 +400,7 @@ pub fn queued(home: &Path, agent: &Agent, pane_pid: Option<i32>) -> Res<Option<Q
     })?;
     Ok(first.map(|input| Queued {
         count,
-        oldest: input.created_at,
+        oldest,
         reason: input.queue_wait.unwrap_or(QueueWait::Unchecked),
     }))
 }
@@ -829,7 +834,9 @@ impl InboxPump {
                 break;
             }
             let pane = input.pane.clone();
+            let mut entered = false;
             let result = serialize(&pane, &mut || {
+                entered = true;
                 let screen = tmux.run(["capture-pane", "-e", "-p", "-t", &input.pane])?;
                 if !composer_empty_at(agent.kind, &screen, cursor(tmux, &input.pane)) {
                     return note_wait(&dest, &mut input, QueueWait::Composer);
@@ -895,6 +902,9 @@ impl InboxPump {
                 return Err(error);
             }
             if input.phase == Phase::Queued {
+                if !entered {
+                    note_wait(&dest, &mut input, QueueWait::InputBusy)?;
+                }
                 // This pane has a draft or is no longer ready. Leave its messages in order
                 // and let another conversation receive a message on this tick.
                 break;
