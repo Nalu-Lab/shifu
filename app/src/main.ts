@@ -76,7 +76,7 @@ import { agentLabel, type AgentView } from "./format";
 import { closeMenu } from "./menu";
 import { waitForVerdict } from "./jev";
 import { currentlyNeeding, nextNotices, type Notice, type Notified, staleNotices } from "./notify";
-import { closeNewPopover, currentDefaultKind, showAddAgentPopover, showNewTaskPopover } from "./newpopover";
+import { closeNewPopover, currentDefaultKind, setDefaultKind, showAddAgentPopover, showNewTaskPopover } from "./newpopover";
 import { WELCOME_GUIDE, shouldShowGuide, showGuide } from "./onboarding";
 import { ensurePermissionsChosen } from "./permissions";
 import { setSetupTabOpener, setupReady, showSetupChecklist } from "./setupcheck";
@@ -246,7 +246,7 @@ async function main() {
 
   // The setup checklist's Install / Sign In / browser setup: a terminal tab in the current task (or a new one).
   setSetupTabOpener(async (kind, action, label) => {
-    await refreshRoleOf(getCurrentId());
+    await prepareLaunchDir(taskDir(getCurrentId()));
     const { file, agent } = await setupRun(kind, action, getCurrentId(), label);
     setAgents(await agentsList());
     setTaskFile(file);
@@ -256,7 +256,7 @@ async function main() {
 
   const createTask = async (project: string, name: string, kind: string) => {
     // A role's folder is never offered, but one can still be picked by hand.
-    await refreshRoleDir(project);
+    await prepareLaunchDir(project);
     const { file } = await taskNew(project, name, kind, pickArgs(pickFor(kind)));
     dropPickedFolder(project);
     // The new agent has to be in the list before its task is shown, or the panel would be dropped as stale.
@@ -272,6 +272,8 @@ async function main() {
     let last: TaskFile | null = null;
     for (const project of projects) {
       try {
+        // The guide's Choose Folder… can be a role's folder too.
+        await prepareLaunchDir(project);
         const { file } = await taskNew(project, "", kind, pickArgs(pickFor(kind)));
         first ??= file.current;
         last = file;
@@ -293,25 +295,33 @@ async function main() {
     if (typeof dir === "string") await createTask(dir, "", currentDefaultKind());
   };
 
-  /** A pinned role's folder is about to get a new process (⌘T, a split, a setup tab, the task restored at start):
-   *  its Shifu-made instructions follow the current language and version first, as opening its row does; the
-   *  user's edits stay (#313). A failure is reported and the work goes ahead. */
-  async function refreshRoleOf(taskId: string | null): Promise<void> {
-    await refreshRoleDir(getTasks().find((t) => t.id === taskId)?.project);
-  }
-  async function refreshRoleDir(project: string | undefined): Promise<void> {
-    const role = project === undefined ? null : sidebar.roleOfDir(project);
+  /** Every start and resume goes through here with the folder its process will launch in: a pinned role's folder
+   *  gets its Shifu-made instructions brought up to the current language and version first, as opening its row
+   *  does; the user's edits stay (#313). Keyed on the launch folder, not the task holding the conversation: a role
+   *  conversation moved into a personal task still runs in the role's folder. A failure is reported and the work
+   *  goes ahead. */
+  async function prepareLaunchDir(dir: string | undefined): Promise<void> {
+    const role = dir === undefined ? null : sidebar.roleOfDir(dir);
     if (role) await roleRefresh(role).catch(reportError);
   }
-  // Resume and Retry, from wherever (the sidebar, a search result, the exited banner): a role conversation's
-  // folder is brought up to date before its process starts again.
-  setBeforeRelaunch((name) => refreshRoleOf(taskOfAgent(getTasks(), name)?.id ?? null));
+  const taskDir = (taskId: string | null) => getTasks().find((t) => t.id === taskId)?.project;
+  // Resume and Retry, from wherever (the sidebar, a search result, the exited banner): the conversation relaunches
+  // in its own folder (its cwd), whatever task it is in now.
+  setBeforeRelaunch((name) => prepareLaunchDir(findAgent(name)?.cwd ?? taskDir(taskOfAgent(getTasks(), name)?.id ?? null)));
 
-  /** Add an agent to the current task and open it (in `group` if given, or split off it toward `direction`). */
+  /** Add an agent to the current task and open it (in `group` if given, or split off it toward `direction`). Every
+   *  way of adding a conversation comes here (⌘T, a split, a group's "+"). A task the setup checklist made for an
+   *  install terminal is not a place for work: New Task asks for the user's project instead, with the picked agent
+   *  (#313). */
   const addAgent = async (kind: string, group?: DockviewGroupPanel, direction?: "below" | "right") => {
     const id = getCurrentId();
     if (!id) throw new Error(tr("先新建一个任务", "Create a task first"));
-    await refreshRoleOf(id);
+    if (getTasks().find((t) => t.id === id)?.setup) {
+      setDefaultKind(kind);
+      requestNewTask(sidebar.newButton);
+      return;
+    }
+    await prepareLaunchDir(taskDir(id));
     const { file, agent } = await taskAddAgent(id, kind, pickArgs(pickFor(kind)));
     setTaskFile(file);
     if (agent && getCurrentId() === id) workspace.open(agent, { group, direction });
@@ -338,7 +348,7 @@ async function main() {
     if (running) {
       // Its Shifu-made instructions follow the current language and version (the user's edits stay); starting it
       // does the same. A failure is reported and the conversation still opens.
-      await roleRefresh(role).catch(reportError);
+      await prepareLaunchDir(dir);
       await openSidebarTask(running.id);
       return;
     }
@@ -719,7 +729,7 @@ async function main() {
   // The statusbar is already visible while restoring a task; its sidebar action must be ready first.
   if (file.current) await showTask(file.current);
   // A restored role task: its folder's instructions are brought up to date before anything new starts there.
-  await refreshRoleOf(file.current);
+  await prepareLaunchDir(taskDir(file.current));
   // First open: the one-screen guide (docs/ONBOARDING.md, 第 3 阶段). A failed read shows nothing. Only the
   // user's own tasks count: having opened the 项目经理 or a bot does not make it a returning start (#313).
   // While which folders are Shifu's own is not known, no task counts (`ownershipKnown`).

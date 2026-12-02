@@ -59,6 +59,8 @@ async function start(browser, server, state) {
         case "projects_scan": return { projects: [], protected_left: [], partial: false };
         case "permissions_get": return "own";
         case "permissions_chosen": return true;
+        case "clis_detect": return state.clis ?? null;
+        case "plugin:dialog|open": return state.pick ?? null;
         case "language_get": return "en";
         case "ui_chinese": return false;
         case "guide_done_get": return false;
@@ -297,6 +299,68 @@ it.skipIf(!connector)("brings a role's instructions up to date before resuming i
       await expect.poll(() => page.evaluate("window.__seq.filter((c) => c === 'role_refresh' || c === 'agent_resume')"), { timeout: 5000 })
         .toEqual(["role_refresh", "agent_resume"]);
       expect(await page.evaluate("window.__calls.role_refresh")).toEqual([{ role: "pm" }]);
+    } finally { await page.close(); }
+  } finally { await browser.close(); await server.close(); }
+}, 30000);
+
+it.skipIf(!connector)("asks for a project instead of adding a conversation to a setup task, and lists Home once it is the user's", async () => {
+  const browser = await createRequire(import.meta.url)(connector).connect();
+  const server = await appServer();
+  try {
+    await server.listen();
+    const install = { id: "s", project: "/Users/me", name: "Install Codex", auto_name: false, created_at: 1, agents: [], setup: true };
+    let page = await start(browser, server, { file: { current: "s", tasks: [install] }, roles: { shown: [], present: [] }, recent: ["/Users/me"] });
+    try {
+      const guide = page.locator(".welcome-guide");
+      await guide.waitFor({ timeout: 5000 });
+      await guide.getByRole("button", { name: "Skip" }).click();
+      await guide.waitFor({ state: "detached" });
+      // ⌘T → an agent: New Task asks for the user's project; nothing is added to the install task.
+      await emitMenu(page, "new");
+      await page.locator(".add-pop .agent-item").first().click();
+      await page.locator(".new-pop .dir-choose").waitFor({ timeout: 5000 });
+      expect(await page.evaluate("window.__calls.task_add_agent")).toBeUndefined();
+    } finally { await page.close(); }
+    // A conversation of the user's own in Home (adopted from \`shifu new\`, or New Task there) has its project row.
+    const mine = { id: "m", project: "/Users/me", name: "Mine", auto_name: false, created_at: 2, agents: [] };
+    page = await start(browser, server, { file: { current: "m", tasks: [install, mine] }, roles: { shown: [], present: [] }, recent: [] });
+    try {
+      await page.locator('.projects [title="/Users/me"]').first().waitFor({ timeout: 5000 });
+    } finally { await page.close(); }
+  } finally { await browser.close(); await server.close(); }
+}, 30000);
+
+it.skipIf(!connector)("refreshes a role's folder by where the process launches: a moved PM conversation, and a role folder chosen in the guide", async () => {
+  const browser = await createRequire(import.meta.url)(connector).connect();
+  const server = await appServer();
+  const clis = { agents: [{ kind: "claude", name: "Claude", path: "/bin/claude", install_url: "https://example.com" }], tmux: "/bin/tmux", shell_read: true };
+  try {
+    await server.listen();
+    // A PM conversation dragged into a personal task still runs in the PM folder.
+    const pmAgent = { name: "claude-pm", kind: "claude", cwd: "/h/pm", dir_name: "pm", branch: null, title: "Status report",
+      status: "exited", status_since: 1, last_message: null, exited: true };
+    const tasks = [
+      { id: "w", project: "/w/mine", name: "Mine", auto_name: false, created_at: 2, agents: ["claude-pm"] },
+      { id: "x", project: "/w/other", name: "Other", auto_name: false, created_at: 3, agents: [] },
+    ];
+    let page = await start(browser, server, { file: { current: "x", tasks }, roles: { shown: ["pm"], present: ["pm"] }, recent: [], agents: [pmAgent] });
+    try {
+      await page.locator(".side-search-input").fill("Status");
+      await page.locator(".search-row").first().click();
+      await expect.poll(() => page.evaluate("window.__seq.filter((c) => c === 'role_refresh' || c === 'agent_resume')"), { timeout: 5000 })
+        .toEqual(["role_refresh", "agent_resume"]);
+      expect(await page.evaluate("window.__calls.role_refresh")).toEqual([{ role: "pm" }]);
+    } finally { await page.close(); }
+    // Welcome Guide → Choose Folder… → the Daily Analysis folder → Start.
+    page = await start(browser, server, { file: { current: null, tasks: [] }, roles: { shown: [], present: [] }, recent: [], clis, pick: "/h/daily" });
+    try {
+      const guide = page.locator(".welcome-guide");
+      await guide.waitFor({ timeout: 5000 });
+      await guide.getByRole("button", { name: "Choose Folder…" }).click();
+      await guide.getByRole("button", { name: "Start" }).click();
+      await expect.poll(() => page.evaluate("window.__seq.filter((c) => c === 'role_refresh' || c === 'task_new')"), { timeout: 5000 })
+        .toEqual(["role_refresh", "task_new"]);
+      expect(await page.evaluate("window.__calls.role_refresh")).toEqual([{ role: "daily" }]);
     } finally { await page.close(); }
   } finally { await browser.close(); await server.close(); }
 }, 30000);

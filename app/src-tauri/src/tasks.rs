@@ -94,6 +94,8 @@ fn unique_id(tasks: &[Task], mut now_ms: u64) -> String {
 }
 
 /// Puts every agent that is in no task into one: the project's newest task, or a new task named after the folder.
+/// A task the setup checklist made (`setup`) never takes one: a conversation started in that folder (`shifu new` in
+/// Home) is the user's work and gets a task of its own, shown with their projects (#313).
 /// With an empty `file` this is the A1 migration (one task per folder). Also repairs a `current` that points nowhere.
 pub fn adopt_orphans(mut file: TaskFile, agents: &[AgentRef], now_ms: u64) -> TaskFile {
     let mut orphans: Vec<&AgentRef> =
@@ -101,7 +103,7 @@ pub fn adopt_orphans(mut file: TaskFile, agents: &[AgentRef], now_ms: u64) -> Ta
     // Oldest first, so a folder's task is born at its oldest agent and later ones join it.
     orphans.sort_by(|a, b| (a.created_at, &a.name).cmp(&(b.created_at, &b.name)));
     for a in orphans {
-        let home = newest(file.tasks.iter().filter(|t| t.project == a.cwd)).map(|t| t.id.clone());
+        let home = newest(file.tasks.iter().filter(|t| t.project == a.cwd && !t.setup)).map(|t| t.id.clone());
         match home.and_then(|id| file.tasks.iter_mut().find(|t| t.id == id)) {
             Some(task) => task.agents.push(a.name.clone()),
             None => {
@@ -836,6 +838,17 @@ mod tests {
         let file = read(&cfg).unwrap().unwrap();
         assert_eq!(file.tasks.iter().filter(|t| t.project == project).count(), 1, "{:?}", file.tasks);
         let _ = std::fs::remove_dir_all(&cfg.home);
+    }
+
+    #[test]
+    fn a_conversation_started_where_setup_made_a_task_gets_a_personal_task() {
+        let install = Task { setup: true, ..task("t-1", "/Users/me", 1, &["terminal-install"]) };
+        let file = TaskFile { current: Some("t-1".into()), tasks: vec![install.clone()], ..Default::default() };
+        let got = adopt_orphans(file, &[aref("codex-a", "/Users/me", 5), aref("codex-b", "/Users/me", 6)], 9);
+        assert_eq!(got.tasks[0], install, "the setup task takes no conversation");
+        assert_eq!(got.tasks.len(), 2);
+        let own = &got.tasks[1];
+        assert_eq!((own.project.as_str(), own.setup, own.agents.as_slice()), ("/Users/me", false, &["codex-a".to_string(), "codex-b".to_string()][..]));
     }
 
     #[test]
