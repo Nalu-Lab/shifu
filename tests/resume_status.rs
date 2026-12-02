@@ -1,6 +1,6 @@
 //! Restore the real agent record through the shared lifecycle, with only tmux replaced.
 
-use shifu::{agent::{self, Agent, Kind}, app_session::{self, Config}, status::Status};
+use shifu::{actions::{self, Action}, agent::{self, Agent, Kind}, app_session::{self, Config}, status::Status, tmux::Tmux};
 use std::{fs, io::Write, os::unix::fs::PermissionsExt, path::Path, process::{Command, Stdio}};
 
 const NAME: &str = "codex-restore";
@@ -179,11 +179,73 @@ fn hook_as(home: &Path, name: &str, agent: &str, event: &str, input: &str) {
     assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
 }
 
+/// Which conversation a relaunch opens, decided on the record as it is when the relaunch starts (#313). `race-*`: a
+/// prompt hook naming the conversation finishes while the relaunch asks tmux for its panes (the stub runs it there).
+fn identity_fixture(scenario: &str) {
+    let home = agent::shifu_home();
+    fs::create_dir_all(home.join("agents")).unwrap();
+    let config = Config {
+        home: home.clone(), socket: "isolated-test".into(),
+        shifu_bin: env!("CARGO_BIN_EXE_shifu").into(), user_statusline: None,
+    };
+    let codex = |session: Option<&str>| Agent {
+        name: NAME.into(), kind: Kind::Codex, command: "codex".into(), cwd: home.to_string_lossy().into(), created_at: 100,
+        status: Status::Exited, status_since: 100, pane_id: Some("%old".into()), window_id: Some("@old".into()),
+        session_id: session.map(Into::into), last_message: None, waiting_for: None, approval: None,
+        model: None, effort: None, label: None, turn_done: false, prompted: Some(false), rev: 0,
+    };
+    let load = || agent::load(NAME).unwrap().unwrap();
+    let launch = || fs::read_to_string(home.join("launch.txt")).unwrap_or_default();
+    match scenario {
+        "race-new" | "race-fail-new" | "race-workbench-dead" => {
+            agent::save(&codex(None)).unwrap();
+            let outcome = if scenario == "race-workbench-dead" {
+                actions::run(&Tmux::from_env(), env!("CARGO_BIN_EXE_shifu"), Action::Resume, NAME, "@old")
+            } else {
+                app_session::resume_agent(&config, NAME)
+            };
+            let after = load();
+            // The hook's turn and conversation are kept, and they decided the launch.
+            assert_eq!((after.prompted, after.session_id.as_deref()), (Some(true), Some("race-conversation")), "{scenario}");
+            if scenario == "race-fail-new" {
+                assert!(outcome.is_err());
+                assert_eq!(after.effective_status(&Default::default()), Status::Exited);
+                return;
+            }
+            outcome.unwrap();
+            assert!(launch().contains("'resume'") && launch().contains("race-conversation"), "{scenario}: {}", launch());
+        }
+        "native-resume-new" => {
+            // The user picked an earlier conversation in the agent's own resume menu, then quit before a prompt.
+            agent::save(&Agent { kind: Kind::Claude, command: "claude".into(), status: Status::Starting, ..codex(None) }).unwrap();
+            hook_as(&home, NAME, "claude", "SessionStart", r#"{"session_id":"picked-conversation","source":"resume"}"#);
+            agent::save(&Agent { status: Status::Exited, ..load() }).unwrap();
+            app_session::resume_agent(&config, NAME).unwrap();
+            assert!(launch().contains("'--resume' 'picked-conversation'"), "{}", launch());
+        }
+        "fresh-forgets-new" => {
+            // Started, named session A at startup, never prompted: opened again it starts fresh and forgets A.
+            agent::save(&codex(Some("startup-a"))).unwrap();
+            app_session::resume_agent(&config, NAME).unwrap();
+            assert!(!launch().contains("'resume'"), "{}", launch());
+            assert_eq!((load().session_id, load().prompted), (None, Some(false)));
+            // The new process's prompt names no session: the next resume never reopens A.
+            hook_as(&home, NAME, "codex", "UserPromptSubmit", "{}");
+            agent::save(&Agent { status: Status::Exited, ..load() }).unwrap();
+            app_session::resume_agent(&config, NAME).unwrap();
+            assert!(launch().contains("'--last'") && !launch().contains("startup-a"), "{}", launch());
+        }
+        _ => panic!("unknown scenario {scenario}"),
+    }
+}
+
 #[test]
 fn restored_sessions_and_activity_without_startup_callbacks() {
     // Re-exec with isolated environment instead of changing the test runner's environment.
     if let Ok(scenario) = std::env::var("SHIFU_TEST_RESTORE") {
-        if scenario.starts_with("server-") { lost_server_fixture(&scenario) } else { fixture(&scenario) }
+        if scenario.starts_with("server-") { lost_server_fixture(&scenario) }
+        else if ["race-", "native-", "fresh-forgets"].iter().any(|p| scenario.starts_with(p)) { identity_fixture(&scenario) }
+        else { fixture(&scenario) }
         return;
     }
     let root = std::env::temp_dir().join(format!("shifu-restore-status-{}", std::process::id()));
@@ -193,6 +255,9 @@ fn restored_sessions_and_activity_without_startup_callbacks() {
 for last do :; done
 case " $* " in
   *" list-panes "*)
+    case "$SHIFU_TEST_RESTORE" in race-*)
+      printf '{"session_id":"race-conversation"}' | SHIFU_ID=codex-restore "$SHIFU_TEST_CLI" hook codex UserPromptSubmit ;;
+    esac
     case "$SHIFU_TEST_RESTORE" in
       *dead) printf '%%old 1 @old 0\n';;
       active) printf '%%old 0 @old 0\n';;
@@ -202,14 +267,15 @@ case " $* " in
     printf '%s' "$last" > "$SHIFU_HOME/launch.txt"
     case "$SHIFU_TEST_RESTORE" in
       prompt-*) printf '{"session_id":"saved-conversation"}' | "$SHIFU_TEST_CLI" hook codex UserPromptSubmit ;;
-      fail-*|server-gone-launch-fails) exit 1 ;;
+      fail-*|race-fail-*|server-gone-launch-fails) exit 1 ;;
     esac
     case " $* " in *" new-session "*) printf '%%new @new\n';; esac
     ;;
 esac
 "#).unwrap();
     fs::set_permissions(&tmux, fs::Permissions::from_mode(0o755)).unwrap();
-    for scenario in ["new", "dead", "prompt-new", "prompt-dead", "fresh", "claude", "fail-new", "fail-dead", "active", "server-gone", "server-gone-launch-fails"] {
+    for scenario in ["new", "dead", "prompt-new", "prompt-dead", "fresh", "claude", "fail-new", "fail-dead", "active", "server-gone", "server-gone-launch-fails",
+        "race-new", "race-fail-new", "race-workbench-dead", "native-resume-new", "fresh-forgets-new"] {
         let out = Command::new(std::env::current_exe().unwrap())
             .args(["--exact", "restored_sessions_and_activity_without_startup_callbacks", "--nocapture"])
             .env("SHIFU_TEST_RESTORE", scenario).env("SHIFU_TEST_CLI", env!("CARGO_BIN_EXE_shifu"))

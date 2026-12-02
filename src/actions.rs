@@ -244,16 +244,25 @@ fn resume(tmux: &Tmux, shifu: &str, agent: &Agent) -> Res<()> {
         return Err(crate::trf!("{} 还在运行", "{} is still running", agent.name));
     }
     let settings = write_claude_hooks(agent.kind, shifu)?;
-    let pick = model_flags(agent.kind, agent.model.as_deref(), agent.effort.as_deref());
-    // One that never began has nothing to resume: it starts as new, not in this folder's latest conversation.
-    let launch = if agent.never_began() {
-        agent_command(agent.kind, &agent.command, shifu, &settings, &pick, crate::launch::permissions())
-    } else {
-        resume_command(agent.kind, &agent.command, shifu, &settings, agent.session_id.as_deref(), &pick, crate::launch::permissions())
+    // Decided and written on the record as it is now, under the lock every hook takes: a hook that finished while
+    // tmux was asked (a prompt, the id of its conversation) is part of the decision and is kept.
+    let (launch, restarted) = {
+        let _lock = agent::lock()?;
+        let current = agent::load(&agent.name)?.ok_or_else(|| crate::trf!("{} 已不在", "{} is gone", agent.name))?;
+        let pick = model_flags(current.kind, current.model.as_deref(), current.effort.as_deref());
+        // One that never began has nothing to resume: it starts as new, not in this folder's latest conversation.
+        let fresh = current.never_began();
+        let launch = if fresh {
+            agent_command(current.kind, &current.command, shifu, &settings, &pick, crate::launch::permissions())
+        } else {
+            resume_command(current.kind, &current.command, shifu, &settings, current.session_id.as_deref(), &pick, crate::launch::permissions())
+        };
+        // 先写文件再起进程：新进程的第一个 hook 不能被这次写入盖掉
+        let restarted = current.relaunching(Status::Starting, fresh);
+        agent::save(&restarted)?;
+        (launch, restarted)
     };
-    // 先写文件再起进程：新进程的第一个 hook 不能被这次写入盖掉
-    let restarted = agent.restarting(Status::Starting);
-    agent::save(&restarted)?;
+    let agent = &restarted;
     match agent.pane_id.as_ref().filter(|p| panes.contains_key(*p)) {
         Some(pane) => {
             tmux.run(["set-option", "-p", "-t", pane, "@shifu_status", agent::initial_tab_status(agent.kind).name()])?;

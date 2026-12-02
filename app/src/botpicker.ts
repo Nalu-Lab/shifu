@@ -20,7 +20,8 @@ export interface PickerRole {
 interface BotPickerActions {
   join(id: BotId): Promise<readonly ResidentBot[]>;
   leave(id: BotId): Promise<readonly ResidentBot[]>;
-  setRole(id: string, joined: boolean): readonly PickerRole[];
+  /** Resolves with the roles as saved once the change is written or has failed. */
+  setRole(id: string, joined: boolean): Promise<readonly PickerRole[]>;
   openRole(id: string, anchor: HTMLElement): void;
   save(id: BotId, profile: BotProfile): Promise<readonly ResidentBot[]>;
   chat(id: BotId, anchor: HTMLElement): void;
@@ -317,8 +318,14 @@ export function showBotPicker(anchor: HTMLElement, bots: readonly ResidentBot[],
       toggle.disabled = busy;
       toggle.setAttribute("aria-label", role.joined ? tr(`移除${role.name}`, `Remove ${role.name}`) : tr(`加入${role.name}`, `Add ${role.name}`));
       toggle.addEventListener("click", () => {
-        roles = actions.setRole(role.id, !role.joined);
+        // Shown at once; then what was saved, so a failed save shows Add again (#313).
+        const saved = actions.setRole(role.id, !role.joined);
+        roles = roles.map((r) => (r.id === role.id ? { ...r, joined: !role.joined } : r));
         render();
+        void saved.then((next) => {
+          roles = next;
+          render();
+        });
       });
       controls.append(toggle);
       if (role.joined) {

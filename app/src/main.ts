@@ -245,6 +245,7 @@ async function main() {
 
   // The setup checklist's Install / Sign In / browser setup: a terminal tab in the current task (or a new one).
   setSetupTabOpener(async (kind, action, label) => {
+    await refreshRoleOf(getCurrentId());
     const { file, agent } = await setupRun(kind, action, getCurrentId(), label);
     setAgents(await agentsList());
     setTaskFile(file);
@@ -289,10 +290,20 @@ async function main() {
     if (typeof dir === "string") await createTask(dir, "", currentDefaultKind());
   };
 
+  /** A pinned role's folder is about to get a new process (⌘T, a split, a setup tab, the task restored at start):
+   *  its Shifu-made instructions follow the current language and version first, as opening its row does; the
+   *  user's edits stay (#313). A failure is reported and the work goes ahead. */
+  async function refreshRoleOf(taskId: string | null): Promise<void> {
+    const project = getTasks().find((t) => t.id === taskId)?.project;
+    const role = project === undefined ? null : sidebar.roleOfDir(project);
+    if (role) await roleRefresh(role).catch(reportError);
+  }
+
   /** Add an agent to the current task and open it (in `group` if given, or split off it toward `direction`). */
   const addAgent = async (kind: string, group?: DockviewGroupPanel, direction?: "below" | "right") => {
     const id = getCurrentId();
     if (!id) throw new Error(tr("先新建一个任务", "Create a task first"));
+    await refreshRoleOf(id);
     const { file, agent } = await taskAddAgent(id, kind, pickArgs(pickFor(kind)));
     setTaskFile(file);
     if (agent && getCurrentId() === id) workspace.open(agent, { group, direction });
@@ -379,7 +390,9 @@ async function main() {
     const known = ownershipKnown(owned);
     void showNewTaskPopover(anchor, {
       projects: known ? newTaskFolders(getTasks(), getProjectOrder(), getPickedFolders(), owned) : [],
-      preselect: project ?? newTaskPreselect(getCurrentTask()?.project, getTasks(), owned),
+      // A project row's "+" names its folder; while ownership is unknown such a row can be a role's or bot's, so it
+      // gets the same check as the current task's folder.
+      preselect: newTaskPreselect(project ?? getCurrentTask()?.project, getTasks(), owned),
       exclude: (dir) => !known || isOwnedDir(dir, owned),
       create: createTask,
     });
@@ -424,6 +437,7 @@ async function main() {
     },
     repickRole: (role) => localStorage.removeItem(ROLES[role].kindKey),
     saveRoles: rolesSet,
+    loadRoles: () => readRoles(false),
     listBots: botList,
     joinBot: botJoin,
     leaveBot: botLeave,
@@ -463,22 +477,33 @@ async function main() {
   if (dailyPath) sidebar.setRoleDir("daily", dailyPath);
   if (botsPath) sidebar.setBotsRoot(botsPath);
   const guideDone = await guideDoneGet().catch(() => true);
-  // 我的 Bot's pinned roles: as saved, or decided once from what an earlier version left (roles.ts, #313).
-  const roleState = await rolesGet().catch((e) => {
-    reportError(e);
-    return null;
-  });
-  if (roleState?.shown) sidebar.setShownRoles(knownRoles(roleState.shown, ROLE_IDS));
-  else {
-    const shown = initialShownRoles(ROLE_IDS, {
-      tasks: file.tasks.length,
-      guideDone,
-      present: roleState?.present ?? [],
-      hiddenRaw: storedItem(HIDDEN_ROLES_KEY),
-    });
-    // Saved only when the backend answered (a preview has none), ahead of any change made in the sidebar.
-    sidebar.setShownRoles(shown, roleState !== null);
+  /** 我的 Bot's pinned roles: as saved, or decided once from what an earlier version left (roles.ts, #313), then
+   *  `save`d. Null while settings.json cannot be read, after a few tries: a guess must not replace a saved choice
+   *  (a preview, with no backend, gets the guess and saves nothing). */
+  async function readRoles(retry: boolean): Promise<{ roles: Role[]; save: boolean } | null> {
+    for (let attempt = 1; ; attempt++) {
+      try {
+        const state = await rolesGet();
+        if (state?.shown) return { roles: knownRoles(state.shown, ROLE_IDS), save: false };
+        const roles = initialShownRoles(ROLE_IDS, {
+          tasks: getTasks().length,
+          guideDone,
+          present: state?.present ?? [],
+          hiddenRaw: storedItem(HIDDEN_ROLES_KEY),
+        });
+        return { roles, save: state !== null };
+      } catch (e) {
+        if (!retry || attempt >= 3) {
+          reportError(e);
+          return null;
+        }
+        await new Promise((resolve) => setTimeout(resolve, 300 * attempt));
+      }
+    }
   }
+  const roles = await readRoles(true);
+  if (roles) sidebar.setShownRoles(roles.roles, roles.save);
+  else sidebar.setRolesUnknown();
   const body = document.createElement("div");
   body.className = "app-body";
   const tools = document.createElement("nav");
@@ -682,6 +707,8 @@ async function main() {
   fullscreenInset().then(applyFullscreen, reportError);
   // The statusbar is already visible while restoring a task; its sidebar action must be ready first.
   if (file.current) await showTask(file.current);
+  // A restored role task: its folder's instructions are brought up to date before anything new starts there.
+  await refreshRoleOf(file.current);
   // First open: the one-screen guide (docs/ONBOARDING.md, 第 3 阶段). A failed read shows nothing. Only the
   // user's own tasks count: having opened the 项目经理 or a bot does not make it a returning start (#313).
   // While which folders are Shifu's own is not known, no task counts (`ownershipKnown`).

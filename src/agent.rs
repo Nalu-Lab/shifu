@@ -114,6 +114,14 @@ impl Agent {
         Agent { status, status_since: now_secs(), turn_done: false, ..self.clone() }
     }
 
+    /// This record as a relaunch writes it: `restarting`, and for a `fresh` start (a new conversation, not a resume)
+    /// without the old conversation's identity, so a later turn that names no session never resumes the old one
+    /// (#313). Both relaunches (the app's and the workbench's) use it, on the record read under the record lock.
+    pub fn relaunching(&self, status: Status, fresh: bool) -> Agent {
+        let next = self.restarting(status);
+        if fresh { Agent { session_id: None, prompted: Some(false), ..next } } else { next }
+    }
+
     /// 显示用状态：用 tmux 窗格校正（窗格没了或已死 → 已退出）。
     /// 「其他」类命令没有 hook，启动中就当运行中。
     pub fn effective_status(&self, panes: &HashMap<String, PaneInfo>) -> Status {
@@ -780,9 +788,13 @@ mod tests {
         a.session_id = None;
         a.status = Status::Starting;
         assert!(!a.never_began());
-        // Kept by a resume.
-        let prompted = Agent { prompted: Some(true), ..sample("p", Status::Exited, 1, "%1") };
+        // Kept by a resume; a fresh start forgets the old conversation, so a later ID-less turn cannot reopen it.
+        let prompted = Agent { prompted: Some(true), session_id: Some("A".into()), ..sample("p", Status::Exited, 1, "%1") };
         assert_eq!(prompted.restarting(Status::Starting).prompted, Some(true));
+        let resumed = prompted.relaunching(Status::Starting, false);
+        assert_eq!((resumed.session_id.as_deref(), resumed.prompted), (Some("A"), Some(true)));
+        let fresh = prompted.relaunching(Status::Starting, true);
+        assert_eq!((fresh.session_id, fresh.prompted, fresh.status), (None, Some(false), Status::Starting));
         // Read back from a record written before the field existed.
         let mut old = serde_json::to_value(sample("old", Status::Exited, 1, "%1")).unwrap();
         old.as_object_mut().unwrap().remove("prompted");

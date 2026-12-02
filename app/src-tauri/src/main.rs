@@ -432,9 +432,11 @@ struct Roles {
     present: Vec<String>,
 }
 
+/// Fails, rather than answering "not decided", when settings.json cannot be read: the window then keeps the roles
+/// it cannot see as they are and saves nothing over them.
 #[tauri::command]
-fn roles_get(cfg: State<Config>) -> Roles {
-    Roles { shown: shifu::launch::shown_roles(), present: pm::roles_present(&cfg) }
+fn roles_get(cfg: State<Config>) -> Result<Roles, String> {
+    Ok(Roles { shown: shifu::launch::shown_roles()?, present: pm::roles_present(&cfg) })
 }
 
 #[tauri::command]

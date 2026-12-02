@@ -306,6 +306,9 @@ describe("New Task outside the pinned roles' folders (#313)", () => {
     expect(newTaskPreselect(undefined, [], owned)).toBeUndefined();
     expect(ownershipKnown({ roles: ["/h/pm", null], botsRoot: "/h/bots" })).toBe(false);
     expect(newTaskPreselect("/w/old", tasks, { roles: ["/h/pm", "/h/daily"], botsRoot: null })).toBeUndefined();
+    // A project row's "+" names its folder; a role's or bot's never becomes the suggestion.
+    expect(newTaskPreselect("/h/bots/cheddar", tasks, owned)).toBe("/w/new");
+    expect(newTaskPreselect("/h/bots/cheddar", tasks, { roles: [null, "/h/daily"], botsRoot: null })).toBeUndefined();
   });
 
   it("never lists a role's or bot's folder, picked or not", () => {

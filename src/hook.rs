@@ -236,7 +236,11 @@ pub fn apply_event(agent: &Agent, event: &str, input: &HookInput, now: u64) -> A
     };
     // Only a turn sends these, a sub-agent's included: from now on it has a conversation to resume (#313). A startup
     // hook (SessionStart) or the end of the process is not one.
-    if TURN_EVENTS.contains(&event) {
+    // So does a native resume or compaction that names its conversation: that conversation has history to reopen.
+    let reopened = event == "SessionStart"
+        && matches!(input.source.as_deref(), Some("resume" | "compact"))
+        && input.session_id.as_deref().is_some_and(|id| !id.trim().is_empty());
+    if TURN_EVENTS.contains(&event) || (reopened && !input.from_sub_agent) {
         next.prompted = Some(true);
     }
     // A sub-agent's events never name the conversation (a Codex sub-agent runs as a thread of its own).
@@ -532,6 +536,13 @@ mod tests {
             later = apply_event(&later, event, &HookInput::default(), 3);
             assert_eq!(later.prompted, Some(true), "{event}");
         }
+        // A native resume of a named conversation has history even before a new prompt; a plain startup does not.
+        let input = |source: &str, id: Option<&str>| HookInput { source: Some(source.into()), session_id: id.map(Into::into), ..Default::default() };
+        let picked = apply_event(&fresh, "SessionStart", &input("resume", Some("old-conversation")), 2);
+        assert_eq!((picked.prompted, picked.session_id.as_deref()), (Some(true), Some("old-conversation")));
+        assert_eq!(apply_event(&fresh, "SessionStart", &input("compact", Some("c")), 2).prompted, Some(true));
+        assert_eq!(apply_event(&fresh, "SessionStart", &input("resume", None), 2).prompted, Some(false));
+        assert_eq!(apply_event(&fresh, "SessionStart", &input("startup", Some("new")), 2).prompted, Some(false));
         // A record from before the field gains it from its next turn only.
         assert_eq!(apply_event(&agent(Status::Idle), "SessionStart", &HookInput::default(), 2).prompted, None);
     }

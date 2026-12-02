@@ -38,10 +38,11 @@ async function start(browser, server, state) {
         case "agents_list": return [];
         case "tasks_load": return state.file;
         case "layout_load": return null;
-        case "pm_dir": return "/h/pm";
+        case "pm_dir": if (state.pmFail) throw "pm lookup failed"; return "/h/pm";
         case "daily_dir": return "/h/daily";
-        case "bots_dir": return "/h/bots";
-        case "roles_get": return state.roles;
+        case "bots_dir": if (state.botsDirFail) throw "bots lookup failed"; return "/h/bots";
+        case "roles_get": if (state.rolesGetFail) throw "settings.json: permission denied"; return state.roles;
+        case "roles_set": if (state.rolesSetFail) throw "settings.json: disk full"; return null;
         case "recent_dirs": return state.recent;
         case "projects_scan": return { projects: [], protected_left: [], partial: false };
         case "permissions_get": return "own";
@@ -133,6 +134,69 @@ it.skipIf(!connector)("tells a bot's folder by its path when the bot catalog can
       await page.getByRole("button", { name: "New Task" }).click();
       await page.locator(".new-pop .dir-choose").waitFor({ timeout: 5000 });
       expect(await page.locator(".new-pop .dir-select").count()).toBe(0);
+    } finally { await page.close(); }
+  } finally { await browser.close(); await server.close(); }
+}, 30000);
+
+it.skipIf(!connector)("never suggests a role's or bot's folder from a project row while the lookups fail", async () => {
+  const browser = await createRequire(import.meta.url)(connector).connect();
+  const server = await appServer();
+  try {
+    await server.listen();
+    for (const [failing, project] of [[{ botsFail: true, botsDirFail: true }, "/h/bots/cheddar"], [{ pmFail: true }, "/h/pm"]]) {
+      const task = { id: "t", project, name: "Internal", auto_name: false, created_at: 1, agents: [] };
+      const page = await start(browser, server, { file: { current: "t", tasks: [task] }, roles: { shown: [], present: [] }, recent: [project], ...failing });
+      try {
+        const guide = page.locator(".welcome-guide");
+        await guide.waitFor({ timeout: 5000 });
+        await guide.getByRole("button", { name: "Skip" }).click();
+        await guide.waitFor({ state: "detached" });
+        await page.getByRole("button", { name: "New task in this project" }).first().click();
+        await page.locator(".new-pop .dir-choose").waitFor({ timeout: 5000 });
+        expect(await page.locator(".new-pop .dir-select").count(), project).toBe(0);
+      } finally { await page.close(); }
+    }
+  } finally { await browser.close(); await server.close(); }
+}, 30000);
+
+it.skipIf(!connector)("shows Add again in the open picker when saving My Bots fails, and never saves over an unreadable choice", async () => {
+  const browser = await createRequire(import.meta.url)(connector).connect();
+  const server = await appServer();
+  const done = { current: null, tasks: [{ id: "w", project: "/w/mine", name: "Mine", auto_name: false, created_at: 1, agents: [] }] };
+  try {
+    await server.listen();
+    // The save fails: the picker offers Add again, the sidebar shows no Project Manager.
+    let page = await start(browser, server, { file: done, roles: { shown: [], present: [] }, recent: [], rolesSetFail: true });
+    try {
+      await page.getByRole("button", { name: "Add or Remove Bots" }).click();
+      await page.getByRole("button", { name: "Add Project Manager" }).click();
+      await page.getByRole("button", { name: "Add Project Manager" }).waitFor({ timeout: 5000 });
+      expect(await page.getByRole("button", { name: "Open Conversation" }).count()).toBe(0);
+      expect(await page.locator(".resident-section").getByLabel("Project Manager", { exact: true }).isHidden()).toBe(true);
+      expect(await page.evaluate("window.__calls.roles_set.length")).toBe(1);
+    } finally { await page.close(); }
+    // The saved choice cannot be read: nothing is shown, and adding writes nothing over it.
+    page = await start(browser, server, { file: done, roles: { shown: [], present: [] }, recent: [], rolesGetFail: true });
+    try {
+      await expect.poll(() => page.evaluate("(window.__calls.roles_get ?? []).length"), { timeout: 5000 }).toBe(3);
+      expect(await page.getByLabel("Project Manager", { exact: true }).isHidden()).toBe(true);
+      await page.getByRole("button", { name: "Add or Remove Bots" }).click();
+      await page.getByRole("button", { name: "Add Project Manager" }).click();
+      await expect.poll(() => page.evaluate("(window.__calls.roles_get ?? []).length")).toBe(4);
+      expect(await page.evaluate("window.__calls.roles_set")).toBeUndefined();
+    } finally { await page.close(); }
+  } finally { await browser.close(); await server.close(); }
+}, 30000);
+
+it.skipIf(!connector)("brings a restored Project Manager task's instructions up to date before anything starts there", async () => {
+  const browser = await createRequire(import.meta.url)(connector).connect();
+  const server = await appServer();
+  try {
+    await server.listen();
+    const pm = { id: "pm", project: "/h/pm", name: "Project Manager", auto_name: false, created_at: 1, agents: [] };
+    const page = await start(browser, server, { file: { current: "pm", tasks: [pm] }, roles: { shown: ["pm"], present: ["pm"] }, recent: [] });
+    try {
+      await expect.poll(() => page.evaluate("window.__calls.role_refresh"), { timeout: 5000 }).toEqual([{ role: "pm" }]);
     } finally { await page.close(); }
   } finally { await browser.close(); await server.close(); }
 }, 30000);

@@ -65,6 +65,8 @@ export interface SidebarActions {
   repickRole(role: Role): void;
   /** Saves the pinned roles now in 我的 Bot for the next start (`RoleSaves` runs one at a time). */
   saveRoles(roles: Role[]): Promise<void>;
+  /** Reads the saved roles again (`save`: decided now, still to be written); null while they cannot be read. */
+  loadRoles(): Promise<{ roles: Role[]; save: boolean } | null>;
   listBots(): Promise<readonly ResidentBot[]>;
   joinBot(id: BotId): Promise<readonly ResidentBot[]>;
   /** Off 我的 Bot; its folder and conversation stay for when it is added back. */
@@ -718,6 +720,8 @@ export class Sidebar {
   /** None until `setShownRoles`: a new user's 我的 Bot starts empty, so nothing shows before the choice is read. */
   private shownRoles = new Set<Role>();
   private roleSaves = this.newRoleSaves([]);
+  /** False while the saved roles could not be read: nothing is written over them until a read succeeds. */
+  private rolesKnown = true;
   /** `<home>/bots`: every resident bot's folder is in it (`setBotsRoot`). */
   private botsRoot: string | null = null;
   private readonly botRows = el("div", "resident-bots");
@@ -776,9 +780,9 @@ export class Sidebar {
     this.progressRow.addEventListener("click", () => actions.showProgress());
     this.pinned = {
       pm: new PinnedRow(actions, "pm", tr("项目经理", "Project Manager"), tr("常驻的助理：问它哪些在等你、某件事做到哪了，也能替你给某个对话传话", "Your resident assistant: ask what's waiting for you or how something is going; it can also pass a message to a conversation"),
-        () => this.setRoleShown("pm", false)),
+        () => void this.setRoleShown("pm", false)),
       daily: new PinnedRow(actions, "daily", tr("每日分析", "Daily Analysis"), tr("汇总各项目推进与阻碍；安全、云机和用量报告需自行配置来源", "Sums up each project's progress and blockers; security, cloud machine and usage reports need their sources set up"),
-        () => this.setRoleShown("daily", false)),
+        () => void this.setRoleShown("daily", false)),
     };
     // Hidden until its folder is known (an older backend without the role leaves it hidden).
     this.pinned.daily.element.hidden = true;
@@ -921,19 +925,42 @@ export class Sidebar {
 
   /** The pinned roles in 我的 Bot: as saved, or as main.ts decided them the first time (`save`, then written). */
   setShownRoles(roles: readonly Role[], save = false): void {
+    this.rolesKnown = true;
     this.shownRoles = new Set(roles);
     this.roleSaves = this.newRoleSaves(roles);
     if (save) void this.roleSaves.save(roles);
     this.render();
   }
 
-  private setRoleShown(role: Role, shown: boolean): void {
+  /** The saved roles could not be read: none is shown, and a change waits for a successful read (`setRoleShown`), so
+   *  a guess never replaces what is saved. */
+  setRolesUnknown(): void {
+    this.rolesKnown = false;
+    this.shownRoles = new Set();
+    this.render();
+  }
+
+  /** Adds or removes a role; resolves once that is saved or has failed, the rows then showing what is saved. */
+  private async setRoleShown(role: Role, shown: boolean): Promise<void> {
+    if (!this.rolesKnown) {
+      const read = await this.actions.loadRoles();
+      if (!read) {
+        reportError(tr("读不到「我的 Bot」的设置，没有改动。", "Couldn't read your My Bots settings; nothing was changed."));
+        return;
+      }
+      this.setShownRoles(read.roles, read.save);
+    }
     const next = new Set(this.shownRoles);
     if (shown) next.add(role);
     else next.delete(role);
     this.shownRoles = next;
-    void this.roleSaves.save(ROLES.filter((r) => next.has(r)));
     this.render();
+    await this.roleSaves.save(ROLES.filter((r) => next.has(r)));
+  }
+
+  /** The pinned role whose own folder `dir` is, if any. */
+  roleOfDir(dir: string): Role | null {
+    return ROLES.find((role) => this.pinned[role].dir === dir) ?? null;
   }
 
   setBotsRoot(dir: string): void {
@@ -963,8 +990,9 @@ export class Sidebar {
         this.setBots(bots);
         return bots;
       },
-      setRole: (id, joined) => {
-        this.setRoleShown(id as Role, joined);
+      // Resolves with the roles as saved, so the open picker shows a failed Add as not added, ready to try again.
+      setRole: async (id, joined) => {
+        await this.setRoleShown(id as Role, joined);
         return this.pickerRoles();
       },
       openRole: (id, opener) => this.actions.openRole(id as Role, opener),
