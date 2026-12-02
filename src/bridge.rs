@@ -52,19 +52,6 @@ pub fn default_to_app() {
     }
 }
 
-/// The terminal workbench's conversation records in `home/agents`: how many there are, and how many cannot be read
-/// as one (`shifu ls` names each and why). Read without starting anything.
-fn terminal_records(home: &Path) -> (usize, usize) {
-    let Ok(entries) = std::fs::read_dir(home.join("agents")) else { return (0, 0) };
-    let files: Vec<_> = entries.flatten().map(|e| e.path()).filter(|p| {
-        p.extension().is_some_and(|e| e == "json") && !p.file_name().and_then(|n| n.to_str()).unwrap_or(".").starts_with('.')
-    }).collect();
-    let unreadable = files.iter().filter(|p| {
-        !std::fs::read_to_string(p).ok().and_then(|t| serde_json::from_str::<agent::Agent>(&t).ok()).is_some_and(|a| agent::is_safe_name(&a.name))
-    }).count();
-    (files.len(), unreadable)
-}
-
 /// How long `status` waits for the terminal workbench's list: it is extra, and never holds back the app's.
 const TERMINAL_DEADLINE: std::time::Duration = std::time::Duration::from_secs(1);
 
@@ -76,23 +63,40 @@ pub struct TerminalPart {
     pub note: Option<String>,
 }
 
+/// What `status --terminal-part` reports for its home (internal: the child `terminal_part` runs): its conversations,
+/// how many records could not be read, and why the records folder could not be read at all.
+#[derive(Debug, Default, Serialize, serde::Deserialize)]
+struct TerminalReport {
+    rows: Vec<Row>,
+    unreadable: usize,
+    error: Option<String>,
+}
+
+/// `TerminalReport` for this process's home. A missing `agents/` folder is an empty list; any other error reading
+/// it is reported, as is each record `agent::list` could not use.
+fn terminal_report() -> TerminalReport {
+    let dir = shifu_home().join("agents");
+    match std::fs::read_dir(&dir) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return TerminalReport::default(),
+        Err(e) => return TerminalReport { error: Some(format!("{}: {e}", dir.display())), ..TerminalReport::default() },
+        Ok(_) => {}
+    }
+    let (_, problems) = agent::list();
+    TerminalReport { rows: rows(), unreadable: problems.len(), error: None }
+}
+
 /// The conversations `shifu new` started in the terminal workbench (`~/.shifu`, tmux server `shifu`), when this run
-/// looks at the app's home only because SHIFU_HOME was unset. Read by this same CLI with that home set, as
-/// `status --json` within `TERMINAL_DEADLINE`, so nothing in this process switches homes.
+/// looks at the app's home only because SHIFU_HOME was unset. Everything about its records is read by this same CLI
+/// with that home set (`status --terminal-part`), within `TERMINAL_DEADLINE`, so nothing here switches homes or
+/// reads them unbounded; only a missing `agents/` folder is known here, without starting anything.
 fn terminal_part() -> TerminalPart {
     if !CHOSE_APP_HOME.load(std::sync::atomic::Ordering::Relaxed) {
         return TerminalPart::default();
     }
     let home = std::path::PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join(".shifu");
-    let (records, unreadable) = terminal_records(&home);
-    if records == 0 {
+    if matches!(home.join("agents").try_exists(), Ok(false)) {
         return TerminalPart::default();
     }
-    let unreadable_note = (unreadable > 0).then(|| crate::trf!(
-        "{} 里有 {unreadable} 条对话记录读不了；shifu ls 会说明原因。",
-        "{unreadable} conversation record(s) in {} could not be read; shifu ls says why.",
-        home.join("agents").display()
-    ));
     let failed = |why: String| TerminalPart {
         rows: Vec::new(),
         note: Some(crate::trf!("终端工作台的对话这次没列出来（{why}）；运行 shifu ls 看。", "The terminal workbench's conversations could not be listed this time ({why}); run shifu ls to see them.")),
@@ -102,7 +106,7 @@ fn terminal_part() -> TerminalPart {
         Err(e) => return failed(e.to_string()),
     };
     let mut cmd = std::process::Command::new(exe);
-    cmd.args(["status", "--json"]).env("SHIFU_HOME", &home).env("SHIFU_SOCKET", "shifu").stdin(std::process::Stdio::null());
+    cmd.args(["status", TERMINAL_PART_ARG]).env("SHIFU_HOME", &home).env("SHIFU_SOCKET", "shifu").stdin(std::process::Stdio::null());
     let limits = crate::subprocess::Limits { timeout: TERMINAL_DEADLINE, max_bytes: 4 * 1024 * 1024, own_group: true };
     let out = match crate::subprocess::run(&mut cmd, &limits) {
         Ok(out) => out,
@@ -116,11 +120,24 @@ fn terminal_part() -> TerminalPart {
         let first = err.lines().next().unwrap_or("").trim().trim_start_matches("shifu: ");
         return failed(if first.is_empty() { crate::lang::tr("出错了", "it failed").to_string() } else { first.to_string() });
     }
-    match serde_json::from_slice::<Vec<Row>>(&out.stdout) {
-        Ok(rows) => TerminalPart { rows, note: unreadable_note },
-        Err(e) => failed(e.to_string()),
+    let report = match serde_json::from_slice::<TerminalReport>(&out.stdout) {
+        Ok(report) => report,
+        Err(e) => return failed(e.to_string()),
+    };
+    if let Some(error) = report.error {
+        return failed(error);
     }
+    let unreadable = report.unreadable;
+    let note = (unreadable > 0).then(|| crate::trf!(
+        "{} 里有 {unreadable} 条对话记录读不了；shifu ls 会说明原因。",
+        "{unreadable} conversation record(s) in {} could not be read; shifu ls says why.",
+        home.join("agents").display()
+    ));
+    TerminalPart { rows: report.rows, note }
 }
+
+/// `status`'s internal argument for `terminal_part`'s child.
+const TERMINAL_PART_ARG: &str = "--terminal-part";
 
 /// `status_text` for the app's conversations, then the terminal workbench's under their own heading, with its note.
 /// With none in the app and some in the terminal, only the terminal's: a newcomer who ran `shifu new` sees the
@@ -319,10 +336,10 @@ pub fn send(tmux: &Tmux, pane: &str, text: &str) -> Res<()> {
 }
 
 pub fn cmd_status(args: &[String]) -> Res<()> {
-    let rows = rows();
     let report = match args.first().map(String::as_str) {
-        Some("--json") => serde_json::to_string_pretty(&rows).map_err(|e| e.to_string())?,
-        None => status_text_with_terminal(&rows, &terminal_part(), now_secs()),
+        Some("--json") => serde_json::to_string_pretty(&rows()).map_err(|e| e.to_string())?,
+        Some(TERMINAL_PART_ARG) => serde_json::to_string(&terminal_report()).map_err(|e| e.to_string())?,
+        None => status_text_with_terminal(&rows(), &terminal_part(), now_secs()),
         Some(other) => return Err(crate::trf!("shifu status 不认识 {other:?}；可以加 --json", "shifu status does not know {other:?}; it takes --json")),
     };
     crate::commands::write_report(|out| writeln!(out, "{report}"))

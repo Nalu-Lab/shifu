@@ -125,6 +125,12 @@ fn the_preflight_follows_what_the_launch_would_run() {
     assert!(!err.contains("没找到") && started(), "SHIFU_QWEN_BIN as a command name: {err}");
     let _ = fs::remove_file(root.join("tmux-calls"));
 
+    // An explicit override wins outright: missing, it is not replaced by the plain `qwen` the launcher would not run.
+    executable(&bin.join("qwen"), "#!/bin/sh\n");
+    let err = new("qwen", bin_path, &[("SHIFU_QWEN_BIN", "qwen-gone")]);
+    assert!(err.contains("qwen-gone") && err.contains("没有开新对话"), "{err}");
+    assert!(!started(), "a missing SHIFU_QWEN_BIN started something");
+
     let err = new("stepfun", bin_path, &[("SHIFU_STEPFUN_RUNTIME", root.join("no-runtime/cli.js").to_str().unwrap())]);
     assert!(err.contains("StepFun") && err.contains("integrations/stepfun/README.md") && err.contains("没有开新对话"), "{err}");
     assert!(!started(), "StepFun without its runtime started something");
@@ -172,5 +178,71 @@ fn status_bounds_and_names_an_unavailable_terminal_list() {
     fs::write(terminal.join("agents/codex-term.json"), "{not json").unwrap();
     let (text, _) = status();
     assert!(text.contains("In the terminal workbench") && text.contains("could not be read"), "{text}");
+
+    // A records folder that cannot be read is said so; a missing one is simply empty.
+    fs::set_permissions(terminal.join("agents"), fs::Permissions::from_mode(0o000)).unwrap();
+    let (text, _) = status();
+    fs::set_permissions(terminal.join("agents"), fs::Permissions::from_mode(0o755)).unwrap();
+    assert!(text.contains("No conversations") && text.contains("could not be listed"), "{text}");
+    fs::remove_dir_all(terminal.join("agents")).unwrap();
+    let (text, _) = status();
+    assert_eq!(text.trim(), "No conversations in Shifu.");
     fs::remove_dir_all(&root).unwrap();
+}
+
+/// The pane runs with the PATH `shifu new` checked, not whatever an older tmux server was started with: a command
+/// only on the server's PATH is refused, and a new pane gets the caller's PATH. Real tmux on a private socket.
+#[test]
+fn the_pane_gets_the_path_that_was_checked() {
+    let root = std::env::temp_dir().join(format!("shifu-pane-path-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&root);
+    let (home, project, old_bin, new_bin) = (root.join("home"), root.join("project"), root.join("old-bin"), root.join("new-bin"));
+    fs::create_dir_all(&home).unwrap();
+    fs::create_dir_all(&project).unwrap();
+    let seen = root.join("seen");
+    let agent = format!("#!/bin/sh\nprintf '%s\\n' \"$PATH\" > '{}/'\"$(basename \"$0\")\"\nexec sleep 30\n", seen.display());
+    fs::create_dir_all(&seen).unwrap();
+    executable(&old_bin.join("old-agent"), &agent);
+    executable(&new_bin.join("new-agent"), &agent);
+    let socket = format!("shifu-pane-path-{}", std::process::id());
+    let new = |name: &str, bin: &std::path::Path| {
+        Command::new(env!("CARGO_BIN_EXE_shifu")).args(["new", name, project.to_str().unwrap()])
+            .env("SHIFU_HOME", &home).env("SHIFU_SOCKET", &socket).env("HOME", &root)
+            .env("PATH", format!("{}:/usr/bin:/bin", bin.display())).env("SHELL", "/bin/sh")
+            .env_remove("TMUX").env_remove("TMUX_PANE").env_remove("SHIFU_TMUX").output().unwrap()
+    };
+    let wait_for = |file: &std::path::Path| {
+        let end = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while !file.exists() {
+            assert!(std::time::Instant::now() < end, "{} never ran", file.display());
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        fs::read_to_string(file).unwrap()
+    };
+    let run = || -> Result<(), String> {
+        // The server starts with old-bin on its PATH.
+        let out = new("old-agent", &old_bin);
+        if !out.status.success() { return Err(format!("first new: {}", String::from_utf8_lossy(&out.stderr))); }
+        wait_for(&seen.join("old-agent"));
+        // From a shell without old-bin, old-agent is not there for the new pane: refused before anything is made.
+        let out = new("old-agent", &new_bin);
+        let err = String::from_utf8_lossy(&out.stderr).into_owned();
+        if out.status.success() || !err.contains("old-agent") || !err.contains("没有开新对话") {
+            return Err(format!("only on the server's PATH, yet: {err}"));
+        }
+        // A command on the caller's PATH runs with exactly that PATH.
+        let out = new("new-agent", &new_bin);
+        if !out.status.success() { return Err(format!("new-agent: {}", String::from_utf8_lossy(&out.stderr))); }
+        let path = wait_for(&seen.join("new-agent"));
+        if !path.starts_with(&format!("{}:", new_bin.display())) || path.contains("old-bin") {
+            return Err(format!("the pane's PATH was {path}"));
+        }
+        Ok(())
+    };
+    let result = run();
+    let records = fs::read_dir(home.join("agents")).map(|d| d.filter_map(|e| e.ok()).filter(|e| e.file_name().to_string_lossy().starts_with("old-agent")).count()).unwrap_or(0);
+    let _ = Command::new(shifu::tmux::find_tmux_bin()).args(["-L", &socket, "kill-server"]).output();
+    fs::remove_dir_all(&root).unwrap();
+    result.unwrap();
+    assert_eq!(records, 1, "only the first old-agent has a record");
 }

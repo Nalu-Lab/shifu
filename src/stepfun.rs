@@ -9,7 +9,7 @@ pub const MODELS: &str = include_str!("../integrations/stepfun/models.json");
 const EXTENSION: &str = include_str!("../integrations/stepfun/extension.mjs");
 
 pub fn runtime_path() -> PathBuf {
-    std::env::var_os("SHIFU_STEPFUN_RUNTIME").map(PathBuf::from).unwrap_or_else(|| {
+    std::env::var_os("SHIFU_STEPFUN_RUNTIME").filter(|p| !p.is_empty()).map(PathBuf::from).unwrap_or_else(|| {
         PathBuf::from(std::env::var_os("HOME").unwrap_or_default())
             .join(".local/share/shifu/stepfun/node_modules/@mariozechner/pi-coding-agent/dist/cli.js")
     })

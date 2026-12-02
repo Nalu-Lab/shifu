@@ -270,11 +270,16 @@ fn server_env_changes(vars: &[(String, String)]) -> (Vec<String>, Option<String>
     };
     let removed = vars.iter().map(|(k, _)| k).filter(|k| drop_var(k)).cloned().collect();
     let path = vars.iter().find(|(k, _)| k == "PATH").and_then(|(_, p)| {
-        let kept: Vec<&str> = p.split(':').filter(|d| !d.trim_end_matches('/').ends_with("/.orca/claude-agent-teams-bin")).collect();
-        let joined = kept.join(":");
+        let joined = without_orca_bin(p);
         (joined != *p).then_some(joined)
     });
     (removed, path)
+}
+
+/// `path` without Orca's tmux stand-in folder, as the server's PATH is started (`server_env_changes`). `shifu new`
+/// gives a new pane this of its own PATH, so what it checked is what the pane runs.
+pub fn without_orca_bin(path: &str) -> String {
+    path.split(':').filter(|d| !d.trim_end_matches('/').ends_with("/.orca/claude-agent-teams-bin")).collect::<Vec<_>>().join(":")
 }
 
 fn crossterm_size() -> std::io::Result<(u16, u16)> {
