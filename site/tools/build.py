@@ -7,7 +7,7 @@ Reads site/src/index.html and writes site/index.html (Chinese, the default) and 
 Standard library only; the output is plain static HTML that is committed, so hosting needs no build step.
 
 Release facts live here and nowhere else: change RELEASE (and DEMO after re-recording), rebuild, commit.
-Install steps and the permission-mode note come from docs/INSTALL.md and docs/INSTALL.en.md; the hero's permission
+Install steps and the permission-mode note come from docs/INSTALL.md (English) and docs/INSTALL.zh-CN.md; the hero's permission
 line comes from RELEASE["permission"] and must agree with that note (the build fails otherwise).
 scripts/release/check-docs.py checks that the committed pages match a fresh build and the release.
 """
@@ -66,7 +66,7 @@ SITE_URL = "https://shifu.yutailin.com"
 REPO = "https://github.com/Nalu-Lab/shifu"
 # -------------------------------------------------------------------------------------------------------------
 # Install steps and the permission-mode note are not written here or in src/index.html: they are read from
-# docs/INSTALL.md and docs/INSTALL.en.md, so the site and the install guide cannot drift apart.
+# docs/INSTALL.md and docs/INSTALL.zh-CN.md, so the site and the install guide cannot drift apart.
 # scripts/release/check-docs.py fails when the generated pages are stale or the facts disagree.
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -75,11 +75,11 @@ VOID = {"area", "base", "br", "col", "embed", "hr", "img", "input", "link", "met
 
 LANGS = {
     "zh": dict(out="index.html", html_lang="zh-CN", root="", other="en", other_lang="en", other_url="en/",
-               readme="README.md", privacy_anchor="#隐私", relay_doc="REMOTE-RELAY.md",
-               install="docs/INSTALL.md", option_a="### 方式 A", option_b="### 方式 B", copy="复制"),
+               readme="README.zh-CN.md", privacy_anchor="#隐私", relay_doc="REMOTE-RELAY.zh-CN.md",
+               install="docs/INSTALL.zh-CN.md", option_a="### 方式 A", option_b="### 方式 B", copy="复制"),
     "en": dict(out="en/index.html", html_lang="en", root="../", other="zh", other_lang="zh-CN", other_url="../",
-               readme="README.en.md", privacy_anchor="#privacy", relay_doc="REMOTE-RELAY.en.md",
-               install="docs/INSTALL.en.md", option_a="### Option A", option_b="### Option B", copy="Copy"),
+               readme="README.md", privacy_anchor="#privacy", relay_doc="REMOTE-RELAY.md",
+               install="docs/INSTALL.md", option_a="### Option A", option_b="### Option B", copy="Copy"),
 }
 
 
@@ -261,7 +261,7 @@ def code_block(body, lang, wrap=False, pre_id=None):
 
 
 def install_doc(lang):
-    """Reads the parts of docs/INSTALL(.en).md the site shows. Raises if the guide's shape changed."""
+    """Reads the parts of docs/INSTALL(.zh-CN).md the site shows. Raises if the guide's shape changed."""
     c = LANGS[lang]
     doc = open(os.path.join(REPO_ROOT, c["install"]), encoding="utf-8").read()
     perm = re.search(r"<!-- permission-mode[^>]*-->\n(.+?)\n<!-- /permission-mode -->", doc, re.S)

@@ -7,7 +7,7 @@
 Standard library only. Exits 1 and lists every problem when something disagrees; prints "ok" otherwise.
 
 Release preparation order this check expects: bump the version files, point RELEASE in site/tools/build.py and the
-README / docs/INSTALL*.md download links at the new tag, rebuild the site, commit, then push the tag.
+README*.md / docs/INSTALL*.md download links at the new tag, rebuild the site, commit, then push the tag.
 """
 import argparse
 import importlib.util
@@ -73,7 +73,7 @@ def check_versions(version):
             fail(f"{where}: version {v}, release is {version}")
 
 
-LINK_FILES = ["README.md", "README.en.md", "docs/INSTALL.md", "docs/INSTALL.en.md", "site/index.html", "site/en/index.html"]
+LINK_FILES = ["README.md", "README.zh-CN.md", "docs/INSTALL.md", "docs/INSTALL.zh-CN.md", "site/index.html", "site/en/index.html"]
 
 
 def check_links(tag):
@@ -86,18 +86,20 @@ def check_links(tag):
 
 
 def section(text, start, end):
+    """From start up to and including the first end after it."""
     a = text.index(start)
-    return text[a:text.index(end, a)]
+    return text[a:text.index(end, a) + len(end)]
 
 
 def check_install_texts():
-    """README's quick start must be the install guide's, word for word (links differ only by the docs/ prefix)."""
-    for readme, guide, head in [("README.md", "docs/INSTALL.md", "### 方式 A"), ("README.en.md", "docs/INSTALL.en.md", "### Option A")]:
+    """README's quick start must be the install guide's, word for word (links differ only by the docs/ prefix): from
+    Option A through the end of the folded "Use shifu in a terminal" block, the first </details>."""
+    for readme, guide, head in [("README.md", "docs/INSTALL.md", "### Option A"), ("README.zh-CN.md", "docs/INSTALL.zh-CN.md", "### 方式 A")]:
         try:
-            r = re.sub(r"\]\(docs/", "](", section(read(readme), head, "<details>"))
-            g = section(read(guide), head, "<details>")
+            r = re.sub(r"\]\(docs/", "](", section(read(readme), head, "</details>"))
+            g = section(read(guide), head, "</details>")
         except ValueError:
-            fail(f"{readme} / {guide}: '{head}' … '<details>' section not found")
+            fail(f"{readme} / {guide}: '{head}' … '</details>' section not found")
             continue
         if r.strip() != g.strip():
             fail(f"{readme}: install section differs from {guide}; copy it from the guide")
@@ -120,7 +122,7 @@ def app_bundles_cli(tag, use_tree):
 
 def check_cli_step(bundles, version):
     want = "optional" if bundles else "required"
-    for rel in ["docs/INSTALL.md", "docs/INSTALL.en.md"]:
+    for rel in ["docs/INSTALL.md", "docs/INSTALL.zh-CN.md"]:
         m = re.search(r"<!-- cli-step: (required|optional)\b", read(rel))
         if not m:
             fail(f"{rel}: missing the <!-- cli-step: required|optional --> marker")
