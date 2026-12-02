@@ -38,7 +38,7 @@ Works with **Claude Code · Codex · Kimi · CodeBuddy · Antigravity · opencod
 
 ## Quick start
 
-[Download the Apple Silicon preview](https://github.com/Nalu-Lab/shifu/releases/tag/remote-v0.4.14-preview.1), including the app, matching CLI and setup instructions. Ordinary sessions need no Rust; install tmux and sign into your agent separately (from 0.4.5 on Shifu carries its own tmux, and its first screen installs a missing agent with one click). The app carries its matching CLI, and on first open one short screen finds the agents and projects on this Mac: tick them and press Start. StepFun requires [Node/Pi and subscription-key setup](docs/STEPFUN.md#english).
+Download, copy to `~/Applications`, open, tick your projects and press Start: four steps to your first conversation. No Rust or tmux needed (the app carries its own tmux), and no need to install or sign in to an agent first: most agents install from the first-run screen; Claude and Codex can sign in from the first screen; other agents follow their own setup (StepFun and Qwen need an API key first, see the [StepFun](docs/STEPFUN.md#english) and [Qwen](docs/QWEN.md#english) guides). The window follows your system language.
 
 ### Option A: let your AI install it
 
@@ -46,42 +46,48 @@ Paste this into Claude Code or Codex:
 
 ```text
 Install Shifu (https://github.com/Nalu-Lab/shifu) for me. Read README.en.md and docs/INSTALL.en.md first.
-1. Confirm this is an Apple Silicon Mac. Check that tmux and my chosen agent are installed and signed in; tell me what is missing.
+1. Confirm this is an Apple Silicon Mac and check which agents I have installed. Do not install tmux (the app carries its own); a missing or signed-out agent needs nothing up front: most agents install from Shifu's first screen; Claude and Codex can sign in from the first screen; other agents follow their own setup (StepFun and Qwen need an API key first, see their guides).
 2. Download the ZIP and SHA256SUMS from release remote-v0.4.14-preview.1 (https://github.com/Nalu-Lab/shifu/releases/tag/remote-v0.4.14-preview.1), not any other release. Verify the download and extracted-file checksums. Use the packaged app and CLI by default; do not install Rust or build from source.
-3. Follow the package instructions: put Shifu.app in ~/Applications. The app carries its matching CLI for conversation status, notifications and the project manager, so nothing else is needed. Ask me whether I want shifu in a terminal; if so, install the package's bin/shifu to ~/.cargo/bin/shifu, add ~/.cargo/bin to the current shell PATH, verify shifu --help, and explain the full-path option for new terminals. For an existing installation, explain the brief quit needed for the upgrade and preserve the old app, CLI and sessions. Do not overwrite a running app.
+3. Follow the package instructions: copy (do not move) Shifu.app into ~/Applications (create the folder if it does not exist) and keep the extracted folder. The app carries its matching CLI for conversation status, notifications and the project manager, so nothing else is needed. Ask me whether I want shifu in a terminal; if so, install the package's bin/shifu to ~/.cargo/bin/shifu, add ~/.cargo/bin to the current shell PATH, verify shifu --help, and explain the full-path option for new terminals. For an existing installation, explain the brief quit needed for the upgrade and preserve the old app, CLI and sessions. Do not overwrite a running app.
 4. Tell me that the package is notarized by Apple, so macOS only asks once whether to open it, and that: Before your first conversation, Shifu asks once how agents may act, with Agent's own settings preselected; change it any time under Permissions in the new-task form. Leave system security prompts to me. Configure StepFun, computer use, a remote relay or background follow-up only if I request them.
 5. When it opens, the first screen finds agents and projects: let me tick the projects and decide on the No confirmation switch (off by default, which is Agent's own settings) before pressing Start. On the first Codex launch, let me review its hooks before deciding whether to trust them.
 ```
 
 ### Option B: install it yourself
 
-1. Download the ZIP and `SHA256SUMS` from the same release. Run `shasum -a 256 -c SHA256SUMS` in the download directory before extracting.
-2. For an existing installation, quit it and back up the old app and CLI first. The app carries its matching CLI (`Shifu.app/Contents/Resources/bin/shifu`) for conversation status, notifications and the project manager; the CLI install commands below are only for using `shifu` in a terminal (tmux is still needed up to 0.4.4). In the extracted package directory, verify its contents, then install the CLI:
+1. Download the ZIP and `SHA256SUMS` from [release remote-v0.4.14-preview.1](https://github.com/Nalu-Lab/shifu/releases/tag/remote-v0.4.14-preview.1). In the download folder, run `shasum -a 256 -c SHA256SUMS` and extract the ZIP once it says `OK`.
+2. **Copy** (do not move) `Shifu.app` to `~/Applications`: select it in Finder and press ⌘C, then ⌘V in `~/Applications`; or run `ditto Shifu.app ~/Applications/Shifu.app` in the extracted folder. If that folder does not exist yet, create it: `mkdir -p ~/Applications`, or press ⇧⌘H in Finder to open your home folder and make a new folder named `Applications`. Keep the extracted folder: installing the optional terminal `shifu` verifies all of it.
+3. Open Shifu. The package is notarized by Apple, so macOS asks only once whether to open it.
+4. The first screen finds the agents and projects on this Mac: tick your projects and press Start to get one task per project, with the first conversation open. If an agent is missing, press Install on that screen to run its installer in a Shifu terminal tab (agents installed with npm need Node.js first; a few only have an install link); Claude and Codex can sign in from the first screen with Sign In; other agents follow their own setup (StepFun and Qwen need an API key first, see the [StepFun](docs/STEPFUN.md#english) and [Qwen](docs/QWEN.md#english) guides). Or press Skip and use Add Project on the empty page later.
 
-   Verify on its own first, and continue only when every line says `OK`:
+- Why your own `~/Applications` rather than `/Applications`: the app updates itself in place, and in `/Applications` an update may ask for an administrator password; a separately installed terminal `shifu` also looks in `~/Applications/Shifu.app` for the remote gateway.
+- Codex asks you to review its hooks on first launch; read them before deciding whether to trust them.
+- Shifu → Setup Checklist… shows what is missing at any time. [Remote setup and pairing](docs/REMOTE-RELAY.en.md) is only for connecting another Mac.
 
-   ```bash
-   shasum -a 256 -c SHA256SUMS
-   ```
+### Use shifu in a terminal (optional)
 
-   Then install the CLI. This block verifies again and changes nothing if verification fails; an existing `web` folder is renamed as a backup, not deleted:
+The app carries its matching CLI (`Shifu.app/Contents/Resources/bin/shifu`) for conversation status, notifications and the project manager, so nothing else is needed. Install a copy only to type `shifu` in a terminal, from the extracted package folder; the folder must be complete (`Shifu.app` copied out, not moved) for the checksum below to pass.
 
-   ```bash
-   shasum -a 256 -c SHA256SUMS && (
-     set -e
-     mkdir -p "$HOME/Applications" "$HOME/.cargo/bin"
-     install -m 755 bin/shifu "$HOME/.cargo/bin/shifu"
-     if [ -e "$HOME/.cargo/bin/web" ]; then mv "$HOME/.cargo/bin/web" "$HOME/.cargo/bin/web.before-$(date +%Y%m%d%H%M%S)"; fi
-     ditto bin/web "$HOME/.cargo/bin/web"   # runtime for shifu web
-   )
-   export PATH="$HOME/.cargo/bin:$PATH"
-   brew install tmux   # Skip if tmux is already installed; not needed from 0.4.5 on
-   ```
+Verify on its own first, and continue only when every line says `OK`:
 
-3. After successful verification, move `Shifu.app` to `~/Applications`. Open it: the first screen finds your installed agents and projects; tick the projects and press Start to open your first conversation (or press Skip and use Add Project on the empty page later). Use [remote setup and pairing](docs/REMOTE-RELAY.en.md) only when connecting another Mac.
+```bash
+shasum -a 256 -c SHA256SUMS
+```
 
-- The app is signed with Apple's Developer ID and notarized; coming from 0.4.6 or earlier, the Computer Use helper needs Accessibility and Screen Recording granted once more.
-- Codex asks you to review its hooks on first launch; read them before deciding whether to trust them. Keeping the CLI installation path avoids repeating setup.
+Then install the CLI. This block verifies again and changes nothing if verification fails; an existing `web` folder is renamed as a backup, not deleted:
+
+```bash
+shasum -a 256 -c SHA256SUMS && (
+  set -e
+  mkdir -p "$HOME/.cargo/bin"
+  install -m 755 bin/shifu "$HOME/.cargo/bin/shifu"
+  if [ -e "$HOME/.cargo/bin/web" ]; then mv "$HOME/.cargo/bin/web" "$HOME/.cargo/bin/web.before-$(date +%Y%m%d%H%M%S)"; fi
+  ditto bin/web "$HOME/.cargo/bin/web"   # runtime for shifu web
+)
+export PATH="$HOME/.cargo/bin:$PATH"
+```
+
+- The terminal CLI uses your own tmux if you have one, otherwise the one inside `Shifu.app`; nothing to install.
 - The PATH command applies to the current terminal. In a new terminal without that PATH setting, use `"$HOME/.cargo/bin/shifu"` or add that directory to your shell configuration.
 - CLI only: `shifu` opens the workbench, `shifu new claude ~/proj` starts an agent, `shifu ls` lists sessions, `shifu agents` shows which agent CLIs this Mac has (add your own CLI in `~/.shifu/app/agents.json`, see [docs/AGENTS.md](docs/AGENTS.md)), and `shifu jump` opens a waiting conversation.
 
@@ -103,7 +109,7 @@ npm run build:desktop -- --debug
 
 ### Upgrading
 
-From 0.4.4 on, Shifu updates itself: Shifu → Check for Updates…, plus a quiet check once a day after opening; Update and Restart does the rest while agent conversations keep running in tmux. The CLI inside the app and an installed Computer Use helper come along. 0.4.3 and earlier need one last manual download (Option B above), then update in the app from then on. See [Upgrading in the install guide](docs/INSTALL.en.md#upgrading).
+From 0.4.4 on, Shifu updates itself: Shifu → Check for Updates…, plus a quiet check once a day after opening; Update and Restart does the rest while agent conversations keep running in tmux. The CLI inside the app and an installed Computer Use helper come along. 0.4.3 and earlier need one last manual download (Option B above), then update in the app from then on; 0.4.4 and earlier also need tmux installed separately, which the app carries from 0.4.5 on. Coming from 0.4.6 or earlier, the Computer Use helper needs Accessibility and Screen Recording granted once more. See [Upgrading in the install guide](docs/INSTALL.en.md#upgrading).
 
 ## How it works
 

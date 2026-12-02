@@ -59,8 +59,7 @@ DEMO_NOTE = {
     },
     "overlays": {"zh": "视频里的通知横幅和按键提示是后期叠加的示意。",
                  "en": " The notification banner and key hints in the video are added overlays."},
-    "tail": {"zh": "", "en": " Apart from the menus, the first-run screen and the new-task form, the app's labels "
-                             "are in Chinese for now."},
+    "tail": {"zh": "", "en": ""},
 }
 # Canonical, hreflang and og:image are absolute under this address.
 SITE_URL = "https://shifu.yutailin.com"
