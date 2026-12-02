@@ -148,6 +148,9 @@ class AutopilotTests(unittest.TestCase):
     def tearDown(self):
         if getattr(self, "background", False):
             self.run_control("--stop")
+            # A slow controller can still be stopping when the CLI returns.
+            with autopilot.run_lock(Path(self.raw["state_path"] + ".lock"), wait_seconds=10):
+                pass
         self.temp.cleanup()
 
     def save_control(self):
@@ -440,6 +443,20 @@ class AutopilotTests(unittest.TestCase):
         state = json.loads((self.root / "run/state.json").read_text())
         self.assertFalse(state["supervisor"]["user_guard"]["stopped"])
         self.assertEqual(len(self.rows("sends.jsonl")), 1)
+
+    def test_stopped_status_is_published_after_the_final_event(self):
+        controller = autopilot.Autopilot(autopilot.Config(self.raw), quiet=True)
+        controller.config.stop_path.touch()
+        emit = controller.emit
+
+        def observe_shutdown(*args, **kwargs):
+            self.assertEqual(autopilot.controller_status(controller)["status"], "running")
+            return emit(*args, **kwargs)
+
+        with patch.object(controller, "emit", side_effect=observe_shutdown) as final_event:
+            controller.run()
+        final_event.assert_called_once()
+        self.assertEqual(autopilot.controller_status(controller)["status"], "stopped")
 
     def test_concurrent_starts_share_the_one_background_process(self):
         self.record["status"] = "running"

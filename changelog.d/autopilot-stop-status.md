@@ -1,0 +1,2 @@
+- Autopilot now reports `stopped` after it finishes writing the final event, so callers can safely clean up the run directory.
+- Autopilot 现在会在写完最后一条事件后报告 `stopped`，调用方此时可以安全地清理运行目录。

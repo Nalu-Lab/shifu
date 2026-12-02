@@ -1425,10 +1425,11 @@ class Autopilot:
                 self.publish_progress(scope, stopped=True)
             if self.state["agents"] or self.state_path.exists():
                 self.save()
-            runtime.update(status="stopped", stop_reason=stop_reason, finished_at=datetime.now(timezone.utc).isoformat())
-            write_json(self.runtime_path, runtime)
             if self.stopped():
                 self.emit(None, "done", "controller stopped; no new dispatch", stopped=True)
+            # Callers may remove the run directory as soon as they observe stopped.
+            runtime.update(status="stopped", stop_reason=stop_reason, finished_at=datetime.now(timezone.utc).isoformat())
+            write_json(self.runtime_path, runtime)
 
 
 def controller_status(controller):
