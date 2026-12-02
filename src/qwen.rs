@@ -59,8 +59,13 @@ fn key_from_env_file() -> Option<String> {
     None
 }
 
+/// The Qwen Code program `shifu qwen` runs: `SHIFU_QWEN_BIN` (a path or a command name) when set, else `qwen`.
+pub fn program() -> std::ffi::OsString {
+    std::env::var_os("SHIFU_QWEN_BIN").filter(|p| !p.is_empty()).unwrap_or_else(|| "qwen".into())
+}
+
 pub fn run(args: &[String]) -> Res<()> {
-    let program = std::env::var_os("SHIFU_QWEN_BIN").unwrap_or_else(|| "qwen".into());
+    let program = program();
     if args.len() == 1 && matches!(args[0].as_str(), "--help" | "-h" | "--version" | "-v") {
         let mut cmd = Command::new(program);
         cmd.args(args);

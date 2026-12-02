@@ -33,9 +33,9 @@ fn new_with_an_uninstalled_agent_says_how_to_install_it_and_creates_nothing() {
     let err = String::from_utf8_lossy(&out.stderr);
     assert!(!out.status.success() && err.contains("no-such-agent-xyz"), "{err}");
 
-    // Only looked at (whether this is the app's tmux server), never asked to start anything.
+    // Only looked at (whether this is the app's tmux server, the PATH a running server would give), never asked to start anything.
     let calls = fs::read_to_string(root.join("tmux-calls")).unwrap_or_default();
-    assert!(calls.lines().all(|l| l.contains("show-options")), "{calls}");
+    assert!(calls.lines().all(|l| l.contains("show-options") || l.contains("show-environment")), "{calls}");
     let left: Vec<_> = fs::read_dir(&home).unwrap().filter_map(|e| e.ok()).map(|e| e.file_name()).collect();
     assert!(left.is_empty(), "something was written into the home: {left:?}");
     let ls = Command::new(env!("CARGO_BIN_EXE_shifu")).arg("ls").env("SHIFU_HOME", &home).env("SHIFU_SOCKET", "isolated-missing-agent")
@@ -78,5 +78,99 @@ fn status_right_after_new_shows_the_terminal_workbench_s_conversation() {
     // A home set on purpose (an agent inside the app) answers for itself.
     let text = status(Some(&app));
     assert!(text.contains("No conversations") && !text.contains("codex-project"), "{text}");
+    fs::remove_dir_all(&root).unwrap();
+}
+
+fn executable(path: &std::path::Path, body: &str) {
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    fs::write(path, body).unwrap();
+    fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+}
+
+/// What 0.4.14 launched must still launch, and what cannot start must still say so first (review of #287): relative
+/// PATH entries are the project's, Qwen's `SHIFU_QWEN_BIN` may be a command name, StepFun needs its runtime, and an
+/// npm install into the user prefix needs that prefix on PATH. tmux is a stub that fails to start anything, so a
+/// launch that went ahead ends in a tmux error, not in "not found".
+#[test]
+fn the_preflight_follows_what_the_launch_would_run() {
+    let root = std::env::temp_dir().join(format!("shifu-preflight-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&root);
+    let (home, bin, project) = (root.join("home"), root.join("bin"), root.join("project"));
+    fs::create_dir_all(&home).unwrap();
+    executable(&project.join("bin/review-agent"), "#!/bin/sh\n");
+    executable(&bin.join("qwen-private"), "#!/bin/sh\n");
+    executable(&bin.join("node"), "#!/bin/sh\n");
+    executable(&bin.join("npm"), "#!/bin/sh\n");
+    let tmux = root.join("tmux");
+    executable(&tmux, "#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"$SHIFU_HOME/../tmux-calls\"\nexit 1\n");
+    let new = |agent: &str, path: &str, extra: &[(&str, &str)]| {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_shifu"));
+        cmd.args(["new", agent, project.to_str().unwrap()])
+            .env("SHIFU_HOME", &home).env("SHIFU_SOCKET", "isolated-preflight").env("SHIFU_TMUX", &tmux)
+            .env("HOME", &root).env("PATH", path).env_remove("TMUX").env_remove("TMUX_PANE")
+            .env_remove("SHIFU_QWEN_BIN").env_remove("SHIFU_INSTALL_CODEX").env_remove("NPM_CONFIG_PREFIX").env_remove("npm_config_prefix");
+        for (k, v) in extra { cmd.env(k, v); }
+        let out = cmd.output().unwrap();
+        assert!(!out.status.success(), "the stub tmux starts nothing");
+        String::from_utf8_lossy(&out.stderr).into_owned()
+    };
+    // Past the preflight, the launch takes the start lock and looks at the server's panes.
+    let started = || fs::read_to_string(root.join("tmux-calls")).unwrap_or_default().lines().any(|l| !l.contains("show-"));
+    let bin_path = bin.to_str().unwrap();
+
+    let err = new("review-agent", "bin", &[]);
+    assert!(!err.contains("没找到") && started(), "a relative PATH entry is the project's: {err}");
+    let _ = fs::remove_file(root.join("tmux-calls"));
+    let err = new("qwen", bin_path, &[("SHIFU_QWEN_BIN", "qwen-private")]);
+    assert!(!err.contains("没找到") && started(), "SHIFU_QWEN_BIN as a command name: {err}");
+    let _ = fs::remove_file(root.join("tmux-calls"));
+
+    let err = new("stepfun", bin_path, &[("SHIFU_STEPFUN_RUNTIME", root.join("no-runtime/cli.js").to_str().unwrap())]);
+    assert!(err.contains("StepFun") && err.contains("integrations/stepfun/README.md") && err.contains("没有开新对话"), "{err}");
+    assert!(!started(), "StepFun without its runtime started something");
+    let err = new("codex", bin_path, &[("NPM_CONFIG_PREFIX", "/usr/shifu-no-such-prefix")]);
+    assert!(err.contains("npm install -g --prefix ~/.npm-global @openai/codex"), "{err}");
+    assert!(err.contains("export PATH=\"$HOME/.npm-global/bin:$PATH\""), "the user prefix's bin goes on PATH: {err}");
+    assert!(!started());
+    let left: Vec<_> = fs::read_dir(home.join("agents")).map(|d| d.filter_map(|e| e.ok()).map(|e| e.file_name())
+        .filter(|n| !n.to_string_lossy().starts_with('.')).collect()).unwrap_or_default();
+    assert!(left.is_empty(), "a record was left behind: {left:?}");
+    fs::remove_dir_all(&root).unwrap();
+}
+
+/// The terminal workbench's list is extra: a stuck one never holds back the app's, and one that cannot be read is
+/// said so (exit 0, as when the app part works), never shown as "No conversations in Shifu" alone.
+#[test]
+fn status_bounds_and_names_an_unavailable_terminal_list() {
+    let root = std::env::temp_dir().join(format!("shifu-status-bounded-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&root);
+    let (terminal, app) = (root.join(".shifu"), root.join(".shifu/app"));
+    fs::create_dir_all(terminal.join("agents")).unwrap();
+    fs::create_dir_all(app.join("agents")).unwrap();
+    fs::write(app.join("settings.json"), r#"{"language":"en"}"#).unwrap();
+    let record = |name: &str, pane: Option<&str>| serde_json::json!({
+        "name":name, "kind":"codex", "command":"codex", "cwd":"/tmp/project", "created_at":100,
+        "status":"idle", "status_since":100, "window_id":pane.map(|_| "@1"), "pane_id":pane, "session_id":null, "last_message":null
+    }).to_string();
+    fs::write(app.join("agents/codex-app.json"), record("codex-app", None)).unwrap();
+    // The terminal's server answers only after 20 s; the app's at once.
+    fs::write(terminal.join("agents/codex-term.json"), record("codex-term", Some("%9"))).unwrap();
+    let tmux = root.join("tmux");
+    executable(&tmux, "#!/bin/sh\ncase \" $* \" in *\" -L shifu \"*) sleep 20 ;; esac\nexit 1\n");
+    let status = || {
+        let started = std::time::Instant::now();
+        let out = Command::new(env!("CARGO_BIN_EXE_shifu")).arg("status").env("HOME", &root).env("SHIFU_TMUX", &tmux)
+            .env_remove("SHIFU_HOME").env_remove("SHIFU_SOCKET").env_remove("TMUX").env_remove("TMUX_PANE").output().unwrap();
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        (String::from_utf8(out.stdout).unwrap(), started.elapsed())
+    };
+    let (text, took) = status();
+    assert!(took < std::time::Duration::from_secs(5), "status waited {took:?} for the terminal workbench");
+    assert!(text.contains("[codex-app]") && text.contains("could not be listed") && !text.contains("codex-term"), "{text}");
+
+    fs::remove_dir_all(app.join("agents")).unwrap();
+    fs::write(terminal.join("agents/codex-term.json"), "{not json").unwrap();
+    let (text, _) = status();
+    assert!(text.contains("In the terminal workbench") && text.contains("could not be read"), "{text}");
     fs::remove_dir_all(&root).unwrap();
 }
