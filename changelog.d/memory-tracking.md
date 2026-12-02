@@ -1,6 +1,0 @@
-- 进程监控和侧栏悬停会显示每个对话占的内存（它自己加上它开的 node、MCP 服务、浏览器等子进程）；`shifu status` 每个对话后面也有内存，`--json` 多了 `memory` 字段，本机内存紧张时末尾加一行本机内存和交换的情况。
-- Each conversation's memory (itself plus the node, MCP servers, browsers and other processes it started) shows in the process monitor and on hover in the sidebar; `shifu status` lists it after each conversation, `--json` gains a `memory` field, and a line on the Mac's memory and swap is added when memory is tight.
-- 本机内存紧张或告急时，右下角的本机内存会变色并写明「内存紧张」「内存告急」，悬停能看到交换用了多少。
-- When the Mac's memory is tight or critical, the Mac figure at the lower right changes colour and says Memory tight or Memory critical; hovering shows how much swap is used.
-- 内存一紧张（在 macOS 自己弹「应用程序内存不足」之前）Shifu 会发一条通知，列出最占内存的三个对话，点通知会打开进程监控，看每个对话占多少；之后要等内存恢复正常十分钟才会再提醒。
-- When memory gets tight (before macOS's own "out of application memory" dialog), Shifu sends one notification naming the three biggest conversations; clicking it opens the process monitor to see what each conversation uses; it warns again only after memory has been normal for ten minutes.

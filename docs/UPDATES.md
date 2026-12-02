@@ -2,6 +2,19 @@
 
 [Back to Shifu](../README.md)　[中文](#中文)
 
+## 0.4.15 preview · December 1, 2026
+
+- Agents install without Node.js: on a Mac without Node, one click on Install for Codex, Gemini CLI, Qwen Code, CodeBuddy, opencode or Pi first downloads the official Node.js LTS from nodejs.org (checksum verified) into `~/.shifu/runtime`, then installs the agent with it. No admin password, and nothing changes in the system, Homebrew or your npm config; a Node or agent you installed yourself still comes first. StepFun gains an Install button too. The Setup Checklist shows the version with Update and Remove, and the CLI has `shifu node install|update|remove|status`.
+- Pick the language yourself: Shifu → Language and the Appearance panel offer Follow the Mac / English / 中文, one choice for the window, menus, notifications, the `shifu` CLI, the guidance new conversations get and the remote gateway. The window, menus and notifications switch when Shifu restarts (the panel offers it; agent conversations keep running); a running remote gateway switches when it restarts.
+- Memory you can see: each conversation's memory (with the node, MCP servers and browsers it started) shows in the process monitor, on hover in the sidebar and in `shifu status` (`memory` in `--json`). When the Mac's memory gets tight, the figure at the lower right changes colour, and before macOS's own "out of application memory" dialog Shifu sends one notification naming the three biggest conversations; clicking it opens the process monitor.
+- A simpler first screen: only the most recently changed project is ticked (it was five), so Start opens one task with one agent instead of repeating each agent's first-run setup five times. It says when no project was found or the search stopped early, what to do next, and why Start is greyed out; the folder search button names every folder it opens.
+- The `shifu` CLI speaks the Mac's language even before the app has been opened (from the terminal's locale, then the Mac's preferred language). `shifu new <agent>` checks the agent's command first: if it is missing, it says which command and how to install it instead of opening a conversation that exits at once. `shifu status` also lists the terminal workbench's conversations, and the `shifu agents` table follows the language.
+- On GitHub, the README, install guide and remote-relay guide now open in English (Chinese in `README.zh-CN.md`, `docs/INSTALL.zh-CN.md` and `docs/REMOTE-RELAY.zh-CN.md`). The website still serves Chinese at `/` and English at `/en/`; both, like the README and install guide, have a four-step quick start.
+- On file systems with coarse timestamps, a message queued right after an inbox scan is picked up on the next poll instead of waiting for the one-minute recheck.
+- 0.4.4 and later can update to this version from inside the app. From 0.4.7 on the signature is the same and every permission is kept; coming from 0.4.4–0.4.6, turn Accessibility and Screen Recording back on for the Computer Use helper in System Settings → Privacy & Security, and macOS may ask again for folders such as Desktop. If the prompts keep coming, see [macOS permissions across updates](MACOS-PERMISSIONS.md).
+
+Built by GitHub from the public source, signed with Apple's Developer ID and notarized by Apple; see BUILD-INFO.json in the package.
+
 ## 0.4.14 preview · December 1, 2026
 
 0.4.13 was not published on its own, so this version includes all of it too (more of the CLI in English, long queued messages saved to a file, `shifu remote` using the app's own gateway; details under 0.4.13).
@@ -288,6 +301,19 @@ Finder standalone rename editors can now be observed, edited and committed; veri
 ## 中文
 
 [回到 Shifu](../README.zh-CN.md)
+
+### 0.4.15 预发布 · 2026-12-01
+
+- 没有 Node.js 也能装 Agent：在没装 Node 的 Mac 上点 Codex、Gemini CLI、Qwen Code、CodeBuddy、opencode 或 Pi 的「安装」，Shifu 先从 nodejs.org 下载官方 LTS 版 Node.js（核对校验值）放进 `~/.shifu/runtime`，再用它装 Agent。不用管理员密码，不动系统、Homebrew 和你的 npm 设置；你自己装的 Node 和 Agent 仍然优先。StepFun 也有了「安装」按钮。「准备情况」显示它的版本，可更新、移除；命令行是 `shifu node install|update|remove|status`。
+- 语言可以自己选：菜单「Shifu → 语言」和「外观…」里有「跟随 Mac / English / 中文」，选一次，窗口、菜单、通知、`shifu` 命令行、新对话收到的说明和远程入口都用它。窗口、菜单和通知在 Shifu 重启后换语言（面板里可以直接重启，Agent 对话不受影响）；正在运行的远程入口重启后才换。
+- 内存看得见：进程监控、侧栏悬停和 `shifu status` 都显示每个对话占的内存（连同它开的 node、MCP 服务、浏览器等；`--json` 里是 `memory`）。本机内存紧张时右下角的内存变色，并在 macOS 弹「应用程序内存不足」之前发一条通知，列出最占内存的三个对话，点它打开进程监控。
+- 第一屏更简单：只默认勾上最近改过的 1 个项目（原来是 5 个），点「开始」只开一个任务、一个 Agent，不会让 Agent 自己的首次设置重复 5 遍。没找到项目或查找没找完时会说明，并说下一步；「开始」灰着时旁边写原因；查找受保护文件夹的按钮写出它会找的每一个。
+- 还没打开过 App 时，`shifu` 命令行也说这台 Mac 的语言（先看终端的语言环境，再看 Mac 的首选语言）。`shifu new <Agent>` 先检查 Agent 的命令：没装时直接说哪个命令没找到、怎么装，不再开出一个马上退出的对话。`shifu status` 也列出终端工作台里的对话，`shifu agents` 的表格跟着语言走。
+- GitHub 上的 README、安装说明和远程中继说明默认打开英文版（中文版是 `README.zh-CN.md`、`docs/INSTALL.zh-CN.md` 和 `docs/REMOTE-RELAY.zh-CN.md`）。网站照旧：`/` 是中文，`/en/` 是英文；两种语言的网站和 README、安装说明一样，快速开始都缩成四步。
+- 在文件时间精度较粗的文件系统上，收件箱刚查过就排进来的消息会在下一次轮询送达，不再等一分钟后的复查。
+- 0.4.4 及之后的版本可以在 App 里直接更新到这一版。从 0.4.7 起签名相同，授权全部保留；从 0.4.4–0.4.6 更新过来时，Computer Use 助手要在「系统设置 → 隐私与安全性」里重新打开「辅助功能」和「屏幕录制」，macOS 也可能再问一次桌面等文件夹的访问；反复弹出时见 [macOS 权限说明](MACOS-PERMISSIONS.md)。
+
+本包由 GitHub 云端从公开源码构建，用 Apple 开发者证书签名并经 Apple 公证；构建来源见包内 BUILD-INFO.json。
 
 ### 0.4.14 预发布 · 2026-12-01
 

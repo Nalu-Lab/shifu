@@ -1,8 +1,0 @@
-- 第一次打开的引导只默认勾上最近改过的 1 个项目（原来是 5 个），点「开始」只开一个任务、一个 Agent，不会让每个 Agent 自己的第一次设置（主题、登录、信任这个文件夹）重复 5 遍；其他项目照列，可以再勾。
-- The first-run guide now pre-ticks only the most recently changed project (it was five), so Start opens one task with one agent instead of repeating each agent's own first run (theme, sign-in, "trust this folder") five times; the other projects stay listed to tick.
-- 查找受保护文件夹的按钮写出它会找的每一个，如「查找桌面、文稿和下载」：原来只写「桌面和文稿」，却也会找「下载」，多一次 macOS 弹窗。
-- The button that searches the protected folders now names each one it opens, e.g. "Search Desktop, Documents & Downloads": it said "Desktop & Documents" but also searched Downloads, one more macOS prompt.
-- 一个项目都没找到时，引导写明没找到，并说下一步：查找桌面、文稿和下载，或选一个文件夹；查找因超时没找完时说「没找完就停了」，而不是「没找到」，列出了一些项目时也提醒可能还有没列出的；「开始」灰着时旁边写原因，比如需要先装一个 Agent，或还没勾选项目。
-- When no project is found, the guide says so and what to do next: search Desktop, Documents & Downloads, or choose a folder. A search that ran out of time says it stopped early rather than that nothing was found, and a partial list notes that some projects may be missing. A greyed-out Start says why next to it, e.g. no agent installed yet or no project ticked.
-- 引导标题下多了一行：Shifu 在你的项目里运行编程 Agent，「开始」用选中的 Agent 打开勾选的项目，何时问你由各 Agent 自己的设置决定，以后都能改。
-- The guide has one line under its title: Shifu runs coding agents in your projects, and Start opens the ticked project with the chosen agent, whose own settings decide when it asks you; all of it can be changed later.
