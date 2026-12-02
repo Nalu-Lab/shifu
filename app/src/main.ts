@@ -37,6 +37,8 @@ import {
   pmOpen,
   rolesGet,
   rolesSet,
+  botsDir,
+  roleRefresh,
   dailyDir,
   dailyOpen,
   fullscreenInset,
@@ -74,7 +76,7 @@ import { closeMenu } from "./menu";
 import { waitForVerdict } from "./jev";
 import { currentlyNeeding, nextNotices, type Notice, type Notified, staleNotices } from "./notify";
 import { closeNewPopover, currentDefaultKind, showAddAgentPopover, showNewTaskPopover } from "./newpopover";
-import { shouldShowGuide, showGuide } from "./onboarding";
+import { WELCOME_GUIDE, shouldShowGuide, showGuide } from "./onboarding";
 import { ensurePermissionsChosen } from "./permissions";
 import { setSetupTabOpener, setupReady, showSetupChecklist } from "./setupcheck";
 import { startPtyBus } from "./ptybus";
@@ -114,7 +116,7 @@ import {
   setWindowFocused,
   subscribe,
 } from "./store";
-import { type TaskFile, newTaskFolders, newTaskPreselect, ownTasks, runningMember, taskOfAgent } from "./tasks";
+import { type TaskFile, isOwnedDir, newTaskFolders, newTaskPreselect, ownershipKnown, ownTasks, runningMember, taskOfAgent } from "./tasks";
 import { loadWaitingSeen, WAITING_SEEN_KEY } from "./waitingseen";
 
 const PINNED_TASKS_KEY = "shifu.pinnedTasks";
@@ -315,6 +317,9 @@ async function main() {
     const dir = await ROLES[role].dir();
     const running = getTasks().find((t) => t.project === dir && t.agents.length > 0);
     if (running) {
+      // Its Shifu-made instructions follow the current language and version (the user's edits stay); starting it
+      // does the same. A failure is reported and the conversation still opens.
+      await roleRefresh(role).catch(reportError);
       await openSidebarTask(running.id);
       return;
     }
@@ -369,11 +374,13 @@ async function main() {
   /** New Task, from the sidebar's "+", ⌘N or a project row's "+" (`project`). It never starts in a pinned role's or
    *  bot's own folder: after the 项目经理 was opened it takes the user's newest project, or asks for one (#313). */
   const requestNewTask = (anchor: HTMLElement, project?: string) => {
-    const internal = sidebar.internalDirs();
+    const owned = sidebar.ownedDirs();
+    // While Shifu's own folders are not known, nothing is offered that could be one: the user picks a folder.
+    const known = ownershipKnown(owned);
     void showNewTaskPopover(anchor, {
-      projects: newTaskFolders(getTasks(), getProjectOrder(), getPickedFolders(), internal),
-      preselect: project ?? newTaskPreselect(getCurrentTask()?.project, getTasks(), internal),
-      exclude: internal,
+      projects: known ? newTaskFolders(getTasks(), getProjectOrder(), getPickedFolders(), owned) : [],
+      preselect: project ?? newTaskPreselect(getCurrentTask()?.project, getTasks(), owned),
+      exclude: (dir) => !known || isOwnedDir(dir, owned),
       create: createTask,
     });
   };
@@ -416,7 +423,7 @@ async function main() {
       void openRole(role, anchor).catch(reportError);
     },
     repickRole: (role) => localStorage.removeItem(ROLES[role].kindKey),
-    saveRoles: (roles) => void rolesSet(roles).catch(reportError),
+    saveRoles: rolesSet,
     listBots: botList,
     joinBot: botJoin,
     leaveBot: botLeave,
@@ -447,12 +454,14 @@ async function main() {
   // The roles' folders are only named here, not made (that waits until a role is opened). Awaited: the first-run
   // guide below leaves their tasks out. Preview mocks answer unknown commands with null; the 每日分析 row then
   // stays hidden.
-  const [pmPath, dailyPath] = await Promise.all([pmDir(), dailyDir()].map((dir) => dir.catch((e) => {
+  // Bots are told by their folder under `<home>/bots`, not by their profiles, which may fail to load.
+  const [pmPath, dailyPath, botsPath] = await Promise.all([pmDir(), dailyDir(), botsDir()].map((dir) => dir.catch((e) => {
     reportError(e);
     return null;
   })));
   if (pmPath) sidebar.setRoleDir("pm", pmPath);
   if (dailyPath) sidebar.setRoleDir("daily", dailyPath);
+  if (botsPath) sidebar.setBotsRoot(botsPath);
   const guideDone = await guideDoneGet().catch(() => true);
   // 我的 Bot's pinned roles: as saved, or decided once from what an earlier version left (roles.ts, #313).
   const roleState = await rolesGet().catch((e) => {
@@ -467,9 +476,8 @@ async function main() {
       present: roleState?.present ?? [],
       hiddenRaw: storedItem(HIDDEN_ROLES_KEY),
     });
-    sidebar.setShownRoles(shown);
-    // Saved only when the backend answered (a preview has none).
-    if (roleState) void rolesSet(shown).catch(reportError);
+    // Saved only when the backend answered (a preview has none), ahead of any change made in the sidebar.
+    sidebar.setShownRoles(shown, roleState !== null);
   }
   const body = document.createElement("div");
   body.className = "app-body";
@@ -676,7 +684,10 @@ async function main() {
   if (file.current) await showTask(file.current);
   // First open: the one-screen guide (docs/ONBOARDING.md, 第 3 阶段). A failed read shows nothing. Only the
   // user's own tasks count: having opened the 项目经理 or a bot does not make it a returning start (#313).
-  if (shouldShowGuide(ownTasks(file.tasks, sidebar.internalDirs()).length, guideDone)) showGuide(createTasks);
+  // While which folders are Shifu's own is not known, no task counts (`ownershipKnown`).
+  const owned = sidebar.ownedDirs();
+  const ownCount = ownershipKnown(owned) ? ownTasks(file.tasks, owned).length : 0;
+  if (shouldShowGuide(ownCount, guideDone)) showGuide(createTasks);
   // Otherwise, while tmux or every agent CLI is missing, the setup checklist (the guide has it in step 1).
   else {
     const check = () => {
@@ -719,7 +730,7 @@ async function main() {
   const languageMenu = (payload: string) => handleLanguageMenu(payload, languageSet, () => {
     if (!document.querySelector(".theme-pop")) showAppearancePopover(sidebar.newButton);
   }, reportError);
-  await listen<string>("menu", ({ payload }) => routeMenu(payload, { app: languageMenu, remote: handleRemoteControlMenu, workspace: workspaceMenu }));
+  await listen<string>("menu", ({ payload }) => routeMenu(payload, { app: languageMenu, remote: handleRemoteControlMenu, leaveRemote: leaveRemoteController, workspace: workspaceMenu }));
   function workspaceMenu(payload: string): void {
     closeMenu();
     if (payload === "new-task") requestNewTask(sidebar.newButton);
@@ -740,9 +751,10 @@ async function main() {
     else if (payload === "search") focusSearch();
     else if (payload === "appearance") showAppearancePopover(sidebar.newButton);
     else if (payload === "check-update") checkForUpdates();
-    // Help → Welcome Guide: the first-run guide again, at any time (#313). One at a time.
+    // Help → Welcome Guide: the first-run guide again, at any time, over the Setup Checklist too (#313). One at a
+    // time. The remote controller steps aside for it (menuroute.ts).
     else if (payload === "welcome-guide") {
-      if (!document.querySelector(".guide")) showGuide(createTasks);
+      if (!document.querySelector(`.${WELCOME_GUIDE}`)) showGuide(createTasks);
     }
     else if (payload === "setup-check") {
       void refreshClis().catch(reportError);

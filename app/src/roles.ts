@@ -29,3 +29,31 @@ export function initialShownRoles<R extends string>(roles: readonly R[], use: Ea
 /** A saved list's known roles, in `roles` order; anything else dropped. */
 export const knownRoles = <R extends string>(saved: readonly string[], roles: readonly R[]): R[] =>
   roles.filter((role) => saved.includes(role));
+
+/** Saves 我的 Bot's pinned roles one write at a time, in the order they were chosen: each write is the whole list, so
+ *  two at once could finish in either order and leave an older choice saved. A failed write is reported; once no
+ *  write is left, `settled` gets the list last saved, so the sidebar shows what the next start will show. */
+export class RoleSaves<R extends string> {
+  private chain: Promise<void> = Promise.resolve();
+  private pending = 0;
+
+  constructor(
+    private saved: readonly R[],
+    private readonly write: (roles: R[]) => Promise<void>,
+    private readonly settled: (saved: R[]) => void,
+    private readonly failed: (error: unknown) => void,
+  ) {}
+
+  /** Queues `roles` after every earlier write; resolves once it is written or has failed. */
+  save(roles: readonly R[]): Promise<void> {
+    const list = [...roles];
+    this.pending++;
+    this.chain = this.chain
+      .then(() => this.write(list))
+      .then(() => void (this.saved = list), this.failed)
+      .finally(() => {
+        if (--this.pending === 0) this.settled([...this.saved]);
+      });
+    return this.chain;
+  }
+}

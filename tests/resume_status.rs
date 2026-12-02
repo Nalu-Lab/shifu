@@ -31,7 +31,7 @@ fn fixture(scenario: &str) {
         session_id: if scenario == "fresh" { None } else { Some("saved-conversation".into()) },
         last_message: Some("Previous work finished".into()),
         waiting_for: None, approval: None,
-        model: Some("test-model".into()), effort: Some("high".into()), label: Some("Keep my label".into()), turn_done: false, rev: 0,
+        model: Some("test-model".into()), effort: Some("high".into()), label: Some("Keep my label".into()), turn_done: false, prompted: None, rev: 0,
     };
     agent::save(&record).unwrap();
     // As saved: every save raises the record's revision.
@@ -99,13 +99,24 @@ fn lost_server_fixture(scenario: &str) {
         name: name.into(), kind, command: kind.as_str().into(), cwd: home.to_string_lossy().into(), created_at: 100,
         status, status_since: since, pane_id: Some(pane.into()), window_id: Some("@old".into()),
         session_id: session.map(Into::into), last_message: Some("Previous work finished".into()), waiting_for: None, approval: None,
-        model: None, effort: None, label: None, turn_done: false, rev: 0,
+        model: None, effort: None, label: None, turn_done: false, prompted: None, rev: 0,
     };
+    // Made by this version (`prompted` known) and never given a turn, or given one whose hook named no session.
+    let untouched = |name: &str, kind: Kind, pane: &str| Agent { last_message: None, prompted: Some(false), ..record(name, kind, pane, Status::Starting, 100, None) };
     for agent in [
         record("claude-recent", Kind::Claude, "%1", Status::NeedsReply, 300, Some("claude-conversation")),
         record("codex-older", Kind::Codex, "%2", Status::Idle, 200, Some("codex-conversation")),
         record("codebuddy-unsaved", Kind::CodeBuddy, "%5", Status::Starting, 100, None),
+        untouched("codex-untouched", Kind::Codex, "%3"),
+        untouched("opencode-untouched", Kind::OpenCode, "%4"),
+        untouched("codex-prompted", Kind::Codex, "%6"),
     ] { agent::save(&agent).unwrap(); }
+    // opencode's startup hook names no session and makes it idle; Codex's prompt hook here names none either.
+    hook_as(&home, "opencode-untouched", "opencode", "SessionStart", "{}");
+    hook_as(&home, "codex-prompted", "codex", "UserPromptSubmit", "{}");
+    let opened = agent::load("opencode-untouched").unwrap().unwrap();
+    assert_eq!((opened.status, opened.prompted), (Status::Idle, Some(false)));
+    assert_eq!(agent::load("codex-prompted").unwrap().unwrap().prompted, Some(true));
     let config = Config {
         home: home.clone(), socket: "isolated-test".into(),
         shifu_bin: env!("CARGO_BIN_EXE_shifu").into(), user_statusline: None,
@@ -118,7 +129,7 @@ fn lost_server_fixture(scenario: &str) {
         ("%2".to_string(), agent::PaneInfo { dead: false, window_id: "@2".into(), index: 0 }),
         ("%5".to_string(), agent::PaneInfo { dead: false, window_id: "@5".into(), index: 0 }),
     ]);
-    for name in ["codex-older", "codebuddy-unsaved"] {
+    for name in ["codex-older", "codebuddy-unsaved", "codex-untouched", "opencode-untouched", "codex-prompted"] {
         let lost = load(name);
         assert_eq!((lost.pane_id.as_deref(), lost.effective_status(&reused)), (None, Status::Exited), "{name}");
     }
@@ -136,6 +147,36 @@ fn lost_server_fixture(scenario: &str) {
     app_session::resume_agent(&config, "codex-older").unwrap();
     assert_eq!((load("codex-older").pane_id.as_deref(), load("codex-older").status), (Some("%new"), Status::Idle));
     assert!(fs::read_to_string(home.join("launch.txt")).unwrap().contains("codex-conversation"));
+
+    // Never given a turn: opened again, each starts as new instead of taking the folder's latest conversation (#313).
+    let launched = |name: &str| {
+        app_session::resume_agent(&config, name).unwrap();
+        fs::read_to_string(home.join("launch.txt")).unwrap()
+    };
+    let codex = launched("codex-untouched");
+    assert!(!codex.contains("'resume'") && !codex.contains("--last"), "{codex}");
+    let opencode = launched("opencode-untouched");
+    assert!(!opencode.contains("--continue"), "{opencode}");
+    assert_eq!(load("codex-untouched").prompted, Some(false));
+    // Given a turn without an id: resumed, and still after that resume exits before any hook (a second retry).
+    for attempt in 1..=2 {
+        let codex = launched("codex-prompted");
+        assert!(codex.contains("'resume'") && codex.contains("'--last'"), "attempt {attempt}: {codex}");
+        assert_eq!((load("codex-prompted").status, load("codex-prompted").prompted), (Status::Starting, Some(true)));
+    }
+}
+
+/// The real `shifu hook <agent> <event>` as the agent `name` sends it, `input` on stdin.
+fn hook_as(home: &Path, name: &str, agent: &str, event: &str, input: &str) {
+    let mut child = Command::new(env!("CARGO_BIN_EXE_shifu"))
+        .args(["hook", agent, event])
+        .env("SHIFU_HOME", home).env("SHIFU_ID", name)
+        .env_remove("TMUX").env_remove("TMUX_PANE")
+        .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped())
+        .spawn().unwrap();
+    child.stdin.take().unwrap().write_all(input.as_bytes()).unwrap();
+    let out = child.wait_with_output().unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
 }
 
 #[test]

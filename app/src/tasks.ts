@@ -78,23 +78,44 @@ export function withPickedFolders(projects: readonly Project[], picked: readonly
   return [...projects, ...empty];
 }
 
-/** The tasks the user made for their own work: not the pinned roles' or resident bots' (`internal`, their own
- *  folders, which hold those agents' instructions). The first-run guide counts only these (#313). */
-export const ownTasks = (tasks: readonly Task[], internal: ReadonlySet<string | null>): Task[] =>
-  tasks.filter((t) => !internal.has(t.project));
+/** Which folders are Shifu's own rather than the user's: the pinned roles' (`<home>/pm`, `<home>/daily`) and every
+ *  resident bot's (`<home>/bots/<id>`). Told by path, so a bot whose profile cannot be read is still recognised
+ *  (#313). `null` parts are not known (the lookup failed). */
+export interface OwnedDirs {
+  roles: readonly (string | null)[];
+  botsRoot: string | null;
+}
+
+/** Whether `path` is one of Shifu's own folders (`owned`). */
+export function isOwnedDir(path: string, owned: OwnedDirs): boolean {
+  if (owned.roles.includes(path)) return true;
+  const root = owned.botsRoot;
+  return root !== null && path.startsWith(`${root}/`) && !path.slice(root.length + 1).replace(/\/$/, "").includes("/");
+}
+
+/** Whether every part of `owned` is known; while one is not, New Task asks for a folder (`newTaskPreselect`). */
+export const ownershipKnown = (owned: OwnedDirs): boolean => owned.botsRoot !== null && !owned.roles.includes(null);
+
+/** The tasks the user made for their own work: not the pinned roles' or resident bots' (their own folders, which
+ *  hold those agents' instructions). The first-run guide counts only these (#313). */
+export const ownTasks = (tasks: readonly Task[], owned: OwnedDirs): Task[] =>
+  tasks.filter((t) => !isOwnedDir(t.project, owned));
 
 /** The folders the new-task popover lists: the user's projects in sidebar order, then folders picked earlier with no
  *  task yet. A role's or bot's own folder is never offered: a task there would read that agent's instructions. */
-export function newTaskFolders(tasks: readonly Task[], order: readonly string[], picked: readonly string[], internal: ReadonlySet<string | null>): string[] {
-  return withPickedFolders(projectsOf(ownTasks(tasks, internal), order), picked, internal).map((p) => p.path);
+export function newTaskFolders(tasks: readonly Task[], order: readonly string[], picked: readonly string[], owned: OwnedDirs): string[] {
+  const own = picked.filter((path) => !isOwnedDir(path, owned));
+  return withPickedFolders(projectsOf(ownTasks(tasks, owned), order), own).map((p) => p.path);
 }
 
 /** The folder New Task starts with: the current task's while it is the user's own, else the folder of the user's
  *  newest task, else none (the popover then asks for one). Opening the 项目经理 makes its task the current one, and
- *  its folder must not become the default for unrelated work (#313). */
-export function newTaskPreselect(current: string | undefined, tasks: readonly Task[], internal: ReadonlySet<string | null>): string | undefined {
-  if (current !== undefined && !internal.has(current)) return current;
-  return [...ownTasks(tasks, internal)].sort(newestFirst)[0]?.project;
+ *  its folder must not become the default for unrelated work. While which folders are Shifu's own is not known,
+ *  none (#313). */
+export function newTaskPreselect(current: string | undefined, tasks: readonly Task[], owned: OwnedDirs): string | undefined {
+  if (!ownershipKnown(owned)) return undefined;
+  if (current !== undefined && !isOwnedDir(current, owned)) return current;
+  return [...ownTasks(tasks, owned)].sort(newestFirst)[0]?.project;
 }
 
 /** The new-task popover's folders once `dir` was picked: it goes first, and is the one selected. */

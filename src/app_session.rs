@@ -551,7 +551,7 @@ fn create_agent_in(
         last_message: None, waiting_for: None, approval: None,
         model: model.map(str::to_string),
         effort: effort.map(str::to_string),
-        label: (command == "terminal").then(|| "终端".to_string()), turn_done: false, rev: 0,
+        label: (command == "terminal").then(|| "终端".to_string()), turn_done: false, prompted: Some(false), rev: 0,
     })?;
     let name = record.name.clone();
     let started = write_settings(cfg, kind).and_then(|settings| {

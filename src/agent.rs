@@ -85,6 +85,12 @@ pub struct Agent {
     /// it. Only such a conversation is offered for closing to free memory (#285).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub turn_done: bool,
+    /// Whether it was ever given a turn: `Some(false)` from its creation, `Some(true)` from the first hook that only
+    /// a turn sends (a prompt, a tool call, an approval, a finished or stopped turn; `hook::TURN_EVENTS`), kept from
+    /// then on through every status change, resume and lost tmux server. `None` in records written before it
+    /// existed, which cannot tell (#313).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prompted: Option<bool>,
     /// Raised by every save of the record (`save`), so anyone holding an older copy can tell it changed since, even
     /// within the same second. Records from before it start at 0.
     #[serde(default)]
@@ -92,12 +98,14 @@ pub struct Agent {
 }
 
 impl Agent {
-    /// Nothing ever came back from the agent: no hook named its conversation, finished a turn or moved it on from
-    /// `Starting`. It was never given a prompt, so there is no conversation of its own to resume. Resuming it by
-    /// "the latest conversation in this folder" (`--continue`, `--last`) would put another conversation's history,
-    /// such as an earlier one of the 项目经理 in its folder, into what the user opened as a new one (#313).
+    /// It was never given a turn (`prompted`), so it has no conversation of its own to resume: it starts as new.
+    /// Resuming it by "the latest conversation in this folder" (`--continue`, `--last`) would put another
+    /// conversation's history, such as an earlier one of the 项目经理 in its folder, into what the user opened as a
+    /// new one (#313). Its status says nothing here: a lost tmux server marks it exited, and a startup hook can make
+    /// it idle without a prompt. A record from before `prompted` existed resumes as it always did, so no
+    /// conversation it may have had is lost.
     pub fn never_began(&self) -> bool {
-        self.session_id.as_deref().is_none_or(|s| s.trim().is_empty()) && self.last_message.is_none() && self.status == Status::Starting
+        self.prompted == Some(false)
     }
 
     /// This record as a resume writes it before relaunching: `status` from now, and no finished turn on record
@@ -592,7 +600,7 @@ mod tests {
             last_message: None, waiting_for: None, approval: None,
             model: None,
             effort: None,
-            label: None, turn_done: false, rev: 0,
+            label: None, turn_done: false, prompted: None, rev: 0,
         }
     }
 
@@ -756,21 +764,29 @@ mod tests {
     }
 
     #[test]
-    fn only_an_agent_that_never_reported_anything_never_began() {
+    fn only_an_agent_never_given_a_turn_never_began_whatever_its_status() {
         let mut a = sample("new", Status::Starting, 1, "%1");
-        assert!(a.never_began(), "started, never prompted");
-        a.session_id = Some(" ".into());
-        assert!(a.never_began(), "a blank id names nothing");
-        a.session_id = Some("s-1".into());
-        assert!(!a.never_began(), "a hook named its conversation");
-        a.session_id = None;
-        a.last_message = Some("done".into());
-        assert!(!a.never_began(), "it finished a turn");
-        a.last_message = None;
-        for status in [Status::Running, Status::Idle, Status::NeedsReply, Status::Exited] {
+        a.prompted = Some(false);
+        for status in [Status::Starting, Status::Idle, Status::Exited] {
             a.status = status;
-            assert!(!a.never_began(), "{status:?}: a hook reported; its latest conversation is still resumed");
+            assert!(a.never_began(), "{status:?}: no turn, so nothing to resume");
         }
+        a.session_id = Some("startup-id".into());
+        assert!(a.never_began(), "a startup hook's id names an empty conversation");
+        a.prompted = Some(true);
+        assert!(!a.never_began());
+        // A record from before `prompted`: resumed as before, even when it looks untouched.
+        a.prompted = None;
+        a.session_id = None;
+        a.status = Status::Starting;
+        assert!(!a.never_began());
+        // Kept by a resume.
+        let prompted = Agent { prompted: Some(true), ..sample("p", Status::Exited, 1, "%1") };
+        assert_eq!(prompted.restarting(Status::Starting).prompted, Some(true));
+        // Read back from a record written before the field existed.
+        let mut old = serde_json::to_value(sample("old", Status::Exited, 1, "%1")).unwrap();
+        old.as_object_mut().unwrap().remove("prompted");
+        assert_eq!(serde_json::from_value::<Agent>(old).unwrap().prompted, None);
     }
 
     #[test]

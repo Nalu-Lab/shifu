@@ -14,7 +14,11 @@ import { agentMenuItems, renameAgent } from "./tab";
 import { pinItem, unreadItem } from "./marks";
 import { bindSidebarReorder } from "./sidebarreorder";
 import { agentMemory } from "./memory";
+import { RoleSaves } from "./roles";
 import {
+  isOwnedDir,
+  type OwnedDirs,
+  ownTasks,
   type Project,
   projectsOf,
   withPickedFolders,
@@ -59,8 +63,8 @@ export interface SidebarActions {
   openRole(role: Role, anchor: HTMLElement): void;
   /** Forget the role's agent and model; the next start asks again. */
   repickRole(role: Role): void;
-  /** The pinned roles now in 我的 Bot, saved for the next start. */
-  saveRoles(roles: Role[]): void;
+  /** Saves the pinned roles now in 我的 Bot for the next start (`RoleSaves` runs one at a time). */
+  saveRoles(roles: Role[]): Promise<void>;
   listBots(): Promise<readonly ResidentBot[]>;
   joinBot(id: BotId): Promise<readonly ResidentBot[]>;
   /** Off 我的 Bot; its folder and conversation stay for when it is added back. */
@@ -713,6 +717,9 @@ export class Sidebar {
   private readonly addBot = el("button", "icon-btn side-label-add");
   /** None until `setShownRoles`: a new user's 我的 Bot starts empty, so nothing shows before the choice is read. */
   private shownRoles = new Set<Role>();
+  private roleSaves = this.newRoleSaves([]);
+  /** `<home>/bots`: every resident bot's folder is in it (`setBotsRoot`). */
+  private botsRoot: string | null = null;
   private readonly botRows = el("div", "resident-bots");
   private bots: readonly ResidentBot[] = [];
   private readonly waitingLabel = el("div", "side-label", tr("在等你", "Waiting for you"));
@@ -903,9 +910,20 @@ export class Sidebar {
     this.render();
   }
 
-  /** The pinned roles in 我的 Bot, as saved (main.ts decides them the first time). */
-  setShownRoles(roles: readonly Role[]): void {
+  /** Writes go one at a time; once none is left the rows show what was saved, so a failed write does not leave a
+   *  role looking added (or removed). */
+  private newRoleSaves(saved: readonly Role[]): RoleSaves<Role> {
+    return new RoleSaves<Role>(saved, (roles) => this.actions.saveRoles(roles), (roles) => {
+      this.shownRoles = new Set(roles);
+      this.render();
+    }, reportError);
+  }
+
+  /** The pinned roles in 我的 Bot: as saved, or as main.ts decided them the first time (`save`, then written). */
+  setShownRoles(roles: readonly Role[], save = false): void {
     this.shownRoles = new Set(roles);
+    this.roleSaves = this.newRoleSaves(roles);
+    if (save) void this.roleSaves.save(roles);
     this.render();
   }
 
@@ -914,17 +932,20 @@ export class Sidebar {
     if (shown) next.add(role);
     else next.delete(role);
     this.shownRoles = next;
-    this.actions.saveRoles(ROLES.filter((r) => next.has(r)));
+    void this.roleSaves.save(ROLES.filter((r) => next.has(r)));
+    this.render();
+  }
+
+  setBotsRoot(dir: string): void {
+    this.botsRoot = dir;
     this.render();
   }
 
   /** The folders that belong to a pinned role or a resident bot rather than to the user's own work: their tasks
    *  are not projects, New Task never offers them, and the first-run guide does not count them (#313). Removed
-   *  bots and hidden roles still own their folders. */
-  internalDirs(): Set<string | null> {
-    const dirs = new Set<string | null>([this.pinned.pm.dir, this.pinned.daily.dir]);
-    for (const bot of this.bots) dirs.add(bot.dir);
-    return dirs;
+   *  bots and hidden roles still own their folders; a bot is told by its path even when its profile is unreadable. */
+  ownedDirs(): OwnedDirs {
+    return { roles: [this.pinned.pm.dir, this.pinned.daily.dir, ...this.bots.map((bot) => bot.dir)], botsRoot: this.botsRoot };
   }
 
   /** 项目经理 always; 每日分析 once its folder is known. */
@@ -1039,9 +1060,9 @@ export class Sidebar {
 
   /** Project folders in sidebar order, excluding resident bot folders. */
   shownProjects(): Project[] {
-    const pinnedDirs = this.internalDirs();
-    const projects = projectsOf(getTasks().filter((t) => !pinnedDirs.has(t.project)), getProjectOrder(), getTaskOrder(), getPinnedTasks());
-    return withPickedFolders(projects, getPickedFolders(), pinnedDirs);
+    const owned = this.ownedDirs();
+    const projects = projectsOf(ownTasks(getTasks(), owned), getProjectOrder(), getTaskOrder(), getPinnedTasks());
+    return withPickedFolders(projects, getPickedFolders().filter((path) => !isOwnedDir(path, owned)));
   }
 
   private toggle(path: string): void {

@@ -6,6 +6,23 @@ import { createServer } from "vite";
 
 const connector = process.env.SHIFU_TEST_CONNECTOR;
 
+/** A Vite server for the app that never loads the generated remote crypto module (not built in the browser job). */
+async function appServer() {
+  const unusedCrypto = "\0fresh-start-unused-crypto";
+  return createServer({
+    configFile: false, server: { host: "127.0.0.1", port: 0, hmr: false }, logLevel: "error",
+    plugins: [{
+      name: "fresh-start-unused-crypto",
+      resolveId(id) { if (id.endsWith("/crypto/pkg/shifu_channel.js")) return unusedCrypto; },
+      load(id) {
+        if (id === unusedCrypto) return 'export default function init() { throw Error("Unexpected remote connection"); } export class Channel {}';
+      },
+    }],
+  });
+}
+
+const emitMenu = (page, item) => page.evaluate(`import("/node_modules/@tauri-apps/api/event.js").then(({ emit }) => emit("menu", "${item}"))`);
+
 /** Loads main.ts with `state` as the backend; `window.__calls` records the commands' arguments. */
 async function start(browser, server, state) {
   const page = await browser.newPage();
@@ -23,6 +40,7 @@ async function start(browser, server, state) {
         case "layout_load": return null;
         case "pm_dir": return "/h/pm";
         case "daily_dir": return "/h/daily";
+        case "bots_dir": return "/h/bots";
         case "roles_get": return state.roles;
         case "recent_dirs": return state.recent;
         case "projects_scan": return { projects: [], protected_left: [], partial: false };
@@ -32,7 +50,8 @@ async function start(browser, server, state) {
         case "guide_done_get": return false;
         case "fullscreen_inset": return { fullscreen: false, top: 0 };
         case "limits_get": return { antigravity: { groups: [], updated_at: 0, error: null } };
-        case "bot_list": case "models_list": case "task_goals_get": return [];
+        case "bot_list": if (state.botsFail) throw "bots/tabby/.shifu-cat.json is not valid JSON"; return [];
+        case "models_list": case "task_goals_get": return [];
         default: return null;
       }
     }, { shouldMockEvents: true });
@@ -43,12 +62,12 @@ async function start(browser, server, state) {
 
 it.skipIf(!connector)("starts a new user in their own workspace and reopens the guide from the Help menu", async () => {
   const browser = await createRequire(import.meta.url)(connector).connect();
-  const server = await createServer({ configFile: false, server: { host: "127.0.0.1", port: 0, hmr: false }, logLevel: "error" });
+  const server = await appServer();
   try {
     await server.listen();
     const page = await start(browser, server, { file: { current: null, tasks: [] }, roles: { shown: null, present: [] }, recent: ["/h/pm", "/w/mine"] });
     try {
-      const guide = page.locator(".guide");
+      const guide = page.locator(".welcome-guide");
       await guide.waitFor({ timeout: 5000 });
       // My Bots starts empty, and that is saved.
       expect(await page.getByLabel("Project Manager", { exact: true }).isHidden()).toBe(true);
@@ -62,7 +81,14 @@ it.skipIf(!connector)("starts a new user in their own workspace and reopens the 
       expect(await project.locator("option").evaluateAll(options => options.map(o => o.value))).not.toContain("/h/pm");
       await page.keyboard.press("Escape");
       // Help → Welcome Guide.
-      await page.evaluate(`import("/node_modules/@tauri-apps/api/event.js").then(({ emit }) => emit("menu", "welcome-guide"))`);
+      await emitMenu(page, "welcome-guide");
+      await guide.waitFor({ timeout: 5000 });
+      await guide.getByRole("button", { name: "Skip" }).click();
+      await guide.waitFor({ state: "detached" });
+      // Over the Setup Checklist, which looks the same, too.
+      await emitMenu(page, "setup-check");
+      await page.locator(".setup-overlay").waitFor({ timeout: 5000 });
+      await emitMenu(page, "welcome-guide");
       await guide.waitFor({ timeout: 5000 });
     } finally { await page.close(); }
   } finally { await browser.close(); await server.close(); }
@@ -70,20 +96,40 @@ it.skipIf(!connector)("starts a new user in their own workspace and reopens the 
 
 it.skipIf(!connector)("keeps a returning user's Project Manager, but not as the folder for new work", async () => {
   const browser = await createRequire(import.meta.url)(connector).connect();
-  const server = await createServer({ configFile: false, server: { host: "127.0.0.1", port: 0, hmr: false }, logLevel: "error" });
+  const server = await appServer();
   try {
     await server.listen();
     const pm = { id: "pm", project: "/h/pm", name: "Project Manager", auto_name: false, created_at: 1, agents: [] };
     const page = await start(browser, server, { file: { current: "pm", tasks: [pm] }, roles: { shown: null, present: ["pm", "daily"] }, recent: ["/h/pm"] });
     try {
       // Its own tasks are none, so the guide still shows.
-      const guide = page.locator(".guide");
+      const guide = page.locator(".welcome-guide");
       await guide.waitFor({ timeout: 5000 });
       await page.getByLabel("Project Manager", { exact: true }).waitFor({ timeout: 5000 });
       expect(await page.evaluate("window.__calls.roles_set")).toEqual([{ roles: ["pm", "daily"] }]);
       await guide.getByRole("button", { name: "Skip" }).click();
       await guide.waitFor({ state: "detached" });
       // With the Project Manager's task current and no project of their own, New Task asks for a folder.
+      await page.getByRole("button", { name: "New Task" }).click();
+      await page.locator(".new-pop .dir-choose").waitFor({ timeout: 5000 });
+      expect(await page.locator(".new-pop .dir-select").count()).toBe(0);
+    } finally { await page.close(); }
+  } finally { await browser.close(); await server.close(); }
+}, 30000);
+
+it.skipIf(!connector)("tells a bot's folder by its path when the bot catalog cannot be read", async () => {
+  const browser = await createRequire(import.meta.url)(connector).connect();
+  const server = await appServer();
+  try {
+    await server.listen();
+    const cat = { id: "cat", project: "/h/bots/tabby", name: "Kumquat", auto_name: false, created_at: 1, agents: [] };
+    const page = await start(browser, server, { file: { current: "cat", tasks: [cat] }, roles: { shown: [], present: [] }, recent: ["/h/bots/tabby"], botsFail: true });
+    try {
+      // The bot's task is not the user's own: the guide still shows, and New Task asks for a folder.
+      const guide = page.locator(".welcome-guide");
+      await guide.waitFor({ timeout: 5000 });
+      await guide.getByRole("button", { name: "Skip" }).click();
+      await guide.waitFor({ state: "detached" });
       await page.getByRole("button", { name: "New Task" }).click();
       await page.locator(".new-pop .dir-choose").waitFor({ timeout: 5000 });
       expect(await page.locator(".new-pop .dir-select").count()).toBe(0);

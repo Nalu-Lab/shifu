@@ -403,6 +403,27 @@ fn pm_dir(cfg: State<Config>) -> Result<String, String> {
     pm::role_dir_path(&cfg, "pm")
 }
 
+/// The folder holding every resident bot's own folder (`<home>/bots`), named without making it: the window tells a
+/// bot's task by its path even when a bot's profile cannot be read (#313).
+#[tauri::command]
+fn bots_dir(cfg: State<Config>) -> Result<String, String> {
+    pm::role_dir_path(&cfg, "bots")
+}
+
+/// A pinned role opened from the sidebar while its conversation runs: its Shifu-made instructions follow the
+/// current language and version again (`pm::ensure_role_dir` keeps any the user edited). Starting it does the same.
+#[tauri::command]
+async fn role_refresh(app: AppHandle, role: String) -> Result<(), String> {
+    off_main(move || {
+        let cfg = app.state::<Config>();
+        match role.as_str() {
+            "pm" => pm::ensure_dir(&cfg).map(drop),
+            "daily" => daily::ensure_dir(&cfg).map(drop),
+            _ => Err(format!("no role {role}")),
+        }
+    }).await?
+}
+
 /// Which pinned roles are in 我的 Bot: `shown` once decided (settings.json `shown_roles`), and the roles whose
 /// folder an earlier version left, for the window to decide with the first time (#313).
 #[derive(serde::Serialize)]
@@ -974,6 +995,8 @@ fn main() {
             pm_dir,
             roles_get,
             roles_set,
+            bots_dir,
+            role_refresh,
             resources_get,
             agent_close_idle,
             on_screen_set,

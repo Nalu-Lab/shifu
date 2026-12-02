@@ -186,6 +186,11 @@ fn closing_line(message: &str) -> Option<String> {
     })
 }
 
+/// The events that come only from a turn the user started: a prompt, a tool call, an approval, a turn that ended
+/// or was stopped. They mark the agent `prompted`.
+pub const TURN_EVENTS: [&str; 9] =
+    ["UserPromptSubmit", "PreInvocation", "PreToolUse", "PostToolUse", "PermissionRequest", "PermissionResult", "Stop", "StopFailure", "Interrupt"];
+
 /// 事件作用到 agent 上，返回新值。状态变了才更新 `status_since`。
 pub fn apply_event(agent: &Agent, event: &str, input: &HookInput, now: u64) -> Agent {
     // A sub-agent working in the background says nothing about whether the agent itself waits for you.
@@ -229,6 +234,11 @@ pub fn apply_event(agent: &Agent, event: &str, input: &HookInput, now: u64) -> A
     } else {
         agent.approval.clone()
     };
+    // Only a turn sends these, a sub-agent's included: from now on it has a conversation to resume (#313). A startup
+    // hook (SessionStart) or the end of the process is not one.
+    if TURN_EVENTS.contains(&event) {
+        next.prompted = Some(true);
+    }
     // A sub-agent's events never name the conversation (a Codex sub-agent runs as a thread of its own).
     if input.session_id.is_some() && !input.from_sub_agent {
         next.session_id = input.session_id.clone();
@@ -501,8 +511,29 @@ mod tests {
             waiting_for: None, approval: None,
             model: None,
             effort: None,
-            label: None, turn_done: false, rev: 0,
+            label: None, turn_done: false, prompted: None, rev: 0,
         }
+    }
+
+    #[test]
+    fn only_a_turn_marks_the_agent_prompted_and_nothing_takes_it_back() {
+        let fresh = Agent { prompted: Some(false), ..agent(Status::Starting) };
+        // opencode's startup hook names no session and makes it idle: still no turn.
+        let started = apply_event(&fresh, "SessionStart", &HookInput::default(), 2);
+        assert_eq!((started.status, started.prompted), (Status::Idle, Some(false)));
+        let ended = apply_event(&started, "SessionEnd", &HookInput::default(), 3);
+        assert_eq!(ended.prompted, Some(false));
+        for event in TURN_EVENTS {
+            assert_eq!(apply_event(&fresh, event, &HookInput::default(), 2).prompted, Some(true), "{event}");
+        }
+        // An ID-less prompt, then a startup and an end: it keeps its turn.
+        let mut later = apply_event(&fresh, "UserPromptSubmit", &HookInput::default(), 2);
+        for event in ["SessionStart", "SessionEnd", "Notification"] {
+            later = apply_event(&later, event, &HookInput::default(), 3);
+            assert_eq!(later.prompted, Some(true), "{event}");
+        }
+        // A record from before the field gains it from its next turn only.
+        assert_eq!(apply_event(&agent(Status::Idle), "SessionStart", &HookInput::default(), 2).prompted, None);
     }
 
     #[test]
