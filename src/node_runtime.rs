@@ -136,16 +136,12 @@ pub fn bin_dirs(user_home: &str) -> Vec<String> {
     [layout.npm_bin(), layout.node_bin()].iter().map(|p| p.to_string_lossy().into_owned()).collect()
 }
 
-/// `path` exactly as it is (empty entries too: they are the current folder, which project-local agents rely on),
-/// with Shifu's runtime folders appended when it does not list them yet.
+/// `path` exactly as it is (empty entries too: they are the current folder, which project-local agents rely on;
+/// a wholly empty PATH is one such entry), with Shifu's runtime folders appended when it does not list them yet.
 pub fn with_managed(path: &str, user_home: &str) -> String {
     let listed: Vec<&str> = path.split(':').collect();
     let extra: Vec<String> = bin_dirs(user_home).into_iter().filter(|d| !listed.contains(&d.as_str())).collect();
-    match (path.is_empty(), extra.is_empty()) {
-        (_, true) => path.to_string(),
-        (true, false) => extra.join(":"),
-        (false, false) => format!("{path}:{}", extra.join(":")),
-    }
+    if extra.is_empty() { path.to_string() } else { format!("{path}:{}", extra.join(":")) }
 }
 
 /// This Mac's build on nodejs.org: its name in file names and its key in `index.json`'s `files`.
@@ -609,10 +605,11 @@ pub fn update(layout: &Layout, opts: &Options) -> Result<Installed, Failure> {
     Ok(Installed { version, previous, changed: true })
 }
 
-/// What Shifu makes in the runtime folder, and so may remove: the `node` link, `node-<version>` folders,
-/// `npm-global` and `.tmp-*` staging. Anything else there is someone else's.
+/// What Shifu makes in the runtime folder, and so may sweep away: `node-<version>` folders, `npm-global` and
+/// `.tmp-*` staging. The `node` link is removed on its own, only while it is a symlink (Shifu never makes anything
+/// else there). Anything else is someone else's.
 fn shifu_made(name: &str) -> bool {
-    name == "node" || name == "npm-global" || name.starts_with(".tmp-") || name.strip_prefix("node-").is_some_and(|v| parse_version(v).is_some())
+    name == "npm-global" || name.starts_with(".tmp-") || name.strip_prefix("node-").is_some_and(|v| parse_version(v).is_some())
 }
 
 /// Removes Shifu's Node and the agents installed with it: only what Shifu made in `~/.shifu/runtime` (the folder
@@ -1069,7 +1066,8 @@ mod tests {
         // Already there: the PATH is left exactly as it is.
         let full = "/x:/Users/e/.shifu/runtime/npm-global/bin:/Users/e/.shifu/runtime/node/bin";
         assert_eq!(with_managed(full, "/Users/e"), full);
-        assert_eq!(with_managed("", "/Users/e"), "/Users/e/.shifu/runtime/npm-global/bin:/Users/e/.shifu/runtime/node/bin");
+        // `PATH=''` is one empty entry, the current folder too: it is kept.
+        assert_eq!(with_managed("", "/Users/e"), ":/Users/e/.shifu/runtime/npm-global/bin:/Users/e/.shifu/runtime/node/bin");
     }
 
     #[test]
@@ -1087,6 +1085,26 @@ mod tests {
         assert_eq!(remove(&layout).unwrap().as_deref(), Some(VERSION));
         assert_eq!(entries(&layout.root), ["keep-me", "node-not-a-version", "notes.txt"]);
         fs::remove_dir_all(&work).unwrap();
+    }
+
+    #[test]
+    fn an_ordinary_file_or_folder_named_node_is_never_removed() {
+        for (i, folder) in [true, false].into_iter().enumerate() {
+            let work = temp(&format!("plain-node-{i}"));
+            let layout = Layout::for_home(work.join("home"));
+            fs::create_dir_all(layout.npm_bin()).unwrap();
+            if folder {
+                fs::create_dir_all(layout.node_link().join("bin")).unwrap();
+                fs::write(layout.node_link().join("bin/mine"), "x").unwrap();
+            } else {
+                fs::write(layout.node_link(), "mine").unwrap();
+            }
+            assert_eq!(remove(&layout).unwrap(), None);
+            assert!(!layout.npm_prefix().exists());
+            assert_eq!(entries(&layout.root), ["node"]);
+            assert!(if folder { layout.node_link().join("bin/mine").is_file() } else { layout.node_link().is_file() });
+            fs::remove_dir_all(&work).unwrap();
+        }
     }
 
     #[test]

@@ -295,3 +295,45 @@ fn a_relative_runtime_override_is_the_project_s() {
     result.unwrap();
     assert_eq!(records, 1, "only the launched StepFun has a record");
 }
+
+/// An empty PATH entry is the current folder, which for the pane is the project: `PATH=''` (one empty entry) and
+/// `PATH=:/usr/bin:/bin` both start an agent that sits in the project. Shifu's own Node folders are appended without
+/// losing that entry (review of #293). Real tmux on a private socket.
+#[test]
+fn an_empty_path_entry_still_finds_the_projects_own_agent() {
+    let root = std::env::temp_dir().join(format!("shifu-empty-path-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&root);
+    let home = root.join("home");
+    fs::create_dir_all(&home).unwrap();
+    let ran = root.join("ran");
+    fs::create_dir_all(&ran).unwrap();
+    // Each case has its own project; the agent marks which one it ran in (no PATH needed for that).
+    for case in ["leading", "empty"] {
+        executable(&root.join(case).join("local-agent"), &format!("#!/bin/sh\n: > '{}/'\"${{PWD##*/}}\"\nexec /bin/sleep 30\n", ran.display()));
+    }
+    let socket = format!("shifu-empty-path-{}", std::process::id());
+    let new = |path: &str, case: &str| {
+        Command::new(env!("CARGO_BIN_EXE_shifu")).args(["new", "local-agent", root.join(case).to_str().unwrap()])
+            .env("SHIFU_HOME", &home).env("SHIFU_SOCKET", &socket).env("HOME", &root).env("SHELL", "/bin/sh")
+            .env("PATH", path)
+            .env_remove("TMUX").env_remove("TMUX_PANE").env_remove("SHIFU_TMUX").output().unwrap()
+    };
+    let run = || -> Result<(), String> {
+        for (path, case) in [(":/usr/bin:/bin", "leading"), ("", "empty")] {
+            let out = new(path, case);
+            if !out.status.success() {
+                return Err(format!("PATH={path:?}: {}", String::from_utf8_lossy(&out.stderr)));
+            }
+            let end = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            while !ran.join(case).exists() {
+                if std::time::Instant::now() > end { return Err(format!("PATH={path:?}: local-agent never ran")); }
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+        }
+        Ok(())
+    };
+    let result = run();
+    let _ = Command::new(shifu::tmux::find_tmux_bin()).args(["-L", &socket, "kill-server"]).output();
+    fs::remove_dir_all(&root).unwrap();
+    result.unwrap();
+}
