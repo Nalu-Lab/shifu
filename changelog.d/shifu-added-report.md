@@ -1,0 +1,2 @@
+- 新增只读命令 `shifu added`，可查看生成的钩子文件、配置中的 Shifu 钩子、默认启动命令和会话说明。`--context` 显示固定说明的原文，`--json` 输出结构化报告。
+- The read-only `shifu added` command lists generated hook files, hooks in user settings, default launch commands and startup notes. Use `--context` for the full static notes or `--json` for structured output.

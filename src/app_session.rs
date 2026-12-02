@@ -460,7 +460,7 @@ fn write_settings(cfg: &Config, kind: Kind) -> Res<String> {
     if kind != Kind::Claude {
         return write_claude_hooks(kind, &cfg.shifu_bin);
     }
-    let path = crate::agent::shifu_home().join("claude-hooks.json");
+    let path = crate::commands::agent_hook_path(kind);
     let mut settings = crate::launch::claude_hooks_json(&cfg.shifu_bin);
     statusline::install(cfg, &mut settings)?;
     let text = serde_json::to_string_pretty(&settings).map_err(|e| e.to_string())?;
