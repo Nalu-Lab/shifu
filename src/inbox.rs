@@ -619,12 +619,10 @@ fn inputs(home: &Path, name: &str) -> Res<Vec<(PathBuf, Input)>> {
 
 fn scan_inputs(home: &Path, name: &str, mut visit: impl FnMut(PathBuf, Input)) -> Res<()> {
     let dir = directory(home, name)?;
-    let entries = match fs::read_dir(dir) {
-        Ok(entries) => entries,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-        Err(e) => return Err(e.to_string()),
-    };
-    for entry in entries {
+    if !dir.try_exists().map_err(|e| e.to_string())? {
+        return Ok(());
+    }
+    for entry in fs::read_dir(dir).map_err(|e| e.to_string())? {
         let p = entry.map_err(|e| e.to_string())?.path();
         if p.extension().is_some_and(|e| e == "json") {
             let input = read(&p)?;
