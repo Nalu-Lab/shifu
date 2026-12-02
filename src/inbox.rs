@@ -536,7 +536,11 @@ fn inputs(home: &Path, name: &str) -> Res<Vec<(PathBuf, Input)>> {
     }
     let mut found = Vec::new();
     for entry in fs::read_dir(dir).map_err(|e| e.to_string())? {
-        let p = entry.map_err(|e| e.to_string())?.path();
+        let entry = entry.map_err(|e| e.to_string())?;
+        if entry.file_name().as_encoded_bytes().starts_with(b".") {
+            continue;
+        }
+        let p = entry.path();
         if p.extension().is_some_and(|e| e == "json") {
             found.push((p.clone(), read(&p)?));
         }
@@ -1092,6 +1096,9 @@ mod tests {
         })).unwrap();
         let dest = dir.join("one.json");
         save(&dest, &row).unwrap();
+        // Sidecars on macOS volumes without extended attributes, and other hidden files, are not receipts.
+        fs::write(dir.join("._one.json"), [0, 5, 22, 7, 0xff]).unwrap();
+        fs::write(dir.join(".draft.json"), "unfinished").unwrap();
         drop(lock(&dir).unwrap()); // The pump's lock file, which its first look at the folder would add.
         settle(&dir);
         let mut pump = InboxPump::default();

@@ -1,0 +1,2 @@
+- Inbox scans skip hidden files, so macOS AppleDouble sidecars no longer interrupt delivery of queued messages.
+- 收件箱扫描会跳过隐藏文件，macOS 生成的 AppleDouble 附属文件不会再中断排队消息的投递。
