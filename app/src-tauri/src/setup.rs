@@ -61,7 +61,8 @@ fn run_in_tab(cfg: &Config, tasks: &Tasks, kind: &str, action: &str, task: Optio
     let existing = task.filter(|id| tasks.load(cfg).is_ok_and(|f| f.tasks.iter().any(|t| &t.id == id)));
     let changed = match existing {
         Some(id) => tasks.add_agent(cfg, &id, opens, pick)?,
-        None => tasks.create(cfg, &user_home(), label, opens, pick)?,
+        // Marked as setup's own: it is not the user's first project (#313).
+        None => tasks.create_setup(cfg, &user_home(), label, opens, pick)?,
     };
     if let (Some(command), Some(name)) = (command, changed.agent.as_deref()) {
         type_line(name, &command, label)?;

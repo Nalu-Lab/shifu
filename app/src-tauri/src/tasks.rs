@@ -24,6 +24,11 @@ pub struct Task {
     pub created_at: u64,
     #[serde(default)]
     pub agents: Vec<String>,
+    /// Made by the setup checklist for an install or sign-in terminal (`Tasks::create_setup`), in the home folder,
+    /// not by the user for their work: the first-run guide does not count it and New Task does not start there
+    /// (#313). A task the user makes in the same folder is theirs as usual.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub setup: bool,
 }
 
 fn yes() -> bool {
@@ -89,6 +94,8 @@ fn unique_id(tasks: &[Task], mut now_ms: u64) -> String {
 }
 
 /// Puts every agent that is in no task into one: the project's newest task, or a new task named after the folder.
+/// A task the setup checklist made (`setup`) never takes one: a conversation started in that folder (`shifu new` in
+/// Home) is the user's work and gets a task of its own, shown with their projects (#313).
 /// With an empty `file` this is the A1 migration (one task per folder). Also repairs a `current` that points nowhere.
 pub fn adopt_orphans(mut file: TaskFile, agents: &[AgentRef], now_ms: u64) -> TaskFile {
     let mut orphans: Vec<&AgentRef> =
@@ -96,7 +103,7 @@ pub fn adopt_orphans(mut file: TaskFile, agents: &[AgentRef], now_ms: u64) -> Ta
     // Oldest first, so a folder's task is born at its oldest agent and later ones join it.
     orphans.sort_by(|a, b| (a.created_at, &a.name).cmp(&(b.created_at, &b.name)));
     for a in orphans {
-        let home = newest(file.tasks.iter().filter(|t| t.project == a.cwd)).map(|t| t.id.clone());
+        let home = newest(file.tasks.iter().filter(|t| t.project == a.cwd && !t.setup)).map(|t| t.id.clone());
         match home.and_then(|id| file.tasks.iter_mut().find(|t| t.id == id)) {
             Some(task) => task.agents.push(a.name.clone()),
             None => {
@@ -108,6 +115,7 @@ pub fn adopt_orphans(mut file: TaskFile, agents: &[AgentRef], now_ms: u64) -> Ta
                     auto_name: true,
                     created_at: a.created_at,
                     agents: vec![a.name.clone()],
+                    setup: false,
                 });
             }
         }
@@ -209,7 +217,7 @@ pub fn new_task_with_agent(mut file: TaskFile, project: &str, agent: &str, now_m
         None => (default_name(&file, project), true),
     };
     let id = unique_id(&file.tasks, now_ms);
-    file.tasks.push(Task { id, project: project.to_string(), name, auto_name, created_at: now_secs, agents: vec![agent.to_string()] });
+    file.tasks.push(Task { id, project: project.to_string(), name, auto_name, created_at: now_secs, agents: vec![agent.to_string()], setup: false });
     file
 }
 
@@ -345,7 +353,16 @@ impl Tasks {
         self.create_via(cfg, project, name, |project| session::create_offered_agent(cfg, kind, project, pick.model, pick.effort))
     }
 
+    /// `create` for the setup checklist's install or sign-in terminal: the task is marked `setup`.
+    pub fn create_setup(&self, cfg: &Config, project: &str, name: &str, kind: &str, pick: Pick) -> Res<Changed> {
+        self.create_marked(cfg, project, name, true, |project| session::create_offered_agent(cfg, kind, project, pick.model, pick.effort))
+    }
+
     fn create_via(&self, cfg: &Config, project: &str, name: &str, launch: impl FnOnce(&str) -> Res<String>) -> Res<Changed> {
+        self.create_marked(cfg, project, name, false, launch)
+    }
+
+    fn create_marked(&self, cfg: &Config, project: &str, name: &str, setup: bool, launch: impl FnOnce(&str) -> Res<String>) -> Res<Changed> {
         let project = canonical_dir(project)?;
         // The file lock is taken before the launch stops counting, so no `load` sees the new agent as an orphan.
         let (agent, _held) = {
@@ -359,7 +376,7 @@ impl Tasks {
             n => (n.to_string(), false),
         };
         let id = unique_id(&file.tasks, now_ms());
-        file.tasks.push(Task { id: id.clone(), project, name, auto_name, created_at: agent::now_secs(), agents: vec![agent.clone()] });
+        file.tasks.push(Task { id: id.clone(), project, name, auto_name, created_at: agent::now_secs(), agents: vec![agent.clone()], setup });
         file.current = Some(id);
         write(cfg, &file)?;
         Ok(Changed { file, agent: Some(agent) })
@@ -531,6 +548,7 @@ mod tests {
             auto_name: true,
             created_at,
             agents: agents.iter().map(|s| s.to_string()).collect(),
+            setup: false,
         }
     }
 
@@ -819,6 +837,31 @@ mod tests {
         });
         let file = read(&cfg).unwrap().unwrap();
         assert_eq!(file.tasks.iter().filter(|t| t.project == project).count(), 1, "{:?}", file.tasks);
+        let _ = std::fs::remove_dir_all(&cfg.home);
+    }
+
+    #[test]
+    fn a_conversation_started_where_setup_made_a_task_gets_a_personal_task() {
+        let install = Task { setup: true, ..task("t-1", "/Users/me", 1, &["terminal-install"]) };
+        let file = TaskFile { current: Some("t-1".into()), tasks: vec![install.clone()], ..Default::default() };
+        let got = adopt_orphans(file, &[aref("codex-a", "/Users/me", 5), aref("codex-b", "/Users/me", 6)], 9);
+        assert_eq!(got.tasks[0], install, "the setup task takes no conversation");
+        assert_eq!(got.tasks.len(), 2);
+        let own = &got.tasks[1];
+        assert_eq!((own.project.as_str(), own.setup, own.agents.as_slice()), ("/Users/me", false, &["codex-a".to_string(), "codex-b".to_string()][..]));
+    }
+
+    #[test]
+    fn a_setup_terminal_s_task_is_marked_and_the_user_s_own_in_the_same_folder_is_not() {
+        let (cfg, project) = scratch("setup");
+        let tasks = Tasks::default();
+        tasks.create_marked(&cfg, &project, "Install Codex", true, |_| Ok("shifu-test-setup".to_string())).unwrap();
+        tasks.create_via(&cfg, &project, "", |_| Ok("shifu-test-own".to_string())).unwrap();
+        let file = read(&cfg).unwrap().unwrap();
+        assert_eq!(file.tasks.iter().map(|t| t.setup).collect::<Vec<_>>(), [true, false]);
+        // Only a setup task carries the field, so files read by older builds look as before.
+        let text = std::fs::read_to_string(cfg.home.join("tasks.json")).unwrap();
+        assert_eq!(text.matches("\"setup\"").count(), 1, "{text}");
         let _ = std::fs::remove_dir_all(&cfg.home);
     }
 }

@@ -126,9 +126,12 @@ function btn(text: string, className: string, onClick: () => void): HTMLButtonEl
   return b;
 }
 
+/** The class only the first-run guide's overlay has: the Setup Checklist shares its look (`.guide`), not its identity. */
+export const WELCOME_GUIDE = "welcome-guide";
+
 /** Puts the guide over the window. Finishing or skipping saves `guide_done`, so it does not come back. */
 export function showGuide(createTasks: CreateTasks): void {
-  const overlay = el("div", "guide");
+  const overlay = el("div", `guide ${WELCOME_GUIDE}`);
   const card = el("div", "guide-card guide-scan");
   card.setAttribute("role", "dialog");
   card.setAttribute("aria-label", tr("开始使用 Shifu", "Welcome to Shifu"));

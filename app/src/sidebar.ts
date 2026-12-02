@@ -1,6 +1,5 @@
 import { botPortraits, residentPortrait } from "./botportraits";
 import { tr } from "./i18n";
-import { parseHiddenRoles, storedItem } from "./storedjson";
 import { type PickerRole, showBotPicker } from "./botpicker";
 import { progressSummary } from "./supervision";
 import { getPanelData } from "dockview";
@@ -15,7 +14,11 @@ import { agentMenuItems, renameAgent } from "./tab";
 import { pinItem, unreadItem } from "./marks";
 import { bindSidebarReorder } from "./sidebarreorder";
 import { agentMemory } from "./memory";
+import { RoleSaves } from "./roles";
 import {
+  isOwnedDir,
+  type OwnedDirs,
+  ownTasks,
   type Project,
   projectsOf,
   withPickedFolders,
@@ -60,6 +63,10 @@ export interface SidebarActions {
   openRole(role: Role, anchor: HTMLElement): void;
   /** Forget the role's agent and model; the next start asks again. */
   repickRole(role: Role): void;
+  /** Saves the pinned roles now in 我的 Bot for the next start (`RoleSaves` runs one at a time). */
+  saveRoles(roles: Role[]): Promise<void>;
+  /** Reads the saved roles again (`save`: decided now, still to be written); null while they cannot be read. */
+  loadRoles(): Promise<{ roles: Role[]; save: boolean } | null>;
   listBots(): Promise<readonly ResidentBot[]>;
   joinBot(id: BotId): Promise<readonly ResidentBot[]>;
   /** Off 我的 Bot; its folder and conversation stay for when it is added back. */
@@ -71,8 +78,9 @@ export interface SidebarActions {
 export type Role = "pm" | "daily";
 
 const HEADER_CAT_KEY = "shifu.headerCat";
-/** Roles the user took off 我的 Bot. */
-const HIDDEN_ROLES_KEY = "shifu.hiddenRoles";
+/** Roles the user took off 我的 Bot, as earlier versions saved them; read once to decide `shown_roles` (roles.ts). */
+export const HIDDEN_ROLES_KEY = "shifu.hiddenRoles";
+export const ROLES: readonly Role[] = ["pm", "daily"];
 
 const ROLE_ICONS: Record<Role, string> = {
   pm: '<svg width="18" height="18" viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="2.5" y="5.5" width="13" height="10" rx="2"/><path d="M6.5 5.5v-2h5v2M2.5 9.5a16 16 0 0 0 13 0M9 9v3"/></svg>',
@@ -709,7 +717,17 @@ export class Sidebar {
   private readonly catImage = el("img", "header-cat-portrait");
   private readonly botSection = el("div", "resident-section");
   private readonly addBot = el("button", "icon-btn side-label-add");
-  private hiddenRoles = parseHiddenRoles(storedItem(HIDDEN_ROLES_KEY), Object.keys(ROLE_ICONS) as Role[]);
+  /** None until `setShownRoles`: a new user's 我的 Bot starts empty, so nothing shows before the choice is read. */
+  private shownRoles = new Set<Role>();
+  private roleSaves = this.newRoleSaves([]);
+  /** False while the saved roles could not be read: nothing is written over them until a read succeeds. */
+  private rolesKnown = true;
+  /** The read that recovers them, shared by every change made while it runs. */
+  private recovering: Promise<boolean> | null = null;
+  /** Repaints the picker shown last with the roles as saved (`rolesSettled`). */
+  private pickerFollow: ((roles: readonly PickerRole[]) => void) | null = null;
+  /** `<home>/bots`: every resident bot's folder is in it (`setBotsRoot`). */
+  private botsRoot: string | null = null;
   private readonly botRows = el("div", "resident-bots");
   private bots: readonly ResidentBot[] = [];
   private readonly waitingLabel = el("div", "side-label", tr("在等你", "Waiting for you"));
@@ -766,9 +784,9 @@ export class Sidebar {
     this.progressRow.addEventListener("click", () => actions.showProgress());
     this.pinned = {
       pm: new PinnedRow(actions, "pm", tr("项目经理", "Project Manager"), tr("常驻的助理：问它哪些在等你、某件事做到哪了，也能替你给某个对话传话", "Your resident assistant: ask what's waiting for you or how something is going; it can also pass a message to a conversation"),
-        () => this.setRoleShown("pm", false)),
+        () => void this.setRoleShown("pm", false)),
       daily: new PinnedRow(actions, "daily", tr("每日分析", "Daily Analysis"), tr("汇总各项目推进与阻碍；安全、云机和用量报告需自行配置来源", "Sums up each project's progress and blockers; security, cloud machine and usage reports need their sources set up"),
-        () => this.setRoleShown("daily", false)),
+        () => void this.setRoleShown("daily", false)),
     };
     // Hidden until its folder is known (an older backend without the role leaves it hidden).
     this.pinned.daily.element.hidden = true;
@@ -900,19 +918,80 @@ export class Sidebar {
     this.render();
   }
 
-  private setRoleShown(role: Role, shown: boolean): void {
-    const hidden = new Set(this.hiddenRoles);
-    if (shown) hidden.delete(role);
-    else hidden.add(role);
-    this.hiddenRoles = hidden;
-    localStorage.setItem(HIDDEN_ROLES_KEY, JSON.stringify([...hidden]));
+  /** Writes go one at a time; once none is left the rows show what was saved, so a failed write does not leave a
+   *  role looking added (or removed). */
+  private newRoleSaves(saved: readonly Role[]): RoleSaves<Role> {
+    return new RoleSaves<Role>(saved, (roles) => this.actions.saveRoles(roles), (roles) => {
+      this.shownRoles = new Set(roles);
+      this.rolesSettled();
+    }, reportError);
+  }
+
+  /** The rows changed to what is saved: the open picker (the one shown last) follows, whichever picker the change
+   *  was made in. */
+  private rolesSettled(): void {
     this.render();
+    this.pickerFollow?.(this.pickerRoles());
+  }
+
+  /** The pinned roles in 我的 Bot: as saved, or as main.ts decided them the first time (`save`, then written). */
+  setShownRoles(roles: readonly Role[], save = false): void {
+    this.rolesKnown = true;
+    this.shownRoles = new Set(roles);
+    this.roleSaves = this.newRoleSaves(roles);
+    if (save) void this.roleSaves.save(roles);
+    this.rolesSettled();
+  }
+
+  /** The saved roles could not be read: none is shown, and a change waits for a successful read (`setRoleShown`), so
+   *  a guess never replaces what is saved. */
+  setRolesUnknown(): void {
+    this.rolesKnown = false;
+    this.shownRoles = new Set();
+    this.rolesSettled();
+  }
+
+  /** Adds or removes a role; resolves once that is saved or has failed, the rows then showing what is saved. */
+  private async setRoleShown(role: Role, shown: boolean): Promise<void> {
+    if (!this.rolesKnown) {
+      // One read for every change made meanwhile: each is applied after it, in the order made, to what it found.
+      this.recovering ??= this.actions.loadRoles().then((read) => {
+        this.recovering = null;
+        if (read) this.setShownRoles(read.roles, read.save);
+        else reportError(tr("读不到「我的 Bot」的设置，没有改动。", "Couldn't read your My Bots settings; nothing was changed."));
+        return read !== null;
+      });
+      if (!(await this.recovering)) return;
+    }
+    const next = new Set(this.shownRoles);
+    if (shown) next.add(role);
+    else next.delete(role);
+    this.shownRoles = next;
+    this.render();
+    await this.roleSaves.save(ROLES.filter((r) => next.has(r)));
+  }
+
+  /** The pinned role whose own folder `dir` is, if any. */
+  roleOfDir(dir: string): Role | null {
+    return ROLES.find((role) => this.pinned[role].dir === dir) ?? null;
+  }
+
+  setBotsRoot(dir: string): void {
+    this.botsRoot = dir;
+    this.render();
+  }
+
+  /** The folders that belong to a pinned role or a resident bot rather than to the user's own work: their tasks
+   *  are not projects, New Task never offers them, and the first-run guide does not count them (#313). Removed
+   *  bots and hidden roles still own their folders; a bot is told by its path even when its profile is unreadable. */
+  ownedDirs(): OwnedDirs {
+    return { roles: [this.pinned.pm.dir, this.pinned.daily.dir, ...this.bots.map((bot) => bot.dir)], botsRoot: this.botsRoot };
   }
 
   /** 项目经理 always; 每日分析 once its folder is known. */
   private pickerRoles(): PickerRole[] {
     return Object.values(this.pinned).filter((row) => row.role === "pm" || row.dir !== null).map((row) => ({
-      id: row.role, name: row.name, purpose: row.description, icon: ROLE_ICONS[row.role], joined: !this.hiddenRoles.has(row.role),
+      id: row.role, name: row.name, purpose: row.description, icon: ROLE_ICONS[row.role], joined: this.shownRoles.has(row.role),
     }));
   }
 
@@ -924,11 +1003,13 @@ export class Sidebar {
         this.setBots(bots);
         return bots;
       },
-      setRole: (id, joined) => {
-        this.setRoleShown(id as Role, joined);
+      // Resolves with the roles as saved, so the open picker shows a failed Add as not added, ready to try again.
+      setRole: async (id, joined) => {
+        await this.setRoleShown(id as Role, joined);
         return this.pickerRoles();
       },
       openRole: (id, opener) => this.actions.openRole(id as Role, opener),
+      follow: (update) => (this.pickerFollow = update),
       join: async (id) => {
         const bots = await this.actions.joinBot(id);
         localStorage.setItem(HEADER_CAT_KEY, id);
@@ -982,8 +1063,8 @@ export class Sidebar {
       : getAgents().some((agent) => agent.status === "running") ? "working" : "idle";
     const searching = this.query.trim() !== "";
     this.results.hidden = !searching;
-    this.pinned.pm.element.hidden = searching || this.hiddenRoles.has("pm");
-    this.pinned.daily.element.hidden = searching || this.pinned.daily.dir === null || this.hiddenRoles.has("daily");
+    this.pinned.pm.element.hidden = searching || !this.shownRoles.has("pm");
+    this.pinned.daily.element.hidden = searching || this.pinned.daily.dir === null || !this.shownRoles.has("daily");
     this.progressRow.hidden = searching;
     this.botSection.hidden = searching;
     const currentProject = getTasks().find((task) => task.id === getCurrentId())?.project;
@@ -1021,11 +1102,9 @@ export class Sidebar {
 
   /** Project folders in sidebar order, excluding resident bot folders. */
   shownProjects(): Project[] {
-    const pinnedDirs = new Set([this.pinned.pm.dir, this.pinned.daily.dir]);
-    // Removed bots still own their existing conversations.
-    for (const bot of this.bots) pinnedDirs.add(bot.dir);
-    const projects = projectsOf(getTasks().filter((t) => !pinnedDirs.has(t.project)), getProjectOrder(), getTaskOrder(), getPinnedTasks());
-    return withPickedFolders(projects, getPickedFolders(), pinnedDirs);
+    const owned = this.ownedDirs();
+    const projects = projectsOf(ownTasks(getTasks(), owned), getProjectOrder(), getTaskOrder(), getPinnedTasks());
+    return withPickedFolders(projects, getPickedFolders().filter((path) => !isOwnedDir(path, owned)));
   }
 
   private toggle(path: string): void {

@@ -33,4 +33,14 @@ describe("menu routing", () => {
     await vi.waitFor(() => expect(failed).toHaveBeenCalled());
     expect(getLanguage()).toBe("en");
   });
+
+  it("opens the Welcome Guide locally even while the remote controller is in front (#313)", () => {
+    const remote = vi.fn(() => true);
+    const leaveRemote = vi.fn();
+    const workspace = vi.fn();
+    routeMenu("welcome-guide", { app: () => false, remote, leaveRemote, workspace });
+    expect(leaveRemote).toHaveBeenCalledOnce();
+    expect(remote).not.toHaveBeenCalled();
+    expect(workspace).toHaveBeenCalledWith("welcome-guide");
+  });
 });

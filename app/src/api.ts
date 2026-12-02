@@ -19,6 +19,13 @@ export const setBeforeAgentStart = (gate: (kind?: string) => Promise<void>) => {
 };
 const starting = <T>(kind: string | undefined, cmd: string, args: Record<string, unknown>) =>
   beforeAgentStart(kind).then(() => invoke<T>(cmd, args));
+/** Runs before an existing conversation's process is started again (Resume, Retry), whoever asks: the sidebar, a
+ *  search result, the exited banner. main.ts brings a pinned role's instructions up to date there (#313). */
+let beforeRelaunch: (name: string) => Promise<void> = () => Promise.resolve();
+export const setBeforeRelaunch = (step: (name: string) => Promise<void>) => {
+  beforeRelaunch = step;
+};
+const relaunching = (name: string, cmd: string) => beforeRelaunch(name).then(() => starting<void>(undefined, cmd, { name }));
 
 export const agentNew = (kind: string, cwd: string) => starting<string>(kind, "agent_new", { kind, cwd });
 /** Ends the agent and takes it off its task. */
@@ -75,6 +82,13 @@ export const botSave = (id: BotId, profile: BotProfile) => invoke<ResidentBot[]>
 export const botOpen = (id: BotId, kind: string, pick: PickArgs) => starting<Changed>(kind, "bot_open", { id, kind, ...pick });
 
 export const pmDir = () => invoke<string>("pm_dir");
+/** The pinned roles in 我的 Bot (`shown`, null until decided) and the roles whose folder an earlier version left. */
+export const rolesGet = () => invoke<{ shown: string[] | null; present: string[] } | null>("roles_get");
+export const rolesSet = (roles: string[]) => invoke<void>("roles_set", { roles });
+/** `<home>/bots`, where every resident bot's own folder is. */
+export const botsDir = () => invoke<string>("bots_dir");
+/** Brings an open pinned role's Shifu-made instructions up to date (language, version); the user's edits stay. */
+export const roleRefresh = (role: string) => invoke<void>("role_refresh", { role });
 /** Why the installed `shifu` CLI does not match this app, or null when it does. */
 export const cliMismatch = () => invoke<string | null>("cli_mismatch");
 /** After an update that changed the signing certificate: whether the chats still run under the old build (F28). */
@@ -143,9 +157,9 @@ export const fileSave = (path: string, expected: string, text: string) => invoke
 /** Raw bytes in the body; the name in a header, percent-encoded because headers are ASCII. */
 export const dropSave = (name: string, bytes: ArrayBuffer) =>
   invoke<string>("drop_save", bytes, { headers: { "x-name": encodeURIComponent(name) } });
-export const agentResume = (name: string) => starting<void>(undefined, "agent_resume", { name });
+export const agentResume = (name: string) => relaunching(name, "agent_resume");
 /** Starts an agent that ended at its launch again, fresh (see `retry_agent`). */
-export const agentRetry = (name: string) => starting<void>(undefined, "agent_retry", { name });
+export const agentRetry = (name: string) => relaunching(name, "agent_retry");
 
 /** Why an agent ended right after it started (src/launch_failure.rs). */
 export interface LaunchFailure {
