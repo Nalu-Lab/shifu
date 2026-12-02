@@ -2,7 +2,7 @@
 
 [Back to Shifu](../README.en.md)　[中文](INSTALL.md)
 
-Shifu provides an [Apple Silicon preview package](https://github.com/Nalu-Lab/shifu/releases/tag/remote-v0.4.14-preview.1) containing the app, matching CLI and setup instructions. Ordinary sessions need neither Rust nor tmux (the app carries its own tmux), and most agents can be installed and signed in from the first-run screen; StepFun additionally needs Node/Pi. [Remote setup and pairing](REMOTE-RELAY.en.md) is only for connecting another Mac; a first install does not need it.
+Shifu provides an [Apple Silicon preview package](https://github.com/Nalu-Lab/shifu/releases/tag/remote-v0.4.14-preview.1) containing the app, matching CLI and setup instructions. Ordinary sessions need neither Rust nor tmux (the app carries its own tmux), and most agents install from the first-run screen (Claude and Codex can also sign in there, the others sign in in their first conversation); StepFun additionally needs Node/Pi. [Remote setup and pairing](REMOTE-RELAY.en.md) is only for connecting another Mac; a first install does not need it.
 
 Use the download for ordinary sessions; source-build instructions are in the developer section below.
 
@@ -16,7 +16,7 @@ The app is signed with Apple's Developer ID and notarized by Apple, so macOS ask
 
 ## Quick start
 
-Download, move to `~/Applications`, open, tick your projects and press Start: four steps to your first conversation. No Rust or tmux needed (the app carries its own tmux), and no need to install or sign in to an agent first: most agents install with one click on the first-run screen, and sign-in happens there or in the first conversation. The window follows your system language.
+Download, move to `~/Applications`, open, tick your projects and press Start: four steps to your first conversation. No Rust or tmux needed (the app carries its own tmux), and no need to install or sign in to an agent first: most agents install from the first-run screen; Claude and Codex can also sign in there, and the others sign in in their first conversation. The window follows your system language.
 
 <!-- cli-step: optional (the app in the linked release carries its CLI; scripts/release/check-docs.py checks this against the release tag) -->
 
@@ -26,7 +26,7 @@ Paste this into Claude Code or Codex:
 
 ```text
 Install Shifu (https://github.com/Nalu-Lab/shifu) for me. Read README.en.md and docs/INSTALL.en.md first.
-1. Confirm this is an Apple Silicon Mac and check which agents I have installed. Do not install tmux (the app carries its own); a missing or signed-out agent needs nothing up front: most agents install with one click on Shifu's first screen, and sign-in happens there or in the first conversation.
+1. Confirm this is an Apple Silicon Mac and check which agents I have installed. Do not install tmux (the app carries its own); a missing or signed-out agent needs nothing up front: most agents install from Shifu's first screen; Claude and Codex can also sign in there, and the others sign in in their first conversation.
 2. Download the ZIP and SHA256SUMS from release remote-v0.4.14-preview.1 (https://github.com/Nalu-Lab/shifu/releases/tag/remote-v0.4.14-preview.1), not any other release. Verify the download and extracted-file checksums. Use the packaged app and CLI by default; do not install Rust or build from source.
 3. Follow the package instructions: put Shifu.app in ~/Applications (create the folder if it does not exist). The app carries its matching CLI for conversation status, notifications and the project manager, so nothing else is needed. Ask me whether I want shifu in a terminal; if so, install the package's bin/shifu to ~/.cargo/bin/shifu, add ~/.cargo/bin to the current shell PATH, verify shifu --help, and explain the full-path option for new terminals. For an existing installation, explain the brief quit needed for the upgrade and preserve the old app, CLI and sessions. Do not overwrite a running app.
 4. Tell me that the package is notarized by Apple, so macOS only asks once whether to open it, and that: Before your first conversation, Shifu asks once how agents may act, with Agent's own settings preselected; change it any time under Permissions in the new-task form. Leave system security prompts to me. Configure StepFun, computer use, a remote relay or background follow-up only if I request them.
@@ -38,7 +38,7 @@ Install Shifu (https://github.com/Nalu-Lab/shifu) for me. Read README.en.md and 
 1. Download the ZIP and `SHA256SUMS` from [release remote-v0.4.14-preview.1](https://github.com/Nalu-Lab/shifu/releases/tag/remote-v0.4.14-preview.1). In the download folder, run `shasum -a 256 -c SHA256SUMS` and extract the ZIP once it says `OK`.
 2. Move `Shifu.app` to `~/Applications`. If that folder does not exist yet, create it: run `mkdir -p ~/Applications` in Terminal, or press ⇧⌘H in Finder to open your home folder and make a new folder named `Applications`.
 3. Open Shifu. The package is notarized by Apple, so macOS asks only once whether to open it.
-4. The first screen finds the agents and projects on this Mac: tick your projects and press Start to get one task per project, with the first conversation open. If an agent is missing, press Install on that screen to run its installer in a Shifu terminal tab (agents installed with npm need Node.js first; a few only have an install link); if one is not signed in, press Sign In or sign in when the agent asks in its first conversation. Or press Skip and use Add Project on the empty page later.
+4. The first screen finds the agents and projects on this Mac: tick your projects and press Start to get one task per project, with the first conversation open. If an agent is missing, press Install on that screen to run its installer in a Shifu terminal tab (agents installed with npm need Node.js first; a few only have an install link); Claude and Codex can also sign in there with Sign In, and the others sign in when they ask in their first conversation. Or press Skip and use Add Project on the empty page later.
 
 - Why your own `~/Applications` rather than `/Applications`: the app updates itself in place, and in `/Applications` macOS asks for an administrator password; a separately installed terminal `shifu` also looks in `~/Applications/Shifu.app` for the remote gateway.
 - Codex asks you to review its hooks on first launch; read them before deciding whether to trust them.
