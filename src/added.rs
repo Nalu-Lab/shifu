@@ -2,6 +2,7 @@
 use crate::agent::{Kind, Res, shifu_home};
 use crate::{agents_spec, app_session, clis, commands, hook, lang::tr, launch, user_agents};
 use serde::Serialize;
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
 pub const USAGE: &str = "用法: shifu added [--context] [--json]\n  列出生成的文件、用户配置中的钩子、默认启动命令和注入的说明。--context 显示固定说明的原文。默认查看桌面端；设 SHIFU_HOME 可查看其他工作台。";
@@ -165,45 +166,52 @@ fn printable(text: &str) -> String {
     text.chars().map(|ch| if ch.is_control() { ch.escape_default().to_string() } else { ch.to_string() }).collect()
 }
 
-fn show_file(file: &File) {
-    println!("  [{}] {}  {}", state(if file.present { "present" } else { "absent" }), printable(&file.path.to_string_lossy()), file.purpose);
+fn show_file(out: &mut impl Write, file: &File) -> io::Result<()> {
+    writeln!(out, "  [{}] {}  {}", state(if file.present { "present" } else { "absent" }), printable(&file.path.to_string_lossy()), file.purpose)
 }
 
-fn show(report: Report) {
-    println!("{}  {}", tr("Shifu 主目录", "Shifu home"), printable(&report.home.to_string_lossy()));
-    println!("\n{}", tr("Shifu 生成的文件（删除后，对应的启动程序会重建）", "Generated files (their launchers recreate them when needed)"));
-    for file in &report.own_files { show_file(file); }
-    println!("\n{}", tr("用户配置中的 Shifu 钩子", "Shifu hooks in user settings"));
+fn show(out: &mut impl Write, report: Report) -> io::Result<()> {
+    writeln!(out, "{}  {}", tr("Shifu 主目录", "Shifu home"), printable(&report.home.to_string_lossy()))?;
+    writeln!(out, "\n{}", tr("Shifu 生成的文件（删除后，对应的启动程序会重建）", "Generated files (their launchers recreate them when needed)"))?;
+    for file in &report.own_files { show_file(out, file)?; }
+    writeln!(out, "\n{}", tr("用户配置中的 Shifu 钩子", "Shifu hooks in user settings"))?;
     for file in &report.your_files {
-        println!("  [{}] {}  {}", state(file.hooks), printable(&file.path.to_string_lossy()), file.remove);
-        if file.backup_present { println!("    {}  {}", tr("首次修改前的备份", "First backup"), printable(&file.backup.to_string_lossy())); }
+        writeln!(out, "  [{}] {}  {}", state(file.hooks), printable(&file.path.to_string_lossy()), file.remove)?;
+        if file.backup_present { writeln!(out, "    {}  {}", tr("首次修改前的备份", "First backup"), printable(&file.backup.to_string_lossy()))?; }
     }
-    println!("\n{}", tr("自定义 Agent 列表（删除相应条目可移除）", "Custom agents (remove an entry to stop offering it)"));
-    show_file(&report.agent_definitions);
+    writeln!(out, "\n{}", tr("自定义 Agent 列表（删除相应条目可移除）", "Custom agents (remove an entry to stop offering it)"))?;
+    show_file(out, &report.agent_definitions)?;
     let perms = match report.permissions { launch::Permissions::Own => "own", launch::Permissions::Bypass => "bypass" };
-    println!("\n{} ({perms})", tr("已安装 Agent 的默认启动命令", "Default launch commands for installed agents"));
-    if report.launches.is_empty() { println!("  {}", tr("未找到已安装的 Agent。", "No installed agents found.")); }
-    for launch in report.launches { println!("  {}  {}", launch.agent, printable(&launch.command)); }
-    println!("\n{}", tr("启动时注入的说明", "Startup notes"));
+    writeln!(out, "\n{} ({perms})", tr("已安装 Agent 的默认启动命令", "Default launch commands for installed agents"))?;
+    if report.launches.is_empty() { writeln!(out, "  {}", tr("未找到已安装的 Agent。", "No installed agents found."))?; }
+    for launch in report.launches { writeln!(out, "  {}  {}", launch.agent, printable(&launch.command))?; }
+    writeln!(out, "\n{}", tr("启动时注入的说明", "Startup notes"))?;
     for note in report.context {
-        println!("  {}", note.when);
-        if let Some(text) = note.text { println!("    {}", printable(&text)); }
+        writeln!(out, "  {}", note.when)?;
+        if let Some(text) = note.text { writeln!(out, "    {}", printable(&text))?; }
     }
-    println!("  {}", tr("从 Shifu 外直接启动 Agent 可跳过 Shifu 的启动参数和会话说明。", "Starting the agent outside Shifu omits these launch arguments and startup notes."));
-    for warning in report.warnings { eprintln!("shifu: {}", printable(&warning)); }
+    writeln!(out, "  {}", tr("从 Shifu 外直接启动 Agent 可跳过 Shifu 的启动参数和会话说明。", "Starting the agent outside Shifu omits these launch arguments and startup notes."))?;
+    for warning in report.warnings { writeln!(io::stderr().lock(), "shifu: {}", printable(&warning))?; }
+    Ok(())
 }
+
 
 pub fn run(args: &[String]) -> Res<()> {
     let (mut context, mut json) = (false, false);
     for arg in args {
         match arg.as_str() {
             "--context" => context = true, "--json" => json = true,
-            "-h" | "--help" => { println!("{}", tr(USAGE, USAGE_EN)); return Ok(()); }
+            "-h" | "--help" => return commands::write_report(|out| writeln!(out, "{}", tr(USAGE, USAGE_EN))),
             _ => return Err(crate::trf!("shifu added 不认识 {arg:?}。{}", "Unknown shifu added option {arg:?}. {}", tr(USAGE, USAGE_EN))),
         }
     }
     let report = collect(context)?;
-    if json { println!("{}", serde_json::to_string_pretty(&report).map_err(|e| e.to_string())?); }
-    else { show(report); }
-    Ok(())
+    commands::write_report(|out| {
+        if json {
+            serde_json::to_writer_pretty(&mut *out, &report)?;
+            writeln!(out)
+        } else {
+            show(out, report)
+        }
+    })
 }

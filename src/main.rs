@@ -98,7 +98,6 @@ fn subcommand_usage(cmd: &str) -> Option<&'static str> {
         "ask" => shifu::lang::tr("用法: shifu ask <对话> [--wait 秒] <问题>", "usage: shifu ask <conversation> [--wait seconds] <question>"),
         "reply" => shifu::lang::tr("用法: shifu reply <提问编号> <答复>", "usage: shifu reply <question id> <answer>"),
         "read" => shifu::lang::tr("用法: shifu read <对话> [行数]", "usage: shifu read <conversation> [lines]"),
-        "added" => shifu::lang::tr(shifu::added::USAGE, shifu::added::USAGE_EN),
         "agents" => shifu::lang::tr(shifu::clis::AGENTS_USAGE, shifu::clis::AGENTS_USAGE_EN),
         _ => return None,
     })

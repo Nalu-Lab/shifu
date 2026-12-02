@@ -450,7 +450,7 @@ pub(crate) fn write_report(write: impl FnOnce(&mut io::StdoutLock<'_>) -> io::Re
     match write(&mut out).and_then(|()| out.flush()) {
         Ok(()) => Ok(()),
         Err(error) if error.kind() == io::ErrorKind::BrokenPipe => Ok(()),
-        Err(error) => Err(crate::trf!("写出会话列表失败：{error}", "Writing the session list failed: {error}")),
+        Err(error) => Err(crate::trf!("写出报告失败：{error}", "Writing the report failed: {error}")),
     }
 }
 
