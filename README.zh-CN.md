@@ -28,7 +28,7 @@
 - **关掉窗口不会停。** 会话由独立的 tmux 服务管理；重新打开 Shifu，任务和分屏布局都会恢复。
 - **数据留在本机。** 没有账号，不收集遥测，见[隐私](#隐私)。
 
-支持 **Claude Code · Codex · Kimi · CodeBuddy · Antigravity · opencode · Pi**，以及可选的 **StepFun** 和 **Qwen Code**；自己的 CLI 可以写进 [`agents.json`](docs/AGENTS.md)。
+支持 **Claude Code · Codex · Kimi · CodeBuddy · Antigravity · opencode · Pi**，以及可选的 **StepFun** 和 **Qwen Code**；自己的 CLI 可以写进 [`agents.json`](docs/AGENTS.zh-CN.md)。
 
 > **早期版本。** 目前主要在 Apple Silicon Mac 上使用，可下载 Apple Silicon 预发布包或从源码编译；下载包用 Apple 开发者证书签名并经 Apple 公证。第一次开对话前 Shifu 会问一次 Agent 的权限，默认选「按 Agent 自己的设置」；只有你选「免确认（全权）」时，Claude、Codex、CodeBuddy、Kimi、Qwen Code 和 opencode 修改文件、执行命令才不再逐项询问（从旧版升级的保持原来的设置，见[权限模式](docs/INSTALL.zh-CN.md)）；安装前请读[启动说明](#快速开始)和[已知问题](#已知问题)。
 
@@ -86,7 +86,7 @@ export PATH="$HOME/.cargo/bin:$PATH"
 
 - 终端版用你自己装的 tmux，没有时用 `Shifu.app` 自带的，不用另装。
 - PATH 设置只对当前终端生效。新终端尚未配置该路径时，可运行 `"$HOME/.cargo/bin/shifu"`，或自行将该目录加入 shell 配置。
-- 只想用命令行：`shifu` 打开工作台，`shifu new claude ~/proj` 开一个 Agent，`shifu ls` 列出会话，`shifu agents` 看这台 Mac 上找到哪些 Agent CLI（自己的 CLI 可写进 `~/.shifu/app/agents.json`，见 [docs/AGENTS.md](docs/AGENTS.md)），`shifu jump` 跳到等待处理的会话。
+- 只想用命令行：`shifu` 打开工作台，`shifu new claude ~/proj` 开一个 Agent，`shifu ls` 列出会话，`shifu agents` 看这台 Mac 上找到哪些 Agent CLI（自己的 CLI 可写进 `~/.shifu/app/agents.json`，见 [docs/AGENTS.zh-CN.md](docs/AGENTS.zh-CN.md)），`shifu jump` 跳到等待处理的会话。
 
 </details>
 
@@ -172,7 +172,7 @@ export PATH="$HOME/.cargo/bin:$PATH"
 |---|---|
 | 安装与更新 | [安装说明](docs/INSTALL.zh-CN.md) · [更新记录](docs/UPDATES.md#中文) · [macOS 权限与更新](docs/MACOS-PERMISSIONS.md)（英文） |
 | 另一台 Mac 与手机 | [远程安装与配对](docs/REMOTE-RELAY.zh-CN.md) · [手机连接](docs/REMOTE.md) |
-| Agent | [Agent 描述表与自己的 CLI](docs/AGENTS.md) · [Qwen Code](docs/QWEN.md) · [StepFun](docs/STEPFUN.md) |
+| Agent | [Agent 描述表与自己的 CLI](docs/AGENTS.zh-CN.md) · [Qwen Code](docs/QWEN.md) · [StepFun](docs/STEPFUN.md) |
 | 浏览器与电脑操作 | [`shifu computer`](docs/COMPUTER-USE.md) · [`shifu browser`](docs/BROWSER-USE.md) · [Chrome 连接组件](docs/CHROME-BRIDGE.md) · [`shifu web`](docs/WEB-POOL.md) |
 | 长任务 | [杯子菜单](docs/STEAMCUP.md) · [后台托管](docs/AUTOPILOT.md) · [工作区与会话接续](docs/WORKSPACES.md)（英文） · [每日分析](docs/DAILY-ANALYSIS.md) · [进度页](docs/PROGRESS.md) |
 | 开发 | [参与方式](CONTRIBUTING.md)（英文） · [架构说明](docs/ARCHITECTURE.md) · [首次使用的设计记录](docs/ONBOARDING.md) · [发布流程](docs/RELEASING.md)（英文） · [构建缓存](docs/BUILD-CACHE.md)（英文） · [改动记录](CHANGELOG.md) |
