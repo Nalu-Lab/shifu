@@ -50,6 +50,10 @@ pub fn require_cli(cfg: &Config) -> Result<(), String> {
 /// The folder exists and its instructions are current (rewritten when the text or the `shifu` path changed).
 /// Returns the folder as tasks store it (canonical).
 pub fn ensure_dir(cfg: &Config) -> Result<String, String> {
+    ensure_dir_for(cfg, crate::ui_chinese())
+}
+
+fn ensure_dir_for(cfg: &Config, _chinese: bool) -> Result<String, String> {
     ensure_role_dir(cfg, "pm", &brief(&cfg.shifu_bin))
 }
 
@@ -138,6 +142,25 @@ mod tests {
         // The one left alone keeps following Shifu.
         assert_eq!(std::fs::read_to_string(Path::new(&dir).join("AGENTS.md")).unwrap(), "second default");
         std::fs::remove_dir_all(&cfg.home).unwrap();
+    }
+
+    #[test]
+    fn english_default_replaces_shipped_chinese_and_preserves_user_edits_independently() {
+        let cfg = role_home("languages");
+        let dir = std::path::PathBuf::from(ensure_dir_for(&cfg, true).unwrap());
+        let claude = dir.join("CLAUDE.md");
+        let agents = dir.join("AGENTS.md");
+        let zh = std::fs::read_to_string(&agents).unwrap();
+        assert!(zh.contains("用中文"));
+        std::fs::write(&claude, "My own Project Manager instructions").unwrap();
+        ensure_dir_for(&cfg, false).unwrap();
+        let en = std::fs::read_to_string(&agents).unwrap();
+        assert!(en.contains("Work and reply in English"));
+        assert!(en.contains("shifu tell <conversation> --from 'Project Manager'"));
+        assert_eq!(std::fs::read_to_string(&claude).unwrap(), "My own Project Manager instructions");
+        ensure_dir_for(&cfg, true).unwrap();
+        assert_eq!(std::fs::read_to_string(&agents).unwrap(), zh);
+        std::fs::remove_dir_all(cfg.home).unwrap();
     }
 
     #[test]

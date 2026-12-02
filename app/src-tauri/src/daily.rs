@@ -19,12 +19,37 @@ const BRIEF: &str = "# 每日分析
 
 /// The folder exists and its instructions are current. Returns the folder as tasks store it (canonical).
 pub fn ensure_dir(cfg: &Config) -> Result<String, String> {
+    ensure_dir_for(cfg, crate::ui_chinese())
+}
+
+fn ensure_dir_for(cfg: &Config, _chinese: bool) -> Result<String, String> {
     crate::pm::ensure_role_dir(cfg, "daily", BRIEF)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn daily_accepts_the_english_request_and_the_existing_scheduler_trigger() {
+        let home = std::env::temp_dir().join(format!("shifu-daily-locales-{}", std::process::id()));
+        let cfg = Config { home: home.clone(), socket: "s".into(), shifu_bin: "shifu".into(), user_statusline: None };
+        let dir = std::path::PathBuf::from(ensure_dir_for(&cfg, true).unwrap());
+        let agents = dir.join("AGENTS.md");
+        let original = std::fs::read_to_string(&agents).unwrap();
+        assert!(original.contains("开始分析 <日期>"));
+        // Before Shifu recorded the default, only an exact copy of the known old default can be migrated.
+        std::fs::remove_file(dir.join(".shifu-default")).unwrap();
+        std::fs::write(dir.join("CLAUDE.md"), "My own daily reports").unwrap();
+        ensure_dir_for(&cfg, false).unwrap();
+        let english = std::fs::read_to_string(&agents).unwrap();
+        assert!(english.contains("Start analysis <date>") && english.contains("开始分析"));
+        assert!(english.contains("Work and reply in English") && english.contains("shifu status --json"));
+        assert_eq!(std::fs::read_to_string(dir.join("CLAUDE.md")).unwrap(), "My own daily reports");
+        ensure_dir_for(&cfg, true).unwrap();
+        assert_eq!(std::fs::read_to_string(agents).unwrap(), original);
+        std::fs::remove_dir_all(home).unwrap();
+    }
 
     #[test]
     fn daily_gets_its_own_folder_with_instructions_next_to_the_project_manager() {
