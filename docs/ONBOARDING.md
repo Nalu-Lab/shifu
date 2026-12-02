@@ -114,9 +114,9 @@
 
 - **起因：** 下载包拿到一台全新的 Mac（可能没有 Homebrew、Node、tmux、任何 Agent）时，第 6、7 阶段只能给出终端命令和链接。目标：查找 → 列出 → 点一下。
 - **tmux 随 App 带：** `scripts/build-tmux.sh` 从固定版本的源码编出 arm64 tmux（libevent、utf8proc、jemalloc 静态链接，只依赖 `/usr/lib` 里 macOS 自带的库），`prepare-desktop.sh` 放进 `Contents/Resources/bin/tmux`，下载包另放一份 `bin/tmux`。`src/tmux.rs` 的选择顺序：`SHIFU_TMUX`；这个 socket 上正在运行的服务当初用的那个 tmux（启动时记在 `<SHIFU_HOME>/tmux-bin`，别的版本的 tmux 可能连不上它）；本人自己装的（Homebrew、/usr/local、PATH，跳过 Orca 的替身）；最后才是自带的。所以已有 tmux 的人照旧，没有的人不用装。
-- **安装 Agent：** 有 `install_command` 的 Agent 在清单和引导里有「安装」按钮。点了才运行（`app/src-tauri/src/setup.rs` 的 `setup_run`）：在当前任务（没有任务时在主目录新建一个「安装 …」任务）开一个终端标签，把命令打进去回车，本人看得到进度、能回答提问。清单（或引导）这时让开，右上角留「返回准备情况」；每 3 秒重新检测，找到这个 Agent 就自动回来。需要 npm 的在没有 Node 时只写「需要 Node.js」并链到 nodejs.org，Claude Code 的官方脚本不需要 Node，排在前面。命令只由后端按 Agent 表决定，页面传不了命令；测试时可用 `SHIFU_INSTALL_<ID>` 换成无害脚本。
+- **安装 Agent：** 有 `install_command` 的 Agent 在清单和引导里有「安装」按钮。点了才运行（`app/src-tauri/src/setup.rs` 的 `setup_run`）：在当前任务（没有任务时在主目录新建一个「安装 …」任务）开一个终端标签，把命令打进去回车，本人看得到进度、能回答提问。清单（或引导）这时让开，右上角留「返回准备情况」；每 3 秒重新检测，找到这个 Agent 就自动回来。需要 npm 的在没有 Node 时，命令前面加上 `shifu node install`：Shifu 从 nodejs.org 下载最新的 LTS 版（核对 SHA-256），放进 `~/.shifu/runtime`，再用它把 Agent 装进 `~/.shifu/runtime/npm-global`（见 `src/node_runtime.rs`）；这两个 bin 排在会话 PATH 的最后，本人自己装的 Node 和 Agent 总是优先。清单里有一行 Node.js，显示版本，可更新、移除；下载失败时说明原因，并留着 nodejs.org 的链接。Claude Code 的官方脚本不需要 Node，排在前面。命令只由后端按 Agent 表决定，页面传不了命令；测试时可用 `SHIFU_INSTALL_<ID>` 换成无害脚本。
 - **登录：** 已装但没找到登录信息的 Agent 有「登录」按钮：有 `login_command` 的在终端标签里运行它，没有的直接打开这个 Agent（它启动时会要求登录）。
 - **浏览器：** `shifu browser` 第一次使用时自己装运行时（`shifu browser install` 也行）：编进 CLI 的 `browser/package-lock.json`、`npm ci --ignore-scripts`、复制当前 Node 和它的 LICENSE，和 `scripts/install-browser.sh` 一样，不再需要仓库。没有 Node 20+ 时返回一行说明和那条命令。清单里的「设置」在终端标签里运行 `shifu browser install`。
 - **电脑操作：** 辅助程序随 App 带着（`Contents/Resources/helpers`）。第一次运行 `shifu computer` 命令（或 `shifu computer install`）时校验签名后放进 `~/Applications`；已装的不动。清单里的「设置」/「授权」装好后打开它的授权窗口，由本人在系统设置里授权；回到窗口时重新检查。
 - **清单的行：** tmux、Agent（安装 / 登录）、浏览器、电脑操作、通知（打开系统设置），每行一个按钮。空白页没准备好时只放一个「准备情况…」按钮。
-- **还做不到：** 用 npm 装的 Agent 仍要先装 Node.js（没有带 Node，太大）；通知授权读不出来（用的是旧的 NSUserNotification），只给打开设置的按钮。
+- **还做不到：** Shifu 自己的 Node 只在 Mac 上下载（App 里不带 Node，太大，第一次装 npm 类 Agent 时才下载）；通知授权读不出来（用的是旧的 NSUserNotification），只给打开设置的按钮。

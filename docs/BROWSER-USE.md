@@ -14,7 +14,7 @@ shifu browser doctor
 shifu browser guide
 ```
 
-没有 Node 时，`open` 等命令返回 `runtime_missing`，提示先装 Node.js 20+ 再运行 `shifu browser install`。在仓库里也可以运行 `bash scripts/install-browser.sh`，效果相同。
+没有 Node 时，`open` 等命令返回 `runtime_missing`，提示先运行 `shifu node install`（Shifu 从 nodejs.org 下载一份自己用的 Node.js）或自己装 Node.js 20+，再运行 `shifu browser install`；「准备情况」里的「设置」按钮会把这两步一起做。在仓库里也可以运行 `bash scripts/install-browser.sh`，效果相同。
 
 安装按 `browser/package-lock.json`（编进 CLI 里的同一份）安装依赖，将运行所需的 Node 可执行文件、许可和依赖放在 `~/.shifu/browser/runtime`；后续执行不依赖系统 PATH 中的 Node，不在操作时通过 npx 下载代码。再次安装会备份旧运行时。更新依赖前请先逐个关闭自己的浏览器会话；依赖升级可能令旧 daemon 不兼容。
 

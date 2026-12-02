@@ -38,7 +38,7 @@ Shifu 提供 [Apple Silicon 预发布包](https://github.com/Nalu-Lab/shifu/rele
 1. 从 [Release remote-v0.4.14-preview.1](https://github.com/Nalu-Lab/shifu/releases/tag/remote-v0.4.14-preview.1) 下载 ZIP 和 `SHA256SUMS`，在下载目录运行 `shasum -a 256 -c SHA256SUMS`，看到 `OK` 再解压。
 2. 把 `Shifu.app` **拷贝**（不是移动）到 `~/Applications`：在 Finder 里选中它按 ⌘C，到 `~/Applications` 按 ⌘V；或在解压后的文件夹里运行 `ditto Shifu.app ~/Applications/Shifu.app`。没有这个文件夹就先建一个：`mkdir -p ~/Applications`，或在 Finder 里按 ⇧⌘H 打开个人文件夹，新建名为 `Applications` 的文件夹。解压后的文件夹先留着：另装终端 `shifu` 时要用它完整校验。
 3. 打开 Shifu。下载包经 Apple 公证，macOS 只问一次是否打开。
-4. 第一屏会找出这台 Mac 上的 Agent 和项目：勾选项目，点「开始」，每个项目建一个任务并打开第一条对话。缺 Agent 时点这一屏的「安装」，在 Shifu 的终端标签里运行（用 npm 装的 Agent 要先有 Node.js；少数 Agent 只给安装说明链接）；Claude 和 Codex 没登录时可以点「登录」；其他 Agent 按各自的设置来（StepFun 和 Qwen 要先有 API 密钥，见 [StepFun](STEPFUN.md) 和 [Qwen](QWEN.md) 的说明）。也可以「跳过」，之后在空白页点「添加项目」。
+4. 第一屏会找出这台 Mac 上的 Agent 和项目：勾选项目，点「开始」，每个项目建一个任务并打开第一条对话。缺 Agent 时点这一屏的「安装」，在 Shifu 的终端标签里运行（用 npm 装的 Agent 在没有 Node.js 的 Mac 上，Shifu 先从 nodejs.org 下载一份自己用的，放在 `~/.shifu/runtime`，不用管理员密码；少数 Agent 只给安装说明链接）；Claude 和 Codex 没登录时可以点「登录」；其他 Agent 按各自的设置来（StepFun 和 Qwen 要先有 API 密钥，见 [StepFun](STEPFUN.md) 和 [Qwen](QWEN.md) 的说明）。也可以「跳过」，之后在空白页点「添加项目」。
 
 - 为什么是个人的 `~/Applications` 而不是 `/Applications`：App 在原地自我更新，放在 `/Applications` 时更新可能要输管理员密码；另装的终端 `shifu` 也到 `~/Applications/Shifu.app` 里找远程网关。
 - 第一次启动 Codex 会提示检查 hooks，请阅读后决定是否信任。

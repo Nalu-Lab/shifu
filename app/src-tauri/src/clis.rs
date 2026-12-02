@@ -29,6 +29,8 @@ pub struct Report {
     pub npm: Option<String>,
     /// The login shell's PATH was read this run (else it is last run's, or only the usual folders).
     pub shell_read: bool,
+    /// Shifu's own Node (`shifu::node_runtime`): whether it can be downloaded here, its version, its agents.
+    pub node: shifu::node_runtime::Status,
 }
 
 pub fn cached_shell_path(home: &Path) -> Option<String> {
@@ -59,7 +61,8 @@ pub fn report() -> Report {
     }
     let mut agents = clis::detect_with(&path, &users);
     with_sign_in(&mut agents, |kind| clis::signed_in(kind, &user_home, |key| std::env::var(key).ok()));
-    Report { agents, tmux, tmux_bundled, npm, shell_read: SHELL_READ.load(Ordering::Relaxed) }
+    let node = shifu::node_runtime::status(&shifu::node_runtime::Layout::for_home(&user_home));
+    Report { agents, tmux, tmux_bundled, npm, shell_read: SHELL_READ.load(Ordering::Relaxed), node }
 }
 
 /// Fills in `signed_in` for the installed agents (for the setup checklist); a missing agent has nothing to sign in.
@@ -114,6 +117,8 @@ mod tests {
         let got = startup_path(Some("/Users/e/.nvm/versions/node/v22.0.0/bin:/usr/bin"), "/usr/bin:/bin", "/Users/e");
         assert!(got.starts_with("/Users/e/.nvm/versions/node/v22.0.0/bin:/usr/bin:/bin:/Users/e/.kimi-code/bin:/Users/e/.local/bin:"), "{got}");
         assert!(got.contains(":/opt/homebrew/bin:") && got.contains(":/Users/e/.bun/bin"), "{got}");
+        // Shifu's own Node and the agents installed with it are last: the user's own always win.
+        assert!(got.ends_with(":/Users/e/.shifu/runtime/npm-global/bin:/Users/e/.shifu/runtime/node/bin"), "{got}");
     }
 
     #[test]

@@ -29,6 +29,7 @@ const USAGE: &str = "shifu — 多 agent 终端工作台
   shifu computer help          看窗口、点击、输入（macOS，不依赖 Orca）
   shifu find help              按用户的描述找本机文件：拖进 Shifu 的、微信收到的、下载的、Spotlight
   shifu browser help           浏览器 DOM、标签页、截图（Playwright）
+  shifu node help              没有 Node.js 时，Shifu 自己下载一份（装 npm 类 Agent 和浏览器用）
   shifu web help               多个 Agent 并行查网页：按本机内存限额、排队、用完释放
   shifu remote help            从手机连接桌面应用里的现有会话
 
@@ -66,6 +67,7 @@ usage:
   shifu computer help          see windows, click, type (macOS, no Orca needed)
   shifu find help              find files on this Mac from the user's description: dropped into Shifu, received in WeChat, downloaded, Spotlight
   shifu browser help           browser DOM, tabs, screenshots (Playwright)
+  shifu node help              without Node.js, Shifu downloads its own (for npm-based agents and the browser)
   shifu web help               web lookups for many agents in parallel: within this Mac's memory limit, queued, released when done
   shifu remote help            connect from a phone to existing sessions in the desktop app
 
@@ -140,6 +142,7 @@ fn dispatch(args: &[String]) -> Result<(), String> {
         Some("jump") => commands::cmd_jump(),
         Some("computer") => computer::run(&args[1..]),
         Some("browser") => shifu::browser::run(&args[1..]),
+        Some("node") => shifu::node_runtime::run(&args[1..]),
         Some("find") => shifu::find::run(&args[1..]),
         Some("web") => shifu::web::run(&args[1..]),
         Some("remote") => shifu::remote::run(&args[1..]),

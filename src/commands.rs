@@ -141,7 +141,8 @@ pub fn missing_agent(command: &str, dir: &std::path::Path, env: &PaneEnv, user_h
     }
     let program = &programs[0];
     let install_path = path_in_dir(path, dir);
-    let install = install.map(|c| (crate::clis::install_line_here(&c, &install_path, user_home), c));
+    let shifu_bin = std::env::current_exe().map(|p| p.to_string_lossy().into_owned()).unwrap_or_else(|_| "shifu".into());
+    let install = install.map(|c| (crate::clis::install_line_here(&c, &install_path, user_home, &shifu_bin), c));
     let url = url.filter(|u| !u.is_empty());
     let mut text = if &label == program {
         crate::trf!("没找到 {program} 命令，没有开新对话。", "The {program} command was not found; no conversation was started.")
@@ -152,7 +153,8 @@ pub fn missing_agent(command: &str, dir: &std::path::Path, env: &PaneEnv, user_h
         (Some((line, table)), _) => {
             text.push_str(&crate::trf!("\n在终端里运行下面的命令装好，再运行 shifu new {command}：\n  {line}", "\nInstall it by running this in a terminal, then run shifu new {command} again:\n  {line}"));
             // npm's global folder is not this user's: it goes to the per-user prefix, whose bin is not on PATH yet.
-            if line != table {
+            // (Shifu's own prefix needs no export: `shifu new` adds it to the pane's PATH.)
+            if line != table && line.contains(&format!("--prefix {}", crate::clis::USER_NPM_PREFIX)) {
                 let bin = crate::clis::USER_NPM_PREFIX.replacen('~', "$HOME", 1);
                 text.push_str(&crate::trf!(
                     "\n  export PATH=\"{bin}/bin:$PATH\"\n（它装进 {}，第二行让这个终端找得到它；也把这一行加进 ~/.zshrc，以后的终端才找得到。）",
@@ -188,7 +190,9 @@ impl PaneEnv {
         };
         let runtime = var("SHIFU_STEPFUN_RUNTIME");
         let runtime = if runtime.is_empty() || runtime.starts_with('/') { runtime } else { dir.join(runtime).to_string_lossy().into_owned() };
-        PaneEnv { path: crate::tmux::without_orca_bin(&var("PATH")), qwen_bin: in_project(var("SHIFU_QWEN_BIN")), stepfun_runtime: runtime }
+        // Shifu's own Node and the agents installed with it come after everything on this shell's PATH.
+        let path = crate::node_runtime::with_managed(&crate::tmux::without_orca_bin(&var("PATH")), &var("HOME"));
+        PaneEnv { path, qwen_bin: in_project(var("SHIFU_QWEN_BIN")), stepfun_runtime: runtime }
     }
 
     fn pairs(&self) -> Vec<(&'static str, String)> {
@@ -590,7 +594,15 @@ mod tests {
         let home = root.to_string_lossy().to_string();
 
         let codex = missing_agent("codex", &root, &paths, &home, &[]).expect("codex is not on this PATH");
-        assert!(codex.contains("codex") && codex.contains("Codex") && codex.contains("npm install -g @openai/codex"), "{codex}");
+        assert!(codex.contains("codex") && codex.contains("Codex") && codex.contains("@openai/codex"), "{codex}");
+        // No npm here: on a Mac, Shifu's own Node is installed first and the agent goes into its prefix (no export
+        // to add: `shifu new` puts that prefix on the pane's PATH); elsewhere the table's command as it is.
+        if crate::node_runtime::platform().is_some() {
+            assert!(codex.contains(" node install && PATH=") && codex.contains(".shifu/runtime/npm-global"), "{codex}");
+            assert!(!codex.contains("export PATH"), "{codex}");
+        } else {
+            assert!(codex.contains("npm install -g @openai/codex"), "{codex}");
+        }
         assert!(codex.contains("https://"), "the install page too: {codex}");
         let unknown = missing_agent("no-such-agent-xyz", &root, &paths, &home, &[]).expect("an unknown program");
         assert!(unknown.contains("no-such-agent-xyz") && unknown.contains("shifu agents"), "{unknown}");
@@ -620,6 +632,9 @@ mod tests {
         assert_eq!(env.stepfun_runtime, root.join("rt.js").to_string_lossy());
         let env = PaneEnv::for_project(&root, |k| if k == "SHIFU_QWEN_BIN" { "qwen-private".into() } else { String::new() });
         assert_eq!(env.qwen_bin, "qwen-private", "a name stays a name");
+        // The pane's PATH is this shell's, then Shifu's own Node and the agents installed with it.
+        let env = PaneEnv::for_project(&root, |k| match k { "PATH" => "/u/bin:/bin".into(), "HOME" => "/Users/e".into(), _ => String::new() });
+        assert_eq!(env.path, "/u/bin:/bin:/Users/e/.shifu/runtime/npm-global/bin:/Users/e/.shifu/runtime/node/bin");
         std::fs::remove_dir_all(&root).unwrap();
     }
 }
