@@ -1,2 +1,2 @@
-- GitHub 的 macOS 机器一直没空、检查或发布构建的作业还没开始就被取消时，会自动重跑（最多四次），不再显示成失败；真的失败、或已被更新的提交取代的运行不会重跑。
-- When GitHub's macOS machines are all busy and a check or release job is cancelled before it starts, it is re-run automatically (up to four attempts) instead of ending as a failure. Real failures and runs superseded by a newer commit are not re-run.
+- main 上的检查遇到 GitHub 的 macOS 机器一直没空、作业还没开始就被取消时，会自动重跑（最多四次），不再一直显示失败；只重跑 GitHub 明确标明「没有机器接手」的作业，真的失败、被人或更新的提交取消的运行不会重跑。发布构建仍由人手动重跑。
+- When GitHub's macOS machines are all busy and a check on main is cancelled before it starts, it is re-run automatically (up to four attempts) instead of staying red. Only jobs GitHub itself marks as not acquired by a runner are re-run; real failures and runs cancelled by a person or a newer commit are not. Release builds are still re-run by hand.
