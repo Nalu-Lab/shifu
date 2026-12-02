@@ -58,7 +58,7 @@ fn conversation_with(socket: &str, home: &Path, name: &str, status: Status, sess
         status, status_since: 1, window_id: Some(window.into()), pane_id: Some(pane.into()), session_id: session.map(Into::into),
         last_message: Some("done".into()), waiting_for: None, approval: None, model: None, effort: None, label: None,
         // As the new hook writes a finished turn.
-        turn_done: status == Status::NeedsReply, prompted: None, rev: 0,
+        turn_done: status == Status::NeedsReply, rev: 0,
     };
     agent::save(&record).unwrap();
     (agent::load(name).unwrap().unwrap(), pid)
