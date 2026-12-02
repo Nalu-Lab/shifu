@@ -110,7 +110,14 @@ pub fn missing_agent(command: &str, dir: &std::path::Path, env: &PaneEnv, user_h
                 let runtime = Some(&env.stepfun_runtime).filter(|r| !r.is_empty()).map(std::path::PathBuf::from)
                     .unwrap_or_else(crate::stepfun::default_runtime_path);
                 if let Some(problem) = crate::stepfun::runtime_problem(&runtime) {
-                    return Some(crate::trf!("{problem}。没有开新对话。", "{problem}. No conversation was started."));
+                    let mut text = crate::trf!("{problem}。没有开新对话。", "{problem}. No conversation was started.");
+                    // The default location is the one the table's install fills; a runtime set elsewhere is the person's.
+                    if let Some(install) = crate::clis::install_command(spec.id, spec.install_command).filter(|_| env.stepfun_runtime.is_empty()) {
+                        let shifu_bin = std::env::current_exe().map(|p| p.to_string_lossy().into_owned()).unwrap_or_else(|_| "shifu".into());
+                        let line = crate::clis::install_line_here(&install, &path_in_dir(&env.path, dir), user_home, &shifu_bin);
+                        text.push_str(&crate::trf!("\n在终端里运行下面的命令装好它：\n  {line}", "\nInstall it by running this in a terminal:\n  {line}"));
+                    }
+                    return Some(text);
                 }
                 (vec!["node".into()], row(spec))
             }
@@ -604,6 +611,12 @@ mod tests {
             assert!(codex.contains("npm install -g @openai/codex"), "{codex}");
         }
         assert!(codex.contains("https://"), "the install page too: {codex}");
+        // StepFun without its Pi runtime: the line that installs it into its own folder.
+        let step = missing_agent("stepfun", &root, &PaneEnv { stepfun_runtime: String::new(), ..paths.clone() }, &home, &[]);
+        if !crate::stepfun::default_runtime_path().is_file() {
+            let step = step.expect("no Pi runtime");
+            assert!(step.contains("@mariozechner/pi-coding-agent@0.73.1") && step.contains(".local/share/shifu/stepfun"), "{step}");
+        }
         let unknown = missing_agent("no-such-agent-xyz", &root, &paths, &home, &[]).expect("an unknown program");
         assert!(unknown.contains("no-such-agent-xyz") && unknown.contains("shifu agents"), "{unknown}");
         let user = crate::user_agents::UserAgent {
@@ -635,6 +648,9 @@ mod tests {
         // The pane's PATH is this shell's, then Shifu's own Node and the agents installed with it.
         let env = PaneEnv::for_project(&root, |k| match k { "PATH" => "/u/bin:/bin".into(), "HOME" => "/Users/e".into(), _ => String::new() });
         assert_eq!(env.path, "/u/bin:/bin:/Users/e/.shifu/runtime/npm-global/bin:/Users/e/.shifu/runtime/node/bin");
+        // A project-local agent found through an empty PATH entry (the project folder) still starts.
+        let env = PaneEnv::for_project(&bin, |k| match k { "PATH" => ":/nowhere".into(), "HOME" => "/Users/e".into(), _ => String::new() });
+        assert_eq!(missing_agent("review-agent", &bin, &env, &home, &[]), None, "{}", env.path);
         std::fs::remove_dir_all(&root).unwrap();
     }
 }
