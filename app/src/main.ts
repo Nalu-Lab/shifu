@@ -72,7 +72,7 @@ import { setSetupTabOpener, setupReady, showSetupChecklist } from "./setupcheck"
 import { startPtyBus } from "./ptybus";
 import { Sidebar, type Role } from "./sidebar";
 import { botKindKey } from "./botpicker";
-import { MemoryBar } from "./memory";
+import { MEMORY_NOTICE, MemoryBar } from "./memory";
 import { LimitsBar } from "./limitsbar";
 import { PowerButton } from "./power";
 import { RemoteButton } from "./remote";
@@ -453,10 +453,12 @@ async function main() {
   body.append(tools, sidebar.element, dock);
   bindSidebarResize(sidebar.element);
   usage.append(limitsBar.element);
-  statusbar.append(usage, new MemoryBar({
+  const memoryBar = new MemoryBar({
     focusAgent: (id, name) => void focusAgent(id, name).catch(reportError),
     openAgent: (name) => { hideProgress(); workspace.open(name); },
-  }).element, new RemoteButton().element, new PowerButton().element);
+    notify: (title, body) => void notifySend(MEMORY_NOTICE, title, body).catch(reportError),
+  });
+  statusbar.append(usage, memoryBar.element, new RemoteButton().element, new PowerButton().element);
   app.append(body, statusbar);
 
   // 进度 covers the task layout without touching it; picking any task or agent brings the layout back.
@@ -651,6 +653,7 @@ async function main() {
     if (!leaveRemoteController()) return;
     closeMenu();
     closeNewPopover();
+    if (payload.agent === MEMORY_NOTICE) return memoryBar.unfold();
     const task = taskOfAgent(getTasks(), payload.agent);
     if (task) void focusAgent(task.id, payload.agent).catch(reportError);
   });

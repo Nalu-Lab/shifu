@@ -17,6 +17,8 @@ pub const SIDEBAR_WIDTH: &str = "32";
 pub struct PaneSnapshot {
     pub panes: HashMap<String, PaneInfo>,
     pub titles: HashMap<String, String>,
+    /// Each pane's process, the root of what it takes in memory (`memory::Procs::usage`).
+    pub pids: HashMap<String, i32>,
 }
 
 #[derive(Clone, Debug)]
@@ -219,7 +221,7 @@ impl Tmux {
         if agents.iter().all(|agent| agent.pane_id.is_none()) {
             return PaneSnapshot::default();
         }
-        let format = "#{pane_id} #{pane_dead} #{window_id} #{pane_index}\t#{pane_title}";
+        let format = "#{pane_id} #{pane_dead} #{window_id} #{pane_index} #{pane_pid}\t#{pane_title}";
         let out = self.run(["list-panes", "-a", "-F", format]).unwrap_or_default();
         parse_snapshot(&out)
     }
@@ -387,6 +389,9 @@ fn parse_snapshot(out: &str) -> PaneSnapshot {
     for line in out.lines() {
         let (fields, title) = line.split_once('\t').unwrap_or((line, ""));
         if let Some((id, pane)) = pane_row(fields) {
+            if let Some(pid) = fields.split(' ').nth(4).and_then(|p| p.parse().ok()) {
+                snapshot.pids.insert(id.clone(), pid);
+            }
             if !title.is_empty() {
                 snapshot.titles.insert(id.clone(), title.to_string());
             }
@@ -465,12 +470,14 @@ mod tests {
 
     #[test]
     fn snapshot_preserves_titles_and_accepts_a_pane_without_one() {
-        let table = parse_snapshot("%1 0 @1 0\tReview draft\t第二部分\n%2 1 @2 1\t\ninvalid\ttitle\n%3 0 @3 4");
+        let table = parse_snapshot("%1 0 @1 0 501\tReview draft\t第二部分\n%2 1 @2 1\t\ninvalid\ttitle\n%3 0 @3 4");
         assert_eq!(table.panes.len(), 3);
         assert_eq!(table.titles.len(), 1);
         assert_eq!(table.titles["%1"], "Review draft\t第二部分");
         assert!(table.panes["%2"].dead);
         assert_eq!(table.panes["%3"].index, 4);
+        assert_eq!(table.pids["%1"], 501);
+        assert_eq!(table.pids.len(), 1, "a line without a pid still lists its pane");
     }
 
     #[test]

@@ -1,11 +1,19 @@
 import { resourcesGet } from "./api";
 import { tr } from "./i18n";
-import { agentLabel } from "./format";
+import { type AgentView, agentLabel } from "./format";
 import { findAgent, getTasks, reportError } from "./store";
+
+/** One live conversation's process tree (the agent plus what it started). */
+export interface AgentMem {
+  name: string;
+  bytes: number;
+  processes: number;
+  cpu: number;
+}
 
 /** Mirrors `Resources` in app/src-tauri/src/resources.rs. */
 export interface Resources {
-  agents: { name: string; bytes: number; processes: number; cpu: number }[];
+  agents: AgentMem[];
   shifu: { app: number; web: number; tmux: number; cpu: number };
   /** Terminals in Shifu's tmux that no agent owns. */
   strays: { session: string; bytes: number; cpu: number }[];
@@ -13,9 +21,17 @@ export interface Resources {
   host_used_percent: number;
   /** 1 normal, 2 warning, 4 critical: the kernel's own judgement. */
   pressure: number;
+  swap_used: number;
+  swap_total: number;
+  /** Pressure just reached warning: send the one notification (`WarnGate` in src/memory.rs). */
+  warn: boolean;
 }
 
 const REFRESH_MS = 5000;
+
+/** The low-memory notification's key in the notification path; no conversation can have this name, so a click on
+ *  it opens this list instead of a conversation. */
+export const MEMORY_NOTICE = "@memory";
 
 /** Binary units, as Activity Monitor counts them: 1.5 GB, 480 MB; four-digit MB read as GB. */
 export function formatBytes(bytes: number): string {
@@ -34,9 +50,75 @@ export function summary(r: Resources): string {
   return tr(`${n} 个对话 · ${formatBytes(total)}`, `${n} conversation${n === 1 ? "" : "s"} · ${formatBytes(total)}`);
 }
 
+/** The latest figures, for the sidebar's hover text. */
+let latest: Resources | null = null;
+
+/** "512 MB" for a live conversation, `null` when it is not measured (exited, or before the first refresh). */
+export function agentMemory(name: string): string | null {
+  const a = latest?.agents.find((x) => x.name === name);
+  return a ? formatBytes(a.bytes) : null;
+}
+
+/** Shown next to the Mac's share at warning and critical; nothing while memory is normal. */
+export function pressureWord(pressure: number): string {
+  if (pressure >= 4) return tr("内存告急", "Memory critical");
+  if (pressure >= 2) return tr("内存紧张", "Memory tight");
+  return "";
+}
+
+export function hostHint(r: Resources): string {
+  const base = tr(`本机 ${formatBytes(r.host_total)} 内存用了 ${r.host_used_percent}%`, `${r.host_used_percent}% of this Mac's ${formatBytes(r.host_total)} memory in use`);
+  const swap = r.swap_total > 0 ? tr(`，交换 ${formatBytes(r.swap_used)} / ${formatBytes(r.swap_total)}`, `, swap ${formatBytes(r.swap_used)} of ${formatBytes(r.swap_total)}`) : "";
+  const word = pressureWord(r.pressure);
+  return word ? `${word}${tr("：", ": ")}${base}${swap}` : `${base}${swap}`;
+}
+
+type Named = (name: string) => Pick<AgentView, "name" | "label" | "title"> | undefined;
+
+const nameOf = (find: Named, name: string): string => {
+  const agent = find(name);
+  return agent ? agentLabel(agent) : name;
+};
+
+/** The one notification when memory gets tight: the three biggest conversations, and where to look further (a click
+ *  opens the process monitor). It promises nothing about closing: not every conversation reopens as it was. */
+export function warningNotice(r: Resources, find: Named): { title: string; body: string } {
+  const top = r.agents.slice(0, 3).map((a) => `${nameOf(find, a.name)} ${formatBytes(a.bytes)}`).join(tr("、", ", "));
+  const title = r.pressure >= 4 ? tr("Mac 内存告急", "Mac memory is critical") : tr("Mac 内存紧张", "Mac memory is getting tight");
+  const body = top
+    ? tr(`最占内存：${top}。点这条通知打开进程监控，看每个对话占多少。`, `Biggest: ${top}. Click to open Process Monitor and see what each conversation uses.`)
+    : tr("点这条通知打开进程监控，看每个对话占多少。", "Click to open Process Monitor and see what each conversation uses.");
+  return { title, body };
+}
+
+/** Every fetch of the figures goes through here, so the one low-memory warning the backend hands out (`warn`) is
+ *  always delivered, whichever fetch sees it first. */
+export class ResourceFeed {
+  latest: Resources | null = null;
+
+  constructor(
+    private readonly fetch: () => Promise<Resources>,
+    private readonly update: (r: Resources) => void,
+    private readonly notify: (title: string, body: string) => void,
+    private readonly find: Named,
+  ) {}
+
+  async refresh(): Promise<void> {
+    const r = await this.fetch();
+    this.latest = r;
+    if (r.warn) {
+      const n = warningNotice(r, this.find);
+      this.notify(n.title, n.body);
+    }
+    this.update(r);
+  }
+}
+
 export interface MemoryActions {
   focusAgent(taskId: string, name: string): void;
   openAgent(name: string): void;
+  /** Sends the low-memory notification. */
+  notify(title: string, body: string): void;
 }
 
 /** At the window's lower right: how many agents are open and the memory they take; the machine's share on the right,
@@ -49,6 +131,7 @@ export class MemoryBar {
   private readonly list = document.createElement("div");
   private last: Resources | null = null;
   private unfolded = false;
+  private readonly feed: ResourceFeed;
 
   constructor(private readonly actions: MemoryActions) {
     this.element.className = "membar";
@@ -76,12 +159,20 @@ export class MemoryBar {
         this.line.focus();
       }
     });
-    const refresh = () => void resourcesGet().then((r) => {
+    this.feed = new ResourceFeed(resourcesGet, (r) => {
       this.last = r;
+      latest = r;
       this.render();
-    }).catch(reportError);
+    }, (title, body) => this.actions.notify(title, body), findAgent);
+    const refresh = () => void this.feed.refresh().catch(reportError);
     refresh();
     window.setInterval(refresh, REFRESH_MS);
+  }
+
+  /** Opens the list, as a click on the low-memory notification does. */
+  unfold(): void {
+    this.unfolded = true;
+    this.render();
   }
 
   private open(name: string): void {
@@ -98,8 +189,9 @@ export class MemoryBar {
     this.element.hidden = false;
     const host = document.createElement("span");
     host.className = `membar-host${r.pressure >= 4 ? " critical" : r.pressure >= 2 ? " tight" : ""}`;
-    host.textContent = tr(`本机 ${r.host_used_percent}%`, `Mac ${r.host_used_percent}%`);
-    host.title = tr(`本机 ${formatBytes(r.host_total)} 内存用了 ${r.host_used_percent}%`, `${r.host_used_percent}% of this Mac's ${formatBytes(r.host_total)} memory in use`);
+    const word = pressureWord(r.pressure);
+    host.textContent = word ? `${word} ${r.host_used_percent}%` : tr(`本机 ${r.host_used_percent}%`, `Mac ${r.host_used_percent}%`);
+    host.title = hostHint(r);
     const text = document.createElement("span");
     text.className = "membar-text";
     text.textContent = summary(r);

@@ -14,6 +14,7 @@ import { getAgentOrder, getAgents, getCurrentId, getPickedFolders, getPinnedTask
 import { agentMenuItems, renameAgent } from "./tab";
 import { pinItem, unreadItem } from "./marks";
 import { bindSidebarReorder } from "./sidebarreorder";
+import { agentMemory } from "./memory";
 import {
   type Project,
   projectsOf,
@@ -303,7 +304,9 @@ class Row {
     this.session.hidden = !this.taskHooks || conversation === label;
     // The session name is only a hover away.
     const hint = statusHint(status);
-    this.element.title = hint ? `${agent.name}\n${statusLabel(status)}${tr("：", ": ")}${hint}` : agent.name;
+    const memory = agentMemory(agent.name);
+    const head = memory ? `${agent.name}  ${tr(`内存 ${memory}`, `Memory ${memory}`)}` : agent.name;
+    this.element.title = hint ? `${head}\n${statusLabel(status)}${tr("：", ": ")}${hint}` : head;
     this.where.textContent = agent.branch ? `${agent.dir_name}  ${agent.branch}` : agent.dir_name;
     this.where.title = agent.cwd;
     this.state.textContent = statusLine(agent, now);
