@@ -371,7 +371,7 @@ fn guide_context(kind: &str, event: &str, name: &str, registered: &Agent, input:
     }}).to_string()))
 }
 
-fn computer_note() -> Res<String> {
+pub(crate) fn computer_note() -> Res<String> {
     // `shifu` is spelled out once, at the start of the context (`talk_note`).
     let (command, browser, find) = ("shifu computer guide", "shifu browser guide", "shifu find");
     Ok(crate::trf!(
@@ -383,11 +383,16 @@ fn computer_note() -> Res<String> {
 /// How to reach the other conversations. Without it agents opened them by clicking through the window.
 fn talk_note() -> Res<String> {
     let executable = std::env::current_exe().map_err(|e| e.to_string())?;
-    let shifu = crate::launch::sh_quote(executable.to_str().ok_or_else(|| crate::lang::tr("Shifu 程序路径不是 UTF-8", "the Shifu program path is not UTF-8"))?);
-    Ok(crate::trf!(
+    let path = executable.to_str().ok_or_else(|| crate::lang::tr("Shifu 程序路径不是 UTF-8", "the Shifu program path is not UTF-8"))?;
+    Ok(talk_note_for(path))
+}
+
+pub(crate) fn talk_note_for(path: &str) -> String {
+    let shifu = crate::launch::sh_quote(path);
+    crate::trf!(
         "下面的 shifu 指 {shifu}。找 Shifu 里别的对话用命令，别截图点开：shifu status 看有谁；shifu read <对话> 看它最近输出；shifu ask <对话> <问题> 问并等回复；shifu tell <对话> <话> 只通知。收到带「编号 ask-…」的提问，答完用 shifu reply <编号> <答复>。",
         "Below, shifu means {shifu}. Reach the other conversations in Shifu with commands, not by screenshots and clicks: shifu status shows who is there; shifu read <conversation> shows its recent output; shifu ask <conversation> <question> asks and waits for the answer; shifu tell <conversation> <message> only tells. When a question comes with \"id ask-…\", answer it with shifu reply <id> <answer>.",
-    ))
+    )
 }
 
 #[derive(serde::Deserialize)]

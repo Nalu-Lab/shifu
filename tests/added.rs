@@ -17,7 +17,7 @@ impl Fixture {
             .env_clear().env("HOME", &self.0).env("SHIFU_HOME", self.home())
             .env("SHIFU_SOCKET", "shifu-app-test").env("PATH", self.0.join("bin"))
             .env("SHIFU_APP_SHIFU", self.0.join("bin/desktop shifu"))
-            .env("KIMI_CODE_HOME", self.0.join("kimi")).output().unwrap()
+            .env("SHELL", self.0.join("bin/my-tool")).env("KIMI_CODE_HOME", self.0.join("kimi")).output().unwrap()
     }
 
     fn report(&self, args: &[&str]) -> Value {
@@ -33,7 +33,7 @@ impl Drop for Fixture {
 
 fn executable(path: &Path) {
     use std::os::unix::fs::PermissionsExt;
-    fs::write(path, "#!/bin/sh\nexit 1\n").unwrap();
+    fs::write(path, "#!/bin/sh\n: > \"$HOME/was-executed\"\nexit 1\n").unwrap();
     fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
 }
 
@@ -42,6 +42,8 @@ fn reporting_never_initializes_an_unused_home_or_migrates_legacy_settings() {
     let f = Fixture::new("permissions");
     assert_eq!(f.report(&["--json"])["permissions"], "own");
     assert!(!f.home().exists());
+    let default_help = f.run(&["--help"]);
+    assert!(String::from_utf8(default_help.stdout).unwrap().contains("用法"));
     fs::create_dir(f.home()).unwrap();
     fs::write(f.home().join("settings.json"), "{\"language\": \"en\"}").unwrap();
     assert_eq!(f.report(&["--json"])["permissions"], "bypass");
@@ -70,6 +72,7 @@ fn report_describes_real_hooks_and_configured_launches_without_executing_them() 
     assert_eq!(report["your_files"][0]["hooks"], "absent");
     assert_eq!(report["your_files"][1]["hooks"], "absent");
     assert_eq!(report["launches"].as_array().unwrap().iter().find(|c| c["agent"] == "local").unwrap()["command"], "'my-tool' 'two words'");
+    assert!(report["context"][0].get("text").is_none());
     let codex = report["launches"].as_array().unwrap().iter().find(|l| l["agent"] == "codex").unwrap()["command"].as_str().unwrap();
     assert!(codex.contains("desktop shifu") && !codex.contains("dangerously-bypass"));
     let generated = report["own_files"].as_array().unwrap();
@@ -85,6 +88,9 @@ fn report_describes_real_hooks_and_configured_launches_without_executing_them() 
     for file in report["your_files"].as_array().unwrap() { assert_eq!(file["hooks"], "present"); }
     assert_eq!(report["your_files"][0]["backup_present"], false);
     assert!(report["context"][0]["text"].as_str().unwrap().contains("desktop shifu"));
+    assert!(!f.0.join("was-executed").exists());
+    assert!(String::from_utf8(f.run(&["--help"]).stdout).unwrap().contains("usage: shifu added"));
+    assert!(!f.run(&["--bad"]).status.success());
     fs::write(&gravity, "{malformed").unwrap();
     assert_eq!(f.report(&["--json"])["your_files"][1]["hooks"], json!("unknown"));
 }

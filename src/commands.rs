@@ -291,21 +291,34 @@ pub fn cmd_new(args: &[String]) -> Res<()> {
     Ok(())
 }
 
+pub(crate) fn agent_hook_path(kind: Kind) -> PathBuf {
+    let user = PathBuf::from(std::env::var_os("HOME").unwrap_or_default());
+    match kind {
+        Kind::Kimi => std::env::var_os("KIMI_CODE_HOME").filter(|d| !d.is_empty())
+            .map(PathBuf::from).unwrap_or_else(|| user.join(".kimi-code")).join("config.toml"),
+        Kind::Antigravity => user.join(".gemini/config/hooks.json"),
+        Kind::CodeBuddy => shifu_home().join("codebuddy-hooks.json"),
+        Kind::OpenCode => shifu_home().join("opencode/shifu-status.js"),
+        Kind::Pi => shifu_home().join("pi/shifu-status.mjs"),
+        _ => shifu_home().join("claude-hooks.json"),
+    }
+}
+
 /// Claude 的 hooks 文件（每次启动前重写，内容固定）；返回它的路径。其他 kind 不用，路径照给。
 /// Claude 和 CodeBuddy 各写一份自己的 hooks 文件（Claude 那份应用还会加 statusLine，不能给 CodeBuddy 用）。
 /// opencode 的插件、Pi 的扩展写在 `SHIFU_HOME` 下，返回那个文件。
 /// Kimi 的 hooks 写进用户自己的 `~/.kimi-code/config.toml`（见 `launch::kimi_config`），返回那个路径。
 pub fn write_claude_hooks(kind: Kind, shifu: &str) -> Res<String> {
-    let (file, text) = match kind {
-        Kind::CodeBuddy => ("codebuddy-hooks.json", Some(pretty(&codebuddy_hooks_json(shifu))?)),
-        Kind::Claude => ("claude-hooks.json", Some(pretty(&claude_hooks_json(shifu))?)),
+    let text = match kind {
+        Kind::CodeBuddy => Some(pretty(&codebuddy_hooks_json(shifu))?),
+        Kind::Claude => Some(pretty(&claude_hooks_json(shifu))?),
         Kind::Kimi => return install_kimi_hooks(shifu),
         Kind::Antigravity => return install_antigravity_hooks(shifu),
-        Kind::OpenCode => return write_status_script("opencode/shifu-status.js", OPENCODE_PLUGIN, shifu),
-        Kind::Pi => return write_status_script("pi/shifu-status.mjs", PI_EXTENSION, shifu),
-        _ => ("claude-hooks.json", None),
+        Kind::OpenCode => return write_status_script(kind, OPENCODE_PLUGIN, shifu),
+        Kind::Pi => return write_status_script(kind, PI_EXTENSION, shifu),
+        _ => None,
     };
-    let path = shifu_home().join(file);
+    let path = agent_hook_path(kind);
     if let Some(text) = text {
         // Whole or not at all: several launches at once rewrite it while another reads it (`statusline::install`),
         // and a half-written file read as "not valid JSON" failed that launch.
@@ -316,8 +329,8 @@ pub fn write_claude_hooks(kind: Kind, shifu: &str) -> Res<String> {
 
 /// opencode's plugin and Pi's extension live under `SHIFU_HOME`, rewritten at every start with this shifu's path.
 /// Written whole (temporary file, then rename) since other sessions may be loading it.
-fn write_status_script(file: &str, template: &str, shifu: &str) -> Res<String> {
-    let path = shifu_home().join(file);
+fn write_status_script(kind: Kind, template: &str, shifu: &str) -> Res<String> {
+    let path = agent_hook_path(kind);
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir).map_err(|e| crate::trf!("建 {} 失败: {e}", "Creating {} failed: {e}", dir.display()))?;
     }
@@ -330,15 +343,15 @@ fn pretty(value: &serde_json::Value) -> Res<String> {
 }
 
 fn install_antigravity_hooks(shifu: &str) -> Res<String> {
-    let dir = PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join(".gemini/config");
-    let path = dir.join("hooks.json");
+    let path = agent_hook_path(Kind::Antigravity);
+    let dir = path.parent().expect("hooks.json has a parent");
     let user = match std::fs::read_to_string(&path) {
         Ok(text) => text,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
         Err(e) => return Err(crate::trf!("读 {} 失败: {e}", "Reading {} failed: {e}", path.display())),
     };
     if let Some(text) = antigravity_config(&user, shifu)? {
-        std::fs::create_dir_all(&dir).map_err(|e| crate::trf!("建 {} 失败: {e}", "Creating {} failed: {e}", dir.display()))?;
+        std::fs::create_dir_all(dir).map_err(|e| crate::trf!("建 {} 失败: {e}", "Creating {} failed: {e}", dir.display()))?;
         keep_first_backup(&dir.join("hooks.json.before-shifu"), &user, &path)?;
         crate::app_session::write_atomic(&path, &text)
             .map_err(|e| crate::trf!("写 {} 失败: {e}", "Writing {} failed: {e}", path.display()))?;
@@ -365,11 +378,8 @@ fn keep_first_backup(backup: &std::path::Path, user: &str, of: &std::path::Path)
 /// `<KIMI_CODE_HOME or ~/.kimi-code>/config.toml` gets Shifu's hooks, written only when they are missing or point at
 /// another shifu. The first time, the file as it was is kept beside it as `config.toml.before-shifu`.
 fn install_kimi_hooks(shifu: &str) -> Res<String> {
-    let dir = match std::env::var("KIMI_CODE_HOME").ok().filter(|d| !d.is_empty()) {
-        Some(d) => PathBuf::from(d),
-        None => PathBuf::from(std::env::var("HOME").unwrap_or_default()).join(".kimi-code"),
-    };
-    let path = dir.join("config.toml");
+    let path = agent_hook_path(Kind::Kimi);
+    let dir = path.parent().expect("config.toml has a parent");
     let shown = path.display();
     // Empty when Kimi has never been set up; it then says no model is set.
     let user = match std::fs::read_to_string(&path) {
@@ -378,7 +388,7 @@ fn install_kimi_hooks(shifu: &str) -> Res<String> {
         Err(e) => return Err(crate::trf!("读 {shown} 失败: {e}", "Reading {shown} failed: {e}")),
     };
     if let Some(text) = kimi_config(&user, shifu)? {
-        std::fs::create_dir_all(&dir).map_err(|e| crate::trf!("建 {} 失败: {e}", "Creating {} failed: {e}", dir.display()))?;
+        std::fs::create_dir_all(dir).map_err(|e| crate::trf!("建 {} 失败: {e}", "Creating {} failed: {e}", dir.display()))?;
         keep_first_backup(&dir.join("config.toml.before-shifu"), &user, &path)?;
         // Kimi reads it at start; another launch may be starting one right now.
         crate::app_session::write_atomic(&path, &text).map_err(|e| crate::trf!("写 {shown} 失败: {e}", "Writing {shown} failed: {e}"))?;

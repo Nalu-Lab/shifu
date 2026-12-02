@@ -10,6 +10,7 @@ const USAGE: &str = "shifu — 多 agent 终端工作台
                                --focus 建好后切到它
   shifu ls                     列出所有 agent
   shifu agents [--json]        这台 Mac 上找到哪些 Agent CLI、是否登录、怎么回报状态（含 agents.json 里自己加的）
+  shifu added [--context] [--json]  查看 Shifu 加入的配置、启动参数和会话说明
   shifu jump                   跳到最急的在等你的 agent（先批准，再提问，再做完的）
   shifu status [--json]        Shifu 应用里每个对话在干什么、等了多久、在等什么、最后一句
   shifu tell <对话> [--from 谁] <话>
@@ -46,6 +47,7 @@ usage:
                                --focus switch to it once it is up
   shifu ls                     list all agents
   shifu agents [--json]        which agent CLIs this Mac has, whether they are logged in, how they report status (including your own in agents.json)
+  shifu added [--context] [--json]  show what Shifu adds to agent launches and conversations
   shifu jump                   jump to the most urgent agent waiting for you (approvals, then questions, then finished ones)
   shifu status [--json]        what each conversation in the Shifu app is doing, how long it has waited, what for, its last line
   shifu tell <conversation> [--from who] <message>
@@ -96,6 +98,7 @@ fn subcommand_usage(cmd: &str) -> Option<&'static str> {
         "ask" => shifu::lang::tr("用法: shifu ask <对话> [--wait 秒] <问题>", "usage: shifu ask <conversation> [--wait seconds] <question>"),
         "reply" => shifu::lang::tr("用法: shifu reply <提问编号> <答复>", "usage: shifu reply <question id> <answer>"),
         "read" => shifu::lang::tr("用法: shifu read <对话> [行数]", "usage: shifu read <conversation> [lines]"),
+        "added" => shifu::lang::tr(shifu::added::USAGE, shifu::added::USAGE_EN),
         "agents" => shifu::lang::tr(shifu::clis::AGENTS_USAGE, shifu::clis::AGENTS_USAGE_EN),
         _ => return None,
     })
@@ -108,7 +111,7 @@ fn wants_help(args: &[String]) -> bool {
 /// Commands that work on the desktop app's conversations and settings. They choose its home before anything else,
 /// in particular before any text is put into a language: `shifu::lang` decides once, from the home in effect, so
 /// the app's own language choice counts.
-const APP_COMMANDS: [&str; 9] = ["agents", "status", "tell", "resume", "inbox", "ask", "reply", "read", "remote"];
+const APP_COMMANDS: [&str; 10] = ["added", "agents", "status", "tell", "resume", "inbox", "ask", "reply", "read", "remote"];
 
 /// Picks the home for this run, once, at the real entry point (it sets environment variables, which is only safe
 /// while the process is single-threaded; `dispatch` itself never does, so tests can call it). App commands use the
@@ -135,6 +138,7 @@ fn dispatch(args: &[String]) -> Result<(), String> {
     match args.first().map(String::as_str) {
         None => commands::cmd_open(),
         Some("new") => commands::cmd_new(&args[1..]),
+        Some("added") => shifu::added::run(&args[1..]),
         Some("ls") => commands::cmd_ls(),
         Some("agents") => {
             shifu::clis::cmd_agents(&args[1..])
