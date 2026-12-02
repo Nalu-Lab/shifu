@@ -134,7 +134,8 @@ impl Tmux {
             // Remember the actual server for agent attribution even in a subshell with different tmux variables.
             let dest = shifu_home().join("tmux-origin.json");
             if let Ok(origin) = serde_json::to_string(&(&self.bin, socket_path(&self.socket)))
-                && fs::read_to_string(&dest).ok().as_deref() != Some(&origin) {
+                && !crate::app_session::read_bounded_record(&dest, 16 * 1024, "tmux origin too large")
+                    .is_ok_and(|old| old == origin.as_bytes()) {
                 let _ = crate::app_session::write_atomic_private(&dest, &origin);
             }
         }
