@@ -2,7 +2,7 @@ name: retry-unacquired
 
 # GitHub's hosted macOS runners are sometimes all busy. A job that no runner picks up is cancelled after about
 # 15 minutes with "The job was not acquired by Runner of type hosted", before any step runs, and the run on main
-# shows as failed although nothing was tested. This re-runs such jobs, up to four attempts in all.
+# shows as failed although nothing was tested. This re-runs such jobs, up to four attempts in all (best effort if a person re-runs it at the same moment).
 #
 # Deliberately narrow: only `checks` runs from a push to main in this repository. Release builds (signing, tags
 # that can move) and pull requests are left to people. A job counts only if it completed no step AND GitHub's own
@@ -91,6 +91,14 @@ jobs:
             eligible "$attempt" || exit 0
             current || exit 0
             if [ "$attempt" -ge "$MAX_ATTEMPTS" ]; then echo "Reached attempt $MAX_ATTEMPTS; giving up."; exit 1; fi
+            # A person may have finished another attempt while the checks above ran: re-read just before asking,
+            # and start over if anything changed. (GitHub's re-run request names only the run, not an attempt, so
+            # a manual re-run landing between this read and the request can still slip past: the cap is best effort.)
+            read -r again status_again < <(gh api "repos/$REPO/actions/runs/$RUN_ID" --jq '"\(.run_attempt) \(.status)"') \
+              && [[ "$again" =~ ^[0-9]+$ ]] || { echo "Could not read the run; stopping."; exit 1; }
+            if [ "$again" != "$attempt" ] || [ "$status_again" != completed ]; then
+              echo "The run changed to attempt $again ($status_again) meanwhile; checking again."; continue
+            fi
             echo "No runner picked up these jobs; re-running them."
             if ! gh run rerun "$RUN_ID" --failed -R "$REPO"; then
               echo "The re-run request failed (perhaps someone started one already); checking again."
