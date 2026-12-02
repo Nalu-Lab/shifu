@@ -43,8 +43,7 @@ export interface WorkspaceHooks {
   /** 添加项目: the folder dialog, then a task there with the default agent. */
   addProject(): void;
   activeChanged(name: string | null): void;
-  /** Shows task `id` for a request of its own; false when a later request overtook it meanwhile (nav.ts). */
-  selectTask(id: string): Promise<boolean>;
+  selectTask(id: string): Promise<void>;
   endAgent(name: string): void;
   tabClosed(message: string): void;
 }
@@ -348,11 +347,7 @@ export class Workspace {
       if (!getTasks().some((task) => task.id === taskId)) continue;
       const id = tab.options.id;
       if (!isFilePanel(id) && (!findAgent(id) || !getTasks().some((task) => task.agents.includes(id)))) continue;
-      if (!(await this.hooks.selectTask(tab.taskId))) {
-        // Another task was asked for meanwhile: the tab stays closed, ready to reopen.
-        this.closed.push(tab);
-        return;
-      }
+      await this.hooks.selectTask(tab.taskId);
       const existing = this.api.getPanel(id);
       if (existing) {
         existing.api.setActive();

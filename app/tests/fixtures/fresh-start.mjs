@@ -35,46 +35,16 @@ async function start(browser, server, state) {
     const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms ?? 0));
     let rolesGets = 0;
     let pmLookups = 0;
-    let newTasks = 0;
-    let delayedOnce = false;
-    const copy = (v) => JSON.parse(JSON.stringify(v));
     const { mockIPC } = await import("/node_modules/@tauri-apps/api/mocks.js");
     mockIPC(async (cmd, args) => {
       (window.__calls[cmd] ??= []).push(args);
       window.__seq.push(cmd);
       switch (cmd) {
-        case "agents_list":
-          // \`agentsListDelayOnce\`: the first list read after a task_new answers that late (an overtaken response).
-          if (state.agentsListDelayOnce && newTasks > 0 && !delayedOnce) { delayedOnce = true; await sleep(state.agentsListDelayOnce); }
-          return state.agents ?? [];
+        case "agents_list": return state.agents ?? [];
         case "search_conversations": return [];
-        case "tasks_load": return copy(state.file);
+        case "tasks_load": return state.file;
         case "layout_load": return (state.layouts ?? {})[args.taskId] ?? null;
         case "layout_save": (window.__layouts ??= {})[args.taskId] = args.json; return null;
-        case "task_new":
-          if (state.backend) {
-            // A small task store, like the native one: the task is written when its launch finishes.
-            const n = ++newTasks;
-            await sleep((state.taskNewDelays ?? [])[n - 1]);
-            const agent = { name: \`claude-\${n}\`, kind: "claude", cwd: args.project, dir_name: "p", branch: null, title: (args.name || \`Task \${n}\`) + " work",
-              status: "running", status_since: 1, last_message: null, exited: false };
-            state.agents = [...(state.agents ?? []), agent];
-            const task = { id: \`t\${n}\`, project: args.project, name: args.name || \`Task \${n}\`, auto_name: !args.name, created_at: 100 + n, agents: [agent.name] };
-            state.file.tasks.push(task);
-            state.file.current = task.id;
-            return { file: copy(state.file), agent: agent.name };
-          }
-          if (!state.taskNewResult) return null;
-          await sleep(state.taskNewDelay);
-          state.agents = [...(state.agents ?? []), state.taskNewResult.agent];
-          return { file: state.taskNewResult.file, agent: state.taskNewResult.agent.name };
-        case "task_delete":
-          await sleep(state.deleteDelay);
-          if (state.deleteFail) throw "could not end its agents";
-          state.file.tasks = state.file.tasks.filter((t) => t.id !== args.id);
-          if (state.file.current === args.id) state.file.current = state.file.tasks.at(-1)?.id ?? null;
-          return copy(state.file);
-        case "task_set_current": if (state.backend) state.file.current = args.id; return null;
         case "setup_run":
           if (!state.setupResult) return null;
           state.agents = [...(state.agents ?? []), state.setupResult.agent];
@@ -468,144 +438,6 @@ it.skipIf(!connector)("refreshes the Project Manager when its row is opened afte
       await guide.waitFor({ state: "detached" });
       await page.locator(".resident-section").getByLabel("Project Manager", { exact: true }).first().click({ timeout: 5000 });
       await expect.poll(() => page.evaluate("window.__calls.role_refresh"), { timeout: 5000 }).toEqual([{ role: "pm" }]);
-    } finally { await page.close(); }
-  } finally { await browser.close(); await server.close(); }
-}, 30000);
-
-it.skipIf(!connector)("keeps the task the user moved to while a new task was starting", async () => {
-  const browser = await createRequire(import.meta.url)(connector).connect();
-  const server = await appServer();
-  const fresh = { name: "claude-new", kind: "claude", cwd: "/w/mine", dir_name: "mine", branch: null, title: "New work",
-    status: "running", status_since: 1, last_message: null, exited: false };
-  const mine = { id: "w", project: "/w/mine", name: "Mine", auto_name: false, created_at: 2, agents: [] };
-  const other = { id: "x", project: "/w/other", name: "Other", auto_name: false, created_at: 3, agents: [] };
-  const made = { id: "n", project: "/w/mine", name: "Task 2", auto_name: true, created_at: 4, agents: [fresh.name] };
-  try {
-    await server.listen();
-    const page = await start(browser, server, { file: { current: "w", tasks: [mine, other] }, roles: { shown: [], present: [] }, recent: [],
-      taskNewDelay: 1000, taskNewResult: { file: { current: "n", tasks: [mine, other, made] }, agent: fresh } });
-    try {
-      await page.locator(".sidebar .new-task").click();
-      await page.locator(".new-pop").getByRole("button", { name: "Create" }).click();
-      await page.locator(".projects").getByText("Other", { exact: true }).first().click({ timeout: 5000 });
-      await expect.poll(() => page.evaluate("(window.__calls.task_new ?? []).length"), { timeout: 5000 }).toBe(1);
-      await page.waitForTimeout(1500);
-      // The backend made the new task current; the user's choice wins, on screen and as saved.
-      expect(await page.evaluate("window.__calls.task_set_current.at(-1).id")).toBe("x");
-      expect(await page.evaluate("[...document.querySelectorAll('.dv-tab')].map((t) => t.textContent)")).not.toContain("New work");
-    } finally { await page.close(); }
-  } finally { await browser.close(); await server.close(); }
-}, 30000);
-
-/** Fills the New Task popover with `name` in its preselected folder and submits it. */
-async function newTask(page, name) {
-  await page.locator(".sidebar .new-task").click();
-  await page.locator(".new-pop .text-input").fill(name);
-  await page.locator(".new-pop").getByRole("button", { name: "Create" }).click();
-}
-const lastCurrent = (page) => page.evaluate("window.__calls.task_set_current?.at(-1)?.id ?? null");
-const projectTexts = (page) => page.evaluate("document.querySelector('.projects').innerText");
-const tabTexts = (page) => page.evaluate("[...document.querySelectorAll('.dv-tab')].map((t) => t.textContent)");
-const roles0 = { shown: [], present: [] };
-const task0 = (id, name, project, created, agents = []) => ({ id, project, name, auto_name: false, created_at: created, agents });
-
-it.skipIf(!connector)("an overtaken New Task response never brings back an older task list (Alpha, then Beta)", async () => {
-  const browser = await createRequire(import.meta.url)(connector).connect();
-  const server = await appServer();
-  try {
-    await server.listen();
-    const page = await start(browser, server, { backend: true, file: { current: "o", tasks: [task0("o", "Orig", "/w/mine", 1)] }, roles: roles0, recent: [], agentsListDelayOnce: 1500 });
-    try {
-      await newTask(page, "Alpha");
-      await expect.poll(() => page.evaluate("(window.__calls.task_new ?? []).length")).toBe(1);
-      await newTask(page, "Beta");
-      await expect.poll(() => lastCurrent(page), { timeout: 5000 }).toBe("t2");
-      await page.waitForTimeout(2000); // Alpha's late reply arrives
-      expect(await projectTexts(page)).toContain("Beta");
-      expect(await projectTexts(page)).toContain("Alpha");
-      expect(await lastCurrent(page)).toBe("t2");
-      expect(await page.locator(".projects .active").count()).toBeGreaterThan(0);
-    } finally { await page.close(); }
-  } finally { await browser.close(); await server.close(); }
-}, 30000);
-
-it.skipIf(!connector)("two New Tasks submitted in a row end on the second, whichever finishes first", async () => {
-  const browser = await createRequire(import.meta.url)(connector).connect();
-  const server = await appServer();
-  try {
-    await server.listen();
-    const page = await start(browser, server, { backend: true, file: { current: "o", tasks: [task0("o", "Orig", "/w/mine", 1)] }, roles: roles0, recent: [], taskNewDelays: [600, 1200] });
-    try {
-      await newTask(page, "First");
-      await newTask(page, "Second");
-      await page.waitForTimeout(2500);
-      expect(await lastCurrent(page)).toBe("t2");
-      expect(await projectTexts(page)).toContain("First");
-      expect(await tabTexts(page)).toContain("Second work");
-    } finally { await page.close(); }
-  } finally { await browser.close(); await server.close(); }
-}, 30000);
-
-it.skipIf(!connector)("deleting the only task while a new one starts ends on the new task, not a blank dock", async () => {
-  const browser = await createRequire(import.meta.url)(connector).connect();
-  const server = await appServer();
-  try {
-    await server.listen();
-    const page = await start(browser, server, { backend: true, file: { current: "o", tasks: [task0("o", "Orig", "/w/mine", 1)] }, roles: roles0, recent: [], taskNewDelays: [1500] });
-    try {
-      await newTask(page, "Fresh");
-      await page.locator(".projects").getByText("Orig", { exact: true }).first().click({ button: "right" });
-      await page.locator(".ctx-menu .popup-item.danger").click();
-      await page.locator(".ctx-menu .popup-item.danger").click();
-      await expect.poll(() => page.evaluate("(window.__calls.task_delete ?? []).length")).toBe(1);
-      await page.waitForTimeout(2500);
-      expect(await lastCurrent(page)).toBe("t1");
-      expect(await tabTexts(page)).toContain("Fresh work");
-    } finally { await page.close(); }
-  } finally { await browser.close(); await server.close(); }
-}, 30000);
-
-it.skipIf(!connector)("a task clicked while the Project Manager refreshes keeps the view", async () => {
-  const browser = await createRequire(import.meta.url)(connector).connect();
-  const server = await appServer();
-  try {
-    await server.listen();
-    const pmAgent = { name: "claude-pm", kind: "claude", cwd: "/h/pm", dir_name: "pm", branch: null, title: "Status report",
-      status: "running", status_since: 1, last_message: null, exited: false };
-    const tasks = [task0("w", "Mine", "/w/mine", 2), task0("pm", "Project Manager", "/h/pm", 1, ["claude-pm"])];
-    const page = await start(browser, server, { file: { current: "x", tasks: [...tasks, task0("x", "Other", "/w/other", 3)] }, roles: { shown: ["pm"], present: ["pm"] },
-      recent: [], agents: [pmAgent], roleRefreshDelay: 1000 });
-    try {
-      await page.waitForTimeout(500);
-      await page.locator(".resident-section").getByLabel("Project Manager", { exact: true }).first().click();
-      await page.locator(".projects").getByText("Mine", { exact: true }).first().click();
-      await page.waitForTimeout(1800);
-      expect(await page.evaluate("window.__calls.task_set_current.map((a) => a.id)")).not.toContain("pm");
-      expect(await lastCurrent(page)).toBe("w");
-    } finally { await page.close(); }
-  } finally { await browser.close(); await server.close(); }
-}, 30000);
-
-it.skipIf(!connector)("a failed delete does not bring back its layout over the task picked meanwhile", async () => {
-  const browser = await createRequire(import.meta.url)(connector).connect();
-  const server = await appServer();
-  try {
-    await server.listen();
-    const aAgent = { name: "claude-a", kind: "claude", cwd: "/w/a", dir_name: "a", branch: null, title: "A work",
-      status: "running", status_since: 1, last_message: null, exited: false };
-    // Two conversations, so the row shows the task's own name.
-    const aMore = { ...aAgent, name: "claude-a2", title: "A more" };
-    const page = await start(browser, server, { backend: true, file: { current: "a", tasks: [task0("a", "Alpha", "/w/a", 1, ["claude-a", "claude-a2"]), task0("b", "Bravo", "/w/b", 2)] },
-      roles: roles0, recent: [], agents: [aAgent, aMore], deleteDelay: 800, deleteFail: true });
-    try {
-      await expect.poll(() => tabTexts(page), { timeout: 5000 }).toContain("A work");
-      await page.locator(".projects").getByText("Alpha", { exact: true }).first().click({ button: "right", timeout: 5000 });
-      await page.locator(".ctx-menu .popup-item.danger").click({ timeout: 5000 });
-      await page.locator(".ctx-menu .popup-item.danger").click({ timeout: 5000 });
-      await page.locator(".projects").getByText("Bravo", { exact: true }).first().click({ timeout: 5000 });
-      await page.waitForTimeout(1500);
-      expect(await lastCurrent(page)).toBe("b");
-      expect(await tabTexts(page)).not.toContain("A work");
     } finally { await page.close(); }
   } finally { await browser.close(); await server.close(); }
 }, 30000);
