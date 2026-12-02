@@ -31,9 +31,11 @@ fn fixture(scenario: &str) {
         session_id: if scenario == "fresh" { None } else { Some("saved-conversation".into()) },
         last_message: Some("Previous work finished".into()),
         waiting_for: None, approval: None,
-        model: Some("test-model".into()), effort: Some("high".into()), label: Some("Keep my label".into()),
+        model: Some("test-model".into()), effort: Some("high".into()), label: Some("Keep my label".into()), turn_done: false, rev: 0,
     };
     agent::save(&record).unwrap();
+    // As saved: every save raises the record's revision.
+    let record = agent::load(NAME).unwrap().unwrap();
     let config = Config {
         home: home.clone(), socket: "isolated-test".into(),
         shifu_bin: env!("CARGO_BIN_EXE_shifu").into(), user_statusline: None,
@@ -97,7 +99,7 @@ fn lost_server_fixture(scenario: &str) {
         name: name.into(), kind, command: kind.as_str().into(), cwd: home.to_string_lossy().into(), created_at: 100,
         status, status_since: since, pane_id: Some(pane.into()), window_id: Some("@old".into()),
         session_id: session.map(Into::into), last_message: Some("Previous work finished".into()), waiting_for: None, approval: None,
-        model: None, effort: None, label: None,
+        model: None, effort: None, label: None, turn_done: false, rev: 0,
     };
     for agent in [
         record("claude-recent", Kind::Claude, "%1", Status::NeedsReply, 300, Some("claude-conversation")),

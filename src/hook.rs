@@ -264,6 +264,8 @@ pub fn apply_event(agent: &Agent, event: &str, input: &HookInput, now: u64) -> A
     } else {
         agent.waiting_for.clone()
     };
+    // A finished turn of the conversation itself; any other event, a sub-agent's Stop included, clears it.
+    next.turn_done = status == Status::NeedsReply && matches!(event, "Stop" | "StopFailure") && !input.from_sub_agent && !input.background_work;
     next
 }
 
@@ -492,8 +494,29 @@ mod tests {
             waiting_for: None, approval: None,
             model: None,
             effort: None,
-            label: None,
+            label: None, turn_done: false, rev: 0,
         }
+    }
+
+    #[test]
+    fn only_a_finished_turn_is_marked_done() {
+        let step = |a: &Agent, event: &str, raw: &str| apply_event(a, event, &parse_input(raw), 200);
+        let ask = r#"{"session_id":"s","tool_name":"AskUserQuestion","tool_input":{"questions":[{"question":"Which?"}]}}"#;
+        let asked = step(&agent(Status::Running), "PreToolUse", ask);
+        assert_eq!((asked.status, asked.turn_done), (Status::NeedsReply, false), "an open question is no finished turn");
+        let prompted = step(&agent(Status::Running), "PermissionRequest", ask);
+        assert_eq!((prompted.status, prompted.turn_done), (Status::NeedsReply, false));
+        let done = step(&step(&asked, "PostToolUse", ask), "Stop", r#"{"session_id":"s","last_assistant_message":"Done."}"#);
+        assert_eq!((done.status, done.turn_done), (Status::NeedsReply, true));
+        assert!(step(&agent(Status::Running), "StopFailure", r#"{"session_id":"s"}"#).turn_done);
+        // A sub-agent's Stop is not the conversation's; anything after a finished turn clears the mark until the next.
+        assert!(!step(&agent(Status::Running), "Stop", r#"{"session_id":"s","agent_id":"sub-1"}"#).turn_done);
+        assert!(!step(&done, "PostToolUse", r#"{"session_id":"s","tool_name":"Bash","agent_id":"sub-1"}"#).turn_done);
+        assert!(!step(&done, "Notification", "{}").turn_done);
+        assert!(!step(&done, "UserPromptSubmit", "{}").turn_done);
+        assert!(!step(&agent(Status::Running), "Interrupt", "{}").turn_done, "an interrupted turn did not finish");
+        // Antigravity's Stop while its background tasks still run is no finished turn either.
+        assert!(!step(&agent(Status::Running), "Stop", r#"{"session_id":"s","fullyIdle":false}"#).turn_done);
     }
 
     #[test]

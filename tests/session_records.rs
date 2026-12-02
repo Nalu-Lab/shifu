@@ -15,7 +15,7 @@ fn live(home: &Path, name: &str, pane: &str) -> Agent {
         name: name.into(), kind: Kind::Claude, command: "claude".into(), cwd: home.to_string_lossy().into(), created_at: 100,
         status: Status::Running, status_since: 100, pane_id: Some(pane.into()), window_id: Some("@1".into()),
         session_id: Some("first-conversation".into()), last_message: None, waiting_for: None, approval: None,
-        model: None, effort: None, label: None,
+        model: None, effort: None, label: None, turn_done: false, rev: 0,
     }
 }
 
@@ -30,6 +30,7 @@ fn scenario(name: &str) {
         // list-panes fails every time with something other than "no server": nothing may be rewritten.
         "query-fails" => {
             agent::save(&first).unwrap();
+            let first = agent::load(&first.name).unwrap().unwrap();
             let err = app_session::create_agent(&cfg, "claude", project.to_str().unwrap(), None, None).unwrap_err();
             assert!(err.contains("could not list panes"), "{err}");
             assert_eq!(agent::load("claude-first").unwrap().unwrap(), first);
@@ -49,6 +50,7 @@ fn scenario(name: &str) {
         // One failed query, then tmux answers again and lists the first agent's pane.
         "query-fails-once" => {
             agent::save(&first).unwrap();
+            let first = agent::load(&first.name).unwrap().unwrap();
             let second = app_session::create_agent(&cfg, "claude", project.to_str().unwrap(), None, None).unwrap();
             assert_eq!(agent::load("claude-first").unwrap().unwrap(), first);
             assert_eq!(agent::load(&second).unwrap().unwrap().pane_id.as_deref(), Some("%new"));
@@ -64,6 +66,7 @@ fn scenario(name: &str) {
         "cli-cold-start" | "workbench-cold-start" => {
             let first = live(&home, "claude-first", "%2");
             agent::save(&first).unwrap();
+            let first = agent::load(&first.name).unwrap().unwrap();
             let mut cli = Command::new(&cfg.shifu_bin);
             if name == "cli-cold-start" {
                 cli.args(["new", "sh", project.to_str().unwrap()]);
@@ -83,6 +86,7 @@ fn scenario(name: &str) {
         }
         "close-fails" => {
             agent::save(&first).unwrap();
+            let first = agent::load(&first.name).unwrap().unwrap();
             fs::write(home.join("reject-close"), "").unwrap();
             let close = || actions::run(&Tmux::from_env(), &cfg.shifu_bin, Action::Close, &first.name, "@1");
             assert!(close().unwrap_err().contains("close failed"));
@@ -93,12 +97,14 @@ fn scenario(name: &str) {
             // Duplicate pane IDs can survive an upgrade from a previously affected release.
             let newer = live(&home, "claude-second", "%1");
             agent::save(&newer).unwrap();
+            let newer = agent::load(&newer.name).unwrap().unwrap();
             assert!(close().unwrap_err().contains("multiple conversations"));
             assert!(!home.join("killed.log").exists());
             agent::remove(&newer.name).unwrap();
             close().unwrap();
             assert!(agent::load(&first.name).unwrap().is_none());
             agent::save(&first).unwrap();
+            let first = agent::load(&first.name).unwrap().unwrap();
             app_session::kill_agent(&first.name).unwrap();
             assert!(agent::load(&first.name).unwrap().is_none());
         }
@@ -122,6 +128,7 @@ fn scenario(name: &str) {
             // Someone else's successful start now owns claude-proj (a pane is recorded): release leaves it.
             let other = Agent { pane_id: Some("%7".into()), ..record.clone() };
             agent::save(&other).unwrap();
+            let other = agent::load(&other.name).unwrap().unwrap();
             agent::release(&record).unwrap();
             assert_eq!(agent::load("claude-proj").unwrap(), Some(other));
             // Still this launch's own: released.
@@ -132,6 +139,7 @@ fn scenario(name: &str) {
         "abandoned" => {
             let left = Agent { name: "claude-left".into(), pane_id: None, window_id: None, status: Status::Starting, ..live(&home, "", "") };
             agent::save(&left).unwrap();
+            let left = agent::load(&left.name).unwrap().unwrap();
             fs::write(home.join("agents/.launch-claude-left.lock"), "").unwrap(); // its lock file, no longer held
             assert!(agent::abandoned(&left));
             // Shown as exited in every status view, not only after a cold start.

@@ -1,10 +1,10 @@
 import { describe, expect, it } from "vitest";
-import { type Resources, ResourceFeed, hostHint, pressureWord, summary, warningNotice, formatBytes, formatCpu } from "./memory";
+import { type Resources, ResourceFeed, closeEach, onScreenReporter, freeze, hostHint, idleToClose, pressureWord, recheck, summary, warningNotice, formatBytes, formatCpu } from "./memory";
 import { setChinese } from "./i18n";
 import type { Status } from "./format";
 
 const GB = 1024 ** 3;
-const mem = (name: string, bytes: number) => ({ name, bytes, processes: 2, cpu: 0 });
+const mem = (name: string, bytes: number, resumable = true) => ({ name, bytes, processes: 2, cpu: 0, resumable });
 const res = (over: Partial<Resources> = {}): Resources => ({
   agents: [],
   shifu: { app: 1, web: 1, tmux: 1, cpu: 0 },
@@ -17,9 +17,14 @@ const res = (over: Partial<Resources> = {}): Resources => ({
   warn: false,
   ...over,
 });
-type Seen = { name: string; label: string | null; title: string | null; status: Status };
+type Seen = {
+  name: string; label: string | null; title: string | null; status: Status; exited: boolean;
+  rev: number; session_id: string | null; turn_done?: boolean; pending_questions?: string[];
+};
 const lookup = (agents: Seen[]) => (name: string) => agents.find((a) => a.name === name);
-const seen = (name: string, status: Status, label: string | null = null): Seen => ({ name, label, title: null, status });
+/** As the new hook writes it: waiting on a reply after a finished turn. */
+const seen = (name: string, status: Status, label: string | null = null, more: Partial<Seen> = {}): Seen =>
+  ({ name, label, title: null, status, exited: status === "exited", rev: 7, session_id: `s-${name}`, turn_done: status === "needs_reply", ...more });
 
 describe("memory line", () => {
   it("shows GB from one binary gigabyte up, MB below", () => {
@@ -80,7 +85,84 @@ describe("memory line", () => {
     }
   });
 
-  it("hands the warning to the notification whichever refresh sees it", async () => {
+  it("offers to close only finished, exactly resumable conversations that are not on screen", () => {
+    const r = res({ agents: [
+      mem("waiting", 3 * GB), mem("working", 2 * GB), mem("approve", GB), mem("front", GB), mem("split", GB),
+      mem("question", GB), mem("older", GB), mem("codex-question", GB), mem("no-id", GB, false), mem("idle", 1), mem("gone", 1),
+    ] });
+    const find = lookup([
+      seen("waiting", "needs_reply"),
+      seen("working", "running"),
+      seen("approve", "needs_approval"),
+      seen("front", "needs_reply"),
+      seen("split", "needs_reply"),
+      // Waiting on an answer to its question: no finished turn on record.
+      seen("question", "needs_reply", null, { turn_done: false }),
+      // From before the marker existed: not offered until its next turn ends.
+      seen("older", "needs_reply", null, { turn_done: undefined, rev: 0 }),
+      seen("codex-question", "needs_reply", null, { pending_questions: ["Which branch?"] }),
+      seen("no-id", "needs_reply"),
+      seen("idle", "idle"),
+      seen("gone", "exited"),
+    ]);
+    expect(idleToClose(r, find, new Set(["front", "split"])).map((a) => a.name)).toEqual(["waiting"]);
+    expect(idleToClose(r, lookup([]), new Set())).toEqual([]);
+  });
+
+  it("closes exactly the conversations confirmed, skipping any that changed since", () => {
+    const r = res({ agents: [mem("a", 2 * GB), mem("b", GB), mem("c", GB), mem("d", GB)] });
+    const before = lookup([seen("a", "needs_reply", "甲"), seen("b", "needs_reply"), seen("c", "needs_reply"), seen("d", "needs_reply")]);
+    const frozen = freeze(idleToClose(r, before, new Set()), before);
+    expect(frozen.map((f) => [f.name, f.label, f.session_id, f.rev])).toEqual([
+      ["a", "甲", "s-a", 7], ["b", "b", "s-b", 7], ["c", "c", "s-c", 7], ["d", "d", "s-d", 7],
+    ]);
+    // Meanwhile: b's record was saved again (same status, same second), c asked a question, d is now on screen.
+    const after = lookup([
+      seen("a", "needs_reply", "甲"),
+      seen("b", "needs_reply", null, { rev: 8 }),
+      seen("c", "needs_reply", null, { turn_done: false, rev: 8 }),
+      seen("d", "needs_reply"),
+      seen("e", "needs_reply"),
+    ]);
+    const { keep, skipped } = recheck(frozen, after, new Set(["d"]));
+    expect(keep).toEqual([{ name: "a", session_id: "s-a", rev: 7 }]);
+    expect(skipped).toEqual(["b", "c", "d"]);
+  });
+
+  it("closes one at a time, checking each right before it", async () => {
+    const r = res({ agents: [mem("a", 3 * GB), mem("b", 2 * GB), mem("c", GB)] });
+    let agents = [seen("a", "needs_reply"), seen("b", "needs_reply"), seen("c", "needs_reply")];
+    let visible = new Set<string>();
+    const find = (name: string) => agents.find((a) => a.name === name);
+    const frozen = freeze(idleToClose(r, find, visible), find);
+    const sent: string[] = [];
+    const outcome = await closeEach(frozen, find, () => visible, async (s) => {
+      sent.push(s.name);
+      // While a is being closed, the user opens b in a split pane, and c fails in the backend.
+      if (s.name === "a") visible = new Set(["b"]);
+      if (s.name === "c") throw new Error("c is waiting on an answer to its question");
+    });
+    expect(sent).toEqual(["a", "c"]);
+    expect(outcome.closed).toEqual(["a"]);
+    expect(outcome.left).toEqual([
+      { name: "b", why: "changed" },
+      { name: "c", why: "Error: c is waiting on an answer to its question" },
+    ]);
+    agents = [];
+  });
+
+  it("tells the backend what is on screen whenever it changes, so an in-flight close can stop", () => {
+    const sent: string[][] = [];
+    const report = onScreenReporter((names) => sent.push(names));
+    report(["a"]);
+    report(["a"]);
+    report(["b", "a"]);
+    report(["a", "b"]);
+    report([]);
+    expect(sent).toEqual([["a"], ["a", "b"], []]);
+  });
+
+  it("hands every refresh's warning to the notification, the one after a close too", async () => {
     const answers = [res({ pressure: 1 }), res({ pressure: 2, warn: true, agents: [mem("a", GB)] })];
     const warned: string[] = [];
     const seenFigures: number[] = [];
@@ -92,6 +174,7 @@ describe("memory line", () => {
     );
     await feed.refresh();
     expect(warned).toEqual([]);
+    // The refresh that follows closing conversations is where the warning arrives.
     await feed.refresh();
     expect(warned).toEqual(["Mac 内存紧张"]);
     expect(seenFigures).toEqual([1, 2]);

@@ -34,6 +34,10 @@ export interface AgentView {
   pending_question_ids?: string[];
   /** Claude's session id from the hooks; null before the first one. */
   session_id?: string | null;
+  /** Its last report was a finished turn (`Agent::turn_done`); absent in records from before the marker. */
+  turn_done?: boolean;
+  /** The record's revision, raised by every save (`Agent::rev`). */
+  rev?: number;
   exited: boolean;
   progress?: {
     run_id: string;
