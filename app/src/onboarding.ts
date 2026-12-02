@@ -1,9 +1,9 @@
 /** The first-run guide (docs/ONBOARDING.md): one screen shown on first open, while there are no tasks and it was
  *  neither finished nor skipped. Scan, show what was found, tick, go: the agents found on this Mac (one is the
- *  default), the projects found in the usual code folders (the newest few ticked), one 权限 toggle, and 开始, which
+ *  default), the projects found in the usual code folders (the newest one ticked), one 权限 toggle, and 开始, which
  *  creates a task per ticked project with the default agent and opens the first. Nothing is saved on 跳过 except
- *  that the guide was seen; 权限 and the default agent are saved on 开始 only. Words are kept to a minimum: what a
- *  new user reads before 开始 stays under about 40 Chinese characters. */
+ *  that the guide was seen; 权限 and the default agent are saved on 开始 only. Words are kept to a minimum: one lead
+ *  line says what 开始 does, an empty project list says what to do next, and a greyed 开始 says why. */
 import { open } from "@tauri-apps/plugin-dialog";
 import {
   type CliReport,
@@ -36,8 +36,10 @@ export function guideKind(agents: readonly AgentSpec[], current: string): string
   return agents.find((a) => a.kind === current)?.kind ?? agents[0]?.kind ?? null;
 }
 
-/** How many of the found projects start ticked: the most recently changed ones. */
-export const PRESELECT = 5;
+/** How many of the found projects start ticked: the most recently changed one. Each task starts an agent, and each
+ *  agent's own first run (theme, sign-in, "trust this folder") would repeat once per task, so 开始 opens one; the
+ *  others stay listed to tick (#283). */
+export const PRESELECT = 1;
 
 /** The projects ticked before the person touches anything: the newest `PRESELECT` (the scan sorts newest first). */
 export const preselected = (found: readonly FoundProject[]): string[] =>
@@ -53,6 +55,42 @@ export function mergeProjects(have: readonly FoundProject[], more: readonly Foun
  *  answers nothing is known, so it waits. */
 export function canStart(ticked: number, agents: readonly AgentSpec[], report: CliReport | null): boolean {
   return ticked > 0 && agents.length > 0 && report !== null && report.tmux !== null;
+}
+
+/** Why 开始 is greyed, or null when it can go. The same checks as `canStart`, in the order a person fixes them. */
+export function startBlocker(ticked: number, agents: readonly AgentSpec[], report: CliReport | null): string | null {
+  if (report === null) return tr("正在查找 Agent…", "Looking for agents…");
+  if (report.tmux === null) return tr("需要先装 tmux", "Install tmux first");
+  if (agents.length === 0) return tr("需要先装一个 Agent", "Install an agent first");
+  if (ticked === 0) return tr("勾选一个项目", "Tick a project first");
+  return null;
+}
+
+/** A guarded folder's name as the Finder shows it in each language. */
+function placeName(name: string): string {
+  if (name === "Desktop") return tr("桌面", "Desktop");
+  if (name === "Documents") return tr("文稿", "Documents");
+  if (name === "Downloads") return tr("下载", "Downloads");
+  return name;
+}
+
+/** The guarded folders a tap would look through, named as the Finder does: 「桌面、文稿和下载」, "Desktop,
+ *  Documents & Downloads". Only the ones that exist here and were not looked through (`protected_left`). */
+export function placesText(left: readonly string[]): string {
+  const names = left.map(placeName);
+  if (names.length <= 1) return names.join("");
+  const head = names.slice(0, -1).join(tr("、", ", "));
+  return head + tr("和", " & ") + names[names.length - 1];
+}
+
+/** The button that looks through the guarded folders: it names every folder it opens, since each one makes macOS ask. */
+export const searchLabel = (left: readonly string[]): string => tr(`查找${placesText(left)}`, `Search ${placesText(left)}`);
+
+/** Shown when the scan found nothing: says so, and what to do next (the buttons are just below). */
+export function emptyProjectsText(left: readonly string[]): string {
+  return left.length > 0
+    ? tr(`常用代码文件夹里没找到项目。可以查找${placesText(left)}，或选一个文件夹。`, `No projects in the usual code folders. Search ${placesText(left)}, or choose a folder.`)
+    : tr("没找到项目。选一个文件夹开始。", "No projects found. Choose a folder to start.");
 }
 
 /** Creates one task per folder with `kind`, in order, and opens the first. Resolves with how many were made. */
@@ -157,6 +195,7 @@ export function showGuide(createTasks: CreateTasks): void {
   const paintProjects = () => {
     projectList.replaceChildren();
     if (scanning) projectList.append(el("div", "guide-note", tr("正在查找…", "Looking…")));
+    else if (found.length === 0) projectList.append(el("div", "guide-note guide-empty", emptyProjectsText(protectedLeft)));
     for (const p of found) {
       const row = el("label", "guide-project");
       const box = Object.assign(document.createElement("input"), { type: "checkbox", checked: ticked.has(p.path) });
@@ -171,8 +210,13 @@ export function showGuide(createTasks: CreateTasks): void {
       row.append(box, el("span", "guide-project-name", p.name || projectName(p.path)), where);
       projectList.append(row);
     }
+    // With nothing listed the button is the way in, not an alternative, and the empty line says "choose a folder".
+    other.textContent = found.length > 0 ? tr("其他文件夹…", "Other Folder…") : tr("选择文件夹…", "Choose Folder…");
     projectFoot.replaceChildren(other);
-    if (protectedLeft.length > 0 && !scanning) projectFoot.append(searchProtected);
+    if (protectedLeft.length > 0 && !scanning) {
+      searchProtected.textContent = searchLabel(protectedLeft);
+      projectFoot.append(searchProtected);
+    }
     paintStart();
   };
   const runScan = async (protectedToo: boolean) => {
@@ -206,7 +250,8 @@ export function showGuide(createTasks: CreateTasks): void {
     }
   });
   // Desktop, Documents and Downloads are guarded by macOS, which asks before an app may look inside: only on a tap.
-  const searchProtected = btn(tr("查找桌面和文稿", "Search Desktop & Documents"), "link-btn", () => void runScan(true));
+  // The label names each folder it will open (searchLabel), since each one is its own macOS prompt.
+  const searchProtected = btn("", "link-btn", () => void runScan(true));
 
   // 权限: one toggle, saved on 开始 only. Off is 「按 Agent 自己的设置」, the recommended and fresh-install default.
   const permBox = Object.assign(document.createElement("input"), { type: "checkbox", disabled: true });
@@ -248,14 +293,27 @@ export function showGuide(createTasks: CreateTasks): void {
       paintStart();
     }
   });
+  // A greyed 开始 says why, next to it.
+  const why = el("span", "guide-why");
   function paintStart(): void {
-    start.disabled = busy || !canStart(ticked.size, guideAgents(getClis()), getClis());
+    const reason = startBlocker(ticked.size, guideAgents(getClis()), getClis());
+    start.disabled = busy || reason !== null;
+    why.textContent = busy ? "" : (reason ?? "");
+    start.title = busy ? "" : (reason ?? "");
   }
   const foot = el("div", "guide-foot");
-  foot.append(skip, start);
+  foot.append(why, skip, start);
 
   card.append(
     el("h1", "guide-title", tr("开始使用 Shifu", "Welcome to Shifu")),
+    el(
+      "p",
+      "guide-lead",
+      tr(
+        "Shifu 在你的项目里运行编程 Agent。「开始」用选中的 Agent 打开勾选的项目，默认动手前先问你；以后都能改。",
+        "Shifu runs coding agents in your projects. Start opens the ticked project with the chosen agent, which asks before it acts by default; you can change all of this later.",
+      ),
+    ),
     el("div", "guide-step-title", "Agent"),
     agentBox,
     el("div", "guide-step-title", tr("项目", "Projects")),
