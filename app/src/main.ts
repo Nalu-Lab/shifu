@@ -219,6 +219,16 @@ async function main() {
     dismissWaitingFor(name);
     if (findAgent(name)?.exited) agentResume(name).catch(reportError);
   };
+  const openSidebarTask = async (id: string) => {
+    await selectTask(id);
+    const task = getCurrentTask();
+    if (task?.id !== id) return;
+    const active = workspace.activeAgent();
+    const worker = runningMember(task, getAgents(), active, getAgentOrder()[id]);
+    if (worker && worker.name !== active) workspace.open(worker.name);
+    const opened = workspace.activeAgent();
+    if (opened) openedByUser(opened);
+  };
   const focusAgent = async (taskId: string, name: string) => {
     hideProgress();
     await selectTask(taskId);
@@ -300,9 +310,7 @@ async function main() {
     const dir = await ROLES[role].dir();
     const running = getTasks().find((t) => t.project === dir && t.agents.length > 0);
     if (running) {
-      await selectTask(running.id);
-      const active = workspace.activeAgent();
-      if (getCurrentId() === running.id && active) openedByUser(active);
+      await openSidebarTask(running.id);
       return;
     }
     // A saved agent that is gone (its agents.json entry removed, the CLI uninstalled) is asked for again.
@@ -363,15 +371,7 @@ async function main() {
   const sidebar = new Sidebar({
     selectTask: (id) => {
       hideProgress();
-      void selectTask(id).then(() => {
-        const task = getCurrentTask();
-        if (task?.id !== id) return;
-        const active = workspace.activeAgent();
-        const worker = runningMember(task, getAgents(), active, getAgentOrder()[id]);
-        if (worker && worker.name !== active) workspace.open(worker.name);
-        const opened = workspace.activeAgent();
-        if (opened) openedByUser(opened);
-      }).catch(reportError);
+      void openSidebarTask(id).catch(reportError);
     },
     focusAgent: (taskId, name) => void focusAgent(taskId, name).catch(reportError),
     putAway: (name) => (workspace.api.getPanel(name) ? () => workspace.closeTab(name) : undefined),
