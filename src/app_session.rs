@@ -551,7 +551,7 @@ fn create_agent_in(
         last_message: None, waiting_for: None, approval: None,
         model: model.map(str::to_string),
         effort: effort.map(str::to_string),
-        label: (command == "terminal").then(|| "终端".to_string()), turn_done: false, rev: 0,
+        label: (command == "terminal").then(|| "终端".to_string()), turn_done: false, prompted: Some(false), rev: 0,
     })?;
     let name = record.name.clone();
     let started = write_settings(cfg, kind).and_then(|settings| {
@@ -575,13 +575,25 @@ pub fn resume_agent(cfg: &Config, name: &str) -> Res<()> {
     restart_agent(cfg, name, false)
 }
 
-/// Starts an agent that ended right at its launch again the way it was first started: it never began a
-/// conversation, so resuming (`--continue`) could pick up another one in the same folder.
+/// Starts an agent that ended right at its launch again, the way it was meant to start: a conversation with history
+/// (`prompted`, or an older record that names its session) is resumed again, as the launch that failed meant to; one
+/// that never began starts fresh, and so does an older record with no session id, where "the latest conversation in
+/// this folder" (`--continue`) could be another one (#315).
 pub fn retry_agent(cfg: &Config, name: &str) -> Res<()> {
     restart_agent(cfg, name, true)
 }
 
-fn restart_agent(cfg: &Config, name: &str, fresh: bool) -> Res<()> {
+/// The command a relaunch runs for `intent` (`Agent::launch_intent`); the app's and the workbench's relaunches share it.
+pub fn launch_for(intent: &agent::LaunchIntent, record: &Agent, shifu: &str, settings: &str, pick: &[String]) -> String {
+    let perms = crate::launch::permissions();
+    match intent {
+        agent::LaunchIntent::Fresh => agent_command(record.kind, &record.command, shifu, settings, pick, perms),
+        agent::LaunchIntent::ResumeById(id) => resume_command(record.kind, &record.command, shifu, settings, Some(id), pick, perms),
+        agent::LaunchIntent::ResumeLatest => resume_command(record.kind, &record.command, shifu, settings, None, pick, perms),
+    }
+}
+
+fn restart_agent(cfg: &Config, name: &str, retry: bool) -> Res<()> {
     agent::check_name(name)?;
     agent::load(name)?.ok_or_else(|| format!("no agent named {name}"))?;
     // Decided and carried out as one launch: a create or another Resume of this agent finishes first, and no
@@ -600,39 +612,53 @@ fn restart_agent(cfg: &Config, name: &str, fresh: bool) -> Res<()> {
         return Err(format!("{name} is still running"));
     }
     let settings = write_settings(cfg, record.kind)?;
-    let pick = model_flags(record.kind, record.model.as_deref(), record.effort.as_deref());
-    let launch = if fresh {
-        agent_command(record.kind, &record.command, &cfg.shifu_bin, &settings, &pick, crate::launch::permissions())
-    } else {
-        resume_command(record.kind, &record.command, &cfg.shifu_bin, &settings, record.session_id.as_deref(), &pick, crate::launch::permissions())
+    // Decided and written on the record as it is now, under the lock every hook takes: a hook that finished while
+    // tmux was asked (a prompt, the id of its conversation) is part of the decision and is kept, never overwritten
+    // by the copy read before.
+    let (fresh, launch, before, written) = {
+        let _lock = agent::lock()?;
+        let current = agent::load(name)?.ok_or_else(|| format!("no agent named {name}"))?;
+        let pick = model_flags(current.kind, current.model.as_deref(), current.effort.as_deref());
+        // What it opens: a new conversation, that one, or the folder's latest (`Agent::launch_intent`).
+        let intent = current.launch_intent(retry);
+        let fresh = intent == agent::LaunchIntent::Fresh;
+        let launch = launch_for(&intent, &current, &cfg.shifu_bin, &settings, &pick);
+        // Reattaching a saved Codex conversation need not emit SessionStart, and does not submit a turn.
+        // Write before launch so a prompt/tool hook during startup can still replace this idle state.
+        let status = if current.kind == Kind::Codex && matches!(intent, agent::LaunchIntent::ResumeById(_)) { Status::Idle } else { Status::Starting };
+        agent::save(&current.relaunching(status, fresh))?;
+        // As saved (its revision raised), to tell later whether a hook wrote since.
+        let written = agent::load(name)?.ok_or_else(|| format!("no agent named {name}"))?;
+        (fresh, launch, current, written)
     };
-    // Reattaching a saved Codex conversation need not emit SessionStart, and does not submit a turn.
-    // Write before launch so a prompt/tool hook during startup can still replace this idle state.
-    let status = if !fresh && record.kind == Kind::Codex && record.session_id.is_some() { Status::Idle } else { Status::Starting };
-    let restarted = record.restarting(status);
-    agent::save(&restarted)?;
-    let live_pane = record.pane_id.as_ref().filter(|p| panes.contains_key(*p));
-    let launched = match live_pane {
+    let restarted = &written;
+    let live_pane = restarted.pane_id.clone().filter(|p| panes.contains_key(p));
+    let launched = match &live_pane {
         Some(pane) => {
-            // A retry starts from a blank pane, so the next failure is read from its own output only.
-            if fresh {
+            // A retry or a fresh start begins from a blank pane, so the next failure is read from its own output only.
+            if fresh || retry {
                 let _ = tmux.run(["send-keys", "-R", "-t", pane.as_str()]);
                 let _ = tmux.run(["clear-history", "-t", pane.as_str()]);
             }
             let id = format!("SHIFU_ID={name}");
             let mut args: Vec<String> =
-                ["respawn-pane", "-k", "-t", pane.as_str(), "-c", record.cwd.as_str(), "-e", id.as_str()].map(String::from).to_vec();
+                ["respawn-pane", "-k", "-t", pane.as_str(), "-c", restarted.cwd.as_str(), "-e", id.as_str()].map(String::from).to_vec();
             args.extend(path_env());
             args.push(launch.clone());
             tmux.run(args).map(|_| ())
         }
-        None => start_session_locked(&tmux, &restarted, &launch),
+        None => start_session_locked(&tmux, restarted, &launch),
     };
     if launched.is_err() {
-        // Nothing was started: say so, and keep only a pane that is really there to restart in.
-        let window_id = live_pane.and(record.window_id.clone());
-        let failed = Agent { status: Status::Exited, status_since: now_secs(), pane_id: live_pane.cloned(), window_id, ..record };
-        agent::save(&failed)?;
+        // Nothing was started: say so, and keep only a pane that is really there to restart in. Written on the
+        // record as it is now, reconciled field by field (`Agent::after_failed_relaunch`): a hook's newer id and any
+        // turn stay, otherwise the conversation it would have replaced is still the one on record (#315).
+        let _lock = agent::lock()?;
+        if let Some(current) = agent::load(name)? {
+            let window_id = live_pane.as_ref().and(current.window_id.clone());
+            let kept = current.after_failed_relaunch(&before, &written);
+            agent::save(&Agent { status: Status::Exited, status_since: now_secs(), pane_id: live_pane, window_id, ..kept })?;
+        }
     }
     launched
 }

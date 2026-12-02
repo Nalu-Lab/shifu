@@ -52,7 +52,7 @@
 ## Pi（`@mariozechner/pi-coding-agent`，命令 `pi`，按 0.73.1 验证）
 
 - 用你自己装的 `pi`、自己的 provider、扩展和设置。Shifu 不设 `PI_CODING_AGENT_DIR`，不加 `--no-extensions`，只加一个 `--extension SHIFU_HOME/pi/shifu-status.mjs`。
-- **状态：** 和 StepFun 的扩展同一套：`session_start` → `SessionStart`，`agent_start` → `UserPromptSubmit`，`agent_end` → `Stop`（带最后的回复，出错时带错误），退出事件的 `reason` 为 `quit` 或未提供时才发 `SessionEnd`，`/new`、`/resume` 换会话时跟着新的会话文件走。
+- **状态：** 和 StepFun 的扩展同一套：`session_start` → `SessionStart`（Pi 的 `reason` 作为 `source` 传过去，用 `/resume` 选中或 fork 出来的会话算有历史），`agent_start` → `UserPromptSubmit`，`agent_end` → `Stop`（带最后的回复，出错时带错误），退出事件的 `reason` 为 `quit` 或未提供时才发 `SessionEnd`，`/new`、`/resume` 换会话时跟着新的会话文件走。
 - **恢复：** 扩展报告的会话 id 就是会话文件路径，恢复用 `--session <文件>`；没有时用 `--continue`。**模型：** `--model provider/model`，思考档位 `--thinking`；App 用 `pi --offline --list-models` 列出有密钥的模型。
 - **权限：** Pi 没有批准提示，权限开关对它不起作用（两种设置启动命令完全一样）。
 

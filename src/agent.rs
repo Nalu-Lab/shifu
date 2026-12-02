@@ -85,17 +85,97 @@ pub struct Agent {
     /// it. Only such a conversation is offered for closing to free memory (#285).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub turn_done: bool,
+    /// Whether it was ever given a turn: `Some(false)` from its creation, `Some(true)` from the first hook that only
+    /// a turn sends (a prompt, a tool call, an approval, a finished or stopped turn; `hook::TURN_EVENTS`), kept from
+    /// then on through every status change, resume and lost tmux server. `None` in records written before it
+    /// existed, which cannot tell (#313).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prompted: Option<bool>,
     /// Raised by every save of the record (`save`), so anyone holding an older copy can tell it changed since, even
     /// within the same second. Records from before it start at 0.
     #[serde(default)]
     pub rev: u64,
 }
 
+/// What a relaunch of an existing record opens (#315): decided by `Agent::launch_intent` for every relaunch (the app's
+/// Resume and Retry, reopening after a restart, the workbench's Resume).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum LaunchIntent {
+    /// A new conversation: the old one's identity is not used, and is cleared (`relaunching`).
+    Fresh,
+    /// That exact conversation.
+    ResumeById(String),
+    /// "The latest conversation in this folder" (`--continue`, `--last`): for one with history but no recorded id.
+    ResumeLatest,
+}
+
 impl Agent {
+    /// The id of its conversation, when one is recorded (a blank one names nothing).
+    pub fn named_session(&self) -> Option<&str> {
+        self.session_id.as_deref().filter(|s| !s.trim().is_empty())
+    }
+
+    /// Signs of earlier work that a record from before `prompted` can carry: a reply on record, or a finished turn.
+    pub fn shows_earlier_work(&self) -> bool {
+        self.last_message.is_some() || self.turn_done
+    }
+
+    /// What a relaunch opens (#315). `retry`: the launch before ended right as it started.
+    ///
+    /// - Never given a turn (`prompted` false): a new conversation, even if a startup hook named one.
+    /// - A recorded id: that conversation.
+    /// - Given a turn but no id recorded: the folder's latest conversation.
+    /// - A record from before `prompted`, with no id: the folder's latest, as it always did; except a Retry of one
+    ///   that shows no earlier work at all, which starts fresh, since "the latest in this folder" could be another
+    ///   conversation's. A Retry of one with a reply on record repeats the resume it attempted.
+    pub fn launch_intent(&self, retry: bool) -> LaunchIntent {
+        match (self.prompted, self.named_session()) {
+            (Some(false), _) => LaunchIntent::Fresh,
+            (_, Some(id)) => LaunchIntent::ResumeById(id.to_string()),
+            (Some(true), None) => LaunchIntent::ResumeLatest,
+            (None, None) if retry && !self.shows_earlier_work() => LaunchIntent::Fresh,
+            (None, None) => LaunchIntent::ResumeLatest,
+        }
+    }
+
+    /// The record after a relaunch whose replacement never started, field by field (#315). `self` is the record as
+    /// it is now, `before` as it was when the relaunch began, `written` as the relaunch wrote it. A hook's newer
+    /// session id stays; otherwise the id the relaunch would have replaced comes back, whatever an ID-less hook
+    /// (a prompt, a session end) wrote meanwhile. A turn on record, from before or from a late hook, stays. Every
+    /// other field is the current one; the caller marks it exited.
+    pub fn after_failed_relaunch(&self, before: &Agent, written: &Agent) -> Agent {
+        let newer_id = self.named_session().is_some() && self.session_id != written.session_id;
+        let session_id = if newer_id { self.session_id.clone() } else { before.session_id.clone() };
+        let prompted = if self.prompted == Some(true) || before.prompted == Some(true) { Some(true) } else { before.prompted };
+        Agent { session_id, prompted, ..self.clone() }
+    }
+
+    /// It was never given a turn (`prompted`), so it has no conversation of its own to resume: it starts as new.
+    /// Resuming it by "the latest conversation in this folder" (`--continue`, `--last`) would put another
+    /// conversation's history, such as an earlier one of the 项目经理 in its folder, into what the user opened as a
+    /// new one (#313). Its status says nothing here: a lost tmux server marks it exited, and a startup hook can make
+    /// it idle without a prompt. A record from before `prompted` existed resumes as it always did, so no
+    /// conversation it may have had is lost.
+    pub fn never_began(&self) -> bool {
+        self.prompted == Some(false)
+    }
+
     /// This record as a resume writes it before relaunching: `status` from now, and no finished turn on record
     /// (`turn_done`) until the relaunched agent reports one. Both resumes (the app's and the workbench's) use it.
+    /// A record from before `prompted` whose only sign of earlier work is that finished turn would lose it here, and
+    /// a Retry after this launch would then take it for untouched and start blank (#315): the evidence is folded
+    /// into `prompted` first. An untouched one stays without the flag, as before.
     pub fn restarting(&self, status: Status) -> Agent {
-        Agent { status, status_since: now_secs(), turn_done: false, ..self.clone() }
+        let prompted = if self.prompted.is_none() && self.shows_earlier_work() { Some(true) } else { self.prompted };
+        Agent { status, status_since: now_secs(), turn_done: false, prompted, ..self.clone() }
+    }
+
+    /// This record as a relaunch writes it: `restarting`, and for a `fresh` start (a new conversation, not a resume)
+    /// without the old conversation's identity, so a later turn that names no session never resumes the old one
+    /// (#313). Both relaunches (the app's and the workbench's) use it, on the record read under the record lock.
+    pub fn relaunching(&self, status: Status, fresh: bool) -> Agent {
+        let next = self.restarting(status);
+        if fresh { Agent { session_id: None, prompted: Some(false), ..next } } else { next }
     }
 
     /// 显示用状态：用 tmux 窗格校正（窗格没了或已死 → 已退出）。
@@ -510,6 +590,31 @@ mod tests {
     }
 
     #[test]
+    fn a_restart_folds_earlier_work_into_prompted_before_clearing_it() {
+        // From before `prompted`: a finished turn (or a reply) is the only sign of work, and the restart clears
+        // `turn_done`. It is kept as a turn on record, so a Retry after this launch resumes again (#315).
+        let legacy = |turn_done: bool, reply: Option<&str>| Agent {
+            prompted: None, turn_done, last_message: reply.map(Into::into), session_id: None, ..sample("legacy", Status::Exited, 5, "%1")
+        };
+        for before in [legacy(true, None), legacy(false, Some("Done."))] {
+            let restarted = before.restarting(Status::Starting);
+            assert_eq!((restarted.prompted, restarted.turn_done), (Some(true), false));
+            assert_eq!(restarted.launch_intent(true), LaunchIntent::ResumeLatest);
+            assert_eq!(before.relaunching(Status::Starting, false).prompted, Some(true));
+        }
+        // Untouched stays without the flag: a Retry of it still starts fresh.
+        let untouched = legacy(false, None).restarting(Status::Starting);
+        assert_eq!(untouched.prompted, None);
+        assert_eq!(untouched.launch_intent(true), LaunchIntent::Fresh);
+        // A known answer is not changed, and a fresh relaunch still forgets.
+        for prompted in [Some(false), Some(true)] {
+            let r = Agent { prompted, turn_done: true, ..legacy(true, None) }.restarting(Status::Starting);
+            assert_eq!(r.prompted, prompted);
+        }
+        assert_eq!(legacy(true, None).relaunching(Status::Starting, true).prompted, Some(false));
+    }
+
+    #[test]
     fn concurrent_saves_get_distinct_increasing_revisions() {
         let dir = std::env::temp_dir().join(format!("shifu-rev-race-{}", std::process::id()));
         for trial in 0..60 {
@@ -584,7 +689,7 @@ mod tests {
             last_message: None, waiting_for: None, approval: None,
             model: None,
             effort: None,
-            label: None, turn_done: false, rev: 0,
+            label: None, turn_done: false, prompted: None, rev: 0,
         }
     }
 
@@ -745,6 +850,99 @@ mod tests {
         let order: Vec<String> = sorted_entries(vec![done, asking, approve, quoted], &live(&["%1", "%2", "%3", "%4"]))
             .into_iter().map(|e| e.agent.name).collect();
         assert_eq!(order, ["approve", "example", "asking", "done"]);
+    }
+
+    #[test]
+    fn launch_intent_for_every_kind_of_record() {
+        use LaunchIntent::*;
+        let base = sample("r", Status::Exited, 1, "%1");
+        let case = |id: Option<&str>, prompted: Option<bool>, work: bool| Agent {
+            session_id: id.map(Into::into), prompted, last_message: work.then(|| "Done.".to_string()), ..base.clone()
+        };
+        let id = || ResumeById("s-1".into());
+        // (session id, prompted, earlier work) -> (Resume, Retry)
+        let table: [(Option<&str>, Option<bool>, bool, LaunchIntent, LaunchIntent); 12] = [
+            (Some("s-1"), Some(true), false, id(), id()),
+            (Some("s-1"), Some(true), true, id(), id()),
+            (Some("s-1"), Some(false), false, Fresh, Fresh),
+            (Some("s-1"), Some(false), true, Fresh, Fresh),
+            (Some("s-1"), None, false, id(), id()),
+            (Some("s-1"), None, true, id(), id()),
+            (None, Some(true), false, ResumeLatest, ResumeLatest),
+            (None, Some(true), true, ResumeLatest, ResumeLatest),
+            (None, Some(false), false, Fresh, Fresh),
+            (None, Some(false), true, Fresh, Fresh),
+            (None, None, false, ResumeLatest, Fresh),
+            (None, None, true, ResumeLatest, ResumeLatest),
+        ];
+        for (session, prompted, work, resume, retry) in table {
+            let record = case(session, prompted, work);
+            assert_eq!(record.launch_intent(false), resume, "resume {session:?} {prompted:?} {work}");
+            assert_eq!(record.launch_intent(true), retry, "retry {session:?} {prompted:?} {work}");
+        }
+        // A blank id names nothing; a finished turn is earlier work too.
+        assert_eq!(case(Some("  "), None, false).launch_intent(true), Fresh);
+        assert_eq!(Agent { turn_done: true, ..case(None, None, false) }.launch_intent(true), ResumeLatest);
+    }
+
+    #[test]
+    fn a_failed_relaunch_keeps_identity_field_by_field() {
+        let before = Agent { session_id: Some("A".into()), prompted: Some(false), ..sample("r", Status::Exited, 1, "%1") };
+        // Fresh relaunch wrote no id and no turn.
+        let written = before.relaunching(Status::Starting, true);
+        // Nothing wrote since: A comes back.
+        let back = written.after_failed_relaunch(&before, &written);
+        assert_eq!((back.session_id.as_deref(), back.prompted), (Some("A"), Some(false)));
+        // An ID-less prompt landed: its turn stays, and A still comes back.
+        let prompt = Agent { prompted: Some(true), status: Status::Running, rev: written.rev + 1, ..written.clone() };
+        let back = prompt.after_failed_relaunch(&before, &written);
+        assert_eq!((back.session_id.as_deref(), back.prompted, back.status), (Some("A"), Some(true), Status::Running));
+        // An ID-less session end: A comes back.
+        let ended = Agent { status: Status::Exited, rev: written.rev + 1, ..written.clone() };
+        assert_eq!(ended.after_failed_relaunch(&before, &written).session_id.as_deref(), Some("A"));
+        // A hook named a newer conversation: it stays.
+        let named = Agent { session_id: Some("B".into()), prompted: Some(true), ..written.clone() };
+        let back = named.after_failed_relaunch(&before, &written);
+        assert_eq!((back.session_id.as_deref(), back.prompted), (Some("B"), Some(true)));
+        // A resume by id: a hook repeating that id is not newer, and the turn from before stays.
+        let prompted = Agent { prompted: Some(true), ..before.clone() };
+        let resumed = prompted.relaunching(Status::Starting, false);
+        let back = resumed.after_failed_relaunch(&prompted, &resumed);
+        assert_eq!((back.session_id.as_deref(), back.prompted), (Some("A"), Some(true)));
+        // A record from before `prompted` stays without it.
+        let legacy = Agent { session_id: None, prompted: None, ..before.clone() };
+        let fresh = legacy.relaunching(Status::Starting, true);
+        assert_eq!(fresh.after_failed_relaunch(&legacy, &fresh).prompted, None);
+    }
+
+    #[test]
+    fn only_an_agent_never_given_a_turn_never_began_whatever_its_status() {
+        let mut a = sample("new", Status::Starting, 1, "%1");
+        a.prompted = Some(false);
+        for status in [Status::Starting, Status::Idle, Status::Exited] {
+            a.status = status;
+            assert!(a.never_began(), "{status:?}: no turn, so nothing to resume");
+        }
+        a.session_id = Some("startup-id".into());
+        assert!(a.never_began(), "a startup hook's id names an empty conversation");
+        a.prompted = Some(true);
+        assert!(!a.never_began());
+        // A record from before `prompted`: resumed as before, even when it looks untouched.
+        a.prompted = None;
+        a.session_id = None;
+        a.status = Status::Starting;
+        assert!(!a.never_began());
+        // Kept by a resume; a fresh start forgets the old conversation, so a later ID-less turn cannot reopen it.
+        let prompted = Agent { prompted: Some(true), session_id: Some("A".into()), ..sample("p", Status::Exited, 1, "%1") };
+        assert_eq!(prompted.restarting(Status::Starting).prompted, Some(true));
+        let resumed = prompted.relaunching(Status::Starting, false);
+        assert_eq!((resumed.session_id.as_deref(), resumed.prompted), (Some("A"), Some(true)));
+        let fresh = prompted.relaunching(Status::Starting, true);
+        assert_eq!((fresh.session_id, fresh.prompted, fresh.status), (None, Some(false), Status::Starting));
+        // Read back from a record written before the field existed.
+        let mut old = serde_json::to_value(sample("old", Status::Exited, 1, "%1")).unwrap();
+        old.as_object_mut().unwrap().remove("prompted");
+        assert_eq!(serde_json::from_value::<Agent>(old).unwrap().prompted, None);
     }
 
     #[test]

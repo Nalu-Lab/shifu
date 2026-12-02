@@ -5,7 +5,7 @@
 
 use crate::agent::{self, Agent, PaneInfo, Res};
 use crate::commands::{open_agent_window, write_claude_hooks};
-use crate::launch::{model_flags, resume_command};
+use crate::launch::model_flags;
 use crate::status::Status;
 use crate::tabs::page_name;
 use crate::tmux::{SIDEBAR_WIDTH, Tmux, page_panes, run_command};
@@ -244,20 +244,42 @@ fn resume(tmux: &Tmux, shifu: &str, agent: &Agent) -> Res<()> {
         return Err(crate::trf!("{} 还在运行", "{} is still running", agent.name));
     }
     let settings = write_claude_hooks(agent.kind, shifu)?;
-    let pick = model_flags(agent.kind, agent.model.as_deref(), agent.effort.as_deref());
-    let launch = resume_command(agent.kind, &agent.command, shifu, &settings, agent.session_id.as_deref(), &pick, crate::launch::permissions());
-    // 先写文件再起进程：新进程的第一个 hook 不能被这次写入盖掉
-    let restarted = agent.restarting(Status::Starting);
-    agent::save(&restarted)?;
-    match agent.pane_id.as_ref().filter(|p| panes.contains_key(*p)) {
-        Some(pane) => {
-            tmux.run(["set-option", "-p", "-t", pane, "@shifu_status", agent::initial_tab_status(agent.kind).name()])?;
-            let id = format!("SHIFU_ID={}", agent.name);
-            tmux.run(["respawn-pane", "-k", "-t", pane, "-c", &agent.cwd, "-e", &id, &launch])?;
-            Ok(())
+    // Decided and written on the record as it is now, under the lock every hook takes: a hook that finished while
+    // tmux was asked (a prompt, the id of its conversation) is part of the decision and is kept.
+    let (launch, before, written) = {
+        let _lock = agent::lock()?;
+        let current = agent::load(&agent.name)?.ok_or_else(|| crate::trf!("{} 已不在", "{} is gone", agent.name))?;
+        let pick = model_flags(current.kind, current.model.as_deref(), current.effort.as_deref());
+        // What it opens, decided as in the app (`Agent::launch_intent`).
+        let intent = current.launch_intent(false);
+        let fresh = intent == agent::LaunchIntent::Fresh;
+        let launch = crate::app_session::launch_for(&intent, &current, shifu, &settings, &pick);
+        // 先写文件再起进程：新进程的第一个 hook 不能被这次写入盖掉
+        agent::save(&current.relaunching(Status::Starting, fresh))?;
+        // As saved (its revision raised), to tell later whether a hook wrote since.
+        let written = agent::load(&current.name)?.ok_or_else(|| crate::trf!("{} 已不在", "{} is gone", current.name))?;
+        (launch, current, written)
+    };
+    let agent = &written;
+    let launched = match agent.pane_id.as_ref().filter(|p| panes.contains_key(*p)) {
+        Some(pane) => tmux
+            .run(["set-option", "-p", "-t", pane, "@shifu_status", agent::initial_tab_status(agent.kind).name()])
+            .and_then(|_| {
+                let id = format!("SHIFU_ID={}", agent.name);
+                tmux.run(["respawn-pane", "-k", "-t", pane, "-c", &agent.cwd, "-e", &id, &launch]).map(|_| ())
+            }),
+        None => open_agent_window(tmux, shifu, agent, &launch, &[]).map(|_| ()),
+    };
+    if launched.is_err() {
+        // Nothing was started: reconciled field by field as in the app (`Agent::after_failed_relaunch`), so a hook's
+        // newer id and any turn stay, and otherwise the identity it would have replaced comes back (#315).
+        let _lock = agent::lock()?;
+        if let Some(current) = agent::load(&agent.name)? {
+            let kept = current.after_failed_relaunch(&before, &written);
+            agent::save(&Agent { status: Status::Exited, status_since: crate::agent::now_secs(), ..kept })?;
         }
-        None => open_agent_window(tmux, shifu, &restarted, &launch, &[]).map(|_| ()),
     }
+    launched
 }
 
 /// Keep the record until the pane is gone, then close the window if only the sidebar remains.
