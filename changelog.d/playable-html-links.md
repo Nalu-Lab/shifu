@@ -1,2 +1,0 @@
-- Codex 回复中的本地 HTML 链接标题含行内代码时，点击标题也能在当前对话所在的标签组打开可运行的页面。在标签页查看源码后，再次点击普通链接会回到页面。
-- Local HTML links in Codex replies now offer a playable page in the conversation’s tab group when the title includes inline code. Clicking the link again after viewing source returns to the page.

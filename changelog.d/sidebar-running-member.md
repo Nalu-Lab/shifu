@@ -1,2 +1,0 @@
-- 打开显示“运行中”的任务时，桌面端会显示正在工作的会话，即使上次停在文件标签页或已收起该会话。启动过程中结束的工作也会及时清除“运行中”标记。
-- Opening a Running task shows a working conversation, even if its tab was put away or a file was open last. The sidebar also catches turns that finish while the desktop is starting.
