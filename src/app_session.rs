@@ -583,10 +583,14 @@ pub fn retry_agent(cfg: &Config, name: &str) -> Res<()> {
     restart_agent(cfg, name, true)
 }
 
-/// Whether a relaunch of `record` starts a new conversation rather than resuming one. `retry`: it ended at its launch.
-fn starts_fresh(record: &Agent, retry: bool) -> bool {
-    let named = record.session_id.as_deref().is_some_and(|s| !s.trim().is_empty());
-    record.never_began() || (retry && record.prompted.is_none() && !named)
+/// The command a relaunch runs for `intent` (`Agent::launch_intent`); the app's and the workbench's relaunches share it.
+pub fn launch_for(intent: &agent::LaunchIntent, record: &Agent, shifu: &str, settings: &str, pick: &[String]) -> String {
+    let perms = crate::launch::permissions();
+    match intent {
+        agent::LaunchIntent::Fresh => agent_command(record.kind, &record.command, shifu, settings, pick, perms),
+        agent::LaunchIntent::ResumeById(id) => resume_command(record.kind, &record.command, shifu, settings, Some(id), pick, perms),
+        agent::LaunchIntent::ResumeLatest => resume_command(record.kind, &record.command, shifu, settings, None, pick, perms),
+    }
 }
 
 fn restart_agent(cfg: &Config, name: &str, retry: bool) -> Res<()> {
@@ -615,16 +619,13 @@ fn restart_agent(cfg: &Config, name: &str, retry: bool) -> Res<()> {
         let _lock = agent::lock()?;
         let current = agent::load(name)?.ok_or_else(|| format!("no agent named {name}"))?;
         let pick = model_flags(current.kind, current.model.as_deref(), current.effort.as_deref());
-        // One that never began has nothing to resume: it starts as new, not in this folder's latest conversation.
-        let fresh = starts_fresh(&current, retry);
-        let launch = if fresh {
-            agent_command(current.kind, &current.command, &cfg.shifu_bin, &settings, &pick, crate::launch::permissions())
-        } else {
-            resume_command(current.kind, &current.command, &cfg.shifu_bin, &settings, current.session_id.as_deref(), &pick, crate::launch::permissions())
-        };
+        // What it opens: a new conversation, that one, or the folder's latest (`Agent::launch_intent`).
+        let intent = current.launch_intent(retry);
+        let fresh = intent == agent::LaunchIntent::Fresh;
+        let launch = launch_for(&intent, &current, &cfg.shifu_bin, &settings, &pick);
         // Reattaching a saved Codex conversation need not emit SessionStart, and does not submit a turn.
         // Write before launch so a prompt/tool hook during startup can still replace this idle state.
-        let status = if !fresh && current.kind == Kind::Codex && current.session_id.is_some() { Status::Idle } else { Status::Starting };
+        let status = if current.kind == Kind::Codex && matches!(intent, agent::LaunchIntent::ResumeById(_)) { Status::Idle } else { Status::Starting };
         agent::save(&current.relaunching(status, fresh))?;
         // As saved (its revision raised), to tell later whether a hook wrote since.
         let written = agent::load(name)?.ok_or_else(|| format!("no agent named {name}"))?;
@@ -650,14 +651,13 @@ fn restart_agent(cfg: &Config, name: &str, retry: bool) -> Res<()> {
     };
     if launched.is_err() {
         // Nothing was started: say so, and keep only a pane that is really there to restart in. Written on the
-        // record as it is now, so what a hook saved meanwhile stays. When nothing wrote since this relaunch, the
-        // conversation it would have replaced is still the one on record: its identity comes back (#315).
+        // record as it is now, reconciled field by field (`Agent::after_failed_relaunch`): a hook's newer id and any
+        // turn stay, otherwise the conversation it would have replaced is still the one on record (#315).
         let _lock = agent::lock()?;
         if let Some(current) = agent::load(name)? {
-            let untouched = current.rev == written.rev;
-            let (session_id, prompted) = if untouched { (before.session_id, before.prompted) } else { (current.session_id.clone(), current.prompted) };
             let window_id = live_pane.as_ref().and(current.window_id.clone());
-            agent::save(&Agent { status: Status::Exited, status_since: now_secs(), pane_id: live_pane, window_id, session_id, prompted, ..current })?;
+            let kept = current.after_failed_relaunch(&before, &written);
+            agent::save(&Agent { status: Status::Exited, status_since: now_secs(), pane_id: live_pane, window_id, ..kept })?;
         }
     }
     launched

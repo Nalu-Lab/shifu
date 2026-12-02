@@ -283,6 +283,44 @@ fn identity_fixture(scenario: &str) {
             assert!(app_session::resume_agent(&config, NAME).is_err());
             assert_eq!((load().session_id.as_deref(), load().prompted), (Some("newer-conversation"), Some(true)));
         }
+        s if s.starts_with("late-") => {
+            // tmux rejects the first launch while a hook lands (the stub runs it there); the second launch works.
+            // Reconciled field by field: a newer id stays, otherwise the replaced one comes back; a turn stays.
+            let (session, prompted) = if s.starts_with("late-resume") { ("kept-conversation", Some(true)) } else { ("startup-a", Some(false)) };
+            agent::save(&Agent { prompted, ..codex(Some(session)) }).unwrap();
+            let workbench = s.contains("workbench");
+            let relaunch = || if workbench {
+                actions::run(&Tmux::from_env(), env!("CARGO_BIN_EXE_shifu"), Action::Resume, NAME, "@old")
+            } else {
+                app_session::resume_agent(&config, NAME)
+            };
+            assert!(relaunch().is_err(), "{s}");
+            let after = load();
+            let expected = match s {
+                _ if s.starts_with("late-prompt") => (Some("startup-a"), Some(true)),
+                _ if s.starts_with("late-end") => (Some("startup-a"), Some(false)),
+                _ if s.starts_with("late-newid") => (Some("newer-conversation"), Some(true)),
+                _ => (Some("kept-conversation"), Some(true)),
+            };
+            assert_eq!((after.session_id.as_deref(), after.prompted), expected, "{s}");
+            assert_eq!(after.effective_status(&Default::default()), Status::Exited, "{s}");
+            // The next relaunch opens what is on record: the kept id when a turn is on record, never the folder's latest.
+            relaunch().unwrap();
+            let next = launch();
+            match expected {
+                (Some(id), Some(true)) => assert!(next.contains("'resume'") && next.contains(id), "{s}: {next}"),
+                _ => assert!(!next.contains("'resume'"), "{s}: {next}"),
+            }
+            assert!(!next.contains("--last"), "{s}: {next}");
+        }
+        "retry-legacy-work-new" => {
+            // From before `prompted`, no id, a reply on record: its resume (`--last`) ended at launch. Retry repeats
+            // that resume, and writes no `prompted` (#315).
+            agent::save(&Agent { prompted: None, last_message: Some("Done.".into()), ..codex(None) }).unwrap();
+            app_session::retry_agent(&config, NAME).unwrap();
+            assert!(launch().contains("'resume'") && launch().contains("'--last'"), "{}", launch());
+            assert_eq!(load().prompted, None);
+        }
         _ => panic!("unknown scenario {scenario}"),
     }
 }
@@ -292,7 +330,7 @@ fn restored_sessions_and_activity_without_startup_callbacks() {
     // Re-exec with isolated environment instead of changing the test runner's environment.
     if let Ok(scenario) = std::env::var("SHIFU_TEST_RESTORE") {
         if scenario.starts_with("server-") { lost_server_fixture(&scenario) }
-        else if ["race-", "native-", "fresh-forgets", "retry-", "idfail-", "pi-"].iter().any(|p| scenario.starts_with(p)) { identity_fixture(&scenario) }
+        else if ["race-", "native-", "fresh-forgets", "retry-", "idfail-", "pi-", "late-"].iter().any(|p| scenario.starts_with(p)) { identity_fixture(&scenario) }
         else { fixture(&scenario) }
         return;
     }
@@ -315,6 +353,16 @@ case " $* " in
     printf '%s' "$last" > "$SHIFU_HOME/launch.txt"
     case "$SHIFU_TEST_RESTORE" in
       prompt-*) printf '{"session_id":"saved-conversation"}' | "$SHIFU_TEST_CLI" hook codex UserPromptSubmit ;;
+      late-*)
+        if [ ! -e "$SHIFU_HOME/failed-once" ]; then
+          : > "$SHIFU_HOME/failed-once"
+          case "$SHIFU_TEST_RESTORE" in
+            late-prompt-*|late-resume-*) printf '{}' | SHIFU_ID=codex-restore "$SHIFU_TEST_CLI" hook codex UserPromptSubmit ;;
+            late-end-*) printf '{}' | SHIFU_ID=codex-restore "$SHIFU_TEST_CLI" hook codex SessionEnd ;;
+            late-newid-*) printf '{"session_id":"newer-conversation"}' | SHIFU_ID=codex-restore "$SHIFU_TEST_CLI" hook codex UserPromptSubmit ;;
+          esac
+          exit 1
+        fi ;;
       idfail-hook-*) printf '{"session_id":"newer-conversation"}' | SHIFU_ID=codex-restore "$SHIFU_TEST_CLI" hook codex UserPromptSubmit; exit 1 ;;
       fail-*|race-fail-*|idfail-*|server-gone-launch-fails) exit 1 ;;
     esac
@@ -326,7 +374,9 @@ esac
     for scenario in ["new", "dead", "prompt-new", "prompt-dead", "fresh", "claude", "fail-new", "fail-dead", "active", "server-gone", "server-gone-launch-fails",
         "race-new", "race-fail-new", "race-workbench-dead", "native-resume-new", "fresh-forgets-new",
         "retry-resume-new", "retry-old-new", "idfail-fresh-new", "idfail-retry-new", "idfail-workbench-dead", "idfail-hook-new",
-        "pi-resume-new", "pi-resume-workbench-dead"] {
+        "pi-resume-new", "pi-resume-workbench-dead", "retry-legacy-work-new",
+        "late-prompt-new", "late-prompt-workbench-dead", "late-end-new", "late-end-workbench-dead",
+        "late-newid-new", "late-newid-workbench-dead", "late-resume-new", "late-resume-workbench-dead"] {
         let out = Command::new(std::env::current_exe().unwrap())
             .args(["--exact", "restored_sessions_and_activity_without_startup_callbacks", "--nocapture"])
             .env("SHIFU_TEST_RESTORE", scenario).env("SHIFU_TEST_CLI", env!("CARGO_BIN_EXE_shifu"))

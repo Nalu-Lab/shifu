@@ -5,7 +5,7 @@
 
 use crate::agent::{self, Agent, PaneInfo, Res};
 use crate::commands::{open_agent_window, write_claude_hooks};
-use crate::launch::{agent_command, model_flags, resume_command};
+use crate::launch::model_flags;
 use crate::status::Status;
 use crate::tabs::page_name;
 use crate::tmux::{SIDEBAR_WIDTH, Tmux, page_panes, run_command};
@@ -250,13 +250,10 @@ fn resume(tmux: &Tmux, shifu: &str, agent: &Agent) -> Res<()> {
         let _lock = agent::lock()?;
         let current = agent::load(&agent.name)?.ok_or_else(|| crate::trf!("{} 已不在", "{} is gone", agent.name))?;
         let pick = model_flags(current.kind, current.model.as_deref(), current.effort.as_deref());
-        // One that never began has nothing to resume: it starts as new, not in this folder's latest conversation.
-        let fresh = current.never_began();
-        let launch = if fresh {
-            agent_command(current.kind, &current.command, shifu, &settings, &pick, crate::launch::permissions())
-        } else {
-            resume_command(current.kind, &current.command, shifu, &settings, current.session_id.as_deref(), &pick, crate::launch::permissions())
-        };
+        // What it opens, decided as in the app (`Agent::launch_intent`).
+        let intent = current.launch_intent(false);
+        let fresh = intent == agent::LaunchIntent::Fresh;
+        let launch = crate::app_session::launch_for(&intent, &current, shifu, &settings, &pick);
         // 先写文件再起进程：新进程的第一个 hook 不能被这次写入盖掉
         agent::save(&current.relaunching(Status::Starting, fresh))?;
         // As saved (its revision raised), to tell later whether a hook wrote since.
@@ -274,13 +271,12 @@ fn resume(tmux: &Tmux, shifu: &str, agent: &Agent) -> Res<()> {
         None => open_agent_window(tmux, shifu, agent, &launch, &[]).map(|_| ()),
     };
     if launched.is_err() {
-        // Nothing was started: when nothing wrote since this relaunch, the conversation it would have replaced is
-        // still the one on record, so its identity comes back (#315). A hook's newer update stays.
+        // Nothing was started: reconciled field by field as in the app (`Agent::after_failed_relaunch`), so a hook's
+        // newer id and any turn stay, and otherwise the identity it would have replaced comes back (#315).
         let _lock = agent::lock()?;
-        if let Some(current) = agent::load(&agent.name)?
-            && current.rev == written.rev
-        {
-            agent::save(&Agent { session_id: before.session_id, prompted: before.prompted, status: Status::Exited, status_since: crate::agent::now_secs(), ..current })?;
+        if let Some(current) = agent::load(&agent.name)? {
+            let kept = current.after_failed_relaunch(&before, &written);
+            agent::save(&Agent { status: Status::Exited, status_since: crate::agent::now_secs(), ..kept })?;
         }
     }
     launched
