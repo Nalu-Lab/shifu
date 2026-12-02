@@ -5,7 +5,7 @@
  *  checklist steps aside meanwhile and comes back by itself once the detection sees the result. Nothing runs
  *  without a click. Shown on the empty page and in the first-run guide until ready, and from the app menu any
  *  time. */
-import { type CliFound, type CliReport, type SetupExtras, clipboardWrite, pathOpen, setupExtras, setupOpen, setupTabIdle } from "./api";
+import { type CliFound, type CliReport, type SetupExtras, type SetupTabAction, clipboardWrite, pathOpen, setupExtras, setupNodeRemove, setupOpen, setupTabIdle } from "./api";
 import { getClis, onClisChange, refreshClis, splitAgents } from "./models";
 import { missingLine } from "./newpopover";
 import { reportError } from "./store";
@@ -14,8 +14,9 @@ import { tr } from "./i18n";
 export type CheckState = "ok" | "missing" | "note" | "info";
 
 /** One click: install or sign in to agent `kind`, set up browser use, set up Computer Use or allow it once set up
- *  (both install the helper Shifu carries if needed and open its permission window), open notification settings. */
-export type SetupDo = "install" | "login" | "browser" | "computer" | "allow" | "notifications";
+ *  (both install the helper Shifu carries if needed and open its permission window), open notification settings;
+ *  install, update or remove Shifu's own Node.js (src/node_runtime.rs). */
+export type SetupDo = "install" | "login" | "browser" | "computer" | "allow" | "notifications" | "node" | "node-update" | "node-remove";
 export interface SetupAction {
   do: SetupDo;
   kind: string;
@@ -28,6 +29,8 @@ export interface CheckItem {
   detail: string;
   /** The button for this row. */
   action?: SetupAction;
+  /** A second button (Remove next to Update). */
+  also?: SetupAction;
   /** A command to copy, only where Shifu cannot run it (tmux in a build that does not carry it). */
   command?: string;
   url?: string;
@@ -47,9 +50,10 @@ export function setupReady(report: CliReport | null): boolean {
 /** Its one-line installer needs npm, which comes with Node. */
 const needsNode = (agent: CliFound): boolean => /^\s*(npm|npx)\s/.test(agent.install_command ?? "");
 
-/** Shifu can run its one-line installer here: it has one, and npm is there when it needs npm. */
+/** Shifu can run its one-line installer here: it has one, and npm is there when it needs npm, or Shifu can download
+ *  its own Node first (setup.rs types `shifu node install` before the npm line). */
 const canInstall = (report: CliReport, agent: CliFound): boolean =>
-  Boolean(agent.install_command) && !(needsNode(agent) && !report.npm);
+  Boolean(agent.install_command) && !(needsNode(agent) && !report.npm && !report.node?.supported);
 
 /** A row for an agent that is not installed: Install when Shifu can run its installer here. */
 export function missingItem(report: CliReport, agent: CliFound): CheckItem {
@@ -94,6 +98,35 @@ export const pageOnly = (report: CliReport): CliFound[] => missingAgents(report)
 /** "Not installed: Kimi · Antigravity": each opens its install page; null when there is none. */
 export const pageLinks = (report: CliReport): HTMLElement | null => missingLine(pageOnly(report).map((a) => ({ kind: a.kind, name: a.name })));
 
+/** Shifu's own Node.js: once installed, its version with Update and Remove; with no Node at all, Install (an
+ *  npm-based agent's Install also gets it first). Nothing where Shifu cannot download Node, or the person's own
+ *  Node is there and Shifu's is not. */
+export function nodeItem(report: CliReport): CheckItem | null {
+  const node = report.node;
+  if (!node?.supported) return null;
+  if (node.version) {
+    const own = Boolean(report.npm && node.dir && !report.npm.startsWith(node.dir));
+    const detail = own
+      ? tr(`${node.version}，Shifu 自带；你自己的 Node 优先`, `${node.version}, Shifu's own; your own Node comes first`)
+      : tr(`${node.version}，Shifu 自带`, `${node.version}, Shifu's own`);
+    return {
+      label: "Node.js",
+      state: "ok",
+      detail,
+      action: { do: "node-update", kind: "", name: "Node.js" },
+      also: { do: "node-remove", kind: "", name: "Node.js" },
+    };
+  }
+  if (report.npm) return null;
+  return {
+    label: "Node.js",
+    state: "info",
+    detail: tr("没装；装 npm 类 Agent 时 Shifu 会自己下载", "Not installed; Shifu downloads it when an npm-based agent needs it"),
+    action: { do: "node", kind: "", name: "Node.js" },
+    url: NODE_URL,
+  };
+}
+
 function tmuxItem(report: CliReport): CheckItem {
   if (report.tmux) return { label: "tmux", state: "ok", detail: report.tmux_bundled ? tr("内置", "Built in") : tr("已装", "Installed") };
   return { label: "tmux", state: "missing", detail: tr("必需。在终端里运行：", "Required. Run in Terminal:"), command: "brew install tmux", url: TMUX_URL };
@@ -105,7 +138,7 @@ export function extraItems(report: CliReport, extras: SetupExtras | null): Check
   const computer: CheckItem = { label: tr("电脑操作", "Computer use"), state: "info", detail: tr("正在检查…", "Checking…") };
   if (extras) {
     if (extras.browser) Object.assign(browser, { state: "ok", detail: tr("可用", "Ready") });
-    else if (report.npm) Object.assign(browser, { state: "note", detail: tr("未设置", "Not set up"), action: { do: "browser", kind: "", name: "" } });
+    else if (report.npm || report.node?.supported) Object.assign(browser, { state: "note", detail: tr("未设置", "Not set up"), action: { do: "browser", kind: "", name: "" } });
     else Object.assign(browser, { state: "note", detail: tr("需要 Node.js", "Needs Node.js"), url: NODE_URL });
     if (extras.computer === "ready") Object.assign(computer, { state: "ok", detail: tr("可用", "Ready") });
     else if (extras.computer === "permissions") Object.assign(computer, { state: "note", detail: tr("需授权", "Needs permission"), action: { do: "allow", kind: "", name: "" } });
@@ -129,6 +162,8 @@ export function setupChecks(report: CliReport, extras: SetupExtras | null = null
   const installed = agentsOf(report).filter((a) => a.path !== null);
   if (installed.length > 0) items.push(...installed.map((a) => agentItem(report, a)));
   else items.push({ label: "Agent", state: "missing", detail: tr("没找到，装一个：", "None found. Install one:") }, ...installItems(report));
+  const node = nodeItem(report);
+  if (node) items.push(node);
   return [...items, ...extraItems(report, extras)];
 }
 
@@ -143,7 +178,12 @@ function button(text: string, className: string, onClick: () => void): HTMLButto
 export function actionText(action: SetupAction): string {
   switch (action.do) {
     case "install":
+    case "node":
       return tr("安装", "Install");
+    case "node-update":
+      return tr("更新", "Update");
+    case "node-remove":
+      return tr("移除…", "Remove…");
     case "login":
       return tr("登录", "Sign In");
     case "allow":
@@ -160,23 +200,31 @@ export function actionText(action: SetupAction): string {
 export function tabLabel(action: SetupAction): string {
   if (action.do === "install") return tr(`安装 ${action.name}`, `Install ${action.name}`);
   if (action.do === "login") return tr(`登录 ${action.name}`, `Sign in to ${action.name}`);
+  if (action.do === "node") return tr("安装 Node.js", "Install Node.js");
+  if (action.do === "node-update") return tr("更新 Node.js", "Update Node.js");
   return tr("设置浏览器", "Browser Setup");
 }
 
 /** Opens a terminal action's tab (main.ts: setup_run, then shows it); the tab's agent name. */
-type OpenTab = (kind: string, action: "install" | "login" | "browser", label: string) => Promise<string | null>;
+type OpenTab = (kind: string, action: SetupTabAction, label: string) => Promise<string | null>;
 let openTab: OpenTab = () => Promise.reject(new Error("not ready"));
 export function setSetupTabOpener(open: OpenTab): void {
   openTab = open;
 }
 
-/** Whether the detection now shows what `action` was for. */
+/** Whether the detection now shows what `action` was for. An update has no such sign (it may find nothing newer):
+ *  it is done when its command exits. */
 function done(action: SetupAction, extras: SetupExtras | null): boolean {
   const agent = getClis()?.agents.find((a) => a.kind === action.kind);
   if (action.do === "install") return agent?.path != null;
   if (action.do === "login") return agent?.signed_in !== false;
+  if (action.do === "node") return getClis()?.node?.version != null;
+  if (action.do === "node-update") return false;
   return extras?.browser === true;
 }
+
+/** The terminal action whose tab's shell is watched for the command exiting. */
+const watchesTab = (action: SetupAction): boolean => action.do === "install" || action.do === "node" || action.do === "node-update";
 
 const POLL_MS = 3000;
 const POLL_FOR_MS = 20 * 60 * 1000;
@@ -229,11 +277,17 @@ export async function runAction(action: SetupAction, overlay: HTMLElement, repai
     repaint();
     return;
   }
+  if (action.do === "node-remove") {
+    await setupNodeRemove();
+    await refreshClis();
+    repaint();
+    return;
+  }
   if (running || opening) return;
   opening = true;
   let tab: string | null;
   try {
-    tab = await openTab(action.kind, action.do, tabLabel(action));
+    tab = await openTab(action.kind, action.do as SetupTabAction, tabLabel(action));
   } finally {
     opening = false;
   }
@@ -259,13 +313,16 @@ export async function runAction(action: SetupAction, overlay: HTMLElement, repai
     if (Date.now() - started > POLL_FOR_MS) return run.finish();
     const extras = action.do === "browser" ? setupExtras().catch(() => null) : Promise.resolve(null);
     // Asked before the detection, so a command that exited after installing is seen installed, not stalled.
-    const idle = action.do === "install" && tab ? setupTabIdle(tab).catch(() => null) : Promise.resolve(null);
+    const idle = watchesTab(action) && tab ? setupTabIdle(tab).catch(() => null) : Promise.resolve(null);
     void idle.then((i) => Promise.all([i, refreshClis(), extras])).then(([i, , e]) => {
       // A poll that answers after 返回 (or after a newer action started) changes nothing.
       if (!run.live()) return;
       if (done(action, e)) return run.finish();
       if (i === false) seenBusy = true;
-      stalled = installStalled(i, seenBusy, Date.now() - started) ? action : null;
+      const exited = installStalled(i, seenBusy, Date.now() - started);
+      // An update that exited is over, whatever it found; its tab says what it did.
+      if (exited && action.do === "node-update") return run.finish();
+      stalled = exited ? action : null;
       back.textContent = stalled ? `${STALLED()} · ${backText}` : backText;
     }).catch(() => undefined);
   }, POLL_MS);
@@ -283,14 +340,24 @@ function row(item: CheckItem, overlay: HTMLElement | null, repaint: () => void):
     Object.assign(document.createElement("span"), { className: "setup-label", textContent: item.label }),
     Object.assign(document.createElement("span"), { className: "setup-detail", textContent: detail }),
   );
-  if (item.action && overlay) {
-    const action = item.action;
+  const detailEl = head.lastElementChild as HTMLElement;
+  for (const action of overlay ? [item.action, item.also] : []) {
+    if (!action || !overlay) continue;
     const go = button(actionText(action), "btn setup-go", () => {
+      // Removing takes the agents installed with it too: a second click confirms, after saying so.
+      if (action.do === "node-remove" && !go.dataset.armed) {
+        go.dataset.armed = "1";
+        go.textContent = tr("确认移除", "Confirm Remove");
+        detailEl.textContent = removeWarning(getClis()?.node?.agents ?? []);
+        return;
+      }
       go.disabled = true;
       runAction(action, overlay, repaint).catch(reportError).finally(() => (go.disabled = false));
     });
     head.append(go);
-  } else if (item.url) {
+  }
+  // nodejs.org stays next to Shifu's own Install: the way to do it by hand when the download cannot be made.
+  if (item.url && (!item.action || !overlay || item.action.do === "node")) {
     const url = item.url;
     const link = button(item.url === NODE_URL ? "nodejs.org" : tr("安装说明", "Install guide"), "link-btn", () => pathOpen(url).catch(reportError));
     link.title = url;
@@ -308,6 +375,13 @@ function row(item: CheckItem, overlay: HTMLElement | null, repaint: () => void):
     li.append(line);
   }
   return li;
+}
+
+/** What removing Shifu's Node also removes. */
+export function removeWarning(agents: string[]): string {
+  if (agents.length === 0) return tr("移除 Shifu 自带的 Node.js？", "Remove Shifu's own Node.js?");
+  const names = agents.join(tr("、", ", "));
+  return tr(`连同用它装的 ${names} 一起移除？`, `Remove it along with ${names}, installed with it?`);
 }
 
 /** A list of rows; buttons act and hide `overlay` while a terminal action runs. */

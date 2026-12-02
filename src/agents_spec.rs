@@ -189,7 +189,8 @@ pub const AGENTS: &[AgentSpec] = &[
         detect: &["node"],
         label: "StepFun",
         install_url: "https://github.com/Nalu-Lab/shifu/blob/main/docs/STEPFUN.md",
-        install_command: None,
+        // Its own Pi runtime, in its own folder; without Node, with Shifu's (`node_runtime::install_line`).
+        install_command: Some(crate::node_runtime::STEPFUN_PI_INSTALL),
         login_command: None,
         bypass_args: NONE,
         own_args: NONE,

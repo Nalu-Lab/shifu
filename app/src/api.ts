@@ -235,10 +235,24 @@ export interface CliReport {
   /** npm, which most agents' one-line installers need; null without Node. */
   npm?: string | null;
   shell_read: boolean;
+  /** Shifu's own Node (src/node_runtime.rs); missing from an older backend. */
+  node?: ManagedNode | null;
 }
+/** Mirrors `node_runtime::Status`. */
+export interface ManagedNode {
+  /** Shifu can download Node for this Mac. */
+  supported: boolean;
+  /** The version in use ("v24.11.0"); null when Shifu's Node is not installed. */
+  version: string | null;
+  dir?: string;
+  /** Programs of the agents installed with it, which go when it is removed. */
+  agents: string[];
+}
+/** The setup actions that type a command into a terminal tab. */
+export type SetupTabAction = "install" | "login" | "browser" | "node" | "node-update";
 /** The setup checklist's one-click actions (setup.rs). A terminal action opens a tab in task `task` (or, with none,
  *  a new task named `label` in the home folder) and types the command the backend picks for `kind` and `action`. */
-export const setupRun = (kind: string, action: "install" | "login" | "browser", task: string | null, label: string) =>
+export const setupRun = (kind: string, action: SetupTabAction, task: string | null, label: string) =>
   invoke<Changed>("setup_run", { kind, action, task, label });
 /** `computer`: "ready", "permissions" (installed, not allowed yet), "install" (carried, not installed) or "missing". */
 export interface SetupExtras {
@@ -247,6 +261,8 @@ export interface SetupExtras {
 }
 export const setupExtras = () => invoke<SetupExtras>("setup_extras");
 export const setupOpen = (what: "computer" | "notifications") => invoke<void>("setup_open", { what });
+/** Removes Shifu's own Node and the agents installed with it; the version removed, null when there was none. */
+export const setupNodeRemove = () => invoke<string | null>("setup_node_remove");
 /** Whether terminal tab `agent`'s shell is back at its prompt (the typed command exited); null when the tab is gone. */
 export const setupTabIdle = (agent: string) => invoke<boolean | null>("setup_tab_idle", { agent });
 /** Which agent CLIs (and tmux) are installed here: file checks only, nothing is started. */

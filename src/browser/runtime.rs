@@ -47,8 +47,8 @@ fn private_dir(path: &Path) -> Result<(), String> {
 const PACKAGE_JSON: &str = include_str!("../../browser/package.json");
 const PACKAGE_LOCK: &str = include_str!("../../browser/package-lock.json");
 const INSTALL: &str = "shifu browser install";
-const NEEDS_NODE: &str = "浏览器功能需要 Node.js 20+（https://nodejs.org）；装好后运行 shifu browser install";
-const NEEDS_NODE_EN: &str = "The browser needs Node.js 20+ (https://nodejs.org); once it is installed, run shifu browser install";
+const NEEDS_NODE: &str = "浏览器功能需要 Node.js 20+：运行 shifu node install 让 Shifu 下载一份（或从 https://nodejs.org 安装），再运行 shifu browser install";
+const NEEDS_NODE_EN: &str = "The browser needs Node.js 20+: run shifu node install to have Shifu download one (or install it from https://nodejs.org), then run shifu browser install";
 
 fn needs_node() -> &'static str { crate::lang::tr(NEEDS_NODE, NEEDS_NODE_EN) }
 

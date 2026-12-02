@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import type { CliFound, CliReport } from "./api";
-import { actionText, installItems, installStalled, pageOnly, setupChecks, setupReady, signInItems, startSetupRun, tabLabel } from "./setupcheck";
+import { actionText, installItems, installStalled, nodeItem, pageOnly, removeWarning, setupChecks, setupReady, signInItems, startSetupRun, tabLabel } from "./setupcheck";
 
 const agent = (kind: string, found: boolean, extra: Partial<CliFound> = {}): CliFound => ({
   kind,
@@ -136,5 +136,56 @@ describe("startSetupRun", () => {
     second.finish();
     second.finish();
     expect(ends).toEqual([false, true]);
+  });
+});
+
+describe("Shifu's own Node.js", () => {
+  const dir = "/Users/e/.shifu/runtime";
+  const node = (version: string | null, agents: string[] = [], supported = true) => ({ supported, version, dir, agents });
+
+  it("lets npm agents install on a Mac with no Node: no Node.js row waits, and one row offers Shifu's own", () => {
+    const claude = agent("claude", false, { install_command: "curl -fsSL https://claude.ai/install.sh | bash" });
+    const r = report(true, [agent("codex", false), claude], { npm: null, node: node(null) });
+    expect(head(r).map((i) => [i.label, i.state, i.action?.do])).toEqual([
+      ["tmux", "ok", undefined],
+      ["Agent", "missing", undefined],
+      ["codex", "missing", "install"],
+      ["claude", "missing", "install"],
+      ["Node.js", "info", "node"],
+    ]);
+    // nodejs.org stays the way to do it by hand.
+    expect(nodeItem(r)?.url).toContain("nodejs.org");
+    expect(installItems(r).map((i) => i.label)).toEqual(["codex", "claude"]);
+    // Browser use can be set up too: Shifu's Node comes first.
+    expect(setupChecks(r, { browser: false, computer: "ready" }).slice(-3)[0].action?.do).toBe("browser");
+  });
+
+  it("shows the installed version with Update and Remove", () => {
+    const r = report(true, [agent("codex", true)], { npm: `${dir}/node/bin/npm`, node: node("v24.11.0", ["codex"]) });
+    const item = nodeItem(r);
+    expect(item).toMatchObject({ label: "Node.js", state: "ok", detail: "v24.11.0，Shifu 自带" });
+    expect([item?.action?.do, item?.also?.do]).toEqual(["node-update", "node-remove"]);
+    expect(head(r).map((i) => i.label)).toEqual(["tmux", "codex", "Node.js"]);
+    // With the person's own Node too, theirs is the one used: the row says so.
+    const both = report(true, [agent("codex", true)], { npm: "/opt/homebrew/bin/npm", node: node("v24.11.0") });
+    expect(nodeItem(both)?.detail).toBe("v24.11.0，Shifu 自带；你自己的 Node 优先");
+    expect(removeWarning(["codex", "gemini"])).toBe("连同用它装的 codex、gemini 一起移除？");
+    expect(removeWarning([])).toBe("移除 Shifu 自带的 Node.js？");
+  });
+
+  it("stays out of the way with the person's own Node, and off a Mac falls back to the nodejs.org link", () => {
+    expect(nodeItem(report(true, [agent("codex", true)], { node: node(null) }))).toBeNull();
+    const old = report(true, [agent("codex", false)], { npm: null, node: node(null, [], false) });
+    expect(nodeItem(old)).toBeNull();
+    expect(head(old).slice(2).map((i) => [i.label, i.action?.do])).toEqual([["Node.js", undefined]]);
+    expect(head(old)[2].url).toContain("nodejs.org");
+    // An older backend that does not report it: as before.
+    expect(nodeItem(report(true, [], { npm: null }))).toBeNull();
+  });
+
+  it("names its buttons and tabs", () => {
+    const a = (d: "node" | "node-update" | "node-remove") => ({ do: d, kind: "", name: "Node.js" });
+    expect([actionText(a("node")), actionText(a("node-update")), actionText(a("node-remove"))]).toEqual(["安装", "更新", "移除…"]);
+    expect([tabLabel(a("node")), tabLabel(a("node-update"))]).toEqual(["安装 Node.js", "更新 Node.js"]);
   });
 });

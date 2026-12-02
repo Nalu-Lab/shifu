@@ -63,6 +63,8 @@ pub fn fallback_dirs(home: &str) -> Vec<String> {
         versions.sort_by_key(|v| std::cmp::Reverse(node_version(v)));
         dirs.extend(versions.into_iter().map(|p| p.to_string_lossy().into_owned()));
     }
+    // Shifu's own Node and the agents installed with it, last: anything the user installed is found first.
+    dirs.extend(crate::node_runtime::bin_dirs(home));
     dirs
 }
 
@@ -211,12 +213,10 @@ pub fn install_line(command: &str, global_writable: bool) -> String {
     }
 }
 
-/// `install_line` for the npm found in `path` (none found: as it is).
-pub fn install_line_here(command: &str, path: &str, home: &str) -> String {
-    let writable = find_program(path, &["npm"])
-        .and_then(|npm| npm_global_prefix(&npm, home, |k| std::env::var(k).ok()))
-        .is_none_or(|prefix| npm_prefix_writable(&prefix));
-    install_line(command, writable)
+/// The install line for the npm found in `path`: the user's own (`install_line`), else Shifu's Node, installed first
+/// by `shifu_bin` when it is not there yet (`node_runtime::install_line`).
+pub fn install_line_here(command: &str, path: &str, home: &str, shifu_bin: &str) -> String {
+    crate::node_runtime::install_line(command, path, home, shifu_bin, crate::node_runtime::platform().is_some())
 }
 
 /// Every agent in `agents_spec::AGENTS`, then the user's own from `<SHIFU_HOME>/agents.json`, with where each was

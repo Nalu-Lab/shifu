@@ -933,6 +933,7 @@ fn main() {
             setup::setup_extras,
             setup::setup_open,
             setup::setup_tab_idle,
+            setup::setup_node_remove,
             projectscan::projects_scan,
             ui_chinese,
             language::language_get,

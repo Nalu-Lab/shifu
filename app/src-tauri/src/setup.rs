@@ -10,10 +10,17 @@ use shifu::launch::sh_quote;
 use std::process::{Command, Stdio};
 use tauri::{AppHandle, Manager, State};
 
-/// What a checklist click runs in a terminal tab, or `None` when that agent has no such command.
-pub fn terminal_command(found: &[shifu::clis::Found], kind: &str, action: &str, shifu_bin: &str) -> Option<String> {
-    if action == "browser" {
-        return Some(format!("{} browser install", sh_quote(shifu_bin)));
+/// What a checklist click runs in a terminal tab, or `None` when that agent has no such command. `get_node`: there is
+/// no npm on the sessions' PATH and Shifu can download its own Node (`shifu node`), so the browser runtime, which
+/// needs Node, gets it first.
+pub fn terminal_command(found: &[shifu::clis::Found], kind: &str, action: &str, shifu_bin: &str, get_node: bool) -> Option<String> {
+    let shifu = sh_quote(shifu_bin);
+    match action {
+        "browser" if get_node => return Some(format!("{shifu} node install && {shifu} browser install")),
+        "browser" => return Some(format!("{shifu} browser install")),
+        "node" => return Some(format!("{shifu} node install")),
+        "node-update" => return Some(format!("{shifu} node update")),
+        _ => {}
     }
     let agent = found.iter().find(|a| a.kind == kind)?;
     match action {
@@ -42,8 +49,9 @@ pub async fn setup_run(app: AppHandle, kind: String, action: String, task: Optio
 fn run_in_tab(cfg: &Config, tasks: &Tasks, kind: &str, action: &str, task: Option<String>, label: &str) -> Result<Changed, String> {
     let path = shifu::clis::agent_path().unwrap_or_default();
     let found = shifu::clis::detect(&path);
-    let command = terminal_command(&found, kind, action, &cfg.shifu_bin)
-        .map(|c| if action == "install" { shifu::clis::install_line_here(&c, &path, &user_home()) } else { c });
+    let get_node = shifu::node_runtime::platform().is_some() && shifu::clis::find_program(&path, &["npm"]).is_none();
+    let command = terminal_command(&found, kind, action, &cfg.shifu_bin, get_node)
+        .map(|c| if action == "install" { shifu::clis::install_line_here(&c, &path, &user_home(), &cfg.shifu_bin) } else { c });
     let opens = match (&command, action) {
         (Some(_), _) => "terminal",
         (None, "login") if found.iter().any(|a| a.kind == kind && a.path.is_some()) => kind,
@@ -152,6 +160,14 @@ pub async fn setup_open(cfg: State<'_, Config>, what: String) -> Result<(), Stri
     .map_err(|e| e.to_string())?
 }
 
+/// Removes Shifu's own Node and the agents installed with it (`shifu node remove`); the page asks first.
+#[tauri::command]
+pub async fn setup_node_remove() -> Result<Option<String>, String> {
+    tauri::async_runtime::spawn_blocking(|| shifu::node_runtime::remove(&shifu::node_runtime::Layout::current()))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
 fn run(command: &mut Command) -> Result<(), String> {
     let out = command.stdin(Stdio::null()).output().map_err(|e| e.to_string())?;
     if out.status.success() {
@@ -169,12 +185,16 @@ mod tests {
         let mut found = shifu::clis::detect_with("/nonexistent-shifu-path", &[]);
         let claude = found.iter_mut().find(|a| a.kind == "claude").unwrap();
         claude.install_command = Some("curl -fsSL https://claude.ai/install.sh | bash".into());
-        assert_eq!(terminal_command(&found, "claude", "install", "/s").as_deref(), Some("curl -fsSL https://claude.ai/install.sh | bash"));
-        assert_eq!(terminal_command(&found, "claude", "login", "/s").as_deref(), Some("claude auth login"));
-        assert_eq!(terminal_command(&found, "kimi", "install", "/s"), None);
-        assert_eq!(terminal_command(&found, "nobody", "install", "/s"), None);
-        assert_eq!(terminal_command(&found, "claude", "rm -rf", "/s"), None);
-        assert_eq!(terminal_command(&found, "", "browser", "/a b/shifu").as_deref(), Some("'/a b/shifu' browser install"));
+        assert_eq!(terminal_command(&found, "claude", "install", "/s", false).as_deref(), Some("curl -fsSL https://claude.ai/install.sh | bash"));
+        assert_eq!(terminal_command(&found, "claude", "login", "/s", false).as_deref(), Some("claude auth login"));
+        assert_eq!(terminal_command(&found, "kimi", "install", "/s", false), None);
+        assert_eq!(terminal_command(&found, "nobody", "install", "/s", false), None);
+        assert_eq!(terminal_command(&found, "claude", "rm -rf", "/s", false), None);
+        assert_eq!(terminal_command(&found, "", "browser", "/a b/shifu", false).as_deref(), Some("'/a b/shifu' browser install"));
+        // Without Node, the browser runtime gets Shifu's own first; Node itself is installed and updated by the CLI.
+        assert_eq!(terminal_command(&found, "", "browser", "/s", true).as_deref(), Some("'/s' node install && '/s' browser install"));
+        assert_eq!(terminal_command(&found, "", "node", "/s", true).as_deref(), Some("'/s' node install"));
+        assert_eq!(terminal_command(&found, "", "node-update", "/s", false).as_deref(), Some("'/s' node update"));
     }
 
     #[test]
