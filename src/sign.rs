@@ -11,8 +11,8 @@ use std::process::Command;
 
 pub fn usage() -> &'static str {
     tr(
-        "用法: shifu sign [--task 任务] [--commit 提交] [--changes] 检查内容…\n师傅签字: shifu sign --master --task 任务 [选项] 检查内容…\nshifu signs [任务]",
-        "usage: shifu sign [--task TASK] [--commit HASH] [--changes] WHAT-WAS-CHECKED…\nMaster sign-off: shifu sign --master --task TASK [options] WHAT-WAS-CHECKED…\nshifu signs [TASK]",
+        "用法: shifu sign [--task 任务] [--commit 提交] [--changes] 检查内容…\n师傅签字: shifu sign --master --task 任务 [选项] 检查内容…\nshifu signs [任务]\n师傅签字时由 macOS 进行本人认证；同一系统账户可以修改本地历史。",
+        "usage: shifu sign [--task TASK] [--commit HASH] [--changes] WHAT-WAS-CHECKED…\nMaster sign-off: shifu sign --master --task TASK [options] WHAT-WAS-CHECKED…\nshifu signs [TASK]\nmacOS authenticates the owner when signing. The same OS account can edit the local history.",
     )
 }
 
@@ -74,13 +74,12 @@ fn tasks(home: &Path) -> Res<Vec<Task>> {
 /// Use the same first conversation title as the app for an automatically named task.
 fn apply_titles(tasks: &mut [Task], rows: &[crate::bridge::Row]) {
     for task in tasks.iter_mut().filter(|t| t.auto_name) {
-        if let Some(title) = task
-            .agents
-            .iter()
-            .find_map(|name| rows.iter().find(|r| r.name == *name))
-            .map(|row| &row.title)
-            .filter(|title| visible(title, 512))
-        {
+        if let Some(title) = task.agents.iter().find_map(|name| {
+            rows.iter()
+                .find(|r| r.name == *name)
+                .and_then(|row| row.member_title.as_ref())
+                .filter(|title| visible(title, 512))
+        }) {
             task.name = title.clone();
         }
     }
@@ -157,7 +156,7 @@ impl SignOff {
 
     fn description(&self) -> String {
         let signer = self.by.as_deref().map_or_else(
-            || tr("师傅", "Master").to_owned(),
+            || tr("师傅（本地记录）", "Master (local record)").to_owned(),
             |a| crate::trf!("对话 {a}", "Conversation {a}"),
         );
         let verdict = match self.verdict {
@@ -334,11 +333,7 @@ fn tool_output(cmd: &mut Command, max_bytes: usize) -> Res<String> {
     )
     .map_err(|e| e.to_string())?;
     if !out.status.is_some_and(|s| s.success()) || out.stdout_truncated {
-        return Err(tr(
-            "无法核实所在的 Shifu 窗格",
-            "Could not verify the Shifu pane",
-        )
-        .into());
+        return Err("Could not verify the Shifu pane".into());
     }
     String::from_utf8(out.stdout).map_err(|e| e.to_string())
 }
@@ -366,12 +361,7 @@ fn signer(home: &Path) -> Res<String> {
         Ok(bytes) => serde_json::from_slice(&bytes).map_err(|e| e.to_string())?,
         Err(e) if e.kind() == ErrorKind::NotFound => {
             let bytes = read_bounded_record(&home.join("tmux-bin"), 4096, "tmux path too long")
-                .map_err(|_| {
-                    tr(
-                        "未记录 tmux 来源，请在 Shifu 中启动对话",
-                        "No tmux origin recorded. Launch a conversation in Shifu.",
-                    )
-                })?;
+                .map_err(|e| e.to_string())?;
             let bin = std::str::from_utf8(&bytes)
                 .map_err(|e| e.to_string())?
                 .trim()
@@ -381,7 +371,7 @@ fn signer(home: &Path) -> Res<String> {
         Err(e) => return Err(e.to_string()),
     };
     if !bin.is_absolute() || !socket.is_absolute() {
-        return Err(tr("tmux 来源无效", "Invalid tmux origin").into());
+        return Err("Invalid tmux origin".into());
     }
     let ps = tool_output(
         Command::new("/bin/ps")
@@ -415,23 +405,29 @@ fn signer(home: &Path) -> Res<String> {
         let Some(owner) = pane_owner(pid) else {
             continue;
         };
-        let Some(record) = agent::load(&owner)? else {
+        let bytes = read_bounded_record(
+            &home.join("agents").join(format!("{owner}.json")),
+            1024 * 1024,
+            "agent record too large",
+        )
+        .map_err(|e| e.to_string())?;
+        let record: agent::Agent = serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
+        if record.name != owner {
             continue;
-        };
+        }
         if record.pane_id.as_deref() != Some(pane) || record.window_id.as_deref() != Some(window) {
             continue;
         }
         if found.replace(owner).is_some() {
-            return Err(tr("签字来源不唯一", "Ambiguous conversation identity").into());
+            return Err("Ambiguous conversation identity".into());
         }
     }
-    found.ok_or_else(|| {
-        tr(
-            "无法核实对话身份；本人签字请使用 --master --task",
-            "Could not verify a conversation. For a personal sign-off use --master --task.",
-        )
-        .into()
-    })
+    found.ok_or_else(|| "No matching live pane".into())
+}
+
+/// Only verified membership in a workbench pane selects its home. Used before any text is localized.
+pub fn caller_in_workbench(home: &Path) -> bool {
+    signer(home).is_ok()
 }
 
 #[cfg(target_os = "macos")]
@@ -524,7 +520,12 @@ pub fn cmd_sign(args: &[String]) -> Res<()> {
         }
         None
     } else {
-        Some(signer(&home)?)
+        Some(signer(&home).map_err(|_| {
+            tr(
+                "无法核实对话身份；本人签字请使用 --master --task",
+                "Could not verify a conversation. For a personal sign-off use --master --task.",
+            )
+        })?)
     };
     let list = named_tasks(&home)?;
     let task = resolve(&list, opt.task.as_deref(), by.as_deref())?;
@@ -555,6 +556,19 @@ pub fn cmd_sign(args: &[String]) -> Res<()> {
     crate::commands::write_report(|out| writeln!(out, "{}", rec.description()))
 }
 
+fn history_error(task: &Task, message: &str) -> String {
+    let id = &task.id;
+    let detail = if visible(message, 512) {
+        message
+    } else {
+        tr("记录无效", "Invalid record")
+    };
+    crate::trf!(
+        "任务 {id} 的签字不可读：{detail}",
+        "Sign-offs unavailable for task {id}: {detail}"
+    )
+}
+
 pub fn cmd_signs(args: &[String]) -> Res<()> {
     if args.len() > 1 {
         return Err(usage().into());
@@ -567,7 +581,14 @@ pub fn cmd_signs(args: &[String]) -> Res<()> {
     };
     let mut lines = vec![];
     for task in selected {
-        let records = read(&home, &task.id)?;
+        let records = match read(&home, &task.id) {
+            Ok(records) => records,
+            Err(e) if !args.is_empty() => return Err(history_error(task, &e)),
+            Err(e) => {
+                lines.push(history_error(task, &e));
+                continue;
+            }
+        };
         if records.is_empty() {
             continue;
         }
@@ -603,7 +624,14 @@ pub(crate) fn status_section(home: &Path, rows: &[crate::bridge::Row]) -> Res<St
     let mut list = tasks(home)?;
     apply_titles(&mut list, rows);
     for task in list {
-        if let Some(record) = read(home, &task.id)?.last() {
+        let history = match read(home, &task.id) {
+            Ok(records) => records,
+            Err(e) => {
+                lines.push(history_error(&task, &e));
+                continue;
+            }
+        };
+        if let Some(record) = history.last() {
             let state = if record.by.is_some() {
                 tr("等待师傅签字", "awaiting master sign-off")
             } else if record.verdict == Verdict::Approved {
@@ -655,7 +683,10 @@ mod tests {
     fn legacy_standard_homes_use_their_own_server() {
         let workbench = PathBuf::from(std::env::var_os("HOME").unwrap()).join(".shifu");
         assert_eq!(legacy_socket(&workbench).file_name().unwrap(), "shifu");
-        assert_eq!(legacy_socket(&workbench.join("app")).file_name().unwrap(), "shifu-app");
+        assert_eq!(
+            legacy_socket(&workbench.join("app")).file_name().unwrap(),
+            "shifu-app"
+        );
     }
 
     #[test]
@@ -724,7 +755,7 @@ mod tests {
             .unwrap();
         let saved = fs::read(&p).unwrap();
         assert!(read(&h, "t-1").is_err());
-        assert!(status_section(&h, &[]).is_err());
+        assert!(status_section(&h, &[]).unwrap().contains("t-1"));
         assert!(append(&h, &valid, None).is_err());
         assert_eq!(fs::read(p).unwrap(), saved);
         fs::remove_dir_all(h).unwrap();

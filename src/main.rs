@@ -125,6 +125,18 @@ fn choose_home(args: &[String]) {
         let app = std::path::Path::new(&std::env::var_os("HOME").unwrap_or_default()).join(".shifu/app");
         app.join("settings.json").is_file() || app.join(shifu::lang::SYSTEM_LANGUAGE_FILE).is_file()
     };
+    if matches!(cmd, "sign" | "signs") && std::env::var_os("SHIFU_HOME").is_none_or(|home| home.is_empty()) {
+        let workbench = std::path::PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join(".shifu");
+        if shifu::sign::caller_in_workbench(&workbench) {
+            // SAFETY: at CLI startup only this thread reads the environment. The probe’s pipe readers
+            // only drain already-open file descriptors.
+            unsafe {
+                std::env::set_var("SHIFU_HOME", workbench);
+                std::env::set_var("SHIFU_SOCKET", "shifu");
+            }
+            return;
+        }
+    }
     if matches!(cmd, "sign" | "signs") || APP_COMMANDS.contains(&cmd) || (cmd == "computer" && app_installed()) {
         bridge::default_to_app();
     }

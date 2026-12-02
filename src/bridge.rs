@@ -18,6 +18,9 @@ pub struct Row {
     pub kind: String,
     /// 显示名：用户起的名字，否则对话话题，否则内部名。
     pub title: String,
+    /// Explicit label or actual pane topic, before falling back to the internal conversation name.
+    #[serde(skip)]
+    pub(crate) member_title: Option<String>,
     pub task: Option<String>,
     pub task_id: Option<String>,
     pub task_title: Option<String>,
@@ -75,10 +78,16 @@ pub struct TerminalPart {
 #[derive(Debug, Default, Serialize, serde::Deserialize)]
 struct TerminalReport {
     rows: Vec<Row>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    signoffs: Option<String>,
     unreadable: usize,
     error: Option<String>,
+}
+
+#[derive(Serialize, serde::Deserialize)]
+struct TerminalStatus {
+    #[serde(flatten)]
+    conversations: TerminalReport,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    signoffs: Option<String>,
 }
 
 /// `TerminalReport` for this process's home. A missing `agents/` folder is an empty list; any other error reading
@@ -94,7 +103,7 @@ fn terminal_report() -> TerminalReport {
     // Measured here, where its tmux server's pane pids are known; the report carries only the figures.
     let mut rows = rows_of(agents);
     add_memory(&mut rows);
-    TerminalReport { rows, unreadable: problems.len(), ..Default::default() }
+    TerminalReport { rows, unreadable: problems.len(), error: None }
 }
 
 /// The conversations `shifu new` started in the terminal workbench (`~/.shifu`, tmux server `shifu`), when this run
@@ -133,7 +142,7 @@ fn terminal_part() -> TerminalPart {
         let first = err.lines().next().unwrap_or("").trim().trim_start_matches("shifu: ");
         return failed(if first.is_empty() { crate::lang::tr("出错了", "it failed").to_string() } else { first.to_string() });
     }
-    let report = match serde_json::from_slice::<TerminalReport>(&out.stdout) {
+    let TerminalStatus { conversations: report, signoffs } = match serde_json::from_slice::<TerminalStatus>(&out.stdout) {
         Ok(report) => report,
         Err(e) => return failed(e.to_string()),
     };
@@ -146,7 +155,7 @@ fn terminal_part() -> TerminalPart {
         "{unreadable} conversation record(s) in {} could not be read; shifu ls says why.",
         home.join("agents").display()
     ));
-    TerminalPart { rows: report.rows, signoffs: report.signoffs, note }
+    TerminalPart { rows: report.rows, signoffs, note }
 }
 
 /// `status`'s internal argument for `terminal_part`'s child.
@@ -224,9 +233,11 @@ fn rows_of(agents: Vec<agent::Agent>) -> Vec<Row> {
             let (progress, progress_error) = match crate::supervision::read(&shifu_home(), &a) {
                 Ok(value) => (value, None), Err(error) => (None, Some(error)),
             };
+            let member_title = a.label.clone().filter(|label| !label.is_empty()).or(topic);
             Row {
                 progress, progress_error,
-                title: a.label.clone().or(topic).unwrap_or_else(|| a.name.clone()),
+                title: member_title.clone().unwrap_or_else(|| a.name.clone()),
+                member_title,
                 task: None,
                 task_id: None,
                 task_title: None,
@@ -390,9 +401,9 @@ pub fn cmd_status(args: &[String]) -> Res<()> {
     let report = match args.first().map(String::as_str) {
         Some("--json") => serde_json::to_string_pretty(&measured()).map_err(|e| e.to_string())?,
         Some(TERMINAL_PART_ARG) => {
-            let mut report = terminal_report();
-            report.signoffs = signoff_report(&report.rows);
-            serde_json::to_string(&report).map_err(|e| e.to_string())?
+            let conversations = terminal_report();
+            let signoffs = signoff_report(&conversations.rows);
+            serde_json::to_string(&TerminalStatus { conversations, signoffs }).map_err(|e| e.to_string())?
         }
         None => {
             let rows = measured();
@@ -738,6 +749,7 @@ mod tests {
             name: name.into(),
             kind: "claude".into(),
             title: title.into(),
+            member_title: Some(title.into()),
             task: task.map(Into::into),
             task_id: None,
             task_title: None,
@@ -827,7 +839,7 @@ mod tests {
     #[test]
     fn the_terminal_workbench_s_memory_comes_through_its_report() {
         let usage = crate::memory::Usage { bytes: 600 << 20, processes: 2, cpu: 0.0 };
-        let report = TerminalReport { rows: vec![Row { memory: Some(usage), ..row("t-1", "终端里的", None, Status::NeedsReply, 900, None) }], unreadable: 0, ..Default::default() };
+        let report = TerminalReport { rows: vec![Row { memory: Some(usage), ..row("t-1", "终端里的", None, Status::NeedsReply, 900, None) }], unreadable: 0, error: None };
         let back: TerminalReport = serde_json::from_str(&serde_json::to_string(&report).unwrap()).unwrap();
         assert_eq!(back.rows[0].memory, Some(usage));
         // A report without the field (an older CLI) still reads, with no figure.
