@@ -58,6 +58,8 @@ export class FilePanel implements IContentRenderer {
   /** What this tab opened on the `preview:` protocol; given back when it closes. */
   private readonly grants = new TabGrants(previewAllow, previewRelease);
   private loaded = false;
+  private htmlToggle: HTMLButtonElement | null = null;
+  private htmlSource: HTMLElement | null = null;
   private markdownToggle: HTMLButtonElement | null = null;
   private markdownSource = false;
   private line?: number;
@@ -135,21 +137,12 @@ export class FilePanel implements IContentRenderer {
     }
     // A web page is shown rendered; the button flips to its source, which is where a clicked line number points.
     if (HTML.has(ext)) {
-      let showingSource = false;
-      const toggle = button(tr("看源码", "View Source"), async () => {
-        const showSource = !showingSource;
-        showingSource = showSource;
-        toggle.textContent = showSource ? tr("看页面", "View Page") : tr("看源码", "View Source");
-        this.body.replaceChildren();
-        this.loaded = false;
-        if (showSource) await this.load(path, params.params?.line);
-        else this.showPage(path);
-      });
-      head.append(toggle);
+      this.htmlToggle = button(tr("看源码", "View Source"), () => this.setHtmlMode(!this.htmlSource));
+      head.append(this.htmlToggle);
     }
     head.append(button(tr("用默认程序打开", "Open with Default App"), () => pathOpen(path)), button(tr("在 Finder 中显示", "Show in Finder"), () => pathReveal(path)));
     this.element.append(head, this.editError, this.body);
-    if (HTML.has(ext)) this.showPage(path);
+    if (this.htmlToggle) void this.setHtmlMode(typeof this.line === "number");
     else if (MEDIA[ext]) this.showMedia(path, MEDIA[ext]);
     else void this.load(path, params.params?.line);
   }
@@ -157,6 +150,13 @@ export class FilePanel implements IContentRenderer {
   /** Clicking the same path again, maybe with another line number. */
   update(event: PanelUpdateEvent<Parameters>): void {
     const line = event.params.line;
+    if (this.htmlToggle) {
+      this.line = line;
+      const source = typeof line === "number";
+      if (source !== !!this.htmlSource) void this.setHtmlMode(source);
+      else if (source) this.scrollTo(line);
+      return;
+    }
     if (typeof line === "number") {
       this.line = line;
       if (this.markdownToggle) {
@@ -164,6 +164,18 @@ export class FilePanel implements IContentRenderer {
         this.updateMarkdownMode();
       } else this.scrollTo(line);
     }
+  }
+
+  /** A normal link selects the page even when its existing tab was left in source mode. */
+  private async setHtmlMode(source: boolean): Promise<void> {
+    this.htmlToggle!.textContent = source ? tr("看页面", "View Page") : tr("看源码", "View Source");
+    this.body.replaceChildren();
+    this.loaded = false;
+    this.htmlSource = source ? document.createElement("div") : null;
+    if (this.htmlSource) {
+      this.body.append(this.htmlSource);
+      await this.load(this.path, this.line);
+    } else this.showPage(this.path);
   }
 
   private updateMarkdownMode(): void {
@@ -292,13 +304,16 @@ export class FilePanel implements IContentRenderer {
       }
       return;
     }
+    const htmlSource = this.htmlSource;
     let bytes: Uint8Array;
     try {
       bytes = new Uint8Array(await fileRead(path));
     } catch (e) {
-      this.body.append(note(String(e)));
+      if (htmlSource === this.htmlSource) this.body.append(note(String(e)));
       return;
     }
+    // A reopened page may have replaced the source view while its file read was in flight.
+    if (htmlSource !== this.htmlSource) return;
     const blobUrl = (type: string) => {
       const url = URL.createObjectURL(new Blob([bytes as BlobPart], { type }));
       this.urls.push(url);
@@ -353,11 +368,12 @@ export class FilePanel implements IContentRenderer {
           this.markdownToggle!.title = tr("内容未完整显示或不是 UTF-8，不能在此编辑", "Can't edit here: the content is cut short or not UTF-8");
           this.body.append(this.renderMarkdown(path, pre.textContent), pre);
         }
-      } else this.body.append(pre);
+      } else (htmlSource ?? this.body).append(pre);
       if (this.markdownToggle) this.updateMarkdownMode();
       else {
         this.loaded = true;
-        if (line) this.scrollTo(line);
+        const selectedLine = htmlSource ? this.line : line;
+        if (selectedLine) this.scrollTo(selectedLine);
       }
     }
   }

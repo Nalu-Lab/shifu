@@ -406,6 +406,50 @@ fn local_file_target(target: &str) -> bool {
     !target.is_empty() && !target.starts_with('#') && !scheme
 }
 
+/// A terminal hyperlink displays the contents of a Markdown code span without its matching backtick runs.
+fn displayed_link_label(label: &str) -> std::borrow::Cow<'_, str> {
+    if !label.contains('`') { return label.into() }
+    let mut out = String::with_capacity(label.len());
+    let mut rest = label;
+    while let Some(open) = rest.find(['`', '\\']) {
+        out.push_str(&rest[..open]);
+        rest = &rest[open..];
+        if let Some(after) = rest.strip_prefix('\\') {
+            // An escaped backtick is visible punctuation, never a code-span delimiter.
+            if let Some(escaped) = after.chars().next().filter(char::is_ascii_punctuation) {
+                out.push(escaped);
+                rest = &after[1..];
+            } else {
+                out.push('\\');
+                rest = after;
+            }
+            continue;
+        }
+        let content = rest.trim_start_matches('`');
+        let delimiter = &rest[..rest.len() - content.len()];
+        let mut search = content;
+        let mut closing = None;
+        while let Some(index) = search.find('`') {
+            let run = &search[index..];
+            search = run.trim_start_matches('`');
+            if run.len() - search.len() == delimiter.len() {
+                closing = Some(&content[..content.len() - run.len()]);
+                break;
+            }
+        }
+        if let Some(code) = closing {
+            let padded = code.starts_with(' ') && code.ends_with(' ') && !code.trim_matches(' ').is_empty();
+            out.push_str(if padded { &code[1..code.len() - 1] } else { code });
+            rest = search;
+        } else {
+            out.push_str(delimiter);
+            rest = content;
+        }
+    }
+    out.push_str(rest);
+    out.into()
+}
+
 fn markdown_links(text: &str, mut visit: impl FnMut(&str, &str)) {
     for line in text.lines() {
         for (at, _) in line.match_indices("](") {
@@ -434,7 +478,7 @@ fn markdown_links(text: &str, mut visit: impl FnMut(&str, &str)) {
                 }) else { continue };
                 &destination[..end]
             };
-            visit(label, target);
+            visit(&displayed_link_label(label), target);
         }
     }
 }
@@ -843,6 +887,22 @@ mod tests {
             CodexFileLink { label: "普通标题".into(), target: "reports/a(1).md".into() },
             CodexFileLink { label: "另一个".into(), target: "plain.docx".into() },
         ]);
+    }
+
+    #[test]
+    fn inline_code_uses_the_displayed_file_label_and_preserves_target_spelling() {
+        let reply = "[试玩 `abc123`](</tmp/%E5%B0%8F%E6%B8%B8%E6%88%8F.html>) [其他](</tmp/b/%E5%B0%8F%E6%B8%B8%E6%88%8F.html>) [Open `` a`b ``](file.htm) [literal `mark](notes.md)";
+        let mut labels = Vec::new();
+        file_link_labels(reply, &mut labels);
+        assert_eq!(labels.iter().map(|l| (l.label.as_str(), l.target.as_str())).collect::<Vec<_>>(), [
+            ("试玩 abc123", "/tmp/%E5%B0%8F%E6%B8%B8%E6%88%8F.html"),
+            ("其他", "/tmp/b/%E5%B0%8F%E6%B8%B8%E6%88%8F.html"),
+            ("Open a`b", "file.htm"),
+            ("literal `mark", "notes.md"),
+        ]);
+        assert_eq!(displayed_link_label(r"show \`literal\` and `code`"), "show `literal` and code");
+        reject_conflicting_file_labels("[试玩 abc123](#elsewhere) [`其他`](https://example.org)", &mut labels);
+        assert!(labels[0].target.is_empty() && labels[1].target.is_empty());
     }
 
     #[test]
