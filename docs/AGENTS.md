@@ -68,7 +68,7 @@ Events from child sessions with a `parentID` are ignored.
 Shifu's integration was verified with `@mariozechner/pi-coding-agent` 0.73.1 and its `pi` executable.
 
 - **Launch.** Shifu uses the installed `pi`, its providers, settings, and extensions. It adds `--extension SHIFU_HOME/pi/shifu-status.mjs` and leaves `PI_CODING_AGENT_DIR` and extension discovery alone. It does not pass `--no-extensions`.
-- **Status.** The extension follows the same events as StepFun's. `session_start` sends `SessionStart`, `agent_start` sends `UserPromptSubmit`, and `agent_end` sends `Stop` with the last reply or error. A shutdown with `reason: quit` sends `SessionEnd`. The extension also treats a shutdown with no reason as a quit. When `/new` or `/resume` switches sessions, it follows the new session file.
+- **Status.** The extension follows the same events as StepFun's. `session_start` sends `SessionStart` with Pi's `reason` as `source` (a session picked with `/resume` or forked counts as one with history), `agent_start` sends `UserPromptSubmit`, and `agent_end` sends `Stop` with the last reply or error. A shutdown with `reason: quit` sends `SessionEnd`. The extension also treats a shutdown with no reason as a quit. When `/new` or `/resume` switches sessions, it follows the new session file.
 - **Resume and model.** The reported session ID is the path to the session file. Shifu resumes with `--session <file>` or, without a saved path, `--continue`. It uses `--model provider/model` and the `--thinking` effort option. The app runs `pi --offline --list-models` to list models for which credentials are available.
 - **Permissions.** Pi has no approval prompt. Both Shifu permission modes produce the same launch command.
 

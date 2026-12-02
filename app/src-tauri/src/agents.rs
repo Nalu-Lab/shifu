@@ -286,7 +286,7 @@ mod tests {
             model: None,
             effort: None,
             label: None,
-            turn_done: false, rev: 0,
+            turn_done: false, prompted: None, rev: 0,
         }
     }
 
