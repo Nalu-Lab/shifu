@@ -162,8 +162,12 @@ impl Agent {
 
     /// This record as a resume writes it before relaunching: `status` from now, and no finished turn on record
     /// (`turn_done`) until the relaunched agent reports one. Both resumes (the app's and the workbench's) use it.
+    /// A record from before `prompted` whose only sign of earlier work is that finished turn would lose it here, and
+    /// a Retry after this launch would then take it for untouched and start blank (#315): the evidence is folded
+    /// into `prompted` first. An untouched one stays without the flag, as before.
     pub fn restarting(&self, status: Status) -> Agent {
-        Agent { status, status_since: now_secs(), turn_done: false, ..self.clone() }
+        let prompted = if self.prompted.is_none() && self.shows_earlier_work() { Some(true) } else { self.prompted };
+        Agent { status, status_since: now_secs(), turn_done: false, prompted, ..self.clone() }
     }
 
     /// This record as a relaunch writes it: `restarting`, and for a `fresh` start (a new conversation, not a resume)
@@ -583,6 +587,31 @@ mod tests {
         assert_eq!((restarted.status, restarted.turn_done), (Status::Starting, false));
         assert!(restarted.status_since > done.status_since);
         assert_eq!(restarted.session_id, done.session_id);
+    }
+
+    #[test]
+    fn a_restart_folds_earlier_work_into_prompted_before_clearing_it() {
+        // From before `prompted`: a finished turn (or a reply) is the only sign of work, and the restart clears
+        // `turn_done`. It is kept as a turn on record, so a Retry after this launch resumes again (#315).
+        let legacy = |turn_done: bool, reply: Option<&str>| Agent {
+            prompted: None, turn_done, last_message: reply.map(Into::into), session_id: None, ..sample("legacy", Status::Exited, 5, "%1")
+        };
+        for before in [legacy(true, None), legacy(false, Some("Done."))] {
+            let restarted = before.restarting(Status::Starting);
+            assert_eq!((restarted.prompted, restarted.turn_done), (Some(true), false));
+            assert_eq!(restarted.launch_intent(true), LaunchIntent::ResumeLatest);
+            assert_eq!(before.relaunching(Status::Starting, false).prompted, Some(true));
+        }
+        // Untouched stays without the flag: a Retry of it still starts fresh.
+        let untouched = legacy(false, None).restarting(Status::Starting);
+        assert_eq!(untouched.prompted, None);
+        assert_eq!(untouched.launch_intent(true), LaunchIntent::Fresh);
+        // A known answer is not changed, and a fresh relaunch still forgets.
+        for prompted in [Some(false), Some(true)] {
+            let r = Agent { prompted, turn_done: true, ..legacy(true, None) }.restarting(Status::Starting);
+            assert_eq!(r.prompted, prompted);
+        }
+        assert_eq!(legacy(true, None).relaunching(Status::Starting, true).prompted, Some(false));
     }
 
     #[test]

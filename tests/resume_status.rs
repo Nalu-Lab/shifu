@@ -319,7 +319,38 @@ fn identity_fixture(scenario: &str) {
             agent::save(&Agent { prompted: None, last_message: Some("Done.".into()), ..codex(None) }).unwrap();
             app_session::retry_agent(&config, NAME).unwrap();
             assert!(launch().contains("'resume'") && launch().contains("'--last'"), "{}", launch());
-            assert_eq!(load().prompted, None);
+            // The reply is the evidence of work: it is kept as a turn on record, never as `prompted=false`.
+            assert_eq!(load().prompted, Some(true));
+        }
+        "legacy-turn-new" | "legacy-turn-workbench-dead" => {
+            // As the CLI before `prompted` left a conversation after an ID-less `UserPromptSubmit` and then `Stop {}`:
+            // a finished turn, no reply text, no session id, no `prompted` key. Written directly, since today's hook
+            // would record the turn in `prompted` itself (#315).
+            agent::save(&Agent { prompted: None, turn_done: true, status: Status::NeedsReply, ..codex(None) }).unwrap();
+            let text = fs::read_to_string(home.join("agents").join(format!("{NAME}.json"))).unwrap();
+            assert!(!text.contains("prompted") && text.contains("turn_done"), "{text}");
+            agent::save(&Agent { status: Status::Exited, ..load() }).unwrap();
+            let workbench = scenario.contains("workbench");
+            let resume = || if workbench {
+                actions::run(&Tmux::from_env(), env!("CARGO_BIN_EXE_shifu"), Action::Resume, NAME, "@old")
+            } else {
+                app_session::resume_agent(&config, NAME)
+            };
+            let latest = |step: &str| {
+                let l = launch();
+                assert!(l.contains("'resume'") && l.contains("'--last'"), "{scenario} {step}: {l}");
+                let after = load();
+                assert_eq!((after.prompted, after.turn_done), (Some(true), false), "{scenario} {step}");
+                fs::remove_file(home.join("launch.txt")).unwrap();
+            };
+            // Resume; its process ends right away (no hook: the stub's pane is gone, or dead in place).
+            resume().unwrap();
+            latest("resume");
+            // Retry from the desktop banner repeats that resume, and later resumes do too.
+            app_session::retry_agent(&config, NAME).unwrap();
+            latest("retry");
+            resume().unwrap();
+            latest("resume again");
         }
         _ => panic!("unknown scenario {scenario}"),
     }
@@ -330,7 +361,7 @@ fn restored_sessions_and_activity_without_startup_callbacks() {
     // Re-exec with isolated environment instead of changing the test runner's environment.
     if let Ok(scenario) = std::env::var("SHIFU_TEST_RESTORE") {
         if scenario.starts_with("server-") { lost_server_fixture(&scenario) }
-        else if ["race-", "native-", "fresh-forgets", "retry-", "idfail-", "pi-", "late-"].iter().any(|p| scenario.starts_with(p)) { identity_fixture(&scenario) }
+        else if ["race-", "native-", "fresh-forgets", "retry-", "idfail-", "pi-", "late-", "legacy-turn"].iter().any(|p| scenario.starts_with(p)) { identity_fixture(&scenario) }
         else { fixture(&scenario) }
         return;
     }
@@ -376,7 +407,8 @@ esac
         "retry-resume-new", "retry-old-new", "idfail-fresh-new", "idfail-retry-new", "idfail-workbench-dead", "idfail-hook-new",
         "pi-resume-new", "pi-resume-workbench-dead", "retry-legacy-work-new",
         "late-prompt-new", "late-prompt-workbench-dead", "late-end-new", "late-end-workbench-dead",
-        "late-newid-new", "late-newid-workbench-dead", "late-resume-new", "late-resume-workbench-dead"] {
+        "late-newid-new", "late-newid-workbench-dead", "late-resume-new", "late-resume-workbench-dead",
+        "legacy-turn-new", "legacy-turn-workbench-dead"] {
         let out = Command::new(std::env::current_exe().unwrap())
             .args(["--exact", "restored_sessions_and_activity_without_startup_callbacks", "--nocapture"])
             .env("SHIFU_TEST_RESTORE", scenario).env("SHIFU_TEST_CLI", env!("CARGO_BIN_EXE_shifu"))
