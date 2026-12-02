@@ -575,6 +575,21 @@ mod tests {
     }
 
     #[test]
+    fn inline_code_uses_the_displayed_file_label_and_preserves_target_spelling() {
+        let reply = "[试玩 `abc123`](</tmp/%E5%B0%8F%E6%B8%B8%E6%88%8F.html>) [其他](</tmp/b/%E5%B0%8F%E6%B8%B8%E6%88%8F.html>) [Open `` a`b ``](file.htm) [literal `mark](notes.md)";
+        let mut labels = Vec::new();
+        file_link_labels(reply, &mut labels);
+        assert_eq!(labels.iter().map(|l| (l.label.as_str(), l.target.as_str())).collect::<Vec<_>>(), [
+            ("试玩 abc123", "/tmp/%E5%B0%8F%E6%B8%B8%E6%88%8F.html"),
+            ("其他", "/tmp/b/%E5%B0%8F%E6%B8%B8%E6%88%8F.html"),
+            ("Open a`b", "file.htm"),
+            ("literal `mark", "notes.md"),
+        ]);
+        reject_conflicting_file_labels("[试玩 abc123](#elsewhere) [`其他`](https://example.org)", &mut labels);
+        assert!(labels[0].target.is_empty() && labels[1].target.is_empty());
+    }
+
+    #[test]
     fn session_file_labels_use_only_recent_assistant_replies_and_incremental_updates() {
         let dir = std::env::temp_dir().join(format!("shifu-file-labels-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
