@@ -1,0 +1,2 @@
+- `shifu status` explains when a queued message has waited over a minute. Its JSON report includes the queue length, oldest timestamp and last delivery check.
+- `shifu status` 会解释消息为何排队超过一分钟；JSON 报告包含队列长度、最早消息的时间和上次投递检查的结果。
