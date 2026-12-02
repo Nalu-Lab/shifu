@@ -34,6 +34,7 @@ async function start(browser, server, state) {
     window.__seq = [];
     const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms ?? 0));
     let rolesGets = 0;
+    let pmLookups = 0;
     const { mockIPC } = await import("/node_modules/@tauri-apps/api/mocks.js");
     mockIPC(async (cmd, args) => {
       (window.__calls[cmd] ??= []).push(args);
@@ -43,7 +44,8 @@ async function start(browser, server, state) {
         case "search_conversations": return [];
         case "tasks_load": return state.file;
         case "layout_load": return null;
-        case "pm_dir": if (state.pmFail) throw "pm lookup failed"; return "/h/pm";
+        case "pm_dir": if (state.pmFail || ++pmLookups <= (state.pmFailFirst ?? 0)) throw "pm lookup failed"; return "/h/pm";
+        case "role_refresh": await sleep(state.roleRefreshDelay); return null;
         case "daily_dir": return "/h/daily";
         case "bots_dir": if (state.botsDirFail) throw "bots lookup failed"; return "/h/bots";
         case "roles_get":
@@ -361,6 +363,58 @@ it.skipIf(!connector)("refreshes a role's folder by where the process launches: 
       await expect.poll(() => page.evaluate("window.__seq.filter((c) => c === 'role_refresh' || c === 'task_new')"), { timeout: 5000 })
         .toEqual(["role_refresh", "task_new"]);
       expect(await page.evaluate("window.__calls.role_refresh")).toEqual([{ role: "daily" }]);
+    } finally { await page.close(); }
+  } finally { await browser.close(); await server.close(); }
+}, 30000);
+
+it.skipIf(!connector)("opens Sign In's terminal in the task it was asked in, even after switching tasks meanwhile", async () => {
+  const browser = await createRequire(import.meta.url)(connector).connect();
+  const server = await appServer();
+  const clis = { agents: [{ kind: "claude", name: "Claude", path: "/bin/claude", install_url: "https://example.com", login_command: "claude /login", signed_in: false }],
+    tmux: "/bin/tmux", shell_read: true };
+  try {
+    await server.listen();
+    const tasks = [
+      { id: "pm", project: "/h/pm", name: "Project Manager", auto_name: false, created_at: 1, agents: [] },
+      { id: "w", project: "/w/mine", name: "Mine", auto_name: false, created_at: 2, agents: [] },
+    ];
+    const page = await start(browser, server, { file: { current: "pm", tasks }, roles: { shown: ["pm"], present: ["pm"] }, recent: [], clis, roleRefreshDelay: 1000 });
+    try {
+      await expect.poll(() => page.evaluate("(window.__calls.role_refresh ?? []).length"), { timeout: 5000 }).toBe(1); // the restored PM task
+      // Startup goes on (the menu is listened to) once that refresh answers.
+      await page.waitForTimeout(1500);
+      await emitMenu(page, "setup-check");
+      await page.locator(".setup-overlay button", { hasText: "Sign In" }).first().click({ timeout: 5000 });
+      await expect.poll(() => page.evaluate("(window.__calls.role_refresh ?? []).length")).toBe(2);
+      await page.keyboard.press("Escape");
+      await page.locator(".projects").getByText("Mine", { exact: true }).first().click({ timeout: 5000 });
+      // The user really is in the other task before the preparation answers.
+      await expect.poll(() => page.evaluate("window.__calls.task_set_current.map((a) => a.id)"), { timeout: 900 }).toContain("w");
+      await expect.poll(() => page.evaluate("window.__calls.setup_run"), { timeout: 5000 }).toEqual([expect.objectContaining({ task: "pm" })]);
+    } finally { await page.close(); }
+  } finally { await browser.close(); await server.close(); }
+}, 30000);
+
+it.skipIf(!connector)("refreshes the Project Manager when its row is opened after its startup lookup failed", async () => {
+  const browser = await createRequire(import.meta.url)(connector).connect();
+  const server = await appServer();
+  try {
+    await server.listen();
+    const pmAgent = { name: "claude-pm", kind: "claude", cwd: "/h/pm", dir_name: "pm", branch: null, title: "Status report",
+      status: "running", status_since: 1, last_message: null, exited: false };
+    const tasks = [
+      { id: "w", project: "/w/mine", name: "Mine", auto_name: false, created_at: 2, agents: [] },
+      { id: "pm", project: "/h/pm", name: "Project Manager", auto_name: false, created_at: 1, agents: ["claude-pm"] },
+    ];
+    const page = await start(browser, server, { file: { current: "w", tasks }, roles: { shown: ["pm"], present: ["pm"] }, recent: [], agents: [pmAgent], pmFailFirst: 1 });
+    try {
+      // With the PM folder unknown, which tasks are the user's own is not known either: the guide shows.
+      const guide = page.locator(".welcome-guide");
+      await guide.waitFor({ timeout: 5000 });
+      await guide.getByRole("button", { name: "Skip" }).click();
+      await guide.waitFor({ state: "detached" });
+      await page.locator(".resident-section").getByLabel("Project Manager", { exact: true }).first().click({ timeout: 5000 });
+      await expect.poll(() => page.evaluate("window.__calls.role_refresh"), { timeout: 5000 }).toEqual([{ role: "pm" }]);
     } finally { await page.close(); }
   } finally { await browser.close(); await server.close(); }
 }, 30000);

@@ -246,8 +246,10 @@ async function main() {
 
   // The setup checklist's Install / Sign In / browser setup: a terminal tab in the current task (or a new one).
   setSetupTabOpener(async (kind, action, label) => {
-    await prepareLaunchDir(taskDir(getCurrentId()));
-    const { file, agent } = await setupRun(kind, action, getCurrentId(), label);
+    // The task it was asked in, read once: the user may switch tasks while the folder is being prepared.
+    const taskId = getCurrentId();
+    await prepareLaunchDir(taskDir(taskId));
+    const { file, agent } = await setupRun(kind, action, taskId, label);
     setAgents(await agentsList());
     setTaskFile(file);
     if (file.current && agent) await focusAgent(file.current, agent);
@@ -344,11 +346,14 @@ async function main() {
   };
   const openRole = async (role: Role, anchor: HTMLElement) => {
     const dir = await ROLES[role].dir();
+    // A lookup that failed at startup and works now: the sidebar learns the folder too.
+    sidebar.setRoleDir(role, dir);
     const running = getTasks().find((t) => t.project === dir && t.agents.length > 0);
     if (running) {
       // Its Shifu-made instructions follow the current language and version (the user's edits stay); starting it
-      // does the same. A failure is reported and the conversation still opens.
-      await prepareLaunchDir(dir);
+      // does the same. The role is known here, so it is refreshed directly. A failure is reported and the
+      // conversation still opens.
+      await roleRefresh(role).catch(reportError);
       await openSidebarTask(running.id);
       return;
     }
