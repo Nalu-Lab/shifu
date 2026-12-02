@@ -88,7 +88,7 @@ site/
 3. 演示：状态图例 → 视频 → 版本脚注（`DEMO_NOTE`）→ Agent 名单
 4. 问题：「不用再挨个检查终端。」
 5. 功能：「为多个 Agent 并行工作而设计」，三块核心卖点（在等你、真终端、关掉窗口照样干活）
-6. 兼容性：能力矩阵（依据 `src/agents_spec.rs`、`src/launch.rs`、`docs/AGENTS.md`）
+6. 兼容性：能力矩阵（依据 `src/agents_spec.rs`、`src/launch.rs`、`docs/AGENTS.zh-CN.md`）
 7. 开源与隐私：四条事实。只有 Kimi Code（`~/.kimi-code/config.toml`）和 Antigravity（`~/.gemini/config/hooks.json`）要改全局配置，文件已存在时首次改动前备份成 `*.before-shifu`（`src/commands.rs` 的 `install_kimi_hooks` / `install_antigravity_hooks`）；其余靠启动参数或 Shifu 自己目录里的文件
 8. 安装 + 快速开始：标题、版本 · Apple Silicon · 免费、安装要求、「装之前要知道」（在两种装法之上），然后两张并列的卡片：「让 Agent 帮你装」（主按钮复制安装指令，`<details>` 里是完整指令；没有 JS 时指令直接展开）和「手动安装」（按钮在新标签打开 Release，同时展开安装步骤），完成标准；之后是快速开始两步 + 新建任务弹窗
 9. 还有这些：六格功能网格
