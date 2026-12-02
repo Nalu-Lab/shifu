@@ -782,7 +782,7 @@ mod tests {
         worker.queued = Some(crate::inbox::Queued {
             count: 2, oldest: 100, reason: crate::inbox::QueueWait::Approval,
         });
-        let terminal = TerminalPart { rows: vec![worker], note: None };
+        let terminal = TerminalPart { rows: vec![worker], ..TerminalPart::default() };
         assert!(!status_text_with_terminal(&[], &terminal, 160).contains("排队"));
         let text = status_text_with_terminal(&[], &terminal, 161);
         assert!(text.contains("消息排队 2 条"));
