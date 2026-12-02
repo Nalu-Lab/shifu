@@ -2,7 +2,7 @@
 
 use crate::actions::{self, Action};
 use crate::agent::{self, Agent, Kind, Res, now_secs, shifu_home};
-use crate::launch::{OPENCODE_PLUGIN, PI_EXTENSION, agent_command, antigravity_config, claude_hooks_json, codebuddy_hooks_json, kimi_config, status_script};
+use crate::launch::{OPENCODE_PLUGIN, PI_EXTENSION, agent_command_with, antigravity_config, claude_hooks_json, codebuddy_hooks_json, kimi_config, status_script};
 use crate::menu::record_recent;
 use crate::status::{Status, format_age};
 use crate::tabs::tally_text;
@@ -83,16 +83,82 @@ pub fn shifu_exe() -> Res<PathBuf> {
     std::env::current_exe().and_then(|p| p.canonicalize()).map_err(|e| crate::trf!("找不到 shifu 自己的路径: {e}", "Cannot find shifu's own path: {e}"))
 }
 
+/// Why `shifu new <command>` cannot start: the program it would run is not on `path` (the PATH the new pane gets).
+/// Says which command was not found and how to install it (the agent table's one-line installer and install page,
+/// an agents.json entry's `install_url`), so nothing is created for an agent that would exit at once. `None` when
+/// it is there, and for `terminal`.
+pub fn missing_agent(command: &str, dir: &std::path::Path, path: &str, user_home: &str, users: &[crate::user_agents::UserAgent]) -> Option<String> {
+    use crate::agents_spec::Launch;
+    use crate::clis::{find_program, is_executable};
+    if command == "terminal" {
+        return None;
+    }
+    let spec = crate::agents_spec::of_kind(Kind::of_command(command));
+    let (program, label, install, url) = match spec {
+        Some(spec) if spec.launch == Launch::Shifu => {
+            // Found as `shifu agents` finds it (Qwen's `SHIFU_QWEN_BIN`), or its program is there and only StepFun's
+            // runtime is missing, which `shifu stepfun` explains itself.
+            let found = crate::clis::detect_with(path, &[]).into_iter().find(|f| f.kind == spec.id)?;
+            if found.path.is_some() || find_program(path, spec.detect).is_some() {
+                return None;
+            }
+            (spec.detect.first().copied().unwrap_or(spec.id).to_string(), spec.label.to_string(), crate::clis::install_command(spec.id, spec.install_command), Some(spec.install_url.to_string()))
+        }
+        Some(spec) => (spec.commands[0].to_string(), spec.label.to_string(), crate::clis::install_command(spec.id, spec.install_command), Some(spec.install_url.to_string())),
+        None => {
+            let (program, _) = crate::agents_spec::plain_launch_with(command, users);
+            let user = users.iter().find(|u| u.id == command);
+            let row = crate::agents_spec::of_command(command).filter(|s| s.kind == Kind::Other);
+            let label = user.map(|u| u.label.clone()).or(row.map(|s| s.label.to_string())).unwrap_or_else(|| program.clone());
+            let install = row.and_then(|s| crate::clis::install_command(s.id, s.install_command));
+            let url = user.and_then(|u| u.install_url.clone()).or(row.map(|s| s.install_url.to_string()));
+            (program, label, install, url)
+        }
+    };
+    let found = if program.contains('/') { is_executable(&dir.join(&program)) } else { find_program(path, &[program.as_str()]).is_some() };
+    if found {
+        return None;
+    }
+    let install = install.map(|c| crate::clis::install_line_here(&c, path, user_home));
+    let url = url.filter(|u| !u.is_empty());
+    let mut text = if label == program {
+        crate::trf!("没找到 {program} 命令，没有开新对话。", "The {program} command was not found; no conversation was started.")
+    } else {
+        crate::trf!("没找到 {program} 命令：{label} 可能还没装（或不在 PATH 里），没有开新对话。", "The {program} command was not found: {label} may not be installed (or is not on your PATH). No conversation was started.")
+    };
+    match (&install, &url) {
+        (Some(line), _) => text.push_str(&crate::trf!("\n在终端里运行下面的命令装好，再运行 shifu new {command}：\n  {line}", "\nInstall it by running this in a terminal, then run shifu new {command} again:\n  {line}")),
+        (None, Some(url)) => text.push_str(&crate::trf!("\n按安装说明装好，再运行 shifu new {command}：{url}", "\nInstall it as its guide says, then run shifu new {command} again: {url}")),
+        (None, None) => text.push_str(crate::lang::tr("\n检查命令名是否拼对；shifu agents 列出这台 Mac 上找到的 Agent。", "\nCheck the command's spelling; shifu agents lists the agents found on this Mac.")),
+    }
+    if let (Some(_), Some(url)) = (&install, &url) {
+        text.push_str(&crate::trf!("\n安装说明：{url}", "\nInstall guide: {url}"));
+    }
+    Some(text)
+}
+
 pub fn cmd_new(args: &[String]) -> Res<()> {
     let Some(parsed) = parse_new(args)? else {
         println!("{}", new_usage());
         return Ok(());
     };
-    // Read before anything is written into SHIFU_HOME: a home this version has not seen is judged by what is in it.
-    let perms = crate::launch::permissions();
     let dir = resolve_dir(parsed.dir.as_deref())?;
     let tmux = Tmux::from_env();
-    if crate::app_session::is_app_server(&tmux) {
+    let in_app = crate::app_session::is_app_server(&tmux);
+    // An agent that is not installed would exit at once and leave an exited entry behind: say how to install it
+    // instead, before anything is written (even the permissions settled below). The pane gets this PATH (the tmux
+    // server is started from here). Inside the app, the app's own PATH and checks apply.
+    let users = crate::user_agents::load().0;
+    if !in_app {
+        let path = std::env::var("PATH").unwrap_or_default();
+        let user_home = std::env::var("HOME").unwrap_or_default();
+        if let Some(missing) = missing_agent(&parsed.agent, &dir, &path, &user_home, &users) {
+            return Err(missing);
+        }
+    }
+    // Read before anything is written into SHIFU_HOME: a home this version has not seen is judged by what is in it.
+    let perms = crate::launch::permissions();
+    if in_app {
         // Run from inside the desktop app (an agent starting another): the conversation gets its own session, as
         // the app makes them, so the app can open it. The workbench layout here left it unopenable.
         let cfg = crate::app_session::cli_config();
@@ -124,7 +190,7 @@ pub fn cmd_new(args: &[String]) -> Res<()> {
         label: None,
     })?;
     let name = record.name.clone();
-    let launch = agent_command(kind, &parsed.agent, &shifu_str, &settings_path, &parsed.extra, perms);
+    let launch = agent_command_with(kind, &parsed.agent, &shifu_str, &settings_path, &parsed.extra, perms, Some(&users));
     // After the name's `Launch` (lock order in `agent::Launch`), from the look at the server through the new
     // pane's record or its rollback; see `Tmux::start_lock`.
     let starting = match tmux.start_lock().and_then(|lock| tmux.ensure_session(&caller_cwd, &shifu).map(|()| lock)) {
@@ -456,5 +522,41 @@ mod tests {
         let p = parse_new(&s(&["codex", "--", "--focus"])).unwrap().unwrap();
         assert!(!p.focus);
         assert_eq!(p.extra, s(&["--focus"]));
+    }
+
+    #[test]
+    fn an_agent_that_is_not_installed_is_named_with_how_to_install_it() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = std::env::temp_dir().join(format!("shifu-missing-agent-{}", std::process::id()));
+        let bin = root.join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let empty = root.join("empty");
+        std::fs::create_dir_all(&empty).unwrap();
+        let path = empty.to_string_lossy().to_string();
+        let home = root.to_string_lossy().to_string();
+
+        let codex = missing_agent("codex", &root, &path, &home, &[]).expect("codex is not on this PATH");
+        assert!(codex.contains("codex") && codex.contains("Codex") && codex.contains("npm install -g @openai/codex"), "{codex}");
+        assert!(codex.contains("https://"), "the install page too: {codex}");
+        let unknown = missing_agent("no-such-agent-xyz", &root, &path, &home, &[]).expect("an unknown program");
+        assert!(unknown.contains("no-such-agent-xyz") && unknown.contains("shifu agents"), "{unknown}");
+        let user = crate::user_agents::UserAgent {
+            id: "mybot".into(), label: "My Bot".into(), command: "mybot-cli".into(), args: vec![], install_url: Some("https://example.com/mybot".into()),
+        };
+        let mine = missing_agent("mybot", &root, &path, &home, std::slice::from_ref(&user)).expect("an agents.json entry's program");
+        assert!(mine.contains("mybot-cli") && mine.contains("My Bot") && mine.contains("https://example.com/mybot"), "{mine}");
+        assert_eq!(missing_agent("terminal", &root, &path, &home, &[]), None);
+
+        for name in ["codex", "mybot-cli", "run.sh"] {
+            let p = bin.join(name);
+            std::fs::write(&p, "#!/bin/sh\n").unwrap();
+            std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let path = bin.to_string_lossy().to_string();
+        assert_eq!(missing_agent("codex", &root, &path, &home, &[]), None);
+        assert_eq!(missing_agent("mybot", &root, &path, &home, &[user]), None);
+        assert_eq!(missing_agent("bin/run.sh", &root, "", &home, &[]), None, "a path is checked from the folder it starts in");
+        assert!(missing_agent("bin/gone.sh", &root, "", &home, &[]).is_some());
+        std::fs::remove_dir_all(&root).unwrap();
     }
 }

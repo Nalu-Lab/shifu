@@ -1,0 +1,8 @@
+- 还没打开过桌面应用时，`shifu` 命令行也说这台 Mac 的语言了：设置里没选语言、应用也还没记下系统语言时，先看终端的语言环境（`LC_ALL`、`LC_MESSAGES`、`LANG`），再看 Mac 的首选语言，都没有才用中文。以前英文 Mac 上第一次用命令行全是中文。
+- The `shifu` CLI now speaks the Mac's language before the desktop app has ever been opened: with no language chosen in settings and none recorded by the app, it follows the terminal's locale (`LC_ALL`, `LC_MESSAGES`, `LANG`), then the Mac's preferred language, and only then falls back to Chinese. A newcomer on an English Mac used to get Chinese.
+- `shifu new <agent>` 在 Agent 没装时不再开出一个马上退出的对话：先检查它的命令找不找得到，找不到就直接说哪个命令没找到、怎么装（一行安装命令和安装说明），不留下任何记录，`shifu ls` 里也不会多一条已结束的。
+- `shifu new <agent>` no longer starts a conversation that exits at once when the agent is not installed: it first checks that the agent's command can be found, and if not, says which command is missing and how to install it (the one-line installer and the install guide), leaving no record behind and no ended entry in `shifu ls`.
+- `shifu agents` 的表格跟着语言走了：「未安装」「已登录：是 / 否 / 不确定」「状态：」在中文下显示中文，列宽按屏幕上的宽度对齐；`--json` 不变。
+- The `shifu agents` table follows the language: "not installed", "signed in: yes / no / unknown" and "status:" are shown in Chinese on a Chinese setup, with columns aligned to their width on screen; `--json` is unchanged.
+- 刚用 `shifu new` 开了对话，`shifu status` 不再说「Shifu 里没有对话」：没设 `SHIFU_HOME` 时，它在应用的对话之后，另起一个标题列出终端工作台（`~/.shifu`）里的对话。
+- Right after `shifu new`, `shifu status` no longer says "No conversations in Shifu": with `SHIFU_HOME` unset it lists the terminal workbench's (`~/.shifu`) conversations under their own heading, after the app's.

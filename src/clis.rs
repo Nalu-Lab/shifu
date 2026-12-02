@@ -364,31 +364,41 @@ pub fn cmd_agents(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
-/// One line per agent: label, path or `not installed`, signed in, status reporting, source.
+/// One line per agent: label, path or not installed, signed in, status reporting, source; in the CLI's language.
 pub fn agents_table(agents: &[Found]) -> String {
+    agents_table_in(agents, crate::lang::english())
+}
+
+/// `agents_table` in English or Chinese. Hook types and sources (`claude-settings`, `built-in`, `agents.json`) are
+/// names, as in `--json` and the usage text, so they stay as they are.
+pub fn agents_table_in(agents: &[Found], english: bool) -> String {
+    let tr = |zh: &'static str, en: &'static str| if english { en } else { zh };
     let rows: Vec<[String; 5]> = agents
         .iter()
         .map(|a| {
             let signed = match a.signed_in {
-                Some(true) => "yes",
-                Some(false) => "no",
-                None => "unknown",
+                Some(true) => tr("是", "yes"),
+                Some(false) => tr("否", "no"),
+                None => tr("不确定", "unknown"),
             };
             [
                 a.name.clone(),
-                a.path.clone().unwrap_or_else(|| "not installed".into()),
-                format!("signed in: {signed}"),
-                format!("status: {}", a.hooks),
+                a.path.clone().unwrap_or_else(|| tr("未安装", "not installed").into()),
+                format!("{}{signed}", tr("已登录：", "signed in: ")),
+                format!("{}{}", tr("状态：", "status: "), a.hooks),
                 a.source.clone(),
             ]
         })
         .collect();
-    let width = |i: usize| rows.iter().map(|r| r[i].chars().count()).max().unwrap_or(0);
+    // Columns on screen: a Chinese character takes two.
+    let cols = |s: &str| ratatui::text::Span::raw(s).width();
+    let width = |i: usize| rows.iter().map(|r| cols(&r[i])).max().unwrap_or(0);
     let widths = [width(0), width(1), width(2), width(3)];
     let mut out = String::new();
     for r in &rows {
         for (i, w) in widths.iter().enumerate() {
-            out.push_str(&format!("{:<w$}  ", r[i], w = w));
+            out.push_str(&r[i]);
+            out.push_str(&" ".repeat(w - cols(&r[i]) + 2));
         }
         out.push_str(&r[4]);
         out.push('\n');
@@ -580,11 +590,17 @@ mod tests {
         let mut found = detect_with("/nonexistent-shifu-path", &[]);
         found[0].path = Some("/bin/claude".into());
         found[0].signed_in = Some(true);
-        let table = agents_table(&found[..2]);
+        let table = agents_table_in(&found[..2], true);
         let lines: Vec<&str> = table.lines().collect();
         assert_eq!(lines.len(), 2);
         assert!(lines[0].starts_with("Claude  /bin/claude    signed in: yes      status: claude-settings  built-in"), "{table}");
         assert!(lines[1].starts_with("Codex   not installed  signed in: unknown  status: codex"), "{table}");
+        // In Chinese the words follow the language (as the footer does); names stay, and columns line up on screen.
+        let table = agents_table_in(&found[..2], false);
+        let lines: Vec<&str> = table.lines().collect();
+        assert!(lines[0].starts_with("Claude  /bin/claude  已登录：是      状态：claude-settings  built-in"), "{table}");
+        assert!(lines[1].starts_with("Codex   未安装       已登录：不确定  状态：codex"), "{table}");
+        assert_eq!(agents_table(&found[..2]), table, "unit tests speak Chinese");
     }
 
     #[test]
