@@ -31,8 +31,14 @@ pub struct Row {
     pub cwd: String,
     pub progress: Option<crate::supervision::Progress>,
     pub progress_error: Option<String>,
+    /// What its pane's process tree takes (#285); filled by `shifu status` only, `null` when it has no live pane.
+    #[serde(default)]
+    pub memory: Option<crate::memory::Usage>,
     #[serde(skip)]
     pub pane: Option<String>,
+    /// Its pane's process, from the same tmux query as its status.
+    #[serde(skip)]
+    pub pane_pid: Option<i32>,
 }
 
 /// Set when `default_to_app` chose the app's home because SHIFU_HOME was not set: `shifu status` then also shows
@@ -82,7 +88,10 @@ fn terminal_report() -> TerminalReport {
         Ok(_) => {}
     }
     let (agents, problems) = agent::list();
-    TerminalReport { rows: rows_of(agents), unreadable: problems.len(), error: None }
+    // Measured here, where its tmux server's pane pids are known; the report carries only the figures.
+    let mut rows = rows_of(agents);
+    add_memory(&mut rows);
+    TerminalReport { rows, unreadable: problems.len(), error: None }
 }
 
 /// The conversations `shifu new` started in the terminal workbench (`~/.shifu`, tmux server `shifu`), when this run
@@ -218,6 +227,8 @@ fn rows_of(agents: Vec<agent::Agent>) -> Vec<Row> {
                 last_message: a.last_message.clone(),
                 waiting_for: a.waiting_for.clone().filter(|_| status.is_waiting()),
                 cwd: a.cwd.clone(),
+                memory: None,
+                pane_pid: a.pane_id.as_ref().and_then(|p| snapshot.pids.get(p)).copied(),
                 pane: a.pane_id.clone(),
                 name: a.name,
             }
@@ -277,7 +288,8 @@ pub fn status_text(rows: &[Row], now: u64) -> String {
         out.push_str(&crate::trf!("{heading}（{}）\n", "{heading} ({})\n", group.len()));
         for r in group {
             let task = r.task.as_deref().map(|t| crate::trf!("  任务「{t}」", "  task \"{t}\"")).unwrap_or_default();
-            out.push_str(&format!("  {}{}  {}  {}  [{}]\n", r.title, task, r.kind, format_age(now.saturating_sub(r.since)), r.name));
+            let memory = r.memory.map(|m| format!("  {}", crate::memory::format_bytes(m.bytes))).unwrap_or_default();
+            out.push_str(&format!("  {}{}  {}  {}{memory}  [{}]\n", r.title, task, r.kind, format_age(now.saturating_sub(r.since)), r.name));
             if let Some(what) = r.waiting_for.as_deref() {
                 out.push_str(&crate::trf!("    在等：{}\n", "    Waiting on: {}\n", one_line(what, 140)));
             }
@@ -287,6 +299,20 @@ pub fn status_text(rows: &[Row], now: u64) -> String {
         }
     }
     out.trim_end().to_string()
+}
+
+/// Each live conversation's memory: one `ps` for all of them, none when no conversation has a live pane.
+pub fn add_memory(rows: &mut [Row]) {
+    if rows.iter().any(|r| r.status != Status::Exited && r.pane_pid.is_some()) {
+        apply_memory(rows, &crate::memory::Procs::snapshot());
+    }
+}
+
+/// Sums each live conversation's pane tree in `procs`. An exited one has none: its old pane may be gone or reused.
+fn apply_memory(rows: &mut [Row], procs: &crate::memory::Procs) {
+    for r in rows.iter_mut().filter(|r| r.status != Status::Exited) {
+        r.memory = r.pane_pid.and_then(|pid| procs.measure(pid));
+    }
 }
 
 /// 内部名完全一样的优先；否则显示名或任务名里含这几个字（不分大小写），只能有一个。
@@ -340,10 +366,20 @@ pub fn send(tmux: &Tmux, pane: &str, text: &str) -> Res<()> {
 }
 
 pub fn cmd_status(args: &[String]) -> Res<()> {
+    let measured = || {
+        let mut rows = rows();
+        add_memory(&mut rows);
+        rows
+    };
     let report = match args.first().map(String::as_str) {
-        Some("--json") => serde_json::to_string_pretty(&rows()).map_err(|e| e.to_string())?,
+        Some("--json") => serde_json::to_string_pretty(&measured()).map_err(|e| e.to_string())?,
         Some(TERMINAL_PART_ARG) => serde_json::to_string(&terminal_report()).map_err(|e| e.to_string())?,
-        None => status_text_with_terminal(&rows(), &terminal_part(), now_secs()),
+        None => {
+            let text = status_text_with_terminal(&measured(), &terminal_part(), now_secs());
+            // The Mac's memory only when it is tight, so a calm Mac's status stays as short as before.
+            let host = crate::memory::Host::read();
+            if host.pressure == crate::memory::Pressure::Normal { text } else { format!("{text}\n\n{}", host.summary()) }
+        }
         Some(other) => return Err(crate::trf!("shifu status 不认识 {other:?}；可以加 --json", "shifu status does not know {other:?}; it takes --json")),
     };
     crate::commands::write_report(|out| writeln!(out, "{report}"))
@@ -691,7 +727,9 @@ mod tests {
             last_message: last.map(Into::into),
             waiting_for: None,
             cwd: "/w".into(),
+            memory: None,
             pane: Some("%1".into()),
+            pane_pid: Some(1),
         }
     }
 
@@ -735,6 +773,51 @@ mod tests {
             let found = text[at..].find(want).unwrap_or_else(|| panic!("{want:?} not after {at} in\n{text}"));
             at += found;
         }
+    }
+
+    #[test]
+    fn status_shows_each_live_conversation_s_memory() {
+        let mut rows = [
+            Row { pane_pid: Some(10), ..row("c-1", "大的", None, Status::NeedsReply, 900, None) },
+            Row { pane_pid: Some(20), ..row("c-2", "走了", None, Status::Exited, 500, None) },
+            Row { pane_pid: Some(30), ..row("c-3", "没量到", None, Status::Running, 990, None) },
+        ];
+        // The agent (10) with an MCP server (11) and a browser under it (12); 20 is another, 30 is gone.
+        let procs = crate::memory::Procs::parse("10 1 1048576 0.0\n11 10 524288 0.5\n12 11 0 0.5\n20 1 9 0.0\n");
+        apply_memory(&mut rows, &procs);
+        let m = rows[0].memory.unwrap();
+        assert_eq!(m.processes, 3);
+        // On macOS the footprint replaces RSS for processes it can read; these pids are not this test's.
+        assert!(m.bytes > 0, "{m:?}");
+        assert_eq!(rows[1].memory, None, "an exited conversation's old pane may be someone else's now");
+        assert_eq!(rows[2].memory, None);
+        rows[0].memory = Some(crate::memory::Usage { bytes: 1536 << 20, processes: 3, cpu: 1.0 });
+        let text = status_text(&rows, 1000);
+        assert!(text.contains("大的  claude  1分  1.5 GB  [c-1]"), "{text}");
+        assert!(text.contains("没量到  claude  刚刚  [c-3]"), "{text}");
+        let json = serde_json::to_value(&rows).unwrap();
+        assert_eq!(json[0]["memory"]["bytes"], 1536u64 << 20);
+        assert_eq!(json[0]["memory"]["processes"], 3);
+        assert!(json[1]["memory"].is_null());
+        assert!(json[0].get("pane_pid").is_none());
+        assert_eq!(json[0]["name"], "c-1", "existing keys stay");
+    }
+
+    #[test]
+    fn the_terminal_workbench_s_memory_comes_through_its_report() {
+        let usage = crate::memory::Usage { bytes: 600 << 20, processes: 2, cpu: 0.0 };
+        let report = TerminalReport { rows: vec![Row { memory: Some(usage), ..row("t-1", "终端里的", None, Status::NeedsReply, 900, None) }], unreadable: 0, error: None };
+        let back: TerminalReport = serde_json::from_str(&serde_json::to_string(&report).unwrap()).unwrap();
+        assert_eq!(back.rows[0].memory, Some(usage));
+        // A report without the field (an older CLI) still reads, with no figure.
+        let older: Row = serde_json::from_value({
+            let mut v = serde_json::to_value(&back.rows[0]).unwrap();
+            v.as_object_mut().unwrap().remove("memory");
+            v
+        }).unwrap();
+        assert_eq!(older.memory, None);
+        let text = status_text_with_terminal(&[], &TerminalPart { rows: back.rows, note: None }, 1000);
+        assert!(text.contains("终端里的  claude  1分  600 MB  [t-1]"), "{text}");
     }
 
     #[test]

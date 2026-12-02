@@ -21,6 +21,7 @@ pub mod inbox;
 pub mod lang;
 pub mod launch;
 pub mod launch_failure;
+pub mod memory;
 pub mod menu;
 pub mod remote;
 pub mod sidebar;
