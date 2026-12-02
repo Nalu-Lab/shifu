@@ -1,6 +1,6 @@
 # Agent 描述表：以后加一个 Agent 主要是加一行数据
 
-[回到 Shifu](../README.md)
+[回到 Shifu](../README.zh-CN.md)
 
 **目标：** 每个编程 Agent 命令行在 Shifu 里只用一行数据描述：叫什么、怎么找、怎么启动、怎么恢复、怎么回报状态。以前这些散在 `agent.rs`、`launch.rs`、`clis.rs` 的各个 `match` 里，加一个 Agent 要改五六处。这一轮引入描述表，并通过它加入 opencode 和 Pi。
 

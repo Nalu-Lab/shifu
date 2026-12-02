@@ -171,7 +171,7 @@ else
 fi
 
 cp "$root/scripts/autopilot.py" "$pkg/scripts/"
-for doc in AUTOPILOT BROWSER-USE BUILD-CACHE COMPUTER-USE INSTALL INSTALL.en REMOTE-RELAY REMOTE-RELAY.en STEPFUN WEB-POOL; do
+for doc in AUTOPILOT BROWSER-USE BUILD-CACHE COMPUTER-USE INSTALL INSTALL.zh-CN REMOTE-RELAY REMOTE-RELAY.zh-CN STEPFUN WEB-POOL; do
   cp "$root/docs/$doc.md" "$pkg/docs/"
 done
 for lang in zh-CN en; do sed "s/{{VERSION}}/$version/g" "$root/scripts/release/INSTALL.$lang.md" > "$pkg/INSTALL.$lang.md"; done

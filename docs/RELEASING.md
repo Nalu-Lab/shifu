@@ -7,8 +7,10 @@ when something fails. The scripts are the source of truth: `.github/workflows/re
 ## The flow
 
 1. Prepare the release commit on `main`: bump the version files, point `RELEASE` in `site/tools/build.py` and the
-   README / `docs/INSTALL*.md` download links at the new tag, rebuild the site (`python3 site/tools/build.py`), fold
-   `changelog.d/*.md` into `docs/UPDATES.md`. `python3 scripts/release/check-docs.py --tag <tag>` must print `ok`.
+   download links in `README.md`, `README.zh-CN.md`, `docs/INSTALL.md` and `docs/INSTALL.zh-CN.md` at the new tag,
+   rebuild the site (`python3 site/tools/build.py`), fold `changelog.d/*.md` into `docs/UPDATES.md` (each note's
+   English line in the English half at the top, its Chinese line under `## 中文`).
+   `python3 scripts/release/check-docs.py --tag <tag>` must print `ok`.
 2. Push a tag `remote-v<version>-preview.<n>`. The `release` workflow (macOS runner) then:
    - imports the signing certificate into a temporary keychain (see [Signing modes](#signing-modes)); the decoded
      `.p12` is written owner-only and removed whatever fails, and the keychain and API key are removed by an

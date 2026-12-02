@@ -412,7 +412,7 @@
         </div>
         <details class="route-more" id="prompt-details" open>
           <summary><span>View installation prompt</span></summary>
-          <div class="code"><pre id="install-prompt" class="wrap-text">Install Shifu (https://github.com/Nalu-Lab/shifu) for me. Read README.en.md and docs/INSTALL.en.md first.
+          <div class="code"><pre id="install-prompt" class="wrap-text">Install Shifu (https://github.com/Nalu-Lab/shifu) for me. Read README.md and docs/INSTALL.md first.
 1. Confirm this is an Apple Silicon Mac and check which agents I have installed. Do not install tmux (the app carries its own); a missing or signed-out agent needs nothing up front: most agents install from Shifu's first screen; Claude and Codex can sign in from the first screen; other agents follow their own setup (StepFun and Qwen need an API key first, see their guides).
 2. Download the ZIP and SHA256SUMS from release remote-v0.4.14-preview.1 (https://github.com/Nalu-Lab/shifu/releases/tag/remote-v0.4.14-preview.1), not any other release. Verify the download and extracted-file checksums. Use the packaged app and CLI by default; do not install Rust or build from source.
 3. Follow the package instructions: copy (do not move) Shifu.app into ~/Applications (create the folder if it does not exist) and keep the extracted folder. The app carries its matching CLI for conversation status, notifications and the project manager, so nothing else is needed. Ask me whether I want shifu in a terminal; if so, install the package's bin/shifu to ~/.cargo/bin/shifu, add ~/.cargo/bin to the current shell PATH, verify shifu --help, and explain the full-path option for new terminals. For an existing installation, explain the brief quit needed for the upgrade and preserve the old app, CLI and sessions. Do not overwrite a running app.
@@ -441,7 +441,7 @@
           <ol class="install-steps"><li><p>Download the ZIP and <code>SHA256SUMS</code> from <a href="https://github.com/Nalu-Lab/shifu/releases/tag/remote-v0.4.14-preview.1">release remote-v0.4.14-preview.1</a>. In the download folder, run <code>shasum -a 256 -c SHA256SUMS</code> and extract the ZIP once it says <code>OK</code>.</p></li><li><p><b>Copy</b> (do not move) <code>Shifu.app</code> to <code>~/Applications</code>: select it in Finder and press ⌘C, then ⌘V in <code>~/Applications</code>; or run <code>ditto Shifu.app ~/Applications/Shifu.app</code> in the extracted folder. If that folder does not exist yet, create it: <code>mkdir -p ~/Applications</code>, or press ⇧⌘H in Finder to open your home folder and make a new folder named <code>Applications</code>. Keep the extracted folder: installing the optional terminal <code>shifu</code> verifies all of it.</p></li><li><p>Open Shifu. The package is notarized by Apple, so macOS asks only once whether to open it.</p></li><li><p>The first screen finds the agents and projects on this Mac: tick your projects and press Start to get one task per project, with the first conversation open. If an agent is missing, press Install on that screen to run its installer in a Shifu terminal tab (agents installed with npm need Node.js first; a few only have an install link); Claude and Codex can sign in from the first screen with Sign In; other agents follow their own setup (StepFun and Qwen need an API key first, see the <a href="https://github.com/Nalu-Lab/shifu/blob/main/docs/STEPFUN.md#english">StepFun</a> and <a href="https://github.com/Nalu-Lab/shifu/blob/main/docs/QWEN.md#english">Qwen</a> guides). Or press Skip and use Add Project on the empty page later.</p></li></ol>
           <p class="after-install">
             
-            <span>The app carries its matching <code>shifu</code> CLI; to use it in a terminal, see “Use shifu in a terminal (optional)” in the <a href="https://github.com/Nalu-Lab/shifu/blob/main/docs/INSTALL.en.md">install guide</a>.</span>
+            <span>The app carries its matching <code>shifu</code> CLI; to use it in a terminal, see “Use shifu in a terminal (optional)” in the <a href="https://github.com/Nalu-Lab/shifu/blob/main/docs/INSTALL.md">install guide</a>.</span>
           </p>
         </details>
       </article>
@@ -454,7 +454,7 @@
     </p>
     <p class="install-source">
       
-      <span>Both routes are the same text as the repository's <a href="https://github.com/Nalu-Lab/shifu/blob/main/docs/INSTALL.en.md">install guide</a>.</span>
+      <span>Both routes are the same text as the repository's <a href="https://github.com/Nalu-Lab/shifu/blob/main/docs/INSTALL.md">install guide</a>.</span>
     </p>
 
     <!-- Quick start, right after installing -->
@@ -511,17 +511,17 @@
       <li>
         <svg viewbox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 8a5 5 0 0 1 10 0c0 4 1.5 5.5 1.5 5.5h-13S5 12 5 8Z"/><path d="M8.5 16.5a1.6 1.6 0 0 0 3 0"/></svg>
         <h4><span>Notifications</span></h4>
-        <p><span>A macOS notification when an agent with status integration waits; opening one conversation clears only its own.</span> <a href="https://github.com/Nalu-Lab/shifu/blob/main/README.en.md"><span>Docs</span> →</a></p>
+        <p><span>A macOS notification when an agent with status integration waits; opening one conversation clears only its own.</span> <a href="https://github.com/Nalu-Lab/shifu/blob/main/README.md"><span>Docs</span> →</a></p>
       </li>
       <li>
         <svg viewbox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" aria-hidden="true"><path d="M3 16V9M8 16V5M13 16v-5M18 16V3"/></svg>
         <h4><span>Quotas and usage</span></h4>
-        <p><span>Claude, Codex, Kimi and CodeBuddy quotas and reset countdowns. Kimi's are queried from Kimi with its local sign-in; the others are read from local records.</span> <a href="https://github.com/Nalu-Lab/shifu/blob/main/README.en.md#privacy"><span>Docs</span> →</a></p>
+        <p><span>Claude, Codex, Kimi and CodeBuddy quotas and reset countdowns. Kimi's are queried from Kimi with its local sign-in; the others are read from local records.</span> <a href="https://github.com/Nalu-Lab/shifu/blob/main/README.md#privacy"><span>Docs</span> →</a></p>
       </li>
       <li>
         <svg viewbox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="2" y="4" width="9" height="7" rx="1.5"/><rect x="13" y="7" width="5" height="9" rx="1.2"/><path d="M5 14h4"/></svg>
         <h4><span>Another Mac or a phone</span></h4>
-        <p><span>End-to-end encrypted through your own HTTPS relay; a phone connects over your private network.</span> <a href="https://github.com/Nalu-Lab/shifu/blob/main/docs/REMOTE-RELAY.en.md"><span>Docs</span> →</a></p>
+        <p><span>End-to-end encrypted through your own HTTPS relay; a phone connects over your private network.</span> <a href="https://github.com/Nalu-Lab/shifu/blob/main/docs/REMOTE-RELAY.md"><span>Docs</span> →</a></p>
       </li>
       <li>
         <svg viewbox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="2" y="3" width="16" height="11" rx="1.5"/><path d="M7 17h6M10 14v3"/><path d="m9 7 3 2-3 2"/></svg>
@@ -570,7 +570,7 @@
         <summary><span>What does remote access need?</span></summary>
         <div class="a">
           
-          <span>Another Mac: install Shifu on both, run an HTTPS relay both can reach (the repo has a Docker setup), then pair them. A phone: install the local service on the Mac and open it over a private network such as Tailscale. No hosted service is provided. <a href="https://github.com/Nalu-Lab/shifu/blob/main/docs/REMOTE-RELAY.en.md">Remote setup</a> · <a href="https://github.com/Nalu-Lab/shifu/blob/main/docs/REMOTE.md">Phone access</a> (Chinese)</span>
+          <span>Another Mac: install Shifu on both, run an HTTPS relay both can reach (the repo has a Docker setup), then pair them. A phone: install the local service on the Mac and open it over a private network such as Tailscale. No hosted service is provided. <a href="https://github.com/Nalu-Lab/shifu/blob/main/docs/REMOTE-RELAY.md">Remote setup</a> · <a href="https://github.com/Nalu-Lab/shifu/blob/main/docs/REMOTE.md">Phone access</a> (Chinese)</span>
         </div>
       </details>
       <details>
