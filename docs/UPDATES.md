@@ -2,6 +2,20 @@
 
 [Back to Shifu](../README.md)　[中文](#中文)
 
+## 0.4.16 preview · December 2, 2026
+
+- New users start in their own workspace. My Bots starts empty: add Project Manager and Daily Analysis from "Add or Remove Bots", and their folders are made only when they are opened. Anyone who used Shifu before keeps what they had. New Task and the + on a project row no longer list or preselect the Project Manager's, Daily Analysis's or a bot's own folder; New Task picks your most recent project, or asks you to choose one. Opening the Project Manager no longer hides the first-run guide, and Help → Welcome Guide opens it again at any time. The terminal task that installing an agent opens no longer counts as your project, and Sign In from the Setup Checklist opens in the task where you clicked it.
+- Reopening a conversation brings back its own history. One that was never given anything (including after tmux or the Mac restarted, or when the agent only reported its startup) starts fresh instead of picking up another conversation in the same folder. A prompt or session id that arrives while it is being resumed is kept, and a fresh start forgets the previous session's id. Retry after a failed resume resumes the same conversation again, and if tmux could not start it, the original session id and any later update are kept. A session chosen in the agent's own resume menu (Pi's and StepFun's `/resume` included) and closed before a new message reopens to that session; this relies on the agent reporting which session was picked, which opencode does not do. Conversations recorded before this update resume as they did before.
+- Close idle conversations to free memory: the process monitor can close conversations that finished a turn and are waiting on your reply (after a second click to confirm; never on its own). Only conversations with a saved session id are listed; they show as Exited, and opening one reopens exactly that conversation by its id. They are closed one at a time, each checked again right before: any that changed, started working, asked you a question or was opened on screen (split panes too) meanwhile is skipped and named. Conversations waiting for an approval or an answer, working ones, and records from before this update (until their next turn finishes) are never listed. A Codex conversation whose transcript cannot be read with certainty (a question not yet confirmed as shown, an unreadable result, a file still being written) is left open.
+- Opening a Running task shows a working conversation, even if its tab was put away or a file was open last; this includes the pinned Project Manager and Daily Analysis rows. A turn that finishes while the desktop is starting now clears the Running mark.
+- See what Shifu adds, and who signed off: the read-only `shifu added` lists generated hook files, Shifu's hooks in agent settings, default launch commands and startup notes (`--context` for the full static notes, `--json` for structured output). Task members record what they checked, their verdict and the commit with `shifu sign`; `shifu signs` shows the history and `shifu status` the latest sign-off. A conversation's sign-off is recorded only when Shifu can verify it belongs to the task; a master sign-off (`shifu sign --master --task …`) asks macOS to authenticate you. The history is a local file that your own account can edit. `shifu status` also explains why a queued message has waited over a minute, and its JSON report includes the queue length, the oldest message's time and the last delivery check.
+- Local HTML links in Codex replies offer a playable page in the conversation's tab group even when the link title contains inline code. Clicking the link again after viewing source returns to the page.
+- Project Manager and Daily Analysis instructions follow the desktop language, and role files you edited are kept. Daily Analysis in English accepts English requests and the existing Chinese scheduled prompts. On GitHub, the agent integration guide (`docs/AGENTS.md`) is now in English, with the Chinese edition at `docs/AGENTS.zh-CN.md`.
+- Reliability: inbox scans skip hidden files, so macOS AppleDouble (`._*`) sidecars no longer interrupt delivery of queued messages. Autopilot reports `stopped` only after it has written its final event, so callers can safely clean up the run directory. When a Codex transcript was replaced by another file of the same length, search and the open-question hint could keep reading the old one and miss a new question; a replaced file is now read again from the start.
+- 0.4.4 and later can update to this version from inside the app. From 0.4.7 on the signature is the same and every permission is kept; coming from 0.4.4–0.4.6, turn Accessibility and Screen Recording back on for the Computer Use helper in System Settings → Privacy & Security, and macOS may ask again for folders such as Desktop. If the prompts keep coming, see [macOS permissions across updates](MACOS-PERMISSIONS.md).
+
+Built by GitHub from the public source, signed with Apple's Developer ID and notarized by Apple; see BUILD-INFO.json in the package.
+
 ## 0.4.15 preview · December 1, 2026
 
 - Agents install without Node.js: on a Mac without Node, one click on Install for Codex, Gemini CLI, Qwen Code, CodeBuddy, opencode or Pi first downloads the official Node.js LTS from nodejs.org (checksum verified) into `~/.shifu/runtime`, then installs the agent with it. No admin password, and nothing changes in the system, Homebrew or your npm config; a Node or agent you installed yourself still comes first. StepFun gains an Install button too. The Setup Checklist shows the version with Update and Remove, and the CLI has `shifu node install|update|remove|status`.
@@ -301,6 +315,20 @@ Finder standalone rename editors can now be observed, edited and committed; veri
 ## 中文
 
 [回到 Shifu](../README.zh-CN.md)
+
+### 0.4.16 预发布 · 2026-12-02
+
+- 新用户从自己的工作区开始：「我的 Bot」一开始是空的，项目经理和每日分析要从「添加或移除 Bot」里加，它们的文件夹也等到打开时才建；之前用过 Shifu 的人保持原来的样子。新建任务和项目行上的「+」不再列出或默认选中项目经理、每日分析或 Bot 自己的文件夹；新建任务会选你最近的项目，没有就请你选一个。打开过项目经理不再让首次使用的引导消失，「帮助 → 欢迎指南」随时可以再打开它。在引导里安装 Agent 时开的终端任务不再算作你的项目；在「准备情况」里点「登录」，终端开在你点它的那个任务里。
+- 重新打开对话时，回到它自己的历史：从没收到过输入的对话（包括 tmux 或 Mac 重启后、Agent 只报了一次启动的）重新开始，不再接上同一文件夹里别的对话。恢复时刚好进来的输入和会话 ID 不会被覆盖；全新启动会忘掉上一段会话的 ID。恢复失败后点「重试」会再恢复同一段会话；tmux 没能启动时，原来的会话 ID 和之后的更新都保留。在 Agent 自己的恢复菜单（包括 Pi、StepFun 的 `/resume`）里选过的会话，没发新消息就关掉，再打开仍是那段会话；这要靠 Agent 报告选了哪段会话，opencode 不报告。这次更新之前留下的对话记录，恢复方式和以前一样。
+- 关掉闲着的对话来省内存：进程监控里可以关掉答完一轮、在等你回复的对话（要再点一次确认，不会自动关）。只列出存下了会话编号的对话，关掉后显示「已退出」，点开会按编号接回原来那一个。确认后一个一个地关，每关一个之前都再看一眼：期间有了新动静、开始干活、问了你问题、或者被你在屏幕上打开（分屏也算）的会跳过并告诉你。在等你批准或回答提问的、正在干活的，以及升级前的旧记录（等它下一轮答完）都不会被列出来。Codex 对话的记录读不准时（弹出的提问还没确认送达、回执读不懂、记录还在写），这个对话就不关。
+- 打开显示「运行中」的任务时，会显示正在工作的对话，即使上次停在文件标签页或已收起该对话；固定的项目经理和每日分析两行也一样。启动过程中答完的那一轮，现在会及时清掉「运行中」标记。
+- 看得见 Shifu 加了什么、谁签了字：只读命令 `shifu added` 列出生成的钩子文件、Agent 配置里的 Shifu 钩子、默认启动命令和会话说明（`--context` 显示固定说明的原文，`--json` 输出结构化报告）。任务成员用 `shifu sign` 记录检查内容、结论和提交；`shifu signs` 看历史，`shifu status` 显示最新签字。对话的签字只在 Shifu 能确认它属于这个任务时才记录；师傅签字（`shifu sign --master --task …`）由 macOS 做本人认证。签字历史是本机文件，你自己的账户可以修改。`shifu status` 还会说明消息为什么排队超过一分钟；JSON 报告包含队列长度、最早消息的时间和上次投递检查的结果。
+- Codex 回复里的本地 HTML 链接，标题带行内代码时也能在当前对话所在的标签组打开可运行的页面。查看源码后再点一次链接，会回到页面。
+- 项目经理和每日分析的默认说明跟随桌面语言，你改过的角色文件会保留。英文的每日分析能识别英文请求，也能识别原有的中文定时请求。GitHub 上的 Agent 接入说明（`docs/AGENTS.md`）现在是英文版，中文版在 `docs/AGENTS.zh-CN.md`。
+- 更稳：收件箱扫描会跳过隐藏文件，macOS 生成的 AppleDouble（`._*`）附属文件不会再中断排队消息的投递。Autopilot 写完最后一条事件后才报告 `stopped`，调用方此时可以安全地清理运行目录。Codex 对话记录被整个换掉（长度不变）时，搜索和「待回答」提示可能还停在旧文件上，漏看新出现的提问；现在换了文件会从头再读。
+- 0.4.4 及之后的版本可以在 App 里直接更新到这一版。从 0.4.7 起签名相同，授权全部保留；从 0.4.4–0.4.6 更新过来时，Computer Use 助手要在「系统设置 → 隐私与安全性」里重新打开「辅助功能」和「屏幕录制」，macOS 也可能再问一次桌面等文件夹的访问；反复弹出时见 [macOS 权限说明](MACOS-PERMISSIONS.md)。
+
+本包由 GitHub 云端从公开源码构建，用 Apple 开发者证书签名并经 Apple 公证；构建来源见包内 BUILD-INFO.json。
 
 ### 0.4.15 预发布 · 2026-12-01
 

@@ -1,8 +1,0 @@
-- 进程监控里可以关掉答完一轮、在等你回复的对话来省内存（要再点一次确认，不会自动关）。只列出存下了会话编号的对话，关掉后显示「已退出」，点开会按编号接回原来那一个。
-- The process monitor can close conversations that finished a turn and are waiting on your reply, to free memory (after a second click to confirm; never on its own). Only conversations with a saved session id are listed; they show as Exited, and opening one reopens exactly that conversation by its id.
-- 确认后一个一个地关，每关一个之前都再看一眼：期间有了新动静、开始干活、问了你问题、或者被你在屏幕上打开（分屏也算）的会跳过并告诉你。在等你批准或回答提问的、正在干活的，以及升级前的旧记录（等它下一轮答完）都不会被列出来。
-- Confirmed conversations are closed one at a time, each checked again right before: any that changed, started working, asked you a question or was opened on screen (split panes too) meanwhile is skipped and named. Conversations waiting for an approval or an answer, working ones, and records from before this update (until their next turn finishes) are never listed.
-- 修复：Codex 对话记录被整个换掉（长度不变）时，搜索和「待回答」提示可能还停在旧文件上，漏看新出现的提问；现在换了文件会从头再读。
-- Fixed: when a Codex transcript was replaced by another file of the same length, search and the open-question hint could keep reading the old one and miss a new question; a replaced file is now read again from the start.
-- 关闭前会把 Codex 的对话记录整份逐行再读一遍：弹出的提问还没确认送达、回执读不懂、记录正在写或读的途中变了，都当作「不确定」，这个对话就不关。
-- Before closing, a Codex conversation's transcript is read through again line by line: a question not yet confirmed as shown, a result that cannot be read, or a transcript still being written or changing during the read counts as unknown, and that conversation is left open.
