@@ -27,6 +27,7 @@ import {
   jevLogTail,
   notifyRemove,
   notifySend,
+  onScreenSet,
   pathReveal,
   cliMismatch,
   staleTerminalCheck,
@@ -76,7 +77,7 @@ import { setSetupTabOpener, setupReady, showSetupChecklist } from "./setupcheck"
 import { startPtyBus } from "./ptybus";
 import { Sidebar, type Role } from "./sidebar";
 import { botKindKey } from "./botpicker";
-import { MEMORY_NOTICE, MemoryBar } from "./memory";
+import { MEMORY_NOTICE, MemoryBar, onScreenReporter } from "./memory";
 import { LimitsBar } from "./limitsbar";
 import { PowerButton } from "./power";
 import { RemoteButton } from "./remote";
@@ -462,6 +463,7 @@ async function main() {
     focusAgent: (id, name) => void focusAgent(id, name).catch(reportError),
     openAgent: (name) => { hideProgress(); workspace.open(name); },
     notify: (title, body) => void notifySend(MEMORY_NOTICE, title, body).catch(reportError),
+    visibleAgents: () => workspace.visibleAgents(),
   });
   statusbar.append(usage, memoryBar.element, new RemoteButton().element, new PowerButton().element);
   app.append(body, statusbar);
@@ -572,6 +574,7 @@ async function main() {
       expireUndo();
     },
   });
+  workspace.watchOnScreen(onScreenReporter((names) => void onScreenSet(names).catch(reportError)));
 
   /** Split a group (the active one by default): its front tab moves over, or a new agent opens on that side. */
   function split(direction: "below" | "right", group = workspace.api.activeGroup, anchor?: HTMLElement): void {

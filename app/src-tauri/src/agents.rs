@@ -40,6 +40,10 @@ pub struct AgentView {
     pub pending_question_ids: Vec<String>,
     /// Claude's session id as the hooks recorded it; Jev's log names turns by it. `None` before the first hook.
     pub session_id: Option<String>,
+    /// Its last report was a finished turn (`Agent::turn_done`); only such a conversation is offered for closing.
+    pub turn_done: bool,
+    /// The record's revision (`Agent::rev`): a close goes ahead only while it is still this one.
+    pub rev: u64,
     pub exited: bool,
     pub progress: Option<shifu::supervision::Progress>,
     pub progress_error: Option<String>,
@@ -74,6 +78,8 @@ pub fn build_view(
         pending_questions: Vec::new(),
         pending_question_ids: Vec::new(),
         session_id: agent.session_id.clone(),
+        turn_done: agent.turn_done,
+        rev: agent.rev,
         exited: status == Status::Exited,
     }
 }
@@ -280,6 +286,7 @@ mod tests {
             model: None,
             effort: None,
             label: None,
+            turn_done: false, rev: 0,
         }
     }
 

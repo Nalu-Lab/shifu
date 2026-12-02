@@ -40,6 +40,11 @@ export const limitsGet = () => invoke<Limits>("limits_get");
 export const limitsRefresh = () => invoke<void>("limits_refresh");
 export const goalsGet = () => invoke<Goals>("goals_get");
 export const resourcesGet = () => invoke<Resources>("resources_get");
+/** The conversations on screen now; a close in flight stops for any of them (`app_session::set_on_screen`). */
+export const onScreenSet = (names: string[]) => invoke<void>("on_screen_set", { names });
+/** Ends one idle conversation, as the user saw it (its record's revision), to free memory; it reopens exactly by
+ *  its saved session id. Rejects with the reason when it was left open. */
+export const agentCloseIdle = (seen: { name: string; session_id: string; rev: number }) => invoke<void>("agent_close_idle", { seen });
 export type PowerMode = "off" | "system" | "display";
 export interface PowerStatus {
   mode: PowerMode;

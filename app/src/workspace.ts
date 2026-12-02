@@ -236,6 +236,23 @@ export class Workspace {
     return this.taskDock.detach();
   }
 
+  /** Calls `report` with the conversations on screen after every tab, split, group or focus change. */
+  watchOnScreen(report: (names: string[]) => void): void {
+    const now = () => report(this.visibleAgents());
+    this.api.onDidLayoutChange(now);
+    this.api.onDidActivePanelChange(now);
+    this.api.onDidActiveGroupChange(now);
+    now();
+  }
+
+  /** The conversations on screen: the shown tab of every group, so split panes count, not only the focused one. */
+  visibleAgents(): string[] {
+    return this.api.groups.flatMap((g) => {
+      const id = g.activePanel?.id;
+      return id && !isFilePanel(id) ? [id] : [];
+    });
+  }
+
   activeAgent(): string | null {
     const id = this.api.activePanel?.id ?? null;
     return id && !isFilePanel(id) ? id : null;

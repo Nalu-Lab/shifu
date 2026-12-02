@@ -3,7 +3,7 @@
 //! 一页 = 一个 tmux 窗口，第 0 个窗格是侧栏。agent 的身份是 pane_id，
 //! 它在哪一页每次都从 tmux 现查（`Tmux::panes`），不看 agent 文件里存的 window_id。
 
-use crate::agent::{self, Agent, PaneInfo, Res, now_secs};
+use crate::agent::{self, Agent, PaneInfo, Res};
 use crate::commands::{open_agent_window, write_claude_hooks};
 use crate::launch::{model_flags, resume_command};
 use crate::status::Status;
@@ -247,7 +247,7 @@ fn resume(tmux: &Tmux, shifu: &str, agent: &Agent) -> Res<()> {
     let pick = model_flags(agent.kind, agent.model.as_deref(), agent.effort.as_deref());
     let launch = resume_command(agent.kind, &agent.command, shifu, &settings, agent.session_id.as_deref(), &pick, crate::launch::permissions());
     // 先写文件再起进程：新进程的第一个 hook 不能被这次写入盖掉
-    let restarted = Agent { status: Status::Starting, status_since: now_secs(), ..agent.clone() };
+    let restarted = agent.restarting(Status::Starting);
     agent::save(&restarted)?;
     match agent.pane_id.as_ref().filter(|p| panes.contains_key(*p)) {
         Some(pane) => {

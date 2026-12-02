@@ -153,6 +153,37 @@ async fn resources_get() -> Result<resources::Resources, String> {
     off_main(resources::collect).await
 }
 
+/// The conversations on screen in the window, sent by the page on every tab, split and focus change; a close in
+/// flight stops for one of them (`app_session::set_on_screen`). Cheap: no I/O.
+#[tauri::command]
+fn on_screen_set(names: Vec<String>) {
+    session::set_on_screen(names);
+}
+
+/// Ends one idle conversation the user confirmed, as they saw it, to free memory; it reopens exactly later
+/// (`app_session::close_idle`). The page sends one at a time, each right after checking it is not on screen. Before
+/// every step of the close, a Codex conversation's whole transcript is read again for unanswered question tools (not
+/// the search cache or the watcher's two-second copy); one with any, or where that cannot be known for sure, is left
+/// open. The backend also stops for one that comes on screen meanwhile (`on_screen_set`).
+#[tauri::command]
+async fn agent_close_idle(seen: shifu::app_session::Seen) -> Result<(), String> {
+    off_main(move || {
+        let check = |record: &shifu::agent::Agent| -> Result<(), String> {
+            if record.kind != shifu::agent::Kind::Codex {
+                return Ok(());
+            }
+            let open = record.session_id.as_deref().ok_or_else(|| "no session id".to_string()).and_then(search::SearchCache::open_questions_now);
+            match open {
+                Ok(0) => Ok(()),
+                Ok(_) => Err(format!("{}{}", tr("在等你回答它的提问，没有关闭：", "Waiting on an answer to its question; left open: "), record.name)),
+                Err(why) => Err(format!("{}{} ({why})", tr("没能确认它没有未答的提问，没有关闭：", "Could not confirm it has no open question; left open: "), record.name)),
+            }
+        };
+        session::close_idle(&seen, &check)
+    })
+    .await?
+}
+
 #[tauri::command]
 async fn power_get(app: AppHandle) -> Result<power::Status, String> {
     off_main(move || app.state::<power::Power>().get()).await?
@@ -919,6 +950,8 @@ fn main() {
             bot_open,
             pm_dir,
             resources_get,
+            agent_close_idle,
+            on_screen_set,
             pm_open,
             daily_dir,
             daily_open,

@@ -543,7 +543,7 @@ fn create_agent_in(
         last_message: None, waiting_for: None, approval: None,
         model: model.map(str::to_string),
         effort: effort.map(str::to_string),
-        label: (command == "terminal").then(|| "终端".to_string()),
+        label: (command == "terminal").then(|| "终端".to_string()), turn_done: false, rev: 0,
     })?;
     let name = record.name.clone();
     let started = write_settings(cfg, kind).and_then(|settings| {
@@ -601,7 +601,7 @@ fn restart_agent(cfg: &Config, name: &str, fresh: bool) -> Res<()> {
     // Reattaching a saved Codex conversation need not emit SessionStart, and does not submit a turn.
     // Write before launch so a prompt/tool hook during startup can still replace this idle state.
     let status = if !fresh && record.kind == Kind::Codex && record.session_id.is_some() { Status::Idle } else { Status::Starting };
-    let restarted = Agent { status, status_since: now_secs(), ..record.clone() };
+    let restarted = record.restarting(status);
     agent::save(&restarted)?;
     let live_pane = record.pane_id.as_ref().filter(|p| panes.contains_key(*p));
     let launched = match live_pane {
@@ -652,6 +652,188 @@ pub fn kill_agent(name: &str) -> Res<()> {
     let _lock = agent::lock()?;
     agent::remove(name)
 }
+
+/// Whether `record`'s conversation can be ended now and picked up again later (#285): its agent type resumes a
+/// saved conversation by its id, and the id is known. Without one, Resume falls back to "the latest conversation
+/// in this folder" (`--continue`, `--last`), which can be another one, so those are never offered for closing.
+pub fn resumable_later(record: &Agent) -> bool {
+    record.session_id.as_deref().is_some_and(|s| !s.trim().is_empty())
+        && crate::agents_spec::of_kind(record.kind).is_some_and(|spec| !spec.resume_by_id.is_empty())
+}
+
+/// The conversations on screen in the app right now (the shown tab of every pane, the focused one included), as
+/// the page reports them on every tab, split and focus change (`set_on_screen`). A close stops if its conversation
+/// is among them at any step (#285).
+static ON_SCREEN: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+
+/// Replaces the set of conversations on screen.
+pub fn set_on_screen(names: Vec<String>) {
+    *ON_SCREEN.lock().unwrap_or_else(|e| e.into_inner()) = names;
+}
+
+fn on_screen(name: &str) -> bool {
+    ON_SCREEN.lock().unwrap_or_else(|e| e.into_inner()).iter().any(|n| n == name)
+}
+
+/// A conversation as the user saw it when they confirmed closing it (#285). It is closed only while its record is
+/// still exactly this revision of this saved conversation: any save since (a hook, a new pane) changes `rev`.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct Seen {
+    pub name: String,
+    pub session_id: String,
+    pub rev: u64,
+}
+
+/// Why `record` may not be closed now, or `Ok` when it may: still the revision seen, of the same saved conversation
+/// in the same pane, its last report a finished turn (`Agent::turn_done`, which records from before it lack), still
+/// waiting on a reply, resumable by its id, and passing `check` (the app's fresh look for open Codex questions).
+fn closable(record: &Agent, seen: &Seen, pane: Option<&str>, panes: &std::collections::HashMap<String, agent::PaneInfo>, check: &dyn Fn(&Agent) -> Res<()>) -> Res<()> {
+    let name = &record.name;
+    if !resumable_later(record) || record.session_id.as_deref() != Some(seen.session_id.as_str()) {
+        return Err(crate::trf!("「{name}」没有存下能原样接回的会话，没有关闭", "{name} has no saved conversation to reopen exactly; it was left open"));
+    }
+    if record.rev != seen.rev || pane.is_some_and(|p| record.pane_id.as_deref() != Some(p)) {
+        return Err(crate::trf!("「{name}」刚有了新动静，没有关闭", "{name} changed since it was offered; it was left open"));
+    }
+    if !record.turn_done {
+        return Err(crate::trf!("「{name}」上一轮没确认答完（可能在等你回答提问），没有关闭", "{name} has no finished turn on record (it may be waiting on an answer to a question); it was left open"));
+    }
+    if on_screen(name) {
+        return Err(crate::trf!("「{name}」正开在屏幕上，没有关闭", "{name} is open on screen; it was left open"));
+    }
+    let status = record.effective_status(panes);
+    if status != Status::NeedsReply {
+        return Err(crate::trf!("「{name}」{}，只关在等回复的对话", "{name} is {}; only conversations waiting on a reply are closed", status.label()));
+    }
+    check(record)
+}
+
+/// The exact process a close signals: the pane's process, its group and when it started. A pid reused by another
+/// process, or a pane given another process, no longer matches.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Target {
+    pid: i32,
+    pgid: i32,
+    started: u64,
+}
+
+impl Target {
+    fn of(pid: i32) -> Option<Target> {
+        let (pgid, started) = process_identity(pid)?;
+        Some(Target { pid, pgid, started })
+    }
+
+    /// Still the pane's process and still the same process.
+    fn current(&self, tmux: &Tmux, pane: &str) -> bool {
+        pane_process(tmux, pane) == Some(self.pid) && Target::of(self.pid) == Some(*self)
+    }
+
+    /// Its process group when it leads one (as the process tmux starts in a pane does), else only itself.
+    fn signal(&self, signal: libc::c_int) {
+        let to = if self.pgid == self.pid { -self.pid } else { self.pid };
+        // SAFETY: a plain syscall; `to` is checked to be this conversation's own process just before.
+        unsafe { libc::kill(to, signal) };
+    }
+}
+
+fn pane_process(tmux: &Tmux, pane: &str) -> Option<i32> {
+    tmux.run(["display-message", "-p", "-t", pane, "#{pane_dead} #{pane_pid}"]).ok()?.trim().strip_prefix("0 ")?.parse().ok()
+}
+
+/// `(process group, start time in microseconds)` of a live process.
+#[cfg(target_os = "macos")]
+fn process_identity(pid: i32) -> Option<(i32, u64)> {
+    let mut info: libc::proc_bsdinfo = unsafe { std::mem::zeroed() };
+    let size = std::mem::size_of::<libc::proc_bsdinfo>() as libc::c_int;
+    // SAFETY: `info` is a proc_bsdinfo of `size` bytes, what PROC_PIDTBSDINFO fills.
+    let n = unsafe { libc::proc_pidinfo(pid, libc::PROC_PIDTBSDINFO, 0, &mut info as *mut _ as *mut libc::c_void, size) };
+    (n == size).then(|| (info.pbi_pgid as i32, info.pbi_start_tvsec * 1_000_000 + info.pbi_start_tvusec))
+}
+
+/// From `/proc/<pid>/stat`: the process group (field 5) and the start time in clock ticks (field 22).
+#[cfg(not(target_os = "macos"))]
+fn process_identity(pid: i32) -> Option<(i32, u64)> {
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    let fields: Vec<&str> = stat.rsplit_once(')')?.1.split_whitespace().collect();
+    Some((fields.get(2)?.parse().ok()?, fields.get(19)?.parse().ok()?))
+}
+
+/// Ends an idle conversation's agent to free its memory, as if it had quit by itself (#285): its pane stays,
+/// dead, its record stays with its session id, so it shows as exited and opening it resumes the same conversation
+/// (`resume_agent`). Only on the user's word, for the conversation as they saw it (`Seen`). `check` is asked again
+/// at every step, under the record lock: the app reads open Codex question tools fresh there.
+///
+/// Its process group gets SIGHUP, what closing its terminal would send, and SIGKILL if it is still there after
+/// `CLOSE_WAIT`. Before each signal, under the record lock the hooks write under, the conversation must still be
+/// closable (`closable`: same revision, session and pane) and the pane must still hold the very process first found
+/// there; anything else stops the close. Should it end on its own after reporting something (its SessionEnd), the
+/// close stops too: nothing newer than what the user saw is ever acted on.
+pub fn close_idle(seen: &Seen, check: &dyn Fn(&Agent) -> Res<()>) -> Res<()> {
+    let name = seen.name.as_str();
+    agent::check_name(name)?;
+    let _launch = agent::Launch::begin(name)?;
+    let tmux = Tmux::from_env();
+    let _starting = tmux.start_lock()?;
+    let record = agent::load(name)?.ok_or_else(|| format!("no agent named {name}"))?;
+    closable(&record, seen, None, &tmux.known_panes()?, check)?;
+    let pane = record.pane_id.clone().ok_or_else(|| format!("{name} has no pane"))?;
+    if agent::list().0.iter().any(|other| other.name != record.name && other.pane_id.as_deref() == Some(pane.as_str())) {
+        return Err(format!("{name}: another conversation refers to pane {pane}; nothing was closed"));
+    }
+    let target = pane_process(&tmux, &pane).and_then(Target::of).ok_or_else(|| format!("{name}: no process in pane {pane}"))?;
+    if !matches!(owns(&tmux, &pane, &record), Owner::Yes) || !target.current(&tmux, &pane) {
+        return Err(format!("{name}: pane {pane} is not confirmed as its own; nothing was closed"));
+    }
+    let ended = || Target::of(target.pid) != Some(target);
+    for signal in [libc::SIGHUP, libc::SIGKILL] {
+        {
+            let _lock = agent::lock()?;
+            if ended() {
+                break;
+            }
+            let now = agent::load(name)?.ok_or_else(|| format!("no agent named {name}"))?;
+            closable(&now, seen, Some(&pane), &tmux.known_panes()?, check)?;
+            if !target.current(&tmux, &pane) {
+                return Err(format!("{name}: pane {pane} has another process now; nothing more was signalled"));
+            }
+            // Last, after the transcript scan and the process probe, and held while the signal goes out: a report
+            // of what is on screen that arrives meanwhile either lands before this look or waits until after.
+            let screen = ON_SCREEN.lock().unwrap_or_else(|e| e.into_inner());
+            if screen.iter().any(|n| n == name) {
+                return Err(crate::trf!("「{name}」正开在屏幕上，没有关闭", "{name} is open on screen; it was left open"));
+            }
+            target.signal(signal);
+            drop(screen);
+        }
+        let end = std::time::Instant::now() + CLOSE_WAIT;
+        while !ended() && std::time::Instant::now() < end {
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+        if ended() {
+            break;
+        }
+    }
+    if !ended() {
+        return Err(format!("{name} did not end; it was left as it was"));
+    }
+    // tmux marks the pane dead once it has reaped the process; until then a saved Exited would read as running.
+    let end = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    while pane_process(&tmux, &pane).is_some() && std::time::Instant::now() < end {
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    // Written only over the very revision the user saw, in the same conversation and pane; anything saved since (its
+    // SessionEnd, or newer activity) stands.
+    let _lock = agent::lock()?;
+    let current = agent::load(name)?.ok_or_else(|| format!("no agent named {name}"))?;
+    let unchanged = current.rev == seen.rev && current.session_id.as_deref() == Some(seen.session_id.as_str()) && current.pane_id.as_deref() == Some(pane.as_str());
+    if unchanged {
+        agent::save(&Agent { status: Status::Exited, status_since: now_secs(), turn_done: false, ..current })?;
+    }
+    Ok(())
+}
+
+/// How long `close_idle` waits for an agent to end after each signal.
+const CLOSE_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// End a pane under the socket lock. Older records can point to the same pane, even when their names normalize
 /// to the same tmux session name. Check the record claim before relying on the session name.
@@ -727,6 +909,24 @@ pub fn reveal(cwd: &str) -> Res<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_close_target_is_one_exact_process() {
+        let me = std::process::id() as i32;
+        let target = Target::of(me).expect("this process has an identity");
+        assert_eq!(Target::of(me), Some(target), "the same process reads the same each time");
+        // SAFETY: getpgrp only reads this process's group.
+        assert_eq!(target.pgid, unsafe { libc::getpgrp() });
+        assert!(target.started > 0);
+        assert_ne!(Target { started: target.started + 1, ..target }, target, "a reused pid starts at another time");
+        assert_eq!(Target::of(-1), None);
+        let mut child = Command::new("/bin/sleep").arg("30").spawn().unwrap();
+        let other = Target::of(child.id() as i32).unwrap();
+        assert!(other.started >= target.started);
+        child.kill().unwrap();
+        child.wait().unwrap();
+        assert_eq!(Target::of(other.pid), None, "a reaped process has no identity left");
+    }
 
     #[test]
     fn cancel_scroll_quotes_the_target() {

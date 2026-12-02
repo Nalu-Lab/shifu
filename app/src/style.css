@@ -3365,3 +3365,33 @@ body.fullscreen.side-hidden .under-lights .dv-tabs-and-actions-container {
   opacity: 0.5;
   cursor: default;
 }
+
+/* Free memory: close idle conversations (#285), at the end of the process monitor's list. */
+.membar-free {
+  margin-top: 4px;
+  padding: 6px 4px 2px;
+  border-top: 1px solid var(--line);
+}
+
+.membar-free-ask {
+  width: 100%;
+  padding: 4px 6px;
+  border: none;
+  border-radius: 4px;
+  background: transparent;
+  color: var(--text-2);
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+
+.membar-free-ask:hover { background: var(--bg-hover); color: var(--text); }
+.membar-free-names { color: var(--text); overflow-wrap: anywhere; }
+.membar-free-note { margin-top: 2px; color: var(--text-3); }
+
+.membar-free-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 6px;
+  margin-top: 6px;
+}

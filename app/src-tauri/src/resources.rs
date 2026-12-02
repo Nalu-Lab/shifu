@@ -12,6 +12,7 @@
 
 use serde::Serialize;
 use shifu::agent;
+use shifu::app_session;
 use shifu::memory::{Host, Procs, WarnGate, footprint};
 use shifu::status::Status;
 use shifu::tmux::Tmux;
@@ -26,6 +27,8 @@ pub struct AgentMem {
     pub processes: usize,
     /// `ps` %CPU summed over the tree: 100 is one core busy.
     pub cpu: f32,
+    /// Can be closed now and resumed into the same conversation later (`app_session::resumable_later`).
+    pub resumable: bool,
 }
 
 #[derive(Serialize, Debug, Default)]
@@ -91,12 +94,12 @@ fn web_helpers(owner: i32, procs: &Procs) -> Vec<i32> {
 
 /// Each live conversation's tree, biggest first, from its pane's process. One whose process the sample does not list
 /// (a pane started after it was taken) is left out, not shown as 0 MB: no figure, and none in totals or the warning.
-fn agent_mems(live: &[(String, i32)], procs: &Procs) -> Vec<AgentMem> {
+fn agent_mems(live: &[(String, i32, bool)], procs: &Procs) -> Vec<AgentMem> {
     let mut agents: Vec<AgentMem> = live
         .iter()
-        .filter_map(|(name, pid)| {
+        .filter_map(|(name, pid, resumable)| {
             let u = procs.measure(*pid)?;
-            Some(AgentMem { name: name.clone(), bytes: u.bytes, processes: u.processes, cpu: u.cpu })
+            Some(AgentMem { name: name.clone(), bytes: u.bytes, processes: u.processes, cpu: u.cpu, resumable: *resumable })
         })
         .collect();
     agents.sort_by_key(|a| std::cmp::Reverse(a.bytes));
@@ -113,10 +116,10 @@ pub fn collect() -> Resources {
     let pane_pid = |id: &str| tmux_panes.iter().find(|(p, _, _)| p == id).map(|(_, pid, _)| *pid);
     let panes = tmux.panes();
     let (records, _) = agent::list();
-    let live: Vec<(String, i32)> = records
+    let live: Vec<(String, i32, bool)> = records
         .iter()
         .filter(|a| a.effective_status(&panes) != Status::Exited)
-        .filter_map(|a| Some((a.name.clone(), pane_pid(a.pane_id.as_deref()?)?)))
+        .filter_map(|a| Some((a.name.clone(), pane_pid(a.pane_id.as_deref()?)?, app_session::resumable_later(a))))
         .collect();
     let agents = agent_mems(&live, &procs);
     let owned: Vec<&str> = records.iter().filter_map(|a| a.pane_id.as_deref()).collect();
@@ -157,7 +160,7 @@ mod tests {
     #[test]
     fn a_pane_missing_from_the_sample_is_unmeasured_not_zero() {
         let procs = Procs::parse("10 1 2048 0.0\n11 10 1024 0.0\n20 1 4096 0.0\n");
-        let live = [("small".to_string(), 10), ("new".to_string(), 30), ("big".to_string(), 20)];
+        let live = [("small".to_string(), 10, true), ("new".to_string(), 30, true), ("big".to_string(), 20, false)];
         let mems = agent_mems(&live, &procs);
         assert_eq!(mems.iter().map(|m| m.name.as_str()).collect::<Vec<_>>(), ["big", "small"], "{mems:?}");
         assert_eq!(mems[1].processes, 2);
