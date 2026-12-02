@@ -65,6 +65,7 @@ import {
 import { handleLanguageMenu, initLanguage } from "./language";
 import { routeMenu } from "./menuroute";
 import { setChinese, tr } from "./i18n";
+import { watchAgents } from "./agentwatch";
 import { baselineSeen } from "./attention";
 import { agentLabel, type AgentView } from "./format";
 import { closeMenu } from "./menu";
@@ -84,6 +85,7 @@ import { RemoteButton } from "./remote";
 import { handleRemoteControlMenu, leaveRemoteController } from "./remotecontrol";
 import {
   getActiveAgent,
+  getAgentOrder,
   getWaitingList,
   dismissWaitingFor,
   dropPickedFolder,
@@ -108,7 +110,7 @@ import {
   setWindowFocused,
   subscribe,
 } from "./store";
-import { type TaskFile, projectsOf, taskOfAgent, withPickedFolders } from "./tasks";
+import { type TaskFile, projectsOf, runningMember, taskOfAgent, withPickedFolders } from "./tasks";
 import { loadWaitingSeen, WAITING_SEEN_KEY } from "./waitingseen";
 
 const PINNED_TASKS_KEY = "shifu.pinnedTasks";
@@ -218,6 +220,16 @@ async function main() {
     dismissWaitingFor(name);
     if (findAgent(name)?.exited) agentResume(name).catch(reportError);
   };
+  const openSidebarTask = async (id: string) => {
+    await selectTask(id);
+    const task = getCurrentTask();
+    if (task?.id !== id) return;
+    const active = workspace.activeAgent();
+    const worker = runningMember(task, getAgents(), active, getAgentOrder()[id]);
+    if (worker && worker.name !== active) workspace.open(worker.name);
+    const opened = workspace.activeAgent();
+    if (opened) openedByUser(opened);
+  };
   const focusAgent = async (taskId: string, name: string) => {
     hideProgress();
     await selectTask(taskId);
@@ -299,9 +311,7 @@ async function main() {
     const dir = await ROLES[role].dir();
     const running = getTasks().find((t) => t.project === dir && t.agents.length > 0);
     if (running) {
-      await selectTask(running.id);
-      const active = workspace.activeAgent();
-      if (getCurrentId() === running.id && active) openedByUser(active);
+      await openSidebarTask(running.id);
       return;
     }
     // A saved agent that is gone (its agents.json entry removed, the CLI uninstalled) is asked for again.
@@ -362,10 +372,7 @@ async function main() {
   const sidebar = new Sidebar({
     selectTask: (id) => {
       hideProgress();
-      void selectTask(id).then(() => {
-        const active = workspace.activeAgent();
-        if (getCurrentId() === id && active) openedByUser(active);
-      }).catch(reportError);
+      void openSidebarTask(id).catch(reportError);
     },
     focusAgent: (taskId, name) => void focusAgent(taskId, name).catch(reportError),
     putAway: (name) => (workspace.api.getPanel(name) ? () => workspace.closeTab(name) : undefined),
@@ -647,14 +654,18 @@ async function main() {
     check();
   }
 
-  await listen<AgentView[]>("agents", async ({ payload }) => {
-    // Sessions created by the remote helper join their project's existing task without changing focus.
-    if (payload.some(agent => !taskOfAgent(getTasks(), agent.name))) {
-      try {setTaskFile(await tasksLoad());} catch (error) {reportError(error);}
-    }
-    setAgents(payload);
-    workspace.reconcile();
-  });
+  await watchAgents(
+    receive => listen<AgentView[]>("agents", ({ payload }) => receive(payload)),
+    agentsList,
+    agents => {
+      setAgents(agents);
+      workspace.reconcile();
+      // Remote sessions join their existing task. A slow membership read must not hold up status changes.
+      if (agents.some(agent => !taskOfAgent(getTasks(), agent.name))) {
+        void tasksLoad().then(setTaskFile).catch(reportError);
+      }
+    },
+  ).catch(reportError);
 
   // The backend brings the window forward when a notification is clicked, then names the agent to jump to.
   await listen<{ agent: string }>("notify-jump", ({ payload }) => {

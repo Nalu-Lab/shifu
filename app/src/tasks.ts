@@ -98,6 +98,12 @@ export function inDraggedOrder(agents: readonly AgentView[], order: readonly str
   return agents.map((a, i) => ({ a, i })).sort((x, y) => rank(x.a) - rank(y.a) || x.i - y.i).map(({ a }) => a);
 }
 
+/** On an explicit task opening, keep the active worker or choose the first one in sidebar order. */
+export function runningMember(task: Task, agents: readonly AgentView[], active: string | null, order?: readonly string[]): AgentView | undefined {
+  const running = taskAgents(task, agents).filter(agent => agent.status === "running");
+  return running.find(agent => agent.name === active) ?? inDraggedOrder(running, order)[0];
+}
+
 /** A task stays active while any member works; attention ordering belongs to the child rows. */
 export function taskStatus(task: Task, agents: readonly AgentView[], nowSecs = Math.floor(Date.now() / 1000)): ViewKey | null {
   const mine = taskAgents(task, agents);

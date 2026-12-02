@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import type { AgentView, Mark, Status } from "./format";
-import { inDraggedOrder, pickFolder, projectsOf, type Task, taskLabel, taskNeedsYou, taskStatus, waitingList, waitingPresentation, withPickedFolders } from "./tasks";
+import { inDraggedOrder, pickFolder, projectsOf, type Task, runningMember, taskLabel, taskNeedsYou, taskStatus, waitingList, waitingPresentation, withPickedFolders } from "./tasks";
 
 function agent(name: string, status: Status, since = 1, mark?: Mark, title: string | null = null): AgentView {
   return { name, kind: "claude", cwd: "/w", dir_name: "w", branch: null, title, status, status_since: since, last_message: null, exited: status === "exited", mark };
@@ -53,6 +53,24 @@ describe("projectsOf", () => {
       ["a", ["t1", "t3", "t4"]],
       ["b", ["t2"]],
     ]);
+  });
+});
+
+describe("runningMember", () => {
+  const trip = task("trip", "/w", 1, ["codex-trip", "claude-trip", "idle"]);
+  const working = [agent("outside", "running"), agent("codex-trip", "running"), agent("claude-trip", "running", 2), agent("idle", "idle")];
+
+  it("finds a working conversation for a restored file, empty dock or idle tab", () => {
+    expect(runningMember(trip, working, null)?.name).toBe("codex-trip");
+    expect(runningMember(trip, working, "idle")?.name).toBe("codex-trip");
+    expect(runningMember(trip, working, null, ["claude-trip", "codex-trip"])?.name).toBe("claude-trip");
+    expect(runningMember(trip, working, "claude-trip")?.name).toBe("claude-trip");
+  });
+
+  it("leaves the saved layout alone once the last member stops", () => {
+    const stopped = [agent("outside", "running"), agent("codex-trip", "idle")];
+    expect(taskStatus(trip, stopped)).toBe("idle");
+    expect(runningMember(trip, stopped, null)).toBeUndefined();
   });
 });
 
