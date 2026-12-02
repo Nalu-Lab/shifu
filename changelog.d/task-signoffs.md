@@ -1,0 +1,2 @@
+- 任务成员可以用 `shifu sign` 记录检查内容、结论和提交。用 `shifu signs` 查看历史，`shifu status` 显示最新签字。师傅签字需本人在 macOS 确认。
+- Task members can record what they checked, their verdict and the commit with `shifu sign`. Read the history with `shifu signs` and the latest sign-off with `shifu status`. Master sign-offs require macOS device-owner authentication.
