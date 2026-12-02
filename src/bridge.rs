@@ -18,6 +18,9 @@ pub struct Row {
     pub kind: String,
     /// 显示名：用户起的名字，否则对话话题，否则内部名。
     pub title: String,
+    /// Explicit label or actual pane topic, before falling back to the internal conversation name.
+    #[serde(skip)]
+    pub(crate) member_title: Option<String>,
     pub task: Option<String>,
     pub task_id: Option<String>,
     pub task_title: Option<String>,
@@ -70,6 +73,7 @@ const TERMINAL_DEADLINE: std::time::Duration = std::time::Duration::from_secs(1)
 #[derive(Debug, Default)]
 pub struct TerminalPart {
     pub rows: Vec<Row>,
+    pub signoffs: Option<String>,
     pub note: Option<String>,
 }
 
@@ -80,6 +84,14 @@ struct TerminalReport {
     rows: Vec<Row>,
     unreadable: usize,
     error: Option<String>,
+}
+
+#[derive(Serialize, serde::Deserialize)]
+struct TerminalStatus {
+    #[serde(flatten)]
+    conversations: TerminalReport,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    signoffs: Option<String>,
 }
 
 /// `TerminalReport` for this process's home. A missing `agents/` folder is an empty list; any other error reading
@@ -106,11 +118,12 @@ fn terminal_part() -> TerminalPart {
         return TerminalPart::default();
     }
     let home = std::path::PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join(".shifu");
-    if matches!(home.join("agents").try_exists(), Ok(false)) {
+    if matches!(home.join("agents").try_exists(), Ok(false)) && matches!(home.join("signoffs").try_exists(), Ok(false)) {
         return TerminalPart::default();
     }
     let failed = |why: String| TerminalPart {
         rows: Vec::new(),
+        signoffs: None,
         note: Some(crate::trf!("终端工作台的对话这次没列出来（{why}）；运行 shifu ls 看。", "The terminal workbench's conversations could not be listed this time ({why}); run shifu ls to see them.")),
     };
     let exe = match std::env::current_exe() {
@@ -132,7 +145,7 @@ fn terminal_part() -> TerminalPart {
         let first = err.lines().next().unwrap_or("").trim().trim_start_matches("shifu: ");
         return failed(if first.is_empty() { crate::lang::tr("出错了", "it failed").to_string() } else { first.to_string() });
     }
-    let report = match serde_json::from_slice::<TerminalReport>(&out.stdout) {
+    let TerminalStatus { conversations: report, signoffs } = match serde_json::from_slice::<TerminalStatus>(&out.stdout) {
         Ok(report) => report,
         Err(e) => return failed(e.to_string()),
     };
@@ -145,7 +158,7 @@ fn terminal_part() -> TerminalPart {
         "{unreadable} conversation record(s) in {} could not be read; shifu ls says why.",
         home.join("agents").display()
     ));
-    TerminalPart { rows: report.rows, note }
+    TerminalPart { rows: report.rows, signoffs, note }
 }
 
 /// `status`'s internal argument for `terminal_part`'s child.
@@ -155,9 +168,13 @@ const TERMINAL_PART_ARG: &str = "--terminal-part";
 /// With none in the app, only the terminal's part: a newcomer who ran `shifu new` sees the conversation they just
 /// started, and a terminal list that could not be read is never summed up as "no conversations".
 pub fn status_text_with_terminal(app: &[Row], terminal: &TerminalPart, now: u64) -> String {
-    if terminal.rows.is_empty() && terminal.note.is_none() {
-        return status_text(app, now);
-    }
+    status_sections(app, None, terminal, now)
+}
+
+fn status_sections(app: &[Row], app_signoffs: Option<String>, terminal: &TerminalPart, now: u64) -> String {
+    let mut app_text = status_text(app, now);
+    if let Some(signs) = &app_signoffs { app_text.push_str(&format!("\n\n{signs}")); }
+    if terminal.rows.is_empty() && terminal.note.is_none() && terminal.signoffs.is_none() { return app_text; }
     let mut section = crate::lang::tr(
         "终端工作台里的对话（shifu new 开的；运行 shifu 打开它）：",
         "In the terminal workbench (started with shifu new; run shifu to open it):",
@@ -169,7 +186,8 @@ pub fn status_text_with_terminal(app: &[Row], terminal: &TerminalPart, now: u64)
     if let Some(note) = &terminal.note {
         section.push_str(&format!("\n  {note}"));
     }
-    if app.is_empty() { section } else { format!("{}\n\n{section}", status_text(app, now)) }
+    if let Some(signs) = &terminal.signoffs { section.push_str(&format!("\n\n{signs}")); }
+    if app.is_empty() && app_signoffs.is_none() { section } else { format!("{app_text}\n\n{section}") }
 }
 
 /// Keep task identity separate from its display name: two tasks can share a name.
@@ -212,6 +230,7 @@ fn rows_of(agents: Vec<agent::Agent>, include_queue: bool) -> Vec<Row> {
         .map(|a| {
             let dir = Path::new(&a.cwd).file_name().and_then(|n| n.to_str()).unwrap_or(&a.cwd).to_string();
             let topic = a.pane_id.as_ref().and_then(|p| snapshot.titles.get(p)).and_then(|t| clean_title(t, &dir, hostname()));
+            let member_title = a.label.clone().filter(|label| !label.is_empty()).or(topic);
             let mut status = a.effective_status(&snapshot.panes);
             // A fresh Codex session emits SessionStart only after its first prompt. Verify the visible
             // empty welcome composer before allowing that prompt; a live process alone is not readiness.
@@ -230,7 +249,8 @@ fn rows_of(agents: Vec<agent::Agent>, include_queue: bool) -> Vec<Row> {
                 queue_unreadable: queue.is_err(),
                 queued: queue.unwrap_or_default(),
                 progress, progress_error,
-                title: a.label.clone().or(topic).unwrap_or_else(|| a.name.clone()),
+                title: member_title.clone().unwrap_or_else(|| a.name.clone()),
+                member_title,
                 task: None,
                 task_id: None,
                 task_title: None,
@@ -387,13 +407,25 @@ pub fn send(tmux: &Tmux, pane: &str, text: &str) -> Res<()> {
     tmux.run(["send-keys", "-t", pane, "Enter"]).map(|_| ())
 }
 
+fn signoff_report(rows: &[Row]) -> Option<String> {
+    match crate::sign::status_section(&shifu_home(), rows) {
+        Ok(signs) => (!signs.is_empty()).then_some(signs),
+        Err(e) => Some(crate::trf!("签字不可读：{e}", "Sign-offs unavailable: {e}")),
+    }
+}
+
 pub fn cmd_status(args: &[String]) -> Res<()> {
     let measured = || status_rows(agent::list().0);
     let report = match args.first().map(String::as_str) {
         Some("--json") => serde_json::to_string_pretty(&measured()).map_err(|e| e.to_string())?,
-        Some(TERMINAL_PART_ARG) => serde_json::to_string(&terminal_report()).map_err(|e| e.to_string())?,
+        Some(TERMINAL_PART_ARG) => {
+            let conversations = terminal_report();
+            let signoffs = signoff_report(&conversations.rows);
+            serde_json::to_string(&TerminalStatus { conversations, signoffs }).map_err(|e| e.to_string())?
+        }
         None => {
-            let text = status_text_with_terminal(&measured(), &terminal_part(), now_secs());
+            let rows = measured();
+            let text = status_sections(&rows, signoff_report(&rows), &terminal_part(), now_secs());
             // The Mac's memory only when it is tight, so a calm Mac's status stays as short as before.
             let host = crate::memory::Host::read();
             if host.pressure == crate::memory::Pressure::Normal { text } else { format!("{text}\n\n{}", host.summary()) }
@@ -735,6 +767,7 @@ mod tests {
             name: name.into(),
             kind: "claude".into(),
             title: title.into(),
+            member_title: Some(title.into()),
             task: task.map(Into::into),
             task_id: None,
             task_title: None,
@@ -850,7 +883,7 @@ mod tests {
             v
         }).unwrap();
         assert_eq!(older.memory, None);
-        let text = status_text_with_terminal(&[], &TerminalPart { rows: back.rows, note: None }, 1000);
+        let text = status_text_with_terminal(&[], &TerminalPart { rows: back.rows, ..Default::default() }, 1000);
         assert!(text.contains("终端里的  claude  1分  600 MB  [t-1]"), "{text}");
     }
 
@@ -888,7 +921,7 @@ mod tests {
     #[test]
     fn status_shows_the_terminal_workbench_s_conversations_under_their_own_heading() {
         let app = [row("claude-app", "应用里的", None, Status::Idle, 900, None)];
-        let part = |rows: &[Row], note: Option<&str>| TerminalPart { rows: rows.to_vec(), note: note.map(Into::into) };
+        let part = |rows: &[Row], note: Option<&str>| TerminalPart { rows: rows.to_vec(), note: note.map(Into::into), ..Default::default() };
         let terminal = [row("codex-x", "终端里的", None, Status::Starting, 990, None)];
         assert_eq!(status_text_with_terminal(&app, &part(&[], None), 1000), status_text(&app, 1000));
         let only = status_text_with_terminal(&[], &part(&terminal, None), 1000);

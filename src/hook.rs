@@ -436,7 +436,7 @@ fn task_note(home: &std::path::Path, name: &str) -> Res<Option<String>> {
             "In Shifu you belong to the task \"{task_name}\", and your name is `{name}`. The task file {path} cannot be read right now ({e}). Leave the file as it is and carry on with what the user asked.",
         ))),
     };
-    Ok(Some(if written(&goal) {
+    let note = if written(&goal) {
         crate::trf!(
             "你在 Shifu 里属于任务「{task_name}」，你的名字是 `{name}`。这个任务的终点、重点和清单在 {path}，动手前先读。做完清单里的一步，把那一行的 `- [ ]` 改成 `- [x]`；行末标了别的 `@名字` 的不要做，没标的等我交给你再做。别的对话需要知道的发现和决定，在「# 记录」下面追加一行 `- 日期 内容`。要改终点或重点，先跟我说。用户交代的工作和这个终点对不上时，照用户说的做，不按文件推进也不改它，并告诉我一声。",
             "In Shifu you belong to the task \"{task_name}\", and your name is `{name}`. The task's end point, focus and checklist are in {path}; read it before you start. When you finish a checklist step, change that line's `- [ ]` to `- [x]`; leave steps marked with another `@name` at the end, and wait for me to hand you the unmarked ones. Findings and decisions other conversations need go under \"# 记录\" as one line `- date content`. Ask me before changing the end point or focus. When what the user asks does not match this end point, do as the user says, do not follow or change the file, and tell me.",
@@ -446,7 +446,9 @@ fn task_note(home: &std::path::Path, name: &str) -> Res<Option<String>> {
             "你在 Shifu 里属于任务「{task_name}」，你的名字是 `{name}`。这个任务的终点、重点和清单还没写，文件是 {path}（可能还不存在）。等你从对话里弄清这个任务要做成什么样，就起草它：「# 终点」一两句写做完是什么样子，「# 重点」写现在最该推的一件事，「# 清单」每步一行 `- [ ] `，「# 记录」先留空。起草前再读一次这个文件，别的对话已经写了就照它做，不要覆盖。写完告诉我，我来确认；不要为了起草打断我交代的事。如果别的对话已经写了，而你手上的工作和它对不上，照用户说的做，不改它，告诉我一声。",
             "In Shifu you belong to the task \"{task_name}\", and your name is `{name}`. The task's end point, focus and checklist are not written yet; the file is {path} (it may not exist yet). Once the conversation makes clear what this task should achieve, draft it: \"# 终点\" says in a sentence or two what done looks like, \"# 重点\" the one thing to push now, \"# 清单\" one step per line `- [ ] `, and \"# 记录\" stays empty. Read the file again just before drafting; if another conversation has written it, follow that and do not overwrite it. Tell me when it is written and I will confirm; do not interrupt what I asked you to do for the draft. If another conversation wrote it and your work does not match it, do as the user says, leave it unchanged and tell me.",
         )
-    }))
+    };
+    let sign = crate::lang::tr("用 shifu sign 记录你检查过的工作。", "Record work you checked with shifu sign.");
+    Ok(Some(format!("{note} {sign}")))
 }
 
 /// Same rule as the app's `taskgoals::written`: a goal file counts once it says more than its headings.

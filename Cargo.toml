@@ -12,3 +12,6 @@ serde_json = "1.0.154"
 # Already in the tree (through ratatui); checks the SHA-256 of the Node.js Shifu downloads (node_runtime.rs).
 sha2 = "0.10"
 toml = "1.2"
+
+[build-dependencies]
+cc = "1"

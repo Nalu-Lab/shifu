@@ -15,6 +15,7 @@ const USAGE: &str = "shifu — 多 agent 终端工作台
   shifu status [--json]        Shifu 应用里每个对话在干什么、等了多久、在等什么、最后一句
   shifu tell <对话> [--from 谁] <话>
                                往停着的对话发消息；加 --queue --id <ID> 可向原会话排队追加
+  shifu sign … / shifu signs   记录、查看任务签字
   shifu ask <对话> [--wait 秒] <问题>
                                问另一个对话并等它用 shifu reply 回答；等不到时答复自动送回你的对话
   shifu reply <提问编号> <答复>   回答别的对话用 shifu ask 问你的问题
@@ -52,6 +53,7 @@ usage:
   shifu status [--json]        what each conversation in the Shifu app is doing, how long it has waited, what for, its last line
   shifu tell <conversation> [--from who] <message>
                                send a message to a conversation that has stopped; add --queue --id <ID> to queue it for that session
+  shifu sign … / shifu signs   record and list task sign-offs
   shifu ask <conversation> [--wait seconds] <question>
                                ask another conversation and wait for its shifu reply; if it comes late, the answer is sent to your conversation
   shifu reply <question id> <answer>
@@ -94,6 +96,7 @@ fn subcommand_usage(cmd: &str) -> Option<&'static str> {
         "resume" => shifu::lang::tr("用法: shifu resume <对话名>\n  恢复进程已退出的桌面会话", "usage: shifu resume <conversation>\n  resume a desktop session whose process has exited"),
         "inbox" => shifu::lang::tr("用法: shifu inbox <对话名> [消息ID] [--cancel]", "usage: shifu inbox <conversation> [message id] [--cancel]"),
         "act" => shifu::lang::tr("用法: shifu act jump|right|below|own|even|finder|resume|close <名字> [页]", "usage: shifu act jump|right|below|own|even|finder|resume|close <name> [page]"),
+        "sign" | "signs" => shifu::sign::usage(),
         "status" => shifu::lang::tr("用法: shifu status [--json]", "usage: shifu status [--json]"),
         "ask" => shifu::lang::tr("用法: shifu ask <对话> [--wait 秒] <问题>", "usage: shifu ask <conversation> [--wait seconds] <question>"),
         "reply" => shifu::lang::tr("用法: shifu reply <提问编号> <答复>", "usage: shifu reply <question id> <answer>"),
@@ -124,7 +127,19 @@ fn choose_home(args: &[String]) {
         let app = std::path::Path::new(&std::env::var_os("HOME").unwrap_or_default()).join(".shifu/app");
         app.join("settings.json").is_file() || app.join(shifu::lang::SYSTEM_LANGUAGE_FILE).is_file()
     };
-    if APP_COMMANDS.contains(&cmd) || (cmd == "computer" && app_installed()) {
+    if matches!(cmd, "sign" | "signs") && std::env::var_os("SHIFU_HOME").is_none_or(|home| home.is_empty()) {
+        let workbench = std::path::PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join(".shifu");
+        if shifu::sign::caller_in_workbench(&workbench) {
+            // SAFETY: at CLI startup only this thread reads the environment. The probe’s pipe readers
+            // only drain already-open file descriptors.
+            unsafe {
+                std::env::set_var("SHIFU_HOME", workbench);
+                std::env::set_var("SHIFU_SOCKET", "shifu");
+            }
+            return;
+        }
+    }
+    if matches!(cmd, "sign" | "signs") || APP_COMMANDS.contains(&cmd) || (cmd == "computer" && app_installed()) {
         bridge::default_to_app();
     }
 }
@@ -154,6 +169,8 @@ fn dispatch(args: &[String]) -> Result<(), String> {
         Some("workspace") => shifu::workspace::run(&args[1..]),
         Some("tally") => commands::cmd_tally(),
         Some("act") => commands::cmd_act(&args[1..]),
+        Some("sign") => shifu::sign::cmd_sign(&args[1..]),
+        Some("signs") => shifu::sign::cmd_signs(&args[1..]),
         Some("status") => {
             bridge::cmd_status(&args[1..])
         }
