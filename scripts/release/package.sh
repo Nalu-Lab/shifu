@@ -176,6 +176,8 @@ for doc in AUTOPILOT BROWSER-USE BUILD-CACHE COMPUTER-USE INSTALL INSTALL.zh-CN 
 done
 for lang in zh-CN en; do sed "s/{{VERSION}}/$version/g" "$root/scripts/release/INSTALL.$lang.md" > "$pkg/INSTALL.$lang.md"; done
 cp "$root/LICENSE" "$root/THIRD_PARTY_NOTICES.md" "$pkg/"
+# Links to files the package leaves out (the READMEs, guides not listed above) go to this tag on GitHub.
+python3 "$root/scripts/release/relink-docs.py" "$pkg" "$tag"
 
 commit=$(git -C "$root" rev-parse HEAD)
 signature=ad-hoc

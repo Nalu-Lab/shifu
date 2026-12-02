@@ -13,6 +13,7 @@ install -m 755 "$project_root/remote/target/release/shifu-remote" "$stage/bin/sh
 cp -R "$project_root/remote/web-dist" "$stage/web"
 cp "$project_root/scripts/install-remote.sh" "$stage/install.sh"
 cp "$project_root/docs/REMOTE-RELAY.zh-CN.md" "$stage/使用说明.md"
+python3 "$project_root/scripts/release/relink-docs.py" "$stage" main "使用说明.md=docs/REMOTE-RELAY.zh-CN.md"
 printf '%s\n' "$(uname -s)-$(uname -m)" > "$stage/PLATFORM"
 archive="$project_root/target/remote-distribution/shifu-remote-macos-$(uname -m)-$(date +%Y%m%d-%H%M%S).tar.gz"
 tar -czf "$archive" -C "$stage" .
