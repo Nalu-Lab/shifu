@@ -1,0 +1,2 @@
+- 项目经理和每日分析的默认说明现在跟随桌面语言，同时保留已编辑的角色文件。英文每日分析也能识别原有的中文定时请求。
+- Project Manager and Daily Analysis instructions now follow the desktop language and preserve edited role files. Daily Analysis accepts English requests and existing Chinese scheduled prompts.
