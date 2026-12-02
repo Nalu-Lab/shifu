@@ -1248,6 +1248,7 @@ dependencies = [
 name = "shifu"
 version = "0.4.15"
 dependencies = [
+ "cc",
  "libc",
  "ratatui",
  "serde",

@@ -375,7 +375,13 @@ pub fn cmd_status(args: &[String]) -> Res<()> {
         Some("--json") => serde_json::to_string_pretty(&measured()).map_err(|e| e.to_string())?,
         Some(TERMINAL_PART_ARG) => serde_json::to_string(&terminal_report()).map_err(|e| e.to_string())?,
         None => {
-            let text = status_text_with_terminal(&measured(), &terminal_part(), now_secs());
+            let rows = measured();
+            let mut text = status_text_with_terminal(&rows, &terminal_part(), now_secs());
+            match crate::sign::status_section(&shifu_home(), &rows) {
+                Ok(signs) if !signs.is_empty() => text.push_str(&format!("\n\n{signs}")),
+                Err(e) => text.push_str(&crate::trf!("\n\n签字不可读：{e}", "\n\nSign-offs unavailable: {e}")),
+                _ => {}
+            }
             // The Mac's memory only when it is tight, so a calm Mac's status stays as short as before.
             let host = crate::memory::Host::read();
             if host.pressure == crate::memory::Pressure::Normal { text } else { format!("{text}\n\n{}", host.summary()) }

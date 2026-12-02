@@ -14,6 +14,7 @@ const USAGE: &str = "shifu — 多 agent 终端工作台
   shifu status [--json]        Shifu 应用里每个对话在干什么、等了多久、在等什么、最后一句
   shifu tell <对话> [--from 谁] <话>
                                往停着的对话发消息；加 --queue --id <ID> 可向原会话排队追加
+  shifu sign … / shifu signs   记录、查看任务签字
   shifu ask <对话> [--wait 秒] <问题>
                                问另一个对话并等它用 shifu reply 回答；等不到时答复自动送回你的对话
   shifu reply <提问编号> <答复>   回答别的对话用 shifu ask 问你的问题
@@ -50,6 +51,7 @@ usage:
   shifu status [--json]        what each conversation in the Shifu app is doing, how long it has waited, what for, its last line
   shifu tell <conversation> [--from who] <message>
                                send a message to a conversation that has stopped; add --queue --id <ID> to queue it for that session
+  shifu sign … / shifu signs   record and list task sign-offs
   shifu ask <conversation> [--wait seconds] <question>
                                ask another conversation and wait for its shifu reply; if it comes late, the answer is sent to your conversation
   shifu reply <question id> <answer>
@@ -92,6 +94,7 @@ fn subcommand_usage(cmd: &str) -> Option<&'static str> {
         "resume" => shifu::lang::tr("用法: shifu resume <对话名>\n  恢复进程已退出的桌面会话", "usage: shifu resume <conversation>\n  resume a desktop session whose process has exited"),
         "inbox" => shifu::lang::tr("用法: shifu inbox <对话名> [消息ID] [--cancel]", "usage: shifu inbox <conversation> [message id] [--cancel]"),
         "act" => shifu::lang::tr("用法: shifu act jump|right|below|own|even|finder|resume|close <名字> [页]", "usage: shifu act jump|right|below|own|even|finder|resume|close <name> [page]"),
+        "sign" | "signs" => shifu::sign::usage(),
         "status" => shifu::lang::tr("用法: shifu status [--json]", "usage: shifu status [--json]"),
         "ask" => shifu::lang::tr("用法: shifu ask <对话> [--wait 秒] <问题>", "usage: shifu ask <conversation> [--wait seconds] <question>"),
         "reply" => shifu::lang::tr("用法: shifu reply <提问编号> <答复>", "usage: shifu reply <question id> <answer>"),
@@ -108,7 +111,7 @@ fn wants_help(args: &[String]) -> bool {
 /// Commands that work on the desktop app's conversations and settings. They choose its home before anything else,
 /// in particular before any text is put into a language: `shifu::lang` decides once, from the home in effect, so
 /// the app's own language choice counts.
-const APP_COMMANDS: [&str; 9] = ["agents", "status", "tell", "resume", "inbox", "ask", "reply", "read", "remote"];
+const APP_COMMANDS: [&str; 11] = ["sign", "signs", "agents", "status", "tell", "resume", "inbox", "ask", "reply", "read", "remote"];
 
 /// Picks the home for this run, once, at the real entry point (it sets environment variables, which is only safe
 /// while the process is single-threaded; `dispatch` itself never does, so tests can call it). App commands use the
@@ -151,6 +154,8 @@ fn dispatch(args: &[String]) -> Result<(), String> {
         Some("workspace") => shifu::workspace::run(&args[1..]),
         Some("tally") => commands::cmd_tally(),
         Some("act") => commands::cmd_act(&args[1..]),
+        Some("sign") => shifu::sign::cmd_sign(&args[1..]),
+        Some("signs") => shifu::sign::cmd_signs(&args[1..]),
         Some("status") => {
             bridge::cmd_status(&args[1..])
         }

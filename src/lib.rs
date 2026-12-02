@@ -27,6 +27,7 @@ pub mod node_runtime;
 pub mod remote;
 pub mod sidebar;
 pub mod status;
+pub mod sign;
 pub mod supervision;
 pub mod stepfun;
 pub mod subprocess;

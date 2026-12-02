@@ -1,0 +1,141 @@
+//! Sign from a process launched inside a real isolated tmux pane. Its child's environment is not proof of authorship.
+use std::{
+    fs,
+    path::{Path, PathBuf},
+    process::Command,
+    time::{Duration, Instant},
+};
+
+#[test]
+fn sign_from_pane() {
+    let Some(dir) = std::env::var_os("SHIFU_TEST_SIGN_WORKER") else {
+        return;
+    };
+    let dir = PathBuf::from(dir);
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while !dir.join("go").exists() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let binary = env!("CARGO_BIN_EXE_shifu");
+    let run = |args: &[&str]| {
+        Command::new(binary)
+            .args(args)
+            .env("SHIFU_TMUX", "/does/not/exist")
+            .env("SHIFU_SOCKET", "unrelated")
+            .env("SHIFU_ID", "wrong")
+            .output()
+            .unwrap()
+    };
+    let master = run(&["sign", "--master", "--task", "t-mine", "checked"]);
+    assert!(!master.status.success());
+    let invalid = run(&["sign", "--task", "t-other", "checked"]);
+    let valid = run(&[
+        "sign", "--task", "t-mine", "--commit", "12abcde", "Checked", "the", "game",
+    ]);
+    fs::write(
+        dir.join("result"),
+        format!(
+            "{} {} {}",
+            invalid.status.success(),
+            valid.status.success(),
+            String::from_utf8_lossy(&valid.stderr)
+        ),
+    )
+    .unwrap();
+}
+
+#[test]
+fn only_the_verified_pane_can_sign_its_task_and_display_the_result() {
+    let root = std::env::temp_dir().join(format!("shifu-sign-live-{}", std::process::id()));
+    fs::create_dir_all(root.join("agents")).unwrap();
+    let bin = env!("CARGO_BIN_EXE_shifu");
+    let tmux = shifu::tmux::find_tmux_bin()
+        .canonicalize()
+        .or_else(|_| {
+            let path = std::env::var("PATH").unwrap();
+            shifu::clis::find_program(&path, &["tmux"])
+                .ok_or(std::io::Error::from(std::io::ErrorKind::NotFound))
+        })
+        .unwrap();
+    let socket = root.join("server");
+    let out = Command::new(&tmux)
+        .arg("-S")
+        .arg(&socket)
+        .args([
+            "-f",
+            "/dev/null",
+            "new-session",
+            "-d",
+            "-P",
+            "-F",
+            "#{pane_id} #{window_id}",
+            "-e",
+            "SHIFU_ID=worker",
+        ])
+        .arg("-e")
+        .arg(format!("SHIFU_TEST_SIGN_WORKER={}", root.display()))
+        .arg("-e")
+        .arg(format!("SHIFU_HOME={}", root.display()))
+        .arg(std::env::current_exe().unwrap())
+        .args(["--exact", "sign_from_pane", "--nocapture"])
+        .output()
+        .unwrap();
+    struct Server<'a>(&'a Path, &'a Path);
+    impl Drop for Server<'_> {
+        fn drop(&mut self) {
+            let _ = Command::new(self.0)
+                .arg("-S")
+                .arg(self.1)
+                .arg("kill-server")
+                .output();
+        }
+    }
+    let _server = Server(&tmux, &socket);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let ids = String::from_utf8(out.stdout).unwrap();
+    let (pane, window) = ids.trim().split_once(' ').unwrap();
+    fs::write(
+        root.join("tmux-origin.json"),
+        serde_json::to_vec(&(&tmux, &socket)).unwrap(),
+    )
+    .unwrap();
+    fs::write(root.join("agents/worker.json"),serde_json::to_vec(&serde_json::json!({
+        "name":"worker","kind":"other","command":"worker","cwd":"/tmp","created_at":1,"status":"idle","status_since":1,"pane_id":pane,"window_id":window
+    })).unwrap()).unwrap();
+    fs::write(root.join("tasks.json"),r#"{"tasks":[{"id":"t-mine","name":"Game","auto_name":false,"agents":["worker"]},{"id":"t-other","name":"Other","auto_name":false,"agents":["wrong"]}]}"#).unwrap();
+    let external = Command::new(bin)
+        .env("SHIFU_HOME", &root)
+        .env("SHIFU_ID", "worker")
+        .args(["sign", "--task", "t-mine", "checked"])
+        .output()
+        .unwrap();
+    assert!(!external.status.success());
+    fs::write(root.join("go"), "").unwrap();
+    let end = Instant::now() + Duration::from_secs(20);
+    while !root.join("result").exists() && Instant::now() < end {
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let result = fs::read_to_string(root.join("result")).unwrap();
+    assert!(result.starts_with("false true "), "{result}");
+    let report = Command::new(bin)
+        .env("SHIFU_HOME", &root)
+        .args(["signs", "Game"])
+        .output()
+        .unwrap();
+    assert!(report.status.success());
+    let text = String::from_utf8(report.stdout).unwrap();
+    assert!(
+        text.contains("worker") && text.contains("Checked the game") && text.contains("@12abcde")
+    );
+    let extra = Command::new(bin)
+        .env("SHIFU_HOME", &root)
+        .args(["signs", "Game", "extra"])
+        .output()
+        .unwrap();
+    assert!(!extra.status.success());
+    fs::remove_dir_all(root).unwrap();
+}

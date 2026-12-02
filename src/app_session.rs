@@ -99,16 +99,21 @@ pub(crate) fn read_bounded_record(path: &Path, limit: usize, too_large: &'static
 /// Publish one complete version, even when multiple threads save in the same directory. A reader sees the old
 /// file or the new one, never part of one. An existing file keeps its mode.
 pub fn write_atomic(dest: &Path, text: &str) -> Result<(), String> {
-    write_atomic_mode(dest, text, None)
+    write_atomic_mode(dest, text, None, false)
 }
 
 /// `write_atomic` for a file only its owner may read (credentials): the new version is `0600` from its first byte,
 /// whatever mode the old one had.
 pub fn write_atomic_private(dest: &Path, text: &str) -> Result<(), String> {
-    write_atomic_mode(dest, text, Some(0o600))
+    write_atomic_mode(dest, text, Some(0o600), false)
 }
 
-fn write_atomic_mode(dest: &Path, text: &str, forced: Option<u32>) -> Result<(), String> {
+/// Sync the private record and its directory before acknowledging a durable decision.
+pub(crate) fn write_durable_private(dest: &Path, text: &str) -> Result<(), String> {
+    write_atomic_mode(dest, text, Some(0o600), true)
+}
+
+fn write_atomic_mode(dest: &Path, text: &str, forced: Option<u32>, durable: bool) -> Result<(), String> {
     use std::fs::{self, OpenOptions, Permissions};
     use std::io::{ErrorKind, Write};
     use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
@@ -142,8 +147,11 @@ fn write_atomic_mode(dest: &Path, text: &str, forced: Option<u32>) -> Result<(),
         if let Some(mode) = mode {
             file.set_permissions(Permissions::from_mode(mode))?;
         }
+        if durable { file.sync_all()?; }
         drop(file);
-        fs::rename(&tmp, dest)
+        fs::rename(&tmp, dest)?;
+        if durable { fs::File::open(parent)?.sync_all()?; }
+        Ok::<(), std::io::Error>(())
     })();
     if result.is_err() {
         let _ = fs::remove_file(&tmp);
