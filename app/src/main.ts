@@ -58,7 +58,11 @@ import {
   setBeforeAgentStart,
   setupRun,
   uiChinese,
+  languageGet,
+  languageSet,
 } from "./api";
+import { handleLanguageMenu, initLanguage } from "./language";
+import { routeMenu } from "./menuroute";
 import { setChinese, tr } from "./i18n";
 import { baselineSeen } from "./attention";
 import { agentLabel, type AgentView } from "./format";
@@ -122,8 +126,9 @@ import type { DockviewGroupPanel } from "dockview";
 async function main() {
   // A fresh install is asked how agents may act before the first one starts (permissions.ts).
   setBeforeAgentStart(ensurePermissionsChosen);
-  // The first-run screens, the new-task form and the empty page follow the system language (i18n.ts).
+  // The page follows the language chosen in Shifu → Language, else the Mac's (i18n.ts, language.ts).
   setChinese(await uiChinese().catch(() => true));
+  initLanguage(await languageGet().catch(() => "system" as const));
   applyStoredTheme();
   applyStoredFontSizes();
   // The picker uses last launch's list until this answers (a couple of seconds).
@@ -660,8 +665,13 @@ async function main() {
   await listen<string>("notify-error", ({ payload }) => reportError(payload));
 
   // Cmd+N / Cmd+T / Cmd+W / Cmd+J / Cmd+O come from the native menu (the default Cmd+W would close the window).
-  await listen<string>("menu", ({ payload }) => {
-    if (handleRemoteControlMenu(payload)) return;
+  // Shifu → Language is saved whatever is in front, even the remote controller (menuroute.ts); when the window needs a
+  // restart to show it, the Appearance panel says so and offers the restart.
+  const languageMenu = (payload: string) => handleLanguageMenu(payload, languageSet, () => {
+    if (!document.querySelector(".theme-pop")) showAppearancePopover(sidebar.newButton);
+  }, reportError);
+  await listen<string>("menu", ({ payload }) => routeMenu(payload, { app: languageMenu, remote: handleRemoteControlMenu, workspace: workspaceMenu }));
+  function workspaceMenu(payload: string): void {
     closeMenu();
     if (payload === "new-task") requestNewTask(sidebar.newButton);
     else if (payload === "new")
@@ -690,7 +700,7 @@ async function main() {
       const first = getWaitingList()[0];
       if (first) void focusAgent(first.task.id, first.agent.name).catch(reportError);
     }
-  });
+  }
 }
 
 main().catch((e) => {

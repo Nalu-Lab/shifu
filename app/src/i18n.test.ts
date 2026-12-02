@@ -16,6 +16,7 @@ const DATA: { file: string; texts: string[]; why: string }[] = [
   { file: "attacherror.ts", texts: ["会话还未接回", "会话窗格已经改变", " 失败: "], why: "backend error wording, matched" },
   { file: "limits.ts", texts: ["周日", "周一", "周二", "周三", "周四", "周五", "周六"], why: "weekday names of the Chinese date format" },
   { file: "limitsbar.ts", texts: ["7天", "周", "本周", "5小时", "30天", "月"], why: "window labels as the backend sends them, matched and shortened" },
+  { file: "language.ts", texts: ["中文"], why: "a language's own name, the same in both languages" },
   { file: "links.ts", texts: [], why: "patterns that find paths in agent output (full-width punctuation ends a path)" },
   { file: "progress.ts", texts: ["# 终点\n\n\n# 重点\n\n\n# 清单\n\n\n# 记录\n\n", "终点", "重点", "记录", "正在做", "下一步", "停在这", "卡住"], why: "task file headings and row tag keys; shown through tr()" },
 ];

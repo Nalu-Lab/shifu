@@ -299,8 +299,11 @@ pub fn save_permissions(perms: Permissions) -> Result<(), String> {
 }
 
 fn save_permissions_in(path: &std::path::Path, perms: Permissions) -> Result<(), String> {
-    save_setting_in(path, "agent_permissions", serde_json::to_value(perms).map_err(|e| e.to_string())?)?;
-    remove_setting_in(path, ASK_KEY)
+    let value = serde_json::to_value(perms).map_err(|e| e.to_string())?;
+    edit_settings_in(path, |settings| {
+        settings.insert("agent_permissions".into(), value);
+        settings.remove(ASK_KEY);
+    })
 }
 
 /// Whether the app's first-run guide was finished or skipped (`guide_done` in the same file). Not set: show it
@@ -322,29 +325,46 @@ pub fn save_guide_done() -> Result<(), String> {
 }
 
 /// Sets one key of settings.json, keeping the others.
-fn save_setting_in(path: &std::path::Path, key: &str, value: Value) -> Result<(), String> {
-    if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir).map_err(|e| format!("create {} failed: {e}", dir.display()))?;
-    }
-    let mut settings = std::fs::read_to_string(path)
-        .ok()
-        .and_then(|text| serde_json::from_str::<Value>(&text).ok())
-        .filter(Value::is_object)
-        .unwrap_or_else(|| json!({}));
-    settings[key] = value;
-    let text = serde_json::to_string_pretty(&settings).map_err(|e| e.to_string())?;
-    crate::app_session::write_atomic(path, &text)
+pub(crate) fn save_setting_in(path: &std::path::Path, key: &str, value: Value) -> Result<(), String> {
+    edit_settings_in(path, |settings| {
+        settings.insert(key.to_string(), value);
+    })
 }
 
 /// Takes one key out of settings.json, keeping the others; nothing to do when it is not there.
-fn remove_setting_in(path: &std::path::Path, key: &str) -> Result<(), String> {
-    let Some(mut settings) = std::fs::read_to_string(path).ok().and_then(|text| serde_json::from_str::<Value>(&text).ok()) else {
-        return Ok(());
+pub(crate) fn remove_setting_in(path: &std::path::Path, key: &str) -> Result<(), String> {
+    edit_settings_in(path, |settings| {
+        settings.remove(key);
+    })
+}
+
+/// Every change to settings.json goes through here: the app's menu, the permission question, the first-run guide
+/// and the CLI may write it at the same moment from different processes, and each rewrites the whole file, so the
+/// read, the edit and the replacement happen under one lock (`.settings.lock` beside it, hidden so it does not
+/// count as an earlier version's use in `used_before`). Only a missing file counts as empty: a file that cannot be
+/// read, is not JSON or is not an object is left as it is and the error is returned, so a change never wipes the
+/// person's other settings. Nothing is written when nothing changed.
+fn edit_settings_in(path: &std::path::Path, edit: impl FnOnce(&mut serde_json::Map<String, Value>)) -> Result<(), String> {
+    let dir = path.parent().ok_or_else(|| format!("{} has no folder", path.display()))?;
+    std::fs::create_dir_all(dir).map_err(|e| format!("create {} failed: {e}", dir.display()))?;
+    let lock = std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(dir.join(".settings.lock"))
+        .map_err(|e| format!("opening the lock of {} failed: {e}", path.display()))?;
+    lock.lock().map_err(|e| format!("locking {} failed: {e}", path.display()))?;
+    let mut settings = match std::fs::read_to_string(path) {
+        Ok(text) => match serde_json::from_str::<Value>(&text) {
+            Ok(Value::Object(map)) => map,
+            Ok(_) => return Err(format!("{} is not a JSON object; left unchanged", path.display())),
+            Err(e) => return Err(format!("{} is not valid JSON ({e}); left unchanged", path.display())),
+        },
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => serde_json::Map::new(),
+        Err(e) => return Err(format!("reading {} failed ({e}); left unchanged", path.display())),
     };
-    if settings.as_object_mut().and_then(|o| o.remove(key)).is_none() {
+    let before = settings.clone();
+    edit(&mut settings);
+    if settings == before {
         return Ok(());
     }
-    let text = serde_json::to_string_pretty(&settings).map_err(|e| e.to_string())?;
+    let text = serde_json::to_string_pretty(&Value::Object(settings)).map_err(|e| e.to_string())?;
     crate::app_session::write_atomic(path, &text)
 }
 
@@ -675,6 +695,66 @@ mod tests {
         std::fs::remove_file(&path).unwrap();
         std::fs::create_dir(&path).unwrap();
         assert_eq!(settle_permissions_in(&home), Some(Permissions::Own));
+        std::fs::remove_dir_all(&home).unwrap();
+    }
+
+    #[test]
+    fn a_settings_file_that_cannot_be_read_is_never_replaced() {
+        use std::os::unix::fs::PermissionsExt;
+        let home = temp_home("unreadable-write");
+        std::fs::create_dir_all(&home).unwrap();
+        let path = home.join("settings.json");
+        type Writer<'a> = &'a dyn Fn() -> Result<(), String>;
+        let writers: [(&str, Writer); 5] = [
+            ("language en", &|| crate::lang::save_choice(&home, crate::lang::Choice::English)),
+            ("language follows the Mac", &|| crate::lang::save_choice(&home, crate::lang::Choice::Mac)),
+            ("permissions", &|| save_permissions_in(&path, Permissions::Bypass)),
+            ("guide_done", &|| save_setting_in(&path, "guide_done", json!(true))),
+            ("remove", &|| remove_setting_in(&path, ASK_KEY)),
+        ];
+        for text in ["not json", "", "[]", "null", r#"{"agent_permissions": "own""#] {
+            for (name, write) in &writers {
+                std::fs::write(&path, text).unwrap();
+                assert!(write().is_err(), "{name} on {text:?} reports the error");
+                assert_eq!(std::fs::read_to_string(&path).unwrap(), text, "{name} leaves {text:?} as it was");
+            }
+        }
+        let valid = r#"{"agent_permissions": "own", "permissions_ask": true}"#;
+        for (name, write) in &writers {
+            std::fs::write(&path, valid).unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o200)).unwrap();
+            let unreadable = std::fs::read_to_string(&path).is_err();
+            let result = write();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+            if unreadable {
+                assert!(result.is_err(), "{name} on a write-only file reports the error");
+                assert_eq!(std::fs::read_to_string(&path).unwrap(), valid, "{name} keeps a write-only file");
+            }
+        }
+        std::fs::remove_file(&path).unwrap();
+        save_setting_in(&path, "guide_done", json!(true)).expect("a missing file counts as empty");
+        assert_eq!(settings(&home), json!({"guide_done": true}));
+        std::fs::remove_dir_all(&home).unwrap();
+    }
+
+    #[test]
+    fn writers_running_at_once_keep_each_other_s_changes() {
+        let home = temp_home("concurrent");
+        std::fs::create_dir_all(&home).unwrap();
+        let path = home.join("settings.json");
+        for round in 0..60 {
+            std::fs::write(&path, r#"{"other": 1}"#).unwrap();
+            let start = std::sync::Barrier::new(3);
+            std::thread::scope(|s| {
+                s.spawn(|| { start.wait(); crate::lang::save_choice(&home, crate::lang::Choice::English).unwrap() });
+                s.spawn(|| { start.wait(); save_permissions_in(&path, Permissions::Bypass).unwrap() });
+                s.spawn(|| { start.wait(); save_setting_in(&path, "guide_done", json!(true)).unwrap() });
+            });
+            assert_eq!(settings(&home), json!({"other": 1, "language": "en", "agent_permissions": "bypass", "guide_done": true}), "round {round}");
+        }
+        std::fs::remove_file(&path).unwrap();
+        assert!(home.join(".settings.lock").is_file());
+        assert!(!used_before(&home), "the hidden lock file does not count as an earlier version's use");
         std::fs::remove_dir_all(&home).unwrap();
     }
 

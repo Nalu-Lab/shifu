@@ -1,6 +1,7 @@
-//! The gateway speaks the language the `shifu` CLI chose (`shifu::lang`): settings.json `language`, then the Mac's
-//! language the app recorded in `system-language`, else Chinese. `run` calls `shifu::bridge::default_to_app` before
-//! anything is said, so with SHIFU_HOME unset the app's home decides, as it does for `shifu` itself.
+//! The gateway speaks the language the `shifu` CLI chose (`shifu::lang`, which writes down the precedence): the
+//! choice made in the app (Shifu → Language), else the Mac's language, else Chinese. `run` calls
+//! `shifu::bridge::default_to_app` before anything is said, so with SHIFU_HOME unset the app's home decides, as it
+//! does for `shifu` itself. The language is decided when the gateway starts: a running one keeps it until it restarts.
 //!
 //! Only what people read is translated; JSON keys, status codes and protocol values stay as they are. Unit tests
 //! here always get Chinese, the language their expectations are written in: `cfg!(test)` in `shifu::lang` covers
