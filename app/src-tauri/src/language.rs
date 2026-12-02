@@ -21,6 +21,11 @@ pub fn checks(choice: Choice) -> [(&'static str, bool); 3] {
     ITEMS.map(|(id, c)| (id, c == choice))
 }
 
+/// The choice the menu shows after a save: the saved one, else (the save failed) the one it showed before.
+fn shown_after(shown: Choice, saved: Option<Choice>) -> Choice {
+    saved.unwrap_or(shown)
+}
+
 /// The label of each item. A language's own name stays the same in either language, as macOS writes them.
 fn label(choice: Choice, chinese: bool) -> &'static str {
     match choice {
@@ -31,8 +36,11 @@ fn label(choice: Choice, chinese: bool) -> &'static str {
     }
 }
 
-/// The items of the menu, kept so a choice made anywhere moves the checkmark.
-struct LanguageMenu(Vec<(Choice, CheckMenuItem<Wry>)>);
+/// The items of the menu, kept so a choice made anywhere moves the checkmark, and the choice they show.
+struct LanguageMenu {
+    items: Vec<(Choice, CheckMenuItem<Wry>)>,
+    shown: std::sync::Mutex<Choice>,
+}
 
 /// Shifu → Language (语言), with a checkmark on the stored choice.
 pub fn submenu(app: &AppHandle, chinese: bool) -> tauri::Result<Submenu<Wry>> {
@@ -46,13 +54,17 @@ pub fn submenu(app: &AppHandle, chinese: bool) -> tauri::Result<Submenu<Wry>> {
         menu = menu.item(item);
     }
     let built = menu.build()?;
-    app.manage(LanguageMenu(items));
+    app.manage(LanguageMenu { items, shown: std::sync::Mutex::new(choice) });
     Ok(built)
 }
 
-fn mark(app: &AppHandle, choice: Choice) {
+/// Puts the checkmark on the saved choice; `None` (nothing saved) puts it back where it was.
+fn mark(app: &AppHandle, saved: Option<Choice>) {
     let Some(menu) = app.try_state::<LanguageMenu>() else { return };
-    for (c, item) in &menu.0 {
+    let mut shown = menu.shown.lock().unwrap_or_else(|e| e.into_inner());
+    let choice = shown_after(*shown, saved);
+    *shown = choice;
+    for (c, item) in &menu.items {
         if let Err(e) = item.set_checked(*c == choice) {
             eprintln!("shifu-app: language menu: {e}");
         }
@@ -70,8 +82,9 @@ pub fn language_get(cfg: State<Config>) -> &'static str {
 pub fn language_set(app: AppHandle, cfg: State<Config>, choice: String) -> Result<bool, String> {
     let choice = Choice::parse(&choice).ok_or_else(|| format!("unknown language {choice:?}"))?;
     let saved = shifu::lang::save_choice(&cfg.home, choice);
-    // A click on a checked item unticks it on macOS: put the marks back on the stored choice either way.
-    mark(&app, if saved.is_ok() { choice } else { shifu::lang::choice_in(&cfg.home) });
+    // macOS ticks or unticks a clicked item itself: the marks go back on the stored choice either way, and a
+    // failed save (settings.json unreadable, left as it was) leaves the previous choice ticked.
+    mark(&app, saved.is_ok().then_some(choice));
     saved?;
     Ok(chinese_for(choice, crate::preferred_language().as_deref()))
 }
@@ -94,6 +107,12 @@ mod tests {
         for (id, choice) in ITEMS {
             assert_eq!(Some(choice), Choice::parse(id.trim_start_matches("language-")), "the page sends the item's id without its prefix");
         }
+    }
+
+    #[test]
+    fn a_failed_save_keeps_the_checkmark_where_it_was() {
+        assert_eq!(checks(shown_after(Choice::English, None)), checks(Choice::English));
+        assert_eq!(checks(shown_after(Choice::English, Some(Choice::Chinese))), checks(Choice::Chinese));
     }
 
     #[test]

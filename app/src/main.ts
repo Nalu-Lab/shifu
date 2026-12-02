@@ -61,7 +61,8 @@ import {
   languageGet,
   languageSet,
 } from "./api";
-import { LANGUAGE_MENU, chooseLanguage, initLanguage } from "./language";
+import { handleLanguageMenu, initLanguage } from "./language";
+import { routeMenu } from "./menuroute";
 import { setChinese, tr } from "./i18n";
 import { baselineSeen } from "./attention";
 import { agentLabel, type AgentView } from "./format";
@@ -664,8 +665,13 @@ async function main() {
   await listen<string>("notify-error", ({ payload }) => reportError(payload));
 
   // Cmd+N / Cmd+T / Cmd+W / Cmd+J / Cmd+O come from the native menu (the default Cmd+W would close the window).
-  await listen<string>("menu", ({ payload }) => {
-    if (handleRemoteControlMenu(payload)) return;
+  // Shifu → Language is saved whatever is in front, even the remote controller (menuroute.ts); when the window needs a
+  // restart to show it, the Appearance panel says so and offers the restart.
+  const languageMenu = (payload: string) => handleLanguageMenu(payload, languageSet, () => {
+    if (!document.querySelector(".theme-pop")) showAppearancePopover(sidebar.newButton);
+  }, reportError);
+  await listen<string>("menu", ({ payload }) => routeMenu(payload, { app: languageMenu, remote: handleRemoteControlMenu, workspace: workspaceMenu }));
+  function workspaceMenu(payload: string): void {
     closeMenu();
     if (payload === "new-task") requestNewTask(sidebar.newButton);
     else if (payload === "new")
@@ -684,13 +690,6 @@ async function main() {
     else if (payload === "sidebar-font-default") stepSidebar(0);
     else if (payload === "search") focusSearch();
     else if (payload === "appearance") showAppearancePopover(sidebar.newButton);
-    else if (Object.hasOwn(LANGUAGE_MENU, payload)) {
-      // Shifu → Language: stored at once; when the window needs a restart to show it, the Appearance panel says so
-      // and offers the restart.
-      void chooseLanguage(LANGUAGE_MENU[payload], languageSet)
-        .then((restart) => { if (restart && !document.querySelector(".theme-pop")) showAppearancePopover(sidebar.newButton); })
-        .catch(reportError);
-    }
     else if (payload === "check-update") checkForUpdates();
     else if (payload === "setup-check") {
       void refreshClis().catch(reportError);
@@ -701,7 +700,7 @@ async function main() {
       const first = getWaitingList()[0];
       if (first) void focusAgent(first.task.id, first.agent.name).catch(reportError);
     }
-  });
+  }
 }
 
 main().catch((e) => {

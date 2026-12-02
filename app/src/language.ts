@@ -48,6 +48,20 @@ export async function chooseLanguage(choice: LanguageChoice, save: (choice: Lang
   return restartPending();
 }
 
+/** Shifu → Language: stores the choice whatever is in front; `restart` runs when the window needs a restart to show
+ *  it, `failed` gets a failed save (the old choice stays, and the backend puts the menu's checkmark back). Whether
+ *  `payload` was a Language item. */
+export function handleLanguageMenu(
+  payload: string,
+  save: (choice: LanguageChoice) => Promise<boolean>,
+  restart: () => void,
+  failed: (error: unknown) => void = () => {},
+): boolean {
+  if (!Object.hasOwn(LANGUAGE_MENU, payload)) return false;
+  void chooseLanguage(LANGUAGE_MENU[payload], save).then((needed) => { if (needed) restart(); }, failed);
+  return true;
+}
+
 /** What the panel says while a restart is pending. */
 export const restartHint = (): string =>
   tr("新语言在 Shifu 重启后用于窗口、菜单和通知；Agent 对话在 tmux 里继续运行，重启后照常接上。命令行和新开的对话已经用上了。",
