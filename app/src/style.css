@@ -3090,6 +3090,13 @@ body.fullscreen.side-hidden .under-lights .dv-tabs-and-actions-container {
   padding-top: 4px;
 }
 
+.guide-why {
+  margin-right: auto;
+  align-self: center;
+  color: var(--text-3);
+  font-size: 12px;
+}
+
 .guide-scan .guide-step-title {
   margin-bottom: -6px;
 }
