@@ -86,12 +86,28 @@ export function placesText(left: readonly string[]): string {
 /** The button that looks through the guarded folders: it names every folder it opens, since each one makes macOS ask. */
 export const searchLabel = (left: readonly string[]): string => tr(`查找${placesText(left)}`, `Search ${placesText(left)}`);
 
-/** Shown when the scan found nothing: says so, and what to do next (the buttons are just below). */
-export function emptyProjectsText(left: readonly string[]): string {
-  return left.length > 0
-    ? tr(`常用代码文件夹里没找到项目。可以查找${placesText(left)}，或选一个文件夹。`, `No projects in the usual code folders. Search ${placesText(left)}, or choose a folder.`)
+/** Shown when the scan found nothing: says so, and what to do next (the buttons are just below). A `partial` scan
+ *  ran out of time with folders left (projectscan.rs), so it does not say nothing is there. */
+export function emptyProjectsText(left: readonly string[], partial = false): string {
+  const next = left.length > 0 ? tr(`可以查找${placesText(left)}，或选一个文件夹。`, `Search ${placesText(left)}, or choose a folder.`) : null;
+  if (partial) {
+    return tr("查找没找完就停了，还没找到项目。", "The search stopped before it finished, with no projects found yet. ") + (next ?? tr("选一个文件夹开始。", "Choose a folder to start."));
+  }
+  return next
+    ? tr("常用代码文件夹里没找到项目。", "No projects in the usual code folders. ") + next
     : tr("没找到项目。选一个文件夹开始。", "No projects found. Choose a folder to start.");
 }
+
+/** Under a list from a scan that ran out of time: there may be more than what is listed. */
+export const partialNote = (): string => tr("查找没找完就停了，可能还有没列出的项目。", "The search stopped early; some projects may not be listed.");
+
+/** The line under the title: what Shifu does and what 开始 does. Whether an agent asks before acting is up to its own
+ *  settings (permissions.ts, 「按 Agent 自己的设置」; Pi never asks), so it promises no prompt. */
+export const guideLead = (): string =>
+  tr(
+    "Shifu 在你的项目里运行编程 Agent。「开始」用选中的 Agent 打开勾选的项目，何时问你由各 Agent 自己的设置决定；以后都能改。",
+    "Shifu runs coding agents in your projects. Start opens the ticked project with the chosen agent; each agent's own settings decide when it asks you. You can change all of this later.",
+  );
 
 /** Creates one task per folder with `kind`, in order, and opens the first. Resolves with how many were made. */
 export type CreateTasks = (projects: string[], kind: string) => Promise<number>;
@@ -124,6 +140,7 @@ export function showGuide(createTasks: CreateTasks): void {
   let touched = false;
   let scanning = true;
   let protectedLeft: string[] = [];
+  let partial = false;
   let busy = false;
   let moreOpen = false;
   const close = () => {
@@ -195,7 +212,7 @@ export function showGuide(createTasks: CreateTasks): void {
   const paintProjects = () => {
     projectList.replaceChildren();
     if (scanning) projectList.append(el("div", "guide-note", tr("正在查找…", "Looking…")));
-    else if (found.length === 0) projectList.append(el("div", "guide-note guide-empty", emptyProjectsText(protectedLeft)));
+    else if (found.length === 0) projectList.append(el("div", "guide-note guide-empty", emptyProjectsText(protectedLeft, partial)));
     for (const p of found) {
       const row = el("label", "guide-project");
       const box = Object.assign(document.createElement("input"), { type: "checkbox", checked: ticked.has(p.path) });
@@ -210,6 +227,7 @@ export function showGuide(createTasks: CreateTasks): void {
       row.append(box, el("span", "guide-project-name", p.name || projectName(p.path)), where);
       projectList.append(row);
     }
+    if (!scanning && partial && found.length > 0) projectList.append(el("div", "guide-note guide-partial", partialNote()));
     // With nothing listed the button is the way in, not an alternative, and the empty line says "choose a folder".
     other.textContent = found.length > 0 ? tr("其他文件夹…", "Other Folder…") : tr("选择文件夹…", "Choose Folder…");
     projectFoot.replaceChildren(other);
@@ -226,6 +244,8 @@ export function showGuide(createTasks: CreateTasks): void {
       const result = await projectsScan(protectedToo);
       found = mergeProjects(found, result.projects);
       protectedLeft = result.protected_left;
+      // The latest scan's: a search of the guarded folders looks through the usual ones again, as a whole.
+      partial = result.partial;
       if (!touched) {
         ticked.clear();
         for (const path of preselected(found)) ticked.add(path);
@@ -306,14 +326,7 @@ export function showGuide(createTasks: CreateTasks): void {
 
   card.append(
     el("h1", "guide-title", tr("开始使用 Shifu", "Welcome to Shifu")),
-    el(
-      "p",
-      "guide-lead",
-      tr(
-        "Shifu 在你的项目里运行编程 Agent。「开始」用选中的 Agent 打开勾选的项目，默认动手前先问你；以后都能改。",
-        "Shifu runs coding agents in your projects. Start opens the ticked project with the chosen agent, which asks before it acts by default; you can change all of this later.",
-      ),
-    ),
+    el("p", "guide-lead", guideLead()),
     el("div", "guide-step-title", "Agent"),
     agentBox,
     el("div", "guide-step-title", tr("项目", "Projects")),

@@ -8,7 +8,9 @@ import {
   emptyProjectsText,
   guideAgents,
   guideKind,
+  guideLead,
   mergeProjects,
+  partialNote,
   preselected,
   searchLabel,
   shouldShowGuide,
@@ -106,6 +108,29 @@ describe("first-run guide", () => {
     expect(emptyProjectsText([])).toBe("No projects found. Choose a folder to start.");
     setChinese(true);
     expect(emptyProjectsText(["Desktop"])).toBe("常用代码文件夹里没找到项目。可以查找桌面，或选一个文件夹。");
+  });
+
+  it("does not call a scan that ran out of time empty", () => {
+    setChinese(false);
+    expect(emptyProjectsText(["Desktop", "Documents", "Downloads"], true)).toBe(
+      "The search stopped before it finished, with no projects found yet. Search Desktop, Documents & Downloads, or choose a folder.",
+    );
+    // After the guarded folders were searched too (nothing left), it still points at the folder picker.
+    expect(emptyProjectsText([], true)).toBe("The search stopped before it finished, with no projects found yet. Choose a folder to start.");
+    for (const left of [[], ["Desktop"]]) expect(emptyProjectsText(left, true)).not.toMatch(/No projects/);
+    expect(partialNote()).toBe("The search stopped early; some projects may not be listed.");
+    setChinese(true);
+    expect(emptyProjectsText([], true)).toBe("查找没找完就停了，还没找到项目。选一个文件夹开始。");
+    expect(emptyProjectsText([], true)).not.toBe(emptyProjectsText([]));
+  });
+
+  it("does not promise that agents ask before acting: their own settings decide", () => {
+    setChinese(false);
+    expect(guideLead()).toContain("each agent's own settings decide when it asks");
+    expect(guideLead()).not.toMatch(/asks before/);
+    setChinese(true);
+    expect(guideLead()).toContain("由各 Agent 自己的设置决定");
+    expect(guideLead()).not.toContain("先问你");
   });
 
   it("lists a folder found twice once", () => {
