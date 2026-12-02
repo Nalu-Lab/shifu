@@ -244,6 +244,19 @@ async function main() {
     if (getCurrentId() === taskId && workspace.activeAgent() === name) openedByUser(name);
   };
 
+  /** A conversation just started for a request made in task `askedIn` (null: none was open) belongs to the task
+   *  whose members include it (`ownerOf`), never simply to whatever is current now. It is shown only while the user
+   *  is still where they asked; if they moved on meanwhile, their selection stays (on screen and as saved: the
+   *  backend may have made the new task current), and the new conversation waits in its own task (#313). */
+  const stillAt = (askedIn: string | null): boolean => {
+    const here = getCurrentId();
+    if (here === askedIn) return true;
+    if (here) taskSetCurrent(here).catch(reportError);
+    return false;
+  };
+  const ownerOf = (file: TaskFile, agent: string | null | undefined): string | undefined =>
+    (agent ? taskOfAgent(file.tasks, agent)?.id : undefined) ?? file.current ?? undefined;
+
   // The setup checklist's Install / Sign In / browser setup: a terminal tab in the current task (or a new one).
   setSetupTabOpener(async (kind, action, label) => {
     // The task it was asked in, read once: the user may switch tasks while the folder is being prepared.
@@ -252,32 +265,36 @@ async function main() {
     const { file, agent } = await setupRun(kind, action, taskId, label);
     setAgents(await agentsList());
     setTaskFile(file);
-    if (file.current && agent) await focusAgent(file.current, agent);
+    const owner = agent ? taskOfAgent(file.tasks, agent)?.id : undefined;
+    if (owner && agent && stillAt(taskId)) await focusAgent(owner, agent);
     return agent ?? null;
   });
 
   const createTask = async (project: string, name: string, kind: string) => {
+    const askedIn = getCurrentId();
     // A role's folder is never offered, but one can still be picked by hand.
     await prepareLaunchDir(project);
-    const { file } = await taskNew(project, name, kind, pickArgs(pickFor(kind)));
+    const { file, agent } = await taskNew(project, name, kind, pickArgs(pickFor(kind)));
     dropPickedFolder(project);
     // The new agent has to be in the list before its task is shown, or the panel would be dropped as stale.
     setAgents(await agentsList());
     setTaskFile(file);
-    if (file.current) await showTask(file.current);
+    const owner = ownerOf(file, agent);
+    if (owner && stillAt(askedIn)) await showTask(owner);
   };
 
   /** The first-run guide's 开始: one task per ticked folder with `kind`, then the first one opened. A folder that
    *  fails is reported and the rest still go ahead. */
   const createTasks = async (projects: string[], kind: string): Promise<number> => {
+    const askedIn = getCurrentId();
     let first: string | null = null;
     let last: TaskFile | null = null;
     for (const project of projects) {
       try {
         // The guide's Choose Folder… can be a role's folder too.
         await prepareLaunchDir(project);
-        const { file } = await taskNew(project, "", kind, pickArgs(pickFor(kind)));
-        first ??= file.current;
+        const { file, agent } = await taskNew(project, "", kind, pickArgs(pickFor(kind)));
+        first ??= ownerOf(file, agent) ?? null;
         last = file;
         dropPickedFolder(project);
       } catch (e) {
@@ -287,7 +304,7 @@ async function main() {
     if (!last) return 0;
     setAgents(await agentsList());
     setTaskFile(last);
-    if (first) await showTask(first);
+    if (first && stillAt(askedIn)) await showTask(first);
     return projects.length;
   };
 
@@ -335,16 +352,18 @@ async function main() {
     pm: { kindKey: "shifu.pmKind", dir: pmDir, open: pmOpen },
     daily: { kindKey: "shifu.dailyKind", dir: dailyDir, open: dailyOpen },
   };
-  const startRole = async (role: Role, kind: string) => {
+  /** `askedIn`: the task current when the row was clicked or the agent picked (see `stillAt`). */
+  const startRole = async (role: Role, kind: string, askedIn: string | null) => {
     const { file, agent } = await ROLES[role].open(kind, pickArgs(pickFor(kind)));
     // A just-started agent has to be in the list before its task is shown, or its panel is dropped as stale.
     if (agent) setAgents(await agentsList());
     setTaskFile(file);
     const dir = await ROLES[role].dir();
-    const task = file.tasks.find((t) => t.project === dir);
-    if (task) await selectTask(task.id);
+    const task = (agent ? taskOfAgent(file.tasks, agent) : undefined) ?? file.tasks.find((t) => t.project === dir);
+    if (task && stillAt(askedIn)) await selectTask(task.id);
   };
   const openRole = async (role: Role, anchor: HTMLElement) => {
+    const askedIn = getCurrentId();
     const dir = await ROLES[role].dir();
     // A lookup that failed at startup and works now: the sidebar learns the folder too.
     sidebar.setRoleDir(role, dir);
@@ -359,10 +378,10 @@ async function main() {
     }
     // A saved agent that is gone (its agents.json entry removed, the CLI uninstalled) is asked for again.
     const kind = usableKind(getClis(), localStorage.getItem(ROLES[role].kindKey));
-    if (kind) return startRole(role, kind);
+    if (kind) return startRole(role, kind, askedIn);
     showAddAgentPopover(anchor, async (picked) => {
       localStorage.setItem(ROLES[role].kindKey, picked);
-      await startRole(role, picked);
+      await startRole(role, picked, getCurrentId());
     }, { agentsOnly: true });
   };
 
@@ -372,14 +391,15 @@ async function main() {
 
     const kindKey = botKindKey(bot.id);
     const start = async (kind: string) => {
+      const askedIn = getCurrentId();
       const { file, agent } = await botOpen(bot.id, kind, pickArgs(pickFor(kind)));
       if (agent) setAgents(await agentsList());
       setTaskFile(file);
-      const task = file.tasks.find((item) => item.project === bot.dir);
+      const task = (agent ? taskOfAgent(file.tasks, agent) : undefined) ?? file.tasks.find((item) => item.project === bot.dir);
       const name = agent ?? task?.agents[0];
       if (!task || !name) throw new Error(tr(`无法打开${bot.name}的对话`, `Couldn't open ${bot.name}'s conversation`));
       localStorage.setItem(kindKey, kind);
-      await focusAgent(task.id, name);
+      if (stillAt(askedIn)) await focusAgent(task.id, name);
     };
     const kind = usableKind(getClis(), localStorage.getItem(kindKey));
     if (kind) await start(kind);
@@ -395,7 +415,8 @@ async function main() {
       const file = await taskDelete(id);
       setTaskFile(file);
       setAgents(await agentsList());
-      if (wasCurrent) {
+      // Unless the user picked another task while it was being deleted (`setTaskFile` cleared the deleted one).
+      if (wasCurrent && getCurrentId() === null) {
         setCurrent(file.current);
         if (file.current) await showTask(file.current);
       }

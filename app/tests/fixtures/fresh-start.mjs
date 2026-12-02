@@ -43,7 +43,17 @@ async function start(browser, server, state) {
         case "agents_list": return state.agents ?? [];
         case "search_conversations": return [];
         case "tasks_load": return state.file;
-        case "layout_load": return null;
+        case "layout_load": return (state.layouts ?? {})[args.taskId] ?? null;
+        case "layout_save": (window.__layouts ??= {})[args.taskId] = args.json; return null;
+        case "task_new":
+          if (!state.taskNewResult) return null;
+          await sleep(state.taskNewDelay);
+          state.agents = [...(state.agents ?? []), state.taskNewResult.agent];
+          return { file: state.taskNewResult.file, agent: state.taskNewResult.agent.name };
+        case "setup_run":
+          if (!state.setupResult) return null;
+          state.agents = [...(state.agents ?? []), state.setupResult.agent];
+          return { file: state.setupResult.file, agent: state.setupResult.agent.name };
         case "pm_dir": if (state.pmFail || ++pmLookups <= (state.pmFailFirst ?? 0)) throw "pm lookup failed"; return "/h/pm";
         case "role_refresh": await sleep(state.roleRefreshDelay); return null;
         case "daily_dir": return "/h/daily";
@@ -367,18 +377,23 @@ it.skipIf(!connector)("refreshes a role's folder by where the process launches: 
   } finally { await browser.close(); await server.close(); }
 }, 30000);
 
-it.skipIf(!connector)("opens Sign In's terminal in the task it was asked in, even after switching tasks meanwhile", async () => {
+it.skipIf(!connector)("opens Sign In's terminal in the task it was asked in, and leaves the task the user moved to alone, also after a restart", async () => {
   const browser = await createRequire(import.meta.url)(connector).connect();
   const server = await appServer();
   const clis = { agents: [{ kind: "claude", name: "Claude", path: "/bin/claude", install_url: "https://example.com", login_command: "claude /login", signed_in: false }],
     tmux: "/bin/tmux", shell_read: true };
+  const terminal = { name: "terminal-pm", kind: "terminal", cwd: "/h/pm", dir_name: "pm", branch: null, title: "Sign in to Claude",
+    status: "running", status_since: 1, last_message: null, exited: false };
+  const mine = { id: "w", project: "/w/mine", name: "Mine", auto_name: false, created_at: 2, agents: [] };
+  const pm = { id: "pm", project: "/h/pm", name: "Project Manager", auto_name: false, created_at: 1, agents: [] };
+  // What the backend answers: the terminal joined PM, and the user's own selection (Mine) is still current.
+  const after = { current: "w", tasks: [{ ...pm, agents: [terminal.name] }, mine] };
+  const tabs = (page) => page.evaluate("[...document.querySelectorAll('.dv-tab')].map((t) => t.textContent)");
   try {
     await server.listen();
-    const tasks = [
-      { id: "pm", project: "/h/pm", name: "Project Manager", auto_name: false, created_at: 1, agents: [] },
-      { id: "w", project: "/w/mine", name: "Mine", auto_name: false, created_at: 2, agents: [] },
-    ];
-    const page = await start(browser, server, { file: { current: "pm", tasks }, roles: { shown: ["pm"], present: ["pm"] }, recent: [], clis, roleRefreshDelay: 1000 });
+    let page = await start(browser, server, { file: { current: "pm", tasks: [pm, mine] }, roles: { shown: ["pm"], present: ["pm"] }, recent: [], clis,
+      roleRefreshDelay: 1000, setupResult: { file: after, agent: terminal } });
+    let layouts;
     try {
       await expect.poll(() => page.evaluate("(window.__calls.role_refresh ?? []).length"), { timeout: 5000 }).toBe(1); // the restored PM task
       // Startup goes on (the menu is listened to) once that refresh answers.
@@ -391,6 +406,19 @@ it.skipIf(!connector)("opens Sign In's terminal in the task it was asked in, eve
       // The user really is in the other task before the preparation answers.
       await expect.poll(() => page.evaluate("window.__calls.task_set_current.map((a) => a.id)"), { timeout: 900 }).toContain("w");
       await expect.poll(() => page.evaluate("window.__calls.setup_run"), { timeout: 5000 }).toEqual([expect.objectContaining({ task: "pm" })]);
+      // Completed: the user stays in Mine, and the PM terminal is neither shown there nor saved in its layout.
+      await page.waitForTimeout(800);
+      expect(await page.evaluate("window.__calls.task_set_current.at(-1).id")).toBe("w");
+      expect(await tabs(page)).not.toContain("Sign in to Claude");
+      layouts = await page.evaluate("window.__layouts ?? {}");
+      expect(layouts.w ?? "").not.toContain("terminal-pm");
+    } finally { await page.close(); }
+    // After a restart in Mine, its restored layout has no PM terminal either.
+    page = await start(browser, server, { file: after, roles: { shown: ["pm"], present: ["pm"] }, recent: [], clis, agents: [terminal], layouts });
+    try {
+      await page.locator(".projects").getByText("Mine", { exact: true }).first().waitFor({ timeout: 5000 });
+      await page.waitForTimeout(800);
+      expect(await tabs(page)).not.toContain("Sign in to Claude");
     } finally { await page.close(); }
   } finally { await browser.close(); await server.close(); }
 }, 30000);
@@ -415,6 +443,31 @@ it.skipIf(!connector)("refreshes the Project Manager when its row is opened afte
       await guide.waitFor({ state: "detached" });
       await page.locator(".resident-section").getByLabel("Project Manager", { exact: true }).first().click({ timeout: 5000 });
       await expect.poll(() => page.evaluate("window.__calls.role_refresh"), { timeout: 5000 }).toEqual([{ role: "pm" }]);
+    } finally { await page.close(); }
+  } finally { await browser.close(); await server.close(); }
+}, 30000);
+
+it.skipIf(!connector)("keeps the task the user moved to while a new task was starting", async () => {
+  const browser = await createRequire(import.meta.url)(connector).connect();
+  const server = await appServer();
+  const fresh = { name: "claude-new", kind: "claude", cwd: "/w/mine", dir_name: "mine", branch: null, title: "New work",
+    status: "running", status_since: 1, last_message: null, exited: false };
+  const mine = { id: "w", project: "/w/mine", name: "Mine", auto_name: false, created_at: 2, agents: [] };
+  const other = { id: "x", project: "/w/other", name: "Other", auto_name: false, created_at: 3, agents: [] };
+  const made = { id: "n", project: "/w/mine", name: "Task 2", auto_name: true, created_at: 4, agents: [fresh.name] };
+  try {
+    await server.listen();
+    const page = await start(browser, server, { file: { current: "w", tasks: [mine, other] }, roles: { shown: [], present: [] }, recent: [],
+      taskNewDelay: 1000, taskNewResult: { file: { current: "n", tasks: [mine, other, made] }, agent: fresh } });
+    try {
+      await page.locator(".sidebar .new-task").click();
+      await page.locator(".new-pop").getByRole("button", { name: "Create" }).click();
+      await page.locator(".projects").getByText("Other", { exact: true }).first().click({ timeout: 5000 });
+      await expect.poll(() => page.evaluate("(window.__calls.task_new ?? []).length"), { timeout: 5000 }).toBe(1);
+      await page.waitForTimeout(1500);
+      // The backend made the new task current; the user's choice wins, on screen and as saved.
+      expect(await page.evaluate("window.__calls.task_set_current.at(-1).id")).toBe("x");
+      expect(await page.evaluate("[...document.querySelectorAll('.dv-tab')].map((t) => t.textContent)")).not.toContain("New work");
     } finally { await page.close(); }
   } finally { await browser.close(); await server.close(); }
 }, 30000);
