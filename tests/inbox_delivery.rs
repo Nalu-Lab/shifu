@@ -107,6 +107,27 @@ elif a[0]=='send-keys':
         inbox::receipt(&home, &agent.name, "z-first").unwrap().phase,
         Phase::Queued
     );
+    // Status reads only receipts for this conversation and never exposes their message bodies.
+    let path = home.join("inbox/codex-demo/z-first.json");
+    let mut oldest: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    oldest["created_at"] = 1.into();
+    fs::write(&path, oldest.to_string()).unwrap();
+    let mut previous = oldest.clone();
+    previous["session_id"] = "previous-session".into();
+    fs::write(path.with_file_name("previous.json"), previous.to_string()).unwrap();
+    let report = cli(&["status", "--json"]);
+    assert!(report.status.success());
+    let rows: serde_json::Value = serde_json::from_slice(&report.stdout).unwrap();
+    assert_eq!(rows[0]["queued"]["count"], 2);
+    assert_eq!(rows[0]["queued"]["oldest"], 1);
+    assert_eq!(rows[0]["queued"]["reason"], "composer");
+    fs::write(home.join("system-language"), "en").unwrap();
+    let status = cli(&["status"]);
+    let text = String::from_utf8(status.stdout).unwrap();
+    assert!(text.contains("input box"), "{text}");
+    assert!(!text.contains("first instruction"));
+    assert_eq!(fs::read_to_string(&path).unwrap(), oldest.to_string());
+    fs::remove_file(path.with_file_name("previous.json")).unwrap();
     fs::write(
         root.join("screen"),
         "Working\n› Ask Codex to do anything\n\nGPT-6\n? for shortcuts",

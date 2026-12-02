@@ -34,6 +34,10 @@ pub struct Row {
     /// What its pane's process tree takes (#285); filled by `shifu status` only, `null` when it has no live pane.
     #[serde(default)]
     pub memory: Option<crate::memory::Usage>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub queued: Option<crate::inbox::Queued>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub queue_unreadable: bool,
     #[serde(skip)]
     pub pane: Option<String>,
     /// Its pane's process, from the same tmux query as its status.
@@ -89,8 +93,7 @@ fn terminal_report() -> TerminalReport {
     }
     let (agents, problems) = agent::list();
     // Measured here, where its tmux server's pane pids are known; the report carries only the figures.
-    let mut rows = rows_of(agents);
-    add_memory(&mut rows);
+    let rows = status_rows(agents);
     TerminalReport { rows, unreadable: problems.len(), error: None }
 }
 
@@ -188,11 +191,17 @@ fn apply_tasks(rows: &mut [Row], file: &Value) {
 }
 
 pub fn rows() -> Vec<Row> {
-    rows_of(agent::list().0)
+    rows_of(agent::list().0, false)
+}
+
+fn status_rows(agents: Vec<agent::Agent>) -> Vec<Row> {
+    let mut rows = rows_of(agents, true);
+    add_memory(&mut rows);
+    rows
 }
 
 /// `rows` for records already read.
-fn rows_of(agents: Vec<agent::Agent>) -> Vec<Row> {
+fn rows_of(agents: Vec<agent::Agent>, include_queue: bool) -> Vec<Row> {
     if agents.is_empty() {
         return Vec::new();
     }
@@ -215,7 +224,11 @@ fn rows_of(agents: Vec<agent::Agent>) -> Vec<Row> {
             let (progress, progress_error) = match crate::supervision::read(&shifu_home(), &a) {
                 Ok(value) => (value, None), Err(error) => (None, Some(error)),
             };
+            let pane_pid = a.pane_id.as_ref().and_then(|p| snapshot.pids.get(p)).copied();
+            let queue = if include_queue { crate::inbox::queued(&shifu_home(), &a, pane_pid) } else { Ok(None) };
             Row {
+                queue_unreadable: queue.is_err(),
+                queued: queue.unwrap_or_default(),
                 progress, progress_error,
                 title: a.label.clone().or(topic).unwrap_or_else(|| a.name.clone()),
                 task: None,
@@ -228,7 +241,7 @@ fn rows_of(agents: Vec<agent::Agent>) -> Vec<Row> {
                 waiting_for: a.waiting_for.clone().filter(|_| status.is_waiting()),
                 cwd: a.cwd.clone(),
                 memory: None,
-                pane_pid: a.pane_id.as_ref().and_then(|p| snapshot.pids.get(p)).copied(),
+                pane_pid,
                 pane: a.pane_id.clone(),
                 name: a.name,
             }
@@ -290,6 +303,15 @@ pub fn status_text(rows: &[Row], now: u64) -> String {
             let task = r.task.as_deref().map(|t| crate::trf!("  任务「{t}」", "  task \"{t}\"")).unwrap_or_default();
             let memory = r.memory.map(|m| format!("  {}", crate::memory::format_bytes(m.bytes))).unwrap_or_default();
             out.push_str(&format!("  {}{}  {}  {}{memory}  [{}]\n", r.title, task, r.kind, format_age(now.saturating_sub(r.since)), r.name));
+            if r.queue_unreadable {
+                out.push_str(crate::lang::tr("    无法读取消息队列。\n", "    Could not read the message queue.\n"));
+            }
+            if let Some(q) = &r.queued && now.saturating_sub(q.oldest) > 60 {
+                let age = format_age(now.saturating_sub(q.oldest));
+                let why = q.reason.description();
+                out.push_str(&crate::trf!("    消息排队 {} 条，最早一条已等 {age}（{why}）。\n",
+                    "    Messages queued: {}. Oldest has waited {age} ({why}).\n", q.count));
+            }
             if let Some(what) = r.waiting_for.as_deref() {
                 out.push_str(&crate::trf!("    在等：{}\n", "    Waiting on: {}\n", one_line(what, 140)));
             }
@@ -366,11 +388,7 @@ pub fn send(tmux: &Tmux, pane: &str, text: &str) -> Res<()> {
 }
 
 pub fn cmd_status(args: &[String]) -> Res<()> {
-    let measured = || {
-        let mut rows = rows();
-        add_memory(&mut rows);
-        rows
-    };
+    let measured = || status_rows(agent::list().0);
     let report = match args.first().map(String::as_str) {
         Some("--json") => serde_json::to_string_pretty(&measured()).map_err(|e| e.to_string())?,
         Some(TERMINAL_PART_ARG) => serde_json::to_string(&terminal_report()).map_err(|e| e.to_string())?,
@@ -727,6 +745,8 @@ mod tests {
             last_message: last.map(Into::into),
             waiting_for: None,
             cwd: "/w".into(),
+            queued: None,
+            queue_unreadable: false,
             memory: None,
             pane: Some("%1".into()),
             pane_pid: Some(1),
@@ -754,6 +774,20 @@ mod tests {
         assert_eq!(json[2]["task_id"], "t2");
         assert_eq!(json[2]["task"], "自动话题");
         assert!(json[3]["task_id"].is_null());
+    }
+
+    #[test]
+    fn queue_warning_starts_after_a_minute_and_works_in_the_terminal_section() {
+        let mut worker = row("a", "a", None, Status::Idle, 1, None);
+        worker.queued = Some(crate::inbox::Queued {
+            count: 2, oldest: 100, reason: crate::inbox::QueueWait::Approval,
+        });
+        let terminal = TerminalPart { rows: vec![worker], note: None };
+        assert!(!status_text_with_terminal(&[], &terminal, 160).contains("排队"));
+        let text = status_text_with_terminal(&[], &terminal, 161);
+        assert!(text.contains("消息排队 2 条"));
+        assert!(text.contains("对话正在等待批准"));
+        assert!(!status_text_with_terminal(&[], &terminal, 99).contains("排队"));
     }
 
     #[test]
