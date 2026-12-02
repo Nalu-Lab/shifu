@@ -221,6 +221,7 @@ fn rows_of(agents: Vec<agent::Agent>) -> Vec<Row> {
         .map(|a| {
             let dir = Path::new(&a.cwd).file_name().and_then(|n| n.to_str()).unwrap_or(&a.cwd).to_string();
             let topic = a.pane_id.as_ref().and_then(|p| snapshot.titles.get(p)).and_then(|t| clean_title(t, &dir, hostname()));
+            let member_title = a.label.clone().filter(|label| !label.is_empty()).or(topic);
             let mut status = a.effective_status(&snapshot.panes);
             // A fresh Codex session emits SessionStart only after its first prompt. Verify the visible
             // empty welcome composer before allowing that prompt; a live process alone is not readiness.
@@ -233,7 +234,6 @@ fn rows_of(agents: Vec<agent::Agent>) -> Vec<Row> {
             let (progress, progress_error) = match crate::supervision::read(&shifu_home(), &a) {
                 Ok(value) => (value, None), Err(error) => (None, Some(error)),
             };
-            let member_title = a.label.clone().filter(|label| !label.is_empty()).or(topic);
             Row {
                 progress, progress_error,
                 title: member_title.clone().unwrap_or_else(|| a.name.clone()),
