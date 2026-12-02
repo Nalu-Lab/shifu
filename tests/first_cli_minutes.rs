@@ -183,7 +183,8 @@ fn status_bounds_and_names_an_unavailable_terminal_list() {
     fs::set_permissions(terminal.join("agents"), fs::Permissions::from_mode(0o000)).unwrap();
     let (text, _) = status();
     fs::set_permissions(terminal.join("agents"), fs::Permissions::from_mode(0o755)).unwrap();
-    assert!(text.contains("No conversations") && text.contains("could not be listed"), "{text}");
+    assert!(text.starts_with("In the terminal workbench") && text.contains("could not be listed"), "{text}");
+    assert!(!text.contains("No conversations"), "an unread list is not \"no conversations\": {text}");
     fs::remove_dir_all(terminal.join("agents")).unwrap();
     let (text, _) = status();
     assert_eq!(text.trim(), "No conversations in Shifu.");
@@ -245,4 +246,52 @@ fn the_pane_gets_the_path_that_was_checked() {
     fs::remove_dir_all(&root).unwrap();
     result.unwrap();
     assert_eq!(records, 1, "only the first old-agent has a record");
+}
+
+/// A relative `SHIFU_STEPFUN_RUNTIME` is the project's, as the pane starts there: checked and passed on as that one
+/// absolute path. Only in the project: launched with it. Only where `shifu new` was typed: refused, no record.
+/// Real tmux on a private socket; `node` is a stand-in that records what it was given.
+#[test]
+fn a_relative_runtime_override_is_the_project_s() {
+    let root = std::env::temp_dir().join(format!("shifu-relative-runtime-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&root);
+    let (home, project, caller, bin) = (root.join("home"), root.join("project"), root.join("caller"), root.join("bin"));
+    for dir in [&home, &project, &caller] {
+        fs::create_dir_all(dir).unwrap();
+    }
+    let given = root.join("node-was-given");
+    executable(&bin.join("node"), &format!("#!/bin/sh\nprintf '%s\\n' \"$1\" > '{}'\nexec sleep 30\n", given.display()));
+    fs::write(project.join("runtime.js"), "").unwrap();
+    let socket = format!("shifu-relative-runtime-{}", std::process::id());
+    let new = |target: &std::path::Path| {
+        Command::new(env!("CARGO_BIN_EXE_shifu")).args(["new", "stepfun", target.to_str().unwrap()]).current_dir(&caller)
+            .env("SHIFU_HOME", &home).env("SHIFU_SOCKET", &socket).env("HOME", &root).env("SHELL", "/bin/sh")
+            .env("PATH", format!("{}:/usr/bin:/bin", bin.display())).env("SHIFU_STEPFUN_RUNTIME", "runtime.js").env("STEP_API_KEY", "test-only")
+            .env_remove("TMUX").env_remove("TMUX_PANE").env_remove("SHIFU_TMUX").output().unwrap()
+    };
+    let run = || -> Result<(), String> {
+        let out = new(&project);
+        if !out.status.success() { return Err(format!("only in the project, refused: {}", String::from_utf8_lossy(&out.stderr))); }
+        let end = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while !given.exists() {
+            if std::time::Instant::now() > end { return Err("node never ran".into()); }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        let runtime = fs::read_to_string(&given).unwrap();
+        if runtime.trim() != project.canonicalize().unwrap().join("runtime.js").to_string_lossy() { return Err(format!("node was given {runtime}")); }
+        // Only in the folder `shifu new` runs from: the pane, in the project, would not find it.
+        fs::rename(project.join("runtime.js"), caller.join("runtime.js")).unwrap();
+        let other = root.join("other-project");
+        fs::create_dir_all(&other).unwrap();
+        let out = new(&other);
+        let err = String::from_utf8_lossy(&out.stderr).into_owned();
+        if out.status.success() || !err.contains("StepFun") { return Err(format!("only in the caller's folder, yet: {err}")); }
+        Ok(())
+    };
+    let result = run();
+    let records = fs::read_dir(home.join("agents")).map(|d| d.filter_map(|e| e.ok()).filter(|e| !e.file_name().to_string_lossy().starts_with('.')).count()).unwrap_or(0);
+    let _ = Command::new(shifu::tmux::find_tmux_bin()).args(["-L", &socket, "kill-server"]).output();
+    fs::remove_dir_all(&root).unwrap();
+    result.unwrap();
+    assert_eq!(records, 1, "only the launched StepFun has a record");
 }

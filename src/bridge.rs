@@ -81,8 +81,8 @@ fn terminal_report() -> TerminalReport {
         Err(e) => return TerminalReport { error: Some(format!("{}: {e}", dir.display())), ..TerminalReport::default() },
         Ok(_) => {}
     }
-    let (_, problems) = agent::list();
-    TerminalReport { rows: rows(), unreadable: problems.len(), error: None }
+    let (agents, problems) = agent::list();
+    TerminalReport { rows: rows_of(agents), unreadable: problems.len(), error: None }
 }
 
 /// The conversations `shifu new` started in the terminal workbench (`~/.shifu`, tmux server `shifu`), when this run
@@ -140,8 +140,8 @@ fn terminal_part() -> TerminalPart {
 const TERMINAL_PART_ARG: &str = "--terminal-part";
 
 /// `status_text` for the app's conversations, then the terminal workbench's under their own heading, with its note.
-/// With none in the app and some in the terminal, only the terminal's: a newcomer who ran `shifu new` sees the
-/// conversation they just started.
+/// With none in the app, only the terminal's part: a newcomer who ran `shifu new` sees the conversation they just
+/// started, and a terminal list that could not be read is never summed up as "no conversations".
 pub fn status_text_with_terminal(app: &[Row], terminal: &TerminalPart, now: u64) -> String {
     if terminal.rows.is_empty() && terminal.note.is_none() {
         return status_text(app, now);
@@ -157,7 +157,7 @@ pub fn status_text_with_terminal(app: &[Row], terminal: &TerminalPart, now: u64)
     if let Some(note) = &terminal.note {
         section.push_str(&format!("\n  {note}"));
     }
-    if app.is_empty() && !terminal.rows.is_empty() { section } else { format!("{}\n\n{section}", status_text(app, now)) }
+    if app.is_empty() { section } else { format!("{}\n\n{section}", status_text(app, now)) }
 }
 
 /// Keep task identity separate from its display name: two tasks can share a name.
@@ -179,7 +179,11 @@ fn apply_tasks(rows: &mut [Row], file: &Value) {
 }
 
 pub fn rows() -> Vec<Row> {
-    let (agents, _) = agent::list();
+    rows_of(agent::list().0)
+}
+
+/// `rows` for records already read.
+fn rows_of(agents: Vec<agent::Agent>) -> Vec<Row> {
     if agents.is_empty() {
         return Vec::new();
     }
@@ -778,7 +782,9 @@ mod tests {
         assert!(second.contains("[codex-x]"), "{both}");
         // A list that could not be read is said so, never shown as "no conversations" alone.
         let unread = status_text_with_terminal(&[], &part(&[], Some("没列出来")), 1000);
-        assert!(unread.starts_with("Shifu 里没有对话。\n\n终端工作台里的对话") && unread.ends_with("\n  没列出来"), "{unread}");
+        assert!(unread.starts_with("终端工作台里的对话") && unread.ends_with("\n  没列出来") && !unread.contains("没有对话"), "{unread}");
+        let unread = status_text_with_terminal(&app, &part(&[], Some("没列出来")), 1000);
+        assert!(unread.starts_with(&status_text(&app, 1000)) && unread.ends_with("\n  没列出来"), "{unread}");
         let partial = status_text_with_terminal(&[], &part(&terminal, Some("1 条读不了")), 1000);
         assert!(partial.contains("[codex-x]") && partial.ends_with("1 条读不了"), "{partial}");
         let parsed: Vec<Row> = serde_json::from_str(&serde_json::to_string(&terminal).unwrap()).unwrap();

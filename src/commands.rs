@@ -94,11 +94,11 @@ fn path_in_dir(path: &str, dir: &std::path::Path) -> String {
 }
 
 /// Why `shifu new <command>` cannot start: the program the launch would run (`launch::launched`, what
-/// `agent_command_with` builds from) is not on `path` (the PATH `shifu new` gives the new pane), or StepFun's
-/// runtime is not set up. Says which command was not found and how to install it (the agent table's one-line installer and
+/// `agent_command_with` builds from) is not on `env.path` (the PATH `shifu new` gives the new pane), or StepFun's
+/// runtime (`env.stepfun_runtime`, else its default place) is not set up. Says which command was not found and how to install it (the agent table's one-line installer and
 /// install page, an agents.json entry's `install_url`), so nothing is created for an agent that would exit at once.
 /// A courtesy, not a gate: `None` whenever the launch might work.
-pub fn missing_agent(command: &str, dir: &std::path::Path, path: &str, user_home: &str, users: &[crate::user_agents::UserAgent]) -> Option<String> {
+pub fn missing_agent(command: &str, dir: &std::path::Path, env: &PaneEnv, user_home: &str, users: &[crate::user_agents::UserAgent]) -> Option<String> {
     use crate::agents_spec::Launch;
     use crate::clis::{find_program, is_executable};
     use crate::launch::Launched;
@@ -107,13 +107,15 @@ pub fn missing_agent(command: &str, dir: &std::path::Path, path: &str, user_home
         Launched::Shell => return None,
         Launched::Table(spec) if spec.launch == Launch::Shifu => match spec.id {
             "stepfun" => {
-                if let Some(problem) = crate::stepfun::setup_problem() {
+                let runtime = Some(&env.stepfun_runtime).filter(|r| !r.is_empty()).map(std::path::PathBuf::from)
+                    .unwrap_or_else(crate::stepfun::default_runtime_path);
+                if let Some(problem) = crate::stepfun::runtime_problem(&runtime) {
                     return Some(crate::trf!("{problem}。没有开新对话。", "{problem}. No conversation was started."));
                 }
                 (vec!["node".into()], row(spec))
             }
             // `shifu qwen` runs `SHIFU_QWEN_BIN` (a path or a name) when set, else `qwen`; the pane gets the same value.
-            "qwen" => (vec![crate::qwen::program().to_string_lossy().into_owned()], row(spec)),
+            "qwen" => (vec![if env.qwen_bin.is_empty() { "qwen".into() } else { env.qwen_bin.clone() }], row(spec)),
             _ => return None,
         },
         Launched::Table(spec) => (vec![spec.commands[0].to_string()], row(spec)),
@@ -126,6 +128,7 @@ pub fn missing_agent(command: &str, dir: &std::path::Path, path: &str, user_home
             (vec![program], (label, install, url))
         }
     };
+    let path = env.path.as_str();
     let resolves = |program: &str| {
         if program.contains('/') {
             is_executable(&dir.join(program))
@@ -167,15 +170,30 @@ pub fn missing_agent(command: &str, dir: &std::path::Path, path: &str, user_home
     Some(text)
 }
 
-/// What `shifu new` sets in the new pane, so it runs exactly what was checked: this shell's PATH (without Orca's
-/// stand-in folder, as the server is started) and the launchers' overrides (empty when unset, which they ignore).
-fn pane_env() -> Vec<(&'static str, String)> {
-    let var = |k: &str| std::env::var(k).unwrap_or_default();
-    vec![
-        ("PATH", crate::tmux::without_orca_bin(&var("PATH"))),
-        ("SHIFU_QWEN_BIN", var("SHIFU_QWEN_BIN")),
-        ("SHIFU_STEPFUN_RUNTIME", var("SHIFU_STEPFUN_RUNTIME")),
-    ]
+/// What `shifu new` sets in the new pane, and checks against, so it runs exactly what was checked: this shell's PATH
+/// (without Orca's stand-in folder, as the server is started) and the launchers' overrides (empty when unset, which
+/// they ignore). A relative override path is made absolute from the project folder, where the pane starts.
+#[derive(Debug, Default, Clone, PartialEq)]
+pub struct PaneEnv {
+    pub path: String,
+    pub qwen_bin: String,
+    pub stepfun_runtime: String,
+}
+
+impl PaneEnv {
+    pub fn for_project(dir: &std::path::Path, var: impl Fn(&str) -> String) -> PaneEnv {
+        // A name (`qwen-private`) is looked up on PATH; anything with a `/` is a path, read from the project.
+        let in_project = |value: String| {
+            if value.contains('/') && !value.starts_with('/') { dir.join(value).to_string_lossy().into_owned() } else { value }
+        };
+        let runtime = var("SHIFU_STEPFUN_RUNTIME");
+        let runtime = if runtime.is_empty() || runtime.starts_with('/') { runtime } else { dir.join(runtime).to_string_lossy().into_owned() };
+        PaneEnv { path: crate::tmux::without_orca_bin(&var("PATH")), qwen_bin: in_project(var("SHIFU_QWEN_BIN")), stepfun_runtime: runtime }
+    }
+
+    fn pairs(&self) -> Vec<(&'static str, String)> {
+        vec![("PATH", self.path.clone()), ("SHIFU_QWEN_BIN", self.qwen_bin.clone()), ("SHIFU_STEPFUN_RUNTIME", self.stepfun_runtime.clone())]
+    }
 }
 
 pub fn cmd_new(args: &[String]) -> Res<()> {
@@ -188,13 +206,13 @@ pub fn cmd_new(args: &[String]) -> Res<()> {
     let in_app = crate::app_session::is_app_server(&tmux);
     // An agent that is not installed would exit at once and leave an exited entry behind: say how to install it
     // instead, before anything is written (even the permissions settled below). The pane is given this shell's PATH
-    // (`pane_env`), whatever the running server's is, so the check and the launch agree. Inside the app, the app's
+    // (`PaneEnv`), whatever the running server's is, so the check and the launch agree. Inside the app, the app's
     // own PATH and checks apply.
     let users = crate::user_agents::load().0;
-    let pane_env = pane_env();
+    let pane_env = PaneEnv::for_project(&dir, |k| std::env::var(k).unwrap_or_default());
     if !in_app {
         let user_home = std::env::var("HOME").unwrap_or_default();
-        if let Some(missing) = missing_agent(&parsed.agent, &dir, &pane_env[0].1, &user_home, &users) {
+        if let Some(missing) = missing_agent(&parsed.agent, &dir, &pane_env, &user_home, &users) {
             return Err(missing);
         }
     }
@@ -242,7 +260,7 @@ pub fn cmd_new(args: &[String]) -> Res<()> {
             return Err(e);
         }
     };
-    let window_id = match open_agent_window(&tmux, &shifu_str, &record, &launch, &pane_env) {
+    let window_id = match open_agent_window(&tmux, &shifu_str, &record, &launch, &pane_env.pairs()) {
         Ok((window_id, _)) => window_id,
         Err(e) => {
             agent::release(&record)?;
@@ -567,7 +585,8 @@ mod tests {
         std::fs::create_dir_all(&bin).unwrap();
         let empty = root.join("empty");
         std::fs::create_dir_all(&empty).unwrap();
-        let paths = empty.to_string_lossy().to_string();
+        let on = |path: &str| PaneEnv { path: path.to_string(), ..PaneEnv::default() };
+        let paths = on(&empty.to_string_lossy());
         let home = root.to_string_lossy().to_string();
 
         let codex = missing_agent("codex", &root, &paths, &home, &[]).expect("codex is not on this PATH");
@@ -587,14 +606,20 @@ mod tests {
             std::fs::write(&p, "#!/bin/sh\n").unwrap();
             std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
         }
-        let found = bin.to_string_lossy().to_string();
+        let found = on(&bin.to_string_lossy());
         assert_eq!(missing_agent("codex", &root, &found, &home, &[]), None);
         assert_eq!(missing_agent("mybot", &root, &found, &home, &[user]), None);
-        assert_eq!(missing_agent("bin/run.sh", &root, "", &home, &[]), None, "a path is checked from the folder it starts in");
-        assert!(missing_agent("bin/gone.sh", &root, "", &home, &[]).is_some());
+        assert_eq!(missing_agent("bin/run.sh", &root, &on(""), &home, &[]), None, "a path is checked from the folder it starts in");
+        assert!(missing_agent("bin/gone.sh", &root, &on(""), &home, &[]).is_some());
         // Relative PATH entries are read from the project folder, as the pane's shell reads them there.
-        assert_eq!(missing_agent("review-agent", &root, "bin", &home, &[]), None);
-        assert_eq!(missing_agent("review-agent", &bin, ":/nowhere", &home, &[]), None, "an empty entry is the folder itself");
+        assert_eq!(missing_agent("review-agent", &root, &on("bin"), &home, &[]), None);
+        assert_eq!(missing_agent("review-agent", &bin, &on(":/nowhere"), &home, &[]), None, "an empty entry is the folder itself");
+        // Relative overrides are the project's, made absolute for both the check and the pane.
+        let env = PaneEnv::for_project(&root, |k| match k { "PATH" => "/bin".into(), "SHIFU_QWEN_BIN" => "bin/q".into(), "SHIFU_STEPFUN_RUNTIME" => "rt.js".into(), _ => String::new() });
+        assert_eq!(env.qwen_bin, root.join("bin/q").to_string_lossy());
+        assert_eq!(env.stepfun_runtime, root.join("rt.js").to_string_lossy());
+        let env = PaneEnv::for_project(&root, |k| if k == "SHIFU_QWEN_BIN" { "qwen-private".into() } else { String::new() });
+        assert_eq!(env.qwen_bin, "qwen-private", "a name stays a name");
         std::fs::remove_dir_all(&root).unwrap();
     }
 }
