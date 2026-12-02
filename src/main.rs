@@ -111,7 +111,7 @@ fn wants_help(args: &[String]) -> bool {
 /// Commands that work on the desktop app's conversations and settings. They choose its home before anything else,
 /// in particular before any text is put into a language: `shifu::lang` decides once, from the home in effect, so
 /// the app's own language choice counts.
-const APP_COMMANDS: [&str; 11] = ["sign", "signs", "agents", "status", "tell", "resume", "inbox", "ask", "reply", "read", "remote"];
+const APP_COMMANDS: [&str; 9] = ["agents", "status", "tell", "resume", "inbox", "ask", "reply", "read", "remote"];
 
 /// Picks the home for this run, once, at the real entry point (it sets environment variables, which is only safe
 /// while the process is single-threaded; `dispatch` itself never does, so tests can call it). App commands use the
@@ -125,7 +125,7 @@ fn choose_home(args: &[String]) {
         let app = std::path::Path::new(&std::env::var_os("HOME").unwrap_or_default()).join(".shifu/app");
         app.join("settings.json").is_file() || app.join(shifu::lang::SYSTEM_LANGUAGE_FILE).is_file()
     };
-    if APP_COMMANDS.contains(&cmd) || (cmd == "computer" && app_installed()) {
+    if matches!(cmd, "sign" | "signs") || APP_COMMANDS.contains(&cmd) || (cmd == "computer" && app_installed()) {
         bridge::default_to_app();
     }
 }
