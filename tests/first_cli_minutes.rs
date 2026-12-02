@@ -187,7 +187,12 @@ fn status_bounds_and_names_an_unavailable_terminal_list() {
     assert!(!text.contains("No conversations"), "an unread list is not \"no conversations\": {text}");
     fs::remove_dir_all(terminal.join("agents")).unwrap();
     let (text, _) = status();
-    assert_eq!(text.trim(), "No conversations in Shifu.");
+    // Under memory pressure the Mac appends a separate, one-line host summary.
+    let text = text.trim_end();
+    let listing = text.rsplit_once("\n\n")
+        .filter(|(_, last)| last.starts_with("Mac memory ") && !last.contains('\n'))
+        .map_or(text, |(listing, _)| listing);
+    assert_eq!(listing, "No conversations in Shifu.", "{text}");
     fs::remove_dir_all(&root).unwrap();
 }
 
