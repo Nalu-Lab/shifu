@@ -601,6 +601,8 @@ fn restart_agent(cfg: &Config, name: &str, fresh: bool) -> Res<()> {
     }
     let settings = write_settings(cfg, record.kind)?;
     let pick = model_flags(record.kind, record.model.as_deref(), record.effort.as_deref());
+    // One that never began has nothing to resume: it starts as new, not in this folder's latest conversation.
+    let fresh = fresh || record.never_began();
     let launch = if fresh {
         agent_command(record.kind, &record.command, &cfg.shifu_bin, &settings, &pick, crate::launch::permissions())
     } else {

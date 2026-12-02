@@ -35,6 +35,8 @@ import {
   staleTerminalDismiss,
   pmDir,
   pmOpen,
+  rolesGet,
+  rolesSet,
   dailyDir,
   dailyOpen,
   fullscreenInset,
@@ -76,7 +78,9 @@ import { shouldShowGuide, showGuide } from "./onboarding";
 import { ensurePermissionsChosen } from "./permissions";
 import { setSetupTabOpener, setupReady, showSetupChecklist } from "./setupcheck";
 import { startPtyBus } from "./ptybus";
-import { Sidebar, type Role } from "./sidebar";
+import { HIDDEN_ROLES_KEY, ROLES as ROLE_IDS, Sidebar, type Role } from "./sidebar";
+import { initialShownRoles, knownRoles } from "./roles";
+import { storedItem } from "./storedjson";
 import { botKindKey } from "./botpicker";
 import { MEMORY_NOTICE, MemoryBar, onScreenReporter } from "./memory";
 import { LimitsBar } from "./limitsbar";
@@ -110,7 +114,7 @@ import {
   setWindowFocused,
   subscribe,
 } from "./store";
-import { type TaskFile, projectsOf, runningMember, taskOfAgent, withPickedFolders } from "./tasks";
+import { type TaskFile, newTaskFolders, newTaskPreselect, ownTasks, runningMember, taskOfAgent } from "./tasks";
 import { loadWaitingSeen, WAITING_SEEN_KEY } from "./waitingseen";
 
 const PINNED_TASKS_KEY = "shifu.pinnedTasks";
@@ -362,12 +366,17 @@ async function main() {
     }
   };
 
-  const requestNewTask = (anchor: HTMLElement, project?: string) =>
+  /** New Task, from the sidebar's "+", ⌘N or a project row's "+" (`project`). It never starts in a pinned role's or
+   *  bot's own folder: after the 项目经理 was opened it takes the user's newest project, or asks for one (#313). */
+  const requestNewTask = (anchor: HTMLElement, project?: string) => {
+    const internal = sidebar.internalDirs();
     void showNewTaskPopover(anchor, {
-      projects: withPickedFolders(projectsOf(getTasks(), getProjectOrder()), getPickedFolders()).map((p) => p.path),
-      preselect: project ?? getCurrentTask()?.project,
+      projects: newTaskFolders(getTasks(), getProjectOrder(), getPickedFolders(), internal),
+      preselect: project ?? newTaskPreselect(getCurrentTask()?.project, getTasks(), internal),
+      exclude: internal,
       create: createTask,
     });
+  };
 
   const sidebar = new Sidebar({
     selectTask: (id) => {
@@ -407,6 +416,7 @@ async function main() {
       void openRole(role, anchor).catch(reportError);
     },
     repickRole: (role) => localStorage.removeItem(ROLES[role].kindKey),
+    saveRoles: (roles) => void rolesSet(roles).catch(reportError),
     listBots: botList,
     joinBot: botJoin,
     leaveBot: botLeave,
@@ -420,7 +430,6 @@ async function main() {
     reportError(error);
     // The cat retries the catalog if the initial read failed.
   }
-  void pmDir().then((dir) => sidebar.setRoleDir("pm", dir)).catch(reportError);
   void cliMismatch().then((why) => why && sidebar.setNotice(why)).catch(reportError);
   void staleTerminalCheck().then((found) => found && sidebar.setNotice(
     found.chats > 0
@@ -435,8 +444,33 @@ async function main() {
     true,
   )).catch(reportError);
   startUpdateChecks((why) => sidebar.setNotice(why));
-  // Preview mocks answer unknown commands with null; the 每日分析 row then stays hidden.
-  void dailyDir().then((dir) => dir && sidebar.setRoleDir("daily", dir)).catch(reportError);
+  // The roles' folders are only named here, not made (that waits until a role is opened). Awaited: the first-run
+  // guide below leaves their tasks out. Preview mocks answer unknown commands with null; the 每日分析 row then
+  // stays hidden.
+  const [pmPath, dailyPath] = await Promise.all([pmDir(), dailyDir()].map((dir) => dir.catch((e) => {
+    reportError(e);
+    return null;
+  })));
+  if (pmPath) sidebar.setRoleDir("pm", pmPath);
+  if (dailyPath) sidebar.setRoleDir("daily", dailyPath);
+  const guideDone = await guideDoneGet().catch(() => true);
+  // 我的 Bot's pinned roles: as saved, or decided once from what an earlier version left (roles.ts, #313).
+  const roleState = await rolesGet().catch((e) => {
+    reportError(e);
+    return null;
+  });
+  if (roleState?.shown) sidebar.setShownRoles(knownRoles(roleState.shown, ROLE_IDS));
+  else {
+    const shown = initialShownRoles(ROLE_IDS, {
+      tasks: file.tasks.length,
+      guideDone,
+      present: roleState?.present ?? [],
+      hiddenRaw: storedItem(HIDDEN_ROLES_KEY),
+    });
+    sidebar.setShownRoles(shown);
+    // Saved only when the backend answered (a preview has none).
+    if (roleState) void rolesSet(shown).catch(reportError);
+  }
   const body = document.createElement("div");
   body.className = "app-body";
   const tools = document.createElement("nav");
@@ -640,8 +674,9 @@ async function main() {
   fullscreenInset().then(applyFullscreen, reportError);
   // The statusbar is already visible while restoring a task; its sidebar action must be ready first.
   if (file.current) await showTask(file.current);
-  // First open: the one-screen guide (docs/ONBOARDING.md, 第 3 阶段). A failed read shows nothing.
-  if (shouldShowGuide(file.tasks.length, await guideDoneGet().catch(() => true))) showGuide(createTasks);
+  // First open: the one-screen guide (docs/ONBOARDING.md, 第 3 阶段). A failed read shows nothing. Only the
+  // user's own tasks count: having opened the 项目经理 or a bot does not make it a returning start (#313).
+  if (shouldShowGuide(ownTasks(file.tasks, sidebar.internalDirs()).length, guideDone)) showGuide(createTasks);
   // Otherwise, while tmux or every agent CLI is missing, the setup checklist (the guide has it in step 1).
   else {
     const check = () => {
@@ -705,6 +740,10 @@ async function main() {
     else if (payload === "search") focusSearch();
     else if (payload === "appearance") showAppearancePopover(sidebar.newButton);
     else if (payload === "check-update") checkForUpdates();
+    // Help → Welcome Guide: the first-run guide again, at any time (#313). One at a time.
+    else if (payload === "welcome-guide") {
+      if (!document.querySelector(".guide")) showGuide(createTasks);
+    }
     else if (payload === "setup-check") {
       void refreshClis().catch(reportError);
       showSetupChecklist();

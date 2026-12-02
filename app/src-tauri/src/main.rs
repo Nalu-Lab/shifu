@@ -397,10 +397,28 @@ async fn bot_open(app: AppHandle, id: String, kind: String, model: Option<String
     }).await?
 }
 
-/// The project manager's folder (its task is the one whose project is this folder).
+/// The project manager's folder (its task is the one whose project is this folder). Made when it is opened.
 #[tauri::command]
 fn pm_dir(cfg: State<Config>) -> Result<String, String> {
-    pm::ensure_dir(&cfg)
+    pm::role_dir_path(&cfg, "pm")
+}
+
+/// Which pinned roles are in 我的 Bot: `shown` once decided (settings.json `shown_roles`), and the roles whose
+/// folder an earlier version left, for the window to decide with the first time (#313).
+#[derive(serde::Serialize)]
+struct Roles {
+    shown: Option<Vec<String>>,
+    present: Vec<String>,
+}
+
+#[tauri::command]
+fn roles_get(cfg: State<Config>) -> Roles {
+    Roles { shown: shifu::launch::shown_roles(), present: pm::roles_present(&cfg) }
+}
+
+#[tauri::command]
+fn roles_set(roles: Vec<String>) -> Result<(), String> {
+    shifu::launch::save_shown_roles(&roles)
 }
 
 /// The project manager's task with an agent in it (`kind`, as picked the first time): started the first time and
@@ -415,10 +433,10 @@ async fn pm_open(app: AppHandle, kind: String, model: Option<String>, effort: Op
     }).await?
 }
 
-/// The 每日分析 folder (its task is pinned under 项目经理).
+/// The 每日分析 folder (its task is pinned under 项目经理). Made when it is opened.
 #[tauri::command]
 fn daily_dir(cfg: State<Config>) -> Result<String, String> {
-    daily::ensure_dir(&cfg)
+    pm::role_dir_path(&cfg, "daily")
 }
 
 /// The 每日分析 task with an agent in it, started like the project manager's. Scheduling is user-configured.
@@ -825,7 +843,12 @@ fn build_menu(app: &AppHandle) -> tauri::Result<Menu<tauri::Wry>> {
         .item(&item("split-right", tr("左右分屏", "Split Right"), "CmdOrCtrl+D")?)
         .build()?;
     let window_menu = SubmenuBuilder::new(app, tr("窗口", "Window")).minimize().maximize().build()?;
-    MenuBuilder::new(app).items(&[&app_menu, &file_menu, &edit_menu, &view_menu, &window_menu]).build()
+    // macOS's own Help menu (its id makes it the one with the search field). The first-run guide is shown once by
+    // itself; this opens it again (#313).
+    let help_menu = SubmenuBuilder::with_id(app, tauri::menu::HELP_SUBMENU_ID, tr("帮助", "Help"))
+        .item(&MenuItemBuilder::with_id("welcome-guide", tr("欢迎指南", "Welcome Guide")).build(app)?)
+        .build()?;
+    MenuBuilder::new(app).items(&[&app_menu, &file_menu, &edit_menu, &view_menu, &window_menu, &help_menu]).build()
 }
 
 fn main() {
@@ -949,6 +972,8 @@ fn main() {
             bot_save,
             bot_open,
             pm_dir,
+            roles_get,
+            roles_set,
             resources_get,
             agent_close_idle,
             on_screen_set,

@@ -78,6 +78,25 @@ export function withPickedFolders(projects: readonly Project[], picked: readonly
   return [...projects, ...empty];
 }
 
+/** The tasks the user made for their own work: not the pinned roles' or resident bots' (`internal`, their own
+ *  folders, which hold those agents' instructions). The first-run guide counts only these (#313). */
+export const ownTasks = (tasks: readonly Task[], internal: ReadonlySet<string | null>): Task[] =>
+  tasks.filter((t) => !internal.has(t.project));
+
+/** The folders the new-task popover lists: the user's projects in sidebar order, then folders picked earlier with no
+ *  task yet. A role's or bot's own folder is never offered: a task there would read that agent's instructions. */
+export function newTaskFolders(tasks: readonly Task[], order: readonly string[], picked: readonly string[], internal: ReadonlySet<string | null>): string[] {
+  return withPickedFolders(projectsOf(ownTasks(tasks, internal), order), picked, internal).map((p) => p.path);
+}
+
+/** The folder New Task starts with: the current task's while it is the user's own, else the folder of the user's
+ *  newest task, else none (the popover then asks for one). Opening the 项目经理 makes its task the current one, and
+ *  its folder must not become the default for unrelated work (#313). */
+export function newTaskPreselect(current: string | undefined, tasks: readonly Task[], internal: ReadonlySet<string | null>): string | undefined {
+  if (current !== undefined && !internal.has(current)) return current;
+  return [...ownTasks(tasks, internal)].sort(newestFirst)[0]?.project;
+}
+
 /** The new-task popover's folders once `dir` was picked: it goes first, and is the one selected. */
 export function pickFolder(folders: readonly string[], dir: string): { folders: string[]; selected: string } {
   return { folders: [dir, ...folders.filter((f) => f !== dir)], selected: dir };

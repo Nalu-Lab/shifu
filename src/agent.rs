@@ -92,6 +92,14 @@ pub struct Agent {
 }
 
 impl Agent {
+    /// Nothing ever came back from the agent: no hook named its conversation, finished a turn or moved it on from
+    /// `Starting`. It was never given a prompt, so there is no conversation of its own to resume. Resuming it by
+    /// "the latest conversation in this folder" (`--continue`, `--last`) would put another conversation's history,
+    /// such as an earlier one of the 项目经理 in its folder, into what the user opened as a new one (#313).
+    pub fn never_began(&self) -> bool {
+        self.session_id.as_deref().is_none_or(|s| s.trim().is_empty()) && self.last_message.is_none() && self.status == Status::Starting
+    }
+
     /// This record as a resume writes it before relaunching: `status` from now, and no finished turn on record
     /// (`turn_done`) until the relaunched agent reports one. Both resumes (the app's and the workbench's) use it.
     pub fn restarting(&self, status: Status) -> Agent {
@@ -745,6 +753,24 @@ mod tests {
         let order: Vec<String> = sorted_entries(vec![done, asking, approve, quoted], &live(&["%1", "%2", "%3", "%4"]))
             .into_iter().map(|e| e.agent.name).collect();
         assert_eq!(order, ["approve", "example", "asking", "done"]);
+    }
+
+    #[test]
+    fn only_an_agent_that_never_reported_anything_never_began() {
+        let mut a = sample("new", Status::Starting, 1, "%1");
+        assert!(a.never_began(), "started, never prompted");
+        a.session_id = Some(" ".into());
+        assert!(a.never_began(), "a blank id names nothing");
+        a.session_id = Some("s-1".into());
+        assert!(!a.never_began(), "a hook named its conversation");
+        a.session_id = None;
+        a.last_message = Some("done".into());
+        assert!(!a.never_began(), "it finished a turn");
+        a.last_message = None;
+        for status in [Status::Running, Status::Idle, Status::NeedsReply, Status::Exited] {
+            a.status = status;
+            assert!(!a.never_began(), "{status:?}: a hook reported; its latest conversation is still resumed");
+        }
     }
 
     #[test]

@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import type { AgentView, Mark, Status } from "./format";
-import { inDraggedOrder, pickFolder, projectsOf, type Task, runningMember, taskLabel, taskNeedsYou, taskStatus, waitingList, waitingPresentation, withPickedFolders } from "./tasks";
+import { inDraggedOrder, newTaskFolders, newTaskPreselect, ownTasks, pickFolder, projectsOf, type Task, runningMember, taskLabel, taskNeedsYou, taskStatus, waitingList, waitingPresentation, withPickedFolders } from "./tasks";
 
 function agent(name: string, status: Status, since = 1, mark?: Mark, title: string | null = null): AgentView {
   return { name, kind: "claude", cwd: "/w", dir_name: "w", branch: null, title, status, status_since: since, last_message: null, exited: status === "exited", mark };
@@ -274,5 +274,35 @@ describe("a folder picked for a new task", () => {
     const projects = projectsOf([task("t1", "/w/a", 10)]);
     expect(withPickedFolders(projects, ["/w/pm"], new Set(["/w/pm", null]))).toEqual(projects);
     expect(withPickedFolders(projects, [])).toEqual(projects);
+  });
+});
+
+describe("New Task outside the pinned roles' folders (#313)", () => {
+  const internal = new Set<string | null>(["/h/pm", "/h/daily", "/h/bots/tabby", null]);
+  const tasks = [task("pm", "/h/pm", 30), task("old", "/w/old", 10), task("new", "/w/new", 20), task("cat", "/h/bots/tabby", 40)];
+
+  it("counts only the user's own tasks", () => {
+    expect(ownTasks(tasks, internal).map((t) => t.id)).toEqual(["old", "new"]);
+    expect(ownTasks([task("pm", "/h/pm", 1)], internal)).toEqual([]);
+  });
+
+  it("keeps the current task's folder while it is the user's own", () => {
+    expect(newTaskPreselect("/w/old", tasks, internal)).toBe("/w/old");
+  });
+
+  it("falls back to the newest own project after the Project Manager or a bot was opened", () => {
+    expect(newTaskPreselect("/h/pm", tasks, internal)).toBe("/w/new");
+    expect(newTaskPreselect("/h/bots/tabby", tasks, internal)).toBe("/w/new");
+    expect(newTaskPreselect(undefined, tasks, internal)).toBe("/w/new");
+  });
+
+  it("selects nothing when the user has no project yet, so the popover asks for a folder", () => {
+    expect(newTaskPreselect("/h/pm", [task("pm", "/h/pm", 1)], internal)).toBeUndefined();
+    expect(newTaskPreselect(undefined, [], internal)).toBeUndefined();
+  });
+
+  it("never lists a role's or bot's folder, picked or not", () => {
+    expect(newTaskFolders(tasks, [], ["/w/fresh", "/h/daily"], internal)).toEqual(["/w/new", "/w/old", "/w/fresh"]);
+    expect(newTaskFolders([task("pm", "/h/pm", 1)], [], [], internal)).toEqual([]);
   });
 });

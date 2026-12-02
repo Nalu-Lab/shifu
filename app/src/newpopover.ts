@@ -322,8 +322,10 @@ type CreateTask = (project: string, name: string, kind: string) => Promise<void>
 export interface NewTaskOptions {
   /** Folders that already have tasks, then those picked earlier that have none yet. */
   projects: readonly string[];
-  /** Folder to start with: the "+" of a project row, else the current task's. */
+  /** Folder to start with: the "+" of a project row, else the current task's (see `newTaskPreselect`). */
   preselect?: string;
+  /** Folders never offered, not even from the recent list: the pinned roles' and resident bots' own (#313). */
+  exclude?: ReadonlySet<string | null>;
   create: CreateTask;
 }
 
@@ -457,7 +459,7 @@ export async function showNewTaskPopover(anchor: HTMLElement, opts: NewTaskOptio
   try {
     const recent = await recentDirs();
     if (dismiss === null) return;
-    for (const dir of recent) if (!folders.includes(dir)) folders.push(dir);
+    for (const dir of recent) if (!folders.includes(dir) && !opts.exclude?.has(dir)) folders.push(dir);
     selected ??= folders[0] ?? null;
     paintList();
   } catch (e) {

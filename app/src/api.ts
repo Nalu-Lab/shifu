@@ -75,6 +75,9 @@ export const botSave = (id: BotId, profile: BotProfile) => invoke<ResidentBot[]>
 export const botOpen = (id: BotId, kind: string, pick: PickArgs) => starting<Changed>(kind, "bot_open", { id, kind, ...pick });
 
 export const pmDir = () => invoke<string>("pm_dir");
+/** The pinned roles in 我的 Bot (`shown`, null until decided) and the roles whose folder an earlier version left. */
+export const rolesGet = () => invoke<{ shown: string[] | null; present: string[] } | null>("roles_get");
+export const rolesSet = (roles: string[]) => invoke<void>("roles_set", { roles });
 /** Why the installed `shifu` CLI does not match this app, or null when it does. */
 export const cliMismatch = () => invoke<string | null>("cli_mismatch");
 /** After an update that changed the signing certificate: whether the chats still run under the old build (F28). */

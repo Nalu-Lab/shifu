@@ -5,7 +5,7 @@
 
 use crate::agent::{self, Agent, PaneInfo, Res};
 use crate::commands::{open_agent_window, write_claude_hooks};
-use crate::launch::{model_flags, resume_command};
+use crate::launch::{agent_command, model_flags, resume_command};
 use crate::status::Status;
 use crate::tabs::page_name;
 use crate::tmux::{SIDEBAR_WIDTH, Tmux, page_panes, run_command};
@@ -245,7 +245,12 @@ fn resume(tmux: &Tmux, shifu: &str, agent: &Agent) -> Res<()> {
     }
     let settings = write_claude_hooks(agent.kind, shifu)?;
     let pick = model_flags(agent.kind, agent.model.as_deref(), agent.effort.as_deref());
-    let launch = resume_command(agent.kind, &agent.command, shifu, &settings, agent.session_id.as_deref(), &pick, crate::launch::permissions());
+    // One that never began has nothing to resume: it starts as new, not in this folder's latest conversation.
+    let launch = if agent.never_began() {
+        agent_command(agent.kind, &agent.command, shifu, &settings, &pick, crate::launch::permissions())
+    } else {
+        resume_command(agent.kind, &agent.command, shifu, &settings, agent.session_id.as_deref(), &pick, crate::launch::permissions())
+    };
     // 先写文件再起进程：新进程的第一个 hook 不能被这次写入盖掉
     let restarted = agent.restarting(Status::Starting);
     agent::save(&restarted)?;

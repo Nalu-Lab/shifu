@@ -336,6 +336,23 @@ pub fn save_guide_done() -> Result<(), String> {
     save_setting_in(&settings_path(), "guide_done", json!(true))
 }
 
+/// The pinned roles (项目经理 `pm`, 每日分析 `daily`) the user has in 我的 Bot (`shown_roles` in the same file),
+/// once decided. `None`: not decided yet; the window decides once, from what an earlier version left (#313). A
+/// value that is not a list of names reads as not decided.
+pub fn shown_roles() -> Option<Vec<String>> {
+    shown_roles_in(&settings_path())
+}
+
+fn shown_roles_in(path: &std::path::Path) -> Option<Vec<String>> {
+    let text = std::fs::read_to_string(path).ok()?;
+    let list = serde_json::from_str::<Value>(&text).ok()?.get("shown_roles")?.as_array()?.clone();
+    list.into_iter().map(|v| v.as_str().map(str::to_string)).collect()
+}
+
+pub fn save_shown_roles(roles: &[String]) -> Result<(), String> {
+    save_setting_in(&settings_path(), "shown_roles", json!(roles))
+}
+
 /// Sets one key of settings.json, keeping the others.
 pub(crate) fn save_setting_in(path: &std::path::Path, key: &str, value: Value) -> Result<(), String> {
     edit_settings_in(path, |settings| {
@@ -782,6 +799,25 @@ mod tests {
         assert_eq!(settle_permissions_in(&dir), Some(Permissions::Own));
         std::fs::write(&path, r#"{"guide_done": "yes"}"#).unwrap();
         assert!(!guide_done_in(&path));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn shown_roles_are_undecided_until_saved_and_an_empty_choice_stays_empty() {
+        let dir = std::env::temp_dir().join(format!("shifu-roles-{}", std::process::id()));
+        let path = dir.join("settings.json");
+        assert_eq!(shown_roles_in(&path), None, "no file");
+        save_setting_in(&path, "guide_done", json!(true)).unwrap();
+        assert_eq!(shown_roles_in(&path), None, "not decided yet");
+        save_setting_in(&path, "shown_roles", json!([])).unwrap();
+        assert_eq!(shown_roles_in(&path), Some(vec![]), "a new user's empty 我的 Bot is a decision");
+        save_setting_in(&path, "shown_roles", json!(["pm", "daily"])).unwrap();
+        assert_eq!(shown_roles_in(&path), Some(vec!["pm".to_string(), "daily".to_string()]));
+        assert!(guide_done_in(&path), "the other settings stay");
+        for bad in [json!("pm"), json!([1]), json!(null), json!({"pm": true})] {
+            save_setting_in(&path, "shown_roles", bad.clone()).unwrap();
+            assert_eq!(shown_roles_in(&path), None, "{bad}");
+        }
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

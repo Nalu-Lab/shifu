@@ -34,6 +34,28 @@ fn ensure_dir_for(cfg: &Config, chinese: bool) -> Result<String, String> {
     ensure_role_dir(cfg, "pm", &brief(&cfg.shifu_bin, chinese), legacy.as_deref())
 }
 
+/// Where a pinned role's folder `<home>/<folder>` is, as tasks store it (canonical), without making it: the sidebar
+/// needs the path to tell the role's task apart, but the folder and its instructions are prepared only when the
+/// role is opened (`ensure_role_dir`), so a new user who never adds it gets none (#313).
+pub fn role_dir_path(cfg: &Config, folder: &str) -> Result<String, String> {
+    let dir = cfg.home.join(folder);
+    let real = match dir.canonicalize() {
+        Ok(real) => real,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            std::fs::create_dir_all(&cfg.home).map_err(|e| format!("create {} failed: {e}", cfg.home.display()))?;
+            cfg.home.canonicalize().map_err(|e| format!("{}: {e}", cfg.home.display()))?.join(folder)
+        }
+        Err(e) => return Err(format!("{}: {e}", dir.display())),
+    };
+    Ok(real.to_string_lossy().into_owned())
+}
+
+/// The pinned roles whose folder is already there: an earlier version made both at every start, so a folder means
+/// the person used Shifu before and keeps the roles they had in 我的 Bot (#313).
+pub fn roles_present(cfg: &Config) -> Vec<String> {
+    ["pm", "daily"].into_iter().filter(|folder| cfg.home.join(folder).is_dir()).map(str::to_string).collect()
+}
+
 /// Shifu's own text as of the last start, kept beside the instructions so an edited file can be told apart.
 const SHIPPED: &str = ".shifu-default";
 
@@ -113,6 +135,19 @@ mod tests {
         let home = std::env::temp_dir().join(format!("shifu-role-test-{tag}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&home);
         Config { home, socket: "s".into(), shifu_bin: "shifu".into(), user_statusline: None }
+    }
+
+    #[test]
+    fn the_role_path_is_known_before_its_folder_is_made_and_matches_the_made_one() {
+        let cfg = role_home("path");
+        std::fs::create_dir_all(&cfg.home).unwrap();
+        let before = role_dir_path(&cfg, "pm").unwrap();
+        assert!(!cfg.home.join("pm").exists(), "asking for the path makes nothing");
+        assert!(roles_present(&cfg).is_empty());
+        assert_eq!(ensure_role_dir(&cfg, "pm", "duties", None).unwrap(), before, "the task found by path is the role's");
+        assert_eq!(role_dir_path(&cfg, "pm").unwrap(), before);
+        assert_eq!(roles_present(&cfg), ["pm"]);
+        std::fs::remove_dir_all(&cfg.home).unwrap();
     }
 
     #[test]
