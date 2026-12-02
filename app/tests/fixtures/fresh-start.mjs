@@ -31,21 +31,34 @@ async function start(browser, server, state) {
   await page.evaluate(`(async () => {
     const state = ${JSON.stringify(state)};
     window.__calls = {};
+    window.__seq = [];
+    const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms ?? 0));
+    let rolesGets = 0;
     const { mockIPC } = await import("/node_modules/@tauri-apps/api/mocks.js");
-    mockIPC((cmd, args) => {
+    mockIPC(async (cmd, args) => {
       (window.__calls[cmd] ??= []).push(args);
+      window.__seq.push(cmd);
       switch (cmd) {
-        case "agents_list": return [];
+        case "agents_list": return state.agents ?? [];
+        case "search_conversations": return [];
         case "tasks_load": return state.file;
         case "layout_load": return null;
         case "pm_dir": if (state.pmFail) throw "pm lookup failed"; return "/h/pm";
         case "daily_dir": return "/h/daily";
         case "bots_dir": if (state.botsDirFail) throw "bots lookup failed"; return "/h/bots";
-        case "roles_get": if (state.rolesGetFail) throw "settings.json: permission denied"; return state.roles;
-        case "roles_set": if (state.rolesSetFail) throw "settings.json: disk full"; return null;
+        case "roles_get":
+          // \`rolesGetFail\`: always fails; \`rolesGetFailFirst\`: the first n fail, later ones answer after \`rolesGetDelay\`.
+          if (state.rolesGetFail || ++rolesGets <= (state.rolesGetFailFirst ?? 0)) throw "settings.json: permission denied";
+          await sleep(state.rolesGetDelay);
+          return state.roles;
+        case "roles_set":
+          await sleep(state.rolesSetDelay);
+          if (state.rolesSetFail) throw "settings.json: disk full";
+          return null;
         case "recent_dirs": return state.recent;
         case "projects_scan": return { projects: [], protected_left: [], partial: false };
         case "permissions_get": return "own";
+        case "permissions_chosen": return true;
         case "language_get": return "en";
         case "ui_chinese": return false;
         case "guide_done_get": return false;
@@ -197,6 +210,93 @@ it.skipIf(!connector)("brings a restored Project Manager task's instructions up 
     const page = await start(browser, server, { file: { current: "pm", tasks: [pm] }, roles: { shown: ["pm"], present: ["pm"] }, recent: [] });
     try {
       await expect.poll(() => page.evaluate("window.__calls.role_refresh"), { timeout: 5000 }).toEqual([{ role: "pm" }]);
+    } finally { await page.close(); }
+  } finally { await browser.close(); await server.close(); }
+}, 30000);
+
+it.skipIf(!connector)("does not take the setup checklist's install task for the user's first project", async () => {
+  const browser = await createRequire(import.meta.url)(connector).connect();
+  const server = await appServer();
+  try {
+    await server.listen();
+    const install = { id: "s", project: "/Users/me", name: "Install Codex", auto_name: false, created_at: 1, agents: [], setup: true };
+    const page = await start(browser, server, { file: { current: "s", tasks: [install] }, roles: { shown: [], present: [] }, recent: ["/Users/me"] });
+    try {
+      const guide = page.locator(".welcome-guide");
+      await guide.waitFor({ timeout: 5000 });
+      await guide.getByRole("button", { name: "Skip" }).click();
+      await guide.waitFor({ state: "detached" });
+      await page.getByRole("button", { name: "New Task" }).click();
+      await page.locator(".new-pop .dir-choose").waitFor({ timeout: 5000 });
+      expect(await page.locator(".new-pop .dir-select").count()).toBe(0);
+    } finally { await page.close(); }
+  } finally { await browser.close(); await server.close(); }
+}, 30000);
+
+it.skipIf(!connector)("applies two My Bots changes made during settings recovery, in order, to the recovered list", async () => {
+  const browser = await createRequire(import.meta.url)(connector).connect();
+  const server = await appServer();
+  const file = { current: null, tasks: [{ id: "w", project: "/w/mine", name: "Mine", auto_name: false, created_at: 1, agents: [] }] };
+  try {
+    await server.listen();
+    const page = await start(browser, server, { file, roles: { shown: [], present: [] }, recent: [], rolesGetFailFirst: 3, rolesGetDelay: 400 });
+    try {
+      await expect.poll(() => page.evaluate("window.__calls.roles_get.length"), { timeout: 5000 }).toBe(3);
+      await page.getByRole("button", { name: "Add or Remove Bots" }).click();
+      await page.getByRole("button", { name: "Add Project Manager" }).click();
+      await page.getByRole("button", { name: "Add Daily Analysis" }).click();
+      await expect.poll(() => page.evaluate("window.__calls.roles_set"), { timeout: 5000 }).toEqual([{ roles: ["pm"] }, { roles: ["pm", "daily"] }]);
+      expect(await page.evaluate("window.__calls.roles_get.length")).toBe(4);
+      await page.keyboard.press("Escape");
+      await page.locator(".resident-section").getByLabel("Daily Analysis", { exact: true }).waitFor({ timeout: 5000 });
+    } finally { await page.close(); }
+  } finally { await browser.close(); await server.close(); }
+}, 30000);
+
+it.skipIf(!connector)("keeps a reopened picker in step with a save that fails after it opened", async () => {
+  const browser = await createRequire(import.meta.url)(connector).connect();
+  const server = await appServer();
+  const file = { current: null, tasks: [{ id: "w", project: "/w/mine", name: "Mine", auto_name: false, created_at: 1, agents: [] }] };
+  try {
+    await server.listen();
+    const page = await start(browser, server, { file, roles: { shown: [], present: [] }, recent: [], rolesSetFail: true, rolesSetDelay: 800 });
+    try {
+      const addOrRemove = page.getByRole("button", { name: "Add or Remove Bots" });
+      await addOrRemove.click();
+      await page.getByRole("button", { name: "Add Project Manager" }).click();
+      await page.keyboard.press("Escape");
+      await page.locator(".bot-picker").waitFor({ state: "detached" });
+      await addOrRemove.click();
+      // Reopened while the write is pending: it shows the change, then what was saved once the write fails.
+      await page.getByRole("button", { name: "Add Project Manager" }).waitFor({ timeout: 5000 });
+      expect(await page.getByRole("button", { name: "Open Conversation" }).count()).toBe(0);
+    } finally { await page.close(); }
+  } finally { await browser.close(); await server.close(); }
+}, 30000);
+
+it.skipIf(!connector)("brings a role's instructions up to date before resuming its conversation from Search", async () => {
+  const browser = await createRequire(import.meta.url)(connector).connect();
+  const server = await appServer();
+  try {
+    await server.listen();
+    const pmAgent = { name: "claude-pm", kind: "claude", cwd: "/h/pm", dir_name: "pm", branch: null, title: "Status report",
+      status: "exited", status_since: 1, last_message: null, exited: true };
+    const tasks = [
+      { id: "w", project: "/w/mine", name: "Mine", auto_name: false, created_at: 2, agents: [] },
+      { id: "pm", project: "/h/pm", name: "Project Manager", auto_name: false, created_at: 1, agents: ["claude-pm"] },
+    ];
+    const page = await start(browser, server, { file: { current: "w", tasks }, roles: { shown: ["pm"], present: ["pm"] }, recent: [], agents: [pmAgent] });
+    try {
+      const guide = page.locator(".welcome-guide");
+      if (await guide.count()) {
+        await guide.getByRole("button", { name: "Skip" }).click();
+        await guide.waitFor({ state: "detached" });
+      }
+      await page.locator(".side-search-input").fill("Status");
+      await page.locator(".search-row").first().click();
+      await expect.poll(() => page.evaluate("window.__seq.filter((c) => c === 'role_refresh' || c === 'agent_resume')"), { timeout: 5000 })
+        .toEqual(["role_refresh", "agent_resume"]);
+      expect(await page.evaluate("window.__calls.role_refresh")).toEqual([{ role: "pm" }]);
     } finally { await page.close(); }
   } finally { await browser.close(); await server.close(); }
 }, 30000);

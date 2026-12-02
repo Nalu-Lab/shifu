@@ -61,6 +61,7 @@ import {
   tasksLoad,
   type CliReport,
   setBeforeAgentStart,
+  setBeforeRelaunch,
   setupRun,
   uiChinese,
   languageGet,
@@ -116,7 +117,7 @@ import {
   setWindowFocused,
   subscribe,
 } from "./store";
-import { type TaskFile, isOwnedDir, newTaskFolders, newTaskPreselect, ownershipKnown, ownTasks, runningMember, taskOfAgent } from "./tasks";
+import { type TaskFile, isOwnedDir, setupOnlyDirs, newTaskFolders, newTaskPreselect, ownershipKnown, ownTasks, runningMember, taskOfAgent } from "./tasks";
 import { loadWaitingSeen, WAITING_SEEN_KEY } from "./waitingseen";
 
 const PINNED_TASKS_KEY = "shifu.pinnedTasks";
@@ -254,6 +255,8 @@ async function main() {
   });
 
   const createTask = async (project: string, name: string, kind: string) => {
+    // A role's folder is never offered, but one can still be picked by hand.
+    await refreshRoleDir(project);
     const { file } = await taskNew(project, name, kind, pickArgs(pickFor(kind)));
     dropPickedFolder(project);
     // The new agent has to be in the list before its task is shown, or the panel would be dropped as stale.
@@ -294,10 +297,15 @@ async function main() {
    *  its Shifu-made instructions follow the current language and version first, as opening its row does; the
    *  user's edits stay (#313). A failure is reported and the work goes ahead. */
   async function refreshRoleOf(taskId: string | null): Promise<void> {
-    const project = getTasks().find((t) => t.id === taskId)?.project;
+    await refreshRoleDir(getTasks().find((t) => t.id === taskId)?.project);
+  }
+  async function refreshRoleDir(project: string | undefined): Promise<void> {
     const role = project === undefined ? null : sidebar.roleOfDir(project);
     if (role) await roleRefresh(role).catch(reportError);
   }
+  // Resume and Retry, from wherever (the sidebar, a search result, the exited banner): a role conversation's
+  // folder is brought up to date before its process starts again.
+  setBeforeRelaunch((name) => refreshRoleOf(taskOfAgent(getTasks(), name)?.id ?? null));
 
   /** Add an agent to the current task and open it (in `group` if given, or split off it toward `direction`). */
   const addAgent = async (kind: string, group?: DockviewGroupPanel, direction?: "below" | "right") => {
@@ -388,12 +396,14 @@ async function main() {
     const owned = sidebar.ownedDirs();
     // While Shifu's own folders are not known, nothing is offered that could be one: the user picks a folder.
     const known = ownershipKnown(owned);
+    // The home folder an install terminal was opened in is not offered from the recent list either.
+    const setupOnly = setupOnlyDirs(getTasks(), owned, getPickedFolders());
     void showNewTaskPopover(anchor, {
       projects: known ? newTaskFolders(getTasks(), getProjectOrder(), getPickedFolders(), owned) : [],
       // A project row's "+" names its folder; while ownership is unknown such a row can be a role's or bot's, so it
       // gets the same check as the current task's folder.
-      preselect: newTaskPreselect(project ?? getCurrentTask()?.project, getTasks(), owned),
-      exclude: (dir) => !known || isOwnedDir(dir, owned),
+      preselect: newTaskPreselect(project ?? getCurrentTask()?.project, getTasks(), owned, getPickedFolders()),
+      exclude: (dir) => !known || isOwnedDir(dir, owned) || setupOnly.has(dir),
       create: createTask,
     });
   };
@@ -486,7 +496,8 @@ async function main() {
         const state = await rolesGet();
         if (state?.shown) return { roles: knownRoles(state.shown, ROLE_IDS), save: false };
         const roles = initialShownRoles(ROLE_IDS, {
-          tasks: getTasks().length,
+          // The setup checklist's install terminals are not use of Shifu by the person.
+          tasks: getTasks().filter((t) => !t.setup).length,
           guideDone,
           present: state?.present ?? [],
           hiddenRaw: storedItem(HIDDEN_ROLES_KEY),

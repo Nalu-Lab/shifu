@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import type { AgentView, Mark, Status } from "./format";
-import { inDraggedOrder, isOwnedDir, newTaskFolders, newTaskPreselect, ownershipKnown, ownTasks, pickFolder, projectsOf, type Task, runningMember, taskLabel, taskNeedsYou, taskStatus, waitingList, waitingPresentation, withPickedFolders } from "./tasks";
+import { inDraggedOrder, isOwnedDir, setupOnlyDirs, newTaskFolders, newTaskPreselect, ownershipKnown, ownTasks, pickFolder, projectsOf, type Task, runningMember, taskLabel, taskNeedsYou, taskStatus, waitingList, waitingPresentation, withPickedFolders } from "./tasks";
 
 function agent(name: string, status: Status, since = 1, mark?: Mark, title: string | null = null): AgentView {
   return { name, kind: "claude", cwd: "/w", dir_name: "w", branch: null, title, status, status_since: since, last_message: null, exited: status === "exited", mark };
@@ -309,6 +309,21 @@ describe("New Task outside the pinned roles' folders (#313)", () => {
     // A project row's "+" names its folder; a role's or bot's never becomes the suggestion.
     expect(newTaskPreselect("/h/bots/cheddar", tasks, owned)).toBe("/w/new");
     expect(newTaskPreselect("/h/bots/cheddar", tasks, { roles: [null, "/h/daily"], botsRoot: null })).toBeUndefined();
+  });
+
+  it("leaves the setup checklist's install task out, unless the user works in that folder too", () => {
+    const install = { ...task("setup", "/Users/me", 50), setup: true };
+    expect(ownTasks([install], owned)).toEqual([]);
+    expect(newTaskPreselect("/Users/me", [install], owned)).toBeUndefined();
+    expect(newTaskPreselect("/Users/me", [install, ...tasks], owned)).toBe("/w/new");
+    expect(newTaskFolders([install], [], [], owned)).toEqual([]);
+    expect([...setupOnlyDirs([install], owned)]).toEqual(["/Users/me"]);
+    // Chosen on purpose: a task of their own there, or a picked folder.
+    const mine = task("mine", "/Users/me", 60);
+    expect(newTaskPreselect("/Users/me", [install, mine], owned)).toBe("/Users/me");
+    expect([...setupOnlyDirs([install, mine], owned)]).toEqual([]);
+    expect([...setupOnlyDirs([install], owned, ["/Users/me"])]).toEqual([]);
+    expect(newTaskFolders([install], [], ["/Users/me"], owned)).toEqual(["/Users/me"]);
   });
 
   it("never lists a role's or bot's folder, picked or not", () => {

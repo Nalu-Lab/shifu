@@ -19,6 +19,13 @@ export const setBeforeAgentStart = (gate: (kind?: string) => Promise<void>) => {
 };
 const starting = <T>(kind: string | undefined, cmd: string, args: Record<string, unknown>) =>
   beforeAgentStart(kind).then(() => invoke<T>(cmd, args));
+/** Runs before an existing conversation's process is started again (Resume, Retry), whoever asks: the sidebar, a
+ *  search result, the exited banner. main.ts brings a pinned role's instructions up to date there (#313). */
+let beforeRelaunch: (name: string) => Promise<void> = () => Promise.resolve();
+export const setBeforeRelaunch = (step: (name: string) => Promise<void>) => {
+  beforeRelaunch = step;
+};
+const relaunching = (name: string, cmd: string) => beforeRelaunch(name).then(() => starting<void>(undefined, cmd, { name }));
 
 export const agentNew = (kind: string, cwd: string) => starting<string>(kind, "agent_new", { kind, cwd });
 /** Ends the agent and takes it off its task. */
@@ -150,9 +157,9 @@ export const fileSave = (path: string, expected: string, text: string) => invoke
 /** Raw bytes in the body; the name in a header, percent-encoded because headers are ASCII. */
 export const dropSave = (name: string, bytes: ArrayBuffer) =>
   invoke<string>("drop_save", bytes, { headers: { "x-name": encodeURIComponent(name) } });
-export const agentResume = (name: string) => starting<void>(undefined, "agent_resume", { name });
+export const agentResume = (name: string) => relaunching(name, "agent_resume");
 /** Starts an agent that ended at its launch again, fresh (see `retry_agent`). */
-export const agentRetry = (name: string) => starting<void>(undefined, "agent_retry", { name });
+export const agentRetry = (name: string) => relaunching(name, "agent_retry");
 
 /** Why an agent ended right after it started (src/launch_failure.rs). */
 export interface LaunchFailure {

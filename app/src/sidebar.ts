@@ -722,6 +722,10 @@ export class Sidebar {
   private roleSaves = this.newRoleSaves([]);
   /** False while the saved roles could not be read: nothing is written over them until a read succeeds. */
   private rolesKnown = true;
+  /** The read that recovers them, shared by every change made while it runs. */
+  private recovering: Promise<boolean> | null = null;
+  /** Repaints the picker shown last with the roles as saved (`rolesSettled`). */
+  private pickerFollow: ((roles: readonly PickerRole[]) => void) | null = null;
   /** `<home>/bots`: every resident bot's folder is in it (`setBotsRoot`). */
   private botsRoot: string | null = null;
   private readonly botRows = el("div", "resident-bots");
@@ -919,8 +923,15 @@ export class Sidebar {
   private newRoleSaves(saved: readonly Role[]): RoleSaves<Role> {
     return new RoleSaves<Role>(saved, (roles) => this.actions.saveRoles(roles), (roles) => {
       this.shownRoles = new Set(roles);
-      this.render();
+      this.rolesSettled();
     }, reportError);
+  }
+
+  /** The rows changed to what is saved: the open picker (the one shown last) follows, whichever picker the change
+   *  was made in. */
+  private rolesSettled(): void {
+    this.render();
+    this.pickerFollow?.(this.pickerRoles());
   }
 
   /** The pinned roles in 我的 Bot: as saved, or as main.ts decided them the first time (`save`, then written). */
@@ -929,7 +940,7 @@ export class Sidebar {
     this.shownRoles = new Set(roles);
     this.roleSaves = this.newRoleSaves(roles);
     if (save) void this.roleSaves.save(roles);
-    this.render();
+    this.rolesSettled();
   }
 
   /** The saved roles could not be read: none is shown, and a change waits for a successful read (`setRoleShown`), so
@@ -937,18 +948,20 @@ export class Sidebar {
   setRolesUnknown(): void {
     this.rolesKnown = false;
     this.shownRoles = new Set();
-    this.render();
+    this.rolesSettled();
   }
 
   /** Adds or removes a role; resolves once that is saved or has failed, the rows then showing what is saved. */
   private async setRoleShown(role: Role, shown: boolean): Promise<void> {
     if (!this.rolesKnown) {
-      const read = await this.actions.loadRoles();
-      if (!read) {
-        reportError(tr("读不到「我的 Bot」的设置，没有改动。", "Couldn't read your My Bots settings; nothing was changed."));
-        return;
-      }
-      this.setShownRoles(read.roles, read.save);
+      // One read for every change made meanwhile: each is applied after it, in the order made, to what it found.
+      this.recovering ??= this.actions.loadRoles().then((read) => {
+        this.recovering = null;
+        if (read) this.setShownRoles(read.roles, read.save);
+        else reportError(tr("读不到「我的 Bot」的设置，没有改动。", "Couldn't read your My Bots settings; nothing was changed."));
+        return read !== null;
+      });
+      if (!(await this.recovering)) return;
     }
     const next = new Set(this.shownRoles);
     if (shown) next.add(role);
@@ -996,6 +1009,7 @@ export class Sidebar {
         return this.pickerRoles();
       },
       openRole: (id, opener) => this.actions.openRole(id as Role, opener),
+      follow: (update) => (this.pickerFollow = update),
       join: async (id) => {
         const bots = await this.actions.joinBot(id);
         localStorage.setItem(HEADER_CAT_KEY, id);
