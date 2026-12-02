@@ -66,6 +66,7 @@ const TERMINAL_DEADLINE: std::time::Duration = std::time::Duration::from_secs(1)
 #[derive(Debug, Default)]
 pub struct TerminalPart {
     pub rows: Vec<Row>,
+    pub signoffs: Option<String>,
     pub note: Option<String>,
 }
 
@@ -74,6 +75,8 @@ pub struct TerminalPart {
 #[derive(Debug, Default, Serialize, serde::Deserialize)]
 struct TerminalReport {
     rows: Vec<Row>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    signoffs: Option<String>,
     unreadable: usize,
     error: Option<String>,
 }
@@ -91,7 +94,7 @@ fn terminal_report() -> TerminalReport {
     // Measured here, where its tmux server's pane pids are known; the report carries only the figures.
     let mut rows = rows_of(agents);
     add_memory(&mut rows);
-    TerminalReport { rows, unreadable: problems.len(), error: None }
+    TerminalReport { rows, unreadable: problems.len(), ..Default::default() }
 }
 
 /// The conversations `shifu new` started in the terminal workbench (`~/.shifu`, tmux server `shifu`), when this run
@@ -103,11 +106,12 @@ fn terminal_part() -> TerminalPart {
         return TerminalPart::default();
     }
     let home = std::path::PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join(".shifu");
-    if matches!(home.join("agents").try_exists(), Ok(false)) {
+    if matches!(home.join("agents").try_exists(), Ok(false)) && matches!(home.join("signoffs").try_exists(), Ok(false)) {
         return TerminalPart::default();
     }
     let failed = |why: String| TerminalPart {
         rows: Vec::new(),
+        signoffs: None,
         note: Some(crate::trf!("终端工作台的对话这次没列出来（{why}）；运行 shifu ls 看。", "The terminal workbench's conversations could not be listed this time ({why}); run shifu ls to see them.")),
     };
     let exe = match std::env::current_exe() {
@@ -142,7 +146,7 @@ fn terminal_part() -> TerminalPart {
         "{unreadable} conversation record(s) in {} could not be read; shifu ls says why.",
         home.join("agents").display()
     ));
-    TerminalPart { rows: report.rows, note }
+    TerminalPart { rows: report.rows, signoffs: report.signoffs, note }
 }
 
 /// `status`'s internal argument for `terminal_part`'s child.
@@ -152,9 +156,13 @@ const TERMINAL_PART_ARG: &str = "--terminal-part";
 /// With none in the app, only the terminal's part: a newcomer who ran `shifu new` sees the conversation they just
 /// started, and a terminal list that could not be read is never summed up as "no conversations".
 pub fn status_text_with_terminal(app: &[Row], terminal: &TerminalPart, now: u64) -> String {
-    if terminal.rows.is_empty() && terminal.note.is_none() {
-        return status_text(app, now);
-    }
+    status_sections(app, None, terminal, now)
+}
+
+fn status_sections(app: &[Row], app_signoffs: Option<String>, terminal: &TerminalPart, now: u64) -> String {
+    let mut app_text = status_text(app, now);
+    if let Some(signs) = &app_signoffs { app_text.push_str(&format!("\n\n{signs}")); }
+    if terminal.rows.is_empty() && terminal.note.is_none() && terminal.signoffs.is_none() { return app_text; }
     let mut section = crate::lang::tr(
         "终端工作台里的对话（shifu new 开的；运行 shifu 打开它）：",
         "In the terminal workbench (started with shifu new; run shifu to open it):",
@@ -166,7 +174,8 @@ pub fn status_text_with_terminal(app: &[Row], terminal: &TerminalPart, now: u64)
     if let Some(note) = &terminal.note {
         section.push_str(&format!("\n  {note}"));
     }
-    if app.is_empty() { section } else { format!("{}\n\n{section}", status_text(app, now)) }
+    if let Some(signs) = &terminal.signoffs { section.push_str(&format!("\n\n{signs}")); }
+    if app.is_empty() && app_signoffs.is_none() { section } else { format!("{app_text}\n\n{section}") }
 }
 
 /// Keep task identity separate from its display name: two tasks can share a name.
@@ -365,6 +374,13 @@ pub fn send(tmux: &Tmux, pane: &str, text: &str) -> Res<()> {
     tmux.run(["send-keys", "-t", pane, "Enter"]).map(|_| ())
 }
 
+fn signoff_report(rows: &[Row]) -> Option<String> {
+    match crate::sign::status_section(&shifu_home(), rows) {
+        Ok(signs) => (!signs.is_empty()).then_some(signs),
+        Err(e) => Some(crate::trf!("签字不可读：{e}", "Sign-offs unavailable: {e}")),
+    }
+}
+
 pub fn cmd_status(args: &[String]) -> Res<()> {
     let measured = || {
         let mut rows = rows();
@@ -373,15 +389,14 @@ pub fn cmd_status(args: &[String]) -> Res<()> {
     };
     let report = match args.first().map(String::as_str) {
         Some("--json") => serde_json::to_string_pretty(&measured()).map_err(|e| e.to_string())?,
-        Some(TERMINAL_PART_ARG) => serde_json::to_string(&terminal_report()).map_err(|e| e.to_string())?,
+        Some(TERMINAL_PART_ARG) => {
+            let mut report = terminal_report();
+            report.signoffs = signoff_report(&report.rows);
+            serde_json::to_string(&report).map_err(|e| e.to_string())?
+        }
         None => {
             let rows = measured();
-            let mut text = status_text_with_terminal(&rows, &terminal_part(), now_secs());
-            match crate::sign::status_section(&shifu_home(), &rows) {
-                Ok(signs) if !signs.is_empty() => text.push_str(&format!("\n\n{signs}")),
-                Err(e) => text.push_str(&crate::trf!("\n\n签字不可读：{e}", "\n\nSign-offs unavailable: {e}")),
-                _ => {}
-            }
+            let text = status_sections(&rows, signoff_report(&rows), &terminal_part(), now_secs());
             // The Mac's memory only when it is tight, so a calm Mac's status stays as short as before.
             let host = crate::memory::Host::read();
             if host.pressure == crate::memory::Pressure::Normal { text } else { format!("{text}\n\n{}", host.summary()) }
@@ -812,7 +827,7 @@ mod tests {
     #[test]
     fn the_terminal_workbench_s_memory_comes_through_its_report() {
         let usage = crate::memory::Usage { bytes: 600 << 20, processes: 2, cpu: 0.0 };
-        let report = TerminalReport { rows: vec![Row { memory: Some(usage), ..row("t-1", "终端里的", None, Status::NeedsReply, 900, None) }], unreadable: 0, error: None };
+        let report = TerminalReport { rows: vec![Row { memory: Some(usage), ..row("t-1", "终端里的", None, Status::NeedsReply, 900, None) }], unreadable: 0, ..Default::default() };
         let back: TerminalReport = serde_json::from_str(&serde_json::to_string(&report).unwrap()).unwrap();
         assert_eq!(back.rows[0].memory, Some(usage));
         // A report without the field (an older CLI) still reads, with no figure.
@@ -822,7 +837,7 @@ mod tests {
             v
         }).unwrap();
         assert_eq!(older.memory, None);
-        let text = status_text_with_terminal(&[], &TerminalPart { rows: back.rows, note: None }, 1000);
+        let text = status_text_with_terminal(&[], &TerminalPart { rows: back.rows, ..Default::default() }, 1000);
         assert!(text.contains("终端里的  claude  1分  600 MB  [t-1]"), "{text}");
     }
 
@@ -860,7 +875,7 @@ mod tests {
     #[test]
     fn status_shows_the_terminal_workbench_s_conversations_under_their_own_heading() {
         let app = [row("claude-app", "应用里的", None, Status::Idle, 900, None)];
-        let part = |rows: &[Row], note: Option<&str>| TerminalPart { rows: rows.to_vec(), note: note.map(Into::into) };
+        let part = |rows: &[Row], note: Option<&str>| TerminalPart { rows: rows.to_vec(), note: note.map(Into::into), ..Default::default() };
         let terminal = [row("codex-x", "终端里的", None, Status::Starting, 990, None)];
         assert_eq!(status_text_with_terminal(&app, &part(&[], None), 1000), status_text(&app, 1000));
         let only = status_text_with_terminal(&[], &part(&terminal, None), 1000);

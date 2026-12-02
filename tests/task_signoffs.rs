@@ -139,3 +139,35 @@ fn only_the_verified_pane_can_sign_its_task_and_display_the_result() {
     assert!(!extra.status.success());
     fs::remove_dir_all(root).unwrap();
 }
+
+#[test]
+fn default_status_includes_signatures_from_both_homes_without_live_conversations() {
+    let root = std::env::temp_dir().join(format!("shifu-sign-both-{}", std::process::id()));
+    let terminal = root.join(".shifu");
+    let app = terminal.join("app");
+    for (home, name) in [(&terminal, "Terminal game"), (&app, "App game")] {
+        fs::create_dir_all(home.join("signoffs")).unwrap();
+        fs::write(
+            home.join("tasks.json"),
+            serde_json::json!({"tasks":[{"id":"t-1","name":name,"auto_name":false,"agents":[]}]})
+                .to_string(),
+        )
+        .unwrap();
+        let sign = serde_json::json!({"at": 1, "by": "worker", "task_id":"t-1","task":name,"verdict":"approved","checked":format!("Checked {name}"),"commit":null});
+        fs::write(home.join("signoffs/t-1.jsonl"), format!("{sign}\n")).unwrap();
+    }
+    let output = Command::new(env!("CARGO_BIN_EXE_shifu"))
+        .env("HOME", &root)
+        .env_remove("SHIFU_HOME")
+        .env_remove("SHIFU_SOCKET")
+        .args(["status"])
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    let report = String::from_utf8(output.stdout).unwrap();
+    assert!(
+        report.contains("Checked App game") && report.contains("Checked Terminal game"),
+        "{report}"
+    );
+    fs::remove_dir_all(root).unwrap();
+}

@@ -343,6 +343,19 @@ fn tool_output(cmd: &mut Command, max_bytes: usize) -> Res<String> {
     String::from_utf8(out.stdout).map_err(|e| e.to_string())
 }
 
+/// Pre-origin releases recorded their tmux executable. The CLI workbench and app used separate standard sockets.
+fn legacy_socket(home: &Path) -> PathBuf {
+    let workbench = std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .map(|user| user.join(".shifu"));
+    let name = if workbench.as_deref() == Some(home) {
+        "shifu"
+    } else {
+        "shifu-app"
+    };
+    PathBuf::from(format!("/tmp/tmux-{}/{name}", unsafe { libc::getuid() }))
+}
+
 fn signer(home: &Path) -> Res<String> {
     // The server and executable are recorded at launch. Older installations used the standard desktop socket.
     let (bin, socket): (PathBuf, PathBuf) = match read_bounded_record(
@@ -363,10 +376,7 @@ fn signer(home: &Path) -> Res<String> {
                 .map_err(|e| e.to_string())?
                 .trim()
                 .into();
-            (
-                bin,
-                PathBuf::from(format!("/tmp/tmux-{}/shifu-app", unsafe { libc::getuid() })),
-            )
+            (bin, legacy_socket(home))
         }
         Err(e) => return Err(e.to_string()),
     };
@@ -639,6 +649,13 @@ mod tests {
             commit: Some("1234567".into()),
             verdict,
         }
+    }
+
+    #[test]
+    fn legacy_standard_homes_use_their_own_server() {
+        let workbench = PathBuf::from(std::env::var_os("HOME").unwrap()).join(".shifu");
+        assert_eq!(legacy_socket(&workbench).file_name().unwrap(), "shifu");
+        assert_eq!(legacy_socket(&workbench.join("app")).file_name().unwrap(), "shifu-app");
     }
 
     #[test]
