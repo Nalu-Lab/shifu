@@ -11,7 +11,7 @@ use serde_json::Value;
 use std::io::Write;
 use std::path::Path;
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, serde::Deserialize)]
 pub struct Row {
     /// Shifu 内部名（`claude-Workspace-3`），`tell` 用它最稳。
     pub name: String,
@@ -35,6 +35,10 @@ pub struct Row {
     pub pane: Option<String>,
 }
 
+/// Set when `default_to_app` chose the app's home because SHIFU_HOME was not set: `shifu status` then also shows
+/// the terminal workbench's conversations (`terminal_rows`), which `shifu new` outside the app starts in `~/.shifu`.
+static CHOSE_APP_HOME: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 /// 没设 SHIFU_HOME 就指向桌面应用。只在单线程的命令行开头调用。
 pub fn default_to_app() {
     if std::env::var_os("SHIFU_HOME").is_none_or(|v| v.is_empty()) {
@@ -44,7 +48,116 @@ pub fn default_to_app() {
             std::env::set_var("SHIFU_HOME", home);
             std::env::set_var("SHIFU_SOCKET", "shifu-app");
         }
+        CHOSE_APP_HOME.store(true, std::sync::atomic::Ordering::Relaxed);
     }
+}
+
+/// How long `status` waits for the terminal workbench's list: it is extra, and never holds back the app's.
+const TERMINAL_DEADLINE: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// The terminal workbench's part of `shifu status`: its conversations, and a note when some or all of them could not
+/// be listed (so "none" is never said for a list that was not read).
+#[derive(Debug, Default)]
+pub struct TerminalPart {
+    pub rows: Vec<Row>,
+    pub note: Option<String>,
+}
+
+/// What `status --terminal-part` reports for its home (internal: the child `terminal_part` runs): its conversations,
+/// how many records could not be read, and why the records folder could not be read at all.
+#[derive(Debug, Default, Serialize, serde::Deserialize)]
+struct TerminalReport {
+    rows: Vec<Row>,
+    unreadable: usize,
+    error: Option<String>,
+}
+
+/// `TerminalReport` for this process's home. A missing `agents/` folder is an empty list; any other error reading
+/// it is reported, as is each record `agent::list` could not use.
+fn terminal_report() -> TerminalReport {
+    let dir = shifu_home().join("agents");
+    match std::fs::read_dir(&dir) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return TerminalReport::default(),
+        Err(e) => return TerminalReport { error: Some(format!("{}: {e}", dir.display())), ..TerminalReport::default() },
+        Ok(_) => {}
+    }
+    let (agents, problems) = agent::list();
+    TerminalReport { rows: rows_of(agents), unreadable: problems.len(), error: None }
+}
+
+/// The conversations `shifu new` started in the terminal workbench (`~/.shifu`, tmux server `shifu`), when this run
+/// looks at the app's home only because SHIFU_HOME was unset. Everything about its records is read by this same CLI
+/// with that home set (`status --terminal-part`), within `TERMINAL_DEADLINE`, so nothing here switches homes or
+/// reads them unbounded; only a missing `agents/` folder is known here, without starting anything.
+fn terminal_part() -> TerminalPart {
+    if !CHOSE_APP_HOME.load(std::sync::atomic::Ordering::Relaxed) {
+        return TerminalPart::default();
+    }
+    let home = std::path::PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join(".shifu");
+    if matches!(home.join("agents").try_exists(), Ok(false)) {
+        return TerminalPart::default();
+    }
+    let failed = |why: String| TerminalPart {
+        rows: Vec::new(),
+        note: Some(crate::trf!("终端工作台的对话这次没列出来（{why}）；运行 shifu ls 看。", "The terminal workbench's conversations could not be listed this time ({why}); run shifu ls to see them.")),
+    };
+    let exe = match std::env::current_exe() {
+        Ok(exe) => exe,
+        Err(e) => return failed(e.to_string()),
+    };
+    let mut cmd = std::process::Command::new(exe);
+    cmd.args(["status", TERMINAL_PART_ARG]).env("SHIFU_HOME", &home).env("SHIFU_SOCKET", "shifu").stdin(std::process::Stdio::null());
+    let limits = crate::subprocess::Limits { timeout: TERMINAL_DEADLINE, max_bytes: 4 * 1024 * 1024, own_group: true };
+    let out = match crate::subprocess::run(&mut cmd, &limits) {
+        Ok(out) => out,
+        Err(e) => return failed(e.to_string()),
+    };
+    if out.timed_out() {
+        return failed(crate::trf!("{} 秒内没读完", "not read within {} s", TERMINAL_DEADLINE.as_secs()));
+    }
+    if !out.status.is_some_and(|s| s.success()) || out.stdout_truncated {
+        let err = String::from_utf8_lossy(&out.stderr);
+        let first = err.lines().next().unwrap_or("").trim().trim_start_matches("shifu: ");
+        return failed(if first.is_empty() { crate::lang::tr("出错了", "it failed").to_string() } else { first.to_string() });
+    }
+    let report = match serde_json::from_slice::<TerminalReport>(&out.stdout) {
+        Ok(report) => report,
+        Err(e) => return failed(e.to_string()),
+    };
+    if let Some(error) = report.error {
+        return failed(error);
+    }
+    let unreadable = report.unreadable;
+    let note = (unreadable > 0).then(|| crate::trf!(
+        "{} 里有 {unreadable} 条对话记录读不了；shifu ls 会说明原因。",
+        "{unreadable} conversation record(s) in {} could not be read; shifu ls says why.",
+        home.join("agents").display()
+    ));
+    TerminalPart { rows: report.rows, note }
+}
+
+/// `status`'s internal argument for `terminal_part`'s child.
+const TERMINAL_PART_ARG: &str = "--terminal-part";
+
+/// `status_text` for the app's conversations, then the terminal workbench's under their own heading, with its note.
+/// With none in the app, only the terminal's part: a newcomer who ran `shifu new` sees the conversation they just
+/// started, and a terminal list that could not be read is never summed up as "no conversations".
+pub fn status_text_with_terminal(app: &[Row], terminal: &TerminalPart, now: u64) -> String {
+    if terminal.rows.is_empty() && terminal.note.is_none() {
+        return status_text(app, now);
+    }
+    let mut section = crate::lang::tr(
+        "终端工作台里的对话（shifu new 开的；运行 shifu 打开它）：",
+        "In the terminal workbench (started with shifu new; run shifu to open it):",
+    ).to_string();
+    if !terminal.rows.is_empty() {
+        section.push('\n');
+        section.push_str(&status_text(&terminal.rows, now));
+    }
+    if let Some(note) = &terminal.note {
+        section.push_str(&format!("\n  {note}"));
+    }
+    if app.is_empty() { section } else { format!("{}\n\n{section}", status_text(app, now)) }
 }
 
 /// Keep task identity separate from its display name: two tasks can share a name.
@@ -66,7 +179,11 @@ fn apply_tasks(rows: &mut [Row], file: &Value) {
 }
 
 pub fn rows() -> Vec<Row> {
-    let (agents, _) = agent::list();
+    rows_of(agent::list().0)
+}
+
+/// `rows` for records already read.
+fn rows_of(agents: Vec<agent::Agent>) -> Vec<Row> {
     if agents.is_empty() {
         return Vec::new();
     }
@@ -223,10 +340,10 @@ pub fn send(tmux: &Tmux, pane: &str, text: &str) -> Res<()> {
 }
 
 pub fn cmd_status(args: &[String]) -> Res<()> {
-    let rows = rows();
     let report = match args.first().map(String::as_str) {
-        Some("--json") => serde_json::to_string_pretty(&rows).map_err(|e| e.to_string())?,
-        None => status_text(&rows, now_secs()),
+        Some("--json") => serde_json::to_string_pretty(&rows()).map_err(|e| e.to_string())?,
+        Some(TERMINAL_PART_ARG) => serde_json::to_string(&terminal_report()).map_err(|e| e.to_string())?,
+        None => status_text_with_terminal(&rows(), &terminal_part(), now_secs()),
         Some(other) => return Err(crate::trf!("shifu status 不认识 {other:?}；可以加 --json", "shifu status does not know {other:?}; it takes --json")),
     };
     crate::commands::write_report(|out| writeln!(out, "{report}"))
@@ -649,5 +766,28 @@ mod tests {
     fn a_relayed_message_says_who_sent_it() {
         assert_eq!(message(Some("项目经理"), "接着做云同步"), "（项目经理转来）接着做云同步");
         assert_eq!(message(None, "接着做"), "接着做");
+    }
+
+    #[test]
+    fn status_shows_the_terminal_workbench_s_conversations_under_their_own_heading() {
+        let app = [row("claude-app", "应用里的", None, Status::Idle, 900, None)];
+        let part = |rows: &[Row], note: Option<&str>| TerminalPart { rows: rows.to_vec(), note: note.map(Into::into) };
+        let terminal = [row("codex-x", "终端里的", None, Status::Starting, 990, None)];
+        assert_eq!(status_text_with_terminal(&app, &part(&[], None), 1000), status_text(&app, 1000));
+        let only = status_text_with_terminal(&[], &part(&terminal, None), 1000);
+        assert!(only.starts_with("终端工作台里的对话") && only.contains("[codex-x]") && !only.contains("没有对话"), "{only}");
+        let both = status_text_with_terminal(&app, &part(&terminal, None), 1000);
+        let (first, second) = both.split_once("\n\n终端工作台里的对话").expect(&both);
+        assert!(first.contains("[claude-app]") && !first.contains("codex-x"), "{both}");
+        assert!(second.contains("[codex-x]"), "{both}");
+        // A list that could not be read is said so, never shown as "no conversations" alone.
+        let unread = status_text_with_terminal(&[], &part(&[], Some("没列出来")), 1000);
+        assert!(unread.starts_with("终端工作台里的对话") && unread.ends_with("\n  没列出来") && !unread.contains("没有对话"), "{unread}");
+        let unread = status_text_with_terminal(&app, &part(&[], Some("没列出来")), 1000);
+        assert!(unread.starts_with(&status_text(&app, 1000)) && unread.ends_with("\n  没列出来"), "{unread}");
+        let partial = status_text_with_terminal(&[], &part(&terminal, Some("1 条读不了")), 1000);
+        assert!(partial.contains("[codex-x]") && partial.ends_with("1 条读不了"), "{partial}");
+        let parsed: Vec<Row> = serde_json::from_str(&serde_json::to_string(&terminal).unwrap()).unwrap();
+        assert_eq!(parsed[0].name, "codex-x", "status --json reads back as rows");
     }
 }

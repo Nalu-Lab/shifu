@@ -9,19 +9,33 @@ pub const MODELS: &str = include_str!("../integrations/stepfun/models.json");
 const EXTENSION: &str = include_str!("../integrations/stepfun/extension.mjs");
 
 pub fn runtime_path() -> PathBuf {
-    std::env::var_os("SHIFU_STEPFUN_RUNTIME").map(PathBuf::from).unwrap_or_else(|| {
-        PathBuf::from(std::env::var_os("HOME").unwrap_or_default())
-            .join(".local/share/shifu/stepfun/node_modules/@mariozechner/pi-coding-agent/dist/cli.js")
-    })
+    std::env::var_os("SHIFU_STEPFUN_RUNTIME").filter(|p| !p.is_empty()).map(PathBuf::from).unwrap_or_else(default_runtime_path)
+}
+
+/// Where Shifu sets up StepFun's Pi runtime when `SHIFU_STEPFUN_RUNTIME` does not say.
+pub fn default_runtime_path() -> PathBuf {
+    PathBuf::from(std::env::var_os("HOME").unwrap_or_default())
+        .join(".local/share/shifu/stepfun/node_modules/@mariozechner/pi-coding-agent/dist/cli.js")
+}
+
+/// Why `shifu stepfun` cannot start yet: its Pi runtime is not set up. Also asked by `shifu new stepfun` before it
+/// starts anything, so a missing runtime is explained instead of leaving an ended conversation behind.
+pub fn setup_problem() -> Option<&'static str> {
+    runtime_problem(&runtime_path())
+}
+
+/// `setup_problem` for the runtime at `runtime` (`shifu new` passes the path it gives the new pane).
+pub fn runtime_problem(runtime: &Path) -> Option<&'static str> {
+    (!runtime.is_file()).then(|| crate::lang::tr(
+        "StepFun 会话引擎尚未准备，请按 integrations/stepfun/README.md 配置 Pi 0.73.1",
+        "The StepFun session engine is not set up yet; configure Pi 0.73.1 as integrations/stepfun/README.md says",
+    ))
 }
 
 pub fn run(args: &[String]) -> Res<()> {
     let runtime = runtime_path();
-    if !runtime.is_file() {
-        return Err(crate::lang::tr(
-            "StepFun 会话引擎尚未准备，请按 integrations/stepfun/README.md 配置 Pi 0.73.1",
-            "The StepFun session engine is not set up yet; configure Pi 0.73.1 as integrations/stepfun/README.md says",
-        ).into());
+    if let Some(problem) = setup_problem() {
+        return Err(problem.into());
     }
     let executable = std::env::current_exe().map_err(|e| e.to_string())?;
     if std::env::var_os("STEP_API_KEY").is_none_or(|key| key.is_empty()) {

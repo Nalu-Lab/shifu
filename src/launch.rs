@@ -399,6 +399,31 @@ pub fn agent_command(kind: Kind, command: &str, shifu: &str, claude_settings: &s
     agent_command_with(kind, command, shifu, claude_settings, extra, perms, None)
 }
 
+/// What a launch of `command` (recorded as `kind`) starts. `agent_command_with` builds its command line from this,
+/// and `shifu new` checks the same program is there before it starts anything (`commands::missing_agent`).
+pub enum Launched {
+    /// `terminal`: the user's login shell.
+    Shell,
+    /// A table row: its `commands[0]`, or for `Launch::Shifu` rows Shifu's own launcher (`shifu stepfun`, `shifu qwen`).
+    Table(&'static AgentSpec),
+    /// A plain agent: its table row's program, an agents.json entry's command and args, or the command as given.
+    Plain(String, Vec<String>),
+}
+
+pub fn launched(kind: Kind, command: &str, users: Option<&[crate::user_agents::UserAgent]>) -> Launched {
+    match agents_spec::of_kind(kind) {
+        Some(spec) => Launched::Table(spec),
+        None if command == "terminal" => Launched::Shell,
+        None => {
+            let (program, own) = match users {
+                Some(users) => agents_spec::plain_launch_with(command, users),
+                None => agents_spec::plain_launch(command),
+            };
+            Launched::Plain(program, own)
+        }
+    }
+}
+
 /// `agent_command` with the user's agents (`<SHIFU_HOME>/agents.json`) already read: a launch that checked `command`
 /// against that list resolves it from the same list, so an entry removed in between cannot turn its id into a
 /// program name. `None` reads the file now.
@@ -411,18 +436,13 @@ pub fn agent_command_with(
     perms: Permissions,
     users: Option<&[crate::user_agents::UserAgent]>,
 ) -> String {
-    let spec = match agents_spec::of_kind(kind) {
-        Some(spec) => spec,
-        None if command == "terminal" => {
+    let spec = match launched(kind, command, users) {
+        Launched::Table(spec) => spec,
+        Launched::Shell => {
             let shell = std::env::var("SHELL").ok().filter(|s| !s.is_empty()).unwrap_or_else(|| "/bin/zsh".into());
             return format!("{} -l", sh_quote(&shell));
         }
-        // A plain agent: its table row's program, an agents.json entry's command and args, or the command as given.
-        None => {
-            let (program, own) = match users {
-                Some(users) => agents_spec::plain_launch_with(command, users),
-                None => agents_spec::plain_launch(command),
-            };
+        Launched::Plain(program, own) => {
             let mut words = vec![sh_quote(&program)];
             words.extend(own.iter().chain(extra).map(|a| sh_quote(a)));
             return words.join(" ");

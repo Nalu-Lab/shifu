@@ -2,7 +2,7 @@
 
 use crate::actions::{self, Action};
 use crate::agent::{self, Agent, Kind, Res, now_secs, shifu_home};
-use crate::launch::{OPENCODE_PLUGIN, PI_EXTENSION, agent_command, antigravity_config, claude_hooks_json, codebuddy_hooks_json, kimi_config, status_script};
+use crate::launch::{OPENCODE_PLUGIN, PI_EXTENSION, agent_command_with, antigravity_config, claude_hooks_json, codebuddy_hooks_json, kimi_config, status_script};
 use crate::menu::record_recent;
 use crate::status::{Status, format_age};
 use crate::tabs::tally_text;
@@ -83,16 +83,142 @@ pub fn shifu_exe() -> Res<PathBuf> {
     std::env::current_exe().and_then(|p| p.canonicalize()).map_err(|e| crate::trf!("找不到 shifu 自己的路径: {e}", "Cannot find shifu's own path: {e}"))
 }
 
+/// `path` as a shell in `dir` reads it: an empty entry is `dir` itself, a relative one is under `dir`. The new pane
+/// starts in the project folder, so that is where its PATH's relative entries point.
+fn path_in_dir(path: &str, dir: &std::path::Path) -> String {
+    path.split(':').map(|entry| {
+        if entry.is_empty() { dir.to_string_lossy().into_owned() }
+        else if entry.starts_with('/') { entry.to_string() }
+        else { dir.join(entry).to_string_lossy().into_owned() }
+    }).collect::<Vec<_>>().join(":")
+}
+
+/// Why `shifu new <command>` cannot start: the program the launch would run (`launch::launched`, what
+/// `agent_command_with` builds from) is not on `env.path` (the PATH `shifu new` gives the new pane), or StepFun's
+/// runtime (`env.stepfun_runtime`, else its default place) is not set up. Says which command was not found and how to install it (the agent table's one-line installer and
+/// install page, an agents.json entry's `install_url`), so nothing is created for an agent that would exit at once.
+/// A courtesy, not a gate: `None` whenever the launch might work.
+pub fn missing_agent(command: &str, dir: &std::path::Path, env: &PaneEnv, user_home: &str, users: &[crate::user_agents::UserAgent]) -> Option<String> {
+    use crate::agents_spec::Launch;
+    use crate::clis::{find_program, is_executable};
+    use crate::launch::Launched;
+    let row = |spec: &'static crate::agents_spec::AgentSpec| (spec.label.to_string(), crate::clis::install_command(spec.id, spec.install_command), Some(spec.install_url.to_string()));
+    let (programs, (label, install, url)): (Vec<String>, _) = match crate::launch::launched(Kind::of_command(command), command, Some(users)) {
+        Launched::Shell => return None,
+        Launched::Table(spec) if spec.launch == Launch::Shifu => match spec.id {
+            "stepfun" => {
+                let runtime = Some(&env.stepfun_runtime).filter(|r| !r.is_empty()).map(std::path::PathBuf::from)
+                    .unwrap_or_else(crate::stepfun::default_runtime_path);
+                if let Some(problem) = crate::stepfun::runtime_problem(&runtime) {
+                    return Some(crate::trf!("{problem}。没有开新对话。", "{problem}. No conversation was started."));
+                }
+                (vec!["node".into()], row(spec))
+            }
+            // `shifu qwen` runs `SHIFU_QWEN_BIN` (a path or a name) when set, else `qwen`; the pane gets the same value.
+            "qwen" => (vec![if env.qwen_bin.is_empty() { "qwen".into() } else { env.qwen_bin.clone() }], row(spec)),
+            _ => return None,
+        },
+        Launched::Table(spec) => (vec![spec.commands[0].to_string()], row(spec)),
+        Launched::Plain(program, _) => {
+            let user = users.iter().find(|u| u.id == command);
+            let table = crate::agents_spec::of_command(command).filter(|s| s.kind == Kind::Other);
+            let label = user.map(|u| u.label.clone()).or(table.map(|s| s.label.to_string())).unwrap_or_else(|| program.clone());
+            let install = table.and_then(|s| crate::clis::install_command(s.id, s.install_command));
+            let url = user.and_then(|u| u.install_url.clone()).or(table.map(|s| s.install_url.to_string()));
+            (vec![program], (label, install, url))
+        }
+    };
+    let path = env.path.as_str();
+    let resolves = |program: &str| {
+        if program.contains('/') {
+            is_executable(&dir.join(program))
+        } else {
+            find_program(&path_in_dir(path, dir), &[program]).is_some()
+        }
+    };
+    if programs.iter().any(|p| resolves(p)) {
+        return None;
+    }
+    let program = &programs[0];
+    let install_path = path_in_dir(path, dir);
+    let install = install.map(|c| (crate::clis::install_line_here(&c, &install_path, user_home), c));
+    let url = url.filter(|u| !u.is_empty());
+    let mut text = if &label == program {
+        crate::trf!("没找到 {program} 命令，没有开新对话。", "The {program} command was not found; no conversation was started.")
+    } else {
+        crate::trf!("没找到 {program} 命令：{label} 可能还没装（或不在 PATH 里），没有开新对话。", "The {program} command was not found: {label} may not be installed (or is not on your PATH). No conversation was started.")
+    };
+    match (&install, &url) {
+        (Some((line, table)), _) => {
+            text.push_str(&crate::trf!("\n在终端里运行下面的命令装好，再运行 shifu new {command}：\n  {line}", "\nInstall it by running this in a terminal, then run shifu new {command} again:\n  {line}"));
+            // npm's global folder is not this user's: it goes to the per-user prefix, whose bin is not on PATH yet.
+            if line != table {
+                let bin = crate::clis::USER_NPM_PREFIX.replacen('~', "$HOME", 1);
+                text.push_str(&crate::trf!(
+                    "\n  export PATH=\"{bin}/bin:$PATH\"\n（它装进 {}，第二行让这个终端找得到它；也把这一行加进 ~/.zshrc，以后的终端才找得到。）",
+                    "\n  export PATH=\"{bin}/bin:$PATH\"\n(It installs into {}; the second line lets this terminal find it. Add that line to ~/.zshrc too, so later terminals do.)",
+                    crate::clis::USER_NPM_PREFIX
+                ));
+            }
+        }
+        (None, Some(url)) => text.push_str(&crate::trf!("\n按安装说明装好，再运行 shifu new {command}：{url}", "\nInstall it as its guide says, then run shifu new {command} again: {url}")),
+        (None, None) => text.push_str(crate::lang::tr("\n检查命令名是否拼对；shifu agents 列出这台 Mac 上找到的 Agent。", "\nCheck the command's spelling; shifu agents lists the agents found on this Mac.")),
+    }
+    if let (Some(_), Some(url)) = (&install, &url) {
+        text.push_str(&crate::trf!("\n安装说明：{url}", "\nInstall guide: {url}"));
+    }
+    Some(text)
+}
+
+/// What `shifu new` sets in the new pane, and checks against, so it runs exactly what was checked: this shell's PATH
+/// (without Orca's stand-in folder, as the server is started) and the launchers' overrides (empty when unset, which
+/// they ignore). A relative override path is made absolute from the project folder, where the pane starts.
+#[derive(Debug, Default, Clone, PartialEq)]
+pub struct PaneEnv {
+    pub path: String,
+    pub qwen_bin: String,
+    pub stepfun_runtime: String,
+}
+
+impl PaneEnv {
+    pub fn for_project(dir: &std::path::Path, var: impl Fn(&str) -> String) -> PaneEnv {
+        // A name (`qwen-private`) is looked up on PATH; anything with a `/` is a path, read from the project.
+        let in_project = |value: String| {
+            if value.contains('/') && !value.starts_with('/') { dir.join(value).to_string_lossy().into_owned() } else { value }
+        };
+        let runtime = var("SHIFU_STEPFUN_RUNTIME");
+        let runtime = if runtime.is_empty() || runtime.starts_with('/') { runtime } else { dir.join(runtime).to_string_lossy().into_owned() };
+        PaneEnv { path: crate::tmux::without_orca_bin(&var("PATH")), qwen_bin: in_project(var("SHIFU_QWEN_BIN")), stepfun_runtime: runtime }
+    }
+
+    fn pairs(&self) -> Vec<(&'static str, String)> {
+        vec![("PATH", self.path.clone()), ("SHIFU_QWEN_BIN", self.qwen_bin.clone()), ("SHIFU_STEPFUN_RUNTIME", self.stepfun_runtime.clone())]
+    }
+}
+
 pub fn cmd_new(args: &[String]) -> Res<()> {
     let Some(parsed) = parse_new(args)? else {
         println!("{}", new_usage());
         return Ok(());
     };
-    // Read before anything is written into SHIFU_HOME: a home this version has not seen is judged by what is in it.
-    let perms = crate::launch::permissions();
     let dir = resolve_dir(parsed.dir.as_deref())?;
     let tmux = Tmux::from_env();
-    if crate::app_session::is_app_server(&tmux) {
+    let in_app = crate::app_session::is_app_server(&tmux);
+    // An agent that is not installed would exit at once and leave an exited entry behind: say how to install it
+    // instead, before anything is written (even the permissions settled below). The pane is given this shell's PATH
+    // (`PaneEnv`), whatever the running server's is, so the check and the launch agree. Inside the app, the app's
+    // own PATH and checks apply.
+    let users = crate::user_agents::load().0;
+    let pane_env = PaneEnv::for_project(&dir, |k| std::env::var(k).unwrap_or_default());
+    if !in_app {
+        let user_home = std::env::var("HOME").unwrap_or_default();
+        if let Some(missing) = missing_agent(&parsed.agent, &dir, &pane_env, &user_home, &users) {
+            return Err(missing);
+        }
+    }
+    // Read before anything is written into SHIFU_HOME: a home this version has not seen is judged by what is in it.
+    let perms = crate::launch::permissions();
+    if in_app {
         // Run from inside the desktop app (an agent starting another): the conversation gets its own session, as
         // the app makes them, so the app can open it. The workbench layout here left it unopenable.
         let cfg = crate::app_session::cli_config();
@@ -124,7 +250,7 @@ pub fn cmd_new(args: &[String]) -> Res<()> {
         label: None,
     })?;
     let name = record.name.clone();
-    let launch = agent_command(kind, &parsed.agent, &shifu_str, &settings_path, &parsed.extra, perms);
+    let launch = agent_command_with(kind, &parsed.agent, &shifu_str, &settings_path, &parsed.extra, perms, Some(&users));
     // After the name's `Launch` (lock order in `agent::Launch`), from the look at the server through the new
     // pane's record or its rollback; see `Tmux::start_lock`.
     let starting = match tmux.start_lock().and_then(|lock| tmux.ensure_session(&caller_cwd, &shifu).map(|()| lock)) {
@@ -134,7 +260,7 @@ pub fn cmd_new(args: &[String]) -> Res<()> {
             return Err(e);
         }
     };
-    let window_id = match open_agent_window(&tmux, &shifu_str, &record, &launch) {
+    let window_id = match open_agent_window(&tmux, &shifu_str, &record, &launch, &pane_env.pairs()) {
         Ok((window_id, _)) => window_id,
         Err(e) => {
             agent::release(&record)?;
@@ -251,24 +377,17 @@ fn install_kimi_hooks(shifu: &str) -> Res<String> {
 
 /// 给 agent 开一个新窗口（§4.2 第 2–5 步）：起命令、设窗格选项、左边开侧栏、把窗口号和窗格号写回文件。
 /// 失败时关掉半成品窗口再返回错误；agent 文件留不留由调用方决定。返回（window_id, pane_id）。
-pub fn open_agent_window(tmux: &Tmux, shifu: &str, record: &Agent, launch: &str) -> Res<(String, String)> {
+/// `env` is set in the pane on top of the server's environment (`shifu new` passes the PATH it checked).
+pub fn open_agent_window(tmux: &Tmux, shifu: &str, record: &Agent, launch: &str, env: &[(&str, String)]) -> Res<(String, String)> {
     let name = &record.name;
-    let created = tmux.run([
-        "new-window",
-        "-d",
-        "-P",
-        "-F",
-        "#{window_id} #{pane_id}",
-        "-t",
-        &format!("={SESSION}:"),
-        "-n",
-        name,
-        "-c",
-        &record.cwd,
-        "-e",
-        &format!("SHIFU_ID={name}"),
-        launch,
-    ])?;
+    let mut args: Vec<String> = ["new-window", "-d", "-P", "-F", "#{window_id} #{pane_id}", "-t", &format!("={SESSION}:"), "-n", name, "-c", &record.cwd]
+        .iter().map(|a| a.to_string()).collect();
+    for (key, value) in std::iter::once(("SHIFU_ID", name.clone())).chain(env.iter().map(|(k, v)| (*k, v.clone()))) {
+        args.push("-e".into());
+        args.push(format!("{key}={value}"));
+    }
+    args.push(launch.to_string());
+    let created = tmux.run(args)?;
     let (window_id, pane_id) = match created.split_once(' ') {
         Some((w, p)) => (w.to_string(), p.to_string()),
         None => return Err(crate::trf!("tmux new-window 输出看不懂: {created:?}", "Cannot make sense of tmux new-window's output: {created:?}")),
@@ -456,5 +575,51 @@ mod tests {
         let p = parse_new(&s(&["codex", "--", "--focus"])).unwrap().unwrap();
         assert!(!p.focus);
         assert_eq!(p.extra, s(&["--focus"]));
+    }
+
+    #[test]
+    fn an_agent_that_is_not_installed_is_named_with_how_to_install_it() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = std::env::temp_dir().join(format!("shifu-missing-agent-{}", std::process::id()));
+        let bin = root.join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let empty = root.join("empty");
+        std::fs::create_dir_all(&empty).unwrap();
+        let on = |path: &str| PaneEnv { path: path.to_string(), ..PaneEnv::default() };
+        let paths = on(&empty.to_string_lossy());
+        let home = root.to_string_lossy().to_string();
+
+        let codex = missing_agent("codex", &root, &paths, &home, &[]).expect("codex is not on this PATH");
+        assert!(codex.contains("codex") && codex.contains("Codex") && codex.contains("npm install -g @openai/codex"), "{codex}");
+        assert!(codex.contains("https://"), "the install page too: {codex}");
+        let unknown = missing_agent("no-such-agent-xyz", &root, &paths, &home, &[]).expect("an unknown program");
+        assert!(unknown.contains("no-such-agent-xyz") && unknown.contains("shifu agents"), "{unknown}");
+        let user = crate::user_agents::UserAgent {
+            id: "mybot".into(), label: "My Bot".into(), command: "mybot-cli".into(), args: vec![], install_url: Some("https://example.com/mybot".into()),
+        };
+        let mine = missing_agent("mybot", &root, &paths, &home, std::slice::from_ref(&user)).expect("an agents.json entry's program");
+        assert!(mine.contains("mybot-cli") && mine.contains("My Bot") && mine.contains("https://example.com/mybot"), "{mine}");
+        assert_eq!(missing_agent("terminal", &root, &paths, &home, &[]), None);
+
+        for name in ["codex", "mybot-cli", "run.sh", "review-agent"] {
+            let p = bin.join(name);
+            std::fs::write(&p, "#!/bin/sh\n").unwrap();
+            std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let found = on(&bin.to_string_lossy());
+        assert_eq!(missing_agent("codex", &root, &found, &home, &[]), None);
+        assert_eq!(missing_agent("mybot", &root, &found, &home, &[user]), None);
+        assert_eq!(missing_agent("bin/run.sh", &root, &on(""), &home, &[]), None, "a path is checked from the folder it starts in");
+        assert!(missing_agent("bin/gone.sh", &root, &on(""), &home, &[]).is_some());
+        // Relative PATH entries are read from the project folder, as the pane's shell reads them there.
+        assert_eq!(missing_agent("review-agent", &root, &on("bin"), &home, &[]), None);
+        assert_eq!(missing_agent("review-agent", &bin, &on(":/nowhere"), &home, &[]), None, "an empty entry is the folder itself");
+        // Relative overrides are the project's, made absolute for both the check and the pane.
+        let env = PaneEnv::for_project(&root, |k| match k { "PATH" => "/bin".into(), "SHIFU_QWEN_BIN" => "bin/q".into(), "SHIFU_STEPFUN_RUNTIME" => "rt.js".into(), _ => String::new() });
+        assert_eq!(env.qwen_bin, root.join("bin/q").to_string_lossy());
+        assert_eq!(env.stepfun_runtime, root.join("rt.js").to_string_lossy());
+        let env = PaneEnv::for_project(&root, |k| if k == "SHIFU_QWEN_BIN" { "qwen-private".into() } else { String::new() });
+        assert_eq!(env.qwen_bin, "qwen-private", "a name stays a name");
+        std::fs::remove_dir_all(&root).unwrap();
     }
 }

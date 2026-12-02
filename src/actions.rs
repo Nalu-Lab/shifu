@@ -256,7 +256,7 @@ fn resume(tmux: &Tmux, shifu: &str, agent: &Agent) -> Res<()> {
             tmux.run(["respawn-pane", "-k", "-t", pane, "-c", &agent.cwd, "-e", &id, &launch])?;
             Ok(())
         }
-        None => open_agent_window(tmux, shifu, &restarted, &launch).map(|_| ()),
+        None => open_agent_window(tmux, shifu, &restarted, &launch, &[]).map(|_| ()),
     }
 }
 
