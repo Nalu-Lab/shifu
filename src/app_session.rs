@@ -356,7 +356,7 @@ fn pane_owner(tmux: &Tmux, pane: &str) -> Option<String> {
         Ok(vars) => vars,
         // macOS has no /proc: `ps -E` prints the command followed by its environment.
         Err(_) => {
-            let mut ps = Command::new("ps");
+            let mut ps = Command::new(crate::subprocess::system_tool("ps"));
             ps.args(["-E", "-ww", "-o", "command=", "-p", &pid.to_string()]);
             run_command(ps).ok()?.split_whitespace().map(str::to_string).collect()
         }

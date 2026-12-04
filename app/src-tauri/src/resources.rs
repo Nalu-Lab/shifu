@@ -16,7 +16,7 @@ use shifu::app_session;
 use shifu::memory::{Host, Procs, WarnGate, footprint};
 use shifu::status::Status;
 use shifu::tmux::Tmux;
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::sync::Mutex;
 
 #[derive(Serialize, Debug, PartialEq)]
@@ -81,12 +81,27 @@ unsafe extern "C" {
     fn responsibility_get_pid_responsible_for_pid(pid: libc::pid_t) -> libc::pid_t;
 }
 
+/// The pids `pgrep` printed, one a line. Nothing when it could not run or did not answer within `timeout` (it is
+/// killed then): the page's share reads as unknown for that refresh rather than holding the monitor up.
+fn pids(pgrep: &mut Command, timeout: std::time::Duration) -> Vec<i32> {
+    let limits = shifu::subprocess::Limits { timeout, max_bytes: 64 * 1024, own_group: true };
+    match shifu::subprocess::run(pgrep.stdin(Stdio::null()), &limits) {
+        Ok(out) if !out.timed_out() => String::from_utf8_lossy(&out.stdout).lines().filter_map(|l| l.trim().parse().ok()).collect(),
+        _ => Vec::new(),
+    }
+}
+
+/// The system's own `pgrep` (not whichever `PATH` finds first) for WebKit's processes.
+fn webkit_pgrep() -> Command {
+    let mut pgrep = Command::new(shifu::subprocess::system_tool("pgrep"));
+    pgrep.args(["-f", "com.apple.WebKit"]).env("LC_ALL", "C");
+    pgrep
+}
+
 /// WebKit's helper processes working for `owner`.
 fn web_helpers(owner: i32, procs: &Procs) -> Vec<i32> {
-    let ps = Command::new("pgrep").args(["-f", "com.apple.WebKit"]).output().map(|o| String::from_utf8_lossy(&o.stdout).into_owned());
-    ps.unwrap_or_default()
-        .lines()
-        .filter_map(|l| l.trim().parse::<i32>().ok())
+    pids(&mut webkit_pgrep(), std::time::Duration::from_secs(5))
+        .into_iter()
         // SAFETY: takes a pid and returns one; no memory is shared.
         .filter(|&p| procs.contains(p) && unsafe { responsibility_get_pid_responsible_for_pid(p) } == owner)
         .collect()
@@ -179,5 +194,24 @@ mod tests {
         // SAFETY: as in web_helpers.
         assert_eq!(unsafe { responsibility_get_pid_responsible_for_pid(std::process::id() as i32) }, std::process::id() as i32);
         assert!(web_helpers(std::process::id() as i32, &Procs::default()).is_empty());
+    }
+
+    #[test]
+    fn pgrep_is_run_by_absolute_path() {
+        let pgrep = webkit_pgrep();
+        let program = std::path::Path::new(pgrep.get_program());
+        assert!(program.is_absolute() && program.is_file(), "{}", program.display());
+    }
+
+    #[test]
+    fn a_pgrep_that_hangs_is_given_up_on() {
+        let mut hang = Command::new("/bin/sh");
+        hang.args(["-c", "echo 4242; exec sleep 30"]);
+        let started = std::time::Instant::now();
+        assert!(pids(&mut hang, std::time::Duration::from_millis(300)).is_empty());
+        assert!(started.elapsed() < std::time::Duration::from_secs(5), "waited {:?}", started.elapsed());
+        let mut answers = Command::new("/bin/sh");
+        answers.args(["-c", "echo 4242; echo junk; echo ' 7 '"]);
+        assert_eq!(pids(&mut answers, std::time::Duration::from_secs(5)), [4242, 7]);
     }
 }

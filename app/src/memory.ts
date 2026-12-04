@@ -186,9 +186,15 @@ export function onScreenReporter(send: (names: string[]) => void): (names: reado
 }
 
 /** Every fetch of the figures goes through here, the poll and the one after closing alike, so the one low-memory
- *  warning the backend hands out (`warn`) is always delivered. */
+ *  warning the backend hands out (`warn`) is always delivered. Fetches may overlap (a slow poll, then the refresh
+ *  after a close): an answer is shown only when no fetch started after it has been shown already, so older figures
+ *  never replace newer ones. */
 export class ResourceFeed {
   latest: Resources | null = null;
+  /** Fetches started so far; each takes the next number. */
+  private started = 0;
+  /** The number of the fetch whose answer is shown. */
+  private shown = 0;
 
   constructor(
     private readonly fetch: () => Promise<Resources>,
@@ -198,12 +204,16 @@ export class ResourceFeed {
   ) {}
 
   async refresh(): Promise<void> {
+    const mine = ++this.started;
     const r = await this.fetch();
-    this.latest = r;
+    // The warning is handed out once, to whichever fetch asked: deliver it even when the figures came too late.
     if (r.warn) {
       const n = warningNotice(r, this.find);
       this.notify(n.title, n.body);
     }
+    if (mine < this.shown) return;
+    this.shown = mine;
+    this.latest = r;
     this.update(r);
   }
 }
@@ -263,7 +273,7 @@ export class MemoryBar {
     this.feed = new ResourceFeed(resourcesGet, (r) => {
       this.last = r;
       latest = r;
-      this.render();
+      this.render(true);
     }, (title, body) => this.actions.notify(title, body), findAgent);
     const refresh = () => void this.feed.refresh().catch(reportError);
     refresh();
@@ -328,7 +338,9 @@ export class MemoryBar {
       const n = idle.length;
       const total = formatBytes(idle.reduce((s, a) => s + a.bytes, 0));
       const b = button(tr(`关掉 ${n} 个在等回复的对话，约省 ${total}`, `Close ${n} conversation${n === 1 ? "" : "s"} waiting on a reply, about ${total}`), "membar-free-ask", () => {
-        this.confirming = freeze(idleToClose(r, findAgent, this.visible()), findAgent);
+        // What was offered may be gone by now (replied to, opened on screen): then there is nothing to confirm.
+        const next = freeze(idleToClose(r, findAgent, this.visible()), findAgent);
+        this.confirming = next.length ? next : null;
         this.report = "";
         this.render();
       });
@@ -364,7 +376,9 @@ export class MemoryBar {
     else this.actions.openAgent(name);
   }
 
-  private render(): void {
+  /** `background`: new figures from the feed, not something the person did. The line always shows them; the list
+   *  is left as it is while a confirmation is open, so the buttons being read keep their place and focus. */
+  private render(background = false): void {
     const r = this.last;
     if (!r) return;
     this.element.hidden = false;
@@ -392,6 +406,7 @@ export class MemoryBar {
       if (!this.closing) this.confirming = null;
       return;
     }
+    if (background && this.confirming) return;
     const row = (name: string, bytes: number, cpu: number, hint: string, cls = "") => {
       const e = document.createElement("div");
       e.className = `membar-row ${cls}`.trim();

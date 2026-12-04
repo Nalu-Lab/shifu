@@ -1,0 +1,4 @@
+- 进程监控在使用逗号小数点的系统语言（如德语、法语）下也能显示 CPU 占用，之前一律显示为空。读取进程列表和设置清单里的检查都有时限，卡住时不再让界面一直等。
+- Process Monitor shows CPU use under system languages that write decimals with a comma (German, French); it used to show none. Reading the process list and the setup checklist's checks now have time limits, so a stuck one no longer keeps the window waiting.
+- 「关掉在等回复的对话」的确认框不再出现「关掉这 0 个」；确认框打开时，每 5 秒的刷新不再重建按钮、丢掉键盘焦点；关掉对话后的数字不会被更早的一次刷新盖回去。
+- The confirmation for closing conversations that wait on a reply no longer appears as "Close 0". While it is open, the 5-second refresh no longer rebuilds its buttons or drops keyboard focus, and the figures after a close are not replaced by an older refresh.
