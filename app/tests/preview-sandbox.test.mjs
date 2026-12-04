@@ -9,6 +9,12 @@ const connector = process.env.SHIFU_TEST_CONNECTOR;
 const csp = JSON.parse(readFileSync(new URL("../src-tauri/tauri.conf.json", import.meta.url), "utf8")).app.security.csp;
 const cspHeader = csp && Object.entries(csp).map(([name, value]) => `${name} ${value}`).join("; ");
 
+// The policy preview.rs sends with every answer, read from its source so this page runs under the real one.
+const pagePolicy = readFileSync(new URL("../src-tauri/src/preview.rs", import.meta.url), "utf8").match(/^const PAGE_POLICY: &str = "(.+)";$/m)[1];
+// A server that is not the page's folder. Reachable from this browser (the routes below answer it), so only the
+// page's policy keeps a request from arriving.
+const OUTSIDE = "https://outside.example/";
+
 // Files on "disk", answered the way preview.rs answers (its Rust tests pin these rules): a URL is
 // /<grant id>/<path inside it>, answered only from that grant's folder, never dot-files, and the opaque origin
 // ("null") only for .js/.mjs in the grant (WebKit sends no Sec-Fetch-Dest, so treat it as absent here too).
@@ -16,6 +22,7 @@ const SECRET = "ssh-ed25519 do-not-leak";
 const files = {
   "/fixture/secret.txt": { type: "text/plain", body: SECRET },
   "/fixture/site/style.css": { type: "text/css", body: "body { background: rgb(1, 2, 3); }" },
+  "/fixture/site/pic.svg": { type: "image/svg+xml", body: '<svg xmlns="http://www.w3.org/2000/svg" width="7" height="7"><rect width="7" height="7"/></svg>' },
   "/fixture/site/data.json": { type: "application/json", body: '{"points": [1, 2, 3]}' },
   "/fixture/other/index.html": { type: "text/html", body: "<p>another report</p>" },
   "/fixture/other/secret.js": { type: "text/javascript", body: "export const key = 'other tab';" },
@@ -33,15 +40,29 @@ const files = {
   },
   "/fixture/site/index.html": {
     type: "text/html",
-    body: `<!doctype html><link rel="stylesheet" href="style.css"><body>
+    body: `<!doctype html><link rel="stylesheet" href="style.css"><body style="margin: 0">
+    <img id="pic" src="pic.svg">
+    <form id="send" method="post" action="${OUTSIDE}form"><input name="note" value="private"></form>
     <script type="module" src="./chart.js"></script>
     <script>
       const report = (key, value) => parent.postMessage({ key, value }, "*");
+      const refused = [];
+      document.addEventListener("securitypolicyviolation", e => refused.push(e.violatedDirective + " " + e.blockedURI));
       report("script", "ran");
+      // A server outside the folder: by fetch, by a beacon, by an image over plain http, and (below) by a form.
+      fetch("${OUTSIDE}fetch", { method: "POST", body: "private" }).then(() => report("outsideFetch", "sent"), () => report("outsideFetch", "blocked"));
+      navigator.sendBeacon("${OUTSIDE}beacon", "private"); // true even when refused: see "refused" and what arrived
+      const plain = new Image();
+      plain.onload = () => report("plainHttpImage", "loaded");
+      plain.onerror = () => report("plainHttpImage", "blocked");
+      plain.src = "http://local-service.example/pixel.svg";
       try { report("parent", parent.document.title); } catch { report("parent", "blocked"); }
       fetch("../secret.txt").then(r => r.text()).then(t => report("secret", t), () => report("secret", "blocked"));
       addEventListener("load", () => {
         report("css", getComputedStyle(document.body).backgroundColor);
+        report("image", document.getElementById("pic").naturalWidth);
+        document.getElementById("send").submit();
+        setTimeout(() => report("refused", refused.sort()), 200);
         // Last: try to turn the frame into one of the app's own pages.
         setTimeout(() => { location.href = APP + "app-page"; }, 300);
       });
@@ -58,13 +79,13 @@ function answer(url, headers) {
   const file = files[path];
   if (!file) return { status: 404, headers: refused, body: "" };
   // preview.rs sends no CORS header here; Playwright's fulfill would add a permissive one, so name another origin.
-  const out = { "X-Content-Type-Options": "nosniff", "Access-Control-Allow-Origin": "tauri://localhost" };
+  const out = { "X-Content-Type-Options": "nosniff", "Access-Control-Allow-Origin": "tauri://localhost", "Content-Security-Policy": pagePolicy };
   const dest = headers["sec-fetch-dest"];
   if (/\.m?js$/.test(path) && (!dest || dest === "script")) out["Access-Control-Allow-Origin"] = "null";
   return { status: 200, headers: out, body: file.body, contentType: file.type };
 }
 
-it.skipIf(!connector)("a previewed web page runs its scripts, module charts and CSS, but reads no other file and cannot reach the app; closing it gives the folder back", async () => {
+it.skipIf(!connector)("a previewed web page runs its scripts, module charts, CSS and images, but reads no other file, sends nothing to a server and cannot reach the app; closing it gives the folder back", async () => {
   const browser = await createRequire(import.meta.url)(connector).connect();
   const server = await createServer({
     configFile: false,
@@ -84,6 +105,15 @@ it.skipIf(!connector)("a previewed web page runs its scripts, module charts and 
       body: `<title>Shifu</title><div id="tab"></div>`,
     }));
     await page.route("**/app-page", route => route.fulfill({ contentType: "text/html", body: "<p>app page</p>" }));
+    // Everything that arrives outside the page's folder. Answered as a real server would, so a request that is let
+    // through succeeds and shows up here.
+    const arrived = [];
+    const outside = route => {
+      arrived.push(`${route.request().method()} ${route.request().url()}`);
+      return route.fulfill({ contentType: "image/svg+xml", headers: { "Access-Control-Allow-Origin": "*" }, body: files["/fixture/site/pic.svg"].body });
+    };
+    await page.route(OUTSIDE + "**", outside);
+    await page.route("http://local-service.example/**", outside);
     await page.route("http://preview.localhost/**", route => {
       const reply = answer(route.request().url(), route.request().headers());
       if (reply.contentType === "text/html") reply.body = reply.body.replace("APP +", `${JSON.stringify(app)} +`);
@@ -124,12 +154,13 @@ it.skipIf(!connector)("a previewed web page runs its scripts, module charts and 
     const frame = page.locator("iframe.file-page").nth(1);
     await frame.waitFor();
     expect((await frame.getAttribute("sandbox")).split(" ")).not.toContain("allow-same-origin");
-    await page.waitForFunction(() => ["css", "secret", "module", "data", "source", "otherTab", "otherPath"].every(k => k in window.messages), null, { timeout: 10000 });
+    await page.waitForFunction(() => ["css", "image", "secret", "module", "data", "source", "otherTab", "otherPath", "outsideFetch", "plainHttpImage", "refused"].every(k => k in window.messages), null, { timeout: 10000 });
     const messages = await page.evaluate(() => window.messages);
     expect(messages).toEqual({
       script: "ran",
+      // Its own folder's stylesheet and image load, and so does a module chart with its sibling import...
       css: "rgb(1, 2, 3)",
-      // A module chart and its sibling import load in the sandbox...
+      image: 7,
       module: 3,
       // ...but the page reads no data: not another file, not its own data file, not the window.
       parent: "blocked",
@@ -138,9 +169,20 @@ it.skipIf(!connector)("a previewed web page runs its scripts, module charts and 
       // Nor another tab's folder, though it is open right now.
       otherTab: "blocked",
       otherPath: "blocked",
-      // What is left: the source of the scripts in its own folder, as WebKit sends no Sec-Fetch-Dest.
-      source: "import",
+      // Nor the source of the scripts in its own folder, which the protocol alone would answer (WebKit sends no
+      // Sec-Fetch-Dest): the page's policy allows no fetch at all.
+      source: "blocked",
+      // And nothing leaves for a server: no fetch, beacon, plain-http image or posted form.
+      outsideFetch: "blocked",
+      plainHttpImage: "blocked",
+      refused: expect.arrayContaining([
+        `connect-src ${OUTSIDE}fetch`,
+        `connect-src ${OUTSIDE}beacon`,
+        `form-action ${OUTSIDE}form`,
+        "img-src http://local-service.example/pixel.svg",
+      ]),
     });
+    expect(arrived).toEqual([]);
 
     // The page tried to navigate its frame to the app's own origin; the window's frame-src refuses it.
     await page.waitForTimeout(500);

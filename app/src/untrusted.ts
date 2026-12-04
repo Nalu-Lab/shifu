@@ -5,7 +5,8 @@
  * its own. Without `allow-same-origin` the frame gets an opaque origin, so its scripts cannot read files over the
  * `preview:` protocol (preview.rs answers that origin only for the .js/.mjs module scripts in the page's own grant), cannot touch
  * the Shifu window or its storage, and a page it navigates to (even the app's own) stays opaque and out of reach
- * of the IPC.
+ * of the IPC. What it may load and send is set by the policy preview.rs sends with the page (`PAGE_POLICY`): its own
+ * folder and public https resources; no fetch to any server, nothing over plain http, no form posted elsewhere.
  */
 export const PAGE_SANDBOX = ["allow-scripts", "allow-forms", "allow-modals"] as const;
 

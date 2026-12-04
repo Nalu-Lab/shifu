@@ -25,6 +25,13 @@
 //! data or of any other file stays blocked. WebKit sends no `Sec-Fetch-Dest` here, so a page can also read the
 //! *source* of the scripts in its own folder (only those; never another folder, file type or tab). Where the header
 //! is sent, only script loads get that answer.
+//!
+//! Every answer also carries a content policy (`PAGE_POLICY`), so a document loaded from here can only do what a local
+//! report or game needs: its own inline and sibling scripts, styles, images, fonts and media, and public `https:` ones
+//! (chart libraries, web fonts). It cannot `fetch()`, open a socket or send a beacon anywhere (so not read its own
+//! scripts' source either, WebKit included), load anything over plain `http:` (a service on this Mac or the local
+//! network), or post a form outside its own folder. The folder is named by scheme (`preview:`): WebKit does not match
+//! `'self'` for a sandboxed page on a custom scheme; `'self'` is there for where the protocol is `http://preview.localhost`.
 
 use std::collections::HashMap;
 use std::ffi::CString;
@@ -47,8 +54,8 @@ const MAX_RANGE: u64 = 4 * 1024 * 1024;
 /// An answer without `Range` is the whole file in one buffer (the webview takes a finished body; nothing streams), so
 /// it has a ceiling: pages, scripts, styles, fonts, images and WebAssembly fit; video and audio are asked for in ranges.
 const MAX_WHOLE: u64 = 64 * 1024 * 1024;
-/// What a previewed page may do, also sent with every answer, so it holds wherever a document is loaded from here.
-const PAGE_SANDBOX: &str = "sandbox allow-scripts allow-forms allow-modals";
+/// What a previewed page may do and reach, sent with every answer, so it holds wherever a document is loaded from here.
+const PAGE_POLICY: &str = "default-src 'none'; script-src 'self' preview: 'unsafe-inline' 'unsafe-eval' data: blob: https:; style-src 'self' preview: 'unsafe-inline' https:; img-src 'self' preview: data: blob: https:; font-src 'self' preview: data: https:; media-src 'self' preview: data: blob: https:; connect-src data: blob:; worker-src data: blob:; frame-src 'self' preview: data: blob: https:; object-src 'none'; base-uri 'self' preview:; form-action 'self' preview:; sandbox allow-scripts allow-forms allow-modals";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -295,9 +302,11 @@ pub fn respond(grants: &Grants, request: &Request<Vec<u8>>) -> Response<Vec<u8>>
     let mut response = Response::builder()
         .header(header::CONTENT_TYPE, mime(&real))
         .header("X-Content-Type-Options", "nosniff")
-        .header(header::CONTENT_SECURITY_POLICY, PAGE_SANDBOX)
+        .header(header::CONTENT_SECURITY_POLICY, PAGE_POLICY)
         .header(header::ACCEPT_RANGES, "bytes");
-    // A page's own module scripts, for its opaque origin. Not for fetch(), where the browser tells the two apart.
+    // A page's own module scripts, for its opaque origin: a module load is a CORS request (`Origin: null`), refused
+    // without this. Not for fetch(), where the browser tells the two apart; where it does not (WebKit), the page's
+    // policy refuses the fetch itself (`connect-src`), so the answer is only ever used to run the script.
     let dest = request.headers().get("sec-fetch-dest").and_then(|v| v.to_str().ok());
     if in_folder && MODULE.contains(&ext(&real).as_str()) && dest.is_none_or(|d| d == "script") {
         response = response.header(header::ACCESS_CONTROL_ALLOW_ORIGIN, "null");
@@ -505,7 +514,6 @@ mod tests {
         let page = get(&grants, &site.id, "index.html", &[]);
         assert_eq!(page.status(), StatusCode::OK);
         assert_eq!(page.body(), b"<p>hi</p>");
-        assert!(page.headers()[header::CONTENT_SECURITY_POLICY].to_str().unwrap().starts_with("sandbox allow-scripts"));
         for hidden in [".env", ".git/config", "../other.txt", "../.ssh/id_ed25519"] {
             assert_eq!(get(&grants, &site.id, hidden, &[]).status(), StatusCode::FORBIDDEN, "{hidden}");
         }
@@ -513,6 +521,45 @@ mod tests {
         std::os::unix::fs::symlink(dir.0.join("other.txt"), dir.0.join("site/out.txt")).unwrap();
         assert_eq!(get(&grants, &site.id, "out.txt", &[]).status(), StatusCode::FORBIDDEN);
         assert_eq!(get(&grants, &site.id, "notes.md", &[]).headers()[header::CONTENT_TYPE], "text/plain");
+    }
+
+    #[test]
+    fn every_answer_carries_a_policy_that_keeps_a_page_to_its_folder_and_public_https() {
+        let dir = fixture("policy");
+        let grants = Grants::default();
+        let site = open(&grants, &dir, "site/index.html", Kind::Page);
+        let clip = open(&grants, &dir, "clip.mp4", Kind::Media);
+        let policy = |id: &str, file: &str, headers: &[(&str, &str)]| get(&grants, id, file, headers).headers()[header::CONTENT_SECURITY_POLICY].to_str().unwrap().to_string();
+        let sent = policy(&site.id, "index.html", &[]);
+        let directive = |name: &str| -> Vec<&str> {
+            let found: Vec<&str> = sent.split(';').map(str::trim).filter(|d| d.split(' ').next() == Some(name)).collect();
+            assert_eq!(found.len(), 1, "{name} is set once");
+            found[0].split(' ').skip(1).collect()
+        };
+        // No origin of its own, no top navigation, no popups.
+        assert_eq!(directive("sandbox"), ["allow-scripts", "allow-forms", "allow-modals"]);
+        // Nothing is reachable unless named below.
+        assert_eq!(directive("default-src"), ["'none'"]);
+        // No fetch, XHR, WebSocket, EventSource or beacon to any server: only in-memory data: and blob: URLs.
+        assert_eq!(directive("connect-src"), ["data:", "blob:"]);
+        // A form is sent to the page's own folder or not at all.
+        assert_eq!(directive("form-action"), ["'self'", "preview:"]);
+        assert_eq!(directive("base-uri"), ["'self'", "preview:"]);
+        assert_eq!(directive("object-src"), ["'none'"]);
+        // Inline and sibling scripts and styles run (the folder by scheme, for WebKit), public https: ones load.
+        for (name, needed) in [("script-src", "'unsafe-inline'"), ("style-src", "'unsafe-inline'"), ("img-src", "data:"), ("font-src", "data:"), ("media-src", "blob:")] {
+            let sources = directive(name);
+            for source in ["'self'", "preview:", "https:", needed] {
+                assert!(sources.contains(&source), "{name} allows {source}");
+            }
+        }
+        // Plain http: (a service on this Mac or network) and every other scheme are named nowhere.
+        for part in sent.split([';', ' ']) {
+            assert!(!part.starts_with("http:") && !part.starts_with("ws") && part != "*" && part != "file:", "{part}");
+        }
+        // The same on every answer: a script, a ranged media answer, whatever the request says it is for.
+        assert_eq!(policy(&site.id, "chart.js", &[("sec-fetch-dest", "script")]), sent);
+        assert_eq!(policy(&clip.id, "clip.mp4", &[("range", "bytes=0-1")]), sent);
     }
 
     #[test]
