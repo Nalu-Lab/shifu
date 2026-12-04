@@ -924,6 +924,12 @@ fn main() {
                 responder.respond(preview::respond(&app.state::<preview::Grants>(), &request));
             });
         })
+        // A window that loads its page again (reload, web process restart) drops what the old page was previewing.
+        .on_page_load(|webview, payload| {
+            if payload.event() == tauri::webview::PageLoadEvent::Started {
+                webview.app_handle().state::<preview::Grants>().page_loaded(webview.label());
+            }
+        })
         .menu(build_menu)
         .on_menu_event(|app, event| {
             if let Err(e) = app.emit("menu", event.id().as_ref()) {

@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import confText from "../src-tauri/tauri.conf.json?raw";
-import { PAGE_SANDBOX, TabGrants, markdownImageAllowed, previewUrl, svgImageUrl, type Grant, type PreviewKind } from "./untrusted";
+import MarkdownIt from "markdown-it";
+import { PAGE_SANDBOX, TabGrants, decodedPath, markdownImageAllowed, markdownTarget, previewUrl, svgImageUrl, type Grant, type PreviewKind } from "./untrusted";
 
 const conf = JSON.parse(confText);
 const security = conf.app.security;
@@ -58,6 +59,47 @@ describe("Markdown images from disk", () => {
     expect(markdownImageAllowed("/Users/me/.ssh/id_ed25519")).toBe(false);
     expect(markdownImageAllowed("/Users/me/project/.env")).toBe(false);
     expect(markdownImageAllowed("/Users/me/.png")).toBe(false);
+  });
+});
+
+describe("Markdown images and links", () => {
+  const from = "/Users/me/my notes/report.md";
+  // As preview.ts renders them: markdown-it writes the address, which is then resolved beside the file.
+  const markdown = new MarkdownIt({ html: false, linkify: true });
+  const written = (address: string) => markdown.render(`![chart](<${address}>)`).match(/src="([^"]*)"/)![1];
+
+  it("resolve beside the Markdown file", () => {
+    expect(markdownTarget("shot.png", from)).toEqual({ file: "/Users/me/my notes/shot.png" });
+    expect(markdownTarget("../assets/a%20b.png", from)).toEqual({ file: "/Users/me/assets/a b.png" });
+    expect(markdownTarget(written("图 表.png"), from)).toEqual({ file: "/Users/me/my notes/图 表.png" });
+    expect(markdownTarget("/tmp/shot.png", from)).toEqual({ file: "/tmp/shot.png" });
+    expect(markdownTarget("file:///tmp/shot.png", from)).toEqual({ file: "/tmp/shot.png" });
+    expect(markdownTarget("file://localhost/tmp/shot.png", from)).toEqual({ file: "/tmp/shot.png" });
+    expect(markdownTarget("https://example.com/a.png", from)).toEqual({ url: "https://example.com/a.png" });
+    expect(markdownTarget("http://[bad", from)).toBeNull();
+  });
+
+  it("find a file whose name has a percent sign instead of failing on it", () => {
+    // A lone "%": markdown-it escapes it, and it comes back as written.
+    expect(markdownTarget(written("100%_report.png"), from)).toEqual({ file: "/Users/me/my notes/100%_report.png" });
+    // "%af" looks like an escape but is no UTF-8: decodeURIComponent throws on it, and the preview stayed blank.
+    expect(written("50%af.png")).toBe("50%af.png");
+    expect(() => decodeURIComponent("/50%af.png")).toThrow(URIError);
+    expect(markdownTarget(written("50%af.png"), from)).toEqual({ file: "/Users/me/my notes/50%af.png" });
+    // The same with half of a UTF-8 character, beside escapes that are fine.
+    expect(markdownTarget("my%20chart%E4%BD.png", from)).toEqual({ file: "/Users/me/my notes/my chart%E4%BD.png" });
+    expect(decodedPath("/a%20b/100%/%E5%9B%BE.png")).toBe("/a b/100%/图.png");
+    expect(decodedPath("/50%af%20notes%E4%BD%20x%F0%9F%98%80.md")).toBe("/50%af notes%E4%BD x😀.md");
+    expect(decodedPath("/no escapes.png")).toBe("/no escapes.png");
+  });
+
+  it("do not take an address on another host for a file on this Mac", () => {
+    // Protocol-relative: resolved against a file, "//host/path" is file://host/path; its path alone is /etc/hosts.png here.
+    expect(new URL("//outside.example/etc/hosts.png", "file:///Users/me/report.md").pathname).toBe("/etc/hosts.png");
+    expect(markdownTarget(written("//outside.example/etc/hosts.png"), from)).toBeNull();
+    expect(markdownTarget("//outside.example/notes.md", from)).toBeNull();
+    expect(markdownTarget("file://outside.example/etc/hosts.png", from)).toBeNull();
+    expect(markdownTarget("//localhost/tmp/shot.png", from)).toEqual({ file: "/tmp/shot.png" });
   });
 });
 

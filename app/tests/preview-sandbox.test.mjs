@@ -9,6 +9,12 @@ const connector = process.env.SHIFU_TEST_CONNECTOR;
 const csp = JSON.parse(readFileSync(new URL("../src-tauri/tauri.conf.json", import.meta.url), "utf8")).app.security.csp;
 const cspHeader = csp && Object.entries(csp).map(([name, value]) => `${name} ${value}`).join("; ");
 
+// The policy preview.rs sends with every answer, read from its source so this page runs under the real one.
+const pagePolicy = readFileSync(new URL("../src-tauri/src/preview.rs", import.meta.url), "utf8").match(/^const PAGE_POLICY: &str = "(.+)";$/m)[1];
+// A server that is not the page's folder. Reachable from this browser (the routes below answer it), so only the
+// page's policy keeps a request from arriving.
+const OUTSIDE = "https://outside.example/";
+
 // Files on "disk", answered the way preview.rs answers (its Rust tests pin these rules): a URL is
 // /<grant id>/<path inside it>, answered only from that grant's folder, never dot-files, and the opaque origin
 // ("null") only for .js/.mjs in the grant (WebKit sends no Sec-Fetch-Dest, so treat it as absent here too).
@@ -16,6 +22,7 @@ const SECRET = "ssh-ed25519 do-not-leak";
 const files = {
   "/fixture/secret.txt": { type: "text/plain", body: SECRET },
   "/fixture/site/style.css": { type: "text/css", body: "body { background: rgb(1, 2, 3); }" },
+  "/fixture/site/pic.svg": { type: "image/svg+xml", body: '<svg xmlns="http://www.w3.org/2000/svg" width="7" height="7"><rect width="7" height="7"/></svg>' },
   "/fixture/site/data.json": { type: "application/json", body: '{"points": [1, 2, 3]}' },
   "/fixture/other/index.html": { type: "text/html", body: "<p>another report</p>" },
   "/fixture/other/secret.js": { type: "text/javascript", body: "export const key = 'other tab';" },
@@ -33,15 +40,29 @@ const files = {
   },
   "/fixture/site/index.html": {
     type: "text/html",
-    body: `<!doctype html><link rel="stylesheet" href="style.css"><body>
+    body: `<!doctype html><link rel="stylesheet" href="style.css"><body style="margin: 0">
+    <img id="pic" src="pic.svg">
+    <form id="send" method="post" action="${OUTSIDE}form"><input name="note" value="private"></form>
     <script type="module" src="./chart.js"></script>
     <script>
       const report = (key, value) => parent.postMessage({ key, value }, "*");
+      const refused = [];
+      document.addEventListener("securitypolicyviolation", e => refused.push(e.violatedDirective + " " + e.blockedURI));
       report("script", "ran");
+      // A server outside the folder: by fetch, by a beacon, by an image over plain http, and (below) by a form.
+      fetch("${OUTSIDE}fetch", { method: "POST", body: "private" }).then(() => report("outsideFetch", "sent"), () => report("outsideFetch", "blocked"));
+      navigator.sendBeacon("${OUTSIDE}beacon", "private"); // true even when refused: see "refused" and what arrived
+      const plain = new Image();
+      plain.onload = () => report("plainHttpImage", "loaded");
+      plain.onerror = () => report("plainHttpImage", "blocked");
+      plain.src = "http://local-service.example/pixel.svg";
       try { report("parent", parent.document.title); } catch { report("parent", "blocked"); }
       fetch("../secret.txt").then(r => r.text()).then(t => report("secret", t), () => report("secret", "blocked"));
       addEventListener("load", () => {
         report("css", getComputedStyle(document.body).backgroundColor);
+        report("image", document.getElementById("pic").naturalWidth);
+        document.getElementById("send").submit();
+        setTimeout(() => report("refused", refused.sort()), 200);
         // Last: try to turn the frame into one of the app's own pages.
         setTimeout(() => { location.href = APP + "app-page"; }, 300);
       });
@@ -58,13 +79,13 @@ function answer(url, headers) {
   const file = files[path];
   if (!file) return { status: 404, headers: refused, body: "" };
   // preview.rs sends no CORS header here; Playwright's fulfill would add a permissive one, so name another origin.
-  const out = { "X-Content-Type-Options": "nosniff", "Access-Control-Allow-Origin": "tauri://localhost" };
+  const out = { "X-Content-Type-Options": "nosniff", "Access-Control-Allow-Origin": "tauri://localhost", "Content-Security-Policy": pagePolicy };
   const dest = headers["sec-fetch-dest"];
   if (/\.m?js$/.test(path) && (!dest || dest === "script")) out["Access-Control-Allow-Origin"] = "null";
   return { status: 200, headers: out, body: file.body, contentType: file.type };
 }
 
-it.skipIf(!connector)("a previewed web page runs its scripts, module charts and CSS, but reads no other file and cannot reach the app; closing it gives the folder back", async () => {
+it.skipIf(!connector)("a previewed web page runs its scripts, module charts, CSS and images, but reads no other file, sends nothing to a server and cannot reach the app; closing it gives the folder back", async () => {
   const browser = await createRequire(import.meta.url)(connector).connect();
   const server = await createServer({
     configFile: false,
@@ -84,6 +105,15 @@ it.skipIf(!connector)("a previewed web page runs its scripts, module charts and 
       body: `<title>Shifu</title><div id="tab"></div>`,
     }));
     await page.route("**/app-page", route => route.fulfill({ contentType: "text/html", body: "<p>app page</p>" }));
+    // Everything that arrives outside the page's folder. Answered as a real server would, so a request that is let
+    // through succeeds and shows up here.
+    const arrived = [];
+    const outside = route => {
+      arrived.push(`${route.request().method()} ${route.request().url()}`);
+      return route.fulfill({ contentType: "image/svg+xml", headers: { "Access-Control-Allow-Origin": "*" }, body: files["/fixture/site/pic.svg"].body });
+    };
+    await page.route(OUTSIDE + "**", outside);
+    await page.route("http://local-service.example/**", outside);
     await page.route("http://preview.localhost/**", route => {
       const reply = answer(route.request().url(), route.request().headers());
       if (reply.contentType === "text/html") reply.body = reply.body.replace("APP +", `${JSON.stringify(app)} +`);
@@ -124,12 +154,13 @@ it.skipIf(!connector)("a previewed web page runs its scripts, module charts and 
     const frame = page.locator("iframe.file-page").nth(1);
     await frame.waitFor();
     expect((await frame.getAttribute("sandbox")).split(" ")).not.toContain("allow-same-origin");
-    await page.waitForFunction(() => ["css", "secret", "module", "data", "source", "otherTab", "otherPath"].every(k => k in window.messages), null, { timeout: 10000 });
+    await page.waitForFunction(() => ["css", "image", "secret", "module", "data", "source", "otherTab", "otherPath", "outsideFetch", "plainHttpImage", "refused"].every(k => k in window.messages), null, { timeout: 10000 });
     const messages = await page.evaluate(() => window.messages);
     expect(messages).toEqual({
       script: "ran",
+      // Its own folder's stylesheet and image load, and so does a module chart with its sibling import...
       css: "rgb(1, 2, 3)",
-      // A module chart and its sibling import load in the sandbox...
+      image: 7,
       module: 3,
       // ...but the page reads no data: not another file, not its own data file, not the window.
       parent: "blocked",
@@ -138,9 +169,20 @@ it.skipIf(!connector)("a previewed web page runs its scripts, module charts and 
       // Nor another tab's folder, though it is open right now.
       otherTab: "blocked",
       otherPath: "blocked",
-      // What is left: the source of the scripts in its own folder, as WebKit sends no Sec-Fetch-Dest.
-      source: "import",
+      // Nor the source of the scripts in its own folder, which the protocol alone would answer (WebKit sends no
+      // Sec-Fetch-Dest): the page's policy allows no fetch at all.
+      source: "blocked",
+      // And nothing leaves for a server: no fetch, beacon, plain-http image or posted form.
+      outsideFetch: "blocked",
+      plainHttpImage: "blocked",
+      refused: expect.arrayContaining([
+        `connect-src ${OUTSIDE}fetch`,
+        `connect-src ${OUTSIDE}beacon`,
+        `form-action ${OUTSIDE}form`,
+        "img-src http://local-service.example/pixel.svg",
+      ]),
     });
+    expect(arrived).toEqual([]);
 
     // The page tried to navigate its frame to the app's own origin; the window's frame-src refuses it.
     await page.waitForTimeout(500);
@@ -164,6 +206,118 @@ it.skipIf(!connector)("a previewed web page runs its scripts, module charts and 
     expect(answer(`http://preview.localhost/${siteId}/style.css`, {}).status).toBe(403);
     await page.evaluate(() => window.other.dispose());
     await expect.poll(() => open.size).toBe(0);
+  } finally {
+    await browser.close();
+    await server.close();
+  }
+}, 30000);
+
+it.skipIf(!connector)("a Markdown preview asks for nothing before it knows where an image leads, shows files named with a percent sign, takes no other host's address for a local file, and reloads once however fast Reload is clicked", async () => {
+  const browser = await createRequire(import.meta.url)(connector).connect();
+  const server = await createServer({
+    configFile: false,
+    optimizeDeps: { entries: ["src/preview.ts"] },
+    server: { host: "127.0.0.1", port: 0, hmr: false },
+    logLevel: "error",
+  });
+  try {
+    await server.listen();
+    const app = server.resolvedUrls.local[0];
+    const page = await browser.newPage();
+    await page.route("**/markdown-test", route => route.fulfill({
+      contentType: "text/html",
+      headers: cspHeader ? { "Content-Security-Policy": cspHeader } : {},
+      body: `<title>Shifu</title><div id="tab"></div>`,
+    }));
+    const picture = { contentType: "image/svg+xml", body: files["/fixture/site/pic.svg"].body };
+    await page.route("http://preview.localhost/**", route => route.fulfill(picture));
+    await page.route("https://outside.example/**", route => route.fulfill(picture));
+    // Every address the window asks for, to see that no image is looked for beside the app's own page.
+    const asked = [];
+    page.on("request", request => asked.push(request.url()));
+    page.on("dialog", dialog => dialog.accept());
+    await page.goto(app + "markdown-test");
+    await page.evaluate(String.raw`(async () => {
+      const { mockIPC, mockConvertFileSrc } = await import("/node_modules/@tauri-apps/api/mocks.js");
+      const { setChinese } = await import("/src/i18n.ts");
+      setChinese(false);
+      const text = [
+        "# Report",
+        "![beside](shot.png)",
+        "![stray percent](100%_report.png)",
+        "![not an escape](<50%af.png>)",
+        "![another host](//outside.example/etc/hosts.png)",
+        "![on the web](https://outside.example/web.png)",
+        "[notes](<50%af notes.md>) [elsewhere](//outside.example/notes.md)",
+      ].join("\n\n");
+      window.calls = [];
+      window.reads = 0;
+      mockIPC(async (cmd, args) => {
+        calls.push([cmd, args.path ?? args.id]);
+        if (cmd === "file_read") {
+          const turn = ++window.reads;
+          // Slow enough for a second click to land while the first read is still out.
+          await new Promise(resolve => setTimeout(resolve, 150));
+          return new TextEncoder().encode(text + "\n\nread " + turn).buffer;
+        }
+        if (cmd === "preview_allow") return { id: String(calls.length).padStart(32, "0"), name: args.path.split("/").pop() };
+        if (cmd === "preview_release") return null;
+        throw new Error("unexpected " + cmd);
+      });
+      mockConvertFileSrc("windows");
+      const { FilePanel, setFileOpener } = await import("/src/preview.ts");
+      window.opened = [];
+      setFileOpener((path) => opened.push(path));
+      const panel = window.panel = new FilePanel();
+      panel.init({ params: { path: "/fixture/my notes/report.md" } });
+      document.querySelector("#tab").append(panel.element);
+    })()`);
+
+    const images = page.locator(".file-markdown img");
+    await expect.poll(() => images.count()).toBe(5);
+    const shown = name => page.locator(`.file-markdown img[alt="${name}"]`);
+    // Each local image is opened by the path it really has, percent sign and all, and then shown.
+    await expect.poll(() => page.evaluate(() => calls.filter(([cmd]) => cmd === "preview_allow").map(([, path]) => path))).toEqual([
+      "/fixture/my notes/shot.png",
+      "/fixture/my notes/100%_report.png",
+      "/fixture/my notes/50%af.png",
+    ]);
+    await expect.poll(() => shown("not an escape").evaluate(img => img.complete && img.naturalWidth)).toBe(7);
+    expect(await shown("not an escape").getAttribute("src")).toMatch(/^http:\/\/preview\.localhost\/\d{32}\/50%25af\.png$/);
+    await expect.poll(() => shown("stray percent").evaluate(img => img.complete && img.naturalWidth)).toBe(7);
+    await expect.poll(() => shown("on the web").evaluate(img => img.complete && img.naturalWidth)).toBe(7);
+    // "//outside.example/etc/hosts.png" is neither /etc/hosts.png on this Mac nor fetched: the image stays empty.
+    expect(await shown("another host").getAttribute("src")).toBeNull();
+    // A link to a file with a percent sign opens that file; one on another host opens nothing.
+    await page.locator(".file-markdown a", { hasText: "notes" }).first().click();
+    await page.locator(".file-markdown a", { hasText: "elsewhere" }).click();
+    expect(await page.evaluate(() => opened)).toEqual(["/fixture/my notes/50%af notes.md"]);
+    // Nothing was looked for beside the app's own page, and nothing on the other host but the web image.
+    const appOrigin = new URL(app).origin;
+    expect(asked.filter(url => url.startsWith(appOrigin) && /\.png/.test(url))).toEqual([]);
+    expect(asked.filter(url => url.startsWith("https://outside.example/"))).toEqual(["https://outside.example/web.png"]);
+
+    // An unsaved edit brings up Reload; two clicks before the first read returns still leave one preview and one editor.
+    await page.evaluate(() => {
+      const editor = document.querySelector("textarea.file-editor");
+      editor.value += "\nedited";
+      editor.dispatchEvent(new Event("input"));
+    });
+    const reload = page.getByRole("button", { name: "Reload" });
+    await reload.waitFor();
+    await page.evaluate(() => {
+      const reload = [...document.querySelectorAll(".file-head button")].find(b => b.textContent === "Reload");
+      reload.click();
+      reload.click();
+    });
+    await expect.poll(() => page.evaluate(() => window.reads)).toBe(3);
+    await expect.poll(() => page.locator(".file-markdown").count()).toBe(1);
+    await page.waitForTimeout(400);
+    expect(await page.locator(".file-markdown").count()).toBe(1);
+    expect(await page.locator("textarea.file-editor").count()).toBe(1);
+    // What stays is the last read, with the edit gone.
+    expect(await page.locator(".file-markdown").textContent()).toContain("read 3");
+    expect(await page.locator("textarea.file-editor").inputValue()).not.toContain("edited");
   } finally {
     await browser.close();
     await server.close();
