@@ -217,6 +217,16 @@ export function heldText(agent: Pick<AgentView, "held">, nowSecs: number): strin
   return tr(`${held.count} 条消息已等 ${age}：${held.reason}`, `${held.count} ${held.count === 1 ? "message" : "messages"} waiting ${age}: ${held.reason}`);
 }
 
+/** The same for a row that stands for several conversations (a folded task, a role, a bot): how many messages are
+ *  held among them, and one line per conversation that has some, each starting with its name. */
+export function heldSummary(agents: readonly Pick<AgentView, "held" | "label" | "title" | "name">[], nowSecs: number): { count: number; text: string } {
+  const holding = agents.filter((a) => heldText(a, nowSecs));
+  return {
+    count: holding.reduce((sum, a) => sum + (a.held?.count ?? 0), 0),
+    text: holding.map((a) => `${agentLabel(a)}${tr("：", ": ")}${heldText(a, nowSecs)}`).join("\n"),
+  };
+}
+
 export function statusLine(agent: AgentView, nowSecs: number): string {
   const key = displayKey(agent, nowSecs);
   const age = ageText(nowSecs - agent.status_since);

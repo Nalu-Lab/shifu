@@ -2217,6 +2217,12 @@ body.fullscreen.side-hidden .under-lights .dv-tabs-and-actions-container {
   white-space: nowrap;
 }
 
+.resident-section .row-held {
+  position: absolute;
+  top: 4px;
+  left: 6px;
+}
+
 .resident-section .pm-note {
   position: absolute;
   top: 4px;

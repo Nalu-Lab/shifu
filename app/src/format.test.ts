@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { setChinese } from "./i18n";
-import { ageText, agentLabel, displayKey, heldText, needsYou, shortPath, sortAgents, statusHint, statusLabel, statusLine, viewKey, waitingFor, type AgentView, type Mark, type Status } from "./format";
+import { ageText, agentLabel, displayKey, heldSummary, heldText, needsYou, shortPath, sortAgents, statusHint, statusLabel, statusLine, viewKey, waitingFor, type AgentView, type Mark, type Status } from "./format";
 
 function agent(name: string, status: Status, since: number, mark?: Mark, title: string | null = null, last: string | null = null): AgentView {
   return {
@@ -63,6 +63,27 @@ describe("heldText", () => {
 
   it("never reads as just now when this clock is behind the one that queued it", () => {
     expect(heldText({ held: { count: 1, since: 1000, reason } }, 990)).toBe(`1 条消息已等 1 分钟：${reason}`);
+  });
+});
+
+describe("heldSummary", () => {
+  const reason = "对话正在等待批准";
+
+  it("adds up a folded task's conversations and names the ones that hold messages", () => {
+    const members = [
+      { ...agent("claude-a", "idle", 0, undefined, "修登录"), held: { count: 2, since: 1000, reason } },
+      agent("codex-b", "running", 0),
+      { ...agent("claude-c", "idle", 0), label: "审稿", held: { count: 1, since: 1100, reason: "输入框里有草稿，或 Shifu 无法识别输入框" } },
+    ];
+    expect(heldSummary(members, 1300)).toEqual({
+      count: 3,
+      text: `修登录：2 条消息已等 5 分钟：${reason}\n审稿：1 条消息已等 3 分钟：输入框里有草稿，或 Shifu 无法识别输入框`,
+    });
+  });
+
+  it("is empty when no conversation holds any, or there are none", () => {
+    expect(heldSummary([agent("a", "idle", 0), agent("b", "idle", 0)], 1300)).toEqual({ count: 0, text: "" });
+    expect(heldSummary([], 1300)).toEqual({ count: 0, text: "" });
   });
 });
 

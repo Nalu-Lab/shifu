@@ -5,7 +5,7 @@ import { progressSummary } from "./supervision";
 import { getPanelData } from "dockview";
 import { AGENT_MIME, appName, searchConversations, type BotId, type BotProfile, type ResidentBot } from "./api";
 import { findAgents, type Found, highlight, type Hit } from "./search";
-import { type AgentView, agentLabel, ageText, displayKey, heldText, statusHint, statusLabel, statusLine } from "./format";
+import { type AgentView, agentLabel, ageText, displayKey, heldSummary, heldText, statusHint, statusLabel, statusLine } from "./format";
 import { type Mark, vendorIcon } from "./vendoricons";
 import { type MenuItem, showMenu } from "./menu";
 import { type Notice, withNotice } from "./attacherror";
@@ -93,6 +93,7 @@ class PinnedRow {
   readonly element = el("button", "row nav-row pm-row");
   private readonly dot = el("span", "dot");
   private readonly note = el("span", "pm-note");
+  private readonly held = new HeldMark();
   dir: string | null = null;
 
   constructor(actions: SidebarActions, readonly role: Role, readonly name: string, readonly description: string,
@@ -100,7 +101,7 @@ class PinnedRow {
     const icon = el("span", "pm-icon");
     icon.innerHTML = ROLE_ICONS[role];
     icon.append(this.dot);
-    this.element.append(icon, el("span", "pm-name", name), this.note);
+    this.element.append(icon, el("span", "pm-name", name), this.held.element, this.note);
     this.element.setAttribute("aria-label", name);
     this.element.title = description;
     this.note.hidden = true;
@@ -122,7 +123,9 @@ class PinnedRow {
     this.note.title = waitingText(waiting);
     const status = task ? taskStatus(task, getAgents()) : null;
     const hint = status === "unready" || status === "asked" ? `${statusLabel(status)}${tr("：", ": ")}${statusHint(status)}` : "";
-    this.element.title = hint || this.description;
+    const held = heldIn(this.dir, nowSecs());
+    this.held.set(held.count, held.text);
+    this.element.title = [hint || this.description, held.text].filter(Boolean).join("\n");
     this.element.setAttribute("aria-label", [this.name, waiting ? waitingText(waiting) : "", hint].filter(Boolean).join(tr("，", ", ")));
     this.dot.className = `dot ${status ? `s-${status}` : "pm-idle"}`;
     this.element.classList.toggle("active", !!task && task.id === currentId);
@@ -189,6 +192,33 @@ const envelope =
 const plus =
   '<svg width="12" height="12" viewBox="0 0 14 14" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"><path d="M7 2.5v9M2.5 7h9"/></svg>';
 
+/** The envelope on a row whose conversation has messages from other conversations still queued; hidden when none
+ *  are held. The count shows from two on; `text` is its tooltip and what a screen reader says. */
+class HeldMark {
+  readonly element = el("span", "row-held");
+  private readonly count = el("span", "row-held-count");
+
+  constructor() {
+    this.element.innerHTML = envelope;
+    this.element.append(this.count);
+    this.element.setAttribute("role", "img");
+    this.element.hidden = true;
+  }
+
+  set(count: number, text: string): void {
+    this.element.hidden = !text;
+    this.element.title = text;
+    this.element.setAttribute("aria-label", text);
+    this.count.textContent = count > 1 ? String(count) : "";
+  }
+}
+
+/** The messages held for the conversations of the task in `project` (a role's or a bot's own folder). */
+function heldIn(project: string | null, now: number): { count: number; text: string } {
+  const task = project === null ? undefined : getTasks().find((t) => t.project === project);
+  return heldSummary(task ? taskAgents(task, getAgents()) : [], now);
+}
+
 /** When a row stands for a whole task (a task with one agent), the task's actions replace the agent's. */
 interface TaskHooks {
   menu(): MenuItem[];
@@ -206,9 +236,7 @@ class Row {
   readonly name = el("span", "row-name");
   private readonly dot = el("span", "dot");
   private readonly mark = el("span", "row-mark-box");
-  /** Messages from other conversations still queued for this one; hidden when none are held. */
-  private readonly held = el("span", "row-held");
-  private readonly heldCount = el("span", "row-held-count");
+  private readonly held = new HeldMark();
   private readonly stateRight = el("span", "row-state");
   private readonly where = el("span", "row-where");
   private readonly state = el("span", "row-state");
@@ -225,11 +253,7 @@ class Row {
     this.element.draggable = !taskHooks;
     this.element.dataset.agent = agentName;
     const head = el("div", "row-head");
-    this.held.innerHTML = envelope;
-    this.held.append(this.heldCount);
-    this.held.setAttribute("role", "img");
-    this.held.hidden = true;
-    head.append(this.dot, this.mark, this.name, this.held, this.stateRight);
+    head.append(this.dot, this.mark, this.name, this.held.element, this.stateRight);
     this.sub.append(this.where, this.state);
     this.element.append(head, this.session, this.sub, this.message);
     this.element.classList.toggle("row-task", !!taskHooks);
@@ -324,10 +348,7 @@ class Row {
     const memory = agentMemory(agent.name);
     const head = memory ? `${agent.name}  ${tr(`内存 ${memory}`, `Memory ${memory}`)}` : agent.name;
     const held = heldText(agent, now);
-    this.held.hidden = !held;
-    this.held.title = held;
-    this.held.setAttribute("aria-label", held);
-    this.heldCount.textContent = (agent.held?.count ?? 0) > 1 ? String(agent.held?.count) : "";
+    this.held.set(agent.held?.count ?? 0, held);
     this.element.title = [head, hint && `${statusLabel(status)}${tr("：", ": ")}${hint}`, held].filter(Boolean).join("\n");
     this.where.textContent = agent.branch ? `${agent.dir_name}  ${agent.branch}` : agent.dir_name;
     this.where.title = agent.cwd;
@@ -404,6 +425,8 @@ class TaskView {
   private readonly disclosure = el("button", "task-disclosure");
   private readonly rows = new Map<string, Row>();
   private readonly solo = new Map<string, Row>();
+  /** What its conversations have held, while they are folded away; unfolded, each row carries its own. */
+  private readonly held = new HeldMark();
   private task: Task;
   private editing = false;
   private expanded: boolean | undefined;
@@ -424,7 +447,7 @@ class TaskView {
       render();
     });
     this.disclosure.addEventListener("dblclick", (e) => e.stopPropagation());
-    this.head.append(this.dot, this.nameBox, this.disclosure);
+    this.head.append(this.dot, this.nameBox, this.held.element, this.disclosure);
     this.progressBox.append(this.progressLabel, this.progressDetail, this.receiptActions);
     this.element.append(this.head, this.soloBox, this.grip, this.progressBox, this.agentBox);
     // Clicking the row of the open task folds or unfolds its conversations; clicking another task opens it unfolded.
@@ -628,10 +651,11 @@ class TaskView {
     this.head.classList.toggle("current", current);
     this.nameBox.textContent = label;
     const hint = status === "unready" || status === "asked" ? `${statusLabel(status)}${tr("：", ": ")}${statusHint(status)}` : "";
-    this.head.title = hint ? `${task.project}\n${hint}` : task.project;
-
     const expandable = mine.length > 1;
     const expanded = expandable && (this.expanded ?? current);
+    const held = heldSummary(expanded ? [] : mine, ctx.now);
+    this.held.set(held.count, held.text);
+    this.head.title = [task.project, hint, held.text].filter(Boolean).join("\n");
     this.disclosure.hidden = !expandable;
     this.disclosure.setAttribute("aria-expanded", String(expanded));
     const disclosureLabel = expanded
@@ -743,6 +767,8 @@ export class Sidebar {
   /** `<home>/bots`: every resident bot's folder is in it (`setBotsRoot`). */
   private botsRoot: string | null = null;
   private readonly botRows = el("div", "resident-bots");
+  /** Each bot row's held-messages mark and its usual tooltip, by the bot's folder. */
+  private readonly botHeld = new Map<string, { mark: HeldMark; purpose: string }>();
   private bots: readonly ResidentBot[] = [];
   private readonly waitingLabel = el("div", "side-label", tr("在等你", "Waiting for you"));
   private readonly waitingBox = el("div", "waiting");
@@ -912,6 +938,7 @@ export class Sidebar {
     const current = joined.find((bot) => bot.id === localStorage.getItem(HEADER_CAT_KEY));
     if (current) this.catImage.src = residentPortrait(current);
     this.botRows.replaceChildren();
+    this.botHeld.clear();
     for (const bot of joined) {
       const row = el("button", "row nav-row pm-row resident-row");
       row.type = "button";
@@ -920,7 +947,9 @@ export class Sidebar {
       const image = el("img", "resident-portrait");
       image.src = residentPortrait(bot);
       image.alt = "";
-      row.append(image, el("span", "pm-name", bot.name));
+      const held = new HeldMark();
+      this.botHeld.set(bot.dir, { mark: held, purpose: bot.purpose });
+      row.append(image, el("span", "pm-name", bot.name), held.element);
       row.addEventListener("click", () => this.chatWithBot(bot, row));
       row.addEventListener("contextmenu", (e) => {
         e.preventDefault();
@@ -1084,6 +1113,11 @@ export class Sidebar {
     const currentProject = getTasks().find((task) => task.id === getCurrentId())?.project;
     this.botSection.querySelectorAll<HTMLElement>(".resident-row").forEach((row) => {
       row.classList.toggle("active", row.dataset.project === currentProject);
+      const shown = this.botHeld.get(row.dataset.project ?? "");
+      if (!shown) return;
+      const held = heldIn(row.dataset.project ?? null, nowSecs());
+      shown.mark.set(held.count, held.text);
+      row.title = [shown.purpose, held.text].filter(Boolean).join("\n");
     });
     this.projectBox.hidden = searching;
     if (searching) {
