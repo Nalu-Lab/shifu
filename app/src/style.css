@@ -994,6 +994,16 @@ body.fullscreen.side-hidden .under-lights .dv-tabs-and-actions-container {
   color: var(--text-2);
 }
 
+/* Messages queued for this conversation and not yet delivered. */
+.row-held {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  font-size: 11px;
+  color: var(--text-2);
+}
+
 /* Under the name: dot 8px + gap 8px + mark 14px + gap 8px. */
 .row-sub,
 .row-session,
@@ -2205,6 +2215,12 @@ body.fullscreen.side-hidden .under-lights .dv-tabs-and-actions-container {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+
+.resident-section .row-held {
+  position: absolute;
+  top: 4px;
+  left: 6px;
 }
 
 .resident-section .pm-note {

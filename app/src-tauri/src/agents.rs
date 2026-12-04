@@ -47,6 +47,47 @@ pub struct AgentView {
     pub exited: bool,
     pub progress: Option<shifu::supervision::Progress>,
     pub progress_error: Option<String>,
+    /// Messages from other conversations queued for it for over a minute (`HeldMessages`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub held: Option<HeldView>,
+}
+
+/// A queue that has waited: how many messages, when the oldest was queued (Unix seconds; the page words the age),
+/// and why the last delivery check held it, in the window's language.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct HeldView {
+    pub count: usize,
+    pub since: u64,
+    pub reason: String,
+}
+
+/// A queue is shown once its oldest message has waited this long, as `shifu status` does.
+const HELD_AFTER_SECS: u64 = 60;
+
+/// What the inbox pump found waiting on its last pass, published by the watcher. Building the views never reads
+/// an inbox for this.
+#[derive(Default)]
+pub struct HeldMessages {
+    queues: Mutex<HashMap<String, shifu::inbox::Queued>>,
+}
+
+impl HeldMessages {
+    pub fn replace(&self, queues: &HashMap<String, shifu::inbox::Queued>) {
+        let mut current = self.queues.lock().unwrap_or_else(|e| e.into_inner());
+        if *current != *queues { current.clone_from(queues); }
+    }
+
+    /// The view carries no age, so it changes when a queue passes the minute and not every second after.
+    fn apply(&self, views: &mut [AgentView], now: u64, english: bool) {
+        let queues = self.queues.lock().unwrap_or_else(|e| e.into_inner());
+        for view in views {
+            view.held = queues.get(&view.name).filter(|q| now.saturating_sub(q.oldest) > HELD_AFTER_SECS).map(|q| HeldView {
+                count: q.count,
+                since: q.oldest,
+                reason: q.reason.description_in(english).to_string(),
+            });
+        }
+    }
 }
 
 /// `branch` is looked up by the caller (it costs a process spawn); `raw_title` is the pane's tmux title.
@@ -81,6 +122,7 @@ pub fn build_view(
         turn_done: agent.turn_done,
         rev: agent.rev,
         exited: status == Status::Exited,
+        held: None,
     }
 }
 
@@ -169,11 +211,11 @@ impl Branches {
 }
 
 /// All agents ordered by name; the frontend decides the display order.
-pub fn snapshot(branches: &Branches, pending: &PendingQuestions) -> Vec<AgentView> {
-    collect(branches, pending, &Tmux::from_env()).1
+pub fn snapshot(branches: &Branches, pending: &PendingQuestions, held: &HeldMessages) -> Vec<AgentView> {
+    collect(branches, pending, held, &Tmux::from_env()).1
 }
 
-fn collect(branches: &Branches, pending: &PendingQuestions, tmux: &Tmux) -> (Vec<Agent>, Vec<AgentView>) {
+fn collect(branches: &Branches, pending: &PendingQuestions, held: &HeldMessages, tmux: &Tmux) -> (Vec<Agent>, Vec<AgentView>) {
     let (mut agents, _) = agent::list();
     let table = tmux.pane_snapshot(&agents);
     let mut views = Vec::with_capacity(agents.len());
@@ -186,6 +228,7 @@ fn collect(branches: &Branches, pending: &PendingQuestions, tmux: &Tmux) -> (Vec
     }
     views.sort_by(|a, b| a.name.cmp(&b.name));
     pending.apply(&mut views);
+    held.apply(&mut views, agent::now_secs(), !crate::ui_chinese());
     (agents, views)
 }
 
@@ -212,13 +255,14 @@ pub fn spawn_watcher(app: AppHandle) {
     std::thread::spawn(move || {
         let branches = app.state::<Branches>();
         let pending = app.state::<PendingQuestions>();
+        let held = app.state::<HeldMessages>();
         let mut last: Option<Vec<AgentView>> = None;
         let mut input_error = None;
         let mut inbox = shifu::inbox::InboxPump::default();
         let mut newcomers = crate::taskgoals::NewcomerWatcher::default();
         loop {
             let tmux = Tmux::from_env();
-            let (records, views) = collect(&branches, &pending, &tmux);
+            let (records, views) = collect(&branches, &pending, &held, &tmux);
             if last.as_ref() != Some(&views) {
                 if let Err(e) = app.emit("agents", &views) {
                     eprintln!("shifu-app: emit agents failed: {e}");
@@ -230,6 +274,8 @@ pub fn spawn_watcher(app: AppHandle) {
                 // tick; the other conversations are served meanwhile.
                 app.state::<crate::pty::Ptys>().try_serialize_input(pane, send).unwrap_or(Ok(()))
             });
+            // Shown from the next poll on.
+            held.replace(inbox.held());
             let goals = newcomers.tick(&app.state::<crate::config::Config>(), &records);
             let error = result.and(goals).err();
             if error != input_error {
@@ -304,6 +350,40 @@ mod tests {
         assert_eq!(v.status_since, 42);
         assert_eq!(v.last_message.as_deref(), Some("done"));
         assert_eq!(v.waiting_for.as_deref(), Some("要合并吗？"));
+    }
+
+    #[test]
+    fn a_queue_shows_on_its_conversation_once_it_has_waited_a_minute() {
+        use shifu::inbox::{QueueWait, Queued};
+        let held = HeldMessages::default();
+        held.replace(&HashMap::from([("a".to_string(), Queued { count: 2, oldest: 1000, reason: QueueWait::Composer })]));
+        let table = panes(&[("%1", false)]);
+        let mut views = vec![
+            build_view(&agent("a", Status::Idle, Some("%1")), &table, None, None),
+            build_view(&agent("b", Status::Idle, Some("%1")), &table, None, None),
+        ];
+        assert_eq!(views[0].held, None);
+        assert!(serde_json::to_value(&views[0]).unwrap().get("held").is_none());
+        held.apply(&mut views, 1060, false);
+        assert_eq!(views[0].held, None, "exactly a minute is not over a minute");
+        // The minute passes with no file changing: the view differs, so the watcher sends it.
+        let before = views.clone();
+        held.apply(&mut views, 1061, false);
+        assert_ne!(views, before);
+        assert_eq!(views[0].held, Some(HeldView { count: 2, since: 1000, reason: "输入框里有草稿，或 Shifu 无法识别输入框".into() }));
+        assert_eq!(views[1].held, None);
+        // Later polls leave it as it is: no age ticks inside the view.
+        let shown = views.clone();
+        held.apply(&mut views, 1500, false);
+        assert_eq!(views, shown);
+        assert_eq!(serde_json::to_value(&views[0]).unwrap()["held"],
+            serde_json::json!({"count": 2, "since": 1000, "reason": "输入框里有草稿，或 Shifu 无法识别输入框"}));
+        held.apply(&mut views, 1500, true);
+        assert_eq!(views[0].held.as_ref().unwrap().reason, "the input box has a draft or could not be recognized");
+        // Delivered or cancelled: the pump no longer lists it.
+        held.replace(&HashMap::new());
+        held.apply(&mut views, 1500, false);
+        assert_eq!(views[0].held, None);
     }
 
     #[test]

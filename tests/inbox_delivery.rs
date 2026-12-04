@@ -38,7 +38,9 @@ if a[0]=='list-panes':
  if (p/'both-ready').exists(): print(row('%2','@2','Second'))
  if (p/'welcome').exists(): print(row('%3','@3','Fresh Codex'))
 elif a[0]=='display-message' and a[-1]=='#{pane_pid}': print((p/'welcome-pid').read_text())
-elif a[0]=='capture-pane': print('› keep my draft' if pane=='%2' and not (p/'both-ready').exists() else screen.read_text())
+elif a[0]=='capture-pane':
+ if (p/'stop-on-capture').exists(): (p/'STOP').touch()
+ print('› keep my draft' if pane=='%2' and not (p/'both-ready').exists() else screen.read_text())
 elif a[0]=='set-buffer': (p/'buffer').write_text(a[a.index('--')+1])
 elif a[0]=='paste-buffer':
  with (p/'pastes').open('a') as f: f.write((p/'buffer').read_text()+'\n')
@@ -107,6 +109,12 @@ elif a[0]=='send-keys':
         inbox::receipt(&home, &agent.name, "z-first").unwrap().phase,
         Phase::Queued
     );
+    // A draft in the input box: the pump the desktop keeps remembers the whole queue as held, and why.
+    let mut pump = inbox::InboxPump::default();
+    pump.tick(&home, std::slice::from_ref(&agent), &Tmux::from_env(), |_, send| send()).unwrap();
+    let held = &pump.held()["codex-demo"];
+    assert_eq!((held.count, held.reason), (2, inbox::QueueWait::Composer));
+    assert!(!root.join("pastes").exists());
     // Status reads only receipts for this conversation and never exposes their message bodies.
     let path = home.join("inbox/codex-demo/z-first.json");
     let mut oldest: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
@@ -256,6 +264,23 @@ elif a[0]=='send-keys':
         inbox::receipt(&home, &agent.name, "stopped").unwrap().phase,
         Phase::Cancelled
     );
+    fs::remove_file(&stop).unwrap();
+    // A held message that runs out while its pane is being looked at is not reported as held for another round.
+    fs::write(root.join("screen"), "Working\n› keep my draft\nGPT-6").unwrap();
+    inbox::enqueue(&home, &agent, "ran-out", "never sent", None, Some(&stop)).unwrap();
+    let pastes = fs::read_to_string(root.join("pastes")).unwrap();
+    pump.tick(&home, std::slice::from_ref(&agent), &Tmux::from_env(), |_, send| send()).unwrap();
+    assert_eq!(pump.held()["codex-demo"].reason, inbox::QueueWait::Composer);
+    fs::write(root.join("screen"), "Working\n› Ask Codex to do anything\nGPT-6").unwrap();
+    fs::write(root.join("stop-on-capture"), "").unwrap();
+    pump.tick(&home, std::slice::from_ref(&agent), &Tmux::from_env(), |_, send| send()).unwrap();
+    assert!(pump.held().is_empty());
+    let ran_out = inbox::receipt(&home, &agent.name, "ran-out").unwrap();
+    assert_eq!((ran_out.phase, ran_out.queue_wait), (Phase::Queued, Some(inbox::QueueWait::Composer)));
+    assert_eq!(fs::read_to_string(root.join("pastes")).unwrap(), pastes);
+    fs::remove_file(root.join("stop-on-capture")).unwrap();
+    pump.tick(&home, std::slice::from_ref(&agent), &Tmux::from_env(), |_, send| send()).unwrap();
+    assert_eq!(inbox::receipt(&home, &agent.name, "ran-out").unwrap().phase, Phase::Cancelled);
     fs::remove_file(&stop).unwrap();
     fs::write(
         root.join("screen"),

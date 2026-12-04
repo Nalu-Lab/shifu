@@ -40,23 +40,28 @@ pub enum QueueWait {
 
 impl QueueWait {
     pub fn description(self) -> &'static str {
-        use crate::lang::tr;
-        match self {
-            Self::Approval => tr("对话正在等待批准", "the conversation needs approval"),
-            Self::Starting => tr("对话正在启动", "the conversation is starting"),
-            Self::Exited => tr("对话已结束", "the conversation has ended"),
-            Self::Composer => tr("输入框里有草稿，或 Shifu 无法识别输入框", "the input box has a draft or could not be recognized"),
-            Self::InputBusy => tr("窗格正在接收其他输入", "the pane is busy receiving other input"),
-            Self::Welcome => tr("Codex 的欢迎输入框尚未就绪", "the Codex welcome prompt is not ready"),
-            Self::Session => tr("正在等待 Codex 确认上一条消息的会话", "Codex has yet to identify the session for the previous message"),
-            Self::Target => tr("目标窗格尚未就绪", "the target pane is not ready"),
-            Self::Unavailable => tr("上次投递检查未能完成", "the last delivery check could not finish"),
-            Self::Unchecked => tr("投递程序尚未记录原因", "the inbox worker has yet to report a reason"),
-        }
+        self.description_in(crate::lang::english())
+    }
+
+    /// `description` in a given language: the desktop window has its own language choice.
+    pub fn description_in(self, english: bool) -> &'static str {
+        let (zh, en) = match self {
+            Self::Approval => ("对话正在等待批准", "the conversation needs approval"),
+            Self::Starting => ("对话正在启动", "the conversation is starting"),
+            Self::Exited => ("对话已结束", "the conversation has ended"),
+            Self::Composer => ("输入框里有草稿，或 Shifu 无法识别输入框", "the input box has a draft or could not be recognized"),
+            Self::InputBusy => ("窗格正在接收其他输入", "the pane is busy receiving other input"),
+            Self::Welcome => ("Codex 的欢迎输入框尚未就绪", "the Codex welcome prompt is not ready"),
+            Self::Session => ("正在等待 Codex 确认上一条消息的会话", "Codex has yet to identify the session for the previous message"),
+            Self::Target => ("目标窗格尚未就绪", "the target pane is not ready"),
+            Self::Unavailable => ("上次投递检查未能完成", "the last delivery check could not finish"),
+            Self::Unchecked => ("投递程序尚未记录原因", "the inbox worker has yet to report a reason"),
+        };
+        if english { en } else { zh }
     }
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Queued {
     pub count: usize,
     pub oldest: u64,
@@ -691,6 +696,19 @@ const QUIET_RECHECK: Duration = Duration::from_secs(60);
 pub struct InboxPump {
     quiet: HashMap<PathBuf, (FileStamp, Instant)>,
     last_served: Option<String>,
+    /// Per conversation, the queue its last scan left waiting and why. The scan is the one delivery already does.
+    held: HashMap<String, Queued>,
+}
+
+/// The queue from `history[first]` on, held for `reason`: the rows this conversation would still receive. A row
+/// queued at a welcome prompt counts only for the process now in the pane (`startup_pid`), as in the scan.
+fn held_from(history: &[(PathBuf, Input)], first: usize, agent: &Agent, startup_pid: Option<u32>, reason: QueueWait) -> Queued {
+    let waiting = history[first..].iter().map(|(_, row)| row).filter(|row| {
+        row.phase == Phase::Queued && matches(row, agent)
+            && (row.session_id.is_some() || (row.startup_pane_pid.is_some() && row.startup_pane_pid == startup_pid))
+    });
+    let (count, oldest) = waiting.fold((0, history[first].1.created_at), |(count, oldest), row| (count + 1, oldest.min(row.created_at)));
+    Queued { count: count.max(1), oldest, reason }
 }
 
 impl InboxPump {
@@ -702,6 +720,7 @@ impl InboxPump {
         mut serialize: impl FnMut(&str, &mut dyn FnMut() -> Res<()>) -> Res<()>,
     ) -> Res<()> {
         self.quiet.retain(|_, (_, checked)| checked.elapsed() < QUIET_RECHECK);
+        self.held.retain(|name, _| agents.iter().any(|a| &a.name == name));
         let start = self.last_served.as_ref()
             .and_then(|name| agents.iter().position(|a| &a.name == name))
             .map_or(0, |index| index + 1);
@@ -721,12 +740,38 @@ impl InboxPump {
         first_error.map_or(Ok(()), Err)
     }
 
+    /// What the last scan of each conversation's inbox left waiting, by conversation name. A conversation is
+    /// absent once its queue was delivered, cancelled or settled.
+    pub fn held(&self) -> &HashMap<String, Queued> {
+        &self.held
+    }
+
     fn visit(
         &mut self,
         home: &Path,
         agent: &Agent,
         tmux: &Tmux,
         serialize: &mut impl FnMut(&str, &mut dyn FnMut() -> Res<()>) -> Res<()>,
+    ) -> Res<bool> {
+        let mut held = None;
+        let result = self.scan(home, agent, tmux, serialize, &mut held);
+        match held {
+            Some(held) => { self.held.insert(agent.name.clone(), held); }
+            // A scan that failed before it reached the queue says nothing about it.
+            None if result.is_err() => {}
+            None => { self.held.remove(&agent.name); }
+        }
+        result
+    }
+
+    /// One conversation's inbox. `held` is set when its first queued message stays queued.
+    fn scan(
+        &mut self,
+        home: &Path,
+        agent: &Agent,
+        tmux: &Tmux,
+        serialize: &mut impl FnMut(&str, &mut dyn FnMut() -> Res<()>) -> Res<()>,
+        held: &mut Option<Queued>,
     ) -> Res<bool> {
         let dir = directory(home, &agent.name)?;
         let current = match FileStamp::read(&dir) {
@@ -824,6 +869,7 @@ impl InboxPump {
                 continue;
             }
             if startup && waiting_for_session {
+                *held = Some(held_from(&history, index, agent, startup_pid, QueueWait::Session));
                 note_wait(&dest, &mut input, QueueWait::Session)?;
                 break;
             }
@@ -834,11 +880,13 @@ impl InboxPump {
                 _ => None,
             };
             if let Some(wait) = wait {
+                *held = Some(held_from(&history, index, agent, startup_pid, wait));
                 note_wait(&dest, &mut input, wait)?;
                 break;
             }
             let pane = input.pane.clone();
             let mut entered = false;
+            let mut ran_out = false;
             let result = serialize(&pane, &mut || {
                 entered = true;
                 let screen = tmux.run(["capture-pane", "-e", "-p", "-t", &input.pane])?;
@@ -855,6 +903,7 @@ impl InboxPump {
                 if input.expires_at.is_some_and(|end| now_secs() >= end)
                     || input.stop_file.as_ref().is_some_and(|p| p.exists())
                 {
+                    ran_out = true;
                     return Ok(());
                 }
                 input.phase = Phase::Delivering;
@@ -901,6 +950,7 @@ impl InboxPump {
             });
             if let Err(error) = result {
                 if input.phase == Phase::Queued {
+                    *held = Some(held_from(&history, index, agent, startup_pid, QueueWait::Unavailable));
                     note_wait(&dest, &mut input, QueueWait::Unavailable)?;
                 }
                 return Err(error);
@@ -909,6 +959,9 @@ impl InboxPump {
                 if !entered {
                     note_wait(&dest, &mut input, QueueWait::InputBusy)?;
                 }
+                // A message that ran out between the checks is not held, whatever an earlier scan noted on it:
+                // the next scan cancels it.
+                *held = input.queue_wait.filter(|_| !ran_out).map(|why| held_from(&history, index, agent, startup_pid, why));
                 // This pane has a draft or is no longer ready. Leave its messages in order
                 // and let another conversation receive a message on this tick.
                 break;
@@ -1241,6 +1294,92 @@ mod tests {
         tick(&mut pump, &[agent]).unwrap();
         assert_eq!(read(&dest).unwrap().phase, Phase::Unknown);
         fs::remove_dir_all(home).unwrap();
+    }
+
+    #[test]
+    fn the_pump_remembers_a_held_queue_until_it_is_delivered_or_cancelled() {
+        let home = std::env::temp_dir().join(format!("shifu-pump-held-{}", std::process::id()));
+        let dir = home.join("inbox/demo");
+        fs::create_dir_all(&dir).unwrap();
+        // Waiting for an approval holds the queue before the pane is looked at, so no tmux is needed.
+        let agent: Agent = serde_json::from_value(serde_json::json!({
+            "name":"demo", "kind":"claude", "command":"claude", "status":"needs_approval", "status_since":1,
+            "cwd":"/work", "created_at":1, "session_id":"s", "pane_id":"%1"
+        })).unwrap();
+        let mut row: Input = serde_json::from_value(serde_json::json!({
+            "id":"one", "agent":"demo", "session_id":"s", "pane":"%1", "cwd":"/work",
+            "agent_created_at":1, "created_at":200, "queued_at_ns":1, "text":"first", "phase":"queued"
+        })).unwrap();
+        save(&dir.join("one.json"), &row).unwrap();
+        row.id = "two".into();
+        row.created_at = 150;
+        row.queued_at_ns = 2;
+        save(&dir.join("two.json"), &row).unwrap();
+        // One for an earlier conversation of the same name, at the front of the queue, and one already received:
+        // neither is waiting.
+        row.id = "earlier".into();
+        row.session_id = Some("previous".into());
+        row.created_at = 5;
+        row.queued_at_ns = 0;
+        save(&dir.join("earlier.json"), &row).unwrap();
+        row.id = "done".into();
+        row.session_id = Some("s".into());
+        row.phase = Phase::Received;
+        row.native_receipt_end = Some(0);
+        save(&dir.join("done.json"), &row).unwrap();
+        let mut pump = InboxPump::default();
+        let tmux = Tmux::from_env();
+        let tick = |pump: &mut InboxPump, agents: &[Agent]| pump.tick(&home, agents, &tmux, |_, _| panic!("a held message reached a pane"));
+        assert!(pump.held().is_empty());
+        tick(&mut pump, std::slice::from_ref(&agent)).unwrap();
+        assert_eq!(pump.held().get("demo"), Some(&Queued { count: 2, oldest: 150, reason: QueueWait::Approval }));
+        assert_eq!(receipt(&home, "demo", "one").unwrap().queue_wait, Some(QueueWait::Approval));
+        assert_eq!(receipt(&home, "demo", "earlier").unwrap().phase, Phase::Cancelled);
+
+        cancel(&home, "demo", "one").unwrap();
+        tick(&mut pump, std::slice::from_ref(&agent)).unwrap();
+        assert_eq!(pump.held().get("demo"), Some(&Queued { count: 1, oldest: 150, reason: QueueWait::Approval }));
+
+        // Delivered and confirmed: nothing is held any more.
+        let mut two = receipt(&home, "demo", "two").unwrap();
+        two.phase = Phase::Received;
+        two.native_receipt_end = Some(0);
+        save(&dir.join("two.json"), &two).unwrap();
+        tick(&mut pump, std::slice::from_ref(&agent)).unwrap();
+        assert!(pump.held().is_empty());
+
+        // A conversation that is gone takes its record with it.
+        two.phase = Phase::Queued;
+        save(&dir.join("two.json"), &two).unwrap();
+        tick(&mut pump, std::slice::from_ref(&agent)).unwrap();
+        assert!(pump.held().contains_key("demo"));
+        tick(&mut pump, &[]).unwrap();
+        assert!(pump.held().is_empty());
+        fs::remove_dir_all(home).unwrap();
+    }
+
+    #[test]
+    fn a_held_queue_leaves_out_messages_left_at_an_earlier_welcome_prompt() {
+        let agent: Agent = serde_json::from_value(serde_json::json!({
+            "name":"demo", "kind":"codex", "command":"codex", "status":"idle", "status_since":1,
+            "cwd":"/work", "created_at":1, "pane_id":"%1"
+        })).unwrap();
+        let row = |id: &str, pid: u32, created_at: u64| -> (PathBuf, Input) {
+            (PathBuf::from(format!("{id}.json")), serde_json::from_value(serde_json::json!({
+                "id":id, "agent":"demo", "session_id":null, "startup_pane_pid":pid, "pane":"%1", "cwd":"/work",
+                "agent_created_at":1, "created_at":created_at, "text":"fixture", "phase":"queued"
+            })).unwrap())
+        };
+        // The pane was respawned: process 7 is at the welcome prompt now, and 3's message will be cancelled.
+        let history = vec![row("now", 7, 200), row("stale", 3, 50), row("also-now", 7, 150)];
+        assert_eq!(held_from(&history, 0, &agent, Some(7), QueueWait::Welcome), Queued { count: 2, oldest: 150, reason: QueueWait::Welcome });
+    }
+
+    #[test]
+    fn a_wait_reason_reads_in_either_language() {
+        assert_eq!(QueueWait::Composer.description_in(true), "the input box has a draft or could not be recognized");
+        assert_eq!(QueueWait::Composer.description_in(false), "输入框里有草稿，或 Shifu 无法识别输入框");
+        assert_eq!(QueueWait::Composer.description(), QueueWait::Composer.description_in(false));
     }
 
     #[test]

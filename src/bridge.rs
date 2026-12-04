@@ -473,11 +473,11 @@ pub fn cmd_tell(args: &[String]) -> Res<()> {
     }
     if id.is_some() || expires_at.is_some() || stop_file.is_some() { return Err("--id, --expires-at and --stop-file require --queue".into()); }
     let has_session = agent::load(&row.name)?.is_some_and(|a| a.session_id.as_deref().is_some_and(|s| !s.is_empty()));
-    if matches!(row.kind.as_str(), "claude" | "codex") && has_session {
+    if queue_takes(&row.kind) && has_session {
         // Through the queue: it waits for an empty input box and checks the text before pressing Enter.
         // A Codex that has never been prompted has no session to check receipts against; it keeps the direct send.
         let input = enqueue_to(row, &message(from.as_deref(), &text))?;
-        println!("{}", delivery_report(row, &await_delivery(&input, 20)));
+        println!("{}", delivery_report(row, &awaited(row, &input, 20)));
         return Ok(());
     }
     can_tell(row)?;
@@ -485,6 +485,12 @@ pub fn cmd_tell(args: &[String]) -> Res<()> {
     send(&Tmux::from_env(), pane, &message(from.as_deref(), &text))?;
     println!("{}", crate::trf!("已发给「{}」[{}]", "Sent to \"{}\" [{}]", row.title, row.name));
     Ok(())
+}
+
+/// The agents whose input box the queue can check (`inbox::enqueue`). Every other kind gets a message pasted
+/// straight into its pane, once it has stopped (`can_tell`).
+fn queue_takes(kind: &str) -> bool {
+    matches!(kind, "claude" | "codex")
 }
 
 fn new_id(prefix: &str) -> String {
@@ -513,11 +519,36 @@ fn await_delivery(input: &crate::inbox::Input, seconds: u64) -> crate::inbox::In
     last
 }
 
+/// `await_delivery` for a report to the sender, with the reason a message still queued is held (`with_head_reason`).
+fn awaited(row: &Row, input: &crate::inbox::Input, seconds: u64) -> crate::inbox::Input {
+    let last = await_delivery(input, seconds);
+    match agent::load(&row.name) {
+        Ok(Some(agent)) => with_head_reason(&shifu_home(), &agent, row.pane_pid, last),
+        _ => last,
+    }
+}
+
+/// The app notes why it holds a queue on the queue's first message only. A message still queued behind that one
+/// is held for the same reason, so its report takes it from there.
+fn with_head_reason(home: &Path, agent: &agent::Agent, pane_pid: Option<i32>, mut input: crate::inbox::Input) -> crate::inbox::Input {
+    use crate::inbox::{Phase, QueueWait};
+    if input.phase == Phase::Queued && input.queue_wait.is_none() {
+        input.queue_wait = crate::inbox::queued(home, agent, pane_pid).ok().flatten()
+            .map(|queue| queue.reason).filter(|why| *why != QueueWait::Unchecked);
+    }
+    input
+}
+
 fn delivery_report(row: &Row, input: &crate::inbox::Input) -> String {
     use crate::inbox::Phase;
     let who = format!("「{}」[{}]", row.title, row.name);
     match input.phase {
         Phase::Written | Phase::Received => crate::trf!("已送进{who}", "Delivered to {who}"),
+        // A recorded reason means the app looked and held it: say so, so the sender does not report it as received.
+        Phase::Queued if input.queue_wait.is_some() => {
+            let why = input.queue_wait.map_or("", crate::inbox::QueueWait::description);
+            crate::trf!("还没送进{who}，在排队：{why}。原因解除、Shifu 桌面版开着时会送进去（编号 {}，shifu inbox {} {} 查）", "Not delivered to {who} yet; it is queued: {why}. It goes in once that clears and the Shifu app is open (id {}, check with shifu inbox {} {})", input.id, input.agent, input.id)
+        }
         Phase::Queued | Phase::Delivering => crate::trf!("已排队，{who}输入框空出来、Shifu 桌面版开着时送进去（编号 {}，shifu inbox {} {} 查）", "Queued; it goes into {who} when its input box is free and the Shifu app is open (id {}, check with shifu inbox {} {})", input.id, input.agent, input.id),
         Phase::Cancelled => crate::trf!("没送进{who}：{}", "Not delivered to {who}: {}", input.reason.as_deref().unwrap_or(crate::lang::tr("已取消", "cancelled"))),
         Phase::Unknown => crate::trf!("不确定是否送进{who}：{}。去那个对话看一眼，别重发", "Not sure it reached {who}: {}. Look at that conversation before sending again", input.reason.as_deref().unwrap_or(crate::lang::tr("送的过程被打断", "delivery was interrupted"))),
@@ -588,6 +619,11 @@ pub fn cmd_ask(args: &[String]) -> Res<()> {
     let asker_title = asker.as_deref()
         .map(|n| rows.iter().find(|r| r.name == n && r.title != n).map_or(n.to_string(), |r| format!("{n}（{}）", r.title)))
         .unwrap_or_else(|| crate::lang::tr("Shifu 外的程序", "a program outside Shifu").into());
+    // Checked before anything is recorded: a kind the queue cannot take gets the question pasted in, as `tell` does.
+    let direct = if queue_takes(&row.kind) { None } else {
+        can_tell(row)?;
+        Some(row.pane.as_deref().ok_or_else(|| crate::trf!("「{}」没有终端窗格", "\"{}\" has no terminal pane", row.title))?)
+    };
     let id = new_id("ask");
     let (record, reply) = ask_files(&id)?;
     // Held until this process ends: while it is held, `shifu reply` knows someone may still take the answer.
@@ -597,11 +633,16 @@ pub fn cmd_ask(args: &[String]) -> Res<()> {
     let ask = Ask { id: id.clone(), asker, asker_title: asker_title.clone(), target_title: row.title.clone(),
         question: question.chars().take(80).collect(), pid: std::process::id() };
     crate::app_session::write_atomic(&record, &serde_json::to_string(&ask).map_err(|e| e.to_string())?)?;
-    let input = enqueue_to(row, &question_text(&asker_title, &id, &question))?;
-    let sent = await_delivery(&input, wait.min(20));
-    if matches!(sent.phase, crate::inbox::Phase::Cancelled | crate::inbox::Phase::Unknown) {
-        println!("{}", delivery_report(row, &sent));
-        return Ok(());
+    let text = question_text(&asker_title, &id, &question);
+    if let Some(pane) = direct {
+        // Nothing confirms a direct send; the answer comes back through `shifu reply` all the same.
+        send(&Tmux::from_env(), pane, &text)?;
+    } else {
+        let sent = await_delivery(&enqueue_to(row, &text)?, wait.min(20));
+        if matches!(sent.phase, crate::inbox::Phase::Cancelled | crate::inbox::Phase::Unknown) {
+            println!("{}", delivery_report(row, &sent));
+            return Ok(());
+        }
     }
     let end = std::time::Instant::now() + std::time::Duration::from_secs(wait);
     loop {
@@ -625,12 +666,24 @@ pub fn cmd_ask(args: &[String]) -> Res<()> {
         std::thread::sleep(std::time::Duration::from_millis(250));
     }
     drop(waiting);
+    let asker_kind = ask.asker.as_deref().and_then(|name| rows.iter().find(|r| r.name == name)).map(|r| r.kind.as_str());
     if ask.asker.is_some() {
-        println!("{}", crate::trf!("「{}」还没回（编号 {id}）。它回复后会自动送进你这个对话，不用守着。", "\"{}\" has not answered yet (id {id}). Its answer will come into this conversation by itself; no need to wait.", row.title));
+        println!("{}", unanswered_note(&row.title, &id, asker_kind.is_none_or(queue_takes), &reply));
     } else {
         println!("{}", crate::trf!("「{}」还没回（编号 {id}）。回复后存在 {}", "\"{}\" has not answered yet (id {id}). The answer will be saved in {}", row.title, reply.display()));
     }
     Ok(())
+}
+
+/// What `shifu ask` tells an asking conversation whose wait ran out. A Claude or Codex asker gets the answer through
+/// its queue whenever it comes. Any other kind gets it pasted in only if it has stopped by then (`late_answer_direct`),
+/// so it is also told where the answer is saved.
+fn unanswered_note(target: &str, id: &str, queued: bool, reply: &Path) -> String {
+    if queued {
+        return crate::trf!("「{target}」还没回（编号 {id}）。它回复后会自动送进你这个对话，不用守着。", "\"{target}\" has not answered yet (id {id}). Its answer will come into this conversation by itself; no need to wait.");
+    }
+    crate::trf!("「{target}」还没回（编号 {id}）。它回复时你这个对话已经停下的话，答复会送进来；还在干活就不会送，答复存在 {}，到时去读。",
+        "\"{target}\" has not answered yet (id {id}). Its answer comes into this conversation only if this conversation has stopped when it answers; otherwise it is saved in {}, so read it there.", reply.display())
 }
 
 /// What a late answer says in the asking conversation. An answer too long for the queue is already saved whole in
@@ -650,8 +703,30 @@ fn hand_on_unprinted(ask: &Ask, answer: &str, reply: &Path, error: std::io::Erro
     let Some(asker) = ask.asker.as_deref() else { return Err(saved) };
     let rows = rows();
     let row = rows.iter().find(|r| r.name == asker).ok_or_else(|| saved.clone())?;
+    if !queue_takes(&row.kind) {
+        // This conversation is the one running `shifu ask`, so its input box is not free to paste into.
+        return Err(saved);
+    }
     let input = enqueue_to(row, &late_answer(ask, answer, reply)).map_err(|e| format!("{saved}; {e}"))?;
     Err(crate::trf!("答复没能输出（{error}），已排队送进这个对话（编号 {}）", "Could not print the answer ({error}); it is queued into this conversation (id {})", input.id))
+}
+
+/// A late answer for an asker the queue cannot take: pasted into its pane once it has stopped, as `shifu tell`
+/// does. Otherwise the answer stays in the reply file and the report tells the answerer where; that is not a
+/// failed reply (the answer is recorded and counts as given), so only a send that goes wrong is an error.
+fn late_answer_direct(row: &Row, text: &str, reply: &Path) -> Res<String> {
+    let saved = reply.display();
+    if let Err(why) = can_tell(row) {
+        return Ok(if row.status == Status::Exited {
+            crate::trf!("{why}答复没送进去，存在 {saved}。", "{why} The answer was not sent in; it is saved in {saved}.")
+        } else {
+            crate::trf!("{why}答复没送进去，存在 {saved}；等它停下后用 shifu tell {} 告诉它。", "{why} The answer was not sent in; it is saved in {saved}. Tell it with shifu tell {} once it stops.", row.name)
+        });
+    }
+    let failed = |why: String| crate::trf!("{why}。答复存在 {saved}", "{why}. The answer is saved in {saved}");
+    let pane = row.pane.as_deref().ok_or_else(|| failed(crate::trf!("「{}」没有终端窗格", "\"{}\" has no terminal pane", row.title)))?;
+    send(&Tmux::from_env(), pane, text).map_err(failed)?;
+    Ok(crate::trf!("已发给「{}」[{}]", "Sent to \"{}\" [{}]", row.title, row.name))
 }
 
 /// Put the answer in place whole: written to a temp file, then linked in, so a reader never sees half of it and
@@ -705,8 +780,13 @@ pub fn cmd_reply(args: &[String]) -> Res<()> {
     };
     let rows = rows();
     let row = rows.iter().find(|r| r.name == asker).ok_or_else(|| crate::trf!("提问的对话 {asker} 已经不在了；答复存在 {}", "The conversation that asked, {asker}, is gone; the answer is saved in {}", reply.display()))?;
-    let input = enqueue_to(row, &late_answer(&ask, &answer, &reply))?;
-    println!("{}", delivery_report(row, &await_delivery(&input, 20)));
+    let text = late_answer(&ask, &answer, &reply);
+    if !queue_takes(&row.kind) {
+        println!("{}", late_answer_direct(row, &text, &reply)?);
+        return Ok(());
+    }
+    let input = enqueue_to(row, &text)?;
+    println!("{}", delivery_report(row, &awaited(row, &input, 20)));
     Ok(())
 }
 
@@ -909,6 +989,96 @@ mod tests {
         }
         for s in [Status::Running, Status::NeedsApproval, Status::Starting, Status::Exited] {
             assert!(can_tell(&row("a", "a", None, s, 0, None)).is_err(), "{s:?}");
+        }
+    }
+
+    #[test]
+    fn a_queued_report_names_the_reason_once_one_is_recorded() {
+        let target = row("claude-a", "修登录", None, Status::Idle, 0, None);
+        let mut input: crate::inbox::Input = serde_json::from_value(serde_json::json!({
+            "id":"tell-1", "agent":"claude-a", "session_id":"s", "pane":"%1", "cwd":"/work",
+            "agent_created_at":1, "created_at":1, "text":"hello", "phase":"queued"
+        })).unwrap();
+        // Not looked at yet (the app may be closed): the plain queued line.
+        let plain = delivery_report(&target, &input);
+        assert!(plain.starts_with("已排队，「修登录」[claude-a]") && plain.contains("shifu inbox claude-a tell-1"), "{plain}");
+        input.queue_wait = Some(crate::inbox::QueueWait::Composer);
+        let held = delivery_report(&target, &input);
+        assert!(held.starts_with("还没送进「修登录」[claude-a]"), "{held}");
+        assert!(held.contains(crate::inbox::QueueWait::Composer.description()), "{held}");
+        assert!(held.contains("编号 tell-1") && held.contains("shifu inbox claude-a tell-1"), "{held}");
+        // Once it went in, a reason left on the record is not repeated.
+        input.phase = crate::inbox::Phase::Written;
+        assert_eq!(delivery_report(&target, &input), "已送进「修登录」[claude-a]");
+    }
+
+    #[test]
+    fn a_late_answer_for_an_asker_outside_the_queue_that_cannot_take_it_stays_saved() {
+        let reply = Path::new("/tmp/asks/ask-1.reply");
+        // Still working: reported, not an error, with where the answer is and how to pass it on.
+        let asker = row("antigravity-a", "审代码", None, Status::Running, 0, None);
+        let report = late_answer_direct(&asker, "answer", reply).unwrap();
+        assert!(report.contains("/tmp/asks/ask-1.reply") && report.contains("shifu tell antigravity-a"), "{report}");
+        // Ended: nothing will stop later, so no advice to tell it then.
+        let ended = row("antigravity-a", "审代码", None, Status::Exited, 0, None);
+        let report = late_answer_direct(&ended, "answer", reply).unwrap();
+        assert!(report.contains("/tmp/asks/ask-1.reply") && !report.contains("shifu tell"), "{report}");
+        // Stopped but without a pane: nothing to paste into, and the answer is still pointed at.
+        let mut stopped = row("antigravity-a", "审代码", None, Status::Idle, 0, None);
+        stopped.pane = None;
+        let error = late_answer_direct(&stopped, "answer", reply).unwrap_err();
+        assert!(error.contains("/tmp/asks/ask-1.reply"), "{error}");
+    }
+
+    #[test]
+    fn an_asker_outside_the_queue_is_told_where_a_late_answer_is_saved() {
+        let reply = Path::new("/tmp/asks/ask-1.reply");
+        let queued = unanswered_note("修登录", "ask-1", true, reply);
+        assert!(queued.contains("自动送进") && !queued.contains("ask-1.reply"), "{queued}");
+        let direct = unanswered_note("修登录", "ask-1", false, reply);
+        assert!(!direct.contains("自动送进") && direct.contains("/tmp/asks/ask-1.reply") && direct.contains("编号 ask-1"), "{direct}");
+    }
+
+    #[test]
+    fn a_message_queued_behind_a_held_one_reports_the_reason_noted_on_the_first() {
+        use crate::inbox::{Input, Phase, QueueWait};
+        let home = std::env::temp_dir().join(format!("shifu-tell-behind-{}", std::process::id()));
+        let dir = home.join("inbox/claude-a");
+        std::fs::create_dir_all(&dir).unwrap();
+        let agent: agent::Agent = serde_json::from_value(serde_json::json!({
+            "name":"claude-a", "kind":"claude", "command":"claude", "status":"needs_approval", "status_since":1,
+            "cwd":"/work", "created_at":1, "session_id":"s", "pane_id":"%1"
+        })).unwrap();
+        let receipt = |id: &str, at: u64, wait: Option<&str>| -> Input {
+            let value = serde_json::json!({"id":id, "agent":"claude-a", "session_id":"s", "pane":"%1", "cwd":"/work",
+                "agent_created_at":1, "created_at":at, "queued_at_ns":at, "text":"hello", "phase":"queued", "queue_wait":wait});
+            std::fs::write(dir.join(format!("{id}.json")), value.to_string()).unwrap();
+            serde_json::from_value(value).unwrap()
+        };
+        // The app has not looked at the queue yet: nothing to name, the plain queued line stays.
+        let first = receipt("tell-1", 1, None);
+        let target = row("claude-a", "修登录", None, Status::NeedsApproval, 0, None);
+        assert_eq!(with_head_reason(&home, &agent, None, first.clone()).queue_wait, None);
+        // The app held the first for an approval; the second, behind it, carries no reason of its own.
+        receipt("tell-1", 1, Some("approval"));
+        let second = with_head_reason(&home, &agent, None, receipt("tell-2", 2, None));
+        assert_eq!(second.queue_wait, Some(QueueWait::Approval));
+        let report = delivery_report(&target, &second);
+        assert!(report.starts_with("还没送进「修登录」[claude-a]") && report.contains(QueueWait::Approval.description()), "{report}");
+        assert!(report.contains("shifu inbox claude-a tell-2"), "{report}");
+        // A message that went in is left as it is.
+        let mut written = receipt("tell-3", 3, None);
+        written.phase = Phase::Written;
+        assert_eq!(with_head_reason(&home, &agent, None, written).queue_wait, None);
+        std::fs::remove_dir_all(home).unwrap();
+    }
+
+    #[test]
+    fn only_claude_and_codex_go_through_the_queue() {
+        assert!(queue_takes("claude") && queue_takes("codex"));
+        // `inbox::enqueue` refuses these; `shifu ask` and `shifu tell` paste into their pane instead.
+        for kind in ["antigravity", "kimi", "qwen", "opencode", "pi", "codebuddy", "stepfun", "other"] {
+            assert!(!queue_takes(kind), "{kind}");
         }
     }
 
