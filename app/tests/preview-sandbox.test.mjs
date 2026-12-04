@@ -498,6 +498,7 @@ async function codexScene(run) {
       // As in the report: [直接读全文](</tmp/中文目录/主稿-v4.md>), shown as the underlined title with no destination.
       const label = "直接读全文";
       const path = "/tmp/中文目录/主稿-v4.md";
+      const png = "/tmp/test-pattern.png";
       const longLabel = "主稿第四版：直接读全文";
       // What the program is told: presses (M) and releases (m) with their row, and keys; the mouse merely moving is
       // left out. How long reading the transcript takes: longer than a quick click, or (hang) for ever.
@@ -507,9 +508,10 @@ async function codexScene(run) {
         if (cmd === "codex_file_link_labels") {
           if (window.lookup.hang) await new Promise(() => {});
           await new Promise(resolve => setTimeout(resolve, window.lookup.delay));
-          return [{ label, target: path }, { label: longLabel, target: path }];
+          return [{ label, target: path }, { label: longLabel, target: path }, { label: "PNG preview", target: png }];
         }
-        if (cmd === "paths_resolve") return args.paths.map(p => p === path ? { path, is_dir: false } : null);
+        if (cmd === "paths_resolve") return args.paths.map(p => (p === path || p === png) ? { path: p, is_dir: false } : null);
+        if (cmd === "file_read" && args.path === png) return (await fetch("/src-tauri/icons/128x128.png")).arrayBuffer();
         if (cmd === "file_read") return new TextEncoder().encode("# 主稿\n\n## 第一节\n\n正文").buffer;
         if (cmd === "preview_allow") return { id: "0".repeat(32), name: "主稿-v4.md" };
         if (cmd === "term_attach") return 1;
@@ -540,6 +542,7 @@ async function codexScene(run) {
       // The mouse modes Codex turns on, then a reply: the link (row 0), prose (row 2), a heading (row 4; underlined,
       // not a link).
       await new Promise(resolve => term.write("\x1b[?1000h\x1b[?1002h\x1b[?1003h\x1b[?1006h• \x1b[4m" + label + "\x1b[0m\r\n\r\nprose\r\n\r\n\x1b[1;4mHeading\x1b[0m", resolve));
+      window.drawPng = () => new Promise(resolve => term.write("\x1b[7;1H• \x1b[4mPNG preview\x1b[0m", resolve));
       window.drawSecondLink = () => new Promise(resolve => term.write("\x1b[7;1H• \x1b[4m" + label + "\x1b[0m", resolve));
       // A longer title that starts three characters before the pane's edge and carries on in the next row.
       window.drawWrappedLink = () => new Promise(resolve => term.write("\x1b[9;" + (term.cols - 5) + "H\x1b[4m" + longLabel + "\x1b[0m", resolve));
@@ -600,6 +603,24 @@ it.skipIf(!connector)("a click on a Codex Markdown title that comes before Shifu
   await arrive(4, 9);
   await click();
   await shown();
+  expect(await reports()).toEqual([]);
+}), 30000);
+
+it.skipIf(!connector)("a PNG chat link renders the image while its conversation stays visible", () => codexScene(async ({ page, arrive, click, view, reports }) => {
+  await page.evaluate(() => window.drawPng());
+  await arrive(5, 6);
+  await click();
+  await view.click();
+  const image = page.locator(".file-image:visible");
+  await image.waitFor();
+  expect(await image.evaluate(async img => {
+    await img.decode();
+    return [img.naturalWidth, img.naturalHeight];
+  })).toEqual([128, 128]);
+  const chat = await page.locator(".xterm-screen:visible").boundingBox();
+  const picture = await image.boundingBox();
+  expect(chat.width).toBeGreaterThan(0);
+  expect(chat.x + chat.width).toBeLessThanOrEqual(picture.x + 1);
   expect(await reports()).toEqual([]);
 }), 30000);
 

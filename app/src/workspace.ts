@@ -408,25 +408,28 @@ export class Workspace {
     }
   }
 
-  /**
-   * A file clicked in a terminal opens as a tab in that terminal's group, next to it (用户 11-09: same row as the
-   * conversations, one shown at a time). The same file again just comes forward.
-   */
+  /** Chat PNGs open beside their conversation. Other files use the current tab group. */
   openFile(path: string, line: number | undefined, fromGroup?: DockviewGroupPanel): void {
     const id = FILE_PREFIX + path;
     const existing = this.api.getPanel(id);
+    const besideChat = fromGroup && /\.png$/i.test(path);
+    const previewGroup = besideChat && this.api.groups.find(g =>
+      g !== fromGroup && g.panels.length > 0 && g.panels.every(p => isFilePanel(p.id)));
+    const group = previewGroup || fromGroup || this.api.activeGroup;
+    const direction = besideChat && !previewGroup ? "right" : "within";
     if (existing) {
+      if (besideChat && existing.group === fromGroup)
+        existing.api.moveTo({ group, position: DIRECTION_TO_POSITION[direction] });
       existing.api.setActive();
       existing.api.updateParameters({ path, line });
       return;
     }
-    const group = fromGroup ?? this.api.activeGroup;
     this.api.addPanel({
       id,
       title: path.split("/").pop() ?? path,
       component: "file",
       params: { path, line },
-      ...(group ? { position: { referenceGroup: group, direction: "within" as const } } : {}),
+      ...(group ? { position: { referenceGroup: group, direction } } : {}),
     });
   }
 
