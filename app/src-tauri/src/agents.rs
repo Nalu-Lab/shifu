@@ -585,6 +585,24 @@ mod tests {
     }
 
     #[test]
+    fn the_numbered_list_carries_held_messages_and_a_message_becoming_held_is_sent() {
+        use shifu::inbox::{QueueWait, Queued};
+        let clock = SnapshotClock::default();
+        let held = HeldMessages::default();
+        held.replace(&HashMap::from([("a".to_string(), Queued { count: 1, oldest: 1000, reason: QueueWait::Composer })]));
+        let read = |now: u64| clock.read_changed(|| {
+            let mut views = listed(&["a"]);
+            held.apply(&mut views, now, true);
+            ((), views)
+        }).1;
+        assert!(read(1010).expect("the first list is sent").agents[0].held.is_none());
+        // Over a minute in the queue: the list differs, so it is sent, with the held message in what the page gets.
+        let event = read(1100).expect("the held message makes a new list");
+        assert_eq!(serde_json::to_value(&event).unwrap()["agents"][0]["held"]["count"], 1);
+        assert!(read(1200).is_none());
+    }
+
+    #[test]
     fn the_watcher_sends_again_whenever_the_page_holds_another_list() {
         let clock = SnapshotClock::default();
         let read = |names: &[&str]| clock.read_changed(|| ((), listed(names))).1;

@@ -99,8 +99,11 @@ async fn pty_kill(ptys: State<'_, Ptys>, id: u32) -> Result<(), String> {
 }
 
 #[tauri::command]
-fn agents_list(clock: State<agents::SnapshotClock>, branches: State<Branches>, pending: State<PendingQuestions>, held: State<HeldMessages>) -> agents::Stamped {
-    agents::snapshot(&clock, &branches, &pending, &held)
+async fn agents_list(app: AppHandle) -> Result<agents::Stamped, String> {
+    // Off the main thread: the read runs tmux, and waits its turn behind the watcher's read (`SnapshotClock`).
+    off_main(move || {
+        agents::snapshot(&app.state::<agents::SnapshotClock>(), &app.state::<Branches>(), &app.state::<PendingQuestions>(), &app.state::<HeldMessages>())
+    }).await
 }
 
 /// Progress page (GOALS.md files and where each agent works). Reads transcripts, so it runs off the main thread.
@@ -1096,6 +1099,14 @@ fn main() {
 mod tests {
     use super::{cli_notice, menu_in_chinese};
     use std::process::Command;
+
+    /// Compiles only while `agents_list` is an async command taking the app handle: a sync command runs on the main
+    /// thread, where it would wait on the watcher's read (the snapshot clock's lock) and run tmux itself (#317).
+    #[test]
+    fn the_agent_list_command_is_async_so_the_main_thread_never_waits_for_a_read() {
+        fn is_async<F: Fn(tauri::AppHandle) -> R, R: std::future::Future<Output = Result<crate::agents::Stamped, String>>>(_: F) {}
+        is_async(super::agents_list);
+    }
 
     #[test]
     fn the_menu_is_chinese_only_on_a_chinese_system() {
