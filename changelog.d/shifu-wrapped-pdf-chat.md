@@ -1,0 +1,2 @@
+- 聊天中的本地文件路径换行时，续行的空白缩进不再打断文件链接。
+- Local file links in chat remain clickable across wraps with unwritten indentation cells.
