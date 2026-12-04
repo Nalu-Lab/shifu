@@ -282,13 +282,14 @@ async function main() {
    *
    *  Who may take the view and whose tab must still be opened are separate questions (#317). The view (the task on
    *  screen, uncovering it from the progress page, the tab in front) goes to the launch only while its request is
-   *  still the latest, or while nothing is selected at all (the task the user was in was deleted meanwhile). When
-   *  it was overtaken, the selection on screen is saved again, because the backend may have made the new task
-   *  current. The tab is placed either way: opened in its task if that is on screen, else noted in that task's
+   *  still the latest. One exception: while nothing is selected at all (the task the user was in was deleted
+   *  meanwhile) an overtaken launch's task is still put on screen, so the dock is not blank, but a progress page
+   *  opened since stays open over it. When it was overtaken and a task is selected, that selection is saved again,
+   *  because the backend may have made the new task current. The tab is placed either way: opened in its task if that is on screen, else noted in that task's
    *  layout for when the user returns. */
   const landLaunch = async (nav: number, taskId: string, agent?: string | null, place?: Place) => {
     if (isLatestNav(nav) || getCurrentId() === null) {
-      hideProgress();
+      if (isLatestNav(nav)) hideProgress();
       await selectTask(taskId);
     } else {
       const here = getCurrentId();
@@ -450,7 +451,11 @@ async function main() {
     }
     // A saved agent that is gone (its agents.json entry removed, the CLI uninstalled) is asked for again.
     const kind = usableKind(getClis(), localStorage.getItem(ROLES[role].kindKey));
+    // With a saved agent the role still starts when another request came during the lookup: the user asked for
+    // it, and `landLaunch` leaves the view alone. The picker is different: it would pop up over what they are
+    // doing now, so it is only shown to the latest request.
     if (kind) return startRole(role, kind, nav);
+    if (!isLatestNav(nav)) return;
     showAddAgentPopover(anchor, async (picked) => {
       localStorage.setItem(ROLES[role].kindKey, picked);
       await startRole(role, picked, beginNav());
@@ -479,13 +484,23 @@ async function main() {
   };
 
   const deleteTask = async (id: string) => {
+    // Asked again while it is being deleted (its row stays until the backend answers): the delete under way is
+    // the one. A second one would fail with "no task" once the first went through, and its recovery would put the
+    // deleted task back on screen and let its layout be saved again.
+    if (deleting.has(id)) return;
     const wasCurrent = getCurrentId() === id;
     const held = { focus: null as string | null, tabs: [] as string[] };
     deleting.set(id, held);
     // From here its layout is not saved again, whatever happens on screen meanwhile: a save landing after the
     // backend removed the file would bring it back. Its panels go first when it is the task on screen.
     workspace.dropLayout(id);
-    if (wasCurrent) await workspace.detach();
+    if (wasCurrent) {
+      // Emptying waits its turn behind whatever the dock is doing. A conversation of this task clicked before then
+      // waits for it too (`selectTask`), so it is remembered for a failed delete, not opened into the dock that is
+      // about to be emptied.
+      showingTask = workspace.detach().then(() => {});
+      await showingTask;
+    }
     try {
       await taskDelete(id);
     } catch (e) {

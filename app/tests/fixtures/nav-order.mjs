@@ -307,6 +307,8 @@ scene("clicking three tasks in a row goes straight to the last: the one in betwe
   await expect.poll(() => tabs(page), { timeout: 5000 }).toEqual(["Delta work"]);
   await settle(page, 900);
   expect(await loadedLayouts(page)).toEqual(["o", "b", "d"]);
+  // Bravo's layout arrived after Delta was asked for: its terminal was never mounted.
+  expect(await page.evaluate("window.__calls.term_attach.map((a) => a.name)")).not.toContain("claude-b");
   expect(await layoutOf(page, "c")).toBe("");
   expect(await savedCurrent(page)).toBe("d");
 });
@@ -507,3 +509,81 @@ scene("a conversation that finished starting in a task whose delete then failed 
   await release(page, "task_delete");
   await expect.poll(() => tabs(page), { timeout: 5000 }).toEqual(expect.arrayContaining(["Orig work", "Orig more", "Added 1"]));
 });
+
+scene("the progress page opened after asking for a new task stays open when nothing else is selected; the new task is under it", orig(), async (page) => {
+  await expect.poll(() => tabs(page), { timeout: 5000 }).toContain("Orig work");
+  await hold(page, "task_new");
+  await newTask(page, "Alpha");
+  await parked(page, "task_new", 1);
+  await deleteTask(page, "o");
+  await expect.poll(() => selected(page), { timeout: 5000 }).toBeNull();
+  await page.locator(".sidebar .nav-row", { hasText: "Progress" }).click({ timeout: 5000 });
+  await page.locator(".sidebar .nav-row.active").waitFor({ timeout: 5000 });
+  await release(page, "task_new");
+  await expect.poll(() => selected(page), { timeout: 5000 }).toBe("t1"); // not a blank dock underneath
+  await settle(page);
+  expect(await page.locator(".sidebar .nav-row.active").count()).toBe(1);
+  expect(await tabs(page)).toEqual(["Alpha work"]);
+});
+
+scene("Delete asked twice for the same task deletes it once", three(), async (page) => {
+  await expect.poll(() => tabs(page), { timeout: 5000 }).toContain("Orig work");
+  await hold(page, "task_delete");
+  await hold(page, "tasks_load");
+  await deleteTask(page, "o");
+  await parked(page, "task_delete", 1);
+  await deleteTask(page, "o"); // its row is still in the sidebar until the first delete answers
+  await settle(page);
+  // Without the guard a second delete waits here; it would fail with "no task o" once the first went through,
+  // and its recovery would put the deleted task back on screen and let its layout be saved again.
+  expect(await calls(page, "task_delete")).toBe(1);
+  await unhold(page, "task_delete");
+  await settle(page);
+  await unhold(page, "tasks_load");
+  await expect.poll(() => selected(page), { timeout: 5000 }).not.toBeNull();
+  await settle(page, 900);
+  expect(await selected(page)).not.toBe("o");
+  expect(await tabs(page)).not.toContain("Orig work");
+  expect(await page.locator(".sidebar-errors").innerText()).not.toContain("no task"); // nothing from a second delete
+  expect(await layoutOf(page, "o")).toBe("");
+});
+
+scene("a conversation clicked just as its task's delete begins, before the dock got round to emptying, is in front after the delete fails",
+  { ...three("b"), deleteFail: true }, async (page) => {
+    await expect.poll(() => tabs(page), { timeout: 5000 }).toEqual(["Bravo work"]);
+    // Keep the dock busy: a conversation finishes starting in Bravo after the user went to Orig, and noting its
+    // tab in Bravo's layout waits for that layout to be read.
+    await hold(page, "task_add_agent");
+    await addConversation(page);
+    await parked(page, "task_add_agent", 1);
+    await clickTask(page, "o");
+    await expect.poll(() => tabs(page), { timeout: 5000 }).toEqual(["Orig work", "Orig more"]);
+    await hold(page, "layout_load");
+    await release(page, "task_add_agent");
+    await parked(page, "layout_load", 1);
+    await hold(page, "task_delete");
+    await deleteTask(page, "o"); // emptying the dock waits its turn
+    await page.locator('.projects .row[data-agent="claude-o"]').click({ timeout: 5000 });
+    await unhold(page, "layout_load");
+    await parked(page, "task_delete", 1);
+    await expect.poll(() => tabs(page), { timeout: 5000 }).toEqual([]);
+    await release(page, "task_delete");
+    await expect.poll(() => tabs(page), { timeout: 5000 }).toEqual(["Orig work", "Orig more"]);
+    await settle(page);
+    expect(await activeTab(page)).toBe("Orig work");
+  });
+
+scene("a pinned role's agent picker does not pop up over the task picked while its folder was looked up",
+  { file: { current: "x", tasks: [task("w", "Mine", 2), task("x", "Other", 3, [], "/w/other")] }, roles: { shown: ["pm"], present: ["pm"] } }, async (page) => {
+    await hold(page, "pm_dir");
+    await page.locator(".resident-section").getByLabel("Project Manager", { exact: true }).first().click({ timeout: 5000 });
+    await parked(page, "pm_dir", 1);
+    await clickTask(page, "w");
+    await unhold(page, "pm_dir");
+    await settle(page, 600);
+    expect(await page.locator(".add-pop").count()).toBe(0);
+    expect(await selected(page)).toBe("w");
+    // Asked for again with nothing in between, it does ask which agent.
+    await page.locator(".resident-section").getByLabel("Project Manager", { exact: true }).first().click({ timeout: 5000 });
+    await page.locator(".add-pop").waitFor({ timeout: 5000 });
+  });
