@@ -365,18 +365,39 @@ fn in_subdir(root: &Path, file: &str) -> Option<PathBuf> {
     std::fs::read_dir(root).ok()?.flatten().map(|e| e.path().join(file)).find(|p| p.is_file())
 }
 
+/// How far below Codex's sessions folder a transcript is looked for (Codex writes `<year>/<month>/<day>/<file>`),
+/// and how many files and folders one lookup looks at before it gives up.
+const CODEX_DEPTH: usize = 8;
+const CODEX_ENTRIES: usize = 200_000;
+
+/// The Codex transcript whose name ends in `suffix`, somewhere under `dir`.
 fn find_codex(dir: &Path, suffix: &str) -> Option<PathBuf> {
+    find_codex_within(dir, suffix, CODEX_DEPTH, &mut { CODEX_ENTRIES })
+}
+
+/// `find_codex` within `depth` levels of folders and `left` entries. A link to a folder is not entered, so folders
+/// that link back to each other cannot make the walk run forever; a link to a file is still a transcript. Newest
+/// names first: the folders are dates, a live session is almost always in the latest, and if the entry limit is
+/// ever reached it is the oldest days that go unsearched.
+fn find_codex_within(dir: &Path, suffix: &str, depth: usize, left: &mut usize) -> Option<PathBuf> {
+    let mut folders = Vec::new();
     for e in std::fs::read_dir(dir).ok()?.flatten() {
-        let p = e.path();
-        if p.is_dir() {
-            if let Some(found) = find_codex(&p, suffix) {
-                return Some(found);
-            }
-        } else if p.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.ends_with(suffix)) {
-            return Some(p);
+        if *left == 0 {
+            break;
+        }
+        *left -= 1;
+        let Ok(kind) = e.file_type() else { continue };
+        if kind.is_dir() {
+            folders.push(e.file_name());
+        } else if e.file_name().to_str().is_some_and(|n| n.ends_with(suffix)) && (kind.is_file() || e.path().is_file()) {
+            return Some(e.path());
         }
     }
-    None
+    if depth == 0 {
+        return None;
+    }
+    folders.sort_unstable_by(|a, b| b.cmp(a));
+    folders.into_iter().find_map(|name| find_codex_within(&dir.join(name), suffix, depth - 1, left))
 }
 
 /// Where each CLI keeps its transcripts.
@@ -775,6 +796,55 @@ mod tests {
         for id in [uuid, "session_1377-abc", "ses_1", "a.b", &"a".repeat(200)] {
             assert!(session_id_is_a_file_name(id), "{id:?}");
         }
+    }
+
+    #[test]
+    fn the_codex_lookup_ends_when_folders_link_back_to_each_other() {
+        use std::os::unix::fs::symlink;
+        let scratch = Scratch::new("codex-cycle");
+        let uuid = "0199a2b4-7c1e-7d30-9f6a-2b1c3d4e5f60";
+        let rollout = scratch.write(&format!(".codex/sessions/2026/12/03/rollout-2026-12-03T10-00-00-{uuid}.jsonl"), "");
+        scratch.write(".codex/sessions/2026/12/02/rollout-2026-12-02T09-00-00-0199a2b4-0000-7000-8000-000000000001.jsonl", "");
+        let sessions = scratch.0.join(".codex/sessions");
+        // Links back up the tree: followed, each one multiplies the walk by itself at every level.
+        for (link, to) in [("2026/again", ".."), ("2026/12/up", "../.."), ("2026/12/03/here", "."), ("2026/12/03/top", "../../..")] {
+            symlink(to, sessions.join(link)).unwrap();
+        }
+        let (done, result) = std::sync::mpsc::channel();
+        let root = sessions.clone();
+        std::thread::spawn(move || {
+            let found = find_codex(&root, &format!("-{uuid}.jsonl"));
+            let missing = find_codex(&root, "-0199a2b4-ffff-7000-8000-00000000ffff.jsonl");
+            let _ = done.send((found, missing));
+        });
+        let (found, missing) = result.recv_timeout(std::time::Duration::from_secs(20)).expect("the lookup did not end");
+        assert_eq!(found, Some(rollout.clone()));
+        assert_eq!(missing, None);
+        // A transcript that is itself a link to a file is still a transcript.
+        let linked = sessions.join("2026/12/03/rollout-2026-12-03T11-00-00-0199a2b4-1111-7000-8000-000000000002.jsonl");
+        symlink(&rollout, &linked).unwrap();
+        assert_eq!(find_codex(&sessions, "-0199a2b4-1111-7000-8000-000000000002.jsonl"), Some(linked));
+    }
+
+    #[test]
+    fn the_codex_lookup_stops_at_its_depth_and_entry_limits() {
+        let scratch = Scratch::new("codex-bounds");
+        let sessions = scratch.0.join(".codex/sessions");
+        let deep = scratch.write(".codex/sessions/a/b/c/d/rollout-x-deep.jsonl", "");
+        assert_eq!(find_codex_within(&sessions, "-deep.jsonl", 4, &mut { 100 }), Some(deep.clone()));
+        assert_eq!(find_codex_within(&sessions, "-deep.jsonl", 3, &mut { 100 }), None);
+        assert_eq!(find_codex(&sessions, "-deep.jsonl"), Some(deep));
+        // The newest day is read first, so a limit on entries leaves out old days, not today.
+        for day in 1..=9 {
+            for n in 0..10 {
+                scratch.write(&format!(".codex/sessions/2026/11/0{day}/rollout-{n}-day{day}file{n}.jsonl"), "");
+            }
+        }
+        // 1 (2026) + 1 (11) + 9 days + the 10 files of day 09 = 21 entries reach every file of the newest day.
+        let mut left = 22;
+        assert!(find_codex_within(&sessions.join("2026"), "-day9file7.jsonl", 4, &mut left).is_some());
+        assert_eq!(find_codex_within(&sessions.join("2026"), "-day1file7.jsonl", 4, &mut { 22 }), None);
+        assert!(find_codex_within(&sessions.join("2026"), "-day1file7.jsonl", 4, &mut { 1000 }).is_some());
     }
 
     #[test]
