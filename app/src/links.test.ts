@@ -580,6 +580,75 @@ describe("Codex underlined file titles", () => {
     expect(underlinedFileLinks(text, cells, [])).toEqual([]);
   });
 
+  /** Rows of a 108-column screen whose underlined cells are the parts between `_` marks. */
+  const marked = (...lines: string[]) => {
+    const rows = screen(...lines.map((line) => line.replaceAll("_", "")));
+    lines.forEach((line, y) => {
+      let on = false;
+      let x = 0;
+      for (const ch of line) {
+        if (ch === "_") { on = !on; continue; }
+        const cell = rows(y).cells[x];
+        cell.underlined = on;
+        if (cell.width === 2) rows(y).cells[x + 1].underlined = on;
+        x += cell.width;
+      }
+    });
+    return rows;
+  };
+
+  it("binds a Markdown file title with a Chinese label and a Chinese folder, written in angle brackets and not percent-encoded", () => {
+    // [直接读全文](</tmp/中文目录/主稿-v4.md>), as the transcript gives it.
+    const article = [{ label: "直接读全文", target: "/tmp/中文目录/主稿-v4.md" }];
+    const { text, cells } = glueRows(marked("• _直接读全文_"), 0);
+    const links = underlinedFileLinks(text, cells, article);
+    expect(links.map((choices) => choices.map((link) => link.target))).toEqual([["/tmp/中文目录/主稿-v4.md"]]);
+    // The click range covers the five wide characters: columns 3 to 12.
+    const [link] = links[0];
+    expect([cells[link.start].x, cells[link.end - 1].x + cells[link.end - 1].w - 1]).toEqual([3, 12]);
+  });
+
+  it("binds a title that runs into the pane's edge and carries on in the next row, from either row", () => {
+    const article = [{ label: "主稿第四版：直接读全文", target: "/tmp/中文目录/主稿-v4.md" }];
+    // 108 columns: 48 wide characters of prose, then the first six of the title; the rest is on the next row.
+    const rows = marked(`${"文".repeat(48)}_主稿第四版：_`, "_直接读全文_。");
+    for (const at of [0, 1]) {
+      const { text, cells } = glueRows(rows, at);
+      const links = underlinedFileLinks(text, cells, article);
+      expect(links.map((choices) => choices.map((link) => link.target))).toEqual([["/tmp/中文目录/主稿-v4.md"]]);
+      const [link] = links[0];
+      expect(text.slice(link.start, link.end)).toBe("主稿第四版：直接读全文");
+      expect([cells[link.start].y, cells[link.end - 1].y]).toEqual([1, 2]);
+    }
+  });
+
+  it("reads titles on neighboring rows one by one when together they are no title", () => {
+    const two = [{ label: `${"长".repeat(53)}甲`, target: "/a/甲.md" }, { label: "乙", target: "/a/乙.md" }];
+    const { text, cells } = glueRows(marked(`_${"长".repeat(53)}甲_`, "_乙_"), 0);
+    expect(underlinedFileLinks(text, cells, two).map(([link]) => link.target)).toEqual(["/a/甲.md", "/a/乙.md"]);
+  });
+
+  it("does not join a row that is a title by itself to the title on the next row, even when the two together are a third", () => {
+    // "Alpha" ends at the pane's edge and "Beta" starts the next row.
+    const rows = marked(`${"文".repeat(51)}._Alpha_`, "_Beta_");
+    const three = [{ label: "AlphaBeta", target: "/a/both.md" }, { label: "Alpha", target: "/a/alpha.md" }, { label: "Beta", target: "/a/beta.md" }];
+    const { text, cells } = glueRows(rows, 0);
+    expect(underlinedFileLinks(text, cells, three).map(([link]) => link.target)).toEqual(["/a/alpha.md", "/a/beta.md"]);
+    // The same rows when only the joined text is a title.
+    expect(underlinedFileLinks(text, cells, [three[0]]).map(([link]) => link.target)).toEqual(["/a/both.md"]);
+  });
+
+  it("binds a two-row title and the title that starts the row after it", () => {
+    // The first title fills its second row to the edge, so the underline runs on into the third row.
+    const two = [{ label: `主稿${"长".repeat(54)}`, target: "/a/主稿.md" }, { label: "附录", target: "/a/附录.md" }];
+    const rows = marked(`${"文".repeat(52)}_主稿_`, `_${"长".repeat(54)}_`, "_附录_ 完");
+    for (const at of [0, 1, 2]) {
+      const { text, cells } = glueRows(rows, at);
+      const links = underlinedFileLinks(text, cells, two);
+      expect(links.map(([link]) => [link.target, cells[link.start].y, cells[link.end - 1].y])).toEqual([["/a/主稿.md", 1, 2], ["/a/附录.md", 3, 3]]);
+    }
+  });
+
   it("keeps adjacent panes and partial titles separate", () => {
     const rows = styled("打开 Word".padEnd(30) + "│" + "打开", ["打开 Word", "打开"]);
     const divider = rows(0).cells.findIndex((cell) => cell.chars === "│");
