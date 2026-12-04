@@ -287,16 +287,21 @@ function renderedLabelStart(text: string, link: FoundLink, breaks: readonly numb
 }
 
 /** Full underlined Codex titles use the source session's unambiguous file destination. A title that ran into the
- *  pane's edge carries on in the rows glued below it; when the rows together are no title, each row is read alone. */
+ *  pane's edge carries on in the rows glued below it; a row that is a title by itself is never joined to the next. */
 export function underlinedFileLinks(text: string, cells: readonly Placed[], source: readonly CodexFileLink[]): FoundLink[][] {
   const links: FoundLink[][] = [];
   for (let start = 0; start < text.length; start++) {
     if (!cells[start]?.underlined) continue;
     let end = start + 1;
     while (end < text.length && cells[end]?.underlined && cells[end].y === cells[start].y) end++;
-    let wrapped = end;
-    while (wrapped < text.length && cells[wrapped]?.underlined) wrapped++;
-    if (wrapped > end && source.some((item) => item.label === text.slice(start, wrapped))) end = wrapped;
+    // A title ends where its row's underline does. When that is no title, it may carry on below: the first row
+    // end that completes one, so the title after it, and two titles on neighboring rows, are still read apart.
+    const known = (to: number) => source.some((item) => item.label === text.slice(start, to));
+    for (let more = end; !known(end) && more < text.length && cells[more]?.underlined;) {
+      const y = cells[more].y;
+      while (more < text.length && cells[more]?.underlined && cells[more].y === y) more++;
+      if (known(more)) end = more;
+    }
     const label = text.slice(start, end);
     const targets = source.filter((item) => item.label === label)
       .map((item) => parseLinkTarget(item.target, true))

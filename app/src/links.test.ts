@@ -628,6 +628,27 @@ describe("Codex underlined file titles", () => {
     expect(underlinedFileLinks(text, cells, two).map(([link]) => link.target)).toEqual(["/a/甲.md", "/a/乙.md"]);
   });
 
+  it("does not join a row that is a title by itself to the title on the next row, even when the two together are a third", () => {
+    // "Alpha" ends at the pane's edge and "Beta" starts the next row.
+    const rows = marked(`${"文".repeat(51)}._Alpha_`, "_Beta_");
+    const three = [{ label: "AlphaBeta", target: "/a/both.md" }, { label: "Alpha", target: "/a/alpha.md" }, { label: "Beta", target: "/a/beta.md" }];
+    const { text, cells } = glueRows(rows, 0);
+    expect(underlinedFileLinks(text, cells, three).map(([link]) => link.target)).toEqual(["/a/alpha.md", "/a/beta.md"]);
+    // The same rows when only the joined text is a title.
+    expect(underlinedFileLinks(text, cells, [three[0]]).map(([link]) => link.target)).toEqual(["/a/both.md"]);
+  });
+
+  it("binds a two-row title and the title that starts the row after it", () => {
+    // The first title fills its second row to the edge, so the underline runs on into the third row.
+    const two = [{ label: `主稿${"长".repeat(54)}`, target: "/a/主稿.md" }, { label: "附录", target: "/a/附录.md" }];
+    const rows = marked(`${"文".repeat(52)}_主稿_`, `_${"长".repeat(54)}_`, "_附录_ 完");
+    for (const at of [0, 1, 2]) {
+      const { text, cells } = glueRows(rows, at);
+      const links = underlinedFileLinks(text, cells, two);
+      expect(links.map(([link]) => [link.target, cells[link.start].y, cells[link.end - 1].y])).toEqual([["/a/主稿.md", 1, 2], ["/a/附录.md", 3, 3]]);
+    }
+  });
+
   it("keeps adjacent panes and partial titles separate", () => {
     const rows = styled("打开 Word".padEnd(30) + "│" + "打开", ["打开 Word", "打开"]);
     const divider = rows(0).cells.findIndex((cell) => cell.chars === "│");
