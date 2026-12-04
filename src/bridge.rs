@@ -671,8 +671,22 @@ fn hand_on_unprinted(ask: &Ask, answer: &str, reply: &Path, error: std::io::Erro
     let Some(asker) = ask.asker.as_deref() else { return Err(saved) };
     let rows = rows();
     let row = rows.iter().find(|r| r.name == asker).ok_or_else(|| saved.clone())?;
+    if !queue_takes(&row.kind) {
+        // This conversation is the one running `shifu ask`, so its input box is not free to paste into.
+        return Err(saved);
+    }
     let input = enqueue_to(row, &late_answer(ask, answer, reply)).map_err(|e| format!("{saved}; {e}"))?;
     Err(crate::trf!("答复没能输出（{error}），已排队送进这个对话（编号 {}）", "Could not print the answer ({error}); it is queued into this conversation (id {})", input.id))
+}
+
+/// A late answer for an asker the queue cannot take: pasted into its pane once it has stopped, as `shifu tell`
+/// does. While it works the answer stays in the reply file, and the answerer is told where.
+fn late_answer_direct(row: &Row, text: &str, reply: &Path) -> Res<String> {
+    let saved = |why: String| crate::trf!("{why} 答复存在 {}，等它停下后用 shifu tell {} 告诉它。", "{why} The answer is saved in {}; tell it with shifu tell {} once it stops.", reply.display(), row.name);
+    can_tell(row).map_err(&saved)?;
+    let pane = row.pane.as_deref().ok_or_else(|| saved(crate::trf!("「{}」没有终端窗格。", "\"{}\" has no terminal pane.", row.title)))?;
+    send(&Tmux::from_env(), pane, text).map_err(&saved)?;
+    Ok(crate::trf!("已发给「{}」[{}]", "Sent to \"{}\" [{}]", row.title, row.name))
 }
 
 /// Put the answer in place whole: written to a temp file, then linked in, so a reader never sees half of it and
@@ -726,7 +740,12 @@ pub fn cmd_reply(args: &[String]) -> Res<()> {
     };
     let rows = rows();
     let row = rows.iter().find(|r| r.name == asker).ok_or_else(|| crate::trf!("提问的对话 {asker} 已经不在了；答复存在 {}", "The conversation that asked, {asker}, is gone; the answer is saved in {}", reply.display()))?;
-    let input = enqueue_to(row, &late_answer(&ask, &answer, &reply))?;
+    let text = late_answer(&ask, &answer, &reply);
+    if !queue_takes(&row.kind) {
+        println!("{}", late_answer_direct(row, &text, &reply)?);
+        return Ok(());
+    }
+    let input = enqueue_to(row, &text)?;
     println!("{}", delivery_report(row, &await_delivery(&input, 20)));
     Ok(())
 }
@@ -951,6 +970,18 @@ mod tests {
         // Once it went in, a reason left on the record is not repeated.
         input.phase = crate::inbox::Phase::Written;
         assert_eq!(delivery_report(&target, &input), "已送进「修登录」[claude-a]");
+    }
+
+    #[test]
+    fn a_late_answer_for_a_working_asker_outside_the_queue_stays_saved() {
+        let asker = row("antigravity-a", "审代码", None, Status::Running, 0, None);
+        let error = late_answer_direct(&asker, "answer", Path::new("/tmp/asks/ask-1.reply")).unwrap_err();
+        assert!(error.contains("/tmp/asks/ask-1.reply") && error.contains("shifu tell antigravity-a"), "{error}");
+        // Stopped but without a pane: nothing to paste into, and the answer is still pointed at.
+        let mut stopped = row("antigravity-a", "审代码", None, Status::Idle, 0, None);
+        stopped.pane = None;
+        let error = late_answer_direct(&stopped, "answer", Path::new("/tmp/asks/ask-1.reply")).unwrap_err();
+        assert!(error.contains("/tmp/asks/ask-1.reply"), "{error}");
     }
 
     #[test]
