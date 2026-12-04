@@ -172,8 +172,21 @@ impl PendingQuestions {
 #[derive(Default)]
 pub struct SearchCache {
     files: Mutex<HashMap<PathBuf, FileIdx>>,
-    paths: Mutex<HashMap<String, PathBuf>>,
+    /// By CLI and session id: two CLIs may use the same id for different conversations.
+    paths: Mutex<HashMap<(String, String), Lookup>>,
 }
+
+/// Where a session's transcript is, or when to look for it again.
+enum Lookup {
+    Found(PathBuf),
+    /// Not there at the last look (a CLI writes the file some time after it names the session). Looking means
+    /// listing folders, for Codex every day's folder, so the next look waits: `MISS_WAIT`, doubled after each miss
+    /// up to `MISS_WAIT_MAX`.
+    Missing { again: std::time::Instant, wait: std::time::Duration },
+}
+
+const MISS_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
+const MISS_WAIT_MAX: std::time::Duration = std::time::Duration::from_secs(16);
 
 #[derive(Serialize, Debug, PartialEq)]
 pub struct Hit {
@@ -643,21 +656,28 @@ impl SearchCache {
         self.each_in(&Roots::from_env(), sessions, f);
     }
 
+    /// Where this session's transcript is: remembered once found, and after a miss not looked for again until the
+    /// wait is over (`Lookup::Missing`). The folders are read with no lock held.
+    fn path_of(&self, roots: &Roots, s: &Session, now: std::time::Instant) -> Option<PathBuf> {
+        let key = (s.kind.to_string(), s.session_id.to_string());
+        let wait = match self.paths.lock().unwrap_or_else(|e| e.into_inner()).get(&key) {
+            Some(Lookup::Found(path)) => return Some(path.clone()),
+            Some(Lookup::Missing { again, .. }) if now < *again => return None,
+            Some(Lookup::Missing { wait, .. }) => (*wait * 2).min(MISS_WAIT_MAX),
+            None => MISS_WAIT,
+        };
+        let found = transcript_in(roots, s.kind, s.session_id);
+        let lookup = match &found {
+            Some(path) => Lookup::Found(path.clone()),
+            None => Lookup::Missing { again: now + wait, wait },
+        };
+        self.paths.lock().unwrap_or_else(|e| e.into_inner()).insert(key, lookup);
+        found
+    }
+
     fn each_in(&self, roots: &Roots, sessions: &[Session], mut f: impl FnMut(&Session, &FileIdx)) {
         for s in sessions {
-            let path = {
-                let mut paths = self.paths.lock().unwrap_or_else(|e| e.into_inner());
-                match paths.get(s.session_id) {
-                    Some(p) => p.clone(),
-                    None => match transcript_in(roots, s.kind, s.session_id) {
-                        Some(p) => {
-                            paths.insert(s.session_id.to_string(), p.clone());
-                            p
-                        }
-                        None => continue,
-                    },
-                }
-            };
+            let Some(path) = self.path_of(roots, s, std::time::Instant::now()) else { continue };
             let mut files = self.files.lock().unwrap_or_else(|e| e.into_inner());
             let idx = files.entry(path.clone()).or_default();
             catch_up(&path, idx);
@@ -845,6 +865,52 @@ mod tests {
         assert!(find_codex_within(&sessions.join("2026"), "-day9file7.jsonl", 4, &mut left).is_some());
         assert_eq!(find_codex_within(&sessions.join("2026"), "-day1file7.jsonl", 4, &mut { 22 }), None);
         assert!(find_codex_within(&sessions.join("2026"), "-day1file7.jsonl", 4, &mut { 1000 }).is_some());
+    }
+
+    #[test]
+    fn a_transcript_not_written_yet_is_looked_for_again_only_after_a_wait() {
+        let scratch = Scratch::new("miss-wait");
+        let roots = scratch.roots();
+        std::fs::create_dir_all(&roots.codex).unwrap();
+        let uuid = "0199a2b4-7c1e-7d30-9f6a-2b1c3d4e5f60";
+        let session = Session { agent: "codex-a", kind: "codex", session_id: uuid };
+        let cache = SearchCache::default();
+        let start = std::time::Instant::now();
+        let at = |secs: u64| start + std::time::Duration::from_secs(secs);
+        assert_eq!(cache.path_of(&roots, &session, at(0)), None);
+        let rollout = scratch.write(&format!(".codex/sessions/2026/12/03/rollout-2026-12-03T10-00-00-{uuid}.jsonl"), "");
+        // Within the wait the folders are not walked again, so the new file is not seen yet.
+        assert_eq!(cache.path_of(&roots, &session, at(1)), None);
+        assert_eq!(cache.path_of(&roots, &session, at(2)), Some(rollout.clone()));
+        // Found: remembered, with no further look.
+        std::fs::rename(&rollout, scratch.0.join("moved.jsonl")).unwrap();
+        assert_eq!(cache.path_of(&roots, &session, at(3)), Some(rollout));
+        // The wait doubles after each miss and stops growing at MISS_WAIT_MAX.
+        let never = Session { agent: "codex-b", kind: "codex", session_id: "0199a2b4-0000-7000-8000-00000000dead" };
+        let mut now = 0;
+        let mut waits = Vec::new();
+        for _ in 0..6 {
+            assert_eq!(cache.path_of(&roots, &never, at(now)), None);
+            let paths = cache.paths.lock().unwrap();
+            let Some(Lookup::Missing { again, wait }) = paths.get(&("codex".to_string(), never.session_id.to_string())) else { panic!("no miss kept") };
+            assert_eq!(*again, at(now) + *wait);
+            waits.push(wait.as_secs());
+            now += wait.as_secs();
+        }
+        assert_eq!(waits, [2, 4, 8, 16, 16, 16]);
+    }
+
+    #[test]
+    fn the_same_id_under_two_clis_is_two_conversations() {
+        let scratch = Scratch::new("same-id");
+        let roots = scratch.roots();
+        let id = "0199a2b4-7c1e-7d30-9f6a-2b1c3d4e5f60";
+        scratch.write(&format!(".claude/projects/-Users-x-work/{id}.jsonl"), "{\"type\":\"user\",\"message\":{\"role\":\"user\",\"content\":\"said to Claude\"}}\n");
+        scratch.write(&format!(".codex/sessions/2026/12/03/rollout-2026-12-03T10-00-00-{id}.jsonl"), "{\"type\":\"response_item\",\"payload\":{\"type\":\"message\",\"role\":\"user\",\"content\":[{\"type\":\"input_text\",\"text\":\"said to Codex\"}]}}\n");
+        let cache = SearchCache::default();
+        let sessions = [Session { agent: "claude-a", kind: "claude", session_id: id }, Session { agent: "codex-a", kind: "codex", session_id: id }];
+        let hits = cache.search_in(&roots, &sessions, "said to");
+        assert_eq!(hits.iter().map(|h| (h.agent.as_str(), h.snippet.as_str())).collect::<Vec<_>>(), [("claude-a", "said to Claude"), ("codex-a", "said to Codex")]);
     }
 
     #[test]
@@ -1046,7 +1112,7 @@ mod tests {
             question_output("call-b", serde_json::json!({"accepted":true}))
         )).unwrap();
         let cache = SearchCache::default();
-        cache.paths.lock().unwrap().extend([("a".into(),a.clone()),("b".into(),b.clone())]);
+        cache.paths.lock().unwrap().extend([(("codex".into(),"a".into()),Lookup::Found(a.clone())),(("codex".into(),"b".into()),Lookup::Found(b.clone()))]);
         let sessions = [Session { agent:"one",kind:"codex",session_id:"a" },Session { agent:"two",kind:"codex",session_id:"b" }];
         let pending = cache.pending_questions(&sessions[..1]);
         let original_id = pending["a"][0].id.clone();
@@ -1063,10 +1129,11 @@ mod tests {
         std::fs::write(&a,format!("{call}\n{}\n",question_output("call-a",serde_json::json!({"accepted":true})))).unwrap();
         assert_eq!(question_titles(&cache.pending_questions(&sessions[..1])["a"]),["Confirm export"]);
         let restarted = SearchCache::default();
-        restarted.paths.lock().unwrap().insert("a".into(),a.clone());
+        restarted.paths.lock().unwrap().insert(("codex".into(),"a".into()),Lookup::Found(a.clone()));
         let rebuilt = restarted.pending_questions(&sessions[..1]);
         assert_eq!(question_titles(&rebuilt["a"]),["Confirm export"]);
         assert_eq!(rebuilt["a"][0].id, original_id);
+        cache.paths.lock().unwrap().insert(("claude".into(),"a".into()),Lookup::Found(a.clone()));
         assert!(cache.pending_questions(&[Session { agent:"one",kind:"claude",session_id:"a" }]).is_empty());
         std::fs::remove_dir_all(dir).unwrap();
     }
@@ -1140,7 +1207,7 @@ mod tests {
         std::fs::write(&a, &text).unwrap();
         std::fs::write(&b, message("assistant", "[别的会话](reports/b.docx)")).unwrap();
         let cache = SearchCache::default();
-        cache.paths.lock().unwrap().extend([("a".into(), a.clone()), ("b".into(), b.clone())]);
+        cache.paths.lock().unwrap().extend([(("codex".into(), "a".into()), Lookup::Found(a.clone())), (("codex".into(), "b".into()), Lookup::Found(b.clone()))]);
         let session = Session { agent: "one", kind: "codex", session_id: "a" };
         assert_eq!(cache.codex_file_link_labels(&session), vec![CodexFileLink { label: "本会话成果".into(), target: "reports/a.docx".into() }]);
         text.push_str(&message("assistant", "[新成果](reports/new.docx)"));
