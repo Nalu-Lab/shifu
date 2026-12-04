@@ -270,10 +270,11 @@ export function startSetupRun(end: (latest: boolean) => void): SetupRun {
 /** The run whose 返回 button is up, and the overlay waiting behind it. */
 let waiting: { overlay: HTMLElement; run: SetupRun } | null = null;
 
-/** Ends the wait `overlay` is hidden behind, as 返回 does. An overlay calls it when it closes, so its 返回 button,
- *  its polls and its row's "in progress" never outlive it. */
-export function endSetupWait(overlay: HTMLElement): void {
-  if (waiting?.overlay === overlay) waiting.run.finish();
+/** Ends the wait an overlay is hidden behind, as 返回 does: the overlay is back on screen. An overlay names itself
+ *  when it closes, so its 返回 button, its polls and its row's "in progress" never outlive it. With no overlay named
+ *  it is whichever one waits: the menu asked for the checklist or the guide, and the one in the page is hidden. */
+export function endSetupWait(overlay?: HTMLElement): void {
+  if (waiting && (!overlay || waiting.overlay === overlay)) waiting.run.finish();
 }
 
 const STALLED = (): string => tr("没装完，见标签页", "Install didn't finish — see the tab");
@@ -435,8 +436,10 @@ export function setupNotes(report: CliReport | null): HTMLElement[] {
 let openClose: (() => void) | null = null;
 
 /** The checklist over the window, from the menu or at start while something is missing. Repainted whenever the
- *  detection answers again (重新检查, coming back to the window, an action finishing). */
+ *  detection answers again (重新检查, coming back to the window, an action finishing). Asked for while it (or the
+ *  guide) waits behind 返回, it comes back as 返回 would bring it. */
 export function showSetupChecklist(): void {
+  endSetupWait();
   if (openClose) return;
   const overlay = document.createElement("div");
   overlay.className = "guide setup-overlay";

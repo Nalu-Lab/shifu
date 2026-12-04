@@ -219,3 +219,45 @@ scene("the Welcome Guide closing after Start while it waits behind Back to Setup
   await openChecklist(page);
   expect(await checklist(page).getByText("In progress…").count()).toBe(0);
 });
+
+scene("the menu's Setup Checklist and Welcome Guide bring back a checklist waiting behind Back to Setup", returning(), async (page) => {
+  await openChecklist(page);
+  await signIn(checklist(page)).click();
+  await back(page).waitFor({ timeout: 5000 });
+  expect(await visible(checklist(page))).toBe(0);
+  // Shifu → Setup Checklist: the same checklist again, and the wait is over.
+  await emitMenu(page, "setup-check");
+  await expect.poll(() => visible(checklist(page)), { timeout: 5000 }).toBe(1);
+  expect(await checklist(page).count()).toBe(1);
+  expect(await back(page).count()).toBe(0);
+  expect(await checklist(page).getByText("In progress…").count()).toBe(0);
+  // Help → Welcome Guide: the guide opens, with no Back to Setup button floating over it.
+  await signIn(checklist(page)).click();
+  await back(page).waitFor({ timeout: 5000 });
+  await emitMenu(page, "welcome-guide");
+  await guide(page).waitFor({ timeout: 5000 });
+  expect(await back(page).count()).toBe(0);
+  expect(await visible(checklist(page))).toBe(1);
+  await guide(page).getByRole("button", { name: "Skip" }).click();
+  expect(await signIn(checklist(page)).isEnabled()).toBe(true);
+});
+
+scene("the menu's Welcome Guide and Setup Checklist bring back a guide waiting behind Back to Setup", fresh(), async (page) => {
+  await guide(page).waitFor({ timeout: 5000 });
+  await signIn(guide(page)).click();
+  await back(page).waitFor({ timeout: 5000 });
+  expect(await visible(guide(page))).toBe(0);
+  // Help → Welcome Guide: the same guide again, not a second one.
+  await emitMenu(page, "welcome-guide");
+  await expect.poll(() => visible(guide(page)), { timeout: 5000 }).toBe(1);
+  expect(await guide(page).count()).toBe(1);
+  expect(await back(page).count()).toBe(0);
+  // Shifu → Setup Checklist: the checklist opens with nothing "in progress", and the guide is back under it.
+  await signIn(guide(page)).click();
+  await back(page).waitFor({ timeout: 5000 });
+  await emitMenu(page, "setup-check");
+  await checklist(page).waitFor({ timeout: 5000 });
+  expect(await back(page).count()).toBe(0);
+  expect(await checklist(page).getByText("In progress…").count()).toBe(0);
+  expect(await visible(guide(page))).toBe(1);
+});
