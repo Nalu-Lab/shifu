@@ -180,4 +180,32 @@ describe("memory line", () => {
     expect(seenFigures).toEqual([1, 2]);
     expect(feed.latest?.pressure).toBe(2);
   });
+
+  it("does not let an older poll's answer overwrite a newer one", async () => {
+    const pending: ((r: Resources) => void)[] = [];
+    const shown: number[] = [];
+    const warned: string[] = [];
+    const feed = new ResourceFeed(
+      () => new Promise<Resources>((resolve) => pending.push(resolve)),
+      (r) => shown.push(r.agents.length),
+      (title) => warned.push(title),
+      lookup([]),
+    );
+    // A slow poll from before a close, then the refresh after the close, which answers first.
+    const beforeClose = feed.refresh();
+    const afterClose = feed.refresh();
+    pending[1](res({ agents: [] }));
+    await afterClose;
+    pending[0](res({ agents: [mem("closed", GB)], pressure: 2, warn: true }));
+    await beforeClose;
+    expect(shown).toEqual([0]);
+    expect(feed.latest?.agents).toEqual([]);
+    // The backend hands its one warning out once: it is delivered even from an answer that is not shown.
+    expect(warned).toEqual(["Mac 内存紧张"]);
+    // Polls that answer in order are all shown.
+    const next = feed.refresh();
+    pending[2](res({ agents: [mem("a", GB), mem("b", GB)] }));
+    await next;
+    expect(shown).toEqual([0, 2]);
+  });
 });
