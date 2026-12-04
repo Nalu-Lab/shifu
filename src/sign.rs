@@ -11,8 +11,8 @@ use std::process::Command;
 
 pub fn usage() -> &'static str {
     tr(
-        "用法: shifu sign [--task 任务] [--commit 提交] [--changes] 检查内容…\n师傅签字: shifu sign --master --task 任务 [选项] 检查内容…\nshifu signs [任务]\n师傅签字时由 macOS 进行本人认证；同一系统账户可以修改本地历史。",
-        "usage: shifu sign [--task TASK] [--commit HASH] [--changes] WHAT-WAS-CHECKED…\nMaster sign-off: shifu sign --master --task TASK [options] WHAT-WAS-CHECKED…\nshifu signs [TASK]\nmacOS authenticates the owner when signing. The same OS account can edit the local history.",
+        "用法: shifu sign [--task 任务] [--commit 提交] [--changes] 检查内容…\n师傅签字（由你本人在自己的终端里输入，不在 Shifu 的对话里）: shifu sign --master --task 任务 [选项] 检查内容…\nshifu signs [任务]\n师傅签字时由 macOS 进行本人认证；同一系统账户可以修改本地历史。",
+        "usage: shifu sign [--task TASK] [--commit HASH] [--changes] WHAT-WAS-CHECKED…\nMaster sign-off (typed by you in a terminal of your own, not in a Shifu conversation): shifu sign --master --task TASK [options] WHAT-WAS-CHECKED…\nshifu signs [TASK]\nmacOS authenticates the owner when signing. The same OS account can edit the local history.",
     )
 }
 
