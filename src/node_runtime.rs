@@ -126,8 +126,23 @@ impl Layout {
         self.root.parent().unwrap_or(Path::new("/")).join(".node-runtime.lock")
     }
 
-    /// The root is `<home>/.shifu/runtime` and, when it exists, a real folder (not a symlink to somewhere else).
+    /// The home it was made for is an absolute path. With `HOME` unset, empty or relative the root would be
+    /// `.shifu/runtime` inside whatever folder the command runs in: nothing is read, made or removed there.
+    fn absolute(&self) -> Result<(), String> {
+        if self.root.is_absolute() {
+            return Ok(());
+        }
+        Err(crate::trf!(
+            "HOME 没有设置，或不是绝对路径：Shifu 的 Node.js 放在 ~/.shifu/runtime，不会放进当前目录（{}）。什么也没动；设好 HOME 再试。",
+            "HOME is not set or is not an absolute path: Shifu's Node.js lives in ~/.shifu/runtime, never in the current folder ({}). Nothing was changed; set HOME and try again.",
+            self.root.display()
+        ))
+    }
+
+    /// The root is an absolute `<home>/.shifu/runtime` and, when it exists, a real folder (not a symlink to
+    /// somewhere else).
     fn check(&self) -> Result<(), String> {
+        self.absolute()?;
         let named = self.root.file_name().is_some_and(|n| n == "runtime")
             && self.root.parent().and_then(Path::file_name).is_some_and(|n| n == ".shifu");
         if !named {
@@ -705,7 +720,7 @@ pub fn install_line(command: &str, path: &str, user_home: &str, shifu_bin: &str,
                 .is_none_or(|prefix| crate::clis::npm_prefix_writable(&prefix));
             crate::clis::install_line(command, writable)
         }
-        _ if !supported || user_home.is_empty() => command.to_string(),
+        _ if !supported || !Path::new(user_home).is_absolute() => command.to_string(),
         _ => {
             use crate::launch::sh_quote;
             let args = match npm_args.strip_prefix("install -g ") {
@@ -756,6 +771,7 @@ pub fn run(args: &[String]) -> Result<(), String> {
     };
     match rest.as_slice() {
         [] | ["status"] => {
+            layout.absolute()?;
             let s = status(&layout);
             if json {
                 print(json!({"ok":true,"result":s}));
@@ -776,6 +792,10 @@ pub fn run(args: &[String]) -> Result<(), String> {
             Ok(())
         }
         [verb @ ("install" | "update")] => {
+            // Said first, whatever the system: nothing is looked up or made for a home that is not a real one.
+            if let Err(e) = layout.absolute() {
+                return fail(Failure::Other(e));
+            }
             let opts = match Options::here(!json) {
                 Ok(o) => o,
                 Err(f) => return fail(f),
@@ -1133,6 +1153,29 @@ mod tests {
         assert_eq!(entries(&elsewhere), ["precious"]);
         assert_eq!(layout.version().as_deref(), Some(VERSION));
         fs::remove_dir_all(&work).unwrap();
+    }
+
+    #[test]
+    fn a_relative_or_empty_home_is_refused_instead_of_using_the_current_folder() {
+        // `HOME` unset or empty is `for_home("")`: `.shifu/runtime` under whatever folder the command runs in.
+        for home in ["", "relative/home", "."] {
+            let layout = Layout::for_home(home);
+            let err = layout.check().unwrap_err();
+            assert!(err.contains("HOME"), "{home:?}: {err}");
+        }
+        assert!(Layout::for_home("/Users/e").check().is_ok());
+        // Nothing is asked of nodejs.org, and no agent is told to install into a folder beside the project.
+        let fixture = Fixture::start();
+        let relative = Layout::for_home("relative/home");
+        for verb in [install, update] {
+            let err = verb(&relative, &fixture.options()).unwrap_err();
+            assert!(matches!(&err, Failure::Other(m) if m.contains("HOME")), "{err:?}");
+        }
+        assert!(remove(&relative).unwrap_err().contains("HOME"));
+        assert!(fixture.hits.lock().unwrap().is_empty());
+        assert!(!Path::new("relative").exists());
+        let codex = "npm install -g @openai/codex";
+        assert_eq!(install_line(codex, "/nowhere", "relative/home", "shifu", true), codex);
     }
 
     #[test]
