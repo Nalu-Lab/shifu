@@ -408,7 +408,23 @@ fn transcript(kind: &str, sid: &str) -> Option<PathBuf> {
     transcript_in(&Roots::from_env(), kind, sid)
 }
 
+/// Whether a session id can be one file or folder name. The id comes from the CLI's hook input and is joined onto
+/// a transcript folder, so one holding a separator, `..` or an absolute path would name a file outside it. Ids are
+/// UUIDs (Claude, Codex) or short names such as `session_1377-abc` (Kimi Code); the rule is what a path needs, not
+/// one CLI's alphabet: not empty, not `.` or `..`, no `/`, `\`, NUL or other control character, no space, and at
+/// most 200 bytes (a file name holds 255, and `.jsonl` or `rollout-<time>-` is added to it).
+fn session_id_is_a_file_name(sid: &str) -> bool {
+    !sid.is_empty()
+        && sid.len() <= 200
+        && sid != "."
+        && sid != ".."
+        && !sid.chars().any(|c| matches!(c, '/' | '\\') || c.is_control() || c.is_whitespace())
+}
+
 fn transcript_in(roots: &Roots, kind: &str, sid: &str) -> Option<PathBuf> {
+    if !session_id_is_a_file_name(sid) {
+        return None;
+    }
     match kind {
         "claude" => in_subdir(&roots.claude, &format!("{sid}.jsonl")),
         "codebuddy" => in_subdir(&roots.codebuddy, &format!("{sid}.jsonl")),
@@ -720,6 +736,45 @@ mod tests {
         assert_eq!(kimi_sessions_dir(None, home), home.join(".kimi-code/sessions"));
         assert_eq!(kimi_sessions_dir(Some("".into()), home), home.join(".kimi-code/sessions"));
         assert_eq!(kimi_sessions_dir(Some("/elsewhere/kimi".into()), home), Path::new("/elsewhere/kimi/sessions"));
+    }
+
+    #[test]
+    fn a_session_id_that_is_not_one_file_name_finds_no_transcript() {
+        let scratch = Scratch::new("session-id");
+        let roots = scratch.roots();
+        let uuid = "0199a2b4-7c1e-7d30-9f6a-2b1c3d4e5f60";
+        let claude = scratch.write(&format!(".claude/projects/-Users-x-work/{uuid}.jsonl"), "");
+        let codex = scratch.write(&format!(".codex/sessions/2026/12/03/rollout-2026-12-03T10-00-00-{uuid}.jsonl"), "");
+        let kimi = scratch.write(".kimi-code/sessions/3f2a/session_1377-abc/agents/main/wire.jsonl", "");
+        assert_eq!(transcript_in(&roots, "claude", uuid), Some(claude));
+        assert_eq!(transcript_in(&roots, "codex", uuid), Some(codex));
+        assert_eq!(transcript_in(&roots, "kimi", "session_1377-abc"), Some(kimi));
+        // Files a crafted id could reach: next to the transcript folders, and anywhere by absolute path.
+        let outside = scratch.write(".claude/secret.jsonl", "");
+        scratch.write(".kimi-code/other/agents/main/wire.jsonl", "");
+        scratch.write(".claude/projects/-Users-x-work/sub/nested.jsonl", "");
+        let absolute = outside.to_str().unwrap().trim_end_matches(".jsonl").to_string();
+        let kimi_absolute = scratch.0.join(".kimi-code/other").to_str().unwrap().to_string();
+        for (kind, id) in [
+            ("claude", "../../secret"),
+            ("claude", "sub/nested"),
+            ("claude", absolute.as_str()),
+            ("codebuddy", absolute.as_str()),
+            ("kimi", "../../other"),
+            ("kimi", kimi_absolute.as_str()),
+            ("kimi", ".."),
+            ("kimi", "."),
+            ("codex", ""),
+            ("claude", ""),
+        ] {
+            assert_eq!(transcript_in(&roots, kind, id), None, "{kind} {id:?}");
+        }
+        for id in ["", " ", ".", "..", "a/b", "/a", "a\\b", "a\0b", "a\nb", "../a", &"a".repeat(201)] {
+            assert!(!session_id_is_a_file_name(id), "{id:?}");
+        }
+        for id in [uuid, "session_1377-abc", "ses_1", "a.b", &"a".repeat(200)] {
+            assert!(session_id_is_a_file_name(id), "{id:?}");
+        }
     }
 
     #[test]
