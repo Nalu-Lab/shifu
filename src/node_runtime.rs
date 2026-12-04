@@ -17,6 +17,9 @@
 //!   Removing takes only what Shifu made there, and a runtime folder that is a symlink is refused.
 //! - **Lock:** `~/.shifu/.node-runtime.lock`, outside the folder removal deletes and never unlinked, so install,
 //!   update and remove always queue on the same file.
+//! - **Its own options:** Shifu runs its Node (the version check) and its npm (the line that installs an agent)
+//!   without the `NODE_OPTIONS` of the shell it was started from. The agents themselves run with the person's
+//!   environment, unchanged.
 //! - **Who wins:** both `bin` folders go at the very end of the PATH Shifu's sessions and detection use
 //!   (`clis::fallback_dirs`), after the user's own PATH, so a Node or agent the user installed is always found first.
 //! - **Used by:** `shifu node install|update|remove|status` and the app's setup checklist (status and remove
@@ -508,9 +511,10 @@ fn node_inside(top: &Path, node: &Path) -> bool {
     regular && inside
 }
 
-/// What `<node> --version` prints, when it runs.
+/// What `<node> --version` prints, when it runs. Shifu's Node is asked without the person's `NODE_OPTIONS`: a flag
+/// this version does not know makes node exit at once, and a preload there would run inside the check.
 fn node_says(node: &Path) -> Option<String> {
-    let out = Command::new(node).arg("--version").stdin(Stdio::null()).stderr(Stdio::null()).output().ok()?;
+    let out = Command::new(node).arg("--version").env_remove("NODE_OPTIONS").stdin(Stdio::null()).stderr(Stdio::null()).output().ok()?;
     out.status.success().then(|| String::from_utf8_lossy(&out.stdout).trim().to_string())
 }
 
@@ -708,7 +712,8 @@ pub fn remove(layout: &Layout) -> Result<Option<String>, String> {
 /// - with the user's own npm, theirs is used (for `npm install -g`, `clis::install_line`: their global folder, or
 ///   `~/.npm-global` when that is not theirs to write);
 /// - without one, on a Mac, Shifu's Node: `shifu node install` first when it is not there yet, then its npm (its
-///   own `bin` first on that one command's PATH, so npm runs on it); `install -g` goes to Shifu's prefix, an
+///   own `bin` first on that one command's PATH, so npm runs on it, and `NODE_OPTIONS` empty for that one command,
+///   so options exported for another Node cannot stop or redirect it); `install -g` goes to Shifu's prefix, an
 ///   install with its own `--prefix` (StepFun's Pi runtime) stays where it says;
 /// - anything else is typed as it is.
 pub fn install_line(command: &str, path: &str, user_home: &str, shifu_bin: &str, supported: bool) -> String {
@@ -727,7 +732,7 @@ pub fn install_line(command: &str, path: &str, user_home: &str, shifu_bin: &str,
                 Some(rest) => format!("install -g --prefix {} {rest}", sh_quote(&layout.npm_prefix().to_string_lossy())),
                 None => npm_args.to_string(),
             };
-            let line = format!("PATH={}:\"$PATH\" npm {args}", sh_quote(&layout.node_bin().to_string_lossy()));
+            let line = format!("PATH={}:\"$PATH\" NODE_OPTIONS= npm {args}", sh_quote(&layout.node_bin().to_string_lossy()));
             if layout.version().is_some() { line } else { format!("{} node install && {line}", sh_quote(shifu_bin)) }
         }
     }
@@ -1179,6 +1184,50 @@ mod tests {
     }
 
     #[test]
+    fn a_users_node_options_do_not_reach_shifus_node_or_npm() {
+        // NODE_OPTIONS is inherited from the environment, which a test must not change under the others: this test
+        // runs itself once more, alone, with the value a person might have exported.
+        const INNER: &str = "SHIFU_TEST_NODE_OPTIONS_INNER";
+        if std::env::var_os(INNER).is_none() {
+            let name = format!("{}::a_users_node_options_do_not_reach_shifus_node_or_npm", module_path!().split_once("::").unwrap().1);
+            let out = Command::new(std::env::current_exe().unwrap())
+                .args([&name, "--exact", "--nocapture", "--test-threads=1"])
+                .env(INNER, "1")
+                .env("NODE_OPTIONS", "--definitely-invalid-flag")
+                .output()
+                .unwrap();
+            let said = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+            assert!(out.status.success() && said.contains("1 passed"), "{said}");
+            return;
+        }
+        assert_eq!(std::env::var("NODE_OPTIONS").as_deref(), Ok("--definitely-invalid-flag"));
+        let work = temp("node-options");
+        // Like the real one: with options it does not know, node prints an error and exits 9.
+        let strict = "[ -z \"$NODE_OPTIONS\" ] || { echo \"node: $NODE_OPTIONS is not allowed in NODE_OPTIONS\" >&2; exit 9; }";
+        let fixture = Fixture::start();
+        let tarball = fake_tarball_with(&work, VERSION, |_, dir| {
+            fs::write(dir.join("bin/node"), format!("#!/bin/sh\n{strict}\necho {VERSION}\n")).unwrap();
+            fs::write(dir.join("bin/npm"), format!("#!/bin/sh\n{strict}\necho \"$@\" > \"$NPM_RAN\"\n")).unwrap();
+            Vec::new()
+        });
+        fixture.release_of(VERSION, tarball, None);
+        let home = work.join("home");
+        let h = home.to_string_lossy().into_owned();
+        let layout = Layout::for_home(&home);
+        // The check of the download, then the check of what is installed (nothing is downloaded twice).
+        assert!(install(&layout, &fixture.options()).unwrap().changed);
+        assert!(!install(&layout, &fixture.options()).unwrap().changed);
+        assert!(!update(&layout, &fixture.options()).unwrap().changed);
+        // The line typed to install an agent with Shifu's npm.
+        let line = install_line("npm install -g @openai/codex", &with_managed("/nowhere", &h), &h, "shifu", true);
+        let ran = work.join("npm-ran");
+        let out = Command::new("/bin/sh").arg("-c").arg(&line).env("NPM_RAN", &ran).output().unwrap();
+        assert!(out.status.success(), "{line}: {}", String::from_utf8_lossy(&out.stderr));
+        assert!(fs::read_to_string(&ran).unwrap().contains("@openai/codex"));
+        fs::remove_dir_all(&work).unwrap();
+    }
+
+    #[test]
     fn shifus_folders_come_after_the_users_own() {
         let home = "/Users/e";
         let path = with_managed("/Users/e/.nvm/versions/node/v22.0.0/bin:/usr/bin", home);
@@ -1217,7 +1266,7 @@ mod tests {
         let layout = Layout::for_home(&home);
         let codex = "npm install -g @openai/codex";
         let q = |p: PathBuf| crate::launch::sh_quote(&p.to_string_lossy());
-        let managed = format!("PATH={}:\"$PATH\" npm install -g --prefix {} @openai/codex", q(layout.node_bin()), q(layout.npm_prefix()));
+        let managed = format!("PATH={}:\"$PATH\" NODE_OPTIONS= npm install -g --prefix {} @openai/codex", q(layout.node_bin()), q(layout.npm_prefix()));
         // No npm anywhere: Shifu's Node is installed first.
         assert_eq!(install_line(codex, "/nowhere", &h, "/A b/shifu", true), format!("'/A b/shifu' node install && {managed}"));
         // Not on a Mac: as it is.
@@ -1338,7 +1387,7 @@ mod tests {
         let layout = Layout::for_home(&h);
         let line = install_line(pi, "/nowhere", &h, "shifu", true);
         let rest = pi.strip_prefix("npm ").unwrap();
-        assert_eq!(line, format!("'shifu' node install && PATH={}:\"$PATH\" npm {rest}", crate::launch::sh_quote(&layout.node_bin().to_string_lossy())));
+        assert_eq!(line, format!("'shifu' node install && PATH={}:\"$PATH\" NODE_OPTIONS= npm {rest}", crate::launch::sh_quote(&layout.node_bin().to_string_lossy())));
         assert_eq!(install_line(pi, "/nowhere", &h, "shifu", false), pi);
         fs::remove_dir_all(&work).unwrap();
     }
