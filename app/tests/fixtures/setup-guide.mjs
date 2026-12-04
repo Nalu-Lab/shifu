@@ -261,3 +261,50 @@ scene("the menu's Welcome Guide and Setup Checklist bring back a guide waiting b
   expect(await checklist(page).getByText("In progress…").count()).toBe(0);
   expect(await visible(guide(page))).toBe(1);
 });
+
+const nodeRow = (page) => checklist(page).locator(".setup-item", { hasText: "Node.js" });
+
+scene("Remove for Shifu's Node.js does nothing while Update's tab is still opening, and Update nothing while it is being removed", returning(), async (page) => {
+  await openChecklist(page);
+  await hold(page, "setup_run");
+  await nodeRow(page).getByRole("button", { name: "Update" }).click();
+  await parked(page, "setup_run");
+  await nodeRow(page).getByRole("button", { name: "Remove…" }).click();
+  await nodeRow(page).getByRole("button", { name: "Confirm Remove" }).click();
+  await settle(page);
+  expect(await calls(page, "setup_node_remove")).toBe(0);
+  await unhold(page, "setup_run");
+  await back(page).waitFor({ timeout: 5000 });
+  await back(page).click();
+  // The other way round: no tab is opened for a Node.js that is on its way out.
+  await hold(page, "setup_node_remove");
+  await nodeRow(page).getByRole("button", { name: "Remove…" }).click();
+  await nodeRow(page).getByRole("button", { name: "Confirm Remove" }).click();
+  await parked(page, "setup_node_remove");
+  await nodeRow(page).getByRole("button", { name: "Update" }).click();
+  await settle(page);
+  expect(await calls(page, "setup_run")).toBe(1);
+  await unhold(page, "setup_node_remove");
+  // Removed: the row offers to install it again.
+  await nodeRow(page).getByRole("button", { name: "Install" }).waitFor({ timeout: 5000 });
+  expect(await nodeRow(page).getByRole("button", { name: /Remove/ }).count()).toBe(0);
+});
+
+scene("an armed Remove for Shifu's Node.js stays armed when the checklist repaints behind it", returning(), async (page) => {
+  // Opening the checklist asks what browser use and Computer Use need; the answer repaints every row.
+  await hold(page, "setup_extras");
+  await openChecklist(page);
+  await parked(page, "setup_extras");
+  await nodeRow(page).getByRole("button", { name: "Remove…" }).click();
+  await nodeRow(page).getByRole("button", { name: "Confirm Remove" }).waitFor({ timeout: 5000 });
+  await unhold(page, "setup_extras");
+  await checklist(page).locator(".setup-item", { hasText: "Browser use" }).getByText("Ready").waitFor({ timeout: 5000 });
+  expect(await nodeRow(page).getByRole("button", { name: "Confirm Remove" }).count()).toBe(1);
+  expect(await nodeRow(page).getByText("Remove it along with codex, installed with it?").count()).toBe(1);
+  // The second click still removes it, once.
+  await nodeRow(page).getByRole("button", { name: "Confirm Remove" }).click();
+  // Removed: the row offers to install it again.
+  await nodeRow(page).getByRole("button", { name: "Install" }).waitFor({ timeout: 5000 });
+  expect(await nodeRow(page).getByRole("button", { name: /Remove/ }).count()).toBe(0);
+  expect(await calls(page, "setup_node_remove")).toBe(1);
+});
