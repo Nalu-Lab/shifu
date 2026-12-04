@@ -3,6 +3,7 @@
 
 use std::io::{self, Read};
 use std::os::unix::process::CommandExt;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
@@ -32,6 +33,18 @@ impl Captured {
     pub fn timed_out(&self) -> bool {
         self.status.is_none()
     }
+}
+
+/// Where the system keeps `name` (`ps`, `pgrep`): `/bin` or `/usr/bin`, not whatever `PATH` finds first, so a
+/// program of the same name earlier on `PATH` is never run in its place. macOS has `/bin/ps` and `/usr/bin/pgrep`,
+/// Linux has both under `/usr/bin` (and `/bin` where it links there). On a system that keeps them in neither, the
+/// bare name is returned and `PATH` decides, as before.
+pub fn system_tool(name: &str) -> PathBuf {
+    system_tool_in(name, &["/bin", "/usr/bin"])
+}
+
+fn system_tool_in(name: &str, dirs: &[&str]) -> PathBuf {
+    dirs.iter().map(|dir| Path::new(dir).join(name)).find(|path| path.is_file()).unwrap_or_else(|| PathBuf::from(name))
 }
 
 /// After the child exits, what it wrote is already in the pipes; a descendant that still holds one open
@@ -175,6 +188,17 @@ mod tests {
 
     fn read_pid(path: &std::path::Path) -> i32 {
         std::fs::read_to_string(path).unwrap().trim().parse().unwrap()
+    }
+
+    #[test]
+    fn system_tools_are_found_by_absolute_path_not_through_path() {
+        for name in ["ps", "pgrep"] {
+            let tool = system_tool(name);
+            assert!(tool.is_absolute() && tool.is_file(), "{name}: {}", tool.display());
+        }
+        // The first directory that has it wins; the bare name only where none does.
+        assert_eq!(system_tool_in("sh", &["/nonexistent-shifu-dir", "/bin"]), Path::new("/bin/sh"));
+        assert_eq!(system_tool_in("ps", &["/nonexistent-shifu-dir"]), Path::new("ps"));
     }
 
     #[test]

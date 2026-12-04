@@ -12,7 +12,8 @@
 
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
-use std::process::Command;
+use std::process::{Command, Stdio};
+use std::time::Duration;
 
 /// One `ps -axo pid=,ppid=,rss=,pcpu=` listing.
 #[derive(Default, Debug)]
@@ -45,7 +46,7 @@ impl Procs {
             };
             procs.kids.entry(ppid).or_default().push(pid);
             if let Some(kib) = it.next().and_then(|w| w.parse::<u64>().ok()) {
-                procs.rss.insert(pid, kib * 1024);
+                procs.rss.insert(pid, kib.saturating_mul(1024));
             }
             if let Some(c) = it.next().and_then(|w| w.replace(',', ".").parse::<f32>().ok()) {
                 procs.cpu.insert(pid, c);
@@ -54,17 +55,32 @@ impl Procs {
         procs
     }
 
-    /// The listing's command. `LC_ALL=C` whatever the caller's environment says, so the numbers come with a point.
+    /// The listing's command: the system's own `ps` (not whichever `PATH` finds first), with `LC_ALL=C` whatever the
+    /// caller's environment says, so the numbers come with a point.
     fn ps_command() -> Command {
-        let mut ps = Command::new("ps");
-        ps.args(["-axo", "pid=,ppid=,rss=,pcpu="]).env("LC_ALL", "C");
+        let mut ps = Command::new(crate::subprocess::system_tool("ps"));
+        ps.args(["-axo", "pid=,ppid=,rss=,pcpu="]).env("LC_ALL", "C").stdin(Stdio::null());
         ps
     }
 
-    /// Lists every process once. Empty when `ps` could not run.
+    /// Lists every process once. Empty when `ps` could not run or did not answer in time.
     pub fn snapshot() -> Procs {
-        let out = Procs::ps_command().output();
-        Procs::parse(&out.map(|o| String::from_utf8_lossy(&o.stdout).into_owned()).unwrap_or_default())
+        // A listing is some 30 bytes a process: 4 MiB is far more than any Mac runs.
+        Procs::list(&mut Procs::ps_command(), Duration::from_secs(5), 4 << 20)
+    }
+
+    /// Runs `ps` for at most `timeout`, keeping at most `max_bytes` of its listing. One that hangs is killed and
+    /// reads as empty (no figures rather than a monitor that never refreshes); one cut at the limit loses its last,
+    /// possibly half-written line, so a pid cut short is not taken for another process.
+    fn list(ps: &mut Command, timeout: Duration, max_bytes: usize) -> Procs {
+        let limits = crate::subprocess::Limits { timeout, max_bytes, own_group: true };
+        let Ok(out) = crate::subprocess::run(ps, &limits) else { return Procs::default() };
+        if out.timed_out() {
+            return Procs::default();
+        }
+        let text = String::from_utf8_lossy(&out.stdout);
+        let whole = if out.stdout_truncated { text.rfind('\n').map_or("", |end| &text[..end]) } else { &text };
+        Procs::parse(whole)
     }
 
     pub fn contains(&self, pid: i32) -> bool {
@@ -91,7 +107,7 @@ impl Procs {
     pub fn sum(&self, pids: &[i32], footprint: impl Fn(i32) -> Option<u64>) -> Usage {
         let listed: Vec<i32> = pids.iter().copied().filter(|p| self.contains(*p)).collect();
         Usage {
-            bytes: listed.iter().map(|&p| footprint(p).unwrap_or_else(|| self.rss.get(&p).copied().unwrap_or(0))).sum(),
+            bytes: listed.iter().map(|&p| footprint(p).unwrap_or_else(|| self.rss.get(&p).copied().unwrap_or(0))).fold(0, u64::saturating_add),
             processes: listed.len(),
             cpu: listed.iter().filter_map(|p| self.cpu.get(p)).sum(),
         }
@@ -318,6 +334,40 @@ mod tests {
         let ps = Procs::ps_command();
         let lc_all = ps.get_envs().find(|(k, _)| *k == "LC_ALL").and_then(|(_, v)| v);
         assert_eq!(lc_all, Some(std::ffi::OsStr::new("C")));
+    }
+
+    #[test]
+    fn ps_is_run_by_absolute_path() {
+        let ps = Procs::ps_command();
+        let program = std::path::Path::new(ps.get_program());
+        assert!(program.is_absolute() && program.is_file(), "{}", program.display());
+    }
+
+    #[test]
+    fn a_ps_that_hangs_is_given_up_on_and_reads_as_empty() {
+        let mut hang = Command::new("/bin/sh");
+        hang.args(["-c", "echo '10 1 2048 0.0'; exec sleep 30"]).stdin(Stdio::null());
+        let started = std::time::Instant::now();
+        let procs = Procs::list(&mut hang, Duration::from_millis(300), 1 << 20);
+        assert!(started.elapsed() < Duration::from_secs(5), "waited {:?}", started.elapsed());
+        assert!(!procs.contains(10));
+    }
+
+    #[test]
+    fn a_listing_cut_at_the_size_limit_drops_its_half_line() {
+        // Cut after "10 1 2048 0.0\n12": pid 1234 must not be read as a process 12.
+        let mut ps = Command::new("/bin/sh");
+        ps.args(["-c", "printf '10 1 2048 0.0\\n1234 1 99 0.0\\n'"]).stdin(Stdio::null());
+        let procs = Procs::list(&mut ps, Duration::from_secs(5), 16);
+        assert!(procs.contains(10));
+        assert_eq!(procs.tree(1), [1, 10]);
+    }
+
+    #[test]
+    fn sizes_too_big_to_add_up_saturate() {
+        let procs = Procs::parse(&format!("10 1 {} 0.0\n11 10 2048 0.0\n", u64::MAX));
+        assert_eq!(procs.sum(&[10, 11], |_| None).bytes, u64::MAX);
+        assert_eq!(procs.sum(&[10, 11], |p| Some(u64::MAX - (p as u64))).bytes, u64::MAX);
     }
 
     #[test]

@@ -8,6 +8,7 @@ use crate::tasks::{Changed, Pick, Tasks};
 use serde::Serialize;
 use shifu::launch::sh_quote;
 use std::process::{Command, Stdio};
+use std::time::Duration;
 use tauri::{AppHandle, Manager, State};
 
 /// What a checklist click runs in a terminal tab, or `None` when that agent has no such command. `get_node`: there is
@@ -96,7 +97,7 @@ fn tab_idle(agent: &str) -> Option<bool> {
     let pid = shifu::tmux::Tmux::from_env().run(["display-message", "-p", "-t", &pane, "#{pane_pid}"]).ok()?;
     let pid = pid.trim().to_string();
     let limits = shifu::subprocess::Limits { timeout: std::time::Duration::from_secs(5), max_bytes: 4096, own_group: true };
-    let out = shifu::subprocess::run(Command::new("ps").args(["-o", "tpgid=", "-p", &pid]).stdin(Stdio::null()), &limits).ok()?;
+    let out = shifu::subprocess::run(Command::new(shifu::subprocess::system_tool("ps")).args(["-o", "tpgid=", "-p", &pid]).stdin(Stdio::null()), &limits).ok()?;
     shell_idle(&pid, &String::from_utf8_lossy(&out.stdout))
 }
 
@@ -116,8 +117,21 @@ pub struct Extras {
     pub computer: String,
 }
 
-fn cli_json(bin: &str, args: &[&str]) -> Option<serde_json::Value> {
-    let out = Command::new(bin).args(args).stdin(Stdio::null()).stderr(Stdio::null()).output().ok()?;
+/// The read-only doctors answer in a moment; the Computer Use one may wait some seconds for its helper to start.
+const DOCTOR_TIMEOUT: Duration = Duration::from_secs(30);
+/// Copying the Computer Use helper into place and checking its signature.
+const INSTALL_TIMEOUT: Duration = Duration::from_secs(120);
+/// Asking macOS to open a window.
+const OPEN_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// The JSON `bin args` prints, waiting at most `timeout`; `None` when it could not run, did not answer in time (it
+/// is killed then) or printed something else.
+fn cli_json(bin: &str, args: &[&str], timeout: Duration) -> Option<serde_json::Value> {
+    let limits = shifu::subprocess::Limits { timeout, max_bytes: 1 << 20, own_group: true };
+    let out = shifu::subprocess::run(Command::new(bin).args(args).stdin(Stdio::null()), &limits).ok()?;
+    if out.timed_out() {
+        return None;
+    }
     serde_json::from_slice(&out.stdout).ok()
 }
 
@@ -128,8 +142,8 @@ fn cli_json(bin: &str, args: &[&str]) -> Option<serde_json::Value> {
 pub async fn setup_extras(cfg: State<'_, Config>) -> Result<Extras, String> {
     let bin = cfg.shifu_bin.clone();
     tauri::async_runtime::spawn_blocking(move || {
-        let browser = cli_json(&bin, &["browser", "doctor", "--json"]).is_some_and(|v| v["result"]["installed"] == true);
-        let computer = match cli_json(&bin, &["computer", "doctor", "--json"]) {
+        let browser = cli_json(&bin, &["browser", "doctor", "--json"], DOCTOR_TIMEOUT).is_some_and(|v| v["result"]["installed"] == true);
+        let computer = match cli_json(&bin, &["computer", "doctor", "--json"], DOCTOR_TIMEOUT) {
             Some(v) if v["ok"] == true => "ready",
             Some(v) if v["result"]["installed"] == true => "permissions",
             Some(v) if v["result"]["nextStep"].as_str().is_some_and(|s| s.contains("shifu computer install")) => "install",
@@ -148,13 +162,13 @@ pub async fn setup_open(cfg: State<'_, Config>, what: String) -> Result<(), Stri
     let bin = cfg.shifu_bin.clone();
     tauri::async_runtime::spawn_blocking(move || match what.as_str() {
         "computer" => {
-            let installed = cli_json(&bin, &["computer", "install"]).ok_or("the Computer Use helper could not be installed")?;
+            let installed = cli_json(&bin, &["computer", "install"], INSTALL_TIMEOUT).ok_or("the Computer Use helper could not be installed")?;
             if installed["ok"] != true {
                 return Err(installed["error"]["message"].as_str().unwrap_or("the Computer Use helper could not be installed").to_string());
             }
-            run(Command::new(&bin).args(["computer", "permissions"]))
+            run(Command::new(&bin).args(["computer", "permissions"]), OPEN_TIMEOUT)
         }
-        "notifications" => run(Command::new("/usr/bin/open").arg("x-apple.systempreferences:com.apple.Notifications-Settings.extension")),
+        "notifications" => run(Command::new("/usr/bin/open").arg("x-apple.systempreferences:com.apple.Notifications-Settings.extension"), OPEN_TIMEOUT),
         _ => Err(format!("unknown setup item {what}")),
     })
     .await
@@ -169,17 +183,34 @@ pub async fn setup_node_remove() -> Result<Option<String>, String> {
         .map_err(|e| e.to_string())?
 }
 
-fn run(command: &mut Command) -> Result<(), String> {
-    let out = command.stdin(Stdio::null()).output().map_err(|e| e.to_string())?;
-    if out.status.success() {
-        return Ok(());
+/// Runs `command`, waiting at most `timeout`: one that does not finish is killed and reported, so a click on the
+/// checklist never waits for good.
+fn run(command: &mut Command, timeout: Duration) -> Result<(), String> {
+    let limits = shifu::subprocess::Limits { timeout, max_bytes: 64 * 1024, own_group: true };
+    let out = shifu::subprocess::run(command.stdin(Stdio::null()), &limits).map_err(|e| e.to_string())?;
+    match out.status {
+        Some(status) if status.success() => Ok(()),
+        Some(_) => Err(String::from_utf8_lossy(&out.stderr).trim().to_string()),
+        None => Err(crate::trf!("{} 秒内没有完成，已停止", "It did not finish within {} seconds and was stopped", timeout.as_secs())),
     }
-    Err(String::from_utf8_lossy(&out.stderr).trim().to_string())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_setup_command_that_hangs_is_given_up_on() {
+        let started = std::time::Instant::now();
+        assert_eq!(cli_json("/bin/sh", &["-c", "echo '{\"ok\":true}'; exec sleep 30"], Duration::from_millis(300)), None);
+        let err = run(Command::new("/bin/sh").args(["-c", "exec sleep 30"]), Duration::from_millis(300)).unwrap_err();
+        assert!(!err.is_empty());
+        assert!(started.elapsed() < Duration::from_secs(5), "waited {:?}", started.elapsed());
+        // One that answers is read as before.
+        assert_eq!(cli_json("/bin/sh", &["-c", "echo '{\"ok\":true}'"], Duration::from_secs(5)).map(|v| v["ok"] == true), Some(true));
+        assert_eq!(run(Command::new("/bin/sh").args(["-c", "exit 0"]), Duration::from_secs(5)), Ok(()));
+        assert_eq!(run(Command::new("/bin/sh").args(["-c", "echo no >&2; exit 1"]), Duration::from_secs(5)), Err("no".into()));
+    }
 
     #[test]
     fn the_commands_come_from_the_agent_table() {
