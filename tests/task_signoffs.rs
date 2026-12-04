@@ -2,7 +2,7 @@
 use std::{
     fs,
     path::{Path, PathBuf},
-    process::Command,
+    process::{Command, Stdio},
     time::{Duration, Instant},
 };
 
@@ -176,6 +176,8 @@ impl PrivateTmux {
             .arg(&self.socket)
             .args(["-f", "/dev/null"])
             .args(args)
+            // The server, and so every pane, starts from this environment: it must not look like a conversation.
+            .env_remove("SHIFU_ID")
             .output()
             .unwrap();
         assert!(
@@ -225,19 +227,26 @@ fn wait_for(path: &Path) -> Option<String> {
     None
 }
 
-/// Tells the worker whose orders are in `steps` to run step `n`, and returns what it reported.
-fn ask(steps: &Path, n: u32) -> String {
-    fs::write(steps.join(format!("go{n}")), "").unwrap();
+/// Tells the worker whose orders are in `steps` to run step `n` (`order`: what to run, then the `SHIFU_HOME` to
+/// name), and returns what it reported: whether the command succeeded, a space, and what it printed as its error.
+fn ask(steps: &Path, n: u32, order: &str) -> String {
+    publish(&steps.join(format!("go{n}")), order);
     wait_for(&steps.join(format!("result{n}"))).unwrap_or_else(|| panic!("no result for step {n}"))
 }
 
-fn publish(steps: &Path, n: u32, text: &str) {
-    let part = steps.join(format!("result{n}.part"));
+/// Writes a file so that whoever waits for it never reads half of it.
+fn publish(path: &Path, text: &str) {
+    let part = path.with_extension("part");
     fs::write(&part, text).unwrap();
-    fs::rename(part, steps.join(format!("result{n}"))).unwrap();
+    fs::rename(part, path).unwrap();
 }
 
-/// Runs inside a pane: signs once each time the test asks, with an environment that proves nothing.
+/// Runs inside a pane, once each time the test asks:
+/// - `sign`: a conversation's sign-off, with an environment that proves nothing;
+/// - `master <home>`: a master sign-off typed at the pane's terminal, naming `home` and hiding `SHIFU_ID`;
+/// - `orphan <home>`: the same from a child left in the background, which pid 1 adopts.
+///
+/// No master sign-off here can put a dialog on screen: `SHIFU_SIGN_NO_PROMPT` fails it where the dialog would be.
 #[test]
 fn sign_when_asked() {
     let (Some(steps), Some(user)) = (
@@ -246,24 +255,48 @@ fn sign_when_asked() {
     ) else {
         return;
     };
+    let binary = env!("CARGO_BIN_EXE_shifu");
     for step in 1.. {
-        if wait_for(&steps.join(format!("go{step}"))).is_none() {
+        let Some(order) = wait_for(&steps.join(format!("go{step}"))) else {
             return;
-        }
-        let out = Command::new(env!("CARGO_BIN_EXE_shifu"))
-            .args(["sign", "--task", "t-mine", &format!("Step {step}")])
-            .env_remove("SHIFU_HOME")
+        };
+        let (kind, home) = order.split_once(' ').unwrap_or((&order, ""));
+        let mut master = Command::new(if kind == "orphan" { "/bin/sh" } else { binary });
+        master
+            .env("SHIFU_HOME", home)
             .env("HOME", &user)
-            .env("SHIFU_TMUX", "/does/not/exist")
-            .env("SHIFU_SOCKET", "unrelated")
-            .env("SHIFU_ID", "worker")
-            .output()
-            .unwrap();
-        publish(
-            &steps,
-            step,
-            &format!("{} {}", out.status.success(), String::from_utf8_lossy(&out.stderr)),
-        );
+            .env("SHIFU_SIGN_NO_PROMPT", "1")
+            .env_remove("SHIFU_ID")
+            .stdin(Stdio::inherit());
+        let report = match kind {
+            "sign" => {
+                let out = Command::new(binary)
+                    .args(["sign", "--task", "t-mine", &format!("Step {step}")])
+                    .env_remove("SHIFU_HOME")
+                    .env("HOME", &user)
+                    .env("SHIFU_TMUX", "/does/not/exist")
+                    .env("SHIFU_SOCKET", "unrelated")
+                    .env("SHIFU_ID", "worker")
+                    .output()
+                    .unwrap();
+                format!("{} {}", out.status.success(), String::from_utf8_lossy(&out.stderr))
+            }
+            "master" => {
+                let out = master.args(["sign", "--master", "--task", "t-mine", "Typed in a pane"]).output().unwrap();
+                format!("{} {}", out.status.success(), String::from_utf8_lossy(&out.stderr))
+            }
+            "orphan" => {
+                // The subshell leaves at once, so what it started is adopted by pid 1. Input comes from the
+                // terminal the orphan still has: the pane's.
+                let script = r#"( { "$0" sign --master --task t-mine Left behind </dev/tty >"$1.part" 2>&1; echo "status=$?" >>"$1.part"; mv "$1.part" "$1"; } & )"#;
+                let said = steps.join(format!("orphan{step}"));
+                assert!(master.args(["-c", script, binary]).arg(&said).status().unwrap().success());
+                let said = wait_for(&said).unwrap_or_default();
+                format!("{} {said}", said.contains("status=0"))
+            }
+            other => panic!("unknown order {other}"),
+        };
+        publish(&steps.join(format!("result{step}")), &report);
     }
 }
 
@@ -298,17 +331,17 @@ fn a_conversation_still_signs_after_its_pane_moves_to_another_page_and_nobody_el
     fs::write(root.join("tasks.json"), r#"{"tasks":[{"id":"t-mine","name":"Game","auto_name":false,"agents":["worker"]}]}"#).unwrap();
     let page = || tmux.run(&["display-message", "-p", "-t", pane, "#{window_id}"]);
 
-    assert!(ask(&mine, 1).starts_with("true "), "where it was created");
+    assert!(ask(&mine, 1, "sign").starts_with("true "), "where it was created");
 
     // `shifu act right`: the pane joins another page (src/actions.rs `join`).
     tmux.run(&["join-pane", "-h", "-d", "-s", pane, "-t", impostor]);
     assert_eq!(page(), second_page);
     assert_ne!(first_page, second_page);
-    let joined = ask(&mine, 2);
+    let joined = ask(&mine, 2, "sign");
     assert!(joined.starts_with("true "), "after joining another page: {joined}");
 
     // Sharing a page with the conversation is not being it: the neighbour's pane root names `worker` too.
-    let neighbour = ask(&theirs, 1);
+    let neighbour = ask(&theirs, 1, "sign");
     assert!(neighbour.starts_with("false "), "a neighbouring pane signed: {neighbour}");
     let outside = Command::new(env!("CARGO_BIN_EXE_shifu"))
         .env("SHIFU_HOME", &root)
@@ -322,7 +355,7 @@ fn a_conversation_still_signs_after_its_pane_moves_to_another_page_and_nobody_el
     let third_page = tmux.run(&["break-pane", "-d", "-P", "-F", "#{window_id}", "-s", pane]);
     assert_eq!(page(), third_page);
     assert!(third_page != first_page && third_page != second_page);
-    let broken_out = ask(&mine, 3);
+    let broken_out = ask(&mine, 3, "sign");
     assert!(broken_out.starts_with("true "), "on its own page: {broken_out}");
 
     let report = Command::new(env!("CARGO_BIN_EXE_shifu"))
@@ -334,6 +367,68 @@ fn a_conversation_still_signs_after_its_pane_moves_to_another_page_and_nobody_el
     assert_eq!(report.matches("worker").count(), 3, "{report}");
     assert!(["Step 1", "Step 2", "Step 3"].iter().all(|step| report.contains(step)), "{report}");
     assert!(!report.contains("From outside"), "{report}");
+    drop(tmux);
+    fs::remove_dir_all(user).unwrap();
+}
+
+#[test]
+fn a_master_sign_off_from_a_shifu_pane_is_refused_whichever_home_the_caller_names() {
+    let refused = |said: &str| {
+        said.starts_with("false ")
+            && (said.contains("Use your own terminal for a master sign-off") || said.contains("请从自己的终端进行师傅签字"))
+    };
+    let user = std::env::temp_dir().join(format!("shifu-sign-master-{}", std::process::id()));
+    let workbench = user.join(".shifu");
+    let app = workbench.join("app");
+    let elsewhere = user.join("elsewhere");
+    let steps = user.join("steps");
+    for dir in [&app, &elsewhere, &steps] {
+        fs::create_dir_all(dir).unwrap();
+    }
+    for home in [&workbench, &app, &elsewhere] {
+        fs::write(home.join("tasks.json"), r#"{"tasks":[{"id":"t-mine","name":"Game","auto_name":false,"agents":[]}]}"#).unwrap();
+    }
+    let tmux = PrivateTmux::new(user.join("server"));
+    // A pane with nothing in its environment that names a conversation, as an agent could arrange for its child.
+    let mut start = vec!["new-session".to_owned(), "-d".into()];
+    start.extend(tmux.worker("sign_when_asked", &steps, &user, None));
+    tmux.run(&start.iter().map(String::as_str).collect::<Vec<_>>());
+
+    // While no Shifu home records this server it is anybody's terminal, and the same command gets as far as
+    // authentication (which fails without a dialog here). So what refuses below is the pane being Shifu's.
+    let own = ask(&steps, 1, &format!("master {}", workbench.display()));
+    assert!(own.starts_with("false ") && !refused(&own), "{own}");
+
+    // The server belongs to the app's home; the caller names the workbench's, then a home of its own making.
+    fs::write(app.join("tmux-origin.json"), serde_json::to_vec(&(&tmux.bin, &tmux.socket)).unwrap()).unwrap();
+    let other_home = ask(&steps, 2, &format!("master {}", workbench.display()));
+    assert!(refused(&other_home), "named the other Shifu home: {other_home}");
+    let made_up = ask(&steps, 3, &format!("master {}", elsewhere.display()));
+    assert!(refused(&made_up), "named a home of its own: {made_up}");
+    // Left in the background and adopted by pid 1, it is still on the pane's terminal.
+    let orphan = ask(&steps, 4, &format!("orphan {}", workbench.display()));
+    assert!(refused(&orphan), "left in the background: {orphan}");
+
+    // Outside every pane but with no terminal (this test's own child): not a person typing either. Which of the
+    // two refusals it gets depends on whether the test run itself was started by an agent in a conversation.
+    let piped = Command::new(env!("CARGO_BIN_EXE_shifu"))
+        .env("SHIFU_HOME", &workbench)
+        .env("HOME", &user)
+        .env("SHIFU_SIGN_NO_PROMPT", "1")
+        .env_remove("SHIFU_ID")
+        .stdin(Stdio::null())
+        .args(["sign", "--master", "--task", "t-mine", "Piped"])
+        .output()
+        .unwrap();
+    let said = String::from_utf8_lossy(&piped.stderr);
+    assert!(
+        !piped.status.success()
+            && (said.contains("terminal window of your own") || said.contains("自己的终端") || refused(&format!("false {said}"))),
+        "{said}"
+    );
+    for home in [&workbench, &app, &elsewhere] {
+        assert!(!home.join("signoffs").exists(), "a sign-off was recorded in {}", home.display());
+    }
     drop(tmux);
     fs::remove_dir_all(user).unwrap();
 }

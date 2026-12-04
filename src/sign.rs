@@ -258,10 +258,20 @@ fn append(home: &Path, rec: &SignOff, expected: Option<&[SignOff]>) -> Res<()> {
 }
 
 /// Read the initial environment of the pane's *root*, not the environment supplied by the signing shell.
-#[cfg(target_os = "linux")]
 fn pane_owner(pid: i32) -> Option<String> {
-    let bytes = fs::read(format!("/proc/{pid}/environ")).ok()?;
-    environment_owner(&bytes)
+    environment_owner(&initial_environment(pid)?)
+}
+
+/// Whether a process was started as part of a Shifu conversation (every launch sets `SHIFU_ID`), whatever its
+/// own environment says now.
+fn started_by_shifu(pid: i32) -> bool {
+    initial_environment(pid).is_some_and(|env| env.split(|b| *b == 0).any(|v| v.starts_with(b"SHIFU_ID=")))
+}
+
+/// The NUL-separated environment a process was started with.
+#[cfg(target_os = "linux")]
+fn initial_environment(pid: i32) -> Option<Vec<u8>> {
+    fs::read(format!("/proc/{pid}/environ")).ok()
 }
 
 fn environment_owner(bytes: &[u8]) -> Option<String> {
@@ -273,7 +283,7 @@ fn environment_owner(bytes: &[u8]) -> Option<String> {
 }
 
 #[cfg(target_os = "macos")]
-fn pane_owner(pid: i32) -> Option<String> {
+fn initial_environment(pid: i32) -> Option<Vec<u8>> {
     let mut mib = [libc::CTL_KERN, libc::KERN_PROCARGS2, pid];
     let mut length = 0;
     // KERN_PROCARGS2 returns argc, the executable, NUL padding, argc strings, then the environment.
@@ -313,11 +323,11 @@ fn pane_owner(pid: i32) -> Option<String> {
     for _ in 0..usize::try_from(argc).ok()? {
         args = &args[args.iter().position(|b| *b == 0)? + 1..];
     }
-    environment_owner(args)
+    Some(args.to_vec())
 }
 
 #[cfg(not(any(target_os = "macos", target_os = "linux")))]
-fn pane_owner(_: i32) -> Option<String> {
+fn initial_environment(_: i32) -> Option<Vec<u8>> {
     None
 }
 
@@ -351,7 +361,8 @@ fn legacy_socket(home: &Path) -> PathBuf {
     PathBuf::from(format!("/tmp/tmux-{}/{name}", unsafe { libc::getuid() }))
 }
 
-fn signer(home: &Path) -> Res<String> {
+/// The tmux executable and server socket a home's conversations run on; `None` when the home never started one.
+fn origin(home: &Path) -> Res<Option<(PathBuf, PathBuf)>> {
     // The server and executable are recorded at launch. Older installations used the standard desktop socket.
     let (bin, socket): (PathBuf, PathBuf) = match read_bounded_record(
         &home.join("tmux-origin.json"),
@@ -360,8 +371,11 @@ fn signer(home: &Path) -> Res<String> {
     ) {
         Ok(bytes) => serde_json::from_slice(&bytes).map_err(|e| e.to_string())?,
         Err(e) if e.kind() == ErrorKind::NotFound => {
-            let bytes = read_bounded_record(&home.join("tmux-bin"), 4096, "tmux path too long")
-                .map_err(|e| e.to_string())?;
+            let bytes = match read_bounded_record(&home.join("tmux-bin"), 4096, "tmux path too long") {
+                Ok(bytes) => bytes,
+                Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
+                Err(e) => return Err(e.to_string()),
+            };
             let bin = std::str::from_utf8(&bytes)
                 .map_err(|e| e.to_string())?
                 .trim()
@@ -373,6 +387,11 @@ fn signer(home: &Path) -> Res<String> {
     if !bin.is_absolute() || !socket.is_absolute() {
         return Err("Invalid tmux origin".into());
     }
+    Ok(Some((bin, socket)))
+}
+
+fn signer(home: &Path) -> Res<String> {
+    let (bin, socket) = origin(home)?.ok_or("No recorded tmux server")?;
     let ps = tool_output(
         Command::new("/bin/ps")
             .env_clear()
@@ -433,21 +452,184 @@ pub fn caller_in_workbench(home: &Path) -> bool {
     signer(home).is_ok()
 }
 
+/// What a master sign-off knows about the process asking for it. Gathered by `master_caller`, judged by
+/// `master_refusal`.
+struct Caller {
+    /// `SHIFU_ID` is in its environment, or was in the starting environment of a process in `lineage`.
+    marked: bool,
+    /// Its controlling terminal (`/dev/…`), if it has one.
+    terminal: Option<String>,
+    /// The terminal its standard input is, if it is one.
+    stdin: Option<String>,
+    /// Itself, its ancestors up to (not including) pid 1, and the leader of its session.
+    lineage: Vec<i32>,
+    /// Root process and terminal of every pane on the tmux servers of the Shifu homes.
+    panes: Vec<(i32, String)>,
+}
+
+#[derive(Debug, PartialEq)]
+enum Refusal {
+    /// The caller runs inside a Shifu conversation.
+    Conversation,
+    /// The caller is not a person typing at a terminal.
+    NoTerminal,
+}
+
+/// Whether a master sign-off may put the macOS authentication dialog on screen for this caller.
+///
+/// Threat model. The dialog is the gate: nothing is recorded as the master's unless the device owner approves it
+/// with Touch ID or their password, and the dialog names the task and what is being signed. This check is in
+/// front of the gate so that an agent running the documented command cannot make that dialog appear, with words
+/// the agent chose, in front of a person who did not ask for it. A master signs from a terminal of their own
+/// (Terminal, iTerm, a shell they opened), so the dialog is only shown to a caller that
+///   - is not part of a Shifu conversation: no `SHIFU_ID` in its environment or in what its ancestors and session
+///     leader were started with, and no pane of either Shifu home's tmux server (or of `SHIFU_HOME`'s) among them;
+///   - has a controlling terminal that is not such a pane's, so a child an agent left in the background (parent
+///     pid 1, out of the pane's process tree) is still recognised by the terminal it kept;
+///   - reads its standard input from that same terminal, which a command run by an agent's tool does not, and
+///     which stops a detached process from borrowing a terminal by redirecting from it.
+/// It does not defend against a program that runs as the user and sets out to defeat it (one that allocates its
+/// own terminal in a new session and hides `HOME`, or calls macOS authentication itself, or edits the history
+/// file): the same account can already do all of that, as `usage` says. Against those, the person reading the
+/// dialog and declining is the defence.
+fn master_refusal(caller: &Caller) -> Option<Refusal> {
+    let of_pane = |terminal: &Option<String>| {
+        terminal.as_ref().is_some_and(|t| caller.panes.iter().any(|(_, tty)| tty == t))
+    };
+    if caller.marked
+        || caller.panes.iter().any(|(root, _)| caller.lineage.contains(root))
+        || of_pane(&caller.terminal)
+        || of_pane(&caller.stdin)
+    {
+        return Some(Refusal::Conversation);
+    }
+    match (&caller.terminal, &caller.stdin) {
+        (Some(terminal), Some(stdin)) if terminal == stdin => None,
+        _ => Some(Refusal::NoTerminal),
+    }
+}
+
+/// Every pane of the tmux server `home` records, as (root pid, terminal). None when that server is not running.
+fn server_panes(home: &Path) -> Res<Vec<(i32, String)>> {
+    let Some((bin, socket)) = origin(home)? else {
+        return Ok(vec![]);
+    };
+    // Asking a socket nobody listens on would fail the same way as a server that refused to answer; only the
+    // first means there are no panes.
+    if let Err(e) = std::os::unix::net::UnixStream::connect(&socket)
+        && matches!(e.kind(), ErrorKind::NotFound | ErrorKind::ConnectionRefused)
+    {
+        return Ok(vec![]);
+    }
+    let panes = tool_output(
+        Command::new(bin).env_clear().arg("-S").arg(socket).args(["list-panes", "-a", "-F", "#{pane_pid} #{pane_tty}"]),
+        1024 * 1024,
+    )?;
+    Ok(panes
+        .lines()
+        .filter_map(|line| {
+            let (pid, tty) = line.split_once(' ')?;
+            Some((pid.parse().ok()?, tty.to_owned()))
+        })
+        .collect())
+}
+
+/// From one `ps -axo pid=,ppid=,tty=` listing: `pid` and its ancestors below pid 1, and `pid`'s controlling
+/// terminal. `None` when `pid` is not listed.
+fn lineage_and_terminal(ps: &str, pid: i32) -> Option<(Vec<i32>, Option<String>)> {
+    let mut parents = std::collections::HashMap::new();
+    let mut terminal = None;
+    for line in ps.lines() {
+        let mut words = line.split_whitespace();
+        let (Some(id), Some(parent)) = (
+            words.next().and_then(|w| w.parse::<i32>().ok()),
+            words.next().and_then(|w| w.parse::<i32>().ok()),
+        ) else {
+            continue;
+        };
+        parents.insert(id, parent);
+        if id == pid {
+            // `ps` prints `??` (macOS) or `?` (Linux) for a process without a controlling terminal.
+            terminal = words.next().filter(|t| !t.starts_with('?') && *t != "-").map(|t| format!("/dev/{t}"));
+        }
+    }
+    let mut lineage = vec![pid];
+    let mut at = *parents.get(&pid)?;
+    while at > 1 && !lineage.contains(&at) {
+        lineage.push(at);
+        at = parents.get(&at).copied().unwrap_or(0);
+    }
+    Some((lineage, terminal))
+}
+
+fn stdin_terminal() -> Option<String> {
+    let mut name = [0 as libc::c_char; 1024];
+    // SAFETY: the buffer outlives the call, which writes a NUL-terminated name of at most its length into it.
+    if unsafe { libc::ttyname_r(0, name.as_mut_ptr(), name.len()) } != 0 {
+        return None;
+    }
+    let name = unsafe { std::ffi::CStr::from_ptr(name.as_ptr()) };
+    name.to_str().ok().map(str::to_owned)
+}
+
+/// Looks at this process for `master_refusal`. `home` is the home in effect; both standard homes are looked at
+/// as well, so pointing `SHIFU_HOME` at the other one (or anywhere else) hides nothing.
+fn master_caller(home: &Path) -> Res<Caller> {
+    let pid = std::process::id() as i32;
+    let ps = tool_output(Command::new("/bin/ps").env_clear().args(["-axo", "pid=,ppid=,tty="]), 8 * 1024 * 1024)?;
+    let (mut lineage, terminal) = lineage_and_terminal(&ps, pid).ok_or("This process is not in the process list")?;
+    // A child left behind by its parent is adopted by pid 1 but stays in the session it was started in.
+    let session = unsafe { libc::getsid(0) };
+    if session > 1 && !lineage.contains(&session) {
+        lineage.push(session);
+    }
+    let mut homes = vec![home.to_path_buf()];
+    if let Some(user) = std::env::var_os("HOME").filter(|h| !h.is_empty()).map(PathBuf::from) {
+        for standard in [user.join(".shifu"), user.join(".shifu/app")] {
+            if !homes.contains(&standard) {
+                homes.push(standard);
+            }
+        }
+    }
+    let mut panes = vec![];
+    for home in &homes {
+        panes.extend(server_panes(home)?);
+    }
+    Ok(Caller {
+        marked: std::env::var_os("SHIFU_ID").is_some() || lineage.iter().any(|pid| started_by_shifu(*pid)),
+        terminal,
+        stdin: stdin_terminal(),
+        lineage,
+        panes,
+    })
+}
+
+/// Set (to anything) to make every master sign-off fail where the dialog would have appeared. It can only refuse:
+/// tests use it so that no run of theirs can put a dialog on screen.
+const NO_PROMPT: &str = "SHIFU_SIGN_NO_PROMPT";
+
+fn unconfirmed() -> String {
+    tr(
+        "未获得本人认证；没有记录签字",
+        "Device-owner authentication was not confirmed. No sign-off was recorded.",
+    )
+    .into()
+}
+
 #[cfg(target_os = "macos")]
 fn authenticate(reason: &str) -> Res<()> {
     unsafe extern "C" {
         fn shifu_confirm_master(reason: *const std::ffi::c_char) -> bool;
+    }
+    if std::env::var_os(NO_PROMPT).is_some() {
+        return Err(unconfirmed());
     }
     let reason = std::ffi::CString::new(reason).map_err(|e| e.to_string())?;
     // The string remains alive for the entire synchronous call; authentication returns one C bool.
     if unsafe { shifu_confirm_master(reason.as_ptr()) } {
         Ok(())
     } else {
-        Err(tr(
-            "未获得本人认证；没有记录签字",
-            "Device-owner authentication was not confirmed. No sign-off was recorded.",
-        )
-        .into())
+        Err(unconfirmed())
     }
 }
 #[cfg(not(target_os = "macos"))]
@@ -513,13 +695,30 @@ pub fn cmd_sign(args: &[String]) -> Res<()> {
     let opt = parse(args)?;
     let home = shifu_home();
     let by = if opt.master {
-        // Never prompt the user for a master signature from a verified conversation or a marked agent shell.
-        if std::env::var_os("SHIFU_ID").is_some() || signer(&home).is_ok() {
-            return Err(tr(
-                "请从自己的终端进行师傅签字",
-                "Use your own terminal for a master sign-off",
-            )
-            .into());
+        // Never prompt the user for a master signature on behalf of an agent; see `master_refusal`. When the
+        // caller cannot be examined, do not prompt either.
+        match master_caller(&home).map(|caller| master_refusal(&caller)) {
+            Ok(None) => {}
+            Ok(Some(Refusal::Conversation)) => {
+                return Err(tr(
+                    "请从自己的终端进行师傅签字",
+                    "Use your own terminal for a master sign-off",
+                )
+                .into());
+            }
+            Ok(Some(Refusal::NoTerminal)) => {
+                return Err(tr(
+                    "师傅签字要由你本人在自己的终端窗口里直接输入命令",
+                    "Type a master sign-off yourself, directly in a terminal window of your own",
+                )
+                .into());
+            }
+            Err(e) => {
+                return Err(crate::trf!(
+                    "无法确认这是你自己的终端，没有记录签字：{e}",
+                    "Could not confirm that this is your own terminal, so no sign-off was recorded: {e}"
+                ));
+            }
         }
         None
     } else {
@@ -690,6 +889,76 @@ mod tests {
             legacy_socket(&workbench.join("app")).file_name().unwrap(),
             "shifu-app"
         );
+    }
+
+    /// A person at Terminal: nothing of Shifu's around them, typing at the terminal they control.
+    fn person() -> Caller {
+        Caller {
+            marked: false,
+            terminal: Some("/dev/ttys001".into()),
+            stdin: Some("/dev/ttys001".into()),
+            lineage: vec![900, 800, 700],
+            panes: vec![(4000, "/dev/ttys040".into()), (5000, "/dev/ttys050".into())],
+        }
+    }
+
+    #[test]
+    fn a_master_sign_off_prompts_a_person_at_their_own_terminal() {
+        assert_eq!(master_refusal(&person()), None);
+        // No Shifu server running at all changes nothing for them.
+        assert_eq!(master_refusal(&Caller { panes: vec![], ..person() }), None);
+    }
+
+    #[test]
+    fn a_master_sign_off_never_prompts_from_inside_a_conversation_of_either_home() {
+        let inside = Some(Refusal::Conversation);
+        assert_eq!(master_refusal(&Caller { marked: true, ..person() }), inside);
+        // Under a pane of any listed server, whichever home it belongs to and whatever terminal the caller shows.
+        for root in [4000, 5000] {
+            let mut caller = person();
+            caller.lineage.push(root);
+            assert_eq!(master_refusal(&caller), inside);
+        }
+    }
+
+    #[test]
+    fn a_master_sign_off_never_prompts_for_a_child_an_agent_left_running_on_its_pane_terminal() {
+        // Adopted by pid 1: no pane root among its ancestors and no mark, but the terminal is still the pane's.
+        let orphan = Caller {
+            terminal: Some("/dev/ttys050".into()),
+            stdin: Some("/dev/ttys050".into()),
+            lineage: vec![900],
+            ..person()
+        };
+        assert_eq!(master_refusal(&orphan), Some(Refusal::Conversation));
+        // Reading from the pane's terminal while controlled by another one is refused the same way.
+        let borrowed = Caller { stdin: Some("/dev/ttys040".into()), ..person() };
+        assert_eq!(master_refusal(&borrowed), Some(Refusal::Conversation));
+    }
+
+    #[test]
+    fn a_master_sign_off_never_prompts_without_a_terminal_someone_is_typing_at() {
+        let nobody = Some(Refusal::NoTerminal);
+        // Detached from every terminal (a new session, a launchd job).
+        assert_eq!(master_refusal(&Caller { terminal: None, stdin: None, ..person() }), nobody);
+        // A command run by a tool: the terminal is inherited but input is a pipe or /dev/null.
+        assert_eq!(master_refusal(&Caller { stdin: None, ..person() }), nobody);
+        // Detached, with input redirected from a terminal that is not its own.
+        assert_eq!(master_refusal(&Caller { terminal: None, ..person() }), nobody);
+        assert_eq!(master_refusal(&Caller { stdin: Some("/dev/ttys002".into()), ..person() }), nobody);
+    }
+
+    #[test]
+    fn the_process_list_gives_a_callers_ancestors_and_controlling_terminal() {
+        let ps = "    1     0 ??\n  700     1 ??\n  800   700 ttys001\n  900   800 ttys001\n  950     1 ttys050\n  960   950 ??\n  970     1 ?\n";
+        assert_eq!(lineage_and_terminal(ps, 900), Some((vec![900, 800, 700], Some("/dev/ttys001".into()))));
+        // A child whose parent has gone: only itself, but still on the terminal it was started on.
+        assert_eq!(lineage_and_terminal(ps, 950), Some((vec![950], Some("/dev/ttys050".into()))));
+        assert_eq!(lineage_and_terminal(ps, 960), Some((vec![960, 950], None)));
+        assert_eq!(lineage_and_terminal(ps, 970), Some((vec![970], None)));
+        assert_eq!(lineage_and_terminal(ps, 999), None);
+        // Linux names pseudo-terminals in a folder.
+        assert_eq!(lineage_and_terminal("7 1 pts/3\n", 7), Some((vec![7], Some("/dev/pts/3".into()))));
     }
 
     #[test]
