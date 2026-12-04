@@ -729,10 +729,23 @@ pub fn cmd_sign(args: &[String]) -> Res<()> {
             )
         })?)
     };
-    let list = named_tasks(&home)?;
+    let rec = record(&home, opt, by, authenticate, agent::now_secs)?;
+    crate::commands::write_report(|out| writeln!(out, "{}", rec.description()))
+}
+
+/// Records one sign-off: the master's (`by` is `None`) once `authenticate` has approved its description, a
+/// conversation's at once.
+fn record(
+    home: &Path,
+    opt: Options,
+    by: Option<String>,
+    authenticate: impl FnOnce(&str) -> Res<()>,
+    now: impl FnOnce() -> u64,
+) -> Res<SignOff> {
+    let list = named_tasks(home)?;
     let task = resolve(&list, opt.task.as_deref(), by.as_deref())?;
-    let rec = SignOff {
-        at: agent::now_secs(),
+    let mut rec = SignOff {
+        at: 0,
         by,
         task_id: task.id.clone(),
         task: task.name.clone(),
@@ -742,7 +755,7 @@ pub fn cmd_sign(args: &[String]) -> Res<()> {
     };
     rec.validate(&task.id)?;
     let expected = if opt.master {
-        let history = read(&home, &task.id)?;
+        let history = read(home, &task.id)?;
         let task = &rec.task;
         let id = &rec.task_id;
         let details = rec.description();
@@ -754,8 +767,11 @@ pub fn cmd_sign(args: &[String]) -> Res<()> {
     } else {
         None
     };
-    append(&home, &rec, expected.as_deref())?;
-    crate::commands::write_report(|out| writeln!(out, "{}", rec.description()))
+    // The time of a sign-off is when it was given: the dialog can stay open for two minutes before the master
+    // approves, and other sign-offs can be recorded meanwhile.
+    rec.at = now();
+    append(home, &rec, expected.as_deref())?;
+    Ok(rec)
 }
 
 fn history_error(task: &Task, message: &str) -> String {
@@ -815,12 +831,14 @@ pub fn cmd_signs(args: &[String]) -> Res<()> {
 }
 
 pub(crate) fn status_section(home: &Path, rows: &[crate::bridge::Row]) -> Res<String> {
-    if !home
-        .join("signoffs")
-        .try_exists()
-        .map_err(|e| e.to_string())?
-    {
-        return Ok(String::new());
+    // Not `try_exists`: it follows links, so a link to nowhere would read as "no sign-offs yet".
+    match home.join("signoffs").symlink_metadata() {
+        Ok(found) if found.file_type().is_symlink() => {
+            return Err(tr("签字路径不能是符号链接", "Sign-off storage cannot be a symlink").into());
+        }
+        Ok(_) => {}
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(String::new()),
+        Err(e) => return Err(e.to_string()),
     }
     let mut lines = Vec::new();
     let mut list = tasks(home)?;
@@ -959,6 +977,71 @@ mod tests {
         assert_eq!(lineage_and_terminal(ps, 999), None);
         // Linux names pseudo-terminals in a folder.
         assert_eq!(lineage_and_terminal("7 1 pts/3\n", 7), Some((vec![7], Some("/dev/pts/3".into()))));
+    }
+
+    #[test]
+    fn status_reports_a_signoffs_folder_replaced_by_a_link_even_one_that_leads_nowhere() {
+        let h = fixture("link");
+        assert_eq!(status_section(&h, &[]).unwrap(), "");
+        std::os::unix::fs::symlink(h.join("missing"), h.join("signoffs")).unwrap();
+        let dangling = status_section(&h, &[]).unwrap_err();
+        assert_eq!(dangling, tr("签字路径不能是符号链接", "Sign-off storage cannot be a symlink"));
+        fs::create_dir(h.join("missing")).unwrap();
+        assert_eq!(status_section(&h, &[]).unwrap_err(), dangling);
+        assert!(append(&h, &record(Some("a"), Verdict::Approved), None).is_err());
+        assert!(fs::read_dir(h.join("missing")).unwrap().next().is_none());
+        fs::remove_dir_all(h).unwrap();
+    }
+
+    /// A home whose one task keeps its saved name, so naming it asks no running conversation for a title.
+    fn named_fixture(tag: &str) -> PathBuf {
+        let home = fixture(tag);
+        fs::write(home.join("tasks.json"), r#"{"tasks":[{"id":"t-1","name":"Game","auto_name":false,"agents":[]}]}"#).unwrap();
+        home
+    }
+
+    fn master_options(checked: &str) -> Options {
+        Options {
+            task: Some("t-1".into()),
+            commit: None,
+            master: true,
+            verdict: Verdict::Approved,
+            checked: checked.into(),
+        }
+    }
+
+    #[test]
+    fn a_master_sign_off_is_timed_when_it_is_approved_not_when_the_dialog_opens() {
+        let h = named_fixture("stamp");
+        let clock = std::cell::Cell::new(1_000);
+        let asked = std::cell::RefCell::new(String::new());
+        let signed = super::record(
+            &h,
+            master_options("Played a round"),
+            None,
+            |reason| {
+                // The master takes a minute and a half to approve.
+                *asked.borrow_mut() = reason.to_owned();
+                clock.set(clock.get() + 90);
+                Ok(())
+            },
+            || clock.get(),
+        )
+        .unwrap();
+        assert_eq!(signed.at, 1_090);
+        assert_eq!(read(&h, "t-1").unwrap(), [signed]);
+        assert!(asked.borrow().contains("Played a round") && asked.borrow().contains("t-1"));
+        fs::remove_dir_all(h).unwrap();
+    }
+
+    #[test]
+    fn a_master_sign_off_that_is_not_approved_records_nothing() {
+        let h = named_fixture("declined");
+        let declined = super::record(&h, master_options("Played a round"), None, |_| Err("declined".into()), || 5);
+        assert_eq!(declined.unwrap_err(), "declined");
+        assert!(read(&h, "t-1").unwrap().is_empty());
+        assert!(!h.join("signoffs").exists());
+        fs::remove_dir_all(h).unwrap();
     }
 
     #[test]
