@@ -38,6 +38,7 @@ if a[0]=='list-panes':
  if (p/'both-ready').exists(): print(row('%2','@2','Second'))
  if (p/'welcome').exists(): print(row('%3','@3','Fresh Codex'))
 elif a[0]=='display-message' and a[-1]=='#{pane_pid}': print((p/'welcome-pid').read_text())
+elif a[0]=='display-message' and a[-1]=='#{pane_in_mode}': print('1' if (p/'copy-mode').exists() else '0')
 elif a[0]=='capture-pane':
  if (p/'stop-on-capture').exists(): (p/'STOP').touch()
  print('› keep my draft' if pane=='%2' and not (p/'both-ready').exists() else screen.read_text())
@@ -115,6 +116,17 @@ elif a[0]=='send-keys':
     let held = &pump.held()["codex-demo"];
     assert_eq!((held.count, held.reason), (2, inbox::QueueWait::Composer));
     assert!(!root.join("pastes").exists());
+    // Scrolled back with an empty box: a paste would arrive but its Enter would go to copy mode, so it waits.
+    fs::write(root.join("screen"), "Working\n› \nGPT-6").unwrap();
+    fs::write(root.join("copy-mode"), "").unwrap();
+    pump.tick(&home, std::slice::from_ref(&agent), &Tmux::from_env(), |_, send| send()).unwrap();
+    assert_eq!(pump.held()["codex-demo"].reason, inbox::QueueWait::Scrolled);
+    assert_eq!(inbox::receipt(&home, &agent.name, "z-first").unwrap().phase, Phase::Queued);
+    assert!(!root.join("pastes").exists());
+    fs::remove_file(root.join("copy-mode")).unwrap();
+    fs::write(root.join("screen"), "Working\n› keep my draft\nGPT-6").unwrap();
+    pump.tick(&home, std::slice::from_ref(&agent), &Tmux::from_env(), |_, send| send()).unwrap();
+    assert_eq!(pump.held()["codex-demo"].reason, inbox::QueueWait::Composer);
     // Status reads only receipts for this conversation and never exposes their message bodies.
     let path = home.join("inbox/codex-demo/z-first.json");
     let mut oldest: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();

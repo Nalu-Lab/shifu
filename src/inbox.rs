@@ -29,6 +29,7 @@ pub enum QueueWait {
     Starting,
     Exited,
     Composer,
+    Scrolled,
     InputBusy,
     Welcome,
     Session,
@@ -50,6 +51,7 @@ impl QueueWait {
             Self::Starting => ("对话正在启动", "the conversation is starting"),
             Self::Exited => ("对话已结束", "the conversation has ended"),
             Self::Composer => ("输入框里有草稿，或 Shifu 无法识别输入框", "the input box has a draft or could not be recognized"),
+            Self::Scrolled => ("终端正停在往回翻看的位置，回到最新输出后送进去", "the terminal is scrolled back; it goes in once the terminal is back at the latest output"),
             Self::InputBusy => ("窗格正在接收其他输入", "the pane is busy receiving other input"),
             Self::Welcome => ("Codex 的欢迎输入框尚未就绪", "the Codex welcome prompt is not ready"),
             Self::Session => ("正在等待 Codex 确认上一条消息的会话", "Codex has yet to identify the session for the previous message"),
@@ -491,8 +493,21 @@ fn styled(line: &str) -> Vec<(char, bool)> {
             out.push((c, dim));
             continue;
         }
-        if chars.next() != Some('[') {
-            continue;
+        match chars.next() {
+            Some('[') => {}
+            // An OSC sequence (`capture-pane -e` keeps OSC 8 links): nothing in it is on screen. It ends at BEL or
+            // at ESC and a backslash; its payload read as text put a link's address into the line.
+            Some(']') => {
+                let mut previous = ' ';
+                for c in chars.by_ref() {
+                    if c == '\x07' || (previous == '\x1b' && c == '\\') {
+                        break;
+                    }
+                    previous = c;
+                }
+                continue;
+            }
+            _ => continue,
         }
         let sequence: String = chars.by_ref().take_while(|c| !('@'..='~').contains(c)).collect();
         // Only `m` sequences reach here from capture-pane. 38/48 take a colour whose numbers are not attributes.
@@ -532,6 +547,13 @@ pub fn composer_empty(kind: Kind, screen: &str) -> bool {
     composer_empty_at(kind, screen, None)
 }
 
+/// The pane is in tmux's copy mode (the user scrolled back). `capture-pane`, the cursor and a paste still reach the
+/// program there, but the Enter that submits goes to copy mode: the text would sit unsent in the box while its
+/// receipt said it was written.
+fn scrolled_back(tmux: &Tmux, pane: &str) -> bool {
+    tmux.run(["display-message", "-p", "-t", pane, "#{pane_in_mode}"]).is_ok_and(|out| out.trim() == "1")
+}
+
 /// Where tmux has the pane's cursor: column and row of the visible screen.
 pub fn cursor(tmux: &Tmux, pane: &str) -> Option<(usize, usize)> {
     let out = tmux.run(["display-message", "-p", "-t", pane, "#{cursor_x} #{cursor_y}"]).ok()?;
@@ -554,7 +576,10 @@ pub fn composer_empty_at(kind: Kind, screen: &str, cursor: Option<(usize, usize)
     // Dim text in the box is the agent's own: Codex's placeholder, or the next message Claude suggests.
     let typed = styled[at].iter().skip_while(|(c, _)| *c != marker).skip(1).any(|(c, dim)| !c.is_whitespace() && !dim);
     let start = lines[at].chars().take_while(|c| *c != marker).count() + 2;
-    let suggestion_without_colour = kind == Kind::Claude && !screen.contains('\x1b') && cursor == Some((start, at));
+    // Colour is off when no colour sequence is on screen. A link (OSC 8) is not one: Claude writes links with
+    // colour off too, and one anywhere on screen (seen on the Mac mini 12-03, a URL in the last answer) made the
+    // suggestion read as a draft, so every message waited until the next turn cleared the suggestion.
+    let suggestion_without_colour = kind == Kind::Claude && !screen.contains("\x1b[") && cursor == Some((start, at));
     let blank = !typed || suggestion_without_colour || (kind == Kind::Codex && prompt == "Ask Codex to do anything");
     blank
         && lines[at + 1..]
@@ -889,6 +914,10 @@ impl InboxPump {
             let mut ran_out = false;
             let result = serialize(&pane, &mut || {
                 entered = true;
+                // Left as the user has it: they are reading, and showing the latest output ends the mode.
+                if scrolled_back(tmux, &input.pane) {
+                    return note_wait(&dest, &mut input, QueueWait::Scrolled);
+                }
                 let screen = tmux.run(["capture-pane", "-e", "-p", "-t", &input.pane])?;
                 if !composer_empty_at(agent.kind, &screen, cursor(tmux, &input.pane)) {
                     return note_wait(&dest, &mut input, QueueWait::Composer);
@@ -1684,6 +1713,32 @@ mod tests {
         ] {
             assert!(!composer_empty(Kind::Codex, screen), "{screen}");
         }
+    }
+
+    #[test]
+    fn a_link_on_a_colourless_screen_does_not_turn_a_suggestion_into_a_draft() {
+        let rule = "─".repeat(40);
+        let plain = format!("⏺ done\n{rule}\n❯\u{a0}keep going\n{rule}\n  ⏵⏵ bypass permissions on");
+        assert!(composer_empty_at(Kind::Claude, &plain, Some((2, 2))), "the 11-23 case still passes");
+        // As captured on the Mac mini 12-03: a link in the answer above the box, both terminators.
+        for end in ["\x1b\\", "\x07"] {
+            let linked = format!("⏺ (\x1b]8;id=15j27ao;https://example.com/issues/330{end}https://example.com/issues/330\x1b]8;;{end}).\n{rule}\n❯\u{a0}keep going\n{rule}\n  ⏵⏵ bypass permissions on");
+            assert!(composer_empty_at(Kind::Claude, &linked, Some((2, 2))), "a link above the box made the suggestion a draft");
+            // Typed text leaves the cursor after it: still a draft, link or not.
+            assert!(!composer_empty_at(Kind::Claude, &linked, Some((12, 2))));
+        }
+        // With colour on, the cursor is not consulted: undimmed text is a draft wherever the cursor is.
+        let coloured = format!("\x1b[32m⏺\x1b[0m done\n{rule}\n❯\u{a0}keep going\n{rule}\n  ⏵⏵ bypass permissions on");
+        assert!(!composer_empty_at(Kind::Claude, &coloured, Some((2, 2))));
+    }
+
+    #[test]
+    fn a_link_in_the_input_line_is_read_as_its_text_only() {
+        let line = "❯ see \x1b]8;;https://example.com/a\x1b\\the page\x1b]8;;\x1b\\ now";
+        let text: String = styled(line).iter().map(|(c, _)| c).collect();
+        assert_eq!(text, "❯ see the page now");
+        let bell: String = styled("a\x1b]8;;https://example.com\x07b\x1b]8;;\x07c").iter().map(|(c, _)| c).collect();
+        assert_eq!(bell, "abc");
     }
 
     #[test]
