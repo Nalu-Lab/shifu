@@ -1,0 +1,2 @@
+- 从聊天链接查看 PNG 时，图片在聊天旁显示，原对话仍然可见。
+- Opening a PNG from a chat link shows the image beside the conversation.
