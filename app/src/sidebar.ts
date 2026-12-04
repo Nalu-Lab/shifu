@@ -138,13 +138,14 @@ const waitingText = (n: number): string => tr(`${n} 件事等你`, `${n} waiting
 /** Wait this long after the last key before reading transcripts. */
 const SEARCH_DEBOUNCE_MS = 200;
 const REFRESH_AGE_MS = 15000;
-const KIND_NAMES: Record<string, string> = { claude: "Claude", codex: "Codex", codebuddy: "CodeBuddy", kimi: "Kimi", antigravity: "Antigravity", stepfun: "StepFun", qwen: "Qwen Code", opencode: "opencode", pi: "Pi" };
+const KIND_NAMES: Record<string, string> = { claude: "Claude", codex: "Codex", codebuddy: "CodeBuddy", kimi: "Kimi", antigravity: "Antigravity", stepfun: "StepFun", qwen: "Qwen Code", opencode: "opencode", pi: "Pi", "minimax-code": "MiniMax Code" };
 
-const MARKED = new Set(["claude", "codex", "codebuddy", "kimi", "antigravity", "stepfun", "opencode", "pi"]);
+const MARKED = new Set(["claude", "codex", "codebuddy", "kimi", "antigravity", "stepfun", "opencode", "pi", "minimax-code"]);
 
 /** The agent's own mark (Claude, Codex, CodeBuddy, Kimi), named on hover; empty for other programs. Redrawn only
  *  when the kind changes, so a refresh does not rebuild the SVG. */
-function paintMark(box: HTMLElement, kind: string): void {
+function paintMark(box: HTMLElement, agent: AgentView): void {
+  const kind = agent.icon_kind ?? agent.kind;
   if (box.dataset.kind === kind) return;
   box.dataset.kind = kind;
   box.title = KIND_NAMES[kind] ?? kind;
@@ -336,7 +337,7 @@ class Row {
   update(agent: AgentView, highlight: boolean, now: number, label: string): void {
     const status = displayKey(agent, now);
     this.dot.className = `dot s-${status}`;
-    paintMark(this.mark, agent.kind);
+    paintMark(this.mark, agent);
     this.element.classList.toggle("active", highlight);
     this.name.textContent = label;
     const conversation = agentLabel(agent);
@@ -381,7 +382,7 @@ class WaitingRow {
     const { status, line, full } = waitingSummary(waiting.agent, now);
     this.dot.className = `dot s-${status}`;
     this.task.textContent = agentLabel(waiting.agent);
-    paintMark(this.kind, waiting.agent.kind);
+    paintMark(this.kind, waiting.agent);
     // A background question can arrive long after the agent entered its current state.
     this.age.hidden = status === "asked" && !!waiting.agent.pending_questions?.length;
     this.age.textContent = ageText(now - waiting.agent.status_since);
@@ -908,7 +909,7 @@ export class Sidebar {
       const name = el("span", "search-name");
       name.append(...highlight(agentLabel(f.agent), this.query));
       const mark = el("span", "row-mark-box");
-      paintMark(mark, f.agent.kind);
+      paintMark(mark, f.agent);
       head.append(mark, name);
       // A one-agent task is usually named after its agent; the same words twice say nothing.
       const taskName = taskLabel(f.task, getAgents());

@@ -20,6 +20,8 @@ const BRANCH_TTL: Duration = Duration::from_secs(5);
 pub struct AgentView {
     pub name: String,
     pub kind: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub icon_kind: Option<&'static str>,
     pub cwd: String,
     pub dir_name: String,
     pub branch: Option<String>,
@@ -107,6 +109,7 @@ pub fn build_view(
         progress, progress_error,
         name: agent.name.clone(),
         kind: agent.kind.as_str().to_string(),
+        icon_kind: (agent.kind == agent::Kind::Other && agent.command == "minimax-code").then_some("minimax-code"),
         cwd: agent.cwd.clone(),
         title: raw_title.and_then(|t| clean_title(t, &dir_name, hostname())),
         label: agent.label.clone(),
@@ -383,6 +386,18 @@ mod tests {
 
     fn panes(list: &[(&str, bool)]) -> HashMap<String, PaneInfo> {
         list.iter().map(|(id, dead)| (id.to_string(), PaneInfo { dead: *dead, window_id: "@1".to_string(), index: 0 })).collect()
+    }
+
+    #[test]
+    fn custom_minimax_session_keeps_other_kind_with_its_own_icon() {
+        let mut record = agent("session", Status::Starting, None);
+        record.kind = Kind::Other;
+        record.command = "minimax-code".into();
+        let view = build_view(&record, &HashMap::new(), None, None);
+        assert_eq!(view.kind, "other");
+        assert_eq!(view.icon_kind, Some("minimax-code"));
+        record.command = "another-cli".into();
+        assert_eq!(build_view(&record, &HashMap::new(), None, None).icon_kind, None);
     }
 
     #[test]

@@ -13,6 +13,7 @@ export const STARTUP_CHECK_SECS = 60;
 
 /** Mirrors `AgentView` in app/src-tauri/src/agents.rs; `mark` is put on by the store (see attention.ts). */
 export interface AgentView {
+  icon_kind?: string;
   name: string;
   kind: string;
   cwd: string;

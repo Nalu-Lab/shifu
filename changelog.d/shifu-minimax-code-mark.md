@@ -1,0 +1,2 @@
+- Shifu 的新建会话菜单和侧栏现在会为 minimax-code 显示 MiniMax Code 官方图标。
+- The new-session menu and sidebar show the official MiniMax Code icon for minimax-code.
