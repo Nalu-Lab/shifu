@@ -35,7 +35,8 @@ const returning = () => ({ file: { current: "w", tasks: [mine] }, guideDone: tru
 const fresh = () => ({ file: { current: null, tasks: [] }, guideDone: false, pick: "/w/picked" });
 
 /** Loads main.ts with a backend that keeps `state`. `__hold(cmd)` makes every later call of `cmd` wait before it
- *  does its work, `__parked(cmd)` counts the calls waiting, `__unhold(cmd)` lets them go and stops holding. */
+ *  does its work, `__parked(cmd)` counts the calls waiting, `__unhold(cmd)` lets them go and stops holding.
+ *  `__fail = cmd` makes that command fail. */
 async function start(browser, server, state) {
   const page = await browser.newPage();
   await page.route("**/setup-fixture", route => route.fulfill({ contentType: "text/html", body: '<div id="app"></div>' }));
@@ -107,6 +108,7 @@ async function start(browser, server, state) {
     mockIPC(async (cmd, args) => {
       (window.__calls[cmd] ??= []).push(args);
       if (held[cmd]) await new Promise((go) => held[cmd].push(go));
+      if (window.__fail === cmd) throw cmd + " failed";
       return work(cmd, args);
     }, { shouldMockEvents: true });
     await import("/src/main.ts");
@@ -307,4 +309,33 @@ scene("an armed Remove for Shifu's Node.js stays armed when the checklist repain
   await nodeRow(page).getByRole("button", { name: "Install" }).waitFor({ timeout: 5000 });
   expect(await nodeRow(page).getByRole("button", { name: /Remove/ }).count()).toBe(0);
   expect(await calls(page, "setup_node_remove")).toBe(1);
+});
+
+scene("the Welcome Guide's Skip is greyed while Start is still creating the task, and the guide is marked done once", fresh(), async (page) => {
+  await guide(page).waitFor({ timeout: 5000 });
+  const skip = guide(page).getByRole("button", { name: "Skip" });
+  await guide(page).getByRole("button", { name: "Choose Folder…" }).click();
+  expect(await skip.isEnabled()).toBe(true);
+  await hold(page, "task_new");
+  await guide(page).getByRole("button", { name: "Start" }).click();
+  await parked(page, "task_new");
+  expect(await skip.isDisabled()).toBe(true);
+  await unhold(page, "task_new");
+  await guide(page).waitFor({ state: "detached", timeout: 5000 });
+  await expect.poll(() => tabs(page), { timeout: 5000 }).toContain("Work");
+  await settle(page);
+  expect(await calls(page, "guide_done_set")).toBe(1);
+});
+
+scene("the Welcome Guide's Skip works again when Start could not create the task", fresh(), async (page) => {
+  await guide(page).waitFor({ timeout: 5000 });
+  const skip = guide(page).getByRole("button", { name: "Skip" });
+  await guide(page).getByRole("button", { name: "Choose Folder…" }).click();
+  await page.evaluate("window.__fail = 'task_new'");
+  await guide(page).getByRole("button", { name: "Start" }).click();
+  await expect.poll(() => calls(page, "task_new"), { timeout: 5000 }).toBe(1);
+  await expect.poll(() => guide(page).getByRole("button", { name: "Start" }).isEnabled(), { timeout: 5000 }).toBe(true);
+  expect(await skip.isEnabled()).toBe(true);
+  await skip.click();
+  await guide(page).waitFor({ state: "detached", timeout: 5000 });
 });

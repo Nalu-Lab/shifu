@@ -323,6 +323,8 @@ export function showGuide(createTasks: CreateTasks): void {
   function paintStart(): void {
     const reason = startBlocker(ticked.size, guideAgents(getClis()), getClis());
     start.disabled = busy || reason !== null;
+    // 开始 is creating the tasks: 跳过 would close a guide whose tasks still arrive, open, and close it again.
+    skip.disabled = busy;
     why.textContent = busy ? "" : (reason ?? "");
     start.title = busy ? "" : (reason ?? "");
   }
