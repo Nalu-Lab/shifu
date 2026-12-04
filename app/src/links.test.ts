@@ -110,6 +110,14 @@ function clicked(rowAt: ReturnType<typeof screen>, at: number, exists: (p: strin
     .map((l) => l!.target);
 }
 
+it("resolves wrapped chat paths after a TUI positions the cursor over empty indentation cells", () => {
+  const rows = screen("  .private/jobs/岗位/", "  example/report.pdf");
+  // A cursor move can leave the leading cells untouched instead of writing spaces.
+  for (const cell of rows(1)!.cells.slice(0, 2)) cell.chars = "";
+  const file = ".private/jobs/岗位/example/report.pdf";
+  for (const at of [0, 1]) expect(clicked(rows, at, (p) => p === file)).toContain(file);
+});
+
 describe("bare paths with a space in the filename", () => {
   const file = "/Users/example/研究/2026-11-20-领导反馈/① 海外应用案例表.docx";
 

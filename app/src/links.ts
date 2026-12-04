@@ -217,7 +217,7 @@ export function glueRows(sourceRowAt: RowAt, at: number, columns?: { start: numb
     const row = rowAt(y)?.cells ?? [];
     let x = 0;
     if (y > first) {
-      while (x < row.length && x < 8 && row[x].chars === " ") x++;
+      while (x < row.length && x < 8 && row[x].width === 1 && (row[x].chars === "" || row[x].chars === " ")) x++;
       breaks.push(text.length);
       if (join(y) === "soft") soft.push(text.length);
     }
