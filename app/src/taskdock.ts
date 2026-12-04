@@ -33,6 +33,10 @@ export class TaskDock {
   private writes: Promise<void> = Promise.resolve();
   /** Switches run one after another; a click during a switch waits its turn. */
   private queue: Promise<void> = Promise.resolve();
+  /** Counts the switches asked for; one that is no longer the last when its turn comes is skipped. */
+  private asked = 0;
+  /** Tasks being deleted, or deleted: nothing is written for them (`drop`). */
+  private readonly dropped = new Set<string>();
 
   constructor(
     private readonly dock: DockPort,
@@ -57,16 +61,26 @@ export class TaskDock {
     }, this.delayMs);
   }
 
-  /** Save the shown task's layout, then show `taskId` with its saved layout, or all of `agents` as tabs. */
+  /** Save the shown task's layout, then show `taskId` with its saved layout, or all of `agents` as tabs. A switch
+   *  that another one was asked for after, while it waited its turn, does nothing: clicking A, B, C in a row goes
+   *  from A straight to C, without mounting B's terminals and saving B on the way (#317). So after this resolves,
+   *  `shown` says whether `taskId` is the one on screen. */
   show(taskId: string, agents: readonly string[]): Promise<void> {
+    const turn = ++this.asked;
     return this.run(async () => {
+      if (turn !== this.asked) return;
       await this.release(true);
+      // Another switch was asked for while the task before was saved, or (below) while this layout loaded: the
+      // dock is empty and owned by nobody, so stopping here leaves it ready for that switch, and this task's
+      // terminals are never mounted only to be saved and torn down at once.
+      if (turn !== this.asked) return;
       let json: string | null = null;
       try {
         json = await this.store.load(taskId);
       } catch (e) {
         this.onError(e);
       }
+      if (turn !== this.asked) return;
       let repaired = false;
       if (json !== null) {
         try {
@@ -123,21 +137,82 @@ export class TaskDock {
       await this.writes;
       for (const id of taskIds) {
         if (id === this.owner) continue;
-        const json = await this.store.load(id);
-        if (json === null) continue; // no saved layout: show() already opens the task's own agents
-        const saved = JSON.parse(json);
-        if (id !== toId && !(name in (saved.panels ?? {})) && !(name in (saved.shifuPendingMoves ?? {}))) continue;
-        saved.shifuPendingMoves = { ...saved.shifuPendingMoves, [name]: id === toId };
-        await this.store.save(id, JSON.stringify(saved));
+        // A task being deleted has no layout to keep in step (`drop`).
+        if (this.dropped.has(id)) continue;
+        // One task's layout that cannot be read or written must not keep the move out of the others (#317).
+        try {
+          const json = await this.store.load(id);
+          if (json === null) continue; // no saved layout: show() already opens the task's own agents
+          const saved = JSON.parse(json);
+          if (id !== toId && !(name in (saved.panels ?? {})) && !(name in (saved.shifuPendingMoves ?? {}))) continue;
+          saved.shifuPendingMoves = { ...saved.shifuPendingMoves, [name]: id === toId };
+          // Its delete may have started during the read: writing now would bring the removed file back.
+          if (this.dropped.has(id)) continue;
+          await this.store.save(id, JSON.stringify(saved));
+        } catch (e) {
+          this.onError(e);
+        }
       }
     });
   }
 
-  /** Empty the dock without saving its layout, for a task that is being deleted. */
-  detach(): Promise<void> {
+  /** A conversation that just started in `taskId` gets its tab there, wherever the user is by now (#317). While
+   *  that task is on screen, `open` adds the tab and the usual save follows. Otherwise the tab is noted in the
+   *  task's saved layout as joining, the way a moved-in tab is, and appears when the user returns; a task without
+   *  a saved layout opens all its conversations anyway. Runs in turn with the switches, so "on screen" is settled.
+   *  Resolves true when the tab was opened now. */
+  placeAgent(taskId: string, name: string, open: () => void): Promise<boolean> {
+    let opened = false;
     return this.run(async () => {
+      if (this.owner === taskId) {
+        open();
+        await this.dock.settled();
+        opened = true;
+        return;
+      }
+      if (this.dropped.has(taskId)) return;
+      await this.writes;
+      try {
+        const json = await this.store.load(taskId);
+        if (json === null) return;
+        const saved = JSON.parse(json);
+        if (name in (saved.panels ?? {})) return;
+        saved.shifuPendingMoves = { ...saved.shifuPendingMoves, [name]: true };
+        // Its delete may have started during the read: writing now would bring the removed file back.
+        if (this.dropped.has(taskId)) return;
+        await this.store.save(taskId, JSON.stringify(saved));
+      } catch (e) {
+        // A layout that cannot be read: show() reports it and reopens the task's tabs, this one included.
+        this.onError(e);
+      }
+    }).then(() => opened);
+  }
+
+  /** Empty the dock without saving its layout, for a task that is being deleted. With `only`: when that task is
+   *  the one on screen once this gets its turn (the user clicked into it while it was being deleted), else nothing
+   *  happens. Resolves true when the dock was emptied. */
+  detach(only?: string): Promise<boolean> {
+    let emptied = false;
+    return this.run(async () => {
+      if (only !== undefined && this.owner !== only) return;
       await this.release(false);
-    });
+      emptied = true;
+    }).then(() => emptied);
+  }
+
+  /** `taskId` is being deleted: from here on nothing is written for it, also when the user clicks into it and
+   *  away again meanwhile. Otherwise a save landing after the backend removed the layout file would bring the
+   *  file back (#317). */
+  drop(taskId: string): void {
+    this.dropped.add(taskId);
+  }
+
+  /** The delete failed: `taskId` is saved again, starting with its layout if it is the one on screen. */
+  keep(taskId: string): void {
+    if (!this.dropped.delete(taskId)) return;
+    if (this.owner !== taskId) return;
+    clearTimeout(this.timer);
+    this.enqueue(taskId, this.dock.toJSON());
   }
 
   private run(step: () => Promise<void>): Promise<void> {
@@ -159,6 +234,7 @@ export class TaskDock {
   }
 
   private enqueue(id: string, json: string): void {
+    if (this.dropped.has(id)) return;
     const saved = JSON.parse(json);
     // Record ownership at capture time, not when the asynchronous write eventually runs.
     // This distinguishes a deliberate cross-task view from a tab whose agent has since moved away.
@@ -167,6 +243,7 @@ export class TaskDock {
       return owner === undefined ? [] : [[name, owner]];
     }));
     const snapshot = JSON.stringify(saved);
-    this.writes = this.writes.then(() => this.store.save(id, snapshot)).catch(this.onError);
+    // Checked again when its turn comes: the delete may have started while this waited behind another write.
+    this.writes = this.writes.then(() => (this.dropped.has(id) ? undefined : this.store.save(id, snapshot))).catch(this.onError);
   }
 }

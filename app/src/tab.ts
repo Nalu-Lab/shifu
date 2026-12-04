@@ -6,7 +6,7 @@ import { type AgentView, agentLabel, displayKey, STARTUP_CHECK_SECS, statusHint,
 import { type MenuItem, showMenu } from "./menu";
 import { specOf } from "./models";
 import { pinItem, unreadItem } from "./marks";
-import { findAgent, getTasks, reportError, setAgents, subscribe } from "./store";
+import { findAgent, getTasks, receiveAgents, reportError, subscribe } from "./store";
 import { taskOfAgent } from "./tasks";
 
 /** What ending does, said the same way here and in the sidebar. */
@@ -174,7 +174,7 @@ export class FileTab extends DefaultTab {
 export async function renameAgent(name: string, label: string): Promise<void> {
   try {
     await agentRename(name, label);
-    setAgents(await agentsList());
+    receiveAgents(await agentsList());
   } catch (e) {
     reportError(e);
   }

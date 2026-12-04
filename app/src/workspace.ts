@@ -18,7 +18,7 @@ import { tr } from "./i18n";
 import { markFor, vendorIcon } from "./vendoricons";
 import { TerminalPanel } from "./terminal";
 import { FILE_PREFIX, FilePanel, isFilePanel, setFileOpener } from "./preview";
-import { findAgent, getCurrentTask, getTasks, reportError, subscribe } from "./store";
+import { findAgent, getCurrentId, getCurrentTask, getTasks, reportError, subscribe } from "./store";
 import { agentLabel } from "./format";
 import { showMenu } from "./menu";
 import { type DockPort, TaskDock } from "./taskdock";
@@ -231,9 +231,36 @@ export class Workspace {
     return this.taskDock.moveAgent(name, toId, taskIds);
   }
 
-  /** Empty the dock for a task that is being deleted; its layout is not saved. */
-  detach(): Promise<void> {
-    return this.taskDock.detach();
+  /** The task whose layout is on screen; null while switching and when none is. */
+  get shown(): string | null {
+    return this.taskDock.shown;
+  }
+
+  /** The tab of a conversation that just started in `taskId`, wherever the user is by now (#317): opened there
+   *  while that task is on screen (in front only if `focus` says so when its turn comes), else noted in the task's
+   *  saved layout so it is there when the user returns. Resolves true when it was opened now. */
+  ensureAgentTab(taskId: string, name: string, options: { focus: () => boolean; place?: Place }): Promise<boolean> {
+    return this.taskDock.placeAgent(taskId, name, () => {
+      // The group it was asked from may have been closed while the conversation started.
+      const group = options.place?.group;
+      const place = group && this.api.getGroup(group.id) !== group ? undefined : options.place;
+      this.open(name, place, !options.focus());
+    });
+  }
+
+  /** Empty the dock for a task that is being deleted; its layout is not saved. With `only`: when that task is the
+   *  one on screen (resolves true when the dock was emptied). */
+  detach(only?: string): Promise<boolean> {
+    return this.taskDock.detach(only);
+  }
+
+  /** While a task is being deleted nothing is saved for it (`dropLayout`); `keepLayout` when the delete failed. */
+  dropLayout(taskId: string): void {
+    this.taskDock.drop(taskId);
+  }
+
+  keepLayout(taskId: string): void {
+    this.taskDock.keep(taskId);
   }
 
   /** Calls `report` with the conversations on screen after every tab, split, group or focus change. */
@@ -258,12 +285,14 @@ export class Workspace {
     return id && !isFilePanel(id) ? id : null;
   }
 
-  /** No `place`: focus the agent's panel, or open it in the active group. With `place`: open or move it there. */
-  open(name: string, place?: Place): void {
+  /** No `place`: focus the agent's panel, or open it in the active group. With `place`: open or move it there.
+   *  `behind`: the tab opens without taking the front from the one the user is on; one already open stays put. */
+  open(name: string, place?: Place, behind = false): void {
     const existing = this.api.getPanel(name);
     const group = place?.group ?? this.api.activeGroup;
     const direction = place?.direction ?? "within";
     if (existing) {
+      if (behind) return;
       if (place && group && !this.isOnlyPanelOf(existing.id, group, direction)) {
         existing.api.moveTo({ group, position: DIRECTION_TO_POSITION[direction], index: place.index });
       }
@@ -284,6 +313,8 @@ export class Workspace {
       tabComponent: "agent",
       params: { agent: name },
       renderer: "always",
+      // An only tab has no other to stay behind.
+      inactive: behind && this.api.panels.length > 0,
       ...(group ? { position: { referenceGroup: group, direction, index: place?.index } } : {}),
     });
   }
@@ -348,6 +379,12 @@ export class Workspace {
       const id = tab.options.id;
       if (!isFilePanel(id) && (!findAgent(id) || !getTasks().some((task) => task.agents.includes(id)))) continue;
       await this.hooks.selectTask(tab.taskId);
+      // Its task is not the one on screen after all (another was picked meanwhile, or it was deleted): the tab is
+      // not added to that other task, and stays ready to reopen (#317).
+      if (getCurrentId() !== taskId || this.taskDock.shown !== taskId) {
+        this.closed.push(tab);
+        return;
+      }
       const existing = this.api.getPanel(id);
       if (existing) {
         existing.api.setActive();
