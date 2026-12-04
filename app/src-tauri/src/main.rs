@@ -957,6 +957,8 @@ fn main() {
                 // Keep this transcript work off the UI and the inbox pump's polling thread.
                 loop {
                     let agents = shifu::agent::list().0;
+                    // A conversation that was removed, or started over under a new id, gives its messages back.
+                    handle.state::<search::SearchCache>().keep_only(&search_sessions(&agents));
                     let sessions: Vec<_> = agents.iter().filter_map(|agent| {
                         if agent.kind != shifu::agent::Kind::Codex || agent.status == shifu::status::Status::Exited {
                             return None;
