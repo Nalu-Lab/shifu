@@ -580,18 +580,28 @@ class Autopilot:
                 return child.returncode, out.read().decode("utf-8"), err.read().decode("utf-8", errors="replace")
             finally:
                 if child.poll() is None:
-                    try:
-                        os.killpg(child.pid, signal.SIGTERM)
-                    except ProcessLookupError:
-                        pass
+                    self.signal_group(child, signal.SIGTERM)
                     try:
                         child.wait(timeout=2)
                     except subprocess.TimeoutExpired:
-                        try:
-                            os.killpg(child.pid, signal.SIGKILL)
-                        except ProcessLookupError:
-                            pass
+                        self.signal_group(child, signal.SIGKILL)
                         child.wait()
+
+    @staticmethod
+    def signal_group(child, sig):
+        """Signal the child's process group; a group that is already gone is not an error.
+
+        Linux reports a vanished group as ProcessLookupError. macOS reports a group whose only member has
+        exited but is not yet reaped as PermissionError, so that one is ignored only once the child is seen
+        to have exited: with a live child it is a real refusal and is raised.
+        """
+        try:
+            os.killpg(child.pid, sig)
+        except ProcessLookupError:
+            pass
+        except PermissionError:
+            if child.poll() is None:
+                raise
 
     def snapshot(self, scope):
         code, out, _ = self.command([self.config.shifu, "status", "--json"], self.config.command_timeout_seconds)
