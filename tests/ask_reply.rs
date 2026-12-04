@@ -116,9 +116,12 @@ impl Home {
     }
 }
 
-fn output(child: Child) -> String {
+/// The standard output of a command that must succeed. A failure names the command (`what`) and shows how it ended
+/// and everything it printed, as text.
+fn output(what: &str, child: Child) -> String {
     let out = child.wait_with_output().unwrap();
-    assert!(out.status.success(), "{out:?}");
+    assert!(out.status.success(), "{what} failed: {}\nstdout: {}\nstderr: {}", out.status,
+        String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
     String::from_utf8(out.stdout).unwrap()
 }
 
@@ -149,7 +152,7 @@ fn a_reader_polling_while_the_reply_is_written_never_sees_part_of_it() {
                 panic!("round {round}: reply was not saved: {:?}", child.wait_with_output());
             }
         }
-        output(child);
+        output(&format!("round {round}: reply"), child);
     }
 }
 
@@ -177,9 +180,9 @@ fn a_waiting_asker_gets_the_reply_as_its_result() {
     let home = Home::new("waiting");
     let ask = home.cli(&["ask", "claude-target", "--wait", "3", "Which file?"]).env("SHIFU_ID", "claude-asker").spawn().unwrap();
     let id = home.asked_id();
-    let reply = output(home.cli(&["reply", &id, "use the blue file"]).spawn().unwrap());
+    let reply = output("reply", home.cli(&["reply", &id, "use the blue file"]).spawn().unwrap());
     assert!(reply.contains("it is waiting"), "{reply}");
-    let asked = output(ask);
+    let asked = output("ask", ask);
     assert!(asked.contains("replied:\nuse the blue file"), "{asked}");
     assert!(!home.queued_to("claude-asker", "use the blue file"));
 }
@@ -196,7 +199,7 @@ fn a_reply_around_the_asker_deadline_is_taken_once_never_dropped() {
         let id = home.asked_id();
         std::thread::sleep(Duration::from_millis(offset).saturating_sub(start.elapsed()));
         let mut reply = home.cli(&["reply", &id, "use the blue file"]).spawn().unwrap();
-        let asked = output(ask);
+        let asked = output(&format!("offset {offset}: ask"), ask);
         let printed = asked.contains("replied:\nuse the blue file");
         let deadline = Instant::now() + Duration::from_secs(15);
         let queued = loop {
@@ -316,9 +319,9 @@ fn asking_a_stopped_conversation_outside_the_queue_pastes_the_question_and_retur
     let typed = home.typed();
     assert!(typed.contains(&format!("id {id}")) && typed.contains(&format!("reply {id}")), "{typed}");
     assert!(!home.root.join("inbox/antigravity-peer").exists());
-    let reply = output(home.cli(&["reply", &id, "use the blue file"]).env("SHIFU_ID", "antigravity-peer").spawn().unwrap());
+    let reply = output("reply", home.cli(&["reply", &id, "use the blue file"]).env("SHIFU_ID", "antigravity-peer").spawn().unwrap());
     assert!(reply.contains("it is waiting"), "{reply}");
-    let asked = output(ask);
+    let asked = output("ask", ask);
     assert!(asked.contains("replied:\nuse the blue file"), "{asked}");
 }
 
@@ -338,7 +341,7 @@ fn a_late_reply_is_pasted_into_a_stopped_asker_outside_the_queue() {
     let home = Home::new("late-direct");
     home.peer("idle");
     home.record("ask-5-1", Some("antigravity-peer"), gone_pid());
-    let reply = output(home.cli(&["reply", "ask-5-1", "use the blue file"]).spawn().unwrap());
+    let reply = output("reply", home.cli(&["reply", "ask-5-1", "use the blue file"]).spawn().unwrap());
     assert!(reply.contains("Sent to"), "{reply}");
     assert!(home.sent_to_peer("use the blue file"), "{}", home.typed());
     assert!(home.typed().contains("Which file?"), "the late answer says what it answers: {}", home.typed());
@@ -352,7 +355,7 @@ fn a_late_reply_for_a_working_asker_outside_the_queue_stays_saved_and_says_where
     home.record("ask-6-1", Some("antigravity-peer"), gone_pid());
     let reply_file = home.reply_path("ask-6-1");
     // The answer is recorded, so this is not a failed reply; the answerer is told it was not sent in.
-    let reply = output(home.cli(&["reply", "ask-6-1", "use the blue file"]).spawn().unwrap());
+    let reply = output("reply", home.cli(&["reply", "ask-6-1", "use the blue file"]).spawn().unwrap());
     assert!(reply.contains("still working") && reply.contains(&reply_file.display().to_string()), "{reply}");
     assert!(reply.contains("shifu tell antigravity-peer"), "{reply}");
     assert_eq!(fs::read_to_string(&reply_file).unwrap(), "use the blue file");
@@ -367,12 +370,12 @@ fn a_late_reply_for_a_working_asker_outside_the_queue_stays_saved_and_says_where
 fn an_asker_outside_the_queue_whose_wait_ran_out_is_told_where_the_answer_will_be() {
     let home = Home::new("timeout-direct");
     home.peer("running");
-    let asked = output(home.cli(&["ask", "claude-target", "--wait", "1", "Which file?"]).env("SHIFU_ID", "antigravity-peer").spawn().unwrap());
+    let asked = output("ask", home.cli(&["ask", "claude-target", "--wait", "1", "Which file?"]).env("SHIFU_ID", "antigravity-peer").spawn().unwrap());
     let id = home.asked_id();
     assert!(asked.contains("has not answered yet") && !asked.contains("by itself"), "{asked}");
     assert!(asked.contains(&home.reply_path(&id).display().to_string()), "{asked}");
     // A Claude asker still gets the promise the queue keeps.
     let other = Home::new("timeout-queued");
-    let asked = output(other.cli(&["ask", "claude-target", "--wait", "1", "Which file?"]).env("SHIFU_ID", "claude-asker").spawn().unwrap());
+    let asked = output("ask", other.cli(&["ask", "claude-target", "--wait", "1", "Which file?"]).env("SHIFU_ID", "claude-asker").spawn().unwrap());
     assert!(asked.contains("by itself"), "{asked}");
 }
