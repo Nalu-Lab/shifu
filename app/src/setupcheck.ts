@@ -267,6 +267,15 @@ export function startSetupRun(end: (latest: boolean) => void): SetupRun {
   };
 }
 
+/** The run whose 返回 button is up, and the overlay waiting behind it. */
+let waiting: { overlay: HTMLElement; run: SetupRun } | null = null;
+
+/** Ends the wait `overlay` is hidden behind, as 返回 does. An overlay calls it when it closes, so its 返回 button,
+ *  its polls and its row's "in progress" never outlive it. */
+export function endSetupWait(overlay: HTMLElement): void {
+  if (waiting?.overlay === overlay) waiting.run.finish();
+}
+
 const STALLED = (): string => tr("没装完，见标签页", "Install didn't finish — see the tab");
 
 /** Runs `action`. Terminal ones hide `overlay` behind a small 返回 button and check every few seconds; once the
@@ -291,6 +300,9 @@ export async function runAction(action: SetupAction, overlay: HTMLElement, repai
   } finally {
     opening = false;
   }
+  // Closed while the tab was opening (Escape, 关闭, 跳过): the command runs in its tab, and there is no overlay left
+  // to step aside for it or to come back.
+  if (!overlay.isConnected) return;
   running = action;
   stalled = null;
   overlay.hidden = true;
@@ -298,6 +310,7 @@ export async function runAction(action: SetupAction, overlay: HTMLElement, repai
   const run = startSetupRun((latest) => {
     window.clearInterval(timer);
     back.remove();
+    if (waiting?.run === run) waiting = null;
     if (!latest) return;
     running = null;
     overlay.hidden = false;
@@ -305,6 +318,7 @@ export async function runAction(action: SetupAction, overlay: HTMLElement, repai
   });
   const back = button(backText, "btn primary setup-back", () => run.finish());
   document.body.append(back);
+  waiting = { overlay, run };
   const started = Date.now();
   let seenBusy = false;
   const timer = window.setInterval(() => {
@@ -464,6 +478,7 @@ export function showSetupChecklist(): void {
     stop();
     window.removeEventListener("keydown", onKey, true);
     window.removeEventListener("focus", checkExtras);
+    endSetupWait(overlay);
     overlay.remove();
     openClose = null;
   };
