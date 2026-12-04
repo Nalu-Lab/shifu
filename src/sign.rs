@@ -385,7 +385,7 @@ fn signer(home: &Path) -> Res<String> {
             "list-panes",
             "-a",
             "-F",
-            "#{pane_id} #{window_id} #{pane_pid} #{pane_dead}",
+            "#{pane_id} #{pane_pid} #{pane_dead}",
         ]),
         1024 * 1024,
     )?;
@@ -393,7 +393,7 @@ fn signer(home: &Path) -> Res<String> {
     let mut found = None;
     for line in panes.lines() {
         let fields: Vec<_> = line.split_whitespace().collect();
-        let [pane, window, pid, "0"] = fields.as_slice() else {
+        let [pane, pid, "0"] = fields.as_slice() else {
             continue;
         };
         let Ok(pid) = pid.parse::<i32>() else {
@@ -415,7 +415,10 @@ fn signer(home: &Path) -> Res<String> {
         if record.name != owner {
             continue;
         }
-        if record.pane_id.as_deref() != Some(pane) || record.window_id.as_deref() != Some(window) {
+        // The pane is the conversation's live identity: tmux never reuses a pane id while its server runs, and
+        // `shifu act right`/`below`/`own` move the pane to another window without rewriting the record. The window
+        // the record was created in says nothing about who is signing, so it is not compared.
+        if record.pane_id.as_deref() != Some(pane) {
             continue;
         }
         if found.replace(owner).is_some() {
