@@ -35,6 +35,7 @@ pub struct Usage {
 
 impl Procs {
     /// Parses `ps -axo pid=,ppid=,rss=,pcpu=`; lines that do not parse are skipped. RSS and CPU may be missing.
+    /// %CPU is read with either decimal mark: under a comma-decimal locale (de_DE, fr_FR) `ps` prints `12,5`.
     pub fn parse(ps: &str) -> Procs {
         let mut procs = Procs::default();
         for line in ps.lines() {
@@ -46,16 +47,23 @@ impl Procs {
             if let Some(kib) = it.next().and_then(|w| w.parse::<u64>().ok()) {
                 procs.rss.insert(pid, kib * 1024);
             }
-            if let Some(c) = it.next().and_then(|w| w.parse::<f32>().ok()) {
+            if let Some(c) = it.next().and_then(|w| w.replace(',', ".").parse::<f32>().ok()) {
                 procs.cpu.insert(pid, c);
             }
         }
         procs
     }
 
+    /// The listing's command. `LC_ALL=C` whatever the caller's environment says, so the numbers come with a point.
+    fn ps_command() -> Command {
+        let mut ps = Command::new("ps");
+        ps.args(["-axo", "pid=,ppid=,rss=,pcpu="]).env("LC_ALL", "C");
+        ps
+    }
+
     /// Lists every process once. Empty when `ps` could not run.
     pub fn snapshot() -> Procs {
-        let out = Command::new("ps").args(["-axo", "pid=,ppid=,rss=,pcpu="]).output();
+        let out = Procs::ps_command().output();
         Procs::parse(&out.map(|o| String::from_utf8_lossy(&o.stdout).into_owned()).unwrap_or_default())
     }
 
@@ -298,6 +306,18 @@ mod tests {
         assert_eq!(procs.sum(&procs.tree(99), |_| Some(5)), Usage::default());
         assert_eq!(procs.measure(99), None);
         assert_eq!(procs.measure(13).map(|u| u.processes), Some(1));
+    }
+
+    #[test]
+    fn cpu_is_read_under_a_comma_decimal_locale() {
+        // `LC_ALL=de_DE.UTF-8 /bin/ps -axo pid=,ppid=,rss=,pcpu=` on macOS.
+        let procs = Procs::parse("  1     0  19424   0,1\n 10     1   2048  12,5\n 11    10   1024 101,0\n");
+        let u = procs.sum(&procs.tree(10), |_| None);
+        assert!((u.cpu - 113.5).abs() < 0.01, "{}", u.cpu);
+        // The listing itself is asked for in the C locale, whatever the environment says.
+        let ps = Procs::ps_command();
+        let lc_all = ps.get_envs().find(|(k, _)| *k == "LC_ALL").and_then(|(_, v)| v);
+        assert_eq!(lc_all, Some(std::ffi::OsStr::new("C")));
     }
 
     #[test]
