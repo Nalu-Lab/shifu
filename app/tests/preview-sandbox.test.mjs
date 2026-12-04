@@ -466,3 +466,150 @@ it.skipIf(!connector)("opens a playable Codex link in the conversation's dock gr
     await server.close();
   }
 }, 30000);
+
+// #335. Codex takes the mouse (press, drag and motion reports), draws a local Markdown link as its underlined title
+// alone, and opens the file in its own reader on a click. Shifu claims that click only once it knows the title is a
+// file link, which it learns by asking the backend; these are the clicks that used to arrive before the answer.
+it.skipIf(!connector)("a click on a Codex Markdown title opens Shifu's file tab even before Shifu has looked the link up; any other underlined text still gets its click", async () => {
+  const browser = await createRequire(import.meta.url)(connector).connect();
+  const server = await createServer({
+    configFile: false,
+    optimizeDeps: { entries: ["src/workspace.ts"] },
+    server: { host: "127.0.0.1", port: 0, hmr: false },
+    logLevel: "error",
+  });
+  try {
+    await server.listen();
+    const page = await browser.newPage();
+    page.setDefaultTimeout(4500);
+    await page.route("**/markdown-link-test", route => route.fulfill({
+      contentType: "text/html",
+      body: '<div id="dock" style="width:900px;height:500px"></div>',
+    }));
+    await page.goto(server.resolvedUrls.local[0] + "markdown-link-test");
+    await page.evaluate(String.raw`(async () => {
+      await import("/node_modules/dockview/dist/styles/dockview.css");
+      await import("/node_modules/@xterm/xterm/css/xterm.css");
+      await import("/src/style.css");
+      const { mockIPC, mockConvertFileSrc } = await import("/node_modules/@tauri-apps/api/mocks.js");
+      const { setChinese } = await import("/src/i18n.ts");
+      setChinese(false);
+      // As in the report: [直接读全文](</tmp/中文目录/主稿-v4.md>), shown as the underlined title with no destination.
+      const label = "直接读全文";
+      const path = "/tmp/中文目录/主稿-v4.md";
+      const longLabel = "主稿第四版：直接读全文";
+      window.reports = [];
+      mockIPC(async (cmd, args) => {
+        if (cmd === "codex_file_link_labels") {
+          // Reading the transcript takes longer than a quick click.
+          await new Promise(resolve => setTimeout(resolve, 300));
+          return [{ label, target: path }, { label: longLabel, target: path }];
+        }
+        if (cmd === "paths_resolve") return args.paths.map(p => p === path ? { path, is_dir: false } : null);
+        if (cmd === "file_read") return new TextEncoder().encode("# 主稿\n\n## 第一节\n\n正文").buffer;
+        if (cmd === "preview_allow") return { id: "0".repeat(32), name: "主稿-v4.md" };
+        if (cmd === "term_attach") return 1;
+        // What the program is told about the mouse: presses and releases (motion, bit 32, is left out).
+        if (cmd === "pty_write") { const m = /^\x1b\[<(\d+);\d+;(\d+)([Mm])$/.exec(args.data); if (m && !(m[1] & 32)) window.reports.push(m[3] + m[2]); }
+        return null;
+      }, { shouldMockEvents: true });
+      mockConvertFileSrc("windows");
+      const { setAgents } = await import("/src/store.ts");
+      const { Workspace } = await import("/src/workspace.ts");
+      setAgents([{ name: "demo", kind: "codex", session_id: "fixture", cwd: "/tmp", status: "idle" }]);
+      const ws = new Workspace(document.querySelector("#dock"), { activeChanged() {} });
+      ws.open("demo");
+      const chat = ws.api.getPanel("demo");
+      window.chatLayout = () => ({
+        width: chat.group.width, groups: ws.api.groups.length, panels: ws.api.panels.length,
+        sameGroup: ws.api.activePanel.group.id === chat.group.id, active: ws.api.activePanel.id,
+      });
+      window.selectChat = () => ws.open("demo");
+      const term = window.term = chat.view.content.term;
+      // The mouse modes Codex turns on, then a reply: the link, some prose, and a heading (underlined, not a link).
+      await new Promise(resolve => term.write("\x1b[?1000h\x1b[?1002h\x1b[?1003h\x1b[?1006h• \x1b[4m" + label + "\x1b[0m\r\n\r\nprose\r\n\r\n\x1b[1;4mHeading\x1b[0m", resolve));
+      window.drawSecondLink = () => new Promise(resolve => term.write("\x1b[7;1H• \x1b[4m" + label + "\x1b[0m", resolve));
+      // A longer title that starts three characters before the pane's edge and carries on in the next row.
+      window.drawWrappedLink = () => new Promise(resolve => term.write("\x1b[9;" + (term.cols - 5) + "H\x1b[4m" + longLabel + "\x1b[0m", resolve));
+      window.cell = (column, row) => {
+        const screen = document.querySelector(".xterm-screen").getBoundingClientRect();
+        return { x: screen.left + (column + 0.5) * screen.width / term.cols, y: screen.top + (row + 0.5) * screen.height / term.rows };
+      };
+    })()`);
+    // The stylesheets and the terminal's fit arrive after the first paint; cells are measured once they have.
+    await page.evaluate(async () => {
+      const box = () => JSON.stringify([document.querySelector(".xterm-screen").getBoundingClientRect(), window.term.cols]);
+      for (let last = "", same = 0; same < 3; same = box() === last ? same + 1 : 0) {
+        last = box();
+        await new Promise(resolve => setTimeout(resolve, 100));
+      }
+    });
+    const before = await page.evaluate(() => window.chatLayout());
+    const at = (column, row) => page.evaluate(([column, row]) => window.cell(column, row), [column, row]);
+    const click = async () => { await page.mouse.down(); await page.mouse.up(); };
+    const view = page.getByRole("menuitem", { name: "View in Shifu" });
+    const shown = async () => {
+      await view.click();
+      // The same rendered article File → Open File… gives, beside the conversation, which keeps its width.
+      await page.locator(".file-markdown:visible h1").waitFor();
+      expect(await page.locator(".file-markdown:visible h2").textContent()).toBe("第一节");
+      expect(await page.locator(".file-path:visible").textContent()).toBe("/tmp/中文目录/主稿-v4.md");
+      expect(await page.evaluate(() => window.chatLayout())).toMatchObject({ width: before.width, groups: 1, panels: 2, sameGroup: true });
+    };
+
+    // The pointer arrives on the title and presses at once, as a tap or a scripted click does.
+    const title = await at(6, 0);
+    await page.mouse.move((await at(30, 2)).x, (await at(30, 2)).y);
+    await page.mouse.move(title.x, title.y);
+    await click();
+    await shown();
+    expect(await page.evaluate(() => window.reports)).toEqual([]);
+
+    // Back in the conversation the same title opens the same tab again, not a second one. The pointer returns to
+    // the cell it left, which xterm does not ask about again.
+    await page.evaluate(() => window.selectChat());
+    await page.mouse.move(title.x, title.y);
+    await page.waitForTimeout(600);
+    await click();
+    await shown();
+    expect(await page.evaluate(() => window.reports)).toEqual([]);
+
+    // A title drawn on the row the pointer was already resting in (a reply arriving, or the wheel scrolling it
+    // there): xterm keeps the answer it got for that row while it was empty, however long the pointer then stays
+    // on the title. The waits let the layout settle first, since a resize makes xterm ask again.
+    await page.evaluate(() => window.selectChat());
+    await page.waitForTimeout(700);
+    const rest = await at(40, 6);
+    await page.mouse.move(rest.x, rest.y);
+    await page.waitForTimeout(700);
+    await page.evaluate(() => window.drawSecondLink());
+    const second = await at(7, 6); // the right half of 读
+    await page.mouse.move(second.x, second.y);
+    await page.waitForTimeout(600);
+    await click();
+    await shown();
+    expect(await page.evaluate(() => window.reports)).toEqual([]);
+
+    // A title cut by the pane's edge is still one link; here the click is on the part in the second row.
+    await page.evaluate(() => window.selectChat());
+    await page.evaluate(() => window.drawWrappedLink());
+    const wrapped = await at(4, 9);
+    await page.mouse.move(wrapped.x, wrapped.y);
+    await click();
+    await shown();
+    expect(await page.evaluate(() => window.reports)).toEqual([]);
+
+    // Underlined text that is no file link is the program's: it gets the press and the release, once each.
+    await page.evaluate(() => window.selectChat());
+    const heading = await at(3, 4);
+    await page.mouse.move(heading.x, heading.y);
+    await click();
+    await expect.poll(() => page.evaluate(() => window.reports)).toEqual(["M5", "m5"]);
+    await page.waitForTimeout(300);
+    expect(await view.count()).toBe(0);
+    expect(await page.evaluate(() => window.reports)).toEqual(["M5", "m5"]);
+  } finally {
+    await browser.close();
+    await server.close();
+  }
+}, 30000);

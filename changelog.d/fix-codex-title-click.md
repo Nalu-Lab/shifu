@@ -1,0 +1,2 @@
+- Codex 回复里只显示标题的本地文件链接（如 Markdown 文章）：鼠标刚移到标题上就点、链接出现在鼠标原本停着的那一行、或标题在窗格边缘折成两行时，点击也会弹出 Shifu 的文件菜单，在当前对话所在的标签组打开，而不再落到 Codex 自己的终端阅读器里。
+- A local file link that a Codex reply shows as its title alone (a Markdown article, say) now opens Shifu's file menu, and its tab in the conversation's group, also when the click comes right as the pointer arrives, when the link was drawn on the row the pointer was already resting in, or when the title wraps at the pane's edge. Such clicks used to reach Codex, which opened the file in its own reader inside the terminal.

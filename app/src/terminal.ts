@@ -56,6 +56,8 @@ export class TerminalPanel implements IContentRenderer {
   private size: PtySize | null = null;
   private name = "";
   private readonly fileLinkLabels = new CodexFileLinkLabelCache();
+  /** A held press is being handed to the program (see `holdPress`). */
+  private replayingPress = false;
   /** The dock group this terminal sits in; file tabs open beside it. */
   private group: unknown = undefined;
   private ptyId: number | null = null;
@@ -141,11 +143,14 @@ export class TerminalPanel implements IContentRenderer {
     // Codex also opens links on mouse input, so forwarding the same click opens a second browser tab.
     const screen = this.host.querySelector<HTMLElement>(".xterm-screen")!;
     screen.addEventListener("mousedown", (e) => {
-      if (e.button === 0 && this.term.modes.mouseTrackingMode !== "none" && screen.classList.contains("xterm-cursor-pointer")) {
-        e.preventDefault();
-        this.term.focus();
-        e.stopPropagation();
-      }
+      if (e.button !== 0 || this.term.modes.mouseTrackingMode === "none" || this.replayingPress) return;
+      const known = screen.classList.contains("xterm-cursor-pointer");
+      const at = known ? undefined : this.codexTitleAt(e, screen);
+      if (!known && !at) return;
+      e.preventDefault();
+      this.term.focus();
+      e.stopPropagation();
+      if (at) void this.holdPress(e, at, screen).catch(reportError);
     });
     this.term.attachCustomKeyEventHandler((e) => this.onKey(e));
     // The OSC 52 arrives after the mouse button is up, outside any click or key, so the page may not be allowed
@@ -303,6 +308,52 @@ export class TerminalPanel implements IContentRenderer {
       links.push({ range, text: hit.path, activate: (e) => files ? void this.filesMenu(e, files, cwd).catch(reportError) : this.pathMenu(e, hit.path, hit.is_dir, l.line) });
     }
     return links;
+  }
+
+  /** The cell under the mouse (1-based, as link ranges are). */
+  private cellAt(e: MouseEvent, screen: HTMLElement): IBufferCellPosition | undefined {
+    const box = screen.getBoundingClientRect();
+    const x = Math.floor((e.clientX - box.left) * this.term.cols / box.width) + 1;
+    const row = Math.floor((e.clientY - box.top) * this.term.rows / box.height);
+    if (x < 1 || x > this.term.cols || row < 0 || row >= this.term.rows) return undefined;
+    return { x, y: row + this.term.buffer.active.viewportY + 1 };
+  }
+
+  /** Where a press lands on underlined text in a Codex conversation, which may be a file title (see `holdPress`). */
+  private codexTitleAt(e: MouseEvent, screen: HTMLElement): IBufferCellPosition | undefined {
+    if (findAgent(this.name)?.kind !== "codex") return undefined;
+    const at = this.cellAt(e, screen);
+    return at && this.term.buffer.active.getLine(at.y - 1)?.getCell(at.x - 1)?.isUnderline() ? at : undefined;
+  }
+
+  /**
+   * A press on underlined Codex text that xterm has no link for. xterm learns a row's links when the mouse enters
+   * the row, and the answer for a file title comes from the backend: a press can arrive before it does (a tap right
+   * after the pointer moves), and a title drawn on the row the pointer was already in is not asked about again.
+   * Codex opens such a title in its own reader inside the terminal (#335), so the press waits here for a fresh
+   * answer: a file link opens Shifu's menu on release, and anything else gets the press, and the release, it missed.
+   */
+  private async holdPress(down: MouseEvent, at: IBufferCellPosition, screen: HTMLElement): Promise<void> {
+    let up: MouseEvent | undefined;
+    const released = new Promise<MouseEvent>((resolve) =>
+      document.addEventListener("mouseup", (e) => resolve(up = e), { capture: true, once: true }));
+    const inside = (link: ILink, cell: IBufferCellPosition | undefined) => !!cell
+      && (cell.y > link.range.start.y || (cell.y === link.range.start.y && cell.x >= link.range.start.x))
+      && (cell.y < link.range.end.y || (cell.y === link.range.end.y && cell.x <= link.range.end.x));
+    const links = await this.provideLinks(at.y).catch(() => undefined);
+    const link = links?.find((candidate) => inside(candidate, at));
+    if (link) {
+      const release = await released;
+      if (inside(link, this.cellAt(release, screen))) link.activate(release, link.text);
+      return;
+    }
+    this.replayingPress = true;
+    try {
+      screen.dispatchEvent(new MouseEvent("mousedown", down));
+      if (up) document.dispatchEvent(new MouseEvent("mouseup", up));
+    } finally {
+      this.replayingPress = false;
+    }
   }
 
   /** OSC 8 labels in Codex/Claude output use the same file menu as visible paths, rather than window.open. */
