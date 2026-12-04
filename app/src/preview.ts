@@ -6,7 +6,7 @@ import { docxPreview, fileRead, fileSave, pathOpen, pathReveal, previewAllow, pr
 import { CANNOT_SHOW, cannotShow, wordFormat } from "./filekind";
 import { reportError } from "./store";
 import { tr } from "./i18n";
-import { PAGE_SANDBOX, TabGrants, markdownImageAllowed, previewUrl, type PreviewKind } from "./untrusted";
+import { PAGE_SANDBOX, TabGrants, markdownImageAllowed, markdownTarget, previewUrl, type PreviewKind } from "./untrusted";
 
 const IMAGE: Record<string, string> = {
   png: "image/png",
@@ -58,6 +58,8 @@ export class FilePanel implements IContentRenderer {
   /** What this tab opened on the `preview:` protocol; given back when it closes. */
   private readonly grants = new TabGrants(previewAllow, previewRelease);
   private loaded = false;
+  /** Counts `load` calls: one that was overtaken (Reload clicked again) shows nothing when its file arrives. */
+  private loads = 0;
   private htmlToggle: HTMLButtonElement | null = null;
   private htmlSource: HTMLElement | null = null;
   private markdownToggle: HTMLButtonElement | null = null;
@@ -232,25 +234,29 @@ export class FilePanel implements IContentRenderer {
   private renderMarkdown(path: string, text: string): HTMLElement {
     const article = document.createElement("article");
     article.className = "file-markdown";
-    article.innerHTML = markdown.render(text);
-    const base = new URL(`file://${path.split("/").map(encodeURIComponent).join("/")}`);
-    article.querySelectorAll("img").forEach((img) => {
-      const target = markdownUrl(img.getAttribute("src") ?? "", base);
+    // Parsed in a template, whose document loads nothing: an image written "shot.png" would otherwise be asked for
+    // relative to the app's own page the moment it is parsed (WebKit starts the load at once), before it is rewritten.
+    const source = document.createElement("template");
+    source.innerHTML = markdown.render(text);
+    const images = Array.from(source.content.querySelectorAll("img"), (img) => {
+      const target = markdownTarget(img.getAttribute("src") ?? "", path);
       img.removeAttribute("src");
-      if (!target) return;
-      if (target.protocol !== "file:") img.src = target.href;
-      else {
-        const file = decodeURIComponent(target.pathname);
-        if (markdownImageAllowed(file)) void this.showFile(file, "image", (url) => { img.src = url; }).catch(() => {});
-      }
+      return { img, target };
     });
+    article.append(source.content);
+    for (const { img, target } of images) {
+      if (!target) continue;
+      if ("url" in target) img.src = target.url;
+      else if (markdownImageAllowed(target.file)) void this.showFile(target.file, "image", (url) => { img.src = url; }).catch(() => {});
+    }
     article.addEventListener("click", (event) => {
       const link = (event.target as Element).closest<HTMLAnchorElement>("a[href]");
       if (!link) return;
       event.preventDefault();
-      const target = markdownUrl(link.getAttribute("href")!, base);
-      if (target?.protocol === "file:") openFile(decodeURIComponent(target.pathname), undefined, undefined);
-      else if (target?.protocol === "http:" || target?.protocol === "https:") void pathOpen(target.href).catch(reportError);
+      const target = markdownTarget(link.getAttribute("href")!, path);
+      if (!target) return;
+      if ("file" in target) openFile(target.file, undefined, undefined);
+      else if (/^https?:/.test(target.url)) void pathOpen(target.url).catch(reportError);
     });
     return article;
   }
@@ -283,6 +289,7 @@ export class FilePanel implements IContentRenderer {
   }
 
   private async load(path: string, line?: number): Promise<void> {
+    const turn = ++this.loads;
     const ext = path.split(".").pop()?.toLowerCase() ?? "";
     if (cannotShow(path)) {
       this.body.append(note(CANNOT_SHOW()));
@@ -294,13 +301,14 @@ export class FilePanel implements IContentRenderer {
       this.body.append(loading);
       try {
         const article = this.renderDocx(await docxPreview(path));
+        if (turn !== this.loads) return;
         if (article.textContent?.replace(/[\s\u200b-\u200f\u202a-\u202e\u2060-\u206f\ufeff\ufffc]/g, "")) {
           this.body.replaceChildren(article);
         } else {
           this.body.replaceChildren(note(tr("没有可预览的正文；图片或其他内容请用默认程序打开。", "No text to preview. Open it with the default app for images and other content.")));
         }
       } catch (error) {
-        this.body.replaceChildren(note(String(error)));
+        if (turn === this.loads) this.body.replaceChildren(note(String(error)));
       }
       return;
     }
@@ -309,11 +317,12 @@ export class FilePanel implements IContentRenderer {
     try {
       bytes = new Uint8Array(await fileRead(path));
     } catch (e) {
-      if (htmlSource === this.htmlSource) this.body.append(note(String(e)));
+      if (turn === this.loads && htmlSource === this.htmlSource) this.body.append(note(String(e)));
       return;
     }
-    // A reopened page may have replaced the source view while its file read was in flight.
-    if (htmlSource !== this.htmlSource) return;
+    // A later load (Reload clicked twice) owns the tab now; so does a reopened page that replaced the source view
+    // while its file read was in flight.
+    if (turn !== this.loads || htmlSource !== this.htmlSource) return;
     const blobUrl = (type: string) => {
       const url = URL.createObjectURL(new Blob([bytes as BlobPart], { type }));
       this.urls.push(url);
@@ -434,15 +443,6 @@ export class FilePanel implements IContentRenderer {
     this.grants.close();
   }
 }
-
-function markdownUrl(value: string, base: URL): URL | null {
-  try {
-    return new URL(value, base);
-  } catch {
-    return null;
-  }
-}
-
 
 function note(text: string): HTMLElement {
   const p = document.createElement("p");

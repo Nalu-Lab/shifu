@@ -19,6 +19,50 @@ export function markdownImageAllowed(path: string): boolean {
   return dot > 0 && MARKDOWN_IMAGE.has(name.slice(dot + 1).toLowerCase());
 }
 
+/**
+ * Percent-escapes read as the UTF-8 they spell; anything else stays as written. A stray "%" or an escape that is not
+ * UTF-8 is part of the name (a file called "50%af.png"), not an error: `decodeURIComponent` alone throws on it.
+ */
+export function decodedPath(path: string): string {
+  return path.replace(/(?:%[0-9a-f]{2})+/gi, (escapes) => {
+    let out = "";
+    for (let at = 0; at < escapes.length; ) {
+      // One character at a time, by the length its first byte announces, so "%af%20" still reads its space.
+      const first = parseInt(escapes.slice(at + 1, at + 3), 16);
+      const bytes = first >= 0xf0 ? 4 : first >= 0xe0 ? 3 : first >= 0xc0 ? 2 : 1;
+      const character = escapes.slice(at, at + 3 * bytes);
+      try {
+        out += decodeURIComponent(character);
+        at += character.length;
+      } catch {
+        out += escapes.slice(at, at + 3);
+        at += 3;
+      }
+    }
+    return out;
+  });
+}
+
+/** Where a Markdown image or link leads: a file on this Mac (absolute path), or a URL of some other scheme. */
+export type MarkdownTarget = { file: string } | { url: string };
+
+/**
+ * `written` as it stands in the Markdown file at `from`, resolved beside that file. A `file:` URL that names another
+ * host is nothing here, as in links.ts: "//server/a.png" resolves to `file://server/a.png`, and its path alone would
+ * be a different file on this Mac.
+ */
+export function markdownTarget(written: string, from: string): MarkdownTarget | null {
+  let target: URL;
+  try {
+    target = new URL(written, `file://${from.split("/").map(encodeURIComponent).join("/")}`);
+  } catch {
+    return null;
+  }
+  if (target.protocol !== "file:") return { url: target.href };
+  if (target.hostname && target.hostname !== "localhost") return null;
+  return { file: decodedPath(target.pathname) };
+}
+
 /** What a tab shows: a web page opens its folder, media and images just the one file (preview.rs decides). */
 export type PreviewKind = "page" | "media" | "image";
 /** The backend's answer to `preview_allow`: an unguessable id for this tab alone, and the shown file's path in it. */

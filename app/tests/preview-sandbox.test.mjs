@@ -212,6 +212,118 @@ it.skipIf(!connector)("a previewed web page runs its scripts, module charts, CSS
   }
 }, 30000);
 
+it.skipIf(!connector)("a Markdown preview asks for nothing before it knows where an image leads, shows files named with a percent sign, takes no other host's address for a local file, and reloads once however fast Reload is clicked", async () => {
+  const browser = await createRequire(import.meta.url)(connector).connect();
+  const server = await createServer({
+    configFile: false,
+    optimizeDeps: { entries: ["src/preview.ts"] },
+    server: { host: "127.0.0.1", port: 0, hmr: false },
+    logLevel: "error",
+  });
+  try {
+    await server.listen();
+    const app = server.resolvedUrls.local[0];
+    const page = await browser.newPage();
+    await page.route("**/markdown-test", route => route.fulfill({
+      contentType: "text/html",
+      headers: cspHeader ? { "Content-Security-Policy": cspHeader } : {},
+      body: `<title>Shifu</title><div id="tab"></div>`,
+    }));
+    const picture = { contentType: "image/svg+xml", body: files["/fixture/site/pic.svg"].body };
+    await page.route("http://preview.localhost/**", route => route.fulfill(picture));
+    await page.route("https://outside.example/**", route => route.fulfill(picture));
+    // Every address the window asks for, to see that no image is looked for beside the app's own page.
+    const asked = [];
+    page.on("request", request => asked.push(request.url()));
+    page.on("dialog", dialog => dialog.accept());
+    await page.goto(app + "markdown-test");
+    await page.evaluate(String.raw`(async () => {
+      const { mockIPC, mockConvertFileSrc } = await import("/node_modules/@tauri-apps/api/mocks.js");
+      const { setChinese } = await import("/src/i18n.ts");
+      setChinese(false);
+      const text = [
+        "# Report",
+        "![beside](shot.png)",
+        "![stray percent](100%_report.png)",
+        "![not an escape](<50%af.png>)",
+        "![another host](//outside.example/etc/hosts.png)",
+        "![on the web](https://outside.example/web.png)",
+        "[notes](<50%af notes.md>) [elsewhere](//outside.example/notes.md)",
+      ].join("\n\n");
+      window.calls = [];
+      window.reads = 0;
+      mockIPC(async (cmd, args) => {
+        calls.push([cmd, args.path ?? args.id]);
+        if (cmd === "file_read") {
+          const turn = ++window.reads;
+          // Slow enough for a second click to land while the first read is still out.
+          await new Promise(resolve => setTimeout(resolve, 150));
+          return new TextEncoder().encode(text + "\n\nread " + turn).buffer;
+        }
+        if (cmd === "preview_allow") return { id: String(calls.length).padStart(32, "0"), name: args.path.split("/").pop() };
+        if (cmd === "preview_release") return null;
+        throw new Error("unexpected " + cmd);
+      });
+      mockConvertFileSrc("windows");
+      const { FilePanel, setFileOpener } = await import("/src/preview.ts");
+      window.opened = [];
+      setFileOpener((path) => opened.push(path));
+      const panel = window.panel = new FilePanel();
+      panel.init({ params: { path: "/fixture/my notes/report.md" } });
+      document.querySelector("#tab").append(panel.element);
+    })()`);
+
+    const images = page.locator(".file-markdown img");
+    await expect.poll(() => images.count()).toBe(5);
+    const shown = name => page.locator(`.file-markdown img[alt="${name}"]`);
+    // Each local image is opened by the path it really has, percent sign and all, and then shown.
+    await expect.poll(() => page.evaluate(() => calls.filter(([cmd]) => cmd === "preview_allow").map(([, path]) => path))).toEqual([
+      "/fixture/my notes/shot.png",
+      "/fixture/my notes/100%_report.png",
+      "/fixture/my notes/50%af.png",
+    ]);
+    await expect.poll(() => shown("not an escape").evaluate(img => img.complete && img.naturalWidth)).toBe(7);
+    expect(await shown("not an escape").getAttribute("src")).toMatch(/^http:\/\/preview\.localhost\/\d{32}\/50%25af\.png$/);
+    await expect.poll(() => shown("stray percent").evaluate(img => img.complete && img.naturalWidth)).toBe(7);
+    await expect.poll(() => shown("on the web").evaluate(img => img.complete && img.naturalWidth)).toBe(7);
+    // "//outside.example/etc/hosts.png" is neither /etc/hosts.png on this Mac nor fetched: the image stays empty.
+    expect(await shown("another host").getAttribute("src")).toBeNull();
+    // A link to a file with a percent sign opens that file; one on another host opens nothing.
+    await page.locator(".file-markdown a", { hasText: "notes" }).first().click();
+    await page.locator(".file-markdown a", { hasText: "elsewhere" }).click();
+    expect(await page.evaluate(() => opened)).toEqual(["/fixture/my notes/50%af notes.md"]);
+    // Nothing was looked for beside the app's own page, and nothing on the other host but the web image.
+    const appOrigin = new URL(app).origin;
+    expect(asked.filter(url => url.startsWith(appOrigin) && /\.png/.test(url))).toEqual([]);
+    expect(asked.filter(url => url.startsWith("https://outside.example/"))).toEqual(["https://outside.example/web.png"]);
+
+    // An unsaved edit brings up Reload; two clicks before the first read returns still leave one preview and one editor.
+    await page.evaluate(() => {
+      const editor = document.querySelector("textarea.file-editor");
+      editor.value += "\nedited";
+      editor.dispatchEvent(new Event("input"));
+    });
+    const reload = page.getByRole("button", { name: "Reload" });
+    await reload.waitFor();
+    await page.evaluate(() => {
+      const reload = [...document.querySelectorAll(".file-head button")].find(b => b.textContent === "Reload");
+      reload.click();
+      reload.click();
+    });
+    await expect.poll(() => page.evaluate(() => window.reads)).toBe(3);
+    await expect.poll(() => page.locator(".file-markdown").count()).toBe(1);
+    await page.waitForTimeout(400);
+    expect(await page.locator(".file-markdown").count()).toBe(1);
+    expect(await page.locator("textarea.file-editor").count()).toBe(1);
+    // What stays is the last read, with the edit gone.
+    expect(await page.locator(".file-markdown").textContent()).toContain("read 3");
+    expect(await page.locator("textarea.file-editor").inputValue()).not.toContain("edited");
+  } finally {
+    await browser.close();
+    await server.close();
+  }
+}, 30000);
+
 it.skipIf(!connector)("the pairing QR code is shown as an image, so markup in it never runs in the app", async () => {
   const browser = await createRequire(import.meta.url)(connector).connect();
   const server = await createServer({
