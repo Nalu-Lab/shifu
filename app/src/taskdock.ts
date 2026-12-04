@@ -70,12 +70,17 @@ export class TaskDock {
     return this.run(async () => {
       if (turn !== this.asked) return;
       await this.release(true);
+      // Another switch was asked for while the task before was saved, or (below) while this layout loaded: the
+      // dock is empty and owned by nobody, so stopping here leaves it ready for that switch, and this task's
+      // terminals are never mounted only to be saved and torn down at once.
+      if (turn !== this.asked) return;
       let json: string | null = null;
       try {
         json = await this.store.load(taskId);
       } catch (e) {
         this.onError(e);
       }
+      if (turn !== this.asked) return;
       let repaired = false;
       if (json !== null) {
         try {
@@ -132,6 +137,8 @@ export class TaskDock {
       await this.writes;
       for (const id of taskIds) {
         if (id === this.owner) continue;
+        // A task being deleted has no layout to keep in step (`drop`).
+        if (this.dropped.has(id)) continue;
         // One task's layout that cannot be read or written must not keep the move out of the others (#317).
         try {
           const json = await this.store.load(id);
@@ -139,6 +146,8 @@ export class TaskDock {
           const saved = JSON.parse(json);
           if (id !== toId && !(name in (saved.panels ?? {})) && !(name in (saved.shifuPendingMoves ?? {}))) continue;
           saved.shifuPendingMoves = { ...saved.shifuPendingMoves, [name]: id === toId };
+          // Its delete may have started during the read: writing now would bring the removed file back.
+          if (this.dropped.has(id)) continue;
           await this.store.save(id, JSON.stringify(saved));
         } catch (e) {
           this.onError(e);
@@ -169,6 +178,8 @@ export class TaskDock {
         const saved = JSON.parse(json);
         if (name in (saved.panels ?? {})) return;
         saved.shifuPendingMoves = { ...saved.shifuPendingMoves, [name]: true };
+        // Its delete may have started during the read: writing now would bring the removed file back.
+        if (this.dropped.has(taskId)) return;
         await this.store.save(taskId, JSON.stringify(saved));
       } catch (e) {
         // A layout that cannot be read: show() reports it and reopens the task's tabs, this one included.

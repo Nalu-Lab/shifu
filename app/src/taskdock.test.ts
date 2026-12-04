@@ -58,6 +58,28 @@ function setup(owners = new Map<string, string>()) {
   return { dock, store, td, errors };
 }
 
+/** Makes loads (or saves) of `id` wait, each after it has read (or before it writes), until the returned function
+ *  is called. */
+function pause(store: FakeStore, what: "load" | "save", id: string): () => void {
+  let go!: () => void;
+  const gate = new Promise<void>((resolve) => { go = resolve; });
+  if (what === "load") {
+    const load = store.load.bind(store);
+    store.load = async (task) => {
+      const json = await load(task);
+      if (task === id) await gate;
+      return json;
+    };
+  } else {
+    const save = store.save.bind(store);
+    store.save = async (task, json) => {
+      if (task === id) await gate;
+      return save(task, json);
+    };
+  }
+  return go;
+}
+
 const panelsOf = (store: FakeStore, id: string) => Object.keys(JSON.parse(store.files.get(id)!).panels);
 
 describe("TaskDock", () => {
@@ -112,16 +134,95 @@ describe("TaskDock", () => {
     const load = store.load.bind(store);
     store.load = (id) => { loads.push(id); return load(id); };
     const b = td.show("B", ["b1"]);
-    await wait(1); // B's switch is under way when C and D are asked for: it finishes, C is overtaken by D
+    await wait(1); // B's switch is under way (A is being put away) when C and D are asked for
     const c = td.show("C", ["c1"]);
     const d = td.show("D", ["d1"]);
     await Promise.all([b, c, d]);
-    expect(loads).toEqual(["B", "D"]);
+    expect(loads).toEqual(["D"]);
     expect(td.shown).toBe("D");
     expect(dock.panels).toEqual(["d1"]);
     await wait(60);
     expect(store.files.has("C")).toBe(false);
     expect(errors).toEqual([]);
+  });
+
+  it("does not mount a task that another was asked for after, while its layout was still loading", async () => {
+    const { dock, store, td, errors } = setup();
+    await td.show("A", ["a1"]);
+    const mounted: string[] = [];
+    const open = dock.openAgents.bind(dock);
+    dock.openAgents = (names) => { mounted.push(...names); open(names); };
+    const loaded = pause(store, "load", "B");
+    const b = td.show("B", ["b1"]);
+    await wait(20); // B's layout has been read and is on its way back
+    const c = td.show("C", ["c1"]);
+    loaded();
+    await Promise.all([b, c]);
+    await wait(60);
+    expect(mounted).toEqual(["c1"]); // B's terminals were never put on screen
+    expect(td.shown).toBe("C");
+    expect(store.files.has("B")).toBe(false);
+    expect(errors).toEqual([]);
+  });
+
+  it("does not load a task that another was asked for after, while the task before it was still being saved", async () => {
+    const { dock, store, td } = setup();
+    await td.show("A", ["a1"]);
+    dock.edit(["a1", "a2"]);
+    const loads: string[] = [];
+    const load = store.load.bind(store);
+    store.load = (id) => { loads.push(id); return load(id); };
+    const saved = pause(store, "save", "A");
+    const b = td.show("B", ["b1"]); // waits for A's layout to be written
+    await wait(20);
+    const c = td.show("C", ["c1"]);
+    saved();
+    await Promise.all([b, c]);
+    expect(loads).toEqual(["C"]);
+    expect(dock.panels).toEqual(["c1"]);
+    expect(panelsOf(store, "A")).toEqual(["a1", "a2"]);
+  });
+
+  it("does not write a layout back when its task's delete starts while a just-started conversation is being placed", async () => {
+    const owners = new Map([["a1", "A"], ["b1", "B"], ["new", "A"]]);
+    const { store, td } = setup(owners);
+    await td.show("A", ["a1"]);
+    await td.show("B", ["b1"]);
+    const loaded = pause(store, "load", "A");
+    const placing = td.placeAgent("A", "new", () => {});
+    await wait(20); // A's layout has been read
+    td.drop("A"); // the delete starts; the backend removes the file
+    store.files.delete("A");
+    loaded();
+    await placing;
+    expect(store.files.has("A")).toBe(false);
+  });
+
+  it("does not write a layout back when its task's delete starts while a moved conversation is being recorded", async () => {
+    const owners = new Map([["a1", "A"], ["b1", "B"], ["c1", "C"]]);
+    const { dock, store, td } = setup(owners);
+    await td.show("A", ["a1"]);
+    await td.show("B", ["b1"]);
+    await td.show("C", ["c1"]);
+    dock.edit(["c1", "a1"]); // C's layout shows a1 too, so a move of a1 touches A's and B's files from here
+    await td.show("C", ["c1"]);
+    const loaded = pause(store, "load", "A");
+    owners.set("a1", "B");
+    const moving = td.moveAgent("a1", "B", ["A", "B", "C"]);
+    await wait(30); // A's layout has been read
+    td.drop("A");
+    store.files.delete("A");
+    loaded();
+    await moving;
+    expect(store.files.has("A")).toBe(false);
+    expect(JSON.parse(store.files.get("B")!).shifuPendingMoves).toEqual({ a1: true });
+    // A task already being deleted when the move starts is not read at all.
+    const loads: string[] = [];
+    const load = store.load.bind(store);
+    store.load = (id) => { loads.push(id); return load(id); };
+    td.drop("B");
+    await td.moveAgent("a1", "C", ["A", "B", "C"]);
+    expect(loads).toEqual([]);
   });
 
   it("opens a just-started conversation's tab in its task while that task is on screen, and saves it", async () => {
