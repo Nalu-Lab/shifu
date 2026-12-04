@@ -34,7 +34,6 @@ function terminalAppearance(theme: Theme) {
   };
 }
 
-/** A dockview panel holding one xterm.js bound to `tmux attach` for one agent. */
 /**
  * How long a press on underlined Codex text may wait to learn whether it is a file link (`holdPress`). The answer
  * normally takes a few milliseconds (two backend calls); the limit is for when it does not come (a first read of a
@@ -63,6 +62,7 @@ function mouseMoved(data: string): boolean {
   return !!m && (Number(m[1]) & 35) === 35;
 }
 
+/** A dockview panel holding one xterm.js bound to `tmux attach` for one agent. */
 export class TerminalPanel implements IContentRenderer {
   readonly element = document.createElement("div");
   private readonly banner = document.createElement("div");
