@@ -83,6 +83,78 @@ class RelinkTest(unittest.TestCase):
         self.assertEqual(self.read("Shifu.app/NOTE.md"), "[z](gone.md)\n")
         self.assertEqual(changed, 0)
 
+    def test_file_beside_the_package_does_not_count_as_shipped(self):
+        # The package is staged inside a build directory; a README next to it is not in the archive.
+        pkg = os.path.join(self.pkg, "stage")
+        os.makedirs(os.path.join(pkg, "docs"))
+        self.write("README.md", "# on the build host only\n")
+        self.write("stage/doc.md", "[back](../README.md)\n")
+        self.write("stage/docs/GUIDE.md", "[back](../../README.md) [doc](../doc.md)\n")
+        changed = rd.relink(pkg, REF, {"doc.md": "docs/doc.md", "docs/GUIDE.md": "docs/guides/GUIDE.md"})
+        self.assertEqual(self.read("stage/doc.md"), f"[back]({BLOB}/README.md)\n")
+        self.assertEqual(self.read("stage/docs/GUIDE.md"), f"[back]({BLOB}/README.md) [doc](../doc.md)\n")
+        self.assertEqual(changed, 2)
+
+    def test_package_given_through_a_symlink_or_with_dots_still_keeps_its_own_links(self):
+        link = os.path.join(self.pkg, "alias")
+        os.symlink(os.path.join(self.pkg, "docs"), link)
+        self.write("docs/GUIDE.md", "[StepFun](STEPFUN.md) [same](./images/../STEPFUN.md)\n")
+        changed = rd.relink(os.path.join(link, "images", ".."), REF, {"GUIDE.md": "docs/GUIDE.md"})
+        self.assertEqual(self.read("docs/GUIDE.md"), "[StepFun](STEPFUN.md) [same](./images/../STEPFUN.md)\n")
+        self.assertEqual(changed, 0)
+
+    def test_link_that_leaves_the_package_through_a_symlink_goes_to_github(self):
+        outside = tempfile.TemporaryDirectory()
+        self.addCleanup(outside.cleanup)
+        with open(os.path.join(outside.name, "NOTES.md"), "w", encoding="utf-8") as fh:
+            fh.write("# not shipped\n")
+        os.symlink(outside.name, os.path.join(self.pkg, "docs", "extra"))
+        out, changed = self.relink("docs/GUIDE.md", "[notes](extra/NOTES.md)\n")
+        self.assertEqual(out, f"[notes]({BLOB}/docs/extra/NOTES.md)\n")
+        self.assertEqual(changed, 1)
+
+    def test_link_climbing_above_the_repository_is_left_as_written(self):
+        text = "[up](../../elsewhere/README.md) [root](../README.md) [top](../../README.md#x)\n"
+        with self.assertLogs("relink-docs", level="WARNING") as logs:
+            out, changed = self.relink("docs/GUIDE.md", text)
+        self.assertEqual(out, f"[up](../../elsewhere/README.md) [root]({BLOB}/README.md) [top](../../README.md#x)\n")
+        self.assertNotIn(f"{REF}/..", out)
+        self.assertEqual(changed, 1)
+        self.assertEqual(len(logs.records), 2)
+        self.assertIn("docs/GUIDE.md", logs.output[0])
+
+    def test_four_backtick_fence_holds_a_three_backtick_one(self):
+        text = "[a](gone.md)\n\n````md\n```\n[b](gone.md)\n```\n[c](gone.md)\n````\n\n[d](gone.md) `[e](gone.md)`\n"
+        out, changed = self.relink("docs/GUIDE.md", text)
+        gone = f"{BLOB}/docs/gone.md"
+        self.assertEqual(out, f"[a]({gone})\n\n````md\n```\n[b](gone.md)\n```\n[c](gone.md)\n````\n\n[d]({gone}) `[e](gone.md)`\n")
+        self.assertEqual(changed, 2)
+
+    def test_tilde_fence_is_code_and_ends_only_at_tildes(self):
+        text = "~~~\n[a](gone.md)\n```\n[b](gone.md)\n~~~\n[c](gone.md)\n"
+        out, changed = self.relink("docs/GUIDE.md", text)
+        self.assertEqual(out, f"~~~\n[a](gone.md)\n```\n[b](gone.md)\n~~~\n[c]({BLOB}/docs/gone.md)\n")
+        self.assertEqual(changed, 1)
+
+    def test_fence_in_a_list_or_quote_and_one_never_closed(self):
+        text = "- step\n\n    ```sh\n    [a](gone.md)\n    ```\n\n> ```\n> [b](gone.md)\n> ```\n\n[c](gone.md)\n\n```\n[d](gone.md)\n"
+        out, changed = self.relink("docs/GUIDE.md", text)
+        self.assertEqual(out, text.replace("[c](gone.md)", f"[c]({BLOB}/docs/gone.md)"))
+        self.assertEqual(changed, 1)
+
+    def test_double_backtick_span_is_code_and_the_rest_of_the_file_is_still_prose(self):
+        text = "Write ``[a](gone.md) with a ` inside`` then [b](gone.md), ``` [c](gone.md) ``` and [d](gone.md).\n"
+        out, changed = self.relink("docs/GUIDE.md", text)
+        gone = f"{BLOB}/docs/gone.md"
+        self.assertEqual(out, f"Write ``[a](gone.md) with a ` inside`` then [b]({gone}), ``` [c](gone.md) ``` and [d]({gone}).\n")
+        self.assertEqual(changed, 2)
+
+    def test_backtick_without_a_partner_is_plain_text(self):
+        text = "A lone ` here, [a](gone.md).\n\nNext `paragraph` [b](gone.md) and `` unmatched [c](gone.md) `.\n"
+        out, changed = self.relink("docs/GUIDE.md", text)
+        self.assertEqual(out, text.replace("gone.md", f"{BLOB}/docs/gone.md"))
+        self.assertEqual(changed, 3)
+
 
 if __name__ == "__main__":
     unittest.main()
