@@ -81,7 +81,7 @@ import { WELCOME_GUIDE, shouldShowGuide, showGuide } from "./onboarding";
 import { ensurePermissionsChosen } from "./permissions";
 import { setSetupTabOpener, setupReady, showSetupChecklist } from "./setupcheck";
 import { startPtyBus } from "./ptybus";
-import { coalescingSync, latestWriter } from "./nav";
+import { beginNav, coalescingSync, isLatestNav, latestWriter } from "./nav";
 import { HIDDEN_ROLES_KEY, ROLES as ROLE_IDS, Sidebar, type Role } from "./sidebar";
 import { initialShownRoles, knownRoles } from "./roles";
 import { storedItem } from "./storedjson";
@@ -118,7 +118,7 @@ import {
   setWindowFocused,
   subscribe,
 } from "./store";
-import { type TaskFile, isOwnedDir, setupOnlyDirs, newTaskFolders, newTaskPreselect, ownershipKnown, ownTasks, runningMember, taskOfAgent } from "./tasks";
+import { isOwnedDir, setupOnlyDirs, newTaskFolders, newTaskPreselect, ownershipKnown, ownTasks, runningMember, taskOfAgent } from "./tasks";
 import { loadWaitingSeen, WAITING_SEEN_KEY } from "./waitingseen";
 
 const PINNED_TASKS_KEY = "shifu.pinnedTasks";
@@ -131,7 +131,7 @@ function loadPinnedTasks(storage: Pick<Storage, "getItem">): string[] {
     return [];
   }
 }
-import { Workspace } from "./workspace";
+import { type Place, Workspace } from "./workspace";
 import type { DockviewGroupPanel } from "dockview";
 
 async function main() {
@@ -220,6 +220,9 @@ async function main() {
    *  on screen. Navigation saves through here, and so does a launch that was overtaken: the backend made its new
    *  task current, and the selection on screen is saved over that again (#317). */
   const persistCurrent = latestWriter(taskSetCurrent, reportError);
+  /** Startup's own request for the view (nav.ts): the task open last time is restored unless the user already
+   *  asked for something else. */
+  const startup = beginNav();
   let showingTask: Promise<void> = Promise.resolve();
   /** Make `id` the current task: its layout (or its agents as tabs) replaces the one on screen. */
   const showTask = async (id: string) => {
@@ -241,77 +244,109 @@ async function main() {
     dismissWaitingFor(name);
     if (findAgent(name)?.exited) agentResume(name).catch(reportError);
   };
-  const openSidebarTask = async (id: string) => {
+  /** A click on a task (a request of its own), or the end of a flow that holds `nav`. */
+  const openSidebarTask = async (id: string, nav = beginNav()) => {
     await selectTask(id);
+    // A later request has the focus now; and the task may not be the one on screen (its switch was overtaken).
+    if (!isLatestNav(nav)) return;
     const task = getCurrentTask();
-    if (task?.id !== id) return;
+    if (task?.id !== id || workspace.shown !== id) return;
     const active = workspace.activeAgent();
     const worker = runningMember(task, getAgents(), active, getAgentOrder()[id]);
     if (worker && worker.name !== active) workspace.open(worker.name);
     const opened = workspace.activeAgent();
     if (opened) openedByUser(opened);
   };
-  const focusAgent = async (taskId: string, name: string) => {
+  /** A click on a conversation (a request of its own), or the end of a flow that holds `nav`. */
+  const focusAgent = async (taskId: string, name: string, nav = beginNav()) => {
     hideProgress();
     await selectTask(taskId);
-    workspace.open(name);
-    if (getCurrentId() === taskId && workspace.activeAgent() === name) openedByUser(name);
+    // Its tab opens only in its own task: when another task was picked meanwhile, that one is left alone (#317).
+    if (getCurrentId() !== taskId || workspace.shown !== taskId) return;
+    // Overtaken by a later request in the same task: the tab still opens, behind the one that request put in front.
+    const latest = isLatestNav(nav);
+    workspace.open(name, undefined, !latest);
+    if (latest && workspace.activeAgent() === name) openedByUser(name);
+  };
+  /** The end of a launch that request `nav` asked for: `agent` (if one started) now runs in task `taskId`.
+   *
+   *  Who may take the view and whose tab must still be opened are separate questions (#317). The view (the task on
+   *  screen, uncovering it from the progress page, the tab in front) goes to the launch only while its request is
+   *  still the latest, or while nothing is selected at all (the task the user was in was deleted meanwhile). When
+   *  it was overtaken, the selection on screen is saved again, because the backend may have made the new task
+   *  current. The tab is placed either way: opened in its task if that is on screen, else noted in that task's
+   *  layout for when the user returns. */
+  const landLaunch = async (nav: number, taskId: string, agent?: string | null, place?: Place) => {
+    if (isLatestNav(nav) || getCurrentId() === null) {
+      hideProgress();
+      await selectTask(taskId);
+    } else {
+      const here = getCurrentId();
+      if (here) void persistCurrent(here);
+    }
+    if (!agent) return;
+    const focus = () => isLatestNav(nav);
+    const opened = await workspace.ensureAgentTab(taskId, agent, { focus, place });
+    if (opened && focus() && workspace.activeAgent() === agent) openedByUser(agent);
   };
 
   // The setup checklist's Install / Sign In / browser setup: a terminal tab in the current task (or a new one).
   setSetupTabOpener(async (kind, action, label) => {
     // The task it was asked in, read once: the user may switch tasks while the folder is being prepared.
     const taskId = getCurrentId();
+    const nav = beginNav();
     await prepareLaunchDir(taskDir(taskId));
     const { file, agent } = await setupRun(kind, action, taskId, label);
     await syncAgents();
     await syncTasks();
     // The tab belongs to the task the terminal was added to (by membership), not to whatever is current now. If the
-    // user moved to another task while it started, it is neither opened there nor saved in that task's layout: it
-    // waits in its own task, and the selection on screen is saved again (the backend may have made a new task
-    // current). General timing of other flows is #317.
-    const here = getCurrentId();
-    if (here !== taskId) {
-      if (here) void persistCurrent(here);
-      return agent ?? null;
-    }
+    // user asked for something else while it started, it is neither opened where they are nor saved in that task's
+    // layout: it waits in its own task (`landLaunch`).
     const owner = agent ? taskOfAgent(file.tasks, agent)?.id : undefined;
-    if (owner && agent) await focusAgent(owner, agent);
+    if (owner && agent) await landLaunch(nav, owner, agent);
+    else if (!isLatestNav(nav)) {
+      const here = getCurrentId();
+      if (here) void persistCurrent(here);
+    }
     return agent ?? null;
   });
 
   const createTask = async (project: string, name: string, kind: string) => {
+    const nav = beginNav();
     // A role's folder is never offered, but one can still be picked by hand.
     await prepareLaunchDir(project);
-    const { file } = await taskNew(project, name, kind, pickArgs(pickFor(kind)));
+    const { file, agent } = await taskNew(project, name, kind, pickArgs(pickFor(kind)));
     dropPickedFolder(project);
     // The new agent has to be in the list before its task is shown, or the panel would be dropped as stale.
     await syncAgents();
     await syncTasks();
-    if (file.current) await showTask(file.current);
+    // The reply names the new task (it was current when the reply was made); the list itself was read again.
+    const made = (agent ? taskOfAgent(file.tasks, agent)?.id : undefined) ?? file.current;
+    if (made) await landLaunch(nav, made, agent);
   };
 
   /** The first-run guide's 开始: one task per ticked folder with `kind`, then the first one opened. A folder that
    *  fails is reported and the rest still go ahead. */
   const createTasks = async (projects: string[], kind: string): Promise<number> => {
+    const nav = beginNav();
     let first: string | null = null;
-    let last: TaskFile | null = null;
+    let made = false;
     for (const project of projects) {
       try {
         // The guide's Choose Folder… can be a role's folder too.
         await prepareLaunchDir(project);
         const { file } = await taskNew(project, "", kind, pickArgs(pickFor(kind)));
         first ??= file.current;
-        last = file;
+        made = true;
         dropPickedFolder(project);
       } catch (e) {
         reportError(e);
       }
     }
-    if (!last) return 0;
+    if (!made) return 0;
     await syncAgents();
     await syncTasks();
-    if (first) await showTask(first);
+    if (first) await landLaunch(nav, first);
     return projects.length;
   };
 
@@ -347,10 +382,16 @@ async function main() {
       requestNewTask(sidebar.newButton);
       return;
     }
+    const nav = beginNav();
     await prepareLaunchDir(taskDir(id));
     const { agent } = await taskAddAgent(id, kind, pickArgs(pickFor(kind)));
+    if (!agent) return void (await syncTasks());
+    // In the list before its tab is placed: a tab noted for a task the user left is opened from the list.
+    await syncAgents();
     await syncTasks();
-    if (agent && getCurrentId() === id) workspace.open(agent, { group, direction });
+    // Every conversation that started gets its tab in its task, also the earlier of two started in a row and one
+    // whose task the user left meanwhile; only the latest request's tab comes to the front (#317).
+    await workspace.ensureAgentTab(id, agent, { focus: () => isLatestNav(nav), place: { group, direction } });
   };
 
   /** Which agent each pinned role is (its model is remembered per agent, like everywhere else). Asked the first
@@ -359,16 +400,18 @@ async function main() {
     pm: { kindKey: "shifu.pmKind", dir: pmDir, open: pmOpen },
     daily: { kindKey: "shifu.dailyKind", dir: dailyDir, open: dailyOpen },
   };
-  const startRole = async (role: Role, kind: string) => {
+  /** `nav`: the request (the row's click, or the agent picked) it was started by. */
+  const startRole = async (role: Role, kind: string, nav: number) => {
     const { file, agent } = await ROLES[role].open(kind, pickArgs(pickFor(kind)));
     // A just-started agent has to be in the list before its task is shown, or its panel is dropped as stale.
     if (agent) await syncAgents();
     await syncTasks();
     const dir = await ROLES[role].dir();
     const task = file.tasks.find((t) => t.project === dir);
-    if (task) await selectTask(task.id);
+    if (task) await landLaunch(nav, task.id, agent);
   };
   const openRole = async (role: Role, anchor: HTMLElement) => {
+    const nav = beginNav();
     const dir = await ROLES[role].dir();
     // A lookup that failed at startup and works now: the sidebar learns the folder too.
     sidebar.setRoleDir(role, dir);
@@ -378,24 +421,26 @@ async function main() {
       // does the same. The role is known here, so it is refreshed directly. A failure is reported and the
       // conversation still opens.
       await roleRefresh(role).catch(reportError);
-      await openSidebarTask(running.id);
+      // A task or conversation picked while it refreshed keeps the view (#317).
+      if (isLatestNav(nav)) await openSidebarTask(running.id, nav);
       return;
     }
     // A saved agent that is gone (its agents.json entry removed, the CLI uninstalled) is asked for again.
     const kind = usableKind(getClis(), localStorage.getItem(ROLES[role].kindKey));
-    if (kind) return startRole(role, kind);
+    if (kind) return startRole(role, kind, nav);
     showAddAgentPopover(anchor, async (picked) => {
       localStorage.setItem(ROLES[role].kindKey, picked);
-      await startRole(role, picked);
+      await startRole(role, picked, beginNav());
     }, { agentsOnly: true });
   };
 
   const openBot = async (bot: ResidentBot, anchor: HTMLElement) => {
+    const clicked = beginNav();
     const existing = getTasks().find((task) => task.project === bot.dir);
-    if (existing?.agents.length) return focusAgent(existing.id, existing.agents[0]);
+    if (existing?.agents.length) return focusAgent(existing.id, existing.agents[0], clicked);
 
     const kindKey = botKindKey(bot.id);
-    const start = async (kind: string) => {
+    const start = async (kind: string, nav: number) => {
       const { file, agent } = await botOpen(bot.id, kind, pickArgs(pickFor(kind)));
       if (agent) await syncAgents();
       await syncTasks();
@@ -403,11 +448,11 @@ async function main() {
       const name = agent ?? task?.agents[0];
       if (!task || !name) throw new Error(tr(`无法打开${bot.name}的对话`, `Couldn't open ${bot.name}'s conversation`));
       localStorage.setItem(kindKey, kind);
-      await focusAgent(task.id, name);
+      await landLaunch(nav, task.id, name);
     };
     const kind = usableKind(getClis(), localStorage.getItem(kindKey));
-    if (kind) await start(kind);
-    else showAddAgentPopover(anchor, start, { agentsOnly: true });
+    if (kind) await start(kind, clicked);
+    else showAddAgentPopover(anchor, (picked) => start(picked, beginNav()), { agentsOnly: true });
   };
 
   const deleteTask = async (id: string) => {
@@ -477,7 +522,11 @@ async function main() {
     revealPath: (path) => void pathReveal(path).catch(reportError),
     deleteTask: (id) => void deleteTask(id),
     requestNewTask,
-    showProgress: () => showProgress(),
+    // The progress page is a request for the view too: a launch that finishes later does not close it.
+    showProgress: () => {
+      beginNav();
+      showProgress();
+    },
     openRole: (role, anchor) => {
       hideProgress();
       void openRole(role, anchor).catch(reportError);
@@ -688,7 +737,11 @@ async function main() {
       sidebar.setActive(name);
       setActiveAgent(name);
     },
-    selectTask,
+    // ⇧⌘T for a tab of another task is a request for the view.
+    selectTask: (id) => {
+      if (getCurrentId() !== id) beginNav();
+      return selectTask(id);
+    },
     endAgent,
     tabClosed: (message) => {
       undoMessage.textContent = message;
@@ -753,8 +806,9 @@ async function main() {
   };
   await listen<FullscreenInset>("fullscreen-inset", ({ payload }) => applyFullscreen(payload));
   fullscreenInset().then(applyFullscreen, reportError);
-  // The statusbar is already visible while restoring a task; its sidebar action must be ready first.
-  if (file.current) await showTask(file.current);
+  // The statusbar is already visible while restoring a task; its sidebar action must be ready first. So is the
+  // sidebar: a task picked there in that moment keeps the view (#317).
+  if (file.current && isLatestNav(startup)) await showTask(file.current);
   // A restored role task: its folder's instructions are brought up to date before anything new starts there.
   await prepareLaunchDir(taskDir(file.current));
   // First open: the one-screen guide (docs/ONBOARDING.md, 第 3 阶段). A failed read shows nothing. Only the

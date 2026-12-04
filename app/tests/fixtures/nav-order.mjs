@@ -56,7 +56,8 @@ async function start(browser, server, state) {
       state.agents.push(agent);
       return agent.name;
     };
-    const work = (cmd, args) => {
+    /** \`nth\`: which call of \`cmd\` this is, in the order they were made (a held-back one may finish later). */
+    const work = (cmd, args, nth) => {
       switch (cmd) {
         case "agents_list": return listed();
         case "tasks_load": return copy(state.file);
@@ -73,7 +74,7 @@ async function start(browser, server, state) {
         case "task_add_agent": {
           const owner = state.file.tasks.find((t) => t.id === args.id);
           if (!owner) throw "no task " + args.id;
-          const agent = launch(owner.project, "Added " + (made + 1));
+          const agent = launch(owner.project, "Added " + nth);
           owner.agents.push(agent);
           return { file: copy(state.file), agent };
         }
@@ -91,6 +92,7 @@ async function start(browser, server, state) {
           if (!state.file.tasks.some((t) => t.id === args.id)) throw "no task " + args.id;
           state.file.current = args.id;
           return copy(state.file);
+        case "role_refresh": return null;
         case "pm_dir": return "/h/pm";
         case "daily_dir": return "/h/daily";
         case "bots_dir": return "/h/bots";
@@ -105,15 +107,17 @@ async function start(browser, server, state) {
         case "guide_done_get": return true;
         case "fullscreen_inset": return { fullscreen: false, top: 0 };
         case "limits_get": return { antigravity: { groups: [], updated_at: 0, error: null } };
-        case "search_conversations": case "bot_list": case "models_list": case "task_goals_get": return [];
+        case "goals_get": return { files: [], agents: {} };
+        case "task_goals_get": return {};
+        case "search_conversations": case "bot_list": case "models_list": return [];
         default: return null;
       }
     };
     const { mockIPC } = await import("/node_modules/@tauri-apps/api/mocks.js");
     mockIPC(async (cmd, args) => {
-      (window.__calls[cmd] ??= []).push(args);
+      const nth = (window.__calls[cmd] ??= []).push(args);
       await gate(cmd, "before");
-      const reply = work(cmd, args);
+      const reply = work(cmd, args, nth);
       await gate(cmd, "after");
       return reply;
     }, { shouldMockEvents: true });
@@ -166,7 +170,16 @@ async function newTask(page, name) {
   await page.locator(".new-pop .text-input").fill(name);
   await page.locator(".new-pop").getByRole("button", { name: "Create" }).click();
 }
-const clickTask = (page, name) => page.locator(".projects").getByText(name, { exact: true }).first().click({ timeout: 5000 });
+const emitMenu = (page, item) => page.evaluate(`import("/node_modules/@tauri-apps/api/event.js").then(({ emit }) => emit("menu", "${item}"))`);
+/** ⌘T, then the first agent in the list. */
+async function addConversation(page) {
+  await emitMenu(page, "new");
+  await page.locator(".add-pop .agent-item").first().click({ timeout: 5000 });
+}
+const savedTabs = async (page, id) => Object.keys(JSON.parse((await layoutOf(page, id)) || '{"panels":{}}').panels);
+const loadedLayouts = (page) => page.evaluate("(window.__calls.layout_load ?? []).map((a) => a.taskId)");
+/** Clicks the task's row in the sidebar (a task with one conversation shows that conversation's row). */
+const clickTask = (page, id) => page.locator(`.task[data-task-id="${id}"] :is(.task-row, .row-task):visible`).first().click({ timeout: 5000 });
 
 const orig = () => ({ file: { current: "o", tasks: [task("o", "Orig", 1, ["claude-o", "claude-o2"])] },
   agents: [agentView("claude-o", "Orig work"), agentView("claude-o2", "Orig more")] });
@@ -208,10 +221,10 @@ scene("an agent list read before the watcher's newer one does not hide the conve
 scene("the saved current task ends as the one on screen, however the saves are delayed",
   { file: { current: "o", tasks: [task("o", "Orig", 1), task("b", "Bravo", 2), task("c", "Charlie", 3)] } }, async (page) => {
     await hold(page, "task_set_current");
-    await clickTask(page, "Bravo");
-    await clickTask(page, "Charlie");
-    await clickTask(page, "Bravo");
-    await clickTask(page, "Charlie");
+    await clickTask(page, "b");
+    await clickTask(page, "c");
+    await clickTask(page, "b");
+    await clickTask(page, "c");
     await parked(page, "task_set_current", 1); // one save at a time
     // Saves sent together could land in any order: let the newest waiting one go first, until none is left.
     for (let quiet = 0; quiet < 3;) {
@@ -225,3 +238,165 @@ scene("the saved current task ends as the one on screen, however the saves are d
     // Startup's own save, Bravo's first, then only the last: the ones between were replaced while they waited.
     expect(await page.evaluate("window.__calls.task_set_current.map((a) => a.id)")).toEqual(["o", "b", "c"]);
   });
+
+const three = (current = "o") => ({
+  file: { current, tasks: [task("o", "Orig", 1, ["claude-o", "claude-o2"]), task("b", "Bravo", 2, ["claude-b"], "/w/b"), task("c", "Charlie", 3, ["claude-c"], "/w/c"),
+    task("d", "Delta", 4, ["claude-d"], "/w/d")] },
+  agents: [agentView("claude-o", "Orig work"), agentView("claude-o2", "Orig more"), agentView("claude-b", "Bravo work", "/w/b"), agentView("claude-c", "Charlie work", "/w/c"),
+    agentView("claude-d", "Delta work", "/w/d")],
+});
+
+for (const [order, first] of [["finishing in order", 0], ["the second finishing first", 1]]) {
+  scene(`two conversations started in a row both get their tab, both are saved, and the later one stays in front (${order})`, orig(), async (page) => {
+    await expect.poll(() => tabs(page), { timeout: 5000 }).toEqual(["Orig work", "Orig more"]);
+    await hold(page, "task_add_agent");
+    await addConversation(page);
+    await parked(page, "task_add_agent", 1);
+    await addConversation(page);
+    await parked(page, "task_add_agent", 2);
+    await release(page, "task_add_agent", "before", first);
+    await expect.poll(() => tabs(page), { timeout: 5000 }).toHaveLength(3);
+    await release(page, "task_add_agent");
+    await expect.poll(() => tabs(page), { timeout: 5000 }).toEqual(expect.arrayContaining(["Added 1", "Added 2"]));
+    await settle(page, 900); // the layout's save delay
+    expect(await activeTab(page)).toBe("Added 2");
+    expect(await savedTabs(page, "o")).toEqual(expect.arrayContaining(["claude-o", "claude-o2", "claude-1", "claude-2"]));
+  });
+}
+
+scene("a conversation that finishes starting after the user left its task has its tab there on return", three(), async (page) => {
+  await expect.poll(() => tabs(page), { timeout: 5000 }).toContain("Orig work");
+  await hold(page, "task_add_agent");
+  await addConversation(page);
+  await parked(page, "task_add_agent", 1);
+  await clickTask(page, "b"); // saves Orig's layout, without the new tab
+  await expect.poll(() => tabs(page), { timeout: 5000 }).toEqual(["Bravo work"]);
+  await release(page, "task_add_agent");
+  await expect.poll(() => knownAgents(page), { timeout: 5000 }).toContain("claude-1");
+  await settle(page, 900);
+  expect(await tabs(page)).toEqual(["Bravo work"]); // not opened where the user is
+  expect(await layoutOf(page, "b")).not.toContain("claude-1");
+  await clickTask(page, "o");
+  await expect.poll(() => tabs(page), { timeout: 5000 }).toEqual(expect.arrayContaining(["Orig work", "Orig more", "Added 1"]));
+});
+
+scene("a conversation picked from search opens only in its own task, not in the task clicked right after", three("b"), async (page) => {
+  await expect.poll(() => tabs(page), { timeout: 5000 }).toEqual(["Bravo work"]);
+  await hold(page, "layout_load");
+  await page.locator(".side-search-input").fill("Orig more");
+  await page.locator(".search-row").first().click({ timeout: 5000 });
+  await parked(page, "layout_load", 1); // Orig's layout is on its way
+  await page.locator(".side-search-input").fill("");
+  await clickTask(page, "c");
+  await unhold(page, "layout_load");
+  await expect.poll(() => tabs(page), { timeout: 5000 }).toContain("Charlie work");
+  await settle(page, 900);
+  expect(await selected(page)).toBe("c");
+  expect(await tabs(page)).toEqual(["Charlie work"]);
+  expect(await layoutOf(page, "c")).not.toContain("claude-o");
+});
+
+scene("clicking three tasks in a row goes straight to the last: the one in between is never loaded or saved", three(), async (page) => {
+  await expect.poll(() => tabs(page), { timeout: 5000 }).toContain("Orig work");
+  await hold(page, "layout_load");
+  await clickTask(page, "b");
+  await parked(page, "layout_load", 1);
+  await clickTask(page, "c");
+  await clickTask(page, "d");
+  await unhold(page, "layout_load");
+  await expect.poll(() => tabs(page), { timeout: 5000 }).toEqual(["Delta work"]);
+  await settle(page, 900);
+  expect(await loadedLayouts(page)).toEqual(["o", "b", "d"]);
+  expect(await layoutOf(page, "c")).toBe("");
+  expect(await savedCurrent(page)).toBe("d");
+});
+
+scene("a task picked while the Project Manager's instructions refresh keeps the view",
+  { file: { current: "x", tasks: [task("w", "Mine", 2), task("pm", "Project Manager", 1, ["claude-pm"], "/h/pm"), task("x", "Other", 3, [], "/w/other")] },
+    agents: [agentView("claude-pm", "Status report", "/h/pm")], roles: { shown: ["pm"], present: ["pm"] } }, async (page) => {
+    await hold(page, "role_refresh");
+    await page.locator(".resident-section").getByLabel("Project Manager", { exact: true }).first().click({ timeout: 5000 });
+    await parked(page, "role_refresh", 1);
+    await clickTask(page, "w");
+    await unhold(page, "role_refresh");
+    await settle(page, 900);
+    expect(await selected(page)).toBe("w");
+    expect(await tabs(page)).toEqual([]);
+    expect(await page.evaluate("window.__calls.task_set_current.map((a) => a.id)")).not.toContain("pm");
+    expect(await savedCurrent(page)).toBe("w");
+  });
+
+scene("a new task that finishes starting after the user picked another task leaves them there, saved as current, with its tab ready", three(), async (page) => {
+  await expect.poll(() => tabs(page), { timeout: 5000 }).toContain("Orig work");
+  await hold(page, "task_new");
+  await newTask(page, "Alpha");
+  await parked(page, "task_new", 1);
+  await clickTask(page, "b");
+  await expect.poll(() => tabs(page), { timeout: 5000 }).toEqual(["Bravo work"]);
+  await release(page, "task_new"); // the backend makes the new task current
+  await expect.poll(() => sidebarText(page), { timeout: 5000 }).toContain("Alpha");
+  await settle(page);
+  expect(await selected(page)).toBe("b");
+  expect(await tabs(page)).toEqual(["Bravo work"]);
+  expect(await savedCurrent(page)).toBe("b"); // the selection on screen was saved over it again
+  await clickTask(page, "t1");
+  await expect.poll(() => tabs(page), { timeout: 5000 }).toEqual(["Alpha work"]);
+});
+
+scene("two new tasks asked for in a row end on the second, also when it finishes first", orig(), async (page) => {
+  await hold(page, "task_new");
+  await newTask(page, "Alpha");
+  await parked(page, "task_new", 1);
+  await newTask(page, "Beta");
+  await parked(page, "task_new", 2);
+  await release(page, "task_new", "before", 1);
+  await expect.poll(() => tabs(page), { timeout: 5000 }).toEqual(["Beta work"]);
+  await release(page, "task_new");
+  await expect.poll(() => sidebarText(page), { timeout: 5000 }).toContain("Alpha");
+  await settle(page);
+  expect(await tabs(page)).toEqual(["Beta work"]);
+  const beta = await selected(page);
+  expect(await page.evaluate((id) => window.__state.file.tasks.find((t) => t.id === id).name, beta)).toBe("Beta");
+  expect(await savedCurrent(page)).toBe(beta);
+});
+
+scene("a new task asked for from the progress page is shown when it has started; the page opened after asking stays", orig(), async (page) => {
+  const progressRow = page.locator(".sidebar .nav-row", { hasText: "Progress" });
+  await progressRow.click({ timeout: 5000 });
+  await page.locator(".sidebar .nav-row.active").waitFor({ timeout: 5000 });
+  await newTask(page, "Alpha");
+  await expect.poll(() => tabs(page), { timeout: 5000 }).toEqual(["Alpha work"]);
+  expect(await page.locator(".sidebar .nav-row.active").count()).toBe(0); // the new task is not left under the page
+  // The other way round: the progress page opened while the next task is still starting.
+  await hold(page, "task_new");
+  await newTask(page, "Beta");
+  await parked(page, "task_new", 1);
+  await progressRow.click({ timeout: 5000 });
+  await release(page, "task_new");
+  await expect.poll(() => sidebarText(page), { timeout: 5000 }).toContain("Beta");
+  await settle(page);
+  expect(await page.locator(".sidebar .nav-row.active").count()).toBe(1);
+  expect(await page.evaluate((id) => window.__state.file.tasks.find((t) => t.id === id).name, await selected(page))).toBe("Alpha");
+});
+
+scene("reopening a closed tab of another task does not put it into the task picked meanwhile", three(), async (page) => {
+  await expect.poll(() => tabs(page), { timeout: 5000 }).toEqual(["Orig work", "Orig more"]);
+  const closed = await activeTab(page);
+  await emitMenu(page, "close");
+  await expect.poll(() => tabs(page), { timeout: 5000 }).toHaveLength(1);
+  await clickTask(page, "b");
+  await expect.poll(() => tabs(page), { timeout: 5000 }).toEqual(["Bravo work"]);
+  await hold(page, "layout_load");
+  await emitMenu(page, "reopen-closed"); // goes back to Orig first
+  await parked(page, "layout_load", 1);
+  await clickTask(page, "c");
+  await unhold(page, "layout_load");
+  await expect.poll(() => tabs(page), { timeout: 5000 }).toContain("Charlie work");
+  await settle(page, 900);
+  expect(await tabs(page)).toEqual(["Charlie work"]);
+  expect(await layoutOf(page, "c")).not.toContain("claude-o");
+  // The tab is still ready to reopen, in its own task.
+  await emitMenu(page, "reopen-closed");
+  await expect.poll(() => tabs(page), { timeout: 5000 }).toContain(closed);
+  expect(await selected(page)).toBe("o");
+});

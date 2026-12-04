@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { coalescingSync, latestWriter } from "./nav";
+import { beginNav, coalescingSync, isLatestNav, latestWriter } from "./nav";
 
 const tick = () => new Promise<void>((resolve) => setTimeout(resolve, 0));
 
@@ -127,5 +127,15 @@ describe("saving which task is current (#317)", () => {
     expect(written).toEqual(["b"]);
     await persist("c");
     expect(written).toEqual(["b", "c"]);
+  });
+});
+
+describe("which request the window follows (#317)", () => {
+  it("gives the last word to the latest request", () => {
+    const first = beginNav();
+    expect(isLatestNav(first)).toBe(true);
+    const second = beginNav();
+    expect(isLatestNav(first)).toBe(false);
+    expect(isLatestNav(second)).toBe(true);
   });
 });

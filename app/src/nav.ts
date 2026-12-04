@@ -48,3 +48,13 @@ export function latestWriter<T>(write: (value: T) => Promise<unknown>, failed: (
     return (writing ??= drain());
   };
 }
+
+/** Which request the window follows. Every request of the user that implies a selection takes a ticket
+ *  (`beginNav`): a click on a task, conversation, pinned role, bot, search result or the progress page, New Task,
+ *  the guide's Start, a setup terminal, ⌘T, reopening a closed tab of another task. A flow that finishes later
+ *  asks `isLatestNav` before it switches the task on screen, uncovers the task area or takes the focus: a later
+ *  request has the last word on those. Nothing else depends on the ticket: the tab of a conversation that was
+ *  started is opened and saved whoever holds it (workspace.ts `ensureAgentTab`). */
+let latestNav = 0;
+export const beginNav = (): number => ++latestNav;
+export const isLatestNav = (ticket: number): boolean => ticket === latestNav;
