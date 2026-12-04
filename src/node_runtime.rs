@@ -14,7 +14,9 @@
 //!   install or update; nothing else in the runtime is touched. `~/.shifu/runtime/node` is a symlink to the version
 //!   in use, switched with one rename on update. Agents go into `~/.shifu/runtime/npm-global` (`npm install -g --prefix`).
 //!   No sudo, and nothing outside `~/.shifu/runtime` is touched: not `/usr/local`, Homebrew or the user's npm config.
-//!   Removing takes only what Shifu made there, and a runtime folder that is a symlink is refused.
+//!   Removing takes only what Shifu made there, and a runtime folder that is a symlink is refused. A file or folder
+//!   named `node` there that is not Shifu's link is never replaced or removed.
+//! - **Downloads:** curl ignores the person's `~/.curlrc`, speaks only HTTPS, and is bounded in time and size.
 //! - **Lock:** `~/.shifu/.node-runtime.lock`, outside the folder removal deletes and never unlinked, so install,
 //!   update and remove always queue on the same file.
 //! - **Its own options:** Shifu runs its Node (the version check) and its npm (the line that installs an agent)
@@ -42,6 +44,12 @@ pub const STEPFUN_PI_INSTALL: &str =
 pub const DOWNLOAD_PAGE: &str = "https://nodejs.org/en/download";
 /// Free space wanted before a download: the tarball (~50 MB) and the unpacked folder (~200 MB), with room to spare.
 pub const MIN_FREE: u64 = 600 * 1024 * 1024;
+/// The most a tarball may weigh (they are ~50 MB): a server sending more is cut off.
+const MAX_TARBALL: u64 = 512 * 1024 * 1024;
+/// The most `index.json` or `SHASUMS256.txt` may weigh.
+const MAX_TEXT: u64 = 16 * 1024 * 1024;
+/// How long the tarball may take in all, in seconds; a stalled download ends after a minute (`--speed-time`).
+const MAX_DOWNLOAD_SECS: u64 = 2 * 60 * 60;
 /// The oldest Node the agents and the browser runtime accept.
 const MIN_MAJOR: u32 = 20;
 
@@ -407,8 +415,12 @@ fn io_failure(what: &str, e: std::io::Error) -> Failure {
     if is_disk_full(&e) { Failure::DiskFull } else { Failure::Other(format!("{what}: {e}")) }
 }
 
+/// curl without the person's `~/.curlrc` (`-q`, which curl only takes as its first argument): a proxy, output file
+/// or protocol set there would change what Shifu downloads and from where.
 fn curl() -> Command {
-    Command::new(if Path::new("/usr/bin/curl").is_file() { "/usr/bin/curl" } else { "curl" })
+    let mut cmd = Command::new(if Path::new("/usr/bin/curl").is_file() { "/usr/bin/curl" } else { "curl" });
+    cmd.arg("-q");
+    cmd
 }
 
 /// curl's exit codes for a network that is not there (no DNS, no connection, a timeout, TLS cut off).
@@ -424,12 +436,13 @@ fn curl_failure(code: Option<i32>, stderr: &str, url: &str, dir: &Path, min_free
     }
 }
 
-/// Downloads `url` into `out`, failing on HTTP errors and on a download that stalls for a minute.
-fn download(opts: &Options, url: &str, out: &Path) -> Result<(), Failure> {
+/// The curl that downloads `url` into `out`: bounded in time and size.
+fn download_command(opts: &Options, url: &str, out: &Path) -> Result<Command, Failure> {
     let proto = opts.source.proto()?;
     let mut cmd = curl();
     cmd.args(["--fail", "--location", "--show-error", "--proto", proto, "--proto-redir", proto])
         .args(["--connect-timeout", "20", "--speed-limit", "1024", "--speed-time", "60"])
+        .args(["--max-time", &MAX_DOWNLOAD_SECS.to_string(), "--max-filesize", &MAX_TARBALL.to_string()])
         .arg(if opts.progress { "--progress-bar" } else { "--silent" })
         .arg("--output")
         .arg(out)
@@ -437,6 +450,13 @@ fn download(opts: &Options, url: &str, out: &Path) -> Result<(), Failure> {
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(if opts.progress { Stdio::inherit() } else { Stdio::piped() });
+    Ok(cmd)
+}
+
+/// Downloads `url` into `out`, failing on HTTP errors, on a download that stalls for a minute and on one that is
+/// larger or slower than any Node tarball.
+fn download(opts: &Options, url: &str, out: &Path) -> Result<(), Failure> {
+    let mut cmd = download_command(opts, url, out)?;
     let child = cmd.spawn().map_err(|e| Failure::Other(format!("curl: {e}")))?;
     let output = child.wait_with_output().map_err(|e| Failure::Other(format!("curl: {e}")))?;
     if output.status.success() {
@@ -446,15 +466,21 @@ fn download(opts: &Options, url: &str, out: &Path) -> Result<(), Failure> {
     Err(curl_failure(output.status.code(), &String::from_utf8_lossy(&output.stderr), url, dir, opts.min_free))
 }
 
-/// A small text file (index.json, SHASUMS256.txt) from `opts.checksums`, that is nodejs.org.
-fn fetch_text(opts: &Options, url: &str) -> Result<String, Failure> {
+/// The curl that prints `url`, read from `opts.checksums`: bounded in time and size.
+fn fetch_command(opts: &Options, url: &str) -> Result<Command, Failure> {
     let proto = opts.checksums.proto()?;
     let mut cmd = curl();
     cmd.args(["--fail", "--location", "--silent", "--show-error", "--proto", proto, "--proto-redir", proto])
-        .args(["--connect-timeout", "20", "--max-time", "120"])
+        .args(["--connect-timeout", "20", "--max-time", "120", "--max-filesize", &MAX_TEXT.to_string()])
         .arg(url)
         .stdin(Stdio::null());
-    let limits = crate::subprocess::Limits { timeout: Duration::from_secs(150), max_bytes: 16 * 1024 * 1024, own_group: true };
+    Ok(cmd)
+}
+
+/// A small text file (index.json, SHASUMS256.txt) from `opts.checksums`, that is nodejs.org.
+fn fetch_text(opts: &Options, url: &str) -> Result<String, Failure> {
+    let mut cmd = fetch_command(opts, url)?;
+    let limits = crate::subprocess::Limits { timeout: Duration::from_secs(150), max_bytes: MAX_TEXT as usize, own_group: true };
     let out = crate::subprocess::run(&mut cmd, &limits).map_err(|e| Failure::Other(format!("curl: {e}")))?;
     match out.status {
         Some(s) if s.success() && !out.stdout_truncated => String::from_utf8(out.stdout).map_err(|_| Failure::Other(format!("{url}: not text"))),
@@ -518,6 +544,20 @@ fn node_says(node: &Path) -> Option<String> {
     out.status.success().then(|| String::from_utf8_lossy(&out.stdout).trim().to_string())
 }
 
+/// `node` in the runtime folder is Shifu's to point at a version: not there yet, or the symlink Shifu made. A file
+/// or folder by that name is someone else's and is left as it is (`remove` leaves it too).
+fn link_is_free(layout: &Layout) -> Result<(), Failure> {
+    let link = layout.node_link();
+    match fs::symlink_metadata(&link) {
+        Ok(m) if !m.file_type().is_symlink() => Err(Failure::Other(crate::trf!(
+            "{} 是文件或目录，不是 Shifu 建的链接；没有动它。把它移走后再试。",
+            "{} is a file or a folder, not the link Shifu makes; it was left alone. Move it away and try again.",
+            link.display()
+        ))),
+        _ => Ok(()),
+    }
+}
+
 /// Temporary folders a crashed run left behind.
 fn clear_leftovers(layout: &Layout) {
     for entry in fs::read_dir(&layout.root).into_iter().flatten().flatten() {
@@ -536,6 +576,8 @@ fn install_version(layout: &Layout, opts: &Options, version: &str) -> Result<(),
     if parse_version(version).is_none() {
         return Err(Failure::Other(format!("{version} is not a Node.js version")));
     }
+    // Before anything is downloaded: `node` must be free for the link made at the end.
+    link_is_free(layout)?;
     let target = layout.version_dir(version);
     if !layout.runs(version) {
         if free_bytes(&layout.root).is_some_and(|free| free < opts.min_free) {
@@ -614,6 +656,10 @@ fn install_version(layout: &Layout, opts: &Options, version: &str) -> Result<(),
     let link = layout.root.join(format!(".tmp-link-{}", std::process::id()));
     let _ = fs::remove_file(&link);
     std::os::unix::fs::symlink(format!("node-{version}"), &link).map_err(|e| io_failure("symlink", e))?;
+    // A rename would silently replace a file by that name.
+    link_is_free(layout).inspect_err(|_| {
+        let _ = fs::remove_file(&link);
+    })?;
     fs::rename(&link, layout.node_link()).map_err(|e| {
         let _ = fs::remove_file(&link);
         io_failure("rename", e)
@@ -1225,6 +1271,76 @@ mod tests {
         assert!(out.status.success(), "{line}: {}", String::from_utf8_lossy(&out.stderr));
         assert!(fs::read_to_string(&ran).unwrap().contains("@openai/codex"));
         fs::remove_dir_all(&work).unwrap();
+    }
+
+    #[test]
+    fn a_curlrc_in_the_users_home_does_not_change_what_is_downloaded() {
+        let work = temp("curlrc");
+        let fixture = Fixture::start();
+        fixture.serve("/index.json", b"[]".to_vec());
+        fixture.serve("/big.tar.gz", b"tarball".to_vec());
+        // A ~/.curlrc sending everything through a proxy that is not there.
+        let closed = TcpListener::bind("127.0.0.1:0").unwrap();
+        let home = work.join("home");
+        fs::create_dir_all(&home).unwrap();
+        fs::write(home.join(".curlrc"), format!("proxy = \"http://127.0.0.1:{}\"\n", closed.local_addr().unwrap().port())).unwrap();
+        drop(closed);
+        let opts = fixture.options();
+        let at_home = |mut cmd: Command| cmd.env("HOME", &home).env_remove("CURL_HOME").env_remove("XDG_CONFIG_HOME").output().unwrap();
+        let text = at_home(fetch_command(&opts, &format!("{}/index.json", fixture.base)).unwrap());
+        assert!(text.status.success(), "{}", String::from_utf8_lossy(&text.stderr));
+        assert_eq!(text.stdout, b"[]");
+        let out = work.join("big.tar.gz");
+        let got = at_home(download_command(&opts, &format!("{}/big.tar.gz", fixture.base), &out).unwrap());
+        assert!(got.status.success(), "{}", String::from_utf8_lossy(&got.stderr));
+        assert_eq!(fs::read(&out).unwrap(), b"tarball");
+        fs::remove_dir_all(&work).unwrap();
+    }
+
+    #[test]
+    fn downloads_are_bounded_in_time_and_size() {
+        let opts = Options { source: Source::official(), checksums: Source::official(), platform: DARWIN_ARM64, min_free: 0, progress: false };
+        let args = |cmd: Command| cmd.get_args().map(|a| a.to_string_lossy().into_owned()).collect::<Vec<_>>();
+        let after = |args: &[String], flag: &str| args.iter().position(|a| a == flag).map(|i| args[i + 1].parse::<u64>().unwrap());
+        let tarball = args(download_command(&opts, "https://nodejs.org/dist/x.tar.gz", Path::new("/tmp/x")).unwrap());
+        let text = args(fetch_command(&opts, "https://nodejs.org/dist/index.json").unwrap());
+        for args in [&tarball, &text] {
+            assert_eq!(args[0], "-q", "curl only takes -q first: {args:?}");
+            assert!(after(args, "--max-time").is_some_and(|secs| secs > 0), "{args:?}");
+            assert!(after(args, "--connect-timeout").is_some_and(|secs| secs > 0), "{args:?}");
+        }
+        // Room for a real tarball (~50 MB), not for anything a server cares to send.
+        assert!(after(&tarball, "--max-filesize").is_some_and(|bytes| (100 << 20..=1 << 30).contains(&bytes)), "{tarball:?}");
+        assert!(after(&text, "--max-filesize").is_some_and(|bytes| bytes <= 16 << 20), "{text:?}");
+    }
+
+    #[test]
+    fn a_file_or_folder_named_node_is_not_overwritten_by_install() {
+        for (i, folder) in [true, false].into_iter().enumerate() {
+            let work = temp(&format!("plain-node-install-{i}"));
+            let fixture = Fixture::start();
+            fixture.release(&work, VERSION, None);
+            let layout = Layout::for_home(work.join("home"));
+            fs::create_dir_all(&layout.root).unwrap();
+            if folder {
+                fs::create_dir_all(layout.node_link().join("bin")).unwrap();
+                fs::write(layout.node_link().join("bin/mine"), "x").unwrap();
+            } else {
+                fs::write(layout.node_link(), "mine").unwrap();
+            }
+            for verb in [install, update] {
+                let err = verb(&layout, &fixture.options()).unwrap_err();
+                assert!(matches!(&err, Failure::Other(m) if m.contains(&*layout.node_link().to_string_lossy())), "{err:?}");
+                assert_eq!(entries(&layout.root), ["node"], "nothing was unpacked beside it");
+                assert!(if folder { layout.node_link().join("bin/mine").is_file() } else { fs::read_to_string(layout.node_link()).unwrap() == "mine" });
+            }
+            assert!(!fixture.hits.lock().unwrap().iter().any(|p| p.ends_with(".tar.gz")), "refused before the download");
+            // Moved away, Shifu's Node installs.
+            fs::rename(layout.node_link(), work.join("moved")).unwrap();
+            assert!(install(&layout, &fixture.options()).unwrap().changed);
+            assert_eq!(layout.version().as_deref(), Some(VERSION));
+            fs::remove_dir_all(&work).unwrap();
+        }
     }
 
     #[test]
