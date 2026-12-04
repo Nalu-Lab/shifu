@@ -91,6 +91,7 @@ describe("installed agents", () => {
     expect(installed.find((a) => a.kind === "mybot")?.name).toBe("My Bot");
     expect(defaultKind({ ...r, agents: r.agents.map((a) => (a.kind === "codex" ? { ...a, path: null } : a)) }, "claude")).toBe("aider");
     expect(markFor("aider")).toBe("plain");
+    expect(markFor("minimax-code")).toBe("minimax-code");
     expect(markFor("codex")).toBe("codex");
   });
 

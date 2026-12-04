@@ -6,16 +6,18 @@
  *  The marks belong to Anthropic, OpenAI, Tencent, Moonshot AI and Google. */
 import type { Vendor } from "./limits";
 
+// MiniMax Code web app icon: https://agent.minimax.io/assets/logo/favicon_v2.png?v=7
+const minimaxIcon = new URL("./assets/minimax-code.png", import.meta.url).href;
 const antigravityIcon = new URL("./assets/antigravity.svg", import.meta.url).href;
 
 /** Agents with a mark: the two with usage limits, plus CodeBuddy and Kimi. */
-export type Mark = Vendor | "codebuddy" | "kimi" | "antigravity" | "stepfun" | "qwen" | "opencode" | "pi" | "gemini" | "terminal" | "plain";
+export type Mark = Vendor | "codebuddy" | "kimi" | "antigravity" | "stepfun" | "qwen" | "opencode" | "pi" | "gemini" | "terminal" | "minimax-code" | "plain";
 
 /** Bar colours: Claude's orange, the blue of the Codex cloud. */
-export const VENDOR_COLORS: Record<Mark, string> = { claude: "#d97757", codex: "#5560f6", codebuddy: "currentColor", kimi: "#000", antigravity: "currentColor", stepfun: "currentColor", qwen: "currentColor", opencode: "currentColor", pi: "currentColor", gemini: "currentColor", terminal: "currentColor", plain: "currentColor" };
-const VIEWBOX: Record<Mark, string> = { claude: "0 0 24 24", codex: "0 0 12 12", codebuddy: "0 0 12 12", kimi: "0 0 12 12", antigravity: "0 0 16 16", stepfun: "0 0 12 12", qwen: "0 0 12 12", opencode: "0 0 12 12", pi: "0 0 12 12", gemini: "0 0 12 12", terminal: "0 0 12 12", plain: "0 0 12 12" };
+export const VENDOR_COLORS: Record<Mark, string> = { claude: "#d97757", codex: "#5560f6", codebuddy: "currentColor", kimi: "#000", antigravity: "currentColor", stepfun: "currentColor", qwen: "currentColor", opencode: "currentColor", pi: "currentColor", gemini: "currentColor", terminal: "currentColor", "minimax-code": "currentColor", plain: "currentColor" };
+const VIEWBOX: Record<Mark, string> = { claude: "0 0 24 24", codex: "0 0 12 12", codebuddy: "0 0 12 12", kimi: "0 0 12 12", antigravity: "0 0 16 16", stepfun: "0 0 12 12", qwen: "0 0 12 12", opencode: "0 0 12 12", pi: "0 0 12 12", gemini: "0 0 12 12", terminal: "0 0 12 12", "minimax-code": "0 0 16 16", plain: "0 0 12 12" };
 
-const PATHS: Record<Exclude<Mark, "antigravity">, string> = {
+const PATHS: Record<Exclude<Mark, "antigravity" | "minimax-code">, string> = {
   // A neutral ring for agents without a mark of their own (extra plain agents, the user's agents.json).
   plain: "M6 1.5a4.5 4.5 0 1 0 0 9 4.5 4.5 0 0 0 0-9zm0 1.5a3 3 0 1 1 0 6 3 3 0 0 1 0-6z",
   terminal: "M2.2 2.8L5.4 6l-3.2 3.2.85.85L7.1 6 3.05 1.95zM6.8 9h3.4v1.2H6.8z",
@@ -42,9 +44,9 @@ export function vendorIcon(vendor: Mark, className = "limit-icon"): SVGSVGElemen
   svg.setAttribute("viewBox", VIEWBOX[vendor]);
   svg.setAttribute("class", className);
   svg.setAttribute("aria-hidden", "true");
-  if (vendor === "antigravity") {
+  if (vendor === "antigravity" || vendor === "minimax-code") {
     const image = document.createElementNS(ns, "image");
-    image.setAttribute("href", antigravityIcon);
+    image.setAttribute("href", vendor === "minimax-code" ? minimaxIcon : antigravityIcon);
     image.setAttribute("width", "16");
     image.setAttribute("height", "16");
     svg.append(image);
