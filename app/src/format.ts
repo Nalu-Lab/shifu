@@ -53,6 +53,9 @@ export interface AgentView {
     receipt?: { id: string; evidence: string; sha256: string } | null;
   } | null;
   progress_error?: string | null;
+  /** Messages from other conversations queued for it for over a minute: how many, when the oldest was queued
+   *  (Unix seconds) and why delivery holds them, already in the window's language. Absent when none wait. */
+  held?: { count: number; since: number; reason: string } | null;
   mark?: Mark;
 }
 
@@ -203,6 +206,15 @@ export function ageText(secs: number): string {
   if (secs < 3600) return tr(`${Math.floor(secs / 60)} 分钟`, `${Math.floor(secs / 60)}m`);
   if (secs < 86400) return tr(`${Math.floor(secs / 3600)} 小时`, `${Math.floor(secs / 3600)}h`);
   return tr(`${Math.floor(secs / 86400)} 天`, `${Math.floor(secs / 86400)}d`);
+}
+
+/** What a row says about messages held in its queue ("1 条消息已等 3 分钟：…"); empty when none are. */
+export function heldText(agent: Pick<AgentView, "held">, nowSecs: number): string {
+  const held = agent.held;
+  if (!held || held.count < 1) return "";
+  // Held queues are reported after a minute; a clock slightly behind must not read "just now".
+  const age = ageText(Math.max(60, nowSecs - held.since));
+  return tr(`${held.count} 条消息已等 ${age}：${held.reason}`, `${held.count} ${held.count === 1 ? "message" : "messages"} waiting ${age}: ${held.reason}`);
 }
 
 export function statusLine(agent: AgentView, nowSecs: number): string {

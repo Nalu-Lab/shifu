@@ -5,7 +5,7 @@ import { progressSummary } from "./supervision";
 import { getPanelData } from "dockview";
 import { AGENT_MIME, appName, searchConversations, type BotId, type BotProfile, type ResidentBot } from "./api";
 import { findAgents, type Found, highlight, type Hit } from "./search";
-import { type AgentView, agentLabel, ageText, displayKey, statusHint, statusLabel, statusLine } from "./format";
+import { type AgentView, agentLabel, ageText, displayKey, heldText, statusHint, statusLabel, statusLine } from "./format";
 import { type Mark, vendorIcon } from "./vendoricons";
 import { type MenuItem, showMenu } from "./menu";
 import { type Notice, withNotice } from "./attacherror";
@@ -184,6 +184,8 @@ const chevron =
   '<svg width="10" height="10" viewBox="0 0 10 10" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"><path d="M3 2l3 3-3 3"/></svg>';
 const cross =
   '<svg width="12" height="12" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" aria-hidden="true"><path d="M3 3l6 6M9 3l-6 6"/></svg>';
+const envelope =
+  '<svg width="12" height="12" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="1.5" y="2.5" width="9" height="7" rx="1"/><path d="M1.8 3.2L6 6.5l4.2-3.3"/></svg>';
 const plus =
   '<svg width="12" height="12" viewBox="0 0 14 14" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"><path d="M7 2.5v9M2.5 7h9"/></svg>';
 
@@ -204,6 +206,9 @@ class Row {
   readonly name = el("span", "row-name");
   private readonly dot = el("span", "dot");
   private readonly mark = el("span", "row-mark-box");
+  /** Messages from other conversations still queued for this one; hidden when none are held. */
+  private readonly held = el("span", "row-held");
+  private readonly heldCount = el("span", "row-held-count");
   private readonly stateRight = el("span", "row-state");
   private readonly where = el("span", "row-where");
   private readonly state = el("span", "row-state");
@@ -220,7 +225,11 @@ class Row {
     this.element.draggable = !taskHooks;
     this.element.dataset.agent = agentName;
     const head = el("div", "row-head");
-    head.append(this.dot, this.mark, this.name, this.stateRight);
+    this.held.innerHTML = envelope;
+    this.held.append(this.heldCount);
+    this.held.setAttribute("role", "img");
+    this.held.hidden = true;
+    head.append(this.dot, this.mark, this.name, this.held, this.stateRight);
     this.sub.append(this.where, this.state);
     this.element.append(head, this.session, this.sub, this.message);
     this.element.classList.toggle("row-task", !!taskHooks);
@@ -314,7 +323,12 @@ class Row {
     const hint = statusHint(status);
     const memory = agentMemory(agent.name);
     const head = memory ? `${agent.name}  ${tr(`内存 ${memory}`, `Memory ${memory}`)}` : agent.name;
-    this.element.title = hint ? `${head}\n${statusLabel(status)}${tr("：", ": ")}${hint}` : head;
+    const held = heldText(agent, now);
+    this.held.hidden = !held;
+    this.held.title = held;
+    this.held.setAttribute("aria-label", held);
+    this.heldCount.textContent = (agent.held?.count ?? 0) > 1 ? String(agent.held?.count) : "";
+    this.element.title = [head, hint && `${statusLabel(status)}${tr("：", ": ")}${hint}`, held].filter(Boolean).join("\n");
     this.where.textContent = agent.branch ? `${agent.dir_name}  ${agent.branch}` : agent.dir_name;
     this.where.title = agent.cwd;
     this.state.textContent = statusLine(agent, now);

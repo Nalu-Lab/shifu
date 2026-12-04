@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
-import { ageText, agentLabel, displayKey, needsYou, shortPath, sortAgents, statusHint, statusLabel, statusLine, viewKey, waitingFor, type AgentView, type Mark, type Status } from "./format";
+import { setChinese } from "./i18n";
+import { ageText, agentLabel, displayKey, heldText, needsYou, shortPath, sortAgents, statusHint, statusLabel, statusLine, viewKey, waitingFor, type AgentView, type Mark, type Status } from "./format";
 
 function agent(name: string, status: Status, since: number, mark?: Mark, title: string | null = null, last: string | null = null): AgentView {
   return {
@@ -31,6 +32,37 @@ describe("ageText", () => {
 
   it("treats a clock that is slightly behind as just now", () => {
     expect(ageText(-5)).toBe("刚刚");
+  });
+});
+
+describe("heldText", () => {
+  const reason = "输入框里有草稿，或 Shifu 无法识别输入框";
+
+  it("says how many messages wait, for how long and why", () => {
+    const row = { ...agent("a", "idle", 0), held: { count: 1, since: 1000, reason } };
+    expect(heldText(row, 1000 + 185)).toBe(`1 条消息已等 3 分钟：${reason}`);
+    expect(heldText({ held: { count: 3, since: 1000, reason } }, 1000 + 7200)).toBe(`3 条消息已等 2 小时：${reason}`);
+  });
+
+  it("is in English when the window is", () => {
+    setChinese(false);
+    try {
+      const why = "the input box has a draft or could not be recognized";
+      expect(heldText({ held: { count: 1, since: 1000, reason: why } }, 1180)).toBe(`1 message waiting 3m: ${why}`);
+      expect(heldText({ held: { count: 2, since: 1000, reason: why } }, 1180)).toBe(`2 messages waiting 3m: ${why}`);
+    } finally {
+      setChinese(true);
+    }
+  });
+
+  it("is empty when nothing is held", () => {
+    expect(heldText(agent("a", "idle", 0), 5000)).toBe("");
+    expect(heldText({ held: null }, 5000)).toBe("");
+    expect(heldText({ held: { count: 0, since: 1000, reason } }, 5000)).toBe("");
+  });
+
+  it("never reads as just now when this clock is behind the one that queued it", () => {
+    expect(heldText({ held: { count: 1, since: 1000, reason } }, 990)).toBe(`1 条消息已等 1 分钟：${reason}`);
   });
 });
 

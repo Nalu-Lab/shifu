@@ -36,7 +36,7 @@ mod tasks;
 mod taskgoals;
 mod update;
 
-use agents::{AgentView, Branches, PendingQuestions};
+use agents::{AgentView, Branches, HeldMessages, PendingQuestions};
 use config::Config;
 use portable_pty::PtySize;
 use pty::Ptys;
@@ -99,8 +99,8 @@ async fn pty_kill(ptys: State<'_, Ptys>, id: u32) -> Result<(), String> {
 }
 
 #[tauri::command]
-fn agents_list(branches: State<Branches>, pending: State<PendingQuestions>) -> Vec<AgentView> {
-    agents::snapshot(&branches, &pending)
+fn agents_list(branches: State<Branches>, pending: State<PendingQuestions>, held: State<HeldMessages>) -> Vec<AgentView> {
+    agents::snapshot(&branches, &pending, &held)
 }
 
 /// Progress page (GOALS.md files and where each agent works). Reads transcripts, so it runs off the main thread.
@@ -910,6 +910,7 @@ fn main() {
         .manage(Ptys::default())
         .manage(Branches::default())
         .manage(PendingQuestions::default())
+        .manage(HeldMessages::default())
         .manage(Tasks::default())
         .manage(bots::Bots::default())
         .manage(limits::SlowLimits::default())
