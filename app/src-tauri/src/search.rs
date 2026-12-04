@@ -511,8 +511,25 @@ pub struct CodexFileLink {
     pub target: String,
 }
 
+/// `main.rs` of `main.rs:42` or `main.rs:42:7`: what is left when a line number (and column) is taken off the end
+/// of a bare file name with an extension, as `parseLinkTarget` in `app/src/links.ts` reads it. `None` for anything
+/// else, so `localhost:3000` and `mailto:42` stay what they are.
+fn before_line_number(target: &str) -> Option<&str> {
+    fn digits_off(s: &str) -> Option<&str> {
+        let rest = s.trim_end_matches(|c: char| c.is_ascii_digit());
+        (rest.len() < s.len()).then(|| rest.strip_suffix(':')).flatten()
+    }
+    let name = digits_off(target).map(|rest| digits_off(rest).unwrap_or(rest))?;
+    let (stem, extension) = name.rsplit_once('.')?;
+    let named = !stem.is_empty() && !name.contains([':', '/']);
+    let lettered = extension.starts_with(|c: char| c.is_ascii_alphabetic()) && extension.chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
+    (named && lettered).then_some(name)
+}
+
 fn local_file_target(target: &str) -> bool {
     let local = target.strip_prefix("file://").unwrap_or(target);
+    // A file name is all letters, digits and dots, like a URI scheme: `main.rs:42` is the file, not scheme `main.rs`.
+    let local = before_line_number(local).unwrap_or(local);
     let scheme = local.find(':').is_some_and(|at| {
         local[..at].chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'))
     });
@@ -1103,6 +1120,32 @@ mod tests {
         assert_eq!(cache.search_in(&roots, std::slice::from_ref(&open), "needle")[0].count, 1);
         cache.keep_only(&[]);
         assert!(cache.files.lock().unwrap().is_empty() && cache.paths.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_file_name_with_a_line_number_is_a_file_not_a_web_address() {
+        for file in ["main.rs:42", "main.rs:42:7", "file://main.rs:42", "src/main.rs:42", "/w/main.rs:42:7", "notes.md", "a.b.rs:3", "读我.md:12"] {
+            assert!(local_file_target(file), "{file}");
+        }
+        // Still a scheme or a host, whatever follows the colon; `app/src/links.ts` reads these the same way.
+        for other in ["mailto:42", "tel:5551234", "localhost:3000", "localhost:3000:1", "https://example.com:8080", "vscode:42", "main.rs:", "main.rs:x", "x.1:2", "", "#L42"] {
+            assert!(!local_file_target(other), "{other}");
+        }
+        let reply = "[handler](main.rs:42) [设置](settings.json:7:3) [端口](localhost:3000)";
+        let mut labels = Vec::new();
+        file_link_labels(reply, &mut labels);
+        reject_conflicting_file_labels(reply, &mut labels);
+        labels.retain(|link| local_file_target(&link.target));
+        assert_eq!(labels, vec![
+            CodexFileLink { label: "handler".into(), target: "main.rs:42".into() },
+            CodexFileLink { label: "设置".into(), target: "settings.json:7:3".into() },
+        ]);
+        // The same title on a file with a line number and on another file is two files, not a conflict.
+        let both = "[入口](main.rs:42) [入口](src/lib.rs)";
+        let mut labels = Vec::new();
+        file_link_labels(both, &mut labels);
+        reject_conflicting_file_labels(both, &mut labels);
+        assert_eq!(labels.iter().map(|l| l.target.as_str()).collect::<Vec<_>>(), ["main.rs:42", "src/lib.rs"]);
     }
 
     #[test]
