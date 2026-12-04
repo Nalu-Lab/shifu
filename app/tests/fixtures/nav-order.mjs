@@ -150,6 +150,8 @@ const parked = (page, cmd, count, phase = "before") =>
 const calls = (page, cmd) => page.evaluate((c) => (window.__calls[c] ?? []).length, cmd);
 /** The conversations the page knows (its store, the same module main.ts uses). */
 const knownAgents = (page) => page.evaluate('import("/src/store.ts").then((store) => store.getAgents().map((a) => a.name))');
+/** The task selected in the page. */
+const selected = (page) => page.evaluate('import("/src/store.ts").then((store) => store.getCurrentId())');
 const sidebarText = (page) => page.evaluate("document.querySelector('.projects').innerText");
 const tabs = (page) => page.evaluate("[...document.querySelectorAll('.dv-tab')].map((t) => t.textContent)");
 const activeTab = (page) => page.evaluate("document.querySelector('.dv-groupview.dv-active-group .dv-tab.dv-active-tab')?.textContent ?? null");
@@ -202,3 +204,24 @@ scene("an agent list read before the watcher's newer one does not hide the conve
   await settle(page);
   expect(await knownAgents(page)).toEqual(expect.arrayContaining(["claude-late", "claude-1"]));
 });
+
+scene("the saved current task ends as the one on screen, however the saves are delayed",
+  { file: { current: "o", tasks: [task("o", "Orig", 1), task("b", "Bravo", 2), task("c", "Charlie", 3)] } }, async (page) => {
+    await hold(page, "task_set_current");
+    await clickTask(page, "Bravo");
+    await clickTask(page, "Charlie");
+    await clickTask(page, "Bravo");
+    await clickTask(page, "Charlie");
+    await parked(page, "task_set_current", 1); // one save at a time
+    // Saves sent together could land in any order: let the newest waiting one go first, until none is left.
+    for (let quiet = 0; quiet < 3;) {
+      const waiting = await page.evaluate("window.__parked('task_set_current')");
+      if (waiting) await release(page, "task_set_current", "before", waiting - 1);
+      quiet = waiting ? 0 : quiet + 1;
+      await settle(page, 100);
+    }
+    expect(await selected(page)).toBe("c");
+    expect(await savedCurrent(page)).toBe("c");
+    // Startup's own save, Bravo's first, then only the last: the ones between were replaced while they waited.
+    expect(await page.evaluate("window.__calls.task_set_current.map((a) => a.id)")).toEqual(["o", "b", "c"]);
+  });

@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { coalescingSync } from "./nav";
+import { coalescingSync, latestWriter } from "./nav";
 
 const tick = () => new Promise<void>((resolve) => setTimeout(resolve, 0));
 
@@ -71,5 +71,61 @@ describe("reading the task list again after every change (#317)", () => {
     await sync();
     expect(errors).toHaveLength(1);
     expect(applied).toEqual([2]);
+  });
+});
+
+describe("saving which task is current (#317)", () => {
+  /** A store whose writes land when the test says so. */
+  function slowStore() {
+    const store = { value: "", writes: [] as string[] };
+    const landing: (() => void)[] = [];
+    const write = (value: string) => new Promise<void>((resolve) => {
+      store.writes.push(value);
+      landing.push(() => { store.value = value; resolve(); });
+    });
+    return { store, landing, write };
+  }
+
+  it("stores the last selection, however long the earlier saves take", async () => {
+    const { store, landing, write } = slowStore();
+    const persist = latestWriter(write, () => {});
+    void persist("a");
+    void persist("b");
+    const done = persist("c");
+    expect(store.writes).toEqual(["a"]); // one write at a time: they cannot cross
+    landing[0]();
+    await tick();
+    expect(store.writes).toEqual(["a", "c"]); // "b" was replaced while it waited
+    landing[1]();
+    await done;
+    expect(store.value).toBe("c");
+  });
+
+  it("writes the same selection again when asked: the backend may have changed it meanwhile", async () => {
+    const { store, landing, write } = slowStore();
+    const persist = latestWriter(write, () => {});
+    const first = persist("a");
+    landing[0]();
+    await first;
+    store.value = "made-by-a-launch";
+    const again = persist("a");
+    landing[1]();
+    await again;
+    expect(store.value).toBe("a");
+  });
+
+  it("reports a failed save and still makes the next one", async () => {
+    const errors: unknown[] = [];
+    const written: string[] = [];
+    const persist = latestWriter(async (value: string) => {
+      if (value === "gone") throw new Error("no task gone");
+      written.push(value);
+    }, (e) => errors.push(e));
+    void persist("gone");
+    await persist("b");
+    expect(errors).toHaveLength(1);
+    expect(written).toEqual(["b"]);
+    await persist("c");
+    expect(written).toEqual(["b", "c"]);
   });
 });

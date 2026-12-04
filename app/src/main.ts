@@ -81,7 +81,7 @@ import { WELCOME_GUIDE, shouldShowGuide, showGuide } from "./onboarding";
 import { ensurePermissionsChosen } from "./permissions";
 import { setSetupTabOpener, setupReady, showSetupChecklist } from "./setupcheck";
 import { startPtyBus } from "./ptybus";
-import { coalescingSync } from "./nav";
+import { coalescingSync, latestWriter } from "./nav";
 import { HIDDEN_ROLES_KEY, ROLES as ROLE_IDS, Sidebar, type Role } from "./sidebar";
 import { initialShownRoles, knownRoles } from "./roles";
 import { storedItem } from "./storedjson";
@@ -215,13 +215,18 @@ async function main() {
   const dock = document.createElement("div");
   dock.className = "dock";
 
+  /** Saves which task is current, one write at a time and the latest last (nav.ts): `task_set_current` runs off the
+   *  main thread, so two saves sent together could land in either order and leave another task stored than the one
+   *  on screen. Navigation saves through here, and so does a launch that was overtaken: the backend made its new
+   *  task current, and the selection on screen is saved over that again (#317). */
+  const persistCurrent = latestWriter(taskSetCurrent, reportError);
   let showingTask: Promise<void> = Promise.resolve();
   /** Make `id` the current task: its layout (or its agents as tabs) replaces the one on screen. */
   const showTask = async (id: string) => {
     const task = getTasks().find((t) => t.id === id);
     if (!task) return;
     setCurrent(id);
-    taskSetCurrent(id).catch(reportError);
+    void persistCurrent(id);
     showingTask = workspace.show(task);
     await showingTask;
   };
@@ -267,7 +272,7 @@ async function main() {
     // current). General timing of other flows is #317.
     const here = getCurrentId();
     if (here !== taskId) {
-      if (here) taskSetCurrent(here).catch(reportError);
+      if (here) void persistCurrent(here);
       return agent ?? null;
     }
     const owner = agent ? taskOfAgent(file.tasks, agent)?.id : undefined;

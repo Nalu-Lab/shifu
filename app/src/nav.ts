@@ -24,3 +24,27 @@ export function coalescingSync<T>(load: () => Promise<T>, apply: (value: T) => v
     }));
   };
 }
+
+/** Saves the latest value asked for, one write at a time. A value asked for while a write is under way waits for
+ *  it; one that is replaced while waiting is never written. So writes cannot cross, and what is stored ends as the
+ *  last value asked for. The promise resolves once nothing is left to write. */
+export function latestWriter<T>(write: (value: T) => Promise<unknown>, failed: (error: unknown) => void): (value: T) => Promise<void> {
+  let next: { value: T } | null = null;
+  let writing: Promise<void> | null = null;
+  const drain = async (): Promise<void> => {
+    while (next) {
+      const { value } = next;
+      next = null;
+      try {
+        await write(value);
+      } catch (error) {
+        failed(error);
+      }
+    }
+    writing = null;
+  };
+  return (value) => {
+    next = { value };
+    return (writing ??= drain());
+  };
+}
