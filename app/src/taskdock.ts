@@ -35,6 +35,8 @@ export class TaskDock {
   private queue: Promise<void> = Promise.resolve();
   /** Counts the switches asked for; one that is no longer the last when its turn comes is skipped. */
   private asked = 0;
+  /** Tasks being deleted, or deleted: nothing is written for them (`drop`). */
+  private readonly dropped = new Set<string>();
 
   constructor(
     private readonly dock: DockPort,
@@ -159,6 +161,7 @@ export class TaskDock {
         opened = true;
         return;
       }
+      if (this.dropped.has(taskId)) return;
       await this.writes;
       try {
         const json = await this.store.load(taskId);
@@ -174,11 +177,31 @@ export class TaskDock {
     }).then(() => opened);
   }
 
-  /** Empty the dock without saving its layout, for a task that is being deleted. */
-  detach(): Promise<void> {
+  /** Empty the dock without saving its layout, for a task that is being deleted. With `only`: when that task is
+   *  the one on screen once this gets its turn (the user clicked into it while it was being deleted), else nothing
+   *  happens. Resolves true when the dock was emptied. */
+  detach(only?: string): Promise<boolean> {
+    let emptied = false;
     return this.run(async () => {
+      if (only !== undefined && this.owner !== only) return;
       await this.release(false);
-    });
+      emptied = true;
+    }).then(() => emptied);
+  }
+
+  /** `taskId` is being deleted: from here on nothing is written for it, also when the user clicks into it and
+   *  away again meanwhile. Otherwise a save landing after the backend removed the layout file would bring the
+   *  file back (#317). */
+  drop(taskId: string): void {
+    this.dropped.add(taskId);
+  }
+
+  /** The delete failed: `taskId` is saved again, starting with its layout if it is the one on screen. */
+  keep(taskId: string): void {
+    if (!this.dropped.delete(taskId)) return;
+    if (this.owner !== taskId) return;
+    clearTimeout(this.timer);
+    this.enqueue(taskId, this.dock.toJSON());
   }
 
   private run(step: () => Promise<void>): Promise<void> {
@@ -200,6 +223,7 @@ export class TaskDock {
   }
 
   private enqueue(id: string, json: string): void {
+    if (this.dropped.has(id)) return;
     const saved = JSON.parse(json);
     // Record ownership at capture time, not when the asynchronous write eventually runs.
     // This distinguishes a deliberate cross-task view from a tab whose agent has since moved away.
@@ -208,6 +232,7 @@ export class TaskDock {
       return owner === undefined ? [] : [[name, owner]];
     }));
     const snapshot = JSON.stringify(saved);
-    this.writes = this.writes.then(() => this.store.save(id, snapshot)).catch(this.onError);
+    // Checked again when its turn comes: the delete may have started while this waited behind another write.
+    this.writes = this.writes.then(() => (this.dropped.has(id) ? undefined : this.store.save(id, snapshot))).catch(this.onError);
   }
 }

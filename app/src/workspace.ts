@@ -248,9 +248,19 @@ export class Workspace {
     });
   }
 
-  /** Empty the dock for a task that is being deleted; its layout is not saved. */
-  detach(): Promise<void> {
-    return this.taskDock.detach();
+  /** Empty the dock for a task that is being deleted; its layout is not saved. With `only`: when that task is the
+   *  one on screen (resolves true when the dock was emptied). */
+  detach(only?: string): Promise<boolean> {
+    return this.taskDock.detach(only);
+  }
+
+  /** While a task is being deleted nothing is saved for it (`dropLayout`); `keepLayout` when the delete failed. */
+  dropLayout(taskId: string): void {
+    this.taskDock.drop(taskId);
+  }
+
+  keepLayout(taskId: string): void {
+    this.taskDock.keep(taskId);
   }
 
   /** Calls `report` with the conversations on screen after every tab, split, group or focus change. */

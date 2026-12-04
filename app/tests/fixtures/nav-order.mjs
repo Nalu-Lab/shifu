@@ -400,3 +400,110 @@ scene("reopening a closed tab of another task does not put it into the task pick
   await expect.poll(() => tabs(page), { timeout: 5000 }).toContain(closed);
   expect(await selected(page)).toBe("o");
 });
+
+/** The sidebar's context menu on the task: Delete, then the confirmation. */
+async function deleteTask(page, id) {
+  await page.locator(`.task[data-task-id="${id}"] :is(.task-row, .row-task):visible`).first().click({ button: "right", timeout: 5000 });
+  await page.locator(".ctx-menu .popup-item.danger").click({ timeout: 5000 });
+  await page.locator(".ctx-menu .popup-item.danger").click({ timeout: 5000 });
+}
+
+scene("a failed delete does not bring its layout back over the task picked meanwhile", { ...three(), deleteFail: true }, async (page) => {
+  await expect.poll(() => tabs(page), { timeout: 5000 }).toContain("Orig work");
+  await hold(page, "task_delete");
+  await deleteTask(page, "o");
+  await parked(page, "task_delete", 1);
+  await clickTask(page, "b");
+  await expect.poll(() => tabs(page), { timeout: 5000 }).toEqual(["Bravo work"]);
+  await release(page, "task_delete");
+  await settle(page, 900);
+  expect(await selected(page)).toBe("b");
+  expect(await tabs(page)).toEqual(["Bravo work"]);
+  // Orig is still there, as it was.
+  await clickTask(page, "o");
+  await expect.poll(() => tabs(page), { timeout: 5000 }).toEqual(["Orig work", "Orig more"]);
+});
+
+scene("a failed delete leaves the task as it was, with the conversation clicked meanwhile in front, and saves its layout again",
+  { ...orig(), deleteFail: true }, async (page) => {
+    await expect.poll(() => tabs(page), { timeout: 5000 }).toEqual(["Orig work", "Orig more"]);
+    expect(await activeTab(page)).toBe("Orig more");
+    await hold(page, "task_delete");
+    await deleteTask(page, "o");
+    await parked(page, "task_delete", 1);
+    await expect.poll(() => tabs(page), { timeout: 5000 }).toEqual([]); // its panels are gone while it is deleted
+    await page.locator('.projects .row[data-agent="claude-o"]').click({ timeout: 5000 });
+    await release(page, "task_delete");
+    await expect.poll(() => tabs(page), { timeout: 5000 }).toEqual(["Orig work", "Orig more"]);
+    await expect.poll(() => activeTab(page), { timeout: 5000 }).toBe("Orig work");
+    expect(await selected(page)).toBe("o");
+    // The dock belongs to the task again: a change to its tabs is saved.
+    await emitMenu(page, "close");
+    await settle(page, 900);
+    expect(await savedTabs(page, "o")).toEqual(["claude-o2"]);
+  });
+
+scene("a task the user clicks into while it is being deleted leaves no layout behind, and the view moves on to another task", three(), async (page) => {
+  await expect.poll(() => tabs(page), { timeout: 5000 }).toContain("Orig work");
+  await hold(page, "task_delete");
+  await deleteTask(page, "b");
+  await parked(page, "task_delete", 1);
+  await clickTask(page, "b");
+  await expect.poll(() => tabs(page), { timeout: 5000 }).toEqual(["Bravo work"]);
+  await release(page, "task_delete");
+  await expect.poll(() => selected(page), { timeout: 5000 }).not.toBe("b");
+  await settle(page, 900);
+  const next = await selected(page);
+  expect(next).not.toBeNull(); // not a blank dock while tasks exist
+  expect(await tabs(page)).not.toContain("Bravo work");
+  expect(await tabs(page)).not.toEqual([]);
+  await clickTask(page, next === "c" ? "d" : "c");
+  await settle(page, 900);
+  expect(await layoutOf(page, "b")).toBe("");
+});
+
+scene("a delete's reply arriving after a new task was made does not hide the new task or blank the dock", orig(), async (page) => {
+  await hold(page, "task_new");
+  await hold(page, "task_delete", "after");
+  await newTask(page, "Alpha");
+  await parked(page, "task_new", 1);
+  await deleteTask(page, "o");
+  await parked(page, "task_delete", 1, "after"); // deleted in the backend; the reply (an empty list) is on its way
+  await release(page, "task_new");
+  await expect.poll(() => tabs(page), { timeout: 5000 }).toEqual(["Alpha work"]);
+  await release(page, "task_delete", "after");
+  await settle(page, 900);
+  expect(await sidebarText(page)).toContain("Alpha");
+  expect(await selected(page)).toBe("t1");
+  expect(await tabs(page)).toEqual(["Alpha work"]);
+});
+
+scene("deleting the only task while a new one starts ends on the new task, also when a conversation was clicked in between", orig(), async (page) => {
+  await expect.poll(() => tabs(page), { timeout: 5000 }).toContain("Orig work");
+  await hold(page, "task_new");
+  await newTask(page, "Alpha");
+  await parked(page, "task_new", 1);
+  await page.locator('.projects .row[data-agent="claude-o"]').click({ timeout: 5000 }); // a later request than New Task
+  await deleteTask(page, "o");
+  await expect.poll(() => selected(page), { timeout: 5000 }).toBeNull();
+  await release(page, "task_new");
+  await expect.poll(() => tabs(page), { timeout: 5000 }).toEqual(["Alpha work"]);
+  expect(await selected(page)).toBe("t1");
+  expect(await savedCurrent(page)).toBe("t1");
+});
+
+scene("a conversation that finished starting in a task whose delete then failed has its tab when the task comes back", { ...orig(), deleteFail: true }, async (page) => {
+  await expect.poll(() => tabs(page), { timeout: 5000 }).toEqual(["Orig work", "Orig more"]);
+  await hold(page, "task_add_agent");
+  await hold(page, "task_delete");
+  await addConversation(page);
+  await parked(page, "task_add_agent", 1);
+  await deleteTask(page, "o");
+  await parked(page, "task_delete", 1);
+  await release(page, "task_add_agent");
+  await expect.poll(() => knownAgents(page), { timeout: 5000 }).toContain("claude-1");
+  await settle(page);
+  expect(await tabs(page)).toEqual([]); // nothing opens in the emptied dock
+  await release(page, "task_delete");
+  await expect.poll(() => tabs(page), { timeout: 5000 }).toEqual(expect.arrayContaining(["Orig work", "Orig more", "Added 1"]));
+});

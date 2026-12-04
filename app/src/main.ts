@@ -204,7 +204,12 @@ async function main() {
   setTaskFile(file);
   /** The task list, read again after every change and applied one read at a time (nav.ts): a command's own reply
    *  is never applied, since a change made after it may already be on screen (#317). */
-  const syncTasks = coalescingSync(tasksLoad, setTaskFile, reportError);
+  const syncTasks = coalescingSync(tasksLoad, (latest) => {
+    savedCurrent = latest.current;
+    setTaskFile(latest);
+  }, reportError);
+  /** The current task as the backend had it at the last read: where to go when the selected task is deleted. */
+  let savedCurrent = file.current;
   /** The agent list after a command changed it. The backend numbers its lists, and one older than the list already
    *  shown (a watcher event got here first) is dropped (store.ts `receiveAgents`). */
   const syncAgents = async () => {
@@ -262,7 +267,12 @@ async function main() {
     hideProgress();
     await selectTask(taskId);
     // Its tab opens only in its own task: when another task was picked meanwhile, that one is left alone (#317).
-    if (getCurrentId() !== taskId || workspace.shown !== taskId) return;
+    if (getCurrentId() !== taskId || workspace.shown !== taskId) {
+      // Its task is selected but off screen while it is being deleted: remembered in case the delete fails.
+      const held = deleting.get(taskId);
+      if (held && getCurrentId() === taskId) held.focus = name;
+      return;
+    }
     // Overtaken by a later request in the same task: the tab still opens, behind the one that request put in front.
     const latest = isLatestNav(nav);
     workspace.open(name, undefined, !latest);
@@ -286,8 +296,21 @@ async function main() {
     }
     if (!agent) return;
     const focus = () => isLatestNav(nav);
-    const opened = await workspace.ensureAgentTab(taskId, agent, { focus, place });
+    const opened = await placeTab(taskId, agent, focus, place);
     if (opened && focus() && workspace.activeAgent() === agent) openedByUser(agent);
+  };
+  /** Tasks whose delete is under way, with what has to wait for its outcome: the conversation clicked in it while
+   *  its dock was empty, and the tabs of conversations that finished starting in it. If the delete fails they are
+   *  put back (`deleteTask`); if it succeeds they are gone with the task. */
+  const deleting = new Map<string, { focus: string | null; tabs: string[] }>();
+  /** The tab of a conversation that just started in `taskId` (workspace.ts `ensureAgentTab`). */
+  const placeTab = async (taskId: string, agent: string, focus: () => boolean, place?: Place): Promise<boolean> => {
+    const held = deleting.get(taskId);
+    if (held && workspace.shown !== taskId) {
+      held.tabs.push(agent);
+      return false;
+    }
+    return workspace.ensureAgentTab(taskId, agent, { focus, place });
   };
 
   // The setup checklist's Install / Sign In / browser setup: a terminal tab in the current task (or a new one).
@@ -391,7 +414,7 @@ async function main() {
     await syncTasks();
     // Every conversation that started gets its tab in its task, also the earlier of two started in a row and one
     // whose task the user left meanwhile; only the latest request's tab comes to the front (#317).
-    await workspace.ensureAgentTab(id, agent, { focus: () => isLatestNav(nav), place: { group, direction } });
+    await placeTab(id, agent, () => isLatestNav(nav), { group, direction });
   };
 
   /** Which agent each pinned role is (its model is remembered per agent, like everywhere else). Asked the first
@@ -456,21 +479,49 @@ async function main() {
   };
 
   const deleteTask = async (id: string) => {
-    const task = getTasks().find((t) => t.id === id);
     const wasCurrent = getCurrentId() === id;
-    // Its panels go first; its layout must not be saved again after the file is deleted.
+    const held = { focus: null as string | null, tabs: [] as string[] };
+    deleting.set(id, held);
+    // From here its layout is not saved again, whatever happens on screen meanwhile: a save landing after the
+    // backend removed the file would bring it back. Its panels go first when it is the task on screen.
+    workspace.dropLayout(id);
     if (wasCurrent) await workspace.detach();
     try {
-      const file = await taskDelete(id);
+      await taskDelete(id);
+    } catch (e) {
+      reportError(e);
+      deleting.delete(id);
+      workspace.keepLayout(id);
+      // The task is still there. Its layout comes back only where the delete left a hole: it is still the selected
+      // task and the dock is still empty. If the user picked another task meanwhile, that one stays (#317).
+      const task = getTasks().find((t) => t.id === id);
+      if (wasCurrent && task && getCurrentId() === id && workspace.shown === null) await workspace.show(task);
+      for (const tab of held.tabs) await workspace.ensureAgentTab(id, tab, { focus: () => false });
+      // The conversation clicked while the dock was empty is the one in front.
+      if (held.focus && getCurrentId() === id && workspace.shown === id) {
+        workspace.open(held.focus);
+        if (workspace.activeAgent() === held.focus) openedByUser(held.focus);
+      }
+      return;
+    }
+    try {
+      // It may have become the selected task while it was being deleted (the user clicked into it).
+      const selected = wasCurrent || getCurrentId() === id;
       await syncTasks();
       await syncAgents();
-      if (wasCurrent) {
-        setCurrent(file.current);
-        if (file.current) await showTask(file.current);
+      // After the read no switch to it can start any more; one already under way is emptied here, unsaved.
+      const emptied = await workspace.detach(id);
+      // The selected task is gone and the user picked no other: on to the task the backend made current, or else
+      // the newest, so the dock is not left blank while tasks exist. A selection made meanwhile stays.
+      if (getCurrentId() === null && (selected || emptied)) {
+        const tasks = getTasks();
+        const next = tasks.find((t) => t.id === savedCurrent) ?? [...tasks].sort((a, b) => b.created_at - a.created_at)[0];
+        if (next) await showTask(next.id);
       }
     } catch (e) {
       reportError(e);
-      if (wasCurrent && task) await workspace.show(task);
+    } finally {
+      deleting.delete(id);
     }
   };
 

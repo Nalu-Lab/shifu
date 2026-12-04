@@ -210,6 +210,55 @@ describe("TaskDock", () => {
     expect(dock.panels).toEqual([]);
   });
 
+  it("never writes a layout for a task that is being deleted, also when the user clicks into it and away again", async () => {
+    const { dock, store, td } = setup();
+    await td.show("A", ["a1"]);
+    await td.show("D", ["d1"]);
+    dock.edit(["d1", "d2"]);
+    await td.show("A", ["a1"]);
+    expect(store.files.has("D")).toBe(true);
+    td.drop("D"); // the delete starts; the backend removes the file
+    store.files.delete("D");
+    await td.show("D", ["d1"]); // clicked into it meanwhile
+    dock.edit(["d1", "d3"]);
+    await wait(60);
+    await td.show("A", ["a1"]); // and away: this would have saved D
+    expect(store.files.has("D")).toBe(false);
+    // Placing a conversation that finished starting there writes nothing either.
+    store.files.set("D", JSON.stringify({ panels: {} }));
+    await td.placeAgent("D", "new", () => {});
+    expect(JSON.parse(store.files.get("D")!).shifuPendingMoves).toBeUndefined();
+  });
+
+  it("empties the dock for a deleted task only if that task is the one on screen when its turn comes", async () => {
+    const { dock, td } = setup();
+    await td.show("A", ["a1"]);
+    expect(await td.detach("D")).toBe(false);
+    expect(dock.panels).toEqual(["a1"]);
+    // A switch to D was asked for just before: the detach waits behind it, then empties the dock.
+    const switching = td.show("D", ["d1"]);
+    const emptied = td.detach("D");
+    await switching;
+    expect(await emptied).toBe(true);
+    expect(td.shown).toBeNull();
+    expect(dock.panels).toEqual([]);
+  });
+
+  it("saves a task again after its delete failed, starting with the layout on screen", async () => {
+    const { dock, store, td } = setup();
+    await td.show("D", ["d1"]);
+    td.drop("D");
+    dock.edit(["d1", "d2"]);
+    await wait(60);
+    expect(store.files.has("D")).toBe(false);
+    td.keep("D");
+    await wait(20);
+    expect(panelsOf(store, "D")).toEqual(["d1", "d2"]);
+    dock.edit(["d2"]);
+    await wait(60);
+    expect(panelsOf(store, "D")).toEqual(["d2"]);
+  });
+
   it("remembers a move across restart, including another task's old copy, without banning later shared views", async () => {
     const owners = new Map([["a", "A"], ["b", "B"], ["c", "C"]]);
     const { dock, store, td, errors } = setup(owners);
