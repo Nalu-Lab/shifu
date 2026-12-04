@@ -1,0 +1,2 @@
+- 后台续跑（`scripts/autopilot.py`）交给判断器的材料里，“对话记录”一项现在是对话记录文件本身的路径；以前写成了最后一个交付文件的路径。命令超时后强制结束子进程时，若它恰好已经退出，仍然报告超时。
+- The material the background autopilot (`scripts/autopilot.py`) hands its judge now names the transcript file as the transcript; it used to give the last delivery file's path there. When a timed-out command's process has already exited by the time it is force-stopped, the timeout is still what gets reported.
