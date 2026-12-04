@@ -210,9 +210,54 @@ impl Branches {
     }
 }
 
-/// All agents ordered by name; the frontend decides the display order.
-pub fn snapshot(branches: &Branches, pending: &PendingQuestions, held: &HeldMessages) -> Vec<AgentView> {
-    collect(branches, pending, held, &Tmux::from_env()).1
+/// Orders the agent lists sent to the page. The watcher's `agents` events and the `agents_list` replies travel
+/// separately, so a reply read before an event can arrive after it; the page keeps the list with the highest `seq`
+/// (store.ts `receiveAgents`, #317). Reading and numbering are one step under the lock, so a higher number is
+/// always a later read. `sent` is the newest list handed to the page by either path: the watcher sends again
+/// whenever what it reads differs from that, so the page ends up on the current list.
+#[derive(Default)]
+pub struct SnapshotClock(Mutex<Sent>);
+
+#[derive(Default)]
+struct Sent {
+    seq: u64,
+    agents: Option<Vec<AgentView>>,
+}
+
+/// A list of all agents with its place in the order of reads.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct Stamped {
+    pub seq: u64,
+    pub agents: Vec<AgentView>,
+}
+
+impl SnapshotClock {
+    /// Reads the list and numbers it; the page is always given it (a command's reply).
+    pub fn read(&self, read: impl FnOnce() -> Vec<AgentView>) -> Stamped {
+        let mut sent = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        let agents = read();
+        sent.seq += 1;
+        sent.agents = Some(agents.clone());
+        Stamped { seq: sent.seq, agents }
+    }
+
+    /// The watcher's read: numbered like any other, and `Some` only when it differs from the newest list the page
+    /// was given (`extra` is whatever else the read produced).
+    fn read_changed<T>(&self, read: impl FnOnce() -> (T, Vec<AgentView>)) -> (T, Option<Stamped>) {
+        let mut sent = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        let (extra, agents) = read();
+        sent.seq += 1;
+        if sent.agents.as_ref() == Some(&agents) {
+            return (extra, None);
+        }
+        sent.agents = Some(agents.clone());
+        (extra, Some(Stamped { seq: sent.seq, agents }))
+    }
+}
+
+/// All agents ordered by name, numbered for the page; the frontend decides the display order.
+pub fn snapshot(clock: &SnapshotClock, branches: &Branches, pending: &PendingQuestions, held: &HeldMessages) -> Stamped {
+    clock.read(|| collect(branches, pending, held, &Tmux::from_env()).1)
 }
 
 fn collect(branches: &Branches, pending: &PendingQuestions, held: &HeldMessages, tmux: &Tmux) -> (Vec<Agent>, Vec<AgentView>) {
@@ -250,24 +295,24 @@ pub fn show_waiting(app: &AppHandle, waiting: usize) {
     }
 }
 
-/// Reads every `POLL`, emits `agents` with the whole list only when it changed.
+/// Reads every `POLL`, emits `agents` with the whole list (numbered, see `SnapshotClock`) only when it differs from
+/// the newest list the page was given.
 pub fn spawn_watcher(app: AppHandle) {
     std::thread::spawn(move || {
         let branches = app.state::<Branches>();
         let pending = app.state::<PendingQuestions>();
         let held = app.state::<HeldMessages>();
-        let mut last: Option<Vec<AgentView>> = None;
+        let clock = app.state::<SnapshotClock>();
         let mut input_error = None;
         let mut inbox = shifu::inbox::InboxPump::default();
         let mut newcomers = crate::taskgoals::NewcomerWatcher::default();
         loop {
             let tmux = Tmux::from_env();
-            let (records, views) = collect(&branches, &pending, &held, &tmux);
-            if last.as_ref() != Some(&views) {
-                if let Err(e) = app.emit("agents", &views) {
+            let (records, changed) = clock.read_changed(|| collect(&branches, &pending, &held, &tmux));
+            if let Some(stamped) = changed {
+                if let Err(e) = app.emit("agents", &stamped) {
                     eprintln!("shifu-app: emit agents failed: {e}");
                 }
-                last = Some(views);
             }
             let result = inbox.tick(&agent::shifu_home(), &records, &tmux, |pane, send| {
                 // A pane whose gate is held (a keystroke still being written) keeps its message queued for a later
@@ -500,5 +545,55 @@ mod tests {
         assert_eq!(json["title"], "修仙模拟器");
         let v = build_view(&agent("a", Status::NeedsReply, Some("%1")), &panes(&[("%1", false)]), None, Some("中文 proj"));
         assert_eq!(v.title, None);
+    }
+
+    fn listed(names: &[&str]) -> Vec<AgentView> {
+        names.iter().map(|n| build_view(&agent(n, Status::Running, Some("%1")), &panes(&[("%1", false)]), None, None)).collect()
+    }
+
+    #[test]
+    fn a_later_read_of_the_agent_list_always_has_the_higher_number() {
+        let clock = Arc::new(SnapshotClock::default());
+        let world = Arc::new(Mutex::new(vec!["a"]));
+        let (reading, started) = mpsc::channel::<()>();
+        let (release, held) = mpsc::channel::<()>();
+        // The watcher is in the middle of its read (tmux is slow) and has already seen the old list...
+        let watcher = {
+            let (clock, world) = (Arc::clone(&clock), Arc::clone(&world));
+            std::thread::spawn(move || clock.read_changed(|| {
+                let seen = listed(&world.lock().unwrap());
+                reading.send(()).unwrap();
+                held.recv().unwrap();
+                ((), seen)
+            }).1)
+        };
+        started.recv().unwrap();
+        // ...when a conversation starts and the page asks for the list: that read waits its turn.
+        world.lock().unwrap().push("b");
+        let reply = {
+            let (clock, world) = (Arc::clone(&clock), Arc::clone(&world));
+            std::thread::spawn(move || clock.read(|| listed(&world.lock().unwrap())))
+        };
+        std::thread::sleep(Duration::from_millis(30));
+        assert!(!reply.is_finished());
+        release.send(()).unwrap();
+        let event = watcher.join().unwrap().expect("the first list is sent");
+        let reply = reply.join().unwrap();
+        assert_eq!(event.agents.len(), 1);
+        assert_eq!(reply.agents.len(), 2);
+        assert!(reply.seq > event.seq, "the list with the new conversation must win in the page");
+    }
+
+    #[test]
+    fn the_watcher_sends_again_whenever_the_page_holds_another_list() {
+        let clock = SnapshotClock::default();
+        let read = |names: &[&str]| clock.read_changed(|| ((), listed(names))).1;
+        assert!(read(&["a"]).is_some());
+        assert!(read(&["a"]).is_none(), "unchanged: nothing to send");
+        // A command's reply gave the page a list with a new conversation, which is gone again at the next read.
+        let reply = clock.read(|| listed(&["a", "b"]));
+        let event = read(&["a"]).expect("differs from the list the page was given last");
+        assert!(event.seq > reply.seq);
+        assert_eq!(serde_json::to_value(&event).unwrap()["seq"], event.seq);
     }
 }

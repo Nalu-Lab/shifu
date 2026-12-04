@@ -1,5 +1,6 @@
 import "./fixtures/running-role.mjs";
 import "./fixtures/fresh-start.mjs";
+import "./fixtures/nav-order.mjs";
 import { createRequire } from "node:module";
 import { expect, it } from "vitest";
 import { createServer } from "vite";

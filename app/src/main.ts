@@ -72,7 +72,7 @@ import { routeMenu } from "./menuroute";
 import { setChinese, tr } from "./i18n";
 import { watchAgents } from "./agentwatch";
 import { baselineSeen } from "./attention";
-import { agentLabel, type AgentView } from "./format";
+import { agentLabel, asAgentsSnapshot, type AgentView, type AgentsSnapshot } from "./format";
 import { closeMenu } from "./menu";
 import { waitForVerdict } from "./jev";
 import { currentlyNeeding, nextNotices, type Notice, type Notified, staleNotices } from "./notify";
@@ -81,6 +81,7 @@ import { WELCOME_GUIDE, shouldShowGuide, showGuide } from "./onboarding";
 import { ensurePermissionsChosen } from "./permissions";
 import { setSetupTabOpener, setupReady, showSetupChecklist } from "./setupcheck";
 import { startPtyBus } from "./ptybus";
+import { coalescingSync } from "./nav";
 import { HIDDEN_ROLES_KEY, ROLES as ROLE_IDS, Sidebar, type Role } from "./sidebar";
 import { initialShownRoles, knownRoles } from "./roles";
 import { storedItem } from "./storedjson";
@@ -110,8 +111,8 @@ import {
   onAttentionChange,
   onSeenChange,
   reportError,
+  receiveAgents,
   setActiveAgent,
-  setAgents,
   setCurrent,
   setTaskFile,
   setWindowFocused,
@@ -152,7 +153,7 @@ async function main() {
   // First start with this version: everything that exists counts as seen. The baseline is written right away,
   // so a restart before any reply is seen does not make them all new.
   const stored = await seenLoad();
-  const seen = stored ?? baselineSeen(initial);
+  const seen = stored ?? baselineSeen(initial.agents);
   if (!stored) await seenSave(seen).catch(reportError);
   initSeen(seen);
   initWaitingOpened(loadWaitingSeen(localStorage));
@@ -170,7 +171,7 @@ async function main() {
     void refreshClis().catch(reportError);
   });
   window.addEventListener("blur", () => setWindowFocused(false));
-  setAgents(initial);
+  receiveAgents(initial);
   // Notifications (APP-SPEC-B4): what already needs the user at start-up is not announced.
   let notified: Notified = currentlyNeeding(getAgents());
   // A new Claude reply waits (at most 3 s) for Jev's verdict; when Jev says it was a report there is no notification.
@@ -201,6 +202,14 @@ async function main() {
   });
   const file = await tasksLoad();
   setTaskFile(file);
+  /** The task list, read again after every change and applied one read at a time (nav.ts): a command's own reply
+   *  is never applied, since a change made after it may already be on screen (#317). */
+  const syncTasks = coalescingSync(tasksLoad, setTaskFile, reportError);
+  /** The agent list after a command changed it. The backend numbers its lists, and one older than the list already
+   *  shown (a watcher event got here first) is dropped (store.ts `receiveAgents`). */
+  const syncAgents = async () => {
+    receiveAgents(await agentsList());
+  };
 
   const app = document.getElementById("app")!;
   const dock = document.createElement("div");
@@ -250,8 +259,8 @@ async function main() {
     const taskId = getCurrentId();
     await prepareLaunchDir(taskDir(taskId));
     const { file, agent } = await setupRun(kind, action, taskId, label);
-    setAgents(await agentsList());
-    setTaskFile(file);
+    await syncAgents();
+    await syncTasks();
     // The tab belongs to the task the terminal was added to (by membership), not to whatever is current now. If the
     // user moved to another task while it started, it is neither opened there nor saved in that task's layout: it
     // waits in its own task, and the selection on screen is saved again (the backend may have made a new task
@@ -272,8 +281,8 @@ async function main() {
     const { file } = await taskNew(project, name, kind, pickArgs(pickFor(kind)));
     dropPickedFolder(project);
     // The new agent has to be in the list before its task is shown, or the panel would be dropped as stale.
-    setAgents(await agentsList());
-    setTaskFile(file);
+    await syncAgents();
+    await syncTasks();
     if (file.current) await showTask(file.current);
   };
 
@@ -295,8 +304,8 @@ async function main() {
       }
     }
     if (!last) return 0;
-    setAgents(await agentsList());
-    setTaskFile(last);
+    await syncAgents();
+    await syncTasks();
     if (first) await showTask(first);
     return projects.length;
   };
@@ -334,8 +343,8 @@ async function main() {
       return;
     }
     await prepareLaunchDir(taskDir(id));
-    const { file, agent } = await taskAddAgent(id, kind, pickArgs(pickFor(kind)));
-    setTaskFile(file);
+    const { agent } = await taskAddAgent(id, kind, pickArgs(pickFor(kind)));
+    await syncTasks();
     if (agent && getCurrentId() === id) workspace.open(agent, { group, direction });
   };
 
@@ -348,8 +357,8 @@ async function main() {
   const startRole = async (role: Role, kind: string) => {
     const { file, agent } = await ROLES[role].open(kind, pickArgs(pickFor(kind)));
     // A just-started agent has to be in the list before its task is shown, or its panel is dropped as stale.
-    if (agent) setAgents(await agentsList());
-    setTaskFile(file);
+    if (agent) await syncAgents();
+    await syncTasks();
     const dir = await ROLES[role].dir();
     const task = file.tasks.find((t) => t.project === dir);
     if (task) await selectTask(task.id);
@@ -383,8 +392,8 @@ async function main() {
     const kindKey = botKindKey(bot.id);
     const start = async (kind: string) => {
       const { file, agent } = await botOpen(bot.id, kind, pickArgs(pickFor(kind)));
-      if (agent) setAgents(await agentsList());
-      setTaskFile(file);
+      if (agent) await syncAgents();
+      await syncTasks();
       const task = file.tasks.find((item) => item.project === bot.dir);
       const name = agent ?? task?.agents[0];
       if (!task || !name) throw new Error(tr(`无法打开${bot.name}的对话`, `Couldn't open ${bot.name}'s conversation`));
@@ -403,8 +412,8 @@ async function main() {
     if (wasCurrent) await workspace.detach();
     try {
       const file = await taskDelete(id);
-      setTaskFile(file);
-      setAgents(await agentsList());
+      await syncTasks();
+      await syncAgents();
       if (wasCurrent) {
         setCurrent(file.current);
         if (file.current) await showTask(file.current);
@@ -442,26 +451,24 @@ async function main() {
     putAway: (name) => (workspace.api.getPanel(name) ? () => workspace.closeTab(name) : undefined),
     moveAgent: (name, toId) =>
       void taskMoveAgent(name, toId)
-        .then((file) => {
-          setTaskFile(file);
-          return workspace.moved(name, toId, file.tasks.map((task) => task.id));
-        })
+        .then(() => syncTasks())
+        .then(() => workspace.moved(name, toId, getTasks().map((task) => task.id)))
         .catch(reportError),
     moveAgentToFolder: (name, project) =>
       void taskNewWithAgent(project, name)
-        .then((file) => {
-          setTaskFile(file);
+        .then(() => syncTasks())
+        .then(() => {
           dropPickedFolder(project);
-          const made = file.tasks.find((task) => task.agents.includes(name));
-          return made ? workspace.moved(name, made.id, file.tasks.map((task) => task.id)) : undefined;
+          const made = getTasks().find((task) => task.agents.includes(name));
+          return made ? workspace.moved(name, made.id, getTasks().map((task) => task.id)) : undefined;
         })
         .catch(reportError),
     removeEmptyFolder: (project) => dropPickedFolder(project),
     killAgent: endAgent,
-    reorderProject: (paths) => void projectReorder(paths).then(setTaskFile).catch(reportError),
-    reorderTask: (project, ids) => void taskReorder(project, ids).then(setTaskFile).catch(reportError),
-    reorderAgents: (task, names) => void agentReorder(task, names).then(setTaskFile).catch(reportError),
-    renameTask: (id, name) => void taskRename(id, name).then(setTaskFile).catch(reportError),
+    reorderProject: (paths) => void projectReorder(paths).then(syncTasks).catch(reportError),
+    reorderTask: (project, ids) => void taskReorder(project, ids).then(syncTasks).catch(reportError),
+    reorderAgents: (task, names) => void agentReorder(task, names).then(syncTasks).catch(reportError),
+    renameTask: (id, name) => void taskRename(id, name).then(syncTasks).catch(reportError),
     revealPath: (path) => void pathReveal(path).catch(reportError),
     deleteTask: (id) => void deleteTask(id),
     requestNewTask,
@@ -625,8 +632,8 @@ async function main() {
   dismissUndo.setAttribute("aria-label", tr("关闭撤销提示", "Dismiss undo notice"));
   undoNotice.append(undoMessage, undoButton, dismissUndo);
   const endNotices = new EndNotices(async (name) => {
-    const file = await agentKill(name);
-    setTaskFile(file);
+    await agentKill(name);
+    await syncTasks();
     workspace.closePanel(name);
   }, () => workspace.api.activePanel?.view.content.focus?.());
   function endAgent(name: string): void {
@@ -764,15 +771,14 @@ async function main() {
   }
 
   await watchAgents(
-    receive => listen<AgentView[]>("agents", ({ payload }) => receive(payload)),
+    receive => listen<AgentsSnapshot | AgentView[]>("agents", ({ payload }) => receive(asAgentsSnapshot(payload))),
     agentsList,
-    agents => {
-      setAgents(agents);
+    snapshot => {
+      // An event older than a list a command already brought is dropped.
+      if (!receiveAgents(snapshot)) return;
       workspace.reconcile();
       // Remote sessions join their existing task. A slow membership read must not hold up status changes.
-      if (agents.some(agent => !taskOfAgent(getTasks(), agent.name))) {
-        void tasksLoad().then(setTaskFile).catch(reportError);
-      }
+      if (snapshot.agents.some(agent => !taskOfAgent(getTasks(), agent.name))) void syncTasks();
     },
   ).catch(reportError);
 

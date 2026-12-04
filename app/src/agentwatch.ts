@@ -1,10 +1,8 @@
-import type { AgentView } from "./format";
-
 /** The watcher emits changes only. Catch up after startup, keeping any newer event delivered during the read. */
-export async function watchAgents(
-  listen: (receive: (agents: AgentView[]) => void) => Promise<unknown>,
-  read: () => Promise<AgentView[]>,
-  show: (agents: AgentView[]) => void,
+export async function watchAgents<T>(
+  listen: (receive: (agents: T) => void) => Promise<unknown>,
+  read: () => Promise<T>,
+  show: (agents: T) => void,
 ): Promise<void> {
   let received = false;
   await listen(agents => {

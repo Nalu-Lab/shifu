@@ -59,6 +59,19 @@ export interface AgentView {
   mark?: Mark;
 }
 
+/** A list of all agents with its place in the backend's order of reads (`Stamped` in agents.rs): a command's
+ *  reply and a watcher event travel separately, and the higher `seq` is the later read. Null where the backend
+ *  does not number its lists (the mocked ones in tests): those count in the order they arrive. */
+export interface AgentsSnapshot {
+  seq: number | null;
+  agents: AgentView[];
+}
+
+/** What `agents_list` answered or an `agents` event carried. */
+export function asAgentsSnapshot(payload: AgentsSnapshot | AgentView[]): AgentsSnapshot {
+  return Array.isArray(payload) ? { seq: null, agents: payload } : payload;
+}
+
 export interface ReviewUsage {
   recorded_judgments: number;
   reported_judgments: number;

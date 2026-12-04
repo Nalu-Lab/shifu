@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { AgentView } from "./format";
-import { addPickedFolder, dropPickedFolder, findAgent, getPickedFolders, getPinnedTasks, getWaitingList, initPinnedTasks, initSeen, initWaitingOpened, markUnread, setActiveAgent, setAgents, setTaskFile, setTaskPinned, setWindowFocused, subscribe } from "./store";
+import { addPickedFolder, dropPickedFolder, findAgent, getPickedFolders, getPinnedTasks, getWaitingList, initPinnedTasks, initSeen, initWaitingOpened, markUnread, receiveAgents, setActiveAgent, setAgents, setTaskFile, setTaskPinned, setWindowFocused, subscribe } from "./store";
 
 const agent = (name: string): AgentView => ({
   name, kind: "codex", cwd: "/w", dir_name: "w", branch: null, title: name, status: "needs_reply",
@@ -75,5 +75,27 @@ describe("folders picked for a new task", () => {
     expect(redraw).toHaveBeenCalledTimes(4);
     stop();
     dropPickedFolder("/w/two");
+  });
+});
+
+describe("agent lists arriving out of order (#317)", () => {
+  it("drops a list read before the one already shown, whichever way each came", () => {
+    // Module state: this suite's numbers start above anything applied before.
+    expect(receiveAgents({ seq: 1001, agents: [agent("a")] })).toBe(true);
+    // A watcher event with the conversation that just started...
+    expect(receiveAgents({ seq: 1003, agents: [agent("a"), agent("new")] })).toBe(true);
+    // ...then the reply of a list command that was read before it.
+    expect(receiveAgents({ seq: 1002, agents: [agent("a")] })).toBe(false);
+    expect(findAgent("new")).toBeDefined();
+    expect(receiveAgents({ seq: 1003, agents: [agent("a")] })).toBe(false);
+    expect(receiveAgents({ seq: 1004, agents: [agent("a")] })).toBe(true);
+    expect(findAgent("new")).toBeUndefined();
+  });
+
+  it("takes lists without a number in the order they arrive", () => {
+    expect(receiveAgents({ seq: null, agents: [agent("x")] })).toBe(true);
+    expect(findAgent("x")).toBeDefined();
+    expect(receiveAgents({ seq: null, agents: [] })).toBe(true);
+    expect(findAgent("x")).toBeUndefined();
   });
 });

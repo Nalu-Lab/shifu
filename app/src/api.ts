@@ -1,7 +1,7 @@
 import { invoke } from "@tauri-apps/api/core";
 import type { Hit } from "./search";
 import type { Resources } from "./memory";
-import type { AgentView } from "./format";
+import { type AgentView, type AgentsSnapshot, asAgentsSnapshot } from "./format";
 import type { Seen } from "./attention";
 import type { Limits } from "./limits";
 import type { Goals, TaskGoal } from "./progress";
@@ -10,7 +10,8 @@ import type { Changed, TaskFile } from "./tasks";
 import type { CatAppearance } from "./cattraits";
 import type { Grant, PreviewKind } from "./untrusted";
 
-export const agentsList = () => invoke<AgentView[]>("agents_list");
+/** The numbered list; apply it with the store's `receiveAgents`, never `setAgents` (an older list is dropped). */
+export const agentsList = async () => asAgentsSnapshot(await invoke<AgentsSnapshot | AgentView[]>("agents_list"));
 /** Runs before every command that starts an agent's process: on a fresh install it asks the permission question
  *  first (permissions.ts). `kind` is left out where only the agent's name is known. */
 let beforeAgentStart: (kind?: string) => Promise<void> = () => Promise.resolve();
