@@ -33,6 +33,8 @@ export class TaskDock {
   private writes: Promise<void> = Promise.resolve();
   /** Switches run one after another; a click during a switch waits its turn. */
   private queue: Promise<void> = Promise.resolve();
+  /** Counts the switches asked for; one that is no longer the last when its turn comes is skipped. */
+  private asked = 0;
 
   constructor(
     private readonly dock: DockPort,
@@ -57,9 +59,14 @@ export class TaskDock {
     }, this.delayMs);
   }
 
-  /** Save the shown task's layout, then show `taskId` with its saved layout, or all of `agents` as tabs. */
+  /** Save the shown task's layout, then show `taskId` with its saved layout, or all of `agents` as tabs. A switch
+   *  that another one was asked for after, while it waited its turn, does nothing: clicking A, B, C in a row goes
+   *  from A straight to C, without mounting B's terminals and saving B on the way (#317). So after this resolves,
+   *  `shown` says whether `taskId` is the one on screen. */
   show(taskId: string, agents: readonly string[]): Promise<void> {
+    const turn = ++this.asked;
     return this.run(async () => {
+      if (turn !== this.asked) return;
       await this.release(true);
       let json: string | null = null;
       try {
@@ -123,14 +130,48 @@ export class TaskDock {
       await this.writes;
       for (const id of taskIds) {
         if (id === this.owner) continue;
-        const json = await this.store.load(id);
-        if (json === null) continue; // no saved layout: show() already opens the task's own agents
-        const saved = JSON.parse(json);
-        if (id !== toId && !(name in (saved.panels ?? {})) && !(name in (saved.shifuPendingMoves ?? {}))) continue;
-        saved.shifuPendingMoves = { ...saved.shifuPendingMoves, [name]: id === toId };
-        await this.store.save(id, JSON.stringify(saved));
+        // One task's layout that cannot be read or written must not keep the move out of the others (#317).
+        try {
+          const json = await this.store.load(id);
+          if (json === null) continue; // no saved layout: show() already opens the task's own agents
+          const saved = JSON.parse(json);
+          if (id !== toId && !(name in (saved.panels ?? {})) && !(name in (saved.shifuPendingMoves ?? {}))) continue;
+          saved.shifuPendingMoves = { ...saved.shifuPendingMoves, [name]: id === toId };
+          await this.store.save(id, JSON.stringify(saved));
+        } catch (e) {
+          this.onError(e);
+        }
       }
     });
+  }
+
+  /** A conversation that just started in `taskId` gets its tab there, wherever the user is by now (#317). While
+   *  that task is on screen, `open` adds the tab and the usual save follows. Otherwise the tab is noted in the
+   *  task's saved layout as joining, the way a moved-in tab is, and appears when the user returns; a task without
+   *  a saved layout opens all its conversations anyway. Runs in turn with the switches, so "on screen" is settled.
+   *  Resolves true when the tab was opened now. */
+  placeAgent(taskId: string, name: string, open: () => void): Promise<boolean> {
+    let opened = false;
+    return this.run(async () => {
+      if (this.owner === taskId) {
+        open();
+        await this.dock.settled();
+        opened = true;
+        return;
+      }
+      await this.writes;
+      try {
+        const json = await this.store.load(taskId);
+        if (json === null) return;
+        const saved = JSON.parse(json);
+        if (name in (saved.panels ?? {})) return;
+        saved.shifuPendingMoves = { ...saved.shifuPendingMoves, [name]: true };
+        await this.store.save(taskId, JSON.stringify(saved));
+      } catch (e) {
+        // A layout that cannot be read: show() reports it and reopens the task's tabs, this one included.
+        this.onError(e);
+      }
+    }).then(() => opened);
   }
 
   /** Empty the dock without saving its layout, for a task that is being deleted. */

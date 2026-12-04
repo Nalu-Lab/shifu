@@ -101,7 +101,102 @@ describe("TaskDock", () => {
     expect(td.shown).toBe("A");
     expect(dock.panels).toEqual(["a1", "a2"]);
     expect(panelsOf(store, "A")).toEqual(["a1", "a2"]);
+    // B was only passed over on the way back to A (#317): it was never put on screen, so nothing was saved for it.
+    expect(store.files.has("B")).toBe(false);
+  });
+
+  it("goes straight to the last task asked for: the ones clicked on the way are neither loaded nor saved", async () => {
+    const { dock, store, td, errors } = setup();
+    await td.show("A", ["a1"]);
+    const loads: string[] = [];
+    const load = store.load.bind(store);
+    store.load = (id) => { loads.push(id); return load(id); };
+    const b = td.show("B", ["b1"]);
+    await wait(1); // B's switch is under way when C and D are asked for: it finishes, C is overtaken by D
+    const c = td.show("C", ["c1"]);
+    const d = td.show("D", ["d1"]);
+    await Promise.all([b, c, d]);
+    expect(loads).toEqual(["B", "D"]);
+    expect(td.shown).toBe("D");
+    expect(dock.panels).toEqual(["d1"]);
+    await wait(60);
+    expect(store.files.has("C")).toBe(false);
+    expect(errors).toEqual([]);
+  });
+
+  it("opens a just-started conversation's tab in its task while that task is on screen, and saves it", async () => {
+    const owners = new Map([["a1", "A"], ["new", "A"]]);
+    const { dock, store, td } = setup(owners);
+    await td.show("A", ["a1"]);
+    const opened = await td.placeAgent("A", "new", () => dock.openAgents(["new"]));
+    expect(opened).toBe(true);
+    await wait(60);
+    expect(panelsOf(store, "A")).toEqual(["a1", "new"]);
+  });
+
+  it("notes a conversation that started while the user was in another task, so its tab is there on return", async () => {
+    const owners = new Map([["a1", "A"], ["b1", "B"], ["new", "A"]]);
+    const { dock, store, td, errors } = setup(owners);
+    await td.show("A", ["a1"]);
+    await td.show("B", ["b1"]);
+    let openedHere = false;
+    const opened = await td.placeAgent("A", "new", () => { openedHere = true; });
+    expect(opened).toBe(false);
+    expect(openedHere).toBe(false);
+    expect(dock.panels).toEqual(["b1"]); // not in the task the user is looking at
+    await td.show("A", ["a1", "new"]);
+    expect(dock.panels).toEqual(["a1", "new"]);
+    await td.show("B", ["b1"]);
     expect(panelsOf(store, "B")).toEqual(["b1"]);
+    expect(panelsOf(store, "A")).toEqual(["a1", "new"]);
+    expect(errors).toEqual([]);
+  });
+
+  it("places two conversations started in a row, the first one too, when the user left before either was ready", async () => {
+    const owners = new Map([["a1", "A"], ["b1", "B"], ["first", "A"], ["second", "A"]]);
+    const { dock, td } = setup(owners);
+    await td.show("A", ["a1"]);
+    const leaving = td.show("B", ["b1"]);
+    // Both land while the switch is under way: each waits its turn and is noted in A's layout.
+    const first = td.placeAgent("A", "first", () => dock.openAgents(["first"]));
+    const second = td.placeAgent("A", "second", () => dock.openAgents(["second"]));
+    await Promise.all([leaving, first, second]);
+    expect(dock.panels).toEqual(["b1"]);
+    await td.show("A", ["a1", "first", "second"]);
+    expect(dock.panels).toEqual(["a1", "first", "second"]);
+  });
+
+  it("leaves a task without a saved layout alone when a conversation starts in it: showing it opens them all", async () => {
+    const owners = new Map([["a1", "A"], ["b1", "B"], ["new", "B"]]);
+    const { dock, store, td } = setup(owners);
+    await td.show("A", ["a1"]);
+    expect(await td.placeAgent("B", "new", () => {})).toBe(false);
+    expect(store.files.has("B")).toBe(false);
+    await td.show("B", ["b1", "new"]);
+    expect(dock.panels).toEqual(["b1", "new"]);
+  });
+
+  it("reports a layout it cannot read when placing a conversation, and showing the task still opens its tabs", async () => {
+    const { dock, store, td, errors } = setup(new Map([["new", "B"]]));
+    await td.show("A", ["a1"]);
+    store.files.set("B", "{not json");
+    expect(await td.placeAgent("B", "new", () => {})).toBe(false);
+    expect(errors).toHaveLength(1);
+    await td.show("B", ["b1", "new"]);
+    expect(dock.panels).toEqual(["b1", "new"]);
+  });
+
+  it("records a move in the other tasks' layouts when one of them cannot be read", async () => {
+    const owners = new Map([["a", "A"], ["b", "B"], ["c", "C"]]);
+    const { store, td, errors } = setup(owners);
+    await td.show("B", ["b"]);
+    await td.show("C", ["c"]);
+    await td.show("A", ["a"]);
+    store.files.set("B", "{not json");
+    owners.set("a", "C");
+    await td.moveAgent("a", "C", ["A", "B", "C"]);
+    expect(errors).toHaveLength(1);
+    expect(JSON.parse(store.files.get("C")!).shifuPendingMoves).toEqual({ a: true });
   });
 
   it("does not write the layout of a task that was detached (deleted)", async () => {
