@@ -587,7 +587,10 @@ class Autopilot:
                     try:
                         child.wait(timeout=2)
                     except subprocess.TimeoutExpired:
-                        os.killpg(child.pid, signal.SIGKILL)
+                        try:
+                            os.killpg(child.pid, signal.SIGKILL)
+                        except ProcessLookupError:
+                            pass
                         child.wait()
 
     def snapshot(self, scope):
@@ -679,15 +682,15 @@ class Autopilot:
         return None
 
     def context(self, scope):
-        path = self.transcript(scope)
+        transcript_path = self.transcript(scope)
         cached = self.context_cache.get(scope.name)
         if cached and all(file_stamp(Path(name)) == stamp for name, stamp in cached[0]):
             self.state["metrics"]["context_cache_hits"] += 1
             return cached[1]
-        stamps = [(str(path), file_stamp(path))]
+        stamps = [(str(transcript_path), file_stamp(transcript_path))]
         self.state.setdefault("metrics", {}).setdefault("context_reads", 0)
         self.state["metrics"]["context_reads"] += 1
-        reply = recent_reply(path, scope.session_id, self.config.max_transcript_bytes, self.config.recent_messages)
+        reply = recent_reply(transcript_path, scope.session_id, self.config.max_transcript_bytes, self.config.recent_messages)
         if reply is None:
             self.context_cache[scope.name] = (stamps, None)
             self.artifact_cache.pop(scope.name, None)
@@ -738,7 +741,7 @@ class Autopilot:
             current_artifacts[str(path)] = (stamp, artifact)
         # Drop old delivery links so a long run retains only its current evidence.
         self.artifact_cache[scope.name] = current_artifacts
-        context = {"controller_scope": {"run_id": self.config.run_id, "deadline": self.config.deadline_text, "agent": scope.name, "goal": scope.goal, "allowed_paths": list(map(str, scope.allowed_paths)), "read_paths": list(map(str, scope.read_paths)), "preserve": list(scope.preserve)}, "transcript": str(path), "messages": reply["messages"], "artifacts": artifacts}
+        context = {"controller_scope": {"run_id": self.config.run_id, "deadline": self.config.deadline_text, "agent": scope.name, "goal": scope.goal, "allowed_paths": list(map(str, scope.allowed_paths)), "read_paths": list(map(str, scope.read_paths)), "preserve": list(scope.preserve)}, "transcript": str(transcript_path), "messages": reply["messages"], "artifacts": artifacts}
         prompt = JUDGE_INSTRUCTIONS + "\n" + json.dumps(context, ensure_ascii=False)
         if len(prompt.encode()) > self.config.max_context_bytes:
             raise InputError("complete replies/artifacts exceed max_context_bytes; nothing was truncated")

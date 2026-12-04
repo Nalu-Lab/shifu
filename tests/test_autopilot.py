@@ -639,6 +639,12 @@ class AutopilotTests(unittest.TestCase):
         self.assertEqual(state["metrics"]["judgment_seconds"], repeated["metrics"]["judgment_seconds"])
         self.assertEqual(len(self.rows("judges.jsonl")), 1)
 
+    def test_judge_context_names_the_transcript_not_the_last_artifact(self):
+        self.run_tick("--dry-run")
+        context = self.rows("judges.jsonl")[0]["context"]
+        self.assertEqual(context["transcript"], str(self.transcript))
+        self.assertNotIn(context["transcript"], [artifact["path"] for artifact in context["artifacts"]])
+
     def test_context_cache_invalidates_after_same_size_preserved_mtime_edit(self):
         controller = autopilot.Autopilot(autopilot.Config(self.raw))
         first = controller.context(controller.config.agents[0])
@@ -893,6 +899,34 @@ class AutopilotTests(unittest.TestCase):
         _, events = self.run_tick()
         self.assertEqual(events[-1].get("send_state"), "unknown", events)
         self.assertEqual(len(self.rows("sends.jsonl")), 1)
+
+    def test_timeout_is_still_reported_when_the_child_group_is_gone_before_the_forced_kill(self):
+        controller = autopilot.Autopilot(autopilot.Config(self.raw), True)
+        ready = self.root / "child-ignores-term"
+        child = "import pathlib, signal, sys, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); pathlib.Path(sys.argv[1]).touch(); time.sleep(30)"
+        real_popen, real_killpg, started, signals = subprocess.Popen, os.killpg, [], []
+
+        def popen(*args, **kwargs):
+            started.append(real_popen(*args, **kwargs))
+            return started[-1]
+
+        def killpg(pgid, sig):
+            # Only the group of the child started by this test is ever signalled.
+            self.assertEqual([pgid], [process.pid for process in started])
+            signals.append(sig)
+            if sig == autopilot.signal.SIGTERM:
+                self.wait_for(ready.exists)
+                return real_killpg(pgid, sig)
+            # The group exits between the two-second wait and the forced kill.
+            real_killpg(pgid, sig)
+            started[0].wait()
+            raise ProcessLookupError(3, "No such process")
+
+        with patch.object(autopilot.subprocess, "Popen", popen), patch.object(autopilot.os, "killpg", killpg):
+            with self.assertRaisesRegex(autopilot.InputError, "timed out"):
+                controller.command([sys.executable, "-c", child, str(ready)], 0.3)
+        self.assertEqual(signals, [autopilot.signal.SIGTERM, autopilot.signal.SIGKILL])
+        self.assertIsNotNone(started[0].returncode)
 
     def test_exit_zero_without_target_receipt_is_still_unknown(self):
         self.control["tell_no_ack"] = True; self.save_control()
