@@ -379,15 +379,42 @@ fn find_codex(dir: &Path, suffix: &str) -> Option<PathBuf> {
     None
 }
 
-fn transcript(kind: &str, sid: &str) -> Option<PathBuf> {
-    match kind {
-        "claude" => in_subdir(&home().join(".claude/projects"), &format!("{sid}.jsonl")),
-        "codebuddy" => in_subdir(&home().join(".codebuddy/projects"), &format!("{sid}.jsonl")),
-        "codex" => find_codex(&crate::limits::codex_sessions_dir(), &format!("-{sid}.jsonl")),
-        "kimi" => {
-            let root = std::env::var_os("KIMI_CODE_HOME").map(PathBuf::from).unwrap_or_else(|| home().join(".kimi-code"));
-            in_subdir(&root.join("sessions"), sid).map(|d| d.join("agents/main/wire.jsonl")).filter(|p| p.is_file())
+/// Where each CLI keeps its transcripts.
+struct Roots {
+    claude: PathBuf,
+    codebuddy: PathBuf,
+    codex: PathBuf,
+    kimi: PathBuf,
+}
+
+impl Roots {
+    fn from_env() -> Self {
+        Roots {
+            claude: home().join(".claude/projects"),
+            codebuddy: home().join(".codebuddy/projects"),
+            codex: crate::limits::codex_sessions_dir(),
+            kimi: kimi_sessions_dir(std::env::var_os("KIMI_CODE_HOME"), &home()),
         }
+    }
+}
+
+/// `$KIMI_CODE_HOME/sessions`, else `~/.kimi-code/sessions`; a variable set to nothing counts as unset, as in
+/// `limits::kimi_home`.
+fn kimi_sessions_dir(set: Option<std::ffi::OsString>, home: &Path) -> PathBuf {
+    set.filter(|d| !d.is_empty()).map(PathBuf::from).unwrap_or_else(|| home.join(".kimi-code")).join("sessions")
+}
+
+fn transcript(kind: &str, sid: &str) -> Option<PathBuf> {
+    transcript_in(&Roots::from_env(), kind, sid)
+}
+
+fn transcript_in(roots: &Roots, kind: &str, sid: &str) -> Option<PathBuf> {
+    match kind {
+        "claude" => in_subdir(&roots.claude, &format!("{sid}.jsonl")),
+        "codebuddy" => in_subdir(&roots.codebuddy, &format!("{sid}.jsonl")),
+        "codex" => find_codex(&roots.codex, &format!("-{sid}.jsonl")),
+        // Kimi Code keeps a folder per session, inside one per working directory.
+        "kimi" => in_subdir(&roots.kimi, &format!("{sid}/agents/main/wire.jsonl")),
         _ => None,
     }
 }
@@ -510,12 +537,16 @@ impl SearchCache {
     }
 
     pub fn search(&self, sessions: &[Session], query: &str) -> Vec<Hit> {
+        self.search_in(&Roots::from_env(), sessions, query)
+    }
+
+    fn search_in(&self, roots: &Roots, sessions: &[Session], query: &str) -> Vec<Hit> {
         let query = query.trim();
         let mut hits = Vec::new();
         if query.is_empty() {
             return hits;
         }
-        self.each(sessions, |s, idx| {
+        self.each_in(roots, sessions, |s, idx| {
             if let Some((count, snippet, user)) = find(&idx.msgs, query) {
                 hits.push(Hit { agent: s.agent.to_string(), count, snippet, user });
             }
@@ -571,13 +602,17 @@ impl SearchCache {
     }
 
     /// Each session's messages, caught up with its transcript.
-    fn each(&self, sessions: &[Session], mut f: impl FnMut(&Session, &FileIdx)) {
+    fn each(&self, sessions: &[Session], f: impl FnMut(&Session, &FileIdx)) {
+        self.each_in(&Roots::from_env(), sessions, f);
+    }
+
+    fn each_in(&self, roots: &Roots, sessions: &[Session], mut f: impl FnMut(&Session, &FileIdx)) {
         for s in sessions {
             let path = {
                 let mut paths = self.paths.lock().unwrap_or_else(|e| e.into_inner());
                 match paths.get(s.session_id) {
                     Some(p) => p.clone(),
-                    None => match transcript(s.kind, s.session_id) {
+                    None => match transcript_in(roots, s.kind, s.session_id) {
                         Some(p) => {
                             paths.insert(s.session_id.to_string(), p.clone());
                             p
@@ -624,6 +659,67 @@ mod tests {
         let filler = question_output(id, serde_json::json!({"output":"x"}));
         let pad = asked(id).len() - filler.len() - 1;
         format!("{}\n", question_output(id, serde_json::json!({"output":"x".repeat(1 + pad)})))
+    }
+
+    /// A folder to build transcripts in, removed when dropped.
+    struct Scratch(PathBuf);
+
+    impl Scratch {
+        fn new(name: &str) -> Self {
+            let dir = std::env::temp_dir().join(format!("shifu-search-{name}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            Scratch(dir.canonicalize().unwrap())
+        }
+
+        fn roots(&self) -> Roots {
+            Roots {
+                claude: self.0.join(".claude/projects"),
+                codebuddy: self.0.join(".codebuddy/projects"),
+                codex: self.0.join(".codex/sessions"),
+                kimi: self.0.join(".kimi-code/sessions"),
+            }
+        }
+
+        fn write(&self, relative: &str, text: &str) -> PathBuf {
+            let path = self.0.join(relative);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(&path, text).unwrap();
+            path
+        }
+    }
+
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn a_kimi_conversation_is_found_and_searched() {
+        let scratch = Scratch::new("kimi");
+        // Kimi Code: sessions/<working directory>/<session>/agents/main/wire.jsonl, next to the session's own files.
+        let said = r#"{"type":"context.append_message","message":{"role":"user","content":[{"type":"text","text":"Kimi 新版怎么分屏"}],"toolCalls":[]}}"#;
+        let wire = scratch.write(".kimi-code/sessions/3f2a9c1d/session_1377-abc/agents/main/wire.jsonl", &format!("{said}\n"));
+        scratch.write(".kimi-code/sessions/3f2a9c1d/session_1377-abc/state.json", "{}");
+        scratch.write(".kimi-code/sessions/77aa/session_0001-zzz/agents/main/wire.jsonl", "");
+        let roots = scratch.roots();
+        assert_eq!(transcript_in(&roots, "kimi", "session_1377-abc"), Some(wire));
+        assert_eq!(transcript_in(&roots, "kimi", "session_9999-none"), None);
+        // A session folder with no conversation written yet is not a transcript.
+        std::fs::create_dir_all(scratch.0.join(".kimi-code/sessions/77aa/session_0002-new")).unwrap();
+        assert_eq!(transcript_in(&roots, "kimi", "session_0002-new"), None);
+        let cache = SearchCache::default();
+        let hits = cache.search_in(&roots, &[Session { agent: "kimi-a", kind: "kimi", session_id: "session_1377-abc" }], "分屏");
+        assert_eq!(hits, vec![Hit { agent: "kimi-a".into(), count: 1, snippet: "Kimi 新版怎么分屏".into(), user: true }]);
+    }
+
+    #[test]
+    fn an_empty_kimi_code_home_means_the_default_folder() {
+        let home = Path::new("/Users/someone");
+        assert_eq!(kimi_sessions_dir(None, home), home.join(".kimi-code/sessions"));
+        assert_eq!(kimi_sessions_dir(Some("".into()), home), home.join(".kimi-code/sessions"));
+        assert_eq!(kimi_sessions_dir(Some("/elsewhere/kimi".into()), home), Path::new("/elsewhere/kimi/sessions"));
     }
 
     #[test]
