@@ -296,6 +296,7 @@ export function underlinedFileLinks(text: string, cells: readonly Placed[], sour
     while (end < text.length && cells[end]?.underlined && cells[end].y === cells[start].y) end++;
     // A title ends where its row's underline does. When that is no title, it may carry on below: the first row
     // end that completes one, so the title after it, and two titles on neighboring rows, are still read apart.
+    // The cost: a title that wraps exactly after a shorter title's text is read as the shorter one.
     const known = (to: number) => source.some((item) => item.label === text.slice(start, to));
     for (let more = end; !known(end) && more < text.length && cells[more]?.underlined;) {
       const y = cells[more].y;

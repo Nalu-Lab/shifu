@@ -250,6 +250,7 @@ export class TerminalPanel implements IContentRenderer {
     // keydown must be swallowed too, or xterm.js sends its own CR for it and the message is submitted.
     if (e.key === "Enter" && e.shiftKey) {
       if (e.type === "keydown") {
+        this.flushHeld();
         const kind = findAgent(this.name)?.kind;
         if (kind === "claude" || kind === "codex" || kind === "codebuddy") this.afterScroll(() => termShiftEnter(this.name, this.ptyId ?? undefined).catch(reportError));
         // Kimi and Antigravity take Ctrl-J as a new line.
@@ -376,6 +377,12 @@ export class TerminalPanel implements IContentRenderer {
       held.events.push(e);
       if (held.link) this.activateHeld(held);
     };
+    // A link's release that never arrives (the window lost the mouse meanwhile): the hold ends when the window
+    // loses focus, or the mouse next moves with no button down.
+    const lost = (e: Event) => {
+      const waiting = !!held.link && held.events.length === 1;
+      if (waiting && (e.type === "blur" || (e as MouseEvent).buttons === 0)) held.end();
+    };
     const timer = window.setTimeout(() => {
       if (this.held === held && !held.link) this.releaseHeld();
     }, HOLD_LIMIT_MS);
@@ -384,11 +391,15 @@ export class TerminalPanel implements IContentRenderer {
       end: () => {
         window.clearTimeout(timer);
         document.removeEventListener("mouseup", onUp, true);
+        document.removeEventListener("mousemove", lost, true);
+        window.removeEventListener("blur", lost);
         if (this.held === held) this.held = null;
       },
     };
     this.held = held;
     document.addEventListener("mouseup", onUp, true);
+    document.addEventListener("mousemove", lost, true);
+    window.addEventListener("blur", lost);
     this.linkAt(at).then((link) => {
       if (this.held !== held) return;
       if (!link) return this.releaseHeld();
@@ -433,13 +444,21 @@ export class TerminalPanel implements IContentRenderer {
     if (held.link && inLink(held.link, this.cellAt(release, held.screen))) held.link.activate(release, held.link.text);
   }
 
+  /** Later input goes after a press still waiting to be sent on. */
+  private flushHeld(): void {
+    if (this.held && !this.held.link && !this.replayingPress) this.releaseHeld();
+  }
+
   /** Give the program the held press and what waited with it, through xterm so each report keeps its encoding.
    *  A button still down is released by the hand: xterm listens for that once it has seen the press. */
   private releaseHeld(): void {
     const held = this.held;
     if (!held) return;
     held.end();
-    if (held.link) return;
+    // Never from a screen that is off the page or has no size (a parked panel): xterm would measure nothing and
+    // write NaN coordinates to the pane, which the program reads as typed text starting with Esc.
+    const box = held.screen.getBoundingClientRect();
+    if (held.link || !held.screen.isConnected || box.width <= 0 || box.height <= 0) return;
     this.replayingPress = true;
     try {
       for (const e of held.events) (e.type === "mousedown" ? held.screen : document).dispatchEvent(new MouseEvent(e.type, e));
@@ -520,7 +539,7 @@ export class TerminalPanel implements IContentRenderer {
    *  it reaches the program: CodeBuddy does not take the mouse, and its pickers ignored Enter after a scroll. */
   private key(data: string): void {
     // Keys, wheel turns and other presses do not overtake a press still waiting; the mouse merely moving may.
-    if (this.held && !this.held.link && !this.replayingPress && !mouseMoved(data)) this.releaseHeld();
+    if (!mouseMoved(data)) this.flushHeld();
     this.typed?.sent(); // now, not when it goes out: the input-method check runs before a queued key leaves
     const mouse = mouseReport(data);
     if (mouse) {
@@ -539,6 +558,7 @@ export class TerminalPanel implements IContentRenderer {
   /** Wheel turns from the scroll bar: the same reports a mouse over the middle of the terminal sends. */
   private wheel(up: boolean, count: number): void {
     const report = wheelReport(up, Math.ceil(this.term.cols / 2), Math.ceil(this.term.rows / 2));
+    this.flushHeld();
     this.scrolled = true;
     this.strip.noteWheel(up ? count : -count);
     this.afterScroll(() => this.send(report.repeat(count)), false);
@@ -680,6 +700,8 @@ export class TerminalPanel implements IContentRenderer {
   }
 
   dispose(): void {
+    // A press still waiting belongs to a screen that is leaving the page: it is dropped, not sent on later.
+    this.held?.end();
     const pool = TerminalPanel.parked;
     if (!this.opened || this.ptyId === null || pool.has(this.name) || findAgent(this.name)?.exited) {
       this.destroy();
@@ -703,6 +725,7 @@ export class TerminalPanel implements IContentRenderer {
 
   private destroy(): void {
     this.destroyed = true;
+    this.held?.end();
     window.clearTimeout(this.retryTimer);
     this.outbox.invalidate();
     this.unsubscribe?.();

@@ -513,6 +513,7 @@ async function codexScene(run) {
         if (cmd === "file_read") return new TextEncoder().encode("# 主稿\n\n## 第一节\n\n正文").buffer;
         if (cmd === "preview_allow") return { id: "0".repeat(32), name: "主稿-v4.md" };
         if (cmd === "term_attach") return 1;
+        if (cmd === "term_shift_enter") window.reports.push("shift-enter");
         if (cmd === "pty_write") {
           const m = /^\x1b\[<(\d+);\d+;(\d+)([Mm])$/.exec(args.data);
           if (!m) window.reports.push(args.data);
@@ -533,6 +534,8 @@ async function codexScene(run) {
         sameGroup: ws.api.activePanel.group.id === chat.group.id, active: ws.api.activePanel.id,
       });
       window.selectChat = () => ws.open("demo");
+      // What a task switch does to the conversation's panel: off the page, its terminal kept for the way back.
+      window.park = () => ws.api.removePanel(ws.api.getPanel("demo"));
       const term = window.term = chat.view.content.term;
       // The mouse modes Codex turns on, then a reply: the link (row 0), prose (row 2), a heading (row 4; underlined,
       // not a link).
@@ -551,13 +554,14 @@ async function codexScene(run) {
       }).observe(document.body, { childList: true });
     })()`);
     // The stylesheets and the terminal's fit arrive after the first paint; cells are measured once they have.
-    await page.evaluate(async () => {
+    const settled = () => page.evaluate(async () => {
       const box = () => JSON.stringify([document.querySelector(".xterm-screen").getBoundingClientRect(), window.term.cols]);
       for (let last = "", same = 0; same < 3; same = box() === last ? same + 1 : 0) {
         last = box();
         await new Promise(resolve => setTimeout(resolve, 100));
       }
     });
+    await settled();
     const before = await page.evaluate(() => window.chatLayout());
     const move = async (column, row) => {
       const point = await page.evaluate(([column, row]) => window.cell(column, row), [column, row]);
@@ -566,7 +570,7 @@ async function codexScene(run) {
     const click = async () => { await page.mouse.down(); await page.mouse.up(); };
     const view = page.getByRole("menuitem", { name: "View in Shifu" });
     await run({
-      page, move, click, view,
+      page, move, click, view, settled,
       reports: () => page.evaluate(() => window.reports),
       // The pointer comes from the prose onto a cell with no pause, as a tap or a scripted click does.
       arrive: async (column, row) => { await move(30, 2); await move(column, row); },
@@ -709,4 +713,75 @@ it.skipIf(!connector)("a click elsewhere and a typed key do not overtake a press
   await click();
   await page.keyboard.type("y");
   await expect.poll(reports, { timeout: 2000 }).toEqual(["M5", "m5", "y"]);
+}), 30000);
+
+for (const released of [false, true]) {
+  it.skipIf(!connector)(`a press on underlined Codex text still waiting${released ? ", with its release," : ""} when the conversation's panel leaves the page is dropped, and the panel works as before when it comes back`, () => codexScene(async ({ page, arrive, click, view, settled, reports }) => {
+    await page.evaluate(() => { window.lookup.hang = true; });
+    await arrive(3, 4);
+    await page.mouse.down();
+    if (released) await page.mouse.up();
+    await page.evaluate(() => window.park());
+    // Past the limit, and past the hand's release: nothing is written to the pane, least of all a report with no
+    // coordinates.
+    await page.waitForTimeout(600);
+    expect(await reports()).toEqual([]);
+    if (!released) await page.mouse.up();
+    await page.waitForTimeout(400);
+    expect(await reports()).toEqual([]);
+    // The same terminal, taken back for the conversation. Its next reply is looked up afresh (the unanswered
+    // lookup is shared by every question about the reply it was for).
+    await page.evaluate(() => { window.lookup.hang = false; window.setAgent({ status_since: 5 }); window.selectChat(); });
+    await settled();
+    expect(await page.evaluate(() => window.term.element.isConnected)).toBe(true);
+    await arrive(3, 4);
+    await click();
+    await expect.poll(reports, { timeout: 2000 }).toEqual(["M5", "m5"]);
+    await arrive(6, 0);
+    await click();
+    await view.waitFor();
+    await page.waitForTimeout(400);
+    expect(await reports()).toEqual(["M5", "m5"]);
+  }), 30000);
+}
+
+it.skipIf(!connector)("Shift+Enter does not overtake a press on underlined Codex text that is still waiting", () => codexScene(async ({ page, arrive, click, reports }) => {
+  await page.evaluate(() => { window.lookup.hang = true; });
+  await arrive(3, 4);
+  await click();
+  await page.keyboard.press("Shift+Enter");
+  await expect.poll(reports, { timeout: 2000 }).toEqual(["M5", "m5", "shift-enter"]);
+  await page.waitForTimeout(500);
+  expect(await reports()).toEqual(["M5", "m5", "shift-enter"]);
+}), 30000);
+
+it.skipIf(!connector)("a press on a Codex title whose release never arrives stops waiting when the mouse next moves with no button down", () => codexScene(async ({ page, arrive, move, click, view, reports }) => {
+  // Releases are kept from everything that listens after this, until `heard` is called. Then, what the
+  // conversation's terminal listens for on the document, counted from here on.
+  await page.evaluate(() => {
+    const add = document.addEventListener.bind(document);
+    const remove = document.removeEventListener.bind(document);
+    const swallow = (e) => e.stopImmediatePropagation();
+    add("mouseup", swallow, true);
+    window.heard = () => remove("mouseup", swallow, true);
+    window.listening = 0;
+    document.addEventListener = (type, ...rest) => { if (type === "mouseup" || type === "mousemove") window.listening++; return add(type, ...rest); };
+    document.removeEventListener = (type, ...rest) => { if (type === "mouseup" || type === "mousemove") window.listening--; return remove(type, ...rest); };
+  });
+  await arrive(6, 0);
+  await page.mouse.down();
+  // The answer comes (a file link) while the button is down; then the release is lost.
+  await page.waitForTimeout(500);
+  await page.mouse.up();
+  await page.evaluate(() => window.heard());
+  expect(await page.evaluate(() => window.listening)).toBeGreaterThan(0);
+  await move(7, 0);
+  await expect.poll(() => page.evaluate(() => window.listening)).toBe(0);
+  expect(await view.count()).toBe(0);
+  // The next click on the title is a click of its own.
+  await move(6, 0);
+  await click();
+  await view.waitFor();
+  expect(await page.evaluate(() => window.menus)).toBe(1);
+  expect(await reports()).toEqual([]);
 }), 30000);
