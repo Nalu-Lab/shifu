@@ -44,6 +44,9 @@ const IMAGE: &[&str] = &["png", "jpg", "jpeg", "gif", "webp", "svg", "avif", "bm
 const MODULE: &[&str] = &["js", "mjs"];
 /// A range answer carries at most this much; the player asks again for the rest.
 const MAX_RANGE: u64 = 4 * 1024 * 1024;
+/// An answer without `Range` is the whole file in one buffer (the webview takes a finished body; nothing streams), so
+/// it has a ceiling: pages, scripts, styles, fonts, images and WebAssembly fit; video and audio are asked for in ranges.
+const MAX_WHOLE: u64 = 64 * 1024 * 1024;
 /// What a previewed page may do, also sent with every answer, so it holds wherever a document is loaded from here.
 const PAGE_SANDBOX: &str = "sandbox allow-scripts allow-forms allow-modals";
 
@@ -321,6 +324,10 @@ pub fn respond(grants: &Grants, request: &Request<Vec<u8>>) -> Response<Vec<u8>>
     if request.method() == Method::HEAD {
         return response.status(code).header(header::CONTENT_LENGTH, size).body(Vec::new()).unwrap();
     }
+    // Never the whole of a huge file in memory: only a range request reaches past the ceiling.
+    if code == StatusCode::OK && len > MAX_WHOLE {
+        return Response::builder().status(StatusCode::PAYLOAD_TOO_LARGE).header(header::ACCEPT_RANGES, "bytes").body(Vec::new()).unwrap();
+    }
     // Positional reads on the handle: requests on one grant share it without moving each other's offset.
     let mut body = vec![0u8; size as usize];
     let mut filled = 0;
@@ -542,6 +549,37 @@ mod tests {
             assert_eq!(get(&grants, &clip.id, "clip.mp4", &[("range", bad)]).status(), StatusCode::RANGE_NOT_SATISFIABLE, "{bad}");
         }
         assert_eq!(get(&grants, &clip.id, "clip.mp4", &[]).body(), b"0123456789");
+    }
+
+    #[test]
+    fn a_file_past_the_whole_answer_limit_is_refused_without_a_range_and_still_plays_in_ranges() {
+        let dir = fixture("whole");
+        // Sparse: sized past the limit without writing it.
+        let sized = |file: &str, len: u64| std::fs::File::create(dir.0.join(file)).unwrap().set_len(len).unwrap();
+        sized("site/huge.bin", MAX_WHOLE + 1);
+        sized("site/large.bin", MAX_WHOLE);
+        sized("huge.mp4", MAX_WHOLE + 1);
+        let grants = Grants::default();
+        let site = open(&grants, &dir, "site/index.html", Kind::Page);
+        let clip = open(&grants, &dir, "huge.mp4", Kind::Media);
+        for (id, file) in [(&site.id, "huge.bin"), (&clip.id, "huge.mp4")] {
+            let whole = get(&grants, id, file, &[]);
+            assert_eq!(whole.status(), StatusCode::PAYLOAD_TOO_LARGE, "{file}");
+            assert!(whole.body().is_empty(), "{file}");
+            // What a player sends: the first bytes, the rest (cut to one range), the end.
+            let first = get(&grants, id, file, &[("range", "bytes=0-1")]);
+            assert_eq!((first.status(), first.body().len()), (StatusCode::PARTIAL_CONTENT, 2), "{file}");
+            let rest = get(&grants, id, file, &[("range", "bytes=0-")]);
+            assert_eq!((rest.status(), rest.body().len() as u64), (StatusCode::PARTIAL_CONTENT, MAX_RANGE), "{file}");
+            assert_eq!(rest.headers()[header::CONTENT_RANGE], format!("bytes 0-{}/{}", MAX_RANGE - 1, MAX_WHOLE + 1), "{file}");
+            assert_eq!(get(&grants, id, file, &[("range", "bytes=-3")]).body().len(), 3, "{file}");
+            // HEAD reads nothing, so it still tells the size.
+            let head = respond(&grants, &request(Method::HEAD, id, file, &[]));
+            assert_eq!((head.status(), &head.headers()[header::CONTENT_LENGTH]), (StatusCode::OK, &header::HeaderValue::from(MAX_WHOLE + 1)), "{file}");
+        }
+        // Right at the limit, the whole file is still answered.
+        let large = get(&grants, &site.id, "large.bin", &[]);
+        assert_eq!((large.status(), large.body().len() as u64), (StatusCode::OK, MAX_WHOLE));
     }
 
     #[test]
