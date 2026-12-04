@@ -232,7 +232,8 @@ const POLL_FOR_MS = 20 * 60 * 1000;
 const START_GRACE_MS = 10_000;
 /** Which action is under way, shown on its row. */
 let running: SetupAction | null = null;
-/** A terminal action's tab is being opened: a second click meanwhile would open a second tab. */
+/** A terminal action's tab is being opened (a second click meanwhile would open a second tab), or Shifu's Node is
+ *  being removed (a tab opened meanwhile would run a command on a runtime that is on its way out). */
 let opening = false;
 /** The install whose command exited without the agent showing up (offline, a proxy, an npm error). */
 let stalled: SetupAction | null = null;
@@ -267,6 +268,16 @@ export function startSetupRun(end: (latest: boolean) => void): SetupRun {
   };
 }
 
+/** The run whose 返回 button is up, and the overlay waiting behind it. */
+let waiting: { overlay: HTMLElement; run: SetupRun } | null = null;
+
+/** Ends the wait an overlay is hidden behind, as 返回 does: the overlay is back on screen. An overlay names itself
+ *  when it closes, so its 返回 button, its polls and its row's "in progress" never outlive it. With no overlay named
+ *  it is whichever one waits: the menu asked for the checklist or the guide, and the one in the page is hidden. */
+export function endSetupWait(overlay?: HTMLElement): void {
+  if (waiting && (!overlay || waiting.overlay === overlay)) waiting.run.finish();
+}
+
 const STALLED = (): string => tr("没装完，见标签页", "Install didn't finish — see the tab");
 
 /** Runs `action`. Terminal ones hide `overlay` behind a small 返回 button and check every few seconds; once the
@@ -277,13 +288,21 @@ export async function runAction(action: SetupAction, overlay: HTMLElement, repai
     repaint();
     return;
   }
+  // Nothing below starts while a tab is opening or its command may still be running: not a second tab, and not the
+  // removal of the Node an install or update is using.
+  if (running || opening) return;
   if (action.do === "node-remove") {
-    await setupNodeRemove();
-    await refreshClis();
+    opening = true;
+    delete overlay.dataset.removeArmed;
+    try {
+      await setupNodeRemove();
+      await refreshClis();
+    } finally {
+      opening = false;
+    }
     repaint();
     return;
   }
-  if (running || opening) return;
   opening = true;
   let tab: string | null;
   try {
@@ -291,13 +310,19 @@ export async function runAction(action: SetupAction, overlay: HTMLElement, repai
   } finally {
     opening = false;
   }
+  // Closed while the tab was opening (Escape, 关闭, 跳过): the command runs in its tab, and there is no overlay left
+  // to step aside for it or to come back.
+  if (!overlay.isConnected) return;
   running = action;
   stalled = null;
   overlay.hidden = true;
+  // Stepping aside for another action is not a confirmation left waiting.
+  delete overlay.dataset.removeArmed;
   const backText = tr("返回准备情况", "Back to Setup");
   const run = startSetupRun((latest) => {
     window.clearInterval(timer);
     back.remove();
+    if (waiting?.run === run) waiting = null;
     if (!latest) return;
     running = null;
     overlay.hidden = false;
@@ -305,6 +330,7 @@ export async function runAction(action: SetupAction, overlay: HTMLElement, repai
   });
   const back = button(backText, "btn primary setup-back", () => run.finish());
   document.body.append(back);
+  waiting = { overlay, run };
   const started = Date.now();
   let seenBusy = false;
   const timer = window.setInterval(() => {
@@ -334,7 +360,13 @@ function row(item: CheckItem, overlay: HTMLElement | null, repaint: () => void):
   const head = document.createElement("div");
   head.className = "setup-item-head";
   const same = (a: SetupAction | null): boolean => Boolean(item.action && a?.do === item.action.do && a.kind === item.action.kind);
-  const detail = same(stalled) ? STALLED() : same(running) ? tr("进行中…", "In progress…") : item.detail;
+  // 移除… clicked once, waiting for the second click. Kept on the overlay, not on the button: the rows are built again
+  // whenever the detection or the permission check answers, and that is no reason to forget the first click.
+  const armed = (action: SetupAction): boolean => action.do === "node-remove" && overlay?.dataset.removeArmed === "1";
+  const removing = [item.action, item.also].some((a) => a && armed(a));
+  const detail = removing
+    ? removeWarning(getClis()?.node?.agents ?? [])
+    : same(stalled) ? STALLED() : same(running) ? tr("进行中…", "In progress…") : item.detail;
   head.append(
     Object.assign(document.createElement("span"), { className: "setup-mark", textContent: MARKS[item.state], ariaHidden: "true" }),
     Object.assign(document.createElement("span"), { className: "setup-label", textContent: item.label }),
@@ -343,11 +375,12 @@ function row(item: CheckItem, overlay: HTMLElement | null, repaint: () => void):
   const detailEl = head.lastElementChild as HTMLElement;
   for (const action of overlay ? [item.action, item.also] : []) {
     if (!action || !overlay) continue;
-    const go = button(actionText(action), "btn setup-go", () => {
+    const confirm = tr("确认移除", "Confirm Remove");
+    const go = button(armed(action) ? confirm : actionText(action), "btn setup-go", () => {
       // Removing takes the agents installed with it too: a second click confirms, after saying so.
-      if (action.do === "node-remove" && !go.dataset.armed) {
-        go.dataset.armed = "1";
-        go.textContent = tr("确认移除", "Confirm Remove");
+      if (action.do === "node-remove" && !armed(action)) {
+        overlay.dataset.removeArmed = "1";
+        go.textContent = confirm;
         detailEl.textContent = removeWarning(getClis()?.node?.agents ?? []);
         return;
       }
@@ -421,8 +454,10 @@ export function setupNotes(report: CliReport | null): HTMLElement[] {
 let openClose: (() => void) | null = null;
 
 /** The checklist over the window, from the menu or at start while something is missing. Repainted whenever the
- *  detection answers again (重新检查, coming back to the window, an action finishing). */
+ *  detection answers again (重新检查, coming back to the window, an action finishing). Asked for while it (or the
+ *  guide) waits behind 返回, it comes back as 返回 would bring it. */
 export function showSetupChecklist(): void {
+  endSetupWait();
   if (openClose) return;
   const overlay = document.createElement("div");
   overlay.className = "guide setup-overlay";
@@ -464,6 +499,7 @@ export function showSetupChecklist(): void {
     stop();
     window.removeEventListener("keydown", onKey, true);
     window.removeEventListener("focus", checkExtras);
+    endSetupWait(overlay);
     overlay.remove();
     openClose = null;
   };

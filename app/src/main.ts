@@ -79,7 +79,7 @@ import { currentlyNeeding, nextNotices, type Notice, type Notified, staleNotices
 import { closeNewPopover, currentDefaultKind, setDefaultKind, showAddAgentPopover, showNewTaskPopover } from "./newpopover";
 import { WELCOME_GUIDE, shouldShowGuide, showGuide } from "./onboarding";
 import { ensurePermissionsChosen } from "./permissions";
-import { setSetupTabOpener, setupReady, showSetupChecklist } from "./setupcheck";
+import { endSetupWait, setSetupTabOpener, setupReady, showSetupChecklist } from "./setupcheck";
 import { startPtyBus } from "./ptybus";
 import { beginNav, coalescingSync, isLatestNav, latestWriter } from "./nav";
 import { HIDDEN_ROLES_KEY, ROLES as ROLE_IDS, Sidebar, type Role } from "./sidebar";
@@ -946,8 +946,10 @@ async function main() {
     else if (payload === "appearance") showAppearancePopover(sidebar.newButton);
     else if (payload === "check-update") checkForUpdates();
     // Help → Welcome Guide: the first-run guide again, at any time, over the Setup Checklist too (#313). One at a
-    // time. The remote controller steps aside for it (menuroute.ts).
+    // time. The remote controller steps aside for it (menuroute.ts). A guide (or checklist) waiting behind "Back to
+    // Setup" is brought back first, so the guide in the page is the one on screen (#322).
     else if (payload === "welcome-guide") {
+      endSetupWait();
       if (!document.querySelector(`.${WELCOME_GUIDE}`)) showGuide(createTasks);
     }
     else if (payload === "setup-check") {

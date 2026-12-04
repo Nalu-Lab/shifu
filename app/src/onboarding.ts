@@ -20,7 +20,7 @@ import { tr } from "./i18n";
 import { type AgentSpec, getClis, onClisChange, splitAgents } from "./models";
 import { currentDefaultKind, setDefaultKind } from "./newpopover";
 import { reportError } from "./store";
-import { installItems, pageLinks, pageOnly, rowsElement, signInItems } from "./setupcheck";
+import { endSetupWait, installItems, pageLinks, pageOnly, rowsElement, signInItems } from "./setupcheck";
 import { projectName } from "./tasks";
 import { markFor, vendorIcon } from "./vendoricons";
 
@@ -148,6 +148,8 @@ export function showGuide(createTasks: CreateTasks): void {
   let moreOpen = false;
   const close = () => {
     stop();
+    // 开始 can finish while the guide waits behind 返回 for a Sign In or Install tab.
+    endSetupWait(overlay);
     overlay.remove();
     guideDoneSet().catch(reportError);
   };
@@ -321,6 +323,8 @@ export function showGuide(createTasks: CreateTasks): void {
   function paintStart(): void {
     const reason = startBlocker(ticked.size, guideAgents(getClis()), getClis());
     start.disabled = busy || reason !== null;
+    // 开始 is creating the tasks: 跳过 would close a guide whose tasks still arrive, open, and close it again.
+    skip.disabled = busy;
     why.textContent = busy ? "" : (reason ?? "");
     start.title = busy ? "" : (reason ?? "");
   }
