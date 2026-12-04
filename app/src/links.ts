@@ -286,13 +286,17 @@ function renderedLabelStart(text: string, link: FoundLink, breaks: readonly numb
   return action ? rowStart + prefix.indexOf(action[1]) : link.start;
 }
 
-/** Full underlined Codex titles use the source session's unambiguous file destination. */
+/** Full underlined Codex titles use the source session's unambiguous file destination. A title that ran into the
+ *  pane's edge carries on in the rows glued below it; when the rows together are no title, each row is read alone. */
 export function underlinedFileLinks(text: string, cells: readonly Placed[], source: readonly CodexFileLink[]): FoundLink[][] {
   const links: FoundLink[][] = [];
   for (let start = 0; start < text.length; start++) {
     if (!cells[start]?.underlined) continue;
     let end = start + 1;
     while (end < text.length && cells[end]?.underlined && cells[end].y === cells[start].y) end++;
+    let wrapped = end;
+    while (wrapped < text.length && cells[wrapped]?.underlined) wrapped++;
+    if (wrapped > end && source.some((item) => item.label === text.slice(start, wrapped))) end = wrapped;
     const label = text.slice(start, end);
     const targets = source.filter((item) => item.label === label)
       .map((item) => parseLinkTarget(item.target, true))
