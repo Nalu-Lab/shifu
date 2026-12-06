@@ -52,7 +52,7 @@ async function start(browser, server, state) {
         case "tasks_load": return copy(state.file);
         case "layout_load": return state.layouts[args.taskId] ?? null;
         case "layout_save": state.layouts[args.taskId] = args.json; return null;
-        case "agent_resume": {
+        case "agent_resume": case "agent_retry": {
           const agent = state.agents.find((a) => a.name === args.name);
           if (!agent) throw "no agent named " + args.name;
           if (!agent.exited) throw args.name + " is still running";
@@ -60,6 +60,7 @@ async function start(browser, server, state) {
           Object.assign(agent, { exited: false, status: "running", status_since: agent.status_since + 1 });
           return null;
         }
+        case "agent_launch_failure": return state.launchFailure ?? null;
         case "task_delete": {
           const gone = state.file.tasks.find((t) => t.id === args.id);
           if (!gone) throw "no task " + args.id;
@@ -125,6 +126,8 @@ function scene(name, body) {
 
 /** The conversations a resume was asked for, in order. */
 const resumes = (page) => page.evaluate("(window.__calls.agent_resume ?? []).map((a) => a.name)");
+/** Every start of a conversation asked for, resume or retry, in order. */
+const starts = (page) => page.evaluate("[...(window.__calls.agent_resume ?? []).map((a) => 'resume ' + a.name), ...(window.__calls.agent_retry ?? []).map((a) => 'retry ' + a.name)]");
 const parked = (page, cmd, count) => expect.poll(() => page.evaluate((c) => window.__parked(c), cmd), { timeout: 5000 }).toBe(count);
 const unhold = (page, cmd) => page.evaluate((c) => window.__unhold(c), cmd);
 /** Lets every promise, frame and timer already due in the page run. */
@@ -137,6 +140,13 @@ const focusedTab = (page, title) => expect.poll(() => page.evaluate("document.ac
 /** The Exited banner of the terminal in front. */
 const bannerShown = (page) => page.evaluate("[...document.querySelectorAll('.term-banner')].some((b) => !b.hidden && b.getClientRects().length > 0)");
 const emitMenu = (page, item) => page.evaluate(`import("/node_modules/@tauri-apps/api/event.js").then(({ emit }) => emit("menu", "${item}"))`);
+
+/** The Resume (or Retry) button of the banner in front. */
+const bannerButton = (page) => page.locator(".term-banner:visible .term-banner-head .btn");
+/** Whether the page has shown an error with this text. */
+const errorShown = (page, text) => page.evaluate((t) => document.body.innerText.includes(t), text);
+/** A conversation that ended right at its launch: its banner offers Retry. */
+const launchFailure = { reason: "other", message: "It ended as it started", command: null, install_url: null, output: [] };
 
 /** One task with a running conversation and one whose process is gone; with no saved layout the last is in front. */
 const pair = () => ({ file: { current: "o", tasks: [task("o", "Orig", 1, ["live", "gone"])] },
@@ -304,4 +314,91 @@ scene("a resume that fails is not asked again until the tab is clicked again", a
   await expect.poll(() => resumes(page), { timeout: 5000 }).toEqual(["gone", "gone"]);
   await settle(page);
   expect(await resumes(page)).toEqual(["gone", "gone"]);
+});
+
+scene("the banner's Resume while a tab click's resume is on its way asks for none and shows no error", async (open) => {
+  const page = await open(pair());
+  await tab(page, "Live work").click();
+  await frontIs(page, "Live work");
+  await page.evaluate(() => window.__hold("agent_resume"));
+  await tab(page, "Gone work").click();
+  await parked(page, "agent_resume", 1);
+  // Disabled while the resume is on its way; a click on it does nothing.
+  await expect.poll(() => bannerButton(page).isDisabled(), { timeout: 5000 }).toBe(true);
+  await bannerButton(page).click({ force: true });
+  await bannerButton(page).evaluate((b) => b.click());
+  await settle(page);
+  expect(await resumes(page)).toEqual(["gone"]);
+  await unhold(page, "agent_resume");
+  await expect.poll(() => bannerShown(page), { timeout: 5000 }).toBe(false);
+  await settle(page);
+  expect(await resumes(page)).toEqual(["gone"]);
+  expect(await errorShown(page, "still running")).toBe(false);
+});
+
+scene("a tab click while the banner's Resume is on its way asks for no second resume", async (open) => {
+  const page = await open(pair());
+  await frontIs(page, "Gone work");
+  await page.evaluate(() => window.__hold("agent_resume"));
+  await bannerButton(page).click({ timeout: 5000 });
+  await parked(page, "agent_resume", 1);
+  await tab(page, "Gone work").click();
+  await tab(page, "Live work").click();
+  await tab(page, "Gone work").click();
+  await settle(page);
+  expect(await resumes(page)).toEqual(["gone"]);
+  await unhold(page, "agent_resume");
+  await frontIs(page, "Gone work");
+  await expect.poll(() => bannerShown(page), { timeout: 5000 }).toBe(false);
+  expect(await resumes(page)).toEqual(["gone"]);
+  expect(await errorShown(page, "still running")).toBe(false);
+});
+
+scene("after a resume fails the banner's Resume works again", async (open) => {
+  const page = await open({ ...pair(), resumeFails: true });
+  await tab(page, "Live work").click();
+  await frontIs(page, "Live work");
+  await tab(page, "Gone work").click();
+  await expect.poll(() => resumes(page), { timeout: 5000 }).toEqual(["gone"]);
+  await expect.poll(() => errorShown(page, "could not start gone"), { timeout: 5000 }).toBe(true);
+  await expect.poll(() => bannerButton(page).isEnabled(), { timeout: 5000 }).toBe(true);
+  await page.evaluate(() => { window.__state.resumeFails = false; });
+  await bannerButton(page).click({ timeout: 5000 });
+  await expect.poll(() => resumes(page), { timeout: 5000 }).toEqual(["gone", "gone"]);
+  await expect.poll(() => bannerShown(page), { timeout: 5000 }).toBe(false);
+});
+
+scene("a conversation whose banner offers Retry: a tab click and Retry start it once between them", async (open) => {
+  const page = await open({ ...pair(), launchFailure });
+  await tab(page, "Live work").click();
+  await frontIs(page, "Live work");
+  // The tab, as the sidebar does, asks for a resume; Retry meanwhile asks for nothing.
+  await page.evaluate(() => { window.__hold("agent_resume"); window.__hold("agent_retry"); });
+  await tab(page, "Gone work").click();
+  await parked(page, "agent_resume", 1);
+  await expect.poll(() => bannerButton(page).textContent(), { timeout: 5000 }).toBe("Retry");
+  await expect.poll(() => bannerButton(page).isDisabled(), { timeout: 5000 }).toBe(true);
+  await bannerButton(page).evaluate((b) => b.click());
+  await settle(page);
+  expect(await starts(page)).toEqual(["resume gone"]);
+  await unhold(page, "agent_resume");
+  await expect.poll(() => bannerShown(page), { timeout: 5000 }).toBe(false);
+  expect(await starts(page)).toEqual(["resume gone"]);
+});
+
+scene("a tab click while the banner's Retry is on its way asks for nothing more", async (open) => {
+  const page = await open({ ...pair(), launchFailure });
+  await frontIs(page, "Gone work");
+  await page.evaluate(() => { window.__hold("agent_resume"); window.__hold("agent_retry"); });
+  await expect.poll(() => bannerButton(page).textContent(), { timeout: 5000 }).toBe("Retry");
+  await bannerButton(page).click({ timeout: 5000 });
+  await parked(page, "agent_retry", 1);
+  await tab(page, "Gone work").click();
+  await tab(page, "Live work").click();
+  await tab(page, "Gone work").click();
+  await settle(page);
+  expect(await starts(page)).toEqual(["retry gone"]);
+  await unhold(page, "agent_retry");
+  await expect.poll(() => bannerShown(page), { timeout: 5000 }).toBe(false);
+  expect(await starts(page)).toEqual(["retry gone"]);
 });

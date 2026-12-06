@@ -16,6 +16,7 @@ import { getClis, onClisChange, pickArgs, pickFor, refreshClis, refreshModels, s
 import {
   agentKill,
   agentResume,
+  agentRetry,
   agentsList,
   botList,
   botJoin,
@@ -79,6 +80,7 @@ import { currentlyNeeding, nextNotices, type Notice, type Notified, staleNotices
 import { closeNewPopover, currentDefaultKind, setDefaultKind, showAddAgentPopover, showNewTaskPopover } from "./newpopover";
 import { WELCOME_GUIDE, shouldShowGuide, showGuide } from "./onboarding";
 import { ensurePermissionsChosen } from "./permissions";
+import { setRelaunch, showRelaunchBusy } from "./launchfailure";
 import { endSetupWait, setSetupTabOpener, setupReady, showSetupChecklist } from "./setupcheck";
 import { startPtyBus } from "./ptybus";
 import { beginNav, coalescingSync, isLatestNav, latestWriter } from "./nav";
@@ -249,17 +251,27 @@ async function main() {
     dismissWaitingFor(name);
     resumeExited(name);
   };
-  /** Conversations whose resume was asked for and is not answered yet. */
-  const resuming = new Set<string>();
-  /** Starts the process of a conversation whose process is gone, when the user chose it: its row in the sidebar or
-   *  its tab (#348). Asked once: choosing it again while the resume is on its way would be refused by the backend
-   *  ("still running"), so the list is read again before the next one may be asked. One that fails is reported and
-   *  left as it is, until the user chooses it again. */
-  const resumeExited = (name: string) => {
-    if (!findAgent(name)?.exited || resuming.has(name)) return;
-    resuming.add(name);
-    void agentResume(name).then(syncAgents).catch(reportError).finally(() => resuming.delete(name));
+  /** Conversations whose resume or retry was asked for and is not answered yet. */
+  const relaunching = new Set<string>();
+  /** Starts the process of a conversation whose process is gone, when the user chose it: its row in the sidebar, its
+   *  tab (#348), or its banner's Resume or Retry. Asked once: another start of it while one is on its way would be
+   *  refused by the backend ("still running"), or launch it twice when the first dies at once, so the list is read
+   *  again before the next one may be asked. One that fails is reported and left as it is, until the user chooses
+   *  it again. */
+  const relaunch = (name: string, action: "resume" | "retry") => {
+    if (!findAgent(name)?.exited || relaunching.has(name)) return;
+    relaunching.add(name);
+    showRelaunchBusy();
+    void (action === "retry" ? agentRetry(name) : agentResume(name))
+      // It started: a list that cannot be read now is that read's failure, not the start's.
+      .then(() => syncAgents().catch(reportError), reportError)
+      .finally(() => {
+        relaunching.delete(name);
+        showRelaunchBusy();
+      });
   };
+  const resumeExited = (name: string) => relaunch(name, "resume");
+  setRelaunch({ run: relaunch, busy: (name) => relaunching.has(name) });
   /** A click on a task (a request of its own), or the end of a flow that holds `nav`. */
   const openSidebarTask = async (id: string, nav = beginNav()) => {
     await selectTask(id);
