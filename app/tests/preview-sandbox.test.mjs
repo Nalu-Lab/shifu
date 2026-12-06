@@ -389,7 +389,7 @@ it.skipIf(!connector)("a Markdown preview says how many local images the limit o
     await page.evaluate(() => { window.panel = show("/fixture/report.md", "#english", false); });
     await settled("#english").toBe(2);
     await expect.poll(() => notes("#english").allTextContents()).toEqual([
-      "3 local images were not loaded: too many previews are open at once. Close some file tabs, then open this file again.",
+      "3 local images were not loaded: too many previews are open at once. Close some other file tabs, then close this tab and open the file again.",
     ]);
     // Above the document, small, and not where an image would be.
     expect(await page.locator("#english .file-markdown > :first-child").getAttribute("class")).toBe("file-note file-images-note");
@@ -398,14 +398,14 @@ it.skipIf(!connector)("a Markdown preview says how many local images the limit o
 
     await page.evaluate(() => { window.panel = show("/fixture/one-over.md", "#english", false); });
     await expect.poll(() => notes("#english").allTextContents()).toEqual([
-      "1 local image was not loaded: too many previews are open at once. Close some file tabs, then open this file again.",
+      "1 local image was not loaded: too many previews are open at once. Close some other file tabs, then close this tab and open the file again.",
     ]);
     await page.evaluate(() => panel.dispose());
     await expect.poll(() => page.evaluate(() => window.held)).toBe(0);
 
     await page.evaluate(() => { window.panel = show("/fixture/report.md", "#chinese", true); });
     await expect.poll(() => notes("#chinese").allTextContents()).toEqual([
-      "有 3 张本地图片没有加载：同时打开的预览已到上限。关掉一些文件标签页，再重新打开这个文件。",
+      "有 3 张本地图片没有加载：同时打开的预览已到上限。先关掉一些别的文件标签页，再关掉这个标签页、重新打开这个文件。",
     ]);
   } finally {
     await browser.close();

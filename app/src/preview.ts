@@ -253,8 +253,8 @@ export class FilePanel implements IContentRenderer {
       if (!(error instanceof PreviewRefused && error.full)) return;
       refused += 1;
       missing.textContent = tr(
-        `有 ${refused} 张本地图片没有加载：同时打开的预览已到上限。关掉一些文件标签页，再重新打开这个文件。`,
-        `${refused} local ${refused === 1 ? "image was" : "images were"} not loaded: too many previews are open at once. Close some file tabs, then open this file again.`,
+        `有 ${refused} 张本地图片没有加载：同时打开的预览已到上限。先关掉一些别的文件标签页，再关掉这个标签页、重新打开这个文件。`,
+        `${refused} local ${refused === 1 ? "image was" : "images were"} not loaded: too many previews are open at once. Close some other file tabs, then close this tab and open the file again.`,
       );
       if (!missing.parentNode) article.prepend(missing);
     };

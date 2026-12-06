@@ -976,9 +976,16 @@ class AutopilotTests(unittest.TestCase):
             started[0].wait()
             raise PermissionError(1, "Operation not permitted")
 
-        with patch.object(autopilot.subprocess, "Popen", popen), patch.object(autopilot.os, "killpg", killpg):
-            with self.assertRaisesRegex(autopilot.InputError, "timed out"):
-                controller.command([sys.executable, "-c", child, str(ready)], 0.3)
+        try:
+            with patch.object(autopilot.subprocess, "Popen", popen), patch.object(autopilot.os, "killpg", killpg):
+                with self.assertRaisesRegex(autopilot.InputError, "timed out"):
+                    controller.command([sys.executable, "-c", child, str(ready)], 0.3)
+        finally:
+            # If the test fails before its child is ended, end it here: the child is this test's own.
+            for process in started:
+                if process.poll() is None:
+                    process.kill()
+                    process.wait()
         # Nothing is left to force: the exited child is not signalled a second time.
         self.assertEqual(signals, [autopilot.signal.SIGTERM])
         self.assertIsNotNone(started[0].returncode)
