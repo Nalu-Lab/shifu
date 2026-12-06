@@ -1,4 +1,6 @@
 //! A newcomer's first CLI minutes (#282): starting an agent that is not installed, and `status` right after `new`.
+mod common;
+
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::process::Command;
@@ -16,8 +18,7 @@ fn new_with_an_uninstalled_agent_says_how_to_install_it_and_creates_nothing() {
         fs::create_dir_all(dir).unwrap();
     }
     let tmux = root.join("tmux");
-    fs::write(&tmux, "#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"$SHIFU_HOME/../tmux-calls\"\nexit 1\n").unwrap();
-    fs::set_permissions(&tmux, fs::Permissions::from_mode(0o755)).unwrap();
+    common::write_script(&tmux, "#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"$SHIFU_HOME/../tmux-calls\"\nexit 1\n");
     let new = |agent: &str| {
         Command::new(env!("CARGO_BIN_EXE_shifu")).args(["new", agent, project.to_str().unwrap()])
             .env("SHIFU_HOME", &home).env("SHIFU_SOCKET", "isolated-missing-agent").env("SHIFU_TMUX", &tmux)
@@ -61,8 +62,7 @@ fn status_right_after_new_shows_the_terminal_workbench_s_conversation() {
         "status":"starting", "status_since":100, "window_id":null, "pane_id":null, "session_id":null, "last_message":null
     }).to_string()).unwrap();
     let tmux = root.join("tmux");
-    fs::write(&tmux, "#!/bin/sh\nexit 1\n").unwrap();
-    fs::set_permissions(&tmux, fs::Permissions::from_mode(0o755)).unwrap();
+    common::write_script(&tmux, "#!/bin/sh\nexit 1\n");
     let status = |shifu_home: Option<&std::path::Path>| {
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_shifu"));
         cmd.arg("status").env("HOME", &root).env("SHIFU_TMUX", &tmux).env_remove("SHIFU_HOME").env_remove("SHIFU_SOCKET")
@@ -83,8 +83,7 @@ fn status_right_after_new_shows_the_terminal_workbench_s_conversation() {
 
 fn executable(path: &std::path::Path, body: &str) {
     fs::create_dir_all(path.parent().unwrap()).unwrap();
-    fs::write(path, body).unwrap();
-    fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+    common::write_script(path, body);
 }
 
 /// What 0.4.14 launched must still launch, and what cannot start must still say so first (review of #287): relative

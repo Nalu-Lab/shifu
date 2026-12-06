@@ -1,4 +1,6 @@
 //! The real CLI, disk queue, tmux adapter and hook acknowledgement, with only the terminal boundary isolated.
+mod common;
+
 use shifu::{
     agent::{Agent, Kind},
     inbox::{self, Phase},
@@ -22,7 +24,7 @@ fn queued_native_input_preserves_drafts_and_never_retries_an_ambiguous_send() {
     .unwrap();
     let home = root.join("home");
     let fake = root.join("tmux");
-    fs::write(
+    common::write_script(
         &fake,
         r##"#!/usr/bin/env python3
 import os, pathlib, sys
@@ -54,10 +56,7 @@ elif a[0]=='send-keys':
  if (p/'fail').exists(): sys.exit(1)
  screen.write_text('Working\n'+('»' if pane=='%3' else '›')+' Ask Codex to do anything\nGPT-6')
 "##,
-    )
-    .unwrap();
-    use std::os::unix::fs::PermissionsExt;
-    fs::set_permissions(&fake, fs::Permissions::from_mode(0o755)).unwrap();
+    );
     let agent = Agent {
         name: "codex-demo".into(),
         kind: Kind::Codex,

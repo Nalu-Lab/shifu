@@ -1,9 +1,10 @@
 //! On an English Mac the app records `system-language` beside settings.json, and what the CLI says to agents and
 //! people is English: the note new conversations get, `status`, `tell`. Real subprocesses; tmux is a stub.
+mod common;
+
 use serde_json::{Value, json};
 use std::fs;
 use std::io::Write;
-use std::os::unix::fs::PermissionsExt;
 use std::process::{Command, Stdio};
 
 fn has_cjk(text: &str) -> bool {
@@ -26,8 +27,7 @@ fn an_english_mac_gets_english_from_the_cli_and_the_session_note() {
     }
     fs::write(home.join("tasks.json"), r#"{"tasks":[{"id":"t-1","name":"Demo","project":"/tmp","agents":["claude-a"]}]}"#).unwrap();
     let tmux = home.join("tmux");
-    fs::write(&tmux, "#!/bin/sh\ncase \" $* \" in\n  *\" list-panes \"*) printf '%%1 0 @1 0\\tA\\n%%2 0 @2 0\\tB\\n' ;;\n  *\" set-buffer \"*|*\" paste-buffer \"*|*\" send-keys \"*) printf '%s\\n' \"$*\" >> \"$SHIFU_HOME/sent.txt\" ;;\nesac\n").unwrap();
-    fs::set_permissions(&tmux, fs::Permissions::from_mode(0o755)).unwrap();
+    common::write_script(&tmux, "#!/bin/sh\ncase \" $* \" in\n  *\" list-panes \"*) printf '%%1 0 @1 0\\tA\\n%%2 0 @2 0\\tB\\n' ;;\n  *\" set-buffer \"*|*\" paste-buffer \"*|*\" send-keys \"*) printf '%s\\n' \"$*\" >> \"$SHIFU_HOME/sent.txt\" ;;\nesac\n");
     let cli = |args: &[&str]| {
         let out = Command::new(env!("CARGO_BIN_EXE_shifu")).args(args).env("SHIFU_HOME", &home).env("SHIFU_SOCKET", "isolated-test")
             .env("SHIFU_TMUX", &tmux).env_remove("TMUX").env_remove("TMUX_PANE").output().unwrap();

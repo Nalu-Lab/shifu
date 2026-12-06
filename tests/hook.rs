@@ -1,5 +1,7 @@
 //! `shifu hook` 作为子进程跑：喂 stdin，检查 agent 文件和 stdout。
 
+mod common;
+
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -159,13 +161,10 @@ fn unsafe_shifu_id_is_refused() {
 fn fake_tmux(home: &Path, exit_code: i32) -> (PathBuf, PathBuf) {
     let calls = home.join("tmux-calls.txt");
     let script = home.join("fake-tmux");
-    fs::write(
+    common::write_script(
         &script,
         format!("#!/bin/sh\necho \"$*\" >> '{}'\n[ {exit_code} -ne 0 ] && echo 'no server' >&2\nexit {exit_code}\n", calls.display()),
-    )
-    .unwrap();
-    use std::os::unix::fs::PermissionsExt;
-    fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+    );
     (script, calls)
 }
 

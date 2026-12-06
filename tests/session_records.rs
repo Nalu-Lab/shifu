@@ -1,8 +1,10 @@
 //! Records of live agents survive a tmux query that failed, and simultaneous launches each get their own name.
 //! Only tmux is replaced: a script that answers like tmux and counts what it was asked.
 
+mod common;
+
 use shifu::{actions::{self, Action}, agent::{self, Agent, Kind}, app_session::{self, Config}, status::Status, tmux::Tmux};
-use std::{fs, os::unix::fs::PermissionsExt, path::{Path, PathBuf}, process::Command};
+use std::{fs, path::{Path, PathBuf}, process::Command};
 
 const TEST: &str = "session_records";
 
@@ -258,8 +260,7 @@ impl Fixture {
         let _ = fs::remove_dir_all(&root);
         fs::create_dir_all(&root).unwrap();
         let tmux = root.join("tmux");
-        fs::write(&tmux, FAKE_TMUX).unwrap();
-        fs::set_permissions(&tmux, fs::Permissions::from_mode(0o755)).unwrap();
+        common::write_script(&tmux, FAKE_TMUX);
         Fixture { root, tmux }
     }
 

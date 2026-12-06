@@ -1,0 +1,25 @@
+//! Shared by the integration tests: `mod common;` in a test file. A folder, so Cargo does not build it as a test
+//! binary of its own.
+#![allow(dead_code)] // each test binary uses only part of this
+
+use std::path::Path;
+use std::process::Command;
+
+/// An executable script (mode 755), written by a child process and never by this one. Tests run on several threads,
+/// and each starts processes: a process started by one thread while another had the script open for writing keeps a
+/// copy of that open file until it has become the command it runs. Linux refuses to run a file open for writing
+/// ("Text file busy", ETXTBSY), so until then the script cannot be run.
+///
+/// The text goes to a temporary name beside `path` and is renamed into place, so a script that is rewritten while
+/// something may run it is always seen whole, old or new.
+pub fn write_script(path: &Path, text: impl AsRef<str>) {
+    write_script_mode(path, text, 0o755);
+}
+
+/// `write_script` with the given permission bits.
+pub fn write_script_mode(path: &Path, text: impl AsRef<str>, mode: u32) {
+    let status = Command::new("/bin/sh")
+        .args(["-c", "printf '%s' \"$2\" > \"$1.new.$$\" && chmod \"$3\" \"$1.new.$$\" && mv -f \"$1.new.$$\" \"$1\"", "sh"])
+        .arg(path).arg(text.as_ref()).arg(format!("{mode:o}")).status().unwrap();
+    assert!(status.success(), "could not write {}: {status}", path.display());
+}
