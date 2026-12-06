@@ -127,6 +127,20 @@ fn open_inside(dir: &File, rest: &str) -> Option<File> {
     file.metadata().ok()?.is_file().then_some(file)
 }
 
+/// Why a preview was not opened. `full` says the bound on open grants (`MAX_GRANTS`) was the reason, so the window
+/// can tell that refusal from every other, whatever language `message` is in.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
+pub struct Refused {
+    pub message: String,
+    pub full: bool,
+}
+
+impl From<String> for Refused {
+    fn from(message: String) -> Self {
+        Refused { message, full: false }
+    }
+}
+
 /// The window's handle on a grant: its id, and the shown file's path inside it (for the URL).
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
 pub struct Granted {
@@ -266,18 +280,19 @@ impl Grants {
         open.grants.retain(|_, (_, page)| page.window != window);
     }
 
-    pub fn allow(&self, page: &Page, root: Root) -> Result<String, String> {
+    pub fn allow(&self, page: &Page, root: Root) -> Result<String, Refused> {
         let id = new_id().map_err(|e| e.to_string())?;
         let mut open = self.open.lock().unwrap();
         if open.loads.get(&page.window).copied().unwrap_or(0) != page.load {
-            return Err("the page that asked for this preview is gone".into());
+            return Err("the page that asked for this preview is gone".to_string().into());
         }
         if open.grants.len() >= MAX_GRANTS {
-            return Err(crate::trf!(
+            let message = crate::trf!(
                 "同时打开的预览太多（上限 {} 个），请先关掉一些文件标签页",
                 "Too many previews are open at once (limit {}). Close some file tabs first",
                 MAX_GRANTS
-            ));
+            );
+            return Err(Refused { message, full: true });
         }
         open.grants.insert(id.clone(), (root, page.clone()));
         Ok(id)
@@ -405,7 +420,7 @@ pub fn respond(grants: &Grants, request: &Request<Vec<u8>>) -> Response<Vec<u8>>
 /// Opens what showing `path` as `kind` needs, for one tab of the page `webview` shows now. Off the main thread: it
 /// reads the task list and every conversation's record, resolves each trusted root and opens the file.
 #[tauri::command]
-pub async fn preview_allow(webview: tauri::Webview, path: String, kind: Kind) -> Result<Granted, String> {
+pub async fn preview_allow(webview: tauri::Webview, path: String, kind: Kind) -> Result<Granted, Refused> {
     let app = webview.app_handle().clone();
     let page = app.state::<Grants>().page(webview.label());
     tauri::async_runtime::spawn_blocking(move || {
@@ -413,7 +428,7 @@ pub async fn preview_allow(webview: tauri::Webview, path: String, kind: Kind) ->
         Ok(Granted { id: app.state::<Grants>().allow(&page, root)?, name })
     })
     .await
-    .map_err(|e| e.to_string())?
+    .map_err(|e| Refused::from(e.to_string()))?
 }
 
 #[tauri::command]
@@ -567,7 +582,7 @@ mod tests {
     fn a_window_loading_its_page_again_releases_what_the_old_page_opened() {
         let dir = fixture("reload");
         let grants = Grants::default();
-        let grant = |page: &Page, file: &str, kind| root_for(&path(&dir, file), kind, &[]).and_then(|(root, _)| grants.allow(page, root));
+        let grant = |page: &Page, file: &str, kind| root_for(&path(&dir, file), kind, &[]).map_err(Refused::from).and_then(|(root, _)| grants.allow(page, root));
         let main = grants.page("main");
         let site = grant(&main, "site/index.html", Kind::Page).unwrap();
         let clip = grant(&main, "clip.mp4", Kind::Media).unwrap();
@@ -581,7 +596,7 @@ mod tests {
         // Another window's page keeps its own.
         assert_eq!(get(&grants, &elsewhere, "secret.js", &[]).status(), StatusCode::OK);
         // Something the old page asked for that finishes opening only now is not kept either.
-        assert!(grant(&main, "site/index.html", Kind::Page).is_err());
+        assert!(!grant(&main, "site/index.html", Kind::Page).unwrap_err().full, "refused, but not for the limit");
         assert_eq!(grants.open.lock().unwrap().grants.len(), 1);
         // The new page opens its own as usual.
         let again = grant(&grants.page("main"), "site/index.html", Kind::Page).unwrap();
@@ -593,9 +608,9 @@ mod tests {
         let dir = fixture("bound");
         let grants = Grants::default();
         let page = grants.page("main");
-        let grant = || root_for(&path(&dir, "shot.png"), Kind::Image, &[]).and_then(|(root, _)| grants.allow(&page, root));
+        let grant = || root_for(&path(&dir, "shot.png"), Kind::Image, &[]).map_err(Refused::from).and_then(|(root, _)| grants.allow(&page, root));
         let held: Vec<String> = (0..MAX_GRANTS).map(|_| grant().unwrap()).collect();
-        assert!(grant().is_err(), "one past the limit is refused");
+        assert!(grant().unwrap_err().full, "one past the limit is refused, and says the limit is why");
         assert_eq!(grants.open.lock().unwrap().grants.len(), MAX_GRANTS);
         // Those already open keep working; a closed tab makes room for one more.
         assert_eq!(get(&grants, &held[0], "shot.png", &[]).status(), StatusCode::OK);

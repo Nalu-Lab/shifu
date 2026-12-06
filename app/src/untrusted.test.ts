@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import confText from "../src-tauri/tauri.conf.json?raw";
 import MarkdownIt from "markdown-it";
-import { PAGE_SANDBOX, TabGrants, decodedPath, markdownImageAllowed, markdownTarget, previewUrl, svgImageUrl, type Grant, type PreviewKind } from "./untrusted";
+import { PAGE_SANDBOX, PreviewRefused, TabGrants, previewRefusal, decodedPath, markdownImageAllowed, markdownTarget, previewUrl, svgImageUrl, type Grant, type PreviewKind } from "./untrusted";
 
 const conf = JSON.parse(confText);
 const security = conf.app.security;
@@ -53,6 +53,20 @@ describe("previewed web pages", () => {
 });
 
 describe("Markdown images from disk", () => {
+  it("a refusal for the limit on open previews is told apart from every other, in any language", () => {
+    const full = previewRefusal({ message: "同时打开的预览太多（上限 128 个），请先关掉一些文件标签页", full: true });
+    expect(full).toBeInstanceOf(PreviewRefused);
+    expect(full.full).toBe(true);
+    // Where a page or a video would have been, the message is shown as it came.
+    expect(String(full)).toBe("同时打开的预览太多（上限 128 个），请先关掉一些文件标签页");
+    expect(previewRefusal({ message: "the page that asked for this preview is gone", full: false }).full).toBe(false);
+    // Anything else `invoke` can reject with is a refusal too, never one for the limit.
+    expect(previewRefusal("Too many previews are open at once").full).toBe(false);
+    expect(String(previewRefusal("command preview_allow not found"))).toBe("command preview_allow not found");
+    expect(previewRefusal(new Error("lost")).message).toBe("lost");
+    expect(previewRefusal({ message: "odd", full: "yes" }).full).toBe(false);
+  });
+
   it("only open image files, never keys or configs a document points at", () => {
     expect(markdownImageAllowed("/Users/me/notes/shot.PNG")).toBe(true);
     expect(markdownImageAllowed("/Users/me/notes/diagram.svg")).toBe(true);

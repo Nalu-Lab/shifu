@@ -2669,6 +2669,12 @@ body.fullscreen.side-hidden .under-lights .dv-tabs-and-actions-container {
 
 .file-markdown a { color: var(--blue); }
 .file-markdown img { max-width: 100%; }
+.file-markdown .file-images-note {
+  margin: 0 0 12px;
+  padding: 0;
+  font-size: 12px;
+  line-height: 1.5;
+}
 .file-markdown blockquote {
   margin: 1em 0;
   padding-left: 16px;

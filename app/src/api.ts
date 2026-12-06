@@ -8,7 +8,7 @@ import type { Goals, TaskGoal } from "./progress";
 import type { AgentModels } from "./models";
 import type { Changed, TaskFile } from "./tasks";
 import type { CatAppearance } from "./cattraits";
-import type { Grant, PreviewKind } from "./untrusted";
+import { previewRefusal, type Grant, type PreviewKind } from "./untrusted";
 
 /** The numbered list; apply it with the store's `receiveAgents`, never `setAgents` (an older list is dropped). */
 export const agentsList = async () => asAgentsSnapshot(await invoke<AgentsSnapshot | AgentView[]>("agents_list"));
@@ -152,7 +152,8 @@ export const pathOpen = (target: string) => invoke<void>("path_open", { target }
 export const fileRead = (path: string) => invoke<ArrayBuffer>("file_read", { path });
 export const docxPreview = (path: string) => invoke<string>("docx_preview", { path });
 /** Opens what showing `path` as `kind` needs on the `preview:` protocol, which serves nothing otherwise (preview.rs). */
-export const previewAllow = (path: string, kind: PreviewKind) => invoke<Grant>("preview_allow", { path, kind });
+export const previewAllow = (path: string, kind: PreviewKind) =>
+  invoke<Grant>("preview_allow", { path, kind }).catch((reason) => { throw previewRefusal(reason); });
 export const previewRelease = (id: string) => invoke<void>("preview_release", { id });
 export const fileSave = (path: string, expected: string, text: string) => invoke<void>("file_save", { path, expected, text });
 /** Raw bytes in the body; the name in a header, percent-encoded because headers are ASCII. */
