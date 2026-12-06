@@ -38,3 +38,8 @@ pub mod tmux;
 pub mod topic;
 pub mod user_agents;
 pub mod workspace;
+
+/// The integration tests' helpers (`tests/common/mod.rs`), for the unit tests here that run a script they write.
+#[cfg(test)]
+#[path = "../tests/common/mod.rs"]
+mod test_common;
