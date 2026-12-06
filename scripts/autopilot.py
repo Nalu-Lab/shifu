@@ -593,7 +593,9 @@ class Autopilot:
 
         Linux reports a vanished group as ProcessLookupError. macOS reports a group whose only member has
         exited but is not yet reaped as PermissionError, so that one is ignored only once the child is seen
-        to have exited: with a live child it is a real refusal and is raised.
+        to have exited: with a live child it is a real refusal and is raised. That child is then left
+        running, neither stopped nor waited for, and the PermissionError takes the place of the error that
+        was on its way (a timeout, for one); callers of `command` report it as any other OSError.
         """
         try:
             os.killpg(child.pid, sig)

@@ -956,10 +956,39 @@ class AutopilotTests(unittest.TestCase):
         self.assertEqual(signals, [autopilot.signal.SIGTERM, autopilot.signal.SIGKILL])
         self.assertIsNotNone(started[0].returncode)
 
+    def test_timeout_is_still_reported_when_macos_refuses_the_first_signal_to_a_child_that_just_exited(self):
+        controller = autopilot.Autopilot(autopilot.Config(self.raw), True)
+        ready = self.root / "child-exits-before-term"
+        child = "import pathlib, sys, time; pathlib.Path(sys.argv[1]).touch(); time.sleep(30)"
+        real_popen, real_killpg, started, signals = subprocess.Popen, os.killpg, [], []
+
+        def popen(*args, **kwargs):
+            started.append(real_popen(*args, **kwargs))
+            return started[-1]
+
+        def killpg(pgid, sig):
+            # Only the group of the child started by this test is ever signalled.
+            self.assertEqual([pgid], [process.pid for process in started])
+            signals.append(sig)
+            self.wait_for(ready.exists)
+            # The child exits between being seen running and the SIGTERM; macOS then answers EPERM for its group.
+            real_killpg(pgid, sig)
+            started[0].wait()
+            raise PermissionError(1, "Operation not permitted")
+
+        with patch.object(autopilot.subprocess, "Popen", popen), patch.object(autopilot.os, "killpg", killpg):
+            with self.assertRaisesRegex(autopilot.InputError, "timed out"):
+                controller.command([sys.executable, "-c", child, str(ready)], 0.3)
+        # Nothing is left to force: the exited child is not signalled a second time.
+        self.assertEqual(signals, [autopilot.signal.SIGTERM])
+        self.assertIsNotNone(started[0].returncode)
+
     def test_a_refusal_to_signal_a_child_that_is_still_running_is_raised(self):
         controller = autopilot.Autopilot(autopilot.Config(self.raw), True)
         ready = self.root / "child-still-running"
-        child = "import pathlib, sys, time; pathlib.Path(sys.argv[1]).touch(); time.sleep(30)"
+        # Alive when the signal is refused, and gone soon after: were the refusal swallowed, `command` would wait
+        # for the child to end by itself, and this test should fail then, not sit for half a minute.
+        child = "import pathlib, sys, time; pathlib.Path(sys.argv[1]).touch(); time.sleep(5)"
         real_popen, started = subprocess.Popen, []
 
         def popen(*args, **kwargs):
