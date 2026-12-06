@@ -205,8 +205,10 @@ export class Workspace {
     // Told from the user's own click or key, not from the panel becoming active: that also happens when a layout
     // is restored, a task is switched to, a launch places its tab or the tab in front is closed (#348).
     root.addEventListener("click", (e) => {
-      // Its close button (which opens a menu) handles its own click, as dockview's own listener sees too.
-      if (!e.defaultPrevented) this.chosenTab(e.target, false);
+      // Its close button (which opens a menu) handles its own click, as dockview's own listener sees too. Only a
+      // plain primary click chooses: dockview brings a tab forward on the primary button alone, and a Control-click
+      // is the Mac's right click (WebKit may still deliver either as a click).
+      if (!e.defaultPrevented && e.button === 0 && !e.ctrlKey) this.chosenTab(e.target, false);
     });
     root.addEventListener("keydown", (e) => {
       if ((e.key === "Enter" || e.key === " ") && !e.isComposing) this.chosenTab(e.target, true);

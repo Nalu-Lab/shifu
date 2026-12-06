@@ -402,3 +402,19 @@ scene("a tab click while the banner's Retry is on its way asks for nothing more"
   await expect.poll(() => bannerShown(page), { timeout: 5000 }).toBe(false);
   expect(await starts(page)).toEqual(["retry gone"]);
 });
+
+scene("a middle click or a Control-click on an exited conversation's tab asks for no resume", async (open) => {
+  const page = await open(pair());
+  await tab(page, "Live work").click();
+  await frontIs(page, "Live work");
+  // Chromium sends neither as a click; WebKit may, so they are dispatched as clicks here.
+  await tab(page, "Gone work").evaluate((el) => {
+    el.dispatchEvent(new MouseEvent("click", { bubbles: true, cancelable: true, button: 1 }));
+    el.dispatchEvent(new MouseEvent("click", { bubbles: true, cancelable: true, button: 0, ctrlKey: true }));
+  });
+  await settle(page);
+  expect(await resumes(page)).toEqual([]);
+  // A plain click on the same spot still does.
+  await tab(page, "Gone work").evaluate((el) => el.dispatchEvent(new MouseEvent("click", { bubbles: true, cancelable: true, button: 0 })));
+  await expect.poll(() => resumes(page), { timeout: 5000 }).toEqual(["gone"]);
+});
