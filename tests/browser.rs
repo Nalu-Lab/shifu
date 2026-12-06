@@ -1,7 +1,8 @@
 #![cfg(unix)]
+mod common;
+
 use serde_json::Value;
 use std::fs;
-use std::os::unix::fs::PermissionsExt;
 use std::process::{Command, Output};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -48,8 +49,7 @@ fn fake_runtime(root: &std::path::Path, body: &str) {
     )
     .unwrap();
     let node = runtime.join("bin/node");
-    fs::write(&node, format!("#!/bin/sh\n{body}\n")).unwrap();
-    fs::set_permissions(node, fs::Permissions::from_mode(0o755)).unwrap();
+    common::write_script(&node, format!("#!/bin/sh\n{body}\n"));
 }
 
 #[test]

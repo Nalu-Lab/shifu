@@ -1,7 +1,9 @@
 //! Restore the real agent record through the shared lifecycle, with only tmux replaced.
 
+mod common;
+
 use shifu::{actions::{self, Action}, agent::{self, Agent, Kind}, app_session::{self, Config}, status::Status, tmux::Tmux};
-use std::{fs, io::Write, os::unix::fs::PermissionsExt, path::Path, process::{Command, Stdio}};
+use std::{fs, io::Write, path::Path, process::{Command, Stdio}};
 
 const NAME: &str = "codex-restore";
 
@@ -368,7 +370,7 @@ fn restored_sessions_and_activity_without_startup_callbacks() {
     let root = std::env::temp_dir().join(format!("shifu-restore-status-{}", std::process::id()));
     fs::create_dir_all(&root).unwrap();
     let tmux = root.join("tmux");
-    fs::write(&tmux, r#"#!/bin/sh
+    common::write_script(&tmux, r#"#!/bin/sh
 for last do :; done
 case " $* " in
   *" list-panes "*)
@@ -400,8 +402,7 @@ case " $* " in
     case " $* " in *" new-session "*) printf '%%new @new\n';; esac
     ;;
 esac
-"#).unwrap();
-    fs::set_permissions(&tmux, fs::Permissions::from_mode(0o755)).unwrap();
+"#);
     for scenario in ["new", "dead", "prompt-new", "prompt-dead", "fresh", "claude", "fail-new", "fail-dead", "active", "server-gone", "server-gone-launch-fails",
         "race-new", "race-fail-new", "race-workbench-dead", "native-resume-new", "fresh-forgets-new",
         "retry-resume-new", "retry-old-new", "idfail-fresh-new", "idfail-retry-new", "idfail-workbench-dead", "idfail-hook-new",

@@ -1,3 +1,5 @@
+mod common;
+
 use serde_json::{Value, json};
 use std::{fs, path::{Path, PathBuf}, process::{Command, Output}};
 
@@ -32,9 +34,7 @@ impl Drop for Fixture {
 }
 
 fn executable(path: &Path) {
-    use std::os::unix::fs::PermissionsExt;
-    fs::write(path, "#!/bin/sh\n: > \"$HOME/was-executed\"\nexit 1\n").unwrap();
-    fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+    common::write_script(path, "#!/bin/sh\n: > \"$HOME/was-executed\"\nexit 1\n");
 }
 
 #[test]

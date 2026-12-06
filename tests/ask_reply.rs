@@ -1,6 +1,8 @@
 //! `shifu ask` / `shifu reply` through the real CLI: a reply is read whole or not at all, and an answer is never
 //! lost around the asker's timeout. Only tmux is replaced; nothing pumps the inbox, so queued rows stay on disk.
 
+mod common;
+
 use serde_json::json;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -9,17 +11,6 @@ use std::fs;
 
 struct Home {
     root: PathBuf,
-}
-
-/// An executable script, written by a child process and never by this one. The tests here run on several threads,
-/// and each starts processes: a process started by one thread while another had the script open for writing keeps a
-/// copy of that open file until it has become the command it runs. Linux refuses to run a file open for writing
-/// ("Text file busy"), so until then `shifu` cannot run the fake tmux, takes every conversation for ended, and
-/// refuses to queue to it.
-fn write_script(path: &Path, text: &str) {
-    let status = Command::new("/bin/sh").args(["-c", "printf '%s' \"$2\" > \"$1\" && chmod 755 \"$1\"", "sh"])
-        .arg(path).arg(text).status().unwrap();
-    assert!(status.success(), "could not write {}: {status}", path.display());
 }
 
 impl Drop for Home {
@@ -36,7 +27,7 @@ impl Home {
         fs::create_dir_all(root.join("asks")).unwrap();
         fs::write(root.join("system-language"), "en-US").unwrap();
         // Pane %3 is for `peer`. What would type into a pane is written to `tmux.log`, one line per argument.
-        write_script(&root.join("tmux"), "#!/bin/sh\ncase \" $* \" in\n  *\" list-panes \"*) printf '%%1 0 @1 0\\tAsker\\n%%2 0 @2 0\\tTarget\\n%%3 0 @3 0\\tPeer\\n' ;;\n  *\" set-buffer \"*|*\" paste-buffer \"*|*\" send-keys \"*) printf '%s\\n' \"$@\" >> \"$(dirname \"$0\")/tmux.log\" ;;\nesac\n");
+        common::write_script(&root.join("tmux"), "#!/bin/sh\ncase \" $* \" in\n  *\" list-panes \"*) printf '%%1 0 @1 0\\tAsker\\n%%2 0 @2 0\\tTarget\\n%%3 0 @3 0\\tPeer\\n' ;;\n  *\" set-buffer \"*|*\" paste-buffer \"*|*\" send-keys \"*) printf '%s\\n' \"$@\" >> \"$(dirname \"$0\")/tmux.log\" ;;\nesac\n");
         for (name, pane, window) in [("claude-asker", "%1", "@1"), ("claude-target", "%2", "@2")] {
             let record = json!({"name": name, "kind": "claude", "command": "claude", "cwd": "/test/work",
                 "created_at": 100, "status": "running", "status_since": 100, "window_id": window, "pane_id": pane,
