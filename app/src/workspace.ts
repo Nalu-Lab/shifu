@@ -43,6 +43,10 @@ export interface WorkspaceHooks {
   /** 添加项目: the folder dialog, then a task there with the default agent. */
   addProject(): void;
   activeChanged(name: string | null): void;
+  /** The user chose this conversation's tab themselves: a click on it, or Enter or Space with the keyboard on
+   *  it. Never called for a tab that came to the front another way (a restored layout, a task switch, a launch, a
+   *  neighbour closing). */
+  tabChosen(name: string): void;
   selectTask(id: string): Promise<void>;
   endAgent(name: string): void;
   tabClosed(message: string): void;
@@ -198,6 +202,15 @@ export class Workspace {
       this.open(name, { group: e.group, direction: POSITION_TO_DIRECTION[e.position], index: e.index });
     });
     this.api.onDidActivePanelChange((e) => hooks.activeChanged(e.panel && !isFilePanel(e.panel.id) ? e.panel.id : null));
+    // Told from the user's own click or key, not from the panel becoming active: that also happens when a layout
+    // is restored, a task is switched to, a launch places its tab or the tab in front is closed (#348).
+    root.addEventListener("click", (e) => {
+      // Its close button (which opens a menu) handles its own click, as dockview's own listener sees too.
+      if (!e.defaultPrevented) this.chosenTab(e.target, false);
+    });
+    root.addEventListener("keydown", (e) => {
+      if ((e.key === "Enter" || e.key === " ") && !e.isComposing) this.chosenTab(e.target, true);
+    });
     setFileOpener((path, line, fromGroup) => this.openFile(path, line, fromGroup as DockviewGroupPanel | undefined));
 
     const port: DockPort = {
@@ -217,6 +230,17 @@ export class Workspace {
     );
     // The only listener there will ever be: switching tasks does not add one.
     this.api.onDidLayoutChange(() => this.taskDock.changed());
+  }
+
+  /** Reports the conversation whose tab a click or key landed on (tab.ts names it on the tab). A key counts on the
+   *  tab itself, where dockview takes Enter and Space as choosing it; a click anywhere on the tab but in a field
+   *  (its name being edited). */
+  private chosenTab(target: EventTarget | null, onTabItself: boolean): void {
+    if (!(target instanceof Element)) return;
+    const tab = target.closest(".dv-tab");
+    if (!tab || (onTabItself ? tab !== target : target.closest("input"))) return;
+    const name = tab.querySelector<HTMLElement>(".agent-tab")?.dataset.agent;
+    if (name) this.hooks.tabChosen(name);
   }
 
   /** Show the task's saved layout, minus agents moved out of it and plus agents moved into it since. */

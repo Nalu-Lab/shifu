@@ -247,7 +247,18 @@ async function main() {
    *  comes back on its own here; the others wait until they are opened (Eddie 11-22). */
   const openedByUser = (name: string) => {
     dismissWaitingFor(name);
-    if (findAgent(name)?.exited) agentResume(name).catch(reportError);
+    resumeExited(name);
+  };
+  /** Conversations whose resume was asked for and is not answered yet. */
+  const resuming = new Set<string>();
+  /** Starts the process of a conversation whose process is gone, when the user chose it: its row in the sidebar or
+   *  its tab (#348). Asked once: choosing it again while the resume is on its way would be refused by the backend
+   *  ("still running"), so the list is read again before the next one may be asked. One that fails is reported and
+   *  left as it is, until the user chooses it again. */
+  const resumeExited = (name: string) => {
+    if (!findAgent(name)?.exited || resuming.has(name)) return;
+    resuming.add(name);
+    void agentResume(name).then(syncAgents).catch(reportError).finally(() => resuming.delete(name));
   };
   /** A click on a task (a request of its own), or the end of a flow that holds `nav`. */
   const openSidebarTask = async (id: string, nav = beginNav()) => {
@@ -803,6 +814,7 @@ async function main() {
       sidebar.setActive(name);
       setActiveAgent(name);
     },
+    tabChosen: resumeExited,
     // ⇧⌘T for a tab of another task is a request for the view.
     selectTask: (id) => {
       if (getCurrentId() !== id) beginNav();

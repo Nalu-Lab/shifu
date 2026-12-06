@@ -72,6 +72,8 @@ export class AgentTab implements ITabRenderer {
 
   init(params: TabPartInitParameters): void {
     const name: string = params.params?.agent ?? params.api.id;
+    // Whose tab this is, for a click or key on it (workspace.ts `chosenTab`).
+    this.element.dataset.agent = name;
     const close = this.element.querySelector(".dv-default-tab-action")!;
     close.addEventListener("pointerdown", (e) => e.preventDefault());
     const end = () => this.endAgent(name);
