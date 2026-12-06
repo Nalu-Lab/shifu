@@ -947,6 +947,8 @@ impl InboxPump {
                     if input.expires_at.is_some_and(|end| now_secs() >= end)
                         || input.stop_file.as_ref().is_some_and(|p| p.exists())
                         || !current_target(&input, tmux)?
+                        // Another tmux client can enter copy mode during the pause; Enter would go to that mode.
+                        || scrolled_back(tmux, &input.pane)
                         || !composer_contains(agent.kind, &screen, &input.text)
                     {
                         return Err(

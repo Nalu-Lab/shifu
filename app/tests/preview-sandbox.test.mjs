@@ -324,6 +324,95 @@ it.skipIf(!connector)("a Markdown preview asks for nothing before it knows where
   }
 }, 30000);
 
+it.skipIf(!connector)("a Markdown preview says how many local images the limit on open previews left out, and nothing about images refused for another reason", async () => {
+  const browser = await createRequire(import.meta.url)(connector).connect();
+  const server = await createServer({
+    configFile: false,
+    optimizeDeps: { entries: ["src/preview.ts"] },
+    server: { host: "127.0.0.1", port: 0, hmr: false },
+    logLevel: "error",
+  });
+  try {
+    await server.listen();
+    const app = server.resolvedUrls.local[0];
+    const page = await browser.newPage();
+    await page.route("**/markdown-limit-test", route => route.fulfill({
+      contentType: "text/html",
+      headers: cspHeader ? { "Content-Security-Policy": cspHeader } : {},
+      body: `<title>Shifu</title><div id="english"></div><div id="chinese"></div>`,
+    }));
+    await page.route("http://preview.localhost/**", route => route.fulfill({ contentType: "image/svg+xml", body: files["/fixture/site/pic.svg"].body }));
+    await page.goto(app + "markdown-limit-test");
+    await page.evaluate(String.raw`(async () => {
+      const { mockIPC, mockConvertFileSrc } = await import("/node_modules/@tauri-apps/api/mocks.js");
+      const { setChinese } = await import("/src/i18n.ts");
+      // Room for two previews, as preview.rs has room for MAX_GRANTS: what it answers past that, and for a file
+      // it will not open.
+      const LIMIT = 2;
+      window.held = 0;
+      window.documents = {
+        "/fixture/all-shown.md": ["![a](a.png)", "![b](b.png)"],
+        "/fixture/report.md": ["# Report", "![a](a.png)", "![b](b.png)", "![missing](missing.png)", "![c](c.png)", "![d](d.png)", "![e](e.png)"],
+        "/fixture/one-over.md": ["![a](a.png)", "![b](b.png)", "![c](c.png)"],
+      };
+      mockIPC(async (cmd, args) => {
+        if (cmd === "file_read") return new TextEncoder().encode(documents[args.path].join("\n\n")).buffer;
+        if (cmd === "preview_release") { window.held -= 1; return null; }
+        if (cmd !== "preview_allow") throw new Error("unexpected " + cmd);
+        if (args.path.endsWith("missing.png")) throw { message: "No such file", full: false };
+        if (window.held >= LIMIT) throw { message: "Too many previews are open at once (limit 2). Close some file tabs first", full: true };
+        window.held += 1;
+        return { id: String(window.held).padStart(32, "0"), name: args.path.split("/").pop() };
+      });
+      mockConvertFileSrc("windows");
+      const { FilePanel } = await import("/src/preview.ts");
+      window.show = (path, into, chinese) => {
+        setChinese(chinese);
+        const panel = new FilePanel();
+        panel.init({ params: { path } });
+        document.querySelector(into).replaceChildren(panel.element);
+        return panel;
+      };
+    })()`);
+    const settled = into => expect.poll(() => page.locator(`${into} .file-markdown img`).evaluateAll(all => all.length && all.filter(img => img.complete && img.naturalWidth === 7).length));
+    const notes = into => page.locator(`${into} .file-markdown .file-images-note`);
+
+    // Within the limit: every image shows and the preview says nothing.
+    await page.evaluate(() => { window.panel = show("/fixture/all-shown.md", "#english", false); });
+    await settled("#english").toBe(2);
+    await page.waitForTimeout(200);
+    expect(await notes("#english").count()).toBe(0);
+    await page.evaluate(() => panel.dispose());
+    await expect.poll(() => page.evaluate(() => window.held)).toBe(0);
+
+    // Two shown, one that is not there, three past the limit: one note, counting the three.
+    await page.evaluate(() => { window.panel = show("/fixture/report.md", "#english", false); });
+    await settled("#english").toBe(2);
+    await expect.poll(() => notes("#english").allTextContents()).toEqual([
+      "3 local images were not loaded: too many previews are open at once. Close some other file tabs, then close this tab and open the file again.",
+    ]);
+    // Above the document, small, and not where an image would be.
+    expect(await page.locator("#english .file-markdown > :first-child").getAttribute("class")).toBe("file-note file-images-note");
+    await page.evaluate(() => panel.dispose());
+    await expect.poll(() => page.evaluate(() => window.held)).toBe(0);
+
+    await page.evaluate(() => { window.panel = show("/fixture/one-over.md", "#english", false); });
+    await expect.poll(() => notes("#english").allTextContents()).toEqual([
+      "1 local image was not loaded: too many previews are open at once. Close some other file tabs, then close this tab and open the file again.",
+    ]);
+    await page.evaluate(() => panel.dispose());
+    await expect.poll(() => page.evaluate(() => window.held)).toBe(0);
+
+    await page.evaluate(() => { window.panel = show("/fixture/report.md", "#chinese", true); });
+    await expect.poll(() => notes("#chinese").allTextContents()).toEqual([
+      "有 3 张本地图片没有加载：同时打开的预览已到上限。先关掉一些别的文件标签页，再关掉这个标签页、重新打开这个文件。",
+    ]);
+  } finally {
+    await browser.close();
+    await server.close();
+  }
+}, 30000);
+
 it.skipIf(!connector)("the pairing QR code is shown as an image, so markup in it never runs in the app", async () => {
   const browser = await createRequire(import.meta.url)(connector).connect();
   const server = await createServer({

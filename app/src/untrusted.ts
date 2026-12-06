@@ -69,6 +69,29 @@ export type PreviewKind = "page" | "media" | "image";
 export type Grant = { id: string; name: string };
 
 /**
+ * A refused `preview_allow`. `full`: the limit on previews open at once was the reason (preview.rs `Refused`), which
+ * a Markdown tab tells its reader about; nothing else about a refusal is for the tab to act on.
+ */
+export class PreviewRefused extends Error {
+  constructor(message: string, readonly full: boolean) {
+    super(message);
+  }
+
+  /** Shown as it is where a page or a video would have been. */
+  override toString(): string {
+    return this.message;
+  }
+}
+
+/** What `preview_allow` rejected with, as a `PreviewRefused`. */
+export function previewRefusal(reason: unknown): PreviewRefused {
+  if (reason instanceof PreviewRefused) return reason;
+  const told = typeof reason === "object" && reason !== null ? (reason as { message?: unknown; full?: unknown }) : null;
+  if (told && typeof told.message === "string") return new PreviewRefused(told.message, told.full === true);
+  return new PreviewRefused(String(reason), false);
+}
+
+/**
  * The grants one tab holds. Each (path, kind) is asked for once however often the tab redraws, and all are given
  * back when the tab closes, also those still on their way. Ids are per tab, so another tab on the same folder has
  * its own and is not affected.

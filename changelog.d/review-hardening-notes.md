@@ -1,0 +1,2 @@
+- Markdown 预览里的本地图片太多、超出同时打开的预览上限时，预览顶部用一行小字说明有几张图片没有加载、为什么，以前这些图片只是空着。排队等着发出的消息贴进输入框后、按回车前，如果终端正好被翻回去看旧输出，这条消息不再被记成已送出：它留在输入框里，记为没有提交。
+- When a Markdown file has more local images than Shifu can keep open at once, the preview now says in a small line at the top how many images were not loaded and why; they used to stay empty without a word. If a terminal is scrolled back in the moment between a queued message being pasted into the input box and its Enter, the message is no longer recorded as sent: it stays in the box and is recorded as not submitted.
