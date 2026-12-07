@@ -122,6 +122,9 @@ pub struct Input {
     /// text is not it.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub hook_claimed: bool,
+    /// How many turns of its session had ended when it was written into the conversation (`turns_ended`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub turns_ended: Option<u64>,
 }
 
 /// What a message from another conversation is (#366).
@@ -385,6 +388,7 @@ fn enqueue_input(home: &Path, agent: &Agent, id: &str, text: &str, expires_at: O
         sent_as,
         from_created_at: from.filter(|_| sent_as.is_some()).and_then(|from| crate::report::load(home, from)).map(|a| a.created_at),
         hook_claimed: false,
+        turns_ended: None,
     };
     save(&dest, &input)?;
     Ok(input)
@@ -1043,6 +1047,8 @@ impl InboxPump {
                             input.transcript = None;
                         }
                     }
+                    // Still under the inbox lock that `turn_ended` takes: no turn can end between this and Enter.
+                    input.turns_ended = turns_ended(home, &input.agent, input.session_id.as_deref());
                     tmux.run(["send-keys", "-t", &input.pane, "Enter"])?;
                     Ok::<_, String>(())
                 })();
@@ -1256,24 +1262,31 @@ pub fn acknowledge(home: &Path, agent: &Agent, prompt: &str) -> Res<Option<Input
     Ok(reports.then(|| input.clone()))
 }
 
-/// Whether `candidate` was written into the conversation after its session's last turn ended: no turn of that
-/// session ended yet, or it was written with a known transcript cursor at or past where that turn left the
-/// transcript. False whenever that cannot be shown.
+/// Whether `candidate` was written into the conversation after its session's last turn ended: as many turns of that
+/// session had ended when it was delivered as have now. False whenever that cannot be shown (no count kept at
+/// delivery, or none readable now).
 fn written_this_turn(home: &Path, agent: &Agent, candidate: &Input) -> bool {
-    let Some(session) = candidate.session_id.as_deref().or(agent.session_id.as_deref()).filter(|s| !s.is_empty()) else {
-        return false;
-    };
-    let Ok(stopped) = stopped_file(home, &agent.name).and_then(|path| read_stopped(&path)) else { return false };
-    match stopped.get(session) {
-        None => true,
-        Some(None) => false,
-        Some(Some(len)) => candidate.transcript.is_some() && candidate.transcript_offset >= *len,
-    }
+    let session = candidate.session_id.as_deref().or(agent.session_id.as_deref());
+    candidate.turns_ended.is_some() && candidate.turns_ended == turns_ended(home, &agent.name, session)
 }
 
-/// Where each session's transcript stood when its last turn ended (`turn_ended`), by session id. None: a turn of
-/// that session ended while its transcript could not be read, so no boundary is known.
-type Stopped = std::collections::BTreeMap<String, Option<u64>>;
+/// Per session id, the turns that ended (`turn_ended`): how many, and where the transcript stood when the last one
+/// did (None: it could not be read then, so no boundary is known).
+type Stopped = std::collections::BTreeMap<String, Ended>;
+
+#[derive(Clone, Copy, Default, Serialize, Deserialize)]
+struct Ended {
+    turns: u64,
+    len: Option<u64>,
+}
+
+/// How many turns of `session` have ended, read under the inbox lock as a message is delivered (#366): a turn that
+/// ends after that makes the message an earlier turn's, even when the transcript did not grow. None: unreadable.
+fn turns_ended(home: &Path, name: &str, session: Option<&str>) -> Option<u64> {
+    let session = session.filter(|s| !s.is_empty())?;
+    let stopped = read_stopped(&stopped_file(home, name).ok()?).ok()?;
+    Some(stopped.get(session).map_or(0, |ended| ended.turns))
+}
 
 fn stopped_file(home: &Path, name: &str) -> Res<PathBuf> {
     Ok(directory(home, name)?.join(".stopped"))
@@ -1298,7 +1311,9 @@ pub fn turn_ended(home: &Path, agent: &Agent) -> Res<()> {
     // An unreadable record is not overwritten: `claim_seen` then takes nothing until it is fixed or removed.
     let mut stopped = read_stopped(&path)?;
     let len = transcript_path(agent.kind, session).and_then(|t| t.metadata().ok()).map(|m| m.len());
-    stopped.insert(session.to_string(), len);
+    let ended = stopped.entry(session.to_string()).or_default();
+    ended.turns += 1;
+    ended.len = len;
     write_atomic(&path, &serde_json::to_string(&stopped).map_err(|e| e.to_string())?)
 }
 
@@ -1307,8 +1322,8 @@ pub fn turn_ended(home: &Path, agent: &Agent) -> Res<()> {
 fn after_last_turn(stopped: &Stopped, session: &str, end: u64) -> bool {
     match stopped.get(session) {
         None => true,
-        Some(Some(len)) => end > *len,
-        Some(None) => false,
+        Some(Ended { len: Some(len), .. }) => end > *len,
+        Some(Ended { len: None, .. }) => false,
     }
 }
 

@@ -260,8 +260,12 @@ fn a_told_turn_reports_back_to_its_sender_when_it_finishes() {
     write_agent(&home, "claude-w", "idle");
     fs::create_dir_all(home.join("inbox/claude-w")).unwrap();
     let told = serde_json::json!({"id": "tell-1-2", "agent": "claude-w", "session_id": "s-w", "pane": "%1", "cwd": "/tmp",
-        "agent_created_at": 100, "created_at": 100, "text": "(from claude-lead) review PR 12", "phase": "written", "from": "claude-lead", "sent_as": "tell", "from_created_at": lead["created_at"]});
+        "agent_created_at": 100, "created_at": 100, "text": "(from claude-lead) review PR 12", "phase": "written", "from": "claude-lead", "sent_as": "tell", "from_created_at": lead["created_at"], "turns_ended": 0});
     fs::write(home.join("inbox/claude-w/tell-1-2.json"), told.to_string()).unwrap();
+    // How many turns of session s-w have ended, as delivery reads it.
+    let turns = || fs::read_to_string(home.join("inbox/claude-w/.stopped")).ok()
+        .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok())
+        .and_then(|v| v["s-w"]["turns"].as_u64()).unwrap_or(0);
     let reports = || fs::read_dir(home.join("inbox/claude-lead")).map(|d| d.flatten()
         .filter(|e| e.file_name().to_string_lossy().starts_with("report-")).count()).unwrap_or(0);
 
@@ -369,6 +373,7 @@ fn a_told_turn_reports_back_to_its_sender_when_it_finishes() {
     fs::write(&transcript, format!("{base}{}", user_line("continue 5"))).unwrap();
     let written = |id: &str, text: &str, offset: usize| {
         let mut row = told.clone();
+        row["turns_ended"] = turns().into();
         row["id"] = id.into();
         row["text"] = text.into();
         row["phase"] = "written".into();
@@ -394,6 +399,23 @@ fn a_told_turn_reports_back_to_its_sender_when_it_finishes() {
     hook("Stop", r#"{"session_id":"s-w","last_assistant_message":"The person's own result."}"#);
     assert_eq!(reports(), 2);
 
+    // Delivered, then Interrupt with the transcript the same length (its user row written late): the tell was the
+    // interrupted turn's, so the person's later "continue 5c" is theirs. A tell delivered after the Interrupt at the
+    // same length is the next turn's.
+    let len = fs::metadata(&transcript).unwrap().len() as usize;
+    written("fixed-5c", "continue 5c", len);
+    hook("Interrupt", r#"{"session_id":"s-w"}"#);
+    let before = fs::read_to_string(&transcript).unwrap();
+    hook("UserPromptSubmit", r#"{"session_id":"s-w","prompt":"continue 5c"}"#);
+    hook("Stop", r#"{"session_id":"s-w","last_assistant_message":"The person's own result."}"#);
+    assert_eq!(reports(), 2);
+    assert_eq!(fs::read_to_string(&transcript).unwrap(), before);
+    hook("Interrupt", r#"{"session_id":"s-w"}"#);
+    written("tell-5d", "(from claude-lead) PR 14b", len);
+    hook("UserPromptSubmit", r#"{"session_id":"s-w","prompt":"(from claude-lead) PR 14b"}"#);
+    hook("Stop", r#"{"session_id":"s-w","last_assistant_message":"PR 14b done."}"#);
+    assert_eq!(reports(), 3);
+
     // Codex's Esc (Interrupt) ends a turn as Stop does: a tell the scan confirmed before it is not the person's next.
     let len = fs::metadata(&transcript).unwrap().len();
     receipt("fixed-6", "continue 6", len);
@@ -401,20 +423,20 @@ fn a_told_turn_reports_back_to_its_sender_when_it_finishes() {
     hook("Interrupt", r#"{"session_id":"s-w"}"#);
     hook("UserPromptSubmit", r#"{"session_id":"s-w","prompt":"continue 6"}"#);
     hook("Stop", r#"{"session_id":"s-w","last_assistant_message":"The person's own result."}"#);
-    assert_eq!(reports(), 2);
+    assert_eq!(reports(), 3);
 
     // A tell delivered now, after those boundaries, still reports: not in the transcript yet, or already past it.
     let len = fs::metadata(&transcript).unwrap().len() as usize;
     written("tell-7", "(from claude-lead) PR 15", len);
     hook("UserPromptSubmit", r#"{"session_id":"s-w","prompt":"(from claude-lead) PR 15"}"#);
     hook("Stop", r#"{"session_id":"s-w","last_assistant_message":"PR 15 done."}"#);
-    assert_eq!(reports(), 3);
+    assert_eq!(reports(), 4);
     let len = fs::metadata(&transcript).unwrap().len() as usize;
     written("tell-8", "(from claude-lead) PR 16", len);
     let before = fs::read_to_string(&transcript).unwrap();
     fs::write(&transcript, format!("{before}{}", user_line("(from claude-lead) PR 16"))).unwrap();
     hook("UserPromptSubmit", r#"{"session_id":"s-w","prompt":"(from claude-lead) PR 16"}"#);
     hook("Stop", r#"{"session_id":"s-w","last_assistant_message":"PR 16 done."}"#);
-    assert_eq!(reports(), 4);
+    assert_eq!(reports(), 5);
     fs::remove_dir_all(&home).unwrap();
 }
