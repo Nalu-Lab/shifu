@@ -36,7 +36,7 @@ function terminalAppearance(theme: Theme) {
 
 /**
  * How long a press on underlined Codex text may wait to learn whether it is a file link (`holdPress`). The answer
- * normally takes a few milliseconds (two backend calls); the limit is for when it does not come (a first read of a
+ * normally takes a few milliseconds; the limit is for when it does not come (a first read of a
  * long transcript, a backend that is busy). 300 ms is about the longest a click can lag before it feels unanswered,
  * and it is shorter than a double click's interval, so the second click of one is rarely the first to wait.
  */
@@ -311,20 +311,27 @@ export class TerminalPanel implements IContentRenderer {
           path.start < title.end && path.end > title.start));
         return !overlapsPath;
       });
-      return [...explicitPaths, ...titles]
-        .map((alternatives) => alternatives
+      return [
+        ...explicitPaths.map((links) => ({ links, titled: false })),
+        ...titles.map((links) => ({ links, titled: true })),
+      ].map(({ links, titled }) => ({
+        titled,
+        alternatives: links
           .filter((link) => cells[link.start].y <= y && cells[link.end - 1].y >= y)
-          .map((link) => ({ link, cells, split })))
-        .filter((alternatives) => alternatives.length > 0);
+          .map((link) => ({ link, cells, split })),
+      })).filter(({ alternatives }) => alternatives.length > 0);
     });
     if (choices.length === 0) return undefined;
     const cwd = agent?.cwd ?? "";
-    const paths = choices.flat().filter(({ link }) => link.kind === "path");
+    // A title from the transcript is still a link if its destination has moved. Check it on click, so
+    // the press stays in Shifu even when the file is missing or the filesystem is slow.
+    const paths = choices.filter(({ titled }) => !titled)
+      .flatMap(({ alternatives }) => alternatives.filter(({ link }) => link.kind === "path"));
     const resolved = paths.length ? await pathsResolve(paths.map(({ link }) => link.target), cwd) : [];
     const links: ILink[] = [];
-    for (const alts of choices) {
-      // The first choice that is a web link or names something that exists.
-      const found = alts.find((candidate) => candidate.link.kind === "url" || resolved[paths.indexOf(candidate)]);
+    for (const { alternatives, titled } of choices) {
+      const found = titled ? alternatives[0]
+        : alternatives.find((candidate) => candidate.link.kind === "url" || resolved[paths.indexOf(candidate)]);
       if (!found) continue;
       const l = found.link;
       // In a split, a multirow range would also make the neighboring pane clickable.
@@ -338,9 +345,19 @@ export class TerminalPanel implements IContentRenderer {
         links.push({ range, text: l.target, activate: () => void pathOpen(l.target).catch(reportError) });
         continue;
       }
+      if (titled) {
+        const files = l.files;
+        links.push({
+          range,
+          text: l.target,
+          activate: (e) => void (files
+            ? this.filesMenu(e, files, cwd)
+            : this.resolvePathMenu(e, l.target, cwd, l.line)).catch(reportError),
+        });
+        continue;
+      }
       const hit = resolved[paths.indexOf(found)]!;
-      const files = l.files;
-      links.push({ range, text: hit.path, activate: (e) => files ? void this.filesMenu(e, files, cwd).catch(reportError) : this.pathMenu(e, hit.path, hit.is_dir, l.line) });
+      links.push({ range, text: hit.path, activate: (e) => this.pathMenu(e, hit.path, hit.is_dir, l.line) });
     }
     return links;
   }
@@ -472,10 +489,14 @@ export class TerminalPanel implements IContentRenderer {
     const link = parseLinkTarget(uri, true);
     if (!link) return;
     if (link.kind === "url") return pathOpen(link.target);
-    const paths = await pathsResolve(pathCandidates(link.target), findAgent(this.name)?.cwd ?? "");
+    return this.resolvePathMenu(e, link.target, findAgent(this.name)?.cwd ?? "", link.line);
+  }
+
+  private async resolvePathMenu(e: MouseEvent, target: string, cwd: string, line?: number): Promise<void> {
+    const paths = await pathsResolve(pathCandidates(target), cwd);
     const hit = paths.find((p) => p !== null);
-    if (!hit) throw new Error(tr(`文件不存在：${link.target}`, `File not found: ${link.target}`));
-    this.pathMenu(e, hit.path, hit.is_dir, link.line);
+    if (!hit) throw new Error(tr(`文件不存在：${target}`, `File not found: ${target}`));
+    this.pathMenu(e, hit.path, hit.is_dir, line);
   }
 
   /** Real paths when the drop names them; otherwise WebKit only hands over bytes, so save a copy and use its path. */
@@ -515,6 +536,7 @@ export class TerminalPanel implements IContentRenderer {
       const hit = hits.find((h) => h !== null && !h.is_dir);
       return hit ? [hit] : [];
     });
+    if (!found.length) throw new Error(tr("找不到链接指向的文件", "No linked file found"));
     showMenu(e.clientX, e.clientY, found.map(({ path }) => {
       const inShifu = !opensOutsideShifu(path) || wordFormat(path) !== null;
       return {
