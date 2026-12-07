@@ -52,7 +52,7 @@ and 8 GB of RAM.
 
 | Cua has | Shifu has | Gap |
 |---|---|---|
-| MCP server any agent can load | CLI only | **Agents outside Shifu, and models that need the image inline, cannot use it.** The screenshot comes back as a path the agent may never open. |
+| MCP server any agent can load | CLI only (external agents with a shell can call it, with `--session`) | **MCP-only clients cannot use it, and the image never arrives inline:** the screenshot comes back as a path the agent may never open. |
 | Whole-desktop state, all displays | One window at a time | No `get-desktop-state` or display screenshot |
 | Screenshot-pixel coordinates, `zoom`, capture IDs | Window points with `scaleX/scaleY` | A pixel click can land on a stale screen |
 | Bounded mode: allowed apps, expiry, revoke | Fixed password-manager blocklist | No per-task scope; nothing refuses security/consent prompts in general |
@@ -69,15 +69,24 @@ on the pull request, plus the independent review AGENTS.md asks for.
 **Phase 1: MCP server on the existing helper.** `shifu computer mcp` (stdio) exposes the existing commands as tools
 (`list_apps`, `list_windows`, `get_window_state`, `click`, `set_value`, `type_text`, `press_key`, `hotkey`, `scroll`,
 `drag`, `guide`). Screenshots go back as MCP image content (size-limited), so the model sees them. Same quiet rules,
-same session isolation; no new permissions. Shifu can then offer it to Claude/Codex/Kimi as a registered MCP server,
-opt-in per agent.
+no new permissions. Each MCP connection gets its own helper session (not the CLI's `default` fallback when
+`SHIFU_ID` is unset), so two clients reading the same window never resolve each other's element indexes. Shifu can
+then offer it to Claude/Codex/Kimi as a registered MCP server, opt-in per agent.
 
-**Phase 2: Observation.** `get-desktop-state` (frontmost app and windows per display, plus a display screenshot,
-read-only); element frames in screenshot pixels; `zoom` on a region; a capture ID that a coordinate click must carry
-and that expires, so a click from an old screenshot is refused.
+**Phase 2: Observation.** `get-desktop-state` (frontmost app and windows per display, plus a display screenshot);
+element frames in screenshot pixels; `zoom` on a region. A display capture is still a disclosure: it is built with a
+ScreenCaptureKit filter that leaves out blocked apps (password managers today, apps outside the task's grant after
+phase 3), and it is refused when that exclusion cannot be guaranteed; window metadata follows the same rule. A
+coordinate click carries the capture ID of the screenshot it came from; the ID expires, and just before dispatch the
+helper checks that the target window and the region around the point still match the capture (no new window or sheet
+on top). On a mismatch it asks for a fresh observation instead of clicking.
 
 **Phase 3: Limits and record.** A per-task grant: allowed apps (bundle IDs), foreground yes/no, expiry, written by
-the person (or approved by them) and not widenable by the agent; `shifu computer revoke`. Refuse input to security and
+the person (or approved by them) and not widenable by the agent; `shifu computer revoke`. A grant is not looked up by
+the session name, which the caller chooses (`SHIFU_ID` or `--session`). It is bound to an identity the caller cannot
+pick: a grant token Shifu hands to the conversation's process when it launches it, checked by the relay on every CLI
+and MCP request, with revocation checked on each request too. A caller without a token gets the person's default
+policy, which they set (today's behaviour, or read-only). Refuse input to security and
 consent prompts (SecurityAgent, UserNotificationCenter, System Settings privacy panes) the way password managers are
 refused today. A per-task action log: one record per action with the before/after screenshot and tree diff, shown in
 the task's record. This is the "per-task, revocable, recorded authorisation" item of `docs/POSITIONING.md` applied to
@@ -114,3 +123,15 @@ Windows, website DOM work.
 
 Start with phases 1 to 4 on the real Mac (MCP server, desktop observation, per-task limits and record, watch and
 stop) and add the Lume VM as phase 5, even though POSITIONING.md suggested pausing new capabilities?
+
+## 7. Review record
+
+Codex review (`codex review --base origin/main`, codex-cli 0.174.0-alpha.17) of commit `330f622`:
+
+| Finding | Resolution |
+|---|---|
+| P1: a display screenshot can leak a blocked app's window | Phase 2: capture through a filter that leaves out blocked and ungranted apps; refuse when that cannot be guaranteed |
+| P2: grants keyed by the caller-chosen session name can be spoofed | Phase 3: grants bound to a launch-time token checked by the relay on each request |
+| P3: MCP clients would share the `default` session | Phase 1: one helper session per MCP connection |
+| P3: a capture ID does not stop a click on a changed screen | Phase 2: check window and region against the capture before dispatch |
+| P3: external agents can already use the CLI | Gap table corrected: the gap is MCP-only clients and inline images |
