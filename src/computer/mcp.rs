@@ -73,7 +73,7 @@ const WIDTH: Param = p("width", "--width", Kind::Positive, "Region width in poin
 const HEIGHT: Param = p("height", "--height", Kind::Positive, "Region height in points, more than 0.");
 const ZOOM_APP: Param = p("app", "--app", Kind::Text, "Target app, with window_id (bundle ID, pid:PID or name). Leave out with display.");
 const ZOOM_WINDOW_ID: Param = p("window_id", "--window-id", Kind::Integer, "Window ID from list_windows or get_desktop_state, with app. Leave out with display.");
-const ZOOM_DISPLAY: Param = p("display", "--display", Kind::Integer, "Instead of app and window_id: a display ID from get_desktop_state. Off for now (needs_grants).");
+const ZOOM_DISPLAY: Param = p("display", "--display", Kind::Integer, "Instead of app and window_id: a display ID from get_desktop_state. The image shows only the windows of the apps your grant covers.");
 const SNAPSHOT_ID: Param = p("snapshot_id", "--snapshot-id", Kind::Text, "Required with any element index: result.snapshot.id of the observation the index was read from. The helper refuses (observe_first) unless that is still its latest snapshot of the window.");
 const X: Param = p("x", "--x", Kind::Number, "Window-local x in points (screenshot pixels divided by scaleX).");
 const Y: Param = p("y", "--y", Kind::Number, "Window-local y in points (screenshot pixels divided by scaleY).");
@@ -247,13 +247,13 @@ fn tools() -> Vec<Tool> {
             "Read one window: its accessibility tree (treeText, one line per element with its index) and a screenshot, returned as an image. Filters narrow the tree and keep indexes; waits observe again until a condition holds. Read the window before acting and use the indexes it returns."),
         tool("get_desktop_state", Some("get-desktop-state"), true, false,
             vec![&DISPLAY, &NO_SCREENSHOT, &SCREENSHOT_FORMAT, &SCREENSHOT_SCALE, &SCREENSHOT_MAX_EDGE], &[],
-            "The whole desktop: displays (IDs, frames), the frontmost app and the on-screen windows of every app with their IDs; password managers and Shifu itself are left out. Display screenshots are off for now: result.screenshotStatus says needs_grants, so read one window with get_window_state or zoom for pixels."),
+            "The whole desktop: displays (IDs, frames), the frontmost app and the on-screen windows of every app with their IDs; password managers and Shifu itself are left out. Only the apps your grant covers are listed and in its screenshot, which comes back as an image; pass no_screenshot: true for the displays and windows alone. If result.screenshotStatus says needs_grants (an older relay or helper), read one window with get_window_state or zoom for pixels."),
         tool("zoom", Some("zoom"), true, false,
             vec![&ZOOM_APP, &ZOOM_WINDOW_ID, &ZOOM_DISPLAY, &ZOOM_X, &ZOOM_Y, &WIDTH, &HEIGHT, &SCREENSHOT_FORMAT],
             &["x", "y", "width", "height"],
             // The target is app and window_id, or display alone. Not in the schema: clients reject a tool whose input
             // schema has oneOf/anyOf at the top level, so the CLI's check refuses the other combinations.
-            "A region of one window at native resolution, returned as an image, for a detail too small to read. Give app and window_id (or display alone; not both). To turn its pixels back into window points: region.x + pixel_x / scaleX. Its result.screenshot.captureId can go with a coordinate click. A display region (display instead of app) is off for now and answers needs_grants."),
+            "A region of one window at native resolution, returned as an image, for a detail too small to read. Give app and window_id (or display alone; not both). To turn its pixels back into window points: region.x + pixel_x / scaleX. Its result.screenshot.captureId can go with a coordinate click. A display region (display instead of app) shows only the windows of the apps your grant covers."),
         tool("click", Some("click"), false, true,
             vec![&APP, &ELEMENT_INDEX, &X, &Y, &CAPTURE_ID,
                 const { &p("mouse_button", "--mouse-button", Kind::OneOf(&["left", "right", "middle"]), "Mouse button; default left. right on an element opens its menu.") },
@@ -1946,6 +1946,37 @@ mod tests {
         assert_eq!(log.borrow().iter().find(|r| r["method"] == "click").unwrap()["params"]["captureId"], "cap_1");
     }
 
+    /// With a grant, the helper captures the display, limited to the granted apps: the desktop's screenshot and a
+    /// display zoom come back as images (and no_screenshot asks for none).
+    #[test]
+    fn a_granted_display_capture_comes_back_as_an_image() {
+        let log: Rc<RefCell<Vec<Value>>> = Rc::default();
+        let shot = encode_base64(b"display pixels");
+        let mut s = server(log.clone(), move |r| supports_everything(r).map(|mut h| {
+            for capability in ["desktopState", "zoom"] { h["result"]["supports"]["observation"][capability] = json!(true); }
+            h
+        }).unwrap_or_else(|| match r["method"].as_str().unwrap() {
+            "getDesktopState" if r["params"]["noScreenshot"] == true => json!({"id":1,"ok":true,"result":{"displays":[{"id":1,"isMain":true}],
+                "windows":[{"id":42,"app":"com.apple.TextEdit"}],"excludedWindowCount":3,"screenshot":null}}),
+            "getDesktopState" => json!({"id":1,"ok":true,"result":{"displays":[{"id":1,"isMain":true}],"windows":[{"id":42,"app":"com.apple.TextEdit"}],
+                "excludedWindowCount":3,"screenshot":{"format":"png","data":shot,"display":1}}}),
+            "zoom" => json!({"id":1,"ok":true,"result":{"display":{"id":1},"screenshot":{"format":"png","data":shot,"scaleX":2.0,
+                "region":{"x":0.0,"y":0.0,"width":10.0,"height":10.0}}}}),
+            other => panic!("{other}"),
+        }), temp("granted-display"));
+        let desktop = call(&mut s, 1, "get_desktop_state", json!({}));
+        assert_eq!(desktop["isError"], false, "{desktop}");
+        assert_eq!(desktop["content"][1]["type"], "image", "{desktop}");
+        let listed = call(&mut s, 2, "get_desktop_state", json!({"no_screenshot":true}));
+        assert_eq!(listed["content"].as_array().unwrap().len(), 1, "{listed}");
+        assert_eq!(body(&listed)["result"]["windows"][0]["id"], 42);
+        let zoomed = call(&mut s, 3, "zoom", json!({"display":1,"x":0,"y":0,"width":10,"height":10}));
+        assert_eq!(zoomed["content"][1]["type"], "image", "{zoomed}");
+        let describes = |name: &str| tools().into_iter().find(|t| t.name == name).unwrap().about;
+        assert!(describes("get_desktop_state").contains("no_screenshot: true") && !describes("get_desktop_state").contains("off for now"));
+        assert!(!describes("zoom").contains("off for now"));
+    }
+
     #[test]
     fn desktop_state_zoom_and_element_frames_are_served_as_the_cli_sends_them() {
         let log: Rc<RefCell<Vec<Value>>> = Rc::default();
@@ -1956,7 +1987,7 @@ mod tests {
             }
             h
         }).unwrap_or_else(|| match r["method"].as_str().unwrap() {
-            // Display capture is off (as on main): the desktop comes without pixels.
+            // Display capture off (an older helper or relay, without a grant scope): the desktop comes without pixels.
             "getDesktopState" => json!({"id":1,"ok":true,"result":{"displays":[{"id":1,"isMain":true}],"windows":[],"screenshot":null,
                 "screenshotStatus":{"state":"skipped","code":"needs_grants","recovery":"window_capture"}}}),
             "zoom" if !r["params"]["display"].is_null() => json!({"id":1,"ok":false,"error":{"code":"needs_grants","message":"display-level zoom is off"}}),

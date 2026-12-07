@@ -426,7 +426,8 @@ case " $* " in
   *" new-session "*|*" respawn-pane "*)
     printf '%s' "$last" > "$SHIFU_HOME/launch.txt"
     case "$SHIFU_TEST_RESTORE" in
-      prompt-*) printf '{"session_id":"saved-conversation"}' | "$SHIFU_TEST_CLI" hook codex UserPromptSubmit ;;
+      # The agent's hook knows its name from the pane's own environment (-e SHIFU_ID=...), not from the server's.
+      prompt-*) printf '{"session_id":"saved-conversation"}' | SHIFU_ID=codex-restore "$SHIFU_TEST_CLI" hook codex UserPromptSubmit ;;
       late-*)
         if [ ! -e "$SHIFU_HOME/failed-once" ]; then
           : > "$SHIFU_HOME/failed-once"

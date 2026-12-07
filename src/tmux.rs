@@ -271,11 +271,14 @@ impl Tmux {
 ///   CLAUDE_CONFIG_DIR、CODEX_HOME 是用户自己的配置位置，保留。
 /// - 从 Orca 终端里起服务时会带上 ORCA_AGENT_HOOK_* 等，Shifu 里的 agent 会把状态报给 Orca 那个窗格；
 ///   Orca 的 tmux 替身目录在 PATH 最前面，去掉 ORCA_ 变量后它会直接报错，所以一并从 PATH 拿掉。
+/// - From inside a Shifu conversation: its `SHIFU_ID` and its computer-use launch secret `SHIFU_COMPUTER_TOKEN`.
+///   Every pane would inherit them (the workbench's `home` shell included) and could use that conversation's grant;
+///   each agent launch gives its pane its own (`-e`).
 fn server_env_changes(vars: &[(String, String)]) -> (Vec<String>, Option<String>) {
     let drop_var = |key: &str| {
         let claude = key == "CLAUDECODE" || (key.starts_with("CLAUDE_") && key != "CLAUDE_CONFIG_DIR");
         let codex = key.starts_with("CODEX_") && key != "CODEX_HOME";
-        claude || codex || key.starts_with("ORCA_")
+        claude || codex || key.starts_with("ORCA_") || key == "SHIFU_ID" || key == crate::computer::LAUNCH_TOKEN_ENV
     };
     let removed = vars.iter().map(|(k, _)| k).filter(|k| drop_var(k)).cloned().collect();
     let path = vars.iter().find(|(k, _)| k == "PATH").and_then(|(_, p)| {
@@ -436,6 +439,9 @@ mod tests {
             ("CODEX_HOME", "/u/.codex"),
             ("ORCA_AGENT_HOOK_ENDPOINT", "http://x"),
             ("ORCA_TAB_ID", "7"),
+            ("SHIFU_ID", "claude-parent"),
+            ("SHIFU_COMPUTER_TOKEN", "0123"),
+            ("SHIFU_HOME", "/u/.shifu"),
             ("HOME", "/u"),
             ("PATH", "/u/.orca/claude-agent-teams-bin:/Applications/Orca.app/Contents/Resources/bin:/opt/homebrew/bin:/usr/bin"),
         ]);
@@ -443,7 +449,8 @@ mod tests {
         removed.sort();
         assert_eq!(
             removed,
-            ["CLAUDECODE", "CLAUDE_CODE_CHILD_SESSION", "CLAUDE_EFFORT", "CLAUDE_PID", "CODEX_THREAD_ID", "ORCA_AGENT_HOOK_ENDPOINT", "ORCA_TAB_ID"]
+            ["CLAUDECODE", "CLAUDE_CODE_CHILD_SESSION", "CLAUDE_EFFORT", "CLAUDE_PID", "CODEX_THREAD_ID", "ORCA_AGENT_HOOK_ENDPOINT", "ORCA_TAB_ID",
+             "SHIFU_COMPUTER_TOKEN", "SHIFU_ID"]
         );
         assert_eq!(path.as_deref(), Some("/Applications/Orca.app/Contents/Resources/bin:/opt/homebrew/bin:/usr/bin"));
     }

@@ -16,13 +16,16 @@ mod mcp;
 mod observation;
 pub(crate) mod foreground;
 
+/// The environment variable that holds a conversation's computer-use launch secret.
+pub const LAUNCH_TOKEN_ENV: &str = "SHIFU_COMPUTER_TOKEN";
+
 /// `SHIFU_COMPUTER_TOKEN=<fresh secret>`, for the environment Shifu starts a conversation's agent process in (beside
 /// `SHIFU_ID`): the launch secret computer-use grants are bound to (`grants`). Made new for every start, kept nowhere
 /// else; `None` when no randomness could be read (the conversation then simply cannot ask for a grant).
 pub fn launch_token_env() -> Option<String> {
     let mut random = [0u8; 32];
     std::fs::File::open("/dev/urandom").and_then(|mut f| f.read_exact(&mut random)).ok()?;
-    Some(format!("SHIFU_COMPUTER_TOKEN={}", random.iter().map(|b| format!("{b:02x}")).collect::<String>()))
+    Some(format!("{LAUNCH_TOKEN_ENV}={}", random.iter().map(|b| format!("{b:02x}")).collect::<String>()))
 }
 
 pub const HELP: &str = "shifu computer — 操作本机窗口，不依赖 Orca

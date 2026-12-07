@@ -23,7 +23,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 /// The environment variable a conversation's launch secret is handed in.
-pub const ENV_TOKEN: &str = "SHIFU_COMPUTER_TOKEN";
+pub const ENV_TOKEN: &str = super::LAUNCH_TOKEN_ENV;
 pub const GRANTS: &str = "grants";
 pub const REQUESTS: &str = "grant-requests";
 /// `--for` when not given.

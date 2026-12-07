@@ -11,7 +11,7 @@ fn own_home() -> std::path::PathBuf {
 #[test]
 fn common_guide_is_available_without_a_native_helper() {
     let run = |extra: &[&str]| {
-        Command::new(env!("CARGO_BIN_EXE_shifu")).env("SHIFU_HOME", own_home()).env("SHIFU_COMPUTER_TEST_FIXED_HOME", own_home().join("computer-fixed"))
+        Command::new(env!("CARGO_BIN_EXE_shifu")).env_remove("SHIFU_COMPUTER_TOKEN").env("SHIFU_HOME", own_home()).env("SHIFU_COMPUTER_TEST_FIXED_HOME", own_home().join("computer-fixed"))
             .args(["computer", "guide"])
             .args(extra)
             .env("SHIFU_COMPUTER_HELPER", "/nonexistent/shifu-guide-helper")
@@ -40,7 +40,7 @@ fn background_only_rejects_foreground_routes_without_starting_a_helper() {
         vec!["paste-text", "--app", "test", "--text", "hello", "--background-only"],
         vec!["get-app-state", "--app", "test", "--restore-window", "--background-only"],
     ] {
-        let output = Command::new(env!("CARGO_BIN_EXE_shifu")).env("SHIFU_HOME", own_home()).env("SHIFU_COMPUTER_TEST_FIXED_HOME", own_home().join("computer-fixed"))
+        let output = Command::new(env!("CARGO_BIN_EXE_shifu")).env_remove("SHIFU_COMPUTER_TOKEN").env("SHIFU_HOME", own_home()).env("SHIFU_COMPUTER_TEST_FIXED_HOME", own_home().join("computer-fixed"))
             .arg("computer").args(&args)
             .env("SHIFU_COMPUTER_HELPER", "/nonexistent/strict-background-helper")
             .output().unwrap();
@@ -100,7 +100,7 @@ fn background_only_stops_after_the_real_cli_sees_an_old_helper() {
     let token = grants::new_token().unwrap();
     let asked = grants::request(&fixed, &me, &token, None, &ask, SystemTime::now()).unwrap();
     grants::approve(&fixed, asked["result"]["requestId"].as_str().unwrap(), SystemTime::now()).unwrap();
-    let output = Command::new(env!("CARGO_BIN_EXE_shifu")).env("SHIFU_HOME", own_home()).env("SHIFU_COMPUTER_TEST_FIXED_HOME", &fixed)
+    let output = Command::new(env!("CARGO_BIN_EXE_shifu")).env_remove("SHIFU_COMPUTER_TOKEN").env("SHIFU_HOME", own_home()).env("SHIFU_COMPUTER_TEST_FIXED_HOME", &fixed)
         .env_remove("SHIFU_ID").env(grants::ENV_TOKEN, &token)
         .args(["computer", "set-value", "--app", "test", "--element-index", "1", "--value", "hello", "--background-only", "--session", "bg-session"])
         .env("SHIFU_COMPUTER_HOME", &home)
@@ -169,7 +169,7 @@ fn a_relay_from_before_preparing_is_kept_and_a_refusal_is_recorded_once() {
     let ask = grants::Ask { apps: vec!["dev.example.test".into()], foreground: false, duration: grants::DEFAULT_DURATION, reason: "test".into() };
     let asked = grants::request(&fixed, &me, &token, None, &ask, SystemTime::now()).unwrap();
     grants::approve(&fixed, asked["result"]["requestId"].as_str().unwrap(), SystemTime::now()).unwrap();
-    let output = Command::new(env!("CARGO_BIN_EXE_shifu")).env("SHIFU_HOME", own_home()).env("SHIFU_COMPUTER_TEST_FIXED_HOME", &fixed)
+    let output = Command::new(env!("CARGO_BIN_EXE_shifu")).env_remove("SHIFU_COMPUTER_TOKEN").env("SHIFU_HOME", own_home()).env("SHIFU_COMPUTER_TEST_FIXED_HOME", &fixed)
         .env_remove("SHIFU_ID").env(grants::ENV_TOKEN, &token)
         .args(["computer", "click", "--session", "old-relay", "--app", "test", "--x", "1", "--y", "1", "--wait-for-window", "Done", "--timeout-ms", "100"])
         .env("SHIFU_COMPUTER_HOME", &home)
@@ -211,7 +211,7 @@ fn a_cold_stop_starts_no_relay_and_sets_up_no_helper() {
     std::fs::set_permissions(&helper, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
     let state = home.join("state");
     std::fs::create_dir(&state).unwrap();
-    let output = Command::new(env!("CARGO_BIN_EXE_shifu")).env("SHIFU_HOME", own_home()).env("SHIFU_COMPUTER_TEST_FIXED_HOME", own_home().join("cold-stop-fixed"))
+    let output = Command::new(env!("CARGO_BIN_EXE_shifu")).env_remove("SHIFU_COMPUTER_TOKEN").env("SHIFU_HOME", own_home()).env("SHIFU_COMPUTER_TEST_FIXED_HOME", own_home().join("cold-stop-fixed"))
         .args(["computer", "stop"])
         .env("HOME", &home)
         .env("SHIFU_COMPUTER_HOME", &state)
@@ -228,7 +228,7 @@ fn a_cold_stop_starts_no_relay_and_sets_up_no_helper() {
 #[cfg(target_os = "macos")]
 #[test]
 fn doctor_reports_the_missing_helper_without_opening_permissions() {
-    let output = Command::new(env!("CARGO_BIN_EXE_shifu")).env("SHIFU_HOME", own_home()).env("SHIFU_COMPUTER_TEST_FIXED_HOME", own_home().join("computer-fixed"))
+    let output = Command::new(env!("CARGO_BIN_EXE_shifu")).env_remove("SHIFU_COMPUTER_TOKEN").env("SHIFU_HOME", own_home()).env("SHIFU_COMPUTER_TEST_FIXED_HOME", own_home().join("computer-fixed"))
         .args(["computer", "doctor", "--json"])
         .env("SHIFU_COMPUTER_HELPER", "/nonexistent/shifu-doctor-helper")
         .output().unwrap();
@@ -245,7 +245,7 @@ fn doctor_reports_the_missing_helper_without_opening_permissions() {
 #[test]
 fn a_caller_without_a_grant_starts_no_helper_and_is_told_how_to_ask() {
     let fixed = own_home().join("computer-fixed-tokenless");
-    let run = |args: &[&str]| Command::new(env!("CARGO_BIN_EXE_shifu")).env("SHIFU_HOME", own_home()).env("SHIFU_COMPUTER_TEST_FIXED_HOME", &fixed)
+    let run = |args: &[&str]| Command::new(env!("CARGO_BIN_EXE_shifu")).env_remove("SHIFU_COMPUTER_TOKEN").env("SHIFU_HOME", own_home()).env("SHIFU_COMPUTER_TEST_FIXED_HOME", &fixed)
         .env("SHIFU_COMPUTER_HOME", own_home().join("computer-tokenless")).env_remove("SHIFU_ID")
         .env("SHIFU_COMPUTER_HELPER", "/nonexistent/tokenless-helper")
         .arg("computer").args(args).output().unwrap();
@@ -266,7 +266,7 @@ fn a_caller_without_a_grant_starts_no_helper_and_is_told_how_to_ask() {
     assert!(!fixed.join("grant-requests").exists() || std::fs::read_dir(fixed.join("grant-requests")).unwrap().count() == 0);
     // With one (and a name), it writes a request and says to wait.
     let token = shifu::computer::grants::new_token().unwrap();
-    let with_token = |args: &[&str]| Command::new(env!("CARGO_BIN_EXE_shifu")).env("SHIFU_HOME", own_home()).env("SHIFU_COMPUTER_TEST_FIXED_HOME", &fixed)
+    let with_token = |args: &[&str]| Command::new(env!("CARGO_BIN_EXE_shifu")).env_remove("SHIFU_COMPUTER_TOKEN").env("SHIFU_HOME", own_home()).env("SHIFU_COMPUTER_TEST_FIXED_HOME", &fixed)
         .env("SHIFU_COMPUTER_HOME", own_home().join("computer-tokenless")).env_remove("SHIFU_ID")
         .env("SHIFU_COMPUTER_HELPER", "/nonexistent/tokenless-helper").env("SHIFU_COMPUTER_TOKEN", &token)
         .arg("computer").args(args).output().unwrap();

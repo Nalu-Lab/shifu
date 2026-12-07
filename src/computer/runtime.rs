@@ -208,6 +208,8 @@ fn connect(request: &Value) -> Result<Option<UnixStream>, String> {
             let log = OpenOptions::new().create(true).append(true).mode(0o600).open(home.join("runtime.log")).map_err(|e| e.to_string())?;
             Command::new(std::env::current_exe().map_err(|e| e.to_string())?)
                 .args(["computer", "_serve"]).stdin(Stdio::null())
+                // Shared by every conversation, so it keeps no one's launch secret (it reads tokens from requests).
+                .env_remove(super::grants::ENV_TOKEN)
                 .stdout(log.try_clone().map_err(|e| e.to_string())?).stderr(log)
                 // Agent command runners terminate the completed command's process group.
                 // The broker must survive that command so the next action keeps its snapshot.
