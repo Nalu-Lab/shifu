@@ -132,6 +132,8 @@ export interface RecordEvent {
 }
 /** What the task's conversations told, asked, answered and signed, oldest first (the last 200). */
 export const taskRecord = (id: string) => invoke<RecordEvent[]>("task_record", { id });
+/** How many record events each task in `since` has had after the Unix second given for it (#373). */
+export const taskRecordNew = (since: Record<string, number>) => invoke<Record<string, number>>("task_record_new", { since });
 /** The team bar's "Reports back" switch (#366): `quiet` stops the task's conversations reporting back. */
 export const taskSetQuietReports = (task: string, quiet: boolean) => invoke<TaskFile>("task_set_quiet_reports", { task, quiet });
 /** The last `lines` lines a conversation shows, read-only (#364); null when it has no pane of its own to read. */

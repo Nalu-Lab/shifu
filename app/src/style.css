@@ -1922,6 +1922,93 @@ body.fullscreen.side-hidden .team-bar {
   cursor: pointer;
 }
 
+/* Since you looked (#373): what the task's record got while the person was away. */
+.since-looked {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  padding: 5px 8px;
+  border-bottom: 1px solid var(--line);
+  background: var(--bg-hover);
+  font-size: 12px;
+}
+
+.since-looked[hidden] {
+  display: none;
+}
+
+.since-looked-title {
+  flex: none;
+  color: var(--text-2);
+  line-height: 18px;
+}
+
+.since-looked-list {
+  flex: 1;
+  min-width: 0;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.since-looked-item {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  line-height: 18px;
+}
+
+.since-looked-who {
+  margin-right: 6px;
+  font-weight: 600;
+}
+
+.since-looked-item.k-sent_back .since-looked-who {
+  color: var(--red, #d9534f);
+}
+
+.since-looked-text {
+  color: var(--text-2);
+}
+
+.since-looked-actions {
+  flex: none;
+  display: flex;
+  gap: 4px;
+}
+
+.since-looked-record,
+.since-looked-close {
+  padding: 1px 8px;
+  border: 1px solid var(--line-strong);
+  border-radius: var(--radius);
+  background: var(--bg-active);
+  color: var(--text);
+  font: inherit;
+  cursor: pointer;
+}
+
+.since-looked-close {
+  padding: 1px 6px;
+}
+
+/* How many record events a task got since it was last looked at (#373). */
+.task-new {
+  flex: none;
+  min-width: 14px;
+  padding: 0 4px;
+  border-radius: 7px;
+  background: var(--bg-active);
+  color: var(--text);
+  font-size: 10px;
+  line-height: 14px;
+  text-align: center;
+}
+
+.task-new[hidden] {
+  display: none;
+}
+
 /* The task's other conversations open here, over the lead's window, instead of in tabs (#369). */
 .agent-drawer {
   position: absolute;

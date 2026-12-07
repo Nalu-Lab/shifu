@@ -1,0 +1,2 @@
+- 离开一阵回来，能看到任务里发生了什么：侧栏的任务行显示你上次看它之后记录里多了几条；打开任务（或回到 Shifu 窗口）时，团队栏下面一行列出最新的几条，打回、汇报、签字排在前面，「记录」看全部，× 关掉。第一次看到的任务不算新的。
+- Coming back after a while shows what happened in each task: a task row in the sidebar counts what its record got since you last looked at it, and opening the task (or coming back to the Shifu window) lists the newest few under the team bar, with send-backs, reports and sign-offs first; Record shows all of it, × closes the line. A task seen for the first time starts with nothing new.

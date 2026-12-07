@@ -219,6 +219,23 @@ class HeldMark {
   }
 }
 
+/** How many record events a task got since it was last looked at (#373); hidden at none. */
+class NewMark {
+  readonly element = el("span", "task-new");
+
+  constructor() {
+    this.element.hidden = true;
+  }
+
+  set(count: number): void {
+    const text = count ? tr(`你不在时有 ${count} 条新记录`, `${count} new in the record since you looked`) : "";
+    this.element.hidden = !count;
+    this.element.textContent = count ? String(count) : "";
+    this.element.title = text;
+    this.element.setAttribute("aria-label", text);
+  }
+}
+
 /** The messages held for the conversations of the task in `project` (a role's or a bot's own folder). */
 function heldIn(project: string | null, now: number): { count: number; text: string } {
   const task = project === null ? undefined : getTasks().find((t) => t.project === project);
@@ -230,6 +247,8 @@ interface TaskHooks {
   menu(): MenuItem[];
   /** Rename in place; `name` is the element showing the name. */
   edit(name: HTMLElement): void;
+  /** What is new in the task's record (#373), shown on the row that stands for the task. */
+  fresh?: NewMark;
 }
 
 /** One agent row. Built once and updated in place so a drag in progress is not cancelled by a refresh.
@@ -264,7 +283,7 @@ class Row {
     this.leadTag.hidden = true;
     this.leadTag.title = tr("其他对话向它汇报；打开任务时先到它（除非别的对话在等你）。右键别的对话可「设为组长」。",
       "The others report to it, and opening the task lands here unless another conversation needs you. Right-click another conversation to make it the lead.");
-    head.append(this.dot, this.mark, this.name, this.leadTag, this.held.element, this.stateRight);
+    head.append(this.dot, this.mark, this.name, this.leadTag, this.held.element, ...(taskHooks?.fresh ? [taskHooks.fresh.element] : []), this.stateRight);
     this.sub.append(this.where, this.state);
     this.element.append(head, this.session, this.sub, this.message);
     this.element.classList.toggle("row-task", !!taskHooks);
@@ -409,6 +428,8 @@ interface Ctx {
   now: number;
   currentId: string | null;
   activeAgent: string | null;
+  /** What is new in each task's record since it was last looked at (#373). */
+  fresh: ReadonlyMap<string, number>;
 }
 
 /** The agent being dragged: a dock tab's name; "" for a sidebar row (its name can only be read on drop); null when
@@ -452,6 +473,9 @@ class TaskView {
   private readonly solo = new Map<string, Row>();
   /** What its conversations have held, while they are folded away; unfolded, each row carries its own. */
   private readonly held = new HeldMark();
+  /** What is new in the record, on the task's line, and on its one conversation's row when that stands for it. */
+  private readonly fresh = new NewMark();
+  private readonly soloFresh = new NewMark();
   private task: Task;
   private editing = false;
   private expanded: boolean | undefined;
@@ -479,7 +503,7 @@ class TaskView {
       showRecord(this.recordButton, this.task.id, taskLabel(this.task, getAgents()));
     });
     this.recordButton.addEventListener("dblclick", (e) => e.stopPropagation());
-    this.head.append(this.dot, this.nameBox, this.held.element, this.recordButton, this.disclosure);
+    this.head.append(this.dot, this.nameBox, this.held.element, this.fresh.element, this.recordButton, this.disclosure);
     this.progressBox.append(this.progressLabel, this.progressDetail, this.receiptActions);
     this.foldBox.append(this.foldMark, this.foldText, this.foldCounts);
     this.element.append(this.head, this.foldBox, this.soloBox, this.grip, this.progressBox, this.agentBox);
@@ -681,7 +705,11 @@ class TaskView {
     const hooks: TaskHooks = {
       menu: () => this.menuItems(),
       edit: (name) => this.startEdit(name),
+      fresh: this.soloFresh,
     };
+    const fresh = ctx.fresh.get(task.id) ?? 0;
+    this.fresh.set(fresh);
+    this.soloFresh.set(fresh);
     const soloRows = cached(this.solo, single ? [mine[0].name] : [], (name) => new Row(name, this.actions, task.id, hooks));
     if (single) soloRows[0].update(mine[0], current, ctx.now, label);
     syncChildren(this.soloBox, soloRows.map((r) => r.element));
@@ -850,6 +878,8 @@ export class Sidebar {
   private readonly projectViews = new Map<string, ProjectView>();
   private readonly collapsed = new Set<string>();
   private activeName: string | null = null;
+  /** What is new in each task's record since it was last looked at (#373). */
+  private fresh: ReadonlyMap<string, number> = new Map();
   readonly newButton = el("button", "icon-btn new-task");
   private readonly progressRow = el("div", "row nav-row", tr("进度", "Progress"));
   private readonly pinned: Record<Role, PinnedRow>;
@@ -1159,6 +1189,14 @@ export class Sidebar {
     this.progressRow.classList.toggle("active", on);
   }
 
+  /** What is new in each task's record since it was last looked at (#373). */
+  setNewCounts(counts: ReadonlyMap<string, number>): void {
+    const same = counts.size === this.fresh.size && [...counts].every(([id, n]) => this.fresh.get(id) === n);
+    if (same) return;
+    this.fresh = counts;
+    this.render();
+  }
+
   setActive(name: string | null): void {
     this.activeName = name;
     this.render();
@@ -1189,7 +1227,7 @@ export class Sidebar {
       this.renderResults(findAgents(this.query, getTasks(), getAgents(), this.hits));
       return;
     }
-    const ctx: Ctx = { now: nowSecs(), currentId: getCurrentId(), activeAgent: this.activeName };
+    const ctx: Ctx = { now: nowSecs(), currentId: getCurrentId(), activeAgent: this.activeName, fresh: this.fresh };
     this.renderPinned(ctx.currentId);
     const rows = cached(this.waitingRows, waiting.map((w) => w.agent.name), (name) => new WaitingRow(this.actions, waiting.find((w) => w.agent.name === name)!));
     waiting.forEach((w, i) => rows[i].update(w, ctx.now));

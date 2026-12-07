@@ -626,6 +626,13 @@ async fn task_record(cfg: State<'_, Config>, id: String) -> Result<Vec<shifu::re
     off_main(move || shifu::record::task_events(&home, &id, 200)).await?
 }
 
+/// How many record events each task has had since the time the window gives for it (#373).
+#[tauri::command]
+async fn task_record_new(cfg: State<'_, Config>, since: std::collections::BTreeMap<String, u64>) -> Result<std::collections::BTreeMap<String, usize>, String> {
+    let home = cfg.home.clone();
+    off_main(move || shifu::record::new_counts(&home, &since)).await?
+}
+
 #[tauri::command]
 async fn path_reveal(path: String) -> Result<(), String> {
     off_main(move || session::reveal(&path)).await?
@@ -1092,6 +1099,7 @@ fn main() {
             task_reorder,
             agent_reorder,
             task_record,
+            task_record_new,
             agent_peek,
             task_set_quiet_reports,
             task_make_lead,
