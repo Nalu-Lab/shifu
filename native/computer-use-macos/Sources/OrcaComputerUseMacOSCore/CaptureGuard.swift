@@ -215,9 +215,88 @@ public enum CaptureCoverCheck {
     }
 }
 
-/// How a drag ended. `stoppedShort` means it was released before the destination because the screen there no
-/// longer matched the capture; what the partial drag did is unknown.
+/// How a drag ended.
 public enum DragFinish: Equatable, Sendable {
     case atDestination
+    /// Nothing was pressed: just before mouse-down the screen no longer matched the capture.
+    case notStarted
+    /// Released short of the destination, where the pointer was, because the screen there no longer matched;
+    /// what the partial drag did is unknown.
     case stoppedShort
+    /// Released at the destination although the screen there changed during the final move (a drop target or a
+    /// sheet opened); what the drop did is unknown.
+    case releasedAfterChange
+}
+
+/// The moments a pointer action asks whether the screen still matches its capture, each as late as it can be.
+public enum PointerCheckpoint: Equatable, Sendable {
+    /// After any focus preparation, immediately before mouse-down. When it says no, nothing is pressed.
+    case beforePress
+    /// Before a drag's last move. When it says no, the drag is released where the pointer is.
+    case beforeLastMove
+    /// After a drag's final move and its pause, immediately before mouse-up. The release still happens (the button
+    /// cannot stay down), in place, but the drag is reported as changed.
+    case beforeRelease
+}
+
+/// The event order of a drag, shared by the background transport and its tests: press, ten moves, release, with a
+/// capture check at each `PointerCheckpoint`. A drag is never moved back: what it already did cannot be undone safely.
+public enum DragSequence {
+    public enum Step: Equatable, Sendable {
+        case down(CGPoint)
+        case dragged(CGPoint)
+        case up(CGPoint)
+    }
+
+    public static let moveCount = 10
+    public static let movePauseMicroseconds: UInt32 = 10_000
+
+    public static func points(from start: CGPoint, to end: CGPoint) -> [CGPoint] {
+        (1...moveCount).map { step in
+            let progress = CGFloat(step) / CGFloat(moveCount)
+            return CGPoint(x: start.x + (end.x - start.x) * progress, y: start.y + (end.y - start.y) * progress)
+        }
+    }
+
+    public static func run(
+        from start: CGPoint,
+        to end: CGPoint,
+        pressPauseMicroseconds: UInt32,
+        stillCurrent: (PointerCheckpoint) -> Bool,
+        post: (Step) throws -> Void,
+        pause: (UInt32) -> Void
+    ) rethrows -> DragFinish {
+        guard stillCurrent(.beforePress) else { return .notStarted }
+        try post(.down(start))
+        pause(pressPauseMicroseconds)
+        let points = points(from: start, to: end)
+        var reached = start
+        for (index, point) in points.enumerated() {
+            if index == points.count - 1, !stillCurrent(.beforeLastMove) {
+                try post(.up(reached))
+                return .stoppedShort
+            }
+            try post(.dragged(point))
+            reached = point
+            pause(movePauseMicroseconds)
+        }
+        let changed = !stillCurrent(.beforeRelease)
+        try post(.up(reached))
+        return changed ? .releasedAfterChange : .atDestination
+    }
+}
+
+/// With a capture ID, an action that would raise its window (--restore-window) first resolves the requested window
+/// without raising anything, checks it against the capture, and only then raises that verified window. On a
+/// mismatch nothing is raised: the person's front window stays where it was.
+public enum CaptureTargetGate {
+    public static func raiseVerified<T>(
+        resolveWithoutRaising: () throws -> UInt32,
+        verify: (UInt32) throws -> Void,
+        raise: (UInt32) throws -> T
+    ) throws -> T {
+        let window = try resolveWithoutRaising()
+        try verify(window)
+        return try raise(window)
+    }
 }

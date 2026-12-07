@@ -805,6 +805,77 @@ final class Provider {
         return AppDescriptor(name: name, bundleId: app.bundleIdentifier, pid: pid, app: app)
     }
 
+    /// The window a read or action lands on: the requested one, else the app's focused input window, else its
+    /// focused window. With `allowRecovery` (--restore-window) a missing focused window is brought forward.
+    private func selectWindow(
+        app: AppDescriptor,
+        appElement: AXUIElement,
+        inventory: [ObservableWindow],
+        windowId: CGWindowID?,
+        allowRecovery: Bool
+    ) throws -> (selected: ObservableWindow, focusedInputWindowId: CGWindowID?) {
+        let visible = inventory.filter { $0.visibility == .onScreen }
+        // AX can retain the editor briefly after Return has closed its native window.
+        let focusedInputWindowId = AccessibilityWindowIdentity.focusedInputWindowID(of: appElement)
+            .flatMap { id in visible.contains(where: { $0.candidate.windowId == id }) ? id : nil }
+        let selected: ObservableWindow?
+        if let target = windowId ?? focusedInputWindowId {
+            selected = inventory.first { $0.candidate.windowId == target }
+        } else if !visible.isEmpty {
+            let focused = try focusedWindow(appElement: appElement, app: app, allowRecovery: allowRecovery)
+            let focusedID = try? AccessibilityWindowIdentity.windowID(of: focused)
+            let title = stringAttribute(focused, kAXTitleAttribute as String) ?? app.name
+            selected = visible.first { $0.candidate.windowId == focusedID }
+                ?? visible.first { $0.candidate.title == title }
+                ?? visible.first
+        } else {
+            selected = inventory.first
+        }
+        guard let selected else {
+            throw ProviderError.coded("window_not_found", "no matching accessibility window for '\(app.name)'; list windows again or show the intended window")
+        }
+        return (selected, focusedInputWindowId)
+    }
+
+    /// The window an action's app and window selector resolve to right now, read without raising or activating
+    /// anything (no recovery), so it can be checked against a capture before --restore-window raises it.
+    private func unraisedWindowId(_ params: [String: JSONValue]) throws -> CGWindowID {
+        let app = try resolveApp(try requiredString(params, "app"))
+        if let windowId = try requestedWindowId(params) { return windowId }
+        let appElement = AXUIElementCreateApplication(app.pid)
+        let inventory = windowInventory(app: app, appElement: appElement)
+        if let windowIndex = try requestedWindowIndex(params) {
+            let windows = inventory.filter { $0.candidate.layer == 0 }
+            guard windows.indices.contains(windowIndex) else {
+                throw ProviderError.coded("window_not_found", "requested window index is not available")
+            }
+            return windows[windowIndex].candidate.windowId
+        }
+        return try selectWindow(app: app, appElement: appElement, inventory: inventory, windowId: nil, allowRecovery: false)
+            .selected.candidate.windowId
+    }
+
+    /// The snapshot an action works on. With a capture ID, the requested window is resolved without raising, checked
+    /// against the capture, and only that verified window is then read (and, for --restore-window, raised); on a
+    /// mismatch nothing is raised. Without one, the stacking order before any raise is kept for element fallbacks.
+    private func actionSnapshot(_ capture: CaptureRecord?, params: [String: JSONValue], pointKeys: [(String, String)]) throws -> (snapshot: Snapshot, preRaise: PreRaiseStack) {
+        guard let capture else {
+            // Raising the target for --restore-window can hide a window that covered an element since the last read.
+            let preRaise: PreRaiseStack = isForegroundRequest(params) ? .read(onScreenCaptureWindows()) : .notRaised
+            return (try currentSnapshot(params: params), preRaise)
+        }
+        return try CaptureTargetGate.raiseVerified(
+            resolveWithoutRaising: { try unraisedWindowId(params) },
+            verify: { try precheckCapture(capture, target: $0, params: params, pointKeys: pointKeys) },
+            raise: { target in
+                var pinned = params
+                pinned.removeValue(forKey: "windowIndex")
+                pinned["windowId"] = .number(Double(target))
+                return (try currentSnapshot(params: pinned), PreRaiseStack.notRaised)
+            }
+        )
+    }
+
     private func buildSnapshot(
         app: AppDescriptor,
         appElement: AXUIElement,
@@ -831,26 +902,9 @@ final class Provider {
             throw AccessibilityMessaging.appNotResponding(app.name)
         }
         enableManualAccessibilityIfNeeded(appElement, app: app)
-        let visible = inventory.filter { $0.visibility == .onScreen }
-        // AX can retain the editor briefly after Return has closed its native window.
-        let focusedInputWindowId = AccessibilityWindowIdentity.focusedInputWindowID(of: appElement)
-            .flatMap { id in visible.contains(where: { $0.candidate.windowId == id }) ? id : nil }
-        let selected: ObservableWindow?
-        if let target = windowId ?? focusedInputWindowId {
-            selected = inventory.first { $0.candidate.windowId == target }
-        } else if !visible.isEmpty {
-            let focused = try focusedWindow(appElement: appElement, app: app, allowRecovery: restoreWindow)
-            let focusedID = try? AccessibilityWindowIdentity.windowID(of: focused)
-            let title = stringAttribute(focused, kAXTitleAttribute as String) ?? app.name
-            selected = visible.first { $0.candidate.windowId == focusedID }
-                ?? visible.first { $0.candidate.title == title }
-                ?? visible.first
-        } else {
-            selected = inventory.first
-        }
-        guard let selected else {
-            throw ProviderError.coded("window_not_found", "no matching accessibility window for '\(app.name)'; list windows again or show the intended window")
-        }
+        let (selected, focusedInputWindowId) = try selectWindow(
+            app: app, appElement: appElement, inventory: inventory, windowId: windowId, allowRecovery: restoreWindow
+        )
         guard let window = selected.element ?? matchingWindow(appElement: appElement, candidate: selected.candidate) else {
             throw ProviderError.coded("window_not_found", "could not match accessibility window to the requested window; list windows again and use the intended window ID")
         }
@@ -1008,10 +1062,7 @@ final class Provider {
     private func click(params: [String: JSONValue]) throws -> [String: Any] {
         try rejectCaptureIdWithElements(params, keys: ["elementIndex"])
         let capture = try redeemCapture(params)
-        try precheckCapture(capture, params: params, pointKeys: [("x", "y")])
-        // Raising the target for --restore-window can hide a window that covered an element since the last read.
-        let preRaise: PreRaiseStack = isForegroundRequest(params) ? .read(onScreenCaptureWindows()) : .notRaised
-        let snapshot = try currentSnapshot(params: params)
+        let (snapshot, preRaise) = try actionSnapshot(capture, params: params, pointKeys: [("x", "y")])
         let button = try mouseButton(params["mouseButton"]?.string)
         let count = try positiveInteger(params["clickCount"]?.number, defaultValue: 1, name: "clickCount")
         guard count <= SyntheticMouseClickDelivery.maxClickCount else {
@@ -1037,8 +1088,9 @@ final class Provider {
                 return actionMetadata(targetWindowId: snapshot.windowId, path: "accessibility", actionName: actionName)
             }
             if let point = center(record.localFrame, in: snapshot.windowBounds) {
-                try requireElementPointCurrent(try elementBaseline(params, snapshot: snapshot), snapshot: snapshot, points: [point], preRaise: preRaise)
-                try clickPointer(at: point, button: button, count: count, modifiers: modifiers, snapshot: snapshot, foreground: foreground, element: record.element)
+                let baseline = try elementBaseline(params, snapshot: snapshot)
+                try requireElementPointCurrent(baseline, snapshot: snapshot, points: [point], preRaise: preRaise)
+                try clickPointer(at: point, button: button, count: count, modifiers: modifiers, snapshot: snapshot, foreground: foreground, element: record.element, baseline: baseline)
                 return actionMetadata(
                     targetWindowId: snapshot.windowId,
                     path: "synthetic",
@@ -1050,7 +1102,7 @@ final class Provider {
         }
         let point = try coordinatePoint(params: params, xKey: "x", yKey: "y", snapshot: snapshot)
         if let capture { try requireCaptureCurrent(capture, snapshot: snapshot, points: [point]) }
-        try clickPointer(at: point, button: button, count: count, modifiers: modifiers, snapshot: snapshot, foreground: foreground)
+        try clickPointer(at: point, button: button, count: count, modifiers: modifiers, snapshot: snapshot, foreground: foreground, baseline: capture)
         return actionMetadata(
             targetWindowId: snapshot.windowId,
             path: "synthetic",
@@ -1225,10 +1277,7 @@ final class Provider {
     private func scroll(params: [String: JSONValue]) throws -> [String: Any] {
         try rejectCaptureIdWithElements(params, keys: ["elementIndex"])
         let capture = try redeemCapture(params)
-        try precheckCapture(capture, params: params, pointKeys: [("x", "y")])
-        // Raising the target for --restore-window can hide a window that covered an element since the last read.
-        let preRaise: PreRaiseStack = isForegroundRequest(params) ? .read(onScreenCaptureWindows()) : .notRaised
-        let snapshot = try currentSnapshot(params: params)
+        let (snapshot, preRaise) = try actionSnapshot(capture, params: params, pointKeys: [("x", "y")])
         let direction = try scrollDirection(try requiredString(params, "direction"))
         let pages = try positiveNumber(params["pages"]?.number, defaultValue: 1, name: "pages")
         if let elementIndex = try optionalInteger(params, "elementIndex") {
@@ -1257,9 +1306,7 @@ final class Provider {
     private func drag(params: [String: JSONValue]) throws -> [String: Any] {
         try rejectCaptureIdWithElements(params, keys: ["fromElementIndex", "toElementIndex"])
         let capture = try redeemCapture(params)
-        try precheckCapture(capture, params: params, pointKeys: [("fromX", "fromY"), ("toX", "toY")])
-        let preRaise: PreRaiseStack = isForegroundRequest(params) ? .read(onScreenCaptureWindows()) : .notRaised
-        let snapshot = try currentSnapshot(params: params)
+        let (snapshot, preRaise) = try actionSnapshot(capture, params: params, pointKeys: [("fromX", "fromY"), ("toX", "toY")])
         try requireOnScreenWindow(snapshot)
         let start: CGPoint
         let end: CGPoint
@@ -1283,29 +1330,46 @@ final class Provider {
             start = try coordinatePoint(params: params, xKey: "fromX", yKey: "fromY", snapshot: snapshot)
             end = try coordinatePoint(params: params, xKey: "toX", yKey: "toY", snapshot: snapshot)
         }
-        // Both ends must still match the capture before the button goes down; the destination is checked again
-        // before the last move, since the drag itself can open a sheet or a dialog.
+        // Both ends must still match the capture before anything is sent, and again just before the button goes down
+        // (inside the key-window scope, since its focus change can open a sheet); the destination is checked again
+        // before the last move and before the release, since the drag itself can open a sheet or a drop target.
         if let baseline { try requireCaptureCurrent(baseline, snapshot: snapshot, points: [start, end]) }
-        var destinationProblem: String?
-        let continueToDestination: () -> Bool = {
+        var dragProblem: String?
+        let stillCurrent: (PointerCheckpoint) -> Bool = { checkpoint in
             guard let baseline else { return true }
-            destinationProblem = captureProblem(baseline, target: snapshot.windowId, points: [end], ignoringLayers: [Int(CGWindowLevelForKey(.draggingWindow))])
-            return destinationProblem == nil
+            // While the button is down the drag image is a window of its own.
+            let (points, layers): ([CGPoint], Set<Int>) = checkpoint == .beforePress
+                ? ([start, end], [])
+                : ([end], [Int(CGWindowLevelForKey(.draggingWindow))])
+            dragProblem = captureProblem(baseline, target: snapshot.windowId, points: points, ignoringLayers: layers)
+            return dragProblem == nil
         }
         let finish: DragFinish
         if isForegroundRequest(params) {
             try requireTargetWindowFocused(snapshot, restoreWindowRequested: true)
-            finish = try Input.drag(from: start, to: end, targetWindow: snapshot, continueToDestination: continueToDestination)
+            finish = try Input.drag(from: start, to: end, targetWindow: snapshot, stillCurrent: stillCurrent)
         } else {
             finish = try withTransportErrors {
-                try BackgroundInputTransport.drag(backgroundTarget(snapshot), from: start, to: end, continueToDestination: continueToDestination)
+                try BackgroundInputTransport.drag(backgroundTarget(snapshot), from: start, to: end, stillCurrent: stillCurrent)
             }
         }
-        if finish == .stoppedShort {
+        let problem = dragProblem ?? "the screen there changed"
+        switch finish {
+        case .atDestination:
+            break
+        case .notStarted:
+            throw ProviderError.coded("stale_capture", "\(problem) just before the button went down; nothing was pressed. Observe again and use the new captureId")
+        case .stoppedShort:
             // Never moved back: sliders commit while moving and any release can drop something.
             throw DetailedProviderError(
                 code: "stale_capture",
-                message: "the drag was released short of its destination because \(destinationProblem ?? "the screen there changed"); what the partial drag did is unknown, observe before anything else",
+                message: "the drag was released short of its destination because \(problem); what the partial drag did is unknown, observe before anything else",
+                details: ["effect": "unknown"]
+            )
+        case .releasedAfterChange:
+            throw DetailedProviderError(
+                code: "stale_capture",
+                message: "the screen at the destination changed during the final move (\(problem)), so the drag was released there, in place; what the drop did is unknown, observe before anything else",
                 details: ["effect": "unknown"]
             )
         }
@@ -1483,15 +1547,37 @@ final class Provider {
         ]
     }
 
-    /// Captures one display through an include-only ScreenCaptureKit filter: the windows listed at one moment,
-    /// minus those the disclosure policy excludes. A window that opens later is in no list and cannot appear.
+    /// Captures one display through an include-only filter (`captureDisplay`).
     /// Refuses, and never falls back to another capture method, when ScreenCaptureKit cannot do it.
     private func displayScreenshot(_ display: DisplayInfo, options: ScreenshotOptions, namespace: String) throws -> (payload: [String: Any], excludedApps: Int) {
-        let policy = disclosure
         // Read before the image, so a window that appears in between counts as new at the capture check.
         let stack = onScreenCaptureWindows()
+        let captured = try captureDisplay(display)
+        guard let encoded = ScreenshotEncoding.encode(captured.image, windowSize: display.frame.size, options: options) else {
+            throw ProviderError.coded("screenshot_failed", "the display screenshot could not be encoded")
+        }
+        let scaleX = Double(encoded.width) / max(Double(display.frame.width), 1)
+        let scaleY = Double(encoded.height) / max(Double(display.frame.height), 1)
+        return ([
+            "data": encoded.data.base64EncodedString(),
+            "format": encoded.format.rawValue,
+            "width": encoded.width,
+            "height": encoded.height,
+            "scale": scaleX,
+            "scaleX": scaleX,
+            "scaleY": scaleY,
+            "displayId": Int(display.id),
+            "origin": ["x": Int(display.frame.minX.rounded()), "y": Int(display.frame.minY.rounded())],
+            "captureId": jsonNullable(registerCapture(namespace: namespace, windows: stack, subject: nil, region: display.frame)),
+        ], captured.excludedApps)
+    }
+
+    /// One display through an include-only ScreenCaptureKit filter: the windows listed at one moment, minus those the
+    /// disclosure policy excludes. A window that opens later is in no list and cannot appear.
+    private func captureDisplay(_ display: DisplayInfo) throws -> DisplayCapture {
+        let policy = disclosure
         let displayID = display.id
-        let captured = try BlockingAsync.run(timeout: 5) { () async throws -> DisplayCapture in
+        return try BlockingAsync.run(timeout: 5) { () async throws -> DisplayCapture in
             let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
             guard let scDisplay = content.displays.first(where: { $0.displayID == displayID }) else {
                 throw ProviderError.coded("capture_unavailable", "ScreenCaptureKit does not list display \(displayID)")
@@ -1514,29 +1600,71 @@ final class Provider {
             let leftOut = Set(engineWindows.filter { !shown.contains($0.id) }.compactMap { $0.owner?.pid })
             return DisplayCapture(image: image, excludedApps: leftOut.count)
         }
-        guard let encoded = ScreenshotEncoding.encode(captured.image, windowSize: display.frame.size, options: options) else {
-            throw ProviderError.coded("screenshot_failed", "the display screenshot could not be encoded")
-        }
-        let scaleX = Double(encoded.width) / max(Double(display.frame.width), 1)
-        let scaleY = Double(encoded.height) / max(Double(display.frame.height), 1)
-        return ([
-            "data": encoded.data.base64EncodedString(),
-            "format": encoded.format.rawValue,
-            "width": encoded.width,
-            "height": encoded.height,
-            "scale": scaleX,
-            "scaleX": scaleX,
-            "scaleY": scaleY,
-            "displayId": Int(display.id),
-            "origin": ["x": Int(display.frame.minX.rounded()), "y": Int(display.frame.minY.rounded())],
-            "captureId": jsonNullable(registerCapture(namespace: namespace, windows: stack, subject: nil, region: display.frame)),
-        ], captured.excludedApps)
     }
 
     // MARK: Zoom
 
+    /// A crop of one display, built like a display screenshot (include-only) and, like it, switched off until per-task
+    /// grants exist: until then it answers needs_grants and the caller zooms into one window instead.
+    private func displayZoom(params: [String: JSONValue]) throws -> [String: Any] {
+        let requested = try optionalInteger(params, "display")
+        guard let requested, let id = UInt32(exactly: requested), let display = activeDisplays().first(where: { $0.id == id }) else {
+            throw ProviderError.coded("invalid_argument", "display \(requested.map(String.init) ?? "?") is not active; use an id from get-desktop-state's displays")
+        }
+        let region = CGRect(
+            x: try requiredNumber(params, "x"), y: try requiredNumber(params, "y"),
+            width: try requiredNumber(params, "width"), height: try requiredNumber(params, "height")
+        )
+        let format = try screenshotOptions(params).format
+        guard DisplayCaptureSwitch.decide(noScreenshot: false) == .capture else {
+            throw DetailedProviderError(
+                code: "needs_grants",
+                message: "display-level zoom is off until per-task grants exist; zoom into one window with --app and --window-id",
+                details: ["recovery": "window_capture"]
+            )
+        }
+        guard screenCaptureTrustedSettled() else {
+            throw ProviderError.coded("permission_denied", "Screen Recording permission is required for zoom; the person grants it with shifu computer permissions.")
+        }
+        let stack = onScreenCaptureWindows()
+        let captured = try captureDisplay(display)
+        guard let crop = ScreenshotGeometry.zoomCrop(region: region, windowSize: display.frame.size, imageWidth: captured.image.width, imageHeight: captured.image.height) else {
+            throw ProviderError.coded("invalid_argument", "the zoom region is empty or outside the display (\(Int(display.frame.width))x\(Int(display.frame.height)) points)")
+        }
+        guard let cropped = captured.image.cropping(to: crop.pixels),
+              let encoded = ScreenshotEncoding.encodeNative(cropped, format: format)
+        else {
+            throw ProviderError.coded("screenshot_failed", "the zoomed region could not be encoded")
+        }
+        guard encoded.data.count <= zoomMaxBytes else {
+            throw ProviderError.coded("invalid_argument", "the region is too large at native resolution (\(encoded.data.count / 1024) KB); zoom into a smaller region")
+        }
+        let scaleX = Double(encoded.width) / Double(crop.points.width)
+        let scaleY = Double(encoded.height) / Double(crop.points.height)
+        return [
+            "display": ["id": Int(display.id), "frame": renderFrame(display.frame)],
+            "screenshot": [
+                "data": encoded.data.base64EncodedString(),
+                "format": encoded.format.rawValue,
+                "width": encoded.width,
+                "height": encoded.height,
+                "scale": scaleX,
+                "scaleX": scaleX,
+                "scaleY": scaleY,
+                "region": ["x": Double(crop.points.minX), "y": Double(crop.points.minY), "width": Double(crop.points.width), "height": Double(crop.points.height)],
+                "displayId": Int(display.id),
+                "captureId": jsonNullable(registerCapture(
+                    namespace: snapshotNamespace(params), windows: stack, subject: nil,
+                    region: crop.points.offsetBy(dx: display.frame.minX, dy: display.frame.minY)
+                )),
+            ] as [String: Any],
+            "screenshotStatus": ["state": "captured", "metadata": ["engine": "screenCaptureKit", "displayId": Int(display.id), "excludedApps": captured.excludedApps]],
+        ]
+    }
+
     /// A crop of one window at the capture's native resolution. Window-local points in, screenshot pixels out.
     private func zoom(params: [String: JSONValue]) throws -> [String: Any] {
+        if params["display"] != nil { return try displayZoom(params: params) }
         let app = try resolveApp(try requiredString(params, "app"))
         guard let windowId = try requestedWindowId(params) else {
             throw ProviderError.coded("invalid_argument", "zoom needs windowId")
@@ -1657,13 +1785,10 @@ private func captureProblem(_ record: CaptureRecord, target: CGWindowID, points:
     return outcome == .unchanged ? nil : outcome.message
 }
 
-/// Checks a capture before the action resolves its target: with --restore-window the target is raised while it is
-/// read, which can hide a window that opened over the point, and a closed target would otherwise surface as
-/// window_not_found. The check is repeated just before dispatch. Skipped when neither the capture nor the request
-/// names a window.
-private func precheckCapture(_ record: CaptureRecord?, params: [String: JSONValue], pointKeys: [(String, String)]) throws {
-    guard let record else { return }
-    guard let target = try requestedWindowId(params) ?? record.subjectWindow else { return }
+/// Checks a capture against the window the action resolved to, before that window is read or raised: with
+/// --restore-window raising it can hide a window that opened over the point, and a closed target would otherwise
+/// surface as window_not_found. The check is repeated just before dispatch.
+private func precheckCapture(_ record: CaptureRecord, target: CGWindowID, params: [String: JSONValue], pointKeys: [(String, String)]) throws {
     guard let frame = onScreenCaptureWindows()?.first(where: { $0.id == target })?.frame else {
         throw ProviderError.coded("stale_capture", "the target window is not on screen as the capture showed it; nothing was sent. Observe again and use the new captureId")
     }
@@ -2145,7 +2270,8 @@ private func clickPointer(
     modifiers: [KeyModifier],
     snapshot: Snapshot,
     foreground: Bool,
-    element: AXUIElement? = nil
+    element: AXUIElement? = nil,
+    baseline: CaptureRecord? = nil
 ) throws {
     try requireOnScreenWindow(snapshot)
     if foreground {
@@ -2167,15 +2293,26 @@ private func clickPointer(
     }
     let hit = try backgroundClickHit(hitElement, snapshot: snapshot)
     try requireBackgroundClickAllowed(hit)
-    try withTransportErrors {
+    // Checked again just before mouse-down, inside the key-window scope a WebKit click needs: its focus change can
+    // open a sheet over the point after the last check.
+    var problem: String?
+    let pressed = try withTransportErrors {
         try BackgroundInputTransport.click(
             backgroundTarget(snapshot),
             at: point,
             button: button,
             clickCount: count,
             flags: eventFlags(modifiers),
-            hit: hit
+            hit: hit,
+            stillCurrent: {
+                guard let baseline else { return true }
+                problem = captureProblem(baseline, target: snapshot.windowId, points: [point])
+                return problem == nil
+            }
         )
+    }
+    guard pressed else {
+        throw ProviderError.coded("stale_capture", "\(problem ?? "the screen changed") just before the button went down; nothing was pressed. Observe again (get-app-state) and use the new screenshot")
     }
 }
 
@@ -3633,15 +3770,12 @@ private enum Input {
     }
 
     static func drag(
-        from start: CGPoint, to end: CGPoint, targetWindow: Snapshot, continueToDestination: () -> Bool = { true }
+        from start: CGPoint, to end: CGPoint, targetWindow: Snapshot, stillCurrent: (PointerCheckpoint) -> Bool = { _ in true }
     ) throws -> DragFinish {
         let move = try mouseEvent(.mouseMoved, at: start)
         let down = try mouseEvent(.leftMouseDown, at: start)
         let up = try mouseEvent(.leftMouseUp, at: end)
-        let points = (1...10).map { step in
-            let progress = CGFloat(step) / 10
-            return CGPoint(x: start.x + (end.x - start.x) * progress, y: start.y + (end.y - start.y) * progress)
-        }
+        let points = DragSequence.points(from: start, to: end)
         let dragged = try points.map { try mouseEvent(.leftMouseDragged, at: $0) }
         // Released where the pointer is when the drag stops before its last move.
         let stopUp = try mouseEvent(.leftMouseUp, at: points[points.count - 2])
@@ -3654,7 +3788,7 @@ private enum Input {
                 post: { $0.post(tap: .cghidEventTap) },
                 pause: { _ = usleep($0) },
                 stopUp: stopUp,
-                continueToDestination: continueToDestination
+                stillCurrent: stillCurrent
             )
         }
         return finish

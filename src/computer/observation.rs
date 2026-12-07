@@ -75,7 +75,7 @@ pub fn validate(method: &str, params: &Value) -> Result<(), String> {
 
 /// The keys each new observation request takes; anything else is refused rather than silently ignored.
 const DESKTOP_KEYS: &[&str] = &["session", "display", "noScreenshot", "screenshotFormat", "screenshotScale", "screenshotMaxEdge", "backgroundOnly"];
-const ZOOM_KEYS: &[&str] = &["session", "app", "windowId", "x", "y", "width", "height", "screenshotFormat", "backgroundOnly"];
+const ZOOM_KEYS: &[&str] = &["session", "app", "windowId", "display", "x", "y", "width", "height", "screenshotFormat", "backgroundOnly"];
 /// Methods that act on a window and return its snapshot, so they can carry element frames.
 const WINDOW_SNAPSHOT_METHODS: &[&str] = &["getAppState", "click", "performSecondaryAction", "setValue", "typeText", "pasteText", "pressKey", "hotkey", "scroll", "drag"];
 
@@ -92,7 +92,13 @@ fn validate_observation(method: &str, params: &Value) -> Result<(), String> {
         "getDesktopState" => only(DESKTOP_KEYS)?,
         "zoom" => {
             only(ZOOM_KEYS)?;
-            for key in ["windowId", "x", "y", "width", "height"] {
+            // A window (--app and --window-id) or a display (--display, answered with needs_grants until grants).
+            let display = !params["display"].is_null();
+            if display && (!params["app"].is_null() || !params["windowId"].is_null()) {
+                return Err(crate::lang::tr("zoom 只放大一个窗口（--app 和 --window-id）或一个显示器（--display），不能同时给", "zoom takes one window (--app and --window-id) or one display (--display), not both").into());
+            }
+            let target: &[&str] = if display { &[] } else { &["windowId"] };
+            for key in target.iter().chain(["x", "y", "width", "height"].iter()) {
                 if params[key].is_null() { return Err(crate::trf!("zoom 需要 {key}", "zoom needs {key}")); }
             }
             if params["width"].as_f64() == Some(0.0) || params["height"].as_f64() == Some(0.0) {

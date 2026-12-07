@@ -50,18 +50,21 @@ public enum BackgroundInputTransport {
 
     // MARK: Pointer
 
+    @discardableResult
     public static func click(
         _ target: Target,
         at point: CGPoint,
         button: MouseButtonSelection,
         clickCount: Int,
         flags: CGEventFlags,
-        hit: PointerHit
-    ) throws {
+        hit: PointerHit,
+        stillCurrent: () -> Bool = { true }
+    ) throws -> Bool {
         let symbols = try PrivateSymbols.shared.require()
-        let clicks = {
-            for clickState in 1...max(clickCount, 1) {
-                try press(target, at: point, button: button, clickState: Int64(clickState), flags: flags, symbols: symbols)
+        var pressed = false
+        func clicks() throws {
+            pressed = try gatedPresses(clickCount: clickCount, stillCurrent: stillCurrent) { clickState in
+                try press(target, at: point, button: button, clickState: clickState, flags: flags, symbols: symbols)
             }
         }
         // Why: WebKit ignores the first click into a window that is not key.
@@ -70,6 +73,17 @@ public enum BackgroundInputTransport {
         } else {
             try clicks()
         }
+        return pressed
+    }
+
+    /// Asks `stillCurrent` immediately before the first mouse-down (inside any key-window scope, after its focus
+    /// records); when it says no, nothing is pressed and false is returned.
+    static func gatedPresses(clickCount: Int, stillCurrent: () -> Bool, press: (Int64) throws -> Void) rethrows -> Bool {
+        guard stillCurrent() else { return false }
+        for clickState in 1...max(clickCount, 1) {
+            try press(Int64(clickState))
+        }
+        return true
     }
 
     /// One down/up pair whose click state is its position in a double or triple click.
@@ -101,31 +115,29 @@ public enum BackgroundInputTransport {
 
     /// Runs inside the key-window scope: NSTextView only tracks a drag selection in a key window.
     /// Chromium still ignores it, because it reads the held button from the hardware state.
-    /// `continueToDestination` is asked once, before the last move; when it says no, the drag is released where
-    /// the pointer is. A drag is never moved back: what it already did cannot be undone safely.
+    /// `stillCurrent` is asked at each `PointerCheckpoint` (see `DragSequence`); the mouse-down check runs inside the
+    /// scope, after the focus records and their wait, since a focus change can itself open a sheet.
     @discardableResult
     public static func drag(
         _ target: Target, from start: CGPoint, to end: CGPoint,
-        continueToDestination: () -> Bool = { true }
+        stillCurrent: (PointerCheckpoint) -> Bool = { _ in true }
     ) throws -> DragFinish {
         let symbols = try PrivateSymbols.shared.require()
         var finish = DragFinish.atDestination
         try withKeyWindow(target) {
-            try mouseEvent(.leftMouseDown, target: target, at: start, button: .left, clickState: 1, flags: [], symbols: symbols).postToPid(target.pid)
-            usleep(pressPauseMicroseconds)
-            var reached = start
-            for step in 1...10 {
-                if step == 10, !continueToDestination() {
-                    finish = .stoppedShort
-                    break
-                }
-                let progress = CGFloat(step) / 10
-                let point = CGPoint(x: start.x + (end.x - start.x) * progress, y: start.y + (end.y - start.y) * progress)
-                try mouseEvent(.leftMouseDragged, target: target, at: point, button: .left, clickState: 1, flags: [], symbols: symbols).postToPid(target.pid)
-                reached = point
-                usleep(10_000)
-            }
-            try mouseEvent(.leftMouseUp, target: target, at: reached, button: .left, clickState: 1, flags: [], symbols: symbols).postToPid(target.pid)
+            finish = try DragSequence.run(
+                from: start, to: end, pressPauseMicroseconds: pressPauseMicroseconds,
+                stillCurrent: stillCurrent,
+                post: { step in
+                    let (type, point): (CGEventType, CGPoint) = switch step {
+                    case let .down(point): (.leftMouseDown, point)
+                    case let .dragged(point): (.leftMouseDragged, point)
+                    case let .up(point): (.leftMouseUp, point)
+                    }
+                    try mouseEvent(type, target: target, at: point, button: .left, clickState: 1, flags: [], symbols: symbols).postToPid(target.pid)
+                },
+                pause: { _ = usleep($0) }
+            )
         }
         return finish
     }

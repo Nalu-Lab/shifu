@@ -84,8 +84,10 @@ public enum SyntheticMouseClickDelivery {
         post(wheel)
     }
 
-    /// `continueToDestination` is asked once, before the last move; when it says no, the drag stops where the
-    /// pointer is and `stopUp` (a release at the last point reached) ends it. A drag is never moved back.
+    /// `stillCurrent` is asked at each `PointerCheckpoint`: before mouse-down (no) means nothing is pressed; before
+    /// the last move (no) means the drag stops where the pointer is and `stopUp` (a release at the last point
+    /// reached) ends it; before mouse-up (no) means it is released in place and reported as changed. A drag is never
+    /// moved back. Without `stopUp` the last-move checkpoint is skipped.
     @discardableResult
     public static func deliverDrag<Event>(
         move: Event,
@@ -97,23 +99,26 @@ public enum SyntheticMouseClickDelivery {
         post: (Event) -> Void,
         pause: (UInt32) -> Void,
         stopUp: Event? = nil,
-        continueToDestination: () -> Bool = { true }
+        stillCurrent: (PointerCheckpoint) -> Bool = { _ in true }
     ) throws -> DragFinish {
         try requireRecipient(target, currentObservation: currentObservation)
         post(move)
         try requireRecipient(target, currentObservation: currentObservation)
+        guard stillCurrent(.beforePress) else { return .notStarted }
         post(down)
         pause(interEventPauseMicroseconds)
         for (index, event) in dragged.enumerated() {
-            if index == dragged.count - 1, let stopUp, !continueToDestination() {
+            if index == dragged.count - 1, let stopUp, !stillCurrent(.beforeLastMove) {
                 post(stopUp)
                 return .stoppedShort
             }
             post(event)
-            pause(10_000)
+            pause(DragSequence.movePauseMicroseconds)
         }
+        // `up` is at the destination, where the final move left the pointer: released in place either way.
+        let changed = !stillCurrent(.beforeRelease)
         post(up)
-        return .atDestination
+        return changed ? .releasedAfterChange : .atDestination
     }
 
     private static func requireRecipient(_ target: Recipient, currentObservation: () -> RecipientObservation) throws {

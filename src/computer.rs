@@ -24,6 +24,7 @@ pub const HELP: &str = "shifu computer — 操作本机窗口，不依赖 Orca
   get-desktop-state [--display ID] [--no-screenshot] [截图选项]   各显示器、前台应用和在屏窗口（不含密码管理器；显示器截图暂未开放）
   zoom --app <应用> --window-id ID --x X --y Y --width 宽 --height 高 [--screenshot-format png|jpeg]
                                 窗口局部点的区域，按原生分辨率裁图
+  zoom --display ID --x X --y Y --width 宽 --height 高   显示器上的区域（暂未开放，返回 needs_grants）
   click --app <应用> --element-index N
   click --app <应用> --x X --y Y [--capture-id 截图的 captureId]
   set-value --app <应用> --element-index N --value <文字>
@@ -67,6 +68,7 @@ pub const HELP_EN: &str = "shifu computer — operate windows on this Mac, witho
   get-desktop-state [--display ID] [--no-screenshot] [screenshot options]   displays, the frontmost app and on-screen windows (password managers left out; display screenshots are not open yet)
   zoom --app <app> --window-id ID --x X --y Y --width W --height H [--screenshot-format png|jpeg]
                                 a region in window points, cropped at native resolution
+  zoom --display ID --x X --y Y --width W --height H   a region of a display (not open yet: answers needs_grants)
   click --app <app> --element-index N
   click --app <app> --x X --y Y [--capture-id the screenshot's captureId]
   set-value --app <app> --element-index N --value <text>
@@ -209,7 +211,8 @@ pub fn request(args: &[String], namespace: &str) -> Result<Value, String> {
         };
         params[key] = value;
     }
-    if !matches!(command, "capabilities" | "list-apps" | "stop" | "get-desktop-state") && params["app"].as_str().is_none_or(|s| s.trim().is_empty()) {
+    let display_zoom = command == "zoom" && !params["display"].is_null();
+    if !matches!(command, "capabilities" | "list-apps" | "stop" | "get-desktop-state") && !display_zoom && params["app"].as_str().is_none_or(|s| s.trim().is_empty()) {
         return Err(crate::lang::tr("请用 --app 明确要操作的应用", "Name the app to operate with --app").into());
     }
     if seen.contains("windowId") && seen.contains("windowIndex") {
@@ -318,7 +321,17 @@ mod tests {
             vec!["zoom", "--app", "x", "--window-id", "7", "--x", "1", "--y", "1", "--width", "1", "--height", "1", "--screenshot-scale", "0.5"],
             vec!["zoom", "--app", "x", "--window-id", "7", "--x", "1", "--y", "1", "--width", "1", "--height", "1", "--no-screenshot"],
             vec!["click", "--app", "x", "--width", "1"],
+            vec!["zoom", "--display", "1", "--app", "x", "--x", "1", "--y", "1", "--width", "1", "--height", "1"],
+            vec!["zoom", "--display", "1", "--window-id", "7", "--x", "1", "--y", "1", "--width", "1", "--height", "1"],
+            vec!["zoom", "--display", "1", "--x", "1", "--y", "1", "--width", "1"],
         ] { assert!(request(&args(&words), "a").is_err(), "{words:?}"); }
+    }
+
+    #[test]
+    fn display_zoom_needs_no_app_and_goes_to_the_helper() {
+        // The helper answers needs_grants while display capture is off; the CLI only shapes the request.
+        let r = request(&args(&["zoom", "--display", "69733382", "--x", "0", "--y", "0", "--width", "200", "--height", "100"]), "a").unwrap();
+        assert_eq!(r["params"], json!({"display":69733382u32, "x":0.0, "y":0.0, "width":200.0, "height":100.0, "session":"a"}));
     }
 
     #[test]

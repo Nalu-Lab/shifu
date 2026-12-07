@@ -210,7 +210,7 @@ final class CaptureDragTests: XCTestCase {
             move: "move", down: "down", dragged: ["d1", "d2", "d3"], up: "up@end",
             target: target, currentObservation: { .focused(self.target) },
             post: { posted.append($0) }, pause: { _ in },
-            stopUp: "up@d2", continueToDestination: { continuing }
+            stopUp: "up@d2", stillCurrent: { $0 != .beforeLastMove || continuing }
         )
         return (finish, posted)
     }
@@ -225,6 +225,117 @@ final class CaptureDragTests: XCTestCase {
         let (finish, posted) = try drag(continuing: false)
         XCTAssertEqual(finish, .stoppedShort)
         XCTAssertEqual(posted, ["move", "down", "d1", "d2", "up@d2"])
+    }
+
+    // The screen as a test scenario sees it: a target window, and a sheet that can appear over it.
+    private let window = CaptureWindow(id: 10, pid: 100, layer: 0, frame: CGRect(x: 0, y: 0, width: 500, height: 500))
+    private let sheet = CaptureWindow(id: 11, pid: 100, layer: 0, frame: CGRect(x: 0, y: 0, width: 500, height: 500))
+    private let dropSheet = CaptureWindow(id: 12, pid: 300, layer: 0, frame: CGRect(x: 300, y: 300, width: 100, height: 100))
+    private let start = CGPoint(x: 50, y: 50)
+    private let end = CGPoint(x: 350, y: 350)
+
+    /// What main.swift's drag closure decides: both ends before the press, the destination afterwards.
+    private func stillCurrent(_ stack: @escaping () -> [CaptureWindow]) -> (PointerCheckpoint) -> Bool {
+        let captured = [window]
+        let (start, end) = (start, end)
+        return { checkpoint in
+            let points = checkpoint == .beforePress ? [start, end] : [end]
+            return CaptureCoverCheck.check(captured: captured, current: stack(), target: 10, points: points) == .unchanged
+        }
+    }
+
+    func testABackgroundDragPressesNothingWhenFocusPreparationOpensASheet() {
+        var stack = [window]
+        var posted: [DragSequence.Step] = []
+        // Stands in for withKeyWindow: its focus records open a sheet before the body runs.
+        func keyWindowScope(_ body: () -> Void) {
+            stack = [sheet, window]
+            body()
+        }
+        var finish: DragFinish?
+        keyWindowScope {
+            finish = DragSequence.run(
+                from: start, to: end, pressPauseMicroseconds: 0,
+                stillCurrent: stillCurrent { stack },
+                post: { posted.append($0) }, pause: { _ in }
+            )
+        }
+        XCTAssertEqual(finish, .notStarted)
+        XCTAssertEqual(posted, [])
+    }
+
+    func testABackgroundWebKitClickPressesNothingWhenFocusPreparationOpensASheet() {
+        var stack = [window]
+        var presses: [Int64] = []
+        let point = start
+        let check = { CaptureCoverCheck.check(captured: [self.window], current: stack, target: 10, points: [point]) == .unchanged }
+        stack = [sheet, window] // the key-window scope's focus change
+        let pressed = BackgroundInputTransport.gatedPresses(clickCount: 2, stillCurrent: check) { presses.append($0) }
+        XCTAssertFalse(pressed)
+        XCTAssertEqual(presses, [])
+        stack = [window]
+        XCTAssertTrue(BackgroundInputTransport.gatedPresses(clickCount: 2, stillCurrent: check) { presses.append($0) })
+        XCTAssertEqual(presses, [1, 2])
+    }
+
+    func testABackgroundDragReleasesInPlaceWhenTheFinalMoveOpensADropSheet() {
+        var stack = [window]
+        var posted: [DragSequence.Step] = []
+        let points = DragSequence.points(from: start, to: end)
+        let finish = DragSequence.run(
+            from: start, to: end, pressPauseMicroseconds: 0,
+            stillCurrent: stillCurrent { stack },
+            post: { step in
+                posted.append(step)
+                // The final move itself opens a sheet over the destination.
+                if step == .dragged(points[points.count - 1]) { stack = [self.dropSheet, self.window] }
+            },
+            pause: { _ in }
+        )
+        XCTAssertEqual(finish, .releasedAfterChange)
+        XCTAssertEqual(posted.first, .down(start))
+        XCTAssertEqual(posted.last, .up(end), "released where the pointer is, never moved back")
+        XCTAssertEqual(posted.count, 1 + points.count + 1)
+    }
+
+    func testABackgroundDragThatStillMatchesReachesItsDestination() {
+        var posted: [DragSequence.Step] = []
+        let finish = DragSequence.run(
+            from: start, to: end, pressPauseMicroseconds: 0,
+            stillCurrent: stillCurrent { [self.window] },
+            post: { posted.append($0) }, pause: { _ in }
+        )
+        XCTAssertEqual(finish, .atDestination)
+        XCTAssertEqual(posted.last, .up(end))
+    }
+
+    func testAForegroundDragReleasesInPlaceWhenTheFinalMoveOpensADropSheet() throws {
+        var stack = [window]
+        var posted: [String] = []
+        let finish = try SyntheticMouseClickDelivery.deliverDrag(
+            move: "move", down: "down", dragged: ["d1", "d2", "d3"], up: "up@end",
+            target: target, currentObservation: { .focused(self.target) },
+            post: { event in
+                posted.append(event)
+                if event == "d3" { stack = [self.dropSheet, self.window] }
+            },
+            pause: { _ in },
+            stopUp: "up@d2", stillCurrent: stillCurrent { stack }
+        )
+        XCTAssertEqual(finish, .releasedAfterChange)
+        XCTAssertEqual(posted, ["move", "down", "d1", "d2", "d3", "up@end"])
+    }
+
+    func testAForegroundDragPressesNothingWhenTheStartIsCoveredBeforeThePress() throws {
+        var posted: [String] = []
+        let finish = try SyntheticMouseClickDelivery.deliverDrag(
+            move: "move", down: "down", dragged: ["d1", "d2"], up: "up@end",
+            target: target, currentObservation: { .focused(self.target) },
+            post: { posted.append($0) }, pause: { _ in },
+            stopUp: "up@d1", stillCurrent: stillCurrent { [self.sheet, self.window] }
+        )
+        XCTAssertEqual(finish, .notStarted)
+        XCTAssertEqual(posted, ["move"])
     }
 
     func testDestinationDecisionFollowsTheCoverCheck() {
@@ -315,5 +426,44 @@ final class DisplayCaptureSwitchTests: XCTestCase {
         // The switch PR D turns on leads to the include-only capture path.
         XCTAssertEqual(DisplayCaptureSwitch.decide(enabled: true, noScreenshot: false), .capture)
         XCTAssertEqual(DisplayCaptureSwitch.decide(enabled: true, noScreenshot: true), .skipped)
+    }
+}
+
+final class CaptureTargetGateTests: XCTestCase {
+    private let windowA = CaptureWindow(id: 20, pid: 100, layer: 0, frame: CGRect(x: 0, y: 0, width: 400, height: 300))
+    private let windowB = CaptureWindow(id: 21, pid: 100, layer: 0, frame: CGRect(x: 500, y: 0, width: 400, height: 300))
+
+    private struct Stale: Error {}
+
+    /// The capture shows window A of an app; --restore-window would raise whatever the app's selector resolves to.
+    private func act(resolvingTo resolved: UInt32) -> (raised: [UInt32], error: Error?) {
+        let record = CaptureRecord(namespace: "s", createdAt: Date(), windows: [windowA, windowB], subjectWindow: 20, region: windowA.frame)
+        let current = [windowB, windowA]
+        var raised: [UInt32] = []
+        do {
+            try CaptureTargetGate.raiseVerified(
+                resolveWithoutRaising: { resolved },
+                verify: { target in
+                    guard CaptureCoverCheck.check(record: record, current: current, target: target, points: [CGPoint(x: 10, y: 10)]) == .unchanged
+                    else { throw Stale() }
+                },
+                raise: { raised.append($0) }
+            )
+            return (raised, nil)
+        } catch {
+            return (raised, error)
+        }
+    }
+
+    func testAMismatchedWindowIsNeverRaised() {
+        let (raised, error) = act(resolvingTo: 21)
+        XCTAssertTrue(error is Stale)
+        XCTAssertEqual(raised, [], "recovery must not run for a window the capture did not show")
+    }
+
+    func testOnlyTheVerifiedWindowIsRaised() {
+        let (raised, error) = act(resolvingTo: 20)
+        XCTAssertNil(error)
+        XCTAssertEqual(raised, [20])
     }
 }
