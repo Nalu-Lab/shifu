@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import fixture from "../tests/fixtures/computer-actions.jsonl?raw";
-import { ACTIVE_MS, actingNow, groupByConversation, parseTime, toAction, toActions, toControl } from "./computerfeed";
+import { ACTIVE_MS, REFUSAL_CODES, actingNow, groupByConversation, parseTime, reasonOf, toAction, toActions, toControl } from "./computerfeed";
 
 /** The fixture as the backend hands it over: lines that parse as JSON, as they are (computerwatch.rs `tail`). */
 const lines = fixture.split("\n").filter(Boolean).flatMap((line) => {
@@ -12,7 +12,7 @@ const release = { id: "t-release", agents: ["claude-r", "codex-r"] };
 describe("the action record", () => {
   it("reads every action line and drops what is not one", () => {
     const { actions, dropped } = toActions(lines);
-    expect(actions.map((a) => a.id)).toEqual(["a1", "a2", "b1", "b2", "c1", "a3"]);
+    expect(actions.map((a) => a.id)).toEqual(["a1", "a2", "r1", "r2", "r3", "r4", "r5", "b1", "b2", "c1", "a3"]);
     // The v2 line; the unparsable one never reaches the page (the backend counts it).
     expect(dropped).toBe(1);
     expect(toAction(null)).toBeNull();
@@ -33,9 +33,17 @@ describe("the action record", () => {
 
   it("knows the relay's refusals from its failures", () => {
     const refusal = (code: string) => toAction({ v: 1, conversation: "c", at: 1, ok: false, error: { code } })!.outcome;
-    for (const code of ["computer_stopped", "app_blocked", "security_prompt_protected", "secure_field_protected", "shifu_protected",
-      "user_active", "foreground_disabled"]) expect(refusal(code), code).toBe("refused");
-    for (const code of ["timeout", "verification_failed", "transport_error", "permission_denied", "unknown"]) expect(refusal(code), code).toBe("failed");
+    // Every code PR C's relay, CLI and helper record for a request they did not carry out.
+    for (const code of ["computer_stopped", "client_outdated", "app_blocked", "security_prompt_protected", "secure_field_protected",
+      "sign_in_protected", "shifu_protected", "window_unchecked", "recipient_unknown", "user_active", "foreground_disabled",
+      "feature_unsupported", "permission_denied", "pixel_fallback_needs_background", "needs_grants", "future_protected"]) {
+      expect(refusal(code), code).toBe("refused");
+    }
+    for (const code of ["timeout", "verification_failed", "transport_error", "postcondition_timeout", "stale_capture", "window_not_found",
+      "unknown"]) expect(refusal(code), code).toBe("failed");
+    // Each one is said in words; a code nobody knows yet is shown as written.
+    for (const code of REFUSAL_CODES) expect(reasonOf(code), code).toBeTruthy();
+    expect(reasonOf("future_protected")).toBeNull();
   });
 
   it("keeps only plain screenshot names", () => {
@@ -66,7 +74,7 @@ describe("the action record", () => {
     const groups = groupByConversation(toActions(lines).actions);
     expect(groups.map((g) => g.conversation)).toEqual(["claude-r", "kimi-s", "codex-r"]);
     expect(groups[0].actions.map((a) => a.id)).toEqual(["a3", "a2", "a1"]);
-    expect(groups[2].actions.map((a) => a.id)).toEqual(["b2", "b1"]);
+    expect(groups[2].actions.map((a) => a.id)).toEqual(["b2", "b1", "r5", "r4", "r3", "r2", "r1"]);
   });
 });
 

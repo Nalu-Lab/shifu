@@ -200,7 +200,15 @@ for (const [tone, theme] of [["dark", undefined], ["light", LIGHT]]) {
     const first = page.locator(".watch-group").first();
     expect(await first.locator(".watch-what").allTextContents()).toEqual(["press ⌘S", "type 42 characters", 'click "New Document"']);
     expect(await first.locator(".watch-badge").allTextContents()).toEqual(["Refused", "Unverified", "Verified"]);
-    expect(await page.locator(".watch-item.o-refused").count()).toBe(2);
+    expect(await page.locator(".watch-item.o-refused").count()).toBe(7);
+    // Refusals say why in words, with the relay's code on hover; other errors stay as written.
+    const reason = (id) => page.locator(`.watch-item[data-id="${id}"] .watch-error`);
+    expect(await reason("a3").textContent()).toBe("You pressed Stop");
+    expect(await reason("a3").getAttribute("title")).toBe("computer_stopped");
+    expect(await reason("b1").textContent()).toBe("A password manager; off limits to agents");
+    expect(await reason("r1").textContent()).toBe("An older shifu command; not run");
+    expect(await reason("r3").textContent()).toBe("A sign-in window; signing in is yours");
+    expect(await reason("r5").getAttribute("title")).toBe("recipient_unknown");
     expect(await page.locator(".watch-item.o-failed .watch-error").textContent()).toBe("timeout");
     expect(await page.locator(".watch-skipped").textContent()).toBe("2 unreadable lines skipped");
     // Approvals come with PR D: the place is there, and empty.

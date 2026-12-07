@@ -2,6 +2,8 @@
  *  PR E). The backend (computerwatch.rs) hands over the relay's newest action lines as they are; this turns them
  *  into actions, drops what is not one, groups them by conversation and says who is acting right now. No DOM. */
 
+import { tr } from "./i18n";
+
 /** A conversation counts as acting for this long after its last action. */
 export const ACTIVE_MS = 5000;
 
@@ -85,13 +87,43 @@ function errorText(v: unknown): string | null {
   return null;
 }
 
-/** Refused before it reached the screen, by the relay's codes (PR C): Stop (`computer_stopped`), a blocked app
- *  (`app_blocked`), a protected prompt, field or Shifu window (`*_protected`), the person at the keyboard
- *  (`user_active`), no foreground (`foreground_disabled`); and no grant (PR D). */
-const REFUSAL = /computer_stopped|_protected$|blocked|user_active|foreground_disabled|refus|grant|forbidden|not_allowed/i;
+/** Refused before anything reached the screen: the codes the relay, the CLI and the helper record for a request
+ *  they did not carry out (src/computer/record.rs and docs/COMPUTER-USE.md, PR C), and PR D's missing grant. */
+export const REFUSAL_CODES = [
+  "computer_stopped", "client_outdated", "app_blocked", "security_prompt_protected", "secure_field_protected",
+  "sign_in_protected", "shifu_protected", "window_unchecked", "recipient_unknown", "user_active", "foreground_disabled",
+  "feature_unsupported", "background_only_unsupported", "pixel_fallback_needs_background", "permission_denied", "needs_grants",
+] as const;
+const REFUSED = new Set<string>(REFUSAL_CODES);
+/** A newer code of the same families. */
+const REFUSAL = /_protected$|_blocked$|refus|grant|forbidden|not_allowed/i;
+
+/** Why a request was not carried out, in words, for the codes the relay, CLI and helper record (PR C, PR D's grant);
+ *  `null` for any other code, which is shown as it is. */
+export function reasonOf(code: string): string | null {
+  switch (code) {
+    case "computer_stopped": return tr("你按了停止", "You pressed Stop");
+    case "client_outdated": return tr("旧版 shifu 命令，没有执行", "An older shifu command; not run");
+    case "app_blocked": return tr("密码管理器，不让 agent 碰", "A password manager; off limits to agents");
+    case "security_prompt_protected": return tr("屏幕上有密码或同意提示", "A password or consent prompt is on screen");
+    case "secure_field_protected": return tr("密码框，不让 agent 输入", "A password field; agents do not type there");
+    case "sign_in_protected": return tr("登录窗口，由你来登录", "A sign-in window; signing in is yours");
+    case "shifu_protected": return tr("Shifu 自己的窗口", "Shifu's own window");
+    case "window_unchecked": return tr("窗口查不完，可能藏着密码框", "The window could not be checked through; it may hide a password field");
+    case "recipient_unknown": return tr("不知道键盘焦点在哪", "Where the keyboard focus is could not be told");
+    case "user_active": return tr("你正在用这台 Mac", "You were using this Mac");
+    case "foreground_disabled": return tr("前台操作已关闭", "Foreground actions are turned off");
+    case "feature_unsupported": return tr("辅助程序不支持，需要更新", "The helper does not support this; it needs updating");
+    case "background_only_unsupported": return tr("这一步需要前台", "This step needs the foreground");
+    case "pixel_fallback_needs_background": return tr("要改走后台路径", "Needs the background path");
+    case "permission_denied": return tr("缺少 macOS 权限", "A macOS permission is missing");
+    case "needs_grants": return tr("还没批准", "Not approved yet");
+    default: return null;
+  }
+}
 
 function outcomeOf(raw: Record<string, unknown>, ok: boolean, verification: string | null, error: string | null): Outcome {
-  if (raw.refused === true || raw.kind === "refusal" || raw.kind === "refused" || (!ok && error && REFUSAL.test(error))) return "refused";
+  if (raw.refused === true || raw.kind === "refusal" || raw.kind === "refused" || (!ok && error && (REFUSED.has(error) || REFUSAL.test(error)))) return "refused";
   if (!ok) return "failed";
   return verification === "verified" ? "verified" : "done";
 }

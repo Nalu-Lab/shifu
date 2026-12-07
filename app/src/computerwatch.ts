@@ -12,7 +12,7 @@
 import { listen } from "@tauri-apps/api/event";
 import { computerControlSet, computerShot, computerWatchGet } from "./api";
 import {
-  type ComputerAction, type Control, type Hotkey, type WatchSnapshot, actingNow, groupByConversation, toActions, toControl,
+  type ComputerAction, type Control, type Hotkey, type WatchSnapshot, actingNow, groupByConversation, reasonOf, toActions, toControl,
 } from "./computerfeed";
 import { tr } from "./i18n";
 import { MoteCanvas } from "./motes";
@@ -448,7 +448,9 @@ export class ComputerWatch {
     const meta = el("div", "watch-item-meta");
     if (action.app) meta.append(el("span", "watch-app", action.app));
     if (action.error && action.outcome !== "done" && action.outcome !== "verified") {
-      const error = el("span", "watch-error", action.error);
+      // A known refusal in words, its code on hover; anything else as the record wrote it.
+      const reason = action.outcome === "refused" ? reasonOf(action.error) : null;
+      const error = el("span", reason ? "watch-error watch-reason" : "watch-error", reason ?? action.error);
       error.title = action.error;
       meta.append(error);
     }

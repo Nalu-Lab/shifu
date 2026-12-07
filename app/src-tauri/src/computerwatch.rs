@@ -35,10 +35,13 @@ const MAX_SHOT: u64 = 24 * 1024 * 1024;
 /// `~/.shifu/computer` under the home folder the system has for this user. Not `$HOME` and not
 /// `SHIFU_COMPUTER_HOME`, so no caller's choice of home hides an agent from the panel or from Stop.
 pub fn home() -> PathBuf {
-    system_home().unwrap_or_else(|| PathBuf::from("/var/empty")).join(".shifu/computer")
+    // The relay's own answer (src/computer/record.rs), so the panel and every relay always agree on the place. Only
+    // a debug build honours its test override, as the CLI's does.
+    shifu::computer::record::fixed_dir().unwrap_or_else(|_| PathBuf::from("/var/empty/.shifu/computer"))
 }
 
 /// The user's home folder from the user database (`getpwuid_r`).
+#[cfg(test)]
 fn system_home() -> Option<PathBuf> {
     use std::ffi::CStr;
     use std::os::unix::ffi::OsStrExt;
@@ -153,38 +156,26 @@ fn default_control() -> Map<String, Value> {
     }
 }
 
-/// What the relay (`src/computer/record.rs`) requires of `control.json` before it believes it: an object whose
-/// `stopped` is true or false and whose `stopGeneration`, when there, is a whole number. Anything else it reads as
-/// stopped, so the app does too.
-fn check_control(found: &Map<String, Value>) -> Result<(), &'static str> {
-    if !found.get("stopped").is_some_and(Value::is_boolean) { return Err("stopped is not true or false"); }
-    match found.get("stopGeneration") {
-        None | Some(Value::Null) => Ok(()),
-        Some(generation) if generation.as_u64().is_some() => Ok(()),
-        Some(_) => Err("stopGeneration is not a whole number"),
-    }
-}
-
-/// `control.json` as the relay reads it: missing means not stopped, overlay on. One that cannot be read, or that the
-/// relay would not believe, is reported and counts as stopped (`stopped: true` in the map), as the relay counts it;
-/// the fields it does have are kept, so Stop can rewrite it without losing them.
+/// `control.json` as the relay reads it, by the relay's own `read_control` (src/computer/record.rs): missing means
+/// not stopped, overlay on. One the relay cannot read or would not believe (`stopped` not true or false,
+/// `stopGeneration` not a whole number, too large, not JSON) is reported and counts as stopped (`stopped: true` in
+/// the map), as the relay counts it. The fields the file does have are kept, so Stop can rewrite it without losing them.
 pub fn read_control(home: &Path) -> (Map<String, Value>, Option<String>) {
     let path = home.join("control.json");
-    let text = match open_regular(&path).and_then(|f| { let mut s = String::new(); f.take(64 * 1024).read_to_string(&mut s).map(|_| s) }) {
-        Ok(text) => text,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return (default_control(), None),
-        Err(e) => return (stopped_control(Map::new()), Some(format!("{}: {e}", path.display()))),
-    };
-    match serde_json::from_str::<Value>(&text) {
-        Ok(Value::Object(found)) => match check_control(&found) {
-            Ok(()) => {
-                let mut control = default_control();
-                control.extend(found);
-                (control, None)
-            }
-            Err(why) => (stopped_control(found), Some(format!("{}: {why}", path.display()))),
-        },
-        _ => (stopped_control(Map::new()), Some(format!("{}: not a JSON object", path.display()))),
+    let verdict = shifu::computer::record::read_control(home);
+    // What is stored, leniently, as the relay keeps it when rewriting: whatever object is there.
+    let stored = fs::read(&path).ok().and_then(|b| serde_json::from_slice::<Value>(&b).ok())
+        .and_then(|v| match v { Value::Object(map) => Some(map), _ => None }).unwrap_or_default();
+    match verdict {
+        Ok(control) => {
+            let mut map = default_control();
+            map.extend(stored);
+            // The relay's reading decides; the map only carries the rest.
+            map.insert("stopped".into(), json!(control.stopped));
+            map.insert("stopGeneration".into(), json!(control.generation));
+            (map, None)
+        }
+        Err(e) => (stopped_control(stored), Some(format!("{}: {e}", path.display()))),
     }
 }
 
@@ -817,6 +808,54 @@ mod tests {
     }
 
     #[test]
+    fn a_stop_from_the_panel_makes_the_relay_refuse_the_next_action_before_the_helper_sees_it() {
+        use shifu::computer::record::Relay;
+        // One isolated computer home for both sides: the relay of the merged CLI and this panel.
+        let home = Home::new("end-to-end");
+        let mut relay = Relay::new(home.0.clone());
+        let click = |generation: u64| json!({"id":1,"method":"click","conversation":"claude-1","task":"t-1","stopGeneration":generation,
+            "params":{"app":"TextEdit","windowId":7,"x":10,"y":10}});
+        let clicked = json!({"id":1,"ok":true,"result":{"action":{"targetWindowId":7},"verification":{"state":"verified"}}});
+        // Running: the click reaches the (fake) helper and is recorded.
+        let mut sent = 0;
+        let answer = relay.handle_then(click(0), |_| { sent += 1; Ok(clicked.clone()) }, |_, _| true).unwrap();
+        assert_eq!((answer["ok"].clone(), sent), (json!(true), 1));
+
+        // The person presses Stop in the panel: the command's own path.
+        assert_eq!(stop_all(&home.0).unwrap(), None);
+
+        // A click noted before the Stop (generation 0) and one noted after it (1): both refused, neither sent.
+        for generation in [0, 1] {
+            let answer = relay.handle_then(click(generation), |_| panic!("the helper got a click while stopped"), |_, _| true).unwrap();
+            assert_eq!(answer["ok"], json!(false), "{answer}");
+            assert_eq!(answer["error"]["code"], json!("computer_stopped"), "{answer}");
+        }
+        // The panel reads the relay's record: the click, then the two refusals, for the same conversation.
+        let (actions, skipped) = read_actions(&home.0, 100);
+        assert_eq!(skipped, 0);
+        let seen: Vec<_> = actions.iter().map(|a| (a["ok"].clone(), a["error"]["code"].clone(), a["conversation"].clone())).collect();
+        assert_eq!(seen, vec![
+            (json!(true), Value::Null, json!("claude-1")),
+            (json!(false), json!("computer_stopped"), json!("claude-1")),
+            (json!(false), json!("computer_stopped"), json!("claude-1")),
+        ]);
+        // Shaped as the page's model reads it (computerfeed.ts): version, id, ISO time, kind, summary.
+        for action in &actions {
+            assert_eq!(action["v"], json!(1));
+            assert!(action["id"].is_string() && action["kind"] == "click" && action["summary"].is_string(), "{action}");
+            assert!(action["at"].as_str().is_some_and(|at| at.ends_with('Z') && at.len() == 24), "{action}");
+        }
+        // After the person's Resume (naming the Stop they saw), a click noted at the current generation is sent again;
+        // one noted before the Stop never is.
+        write_control_seen(&home.0, Some(false), None, SystemTime::now(), Some(1)).unwrap();
+        let answer = relay.handle_then(click(0), |_| panic!("an old request ran after Resume"), |_, _| true).unwrap();
+        assert_eq!(answer["error"]["code"], json!("computer_stopped"));
+        let mut sent = 0;
+        relay.handle_then(click(1), |_| { sent += 1; Ok(clicked.clone()) }, |_, _| true).unwrap();
+        assert_eq!(sent, 1);
+    }
+
+    #[test]
     fn stop_revokes_every_grant_for_good() {
         let home = Home::new("grants");
         home.write("grants/claude-1.json", r#"{"v":1,"conversation":"claude-1","apps":["com.apple.TextEdit"],"revokedAt":null}"#);
@@ -872,10 +911,14 @@ mod tests {
     }
 
     #[test]
-    fn the_computer_home_is_the_system_users_whatever_the_environment_says() {
-        let system = system_home().expect("a home folder in the user database");
-        assert_eq!(home(), system.join(".shifu/computer"));
-        // Neither variable is read: a caller's choice of home cannot hide the record or the switch.
+    fn the_computer_home_is_the_relays_the_system_users_whatever_the_environment_says() {
+        // The relay's place: HOME and SHIFU_COMPUTER_HOME do not move it (only the relay's debug-build test
+        // override would, and this test run does not set it).
+        if std::env::var_os("SHIFU_COMPUTER_TEST_FIXED_HOME").is_none() {
+            let system = system_home().expect("a home folder in the user database");
+            assert_eq!(home(), system.join(".shifu/computer"));
+        }
+        assert_eq!(home(), shifu::computer::record::fixed_dir().unwrap());
         let source = include_str!("computerwatch.rs");
         let body = &source[source.find("pub fn home()").unwrap()..source.find("/// The user's home folder").unwrap()];
         assert!(!body.contains("var_os") && !body.contains("env::var"), "{body}");

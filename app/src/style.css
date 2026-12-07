@@ -4476,6 +4476,12 @@ body.fullscreen.side-hidden .team-bar {
   font-size: 10.5px;
 }
 
+/* A refusal said in words: the text face, its code on hover. */
+.watch-error.watch-reason {
+  font-family: inherit;
+  font-size: 11.5px;
+}
+
 /* A refusal never reached the screen: a hatched amber card behind it, so it reads apart from what was done. */
 .watch-item.o-refused {
   margin: 6px 0;
