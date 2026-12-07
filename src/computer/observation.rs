@@ -196,10 +196,21 @@ fn conditions(options: &Value, response: &Value) -> Result<Vec<Value>, String> {
     Ok(checks)
 }
 
+/// Fields at the top of a request that every sub-request carries to the relay: who asked, and the stop generation
+/// noted when the request started (a Stop since then refuses the rest of it).
+const CARRIED: [&str; 3] = ["stopGeneration", "conversation", "task"];
+
+fn carried(request: &Value, mut sub: Value) -> Value {
+    for key in CARRIED {
+        if !request[key].is_null() { sub[key] = request[key].clone(); }
+    }
+    sub
+}
+
 fn window_query(request: &Value) -> Value {
     let mut params = request["params"].as_object().unwrap().clone();
     params.retain(|key, _| matches!(key.as_str(), "app" | "session" | "backgroundOnly"));
-    json!({"id":request["id"],"method":"listWindows","params":params})
+    carried(request, json!({"id":request["id"],"method":"listWindows","params":params}))
 }
 
 fn window_check(inventory: &Value, title: &str, previous_ids: Option<&HashSet<u64>>) -> Result<Value, String> {
@@ -240,7 +251,7 @@ pub fn execute_gated(mut request: Value, gate: &Gate, mut call: impl FnMut(Value
     ];
     if verification_capabilities.iter().any(|&(required, ..)| required) {
         // Older helpers ignore unknown parameters. Verify support before sending the target request.
-        let capabilities = call(json!({"id":1,"method":"handshake","params":{}}))?;
+        let capabilities = call(carried(&request, json!({"id":1,"method":"handshake","params":{}})))?;
         if capabilities["ok"] == false { return Ok(capabilities); }
         for (required, category, capability, code, label) in verification_capabilities {
             if !required || (capabilities["ok"] == true && capabilities["result"]["supports"][category][capability] == true) {
@@ -268,6 +279,9 @@ pub fn execute_gated(mut request: Value, gate: &Gate, mut call: impl FnMut(Value
         if let Some(value) = request["params"].as_object_mut().unwrap().remove(key) { options[key] = value; }
     }
     let waiting = has_any(&options, WAIT_OPTIONS);
+    // While waiting, a response is a poll the caller may never get (a later one replaces it, or the wait fails):
+    // the relay records it but keeps none of its screenshots as the window's last seen state.
+    if waiting { request["interim"] = json!(true); }
     let tree_wait = has_any(&options, &["waitFor", "waitForGone", "waitForEnabled"]);
     let window_title = options["waitForWindow"].as_str();
     let is_read = request["method"] == "getAppState";
@@ -408,6 +422,12 @@ pub fn execute_gated(mut request: Value, gate: &Gate, mut call: impl FnMut(Value
             Some("permission_denied") => ("check_permissions", crate::lang::tr("请检查辅助功能与屏幕录制权限，完成授权后再决定下一步；不会自动重试", "Check the Accessibility and Screen Recording permissions, and decide the next step once access is granted; nothing is retried automatically")),
             Some("needs_grants") => ("window_capture", crate::lang::tr("整屏截图和整屏放大还没有开放；请改用一个窗口的截图或 zoom --app --window-id", "Whole-display screenshots and display zoom are not available yet; use a window's screenshot or zoom --app --window-id instead")),
             Some("pixel_fallback_needs_background") => ("use_background", crate::lang::tr("这个控件只能按像素点击或滚动，前台模式不这样做；请去掉 --restore-window 重试，走带核对的后台路径", "This element can only be clicked or scrolled by pixels, which foreground mode does not do; retry without --restore-window so the checked background path is used")),
+            Some("computer_stopped") => ("stop", crate::lang::tr("本人已停止 Agent 操作这台 Mac；不要重试或绕过，等本人恢复后再重新观察", "The person has stopped agents on this Mac; do not retry or get around it, and observe again once they resume")),
+            Some("sign_in_protected" | "secure_field_protected") => ("stop", crate::lang::tr("这个窗口或表单里有密码框：登录和认证由本人完成，Agent 不在里面输入或点击；请本人处理", "This window or form has a password field: signing in is the person's to do, and agents neither type nor click in it; ask the person")),
+            Some("window_unchecked") => ("stop", crate::lang::tr("这个窗口太大（或层级太深），查不完是否有密码框，所以不接受 Agent 输入；请本人完成这一步", "This window is too large (or too deep) to check fully for a password field, so it takes no agent input; ask the person to do this step")),
+            Some("recipient_unknown") => ("observe", crate::lang::tr("辅助功能说不出键盘焦点在哪个输入框，文字没有发出（或只发出了一部分）；先观察，再用 type-text --element-index 或 set-value 指定输入框", "Accessibility cannot say which field has keyboard focus, so the text was not sent (or only partly); observe, then name the field with type-text --element-index or set-value")),
+            Some("client_outdated") => ("stop", crate::lang::tr("这个 shifu 命令比转接进程旧；请更新 Shifu 后再试", "This shifu command is older than the relay; update Shifu, then try again")),
+            Some("security_prompt_protected" | "shifu_protected") => ("stop", crate::lang::tr("这是系统安全／授权提示、系统设置或 Shifu 自己的窗口，Agent 不能操作；请本人处理", "This is a system security or consent prompt, System Settings, or Shifu's own window, which agents may not operate; ask the person to handle it")),
             Some("app_blocked" | "invalid_argument" | "background_only_unsupported") => ("stop", crate::lang::tr("请停止当前请求，检查应用限制、后台模式或修正参数后再决定下一步", "Stop this request; check the app's limits or background mode, or fix the options, before deciding the next step")),
             _ => ("observe", crate::lang::tr("请先观察当前状态，确认动作是否已执行，再决定下一步；不会自动重试", "Observe the current state first and confirm whether the action ran before deciding the next step; nothing is retried automatically")),
         };

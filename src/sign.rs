@@ -681,6 +681,46 @@ fn authenticate(_: &str) -> Res<()> {
     .into())
 }
 
+/// The person, typing in a terminal of their own (not a Shifu conversation, the same check as a master sign-off),
+/// confirmed by macOS with Touch ID or their password. `reason` is what the dialog says is being approved. Used by
+/// `shifu computer resume`, which only the person may run.
+pub(crate) fn confirm_person(reason: &str) -> Res<()> {
+    confirm_person_with(master_caller(&shifu_home()), reason, authenticate)
+}
+
+/// `confirm_person` with the caller and the dialog given: a conversation (or its children) is refused before any
+/// dialog could open.
+fn confirm_person_with(caller: Res<Caller>, reason: &str, authenticate: impl FnOnce(&str) -> Res<()>) -> Res<()> {
+    match caller.map(|caller| master_refusal(&caller)) {
+        Ok(None) => authenticate(reason),
+        Ok(Some(Refusal::Conversation)) => Err(tr(
+            "这一步只能由本人在自己的终端里输入，不能在 Shifu 对话里运行",
+            "Only the person can do this, typing it in a terminal of their own, not in a Shifu conversation",
+        )
+        .into()),
+        Ok(Some(Refusal::NoTerminal)) => Err(tr(
+            "这一步要由本人在自己的终端窗口里直接输入命令",
+            "The person types this themselves, directly in a terminal window of their own",
+        )
+        .into()),
+        Err(e) => Err(crate::trf!(
+            "无法确认这是本人的终端：{e}",
+            "Could not confirm that this is the person's own terminal: {e}"
+        )),
+    }
+}
+
+/// The ID of the one task `agent` belongs to, from the task list alone; `None` when it is in none, in several, or
+/// the list cannot be read.
+pub(crate) fn task_of(home: &Path, agent: &str) -> Option<String> {
+    let list = tasks(home).ok()?;
+    let mut found = list.iter().filter(|t| t.agents.iter().any(|a| a == agent));
+    match (found.next(), found.next()) {
+        (Some(task), None) => Some(task.id.clone()),
+        _ => None,
+    }
+}
+
 struct Options {
     task: Option<String>,
     commit: Option<String>,
@@ -958,6 +998,23 @@ mod tests {
             lineage: vec![900, 800, 700],
             panes: vec![(4000, "/dev/ttys040".into()), (5000, "/dev/ttys050".into())],
         }
+    }
+
+    #[test]
+    fn confirming_the_person_refuses_a_conversation_before_any_dialog() {
+        let asked = std::cell::RefCell::new(Vec::<String>::new());
+        let dialog = |reason: &str| { asked.borrow_mut().push(reason.to_string()); Ok(()) };
+        // From an agent's conversation, or a process it left behind in its pane: refused, no dialog.
+        for caller in [Caller { marked: true, ..person() }, Caller { lineage: vec![900, 4000], ..person() },
+            Caller { terminal: Some("/dev/ttys040".into()), stdin: None, ..person() }, Caller { stdin: None, ..person() }] {
+            assert!(confirm_person_with(Ok(caller), "resume", dialog).is_err());
+        }
+        assert!(confirm_person_with(Err("no process list".into()), "resume", dialog).is_err());
+        assert!(asked.borrow().is_empty(), "no dialog was opened: {:?}", asked.borrow());
+        // The person at their own terminal gets the dialog, and its answer decides.
+        assert!(confirm_person_with(Ok(person()), "resume", dialog).is_ok());
+        assert_eq!(*asked.borrow(), ["resume"]);
+        assert!(confirm_person_with(Ok(person()), "resume", |_| Err("declined".into())).is_err());
     }
 
     #[test]

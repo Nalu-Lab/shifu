@@ -58,13 +58,15 @@ public enum BackgroundInputTransport {
         clickCount: Int,
         flags: CGEventFlags,
         hit: PointerHit,
-        stillCurrent: () -> Bool = { true }
+        stillCurrent: () -> Bool = { true },
+        isStopped: () -> Bool = { false }
     ) throws -> Int {
         let symbols = try PrivateSymbols.shared.require()
         var pressed = 0
         func clicks() throws {
             pressed = try gatedPresses(
                 clickCount: clickCount, stillCurrent: stillCurrent,
+                stop: { done in if isStopped() { throw StepwiseInput.Cancelled(completedSteps: done, totalSteps: max(clickCount, 1)) } },
                 make: { clickState in try pressEvents(target, at: point, button: button, clickState: clickState, flags: flags, symbols: symbols) },
                 post: { down, up in postPress(down, up, pid: target.pid) }
             )
@@ -87,9 +89,22 @@ public enum BackgroundInputTransport {
         make: (Int64) throws -> (down: Event, up: Event),
         post: (Event, Event) -> Void
     ) rethrows -> Int {
+        try gatedPresses(clickCount: clickCount, stillCurrent: stillCurrent, stop: { _ in }, make: make, post: post)
+    }
+
+    /// As above, with `stop(i)` (the stop switch; it throws to stop) asked before press `i`, ahead of
+    /// `stillCurrent`: each earlier press went down and up together, so a Stop leaves no button held.
+    static func gatedPresses<Event>(
+        clickCount: Int,
+        stillCurrent: () -> Bool,
+        stop: (_ completedPresses: Int) throws -> Void,
+        make: (Int64) throws -> (down: Event, up: Event),
+        post: (Event, Event) -> Void
+    ) rethrows -> Int {
         let count = max(clickCount, 1)
         let presses = try (1...count).map { try make(Int64($0)) }
         for (index, press) in presses.enumerated() {
+            try stop(index)
             guard stillCurrent() else { return index }
             post(press.down, press.up)
         }
@@ -136,18 +151,23 @@ public enum BackgroundInputTransport {
     /// Runs inside the key-window scope: NSTextView only tracks a drag selection in a key window.
     /// Chromium still ignores it, because it reads the held button from the hardware state.
     /// `stillCurrent` is asked at each `PointerCheckpoint` (see `DragSequence`); the mouse-down check runs inside the
-    /// scope, after the focus records and their wait, since a focus change can itself open a sheet.
+    /// scope, after the focus records and their wait, since a focus change can itself open a sheet. The stop switch
+    /// is read before the press and before each move: a Stop lets go where the pointer is (see `DragSequence`).
     @discardableResult
     public static func drag(
         _ target: Target, from start: CGPoint, to end: CGPoint,
-        stillCurrent: (PointerCheckpoint) -> Bool = { _ in true }
+        stillCurrent: (PointerCheckpoint) -> Bool = { _ in true },
+        isStopped: () -> Bool = { false }
     ) throws -> DragFinish {
         let symbols = try PrivateSymbols.shared.require()
+        // Stopped before the press: nothing is sent at all (a release now would be a click).
+        if isStopped() { throw StepwiseInput.Cancelled(completedSteps: 0, totalSteps: DragSequence.moveCount) }
         var finish = DragFinish.atDestination
         try withKeyWindow(target) {
             finish = try DragSequence.run(
                 from: start, to: end, pressPauseMicroseconds: pressPauseMicroseconds,
                 stillCurrent: stillCurrent,
+                stop: { done in if isStopped() { throw StepwiseInput.Cancelled(completedSteps: done, totalSteps: DragSequence.moveCount) } },
                 make: { step in
                     let (type, point): (CGEventType, CGPoint) = switch step {
                     case let .down(point): (.leftMouseDown, point)
@@ -236,13 +256,73 @@ public enum BackgroundInputTransport {
         return events
     }
 
-    /// Posts the keys to the pid while `target` is the app's key window.
-    public static func sendKeys(_ events: [CGEvent], to target: Target) throws {
+    /// Posts the keys to the pid while `target` is the app's key window. With `isStopped`, the events go in down/up
+    /// pairs and a Stop between pairs ends the delivery (no key is left held).
+    /// `checkRecipient` runs inside the key-window scope, where the element that will receive the keys is known:
+    /// before the first event, and before every pair when the delivery goes pair by pair (focus can move as text is
+    /// typed, for example into a password field).
+    public static func sendKeys(_ events: [CGEvent], to target: Target, isStopped: (() -> Bool)? = nil, checkRecipient: (() throws -> Void)? = nil) throws {
+        let wasActive = NSRunningApplication(processIdentifier: target.pid)?.isActive == true
         try withKeyWindow(target) {
-            for event in events {
-                event.postToPid(target.pid)
+            let keyWindow = {
+                KeyWindowState(appActive: NSRunningApplication(processIdentifier: target.pid)?.isActive == true,
+                               focusedWindowID: focusedWindowID(pid: target.pid))
             }
+            guard let isStopped else {
+                try deliverChord(events, to: target, wasActive: wasActive, keyWindow: keyWindow, checkRecipient: { try checkRecipient?() }) {
+                    $0.postToPid(target.pid)
+                }
+                return
+            }
+            try deliverKeyPairs(events, to: target, wasActive: wasActive, isStopped: isStopped, keyWindow: keyWindow,
+                                checkRecipient: { try checkRecipient?() }) { $0.postToPid(target.pid) }
         }
+    }
+
+    /// Which window of the app receives keys posted to its pid.
+    public struct KeyWindowState: Equatable {
+        public var appActive: Bool
+        public var focusedWindowID: CGWindowID?
+
+        public init(appActive: Bool, focusedWindowID: CGWindowID?) {
+            self.appActive = appActive
+            self.focusedWindowID = focusedWindowID
+        }
+    }
+
+    /// Typed text, pair by pair. Before every pair the target must still be the window that receives the keys: in
+    /// an app the person has in front (or had when typing began), its focused window; in a background app, Shifu's
+    /// temporary key-window scope holds until the person brings the app forward. Then `checkRecipient` (the element).
+    static func deliverKeyPairs<Event>(_ events: [Event], to target: Target, wasActive: Bool, isStopped: () -> Bool,
+                                       keyWindow: () -> KeyWindowState, checkRecipient: () throws -> Void, post: (Event) -> Void) throws {
+        try KeyPairDelivery.deliver(events, isStopped: isStopped, checkRecipient: {
+            try requireKeyWindow(target, wasActive: wasActive, keyWindow())
+            try checkRecipient()
+        }, post: post)
+    }
+
+    /// A key or shortcut, posted whole once the window is checked as it is now: after the key-window setup, which
+    /// sleeps, so a window the person brought forward meanwhile (where Cmd+W would close it) gets nothing.
+    static func deliverChord<Event>(_ events: [Event], to target: Target, wasActive: Bool, keyWindow: () -> KeyWindowState,
+                                    checkRecipient: () throws -> Void, post: (Event) -> Void) throws {
+        try requireKeyWindow(target, wasActive: wasActive, keyWindow())
+        try checkRecipient()
+        for event in events { post(event) }
+    }
+
+    static func requireKeyWindow(_ target: Target, wasActive: Bool, _ state: KeyWindowState) throws {
+        if wasActive || state.appActive, state.focusedWindowID != target.windowID { throw Failure.targetWindowNotKey }
+    }
+
+    /// The app's focused window, as Accessibility reports it; nil when it cannot tell.
+    static func focusedWindowID(pid: pid_t) -> CGWindowID? {
+        let appElement = AXUIElementCreateApplication(pid)
+        var focused: CFTypeRef?
+        let status = AXUIElementCopyAttributeValue(appElement, kAXFocusedWindowAttribute as CFString, &focused)
+        if status == .success, let focused, CFGetTypeID(focused) == AXUIElementGetTypeID() {
+            return try? AccessibilityWindowIdentity.windowID(of: focused as! AXUIElement)
+        }
+        return status == .noValue ? AccessibilityWindowIdentity.focusedInputWindowID(of: appElement) : nil
     }
 
     /// Refuses to change an active app's key window; inactive apps receive a temporary key-window scope.

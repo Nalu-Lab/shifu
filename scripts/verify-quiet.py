@@ -10,7 +10,10 @@ Space switches, pointer movement, clipboard writes). Targets: a localhost page t
 an isolated SHIFU_BROWSER_HOME, and the AppKit Fixture process it starts (addressed by PID only).
 Foreground scenarios run only after the person has been idle for --idle-seconds (default 15); otherwise
 they are reported as not_run. Use a candidate helper with SHIFU_COMPUTER_HELPER; SHIFU_COMPUTER_HOME is
-always a fresh short directory so the person's own helper connection is untouched.
+always a fresh short directory so the person's own helper connection is untouched. Every scenario acts on the
+person's real desktop, so it honours the person's own Stop switch (~/.shifu/computer/control.json) and the fixture
+actions go into their action record: SHIFU_COMPUTER_TEST_FIXED_HOME, which redirects both for a debug CLI, is
+removed from the environment. Only the fake-helper tests in the test suite use a temporary switch.
 """
 import argparse
 import functools
@@ -54,6 +57,8 @@ class Run:
         self.env.setdefault('SHIFU_BROWSER_RUNTIME', str(pathlib.Path.home() / '.shifu/browser/runtime'))
         self.computer_home = pathlib.Path(tempfile.mkdtemp(prefix='shq-', dir='/tmp'))
         self.env['SHIFU_COMPUTER_HOME'] = str(self.computer_home)
+        # Real windows: a Stop the person issues before or during the run must reach this relay.
+        self.env.pop('SHIFU_COMPUTER_TEST_FIXED_HOME', None)
         self.env.pop('SHIFU_COMPUTER_FOREGROUND', None)
         self.env.pop('SHIFU_COMPUTER_IDLE_SECONDS', None)
         self.report = {'cli': self.cli, 'helper': self.env.get('SHIFU_COMPUTER_HELPER', 'installed'), 'scenarios': {}}
