@@ -343,7 +343,7 @@ pub type Accept = dyn Fn() -> Value + Send + Sync;
 /// `computer::dispatch` for this connection: the stop switch read when each call starts, the conversation for the
 /// record, and a relay from an older Shifu replaced first (`ensure`), unless the call is refused as stopped.
 #[cfg(target_os = "macos")]
-pub fn record_dispatch<'a>(fixed: std::path::PathBuf, shifu_id: Option<String>, ensure: Box<dyn Fn() -> Result<bool, String> + 'a>) -> Box<Dispatch<'a>> {
+pub fn record_dispatch<'a>(fixed: std::path::PathBuf, shifu_id: Option<String>, ensure: Box<dyn Fn() -> Result<(), String> + 'a>) -> Box<Dispatch<'a>> {
     use super::record;
     Box::new(move |mut request, accepted, gate, call| {
         // The switch as it was when the call was accepted, for every request it sends (the handshake included).
@@ -353,8 +353,8 @@ pub fn record_dispatch<'a>(fixed: std::path::PathBuf, shifu_id: Option<String>, 
             v => Ok(record::Control { stopped: v["stopped"] == true, stopped_at: v["stoppedAt"].clone(), generation: v["generation"].as_u64().unwrap_or(0) }),
         };
         let stopped = super::attribute_with(&mut request, shifu_id.as_deref(), &crate::agent::shifu_home(), start);
-        let preparing = if !(stopped && record::guarded(request["method"].as_str().unwrap_or(""), &request["params"])) { ensure()? } else { true };
-        super::dispatch(request, gate, &fixed, stopped, preparing, |r: Value, before_write: &dyn Fn() -> Option<Value>| call(r, before_write))
+        if !(stopped && record::guarded(request["method"].as_str().unwrap_or(""), &request["params"])) { ensure()?; }
+        super::dispatch(request, gate, &fixed, stopped, |r: Value, before_write: &dyn Fn() -> Option<Value>| call(r, before_write))
     })
 }
 
@@ -1507,7 +1507,7 @@ mod tests {
         let mut s = server(log.clone(), |r| supports_everything(r).unwrap_or(json!({"id":1,"ok":true,"result":{}})), temp("stop-shots"));
         let counted = ensured.clone();
         // No real relay is probed: `ensure` stands in for runtime::ensure_current_relay.
-        s.backend.dispatch = record_dispatch(control.clone(), None, Box::new(move || { counted.set(counted.get() + 1); Ok(true) }));
+        s.backend.dispatch = record_dispatch(control.clone(), None, Box::new(move || { counted.set(counted.get() + 1); Ok(()) }));
         let refused = body(&call(&mut s, 1, "click", json!({"app":"x","x":5,"y":5,"no_screenshot":true})));
         assert_eq!(refused["error"]["code"], "computer_stopped", "{refused}");
         assert!(log.borrow().iter().all(|r| r["method"] == "handshake"), "the click never reached a relay");
@@ -1541,7 +1541,7 @@ mod tests {
         for (n, missing) in ["dispatchTargetWindowId", "snapshotBinding"].into_iter().enumerate() {
             let mut s = server(log.clone(), move |r| supports_everything(r).map(|mut h| { h["result"]["supports"]["actions"][missing] = json!(false); h })
                 .unwrap_or(json!({"id":1,"ok":true,"result":{"action":{"targetWindowId":9}}})), temp("too-old-shots"));
-            s.backend.dispatch = record_dispatch(control.clone(), None, Box::new(|| Ok(true)));
+            s.backend.dispatch = record_dispatch(control.clone(), None, Box::new(|| Ok(())));
             let refused = body(&call(&mut s, 1, "click", json!({"app":"Notes","window_id":9,"x":5,"y":5,"no_screenshot":true})));
             assert_eq!(refused["error"]["code"], "feature_unsupported", "{missing}: {refused}");
             assert!(log.borrow().iter().all(|r| r["method"] == "handshake"), "{missing}: the click was not sent: {:?}", log.borrow());
@@ -1552,7 +1552,7 @@ mod tests {
         }
         // A helper that has both: the same click goes out.
         let mut s = server(log.clone(), |r| supports_everything(r).unwrap_or(json!({"id":1,"ok":true,"result":{"action":{"targetWindowId":9}}})), temp("too-old-shots"));
-        s.backend.dispatch = record_dispatch(control.clone(), None, Box::new(|| Ok(true)));
+        s.backend.dispatch = record_dispatch(control.clone(), None, Box::new(|| Ok(())));
         call(&mut s, 2, "click", json!({"app":"Notes","window_id":9,"x":5,"y":5,"no_screenshot":true}));
         assert!(log.borrow().iter().any(|r| r["method"] == "click"));
         let _ = std::fs::remove_dir_all(&control);
@@ -1654,7 +1654,7 @@ mod tests {
             persist: Box::new(|_| true),
             acknowledge: Box::new(|_| {}),
             doctor: Box::new(|| Ok(json!({}))),
-            dispatch: record_dispatch(control.clone(), None, Box::new(|| Ok(true))),
+            dispatch: record_dispatch(control.clone(), None, Box::new(|| Ok(()))),
         };
         let mut s = Server::new("mcp-test".into(), backend);
         s.shared = shared;
@@ -1748,7 +1748,7 @@ mod tests {
             persist: Box::new(|_| true),
             acknowledge: Box::new(|_| {}),
             doctor: Box::new(|| Ok(json!({}))),
-            dispatch: record_dispatch(control.clone(), None, Box::new(|| Ok(true))),
+            dispatch: record_dispatch(control.clone(), None, Box::new(|| Ok(()))),
         };
         let mut s = Server::new("mcp-test".into(), backend);
         s.accept = read_accept(control.clone());

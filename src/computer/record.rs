@@ -341,7 +341,7 @@ struct Seen {
 
 /// What `relayInfo` answers; a CLI that gets anything else is talking to an older relay and replaces it.
 /// Unchanged by later features: a CLI from before them replaces any relay that answers something else, which also
-/// ends the helper and every session's snapshots. Features are advertised next to it in `relayInfo` instead.
+/// ends the helper and every session's snapshots. A feature says so in the replies it changes (`preparing`).
 pub const RELAY_PROTOCOL: u64 = 1;
 
 pub struct Relay {
@@ -403,14 +403,21 @@ impl Relay {
         result
     }
 
-    fn dispatch(&mut self, mut request: Value, forward: impl FnOnce(&Value) -> Result<Value, String>) -> (Result<Value, String>, Option<Pending>) {
+    /// A read marked `preparing` gets the mark back on its reply: this relay left any refusal of it to the caller
+    /// to record. A relay from before the mark returns no such echo, and the caller knows it recorded the refusal.
+    fn dispatch(&mut self, request: Value, forward: impl FnOnce(&Value) -> Result<Value, String>) -> (Result<Value, String>, Option<Pending>) {
+        let preparing = request["preparing"] == true;
+        let (mut result, pending) = self.dispatch_request(request, forward);
+        if preparing && let Ok(response) = &mut result && response.is_object() { response["preparing"] = json!(true); }
+        (result, pending)
+    }
+
+    fn dispatch_request(&mut self, mut request: Value, forward: impl FnOnce(&Value) -> Result<Value, String>) -> (Result<Value, String>, Option<Pending>) {
         let caller = Caller::take(&mut request);
         let method = request["method"].as_str().unwrap_or("").to_string();
         if method == "relayInfo" {
             // Answered here: an older relay passes it to the helper, which does not know it, so the CLI can tell.
-            return (Ok(json!({"id":request["id"],"ok":true,"result":{"relay":RELAY_PROTOCOL,"helperCurrent":self.helper_current,
-                // Reads marked `preparing` are refused like any other but not recorded: the CLI records the request.
-                "preparing":true}})), None);
+            return (Ok(json!({"id":request["id"],"ok":true,"result":{"relay":RELAY_PROTOCOL,"helperCurrent":self.helper_current}})), None);
         }
         if !request["params"].is_object() && !request["params"].is_null() {
             return (Ok(json!({"id":request["id"],"ok":false,"error":{"code":"invalid_request","message":"params must be an object"}})), None);

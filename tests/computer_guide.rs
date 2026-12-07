@@ -104,9 +104,8 @@ fn background_only_stops_after_the_real_cli_sees_an_old_helper() {
     assert_eq!(response["result"]["recovery"]["actionReported"], false);
 }
 
-/// A relay from before `preparing` (same protocol, no `preparing` in relayInfo) is kept: replacing it would end
-/// the helper and the snapshots of every session using it. The CLI sends it no `preparing` marks, and a refusal it
-/// records itself is not recorded by the CLI again.
+/// A relay from before `preparing` (same protocol) is kept: replacing it would end the helper and the snapshots of
+/// every session using it. It does not echo the mark, so a refusal it records itself is not recorded by the CLI again.
 #[test]
 #[cfg(target_os = "macos")]
 fn a_relay_from_before_preparing_is_kept_and_a_refusal_is_recorded_once() {
@@ -159,14 +158,10 @@ fn a_relay_from_before_preparing_is_kept_and_a_refusal_is_recorded_once() {
     let seen = server.join().unwrap();
     let _ = std::fs::remove_dir_all(&home);
     let methods: Vec<&str> = seen.iter().map(|r| r["method"].as_str().unwrap_or("")).collect();
-    // The typing question comes when the person's settings ask for it (they do by default).
+    // Not replaced (no `stop`); the typing question comes when the person's settings ask for it (by default).
     let without_question: Vec<&str> = methods.iter().copied().filter(|m| *m != "typingState").collect();
     assert_eq!(without_question, ["relayInfo", "handshake", "listWindows"], "{}", String::from_utf8_lossy(&output.stdout));
-    assert!(seen.iter().all(|r| r.get("preparing").is_none()), "{seen:?}");
-    // As main sends them: the questions without a stop generation, the window list with one.
-    for r in &seen {
-        assert_eq!(r.get("stopGeneration").is_some(), r["method"] == "listWindows", "{r}");
-    }
+    assert!(response_has_no_echo(&output.stdout));
     let response: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
     assert_eq!(response["error"]["code"], "computer_stopped");
     // The old relay holds the one row; the CLI added none.
@@ -174,6 +169,40 @@ fn a_relay_from_before_preparing_is_kept_and_a_refusal_is_recorded_once() {
         .filter(|e| e.path().extension().is_some_and(|x| x == "jsonl"))
         .map(|e| std::fs::read_to_string(e.path()).unwrap().lines().count()).sum::<usize>()).unwrap_or(0);
     assert_eq!(rows, 0);
+}
+
+fn response_has_no_echo(stdout: &[u8]) -> bool {
+    serde_json::from_slice::<serde_json::Value>(stdout).is_ok_and(|v| v.get("preparing").is_none())
+}
+
+/// `stop` with no relay running answers at once: it starts no relay and sets up no helper (the probe for an older
+/// relay only asks one that is already listening).
+#[test]
+#[cfg(target_os = "macos")]
+fn a_cold_stop_starts_no_relay_and_sets_up_no_helper() {
+    use std::time::{SystemTime, UNIX_EPOCH};
+    let nonce = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+    let home = std::path::PathBuf::from(format!("/tmp/shifu-cold-stop-{}-{nonce}", std::process::id()));
+    std::fs::create_dir(&home).unwrap();
+    // A stand-in helper that is present (so nothing would be installed) but does nothing, and a HOME with no
+    // Shifu.app to install one from: anything that starts a relay leaves its log here.
+    let helper = home.join("stand-in-helper");
+    std::fs::write(&helper, "#!/bin/sh\nexit 1\n").unwrap();
+    std::fs::set_permissions(&helper, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+    let state = home.join("state");
+    std::fs::create_dir(&state).unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_shifu")).env("SHIFU_HOME", own_home()).env("SHIFU_COMPUTER_TEST_FIXED_HOME", own_home().join("cold-stop-fixed"))
+        .args(["computer", "stop"])
+        .env("HOME", &home)
+        .env("SHIFU_COMPUTER_HOME", &state)
+        .env("SHIFU_COMPUTER_HELPER", &helper)
+        .output().unwrap();
+    let left: Vec<String> = std::fs::read_dir(&state).unwrap().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect();
+    let _ = std::fs::remove_dir_all(&home);
+    assert!(output.status.success(), "{}{}", String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
+    let response: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(response["result"]["stopped"], true, "{response}");
+    assert!(!left.iter().any(|name| name == "bridge.sock" || name == "runtime.log"), "a relay was started: {left:?}");
 }
 
 #[cfg(target_os = "macos")]

@@ -571,10 +571,20 @@ fn a_preparing_read_refused_by_a_stop_is_left_to_the_caller_to_record() {
     for method in ["handshake", "listWindows"] {
         let refused = relay.handle(json!({"id":1,"method":method,"params":{"app":"x"},"stopGeneration":old,"preparing":true}), |_| panic!("forwarded")).unwrap();
         assert_eq!(refused["error"]["code"], "computer_stopped", "{method}");
+        // The echo tells the caller this relay left the refusal to it.
+        assert_eq!(refused["preparing"], true, "{method}");
     }
     assert!(lines(&dir).is_empty(), "{:?}", lines(&dir));
-    // Not marked: recorded as the read it is.
-    relay.handle(json!({"id":1,"method":"listWindows","params":{"app":"x"},"stopGeneration":old}), |_| panic!("forwarded")).unwrap();
+    // A protection refusal of a marked read is left to the caller too; the helper never sees the mark.
+    let blocked = relay.handle(json!({"id":1,"method":"listWindows","params":{"app":"x"},"preparing":true}), |f| {
+        assert!(f.get("preparing").is_none(), "{f}");
+        Ok(json!({"id":1,"ok":false,"error":{"code":"app_blocked"}}))
+    }).unwrap();
+    assert_eq!((blocked["error"]["code"].clone(), blocked["preparing"].clone()), (json!("app_blocked"), json!(true)));
+    assert!(lines(&dir).is_empty(), "{:?}", lines(&dir));
+    // Not marked: recorded as the read it is, with no echo.
+    let plain = relay.handle(json!({"id":1,"method":"listWindows","params":{"app":"x"},"stopGeneration":old}), |_| panic!("forwarded")).unwrap();
+    assert!(plain.get("preparing").is_none());
     assert_eq!(lines(&dir).iter().map(|l| l["kind"].clone()).collect::<Vec<_>>(), [json!("list-windows")]);
     let _ = fs::remove_dir_all(&dir);
 }
@@ -585,7 +595,7 @@ fn the_relay_says_what_it_is_and_an_old_helper_gets_nothing_guarded() {
     let mut relay = relay(&dir);
     let info = relay.handle_current(json!({"id":1,"method":"relayInfo","params":{}}), |_| panic!("forwarded")).unwrap();
     assert_eq!(info["result"]["relay"], RELAY_PROTOCOL);
-    assert_eq!((info["result"]["relay"].clone(), info["result"]["preparing"].clone()), (json!(1), json!(true)));
+    assert_eq!(info["result"]["relay"], 1, "a CLI from before later features replaces any other");
     relay.helper_current = false;
     let refused = relay.handle_current(json!({"id":1,"method":"click","params":{"app":"x","session":"s","x":1,"y":1}}), |_| panic!("dispatched")).unwrap();
     assert_eq!(refused["error"]["code"], "feature_unsupported");
