@@ -254,6 +254,11 @@ pub fn not_written(code: &str, message: &str) -> Value {
 /// that response stands in for the request, which is not written (`runtime::call_unless`).
 pub fn execute_gated(mut request: Value, gate: &Gate, mut call: impl FnMut(Value, &dyn Fn() -> Option<Value>) -> Result<Value, String>) -> Result<Value, String> {
     let mut call_now = |request: Value| call(request, &|| None);
+    // Capabilities the caller requires beyond what the request itself needs (`requires`: [category, capability,
+    // label]; MCP's actions), checked first, so their refusal is this request's one refusal.
+    let required_by_caller: Vec<(String, String, String)> = request.as_object_mut().and_then(|o| o.remove("requires"))
+        .and_then(|v| v.as_array().cloned()).unwrap_or_default().iter()
+        .filter_map(|e| Some((e[0].as_str()?.to_string(), e[1].as_str()?.to_string(), e[2].as_str()?.to_string()))).collect();
     let params = &request["params"];
     let verification_capabilities = [
         (params["backgroundOnly"] == true && request["method"] != "handshake", "input", "backgroundOnly", "background_only_unsupported", crate::lang::tr("严格后台模式", "strict background mode")),
@@ -271,18 +276,24 @@ pub fn execute_gated(mut request: Value, gate: &Gate, mut call: impl FnMut(Value
         // An older helper would ignore the snapshot ID and use whatever snapshot it holds.
         (!params["snapshotId"].is_null(), "actions", "snapshotBinding", "feature_unsupported", crate::lang::tr("按快照核对控件索引", "binding element indexes to the snapshot they were read from")),
     ];
-    if verification_capabilities.iter().any(|&(required, ..)| required) {
-        // Older helpers ignore unknown parameters. Verify support before sending the target request.
-        let capabilities = call_now(carried(&request, json!({"id":1,"method":"handshake","params":{}})))?;
+    if !required_by_caller.is_empty() || verification_capabilities.iter().any(|&(required, ..)| required) {
+        // Older helpers ignore unknown parameters. Verify support before sending the target request. The handshake
+        // carries who asks but not the stop generation: it changes nothing, and a Stop must be refused (and
+        // recorded) as the request itself, not as this capability read.
+        let mut handshake = carried(&request, json!({"id":1,"method":"handshake","params":{}}));
+        handshake.as_object_mut().unwrap().remove("stopGeneration");
+        let capabilities = call_now(handshake)?;
         if capabilities["ok"] == false { return Ok(capabilities); }
+        let unsupported = |category: &str, capability: &str, code: &str, label: &str| json!({"ok":false,"error":{
+            "code":code,
+            "message":crate::trf!("当前辅助程序不支持{label}，目标请求未发送；请更新 Shifu 后运行 shifu computer install", "The current helper does not support {label}; the target request was not sent. Update Shifu, then run shifu computer install")
+        },"result":{"unsupported":format!("{category}.{capability}"),"recovery":{"automaticRetry":false,"actionReported":false,"nextStep":"stop"}}});
+        let supports = |category: &str, capability: &str| capabilities["ok"] == true && capabilities["result"]["supports"][category][capability] == true;
+        for (category, capability, label) in &required_by_caller {
+            if !supports(category, capability) { return Ok(unsupported(category, capability, "feature_unsupported", label)); }
+        }
         for (required, category, capability, code, label) in verification_capabilities {
-            if !required || (capabilities["ok"] == true && capabilities["result"]["supports"][category][capability] == true) {
-                continue;
-            }
-            return Ok(json!({"ok":false,"error":{
-                "code":code,
-                "message":crate::trf!("当前辅助程序不支持{label}，目标请求未发送；请使用匹配的新辅助程序", "The current helper does not support {label}; the target request was not sent. Use a matching newer helper")
-            },"result":{"recovery":{"automaticRetry":false,"actionReported":false,"nextStep":"stop"}}}));
+            if required && !supports(category, capability) { return Ok(unsupported(category, capability, code, label)); }
         }
     }
     // After the helper is known to restore, before anything is sent that could take the foreground.

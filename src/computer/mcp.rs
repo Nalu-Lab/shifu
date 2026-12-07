@@ -64,7 +64,7 @@ const WINDOW_ID: Param = p("window_id", "--window-id", Kind::Integer, "Window ID
 const WINDOW_INDEX: Param = p("window_index", "--window-index", Kind::Integer, "Window position in list_windows order; instead of window_id.");
 const BACKGROUND_ONLY: Param = p("background_only", "--background-only", Kind::Flag, "Strict no-interruption mode: only reads and set_value on text fields are allowed; anything else is refused before it runs. Use it when the person asked not to be interrupted, and do not drop it to get around a refusal.");
 const ELEMENT_INDEX: Param = p("element_index", "--element-index", Kind::Integer, "Element index from the latest observation's treeText; pass that observation's snapshot.id as snapshot_id. Indexes go stale after the window changes: observe again rather than guess.");
-const CAPTURE_ID: Param = p("capture_id", "--capture-id", Kind::Text, "For a coordinate action: result.snapshot.captureId of the screenshot the point was read from. Good once, within 60 s; if the window moved or something now covers the point, nothing is sent (stale_capture).");
+const CAPTURE_ID: Param = p("capture_id", "--capture-id", Kind::Text, "For a coordinate action: result.screenshot.captureId of the screenshot the point was read from. Good once, within 60 s; if the window moved or something now covers the point, nothing is sent (stale_capture).");
 const SNAPSHOT_ID: Param = p("snapshot_id", "--snapshot-id", Kind::Text, "Required with any element index: result.snapshot.id of the observation the index was read from. The helper refuses (observe_first) unless that is still its latest snapshot of the window.");
 const X: Param = p("x", "--x", Kind::Number, "Window-local x in points (screenshot pixels divided by scaleX).");
 const Y: Param = p("y", "--y", Kind::Number, "Window-local y in points (screenshot pixels divided by scaleY).");
@@ -806,25 +806,15 @@ impl<'a> Server<'a> {
             && arguments.get("snapshot_id").is_none_or(Value::is_null) {
             return json_result(&failure("invalid_arguments", "an element index needs snapshot_id: the result.snapshot.id of the get_window_state (or action) reply the index was read from"), Vec::new());
         }
-        if window_tool && tool.name != "get_window_state" {
-            // Arguments the CLI would refuse are refused before anything reaches the relay, the handshake included.
-            if let Err(e) = &normalized { return json_result(&failure("invalid_arguments", e), Vec::new()); }
-            // Actions need a helper whose receipt names the window that received the input (not the read-back's)
-            // and that binds indexes to a snapshot: otherwise another window's contents could be shown as the target.
-            let handshake = self.run(&["capabilities".into()]).unwrap_or_else(|failed| failed);
-            if handshake["ok"] != true { return json_result(&handshake, Vec::new()); }
-            let actions = &handshake["result"]["supports"]["actions"];
-            if actions["dispatchTargetWindowId"] != true || actions["snapshotBinding"] != true {
-                return json_result(&json!({"ok":false,"error":{"code":"feature_unsupported",
-                    "message":"The installed helper is too old for MCP actions (it does not report the window that received the input or bind indexes to a snapshot); nothing was sent. Update Shifu, then run `shifu computer install`. Reads still work."},
-                    "result":{"recovery":{"automaticRetry":false,"actionReported":false,"nextStep":"stop"}}}), Vec::new());
-            }
-        }
-        let mut response = self.run(&args).unwrap_or_else(|failed| failed);
+        // Actions need a helper whose receipt names the window that received the input (not the read-back's) and
+        // that binds indexes to a snapshot: otherwise another window's contents could be shown as the target. Checked
+        // in the action's own dispatch, so a refusal is recorded once, as this action.
+        let requires = window_tool && tool.name != "get_window_state";
+        let mut response = self.run(&args, requires).unwrap_or_else(|failed| failed);
         // An older helper without screenshot options refuses before anything is sent: ask again without our default.
-        if default_edge && response["error"]["code"] == "feature_unsupported" && response["result"]["recovery"]["actionReported"] == false {
+        if default_edge && response["result"]["unsupported"] == "observation.screenshotOptions" {
             args.truncate(args.len() - 2);
-            response = self.run(&args).unwrap_or_else(|failed| failed);
+            response = self.run(&args, requires).unwrap_or_else(|failed| failed);
         }
         let withheld = withhold_other_window(&mut response, requested_window);
         // Reading or acting on a window may refresh the helper's snapshot for this session (an action reads the
@@ -843,8 +833,14 @@ impl<'a> Server<'a> {
     }
 
     /// The CLI's path for one command; `Err` holds a failure response for a request that was refused or not answered.
-    fn run(&mut self, args: &[String]) -> Result<Value, Value> {
-        let request = super::request(args, &self.session).map_err(|e| failure("invalid_arguments", &e))?;
+    fn run(&mut self, args: &[String], requires: bool) -> Result<Value, Value> {
+        let mut request = super::request(args, &self.session).map_err(|e| failure("invalid_arguments", &e))?;
+        if requires {
+            request["requires"] = json!([
+                ["actions", "dispatchTargetWindowId", "MCP actions: naming the window that received the input"],
+                ["actions", "snapshotBinding", "MCP actions: binding element indexes to a snapshot"],
+            ]);
+        }
         let mut gate = (self.backend.gate)().map_err(|e| failure("call_failed", &e))?;
         // A cancelled call or a closed connection stops waiting for the person, so what is queued behind goes ahead.
         let (shared, key) = (self.shared.clone(), self.current.clone());
@@ -1492,6 +1488,42 @@ mod tests {
         let _ = std::fs::remove_dir_all(&control);
     }
 
+    /// The action record's lines (`~/.shifu/computer/actions/*.jsonl` in `control`).
+    #[cfg(target_os = "macos")]
+    fn records(control: &Path) -> Vec<Value> {
+        let Ok(days) = std::fs::read_dir(control.join("actions")) else { return Vec::new() };
+        days.flatten().filter(|e| e.path().extension().is_some_and(|x| x == "jsonl"))
+            .flat_map(|e| std::fs::read_to_string(e.path()).unwrap().lines().map(|l| serde_json::from_str(l).unwrap()).collect::<Vec<Value>>())
+            .collect()
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_helper_too_old_for_mcp_actions_is_recorded_once_as_the_action() {
+        let control = temp("too-old");
+        std::fs::create_dir_all(&control).unwrap();
+        let log: Rc<RefCell<Vec<Value>>> = Rc::default();
+        // Coordinate clicks, which the CLI itself would send: only MCP requires these. Each refusal is one record.
+        for (n, missing) in ["dispatchTargetWindowId", "snapshotBinding"].into_iter().enumerate() {
+            let mut s = server(log.clone(), move |r| supports_everything(r).map(|mut h| { h["result"]["supports"]["actions"][missing] = json!(false); h })
+                .unwrap_or(json!({"id":1,"ok":true,"result":{"action":{"targetWindowId":9}}})), temp("too-old-shots"));
+            s.backend.dispatch = record_dispatch(control.clone(), None, Box::new(|| Ok(())));
+            let refused = body(&call(&mut s, 1, "click", json!({"app":"Notes","window_id":9,"x":5,"y":5,"no_screenshot":true})));
+            assert_eq!(refused["error"]["code"], "feature_unsupported", "{missing}: {refused}");
+            assert!(log.borrow().iter().all(|r| r["method"] == "handshake"), "{missing}: the click was not sent: {:?}", log.borrow());
+            let lines = records(&control);
+            assert_eq!(lines.len(), n + 1, "{missing}: {lines:?}");
+            assert_eq!((lines[n]["kind"].as_str(), lines[n]["app"].as_str(), lines[n]["error"]["code"].as_str()),
+                (Some("click"), Some("Notes"), Some("feature_unsupported")), "{missing}: {lines:?}");
+        }
+        // A helper that has both: the same click goes out.
+        let mut s = server(log.clone(), |r| supports_everything(r).unwrap_or(json!({"id":1,"ok":true,"result":{"action":{"targetWindowId":9}}})), temp("too-old-shots"));
+        s.backend.dispatch = record_dispatch(control.clone(), None, Box::new(|| Ok(())));
+        call(&mut s, 2, "click", json!({"app":"Notes","window_id":9,"x":5,"y":5,"no_screenshot":true}));
+        assert!(log.borrow().iter().any(|r| r["method"] == "click"));
+        let _ = std::fs::remove_dir_all(&control);
+    }
+
     #[test]
     fn the_relay_keeps_a_screenshot_only_when_the_client_gets_it() {
         const SECRET: &str = "Quarterly-Salaries-Draft";
@@ -1600,19 +1632,31 @@ mod tests {
         let replies = out.replies();
         let click = replies.iter().find(|r| r["id"] == "click").unwrap();
         assert_eq!(body(&click["result"])["error"]["code"], "computer_stopped", "{click}");
+        // One record per refused call, as the action it asked for: not as the capability read before it.
+        let mut kinds: Vec<(String, String)> = records(&control).iter()
+            .map(|l| (l["kind"].as_str().unwrap_or("").to_string(), l["app"].as_str().unwrap_or("").to_string())).collect();
+        kinds.sort();
+        assert_eq!(kinds, [("click".to_string(), "x".to_string()), ("paste-text".to_string(), "x".to_string())]);
         let _ = std::fs::remove_dir_all(&control);
     }
 
     #[test]
     fn coordinate_actions_take_the_screenshots_capture_id_as_the_cli_does() {
         let log: Rc<RefCell<Vec<Value>>> = Rc::default();
-        let mut s = server(log.clone(), |r| supports_everything(r).map(|mut h| { h["result"]["supports"]["actions"]["captureId"] = json!(true); h })
-            .unwrap_or(json!({"id":1,"ok":true,"result":{"action":{"targetWindowId":42}}})), temp("capture"));
+        let shot = encode_base64(b"pixels");
+        let mut s = server(log.clone(), move |r| supports_everything(r).map(|mut h| { h["result"]["supports"]["actions"]["captureId"] = json!(true); h })
+            .unwrap_or_else(|| if r["method"] == "getAppState" {
+                json!({"id":1,"ok":true,"result":{"snapshot":{"id":"s1","window":{"id":42},"treeText":"0 text"},
+                    "screenshot":{"format":"png","data":shot,"captureId":"cap_1"}}})
+            } else { json!({"id":1,"ok":true,"result":{"action":{"targetWindowId":42}}}) }), temp("capture"));
         for tool in ["click", "scroll", "drag"] {
             let schema = s.tools.iter().find(|t| t.name == tool).unwrap().schema();
             assert!(schema["properties"]["capture_id"].is_object(), "{tool}");
         }
-        call(&mut s, 1, "click", json!({"app":"x","window_id":42,"x":5,"y":5,"capture_id":"cap_1","no_screenshot":true}));
+        // The token is the one an observation returned, where the helper puts it (#378: result.screenshot).
+        let seen = body(&call(&mut s, 1, "get_window_state", json!({"app":"x","window_id":42})));
+        let token = seen["result"]["screenshot"]["captureId"].as_str().expect("the read carries a capture ID").to_string();
+        call(&mut s, 2, "click", json!({"app":"x","window_id":42,"x":5,"y":5,"capture_id":token,"no_screenshot":true}));
         assert_eq!(log.borrow().iter().find(|r| r["method"] == "click").unwrap()["params"]["captureId"], "cap_1");
     }
 
@@ -1866,7 +1910,7 @@ mod tests {
         let mut s = Server::new("mcp-test".into(), backend);
         s.shared = shared;
         s.current = Some("1".into());
-        let response = s.run(&["paste-text".into(), "--app".into(), "x".into(), "--text".into(), "hi".into()]).unwrap();
+        let response = s.run(&["paste-text".into(), "--app".into(), "x".into(), "--text".into(), "hi".into()], false).unwrap();
         assert_eq!(response["error"]["code"], super::super::observation::NOT_SENT);
         assert!(!clock.exists(), "the person's next input would count as the agent's");
         // A request that was sent is remembered as before.
@@ -1878,7 +1922,7 @@ mod tests {
             dispatch: plain_dispatch(),
             doctor: Box::new(|| Ok(json!({}))),
         });
-        sent.run(&["paste-text".into(), "--app".into(), "x".into(), "--text".into(), "hi".into()]).unwrap();
+        sent.run(&["paste-text".into(), "--app".into(), "x".into(), "--text".into(), "hi".into()], false).unwrap();
         assert!(clock.exists());
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -2421,7 +2465,7 @@ mod tests {
         lock(&s.shared).cancelled.insert("8".into());
         s.current = Some("8".into());
         let started = std::time::Instant::now();
-        let response = s.run(&["paste-text".into(), "--app".into(), "x".into(), "--text".into(), "hi".into(), "--idle-wait-ms".into(), "600000".into()]).unwrap();
+        let response = s.run(&["paste-text".into(), "--app".into(), "x".into(), "--text".into(), "hi".into(), "--idle-wait-ms".into(), "600000".into()], false).unwrap();
         assert_eq!(response["error"]["code"], "cancelled");
         assert!(started.elapsed() < std::time::Duration::from_secs(5));
         assert!(log.borrow().is_empty());

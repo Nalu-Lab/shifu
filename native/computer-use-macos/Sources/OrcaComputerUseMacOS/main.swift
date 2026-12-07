@@ -1261,6 +1261,10 @@ final class Provider {
                     read.removeValue(forKey: "windowIndex")
                     read["windowId"] = .number(Double(pinned.windowId))
                     read["app"] = .string("pid:\(pinned.app.pid)")
+                    // The first read checked the caller's snapshot and replaced it as the window's latest.
+                    if let bound = SnapshotBinding.rescan(requested: params["snapshotId"]?.string, firstRead: pinned.id) {
+                        read["snapshotId"] = .string(bound)
+                    }
                 }
                 return try self.actionSnapshot(capture, params: read, pointKeys: [("x", "y")], method: "click")
             }

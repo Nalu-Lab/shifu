@@ -32,6 +32,42 @@ final class SnapshotBindingTests: XCTestCase {
         XCTAssertNil(baseline("p", selector: "p", window: "r2"))
     }
 
+    /// A helper's snapshot cache for one window, as far as binding goes: each read checks the requested snapshot
+    /// against the window's latest and the element at the index, then becomes the latest itself.
+    private final class Window {
+        var latest: (id: String, element: String)
+        var element: String
+        var reads = 0
+        init(latest: (String, String), element: String) { self.latest = latest; self.element = element }
+        struct Refused: Error {}
+        func read(requested: String?) throws -> String {
+            if case .refuse = SnapshotBinding.baseline(requested: requested, selectorEntry: latest.id, windowEntry: latest.id, id: { $0 }) { throw Refused() }
+            guard latest.element == element else { throw Refused() }
+            reads += 1
+            latest = ("read\(reads)", element)
+            return latest.id
+        }
+    }
+
+    /// An indexed click under --restore-window reads the window, raises it, and reads it again (`GuardedClick`): the
+    /// second read binds to the first one, so an unchanged target gets exactly one click and a changed one none.
+    func testAClickThatRaisesTheWindowKeepsTheCallersBaselineAcrossBothReads() throws {
+        for changes in [false, true] {
+            let window = Window(latest: ("caller", "Save"), element: "Save")
+            var clicks = 0
+            let scan = { (_: Bool, pinned: String?) throws -> String in
+                try window.read(requested: pinned.map { SnapshotBinding.rescan(requested: "caller", firstRead: $0)! } ?? "caller")
+            }
+            let attempt = Result { try GuardedClick.perform(isStopped: { false }, scan: scan, raise: { _ in if changes { window.element = "Delete" } }) { _ in clicks += 1 } }
+            XCTAssertEqual(clicks, changes ? 0 : 1, "changed: \(changes)")
+            if changes { XCTAssertThrowsError(try attempt.get()) }
+        }
+        // Binding the second read to the caller's snapshot again would refuse even an unchanged target.
+        let window = Window(latest: ("caller", "Save"), element: "Save")
+        XCTAssertThrowsError(try GuardedClick.perform(isStopped: { false }, scan: { _, _ in try window.read(requested: "caller") }, raise: { _ in }) { _ in })
+        XCTAssertNil(SnapshotBinding.rescan(requested: nil, firstRead: "read1"))
+    }
+
     /// The second action's reply describes its tree relative to r2, which the caller received, never to the
     /// window-index entry p it did not; without the bound snapshot it gets a full tree.
     func testAnActionsTreeDiffIsRelativeToTheSnapshotTheCallerNamed() {

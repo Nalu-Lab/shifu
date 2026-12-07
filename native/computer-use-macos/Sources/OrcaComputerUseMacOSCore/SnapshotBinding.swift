@@ -23,6 +23,13 @@ public enum SnapshotBinding {
         return .refuse("element indexes from snapshot \(requested) no longer match this window's latest snapshot in this session; read the window again and use the new snapshot ID and indexes")
     }
 
+    /// The snapshot ID a second read of the same action binds to (the read after a --restore-window raise). The
+    /// first read checked the caller's snapshot and became the window's latest itself, so the second one is checked
+    /// against that read: the caller's indexes then still hold only if nothing changed across both reads.
+    public static func rescan(requested: String?, firstRead: String) -> String? {
+        requested == nil ? nil : firstRead
+    }
+
     /// The snapshot an action's reply may describe its tree as a change from. Without a requested ID, the selector's
     /// cache entry, as before. With one, only the snapshot the caller named, which it has seen; the selector's entry
     /// may be a pre-action read the caller never received, and with no bound snapshot the reply has a full tree.
