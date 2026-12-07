@@ -37,7 +37,9 @@ public enum ScreenshotGeometry {
         let x1 = min(CGFloat(imageWidth), (clipped.maxX * sx).rounded(.up))
         let y1 = min(CGFloat(imageHeight), (clipped.maxY * sy).rounded(.up))
         guard x1 > x0, y1 > y0 else { return nil }
-        return Crop(points: clipped, pixels: CGRect(x: x0, y: y0, width: x1 - x0, height: y1 - y0))
+        // Report the region the rounded pixels really cover, so pixel / scale + origin maps back exactly.
+        let points = CGRect(x: x0 / sx, y: y0 / sy, width: (x1 - x0) / sx, height: (y1 - y0) / sy)
+        return Crop(points: points, pixels: CGRect(x: x0, y: y0, width: x1 - x0, height: y1 - y0))
     }
 
     /// The display a window belongs to: the one holding most of its area. Nil when it is on none of them.

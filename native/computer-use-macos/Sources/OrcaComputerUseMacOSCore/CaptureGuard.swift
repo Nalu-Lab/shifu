@@ -25,11 +25,17 @@ public struct CaptureRecord: Equatable, Sendable {
     public let createdAt: Date
     /// On-screen windows at capture time, front to back.
     public let windows: [CaptureWindow]
+    /// The window the screenshot showed (a window capture or a zoom); nil for a display capture.
+    public let subjectWindow: UInt32?
+    /// What the image covered, in global points: the window, the zoomed region or the display.
+    public let region: CGRect?
 
-    public init(namespace: String, createdAt: Date, windows: [CaptureWindow]) {
+    public init(namespace: String, createdAt: Date, windows: [CaptureWindow], subjectWindow: UInt32? = nil, region: CGRect? = nil) {
         self.namespace = namespace
         self.createdAt = createdAt
         self.windows = windows
+        self.subjectWindow = subjectWindow
+        self.region = region
     }
 }
 
@@ -114,6 +120,10 @@ public enum CaptureCoverCheck {
         case targetMoved
         /// A window that was not over this point at capture time is over it now (a sheet, dialog, popover...).
         case covered(by: UInt32, point: CGPoint)
+        /// The screenshot showed another window than the one the action targets.
+        case otherWindow(UInt32)
+        /// The point lies outside what the screenshot showed.
+        case outsideCapture(point: CGPoint)
 
         public var message: String {
             switch self {
@@ -123,6 +133,10 @@ public enum CaptureCoverCheck {
             case .targetMoved: return "the target window moved or changed size since the capture"
             case let .covered(window, point):
                 return "window \(window) now covers (\(Int(point.x)), \(Int(point.y))), and it did not in the capture"
+            case let .otherWindow(window):
+                return "the capture shows window \(window), not the window this action targets"
+            case let .outsideCapture(point):
+                return "(\(Int(point.x)), \(Int(point.y))) lies outside what the capture showed"
             }
         }
     }
@@ -137,6 +151,24 @@ public enum CaptureCoverCheck {
     static func framesMatch(_ lhs: CGRect, _ rhs: CGRect) -> Bool {
         abs(lhs.minX - rhs.minX) <= frameTolerance && abs(lhs.minY - rhs.minY) <= frameTolerance &&
             abs(lhs.width - rhs.width) <= frameTolerance && abs(lhs.height - rhs.height) <= frameTolerance
+    }
+
+    /// The whole check for a capture ID: the action must aim at what the screenshot showed (its window, inside
+    /// its region), and the screen there must not have changed since.
+    public static func check(
+        record: CaptureRecord,
+        current: [CaptureWindow],
+        target: UInt32,
+        points: [CGPoint],
+        ignoringPid: Int32? = nil,
+        ignoringLayers: Set<Int> = []
+    ) -> Outcome {
+        if let subject = record.subjectWindow, subject != target { return .otherWindow(subject) }
+        if let region = record.region, let outside = points.first(where: { !region.contains($0) }) {
+            return .outsideCapture(point: outside)
+        }
+        return check(captured: record.windows, current: current, target: target, points: points,
+                     ignoringPid: ignoringPid, ignoringLayers: ignoringLayers)
     }
 
     /// `points` are global points. Windows of `ignoringPid` (the helper's own overlay) and windows on
@@ -156,7 +188,10 @@ public enum CaptureCoverCheck {
         for point in points {
             for window in current[..<currentIndex] where counts(window, ignoringPid: ignoringPid, ignoringLayers: ignoringLayers)
                 && window.frame.contains(point) {
-                let seen = wasAbove.contains { $0.id == window.id && framesMatch($0.frame, window.frame) }
+                // Accepted only if that same window already counted and already lay over this very point.
+                let seen = wasAbove.contains {
+                    $0.id == window.id && counts($0, ignoringPid: ignoringPid, ignoringLayers: ignoringLayers) && $0.frame.contains(point)
+                }
                 if !seen { return .covered(by: window.id, point: point) }
             }
         }

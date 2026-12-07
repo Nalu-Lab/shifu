@@ -177,9 +177,10 @@ struct Snapshot {
     let appWindowIds: [CGWindowID]
     /// The capture ID of this snapshot's screenshot, when one was delivered.
     var captureId: String? = nil
-    /// On-screen windows, front to back, when this snapshot was read: what a later pixel fallback for one of its
-    /// element indexes is checked against. Nil when the window server did not answer.
+    /// On-screen windows, front to back, when this snapshot was read. Nil when the window server did not answer.
     var stack: [CaptureWindow]? = nil
+    /// The caller's operation context, so a delivered snapshot is remembered for that caller only.
+    var namespace: String = ""
 
     func showsSameState(as other: Snapshot) -> Bool {
         treeText == other.treeText && windowBounds == other.windowBounds && windowVisibility == other.windowVisibility
@@ -209,7 +210,8 @@ struct Snapshot {
             truncated: truncated,
             maxDepthReached: maxDepthReached,
             appWindowIds: appWindowIds,
-            stack: stack
+            stack: stack,
+            namespace: namespace
         )
     }
 }
@@ -250,6 +252,9 @@ final class Provider {
     private var snapshots: [String: Snapshot] = [:]
     private var snapshotEntries: [CachedSnapshotEntry] = []
     private var captures = CaptureStore()
+    /// The stacking order of the last snapshot each caller was shown, per window. Silent refreshes before an action
+    /// never land here, so a refused action cannot acknowledge a screen the caller did not see.
+    private var delivered: [String: DeliveredStack] = [:]
     private let disclosure = DisclosurePolicy(ownPid: getpid(), ownBundleId: Bundle.main.bundleIdentifier)
 
     init() {
@@ -897,12 +902,14 @@ final class Provider {
             truncated: renderer.truncated,
             maxDepthReached: renderer.maxDepthReached,
             appWindowIds: inventory.map(\.candidate.windowId).sorted(),
-            captureId: screenshot == nil ? nil : registerCapture(namespace: namespace, windows: stack),
-            stack: stack
+            captureId: screenshot == nil ? nil : registerCapture(namespace: namespace, windows: stack, subject: capture.windowId, region: capture.bounds),
+            stack: stack,
+            namespace: namespace
         )
     }
 
     private func renderSnapshot(_ snapshot: Snapshot, includeEnabledElements: Bool, elementFrames: Bool = false) -> [String: Any] {
+        rememberDelivered(snapshot)
         var screenshot: Any = NSNull()
         if let payload = snapshot.screenshot {
             screenshot = [
@@ -1000,8 +1007,6 @@ final class Provider {
     private func click(params: [String: JSONValue]) throws -> [String: Any] {
         try rejectCaptureIdWithElements(params, keys: ["elementIndex"])
         let capture = try redeemCapture(params)
-        // The read the caller chose the index from; currentSnapshot replaces it in the cache.
-        let seen = try cachedSnapshot(params: params)
         let snapshot = try currentSnapshot(params: params)
         let button = try mouseButton(params["mouseButton"]?.string)
         let count = try positiveInteger(params["clickCount"]?.number, defaultValue: 1, name: "clickCount")
@@ -1028,7 +1033,7 @@ final class Provider {
                 return actionMetadata(targetWindowId: snapshot.windowId, path: "accessibility", actionName: actionName)
             }
             if let point = center(record.localFrame, in: snapshot.windowBounds) {
-                try requireElementPointCurrent(seen: seen, snapshot: snapshot, points: [point])
+                try requireCaptureCurrent(try elementBaseline(params, snapshot: snapshot), snapshot: snapshot, points: [point])
                 try clickPointer(at: point, button: button, count: count, modifiers: modifiers, snapshot: snapshot, foreground: foreground, element: record.element)
                 return actionMetadata(
                     targetWindowId: snapshot.windowId,
@@ -1216,7 +1221,6 @@ final class Provider {
     private func scroll(params: [String: JSONValue]) throws -> [String: Any] {
         try rejectCaptureIdWithElements(params, keys: ["elementIndex"])
         let capture = try redeemCapture(params)
-        let seen = try cachedSnapshot(params: params)
         let snapshot = try currentSnapshot(params: params)
         let direction = try scrollDirection(try requiredString(params, "direction"))
         let pages = try positiveNumber(params["pages"]?.number, defaultValue: 1, name: "pages")
@@ -1233,7 +1237,7 @@ final class Provider {
             guard let point = center(record.localFrame, in: snapshot.windowBounds) else {
                 throw ProviderError.coded("element_not_found", "element \(record.index) has no scrollable frame")
             }
-            try requireElementPointCurrent(seen: seen, snapshot: snapshot, points: [point])
+            try requireCaptureCurrent(try elementBaseline(params, snapshot: snapshot), snapshot: snapshot, points: [point])
             try scrollPointer(at: point, direction: direction, pages: pages, snapshot: snapshot, params: params)
             return actionMetadata(targetWindowId: snapshot.windowId, path: "synthetic", fallbackReason: "actionUnsupported")
         }
@@ -1246,11 +1250,12 @@ final class Provider {
     private func drag(params: [String: JSONValue]) throws -> [String: Any] {
         try rejectCaptureIdWithElements(params, keys: ["fromElementIndex", "toElementIndex"])
         let capture = try redeemCapture(params)
-        let seen = try cachedSnapshot(params: params)
         let snapshot = try currentSnapshot(params: params)
         try requireOnScreenWindow(snapshot)
         let start: CGPoint
         let end: CGPoint
+        // What both ends are checked against: the capture, or for element indexes the read they came from.
+        var baseline = capture
         if let fromIndex = try optionalInteger(params, "fromElementIndex"),
            let toIndex = try optionalInteger(params, "toElementIndex") {
             let from = try element(snapshot, fromIndex)
@@ -1262,19 +1267,19 @@ final class Provider {
             }
             start = fromPoint
             end = toPoint
-            try requireElementPointCurrent(seen: seen, snapshot: snapshot, points: [start, end])
+            baseline = try elementBaseline(params, snapshot: snapshot)
         } else {
             start = try coordinatePoint(params: params, xKey: "fromX", yKey: "fromY", snapshot: snapshot)
             end = try coordinatePoint(params: params, xKey: "toX", yKey: "toY", snapshot: snapshot)
         }
         // Both ends must still match the capture before the button goes down; the destination is checked again
         // before the last move, since the drag itself can open a sheet or a dialog.
-        if let capture { try requireCaptureCurrent(capture, snapshot: snapshot, points: [start, end]) }
+        if let baseline { try requireCaptureCurrent(baseline, snapshot: snapshot, points: [start, end]) }
         var destinationProblem: String?
         let continueToDestination: () -> Bool = {
-            guard let capture else { return true }
+            guard let baseline else { return true }
             do {
-                try requireCaptureCurrent(capture, snapshot: snapshot, points: [end], ignoringLayers: [Int(CGWindowLevelForKey(.draggingWindow))])
+                try requireCaptureCurrent(baseline, snapshot: snapshot, points: [end], ignoringLayers: [Int(CGWindowLevelForKey(.draggingWindow))])
                 return true
             } catch let error as ProviderError {
                 destinationProblem = error.message
@@ -1308,11 +1313,27 @@ final class Provider {
 
     /// Registers a delivered screenshot. `windows` is the stacking order read just before the image; without it
     /// no capture ID is given, since a later check would have nothing to compare with.
-    private func registerCapture(namespace: String, windows: [CaptureWindow]?) -> String? {
+    private func registerCapture(namespace: String, windows: [CaptureWindow]?, subject: CGWindowID?, region: CGRect) -> String? {
         guard let windows else { return nil }
         let id = CaptureStore.newId()
-        captures.register(CaptureRecord(namespace: namespace, createdAt: Date(), windows: windows), id: id)
+        captures.register(CaptureRecord(namespace: namespace, createdAt: Date(), windows: windows, subjectWindow: subject, region: region), id: id)
         return id
+    }
+
+    private func rememberDelivered(_ snapshot: Snapshot) {
+        let now = Date()
+        delivered = delivered.filter { now.timeIntervalSince($0.value.at) <= CaptureStore.retention }
+        delivered[namespacedSnapshotKey(snapshot.namespace, snapshotCanonicalWindowIdKey(snapshot.windowId))] =
+            DeliveredStack(pid: snapshot.app.pid, stack: snapshot.stack, at: now)
+    }
+
+    /// What the caller last saw of this window, as a baseline for an element index dispatched by pixels.
+    private func elementBaseline(_ params: [String: JSONValue], snapshot: Snapshot) throws -> CaptureRecord {
+        guard let seen = delivered[namespacedSnapshotKey(snapshotNamespace(params), snapshotCanonicalWindowIdKey(snapshot.windowId))],
+              seen.pid == snapshot.app.pid, let stack = seen.stack else {
+            throw ProviderError.coded("stale_capture", "this element would be dispatched by pixels, and the read its index came from cannot be checked against the screen; nothing was sent. Run get-app-state again")
+        }
+        return CaptureRecord(namespace: snapshotNamespace(params), createdAt: seen.at, windows: stack, subjectWindow: snapshot.windowId)
     }
 
     private func rejectCaptureIdWithElements(_ params: [String: JSONValue], keys: [String]) throws {
@@ -1504,7 +1525,7 @@ final class Provider {
             "scaleY": scaleY,
             "displayId": Int(display.id),
             "origin": ["x": Int(display.frame.minX.rounded()), "y": Int(display.frame.minY.rounded())],
-            "captureId": jsonNullable(registerCapture(namespace: namespace, windows: stack)),
+            "captureId": jsonNullable(registerCapture(namespace: namespace, windows: stack, subject: nil, region: display.frame)),
         ], captured.excludedApps)
     }
 
@@ -1542,9 +1563,13 @@ final class Provider {
             throw ProviderError.coded("invalid_argument", "the zoom region is empty or outside the window (\(Int(bounds.width))x\(Int(bounds.height)) points)")
         }
         guard let cropped = captured.image.cropping(to: crop.pixels),
-              let encoded = ScreenshotEncoding.encode(cropped, windowSize: crop.points.size, options: ScreenshotOptions(format: format))
+              let encoded = ScreenshotEncoding.encodeNative(cropped, format: format)
         else {
             throw ProviderError.coded("screenshot_failed", "the zoomed region could not be encoded")
+        }
+        // Never shrunk: a region too big to send at native resolution is refused instead.
+        guard encoded.data.count <= zoomMaxBytes else {
+            throw ProviderError.coded("invalid_argument", "the region is too large at native resolution (\(encoded.data.count / 1024) KB); zoom into a smaller region, or use get-app-state for the whole window")
         }
         let scaleX = Double(encoded.width) / Double(crop.points.width)
         let scaleY = Double(encoded.height) / Double(crop.points.height)
@@ -1560,7 +1585,10 @@ final class Provider {
                 "scaleY": scaleY,
                 "region": ["x": Double(crop.points.minX), "y": Double(crop.points.minY), "width": Double(crop.points.width), "height": Double(crop.points.height)],
                 "windowId": Int(windowId),
-                "captureId": jsonNullable(registerCapture(namespace: snapshotNamespace(params), windows: stack)),
+                "captureId": jsonNullable(registerCapture(
+                    namespace: snapshotNamespace(params), windows: stack, subject: windowId,
+                    region: crop.points.offsetBy(dx: bounds.minX, dy: bounds.minY)
+                )),
             ] as [String: Any],
             "screenshotStatus": ["state": "captured", "metadata": ["engine": captured.engine, "windowId": Int(windowId)]],
         ]
@@ -1609,7 +1637,7 @@ private func requireCaptureCurrent(_ record: CaptureRecord, snapshot: Snapshot, 
         throw ProviderError.coded("stale_capture", "the window stacking order cannot be read, so the capture cannot be checked; nothing was sent. Observe again")
     }
     let outcome = CaptureCoverCheck.check(
-        captured: record.windows, current: current, target: snapshot.windowId, points: points,
+        record: record, current: current, target: snapshot.windowId, points: points,
         ignoringPid: getpid(), ignoringLayers: ignoringLayers
     )
     guard outcome == .unchanged else {
@@ -1617,14 +1645,14 @@ private func requireCaptureCurrent(_ record: CaptureRecord, snapshot: Snapshot, 
     }
 }
 
-/// An element index dispatched by pixels (no accessibility action) lands wherever its centre is now: refuse with
-/// `stale_capture` unless the window and what lies over that point still match the read the index came from.
-private func requireElementPointCurrent(seen: Snapshot?, snapshot: Snapshot, points: [CGPoint]) throws {
-    guard let seen, let stack = seen.stack, seen.app.pid == snapshot.app.pid, seen.windowId == snapshot.windowId else {
-        throw ProviderError.coded("stale_capture", "this element would be clicked by pixels, and the read its index came from cannot be checked against the screen; nothing was sent. Run get-app-state again")
-    }
-    try requireCaptureCurrent(CaptureRecord(namespace: "", createdAt: Date(), windows: stack), snapshot: snapshot, points: points)
+private struct DeliveredStack {
+    let pid: pid_t
+    let stack: [CaptureWindow]?
+    let at: Date
 }
+
+/// The most a zoom sends; it is never shrunk to fit.
+private let zoomMaxBytes = 8_000_000
 
 private struct DisplayInfo {
     let id: CGDirectDisplayID

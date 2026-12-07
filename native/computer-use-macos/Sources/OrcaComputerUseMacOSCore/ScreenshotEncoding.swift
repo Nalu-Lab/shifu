@@ -73,6 +73,11 @@ public enum ScreenshotEncoding {
         return best
     }
 
+    /// Encodes at the image's own size, never shrinking it (zoom promises native resolution).
+    public static func encodeNative(_ image: CGImage, format: ScreenshotFormat) -> EncodedScreenshot? {
+        encode(image, scale: 1, format: format)
+    }
+
     private static func encode(_ image: CGImage, scale: CGFloat, format: ScreenshotFormat) -> EncodedScreenshot? {
         let width = pixelSize(image.width, scale)
         let height = pixelSize(image.height, scale)

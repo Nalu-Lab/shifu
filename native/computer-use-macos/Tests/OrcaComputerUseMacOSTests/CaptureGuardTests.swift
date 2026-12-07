@@ -113,6 +113,30 @@ final class CaptureCoverCheckTests: XCTestCase {
         )
     }
 
+    func testAWindowThatTurnsOpaqueOrSlidesOverThePointIsNew() {
+        let clear = CaptureWindow(id: 20, pid: 300, layer: 0, frame: CGRect(x: 350, y: 250, width: 100, height: 100), alpha: 0)
+        let opaque = CaptureWindow(id: 20, pid: 300, layer: 0, frame: clear.frame, alpha: 1)
+        XCTAssertEqual(CaptureCoverCheck.check(captured: [clear, target], current: [opaque, target], target: 10, points: [point]), .covered(by: 20, point: point))
+        // Within the frame tolerance, but its edge now crosses the point.
+        let beside = CaptureWindow(id: 21, pid: 300, layer: 0, frame: CGRect(x: 401, y: 250, width: 100, height: 100))
+        let over = CaptureWindow(id: 21, pid: 300, layer: 0, frame: CGRect(x: 399, y: 250, width: 100, height: 100))
+        XCTAssertEqual(CaptureCoverCheck.check(captured: [beside, target], current: [over, target], target: 10, points: [point]), .covered(by: 21, point: point))
+    }
+
+    func testACaptureIdOnlyCoversTheWindowAndRegionItShowed() {
+        let other = CaptureWindow(id: 30, pid: 100, layer: 0, frame: CGRect(x: 1000, y: 100, width: 400, height: 400))
+        let record = CaptureRecord(namespace: "a", createdAt: Date(), windows: [target, other], subjectWindow: 10, region: target.frame)
+        XCTAssertEqual(CaptureCoverCheck.check(record: record, current: [target, other], target: 10, points: [point]), .unchanged)
+        XCTAssertEqual(CaptureCoverCheck.check(record: record, current: [target, other], target: 30, points: [CGPoint(x: 1100, y: 200)]), .otherWindow(10))
+        let zoomed = CaptureRecord(namespace: "a", createdAt: Date(), windows: [target], subjectWindow: 10, region: CGRect(x: 380, y: 280, width: 40, height: 40))
+        XCTAssertEqual(CaptureCoverCheck.check(record: zoomed, current: [target], target: 10, points: [point]), .unchanged)
+        let outside = CGPoint(x: 150, y: 150)
+        XCTAssertEqual(CaptureCoverCheck.check(record: zoomed, current: [target], target: 10, points: [outside]), .outsideCapture(point: outside))
+        // A display capture names no window but still bounds the points.
+        let display = CaptureRecord(namespace: "a", createdAt: Date(), windows: [target], region: CGRect(x: 0, y: 0, width: 900, height: 900))
+        XCTAssertEqual(CaptureCoverCheck.check(record: display, current: [target], target: 10, points: [point]), .unchanged)
+    }
+
     func testEveryPointIsChecked() {
         let dialog = CaptureWindow(id: 13, pid: 300, layer: 0, frame: CGRect(x: 600, y: 500, width: 100, height: 100))
         let end = CGPoint(x: 650, y: 550)
@@ -246,6 +270,10 @@ final class ScreenshotGeometryTests: XCTestCase {
         let crop = ScreenshotGeometry.zoomCrop(region: CGRect(x: 100, y: 50, width: 200, height: 100), windowSize: CGSize(width: 800, height: 600), imageWidth: 1600, imageHeight: 1200)
         XCTAssertEqual(crop?.pixels, CGRect(x: 200, y: 100, width: 400, height: 200))
         XCTAssertEqual(crop?.points, CGRect(x: 100, y: 50, width: 200, height: 100))
+        // Fractional regions report the region the rounded pixels really cover.
+        let fractional = ScreenshotGeometry.zoomCrop(region: CGRect(x: 0.75, y: 0, width: 1, height: 1), windowSize: CGSize(width: 800, height: 600), imageWidth: 800, imageHeight: 600)
+        XCTAssertEqual(fractional?.pixels, CGRect(x: 0, y: 0, width: 2, height: 1))
+        XCTAssertEqual(fractional?.points, CGRect(x: 0, y: 0, width: 2, height: 1))
         let clipped = ScreenshotGeometry.zoomCrop(region: CGRect(x: 700, y: 500, width: 300, height: 300), windowSize: CGSize(width: 800, height: 600), imageWidth: 1600, imageHeight: 1200)
         XCTAssertEqual(clipped?.points, CGRect(x: 700, y: 500, width: 100, height: 100))
         XCTAssertEqual(clipped?.pixels, CGRect(x: 1400, y: 1000, width: 200, height: 200))
