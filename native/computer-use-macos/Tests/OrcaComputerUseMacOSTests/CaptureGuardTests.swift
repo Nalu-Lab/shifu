@@ -398,6 +398,39 @@ final class CaptureDragTests: XCTestCase {
         XCTAssertEqual(posted, ["move"])
     }
 
+    func testAForegroundDropOntoAFloatingWindowThatWasAlreadyThereIsRefused() {
+        // A palette of another app lay over the destination at capture time too: the cover check accepts it, but a
+        // foreground drop would land in it.
+        let palette = CaptureWindow(id: 13, pid: 400, layer: 3, frame: CGRect(x: 320, y: 320, width: 80, height: 80))
+        XCTAssertEqual(CaptureCoverCheck.check(captured: [palette, window], current: [palette, window], target: 10, points: [end]), .unchanged)
+        XCTAssertEqual(CaptureCoverCheck.anyCover(current: [palette, window], target: 10, point: end), 13)
+        XCTAssertNil(CaptureCoverCheck.anyCover(current: [palette, window], target: 10, point: start))
+        XCTAssertNil(CaptureCoverCheck.anyCover(current: [palette, window], target: 10, point: end, ignoringLayers: [3]))
+    }
+
+    func testAPopoverOpenedByThePointerMoveReportsAStaleCapture() {
+        let other = SyntheticMouseClickDelivery.RecipientObservation.focused(.init(ownerPID: 1, windowID: 99))
+        var observation = SyntheticMouseClickDelivery.RecipientObservation.focused(target)
+        var current = true
+        let moved = { (event: String) in
+            if event == "move" { observation = other; current = false }
+        }
+        XCTAssertThrowsError(try SyntheticMouseClickDelivery.deliverScroll(
+            move: "move", wheel: "wheel", target: target, currentObservation: { observation },
+            post: moved, pause: { _ in }, stillCurrent: { current }
+        )) { error in
+            XCTAssertEqual(error as? SyntheticMouseClickDelivery.FenceFailure, .captureChanged(deliveredPresses: 0))
+        }
+        observation = .focused(target)
+        current = true
+        XCTAssertThrowsError(try SyntheticMouseClickDelivery.deliverDrag(
+            move: "move", down: "down", dragged: ["d1"], up: "up", target: target, currentObservation: { observation },
+            post: moved, pause: { _ in }, stillCurrent: { _ in current }
+        )) { error in
+            XCTAssertEqual(error as? SyntheticMouseClickDelivery.FenceFailure, .captureChanged(deliveredPresses: 0))
+        }
+    }
+
     func testDestinationDecisionFollowsTheCoverCheck() {
         let window = CaptureWindow(id: 10, pid: 100, layer: 0, frame: CGRect(x: 0, y: 0, width: 500, height: 500))
         let dialog = CaptureWindow(id: 11, pid: 300, layer: 0, frame: CGRect(x: 300, y: 300, width: 100, height: 100))

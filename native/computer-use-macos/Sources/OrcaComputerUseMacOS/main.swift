@@ -871,7 +871,14 @@ final class Provider {
             return (try currentSnapshot(params: params), preRaise)
         }
         return try CaptureTargetGate.raiseVerified(
-            resolveWithoutRaising: { try unraisedWindowId(params) },
+            resolveWithoutRaising: {
+                do {
+                    return try unraisedWindowId(params)
+                } catch let error as ProviderError where ["app_not_found", "window_not_found"].contains(error.code) {
+                    // The capture's ID is spent: a closed target reads as a changed screen, like every other case.
+                    throw ProviderError.coded("stale_capture", "\(error.message); the capture no longer matches, so nothing was raised or sent. Observe again and use the new captureId")
+                }
+            },
             verify: { try precheckCapture(capture, target: $0, params: params, pointKeys: pointKeys) },
             raise: { target in
                 var pinned = params
@@ -1344,6 +1351,7 @@ final class Provider {
         // before the last move and before the release, since the drag itself can open a sheet or a drop target.
         if let baseline { try requireCaptureCurrent(baseline, snapshot: snapshot, points: [start, end]) }
         var dragProblem: String?
+        let foreground = isForegroundRequest(params)
         let stillCurrent: (PointerCheckpoint) -> Bool = { checkpoint in
             guard let baseline else { return true }
             // While the button is down the drag image is a window of its own.
@@ -1351,12 +1359,23 @@ final class Provider {
                 ? ([start, end], [])
                 : ([end], [Int(CGWindowLevelForKey(.draggingWindow))])
             dragProblem = captureProblem(baseline, target: snapshot.windowId, points: points, ignoringLayers: layers)
+            // Foreground events go to whatever window is under the pointer: the drop point must show the target
+            // itself, not a floating window that was already there (and that the screenshot may have left out).
+            if dragProblem == nil, foreground, let current = onScreenCaptureWindows(),
+               let cover = CaptureCoverCheck.anyCover(current: current, target: snapshot.windowId, point: end, ignoringPid: getpid(), ignoringLayers: layers) {
+                dragProblem = "window \(cover) lies over the destination, so a foreground drop would land in it"
+            }
             return dragProblem == nil
         }
         let finish: DragFinish
-        if isForegroundRequest(params) {
+        if foreground {
             try requireTargetWindowFocused(snapshot, restoreWindowRequested: true)
-            finish = try Input.drag(from: start, to: end, targetWindow: snapshot, stillCurrent: stillCurrent)
+            do {
+                finish = try Input.drag(from: start, to: end, targetWindow: snapshot, stillCurrent: stillCurrent)
+            } catch SyntheticMouseClickDelivery.FenceFailure.captureChanged {
+                // Focus moved because the screen changed (a popover under the pointer); the button never went down.
+                finish = .notStarted
+            }
         } else {
             finish = try withTransportErrors {
                 try BackgroundInputTransport.drag(backgroundTarget(snapshot), from: start, to: end, stillCurrent: stillCurrent)

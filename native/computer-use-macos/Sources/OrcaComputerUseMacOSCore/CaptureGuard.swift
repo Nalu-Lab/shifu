@@ -210,6 +210,16 @@ public enum CaptureCoverCheck {
         return .unchanged
     }
 
+    /// For input routed by screen position (foreground HID events): the first window that lies over `point` above
+    /// the target now, whether or not it was there at capture. A floating window the screenshot left out would
+    /// otherwise receive a foreground drop. Nil when the target is gone too (the cover check reports that).
+    public static func anyCover(current: [CaptureWindow], target: UInt32, point: CGPoint, ignoringPid: Int32? = nil, ignoringLayers: Set<Int> = []) -> UInt32? {
+        guard let index = current.firstIndex(where: { $0.id == target }) else { return nil }
+        return current[..<index].first {
+            counts($0, ignoringPid: ignoringPid, ignoringLayers: ignoringLayers) && $0.frame.contains(point)
+        }?.id
+    }
+
     private static func counts(_ window: CaptureWindow, ignoringPid: Int32?, ignoringLayers: Set<Int>) -> Bool {
         window.alpha > 0.01 && window.pid != ignoringPid && !ignoringLayers.contains(window.layer)
     }

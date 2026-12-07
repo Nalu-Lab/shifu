@@ -80,10 +80,10 @@ public enum SyntheticMouseClickDelivery {
         pause: (UInt32) -> Void,
         stillCurrent: () -> Bool = { true }
     ) throws {
-        try requireRecipient(target, currentObservation: currentObservation)
+        try requireRecipient(target, currentObservation: currentObservation, stillCurrent: stillCurrent)
         post(move)
         pause(interEventPauseMicroseconds)
-        try requireRecipient(target, currentObservation: currentObservation)
+        try requireRecipient(target, currentObservation: currentObservation, stillCurrent: stillCurrent)
         // After the move and its pause, immediately before the wheel: the window may have moved under the point.
         guard stillCurrent() else { throw FenceFailure.captureChanged(deliveredPresses: 0) }
         post(wheel)
@@ -106,9 +106,9 @@ public enum SyntheticMouseClickDelivery {
         stopUp: Event? = nil,
         stillCurrent: (PointerCheckpoint) -> Bool = { _ in true }
     ) throws -> DragFinish {
-        try requireRecipient(target, currentObservation: currentObservation)
+        try requireRecipient(target, currentObservation: currentObservation) { stillCurrent(.beforePress) }
         post(move)
-        try requireRecipient(target, currentObservation: currentObservation)
+        try requireRecipient(target, currentObservation: currentObservation) { stillCurrent(.beforePress) }
         guard stillCurrent(.beforePress) else { return .notStarted }
         post(down)
         pause(interEventPauseMicroseconds)
@@ -126,9 +126,14 @@ public enum SyntheticMouseClickDelivery {
         return changed ? .releasedAfterChange : .atDestination
     }
 
-    private static func requireRecipient(_ target: Recipient, currentObservation: () -> RecipientObservation) throws {
+    /// A capture that no longer matches explains a focus change better (a sheet or popover opened), so it is asked
+    /// first and its error wins.
+    private static func requireRecipient(
+        _ target: Recipient, currentObservation: () -> RecipientObservation, stillCurrent: () -> Bool = { true }
+    ) throws {
         let observation = currentObservation()
         guard observation == .focused(target) else {
+            if !stillCurrent() { throw FenceFailure.captureChanged(deliveredPresses: 0) }
             throw FenceFailure.recipientChanged(expected: target, actual: observation.recipient, deliveredPresses: 0)
         }
     }
