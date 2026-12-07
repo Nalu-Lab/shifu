@@ -499,15 +499,24 @@ fn other_lead(home: &std::path::Path, name: &str) -> Option<String> {
 fn tell_lead_joined(home: &std::path::Path, name: &str) -> Res<()> {
     let Some(lead) = other_lead(home, name) else { return Ok(()) };
     let Some(record) = agent::load(&lead)? else { return Ok(()) };
-    if !matches!(record.kind, agent::Kind::Claude | agent::Kind::Codex) || record.status == Status::Exited {
+    queue_joined(home, name, &record)
+}
+
+/// Queues the "`name` just joined" note for the lead `record`, when it can take one now.
+fn queue_joined(home: &std::path::Path, name: &str, record: &Agent) -> Res<()> {
+    // As `taskgoals::can_queue`: a busy or starting lead would refuse the note, so it is not offered one.
+    let free = matches!(record.status, Status::Running | Status::Idle | Status::NeedsReply);
+    if !matches!(record.kind, agent::Kind::Claude | agent::Kind::Codex) || !free || record.session_id.is_none() {
         return Ok(());
     }
     let note = crate::trf!(
         "`{name}` 刚加入你带的这个任务，会向你汇报：用 shifu read {name} 看它的进展，用 shifu tell 交代事。",
         "`{name}` just joined the task you lead and will report to you: check on it with shifu read {name}, and hand it work with shifu tell.",
     );
-    let id = format!("lead-{name}-{}", now_secs());
-    crate::inbox::enqueue(home, &record, &id, &note, None, None).map(|_| ())
+    // A message id takes only letters, digits, `_` and `-`; a conversation's name may have a dot or be long.
+    let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_nanos();
+    let id = format!("lead-{stamp}");
+    crate::inbox::enqueue(home, record, &id, &note, None, None).map(|_| ())
 }
 
 /// Who leads the task, for a task of several conversations (#355): the lead is told it leads; the others are told
@@ -616,6 +625,19 @@ mod tests {
         // Whom a newly started conversation's lead is: told that it joined (`tell_lead_joined`); none for the lead.
         assert_eq!(other_lead(&home, "codex-b").as_deref(), Some("kimi-c"));
         assert_eq!((other_lead(&home, "kimi-c"), other_lead(&home, "solo")), (None, None));
+        // The lead's note is queued under an id the inbox takes, whatever the joining conversation is called;
+        // a lead that is busy is not offered one.
+        let mut lead = agent(Status::Idle);
+        lead.name = "claude-a".into();
+        lead.session_id = Some("s-1".into());
+        queue_joined(&home, "claude-nalu-lab.com-with-a-rather-long-project-folder-name-0123456789-0123456789", &lead).unwrap();
+        let queued = std::fs::read_dir(home.join("inbox").join("claude-a")).unwrap().filter_map(Result::ok)
+            .filter(|e| e.path().extension().is_some_and(|x| x == "json")).count();
+        assert_eq!(queued, 1);
+        lead.status = Status::NeedsApproval;
+        queue_joined(&home, "codex-b", &lead).unwrap();
+        assert_eq!(std::fs::read_dir(home.join("inbox").join("claude-a")).unwrap().filter_map(Result::ok)
+            .filter(|e| e.path().extension().is_some_and(|x| x == "json")).count(), 1);
         // A goal file that cannot be read still leaves the lead and the sign-off line in the note.
         std::fs::create_dir_all(home.join("goals").join("t-1.md")).unwrap();
         let unreadable = task_note(&home, "codex-b").unwrap().unwrap();

@@ -26,7 +26,7 @@ function leadItem(name: string, makeLead: (() => void) | undefined): MenuItem[] 
   const task = makeLead && taskOfAgent(getTasks(), name);
   if (!task || taskAgents(task, getAgents()).length < 2) return [];
   if (taskLead(task, getAgents(), getAgentOrder()[task.id])?.name === name) return [];
-  return [{ label: tr("设为组长", "Make Lead"), hint: tr("其他对话向它汇报，会通知它们", "The others report to it; they are told"), run: makeLead! }];
+  return [{ label: tr("设为组长", "Make Lead"), hint: tr("其他对话向它汇报；能收消息的 Claude、Codex 对话会收到通知", "The others report to it; Claude and Codex conversations that can take a message are told"), run: makeLead! }];
 }
 
 /** A working agent takes two clicks to end; putting a panel away never ends it. */
