@@ -182,3 +182,28 @@ fn an_app_conversations_session_gives_its_token_to_the_agent_alone() {
     assert!(!env.contains("SHIFU_COMPUTER_TOKEN"), "{env}");
     no_token_files(&home);
 }
+
+/// `shifu _with-token` takes only a launch-token ID: given a path to someone's file, it refuses to start and leaves
+/// the file alone.
+#[test]
+fn the_launch_wrapper_never_deletes_a_file_it_is_pointed_at() {
+    let dir = std::env::temp_dir().join(format!("shifu-with-token-victim-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(dir.join("home")).unwrap();
+    let victim = dir.join("important.txt");
+    fs::write(&victim, "keep me").unwrap();
+    let ran = dir.join("ran");
+    for named in [victim.to_str().unwrap(), "../important.txt"] {
+        let out = Command::new(env!("CARGO_BIN_EXE_shifu")).env("SHIFU_HOME", dir.join("home")).env_remove("SHIFU_COMPUTER_TOKEN")
+            .args(["_with-token", named, &format!("touch '{}'", ran.display())]).output().unwrap();
+        assert!(!out.status.success(), "{named}");
+        assert_eq!(fs::read_to_string(&victim).unwrap(), "keep me");
+        assert!(!ran.exists(), "the command ran for {named}");
+    }
+    // A missing secret (another Shifu home) starts the agent without one.
+    let out = Command::new(env!("CARGO_BIN_EXE_shifu")).env("SHIFU_HOME", dir.join("home")).env_remove("SHIFU_COMPUTER_TOKEN")
+        .args(["_with-token", "0123456789abcdef", &format!("printenv SHIFU_COMPUTER_TOKEN; touch '{}'", ran.display())]).output().unwrap();
+    assert!(ran.exists(), "{}", String::from_utf8_lossy(&out.stderr));
+    assert!(out.stdout.is_empty());
+    let _ = fs::remove_dir_all(&dir);
+}

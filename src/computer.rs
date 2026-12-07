@@ -19,51 +19,94 @@ pub(crate) mod foreground;
 /// The environment variable that holds a conversation's computer-use launch secret.
 pub const LAUNCH_TOKEN_ENV: &str = "SHIFU_COMPUTER_TOKEN";
 
-/// The internal subcommand that starts an agent with its launch secret: `shifu _with-token <file> <launch>`.
+/// The internal subcommand that starts an agent with its launch secret: `shifu _with-token <id> <launch>`.
 pub const WITH_TOKEN: &str = "_with-token";
+
+/// Where the one-shot launch secrets wait for their agent: `<home>/launch-tokens`, 0700.
+fn launch_token_dir(home: &std::path::Path) -> std::path::PathBuf { home.join("launch-tokens") }
 
 /// `launch` (a shell command, as tmux runs it) wrapped so the agent starts with a fresh launch secret in its own
 /// environment: the secret goes into a one-shot private file that `shifu _with-token` reads and deletes before it
 /// runs `launch` with `SHIFU_COMPUTER_TOKEN` set. It never passes through tmux (not its session or global
-/// environment, not an argument), so only the agent and what it starts have it, not other panes. Returns the
-/// command and the file, which the caller deletes if the launch fails; when no secret could be made, `launch` as it
-/// is (that conversation simply cannot ask for a grant).
+/// environment, not an argument: the command names only the file's generated ID), so only the agent and what it
+/// starts have it, not other panes. Returns the command and the file, which the caller deletes if the launch fails;
+/// when no secret could be made, `launch` as it is (that conversation simply cannot ask for a grant).
 pub fn with_launch_token(shifu: &str, launch: &str) -> (String, Option<std::path::PathBuf>) {
     match write_launch_token(&crate::agent::shifu_home()) {
-        Some(file) => (format!("{} {WITH_TOKEN} {} {}", crate::launch::sh_quote(shifu), crate::launch::sh_quote(&file.to_string_lossy()),
-            crate::launch::sh_quote(launch)), Some(file)),
+        Some((id, file)) => (format!("{} {WITH_TOKEN} {id} {}", crate::launch::sh_quote(shifu), crate::launch::sh_quote(launch)), Some(file)),
         None => (launch.to_string(), None),
     }
 }
 
-/// Writes a fresh secret to a new 0600 file in `<home>/launch-tokens` (0700).
-fn write_launch_token(home: &std::path::Path) -> Option<std::path::PathBuf> {
+/// A launch secret file's ID: 16 lowercase hex digits, as `write_launch_token` makes them.
+fn launch_token_id(id: &str) -> bool { id.len() == 16 && id.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) }
+
+/// Writes a fresh secret to a new 0600 file in the launch-token folder; its ID and path.
+fn write_launch_token(home: &std::path::Path) -> Option<(String, std::path::PathBuf)> {
     use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
     let mut random = [0u8; 40];
     std::fs::File::open("/dev/urandom").and_then(|mut f| f.read_exact(&mut random)).ok()?;
     let hex = |bytes: &[u8]| bytes.iter().map(|b| format!("{b:02x}")).collect::<String>();
-    let dir = home.join("launch-tokens");
+    let dir = launch_token_dir(home);
     std::fs::DirBuilder::new().recursive(true).mode(0o700).create(&dir).ok()?;
     std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).ok()?;
-    let file = dir.join(hex(&random[32..]));
-    let mut out = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&file).ok()?;
+    let id = hex(&random[32..]);
+    let file = dir.join(&id);
+    let mut out = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).custom_flags(libc::O_NOFOLLOW).open(&file).ok()?;
     std::io::Write::write_all(&mut out, hex(&random[..32]).as_bytes()).ok()?;
-    Some(file)
+    Some((id, file))
 }
 
-/// `shifu _with-token <file> <launch>`: reads the launch secret from `file` and deletes it, then replaces this
-/// process with the person's shell running `launch`, the secret in its environment. A missing or bad file starts the
-/// agent without one.
+/// Takes the launch secret `id` from `home`'s launch-token folder: reads it and deletes that one file. Only a
+/// generated ID is accepted, resolved inside the folder (which must be this user's, 0700, not a link); the file must
+/// be a regular file of this user's, 0600, one link, not a link itself, holding 64 hex digits, and is deleted only
+/// if it is still the file that was read. Anything else is refused and nothing is deleted. `Ok(None)` when there is
+/// no such file (already taken, or another Shifu home).
+fn take_launch_token(home: &std::path::Path, id: &str) -> Result<Option<String>, String> {
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+    if !launch_token_id(id) { return Err(format!("not a launch token ID: {id:?}")); }
+    let me = unsafe { libc::geteuid() };
+    let dir = launch_token_dir(home);
+    let folder = match std::fs::symlink_metadata(&dir) {
+        Ok(m) => m,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(format!("{}: {e}", dir.display())),
+    };
+    if !folder.is_dir() || folder.uid() != me || folder.mode() & 0o077 != 0 {
+        return Err(format!("{} is not a private folder of this user's", dir.display()));
+    }
+    let path = dir.join(id);
+    let mut file = match std::fs::OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK).open(&path) {
+        Ok(f) => f,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(format!("{}: {e}", path.display())),
+    };
+    let opened = file.metadata().map_err(|e| e.to_string())?;
+    if !opened.is_file() || opened.uid() != me || opened.mode() & 0o777 != 0o600 || opened.nlink() != 1 || opened.len() != 64 {
+        return Err(format!("{} is not a launch token", path.display()));
+    }
+    let mut token = String::new();
+    file.read_to_string(&mut token).map_err(|e| e.to_string())?;
+    if token.len() != 64 || !token.bytes().all(|b| b.is_ascii_hexdigit()) { return Err(format!("{} is not a launch token", path.display())); }
+    // Still the file that was read (nothing swapped in under the name since): then that one is deleted.
+    let now = std::fs::symlink_metadata(&path).map_err(|e| e.to_string())?;
+    if now.dev() != opened.dev() || now.ino() != opened.ino() { return Err(format!("{} changed while it was read", path.display())); }
+    std::fs::remove_file(&path).map_err(|e| e.to_string())?;
+    Ok(Some(token))
+}
+
+/// `shifu _with-token <id> <launch>`: takes the launch secret `id` (`take_launch_token`), then replaces this process
+/// with the person's shell running `launch`, the secret in its environment. A secret that is not there (another Shifu
+/// home) starts the agent without one; anything that is not a launch secret of this user's refuses to start.
 pub fn run_with_token(args: &[String]) -> Result<(), String> {
     use std::os::unix::process::CommandExt;
-    let [file, launch] = args else { return Err(format!("usage: shifu {WITH_TOKEN} <file> <command>")) };
-    let token = std::fs::read(file).ok().filter(|bytes| bytes.len() == 64 && bytes.iter().all(u8::is_ascii_hexdigit));
-    let _ = std::fs::remove_file(file);
+    let [id, launch] = args else { return Err(format!("usage: shifu {WITH_TOKEN} <id> <command>")) };
+    let token = take_launch_token(&crate::agent::shifu_home(), id)?;
     let shell = std::env::var("SHELL").ok().filter(|s| s.starts_with('/')).unwrap_or_else(|| "/bin/sh".into());
     let mut command = std::process::Command::new(shell);
     command.arg("-c").arg(launch);
     match token {
-        Some(token) => { command.env(LAUNCH_TOKEN_ENV, String::from_utf8_lossy(&token).as_ref()); }
+        Some(token) => { command.env(LAUNCH_TOKEN_ENV, token); }
         None => { command.env_remove(LAUNCH_TOKEN_ENV); }
     }
     Err(command.exec().to_string())
@@ -569,6 +612,51 @@ pub fn request(args: &[String], namespace: &str) -> Result<Value, String> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_launch_token_is_taken_only_from_its_own_private_file() {
+        use std::os::unix::fs::PermissionsExt;
+        let home = std::env::temp_dir().join(format!("shifu-launch-ids-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&home);
+        std::fs::create_dir_all(&home).unwrap();
+        // Something of the person's that must never be touched.
+        let victim = home.join("notes.txt");
+        std::fs::write(&victim, "keep me").unwrap();
+        let (id, file) = write_launch_token(&home).unwrap();
+        assert!(launch_token_id(&id));
+        let wrapped = with_launch_token("/bin/shifu", "codex");
+        assert!(!wrapped.0.contains("launch-tokens"), "the command names an ID, not a path: {}", wrapped.0);
+        if let Some(other) = wrapped.1 { let _ = std::fs::remove_file(other); }
+        // A path, a relative name or any other word is refused before anything is opened.
+        for bad in [victim.to_str().unwrap(), "../notes.txt", "notes.txt", "", "0123456789ABCDEF", "0123456789abcde", "0123456789abcdef0"] {
+            assert!(take_launch_token(&home, bad).is_err(), "{bad:?}");
+        }
+        // A link with a valid ID to the person's file, a file that is too open, or one with other contents: refused,
+        // and both stay.
+        let dir = launch_token_dir(&home);
+        std::os::unix::fs::symlink(&victim, dir.join("00000000000000aa")).unwrap();
+        assert!(take_launch_token(&home, "00000000000000aa").is_err());
+        std::fs::write(dir.join("00000000000000bb"), "a".repeat(64)).unwrap();
+        std::fs::set_permissions(dir.join("00000000000000bb"), std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(take_launch_token(&home, "00000000000000bb").is_err());
+        std::fs::write(dir.join("00000000000000cc"), "not a token").unwrap();
+        std::fs::set_permissions(dir.join("00000000000000cc"), std::fs::Permissions::from_mode(0o600)).unwrap();
+        assert!(take_launch_token(&home, "00000000000000cc").is_err());
+        assert_eq!(std::fs::read_to_string(&victim).unwrap(), "keep me");
+        for kept in ["00000000000000aa", "00000000000000bb", "00000000000000cc"] { assert!(dir.join(kept).symlink_metadata().is_ok(), "{kept}"); }
+        // The real one: read once and gone; a second take finds nothing.
+        let token = take_launch_token(&home, &id).unwrap().expect("the secret");
+        assert!(token.len() == 64 && token.bytes().all(|b| b.is_ascii_hexdigit()));
+        assert!(!file.exists());
+        assert_eq!(take_launch_token(&home, &id), Ok(None));
+        // A folder that is not private is not trusted.
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let (again, _) = write_launch_token(&home).unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(take_launch_token(&home, &again).is_err());
+        assert!(dir.join(&again).exists());
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
     use super::*;
     fn args(words: &[&str]) -> Vec<String> { words.iter().map(|s| s.to_string()).collect() }
 
