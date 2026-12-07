@@ -311,7 +311,7 @@ export function underlinedFileLinks(text: string, cells: readonly Placed[], sour
       links.push(pathCandidates(targets[0].target).map((path) => ({ ...targets[0], target: path, start, end })));
     } else if (targets.length > 1) {
       const files = targets.map((target) => pathCandidates(target.target));
-      // The title is clickable if any spelling of any menu entry exists.
+      // The file menu resolves these spellings when the title is clicked.
       links.push(files.flat().map((target) => ({ kind: "path", target, start, end, files })));
     }
     start = end - 1;
