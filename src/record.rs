@@ -147,7 +147,10 @@ fn messages(home: &Path, members: &Members) -> Res<Vec<Event>> {
             let Ok(text) = std::fs::read_to_string(&path) else { continue };
             let Ok(message) = serde_json::from_str::<Message>(&text) else { continue };
             // Whether it is the task's is told from what was typed; only then is a long one's whole text read.
-            let sender = message.from.clone().or_else(|| said(&message.text).and_then(|s| s.from));
+            // An older long message keeps only a short start of its text; its sender is then read from the whole.
+            let sender = message.from.clone()
+                .or_else(|| said(&message.text).and_then(|s| s.from))
+                .or_else(|| message.full_text.as_deref().and_then(read_start).and_then(|t| said(&t).and_then(|s| s.from)));
             if !(members.got(&message.agent, message.agent_created_at) || members.was(sender.as_deref(), message.created_at)) {
                 continue;
             }
@@ -399,6 +402,15 @@ mod tests {
         let old = std::time::UNIX_EPOCH + std::time::Duration::from_secs(30);
         std::fs::File::options().write(true).open(home.join("asks/ask-2.reply")).unwrap().set_modified(old).unwrap();
         assert_eq!(events(&home, "t-1", &members).unwrap().len(), 4);
+        // An older question from claude-b to an outsider whose stored text was cut before the asker's marker: its
+        // sender is read from the whole text.
+        let cut = serde_json::json!({"id": "tell-6", "agent": "outsider", "session_id": null, "pane": "%1", "cwd": "/w",
+            "agent_created_at": 1, "created_at": 50, "text": "(claude-b（A very long title that goes on… (full text: /x)", "phase": "received",
+            "reason": null, "full_text": home.join("inbox/outsider/full/tell-6.md")}).to_string();
+        write("inbox/outsider/full/tell-6.md", "(claude-b（A very long title that goes on and on） asks you, id ask-9-9) which build?\n\nWhen…");
+        write("inbox/outsider/tell-6.json", &cut);
+        let got = events(&home, "t-1", &members).unwrap();
+        assert_eq!((got.len(), got.last().map(|e| (e.kind, e.text.as_str()))), (5, Some((Kind::Asked, "which build?"))));
         let _ = std::fs::remove_dir_all(&home);
     }
 }
