@@ -47,7 +47,7 @@ Release pull requests follow [docs/RELEASING.md](docs/RELEASING.md) and the same
 
 A release is claimed like an issue: the agent preparing it comments `Releasing <version>: <session> on <Mac>` on the release pull request. While it is claimed, nobody else merges into `main`, pushes or moves the release tag; fixes for the next release wait.
 
-- The claim ends with a comment on the same pull request: `Released <version>` once the draft is published and the update feed offers it (the feed moves only after Eddie approves the `update-feed` run; agents never approve it), or `Release <version> cancelled` when it is abandoned (a broken draft is deleted with its tag, see [docs/RELEASING.md](docs/RELEASING.md)).
+- The claim ends with a comment on the same pull request: `Released <version>` once the draft is published and the update feed offers it (the feed moves only after the `update-feed` run is approved: by Eddie, or by the session finishing a release he already approved), or `Release <version> cancelled` when it is abandoned (a broken draft is deleted with its tag, see [docs/RELEASING.md](docs/RELEASING.md)).
 - If the claimant stops answering, only Eddie ends the claim or hands it to another agent, by saying so on that pull request.
 - A tag pushed again starts another build of the same tag, and two builds can race to create its draft (0.4.12's first build was cancelled when its tag moved). Whoever pushes the tag again first confirms the earlier run of that tag has finished or been cancelled (`gh run list --workflow release.yml --branch <tag>`), and cancels it if not.
 
@@ -67,6 +67,10 @@ Bugs are labelled so that fixing them does not become a loop of audits, fixes an
 - An issue that lists several findings takes the level of its highest one.
 - A test that fails in CI with no fault in the code is `P3` while a rerun passes, and `P1` once it keeps pull requests from merging.
 - A reviewer's non-blocking note stays in its pull request. It is filed only if it is `P0` or `P1`.
+- A review ranks every finding with these levels. Only `P0` and `P1` findings block a merge: once none is left, the
+  review ends `Verdict: ready to merge` and lists the rest, which the author fixes only if already changing that code.
+- Open pull requests and issues are ranked the same way whenever they are triaged; finishing the `P0` and `P1` ones
+  is the bar, not clearing the list.
 - Only `P0` and `P1` are picked up as soon as they are filed. `P2` waits for a batch; `P3` waits for a reason to be in that code.
 - An audit is filed as one issue with a list, not one issue per finding, until a finding is reproduced.
 - A release goes out when no `P0` or `P1` is open against it. Open `P2` and `P3` issues do not hold it.
