@@ -43,6 +43,9 @@ struct Message {
     created_at: u64,
     text: String,
     phase: crate::inbox::Phase,
+    /// When the conversation it went to was made: tells it from an earlier one of the same name.
+    #[serde(default)]
+    agent_created_at: u64,
     #[serde(default)]
     from: Option<String>,
     /// A long message's whole text, which `text` only points at.
@@ -58,11 +61,50 @@ struct AskFile {
     target_title: String,
 }
 
-/// Every event of the task whose conversations are `members`, oldest first.
-pub fn events(home: &Path, task_id: &str, members: &[String]) -> Res<Vec<Event>> {
-    let member = |name: &Option<String>| name.as_ref().is_some_and(|n| members.iter().any(|m| m == n));
-    let mut out = messages(home)?.into_iter().filter(|e| member(&e.from) || member(&e.to)).collect::<Vec<_>>();
-    out.extend(answers(home)?.into_iter().filter(|e| member(&e.from) || member(&e.to)));
+/// A task's conversations and when each was made. A conversation's name goes to the next new one in its folder once
+/// it is gone (`agent::make_name`), and its messages stay behind; only what the current one sent or got belongs.
+struct Members(Vec<(String, Option<u64>)>);
+
+impl Members {
+    fn read(home: &Path, names: &[String]) -> Self {
+        #[derive(Deserialize)]
+        struct Made { created_at: u64 }
+        Members(names.iter().map(|name| {
+            let made = std::fs::read_to_string(home.join("agents").join(format!("{name}.json"))).ok()
+                .and_then(|t| serde_json::from_str::<Made>(&t).ok()).map(|m| m.created_at);
+            (name.clone(), made)
+        }).collect())
+    }
+
+    /// When member `name` was made: `Some(None)` when its record is gone, `None` when it is not a member.
+    fn made(&self, name: &str) -> Option<Option<u64>> {
+        self.0.iter().find(|(n, _)| n == name).map(|(_, made)| *made)
+    }
+
+    /// `name` is one of the task's conversations and already existed at `at`.
+    fn was(&self, name: Option<&str>, at: u64) -> bool {
+        match name.and_then(|n| self.made(n)) {
+            Some(Some(made)) => at >= made,
+            Some(None) => true,
+            None => false,
+        }
+    }
+
+    /// A message went to the member that is there now, not to an earlier one of the same name.
+    fn got(&self, name: &str, agent_created_at: u64) -> bool {
+        match self.made(name) {
+            Some(Some(made)) => agent_created_at == 0 || agent_created_at == made,
+            Some(None) => true,
+            None => false,
+        }
+    }
+}
+
+/// Every event of the task whose conversations are `names`, oldest first.
+pub fn events(home: &Path, task_id: &str, names: &[String]) -> Res<Vec<Event>> {
+    let members = Members::read(home, names);
+    let mut out = messages(home, &members)?;
+    out.extend(answers(home)?.into_iter().filter(|e| members.was(e.from.as_deref(), e.at) || members.was(e.to.as_deref(), e.at)));
     for row in crate::sign::signed(home, task_id)? {
         out.push(Event {
             at: row.at,
@@ -94,7 +136,7 @@ pub fn task_events(home: &Path, task_id: &str, limit: usize) -> Res<Vec<Event>> 
 
 /// The messages conversations sent each other. Shifu's own notes (a task's goal, its lead) and late answers (they
 /// are in the record from their reply file) are left out, and so is a message cancelled before it went in.
-fn messages(home: &Path) -> Res<Vec<Event>> {
+fn messages(home: &Path, members: &Members) -> Res<Vec<Event>> {
     let mut out = Vec::new();
     let Ok(dirs) = std::fs::read_dir(home.join("inbox")) else { return Ok(out) };
     for dir in dirs.flatten() {
@@ -104,6 +146,11 @@ fn messages(home: &Path) -> Res<Vec<Event>> {
             if path.extension().is_none_or(|x| x != "json") { continue; }
             let Ok(text) = std::fs::read_to_string(&path) else { continue };
             let Ok(message) = serde_json::from_str::<Message>(&text) else { continue };
+            // Whether it is the task's is told from what was typed; only then is a long one's whole text read.
+            let sender = message.from.clone().or_else(|| said(&message.text).and_then(|s| s.from));
+            if !(members.got(&message.agent, message.agent_created_at) || members.was(sender.as_deref(), message.created_at)) {
+                continue;
+            }
             if let Some(event) = message_event(message) { out.push(event); }
         }
     }
@@ -144,17 +191,16 @@ fn said(text: &str) -> Option<Said<'_>> {
     if let Some(rest) = text.strip_prefix("(from ") && let Some(end) = rest.find(") ") {
         return Some(Said { from: Some(rest[..end].to_string()), asked: false, text: &rest[end + 2..] });
     }
-    if let Some(rest) = text.strip_prefix('(') && let Some(end) = rest.find(')') && let Some(who) = rest[..end].split_once(" asks you, id ask-") {
-        return Some(Said { from: Some(name_of(who.0)), asked: true, text: rest[end + 1..].trim_start() });
+    if let Some(rest) = text.strip_prefix('（') && let Some(end) = rest.find('）') && let Some(who) = rest[..end].strip_suffix("转来") {
+        return Some(Said { from: Some(who.to_string()), asked: false, text: &rest[end + '）'.len_utf8()..] });
     }
-    if let Some(rest) = text.strip_prefix('（') && let Some(end) = rest.find('）') {
-        let head = &rest[..end];
-        let body = &rest[end + '）'.len_utf8()..];
-        if let Some(who) = head.strip_suffix("转来") {
-            return Some(Said { from: Some(who.to_string()), asked: false, text: body });
-        }
-        if let Some((who, _)) = head.split_once("问你，编号 ask-") {
-            return Some(Said { from: Some(name_of(who)), asked: true, text: body });
+    // A question: the asker may be shown as "name（title）" and a title may hold brackets, so the marker is found
+    // first (in the opening line, near the start) and then the closing bracket after it.
+    for (open, marker, close) in [('(', " asks you, id ask-", ')'), ('（', "问你，编号 ask-", '）')] {
+        if let Some(rest) = text.strip_prefix(open) && let Some(at) = rest.find(marker)
+            && at < 600 && !rest[..at].contains('\n') && let Some(end) = rest[at..].find(close) {
+            let body = &rest[at + end + close.len_utf8()..];
+            return Some(Said { from: Some(name_of(&rest[..at])), asked: true, text: body.trim_start() });
         }
     }
     Some(Said { from: None, asked: false, text })
@@ -180,7 +226,7 @@ fn answers(home: &Path) -> Res<Vec<Event>> {
     for file in files.flatten() {
         let path = file.path();
         if path.extension().is_none_or(|x| x != "reply") { continue; }
-        let (Ok(answer), Ok(meta)) = (std::fs::read_to_string(&path), file.metadata()) else { continue };
+        let (Some(answer), Ok(meta)) = (read_start(&path), file.metadata()) else { continue };
         let Ok(ask) = std::fs::read_to_string(path.with_extension("json")) else { continue };
         let Ok(ask) = serde_json::from_str::<AskFile>(&ask) else { continue };
         let at = meta.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map_or(0, |d| d.as_secs());
@@ -199,7 +245,7 @@ fn answers(home: &Path) -> Res<Vec<Event>> {
 /// The first line that says something, without a pointer to where the full text is, at most `SHOWN` characters.
 fn shorten(text: &str) -> String {
     let line = text.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or("");
-    let line = ["… (full text: ", " (full text: ", "…（全文在 ", "（全文在 "].iter()
+    let line = ["… (full text: ", " (full text: ", "…（全文在 ", "（全文在 ", "…（全文 ", "（全文 "].iter()
         .find_map(|p| line.find(p).map(|at| &line[..at])).unwrap_or(line).trim_end();
     if line.chars().count() <= SHOWN { line.to_string() } else { format!("{}…", line.chars().take(SHOWN).collect::<String>()) }
 }
@@ -278,12 +324,17 @@ mod tests {
         assert_eq!(said("(claude-b（Docs） asks you, id ask-1-2) which branch?\n\nWhen you have…"),
             Some((Some("claude-b".into()), true, "which branch?\n\nWhen you have…".into())));
         assert_eq!(said("（claude-b问你，编号 ask-1-2）哪个分支？"), Some((Some("claude-b".into()), true, "哪个分支？".into())));
+        // An asker with a title, in either language, even one with brackets of its own.
+        assert_eq!(said("（codex-a（Docs）问你，编号 ask-1-2）哪个分支？"), Some((Some("codex-a".into()), true, "哪个分支？".into())));
+        assert_eq!(said("(codex-a（Fix login (OAuth)） asks you, id ask-1-2) which branch?"), Some((Some("codex-a".into()), true, "which branch?".into())));
+        // A forwarded message that mentions a question id later on is still a forwarded message.
+        assert_eq!(said("（codex-a转来）上次（问你，编号 ask-1）的事"), Some((Some("codex-a".into()), false, "上次（问你，编号 ask-1）的事".into())));
         assert_eq!(said("plain note"), Some((None, false, "plain note".into())));
         // A late answer is in the record from its reply file instead.
         assert!(said("(Docs answers your question \"which branch?\") main").is_none());
         assert!(said("（Docs回复你之前的提问「哪个分支」）main").is_none());
         let m = Message { id: "tell-1".into(), agent: "claude-b".into(), created_at: 5, text: "(from Code-reviewer2) ok".into(),
-            phase: crate::inbox::Phase::Received, from: Some("codex-a".into()), full_text: None };
+            phase: crate::inbox::Phase::Received, agent_created_at: 1, from: Some("codex-a".into()), full_text: None };
         assert_eq!(message_event(m).unwrap().from.as_deref(), Some("codex-a"));
     }
 
@@ -292,6 +343,7 @@ mod tests {
         assert_eq!(shorten("\n  first line\nsecond"), "first line");
         assert_eq!(shorten("Re-review on #195… (full text: /h/inbox/x.md; read it first)"), "Re-review on #195");
         assert_eq!(shorten("复审 #195…（全文在 /h/inbox/x.md，先读完再处理）"), "复审 #195");
+        assert_eq!(shorten("复审 #195…（全文 /h/inbox/x.md）"), "复审 #195");
         assert_eq!(shorten(&"字".repeat(200)).chars().count(), SHOWN + 1);
     }
 
@@ -332,6 +384,21 @@ mod tests {
         assert_eq!(brief[3], (Kind::Answered, Some("codex-a"), Some("claude-b"), "yes, main"));
         assert_eq!(got.len(), 4);
         assert_eq!(got[0].commit.as_deref(), Some("abcdef1"));
+
+        // codex-a's name was reused by a conversation made at 35. What an outsider told the earlier codex-a (made at
+        // 1) is not this task's; what passed between the earlier one and claude-b stays, as claude-b's.
+        write("inbox/codex-a/tell-5.json", &msg("tell-5", "codex-a", 25, "(from stranger) old work", "received", None));
+        assert_eq!(events(&home, "t-1", &members).unwrap().len(), 5);
+        write("agents/codex-a.json", r#"{"created_at":35}"#);
+        let got = events(&home, "t-1", &members).unwrap();
+        assert_eq!(got.len(), 4);
+        assert!(!got.iter().any(|e| e.from.as_deref() == Some("stranger")));
+        // A question from the earlier codex-a to an outsider, answered before 35, is not this task's either.
+        write("asks/ask-2.json", r#"{"id":"ask-2","asker":"codex-a","asker_title":"codex-a","target":"outsider","target_title":"O","question":"q","pid":1}"#);
+        write("asks/ask-2.reply", "old answer");
+        let old = std::time::UNIX_EPOCH + std::time::Duration::from_secs(30);
+        std::fs::File::options().write(true).open(home.join("asks/ask-2.reply")).unwrap().set_modified(old).unwrap();
+        assert_eq!(events(&home, "t-1", &members).unwrap().len(), 4);
         let _ = std::fs::remove_dir_all(&home);
     }
 }

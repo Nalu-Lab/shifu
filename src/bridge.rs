@@ -495,7 +495,8 @@ pub fn cmd_tell(args: &[String]) -> Res<()> {
     // Only a conversation of this Shifu counts: SHIFU_ID can be inherited from elsewhere (a test, another home).
     let caller = std::env::var("SHIFU_ID").ok().filter(|n| *n != row.name && rows.iter().any(|r| r.name == *n));
     let sender = caller.clone().or_else(|| from.clone());
-    let from = from.or(caller);
+    // A message with a fixed --id keeps its text as given: re-sending that id must match what was queued before.
+    let from = if id.is_some() { from } else { from.or(caller) };
     if queued {
         let mut agent = agent::load(&row.name)?.ok_or("conversation disappeared")?;
         agent.status = row.status;
@@ -647,7 +648,8 @@ pub fn cmd_ask(args: &[String]) -> Res<()> {
     let question = rest[1..].join(" ");
     let rows = rows();
     let row = resolve(&rows, target)?;
-    let asker = std::env::var("SHIFU_ID").ok().filter(|n| !n.is_empty());
+    // As in `tell`: only a conversation of this Shifu is an asker.
+    let asker = std::env::var("SHIFU_ID").ok().filter(|n| rows.iter().any(|r| r.name == *n));
     if asker.as_deref() == Some(row.name.as_str()) {
         return Err(crate::lang::tr("不能问自己", "cannot ask yourself").into());
     }

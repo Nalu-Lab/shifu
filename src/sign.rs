@@ -129,8 +129,18 @@ pub(crate) struct TaskInfo {
 /// The task `wanted` names (its id or shown name), else the one `agent` belongs to.
 pub(crate) fn find_task(home: &Path, wanted: Option<&str>, agent: Option<&str>) -> Res<TaskInfo> {
     let list = named_tasks(home)?;
-    let task = resolve(&list, wanted, if wanted.is_some() { None } else { agent })?;
-    Ok(TaskInfo { id: task.id.clone(), name: task.name.clone(), agents: task.agents.clone() })
+    let found: Vec<&Task> = match (wanted, agent) {
+        (Some(w), _) if list.iter().any(|t| t.id == w) => list.iter().filter(|t| t.id == w).collect(),
+        (Some(w), _) => list.iter().filter(|t| t.name == w).collect(),
+        (None, Some(a)) => list.iter().filter(|t| t.agents.iter().any(|m| m == a)).collect(),
+        (None, None) => Vec::new(),
+    };
+    match found.as_slice() {
+        [task] => Ok(TaskInfo { id: task.id.clone(), name: task.name.clone(), agents: task.agents.clone() }),
+        [] if wanted.is_some() => Err(tr("没有这个任务；可以写任务名或任务 ID", "No such task; give its name or its ID").into()),
+        [] => Err(tr("这个对话不在任何任务里；写上任务名或任务 ID", "This conversation is in no task; give a task name or ID").into()),
+        _ => Err(tr("不止一个任务叫这个名字；用任务 ID", "More than one task has this name; use its ID").into()),
+    }
 }
 
 /// One sign-off for the task record: when, by whom, approved or not, what was checked, at which commit.

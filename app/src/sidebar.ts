@@ -575,7 +575,8 @@ class TaskView {
       {
         label: tr("查看记录", "Show Record"),
         hint: tr("各对话互相交代、提问、回答和签字的记录", "What its conversations told, asked, answered and signed"),
-        run: () => showRecord(this.element, id, taskLabel(this.task, getAgents())),
+        // Anchored to the task's own line, so a click on one of its conversations still closes it.
+        run: () => showRecord(this.head.hidden ? this.soloBox : this.head, id, taskLabel(this.task, getAgents())),
       },
       { label: tr("在 Finder 中显示", "Show in Finder"), run: () => this.actions.revealPath(this.task.project) },
       {
