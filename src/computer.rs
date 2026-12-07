@@ -363,6 +363,9 @@ mod tests {
             vec!["drag", "--app", "x", "--from-element-index", "1", "--to-element-index", "2", "--capture-id", "cap_1"],
             vec!["type-text", "--app", "x", "--text", "a", "--capture-id", "cap_1"],
             vec!["get-app-state", "--app", "x", "--capture-id", "cap_1"],
+            // Guarded coordinate actions run in the background only.
+            vec!["click", "--app", "x", "--x", "1", "--y", "2", "--capture-id", "cap_1", "--restore-window"],
+            vec!["drag", "--app", "x", "--from-x", "1", "--from-y", "2", "--to-x", "3", "--to-y", "4", "--capture-id", "cap_1", "--restore-window"],
         ] { assert!(request(&args(&words), "a").is_err(), "{words:?}"); }
     }
 

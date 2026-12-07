@@ -124,6 +124,12 @@ fn validate_observation(method: &str, params: &Value) -> Result<(), String> {
         if has_any(params, &["elementIndex", "fromElementIndex", "toElementIndex"]) || coordinates.iter().any(|k| params[*k].is_null()) {
             return Err(crate::lang::tr("--capture-id 只用于坐标动作，不和控件索引同用", "--capture-id is only for coordinate actions, not with element indexes").into());
         }
+        if params["restoreWindow"] == true {
+            return Err(crate::lang::tr(
+                "--capture-id 不和 --restore-window 同用：带核对的坐标动作在后台执行。要在前台操作，先把窗口拿到前台，再重新观察，然后操作",
+                "--capture-id does not go with --restore-window: guarded coordinate actions run in the background. For foreground work, raise the window first, observe again, then act",
+            ).into());
+        }
     }
     Ok(())
 }

@@ -310,28 +310,6 @@ public enum DragSequence {
     }
 }
 
-/// How --restore-window brings a window forward. A guarded action (one checked against a capture) raises only the
-/// verified running instance and its window: a bundle-wide reopen lets Launch Services pick another instance of the
-/// same app.
-public enum WindowRecoveryPlan {
-    public enum Step: Equatable {
-        case unhide
-        /// Activates this process (NSRunningApplication), not the bundle, with these options. A guarded recovery
-        /// passes none: `.activateAllWindows` would bring the app's other documents forward too.
-        case activateInstance(NSApplication.ActivationOptions)
-        /// `open -b <bundle>`: reopens whichever instance Launch Services chooses.
-        case reopenBundle
-        case raiseWindow
-    }
-
-    public static func steps(bundleId: String?, verifiedInstance: Bool) -> [Step] {
-        var steps: [Step] = [.unhide, .activateInstance(verifiedInstance ? [] : [.activateAllWindows])]
-        if bundleId != nil, !verifiedInstance { steps.append(.reopenBundle) }
-        steps.append(.raiseWindow)
-        return steps
-    }
-}
-
 /// What a foreground request borrows from the person (front app, focused window, pointer), handed back only when
 /// Shifu actually changed something. One rule for every foreground path:
 /// - `prepare()` records the person's state just before the last recipient check (it may read AX, so never between
@@ -366,15 +344,6 @@ public final class ForegroundRestoreArming<State> {
     }
 }
 
-/// A guarded foreground click is raised once, by `CaptureTargetGate` after its check. Raising it again after the tree
-/// walk could put the target back over a window the person brought forward meanwhile, and the final stacking check
-/// would then pass. Unguarded clicks keep their raise after the read.
-public enum ForegroundClickRecovery {
-    public static func raisesAfterRead(guarded: Bool) -> Bool {
-        !guarded
-    }
-}
-
 /// The order every foreground side effect follows: record the person's state, run the last recipient check, mark
 /// restoration owed, act. Nothing that reads AX or can block sits between the check and the action.
 public enum ForegroundDispatch {
@@ -388,20 +357,5 @@ public enum ForegroundDispatch {
         try check()
         arm()
         return try act()
-    }
-}
-
-/// With a capture ID, an action that would raise its window (--restore-window) first resolves the requested window
-/// without raising anything, checks it against the capture, and only then raises that verified window. On a
-/// mismatch nothing is raised: the person's front window stays where it was.
-public enum CaptureTargetGate {
-    public static func raiseVerified<T>(
-        resolveWithoutRaising: () throws -> UInt32,
-        verify: (UInt32) throws -> Void,
-        raise: (UInt32) throws -> T
-    ) throws -> T {
-        let window = try resolveWithoutRaising()
-        try verify(window)
-        return try raise(window)
     }
 }

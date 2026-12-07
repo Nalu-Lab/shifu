@@ -451,7 +451,7 @@ final class Provider {
             }
         }
         if params["restoreWindow"]?.bool == true {
-            recoverWindow(app, windowId: windowId, verifiedInstance: params[verifiedTargetKey]?.bool == true)
+            recoverWindow(app, windowId: windowId)
             inventory = windowInventory(app: app, appElement: appElement)
         }
         let namespace = snapshotNamespace(params)
@@ -842,9 +842,8 @@ final class Provider {
 
     /// The window an action's app and window selector resolve to right now, read without raising or activating
     /// anything (no recovery), so it can be checked against a capture before --restore-window raises it.
-    private func unraisedWindowId(_ params: [String: JSONValue], resolvedPid: inout pid_t?) throws -> CGWindowID {
+    private func unraisedWindowId(_ params: [String: JSONValue]) throws -> CGWindowID {
         let app = try resolveApp(try requiredString(params, "app"))
-        resolvedPid = app.pid
         let appElement = AXUIElementCreateApplication(app.pid)
         let inventory = windowInventory(app: app, appElement: appElement)
         if let windowId = try requestedWindowId(params) {
@@ -865,37 +864,29 @@ final class Provider {
             .selected.candidate.windowId
     }
 
-    /// The snapshot an action works on. With a capture ID, the requested window is resolved without raising, checked
-    /// against the capture, and only that verified window is then read (and, for --restore-window, raised); on a
-    /// mismatch nothing is raised. Without one, the stacking order before any raise is kept for element fallbacks.
+    /// The snapshot an action works on. With a capture ID (background only), the requested window is resolved, checked
+    /// against the capture, and only that window is then read. Without one, the stacking order before the single
+    /// --restore-window raise is kept for element pixel fallbacks.
     private func actionSnapshot(_ capture: CaptureRecord?, params: [String: JSONValue], pointKeys: [(String, String)]) throws -> (snapshot: Snapshot, preRaise: PreRaiseStack) {
         guard let capture else {
             // Raising the target for --restore-window can hide a window that covered an element since the last read.
             let preRaise: PreRaiseStack = isForegroundRequest(params) ? .read(onScreenCaptureWindows()) : .notRaised
             return (try currentSnapshot(params: params), preRaise)
         }
-        var verifiedPid: pid_t?
-        return try CaptureTargetGate.raiseVerified(
-            resolveWithoutRaising: {
-                do {
-                    return try unraisedWindowId(params, resolvedPid: &verifiedPid)
-                } catch let error as ProviderError where ["app_not_found", "window_not_found"].contains(error.code) {
-                    // The capture's ID is spent: a closed target reads as a changed screen, like every other case.
-                    throw ProviderError.coded("stale_capture", "\(error.message); the capture no longer matches, so nothing was raised or sent. Observe again and use the new captureId")
-                }
-            },
-            verify: { try precheckCapture(capture, target: $0, params: params, pointKeys: pointKeys) },
-            raise: { target in
-                var pinned = params
-                pinned.removeValue(forKey: "windowIndex")
-                pinned["windowId"] = .number(Double(target))
-                // The verified process too: a name can match another app by the time it is looked up again.
-                if let verifiedPid { pinned["app"] = .string("pid:\(verifiedPid)") }
-                // Recovery raises this instance and window only, never the bundle (another instance could come up).
-                pinned[verifiedTargetKey] = .bool(true)
-                return (try currentSnapshot(params: pinned), PreRaiseStack.notRaised)
-            }
-        )
+        // Guarded actions run in the background (captureId with --restore-window is refused), so nothing is raised:
+        // resolve the window, check it against the capture, then read exactly that window.
+        let target: CGWindowID
+        do {
+            target = try unraisedWindowId(params)
+        } catch let error as ProviderError where ["app_not_found", "window_not_found"].contains(error.code) {
+            // The capture's ID is spent: a closed target reads as a changed screen, like every other case.
+            throw ProviderError.coded("stale_capture", "\(error.message); the capture no longer matches, so nothing was sent. Observe again and use the new captureId")
+        }
+        try precheckCapture(capture, target: target, params: params, pointKeys: pointKeys)
+        var pinned = params
+        pinned.removeValue(forKey: "windowIndex")
+        pinned["windowId"] = .number(Double(target))
+        return (try currentSnapshot(params: pinned), .notRaised)
     }
 
     private func buildSnapshot(
@@ -1097,9 +1088,8 @@ final class Provider {
         }
         let modifiers = try KeyMap.parseModifiers(params["modifiers"]?.string)
         let foreground = isForegroundRequest(params)
-        if foreground, ForegroundClickRecovery.raisesAfterRead(guarded: capture != nil) {
-            recoverWindow(snapshot.app, windowId: snapshot.windowId, windowBounds: snapshot.windowBounds)
-        }
+        // One raise only, at the start (in currentSnapshot). Raising again after the tree walk could put the target
+        // back over a window the person brought forward meanwhile and hide it from the final stacking check.
         if let elementIndex = try optionalInteger(params, "elementIndex") {
             let record = try element(snapshot, elementIndex)
             if !foreground {
@@ -1384,7 +1374,12 @@ final class Provider {
         }
         let finish: DragFinish
         if foreground {
-            try requireTargetWindowFocused(snapshot, restoreWindowRequested: true)
+            do {
+                try requireTargetWindowFocused(snapshot, restoreWindowRequested: true)
+            } catch where !stillCurrent(.beforePress) {
+                // A sheet that took focus also changed the screen: the caller should observe again.
+                throw ProviderError.coded("stale_capture", "\(dragProblem ?? "the screen changed") before the drag started; nothing was sent. Observe again")
+            }
             do {
                 finish = try Input.drag(from: start, to: end, targetWindow: snapshot, stillCurrent: stillCurrent)
             } catch SyntheticMouseClickDelivery.FenceFailure.captureChanged {
@@ -1448,9 +1443,15 @@ final class Provider {
         return CaptureRecord(namespace: snapshotNamespace(params), createdAt: seen.at, windows: stack, subjectWindow: snapshot.windowId, region: frame)
     }
 
+    /// Checked before the ID is redeemed, so a refused combination does not spend it.
     private func rejectCaptureIdWithElements(_ params: [String: JSONValue], keys: [String]) throws {
-        guard params["captureId"] != nil, keys.contains(where: { params[$0] != nil }) else { return }
-        throw ProviderError.coded("invalid_argument", "captureId is only for coordinate actions; element indexes are checked against the element tree instead")
+        guard params["captureId"] != nil else { return }
+        if keys.contains(where: { params[$0] != nil }) {
+            throw ProviderError.coded("invalid_argument", "captureId is only for coordinate actions; element indexes are checked against the element tree instead")
+        }
+        if isForegroundRequest(params) {
+            throw ProviderError.coded("invalid_argument", "captureId does not go with --restore-window: guarded coordinate actions run in the background. For foreground work, raise the window first, observe again, then act")
+        }
     }
 
     /// Spends the capture ID (one action per ID) and returns what the screen looked like when it was taken.
@@ -2432,8 +2433,13 @@ private func scrollPointer(at point: CGPoint, direction: String, pages: Double, 
     let wheel1: Int32 = direction == "up" ? delta : direction == "down" ? -delta : 0
     let wheel2: Int32 = direction == "left" ? delta : direction == "right" ? -delta : 0
     if isForegroundRequest(params) {
-        try requireTargetWindowFocused(snapshot, restoreWindowRequested: true)
         let late = LateCaptureCheck(baseline: baseline, target: snapshot.windowId, points: [point])
+        do {
+            try requireTargetWindowFocused(snapshot, restoreWindowRequested: true)
+        } catch where !late.stillCurrent() {
+            // A sheet that took focus also changed the screen: the caller should observe again.
+            throw late.refusal(delivered: 0, of: 1)
+        }
         do {
             try Input.scroll(at: point, wheel1: wheel1, wheel2: wheel2, targetWindow: snapshot, stillCurrent: late.stillCurrent)
         } catch SyntheticMouseClickDelivery.FenceFailure.captureChanged {
@@ -2596,14 +2602,10 @@ private func foregroundAXSideEffect() {
     armForegroundRestore()
 }
 
-/// Set by the capture gate on the params it pins; never sent by the CLI.
-private let verifiedTargetKey = "_captureVerifiedTarget"
-
 private func recoverWindow(
     _ app: AppDescriptor,
     windowId: CGWindowID? = nil,
-    windowBounds: CGRect? = nil,
-    verifiedInstance: Bool = false
+    windowBounds: CGRect? = nil
 ) {
     let appElement = AXUIElementCreateApplication(app.pid)
     // Do not reopen/raise an input window that already owns focus. Finder's
@@ -2616,14 +2618,10 @@ private func recoverWindow(
     }
     prepareForegroundRestore()
     armForegroundRestore()
-    let plan = WindowRecoveryPlan.steps(bundleId: app.bundleId, verifiedInstance: verifiedInstance)
-    for step in plan {
-        switch step {
-        case .unhide: _ = app.app.unhide()
-        case let .activateInstance(options): _ = app.app.activate(options: options)
-        case .reopenBundle: if let bundleId = app.bundleId { openBundle(bundleId) }
-        case .raiseWindow: break
-        }
+    _ = app.app.unhide()
+    _ = app.app.activate(options: [.activateAllWindows])
+    if let bundleId = app.bundleId {
+        openBundle(bundleId)
     }
     let focusedWindow = copyElement(appElement, kAXFocusedWindowAttribute as String)
     let windows = interactionWindows(appElement)

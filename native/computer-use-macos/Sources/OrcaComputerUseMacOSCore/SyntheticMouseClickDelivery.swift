@@ -81,6 +81,8 @@ public enum SyntheticMouseClickDelivery {
         stillCurrent: () -> Bool = { true }
     ) throws {
         try requireRecipient(target, currentObservation: currentObservation, stillCurrent: stillCurrent)
+        // The move is global and can open hover UI: the capture must match before it, not only before the wheel.
+        guard stillCurrent() else { throw FenceFailure.captureChanged(deliveredPresses: 0) }
         post(move)
         pause(interEventPauseMicroseconds)
         try requireRecipient(target, currentObservation: currentObservation, stillCurrent: stillCurrent)
@@ -107,6 +109,8 @@ public enum SyntheticMouseClickDelivery {
         stillCurrent: (PointerCheckpoint) -> Bool = { _ in true }
     ) throws -> DragFinish {
         try requireRecipient(target, currentObservation: currentObservation) { stillCurrent(.beforePress) }
+        // The move is global and can open hover UI: both ends must still match before it.
+        guard stillCurrent(.beforePress) else { return .notStarted }
         post(move)
         try requireRecipient(target, currentObservation: currentObservation) { stillCurrent(.beforePress) }
         guard stillCurrent(.beforePress) else { return .notStarted }

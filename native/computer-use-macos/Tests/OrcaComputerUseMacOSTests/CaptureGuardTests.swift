@@ -344,9 +344,14 @@ final class CaptureDragTests: XCTestCase {
 
     func testAForegroundScrollSendsNoWheelWhenTheWindowMovedDuringTheMove() {
         var posted: [String] = []
+        var current = true
         XCTAssertThrowsError(try SyntheticMouseClickDelivery.deliverScroll(
             move: "move", wheel: "wheel", target: target, currentObservation: { .focused(self.target) },
-            post: { posted.append($0) }, pause: { _ in }, stillCurrent: { false }
+            post: { event in
+                posted.append(event)
+                if event == "move" { current = false } // the window moves while the pointer does
+            },
+            pause: { _ in }, stillCurrent: { current }
         )) { error in
             XCTAssertEqual(error as? SyntheticMouseClickDelivery.FenceFailure, .captureChanged(deliveredPresses: 0))
         }
@@ -411,7 +416,7 @@ final class CaptureDragTests: XCTestCase {
             stopUp: "up@d1", stillCurrent: stillCurrent { [self.sheet, self.window] }
         )
         XCTAssertEqual(finish, .notStarted)
-        XCTAssertEqual(posted, ["move"])
+        XCTAssertEqual(posted, [], "checked before the global move too")
     }
 
     func testAForegroundDropOntoAFloatingWindowThatWasAlreadyThereIsRefused() {
@@ -572,59 +577,6 @@ final class DisplayCaptureSwitchTests: XCTestCase {
     }
 }
 
-final class CaptureTargetGateTests: XCTestCase {
-    private let windowA = CaptureWindow(id: 20, pid: 100, layer: 0, frame: CGRect(x: 0, y: 0, width: 400, height: 300))
-    private let windowB = CaptureWindow(id: 21, pid: 100, layer: 0, frame: CGRect(x: 500, y: 0, width: 400, height: 300))
-
-    private struct Stale: Error {}
-
-    /// The capture shows window A of an app; --restore-window would raise whatever the app's selector resolves to.
-    private func act(resolvingTo resolved: UInt32) -> (raised: [UInt32], error: Error?) {
-        let record = CaptureRecord(namespace: "s", createdAt: Date(), windows: [windowA, windowB], subjectWindow: 20, region: windowA.frame)
-        let current = [windowB, windowA]
-        var raised: [UInt32] = []
-        do {
-            try CaptureTargetGate.raiseVerified(
-                resolveWithoutRaising: { resolved },
-                verify: { target in
-                    guard CaptureCoverCheck.check(record: record, current: current, target: target, points: [CGPoint(x: 10, y: 10)]) == .unchanged
-                    else { throw Stale() }
-                },
-                raise: { raised.append($0) }
-            )
-            return (raised, nil)
-        } catch {
-            return (raised, error)
-        }
-    }
-
-    func testAMismatchedWindowIsNeverRaised() {
-        let (raised, error) = act(resolvingTo: 21)
-        XCTAssertTrue(error is Stale)
-        XCTAssertEqual(raised, [], "recovery must not run for a window the capture did not show")
-    }
-
-    func testOnlyTheVerifiedWindowIsRaised() {
-        let (raised, error) = act(resolvingTo: 20)
-        XCTAssertNil(error)
-        XCTAssertEqual(raised, [20])
-    }
-}
-
-final class WindowRecoveryPlanTests: XCTestCase {
-    func testGuardedRecoveryNeverReopensTheBundle() {
-        let guarded = WindowRecoveryPlan.steps(bundleId: "com.example.app", verifiedInstance: true)
-        XCTAssertFalse(guarded.contains(.reopenBundle), "another instance of the bundle could come forward")
-        // Ordinary activation of the verified instance: no .activateAllWindows, which would bring its other documents forward.
-        XCTAssertEqual(guarded, [.unhide, .activateInstance([]), .raiseWindow])
-    }
-
-    func testUnguardedRecoveryKeepsItsBundleReopen() {
-        XCTAssertEqual(WindowRecoveryPlan.steps(bundleId: "com.example.app", verifiedInstance: false), [.unhide, .activateInstance([.activateAllWindows]), .reopenBundle, .raiseWindow])
-        XCTAssertEqual(WindowRecoveryPlan.steps(bundleId: nil, verifiedInstance: false), [.unhide, .activateInstance([.activateAllWindows]), .raiseWindow])
-    }
-}
-
 final class ForegroundRestoreArmingTests: XCTestCase {
     /// The person's desktop as the restore code would see and change it.
     private final class Desk {
@@ -742,26 +694,44 @@ final class ForegroundRestoreArmingTests: XCTestCase {
         XCTAssertEqual(posted, [], "every pair is made before the first press")
     }
 
-    func testAGuardedClickIsNotRaisedAgainAfterTheTreeWalk() {
+    func testAnElementWithoutAXPressIsRefusedWhenAWindowComesForwardDuringTheWalk() {
+        // --restore-window click on an element index whose element has no AXPress, so it falls back to pixels at
+        // its centre. The target is raised once, at the start; the tree walk follows; there is no second raise.
         let target = CaptureWindow(id: 10, pid: 100, layer: 0, frame: CGRect(x: 0, y: 0, width: 500, height: 500))
         let mail = CaptureWindow(id: 30, pid: 200, layer: 0, frame: CGRect(x: 100, y: 100, width: 300, height: 300))
-        let point = CGPoint(x: 200, y: 200)
+        let centre = CaptureCoverCheck.elementCenter(localFrame: CGRect(x: 180, y: 180, width: 40, height: 40), windowFrame: target.frame)
+        let lastRead = CaptureRecord(namespace: "s", createdAt: Date(), windows: [target, mail], subjectWindow: 10, region: target.frame)
         var stack = [mail, target]
         var raises = 0
         var presses = 0
-        func raiseTarget() { raises += 1; stack = [target, mail] }
-        // The gate raises the verified window once.
-        raiseTarget()
-        let captured = [target, mail]
-        // During the tree walk the person brings Mail back over the click point.
-        stack = [mail, target]
-        if ForegroundClickRecovery.raisesAfterRead(guarded: true) { raiseTarget() }
-        let outcome = CaptureCoverCheck.check(captured: captured, current: stack, target: 10, points: [point])
-        if outcome == .unchanged { presses += 1 }
-        XCTAssertEqual(outcome, .covered(by: 30, point: point), "stale_capture")
-        XCTAssertEqual(raises, 1, "no second raise")
+        raises += 1 // the single raise at the start
+        stack = [target, mail]
+        let preRaise = [mail, target]
+        stack = [mail, target] // during the walk the person brings Mail forward over the element
+        let before = CaptureCoverCheck.check(record: lastRead, current: preRaise, target: 10, points: [centre])
+        let now = CaptureCoverCheck.check(record: lastRead, current: stack, target: 10, points: [centre])
+        if before == .unchanged, now == .unchanged { presses += 1 }
+        XCTAssertEqual(now, .covered(by: 30, point: centre), "refused with stale_capture")
+        XCTAssertEqual(raises, 1)
         XCTAssertEqual(presses, 0)
-        XCTAssertTrue(ForegroundClickRecovery.raisesAfterRead(guarded: false), "unguarded clicks keep their raise")
+    }
+
+    func testAForegroundScrollOrDragWithAMatchingRecipientAndAStaleCaptureSendsNothing() throws {
+        var posted: [String] = []
+        XCTAssertThrowsError(try SyntheticMouseClickDelivery.deliverScroll(
+            move: "move", wheel: "wheel", target: target, currentObservation: { .focused(self.target) },
+            post: { posted.append($0) }, pause: { _ in }, stillCurrent: { false }
+        )) { error in
+            XCTAssertEqual(error as? SyntheticMouseClickDelivery.FenceFailure, .captureChanged(deliveredPresses: 0))
+        }
+        // A window already over the drop point: the start's recipient is fine, the capture check is not.
+        let finish = try SyntheticMouseClickDelivery.deliverDrag(
+            move: "move", down: "down", dragged: ["d1", "d2"], up: "up", target: target,
+            currentObservation: { .focused(self.target) }, post: { posted.append($0) }, pause: { _ in },
+            stopUp: "up@d1", stillCurrent: { _ in false }
+        )
+        XCTAssertEqual(finish, .notStarted)
+        XCTAssertEqual(posted, [], "not even the global pointer move")
     }
 
     func testTheStateIsTheLatestPreparedBeforeArmingAndFixedAfter() {
