@@ -33,7 +33,7 @@ claude mcp add shifu-computer -- shifu computer mcp
 [mcp_servers.shifu-computer]
 command = "shifu"
 args = ["computer", "mcp"]
-# Codex 默认不把这些环境变量传给 MCP 服务器；列出来，前台规则、Shifu 目录和授权（启动令牌）才与命令行一致
+# Codex 默认不把这些环境变量传给 MCP 服务器；列出来，前台规则和设置才与命令行一致。授权只需要 SHIFU_COMPUTER_TOKEN：是谁、在哪个任务由它的启动登记决定
 env_vars = ["SHIFU_HOME", "SHIFU_ID", "SHIFU_COMPUTER_TOKEN", "SHIFU_COMPUTER_HOME", "SHIFU_COMPUTER_HELPER", "SHIFU_COMPUTER_FOREGROUND", "SHIFU_COMPUTER_IDLE_SECONDS"]
 tool_timeout_sec = 120   # 前台或剪贴板步骤最多等本人空闲 90 秒
 ```
@@ -79,7 +79,7 @@ shifu computer permissions
 
 **这一版起，没有授权的 Agent 什么也看不到、什么也做不了**（以前任何调用者都能直接操作）。电脑操作按任务授权：Agent 先申请，本人在 Shifu 桌面应用里批准，之后 Agent 只能读取和操作批准的应用，到期或被收回就停。
 
-授权绑定的是**启动令牌**，不是对话名：Shifu 每次启动（或重启、恢复）一个对话的 Agent 进程，都在它的环境里放一个新的随机 `SHIFU_COMPUTER_TOKEN`。令牌不经过 tmux：Shifu 把它写进 `<SHIFU_HOME>/launch-tokens/` 里一个只有本人可读的一次性文件，窗格里先运行的 `shifu _with-token <编号>`（命令里只有文件的随机编号，不是路径；文件必须在这个私有目录里、属于本人、权限 0600、不是链接，否则拒绝启动，什么也不删）读出后立即删掉文件，再把令牌放进环境启动 Agent。所以只有这个 Agent 和它启动的进程有令牌：tmux 的全局和会话环境、同一会话里的其他窗格和窗口、命令行参数、日志、tmux 标题、`shifu status` 里都没有；申请和授权里只有它的 SHA-256。CLI 每次调用都带上环境里的令牌，转接进程算出哈希去找授权。所以另一个进程即使设了同样的 `SHIFU_ID` 或 `--session`，没有这个令牌也只得到 `grant_required`。这一版之前启动的对话还没有令牌，下次启动或恢复时拿到。对话自己运行的命令（它的子进程）带着它的令牌；对话里起的 Shifu tmux 服务不带（也不带 `SHIFU_ID`），所以工作台的 `home` 终端和之后开的窗口都没有，每个新 Agent 拿到自己的新令牌（每条启动路径都有私有 tmux 服务上的测试）。转接进程也不保留任何对话的令牌。启动时 Shifu 还把 Agent 所在的 Shifu 主目录放进 `SHIFU_COMPUTER_LAUNCH_HOME`（同样只给这个 Agent）：申请卡片上的对话标识（非默认主目录带主目录标记）和它所在的任务都按这个主目录算，之后每次检查也是。所以装了桌面应用后，工作台（`~/.shifu`）的 Agent 运行 `shifu computer` 时设置读的是 `~/.shifu/app`，授权和任务却仍是工作台里的，不会和桌面应用里同名对话的任务混在一起。任务在发出前（等你空闲或停止打字之后）由转接进程再查一次：这期间对话移到了别的任务，动作不发出（`grant_scope`），任务列表读不出来则是 `task_unknown`。
+授权绑定的是**启动令牌**，不是对话名：Shifu 每次启动（或重启、恢复）一个对话的 Agent 进程，都在它的环境里放一个新的随机 `SHIFU_COMPUTER_TOKEN`。令牌不经过 tmux：Shifu 把它写进 `<SHIFU_HOME>/launch-tokens/` 里一个只有本人可读的一次性文件，窗格里先运行的 `shifu _with-token <编号>`（命令里只有文件的随机编号，不是路径；文件必须在这个私有目录里、属于本人、权限 0600、不是链接，否则拒绝启动，什么也不删）读出后立即删掉文件，再把令牌放进环境启动 Agent。所以只有这个 Agent 和它启动的进程有令牌：tmux 的全局和会话环境、同一会话里的其他窗格和窗口、命令行参数、日志、tmux 标题、`shifu status` 里都没有；申请和授权里只有它的 SHA-256。CLI 每次调用都带上环境里的令牌，转接进程算出哈希去找授权。所以另一个进程即使设了同样的 `SHIFU_ID` 或 `--session`，没有这个令牌也只得到 `grant_required`。这一版之前启动的对话还没有令牌，下次启动或恢复时拿到。对话自己运行的命令（它的子进程）带着它的令牌；对话里起的 Shifu tmux 服务不带（也不带 `SHIFU_ID`），所以工作台的 `home` 终端和之后开的窗口都没有，每个新 Agent 拿到自己的新令牌（每条启动路径都有私有 tmux 服务上的测试）。转接进程也不保留任何对话的令牌。是谁在申请也由令牌决定：Shifu 启动 Agent 时，把令牌的 SHA-256 连同它启动的 Shifu 目录、对话名、启动时的标题登记在 `~/.shifu/computer/launches/<哈希>.json`（0600，在锁里写；对话重启或关闭时删除，7 天后作废）。申请卡片上的对话和标题、授权所属的任务，以及之后每次检查用的任务，都按这条登记从那个 Shifu 目录里查，不看 `SHIFU_ID`、`--session` 或命令当时选用的目录。所以装了桌面应用后，工作台（`~/.shifu`）的 Agent 运行 `shifu computer` 时设置读的是 `~/.shifu/app`，授权和任务却仍是工作台里的；两个目录里同名的对话各是各的卡片，桌面应用里不是它自己目录的卡片会标出 Shifu 目录。没有登记的令牌（对话启动超过 7 天、已重启或关闭）申请和检查都返回 `grant_required`（`nextStep: stop`），由本人恢复或重启对话后再申请。任务在发出前（等你空闲或停止打字之后）由转接进程再查一次：这期间对话移到了别的任务，动作不发出（`grant_scope`），任务列表读不出来则是 `task_unknown`。
 
 Agent 要做的：
 
@@ -104,7 +104,7 @@ shifu computer revoke
 - 剪贴板也算前台：`paste-text` 和发给应用的复制、剪切、粘贴快捷键（Cmd+C、Cmd+X、Cmd+V，修饰键写法和先后顺序不限）都要申请时带 `--foreground`，否则返回 `grant_scope`。空闲门槛用同一个判断：这些快捷键和 `paste-text` 一样要等本人空闲，`computer_foreground: never` 时直接拒绝（`foreground_disabled`），都不会发给辅助程序。
 - 看不出对话在哪个任务里（任务列表读不了，或同时在两个任务里）时不会发出申请，稍后再试；已有授权的请求这时返回 `task_unknown`，在交给辅助程序之前就被拒绝，不会当作「不在任何任务里」。另一个 Shifu 目录里的对话，卡片上会标出「另一个 Shifu 目录」和它的标记，名字相同也分得开。
 - 授权按任务：批准时对话在哪个任务里，授权就只在那个任务里有效；对话被移到别的任务（或批准时不在任务里、后来加入了任务）后返回 `grant_scope`，要为新任务重新申请。
-- 经 MCP（`shifu computer mcp`）调用时一样（`get_desktop_state`、`zoom` 也是，显示器画面只含授权应用的窗口）：每次工具调用带上这个连接的令牌，没有授权的连接不会启动转接进程和辅助程序。由 Shifu 启动的客户端用对话的启动令牌（和同一个对话的命令行共用授权）；没有启动令牌时，MCP 服务器在连接开始时自己在内存里生成一个，只在这个连接存活期间使用。用 `request_access` 工具（`app`、`reason`，可选 `foreground`、`for`）为这个令牌申请；本人批准后，同一个连接就能读取和操作。连接断开后令牌随之消失，下次连接要重新申请。
+- 经 MCP（`shifu computer mcp`）调用时一样（`get_desktop_state`、`zoom` 也是，显示器画面只含授权应用的窗口）：每次工具调用带上这个连接的令牌，没有授权的连接不会启动转接进程和辅助程序。由 Shifu 启动的客户端用对话的启动令牌（和同一个对话的命令行共用授权）；没有启动令牌时，MCP 服务器在连接开始时自己在内存里生成一个，只在这个连接存活期间使用；它没有启动登记，卡片上写「不是 Shifu 启动的 MCP 客户端」，批准后的授权不限任务。用 `request_access` 工具（`app`、`reason`，可选 `foreground`、`for`）为这个令牌申请；本人批准后，同一个连接就能读取和操作。连接断开后令牌随之消失，下次连接要重新申请。
 - 授权范围外的应用：用 pid 或名字指向它，和它根本没在运行，得到的都是同一个 `grant_scope`，不会透露它在不在运行。
 - `shifu computer revoke --conversation <名字>` 或 `--all` 收回别人的授权，任何人都可以（只会收紧）；不加选项收回自己这个令牌的。
 

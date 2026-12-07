@@ -288,14 +288,74 @@ fn a_grant_is_for_the_task_it_was_approved_in() {
     let dir = temp("task");
     approve(&dir, &id_of(&request(&dir, &me("a"), &tk("a"), Some("t-1"), &ask(&["com.apple.TextEdit"], false), noon()).unwrap()), noon()).unwrap();
     let grant = find(&dir, &[tk("a")], 0, noon()).unwrap();
-    assert!(!moved(&grant, &json!("t-1")));
-    assert!(moved(&grant, &json!("t-2")), "moved to another task");
-    assert!(moved(&grant, &Value::Null), "taken out of its task");
+    assert!(!moved(&grant, Some("t-1")));
+    assert!(moved(&grant, Some("t-2")), "moved to another task");
+    assert!(moved(&grant, None), "taken out of its task");
     assert_eq!(moved_refusal()["error"]["code"], "grant_scope");
     // Approved while in no task: it holds only while the conversation stays in none.
     approve(&dir, &id_of(&request(&dir, &me("b"), &tk("b"), None, &ask(&["com.apple.TextEdit"], false), noon()).unwrap()), noon()).unwrap();
     let taskless = find(&dir, &[tk("b")], 0, noon()).unwrap();
-    assert!(!moved(&taskless, &Value::Null));
-    assert!(moved(&taskless, &json!("t-2")), "joined a task the card never named");
+    assert!(!moved(&taskless, None));
+    assert!(moved(&taskless, Some("t-2")), "joined a task the card never named");
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_launch_says_who_a_token_is_until_the_conversation_is_relaunched_closed_or_too_old() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = temp("launches");
+    let (work, app) = (dir.join("user/.shifu"), dir.join("user/.shifu/app"));
+    register_launch(&dir, &tk("a"), &work, "claude-same", Some("Fix\nthe build"), noon()).unwrap();
+    register_launch(&dir, &tk("b"), &app, "claude-same", None, noon()).unwrap();
+    let a = launch_of(&dir, &sha256_hex(&tk("a")), noon()).unwrap();
+    assert_eq!((a.home.as_path(), a.conversation.as_str(), a.title.as_deref()), (work.as_path(), "claude-same", Some("Fix the build")));
+    assert_eq!(launch_of(&dir, &sha256_hex(&tk("b")), noon()).unwrap().home, app);
+    // Private, named by the full hash, never holding the token.
+    let path = dir.join(LAUNCHES).join(format!("{}.json", sha256_hex(&tk("a"))));
+    assert_eq!(fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
+    assert!(!files(&dir).iter().any(|(_, text)| text.contains(&tk("a"))));
+    // Not a name, a relative home or a malformed token.
+    assert!(register_launch(&dir, &tk("c"), Path::new("relative"), "claude-c", None, noon()).is_err());
+    assert!(register_launch(&dir, &tk("c"), &work, "../x", None, noon()).is_err());
+    assert!(register_launch(&dir, "short", &work, "claude-c", None, noon()).is_err());
+    // Relaunched: the same conversation of the same home gets a new token, and the old one stands for no one. Its
+    // namesake in the other home is untouched.
+    register_launch(&dir, &tk("a2"), &work, "claude-same", None, noon()).unwrap();
+    assert!(launch_of(&dir, &sha256_hex(&tk("a")), noon()).is_none());
+    assert!(launch_of(&dir, &sha256_hex(&tk("a2")), noon()).is_some());
+    assert!(launch_of(&dir, &sha256_hex(&tk("b")), noon()).is_some());
+    // Closed: forgotten.
+    forget_launches(&dir, &work, "claude-same", noon());
+    assert!(launch_of(&dir, &sha256_hex(&tk("a2")), noon()).is_none());
+    assert!(launch_of(&dir, &sha256_hex(&tk("b")), noon()).is_some());
+    // Too old: not honoured, and pruned at the next launch.
+    let later = noon() + LAUNCH_LIFETIME + Duration::from_secs(1);
+    assert!(launch_of(&dir, &sha256_hex(&tk("b")), later).is_none());
+    register_launch(&dir, &tk("d"), &work, "claude-d", None, later).unwrap();
+    assert_eq!(fs::read_dir(dir.join(LAUNCHES)).unwrap().count(), 1);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_grant_holds_in_the_task_of_its_tokens_launch_and_a_standalone_one_in_none() {
+    let dir = temp("check-task");
+    let home = dir.join("home");
+    fs::create_dir_all(&home).unwrap();
+    fs::write(home.join("tasks.json"), r#"{"tasks":[{"id":"t-1","name":"One","agents":["claude-a"]}]}"#).unwrap();
+    register_launch(&dir, &tk("a"), &home, "claude-a", None, noon()).unwrap();
+    approve(&dir, &id_of(&request(&dir, &me("claude-a"), &tk("a"), Some("t-1"), &ask(&["com.apple.TextEdit"], false), noon()).unwrap()), noon()).unwrap();
+    let solo = me("mcp-client");
+    approve(&dir, &id_of(&request_with(&dir, &solo, &Card { launch: None, standalone: true }, &tk("s"), Some("t-1"), &ask(&["com.apple.TextEdit"], false), noon()).unwrap()), noon()).unwrap();
+    let grant = |who: &str| find(&dir, &[tk(who)], 0, noon()).unwrap();
+    assert!(check_task(&dir, &grant("a"), noon()).is_ok());
+    // A standalone card names no task, whatever it was given; its grant holds anywhere.
+    assert_eq!((grant("s").task, grant("s").standalone), (None, true));
+    fs::write(home.join("tasks.json"), r#"{"tasks":[{"id":"t-2","name":"Two","agents":["claude-a"]}]}"#).unwrap();
+    assert_eq!(check_task(&dir, &grant("a"), noon()).unwrap_err()["error"]["code"], "grant_scope");
+    assert!(check_task(&dir, &grant("s"), noon()).is_ok());
+    fs::write(home.join("tasks.json"), "{ not json").unwrap();
+    assert_eq!(check_task(&dir, &grant("a"), noon()).unwrap_err()["error"]["code"], "task_unknown");
+    forget_launches(&dir, &home, "claude-a", noon());
+    assert_eq!(check_task(&dir, &grant("a"), noon()).unwrap_err()["result"]["recovery"]["nextStep"], "stop");
     let _ = fs::remove_dir_all(&dir);
 }

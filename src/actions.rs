@@ -268,7 +268,7 @@ fn resume(tmux: &Tmux, shifu: &str, agent: &Agent) -> Res<()> {
                 let id = format!("SHIFU_ID={}", agent.name);
                 let mut args: Vec<String> = ["respawn-pane", "-k", "-t", pane, "-c", &agent.cwd, "-e", &id].map(String::from).to_vec();
                 // A fresh computer-use launch secret for this start (the old process's dies with it).
-                let (launch, token_file) = crate::computer::with_launch_token(shifu, &launch);
+                let (launch, token_file) = crate::computer::with_launch_token(shifu, &launch, &agent.name, agent.label.as_deref());
                 args.push(launch);
                 tmux.run(args).map(|_| ()).inspect_err(|_| { if let Some(file) = &token_file { let _ = std::fs::remove_file(file); } })
             }),

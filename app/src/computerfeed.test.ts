@@ -151,7 +151,11 @@ describe("requests for apps (PR D)", () => {
     expect(toRequests(undefined)).toEqual([]);
     // A conversation of another Shifu home keeps its home, so the card can tell two same-named ones apart.
     expect(requests[0].home).toBeNull();
-    expect(toRequests([{ ...good, caller: "claude-r@0123456789ab" }])[0].home).toBe("0123456789ab");
+    expect(toRequests([{ ...good, otherHome: "~/.shifu" }])[0].home).toBe("~/.shifu");
+    // The title is the launch record's; a client Shifu did not start says so.
+    expect(toRequests([{ ...good, title: "Fix the build" }])[0].title).toBe("Fix the build");
+    expect(requests[0].standalone).toBe(false);
+    expect(toRequests([{ ...good, standalone: true }])[0].standalone).toBe(true);
   });
 
   it("says how long a grant lasts", () => {

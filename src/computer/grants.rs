@@ -5,14 +5,21 @@
 //! The token is a launch secret: Shifu puts a fresh random `SHIFU_COMPUTER_TOKEN` in the environment of each
 //! conversation's agent process when it starts it (beside `SHIFU_ID`), and an MCP connection started any other way
 //! makes its own in memory. It is never written anywhere as it is. A caller that picks a conversation's name
-//! (`SHIFU_ID`, `--session`) without inheriting its token holds nothing: the name is for attribution only.
+//! (`SHIFU_ID`, `--session`) without inheriting its token holds nothing.
+//!
+//! Who holds a token comes from the token too: when Shifu launches an agent it registers the token's hash with the
+//! Shifu home, conversation and title it launched (`launches/`). The card, the task a grant is approved in and the
+//! task checked on every call all come from that record, never from a name or a home the caller picks. A token
+//! with no record (an MCP client Shifu did not start) asks as such, and its grant holds in no particular task.
 //!
 //! Files live at the fixed place of `record.rs` (`~/.shifu/computer/` under the system's home directory):
+//! - `launches/<token's SHA-256>.json`: `{"v":1,"home","homeTag","conversation","title","launchedAt"}`, written when
+//!   Shifu launches an agent; gone when the conversation is relaunched or closed, and after `LAUNCH_LIFETIME`.
 //! - `grant-requests/<id>.json`: what an agent asked for and why, with the SHA-256 of its token.
 //! - `grants/<first 32 hex of the token's hash>.json`: `{"v":1,"caller","conversation","task","tokenSha256","apps",
-//!   "foreground","expiresAt","approvedAt","revokedAt","generation"}`, written only by the desktop app's approval
-//!   (there is no command that approves). Valid while not revoked, not expired, `generation` is the current
-//!   `stopGeneration` and the conversation is still in `task`.
+//!   "foreground","standalone","expiresAt","approvedAt","revokedAt","generation"}`, written only by the desktop app's
+//!   approval (there is no command that approves). Valid while not revoked, not expired, `generation` is the
+//!   current `stopGeneration` and the launched conversation is still in `task` (`standalone`: no task to be in).
 use super::record;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -26,6 +33,9 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 pub const ENV_TOKEN: &str = super::LAUNCH_TOKEN_ENV;
 pub const GRANTS: &str = "grants";
 pub const REQUESTS: &str = "grant-requests";
+pub const LAUNCHES: &str = "launches";
+/// How long Shifu remembers a launch: an agent running longer is relaunched (resume or restart) to ask again.
+pub const LAUNCH_LIFETIME: Duration = Duration::from_secs(7 * 24 * 3600);
 /// `--for` when not given.
 pub const DEFAULT_DURATION: Duration = Duration::from_secs(2 * 3600);
 pub const MAX_DURATION: Duration = Duration::from_secs(24 * 3600);
@@ -74,6 +84,93 @@ pub fn caller(shifu_id: Option<&str>, session: Option<&str>, shifu_home: &Path, 
 fn safe_key(key: &str) -> bool {
     let (name, tag) = match key.split_once('@') { Some((n, t)) => (n, Some(t)), None => (key, None) };
     crate::agent::is_safe_name(name) && name.len() <= 120 && tag.is_none_or(|t| is_hex(t, 12))
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Launches
+
+/// What Shifu noted when it launched the agent holding a token: the only source of who that token is.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Launch {
+    /// The Shifu home the conversation lives in (its tasks are looked up there).
+    pub home: PathBuf,
+    /// `home_tag` of `home`: `None` for the default home.
+    pub home_tag: Option<String>,
+    pub conversation: String,
+    /// The name the person gave the conversation, when it had one at launch.
+    pub title: Option<String>,
+}
+
+impl Launch {
+    /// Who asks, as cards and grants name it.
+    pub fn caller(&self) -> Caller {
+        let key = match &self.home_tag { Some(tag) => format!("{}@{tag}", self.conversation), None => self.conversation.clone() };
+        Caller { name: self.conversation.clone(), key }
+    }
+}
+
+fn launch_path(dir: &Path, hash: &str) -> PathBuf { dir.join(LAUNCHES).join(format!("{hash}.json")) }
+
+/// Notes that Shifu launched conversation `conversation` of Shifu home `home` (absolute) with `token`, under
+/// `control.lock`. The conversation's earlier launches are forgotten (that process is replaced), and so are launches
+/// older than `LAUNCH_LIFETIME`.
+pub fn register_launch(dir: &Path, token: &str, home: &Path, conversation: &str, title: Option<&str>, now: SystemTime) -> Result<(), String> {
+    if !valid_token(token) || !home.is_absolute() || !crate::agent::is_safe_name(conversation) || conversation.len() > 120 {
+        return Err(crate::lang::tr("启动记录无效", "Invalid launch record").into());
+    }
+    let tag = home_tag(home, record::default_shifu_home().as_deref());
+    let title = title.map(clean_reason).filter(|t| !t.is_empty()).map(|t| t.chars().take(120).collect::<String>());
+    let entry = json!({"v":1,"home":home.to_string_lossy(),"homeTag":tag,"conversation":conversation,"title":title,
+        "launchedAt":record::iso_time(now)});
+    let _lock = record::lock_control(dir)?;
+    prune_launches(dir, now, Some((home, conversation)));
+    let folder = dir.join(LAUNCHES);
+    record::private_dir(&folder)?;
+    record::write_atomic(&launch_path(dir, &sha256_hex(token)), &serde_json::to_vec_pretty(&entry).map_err(|e| e.to_string())?)
+}
+
+fn parse_launch(path: &Path, value: &Value, now: SystemTime) -> Option<Launch> {
+    if value["v"] != 1 || !is_hex(&stem(path), 64) { return None; }
+    let launched = parse_time(value["launchedAt"].as_str()?)?;
+    if now.duration_since(launched).is_ok_and(|age| age > LAUNCH_LIFETIME) { return None; }
+    let home = PathBuf::from(value["home"].as_str()?);
+    let conversation = value["conversation"].as_str().filter(|n| crate::agent::is_safe_name(n) && n.len() <= 120)?.to_string();
+    if !home.is_absolute() { return None; }
+    Some(Launch { home, home_tag: value["homeTag"].as_str().filter(|t| is_hex(t, 12)).map(str::to_string), conversation,
+        title: value["title"].as_str().map(clean_reason).filter(|t| !t.is_empty()) })
+}
+
+/// Deletes launches too old or malformed, and those of conversation `of` (a home and a name).
+fn prune_launches(dir: &Path, now: SystemTime, of: Option<(&Path, &str)>) {
+    let canonical = |p: &Path| fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+    let of = of.map(|(home, name)| (canonical(home), name));
+    for (path, value) in json_files(&dir.join(LAUNCHES)) {
+        let gone = match parse_launch(&path, &value, now) {
+            None => true,
+            Some(launch) => of.as_ref().is_some_and(|(home, name)| launch.conversation == *name && canonical(&launch.home) == *home),
+        };
+        if gone { let _ = fs::remove_file(&path); }
+    }
+}
+
+/// The launch of the token whose SHA-256 is `hash`, when Shifu still remembers it.
+pub fn launch_of(dir: &Path, hash: &str, now: SystemTime) -> Option<Launch> {
+    if !is_hex(hash, 64) { return None; }
+    let path = launch_path(dir, hash);
+    let value: Value = serde_json::from_str(&read_small(&path)?).ok()?;
+    parse_launch(&path, &value, now)
+}
+
+/// The conversation ended (closed): Shifu forgets its launches, so its token no longer stands for anyone.
+pub fn forget_launches(dir: &Path, home: &Path, conversation: &str, now: SystemTime) {
+    if !dir.join(LAUNCHES).is_dir() { return; }
+    if let Ok(_lock) = record::lock_control(dir) { prune_launches(dir, now, Some((home, conversation))); }
+}
+
+/// A token Shifu has no launch for (relaunched, closed, or older than `LAUNCH_LIFETIME`): it stands for no one.
+pub fn launch_unknown_refusal() -> Value {
+    refusal("grant_required", crate::lang::tr("Shifu 没有这个进程的启动记录（对话已重启或关闭，或启动超过 7 天），授权无从核对，请求未发送。请本人在 Shifu 里恢复或重启这个对话，再重新申请",
+        "Shifu has no launch record for this process (the conversation was restarted or closed, or started more than 7 days ago), so no grant can be checked; nothing was sent. Ask the person to resume or restart the conversation in Shifu, then ask again").to_string(), "stop")
 }
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -217,10 +314,23 @@ fn human_duration(d: Duration) -> String {
     if minutes.is_multiple_of(60) { format!("{}h", minutes / 60) } else { format!("{minutes}m") }
 }
 
+/// What a card says about who asks, besides the caller: from the token's launch, or that no Shifu launch stands
+/// behind it (an MCP client Shifu did not start).
+#[derive(Debug, Clone, Default)]
+pub struct Card<'a> {
+    pub launch: Option<&'a Launch>,
+    pub standalone: bool,
+}
+
+/// `request_with` and an empty card: a request that says nothing of a launch.
+pub fn request(dir: &Path, caller: &Caller, token: &str, task: Option<&str>, ask: &Ask, now: SystemTime) -> Result<Value, String> {
+    request_with(dir, caller, &Card::default(), token, task, ask, now)
+}
+
 /// `shifu computer request` (and MCP's `request_access`): a request the person sees, carrying only the hash of the
 /// caller's launch token. Never changes a grant: the person approves it or not. The same token's earlier request, if
 /// one still waits, is withdrawn: this one replaces it. Its grant, if it has one, keeps working meanwhile.
-pub fn request(dir: &Path, caller: &Caller, token: &str, task: Option<&str>, ask: &Ask, now: SystemTime) -> Result<Value, String> {
+pub fn request_with(dir: &Path, caller: &Caller, card: &Card, token: &str, task: Option<&str>, ask: &Ask, now: SystemTime) -> Result<Value, String> {
     if !safe_key(&caller.key) { return Err(crate::lang::tr("对话名不能用作文件名", "The conversation name cannot be used as a file name").into()); }
     if !valid_token(token) { return Err(crate::lang::tr("没有可用的启动令牌", "No usable launch token").into()); }
     let hash = sha256_hex(token);
@@ -231,9 +341,11 @@ pub fn request(dir: &Path, caller: &Caller, token: &str, task: Option<&str>, ask
         if value["tokenSha256"] == hash.as_str() { let _ = fs::remove_file(&path); }
     }
     let id = request_id(now)?;
+    let task = if card.standalone { None } else { task };
     let entry = json!({"v":1,"id":id,"caller":caller.key,"conversation":caller.name,"task":task,"tokenSha256":hash,
         "apps":ask.apps,"foreground":ask.foreground,"durationSeconds":ask.duration.as_secs(),"reason":ask.reason,
-        "createdAt":record::iso_time(now)});
+        "title":card.launch.and_then(|l| l.title.clone()),"home":card.launch.map(|l| l.home.to_string_lossy()),
+        "standalone":card.standalone,"createdAt":record::iso_time(now)});
     let folder = dir.join(REQUESTS);
     record::private_dir(&folder)?;
     record::write_atomic(&folder.join(format!("{id}.json")), &serde_json::to_vec_pretty(&entry).map_err(|e| e.to_string())?)?;
@@ -266,7 +378,11 @@ fn pending(path: &Path, value: &Value, now: SystemTime) -> Option<Value> {
     if apps.is_empty() || apps.len() > MAX_APPS || !apps.iter().all(|a| valid_bundle_id(a)) { return None; }
     let duration = value["durationSeconds"].as_u64().filter(|d| (60..=MAX_DURATION.as_secs()).contains(d))?;
     value["tokenSha256"].as_str().filter(|h| is_hex(h, 64))?;
-    Some(json!({"id":id,"caller":caller,"conversation":value["conversation"].as_str().unwrap_or(caller),"task":value["task"].as_str(),
+    let standalone = value["standalone"] == true;
+    Some(json!({"id":id,"caller":caller,"conversation":value["conversation"].as_str().unwrap_or(caller),
+        "task":if standalone { None } else { value["task"].as_str() },
+        "title":value["title"].as_str().map(clean_reason).filter(|t| !t.is_empty()),
+        "home":value["home"].as_str().filter(|h| Path::new(h).is_absolute()),"standalone":standalone,
         "apps":apps,"foreground":value["foreground"] == true,"durationSeconds":duration,
         "reason":clean_reason(value["reason"].as_str().unwrap_or("")),"createdAt":value["createdAt"]}))
 }
@@ -305,7 +421,7 @@ pub fn approve(dir: &Path, id: &str, now: SystemTime) -> Result<Value, String> {
     let duration = Duration::from_secs(request["durationSeconds"].as_u64().unwrap_or(0));
     let hash = stored["tokenSha256"].as_str().unwrap_or_default().to_string();
     let grant = json!({"v":1,"caller":request["caller"],"conversation":request["conversation"],"task":request["task"],"tokenSha256":hash,
-        "apps":request["apps"],"foreground":request["foreground"],"expiresAt":record::iso_time(now + duration),
+        "apps":request["apps"],"foreground":request["foreground"],"standalone":request["standalone"],"expiresAt":record::iso_time(now + duration),
         "approvedAt":record::iso_time(now),"revokedAt":null,"generation":control.generation});
     let folder = dir.join(GRANTS);
     record::private_dir(&folder)?;
@@ -406,6 +522,10 @@ pub struct Grant {
     pub apps: Vec<String>,
     pub foreground: bool,
     pub expires_at: SystemTime,
+    /// The SHA-256 of the token that holds it: its launch says whose task it is.
+    pub token_hash: String,
+    /// Approved for a caller no Shifu launch stands behind: it holds in no particular task.
+    pub standalone: bool,
 }
 
 /// Why a caller has no usable grant. Each is a refusal code the record keeps.
@@ -436,7 +556,8 @@ fn parse_grant(value: &Value) -> Option<Grant> {
     let apps: Vec<String> = value["apps"].as_array()?.iter().map(|a| a.as_str().filter(|a| valid_bundle_id(a)).map(str::to_string)).collect::<Option<_>>()?;
     if apps.is_empty() { return None; }
     Some(Grant { conversation: value["conversation"].clone(), task: value["task"].as_str().map(str::to_string), apps, foreground: value["foreground"] == true,
-        expires_at: parse_time(value["expiresAt"].as_str()?)? })
+        expires_at: parse_time(value["expiresAt"].as_str()?)?, token_hash: value["tokenSha256"].as_str().filter(|h| is_hex(h, 64))?.to_string(),
+        standalone: value["standalone"] == true })
 }
 
 /// The grant one of `tokens` holds, checked now: not revoked, not expired, approved in stop generation `generation`.
@@ -490,11 +611,22 @@ pub fn foreground_refusal() -> Value {
         "The grant does not cover the foreground (--restore-window, --foreground-fallback, --keep-foreground, paste-text); nothing was sent. Use the background path, or ask again with --foreground").to_string(), "request_grant")
 }
 
-/// Whether the conversation is no longer in the task the grant was approved for (`current`: the task the request names, as
-/// the CLI and MCP look it up on every call). A grant is per task: moved elsewhere, the agent asks again.
-pub fn moved(grant: &Grant, current: &Value) -> bool {
+/// Whether the conversation is no longer in the task the grant was approved for (`current`, its task now). A grant
+/// is per task: moved elsewhere, the agent asks again.
+pub fn moved(grant: &Grant, current: Option<&str>) -> bool {
     // Approved in no task and now in one counts as moved too: the card never named that task.
-    grant.task.as_deref() != current.as_str()
+    grant.task.as_deref() != current
+}
+
+/// Whether `grant` holds in the task its holder's conversation is in now, looked up from the token's launch (its
+/// home and name) at this moment: the CLI before it starts anything and the relay just before each dispatch, after
+/// any idle or typing wait. The refusal when it does not.
+pub fn check_task(dir: &Path, grant: &Grant, now: SystemTime) -> Result<(), Value> {
+    if grant.standalone { return Ok(()); }
+    let launch = launch_of(dir, &grant.token_hash, now).ok_or_else(launch_unknown_refusal)?;
+    let task = crate::sign::task_membership(&launch.home, &launch.conversation).map_err(|why| task_unknown_refusal(&why))?;
+    if moved(grant, task.as_deref()) { return Err(moved_refusal()); }
+    Ok(())
 }
 
 pub fn moved_refusal() -> Value {

@@ -355,9 +355,8 @@ pub type Accept = dyn Fn() -> Value + Send + Sync;
 /// record, the connection's grant `token` (the conversation's launch secret, or one this connection made for itself;
 /// without an approved grant for it every call is refused as the CLI refuses one, before any relay or helper starts),
 /// and a relay from an older Shifu replaced first (`ensure`), unless the call is refused as stopped or without a grant.
-/// The conversation's task is looked up in Shifu home `home`, the one it was launched in (`grant_home`).
 #[cfg(target_os = "macos")]
-pub fn record_dispatch<'a>(fixed: std::path::PathBuf, home: std::path::PathBuf, shifu_id: Option<String>, token: String, ensure: Box<dyn Fn() -> Result<(), String> + 'a>) -> Box<Dispatch<'a>> {
+pub fn record_dispatch<'a>(fixed: std::path::PathBuf, shifu_id: Option<String>, token: String, ensure: Box<dyn Fn() -> Result<(), String> + 'a>) -> Box<Dispatch<'a>> {
     use super::record;
     Box::new(move |mut request, accepted, gate, call| {
         // The switch as it was when the call was accepted, for every request it sends (the handshake included).
@@ -366,7 +365,7 @@ pub fn record_dispatch<'a>(fixed: std::path::PathBuf, home: std::path::PathBuf, 
             v if v["error"].is_string() => Err(v["error"].as_str().unwrap_or("").to_string()),
             v => Ok(record::Control { stopped: v["stopped"] == true, stopped_at: v["stoppedAt"].clone(), generation: v["generation"].as_u64().unwrap_or(0) }),
         };
-        let stopped = super::attribute_with(&mut request, shifu_id.as_deref(), &home, start);
+        let stopped = super::attribute_with(&mut request, shifu_id.as_deref(), Some(&token), &fixed, start);
         request["grantTokens"] = json!([token]);
         let stopped_refusal = stopped && record::guarded(request["method"].as_str().unwrap_or(""), &request["params"]);
         if !stopped_refusal && let Some(refusal) = super::grant_precheck(&request, &fixed, std::time::SystemTime::now()) {
@@ -1024,7 +1023,7 @@ pub fn run(args: &[String]) -> Result<(), String> {
     let session = session_name(std::env::var("SHIFU_ID").ok().as_deref());
     // The conversation's launch secret when Shifu started this client; otherwise one for this connection, kept in
     // memory only, for as long as it lasts: what request_access asks for and every call presents.
-    let token = match super::grants::env_token() { Some(token) => token, None => super::grants::new_token()? };
+    let (token, standalone) = match super::grants::env_token() { Some(token) => (token, false), None => (super::grants::new_token()?, true) };
     let fixed = super::record::fixed_dir()?;
     let backend = Backend {
         call: Box::new(|request, abandoned| runtime::call_unless(request, abandoned)),
@@ -1032,11 +1031,11 @@ pub fn run(args: &[String]) -> Result<(), String> {
         persist: Box::new(runtime::persist_screenshot),
         acknowledge: Box::new(runtime::acknowledge),
         doctor: Box::new(runtime::doctor),
-        dispatch: record_dispatch(fixed.clone(), super::grant_home(), std::env::var("SHIFU_ID").ok(), token.clone(), Box::new(runtime::ensure_current_relay)),
+        dispatch: record_dispatch(fixed.clone(), std::env::var("SHIFU_ID").ok(), token.clone(), Box::new(runtime::ensure_current_relay)),
     };
     let mut server = Server::new(session.clone(), backend);
     server.accept = read_accept(fixed.clone());
-    server.request_access = Some(Box::new(move |args| super::file_request(&fixed, &super::grant_home(), args, &token, std::env::var("SHIFU_ID").ok().as_deref(), &session)));
+    server.request_access = Some(Box::new(move |args| super::file_request(&fixed, args, &token, standalone.then_some(session.as_str()))));
     server.serve(std::io::BufReader::new(std::io::stdin()), std::io::stdout()).map_err(|e| e.to_string())
 }
 
@@ -1539,14 +1538,16 @@ mod tests {
     fn launch(name: &str) -> String { super::super::grants::sha256_hex(&format!("launch {name}")) }
 
     /// Approves a grant for MCP connections of conversation `name` in `control` (as the person does in the app), for
-    /// its launch secret `launch(name)`.
+    /// its launch secret `launch(name)`, which Shifu launched in a fixture Shifu home with no task list.
     #[cfg(target_os = "macos")]
     fn grant(control: &Path, name: &str, foreground: bool) {
-        use super::super::{grants, record};
-        let me = grants::caller(Some(name), None, Path::new("/nowhere/.shifu"), record::default_shifu_home().as_deref()).unwrap();
+        use super::super::grants;
+        let now = std::time::SystemTime::now();
+        grants::register_launch(control, &launch(name), &control.join("shifu-home"), name, None, now).unwrap();
+        let me = grants::Caller { name: name.into(), key: name.into() };
         let ask = grants::Ask { apps: vec!["com.apple.TextEdit".into()], foreground, duration: grants::DEFAULT_DURATION, reason: "test".into() };
-        let asked = grants::request(control, &me, &launch(name), None, &ask, std::time::SystemTime::now()).unwrap();
-        grants::approve(control, asked["result"]["requestId"].as_str().unwrap(), std::time::SystemTime::now()).unwrap();
+        let asked = grants::request(control, &me, &launch(name), None, &ask, now).unwrap();
+        grants::approve(control, asked["result"]["requestId"].as_str().unwrap(), now).unwrap();
     }
 
     #[cfg(target_os = "macos")]
@@ -1563,7 +1564,7 @@ mod tests {
             (Some("mcp-granted".to_string()), launch("another process"))] {
             let mut s = server(log.clone(), |r| supports_everything(r).unwrap_or(json!({"id":1,"ok":true,"result":{}})), temp("mcp-grants-shots"));
             let counted = ensured.clone();
-            s.backend.dispatch = record_dispatch(control.clone(), control.join("shifu-home"), shifu_id.clone(), token, Box::new(move || { counted.set(counted.get() + 1); Ok(()) }));
+            s.backend.dispatch = record_dispatch(control.clone(), shifu_id.clone(), token, Box::new(move || { counted.set(counted.get() + 1); Ok(()) }));
             let refused = body(&call(&mut s, 1, "list_apps", json!({})));
             assert_eq!(refused["error"]["code"], "grant_required", "{shifu_id:?}: {refused}");
             // The display tools too: no screen, not even of the granted apps.
@@ -1578,7 +1579,7 @@ mod tests {
         // The conversation's grant: its token goes with every request (the relay checks it), and a foreground step
         // it does not cover is refused here, a clipboard shortcut included.
         let mut s = server(log.clone(), |r| supports_everything(r).unwrap_or(json!({"id":1,"ok":true,"result":{}})), temp("mcp-grants-shots"));
-        s.backend.dispatch = record_dispatch(control.clone(), control.join("shifu-home"), Some("mcp-granted".into()), launch("mcp-granted"), Box::new(|| Ok(())));
+        s.backend.dispatch = record_dispatch(control.clone(), Some("mcp-granted".into()), launch("mcp-granted"), Box::new(|| Ok(())));
         assert_eq!(call(&mut s, 2, "list_apps", json!({}))["isError"], false);
         let sent = log.borrow().iter().rev().find(|r| r["method"] == "listApps").cloned().unwrap();
         assert!(sent["grantTokens"].as_array().is_some_and(|t| !t.is_empty()), "{sent}");
@@ -1606,9 +1607,9 @@ mod tests {
         let mut s = server(log.clone(), |r| supports_everything(r).unwrap_or(json!({"id":1,"ok":true,"result":{}})), temp("mcp-access-shots"));
         // No SHIFU_ID and no launch secret: the connection's own token, made in memory when it started.
         let token = grants::new_token().unwrap();
-        s.backend.dispatch = record_dispatch(control.clone(), control.join("shifu-home"), None, token.clone(), Box::new(|| Ok(())));
+        s.backend.dispatch = record_dispatch(control.clone(), None, token.clone(), Box::new(|| Ok(())));
         let (fixed, own, session) = (control.clone(), token.clone(), s.session.clone());
-        s.request_access = Some(Box::new(move |args| super::super::file_request(&fixed, Path::new("/nowhere/.shifu"), args, &own, None, &session)));
+        s.request_access = Some(Box::new(move |args| super::super::file_request(&fixed, args, &own, Some(&session))));
         assert!(tools().iter().any(|t| t.name == "request_access" && !t.read_only));
         assert_eq!(body(&call(&mut s, 1, "list_apps", json!({})))["error"]["code"], "grant_required");
         let asked = body(&call(&mut s, 2, "request_access", json!({"app":"com.apple.TextEdit","reason":"edit the note","for":"30m"})));
@@ -1618,6 +1619,8 @@ mod tests {
         // The person approves it in the app (written as the app writes it).
         let waiting = grants::list_requests(&control, std::time::SystemTime::now());
         assert_eq!((waiting.len(), &waiting[0]["conversation"]), (1, &json!(s.session.clone())));
+        // The card says no Shifu launch stands behind it, and the grant holds in no particular task.
+        assert_eq!((&waiting[0]["standalone"], &waiting[0]["task"], &waiting[0]["home"]), (&json!(true), &Value::Null, &Value::Null));
         grants::approve(&control, waiting[0]["id"].as_str().unwrap(), std::time::SystemTime::now()).unwrap();
         // The same connection now reads, with the token it asked with.
         assert_eq!(call(&mut s, 4, "list_apps", json!({}))["isError"], false);
@@ -1625,6 +1628,39 @@ mod tests {
         assert_eq!(sent["grantTokens"], json!([token]));
         // Bad arguments are refused before anything is filed.
         assert_eq!(body(&call(&mut s, 5, "request_access", json!({"app":"com.apple.TextEdit"})))["error"]["code"], "invalid_arguments");
+        let _ = std::fs::remove_dir_all(&control);
+    }
+
+    /// An MCP client Shifu launched (it forwards only `SHIFU_COMPUTER_TOKEN`) asks as the conversation of that launch,
+    /// in its home's task, whatever name or home the connection itself has; a move afterwards ends the grant.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_launched_mcp_connection_asks_and_is_checked_in_its_launchs_task() {
+        use super::super::grants;
+        let control = temp("mcp-launched");
+        let home = control.join("workbench");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::write(home.join("tasks.json"), r#"{"tasks":[{"id":"t-work","name":"Work","agents":["claude-same"]}]}"#).unwrap();
+        let token = launch("claude-same");
+        grants::register_launch(&control, &token, &home, "claude-same", Some("Fix the build"), std::time::SystemTime::now()).unwrap();
+        let log: Rc<RefCell<Vec<Value>>> = Rc::default();
+        let mut s = server(log.clone(), |r| supports_everything(r).unwrap_or(json!({"id":1,"ok":true,"result":{}})), temp("mcp-launched-shots"));
+        // SHIFU_ID (and any session name) says something else: it is not who asks.
+        s.backend.dispatch = record_dispatch(control.clone(), Some("codex-other".into()), token.clone(), Box::new(|| Ok(())));
+        let (fixed, own) = (control.clone(), token.clone());
+        s.request_access = Some(Box::new(move |args| super::super::file_request(&fixed, args, &own, None)));
+        assert_eq!(body(&call(&mut s, 1, "request_access", json!({"app":"com.apple.TextEdit","reason":"edit"})))["ok"], true);
+        let waiting = grants::list_requests(&control, std::time::SystemTime::now());
+        assert_eq!((&waiting[0]["conversation"], &waiting[0]["task"], &waiting[0]["title"], &waiting[0]["standalone"]),
+            (&json!("claude-same"), &json!("t-work"), &json!("Fix the build"), &json!(false)));
+        assert_eq!(waiting[0]["home"], json!(home.to_string_lossy()));
+        grants::approve(&control, waiting[0]["id"].as_str().unwrap(), std::time::SystemTime::now()).unwrap();
+        assert_eq!(call(&mut s, 2, "list_apps", json!({}))["isError"], false);
+        // Moved to another task: the next call is refused, nothing sent.
+        std::fs::write(home.join("tasks.json"), r#"{"tasks":[{"id":"t-work","name":"Work","agents":[]},{"id":"t-new","name":"New","agents":["claude-same"]}]}"#).unwrap();
+        let sent = log.borrow().len();
+        assert_eq!(body(&call(&mut s, 3, "list_apps", json!({})))["error"]["code"], "grant_scope");
+        assert_eq!(log.borrow().len(), sent, "nothing reached the helper");
         let _ = std::fs::remove_dir_all(&control);
     }
 
@@ -1640,7 +1676,7 @@ mod tests {
         let mut s = server(log.clone(), |r| supports_everything(r).unwrap_or(json!({"id":1,"ok":true,"result":{}})), temp("stop-shots"));
         let counted = ensured.clone();
         // No real relay is probed: `ensure` stands in for runtime::ensure_current_relay.
-        s.backend.dispatch = record_dispatch(control.clone(), control.join("shifu-home"), Some("mcp-stop".into()), launch("mcp-stop"), Box::new(move || { counted.set(counted.get() + 1); Ok(()) }));
+        s.backend.dispatch = record_dispatch(control.clone(), Some("mcp-stop".into()), launch("mcp-stop"), Box::new(move || { counted.set(counted.get() + 1); Ok(()) }));
         let refused = body(&call(&mut s, 1, "click", json!({"app":"x","x":5,"y":5,"no_screenshot":true})));
         assert_eq!(refused["error"]["code"], "computer_stopped", "{refused}");
         assert!(log.borrow().iter().all(|r| r["method"] == "handshake"), "the click never reached a relay");
@@ -1678,7 +1714,7 @@ mod tests {
         for (n, missing) in ["dispatchTargetWindowId", "snapshotBinding"].into_iter().enumerate() {
             let mut s = server(log.clone(), move |r| supports_everything(r).map(|mut h| { h["result"]["supports"]["actions"][missing] = json!(false); h })
                 .unwrap_or(json!({"id":1,"ok":true,"result":{"action":{"targetWindowId":9}}})), temp("too-old-shots"));
-            s.backend.dispatch = record_dispatch(control.clone(), control.join("shifu-home"), Some("mcp-old".into()), launch("mcp-old"), Box::new(|| Ok(())));
+            s.backend.dispatch = record_dispatch(control.clone(), Some("mcp-old".into()), launch("mcp-old"), Box::new(|| Ok(())));
             let refused = body(&call(&mut s, 1, "click", json!({"app":"Notes","window_id":9,"x":5,"y":5,"no_screenshot":true})));
             assert_eq!(refused["error"]["code"], "feature_unsupported", "{missing}: {refused}");
             assert!(log.borrow().iter().all(|r| r["method"] == "handshake"), "{missing}: the click was not sent: {:?}", log.borrow());
@@ -1689,7 +1725,7 @@ mod tests {
         }
         // A helper that has both: the same click goes out.
         let mut s = server(log.clone(), |r| supports_everything(r).unwrap_or(json!({"id":1,"ok":true,"result":{"action":{"targetWindowId":9}}})), temp("too-old-shots"));
-        s.backend.dispatch = record_dispatch(control.clone(), control.join("shifu-home"), Some("mcp-old".into()), launch("mcp-old"), Box::new(|| Ok(())));
+        s.backend.dispatch = record_dispatch(control.clone(), Some("mcp-old".into()), launch("mcp-old"), Box::new(|| Ok(())));
         call(&mut s, 2, "click", json!({"app":"Notes","window_id":9,"x":5,"y":5,"no_screenshot":true}));
         assert!(log.borrow().iter().any(|r| r["method"] == "click"));
         let _ = std::fs::remove_dir_all(&control);
@@ -1792,7 +1828,7 @@ mod tests {
             persist: Box::new(|_| true),
             acknowledge: Box::new(|_| {}),
             doctor: Box::new(|| Ok(json!({}))),
-            dispatch: record_dispatch(control.clone(), control.join("shifu-home"), Some("mcp-queued".into()), launch("mcp-queued"), Box::new(|| Ok(()))),
+            dispatch: record_dispatch(control.clone(), Some("mcp-queued".into()), launch("mcp-queued"), Box::new(|| Ok(()))),
         };
         let mut s = Server::new("mcp-test".into(), backend);
         s.shared = shared;
@@ -1887,7 +1923,7 @@ mod tests {
             persist: Box::new(|_| true),
             acknowledge: Box::new(|_| {}),
             doctor: Box::new(|| Ok(json!({}))),
-            dispatch: record_dispatch(control.clone(), control.join("shifu-home"), None, launch("mcp-typing"), Box::new(|| Ok(()))),
+            dispatch: record_dispatch(control.clone(), None, launch("mcp-typing"), Box::new(|| Ok(()))),
         };
         let mut s = Server::new("mcp-test".into(), backend);
         s.accept = read_accept(control.clone());

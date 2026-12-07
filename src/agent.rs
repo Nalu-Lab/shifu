@@ -510,7 +510,7 @@ pub fn load(name: &str) -> Res<Option<Agent>> {
 
 pub fn remove(name: &str) -> Res<()> {
     match fs::remove_file(agent_path(name)?) {
-        Ok(()) => Ok(()),
+        Ok(()) => { crate::computer::forget_launch(name); Ok(()) }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
         Err(e) => Err(crate::trf!("删 {name} 失败: {e}", "Deleting {name} failed: {e}")),
     }

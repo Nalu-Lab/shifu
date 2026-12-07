@@ -397,8 +397,27 @@ pub fn rfc3339(at: SystemTime) -> String {
 pub fn snapshot(home: &Path, hotkey: Hotkey) -> Snapshot {
     let (actions, skipped) = read_actions(home, MAX_ACTIONS);
     let (control, control_error) = read_control(home);
-    let requests = shifu::computer::grants::list_requests(home, SystemTime::now());
+    let mut requests = shifu::computer::grants::list_requests(home, SystemTime::now());
+    label_homes(&mut requests, &shifu::agent::shifu_home());
     Snapshot { actions, skipped, control: Value::Object(control), control_error, hotkey, revoke_error: None, requests }
+}
+
+/// Marks each request whose conversation Shifu launched in a home other than this app's (`app_home`) with that
+/// home (`otherHome`, `~`-shortened), so a card never passes off a workbench conversation as this window's namesake.
+/// The card's title comes from the request (the launch record), never from this window's conversations.
+fn label_homes(requests: &mut [Value], app_home: &Path) {
+    let canonical = |p: &Path| fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+    let mine = canonical(app_home);
+    let user = std::env::var_os("HOME").map(PathBuf::from);
+    for request in requests {
+        let other = request["home"].as_str().map(PathBuf::from).filter(|home| canonical(home) != mine).map(|home| {
+            match user.as_deref().and_then(|u| home.strip_prefix(u).ok()) {
+                Some(rest) => format!("~/{}", rest.display()),
+                None => home.display().to_string(),
+            }
+        });
+        request["otherHome"] = serde_json::json!(other);
+    }
 }
 
 /// What changing files look like from outside: name, length and modification time of each file the page reads.
@@ -916,7 +935,7 @@ mod tests {
         let approve_one = || { let id = ask(&home.0, "claude-1", &["com.apple.TextEdit"]); answer(&home.0, &id, true, SystemTime::now()).unwrap(); };
         approve_one();
         let tokens = || vec![launch_token("claude-1")];
-        let click = |generation: u64| json!({"id":1,"method":"click","conversation":"claude-1","task":"t-1","stopGeneration":generation,
+        let click = |generation: u64| json!({"id":1,"method":"click","conversation":"claude-1","stopGeneration":generation,
             "grantTokens":tokens(),"params":{"app":"TextEdit","windowId":7,"x":10,"y":10}});
         let clicked = json!({"id":1,"ok":true,"result":{"action":{"targetWindowId":7},"verification":{"state":"verified"}}});
         // Running: the click reaches the (fake) helper and is recorded.
@@ -1048,8 +1067,12 @@ mod tests {
     #[test]
     fn the_computer_home_is_the_relays_the_system_users_whatever_the_environment_says() {
         // The relay's place: HOME and SHIFU_COMPUTER_HOME do not move it (only the relay's debug-build test
-        // override would, and this test run does not set it).
-        if std::env::var_os("SHIFU_COMPUTER_TEST_FIXED_HOME").is_none() {
+        // overrides would: SHIFU_COMPUTER_TEST_FIXED_HOME, or a temporary SHIFU_HOME, which keeps it beside itself).
+        let temporary = std::env::var_os("SHIFU_HOME").map(PathBuf::from).is_some_and(|h| {
+            let temp = std::env::temp_dir();
+            [temp.canonicalize().unwrap_or(temp.clone()), temp, PathBuf::from("/tmp"), PathBuf::from("/private/tmp")].iter().any(|t| h.starts_with(t))
+        });
+        if std::env::var_os("SHIFU_COMPUTER_TEST_FIXED_HOME").is_none() && !temporary {
             let system = system_home().expect("a home folder in the user database");
             assert_eq!(home(), system.join(".shifu/computer"));
         }
@@ -1074,10 +1097,12 @@ mod tests {
     /// An agent's request, as `shifu computer request` writes it.
     /// `at`: how long ago it was asked, so cards come in a known order.
     fn ask_at(home: &Path, name: &str, apps: &[&str], ago: Duration) -> String {
-        use shifu::computer::grants::{Ask, caller, request};
+        use shifu::computer::grants::{Ask, caller, register_launch, request};
+        // Shifu launched it in a fixture Shifu home with no task list: in no task.
+        register_launch(home, &launch_token(name), &home.join("shifu-home"), name, None, SystemTime::now()).unwrap();
         let me = caller(Some(name), None, Path::new("/nowhere/.shifu"), Some(Path::new("/nowhere/.shifu"))).unwrap();
         let ask = Ask { apps: apps.iter().map(|a| a.to_string()).collect(), foreground: false, duration: Duration::from_secs(7200), reason: "check the build".into() };
-        request(home, &me, &launch_token(name), Some("t-1"), &ask, SystemTime::now() - ago).unwrap()["result"]["requestId"].as_str().unwrap().to_string()
+        request(home, &me, &launch_token(name), None, &ask, SystemTime::now() - ago).unwrap()["result"]["requestId"].as_str().unwrap().to_string()
     }
     fn ask(home: &Path, name: &str, apps: &[&str]) -> String { ask_at(home, name, apps, Duration::ZERO) }
 
@@ -1112,6 +1137,31 @@ mod tests {
         assert!(!grant_file("codex-r").exists());
         // An answered request is gone: answering again fails.
         assert!(answer(&home.0, &first, true, SystemTime::now()).is_err());
+    }
+
+    /// The default two homes, with a conversation of the same name in each: both cards together, each with the
+    /// title and home of its own launch. Only the one not of this app's home is marked as another home's.
+    #[test]
+    fn same_named_conversations_of_two_homes_each_show_their_own_title_and_home() {
+        use shifu::computer::grants::{Ask, Card, Launch, register_launch, request_with};
+        let fixed = Home::new("two-homes");
+        let (workbench, app) = (fixed.0.join("user/.shifu"), fixed.0.join("user/.shifu/app"));
+        fs::create_dir_all(&app).unwrap();
+        let ask = Ask { apps: vec!["com.apple.TextEdit".into()], foreground: false, duration: Duration::from_secs(7200), reason: "edit".into() };
+        for (home, title, ago) in [(&workbench, "Workbench chat", 60), (&app, "Desktop chat", 0)] {
+            let token = shifu::computer::grants::new_token().unwrap();
+            register_launch(&fixed.0, &token, home, "claude-same", Some(title), SystemTime::now()).unwrap();
+            let launch = Launch { home: home.clone(), home_tag: None, conversation: "claude-same".into(), title: Some(title.into()) };
+            request_with(&fixed.0, &launch.caller(), &Card { launch: Some(&launch), standalone: false }, &token, None, &ask,
+                SystemTime::now() - Duration::from_secs(ago)).unwrap();
+        }
+        let mut listed = shifu::computer::grants::list_requests(&fixed.0, SystemTime::now());
+        label_homes(&mut listed, &app);
+        let cards: Vec<(Value, Value)> = listed.iter().map(|r| (r["title"].clone(), r["otherHome"].clone())).collect();
+        assert_eq!(cards, [
+            (serde_json::json!("Workbench chat"), serde_json::json!(workbench.display().to_string())),
+            (serde_json::json!("Desktop chat"), Value::Null),
+        ]);
     }
 
     #[test]

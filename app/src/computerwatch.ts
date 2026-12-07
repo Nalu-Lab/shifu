@@ -431,11 +431,15 @@ export class ComputerWatch {
       const card = el("div", "watch-request");
       card.dataset.id = request.id;
       const head = el("div", "watch-request-head");
-      // A conversation of another Shifu home is named as it is, with its home: this window's titles are another's.
-      const who = el("span", "watch-request-who", request.home ? request.conversation : this.hooks.label(request.conversation));
+      // Who asks, from the launch record Shifu wrote when it started the agent: never this window's conversation of
+      // the same name, which may be another home's namesake.
+      const who = el("span", "watch-request-who", request.standalone
+        ? tr("不是 Shifu 启动的 MCP 客户端", "MCP client not started by Shifu")
+        : request.title ?? request.conversation);
       who.title = request.task ? `${request.conversation} · ${request.task}` : request.conversation;
       head.append(who);
-      if (request.home) head.append(el("span", "watch-request-home", tr(`另一个 Shifu 目录 ${request.home}`, `other Shifu home ${request.home}`)));
+      if (request.home) head.append(el("span", "watch-request-home", tr(`Shifu 目录 ${request.home}`, `Shifu home ${request.home}`)));
+      if (request.standalone) head.append(el("span", "watch-request-home", tr("不限任务", "not tied to a task")));
       head.append(el("span", "watch-request-age", clock(request.createdAt)));
       const apps = el("div", "watch-request-apps");
       for (const app of request.apps) apps.append(el("span", "watch-request-app", app));

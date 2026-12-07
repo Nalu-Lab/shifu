@@ -35,8 +35,22 @@ pub fn fixed_dir() -> Result<PathBuf, String> {
         if let Some(dir) = std::env::var_os("SHIFU_COMPUTER_TEST_FIXED_HOME").filter(|d| !d.is_empty()) {
             return Ok(PathBuf::from(dir));
         }
+        // A debug build given a temporary Shifu home is under test (AGENTS.md rule 5): it keeps its computer-use
+        // folder there too, so launching or closing a test conversation never touches the person's launch records.
+        #[cfg(debug_assertions)]
+        if let Some(home) = std::env::var_os("SHIFU_HOME").filter(|h| !h.is_empty()).map(PathBuf::from).filter(|h| temporary(h)) {
+            return Ok(home.join("computer-fixed"));
+        }
         Ok(user_home()?.join(".shifu/computer"))
     }
+}
+
+/// Whether `path` is in the temporary folder, where tests keep their Shifu homes.
+#[cfg(all(not(test), debug_assertions))]
+fn temporary(path: &Path) -> bool {
+    let canonical = |p: &Path| fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+    let temp = std::env::temp_dir();
+    [temp.clone(), canonical(&temp), PathBuf::from("/tmp"), PathBuf::from("/private/tmp")].iter().any(|t| path.starts_with(t) || canonical(path).starts_with(t))
 }
 
 /// The home directory of this user as the system's user database has it; `$HOME` can be changed by any caller.
@@ -318,26 +332,20 @@ struct Caller {
     /// the CLI records it as that request, so it is not recorded here.
     preparing: bool,
     tokens: Vec<String>,
-    /// Why the caller's task could not be told (`taskUnknown`): its grant cannot be checked against it.
-    task_unknown: Option<String>,
-    /// The Shifu home its task is looked up in (`taskHome`): looked up again just before dispatch, after any wait.
-    task_home: Option<PathBuf>,
 }
 
 impl Caller {
     fn take(request: &mut Value) -> Caller {
-        let (conversation, task, generation, interim, preparing, tokens, task_unknown, task_home) = match request.as_object_mut() {
+        let (conversation, task, generation, interim, preparing, tokens) = match request.as_object_mut() {
             Some(map) => (map.remove("conversation"), map.remove("task"), map.remove("stopGeneration"), map.remove("interim"), map.remove("preparing"),
-                map.remove("grantTokens"), map.remove("taskUnknown"), map.remove("taskHome")),
-            None => (None, None, None, None, None, None, None, None),
+                map.remove("grantTokens")),
+            None => (None, None, None, None, None, None),
         };
         let name = |value: Option<Value>| value.filter(|v| v.as_str().is_some_and(|s| !s.is_empty() && s.len() <= 200)).unwrap_or(Value::Null);
         let tokens = tokens.as_ref().and_then(Value::as_array).map(|all| all.iter().take(8)
             .filter_map(|t| t.as_str().filter(|t| super::grants::valid_token(t)).map(str::to_string)).collect()).unwrap_or_default();
         Caller { conversation: name(conversation), task: name(task), generation: generation.and_then(|g| g.as_u64()),
-                 interim: interim.is_some_and(|i| i != false), preparing: preparing.is_some_and(|p| p == true), tokens,
-                 task_unknown: task_unknown.map(|v| v.as_str().unwrap_or("unknown").chars().take(200).collect()),
-                 task_home: task_home.as_ref().and_then(Value::as_str).map(PathBuf::from).filter(|h| h.is_absolute()) }
+                 interim: interim.is_some_and(|i| i != false), preparing: preparing.is_some_and(|p| p == true), tokens }
     }
 }
 
@@ -411,17 +419,9 @@ impl Relay {
         let generation = read_control(&self.dir).map_err(|e| stopped_refusal(Some(e)))?.generation;
         let grant = super::grants::find(&self.dir, &caller.tokens, generation, (self.clock)())
             .map_err(|denial| super::grants::denial_refusal(&denial))?;
-        if let Some(why) = &caller.task_unknown { return Err(super::grants::task_unknown_refusal(why)); }
-        // The conversation's task now, not as the caller saw it before its idle or typing wait: moved meanwhile, the
-        // grant of its former task does not hold.
-        let task = match (&caller.task_home, caller.conversation.as_str()) {
-            (Some(home), Some(name)) => match crate::sign::task_membership(home, name) {
-                Ok(task) => task.map_or(Value::Null, Value::from),
-                Err(why) => return Err(super::grants::task_unknown_refusal(&why)),
-            },
-            _ => caller.task.clone(),
-        };
-        if super::grants::moved(&grant, &caller.task) || super::grants::moved(&grant, &task) { return Err(super::grants::moved_refusal()); }
+        // The task of the conversation the token was launched as, now (after any idle or typing wait), from the
+        // launch record: never a name or home the caller names.
+        super::grants::check_task(&self.dir, &grant, (self.clock)())?;
         if needs_foreground_grant(method, params) && !grant.foreground { return Err(super::grants::foreground_refusal()); }
         Ok(grant.apps)
     }

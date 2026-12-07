@@ -882,11 +882,17 @@ fn launch_token(name: &str) -> String { grants::sha256_hex(&format!("launch {nam
 
 /// Asks as conversation `name` and has the person approve it; the tokens the caller presents.
 fn approved(dir: &Path, name: &str, apps: &[&str], foreground: bool, duration: Duration) -> Vec<String> {
+    launched(dir, name);
     let me = grants::Caller { name: name.into(), key: name.into() };
     let ask = grants::Ask { apps: apps.iter().map(|a| a.to_string()).collect(), foreground, duration, reason: "test".into() };
     let asked = grants::request(dir, &me, &launch_token(name), None, &ask, fixed_time()).unwrap();
     grants::approve(dir, asked["result"]["requestId"].as_str().unwrap(), fixed_time()).unwrap();
     vec![launch_token(name)]
+}
+
+/// Shifu launched conversation `name` with `launch_token(name)`, in a fixture Shifu home with no task list.
+fn launched(dir: &Path, name: &str) {
+    grants::register_launch(dir, &launch_token(name), &dir.join("shifu-home"), name, None, fixed_time()).unwrap();
 }
 
 fn with_tokens(mut request: Value, tokens: &[String]) -> Value {
@@ -1069,12 +1075,13 @@ fn the_relay_looks_up_the_task_again_just_before_dispatch() {
     fs::create_dir_all(&home).unwrap();
     fs::write(home.join("tasks.json"), r#"{"tasks":[{"id":"t-1","name":"One","agents":["a"]},{"id":"t-2","name":"Two","agents":[]}]}"#).unwrap();
     let mut relay = checking_relay(&dir);
+    launched(&dir, "a");
     let me = grants::Caller { name: "a".into(), key: "a".into() };
     let ask = grants::Ask { apps: vec!["com.apple.TextEdit".into()], foreground: false, duration: grants::DEFAULT_DURATION, reason: "x".into() };
     let asked = grants::request(&dir, &me, &launch_token("a"), Some("t-1"), &ask, fixed_time()).unwrap();
     grants::approve(&dir, asked["result"]["requestId"].as_str().unwrap(), fixed_time()).unwrap();
-    // As the CLI noted it when the command started, before any idle or typing wait.
-    let click = || with_tokens(json!({"id":1,"method":"click","conversation":"a","task":"t-1","taskHome":home,
+    // As the CLI noted it when the command started; the relay reads the task from the launch record instead.
+    let click = || with_tokens(json!({"id":1,"method":"click","conversation":"a","task":"t-1",
         "params":{"app":"com.apple.TextEdit","session":"s","elementIndex":1}}), &[launch_token("a")]);
     let ok = json!({"id":1,"ok":true,"result":{"action":{"targetWindowId":7}}});
     assert_eq!(relay.handle_current(click(), |_| Ok(ok.clone())).unwrap()["ok"], true);

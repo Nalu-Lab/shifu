@@ -52,9 +52,13 @@ export interface Hotkey {
 export interface GrantRequest {
   id: string;
   conversation: string;
-  /** The Shifu home the conversation runs under, when it is not the default one (`name@<tag>` callers): two homes
-   *  can have conversations of the same name, with separate grants. */
+  /** The conversation's title when Shifu launched it (from its launch record, never looked up by name here). */
+  title: string | null;
+  /** The Shifu home Shifu launched it in, when that is not this app's (`otherHome`): two homes can have
+   *  conversations of the same name, with separate grants. */
   home: string | null;
+  /** No Shifu launch stands behind it (an MCP client Shifu did not start): its grant holds in no particular task. */
+  standalone: boolean;
   task: string | null;
   apps: string[];
   foreground: boolean;
@@ -79,7 +83,9 @@ export function toRequest(raw: unknown): GrantRequest | null {
   return {
     id, conversation, apps, durationSeconds: duration, createdAt,
     task: typeof r.task === "string" && r.task ? r.task : null,
-    home: typeof r.caller === "string" && /^[^@]+@[0-9a-f]{1,32}$/.test(r.caller) ? r.caller.split("@")[1] : null,
+    title: typeof r.title === "string" && r.title ? r.title : null,
+    home: typeof r.otherHome === "string" && r.otherHome ? r.otherHome : null,
+    standalone: r.standalone === true,
     foreground: r.foreground === true,
     reason: typeof r.reason === "string" ? r.reason : "",
   };
