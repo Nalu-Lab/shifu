@@ -162,7 +162,7 @@ Shifu's rule is "files are the interface". All of these live in the computer hom
   "point":{"x","y","display"}|null,"before","after","error"}`. `before` and `after` are screenshot file names in
   `actions/shots/`, or null (always null for refusals and text entry). `summary` is short text for people (`click "Save"`), never typed text: `type-text`
   records only the length. Reads are not recorded. Files older than 14 days are deleted by the relay.
-- `control.json`, `grants/` and `actions/` live at one fixed place, `~/.shifu/computer/` under the user's home
+- `control.json`, `grants/`, `grant-requests/` and `actions/` live at one fixed place, `~/.shifu/computer/` under the user's home
   directory as the system reports it (not `$HOME`, not `SHIFU_COMPUTER_HOME`), so every relay driving the real Mac
   sees the same Stop and policy and writes to the one record the panel reads, whatever computer home its caller chose.
   Only test builds may point them elsewhere.
@@ -170,9 +170,14 @@ Shifu's rule is "files are the interface". All of these live in the computer hom
   `shifu computer stop-all` / `resume`. While `stopped` is true, the relay refuses every request that changes the
   screen with `computer_stopped`, and every read that would touch the foreground (`--restore-window`,
   `--foreground-fallback`); plain background reads still work. The check runs just before dispatch, after any idle
-  wait, so a request queued before Stop is refused too. Every Stop increases `stopGeneration`; a request notes the
-  generation when it arrives and is refused at dispatch if the generation has changed, so Stop then Resume during
-  its wait still cancels it. Stop also revokes every grant for good (`revokedAt` is set);
+  wait, so a request queued before Stop is refused too. Every Stop increases `stopGeneration`; the CLI or MCP server reads
+  the generation when the request starts (before any idle wait), sends it with every sub-request, and the relay refuses
+  any sub-request whose generation is no longer current, so Stop then Resume during a wait still cancels it. The rule
+  is applied to what the helper will actually do, not to flag names: `restoreWindow`, `briefForeground` (the fallback
+  read), `keepForeground` and the clipboard all count as touching the foreground. Grants are checked the same way, just
+  before each dispatch, so a grant that expired or was revoked while a request waited stops it. Every
+  read-modify-write of `control.json`, by the app or the CLI, holds an exclusive lock (`control.lock`, `flock`), so a
+  stale copy can never clear a Stop or roll back the generation. Stop also revokes every grant for good (`revokedAt` is set);
   Resume does not bring grants back, so each task asks again. Anyone may stop. Only the person resumes: the button in
   the desktop app, or `shifu computer resume`, which asks macOS to confirm the owner (as `shifu sign` does).
   `overlay` turns the agent cursor (PR F) on or off.
@@ -238,3 +243,13 @@ Third independent review (fresh Codex session) of `7cd417f`: 4 blocking, 1 non-b
 | Stop then Resume during an idle wait | `stopGeneration` in `control.json`; a request from an earlier generation is refused |
 | Records from another computer home miss the panel | `actions/` moved to the fixed place too |
 | `stop-all` missing from the tokenless list (non-blocking) | Added |
+
+Fourth independent review (fresh Codex session) of `158fec8`: 4 blocking, 1 non-blocking.
+
+| Finding | Resolution |
+|---|---|
+| Generation sampled at the relay misses a wait in the CLI | Read when the request starts, sent with every sub-request |
+| Fallback read reaches the helper as `briefForeground` | The rule applies to the helper's effective operation |
+| App and CLI writes to `control.json` can lose a Stop | Exclusive `flock` around every read-modify-write |
+| Grant expiry or revocation while a request waits | Grants re-checked just before each dispatch |
+| `grant-requests/` location (non-blocking) | Added to the fixed place |
