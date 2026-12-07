@@ -941,7 +941,9 @@ async function main() {
       teamBar.render();
     },
     restoreFocus: () => requestAnimationFrame(() => {
-      if (!drawer.showing && (document.activeElement === document.body || document.activeElement === null)) workspace.focusActive();
+      // Nothing else took the keyboard meanwhile: it is nowhere, or still on the hidden drawer's own button.
+      const at = document.activeElement;
+      if (!drawer.showing && (at === null || at === document.body || drawer.element.contains(at))) workspace.focusActive();
     }),
   });
   /** The keyboard to `name`'s tab once it is laid out in front, unless something newer took the front meanwhile. */
@@ -956,6 +958,13 @@ async function main() {
     return drawer.showing && !names.includes(drawer.showing) ? [...names, drawer.showing] : names;
   }
   dockArea.append(drawer.element);
+  // A click or the keyboard landing anywhere in the dock outside the drawer (a tab header, the visible part of the
+  // terminal under it) chooses that window: the drawer goes, and that one is looked at and typed into.
+  const leaveDrawer = (e: Event) => {
+    if (drawer.showing && e.target instanceof Node && !drawer.element.contains(e.target)) drawer.close(false);
+  };
+  dockArea.addEventListener("pointerdown", leaveDrawer, true);
+  dockArea.addEventListener("focusin", leaveDrawer, true);
   /** Whether `name` opens in the drawer: a conversation of a task of several that is not its lead and has no tab. */
   function inDrawer(task: NonNullable<ReturnType<typeof getCurrentTask>>, name: string): boolean {
     const present = task.agents.filter((member) => findAgent(member));

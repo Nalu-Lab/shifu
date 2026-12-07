@@ -320,6 +320,7 @@ scene("what another conversation waits for shows in the lead's window; Answer op
   await expect.poll(() => drawerShows(page)).toBe(null);
 });
 
+const tab = (page, title) => page.locator(".dv-tabs-container .dv-tab", { hasText: title });
 const lastKeyTo = (page) => page.evaluate("(window.__calls.pty_write ?? []).at(-1)?.id ?? null");
 const emitAgents = (page, change) => page.evaluate(`window.__state.agents = window.__state.agents.map(${change}); import("/node_modules/@tauri-apps/api/event.js").then(({ emit }) => emit("agents", { seq: Date.now(), agents: window.__state.agents }))`);
 
@@ -338,9 +339,36 @@ scene("choosing a tab over an open drawer closes it and types into that tab; clo
   await page.waitForTimeout(300);
   await page.keyboard.type("b");
   await expect.poll(() => lastKeyTo(page)).toBe(4);
+  // The tab header itself, clicked while Changelog is in the drawer.
+  await chip(page, "Changelog").click();
+  await inDrawer(page, "Changelog");
+  await tab(page, "Release plan").click();
+  await expect.poll(() => drawerShows(page)).toBe(null);
+  await frontIs(page, "Release plan");
+  await page.waitForTimeout(300);
+  await page.keyboard.type("d");
+  await expect.poll(() => lastKeyTo(page)).toBe(1);
+  expect(await page.evaluate(`import("/src/store.ts").then((m) => m.getActiveAgent())`)).toBe("claude-r");
+  // The visible part of the terminal in front, clicked while Changelog is in the drawer: no tab changes.
+  await chip(page, "Changelog").click();
+  await inDrawer(page, "Changelog");
+  // Left of the drawer and below the tab row: the lead's terminal.
+  const box = await page.locator(".dock-area").boundingBox();
+  expect(await page.evaluate(([x, y]) => !!document.elementFromPoint(x, y)?.closest(".term-panel") && !document.elementFromPoint(x, y)?.closest(".agent-drawer"), [box.x + 100, box.y + 200])).toBe(true);
+  await page.mouse.click(box.x + 100, box.y + 200);
+  await expect.poll(() => drawerShows(page)).toBe(null);
+  await page.waitForTimeout(300);
+  await page.keyboard.type("e");
+  await expect.poll(() => lastKeyTo(page)).toBe(1);
+  expect(await page.evaluate(`import("/src/store.ts").then((m) => m.getActiveAgent())`)).toBe("claude-r");
+  await chip(page, "Smoke tests").click();
+  await frontIs(page, "Smoke tests");
   // Closed with its button: the keyboard is back in the tab in front, without a click.
   await chip(page, "Changelog").click();
   await inDrawer(page, "Changelog");
+  await page.waitForTimeout(300);
+  await page.keyboard.type("x");
+  await expect.poll(() => lastKeyTo(page)).toBe(3);
   await page.locator(".agent-drawer-close").click();
   await expect.poll(() => drawerShows(page)).toBe(null);
   await page.waitForTimeout(300);
