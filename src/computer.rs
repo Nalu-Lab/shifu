@@ -21,8 +21,12 @@ pub const HELP: &str = "shifu computer — 操作本机窗口，不依赖 Orca
     [--wait-for-enabled 控件文字] [--wait-for-window 窗口标题]
     [--screenshot-format png|jpeg] [--screenshot-scale 比例] [--screenshot-max-edge 像素]
     [--foreground-fallback]
+  get-desktop-state [--display ID] [--no-screenshot] [截图选项]   各显示器、前台应用和在屏窗口（不含密码管理器；显示器截图暂未开放）
+  zoom --app <应用> --window-id ID --x X --y Y --width 宽 --height 高 [--screenshot-format png|jpeg]
+                                窗口局部点的区域，按原生分辨率裁图
+  zoom --display ID --x X --y Y --width 宽 --height 高   显示器上的区域（暂未开放，返回 needs_grants）
   click --app <应用> --element-index N
-  click --app <应用> --x X --y Y
+  click --app <应用> --x X --y Y [--capture-id 截图的 captureId]
   set-value --app <应用> --element-index N --value <文字>
   type-text / paste-text --app <应用> --text <文字>
   press-key / hotkey --app <应用> --key <Return|CmdOrCtrl+A>
@@ -32,6 +36,8 @@ pub const HELP: &str = "shifu computer — 操作本机窗口，不依赖 Orca
 所有操作返回 JSON；截图保存为本地文件。先读窗口再使用返回的控件索引。
 --text-stdin / --value-stdin 从标准输入读文字。--session 指定独立操作上下文。
 --full-tree 要求动作返回完整控件树；默认可返回基于上次完整快照的变化。
+--element-frames 给每个控件附上它在本次截图里的像素框 [x,y,宽,高]（snapshot.elementFrames）。
+坐标点击、滚动、拖拽加 --capture-id：截图 60 秒内只能用一次；窗口移动或被新窗口挡住时不发送，返回 stale_capture。
 --match / --limit 缩小控件输出，保留原索引。--role 只留某类控件（如 button，或 'text field,link'）；
 --within 只读某个控件及其下级；--ancestors 给命中的控件带上所在的上级。--wait-for 等待控件文字出现。
 --wait-for-gone 等待控件文字消失；控件树截断时不会据缺失判成功。
@@ -59,8 +65,12 @@ pub const HELP_EN: &str = "shifu computer — operate windows on this Mac, witho
     [--wait-for-enabled element text] [--wait-for-window window title]
     [--screenshot-format png|jpeg] [--screenshot-scale ratio] [--screenshot-max-edge pixels]
     [--foreground-fallback]
+  get-desktop-state [--display ID] [--no-screenshot] [screenshot options]   displays, the frontmost app and on-screen windows (password managers left out; display screenshots are not open yet)
+  zoom --app <app> --window-id ID --x X --y Y --width W --height H [--screenshot-format png|jpeg]
+                                a region in window points, cropped at native resolution
+  zoom --display ID --x X --y Y --width W --height H   a region of a display (not open yet: answers needs_grants)
   click --app <app> --element-index N
-  click --app <app> --x X --y Y
+  click --app <app> --x X --y Y [--capture-id the screenshot's captureId]
   set-value --app <app> --element-index N --value <text>
   type-text / paste-text --app <app> --text <text>
   press-key / hotkey --app <app> --key <Return|CmdOrCtrl+A>
@@ -70,6 +80,8 @@ pub const HELP_EN: &str = "shifu computer — operate windows on this Mac, witho
 Every action returns JSON; screenshots are saved as local files. Read the window first, then use the element indexes it returns.
 --text-stdin / --value-stdin read the text from standard input. --session picks a separate operation context.
 --full-tree makes an action return the full element tree; by default it may return the changes since the last full snapshot.
+--element-frames adds each element's box in this screenshot's pixels, [x,y,width,height] (snapshot.elementFrames).
+Add --capture-id to a coordinate click, scroll or drag: good once, within 60 s of the screenshot; if the window moved or a new window covers the point, nothing is sent and stale_capture is returned.
 --match / --limit narrow the element output and keep the original indexes. --role keeps one kind of element (e.g. button, or 'text field,link');
 --within reads one element and what is under it; --ancestors adds the parents of matched elements. --wait-for waits for element text to appear.
 --wait-for-gone waits for element text to disappear; a truncated element tree never counts as gone.
@@ -133,6 +145,7 @@ pub fn request(args: &[String], namespace: &str) -> Result<Value, String> {
         "type-text" => "typeText", "paste-text" => "pasteText", "press-key" => "pressKey",
         "hotkey" => "hotkey", "scroll" => "scroll", "drag" => "drag",
         "perform-secondary-action" => "performSecondaryAction", "stop" => "stop",
+        "get-desktop-state" => "getDesktopState", "zoom" => "zoom",
         _ => return Err(crate::trf!("不认识的 computer 子命令 {command}", "Unknown computer subcommand {command}")),
     };
     let mut params = json!({"session": namespace});
@@ -145,7 +158,12 @@ pub fn request(args: &[String], namespace: &str) -> Result<Value, String> {
             "--window-id" => ("windowId", "integer"), "--window-index" => ("windowIndex", "integer"),
             "--element-index" => ("elementIndex", "integer"),
             "--from-element-index" => ("fromElementIndex", "integer"), "--to-element-index" => ("toElementIndex", "integer"),
+            // A zoom region may start left of or above the window; the helper clips it.
+            "--x" if command == "zoom" => ("x", "signed"), "--y" if command == "zoom" => ("y", "signed"),
             "--x" => ("x", "number"), "--y" => ("y", "number"),
+            "--width" => ("width", "number"), "--height" => ("height", "number"),
+            "--display" => ("display", "integer"), "--capture-id" => ("captureId", "text"),
+            "--element-frames" => ("elementFrames", "bool"),
             "--from-x" => ("fromX", "number"), "--from-y" => ("fromY", "number"),
             "--to-x" => ("toX", "number"), "--to-y" => ("toY", "number"),
             "--direction" => ("direction", "text"), "--pages" => ("pages", "number"),
@@ -184,6 +202,11 @@ pub fn request(args: &[String], namespace: &str) -> Result<Value, String> {
                 let text = words.next().ok_or_else(|| crate::trf!("{flag} 缺少值", "{flag} needs a value"))?;
                 match kind {
                     "integer" => json!(text.parse::<u32>().map_err(|_| crate::trf!("{flag} 需要非负整数", "{flag} needs a non-negative integer"))?),
+                    "signed" => {
+                        let n = text.parse::<f64>().map_err(|_| crate::trf!("{flag} 需要数字", "{flag} needs a number"))?;
+                        if !n.is_finite() { return Err(crate::trf!("{flag} 需要有限数字", "{flag} needs a finite number")); }
+                        json!(n)
+                    }
                     "number" => {
                         let n = text.parse::<f64>().map_err(|_| crate::trf!("{flag} 需要数字", "{flag} needs a number"))?;
                         if !n.is_finite() || n < 0.0 { return Err(crate::trf!("{flag} 需要非负有限数字", "{flag} needs a non-negative finite number")); }
@@ -195,7 +218,8 @@ pub fn request(args: &[String], namespace: &str) -> Result<Value, String> {
         };
         params[key] = value;
     }
-    if !matches!(command, "capabilities" | "list-apps" | "stop") && params["app"].as_str().is_none_or(|s| s.trim().is_empty()) {
+    let display_zoom = command == "zoom" && !params["display"].is_null();
+    if !matches!(command, "capabilities" | "list-apps" | "stop" | "get-desktop-state") && !display_zoom && params["app"].as_str().is_none_or(|s| s.trim().is_empty()) {
         return Err(crate::lang::tr("请用 --app 明确要操作的应用", "Name the app to operate with --app").into());
     }
     if seen.contains("windowId") && seen.contains("windowIndex") {
@@ -275,6 +299,82 @@ mod tests {
         let r = request(&args(&["click", "--app", "test", "--element-index", "7", "--full-tree"]), "a").unwrap();
         assert_eq!(r["params"]["fullTree"], true);
         assert!(request(&args(&["list-apps", "--full-tree"]), "a").is_err());
+    }
+
+    #[test]
+    fn desktop_state_needs_no_app_and_takes_a_display() {
+        let r = request(&args(&["get-desktop-state", "--display", "69733382", "--screenshot-format", "jpeg"]), "a").unwrap();
+        assert_eq!(r["method"], "getDesktopState");
+        assert_eq!(r["params"], json!({"display":69733382u32, "screenshotFormat":"jpeg", "session":"a"}));
+        for words in [
+            vec!["get-desktop-state", "--app", "x"],
+            vec!["get-desktop-state", "--match", "x"],
+            vec!["get-desktop-state", "--element-frames"],
+            vec!["get-desktop-state", "--capture-id", "cap_1"],
+            vec!["get-app-state", "--app", "x", "--display", "1"],
+        ] { assert!(request(&args(&words), "a").is_err(), "{words:?}"); }
+        assert_eq!(request(&args(&["get-desktop-state", "--background-only"]), "a").unwrap()["params"]["backgroundOnly"], true);
+    }
+
+    #[test]
+    fn zoom_needs_a_window_and_a_region() {
+        let r = request(&args(&["zoom", "--app", "TextEdit", "--window-id", "7", "--x", "10", "--y", "20", "--width", "100.5", "--height", "40"]), "a").unwrap();
+        assert_eq!(r["method"], "zoom");
+        assert_eq!(r["params"]["width"], 100.5);
+        for words in [
+            vec!["zoom", "--app", "x", "--x", "1", "--y", "1", "--width", "1", "--height", "1"],
+            vec!["zoom", "--app", "x", "--window-id", "7", "--x", "1", "--y", "1", "--width", "1"],
+            vec!["zoom", "--app", "x", "--window-id", "7", "--x", "1", "--y", "1", "--width", "0", "--height", "1"],
+            vec!["zoom", "--app", "x", "--window-id", "7", "--x", "1", "--y", "1", "--width", "1", "--height", "1", "--screenshot-scale", "0.5"],
+            vec!["zoom", "--app", "x", "--window-id", "7", "--x", "1", "--y", "1", "--width", "1", "--height", "1", "--no-screenshot"],
+            vec!["click", "--app", "x", "--width", "1"],
+            vec!["zoom", "--display", "1", "--app", "x", "--x", "1", "--y", "1", "--width", "1", "--height", "1"],
+            vec!["zoom", "--display", "1", "--window-id", "7", "--x", "1", "--y", "1", "--width", "1", "--height", "1"],
+            vec!["zoom", "--display", "1", "--x", "1", "--y", "1", "--width", "1"],
+        ] { assert!(request(&args(&words), "a").is_err(), "{words:?}"); }
+    }
+
+    #[test]
+    fn a_zoom_region_may_start_outside_the_window_but_a_click_may_not() {
+        let r = request(&args(&["zoom", "--app", "x", "--window-id", "7", "--x", "-5", "--y", "-2.5", "--width", "10", "--height", "10"]), "a").unwrap();
+        assert_eq!((r["params"]["x"].as_f64(), r["params"]["y"].as_f64()), (Some(-5.0), Some(-2.5)));
+        assert!(request(&args(&["zoom", "--app", "x", "--window-id", "7", "--x", "1", "--y", "1", "--width", "-1", "--height", "1"]), "a").is_err());
+        assert!(request(&args(&["click", "--app", "x", "--x", "-5", "--y", "1"]), "a").is_err());
+    }
+
+    #[test]
+    fn display_zoom_needs_no_app_and_goes_to_the_helper() {
+        // The helper answers needs_grants while display capture is off; the CLI only shapes the request.
+        let r = request(&args(&["zoom", "--display", "69733382", "--x", "0", "--y", "0", "--width", "200", "--height", "100"]), "a").unwrap();
+        assert_eq!(r["params"], json!({"display":69733382u32, "x":0.0, "y":0.0, "width":200.0, "height":100.0, "session":"a"}));
+    }
+
+    #[test]
+    fn capture_ids_go_only_with_coordinate_actions() {
+        for words in [
+            vec!["click", "--app", "x", "--x", "1", "--y", "2", "--capture-id", "cap_1"],
+            vec!["scroll", "--app", "x", "--x", "1", "--y", "2", "--direction", "down", "--capture-id", "cap_1"],
+            vec!["drag", "--app", "x", "--from-x", "1", "--from-y", "2", "--to-x", "3", "--to-y", "4", "--capture-id", "cap_1"],
+        ] { assert_eq!(request(&args(&words), "a").unwrap()["params"]["captureId"], "cap_1", "{words:?}"); }
+        for words in [
+            vec!["click", "--app", "x", "--element-index", "3", "--capture-id", "cap_1"],
+            vec!["click", "--app", "x", "--x", "1", "--y", "2", "--capture-id", " "],
+            vec!["click", "--app", "x", "--capture-id", "cap_1"],
+            vec!["drag", "--app", "x", "--from-element-index", "1", "--to-element-index", "2", "--capture-id", "cap_1"],
+            vec!["type-text", "--app", "x", "--text", "a", "--capture-id", "cap_1"],
+            vec!["get-app-state", "--app", "x", "--capture-id", "cap_1"],
+            // Guarded coordinate actions run in the background only.
+            vec!["click", "--app", "x", "--x", "1", "--y", "2", "--capture-id", "cap_1", "--restore-window"],
+            vec!["drag", "--app", "x", "--from-x", "1", "--from-y", "2", "--to-x", "3", "--to-y", "4", "--capture-id", "cap_1", "--restore-window"],
+        ] { assert!(request(&args(&words), "a").is_err(), "{words:?}"); }
+    }
+
+    #[test]
+    fn element_frames_go_with_window_snapshots() {
+        assert_eq!(request(&args(&["get-app-state", "--app", "x", "--element-frames"]), "a").unwrap()["params"]["elementFrames"], true);
+        assert_eq!(request(&args(&["click", "--app", "x", "--element-index", "1", "--element-frames"]), "a").unwrap()["params"]["elementFrames"], true);
+        assert!(request(&args(&["list-windows", "--app", "x", "--element-frames"]), "a").is_err());
+        assert!(request(&args(&["zoom", "--app", "x", "--window-id", "1", "--x", "0", "--y", "0", "--width", "1", "--height", "1", "--element-frames"]), "a").is_err());
     }
 
     #[test]

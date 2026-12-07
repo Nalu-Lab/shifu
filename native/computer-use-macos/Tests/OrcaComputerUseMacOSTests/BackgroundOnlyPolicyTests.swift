@@ -6,7 +6,7 @@ final class BackgroundOnlyPolicyTests: XCTestCase {
         for method in ["click", "performSecondaryAction", "typeText", "pasteText", "pressKey", "hotkey", "scroll", "drag"] {
             XCTAssertThrowsError(try BackgroundOnlyPolicy.validate(method: method), method)
         }
-        for method in ["getAppState", "listApps", "listWindows", "setValue"] {
+        for method in ["getAppState", "getDesktopState", "zoom", "listApps", "listWindows", "setValue"] {
             XCTAssertNoThrow(try BackgroundOnlyPolicy.validate(method: method), method)
         }
     }

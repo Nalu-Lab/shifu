@@ -21,10 +21,11 @@ pub fn validate(method: &str, params: &Value) -> Result<(), String> {
         if params["restoreWindow"] == true || params["foregroundFallback"] == true || params["briefForeground"] == true {
             return Err(crate::lang::tr("--background-only 不能使用前台恢复或前台读取兜底", "--background-only cannot use foreground restore or the foreground read fallback").into());
         }
-        if !matches!(method, "handshake" | "listApps" | "listWindows" | "getAppState" | "setValue") {
+        if !matches!(method, "handshake" | "listApps" | "listWindows" | "getAppState" | "getDesktopState" | "zoom" | "setValue") {
             return Err(crate::lang::tr("--background-only 仅支持读取和文本框 set-value；当前动作可能改变焦点、打开窗口或使用合成输入／剪贴板，未执行", "--background-only only supports reads and set-value on text fields; this action may change focus, open windows or use synthetic input/the clipboard, so it was not run").into());
         }
     }
+    validate_observation(method, params)?;
     let waiting = has_any(params, WAIT_OPTIONS);
     if !params["waitFor"].is_null() && params["waitFor"] == params["waitForGone"] {
         return Err(crate::lang::tr("等待出现和消失的文字不能相同", "The text to wait to appear and to disappear cannot be the same").into());
@@ -68,6 +69,67 @@ pub fn validate(method: &str, params: &Value) -> Result<(), String> {
     }
     if !params["expectPath"].is_null() && params["expectPath"] == params["expectMissingPath"] {
         return Err(crate::lang::tr("存在和不存在条件不能指向同一路径", "The exists and missing conditions cannot name the same path").into());
+    }
+    Ok(())
+}
+
+/// The keys each new observation request takes; anything else is refused rather than silently ignored.
+const DESKTOP_KEYS: &[&str] = &["session", "display", "noScreenshot", "screenshotFormat", "screenshotScale", "screenshotMaxEdge", "backgroundOnly"];
+const ZOOM_KEYS: &[&str] = &["session", "app", "windowId", "display", "x", "y", "width", "height", "screenshotFormat", "backgroundOnly"];
+/// Methods that act on a window and return its snapshot, so they can carry element frames.
+const WINDOW_SNAPSHOT_METHODS: &[&str] = &["getAppState", "click", "performSecondaryAction", "setValue", "typeText", "pasteText", "pressKey", "hotkey", "scroll", "drag"];
+
+/// get-desktop-state, zoom, element frames and capture IDs.
+fn validate_observation(method: &str, params: &Value) -> Result<(), String> {
+    let only = |keys: &[&str]| -> Result<(), String> {
+        let extra: Vec<&String> = params.as_object().map(|o| o.keys().filter(|k| !keys.contains(&k.as_str())).collect()).unwrap_or_default();
+        match extra.first() {
+            None => Ok(()),
+            Some(key) => Err(crate::trf!("{method} 不接受 {key}", "{method} does not take {key}")),
+        }
+    };
+    match method {
+        "getDesktopState" => only(DESKTOP_KEYS)?,
+        "zoom" => {
+            only(ZOOM_KEYS)?;
+            // A window (--app and --window-id) or a display (--display, answered with needs_grants until grants).
+            let display = !params["display"].is_null();
+            if display && (!params["app"].is_null() || !params["windowId"].is_null()) {
+                return Err(crate::lang::tr("zoom 只放大一个窗口（--app 和 --window-id）或一个显示器（--display），不能同时给", "zoom takes one window (--app and --window-id) or one display (--display), not both").into());
+            }
+            let target: &[&str] = if display { &[] } else { &["windowId"] };
+            for key in target.iter().chain(["x", "y", "width", "height"].iter()) {
+                if params[key].is_null() { return Err(crate::trf!("zoom 需要 {key}", "zoom needs {key}")); }
+            }
+            if params["width"].as_f64() == Some(0.0) || params["height"].as_f64() == Some(0.0) {
+                return Err(crate::lang::tr("zoom 的宽和高需大于零", "zoom's width and height must be greater than zero").into());
+            }
+        }
+        _ => {
+            for (key, owner) in [("display", "get-desktop-state"), ("width", "zoom"), ("height", "zoom")] {
+                if !params[key].is_null() { return Err(crate::trf!("{key} 只用于 {owner}", "{key} is only for {owner}")); }
+            }
+        }
+    }
+    if params["elementFrames"] == true && !WINDOW_SNAPSHOT_METHODS.contains(&method) {
+        return Err(crate::lang::tr("--element-frames 只用于读取或操作窗口", "--element-frames is only for reading or acting on a window").into());
+    }
+    if let Some(id) = params.get("captureId") {
+        if id.as_str().is_none_or(|s| s.trim().is_empty()) { return Err(crate::lang::tr("--capture-id 不能为空", "--capture-id cannot be empty").into()); }
+        let coordinates: &[&str] = match method {
+            "click" | "scroll" => &["x", "y"],
+            "drag" => &["fromX", "fromY", "toX", "toY"],
+            _ => return Err(crate::lang::tr("--capture-id 只用于坐标点击、滚动和拖拽", "--capture-id is only for coordinate clicks, scrolls and drags").into()),
+        };
+        if has_any(params, &["elementIndex", "fromElementIndex", "toElementIndex"]) || coordinates.iter().any(|k| params[*k].is_null()) {
+            return Err(crate::lang::tr("--capture-id 只用于坐标动作，不和控件索引同用", "--capture-id is only for coordinate actions, not with element indexes").into());
+        }
+        if params["restoreWindow"] == true {
+            return Err(crate::lang::tr(
+                "--capture-id 不和 --restore-window 同用：带核对的坐标动作在后台执行。要在前台操作，先把窗口拿到前台，再重新观察，然后操作",
+                "--capture-id does not go with --restore-window: guarded coordinate actions run in the background. For foreground work, raise the window first, observe again, then act",
+            ).into());
+        }
     }
     Ok(())
 }
@@ -170,6 +232,11 @@ pub fn execute_gated(mut request: Value, gate: &Gate, mut call: impl FnMut(Value
         (request["method"] == "typeText" && !params["elementIndex"].is_null(), "actions", "typeTextElement", "feature_unsupported", crate::lang::tr("按控件索引输入文字", "typing text by element index")),
         // Without it an older helper would leave the person's desktop with the target app in front.
         (params["restoreWindow"] == true || params["foregroundFallback"] == true, "input", "foregroundRestore", "feature_unsupported", crate::lang::tr("前台操作后还原原应用、窗口和鼠标位置", "restoring the previous app, window and mouse position after foreground actions")),
+        (request["method"] == "getDesktopState", "observation", "desktopState", "feature_unsupported", crate::lang::tr("桌面状态与显示器截图", "desktop state and display screenshots")),
+        (request["method"] == "zoom", "observation", "zoom", "feature_unsupported", crate::lang::tr("窗口区域放大", "zooming into a window region")),
+        (params["elementFrames"] == true, "observation", "screenshotPixelFrames", "feature_unsupported", crate::lang::tr("控件截图像素框", "element frames in screenshot pixels")),
+        // An older helper would ignore the ID and click a screen that may have changed.
+        (!params["captureId"].is_null(), "actions", "captureId", "feature_unsupported", crate::lang::tr("截图 captureId 核对", "checking a screenshot's captureId")),
     ];
     if verification_capabilities.iter().any(|&(required, ..)| required) {
         // Older helpers ignore unknown parameters. Verify support before sending the target request.
@@ -220,6 +287,9 @@ pub fn execute_gated(mut request: Value, gate: &Gate, mut call: impl FnMut(Value
     let filtered = FILTERS.iter().any(|key| !options[key].is_null());
     if waiting || filtered { request["params"]["fullTree"] = json!(true); }
     if !options["waitForEnabled"].is_null() { request["params"]["includeEnabledElements"] = json!(true); }
+    // Under a wait the caller keeps only the last response, so no response in the loop may become the helper's
+    // baseline of what the caller saw (an element index sent by pixels is checked against that baseline).
+    if waiting { request["params"]["mayDiscard"] = json!(true); }
     // A client that saw only matching rows cannot reconstruct the next delta.
     if filtered { request["params"]["treeViewFiltered"] = json!(true); }
     let timeout = Duration::from_millis(options["timeoutMs"].as_u64().unwrap_or(5000));
@@ -301,7 +371,7 @@ pub fn execute_gated(mut request: Value, gate: &Gate, mut call: impl FnMut(Value
         request["method"] = json!("getAppState");
         request["params"].as_object_mut().unwrap().retain(|k, _| SCREENSHOT_OPTIONS.contains(&k.as_str())
             || matches!(k.as_str(), "app" | "session" | "windowId" | "windowIndex" | "noScreenshot" | "fullTree"
-                | "treeViewFiltered" | "backgroundOnly" | "includeEnabledElements"));
+                | "treeViewFiltered" | "backgroundOnly" | "includeEnabledElements" | "elementFrames" | "mayDiscard"));
         let interval = if options["foregroundFallback"] == true { (timeout / 2).min(Duration::from_millis(200)) } else { Duration::from_millis(200) };
         std::thread::sleep(interval.min(timeout.saturating_sub(start.elapsed())));
         if target_lost { continue; }
@@ -336,6 +406,8 @@ pub fn execute_gated(mut request: Value, gate: &Gate, mut call: impl FnMut(Value
         if !response["result"].is_object() { response["result"] = json!({}); }
         let (next_step, message) = match response["error"]["code"].as_str() {
             Some("permission_denied") => ("check_permissions", crate::lang::tr("请检查辅助功能与屏幕录制权限，完成授权后再决定下一步；不会自动重试", "Check the Accessibility and Screen Recording permissions, and decide the next step once access is granted; nothing is retried automatically")),
+            Some("needs_grants") => ("window_capture", crate::lang::tr("整屏截图和整屏放大还没有开放；请改用一个窗口的截图或 zoom --app --window-id", "Whole-display screenshots and display zoom are not available yet; use a window's screenshot or zoom --app --window-id instead")),
+            Some("pixel_fallback_needs_background") => ("use_background", crate::lang::tr("这个控件只能按像素点击或滚动，前台模式不这样做；请去掉 --restore-window 重试，走带核对的后台路径", "This element can only be clicked or scrolled by pixels, which foreground mode does not do; retry without --restore-window so the checked background path is used")),
             Some("app_blocked" | "invalid_argument" | "background_only_unsupported") => ("stop", crate::lang::tr("请停止当前请求，检查应用限制、后台模式或修正参数后再决定下一步", "Stop this request; check the app's limits or background mode, or fix the options, before deciding the next step")),
             _ => ("observe", crate::lang::tr("请先观察当前状态，确认动作是否已执行，再决定下一步；不会自动重试", "Observe the current state first and confirm whether the action ran before deciding the next step; nothing is retried automatically")),
         };
@@ -380,8 +452,13 @@ pub fn execute_gated(mut request: Value, gate: &Gate, mut call: impl FnMut(Value
             let mut view = json!({"filtered":true,"matched":matched,"shown":shown,"omitted":matched - shown,"indexesPreserved":true});
             if options["ancestors"] == true { view["ancestorsShown"] = json!(keep.len() - shown); }
             if !options["within"].is_null() { view["withinFound"] = json!(scope.is_some()); }
+            let shown: HashSet<String> = keep.iter().filter_map(|&i| index_of(all[i])).map(|n| n.to_string()).collect();
             snap["treeText"] = json!(text);
             snap["view"] = view;
+            // Frames follow the rows shown, so a filtered read stays small.
+            if let Some(frames) = snap.get_mut("elementFrames").and_then(|f| f.get_mut("frames")).and_then(Value::as_object_mut) {
+                frames.retain(|index, _| shown.contains(index));
+            }
         }
     }
     Ok(response)
@@ -534,6 +611,7 @@ mod tests {
     fn filtered_output_preserves_indexes_and_reports_omissions() {
         let r = execute(request("getAppState", json!({"match":"保存","limit":1})), |_| Ok(snapshot("App=x\nWindow: 保存\n\n0 window\n\t17 button 保存\n\t28 button 另存保存\nThe focused UI element is 17 button 保存."))).unwrap();
         assert_eq!(r["result"]["snapshot"]["treeText"], "\t17 button 保存");
+        assert!(r["result"]["snapshot"].get("elementFrames").is_none(), "frames appear only when asked for");
         assert_eq!(r["result"]["snapshot"]["view"]["matched"], 2);
         assert_eq!(r["result"]["snapshot"]["view"]["shown"], 1);
     }
@@ -806,6 +884,104 @@ mod tests {
             assert_eq!(r["ok"], true);
             assert_eq!(r["result"]["postcondition"]["state"], "met");
         }
+    }
+    #[test]
+    fn new_observation_requests_need_a_helper_that_knows_them() {
+        for (method, params, capability) in [
+            ("getDesktopState", json!({}), "desktopState"),
+            ("zoom", json!({"windowId":1,"x":0,"y":0,"width":5,"height":5}), "zoom"),
+            ("getAppState", json!({"elementFrames":true}), "screenshotPixelFrames"),
+            ("click", json!({"x":1,"y":2,"captureId":"cap_1"}), "captureId"),
+        ] {
+            let mut sent = Vec::new();
+            let r = execute(json!({"id":1,"method":method,"params":params}), |q| {
+                sent.push(q["method"].as_str().unwrap().to_owned());
+                Ok(json!({"ok":true,"result":{"supports":{"observation":{"screenshot":true},"actions":{"click":true}}}}))
+            }).unwrap();
+            assert_eq!(r["error"]["code"], "feature_unsupported", "{capability}");
+            assert_eq!(sent, ["handshake"], "{capability}: the target request must not reach an old helper");
+        }
+        let mut sent = Vec::new();
+        let r = execute(json!({"id":1,"method":"click","params":{"app":"x","x":1,"y":2,"captureId":"cap_1"}}), |q| {
+            sent.push(q["method"].as_str().unwrap().to_owned());
+            if q["method"] == "handshake" { return Ok(json!({"ok":true,"result":{"supports":{"actions":{"captureId":true}}}})); }
+            assert_eq!(q["params"]["captureId"], "cap_1");
+            Ok(json!({"ok":false,"error":{"code":"stale_capture","message":"window 9 now covers (1, 2)"}}))
+        }).unwrap();
+        assert_eq!(sent, ["handshake", "click"]);
+        assert_eq!(r["error"]["code"], "stale_capture");
+        assert_eq!(r["result"]["recovery"]["nextStep"], "observe");
+        assert_eq!(r["result"]["recovery"]["automaticRetry"], false);
+    }
+
+    #[test]
+    fn a_refused_foreground_pixel_fallback_points_to_the_background_path() {
+        let r = execute(json!({"id":1,"method":"click","params":{"app":"x","elementIndex":3,"restoreWindow":true}}), |q| {
+            if q["method"] == "handshake" { return Ok(json!({"ok":true,"result":{"supports":{"input":{"foregroundRestore":true}}}})); }
+            Ok(json!({"ok":false,"error":{"code":"pixel_fallback_needs_background","message":"retry without --restore-window"}}))
+        }).unwrap();
+        assert_eq!(r["error"]["code"], "pixel_fallback_needs_background");
+        assert_eq!(r["result"]["recovery"]["nextStep"], "use_background");
+    }
+    #[test]
+    fn display_zoom_without_grants_points_to_window_capture() {
+        let r = execute(request("zoom", json!({"display":1,"x":0,"y":0,"width":10,"height":10})), |q| {
+            if q["method"] == "handshake" { return Ok(json!({"ok":true,"result":{"supports":{"observation":{"zoom":true,"displayZoom":false}}}})); }
+            Ok(json!({"ok":false,"error":{"code":"needs_grants","message":"display zoom is off","recovery":"window_capture"}}))
+        }).unwrap();
+        assert_eq!(r["error"]["code"], "needs_grants");
+        assert_eq!(r["error"]["recovery"], "window_capture");
+        assert_eq!(r["result"]["recovery"]["nextStep"], "window_capture");
+    }
+    #[test]
+    fn every_read_inside_a_wait_may_be_discarded() {
+        // A failed wait returns only an error: none of its reads may become the baseline of what the caller saw.
+        let mut seen = Vec::new();
+        let r = execute(request("getAppState", json!({"waitFor":"Ready","timeoutMs":250})), |q| {
+            if q["method"] == "handshake" { return Ok(json!({"ok":true,"result":{"supports":{}}})); }
+            seen.push(q["params"]["mayDiscard"].clone());
+            Ok(json!({"ok":true,"result":{"snapshot":{"window":{"id":9},"treeText":"0 AXWindow Busy"}}}))
+        }).unwrap();
+        assert_eq!(r["error"]["code"], "postcondition_timeout");
+        assert!(seen.len() >= 2, "{seen:?}");
+        assert!(seen.iter().all(|flag| *flag == json!(true)), "{seen:?}");
+        let mut plain = Vec::new();
+        execute(request("getAppState", json!({})), |q| {
+            if q["method"] != "handshake" { plain.push(q["params"].get("mayDiscard").cloned()); }
+            Ok(json!({"ok":true,"result":{"snapshot":{"window":{"id":9},"treeText":""}}}))
+        }).unwrap();
+        assert_eq!(plain, [None]);
+    }
+    #[test]
+    fn stopped_drag_reports_an_unknown_effect_and_asks_to_observe() {
+        let r = execute(request("drag", json!({"fromX":1,"fromY":2,"toX":3,"toY":4,"captureId":"cap_1"})), |q| {
+            if q["method"] == "handshake" { return Ok(json!({"ok":true,"result":{"supports":{"actions":{"captureId":true}}}})); }
+            Ok(json!({"ok":false,"error":{"code":"stale_capture","message":"released short","effect":"unknown"}}))
+        }).unwrap();
+        assert_eq!(r["error"]["effect"], "unknown");
+        assert_eq!(r["result"]["recovery"]["nextStep"], "observe");
+    }
+    #[test]
+    fn filtered_reads_keep_only_the_frames_of_rows_shown() {
+        let r = execute(request("getAppState", json!({"match":"保存"})), |_| {
+            let mut s = snapshot("0 window\n\t17 button 保存\n\t28 button 取消");
+            s["result"]["snapshot"]["elementFrames"] = json!({"space":"screenshot","frames":{"0":[0,0,10,10],"17":[1,2,3,4],"28":[5,6,7,8]}});
+            Ok(s)
+        }).unwrap();
+        assert_eq!(r["result"]["snapshot"]["elementFrames"]["frames"], json!({"17":[1,2,3,4]}));
+        assert_eq!(r["result"]["snapshot"]["elementFrames"]["space"], "screenshot");
+    }
+    #[test]
+    fn element_frames_survive_waiting_polls() {
+        let mut calls = 0;
+        execute(request("click", json!({"elementIndex":1,"elementFrames":true,"waitFor":"Ready","timeoutMs":1000})), |q| {
+            if q["method"] == "handshake" { return Ok(json!({"ok":true,"result":{"supports":{"observation":{"screenshotPixelFrames":true}}}})); }
+            calls += 1;
+            assert_eq!(q["params"]["elementFrames"], true);
+            if calls == 1 { let mut s = snapshot("0 window"); s["result"]["action"] = json!({"targetWindowId":23}); Ok(s) }
+            else { Ok(snapshot("0 window\n1 text Ready")) }
+        }).unwrap();
+        assert_eq!(calls, 2);
     }
     #[test]
     fn rejects_conflicting_text_conditions() {

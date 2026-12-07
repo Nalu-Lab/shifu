@@ -74,7 +74,45 @@ shifu computer type-text --app com.apple.TextEdit --window-id 123 --element-inde
 - `ok: true` 表示请求执行成功，动作是否达成要看 `action.verification` 和实际回读。`unverified`、超时、断线均不能宣称完成；先观察再决定下一步，不能盲目重试可能发送/删除的操作。
 - 动作已返回、后续读取失败时，返回 `ok: false / observation_failed`，保留 `result.action` 和实际目标窗口；`result.observationError`（原生读取）或 `result.postcondition.state`（等待核对）说明失败发生在观察阶段。此时不要重复动作，先重新读取目标。
 - 返回 JSON 的失败响应还包含 `result.recovery`：`nextStep` 为 `observe`、`check_permissions` 或 `stop`，`automaticRetry` 始终为 false。`actionReported` 仅说明是否有动作回执，为 false 时不能推断动作未发生。原始错误、快照和动作保留；恢复建议不会自行执行输入、切前台或重做动作。首次传输错误仍直接报告结果未知。
-- 不自动接管授权框、提交表单、发送消息、购买或删除。调用者仍受当前任务授权约束。辅助程序保留上游对敏感系统应用的拦截。
+- 不自动接管授权框、提交表单、发送消息、购买或删除。调用者仍受当前任务授权约束。辅助程序保留上游对敏感系统应用（密码管理器）的拦截：不读、不操作，也不出现在显示器截图和桌面窗口列表里。
+
+## 整个桌面、放大和截图核对
+
+```bash
+# 各显示器、前台应用、每个显示器上的在屏窗口（显示器截图暂未开放，见下）。
+shifu computer get-desktop-state --json
+# 读窗口时给每个控件附上它在截图里的像素框。
+shifu computer get-app-state --app com.apple.TextEdit --window-id 123 --element-frames
+# 把窗口里 (40,80) 起 200×60 点的一块按原生分辨率裁出来。
+shifu computer zoom --app com.apple.TextEdit --window-id 123 --x 40 --y 80 --width 200 --height 60
+# 按截图坐标点击，并带上那张截图的 captureId。
+shifu computer click --app com.apple.TextEdit --window-id 123 --x 120 --y 96 --capture-id cap_0123456789abcdef
+```
+
+**`get-desktop-state`** 只读。返回 `displays`（`id`、`frame`、`scale`、`isMain`，以及该显示器上的普通在屏窗口 `windows`：`app`、`bundleId`、`pid`、`windowId`、`title`、`frame`，从前到后）、`frontmostApp` 和 `excludedWindowCount`。不列出选择不共享的窗口（和 `list-windows` 一样）。坐标是全局点（左上角为原点，与 `list-windows` 一致）；窗口按面积最大的那块归到一个显示器。
+
+**显示器截图目前关闭。** 整个显示器的画面会露出上面所有应用，要等按任务授权（之后的版本）才打开，由辅助程序里唯一的开关 `DisplayCaptureSwitch.enabledUntilGrants` 控制；`capabilities` 的 `supports.observation.displayScreenshot` 报告它。关闭时 `get-desktop-state` 只返回列表，`screenshot` 为 null，`screenshotStatus` 为 `{"state":"skipped","code":"needs_grants","recovery":"window_capture"}`：需要画面时用 `get-app-state --window-id` 或 `zoom` 拍单个窗口。`--display`（用 `displays[].id` 选显示器，默认主显示器）和截图选项留给开放之后。
+
+开放后的显示器截图已经按披露规则写好：截图只用 ScreenCaptureKit，过滤器是“只包含”式的：在截图那一刻列出在屏窗口，去掉被拦截的应用（上面那份密码管理器名单）、Shifu Computer Use 自己和认不出所属应用的窗口，只拍剩下这些窗口。之后才打开的窗口不在名单里，拍不进去。被拦截的窗口也不出现在窗口列表和 `frontmostApp` 里（`excludedWindowCount` 只给个数）。ScreenCaptureKit 不可用或出错时截图被拒绝（`screenshotStatus.state: failed`，`code` 如 `capture_unavailable`），列表照常返回；不会退回 CGWindowList 等别的截图方式。没有屏幕录制权限时 `code` 为 `permission_denied`，不会弹授权框。哪些窗口可以拍由一个函数决定（`DisclosurePolicy.shownWindows`，它用 `excludes`），之后的任务授权在这里传入授权应用，只拍授权应用的窗口。
+
+显示器截图上的像素换成窗口局部点：`像素x / scaleX + 显示器 frame.x - 窗口 frame.x`（纵向同理）；`screenshot.origin` 是该显示器的左上角。
+
+**`--element-frames`**（`get-app-state` 和窗口动作的回读）在 `snapshot.elementFrames` 里给出 `{"space":"screenshot","frames":{"控件索引":[x,y,宽,高]}}`：控件在本次截图里的像素框，向外取整、裁到图内，完全在图外的控件不列。没有截图时 `space` 为 `window`，单位是窗口点。控件树文字不变；只按需返回，`--match` 等筛选后只保留显示出来的行的框。窗口点 = 像素 / `scaleX`（`scaleY`）。
+
+**`zoom`** 用窗口局部点指定区域（`--x`、`--y` 可以为负，超出窗口的部分裁掉），用 ScreenCaptureKit 只拍这一个窗口（盖在上面的其他窗口不会进图，失败时不换别的方式），返回该区域在原生分辨率下的裁图，保存路径同普通截图；`screenshot.region` 是实际裁取的区域（窗口点），图上像素换回窗口点为 `region.x + 像素x / scaleX`。只能放大在屏窗口；`--screenshot-format` 可选，不接受缩放参数。裁图不会被缩小：按原生分辨率超过 8 MB 时拒绝（`invalid_argument`），请缩小区域。`zoom --display <displays[].id> --x --y --width --height`（显示器局部点，不带 `--app`）放大显示器上的一块，和显示器截图一样目前关闭，返回 `needs_grants`（`error.recovery` 与 `result.recovery.nextStep` 都是 `window_capture`），请改放大单个窗口。
+
+**截图核对（captureId）：** 每张截图（窗口截图、zoom，以及开放后的显示器截图）都有 `screenshot.captureId`。60 秒从截图前读取窗口叠放顺序的那一刻算起。读不到叠放顺序，或叠放顺序里窗口的位置和截图时的不一致时，画面照常返回，但 `captureId` 为 `null`：这张图不能用来做带核对的坐标动作，要先重新观察（`get-app-state` 或 `zoom`），拿到有 ID 的截图再操作。坐标 `click`、`scroll`、`drag` 可以加 `--capture-id`，建议都加：
+
+- 该 ID 必须是本操作上下文（`--session`/`SHIFU_ID`）拍的、60 秒内、还没用过；一个 ID 只能用一次，检查时即作废。
+- 动作只能指向那张截图拍到的东西：窗口截图和 zoom 只认拍到的那个窗口，目标点必须落在拍到的范围里（整个窗口或 zoom 区域，显示器截图则是该显示器）。
+- 发送前，辅助程序按窗口服务器的真实叠放顺序（`CGWindowListCopyWindowInfo` 在屏列表，从前到后）比对：目标窗口仍是同一个窗口、位置大小不变（容差 2 点），目标点仍落在它现在的范围里，并且目标点上没有截图时不在那里的窗口（表单、对话框、弹层等）。这里比的是真实窗口，不是截图：被排除、截图里看不到的应用窗口挡住目标点同样算变化。读不到叠放顺序时一律拒绝。
+- `--capture-id` 不和 `--restore-window` 同用（`invalid_argument`，ID 不会被用掉）：带核对的坐标动作只在后台执行。要在前台操作，先把窗口拿到前台，再重新观察，然后操作。
+- 点击在每次按下前、滚动在滚轮事件前的一刻再核对一次（后台 WebKit 点击在窗口成为关键窗口之后；前台在指针移过去之后）：切换焦点或移动指针本身弹出表单、窗口挪了位置时不按下。双击、三击中途不符时，剩下的不发送，返回 `stale_capture` 和 `error.effect: "unknown"`（已经按下的那几下效果未知）。
+- 截图里的应用已退出、窗口已关闭（核对前后都算）时同样返回 `stale_capture`（ID 已用掉）。60 秒的期限一直核对到发送前的最后一刻：读控件树慢到超过期限时也返回 `stale_capture`。
+- 不符时什么也不发送，返回 `stale_capture`，`result.recovery.nextStep` 为 `observe`：重新观察，拿新截图和新 ID；不要去掉 `--capture-id` 重试。
+- 拖拽在按下前核对起点和终点（后台拖拽在窗口成为关键窗口之后、按下前的一刻再核一次，不符就不按下，返回 `stale_capture`），在最后一段移动前和松开前再核对终点。最后一段前终点不符时停止移动、在当前位置松开；最后一段移动本身让终点变了（弹出放置目标或表单）时，仍在终点原地松开（按键不能一直按着）。按控件索引的前台拖拽（`--restore-window`）按指针位置投递，所以终点上不能有任何其他窗口，读取时就在那里的浮动窗口也不行（否则会放进那个窗口），不符时不按下。这两种都返回 `stale_capture` 和 `error.effect: "unknown"`：拖拽已部分或全部生效（滑块会随移动生效，松开也可能放下东西），不会拖回原处；先观察，不要重做。
+- 按控件索引点击、滚动或拖拽时，若控件没有对应的辅助功能动作、要改在它的中心按像素派发，也做同样的核对，对照的是调用方最近一次实际收到的该窗口读取（动作前辅助程序自己的刷新不算，被拒绝的动作也不会把新画面当成已看过）：窗口变了、中心点落在那次读取的窗口范围外，或中心点上多了新窗口，就返回 `stale_capture`，不发送。这项核对在辅助程序 1.1.0 起才有；CLI 不为它单独查版本（否则旧辅助程序上所有按索引的点击都会被拒绝），旧辅助程序仍照旧按像素派发。
+- 不带 `--capture-id` 的坐标动作和以前一样。旧辅助程序不认识这些请求或参数时，CLI 先查能力，返回 `feature_unsupported`，目标请求不发送。
 
 ## 筛选、等待和结果核对
 
@@ -154,7 +192,7 @@ Finder 等应用可能把临时编辑框作为独立的小窗口暴露，而不�
 
 **空闲门槛：** 需要前台或剪贴板的请求，只在本人已有 10 秒没用键盘鼠标时发出。读的是 macOS 记录的硬件键鼠事件（按键、修饰键、移动、按下、拖动、滚轮）；辅助程序自己的后台点击不算本人，前台点击和按键由 Shifu 记在 `<computer home>/foreground-input.json`，同样不算本人。没到 10 秒时等本人停手：默认最多等 90 秒，可用 `--idle-wait-ms` 设为 0–600000 毫秒（只给 `--timeout-ms` 时按它）；这样本人正在打字时，请求通常等到下一次停顿就执行，而不是被拒绝。等满仍不空闲才返回 `ok:false`、`error.code: user_active`，请求没有发出，`result.foregroundGate` 给出空闲秒数，`result.recovery.nextStep` 为 `use_background_or_wait`。成功的请求同样带 `result.foregroundGate`。
 
-**还原：** 前台请求结束后（失败也一样），辅助程序把原前台应用重新激活、把它原来的聚焦窗口提回前面，并把鼠标移回原位；`result.foregroundRestore` 记录 `app`（`restored`、`unchanged`、`kept`、`failed`、`unknown`）和 `pointer`（`restored`、`unchanged`、`failed`）。多步前台流程（Finder 改名、文件选择框的“前往文件夹”）中间一步加 `--keep-foreground`，暂不还原前台，鼠标仍还原；最后一步不加，交还前台。旧辅助程序不会还原，CLI 发现它不支持时拒绝前台请求（`feature_unsupported`），需要重新运行 `bash scripts/install-computer.sh`。
+**还原：** 前台请求结束后（失败也一样），辅助程序把原前台应用重新激活、把它原来的聚焦窗口提回前面，并把鼠标移回原位；原状态（前台应用、聚焦窗口、鼠标位置）在最后一次核对接收窗口之前记下；只有辅助程序真正动了前台之后才还原：第一次发送事件、激活或提起窗口，或者执行辅助功能动作或写值（`--restore-window` 下即使目标本来就在前台，例如按下一个会打开浏览器的链接）。`--restore-window` 每个请求只在开头把目标拿到前台一次：之后选窗口只读不提（辅助功能暂时给不出聚焦窗口时也不再激活），读完控件树后也不再提一次。按控件索引的点击、滚动在拿到前台之前先查这个调用者最近一次读取：没有这个索引（从没读过、已清理或已过期）就返回 `element_not_found`，什么都不激活、不提起。按控件索引的点击、滚动、拖拽若要按像素派发（控件没有对应的辅助功能动作、拖拽、带修饰键或多次点击），`--restore-window` 下一律拒绝，返回 `pixel_fallback_needs_background`（`result.recovery.nextStep` 为 `use_background`）：拿到前台的那一下可能盖住读取期间本人拿到前面的窗口，所以请去掉 `--restore-window` 重试，走带叠放核对的后台路径。能用辅助功能动作（AXPress 等）完成的不受影响。按像素派发时对照的“取得该索引的那次读取”只算真正交给调用者的读取：`--wait-for` 循环里的每次读取调用者都可能看不到（失败时只收到错误），CLI 给这些请求带 `mayDiscard`，辅助程序因此清掉这个窗口的对照基准而不是换成它；等待之后要按像素派发控件索引，先重新 `get-app-state`，否则返回 `stale_capture`。前台滚动和拖拽在第一次移动指针之前就核对，不符时什么也不发送。请求在那之前就被拒绝（例如截图核对或接收窗口核对不符）时什么也不还原，`app` 为 `untouched`。`result.foregroundRestore` 记录 `app`（`restored`、`unchanged`、`kept`、`failed`、`unknown`、`untouched`）和 `pointer`（`restored`、`unchanged`、`failed`）。多步前台流程（Finder 改名、文件选择框的“前往文件夹”）中间一步加 `--keep-foreground`，暂不还原前台，鼠标仍还原；最后一步不加，交还前台。旧辅助程序不会还原，CLI 发现它不支持时拒绝前台请求（`feature_unsupported`），需要重新运行 `bash scripts/install-computer.sh`。
 
 **完全禁止前台：** 环境变量 `SHIFU_COMPUTER_FOREGROUND=never`，或 `<SHIFU_HOME>/settings.json`（桌面应用是 `~/.shifu/app/settings.json`，终端版 `~/.shifu/settings.json`）里写 `"computer_foreground": "never"`。此后上面三类请求都返回 `foreground_disabled`，前台回退读取被跳过。空闲秒数用 `SHIFU_COMPUTER_IDLE_SECONDS` 或 `"computer_idle_seconds"` 调整（0 到 86400）。环境变量优先于 settings.json；写错的值直接报错，不按默认值执行。
 

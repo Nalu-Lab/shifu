@@ -50,19 +50,24 @@ public enum BackgroundInputTransport {
 
     // MARK: Pointer
 
+    @discardableResult
     public static func click(
         _ target: Target,
         at point: CGPoint,
         button: MouseButtonSelection,
         clickCount: Int,
         flags: CGEventFlags,
-        hit: PointerHit
-    ) throws {
+        hit: PointerHit,
+        stillCurrent: () -> Bool = { true }
+    ) throws -> Int {
         let symbols = try PrivateSymbols.shared.require()
-        let clicks = {
-            for clickState in 1...max(clickCount, 1) {
-                try press(target, at: point, button: button, clickState: Int64(clickState), flags: flags, symbols: symbols)
-            }
+        var pressed = 0
+        func clicks() throws {
+            pressed = try gatedPresses(
+                clickCount: clickCount, stillCurrent: stillCurrent,
+                make: { clickState in try pressEvents(target, at: point, button: button, clickState: clickState, flags: flags, symbols: symbols) },
+                post: { down, up in postPress(down, up, pid: target.pid) }
+            )
         }
         // Why: WebKit ignores the first click into a window that is not key.
         if hit == .webKitContent {
@@ -70,6 +75,25 @@ public enum BackgroundInputTransport {
         } else {
             try clicks()
         }
+        return pressed
+    }
+
+    /// Makes every down/up pair first, so a failure to make one sends nothing and no press is left without its
+    /// release. Then asks `stillCurrent` immediately before each mouse-down (inside any key-window scope, after its
+    /// focus records) and stops at the first no. Returns how many presses were posted.
+    static func gatedPresses<Event>(
+        clickCount: Int,
+        stillCurrent: () -> Bool,
+        make: (Int64) throws -> (down: Event, up: Event),
+        post: (Event, Event) -> Void
+    ) rethrows -> Int {
+        let count = max(clickCount, 1)
+        let presses = try (1...count).map { try make(Int64($0)) }
+        for (index, press) in presses.enumerated() {
+            guard stillCurrent() else { return index }
+            post(press.down, press.up)
+        }
+        return count
     }
 
     /// One down/up pair whose click state is its position in a double or triple click.
@@ -80,10 +104,18 @@ public enum BackgroundInputTransport {
         clickState: Int64,
         flags: CGEventFlags
     ) throws {
-        try press(target, at: point, button: button, clickState: clickState, flags: flags, symbols: PrivateSymbols.shared.require())
+        let symbols = try PrivateSymbols.shared.require()
+        let events = try pressEvents(target, at: point, button: button, clickState: clickState, flags: flags, symbols: symbols)
+        postPress(events.down, events.up, pid: target.pid)
     }
 
-    public static func scroll(_ target: Target, at point: CGPoint, wheel1: Int32, wheel2: Int32, units: CGScrollEventUnit = .line) throws {
+    /// `stillCurrent` is asked immediately before the wheel event is posted; when it says no, nothing is posted and
+    /// false is returned.
+    @discardableResult
+    public static func scroll(
+        _ target: Target, at point: CGPoint, wheel1: Int32, wheel2: Int32, units: CGScrollEventUnit = .line,
+        stillCurrent: () -> Bool = { true }
+    ) throws -> Bool {
         let symbols = try PrivateSymbols.shared.require()
         guard let event = CGEvent(
             scrollWheelEvent2Source: nil,
@@ -96,24 +128,39 @@ public enum BackgroundInputTransport {
             throw Failure.eventCreationFailed
         }
         stamp(event, target: target, at: point, symbols: symbols)
+        guard stillCurrent() else { return false }
         event.postToPid(target.pid)
+        return true
     }
 
     /// Runs inside the key-window scope: NSTextView only tracks a drag selection in a key window.
     /// Chromium still ignores it, because it reads the held button from the hardware state.
-    public static func drag(_ target: Target, from start: CGPoint, to end: CGPoint) throws {
+    /// `stillCurrent` is asked at each `PointerCheckpoint` (see `DragSequence`); the mouse-down check runs inside the
+    /// scope, after the focus records and their wait, since a focus change can itself open a sheet.
+    @discardableResult
+    public static func drag(
+        _ target: Target, from start: CGPoint, to end: CGPoint,
+        stillCurrent: (PointerCheckpoint) -> Bool = { _ in true }
+    ) throws -> DragFinish {
         let symbols = try PrivateSymbols.shared.require()
+        var finish = DragFinish.atDestination
         try withKeyWindow(target) {
-            try mouseEvent(.leftMouseDown, target: target, at: start, button: .left, clickState: 1, flags: [], symbols: symbols).postToPid(target.pid)
-            usleep(pressPauseMicroseconds)
-            for step in 1...10 {
-                let progress = CGFloat(step) / 10
-                let point = CGPoint(x: start.x + (end.x - start.x) * progress, y: start.y + (end.y - start.y) * progress)
-                try mouseEvent(.leftMouseDragged, target: target, at: point, button: .left, clickState: 1, flags: [], symbols: symbols).postToPid(target.pid)
-                usleep(10_000)
-            }
-            try mouseEvent(.leftMouseUp, target: target, at: end, button: .left, clickState: 1, flags: [], symbols: symbols).postToPid(target.pid)
+            finish = try DragSequence.run(
+                from: start, to: end, pressPauseMicroseconds: pressPauseMicroseconds,
+                stillCurrent: stillCurrent,
+                make: { step in
+                    let (type, point): (CGEventType, CGPoint) = switch step {
+                    case let .down(point): (.leftMouseDown, point)
+                    case let .dragged(point): (.leftMouseDragged, point)
+                    case let .up(point): (.leftMouseUp, point)
+                    }
+                    return try mouseEvent(type, target: target, at: point, button: .left, clickState: 1, flags: [], symbols: symbols)
+                },
+                post: { $0.postToPid(target.pid) },
+                pause: { _ = usleep($0) }
+            )
         }
+        return finish
     }
 
     /// Mouse event routed to `target`'s window: AppKit drops pid-posted mouse events unless field 51
@@ -268,17 +315,24 @@ public enum BackgroundInputTransport {
 
     // MARK: Internals
 
-    private static func press(
+    /// Both events of one press, made before either is posted.
+    private static func pressEvents(
         _ target: Target,
         at point: CGPoint,
         button: MouseButtonSelection,
         clickState: Int64,
         flags: CGEventFlags,
         symbols: PrivateSymbols.Loaded
-    ) throws {
-        try mouseEvent(button.downEvent, target: target, at: point, button: button.cgButton, clickState: clickState, flags: flags, symbols: symbols).postToPid(target.pid)
+    ) throws -> (down: CGEvent, up: CGEvent) {
+        let down = try mouseEvent(button.downEvent, target: target, at: point, button: button.cgButton, clickState: clickState, flags: flags, symbols: symbols)
+        let up = try mouseEvent(button.upEvent, target: target, at: point, button: button.cgButton, clickState: clickState, flags: flags, symbols: symbols)
+        return (down, up)
+    }
+
+    private static func postPress(_ down: CGEvent, _ up: CGEvent, pid: pid_t) {
+        down.postToPid(pid)
         usleep(pressPauseMicroseconds)
-        try mouseEvent(button.upEvent, target: target, at: point, button: button.cgButton, clickState: clickState, flags: flags, symbols: symbols).postToPid(target.pid)
+        up.postToPid(pid)
         usleep(pressPauseMicroseconds)
     }
 
