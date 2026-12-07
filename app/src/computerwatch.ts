@@ -138,7 +138,16 @@ export class ComputerWatch {
       this.revokeError = payload || null;
       if (payload) this.hooks.report(payload);
     });
-    this.apply(await computerWatchGet());
+    await this.fetchApply(computerWatchGet());
+  }
+
+  /** Applies a command's answer unless a pushed snapshot came while it was under way: the push is newer, since the
+   *  backend pushes only after the files changed. */
+  private async fetchApply(request: Promise<WatchSnapshot>): Promise<void> {
+    const before = this.applied;
+    const snapshot = await request;
+    if (this.applied === before) this.apply(snapshot);
+    else this.render();
   }
 
   /** What the permanent ways in (the task menu; the app menu says the same from computerwatch.rs) show beside
@@ -543,14 +552,14 @@ export class ComputerWatch {
       this.render();
       this.hooks.report(error);
       // A Stop whose permissions were not all taken back is still a Stop: show the switch as it is now.
-      void computerWatchGet().then((snapshot) => this.apply(snapshot)).catch(() => {});
+      void this.fetchApply(computerWatchGet()).catch(() => {});
     }
   }
 
   private async setOverlay(on: boolean): Promise<void> {
     this.overlaySwitch.setAttribute("aria-checked", String(on));
     try {
-      this.apply(await computerControlSet({ overlay: on }));
+      await this.fetchApply(computerControlSet({ overlay: on }));
     } catch (error) {
       this.render();
       this.hooks.report(error);

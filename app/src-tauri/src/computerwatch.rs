@@ -242,9 +242,15 @@ pub fn write_control_seen(home: &Path, stopped: Option<bool>, overlay: Option<bo
 /// Returns how many it revoked; a file it cannot read or write is reported and the others are still done.
 pub fn revoke_grants(home: &Path, now: SystemTime) -> (usize, Vec<String>) {
     let dir = home.join("grants");
+    // The folder itself, never one a link points to: Stop rewrites only grants.
+    match fs::symlink_metadata(&dir) {
+        Ok(meta) if meta.is_dir() => {}
+        Ok(_) => return (0, vec![format!("{} is not a folder", dir.display())]),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return (0, Vec::new()),
+        Err(e) => return (0, vec![format!("{}: {e}", dir.display())]),
+    }
     let entries = match fs::read_dir(&dir) {
         Ok(entries) => entries,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return (0, Vec::new()),
         Err(e) => return (0, vec![format!("{}: {e}", dir.display())]),
     };
     let (mut revoked, mut errors) = (0, Vec::new());
@@ -285,8 +291,11 @@ pub fn safe_shot_name(name: &str) -> bool {
 pub fn read_shot(home: &Path, name: &str) -> Result<Vec<u8>, String> {
     if !safe_shot_name(name) { return Err(format!("not a screenshot name: {name:?}")); }
     let dir = home.join("actions").join("shots");
-    let meta = fs::symlink_metadata(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
-    if !meta.is_dir() { return Err(format!("{} is not a folder", dir.display())); }
+    // Neither folder may be a link: the screenshot is the record's, not a file elsewhere.
+    for folder in [home.join("actions"), dir.clone()] {
+        let meta = fs::symlink_metadata(&folder).map_err(|e| format!("{}: {e}", folder.display()))?;
+        if !meta.is_dir() { return Err(format!("{} is not a folder", folder.display())); }
+    }
     let mut file = open_regular(&dir.join(name)).map_err(|e| format!("{name}: {e}"))?;
     let len = file.metadata().map_err(|e| e.to_string())?.len();
     if len > MAX_SHOT { return Err(format!("{name}: too large ({len} bytes)")); }
@@ -653,6 +662,13 @@ mod tests {
         let unlisted = Home::new("unlisted");
         fs::write(unlisted.0.join("grants"), "not a folder").unwrap();
         assert_eq!(revoke_grants(&unlisted.0, SystemTime::now()).1.len(), 1);
+        // A grants folder that is a link elsewhere is not followed: nothing there is rewritten.
+        let linked = Home::new("linked-grants");
+        let elsewhere = Home::new("elsewhere");
+        elsewhere.write("notes.json", r#"{"keep":true}"#);
+        std::os::unix::fs::symlink(&elsewhere.0, linked.0.join("grants")).unwrap();
+        assert_eq!(revoke_grants(&linked.0, SystemTime::now()).1.len(), 1);
+        assert_eq!(fs::read_to_string(elsewhere.0.join("notes.json")).unwrap(), r#"{"keep":true}"#);
     }
 
     #[test]
@@ -684,11 +700,15 @@ mod tests {
         // A link inside the folder is not followed.
         std::os::unix::fs::symlink(home.0.join("secret.png"), home.0.join("actions/shots/link.png")).unwrap();
         assert!(read_shot(&home.0, "link.png").is_err());
-        // Nor is a shots folder that is itself a link.
+        // Nor is a shots folder that is itself a link, or an actions folder that is.
         let other = Home::new("shots-elsewhere");
         fs::remove_dir_all(other.0.join("actions/shots")).unwrap();
         std::os::unix::fs::symlink(home.0.join("actions/shots"), other.0.join("actions/shots")).unwrap();
         assert!(read_shot(&other.0, "a1-before.png").is_err());
+        let third = Home::new("actions-elsewhere");
+        fs::remove_dir_all(third.0.join("actions")).unwrap();
+        std::os::unix::fs::symlink(home.0.join("actions"), third.0.join("actions")).unwrap();
+        assert!(read_shot(&third.0, "a1-before.png").is_err());
     }
 
     #[test]
