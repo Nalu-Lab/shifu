@@ -119,7 +119,12 @@ fn events_after(home: &Path, task_id: &str, names: &[String], after: u64) -> Res
     out.extend(answers(home, after)?.into_iter().filter(|e| members.was(e.from.as_deref(), e.at) || members.was(e.to.as_deref(), e.at)));
     // Sign-offs too: a history last written by then has nothing later (and is not read, nor checked, here).
     let signoffs = home.join("signoffs").join(format!("{task_id}.jsonl"));
-    let stale = after > 0 && std::fs::metadata(&signoffs).map_or(true, |m| written(&m) <= after);
+    // Missing, or last written by then; any other failure to look is an error, so nothing unread is passed over.
+    let stale = after > 0 && match std::fs::metadata(&signoffs) {
+        Ok(meta) => written(&meta) <= after,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => true,
+        Err(e) => return Err(e.to_string().into()),
+    };
     for row in if stale { Vec::new() } else { crate::sign::signed(home, task_id)? } {
         out.push(Event {
             at: row.at,
@@ -562,6 +567,16 @@ mod tests {
         assert_eq!(new_counts(&home, &since(&[("t-1", 35), ("t-2", 56)])).unwrap(), [("t-1".to_string(), 2), ("t-2".to_string(), 1)].into_iter().collect());
         assert_eq!(new_counts(&home, &since(&[("t-1", 35), ("t-2", 50)])).unwrap(), [("t-1".to_string(), 2)].into_iter().collect());
         assert!(events(&home, "t-2", &["other".into()]).is_err(), "the whole record still checks it");
+        // A history that cannot be looked at is an error, not "nothing new": t-2 is left out, t-1 still counted.
+        use std::os::unix::fs::PermissionsExt;
+        let dir = home.join("signoffs");
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let blocked = std::fs::metadata(dir.join("t-2.jsonl")).is_err();
+        if blocked {
+            assert!(unread(&home, "t-2", 56, 3).is_err());
+            assert_eq!(new_counts(&home, &since(&[("t-1", 35), ("t-2", 56)])).unwrap().get("t-2"), None);
+        }
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
         let _ = std::fs::remove_dir_all(&home);
     }
 

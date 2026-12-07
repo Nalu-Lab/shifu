@@ -171,6 +171,9 @@ export class SinceLooked {
     const id = this.strip?.id;
     this.hide();
     if (!id) return;
+    // A read still under way would bring the line back.
+    this.asking++;
+    this.pending = false;
     if (this.watched?.id === id) this.watched.confirmed = true;
     this.mark(id);
   }

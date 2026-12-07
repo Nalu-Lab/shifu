@@ -247,8 +247,15 @@ scene("a look whose read is slow or fails keeps the news, and a closed line's co
   expect(await strip(page).locator(".since-looked-title").textContent()).toBe("Since you looked · 4 new");
   expect((await page.evaluate(() => window.__calls.task_record_unread)).filter((c) => c.id === "t-release").map((c) => c.after)).toEqual([now - 1000]);
 
-  // Closed, then another task: the count is not shown again.
+  // Closed while a newer read (the window came back to the front) is still on its way: the line stays closed.
+  await page.evaluate(() => { window.__focused = false; window.dispatchEvent(new Event("blur")); window.__hold("task_record_unread"); });
+  await page.evaluate(() => { window.__focused = true; window.dispatchEvent(new Event("focus")); });
+  await expect.poll(() => page.evaluate(() => window.__parked("task_record_unread")), { timeout: 5000 }).toBe(1);
   await strip(page).locator(".since-looked-close").click();
+  await page.evaluate(() => window.__unhold("task_record_unread"));
+  await page.waitForTimeout(300);
+  expect(await strip(page).count()).toBe(0);
+  // Then another task: the count is not shown again.
   await page.locator('.row[data-agent="claude-s"]').click();
   await page.evaluate(() => window.dispatchEvent(new Event("focus")));
   await page.waitForTimeout(400);
