@@ -293,19 +293,41 @@ fn a_told_turn_reports_back_to_its_sender_when_it_finishes() {
     assert_eq!(reports(), 1);
     fs::remove_file(home.join("inbox/claude-w/tell-1-4.json")).unwrap();
 
-    // The transcript scan confirmed a tell before its prompt hook ran: the hook still takes it, once.
+    // The transcript scan confirmed a tell before its prompt hook ran: the hook still takes it, once, when the
+    // submission came after the last turn ended. HOME points at a transcript of the test's own.
+    let transcript = home.join(".claude/projects/p/s-w.jsonl");
+    fs::create_dir_all(transcript.parent().unwrap()).unwrap();
+    fs::write(&transcript, "x".repeat(50)).unwrap();
+    let hook = |event: &str, stdin: &str| run_hook_env(&home, Some("claude-w"), event, stdin, &[("HOME", home.as_path())]);
+    hook("Stop", r#"{"session_id":"s-w","last_assistant_message":"Idle."}"#);
+    fs::write(&transcript, "x".repeat(90)).unwrap();
     let mut seen = told.clone();
     seen["id"] = "tell-1-5".into();
     seen["text"] = "(from claude-lead) and PR 14".into();
     seen["phase"] = "received".into();
-    seen["native_receipt_end"] = 10.into();
+    seen["transcript"] = transcript.to_string_lossy().into_owned().into();
+    seen["native_receipt_end"] = 90.into();
     fs::write(home.join("inbox/claude-w/tell-1-5.json"), seen.to_string()).unwrap();
-    run_hook(&home, Some("claude-w"), "UserPromptSubmit", r#"{"session_id":"s-w","prompt":"(from claude-lead) and PR 14"}"#);
-    run_hook(&home, Some("claude-w"), "Stop", r#"{"session_id":"s-w","last_assistant_message":"PR 14 merged."}"#);
+    hook("UserPromptSubmit", r#"{"session_id":"s-w","prompt":"(from claude-lead) and PR 14"}"#);
+    fs::write(&transcript, "x".repeat(200)).unwrap();
+    hook("Stop", r#"{"session_id":"s-w","last_assistant_message":"PR 14 merged."}"#);
     assert_eq!(reports(), 2);
     // The person types the same text later: that turn is theirs.
-    run_hook(&home, Some("claude-w"), "UserPromptSubmit", r#"{"session_id":"s-w","prompt":"(from claude-lead) and PR 14"}"#);
-    run_hook(&home, Some("claude-w"), "Stop", r#"{"session_id":"s-w","last_assistant_message":"Again."}"#);
+    hook("UserPromptSubmit", r#"{"session_id":"s-w","prompt":"(from claude-lead) and PR 14"}"#);
+    hook("Stop", r#"{"session_id":"s-w","last_assistant_message":"Again."}"#);
+    assert_eq!(reports(), 2);
+
+    // A tell no hook took (its prompt hook failed), confirmed by the scan at a submission before the turn that has
+    // since ended: when the person later types the same text, that turn is theirs too.
+    let mut missed = told.clone();
+    missed["id"] = "fixed-id".into();
+    missed["text"] = "continue".into();
+    missed["phase"] = "received".into();
+    missed["transcript"] = transcript.to_string_lossy().into_owned().into();
+    missed["native_receipt_end"] = 150.into();
+    fs::write(home.join("inbox/claude-w/fixed-id.json"), missed.to_string()).unwrap();
+    hook("UserPromptSubmit", r#"{"session_id":"s-w","prompt":"continue"}"#);
+    hook("Stop", r#"{"session_id":"s-w","last_assistant_message":"The person's own result."}"#);
     assert_eq!(reports(), 2);
     fs::remove_dir_all(&home).unwrap();
 }

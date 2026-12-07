@@ -53,7 +53,10 @@ pub fn handed(home: &Path, worker: &Agent, started: Option<&Input>) -> Res<()> {
 /// closing message of the turn.
 /// At most what the queue takes (`inbox::MAX_TEXT`): a longer closing message keeps its end, where the result is.
 pub fn text(name: &str, closing: Option<&str>) -> String {
-    let closing = closing.map(str::trim).filter(|c| !c.is_empty());
+    // The queue takes no control characters but new lines and tabs: CRLF and lone CRs become new lines.
+    let clean = closing.map(|c| c.replace("\r\n", "\n").replace('\r', "\n").chars()
+        .filter(|ch| !ch.is_control() || *ch == '\n' || *ch == '\t').collect::<String>());
+    let closing = clean.as_deref().map(str::trim).filter(|c| !c.is_empty());
     let whole = said(name, closing);
     if whole.len() <= LIMIT { return whole; }
     let Some(closing) = closing else { return whole };
@@ -279,5 +282,7 @@ mod tests {
         let long = format!("{}\nVerdict: ready", "汉字 and words ".repeat(2000));
         let said = text("worker", Some(&long));
         assert!(said.len() <= crate::inbox::MAX_TEXT && said.ends_with("Verdict: ready"), "{}", said.len());
+        // Windows line ends and stray control characters would make the queue refuse it.
+        assert!(text("worker", Some("First line\r\nFinal verdict\u{7}")).ends_with("First line\nFinal verdict"));
     }
 }
