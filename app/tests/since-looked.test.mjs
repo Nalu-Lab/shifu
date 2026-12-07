@@ -73,6 +73,13 @@ async function start(browser, server, state) {
         }
         case "task_set_current": state.file.current = args.id; return copy(state.file);
         case "task_record": return copy(state.records[args.id] ?? []);
+        case "task_record_unread": {
+          if (state.unreadFails) throw "the record could not be read";
+          const weight = { sent_back: 0, reported: 1, signed: 2, answered: 3, asked: 4, told: 5 };
+          const fresh = (state.records[args.id] ?? []).filter((e) => e.at > args.after);
+          const ranked = [...fresh].sort((a, b) => weight[a.kind] - weight[b.kind] || b.at - a.at);
+          return { total: fresh.length, events: copy(ranked.slice(0, args.shown)) };
+        }
         case "task_record_new": return Object.fromEntries(Object.entries(args.since)
           .filter(([id]) => state.file.tasks.some((t) => t.id === id))
           .map(([id, after]) => [id, (state.records[id] ?? []).filter((e) => e.at > after).length]));
@@ -157,6 +164,13 @@ const state = (extra = {}) => ({
 });
 const badge = (page, id) => taskEl(page, id).locator(".task-new:visible");
 const strip = (page) => page.locator(".since-looked:visible");
+/** Opens task `id` from its row and waits until it has been looked at (its line was asked for). */
+const openTask = async (page, id) => {
+  const reads = () => page.evaluate((id) => (window.__calls.task_record_unread ?? []).filter((c) => c.id === id).length, id);
+  const before = await reads();
+  await taskEl(page, id).locator(".task-row").click();
+  await expect.poll(reads, { timeout: 5000 }).toBeGreaterThan(before);
+};
 const marks = (page) => page.evaluate(() => JSON.parse(localStorage.getItem("shifu.seenTasks") ?? "{}"));
 
 scene("a task with news since it was last looked at shows a count, and opening it shows the news under the team bar", async (open) => {
@@ -217,4 +231,42 @@ scene("coming back to the window shows what the task on screen got meanwhile", a
   // Another task closes it: what was on screen counts as seen.
   await page.locator('.row[data-agent="claude-s"]').click();
   await expect.poll(() => strip(page).count(), { timeout: 5000 }).toBe(0);
+});
+
+scene("a look whose read is slow or fails keeps the news, and a closed line's count does not come back", async (open) => {
+  const page = await open(state({ seen: { "t-release": now - 1000, "t-solo": now - 10 } }));
+  await expect.poll(() => badge(page, "t-release").textContent(), { timeout: 5000 }).toBe("4");
+  // Opened while its read is held, and the window comes back to the front meanwhile: one read, from the old mark.
+  await page.evaluate(() => window.__hold("task_record_unread"));
+  await taskEl(page, "t-release").locator(".task-row").click();
+  await expect.poll(() => page.evaluate(() => window.__parked("task_record_unread")), { timeout: 5000 }).toBe(1);
+  await page.evaluate(() => window.dispatchEvent(new Event("focus")));
+  expect((await marks(page))["t-release"]).toBe(now - 1000);
+  await page.evaluate(() => window.__unhold("task_record_unread"));
+  await strip(page).waitFor();
+  expect(await strip(page).locator(".since-looked-title").textContent()).toBe("Since you looked · 4 new");
+  expect((await page.evaluate(() => window.__calls.task_record_unread)).filter((c) => c.id === "t-release").map((c) => c.after)).toEqual([now - 1000]);
+
+  // Closed, then another task: the count is not shown again.
+  await strip(page).locator(".since-looked-close").click();
+  await page.locator('.row[data-agent="claude-s"]').click();
+  await page.evaluate(() => window.dispatchEvent(new Event("focus")));
+  await page.waitForTimeout(400);
+  expect(await badge(page, "t-release").count()).toBe(0);
+
+  // A read that fails leaves the mark where it was; the next look shows the news.
+  await openTask(page, "t-release");
+  await page.evaluate(() => { window.__state.unreadFails = true; window.__state.records["t-solo"].push({ at: Math.floor(Date.now() / 1000) + 5, kind: "reported", from: "claude-r", to: "claude-s", text: "Staging login works" }); });
+  const before = (await marks(page))["t-solo"];
+  await page.locator('.row[data-agent="claude-s"]').click();
+  await page.waitForTimeout(300);
+  expect(await strip(page).count()).toBe(0);
+  expect((await marks(page))["t-solo"]).toBe(before);
+  // Leaving it after the failed read does not count it as seen either.
+  await openTask(page, "t-release");
+  expect((await marks(page))["t-solo"]).toBe(before);
+  await page.evaluate(() => { window.__state.unreadFails = false; });
+  await page.locator('.row[data-agent="claude-s"]').click();
+  await strip(page).waitFor();
+  expect(await strip(page).locator(".since-looked-text").allTextContents()).toEqual(["Staging login works"]);
 });

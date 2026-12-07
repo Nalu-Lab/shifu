@@ -117,7 +117,10 @@ fn events_after(home: &Path, task_id: &str, names: &[String], after: u64) -> Res
     let members = Members::read(home, names);
     let mut out = messages(home, &members, after)?;
     out.extend(answers(home, after)?.into_iter().filter(|e| members.was(e.from.as_deref(), e.at) || members.was(e.to.as_deref(), e.at)));
-    for row in crate::sign::signed(home, task_id)? {
+    // Sign-offs too: a history last written by then has nothing later (and is not read, nor checked, here).
+    let signoffs = home.join("signoffs").join(format!("{task_id}.jsonl"));
+    let stale = after > 0 && std::fs::metadata(&signoffs).map_or(true, |m| written(&m) <= after);
+    for row in if stale { Vec::new() } else { crate::sign::signed(home, task_id)? } {
         out.push(Event {
             at: row.at,
             kind: if row.approved { Kind::Signed } else { Kind::SentBack },
@@ -159,10 +162,43 @@ pub fn new_counts(home: &Path, since: &BTreeMap<String, u64>) -> Res<BTreeMap<St
     let mut out = BTreeMap::new();
     for (id, agents) in task_list(home)? {
         let Some(&after) = since.get(&id) else { continue };
-        let count = events_after(home, &id, &agents, after)?.len();
-        out.insert(id, count);
+        // One task whose record cannot be read is left out; the others are still counted.
+        let Ok(events) = events_after(home, &id, &agents, after) else { continue };
+        out.insert(id, events.len());
     }
     Ok(out)
+}
+
+/// What came into a task's record after a time: how many, and the first `shown` of them in the order the catch-up
+/// line names them (#373).
+#[derive(Debug, Serialize)]
+pub struct Unread {
+    pub total: usize,
+    pub events: Vec<Event>,
+}
+
+/// Where a piece of work ended comes first: sent back, reported, signed, answered; then questions and the rest.
+fn weight(kind: Kind) -> u8 {
+    match kind {
+        Kind::SentBack => 0,
+        Kind::Reported => 1,
+        Kind::Signed => 2,
+        Kind::Answered => 3,
+        Kind::Asked => 4,
+        Kind::Told => 5,
+    }
+}
+
+/// The events of task `task_id` after `after` (Unix seconds): all of them counted, the first `shown` by `weight` and
+/// newest first within a kind.
+pub fn unread(home: &Path, task_id: &str, after: u64, shown: usize) -> Res<Unread> {
+    let (_, agents) = task_list(home)?.into_iter().find(|(id, _)| id == task_id)
+        .ok_or_else(|| crate::lang::tr("没有这个任务", "No such task").to_string())?;
+    let mut events = events_after(home, task_id, &agents, after)?;
+    let total = events.len();
+    events.sort_by(|a, b| weight(a.kind).cmp(&weight(b.kind)).then(b.at.cmp(&a.at)));
+    events.truncate(shown);
+    Ok(Unread { total, events })
 }
 
 /// When `meta`'s file was last written, in whole Unix seconds.
@@ -518,6 +554,41 @@ mod tests {
         std::fs::File::options().write(true).open(home.join("inbox/codex-a/tell-2.json")).unwrap().set_modified(old).unwrap();
         assert_eq!(new_counts(&home, &since(&[("t-1", 36)])).unwrap()["t-1"], 1);
         assert_eq!(events(&home, "t-1", &["claude-b".into(), "codex-a".into()]).unwrap().len(), 3, "the whole record still reads every file");
+        // A sign-off history last written before a task's mark is not read: a broken old line does not stop the count,
+        // and one task that cannot be read leaves the others counted.
+        write("signoffs/t-2.jsonl", "{broken\n");
+        let old = std::time::UNIX_EPOCH + std::time::Duration::from_secs(55);
+        std::fs::File::options().write(true).open(home.join("signoffs/t-2.jsonl")).unwrap().set_modified(old).unwrap();
+        assert_eq!(new_counts(&home, &since(&[("t-1", 35), ("t-2", 56)])).unwrap(), [("t-1".to_string(), 2), ("t-2".to_string(), 1)].into_iter().collect());
+        assert_eq!(new_counts(&home, &since(&[("t-1", 35), ("t-2", 50)])).unwrap(), [("t-1".to_string(), 2)].into_iter().collect());
+        assert!(events(&home, "t-2", &["other".into()]).is_err(), "the whole record still checks it");
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn the_catch_up_line_counts_everything_unread_and_names_where_work_ended_first() {
+        let home = std::env::temp_dir().join(format!("shifu-record-unread-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&home);
+        let write = |rel: &str, text: &str| {
+            let p = home.join(rel);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(p, text).unwrap();
+        };
+        write("tasks.json", r#"{"tasks":[{"id":"t-1","agents":["claude-b","codex-a"]}]}"#);
+        // More than the record popover's 200: the line still counts them all and finds the one send-back.
+        for i in 0..250u64 {
+            let at = 100 + i;
+            write(&format!("inbox/claude-b/tell-{i}.json"), &serde_json::json!({
+                "id": format!("tell-{i}"), "agent": "claude-b", "session_id": null, "pane": "%1", "cwd": "/w", "agent_created_at": 1,
+                "created_at": at, "text": format!("(from codex-a) note {i}"), "phase": "received", "reason": null, "from": "codex-a",
+                "sent_as": if i == 7 { "report" } else { "tell" } }).to_string());
+        }
+        write("signoffs/t-1.jsonl", "{\"at\":90,\"by\":\"codex-a\",\"task_id\":\"t-1\",\"task\":\"T\",\"verdict\":\"changes\",\"checked\":\"two issues\"}\n{\"at\":101,\"by\":\"codex-a\",\"task_id\":\"t-1\",\"task\":\"T\",\"verdict\":\"changes\",\"checked\":\"one more\"}\n");
+        let got = unread(&home, "t-1", 95, 3).unwrap();
+        assert_eq!(got.total, 251);
+        let shown: Vec<_> = got.events.iter().map(|e| (e.kind, e.text.as_str())).collect();
+        assert_eq!(shown, vec![(Kind::SentBack, "one more"), (Kind::Reported, "note 7"), (Kind::Told, "note 249")]);
+        assert_eq!(unread(&home, "t-1", 400, 3).unwrap().total, 0);
         let _ = std::fs::remove_dir_all(&home);
     }
 

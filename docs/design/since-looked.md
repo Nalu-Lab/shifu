@@ -17,6 +17,11 @@ things that happened while he was away one glance.
 3. **Since you looked.** Opening a task with news, or coming back to the window with a task on screen, shows a line
    under the team bar: how many are new, the newest three with send-backs, reports and sign-offs first, a Record
    button (with how many more) and ×. It goes when closed or when another task opens; the task then counts as seen.
+   The line is read with `task_record_unread`, which counts every unread event (not the record popover's last 200)
+   and picks the three to name. A task's mark moves only once that read succeeded: a look still waiting for it, or
+   one that failed, leaves the news for the next look, and looks that overlap share the first one's mark.
+   Sign-off histories last written before a mark are not read for the counts, and a task whose record cannot be
+   read is left out of them instead of failing the rest.
 
 ## Not in this round
 

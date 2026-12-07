@@ -69,8 +69,8 @@ import {
   uiChinese,
   languageGet,
   languageSet,
-  taskRecord,
   taskRecordNew,
+  taskRecordUnread,
 } from "./api";
 import { handleLanguageMenu, initLanguage } from "./language";
 import { routeMenu } from "./menuroute";
@@ -943,7 +943,7 @@ async function main() {
     },
     tasks: () => getTasks().map((task) => task.id),
     looking: () => !document.hidden && document.hasFocus(),
-    record: taskRecord,
+    unread: taskRecordUnread,
     counts: taskRecordNew,
     setCounts: (counts) => sidebar.setNewCounts(counts),
     showRecord,

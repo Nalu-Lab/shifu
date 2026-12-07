@@ -633,6 +633,13 @@ async fn task_record_new(cfg: State<'_, Config>, since: std::collections::BTreeM
     off_main(move || shifu::record::new_counts(&home, &since)).await?
 }
 
+/// What came into task `id`'s record after `after` (#373): the count, and the first `shown` the catch-up line names.
+#[tauri::command]
+async fn task_record_unread(cfg: State<'_, Config>, id: String, after: u64, shown: usize) -> Result<shifu::record::Unread, String> {
+    let home = cfg.home.clone();
+    off_main(move || shifu::record::unread(&home, &id, after, shown.min(20))).await?
+}
+
 #[tauri::command]
 async fn path_reveal(path: String) -> Result<(), String> {
     off_main(move || session::reveal(&path)).await?
@@ -1100,6 +1107,7 @@ fn main() {
             agent_reorder,
             task_record,
             task_record_new,
+            task_record_unread,
             agent_peek,
             task_set_quiet_reports,
             task_make_lead,
