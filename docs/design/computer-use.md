@@ -76,7 +76,9 @@ then offer it to Claude/Codex/Kimi as a registered MCP server, opt-in per agent.
 **Phase 2: Observation.** `get-desktop-state` (frontmost app and windows per display, plus a display screenshot);
 element frames in screenshot pixels; `zoom` on a region. A display capture is still a disclosure: it is built with a
 ScreenCaptureKit filter that leaves out blocked apps (password managers today, apps outside the task's grant after
-phase 3), and it is refused when that exclusion cannot be guaranteed; window metadata follows the same rule. A
+phase 3), and it is refused when that exclusion cannot be guaranteed; window metadata follows the same rule. Once
+grants exist, a caller with a grant gets an include-only capture: the filter lists the windows of the granted app
+instances and nothing else, so an app launched after the filter was built cannot appear. `zoom` follows the same rule. A
 coordinate click carries the capture ID of the screenshot it came from; the ID expires, and just before dispatch the
 helper checks that the target window and the region around the point still match the capture (no new window or sheet
 on top). "On top" is decided from the real window stacking order (WindowServer's list), not from the filtered image,
@@ -100,7 +102,8 @@ consent prompts (SecurityAgent, UserNotificationCenter, System Settings privacy 
 refused today. Refuse input to Shifu itself (the desktop app and the helper), so an agent cannot press Approve,
 Resume or anything else in Shifu's own windows by element, coordinate or key. A per-task action log: one record per
 action, shown in the task's record. It keeps only screenshots the caller was already allowed to receive (no extra
-capture), none for refusals and none for text entry (`type-text`, `paste-text`, `set-value`); the tree diff is not
+capture), none for refusals and none for text entry (`type-text`, `paste-text`, `set-value`, a `press-key` of a
+printable key, and a `hotkey` that pastes, such as Cmd+V; their summaries name no keys or text); the tree diff is not
 stored, since it can hold typed values. `shifu computer permissions` (which opens the helper's permission window) is
 refused while stopped and, after PR D, needs the owner confirmed by macOS; the readiness panel in the desktop app
 stays the person's way in. This is the "per-task, revocable, recorded authorisation" item of `docs/POSITIONING.md` applied to
@@ -154,7 +157,7 @@ A, B and C start together; D after C; E after C (it reads C's files) and gains a
 
 ### Files shared between the relay and the desktop app
 
-Shifu's rule is "files are the interface". All of these live in the computer home (`~/.shifu/computer`, or
+Shifu's rule is "files are the interface". All of these live at the fixed place described in the first bullet (never
 `SHIFU_COMPUTER_HOME`), are private to the user, and are written atomically (write a temporary file, then rename).
 
 - `actions/<YYYY-MM-DD>.jsonl`: the relay appends one line per request that changes the screen (and per refusal):
@@ -182,7 +185,9 @@ Shifu's rule is "files are the interface". All of these live in the computer hom
   the desktop app, or `shifu computer resume`, which asks macOS to confirm the owner (as `shifu sign` does).
   `overlay` turns the agent cursor (PR F) on or off.
 - `grants/<conversation>.json` (PR D): `{"v":1,"conversation","task","tokenSha256","apps":[bundle IDs],
-  "foreground":bool,"expiresAt","approvedAt","revokedAt"}`. `grant-requests/<id>.json`: what an agent asked for and
+  "foreground":bool,"expiresAt","approvedAt","revokedAt","generation"}`. `generation` is the `stopGeneration` when the
+  person approved it, written under the same `control.lock`; a grant is valid only while it equals the current
+  generation, so every Stop voids every older grant even if marking the files is interrupted. `grant-requests/<id>.json`: what an agent asked for and
   why; the app shows it as a card and writes the grant when the person approves, in the app only (input to Shifu's
   windows is refused, above). There is no command that writes a grant. A same-user process could still write the file; the guard is against a mistaken agent, not a hostile one.
 
@@ -253,3 +258,12 @@ Fourth independent review (fresh Codex session) of `158fec8`: 4 blocking, 1 non-
 | App and CLI writes to `control.json` can lose a Stop | Exclusive `flock` around every read-modify-write |
 | Grant expiry or revocation while a request waits | Grants re-checked just before each dispatch |
 | `grant-requests/` location (non-blocking) | Added to the fixed place |
+
+Fifth independent review (fresh Codex session) of `9383599`: 3 blocking, 1 non-blocking.
+
+| Finding | Resolution |
+|---|---|
+| An interrupted Stop can leave an old grant usable after Resume | Grants carry the generation they were approved in and are valid only in that generation |
+| An app launched after the exclusion filter is built can appear | Granted callers get include-only captures (and zoom) |
+| `press-key` and paste hotkeys enter text too | Counted as text entry: no images, keys not named |
+| The opening paragraph still named `SHIFU_COMPUTER_HOME` (non-blocking) | Fixed |
