@@ -574,6 +574,21 @@ fn a_read_refused_for_missing_permission_is_recorded() {
 }
 
 #[test]
+fn a_display_zoom_refused_until_grants_exist_is_recorded_once_without_images() {
+    let dir = temp("zoom-grants");
+    let mut relay = relay(&dir);
+    let refused = json!({"id":1,"ok":false,"error":{"code":"needs_grants","message":"display-level zoom is off until per-task grants exist",
+        "details":{"recovery":"window_capture"}}});
+    relay.handle_current(json!({"id":1,"method":"zoom","params":{"display":1,"x":0,"y":0,"width":100,"height":100,"session":"s"}}),
+        |_| Ok(refused.clone())).unwrap();
+    let records = lines(&dir);
+    assert_eq!(records.len(), 1);
+    assert_eq!((records[0]["kind"].clone(), records[0]["error"].clone()), (json!("zoom"), json!({"code":"needs_grants"})));
+    assert!(records[0]["before"].is_null() && records[0]["after"].is_null(), "{}", records[0]);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn a_refusal_decided_by_the_cli_is_recorded_without_sending_anything() {
     let dir = temp("refuse-only");
     let mut relay = relay(&dir);

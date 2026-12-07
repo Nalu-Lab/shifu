@@ -215,6 +215,23 @@ public enum KeyChord {
 /// Text typed as down/up pairs: before every pair, `isStopped` and `checkRecipient` (still the target window, still
 /// not a password field). A Stop ends delivery with `StepwiseInput.Cancelled`; a failed check throws its error. No
 /// key is left held, since pairs are posted whole.
+/// The check before foreground keys: the target window is focused, no prompt is on screen, and the focused field is
+/// not a password field (`field`, which reads Accessibility and can take a while). Then, last: the window again (a
+/// person who switched apps during that read does not get the keys), and `sameField`, focus still on the element
+/// `field` cleared (focus can move to a password field in the same window during the window check), and finally
+/// `appInFront`, which reads no Accessibility: an app switch during the last field read cannot redirect the keys.
+public enum ForegroundKeyCheck {
+    public static func run(windowFocused: () throws -> Void, noPrompt: () throws -> Void, field: () throws -> Void,
+                           sameField: () throws -> Void = {}, appInFront: () throws -> Void = {}) throws {
+        try windowFocused()
+        try noPrompt()
+        try field()
+        try windowFocused()
+        try sameField()
+        try appInFront()
+    }
+}
+
 public enum KeyPairDelivery {
     public static func deliver<Event>(_ events: [Event], isStopped: () -> Bool, checkRecipient: () throws -> Void, post: (Event) -> Void) throws {
         try StepwiseInput.run(count: (events.count + 1) / 2, isStopped: isStopped) { pair in

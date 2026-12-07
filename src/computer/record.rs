@@ -259,12 +259,15 @@ pub fn guarded(method: &str, params: &Value) -> bool { kind(method).is_some() ||
 
 /// Refusals that guard the person's windows; recorded even for reads, so attempts to reach them show up.
 /// Read refusals that are recorded (with the read's kind, the code and no images): protections, the switch, a
-/// helper that lacks a feature, and missing permission.
-const PROTECTION_CODES: [&str; 9] = ["app_blocked", "security_prompt_protected", "shifu_protected", "secure_field_protected", "sign_in_protected",
-    "window_unchecked", "computer_stopped", "feature_unsupported", "permission_denied"];
+/// helper that lacks a feature, missing permission, and display capture that needs per-task grants.
+const PROTECTION_CODES: [&str; 10] = ["app_blocked", "security_prompt_protected", "shifu_protected", "secure_field_protected", "sign_in_protected",
+    "window_unchecked", "computer_stopped", "feature_unsupported", "permission_denied", "needs_grants"];
 
 fn read_kind(method: &str) -> &'static str {
-    match method { "getAppState" => "get-app-state", "listWindows" => "list-windows", "listApps" => "list-apps", _ => "read" }
+    match method {
+        "getAppState" => "get-app-state", "listWindows" => "list-windows", "listApps" => "list-apps",
+        "getDesktopState" => "get-desktop-state", "zoom" => "zoom", _ => "read",
+    }
 }
 
 /// What the helper will actually do, not which flag asked for it: bring a window forward (`restoreWindow`, the

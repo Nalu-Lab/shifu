@@ -45,6 +45,13 @@ public enum ScreenshotGeometry {
     }
 
     /// The display a window belongs to: the one holding most of its area. Nil when it is on none of them.
+    /// The index in `screens` (each screen's display ID, in `NSScreen.screens` order) of the display that `frame`
+    /// (Quartz, global) covers most. Each display is looked up by its Quartz bounds (`quartzBounds`, from
+    /// `CGDisplayBounds`), never its AppKit frame, whose vertical axis runs the other way.
+    public static func screenIndex(for frame: CGRect, screens: [UInt32?], quartzBounds: (UInt32) -> CGRect) -> Int? {
+        displayIndex(for: frame, displays: screens.map { $0.map(quartzBounds) ?? .null })
+    }
+
     public static func displayIndex(for frame: CGRect, displays: [CGRect]) -> Int? {
         var best: (index: Int, area: CGFloat)?
         for (index, display) in displays.enumerated() {

@@ -1412,7 +1412,7 @@ final class Provider {
         let stop = stopSwitch(params)
         do {
             try deliverKeys(try withTransportErrors { try BackgroundInputTransport.textEvents(text) }, snapshot: snapshot, params: params,
-                            isStopped: { stop?.isStopped() ?? false }, checkRecipient: secureRecipientCheck("typeText", key: nil, pid: snapshot.app.pid))
+                            isStopped: { stop?.isStopped() ?? false }, recipient: FocusedFieldCheck("typeText", key: nil, pid: snapshot.app.pid))
         } catch {
             throw stopped(error)
         }
@@ -1429,7 +1429,7 @@ final class Provider {
         let key = try requiredString(params, "key")
         try rejectSecureInput(method: "pressKey", key: key, recipient: focusedElement(pid: snapshot.app.pid) ?? focusedRecord(snapshot)?.element, others: [focusedRecord(snapshot)?.element])
         try deliverKeys(try Input.keyEvents(key), snapshot: snapshot, params: params,
-                        checkRecipient: secureRecipientCheck("pressKey", key: key, pid: snapshot.app.pid))
+                        recipient: FocusedFieldCheck("pressKey", key: key, pid: snapshot.app.pid))
         return actionMetadata(
             targetWindowId: snapshot.windowId,
             path: "synthetic",
@@ -1453,7 +1453,7 @@ final class Provider {
             )
         }
         try deliverKeys(events, snapshot: snapshot, params: params,
-                        checkRecipient: secureRecipientCheck("hotkey", key: key, pid: snapshot.app.pid))
+                        recipient: FocusedFieldCheck("hotkey", key: key, pid: snapshot.app.pid))
         return actionMetadata(
             targetWindowId: snapshot.windowId,
             path: "synthetic",
@@ -1472,7 +1472,7 @@ final class Provider {
         let pasteKeys = try Input.keyEvents("cmd+v")
         try Input.withPasteboardText(text) {
             try deliverKeys(pasteKeys, snapshot: snapshot, params: params,
-                            checkRecipient: secureRecipientCheck("pasteText", key: nil, pid: snapshot.app.pid))
+                            recipient: FocusedFieldCheck("pasteText", key: nil, pid: snapshot.app.pid))
         }
         return actionMetadata(
             targetWindowId: snapshot.windowId,
@@ -2230,8 +2230,32 @@ private func rejectSecureInput(method: String, key: String?, recipient: AXUIElem
 
 /// A check of the app's focused element, run once the target window is key (see `deliverKeys`): before synthetic
 /// keys go out and between typed pairs. A focus Accessibility cannot name refuses the rest of the text.
-private func secureRecipientCheck(_ method: String, key: String?, pid: pid_t) -> () throws -> Void {
-    { try rejectSecureInput(method: method, key: key, recipient: focusedElement(pid: pid)) }
+/// `unchanged()` then confirms, last before a foreground pair, that focus is still on the element `check()` cleared:
+/// focus can move to a password field in the same window while the other checks run.
+private final class FocusedFieldCheck {
+    private let method: String
+    private let key: String?
+    private let pid: pid_t
+    private var cleared: AXUIElement?
+
+    init(_ method: String, key: String?, pid: pid_t) {
+        self.method = method
+        self.key = key
+        self.pid = pid
+    }
+
+    func check() throws {
+        let element = focusedElement(pid: pid)
+        try rejectSecureInput(method: method, key: key, recipient: element)
+        cleared = element
+    }
+
+    func unchanged() throws {
+        guard SecureInputPolicy.entersText(method: method, key: key) else { return }
+        guard let cleared, let now = focusedElement(pid: pid), CFEqual(cleared, now) else {
+            throw ProviderError.coded(SecureInputPolicy.UnknownRecipient.code, "keyboard focus moved to another element while it was being checked; the rest was not sent. Observe again")
+        }
+    }
 }
 
 /// The person's stop switch as the relay passed it for actions made of several steps (`stopControl`).
@@ -2668,20 +2692,25 @@ private func clickPointer(
         }
         return
     }
-    let hitElement: AXUIElement
-    if let element {
-        hitElement = element
-    } else {
-        var found: AXUIElement?
-        guard Float(point.x).isFinite, Float(point.y).isFinite,
-              AXUIElementCopyElementAtPosition(AXUIElementCreateApplication(snapshot.app.pid), Float(point.x), Float(point.y), &found) == .success,
-              let found
-        else {
-            throw ProviderError.coded("background_unavailable", "cannot identify the background click target; run get-app-state again or retry with --restore-window")
+    // A hit test that fails after the capture check passed may mean the target closed meanwhile: the capture is
+    // checked again, so a closed target answers stale_capture (observe again), not background_unavailable.
+    let hit = try CaptureTargetLoss.afterCheckPassed(captureStillCurrent: baseline == nil ? nil : late.stillCurrent,
+                                                     stale: { late.refusal(delivered: 0, of: count) }) { () throws -> BackgroundInputTransport.PointerHit in
+        let hitElement: AXUIElement
+        if let element {
+            hitElement = element
+        } else {
+            var found: AXUIElement?
+            guard Float(point.x).isFinite, Float(point.y).isFinite,
+                  AXUIElementCopyElementAtPosition(AXUIElementCreateApplication(snapshot.app.pid), Float(point.x), Float(point.y), &found) == .success,
+                  let found
+            else {
+                throw ProviderError.coded("background_unavailable", "cannot identify the background click target; run get-app-state again or retry with --restore-window")
+            }
+            hitElement = found
         }
-        hitElement = found
+        return try backgroundClickHit(hitElement, snapshot: snapshot)
     }
-    let hit = try backgroundClickHit(hitElement, snapshot: snapshot)
     try requireBackgroundClickAllowed(hit)
     // Checked again just before each mouse-down, inside the key-window scope a WebKit click needs: its focus change
     // can open a sheet over the point after the last check.
@@ -2787,15 +2816,24 @@ private func requireOnScreenWindow(_ snapshot: Snapshot) throws {
 /// `checkRecipient` runs once the target window is key, just before the first event, so the element it inspects is
 /// the one the keys will reach.
 private func deliverKeys(_ events: [CGEvent], snapshot: Snapshot, params: [String: JSONValue], isStopped: (() -> Bool)? = nil,
-                         checkRecipient: (() throws -> Void)? = nil) throws {
+                         recipient: FocusedFieldCheck? = nil) throws {
     if isForegroundRequest(params) {
         // Foreground keys go to whatever is in front: before each pair, the target window (not just its app) must
-        // still be the focused one and no password or consent prompt may have opened. The person's state is read
-        // before the check: nothing that reads AX sits between it and the keys.
+        // still be the focused one and no password or consent prompt may have opened; after the focused-field read
+        // the window is checked again, and then that focus is still on the field that was cleared. The person's state is read before the check: nothing that reads AX sits
+        // between it and the keys.
         let recipientCheck = {
-            try requireTargetWindowFocused(snapshot, restoreWindowRequested: true)
-            try requireNoPromptOnScreen(during: "the rest of the keys")
-            try checkRecipient?()
+            try ForegroundKeyCheck.run(
+                windowFocused: { try requireTargetWindowFocused(snapshot, restoreWindowRequested: true) },
+                noPrompt: { try requireNoPromptOnScreen(during: "the rest of the keys") },
+                field: { try recipient?.check() },
+                sameField: { try recipient?.unchanged() },
+                appInFront: {
+                    guard currentForegroundApplication()?.processIdentifier == snapshot.app.pid else {
+                        throw ProviderError.coded("window_not_focused", "another app came to the front while the keys were being checked; the rest was not sent. Observe again")
+                    }
+                }
+            )
         }
         guard let isStopped else {
             // A key or shortcut is one chord: checked once, then posted whole, so a check that fails after the
@@ -2814,7 +2852,8 @@ private func deliverKeys(_ events: [CGEvent], snapshot: Snapshot, params: [Strin
         return
     }
     try withTransportErrors {
-        try BackgroundInputTransport.sendKeys(events, to: backgroundTarget(snapshot), isStopped: isStopped, checkRecipient: checkRecipient)
+        try BackgroundInputTransport.sendKeys(events, to: backgroundTarget(snapshot), isStopped: isStopped,
+                                              checkRecipient: recipient.map { recipient in { try recipient.check() } })
     }
 }
 
@@ -3275,11 +3314,10 @@ private func center(_ localFrame: CGRect?, in windowBounds: CGRect) -> CGPoint? 
     return CGPoint(x: windowBounds.minX + localFrame.midX, y: windowBounds.minY + localFrame.midY)
 }
 
+/// The `NSScreen.screens` index of the display `bounds` (Quartz, global) is on.
 private func screenIndex(for bounds: CGRect) -> Int? {
-    guard let index = NSScreen.screens.firstIndex(where: { $0.frame.intersects(bounds) }) else {
-        return nil
-    }
-    return index
+    let screens = NSScreen.screens.map { ($0.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber)?.uint32Value }
+    return ScreenshotGeometry.screenIndex(for: bounds, screens: screens) { CGDisplayBounds($0) }
 }
 
 private func coordinatePoint(params: [String: JSONValue], xKey: String, yKey: String, snapshot: Snapshot) throws -> CGPoint {

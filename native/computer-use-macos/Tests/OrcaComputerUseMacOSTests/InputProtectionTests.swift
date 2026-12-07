@@ -787,3 +787,85 @@ final class StopSwitchTests: XCTestCase {
         XCTAssertEqual(posted, ["move", "down", "drag1", "drag2", "up"])
     }
 }
+
+final class FollowUpTests: XCTestCase {
+    func testAPointOnADisplayAboveTheMainOneIsOnThatDisplay() {
+        // Two screens, as NSScreen lists them (display IDs), and their Quartz bounds as CGDisplayBounds gives them:
+        // the main display, and a taller one stacked above it (y grows downward from the main display's top). Their
+        // AppKit frames would be (0, 0, 1440, 900) and (0, 900, 1920, 1080).
+        let screens: [UInt32?] = [1, 2]
+        let quartz: [UInt32: CGRect] = [1: CGRect(x: 0, y: 0, width: 1440, height: 900), 2: CGRect(x: 0, y: -1080, width: 1920, height: 1080)]
+        let index = { (frame: CGRect) in ScreenshotGeometry.screenIndex(for: frame, screens: screens) { quartz[$0]! } }
+        XCTAssertEqual(index(CGRect(x: 100, y: -500, width: 1, height: 1)), 1, "a point on the upper display")
+        XCTAssertEqual(index(CGRect(x: 100, y: 800, width: 1, height: 1)), 0)
+        // With AppKit frames, this point (below the main display's bottom edge in Quartz) was put on the upper one.
+        XCTAssertNil(index(CGRect(x: 100, y: 950, width: 1, height: 1)))
+        // A window mostly on the upper display that reaches a few points onto the main one is on the upper one.
+        XCTAssertEqual(index(CGRect(x: 100, y: -600, width: 800, height: 610)), 1)
+        // A screen whose display ID is unknown matches nothing.
+        XCTAssertNil(ScreenshotGeometry.screenIndex(for: CGRect(x: 1, y: 1, width: 1, height: 1), screens: [nil]) { _ in .infinite })
+    }
+
+    private struct HitTestFailed: Error {}
+    private struct Stale: Error {}
+
+    func testAHitTestThatFailsBecauseTheTargetClosedAnswersStaleCapture() {
+        // The stacking check passed; the target window closed before the hit test answered.
+        var windowOpen = true
+        XCTAssertThrowsError(try CaptureTargetLoss.afterCheckPassed(captureStillCurrent: { windowOpen }, stale: { Stale() }) { () throws -> Int in
+            windowOpen = false
+            throw HitTestFailed()
+        }) { XCTAssertTrue($0 is Stale, "the caller was told to retry in the foreground instead of observing again") }
+        // The capture still matches: the hit test's own error stands. Without a capture, too.
+        XCTAssertThrowsError(try CaptureTargetLoss.afterCheckPassed(captureStillCurrent: { true }, stale: { Stale() }) { () throws -> Int in throw HitTestFailed() }) {
+            XCTAssertTrue($0 is HitTestFailed)
+        }
+        XCTAssertThrowsError(try CaptureTargetLoss.afterCheckPassed(captureStillCurrent: nil, stale: { Stale() }) { () throws -> Int in throw HitTestFailed() }) {
+            XCTAssertTrue($0 is HitTestFailed)
+        }
+        XCTAssertEqual(try CaptureTargetLoss.afterCheckPassed(captureStillCurrent: { false }, stale: { Stale() }) { 7 }, 7, "a hit test that worked is not rechecked")
+    }
+
+    private struct NotFocused: Error {}
+
+    func testAnAppSwitchDuringTheFocusedFieldReadStopsTheKeys() {
+        // The person switches apps while the helper reads the focused field's metadata.
+        var targetFocused = true
+        var steps: [String] = []
+        XCTAssertThrowsError(try ForegroundKeyCheck.run(
+            windowFocused: { steps.append("window"); if !targetFocused { throw NotFocused() } },
+            noPrompt: { steps.append("prompt") },
+            field: { steps.append("field"); targetFocused = false }
+        )) { XCTAssertTrue($0 is NotFocused) }
+        XCTAssertEqual(steps, ["window", "prompt", "field", "window"])
+        // Focus moves to a password field in the same window while the window is checked again: the window check
+        // passes, the field check refuses.
+        var focusedField = "username"
+        var cleared: String?
+        XCTAssertThrowsError(try ForegroundKeyCheck.run(
+            windowFocused: { if cleared != nil { focusedField = "password" } },
+            noPrompt: {},
+            field: { cleared = focusedField },
+            sameField: { if focusedField != cleared { throw NotFocused() } }
+        )) { XCTAssertTrue($0 is NotFocused, "the key went to the password field") }
+        // The person switches apps while that last field read is in flight (the old app still reports the same
+        // field): the front-app check, which reads no Accessibility, refuses.
+        var frontApp = "target"
+        XCTAssertThrowsError(try ForegroundKeyCheck.run(
+            windowFocused: {}, noPrompt: {}, field: {},
+            sameField: { frontApp = "other" },
+            appInFront: { if frontApp != "target" { throw NotFocused() } }
+        )) { XCTAssertTrue($0 is NotFocused, "the key went to the app the person switched to") }
+        // Pairs are posted only after the whole check passes.
+        targetFocused = true
+        var posted: [String] = []
+        var readsLeft = 1
+        XCTAssertThrowsError(try KeyPairDelivery.deliver(["a-down", "a-up", "b-down", "b-up"], isStopped: { false }, checkRecipient: {
+            try ForegroundKeyCheck.run(windowFocused: { if !targetFocused { throw NotFocused() } }, noPrompt: {}, field: {
+                if readsLeft == 0 { targetFocused = false }
+                readsLeft -= 1
+            })
+        }) { posted.append($0) })
+        XCTAssertEqual(posted, ["a-down", "a-up"], "the second character reached the app the person switched to")
+    }
+}
