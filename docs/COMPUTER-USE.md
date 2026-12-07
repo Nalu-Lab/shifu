@@ -176,7 +176,7 @@ shifu computer click --app com.apple.TextEdit --window-id 123 --x 120 --y 96 --c
 
 **`zoom`** 用窗口局部点指定区域（`--x`、`--y` 可以为负，超出窗口的部分裁掉），用 ScreenCaptureKit 只拍这一个窗口（盖在上面的其他窗口不会进图，失败时不换别的方式），返回该区域在原生分辨率下的裁图，保存路径同普通截图；`screenshot.region` 是实际裁取的区域（窗口点），图上像素换回窗口点为 `region.x + 像素x / scaleX`。只能放大在屏窗口；`--screenshot-format` 可选，不接受缩放参数。裁图不会被缩小：按原生分辨率超过 8 MB 时拒绝（`invalid_argument`），请缩小区域。`zoom --display <displays[].id> --x --y --width --height`（显示器局部点，不带 `--app`）放大显示器上的一块，和显示器截图一样只拍授权应用的窗口；没有授权范围时返回 `needs_grants`（`error.recovery` 与 `result.recovery.nextStep` 都是 `window_capture`）。
 
-**截图核对（captureId）：** 每张截图（窗口截图、zoom，以及开放后的显示器截图）都有 `screenshot.captureId`。60 秒从截图前读取窗口叠放顺序的那一刻算起。读不到叠放顺序，或叠放顺序里窗口的位置和截图时的不一致时，画面照常返回，但 `captureId` 为 `null`：这张图不能用来做带核对的坐标动作，要先重新观察（`get-app-state` 或 `zoom`），拿到有 ID 的截图再操作。坐标 `click`、`scroll`、`drag` 可以加 `--capture-id`，建议都加：
+**截图核对（captureId）：** 每张截图（窗口截图、zoom，以及显示器截图）都有 `screenshot.captureId`。显示器截图和显示器区域的 zoom 只用来看：画面上某一点是哪个窗口的像素，不能说明动作点到的是哪个窗口（前面窗口的像素可能盖在动作指定的后面窗口上），所以用它们的 ID 做任何输入动作都返回 `display_capture_not_actionable`，什么也不发送；先观察目标窗口（`get-app-state`，或带窗口 ID 的 `zoom`），用那张截图的 ID。60 秒从截图前读取窗口叠放顺序的那一刻算起。读不到叠放顺序，或叠放顺序里窗口的位置和截图时的不一致时，画面照常返回，但 `captureId` 为 `null`：这张图不能用来做带核对的坐标动作，要先重新观察（`get-app-state` 或 `zoom`），拿到有 ID 的截图再操作。坐标 `click`、`scroll`、`drag` 可以加 `--capture-id`，建议都加：
 
 - 该 ID 必须是本操作上下文（`--session`/`SHIFU_ID`）拍的、60 秒内、还没用过；一个 ID 只能用一次，检查时即作废。
 - 动作只能指向那张截图拍到的东西：窗口截图和 zoom 只认拍到的那个窗口，目标点必须落在拍到的范围里（整个窗口或 zoom 区域，显示器截图则是该显示器）。

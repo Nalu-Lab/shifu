@@ -5,7 +5,7 @@ import XCTest
 final class CaptureStoreTests: XCTestCase {
     private let start = Date(timeIntervalSince1970: 1_000)
     private func record(_ namespace: String = "a", at date: Date? = nil) -> CaptureRecord {
-        CaptureRecord(namespace: namespace, createdAt: date ?? start, windows: [])
+        CaptureRecord(namespace: namespace, createdAt: date ?? start, windows: [], subjectWindow: 10)
     }
 
     func testAnIdIsGoodForOneActionWithinItsLifetime() {
@@ -38,6 +38,29 @@ final class CaptureStoreTests: XCTestCase {
             store.register(record(at: start.addingTimeInterval(CaptureStore.retention + 2)), id: "n\(n)")
         }
         XCTAssertEqual(store.count, CaptureStore.capacity)
+    }
+
+    /// A display screenshot's or display zoom's ID shows a window's pixels that may sit over another window, so no
+    /// input is aimed by it: click, scroll and drag all redeem through `redeem` and all hear the same refusal. A
+    /// window capture's ID is unaffected.
+    func testADisplayCaptureIdNeverAimsInput() {
+        var store = CaptureStore()
+        store.registerDisplay(namespace: "a", createdAt: start, id: "cap_screen")
+        store.registerDisplay(namespace: "a", createdAt: start, id: "cap_zoom")
+        store.register(record(), id: "cap_window")
+        for id in ["cap_screen", "cap_zoom"] {
+            for _ in ["click", "scroll", "drag"] {
+                let refused = store.redeem(id, namespace: "a", now: start.addingTimeInterval(1))
+                XCTAssertEqual(refused, .failure(.display))
+                guard case let .failure(failure) = refused else { continue }
+                XCTAssertEqual(failure.code, "display_capture_not_actionable")
+                XCTAssertTrue(failure.hint.contains("Observe the target window"))
+            }
+            // Another session does not learn that it exists.
+            XCTAssertEqual(store.redeem(id, namespace: "b", now: start), .failure(.unknown))
+        }
+        XCTAssertEqual(try store.redeem("cap_window", namespace: "a", now: start.addingTimeInterval(1)).get(), record())
+        XCTAssertEqual(CaptureRedeemFailure.used.code, "stale_capture")
     }
 
     func testNewIdsAreDistinctAndShort() {
@@ -132,9 +155,6 @@ final class CaptureCoverCheckTests: XCTestCase {
         XCTAssertEqual(CaptureCoverCheck.check(record: zoomed, current: [target], target: 10, points: [point]), .unchanged)
         let outside = CGPoint(x: 150, y: 150)
         XCTAssertEqual(CaptureCoverCheck.check(record: zoomed, current: [target], target: 10, points: [outside]), .outsideCapture(point: outside))
-        // A display capture names no window but still bounds the points.
-        let display = CaptureRecord(namespace: "a", createdAt: Date(), windows: [target], region: CGRect(x: 0, y: 0, width: 900, height: 900))
-        XCTAssertEqual(CaptureCoverCheck.check(record: display, current: [target], target: 10, points: [point]), .unchanged)
     }
 
     func testHugeCoordinatesAreReportedWithoutTrapping() {
@@ -940,5 +960,26 @@ final class DeliveredBaselineTests: XCTestCase {
         XCTAssertNil(baselines.baseline(key: key, pid: 101), "another process")
         baselines.record(key: key, pid: 100, stack: nil, mayDiscard: false, now: now)
         XCTAssertNil(baselines.baseline(key: key, pid: 100), "no stack to check against")
+    }
+}
+
+final class SnapshotNamespaceTests: XCTestCase {
+    /// Two launches naming the same session (or none) are separate namespaces under their grants; without a grant
+    /// (a request no relay checked) the names are as before.
+    func testTheGrantSeparatesSameNamedSessions() {
+        XCTAssertNotEqual(SnapshotNamespace.of(grant: "aaaa", session: "s", worktree: nil), SnapshotNamespace.of(grant: "bbbb", session: "s", worktree: nil))
+        XCTAssertNotEqual(SnapshotNamespace.of(grant: "aaaa", session: nil, worktree: nil), SnapshotNamespace.of(grant: "bbbb", session: nil, worktree: nil))
+        XCTAssertNotEqual(SnapshotNamespace.of(grant: "aaaa", session: "s", worktree: nil), SnapshotNamespace.of(grant: "aaaa", session: "t", worktree: nil))
+        XCTAssertEqual(SnapshotNamespace.of(grant: nil, session: "s", worktree: nil), "session:s")
+        XCTAssertEqual(SnapshotNamespace.of(grant: "", session: nil, worktree: "w"), "worktree:w")
+        XCTAssertEqual(SnapshotNamespace.of(grant: nil, session: nil, worktree: nil), "default")
+        // A grant's default is explicit: it never falls back to the shared, unnamespaced cache.
+        XCTAssertNotEqual(SnapshotNamespace.of(grant: "aaaa", session: nil, worktree: nil), "default")
+        // Capture IDs follow the namespace: one launch cannot redeem another's.
+        var store = CaptureStore()
+        let mine = SnapshotNamespace.of(grant: "aaaa", session: "s", worktree: nil)
+        store.register(CaptureRecord(namespace: mine, createdAt: Date(timeIntervalSince1970: 0), windows: [], subjectWindow: 1), id: "cap_1")
+        XCTAssertEqual(store.redeem("cap_1", namespace: SnapshotNamespace.of(grant: "bbbb", session: "s", worktree: nil), now: Date(timeIntervalSince1970: 1)), .failure(.unknown))
+        XCTAssertNoThrow(try store.redeem("cap_1", namespace: mine, now: Date(timeIntervalSince1970: 1)).get())
     }
 }

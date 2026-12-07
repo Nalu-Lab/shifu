@@ -1068,6 +1068,44 @@ fn a_read_that_prepares_an_action_is_checked_against_the_actions_grant_and_left_
     let _ = fs::remove_dir_all(&dir);
 }
 
+/// Two launches that share a conversation name (two Shifu homes) and a session: each is its own namespace at the
+/// helper, and neither's screenshot becomes the other's "before" image.
+#[test]
+fn two_tokens_with_the_same_names_share_no_snapshot_or_before_image() {
+    let dir = temp("same-names");
+    let mut relay = checking_relay(&dir);
+    let (a, b) = (grants::sha256_hex("launch of the workbench's"), grants::sha256_hex("launch of the desktop's"));
+    let ask = grants::Ask { apps: vec!["com.apple.TextEdit".into()], foreground: false, duration: grants::DEFAULT_DURATION, reason: "x".into() };
+    for (token, home) in [(&a, "workbench"), (&b, "app")] {
+        grants::register_launch(&dir, token, &dir.join(home), "claude-same", None, fixed_time()).unwrap();
+        let me = grants::Caller { name: "claude-same".into(), key: "claude-same".into() };
+        let asked = grants::request(&dir, &me, token, None, &ask, fixed_time()).unwrap();
+        grants::approve(&dir, asked["result"]["requestId"].as_str().unwrap(), fixed_time()).unwrap();
+    }
+    let as_ = |token: &str, request: Value| with_tokens(request, &[token.to_string()]);
+    let read = json!({"id":1,"method":"getAppState","conversation":"claude-same","params":{"app":"com.apple.TextEdit","session":"s","windowId":7}});
+    let click = json!({"id":1,"method":"click","conversation":"claude-same","params":{"app":"com.apple.TextEdit","session":"s","windowId":7,"x":5,"y":6}});
+    let seen = |shot: &[u8]| json!({"id":1,"ok":true,"result":{"snapshot":{"app":{"name":"TextEdit","pid":42},"window":{"id":7},
+        "treeText":"1 text","truncation":{"truncated":false,"maxDepthReached":false}},"screenshot":{"format":"png","data":b64(shot)}}});
+    let target = json!({"point":{"x":105.0,"y":206.0,"display":1}});
+    // A reads its document; a caller-written namespace is replaced by the one of the token whose grant was checked.
+    let mut namespaces = Vec::new();
+    let mut forged = as_(&a, read.clone());
+    forged["params"]["grantNamespace"] = json!(&grants::sha256_hex(&b)[..32]);
+    relay.handle_current(forged, |f| { namespaces.push(f["params"]["grantNamespace"].clone()); Ok(seen(b"A's document")) }).unwrap();
+    // B, same conversation and session names: another namespace, and no "before" from A's read.
+    relay.handle_current(as_(&b, click.clone()), |f| { namespaces.push(f["params"]["grantNamespace"].clone());
+        Ok(action_response(7, json!({"state":"unverified"}), target.clone(), b"B after")) }).unwrap();
+    relay.handle_current(as_(&a, click.clone()), |f| { namespaces.push(f["params"]["grantNamespace"].clone());
+        Ok(action_response(7, json!({"state":"unverified"}), target.clone(), b"A after")) }).unwrap();
+    let ns = |token: &str| json!(&grants::sha256_hex(token)[..32]);
+    assert_eq!(namespaces, [ns(&a), ns(&b), ns(&a)]);
+    let records = lines(&dir);
+    assert!(records[0]["before"].is_null(), "B saw A's screenshot as its before: {}", records[0]);
+    assert!(!records[1]["before"].is_null(), "A's own read is its before");
+    let _ = fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn the_relay_looks_up_the_task_again_just_before_dispatch() {
     let dir = temp("task-at-dispatch");

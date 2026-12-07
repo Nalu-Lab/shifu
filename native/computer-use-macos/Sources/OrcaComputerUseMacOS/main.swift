@@ -1767,15 +1767,23 @@ final class Provider {
 
     // MARK: Capture IDs
 
-    /// Registers a delivered screenshot. `windows` is the stacking order read just before the image; without it
-    /// no capture ID is given, since a later check would have nothing to compare with.
-    private func registerCapture(namespace: String, takenAt: Date, windows: [CaptureWindow]?, subject: CGWindowID?, region: CGRect) -> String? {
+    /// Registers a delivered screenshot of a window. `windows` is the stacking order read just before the image;
+    /// without it no capture ID is given, since a later check would have nothing to compare with.
+    private func registerCapture(namespace: String, takenAt: Date, windows: [CaptureWindow]?, subject: CGWindowID, region: CGRect) -> String? {
         guard let windows else { return nil }
         let id = CaptureStore.newId()
         captures.register(CaptureRecord(
             namespace: namespace, createdAt: takenAt, windows: windows, subjectWindow: subject, region: region,
             expiresAt: takenAt.addingTimeInterval(CaptureStore.lifetime)
         ), id: id)
+        return id
+    }
+
+    /// Registers a display screenshot or display zoom: an ID for the caller to refer to, which no input redeems
+    /// (`display_capture_not_actionable`).
+    private func registerDisplayCapture(namespace: String, takenAt: Date) -> String {
+        let id = CaptureStore.newId()
+        captures.registerDisplay(namespace: namespace, createdAt: takenAt, id: id)
         return id
     }
 
@@ -1820,7 +1828,7 @@ final class Provider {
         case let .success(record):
             return record
         case let .failure(failure):
-            throw ProviderError.coded("stale_capture", "capture \(id) \(failure.message); nothing was sent. Observe again and use the new screenshot's captureId")
+            throw ProviderError.coded(failure.code, "capture \(id) \(failure.message); nothing was sent. \(failure.hint)")
         }
     }
 
@@ -1976,7 +1984,7 @@ final class Provider {
             "scaleY": scaleY,
             "displayId": Int(display.id),
             "origin": ["x": Int(display.frame.minX.rounded()), "y": Int(display.frame.minY.rounded())],
-            "captureId": jsonNullable(registerCapture(namespace: namespace, takenAt: takenAt, windows: stack, subject: nil, region: display.frame)),
+            "captureId": registerDisplayCapture(namespace: namespace, takenAt: takenAt),
         ], captured.excludedApps)
     }
 
@@ -2063,10 +2071,7 @@ final class Provider {
                 "scaleY": scaleY,
                 "region": ["x": Double(crop.points.minX), "y": Double(crop.points.minY), "width": Double(crop.points.width), "height": Double(crop.points.height)],
                 "displayId": Int(display.id),
-                "captureId": jsonNullable(registerCapture(
-                    namespace: snapshotNamespace(params), takenAt: takenAt, windows: stack, subject: nil,
-                    region: crop.points.offsetBy(dx: display.frame.minX, dy: display.frame.minY)
-                )),
+                "captureId": registerDisplayCapture(namespace: snapshotNamespace(params), takenAt: takenAt),
             ] as [String: Any],
             "screenshotStatus": ["state": "captured", "metadata": ["engine": "screenCaptureKit", "displayId": Int(display.id), "excludedApps": captured.excludedApps]],
         ]
@@ -3260,13 +3265,7 @@ private func snapshotWindowIndexKey(_ query: String, _ windowIndex: Int) -> Stri
 }
 
 private func snapshotNamespace(_ params: [String: JSONValue]) -> String {
-    if let session = params["session"]?.string, !session.isEmpty {
-        return "session:\(session)"
-    }
-    if let worktree = params["worktree"]?.string, !worktree.isEmpty {
-        return "worktree:\(worktree)"
-    }
-    return "default"
+    SnapshotNamespace.of(grant: params["grantNamespace"]?.string, session: params["session"]?.string, worktree: params["worktree"]?.string)
 }
 
 private func namespacedSnapshotKey(_ namespace: String, _ key: String) -> String {

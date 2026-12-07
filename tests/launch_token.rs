@@ -47,8 +47,9 @@ fn assert_fresh_token(token: &str, other: &str) {
 }
 
 /// No one-shot token file is left once the agents have started.
-/// The launch Shifu registered for `token`: the conversation and Shifu home its grants are attributed to.
-#[cfg(target_os = "macos")]
+/// The launch Shifu registered for `token`: the conversation and Shifu home its grants are attributed to. Debug
+/// builds only: a release CLI honours no test override and registers no launch of a temporary home.
+#[cfg(all(target_os = "macos", debug_assertions))]
 fn launch_of(token: &str) -> Option<(String, std::path::PathBuf)> {
     use shifu::computer::grants;
     let fixed = std::path::PathBuf::from(std::env::var_os("SHIFU_COMPUTER_TEST_FIXED_HOME").unwrap());
@@ -134,7 +135,7 @@ fn the_workbench_and_its_other_panes_never_get_a_conversations_token() {
     assert!(!tmux(&socket, &["display-message", "-p", "-t", &pane, "#{pane_start_command}"]).contains(&token));
     no_token_files(&home);
     // Registered as this conversation's launch in this Shifu home: who the token is comes from that record.
-    #[cfg(target_os = "macos")]
+    #[cfg(all(target_os = "macos", debug_assertions))]
     assert_eq!(launch_of(&token), Some((started.name.clone(), std::path::absolute(&home).unwrap())));
 
     // Another window or a split beside the agent gets none.
@@ -152,7 +153,7 @@ fn the_workbench_and_its_other_panes_never_get_a_conversations_token() {
     assert_eq!(shell_env(&socket, &split, "SHIFU_COMPUTER_TOKEN", &home), "");
     no_token_files(&home);
     // The relaunch replaces the launch: the old token stands for no one now.
-    #[cfg(target_os = "macos")]
+    #[cfg(all(target_os = "macos", debug_assertions))]
     assert_eq!((launch_of(&token), launch_of(&again).map(|l| l.0)), (None, Some(started.name.clone())));
 }
 

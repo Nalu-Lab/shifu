@@ -46,8 +46,7 @@ pub fn fixed_dir() -> Result<PathBuf, String> {
 }
 
 /// Whether `path` is in the temporary folder, where tests keep their Shifu homes.
-#[cfg(all(not(test), debug_assertions))]
-fn temporary(path: &Path) -> bool {
+pub(crate) fn temporary(path: &Path) -> bool {
     let canonical = |p: &Path| fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
     let temp = std::env::temp_dir();
     [temp.clone(), canonical(&temp), PathBuf::from("/tmp"), PathBuf::from("/private/tmp")].iter().any(|t| path.starts_with(t) || canonical(path).starts_with(t))
@@ -364,9 +363,12 @@ enum Pending {
 
 enum Shot { Data { data: String, extension: &'static str }, File(String) }
 
-/// Whose view a remembered screenshot is: two conversations can share a `--session`.
+/// Whose view a remembered screenshot is: two conversations can share a `--session`, and two launches a
+/// conversation's name. `grant` is the `grantNamespace` the relay set from the token whose grant it checked; a
+/// request it did not forward under a grant has none, and never sees another's image.
 #[derive(Clone, PartialEq)]
 struct Viewer {
+    grant: Value,
     conversation: Value,
     task: Value,
     session: String,
@@ -374,7 +376,7 @@ struct Viewer {
 
 impl Viewer {
     fn of(caller: &Caller, params: &Value) -> Viewer {
-        Viewer { conversation: caller.conversation.clone(), task: caller.task.clone(),
+        Viewer { grant: params["grantNamespace"].clone(), conversation: caller.conversation.clone(), task: caller.task.clone(),
                  session: params["session"].as_str().unwrap_or("default").to_string() }
     }
 }
@@ -413,9 +415,10 @@ impl Relay {
 
     /// The apps the caller's grant covers, checked now (a grant that expired or was revoked while the request waited
     /// stops it here), or the refusal. A foreground effect needs `foreground` in the grant.
-    fn authorize(&self, caller: &Caller, method: &str, params: &Value) -> Result<Vec<String>, Value> {
+    /// With the apps, the namespace of the holder's helper caches: the first 32 hex digits of its token's hash.
+    fn authorize(&self, caller: &Caller, method: &str, params: &Value) -> Result<(Vec<String>, Option<String>), Value> {
         #[cfg(test)]
-        if let Some(apps) = &self.test_grant { return Ok(apps.clone()); }
+        if let Some(apps) = &self.test_grant { return Ok((apps.clone(), None)); }
         let generation = read_control(&self.dir).map_err(|e| stopped_refusal(Some(e)))?.generation;
         let grant = super::grants::find(&self.dir, &caller.tokens, generation, (self.clock)())
             .map_err(|denial| super::grants::denial_refusal(&denial))?;
@@ -423,7 +426,8 @@ impl Relay {
         // launch record: never a name or home the caller names.
         super::grants::check_task(&self.dir, &grant, (self.clock)())?;
         if needs_foreground_grant(method, params) && !grant.foreground { return Err(super::grants::foreground_refusal()); }
-        Ok(grant.apps)
+        let namespace = grant.token_hash.get(..32).map(str::to_string);
+        Ok((grant.apps, namespace))
     }
 
     fn actions(&self) -> PathBuf { self.dir.join("actions") }
@@ -537,10 +541,16 @@ impl Relay {
         // it: the same caller, and the action's own app in its params, which the helper resolves within the scope.
         // The helper limits the request to the granted apps (`grantScope`: which apps it may resolve, list and
         // capture); whatever a caller wrote there is replaced.
-        if let Some(params) = request["params"].as_object_mut() { params.remove("grantScope"); }
+        // Its snapshots, capture IDs and the record's "before" images are the holder's (`grantNamespace`, from the
+        // token whose grant was checked), within the caller's session: another launch naming the same conversation
+        // or session never shares them.
+        if let Some(params) = request["params"].as_object_mut() { params.remove("grantScope"); params.remove("grantNamespace"); }
         if method != "handshake" || caller.preparing {
             match self.authorize(&caller, &method, &request["params"]) {
-                Ok(apps) => request["params"]["grantScope"] = json!({"bundleIds": apps}),
+                Ok((apps, namespace)) => {
+                    request["params"]["grantScope"] = json!({"bundleIds": apps});
+                    if let Some(namespace) = namespace { request["params"]["grantNamespace"] = json!(namespace); }
+                }
                 Err(refusal) => {
                     // A preparing read's refusal is the request's: the caller records it once, as that request.
                     if !caller.preparing { self.record(&request, &caller, kind.unwrap_or_else(|| read_kind(&method)), &refusal, true); }

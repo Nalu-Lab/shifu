@@ -529,6 +529,7 @@ pub fn execute_gated(mut request: Value, gate: &Gate, mut call: impl FnMut(Value
             Some("user_active") => ("observe", crate::lang::tr("本人在动作发出前一刻开始在这个应用里打字，动作没有发出、也不会自动重发；先重新观察，确认目标还在，再决定下一步", "The person started typing in this app just before the action was sent; nothing was sent and it is not resent. Observe again to check the target is still there before deciding the next step")),
             Some("permission_denied") => ("check_permissions", crate::lang::tr("请检查辅助功能与屏幕录制权限，完成授权后再决定下一步；不会自动重试", "Check the Accessibility and Screen Recording permissions, and decide the next step once access is granted; nothing is retried automatically")),
             Some("needs_grants") => ("window_capture", crate::lang::tr("这个辅助程序或转接进程太旧，不能按授权拍整屏；请改用一个窗口的截图或 zoom --app --window-id，或更新 Shifu", "This helper or relay is too old to capture a display within a grant; use a window's screenshot or zoom --app --window-id instead, or update Shifu")),
+            Some("display_capture_not_actionable") => ("observe", crate::lang::tr("显示器截图和显示器区域 zoom 的 captureId 只用来看，不能用来瞄准动作，什么也没发送；先观察目标窗口（get-app-state，或带 --window-id 的 zoom），用那张截图的 captureId", "A display screenshot's or display zoom's captureId is for looking, not for aiming; nothing was sent. Observe the target window (get-app-state, or zoom with --window-id) and use that capture's captureId")),
             Some("pixel_fallback_needs_background") => ("use_background", crate::lang::tr("这个控件只能按像素点击或滚动，前台模式不这样做；请去掉 --restore-window 重试，走带核对的后台路径", "This element can only be clicked or scrolled by pixels, which foreground mode does not do; retry without --restore-window so the checked background path is used")),
             Some("computer_stopped") => ("stop", crate::lang::tr("本人已停止 Agent 操作这台 Mac；不要重试或绕过，等本人恢复后再重新观察", "The person has stopped agents on this Mac; do not retry or get around it, and observe again once they resume")),
             Some("sign_in_protected" | "secure_field_protected") => ("stop", crate::lang::tr("这个窗口或表单里有密码框：登录和认证由本人完成，Agent 不在里面输入或点击；请本人处理", "This window or form has a password field: signing in is the person's to do, and agents neither type nor click in it; ask the person")),
@@ -1231,7 +1232,8 @@ mod tests {
     }
     #[test]
     fn recovery_advice_preserves_error_and_never_replays_input() {
-        for (code, next) in [("permission_denied", "check_permissions"), ("window_not_focused", "observe"), ("transport_error", "observe"), ("app_blocked", "stop"), ("invalid_argument", "stop")] {
+        for (code, next) in [("permission_denied", "check_permissions"), ("window_not_focused", "observe"), ("transport_error", "observe"), ("app_blocked", "stop"), ("invalid_argument", "stop"),
+            ("display_capture_not_actionable", "observe")] {
             let error = json!({"code":code,"message":"original cause"});
             let mut calls = 0;
             let r = execute(request("click", json!({})), |_| {

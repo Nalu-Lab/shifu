@@ -26,15 +26,16 @@ public struct CaptureRecord: Equatable, Sendable {
     public let createdAt: Date
     /// On-screen windows at capture time, front to back.
     public let windows: [CaptureWindow]
-    /// The window the screenshot showed (a window capture or a zoom); nil for a display capture.
-    public let subjectWindow: UInt32?
+    /// The window the screenshot showed (a window capture or a window zoom). A display capture has none and is
+    /// never a record: its ID is for looking, not for aiming (`CaptureStore.registerDisplay`).
+    public let subjectWindow: UInt32
     /// What the image covered, in global points: the window, the zoomed region or the display.
     public let region: CGRect?
     /// When a capture ID stops authorizing input, checked again at every check up to the input itself (a slow
     /// tree walk can outlast it). Nil for an element index's baseline read, which has no lifetime of its own.
     public let expiresAt: Date?
 
-    public init(namespace: String, createdAt: Date, windows: [CaptureWindow], subjectWindow: UInt32? = nil, region: CGRect? = nil, expiresAt: Date? = nil) {
+    public init(namespace: String, createdAt: Date, windows: [CaptureWindow], subjectWindow: UInt32, region: CGRect? = nil, expiresAt: Date? = nil) {
         self.namespace = namespace
         self.createdAt = createdAt
         self.windows = windows
@@ -48,13 +49,27 @@ public enum CaptureRedeemFailure: Error, Equatable, Sendable {
     case unknown
     case expired
     case used
+    /// A display screenshot or display zoom: it shows what is on screen, not which window a point reaches, so no
+    /// input is aimed by it (a front window's pixels can sit over the window the action names).
+    case display
 
     public var message: String {
         switch self {
         case .unknown: return "is not a screenshot this session took (or it was taken too long ago)"
         case .expired: return "is older than \(Int(CaptureStore.lifetime)) seconds"
         case .used: return "was already used by an earlier action; each capture ID is good for one action"
+        case .display: return "is a display screenshot or display zoom, which is for looking, not for aiming"
         }
+    }
+
+    /// The error code an input action is refused with.
+    public var code: String { self == .display ? "display_capture_not_actionable" : "stale_capture" }
+
+    /// What the caller does next.
+    public var hint: String {
+        self == .display
+            ? "Observe the target window (get-app-state, or zoom with its window ID) and use that capture's captureId"
+            : "Observe again and use the new screenshot's captureId"
     }
 }
 
@@ -67,7 +82,10 @@ public struct CaptureStore: Sendable {
     public static let capacity = 256
 
     private struct Entry: Sendable {
-        let record: CaptureRecord
+        let namespace: String
+        let createdAt: Date
+        /// Nil for a display capture, which no input can redeem.
+        let record: CaptureRecord?
         var used: Bool
     }
 
@@ -78,10 +96,21 @@ public struct CaptureStore: Sendable {
 
     public var count: Int { entries.count }
 
+    /// A window capture or window zoom: its ID can aim one coordinate action at that window.
     public mutating func register(_ record: CaptureRecord, id: String) {
-        prune(now: record.createdAt)
+        insert(Entry(namespace: record.namespace, createdAt: record.createdAt, record: record, used: false), id: id)
+    }
+
+    /// A display screenshot or display zoom: its ID is known (so an input naming it hears why it is refused) but
+    /// never validates input.
+    public mutating func registerDisplay(namespace: String, createdAt: Date, id: String) {
+        insert(Entry(namespace: namespace, createdAt: createdAt, record: nil, used: false), id: id)
+    }
+
+    private mutating func insert(_ entry: Entry, id: String) {
+        prune(now: entry.createdAt)
         if entries[id] == nil { order.append(id) }
-        entries[id] = Entry(record: record, used: false)
+        entries[id] = entry
         while order.count > Self.capacity {
             entries.removeValue(forKey: order.removeFirst())
         }
@@ -90,17 +119,18 @@ public struct CaptureStore: Sendable {
     /// Checks the ID and marks it used, whether or not the action then goes ahead.
     public mutating func redeem(_ id: String, namespace: String, now: Date) -> Result<CaptureRecord, CaptureRedeemFailure> {
         prune(now: now)
-        guard var entry = entries[id], entry.record.namespace == namespace else { return .failure(.unknown) }
+        guard var entry = entries[id], entry.namespace == namespace else { return .failure(.unknown) }
+        guard let record = entry.record else { return .failure(.display) }
         guard !entry.used else { return .failure(.used) }
         entry.used = true
         entries[id] = entry
-        guard now.timeIntervalSince(entry.record.createdAt) <= Self.lifetime else { return .failure(.expired) }
-        return .success(entry.record)
+        guard now.timeIntervalSince(entry.createdAt) <= Self.lifetime else { return .failure(.expired) }
+        return .success(record)
     }
 
     private mutating func prune(now: Date) {
         order.removeAll { id in
-            guard let entry = entries[id], now.timeIntervalSince(entry.record.createdAt) <= Self.retention else {
+            guard let entry = entries[id], now.timeIntervalSince(entry.createdAt) <= Self.retention else {
                 entries.removeValue(forKey: id)
                 return true
             }
@@ -191,7 +221,7 @@ public enum CaptureCoverCheck {
         now: Date = Date()
     ) -> Outcome {
         if let expiresAt = record.expiresAt, now > expiresAt { return .expired }
-        if let subject = record.subjectWindow, subject != target { return .otherWindow(subject) }
+        if record.subjectWindow != target { return .otherWindow(record.subjectWindow) }
         if let region = record.region, let outside = points.first(where: { !region.contains($0) }) {
             return .outsideCapture(point: outside)
         }

@@ -38,18 +38,28 @@ pub fn with_launch_token(shifu: &str, launch: &str, conversation: &str, title: O
     let home = crate::agent::shifu_home();
     let home = std::path::absolute(&home).unwrap_or(home);
     #[cfg(target_os = "macos")]
-    let fixed = record::fixed_dir().ok();
+    let fixed = launch_registry(&home);
     #[cfg(not(target_os = "macos"))]
     let fixed: Option<std::path::PathBuf> = None;
     with_launch_token_in(&home, fixed.as_deref(), shifu, launch, conversation, title)
 }
 
+/// Where launches of agents of Shifu home `home` are registered: the computer folder (`record::fixed_dir`). A test's
+/// temporary home never reaches the person's: a debug build keeps a computer folder beside it, and a release build
+/// (which honours no test override) registers nothing for it, so such an agent's requests are refused.
+#[cfg(target_os = "macos")]
+fn launch_registry(home: &std::path::Path) -> Option<std::path::PathBuf> {
+    if !cfg!(debug_assertions) && !cfg!(test) && record::temporary(home) { return None; }
+    record::fixed_dir().ok()
+}
+
 /// The conversation `name` of this Shifu home ended: Shifu forgets its launches, so its token stands for no one.
 pub fn forget_launch(name: &str) {
     #[cfg(target_os = "macos")]
-    if let Ok(fixed) = record::fixed_dir() {
+    {
         let home = crate::agent::shifu_home();
-        grants::forget_launches(&fixed, &std::path::absolute(&home).unwrap_or(home), name, std::time::SystemTime::now());
+        let home = std::path::absolute(&home).unwrap_or(home);
+        if let Some(fixed) = launch_registry(&home) { grants::forget_launches(&fixed, &home, name, std::time::SystemTime::now()); }
     }
     #[cfg(not(target_os = "macos"))]
     let _ = name;

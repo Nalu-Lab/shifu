@@ -1,5 +1,23 @@
 import Foundation
 
+/// Whose snapshots, capture IDs and delivered baselines a request sees: the caller's session (or worktree) within
+/// its grant. The relay sets `grantNamespace` from the token whose grant it checked, so two launches that pick the
+/// same conversation or session name never share a cache entry; only the relay writes it.
+public enum SnapshotNamespace {
+    public static func of(grant: String?, session: String?, worktree: String?) -> String {
+        let own: String
+        if let session, !session.isEmpty {
+            own = "session:\(session)"
+        } else if let worktree, !worktree.isEmpty {
+            own = "worktree:\(worktree)"
+        } else {
+            own = "default"
+        }
+        guard let grant, !grant.isEmpty else { return own }
+        return "grant:\(grant)/\(own)"
+    }
+}
+
 /// Element indexes belong to the snapshot the caller read them from. When a request names that snapshot, the
 /// helper uses its indexes only if the window the request resolves to still has that snapshot as its latest one in
 /// the caller's session: a read the caller has not seen yet (a pipelined request, an action's internal re-read)

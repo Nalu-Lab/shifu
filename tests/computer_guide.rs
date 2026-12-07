@@ -32,7 +32,8 @@ fn common_guide_is_available_without_a_native_helper() {
 }
 
 #[test]
-#[cfg(target_os = "macos")]
+// Debug builds only: a release CLI ignores SHIFU_COMPUTER_TEST_FIXED_HOME and would read the person's computer folder.
+#[cfg(all(target_os = "macos", debug_assertions))]
 fn background_only_rejects_foreground_routes_without_starting_a_helper() {
     for args in [
         vec!["permissions", "--background-only"],
@@ -194,6 +195,7 @@ fn a_relay_from_before_preparing_is_kept_and_a_refusal_is_recorded_once() {
     assert_eq!(rows, 0);
 }
 
+#[cfg(all(target_os = "macos", debug_assertions))]
 fn response_has_no_echo(stdout: &[u8]) -> bool {
     serde_json::from_slice::<serde_json::Value>(stdout).is_ok_and(|v| v.get("preparing").is_none())
 }
@@ -201,7 +203,8 @@ fn response_has_no_echo(stdout: &[u8]) -> bool {
 /// `stop` with no relay running answers at once: it starts no relay and sets up no helper (the probe for an older
 /// relay only asks one that is already listening).
 #[test]
-#[cfg(target_os = "macos")]
+// Debug builds only: a release CLI ignores SHIFU_COMPUTER_TEST_FIXED_HOME and would read the person's computer folder.
+#[cfg(all(target_os = "macos", debug_assertions))]
 fn a_cold_stop_starts_no_relay_and_sets_up_no_helper() {
     use std::time::{SystemTime, UNIX_EPOCH};
     let nonce = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
@@ -228,7 +231,8 @@ fn a_cold_stop_starts_no_relay_and_sets_up_no_helper() {
     assert!(!left.iter().any(|name| name == "bridge.sock" || name == "runtime.log"), "a relay was started: {left:?}");
 }
 
-#[cfg(target_os = "macos")]
+// Debug builds only: a release CLI ignores SHIFU_COMPUTER_TEST_FIXED_HOME and would read the person's computer folder.
+#[cfg(all(target_os = "macos", debug_assertions))]
 #[test]
 fn doctor_reports_the_missing_helper_without_opening_permissions() {
     let output = Command::new(env!("CARGO_BIN_EXE_shifu")).env_remove("SHIFU_COMPUTER_TOKEN").env("SHIFU_HOME", own_home()).env("SHIFU_COMPUTER_TEST_FIXED_HOME", own_home().join("computer-fixed"))
