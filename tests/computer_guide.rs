@@ -119,7 +119,8 @@ fn background_only_stops_after_the_real_cli_sees_an_old_helper() {
 /// snapshots of every session using it. A refusal it records itself is not recorded by the CLI again. (A relay from
 /// before grants, which answers `relayInfo` without `grants`, is replaced: see `runtime`'s tests.)
 #[test]
-#[cfg(target_os = "macos")]
+// Debug builds only: a release CLI ignores SHIFU_COMPUTER_TEST_FIXED_HOME and would use the person's grants.
+#[cfg(all(target_os = "macos", debug_assertions))]
 fn a_relay_from_before_preparing_is_kept_and_a_refusal_is_recorded_once() {
     use std::io::{BufRead, BufReader, Write};
     use std::os::unix::net::UnixListener;

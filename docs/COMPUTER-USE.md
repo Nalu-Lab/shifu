@@ -79,7 +79,7 @@ shifu computer permissions
 
 **这一版起，没有授权的 Agent 什么也看不到、什么也做不了**（以前任何调用者都能直接操作）。电脑操作按任务授权：Agent 先申请，本人在 Shifu 桌面应用里批准，之后 Agent 只能读取和操作批准的应用，到期或被收回就停。
 
-授权绑定的是**启动令牌**，不是对话名：Shifu 每次启动（或重启、恢复）一个对话的 Agent 进程，都在它的环境里放一个新的随机 `SHIFU_COMPUTER_TOKEN`，和 `SHIFU_ID` 放在一起。令牌不写进任何文件、日志、tmux 标题、`shifu status` 或命令行参数；申请和授权里只有它的 SHA-256。CLI 每次调用都带上环境里的令牌，转接进程算出哈希去找授权。所以另一个进程即使设了同样的 `SHIFU_ID` 或 `--session`，没有这个令牌也只得到 `grant_required`。这一版之前启动的对话还没有令牌，下次启动或恢复时拿到。对话自己运行的命令（它的子进程）带着它的令牌；对话里起的 Shifu tmux 服务不带（也不带 `SHIFU_ID`），所以工作台的 `home` 终端和之后开的窗口都没有，每个新 Agent 拿到自己的新令牌。转接进程也不保留任何对话的令牌。
+授权绑定的是**启动令牌**，不是对话名：Shifu 每次启动（或重启、恢复）一个对话的 Agent 进程，都在它的环境里放一个新的随机 `SHIFU_COMPUTER_TOKEN`。令牌不经过 tmux：Shifu 把它写进 `<SHIFU_HOME>/launch-tokens/` 里一个只有本人可读的一次性文件，窗格里先运行的 `shifu _with-token` 读出后立即删掉文件，再把令牌放进环境启动 Agent。所以只有这个 Agent 和它启动的进程有令牌：tmux 的全局和会话环境、同一会话里的其他窗格和窗口、命令行参数、日志、tmux 标题、`shifu status` 里都没有；申请和授权里只有它的 SHA-256。CLI 每次调用都带上环境里的令牌，转接进程算出哈希去找授权。所以另一个进程即使设了同样的 `SHIFU_ID` 或 `--session`，没有这个令牌也只得到 `grant_required`。这一版之前启动的对话还没有令牌，下次启动或恢复时拿到。对话自己运行的命令（它的子进程）带着它的令牌；对话里起的 Shifu tmux 服务不带（也不带 `SHIFU_ID`），所以工作台的 `home` 终端和之后开的窗口都没有，每个新 Agent 拿到自己的新令牌（每条启动路径都有私有 tmux 服务上的测试）。转接进程也不保留任何对话的令牌。
 
 Agent 要做的：
 
@@ -114,7 +114,7 @@ shifu computer revoke
 - `grant-requests/<id>.json`：`{"v":1,"id","caller","conversation","task","tokenSha256","apps","foreground","durationSeconds","reason","createdAt"}`。一天没人处理的申请会被删掉。
 - `grants/<令牌哈希前 32 位>.json`：`{"v":1,"caller","conversation","task","tokenSha256","apps","foreground","expiresAt","approvedAt","revokedAt","generation"}`，只由桌面应用的批准写入。`generation` 是批准时（持有 `control.lock`）的 `stopGeneration`；只有它等于当前值、没有 `revokedAt`、没有到期时授权才有效，所以每次停止都会让之前的所有授权作废，即使标记 `revokedAt` 中途被打断。
 
-这只防 Agent 出错，不防同一用户下有意作恶的程序：它能读别的进程的环境（`ps -E`），也能直接写授权文件。启动令牌经 tmux 的 `-e` 参数交给窗格，启动那一刻会出现在 tmux 客户端进程的参数里。
+这只防 Agent 出错，不防同一用户下有意作恶的程序：它能读别的进程的环境（`ps -E`），也能直接写授权文件。启动令牌在 Agent 启动前的一瞬间存在一次性文件里（0600，目录 0700）；启动失败时由 Shifu 删掉。
 
 ## 看窗口、操作、回读
 

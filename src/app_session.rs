@@ -420,8 +420,6 @@ pub fn new_session_args(agent_name: &str, cwd: &str, launch: &str) -> Vec<String
     .map(|s| s.to_string())
     .collect();
     args.extend(path_env());
-    // The conversation's computer-use launch secret: in the pane's environment only, never in a file or a title.
-    if let Some(token) = crate::computer::launch_token_env() { args.extend(["-e".to_string(), token]); }
     args.push(launch.to_string());
     args
 }
@@ -445,15 +443,18 @@ fn start_session(cfg: &Config, record: &Agent, launch: &str) -> Res<()> {
     let tmux = Tmux::from_env();
     // See `Tmux::start_lock`. Held over new-session, which returns once the session exists.
     let _starting = tmux.start_lock()?;
-    start_session_locked(&tmux, record, launch)
+    start_session_locked(&tmux, &cfg.shifu_bin, record, launch)
 }
 
 /// `start_session` for a caller already holding `Tmux::start_lock` (Resume holds it from its decision on).
-fn start_session_locked(tmux: &Tmux, record: &Agent, launch: &str) -> Res<()> {
+fn start_session_locked(tmux: &Tmux, shifu: &str, record: &Agent, launch: &str) -> Res<()> {
     tmux.forget_lost_panes(Some(&record.name))?;
     let mut cmd = tmux.server_command();
-    cmd.args(new_session_args(&record.name, &record.cwd, launch));
-    let created = run_command(cmd)?;
+    // The conversation's computer-use launch secret, handed to the agent alone: not through `new-session -e`, which
+    // would put it in the session's environment for every later pane.
+    let (launch, token_file) = crate::computer::with_launch_token(shifu, launch);
+    cmd.args(new_session_args(&record.name, &record.cwd, &launch));
+    let created = run_command(cmd).inspect_err(|_| { if let Some(file) = &token_file { let _ = std::fs::remove_file(file); } })?;
     let _ = tmux.run(["set-option", "-g", APP_MARK, "1"]);
     let (pane, window) = created.split_once(' ').ok_or_else(|| format!("unexpected new-session output: {created:?}"))?;
     // Re-read under the lock so a hook that already fired, or fires now, is not overwritten.
@@ -646,11 +647,11 @@ fn restart_agent(cfg: &Config, name: &str, retry: bool) -> Res<()> {
             let mut args: Vec<String> =
                 ["respawn-pane", "-k", "-t", pane.as_str(), "-c", restarted.cwd.as_str(), "-e", id.as_str()].map(String::from).to_vec();
             args.extend(path_env());
-            if let Some(token) = crate::computer::launch_token_env() { args.extend(["-e".to_string(), token]); }
-            args.push(launch.clone());
-            tmux.run(args).map(|_| ())
+            let (launch, token_file) = crate::computer::with_launch_token(&cfg.shifu_bin, &launch);
+            args.push(launch);
+            tmux.run(args).map(|_| ()).inspect_err(|_| { if let Some(file) = &token_file { let _ = std::fs::remove_file(file); } })
         }
-        None => start_session_locked(&tmux, restarted, &launch),
+        None => start_session_locked(&tmux, &cfg.shifu_bin, restarted, &launch),
     };
     if launched.is_err() {
         // Nothing was started: say so, and keep only a pane that is really there to restart in. Written on the
@@ -1268,14 +1269,9 @@ mod tests {
 
     #[test]
     fn new_session_args_pass_cwd_id_and_launch_verbatim() {
-        let mut got = new_session_args("codex-a.b", "/tmp/中文 目录", "'codex' -c 'x'");
-        // A fresh computer-use launch secret each start, in the pane's environment.
-        let at = got.iter().position(|a| a.starts_with("SHIFU_COMPUTER_TOKEN=")).expect("a launch secret");
-        assert_eq!(got[at - 1], "-e");
-        let token = got[at]["SHIFU_COMPUTER_TOKEN=".len()..].to_string();
-        assert!(token.len() == 64 && token.bytes().all(|b| b.is_ascii_hexdigit()), "{token}");
-        assert!(!new_session_args("codex-a.b", "/tmp", "x").iter().any(|a| a.ends_with(&token)), "the same secret twice");
-        got.drain(at - 1..=at);
+        let got = new_session_args("codex-a.b", "/tmp/中文 目录", "'codex' -c 'x'");
+        // No launch secret through tmux (the caller wraps the launch: `computer::with_launch_token`).
+        assert!(!got.iter().any(|a| a.contains("SHIFU_COMPUTER_TOKEN")));
         let want = [
             "new-session", "-d", "-P", "-F", "#{pane_id} #{window_id}", "-s", "codex-a_b", "-c", "/tmp/中文 目录", "-e",
             "SHIFU_ID=codex-a.b", "-x", "120", "-y", "40", "'codex' -c 'x'",

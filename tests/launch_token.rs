@@ -1,7 +1,9 @@
-//! A conversation's computer-use launch secret (`SHIFU_COMPUTER_TOKEN`) stays with the agent Shifu started it for.
-//! When a conversation starts the workbench's tmux server (`shifu new` run inside it), the server and so the
-//! workbench's `home` shell get neither its token nor its `SHIFU_ID`; the new agent's pane gets a fresh token of its
-//! own. Runs against an isolated tmux server on a private socket, in a temporary Shifu home.
+//! A conversation's computer-use launch secret (`SHIFU_COMPUTER_TOKEN`) belongs to the agent Shifu started and what
+//! it starts, nothing else. It never goes through tmux: not the server's environment (a conversation that starts the
+//! server leaves it neither its token nor its `SHIFU_ID`), not a session's (`new-session -e` would give it to every
+//! later pane), not an argument. The agent's start reads it from a one-shot file that is gone once read.
+//! Covers every launch path, the workbench's (`shifu new`, `shifu act resume`) and the desktop app's (`shifu new`
+//! inside the app, `shifu resume`), each on an isolated tmux server on a private socket in a temporary Shifu home.
 use std::fs;
 use std::path::Path;
 use std::process::Command;
@@ -16,8 +18,8 @@ fn tmux(socket: &str, args: &[&str]) -> String {
 
 /// What `variable` is in the shell of `pane`, asked by typing into it (`printenv`, written to a file).
 fn shell_env(socket: &str, pane: &str, variable: &str, dir: &Path) -> String {
-    let file = dir.join(format!("env-{}-{variable}", pane.trim_start_matches('%')));
-    let done = dir.join(format!("done-{}-{variable}", pane.trim_start_matches('%')));
+    let tag = format!("{}-{variable}-{}", pane.trim_start_matches('%'), rand_tag());
+    let (file, done) = (dir.join(format!("env-{tag}")), dir.join(format!("done-{tag}")));
     let line = format!("printenv {variable} > '{}'; touch '{}'", file.display(), done.display());
     tmux(socket, &["send-keys", "-t", pane, "-l", &line]);
     tmux(socket, &["send-keys", "-t", pane, "Enter"]);
@@ -29,43 +31,84 @@ fn shell_env(socket: &str, pane: &str, variable: &str, dir: &Path) -> String {
     fs::read_to_string(&file).unwrap_or_default().trim().to_string()
 }
 
-#[test]
-fn a_conversation_starting_the_workbench_leaves_it_neither_its_token_nor_its_name() {
-    if std::env::var_os("SHIFU_LAUNCH_TOKEN_TEST_CHILD").is_none() {
-        let dir = std::env::temp_dir().join(format!("shifu-launch-token-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(dir.join("project")).unwrap();
-        let socket = format!("shifu-token-test-{}", std::process::id());
-        let output = Command::new(std::env::current_exe().unwrap())
-            .args(["--exact", "a_conversation_starting_the_workbench_leaves_it_neither_its_token_nor_its_name", "--nocapture"])
-            .env("SHIFU_LAUNCH_TOKEN_TEST_CHILD", "1")
-            .env("SHIFU_HOME", &dir)
-            .env("SHIFU_SOCKET", &socket)
-            // As inside a granted conversation.
-            .env("SHIFU_ID", "claude-parent")
-            .env("SHIFU_COMPUTER_TOKEN", PARENT_TOKEN)
-            // A plain shell in every pane: no person's shell startup files.
-            .env("SHELL", "/bin/sh")
-            .env_remove("TMUX")
-            .env_remove("TMUX_PANE")
-            .output()
-            .unwrap();
-        let _ = Command::new(shifu::tmux::find_tmux_bin()).args(["-L", &socket, "kill-server"]).output();
-        let _ = fs::remove_dir_all(&dir);
-        assert!(output.status.success(), "{}\n{}", String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
-        return;
-    }
+fn rand_tag() -> u128 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+}
 
+fn shifu(args: &[&str]) {
+    let out = Command::new(env!("CARGO_BIN_EXE_shifu")).args(args).output().unwrap();
+    assert!(out.status.success(), "shifu {args:?}: {}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+}
+
+fn assert_fresh_token(token: &str, other: &str) {
+    assert!(token.len() == 64 && token.bytes().all(|b| b.is_ascii_hexdigit()), "{token:?}");
+    assert_ne!(token, PARENT_TOKEN);
+    assert_ne!(token, other);
+}
+
+/// No one-shot token file is left once the agents have started.
+fn no_token_files(home: &Path) {
+    let left: Vec<_> = fs::read_dir(home.join("launch-tokens")).map(|d| d.flatten().map(|e| e.path()).collect()).unwrap_or_default();
+    assert!(left.is_empty(), "{left:?}");
+}
+
+/// Runs this test again as a child in a granted conversation's environment, against the private `socket`.
+fn as_child(test: &str, socket: &str, app: bool) {
+    let dir = std::env::temp_dir().join(format!("shifu-launch-token-{test}-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(dir.join("project")).unwrap();
+    let mut child = Command::new(std::env::current_exe().unwrap());
+    child.args(["--exact", test, "--nocapture"])
+        .env("SHIFU_LAUNCH_TOKEN_TEST_CHILD", "1")
+        .env("SHIFU_HOME", &dir)
+        .env("SHIFU_SOCKET", socket)
+        // As inside a granted conversation.
+        .env("SHIFU_ID", "claude-parent")
+        .env("SHIFU_COMPUTER_TOKEN", PARENT_TOKEN)
+        // A plain shell in every pane: no person's shell startup files.
+        .env("SHELL", "/bin/sh")
+        .env_remove("TMUX")
+        .env_remove("TMUX_PANE");
+    if app { child.env("SHIFU_APP_SHIFU", env!("CARGO_BIN_EXE_shifu")); }
+    let output = child.output().unwrap();
+    let _ = Command::new(shifu::tmux::find_tmux_bin()).args(["-L", socket, "kill-server"]).output();
+    let _ = fs::remove_dir_all(&dir);
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(output.status.success(), "{stdout}\n{}", String::from_utf8_lossy(&output.stderr));
+    assert!(stdout.contains("1 passed"), "the child ran nothing: {stdout}");
+}
+
+/// Waits until `pane` is dead (its shell exited; remain-on-exit keeps it).
+fn wait_dead(socket: &str, pane: &str) {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while tmux(socket, &["display-message", "-p", "-t", pane, "#{pane_dead}"]) != "1" {
+        assert!(Instant::now() < deadline, "{pane} did not exit");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+fn started_terminal() -> shifu::agent::Agent {
+    shifu::agent::list().0.into_iter().find(|a| a.command == "terminal").expect("a record for the new conversation")
+}
+
+#[test]
+fn the_workbench_and_its_other_panes_never_get_a_conversations_token() {
+    let socket = format!("shifu-token-test-{}", std::process::id());
+    if std::env::var_os("SHIFU_LAUNCH_TOKEN_TEST_CHILD").is_none() {
+        return as_child("the_workbench_and_its_other_panes_never_get_a_conversations_token", &socket, false);
+    }
     let home = shifu::agent::shifu_home();
     let socket = std::env::var("SHIFU_SOCKET").unwrap();
     let project = home.join("project").canonicalize().unwrap();
-    let out = Command::new(env!("CARGO_BIN_EXE_shifu")).args(["new", "terminal", project.to_str().unwrap()]).output().unwrap();
-    assert!(out.status.success(), "{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+    shifu(&["new", "terminal", project.to_str().unwrap()]);
 
     // The server's environment, which every pane starts from: neither the parent's token nor its name.
     let global = tmux(&socket, &["show-environment", "-g"]);
     assert!(!global.contains(PARENT_TOKEN), "{global}");
     assert!(!global.lines().any(|l| l.starts_with("SHIFU_COMPUTER_TOKEN=") || l.starts_with("SHIFU_ID=")), "{global}");
+    // Nor the session's.
+    let session = tmux(&socket, &["show-environment", "-t", "=shifu"]);
+    assert!(!session.contains("SHIFU_COMPUTER_TOKEN"), "{session}");
 
     // The workbench's home shell (the window's pane that is not the sidebar) has neither.
     let home_pane = tmux(&socket, &["list-panes", "-t", "=shifu:home", "-F", "#{pane_id} #{pane_start_command}"])
@@ -73,11 +116,69 @@ fn a_conversation_starting_the_workbench_leaves_it_neither_its_token_nor_its_nam
     assert_eq!(shell_env(&socket, &home_pane, "SHIFU_COMPUTER_TOKEN", &home), "");
     assert_eq!(shell_env(&socket, &home_pane, "SHIFU_ID", &home), "");
 
-    // The new agent's pane has its own name and a fresh token of its own.
-    let started = shifu::agent::list().0.into_iter().find(|a| a.command == "terminal").expect("a record for the new conversation");
+    // The new agent's pane has its own name and a fresh token, which no tmux argument carried.
+    let started = started_terminal();
     let pane = started.pane_id.clone().expect("its pane");
     let token = shell_env(&socket, &pane, "SHIFU_COMPUTER_TOKEN", &home);
-    assert!(token.len() == 64 && token.bytes().all(|b| b.is_ascii_hexdigit()), "{token:?}");
-    assert_ne!(token, PARENT_TOKEN);
+    assert_fresh_token(&token, "");
     assert_eq!(shell_env(&socket, &pane, "SHIFU_ID", &home), started.name);
+    assert!(!tmux(&socket, &["display-message", "-p", "-t", &pane, "#{pane_start_command}"]).contains(&token));
+    no_token_files(&home);
+
+    // Another window or a split beside the agent gets none.
+    let window = tmux(&socket, &["new-window", "-d", "-P", "-F", "#{pane_id}", "-t", "=shifu:"]);
+    assert_eq!(shell_env(&socket, &window, "SHIFU_COMPUTER_TOKEN", &home), "");
+    let split = tmux(&socket, &["split-window", "-d", "-P", "-F", "#{pane_id}", "-t", &pane]);
+    assert_eq!(shell_env(&socket, &split, "SHIFU_COMPUTER_TOKEN", &home), "");
+
+    // Restarted in place (`shifu act resume`): a new token, again only in the agent's pane.
+    tmux(&socket, &["send-keys", "-t", &pane, "exit", "Enter"]);
+    wait_dead(&socket, &pane);
+    shifu(&["act", "resume", &started.name]);
+    let again = shell_env(&socket, &pane, "SHIFU_COMPUTER_TOKEN", &home);
+    assert_fresh_token(&again, &token);
+    assert_eq!(shell_env(&socket, &split, "SHIFU_COMPUTER_TOKEN", &home), "");
+    no_token_files(&home);
+}
+
+#[test]
+fn an_app_conversations_session_gives_its_token_to_the_agent_alone() {
+    let socket = format!("shifu-app-token-test-{}", std::process::id());
+    if std::env::var_os("SHIFU_LAUNCH_TOKEN_TEST_CHILD").is_none() {
+        return as_child("an_app_conversations_session_gives_its_token_to_the_agent_alone", &socket, true);
+    }
+    let home = shifu::agent::shifu_home();
+    let socket = std::env::var("SHIFU_SOCKET").unwrap();
+    let project = home.join("project").canonicalize().unwrap();
+    // Inside the app, `shifu new` starts the conversation in a session of its own (`new-session`).
+    shifu(&["new", "terminal", project.to_str().unwrap()]);
+    let started = started_terminal();
+    let pane = started.pane_id.clone().expect("its pane");
+    let session = format!("={}", tmux(&socket, &["display-message", "-p", "-t", &pane, "#{session_name}"]));
+
+    // Neither the server's nor the session's environment holds a token: later panes would inherit it.
+    for scope in [vec!["show-environment", "-g"], vec!["show-environment", "-t", session.as_str()]] {
+        let env = tmux(&socket, &scope);
+        assert!(!env.contains("SHIFU_COMPUTER_TOKEN") && !env.contains(PARENT_TOKEN), "{scope:?}: {env}");
+    }
+    let token = shell_env(&socket, &pane, "SHIFU_COMPUTER_TOKEN", &home);
+    assert_fresh_token(&token, "");
+    no_token_files(&home);
+
+    // A sibling pane and another window of that session get none.
+    let split = tmux(&socket, &["split-window", "-d", "-P", "-F", "#{pane_id}", "-t", &pane]);
+    assert_eq!(shell_env(&socket, &split, "SHIFU_COMPUTER_TOKEN", &home), "");
+    let window = tmux(&socket, &["new-window", "-d", "-P", "-F", "#{pane_id}", "-t", &format!("{session}:")]);
+    assert_eq!(shell_env(&socket, &window, "SHIFU_COMPUTER_TOKEN", &home), "");
+
+    // Resumed in place (`shifu resume`, as the app does): a new token for the agent alone.
+    tmux(&socket, &["send-keys", "-t", &pane, "exit", "Enter"]);
+    wait_dead(&socket, &pane);
+    shifu(&["resume", &started.name]);
+    let again = shell_env(&socket, &pane, "SHIFU_COMPUTER_TOKEN", &home);
+    assert_fresh_token(&again, &token);
+    assert_eq!(shell_env(&socket, &split, "SHIFU_COMPUTER_TOKEN", &home), "");
+    let env = tmux(&socket, &["show-environment", "-t", session.as_str()]);
+    assert!(!env.contains("SHIFU_COMPUTER_TOKEN"), "{env}");
+    no_token_files(&home);
 }

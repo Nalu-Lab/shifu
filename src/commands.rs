@@ -407,13 +407,10 @@ pub fn open_agent_window(tmux: &Tmux, shifu: &str, record: &Agent, launch: &str,
         args.push("-e".into());
         args.push(format!("{key}={value}"));
     }
-    // The conversation's computer-use launch secret: in the pane's environment only, never in a file or a title.
-    if let Some(token) = crate::computer::launch_token_env() {
-        args.push("-e".into());
-        args.push(token);
-    }
-    args.push(launch.to_string());
-    let created = tmux.run(args)?;
+    // The conversation's computer-use launch secret, handed to the agent alone (not through tmux).
+    let (launch, token_file) = crate::computer::with_launch_token(shifu, launch);
+    args.push(launch);
+    let created = tmux.run(args).inspect_err(|_| { if let Some(file) = &token_file { let _ = std::fs::remove_file(file); } })?;
     let (window_id, pane_id) = match created.split_once(' ') {
         Some((w, p)) => (w.to_string(), p.to_string()),
         None => return Err(crate::trf!("tmux new-window 输出看不懂: {created:?}", "Cannot make sense of tmux new-window's output: {created:?}")),

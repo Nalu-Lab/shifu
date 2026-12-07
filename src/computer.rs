@@ -19,13 +19,54 @@ pub(crate) mod foreground;
 /// The environment variable that holds a conversation's computer-use launch secret.
 pub const LAUNCH_TOKEN_ENV: &str = "SHIFU_COMPUTER_TOKEN";
 
-/// `SHIFU_COMPUTER_TOKEN=<fresh secret>`, for the environment Shifu starts a conversation's agent process in (beside
-/// `SHIFU_ID`): the launch secret computer-use grants are bound to (`grants`). Made new for every start, kept nowhere
-/// else; `None` when no randomness could be read (the conversation then simply cannot ask for a grant).
-pub fn launch_token_env() -> Option<String> {
-    let mut random = [0u8; 32];
+/// The internal subcommand that starts an agent with its launch secret: `shifu _with-token <file> <launch>`.
+pub const WITH_TOKEN: &str = "_with-token";
+
+/// `launch` (a shell command, as tmux runs it) wrapped so the agent starts with a fresh launch secret in its own
+/// environment: the secret goes into a one-shot private file that `shifu _with-token` reads and deletes before it
+/// runs `launch` with `SHIFU_COMPUTER_TOKEN` set. It never passes through tmux (not its session or global
+/// environment, not an argument), so only the agent and what it starts have it, not other panes. Returns the
+/// command and the file, which the caller deletes if the launch fails; when no secret could be made, `launch` as it
+/// is (that conversation simply cannot ask for a grant).
+pub fn with_launch_token(shifu: &str, launch: &str) -> (String, Option<std::path::PathBuf>) {
+    match write_launch_token(&crate::agent::shifu_home()) {
+        Some(file) => (format!("{} {WITH_TOKEN} {} {}", crate::launch::sh_quote(shifu), crate::launch::sh_quote(&file.to_string_lossy()),
+            crate::launch::sh_quote(launch)), Some(file)),
+        None => (launch.to_string(), None),
+    }
+}
+
+/// Writes a fresh secret to a new 0600 file in `<home>/launch-tokens` (0700).
+fn write_launch_token(home: &std::path::Path) -> Option<std::path::PathBuf> {
+    use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
+    let mut random = [0u8; 40];
     std::fs::File::open("/dev/urandom").and_then(|mut f| f.read_exact(&mut random)).ok()?;
-    Some(format!("{LAUNCH_TOKEN_ENV}={}", random.iter().map(|b| format!("{b:02x}")).collect::<String>()))
+    let hex = |bytes: &[u8]| bytes.iter().map(|b| format!("{b:02x}")).collect::<String>();
+    let dir = home.join("launch-tokens");
+    std::fs::DirBuilder::new().recursive(true).mode(0o700).create(&dir).ok()?;
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).ok()?;
+    let file = dir.join(hex(&random[32..]));
+    let mut out = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&file).ok()?;
+    std::io::Write::write_all(&mut out, hex(&random[..32]).as_bytes()).ok()?;
+    Some(file)
+}
+
+/// `shifu _with-token <file> <launch>`: reads the launch secret from `file` and deletes it, then replaces this
+/// process with the person's shell running `launch`, the secret in its environment. A missing or bad file starts the
+/// agent without one.
+pub fn run_with_token(args: &[String]) -> Result<(), String> {
+    use std::os::unix::process::CommandExt;
+    let [file, launch] = args else { return Err(format!("usage: shifu {WITH_TOKEN} <file> <command>")) };
+    let token = std::fs::read(file).ok().filter(|bytes| bytes.len() == 64 && bytes.iter().all(u8::is_ascii_hexdigit));
+    let _ = std::fs::remove_file(file);
+    let shell = std::env::var("SHELL").ok().filter(|s| s.starts_with('/')).unwrap_or_else(|| "/bin/sh".into());
+    let mut command = std::process::Command::new(shell);
+    command.arg("-c").arg(launch);
+    match token {
+        Some(token) => { command.env(LAUNCH_TOKEN_ENV, String::from_utf8_lossy(&token).as_ref()); }
+        None => { command.env_remove(LAUNCH_TOKEN_ENV); }
+    }
+    Err(command.exec().to_string())
 }
 
 pub const HELP: &str = "shifu computer — 操作本机窗口，不依赖 Orca
