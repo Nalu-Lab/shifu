@@ -270,11 +270,11 @@ final class CaptureDragTests: XCTestCase {
         let point = start
         let check = { CaptureCoverCheck.check(captured: [self.window], current: stack, target: 10, points: [point]) == .unchanged }
         stack = [sheet, window] // the key-window scope's focus change
-        let pressed = BackgroundInputTransport.gatedPresses(clickCount: 2, stillCurrent: check) { presses.append($0) }
+        let pressed = BackgroundInputTransport.gatedPresses(clickCount: 2, stillCurrent: check, make: { ($0, $0) }) { down, _ in presses.append(down) }
         XCTAssertEqual(pressed, 0)
         XCTAssertEqual(presses, [])
         stack = [window]
-        XCTAssertEqual(BackgroundInputTransport.gatedPresses(clickCount: 2, stillCurrent: check) { presses.append($0) }, 2)
+        XCTAssertEqual(BackgroundInputTransport.gatedPresses(clickCount: 2, stillCurrent: check, make: { ($0, $0) }) { down, _ in presses.append(down) }, 2)
         XCTAssertEqual(presses, [1, 2])
     }
 
@@ -283,12 +283,27 @@ final class CaptureDragTests: XCTestCase {
         var presses: [Int64] = []
         let point = start
         let check = { CaptureCoverCheck.check(captured: [self.window], current: stack, target: 10, points: [point]) == .unchanged }
-        let pressed = BackgroundInputTransport.gatedPresses(clickCount: 2, stillCurrent: check) { state in
-            presses.append(state)
+        let pressed = BackgroundInputTransport.gatedPresses(clickCount: 2, stillCurrent: check, make: { ($0, $0) }) { down, _ in
+            presses.append(down)
             stack = [self.sheet, self.window]
         }
         XCTAssertEqual(pressed, 1)
         XCTAssertEqual(presses, [1])
+    }
+
+    private struct ReleaseNotMade: Error {}
+
+    func testABackgroundClickWhoseReleaseCannotBeMadePostsNothing() {
+        var posted: [String] = []
+        XCTAssertThrowsError(try BackgroundInputTransport.gatedPresses(
+            clickCount: 2, stillCurrent: { true },
+            make: { state -> (down: String, up: String) in
+                if state == 2 { throw ReleaseNotMade() } // the second press's release fails to allocate
+                return ("down\(state)", "up\(state)")
+            },
+            post: { down, up in posted += [down, up] }
+        ))
+        XCTAssertEqual(posted, [], "all presses are made first, so no press is left without its release")
     }
 
     func testAForegroundClickChecksTheCaptureAfterTheMoveBeforeEachPress() {
@@ -600,11 +615,49 @@ final class WindowRecoveryPlanTests: XCTestCase {
     func testGuardedRecoveryNeverReopensTheBundle() {
         let guarded = WindowRecoveryPlan.steps(bundleId: "com.example.app", verifiedInstance: true)
         XCTAssertFalse(guarded.contains(.reopenBundle), "another instance of the bundle could come forward")
-        XCTAssertEqual(guarded, [.unhide, .activateInstance, .raiseWindow])
+        // Ordinary activation of the verified instance: no .activateAllWindows, which would bring its other documents forward.
+        XCTAssertEqual(guarded, [.unhide, .activateInstance([]), .raiseWindow])
     }
 
     func testUnguardedRecoveryKeepsItsBundleReopen() {
-        XCTAssertEqual(WindowRecoveryPlan.steps(bundleId: "com.example.app", verifiedInstance: false), [.unhide, .activateInstance, .reopenBundle, .raiseWindow])
-        XCTAssertEqual(WindowRecoveryPlan.steps(bundleId: nil, verifiedInstance: false), [.unhide, .activateInstance, .raiseWindow])
+        XCTAssertEqual(WindowRecoveryPlan.steps(bundleId: "com.example.app", verifiedInstance: false), [.unhide, .activateInstance([.activateAllWindows]), .reopenBundle, .raiseWindow])
+        XCTAssertEqual(WindowRecoveryPlan.steps(bundleId: nil, verifiedInstance: false), [.unhide, .activateInstance([.activateAllWindows]), .raiseWindow])
+    }
+}
+
+final class ForegroundRestoreArmingTests: XCTestCase {
+    /// The person's desktop as the restore code would see and change it.
+    private final class Desk {
+        var frontApp = "Mail"
+        var activations: [String] = []
+        var pointerWarps = 0
+    }
+
+    private func restore(_ desk: Desk, to app: String) -> String {
+        desk.activations.append(app)
+        desk.pointerWarps += 1
+        return "restored"
+    }
+
+    func testARequestRefusedBeforeAnySideEffectTouchesNothing() {
+        let desk = Desk()
+        let arming = ForegroundRestoreArming { desk.frontApp }
+        // The person switches apps while the capture precheck runs; the precheck then refuses the action.
+        desk.frontApp = "Notes"
+        let report = arming.finish { self.restore(desk, to: $0) }
+        XCTAssertNil(report)
+        XCTAssertEqual(desk.activations, [])
+        XCTAssertEqual(desk.pointerWarps, 0)
+    }
+
+    func testRestorationRecordsTheDesktopAtTheFirstSideEffect() {
+        let desk = Desk()
+        let arming = ForegroundRestoreArming { desk.frontApp }
+        desk.frontApp = "Notes"
+        arming.arm() // just before the first raise
+        desk.frontApp = "TextEdit" // what the raise did
+        arming.arm() // a later side effect does not re-record
+        XCTAssertEqual(arming.finish { self.restore(desk, to: $0) }, "restored")
+        XCTAssertEqual(desk.activations, ["Notes"], "handed back to what the person had when Shifu first acted")
     }
 }

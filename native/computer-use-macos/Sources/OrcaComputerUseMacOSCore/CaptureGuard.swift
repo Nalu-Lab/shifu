@@ -1,3 +1,4 @@
+import AppKit
 import CoreGraphics
 import Foundation
 
@@ -313,20 +314,43 @@ public enum DragSequence {
 /// verified running instance and its window: a bundle-wide reopen lets Launch Services pick another instance of the
 /// same app.
 public enum WindowRecoveryPlan {
-    public enum Step: Equatable, Sendable {
+    public enum Step: Equatable {
         case unhide
-        /// Activates this process (NSRunningApplication), not the bundle.
-        case activateInstance
+        /// Activates this process (NSRunningApplication), not the bundle, with these options. A guarded recovery
+        /// passes none: `.activateAllWindows` would bring the app's other documents forward too.
+        case activateInstance(NSApplication.ActivationOptions)
         /// `open -b <bundle>`: reopens whichever instance Launch Services chooses.
         case reopenBundle
         case raiseWindow
     }
 
     public static func steps(bundleId: String?, verifiedInstance: Bool) -> [Step] {
-        var steps: [Step] = [.unhide, .activateInstance]
+        var steps: [Step] = [.unhide, .activateInstance(verifiedInstance ? [] : [.activateAllWindows])]
         if bundleId != nil, !verifiedInstance { steps.append(.reopenBundle) }
         steps.append(.raiseWindow)
         return steps
+    }
+}
+
+/// What a foreground request borrows from the person (front app, focused window, pointer) is recorded only at its
+/// first side effect (an activation, a raise, or input at the HID tap), and handed back only if that happened. A
+/// request refused before then touches nothing, even if the person switched apps meanwhile.
+public final class ForegroundRestoreArming<State> {
+    private let capture: () -> State
+    public private(set) var state: State?
+
+    public init(capture: @escaping () -> State) {
+        self.capture = capture
+    }
+
+    /// Called just before each foreground side effect; records the state once, at the first.
+    public func arm() {
+        if state == nil { state = capture() }
+    }
+
+    /// Hands back what was borrowed, or does nothing (nil) when no side effect happened.
+    public func finish<Report>(_ restore: (State) -> Report) -> Report? {
+        state.map(restore)
     }
 }
 

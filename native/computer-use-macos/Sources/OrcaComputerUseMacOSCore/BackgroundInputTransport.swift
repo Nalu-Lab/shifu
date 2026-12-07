@@ -63,9 +63,11 @@ public enum BackgroundInputTransport {
         let symbols = try PrivateSymbols.shared.require()
         var pressed = 0
         func clicks() throws {
-            pressed = try gatedPresses(clickCount: clickCount, stillCurrent: stillCurrent) { clickState in
-                try press(target, at: point, button: button, clickState: clickState, flags: flags, symbols: symbols)
-            }
+            pressed = try gatedPresses(
+                clickCount: clickCount, stillCurrent: stillCurrent,
+                make: { clickState in try pressEvents(target, at: point, button: button, clickState: clickState, flags: flags, symbols: symbols) },
+                post: { down, up in postPress(down, up, pid: target.pid) }
+            )
         }
         // Why: WebKit ignores the first click into a window that is not key.
         if hit == .webKitContent {
@@ -76,13 +78,20 @@ public enum BackgroundInputTransport {
         return pressed
     }
 
-    /// Asks `stillCurrent` immediately before each mouse-down (inside any key-window scope, after its focus records);
-    /// stops at the first no. Returns how many presses were posted.
-    static func gatedPresses(clickCount: Int, stillCurrent: () -> Bool, press: (Int64) throws -> Void) rethrows -> Int {
+    /// Makes every down/up pair first, so a failure to make one sends nothing and no press is left without its
+    /// release. Then asks `stillCurrent` immediately before each mouse-down (inside any key-window scope, after its
+    /// focus records) and stops at the first no. Returns how many presses were posted.
+    static func gatedPresses<Event>(
+        clickCount: Int,
+        stillCurrent: () -> Bool,
+        make: (Int64) throws -> (down: Event, up: Event),
+        post: (Event, Event) -> Void
+    ) rethrows -> Int {
         let count = max(clickCount, 1)
-        for clickState in 1...count {
-            guard stillCurrent() else { return clickState - 1 }
-            try press(Int64(clickState))
+        let presses = try (1...count).map { try make(Int64($0)) }
+        for (index, press) in presses.enumerated() {
+            guard stillCurrent() else { return index }
+            post(press.down, press.up)
         }
         return count
     }
@@ -95,7 +104,9 @@ public enum BackgroundInputTransport {
         clickState: Int64,
         flags: CGEventFlags
     ) throws {
-        try press(target, at: point, button: button, clickState: clickState, flags: flags, symbols: PrivateSymbols.shared.require())
+        let symbols = try PrivateSymbols.shared.require()
+        let events = try pressEvents(target, at: point, button: button, clickState: clickState, flags: flags, symbols: symbols)
+        postPress(events.down, events.up, pid: target.pid)
     }
 
     /// `stillCurrent` is asked immediately before the wheel event is posted; when it says no, nothing is posted and
@@ -304,17 +315,24 @@ public enum BackgroundInputTransport {
 
     // MARK: Internals
 
-    private static func press(
+    /// Both events of one press, made before either is posted.
+    private static func pressEvents(
         _ target: Target,
         at point: CGPoint,
         button: MouseButtonSelection,
         clickState: Int64,
         flags: CGEventFlags,
         symbols: PrivateSymbols.Loaded
-    ) throws {
-        try mouseEvent(button.downEvent, target: target, at: point, button: button.cgButton, clickState: clickState, flags: flags, symbols: symbols).postToPid(target.pid)
+    ) throws -> (down: CGEvent, up: CGEvent) {
+        let down = try mouseEvent(button.downEvent, target: target, at: point, button: button.cgButton, clickState: clickState, flags: flags, symbols: symbols)
+        let up = try mouseEvent(button.upEvent, target: target, at: point, button: button.cgButton, clickState: clickState, flags: flags, symbols: symbols)
+        return (down, up)
+    }
+
+    private static func postPress(_ down: CGEvent, _ up: CGEvent, pid: pid_t) {
+        down.postToPid(pid)
         usleep(pressPauseMicroseconds)
-        try mouseEvent(button.upEvent, target: target, at: point, button: button.cgButton, clickState: clickState, flags: flags, symbols: symbols).postToPid(target.pid)
+        up.postToPid(pid)
         usleep(pressPauseMicroseconds)
     }
 

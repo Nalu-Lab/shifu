@@ -285,16 +285,19 @@ final class Provider {
         // in front with keepForeground (the pointer is still restored).
         let borrowsForeground = params["restoreWindow"]?.bool == true || params["briefForeground"]?.bool == true
         guard borrowsForeground else { return try dispatch(method: method, params: params) }
-        let scope = ForegroundRestoreScope.capture()
+        // Armed at the first foreground side effect, not here: a request refused before it touches nothing.
+        let arming = ForegroundRestoreArming { ForegroundRestoreScope.capture() }
+        activeForegroundRestore = arming
+        defer { activeForegroundRestore = nil }
         let keep = params["keepForeground"]?.bool == true && params["briefForeground"]?.bool != true
         let result: Any
         do {
             result = try dispatch(method: method, params: params)
         } catch {
-            _ = scope.restore(keepForeground: keep)
+            _ = arming.finish { $0.restore(keepForeground: keep) }
             throw error
         }
-        let report = scope.restore(keepForeground: keep)
+        let report = arming.finish { $0.restore(keepForeground: keep) } ?? ["app": "untouched", "pointer": "unchanged"]
         guard var dictionary = result as? [String: Any] else { return result }
         dictionary["foregroundRestore"] = report
         return dictionary
@@ -2453,6 +2456,7 @@ private func requireOnScreenWindow(_ snapshot: Snapshot) throws {
 private func deliverKeys(_ events: [CGEvent], snapshot: Snapshot, params: [String: JSONValue]) throws {
     if isForegroundRequest(params) {
         try requireTargetWindowFocused(snapshot, restoreWindowRequested: true)
+        armForegroundRestore()
         for event in events {
             event.post(tap: .cghidEventTap)
         }
@@ -2565,6 +2569,14 @@ private func currentForegroundApplication() -> NSRunningApplication? {
     return DispatchQueue.main.sync { NSWorkspace.shared.frontmostApplication }
 }
 
+/// The current foreground request's restoration, armed by `armForegroundRestore()` just before each side effect.
+/// Requests are handled one at a time.
+nonisolated(unsafe) private var activeForegroundRestore: ForegroundRestoreArming<ForegroundRestoreScope>?
+
+private func armForegroundRestore() {
+    activeForegroundRestore?.arm()
+}
+
 /// Set by the capture gate on the params it pins; never sent by the CLI.
 private let verifiedTargetKey = "_captureVerifiedTarget"
 
@@ -2583,11 +2595,12 @@ private func recoverWindow(
         if let focused = copyElement(appElement, kAXFocusedWindowAttribute as String),
            windowId == nil && windowBounds == nil || windowMatchesCapture(focused, windowId: windowId, windowBounds: windowBounds) { return }
     }
+    armForegroundRestore()
     let plan = WindowRecoveryPlan.steps(bundleId: app.bundleId, verifiedInstance: verifiedInstance)
     for step in plan {
         switch step {
         case .unhide: _ = app.app.unhide()
-        case .activateInstance: _ = app.app.activate(options: [.activateAllWindows])
+        case let .activateInstance(options): _ = app.app.activate(options: options)
         case .reopenBundle: if let bundleId = app.bundleId { openBundle(bundleId) }
         case .raiseWindow: break
         }
@@ -3797,6 +3810,7 @@ private enum Input {
             throw ProviderError.coded("accessibility_error", "failed to create event source")
         }
         let flags = eventFlags(modifiers)
+        armForegroundRestore()
         let target = syntheticClickRecipient(pid: targetWindow.app.pid, windowId: targetWindow.windowId)
         try withRecipientErrors {
             try SyntheticMouseClickDelivery.deliver(
@@ -3868,6 +3882,7 @@ private enum Input {
             throw ProviderError.coded("accessibility_error", "failed to create scroll event")
         }
         wheel.location = point
+        armForegroundRestore()
         try withRecipientErrors {
             try SyntheticMouseClickDelivery.deliverScroll(
                 move: move, wheel: wheel,
@@ -3891,6 +3906,7 @@ private enum Input {
         // Released where the pointer is when the drag stops before its last move.
         let stopUp = try mouseEvent(.leftMouseUp, at: points[points.count - 2])
         var finish = DragFinish.atDestination
+        armForegroundRestore()
         try withRecipientErrors {
             finish = try SyntheticMouseClickDelivery.deliverDrag(
                 move: move, down: down, dragged: dragged, up: up,
