@@ -76,14 +76,17 @@ then offer it to Claude/Codex/Kimi as a registered MCP server, opt-in per agent.
 **Phase 2: Observation.** `get-desktop-state` (frontmost app and windows per display, plus a display screenshot);
 element frames in screenshot pixels; `zoom` on a region. A display capture is still a disclosure: it is built with a
 ScreenCaptureKit filter that leaves out blocked apps (password managers today, apps outside the task's grant after
-phase 3), and it is refused when that exclusion cannot be guaranteed; window metadata follows the same rule. Once
-grants exist, a caller with a grant gets an include-only capture: the filter lists the windows of the granted app
-instances and nothing else, so an app launched after the filter was built cannot appear. `zoom` follows the same rule. A
+phase 3), and it is refused when that exclusion cannot be guaranteed; window metadata follows the same rule. The filter
+is include-only from the first release: it lists the windows that may be shown (today: every on-screen window except
+blocked apps; with grants: only the granted app instances), so a window that opens after the filter was built cannot
+appear. `zoom` follows the same rule. A
 coordinate click carries the capture ID of the screenshot it came from; the ID expires, and just before dispatch the
 helper checks that the target window and the region around the point still match the capture (no new window or sheet
 on top). "On top" is decided from the real window stacking order (WindowServer's list), not from the filtered image,
 so a blocked window covering the point is caught even though it is invisible in the screenshot; when the stacking
-cannot be read, the action is refused. On a mismatch it asks for a fresh observation instead of clicking. A coordinate scroll gets the same capture and stacking check as a click. A drag checks both endpoints before
+cannot be read, the action is refused. On a mismatch it asks for a fresh observation instead of clicking. A coordinate scroll gets the same capture and stacking check as a click, and so does an element action whenever the
+helper falls back to pixels (an element without the needed accessibility action is clicked or scrolled at its
+centre): the element's window identity and the stacking order at that point are checked first. A drag checks both endpoints before
 mouse-down and the destination again before mouse-up. A drag cannot be undone safely (a slider commits while it
 moves, and any release can drop something), so on a mismatch it stops moving, releases where it is, and reports
 `stale_capture` with `effect: "unknown"` and recovery `observe`; it never claims the item went back.
@@ -100,7 +103,9 @@ There is no compatibility switch: an agent outside Shifu asks for a grant like a
 makes a fresh token, keeps it for the caller and puts only its hash in the request; the person's approval binds the
 grant to that hash. Asking again never widens an existing grant; it is a new request the person sees. Refuse input to security and
 consent prompts (SecurityAgent, UserNotificationCenter, System Settings privacy panes) the way password managers are
-refused today. Refuse input to Shifu itself (the desktop app and the helper), so an agent cannot press Approve,
+refused today. Refuse input into secure text fields and authentication sheets inside any app, decided on the
+element that would actually receive it, for every route: indexed and unindexed typing, `set-value`, paste and
+printable keys. Refuse input to Shifu itself (the desktop app and the helper), so an agent cannot press Approve,
 Resume or anything else in Shifu's own windows by element, coordinate or key. A per-task action log: one record per
 action, shown in the task's record. It keeps only screenshots the caller was already allowed to receive (no extra
 capture), none for refusals and none for text entry (`type-text`, `paste-text`, `set-value`, a `press-key` of a
@@ -148,7 +153,7 @@ good, with some particle effects: enough to be fun to watch, not so many that th
 |---|---|---|
 | A | 1 | `shifu computer mcp` |
 | B | 2 | `get-desktop-state`, screenshot-pixel frames, `zoom`, capture-ID check |
-| C | 3 | Action record, stop switch, refusal of security and consent prompts |
+| C | 3 | Action record, stop switch, refusal of security and consent prompts, secure fields and Shifu's own windows |
 | D | 3 | Grants: an agent asks, the person approves in the app; tokens; revoke |
 | E | 4 | Watch panel in the desktop app (live activity, record, Stop, approvals), with particles |
 | F | 4 | Agent cursor on screen: a click-through overlay drawn by the helper, with a particle burst where it acts |
@@ -181,7 +186,9 @@ Shifu's rule is "files are the interface". All of these live at the fixed place 
   `--foreground-fallback`); plain background reads still work. The check runs just before dispatch, after any idle
   wait, so a request queued before Stop is refused too. Every Stop increases `stopGeneration`; the CLI or MCP server reads
   the generation when the request starts (before any idle wait), sends it with every sub-request, and the relay refuses
-  any sub-request whose generation is no longer current, so Stop then Resume during a wait still cancels it. The rule
+  any sub-request whose generation is no longer current, so Stop then Resume during a wait still cancels it. Inside the helper, an action made of repeated steps (a scroll of
+several pages, a drag's moves) checks for cancellation between steps and releases any held button or modifier
+before it stops. The rule
   is applied to what the helper will actually do, not to flag names: `restoreWindow`, `briefForeground` (the fallback
   read), `keepForeground` and the clipboard all count as touching the foreground. Grants are checked the same way, just
   before each dispatch, so a grant that expired or was revoked while a request waited stops it. Every
@@ -283,3 +290,16 @@ Sixth independent review (fresh Codex session) of `9dab6d3`: 3 blocking, 2 non-b
 | Coordinate scrolls skip the capture check | Same check as clicks |
 | Concurrent appends (non-blocking) | `O_APPEND` under `flock` on `actions.lock` |
 | Nobody owned "pause while the person types" (non-blocking) | New PR G |
+
+Seventh independent review (fresh Codex session) of `e23457f`: 4 blocking, 1 non-blocking.
+
+| Finding | Resolution |
+|---|---|
+| Exclude-based capture races with a newly launched blocked app before grants ship | Include-only window list from the first release, `zoom` too |
+| Element actions can fall back to pixels without the capture check | Same identity and stacking check on every pixel fallback |
+| Stop does not interrupt a multi-step native action | Cancellation checked between steps; held buttons and modifiers released |
+| Secure fields inside a granted app | Refused on the effective element, every input route (PR C) |
+| Owner of Shifu self-protection (non-blocking) | PR C |
+
+Further rounds of review on this document check it as a plan; implementation detail is checked in each pull
+request's own review.
