@@ -22,7 +22,7 @@ fn hook(home: &Path, event: &str) {
 }
 
 fn fixture(scenario: &str) {
-    if scenario == "asleep-tell" { return asleep_fixture(); }
+    if scenario.starts_with("asleep-tell") { return asleep_fixture(scenario); }
     let home = agent::shifu_home();
     fs::create_dir_all(home.join("agents")).unwrap();
     let record = Agent {
@@ -96,7 +96,7 @@ fn fixture(scenario: &str) {
 
 /// A conversation Shifu put to sleep (#361): a message to it wakes it into the same conversation and is queued for
 /// it, instead of failing because it has ended. One that has merely ended is not woken.
-fn asleep_fixture() {
+fn asleep_fixture(scenario: &str) {
     let home = agent::shifu_home();
     fs::create_dir_all(home.join("agents")).unwrap();
     let record = Agent {
@@ -112,6 +112,16 @@ fn asleep_fixture() {
         .env_remove("SHIFU_ID").output().unwrap();
     let ended = tell("codex-ended");
     assert!(!home.join("launch.txt").exists(), "woke one that had only ended: {}", String::from_utf8_lossy(&ended.stderr));
+    if scenario == "asleep-tell-fail" {
+        // The wake's launch fails: still asleep, so the next message tries again.
+        assert!(!tell(NAME).status.success());
+        let failed = agent::load(NAME).unwrap().unwrap();
+        assert_eq!((failed.status, failed.asleep, failed.session_id.as_deref()), (Status::Exited, true, Some("saved-conversation")));
+        fs::remove_file(home.join("launch.txt")).unwrap();
+        assert!(!tell(NAME).status.success());
+        assert!(home.join("launch.txt").exists(), "tried to wake it again");
+        return;
+    }
     let out = tell(NAME);
     assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
     let launch = fs::read_to_string(home.join("launch.txt")).unwrap();
@@ -428,7 +438,7 @@ case " $* " in
           exit 1
         fi ;;
       idfail-hook-*) printf '{"session_id":"newer-conversation"}' | SHIFU_ID=codex-restore "$SHIFU_TEST_CLI" hook codex UserPromptSubmit; exit 1 ;;
-      fail-*|race-fail-*|idfail-*|server-gone-launch-fails) exit 1 ;;
+      fail-*|race-fail-*|idfail-*|server-gone-launch-fails|asleep-tell-fail) exit 1 ;;
     esac
     case " $* " in *" new-session "*) printf '%%new @new\n';; esac
     ;;
@@ -440,7 +450,7 @@ esac
         "pi-resume-new", "pi-resume-workbench-dead", "retry-legacy-work-new",
         "late-prompt-new", "late-prompt-workbench-dead", "late-end-new", "late-end-workbench-dead",
         "late-newid-new", "late-newid-workbench-dead", "late-resume-new", "late-resume-workbench-dead",
-        "legacy-turn-new", "legacy-turn-workbench-dead", "asleep-tell"] {
+        "legacy-turn-new", "legacy-turn-workbench-dead", "asleep-tell", "asleep-tell-fail"] {
         let out = Command::new(std::env::current_exe().unwrap())
             .args(["--exact", "restored_sessions_and_activity_without_startup_callbacks", "--nocapture"])
             .env("SHIFU_TEST_RESTORE", scenario).env("SHIFU_TEST_CLI", env!("CARGO_BIN_EXE_shifu"))

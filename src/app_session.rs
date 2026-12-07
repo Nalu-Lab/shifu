@@ -657,7 +657,9 @@ fn restart_agent(cfg: &Config, name: &str, retry: bool) -> Res<()> {
         if let Some(current) = agent::load(name)? {
             let window_id = live_pane.as_ref().and(current.window_id.clone());
             let kept = current.after_failed_relaunch(&before, &written);
-            agent::save(&Agent { status: Status::Exited, status_since: now_secs(), pane_id: live_pane, window_id, ..kept })?;
+            // Still the conversation that was asleep: it stays asleep, so the next message tries to wake it again.
+            let asleep = before.asleep && kept.session_id == before.session_id;
+            agent::save(&Agent { status: Status::Exited, status_since: now_secs(), pane_id: live_pane, window_id, asleep, ..kept })?;
         }
     }
     launched
@@ -744,6 +746,12 @@ fn closable(record: &Agent, seen: &Seen, pane: Option<&str>, panes: &std::collec
         return Err(crate::trf!("「{name}」{}，只关在等回复的对话", "{name} is {}; only conversations waiting on a reply are closed", status.label()));
     }
     check(record)
+}
+
+/// The pane's input box is positively empty, as the message queue judges it before it types (`inbox::composer_empty_at`).
+fn composer_blank(tmux: &Tmux, pane: &str, kind: agent::Kind) -> bool {
+    tmux.run(["capture-pane", "-e", "-p", "-t", pane])
+        .is_ok_and(|screen| crate::inbox::composer_empty_at(kind, &screen, crate::inbox::cursor(tmux, pane)))
 }
 
 /// Whether a program `pid` started (not `pid` itself: Claude and Codex keep a local port of their own) listens on a
@@ -870,6 +878,11 @@ pub fn close_idle(seen: &Seen, check: &dyn Fn(&Agent) -> Res<()>) -> Res<()> {
             if !target.current(&tmux, &pane) {
                 return Err(format!("{name}: pane {pane} has another process now; nothing more was signalled"));
             }
+            // Shifu's own sleep keeps a reply being typed: a saved session brings the conversation back, not a
+            // draft in its input box. Only a box positively seen empty, as the queue sees it before it types (#361).
+            if seen.sleep && signal == libc::SIGHUP && !composer_blank(&tmux, &pane, now.kind) {
+                return Err(crate::trf!("「{name}」的输入框里有没发出的字（或认不出输入框），没有让它睡", "{name} has unsent text in its input box (or the box could not be read); it was left running"));
+            }
             // Last, after the transcript scan and the process probe, and held while the signal goes out: a report
             // of what is on screen that arrives meanwhile either lands before this look or waits until after.
             let screen = ON_SCREEN.lock().unwrap_or_else(|e| e.into_inner());
@@ -899,9 +912,13 @@ pub fn close_idle(seen: &Seen, check: &dyn Fn(&Agent) -> Res<()>) -> Res<()> {
     // SessionEnd, or newer activity) stands.
     let _lock = agent::lock()?;
     let current = agent::load(name)?.ok_or_else(|| format!("no agent named {name}"))?;
-    let unchanged = current.rev == seen.rev && current.session_id.as_deref() == Some(seen.session_id.as_str()) && current.pane_id.as_deref() == Some(pane.as_str());
-    if unchanged {
+    let same = current.session_id.as_deref() == Some(seen.session_id.as_str()) && current.pane_id.as_deref() == Some(pane.as_str());
+    if same && current.rev == seen.rev {
         agent::save(&Agent { status: Status::Exited, status_since: now_secs(), turn_done: false, asleep: true, ..current })?;
+    } else if same && current.status == Status::Exited && !current.asleep {
+        // Its own SessionEnd hook, run as the signal ended it, wrote Exited first: still this conversation in this
+        // pane, ended by this close, so it is marked asleep as well and a message can wake it (#361).
+        agent::save(&Agent { asleep: true, ..current })?;
     }
     Ok(())
 }

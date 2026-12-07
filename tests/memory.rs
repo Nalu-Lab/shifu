@@ -26,6 +26,13 @@ fn sleeper() {
         let _server = std::env::var_os("SHIFU_TEST_LISTEN").map(|_| {
             Command::new(std::env::current_exe().unwrap()).args(["--exact", "listener", "--nocapture"]).env_remove("SHIFU_TEST_SLEEPER").env("SHIFU_TEST_LISTENER", "1").spawn().unwrap()
         });
+        // Claude's input box, as the queue reads it: empty, or holding a reply being typed.
+        if let Ok(box_text) = std::env::var("SHIFU_TEST_COMPOSER") {
+            let rule = "─".repeat(40);
+            print!("\n{rule}\n❯ {box_text}\n{rule}\n  ⏵⏵ bypass permissions on");
+            use std::io::Write;
+            std::io::stdout().flush().unwrap();
+        }
         if let Some(ready) = std::env::var_os("SHIFU_TEST_SLEEPER_READY") {
             fs::write(ready, "").unwrap();
         }
@@ -60,17 +67,22 @@ fn conversation(socket: &str, home: &Path, name: &str, status: Status, session: 
 
 /// `stubborn`: its process ignores SIGHUP, so closing it has to wait and escalate.
 fn conversation_with(socket: &str, home: &Path, name: &str, status: Status, session: Option<&str>, stubborn: bool) -> (Agent, i32) {
-    conversation_env(socket, home, name, status, session, if stubborn { "SHIFU_TEST_IGNORE_HUP=1" } else { "SHIFU_TEST_QUIET=1" })
+    conversation_env(socket, home, name, status, session, &[if stubborn { "SHIFU_TEST_IGNORE_HUP=1" } else { "SHIFU_TEST_QUIET=1" }])
 }
 
-/// `env`: one more variable for the pane's process (`NAME=value`).
-fn conversation_env(socket: &str, home: &Path, name: &str, status: Status, session: Option<&str>, env: &str) -> (Agent, i32) {
+/// `env`: more variables for the pane's process (`NAME=value`).
+fn conversation_env(socket: &str, home: &Path, name: &str, status: Status, session: Option<&str>, env: &[&str]) -> (Agent, i32) {
     let ready = home.join(format!("ready-{name}"));
     let sleeper = format!("'{}' --exact sleeper --nocapture", std::env::current_exe().unwrap().display());
-    let created = tmux(socket, &[
-        "new-session", "-d", "-P", "-F", "#{window_id} #{pane_id} #{pane_pid}", "-s", &app_session::session_name(name),
-        "-e", &format!("SHIFU_ID={name}"), "-e", "SHIFU_TEST_SLEEPER=1", "-e", env, "-e", &format!("SHIFU_TEST_LISTENER_READY={}", home.join(format!("listening-{name}")).display()), "-e", &format!("SHIFU_TEST_SLEEPER_READY={}", ready.display()), &sleeper,
-    ]);
+    let id = format!("SHIFU_ID={name}");
+    let listening = format!("SHIFU_TEST_LISTENER_READY={}", home.join(format!("listening-{name}")).display());
+    let ready_env = format!("SHIFU_TEST_SLEEPER_READY={}", ready.display());
+    let name_of_session = app_session::session_name(name);
+    let mut args = vec!["new-session", "-d", "-P", "-F", "#{window_id} #{pane_id} #{pane_pid}", "-s", name_of_session.as_str(),
+        "-e", id.as_str(), "-e", "SHIFU_TEST_SLEEPER=1", "-e", listening.as_str(), "-e", ready_env.as_str()];
+    for e in env { args.extend(["-e", e]); }
+    args.push(&sleeper);
+    let created = tmux(socket, &args);
     wait_for(&format!("the sleeper in {name} did not start"), || ready.exists());
     let mut words = created.split(' ');
     let (window, pane, pid) = (words.next().unwrap(), words.next().unwrap(), words.next().unwrap().parse().unwrap());
@@ -332,7 +344,17 @@ fn sleep_marks_it_asleep_and_spares_one_serving_a_port() {
     server(&socket);
     let sleep = |a: &Agent| app_session::close_idle(&app_session::Seen { sleep: true, ..seen_of(a) }, &|_| Ok(()));
 
-    let (plain, plain_pid) = conversation(&socket, &home, "claude-plain", Status::NeedsReply, Some("saved-p"));
+    let empty = "SHIFU_TEST_COMPOSER=";
+    // A reply being typed, or a box that cannot be read, keeps it awake.
+    let (drafting, drafting_pid) = conversation_env(&socket, &home, "claude-drafting", Status::NeedsReply, Some("saved-d"), &["SHIFU_TEST_COMPOSER=half a reply"]);
+    let (unread, unread_pid) = conversation(&socket, &home, "claude-unread", Status::NeedsReply, Some("saved-u"));
+    for (a, pid) in [(&drafting, drafting_pid), (&unread, unread_pid)] {
+        assert!(sleep(a).is_err(), "{}", a.name);
+        assert!(alive(pid), "{}", a.name);
+        assert_eq!(agent::load(&a.name).unwrap().unwrap(), *a, "not even rewritten");
+    }
+
+    let (plain, plain_pid) = conversation_env(&socket, &home, "claude-plain", Status::NeedsReply, Some("saved-p"), &[empty]);
     sleep(&plain).unwrap();
     wait_for("the agent did not end", || !alive(plain_pid));
     let slept = agent::load(&plain.name).unwrap().unwrap();
@@ -349,7 +371,7 @@ fn sleep_marks_it_asleep_and_spares_one_serving_a_port() {
     assert!(agent::load(&by_hand.name).unwrap().unwrap().asleep);
 
     // Its own dev server would end with it: not put to sleep (where lsof can tell; elsewhere it is refused too).
-    let (serving, serving_pid) = conversation_env(&socket, &home, "claude-serving", Status::NeedsReply, Some("saved-s"), "SHIFU_TEST_LISTEN=1");
+    let (serving, serving_pid) = conversation_env(&socket, &home, "claude-serving", Status::NeedsReply, Some("saved-s"), &["SHIFU_TEST_LISTEN=1", empty]);
     wait_for("the listener did not start", || home.join("listening-claude-serving").exists());
     let refused = sleep(&serving).unwrap_err();
     assert!(refused.contains("port") || refused.contains("端口"), "{refused}");
@@ -358,6 +380,26 @@ fn sleep_marks_it_asleep_and_spares_one_serving_a_port() {
     // The person can still close it by hand.
     close(&serving).unwrap();
     wait_for("the agent did not end", || !alive(serving_pid));
+
+    // Its own SessionEnd hook writes Exited while the close waits for it to end: still asleep afterwards.
+    let (ending, ending_pid) = conversation_env(&socket, &home, "claude-ending", Status::NeedsReply, Some("saved-e"), &["SHIFU_TEST_IGNORE_HUP=1", empty]);
+    let closing = std::thread::spawn({
+        let seen = app_session::Seen { sleep: true, ..seen_of(&ending) };
+        move || app_session::close_idle(&seen, &|_| Ok(()))
+    });
+    std::thread::sleep(Duration::from_millis(1000));
+    {
+        let _lock = agent::lock().unwrap();
+        let now = agent::load(&ending.name).unwrap().unwrap();
+        agent::save(&Agent { status: Status::Exited, turn_done: false, ..now }).unwrap();
+        // SAFETY: a pid this test started.
+        unsafe { libc::kill(ending_pid, libc::SIGKILL) };
+    }
+    closing.join().unwrap().unwrap();
+    let ended = agent::load(&ending.name).unwrap().unwrap();
+    assert_eq!((ended.status, ended.asleep), (Status::Exited, true));
+    // SAFETY: pids this test started.
+    unsafe { libc::kill(drafting_pid, libc::SIGKILL); libc::kill(unread_pid, libc::SIGKILL) };
 }
 
 /// Closes `a` as last read, with nothing more for the app to check.
