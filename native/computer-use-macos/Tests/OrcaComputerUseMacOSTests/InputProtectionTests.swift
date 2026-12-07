@@ -796,11 +796,13 @@ final class FollowUpTests: XCTestCase {
         let appKit = [CGRect(x: 0, y: 0, width: 1440, height: 900), CGRect(x: 0, y: 900, width: 1920, height: 1080)]
         let onUpper = CGRect(x: 100, y: -500, width: 1, height: 1)
         let onMainLowerPart = CGRect(x: 100, y: 800, width: 1, height: 1)
-        XCTAssertEqual(DisplayIndex.containing(onUpper, quartzDisplayBounds: quartz), 1)
-        XCTAssertEqual(DisplayIndex.containing(onMainLowerPart, quartzDisplayBounds: quartz), 0)
+        XCTAssertEqual(ScreenshotGeometry.displayIndex(for: onUpper, displays: quartz), 1)
+        XCTAssertEqual(ScreenshotGeometry.displayIndex(for: onMainLowerPart, displays: quartz), 0)
         // What comparing Quartz points with AppKit frames gave: no display for the upper one.
-        XCTAssertNil(DisplayIndex.containing(onUpper, quartzDisplayBounds: appKit))
-        XCTAssertNil(DisplayIndex.containing(CGRect(x: 5000, y: 5000, width: 1, height: 1), quartzDisplayBounds: quartz))
+        XCTAssertNil(ScreenshotGeometry.displayIndex(for: onUpper, displays: appKit))
+        XCTAssertNil(ScreenshotGeometry.displayIndex(for: CGRect(x: 5000, y: 5000, width: 1, height: 1), displays: quartz))
+        // A window mostly on the upper display that reaches a few points onto the main one is on the upper one.
+        XCTAssertEqual(ScreenshotGeometry.displayIndex(for: CGRect(x: 100, y: -600, width: 800, height: 610), displays: quartz), 1)
     }
 
     private struct HitTestFailed: Error {}
@@ -835,6 +837,16 @@ final class FollowUpTests: XCTestCase {
             field: { steps.append("field"); targetFocused = false }
         )) { XCTAssertTrue($0 is NotFocused) }
         XCTAssertEqual(steps, ["window", "prompt", "field", "window"])
+        // Focus moves to a password field in the same window while the window is checked again: the window check
+        // passes, the field check refuses.
+        var focusedField = "username"
+        var cleared: String?
+        XCTAssertThrowsError(try ForegroundKeyCheck.run(
+            windowFocused: { if cleared != nil { focusedField = "password" } },
+            noPrompt: {},
+            field: { cleared = focusedField },
+            sameField: { if focusedField != cleared { throw NotFocused() } }
+        )) { XCTAssertTrue($0 is NotFocused, "the key went to the password field") }
         // Pairs are posted only after the whole check passes.
         targetFocused = true
         var posted: [String] = []
