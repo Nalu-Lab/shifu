@@ -33,18 +33,18 @@ claude mcp add shifu-computer -- shifu computer mcp
 [mcp_servers.shifu-computer]
 command = "shifu"
 args = ["computer", "mcp"]
-# Codex 默认不把这些环境变量传给 MCP 服务器；列出来，前台规则和 Shifu 目录才与命令行一致
-env_vars = ["SHIFU_HOME", "SHIFU_ID", "SHIFU_COMPUTER_HOME", "SHIFU_COMPUTER_HELPER", "SHIFU_COMPUTER_FOREGROUND", "SHIFU_COMPUTER_IDLE_SECONDS"]
+# Codex 默认不把这些环境变量传给 MCP 服务器；列出来，前台规则和设置才与命令行一致。授权只需要 SHIFU_COMPUTER_TOKEN：是谁、在哪个任务由它的启动登记决定
+env_vars = ["SHIFU_HOME", "SHIFU_ID", "SHIFU_COMPUTER_TOKEN", "SHIFU_COMPUTER_HOME", "SHIFU_COMPUTER_HELPER", "SHIFU_COMPUTER_FOREGROUND", "SHIFU_COMPUTER_IDLE_SECONDS"]
 tool_timeout_sec = 120   # 前台或剪贴板步骤最多等本人空闲 90 秒
 ```
 
 Claude Code 把自己的环境原样传给 MCP 服务器，不用另配。
 
-工具：`guide`、`doctor`（只读诊断）、`capabilities`、`list_apps`、`list_windows`、`get_window_state`（即 `get-app-state`，含筛选和等待）、`get_desktop_state`、`zoom`、`click`、`set_value`、`type_text`、`paste_text`、`press_key`、`hotkey`、`scroll`、`drag`、`perform_secondary_action`。参数名是命令行选项去掉 `--`、横线换成下划线（`--window-id` 即 `window_id`），每个工具的输入结构都带英文说明。用控件索引的动作（`element_index`、`from_element_index`、`to_element_index`）必须带 `snapshot_id`，即读出这个索引的那次回复里的 `result.snapshot.id`；请求选中的窗口（按应用、`window_id` 或 `window_index`）在本会话里的最新快照已不是它时（比如同时发出的另一次读取刚刷新过），拒绝执行并返回 `observe_first`，要重新读窗口。命令行也可用 `--snapshot-id` 做同样的绑定。`restore_window` 的点击会在拉到前台前后各读一次窗口：第一次核对调用者的 `snapshot_id`，第二次核对第一次读到的快照，所以目标没变就恰好点一次，变了就拒绝。动作工具要求辅助程序在回执里如实报告接收输入的窗口、并支持快照绑定；旧辅助程序上动作一律返回 `feature_unsupported`，什么都不发送，提示更新 Shifu 后运行 `shifu computer install`，读取仍可用。这项核对放在动作自己的请求流程里，所以这种拒绝和停止开关的拒绝一样，按请求的动作种类和应用记录恰好一行。`get_desktop_state` 和 `zoom` 与同名命令相同：桌面状态不带截图（显示器截图暂未开放，`screenshotStatus.code` 为 `needs_grants`），`zoom` 需要 `app` 和 `window_id`，区域的 `x`、`y` 可以为负（超出窗口的部分会被裁掉），图片按原生分辨率返回、不套用默认的 1568 像素上限，`zoom` 加 `display` 时同样返回 `needs_grants`。`zoom` 回复里的窗口不是请求的 `window_id` 时，和动作一样扣下截图只留窗口 ID。窗口读取和各动作工具都可加 `element_frames`（即 `--element-frames`）。这两个工具不改变屏幕，可以放进批量请求。安装、授权、`stop` 这类有副作用的管理命令不作为工具提供，仍由本人在命令行运行。
+工具：`guide`、`doctor`（只读诊断）、`request_access`（为这个连接申请授权，见[先申请授权](#先申请授权)）、`capabilities`、`list_apps`、`list_windows`、`get_window_state`（即 `get-app-state`，含筛选和等待）、`get_desktop_state`、`zoom`、`click`、`set_value`、`type_text`、`paste_text`、`press_key`、`hotkey`、`scroll`、`drag`、`perform_secondary_action`。参数名是命令行选项去掉 `--`、横线换成下划线（`--window-id` 即 `window_id`），每个工具的输入结构都带英文说明。用控件索引的动作（`element_index`、`from_element_index`、`to_element_index`）必须带 `snapshot_id`，即读出这个索引的那次回复里的 `result.snapshot.id`；请求选中的窗口（按应用、`window_id` 或 `window_index`）在本会话里的最新快照已不是它时（比如同时发出的另一次读取刚刷新过），拒绝执行并返回 `observe_first`，要重新读窗口。命令行也可用 `--snapshot-id` 做同样的绑定。`restore_window` 的点击会在拉到前台前后各读一次窗口：第一次核对调用者的 `snapshot_id`，第二次核对第一次读到的快照，所以目标没变就恰好点一次，变了就拒绝。动作工具要求辅助程序在回执里如实报告接收输入的窗口、并支持快照绑定；旧辅助程序上动作一律返回 `feature_unsupported`，什么都不发送，提示更新 Shifu 后运行 `shifu computer install`，读取仍可用。这项核对放在动作自己的请求流程里，所以这种拒绝和停止开关的拒绝一样，按请求的动作种类和应用记录恰好一行。`get_desktop_state` 和 `zoom` 与同名命令相同，也要授权：桌面状态只列授权应用的窗口，默认带一张显示器截图（作为图片返回），图里只有授权应用的窗口；只要显示器和窗口清单时加 `no_screenshot: true`，`display` 选显示器（`displays[].id`，默认主显示器）。`zoom` 给 `app` 和 `window_id` 放大一个窗口，或者只给 `display`（不能同时给）放大显示器上的一块，同样只拍授权应用的窗口；区域的 `x`、`y` 可以为负（超出窗口或显示器的部分会被裁掉），图片按原生分辨率返回、不套用默认的 1568 像素上限。转接进程或辅助程序太旧、不能按授权拍整屏时，桌面状态不带截图（`screenshotStatus.code` 为 `needs_grants`），显示器 `zoom` 也返回 `needs_grants`。`zoom` 回复里的窗口不是请求的 `window_id` 时，和动作一样扣下截图只留窗口 ID。窗口读取和各动作工具都可加 `element_frames`（即 `--element-frames`）。这两个工具不改变屏幕，可以放进批量请求。安装、授权、`stop` 这类有副作用的管理命令不作为工具提供，仍由本人在命令行运行。
 
 - 结果：文本内容是与命令行相同的 JSON。有截图时再附一张 MCP 图片（PNG 或 JPEG，base64），`result.screenshot.path` 仍是保存的文件，`result.screenshot.inline` 说明是否附上。调用者没指定截图大小（`screenshot_max_edge` 或 `screenshot_scale`）时，长边默认限制在 1568 像素；文件超过 3 MB 不附图片（`inline.reason: too_large`），只留路径。动作的目标窗口关闭、回读落到同一应用的另一个窗口时（调用者给了 `window_id` 时以它为准，否则以辅助程序报告的接收输入窗口为准；回执没写接收窗口也算），回复只按白名单保留动作回执、快照 ID、两个窗口 ID（`result.withheld`）、错误代码和结果核对状态，不带那个窗口的控件树、标题、截图或窗口清单记录。这时连接换用新的辅助程序会话（名字后加 `.r<序号>`），辅助程序在新会话下没有任何控件快照，客户端手里的控件索引都会被辅助程序拒绝（带着旧 `snapshot_id` 的动作返回 `observe_first`，要求重新读窗口），直到再读一次窗口。凡是发给了辅助程序的窗口读取或动作（`get_window_state` 和各动作工具），只要客户端没收到完整的控件树——失败、被拒绝、被取消、回复被丢弃——都同样换会话，因为辅助程序可能已经在失败前重读了窗口。`list_apps`、`list_windows` 不碰控件快照，不换会话。辅助程序太旧、不支持截图设置时，去掉这个默认值重新请求一次（原请求未发出）。
 - 失败：参数不对、辅助程序报错或连不上时，返回 `isError: true` 和 JSON 错误，不会让连接断开；格式错误或超长的消息由读取线程直接回 JSON-RPC 错误，不进队列，服务器继续处理下一条。辅助程序没能启动或连不上（`relay_unavailable`）时请求一个字节都没发出，等待期间本人的输入不会被记成 agent 的操作。要占前台或剪贴板的请求在连上辅助程序之后、写出请求之前再查一次本人是否空闲（不再等待）：启动辅助程序的几秒里本人回来用电脑了，就返回 `user_active`，请求不发出。`foreground_fallback` 的那次前台读取也一样：这时改为后台读取，之后的轮询再试。
-- 停止开关与操作记录：服务器收下一次工具调用时就读停止开关，这次调用发出的每个请求都带着当时的停止代数和对话（为准备请求而做的读取——能力握手、`wait_for_window` 动作之前的窗口列表——也带着，所以停止先于其他任何错误生效，即使目标应用已经退出；转接进程拒绝它们时不记录，由命令行把原请求按它的种类和应用记录一次；本人打字时的询问（`typingState`）也算这类读取，但不带停止代数，命令行在每次询问前自己读开关。转接进程在这种读取的回复里带回 `preparing: true`，表示拒绝留给命令行记录；更早的转接进程不带，说明它已经自己记录了，命令行就不再记。转接进程的协议号仍是 1：更早的 Shifu 会停掉协议号不是 1 的转接进程，连带结束辅助程序和所有会话的快照。命令行也不为此另行探测：没有转接进程在运行时，`stop` 之类的请求照旧不会启动它）；排队等待期间本人按了 Stop，即使随后又 Resume，这次调用也作废。停止期间会动窗口的请求直接返回 `computer_stopped` 并记录，不发给辅助程序。截图只有在带着它的回复真正写出并刷新给客户端之后（保存成功、未被扣下、未被取消、没超输出上限）才确认给中继，记录里才保留。坐标点击、滚动、拖拽可带 `capture_id`（`get_window_state`、动作回读或 `zoom` 的截图里的 `result.screenshot.captureId`），与命令行的 `--capture-id` 相同。
+- 停止开关与操作记录：服务器收下一次工具调用时就读停止开关，这次调用发出的每个请求都带着当时的停止代数和对话（为准备请求而做的读取——能力握手、`wait_for_window` 动作之前的窗口列表——也带着，所以停止先于其他任何错误生效，即使目标应用已经退出；转接进程拒绝它们时不记录，由命令行把原请求按它的种类和应用记录一次；本人打字时的询问（`typingState`）也算这类读取，但不带停止代数，命令行在每次询问前自己读开关。转接进程在这种读取的回复里带回 `preparing: true`，表示拒绝留给命令行记录；更早的转接进程不带，说明它已经自己记录了，命令行就不再记。转接进程的协议号仍是 1：更早的 Shifu 会停掉协议号不是 1 的转接进程，连带结束辅助程序和所有会话的快照。检查授权的转接进程在 `relayInfo` 里另带 `grants: true`；没有它的转接进程不查授权，命令行会把它换掉。这些准备读取也按原请求查授权：同一个调用者，参数里是原动作的应用，辅助程序在授权范围里解析它；被授权拒绝时同样不由转接进程记录，由命令行按原请求记一次。命令行也不为此另行探测：没有转接进程在运行时，`stop` 之类的请求照旧不会启动它）；排队等待期间本人按了 Stop，即使随后又 Resume，这次调用也作废。停止期间会动窗口的请求直接返回 `computer_stopped` 并记录，不发给辅助程序。截图只有在带着它的回复真正写出并刷新给客户端之后（保存成功、未被扣下、未被取消、没超输出上限）才确认给中继，记录里才保留。坐标点击、滚动、拖拽可带 `capture_id`（`get_window_state`、动作回读或 `zoom` 的截图里的 `result.screenshot.captureId`），与命令行的 `--capture-id` 相同。
 - 会话：每个 MCP 连接用自己的操作上下文，即使在同一个对话里：设置了 `SHIFU_ID`（Shifu 启动的对话）时是 `<SHIFU_ID>.mcp-<进程号>-<随机数>`，开头仍看得出是哪个对话；否则是 `mcp-<进程号>-<随机数>`，从不落到命令行的 `default`。两个连接读同一个窗口也不会混用对方的控件索引，MCP 连接和同一对话的命令行调用也各用各的。工具不接受 `session` 参数。
 - 一个连接按顺序处理工具调用；某次调用在等本人空闲时，后面的调用排队，`ping` 照常立即回复。回复由单独的线程写出，客户端暂时不读输出也不妨碍取消和断开生效；积压未写出的回复超过 64 MB 时，服务器不再回复任何消息（ping 也不回），并结束连接（进程退出），客户端读到的是已写出的回复和输出结束。客户端取消（`notifications/cancelled`）的请求不再给辅助程序发任何东西，也不回复；在等本人空闲的会立刻停下。客户端断开（标准输入关闭）后，正在等的和排队的调用都不再发给辅助程序，排队的 `doctor` 也不再启动权限探测。已经发出的动作不会撤回。
 - 一个批量请求收集的回复超过输出上限时，超出的那条回复被丢弃（并换会话），其余成员不再执行，各自返回 -32000。
@@ -74,6 +74,47 @@ shifu computer permissions
 授权对象是诊断 JSON 中 `application` 指定的 **Shifu Computer Use.app**，不是 Shifu 主程序。若已经勾选但读取仍被拒绝，请由本人核对是否为旧副本，必要时在辅助功能列表用“＋”重新添加当前路径；不要由 Agent 修改权限数据库或代点授权。
 
 网页 DOM、元素引用和标签页已有独立的 [`shifu browser`](BROWSER-USE.md) 入口；先读 `shifu browser guide`。浏览器内容优先用 DOM 通道，系统控件和原生弹窗仍用本工具。
+
+## 先申请授权
+
+**这一版起，没有授权的 Agent 什么也看不到、什么也做不了**（以前任何调用者都能直接操作）。电脑操作按任务授权：Agent 先申请，本人在 Shifu 桌面应用里批准，之后 Agent 只能读取和操作批准的应用，到期或被收回就停。
+
+授权绑定的是**启动令牌**，不是对话名：Shifu 每次启动（或重启、恢复）一个对话的 Agent 进程，都在它的环境里放一个新的随机 `SHIFU_COMPUTER_TOKEN`。令牌不经过 tmux：Shifu 把它写进 `<SHIFU_HOME>/launch-tokens/` 里一个只有本人可读的一次性文件，窗格里先运行的 `shifu _with-token <编号>`（命令里只有文件的随机编号，不是路径；文件必须在这个私有目录里、属于本人、权限 0600、不是链接，否则拒绝启动，什么也不删）读出后立即删掉文件，再把令牌放进环境启动 Agent。所以只有这个 Agent 和它启动的进程有令牌：tmux 的全局和会话环境、同一会话里的其他窗格和窗口、命令行参数、日志、tmux 标题、`shifu status` 里都没有；申请和授权里只有它的 SHA-256。CLI 每次调用都带上环境里的令牌，转接进程算出哈希去找授权。所以另一个进程即使设了同样的 `SHIFU_ID` 或 `--session`，没有这个令牌也只得到 `grant_required`。这一版之前启动的对话还没有令牌，下次启动或恢复时拿到。对话自己运行的命令（它的子进程）带着它的令牌；对话里起的 Shifu tmux 服务不带（也不带 `SHIFU_ID`），所以工作台的 `home` 终端和之后开的窗口都没有，每个新 Agent 拿到自己的新令牌（每条启动路径都有私有 tmux 服务上的测试）。转接进程也不保留任何对话的令牌。是谁在申请也由令牌决定：Shifu 启动 Agent 时，把令牌的 SHA-256 连同它启动的 Shifu 目录、对话名、启动时的标题登记在 `~/.shifu/computer/launches/<哈希>.json`（0600，在锁里写；对话重启或关闭时删除，7 天后作废）。申请卡片上的对话和标题、授权所属的任务，以及之后每次检查用的任务，都按这条登记从那个 Shifu 目录里查，不看 `SHIFU_ID`、`--session` 或命令当时选用的目录。所以装了桌面应用后，工作台（`~/.shifu`）的 Agent 运行 `shifu computer` 时设置读的是 `~/.shifu/app`，授权和任务却仍是工作台里的；两个目录里同名的对话各是各的卡片，桌面应用里不是它自己目录的卡片会标出 Shifu 目录。没有登记的令牌（对话启动超过 7 天、已重启或关闭）申请和检查都返回 `grant_required`（`nextStep: stop`），由本人恢复或重启对话后再申请。任务在发出前（等你空闲或停止打字之后）由转接进程再查一次：这期间对话移到了别的任务，动作不发出（`grant_scope`），任务列表读不出来则是 `task_unknown`。
+
+Agent 要做的：
+
+```bash
+# 1. 申请：要操作哪些应用（bundle ID）、为什么、要不要占用前台、多久（默认 2h，最长 24h）。
+shifu computer request --app com.apple.TextEdit,com.apple.finder --reason "把报告另存为 PDF" --for 1h
+# 不知道 bundle ID 时：osascript -e 'id of app "TextEdit"'
+# 2. 告诉本人在等批准，然后等待。批准前每个请求都返回 grant_required（nextStep: wait_for_approval）。
+# 3. 批准后照常运行命令。做完可以交还：
+shifu computer revoke
+```
+
+本人看到的：桌面应用菜单「电脑操作…」上出现待批准的标记，面板里每个申请是一张卡片，写着哪个对话（和任务）、要哪些应用、要不要前台、多久、理由；点「批准」或「拒绝」。批准只能在桌面应用里做：没有命令能批准，Agent 也点不到 Shifu 自己的窗口。停止（Stop）期间不能批准，先恢复。
+
+规则：
+
+- 没有有效授权时，只有 `guide`、`capabilities`、`doctor`、`stop-all`、`resume`、`request`、`revoke`（以及结束转接进程的 `stop`）可用；`list-apps`、`list-windows`、`get-app-state`、`get-desktop-state`、`zoom` 和所有动作都返回 `grant_required`，请求在本进程里就被拒绝，不启动转接进程或辅助程序。
+- 没有启动令牌的进程（不是 Shifu 启动的，或这一版之前启动、还没重启的对话）申请时返回 `grant_needs_launch_token`，什么也不申请：由 Shifu 启动或重启这个 Agent，或者改用 MCP 服务器（见下）。
+- 授权只覆盖申请的应用（按辅助程序解析出的 bundle ID 判断，`--app` 写应用名或 `pid:` 也一样）：别的应用返回 `grant_scope`，`list-apps` 和 `get-desktop-state` 里也看不到。占用前台的请求（`--restore-window`、`--foreground-fallback`、`--keep-foreground`、`paste-text`）需要申请时加了 `--foreground`，否则也是 `grant_scope`，且不会先等本人空闲。
+- 到期返回 `grant_expired`；本人撤销或按停止返回 `grant_revoked`（`nextStep: stop`）：停下告诉本人，只有本人希望继续时才重新申请。转接进程在每一步交给辅助程序之前都重新检查授权，所以等本人空闲期间授权到期或被收回，请求也不会执行。
+- 再次申请不会扩大已有授权：它是一张新卡片，批准后替换同一个令牌原来的授权；等待期间原来的授权照常可用。同一个令牌还没批的上一张申请会被新的替换（撤回）；别的进程的申请和授权不受影响，即使名字相同。
+- 剪贴板也算前台：`paste-text` 和发给应用的复制、剪切、粘贴快捷键（Cmd+C、Cmd+X、Cmd+V，修饰键写法和先后顺序不限）都要申请时带 `--foreground`，否则返回 `grant_scope`。空闲门槛用同一个判断：这些快捷键和 `paste-text` 一样要等本人空闲，`computer_foreground: never` 时直接拒绝（`foreground_disabled`），都不会发给辅助程序。
+- 看不出对话在哪个任务里（任务列表读不了，或同时在两个任务里）时不会发出申请，稍后再试；已有授权的请求这时返回 `task_unknown`，在交给辅助程序之前就被拒绝，不会当作「不在任何任务里」。另一个 Shifu 目录里的对话，卡片上会标出「另一个 Shifu 目录」和它的标记，名字相同也分得开。
+- 授权按任务：批准时对话在哪个任务里，授权就只在那个任务里有效；对话被移到别的任务（或批准时不在任务里、后来加入了任务）后返回 `grant_scope`，要为新任务重新申请。
+- 经 MCP（`shifu computer mcp`）调用时一样（`get_desktop_state`、`zoom` 也是，显示器画面只含授权应用的窗口）：每次工具调用带上这个连接的令牌，没有授权的连接不会启动转接进程和辅助程序。由 Shifu 启动的客户端用对话的启动令牌（和同一个对话的命令行共用授权）；没有启动令牌时，MCP 服务器在连接开始时自己在内存里生成一个，只在这个连接存活期间使用；它没有启动登记，卡片上写「不是 Shifu 启动的 MCP 客户端」，批准后的授权不限任务。用 `request_access` 工具（`app`、`reason`，可选 `foreground`、`for`）为这个令牌申请；本人批准后，同一个连接就能读取和操作。连接断开后令牌随之消失，下次连接要重新申请。
+- 授权范围外的应用：用 pid 或名字指向它，和它根本没在运行，得到的都是同一个 `grant_scope`，不会透露它在不在运行。
+- `shifu computer revoke --conversation <名字>` 或 `--all` 收回别人的授权，任何人都可以（只会收紧）；不加选项收回自己这个令牌的。
+
+文件都在固定位置 `~/.shifu/computer/`（同 `control.json`）：
+
+- 没有令牌文件：令牌只在 Agent 进程的环境里。卡片上的对话名来自 `SHIFU_ID`，没有时用 `--session`（MCP 连接用它的会话名）；`SHIFU_HOME` 不是默认的 `~/.shifu` 时名字后加 `@<目录标记>`，卡片上分得开。名字只用来显示和按名字撤销，不能用来拿授权。
+- `grant-requests/<id>.json`：`{"v":1,"id","caller","conversation","task","tokenSha256","apps","foreground","durationSeconds","reason","createdAt"}`。一天没人处理的申请会被删掉。
+- `grants/<令牌哈希前 32 位>.json`：`{"v":1,"caller","conversation","task","tokenSha256","apps","foreground","expiresAt","approvedAt","revokedAt","generation"}`，只由桌面应用的批准写入。`generation` 是批准时（持有 `control.lock`）的 `stopGeneration`；只有它等于当前值、没有 `revokedAt`、没有到期时授权才有效，所以每次停止都会让之前的所有授权作废，即使标记 `revokedAt` 中途被打断。
+
+这只防 Agent 出错，不防同一用户下有意作恶的程序：它能读别的进程的环境（`ps -E`），也能直接写授权文件。启动令牌在 Agent 启动前的一瞬间存在一次性文件里（0600，目录 0700）；启动失败时由 Shifu 删掉。
 
 ## 看窗口、操作、回读
 
@@ -107,13 +148,13 @@ shifu computer type-text --app com.apple.TextEdit --window-id 123 --element-inde
 - 默认后台输入；只有后台路径不行、本人允许接管前台时才加 `--restore-window`，并受[空闲门槛](#不打断本人)约束。原生弹出选项优先 `set-value`，不把后台点击失败当作成功。
 - `ok: true` 表示请求执行成功，动作是否达成要看 `action.verification` 和实际回读。`unverified`、超时、断线均不能宣称完成；先观察再决定下一步，不能盲目重试可能发送/删除的操作。
 - 动作已返回、后续读取失败时，返回 `ok: false / observation_failed`，保留 `result.action` 和实际目标窗口；`result.observationError`（原生读取）或 `result.postcondition.state`（等待核对）说明失败发生在观察阶段。此时不要重复动作，先重新读取目标。
-- 返回 JSON 的失败响应还包含 `result.recovery`：`nextStep` 为 `observe`、`check_permissions` 或 `stop`，`automaticRetry` 始终为 false。`actionReported` 仅说明是否有动作回执，为 false 时不能推断动作未发生。原始错误、快照和动作保留；恢复建议不会自行执行输入、切前台或重做动作。首次传输错误仍直接报告结果未知。
+- 返回 JSON 的失败响应还包含 `result.recovery`：`nextStep` 为 `observe`、`check_permissions`、`stop`，授权问题还有 `request_grant`、`wait_for_approval`，`automaticRetry` 始终为 false。`actionReported` 仅说明是否有动作回执，为 false 时不能推断动作未发生。原始错误、快照和动作保留；恢复建议不会自行执行输入、切前台或重做动作。首次传输错误仍直接报告结果未知。
 - 不自动接管授权框、提交表单、发送消息、购买或删除。调用者仍受当前任务授权约束。辅助程序保留上游对敏感系统应用（密码管理器）的拦截：不读、不操作，也不出现在显示器截图和桌面窗口列表里。
 
 ## 整个桌面、放大和截图核对
 
 ```bash
-# 各显示器、前台应用、每个显示器上的在屏窗口（显示器截图暂未开放，见下）。
+# 各显示器、前台应用、每个显示器上授权应用的在屏窗口和只含它们的显示器截图。
 shifu computer get-desktop-state --json
 # 读窗口时给每个控件附上它在截图里的像素框。
 shifu computer get-app-state --app com.apple.TextEdit --window-id 123 --element-frames
@@ -125,17 +166,17 @@ shifu computer click --app com.apple.TextEdit --window-id 123 --x 120 --y 96 --c
 
 **`get-desktop-state`** 只读。返回 `displays`（`id`、`frame`、`scale`、`isMain`，以及该显示器上的普通在屏窗口 `windows`：`app`、`bundleId`、`pid`、`windowId`、`title`、`frame`，从前到后）、`frontmostApp` 和 `excludedWindowCount`。不列出选择不共享的窗口（和 `list-windows` 一样）。坐标是全局点（左上角为原点，与 `list-windows` 一致）；窗口按面积最大的那块归到一个显示器。
 
-**显示器截图目前关闭。** 整个显示器的画面会露出上面所有应用，要等按任务授权（之后的版本）才打开，由辅助程序里唯一的开关 `DisplayCaptureSwitch.enabledUntilGrants` 控制；`capabilities` 的 `supports.observation.displayScreenshot` 报告它。关闭时 `get-desktop-state` 只返回列表，`screenshot` 为 null，`screenshotStatus` 为 `{"state":"skipped","code":"needs_grants","recovery":"window_capture"}`：需要画面时用 `get-app-state --window-id` 或 `zoom` 拍单个窗口。`--display`（用 `displays[].id` 选显示器，默认主显示器）和截图选项留给开放之后。
+**显示器截图只拍授权的应用。** 整个显示器的画面会露出上面所有应用，所以只拍调用者授权里的应用：`windows`、`frontmostApp` 也只列授权应用（其余算进 `excludedWindowCount`）。`--display` 用 `displays[].id` 选显示器（默认主显示器），截图选项同窗口截图。请求没带授权范围时（旧转接进程），`screenshot` 为 null，`screenshotStatus` 为 `{"state":"skipped","code":"needs_grants","recovery":"window_capture"}`。
 
-开放后的显示器截图已经按披露规则写好：截图只用 ScreenCaptureKit，过滤器是“只包含”式的：在截图那一刻列出在屏窗口，去掉被拦截的应用（上面那份密码管理器名单）、Shifu Computer Use 自己和认不出所属应用的窗口，只拍剩下这些窗口。之后才打开的窗口不在名单里，拍不进去。被拦截的窗口也不出现在窗口列表和 `frontmostApp` 里（`excludedWindowCount` 只给个数）。ScreenCaptureKit 不可用或出错时截图被拒绝（`screenshotStatus.state: failed`，`code` 如 `capture_unavailable`），列表照常返回；不会退回 CGWindowList 等别的截图方式。没有屏幕录制权限时 `code` 为 `permission_denied`，不会弹授权框。哪些窗口可以拍由一个函数决定（`DisclosurePolicy.shownWindows`，它用 `excludes`），之后的任务授权在这里传入授权应用，只拍授权应用的窗口。
+显示器截图只用 ScreenCaptureKit，过滤器是“只包含”式的：在截图那一刻列出在屏窗口，只留授权应用正在运行的实例的窗口，再去掉被拦截的应用（上面那份密码管理器名单，授权了也不拍）、Shifu Computer Use 自己和认不出所属应用的窗口，只拍剩下这些窗口，其余位置是空白。之后才打开的窗口不在名单里，拍不进去。被拦截的窗口也不出现在窗口列表和 `frontmostApp` 里（`excludedWindowCount` 只给个数）。ScreenCaptureKit 不可用或出错时截图被拒绝（`screenshotStatus.state: failed`，`code` 如 `capture_unavailable`），列表照常返回；不会退回 CGWindowList 等别的截图方式。没有屏幕录制权限时 `code` 为 `permission_denied`，不会弹授权框。哪些窗口可以拍由一个函数决定（`DisclosurePolicy.shownWindows`，它用 `excludes`，授权范围由 `GrantScope.captureScope` 传入）。
 
 显示器截图上的像素换成窗口局部点：`像素x / scaleX + 显示器 frame.x - 窗口 frame.x`（纵向同理）；`screenshot.origin` 是该显示器的左上角。
 
 **`--element-frames`**（`get-app-state` 和窗口动作的回读）在 `snapshot.elementFrames` 里给出 `{"space":"screenshot","frames":{"控件索引":[x,y,宽,高]}}`：控件在本次截图里的像素框，向外取整、裁到图内，完全在图外的控件不列。没有截图时 `space` 为 `window`，单位是窗口点。控件树文字不变；只按需返回，`--match` 等筛选后只保留显示出来的行的框。窗口点 = 像素 / `scaleX`（`scaleY`）。
 
-**`zoom`** 用窗口局部点指定区域（`--x`、`--y` 可以为负，超出窗口的部分裁掉），用 ScreenCaptureKit 只拍这一个窗口（盖在上面的其他窗口不会进图，失败时不换别的方式），返回该区域在原生分辨率下的裁图，保存路径同普通截图；`screenshot.region` 是实际裁取的区域（窗口点），图上像素换回窗口点为 `region.x + 像素x / scaleX`。只能放大在屏窗口；`--screenshot-format` 可选，不接受缩放参数。裁图不会被缩小：按原生分辨率超过 8 MB 时拒绝（`invalid_argument`），请缩小区域。`zoom --display <displays[].id> --x --y --width --height`（显示器局部点，不带 `--app`）放大显示器上的一块，和显示器截图一样目前关闭，返回 `needs_grants`（`error.recovery` 与 `result.recovery.nextStep` 都是 `window_capture`），请改放大单个窗口。
+**`zoom`** 用窗口局部点指定区域（`--x`、`--y` 可以为负，超出窗口的部分裁掉），用 ScreenCaptureKit 只拍这一个窗口（盖在上面的其他窗口不会进图，失败时不换别的方式），返回该区域在原生分辨率下的裁图，保存路径同普通截图；`screenshot.region` 是实际裁取的区域（窗口点），图上像素换回窗口点为 `region.x + 像素x / scaleX`。只能放大在屏窗口；`--screenshot-format` 可选，不接受缩放参数。裁图不会被缩小：按原生分辨率超过 8 MB 时拒绝（`invalid_argument`），请缩小区域。`zoom --display <displays[].id> --x --y --width --height`（显示器局部点，不带 `--app`）放大显示器上的一块，和显示器截图一样只拍授权应用的窗口；没有授权范围时返回 `needs_grants`（`error.recovery` 与 `result.recovery.nextStep` 都是 `window_capture`）。
 
-**截图核对（captureId）：** 每张截图（窗口截图、zoom，以及开放后的显示器截图）都有 `screenshot.captureId`。60 秒从截图前读取窗口叠放顺序的那一刻算起。读不到叠放顺序，或叠放顺序里窗口的位置和截图时的不一致时，画面照常返回，但 `captureId` 为 `null`：这张图不能用来做带核对的坐标动作，要先重新观察（`get-app-state` 或 `zoom`），拿到有 ID 的截图再操作。坐标 `click`、`scroll`、`drag` 可以加 `--capture-id`，建议都加：
+**截图核对（captureId）：** 每张截图（窗口截图、zoom，以及显示器截图）都有 `screenshot.captureId`。显示器截图和显示器区域的 zoom 只用来看：画面上某一点是哪个窗口的像素，不能说明动作点到的是哪个窗口（前面窗口的像素可能盖在动作指定的后面窗口上），所以用它们的 ID 做任何输入动作都返回 `display_capture_not_actionable`，什么也不发送；先观察目标窗口（`get-app-state`，或带窗口 ID 的 `zoom`），用那张截图的 ID。60 秒从截图前读取窗口叠放顺序的那一刻算起。读不到叠放顺序，或叠放顺序里窗口的位置和截图时的不一致时，画面照常返回，但 `captureId` 为 `null`：这张图不能用来做带核对的坐标动作，要先重新观察（`get-app-state` 或 `zoom`），拿到有 ID 的截图再操作。坐标 `click`、`scroll`、`drag` 可以加 `--capture-id`，建议都加：
 
 - 该 ID 必须是本操作上下文（`--session`/`SHIFU_ID`）拍的、60 秒内、还没用过；一个 ID 只能用一次，检查时即作废。
 - 动作只能指向那张截图拍到的东西：窗口截图和 zoom 只认拍到的那个窗口，目标点必须落在拍到的范围里（整个窗口或 zoom 区域，显示器截图则是该显示器）。
@@ -220,11 +261,11 @@ Finder 等应用可能把临时编辑框作为独立的小窗口暴露，而不�
 | `--restore-window` | 激活目标应用、取消最小化并提升窗口，必要时 `open -b` 重新打开应用；坐标点击、滚动、拖动在系统输入层派发，会移动真实鼠标；按键也走系统输入层 | 空闲门槛；结束后还原 |
 | `--foreground-fallback` | 等待中途短暂激活目标应用读取一次 | 本人在用时跳过，结果记 `foregroundFallbackSkipped` |
 | `paste-text` | 控件不能直接写入时，把文字写进系统剪贴板、发 Cmd+V、约 0.2 秒后放回原内容（剪贴板计数加 2） | 空闲门槛；标记为临时内容（`org.nspasteboard.TransientType`），剪贴板管理工具按约定不记录 |
-| `permissions` | 打开 Shifu Computer Use 的授权窗口 | 只由本人运行 |
+| `permissions` | 打开 Shifu Computer Use 的授权窗口 | 只由本人运行：先由 macOS 确认本人（触控 ID 或密码；「准备情况」里的「授权」按钮也一样），在 Shifu 对话里运行会在弹出对话框之前被拒绝 |
 
 辅助程序本身用 `open -n -g` 在后台启动，不会抢前台。
 
-**空闲门槛：** 需要前台或剪贴板的请求，只在本人已有 10 秒没用键盘鼠标时发出。读的是 macOS 记录的硬件键鼠事件（按键、修饰键、移动、按下、拖动、滚轮）；辅助程序自己的后台点击不算本人，前台点击和按键由 Shifu 记在 `<computer home>/foreground-input.json`，同样不算本人。没到 10 秒时等本人停手：默认最多等 90 秒，可用 `--idle-wait-ms` 设为 0–600000 毫秒（只给 `--timeout-ms` 时按它）；这样本人正在打字时，请求通常等到下一次停顿就执行，而不是被拒绝。等满仍不空闲才返回 `ok:false`、`error.code: user_active`，请求没有发出，`result.foregroundGate` 给出空闲秒数，`result.recovery.nextStep` 为 `use_background_or_wait`。成功的请求同样带 `result.foregroundGate`。
+**空闲门槛：** 需要前台或剪贴板的请求（剪贴板包括 `paste-text` 和用 `press-key`、`hotkey` 发的 Cmd+C、Cmd+X、Cmd+V），只在本人已有 10 秒没用键盘鼠标时发出。读的是 macOS 记录的硬件键鼠事件（按键、修饰键、移动、按下、拖动、滚轮）；辅助程序自己的后台点击不算本人，前台点击和按键由 Shifu 记在 `<computer home>/foreground-input.json`，同样不算本人。没到 10 秒时等本人停手：默认最多等 90 秒，可用 `--idle-wait-ms` 设为 0–600000 毫秒（只给 `--timeout-ms` 时按它）；这样本人正在打字时，请求通常等到下一次停顿就执行，而不是被拒绝。等满仍不空闲才返回 `ok:false`、`error.code: user_active`，请求没有发出，`result.foregroundGate` 给出空闲秒数，`result.recovery.nextStep` 为 `use_background_or_wait`。成功的请求同样带 `result.foregroundGate`。
 
 **本人打字时暂停：** 改变屏幕的动作（`click`、`set-value`、`type-text`、`paste-text`、`press-key`、`hotkey`、`scroll`、`drag`、`perform-secondary-action`）发出之前，CLI 先问辅助程序本人是不是正在目标应用里打字（`typingState`，只读，只解析应用：目标应用在最前面、本人最近 3 秒内有按键；同一个硬件键盘时钟，按键和修饰键；辅助程序自己在前台实际发出的按键不算本人）。是就像空闲门槛一样等：等待上限与空闲门槛相同（默认 90 秒，`--idle-wait-ms` 可改，后台动作也可用；只给 `--timeout-ms` 时按它）。本人停手 3 秒，动作才发出，只发一次，带 `result.typingPause.waitedMs`；等满仍在打字就返回 `user_active`，`result.foregroundGate.reason` 为 `typing`，`result.recovery.nextStep` 为 `wait`，动作没有发出，动作记录里记一行。需要前台或剪贴板的请求已经要等本人 10 秒完全空闲，不再另问。动作发出以后不再等待、也不会自动重发：辅助程序在请求一到时、读完目标窗口后（`--restore-window` 已经把窗口提到前面时也一样）、查完整个窗口有没有密码框之后各看一次打字时钟，本人这期间又开始打字，就直接拒绝，返回 `user_active`（`reason: typing`），`result.recovery.nextStep` 为 `observe`：动作没有发出，目标可能已经因为打字变了，请重新观察再决定；这次读到的窗口不会替换调用方手里的快照。动作记录里记一行。目标是别的应用，或者本人没在打字，动作照常立即执行；读取从不等待。`shifu computer mcp` 的动作同样如此。等待期间每问一次之前都看停止开关：调用被接受后本人按过停止（即使又恢复了），等待就此结束，返回 `computer_stopped`，动作没有发出，动作记录里按这个动作记一行；目标是受保护的应用（`app_blocked` 等）时，第一次问就结束，同样只按动作记一行。MCP 客户端取消调用时等待立即结束，动作不会发出；按 MCP 的约定，被取消的调用不会收到回复。旧辅助程序不回答这个问题，动作照常发出，也不做发出前的检查。
 
@@ -261,9 +302,9 @@ SHIFU_COMPUTER_HELPER=/absolute/candidate/helper \
 
 ## 停止、记录和不让 Agent 碰的窗口
 
-**一键停止：** `shifu computer stop-all` 让所有 Agent 立刻停手：此后改变屏幕的请求（`click`、`set-value`、`type-text`、`paste-text`、`press-key`、`hotkey`、`scroll`、`drag`、`perform-secondary-action`）和占用前台的读取（`--restore-window`、`--foreground-fallback`、`--keep-foreground`）都返回 `ok:false`、`error.code: computer_stopped`，`result.recovery.nextStep` 为 `stop`；后台读取照常。任何人都能停（不需要令牌或安装辅助程序），桌面应用写同一个文件也能停。停止期间 `shifu computer permissions` 也被拒绝。恢复只由本人：桌面应用里的恢复按钮，或本人在自己的终端运行 `shifu computer resume`，由 macOS 用触控 ID 或密码确认本人；在 Shifu 对话（或它留下的子进程）里运行会在弹出任何对话框之前被拒绝。原来的 `shifu computer stop` 不变，只是结束转接进程。
+**一键停止：** `shifu computer stop-all` 让所有 Agent 立刻停手：此后改变屏幕的请求（`click`、`set-value`、`type-text`、`paste-text`、`press-key`、`hotkey`、`scroll`、`drag`、`perform-secondary-action`）和占用前台的读取（`--restore-window`、`--foreground-fallback`、`--keep-foreground`）都返回 `ok:false`、`error.code: computer_stopped`，`result.recovery.nextStep` 为 `stop`。停止同时收回所有授权，之后读取也返回 `grant_revoked`，恢复后每个任务要重新申请。任何人都能停（不需要令牌或安装辅助程序），桌面应用写同一个文件也能停。停止期间 `shifu computer permissions` 也被拒绝。恢复只由本人：桌面应用里的恢复按钮，或本人在自己的终端运行 `shifu computer resume`，由 macOS 用触控 ID 或密码确认本人；在 Shifu 对话（或它留下的子进程）里运行会在弹出任何对话框之前被拒绝。原来的 `shifu computer stop` 不变，只是结束转接进程。
 
-开关是 `control.json`：`{"v":1,"stopped":false,"stoppedAt":null,"stopGeneration":0,"overlay":true}`。它和动作记录固定放在系统给出的用户目录下的 `~/.shifu/computer/`（不跟 `$HOME`，也不跟 `SHIFU_COMPUTER_HOME`），所以每个转接进程看到同一个开关、写同一份记录；只有测试构建会换位置（单元测试用临时目录；调试构建另认 `SHIFU_COMPUTER_TEST_FIXED_HOME`，供集成测试和验证脚本使用，发布版忽略它）。写入都是先写临时文件再改名，读改写期间持有同目录 `control.lock` 的独占锁。每次停止 `stopGeneration` 加一。CLI 在请求开始时（等本人空闲之前）记下这个数，之后每一步都带着它；转接进程在把每一步交给辅助程序之前重新读开关，停着或数变了就拒绝，所以等空闲期间被停的请求即使随后又恢复也不会再执行。停着的时候发出的改变屏幕的请求不等本人空闲，直接被拒绝（只记录，不会再交给辅助程序，即使随后恢复）。分多步的动作（按页滚动、拖动的每一段移动、逐字合成输入的每个字、双击和三击的每一下）由辅助程序在两步之间再读一次开关（只有确认文件不存在才算没停过，读不了一律按已停止），停了就松开按住的鼠标键并返回 `computer_stopped`，前面几步可能已经生效，先重新观察。开关文件读不出来时按已停止处理。CLI 发给转接进程的改变屏幕或占用前台的请求必须带 `stopGeneration`，不带的（来自旧版 shifu 命令）返回 `client_outdated`，只记录不执行。点击读窗口时一律不拉到前台；读完之后、拉到前台之前（前台点击只拉一次）和执行点击（含辅助功能的按下动作）之前各再读一次开关。前台点击拉窗口之前和点击之前都确认屏幕上没有密码或同意提示，拉到前台之后按同一窗口号重新读一遍（含登录检查和新位置），窗口变了或激活时弹出了密码框就拒绝；双击和三击每按一下之前、前台拖动移动鼠标和按下之前也再查一次提示；按控件序号的辅助功能点击在目标应用答完支持哪些动作之后、执行动作之前才做最后一次开关和提示检查。CLI 因辅助程序缺少某项能力而在本地拒绝的请求（如按控件序号的 `type-text`）按请求的动作种类记录一次。后台拖动在按下鼠标之前就把所有事件（含中途松开）准备好，任何退出都恰好松开一次。`permissions` 开始时已停止就直接拒绝（之后恢复也不算），否则在安装辅助程序之前和打开权限窗口之前各查一次开关和代数，安装期间被停（即使随后恢复）就不打开窗口。开关文件里 `stopped` 写坏了但 `stopGeneration` 还能读时，本人 `resume` 可以修好它，代数保持不变。`resume` 只解除本人确认时看到的那次停止：确认对话框打开期间又有人停止，就不恢复，需要再确认一次。旧版 Shifu 留下的转接进程不认开关也不写记录：CLI 每次先问转接进程的版本，旧的就先停掉再起新的；新辅助程序也只接受当前转接进程检查过的输入，旧转接进程转来的一律拒绝；前台拖动按住鼠标期间，每一段移动和最后松开之前都在下一个落点（含终点）确认目标窗口仍是接收者、没有弹出密码或同意提示，否则就地松开并报告拖动可能已经生效；逐字输入时每个字之前都确认目标窗口（不只是目标应用）仍是接收按键的窗口（后台输入时：应用原本在前台或途中被本人切到前台，就要求它的焦点窗口仍是目标）、没有弹出密码或同意提示、焦点不在密码框；辅助程序太旧（握手里没有 `supports.safety`）时，它也不会拒绝读取 Shifu 和密码库，所以转接进程除握手外一律拒绝（`feature_unsupported`），重新安装辅助程序即可。停止时还会撤销所有授权（授权在后续版本加入，现在这一步什么也不做）。
+开关是 `control.json`：`{"v":1,"stopped":false,"stoppedAt":null,"stopGeneration":0,"overlay":true}`。它和动作记录固定放在系统给出的用户目录下的 `~/.shifu/computer/`（不跟 `$HOME`，也不跟 `SHIFU_COMPUTER_HOME`），所以每个转接进程看到同一个开关、写同一份记录；只有测试构建会换位置（单元测试用临时目录；调试构建另认 `SHIFU_COMPUTER_TEST_FIXED_HOME`，供集成测试和验证脚本使用，发布版忽略它）。写入都是先写临时文件再改名，读改写期间持有同目录 `control.lock` 的独占锁。每次停止 `stopGeneration` 加一。CLI 在请求开始时（等本人空闲之前）记下这个数，之后每一步都带着它；转接进程在把每一步交给辅助程序之前重新读开关，停着或数变了就拒绝，所以等空闲期间被停的请求即使随后又恢复也不会再执行。停着的时候发出的改变屏幕的请求不等本人空闲，直接被拒绝（只记录，不会再交给辅助程序，即使随后恢复）。分多步的动作（按页滚动、拖动的每一段移动、逐字合成输入的每个字、双击和三击的每一下）由辅助程序在两步之间再读一次开关（只有确认文件不存在才算没停过，读不了一律按已停止），停了就松开按住的鼠标键并返回 `computer_stopped`，前面几步可能已经生效，先重新观察。开关文件读不出来时按已停止处理。CLI 发给转接进程的改变屏幕或占用前台的请求必须带 `stopGeneration`，不带的（来自旧版 shifu 命令）返回 `client_outdated`，只记录不执行。点击读窗口时一律不拉到前台；读完之后、拉到前台之前（前台点击只拉一次）和执行点击（含辅助功能的按下动作）之前各再读一次开关。前台点击拉窗口之前和点击之前都确认屏幕上没有密码或同意提示，拉到前台之后按同一窗口号重新读一遍（含登录检查和新位置），窗口变了或激活时弹出了密码框就拒绝；双击和三击每按一下之前、前台拖动移动鼠标和按下之前也再查一次提示；按控件序号的辅助功能点击在目标应用答完支持哪些动作之后、执行动作之前才做最后一次开关和提示检查。CLI 因辅助程序缺少某项能力而在本地拒绝的请求（如按控件序号的 `type-text`）按请求的动作种类记录一次。后台拖动在按下鼠标之前就把所有事件（含中途松开）准备好，任何退出都恰好松开一次。`permissions` 开始时已停止就直接拒绝（之后恢复也不算），否则在安装辅助程序之前和打开权限窗口之前各查一次开关和代数，安装期间被停（即使随后恢复）就不打开窗口。开关文件里 `stopped` 写坏了但 `stopGeneration` 还能读时，本人 `resume` 可以修好它，代数保持不变。`resume` 只解除本人确认时看到的那次停止：确认对话框打开期间又有人停止，就不恢复，需要再确认一次。旧版 Shifu 留下的转接进程不认开关也不写记录：CLI 每次先问转接进程的版本，旧的就先停掉再起新的；新辅助程序也只接受当前转接进程检查过的输入，旧转接进程转来的一律拒绝；前台拖动按住鼠标期间，每一段移动和最后松开之前都在下一个落点（含终点）确认目标窗口仍是接收者、没有弹出密码或同意提示，否则就地松开并报告拖动可能已经生效；逐字输入时每个字之前都确认目标窗口（不只是目标应用）仍是接收按键的窗口（后台输入时：应用原本在前台或途中被本人切到前台，就要求它的焦点窗口仍是目标）、没有弹出密码或同意提示、焦点不在密码框；辅助程序太旧（握手里没有 `supports.safety`）时，它也不会拒绝读取 Shifu 和密码库，所以转接进程除握手外一律拒绝（`feature_unsupported`），重新安装辅助程序即可。停止时先改开关（代数加一，旧授权立刻作废），再给每份授权写上 `revokedAt`。授权在同一处、每一步之前检查（见[先申请授权](#先申请授权)）；辅助程序还要求每个请求带转接进程写入的授权范围（`grantScope`），按它解析应用、过滤列表和截图，没有的（旧转接进程）一律拒绝（`grant_required`）。握手里没有 `supports.safety.grantScope` 的旧辅助程序同样除握手外一律拒绝。
 
 **动作记录：** 转接进程把每个改变屏幕的请求和每次拒绝追加到 `~/.shifu/computer/actions/<UTC 日期>.jsonl`，一行一条：`{"v":1,"id","at","conversation","task","app","bundleId","windowId","kind","summary","ok","verification","point":{"x","y","display"}|null,"before","after","error"}`。读取不记录。`conversation` 是 `SHIFU_ID`（没有时用 `--session`），`task` 是这个对话所在的唯一任务 ID，否则为 null；`at` 为 UTC 毫秒时间；`point` 是动作对准的屏幕坐标（点）和显示器序号，按投递时重新读到的窗口位置计算；`verification` 只记状态（如 `verified`、`unverified`），`error` 只记 `{"code"}`。`summary` 是给人看的短句（`click "Save"`、`type 12 characters into text field #3`），从不包含输入、粘贴或设置的文字，只记长度；按字符键（含 Shift/Option 组合和 Space）和粘贴快捷键（Cmd+V，以及把剪下的文字插回来的 Control+Y）也算输入文字，只写 `press a character key`、`paste with a shortcut`。`before`、`after` 是 `actions/shots/` 里的截图文件名或 null：只存调用方本来就收到的截图（同一对话、同一任务、同一 `--session` 对这个窗口最近两分钟内的读取，和动作回执里的截图；共用 `--session` 的另一个对话看到的不算），不额外截屏；截图（包括动作记录里取自先前读取的 before 图）要等 CLI 确认已把截图存进自己的截图目录、并把结果完整写到标准输出才保留（CLI 写完后回一行确认，5 秒内没有确认按没送到处理；带等待条件、没有立刻满足的动作因此不留 before 图）；回执没送到调用方（CLI 中途断开或存图失败）时，动作照样记一行，但 `before` 和 `after` 都不存，这次截图也不当作下一个动作的 `before`；`--wait-for` 等待期间的中间轮询和带等待的动作回执里的截图，调用方不一定收到，既不存成 `after`，也不当作下一个动作的 `before`；拒绝和输入文字的动作一律不存图，控件树差量也不存。每行用一次 O_APPEND 写入并持有 `actions/actions.lock` 的独占锁，多个转接进程同时写也不会混行。转接进程启动时删除 14 天前的记录和截图。目录 0700、文件 0600。
 
@@ -292,7 +333,7 @@ agent 操作这台 Mac 时，Shifu 桌面 App 能看到是谁、在哪个应用�
   - 停止没能写下开关文件时（例如没有写权限）：任务条上的标记变红，写「没能停止」，面板写明原因；用快捷键按的还会发一条系统通知（不抢焦点，点它打开面板）。这时再按一次，或在终端运行 `shifu computer stop-all`。
   - 停下以后：任务条上的小球变灰，写「电脑操作已停止」，不管看哪个任务都在；菜单项写「电脑操作（已停止）…」。所有改变屏幕的请求会被拒绝（`computer_stopped`），之前批准过的权限全部收回，**恢复**以后每个任务要重新申请。恢复只能由本人在面板里点，或用 `shifu computer resume`（需要本人确认）；面板的恢复会带上它看到的是第几次停止，期间又停过一次就不恢复。
   - **屏幕上显示 agent 光标**开关（写入 `control.json` 的 `overlay`）。
-  - **待批准**：agent 申请使用某些应用时在这里批准（后续版本），现在是空的。
+  - **待批准**：agent 用 `shifu computer request` 申请的授权，每个一张卡片（对话、应用、前台与否、时长、理由），点「批准」或「拒绝」；停止期间只能拒绝。有请求在等时，任务条上出现琥珀色的「N 个请求待批准」，菜单项写「电脑操作（N 个待批准）…」。
   - **记录**：按对话分组，最近的在上面；每一步有时间、动作说明（如 `click "Save"`，输入只记长度）、应用、结果标记（已核对 / 未核对 / 失败 / 已拒绝），被拒绝的一步用琥珀色斜纹框标出，并用一句话说明原因（如「你按了停止」「登录窗口，由你来登录」「不知道键盘焦点在哪」），鼠标停在上面可看到错误码。有截图的步骤显示操作前后的缩略图（只有一张就只显示那张，没有就不显示），点开看大图。每个对话先显示最近 30 步，点「显示更早的 … 步」每次再多 30 步；只读最近两天文件末尾的最多 400 步；读不了的行会跳过并在末尾注明。
 - 这些都只读写固定位置 `~/.shifu/computer/`（和转接进程用同一个函数算出：系统登记的用户目录，不看 `$HOME` 或 `SHIFU_COMPUTER_HOME`；只有调试构建认 `SHIFU_COMPUTER_TEST_FIXED_HOME`）：`actions/<日期>.jsonl`、`actions/shots/`、`control.json`（改之前锁住同目录的 `control.lock`，每次停止都把 `stopGeneration` 加一）和 `grants/`。截图只按 `actions/shots/` 里的文件名读取，不跟随链接。
 - `control.json` 读不了，或不符合 relay 的要求（`stopped` 不是 true/false，`stopGeneration` 不是整数，超过 64 KB，例如空的 `{}`）时，和 relay 一样按**已停止**处理（面板直接用转接进程的读取函数判断）。这时面板只给「停止电脑操作」按钮，按下会把文件重写成有效的（保留其他字段），之后才能恢复；切换光标或恢复都不会用默认值覆盖它。

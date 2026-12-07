@@ -352,3 +352,5 @@ export const computerControlSet = (change: { stopped?: boolean; overlay?: boolea
   invoke<WatchSnapshot>("computer_control_set", change);
 /** A screenshot of the record (`actions/shots/<name>`), as bytes. */
 export const computerShot = (name: string) => invoke<ArrayBuffer>("computer_shot", { name });
+/** The person's answer to an agent's request for apps (PR D): approve writes its grant, deny drops it. */
+export const computerGrantAnswer = (id: string, approve: boolean) => invoke<WatchSnapshot>("computer_grant_answer", { id, approve });

@@ -8,10 +8,149 @@ mod runtime;
 /// Public for the desktop app, which reads and writes the same switch and record (and its tests run this relay).
 #[cfg(target_os = "macos")]
 pub mod record;
+/// Per-task grants; the desktop app approves through these functions.
+#[cfg(target_os = "macos")]
+pub mod grants;
 mod guide;
 mod mcp;
 mod observation;
 pub(crate) mod foreground;
+
+/// The environment variable that holds a conversation's computer-use launch secret.
+pub const LAUNCH_TOKEN_ENV: &str = "SHIFU_COMPUTER_TOKEN";
+
+/// The internal subcommand that starts an agent with its launch secret: `shifu _with-token <id> <launch>`.
+pub const WITH_TOKEN: &str = "_with-token";
+
+/// Where the one-shot launch secrets wait for their agent: `<home>/launch-tokens`, 0700.
+fn launch_token_dir(home: &std::path::Path) -> std::path::PathBuf { home.join("launch-tokens") }
+
+/// `launch` (a shell command, as tmux runs it) wrapped so the agent starts with a fresh launch secret in its own
+/// environment: the secret goes into a one-shot private file that `shifu _with-token` reads and deletes before it
+/// runs `launch` with `SHIFU_COMPUTER_TOKEN` set. It never passes through tmux (not its session or global
+/// environment, not an argument: the command names only the file's generated ID), so only the agent and what it
+/// starts have it, not other panes. Returns the command and the file, which the caller deletes if the launch fails;
+/// when no secret could be made, `launch` as it is (that conversation simply cannot ask for a grant).
+///
+/// The secret's hash is registered as the launch of `conversation` (titled `title`) in this Shifu home
+/// (`grants::register_launch`): who the token is, and which task it asks and is checked in, come from that record.
+pub fn with_launch_token(shifu: &str, launch: &str, conversation: &str, title: Option<&str>) -> (String, Option<std::path::PathBuf>) {
+    let home = crate::agent::shifu_home();
+    let home = std::path::absolute(&home).unwrap_or(home);
+    #[cfg(target_os = "macos")]
+    let fixed = launch_registry(&home);
+    #[cfg(not(target_os = "macos"))]
+    let fixed: Option<std::path::PathBuf> = None;
+    with_launch_token_in(&home, fixed.as_deref(), shifu, launch, conversation, title)
+}
+
+/// Where launches of agents of Shifu home `home` are registered: the computer folder (`record::fixed_dir`). A test's
+/// temporary home never reaches the person's: a debug build keeps a computer folder beside it, and a release build
+/// (which honours no test override) registers nothing for it, so such an agent's requests are refused.
+#[cfg(target_os = "macos")]
+fn launch_registry(home: &std::path::Path) -> Option<std::path::PathBuf> {
+    if !cfg!(debug_assertions) && !cfg!(test) && record::temporary(home) { return None; }
+    record::fixed_dir().ok()
+}
+
+/// The conversation `name` of this Shifu home ended: Shifu forgets its launches, so its token stands for no one.
+pub fn forget_launch(name: &str) {
+    #[cfg(target_os = "macos")]
+    {
+        let home = crate::agent::shifu_home();
+        let home = std::path::absolute(&home).unwrap_or(home);
+        if let Some(fixed) = launch_registry(&home) { grants::forget_launches(&fixed, &home, name, std::time::SystemTime::now()); }
+    }
+    #[cfg(not(target_os = "macos"))]
+    let _ = name;
+}
+
+/// `with_launch_token` for an agent of Shifu home `home`, its launch registered in computer-use folder `fixed`.
+fn with_launch_token_in(home: &std::path::Path, fixed: Option<&std::path::Path>, shifu: &str, launch: &str, conversation: &str,
+    title: Option<&str>) -> (String, Option<std::path::PathBuf>) {
+    let Some((id, file, token)) = write_launch_token(home) else { return (launch.to_string(), None) };
+    // Without the record the token stands for no one: the agent's requests are refused, nothing else changes.
+    #[cfg(target_os = "macos")]
+    if let Some(fixed) = fixed { let _ = grants::register_launch(fixed, &token, home, conversation, title, std::time::SystemTime::now()); }
+    #[cfg(not(target_os = "macos"))]
+    let _ = (fixed, conversation, title, &token);
+    (format!("{} {WITH_TOKEN} {id} {}", crate::launch::sh_quote(shifu), crate::launch::sh_quote(launch)), Some(file))
+}
+
+/// A launch secret file's ID: 16 lowercase hex digits, as `write_launch_token` makes them.
+fn launch_token_id(id: &str) -> bool { id.len() == 16 && id.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) }
+
+/// Writes a fresh secret to a new 0600 file in the launch-token folder; its ID, path and the secret.
+fn write_launch_token(home: &std::path::Path) -> Option<(String, std::path::PathBuf, String)> {
+    use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
+    let mut random = [0u8; 40];
+    std::fs::File::open("/dev/urandom").and_then(|mut f| f.read_exact(&mut random)).ok()?;
+    let hex = |bytes: &[u8]| bytes.iter().map(|b| format!("{b:02x}")).collect::<String>();
+    let dir = launch_token_dir(home);
+    std::fs::DirBuilder::new().recursive(true).mode(0o700).create(&dir).ok()?;
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).ok()?;
+    let id = hex(&random[32..]);
+    let file = dir.join(&id);
+    let mut out = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).custom_flags(libc::O_NOFOLLOW).open(&file).ok()?;
+    let token = hex(&random[..32]);
+    std::io::Write::write_all(&mut out, token.as_bytes()).ok()?;
+    Some((id, file, token))
+}
+
+/// Takes the launch secret `id` from `home`'s launch-token folder: reads it and deletes that one file. Only a
+/// generated ID is accepted, resolved inside the folder (which must be this user's, 0700, not a link); the file must
+/// be a regular file of this user's, 0600, one link, not a link itself, holding 64 hex digits, and is deleted only
+/// if it is still the file that was read. Anything else is refused and nothing is deleted. `Ok(None)` when there is
+/// no such file (already taken, or another Shifu home).
+fn take_launch_token(home: &std::path::Path, id: &str) -> Result<Option<String>, String> {
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+    if !launch_token_id(id) { return Err(format!("not a launch token ID: {id:?}")); }
+    let me = unsafe { libc::geteuid() };
+    let dir = launch_token_dir(home);
+    let folder = match std::fs::symlink_metadata(&dir) {
+        Ok(m) => m,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(format!("{}: {e}", dir.display())),
+    };
+    if !folder.is_dir() || folder.uid() != me || folder.mode() & 0o077 != 0 {
+        return Err(format!("{} is not a private folder of this user's", dir.display()));
+    }
+    let path = dir.join(id);
+    let mut file = match std::fs::OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK).open(&path) {
+        Ok(f) => f,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(format!("{}: {e}", path.display())),
+    };
+    let opened = file.metadata().map_err(|e| e.to_string())?;
+    if !opened.is_file() || opened.uid() != me || opened.mode() & 0o777 != 0o600 || opened.nlink() != 1 || opened.len() != 64 {
+        return Err(format!("{} is not a launch token", path.display()));
+    }
+    let mut token = String::new();
+    file.read_to_string(&mut token).map_err(|e| e.to_string())?;
+    if token.len() != 64 || !token.bytes().all(|b| b.is_ascii_hexdigit()) { return Err(format!("{} is not a launch token", path.display())); }
+    // Still the file that was read (nothing swapped in under the name since): then that one is deleted.
+    let now = std::fs::symlink_metadata(&path).map_err(|e| e.to_string())?;
+    if now.dev() != opened.dev() || now.ino() != opened.ino() { return Err(format!("{} changed while it was read", path.display())); }
+    std::fs::remove_file(&path).map_err(|e| e.to_string())?;
+    Ok(Some(token))
+}
+
+/// `shifu _with-token <id> <launch>`: takes the launch secret `id` (`take_launch_token`), then replaces this process
+/// with the person's shell running `launch`, the secret in its environment. A secret that is not there (another Shifu
+/// home) starts the agent without one; anything that is not a launch secret of this user's refuses to start.
+pub fn run_with_token(args: &[String]) -> Result<(), String> {
+    use std::os::unix::process::CommandExt;
+    let [id, launch] = args else { return Err(format!("usage: shifu {WITH_TOKEN} <id> <command>")) };
+    let token = take_launch_token(&crate::agent::shifu_home(), id)?;
+    let shell = std::env::var("SHELL").ok().filter(|s| s.starts_with('/')).unwrap_or_else(|| "/bin/sh".into());
+    let mut command = std::process::Command::new(shell);
+    command.arg("-c").arg(launch);
+    match token {
+        Some(token) => { command.env(LAUNCH_TOKEN_ENV, token); }
+        None => { command.env_remove(LAUNCH_TOKEN_ENV); }
+    }
+    Err(command.exec().to_string())
+}
 
 pub const HELP: &str = "shifu computer — 操作本机窗口，不依赖 Orca
 
@@ -21,16 +160,20 @@ pub const HELP: &str = "shifu computer — 操作本机窗口，不依赖 Orca
   install                       把 Shifu 自带的辅助程序装到 ~/Applications（首次操作时也会自动装）
   capabilities / list-apps / permissions / stop
   stop-all                      让所有 Agent 停止改变屏幕（任何人可用）；resume 由本人恢复，macOS 确认本人
+  request --app <bundle-id>[,…] [--foreground] [--for 2h] --reason <为什么>
+                                申请操作这些应用，由本人在 Shifu 桌面应用里批准（最长 24h）；
+                                授权绑定 Shifu 启动 Agent 时给的令牌 SHIFU_COMPUTER_TOKEN
+  revoke [--conversation <名字> | --all]   收回授权（任何人可用）；不加选项收回自己令牌的
   list-windows --app <bundle-id|pid:PID|应用名>
   get-app-state --app <应用> [--window-id ID] [--no-screenshot]
     [--match 文字] [--role 类型[,类型]] [--within 控件索引] [--ancestors] [--limit 数量] [--wait-for 控件文字] [--wait-for-gone 控件文字] [--timeout-ms 5000]
     [--wait-for-enabled 控件文字] [--wait-for-window 窗口标题]
     [--screenshot-format png|jpeg] [--screenshot-scale 比例] [--screenshot-max-edge 像素]
     [--foreground-fallback]
-  get-desktop-state [--display ID] [--no-screenshot] [截图选项]   各显示器、前台应用和在屏窗口（不含密码管理器；显示器截图暂未开放）
+  get-desktop-state [--display ID] [--no-screenshot] [截图选项]   各显示器、前台应用和授权应用的在屏窗口；截图只拍授权应用
   zoom --app <应用> --window-id ID --x X --y Y --width 宽 --height 高 [--screenshot-format png|jpeg]
                                 窗口局部点的区域，按原生分辨率裁图
-  zoom --display ID --x X --y Y --width 宽 --height 高   显示器上的区域（暂未开放，返回 needs_grants）
+  zoom --display ID --x X --y Y --width 宽 --height 高   显示器上的区域（只含授权应用的窗口）
   click --app <应用> --element-index N
   click --app <应用> --x X --y Y [--capture-id 截图的 captureId]
   set-value --app <应用> --element-index N --value <文字>
@@ -39,6 +182,8 @@ pub const HELP: &str = "shifu computer — 操作本机窗口，不依赖 Orca
   scroll --app <应用> --element-index N --direction <up|down|left|right>
   drag --app <应用> --from-element-index N --to-element-index N
 
+先申请授权：没有本人批准的授权时，除 guide、capabilities、doctor、stop-all、resume、request、revoke 外一律拒绝（grant_required），
+连应用列表也看不到；授权只覆盖申请的应用，--foreground 才能占用前台。停止（Stop）会收回所有授权，恢复后要重新申请。
 所有操作返回 JSON；截图保存为本地文件。先读窗口再使用返回的控件索引。
 --snapshot-id 把控件索引绑定到读出它的那次快照（result.snapshot.id）；辅助程序手里的已不是那次快照时拒绝（observe_first）。
 --text-stdin / --value-stdin 从标准输入读文字。--session 指定独立操作上下文。
@@ -71,16 +216,20 @@ pub const HELP_EN: &str = "shifu computer — operate windows on this Mac, witho
   install                       install the helper Shifu ships into ~/Applications (also done on first use)
   capabilities / list-apps / permissions / stop
   stop-all                      stop every agent from changing the screen (anyone may); resume is the person's, confirmed by macOS
+  request --app <bundle-id>[,…] [--foreground] [--for 2h] --reason <why>
+                                ask to operate these apps; the person approves in the Shifu desktop app (24h at most);
+                                bound to the token Shifu gave the agent at start, SHIFU_COMPUTER_TOKEN
+  revoke [--conversation <name> | --all]   take grants back (anyone may); with neither, your token's own
   list-windows --app <bundle-id|pid:PID|app name>
   get-app-state --app <app> [--window-id ID] [--no-screenshot]
     [--match text] [--role type[,type]] [--within element-index] [--ancestors] [--limit count] [--wait-for element text] [--wait-for-gone element text] [--timeout-ms 5000]
     [--wait-for-enabled element text] [--wait-for-window window title]
     [--screenshot-format png|jpeg] [--screenshot-scale ratio] [--screenshot-max-edge pixels]
     [--foreground-fallback]
-  get-desktop-state [--display ID] [--no-screenshot] [screenshot options]   displays, the frontmost app and on-screen windows (password managers left out; display screenshots are not open yet)
+  get-desktop-state [--display ID] [--no-screenshot] [screenshot options]   displays, the frontmost app and the granted apps' on-screen windows; the screenshot shows only granted apps
   zoom --app <app> --window-id ID --x X --y Y --width W --height H [--screenshot-format png|jpeg]
                                 a region in window points, cropped at native resolution
-  zoom --display ID --x X --y Y --width W --height H   a region of a display (not open yet: answers needs_grants)
+  zoom --display ID --x X --y Y --width W --height H   a region of a display (the granted apps' windows only)
   click --app <app> --element-index N
   click --app <app> --x X --y Y [--capture-id the screenshot's captureId]
   set-value --app <app> --element-index N --value <text>
@@ -89,6 +238,9 @@ pub const HELP_EN: &str = "shifu computer — operate windows on this Mac, witho
   scroll --app <app> --element-index N --direction <up|down|left|right>
   drag --app <app> --from-element-index N --to-element-index N
 
+Ask first: without a grant the person approved, everything but guide, capabilities, doctor, stop-all, resume, request and revoke
+is refused (grant_required), the app list included; a grant covers only the apps asked for, and the foreground only with --foreground.
+Stop takes every grant back; after Resume, ask again.
 Every action returns JSON; screenshots are saved as local files. Read the window first, then use the element indexes it returns.
 --snapshot-id binds element indexes to the snapshot they were read from (result.snapshot.id); the helper refuses (observe_first) once it no longer holds that snapshot.
 --text-stdin / --value-stdin read the text from standard input. --session picks a separate operation context.
@@ -143,6 +295,17 @@ pub fn run(args: &[String]) -> Result<(), String> {
             println!("{}", serde_json::to_string_pretty(&response).map_err(|e| e.to_string())?);
             return Ok(());
         }
+        if args[0] == "request" {
+            let response = ask_for_grant(&args[1..], grants::env_token())?;
+            println!("{}", serde_json::to_string_pretty(&response).map_err(|e| e.to_string())?);
+            if response["ok"] == false { return Err(crate::lang::tr("没有申请，原因见上方 error", "Nothing was asked; see error above").into()); }
+            return Ok(());
+        }
+        if args[0] == "revoke" {
+            let response = revoke(&args[1..])?;
+            println!("{}", serde_json::to_string_pretty(&response).map_err(|e| e.to_string())?);
+            return Ok(());
+        }
         if args[0] == "permissions" {
             if args.iter().any(|arg| arg == "--background-only") {
                 return Err(crate::lang::tr("--background-only 不会打开权限窗口；请由本人单独处理权限", "--background-only does not open the permissions window; the person should handle permissions separately").into());
@@ -150,9 +313,12 @@ pub fn run(args: &[String]) -> Result<(), String> {
             // The permission window is the way in to the screen: not while the person has stopped agents.
             let fixed = record::fixed_dir()?;
             let mut attempt = json!({"id":1,"method":"permissions","params":{}});
-            let stopped_at_start = attribute(&mut attempt, std::env::var("SHIFU_ID").ok().as_deref(), &crate::agent::shifu_home(), &fixed);
+            let stopped_at_start = attribute(&mut attempt, std::env::var("SHIFU_ID").ok().as_deref(), grants::env_token().as_deref(), &fixed);
             // At the start (a Resume after it does not help), before setup and again just before the window opens.
             permissions_start(&fixed, attempt.clone(), stopped_at_start)?;
+            // The permission window is the person's, as Resume is: macOS confirms the owner first (refused before any
+            // dialog in a conversation). The readiness panel's button runs this too and gets the same dialog.
+            crate::sign::confirm_owner(crate::lang::tr("打开 Shifu Computer Use 的权限窗口", "open the Shifu Computer Use permission window"))?;
             return runtime::permissions(|| permissions_allowed(&fixed, attempt));
         }
         let namespace = std::env::var("SHIFU_ID").unwrap_or_else(|_| "default".into());
@@ -160,9 +326,18 @@ pub fn run(args: &[String]) -> Result<(), String> {
         // Sampled before the request is parsed: --text-stdin and --value-stdin can block on a pipe across a Stop.
         let start = record::read_control(&fixed);
         let mut r = request(args, &namespace)?;
-        let stopped_at_start = attribute_with(&mut r, std::env::var("SHIFU_ID").ok().as_deref(), &crate::agent::shifu_home(), start);
+        let stopped_at_start = attribute_with(&mut r, std::env::var("SHIFU_ID").ok().as_deref(), grants::env_token().as_deref(), &fixed, start);
+        // The launch secret Shifu gave this conversation's process; a name alone (SHIFU_ID, --session) holds nothing.
+        if let Some(token) = grants::env_token() { r["grantTokens"] = json!([token]); }
+        let stopped_refusal = stopped_at_start && record::guarded(r["method"].as_str().unwrap_or(""), &r["params"]);
+        // Without a usable grant nothing is started: no relay, no helper, no idle wait. The relay checks again.
+        if !stopped_refusal && let Some(refusal) = grant_precheck(&r, &fixed, std::time::SystemTime::now()) {
+            let refusal = record::Relay::new(fixed.clone()).refuse_with(r, refusal);
+            println!("{}", serde_json::to_string_pretty(&refusal).map_err(|e| e.to_string())?);
+            return Err(crate::lang::tr("操作未完成，原因见上方 error", "The action did not complete; see error above").into());
+        }
         // A stopped guarded request is refused in this process: no relay is probed or replaced first.
-        if !(stopped_at_start && record::guarded(r["method"].as_str().unwrap_or(""), &r["params"])) {
+        if !stopped_refusal {
             runtime::ensure_current_relay()?;
         }
         let gate = foreground::Gate::from_environment(runtime::home()?)?;
@@ -174,6 +349,95 @@ pub fn run(args: &[String]) -> Result<(), String> {
     }
     #[cfg(not(target_os = "macos"))]
     Err(crate::lang::tr("computer use 目前只支持 macOS", "computer use only supports macOS for now").into())
+}
+
+/// `shifu computer request`: a request the person approves in the app, for the launch secret `token` this process
+/// was given (`SHIFU_COMPUTER_TOKEN`). Without one there is nothing a grant could be bound to: refused as
+/// `grant_needs_launch_token`.
+#[cfg(target_os = "macos")]
+fn ask_for_grant(args: &[String], token: Option<String>) -> Result<Value, String> {
+    grants::parse_ask(args)?;
+    let Some(token) = token else {
+        let message = crate::lang::tr("这个进程没有 Shifu 给的启动令牌（SHIFU_COMPUTER_TOKEN），授权无从绑定，没有申请。由 Shifu 启动或重启这个 Agent（旧对话在下次启动时拿到令牌），或改用 MCP 服务器 shifu computer mcp 的 request_access 工具",
+            "This process has no launch token from Shifu (SHIFU_COMPUTER_TOKEN), so a grant has nothing to bind to; nothing was asked. Start or restart the agent from Shifu (older conversations get one on their next start), or use the MCP server (shifu computer mcp) and its request_access tool");
+        return Ok(json!({"ok":false,"error":{"code":"grant_needs_launch_token","message":message},
+            "result":{"recovery":{"automaticRetry":false,"actionReported":false,"nextStep":"stop","message":message}}}));
+    };
+    file_request(&record::fixed_dir()?, args, &token, None)
+}
+
+/// Files a request (`shifu computer request`'s arguments) for `token`. Who asks, and the task the grant will hold
+/// in, come from the token's launch record (the Shifu home and conversation Shifu launched it as), never from a
+/// name or home the caller gives. `standalone` is an MCP connection's own token, which no launch stands behind: its
+/// card says so (named by the connection's session, when it gave one) and its grant holds in no particular task.
+/// The CLI and MCP's `request_access` both come here.
+#[cfg(target_os = "macos")]
+fn file_request(fixed: &std::path::Path, args: &[String], token: &str, standalone: Option<&str>) -> Result<Value, String> {
+    let (ask, _) = grants::parse_ask(args)?;
+    let now = std::time::SystemTime::now();
+    if let Some(session) = standalone {
+        let name = Some(session).filter(|n| crate::agent::is_safe_name(n) && n.len() <= 120).unwrap_or("mcp-client");
+        let me = grants::Caller { name: name.to_string(), key: name.to_string() };
+        return grants::request_with(fixed, &me, &grants::Card { launch: None, standalone: true }, token, None, &ask, now);
+    }
+    let Some(launch) = grants::launch_of(fixed, &grants::sha256_hex(token), now) else {
+        return Ok(grants::launch_unknown_refusal());
+    };
+    // The task the grant will hold in. When it cannot be told (the task list unreadable, or the conversation in two
+    // tasks), nothing is asked: a taskless grant would hold in any task.
+    let task = crate::sign::task_membership(&launch.home, &launch.conversation)
+        .map_err(|e| crate::trf!("看不出这个对话在哪个任务里（{e}），没有申请；稍后再试", "Cannot tell which task this conversation is in ({e}); nothing was asked. Try again shortly"))?;
+    grants::request_with(fixed, &launch.caller(), &grants::Card { launch: Some(&launch), standalone: false }, token, task.as_deref(), &ask, now)
+}
+
+/// `shifu computer revoke [--conversation <name> | --all]`: anyone may take grants back; with neither, the grant of
+/// this process's launch token.
+#[cfg(target_os = "macos")]
+fn revoke(args: &[String]) -> Result<Value, String> {
+    let (mut all, mut conversation) = (false, None);
+    let mut words = args.iter();
+    while let Some(flag) = words.next() {
+        match flag.as_str() {
+            "--json" => {}
+            "--all" => all = true,
+            "--conversation" => conversation = Some(words.next().ok_or_else(|| crate::trf!("{flag} 缺少值", "{flag} needs a value"))?.clone()),
+            // Accepted and ignored: the token, not the name, says whose grant it is.
+            "--session" => { words.next(); }
+            _ => return Err(crate::trf!("不认识的选项 {flag}", "Unknown option {flag}")),
+        }
+    }
+    if all && conversation.is_some() { return Err(crate::lang::tr("--all 和 --conversation 只能选一个", "Use either --all or --conversation, not both").into()); }
+    let own;
+    let which = if all { grants::Which::All } else if let Some(name) = conversation.as_deref() { grants::Which::Conversation(name) } else {
+        own = grants::env_token().map(|t| grants::sha256_hex(&t))
+            .ok_or(crate::lang::tr("说明撤销谁的授权：--conversation <名字> 或 --all", "Say whose grants to revoke: --conversation <name> or --all"))?;
+        grants::Which::Token(&own)
+    };
+    let revoked = grants::revoke(&record::fixed_dir()?, which, std::time::SystemTime::now())?;
+    Ok(json!({"ok":true,"result":{"revoked":revoked}}))
+}
+
+/// The grant check, in this process before anything is started: a request with no usable grant (or a foreground
+/// effect the grant does not cover) is refused here. The relay checks again just before dispatch.
+#[cfg(target_os = "macos")]
+fn grant_precheck(request: &Value, fixed: &std::path::Path, now: std::time::SystemTime) -> Option<Value> {
+    let method = request["method"].as_str().unwrap_or("");
+    // `capabilities` and `stop` (which ends this user's relay and helper) need no grant.
+    if matches!(method, "handshake" | "stop") { return None; }
+    // An unreadable switch is the relay's to refuse, as stopped.
+    let generation = record::read_control(fixed).ok()?.generation;
+    // A request accepted before a Stop that came since (an MCP call that waited, a read included): the Stop is why
+    // it does not run, as the relay would say, not the grant the Stop took back.
+    if request["stopGeneration"].as_u64().is_some_and(|g| g < generation) {
+        return Some(record::stopped_refusal(None));
+    }
+    let tokens: Vec<String> = request["grantTokens"].as_array().map(|all| all.iter().filter_map(|t| t.as_str().map(str::to_string)).collect()).unwrap_or_default();
+    let grant = match grants::find(fixed, &tokens, generation, now) {
+        Err(denial) => return Some(grants::denial_refusal(&denial)),
+        Ok(grant) => grant,
+    };
+    if let Err(refusal) = grants::check_task(fixed, &grant, now) { return Some(refusal); }
+    (record::needs_foreground_grant(method, &request["params"]) && !grant.foreground).then(grants::foreground_refusal)
 }
 
 /// Saves the response's screenshot, writes and flushes the response, and only then tells the relay whether the
@@ -194,16 +458,21 @@ fn hand_over(response: &mut Value, persist: impl FnOnce(&mut Value) -> bool, out
 /// observation loop sends carries the same fields; the relay strips them before the helper.
 #[cfg(target_os = "macos")]
 /// Returns whether the switch was off (or unreadable) when the request started: such a request is only refused.
-fn attribute(request: &mut Value, shifu_id: Option<&str>, shifu_home: &std::path::Path, control: &std::path::Path) -> bool {
-    attribute_with(request, shifu_id, shifu_home, record::read_control(control))
+fn attribute(request: &mut Value, shifu_id: Option<&str>, token: Option<&str>, control: &std::path::Path) -> bool {
+    attribute_with(request, shifu_id, token, control, record::read_control(control))
 }
 
-/// As `attribute`, with the switch as it was read when the command started.
+/// As `attribute`, with the switch as it was read when the command started. The conversation and its task come
+/// from the launch record of `token` when Shifu launched it, else the name is `SHIFU_ID` (in no task): for the record
+/// only, since the grant check reads the launch record itself.
 #[cfg(target_os = "macos")]
-fn attribute_with(request: &mut Value, shifu_id: Option<&str>, shifu_home: &std::path::Path, start: Result<record::Control, String>) -> bool {
-    if let Some(name) = shifu_id.filter(|n| crate::agent::is_safe_name(n)) {
+fn attribute_with(request: &mut Value, shifu_id: Option<&str>, token: Option<&str>, fixed: &std::path::Path, start: Result<record::Control, String>) -> bool {
+    let launch = token.and_then(|t| grants::launch_of(fixed, &grants::sha256_hex(t), std::time::SystemTime::now()));
+    if let Some(launch) = launch {
+        request["conversation"] = json!(launch.conversation);
+        if let Ok(Some(task)) = crate::sign::task_membership(&launch.home, &launch.conversation) { request["task"] = json!(task); }
+    } else if let Some(name) = shifu_id.filter(|n| crate::agent::is_safe_name(n)) {
         request["conversation"] = json!(name);
-        if let Some(task) = crate::sign::task_of(shifu_home, name) { request["task"] = json!(task); }
     }
     match start {
         Ok(state) => { request["stopGeneration"] = json!(state.generation); state.stopped }
@@ -387,6 +656,52 @@ pub fn request(args: &[String], namespace: &str) -> Result<Value, String> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_launch_token_is_taken_only_from_its_own_private_file() {
+        use std::os::unix::fs::PermissionsExt;
+        let home = std::env::temp_dir().join(format!("shifu-launch-ids-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&home);
+        std::fs::create_dir_all(&home).unwrap();
+        // Something of the person's that must never be touched.
+        let victim = home.join("notes.txt");
+        std::fs::write(&victim, "keep me").unwrap();
+        let (id, file, _) = write_launch_token(&home).unwrap();
+        assert!(launch_token_id(&id));
+        let wrapped = with_launch_token_in(&home, None, "/bin/shifu", "codex", "claude-a", None);
+        assert!(!wrapped.0.contains("launch-tokens"), "the command names an ID, not a path: {}", wrapped.0);
+        assert!(wrapped.0.starts_with("'/bin/shifu' _with-token "), "{}", wrapped.0);
+        let _ = std::fs::remove_file(wrapped.1.expect("a secret"));
+        // A path, a relative name or any other word is refused before anything is opened.
+        for bad in [victim.to_str().unwrap(), "../notes.txt", "notes.txt", "", "0123456789ABCDEF", "0123456789abcde", "0123456789abcdef0"] {
+            assert!(take_launch_token(&home, bad).is_err(), "{bad:?}");
+        }
+        // A link with a valid ID to the person's file, a file that is too open, or one with other contents: refused,
+        // and both stay.
+        let dir = launch_token_dir(&home);
+        std::os::unix::fs::symlink(&victim, dir.join("00000000000000aa")).unwrap();
+        assert!(take_launch_token(&home, "00000000000000aa").is_err());
+        std::fs::write(dir.join("00000000000000bb"), "a".repeat(64)).unwrap();
+        std::fs::set_permissions(dir.join("00000000000000bb"), std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(take_launch_token(&home, "00000000000000bb").is_err());
+        std::fs::write(dir.join("00000000000000cc"), "not a token").unwrap();
+        std::fs::set_permissions(dir.join("00000000000000cc"), std::fs::Permissions::from_mode(0o600)).unwrap();
+        assert!(take_launch_token(&home, "00000000000000cc").is_err());
+        assert_eq!(std::fs::read_to_string(&victim).unwrap(), "keep me");
+        for kept in ["00000000000000aa", "00000000000000bb", "00000000000000cc"] { assert!(dir.join(kept).symlink_metadata().is_ok(), "{kept}"); }
+        // The real one: read once and gone; a second take finds nothing.
+        let token = take_launch_token(&home, &id).unwrap().expect("the secret");
+        assert!(token.len() == 64 && token.bytes().all(|b| b.is_ascii_hexdigit()));
+        assert!(!file.exists());
+        assert_eq!(take_launch_token(&home, &id), Ok(None));
+        // A folder that is not private is not trusted.
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let (again, _, _) = write_launch_token(&home).unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(take_launch_token(&home, &again).is_err());
+        assert!(dir.join(&again).exists());
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
     use super::*;
     fn args(words: &[&str]) -> Vec<String> { words.iter().map(|s| s.to_string()).collect() }
 
@@ -409,7 +724,7 @@ mod tests {
             }),
         };
         let mut r = request(&args(&["click", "--app", "x", "--element-index", "1", "--restore-window"]), "a").unwrap();
-        let stopped_at_start = attribute(&mut r, None, &control, &control);
+        let stopped_at_start = attribute(&mut r, None, None, &control);
         assert!(stopped_at_start);
         // The person resumes before the request is dispatched: it still started while stopped.
         record::resume(&control, std::time::SystemTime::now(), |_| Ok(())).unwrap();
@@ -418,6 +733,54 @@ mod tests {
         assert!(!waited.get(), "it did not wait for the person");
         let day = std::fs::read_dir(control.join("actions")).unwrap().flatten().find(|e| e.path().extension().is_some_and(|x| x == "jsonl")).unwrap();
         assert!(std::fs::read_to_string(day.path()).unwrap().contains("computer_stopped"), "the refusal is recorded");
+        let _ = std::fs::remove_dir_all(&control);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn without_a_usable_grant_the_cli_refuses_before_starting_anything() {
+        let control = std::env::temp_dir().join(format!("shifu-precheck-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&control);
+        let now = std::time::SystemTime::now();
+        let read = request(&args(&["list-apps"]), "a").unwrap();
+        assert_eq!(grant_precheck(&read, &control, now).unwrap()["error"]["code"], "grant_required");
+        assert!(grant_precheck(&request(&args(&["capabilities"]), "a").unwrap(), &control, now).is_none(), "capabilities needs no grant");
+        assert!(grant_precheck(&request(&args(&["stop"]), "a").unwrap(), &control, now).is_none(), "stop needs no grant");
+        let me = grants::Caller { name: "a".into(), key: "a".into() };
+        let ask = grants::Ask { apps: vec!["com.apple.TextEdit".into()], foreground: false, duration: grants::DEFAULT_DURATION, reason: "x".into() };
+        let token = grants::sha256_hex("launch a");
+        let home = control.join("shifu-home");
+        grants::register_launch(&control, &token, &home, "a", None, now).unwrap();
+        let asked = grants::request(&control, &me, &token, None, &ask, now).unwrap();
+        grants::approve(&control, asked["result"]["requestId"].as_str().unwrap(), now).unwrap();
+        let tokens = json!([token]);
+        let mut read = read;
+        // The name alone (a second process with the same SHIFU_ID or --session) holds nothing.
+        read["conversation"] = json!("a");
+        assert_eq!(grant_precheck(&read, &control, now).unwrap()["error"]["code"], "grant_required");
+        read["grantTokens"] = tokens.clone();
+        assert!(grant_precheck(&read, &control, now).is_none());
+        // Its task, from the launch record, could not be told: refused, never taken for "in no task".
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::write(home.join("tasks.json"), "{ not json").unwrap();
+        assert_eq!(grant_precheck(&read, &control, now).unwrap()["error"]["code"], "task_unknown");
+        // Moved into a task the grant was not approved in.
+        std::fs::write(home.join("tasks.json"), r#"{"tasks":[{"id":"t-1","name":"One","agents":["a"]}]}"#).unwrap();
+        assert_eq!(grant_precheck(&read, &control, now).unwrap()["error"]["code"], "grant_scope");
+        std::fs::remove_file(home.join("tasks.json")).unwrap();
+        // A token Shifu no longer remembers launching stands for no one.
+        grants::forget_launches(&control, &home, "a", now);
+        assert_eq!(grant_precheck(&read, &control, now).unwrap()["error"]["code"], "grant_required");
+        grants::register_launch(&control, &token, &home, "a", None, now).unwrap();
+        assert!(grant_precheck(&read, &control, now).is_none());
+        // A clipboard shortcut is a foreground step.
+        let mut paste = request(&args(&["hotkey", "--app", "com.apple.TextEdit", "--key", "cmd+v"]), "a").unwrap();
+        paste["grantTokens"] = tokens.clone();
+        assert_eq!(grant_precheck(&paste, &control, now).unwrap()["error"]["code"], "grant_scope");
+        // A foreground request the grant does not cover is refused before any idle wait.
+        let mut fore = request(&args(&["click", "--app", "com.apple.TextEdit", "--element-index", "1", "--restore-window"]), "a").unwrap();
+        fore["grantTokens"] = tokens;
+        assert_eq!(grant_precheck(&fore, &control, now).unwrap()["error"]["code"], "grant_scope");
         let _ = std::fs::remove_dir_all(&control);
     }
 
@@ -451,7 +814,7 @@ mod tests {
             let control = std::env::temp_dir().join(format!("shifu-prepared-{current}-{}", std::process::id()));
             let _ = std::fs::remove_dir_all(&control);
             let mut r = request(&args(&["click", "--app", "x", "--x", "1", "--y", "1", "--wait-for-window", "Done", "--timeout-ms", "100"]), "a").unwrap();
-            assert!(!attribute(&mut r, None, &control, &control));
+            assert!(!attribute(&mut r, None, None, &control));
             record::stop_all(&control, std::time::SystemTime::now()).unwrap();
             record::resume(&control, std::time::SystemTime::now(), |_| Ok(())).unwrap();
             // With the typing question on, as outside tests (the person is not typing).
@@ -495,6 +858,33 @@ mod tests {
         }
     }
 
+    /// An action whose grant is gone by the time the relay sees its first preparing read (the handshake): refused
+    /// there, before the helper sees anything, and recorded once, by the CLI, as the action with its own app.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_grant_refusal_of_a_preparing_read_is_recorded_once_as_the_action() {
+        let control = std::env::temp_dir().join(format!("shifu-prepared-grant-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&control);
+        std::fs::create_dir_all(&control).unwrap();
+        let mut r = request(&args(&["click", "--app", "com.apple.TextEdit", "--x", "1", "--y", "1", "--wait-for-window", "Done", "--timeout-ms", "100"]), "a").unwrap();
+        assert!(!attribute(&mut r, Some("a"), None, &control));
+        // A token whose grant was never approved (or was revoked after the CLI's own check).
+        r["grantTokens"] = json!([grants::sha256_hex("launch a")]);
+        let gate = foreground::Gate { typing_wait: true, ..foreground::test_gate(foreground::Mode::WhenIdle, vec![f64::MAX]) };
+        let mut relay = record::Relay::new(control.clone());
+        relay.test_grant = None;
+        let response = dispatch(r, &gate, &control, false, |r, _| relay.handle(r, |f| panic!("{} reached the helper", f["method"]))).unwrap();
+        assert_eq!(response["error"]["code"], "grant_required", "{response}");
+        assert!(response.get("preparing").is_none());
+        let rows: Vec<Value> = std::fs::read_dir(control.join("actions")).map(|days| days.flatten()
+            .filter(|e| e.path().extension().is_some_and(|x| x == "jsonl"))
+            .flat_map(|e| std::fs::read_to_string(e.path()).unwrap().lines().map(|l| serde_json::from_str(l).unwrap()).collect::<Vec<Value>>())
+            .collect()).unwrap_or_default();
+        assert_eq!(rows.iter().map(|l| (l["kind"].clone(), l["app"].clone(), l["error"]["code"].clone())).collect::<Vec<_>>(),
+            [(json!("click"), json!("com.apple.TextEdit"), json!("grant_required"))]);
+        let _ = std::fs::remove_dir_all(&control);
+    }
+
     /// A foreground click on a protected app that first lists the app's windows: the relay refuses that read with
     /// the protection and leaves it to the CLI, which records the click once.
     #[cfg(target_os = "macos")]
@@ -506,7 +896,7 @@ mod tests {
         std::fs::create_dir_all(&control).unwrap();
         let mut r = request(&args(&["click", "--app", "com.1password.1password", "--x", "1", "--y", "1", "--restore-window",
             "--wait-for-window", "Done", "--timeout-ms", "100"]), "a").unwrap();
-        assert!(!attribute(&mut r, None, &control, &control));
+        assert!(!attribute(&mut r, None, None, &control));
         // Idle: admitted to the foreground, so no typing question.
         let gate = foreground::Gate { typing_wait: true, ..foreground::test_gate(foreground::Mode::WhenIdle, vec![100.0]) };
         let mut relay = record::Relay::new(control.clone());
@@ -555,7 +945,7 @@ mod tests {
         record::stop_all(&control, std::time::SystemTime::now()).unwrap();
         record::resume(&control, std::time::SystemTime::now(), |_| Ok(())).unwrap();
         let mut r = request(&args(&["type-text", "--app", "x", "--text", "late"]), "a").unwrap();
-        assert!(!attribute_with(&mut r, None, &control, start));
+        assert!(!attribute_with(&mut r, None, None, &control, start));
         let gate = foreground::test_gate(foreground::Mode::WhenIdle, vec![f64::MAX]);
         let mut relay = record::Relay::new(control.clone());
         let response = dispatch(r, &gate, &control, false, |r, _| relay.handle(r, |_| panic!("typed"))).unwrap();
@@ -570,7 +960,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&control);
         record::stop_all(&control, std::time::SystemTime::now()).unwrap();
         let mut attempt = json!({"id":1,"method":"permissions","params":{}});
-        let stopped_at_start = attribute(&mut attempt, None, &control, &control);
+        let stopped_at_start = attribute(&mut attempt, None, None, &control);
         assert!(stopped_at_start);
         // Resume between the first read and the next: it keeps the generation, so only the start state can tell.
         record::resume(&control, std::time::SystemTime::now(), |_| Ok(())).unwrap();
@@ -589,7 +979,7 @@ mod tests {
         let helper = control.join("Shifu Computer Use.app/Contents/MacOS/shifu-computer-use-macos");
         let open_with = |during_setup: &dyn Fn()| {
             let mut attempt = json!({"id":1,"method":"permissions","params":{}});
-            attribute(&mut attempt, None, &control, &control);
+            attribute(&mut attempt, None, None, &control);
             permissions_allowed(&control, attempt.clone()).unwrap();
             let opened = std::cell::Cell::new(false);
             // A fake installer: copying and verifying the helper takes a while, and the person stops agents meanwhile.
@@ -804,14 +1194,21 @@ mod tests {
         std::fs::create_dir_all(&home).unwrap();
         std::fs::write(home.join("tasks.json"), r#"{"tasks":[{"id":"task-1","name":"One","agents":["claude-a"]},{"id":"task-2","name":"Two","agents":["codex-b"]}]}"#).unwrap();
         record::stop_all(&control, std::time::SystemTime::now()).unwrap();
+        let token = grants::sha256_hex("launch claude-a");
+        grants::register_launch(&control, &token, &home, "claude-a", None, std::time::SystemTime::now()).unwrap();
+        // Who and which task come from the token's launch, whatever SHIFU_ID says.
         let mut r = request(&args(&["click", "--app", "x", "--element-index", "1"]), "claude-a").unwrap();
-        attribute(&mut r, Some("claude-a"), &home, &control);
+        attribute(&mut r, Some("codex-b"), Some(&token), &control);
         assert_eq!((&r["conversation"], &r["task"], &r["stopGeneration"]), (&json!("claude-a"), &json!("task-1"), &json!(1)));
+        // Without a launch, only the name is noted, in no task.
+        let mut named = request(&args(&["click", "--app", "x", "--element-index", "1"]), "codex-b").unwrap();
+        attribute(&mut named, Some("codex-b"), None, &control);
+        assert!(named["conversation"] == "codex-b" && named["task"].is_null());
         let mut outside = request(&args(&["click", "--app", "x", "--element-index", "1"]), "default").unwrap();
-        attribute(&mut outside, None, &home, &control);
+        attribute(&mut outside, None, None, &control);
         assert!(outside["conversation"].is_null() && outside["task"].is_null());
         let mut odd = request(&args(&["list-apps"]), "a").unwrap();
-        attribute(&mut odd, Some("../x"), &home, &control);
+        attribute(&mut odd, Some("../x"), None, &control);
         assert!(odd["conversation"].is_null(), "an unsafe name is not recorded");
         let _ = std::fs::remove_dir_all(&root);
     }

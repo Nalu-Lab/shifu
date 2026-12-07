@@ -64,7 +64,7 @@ const WINDOW_ID: Param = p("window_id", "--window-id", Kind::Integer, "Window ID
 const WINDOW_INDEX: Param = p("window_index", "--window-index", Kind::Integer, "Window position in list_windows order; instead of window_id.");
 const BACKGROUND_ONLY: Param = p("background_only", "--background-only", Kind::Flag, "Strict no-interruption mode: only reads and set_value on text fields are allowed; anything else is refused before it runs. Use it when the person asked not to be interrupted, and do not drop it to get around a refusal.");
 const ELEMENT_INDEX: Param = p("element_index", "--element-index", Kind::Integer, "Element index from the latest observation's treeText; pass that observation's snapshot.id as snapshot_id. Indexes go stale after the window changes: observe again rather than guess.");
-const CAPTURE_ID: Param = p("capture_id", "--capture-id", Kind::Text, "For a coordinate action: result.screenshot.captureId of the screenshot the point was read from (get_window_state, an action's observation, or zoom). Good once, within 60 s; if the window moved or something now covers the point, nothing is sent (stale_capture). A null captureId cannot be used: observe again. Background only, not with restore_window.");
+const CAPTURE_ID: Param = p("capture_id", "--capture-id", Kind::Text, "For a coordinate action: result.screenshot.captureId of the window screenshot the point was read from (get_window_state, an action's observation, or a window zoom). Good once, within 60 s; if the window moved or something now covers the point, nothing is sent (stale_capture). A null captureId cannot be used: observe again. A display screenshot's or display zoom's ID is for looking only (display_capture_not_actionable). Background only, not with restore_window.");
 const ELEMENT_FRAMES: Param = p("element_frames", "--element-frames", Kind::Flag, "Add result.snapshot.elementFrames: each element's box in this screenshot's pixels, [x,y,width,height], keyed by element index (space \"window\": no screenshot, window points). Use it to find an element in the image without scaling by hand.");
 const DISPLAY: Param = p("display", "--display", Kind::Integer, "Display ID from get_desktop_state's displays.");
 const ZOOM_X: Param = p("x", "--x", Kind::Signed, "Region's left edge in window-local points (may be left of the window; it is clipped).");
@@ -73,7 +73,7 @@ const WIDTH: Param = p("width", "--width", Kind::Positive, "Region width in poin
 const HEIGHT: Param = p("height", "--height", Kind::Positive, "Region height in points, more than 0.");
 const ZOOM_APP: Param = p("app", "--app", Kind::Text, "Target app, with window_id (bundle ID, pid:PID or name). Leave out with display.");
 const ZOOM_WINDOW_ID: Param = p("window_id", "--window-id", Kind::Integer, "Window ID from list_windows or get_desktop_state, with app. Leave out with display.");
-const ZOOM_DISPLAY: Param = p("display", "--display", Kind::Integer, "Instead of app and window_id: a display ID from get_desktop_state. Off for now (needs_grants).");
+const ZOOM_DISPLAY: Param = p("display", "--display", Kind::Integer, "Instead of app and window_id: a display ID from get_desktop_state. The image shows only the windows of the apps your grant covers.");
 const SNAPSHOT_ID: Param = p("snapshot_id", "--snapshot-id", Kind::Text, "Required with any element index: result.snapshot.id of the observation the index was read from. The helper refuses (observe_first) unless that is still its latest snapshot of the window.");
 const X: Param = p("x", "--x", Kind::Number, "Window-local x in points (screenshot pixels divided by scaleX).");
 const Y: Param = p("y", "--y", Kind::Number, "Window-local y in points (screenshot pixels divided by scaleY).");
@@ -128,7 +128,7 @@ impl Tool {
             all.extend(WAITS);
             all.extend(FOREGROUND);
         }
-        if self.command.is_some() && self.name != "capabilities" { all.push(&BACKGROUND_ONLY); }
+        if self.command.is_some() && !matches!(self.name, "capabilities" | "request_access") { all.push(&BACKGROUND_ONLY); }
         if self.indexed() { all.push(&SNAPSHOT_ID); }
         all
     }
@@ -228,6 +228,13 @@ fn tools() -> Vec<Tool> {
             "How to use these tools safely: choosing windows, element indexes, one action at a time, checking results, not interrupting the person. Read it once before the first action."),
         tool("doctor", None, true, false, vec![], &[],
             "Check that the Shifu Computer Use helper is installed and signed and whether Accessibility and Screen Recording are granted. Opens no permission prompt; nextStep says what the person needs to do."),
+        tool("request_access", Some("request"), false, false,
+            vec![const { &p("app", "--app", Kind::Text, "Bundle IDs of the apps to operate, comma separated, e.g. com.apple.TextEdit,com.apple.finder.") },
+                const { &p("reason", "--reason", Kind::Text, "Why, in a sentence the person reads on the approval card.") },
+                const { &p("foreground", "--foreground", Kind::Flag, "Also allow foreground steps (restore_window, keep_foreground, paste_text, copy/cut/paste shortcuts).") },
+                const { &p("for", "--for", Kind::Text, "How long, e.g. 30m or 2h; default 2h, at most 24h.") }],
+            &["app", "reason"],
+            "Ask the person for access to apps. Until they approve it in the Shifu desktop app every read and action is refused (grant_required); then this connection can read and operate only those apps. Tell the person you are waiting, and do not ask again meanwhile."),
         tool("capabilities", Some("capabilities"), true, false, vec![], &[],
             "What the installed helper supports on this Mac (actions, observation and input features)."),
         tool("list_apps", Some("list-apps"), true, false, vec![], &[],
@@ -240,13 +247,13 @@ fn tools() -> Vec<Tool> {
             "Read one window: its accessibility tree (treeText, one line per element with its index) and a screenshot, returned as an image. Filters narrow the tree and keep indexes; waits observe again until a condition holds. Read the window before acting and use the indexes it returns."),
         tool("get_desktop_state", Some("get-desktop-state"), true, false,
             vec![&DISPLAY, &NO_SCREENSHOT, &SCREENSHOT_FORMAT, &SCREENSHOT_SCALE, &SCREENSHOT_MAX_EDGE], &[],
-            "The whole desktop: displays (IDs, frames), the frontmost app and the on-screen windows of every app with their IDs; password managers and Shifu itself are left out. Display screenshots are off for now: result.screenshotStatus says needs_grants, so read one window with get_window_state or zoom for pixels."),
+            "The whole desktop: displays (IDs, frames), the frontmost app and the on-screen windows of every app with their IDs; password managers and Shifu itself are left out. Only the apps your grant covers are listed and in its screenshot, which comes back as an image; pass no_screenshot: true for the displays and windows alone. If result.screenshotStatus says needs_grants (an older relay or helper), read one window with get_window_state or zoom for pixels."),
         tool("zoom", Some("zoom"), true, false,
             vec![&ZOOM_APP, &ZOOM_WINDOW_ID, &ZOOM_DISPLAY, &ZOOM_X, &ZOOM_Y, &WIDTH, &HEIGHT, &SCREENSHOT_FORMAT],
             &["x", "y", "width", "height"],
             // The target is app and window_id, or display alone. Not in the schema: clients reject a tool whose input
             // schema has oneOf/anyOf at the top level, so the CLI's check refuses the other combinations.
-            "A region of one window at native resolution, returned as an image, for a detail too small to read. Give app and window_id (or display alone; not both). To turn its pixels back into window points: region.x + pixel_x / scaleX. Its result.screenshot.captureId can go with a coordinate click. A display region (display instead of app) is off for now and answers needs_grants."),
+            "A region of one window at native resolution, returned as an image, for a detail too small to read. Give app and window_id (or display alone; not both). To turn its pixels back into window points: region.x + pixel_x / scaleX. A window zoom's result.screenshot.captureId can go with a coordinate click; a display region's is for looking only. A display region (display instead of app) shows only the windows of the apps your grant covers."),
         tool("click", Some("click"), false, true,
             vec![&APP, &ELEMENT_INDEX, &X, &Y, &CAPTURE_ID,
                 const { &p("mouse_button", "--mouse-button", Kind::OneOf(&["left", "right", "middle"]), "Mouse button; default left. right on an element opens its menu.") },
@@ -293,7 +300,11 @@ const MCP_NOTE: &str = "这是 shifu computer 的 MCP 入口。工具对应同�
 const MCP_NOTE_EN: &str = "This is the MCP entry to shifu computer. Each tool is the subcommand of the same name (get_window_state is get-app-state), and its arguments are the options without -- and with underscores (--window-id is window_id). A screenshot comes back as an image with the result, and result.screenshot.path is still the saved file; when no image is attached, result.screenshot.inline says why, and you can open the path yourself. An action by element index needs snapshot_id: the result.snapshot.id of the reply the index was read from. This connection uses its own session: ";
 
 /// The CLI guide's screenshot lines and what replaces them here, where the image comes with the result.
-const GUIDE_FOR_MCP: [(&str, &str); 4] = [
+const GUIDE_FOR_MCP: [(&str, &str); 6] = [
+    ("  shifu computer request --app com.apple.TextEdit[,com.apple.finder] --reason \"<为什么要操作这些应用>\" [--foreground] [--for 2h]",
+     "  request_access（app: \"com.apple.TextEdit[,com.apple.finder]\"，reason: \"<为什么要操作这些应用>\"，可选 foreground: true、for: \"2h\"）；授权属于这个 MCP 连接"),
+    ("  shifu computer request --app com.apple.TextEdit[,com.apple.finder] --reason \"<why you need these apps>\" [--foreground] [--for 2h]",
+     "  request_access (app: \"com.apple.TextEdit[,com.apple.finder]\", reason: \"<why you need these apps>\", optional foreground: true, for: \"2h\"); the grant belongs to this MCP connection"),
     ("只需补截图时，使用 get-app-state --app <应用> --window-id <ID> --background-only，并打开返回的截图路径；",
      "只需补截图时，使用 get_window_state（app、window_id、background_only:true），截图随结果返回；"),
     ("截图保存在本地文件，响应的 result.screenshot.path 给出 screenshot 路径，而不是图片内容。\n调用 agent 必须用自己的图片读取工具打开该路径并查看截图；仅拿到路径不代表已经看过，本命令不会替 agent 打开图片。",
@@ -341,9 +352,11 @@ pub type Dispatch<'a> = dyn Fn(Value, &Value, &Gate, &mut dyn FnMut(Value, &dyn 
 pub type Accept = dyn Fn() -> Value + Send + Sync;
 
 /// `computer::dispatch` for this connection: the stop switch read when each call starts, the conversation for the
-/// record, and a relay from an older Shifu replaced first (`ensure`), unless the call is refused as stopped.
+/// record, the connection's grant `token` (the conversation's launch secret, or one this connection made for itself;
+/// without an approved grant for it every call is refused as the CLI refuses one, before any relay or helper starts),
+/// and a relay from an older Shifu replaced first (`ensure`), unless the call is refused as stopped or without a grant.
 #[cfg(target_os = "macos")]
-pub fn record_dispatch<'a>(fixed: std::path::PathBuf, shifu_id: Option<String>, ensure: Box<dyn Fn() -> Result<(), String> + 'a>) -> Box<Dispatch<'a>> {
+pub fn record_dispatch<'a>(fixed: std::path::PathBuf, shifu_id: Option<String>, token: String, ensure: Box<dyn Fn() -> Result<(), String> + 'a>) -> Box<Dispatch<'a>> {
     use super::record;
     Box::new(move |mut request, accepted, gate, call| {
         // The switch as it was when the call was accepted, for every request it sends (the handshake included).
@@ -352,8 +365,13 @@ pub fn record_dispatch<'a>(fixed: std::path::PathBuf, shifu_id: Option<String>, 
             v if v["error"].is_string() => Err(v["error"].as_str().unwrap_or("").to_string()),
             v => Ok(record::Control { stopped: v["stopped"] == true, stopped_at: v["stoppedAt"].clone(), generation: v["generation"].as_u64().unwrap_or(0) }),
         };
-        let stopped = super::attribute_with(&mut request, shifu_id.as_deref(), &crate::agent::shifu_home(), start);
-        if !(stopped && record::guarded(request["method"].as_str().unwrap_or(""), &request["params"])) { ensure()?; }
+        let stopped = super::attribute_with(&mut request, shifu_id.as_deref(), Some(&token), &fixed, start);
+        request["grantTokens"] = json!([token]);
+        let stopped_refusal = stopped && record::guarded(request["method"].as_str().unwrap_or(""), &request["params"]);
+        if !stopped_refusal && let Some(refusal) = super::grant_precheck(&request, &fixed, std::time::SystemTime::now()) {
+            return Ok(record::Relay::new(fixed.clone()).refuse_with(request, refusal));
+        }
+        if !stopped_refusal { ensure()?; }
         super::dispatch(request, gate, &fixed, stopped, |r: Value, before_write: &dyn Fn() -> Option<Value>| call(r, before_write))
     })
 }
@@ -372,6 +390,9 @@ pub fn read_accept(fixed: std::path::PathBuf) -> Arc<Accept> {
 fn plain_dispatch<'a>() -> Box<Dispatch<'a>> {
     Box::new(|request, _, gate, call| super::observation::execute_gated(request, gate, |r: Value, before_write: &dyn Fn() -> Option<Value>| call(r, before_write)))
 }
+
+/// Files a computer-use request from `shifu computer request`'s arguments (`request_access`).
+pub type FileRequest<'a> = dyn Fn(&[String]) -> Result<Value, String> + 'a;
 
 pub struct Server<'a> {
     /// The helper session in use; `rotate` replaces it.
@@ -394,6 +415,9 @@ pub struct Server<'a> {
     current: Option<String>,
     /// Reads the stop switch when a tool call is accepted (`Accept`).
     pub accept: Arc<Accept>,
+    /// Files a request for apps with this connection's token (`request_access`, given `shifu computer request`'s
+    /// arguments); `None` where there is nowhere to file it (tests).
+    pub request_access: Option<Box<FileRequest<'a>>>,
     /// The switch as the call being handled was accepted: every request it sends carries it.
     accepted: Value,
     /// Whether the relay may keep the screenshot of the call just handled: decided by `call_tool`, confirmed to the
@@ -602,7 +626,7 @@ impl<'a> Server<'a> {
     pub fn new(session: String, backend: Backend<'a>) -> Self {
         Self { base_session: session.clone(), session, rotations: 0, dispatched: false, batch_budget: MAX_PENDING_OUTPUT, output_budget: MAX_PENDING_OUTPUT,
             backend, tools: tools(), shared: Arc::default(), current: None,
-            accept: Arc::new(|| Value::Null), accepted: Value::Null, pending_ack: None }
+            accept: Arc::new(|| Value::Null), accepted: Value::Null, pending_ack: None, request_access: None }
     }
 
     /// Moves the connection to a fresh helper session. The helper keeps element snapshots per session, so after a
@@ -810,6 +834,14 @@ impl<'a> Server<'a> {
                 let text = format!("{}{}\n\n{}", crate::lang::tr(MCP_NOTE, MCP_NOTE_EN), self.session, mcp_guide(crate::lang::english()));
                 return json!({"content":[{"type":"text","text":text}],"isError":false});
             }
+            "request_access" => {
+                let args = match tool.cli_args(arguments) { Ok(args) => args, Err(e) => return json_result(&failure("invalid_arguments", &e), Vec::new()) };
+                let response = match &self.request_access {
+                    Some(file) => file(&args[1..]).unwrap_or_else(|e| failure("invalid_arguments", &e)),
+                    None => failure("feature_unsupported", "requests cannot be filed from this connection"),
+                };
+                return json_result(&response, Vec::new());
+            }
             "doctor" => {
                 if !no_arguments(arguments) { return json_result(&failure("invalid_arguments", "doctor takes no arguments"), Vec::new()); }
                 // The probe starts a helper instance: not for a client that has gone or given up.
@@ -989,16 +1021,21 @@ pub fn run(args: &[String]) -> Result<(), String> {
         return Err(crate::lang::tr("computer mcp 不接受参数；由 MCP 客户端通过标准输入输出启动", "computer mcp takes no arguments; an MCP client starts it over standard input and output").into());
     }
     let session = session_name(std::env::var("SHIFU_ID").ok().as_deref());
+    // The conversation's launch secret when Shifu started this client; otherwise one for this connection, kept in
+    // memory only, for as long as it lasts: what request_access asks for and every call presents.
+    let (token, standalone) = match super::grants::env_token() { Some(token) => (token, false), None => (super::grants::new_token()?, true) };
+    let fixed = super::record::fixed_dir()?;
     let backend = Backend {
         call: Box::new(|request, abandoned| runtime::call_unless(request, abandoned)),
         gate: Box::new(|| super::foreground::Gate::from_environment(runtime::home()?)),
         persist: Box::new(runtime::persist_screenshot),
         acknowledge: Box::new(runtime::acknowledge),
         doctor: Box::new(runtime::doctor),
-        dispatch: record_dispatch(super::record::fixed_dir()?, std::env::var("SHIFU_ID").ok(), Box::new(runtime::ensure_current_relay)),
+        dispatch: record_dispatch(fixed.clone(), std::env::var("SHIFU_ID").ok(), token.clone(), Box::new(runtime::ensure_current_relay)),
     };
-    let mut server = Server::new(session, backend);
-    server.accept = read_accept(super::record::fixed_dir()?);
+    let mut server = Server::new(session.clone(), backend);
+    server.accept = read_accept(fixed.clone());
+    server.request_access = Some(Box::new(move |args| super::file_request(&fixed, args, &token, standalone.then_some(session.as_str()))));
     server.serve(std::io::BufReader::new(std::io::stdin()), std::io::stdout()).map_err(|e| e.to_string())
 }
 
@@ -1496,25 +1533,160 @@ mod tests {
         assert!(held.try_iter().next().is_none());
     }
 
+    /// The launch secret Shifu gave conversation `name` in these tests.
+    #[cfg(target_os = "macos")]
+    fn launch(name: &str) -> String { super::super::grants::sha256_hex(&format!("launch {name}")) }
+
+    /// Approves a grant for MCP connections of conversation `name` in `control` (as the person does in the app), for
+    /// its launch secret `launch(name)`, which Shifu launched in a fixture Shifu home with no task list.
+    #[cfg(target_os = "macos")]
+    fn grant(control: &Path, name: &str, foreground: bool) {
+        use super::super::grants;
+        let now = std::time::SystemTime::now();
+        grants::register_launch(control, &launch(name), &control.join("shifu-home"), name, None, now).unwrap();
+        let me = grants::Caller { name: name.into(), key: name.into() };
+        let ask = grants::Ask { apps: vec!["com.apple.TextEdit".into()], foreground, duration: grants::DEFAULT_DURATION, reason: "test".into() };
+        let asked = grants::request(control, &me, &launch(name), None, &ask, now).unwrap();
+        grants::approve(control, asked["result"]["requestId"].as_str().unwrap(), now).unwrap();
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn mcp_calls_carry_the_conversations_grant_and_without_one_reach_nothing() {
+        let control = temp("mcp-grants");
+        std::fs::create_dir_all(&control).unwrap();
+        let log: Rc<RefCell<Vec<Value>>> = Rc::default();
+        let ensured = Rc::new(std::cell::Cell::new(0));
+        // A client Shifu did not start (no SHIFU_ID), one whose conversation has no grant, and a second process with
+        // a granted conversation's name but its own token: refused, no relay.
+        grant(&control, "mcp-granted", false);
+        for (shifu_id, token) in [(None, launch("standalone")), (Some("mcp-nogrant".to_string()), launch("mcp-nogrant")),
+            (Some("mcp-granted".to_string()), launch("another process"))] {
+            let mut s = server(log.clone(), |r| supports_everything(r).unwrap_or(json!({"id":1,"ok":true,"result":{}})), temp("mcp-grants-shots"));
+            let counted = ensured.clone();
+            s.backend.dispatch = record_dispatch(control.clone(), shifu_id.clone(), token, Box::new(move || { counted.set(counted.get() + 1); Ok(()) }));
+            let refused = body(&call(&mut s, 1, "list_apps", json!({})));
+            assert_eq!(refused["error"]["code"], "grant_required", "{shifu_id:?}: {refused}");
+            // The display tools too: no screen, not even of the granted apps.
+            for (tool, arguments) in [("get_desktop_state", json!({"no_screenshot":true})), ("zoom", json!({"app":"com.apple.TextEdit","window_id":7,"x":0,"y":0,"width":10,"height":10}))] {
+                let refused = body(&call(&mut s, 1, tool, arguments));
+                assert_eq!(refused["error"]["code"], "grant_required", "{tool} {shifu_id:?}: {refused}");
+            }
+            assert!(log.borrow().iter().all(|r| r["method"] == "handshake"), "nothing but the capability read went out");
+            assert_eq!(ensured.get(), 0, "no relay was started");
+        }
+        assert!(records(&control).iter().all(|l| l["error"]["code"] == "grant_required"));
+        // The conversation's grant: its token goes with every request (the relay checks it), and a foreground step
+        // it does not cover is refused here, a clipboard shortcut included.
+        let mut s = server(log.clone(), |r| supports_everything(r).unwrap_or(json!({"id":1,"ok":true,"result":{}})), temp("mcp-grants-shots"));
+        s.backend.dispatch = record_dispatch(control.clone(), Some("mcp-granted".into()), launch("mcp-granted"), Box::new(|| Ok(())));
+        assert_eq!(call(&mut s, 2, "list_apps", json!({}))["isError"], false);
+        let sent = log.borrow().iter().rev().find(|r| r["method"] == "listApps").cloned().unwrap();
+        assert!(sent["grantTokens"].as_array().is_some_and(|t| !t.is_empty()), "{sent}");
+        // get_desktop_state's reads carry the token like any read, its capability read too (the relay checks it
+        // against the grant and then limits capture to the granted apps).
+        let before = log.borrow().len();
+        call(&mut s, 5, "get_desktop_state", json!({"no_screenshot":true}));
+        let sent: Vec<Value> = log.borrow()[before..].to_vec();
+        assert!(!sent.is_empty() && sent.iter().all(|r| r["grantTokens"] == json!([launch("mcp-granted")])), "{sent:?}");
+        let refused = body(&call(&mut s, 3, "paste_text", json!({"app":"com.apple.TextEdit","text":"hi","no_screenshot":true})));
+        assert_eq!(refused["error"]["code"], "grant_scope", "{refused}");
+        let refused = body(&call(&mut s, 4, "hotkey", json!({"app":"com.apple.TextEdit","key":"cmd+v","no_screenshot":true})));
+        assert_eq!(refused["error"]["code"], "grant_scope", "{refused}");
+        assert!(!log.borrow().iter().any(|r| r["method"] == "hotkey" || r["method"] == "pasteText"), "a clipboard step reached the helper");
+        let _ = std::fs::remove_dir_all(&control);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_standalone_mcp_connection_asks_with_its_own_token_and_uses_the_grant() {
+        use super::super::grants;
+        let control = temp("mcp-request-access");
+        std::fs::create_dir_all(&control).unwrap();
+        let log: Rc<RefCell<Vec<Value>>> = Rc::default();
+        let mut s = server(log.clone(), |r| supports_everything(r).unwrap_or(json!({"id":1,"ok":true,"result":{}})), temp("mcp-access-shots"));
+        // No SHIFU_ID and no launch secret: the connection's own token, made in memory when it started.
+        let token = grants::new_token().unwrap();
+        s.backend.dispatch = record_dispatch(control.clone(), None, token.clone(), Box::new(|| Ok(())));
+        let (fixed, own, session) = (control.clone(), token.clone(), s.session.clone());
+        s.request_access = Some(Box::new(move |args| super::super::file_request(&fixed, args, &own, Some(&session))));
+        assert!(tools().iter().any(|t| t.name == "request_access" && !t.read_only));
+        assert_eq!(body(&call(&mut s, 1, "list_apps", json!({})))["error"]["code"], "grant_required");
+        let asked = body(&call(&mut s, 2, "request_access", json!({"app":"com.apple.TextEdit","reason":"edit the note","for":"30m"})));
+        assert_eq!(asked["ok"], true, "{asked}");
+        assert!(!asked.to_string().contains(token.as_str()), "the token is shown");
+        assert_eq!(body(&call(&mut s, 3, "list_apps", json!({})))["result"]["recovery"]["nextStep"], "wait_for_approval");
+        // The person approves it in the app (written as the app writes it).
+        let waiting = grants::list_requests(&control, std::time::SystemTime::now());
+        assert_eq!((waiting.len(), &waiting[0]["conversation"]), (1, &json!(s.session.clone())));
+        // The card says no Shifu launch stands behind it, and the grant holds in no particular task.
+        assert_eq!((&waiting[0]["standalone"], &waiting[0]["task"], &waiting[0]["home"]), (&json!(true), &Value::Null, &Value::Null));
+        grants::approve(&control, waiting[0]["id"].as_str().unwrap(), std::time::SystemTime::now()).unwrap();
+        // The same connection now reads, with the token it asked with.
+        assert_eq!(call(&mut s, 4, "list_apps", json!({}))["isError"], false);
+        let sent = log.borrow().iter().rev().find(|r| r["method"] == "listApps").cloned().unwrap();
+        assert_eq!(sent["grantTokens"], json!([token]));
+        // Bad arguments are refused before anything is filed.
+        assert_eq!(body(&call(&mut s, 5, "request_access", json!({"app":"com.apple.TextEdit"})))["error"]["code"], "invalid_arguments");
+        let _ = std::fs::remove_dir_all(&control);
+    }
+
+    /// An MCP client Shifu launched (it forwards only `SHIFU_COMPUTER_TOKEN`) asks as the conversation of that launch,
+    /// in its home's task, whatever name or home the connection itself has; a move afterwards ends the grant.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_launched_mcp_connection_asks_and_is_checked_in_its_launchs_task() {
+        use super::super::grants;
+        let control = temp("mcp-launched");
+        let home = control.join("workbench");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::write(home.join("tasks.json"), r#"{"tasks":[{"id":"t-work","name":"Work","agents":["claude-same"]}]}"#).unwrap();
+        let token = launch("claude-same");
+        grants::register_launch(&control, &token, &home, "claude-same", Some("Fix the build"), std::time::SystemTime::now()).unwrap();
+        let log: Rc<RefCell<Vec<Value>>> = Rc::default();
+        let mut s = server(log.clone(), |r| supports_everything(r).unwrap_or(json!({"id":1,"ok":true,"result":{}})), temp("mcp-launched-shots"));
+        // SHIFU_ID (and any session name) says something else: it is not who asks.
+        s.backend.dispatch = record_dispatch(control.clone(), Some("codex-other".into()), token.clone(), Box::new(|| Ok(())));
+        let (fixed, own) = (control.clone(), token.clone());
+        s.request_access = Some(Box::new(move |args| super::super::file_request(&fixed, args, &own, None)));
+        assert_eq!(body(&call(&mut s, 1, "request_access", json!({"app":"com.apple.TextEdit","reason":"edit"})))["ok"], true);
+        let waiting = grants::list_requests(&control, std::time::SystemTime::now());
+        assert_eq!((&waiting[0]["conversation"], &waiting[0]["task"], &waiting[0]["title"], &waiting[0]["standalone"]),
+            (&json!("claude-same"), &json!("t-work"), &json!("Fix the build"), &json!(false)));
+        assert_eq!(waiting[0]["home"], json!(home.to_string_lossy()));
+        grants::approve(&control, waiting[0]["id"].as_str().unwrap(), std::time::SystemTime::now()).unwrap();
+        assert_eq!(call(&mut s, 2, "list_apps", json!({}))["isError"], false);
+        // Moved to another task: the next call is refused, nothing sent.
+        std::fs::write(home.join("tasks.json"), r#"{"tasks":[{"id":"t-work","name":"Work","agents":[]},{"id":"t-new","name":"New","agents":["claude-same"]}]}"#).unwrap();
+        let sent = log.borrow().len();
+        assert_eq!(body(&call(&mut s, 3, "list_apps", json!({})))["error"]["code"], "grant_scope");
+        assert_eq!(log.borrow().len(), sent, "nothing reached the helper");
+        let _ = std::fs::remove_dir_all(&control);
+    }
+
     #[cfg(target_os = "macos")]
     #[test]
     fn a_stopped_computer_refuses_mcp_actions_and_records_them_as_the_cli_does() {
         use super::super::record;
         let control = temp("stop-switch");
+        grant(&control, "mcp-stop", false);
         record::stop_all(&control, std::time::SystemTime::now()).unwrap();
         let log: Rc<RefCell<Vec<Value>>> = Rc::default();
         let ensured = Rc::new(std::cell::Cell::new(0));
         let mut s = server(log.clone(), |r| supports_everything(r).unwrap_or(json!({"id":1,"ok":true,"result":{}})), temp("stop-shots"));
         let counted = ensured.clone();
         // No real relay is probed: `ensure` stands in for runtime::ensure_current_relay.
-        s.backend.dispatch = record_dispatch(control.clone(), None, Box::new(move || { counted.set(counted.get() + 1); Ok(()) }));
+        s.backend.dispatch = record_dispatch(control.clone(), Some("mcp-stop".into()), launch("mcp-stop"), Box::new(move || { counted.set(counted.get() + 1); Ok(()) }));
         let refused = body(&call(&mut s, 1, "click", json!({"app":"x","x":5,"y":5,"no_screenshot":true})));
         assert_eq!(refused["error"]["code"], "computer_stopped", "{refused}");
         assert!(log.borrow().iter().all(|r| r["method"] == "handshake"), "the click never reached a relay");
         let day = std::fs::read_dir(control.join("actions")).unwrap().flatten().find(|e| e.path().extension().is_some_and(|x| x == "jsonl")).unwrap();
         assert!(std::fs::read_to_string(day.path()).unwrap().contains("computer_stopped"), "the refusal is recorded");
-        // Reads still go through, with the relay check first; the request carries the stop generation.
+        // After Resume the old grant is void; with a new one, reads go through, with the relay check first; the
+        // request carries the stop generation.
         record::resume(&control, std::time::SystemTime::now(), |_| Ok(())).unwrap();
+        assert_eq!(body(&call(&mut s, 3, "list_apps", json!({})))["error"]["code"], "grant_revoked");
+        grant(&control, "mcp-stop", false);
         let before = ensured.get();
         assert_eq!(call(&mut s, 2, "list_apps", json!({}))["isError"], false);
         assert!(ensured.get() > before);
@@ -1536,12 +1708,13 @@ mod tests {
     fn a_helper_too_old_for_mcp_actions_is_recorded_once_as_the_action() {
         let control = temp("too-old");
         std::fs::create_dir_all(&control).unwrap();
+        grant(&control, "mcp-old", false);
         let log: Rc<RefCell<Vec<Value>>> = Rc::default();
         // Coordinate clicks, which the CLI itself would send: only MCP requires these. Each refusal is one record.
         for (n, missing) in ["dispatchTargetWindowId", "snapshotBinding"].into_iter().enumerate() {
             let mut s = server(log.clone(), move |r| supports_everything(r).map(|mut h| { h["result"]["supports"]["actions"][missing] = json!(false); h })
                 .unwrap_or(json!({"id":1,"ok":true,"result":{"action":{"targetWindowId":9}}})), temp("too-old-shots"));
-            s.backend.dispatch = record_dispatch(control.clone(), None, Box::new(|| Ok(())));
+            s.backend.dispatch = record_dispatch(control.clone(), Some("mcp-old".into()), launch("mcp-old"), Box::new(|| Ok(())));
             let refused = body(&call(&mut s, 1, "click", json!({"app":"Notes","window_id":9,"x":5,"y":5,"no_screenshot":true})));
             assert_eq!(refused["error"]["code"], "feature_unsupported", "{missing}: {refused}");
             assert!(log.borrow().iter().all(|r| r["method"] == "handshake"), "{missing}: the click was not sent: {:?}", log.borrow());
@@ -1552,7 +1725,7 @@ mod tests {
         }
         // A helper that has both: the same click goes out.
         let mut s = server(log.clone(), |r| supports_everything(r).unwrap_or(json!({"id":1,"ok":true,"result":{"action":{"targetWindowId":9}}})), temp("too-old-shots"));
-        s.backend.dispatch = record_dispatch(control.clone(), None, Box::new(|| Ok(())));
+        s.backend.dispatch = record_dispatch(control.clone(), Some("mcp-old".into()), launch("mcp-old"), Box::new(|| Ok(())));
         call(&mut s, 2, "click", json!({"app":"Notes","window_id":9,"x":5,"y":5,"no_screenshot":true}));
         assert!(log.borrow().iter().any(|r| r["method"] == "click"));
         let _ = std::fs::remove_dir_all(&control);
@@ -1620,6 +1793,7 @@ mod tests {
         use super::super::record;
         let control = temp(name);
         std::fs::create_dir_all(&control).unwrap();
+        grant(&control, "mcp-queued", true);
         let relay = Rc::new(RefCell::new(record::Relay::new(control.clone())));
         let forwarded: Rc<RefCell<Vec<String>>> = Rc::default();
         let shared: Arc<Mutex<Shared>> = Arc::default();
@@ -1654,7 +1828,7 @@ mod tests {
             persist: Box::new(|_| true),
             acknowledge: Box::new(|_| {}),
             doctor: Box::new(|| Ok(json!({}))),
-            dispatch: record_dispatch(control.clone(), None, Box::new(|| Ok(()))),
+            dispatch: record_dispatch(control.clone(), Some("mcp-queued".into()), launch("mcp-queued"), Box::new(|| Ok(()))),
         };
         let mut s = Server::new("mcp-test".into(), backend);
         s.shared = shared;
@@ -1718,6 +1892,7 @@ mod tests {
         use super::super::record;
         let control = temp(name);
         std::fs::create_dir_all(&control).unwrap();
+        grant(&control, "mcp-typing", false);
         let relay = Rc::new(RefCell::new(record::Relay::new(control.clone())));
         let forwarded: Rc<RefCell<Vec<String>>> = Rc::default();
         let (to_helper, seen) = (relay.clone(), forwarded.clone());
@@ -1748,7 +1923,7 @@ mod tests {
             persist: Box::new(|_| true),
             acknowledge: Box::new(|_| {}),
             doctor: Box::new(|| Ok(json!({}))),
-            dispatch: record_dispatch(control.clone(), None, Box::new(|| Ok(()))),
+            dispatch: record_dispatch(control.clone(), None, launch("mcp-typing"), Box::new(|| Ok(()))),
         };
         let mut s = Server::new("mcp-test".into(), backend);
         s.accept = read_accept(control.clone());
@@ -1808,6 +1983,37 @@ mod tests {
         assert_eq!(log.borrow().iter().find(|r| r["method"] == "click").unwrap()["params"]["captureId"], "cap_1");
     }
 
+    /// With a grant, the helper captures the display, limited to the granted apps: the desktop's screenshot and a
+    /// display zoom come back as images (and no_screenshot asks for none).
+    #[test]
+    fn a_granted_display_capture_comes_back_as_an_image() {
+        let log: Rc<RefCell<Vec<Value>>> = Rc::default();
+        let shot = encode_base64(b"display pixels");
+        let mut s = server(log.clone(), move |r| supports_everything(r).map(|mut h| {
+            for capability in ["desktopState", "zoom"] { h["result"]["supports"]["observation"][capability] = json!(true); }
+            h
+        }).unwrap_or_else(|| match r["method"].as_str().unwrap() {
+            "getDesktopState" if r["params"]["noScreenshot"] == true => json!({"id":1,"ok":true,"result":{"displays":[{"id":1,"isMain":true}],
+                "windows":[{"id":42,"app":"com.apple.TextEdit"}],"excludedWindowCount":3,"screenshot":null}}),
+            "getDesktopState" => json!({"id":1,"ok":true,"result":{"displays":[{"id":1,"isMain":true}],"windows":[{"id":42,"app":"com.apple.TextEdit"}],
+                "excludedWindowCount":3,"screenshot":{"format":"png","data":shot,"display":1}}}),
+            "zoom" => json!({"id":1,"ok":true,"result":{"display":{"id":1},"screenshot":{"format":"png","data":shot,"scaleX":2.0,
+                "region":{"x":0.0,"y":0.0,"width":10.0,"height":10.0}}}}),
+            other => panic!("{other}"),
+        }), temp("granted-display"));
+        let desktop = call(&mut s, 1, "get_desktop_state", json!({}));
+        assert_eq!(desktop["isError"], false, "{desktop}");
+        assert_eq!(desktop["content"][1]["type"], "image", "{desktop}");
+        let listed = call(&mut s, 2, "get_desktop_state", json!({"no_screenshot":true}));
+        assert_eq!(listed["content"].as_array().unwrap().len(), 1, "{listed}");
+        assert_eq!(body(&listed)["result"]["windows"][0]["id"], 42);
+        let zoomed = call(&mut s, 3, "zoom", json!({"display":1,"x":0,"y":0,"width":10,"height":10}));
+        assert_eq!(zoomed["content"][1]["type"], "image", "{zoomed}");
+        let describes = |name: &str| tools().into_iter().find(|t| t.name == name).unwrap().about;
+        assert!(describes("get_desktop_state").contains("no_screenshot: true") && !describes("get_desktop_state").contains("off for now"));
+        assert!(!describes("zoom").contains("off for now"));
+    }
+
     #[test]
     fn desktop_state_zoom_and_element_frames_are_served_as_the_cli_sends_them() {
         let log: Rc<RefCell<Vec<Value>>> = Rc::default();
@@ -1818,7 +2024,7 @@ mod tests {
             }
             h
         }).unwrap_or_else(|| match r["method"].as_str().unwrap() {
-            // Display capture is off (as on main): the desktop comes without pixels.
+            // Display capture off (an older helper or relay, without a grant scope): the desktop comes without pixels.
             "getDesktopState" => json!({"id":1,"ok":true,"result":{"displays":[{"id":1,"isMain":true}],"windows":[],"screenshot":null,
                 "screenshotStatus":{"state":"skipped","code":"needs_grants","recovery":"window_capture"}}}),
             "zoom" if !r["params"]["display"].is_null() => json!({"id":1,"ok":false,"error":{"code":"needs_grants","message":"display-level zoom is off"}}),

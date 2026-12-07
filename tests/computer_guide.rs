@@ -11,7 +11,7 @@ fn own_home() -> std::path::PathBuf {
 #[test]
 fn common_guide_is_available_without_a_native_helper() {
     let run = |extra: &[&str]| {
-        Command::new(env!("CARGO_BIN_EXE_shifu")).env("SHIFU_HOME", own_home()).env("SHIFU_COMPUTER_TEST_FIXED_HOME", own_home().join("computer-fixed"))
+        Command::new(env!("CARGO_BIN_EXE_shifu")).env_remove("SHIFU_COMPUTER_TOKEN").env("SHIFU_HOME", own_home()).env("SHIFU_COMPUTER_TEST_FIXED_HOME", own_home().join("computer-fixed"))
             .args(["computer", "guide"])
             .args(extra)
             .env("SHIFU_COMPUTER_HELPER", "/nonexistent/shifu-guide-helper")
@@ -32,7 +32,8 @@ fn common_guide_is_available_without_a_native_helper() {
 }
 
 #[test]
-#[cfg(target_os = "macos")]
+// Debug builds only: a release CLI ignores SHIFU_COMPUTER_TEST_FIXED_HOME and would read the person's computer folder.
+#[cfg(all(target_os = "macos", debug_assertions))]
 fn background_only_rejects_foreground_routes_without_starting_a_helper() {
     for args in [
         vec!["permissions", "--background-only"],
@@ -40,7 +41,7 @@ fn background_only_rejects_foreground_routes_without_starting_a_helper() {
         vec!["paste-text", "--app", "test", "--text", "hello", "--background-only"],
         vec!["get-app-state", "--app", "test", "--restore-window", "--background-only"],
     ] {
-        let output = Command::new(env!("CARGO_BIN_EXE_shifu")).env("SHIFU_HOME", own_home()).env("SHIFU_COMPUTER_TEST_FIXED_HOME", own_home().join("computer-fixed"))
+        let output = Command::new(env!("CARGO_BIN_EXE_shifu")).env_remove("SHIFU_COMPUTER_TOKEN").env("SHIFU_HOME", own_home()).env("SHIFU_COMPUTER_TEST_FIXED_HOME", own_home().join("computer-fixed"))
             .arg("computer").args(&args)
             .env("SHIFU_COMPUTER_HELPER", "/nonexistent/strict-background-helper")
             .output().unwrap();
@@ -52,7 +53,8 @@ fn background_only_rejects_foreground_routes_without_starting_a_helper() {
 }
 
 #[test]
-#[cfg(target_os = "macos")]
+// Debug builds only: a release CLI ignores SHIFU_COMPUTER_TEST_FIXED_HOME and would use the person's grants.
+#[cfg(all(target_os = "macos", debug_assertions))]
 fn background_only_stops_after_the_real_cli_sees_an_old_helper() {
     use std::io::{BufRead, BufReader, Write};
     use std::os::unix::net::UnixListener;
@@ -82,7 +84,7 @@ fn background_only_stops_after_the_real_cli_sees_an_old_helper() {
             let request: serde_json::Value = serde_json::from_str(&line).unwrap();
             // The CLI first checks that it talks to a current relay (one that keeps the stop switch and record).
             if request["method"] == "relayInfo" {
-                writeln!(stream, "{}", serde_json::json!({"ok":true,"result":{"relay":1,"helperCurrent":true,"preparing":true}})).unwrap();
+                writeln!(stream, "{}", serde_json::json!({"ok":true,"result":{"relay":1,"grants":true,"helperCurrent":true,"preparing":true}})).unwrap();
                 continue;
             }
             assert_eq!(request["method"], "handshake", "an action was sent before capability negotiation");
@@ -90,8 +92,19 @@ fn background_only_stops_after_the_real_cli_sees_an_old_helper() {
             break;
         }
     });
-    let output = Command::new(env!("CARGO_BIN_EXE_shifu")).env("SHIFU_HOME", own_home()).env("SHIFU_COMPUTER_TEST_FIXED_HOME", own_home().join("computer-fixed"))
-        .args(["computer", "set-value", "--app", "test", "--element-index", "1", "--value", "hello", "--background-only"])
+    // A grant for this session, as the person's approval in the app would write it: without one nothing is sent.
+    use shifu::computer::grants;
+    let fixed = own_home().join("computer-fixed");
+    let me = grants::caller(None, Some("bg-session"), &own_home(), None).unwrap();
+    let ask = grants::Ask { apps: vec!["dev.example.test".into()], foreground: false, duration: grants::DEFAULT_DURATION, reason: "test".into() };
+    // The process's launch secret, as Shifu puts it in a conversation's environment.
+    let token = grants::new_token().unwrap();
+    grants::register_launch(&fixed, &token, &own_home(), "bg-session", None, SystemTime::now()).unwrap();
+    let asked = grants::request(&fixed, &me, &token, None, &ask, SystemTime::now()).unwrap();
+    grants::approve(&fixed, asked["result"]["requestId"].as_str().unwrap(), SystemTime::now()).unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_shifu")).env_remove("SHIFU_COMPUTER_TOKEN").env("SHIFU_HOME", own_home()).env("SHIFU_COMPUTER_TEST_FIXED_HOME", &fixed)
+        .env_remove("SHIFU_ID").env(grants::ENV_TOKEN, &token)
+        .args(["computer", "set-value", "--app", "test", "--element-index", "1", "--value", "hello", "--background-only", "--session", "bg-session"])
         .env("SHIFU_COMPUTER_HOME", &home)
         .env("SHIFU_COMPUTER_HELPER", "/nonexistent/strict-background-helper")
         .output().unwrap();
@@ -104,10 +117,12 @@ fn background_only_stops_after_the_real_cli_sees_an_old_helper() {
     assert_eq!(response["result"]["recovery"]["actionReported"], false);
 }
 
-/// A relay from before `preparing` (same protocol) is kept: replacing it would end the helper and the snapshots of
-/// every session using it. It does not echo the mark, so a refusal it records itself is not recorded by the CLI again.
+/// A relay that does not echo `preparing` (same protocol) is kept: replacing it would end the helper and the
+/// snapshots of every session using it. A refusal it records itself is not recorded by the CLI again. (A relay from
+/// before grants, which answers `relayInfo` without `grants`, is replaced: see `runtime`'s tests.)
 #[test]
-#[cfg(target_os = "macos")]
+// Debug builds only: a release CLI ignores SHIFU_COMPUTER_TEST_FIXED_HOME and would use the person's grants.
+#[cfg(all(target_os = "macos", debug_assertions))]
 fn a_relay_from_before_preparing_is_kept_and_a_refusal_is_recorded_once() {
     use std::io::{BufRead, BufReader, Write};
     use std::os::unix::net::UnixListener;
@@ -136,7 +151,7 @@ fn a_relay_from_before_preparing_is_kept_and_a_refusal_is_recorded_once() {
             let request: serde_json::Value = serde_json::from_str(&line).unwrap();
             seen.push(request.clone());
             match request["method"].as_str().unwrap_or("") {
-                "relayInfo" => writeln!(stream, "{}", serde_json::json!({"ok":true,"result":{"relay":1,"helperCurrent":true}})).unwrap(),
+                "relayInfo" => writeln!(stream, "{}", serde_json::json!({"ok":true,"result":{"relay":1,"grants":true,"helperCurrent":true}})).unwrap(),
                 "handshake" => writeln!(stream, "{}", serde_json::json!({"ok":true,"result":{"supports":{"windows":{"offscreenDiscovery":true}}}})).unwrap(),
                 "typingState" => writeln!(stream, "{}", serde_json::json!({"ok":true,"result":{"pid":45,"typing":false}})).unwrap(),
                 // As that relay does with a request from before a Stop: refuses it, and records it itself.
@@ -150,8 +165,17 @@ fn a_relay_from_before_preparing_is_kept_and_a_refusal_is_recorded_once() {
     });
     let fixed = own_home().join("old-relay-fixed");
     let _ = std::fs::remove_dir_all(&fixed);
-    let output = Command::new(env!("CARGO_BIN_EXE_shifu")).env("SHIFU_HOME", own_home()).env("SHIFU_COMPUTER_TEST_FIXED_HOME", &fixed)
-        .args(["computer", "click", "--app", "test", "--x", "1", "--y", "1", "--wait-for-window", "Done", "--timeout-ms", "100"])
+    // A grant for this process's launch token, so the request gets past the CLI's own grant check.
+    use shifu::computer::grants;
+    let token = grants::new_token().unwrap();
+    grants::register_launch(&fixed, &token, &own_home(), "old-relay", None, SystemTime::now()).unwrap();
+    let me = grants::caller(None, Some("old-relay"), &own_home(), None).unwrap();
+    let ask = grants::Ask { apps: vec!["dev.example.test".into()], foreground: false, duration: grants::DEFAULT_DURATION, reason: "test".into() };
+    let asked = grants::request(&fixed, &me, &token, None, &ask, SystemTime::now()).unwrap();
+    grants::approve(&fixed, asked["result"]["requestId"].as_str().unwrap(), SystemTime::now()).unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_shifu")).env_remove("SHIFU_COMPUTER_TOKEN").env("SHIFU_HOME", own_home()).env("SHIFU_COMPUTER_TEST_FIXED_HOME", &fixed)
+        .env_remove("SHIFU_ID").env(grants::ENV_TOKEN, &token)
+        .args(["computer", "click", "--session", "old-relay", "--app", "test", "--x", "1", "--y", "1", "--wait-for-window", "Done", "--timeout-ms", "100"])
         .env("SHIFU_COMPUTER_HOME", &home)
         .env("SHIFU_COMPUTER_HELPER", "/nonexistent/old-relay-helper")
         .output().unwrap();
@@ -171,6 +195,7 @@ fn a_relay_from_before_preparing_is_kept_and_a_refusal_is_recorded_once() {
     assert_eq!(rows, 0);
 }
 
+#[cfg(all(target_os = "macos", debug_assertions))]
 fn response_has_no_echo(stdout: &[u8]) -> bool {
     serde_json::from_slice::<serde_json::Value>(stdout).is_ok_and(|v| v.get("preparing").is_none())
 }
@@ -178,7 +203,8 @@ fn response_has_no_echo(stdout: &[u8]) -> bool {
 /// `stop` with no relay running answers at once: it starts no relay and sets up no helper (the probe for an older
 /// relay only asks one that is already listening).
 #[test]
-#[cfg(target_os = "macos")]
+// Debug builds only: a release CLI ignores SHIFU_COMPUTER_TEST_FIXED_HOME and would read the person's computer folder.
+#[cfg(all(target_os = "macos", debug_assertions))]
 fn a_cold_stop_starts_no_relay_and_sets_up_no_helper() {
     use std::time::{SystemTime, UNIX_EPOCH};
     let nonce = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
@@ -191,7 +217,7 @@ fn a_cold_stop_starts_no_relay_and_sets_up_no_helper() {
     std::fs::set_permissions(&helper, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
     let state = home.join("state");
     std::fs::create_dir(&state).unwrap();
-    let output = Command::new(env!("CARGO_BIN_EXE_shifu")).env("SHIFU_HOME", own_home()).env("SHIFU_COMPUTER_TEST_FIXED_HOME", own_home().join("cold-stop-fixed"))
+    let output = Command::new(env!("CARGO_BIN_EXE_shifu")).env_remove("SHIFU_COMPUTER_TOKEN").env("SHIFU_HOME", own_home()).env("SHIFU_COMPUTER_TEST_FIXED_HOME", own_home().join("cold-stop-fixed"))
         .args(["computer", "stop"])
         .env("HOME", &home)
         .env("SHIFU_COMPUTER_HOME", &state)
@@ -205,10 +231,11 @@ fn a_cold_stop_starts_no_relay_and_sets_up_no_helper() {
     assert!(!left.iter().any(|name| name == "bridge.sock" || name == "runtime.log"), "a relay was started: {left:?}");
 }
 
-#[cfg(target_os = "macos")]
+// Debug builds only: a release CLI ignores SHIFU_COMPUTER_TEST_FIXED_HOME and would read the person's computer folder.
+#[cfg(all(target_os = "macos", debug_assertions))]
 #[test]
 fn doctor_reports_the_missing_helper_without_opening_permissions() {
-    let output = Command::new(env!("CARGO_BIN_EXE_shifu")).env("SHIFU_HOME", own_home()).env("SHIFU_COMPUTER_TEST_FIXED_HOME", own_home().join("computer-fixed"))
+    let output = Command::new(env!("CARGO_BIN_EXE_shifu")).env_remove("SHIFU_COMPUTER_TOKEN").env("SHIFU_HOME", own_home()).env("SHIFU_COMPUTER_TEST_FIXED_HOME", own_home().join("computer-fixed"))
         .args(["computer", "doctor", "--json"])
         .env("SHIFU_COMPUTER_HELPER", "/nonexistent/shifu-doctor-helper")
         .output().unwrap();
@@ -218,4 +245,118 @@ fn doctor_reports_the_missing_helper_without_opening_permissions() {
     // Where to get it: from the Shifu.app on this Mac when there is one, else the repo script.
     let next = value["result"]["nextStep"].as_str().unwrap();
     assert!(next.contains("install-computer.sh") || next.contains("shifu computer install"), "{next}");
+}
+
+// Debug builds only: a release CLI ignores SHIFU_COMPUTER_TEST_FIXED_HOME and would use the person's grants.
+#[cfg(all(target_os = "macos", debug_assertions))]
+#[test]
+fn a_caller_without_a_grant_starts_no_helper_and_is_told_how_to_ask() {
+    let fixed = own_home().join("computer-fixed-tokenless");
+    let run = |args: &[&str]| Command::new(env!("CARGO_BIN_EXE_shifu")).env_remove("SHIFU_COMPUTER_TOKEN").env("SHIFU_HOME", own_home()).env("SHIFU_COMPUTER_TEST_FIXED_HOME", &fixed)
+        .env("SHIFU_COMPUTER_HOME", own_home().join("computer-tokenless")).env_remove("SHIFU_ID")
+        .env("SHIFU_COMPUTER_HELPER", "/nonexistent/tokenless-helper")
+        .arg("computer").args(args).output().unwrap();
+    for args in [vec!["list-apps"], vec!["get-desktop-state", "--no-screenshot"], vec!["list-windows", "--app", "com.apple.TextEdit", "--session", "s"]] {
+        let output = run(&args);
+        assert!(!output.status.success(), "{args:?}");
+        let value: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(value["error"]["code"], "grant_required", "{args:?}");
+        assert!(value["error"]["message"].as_str().unwrap().contains("shifu computer request"), "{value}");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(!stderr.contains("nonexistent") && !stderr.contains("not installed") && !stderr.contains("还没安装"), "a helper was looked for: {stderr}");
+    }
+    // Asking needs the launch secret Shifu gives a conversation's process: without one nothing is asked.
+    let output = run(&["request", "--app", "com.apple.TextEdit", "--reason", "fill in the form", "--session", "s"]);
+    assert!(!output.status.success());
+    let value: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(value["error"]["code"], "grant_needs_launch_token", "{value}");
+    assert!(!fixed.join("grant-requests").exists() || std::fs::read_dir(fixed.join("grant-requests")).unwrap().count() == 0);
+    // With one (and a name), it writes a request and says to wait.
+    let token = shifu::computer::grants::new_token().unwrap();
+    let with_token = |args: &[&str]| Command::new(env!("CARGO_BIN_EXE_shifu")).env_remove("SHIFU_COMPUTER_TOKEN").env("SHIFU_HOME", own_home()).env("SHIFU_COMPUTER_TEST_FIXED_HOME", &fixed)
+        .env("SHIFU_COMPUTER_HOME", own_home().join("computer-tokenless")).env_remove("SHIFU_ID")
+        .env("SHIFU_COMPUTER_HELPER", "/nonexistent/tokenless-helper").env("SHIFU_COMPUTER_TOKEN", &token)
+        .arg("computer").args(args).output().unwrap();
+    // A token Shifu has no launch record of stands for no one: nothing is asked, whatever --session says.
+    let output = with_token(&["request", "--app", "com.apple.TextEdit", "--reason", "fill in the form", "--session", "s"]);
+    let value: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!((&value["error"]["code"], &value["result"]["recovery"]["nextStep"]), (&serde_json::json!("grant_required"), &serde_json::json!("stop")), "{value}");
+    assert!(shifu::computer::grants::list_requests(&fixed, std::time::SystemTime::now()).is_empty());
+    // Launched by Shifu as conversation "s": it asks as that conversation.
+    shifu::computer::grants::register_launch(&fixed, &token, &own_home(), "s", None, std::time::SystemTime::now()).unwrap();
+    let output = with_token(&["request", "--app", "com.apple.TextEdit", "--reason", "fill in the form", "--session", "s"]);
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    let value: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(value["result"]["state"], "waiting");
+    let output = with_token(&["list-windows", "--app", "com.apple.TextEdit", "--session", "s"]);
+    let value: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(value["result"]["recovery"]["nextStep"], "wait_for_approval", "{value}");
+    // Approved, it works for that process; another process with the same --session but not the token gets nothing.
+    let id = shifu::computer::grants::list_requests(&fixed, std::time::SystemTime::now())[0]["id"].as_str().unwrap().to_string();
+    shifu::computer::grants::approve(&fixed, &id, std::time::SystemTime::now()).unwrap();
+    let output = run(&["list-windows", "--app", "com.apple.TextEdit", "--session", "s"]);
+    let value: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(value["error"]["code"], "grant_required", "{value}");
+    // The holder hands its own grant back with a bare revoke.
+    let output = with_token(&["revoke"]);
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    let output = with_token(&["list-windows", "--app", "com.apple.TextEdit", "--session", "s"]);
+    let value: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(value["error"]["code"], "grant_revoked", "{value}");
+    let output = run(&["revoke", "--all"]);
+    assert!(output.status.success());
+    let _ = std::fs::remove_dir_all(&fixed);
+}
+
+/// The default two homes: a workbench agent of `~/.shifu` (no SHIFU_HOME) once the desktop app is installed, whose
+/// `shifu computer` commands pick `~/.shifu/app` for their settings, and a desktop conversation of the same name in
+/// another task. Each asks and is checked as the conversation its token was launched as, in that launch's home.
+// Debug builds only: a release CLI ignores SHIFU_COMPUTER_TEST_FIXED_HOME and would use the person's grants.
+#[cfg(all(target_os = "macos", debug_assertions))]
+#[test]
+fn grants_follow_the_launch_of_the_token() {
+    use shifu::computer::grants;
+    use std::time::SystemTime;
+    let root = own_home().join("two-homes");
+    let _ = std::fs::remove_dir_all(&root);
+    let (workbench, app) = (root.join(".shifu"), root.join(".shifu/app"));
+    std::fs::create_dir_all(&app).unwrap();
+    std::fs::write(app.join("settings.json"), "{}").unwrap();
+    std::fs::write(workbench.join("tasks.json"), r#"{"tasks":[{"id":"t-work","name":"Work","agents":["claude-same"]}]}"#).unwrap();
+    std::fs::write(app.join("tasks.json"), r#"{"tasks":[{"id":"t-app","name":"App","agents":["claude-same"]}]}"#).unwrap();
+    let fixed = root.join("fixed");
+    let (work_token, app_token) = (grants::new_token().unwrap(), grants::new_token().unwrap());
+    // As Shifu registers them when it launches each agent.
+    grants::register_launch(&fixed, &work_token, &workbench, "claude-same", Some("Workbench chat"), SystemTime::now()).unwrap();
+    grants::register_launch(&fixed, &app_token, &app, "claude-same", Some("Desktop chat"), SystemTime::now()).unwrap();
+    // Both run with no SHIFU_HOME: the CLI picks `~/.shifu/app` (the app is installed) for its own settings.
+    let run = |token: &str, args: &[&str]| Command::new(env!("CARGO_BIN_EXE_shifu"))
+        .env("HOME", &root).env_remove("SHIFU_HOME").env_remove("SHIFU_SOCKET")
+        .env("SHIFU_COMPUTER_TEST_FIXED_HOME", &fixed).env("SHIFU_COMPUTER_HOME", root.join("computer"))
+        .env("SHIFU_COMPUTER_HELPER", "/nonexistent/two-homes-helper")
+        .env("SHIFU_ID", "claude-same").env("SHIFU_COMPUTER_TOKEN", token)
+        .arg("computer").args(args).output().unwrap();
+    for token in [&work_token, &app_token] {
+        let asked = run(token, &["request", "--app", "com.apple.TextEdit", "--reason", "edit"]);
+        assert!(asked.status.success(), "{}{}", String::from_utf8_lossy(&asked.stdout), String::from_utf8_lossy(&asked.stderr));
+    }
+    // Both cards together, each with its own launch's task, title and home.
+    let waiting = grants::list_requests(&fixed, SystemTime::now());
+    let cards: Vec<_> = waiting.iter().map(|r| (r["conversation"].clone(), r["task"].clone(), r["title"].clone(), r["home"].clone())).collect();
+    let at = |home: &std::path::Path| serde_json::json!(home.to_string_lossy());
+    assert_eq!(cards, [
+        (serde_json::json!("claude-same"), serde_json::json!("t-work"), serde_json::json!("Workbench chat"), at(&workbench)),
+        (serde_json::json!("claude-same"), serde_json::json!("t-app"), serde_json::json!("Desktop chat"), at(&app)),
+    ]);
+    // Only the workbench's is approved: the desktop namesake still has nothing.
+    grants::approve(&fixed, waiting[0]["id"].as_str().unwrap(), SystemTime::now()).unwrap();
+    let code = |token: &str| serde_json::from_slice::<serde_json::Value>(&run(token, &["list-windows", "--app", "com.apple.TextEdit", "--session", "s"]).stdout).unwrap()["error"]["code"].clone();
+    assert_eq!(code(&app_token), "grant_required");
+    // The workbench agent's grant holds in the workbench task (its call gets past the grant check to the missing
+    // helper); moved there to another task, it no longer does, whatever the desktop home's list says.
+    assert_ne!(code(&work_token), "grant_scope");
+    assert_ne!(code(&work_token), "grant_required");
+    std::fs::write(workbench.join("tasks.json"), r#"{"tasks":[{"id":"t-work","name":"Work","agents":[]},{"id":"t-new","name":"New","agents":["claude-same"]}]}"#).unwrap();
+    assert_eq!(code(&work_token), "grant_scope");
+    let _ = std::fs::remove_dir_all(&root);
 }

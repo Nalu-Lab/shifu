@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import fixture from "../tests/fixtures/computer-actions.jsonl?raw";
-import { ACTIVE_MS, REFUSAL_CODES, actingNow, groupByConversation, parseTime, reasonOf, toAction, toActions, toControl } from "./computerfeed";
+import { ACTIVE_MS, REFUSAL_CODES, actingNow, durationText, groupByConversation, parseTime, reasonOf, toAction, toActions, toControl, toRequests } from "./computerfeed";
 
 /** The fixture as the backend hands it over: lines that parse as JSON, as they are (computerwatch.rs `tail`). */
 const lines = fixture.split("\n").filter(Boolean).flatMap((line) => {
@@ -134,5 +134,40 @@ describe("the switch", () => {
     // The backend could not read it at all.
     expect(toControl({ stopped: false, stopGeneration: 2 }, "control.json: not a JSON object")).toMatchObject({ stopped: true, readable: false });
     expect(toControl({ stopGeneration: -1, stopped: true }).stopGeneration).toBe(0);
+  });
+});
+
+describe("requests for apps (PR D)", () => {
+  const good = { id: "1796637845000-0a1b2c3d", conversation: "claude-r", task: "t-release", apps: ["com.apple.TextEdit"],
+    foreground: false, durationSeconds: 7200, reason: "check the build", createdAt: "2026-12-07T10:04:05Z" };
+
+  it("keeps the requests it can show, oldest first, and drops what is not one", () => {
+    const later = { ...good, id: "1796637900000-ffffffff", conversation: "codex-r", foreground: true, createdAt: "2026-12-07T10:05:00Z" };
+    const requests = toRequests([later, good, null, [1], { ...good, id: "../x" }, { ...good, apps: [] }, { ...good, durationSeconds: 0 },
+      { ...good, conversation: "" }, { ...good, createdAt: "never" }]);
+    expect(requests.map((r) => r.conversation)).toEqual(["claude-r", "codex-r"]);
+    expect(requests[0]).toMatchObject({ apps: ["com.apple.TextEdit"], foreground: false, task: "t-release", reason: "check the build" });
+    expect(requests[1].foreground).toBe(true);
+    expect(toRequests(undefined)).toEqual([]);
+    // A conversation of another Shifu home keeps its home, so the card can tell two same-named ones apart.
+    expect(requests[0].home).toBeNull();
+    expect(toRequests([{ ...good, otherHome: "~/.shifu" }])[0].home).toBe("~/.shifu");
+    // The title is the launch record's; a client Shifu did not start says so.
+    expect(toRequests([{ ...good, title: "Fix the build" }])[0].title).toBe("Fix the build");
+    expect(requests[0].standalone).toBe(false);
+    expect(toRequests([{ ...good, standalone: true }])[0].standalone).toBe(true);
+  });
+
+  it("says how long a grant lasts", () => {
+    expect(durationText(7200)).toMatch(/^(2 h|2 小时)$/);
+    expect(durationText(1800)).toMatch(/^(30 min|30 分钟)$/);
+    expect(durationText(5400)).toMatch(/^(1 h 30 min|1 小时 30 分)$/);
+  });
+
+  it("names the grant refusals", () => {
+    for (const code of ["grant_required", "grant_scope", "grant_expired", "grant_revoked", "task_unknown"]) {
+      expect(REFUSAL_CODES).toContain(code);
+      expect(reasonOf(code)).toBeTruthy();
+    }
   });
 });

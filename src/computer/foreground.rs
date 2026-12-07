@@ -109,8 +109,22 @@ pub fn policy(mode: Option<&str>, idle: Option<&str>, settings: &Value) -> Resul
 /// Why a request takes the foreground or the clipboard, if it does at the start.
 pub fn reason(method: &str, params: &Value) -> Option<&'static str> {
     if params["restoreWindow"] == true { Some("restore_window") }
-    else if method == "pasteText" { Some("clipboard") }
+    else if uses_clipboard(method, params) { Some("clipboard") }
     else { None }
+}
+
+/// Whether a request reaches the person's clipboard: `paste-text`, and a copy, cut or paste shortcut (Cmd+C, Cmd+X,
+/// Cmd+V) sent with `press-key` or `hotkey`. The one classifier for both the idle gate (`reason`) and the grant
+/// check (`record::needs_foreground_grant`). The helper takes a chord's parts in any order (`KeyChord.parse`), so the
+/// key and the modifier are looked for anywhere in it.
+pub fn uses_clipboard(method: &str, params: &Value) -> bool {
+    method == "pasteText" || (matches!(method, "pressKey" | "hotkey") && params["key"].as_str().is_some_and(clipboard_chord))
+}
+
+fn clipboard_chord(key: &str) -> bool {
+    let parts: Vec<String> = key.split('+').map(|p| p.trim().to_lowercase()).collect();
+    parts.iter().any(|p| matches!(p.as_str(), "v" | "c" | "x"))
+        && parts.iter().any(|m| matches!(m.as_str(), "cmd" | "command" | "meta" | "super" | "win" | "cmdorctrl" | "commandorcontrol" | "⌘"))
 }
 
 /// Waits up to `budget` for the person to pause. `Ok(details)` to go ahead, `Err(response)` to refuse.
@@ -151,9 +165,11 @@ pub fn changes_screen(method: &str) -> bool {
 const TYPING_WINDOW_SECONDS: f64 = 3.0;
 
 /// Answers to the typing question that end the wait and stand for the action, which is not sent: the person's Stop
-/// (since the action was accepted) and the protections that would refuse the action itself. Any other failure (an
-/// older helper that does not know the question, an app it cannot find) is no reason to wait, and the action goes.
-pub const ENDS_TYPING_WAIT: [&str; 5] = ["computer_stopped", "app_blocked", "shifu_protected", "security_prompt_protected", "permission_denied"];
+/// (since the action was accepted), and the protections and grant refusals that would refuse the action itself.
+/// Any other failure (an older helper that does not know the question, an app it cannot find) is no reason to wait,
+/// and the action goes.
+pub const ENDS_TYPING_WAIT: [&str; 10] = ["computer_stopped", "app_blocked", "shifu_protected", "security_prompt_protected", "permission_denied",
+    "grant_required", "grant_scope", "grant_expired", "grant_revoked", "task_unknown"];
 
 /// Before an action is sent, waits while the person is typing in the app it aims at, like the idle gate: `query`
 /// asks the helper (`typingState`, read-only, resolves only the app), and the wait lasts up to `budget`. `Ok(waited)`

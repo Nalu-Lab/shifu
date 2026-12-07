@@ -710,14 +710,30 @@ fn confirm_person_with(caller: Res<Caller>, reason: &str, authenticate: impl FnO
     }
 }
 
-/// The ID of the one task `agent` belongs to, from the task list alone; `None` when it is in none, in several, or
-/// the list cannot be read.
-pub(crate) fn task_of(home: &Path, agent: &str) -> Option<String> {
-    let list = tasks(home).ok()?;
-    let mut found = list.iter().filter(|t| t.agents.iter().any(|a| a == agent));
-    match (found.next(), found.next()) {
-        (Some(task), None) => Some(task.id.clone()),
-        _ => None,
+/// As `confirm_person`, for a step the desktop app also runs when the person clicks its button (`shifu computer
+/// permissions` from the readiness panel, which has no terminal of its own): a conversation and its children are still
+/// refused before any dialog, and every other caller gets the macOS dialog, whose answer decides.
+pub(crate) fn confirm_owner(reason: &str) -> Res<()> {
+    confirm_owner_with(master_caller(&shifu_home()), reason, authenticate)
+}
+
+fn confirm_owner_with(caller: Res<Caller>, reason: &str, authenticate: impl FnOnce(&str) -> Res<()>) -> Res<()> {
+    match caller.as_ref().map(master_refusal) {
+        Ok(None | Some(Refusal::NoTerminal)) => authenticate(reason),
+        // A conversation, or a caller that cannot be told apart: refused as `confirm_person` refuses it, no dialog.
+        _ => confirm_person_with(caller, reason, |_| Err(unconfirmed())),
+    }
+}
+
+/// The ID of the one task `agent` belongs to, from the task list alone: `Ok(None)` when it is in none, an error when
+/// that cannot be told (the list unreadable, or the conversation in more than one task).
+pub(crate) fn task_membership(home: &Path, agent: &str) -> Res<Option<String>> {
+    let list = tasks(home)?;
+    let found: Vec<&Task> = list.iter().filter(|t| t.agents.iter().any(|a| a == agent)).collect();
+    match found.as_slice() {
+        [] => Ok(None),
+        [task] => Ok(Some(task.id.clone())),
+        _ => Err(crate::trf!("{agent} 同时在 {} 个任务里", "{agent} is in {} tasks at once", found.len())),
     }
 }
 
@@ -998,6 +1014,34 @@ mod tests {
             lineage: vec![900, 800, 700],
             panes: vec![(4000, "/dev/ttys040".into()), (5000, "/dev/ttys050".into())],
         }
+    }
+
+    #[test]
+    fn task_membership_tells_no_task_from_an_unknown_one() {
+        let home = std::env::temp_dir().join(format!("shifu-membership-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&home);
+        std::fs::create_dir_all(&home).unwrap();
+        assert_eq!(task_membership(&home, "a"), Ok(None), "no task list: in no task");
+        std::fs::write(home.join("tasks.json"), "{ not json").unwrap();
+        assert!(task_membership(&home, "a").is_err(), "an unreadable list is not 'no task'");
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn confirming_the_owner_also_asks_a_caller_without_a_terminal_but_never_a_conversation() {
+        let asked = std::cell::RefCell::new(Vec::<String>::new());
+        let dialog = |reason: &str| { asked.borrow_mut().push(reason.to_string()); Ok(()) };
+        for caller in [Caller { marked: true, ..person() }, Caller { lineage: vec![900, 4000], ..person() },
+            Caller { terminal: Some("/dev/ttys040".into()), stdin: None, ..person() }] {
+            assert!(confirm_owner_with(Ok(caller), "permissions", dialog).is_err());
+        }
+        assert!(confirm_owner_with(Err("no process list".into()), "permissions", dialog).is_err());
+        assert!(asked.borrow().is_empty(), "no dialog was opened: {:?}", asked.borrow());
+        // The desktop app's button (no terminal) and the person at a terminal get the dialog.
+        assert!(confirm_owner_with(Ok(Caller { terminal: None, stdin: None, ..person() }), "permissions", dialog).is_ok());
+        assert!(confirm_owner_with(Ok(person()), "permissions", dialog).is_ok());
+        assert_eq!(*asked.borrow(), ["permissions", "permissions"]);
+        assert!(confirm_owner_with(Ok(person()), "permissions", |_| Err("declined".into())).is_err());
     }
 
     #[test]

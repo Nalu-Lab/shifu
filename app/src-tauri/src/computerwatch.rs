@@ -7,7 +7,8 @@
 //! - `actions/shots/<name>`: the before/after screenshots those lines name. Served only by bare file name.
 //! - `control.json`: `{"v":1,"stopped","stoppedAt","stopGeneration","overlay"}`. Stop and Resume here, or
 //!   `shifu computer stop-all` / `resume`. Fields the app does not know are kept as they are.
-//! - `grants/<conversation>.json` (PR D): Stop sets `revokedAt` on each, for good.
+//! - `grants/<conversation>.json` (PR D): Stop sets `revokedAt` on each, for good. Written only here, when the person
+//!   approves a request from `grant-requests/<id>.json` (`shifu::computer::grants`); there is no command for it.
 //!
 //! A watcher stats those files every `POLL` and pushes `computer` to the page when anything changed, the way the
 //! agent list is pushed (agents.rs).
@@ -71,6 +72,8 @@ pub struct Snapshot {
     /// switch itself was not written.)
     #[serde(rename = "revokeError", skip_serializing_if = "Option::is_none")]
     pub revoke_error: Option<String>,
+    /// Requests for apps waiting for the person (`shifu computer request`), oldest first, without token hashes.
+    pub requests: Vec<Value>,
 }
 
 #[derive(Serialize, Clone, Debug, PartialEq, Default)]
@@ -284,9 +287,11 @@ pub fn write_control_seen(home: &Path, stopped: Option<bool>, overlay: Option<bo
     Ok(control)
 }
 
-/// Stop takes back every grant for good (PR D's `grants/*.json`): `revokedAt` is set on each that has none.
+/// Stop takes back for good every grant approved before it (PR D's `grants/*.json`, `generation` below `before`, the
+/// Stop's own `stopGeneration`): `revokedAt` is set on each that has none. Under `control.lock`, the lock approval
+/// takes, so a Resume and a fresh approval that came after this Stop are never swept by it.
 /// Returns how many it revoked; a file it cannot read or write is reported and the others are still done.
-pub fn revoke_grants(home: &Path, now: SystemTime) -> (usize, Vec<String>) {
+pub fn revoke_grants(home: &Path, before: u64, now: SystemTime) -> (usize, Vec<String>) {
     let dir = home.join("grants");
     // The folder itself, never one a link points to: Stop rewrites only grants.
     match fs::symlink_metadata(&dir) {
@@ -295,6 +300,10 @@ pub fn revoke_grants(home: &Path, now: SystemTime) -> (usize, Vec<String>) {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return (0, Vec::new()),
         Err(e) => return (0, vec![format!("{}: {e}", dir.display())]),
     }
+    let _lock = match ControlLock::take(home) {
+        Ok(lock) => lock,
+        Err(e) => return (0, vec![e]),
+    };
     let entries = match fs::read_dir(&dir) {
         Ok(entries) => entries,
         Err(e) => return (0, vec![format!("{}: {e}", dir.display())]),
@@ -310,6 +319,8 @@ pub fn revoke_grants(home: &Path, now: SystemTime) -> (usize, Vec<String>) {
                 return Err("not a JSON object".to_string());
             };
             if grant.get("revokedAt").is_some_and(|v| !v.is_null()) { return Ok(false); }
+            // Approved after this Stop (a Resume came between): not this Stop's to take back.
+            if grant.get("generation").and_then(Value::as_u64).is_some_and(|g| g >= before) { return Ok(false); }
             grant.insert("revokedAt".into(), json!(rfc3339(now)));
             let text = serde_json::to_string_pretty(&Value::Object(grant)).map_err(|e| e.to_string())? + "\n";
             shifu::app_session::write_atomic_private(&path, &text).map(|_| true)
@@ -386,17 +397,47 @@ pub fn rfc3339(at: SystemTime) -> String {
 pub fn snapshot(home: &Path, hotkey: Hotkey) -> Snapshot {
     let (actions, skipped) = read_actions(home, MAX_ACTIONS);
     let (control, control_error) = read_control(home);
-    Snapshot { actions, skipped, control: Value::Object(control), control_error, hotkey, revoke_error: None }
+    let mut requests = shifu::computer::grants::list_requests(home, SystemTime::now());
+    label_homes(&mut requests, &shifu::agent::shifu_home());
+    Snapshot { actions, skipped, control: Value::Object(control), control_error, hotkey, revoke_error: None, requests }
+}
+
+/// Marks each request whose conversation Shifu launched in a home other than this app's (`app_home`) with that
+/// home (`otherHome`, `~`-shortened), so a card never passes off a workbench conversation as this window's namesake.
+/// The card's title comes from the request (the launch record), never from this window's conversations.
+fn label_homes(requests: &mut [Value], app_home: &Path) {
+    let canonical = |p: &Path| fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+    let mine = canonical(app_home);
+    let user = std::env::var_os("HOME").map(PathBuf::from);
+    for request in requests {
+        let other = request["home"].as_str().map(PathBuf::from).filter(|home| canonical(home) != mine).map(|home| {
+            match user.as_deref().and_then(|u| home.strip_prefix(u).ok()) {
+                Some(rest) => format!("~/{}", rest.display()),
+                None => home.display().to_string(),
+            }
+        });
+        request["otherHome"] = serde_json::json!(other);
+    }
 }
 
 /// What changing files look like from outside: name, length and modification time of each file the page reads.
 fn signature(home: &Path) -> Vec<(PathBuf, u64, Option<SystemTime>)> {
     let mut files = day_files(home);
     files.push(home.join("control.json"));
-    files.into_iter().filter_map(|p| {
+    // A request arriving, answered, replaced or expiring (no file changes then: the count of waiting ones does).
+    files.push(home.join(shifu::computer::grants::REQUESTS));
+    if let Ok(entries) = fs::read_dir(home.join(shifu::computer::grants::REQUESTS)) {
+        let mut requests: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
+        requests.sort();
+        files.extend(requests);
+    }
+    let mut seen: Vec<_> = files.into_iter().filter_map(|p| {
         let meta = fs::symlink_metadata(&p).ok()?;
         Some((p, meta.len(), meta.modified().ok()))
-    }).collect()
+    }).collect();
+    let waiting = shifu::computer::grants::list_requests(home, SystemTime::now()).len();
+    seen.push((home.join(shifu::computer::grants::REQUESTS), waiting as u64, None));
+    seen
 }
 
 fn hotkey_of(app: &AppHandle) -> Hotkey {
@@ -406,24 +447,26 @@ fn hotkey_of(app: &AppHandle) -> Hotkey {
 /// The app menu's way into the panel (Shifu → Computer Use…), whatever happened lately.
 pub const MENU_ID: &str = "computer-watch";
 
-/// Its text: it says Stopped while Stop is on. (PR D adds waiting approval requests here.)
-pub fn menu_label(chinese: bool, stopped: bool) -> &'static str {
-    match (chinese, stopped) {
-        (true, false) => "电脑操作…",
-        (true, true) => "电脑操作（已停止）…",
-        (false, false) => "Computer Use…",
-        (false, true) => "Computer Use (Stopped)…",
+/// Its text: it says Stopped while Stop is on, else how many requests wait for the person.
+pub fn menu_label(chinese: bool, stopped: bool, waiting: usize) -> String {
+    match (chinese, stopped, waiting) {
+        (true, false, 0) => "电脑操作…".into(),
+        (true, true, _) => "电脑操作（已停止）…".into(),
+        (true, false, n) => format!("电脑操作（{n} 个待批准）…"),
+        (false, false, 0) => "Computer Use…".into(),
+        (false, true, _) => "Computer Use (Stopped)…".into(),
+        (false, false, n) => format!("Computer Use ({n} waiting)…"),
     }
 }
 
-/// Brings the app menu's item up to date with the switch.
-fn mark_menu(app: &AppHandle, stopped: bool) {
+/// Brings the app menu's item up to date with the switch and the waiting requests.
+fn mark_menu(app: &AppHandle, stopped: bool, waiting: usize) {
     let Some(menu) = app.menu() else { return };
     let Ok(items) = menu.items() else { return };
     for item in items {
         let Some(sub) = item.as_submenu() else { continue };
         if let Some(found) = sub.get(MENU_ID).and_then(|i| i.as_menuitem().cloned()) {
-            if let Err(e) = found.set_text(menu_label(crate::ui_chinese(), stopped)) {
+            if let Err(e) = found.set_text(menu_label(crate::ui_chinese(), stopped, waiting)) {
                 eprintln!("shifu-app: computer menu item: {e}");
             }
             return;
@@ -433,7 +476,7 @@ fn mark_menu(app: &AppHandle, stopped: bool) {
 
 fn push(app: &AppHandle) {
     let snapshot = snapshot(&home(), hotkey_of(app));
-    mark_menu(app, snapshot.control.get("stopped").and_then(Value::as_bool).unwrap_or(false));
+    mark_menu(app, snapshot.control.get("stopped").and_then(Value::as_bool).unwrap_or(false), snapshot.requests.len());
     if let Err(e) = app.emit("computer", snapshot) {
         eprintln!("shifu-app: emit computer failed: {e}");
     }
@@ -443,7 +486,8 @@ fn push(app: &AppHandle) {
 pub fn spawn_watcher(app: AppHandle) {
     std::thread::spawn(move || {
         let mut seen = signature(&home());
-        mark_menu(&app, read_control(&home()).0.get("stopped").and_then(Value::as_bool).unwrap_or(false));
+        let first = snapshot(&home(), Hotkey::default());
+        mark_menu(&app, first.control.get("stopped").and_then(Value::as_bool).unwrap_or(false), first.requests.len());
         loop {
             std::thread::sleep(POLL);
             let now = signature(&home());
@@ -460,8 +504,9 @@ pub fn spawn_watcher(app: AppHandle) {
 /// so the panel never claims they all were.
 fn stop_all(home: &Path) -> Result<Option<String>, String> {
     let now = SystemTime::now();
-    write_control(home, Some(true), None, now)?;
-    let (_, errors) = revoke_grants(home, now);
+    let control = write_control(home, Some(true), None, now)?;
+    let generation = control.get("stopGeneration").and_then(Value::as_u64).unwrap_or(u64::MAX);
+    let (_, errors) = revoke_grants(home, generation, now);
     if errors.is_empty() { return Ok(None); }
     for e in &errors { eprintln!("shifu-app: revoke grant: {e}"); }
     Ok(Some(shifu::trf!("已停止，但有 {} 份批准没能收回，恢复前请检查：{}", "Stopped, but {} permissions could not be withdrawn; check them before resuming: {}",
@@ -528,7 +573,7 @@ pub async fn computer_watch_get(app: AppHandle) -> Snapshot {
     tauri::async_runtime::spawn_blocking(move || snapshot(&home(), hotkey)).await.unwrap_or_else(|e| Snapshot {
         // Not read: counts as stopped, as an unreadable switch does.
         actions: Vec::new(), skipped: 0, control: Value::Object(stopped_control(Map::new())), control_error: Some(e.to_string()),
-        hotkey: Hotkey::default(), revoke_error: None,
+        hotkey: Hotkey::default(), revoke_error: None, requests: Vec::new(),
     })
 }
 
@@ -549,7 +594,26 @@ pub async fn computer_control_set(app: AppHandle, stopped: Option<bool>, overlay
         }
         let mut snapshot = snapshot(&home, hotkey);
         snapshot.revoke_error = revoke_error;
-        mark_menu(&app, snapshot.control.get("stopped").and_then(Value::as_bool).unwrap_or(false));
+        mark_menu(&app, snapshot.control.get("stopped").and_then(Value::as_bool).unwrap_or(false), snapshot.requests.len());
+        Ok(snapshot)
+    }).await.map_err(|e| e.to_string())?
+}
+
+/// The person's answer to an agent's request for apps (PR D), from the panel's card: approve writes the grant (bound
+/// to the request's token hash and the current stop generation; refused while stopped), deny drops the request. This
+/// is the only way a grant is given: there is no command for it, and agents cannot reach Shifu's windows.
+pub fn answer(home: &Path, id: &str, approve: bool, now: SystemTime) -> Result<(), String> {
+    if approve { shifu::computer::grants::approve(home, id, now).map(|_| ()) } else { shifu::computer::grants::deny(home, id) }
+}
+
+#[tauri::command]
+pub async fn computer_grant_answer(app: AppHandle, id: String, approve: bool) -> Result<Snapshot, String> {
+    let hotkey = hotkey_of(&app);
+    tauri::async_runtime::spawn_blocking(move || {
+        let home = home();
+        answer(&home, &id, approve, SystemTime::now())?;
+        let snapshot = snapshot(&home, hotkey);
+        mark_menu(&app, snapshot.control.get("stopped").and_then(Value::as_bool).unwrap_or(false), snapshot.requests.len());
         Ok(snapshot)
     }).await.map_err(|e| e.to_string())?
 }
@@ -820,13 +884,13 @@ mod tests {
         // A grants folder that cannot be listed is not an empty one.
         let unlisted = Home::new("unlisted");
         fs::write(unlisted.0.join("grants"), "not a folder").unwrap();
-        assert_eq!(revoke_grants(&unlisted.0, SystemTime::now()).1.len(), 1);
+        assert_eq!(revoke_grants(&unlisted.0, 1, SystemTime::now()).1.len(), 1);
         // A grants folder that is a link elsewhere is not followed: nothing there is rewritten.
         let linked = Home::new("linked-grants");
         let elsewhere = Home::new("elsewhere");
         elsewhere.write("notes.json", r#"{"keep":true}"#);
         std::os::unix::fs::symlink(&elsewhere.0, linked.0.join("grants")).unwrap();
-        assert_eq!(revoke_grants(&linked.0, SystemTime::now()).1.len(), 1);
+        assert_eq!(revoke_grants(&linked.0, 1, SystemTime::now()).1.len(), 1);
         assert_eq!(fs::read_to_string(elsewhere.0.join("notes.json")).unwrap(), r#"{"keep":true}"#);
     }
 
@@ -867,22 +931,26 @@ mod tests {
         // One isolated computer home for both sides: the relay of the merged CLI and this panel.
         let home = Home::new("end-to-end");
         let mut relay = Relay::new(home.0.clone());
-        let click = |generation: u64| json!({"id":1,"method":"click","conversation":"claude-1","task":"t-1","stopGeneration":generation,
-            "params":{"app":"TextEdit","windowId":7,"x":10,"y":10}});
+        // The conversation's grant, approved from the panel's card (PR D); the CLI sends its launch secret.
+        let approve_one = || { let id = ask(&home.0, "claude-1", &["com.apple.TextEdit"]); answer(&home.0, &id, true, SystemTime::now()).unwrap(); };
+        approve_one();
+        let tokens = || vec![launch_token("claude-1")];
+        let click = |generation: u64| json!({"id":1,"method":"click","conversation":"claude-1","stopGeneration":generation,
+            "grantTokens":tokens(),"params":{"app":"TextEdit","windowId":7,"x":10,"y":10}});
         let clicked = json!({"id":1,"ok":true,"result":{"action":{"targetWindowId":7},"verification":{"state":"verified"}}});
         // Running: the click reaches the (fake) helper and is recorded.
         let mut sent = 0;
-        let answer = relay.handle_then(click(0), |_| { sent += 1; Ok(clicked.clone()) }, |_, _| true).unwrap();
-        assert_eq!((answer["ok"].clone(), sent), (json!(true), 1));
+        let first = relay.handle_then(click(0), |_| { sent += 1; Ok(clicked.clone()) }, |_, _| true).unwrap();
+        assert_eq!((first["ok"].clone(), sent), (json!(true), 1));
 
         // The person presses Stop in the panel: the command's own path.
         assert_eq!(stop_all(&home.0).unwrap(), None);
 
         // A click noted before the Stop (generation 0) and one noted after it (1): both refused, neither sent.
         for generation in [0, 1] {
-            let answer = relay.handle_then(click(generation), |_| panic!("the helper got a click while stopped"), |_, _| true).unwrap();
-            assert_eq!(answer["ok"], json!(false), "{answer}");
-            assert_eq!(answer["error"]["code"], json!("computer_stopped"), "{answer}");
+            let refused = relay.handle_then(click(generation), |_| panic!("the helper got a click while stopped"), |_, _| true).unwrap();
+            assert_eq!(refused["ok"], json!(false), "{refused}");
+            assert_eq!(refused["error"]["code"], json!("computer_stopped"), "{refused}");
         }
         // The panel reads the relay's record: the click, then the two refusals, for the same conversation.
         let (actions, skipped) = read_actions(&home.0, 100);
@@ -899,11 +967,14 @@ mod tests {
             assert!(action["id"].is_string() && action["kind"] == "click" && action["summary"].is_string(), "{action}");
             assert!(action["at"].as_str().is_some_and(|at| at.ends_with('Z') && at.len() == 24), "{action}");
         }
-        // After the person's Resume (naming the Stop they saw), a click noted at the current generation is sent again;
-        // one noted before the Stop never is.
+        // After the person's Resume (naming the Stop they saw), a click noted before the Stop never runs, and the grant
+        // from before the Stop is void; once the person approves a new request, a click at the current generation runs.
         write_control_seen(&home.0, Some(false), None, SystemTime::now(), Some(1)).unwrap();
-        let answer = relay.handle_then(click(0), |_| panic!("an old request ran after Resume"), |_, _| true).unwrap();
-        assert_eq!(answer["error"]["code"], json!("computer_stopped"));
+        let refused = relay.handle_then(click(0), |_| panic!("an old request ran after Resume"), |_, _| true).unwrap();
+        assert_eq!(refused["error"]["code"], json!("computer_stopped"));
+        let refused = relay.handle_then(click(1), |_| panic!("a grant from before the Stop was used"), |_, _| true).unwrap();
+        assert_eq!(refused["error"]["code"], json!("grant_revoked"), "{refused}");
+        approve_one();
         let mut sent = 0;
         relay.handle_then(click(1), |_| { sent += 1; Ok(clicked.clone()) }, |_, _| true).unwrap();
         assert_eq!(sent, 1);
@@ -921,8 +992,24 @@ mod tests {
         assert_eq!(read("claude-1.json")["apps"], json!(["com.apple.TextEdit"]));
         assert_eq!(read("codex-2.json")["revokedAt"], json!("2026-12-01T00:00:00Z"));
         assert!(read_control(&home.0).0["stopped"].as_bool().unwrap());
-        let (revoked, errors) = revoke_grants(&home.0, SystemTime::now());
+        let (revoked, errors) = revoke_grants(&home.0, u64::MAX, SystemTime::now());
         assert_eq!((revoked, errors.len()), (0, 1));
+    }
+
+    #[test]
+    fn a_stop_never_sweeps_a_grant_approved_after_it() {
+        let home = Home::new("late-grant");
+        // Approved at generation 0, before the Stop; and one approved after a Resume, at generation 1.
+        home.write("grants/old.json", r#"{"v":1,"conversation":"old","generation":0,"revokedAt":null}"#);
+        home.write("grants/fresh.json", r#"{"v":1,"conversation":"fresh","generation":1,"revokedAt":null}"#);
+        // The sweep of the Stop that made generation 1 (it set stopGeneration 1) runs late.
+        assert_eq!(revoke_grants(&home.0, 1, SystemTime::now()), (1, Vec::new()));
+        let read = |name: &str| serde_json::from_str::<Value>(&fs::read_to_string(home.0.join("grants").join(name)).unwrap()).unwrap();
+        assert!(read("old.json")["revokedAt"].is_string());
+        assert!(read("fresh.json")["revokedAt"].is_null());
+        // A grant with no generation is taken back.
+        home.write("grants/unknown.json", r#"{"v":1,"conversation":"unknown","revokedAt":null}"#);
+        assert_eq!(revoke_grants(&home.0, 1, SystemTime::now()).0, 1);
     }
 
     #[test]
@@ -980,8 +1067,12 @@ mod tests {
     #[test]
     fn the_computer_home_is_the_relays_the_system_users_whatever_the_environment_says() {
         // The relay's place: HOME and SHIFU_COMPUTER_HOME do not move it (only the relay's debug-build test
-        // override would, and this test run does not set it).
-        if std::env::var_os("SHIFU_COMPUTER_TEST_FIXED_HOME").is_none() {
+        // overrides would: SHIFU_COMPUTER_TEST_FIXED_HOME, or a temporary SHIFU_HOME, which keeps it beside itself).
+        let temporary = std::env::var_os("SHIFU_HOME").map(PathBuf::from).is_some_and(|h| {
+            let temp = std::env::temp_dir();
+            [temp.canonicalize().unwrap_or(temp.clone()), temp, PathBuf::from("/tmp"), PathBuf::from("/private/tmp")].iter().any(|t| h.starts_with(t))
+        });
+        if std::env::var_os("SHIFU_COMPUTER_TEST_FIXED_HOME").is_none() && !temporary {
             let system = system_home().expect("a home folder in the user database");
             assert_eq!(home(), system.join(".shifu/computer"));
         }
@@ -992,10 +1083,95 @@ mod tests {
     }
 
     #[test]
-    fn the_menu_item_says_when_computer_use_is_stopped() {
-        assert_eq!(menu_label(false, false), "Computer Use…");
-        assert_eq!(menu_label(false, true), "Computer Use (Stopped)…");
-        assert_eq!(menu_label(true, true), "电脑操作（已停止）…");
+    fn the_menu_item_says_when_computer_use_is_stopped_or_requests_wait() {
+        assert_eq!(menu_label(false, false, 0), "Computer Use…");
+        assert_eq!(menu_label(false, true, 0), "Computer Use (Stopped)…");
+        assert_eq!(menu_label(true, true, 2), "电脑操作（已停止）…");
+        assert_eq!(menu_label(false, false, 2), "Computer Use (2 waiting)…");
+        assert_eq!(menu_label(true, false, 1), "电脑操作（1 个待批准）…");
+    }
+
+    /// The launch secret Shifu gave conversation `name` in these tests.
+    fn launch_token(name: &str) -> String { shifu::computer::grants::sha256_hex(&format!("launch {name}")) }
+
+    /// An agent's request, as `shifu computer request` writes it.
+    /// `at`: how long ago it was asked, so cards come in a known order.
+    fn ask_at(home: &Path, name: &str, apps: &[&str], ago: Duration) -> String {
+        use shifu::computer::grants::{Ask, caller, register_launch, request};
+        // Shifu launched it in a fixture Shifu home with no task list: in no task.
+        register_launch(home, &launch_token(name), &home.join("shifu-home"), name, None, SystemTime::now()).unwrap();
+        let me = caller(Some(name), None, Path::new("/nowhere/.shifu"), Some(Path::new("/nowhere/.shifu"))).unwrap();
+        let ask = Ask { apps: apps.iter().map(|a| a.to_string()).collect(), foreground: false, duration: Duration::from_secs(7200), reason: "check the build".into() };
+        request(home, &me, &launch_token(name), None, &ask, SystemTime::now() - ago).unwrap()["result"]["requestId"].as_str().unwrap().to_string()
+    }
+    fn ask(home: &Path, name: &str, apps: &[&str]) -> String { ask_at(home, name, apps, Duration::ZERO) }
+
+    #[test]
+    fn the_panel_lists_waiting_requests_without_hashes_and_its_answer_writes_or_drops_the_grant() {
+        let home = Home::new("requests");
+        let first = ask_at(&home.0, "claude-r", &["com.apple.TextEdit"], Duration::from_secs(60));
+        let before = signature(&home.0);
+        let second = ask(&home.0, "codex-r", &["com.apple.Notes"]);
+        assert_ne!(signature(&home.0), before, "a new request wakes the panel");
+        // One that expires changes no file, but still wakes it.
+        let stale = Home::new("expiring");
+        ask_at(&stale.0, "claude-r", &["com.apple.TextEdit"], Duration::from_secs(24 * 3600 - 1));
+        let waiting = signature(&stale.0);
+        std::thread::sleep(Duration::from_millis(1100));
+        assert_ne!(signature(&stale.0), waiting, "an expired request wakes the panel");
+        let listed = snapshot(&home.0, Hotkey::default()).requests;
+        assert_eq!(ids(&listed), [first.as_str(), second.as_str()]);
+        assert_eq!(listed[0]["conversation"], "claude-r");
+        assert_eq!(listed[0]["apps"], serde_json::json!(["com.apple.TextEdit"]));
+        assert!(!serde_json::to_string(&listed).unwrap().contains("tokenSha256"), "{listed:?}");
+        // Approve writes the grant, bound to the token's hash; deny drops the other request.
+        answer(&home.0, &first, true, SystemTime::now()).unwrap();
+        answer(&home.0, &second, false, SystemTime::now()).unwrap();
+        assert!(snapshot(&home.0, Hotkey::default()).requests.is_empty());
+        // Grant files are named by the token's hash, not the conversation.
+        let grant_file = |name: &str| home.0.join("grants").join(format!("{}.json", &shifu::computer::grants::sha256_hex(&launch_token(name))[..32]));
+        let grant: Value = serde_json::from_str(&fs::read_to_string(grant_file("claude-r")).unwrap()).unwrap();
+        assert_eq!((&grant["apps"], &grant["conversation"]), (&serde_json::json!(["com.apple.TextEdit"]), &serde_json::json!("claude-r")));
+        assert_eq!(grant["tokenSha256"], shifu::computer::grants::sha256_hex(&launch_token("claude-r")));
+        assert!(grant["revokedAt"].is_null());
+        assert!(!grant_file("codex-r").exists());
+        // An answered request is gone: answering again fails.
+        assert!(answer(&home.0, &first, true, SystemTime::now()).is_err());
+    }
+
+    /// The default two homes, with a conversation of the same name in each: both cards together, each with the
+    /// title and home of its own launch. Only the one not of this app's home is marked as another home's.
+    #[test]
+    fn same_named_conversations_of_two_homes_each_show_their_own_title_and_home() {
+        use shifu::computer::grants::{Ask, Card, Launch, register_launch, request_with};
+        let fixed = Home::new("two-homes");
+        let (workbench, app) = (fixed.0.join("user/.shifu"), fixed.0.join("user/.shifu/app"));
+        fs::create_dir_all(&app).unwrap();
+        let ask = Ask { apps: vec!["com.apple.TextEdit".into()], foreground: false, duration: Duration::from_secs(7200), reason: "edit".into() };
+        for (home, title, ago) in [(&workbench, "Workbench chat", 60), (&app, "Desktop chat", 0)] {
+            let token = shifu::computer::grants::new_token().unwrap();
+            register_launch(&fixed.0, &token, home, "claude-same", Some(title), SystemTime::now()).unwrap();
+            let launch = Launch { home: home.clone(), home_tag: None, conversation: "claude-same".into(), title: Some(title.into()) };
+            request_with(&fixed.0, &launch.caller(), &Card { launch: Some(&launch), standalone: false }, &token, None, &ask,
+                SystemTime::now() - Duration::from_secs(ago)).unwrap();
+        }
+        let mut listed = shifu::computer::grants::list_requests(&fixed.0, SystemTime::now());
+        label_homes(&mut listed, &app);
+        let cards: Vec<(Value, Value)> = listed.iter().map(|r| (r["title"].clone(), r["otherHome"].clone())).collect();
+        assert_eq!(cards, [
+            (serde_json::json!("Workbench chat"), serde_json::json!(workbench.display().to_string())),
+            (serde_json::json!("Desktop chat"), Value::Null),
+        ]);
+    }
+
+    #[test]
+    fn nothing_is_approved_while_stopped() {
+        let home = Home::new("stopped-approve");
+        let id = ask(&home.0, "claude-r", &["com.apple.TextEdit"]);
+        home.write("control.json", r#"{"v":1,"stopped":true,"stopGeneration":3}"#);
+        assert!(answer(&home.0, &id, true, SystemTime::now()).is_err());
+        assert!(!home.0.join("grants/claude-r.json").exists());
+        assert_eq!(snapshot(&home.0, Hotkey::default()).requests.len(), 1, "it still waits");
     }
 
     #[test]
