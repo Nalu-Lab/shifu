@@ -346,8 +346,9 @@ export const projectsScan = (protectedToo: boolean) => invoke<ProjectScan>("proj
 
 /** Shifu computer use (computerwatch.rs): the action record, the Stop switch and the hotkey's state. */
 export const computerWatchGet = () => invoke<WatchSnapshot>("computer_watch_get");
-/** Stop (`stopped: true`, which also takes back every grant), Resume (`false`), the agent cursor (`overlay`). */
-export const computerControlSet = (change: { stopped?: boolean; overlay?: boolean }) =>
+/** Stop (`stopped: true`, which also takes back every grant), Resume (`false`, with the `generation` of the Stop
+ *  the person saw: refused if another came since), the agent cursor (`overlay`). */
+export const computerControlSet = (change: { stopped?: boolean; overlay?: boolean; generation?: number }) =>
   invoke<WatchSnapshot>("computer_control_set", change);
 /** A screenshot of the record (`actions/shots/<name>`), as bytes. */
 export const computerShot = (name: string) => invoke<ArrayBuffer>("computer_shot", { name });

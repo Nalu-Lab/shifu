@@ -29,6 +29,8 @@ export interface ComputerAction {
 
 export interface Control {
   stopped: boolean;
+  /** Raised by every Stop; a Resume names the one it saw. */
+  stopGeneration: number;
   /** Milliseconds since 1970, when known. */
   stoppedAt: number | null;
   overlay: boolean;
@@ -143,8 +145,10 @@ export function toActions(lines: readonly unknown[]): { actions: ComputerAction[
 }
 
 export function toControl(raw: Record<string, unknown> | null | undefined): Control {
+  const generation = raw?.stopGeneration;
   return {
     stopped: raw?.stopped === true,
+    stopGeneration: typeof generation === "number" && Number.isSafeInteger(generation) && generation >= 0 ? generation : 0,
     stoppedAt: parseTime(raw?.stoppedAt),
     overlay: raw?.overlay !== false,
   };

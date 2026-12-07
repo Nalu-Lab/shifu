@@ -99,7 +99,12 @@ export class ComputerWatch {
   private readonly skippedNote = el("div", "watch-skipped");
   private readonly lightbox = el("div", "watch-lightbox");
   private actions: ComputerAction[] = [];
-  private control: Control = { stopped: false, stoppedAt: null, overlay: true };
+  private control: Control = { stopped: false, stopGeneration: 0, stoppedAt: null, overlay: true };
+  /** Every snapshot applied counts one: a command's answer older than a pushed snapshot is not applied over it. */
+  private applied = 0;
+  /** Stop could not take every permission back: said beside Resume until the next Stop or Resume works. */
+  private revokeError: string | null = null;
+  private panelExpiry: number | undefined;
   private controlError: string | null = null;
   private hotkey: Hotkey = { registered: false, error: null };
   private skipped = 0;
@@ -130,6 +135,7 @@ export class ComputerWatch {
       this.resumed = false;
       this.playStop();
       // Stopped, but a permission could not be taken back: the person should know before resuming.
+      this.revokeError = payload || null;
       if (payload) this.hooks.report(payload);
     });
     this.apply(await computerWatchGet());
@@ -152,6 +158,7 @@ export class ComputerWatch {
   apply(snapshot: WatchSnapshot | null): void {
     // A backend without computer use (an older one, a test's) answers nothing: nothing to show.
     if (!snapshot || typeof snapshot !== "object") return;
+    this.applied++;
     const { actions, dropped } = toActions(snapshot.actions ?? []);
     this.actions = actions;
     this.skipped = (snapshot.skipped ?? 0) + dropped;
@@ -289,6 +296,7 @@ export class ComputerWatch {
     this.panel.hidden = true;
     this.lightbox.hidden = true;
     this.headOrb.motes.stop();
+    window.clearTimeout(this.panelExpiry);
     this.burst.stop();
     this.shotObserver?.disconnect();
     this.shotObserver = null;
@@ -316,6 +324,9 @@ export class ComputerWatch {
       this.headState.textContent = tr("现在没有 agent 在操作这台 Mac", "No agent is acting on this Mac right now");
     }
     this.headOrb.motes.setEmitting(!!acting);
+    // Quiet again once the window passes, whatever task is on screen.
+    window.clearTimeout(this.panelExpiry);
+    if (acting) this.panelExpiry = window.setTimeout(() => this.render(), Math.max(50, acting.until - this.now() + 20));
     this.stopButton.classList.toggle("resume", stopped);
     this.stopButton.disabled = this.busy;
     this.stopLabel.textContent = stopped ? tr("恢复电脑操作", "Resume computer use") : tr("全部停止", "Stop all agents");
@@ -324,9 +335,12 @@ export class ComputerWatch {
       ? tr("agent 又能操作这台 Mac；之前批准的权限不会回来，每个任务要重新申请", "Agents may act on this Mac again; earlier permissions stay withdrawn, so each task asks again")
       : tr("马上停下所有 agent 的电脑操作，并收回所有批准过的权限", "Stop every agent's computer use at once and withdraw every permission given");
     this.stopNote.hidden = !(stopped || this.resumed);
-    this.stopNote.textContent = stopped
-      ? tr("停止也收回了所有批准过的权限。恢复以后，每个任务都要重新申请。", "Stopping also withdrew every permission given. After you resume, each task has to ask again.")
-      : tr("已恢复。之前批准的权限不会回来，每个任务要重新申请。", "Resumed. Earlier permissions stay withdrawn; each task has to ask again.");
+    this.stopNote.classList.toggle("warn", stopped && !!this.revokeError);
+    this.stopNote.textContent = stopped && this.revokeError
+      ? tr(`已停止，但有权限没能收回：${this.revokeError}`, `Stopped, but not every permission could be withdrawn: ${this.revokeError}`)
+      : stopped
+        ? tr("停止也收回了所有批准过的权限。恢复以后，每个任务都要重新申请。", "Stopping also withdrew every permission given. After you resume, each task has to ask again.")
+        : tr("已恢复。之前批准的权限不会回来，每个任务要重新申请。", "Resumed. Earlier permissions stay withdrawn; each task has to ask again.");
     this.hotkeyLine.classList.toggle("unavailable", !this.hotkey.registered);
     this.hotkeyLine.replaceChildren();
     if (this.hotkey.registered) {
@@ -513,13 +527,19 @@ export class ComputerWatch {
     this.renderPanel();
     // The switch is written at once; the button turns to Resume once the burst has landed in it.
     const landed = stop && this.panelOpen && !reducedMotion() ? new Promise((done) => window.setTimeout(done, BURST_MS)) : null;
+    const before = this.applied;
     try {
-      const [snapshot] = await Promise.all([computerControlSet({ stopped: stop }), landed]);
+      const change = stop ? { stopped: true } : { stopped: false, generation: this.control.stopGeneration };
+      const [snapshot] = await Promise.all([computerControlSet(change), landed]);
       this.resumed = !stop;
+      this.revokeError = null;
       this.busy = false;
-      this.apply(snapshot);
+      // The watcher may have pushed a newer state meanwhile (another Stop, the CLI): that one stands.
+      if (this.applied === before) this.apply(snapshot);
+      else this.render();
     } catch (error) {
       this.busy = false;
+      if (stop) this.revokeError = String(error);
       this.render();
       this.hooks.report(error);
       // A Stop whose permissions were not all taken back is still a Stop: show the switch as it is now.

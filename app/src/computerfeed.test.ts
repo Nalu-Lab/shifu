@@ -102,10 +102,11 @@ describe("who is acting now", () => {
 describe("the switch", () => {
   it("reads control.json with the relay's defaults", () => {
     expect(toControl({ v: 1, stopped: true, stoppedAt: "2026-12-07T10:04:05Z", stopGeneration: 3, overlay: false })).toEqual({
-      stopped: true, stoppedAt: at("2026-12-07T10:04:05Z"), overlay: false,
+      stopped: true, stopGeneration: 3, stoppedAt: at("2026-12-07T10:04:05Z"), overlay: false,
     });
-    expect(toControl({})).toEqual({ stopped: false, stoppedAt: null, overlay: true });
-    expect(toControl(null)).toEqual({ stopped: false, stoppedAt: null, overlay: true });
+    expect(toControl({})).toEqual({ stopped: false, stopGeneration: 0, stoppedAt: null, overlay: true });
+    expect(toControl(null)).toEqual({ stopped: false, stopGeneration: 0, stoppedAt: null, overlay: true });
+    expect(toControl({ stopGeneration: -1 }).stopGeneration).toBe(0);
     expect(toControl({ stopped: "yes" }).stopped).toBe(false);
   });
 });

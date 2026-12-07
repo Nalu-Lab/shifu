@@ -197,6 +197,13 @@ impl Drop for ControlLock {
 }
 
 pub fn write_control(home: &Path, stopped: Option<bool>, overlay: Option<bool>, now: SystemTime) -> Result<Map<String, Value>, String> {
+    write_control_seen(home, stopped, overlay, now, None)
+}
+
+/// `write_control` for a Resume the person gave while looking at Stop number `seen` (`stopGeneration`): refused when
+/// a newer Stop came meanwhile (the hotkey, `stop-all`), so a Resume never clears a Stop nobody saw.
+pub fn write_control_seen(home: &Path, stopped: Option<bool>, overlay: Option<bool>, now: SystemTime, seen: Option<u64>)
+    -> Result<Map<String, Value>, String> {
     fs::create_dir_all(home).map_err(|e| format!("{}: {e}", home.display()))?;
     let _lock = ControlLock::take(home)?;
     // A file that cannot be read is replaced by Stop, which must work whatever state the switch was left in. Anything
@@ -204,6 +211,10 @@ pub fn write_control(home: &Path, stopped: Option<bool>, overlay: Option<bool>, 
     let (mut control, unreadable) = read_control(home);
     if let Some(error) = unreadable && stopped != Some(true) {
         return Err(error);
+    }
+    let generation = control.get("stopGeneration").and_then(Value::as_u64).unwrap_or(0);
+    if stopped == Some(false) && let Some(seen) = seen && seen != generation {
+        return Err(shifu::trf!("恢复前又停了一次（第 {} 次），请看一眼再恢复", "Stopped again before this Resume (stop {}); look again, then resume", generation));
     }
     control.insert("v".into(), json!(1));
     if let Some(stopped) = stopped {
@@ -434,7 +445,8 @@ pub async fn computer_watch_get(app: AppHandle) -> Snapshot {
 /// Stop (`stopped: true`), Resume (`false`), the agent cursor (`overlay`). Resume is the person's: it comes only from
 /// this button (or `shifu computer resume`, which asks macOS to confirm the owner); grants stay revoked.
 #[tauri::command]
-pub async fn computer_control_set(app: AppHandle, stopped: Option<bool>, overlay: Option<bool>) -> Result<Snapshot, String> {
+pub async fn computer_control_set(app: AppHandle, stopped: Option<bool>, overlay: Option<bool>, generation: Option<u64>)
+    -> Result<Snapshot, String> {
     let hotkey = hotkey_of(&app);
     tauri::async_runtime::spawn_blocking(move || {
         let home = home();
@@ -442,7 +454,7 @@ pub async fn computer_control_set(app: AppHandle, stopped: Option<bool>, overlay
             stop_all(&home)?;
             if overlay.is_some() { write_control(&home, None, overlay, SystemTime::now())?; }
         } else {
-            write_control(&home, stopped, overlay, SystemTime::now())?;
+            write_control_seen(&home, stopped, overlay, SystemTime::now(), generation)?;
         }
         let snapshot = snapshot(&home, hotkey);
         mark_menu(&app, snapshot.control.get("stopped").and_then(Value::as_bool).unwrap_or(false));
@@ -577,6 +589,19 @@ mod tests {
         // The lock is a file of its own, private.
         use std::os::unix::fs::PermissionsExt;
         assert_eq!(fs::metadata(home.0.join("control.lock")).unwrap().permissions().mode() & 0o777, 0o600);
+    }
+
+    #[test]
+    fn a_resume_never_clears_a_stop_it_did_not_see() {
+        let home = Home::new("seen");
+        let now = SystemTime::now();
+        write_control(&home.0, Some(true), None, now).unwrap();
+        // The hotkey stops again while the person's Resume (made looking at stop 1) waits for the lock.
+        write_control(&home.0, Some(true), None, now).unwrap();
+        assert!(write_control_seen(&home.0, Some(false), None, now, Some(1)).is_err());
+        assert_eq!(read_control(&home.0).0["stopped"], json!(true));
+        write_control_seen(&home.0, Some(false), None, now, Some(2)).unwrap();
+        assert_eq!(read_control(&home.0).0["stopped"], json!(false));
     }
 
     #[test]

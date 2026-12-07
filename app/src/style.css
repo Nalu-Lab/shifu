@@ -4177,6 +4177,11 @@ body.fullscreen.side-hidden .team-bar {
   line-height: 1.45;
 }
 
+.watch-stop-note.warn {
+  background: color-mix(in srgb, var(--amber) 14%, transparent);
+  color: color-mix(in srgb, var(--amber) 75%, var(--text));
+}
+
 .watch-hotkey {
   padding: 0 2px;
   color: var(--text-3);

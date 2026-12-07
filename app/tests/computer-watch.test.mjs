@@ -94,6 +94,7 @@ async function start(browser, server, { computer, theme, reducedMotion = "no-pre
         case "computer_watch_get": return snapshot();
         case "computer_control_set": {
           const c = state.computer.control;
+          if (args.stopped === false && args.generation !== undefined && args.generation !== c.stopGeneration) throw "Stopped again before this Resume";
           if (args.stopped === true) { if (!c.stopped) c.stoppedAt = new Date().toISOString(); c.stopped = true; c.stopGeneration += 1; }
           if (args.stopped === false) { c.stopped = false; c.stoppedAt = null; }
           if (typeof args.overlay === "boolean") c.overlay = args.overlay;
@@ -262,7 +263,7 @@ for (const [tone, theme] of [["dark", undefined], ["light", LIGHT]]) {
     await page.locator(".watch-stop").click();
     await expect.poll(() => page.locator(".watch-stop-label").textContent()).toBe("Stop all agents");
     expect(await page.locator(".watch-stop-note").textContent()).toBe("Resumed. Earlier permissions stay withdrawn; each task has to ask again.");
-    expect(await page.evaluate("window.__calls.computer_control_set")).toEqual([{ stopped: true }, { stopped: false }]);
+    expect(await page.evaluate("window.__calls.computer_control_set")).toEqual([{ stopped: true }, { stopped: false, generation: 1 }]);
     await expect.poll(() => chip(page).isVisible(), { timeout: 8000 }).toBe(false);
   });
 }
@@ -317,5 +318,18 @@ scene("under reduced motion nothing moves: no motes, no burst", async (open) => 
   await page.locator(".watch-stop").click();
   await page.waitForTimeout(200);
   expect(await inked(page, ".watch-burst")).toBe(0);
+  await expect.poll(() => page.locator(".watch-stop-label").textContent()).toBe("Resume computer use");
+});
+
+scene("a Resume never clears a Stop the person did not see", async (open) => {
+  const page = await open({ computer: computer({ control: { v: 1, stopped: true, stoppedAt: new Date().toISOString(), stopGeneration: 2, overlay: true } }) });
+  await chip(page).click();
+  await expect.poll(() => page.locator(".watch-stop-label").textContent()).toBe("Resume computer use");
+  // The hotkey stops again (stop 3) before the panel hears of it; the Resume the person clicks names stop 2.
+  await page.evaluate("window.__state.computer.control.stopGeneration = 3");
+  await page.locator(".watch-stop").click();
+  await page.waitForTimeout(300);
+  expect(await page.evaluate("window.__state.computer.control.stopped")).toBe(true);
+  expect(await page.evaluate("window.__calls.computer_control_set")).toEqual([{ stopped: false, generation: 2 }]);
   await expect.poll(() => page.locator(".watch-stop-label").textContent()).toBe("Resume computer use");
 });
