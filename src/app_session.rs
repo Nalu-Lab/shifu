@@ -754,35 +754,62 @@ fn composer_blank(tmux: &Tmux, pane: &str, kind: agent::Kind) -> bool {
     tmux.run(["capture-pane", "-e", "-p", "-t", pane]).is_ok_and(|screen| crate::inbox::box_surely_empty(kind, &screen))
 }
 
-/// Whether a command `pid` ran is still going: a shell anywhere below it. Claude and Codex run every command through
-/// a shell (`zsh -c …`), a background job included, while their own helpers (MCP servers, Codex's node_repl,
-/// `caffeinate`) are not shells; a job writing a file without listening on a port would die with a sleep (#361).
-/// `None` when the process list cannot be read or does not show `pid`.
-fn runs_commands(pid: i32) -> Option<bool> {
+/// Whether anything below the agent `pid` might be work that a sleep would kill (#361). Every process below it must
+/// be one of its own helpers, or below one: from the agent's own app (Codex's helpers in ChatGPT.app), `caffeinate`
+/// (Claude keeps the Mac awake with it), a Codex plugin's server (started in `~/.codex/plugins`), or a child started
+/// with the agent itself, within `HELPER_START` of it (MCP servers start with it; a command needs a turn first).
+/// Anything else, a shell or a program a shell became, keeps it awake. `None` when that cannot be told.
+fn stray_work(pid: i32) -> Option<bool> {
     let mut ps = std::process::Command::new("ps");
-    ps.args(["-axo", "pid=,ppid=,comm="]);
-    let limits = crate::subprocess::Limits { timeout: std::time::Duration::from_secs(5), max_bytes: 4 << 20, own_group: true };
+    ps.args(["-axo", "pid=,ppid=,etime=,args="]);
+    let limits = crate::subprocess::Limits { timeout: std::time::Duration::from_secs(5), max_bytes: 8 << 20, own_group: true };
     let out = crate::subprocess::run(&mut ps, &limits).ok().filter(|o| !o.timed_out() && !o.stdout_truncated)?;
-    let rows: Vec<(i32, i32, String)> = String::from_utf8_lossy(&out.stdout).lines().filter_map(|l| {
+    struct P { pid: i32, ppid: i32, age: u64, args: String }
+    let rows: Vec<P> = String::from_utf8_lossy(&out.stdout).lines().filter_map(|l| {
         let mut it = l.split_whitespace();
-        let (child, parent) = (it.next()?.parse().ok()?, it.next()?.parse().ok()?);
-        Some((child, parent, it.collect::<Vec<_>>().join(" ")))
+        let (pid, ppid, age) = (it.next()?.parse().ok()?, it.next()?.parse().ok()?, elapsed(it.next()?)?);
+        Some(P { pid, ppid, age, args: it.collect::<Vec<_>>().join(" ") })
     }).collect();
-    if !rows.iter().any(|(p, _, _)| *p == pid) {
-        return None;
+    let agent_age = rows.iter().find(|p| p.pid == pid)?.age;
+    let children: Vec<&P> = rows.iter().filter(|p| p.ppid == pid && p.pid != pid).collect();
+    let home = std::env::var("HOME").unwrap_or_default();
+    let plugins = format!("{home}/.codex/plugins/");
+    let mut unknown: Vec<i32> = Vec::new();
+    for child in &children {
+        let program = child.args.split_whitespace().next().unwrap_or("");
+        let own = program.starts_with("/Applications/ChatGPT.app/Contents/Resources/")
+            || matches!(program, "caffeinate" | "/usr/bin/caffeinate")
+            || agent_age.saturating_sub(child.age) <= HELPER_START.as_secs();
+        if !own {
+            unknown.push(child.pid);
+        }
     }
-    let mut below = vec![pid];
-    let mut i = 0;
-    while i < below.len() {
-        let parent = below[i];
-        below.extend(rows.iter().filter(|(c, p, _)| *p == parent && !below.contains(c)).map(|(c, _, _)| *c).collect::<Vec<_>>());
-        i += 1;
+    if unknown.is_empty() {
+        return Some(false);
     }
-    let shell = |comm: &str| {
-        let base = comm.rsplit('/').next().unwrap_or(comm).trim_start_matches('-');
-        matches!(base, "sh" | "bash" | "zsh" | "dash" | "fish" | "ksh" | "tcsh" | "csh")
-    };
-    Some(rows.iter().any(|(c, _, comm)| *c != pid && below.contains(c) && shell(comm)))
+    // The rest may be a Codex plugin's server, told by the folder it runs in.
+    let list = unknown.iter().map(i32::to_string).collect::<Vec<_>>().join(",");
+    let mut lsof = std::process::Command::new("lsof");
+    lsof.args(["-a", "-d", "cwd", "-p", &list, "-Fpn"]);
+    let out = crate::subprocess::run(&mut lsof, &limits).ok().filter(|o| !o.timed_out())?;
+    let mut at = None;
+    let mut plugin = std::collections::HashSet::new();
+    for line in String::from_utf8_lossy(&out.stdout).lines() {
+        if let Some(p) = line.strip_prefix('p') { at = p.parse::<i32>().ok(); }
+        else if let Some(dir) = line.strip_prefix('n') && dir.starts_with(&plugins) && let Some(p) = at { plugin.insert(p); }
+    }
+    Some(unknown.iter().any(|p| !plugin.contains(p)))
+}
+
+/// A child started this close to the agent itself is one it started with itself (an MCP server), not a command.
+const HELPER_START: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// `ps`'s elapsed time (`[[dd-]hh:]mm:ss`) in seconds.
+fn elapsed(text: &str) -> Option<u64> {
+    let (days, rest) = match text.split_once('-') { Some((d, r)) => (d.parse::<u64>().ok()?, r), None => (0, text) };
+    let parts: Vec<u64> = rest.split(':').map(|p| p.parse().ok()).collect::<Option<_>>()?;
+    let secs = match parts.as_slice() { [m, s] => m * 60 + s, [h, m, s] => h * 3600 + m * 60 + s, _ => return None };
+    Some(days * 86_400 + secs)
 }
 
 /// Whether a program `pid` started (not `pid` itself: Claude and Codex keep a local port of their own) listens on a
@@ -891,10 +918,10 @@ pub fn close_idle(seen: &Seen, check: &dyn Fn(&Agent) -> Res<()>) -> Res<()> {
         return Err(crate::trf!("「{name}」这类对话收到消息时叫不醒，没有让它睡", "{name} is a kind a message cannot wake; it was left running"));
     }
     if seen.sleep {
-        match runs_commands(target.pid) {
+        match stray_work(target.pid) {
             Some(false) => {}
-            Some(true) => return Err(crate::trf!("「{name}」还有它跑的命令在运行（比如后台任务），没有让它睡", "{name} still has a command it ran going (a background job, say); it was left running")),
-            None => return Err(crate::trf!("「{name}」没能确认它跑的命令都结束了，没有让它睡", "{name}: could not confirm the commands it ran have ended; it was left running")),
+            Some(true) => return Err(crate::trf!("「{name}」下面还有它跑的程序在运行（比如后台任务），没有让它睡", "{name} still has a program it ran going (a background job, say); it was left running")),
+            None => return Err(crate::trf!("「{name}」没能确认它跑的程序都结束了，没有让它睡", "{name}: could not confirm the programs it ran have ended; it was left running")),
         }
         match serves(target.pid) {
             Some(false) => {}

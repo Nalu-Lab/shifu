@@ -22,8 +22,15 @@ fn sleeper() {
             unsafe { libc::signal(libc::SIGHUP, libc::SIG_IGN) };
         }
         let _kids: Vec<_> = (0..2).map(|_| Command::new("/bin/sleep").arg("600").spawn().unwrap()).collect();
-        // As a background job an agent left running: a shell still going under it.
-        let _job = std::env::var_os("SHIFU_TEST_JOB").map(|_| Command::new("/bin/sh").args(["-c", "sleep 600; echo done"]).spawn().unwrap());
+        // As a background job an agent started in a turn, later than itself: through a shell that becomes the job's own
+        // program (no shell is left), running for a while and then done.
+        let _job = std::env::var_os("SHIFU_TEST_JOB").map(|ready| std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_secs(7));
+            let mut job = Command::new("/bin/zsh").args(["-fc", "/bin/sleep 8"]).spawn().unwrap();
+            fs::write(ready, job.id().to_string()).unwrap();
+            // Reaped when it ends, so the test sees it gone.
+            let _ = job.wait();
+        }));
         // As an agent's dev server: a child of its own that listens on a port.
         let _server = std::env::var_os("SHIFU_TEST_LISTEN").map(|_| {
             Command::new(std::env::current_exe().unwrap()).args(["--exact", "listener", "--nocapture"]).env_remove("SHIFU_TEST_SLEEPER").env("SHIFU_TEST_LISTENER", "1").spawn().unwrap()
@@ -97,6 +104,14 @@ fn conversation_env(socket: &str, home: &Path, name: &str, status: Status, sessi
     };
     agent::save(&record).unwrap();
     (agent::load(name).unwrap().unwrap(), pid)
+}
+
+fn wait_for_long(what: &str, mut done: impl FnMut() -> bool) {
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while !done() {
+        assert!(Instant::now() < deadline, "{what}");
+        std::thread::sleep(Duration::from_millis(100));
+    }
 }
 
 fn alive(pid: i32) -> bool {
@@ -347,6 +362,10 @@ fn sleep_marks_it_asleep_and_spares_one_serving_a_port() {
     let sleep = |a: &Agent| app_session::close_idle(&app_session::Seen { sleep: true, ..seen_of(a) }, &|_| Ok(()));
 
     let empty = "SHIFU_TEST_COMPOSER=";
+    // Started first: its job begins seven seconds after it, while the cases below run.
+    let job_ready = home.join("job-started");
+    let job_env = format!("SHIFU_TEST_JOB={}", job_ready.display());
+    let (working_on, working_on_pid) = conversation_env(&socket, &home, "claude-job", Status::NeedsReply, Some("saved-j"), &[job_env.as_str(), empty]);
     // A reply being typed, or a box that cannot be read, keeps it awake.
     let (drafting, drafting_pid) = conversation_env(&socket, &home, "claude-drafting", Status::NeedsReply, Some("saved-d"), &["SHIFU_TEST_COMPOSER=half a reply"]);
     let (unread, unread_pid) = conversation(&socket, &home, "claude-unread", Status::NeedsReply, Some("saved-u"));
@@ -383,13 +402,18 @@ fn sleep_marks_it_asleep_and_spares_one_serving_a_port() {
     close(&serving).unwrap();
     wait_for("the agent did not end", || !alive(serving_pid));
 
-    // A command it ran still going (a background job writing a file, say) keeps it awake.
-    let (working_on, working_on_pid) = conversation_env(&socket, &home, "claude-job", Status::NeedsReply, Some("saved-j"), &["SHIFU_TEST_JOB=1", empty]);
+    // A program it ran still going (a background job, say) keeps it awake, and the job runs to its end.
+    wait_for_long("the job did not start", || job_ready.exists());
     let refused = sleep(&working_on).unwrap_err();
-    assert!(refused.contains("command") || refused.contains("命令"), "{refused}");
+    assert!(refused.contains("program") || refused.contains("程序"), "{refused}");
     assert!(alive(working_on_pid));
-    close(&working_on).unwrap();
-    wait_for("the agent did not end", || !alive(working_on_pid));
+    let job: i32 = fs::read_to_string(&job_ready).unwrap().parse().unwrap();
+    assert!(alive(job), "the job was signalled");
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while alive(job) && Instant::now() < deadline { std::thread::sleep(Duration::from_millis(100)); }
+    assert!(!alive(job), "the job did not finish on its own");
+    // SAFETY: a pid this test started.
+    unsafe { libc::kill(working_on_pid, libc::SIGKILL) };
 
     // Its own SessionEnd hook writes Exited while the close waits for it to end: still asleep afterwards.
     let (ending, ending_pid) = conversation_env(&socket, &home, "claude-ending", Status::NeedsReply, Some("saved-e"), &["SHIFU_TEST_IGNORE_HUP=1", empty]);

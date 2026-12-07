@@ -562,8 +562,8 @@ pub fn composer_empty(kind: Kind, screen: &str) -> bool {
 /// Stricter than `composer_empty`, for closing a conversation (#361), where a draft taken for empty is lost: only the
 /// layouts the agents draw today with nothing typed count, and anything else is a draft. Claude: the box's line holds
 /// nothing but dim text (its suggestion; with colour off, nothing at all) and the rule under the box comes on the very
-/// next line. Codex: the box's line holds its placeholder, which it draws only while nothing is typed (on every
-/// Codex screen on Eddie's Mac, 2026-12-06).
+/// next line. Codex: the box's line holds only its dim placeholder, which it draws only while nothing is typed (on
+/// every Codex screen on Eddie's Mac, 2026-12-06), and a blank line follows; with colour off nothing counts.
 pub fn box_surely_empty(kind: Kind, screen: &str) -> bool {
     let styled: Vec<Vec<(char, bool)>> = screen.lines().map(styled).collect();
     let plain: Vec<String> = styled.iter().map(|line| line.iter().map(|(c, _)| c).collect()).collect();
@@ -578,8 +578,12 @@ pub fn box_surely_empty(kind: Kind, screen: &str) -> bool {
             let rule = rest.first().is_some_and(|l| { let t = l.trim(); !t.is_empty() && t.chars().all(|c| c == '─') });
             only_dim && rule
         }
-        // Codex draws its placeholder only while nothing is typed: its words on the box's line are the proof.
-        Kind::Codex => after.iter().map(|(c, _)| c).collect::<String>().trim() == "Ask Codex to do anything",
+        // Codex draws its placeholder, dim, only while nothing is typed; typed words are not dim, and without colour
+        // the two cannot be told apart. Under an empty box comes a blank line before its footer.
+        Kind::Codex => {
+            let text: String = after.iter().filter(|(_, dim)| *dim).map(|(c, _)| c).collect();
+            coloured && only_dim && text.trim() == "Ask Codex to do anything" && rest.first().is_some_and(|l| l.trim().is_empty())
+        }
         _ => false,
     }
 }
@@ -1704,7 +1708,9 @@ mod tests {
         // As captured from a real Codex (2026-12-06): plain model line, wrapped, bold marks in the footer.
         let real = "\x1b[1m›\x1b[0m \x1b[2mAsk Codex to do anything\x1b[0m\n\n  GPT-6.2-Astra medium · ~/Desktop/Workspace/nalu-dev · Review Shifu\n  code\n  \x1b[1m←\x1b[0m for agents · \x1b[1m?\x1b[0m for shortcuts";
         assert!(box_surely_empty(Kind::Codex, real));
-        assert!(box_surely_empty(Kind::Codex, "» Ask Codex to do anything\n\n  GPT-6.2-Sol xhigh\n  ← for agents · ? for shortcuts"));
+        // Without colour the placeholder and the same words typed look alike (review, 2026-12-06): awake.
+        assert!(!box_surely_empty(Kind::Codex, "» Ask Codex to do anything\n\n  GPT-6.2-Sol xhigh\n  ← for agents · ? for shortcuts"));
+        assert!(!box_surely_empty(Kind::Codex, "\x1b[0m» Ask Codex to do anything\n    the second line of a draft\n\n  GPT-6.2-Sol xhigh"));
         assert!(!box_surely_empty(Kind::Codex, "» \n  GPT-5 migration plan\n\n  GPT-6.2-Sol xhigh\n  ← for agents · ? for shortcuts"));
         assert!(!box_surely_empty(Kind::Codex, "» \n\n  GPT-5 migration plan\n  Preserve the customer notes."));
     }
