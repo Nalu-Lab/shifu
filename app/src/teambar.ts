@@ -1,0 +1,253 @@
+/** Glass walls (#364): over the conversation area, a bar with one chip per conversation of the task on screen, the
+ *  lead first. A chip shows the conversation's state; hovering it, or focusing it with the keyboard, shows the last
+ *  lines it printed, read-only, so a look at another conversation needs no tab of its own. "Only the lead" closes
+ *  the task's other tabs; their conversations keep running, one click away in the bar. */
+import { agentPeek } from "./api";
+import { type AgentView, type ViewKey, agentLabel, displayKey, needsYou, statusLine } from "./format";
+import { tr } from "./i18n";
+import { type Task, leadFirst, taskLead } from "./tasks";
+
+export interface TeamChip {
+  name: string;
+  label: string;
+  key: ViewKey;
+  lead: boolean;
+  needsYou: boolean;
+  /** Its tab is the shown one of a group. */
+  onScreen: boolean;
+  /** Its state and for how long, as the sidebar's tooltip says it. */
+  line: string;
+}
+
+/** The bar's chips: the task's conversations as the sidebar lists them, the lead first. Null for a task of one
+ *  conversation (it is its own door; there is nothing to see through). */
+export function teamChips(task: Task, agents: readonly AgentView[], order: readonly string[] | undefined,
+  onScreen: readonly string[], nowSecs: number): TeamChip[] | null {
+  const all = leadFirst(task, agents, order);
+  if (all.length < 2) return null;
+  const lead = taskLead(task, agents, order);
+  return all.map((agent) => ({
+    name: agent.name,
+    label: agentLabel(agent),
+    key: displayKey(agent, nowSecs),
+    lead: agent === lead,
+    needsYou: needsYou(agent),
+    onScreen: onScreen.includes(agent.name),
+    line: statusLine(agent, nowSecs),
+  }));
+}
+
+/** How many lines a peek shows, and how often it reads them again while it is open and the window shown. */
+export const PEEK_LINES = 24;
+export const PEEK_REFRESH_MS = 1500;
+/** A pointer resting this long on a chip opens its peek; leaving chip and peek for this long closes it. */
+const HOVER_OPEN_MS = 350;
+const HOVER_CLOSE_MS = 250;
+
+export interface TeamHooks {
+  /** The task on screen, with what the bar needs of it; null while none is (switching, or 进度 covers it). */
+  current(): { task: Task; agents: readonly AgentView[]; order?: readonly string[] } | null;
+  /** Conversations whose tab is the shown one of a group. */
+  onScreen(): string[];
+  /** Conversations with an open tab, shown or behind. */
+  openTabs(): string[];
+  /** Bring this conversation's tab to the front, opening it if needed. */
+  open(name: string): void;
+  /** Close the tabs of `others`, and bring `lead`'s to the front. */
+  onlyLead(lead: string, others: string[]): void;
+  /** The conversation's latest record, for a peek with no pane to read. */
+  find(name: string): AgentView | undefined;
+}
+
+function el<K extends keyof HTMLElementTagNameMap>(tag: K, className: string, text = ""): HTMLElementTagNameMap[K] {
+  const node = document.createElement(tag);
+  node.className = className;
+  node.textContent = text;
+  return node;
+}
+
+interface ChipView {
+  button: HTMLButtonElement;
+  dot: HTMLSpanElement;
+  label: HTMLSpanElement;
+  lead: HTMLSpanElement;
+}
+
+export class TeamBar {
+  readonly element = el("div", "team-bar");
+  private readonly list = el("div", "team-chips");
+  private readonly onlyLeadButton = el("button", "team-only-lead", tr("只留组长", "Only the lead"));
+  private readonly chips = new Map<string, ChipView>();
+  private shown: TeamChip[] = [];
+  /** The open peek; `reading` while a read of it is under way (one at a time, so a slow one is never overtaken). */
+  private peek: { name: string; box: HTMLElement; screen: HTMLPreElement; head: HTMLElement; timer: number; reading: boolean } | null = null;
+  private openTimer: number | undefined;
+  private closeTimer: number | undefined;
+
+  constructor(private readonly hooks: TeamHooks, private readonly now = () => Math.floor(Date.now() / 1000)) {
+    this.element.setAttribute("role", "toolbar");
+    // The bar is the window's top edge now: its empty space moves the window, as the tab strip's did.
+    this.element.dataset.tauriDragRegion = "";
+    this.list.dataset.tauriDragRegion = "";
+    this.element.setAttribute("aria-label", tr("这个任务里的对话", "Conversations in this task"));
+    this.element.hidden = true;
+    this.onlyLeadButton.type = "button";
+    this.onlyLeadButton.title = tr("收起这个任务里组长以外的标签页；那些对话照常运行，点上面的名字就能再打开",
+      "Close this task's tabs other than the lead's; those conversations keep running, and their names here open them again");
+    this.onlyLeadButton.addEventListener("click", () => {
+      const lead = this.shown.find((chip) => chip.lead);
+      if (!lead) return;
+      const others = this.hooks.openTabs().filter((name) => name !== lead.name && this.shown.some((chip) => chip.name === name));
+      this.closePeek();
+      this.hooks.onlyLead(lead.name, others);
+    });
+    this.element.append(this.list, this.onlyLeadButton);
+    document.addEventListener("keydown", (e) => {
+      if (e.key === "Escape" && this.peek) this.closePeek();
+    });
+  }
+
+  /** Brings the bar up to date with the task on screen; cheap enough to call on every change. */
+  render(): void {
+    const current = this.hooks.current();
+    const chips = current ? teamChips(current.task, current.agents, current.order, this.hooks.onScreen(), this.now()) : null;
+    this.element.hidden = !chips;
+    this.shown = chips ?? [];
+    for (const [name, view] of this.chips) {
+      if (!this.shown.some((chip) => chip.name === name)) {
+        view.button.remove();
+        this.chips.delete(name);
+        if (this.peek?.name === name) this.closePeek();
+      }
+    }
+    this.shown.forEach((chip, index) => {
+      const view = this.chips.get(chip.name) ?? this.makeChip(chip.name);
+      // Moved only when out of place: moving the node under the pointer would end its hover.
+      if (this.list.children[index] !== view.button) this.list.insertBefore(view.button, this.list.children[index] ?? null);
+      view.dot.className = `dot s-${chip.key}`;
+      view.label.textContent = chip.label;
+      view.lead.hidden = !chip.lead;
+      view.button.classList.toggle("needs-you", chip.needsYou);
+      view.button.classList.toggle("on-screen", chip.onScreen);
+      view.button.setAttribute("aria-pressed", String(chip.onScreen));
+      view.button.title = `${chip.label}${chip.lead ? tr("（组长）", " (lead)") : ""}\n${chip.line}`;
+      view.button.setAttribute("aria-label", `${chip.label}${chip.lead ? tr("，组长", ", lead") : ""}, ${chip.line}`);
+    });
+    const lead = this.shown.find((chip) => chip.lead);
+    const others = lead ? this.hooks.openTabs().filter((name) => name !== lead.name && this.shown.some((chip) => chip.name === name)) : [];
+    this.onlyLeadButton.disabled = others.length === 0;
+    if (this.peek) this.paintHead(this.peek.name);
+  }
+
+  private makeChip(name: string): ChipView {
+    const button = el("button", "team-chip");
+    button.type = "button";
+    button.dataset.agent = name;
+    const view: ChipView = { button, dot: el("span", "dot"), label: el("span", "team-chip-name"), lead: el("span", "row-lead", tr("组长", "Lead")) };
+    button.append(view.dot, view.label, view.lead);
+    button.addEventListener("click", () => {
+      this.closePeek();
+      this.hooks.open(name);
+    });
+    button.addEventListener("mouseenter", () => {
+      window.clearTimeout(this.closeTimer);
+      window.clearTimeout(this.openTimer);
+      if (this.peek?.name === name) return;
+      this.openTimer = window.setTimeout(() => this.openPeek(name), this.peek ? 0 : HOVER_OPEN_MS);
+    });
+    button.addEventListener("mouseleave", () => {
+      window.clearTimeout(this.openTimer);
+      this.scheduleClose();
+    });
+    button.addEventListener("focus", () => {
+      if (button.matches(":focus-visible")) this.openPeek(name);
+    });
+    button.addEventListener("blur", (e) => {
+      if (!(e.relatedTarget instanceof Node && this.peek?.box.contains(e.relatedTarget))) this.scheduleClose();
+    });
+    this.chips.set(name, view);
+    return view;
+  }
+
+  private scheduleClose(): void {
+    window.clearTimeout(this.closeTimer);
+    this.closeTimer = window.setTimeout(() => this.closePeek(), HOVER_CLOSE_MS);
+  }
+
+  /** Shows the conversation's last lines under its chip, read again every `PEEK_REFRESH_MS` while the window is shown. */
+  private openPeek(name: string): void {
+    const chip = this.chips.get(name);
+    if (!chip) return;
+    this.closePeek();
+    const box = el("div", "popup team-peek");
+    box.setAttribute("role", "dialog");
+    const head = el("div", "team-peek-head");
+    const screen = el("pre", "team-peek-screen", tr("读取中…", "Loading…"));
+    const open = el("button", "team-peek-open", tr("打开", "Open"));
+    open.type = "button";
+    open.addEventListener("click", () => {
+      this.closePeek();
+      this.hooks.open(name);
+    });
+    box.append(head, screen, open);
+    box.addEventListener("mouseenter", () => window.clearTimeout(this.closeTimer));
+    box.addEventListener("mouseleave", () => this.scheduleClose());
+    box.addEventListener("focusout", (e) => {
+      if (!(e.relatedTarget instanceof Node && (box.contains(e.relatedTarget) || e.relatedTarget === chip.button))) this.scheduleClose();
+    });
+    document.body.append(box);
+    const at = chip.button.getBoundingClientRect();
+    const width = Math.min(560, window.innerWidth - 8);
+    box.style.width = `${width}px`;
+    box.style.left = `${Math.max(4, Math.min(at.left, window.innerWidth - width - 4))}px`;
+    box.style.top = `${at.bottom + 4}px`;
+    const timer = window.setInterval(() => {
+      if (!document.hidden) void this.read();
+    }, PEEK_REFRESH_MS);
+    this.peek = { name, box, screen, head, timer, reading: false };
+    box.setAttribute("aria-label", tr(`「${chip.label.textContent}」最近的输出`, `What ${chip.label.textContent} showed lately`));
+    this.paintHead(name);
+    void this.read();
+  }
+
+  private paintHead(name: string): void {
+    const peek = this.peek;
+    const chip = this.shown.find((c) => c.name === name);
+    if (!peek || !chip) return;
+    peek.head.replaceChildren(el("span", `dot s-${chip.key}`), el("span", "team-peek-name", chip.label), el("span", "team-peek-state", chip.line));
+  }
+
+  private async read(): Promise<void> {
+    const peek = this.peek;
+    if (!peek || peek.reading) return;
+    peek.reading = true;
+    let text: string | null;
+    try {
+      text = await agentPeek(peek.name, PEEK_LINES);
+    } catch (err) {
+      text = null;
+      console.warn("peek", err);
+    } finally {
+      peek.reading = false;
+    }
+    // Closed, or moved to another chip, meanwhile: a new peek is a new object.
+    if (this.peek !== peek) return;
+    const fallback = this.hooks.find(peek.name)?.last_message;
+    peek.screen.textContent = text?.trim() ? text : fallback?.trim() ? fallback : tr("（还没有可看的输出）", "(nothing to show yet)");
+    peek.screen.scrollTop = peek.screen.scrollHeight;
+  }
+
+  closePeek(): void {
+    window.clearTimeout(this.closeTimer);
+    window.clearTimeout(this.openTimer);
+    if (!this.peek) return;
+    window.clearInterval(this.peek.timer);
+    this.peek.box.remove();
+    this.peek = null;
+  }
+
+  /** The conversation whose peek is open, for tests and for closing it when its task leaves the screen. */
+  get peeking(): string | null {
+    return this.peek?.name ?? null;
+  }
+}
