@@ -18,7 +18,7 @@ pub const DEFAULT_MAX_EDGE: u32 = 1568;
 /// A saved screenshot larger than this is not inlined; the response keeps its path instead.
 pub const MAX_INLINE_IMAGE: u64 = 3 * 1024 * 1024;
 /// The tools a batch may call: those that change nothing on screen.
-const BATCHABLE: [&str; 6] = ["guide", "doctor", "capabilities", "list_apps", "list_windows", "get_window_state"];
+const BATCHABLE: [&str; 8] = ["guide", "doctor", "capabilities", "list_apps", "list_windows", "get_window_state", "get_desktop_state", "zoom"];
 
 /// Whether a `tools/call` may run in a batch: a batchable tool, asked for nothing that may bring a window forward.
 fn batchable(params: &Value) -> bool {
@@ -53,7 +53,7 @@ pub fn session_name(shifu_id: Option<&str>) -> String {
 }
 
 #[derive(Clone, Copy)]
-enum Kind { Text, Integer, Number, Flag, OneOf(&'static [&'static str]) }
+enum Kind { Text, Integer, Number, Signed, Positive, Flag, OneOf(&'static [&'static str]) }
 
 struct Param { name: &'static str, flag: &'static str, kind: Kind, about: &'static str }
 
@@ -64,7 +64,16 @@ const WINDOW_ID: Param = p("window_id", "--window-id", Kind::Integer, "Window ID
 const WINDOW_INDEX: Param = p("window_index", "--window-index", Kind::Integer, "Window position in list_windows order; instead of window_id.");
 const BACKGROUND_ONLY: Param = p("background_only", "--background-only", Kind::Flag, "Strict no-interruption mode: only reads and set_value on text fields are allowed; anything else is refused before it runs. Use it when the person asked not to be interrupted, and do not drop it to get around a refusal.");
 const ELEMENT_INDEX: Param = p("element_index", "--element-index", Kind::Integer, "Element index from the latest observation's treeText; pass that observation's snapshot.id as snapshot_id. Indexes go stale after the window changes: observe again rather than guess.");
-const CAPTURE_ID: Param = p("capture_id", "--capture-id", Kind::Text, "For a coordinate action: result.screenshot.captureId of the screenshot the point was read from. Good once, within 60 s; if the window moved or something now covers the point, nothing is sent (stale_capture).");
+const CAPTURE_ID: Param = p("capture_id", "--capture-id", Kind::Text, "For a coordinate action: result.screenshot.captureId of the screenshot the point was read from (get_window_state, an action's observation, or zoom). Good once, within 60 s; if the window moved or something now covers the point, nothing is sent (stale_capture). A null captureId cannot be used: observe again. Background only, not with restore_window.");
+const ELEMENT_FRAMES: Param = p("element_frames", "--element-frames", Kind::Flag, "Add result.snapshot.elementFrames: each element's box in this screenshot's pixels, [x,y,width,height], keyed by element index (space \"window\": no screenshot, window points). Use it to find an element in the image without scaling by hand.");
+const DISPLAY: Param = p("display", "--display", Kind::Integer, "Display ID from get_desktop_state's displays.");
+const ZOOM_X: Param = p("x", "--x", Kind::Signed, "Region's left edge in window-local points (may be left of the window; it is clipped).");
+const ZOOM_Y: Param = p("y", "--y", Kind::Signed, "Region's top edge in window-local points (may be above the window; it is clipped).");
+const WIDTH: Param = p("width", "--width", Kind::Positive, "Region width in points, more than 0.");
+const HEIGHT: Param = p("height", "--height", Kind::Positive, "Region height in points, more than 0.");
+const ZOOM_APP: Param = p("app", "--app", Kind::Text, "Target app, with window_id (bundle ID, pid:PID or name). Leave out with display.");
+const ZOOM_WINDOW_ID: Param = p("window_id", "--window-id", Kind::Integer, "Window ID from list_windows or get_desktop_state, with app. Leave out with display.");
+const ZOOM_DISPLAY: Param = p("display", "--display", Kind::Integer, "Instead of app and window_id: a display ID from get_desktop_state. Off for now (needs_grants).");
 const SNAPSHOT_ID: Param = p("snapshot_id", "--snapshot-id", Kind::Text, "Required with any element index: result.snapshot.id of the observation the index was read from. The helper refuses (observe_first) unless that is still its latest snapshot of the window.");
 const X: Param = p("x", "--x", Kind::Number, "Window-local x in points (screenshot pixels divided by scaleX).");
 const Y: Param = p("y", "--y", Kind::Number, "Window-local y in points (screenshot pixels divided by scaleY).");
@@ -114,6 +123,7 @@ impl Tool {
         if self.window {
             all.extend([&WINDOW_ID, &WINDOW_INDEX]);
             all.extend(SCREENSHOT);
+            all.push(&ELEMENT_FRAMES);
             if self.name != "get_window_state" { all.push(&FULL_TREE); }
             all.extend(WAITS);
             all.extend(FOREGROUND);
@@ -133,6 +143,8 @@ impl Tool {
                 Kind::Text => json!({"type":"string"}),
                 Kind::Integer => json!({"type":"integer","minimum":0}),
                 Kind::Number => json!({"type":"number","minimum":0}),
+                Kind::Signed => json!({"type":"number"}),
+                Kind::Positive => json!({"type":"number","exclusiveMinimum":0}),
                 Kind::Flag => json!({"type":"boolean"}),
                 Kind::OneOf(values) => json!({"type":"string","enum":values}),
             };
@@ -185,6 +197,14 @@ impl Tool {
                     Some(n) if n.is_finite() && n >= 0.0 => n.to_string(),
                     _ => return Err(format!("{name} must be a non-negative number")),
                 },
+                Kind::Positive => match value.as_f64() {
+                    Some(n) if n.is_finite() && n > 0.0 => n.to_string(),
+                    _ => return Err(format!("{name} must be a number more than 0")),
+                },
+                Kind::Signed => match value.as_f64() {
+                    Some(n) if n.is_finite() => n.to_string(),
+                    _ => return Err(format!("{name} must be a number")),
+                },
             };
             args.push(param.flag.into());
             args.push(word);
@@ -218,6 +238,15 @@ fn tools() -> Vec<Tool> {
         tool("get_window_state", Some("get-app-state"), false, true,
             vec![&APP, &MATCH, &ROLE, &WITHIN, &ANCESTORS, &LIMIT, &FOREGROUND_FALLBACK], app_only,
             "Read one window: its accessibility tree (treeText, one line per element with its index) and a screenshot, returned as an image. Filters narrow the tree and keep indexes; waits observe again until a condition holds. Read the window before acting and use the indexes it returns."),
+        tool("get_desktop_state", Some("get-desktop-state"), true, false,
+            vec![&DISPLAY, &NO_SCREENSHOT, &SCREENSHOT_FORMAT, &SCREENSHOT_SCALE, &SCREENSHOT_MAX_EDGE], &[],
+            "The whole desktop: displays (IDs, frames), the frontmost app and the on-screen windows of every app with their IDs; password managers and Shifu itself are left out. Display screenshots are off for now: result.screenshotStatus says needs_grants, so read one window with get_window_state or zoom for pixels."),
+        tool("zoom", Some("zoom"), true, false,
+            vec![&ZOOM_APP, &ZOOM_WINDOW_ID, &ZOOM_DISPLAY, &ZOOM_X, &ZOOM_Y, &WIDTH, &HEIGHT, &SCREENSHOT_FORMAT],
+            &["x", "y", "width", "height"],
+            // The target is app and window_id, or display alone. Not in the schema: clients reject a tool whose input
+            // schema has oneOf/anyOf at the top level, so the CLI's check refuses the other combinations.
+            "A region of one window at native resolution, returned as an image, for a detail too small to read. Give app and window_id (or display alone; not both). To turn its pixels back into window points: region.x + pixel_x / scaleX. Its result.screenshot.captureId can go with a coordinate click. A display region (display instead of app) is off for now and answers needs_grants."),
         tool("click", Some("click"), false, true,
             vec![&APP, &ELEMENT_INDEX, &X, &Y, &CAPTURE_ID,
                 const { &p("mouse_button", "--mouse-button", Kind::OneOf(&["left", "right", "middle"]), "Mouse button; default left. right on an element opens its menu.") },
@@ -314,7 +343,7 @@ pub type Accept = dyn Fn() -> Value + Send + Sync;
 /// `computer::dispatch` for this connection: the stop switch read when each call starts, the conversation for the
 /// record, and a relay from an older Shifu replaced first (`ensure`), unless the call is refused as stopped.
 #[cfg(target_os = "macos")]
-pub fn record_dispatch<'a>(fixed: std::path::PathBuf, shifu_id: Option<String>, ensure: Box<dyn Fn() -> Result<(), String> + 'a>) -> Box<Dispatch<'a>> {
+pub fn record_dispatch<'a>(fixed: std::path::PathBuf, shifu_id: Option<String>, ensure: Box<dyn Fn() -> Result<bool, String> + 'a>) -> Box<Dispatch<'a>> {
     use super::record;
     Box::new(move |mut request, accepted, gate, call| {
         // The switch as it was when the call was accepted, for every request it sends (the handshake included).
@@ -324,8 +353,8 @@ pub fn record_dispatch<'a>(fixed: std::path::PathBuf, shifu_id: Option<String>, 
             v => Ok(record::Control { stopped: v["stopped"] == true, stopped_at: v["stoppedAt"].clone(), generation: v["generation"].as_u64().unwrap_or(0) }),
         };
         let stopped = super::attribute_with(&mut request, shifu_id.as_deref(), &crate::agent::shifu_home(), start);
-        if !(stopped && record::guarded(request["method"].as_str().unwrap_or(""), &request["params"])) { ensure()?; }
-        super::dispatch(request, gate, &fixed, stopped, |r: Value, before_write: &dyn Fn() -> Option<Value>| call(r, before_write))
+        let preparing = if !(stopped && record::guarded(request["method"].as_str().unwrap_or(""), &request["params"])) { ensure()? } else { true };
+        super::dispatch(request, gate, &fixed, stopped, preparing, |r: Value, before_write: &dyn Fn() -> Option<Value>| call(r, before_write))
     })
 }
 
@@ -799,6 +828,7 @@ impl<'a> Server<'a> {
         let default_edge = tool.window && !chose("no_screenshot") && !chose("screenshot_max_edge") && !chose("screenshot_scale");
         if default_edge { args.extend(["--screenshot-max-edge".into(), DEFAULT_MAX_EDGE.to_string()]); }
         let window_tool = tool.window;
+        let zoom = tool.name == "zoom";
         // The window asked for, as the request sent to the helper names it (so 42.0 counts as 42).
         let normalized = super::request(&args, &self.session);
         let requested_window = normalized.as_ref().ok().and_then(|r| r["params"]["windowId"].as_u64());
@@ -816,7 +846,7 @@ impl<'a> Server<'a> {
             args.truncate(args.len() - 2);
             response = self.run(&args, requires).unwrap_or_else(|failed| failed);
         }
-        let withheld = withhold_other_window(&mut response, requested_window);
+        let withheld = withhold_other_window(&mut response, requested_window, zoom);
         // Reading or acting on a window may refresh the helper's snapshot for this session (an action reads the
         // window before checking its target, even when it then fails). Unless the client gets that snapshot now,
         // in full, the session moves on so no index it holds can resolve against a tree it never saw.
@@ -876,13 +906,16 @@ fn json_result(response: &Value, extra: Vec<Value>) -> Value {
 /// the postcondition and recovery states) whenever it holds an observation not proven to be of the target window:
 /// nothing else is copied, so no tree, title, screenshot or window record of another window gets through. Returns
 /// whether it did, so the connection can ask for a fresh observation before the next action.
-fn withhold_other_window(response: &mut Value, requested: Option<u64>) -> bool {
+/// `zoom`: the response is a zoom's, an image of the window in `result.window` with no snapshot.
+fn withhold_other_window(response: &mut Value, requested: Option<u64>, zoom: bool) -> bool {
     let result = &response["result"];
     let observation = ["snapshot", "screenshot", "postcondition", "observationError"].iter().any(|key| !result[key].is_null());
     if !observation { return false; }
     let acted = !result["action"].is_null();
     let target = result["action"]["targetWindowId"].as_u64();
-    let observed = result["snapshot"]["window"]["id"].as_u64();
+    // The window shown: the snapshot's, or for a zoom (an image, no snapshot) the window it cropped. No other tool's
+    // top-level window ID vouches for a screenshot.
+    let observed = if zoom { result["window"]["id"].as_u64() } else { result["snapshot"]["window"]["id"].as_u64() };
     // The window asked for, when the caller named one; otherwise the one the helper says received the input.
     let shown_is_target = match (requested, acted) {
         (Some(window), true) => target == Some(window) && observed == Some(window),
@@ -1474,7 +1507,7 @@ mod tests {
         let mut s = server(log.clone(), |r| supports_everything(r).unwrap_or(json!({"id":1,"ok":true,"result":{}})), temp("stop-shots"));
         let counted = ensured.clone();
         // No real relay is probed: `ensure` stands in for runtime::ensure_current_relay.
-        s.backend.dispatch = record_dispatch(control.clone(), None, Box::new(move || { counted.set(counted.get() + 1); Ok(()) }));
+        s.backend.dispatch = record_dispatch(control.clone(), None, Box::new(move || { counted.set(counted.get() + 1); Ok(true) }));
         let refused = body(&call(&mut s, 1, "click", json!({"app":"x","x":5,"y":5,"no_screenshot":true})));
         assert_eq!(refused["error"]["code"], "computer_stopped", "{refused}");
         assert!(log.borrow().iter().all(|r| r["method"] == "handshake"), "the click never reached a relay");
@@ -1508,7 +1541,7 @@ mod tests {
         for (n, missing) in ["dispatchTargetWindowId", "snapshotBinding"].into_iter().enumerate() {
             let mut s = server(log.clone(), move |r| supports_everything(r).map(|mut h| { h["result"]["supports"]["actions"][missing] = json!(false); h })
                 .unwrap_or(json!({"id":1,"ok":true,"result":{"action":{"targetWindowId":9}}})), temp("too-old-shots"));
-            s.backend.dispatch = record_dispatch(control.clone(), None, Box::new(|| Ok(())));
+            s.backend.dispatch = record_dispatch(control.clone(), None, Box::new(|| Ok(true)));
             let refused = body(&call(&mut s, 1, "click", json!({"app":"Notes","window_id":9,"x":5,"y":5,"no_screenshot":true})));
             assert_eq!(refused["error"]["code"], "feature_unsupported", "{missing}: {refused}");
             assert!(log.borrow().iter().all(|r| r["method"] == "handshake"), "{missing}: the click was not sent: {:?}", log.borrow());
@@ -1519,7 +1552,7 @@ mod tests {
         }
         // A helper that has both: the same click goes out.
         let mut s = server(log.clone(), |r| supports_everything(r).unwrap_or(json!({"id":1,"ok":true,"result":{"action":{"targetWindowId":9}}})), temp("too-old-shots"));
-        s.backend.dispatch = record_dispatch(control.clone(), None, Box::new(|| Ok(())));
+        s.backend.dispatch = record_dispatch(control.clone(), None, Box::new(|| Ok(true)));
         call(&mut s, 2, "click", json!({"app":"Notes","window_id":9,"x":5,"y":5,"no_screenshot":true}));
         assert!(log.borrow().iter().any(|r| r["method"] == "click"));
         let _ = std::fs::remove_dir_all(&control);
@@ -1578,36 +1611,39 @@ mod tests {
         assert_eq!(acks_when_served(Sink::default(), 500), vec![false]);
     }
 
+    /// Serves `messages` through the real relay's record and stop check, in front of a fake helper whose app has quit
+    /// (`listWindows` answers app_not_found). The first idle wait, once `queued` other calls are accepted, is where
+    /// the person presses Stop and then Resume. Returns the replies, the methods the helper got, and the record as
+    /// sorted (kind, app) pairs.
     #[cfg(target_os = "macos")]
-    #[test]
-    fn a_click_queued_before_a_stop_does_not_run_after_the_resume() {
+    fn served_across_a_stop(name: &str, messages: &[Value], queued: usize) -> (Vec<Value>, Vec<String>, Vec<(String, String)>) {
         use super::super::record;
-        let control = temp("stop-resume");
+        let control = temp(name);
         std::fs::create_dir_all(&control).unwrap();
         let relay = Rc::new(RefCell::new(record::Relay::new(control.clone())));
         let forwarded: Rc<RefCell<Vec<String>>> = Rc::default();
         let shared: Arc<Mutex<Shared>> = Arc::default();
-        let (to_helper, seen, queued) = (relay.clone(), forwarded.clone(), shared.clone());
+        let (to_helper, seen, accepted) = (relay.clone(), forwarded.clone(), shared.clone());
         let switch = control.clone();
         let backend = Backend {
-            // The real relay's record and stop check in front of a fake helper.
             call: Box::new(move |r, before_write| {
                 if let Some(stopped) = before_write() { return Ok(stopped); }
                 to_helper.borrow_mut().handle(r, |f| {
                     seen.borrow_mut().push(f["method"].as_str().unwrap_or("").to_string());
-                    Ok(supports_everything(f).unwrap_or(json!({"id":1,"ok":true,"result":{"action":{"targetWindowId":42}}})))
+                    // The app quit meanwhile: only the Stop may answer a request accepted before it.
+                    Ok(supports_everything(f).unwrap_or_else(|| if f["method"] == "listWindows" {
+                        json!({"id":1,"ok":false,"error":{"code":"app_not_found","message":"no app x"}})
+                    } else { json!({"id":1,"ok":true,"result":{"action":{"targetWindowId":42}}}) }))
                 })
             }),
-            // The paste waits for the person; meanwhile, with the click already accepted (the paste's own entry is
-            // taken when it starts), they Stop and Resume.
             gate: Box::new(move || {
                 let mut gate = foreground::test_gate(Mode::WhenIdle, vec![100.0]);
-                let (queued, switch) = (queued.clone(), switch.clone());
+                let (accepted, switch) = (accepted.clone(), switch.clone());
                 let once = std::cell::Cell::new(false);
                 gate.person_idle = Box::new(move || {
                     if !once.replace(true) {
                         let until = std::time::Instant::now() + std::time::Duration::from_secs(5);
-                        while lock(&queued).accepted.is_empty() && std::time::Instant::now() < until { std::thread::sleep(std::time::Duration::from_millis(5)); }
+                        while lock(&accepted).accepted.len() < queued && std::time::Instant::now() < until { std::thread::sleep(std::time::Duration::from_millis(5)); }
                         record::stop_all(&switch, std::time::SystemTime::now()).unwrap();
                         record::resume(&switch, std::time::SystemTime::now(), |_| Ok(())).unwrap();
                     }
@@ -1618,27 +1654,59 @@ mod tests {
             persist: Box::new(|_| true),
             acknowledge: Box::new(|_| {}),
             doctor: Box::new(|| Ok(json!({}))),
-            dispatch: record_dispatch(control.clone(), None, Box::new(|| Ok(()))),
+            dispatch: record_dispatch(control.clone(), None, Box::new(|| Ok(true))),
         };
         let mut s = Server::new("mcp-test".into(), backend);
         s.shared = shared;
         s.accept = read_accept(control.clone());
-        let messages = [
-            json!({"jsonrpc":"2.0","id":"paste","method":"tools/call","params":{"name":"paste_text","arguments":{"app":"x","text":"hi","no_screenshot":true}}}),
-            json!({"jsonrpc":"2.0","id":"click","method":"tools/call","params":{"name":"click","arguments":{"app":"x","x":5,"y":5,"no_screenshot":true}}}),
-        ];
         let out = Sink::default();
-        s.serve(open_until(&messages, &out, 2), out.clone()).unwrap();
-        assert!(!forwarded.borrow().iter().any(|m| m == "click" || m == "pasteText"), "nothing accepted before the Stop ran: {:?}", forwarded.borrow());
-        let replies = out.replies();
-        let click = replies.iter().find(|r| r["id"] == "click").unwrap();
-        assert_eq!(body(&click["result"])["error"]["code"], "computer_stopped", "{click}");
-        // One record per refused call, as the action it asked for: not as the capability read before it.
+        s.serve(open_until(messages, &out, messages.len()), out.clone()).unwrap();
         let mut kinds: Vec<(String, String)> = records(&control).iter()
             .map(|l| (l["kind"].as_str().unwrap_or("").to_string(), l["app"].as_str().unwrap_or("").to_string())).collect();
         kinds.sort();
-        assert_eq!(kinds, [("click".to_string(), "x".to_string()), ("paste-text".to_string(), "x".to_string())]);
         let _ = std::fs::remove_dir_all(&control);
+        (out.replies(), forwarded.take(), kinds)
+    }
+
+    #[cfg(target_os = "macos")]
+    fn entry(kind: &str, app: &str) -> (String, String) { (kind.to_string(), app.to_string()) }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_click_queued_before_a_stop_does_not_run_after_the_resume() {
+        // The paste waits for the person; meanwhile, with the others already accepted (the paste's own entry is
+        // taken when it starts), they Stop and Resume.
+        let messages = [
+            json!({"jsonrpc":"2.0","id":"paste","method":"tools/call","params":{"name":"paste_text","arguments":{"app":"x","text":"hi","no_screenshot":true}}}),
+            json!({"jsonrpc":"2.0","id":"click","method":"tools/call","params":{"name":"click","arguments":{"app":"x","x":5,"y":5,"no_screenshot":true}}}),
+            // A click that first lists the app's windows (to tell a new one from those already open).
+            json!({"jsonrpc":"2.0","id":"waits","method":"tools/call","params":{"name":"click","arguments":{"app":"x","x":5,"y":5,"wait_for_window":"Done","timeout_ms":100,"no_screenshot":true}}}),
+            // Reads accepted before the Stop are refused too, and recorded as what they are.
+            json!({"jsonrpc":"2.0","id":"zoom","method":"tools/call","params":{"name":"zoom","arguments":{"app":"x","window_id":42,"x":0,"y":0,"width":1,"height":1}}}),
+            json!({"jsonrpc":"2.0","id":"desktop","method":"tools/call","params":{"name":"get_desktop_state","arguments":{}}}),
+            json!({"jsonrpc":"2.0","id":"windows","method":"tools/call","params":{"name":"list_windows","arguments":{"app":"x"}}}),
+        ];
+        let (replies, forwarded, kinds) = served_across_a_stop("stop-queued", &messages, 5);
+        assert!(!forwarded.iter().any(|m| m == "click" || m == "pasteText"), "nothing accepted before the Stop ran: {forwarded:?}");
+        for id in ["click", "waits", "zoom", "desktop", "windows"] {
+            let click = replies.iter().find(|r| r["id"] == id).unwrap();
+            assert_eq!(body(&click["result"])["error"]["code"], "computer_stopped", "{click}");
+        }
+        // One record per refused call, as the action it asked for: not as the capability read before it.
+        assert_eq!(kinds, [entry("click", "x"), entry("click", "x"), entry("get-desktop-state", ""), entry("list-windows", "x"), entry("paste-text", "x"), entry("zoom", "x")]);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_stop_during_a_foreground_clicks_own_idle_wait_is_recorded_once_as_the_click() {
+        // Its handshake goes out first; the person presses Stop (then Resume) while it waits to take the foreground,
+        // so the window list it reads next is refused, and no input is sent.
+        let messages = [json!({"jsonrpc":"2.0","id":"waits","method":"tools/call","params":{"name":"click","arguments":
+            {"app":"x","x":5,"y":5,"restore_window":true,"wait_for_window":"Done","timeout_ms":100,"no_screenshot":true}}})];
+        let (replies, forwarded, kinds) = served_across_a_stop("stop-own-wait", &messages, 0);
+        assert_eq!(forwarded, ["handshake"], "only the handshake reached the helper");
+        assert_eq!(body(&replies[0]["result"])["error"]["code"], "computer_stopped", "{:?}", replies);
+        assert_eq!(kinds, [entry("click", "x")]);
     }
 
     /// An MCP click aimed at the app the person types in: the helper says they are typing for the first `typing`
@@ -1680,7 +1748,7 @@ mod tests {
             persist: Box::new(|_| true),
             acknowledge: Box::new(|_| {}),
             doctor: Box::new(|| Ok(json!({}))),
-            dispatch: record_dispatch(control.clone(), None, Box::new(|| Ok(()))),
+            dispatch: record_dispatch(control.clone(), None, Box::new(|| Ok(true))),
         };
         let mut s = Server::new("mcp-test".into(), backend);
         s.accept = read_accept(control.clone());
@@ -1738,6 +1806,113 @@ mod tests {
         let token = seen["result"]["screenshot"]["captureId"].as_str().expect("the read carries a capture ID").to_string();
         call(&mut s, 2, "click", json!({"app":"x","window_id":42,"x":5,"y":5,"capture_id":token,"no_screenshot":true}));
         assert_eq!(log.borrow().iter().find(|r| r["method"] == "click").unwrap()["params"]["captureId"], "cap_1");
+    }
+
+    #[test]
+    fn desktop_state_zoom_and_element_frames_are_served_as_the_cli_sends_them() {
+        let log: Rc<RefCell<Vec<Value>>> = Rc::default();
+        let shot = encode_base64(b"pixels");
+        let mut s = server(log.clone(), move |r| supports_everything(r).map(|mut h| {
+            for (category, capability) in [("observation", "desktopState"), ("observation", "zoom"), ("observation", "screenshotPixelFrames"), ("actions", "captureId")] {
+                h["result"]["supports"][category][capability] = json!(true);
+            }
+            h
+        }).unwrap_or_else(|| match r["method"].as_str().unwrap() {
+            // Display capture is off (as on main): the desktop comes without pixels.
+            "getDesktopState" => json!({"id":1,"ok":true,"result":{"displays":[{"id":1,"isMain":true}],"windows":[],"screenshot":null,
+                "screenshotStatus":{"state":"skipped","code":"needs_grants","recovery":"window_capture"}}}),
+            "zoom" if !r["params"]["display"].is_null() => json!({"id":1,"ok":false,"error":{"code":"needs_grants","message":"display-level zoom is off"}}),
+            // A zoom of the window asked for, or (window 43) the helper answering with another one.
+            "zoom" => json!({"id":1,"ok":true,"result":{"window":{"id":r["params"]["windowId"].as_u64().map(|w| if w == 43 { 44 } else { w }),"app":"Notes"},
+                "screenshot":{"format":"png","data":shot,"scaleX":2.0,"region":{"x":0.0,"y":2.0,"width":10.0,"height":10.0},"captureId":"cap_z"}}}),
+            "getAppState" => json!({"id":1,"ok":true,"result":{"snapshot":{"id":"s1","window":{"id":42},"treeText":"0 text","elementFrames":{"frames":{}}}}}),
+            // An action whose reply has a screenshot and a top-level window but no snapshot of it.
+            "pressKey" if r["params"]["key"] == "F1" => json!({"id":1,"ok":true,"result":{"action":{"targetWindowId":42},"window":{"id":42},
+                "screenshot":{"format":"png","data":shot}}}),
+            _ => json!({"id":1,"ok":true,"result":{"action":{"targetWindowId":42},"snapshot":{"id":"s2","window":{"id":42},"treeText":"0 text"}}}),
+        }), temp("desktop"));
+        let sent = |method: &str| log.borrow().iter().rev().find(|r| r["method"] == method).cloned().unwrap();
+        // The desktop: no app, no default screenshot size, and the needs_grants status as the helper gave it.
+        let desktop = call(&mut s, 1, "get_desktop_state", json!({}));
+        assert_eq!(desktop["isError"], false, "{desktop}");
+        assert_eq!(body(&desktop)["result"]["screenshotStatus"]["code"], "needs_grants");
+        assert!(desktop["content"].as_array().unwrap().len() == 1, "no image: {desktop}");
+        assert!(sent("getDesktopState")["params"]["app"].is_null() && sent("getDesktopState")["params"]["screenshotMaxEdge"].is_null());
+        call(&mut s, 2, "get_desktop_state", json!({"display":1,"no_screenshot":true}));
+        assert_eq!(sent("getDesktopState")["params"]["display"], 1);
+        // A window zoom: a region that may start left of the window, returned as an image at native size.
+        let zoom = call(&mut s, 3, "zoom", json!({"app":"Notes","window_id":42,"x":-5,"y":2,"width":10,"height":10}));
+        assert_eq!(zoom["content"][1]["type"], "image", "{zoom}");
+        assert_eq!(sent("zoom")["params"]["x"], -5.0);
+        assert!(sent("zoom")["params"]["screenshotMaxEdge"].is_null(), "a zoom is never shrunk");
+        // Its capture ID goes with a coordinate click, as the CLI's.
+        let token = body(&zoom)["result"]["screenshot"]["captureId"].as_str().unwrap().to_string();
+        call(&mut s, 4, "click", json!({"app":"Notes","window_id":42,"x":5,"y":5,"capture_id":token,"no_screenshot":true}));
+        assert_eq!(sent("click")["params"]["captureId"], "cap_z");
+        // A crop of a window other than the one asked for is not shown.
+        let other = call(&mut s, 5, "zoom", json!({"app":"Notes","window_id":43,"x":0,"y":0,"width":10,"height":10}));
+        assert_eq!(other["content"].as_array().unwrap().len(), 1, "{other}");
+        assert_eq!(body(&other)["result"]["withheld"]["observedWindowId"], 44);
+        // Only zoom's window vouches for its image: another tool's reply of that shape is withheld.
+        let other_tool = call(&mut s, 51, "press_key", json!({"app":"Notes","window_id":42,"key":"F1"}));
+        assert_eq!(other_tool["content"].as_array().unwrap().len(), 1, "{other_tool}");
+        assert_eq!(body(&other_tool)["result"]["withheld"]["reason"], "other_window");
+        // A display zoom reaches the helper, which refuses it while display capture is off.
+        let display = call(&mut s, 6, "zoom", json!({"display":1,"x":0,"y":0,"width":10,"height":10}));
+        assert_eq!((display["isError"].clone(), body(&display)["error"]["code"].clone()), (json!(true), json!("needs_grants")));
+        // Arguments the CLI refuses are refused before anything is sent.
+        let before = log.borrow().len();
+        for (tool, arguments) in [
+            ("zoom", json!({"app":"Notes","window_id":42,"x":0,"y":0,"width":-1,"height":1})),
+            ("zoom", json!({"app":"Notes","window_id":42,"x":0,"y":0,"width":0,"height":1})),
+            ("zoom", json!({"x":0,"y":0,"width":1,"height":1})),
+            ("zoom", json!({"display":1,"app":"Notes","window_id":42,"x":0,"y":0,"width":1,"height":1})),
+            ("zoom", json!({"app":"Notes","x":0,"y":0,"width":1,"height":1})),
+            ("zoom", json!({"app":"Notes","window_id":42,"x":0,"y":0,"width":1})),
+            ("zoom", json!({"app":"Notes","window_id":42,"x":0,"y":0,"width":1,"height":1,"element_frames":true})),
+            ("get_desktop_state", json!({"app":"Notes"})),
+        ] {
+            assert_eq!(call(&mut s, 7, tool, arguments.clone())["isError"], true, "{tool} {arguments}");
+        }
+        assert_eq!(log.borrow().len(), before, "nothing reached the helper");
+        // Element frames on a window read and on an action's observation.
+        call(&mut s, 8, "get_window_state", json!({"app":"Notes","window_id":42,"element_frames":true}));
+        assert_eq!(sent("getAppState")["params"]["elementFrames"], true);
+        call(&mut s, 9, "press_key", json!({"app":"Notes","window_id":42,"key":"Return","element_frames":true}));
+        assert_eq!(sent("pressKey")["params"]["elementFrames"], true);
+        // Schemas: zoom's region needs all four numbers and its x may be negative; every window tool takes frames.
+        let schema = |name: &str| s.tools.iter().find(|t| t.name == name).unwrap().schema();
+        assert_eq!(schema("zoom")["required"], json!(["x", "y", "width", "height"]));
+        assert!(schema("zoom")["properties"]["x"]["minimum"].is_null());
+        assert_eq!((schema("zoom")["properties"]["width"]["exclusiveMinimum"].clone(), schema("zoom")["properties"]["height"]["exclusiveMinimum"].clone()), (json!(0), json!(0)));
+        for tool in &s.tools { assert!(tool.schema().get("oneOf").is_none() && tool.schema().get("anyOf").is_none(), "{}", tool.name); }
+        for tool in s.tools.iter().filter(|t| t.window) { assert!(tool.schema()["properties"]["element_frames"].is_object(), "{}", tool.name); }
+        assert!(schema("get_desktop_state")["properties"]["app"].is_null());
+        // Neither changes anything on screen, so both may go in a batch.
+        for name in ["get_desktop_state", "zoom"] { assert!(batchable(&json!({"name":name,"arguments":{}})), "{name}"); }
+    }
+
+    #[test]
+    fn only_a_zoom_is_vouched_for_by_its_top_level_window() {
+        let image = json!({"ok":true,"result":{"window":{"id":42},"screenshot":{"format":"png","data":"eA=="}}});
+        assert!(!withhold_other_window(&mut image.clone(), Some(42), true), "the zoom of the window asked for");
+        assert!(withhold_other_window(&mut image.clone(), Some(43), true), "a zoom of another window");
+        // Any other tool's screenshot needs a snapshot of the window: a top-level window ID does not vouch for it.
+        assert!(withhold_other_window(&mut image.clone(), Some(42), false));
+        let mut action = json!({"ok":true,"result":{"action":{"targetWindowId":42},"window":{"id":42},"screenshot":{"format":"png","data":"eA=="}}});
+        assert!(withhold_other_window(&mut action, Some(42), false));
+        assert!(action["result"]["screenshot"].is_null(), "{action}");
+    }
+
+    #[test]
+    fn a_helper_without_desktop_state_or_zoom_refuses_them_before_sending() {
+        let log: Rc<RefCell<Vec<Value>>> = Rc::default();
+        let mut s = server(log.clone(), |r| supports_everything(r).unwrap_or(json!({"id":1,"ok":true,"result":{}})), temp("old-zoom"));
+        for (tool, arguments) in [("get_desktop_state", json!({})), ("zoom", json!({"app":"Notes","window_id":42,"x":0,"y":0,"width":1,"height":1})),
+            ("get_window_state", json!({"app":"Notes","window_id":42,"element_frames":true}))] {
+            assert_eq!(body(&call(&mut s, 1, tool, arguments))["error"]["code"], "feature_unsupported", "{tool}");
+        }
+        assert!(log.borrow().iter().all(|r| r["method"] == "handshake"), "{:?}", log.borrow());
     }
 
     #[test]

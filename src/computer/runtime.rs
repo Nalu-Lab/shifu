@@ -229,17 +229,28 @@ fn connect(request: &Value) -> Result<Option<UnixStream>, String> {
 
 /// Replaces a relay started by an older Shifu, which would neither check the stop switch nor keep the record: it
 /// does not answer `relayInfo` itself, so it is stopped and the next request starts a current one.
-pub fn ensure_current_relay() -> Result<(), String> {
+/// Whether the relay in use leaves preparing reads to the CLI to record (`relayInfo.preparing`): a relay of the same
+/// protocol from before that is kept (replacing it would end the helper and every session's snapshots), and the
+/// CLI then sends no `preparing` marks and records as it did with that relay.
+pub fn ensure_current_relay() -> Result<bool, String> {
     let socket = home()?.join("bridge.sock");
-    let Ok(mut stream) = UnixStream::connect(&socket) else { return Ok(()) };
+    // None running: the one the next request starts is this version's.
+    let Ok(mut stream) = UnixStream::connect(&socket) else { return Ok(true) };
     let info = exchange(&mut stream, &json!({"id":1,"method":"relayInfo","params":{}}));
     drop(stream);
-    if info.as_ref().is_ok_and(|i| i["result"]["relay"].as_u64() == Some(super::record::RELAY_PROTOCOL)) { return Ok(()); }
+    if let Some(preparing) = relay_kept(&info) { return Ok(preparing); }
     call(json!({"id":1,"method":"stop","params":{}}))?;
     // Wait for the old relay to let go of its lock and socket before a new one starts.
     let until = Instant::now() + Duration::from_secs(5);
     while socket.exists() && Instant::now() < until { std::thread::sleep(Duration::from_millis(50)); }
-    Ok(())
+    Ok(true)
+}
+
+/// For a relay's `relayInfo` answer: `Some(whether it supports preparing reads)` when it is kept, `None` when it is
+/// replaced (another protocol, or so old it passed the question on to the helper).
+pub(crate) fn relay_kept(info: &Result<Value, String>) -> Option<bool> {
+    let info = info.as_ref().ok()?;
+    (info["result"]["relay"].as_u64() == Some(super::record::RELAY_PROTOCOL)).then(|| info["result"]["preparing"] == true)
 }
 
 /// Saves the response's screenshot for the caller. False when there was one and it could not be saved: the caller
@@ -524,6 +535,18 @@ pub(super) fn decode_base64(text: &str) -> Option<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_relay_of_this_protocol_is_kept_and_says_whether_it_takes_preparing_reads() {
+        let info = |v: Value| -> Result<Value, String> { Ok(v) };
+        assert_eq!(relay_kept(&info(json!({"ok":true,"result":{"relay":1,"helperCurrent":true,"preparing":true}}))), Some(true));
+        // The relay from before `preparing`: kept (replacing it would end every session's snapshots), unmarked.
+        assert_eq!(relay_kept(&info(json!({"ok":true,"result":{"relay":1,"helperCurrent":true}}))), Some(false));
+        for other in [json!({"ok":true,"result":{"relay":2}}), json!({"ok":false,"error":{"code":"unknown_method"}})] {
+            assert_eq!(relay_kept(&info(other.clone())), None, "{other}");
+        }
+        assert_eq!(relay_kept(&Err("closed".into())), None);
+    }
     use serde_json::json;
 
     fn screenshot_home(name: &str) -> PathBuf {

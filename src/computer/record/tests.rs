@@ -533,12 +533,59 @@ fn malformed_params_are_refused_without_bringing_the_relay_down() {
     let _ = fs::remove_dir_all(&dir);
 }
 
+/// A client from before `preparing` (still running, say an open MCP session) checks this relay before each call and
+/// replaces any relay whose protocol is not 1, which ends the helper and every session's snapshots. Between a new
+/// client's read and its indexed action, the old client's call must leave both alone.
+#[test]
+fn a_client_from_before_preparing_keeps_this_relay_and_the_new_clients_snapshot() {
+    let dir = temp("mixed-versions");
+    let mut relay = relay(&dir);
+    // The helper's snapshots for the new client's session; stopping the relay ends the helper and them.
+    let snapshots: RefCell<Vec<String>> = RefCell::default();
+    let helper = |r: &Value| -> Result<Value, String> {
+        Ok(match r["method"].as_str().unwrap_or("") {
+            "getAppState" => { snapshots.borrow_mut().push("s1".into()); json!({"id":1,"ok":true,"result":{"snapshot":{"id":"s1","window":{"id":7}}}}) }
+            "click" if snapshots.borrow().contains(&r["params"]["snapshotId"].as_str().unwrap_or("").to_string()) =>
+                json!({"id":1,"ok":true,"result":{"action":{"targetWindowId":7}}}),
+            "click" => json!({"id":1,"ok":false,"error":{"code":"observe_first"}}),
+            _ => json!({"id":1,"ok":true,"result":{"apps":[]}}),
+        })
+    };
+    relay.handle_current(json!({"id":1,"method":"getAppState","params":{"app":"x","session":"new","windowId":7}}), helper).unwrap();
+    // The old client, as on main: relayInfo, and `stop` unless the protocol is 1; then its read.
+    let info = relay.handle(json!({"id":1,"method":"relayInfo","params":{}}), |_| panic!("forwarded")).unwrap();
+    if info["result"]["relay"].as_u64() != Some(1) { snapshots.borrow_mut().clear(); }
+    relay.handle_current(json!({"id":1,"method":"listApps","params":{"session":"old"}}), helper).unwrap();
+    let click = relay.handle_current(json!({"id":1,"method":"click","params":{"app":"x","session":"new","windowId":7,"elementIndex":3,"snapshotId":"s1"}}), helper).unwrap();
+    assert_eq!(click["ok"], true, "{click}");
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_preparing_read_refused_by_a_stop_is_left_to_the_caller_to_record() {
+    let dir = temp("preparing");
+    let mut relay = relay(&dir);
+    let old = read_control(&dir).unwrap().generation;
+    stop_all(&dir, SystemTime::now()).unwrap();
+    resume(&dir, SystemTime::now(), |_| Ok(())).unwrap();
+    for method in ["handshake", "listWindows"] {
+        let refused = relay.handle(json!({"id":1,"method":method,"params":{"app":"x"},"stopGeneration":old,"preparing":true}), |_| panic!("forwarded")).unwrap();
+        assert_eq!(refused["error"]["code"], "computer_stopped", "{method}");
+    }
+    assert!(lines(&dir).is_empty(), "{:?}", lines(&dir));
+    // Not marked: recorded as the read it is.
+    relay.handle(json!({"id":1,"method":"listWindows","params":{"app":"x"},"stopGeneration":old}), |_| panic!("forwarded")).unwrap();
+    assert_eq!(lines(&dir).iter().map(|l| l["kind"].clone()).collect::<Vec<_>>(), [json!("list-windows")]);
+    let _ = fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn the_relay_says_what_it_is_and_an_old_helper_gets_nothing_guarded() {
     let dir = temp("versions");
     let mut relay = relay(&dir);
     let info = relay.handle_current(json!({"id":1,"method":"relayInfo","params":{}}), |_| panic!("forwarded")).unwrap();
     assert_eq!(info["result"]["relay"], RELAY_PROTOCOL);
+    assert_eq!((info["result"]["relay"].clone(), info["result"]["preparing"].clone()), (json!(1), json!(true)));
     relay.helper_current = false;
     let refused = relay.handle_current(json!({"id":1,"method":"click","params":{"app":"x","session":"s","x":1,"y":1}}), |_| panic!("dispatched")).unwrap();
     assert_eq!(refused["error"]["code"], "feature_unsupported");

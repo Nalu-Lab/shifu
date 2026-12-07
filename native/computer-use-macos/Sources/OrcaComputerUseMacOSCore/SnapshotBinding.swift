@@ -30,14 +30,34 @@ public enum SnapshotBinding {
         requested == nil ? nil : firstRead
     }
 
-    /// The snapshot an action's reply may describe its tree as a change from. Without a requested ID, the selector's
-    /// cache entry, as before. With one, only the snapshot the caller named, which it has seen; the selector's entry
-    /// may be a pre-action read the caller never received, and with no bound snapshot the reply has a full tree.
-    public static func diffBaseline<Snapshot>(
+    /// The snapshot the caller's indexes were read from. Without a requested ID, the selector's cache entry, as
+    /// before. With one, only the snapshot the caller named: the selector's entry may be a read the caller never
+    /// received, or empty when the window was read by another selector (by ID, then acted on by index).
+    public static func referenced<Snapshot>(
         requested: String?, selectorEntry: Snapshot?, bound: Snapshot?, id: (Snapshot) -> String
     ) -> Snapshot? {
         guard let requested else { return selectorEntry }
         guard let bound, id(bound) == requested else { return nil }
         return bound
+    }
+
+    /// The element the caller saw at `index` (indexed type-text compares it with the element there now): from the
+    /// snapshot it named, wherever that read was cached (by window ID, then typed by window index), else from the
+    /// selector's own entry.
+    public static func priorElement<Snapshot, Element>(
+        index: Int, requested: String?, selectorEntry: () throws -> Snapshot?, session: (String) -> Snapshot?,
+        id: (Snapshot) -> String, element: (Snapshot, Int) -> Element?
+    ) rethrows -> Element? {
+        let selector = try selectorEntry()
+        return referenced(requested: requested, selectorEntry: selector, bound: requested.flatMap(session), id: id)
+            .flatMap { element($0, index) }
+    }
+
+    /// The snapshot an action's reply may describe its tree as a change from: the one the caller's indexes refer
+    /// to, which it has seen. With no bound snapshot the reply has a full tree.
+    public static func diffBaseline<Snapshot>(
+        requested: String?, selectorEntry: Snapshot?, bound: Snapshot?, id: (Snapshot) -> String
+    ) -> Snapshot? {
+        referenced(requested: requested, selectorEntry: selectorEntry, bound: bound, id: id)
     }
 }

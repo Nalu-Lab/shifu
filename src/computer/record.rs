@@ -285,17 +285,20 @@ struct Caller {
     task: Value,
     generation: Option<u64>,
     interim: bool,
+    /// A read made only to prepare another request (`observation::preparing`): its refusal is that request's, and
+    /// the CLI records it as that request, so it is not recorded here.
+    preparing: bool,
 }
 
 impl Caller {
     fn take(request: &mut Value) -> Caller {
-        let (conversation, task, generation, interim) = match request.as_object_mut() {
-            Some(map) => (map.remove("conversation"), map.remove("task"), map.remove("stopGeneration"), map.remove("interim")),
-            None => (None, None, None, None),
+        let (conversation, task, generation, interim, preparing) = match request.as_object_mut() {
+            Some(map) => (map.remove("conversation"), map.remove("task"), map.remove("stopGeneration"), map.remove("interim"), map.remove("preparing")),
+            None => (None, None, None, None, None),
         };
         let name = |value: Option<Value>| value.filter(|v| v.as_str().is_some_and(|s| !s.is_empty() && s.len() <= 200)).unwrap_or(Value::Null);
         Caller { conversation: name(conversation), task: name(task), generation: generation.and_then(|g| g.as_u64()),
-                 interim: interim.is_some_and(|i| i != false) }
+                 interim: interim.is_some_and(|i| i != false), preparing: preparing.is_some_and(|p| p == true) }
     }
 }
 
@@ -337,6 +340,8 @@ struct Seen {
 }
 
 /// What `relayInfo` answers; a CLI that gets anything else is talking to an older relay and replaces it.
+/// Unchanged by later features: a CLI from before them replaces any relay that answers something else, which also
+/// ends the helper and every session's snapshots. Features are advertised next to it in `relayInfo` instead.
 pub const RELAY_PROTOCOL: u64 = 1;
 
 pub struct Relay {
@@ -403,7 +408,9 @@ impl Relay {
         let method = request["method"].as_str().unwrap_or("").to_string();
         if method == "relayInfo" {
             // Answered here: an older relay passes it to the helper, which does not know it, so the CLI can tell.
-            return (Ok(json!({"id":request["id"],"ok":true,"result":{"relay":RELAY_PROTOCOL,"helperCurrent":self.helper_current}})), None);
+            return (Ok(json!({"id":request["id"],"ok":true,"result":{"relay":RELAY_PROTOCOL,"helperCurrent":self.helper_current,
+                // Reads marked `preparing` are refused like any other but not recorded: the CLI records the request.
+                "preparing":true}})), None);
         }
         if !request["params"].is_object() && !request["params"].is_null() {
             return (Ok(json!({"id":request["id"],"ok":false,"error":{"code":"invalid_request","message":"params must be an object"}})), None);
@@ -420,8 +427,8 @@ impl Relay {
             let message = crate::lang::tr("辅助程序太旧，不会拒绝受保护的窗口、也不会在多步动作中途停下；未发送。重新安装：bash scripts/install-computer.sh，或更新 Shifu 桌面应用", "The helper is too old to refuse protected windows or stop multi-step actions midway; nothing was sent. Reinstall it: bash scripts/install-computer.sh, or update the Shifu desktop app");
             let refusal = json!({"ok":false,"error":{"code":"feature_unsupported","message":message},
                 "result":{"recovery":{"automaticRetry":false,"actionReported":false,"nextStep":"stop","message":message}}});
-            // Every refusal is recorded, reads included.
-            self.record(&request, &caller, kind.unwrap_or_else(|| read_kind(&method)), &refusal, true);
+            // Every refusal is recorded, reads included (a preparing read's by the caller, as its request).
+            if !caller.preparing { self.record(&request, &caller, kind.unwrap_or_else(|| read_kind(&method)), &refusal, true); }
             return (Ok(refusal), None);
         }
         // Checked here, just before dispatch: after any idle wait the caller went through. A request that started
@@ -436,7 +443,7 @@ impl Relay {
                 Ok(_) => None,
             };
             if let Some(refusal) = refusal {
-                self.record(&request, &caller, kind.unwrap_or("get-app-state"), &refusal, true);
+                if !caller.preparing { self.record(&request, &caller, kind.unwrap_or_else(|| read_kind(&method)), &refusal, true); }
                 return (Ok(refusal), None);
             }
             // Actions made of several steps (pages of a scroll, moves of a drag, characters, the presses of a double

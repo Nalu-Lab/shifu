@@ -385,7 +385,7 @@ final class Provider {
             requested: requestedSnapshotId, selectorEntry: selectorBefore,
             bound: requestedSnapshotId.flatMap { sessionSnapshot(id: $0, namespace: snapshotNamespace(params)) }, id: { $0.id }
         )
-        var target = describeTarget(params: params, snapshot: selectorBefore)
+        var target = describeTarget(params: params, snapshot: visibleBefore)
         deliverySnapshot = nil
         var action = try runAction()
         // The point is where the input went: from the fresh tree the action was delivered on, not the agent's last read
@@ -1442,7 +1442,15 @@ final class Provider {
 
     private func typeText(params: [String: JSONValue]) throws -> [String: Any] {
         let index = try params["elementIndex"].map { _ in try requiredInteger(params, "elementIndex") }
-        let prior = try index.flatMap { try cachedSnapshot(params: params)?.elements[$0] }
+        // The element the caller saw at the index: from the snapshot it named, wherever that read was cached.
+        let requestedSnapshotId = params["snapshotId"]?.string
+        let prior = try index.flatMap { index in
+            try SnapshotBinding.priorElement(
+                index: index, requested: requestedSnapshotId, selectorEntry: { try cachedSnapshot(params: params) },
+                session: { sessionSnapshot(id: $0, namespace: snapshotNamespace(params)) }, id: { $0.id },
+                element: { $0.elements[$1] }
+            )
+        }
         let snapshot = try currentKeyboardSnapshot(params: params, method: "typeText")
         let text = try requiredString(params, "text")
         if let index {
