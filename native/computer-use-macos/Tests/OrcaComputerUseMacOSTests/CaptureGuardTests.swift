@@ -790,3 +790,97 @@ final class CaptureDeadlineTests: XCTestCase {
         XCTAssertFalse(CaptureTargetLoss.isClosedTarget(code: "permission_denied"))
     }
 }
+
+final class ForegroundElementPrecheckTests: XCTestCase {
+    /// The foreground flow in miniature: decided first, raised only when the decision is to go on.
+    private func dispatch(offersAction: Bool?, accessibilityPossible: Bool, raise: () -> Void) -> ForegroundElementPrecheck.Decision {
+        let decision = ForegroundElementPrecheck.decide(offersAction: offersAction, accessibilityPossible: accessibilityPossible)
+        if decision == .proceed { raise() }
+        return decision
+    }
+
+    func testAnUnknownIndexUnderRestoreWindowRaisesNothing() {
+        // click and scroll with --restore-window and an index this caller's read does not hold (never read, pruned
+        // or expired): refused as element_not_found before any activation or raise.
+        var activations = 0
+        for accessibilityPossible in [true, false] { // click: AXPress possible; scroll: fractional pages are not
+            XCTAssertEqual(dispatch(offersAction: nil, accessibilityPossible: accessibilityPossible) { activations += 1 }, .elementNotFound)
+        }
+        XCTAssertEqual(activations, 0)
+    }
+
+    func testAKnownIndexProceedsOrNeedsBackground() {
+        var activations = 0
+        XCTAssertEqual(dispatch(offersAction: true, accessibilityPossible: true) { activations += 1 }, .proceed)
+        XCTAssertEqual(dispatch(offersAction: false, accessibilityPossible: true) { activations += 1 }, .needsBackground)
+        XCTAssertEqual(dispatch(offersAction: true, accessibilityPossible: false) { activations += 1 }, .needsBackground)
+        XCTAssertEqual(activations, 1)
+    }
+}
+
+final class SingleRecoveryTests: XCTestCase {
+    func testWindowSelectionAfterTheFirstRaiseCannotRaiseAgain() {
+        // observe raises the target; AX then briefly offers no focused or usable window while WindowServer still
+        // lists one. The person has meanwhile picked another app; a second raise would cover it.
+        let request = ForegroundRestoreArming { "person's app" }
+        var activations = 0
+        func recoverWindow() {
+            guard request.claimRecovery() else { return }
+            request.prepare()
+            request.arm()
+            activations += 1
+        }
+        recoverWindow() // observe, at the start
+        let axHasWindow = false
+        if !axHasWindow { recoverWindow() } // what the focused-window lookup used to do
+        XCTAssertEqual(activations, 1)
+        XCTAssertTrue(request.isArmed)
+
+        // The next request starts with its own allowance.
+        let next = ForegroundRestoreArming { "person's app" }
+        XCTAssertTrue(next.claimRecovery())
+        XCTAssertFalse(next.claimRecovery())
+    }
+}
+
+final class DeliveredBaselineTests: XCTestCase {
+    private let window = CaptureWindow(id: 10, pid: 100, layer: 0, frame: CGRect(x: 0, y: 0, width: 500, height: 500))
+    private let sheet = CaptureWindow(id: 11, pid: 100, layer: 0, frame: CGRect(x: 0, y: 0, width: 300, height: 200))
+    private let key = "s|10"
+
+    func testAFailedWaitLeavesNoBaselineSoTheElementIsNotPressed() {
+        var baselines = DeliveredBaselines()
+        let t0 = Date(timeIntervalSince1970: 1_000)
+        baselines.record(key: key, pid: 100, stack: [window], mayDiscard: false, now: t0) // get-app-state, returned
+        // get-app-state --wait-for: the first poll sees a new sheet over the element; a later poll fails, so the
+        // caller receives only an error and never sees the sheet.
+        baselines.record(key: key, pid: 100, stack: [sheet, window], mayDiscard: true, now: t0.addingTimeInterval(1))
+
+        // Had that poll become the baseline, the sheet would pass as a cover the caller already knew about.
+        let unseen = CaptureRecord(namespace: "s", createdAt: t0, windows: [sheet, window], subjectWindow: 10, region: window.frame)
+        XCTAssertEqual(CaptureCoverCheck.check(record: unseen, current: [sheet, window], target: 10, points: [CGPoint(x: 50, y: 50)]), .unchanged)
+
+        // An element index dispatched by pixels: no baseline, so it is refused (stale_capture) and nothing is pressed.
+        var presses: [Int64] = []
+        if let seen = baselines.baseline(key: key, pid: 100), let stack = seen.stack {
+            let record = CaptureRecord(namespace: "s", createdAt: seen.at, windows: stack, subjectWindow: 10, region: window.frame)
+            _ = BackgroundInputTransport.gatedPresses(
+                clickCount: 1,
+                stillCurrent: { CaptureCoverCheck.check(record: record, current: [self.sheet, self.window], target: 10, points: [CGPoint(x: 50, y: 50)]) == .unchanged },
+                make: { ($0, $0) }, post: { down, _ in presses.append(down) }
+            )
+        }
+        XCTAssertNil(baselines.baseline(key: key, pid: 100))
+        XCTAssertEqual(presses, [])
+    }
+
+    func testAReturnedReadIsTheBaseline() {
+        var baselines = DeliveredBaselines()
+        let now = Date(timeIntervalSince1970: 1_000)
+        baselines.record(key: key, pid: 100, stack: [sheet, window], mayDiscard: false, now: now)
+        XCTAssertEqual(baselines.baseline(key: key, pid: 100)?.stack, [sheet, window])
+        XCTAssertNil(baselines.baseline(key: key, pid: 101), "another process")
+        baselines.record(key: key, pid: 100, stack: nil, mayDiscard: false, now: now)
+        XCTAssertNil(baselines.baseline(key: key, pid: 100), "no stack to check against")
+    }
+}

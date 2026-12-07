@@ -287,6 +287,9 @@ pub fn execute_gated(mut request: Value, gate: &Gate, mut call: impl FnMut(Value
     let filtered = FILTERS.iter().any(|key| !options[key].is_null());
     if waiting || filtered { request["params"]["fullTree"] = json!(true); }
     if !options["waitForEnabled"].is_null() { request["params"]["includeEnabledElements"] = json!(true); }
+    // Under a wait the caller keeps only the last response, so no response in the loop may become the helper's
+    // baseline of what the caller saw (an element index sent by pixels is checked against that baseline).
+    if waiting { request["params"]["mayDiscard"] = json!(true); }
     // A client that saw only matching rows cannot reconstruct the next delta.
     if filtered { request["params"]["treeViewFiltered"] = json!(true); }
     let timeout = Duration::from_millis(options["timeoutMs"].as_u64().unwrap_or(5000));
@@ -368,7 +371,7 @@ pub fn execute_gated(mut request: Value, gate: &Gate, mut call: impl FnMut(Value
         request["method"] = json!("getAppState");
         request["params"].as_object_mut().unwrap().retain(|k, _| SCREENSHOT_OPTIONS.contains(&k.as_str())
             || matches!(k.as_str(), "app" | "session" | "windowId" | "windowIndex" | "noScreenshot" | "fullTree"
-                | "treeViewFiltered" | "backgroundOnly" | "includeEnabledElements" | "elementFrames"));
+                | "treeViewFiltered" | "backgroundOnly" | "includeEnabledElements" | "elementFrames" | "mayDiscard"));
         let interval = if options["foregroundFallback"] == true { (timeout / 2).min(Duration::from_millis(200)) } else { Duration::from_millis(200) };
         std::thread::sleep(interval.min(timeout.saturating_sub(start.elapsed())));
         if target_lost { continue; }
@@ -403,6 +406,7 @@ pub fn execute_gated(mut request: Value, gate: &Gate, mut call: impl FnMut(Value
         if !response["result"].is_object() { response["result"] = json!({}); }
         let (next_step, message) = match response["error"]["code"].as_str() {
             Some("permission_denied") => ("check_permissions", crate::lang::tr("请检查辅助功能与屏幕录制权限，完成授权后再决定下一步；不会自动重试", "Check the Accessibility and Screen Recording permissions, and decide the next step once access is granted; nothing is retried automatically")),
+            Some("needs_grants") => ("window_capture", crate::lang::tr("整屏截图和整屏放大还没有开放；请改用一个窗口的截图或 zoom --app --window-id", "Whole-display screenshots and display zoom are not available yet; use a window's screenshot or zoom --app --window-id instead")),
             Some("pixel_fallback_needs_background") => ("use_background", crate::lang::tr("这个控件只能按像素点击或滚动，前台模式不这样做；请去掉 --restore-window 重试，走带核对的后台路径", "This element can only be clicked or scrolled by pixels, which foreground mode does not do; retry without --restore-window so the checked background path is used")),
             Some("app_blocked" | "invalid_argument" | "background_only_unsupported") => ("stop", crate::lang::tr("请停止当前请求，检查应用限制、后台模式或修正参数后再决定下一步", "Stop this request; check the app's limits or background mode, or fix the options, before deciding the next step")),
             _ => ("observe", crate::lang::tr("请先观察当前状态，确认动作是否已执行，再决定下一步；不会自动重试", "Observe the current state first and confirm whether the action ran before deciding the next step; nothing is retried automatically")),
@@ -918,6 +922,35 @@ mod tests {
         }).unwrap();
         assert_eq!(r["error"]["code"], "pixel_fallback_needs_background");
         assert_eq!(r["result"]["recovery"]["nextStep"], "use_background");
+    }
+    #[test]
+    fn display_zoom_without_grants_points_to_window_capture() {
+        let r = execute(request("zoom", json!({"display":1,"x":0,"y":0,"width":10,"height":10})), |q| {
+            if q["method"] == "handshake" { return Ok(json!({"ok":true,"result":{"supports":{"observation":{"zoom":true,"displayZoom":false}}}})); }
+            Ok(json!({"ok":false,"error":{"code":"needs_grants","message":"display zoom is off","recovery":"window_capture"}}))
+        }).unwrap();
+        assert_eq!(r["error"]["code"], "needs_grants");
+        assert_eq!(r["error"]["recovery"], "window_capture");
+        assert_eq!(r["result"]["recovery"]["nextStep"], "window_capture");
+    }
+    #[test]
+    fn every_read_inside_a_wait_may_be_discarded() {
+        // A failed wait returns only an error: none of its reads may become the baseline of what the caller saw.
+        let mut seen = Vec::new();
+        let r = execute(request("getAppState", json!({"waitFor":"Ready","timeoutMs":250})), |q| {
+            if q["method"] == "handshake" { return Ok(json!({"ok":true,"result":{"supports":{}}})); }
+            seen.push(q["params"]["mayDiscard"].clone());
+            Ok(json!({"ok":true,"result":{"snapshot":{"window":{"id":9},"treeText":"0 AXWindow Busy"}}}))
+        }).unwrap();
+        assert_eq!(r["error"]["code"], "postcondition_timeout");
+        assert!(seen.len() >= 2, "{seen:?}");
+        assert!(seen.iter().all(|flag| *flag == json!(true)), "{seen:?}");
+        let mut plain = Vec::new();
+        execute(request("getAppState", json!({})), |q| {
+            if q["method"] != "handshake" { plain.push(q["params"].get("mayDiscard").cloned()); }
+            Ok(json!({"ok":true,"result":{"snapshot":{"window":{"id":9},"treeText":""}}}))
+        }).unwrap();
+        assert_eq!(plain, [None]);
     }
     #[test]
     fn stopped_drag_reports_an_unknown_effect_and_asks_to_observe() {

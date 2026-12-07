@@ -334,6 +334,51 @@ public enum ElementDispatchRoute: Equatable, Sendable {
     }
 }
 
+/// An element-index click or scroll under --restore-window is decided from the caller's own read before anything
+/// is raised: an index that read does not hold (never read, pruned or expired) is refused as `element_not_found`,
+/// and one that would need pixels as `pixel_fallback_needs_background`.
+public enum ForegroundElementPrecheck {
+    public enum Decision: Equatable, Sendable {
+        case proceed
+        case elementNotFound
+        case needsBackground
+    }
+
+    /// `offersAction` is nil when the caller's read has no record for the index.
+    public static func decide(offersAction: Bool?, accessibilityPossible: Bool) -> Decision {
+        guard let offersAction else { return .elementNotFound }
+        return ElementDispatchRoute.route(accessibilityAction: accessibilityPossible && offersAction, foreground: true) == .refused
+            ? .needsBackground : .proceed
+    }
+}
+
+/// What each caller last actually received of a window: the stacking order a pixel-dispatched element index is
+/// checked against. A response the caller may never see (any read inside a --wait-for loop, where only the last
+/// response is kept) clears the entry instead of replacing it, so a window or sheet the caller never saw cannot
+/// become an accepted cover.
+public struct DeliveredBaselines {
+    public struct Entry: Equatable {
+        public let pid: Int32
+        public let stack: [CaptureWindow]?
+        public let at: Date
+    }
+
+    private var entries: [String: Entry] = [:]
+
+    public init() {}
+
+    public mutating func record(key: String, pid: Int32, stack: [CaptureWindow]?, mayDiscard: Bool, now: Date = Date()) {
+        entries = entries.filter { now.timeIntervalSince($0.value.at) <= CaptureStore.retention }
+        entries[key] = mayDiscard ? nil : Entry(pid: pid, stack: stack, at: now)
+    }
+
+    /// The baseline for an element index of this window, or nil when there is none to check against.
+    public func baseline(key: String, pid: Int32) -> Entry? {
+        guard let entry = entries[key], entry.pid == pid, entry.stack != nil else { return nil }
+        return entry
+    }
+}
+
 /// A capture target that quit or closed after its ID was spent reads as a changed screen.
 public enum CaptureTargetLoss {
     public static let closedTargetCodes: Set<String> = ["app_not_found", "window_not_found", "window_stale"]
@@ -355,8 +400,17 @@ public final class ForegroundRestoreArming<State> {
     public private(set) var state: State?
     public private(set) var isArmed = false
 
+    private var recoveryClaimed = false
+
     public init(capture: @escaping () -> State) {
         self.capture = capture
+    }
+
+    /// The target is brought forward at most once per request, at its start. Every later window lookup is
+    /// read-only, so the target is never raised again over an app the person chose after that first raise.
+    public func claimRecovery() -> Bool {
+        defer { recoveryClaimed = true }
+        return !recoveryClaimed
     }
 
     /// Records the person's state now; a later call before arming records it again (the latest wins).

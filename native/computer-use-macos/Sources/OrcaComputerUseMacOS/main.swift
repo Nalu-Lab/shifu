@@ -181,6 +181,8 @@ struct Snapshot {
     var stack: [CaptureWindow]? = nil
     /// The caller's operation context, so a delivered snapshot is remembered for that caller only.
     var namespace: String = ""
+    /// Read inside a --wait-for loop, where the caller keeps only the last response: never a delivered baseline.
+    var mayDiscard = false
 
     func showsSameState(as other: Snapshot) -> Bool {
         treeText == other.treeText && windowBounds == other.windowBounds && windowVisibility == other.windowVisibility
@@ -254,7 +256,7 @@ final class Provider {
     private var captures = CaptureStore()
     /// The stacking order of the last snapshot each caller was shown, per window. Silent refreshes before an action
     /// never land here, so a refused action cannot acknowledge a screen the caller did not see.
-    private var delivered: [String: DeliveredStack] = [:]
+    private var delivered = DeliveredBaselines()
     private let disclosure = DisclosurePolicy(ownPid: getpid(), ownBundleId: Bundle.main.bundleIdentifier)
 
     init() {
@@ -463,7 +465,6 @@ final class Provider {
             includeScreenshot: params["noScreenshot"]?.bool != true,
             screenshotOptions: shotOptions,
             windowId: windowId,
-            restoreWindow: params["restoreWindow"]?.bool == true,
             namespace: namespace,
             previousSnapshot: { [snapshots] resolvedWindowId in
                 // Why: indexes carry over from this caller's own last view of exactly this window.
@@ -474,6 +475,7 @@ final class Provider {
         try validate(snapshot)
         // The CLI may show only matching lines; that view cannot seed a later delta.
         snapshot.allowsTreeDiffBaseline = params["treeViewFiltered"]?.bool != true
+        snapshot.mayDiscard = params["mayDiscard"]?.bool == true
         // Why: cached snapshots only validate element identity for follow-up
         // actions; retaining MB-scale screenshot base64 in the long-lived agent grows memory.
         rememberSnapshot(
@@ -809,13 +811,12 @@ final class Provider {
     }
 
     /// The window a read or action lands on: the requested one, else the app's focused input window, else its
-    /// focused window. With `allowRecovery` (--restore-window) a missing focused window is brought forward.
+    /// focused window. Read-only: --restore-window raises the target once, in `observe`, before this runs.
     private func selectWindow(
         app: AppDescriptor,
         appElement: AXUIElement,
         inventory: [ObservableWindow],
-        windowId: CGWindowID?,
-        allowRecovery: Bool
+        windowId: CGWindowID?
     ) throws -> (selected: ObservableWindow, focusedInputWindowId: CGWindowID?) {
         let visible = inventory.filter { $0.visibility == .onScreen }
         // AX can retain the editor briefly after Return has closed its native window.
@@ -825,7 +826,7 @@ final class Provider {
         if let target = windowId ?? focusedInputWindowId {
             selected = inventory.first { $0.candidate.windowId == target }
         } else if !visible.isEmpty {
-            let focused = try focusedWindow(appElement: appElement, app: app, allowRecovery: allowRecovery)
+            let focused = try focusedWindow(appElement: appElement, app: app)
             let focusedID = try? AccessibilityWindowIdentity.windowID(of: focused)
             let title = stringAttribute(focused, kAXTitleAttribute as String) ?? app.name
             selected = visible.first { $0.candidate.windowId == focusedID }
@@ -860,7 +861,7 @@ final class Provider {
             }
             return windows[windowIndex].candidate.windowId
         }
-        return try selectWindow(app: app, appElement: appElement, inventory: inventory, windowId: nil, allowRecovery: false)
+        return try selectWindow(app: app, appElement: appElement, inventory: inventory, windowId: nil)
             .selected.candidate.windowId
     }
 
@@ -887,14 +888,18 @@ final class Provider {
         return try closedTargetIsStale { try currentSnapshot(params: pinned) }
     }
 
-    /// Refuses, before anything is raised, an element-index action under --restore-window that would have to be
-    /// dispatched by pixels (`ElementDispatchRoute`).
-    private func refusePixelFallbackInForeground(_ params: [String: JSONValue], needsPixels: (ElementRecord?) -> Bool) throws {
-        guard isForegroundRequest(params) else { return }
-        let cached = try? cachedSnapshot(params: params)
-        let index = try optionalInteger(params, "elementIndex")
-        let record = index.flatMap { index in cached?.elements[index] }
-        if needsPixels(record) { throw pixelFallbackNeedsBackground() }
+    /// Decides an element-index action under --restore-window before anything is raised, from the caller's own
+    /// read (`ForegroundElementPrecheck`): an index that read does not hold, or one that would need pixels, is refused.
+    private func precheckForegroundElement(_ params: [String: JSONValue], accessibilityPossible: Bool, actions: [String]) throws {
+        guard isForegroundRequest(params), let index = try optionalInteger(params, "elementIndex") else { return }
+        pruneSnapshotCache()
+        let record = (try? cachedSnapshot(params: params))?.elements[index]
+        switch ForegroundElementPrecheck.decide(offersAction: record.map { offers($0, actions) }, accessibilityPossible: accessibilityPossible) {
+        case .proceed: return
+        case .elementNotFound:
+            throw ProviderError.coded("element_not_found", "element \(index) is not in this caller's last get-app-state of this window (never read, or expired); nothing was raised. Run get-app-state again and use a fresh element index")
+        case .needsBackground: throw pixelFallbackNeedsBackground()
+        }
     }
 
     private func buildSnapshot(
@@ -904,7 +909,6 @@ final class Provider {
         includeScreenshot: Bool,
         screenshotOptions: ScreenshotOptions,
         windowId: CGWindowID?,
-        restoreWindow: Bool,
         namespace: String,
         previousSnapshot: (CGWindowID) -> Snapshot?
     ) throws -> Snapshot {
@@ -924,7 +928,7 @@ final class Provider {
         }
         enableManualAccessibilityIfNeeded(appElement, app: app)
         let (selected, focusedInputWindowId) = try selectWindow(
-            app: app, appElement: appElement, inventory: inventory, windowId: windowId, allowRecovery: restoreWindow
+            app: app, appElement: appElement, inventory: inventory, windowId: windowId
         )
         guard let window = selected.element ?? matchingWindow(appElement: appElement, candidate: selected.candidate) else {
             throw ProviderError.coded("window_not_found", "could not match accessibility window to the requested window; list windows again and use the intended window ID")
@@ -1096,11 +1100,7 @@ final class Provider {
         let foreground = isForegroundRequest(params)
         let accessibilityClick = modifiers.isEmpty && count <= 1 && button.hasAccessibilityAction
         let clickActions = button == .right ? ["AXShowMenu"] : ["AXPress", "AXConfirm", "AXOpen"]
-        if params["elementIndex"] != nil {
-            try refusePixelFallbackInForeground(params) { record in
-                !(accessibilityClick && (record.map { offers($0, clickActions) } ?? true))
-            }
-        }
+        try precheckForegroundElement(params, accessibilityPossible: accessibilityClick, actions: clickActions)
         let capture = try redeemCapture(params)
         let snapshot = try actionSnapshot(capture, params: params, pointKeys: [("x", "y")])
         // One raise only, at the start (in currentSnapshot), and no pixel fallback after it.
@@ -1309,11 +1309,7 @@ final class Provider {
         let direction = try scrollDirection(try requiredString(params, "direction"))
         let pages = try positiveNumber(params["pages"]?.number, defaultValue: 1, name: "pages")
         let wholePages = pages.rounded() == pages && boundedInteger(pages, as: Int.self) != nil
-        if params["elementIndex"] != nil {
-            try refusePixelFallbackInForeground(params) { record in
-                !(wholePages && (record.map { offers($0, ["AXScroll\(direction.capitalized)ByPage"]) } ?? true))
-            }
-        }
+        try precheckForegroundElement(params, accessibilityPossible: wholePages, actions: ["AXScroll\(direction.capitalized)ByPage"])
         let capture = try redeemCapture(params)
         let snapshot = try actionSnapshot(capture, params: params, pointKeys: [("x", "y")])
         if let elementIndex = try optionalInteger(params, "elementIndex") {
@@ -1458,16 +1454,18 @@ final class Provider {
     }
 
     private func rememberDelivered(_ snapshot: Snapshot) {
-        let now = Date()
-        delivered = delivered.filter { now.timeIntervalSince($0.value.at) <= CaptureStore.retention }
-        delivered[namespacedSnapshotKey(snapshot.namespace, snapshotCanonicalWindowIdKey(snapshot.windowId))] =
-            DeliveredStack(pid: snapshot.app.pid, stack: snapshot.stack, at: now)
+        delivered.record(
+            key: namespacedSnapshotKey(snapshot.namespace, snapshotCanonicalWindowIdKey(snapshot.windowId)),
+            pid: snapshot.app.pid, stack: snapshot.stack, mayDiscard: snapshot.mayDiscard
+        )
     }
 
     /// What the caller last saw of this window, as a baseline for an element index dispatched by pixels.
     private func elementBaseline(_ params: [String: JSONValue], snapshot: Snapshot) throws -> CaptureRecord {
-        guard let seen = delivered[namespacedSnapshotKey(snapshotNamespace(params), snapshotCanonicalWindowIdKey(snapshot.windowId))],
-              seen.pid == snapshot.app.pid, let stack = seen.stack else {
+        guard let seen = delivered.baseline(
+                key: namespacedSnapshotKey(snapshotNamespace(params), snapshotCanonicalWindowIdKey(snapshot.windowId)),
+                pid: snapshot.app.pid
+              ), let stack = seen.stack else {
             throw ProviderError.coded("stale_capture", "this element would be dispatched by pixels, and the read its index came from cannot be checked against the screen; nothing was sent. Run get-app-state again")
         }
         // The window's frame in that read bounds the points: an element centre outside it is not in the window.
@@ -1907,12 +1905,6 @@ private func offers(_ record: ElementRecord, _ actions: [String]) -> Bool {
     record.actions.contains { name in actions.contains { $0.caseInsensitiveCompare(name) == .orderedSame } }
 }
 
-private struct DeliveredStack {
-    let pid: pid_t
-    let stack: [CaptureWindow]?
-    let at: Date
-}
-
 /// The most a zoom sends; it is never shrunk to fit.
 private let zoomMaxBytes = 8_000_000
 
@@ -2073,16 +2065,11 @@ private func enableManualAccessibilityIfNeeded(_ appElement: AXUIElement, app: A
     _ = AXUIElementSetAttributeValue(appElement, "AXEnhancedUserInterface" as CFString, kCFBooleanTrue)
 }
 
-private func focusedWindow(appElement: AXUIElement, app: AppDescriptor, allowRecovery: Bool) throws -> AXUIElement {
+/// Read-only: never brings the app forward (`ForegroundRestoreArming.claimRecovery`).
+private func focusedWindow(appElement: AXUIElement, app: AppDescriptor) throws -> AXUIElement {
     let systemWide = AXUIElementCreateSystemWide()
     if let window = lookupUsableWindow(systemWide: systemWide, appElement: appElement, app: app) {
         return window
-    }
-    if allowRecovery {
-        recoverWindow(app)
-        if let window = lookupUsableWindow(systemWide: systemWide, appElement: appElement, app: app) {
-            return window
-        }
     }
     var settledWindow: AXUIElement?
     let outcome = PermissionTrustSettling.settle {
@@ -2632,6 +2619,8 @@ private func recoverWindow(
     windowId: CGWindowID? = nil,
     windowBounds: CGRect? = nil
 ) {
+    // Once per request, at its start: a later raise could cover an app the person chose after the first one.
+    guard activeForegroundRestore?.claimRecovery() ?? true else { return }
     let appElement = AXUIElementCreateApplication(app.pid)
     // Do not reopen/raise an input window that already owns focus. Finder's
     // AXFocusedWindow is absent while its standalone rename editor is active.
