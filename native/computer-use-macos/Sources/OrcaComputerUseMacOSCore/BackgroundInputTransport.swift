@@ -137,14 +137,15 @@ public enum BackgroundInputTransport {
             finish = try DragSequence.run(
                 from: start, to: end, pressPauseMicroseconds: pressPauseMicroseconds,
                 stillCurrent: stillCurrent,
-                post: { step in
+                make: { step in
                     let (type, point): (CGEventType, CGPoint) = switch step {
                     case let .down(point): (.leftMouseDown, point)
                     case let .dragged(point): (.leftMouseDragged, point)
                     case let .up(point): (.leftMouseUp, point)
                     }
-                    try mouseEvent(type, target: target, at: point, button: .left, clickState: 1, flags: [], symbols: symbols).postToPid(target.pid)
+                    return try mouseEvent(type, target: target, at: point, button: .left, clickState: 1, flags: [], symbols: symbols)
                 },
+                post: { $0.postToPid(target.pid) },
                 pause: { _ = usleep($0) }
             )
         }

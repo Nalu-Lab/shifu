@@ -124,6 +124,9 @@ public enum CaptureCoverCheck {
         case otherWindow(UInt32)
         /// The point lies outside what the screenshot showed.
         case outsideCapture(point: CGPoint)
+        /// The point is no longer inside the target window as it is now (it moved within tolerance, or the point
+        /// sits at its edge), so input there would reach the window behind it.
+        case offTarget(point: CGPoint)
 
         public var message: String {
             switch self {
@@ -135,6 +138,8 @@ public enum CaptureCoverCheck {
                 return "window \(window) now covers \(describe(point)), and it did not in the capture"
             case let .otherWindow(window):
                 return "the capture shows window \(window), not the window this action targets"
+            case let .offTarget(point):
+                return "\(describe(point)) is no longer inside the target window"
             case let .outsideCapture(point):
                 return "\(describe(point)) lies outside what the capture showed"
             }
@@ -196,6 +201,8 @@ public enum CaptureCoverCheck {
         guard let capturedIndex = captured.firstIndex(where: { $0.id == target }) else { return .targetNotInCapture }
         guard let currentIndex = current.firstIndex(where: { $0.id == target }) else { return .targetGone }
         guard framesMatch(captured[capturedIndex].frame, current[currentIndex].frame) else { return .targetMoved }
+        // Within tolerance is not enough at the edge: the point itself must still be on the target.
+        if let off = points.first(where: { !current[currentIndex].frame.contains($0) }) { return .offTarget(point: off) }
         let wasAbove = captured[..<capturedIndex]
         for point in points {
             for window in current[..<currentIndex] where counts(window, ignoringPid: ignoringPid, ignoringLayers: ignoringLayers)
@@ -268,31 +275,58 @@ public enum DragSequence {
         }
     }
 
-    public static func run(
+    /// Every event, the early release included, is made before the button goes down: once it is down nothing can
+    /// fail, so the drag always ends with a release. A failure to make an event sends nothing at all.
+    public static func run<Event>(
         from start: CGPoint,
         to end: CGPoint,
         pressPauseMicroseconds: UInt32,
         stillCurrent: (PointerCheckpoint) -> Bool,
-        post: (Step) throws -> Void,
+        make: (Step) throws -> Event,
+        post: (Event) -> Void,
         pause: (UInt32) -> Void
     ) rethrows -> DragFinish {
-        guard stillCurrent(.beforePress) else { return .notStarted }
-        try post(.down(start))
-        pause(pressPauseMicroseconds)
         let points = points(from: start, to: end)
-        var reached = start
-        for (index, point) in points.enumerated() {
-            if index == points.count - 1, !stillCurrent(.beforeLastMove) {
-                try post(.up(reached))
+        let down = try make(.down(start))
+        let moves = try points.map { try make(.dragged($0)) }
+        // Released where the pointer is when the drag stops before its last move.
+        let stopUp = try make(.up(points[points.count - 2]))
+        let up = try make(.up(points[points.count - 1]))
+        guard stillCurrent(.beforePress) else { return .notStarted }
+        post(down)
+        pause(pressPauseMicroseconds)
+        for (index, move) in moves.enumerated() {
+            if index == moves.count - 1, !stillCurrent(.beforeLastMove) {
+                post(stopUp)
                 return .stoppedShort
             }
-            try post(.dragged(point))
-            reached = point
+            post(move)
             pause(movePauseMicroseconds)
         }
         let changed = !stillCurrent(.beforeRelease)
-        try post(.up(reached))
+        post(up)
         return changed ? .releasedAfterChange : .atDestination
+    }
+}
+
+/// How --restore-window brings a window forward. A guarded action (one checked against a capture) raises only the
+/// verified running instance and its window: a bundle-wide reopen lets Launch Services pick another instance of the
+/// same app.
+public enum WindowRecoveryPlan {
+    public enum Step: Equatable, Sendable {
+        case unhide
+        /// Activates this process (NSRunningApplication), not the bundle.
+        case activateInstance
+        /// `open -b <bundle>`: reopens whichever instance Launch Services chooses.
+        case reopenBundle
+        case raiseWindow
+    }
+
+    public static func steps(bundleId: String?, verifiedInstance: Bool) -> [Step] {
+        var steps: [Step] = [.unhide, .activateInstance]
+        if bundleId != nil, !verifiedInstance { steps.append(.reopenBundle) }
+        steps.append(.raiseWindow)
+        return steps
     }
 }
 

@@ -448,7 +448,7 @@ final class Provider {
             }
         }
         if params["restoreWindow"]?.bool == true {
-            recoverWindow(app, windowId: windowId)
+            recoverWindow(app, windowId: windowId, verifiedInstance: params[verifiedTargetKey]?.bool == true)
             inventory = windowInventory(app: app, appElement: appElement)
         }
         let namespace = snapshotNamespace(params)
@@ -888,6 +888,8 @@ final class Provider {
                 pinned["windowId"] = .number(Double(target))
                 // The verified process too: a name can match another app by the time it is looked up again.
                 if let verifiedPid { pinned["app"] = .string("pid:\(verifiedPid)") }
+                // Recovery raises this instance and window only, never the bundle (another instance could come up).
+                pinned[verifiedTargetKey] = .bool(true)
                 return (try currentSnapshot(params: pinned), PreRaiseStack.notRaised)
             }
         )
@@ -1093,7 +1095,7 @@ final class Provider {
         let modifiers = try KeyMap.parseModifiers(params["modifiers"]?.string)
         let foreground = isForegroundRequest(params)
         if foreground {
-            recoverWindow(snapshot.app, windowId: snapshot.windowId, windowBounds: snapshot.windowBounds)
+            recoverWindow(snapshot.app, windowId: snapshot.windowId, windowBounds: snapshot.windowBounds, verifiedInstance: capture != nil)
         }
         if let elementIndex = try optionalInteger(params, "elementIndex") {
             let record = try element(snapshot, elementIndex)
@@ -2563,10 +2565,14 @@ private func currentForegroundApplication() -> NSRunningApplication? {
     return DispatchQueue.main.sync { NSWorkspace.shared.frontmostApplication }
 }
 
+/// Set by the capture gate on the params it pins; never sent by the CLI.
+private let verifiedTargetKey = "_captureVerifiedTarget"
+
 private func recoverWindow(
     _ app: AppDescriptor,
     windowId: CGWindowID? = nil,
-    windowBounds: CGRect? = nil
+    windowBounds: CGRect? = nil,
+    verifiedInstance: Bool = false
 ) {
     let appElement = AXUIElementCreateApplication(app.pid)
     // Do not reopen/raise an input window that already owns focus. Finder's
@@ -2577,10 +2583,14 @@ private func recoverWindow(
         if let focused = copyElement(appElement, kAXFocusedWindowAttribute as String),
            windowId == nil && windowBounds == nil || windowMatchesCapture(focused, windowId: windowId, windowBounds: windowBounds) { return }
     }
-    _ = app.app.unhide()
-    _ = app.app.activate(options: [.activateAllWindows])
-    if let bundleId = app.bundleId {
-        openBundle(bundleId)
+    let plan = WindowRecoveryPlan.steps(bundleId: app.bundleId, verifiedInstance: verifiedInstance)
+    for step in plan {
+        switch step {
+        case .unhide: _ = app.app.unhide()
+        case .activateInstance: _ = app.app.activate(options: [.activateAllWindows])
+        case .reopenBundle: if let bundleId = app.bundleId { openBundle(bundleId) }
+        case .raiseWindow: break
+        }
     }
     let focusedWindow = copyElement(appElement, kAXFocusedWindowAttribute as String)
     let windows = interactionWindows(appElement)
@@ -3842,10 +3852,12 @@ private enum Input {
                 let recovery = deliveredPresses == 0
                     ? "bring the target window forward, run get-app-state again, and retry"
                     : "\(deliveredPresses) press(es) may already have been delivered; run get-app-state and verify state before retrying"
-                throw ProviderError.coded(
-                    "window_not_focused",
-                    "pointer input aborted because target pid \(expected.ownerPID) window \(expected.windowID) is no longer the focused topmost recipient (current: \(actualDescription)); \(recovery)"
-                )
+                let message = "pointer input aborted because target pid \(expected.ownerPID) window \(expected.windowID) is no longer the focused topmost recipient (current: \(actualDescription)); \(recovery)"
+                guard deliveredPresses == 0 else {
+                    // Part of a multi-click already landed: say so in a field, not only in the message.
+                    throw DetailedProviderError(code: "window_not_focused", message: message, details: ["effect": "unknown"])
+                }
+                throw ProviderError.coded("window_not_focused", message)
             }
         }
     }

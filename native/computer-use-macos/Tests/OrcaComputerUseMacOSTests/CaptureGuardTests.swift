@@ -257,7 +257,7 @@ final class CaptureDragTests: XCTestCase {
             finish = DragSequence.run(
                 from: start, to: end, pressPauseMicroseconds: 0,
                 stillCurrent: stillCurrent { stack },
-                post: { posted.append($0) }, pause: { _ in }
+                make: { $0 }, post: { posted.append($0) }, pause: { _ in }
             )
         }
         XCTAssertEqual(finish, .notStarted)
@@ -345,6 +345,7 @@ final class CaptureDragTests: XCTestCase {
         let finish = DragSequence.run(
             from: start, to: end, pressPauseMicroseconds: 0,
             stillCurrent: stillCurrent { stack },
+            make: { $0 },
             post: { step in
                 posted.append(step)
                 // The final move itself opens a sheet over the destination.
@@ -363,7 +364,7 @@ final class CaptureDragTests: XCTestCase {
         let finish = DragSequence.run(
             from: start, to: end, pressPauseMicroseconds: 0,
             stillCurrent: stillCurrent { [self.window] },
-            post: { posted.append($0) }, pause: { _ in }
+            make: { $0 }, post: { posted.append($0) }, pause: { _ in }
         )
         XCTAssertEqual(finish, .atDestination)
         XCTAssertEqual(posted.last, .up(end))
@@ -429,6 +430,35 @@ final class CaptureDragTests: XCTestCase {
         )) { error in
             XCTAssertEqual(error as? SyntheticMouseClickDelivery.FenceFailure, .captureChanged(deliveredPresses: 0))
         }
+    }
+
+    private struct MakeFailed: Error {}
+
+    func testAnEventThatCannotBeMadeLeavesNoButtonDown() {
+        var posted: [DragSequence.Step] = []
+        let points = DragSequence.points(from: start, to: end)
+        XCTAssertThrowsError(try DragSequence.run(
+            from: start, to: end, pressPauseMicroseconds: 0,
+            stillCurrent: { _ in true },
+            make: { step -> DragSequence.Step in
+                // The release (or any move) fails to be made.
+                if step == .up(points[points.count - 1]) { throw MakeFailed() }
+                return step
+            },
+            post: { posted.append($0) }, pause: { _ in }
+        ))
+        XCTAssertEqual(posted, [], "every event is made before the press, so a failure sends nothing")
+    }
+
+    func testAPointAtTheEdgeIsRefusedWhenTheWindowMovesWithinTolerance() {
+        // The destination is one point inside the right edge; the window then moves left by two points, which the
+        // frame tolerance accepts, and the point now lies over the window behind it.
+        let behind = CaptureWindow(id: 14, pid: 500, layer: 0, frame: CGRect(x: 0, y: 0, width: 1000, height: 1000))
+        let edge = CGPoint(x: 499.5, y: 250)
+        let moved = CaptureWindow(id: 10, pid: 100, layer: 0, frame: CGRect(x: -2, y: 0, width: 500, height: 500))
+        XCTAssertEqual(CaptureCoverCheck.check(captured: [window, behind], current: [window, behind], target: 10, points: [edge]), .unchanged)
+        XCTAssertEqual(CaptureCoverCheck.check(captured: [window, behind], current: [moved, behind], target: 10, points: [edge]), .offTarget(point: edge))
+        XCTAssertNil(CaptureCoverCheck.anyCover(current: [moved, behind], target: 10, point: edge), "the cover check alone looks only above the target")
     }
 
     func testDestinationDecisionFollowsTheCoverCheck() {
@@ -563,5 +593,18 @@ final class CaptureTargetGateTests: XCTestCase {
         let (raised, error) = act(resolvingTo: 20)
         XCTAssertNil(error)
         XCTAssertEqual(raised, [20])
+    }
+}
+
+final class WindowRecoveryPlanTests: XCTestCase {
+    func testGuardedRecoveryNeverReopensTheBundle() {
+        let guarded = WindowRecoveryPlan.steps(bundleId: "com.example.app", verifiedInstance: true)
+        XCTAssertFalse(guarded.contains(.reopenBundle), "another instance of the bundle could come forward")
+        XCTAssertEqual(guarded, [.unhide, .activateInstance, .raiseWindow])
+    }
+
+    func testUnguardedRecoveryKeepsItsBundleReopen() {
+        XCTAssertEqual(WindowRecoveryPlan.steps(bundleId: "com.example.app", verifiedInstance: false), [.unhide, .activateInstance, .reopenBundle, .raiseWindow])
+        XCTAssertEqual(WindowRecoveryPlan.steps(bundleId: nil, verifiedInstance: false), [.unhide, .activateInstance, .raiseWindow])
     }
 }
