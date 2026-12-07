@@ -2,6 +2,14 @@
 
 [Back to Shifu](../README.md)　[中文](#中文)
 
+## 0.4.18 preview · December 7, 2026
+
+- One window per task: a task with several conversations opens on its lead's tab alone (saved layouts stay as they are). Clicking another conversation of the task (in the team bar, the sidebar or Waiting for you) opens it in a drawer on the right of the lead's window: its real terminal, so you approve or answer right there. "Open as tab" turns it into a tab, and a conversation that already has a tab still opens in it. When another conversation waits for your approval or answer, a line under the team bar says who and what; Answer opens the drawer, which closes by itself once answered. Opening a task lands on its lead instead of jumping to the one that waits. Needs only the app updated.
+- Reports back: when one conversation hands another work with shifu tell, the other's closing message goes back to it by itself once that work is done, so you are not the messenger between them. A turn you start yourself, a shifu ask (which has shifu reply) and a report itself never trigger a report. The task's record shows it as "reported"; the team bar's "Reports back" switch turns it off for a task.
+- 0.4.4 and later can update to this version from inside the app. From 0.4.7 on the signature is the same and every permission is kept; coming from 0.4.4–0.4.6, turn Accessibility and Screen Recording back on for the Computer Use helper in System Settings → Privacy & Security, and macOS may ask again for folders such as Desktop. If the prompts keep coming, see [macOS permissions across updates](MACOS-PERMISSIONS.md).
+
+Built by GitHub from the public source, signed with Apple's Developer ID and notarized by Apple; see BUILD-INFO.json in the package.
+
 ## 0.4.17 preview · December 6, 2026
 
 - One door per task: in a task with several conversations, the first one is its lead (right-click another conversation or its tab and choose Make Lead, or drag it to the top), tagged "Lead". Such a task folds to one line in the sidebar by default: what the lead is doing, and how many of the others need you, are working or are done. Clicking the task opens the lead, or first a conversation that needs you. `shifu status` marks the lead, each conversation is told at start who leads its task, and the lead hears when a conversation joins.
@@ -334,6 +342,14 @@ Finder standalone rename editors can now be observed, edited and committed; veri
 ## 中文
 
 [回到 Shifu](../README.zh-CN.md)
+
+### 0.4.18 预发布 · 2026-12-07
+
+- 一个任务一个窗口：有几个对话的任务打开时只有组长的标签（已存的布局照旧）。点任务里别的对话（对话栏、侧栏、"等你"列表），它在组长窗口右侧的抽屉里打开，就是它真正的终端，可以在里面批准或回答；"在标签页打开"把它变成标签，已有标签的对话照旧在标签里打开。别的对话在等你批准或回答时，对话栏下面一行写着是谁、等什么，点"去回答"打开抽屉，答完它自己关上。打开任务落在组长上，不再跳到等你的那个对话。只需更新 App。
+- 自动汇报：一个对话用 shifu tell 把事交给另一个对话，对方做完时，它最后的话会自动发回给交代的那个对话，不用你在中间传话。你自己开始的一轮、shifu ask（有 shifu reply）和汇报本身都不会再触发汇报。任务的记录里显示为「汇报」；对话栏上的「自动汇报」开关可以按任务关掉。
+- 0.4.4 及之后的版本可以在 App 里直接更新到这一版。从 0.4.7 起签名相同，授权全部保留；从 0.4.4–0.4.6 更新过来时，Computer Use 助手要在「系统设置 → 隐私与安全性」里重新打开「辅助功能」和「屏幕录制」，macOS 也可能再问一次桌面等文件夹的访问；反复弹出时见 [macOS 权限说明](MACOS-PERMISSIONS.md)。
+
+本包由 GitHub 云端从公开源码构建，用 Apple 开发者证书签名并经 Apple 公证；构建来源见包内 BUILD-INFO.json。
 
 ### 0.4.17 预发布 · 2026-12-06
 
