@@ -318,18 +318,23 @@ fn handle(kind: &str, event: &str) -> Res<()> {
     agent::save(&updated)?;
     drop(lock);
     if event == "UserPromptSubmit" && !input.from_sub_agent {
+        // A new turn: who handed the last one over is forgotten before anything here can fail (#366).
+        if let Err(e) = crate::report::forget(&agent::shifu_home(), &name) {
+            log_error(event, &e);
+        }
         let started = match input.prompt.as_deref() {
             Some(prompt) => crate::inbox::acknowledge(&agent::shifu_home(), &updated, prompt)?,
             None => None,
         };
-        // Who handed this turn over, so its end can report back to them (#366).
-        if let Err(e) = crate::report::handed(&agent::shifu_home(), &name, started.as_ref()) {
+        // Who handed this turn over, so its end can report back to them.
+        if let Err(e) = crate::report::handed(&agent::shifu_home(), &updated, started.as_ref()) {
             log_error(event, &e);
         }
     }
-    // A turn just finished: work another conversation handed over goes back to it (#366).
+    // A turn just finished: work another conversation handed over goes back to it, with this Stop's own closing
+    // message (#366).
     if event == "Stop" && updated.turn_done && !agent.turn_done
-        && let Err(e) = crate::report::report_back(&agent::shifu_home(), &name, &updated)
+        && let Err(e) = crate::report::report_back(&agent::shifu_home(), &updated, input.last_message.as_deref())
     {
         log_error(event, &e);
     }

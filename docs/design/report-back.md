@@ -6,13 +6,18 @@ it or the worker remembered to tell. The lead's start note already promised "rep
 
 ## What happens
 
-- `UserPromptSubmit`: the hook confirms which queued message the turn's prompt was (`inbox::acknowledge` now returns
-  it). If it was a `shifu tell` (`tell-` id) from another conversation, the sender is kept in
-  `inbox/<name>/.handed`; any other prompt clears it.
-- `Stop` that finishes the turn (`turn_done` turning on): the sender gets the closing line, queued like any message
-  (`report-` id, `from` = the worker), once.
-- Never: a turn the person starts, `shifu ask` (it has `shifu reply`), a report (it is not a `tell-`), a sender
-  that cannot take a queued message (not Claude/Codex, or not there), a task with reports off.
+- Every queued message from another conversation carries its kind apart from its id (`sent_as`: `tell`, `ask`,
+  `report`), so a caller's own `--id` changes nothing.
+- `UserPromptSubmit`: the last turn's handover is forgotten first, before anything that can fail. Then the hook
+  confirms which queued message the turn's prompt was (`inbox::acknowledge` returns it). If it was a `shifu tell`
+  from another conversation, `inbox/<name>/.handed` keeps the sender, the sender's start time and the worker's
+  session.
+- `Stop` that finishes the turn (`turn_done` turning on): the closing message of this Stop (none: a line saying
+  there was none, pointing at `shifu read`) goes back, queued like any message (`sent_as: report`), once, to the
+  same sender (same start time) from the same worker session.
+- Never: a turn the person starts, `shifu ask` (it has `shifu reply`), a report, a sender that cannot take a queued
+  message (not Claude/Codex, not there, or a later conversation with its name), a task with reports off, or one
+  whose setting cannot be read (tasks.json unreadable or its switch not true/false).
 - The record shows `reported`; the team bar has "Reports back: on/off" per task (`quiet_reports` in tasks.json).
 - Start notes: the lead learns results come back by themselves; a helper learns its closing message goes back, so
   it should end with the result instead of a separate `shifu tell`.

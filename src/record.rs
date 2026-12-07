@@ -53,6 +53,9 @@ struct Message {
     /// A long message's whole text, which `text` only points at.
     #[serde(default)]
     full_text: Option<std::path::PathBuf>,
+    /// What kind of message it is (#366): a report going back is told apart by this, not by its id.
+    #[serde(default)]
+    sent_as: Option<crate::inbox::SentAs>,
 }
 
 #[derive(Deserialize)]
@@ -169,13 +172,14 @@ fn message_event(m: Message) -> Option<Event> {
     // A long message's typed text is cut short; its first line is read from the saved whole text when it is there.
     let whole = m.full_text.as_deref().and_then(read_start);
     let said = said(whole.as_deref().unwrap_or(&m.text))?;
+    let reported = m.sent_as == Some(crate::inbox::SentAs::Report);
     Some(Event {
         at: m.created_at,
-        kind: if m.id.starts_with("report-") { Kind::Reported } else if said.asked { Kind::Asked } else { Kind::Told },
+        kind: if reported { Kind::Reported } else if said.asked { Kind::Asked } else { Kind::Told },
         from: m.from.or(said.from),
         to: Some(m.agent),
         // A report says what it is in its head (`report::text`); the record's head says it already.
-        text: shorten(if m.id.starts_with("report-") {
+        text: shorten(if reported {
             said.text.trim_start_matches("Done with what you handed over: ").trim_start_matches("做完了你交代的事：")
         } else { said.text }),
         commit: None,
@@ -343,7 +347,7 @@ mod tests {
         assert!(said("(Docs answers your question \"which branch?\") main").is_none());
         assert!(said("（Docs回复你之前的提问「哪个分支」）main").is_none());
         let m = Message { id: "tell-1".into(), agent: "claude-b".into(), created_at: 5, text: "(from Code-reviewer2) ok".into(),
-            phase: crate::inbox::Phase::Received, agent_created_at: 1, from: Some("codex-a".into()), full_text: None };
+            phase: crate::inbox::Phase::Received, agent_created_at: 1, from: Some("codex-a".into()), full_text: None, sent_as: None };
         assert_eq!(message_event(m).unwrap().from.as_deref(), Some("codex-a"));
     }
 
@@ -395,7 +399,16 @@ mod tests {
         assert_eq!(got[0].commit.as_deref(), Some("abcdef1"));
 
         // A report going back by itself (#366) is its own kind, without the head that says what it is.
-        write("inbox/claude-b/report-1-2.json", &msg("report-1-2", "claude-b", 32, "(from codex-a) Done with what you handed over: merged #12", "received", Some("codex-a")));
+        // It is the kind that says so, not the id: a message whose id only looks like one is told.
+        let report = msg("any-id", "claude-b", 32, "(from codex-a) Done with what you handed over: merged #12", "received", Some("codex-a"));
+        let looks_like = msg("report-9-9", "claude-b", 31, "(from codex-a) a report-looking id", "received", Some("codex-a"));
+        let report = report.replacen('{', r#"{"sent_as":"report","#, 1);
+        write("inbox/claude-b/report-1-2.json", &report);
+        write("inbox/claude-b/report-9-9.json", &looks_like);
+        let all = events(&home, "t-1", &members).unwrap();
+        assert_eq!(all.iter().filter(|e| e.kind == Kind::Reported).count(), 1);
+        assert!(all.iter().any(|e| e.kind == Kind::Told && e.text == "a report-looking id"));
+        std::fs::remove_file(home.join("inbox/claude-b/report-9-9.json")).unwrap();
         let reported = events(&home, "t-1", &members).unwrap().into_iter().find(|e| e.kind == Kind::Reported).unwrap();
         assert_eq!((reported.from.as_deref(), reported.to.as_deref(), reported.text.as_str()), (Some("codex-a"), Some("claude-b"), "merged #12"));
         std::fs::remove_file(home.join("inbox/claude-b/report-1-2.json")).unwrap();

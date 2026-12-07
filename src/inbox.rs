@@ -110,6 +110,22 @@ pub struct Input {
     /// messages say it only in their text ("(from X)", "（X转来）").
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub from: Option<String>,
+    /// What kind of message it is, kept apart from its id (#366): a caller may pick any id for a queued tell, and
+    /// only a `shifu tell` hands work over that reports back. None for an older message or a plain one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sent_as: Option<SentAs>,
+}
+
+/// What a message from another conversation is (#366).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SentAs {
+    /// `shifu tell`: work handed over; the turn it starts reports back.
+    Tell,
+    /// `shifu ask`: answered with `shifu reply`, not reported.
+    Ask,
+    /// A report going back (`report::report_back`); it never starts one of its own.
+    Report,
 }
 
 /// Longest message the queue takes; a longer one has to be saved elsewhere and pointed at.
@@ -212,13 +228,20 @@ pub fn enqueue(
     expires_at: Option<u64>,
     stop_file: Option<&Path>,
 ) -> Res<Input> {
-    enqueue_input(home, agent, id, text, expires_at, stop_file, None, None)
+    enqueue_input(home, agent, id, text, expires_at, stop_file, None, None, None)
 }
 
 /// `enqueue`, recording the conversation that sends it (#359).
 pub fn enqueue_from(home: &Path, agent: &Agent, id: &str, text: &str, from: Option<&str>, expires_at: Option<u64>,
                     stop_file: Option<&Path>) -> Res<Input> {
-    enqueue_input(home, agent, id, text, expires_at, stop_file, None, from)
+    enqueue_input(home, agent, id, text, expires_at, stop_file, None, from, None)
+}
+
+/// `enqueue_from`, saying what kind of message it is (#366).
+#[allow(clippy::too_many_arguments)]
+pub fn enqueue_sent(home: &Path, agent: &Agent, id: &str, text: &str, from: Option<&str>, sent_as: SentAs,
+                    expires_at: Option<u64>, stop_file: Option<&Path>) -> Res<Input> {
+    enqueue_input(home, agent, id, text, expires_at, stop_file, None, from, Some(sent_as))
 }
 
 /// A task introduction may already have a receipt even when the membership index was not saved.
@@ -227,7 +250,7 @@ pub fn enqueue_introduction(home: &Path, agent: &Agent, task_id: &str, text: &st
     let prefix = format!("goal-{task_id}-");
     let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
     let id = format!("{prefix}{}", stamp.as_nanos());
-    enqueue_input(home, agent, &id, text, None, None, Some(&prefix), None)
+    enqueue_input(home, agent, &id, text, None, None, Some(&prefix), None, None)
 }
 
 fn previous_introduction(dir: &Path, prefix: &str, agent: &Agent, startup_pane_pid: Option<u32>, text: &str) -> Res<Option<Input>> {
@@ -248,7 +271,8 @@ fn previous_introduction(dir: &Path, prefix: &str, agent: &Agent, startup_pane_p
 
 #[allow(clippy::too_many_arguments)]
 fn enqueue_input(home: &Path, agent: &Agent, id: &str, text: &str, expires_at: Option<u64>,
-                 stop_file: Option<&Path>, introduction_prefix: Option<&str>, from: Option<&str>) -> Res<Input> {
+                 stop_file: Option<&Path>, introduction_prefix: Option<&str>, from: Option<&str>,
+                 sent_as: Option<SentAs>) -> Res<Input> {
     if !matches!(agent.kind, Kind::Codex | Kind::Claude) {
         return Err("queued input currently supports Codex and Claude conversations".into());
     }
@@ -350,6 +374,7 @@ fn enqueue_input(home: &Path, agent: &Agent, id: &str, text: &str, expires_at: O
         native_receipt_end: None,
         full_text,
         from: from.map(str::to_string),
+        sent_as,
     };
     save(&dest, &input)?;
     Ok(input)

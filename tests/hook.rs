@@ -260,7 +260,7 @@ fn a_told_turn_reports_back_to_its_sender_when_it_finishes() {
     write_agent(&home, "claude-w", "idle");
     fs::create_dir_all(home.join("inbox/claude-w")).unwrap();
     let told = serde_json::json!({"id": "tell-1-2", "agent": "claude-w", "session_id": "s-w", "pane": "%1", "cwd": "/tmp",
-        "agent_created_at": 100, "created_at": 100, "text": "(from claude-lead) review PR 12", "phase": "written", "from": "claude-lead"});
+        "agent_created_at": 100, "created_at": 100, "text": "(from claude-lead) review PR 12", "phase": "written", "from": "claude-lead", "sent_as": "tell"});
     fs::write(home.join("inbox/claude-w/tell-1-2.json"), told.to_string()).unwrap();
     let reports = || fs::read_dir(home.join("inbox/claude-lead")).map(|d| d.flatten()
         .filter(|e| e.file_name().to_string_lossy().starts_with("report-")).count()).unwrap_or(0);
@@ -278,6 +278,18 @@ fn a_told_turn_reports_back_to_its_sender_when_it_finishes() {
     // The person's own next turn: nothing goes back.
     run_hook(&home, Some("claude-w"), "UserPromptSubmit", r#"{"session_id":"s-w","prompt":"now tidy the README"}"#);
     run_hook(&home, Some("claude-w"), "Stop", r#"{"session_id":"s-w","last_assistant_message":"Tidied."}"#);
+    assert_eq!(reports(), 1);
+
+    // Handed over again, then the person's turn comes while a broken receipt makes the queue's own step fail: the
+    // earlier handover is still forgotten, so the person's result does not go to the lead.
+    let mut again = told.clone();
+    again["id"] = "tell-1-3".into();
+    again["text"] = "(from claude-lead) and PR 13".into();
+    fs::write(home.join("inbox/claude-w/tell-1-3.json"), again.to_string()).unwrap();
+    run_hook(&home, Some("claude-w"), "UserPromptSubmit", r#"{"session_id":"s-w","prompt":"(from claude-lead) and PR 13"}"#);
+    fs::write(home.join("inbox/claude-w/tell-1-4.json"), "{broken").unwrap();
+    run_hook(&home, Some("claude-w"), "UserPromptSubmit", r#"{"session_id":"s-w","prompt":"my own question"}"#);
+    run_hook(&home, Some("claude-w"), "Stop", r#"{"session_id":"s-w","last_assistant_message":"My own answer."}"#);
     assert_eq!(reports(), 1);
     fs::remove_dir_all(&home).unwrap();
 }

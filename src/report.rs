@@ -5,9 +5,18 @@
 //! told message, so it starts no report of its own. A task can turn its reports off (`quiet_reports` in tasks.json).
 
 use crate::agent::{self, Agent, Kind, Res};
+use crate::inbox::{Input, SentAs};
 use crate::status::Status;
-use crate::inbox::Input;
 use std::path::{Path, PathBuf};
+
+/// Who handed a turn over: the sender as it was then (a name can be reused by a later conversation, so its start
+/// time is kept too) and the worker's session the turn runs in.
+#[derive(serde::Serialize, serde::Deserialize)]
+struct Handed {
+    from: String,
+    from_created_at: u64,
+    session_id: Option<String>,
+}
 
 /// Where a conversation's current turn keeps who handed it: a dot file, so the inbox's own scans pass over it.
 fn mark(home: &Path, name: &str) -> Res<PathBuf> {
@@ -17,29 +26,30 @@ fn mark(home: &Path, name: &str) -> Res<PathBuf> {
     Ok(home.join("inbox").join(name).join(".handed"))
 }
 
-/// The person or another conversation started `name`'s new turn with `started`, the queued message the turn's prompt
-/// matched (none when it matched none). Remembers the sender when it was a `shifu tell` from another conversation,
-/// and forgets any earlier one otherwise.
-pub fn handed(home: &Path, name: &str, started: Option<&Input>) -> Res<()> {
-    let path = mark(home, name)?;
-    let sender = started
-        .filter(|input| input.id.starts_with("tell-"))
-        .and_then(|input| input.from.as_deref())
-        .filter(|from| *from != name && agent::is_safe_name(from));
-    match sender {
-        Some(from) => {
-            if let Some(dir) = path.parent() { std::fs::create_dir_all(dir).map_err(|e| e.to_string())?; }
-            std::fs::write(&path, from).map_err(|e| e.to_string())
-        }
-        None => match std::fs::remove_file(&path) {
-            Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e.to_string()),
-            _ => Ok(()),
-        },
+/// A new turn began: whatever handed the one before is forgotten first, before anything that can fail, so a turn
+/// the person starts never reports to an earlier sender.
+pub fn forget(home: &Path, name: &str) -> Res<()> {
+    match std::fs::remove_file(mark(home, name)?) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e.to_string()),
+        _ => Ok(()),
     }
 }
 
+/// `worker`'s new turn started with `started`, the queued message its prompt matched (none when it matched none).
+/// When that was a `shifu tell` from another conversation, the sender is kept for the turn's end.
+pub fn handed(home: &Path, worker: &Agent, started: Option<&Input>) -> Res<()> {
+    forget(home, &worker.name)?;
+    let Some(input) = started.filter(|input| input.sent_as == Some(SentAs::Tell)) else { return Ok(()) };
+    let Some(from) = input.from.as_deref().filter(|from| *from != worker.name && agent::is_safe_name(from)) else { return Ok(()) };
+    let Some(sender) = load(home, from) else { return Ok(()) };
+    let path = mark(home, &worker.name)?;
+    if let Some(dir) = path.parent() { std::fs::create_dir_all(dir).map_err(|e| e.to_string())?; }
+    let handed = Handed { from: from.to_string(), from_created_at: sender.created_at, session_id: worker.session_id.clone() };
+    crate::app_session::write_atomic(&path, &serde_json::to_string(&handed).map_err(|e| e.to_string())?)
+}
+
 /// What a report says: who it is from (as `shifu tell` marks it, so the record and the reader both know), then the
-/// closing line of the turn.
+/// closing message of the turn.
 pub fn text(name: &str, closing: Option<&str>) -> String {
     let closing = closing.map(str::trim).filter(|c| !c.is_empty());
     match closing {
@@ -51,26 +61,34 @@ pub fn text(name: &str, closing: Option<&str>) -> String {
     }
 }
 
-/// `name`'s turn just finished (`finished` is its record after the Stop). If a `shifu tell` from another conversation
-/// started it, the closing line goes back to that conversation, queued like any message. Returns the sender told.
-pub fn report_back(home: &Path, name: &str, finished: &Agent) -> Res<Option<String>> {
+/// `finished`'s turn just ended, with `closing` as this Stop's own closing message (none when it gave none). If a
+/// `shifu tell` from another conversation started that turn, the closing message goes back to that same
+/// conversation, queued like any message. Returns the sender told.
+pub fn report_back(home: &Path, finished: &Agent, closing: Option<&str>) -> Res<Option<String>> {
+    let name = finished.name.as_str();
     let path = mark(home, name)?;
-    let Ok(from) = std::fs::read_to_string(&path) else { return Ok(None) };
+    let Ok(text_saved) = std::fs::read_to_string(&path) else { return Ok(None) };
     // Once: a later Stop of the same turn reports nothing again.
-    let _ = std::fs::remove_file(&path);
-    let from = from.trim().to_string();
-    if !agent::is_safe_name(&from) || from == name || quiet(home, name) {
+    forget(home, name)?;
+    let Ok(handed) = serde_json::from_str::<Handed>(&text_saved) else { return Ok(None) };
+    // The turn it was handed in: the same session of this conversation.
+    if handed.session_id != finished.session_id || handed.from == name {
         return Ok(None);
     }
-    let Some(sender) = load(home, &from) else { return Ok(None) };
+    // Reports off for its task, or no telling whether they are: nothing goes.
+    if quiet(home, name) != Some(false) {
+        return Ok(None);
+    }
+    // The same conversation that sent it, not a later one given its name.
+    let Some(sender) = load(home, &handed.from).filter(|s| s.created_at == handed.from_created_at) else { return Ok(None) };
     // Only a conversation whose input box the queue can check takes a queued message, and only while it is there.
     if !matches!(sender.kind, Kind::Claude | Kind::Codex) || !matches!(sender.status, Status::Running | Status::Idle | Status::NeedsReply) {
         return Ok(None);
     }
     let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_nanos();
     let id = format!("report-{}-{stamp}", std::process::id());
-    crate::inbox::enqueue_from(home, &sender, &id, &text(name, finished.last_message.as_deref()), Some(name), None, None)?;
-    Ok(Some(from))
+    crate::inbox::enqueue_sent(home, &sender, &id, &text(name, closing), Some(name), SentAs::Report, None, None)?;
+    Ok(Some(handed.from))
 }
 
 /// A conversation's record under `home` (the hook's home is the app's), none when it is gone or unreadable.
@@ -79,83 +97,151 @@ fn load(home: &Path, name: &str) -> Option<Agent> {
     serde_json::from_str(&text).ok()
 }
 
-/// The task `name` belongs to turned reports off.
-fn quiet(home: &Path, name: &str) -> bool {
-    #[derive(serde::Deserialize)]
-    struct File { #[serde(default)] tasks: Vec<Task> }
-    #[derive(serde::Deserialize)]
-    struct Task { #[serde(default)] agents: Vec<String>, #[serde(default)] quiet_reports: bool }
-    let Ok(Some(text)) = crate::app_session::read_optional_text(&home.join("tasks.json")) else { return false };
-    let Ok(file) = serde_json::from_str::<File>(&text) else { return false };
-    file.tasks.iter().any(|t| t.quiet_reports && t.agents.iter().any(|a| a == name))
+/// Whether the task `name` belongs to turned reports off: `Some(false)` when it did not (or there is no task file
+/// at all), `None` when the file or the task's switch cannot be read. Read loosely, so another task's entry cannot
+/// make this one's unreadable.
+fn quiet(home: &Path, name: &str) -> Option<bool> {
+    let text = match crate::app_session::read_optional_text(&home.join("tasks.json")) {
+        Ok(None) => return Some(false),
+        Ok(Some(text)) => text,
+        Err(_) => return None,
+    };
+    let file: serde_json::Value = serde_json::from_str(&text).ok()?;
+    let mut quiet = false;
+    for task in file.get("tasks")?.as_array()? {
+        let member = task.get("agents").and_then(|a| a.as_array()).is_some_and(|a| a.iter().any(|m| m.as_str() == Some(name)));
+        if !member { continue; }
+        match task.get("quiet_reports") {
+            None | Some(serde_json::Value::Null) => {}
+            Some(serde_json::Value::Bool(b)) => quiet |= b,
+            Some(_) => return None,
+        }
+    }
+    Some(quiet)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn agent(name: &str, kind: Kind, status: Status) -> Agent {
+    fn agent(name: &str, kind: Kind, status: Status, created_at: u64) -> Agent {
         Agent {
-            name: name.to_string(), kind, command: kind.as_str().to_string(), cwd: "/w".to_string(), created_at: 1,
+            name: name.to_string(), kind, command: kind.as_str().to_string(), cwd: "/w".to_string(), created_at,
             status, status_since: 1, window_id: None, pane_id: Some("%1".to_string()), session_id: Some(format!("s-{name}")),
             last_message: None, waiting_for: None, approval: None, model: None, effort: None,
             label: None, turn_done: false, prompted: None, asleep: false, rev: 0,
         }
     }
 
-    fn told(from: Option<&str>, id: &str) -> Input {
+    fn sent(from: Option<&str>, id: &str, sent_as: Option<SentAs>) -> Input {
         let mut input: Input = serde_json::from_value(serde_json::json!({
             "id": id, "agent": "worker", "pane": "%1", "cwd": "/w", "agent_created_at": 1, "created_at": 1,
             "text": "do it", "phase": "received",
         })).unwrap();
         input.from = from.map(str::to_string);
+        input.sent_as = sent_as;
         input
     }
 
-    #[test]
-    fn a_told_turn_reports_its_closing_line_back_once_and_nothing_else_does() {
-        let root = std::env::temp_dir().join(format!("shifu-report-{}", std::process::id()));
-        let home = root.as_path();
-        let save = |a: &Agent| {
-            std::fs::create_dir_all(home.join("agents")).unwrap();
-            std::fs::write(home.join("agents").join(format!("{}.json", a.name)), serde_json::to_string(a).unwrap()).unwrap();
-        };
-        save(&agent("lead", Kind::Claude, Status::Running));
-        let mut worker = agent("worker", Kind::Codex, Status::NeedsReply);
-        worker.last_message = Some("Fixed both issues; tests pass.".into());
-
-        handed(home, "worker", Some(&told(Some("lead"), "tell-1-2"))).unwrap();
-        assert_eq!(report_back(home, "worker", &worker).unwrap().as_deref(), Some("lead"));
-        assert_eq!(report_back(home, "worker", &worker).unwrap(), None, "once per turn");
-        let queued: Vec<serde_json::Value> = std::fs::read_dir(home.join("inbox/lead")).unwrap().flatten()
-            .filter(|e| e.path().extension().is_some_and(|x| x == "json"))
-            .map(|e| serde_json::from_str(&std::fs::read_to_string(e.path()).unwrap()).unwrap()).collect();
-        assert_eq!(queued.len(), 1);
-        assert!(queued[0]["id"].as_str().unwrap().starts_with("report-"));
-        assert_eq!(queued[0]["from"], "worker");
-        assert!(queued[0]["text"].as_str().unwrap().contains("Fixed both issues; tests pass."));
-
-        // The person's own prompt, an ask, a message from nobody or from itself: no report.
-        for started in [None, Some(told(Some("lead"), "ask-1-2")), Some(told(None, "tell-1-3")), Some(told(Some("worker"), "tell-1-4"))] {
-            handed(home, "worker", started.as_ref()).unwrap();
-            assert_eq!(report_back(home, "worker", &worker).unwrap(), None);
+    struct Home(PathBuf);
+    impl Drop for Home {
+        fn drop(&mut self) { let _ = std::fs::remove_dir_all(&self.0); }
+    }
+    impl Home {
+        fn new(tag: &str) -> Home {
+            let root = std::env::temp_dir().join(format!("shifu-report-{tag}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&root);
+            std::fs::create_dir_all(root.join("agents")).unwrap();
+            Home(root)
         }
-        // A newer turn the person started forgets the sender of an older one.
-        handed(home, "worker", Some(&told(Some("lead"), "tell-1-5"))).unwrap();
-        handed(home, "worker", None).unwrap();
-        assert_eq!(report_back(home, "worker", &worker).unwrap(), None);
+        fn save(&self, a: &Agent) {
+            std::fs::write(self.0.join("agents").join(format!("{}.json", a.name)), serde_json::to_string(a).unwrap()).unwrap();
+        }
+        fn reports(&self) -> Vec<serde_json::Value> {
+            std::fs::read_dir(self.0.join("inbox/lead")).map(|d| d.flatten()
+                .filter(|e| e.path().extension().is_some_and(|x| x == "json"))
+                .map(|e| serde_json::from_str(&std::fs::read_to_string(e.path()).unwrap()).unwrap()).collect()).unwrap_or_default()
+        }
+    }
 
-        // A task that turned reports off.
-        std::fs::write(home.join("tasks.json"), r#"{"tasks":[{"id":"t","project":"/w","name":"t","created_at":1,"agents":["lead","worker"],"quiet_reports":true}]}"#).unwrap();
-        handed(home, "worker", Some(&told(Some("lead"), "tell-1-6"))).unwrap();
-        assert_eq!(report_back(home, "worker", &worker).unwrap(), None);
-        std::fs::remove_file(home.join("tasks.json")).unwrap();
+    const TELL: Option<SentAs> = Some(SentAs::Tell);
 
+    #[test]
+    fn a_told_turn_reports_its_own_closing_message_back_once() {
+        let home = Home::new("once");
+        home.save(&agent("lead", Kind::Claude, Status::Running, 5));
+        let worker = agent("worker", Kind::Codex, Status::NeedsReply, 7);
+        // A queued tell with an id the caller chose still counts: it is the kind that does, not the id.
+        handed(&home.0, &worker, Some(&sent(Some("lead"), "my-own-id", TELL))).unwrap();
+        assert_eq!(report_back(&home.0, &worker, Some("Fixed both issues; tests pass.")).unwrap().as_deref(), Some("lead"));
+        assert_eq!(report_back(&home.0, &worker, Some("again")).unwrap(), None, "once per turn");
+        let reports = home.reports();
+        assert_eq!(reports.len(), 1);
+        assert_eq!((&reports[0]["from"], &reports[0]["sent_as"]), (&serde_json::json!("worker"), &serde_json::json!("report")));
+        assert!(reports[0]["text"].as_str().unwrap().ends_with("Fixed both issues; tests pass."));
+        // A Stop without a closing message says so; it never quotes an earlier turn's.
+        let earlier = Agent { last_message: Some("an earlier turn's result".into()), ..worker.clone() };
+        handed(&home.0, &earlier, Some(&sent(Some("lead"), "tell-2", TELL))).unwrap();
+        report_back(&home.0, &earlier, None).unwrap();
+        let texts: Vec<String> = home.reports().iter().map(|r| r["text"].as_str().unwrap().to_string()).collect();
+        assert!(texts.iter().any(|t| t.contains("shifu read worker")) && !texts.iter().any(|t| t.contains("earlier turn")), "{texts:?}");
+    }
+
+    #[test]
+    fn nothing_reports_that_was_not_a_tell_from_this_sender_in_this_turn() {
+        let home = Home::new("never");
+        home.save(&agent("lead", Kind::Claude, Status::Running, 5));
+        let worker = agent("worker", Kind::Codex, Status::NeedsReply, 7);
+        // The person's own prompt, an ask (whatever its id), a report, an older message without a kind, one from
+        // nobody or from itself.
+        for started in [None, Some(sent(Some("lead"), "tell-1", Some(SentAs::Ask))), Some(sent(Some("lead"), "tell-2", Some(SentAs::Report))),
+            Some(sent(Some("lead"), "tell-3", None)), Some(sent(None, "tell-4", TELL)), Some(sent(Some("worker"), "tell-5", TELL))] {
+            handed(&home.0, &worker, started.as_ref()).unwrap();
+            assert_eq!(report_back(&home.0, &worker, Some("done")).unwrap(), None);
+        }
+        // A newer turn: the earlier handover is gone even when the new one's receipt never comes.
+        handed(&home.0, &worker, Some(&sent(Some("lead"), "tell-6", TELL))).unwrap();
+        forget(&home.0, "worker").unwrap();
+        assert_eq!(report_back(&home.0, &worker, Some("done")).unwrap(), None);
+        // Another session of the worker (it was restarted meanwhile).
+        handed(&home.0, &worker, Some(&sent(Some("lead"), "tell-7", TELL))).unwrap();
+        let restarted = Agent { session_id: Some("s-other".into()), ..worker.clone() };
+        assert_eq!(report_back(&home.0, &restarted, Some("done")).unwrap(), None);
+        // The sender's name now belongs to a later conversation.
+        handed(&home.0, &worker, Some(&sent(Some("lead"), "tell-8", TELL))).unwrap();
+        home.save(&agent("lead", Kind::Claude, Status::Running, 99));
+        assert_eq!(report_back(&home.0, &worker, Some("done")).unwrap(), None);
         // A sender that has ended cannot take it.
-        save(&agent("lead", Kind::Claude, Status::Exited));
-        handed(home, "worker", Some(&told(Some("lead"), "tell-1-7"))).unwrap();
-        assert_eq!(report_back(home, "worker", &worker).unwrap(), None);
-        std::fs::remove_dir_all(root).unwrap();
+        home.save(&agent("lead", Kind::Claude, Status::Exited, 5));
+        handed(&home.0, &worker, Some(&sent(Some("lead"), "tell-9", TELL))).unwrap();
+        home.save(&agent("lead", Kind::Claude, Status::Exited, 5));
+        assert_eq!(report_back(&home.0, &worker, Some("done")).unwrap(), None);
+        assert!(home.reports().is_empty());
+    }
+
+    #[test]
+    fn reports_switched_off_or_unreadable_send_nothing() {
+        let home = Home::new("quiet");
+        home.save(&agent("lead", Kind::Claude, Status::Running, 5));
+        let worker = agent("worker", Kind::Codex, Status::NeedsReply, 7);
+        let tasks = home.0.join("tasks.json");
+        let mine = r#"{"id":"t","project":"/w","name":"t","created_at":1,"agents":["lead","worker"],"quiet_reports":true}"#;
+        for file in [
+            format!(r#"{{"tasks":[{mine}]}}"#),
+            // Another task's broken entry does not unlock this one.
+            format!(r#"{{"tasks":[{mine},{{"id":"u","agents":null}}]}}"#),
+            // Unreadable: no telling, so nothing goes.
+            "{not json".to_string(),
+            r#"{"tasks":[{"id":"t","agents":["worker"],"quiet_reports":"yes"}]}"#.to_string(),
+        ] {
+            std::fs::write(&tasks, &file).unwrap();
+            handed(&home.0, &worker, Some(&sent(Some("lead"), "tell-1", TELL))).unwrap();
+            assert_eq!(report_back(&home.0, &worker, Some("done")).unwrap(), None, "{file}");
+        }
+        // Switched on (or never set): it goes.
+        std::fs::write(&tasks, r#"{"tasks":[{"id":"t","agents":["lead","worker"]},{"id":"u","agents":null}]}"#).unwrap();
+        handed(&home.0, &worker, Some(&sent(Some("lead"), "tell-2", TELL))).unwrap();
+        assert_eq!(report_back(&home.0, &worker, Some("done")).unwrap().as_deref(), Some("lead"));
     }
 
     #[test]
