@@ -710,6 +710,60 @@ final class ForegroundRestoreArmingTests: XCTestCase {
         XCTAssertEqual(desk.activations, ["TextEdit"])
     }
 
+    func testAForegroundClickWithAnInitialMismatchSendsNothingAndArmsNothing() {
+        for (observation, current) in [(SyntheticMouseClickDelivery.RecipientObservation.focused(other), true), (.focused(target), false)] {
+            let desk = Desk()
+            let arming = ForegroundRestoreArming { desk.frontApp }
+            arming.prepare()
+            var posted: [String] = []
+            XCTAssertThrowsError(try SyntheticMouseClickDelivery.deliver(
+                clickCount: 1, target: target, currentObservation: { observation },
+                makeEvent: { "\($0)" }, post: { arming.arm(); posted.append($0) }, pause: { _ in },
+                stillCurrent: { current }
+            ))
+            XCTAssertEqual(posted, [], "not even the global pointer move")
+            XCTAssertFalse(arming.isArmed)
+            XCTAssertNil(arming.finish { self.restore(desk, to: $0) })
+        }
+    }
+
+    private struct EventNotMade: Error {}
+
+    func testAForegroundMultiClickThatCannotMakeAnEventSendsNothing() {
+        var posted: [String] = []
+        XCTAssertThrowsError(try SyntheticMouseClickDelivery.deliver(
+            clickCount: 2, target: target, currentObservation: { .focused(self.target) },
+            makeEvent: { step -> String in
+                if step == .buttonUp(pressIndex: 2) { throw EventNotMade() }
+                return "\(step)"
+            },
+            post: { posted.append($0) }, pause: { _ in }
+        ))
+        XCTAssertEqual(posted, [], "every pair is made before the first press")
+    }
+
+    func testAGuardedClickIsNotRaisedAgainAfterTheTreeWalk() {
+        let target = CaptureWindow(id: 10, pid: 100, layer: 0, frame: CGRect(x: 0, y: 0, width: 500, height: 500))
+        let mail = CaptureWindow(id: 30, pid: 200, layer: 0, frame: CGRect(x: 100, y: 100, width: 300, height: 300))
+        let point = CGPoint(x: 200, y: 200)
+        var stack = [mail, target]
+        var raises = 0
+        var presses = 0
+        func raiseTarget() { raises += 1; stack = [target, mail] }
+        // The gate raises the verified window once.
+        raiseTarget()
+        let captured = [target, mail]
+        // During the tree walk the person brings Mail back over the click point.
+        stack = [mail, target]
+        if ForegroundClickRecovery.raisesAfterRead(guarded: true) { raiseTarget() }
+        let outcome = CaptureCoverCheck.check(captured: captured, current: stack, target: 10, points: [point])
+        if outcome == .unchanged { presses += 1 }
+        XCTAssertEqual(outcome, .covered(by: 30, point: point), "stale_capture")
+        XCTAssertEqual(raises, 1, "no second raise")
+        XCTAssertEqual(presses, 0)
+        XCTAssertTrue(ForegroundClickRecovery.raisesAfterRead(guarded: false), "unguarded clicks keep their raise")
+    }
+
     func testTheStateIsTheLatestPreparedBeforeArmingAndFixedAfter() {
         let desk = Desk()
         let arming = ForegroundRestoreArming { desk.frontApp }

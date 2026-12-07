@@ -1097,8 +1097,8 @@ final class Provider {
         }
         let modifiers = try KeyMap.parseModifiers(params["modifiers"]?.string)
         let foreground = isForegroundRequest(params)
-        if foreground {
-            recoverWindow(snapshot.app, windowId: snapshot.windowId, windowBounds: snapshot.windowBounds, verifiedInstance: capture != nil)
+        if foreground, ForegroundClickRecovery.raisesAfterRead(guarded: capture != nil) {
+            recoverWindow(snapshot.app, windowId: snapshot.windowId, windowBounds: snapshot.windowBounds)
         }
         if let elementIndex = try optionalInteger(params, "elementIndex") {
             let record = try element(snapshot, elementIndex)

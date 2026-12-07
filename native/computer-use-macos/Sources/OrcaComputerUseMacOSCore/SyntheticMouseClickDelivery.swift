@@ -147,9 +147,17 @@ public enum SyntheticMouseClickDelivery {
         pause: (UInt32) -> Void,
         stillCurrent: () -> Bool = { true }
     ) throws {
-        post(try makeEvent(.move))
-        pause(interEventPauseMicroseconds)
         let pressCount = min(max(clickCount, 1), maxClickCount)
+        // Every event first: a failure to make one sends nothing, so no click lands half-done.
+        let move = try makeEvent(.move)
+        let pairs = try (1...pressCount).map { index in
+            (down: try makeEvent(.buttonDown(pressIndex: index)), up: try makeEvent(.buttonUp(pressIndex: index)))
+        }
+        // Checked before the move too: the move is a global event, and over another window it can open hover UI.
+        try requireRecipient(target, currentObservation: currentObservation, stillCurrent: stillCurrent)
+        guard stillCurrent() else { throw FenceFailure.captureChanged(deliveredPresses: 0) }
+        post(move)
+        pause(interEventPauseMicroseconds)
         for pressIndex in 1...pressCount {
             let beforeDown = currentObservation()
             guard beforeDown == .focused(target) else {
@@ -163,8 +171,7 @@ public enum SyntheticMouseClickDelivery {
             }
             // Immediately before each mouse-down: the move, or an earlier press, can move the window or open a sheet.
             guard stillCurrent() else { throw FenceFailure.captureChanged(deliveredPresses: pressIndex - 1) }
-            let down = try makeEvent(.buttonDown(pressIndex: pressIndex))
-            let up = try makeEvent(.buttonUp(pressIndex: pressIndex))
+            let (down, up) = pairs[pressIndex - 1]
             post(down)
             pause(interEventPauseMicroseconds)
             post(up)

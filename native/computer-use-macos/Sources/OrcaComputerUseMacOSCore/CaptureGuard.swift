@@ -366,6 +366,15 @@ public final class ForegroundRestoreArming<State> {
     }
 }
 
+/// A guarded foreground click is raised once, by `CaptureTargetGate` after its check. Raising it again after the tree
+/// walk could put the target back over a window the person brought forward meanwhile, and the final stacking check
+/// would then pass. Unguarded clicks keep their raise after the read.
+public enum ForegroundClickRecovery {
+    public static func raisesAfterRead(guarded: Bool) -> Bool {
+        !guarded
+    }
+}
+
 /// The order every foreground side effect follows: record the person's state, run the last recipient check, mark
 /// restoration owed, act. Nothing that reads AX or can block sits between the check and the action.
 public enum ForegroundDispatch {
