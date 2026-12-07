@@ -19,6 +19,8 @@ import { MoteCanvas } from "./motes";
 
 /** The combination the backend registers (computerwatch.rs `register_hotkey`). */
 export const HOTKEY = "⌃⌥⌘.";
+/** Who the notification about a hotkey Stop that failed is from (computerwatch.rs `STOP_NOTICE`): a click opens the panel. */
+export const STOP_NOTICE = "@computer";
 /** A conversation's actions shown before "N earlier". */
 const PER_GROUP = 30;
 /** Screenshots kept loaded while the panel is open. */
@@ -99,11 +101,13 @@ export class ComputerWatch {
   private readonly skippedNote = el("div", "watch-skipped");
   private readonly lightbox = el("div", "watch-lightbox");
   private actions: ComputerAction[] = [];
-  private control: Control = { stopped: false, stopGeneration: 0, stoppedAt: null, overlay: true };
+  private control: Control = { stopped: false, readable: true, stopGeneration: 0, stoppedAt: null, overlay: true };
   /** Every snapshot applied counts one: a command's answer older than a pushed snapshot is not applied over it. */
   private applied = 0;
   /** Stop could not take every permission back: said beside Resume until the next Stop or Resume works. */
   private revokeError: string | null = null;
+  /** The last Stop (button or hotkey) could not write the switch: said in the chip and the panel until a Stop works. */
+  private stopFailure: string | null = null;
   private panelExpiry: number | undefined;
   private controlError: string | null = null;
   private hotkey: Hotkey = { registered: false, error: null };
@@ -136,7 +140,13 @@ export class ComputerWatch {
       this.playStop();
       // Stopped, but a permission could not be taken back: the person should know before resuming.
       this.revokeError = payload || null;
+      this.stopFailure = null;
       if (payload) this.hooks.report(payload);
+    });
+    // The hotkey was pressed but the switch could not be written (the backend also sent a system notification).
+    await listen<string>("computer-stop-failed", ({ payload }) => {
+      this.stopFailure = payload || tr("没能停止电脑操作", "Computer use was not stopped");
+      this.render();
     });
     await this.fetchApply(computerWatchGet());
   }
@@ -171,8 +181,10 @@ export class ComputerWatch {
     const { actions, dropped } = toActions(snapshot.actions ?? []);
     this.actions = actions;
     this.skipped = (snapshot.skipped ?? 0) + dropped;
-    const control = toControl(snapshot.control);
+    const control = toControl(snapshot.control, snapshot.controlError);
     if (control.stopped) this.resumed = false;
+    // Stopped by some other way (the CLI, a later hotkey press): the failure is over.
+    if (control.stopped && control.readable) this.stopFailure = null;
     this.control = control;
     this.controlError = snapshot.controlError ?? null;
     this.hotkey = snapshot.hotkey ?? { registered: false, error: null };
@@ -199,9 +211,14 @@ export class ComputerWatch {
     const now = this.now();
     const acting = this.control.stopped ? null : actingNow(this.actions, this.hooks.currentTask(), now);
     const stopped = this.control.stopped;
-    const visible = stopped || acting !== null;
-    this.chip.dataset.state = stopped ? "stopped" : "acting";
-    if (stopped) {
+    const failed = this.stopFailure !== null && !(stopped && this.control.readable);
+    const visible = stopped || failed || acting !== null;
+    this.chip.dataset.state = failed ? "failed" : stopped ? "stopped" : "acting";
+    if (failed) {
+      this.chipName.textContent = tr("没能停止", "Stop failed");
+      this.chipApp.textContent = "";
+      this.chip.title = tr(`停止没有生效：${this.stopFailure}\n点开再试`, `Stop did not take effect: ${this.stopFailure}\nClick to try again`);
+    } else if (stopped) {
       this.chipName.textContent = tr("电脑操作已停止", "Computer use stopped");
       this.chipApp.textContent = "";
       this.chip.title = tr("所有 agent 都不能操作这台 Mac，直到你恢复。点开看记录", "No agent can act on this Mac until you resume. Click for the record");
@@ -216,7 +233,7 @@ export class ComputerWatch {
     }
     this.chip.setAttribute("aria-label", this.chip.title.split("\n")[0]);
     this.chip.setAttribute("aria-expanded", String(this.panelOpen));
-    this.chipOrb.motes.setEmitting(visible && !stopped);
+    this.chipOrb.motes.setEmitting(visible && !stopped && !failed);
     if (visible !== this.chipVisible) {
       this.chipVisible = visible;
       this.chip.hidden = !visible;
@@ -320,8 +337,14 @@ export class ComputerWatch {
   private renderPanel(): void {
     const stopped = this.control.stopped;
     const acting = stopped ? null : actingNow(this.actions, { id: "", agents: [...new Set(this.actions.map((a) => a.conversation))] }, this.now());
-    this.panel.dataset.state = stopped ? "stopped" : acting ? "acting" : "idle";
-    if (stopped) {
+    const failed = this.stopFailure !== null && !(stopped && this.control.readable);
+    this.panel.dataset.state = failed ? "failed" : stopped ? "stopped" : acting ? "acting" : "idle";
+    if (failed) {
+      // An unreadable switch already counts as stopped for the relay; a readable one that says running does not.
+      this.headState.textContent = stopped
+        ? tr("停止没能写下；开关读不了，relay 按已停止处理", "Stop could not be written; the switch is unreadable, so the relay counts it as stopped")
+        : tr("停止没有生效，agent 仍可能在操作这台 Mac", "Stop did not take effect; agents may still act on this Mac");
+    } else if (stopped) {
       const at = this.control.stoppedAt;
       this.headState.textContent = at
         ? tr(`${clock(at)} 停下了。恢复之前，没有 agent 能操作这台 Mac`, `Stopped at ${clock(at)}. No agent can act on this Mac until you resume`)
@@ -336,32 +359,38 @@ export class ComputerWatch {
     // Quiet again once the window passes, whatever task is on screen.
     window.clearTimeout(this.panelExpiry);
     if (acting) this.panelExpiry = window.setTimeout(() => this.render(), Math.max(50, acting.until - this.now() + 20));
-    this.stopButton.classList.toggle("resume", stopped);
+    // An unreadable switch counts as stopped, but only Stop can rewrite it: the button stays Stop until then.
+    const resume = stopped && this.control.readable;
+    this.stopButton.classList.toggle("resume", resume);
     this.stopButton.disabled = this.busy;
-    this.stopLabel.textContent = stopped ? tr("恢复电脑操作", "Resume computer use") : tr("全部停止", "Stop all agents");
-    this.stopKeys.hidden = stopped || !this.hotkey.registered;
-    this.stopButton.title = stopped
+    this.stopLabel.textContent = resume ? tr("恢复电脑操作", "Resume computer use") : tr("停止电脑操作", "Stop computer use");
+    this.stopKeys.hidden = resume || !this.hotkey.registered;
+    this.stopButton.title = resume
       ? tr("agent 又能操作这台 Mac；之前批准的权限不会回来，每个任务要重新申请", "Agents may act on this Mac again; earlier permissions stay withdrawn, so each task asks again")
-      : tr("马上停下所有 agent 的电脑操作，并收回所有批准过的权限", "Stop every agent's computer use at once and withdraw every permission given");
-    this.stopNote.hidden = !(stopped || this.resumed);
+      : tr("马上停下所有 agent 的电脑操作，并收回所有批准过的权限；agent 本身照常运行", "Stop every agent's computer use at once and withdraw every permission given; the agents keep running");
+    this.stopNote.hidden = !(stopped || this.resumed || failed);
     this.stopNote.classList.toggle("warn", stopped && !!this.revokeError);
-    this.stopNote.textContent = stopped && this.revokeError
-      ? tr(`已停止，但有权限没能收回：${this.revokeError}`, `Stopped, but not every permission could be withdrawn: ${this.revokeError}`)
+    this.stopNote.classList.toggle("fail", failed);
+    this.stopNote.textContent = failed
+      ? tr(`停止没有生效：${this.stopFailure}。再按一次上面的按钮；还不行就在终端运行 shifu computer stop-all`,
+        `Stop did not take effect: ${this.stopFailure}. Press the button above again; if that fails too, run shifu computer stop-all in Terminal`)
+      : stopped && this.revokeError
+      ? this.revokeError
       : stopped
         ? tr("停止也收回了所有批准过的权限。恢复以后，每个任务都要重新申请。", "Stopping also withdrew every permission given. After you resume, each task has to ask again.")
         : tr("已恢复。之前批准的权限不会回来，每个任务要重新申请。", "Resumed. Earlier permissions stay withdrawn; each task has to ask again.");
     this.hotkeyLine.classList.toggle("unavailable", !this.hotkey.registered);
     this.hotkeyLine.replaceChildren();
     if (this.hotkey.registered) {
-      this.hotkeyLine.textContent = tr(`在任何 App 里按 ${HOTKEY} 都能全部停止，Shifu 在后台也行`,
-        `Press ${HOTKEY} in any app to stop them all, even with Shifu in the background`);
+      this.hotkeyLine.textContent = tr(`在任何 App 里按 ${HOTKEY} 都能停止电脑操作，Shifu 在后台也行`,
+        `Press ${HOTKEY} in any app to stop computer use, even with Shifu in the background`);
     } else {
       this.hotkeyLine.textContent = tr(`快捷键 ${HOTKEY} 用不了${this.hotkey.error ? `：${this.hotkey.error}` : ""}；请用上面的按钮`,
         `The ${HOTKEY} hotkey is unavailable${this.hotkey.error ? `: ${this.hotkey.error}` : ""}; use the button above`);
     }
     if (this.controlError) {
-      this.hotkeyLine.append(el("div", "watch-control-error", tr(`读不了开关文件（${this.controlError}），按未停止显示`,
-        `Could not read the switch (${this.controlError}); shown as not stopped`)));
+      this.hotkeyLine.append(el("div", "watch-control-error", tr(`读不了开关文件（${this.controlError}），按已停止处理，和 relay 一样；按停止会把它重写好，然后才能恢复`,
+        `Could not read the switch (${this.controlError}), so it counts as stopped, as the relay reads it. Stop rewrites it; then you can resume`)));
     }
     this.overlaySwitch.setAttribute("aria-checked", String(this.control.overlay));
     this.skippedNote.hidden = this.skipped === 0;
@@ -424,24 +453,25 @@ export class ComputerWatch {
       meta.append(error);
     }
     if (meta.childNodes.length) item.append(meta);
-    if (action.before || action.after) {
+    // Only the screenshots there are: both with an arrow between, one on its own, none without a row.
+    const frames = [
+      action.before ? this.thumb(action.before, tr("之前", "Before")) : null,
+      action.after ? this.thumb(action.after, tr("之后", "After")) : null,
+    ];
+    if (frames[0] || frames[1]) {
       const shots = el("div", "watch-shots");
-      shots.append(this.thumb(action.before, tr("之前", "Before")), el("span", "watch-arrow", "→"), this.thumb(action.after, tr("之后", "After")));
+      if (frames[0] && frames[1]) shots.append(frames[0], el("span", "watch-arrow", "→"), frames[1]);
+      else shots.append((frames[0] ?? frames[1])!);
       item.append(shots);
     }
     return item;
   }
 
-  /** A screenshot, loaded when it scrolls into view; an empty frame when there is none. */
-  private thumb(name: string | null, caption: string): HTMLElement {
+  /** A screenshot, loaded when it scrolls into view. */
+  private thumb(name: string, caption: string): HTMLElement {
     const frame = el("button", "watch-thumb");
     frame.type = "button";
     frame.append(el("span", "watch-thumb-caption", caption));
-    if (!name) {
-      frame.classList.add("none");
-      frame.disabled = true;
-      return frame;
-    }
     frame.dataset.shot = name;
     frame.title = `${caption} · ${name}`;
     frame.addEventListener("click", () => void this.zoom(name, caption));
@@ -530,7 +560,8 @@ export class ComputerWatch {
 
   private async toggleStop(): Promise<void> {
     if (this.busy) return;
-    const stop = !this.control.stopped;
+    // An unreadable switch counts as stopped but is rewritten by Stop, never by Resume.
+    const stop = !this.control.stopped || !this.control.readable;
     this.busy = true;
     if (stop) this.playStop();
     this.renderPanel();
@@ -541,14 +572,18 @@ export class ComputerWatch {
       const change = stop ? { stopped: true } : { stopped: false, generation: this.control.stopGeneration };
       const [snapshot] = await Promise.all([computerControlSet(change), landed]);
       this.resumed = !stop;
-      this.revokeError = null;
+      // Stop's answer says which permissions it could not withdraw; the switch itself is on.
+      this.revokeError = stop ? snapshot.revokeError ?? null : null;
+      if (stop) this.stopFailure = null;
+      if (this.revokeError) this.hooks.report(this.revokeError);
       this.busy = false;
       // The watcher may have pushed a newer state meanwhile (another Stop, the CLI): that one stands.
       if (this.applied === before) this.apply(snapshot);
       else this.render();
     } catch (error) {
       this.busy = false;
-      if (stop) this.revokeError = String(error);
+      // Stop's error means the switch was not written: nothing stopped.
+      if (stop) this.stopFailure = String(error);
       this.render();
       this.hooks.report(error);
       // A Stop whose permissions were not all taken back is still a Stop: show the switch as it is now.

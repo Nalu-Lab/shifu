@@ -94,8 +94,13 @@ async function start(browser, server, { computer, theme, reducedMotion = "no-pre
         case "computer_watch_get": return snapshot();
         case "computer_control_set": {
           const c = state.computer.control;
-          if (args.stopped === false && args.generation !== undefined && args.generation !== c.stopGeneration) throw "Stopped again before this Resume";
-          if (args.stopped === true) { if (!c.stopped) c.stoppedAt = new Date().toISOString(); c.stopped = true; c.stopGeneration += 1; }
+          // As computerwatch.rs: Resume names the Stop it was given for; a Stop can fail to write the switch.
+          if (args.stopped === false && args.generation !== c.stopGeneration) throw "Stopped again before this Resume";
+          if (args.stopped === true && state.failStop) throw "control.json: Permission denied (os error 13)";
+          if (args.stopped === true) {
+            if (!c.stopped) c.stoppedAt = new Date().toISOString();
+            c.stopped = true; c.stopGeneration = (Number.isSafeInteger(c.stopGeneration) ? c.stopGeneration : 0) + 1; state.computer.controlError = null;
+          }
           if (args.stopped === false) { c.stopped = false; c.stoppedAt = null; }
           if (typeof args.overlay === "boolean") c.overlay = args.overlay;
           return snapshot();
@@ -201,11 +206,17 @@ for (const [tone, theme] of [["dark", undefined], ["light", LIGHT]]) {
     // Approvals come with PR D: the place is there, and empty.
     expect(await page.locator('.watch-approvals[data-slot="approvals"] .watch-approvals-empty').textContent()).toBe("No requests waiting for you");
     expect(await page.locator(".watch-approvals .watch-card").count()).toBe(0);
-    expect(await page.locator(".watch-hotkey").textContent()).toBe("Press ⌃⌥⌘. in any app to stop them all, even with Shifu in the background");
+    expect(await page.locator(".watch-hotkey").textContent()).toBe("Press ⌃⌥⌘. in any app to stop computer use, even with Shifu in the background");
     expect(await page.locator(".watch-switch").getAttribute("aria-checked")).toBe("true");
     // Screenshots load as they come into view; a missing one says so.
     await expect.poll(() => page.locator(".watch-thumb.loaded").count(), { timeout: 5000 }).toBe(4);
     await expect.poll(() => page.locator(".watch-thumb.missing").count()).toBe(1);
+    // Only the screenshots there are: two with an arrow, one alone (c1 has no after), no row without any.
+    expect(await page.locator(".watch-thumb").count()).toBe(5);
+    expect(await page.locator('.watch-item[data-id="a1"] .watch-shots > *').count()).toBe(3);
+    expect(await page.locator('.watch-item[data-id="c1"] .watch-thumb').allTextContents()).toEqual(["Before"]);
+    expect(await page.locator('.watch-item[data-id="c1"] .watch-arrow').count()).toBe(0);
+    expect(await page.locator('.watch-item[data-id="a2"] .watch-shots').count()).toBe(0);
     expect(await page.evaluate("window.__calls.computer_shot.map((c) => c.name).sort()")).toEqual(
       ["a1-after.png", "a1-before.png", "b2-after.png", "b2-before.png", "c1-before.png"]);
     await page.waitForTimeout(600);
@@ -242,7 +253,7 @@ for (const [tone, theme] of [["dark", undefined], ["light", LIGHT]]) {
     await page.waitForTimeout(240);
     expect(await inked(page, ".watch-burst")).toBeGreaterThan(0);
     // The button turns to Resume once the burst has landed.
-    expect(await page.locator(".watch-stop-label").textContent()).toBe("Stop all agents");
+    expect(await page.locator(".watch-stop-label").textContent()).toBe("Stop computer use");
     await shot(page, `watch-${tone}-4-stop-burst`, { x: 860, y: 0, width: 420, height: 260 });
     expect(await page.evaluate("window.__calls.computer_control_set")).toEqual([{ stopped: true }]);
     await expect.poll(() => page.locator(".watch-stop-label").textContent()).toBe("Resume computer use");
@@ -261,7 +272,7 @@ for (const [tone, theme] of [["dark", undefined], ["light", LIGHT]]) {
     await shot(page, `watch-${tone}-6-stopped-chip`, barClip);
     // Resume: the person's, here; the chip goes once nothing acts.
     await page.locator(".watch-stop").click();
-    await expect.poll(() => page.locator(".watch-stop-label").textContent()).toBe("Stop all agents");
+    await expect.poll(() => page.locator(".watch-stop-label").textContent()).toBe("Stop computer use");
     expect(await page.locator(".watch-stop-note").textContent()).toBe("Resumed. Earlier permissions stay withdrawn; each task has to ask again.");
     expect(await page.evaluate("window.__calls.computer_control_set")).toEqual([{ stopped: true }, { stopped: false, generation: 1 }]);
     await expect.poll(() => chip(page).isVisible(), { timeout: 8000 }).toBe(false);
@@ -332,4 +343,51 @@ scene("a Resume never clears a Stop the person did not see", async (open) => {
   expect(await page.evaluate("window.__state.computer.control.stopped")).toBe(true);
   expect(await page.evaluate("window.__calls.computer_control_set")).toEqual([{ stopped: false, generation: 2 }]);
   await expect.poll(() => page.locator(".watch-stop-label").textContent()).toBe("Resume computer use");
+});
+
+scene("a Stop that could not write the switch says so, from the button and from the hotkey", async (open) => {
+  const page = await open({ computer: computer() });
+  await page.evaluate("window.__state.failStop = true");
+  await chip(page).click();
+  await expect.poll(() => panel(page).isVisible()).toBe(true);
+  await page.locator(".watch-stop").click();
+  // Not stopped: the button stays Stop, the panel and the chip say it failed, in red, not as a stopped state.
+  await expect.poll(() => page.locator(".watch-stop-note.fail").isVisible()).toBe(true);
+  expect(await page.locator(".watch-stop-note").textContent()).toContain("Stop did not take effect: control.json: Permission denied");
+  expect(await page.locator(".watch-stop-label").textContent()).toBe("Stop computer use");
+  expect(await panel(page).getAttribute("data-state")).toBe("failed");
+  expect(await chip(page).getAttribute("data-state")).toBe("failed");
+  expect(await chip(page).locator(".watch-chip-name").textContent()).toBe("Stop failed");
+  await page.waitForTimeout(500);
+  await shot(page, "watch-dark-9-stop-failed");
+  // Pressed again, and written this time: the failure is over.
+  await page.evaluate("window.__state.failStop = false");
+  await page.locator(".watch-stop").click();
+  await expect.poll(() => page.locator(".watch-stop-label").textContent()).toBe("Resume computer use");
+  expect(await page.locator(".watch-stop-note.fail").count()).toBe(0);
+  expect(await chip(page).getAttribute("data-state")).toBe("stopped");
+
+  // The hotkey, with Shifu in the background: the backend sends a notification and tells the page.
+  const quiet = await open({ computer: computer() });
+  await quiet.evaluate(`import("/node_modules/@tauri-apps/api/event.js").then(({ emit }) =>
+    emit("computer-stop-failed", "⌃⌥⌘. was pressed but computer use was not stopped: control.json: Read-only file system"))`);
+  await expect.poll(() => chip(quiet).getAttribute("data-state")).toBe("failed");
+  // A click on that notification opens the panel on the failure.
+  await quiet.evaluate(`import("/node_modules/@tauri-apps/api/event.js").then(({ emit }) => emit("notify-jump", { agent: "@computer" }))`);
+  await expect.poll(() => panel(quiet).isVisible()).toBe(true);
+  expect(await quiet.locator(".watch-stop-note.fail").textContent()).toContain("Read-only file system");
+});
+
+scene("a switch the relay would not believe counts as stopped, and only Stop rewrites it", async (open) => {
+  const page = await open({ computer: computer({ control: {}, controlError: "control.json: stopped is not true or false" }) });
+  await expect.poll(() => chip(page).getAttribute("data-state")).toBe("stopped");
+  await chip(page).click();
+  await expect.poll(() => panel(page).isVisible()).toBe(true);
+  expect(await page.locator(".watch-control-error").textContent()).toContain("so it counts as stopped");
+  // The button is Stop, not Resume: Resume would write over a switch nobody can read.
+  expect(await page.locator(".watch-stop-label").textContent()).toBe("Stop computer use");
+  await page.locator(".watch-stop").click();
+  await expect.poll(() => page.locator(".watch-stop-label").textContent()).toBe("Resume computer use");
+  expect(await page.evaluate("window.__calls.computer_control_set")).toEqual([{ stopped: true }]);
+  expect(await page.locator(".watch-control-error").count()).toBe(0);
 });

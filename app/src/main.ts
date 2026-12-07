@@ -138,7 +138,7 @@ function loadPinnedTasks(storage: Pick<Storage, "getItem">): string[] {
 import { type Place, Workspace } from "./workspace";
 import type { DockviewGroupPanel } from "dockview";
 import { TeamBar } from "./teambar";
-import { ComputerWatch } from "./computerwatch";
+import { ComputerWatch, STOP_NOTICE } from "./computerwatch";
 import { AgentDrawer } from "./drawer";
 import { pauseAnimationsWhileHidden } from "./visibility";
 
@@ -1104,6 +1104,7 @@ async function main() {
     closeMenu();
     closeNewPopover();
     if (payload.agent === MEMORY_NOTICE) return memoryBar.unfold();
+    if (payload.agent === STOP_NOTICE) return watch.open();
     const task = taskOfAgent(getTasks(), payload.agent);
     if (task) void focusAgent(task.id, payload.agent).catch(reportError);
   });

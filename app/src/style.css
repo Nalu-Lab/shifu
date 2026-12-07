@@ -3943,6 +3943,21 @@ body.fullscreen.side-hidden .team-bar {
   background: var(--bg-active);
 }
 
+/* Stop was pressed but the switch could not be written: red, still, until a Stop works. */
+.watch-chip[data-state="failed"] {
+  border-color: color-mix(in srgb, var(--red) 55%, var(--line-strong));
+  background: color-mix(in srgb, var(--red) 12%, transparent);
+  color: color-mix(in srgb, var(--red) 70%, var(--text));
+}
+
+.watch-chip[data-state="failed"]:hover {
+  background: color-mix(in srgb, var(--red) 19%, transparent);
+}
+
+:is(.watch-chip, .watch-panel)[data-state="failed"] .watch-orb {
+  color: var(--red);
+}
+
 .watch-chip-name {
   min-width: 0;
   overflow: hidden;
@@ -4017,6 +4032,10 @@ body.fullscreen.side-hidden .team-bar {
 
 .watch-panel[data-state="stopped"] .watch-head {
   background: radial-gradient(130% 120% at 0% 0%, color-mix(in srgb, var(--gray) 12%, transparent), transparent 62%);
+}
+
+.watch-panel[data-state="failed"] .watch-head {
+  background: radial-gradient(130% 120% at 0% 0%, color-mix(in srgb, var(--red) 14%, transparent), transparent 62%);
 }
 
 .watch-titles {
@@ -4180,6 +4199,12 @@ body.fullscreen.side-hidden .team-bar {
 .watch-stop-note.warn {
   background: color-mix(in srgb, var(--amber) 14%, transparent);
   color: color-mix(in srgb, var(--amber) 75%, var(--text));
+}
+
+.watch-stop-note.fail {
+  border: 1px solid color-mix(in srgb, var(--red) 40%, transparent);
+  background: color-mix(in srgb, var(--red) 11%, transparent);
+  color: color-mix(in srgb, var(--red) 70%, var(--text));
 }
 
 .watch-hotkey {
@@ -4512,12 +4537,6 @@ body.fullscreen.side-hidden .team-bar {
   outline-offset: 1px;
 }
 
-.watch-thumb.none {
-  border-style: dashed;
-  background: transparent;
-  cursor: default;
-}
-
 .watch-thumb.missing {
   cursor: default;
 }
@@ -4546,11 +4565,6 @@ body.fullscreen.side-hidden .team-bar {
   color: #fff;
   font-size: 9.5px;
   line-height: 14px;
-}
-
-.watch-thumb.none .watch-thumb-caption {
-  background: none;
-  color: var(--text-3);
 }
 
 @media (prefers-reduced-motion: no-preference) {

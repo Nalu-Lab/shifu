@@ -28,7 +28,10 @@ export interface ComputerAction {
 }
 
 export interface Control {
+  /** True also when the switch is unreadable: the relay counts that as stopped (fail closed), so the page does too. */
   stopped: boolean;
+  /** The relay believes the switch as written. When false only Stop rewrites it; Resume and the overlay are refused. */
+  readable: boolean;
   /** Raised by every Stop; a Resume names the one it saw. */
   stopGeneration: number;
   /** Milliseconds since 1970, when known. */
@@ -48,6 +51,8 @@ export interface WatchSnapshot {
   control: Record<string, unknown>;
   controlError: string | null;
   hotkey: Hotkey;
+  /** Only in Stop's answer: Stop is on, but these permissions could not be withdrawn. */
+  revokeError?: string | null;
 }
 
 const text = (v: unknown): string | null => (typeof v === "string" && v.trim() ? v.trim() : null);
@@ -144,11 +149,16 @@ export function toActions(lines: readonly unknown[]): { actions: ComputerAction[
   return { actions: [...byId.values()].sort((a, b) => a.at - b.at), dropped };
 }
 
-export function toControl(raw: Record<string, unknown> | null | undefined): Control {
+/** The switch as the relay (src/computer/record.rs) reads it: `stopped` must be true or false and `stopGeneration`,
+ *  when there, a whole number; anything else, or a file the backend could not read (`error`), counts as stopped. */
+export function toControl(raw: Record<string, unknown> | null | undefined, error?: string | null): Control {
   const generation = raw?.stopGeneration;
+  const whole = typeof generation === "number" && Number.isSafeInteger(generation) && generation >= 0;
+  const readable = !error && typeof raw?.stopped === "boolean" && (generation === undefined || generation === null || whole);
   return {
-    stopped: raw?.stopped === true,
-    stopGeneration: typeof generation === "number" && Number.isSafeInteger(generation) && generation >= 0 ? generation : 0,
+    stopped: readable ? raw?.stopped === true : true,
+    readable,
+    stopGeneration: whole ? generation : 0,
     stoppedAt: parseTime(raw?.stoppedAt),
     overlay: raw?.overlay !== false,
   };

@@ -102,11 +102,19 @@ describe("who is acting now", () => {
 describe("the switch", () => {
   it("reads control.json with the relay's defaults", () => {
     expect(toControl({ v: 1, stopped: true, stoppedAt: "2026-12-07T10:04:05Z", stopGeneration: 3, overlay: false })).toEqual({
-      stopped: true, stopGeneration: 3, stoppedAt: at("2026-12-07T10:04:05Z"), overlay: false,
+      stopped: true, readable: true, stopGeneration: 3, stoppedAt: at("2026-12-07T10:04:05Z"), overlay: false,
     });
-    expect(toControl({})).toEqual({ stopped: false, stopGeneration: 0, stoppedAt: null, overlay: true });
-    expect(toControl(null)).toEqual({ stopped: false, stopGeneration: 0, stoppedAt: null, overlay: true });
-    expect(toControl({ stopGeneration: -1 }).stopGeneration).toBe(0);
-    expect(toControl({ stopped: "yes" }).stopped).toBe(false);
+    expect(toControl({ stopped: false })).toEqual({ stopped: false, readable: true, stopGeneration: 0, stoppedAt: null, overlay: true });
+    expect(toControl({ stopped: false, stopGeneration: null }).readable).toBe(true);
+  });
+
+  it("counts a switch the relay would not believe as stopped, as the relay does", () => {
+    for (const raw of [{}, null, undefined, { stopped: "yes" }, { stopped: null }, { stopped: false, stopGeneration: -1 },
+      { stopped: false, stopGeneration: "3" }, { stopped: false, stopGeneration: 1.5 }]) {
+      expect(toControl(raw as Record<string, unknown>), JSON.stringify(raw)).toMatchObject({ stopped: true, readable: false });
+    }
+    // The backend could not read it at all.
+    expect(toControl({ stopped: false, stopGeneration: 2 }, "control.json: not a JSON object")).toMatchObject({ stopped: true, readable: false });
+    expect(toControl({ stopGeneration: -1, stopped: true }).stopGeneration).toBe(0);
   });
 });

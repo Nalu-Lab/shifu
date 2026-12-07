@@ -64,6 +64,10 @@ pub struct Snapshot {
     #[serde(rename = "controlError")]
     pub control_error: Option<String>,
     pub hotkey: Hotkey,
+    /// Only in Stop's answer: Stop is on, but these permissions could not be withdrawn. (Stop's `Err` means the
+    /// switch itself was not written.)
+    #[serde(rename = "revokeError", skip_serializing_if = "Option::is_none")]
+    pub revoke_error: Option<String>,
 }
 
 #[derive(Serialize, Clone, Debug, PartialEq, Default)]
@@ -149,23 +153,47 @@ fn default_control() -> Map<String, Value> {
     }
 }
 
-/// `control.json` as the relay reads it: missing means not stopped, overlay on. One that cannot be read is reported,
-/// and the defaults stand in for it.
+/// What the relay (`src/computer/record.rs`) requires of `control.json` before it believes it: an object whose
+/// `stopped` is true or false and whose `stopGeneration`, when there, is a whole number. Anything else it reads as
+/// stopped, so the app does too.
+fn check_control(found: &Map<String, Value>) -> Result<(), &'static str> {
+    if !found.get("stopped").is_some_and(Value::is_boolean) { return Err("stopped is not true or false"); }
+    match found.get("stopGeneration") {
+        None | Some(Value::Null) => Ok(()),
+        Some(generation) if generation.as_u64().is_some() => Ok(()),
+        Some(_) => Err("stopGeneration is not a whole number"),
+    }
+}
+
+/// `control.json` as the relay reads it: missing means not stopped, overlay on. One that cannot be read, or that the
+/// relay would not believe, is reported and counts as stopped (`stopped: true` in the map), as the relay counts it;
+/// the fields it does have are kept, so Stop can rewrite it without losing them.
 pub fn read_control(home: &Path) -> (Map<String, Value>, Option<String>) {
     let path = home.join("control.json");
-    let text = match open_regular(&path).and_then(|mut f| { let mut s = String::new(); f.read_to_string(&mut s).map(|_| s) }) {
+    let text = match open_regular(&path).and_then(|f| { let mut s = String::new(); f.take(64 * 1024).read_to_string(&mut s).map(|_| s) }) {
         Ok(text) => text,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return (default_control(), None),
-        Err(e) => return (default_control(), Some(format!("{}: {e}", path.display()))),
+        Err(e) => return (stopped_control(Map::new()), Some(format!("{}: {e}", path.display()))),
     };
     match serde_json::from_str::<Value>(&text) {
-        Ok(Value::Object(found)) => {
-            let mut control = default_control();
-            control.extend(found);
-            (control, None)
-        }
-        _ => (default_control(), Some(format!("{}: not a JSON object", path.display()))),
+        Ok(Value::Object(found)) => match check_control(&found) {
+            Ok(()) => {
+                let mut control = default_control();
+                control.extend(found);
+                (control, None)
+            }
+            Err(why) => (stopped_control(found), Some(format!("{}: {why}", path.display()))),
+        },
+        _ => (stopped_control(Map::new()), Some(format!("{}: not a JSON object", path.display()))),
     }
+}
+
+/// The defaults under what was found, read as stopped.
+fn stopped_control(found: Map<String, Value>) -> Map<String, Value> {
+    let mut control = default_control();
+    control.extend(found);
+    control.insert("stopped".into(), json!(true));
+    control
 }
 
 /// Changes the switch: `stopped` and `overlay` as given, the rest of the file kept (a newer relay's fields too). Every Stop raises `stopGeneration`, so a request that waited through Stop and Resume is still refused;
@@ -201,7 +229,8 @@ pub fn write_control(home: &Path, stopped: Option<bool>, overlay: Option<bool>, 
 }
 
 /// `write_control` for a Resume the person gave while looking at Stop number `seen` (`stopGeneration`): refused when
-/// a newer Stop came meanwhile (the hotkey, `stop-all`), so a Resume never clears a Stop nobody saw.
+/// a newer Stop came meanwhile (the hotkey, `stop-all`), so a Resume never clears a Stop nobody saw, and refused
+/// without `seen`. A switch the relay would not believe is left as it is, except by Stop.
 pub fn write_control_seen(home: &Path, stopped: Option<bool>, overlay: Option<bool>, now: SystemTime, seen: Option<u64>)
     -> Result<Map<String, Value>, String> {
     fs::create_dir_all(home).map_err(|e| format!("{}: {e}", home.display()))?;
@@ -213,8 +242,14 @@ pub fn write_control_seen(home: &Path, stopped: Option<bool>, overlay: Option<bo
         return Err(error);
     }
     let generation = control.get("stopGeneration").and_then(Value::as_u64).unwrap_or(0);
-    if stopped == Some(false) && let Some(seen) = seen && seen != generation {
-        return Err(shifu::trf!("恢复前又停了一次（第 {} 次），请看一眼再恢复", "Stopped again before this Resume (stop {}); look again, then resume", generation));
+    if stopped == Some(false) {
+        match seen {
+            None => return Err(crate::tr("恢复要说明是在看哪一次停止时按的；没有恢复", "A Resume must name the Stop it was given for; nothing was resumed").into()),
+            Some(seen) if seen != generation => {
+                return Err(shifu::trf!("恢复前又停了一次（第 {} 次），请看一眼再恢复", "Stopped again before this Resume (stop {}); look again, then resume", generation));
+            }
+            Some(_) => {}
+        }
     }
     control.insert("v".into(), json!(1));
     if let Some(stopped) = stopped {
@@ -232,6 +267,8 @@ pub fn write_control_seen(home: &Path, stopped: Option<bool>, overlay: Option<bo
     }
     if let Some(overlay) = overlay {
         control.insert("overlay".into(), json!(overlay));
+    } else if !control.get("overlay").is_some_and(Value::is_boolean) {
+        control.insert("overlay".into(), json!(true));
     }
     let text = serde_json::to_string_pretty(&Value::Object(control.clone())).map_err(|e| e.to_string())? + "\n";
     shifu::app_session::write_atomic_private(&home.join("control.json"), &text)?;
@@ -333,7 +370,7 @@ pub fn rfc3339(at: SystemTime) -> String {
 pub fn snapshot(home: &Path, hotkey: Hotkey) -> Snapshot {
     let (actions, skipped) = read_actions(home, MAX_ACTIONS);
     let (control, control_error) = read_control(home);
-    Snapshot { actions, skipped, control: Value::Object(control), control_error, hotkey }
+    Snapshot { actions, skipped, control: Value::Object(control), control_error, hotkey, revoke_error: None }
 }
 
 /// What changing files look like from outside: name, length and modification time of each file the page reads.
@@ -403,15 +440,39 @@ pub fn spawn_watcher(app: AppHandle) {
 }
 
 /// Stops every agent's computer use: the switch first (the relay refuses from its next request on), then the grants.
-/// A grant that could not be taken back is an error, with Stop still on, so the panel never claims they all were.
-fn stop_all(home: &Path) -> Result<(), String> {
+/// `Err` when the switch could not be written. `Ok(Some(note))` when Stop is on but a grant could not be taken back,
+/// so the panel never claims they all were.
+fn stop_all(home: &Path) -> Result<Option<String>, String> {
     let now = SystemTime::now();
     write_control(home, Some(true), None, now)?;
     let (_, errors) = revoke_grants(home, now);
-    if errors.is_empty() { return Ok(()); }
+    if errors.is_empty() { return Ok(None); }
     for e in &errors { eprintln!("shifu-app: revoke grant: {e}"); }
-    Err(shifu::trf!("已停止，但有 {} 份批准没能收回，恢复前请检查：{}", "Stopped, but {} permissions could not be withdrawn; check them before resuming: {}",
-        errors.len(), errors.join("; ")))
+    Ok(Some(shifu::trf!("已停止，但有 {} 份批准没能收回，恢复前请检查：{}", "Stopped, but {} permissions could not be withdrawn; check them before resuming: {}",
+        errors.len(), errors.join("; "))))
+}
+
+/// Who a notification about the hotkey's Stop is from: a click on it opens the panel (`notify-jump`).
+pub const STOP_NOTICE: &str = "@computer";
+
+/// What the hotkey's Stop tells the page (`event` with `payload`) and, when it failed, the person through a system
+/// notification: the hotkey is pressed with Shifu in the background, where nothing on the page would be seen.
+#[derive(Debug, PartialEq)]
+struct HotkeyReport {
+    event: &'static str,
+    payload: String,
+    notice: Option<(&'static str, String)>,
+}
+
+fn hotkey_stop(home: &Path) -> HotkeyReport {
+    match stop_all(home) {
+        Ok(note) => HotkeyReport { event: "computer-stopped", payload: note.unwrap_or_default(), notice: None },
+        Err(e) => {
+            let message = shifu::trf!("按了 ⌃⌥⌘. 但没能停止电脑操作：{}", "⌃⌥⌘. was pressed but computer use was not stopped: {}", e);
+            HotkeyReport { event: "computer-stop-failed", payload: message.clone(),
+                notice: Some((crate::tr("没能停止电脑操作", "Computer use was not stopped"), message)) }
+        }
+    }
 }
 
 /// Control-Option-Command-period, from anywhere: the same as the panel's Stop. Registering it can fail (another app
@@ -424,11 +485,13 @@ pub fn register_hotkey(app: &tauri::App) {
             let shortcut = Shortcut::new(Some(Modifiers::CONTROL | Modifiers::ALT | Modifiers::SUPER), Code::Period);
             app.global_shortcut().on_shortcut(shortcut, |app, _, event| {
                 if event.state() != ShortcutState::Pressed { return; }
-                let result = stop_all(&home());
-                if let Err(e) = &result { eprintln!("shifu-app: stop computer use: {e}"); }
-                // Stopped even when a grant could not be taken back: show it.
-                if read_control(&home()).0.get("stopped").and_then(Value::as_bool) == Some(true) {
-                    let _ = app.emit("computer-stopped", result.err().unwrap_or_default());
+                let report = hotkey_stop(&home());
+                if !report.payload.is_empty() { eprintln!("shifu-app: stop computer use: {}", report.payload); }
+                if let Err(e) = app.emit(report.event, &report.payload) { eprintln!("shifu-app: emit {}: {e}", report.event); }
+                // A notification never takes focus; only a click on it brings Shifu forward, to the panel.
+                if let Some((title, body)) = report.notice
+                    && let Err(e) = crate::notify::send(app.clone(), STOP_NOTICE.into(), title.into(), body) {
+                    eprintln!("shifu-app: stop notification: {e}");
                 }
                 push(app);
             }).map_err(|e| e.to_string())
@@ -446,8 +509,10 @@ pub fn register_hotkey(app: &tauri::App) {
 #[tauri::command]
 pub async fn computer_watch_get(app: AppHandle) -> Snapshot {
     let hotkey = hotkey_of(&app);
-    tauri::async_runtime::spawn_blocking(move || snapshot(&home(), hotkey)).await.unwrap_or_else(|_| Snapshot {
-        actions: Vec::new(), skipped: 0, control: Value::Object(default_control()), control_error: None, hotkey: Hotkey::default(),
+    tauri::async_runtime::spawn_blocking(move || snapshot(&home(), hotkey)).await.unwrap_or_else(|e| Snapshot {
+        // Not read: counts as stopped, as an unreadable switch does.
+        actions: Vec::new(), skipped: 0, control: Value::Object(stopped_control(Map::new())), control_error: Some(e.to_string()),
+        hotkey: Hotkey::default(), revoke_error: None,
     })
 }
 
@@ -459,13 +524,15 @@ pub async fn computer_control_set(app: AppHandle, stopped: Option<bool>, overlay
     let hotkey = hotkey_of(&app);
     tauri::async_runtime::spawn_blocking(move || {
         let home = home();
+        let mut revoke_error = None;
         if stopped == Some(true) {
-            stop_all(&home)?;
+            revoke_error = stop_all(&home)?;
             if overlay.is_some() { write_control(&home, None, overlay, SystemTime::now())?; }
         } else {
             write_control_seen(&home, stopped, overlay, SystemTime::now(), generation)?;
         }
-        let snapshot = snapshot(&home, hotkey);
+        let mut snapshot = snapshot(&home, hotkey);
+        snapshot.revoke_error = revoke_error;
         mark_menu(&app, snapshot.control.get("stopped").and_then(Value::as_bool).unwrap_or(false));
         Ok(snapshot)
     }).await.map_err(|e| e.to_string())?
@@ -566,7 +633,7 @@ mod tests {
         let control = read_control(&home.0).0;
         assert_eq!((&control["stoppedAt"], &control["stopGeneration"], &control["overlay"]), (&json!("2026-12-07T10:04:05Z"), &json!(6), &json!(false)));
         // Resume: not stopped, the generation stays, the fields the app does not own stay.
-        write_control(&home.0, Some(false), None, now).unwrap();
+        write_control_seen(&home.0, Some(false), None, now, Some(6)).unwrap();
         let control = read_control(&home.0).0;
         assert_eq!((&control["stopped"], &control["stoppedAt"], &control["stopGeneration"], &control["policy"], &control["future"]),
             (&json!(false), &Value::Null, &json!(6), &json!("read-only"), &json!(7)));
@@ -614,6 +681,23 @@ mod tests {
     }
 
     #[test]
+    fn a_resume_must_name_the_stop_it_was_given_for() {
+        let home = Home::new("unnamed");
+        write_control(&home.0, Some(true), None, SystemTime::now()).unwrap();
+        // Missing: refused, still stopped.
+        let error = write_control_seen(&home.0, Some(false), None, SystemTime::now(), None).unwrap_err();
+        assert!(error.contains("Resume") || error.contains("恢复"), "{error}");
+        assert_eq!(read_control(&home.0).0["stopped"], json!(true));
+        // Stale (an older Stop's number): refused, still stopped.
+        write_control(&home.0, Some(true), None, SystemTime::now()).unwrap();
+        assert!(write_control_seen(&home.0, Some(false), None, SystemTime::now(), Some(1)).is_err());
+        assert_eq!(read_control(&home.0).0["stopped"], json!(true));
+        // The overlay switch needs none.
+        write_control(&home.0, None, Some(false), SystemTime::now()).unwrap();
+        assert_eq!((&read_control(&home.0).0["stopped"], &read_control(&home.0).0["overlay"]), (&json!(true), &json!(false)));
+    }
+
+    #[test]
     fn a_held_lock_makes_the_app_wait_for_the_other_writer() {
         let home = Home::new("held");
         let held = ControlLock::take(&home.0).unwrap();
@@ -630,9 +714,39 @@ mod tests {
         let home = Home::new("broken");
         home.write("control.json", "{\"v\":1,\"stop");
         assert!(read_control(&home.0).1.is_some());
-        stop_all(&home.0).unwrap();
+        assert_eq!(stop_all(&home.0).unwrap(), None);
         let (control, error) = read_control(&home.0);
         assert_eq!((control["stopped"].clone(), error), (json!(true), None));
+    }
+
+    #[test]
+    fn a_switch_the_relay_would_not_believe_counts_as_stopped_and_is_never_overwritten_with_defaults() {
+        // As src/computer/record.rs reads it: `stopped` must be true or false, `stopGeneration` absent, null or whole.
+        for text in ["{}", r#"{"v":1,"overlay":true}"#, r#"{"stopped":"no"}"#, r#"{"stopped":null}"#,
+            r#"{"stopped":false,"stopGeneration":-1}"#, r#"{"stopped":false,"stopGeneration":"3"}"#, "[]", "7"] {
+            let home = Home::new("invalid");
+            home.write("control.json", text);
+            let (control, error) = read_control(&home.0);
+            assert!(error.is_some(), "{text} was believed");
+            assert_eq!(control["stopped"], json!(true), "{text} did not count as stopped");
+            // The overlay switch and Resume leave the file exactly as it was.
+            assert!(write_control(&home.0, None, Some(false), SystemTime::now()).is_err(), "{text}");
+            let generation = control.get("stopGeneration").and_then(Value::as_u64);
+            assert!(write_control_seen(&home.0, Some(false), None, SystemTime::now(), generation.or(Some(0))).is_err(), "{text}");
+            assert_eq!(fs::read_to_string(home.0.join("control.json")).unwrap(), text);
+        }
+        // Valid ones are believed: a missing generation is 0.
+        let home = Home::new("valid");
+        home.write("control.json", r#"{"stopped":false}"#);
+        assert_eq!(read_control(&home.0).1, None);
+        // Stop rewrites an invalid one into a valid one, keeping the fields it had.
+        home.write("control.json", r#"{"policy":"read-only","stopGeneration":"x","overlay":"maybe"}"#);
+        stop_all(&home.0).unwrap();
+        let (control, error) = read_control(&home.0);
+        assert_eq!(error, None);
+        assert_eq!((&control["stopped"], &control["stopGeneration"], &control["policy"], &control["overlay"]),
+            (&json!(true), &json!(1), &json!("read-only"), &json!(true)));
+        assert!(control["stoppedAt"].is_string());
     }
 
     #[test]
@@ -648,11 +762,11 @@ mod tests {
     }
 
     #[test]
-    fn a_grant_that_cannot_be_taken_back_is_an_error_and_stop_stays_on() {
+    fn a_grant_that_cannot_be_taken_back_is_reported_and_stop_stays_on() {
         let home = Home::new("stuck-grant");
         home.write("grants/claude-1.json", r#"{"v":1,"conversation":"claude-1","revokedAt":null}"#);
         home.write("grants/broken.json", "{");
-        let error = stop_all(&home.0).unwrap_err();
+        let error = stop_all(&home.0).unwrap().expect("a note about broken.json");
         assert!(error.contains("broken.json"), "{error}");
         assert_eq!(read_control(&home.0).0["stopped"], json!(true));
         // The others were still taken back.
@@ -672,11 +786,42 @@ mod tests {
     }
 
     #[test]
+    fn the_hotkey_tells_a_failed_stop_apart_from_one_that_missed_a_permission() {
+        // Stop on, one permission stuck: the page hears `computer-stopped` with the note; no notification.
+        let partly = Home::new("hotkey-partly");
+        partly.write("grants/broken.json", "{");
+        let report = hotkey_stop(&partly.0);
+        assert_eq!(report.event, "computer-stopped");
+        assert!(report.payload.contains("broken.json"), "{}", report.payload);
+        assert_eq!(report.notice, None);
+        assert_eq!(read_control(&partly.0).0["stopped"], json!(true));
+        // All stopped: nothing to say.
+        let fine = Home::new("hotkey-fine");
+        assert_eq!(hotkey_stop(&fine.0), HotkeyReport { event: "computer-stopped", payload: String::new(), notice: None });
+        // The switch could not be written (here a folder stands where control.json goes): a distinct event, and a
+        // system notification since Shifu is likely in the background.
+        let failed = Home::new("hotkey-failed");
+        fs::create_dir(failed.0.join("control.json")).unwrap();
+        let report = hotkey_stop(&failed.0);
+        assert_eq!(report.event, "computer-stop-failed");
+        let (title, body) = report.notice.clone().expect("a notification");
+        assert!(!title.is_empty() && body == report.payload && report.payload.contains("control.json"), "{report:?}");
+        assert!(failed.0.join("control.json").is_dir());
+    }
+
+    #[test]
+    fn a_click_on_the_failure_notification_opens_the_panel() {
+        // main.ts opens the panel for a notify-jump from this sender.
+        let page = include_str!("../../src/computerwatch.ts");
+        assert!(page.contains(&format!("export const STOP_NOTICE = \"{STOP_NOTICE}\";")));
+    }
+
+    #[test]
     fn stop_revokes_every_grant_for_good() {
         let home = Home::new("grants");
         home.write("grants/claude-1.json", r#"{"v":1,"conversation":"claude-1","apps":["com.apple.TextEdit"],"revokedAt":null}"#);
         home.write("grants/codex-2.json", r#"{"v":1,"conversation":"codex-2","revokedAt":"2026-12-01T00:00:00Z"}"#);
-        stop_all(&home.0).unwrap();
+        assert_eq!(stop_all(&home.0).unwrap(), None);
         home.write("grants/bad.json", "nope");
         let read = |name: &str| serde_json::from_str::<Value>(&fs::read_to_string(home.0.join("grants").join(name)).unwrap()).unwrap();
         assert!(read("claude-1.json")["revokedAt"].is_string());
