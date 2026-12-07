@@ -1,2 +1,0 @@
-- Codex 对话中的文件链接失效时，Shifu 会提示文件不存在，聊天仍留在原处。
-- If a file linked in a Codex conversation disappears, Shifu reports that it cannot find the file and leaves the conversation visible.

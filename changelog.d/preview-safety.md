@@ -1,8 +1,0 @@
-- 在标签页预览的本地网页现在只能用自己文件夹里的脚本、样式、图片、字体和音视频，以及公开的 https 资源（图表库、网络字体）；不能再向任何服务器发请求（fetch、WebSocket），不能通过 http 访问本机或内网的服务，也不能把表单提交到别处。需要实时取数据的页面请用默认浏览器打开。
-- A local web page previewed in a tab can now use only the scripts, styles, images, fonts and media in its own folder, plus public https resources (chart libraries, web fonts). It can no longer send requests to any server (fetch, WebSocket), reach services on this Mac or your network over http, or submit a form elsewhere. Open pages that fetch live data in your default browser.
-- 预览页面里一次整个载入的单个文件（脚本、图片、WebAssembly 等）上限为 64 MB，超过的不再载入；视频和音频分段播放，不受影响。同时打开的预览上限为 128 个（一个网页、视频或音频标签页算一个，Markdown 里每张本地图片算一个），超过时会提示先关掉一些标签页。
-- A single file that a previewed page loads in one piece (a script, image, WebAssembly module and so on) may be at most 64 MB; larger ones no longer load. Video and audio play in ranges and are not affected. At most 128 previews are open at once (a web page, video or audio tab counts as one, each local image in a Markdown file as one); past that, Shifu asks you to close some tabs first.
-- 打开预览不再卡住窗口；重新载入窗口后，之前预览占用的文件会被释放。
-- Opening a preview no longer holds up the window, and reloading the window releases the files earlier previews kept open.
-- Markdown 预览：图片或链接的文件名里带 `%`（例如 `50%af.png`）不再让整个预览变成空白；`//服务器/图片.png` 这样的地址不再被当成本机文件；连点两次「重新载入」不再出现两份内容。
-- Markdown preview: a `%` in an image or link file name (such as `50%af.png`) no longer leaves the whole preview blank, an address like `//server/picture.png` is no longer taken for a file on this Mac, and clicking Reload twice no longer shows the content twice.
