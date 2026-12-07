@@ -110,6 +110,33 @@ pub struct Input {
     /// messages say it only in their text ("(from X)", "（X转来）").
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub from: Option<String>,
+    /// What kind of message it is, kept apart from its id (#366): a caller may pick any id for a queued tell, and
+    /// only a `shifu tell` hands work over that reports back. None for an older message or a plain one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sent_as: Option<SentAs>,
+    /// When `from` was made, read as the message was queued: a later conversation given the same name before this
+    /// one is taken is not its sender (#366).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub from_created_at: Option<u64>,
+    /// The prompt hook has matched this message to a turn already (`acknowledge`), so a later prompt with the same
+    /// text is not it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub hook_claimed: bool,
+    /// How many turns of its session had ended when it was written into the conversation (`turns_ended`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub turns_ended: Option<u64>,
+}
+
+/// What a message from another conversation is (#366).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SentAs {
+    /// `shifu tell`: work handed over; the turn it starts reports back.
+    Tell,
+    /// `shifu ask`: answered with `shifu reply`, not reported.
+    Ask,
+    /// A report going back (`report::report_back`); it never starts one of its own.
+    Report,
 }
 
 /// Longest message the queue takes; a longer one has to be saved elsewhere and pointed at.
@@ -212,13 +239,20 @@ pub fn enqueue(
     expires_at: Option<u64>,
     stop_file: Option<&Path>,
 ) -> Res<Input> {
-    enqueue_input(home, agent, id, text, expires_at, stop_file, None, None)
+    enqueue_input(home, agent, id, text, expires_at, stop_file, None, None, None)
 }
 
 /// `enqueue`, recording the conversation that sends it (#359).
 pub fn enqueue_from(home: &Path, agent: &Agent, id: &str, text: &str, from: Option<&str>, expires_at: Option<u64>,
                     stop_file: Option<&Path>) -> Res<Input> {
-    enqueue_input(home, agent, id, text, expires_at, stop_file, None, from)
+    enqueue_input(home, agent, id, text, expires_at, stop_file, None, from, None)
+}
+
+/// `enqueue_from`, saying what kind of message it is (#366).
+#[allow(clippy::too_many_arguments)]
+pub fn enqueue_sent(home: &Path, agent: &Agent, id: &str, text: &str, from: Option<&str>, sent_as: SentAs,
+                    expires_at: Option<u64>, stop_file: Option<&Path>) -> Res<Input> {
+    enqueue_input(home, agent, id, text, expires_at, stop_file, None, from, Some(sent_as))
 }
 
 /// A task introduction may already have a receipt even when the membership index was not saved.
@@ -227,7 +261,7 @@ pub fn enqueue_introduction(home: &Path, agent: &Agent, task_id: &str, text: &st
     let prefix = format!("goal-{task_id}-");
     let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
     let id = format!("{prefix}{}", stamp.as_nanos());
-    enqueue_input(home, agent, &id, text, None, None, Some(&prefix), None)
+    enqueue_input(home, agent, &id, text, None, None, Some(&prefix), None, None)
 }
 
 fn previous_introduction(dir: &Path, prefix: &str, agent: &Agent, startup_pane_pid: Option<u32>, text: &str) -> Res<Option<Input>> {
@@ -248,7 +282,8 @@ fn previous_introduction(dir: &Path, prefix: &str, agent: &Agent, startup_pane_p
 
 #[allow(clippy::too_many_arguments)]
 fn enqueue_input(home: &Path, agent: &Agent, id: &str, text: &str, expires_at: Option<u64>,
-                 stop_file: Option<&Path>, introduction_prefix: Option<&str>, from: Option<&str>) -> Res<Input> {
+                 stop_file: Option<&Path>, introduction_prefix: Option<&str>, from: Option<&str>,
+                 sent_as: Option<SentAs>) -> Res<Input> {
     if !matches!(agent.kind, Kind::Codex | Kind::Claude) {
         return Err("queued input currently supports Codex and Claude conversations".into());
     }
@@ -350,6 +385,10 @@ fn enqueue_input(home: &Path, agent: &Agent, id: &str, text: &str, expires_at: O
         native_receipt_end: None,
         full_text,
         from: from.map(str::to_string),
+        sent_as,
+        from_created_at: from.filter(|_| sent_as.is_some()).and_then(|from| crate::report::load(home, from)).map(|a| a.created_at),
+        hook_claimed: false,
+        turns_ended: None,
     };
     save(&dest, &input)?;
     Ok(input)
@@ -1008,6 +1047,8 @@ impl InboxPump {
                             input.transcript = None;
                         }
                     }
+                    // Still under the inbox lock that `turn_ended` takes: no turn can end between this and Enter.
+                    input.turns_ended = turns_ended(home, &input.agent, input.session_id.as_deref());
                     tmux.run(["send-keys", "-t", &input.pane, "Enter"])?;
                     Ok::<_, String>(())
                 })();
@@ -1172,11 +1213,11 @@ fn native_received(input: &mut Input, history: &[(PathBuf, Input)]) -> Res<bool>
     Ok(false)
 }
 
-/// A native UserPromptSubmit hook confirms receipt; writing bytes alone does not.
-pub fn acknowledge(home: &Path, agent: &Agent, prompt: &str) -> Res<()> {
+/// A native UserPromptSubmit hook confirms receipt; writing bytes alone does not. Returns the message it confirmed.
+pub fn acknowledge(home: &Path, agent: &Agent, prompt: &str) -> Res<Option<Input>> {
     let dir = directory(home, &agent.name)?;
     if !dir.exists() {
-        return Ok(());
+        return Ok(None);
     }
     let _lock = lock(&dir)?;
     let mut history = inputs(home, &agent.name)?;
@@ -1184,8 +1225,10 @@ pub fn acknowledge(home: &Path, agent: &Agent, prompt: &str) -> Res<()> {
     let mut written = history.iter().enumerate().filter(|(_, (_, row))| {
         matches(row, agent) && row.phase == Phase::Written && row.text.trim() == prompt.trim()
     });
-    let Some((index, _)) = written.next() else { return Ok(()) };
-    if written.next().is_some() { return Ok(()); }
+    let Some((index, _)) = written.next() else {
+        return claim_seen(home, &mut history, agent, prompt);
+    };
+    if written.next().is_some() { return Ok(None); }
 
     // A hook and its transcript row are two observations of the same submission.
     // Resolve earlier hook receipts before giving this text to the pending input.
@@ -1206,12 +1249,83 @@ pub fn acknowledge(home: &Path, agent: &Agent, prompt: &str) -> Res<()> {
         && same_conversation(row, agent) && row.text.trim() == prompt.trim()
         && matches!(row.phase, Phase::Delivering | Phase::Written | Phase::Received | Phase::Unknown)
         && !(row.phase == Phase::Received && row.native_receipt_end.is_some_and(|end| end <= candidate.transcript_offset))) {
-        return Ok(());
+        return Ok(None);
     }
+    // Confirmed either way; but it may begin this turn's handover only when it was written after the session's last
+    // turn ended (#366). One written before could be that earlier turn's, even when the transcript cannot show it.
+    let reports = written_this_turn(home, agent, candidate);
     let (dest, input) = &mut history[index];
     input.phase = Phase::Received;
     input.reason = None;
-    save(dest, input)
+    input.hook_claimed = true;
+    save(dest, input)?;
+    Ok(reports.then(|| input.clone()))
+}
+
+/// Whether `candidate` was written into the conversation after its session's last turn ended: as many turns of that
+/// session had ended when it was delivered as have now. False whenever that cannot be shown (no count kept at
+/// delivery, or none readable now).
+fn written_this_turn(home: &Path, agent: &Agent, candidate: &Input) -> bool {
+    let session = candidate.session_id.as_deref().or(agent.session_id.as_deref());
+    candidate.turns_ended.is_some() && candidate.turns_ended == turns_ended(home, &agent.name, session)
+}
+
+/// Per session id, how many of its turns have ended (`turn_ended`).
+type Stopped = std::collections::BTreeMap<String, Ended>;
+
+#[derive(Clone, Copy, Default, Serialize, Deserialize)]
+struct Ended {
+    turns: u64,
+}
+
+/// How many turns of `session` have ended, read under the inbox lock as a message is delivered (#366): a turn that
+/// ends after that makes the message an earlier turn's, even when the transcript did not grow. None: unreadable.
+fn turns_ended(home: &Path, name: &str, session: Option<&str>) -> Option<u64> {
+    let session = session.filter(|s| !s.is_empty())?;
+    let stopped = read_stopped(&stopped_file(home, name).ok()?).ok()?;
+    Some(stopped.get(session).map_or(0, |ended| ended.turns))
+}
+
+fn stopped_file(home: &Path, name: &str) -> Res<PathBuf> {
+    Ok(directory(home, name)?.join(".stopped"))
+}
+
+fn read_stopped(path: &Path) -> Res<Stopped> {
+    match fs::read_to_string(path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Stopped::new()),
+        Err(e) => Err(e.to_string()),
+        Ok(text) => serde_json::from_str(&text).map_err(|e| e.to_string()),
+    }
+}
+
+/// A turn of `agent` ended: count it for its session, so a message delivered before it is never taken for a later
+/// prompt (`written_this_turn`).
+pub fn turn_ended(home: &Path, agent: &Agent) -> Res<()> {
+    let Some(session) = agent.session_id.as_deref().filter(|s| !s.is_empty()) else { return Ok(()) };
+    let path = stopped_file(home, &agent.name)?;
+    let dir = directory(home, &agent.name)?;
+    fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    let _lock = lock(&dir)?;
+    // An unreadable record is not overwritten: no message is then given to a turn until it is fixed or removed.
+    let mut stopped = read_stopped(&path)?;
+    stopped.entry(session.to_string()).or_default().turns += 1;
+    write_atomic(&path, &serde_json::to_string(&stopped).map_err(|e| e.to_string())?)
+}
+
+/// The transcript scan can confirm a message before its prompt hook runs (#366): then the hook takes the one
+/// message the scan confirmed with this text, delivered in this same turn (`written_this_turn`), that no hook took
+/// yet, once. None when there is not exactly one.
+fn claim_seen(home: &Path, history: &mut [(PathBuf, Input)], agent: &Agent, prompt: &str) -> Res<Option<Input>> {
+    let mut seen = history.iter().enumerate().filter(|(_, (_, row))| {
+        matches(row, agent) && row.phase == Phase::Received && row.native_receipt_end.is_some() && !row.hook_claimed
+            && row.sent_as.is_some() && row.text.trim() == prompt.trim() && written_this_turn(home, agent, row)
+    });
+    let Some((index, _)) = seen.next() else { return Ok(None) };
+    if seen.next().is_some() { return Ok(None); }
+    let (dest, input) = &mut history[index];
+    input.hook_claimed = true;
+    save(dest, input)?;
+    Ok(Some(input.clone()))
 }
 
 #[cfg(test)]

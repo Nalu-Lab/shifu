@@ -57,6 +57,7 @@ import {
   taskReorder,
   agentReorder,
   taskMakeLead,
+  taskSetQuietReports,
   guideDoneGet,
   taskGoalsGet,
   taskSetCurrent,
@@ -893,6 +894,7 @@ async function main() {
     },
     onlyLead: (lead, others) => workspace.onlyLead(lead, others),
     find: findAgent,
+    setQuietReports: (taskId, quiet) => void taskSetQuietReports(taskId, quiet).then(setTaskFile).catch(reportError),
   });
   dock.prepend(teamBar.element);
   subscribe(() => teamBar.render());

@@ -506,7 +506,8 @@ pub fn cmd_tell(args: &[String]) -> Res<()> {
         let mut agent = agent::load(&row.name)?.ok_or("conversation disappeared")?;
         agent.status = row.status;
         let id = id.unwrap_or_else(|| format!("{}-{}", std::process::id(), std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_nanos()));
-        let input = crate::inbox::enqueue_from(&shifu_home(), &agent, &id, &message(from.as_deref(), &text), sender.as_deref(), expires_at, stop_file.as_deref())?;
+        let input = crate::inbox::enqueue_sent(&shifu_home(), &agent, &id, &message(from.as_deref(), &text), sender.as_deref(),
+            crate::inbox::SentAs::Tell, expires_at, stop_file.as_deref())?;
         return print_input_receipt(&input);
     }
     if id.is_some() || expires_at.is_some() || stop_file.is_some() { return Err("--id, --expires-at and --stop-file require --queue".into()); }
@@ -514,7 +515,7 @@ pub fn cmd_tell(args: &[String]) -> Res<()> {
     if queue_takes(&row.kind) && has_session {
         // Through the queue: it waits for an empty input box and checks the text before pressing Enter.
         // A Codex that has never been prompted has no session to check receipts against; it keeps the direct send.
-        let input = enqueue_to(row, &message(from.as_deref(), &text), sender.as_deref())?;
+        let input = enqueue_to(row, &message(from.as_deref(), &text), sender.as_deref(), Some(crate::inbox::SentAs::Tell))?;
         println!("{}", delivery_report(row, &awaited(row, &input, 20)));
         return Ok(());
     }
@@ -570,10 +571,14 @@ fn new_id(prefix: &str) -> String {
     format!("{prefix}-{}-{nanos}", std::process::id())
 }
 
-fn enqueue_to(row: &Row, text: &str, from: Option<&str>) -> Res<crate::inbox::Input> {
+/// Queues `text` for `row`; `sent_as` says what kind of message it is (#366), none for an answer delivered late.
+fn enqueue_to(row: &Row, text: &str, from: Option<&str>, sent_as: Option<crate::inbox::SentAs>) -> Res<crate::inbox::Input> {
     let mut agent = agent::load(&row.name)?.ok_or("conversation disappeared")?;
     agent.status = row.status;
-    crate::inbox::enqueue_from(&shifu_home(), &agent, &new_id("tell"), text, from, None, None)
+    match sent_as {
+        Some(kind) => crate::inbox::enqueue_sent(&shifu_home(), &agent, &new_id("tell"), text, from, kind, None, None),
+        None => crate::inbox::enqueue_from(&shifu_home(), &agent, &new_id("tell"), text, from, None, None),
+    }
 }
 
 /// The desktop app sends queued messages; wait a little for it so the sender learns whether it went in.
@@ -714,7 +719,7 @@ pub fn cmd_ask(args: &[String]) -> Res<()> {
         // Nothing confirms a direct send; the answer comes back through `shifu reply` all the same.
         send(&Tmux::from_env(), pane, &text)?;
     } else {
-        let sent = await_delivery(&enqueue_to(row, &text, ask.asker.as_deref())?, wait.min(20));
+        let sent = await_delivery(&enqueue_to(row, &text, ask.asker.as_deref(), Some(crate::inbox::SentAs::Ask))?, wait.min(20));
         if matches!(sent.phase, crate::inbox::Phase::Cancelled | crate::inbox::Phase::Unknown) {
             println!("{}", delivery_report(row, &sent));
             return Ok(());
@@ -784,7 +789,7 @@ fn hand_on_unprinted(ask: &Ask, answer: &str, reply: &Path, error: std::io::Erro
         return Err(saved);
     }
     // An answer is in the record from its reply file (`record`), so its delivery names no sender.
-    let input = enqueue_to(row, &late_answer(ask, answer, reply), None).map_err(|e| format!("{saved}; {e}"))?;
+    let input = enqueue_to(row, &late_answer(ask, answer, reply), None, None).map_err(|e| format!("{saved}; {e}"))?;
     Err(crate::trf!("答复没能输出（{error}），已排队送进这个对话（编号 {}）", "Could not print the answer ({error}); it is queued into this conversation (id {})", input.id))
 }
 
@@ -862,7 +867,7 @@ pub fn cmd_reply(args: &[String]) -> Res<()> {
         println!("{}", late_answer_direct(row, &text, &reply)?);
         return Ok(());
     }
-    let input = enqueue_to(row, &text, None)?;
+    let input = enqueue_to(row, &text, None, None)?;
     println!("{}", delivery_report(row, &awaited(row, &input, 20)));
     Ok(())
 }

@@ -57,6 +57,8 @@ export interface TeamHooks {
   onlyLead(lead: string, others: string[]): void;
   /** The conversation's latest record, for a peek with no pane to read. */
   find(name: string): AgentView | undefined;
+  /** The "Reports back" switch (#366): `quiet` stops the task's conversations reporting back by themselves. */
+  setQuietReports(taskId: string, quiet: boolean): void;
 }
 
 function el<K extends keyof HTMLElementTagNameMap>(tag: K, className: string, text = ""): HTMLElementTagNameMap[K] {
@@ -77,6 +79,8 @@ export class TeamBar {
   readonly element = el("div", "team-bar");
   private readonly list = el("div", "team-chips");
   private readonly onlyLeadButton = el("button", "team-only-lead", tr("只留组长", "Only the lead"));
+  private readonly reportsButton = el("button", "team-reports");
+  private taskId: string | null = null;
   private readonly chips = new Map<string, ChipView>();
   private shown: TeamChip[] = [];
   /** The open peek; `reading` while a read of it is under way (one at a time, so a slow one is never overtaken). */
@@ -101,7 +105,13 @@ export class TeamBar {
       this.closePeek();
       this.hooks.onlyLead(lead.name, others);
     });
-    this.element.append(this.list, this.onlyLeadButton);
+    this.reportsButton.type = "button";
+    this.reportsButton.addEventListener("click", () => {
+      if (!this.taskId) return;
+      const quiet = this.reportsButton.getAttribute("aria-pressed") === "true";
+      this.hooks.setQuietReports(this.taskId, quiet);
+    });
+    this.element.append(this.list, this.reportsButton, this.onlyLeadButton);
     document.addEventListener("keydown", (e) => {
       if (e.key === "Escape" && this.peek) this.closePeek();
     });
@@ -113,6 +123,16 @@ export class TeamBar {
     const chips = current ? teamChips(current.task, current.agents, current.order, this.hooks.onScreen(), this.now()) : null;
     this.element.hidden = !chips;
     this.shown = chips ?? [];
+    this.taskId = current?.task.id ?? null;
+    // On unless the task turned it off: work handed over with shifu tell comes back by itself (#366).
+    const reports = !current?.task.quiet_reports;
+    this.reportsButton.textContent = reports ? tr("自动汇报：开", "Reports back: on") : tr("自动汇报：关", "Reports back: off");
+    this.reportsButton.setAttribute("aria-pressed", String(reports));
+    this.reportsButton.title = reports
+      ? tr("一个对话做完别的对话用 shifu tell 交给它的事，会把最后一段话自动发回去。点一下关掉",
+        "When a conversation finishes work another one handed it with shifu tell, its closing message goes back by itself. Click to turn off")
+      : tr("对话做完交给它的事不会自动汇报，要它们自己用 shifu tell 说。点一下打开",
+        "Conversations do not report back by themselves; they have to say so with shifu tell. Click to turn on");
     for (const [name, view] of this.chips) {
       if (!this.shown.some((chip) => chip.name === name)) {
         view.button.remove();

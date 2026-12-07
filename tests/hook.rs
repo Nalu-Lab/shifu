@@ -247,3 +247,102 @@ fn a_hook_waits_for_another_writer_of_the_record_and_keeps_its_change() {
     let a = read_agent(&home, "claude-p");
     assert_eq!((a["label"].as_str(), a["status"].as_str(), a["last_message"].as_str()), (Some("改简历"), Some("needs_reply"), Some("README 改好了")));
 }
+
+/// Reports back (#366): a turn a `shifu tell` from another conversation started sends its closing line back to that
+/// conversation when it finishes; a turn the person starts afterwards reports nothing.
+#[test]
+fn a_told_turn_reports_back_to_its_sender_when_it_finishes() {
+    let home = temp_home("report");
+    write_agent(&home, "claude-lead", "idle");
+    let mut lead = read_agent(&home, "claude-lead");
+    lead["session_id"] = "s-lead".into();
+    fs::write(home.join("agents/claude-lead.json"), lead.to_string()).unwrap();
+    write_agent(&home, "claude-w", "idle");
+    fs::create_dir_all(home.join("inbox/claude-w")).unwrap();
+    let told = serde_json::json!({"id": "tell-1-2", "agent": "claude-w", "session_id": "s-w", "pane": "%1", "cwd": "/tmp",
+        "agent_created_at": 100, "created_at": 100, "text": "(from claude-lead) review PR 12", "phase": "written", "from": "claude-lead", "sent_as": "tell", "from_created_at": lead["created_at"], "turns_ended": 0});
+    fs::write(home.join("inbox/claude-w/tell-1-2.json"), told.to_string()).unwrap();
+    // How many turns of session s-w have ended, as delivery reads it.
+    let turns = || fs::read_to_string(home.join("inbox/claude-w/.stopped")).ok()
+        .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok())
+        .and_then(|v| v["s-w"]["turns"].as_u64()).unwrap_or(0);
+    let reports = || fs::read_dir(home.join("inbox/claude-lead")).map(|d| d.flatten()
+        .filter(|e| e.file_name().to_string_lossy().starts_with("report-")).count()).unwrap_or(0);
+
+    let (code, _, err) = run_hook(&home, Some("claude-w"), "UserPromptSubmit", r#"{"session_id":"s-w","prompt":"(from claude-lead) review PR 12"}"#);
+    assert_eq!(code, 0, "{}", String::from_utf8_lossy(&err));
+    let (code, _, err) = run_hook(&home, Some("claude-w"), "Stop", r#"{"session_id":"s-w","last_assistant_message":"Reviewed PR 12: two issues, both fixed."}"#);
+    assert_eq!(code, 0, "{}", String::from_utf8_lossy(&err));
+    assert_eq!(reports(), 1);
+    let report = fs::read_dir(home.join("inbox/claude-lead")).unwrap().flatten().find(|e| e.file_name().to_string_lossy().starts_with("report-")).unwrap();
+    let report: serde_json::Value = serde_json::from_str(&fs::read_to_string(report.path()).unwrap()).unwrap();
+    assert_eq!(report["from"], "claude-w");
+    assert!(report["text"].as_str().unwrap().contains("Reviewed PR 12: two issues, both fixed."), "{report}");
+
+    // The person's own next turn: nothing goes back.
+    run_hook(&home, Some("claude-w"), "UserPromptSubmit", r#"{"session_id":"s-w","prompt":"now tidy the README"}"#);
+    run_hook(&home, Some("claude-w"), "Stop", r#"{"session_id":"s-w","last_assistant_message":"Tidied."}"#);
+    assert_eq!(reports(), 1);
+
+    // Handed over again, then the person's turn comes while a broken receipt makes the queue's own step fail: the
+    // earlier handover is still forgotten, so the person's result does not go to the lead.
+    let mut again = told.clone();
+    again["id"] = "tell-1-3".into();
+    again["text"] = "(from claude-lead) and PR 13".into();
+    fs::write(home.join("inbox/claude-w/tell-1-3.json"), again.to_string()).unwrap();
+    run_hook(&home, Some("claude-w"), "UserPromptSubmit", r#"{"session_id":"s-w","prompt":"(from claude-lead) and PR 13"}"#);
+    fs::write(home.join("inbox/claude-w/tell-1-4.json"), "{broken").unwrap();
+    run_hook(&home, Some("claude-w"), "UserPromptSubmit", r#"{"session_id":"s-w","prompt":"my own question"}"#);
+    run_hook(&home, Some("claude-w"), "Stop", r#"{"session_id":"s-w","last_assistant_message":"My own answer."}"#);
+    assert_eq!(reports(), 1);
+    fs::remove_file(home.join("inbox/claude-w/tell-1-4.json")).unwrap();
+
+    // Which turn a tell begins is told by how many turns of its session had ended when it was delivered: the same
+    // count now means this turn. A row is delivered here as the queue would leave it, Written, or Received when the
+    // transcript scan confirmed it before the prompt hook ran.
+    let hook = |event: &str, stdin: &str| run_hook(&home, Some("claude-w"), event, stdin);
+    let deliver = |id: &str, text: &str, scanned: bool, count: Option<u64>| {
+        let mut row = told.clone();
+        row["id"] = id.into();
+        row["text"] = text.into();
+        row["turns_ended"] = count.map_or(serde_json::Value::Null, |c| c.into());
+        if scanned {
+            row["phase"] = "received".into();
+            row["native_receipt_end"] = 10.into();
+        }
+        fs::write(home.join(format!("inbox/claude-w/{id}.json")), row.to_string()).unwrap();
+    };
+    let turn = |prompt: &str, closing: &str| {
+        hook("UserPromptSubmit", &serde_json::json!({"session_id": "s-w", "prompt": prompt}).to_string());
+        hook("Stop", &serde_json::json!({"session_id": "s-w", "last_assistant_message": closing}).to_string());
+    };
+    let mut expected = reports();
+    for (end, scanned) in [("Stop", false), ("Stop", true), ("Interrupt", false), ("Interrupt", true)] {
+        let tag = format!("{end}-{scanned}");
+        // Delivered before a turn ended (its prompt hook failed): the person's later turn with the same text is
+        // theirs.
+        deliver(&format!("old-{tag}"), &format!("continue {tag}"), scanned, Some(turns()));
+        hook(end, r#"{"session_id":"s-w","last_assistant_message":"The delegated turn."}"#);
+        turn(&format!("continue {tag}"), "The person's own result.");
+        assert_eq!(reports(), expected, "{tag}: delivered before the turn ended");
+        // Delivered after it: this turn is the tell's, and reports, once; the same text typed later does not.
+        deliver(&format!("new-{tag}"), &format!("(from claude-lead) job {tag}"), scanned, Some(turns()));
+        turn(&format!("(from claude-lead) job {tag}"), "Job done.");
+        expected += 1;
+        assert_eq!(reports(), expected, "{tag}: delivered after the turn ended");
+        turn(&format!("(from claude-lead) job {tag}"), "The person's own result.");
+        assert_eq!(reports(), expected, "{tag}: typed again by the person");
+    }
+    // No count kept at delivery: nothing shows which turn it began.
+    deliver("blind", "(from claude-lead) blind", false, None);
+    turn("(from claude-lead) blind", "Blind result.");
+    assert_eq!(reports(), expected);
+    // Another session ended a turn meanwhile, and this one was resumed: each session counts its own.
+    deliver("old-resumed", "continue resumed", true, Some(turns()));
+    hook("Stop", r#"{"session_id":"s-w","last_assistant_message":"The delegated turn."}"#);
+    hook("UserPromptSubmit", r#"{"session_id":"s-b","prompt":"other session"}"#);
+    hook("Stop", r#"{"session_id":"s-b","last_assistant_message":"Other session done."}"#);
+    turn("continue resumed", "The person's own result.");
+    assert_eq!(reports(), expected);
+    fs::remove_dir_all(&home).unwrap();
+}

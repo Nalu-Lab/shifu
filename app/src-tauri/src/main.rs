@@ -592,6 +592,12 @@ async fn agent_reorder(app: AppHandle, task: String, names: Vec<String>) -> Resu
     with_state(app, move |cfg, tasks, _| tasks.reorder_agents(cfg, &task, &names)).await
 }
 
+/// The team bar's "Reports back" switch (#366).
+#[tauri::command]
+async fn task_set_quiet_reports(app: AppHandle, task: String, quiet: bool) -> Result<TaskFile, String> {
+    with_state(app, move |cfg, tasks, _| tasks.set_quiet_reports(cfg, &task, quiet)).await
+}
+
 /// "Make Lead" (#355): `names` is the task's new order, its lead first; the lead and the others are told.
 #[tauri::command]
 async fn task_make_lead(app: AppHandle, task: String, names: Vec<String>) -> Result<TaskFile, String> {
@@ -1087,6 +1093,7 @@ fn main() {
             agent_reorder,
             task_record,
             agent_peek,
+            task_set_quiet_reports,
             task_make_lead,
             task_goals_get,
             task_goal_save,

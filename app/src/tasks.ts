@@ -11,6 +11,8 @@ export interface Task {
   auto_name: boolean;
   created_at: number;
   agents: string[];
+  /** Its conversations do not report back by themselves when they finish work handed over with `shifu tell` (#366). */
+  quiet_reports?: boolean;
   /** Made by the setup checklist for an install or sign-in terminal (in the home folder), not by the user for
    *  their work (#313). Absent on every other task. */
   setup?: boolean;

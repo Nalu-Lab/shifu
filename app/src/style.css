@@ -1888,6 +1888,22 @@ body.fullscreen.side-hidden .team-bar {
   display: none;
 }
 
+.team-reports {
+  flex: none;
+  padding: 2px 8px;
+  border: 1px solid var(--line-strong);
+  border-radius: var(--radius);
+  background: transparent;
+  color: var(--text-2);
+  font: inherit;
+  font-size: 12px;
+  cursor: pointer;
+}
+
+.team-reports[aria-pressed="true"] {
+  color: var(--text);
+}
+
 .team-only-lead {
   flex: none;
   padding: 2px 8px;

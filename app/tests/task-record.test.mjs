@@ -142,6 +142,7 @@ const records = {
     { at: now - 600, kind: "sent_back", from: "codex-r", to: null, text: "PR #12: two blocking issues", commit: "abc1234" },
     { at: now - 60, kind: "signed", from: "codex-r", to: null, text: "PR #12 fixed, CI green", commit: "def5678" },
     { at: now - 30, kind: "told", from: "gone-agent", to: "claude-r", text: "an old helper's note" },
+    { at: now - 20, kind: "reported", from: "codex-r", to: "claude-r", text: "Merged #12" },
   ],
 };
 const state = () => ({
@@ -154,11 +155,11 @@ scene("the record button opens the task's record, newest first, with the sidebar
   await taskEl(page, "t-release").locator(".task-row").hover();
   await taskEl(page, "t-release").locator(".task-record-button").click();
   const items = page.locator(".task-record .task-record-item");
-  await expect.poll(() => items.count()).toBe(6);
+  await expect.poll(() => items.count()).toBe(7);
   const heads = await page.locator(".task-record .task-record-who").allTextContents();
-  expect(heads).toEqual(["gone-agent → Release plan", "✓ Review release PR signed", "✗ Review release PR sent back",
+  expect(heads).toEqual(["Review release PR reported to Release plan", "gone-agent → Release plan", "✓ Review release PR signed", "✗ Review release PR sent back",
     "Release plan answered Review release PR", "Review release PR asked Release plan", "Release plan → Review release PR"]);
-  expect(await items.nth(1).locator(".task-record-text").textContent()).toBe("PR #12 fixed, CI green @def5678");
+  expect(await items.nth(2).locator(".task-record-text").textContent()).toBe("PR #12 fixed, CI green @def5678");
   expect(await page.locator(".task-record-head").textContent()).toBe("Record · Ship the release");
   // Opening it neither switches the task nor unfolds it.
   expect(await taskEl(page, "t-release").locator(".task-disclosure").getAttribute("aria-expanded")).toBe("false");

@@ -1,0 +1,2 @@
+- 自动汇报：一个对话用 shifu tell 把事交给另一个对话，对方做完时，它最后的话会自动发回给交代的那个对话，不用你在中间传话。你自己开始的一轮、shifu ask（有 shifu reply）和汇报本身都不会再触发汇报。任务的记录里显示为「汇报」；对话栏上的「自动汇报」开关可以按任务关掉。
+- Reports back: when one conversation hands another work with shifu tell, the other's closing message goes back to it by itself once that work is done, so you are not the messenger between them. A turn you start yourself, a shifu ask (which has shifu reply) and a report itself never trigger a report. The task's record shows it as "reported"; the team bar's "Reports back" switch turns it off for a task.
