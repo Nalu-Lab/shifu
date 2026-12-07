@@ -1780,6 +1780,11 @@ private func onScreenCaptureWindows() -> [CaptureWindow]? {
 /// Throws `stale_capture` unless the target window is where the capture showed it and nothing new lies over
 /// any of `points` (global). Reads the real stacking order, so a blocked app left out of the image still counts.
 private func requireCaptureCurrent(_ record: CaptureRecord, snapshot: Snapshot, points: [CGPoint]) throws {
+    // The points were translated with the snapshot's frame: it must be the frame the capture saw, even if the window
+    // has since moved back there.
+    guard CaptureCoverCheck.stack(record.windows, shows: snapshot.windowId, at: snapshot.windowBounds) else {
+        throw ProviderError.coded("stale_capture", "the target window was not where the capture showed it while the action was prepared; nothing was sent. Observe again and use the new captureId")
+    }
     try requireCaptureCurrent(record, target: snapshot.windowId, points: points)
 }
 
@@ -2394,9 +2399,11 @@ private func scrollPointer(at point: CGPoint, direction: String, pages: Double, 
         }
         return
     }
-    try withTransportErrors {
-        try BackgroundInputTransport.scroll(backgroundTarget(snapshot), at: point, wheel1: wheel1, wheel2: wheel2)
+    let late = LateCaptureCheck(baseline: baseline, target: snapshot.windowId, points: [point])
+    let scrolled = try withTransportErrors {
+        try BackgroundInputTransport.scroll(backgroundTarget(snapshot), at: point, wheel1: wheel1, wheel2: wheel2, stillCurrent: late.stillCurrent)
     }
+    guard scrolled else { throw late.refusal(delivered: 0, of: 1) }
 }
 
 private func requireOnScreenWindow(_ snapshot: Snapshot) throws {

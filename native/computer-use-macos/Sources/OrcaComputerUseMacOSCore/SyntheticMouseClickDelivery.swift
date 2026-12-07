@@ -148,6 +148,8 @@ public enum SyntheticMouseClickDelivery {
         for pressIndex in 1...pressCount {
             let beforeDown = currentObservation()
             guard beforeDown == .focused(target) else {
+                // A capture that no longer matches explains the change better, and carries the effect.
+                if !stillCurrent() { throw FenceFailure.captureChanged(deliveredPresses: pressIndex - 1) }
                 throw FenceFailure.recipientChanged(
                     expected: target,
                     actual: beforeDown.recipient,
@@ -165,6 +167,7 @@ public enum SyntheticMouseClickDelivery {
             // A final mouse-up may dismiss the target, but an unavailable probe is unsafe.
             let finalDismissal = pressIndex == pressCount && afterUp == .dismissed
             guard afterUp == .focused(target) || finalDismissal else {
+                if !stillCurrent() { throw FenceFailure.captureChanged(deliveredPresses: pressIndex) }
                 throw FenceFailure.recipientChanged(
                     expected: target,
                     actual: afterUp.recipient,

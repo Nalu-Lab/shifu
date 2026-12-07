@@ -98,7 +98,13 @@ public enum BackgroundInputTransport {
         try press(target, at: point, button: button, clickState: clickState, flags: flags, symbols: PrivateSymbols.shared.require())
     }
 
-    public static func scroll(_ target: Target, at point: CGPoint, wheel1: Int32, wheel2: Int32, units: CGScrollEventUnit = .line) throws {
+    /// `stillCurrent` is asked immediately before the wheel event is posted; when it says no, nothing is posted and
+    /// false is returned.
+    @discardableResult
+    public static func scroll(
+        _ target: Target, at point: CGPoint, wheel1: Int32, wheel2: Int32, units: CGScrollEventUnit = .line,
+        stillCurrent: () -> Bool = { true }
+    ) throws -> Bool {
         let symbols = try PrivateSymbols.shared.require()
         guard let event = CGEvent(
             scrollWheelEvent2Source: nil,
@@ -111,7 +117,9 @@ public enum BackgroundInputTransport {
             throw Failure.eventCreationFailed
         }
         stamp(event, target: target, at: point, symbols: symbols)
+        guard stillCurrent() else { return false }
         event.postToPid(target.pid)
+        return true
     }
 
     /// Runs inside the key-window scope: NSTextView only tracks a drag selection in a key window.

@@ -28,7 +28,8 @@ public enum ScreenshotGeometry {
     /// that window. Nil when the region is empty or wholly outside the window.
     public static func zoomCrop(region: CGRect, windowSize: CGSize, imageWidth: Int, imageHeight: Int) -> Crop? {
         guard windowSize.width > 0, windowSize.height > 0, imageWidth > 0, imageHeight > 0,
-              region.width > 0, region.height > 0 else { return nil }
+              // Signed size: CGRect.width standardizes a negative width into a region on the other side.
+              region.size.width > 0, region.size.height > 0 else { return nil }
         let clipped = region.intersection(CGRect(origin: .zero, size: windowSize))
         guard !clipped.isNull, clipped.width > 0, clipped.height > 0 else { return nil }
         let sx = CGFloat(imageWidth) / windowSize.width

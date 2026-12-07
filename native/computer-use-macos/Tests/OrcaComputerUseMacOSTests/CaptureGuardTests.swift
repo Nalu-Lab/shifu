@@ -308,6 +308,25 @@ final class CaptureDragTests: XCTestCase {
         XCTAssertEqual(posted, ["move", "buttonDown(pressIndex: 1)", "buttonUp(pressIndex: 1)"])
     }
 
+    func testAPressThatOpensASheetReportsTheStaleCaptureNotTheFocusChange() {
+        var current = true
+        var observation = SyntheticMouseClickDelivery.RecipientObservation.focused(target)
+        XCTAssertThrowsError(try SyntheticMouseClickDelivery.deliver(
+            clickCount: 2, target: target, currentObservation: { observation },
+            makeEvent: { step in "\(step)" },
+            post: { event in
+                // The first press opens a sheet: it takes focus and covers the point.
+                if event.hasPrefix("buttonUp") {
+                    observation = .focused(.init(ownerPID: 1, windowID: 99))
+                    current = false
+                }
+            },
+            pause: { _ in }, stillCurrent: { current }
+        )) { error in
+            XCTAssertEqual(error as? SyntheticMouseClickDelivery.FenceFailure, .captureChanged(deliveredPresses: 1))
+        }
+    }
+
     func testAForegroundScrollSendsNoWheelWhenTheWindowMovedDuringTheMove() {
         var posted: [String] = []
         XCTAssertThrowsError(try SyntheticMouseClickDelivery.deliverScroll(
@@ -449,6 +468,11 @@ final class ScreenshotGeometryTests: XCTestCase {
         XCTAssertEqual(clipped?.pixels, CGRect(x: 1400, y: 1000, width: 200, height: 200))
         XCTAssertNil(ScreenshotGeometry.zoomCrop(region: CGRect(x: 900, y: 0, width: 10, height: 10), windowSize: CGSize(width: 800, height: 600), imageWidth: 1600, imageHeight: 1200))
         XCTAssertNil(ScreenshotGeometry.zoomCrop(region: CGRect(x: 0, y: 0, width: 0, height: 10), windowSize: CGSize(width: 800, height: 600), imageWidth: 1600, imageHeight: 1200))
+    }
+
+    func testANegativeZoomSizeIsRefusedNotMirrored() {
+        XCTAssertNil(ScreenshotGeometry.zoomCrop(region: CGRect(x: 50, y: 50, width: -20, height: 10), windowSize: CGSize(width: 800, height: 600), imageWidth: 800, imageHeight: 600))
+        XCTAssertNil(ScreenshotGeometry.zoomCrop(region: CGRect(x: 50, y: 50, width: 20, height: -10), windowSize: CGSize(width: 800, height: 600), imageWidth: 800, imageHeight: 600))
     }
 
     func testWindowsBelongToTheDisplayHoldingMostOfThem() {
