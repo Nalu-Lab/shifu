@@ -551,7 +551,7 @@ fn create_agent_in(
         last_message: None, waiting_for: None, approval: None,
         model: model.map(str::to_string),
         effort: effort.map(str::to_string),
-        label: (command == "terminal").then(|| "终端".to_string()), turn_done: false, prompted: Some(false), rev: 0,
+        label: (command == "terminal").then(|| "终端".to_string()), turn_done: false, prompted: Some(false), asleep: false, rev: 0,
     })?;
     let name = record.name.clone();
     let started = write_settings(cfg, kind).and_then(|settings| {
@@ -716,6 +716,10 @@ pub struct Seen {
     pub name: String,
     pub session_id: String,
     pub rev: u64,
+    /// Shifu's own sleep of a long-waiting conversation (#361), not the person's click: it is also left open while
+    /// something it started serves on a port (`serves`), which would end with it.
+    #[serde(default)]
+    pub sleep: bool,
 }
 
 /// Why `record` may not be closed now, or `Ok` when it may: still the revision seen, of the same saved conversation
@@ -740,6 +744,31 @@ fn closable(record: &Agent, seen: &Seen, pane: Option<&str>, panes: &std::collec
         return Err(crate::trf!("「{name}」{}，只关在等回复的对话", "{name} is {}; only conversations waiting on a reply are closed", status.label()));
     }
     check(record)
+}
+
+/// Whether a program `pid` started (not `pid` itself: Claude and Codex keep a local port of their own) listens on a
+/// TCP port: a dev server or preview it runs would end with it. `None` when that cannot be told.
+fn serves(pid: i32) -> Option<bool> {
+    let procs = crate::memory::Procs::snapshot();
+    // A listing that failed or missed the process cannot say what is below it.
+    if !procs.contains(pid) {
+        return None;
+    }
+    let below: Vec<i32> = procs.tree(pid).into_iter().filter(|p| *p != pid).collect();
+    if below.is_empty() {
+        return Some(false);
+    }
+    let list = below.iter().map(i32::to_string).collect::<Vec<_>>().join(",");
+    let mut lsof = std::process::Command::new("lsof");
+    lsof.args(["-nP", "-a", "-p", &list, "-iTCP", "-sTCP:LISTEN", "-t"]);
+    let limits = crate::subprocess::Limits { timeout: std::time::Duration::from_secs(5), max_bytes: 1 << 16, own_group: true };
+    let out = crate::subprocess::run(&mut lsof, &limits).ok().filter(|o| !o.timed_out())?;
+    // lsof exits 1 with nothing printed when no such file is open; a pid printed is a listener.
+    match (out.status.and_then(|s| s.code()), out.stdout.iter().any(|b| !b.is_ascii_whitespace())) {
+        (_, true) => Some(true),
+        (Some(0 | 1), false) => Some(false),
+        _ => None,
+    }
 }
 
 /// The exact process a close signals: the pane's process, its group and when it started. A pid reused by another
@@ -818,6 +847,13 @@ pub fn close_idle(seen: &Seen, check: &dyn Fn(&Agent) -> Res<()>) -> Res<()> {
     if !matches!(owns(&tmux, &pane, &record), Owner::Yes) || !target.current(&tmux, &pane) {
         return Err(format!("{name}: pane {pane} is not confirmed as its own; nothing was closed"));
     }
+    if seen.sleep {
+        match serves(target.pid) {
+            Some(false) => {}
+            Some(true) => return Err(crate::trf!("「{name}」启动的程序在监听端口（比如开发服务器），没有让它睡", "{name} started a program that listens on a port (a dev server, say); it was left running")),
+            None => return Err(crate::trf!("「{name}」没能确认它启动的程序没在监听端口，没有让它睡", "{name}: could not confirm nothing it started listens on a port; it was left running")),
+        }
+    }
     let ended = || Target::of(target.pid) != Some(target);
     for signal in [libc::SIGHUP, libc::SIGKILL] {
         {
@@ -861,7 +897,7 @@ pub fn close_idle(seen: &Seen, check: &dyn Fn(&Agent) -> Res<()>) -> Res<()> {
     let current = agent::load(name)?.ok_or_else(|| format!("no agent named {name}"))?;
     let unchanged = current.rev == seen.rev && current.session_id.as_deref() == Some(seen.session_id.as_str()) && current.pane_id.as_deref() == Some(pane.as_str());
     if unchanged {
-        agent::save(&Agent { status: Status::Exited, status_since: now_secs(), turn_done: false, ..current })?;
+        agent::save(&Agent { status: Status::Exited, status_since: now_secs(), turn_done: false, asleep: true, ..current })?;
     }
     Ok(())
 }

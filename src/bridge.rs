@@ -28,6 +28,9 @@ pub struct Row {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub lead: bool,
     pub status: Status,
+    /// Ended because Shifu put it to sleep to free memory (#361): a message wakes it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub asleep: bool,
     /// 进入当前状态的时刻（Unix 秒）。
     pub since: u64,
     pub last_message: Option<String>,
@@ -274,6 +277,7 @@ fn rows_of(agents: Vec<agent::Agent>, include_queue: bool) -> Vec<Row> {
                 task_id: None,
                 task_title: None,
                 lead: false,
+                asleep: a.asleep && status == Status::Exited,
                 status,
                 since: a.status_since,
                 kind: a.kind.as_str().to_string(),
@@ -348,7 +352,8 @@ pub fn status_text(rows: &[Row], now: u64) -> String {
                 (true, None, Some(t)) => crate::trf!("  任务「{t}」的组长", "  lead of task \"{t}\""),
             };
             let memory = r.memory.map(|m| format!("  {}", crate::memory::format_bytes(m.bytes))).unwrap_or_default();
-            out.push_str(&format!("  {}{}  {}  {}{memory}  [{}]\n", r.title, task, r.kind, format_age(now.saturating_sub(r.since)), r.name));
+            let asleep = if r.asleep { crate::lang::tr("  睡着（发消息会叫醒）", "  asleep (a message wakes it)") } else { "" };
+            out.push_str(&format!("  {}{}  {}  {}{memory}{asleep}  [{}]\n", r.title, task, r.kind, format_age(now.saturating_sub(r.since)), r.name));
             if r.queue_unreadable {
                 out.push_str(crate::lang::tr("    无法读取消息队列。\n", "    Could not read the message queue.\n"));
             }
@@ -488,7 +493,7 @@ pub fn cmd_tell(args: &[String]) -> Res<()> {
         return Err(crate::lang::tr("用法: shifu tell <对话名或话题里的几个字> [--from 谁] <要说的话>", "usage: shifu tell <conversation name or words from its topic> [--from who] <message>").to_string());
     };
     let text = rest[1..].join(" ");
-    let rows = rows();
+    let rows = woken(rows(), target)?;
     let row = resolve(&rows, target)?;
     // Who sends it (#359): the calling conversation, else what --from says. The text names the sender too, so a
     // message from another conversation never arrives as if the person had typed it.
@@ -519,6 +524,35 @@ pub fn cmd_tell(args: &[String]) -> Res<()> {
     println!("{}", crate::trf!("已发给「{}」[{}]", "Sent to \"{}\" [{}]", row.title, row.name));
     Ok(())
 }
+
+/// The rows again after waking the conversation `target` names when it is asleep (#361): it is resumed into the
+/// same conversation, so a message to it is queued and arrives once it is ready, instead of failing as ended.
+fn woken(rows: Vec<Row>, target: &str) -> Res<Vec<Row>> {
+    let Ok(row) = resolve(&rows, target) else { return Ok(rows) };
+    if !row.asleep || !queue_takes(&row.kind) {
+        return Ok(rows);
+    }
+    let (name, title) = (row.name.clone(), row.title.clone());
+    crate::app_session::resume_agent(&crate::app_session::cli_config(), &name)
+        .map_err(|e| crate::trf!("「{title}」睡着了，没能叫醒：{e}", "\"{title}\" is asleep and could not be woken: {e}"))?;
+    eprintln!("{}", crate::trf!("「{title}」睡着了，正在叫醒…", "\"{title}\" was asleep; waking it…"));
+    // A resumed conversation starts before it can take a message (Claude says so with its SessionStart hook).
+    let end = std::time::Instant::now() + WAKE_WAIT;
+    loop {
+        let rows = self::rows();
+        let ready = rows.iter().find(|r| r.name == name).is_some_and(|r| matches!(r.status, Status::Idle | Status::NeedsReply | Status::Running));
+        if ready {
+            return Ok(rows);
+        }
+        if std::time::Instant::now() >= end {
+            return Err(crate::trf!("「{title}」已叫醒，但 {} 秒内还没准备好；稍后再发一次。", "\"{title}\" was woken but is not ready after {} seconds; send it again in a moment.", WAKE_WAIT.as_secs()));
+        }
+        std::thread::sleep(std::time::Duration::from_millis(300));
+    }
+}
+
+/// How long `shifu tell`/`ask` waits for a conversation it woke to be ready for the message.
+const WAKE_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
 
 /// The agents whose input box the queue can check (`inbox::enqueue`). Every other kind gets a message pasted
 /// straight into its pane, once it has stopped (`can_tell`).
@@ -646,7 +680,7 @@ pub fn cmd_ask(args: &[String]) -> Res<()> {
         return Err(crate::lang::tr("用法: shifu ask <对话> [--wait 秒] <问题>", "usage: shifu ask <conversation> [--wait seconds] <question>").into());
     };
     let question = rest[1..].join(" ");
-    let rows = rows();
+    let rows = woken(rows(), target)?;
     let row = resolve(&rows, target)?;
     // As in `tell`: only a conversation of this Shifu is an asker.
     let asker = std::env::var("SHIFU_ID").ok().filter(|n| rows.iter().any(|r| r.name == *n));
@@ -880,6 +914,15 @@ mod tests {
         assert!(!codex_startup_prompt(&format!("{logo}\nesc to interrupt")));
     }
 
+    #[test]
+    fn status_says_which_ended_conversations_are_asleep() {
+        let rows = [Row { asleep: true, ..row("claude-a", "Docs", None, Status::Exited, 100, None) }, row("claude-b", "Gone", None, Status::Exited, 100, None)];
+        let text = status_text(&rows, 200);
+        let word = crate::lang::tr("睡着（发消息会叫醒）", "asleep (a message wakes it)");
+        assert!(text.lines().any(|l| l.contains("[claude-a]") && l.contains(word)), "{text}");
+        assert!(!text.lines().any(|l| l.contains("[claude-b]") && l.contains(word)), "{text}");
+    }
+
     fn row(name: &str, title: &str, task: Option<&str>, status: Status, since: u64, last: Option<&str>) -> Row {
         Row {
             name: name.into(),
@@ -893,6 +936,7 @@ mod tests {
             progress: None,
             progress_error: None,
             status,
+            asleep: false,
             since,
             last_message: last.map(Into::into),
             waiting_for: None,

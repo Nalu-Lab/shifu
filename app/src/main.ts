@@ -136,6 +136,7 @@ function loadPinnedTasks(storage: Pick<Storage, "getItem">): string[] {
 }
 import { type Place, Workspace } from "./workspace";
 import type { DockviewGroupPanel } from "dockview";
+import { pauseAnimationsWhileHidden } from "./visibility";
 
 async function main() {
   // A fresh install is asked how agents may act before the first one starts (permissions.ts).
@@ -159,6 +160,7 @@ async function main() {
   const seen = stored ?? baselineSeen(initial.agents);
   if (!stored) await seenSave(seen).catch(reportError);
   initSeen(seen);
+  pauseAnimationsWhileHidden();
   initWaitingOpened(loadWaitingSeen(localStorage));
   initPinnedTasks(loadPinnedTasks(localStorage), (ids) => {
     try { localStorage.setItem(PINNED_TASKS_KEY, JSON.stringify(ids)); } catch (error) { reportError(error); }
@@ -755,8 +757,12 @@ async function main() {
     sidebar.setProgressActive(true);
     refreshGoals();
     window.clearInterval(progressTimer);
-    progressTimer = window.setInterval(refreshGoals, 5000);
+    // Nobody reads the progress page while the window is hidden; it refreshes when shown (#361).
+    progressTimer = window.setInterval(() => { if (!document.hidden) refreshGoals(); }, 5000);
   }
+  document.addEventListener("visibilitychange", () => {
+    if (!document.hidden && !progress.element.hidden) refreshGoals();
+  });
   function hideProgress(): void {
     if (progress.element.hidden) return;
     progress.element.hidden = true;

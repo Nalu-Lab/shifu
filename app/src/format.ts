@@ -7,7 +7,7 @@ export type Mark = "new" | "parked";
 
 /** What a row shows: the status, with "needs_reply" split by its mark, and a new reply that ends on a question
  *  split off as "asked". */
-export type ViewKey = Exclude<Status, "needs_reply"> | Mark | "asked" | "unready";
+export type ViewKey = Exclude<Status, "needs_reply"> | Mark | "asked" | "unready" | "asleep";
 
 export const STARTUP_CHECK_SECS = 60;
 
@@ -40,6 +40,8 @@ export interface AgentView {
   /** The record's revision, raised by every save (`Agent::rev`). */
   rev?: number;
   exited: boolean;
+  /** Ended because Shifu put it to sleep to free memory (#361); opening it or a message wakes it. */
+  asleep?: boolean;
   progress?: {
     run_id: string;
     batch: string | null;
@@ -91,6 +93,7 @@ const LABELS = (): Record<ViewKey, string> => ({
   asked: tr("待回复", "Needs reply"),
   parked: tr("停着", "Stopped"),
   exited: tr("已退出", "Exited"),
+  asleep: tr("睡着", "Asleep"),
 });
 
 /** Lower number sits higher in the sidebar. */
@@ -104,6 +107,7 @@ const RANK: Record<ViewKey, number> = {
   unready: 4,
   idle: 4,
   exited: 5,
+  asleep: 5,
 };
 
 /** An unmarked reply counts as new: it is shown rather than hidden. */
@@ -124,7 +128,7 @@ function endsOnQuestion(text: string | null): boolean {
   return /[?？]$/.test(plain);
 }
 
-type Waits = Pick<AgentView, "status" | "mark" | "last_message" | "waiting_for">;
+type Waits = Pick<AgentView, "status" | "mark" | "last_message" | "waiting_for"> & { asleep?: boolean };
 
 /** `last_message` keeps only the start of a long reply, so the closing line is asked first when it is known. */
 const asks = (agent: Pick<AgentView, "last_message" | "waiting_for">): boolean =>
@@ -132,6 +136,7 @@ const asks = (agent: Pick<AgentView, "last_message" | "waiting_for">): boolean =
     ? agent.waiting_for : agent.last_message || agent.waiting_for || null);
 
 export function viewKey(agent: Waits): ViewKey {
+  if (agent.status === "exited" && agent.asleep) return "asleep";
   if (agent.status !== "needs_reply") return agent.status;
   if (agent.mark === "parked") return "parked";
   return asks(agent) ? "asked" : "new";
@@ -207,7 +212,8 @@ export const statusLabel = (key: ViewKey): string => LABELS()[key];
 export const statusHint = (key: ViewKey): string =>
   key === "unready" ? tr("尚未收到就绪状态，打开终端查看提示。", "No ready signal yet. Open the terminal to check.")
     : key === "asked" ? tr("打开会话回复追问。", "Open the conversation to answer the follow-up question.")
-    : key === "exited" ? tr("点开会自动恢复，也可右键选「恢复会话」。", "Click to resume, or right-click and choose \"Resume Conversation\".") : "";
+    : key === "exited" ? tr("点开会自动恢复，也可右键选「恢复会话」。", "Click to resume, or right-click and choose \"Resume Conversation\".")
+    : key === "asleep" ? tr("Shifu 让它睡了以省内存。点开它，或别的对话给它发消息，就会接回原来的对话。", "Shifu put it to sleep to save memory. Opening it, or a message from another conversation, brings back the same conversation.") : "";
 
 export const viewRank = (agent: Waits): number => RANK[viewKey(agent)];
 

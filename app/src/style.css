@@ -1519,9 +1519,20 @@ body.fullscreen.side-hidden .under-lights .dv-tabs-and-actions-container {
 }
 
 .dot.s-exited,
+.dot.s-asleep,
 .dot.s-none {
   background: transparent;
   box-shadow: inset 0 0 0 1.5px var(--gray);
+}
+
+/* Asleep (#361): an exited ring, fainter; it comes back on its own when opened or sent a message. */
+.dot.s-asleep { opacity: 0.5; }
+
+/* While the window is hidden, endless animations stop (#361); they resume when it is shown. */
+.window-hidden *,
+.window-hidden *::before,
+.window-hidden *::after {
+  animation-play-state: paused !important;
 }
 
 /* ---------- in-app update card (update.ts) ---------- */
@@ -3534,6 +3545,27 @@ body.fullscreen.side-hidden .under-lights .dv-tabs-and-actions-container {
 .membar-free-ask:hover { background: var(--bg-hover); color: var(--text); }
 .membar-free-names { color: var(--text); overflow-wrap: anywhere; }
 .membar-free-note { margin-top: 2px; color: var(--text-3); }
+
+/* Sleep setting (#361): "Sleep finished conversations after [4 hours]". */
+.membar-sleep {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-top: 4px;
+  padding: 6px 4px 2px;
+  border-top: 1px solid var(--line);
+  color: var(--text-2);
+}
+
+.membar-sleep select {
+  font: inherit;
+  color: var(--text);
+  background: var(--bg-2, transparent);
+  border: 1px solid var(--line);
+  border-radius: 4px;
+  padding: 1px 4px;
+}
 
 .membar-free-actions {
   display: flex;

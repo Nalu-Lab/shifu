@@ -52,7 +52,7 @@ export const resourcesGet = () => invoke<Resources>("resources_get");
 export const onScreenSet = (names: string[]) => invoke<void>("on_screen_set", { names });
 /** Ends one idle conversation, as the user saw it (its record's revision), to free memory; it reopens exactly by
  *  its saved session id. Rejects with the reason when it was left open. */
-export const agentCloseIdle = (seen: { name: string; session_id: string; rev: number }) => invoke<void>("agent_close_idle", { seen });
+export const agentCloseIdle = (seen: { name: string; session_id: string; rev: number; sleep?: boolean }) => invoke<void>("agent_close_idle", { seen });
 export type PowerMode = "off" | "system" | "display";
 export interface PowerStatus {
   mode: PowerMode;

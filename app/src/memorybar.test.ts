@@ -62,7 +62,7 @@ class Element {
 
 /** A bar with its list open, after its first fetch; `tick` is the 5-second poll firing once. */
 async function openBar(answers: Resources[]) {
-  const dom = { activeElement: null as Element | null, createElement: () => new Element() };
+  const dom = { activeElement: null as Element | null, hidden: false, createElement: () => new Element(), addEventListener: () => {} };
   const polls: (() => void)[] = [];
   vi.stubGlobal("document", dom);
   vi.stubGlobal("window", { addEventListener: () => {}, setInterval: (poll: () => void) => polls.push(poll) });

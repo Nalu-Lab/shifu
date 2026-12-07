@@ -206,7 +206,7 @@ export function folded(task: Task, agents: readonly AgentView[], order: readonly
 }
 
 /** Most urgent first in a folded line. */
-const FOLD_RANK: ViewKey[] = ["needs_approval", "asked", "new", "unready", "running", "starting", "idle", "parked", "exited"];
+const FOLD_RANK: ViewKey[] = ["needs_approval", "asked", "new", "unready", "running", "starting", "idle", "parked", "asleep", "exited"];
 
 /** A task stays active while any member works; attention ordering belongs to the child rows. */
 export function taskStatus(task: Task, agents: readonly AgentView[], nowSecs = Math.floor(Date.now() / 1000)): ViewKey | null {
