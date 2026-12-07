@@ -66,6 +66,9 @@ export interface TeamHooks {
   answer(name: string): void;
   /** The conversation in the drawer, if any: what it waits for is in front of the person already. */
   drawerShowing(): string | null;
+  /** Computer use has something to show in `watchSlot` (an agent acting on the Mac, or Stop): the bar shows even
+   *  for a task of one conversation. */
+  watching?(): boolean;
 }
 
 function el<K extends keyof HTMLElementTagNameMap>(tag: K, className: string, text = ""): HTMLElementTagNameMap[K] {
@@ -85,6 +88,8 @@ interface ChipView {
 export class TeamBar {
   readonly element = el("div", "team-bar");
   private readonly list = el("div", "team-chips");
+  /** Where the computer-use chip sits (computerwatch.ts), outside the scrolling list so its motes are not clipped. */
+  readonly watchSlot = el("div", "team-watch");
   private readonly onlyLeadButton = el("button", "team-only-lead", tr("只留组长", "Only the lead"));
   private readonly reportsButton = el("button", "team-reports");
   /** One window per task (#369): what another conversation waits on the person for, in the lead's window. */
@@ -123,7 +128,7 @@ export class TeamBar {
       const quiet = this.reportsButton.getAttribute("aria-pressed") === "true";
       this.hooks.setQuietReports(this.taskId, quiet);
     });
-    this.element.append(this.list, this.reportsButton, this.onlyLeadButton);
+    this.element.append(this.list, this.watchSlot, this.reportsButton, this.onlyLeadButton);
     this.asks.hidden = true;
     this.asks.setAttribute("role", "status");
     this.askButton.type = "button";
@@ -140,7 +145,9 @@ export class TeamBar {
   render(): void {
     const current = this.hooks.current();
     const chips = current ? teamChips(current.task, current.agents, current.order, this.hooks.onScreen(), this.now()) : null;
-    this.element.hidden = !chips;
+    this.element.hidden = !current || (!chips && !this.hooks.watching?.());
+    this.reportsButton.hidden = !chips;
+    this.onlyLeadButton.hidden = !chips;
     this.shown = chips ?? [];
     this.taskId = current?.task.id ?? null;
     // On unless the task turned it off: work handed over with shifu tell comes back by itself (#366).

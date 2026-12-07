@@ -5,8 +5,8 @@
 //! - `actions/<YYYY-MM-DD>.jsonl`: one line per action that changed the screen, appended by the relay. Read here as a
 //!   bounded tail of the two newest days; a half-written last line or a bad line is skipped, never fatal.
 //! - `actions/shots/<name>`: the before/after screenshots those lines name. Served only by bare file name.
-//! - `control.json`: `{"v":1,"stopped","stoppedAt","stopGeneration","overlay","tokenless"}`. Stop and Resume here,
-//!   or `shifu computer stop-all` / `resume`. Fields the app does not own (`tokenless`) are kept as they are.
+//! - `control.json`: `{"v":1,"stopped","stoppedAt","stopGeneration","overlay"}`. Stop and Resume here, or
+//!   `shifu computer stop-all` / `resume`. Fields the app does not know are kept as they are.
 //! - `grants/<conversation>.json` (PR D): Stop sets `revokedAt` on each, for good.
 //!
 //! A watcher stats those files every `POLL` and pushes `computer` to the page when anything changed, the way the
@@ -143,7 +143,7 @@ pub fn read_actions(home: &Path, max: usize) -> (Vec<Value>, usize) {
 }
 
 fn default_control() -> Map<String, Value> {
-    match json!({"v": 1, "stopped": false, "stoppedAt": null, "stopGeneration": 0, "overlay": true, "tokenless": "none"}) {
+    match json!({"v": 1, "stopped": false, "stoppedAt": null, "stopGeneration": 0, "overlay": true}) {
         Value::Object(map) => map,
         _ => unreachable!(),
     }
@@ -168,8 +168,7 @@ pub fn read_control(home: &Path) -> (Map<String, Value>, Option<String>) {
     }
 }
 
-/// Changes the switch: `stopped` and `overlay` as given, the rest of the file kept (`tokenless`, a newer relay's
-/// fields). Every Stop raises `stopGeneration`, so a request that waited through Stop and Resume is still refused;
+/// Changes the switch: `stopped` and `overlay` as given, the rest of the file kept (a newer relay's fields too). Every Stop raises `stopGeneration`, so a request that waited through Stop and Resume is still refused;
 /// the first one records when. Resume clears `stoppedAt` and leaves the generation. Written whole, private, by rename.
 /// Holds `control.lock` exclusively, as the CLI does around its own read-modify-write of `control.json`, so neither
 /// writes from a stale copy: a Stop is never cleared and `stopGeneration` never goes back. Released on drop.
@@ -323,8 +322,38 @@ fn hotkey_of(app: &AppHandle) -> Hotkey {
     app.state::<HotkeyState>().0.lock().map(|h| h.clone()).unwrap_or_default()
 }
 
+/// The app menu's way into the panel (Shifu → Computer Use…), whatever happened lately.
+pub const MENU_ID: &str = "computer-watch";
+
+/// Its text: it says Stopped while Stop is on. (PR D adds waiting approval requests here.)
+pub fn menu_label(chinese: bool, stopped: bool) -> &'static str {
+    match (chinese, stopped) {
+        (true, false) => "电脑操作…",
+        (true, true) => "电脑操作（已停止）…",
+        (false, false) => "Computer Use…",
+        (false, true) => "Computer Use (Stopped)…",
+    }
+}
+
+/// Brings the app menu's item up to date with the switch.
+fn mark_menu(app: &AppHandle, stopped: bool) {
+    let Some(menu) = app.menu() else { return };
+    let Ok(items) = menu.items() else { return };
+    for item in items {
+        let Some(sub) = item.as_submenu() else { continue };
+        if let Some(found) = sub.get(MENU_ID).and_then(|i| i.as_menuitem().cloned()) {
+            if let Err(e) = found.set_text(menu_label(crate::ui_chinese(), stopped)) {
+                eprintln!("shifu-app: computer menu item: {e}");
+            }
+            return;
+        }
+    }
+}
+
 fn push(app: &AppHandle) {
-    if let Err(e) = app.emit("computer", snapshot(&home(), hotkey_of(app))) {
+    let snapshot = snapshot(&home(), hotkey_of(app));
+    mark_menu(app, snapshot.control.get("stopped").and_then(Value::as_bool).unwrap_or(false));
+    if let Err(e) = app.emit("computer", snapshot) {
         eprintln!("shifu-app: emit computer failed: {e}");
     }
 }
@@ -333,6 +362,7 @@ fn push(app: &AppHandle) {
 pub fn spawn_watcher(app: AppHandle) {
     std::thread::spawn(move || {
         let mut seen = signature(&home());
+        mark_menu(&app, read_control(&home()).0.get("stopped").and_then(Value::as_bool).unwrap_or(false));
         loop {
             std::thread::sleep(POLL);
             let now = signature(&home());
@@ -403,7 +433,9 @@ pub async fn computer_control_set(app: AppHandle, stopped: Option<bool>, overlay
         } else {
             write_control(&home, stopped, overlay, SystemTime::now())?;
         }
-        Ok(snapshot(&home, hotkey))
+        let snapshot = snapshot(&home, hotkey);
+        mark_menu(&app, snapshot.control.get("stopped").and_then(Value::as_bool).unwrap_or(false));
+        Ok(snapshot)
     }).await.map_err(|e| e.to_string())?
 }
 
@@ -483,20 +515,20 @@ mod tests {
         let missing = std::env::temp_dir().join("shifu-watch-no-such-home");
         assert_eq!(read_actions(&missing, 10), (Vec::new(), 0));
         let (control, error) = read_control(&missing);
-        assert_eq!(Value::Object(control), json!({"v":1,"stopped":false,"stoppedAt":null,"stopGeneration":0,"overlay":true,"tokenless":"none"}));
+        assert_eq!(Value::Object(control), json!({"v":1,"stopped":false,"stoppedAt":null,"stopGeneration":0,"overlay":true}));
         assert_eq!(error, None);
     }
 
     #[test]
     fn stop_and_resume_rewrite_the_switch_keeping_other_fields() {
         let home = Home::new("control");
-        home.write("control.json", r#"{"v":1,"stopped":false,"stoppedAt":null,"stopGeneration":4,"overlay":true,"tokenless":"read-only","future":7}"#);
+        home.write("control.json", r#"{"v":1,"stopped":false,"stoppedAt":null,"stopGeneration":4,"overlay":true,"policy":"read-only","future":7}"#);
         let now = UNIX_EPOCH + AT;
         write_control(&home.0, Some(true), None, now).unwrap();
         let (control, error) = read_control(&home.0);
         assert_eq!(error, None);
         assert_eq!(Value::Object(control), json!({"v":1,"stopped":true,"stoppedAt":"2026-12-07T10:04:05Z","stopGeneration":5,
-            "overlay":true,"tokenless":"read-only","future":7}));
+            "overlay":true,"policy":"read-only","future":7}));
         // Stopping again raises the generation and keeps the first time.
         write_control(&home.0, Some(true), Some(false), now + Duration::from_secs(60)).unwrap();
         let control = read_control(&home.0).0;
@@ -504,7 +536,7 @@ mod tests {
         // Resume: not stopped, the generation stays, the fields the app does not own stay.
         write_control(&home.0, Some(false), None, now).unwrap();
         let control = read_control(&home.0).0;
-        assert_eq!((&control["stopped"], &control["stoppedAt"], &control["stopGeneration"], &control["tokenless"], &control["future"]),
+        assert_eq!((&control["stopped"], &control["stoppedAt"], &control["stopGeneration"], &control["policy"], &control["future"]),
             (&json!(false), &Value::Null, &json!(6), &json!("read-only"), &json!(7)));
         // The overlay switch alone changes nothing else.
         write_control(&home.0, None, Some(true), now).unwrap();
@@ -617,6 +649,13 @@ mod tests {
         let source = include_str!("computerwatch.rs");
         let body = &source[source.find("pub fn home()").unwrap()..source.find("/// The user's home folder").unwrap()];
         assert!(!body.contains("var_os") && !body.contains("env::var"), "{body}");
+    }
+
+    #[test]
+    fn the_menu_item_says_when_computer_use_is_stopped() {
+        assert_eq!(menu_label(false, false), "Computer Use…");
+        assert_eq!(menu_label(false, true), "Computer Use (Stopped)…");
+        assert_eq!(menu_label(true, true), "电脑操作（已停止）…");
     }
 
     #[test]

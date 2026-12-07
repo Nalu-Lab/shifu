@@ -1,0 +1,321 @@
+// Run with SHIFU_TEST_CONNECTOR. Computer use, the watch view (docs/design/computer-use.md, PR E): while a
+// conversation of the task on screen acts on the Mac, a chip with a glowing orb in the team bar; its panel shows the
+// record (newest first, by conversation, before/after screenshots), Stop and Resume, the agent-cursor switch, the
+// hotkey's state and an empty place for approvals. The real main.ts in a headless browser, against a small backend
+// that serves tests/fixtures/computer-actions.jsonl. SHIFU_SHOTS=<dir> saves pictures, in the dark and light themes.
+import { readFileSync } from "node:fs";
+import { createRequire } from "node:module";
+import { expect, it } from "vitest";
+import { createServer } from "vite";
+
+const connector = process.env.SHIFU_TEST_CONNECTOR;
+const fixture = readFileSync(new URL("./fixtures/computer-actions.jsonl", import.meta.url), "utf8");
+
+async function appServer() {
+  const unusedCrypto = "\0computer-watch-unused-crypto";
+  return createServer({
+    configFile: false, server: { host: "127.0.0.1", port: 0, hmr: false }, logLevel: "error",
+    plugins: [{
+      name: "computer-watch-unused-crypto",
+      resolveId(id) { if (id.endsWith("/crypto/pkg/shifu_channel.js")) return unusedCrypto; },
+      load(id) {
+        if (id === unusedCrypto) return 'export default function init() { throw Error("Unexpected remote connection"); } export class Channel {}';
+      },
+    }],
+  });
+}
+
+const agentView = (name, title, status = "running", kind = "claude") => ({ name, kind, cwd: "/w/mine", dir_name: "w", branch: null, title,
+  status, status_since: Math.floor(Date.now() / 1000) - 240, last_message: null, exited: status === "exited" });
+const task = (id, name, created, agents) => ({ id, project: "/w/mine", name, auto_name: false, created_at: created, agents });
+const clis = { agents: ["claude", "codex", "kimi"].map((kind) => ({ kind, name: kind, path: "/bin/" + kind, install_url: "https://example.com" })), tmux: "/bin/tmux", shell_read: true };
+const release = task("t-release", "Ship the release", 1, ["claude-r", "codex-r"]);
+const solo = task("t-solo", "Tidy the downloads", 3, ["kimi-s"]);
+const agents = () => [agentView("claude-r", "Release notes"), agentView("codex-r", "Merge the PR", "running", "codex"), agentView("kimi-s", "Downloads", "running", "kimi")];
+
+/** The fixture's lines, moved so its last action happened `agoMs` before the page loads; the backend sends the lines
+ *  that parse, as computerwatch.rs does, and counts the one that does not. */
+function record(agoMs, keep = () => true) {
+  const parsed = fixture.split("\n").filter(Boolean).flatMap((l) => { try { return [JSON.parse(l)]; } catch { return []; } }).filter(keep);
+  const last = Math.max(...parsed.map((l) => Date.parse(l.at)));
+  const shift = Date.now() - agoMs - last;
+  return parsed.map((l) => ({ ...l, at: new Date(Date.parse(l.at) + shift).toISOString() }));
+}
+
+const LIGHT = { bg: "#f6f5f2", text: "#26272b", accent: "#2f6fd6" };
+
+/** Loads main.ts against a backend whose computer use is `computer` (actions, control, hotkey). */
+async function start(browser, server, { computer, theme, reducedMotion = "no-preference", current = "t-release" }) {
+  const context = await browser.newContext({ viewport: { width: 1280, height: 780 }, deviceScaleFactor: 2, reducedMotion });
+  const page = await context.newPage();
+  page.on("pageerror", (e) => console.error("page error:", e.message));
+  await page.route("**/computer-watch-fixture", route => route.fulfill({ contentType: "text/html", body: '<div id="app"></div>' }));
+  await page.goto(server.resolvedUrls.local[0] + "computer-watch-fixture");
+  if (theme) await page.evaluate((t) => localStorage.setItem("shifu.theme", JSON.stringify(t)), theme);
+  await page.evaluate(`(async () => {
+    const state = ${JSON.stringify({ agents: agents(), file: { current, tasks: [release, solo] }, computer })};
+    window.__state = state;
+    window.__calls = {};
+    const copy = (v) => JSON.parse(JSON.stringify(v));
+    let seq = 0;
+    const snapshot = () => copy({ skipped: 1, controlError: null, ...state.computer });
+    /** A stand-in screenshot: a window of an app, drawn here. */
+    const shot = async (name) => {
+      if (name.startsWith("c1")) throw "no such screenshot";
+      const c = new OffscreenCanvas(640, 400);
+      const g = c.getContext("2d");
+      const after = name.includes("after");
+      const safari = name.startsWith("b2");
+      g.fillStyle = "#ececec"; g.fillRect(0, 0, 640, 400);
+      g.fillStyle = "#dcdcdc"; g.fillRect(0, 0, 640, 38);
+      ["#ff5f57", "#febc2e", "#28c840"].forEach((col, i) => { g.fillStyle = col; g.beginPath(); g.arc(20 + i * 20, 19, 6, 0, 7); g.fill(); });
+      g.fillStyle = "#fff"; g.fillRect(safari ? 0 : 20, 52, safari ? 640 : 600, 340);
+      if (safari) {
+        g.fillStyle = "#f6f8fa"; g.fillRect(0, 52, 640, 50);
+        g.fillStyle = "#1f2328"; g.font = "bold 20px sans-serif"; g.fillText("Release 0.4.19 #412", 24, 84);
+        for (let i = 0; i < 5; i++) { g.fillStyle = "#d0d7de"; g.fillRect(24, 130 + i * 30, 380 - i * 40, 10); }
+        g.fillStyle = after ? "#8250df" : "#1f883d"; g.fillRect(420, 300, 190, 44);
+        g.fillStyle = "#fff"; g.font = "bold 16px sans-serif"; g.fillText(after ? "Merged" : "Merge pull request", 440, 328);
+      } else {
+        g.fillStyle = "#222"; g.font = "16px Menlo, monospace";
+        const lines = after ? ["Release notes", "", "- Watch view for computer use", "- Stop from anywhere: ctrl-opt-cmd-.", "- Calmer team bar"] : [];
+        lines.forEach((t, i) => g.fillText(t, 44, 90 + i * 28));
+        if (!after) { g.fillStyle = "#bbb"; g.fillText("Untitled", 44, 90); }
+      }
+      return await (await c.convertToBlob({ type: "image/png" })).arrayBuffer();
+    };
+    const work = (cmd, args) => {
+      switch (cmd) {
+        case "agents_list": return { seq: ++seq, agents: copy(state.agents) };
+        case "tasks_load": return copy(state.file);
+        case "layout_load": return null;
+        case "task_set_current": state.file.current = args.id; return copy(state.file);
+        case "term_attach": return { "claude-r": 1, "codex-r": 2, "kimi-s": 3 }[args.name] ?? 9;
+        case "computer_watch_get": return snapshot();
+        case "computer_control_set": {
+          const c = state.computer.control;
+          if (args.stopped === true) { if (!c.stopped) c.stoppedAt = new Date().toISOString(); c.stopped = true; c.stopGeneration += 1; }
+          if (args.stopped === false) { c.stopped = false; c.stoppedAt = null; }
+          if (typeof args.overlay === "boolean") c.overlay = args.overlay;
+          return snapshot();
+        }
+        case "computer_shot": return shot(args.name);
+        case "resources_get": return { agents: [], shifu: { app: 0, web: 0, tmux: 0, cpu: 0 }, strays: [], host_total: 16e9, host_used_percent: 40, pressure: 1, swap_used: 0, swap_total: 0, warn: false };
+        case "pm_dir": return "/h/pm";
+        case "daily_dir": return "/h/daily";
+        case "bots_dir": return "/h/bots";
+        case "roles_get": return { shown: [], present: [] };
+        case "recent_dirs": return [];
+        case "projects_scan": return { projects: [], protected_left: [], partial: false };
+        case "permissions_get": return "own";
+        case "permissions_chosen": return true;
+        case "clis_detect": return ${JSON.stringify(clis)};
+        case "language_get": return "en";
+        case "ui_chinese": return false;
+        case "guide_done_get": return true;
+        case "fullscreen_inset": return { fullscreen: false, top: 0 };
+        case "limits_get": return { antigravity: { groups: [], updated_at: 0, error: null } };
+        case "goals_get": return { files: [], agents: {} };
+        case "task_goals_get": return {};
+        case "search_conversations": case "bot_list": case "models_list": return [];
+        default: return null;
+      }
+    };
+    const { mockIPC } = await import("/node_modules/@tauri-apps/api/mocks.js");
+    mockIPC(async (cmd, args) => {
+      (window.__calls[cmd] ??= []).push(args);
+      return work(cmd, args);
+    }, { shouldMockEvents: true });
+    window.__push = async () => (await import("/node_modules/@tauri-apps/api/event.js")).emit("computer", snapshot());
+    await import("/src/main.ts");
+  })()`);
+  await page.locator(".sidebar .new-task").waitFor({ timeout: 5000 });
+  return page;
+}
+
+function scene(name, body) {
+  it.skipIf(!connector)(name, async () => {
+    const browser = await createRequire(import.meta.url)(connector).connect();
+    const server = await appServer();
+    const pages = [];
+    try {
+      await server.listen();
+      await body(async (opts) => {
+        const page = await start(browser, server, opts);
+        pages.push(page);
+        return page;
+      });
+    } finally {
+      for (const page of pages) await page.context().close();
+      await browser.close();
+      await server.close();
+    }
+  }, 40000);
+}
+
+const shots = process.env.SHIFU_SHOTS;
+const shot = async (page, name, clip) => { if (shots) await page.screenshot({ path: `${shots}/${name}.png`, ...(clip ? { clip } : {}) }); };
+const computer = (overrides = {}) => ({
+  actions: record(800),
+  control: { v: 1, stopped: false, stoppedAt: null, stopGeneration: 0, overlay: true },
+  hotkey: { registered: true, error: null },
+  ...overrides,
+});
+const chip = (page) => page.locator(".watch-chip");
+const panel = (page) => page.locator(".watch-panel");
+/** Whether anything is drawn on a canvas. */
+const inked = (page, selector) => page.evaluate((s) => {
+  const c = document.querySelector(s);
+  if (!c || !c.width) return 0;
+  const d = c.getContext("2d").getImageData(0, 0, c.width, c.height).data;
+  let sum = 0;
+  for (let i = 3; i < d.length; i += 4) sum += d[i];
+  return sum;
+}, selector);
+/** The area around the team bar, and the panel, for the pictures. */
+const barClip = { x: 300, y: 0, width: 980, height: 64 };
+
+for (const [tone, theme] of [["dark", undefined], ["light", LIGHT]]) {
+  scene(`(${tone}) an acting conversation lights the chip; its panel shows the record by conversation, newest first`, async (open) => {
+    const page = await open({ computer: computer(), theme });
+    await expect.poll(() => chip(page).isVisible()).toBe(true);
+    expect(await chip(page).locator(".watch-chip-name").textContent()).toBe("Release notes +1");
+    expect(await chip(page).locator(".watch-chip-app").textContent()).toBe("TextEdit");
+    expect(await chip(page).getAttribute("data-state")).toBe("acting");
+    // The orb gives off motes, drawn at the screen's density.
+    await expect.poll(() => inked(page, ".watch-chip .watch-motes"), { timeout: 3000 }).toBeGreaterThan(0);
+    expect(await page.evaluate(() => { const c = document.querySelector(".watch-chip .watch-motes"); return c.width / c.clientWidth; })).toBe(2);
+    await page.waitForTimeout(700);
+    await shot(page, `watch-${tone}-1-chip`, barClip);
+
+    await chip(page).click();
+    await expect.poll(() => panel(page).isVisible()).toBe(true);
+    expect(await page.locator(".watch-group-name").allTextContents()).toEqual(["Release notes", "Downloads", "Merge the PR"]);
+    const first = page.locator(".watch-group").first();
+    expect(await first.locator(".watch-what").allTextContents()).toEqual(["press ⌘S", "type 42 characters", 'click "New Document"']);
+    expect(await first.locator(".watch-badge").allTextContents()).toEqual(["Refused", "Unverified", "Verified"]);
+    expect(await page.locator(".watch-item.o-refused").count()).toBe(2);
+    expect(await page.locator(".watch-item.o-failed .watch-error").textContent()).toBe("timeout");
+    expect(await page.locator(".watch-skipped").textContent()).toBe("2 unreadable lines skipped");
+    // Approvals come with PR D: the place is there, and empty.
+    expect(await page.locator('.watch-approvals[data-slot="approvals"] .watch-approvals-empty').textContent()).toBe("No requests waiting for you");
+    expect(await page.locator(".watch-approvals .watch-card").count()).toBe(0);
+    expect(await page.locator(".watch-hotkey").textContent()).toBe("Press ⌃⌥⌘. in any app to stop them all, even with Shifu in the background");
+    expect(await page.locator(".watch-switch").getAttribute("aria-checked")).toBe("true");
+    // Screenshots load as they come into view; a missing one says so.
+    await expect.poll(() => page.locator(".watch-thumb.loaded").count(), { timeout: 5000 }).toBe(4);
+    await expect.poll(() => page.locator(".watch-thumb.missing").count()).toBe(1);
+    expect(await page.evaluate("window.__calls.computer_shot.map((c) => c.name).sort()")).toEqual(
+      ["a1-after.png", "a1-before.png", "b2-after.png", "b2-before.png", "c1-before.png"]);
+    await page.waitForTimeout(600);
+    await shot(page, `watch-${tone}-2-panel`);
+
+    // A new action arrives at the top of its conversation.
+    await page.evaluate(() => {
+      window.__state.computer.actions.push({ v: 1, id: "a4", at: new Date().toISOString(), conversation: "claude-r", task: "t-release",
+        app: "TextEdit", kind: "click", summary: 'click "Save"', ok: true, verification: { state: "verified" }, before: null, after: null, error: null });
+      return window.__push();
+    });
+    await expect.poll(() => first.locator(".watch-what").first().textContent()).toBe('click "Save"');
+    expect(await first.locator(".watch-item").first().getAttribute("class")).toContain("arrived");
+
+    // A screenshot opens large, and Escape closes it, then the panel.
+    await page.locator(".watch-thumb.loaded").first().click();
+    await expect.poll(() => page.locator(".watch-lightbox").isVisible()).toBe(true);
+    await page.waitForTimeout(300);
+    await shot(page, `watch-${tone}-3-zoom`);
+    await page.keyboard.press("Escape");
+    await expect.poll(() => page.locator(".watch-lightbox").isVisible()).toBe(false);
+    await page.locator(".watch-stop").focus();
+    await page.keyboard.press("Escape");
+    await expect.poll(() => panel(page).isVisible()).toBe(false);
+  });
+
+  scene(`(${tone}) Stop draws in a burst, greys the chip until Resume, and says the tasks ask again`, async (open) => {
+    const page = await open({ computer: computer(), theme });
+    await chip(page).click();
+    await expect.poll(() => panel(page).isVisible()).toBe(true);
+    await page.waitForTimeout(400);
+    await page.locator(".watch-stop").click();
+    // Mid-burst: motes on the button's canvas.
+    await page.waitForTimeout(240);
+    expect(await inked(page, ".watch-burst")).toBeGreaterThan(0);
+    // The button turns to Resume once the burst has landed.
+    expect(await page.locator(".watch-stop-label").textContent()).toBe("Stop all agents");
+    await shot(page, `watch-${tone}-4-stop-burst`, { x: 860, y: 0, width: 420, height: 260 });
+    expect(await page.evaluate("window.__calls.computer_control_set")).toEqual([{ stopped: true }]);
+    await expect.poll(() => page.locator(".watch-stop-label").textContent()).toBe("Resume computer use");
+    expect(await page.locator(".watch-stop-note").textContent()).toContain("each task has to ask again");
+    expect(await chip(page).getAttribute("data-state")).toBe("stopped");
+    expect(await chip(page).locator(".watch-chip-name").textContent()).toBe("Computer use stopped");
+    expect(await page.evaluate("window.__state.computer.control.stopGeneration")).toBe(1);
+    await page.waitForTimeout(900);
+    expect(await inked(page, ".watch-burst")).toBe(0);
+    await shot(page, `watch-${tone}-5-stopped`);
+    // Stopped shows whatever task is on screen, a task of one conversation too, and long after the last action.
+    await page.locator('.task[data-task-id="t-solo"] .row-task').click();
+    await expect.poll(() => chip(page).isVisible()).toBe(true);
+    await expect.poll(() => page.locator(".team-bar").isVisible()).toBe(true);
+    expect(await page.locator(".team-reports").isVisible()).toBe(false);
+    await shot(page, `watch-${tone}-6-stopped-chip`, barClip);
+    // Resume: the person's, here; the chip goes once nothing acts.
+    await page.locator(".watch-stop").click();
+    await expect.poll(() => page.locator(".watch-stop-label").textContent()).toBe("Stop all agents");
+    expect(await page.locator(".watch-stop-note").textContent()).toBe("Resumed. Earlier permissions stay withdrawn; each task has to ask again.");
+    expect(await page.evaluate("window.__calls.computer_control_set")).toEqual([{ stopped: true }, { stopped: false }]);
+    await expect.poll(() => chip(page).isVisible(), { timeout: 8000 }).toBe(false);
+  });
+}
+
+scene("the chip goes after a few quiet seconds, and only the task on screen lights it", async (open) => {
+  const page = await open({ computer: computer() });
+  await expect.poll(() => chip(page).isVisible()).toBe(true);
+  const shown = Date.now();
+  await expect.poll(() => chip(page).isVisible(), { timeout: 7000 }).toBe(false);
+  expect(Date.now() - shown).toBeGreaterThan(2500);
+  // kimi-s acted in another task: not this one's chip.
+  const other = await open({ computer: computer({ actions: record(800, (a) => a.conversation === "kimi-s") }) });
+  await other.waitForTimeout(600);
+  expect(await chip(other).isVisible()).toBe(false);
+  await other.locator('.task[data-task-id="t-solo"] .row-task').click();
+  await expect.poll(() => chip(other).isVisible()).toBe(true);
+  expect(await chip(other).locator(".watch-chip-name").textContent()).toBe("Downloads");
+});
+
+scene("the switch writes overlay; a hotkey that could not be registered is said so", async (open) => {
+  const page = await open({ computer: computer({ hotkey: { registered: false, error: "HotKey already registered" } }) });
+  await page.evaluate(`import("/node_modules/@tauri-apps/api/event.js").then(({ emit }) => emit("menu", "computer-watch"))`);
+  await expect.poll(() => panel(page).isVisible()).toBe(true);
+  expect(await page.locator(".watch-hotkey").textContent()).toBe("The ⌃⌥⌘. hotkey is unavailable: HotKey already registered; use the button above");
+  expect(await page.locator(".watch-stop-keys").isVisible()).toBe(false);
+  await page.locator(".watch-switch").click();
+  await expect.poll(() => page.locator(".watch-switch").getAttribute("aria-checked")).toBe("false");
+  expect(await page.evaluate("window.__calls.computer_control_set")).toEqual([{ overlay: false }]);
+  expect(await page.evaluate("window.__state.computer.control")).toMatchObject({ overlay: false, stopped: false });
+  await shot(page, "watch-dark-7-hotkey-unavailable");
+});
+
+scene("the task menu always offers Computer Use, marked while Stop is on", async (open) => {
+  const page = await open({ computer: computer({ actions: [], control: { v: 1, stopped: true, stoppedAt: new Date().toISOString(), stopGeneration: 2, overlay: true } }) });
+  await page.locator('.task[data-task-id="t-release"] .task-row').first().click({ button: "right" });
+  const item = page.locator(".ctx-menu .popup-item", { hasText: "Computer Use…" });
+  await expect.poll(() => item.isVisible()).toBe(true);
+  expect(await item.locator(".popup-badge").textContent()).toBe("Stopped");
+  await shot(page, "watch-dark-8-task-menu");
+  await item.click();
+  await expect.poll(() => panel(page).isVisible()).toBe(true);
+  expect(await page.locator(".watch-empty").textContent()).toContain("Nothing yet");
+  expect(await page.locator(".watch-head-state").textContent()).toMatch(/^Stopped at /);
+});
+
+scene("under reduced motion nothing moves: no motes, no burst", async (open) => {
+  const page = await open({ computer: computer(), reducedMotion: "reduce" });
+  await expect.poll(() => chip(page).isVisible()).toBe(true);
+  await page.waitForTimeout(800);
+  expect(await inked(page, ".watch-chip .watch-motes")).toBe(0);
+  await chip(page).click();
+  await page.locator(".watch-stop").click();
+  await page.waitForTimeout(200);
+  expect(await inked(page, ".watch-burst")).toBe(0);
+  await expect.poll(() => page.locator(".watch-stop-label").textContent()).toBe("Resume computer use");
+});

@@ -138,6 +138,7 @@ function loadPinnedTasks(storage: Pick<Storage, "getItem">): string[] {
 import { type Place, Workspace } from "./workspace";
 import type { DockviewGroupPanel } from "dockview";
 import { TeamBar } from "./teambar";
+import { ComputerWatch } from "./computerwatch";
 import { AgentDrawer } from "./drawer";
 import { pauseAnimationsWhileHidden } from "./visibility";
 
@@ -646,6 +647,12 @@ async function main() {
     renameTask: (id, name) => void taskRename(id, name).then(syncTasks).catch(reportError),
     revealPath: (path) => void pathReveal(path).catch(reportError),
     deleteTask: (id) => void deleteTask(id),
+    openComputer: (id) => {
+      hideProgress();
+      if (getCurrentId() !== id) void openSidebarTask(id).catch(reportError);
+      watch.open();
+    },
+    computerBadge: () => watch.badge(),
     requestNewTask,
     // The progress page is a request for the view too: a launch that finishes later does not close it.
     showProgress: () => {
@@ -897,6 +904,20 @@ async function main() {
     },
   });
   const reportOnScreen = onScreenReporter((names) => void onScreenSet(names).catch(reportError));
+  // Computer use (docs/design/computer-use.md, PR E): who acts on this Mac, the record, and Stop. Its chip sits in
+  // the team bar, its panel over the right of the task area.
+  const watch = new ComputerWatch({
+    currentTask: () => {
+      const task = getCurrentTask();
+      return task && workspace.shown === task.id ? { id: task.id, agents: task.agents } : null;
+    },
+    label: (name) => {
+      const agent = findAgent(name);
+      return agent ? agentLabel(agent) : name;
+    },
+    chipChanged: () => teamBar.render(),
+    report: reportError,
+  });
   // Glass walls (#364): the task on screen's conversations, the lead first, each one look away.
   const teamBar = new TeamBar({
     current: () => {
@@ -922,7 +943,9 @@ async function main() {
       } else drawer.show(name, true);
     },
     drawerShowing: () => drawer.showing,
+    watching: () => watch.chipShown,
   });
+  teamBar.watchSlot.append(watch.chip);
   dock.prepend(teamBar.element);
   teamBar.element.after(teamBar.asks);
   // One window per task (#369): the task's other conversations open here, over the lead's window.
@@ -958,6 +981,7 @@ async function main() {
     return drawer.showing && !names.includes(drawer.showing) ? [...names, drawer.showing] : names;
   }
   dockArea.append(drawer.element);
+  dockArea.append(watch.panel);
   // A click or the keyboard landing anywhere in the dock outside the drawer (a tab header, the visible part of the
   // terminal under it) chooses that window: the drawer goes, and that one is looked at and typed into.
   const leaveDrawer = (e: Event) => {
@@ -973,8 +997,12 @@ async function main() {
   }
   subscribe(() => teamBar.render());
   subscribe(() => drawer.render());
+  subscribe(() => watch.render());
+  void watch.start().catch(reportError);
   workspace.watchOnScreen(() => {
     reportOnScreen(onScreenNow());
+    // The task on screen may be another one now: its chip says who of it acts.
+    watch.render();
     teamBar.render();
   });
 
@@ -1099,6 +1127,7 @@ async function main() {
     else if (payload === "split-down") split("below");
     else if (payload === "split-right") split("right");
     else if (payload === "sidebar") sideToggle.click();
+    else if (payload === "computer-watch") watch.open();
     else if (payload === "font-bigger") stepTerminal(1);
     else if (payload === "font-smaller") stepTerminal(-1);
     else if (payload === "font-default") stepTerminal(0);

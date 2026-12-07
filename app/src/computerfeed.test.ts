@@ -1,0 +1,101 @@
+import { describe, expect, it } from "vitest";
+import fixture from "../tests/fixtures/computer-actions.jsonl?raw";
+import { ACTIVE_MS, actingNow, groupByConversation, parseTime, toAction, toActions, toControl } from "./computerfeed";
+
+/** The fixture as the backend hands it over: lines that parse as JSON, as they are (computerwatch.rs `tail`). */
+const lines = fixture.split("\n").filter(Boolean).flatMap((line) => {
+  try { return [JSON.parse(line) as unknown]; } catch { return []; }
+});
+const at = (iso: string) => Date.parse(iso);
+const release = { id: "t-release", agents: ["claude-r", "codex-r"] };
+
+describe("the action record", () => {
+  it("reads every action line and drops what is not one", () => {
+    const { actions, dropped } = toActions(lines);
+    expect(actions.map((a) => a.id)).toEqual(["a1", "a2", "b1", "b2", "c1", "a3"]);
+    // The v2 line; the unparsable one never reaches the page (the backend counts it).
+    expect(dropped).toBe(1);
+    expect(toAction(null)).toBeNull();
+    expect(toAction([1])).toBeNull();
+    expect(toAction({ v: 1, at: "2026-12-07T10:00:00Z" })).toBeNull();
+    expect(toAction({ v: 1, conversation: "x", at: "not a time" })).toBeNull();
+  });
+
+  it("tells verified, done, failed and refused apart", () => {
+    const byId = Object.fromEntries(toActions(lines).actions.map((a) => [a.id, a]));
+    expect(byId.a1.outcome).toBe("verified");
+    expect(byId.a2).toMatchObject({ outcome: "done", verification: "unverified" });
+    expect(byId.b1).toMatchObject({ outcome: "refused", error: "blocked_app" });
+    expect(byId.a3).toMatchObject({ outcome: "refused", error: "computer_stopped" });
+    expect(byId.c1).toMatchObject({ outcome: "failed", error: "timeout", before: "c1-before.png", after: null });
+    expect(byId.b2).toMatchObject({ outcome: "verified", before: "b2-before.png", after: "b2-after.png" });
+  });
+
+  it("keeps only plain screenshot names", () => {
+    const base = { v: 1, conversation: "c", at: 1 };
+    expect(toAction({ ...base, before: "../secret.png", after: "/etc/x.png" })).toMatchObject({ before: null, after: null });
+    expect(toAction({ ...base, before: ".hidden.png", after: "shot.gif" })).toMatchObject({ before: null, after: null });
+    expect(toAction({ ...base, before: "ok_1-a.PNG", after: "b.jpeg" })).toMatchObject({ before: "ok_1-a.PNG", after: "b.jpeg" });
+  });
+
+  it("reads times as ISO text, seconds or milliseconds", () => {
+    expect(parseTime("2026-12-07T10:00:00Z")).toBe(at("2026-12-07T10:00:00Z"));
+    expect(parseTime(1796637600)).toBe(1796637600000);
+    expect(parseTime(1796637600000)).toBe(1796637600000);
+    expect(parseTime("1796637600")).toBe(1796637600000);
+    expect([parseTime(null), parseTime(""), parseTime(-5), parseTime("soon")]).toEqual([null, null, null, null]);
+  });
+
+  it("keeps the last line of a repeated id", () => {
+    const { actions } = toActions([{ v: 1, id: "x", conversation: "c", at: 1, ok: false }, { v: 1, id: "x", conversation: "c", at: 2, ok: true }]);
+    expect(actions).toHaveLength(1);
+    expect(actions[0].ok).toBe(true);
+  });
+
+  it("groups by conversation, the latest to act first, each newest first", () => {
+    const groups = groupByConversation(toActions(lines).actions);
+    expect(groups.map((g) => g.conversation)).toEqual(["claude-r", "kimi-s", "codex-r"]);
+    expect(groups[0].actions.map((a) => a.id)).toEqual(["a3", "a2", "a1"]);
+    expect(groups[2].actions.map((a) => a.id)).toEqual(["b2", "b1"]);
+  });
+});
+
+describe("who is acting now", () => {
+  const { actions } = toActions(lines);
+
+  it("is the task's newest action within the last few seconds", () => {
+    const now = at("2026-12-07T10:00:13Z");
+    const acting = actingNow(actions, release, now)!;
+    expect(acting.latest.id).toBe("a3");
+    expect(acting.conversations).toBe(2);
+    expect(acting.until).toBe(at("2026-12-07T10:00:12Z") + ACTIVE_MS);
+    // kimi-s acted later than codex-r but belongs to another task.
+    expect(actingNow(actions, { id: "t-solo", agents: ["kimi-s"] }, now)!.latest.id).toBe("c1");
+  });
+
+  it("ends once the task has been quiet for the window", () => {
+    expect(actingNow(actions, release, at("2026-12-07T10:00:12Z") + ACTIVE_MS)).toBeNull();
+    expect(actingNow(actions, release, at("2026-12-07T10:00:12Z") + ACTIVE_MS - 1)).not.toBeNull();
+    expect(actingNow(actions, null, at("2026-12-07T10:00:13Z"))).toBeNull();
+  });
+
+  it("counts a conversation of the task even when the line names no task", () => {
+    const loose = toActions([{ v: 1, id: "z", conversation: "codex-r", at: "2026-12-07T10:00:20Z" }]).actions;
+    expect(actingNow(loose, release, at("2026-12-07T10:00:21Z"))?.latest.id).toBe("z");
+  });
+
+  it("forgives a clock a little behind the relay's", () => {
+    expect(actingNow(actions, release, at("2026-12-07T10:00:10Z"))?.latest.id).toBe("a3");
+  });
+});
+
+describe("the switch", () => {
+  it("reads control.json with the relay's defaults", () => {
+    expect(toControl({ v: 1, stopped: true, stoppedAt: "2026-12-07T10:04:05Z", stopGeneration: 3, overlay: false })).toEqual({
+      stopped: true, stoppedAt: at("2026-12-07T10:04:05Z"), overlay: false,
+    });
+    expect(toControl({})).toEqual({ stopped: false, stoppedAt: null, overlay: true });
+    expect(toControl(null)).toEqual({ stopped: false, stoppedAt: null, overlay: true });
+    expect(toControl({ stopped: "yes" }).stopped).toBe(false);
+  });
+});

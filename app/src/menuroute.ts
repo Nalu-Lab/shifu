@@ -2,8 +2,8 @@
  *  remote controller, which keeps the menu's workspace shortcuts away from the hidden local workspace while it is
  *  in front (remotecontrol.ts), must not swallow them. Then the remote controller, then the local workspace. Help →
  *  Welcome Guide is about this Mac's Shifu wherever the user is: the remote controller steps aside and the local
- *  workspace shows it (#313). */
-export const LOCAL_ALWAYS: readonly string[] = ["welcome-guide"];
+ *  workspace shows it (#313). So is View → Computer Use Activity: it is about what agents do on this Mac. */
+export const LOCAL_ALWAYS: readonly string[] = ["welcome-guide", "computer-watch"];
 
 export function routeMenu(
   payload: string,

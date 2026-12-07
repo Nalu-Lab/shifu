@@ -864,6 +864,8 @@ fn build_menu(app: &AppHandle) -> tauri::Result<Menu<tauri::Wry>> {
         .item(&item("appearance", tr("外观…", "Appearance…"), "CmdOrCtrl+,")?)
         .item(&language::submenu(app, chinese)?)
         .item(&MenuItemBuilder::with_id("setup-check", tr("准备情况…", "Setup Checklist…")).build(app)?)
+        // Always there, whether or not an agent acted lately; it says so while Stop is on (computerwatch.rs).
+        .item(&MenuItemBuilder::with_id(computerwatch::MENU_ID, computerwatch::menu_label(chinese, false)).build(app)?)
         .separator()
         .hide()
         .hide_others()
@@ -892,7 +894,6 @@ fn build_menu(app: &AppHandle) -> tauri::Result<Menu<tauri::Wry>> {
     let view_menu = SubmenuBuilder::new(app, tr("显示", "View"))
         .item(&item("search", tr("搜索对话", "Search Conversations"), "CmdOrCtrl+K")?)
         .item(&item("sidebar", tr("显示或隐藏侧栏", "Show or Hide Sidebar"), "CmdOrCtrl+B")?)
-        .item(&MenuItemBuilder::with_id("computer-watch", tr("电脑操作记录…", "Computer Use Activity…")).build(app)?)
         .separator()
         .item(&item("font-bigger", tr("终端字号放大", "Bigger Terminal Text"), "CmdOrCtrl+=")?)
         .item(&item("font-smaller", tr("终端字号缩小", "Smaller Terminal Text"), "CmdOrCtrl+-")?)
