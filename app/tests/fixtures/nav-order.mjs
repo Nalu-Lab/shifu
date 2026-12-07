@@ -26,6 +26,17 @@ const agentView = (name, title, cwd = "/w/mine") => ({ name, kind: "claude", cwd
 const task = (id, name, created, agents = [], project = "/w/mine") => ({ id, project, name, auto_name: false, created_at: created, agents });
 const clis = { agents: [{ kind: "claude", name: "Claude", path: "/bin/claude", install_url: "https://example.com" }], tmux: "/bin/tmux", shell_read: true };
 
+/** A layout as a returning user has it: every conversation of a task of several in one group, the last in front (as opening them all used to leave it).
+ *  Since #369 a task with no saved layout opens on its lead alone; these scenes are about tabs, so they start where
+ *  every tab is open. */
+const tabsLayout = (names) => JSON.stringify({
+  grid: { root: { type: "branch", data: [{ type: "leaf", data: { views: names, activeView: names[names.length - 1], id: "1" }, size: 1000 }], size: 800 },
+    width: 1000, height: 800, orientation: "HORIZONTAL" },
+  panels: Object.fromEntries(names.map((n) => [n, { id: n, contentComponent: "terminal", tabComponent: "agent", params: { agent: n }, title: n, renderer: "always" }])),
+  activeGroup: "1",
+});
+const allTabs = (state) => Object.fromEntries((state.file?.tasks ?? []).filter((t) => (t.agents ?? []).length > 1).map((t) => [t.id, tabsLayout(t.agents)]));
+
 /** Loads main.ts with a backend that keeps `state` like the native one: the task list, the agents (their lists
  *  numbered in the order they are read), the saved layouts and the saved current task.
  *
@@ -37,7 +48,7 @@ async function start(browser, server, state) {
   await page.route("**/nav-fixture", route => route.fulfill({ contentType: "text/html", body: '<div id="app"></div>' }));
   await page.goto(server.resolvedUrls.local[0] + "nav-fixture");
   await page.evaluate(`(async () => {
-    const state = ${JSON.stringify({ roles: { shown: [], present: [] }, recent: [], clis, agents: [], layouts: {}, ...state })};
+    const state = ${JSON.stringify({ roles: { shown: [], present: [] }, recent: [], clis, agents: [], layouts: allTabs(state), ...state })};
     window.__state = state;
     window.__calls = {};
     const copy = (v) => JSON.parse(JSON.stringify(v));

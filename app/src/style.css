@@ -1888,6 +1888,107 @@ body.fullscreen.side-hidden .team-bar {
   display: none;
 }
 
+/* One window per task (#369): what another conversation waits for, in the lead's window. */
+.team-asks {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 4px 8px;
+  border-bottom: 1px solid var(--line);
+  background: var(--bg-hover);
+  font-size: 12px;
+}
+
+.team-asks[hidden] {
+  display: none;
+}
+
+.team-ask-text {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.team-ask-answer {
+  flex: none;
+  padding: 2px 10px;
+  border: 1px solid var(--line-strong);
+  border-radius: var(--radius);
+  background: var(--bg-active);
+  color: var(--text);
+  font: inherit;
+  cursor: pointer;
+}
+
+/* The task's other conversations open here, over the lead's window, instead of in tabs (#369). */
+.agent-drawer {
+  position: absolute;
+  top: 0;
+  right: 0;
+  bottom: 0;
+  z-index: 8;
+  width: min(62%, 820px);
+  display: flex;
+  flex-direction: column;
+  border-left: 1px solid var(--line-strong);
+  background: var(--bg);
+  box-shadow: -8px 0 24px var(--shadow);
+}
+
+.agent-drawer[hidden] {
+  display: none;
+}
+
+.agent-drawer-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 8px;
+  border-bottom: 1px solid var(--line);
+  font-size: 12px;
+}
+
+.agent-drawer-name {
+  font-weight: 600;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.agent-drawer-state {
+  flex: 1;
+  min-width: 0;
+  color: var(--text-2);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.agent-drawer-tab,
+.agent-drawer-close {
+  flex: none;
+  padding: 2px 8px;
+  border: 1px solid var(--line-strong);
+  border-radius: var(--radius);
+  background: transparent;
+  color: var(--text-2);
+  font: inherit;
+  cursor: pointer;
+}
+
+.agent-drawer-body {
+  position: relative;
+  flex: 1;
+  min-height: 0;
+}
+
+.agent-drawer-body > .term-panel {
+  position: absolute;
+  inset: 0;
+}
+
 .team-reports {
   flex: none;
   padding: 2px 8px;

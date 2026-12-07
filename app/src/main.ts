@@ -122,7 +122,7 @@ import {
   setWindowFocused,
   subscribe,
 } from "./store";
-import { isOwnedDir, setupOnlyDirs, newTaskFolders, newTaskPreselect, ownershipKnown, leadOrder, ownTasks, taskDoor, taskOfAgent } from "./tasks";
+import { isOwnedDir, setupOnlyDirs, newTaskFolders, newTaskPreselect, ownershipKnown, leadOrder, ownTasks, taskLead, taskOfAgent } from "./tasks";
 import { loadWaitingSeen, WAITING_SEEN_KEY } from "./waitingseen";
 
 const PINNED_TASKS_KEY = "shifu.pinnedTasks";
@@ -138,6 +138,7 @@ function loadPinnedTasks(storage: Pick<Storage, "getItem">): string[] {
 import { type Place, Workspace } from "./workspace";
 import type { DockviewGroupPanel } from "dockview";
 import { TeamBar } from "./teambar";
+import { AgentDrawer } from "./drawer";
 import { pauseAnimationsWhileHidden } from "./visibility";
 
 async function main() {
@@ -301,9 +302,10 @@ async function main() {
     if (!isLatestNav(nav)) return;
     const task = getCurrentTask();
     if (task?.id !== id || workspace.shown !== id) return;
-    // One door per task (#355): it opens on a conversation that needs you, else on its lead. Opening is the user's
-    // own click, so an exited lead resumes below, as a click on its row would.
-    const door = taskDoor(task, getAgents(), getAgentOrder()[id]);
+    // One window per task (#369): it opens on its lead; what another conversation waits for shows in the lead's
+    // window (the team bar's line). Opening is the user's own click, so an exited lead resumes below, as a click on
+    // its row would.
+    const door = taskLead(task, getAgents(), getAgentOrder()[id]);
     if (door && door.name !== workspace.activeAgent()) workspace.open(door.name);
     const opened = workspace.activeAgent();
     if (opened) openedByUser(opened);
@@ -321,6 +323,13 @@ async function main() {
     }
     // Overtaken by a later request in the same task: the tab still opens, behind the one that request put in front.
     const latest = isLatestNav(nav);
+    // One window per task (#369): another conversation of a task of several, without a tab, opens in the drawer
+    // over the lead's window instead of a tab of its own.
+    const task = getCurrentTask();
+    if (latest && task && inDrawer(task, name)) {
+      drawer.show(name);
+      return;
+    }
     workspace.open(name, undefined, !latest);
     if (latest && workspace.activeAgent() === name) openedByUser(name);
   };
@@ -886,7 +895,7 @@ async function main() {
       if (!task || workspace.shown !== task.id) return null;
       return { task, agents: getAgents(), order: getAgentOrder()[task.id] };
     },
-    onScreen: () => workspace.visibleAgents(),
+    onScreen: () => onScreenNow(),
     openTabs: () => workspace.openAgents(),
     open: (name) => {
       const id = workspace.shown;
@@ -895,11 +904,45 @@ async function main() {
     onlyLead: (lead, others) => workspace.onlyLead(lead, others),
     find: findAgent,
     setQuietReports: (taskId, quiet) => void taskSetQuietReports(taskId, quiet).then(setTaskFile).catch(reportError),
+    answer: (name) => {
+      hideProgress();
+      if (workspace.api.getPanel(name)) workspace.open(name);
+      else drawer.show(name, true);
+    },
+    drawerShowing: () => drawer.showing,
   });
   dock.prepend(teamBar.element);
+  teamBar.element.after(teamBar.asks);
+  // One window per task (#369): the task's other conversations open here, over the lead's window.
+  const drawer = new AgentDrawer({
+    find: findAgent,
+    taskAgents: () => {
+      const task = getCurrentTask();
+      return task && workspace.shown === task.id ? task.agents : [];
+    },
+    openAsTab: (name) => workspace.open(name),
+    opened: openedByUser,
+    changed: () => {
+      reportOnScreen(onScreenNow());
+      teamBar.render();
+    },
+  });
+  /** The conversations on screen: the front tab of every group, and the one in the drawer. */
+  function onScreenNow(): string[] {
+    const names = workspace.visibleAgents();
+    return drawer.showing && !names.includes(drawer.showing) ? [...names, drawer.showing] : names;
+  }
+  dockArea.append(drawer.element);
+  /** Whether `name` opens in the drawer: a conversation of a task of several that is not its lead and has no tab. */
+  function inDrawer(task: NonNullable<ReturnType<typeof getCurrentTask>>, name: string): boolean {
+    const present = task.agents.filter((member) => findAgent(member));
+    const lead = taskLead(task, getAgents(), getAgentOrder()[task.id]);
+    return present.length > 1 && present.includes(name) && lead?.name !== name && !workspace.api.getPanel(name);
+  }
   subscribe(() => teamBar.render());
-  workspace.watchOnScreen((names) => {
-    reportOnScreen(names);
+  subscribe(() => drawer.render());
+  workspace.watchOnScreen(() => {
+    reportOnScreen(onScreenNow());
     teamBar.render();
   });
 
