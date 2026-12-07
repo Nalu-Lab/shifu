@@ -79,17 +79,23 @@ ScreenCaptureKit filter that leaves out blocked apps (password managers today, a
 phase 3), and it is refused when that exclusion cannot be guaranteed; window metadata follows the same rule. A
 coordinate click carries the capture ID of the screenshot it came from; the ID expires, and just before dispatch the
 helper checks that the target window and the region around the point still match the capture (no new window or sheet
-on top). On a mismatch it asks for a fresh observation instead of clicking.
+on top). On a mismatch it asks for a fresh observation instead of clicking. A drag checks both endpoints before
+mouse-down and the destination again before mouse-up; if the destination changed, it releases at the start point
+(the item goes back) and reports `stale_capture` with `dragCancelled: true`.
 
 **Phase 3: Limits and record.** A per-task grant: allowed apps (bundle IDs), foreground yes/no, expiry, written by
 the person (or approved by them) and not widenable by the agent; `shifu computer revoke`. A grant is not looked up by
 the session name, which the caller chooses (`SHIFU_ID` or `--session`). It is bound to an identity the caller cannot
 pick: a grant token Shifu hands to the conversation's process when it launches it, checked by the relay on every CLI
 and MCP request, with revocation checked on each request too. A caller without a token gets the person's default
-policy, which they set (today's behaviour, or read-only). Refuse input to security and
+policy. Until grants ship that is today's behaviour; once they ship (PR D), a caller without a valid token (missing,
+expired or revoked, through the CLI or MCP alike) is read-only and background-only, so a child process that loses its
+token never gets more than its parent. Refuse input to security and
 consent prompts (SecurityAgent, UserNotificationCenter, System Settings privacy panes) the way password managers are
-refused today. A per-task action log: one record per action with the before/after screenshot and tree diff, shown in
-the task's record. This is the "per-task, revocable, recorded authorisation" item of `docs/POSITIONING.md` applied to
+refused today. Refuse input to Shifu itself (the desktop app and the helper), so an agent cannot press Approve,
+Resume or anything else in Shifu's own windows by element, coordinate or key. A per-task action log: one record per
+action with the before/after screenshot, shown in the task's record. The tree diff is not stored: it can hold typed
+values. This is the "per-task, revocable, recorded authorisation" item of `docs/POSITIONING.md` applied to
 computer use.
 
 **Phase 4: Watch and stop.** In the desktop app: a small indicator naming which conversation is acting on which app,
@@ -149,11 +155,16 @@ Shifu's rule is "files are the interface". All of these live in the computer hom
   records only the length. Reads are not recorded. Files older than 14 days are deleted by the relay.
 - `control.json`: `{"v":1,"stopped":false,"stoppedAt":null,"overlay":true}`. Written by the desktop app or by
   `shifu computer stop-all` / `resume`. While `stopped` is true, the relay refuses every request that changes the
-  screen with `computer_stopped`; reads still work. `overlay` turns the agent cursor (PR F) on or off.
+  screen with `computer_stopped`, and every read that would touch the foreground (`--restore-window`,
+  `--foreground-fallback`); plain background reads still work. The check runs just before dispatch, after any idle
+  wait, so a request queued before Stop is refused too. Stop also revokes every grant for good (`revokedAt` is set);
+  Resume does not bring grants back, so each task asks again. Anyone may stop. Only the person resumes: the button in
+  the desktop app, or `shifu computer resume`, which asks macOS to confirm the owner (as `shifu sign` does).
+  `overlay` turns the agent cursor (PR F) on or off.
 - `grants/<conversation>.json` (PR D): `{"v":1,"conversation","task","tokenSha256","apps":[bundle IDs],
   "foreground":bool,"expiresAt","approvedAt","revokedAt"}`. `grant-requests/<id>.json`: what an agent asked for and
-  why; the app shows it as a card and writes the grant when the person approves. There is no command that writes a
-  grant. A same-user process could still write the file; the guard is against a mistaken agent, not a hostile one.
+  why; the app shows it as a card and writes the grant when the person approves, in the app only (input to Shifu's
+  windows is refused, above). There is no command that writes a grant. A same-user process could still write the file; the guard is against a mistaken agent, not a hostile one.
 
 ### What the watch view looks like (PR E, F)
 
@@ -180,3 +191,14 @@ Codex review (`codex review --base origin/main`, codex-cli 0.174.0-alpha.17) of 
 | P3: MCP clients would share the `default` session | Phase 1: one helper session per MCP connection |
 | P3: a capture ID does not stop a click on a changed screen | Phase 2: check window and region against the capture before dispatch |
 | P3: external agents can already use the CLI | Gap table corrected: the gap is MCP-only clients and inline images |
+
+Independent review (fresh Codex session) of `812dec7`: 5 blocking, 1 non-blocking.
+
+| Finding | Resolution |
+|---|---|
+| Tokenless callers keep today's power after grants ship | Phase 3: once grants ship, no valid token means read-only and background-only |
+| An agent could click Approve or Resume in Shifu | Phase 3: input to Shifu's own windows is refused; resume needs the owner confirmed by macOS |
+| Stopped reads could still take the foreground | `control.json`: foreground reads refused while stopped, checked just before dispatch |
+| Resume could revive old grants | Stop revokes grants for good; Resume does not restore them |
+| Drag endpoints are not checked | Phase 2: both endpoints checked; drag cancelled back to the start if the destination changes |
+| Tree diff in the record could hold typed values (non-blocking) | The record keeps screenshots only, no tree diff |
