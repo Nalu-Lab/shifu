@@ -79,7 +79,10 @@ ScreenCaptureKit filter that leaves out blocked apps (password managers today, a
 phase 3), and it is refused when that exclusion cannot be guaranteed; window metadata follows the same rule. The filter
 is include-only from the first release: it lists the windows that may be shown (today: every on-screen window except
 blocked apps; with grants: only the granted app instances), so a window that opens after the filter was built cannot
-appear. `zoom` follows the same rule. A
+appear. `zoom` follows the same rule. Until grants ship, a display capture reaches exactly what per-window capture
+reaches today (`get-app-state` can already screenshot any window of any app that is not blocked), so B adds no new
+reach; on real Macs, display capture and display zoom are behind the same setting as foreground use
+(`computer_foreground: never` turns them off), and from PR D on both are limited to the granted apps. A
 coordinate click carries the capture ID of the screenshot it came from; the ID expires, and just before dispatch the
 helper checks that the target window and the region around the point still match the capture (no new window or sheet
 on top). "On top" is decided from the real window stacking order (WindowServer's list), not from the filtered image,
@@ -97,7 +100,8 @@ the session name, which the caller chooses (`SHIFU_ID` or `--session`). It is bo
 pick: a grant token Shifu hands to the conversation's process when it launches it, checked by the relay on every CLI
 and MCP request, with revocation checked on each request too. A caller without a token gets the person's default
 policy. Until grants ship that is today's behaviour; once they ship (PR D), a caller without a valid token (missing,
-expired or revoked, through the CLI or MCP alike) can only run `guide`, `capabilities`, `doctor`, `stop-all` and ask for a grant:
+expired or revoked, through the CLI or MCP alike) can only run `guide`, `capabilities`, `doctor`, `stop-all`, `resume` (which always asks macOS to confirm the owner)
+and ask for a grant:
 no app list, window titles, trees, screenshots or zoom. A child process that loses its token therefore sees nothing.
 There is no compatibility switch: an agent outside Shifu asks for a grant like any other. `shifu computer request`
 makes a fresh token, keeps it for the caller and puts only its hash in the request; the person's approval binds the
@@ -209,7 +213,8 @@ before it stops. The rule
 - **Activity chip**: in the team bar, while any conversation of the task has acted in the last few seconds: a small
   glowing orb, the conversation's name and the app it is acting on. The orb gives off a few slow motes (a canvas,
   at most about 20 particles, `requestAnimationFrame` only while visible, none when the system asks for reduced
-  motion). Clicking it opens the panel.
+  motion). Clicking it opens the panel. The panel also has a permanent way in that does not depend on recent activity: a
+Computer item in the app menu and in the task's menu, and a badge on it while a grant request waits or Stop is on.
 - **Panel**: the action record as a timeline with before/after thumbnails, newest first, grouped by conversation;
   approval cards (PR D); a large Stop button. Stop sends a short burst of particles inward and the chip turns grey
   until Resume. A global hotkey (Control-Option-Command-period) does the same from anywhere.
@@ -303,3 +308,12 @@ Seventh independent review (fresh Codex session) of `e23457f`: 4 blocking, 1 non
 
 Further rounds of review on this document check it as a plan; implementation detail is checked in each pull
 request's own review.
+
+Eighth independent review (fresh Codex session, asked to judge the document as a plan) of `b23eeb1`: 1 blocking,
+2 non-blocking.
+
+| Finding | Resolution |
+|---|---|
+| Display capture before grants shows unrelated windows | Same reach as today's per-window capture, which is noted; off with `computer_foreground: never`; limited to granted apps from PR D |
+| Panel only reachable through the activity chip (non-blocking) | Permanent Computer menu item with a badge for waiting requests and Stop |
+| CLI `resume` after Stop has no token (non-blocking) | `resume` is in the tokenless list; it always asks macOS to confirm the owner |
