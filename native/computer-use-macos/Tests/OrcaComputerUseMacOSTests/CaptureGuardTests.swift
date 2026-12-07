@@ -639,25 +639,88 @@ final class ForegroundRestoreArmingTests: XCTestCase {
         return "restored"
     }
 
+    private struct NotFocused: Error {}
+    private let target = SyntheticMouseClickDelivery.Recipient(ownerPID: 1, windowID: 2)
+    private let other = SyntheticMouseClickDelivery.Recipient(ownerPID: 9, windowID: 9)
+
     func testARequestRefusedBeforeAnySideEffectTouchesNothing() {
         let desk = Desk()
         let arming = ForegroundRestoreArming { desk.frontApp }
         // The person switches apps while the capture precheck runs; the precheck then refuses the action.
         desk.frontApp = "Notes"
-        let report = arming.finish { self.restore(desk, to: $0) }
-        XCTAssertNil(report)
+        XCTAssertNil(arming.finish { self.restore(desk, to: $0) })
         XCTAssertEqual(desk.activations, [])
         XCTAssertEqual(desk.pointerWarps, 0)
     }
 
-    func testRestorationRecordsTheDesktopAtTheFirstSideEffect() {
+    func testAFocusSwitchDuringStateCaptureSendsNoKeys() {
+        let desk = Desk()
+        desk.frontApp = "TextEdit" // the target already has focus
+        let arming = ForegroundRestoreArming { () -> String in
+            let state = desk.frontApp
+            desk.frontApp = "Messages" // the person switches apps while the state is read
+            return state
+        }
+        var keys: [String] = []
+        XCTAssertThrowsError(try ForegroundDispatch.run(
+            prepare: arming.prepare,
+            check: { guard desk.frontApp == "TextEdit" else { throw NotFocused() } },
+            arm: arming.arm,
+            act: { keys += ["a", "b"] }
+        ))
+        XCTAssertEqual(keys, [], "the focus check runs after the state read, so no key reaches Messages")
+        XCTAssertNil(arming.finish { self.restore(desk, to: $0) })
+        XCTAssertEqual(desk.activations, [])
+    }
+
+    func testARejectedFirstRecipientCheckInScrollOrDragNeitherActivatesNorWarps() {
+        for path in ["scroll", "drag"] {
+            let desk = Desk()
+            let arming = ForegroundRestoreArming { desk.frontApp }
+            arming.prepare()
+            var posted: [String] = []
+            let post: (String) -> Void = { arming.arm(); posted.append($0) }
+            XCTAssertThrowsError(try {
+                if path == "scroll" {
+                    try SyntheticMouseClickDelivery.deliverScroll(
+                        move: "move", wheel: "wheel", target: target, currentObservation: { .focused(self.other) },
+                        post: post, pause: { _ in }
+                    )
+                } else {
+                    try SyntheticMouseClickDelivery.deliverDrag(
+                        move: "move", down: "down", dragged: ["d1"], up: "up", target: target,
+                        currentObservation: { .focused(self.other) }, post: post, pause: { _ in }
+                    )
+                }
+            }(), path)
+            XCTAssertEqual(posted, [], path)
+            XCTAssertNil(arming.finish { self.restore(desk, to: $0) }, path)
+            XCTAssertEqual(desk.activations, [], path)
+            XCTAssertEqual(desk.pointerWarps, 0, path)
+        }
+    }
+
+    func testAnAlreadyFocusedElementWhoseActionOpensAnotherAppOwesRestoration() {
+        let desk = Desk()
+        desk.frontApp = "TextEdit" // the target is already frontmost: no activation happens
+        let arming = ForegroundRestoreArming { desk.frontApp }
+        // AXPress on a link: the action itself brings the browser forward.
+        ForegroundDispatch.run(prepare: arming.prepare, check: {}, arm: arming.arm, act: { desk.frontApp = "Safari" })
+        XCTAssertEqual(arming.finish { self.restore(desk, to: $0) }, "restored", "restoration is owed and reported")
+        XCTAssertEqual(desk.activations, ["TextEdit"])
+    }
+
+    func testTheStateIsTheLatestPreparedBeforeArmingAndFixedAfter() {
         let desk = Desk()
         let arming = ForegroundRestoreArming { desk.frontApp }
+        arming.prepare()
         desk.frontApp = "Notes"
-        arming.arm() // just before the first raise
-        desk.frontApp = "TextEdit" // what the raise did
-        arming.arm() // a later side effect does not re-record
+        arming.prepare() // just before the last recipient check
+        arming.arm()
+        desk.frontApp = "TextEdit"
+        arming.prepare() // later side effects do not re-record
+        arming.arm()
         XCTAssertEqual(arming.finish { self.restore(desk, to: $0) }, "restored")
-        XCTAssertEqual(desk.activations, ["Notes"], "handed back to what the person had when Shifu first acted")
+        XCTAssertEqual(desk.activations, ["Notes"])
     }
 }

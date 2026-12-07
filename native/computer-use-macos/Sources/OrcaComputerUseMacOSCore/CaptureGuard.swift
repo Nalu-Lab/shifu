@@ -332,25 +332,53 @@ public enum WindowRecoveryPlan {
     }
 }
 
-/// What a foreground request borrows from the person (front app, focused window, pointer) is recorded only at its
-/// first side effect (an activation, a raise, or input at the HID tap), and handed back only if that happened. A
-/// request refused before then touches nothing, even if the person switched apps meanwhile.
+/// What a foreground request borrows from the person (front app, focused window, pointer), handed back only when
+/// Shifu actually changed something. One rule for every foreground path:
+/// - `prepare()` records the person's state just before the last recipient check (it may read AX, so never between
+///   that check and the input);
+/// - `arm()` marks restoration as owed at the first actual side effect (the first event posted, the first activation,
+///   or the first AX action or write), even when the target already had focus;
+/// - `finish` restores only when armed. A request refused before its first side effect touches nothing.
 public final class ForegroundRestoreArming<State> {
     private let capture: () -> State
     public private(set) var state: State?
+    public private(set) var isArmed = false
 
     public init(capture: @escaping () -> State) {
         self.capture = capture
     }
 
-    /// Called just before each foreground side effect; records the state once, at the first.
-    public func arm() {
-        if state == nil { state = capture() }
+    /// Records the person's state now; a later call before arming records it again (the latest wins).
+    public func prepare() {
+        guard !isArmed else { return }
+        state = capture()
     }
 
-    /// Hands back what was borrowed, or does nothing (nil) when no side effect happened.
+    /// Restoration is owed from here on. Records the state only if nothing was prepared.
+    public func arm() {
+        if state == nil { state = capture() }
+        isArmed = true
+    }
+
     public func finish<Report>(_ restore: (State) -> Report) -> Report? {
-        state.map(restore)
+        guard isArmed, let state else { return nil }
+        return restore(state)
+    }
+}
+
+/// The order every foreground side effect follows: record the person's state, run the last recipient check, mark
+/// restoration owed, act. Nothing that reads AX or can block sits between the check and the action.
+public enum ForegroundDispatch {
+    public static func run<T>(
+        prepare: () -> Void,
+        check: () throws -> Void,
+        arm: () -> Void,
+        act: () throws -> T
+    ) rethrows -> T {
+        prepare()
+        try check()
+        arm()
+        return try act()
     }
 }
 

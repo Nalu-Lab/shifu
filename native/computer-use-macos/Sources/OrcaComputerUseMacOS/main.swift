@@ -1181,6 +1181,7 @@ final class Provider {
             }
         }
         let result: AXError
+        foregroundAXSideEffect()
         let writeStart = CFAbsoluteTimeGetCurrent()
         switch coercion.writeValue {
         case .string:
@@ -2455,11 +2456,17 @@ private func requireOnScreenWindow(_ snapshot: Snapshot) throws {
 
 private func deliverKeys(_ events: [CGEvent], snapshot: Snapshot, params: [String: JSONValue]) throws {
     if isForegroundRequest(params) {
-        try requireTargetWindowFocused(snapshot, restoreWindowRequested: true)
-        armForegroundRestore()
-        for event in events {
-            event.post(tap: .cghidEventTap)
-        }
+        // The person's state is read before the focus check: nothing that reads AX sits between it and the keys.
+        try ForegroundDispatch.run(
+            prepare: prepareForegroundRestore,
+            check: { try requireTargetWindowFocused(snapshot, restoreWindowRequested: true) },
+            arm: armForegroundRestore,
+            act: {
+                for event in events {
+                    event.post(tap: .cghidEventTap)
+                }
+            }
+        )
         return
     }
     try withTransportErrors {
@@ -2569,12 +2576,24 @@ private func currentForegroundApplication() -> NSRunningApplication? {
     return DispatchQueue.main.sync { NSWorkspace.shared.frontmostApplication }
 }
 
-/// The current foreground request's restoration, armed by `armForegroundRestore()` just before each side effect.
-/// Requests are handled one at a time.
+/// The current foreground request's restoration (nil outside foreground requests). Requests are handled one at a time.
 nonisolated(unsafe) private var activeForegroundRestore: ForegroundRestoreArming<ForegroundRestoreScope>?
 
+/// Records the person's state; call before the last recipient check, never between it and the input.
+private func prepareForegroundRestore() {
+    activeForegroundRestore?.prepare()
+}
+
+/// Restoration is owed: call at the first actual side effect (an event post, an activation, an AX action or write).
 private func armForegroundRestore() {
     activeForegroundRestore?.arm()
+}
+
+/// An AX action or write during a foreground request: it can open or focus another app even when the target
+/// already had focus, so restoration is owed from here.
+private func foregroundAXSideEffect() {
+    prepareForegroundRestore()
+    armForegroundRestore()
 }
 
 /// Set by the capture gate on the params it pins; never sent by the CLI.
@@ -2595,6 +2614,7 @@ private func recoverWindow(
         if let focused = copyElement(appElement, kAXFocusedWindowAttribute as String),
            windowId == nil && windowBounds == nil || windowMatchesCapture(focused, windowId: windowId, windowBounds: windowBounds) { return }
     }
+    prepareForegroundRestore()
     armForegroundRestore()
     let plan = WindowRecoveryPlan.steps(bundleId: app.bundleId, verifiedInstance: verifiedInstance)
     for step in plan {
@@ -2859,6 +2879,7 @@ private func performAction(_ element: AXUIElement, _ action: String) throws -> B
     else {
         return false
     }
+    foregroundAXSideEffect()
     let pressStart = CFAbsoluteTimeGetCurrent()
     let result = AXUIElementPerformAction(element, action as CFString)
     // Why: falling through to another route after a delivered but unanswered press ran the action twice.
@@ -3810,7 +3831,8 @@ private enum Input {
             throw ProviderError.coded("accessibility_error", "failed to create event source")
         }
         let flags = eventFlags(modifiers)
-        armForegroundRestore()
+        // Recorded before the delivery's recipient checks; owed only once an event is posted.
+        prepareForegroundRestore()
         let target = syntheticClickRecipient(pid: targetWindow.app.pid, windowId: targetWindow.windowId)
         try withRecipientErrors {
             try SyntheticMouseClickDelivery.deliver(
@@ -3844,7 +3866,7 @@ private enum Input {
                     }
                     return event
                 },
-                post: { $0.post(tap: .cghidEventTap) },
+                post: { armForegroundRestore(); $0.post(tap: .cghidEventTap) },
                 pause: { _ = usleep($0) },
                 stillCurrent: stillCurrent
             )
@@ -3882,13 +3904,13 @@ private enum Input {
             throw ProviderError.coded("accessibility_error", "failed to create scroll event")
         }
         wheel.location = point
-        armForegroundRestore()
+        prepareForegroundRestore()
         try withRecipientErrors {
             try SyntheticMouseClickDelivery.deliverScroll(
                 move: move, wheel: wheel,
                 target: syntheticClickRecipient(pid: targetWindow.app.pid, windowId: targetWindow.windowId),
                 currentObservation: { currentSyntheticClickRecipient(snapshot: targetWindow, point: point) },
-                post: { $0.post(tap: .cghidEventTap) },
+                post: { armForegroundRestore(); $0.post(tap: .cghidEventTap) },
                 pause: { _ = usleep($0) },
                 stillCurrent: stillCurrent
             )
@@ -3906,13 +3928,13 @@ private enum Input {
         // Released where the pointer is when the drag stops before its last move.
         let stopUp = try mouseEvent(.leftMouseUp, at: points[points.count - 2])
         var finish = DragFinish.atDestination
-        armForegroundRestore()
+        prepareForegroundRestore()
         try withRecipientErrors {
             finish = try SyntheticMouseClickDelivery.deliverDrag(
                 move: move, down: down, dragged: dragged, up: up,
                 target: syntheticClickRecipient(pid: targetWindow.app.pid, windowId: targetWindow.windowId),
                 currentObservation: { currentSyntheticClickRecipient(snapshot: targetWindow, point: start) },
-                post: { $0.post(tap: .cghidEventTap) },
+                post: { armForegroundRestore(); $0.post(tap: .cghidEventTap) },
                 pause: { _ = usleep($0) },
                 stopUp: stopUp,
                 stillCurrent: stillCurrent
@@ -3987,6 +4009,7 @@ private enum TextInput {
         let start = String.Index(utf16Offset: startOffset, in: current)
         let end = String.Index(utf16Offset: endOffset, in: current)
         let next = String(current[..<start]) + text + String(current[end...])
+        foregroundAXSideEffect()
         let writeStart = CFAbsoluteTimeGetCurrent()
         let result = AXUIElementSetAttributeValue(element, kAXValueAttribute as CFString, next as CFString)
         // Why: typing the text as keys after an unanswered write could enter it twice.
@@ -4052,6 +4075,7 @@ private enum TextInput {
         guard let value = AXValueCreate(.cfRange, &mutableRange) else {
             return false
         }
+        foregroundAXSideEffect()
         return AXUIElementSetAttributeValue(element, kAXSelectedTextRangeAttribute as CFString, value) == .success
     }
 }
