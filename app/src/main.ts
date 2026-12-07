@@ -647,9 +647,10 @@ async function main() {
     renameTask: (id, name) => void taskRename(id, name).then(syncTasks).catch(reportError),
     revealPath: (path) => void pathReveal(path).catch(reportError),
     deleteTask: (id) => void deleteTask(id),
-    openComputer: (id) => {
+    // The panel is about the whole Mac, not this task: it opens where the user is, and the task (and its lead,
+    // waiting or exited) is left exactly as it was.
+    openComputer: () => {
       hideProgress();
-      if (getCurrentId() !== id) void openSidebarTask(id).catch(reportError);
       watch.open();
     },
     computerBadge: () => watch.badge(),

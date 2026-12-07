@@ -342,11 +342,18 @@ pub fn read_shot(home: &Path, name: &str) -> Result<Vec<u8>, String> {
         let meta = fs::symlink_metadata(&folder).map_err(|e| format!("{}: {e}", folder.display()))?;
         if !meta.is_dir() { return Err(format!("{} is not a folder", folder.display())); }
     }
-    let mut file = open_regular(&dir.join(name)).map_err(|e| format!("{name}: {e}"))?;
+    let file = open_regular(&dir.join(name)).map_err(|e| format!("{name}: {e}"))?;
     let len = file.metadata().map_err(|e| e.to_string())?.len();
     if len > MAX_SHOT { return Err(format!("{name}: too large ({len} bytes)")); }
-    let mut bytes = Vec::with_capacity(len as usize);
-    file.read_to_end(&mut bytes).map_err(|e| e.to_string())?;
+    read_limited(file, len, MAX_SHOT).map_err(|e| format!("{name}: {e}"))
+}
+
+/// Reads at most `limit` bytes, one more to tell a file that grew after it was measured (`expected`) from one that
+/// did not: never more than `limit + 1` in memory, and an error when there is more.
+fn read_limited(reader: impl Read, expected: u64, limit: u64) -> Result<Vec<u8>, String> {
+    let mut bytes = Vec::with_capacity(expected.min(limit) as usize);
+    reader.take(limit + 1).read_to_end(&mut bytes).map_err(|e| e.to_string())?;
+    if bytes.len() as u64 > limit { return Err(format!("too large (more than {limit} bytes)")); }
     Ok(bytes)
 }
 
@@ -940,6 +947,19 @@ mod tests {
         fs::remove_dir_all(third.0.join("actions")).unwrap();
         std::os::unix::fs::symlink(home.0.join("actions"), third.0.join("actions")).unwrap();
         assert!(read_shot(&third.0, "a1-before.png").is_err());
+    }
+
+    #[test]
+    fn a_screenshot_is_read_no_further_than_the_limit() {
+        // Measured small, then grown: the read stops one byte past the limit and refuses it.
+        let grown = std::io::Cursor::new(vec![7u8; 1000]);
+        assert!(read_limited(grown, 10, 100).unwrap_err().contains("too large"));
+        assert_eq!(read_limited(std::io::Cursor::new(vec![7u8; 100]), 100, 100).unwrap().len(), 100);
+        // A file over the limit on disk is refused before it is read (sparse: no space used).
+        let home = Home::new("huge-shot");
+        let file = File::create(home.0.join("actions/shots/huge.png")).unwrap();
+        file.set_len(MAX_SHOT + 1).unwrap();
+        assert!(read_shot(&home.0, "huge.png").unwrap_err().contains("too large"));
     }
 
     #[test]

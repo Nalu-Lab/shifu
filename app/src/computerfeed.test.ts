@@ -82,19 +82,29 @@ describe("who is acting now", () => {
   const { actions } = toActions(lines);
 
   it("is the task's newest action within the last few seconds", () => {
-    const now = at("2026-12-07T10:00:13Z");
+    const now = at("2026-12-07T10:00:08.500Z");
     const acting = actingNow(actions, release, now)!;
-    expect(acting.latest.id).toBe("a3");
+    expect(acting.latest.id).toBe("b2");
     expect(acting.conversations).toBe(2);
-    expect(acting.until).toBe(at("2026-12-07T10:00:12Z") + ACTIVE_MS);
+    expect(acting.until).toBe(at("2026-12-07T10:00:09Z") + ACTIVE_MS);
     // kimi-s acted later than codex-r but belongs to another task.
-    expect(actingNow(actions, { id: "t-solo", agents: ["kimi-s"] }, now)!.latest.id).toBe("c1");
+    expect(actingNow(actions, { id: "t-solo", agents: ["kimi-s"] }, at("2026-12-07T10:00:10Z"))!.latest.id).toBe("c1");
+  });
+
+  it("does not count a refusal as acting: nothing reached the screen", () => {
+    // a3 (computer_stopped, 10:00:12) is the newest line, but b2 (10:00:09) is the newest action.
+    expect(actingNow(actions, release, at("2026-12-07T10:00:13Z"))!.latest.id).toBe("b2");
+    expect(actingNow(actions, release, at("2026-12-07T10:00:13Z"))!.conversations).toBe(1);
+    // Only refusals lately: not acting.
+    const refused = toActions([{ v: 1, id: "x", conversation: "claude-r", at: "2026-12-07T10:00:20Z", ok: false, error: { code: "computer_stopped" } },
+      { v: 1, id: "y", conversation: "codex-r", at: "2026-12-07T10:00:21Z", ok: false, error: { code: "sign_in_protected" } }]).actions;
+    expect(actingNow(refused, release, at("2026-12-07T10:00:22Z"))).toBeNull();
   });
 
   it("ends once the task has been quiet for the window", () => {
-    expect(actingNow(actions, release, at("2026-12-07T10:00:12Z") + ACTIVE_MS)).toBeNull();
-    expect(actingNow(actions, release, at("2026-12-07T10:00:12Z") + ACTIVE_MS - 1)).not.toBeNull();
-    expect(actingNow(actions, null, at("2026-12-07T10:00:13Z"))).toBeNull();
+    expect(actingNow(actions, release, at("2026-12-07T10:00:09Z") + ACTIVE_MS)).toBeNull();
+    expect(actingNow(actions, release, at("2026-12-07T10:00:09Z") + ACTIVE_MS - 1)).not.toBeNull();
+    expect(actingNow(actions, null, at("2026-12-07T10:00:10Z"))).toBeNull();
   });
 
   it("counts a conversation of the task even when the line names no task", () => {
@@ -103,7 +113,7 @@ describe("who is acting now", () => {
   });
 
   it("forgives a clock a little behind the relay's", () => {
-    expect(actingNow(actions, release, at("2026-12-07T10:00:10Z"))?.latest.id).toBe("a3");
+    expect(actingNow(actions, release, at("2026-12-07T10:00:07Z"))?.latest.id).toBe("b2");
   });
 });
 

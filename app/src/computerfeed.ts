@@ -231,11 +231,12 @@ export interface Acting {
 }
 
 /** Who of the task on screen is acting on the Mac now: something it did within the last `ACTIVE_MS`. A clock that
- *  runs a little behind the relay's still counts a fresh action as fresh. */
+ *  runs a little behind the relay's still counts a fresh action as fresh. A refusal is not acting (nothing reached
+ *  the screen): it stays in the record but never lights the chip. */
 export function actingNow(actions: readonly ComputerAction[], task: { id: string; agents: readonly string[] } | null,
   now: number): Acting | null {
   if (!task) return null;
-  const recent = actions.filter((a) => ofTask(a, task) && now - a.at < ACTIVE_MS && a.at - now < ACTIVE_MS);
+  const recent = actions.filter((a) => a.outcome !== "refused" && ofTask(a, task) && now - a.at < ACTIVE_MS && a.at - now < ACTIVE_MS);
   if (!recent.length) return null;
   const latest = recent.reduce((a, b) => (b.at >= a.at ? b : a));
   return { latest, conversations: new Set(recent.map((a) => a.conversation)).size, until: latest.at + ACTIVE_MS };

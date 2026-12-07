@@ -33,19 +33,21 @@ const release = task("t-release", "Ship the release", 1, ["claude-r", "codex-r"]
 const solo = task("t-solo", "Tidy the downloads", 3, ["kimi-s"]);
 const agents = () => [agentView("claude-r", "Release notes"), agentView("codex-r", "Merge the PR", "running", "codex"), agentView("kimi-s", "Downloads", "running", "kimi")];
 
-/** The fixture's lines, moved so its last action happened `agoMs` before the page loads; the backend sends the lines
+/** The fixture's lines, moved so its last action that reached the screen happened `agoMs` before main.ts loads; the backend sends the lines
  *  that parse, as computerwatch.rs does, and counts the one that does not. */
 function record(agoMs, keep = () => true) {
   const parsed = fixture.split("\n").filter(Boolean).flatMap((l) => { try { return [JSON.parse(l)]; } catch { return []; } }).filter(keep);
-  const last = Math.max(...parsed.map((l) => Date.parse(l.at)));
-  const shift = Date.now() - agoMs - last;
-  return parsed.map((l) => ({ ...l, at: new Date(Date.parse(l.at) + shift).toISOString() }));
+  // The newest action that reached the screen: refusals do not light the chip.
+  const acted = parsed.filter((l) => l.ok);
+  const last = Math.max(...(acted.length ? acted : parsed).map((l) => Date.parse(l.at)));
+  // Times are made in the page, just before main.ts loads (`ago:<ms>`), so a slow browser start does not age them.
+  return parsed.map((l) => ({ ...l, at: `ago:${agoMs + last - Date.parse(l.at)}` }));
 }
 
 const LIGHT = { bg: "#f6f5f2", text: "#26272b", accent: "#2f6fd6" };
 
 /** Loads main.ts against a backend whose computer use is `computer` (actions, control, hotkey). */
-async function start(browser, server, { computer, theme, reducedMotion = "no-preference", current = "t-release" }) {
+async function start(browser, server, { computer, theme, reducedMotion = "no-preference", current = "t-release", agents: people = agents(), tasks = [release, solo] }) {
   const context = await browser.newContext({ viewport: { width: 1280, height: 780 }, deviceScaleFactor: 2, reducedMotion });
   const page = await context.newPage();
   page.on("pageerror", (e) => console.error("page error:", e.message));
@@ -53,8 +55,12 @@ async function start(browser, server, { computer, theme, reducedMotion = "no-pre
   await page.goto(server.resolvedUrls.local[0] + "computer-watch-fixture");
   if (theme) await page.evaluate((t) => localStorage.setItem("shifu.theme", JSON.stringify(t)), theme);
   await page.evaluate(`(async () => {
-    const state = ${JSON.stringify({ agents: agents(), file: { current, tasks: [release, solo] }, computer })};
+    const state = ${JSON.stringify({ agents: people, file: { current, tasks }, computer })};
     window.__state = state;
+    const loaded = Date.now();
+    for (const a of state.computer.actions ?? []) {
+      if (typeof a.at === "string" && a.at.startsWith("ago:")) a.at = new Date(loaded - Number(a.at.slice(4))).toISOString();
+    }
     window.__calls = {};
     const copy = (v) => JSON.parse(JSON.stringify(v));
     let seq = 0;
@@ -187,8 +193,9 @@ for (const [tone, theme] of [["dark", undefined], ["light", LIGHT]]) {
   scene(`(${tone}) an acting conversation lights the chip; its panel shows the record by conversation, newest first`, async (open) => {
     const page = await open({ computer: computer(), theme });
     await expect.poll(() => chip(page).isVisible()).toBe(true);
-    expect(await chip(page).locator(".watch-chip-name").textContent()).toBe("Release notes +1");
-    expect(await chip(page).locator(".watch-chip-app").textContent()).toBe("TextEdit");
+    // b2 is the newest action; a3, newer, was refused and does not count.
+    expect(await chip(page).locator(".watch-chip-name").textContent()).toBe("Merge the PR");
+    expect(await chip(page).locator(".watch-chip-app").textContent()).toBe("Safari");
     expect(await chip(page).getAttribute("data-state")).toBe("acting");
     // The orb gives off motes, drawn at the screen's density.
     await expect.poll(() => inked(page, ".watch-chip .watch-motes"), { timeout: 3000 }).toBeGreaterThan(0);
@@ -234,7 +241,9 @@ for (const [tone, theme] of [["dark", undefined], ["light", LIGHT]]) {
 
     // A new action arrives at the top of its conversation.
     await page.evaluate(() => {
-      window.__state.computer.actions.push({ v: 1, id: "a4", at: new Date().toISOString(), conversation: "claude-r", task: "t-release",
+      // Newer than every line, the refused a3 included (it sits a little after the newest action).
+      const newest = Math.max(...window.__state.computer.actions.map((a) => Date.parse(a.at)));
+      window.__state.computer.actions.push({ v: 1, id: "a4", at: new Date(newest + 1000).toISOString(), conversation: "claude-r", task: "t-release",
         app: "TextEdit", kind: "click", summary: 'click "Save"', ok: true, verification: { state: "verified" }, before: null, after: null, error: null });
       return window.__push();
     });
@@ -407,11 +416,10 @@ scene("a switch the relay would not believe counts as stopped, and only Stop rew
 
 /** `n` steps of one conversation, newest last; the `withShots`-th newest has screenshots before and after. */
 function longRecord(n, withShots) {
-  const now = Date.now() - 800;
   return Array.from({ length: n }, (_, i) => {
     const fromNewest = n - i;
     const shots = fromNewest === withShots;
-    return { v: 1, id: `long-${fromNewest}`, at: new Date(now - (fromNewest - 1) * 1000).toISOString(), conversation: "claude-r",
+    return { v: 1, id: `long-${fromNewest}`, at: `ago:${800 + (fromNewest - 1) * 1000}`, conversation: "claude-r",
       task: "t-release", app: "TextEdit", kind: "click", summary: `click step ${fromNewest}`, ok: true, verification: "verified",
       before: shots ? `long${fromNewest}-before.png` : null, after: shots ? `long${fromNewest}-after.png` : null, error: null };
   });
@@ -463,4 +471,35 @@ scene("a screenshot that loads after the panel closed is not shown", async (open
   await expect.poll(() => panel(page).isVisible()).toBe(true);
   await page.waitForTimeout(300);
   expect(await page.locator(".watch-lightbox").isVisible()).toBe(false);
+});
+
+scene("Computer Use from another task's menu opens the panel there: that task is not switched to, nor its lead woken", async (open) => {
+  const now = Math.floor(Date.now() / 1000);
+  // kimi-s has a reply waiting for the person; claude-z's process has ended (asleep), nothing waiting.
+  const people = [agentView("claude-r", "Release notes"), agentView("codex-r", "Merge the PR", "running", "codex"),
+    { ...agentView("kimi-s", "Downloads", "needs_reply", "codex"), status_since: now - 30, mark: "new", turn_done: true, session_id: "s-kimi", rev: 3, last_message: "Done." },
+    { ...agentView("claude-z", "Old research", "exited"), exited: true, asleep: true, session_id: "s-z" }];
+  const old = task("t-old", "Old research", 2, ["claude-z"]);
+  const page = await open({ computer: computer({ actions: [] }), agents: people, tasks: [release, old, solo] });
+  // Everything present at the first start counts as seen; a reply that arrives afterwards waits for the person.
+  await page.evaluate(`window.__state.agents = window.__state.agents.map((a) => a.name === "kimi-s" ? { ...a, status_since: a.status_since + 20, rev: 4 } : a);
+    import("/node_modules/@tauri-apps/api/event.js").then(({ emit }) => emit("agents", { seq: 1000, agents: window.__state.agents }))`);
+  const waiting = page.locator(".sidebar .waiting");
+  await expect.poll(() => waiting.textContent()).toContain("Downloads");
+  const before = await waiting.textContent();
+  const switched = () => page.evaluate("(window.__calls.task_set_current ?? []).map((c) => c.id)");
+  const woken = () => page.evaluate("(window.__calls.agent_resume ?? []).length");
+  const switchedBefore = await switched();
+  for (const id of ["t-old", "t-solo"]) {
+    await page.locator(`.task[data-task-id="${id}"] .row-task`).click({ button: "right" });
+    await page.locator(".ctx-menu .popup-item", { hasText: "Computer Use…" }).click();
+    await expect.poll(() => panel(page).isVisible()).toBe(true);
+    await page.waitForTimeout(400);
+    // Still the task that was on screen; the other one neither selected nor woken, and its waiting reply still waits.
+    expect(await switched()).toEqual(switchedBefore);
+    expect(await woken()).toBe(0);
+    expect(await page.evaluate("window.__state.file.current")).toBe("t-release");
+    expect(await waiting.textContent()).toBe(before);
+    await page.locator(".watch-close").click();
+  }
 });
