@@ -8,6 +8,7 @@ what is written down, not read from the account.
 
 - Before starting, look at [open issues](https://github.com/Nalu-Lab/shifu/issues) and [open pull requests](https://github.com/Nalu-Lab/shifu/pulls). If it is already there, work on that one or leave it.
 - No issue yet: open one (template "Task"): what is wrong or wanted, how to see it, what done looks like.
+- A bug gets a priority label, `P0` to `P3` ([section 6](#6-priorities)). It decides whether the bug is fixed now, in a batch, or only when someone is already in that code.
 - **Claim it** before writing code: add the `in progress` label and comment `Taking this: <session name> on <Mac>`. One claim per issue. Drop the label and say so if you stop.
 
 ## 2. One branch and one pull request per issue
@@ -19,10 +20,12 @@ what is written down, not read from the account.
 
 ## 3. Review happens on the pull request
 
-- When it is ready, ask the reviewer session (Codex, "Code-reviewer") to review **that pull request**. It posts its findings there with `gh pr review <n> --comment`, ending with one line:
+- When it is ready, get a review of **that pull request** from a reviewer that did not write the change: a reviewer session Eddie has named, or, when none is named, a fresh agent that is given the pull request and its diff and not the author's conclusions. The review is posted on the pull request with `gh pr review <n> --comment`, says which head commit it read and who reviewed, and ends with one line:
   - `Verdict: ready to merge`, or
   - `Verdict: changes requested`.
 - Fix what it found on the same branch, reply under its review, and ask it to look again. The latest head must have the latest verdict.
+- A finding the reviewer marks non-blocking is the author's call: fix it in the same pull request if it is one or two lines, otherwise leave it. It does not become a new issue unless it is P0 or P1.
+- A pull request with no review is not merged, however small and however green.
 
 ## 4. Merging
 
@@ -46,3 +49,19 @@ A release is claimed like an issue: the agent preparing it comments `Releasing <
 - The claim ends with a comment on the same pull request: `Released <version>` once the draft is published, or `Release <version> cancelled` when it is abandoned (a broken draft is deleted with its tag, see [docs/RELEASING.md](docs/RELEASING.md)).
 - If the claimant stops answering, only Eddie ends the claim or hands it to another agent, by saying so on that pull request.
 - A tag pushed again starts another build of the same tag, and two builds can race to create its draft (0.4.12's first build was cancelled when its tag moved). Whoever pushes the tag again first confirms the earlier run of that tag has finished or been cancelled (`gh run list --workflow release.yml --branch <tag>`), and cancels it if not.
+
+## 6. Priorities
+
+Bugs are labelled so that fixing them does not become a loop of audits, fixes and notes on the fixes.
+
+| Label | What it is | What happens |
+|---|---|---|
+| `P0` | Data loss, a security hole someone can use, the app will not start, or a broken release | Fixed now and shipped as a hotfix |
+| `P1` | A core flow is broken in normal use, seen happening by a user or by us, with no easy workaround | Fixed before the next release |
+| `P2` | A real bug that needs unusual timing or setup, or has an easy workaround | Filed and fixed in batches; never blocks a release |
+| `P3` | Hardening, a finding from reading code that nobody has seen happen, a test-only problem, or a reviewer's nice-to-have | Filed; fixed only by someone already working in that code |
+
+- A finding from reading code starts as `P3`. It moves up only when someone reproduces it by running, and says how.
+- Only `P0` and `P1` are picked up as soon as they are filed. `P2` waits for a batch; `P3` waits for a reason to be in that code.
+- An audit is filed as one issue with a list, not one issue per finding, until a finding is reproduced.
+- A release goes out when no `P0` or `P1` is open against it. Open `P2` and `P3` issues do not hold it.
