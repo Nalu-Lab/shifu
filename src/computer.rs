@@ -19,6 +19,11 @@ pub(crate) mod foreground;
 /// The environment variable that holds a conversation's computer-use launch secret.
 pub const LAUNCH_TOKEN_ENV: &str = "SHIFU_COMPUTER_TOKEN";
 
+/// The Shifu home an agent was launched in, set beside its launch secret: grants are attributed there (the name's
+/// home tag, its task), whatever home a later command picks for its settings (`~/.shifu/app` once the desktop app is
+/// installed, for a workbench agent of `~/.shifu`).
+pub const LAUNCH_HOME_ENV: &str = "SHIFU_COMPUTER_LAUNCH_HOME";
+
 /// The internal subcommand that starts an agent with its launch secret: `shifu _with-token <id> <launch>`.
 pub const WITH_TOKEN: &str = "_with-token";
 
@@ -32,10 +37,25 @@ fn launch_token_dir(home: &std::path::Path) -> std::path::PathBuf { home.join("l
 /// starts have it, not other panes. Returns the command and the file, which the caller deletes if the launch fails;
 /// when no secret could be made, `launch` as it is (that conversation simply cannot ask for a grant).
 pub fn with_launch_token(shifu: &str, launch: &str) -> (String, Option<std::path::PathBuf>) {
-    match write_launch_token(&crate::agent::shifu_home()) {
-        Some((id, file)) => (format!("{} {WITH_TOKEN} {id} {}", crate::launch::sh_quote(shifu), crate::launch::sh_quote(launch)), Some(file)),
+    with_launch_token_in(&crate::agent::shifu_home(), shifu, launch)
+}
+
+/// `with_launch_token` for the agent of Shifu home `home`: the command names the home (`SHIFU_COMPUTER_LAUNCH_HOME`,
+/// for the wrapper alone) so the wrapper finds the secret there and the agent's grants are attributed to it.
+fn with_launch_token_in(home: &std::path::Path, shifu: &str, launch: &str) -> (String, Option<std::path::PathBuf>) {
+    match write_launch_token(home) {
+        Some((id, file)) => (format!("{LAUNCH_HOME_ENV}={} {} {WITH_TOKEN} {id} {}", crate::launch::sh_quote(&home.to_string_lossy()),
+            crate::launch::sh_quote(shifu), crate::launch::sh_quote(launch)), Some(file)),
         None => (launch.to_string(), None),
     }
+}
+
+/// The Shifu home this process's grants are attributed to: the one it was launched in, when Shifu launched it with a
+/// secret (`SHIFU_COMPUTER_LAUNCH_HOME`), else the current one.
+fn grant_home() -> std::path::PathBuf {
+    std::env::var_os(LAUNCH_HOME_ENV).map(std::path::PathBuf::from)
+        .filter(|home| home.is_absolute() && grants::env_token().is_some())
+        .unwrap_or_else(crate::agent::shifu_home)
 }
 
 /// A launch secret file's ID: 16 lowercase hex digits, as `write_launch_token` makes them.
@@ -101,13 +121,15 @@ fn take_launch_token(home: &std::path::Path, id: &str) -> Result<Option<String>,
 pub fn run_with_token(args: &[String]) -> Result<(), String> {
     use std::os::unix::process::CommandExt;
     let [id, launch] = args else { return Err(format!("usage: shifu {WITH_TOKEN} <id> <command>")) };
-    let token = take_launch_token(&crate::agent::shifu_home(), id)?;
+    // The home the launcher wrote the secret in; the folder and the file are checked as they are read.
+    let home = std::env::var_os(LAUNCH_HOME_ENV).map(std::path::PathBuf::from).filter(|h| h.is_absolute()).unwrap_or_else(crate::agent::shifu_home);
+    let token = take_launch_token(&home, id)?;
     let shell = std::env::var("SHELL").ok().filter(|s| s.starts_with('/')).unwrap_or_else(|| "/bin/sh".into());
     let mut command = std::process::Command::new(shell);
     command.arg("-c").arg(launch);
     match token {
-        Some(token) => { command.env(LAUNCH_TOKEN_ENV, token); }
-        None => { command.env_remove(LAUNCH_TOKEN_ENV); }
+        Some(token) => { command.env(LAUNCH_TOKEN_ENV, token).env(LAUNCH_HOME_ENV, &home); }
+        None => { command.env_remove(LAUNCH_TOKEN_ENV).env_remove(LAUNCH_HOME_ENV); }
     }
     Err(command.exec().to_string())
 }
@@ -273,7 +295,7 @@ pub fn run(args: &[String]) -> Result<(), String> {
             // The permission window is the way in to the screen: not while the person has stopped agents.
             let fixed = record::fixed_dir()?;
             let mut attempt = json!({"id":1,"method":"permissions","params":{}});
-            let stopped_at_start = attribute(&mut attempt, std::env::var("SHIFU_ID").ok().as_deref(), &crate::agent::shifu_home(), &fixed);
+            let stopped_at_start = attribute(&mut attempt, std::env::var("SHIFU_ID").ok().as_deref(), &grant_home(), &fixed);
             // At the start (a Resume after it does not help), before setup and again just before the window opens.
             permissions_start(&fixed, attempt.clone(), stopped_at_start)?;
             // The permission window is the person's, as Resume is: macOS confirms the owner first (refused before any
@@ -286,7 +308,7 @@ pub fn run(args: &[String]) -> Result<(), String> {
         // Sampled before the request is parsed: --text-stdin and --value-stdin can block on a pipe across a Stop.
         let start = record::read_control(&fixed);
         let mut r = request(args, &namespace)?;
-        let stopped_at_start = attribute_with(&mut r, std::env::var("SHIFU_ID").ok().as_deref(), &crate::agent::shifu_home(), start);
+        let stopped_at_start = attribute_with(&mut r, std::env::var("SHIFU_ID").ok().as_deref(), &grant_home(), start);
         // The launch secret Shifu gave this conversation's process; a name alone (SHIFU_ID, --session) holds nothing.
         if let Some(token) = grants::env_token() { r["grantTokens"] = json!([token]); }
         let stopped_refusal = stopped_at_start && record::guarded(r["method"].as_str().unwrap_or(""), &r["params"]);
@@ -323,22 +345,22 @@ fn ask_for_grant(args: &[String], token: Option<String>) -> Result<Value, String
         return Ok(json!({"ok":false,"error":{"code":"grant_needs_launch_token","message":message},
             "result":{"recovery":{"automaticRetry":false,"actionReported":false,"nextStep":"stop","message":message}}}));
     };
-    file_request(&record::fixed_dir()?, args, &token, std::env::var("SHIFU_ID").ok().as_deref(), "")
+    file_request(&record::fixed_dir()?, &grant_home(), args, &token, std::env::var("SHIFU_ID").ok().as_deref(), "")
 }
 
 /// Files a request (`shifu computer request`'s arguments) for `token`, as conversation `SHIFU_ID`, else the
 /// `--session` the option parser read (never a scan that could take a `--reason` text for it), else `name` (an MCP
-/// connection's session), in the task the conversation is in now. The CLI and MCP's
+/// connection's session), in the task the conversation is in now in Shifu home `home` (`grant_home`). The CLI and MCP's
 /// `request_access` both come here.
 #[cfg(target_os = "macos")]
-fn file_request(fixed: &std::path::Path, args: &[String], token: &str, shifu_id: Option<&str>, name: &str) -> Result<Value, String> {
+fn file_request(fixed: &std::path::Path, home: &std::path::Path, args: &[String], token: &str, shifu_id: Option<&str>, name: &str) -> Result<Value, String> {
     let (ask, session) = grants::parse_ask(args)?;
-    let me = grants::caller(shifu_id, session.as_deref().or(Some(name)).filter(|n| !n.is_empty()), &crate::agent::shifu_home(),
+    let me = grants::caller(shifu_id, session.as_deref().or(Some(name)).filter(|n| !n.is_empty()), home,
         record::default_shifu_home().as_deref()).ok_or(crate::lang::tr("申请要知道是谁：在 Shifu 对话里运行（SHIFU_ID），或加 --session <名字>", "A request needs to know who asks: run it in a Shifu conversation (SHIFU_ID), or add --session <name>"))?;
     // The task the grant will hold in. When it cannot be told (the task list unreadable, or the conversation in two
     // tasks), nothing is asked: a taskless grant would hold in any task.
     let task = match shifu_id.filter(|id| *id == me.name) {
-        Some(id) => crate::sign::task_membership(&crate::agent::shifu_home(), id)
+        Some(id) => crate::sign::task_membership(home, id)
             .map_err(|e| crate::trf!("看不出这个对话在哪个任务里（{e}），没有申请；稍后再试", "Cannot tell which task this conversation is in ({e}); nothing was asked. Try again shortly"))?,
         None => None,
     };
@@ -423,6 +445,8 @@ fn attribute(request: &mut Value, shifu_id: Option<&str>, shifu_home: &std::path
 fn attribute_with(request: &mut Value, shifu_id: Option<&str>, shifu_home: &std::path::Path, start: Result<record::Control, String>) -> bool {
     if let Some(name) = shifu_id.filter(|n| crate::agent::is_safe_name(n)) {
         request["conversation"] = json!(name);
+        // Where its task is looked up, so the relay looks again just before dispatch, after any wait.
+        request["taskHome"] = json!(shifu_home.to_string_lossy());
         // An unreadable task list or two memberships is not "in no task": carried, so the grant check refuses.
         match crate::sign::task_membership(shifu_home, name) {
             Ok(Some(task)) => request["task"] = json!(task),
@@ -623,9 +647,10 @@ mod tests {
         std::fs::write(&victim, "keep me").unwrap();
         let (id, file) = write_launch_token(&home).unwrap();
         assert!(launch_token_id(&id));
-        let wrapped = with_launch_token("/bin/shifu", "codex");
+        let wrapped = with_launch_token_in(&home, "/bin/shifu", "codex");
         assert!(!wrapped.0.contains("launch-tokens"), "the command names an ID, not a path: {}", wrapped.0);
-        if let Some(other) = wrapped.1 { let _ = std::fs::remove_file(other); }
+        assert!(wrapped.0.starts_with(&format!("{LAUNCH_HOME_ENV}='{}' ", home.display())), "{}", wrapped.0);
+        let _ = std::fs::remove_file(wrapped.1.expect("a secret"));
         // A path, a relative name or any other word is refused before anything is opened.
         for bad in [victim.to_str().unwrap(), "../notes.txt", "notes.txt", "", "0123456789ABCDEF", "0123456789abcde", "0123456789abcdef0"] {
             assert!(take_launch_token(&home, bad).is_err(), "{bad:?}");

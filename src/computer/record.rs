@@ -320,21 +320,24 @@ struct Caller {
     tokens: Vec<String>,
     /// Why the caller's task could not be told (`taskUnknown`): its grant cannot be checked against it.
     task_unknown: Option<String>,
+    /// The Shifu home its task is looked up in (`taskHome`): looked up again just before dispatch, after any wait.
+    task_home: Option<PathBuf>,
 }
 
 impl Caller {
     fn take(request: &mut Value) -> Caller {
-        let (conversation, task, generation, interim, preparing, tokens, task_unknown) = match request.as_object_mut() {
+        let (conversation, task, generation, interim, preparing, tokens, task_unknown, task_home) = match request.as_object_mut() {
             Some(map) => (map.remove("conversation"), map.remove("task"), map.remove("stopGeneration"), map.remove("interim"), map.remove("preparing"),
-                map.remove("grantTokens"), map.remove("taskUnknown")),
-            None => (None, None, None, None, None, None, None),
+                map.remove("grantTokens"), map.remove("taskUnknown"), map.remove("taskHome")),
+            None => (None, None, None, None, None, None, None, None),
         };
         let name = |value: Option<Value>| value.filter(|v| v.as_str().is_some_and(|s| !s.is_empty() && s.len() <= 200)).unwrap_or(Value::Null);
         let tokens = tokens.as_ref().and_then(Value::as_array).map(|all| all.iter().take(8)
             .filter_map(|t| t.as_str().filter(|t| super::grants::valid_token(t)).map(str::to_string)).collect()).unwrap_or_default();
         Caller { conversation: name(conversation), task: name(task), generation: generation.and_then(|g| g.as_u64()),
                  interim: interim.is_some_and(|i| i != false), preparing: preparing.is_some_and(|p| p == true), tokens,
-                 task_unknown: task_unknown.map(|v| v.as_str().unwrap_or("unknown").chars().take(200).collect()) }
+                 task_unknown: task_unknown.map(|v| v.as_str().unwrap_or("unknown").chars().take(200).collect()),
+                 task_home: task_home.as_ref().and_then(Value::as_str).map(PathBuf::from).filter(|h| h.is_absolute()) }
     }
 }
 
@@ -409,7 +412,16 @@ impl Relay {
         let grant = super::grants::find(&self.dir, &caller.tokens, generation, (self.clock)())
             .map_err(|denial| super::grants::denial_refusal(&denial))?;
         if let Some(why) = &caller.task_unknown { return Err(super::grants::task_unknown_refusal(why)); }
-        if super::grants::moved(&grant, &caller.task) { return Err(super::grants::moved_refusal()); }
+        // The conversation's task now, not as the caller saw it before its idle or typing wait: moved meanwhile, the
+        // grant of its former task does not hold.
+        let task = match (&caller.task_home, caller.conversation.as_str()) {
+            (Some(home), Some(name)) => match crate::sign::task_membership(home, name) {
+                Ok(task) => task.map_or(Value::Null, Value::from),
+                Err(why) => return Err(super::grants::task_unknown_refusal(&why)),
+            },
+            _ => caller.task.clone(),
+        };
+        if super::grants::moved(&grant, &caller.task) || super::grants::moved(&grant, &task) { return Err(super::grants::moved_refusal()); }
         if needs_foreground_grant(method, params) && !grant.foreground { return Err(super::grants::foreground_refusal()); }
         Ok(grant.apps)
     }

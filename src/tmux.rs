@@ -278,7 +278,7 @@ fn server_env_changes(vars: &[(String, String)]) -> (Vec<String>, Option<String>
     let drop_var = |key: &str| {
         let claude = key == "CLAUDECODE" || (key.starts_with("CLAUDE_") && key != "CLAUDE_CONFIG_DIR");
         let codex = key.starts_with("CODEX_") && key != "CODEX_HOME";
-        claude || codex || key.starts_with("ORCA_") || key == "SHIFU_ID" || key == crate::computer::LAUNCH_TOKEN_ENV
+        claude || codex || key.starts_with("ORCA_") || key == "SHIFU_ID" || key == crate::computer::LAUNCH_TOKEN_ENV || key == crate::computer::LAUNCH_HOME_ENV
     };
     let removed = vars.iter().map(|(k, _)| k).filter(|k| drop_var(k)).cloned().collect();
     let path = vars.iter().find(|(k, _)| k == "PATH").and_then(|(_, p)| {

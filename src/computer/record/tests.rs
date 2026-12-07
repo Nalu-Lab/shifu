@@ -1063,6 +1063,33 @@ fn a_read_that_prepares_an_action_is_checked_against_the_actions_grant_and_left_
 }
 
 #[test]
+fn the_relay_looks_up_the_task_again_just_before_dispatch() {
+    let dir = temp("task-at-dispatch");
+    let home = dir.join("shifu-home");
+    fs::create_dir_all(&home).unwrap();
+    fs::write(home.join("tasks.json"), r#"{"tasks":[{"id":"t-1","name":"One","agents":["a"]},{"id":"t-2","name":"Two","agents":[]}]}"#).unwrap();
+    let mut relay = checking_relay(&dir);
+    let me = grants::Caller { name: "a".into(), key: "a".into() };
+    let ask = grants::Ask { apps: vec!["com.apple.TextEdit".into()], foreground: false, duration: grants::DEFAULT_DURATION, reason: "x".into() };
+    let asked = grants::request(&dir, &me, &launch_token("a"), Some("t-1"), &ask, fixed_time()).unwrap();
+    grants::approve(&dir, asked["result"]["requestId"].as_str().unwrap(), fixed_time()).unwrap();
+    // As the CLI noted it when the command started, before any idle or typing wait.
+    let click = || with_tokens(json!({"id":1,"method":"click","conversation":"a","task":"t-1","taskHome":home,
+        "params":{"app":"com.apple.TextEdit","session":"s","elementIndex":1}}), &[launch_token("a")]);
+    let ok = json!({"id":1,"ok":true,"result":{"action":{"targetWindowId":7}}});
+    assert_eq!(relay.handle_current(click(), |_| Ok(ok.clone())).unwrap()["ok"], true);
+    // Moved to another task during the wait: the grant of the former one no longer holds, and nothing is sent.
+    fs::write(home.join("tasks.json"), r#"{"tasks":[{"id":"t-1","name":"One","agents":[]},{"id":"t-2","name":"Two","agents":["a"]}]}"#).unwrap();
+    assert_eq!(relay.handle_current(click(), |_| panic!("sent after the move")).unwrap()["error"]["code"], "grant_scope");
+    // The task list cannot be read now: not taken for "in no task".
+    fs::write(home.join("tasks.json"), "{ not json").unwrap();
+    assert_eq!(relay.handle_current(click(), |_| panic!("sent")).unwrap()["error"]["code"], "task_unknown");
+    let codes: Vec<Value> = lines(&dir).iter().map(|l| l["error"]["code"].clone()).collect();
+    assert_eq!(codes, [Value::Null, json!("grant_scope"), json!("task_unknown")]);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn stop_then_resume_voids_every_grant_approved_before_it() {
     let dir = temp("grant-stop");
     let mut relay = checking_relay(&dir);

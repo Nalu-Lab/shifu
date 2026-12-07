@@ -294,3 +294,40 @@ fn a_caller_without_a_grant_starts_no_helper_and_is_told_how_to_ask() {
     assert!(output.status.success());
     let _ = std::fs::remove_dir_all(&fixed);
 }
+
+/// The default two homes: a workbench agent of `~/.shifu` (no SHIFU_HOME) once the desktop app is installed, whose
+/// `shifu computer` commands pick `~/.shifu/app` for their settings. A conversation of the same name is in another
+/// task there. The request and every later check use the home the agent was launched in.
+// Debug builds only: a release CLI ignores SHIFU_COMPUTER_TEST_FIXED_HOME and would use the person's grants.
+#[cfg(all(target_os = "macos", debug_assertions))]
+#[test]
+fn grants_follow_the_home_the_agent_was_launched_in() {
+    use shifu::computer::grants;
+    use std::time::SystemTime;
+    let root = own_home().join("two-homes");
+    let _ = std::fs::remove_dir_all(&root);
+    let (workbench, app) = (root.join(".shifu"), root.join(".shifu/app"));
+    std::fs::create_dir_all(&app).unwrap();
+    std::fs::write(app.join("settings.json"), "{}").unwrap();
+    std::fs::write(workbench.join("tasks.json"), r#"{"tasks":[{"id":"t-work","name":"Work","agents":["claude-same"]}]}"#).unwrap();
+    std::fs::write(app.join("tasks.json"), r#"{"tasks":[{"id":"t-app","name":"App","agents":["claude-same"]}]}"#).unwrap();
+    let fixed = root.join("fixed");
+    let token = grants::new_token().unwrap();
+    let run = |launch_home: &std::path::Path, args: &[&str]| Command::new(env!("CARGO_BIN_EXE_shifu"))
+        .env("HOME", &root).env_remove("SHIFU_HOME").env_remove("SHIFU_SOCKET")
+        .env("SHIFU_COMPUTER_TEST_FIXED_HOME", &fixed).env("SHIFU_COMPUTER_HOME", root.join("computer"))
+        .env("SHIFU_COMPUTER_HELPER", "/nonexistent/two-homes-helper")
+        .env("SHIFU_ID", "claude-same").env("SHIFU_COMPUTER_TOKEN", &token).env("SHIFU_COMPUTER_LAUNCH_HOME", launch_home)
+        .arg("computer").args(args).output().unwrap();
+    let asked = run(&workbench, &["request", "--app", "com.apple.TextEdit", "--reason", "edit"]);
+    assert!(asked.status.success(), "{}{}", String::from_utf8_lossy(&asked.stdout), String::from_utf8_lossy(&asked.stderr));
+    // The card: the workbench conversation's task, not the app's namesake's.
+    let waiting = grants::list_requests(&fixed, SystemTime::now());
+    assert_eq!((waiting.len(), &waiting[0]["conversation"], &waiting[0]["task"]), (1, &serde_json::json!("claude-same"), &serde_json::json!("t-work")));
+    grants::approve(&fixed, waiting[0]["id"].as_str().unwrap(), SystemTime::now()).unwrap();
+    // Checked against the app home's task, the grant would not hold: so the later checks read the launch home too.
+    let elsewhere = run(&app, &["list-apps"]);
+    let refused: serde_json::Value = serde_json::from_slice(&elsewhere.stdout).unwrap();
+    assert_eq!(refused["error"]["code"], "grant_scope", "{refused}");
+    let _ = std::fs::remove_dir_all(&root);
+}

@@ -198,7 +198,7 @@ fn conditions(options: &Value, response: &Value) -> Result<Vec<Value>, String> {
 
 /// Fields at the top of a request that every sub-request carries to the relay: who asked, the stop generation
 /// noted when the request started (a Stop since then refuses the rest of it), and the caller's grant tokens.
-const CARRIED: [&str; 5] = ["stopGeneration", "conversation", "task", "taskUnknown", "grantTokens"];
+const CARRIED: [&str; 6] = ["stopGeneration", "conversation", "task", "taskUnknown", "taskHome", "grantTokens"];
 
 fn carried(request: &Value, mut sub: Value) -> Value {
     for key in CARRIED {

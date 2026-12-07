@@ -122,6 +122,9 @@ fn the_workbench_and_its_other_panes_never_get_a_conversations_token() {
     let token = shell_env(&socket, &pane, "SHIFU_COMPUTER_TOKEN", &home);
     assert_fresh_token(&token, "");
     assert_eq!(shell_env(&socket, &pane, "SHIFU_ID", &home), started.name);
+    // And the home it was launched in, which its grants are attributed to.
+    assert_eq!(shell_env(&socket, &pane, "SHIFU_COMPUTER_LAUNCH_HOME", &home), home.to_string_lossy());
+    assert_eq!(shell_env(&socket, &home_pane, "SHIFU_COMPUTER_LAUNCH_HOME", &home), "");
     assert!(!tmux(&socket, &["display-message", "-p", "-t", &pane, "#{pane_start_command}"]).contains(&token));
     no_token_files(&home);
 
