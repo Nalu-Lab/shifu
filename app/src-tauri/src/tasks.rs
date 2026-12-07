@@ -29,6 +29,10 @@ pub struct Task {
     /// (#313). A task the user makes in the same folder is theirs as usual.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub setup: bool,
+    /// Its conversations do not report back by themselves when they finish work another one handed them with
+    /// `shifu tell` (#366, `shifu::report`). Off unless the person turns reports off on the team bar.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub quiet_reports: bool,
 }
 
 fn yes() -> bool {
@@ -115,7 +119,7 @@ pub fn adopt_orphans(mut file: TaskFile, agents: &[AgentRef], now_ms: u64) -> Ta
                     auto_name: true,
                     created_at: a.created_at,
                     agents: vec![a.name.clone()],
-                    setup: false,
+                    setup: false, quiet_reports: false,
                 });
             }
         }
@@ -217,7 +221,7 @@ pub fn new_task_with_agent(mut file: TaskFile, project: &str, agent: &str, now_m
         None => (default_name(&file, project), true),
     };
     let id = unique_id(&file.tasks, now_ms);
-    file.tasks.push(Task { id, project: project.to_string(), name, auto_name, created_at: now_secs, agents: vec![agent.to_string()], setup: false });
+    file.tasks.push(Task { id, project: project.to_string(), name, auto_name, created_at: now_secs, agents: vec![agent.to_string()], setup: false, quiet_reports: false });
     file
 }
 
@@ -376,7 +380,7 @@ impl Tasks {
             n => (n.to_string(), false),
         };
         let id = unique_id(&file.tasks, now_ms());
-        file.tasks.push(Task { id: id.clone(), project, name, auto_name, created_at: agent::now_secs(), agents: vec![agent.clone()], setup });
+        file.tasks.push(Task { id: id.clone(), project, name, auto_name, created_at: agent::now_secs(), agents: vec![agent.clone()], setup, quiet_reports: false });
         file.current = Some(id);
         write(cfg, &file)?;
         Ok(Changed { file, agent: Some(agent) })
@@ -530,6 +534,16 @@ impl Tasks {
         write(cfg, &file)?;
         Ok(file)
     }
+
+    /// The team bar's "Reports back" switch (#366): `quiet` stops the task's conversations reporting back.
+    pub fn set_quiet_reports(&self, cfg: &Config, task_id: &str, quiet: bool) -> Res<TaskFile> {
+        let _held = self.guard();
+        let mut file = Self::current_file(cfg)?;
+        let task = file.tasks.iter_mut().find(|t| t.id == task_id).ok_or("no such task")?;
+        task.quiet_reports = quiet;
+        write(cfg, &file)?;
+        Ok(file)
+    }
 }
 
 #[cfg(test)]
@@ -548,7 +562,7 @@ mod tests {
             auto_name: true,
             created_at,
             agents: agents.iter().map(|s| s.to_string()).collect(),
-            setup: false,
+            setup: false, quiet_reports: false,
         }
     }
 
@@ -842,7 +856,7 @@ mod tests {
 
     #[test]
     fn a_conversation_started_where_setup_made_a_task_gets_a_personal_task() {
-        let install = Task { setup: true, ..task("t-1", "/Users/me", 1, &["terminal-install"]) };
+        let install = Task { setup: true, quiet_reports: false, ..task("t-1", "/Users/me", 1, &["terminal-install"]) };
         let file = TaskFile { current: Some("t-1".into()), tasks: vec![install.clone()], ..Default::default() };
         let got = adopt_orphans(file, &[aref("codex-a", "/Users/me", 5), aref("codex-b", "/Users/me", 6)], 9);
         assert_eq!(got.tasks[0], install, "the setup task takes no conversation");

@@ -524,7 +524,7 @@ mod tests {
         let home = std::env::temp_dir().join(format!("shifu-taskgoals-save-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&home);
         let cfg = Config { home: home.clone(), socket: "s".into(), shifu_bin: "shifu".into(), user_statusline: None };
-        let task = crate::tasks::Task { id: "t-1".into(), project: "/w".into(), name: "求职".into(), auto_name: false, created_at: 0, agents: vec![], setup: false };
+        let task = crate::tasks::Task { id: "t-1".into(), project: "/w".into(), name: "求职".into(), auto_name: false, created_at: 0, agents: vec![], setup: false, quiet_reports: false };
         let file = TaskFile { tasks: vec![task], ..TaskFile::default() };
         let opened = "# 清单\n- [ ] 投十家\n";
         // The first save starts from no file at all.
@@ -584,7 +584,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&home);
         ensure_dir(&home).unwrap();
         let cfg = Config { home, socket: "goals-test".into(), shifu_bin: "shifu".into(), user_statusline: None };
-        let task = crate::tasks::Task { id: "t-1".into(), project: "/w".into(), name: "task".into(), auto_name: false, created_at: 0, agents: vec!["codex-test".into()], setup: false };
+        let task = crate::tasks::Task { id: "t-1".into(), project: "/w".into(), name: "task".into(), auto_name: false, created_at: 0, agents: vec!["codex-test".into()], setup: false, quiet_reports: false };
         (cfg, TaskFile { tasks: vec![task], ..TaskFile::default() })
     }
 

@@ -124,7 +124,7 @@ export const taskReorder = (project: string, ids: string[]) => invoke<TaskFile>(
 /** One line of a task's record (#359), as `shifu::record::Event`. */
 export interface RecordEvent {
   at: number;
-  kind: "told" | "asked" | "answered" | "signed" | "sent_back";
+  kind: "told" | "asked" | "answered" | "reported" | "signed" | "sent_back";
   from: string | null;
   to: string | null;
   text: string;
@@ -132,6 +132,8 @@ export interface RecordEvent {
 }
 /** What the task's conversations told, asked, answered and signed, oldest first (the last 200). */
 export const taskRecord = (id: string) => invoke<RecordEvent[]>("task_record", { id });
+/** The team bar's "Reports back" switch (#366): `quiet` stops the task's conversations reporting back. */
+export const taskSetQuietReports = (task: string, quiet: boolean) => invoke<TaskFile>("task_set_quiet_reports", { task, quiet });
 /** The last `lines` lines a conversation shows, read-only (#364); null when it has no pane of its own to read. */
 export const agentPeek = (name: string, lines: number) => invoke<string | null>("agent_peek", { name, lines });
 export const agentReorder = (task: string, names: string[]) => invoke<TaskFile>("agent_reorder", { task, names });

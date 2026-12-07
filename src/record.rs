@@ -12,6 +12,8 @@ pub enum Kind {
     Told,
     Asked,
     Answered,
+    /// A conversation's result going back, by itself, to the one that handed it the work (#366).
+    Reported,
     Signed,
     /// A sign-off that asked for changes.
     SentBack,
@@ -169,10 +171,13 @@ fn message_event(m: Message) -> Option<Event> {
     let said = said(whole.as_deref().unwrap_or(&m.text))?;
     Some(Event {
         at: m.created_at,
-        kind: if said.asked { Kind::Asked } else { Kind::Told },
+        kind: if m.id.starts_with("report-") { Kind::Reported } else if said.asked { Kind::Asked } else { Kind::Told },
         from: m.from.or(said.from),
         to: Some(m.agent),
-        text: shorten(said.text),
+        // A report says what it is in its head (`report::text`); the record's head says it already.
+        text: shorten(if m.id.starts_with("report-") {
+            said.text.trim_start_matches("Done with what you handed over: ").trim_start_matches("做完了你交代的事：")
+        } else { said.text }),
         commit: None,
     })
 }
@@ -262,6 +267,7 @@ fn line(e: &Event) -> String {
         Kind::Told => crate::trf!("{when}  {from} → {to}：{}", "{when}  {from} → {to}: {}", e.text),
         Kind::Asked => crate::trf!("{when}  {from} 问 {to}：{}", "{when}  {from} asked {to}: {}", e.text),
         Kind::Answered => crate::trf!("{when}  {from} 回答 {to}：{}", "{when}  {from} answered {to}: {}", e.text),
+        Kind::Reported => crate::trf!("{when}  {from} 向 {to} 汇报：{}", "{when}  {from} reported to {to}: {}", e.text),
         Kind::Signed | Kind::SentBack => {
             let commit = e.commit.as_deref().map(|c| format!(" @{c}")).unwrap_or_default();
             if e.kind == Kind::Signed {
@@ -387,6 +393,12 @@ mod tests {
         assert_eq!(brief[3], (Kind::Answered, Some("codex-a"), Some("claude-b"), "yes, main"));
         assert_eq!(got.len(), 4);
         assert_eq!(got[0].commit.as_deref(), Some("abcdef1"));
+
+        // A report going back by itself (#366) is its own kind, without the head that says what it is.
+        write("inbox/claude-b/report-1-2.json", &msg("report-1-2", "claude-b", 32, "(from codex-a) Done with what you handed over: merged #12", "received", Some("codex-a")));
+        let reported = events(&home, "t-1", &members).unwrap().into_iter().find(|e| e.kind == Kind::Reported).unwrap();
+        assert_eq!((reported.from.as_deref(), reported.to.as_deref(), reported.text.as_str()), (Some("codex-a"), Some("claude-b"), "merged #12"));
+        std::fs::remove_file(home.join("inbox/claude-b/report-1-2.json")).unwrap();
 
         // codex-a's name was reused by a conversation made at 35. What an outsider told the earlier codex-a (made at
         // 1) is not this task's; what passed between the earlier one and claude-b stays, as claude-b's.

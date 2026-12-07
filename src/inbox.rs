@@ -1172,11 +1172,11 @@ fn native_received(input: &mut Input, history: &[(PathBuf, Input)]) -> Res<bool>
     Ok(false)
 }
 
-/// A native UserPromptSubmit hook confirms receipt; writing bytes alone does not.
-pub fn acknowledge(home: &Path, agent: &Agent, prompt: &str) -> Res<()> {
+/// A native UserPromptSubmit hook confirms receipt; writing bytes alone does not. Returns the message it confirmed.
+pub fn acknowledge(home: &Path, agent: &Agent, prompt: &str) -> Res<Option<Input>> {
     let dir = directory(home, &agent.name)?;
     if !dir.exists() {
-        return Ok(());
+        return Ok(None);
     }
     let _lock = lock(&dir)?;
     let mut history = inputs(home, &agent.name)?;
@@ -1184,8 +1184,8 @@ pub fn acknowledge(home: &Path, agent: &Agent, prompt: &str) -> Res<()> {
     let mut written = history.iter().enumerate().filter(|(_, (_, row))| {
         matches(row, agent) && row.phase == Phase::Written && row.text.trim() == prompt.trim()
     });
-    let Some((index, _)) = written.next() else { return Ok(()) };
-    if written.next().is_some() { return Ok(()); }
+    let Some((index, _)) = written.next() else { return Ok(None) };
+    if written.next().is_some() { return Ok(None); }
 
     // A hook and its transcript row are two observations of the same submission.
     // Resolve earlier hook receipts before giving this text to the pending input.
@@ -1206,12 +1206,13 @@ pub fn acknowledge(home: &Path, agent: &Agent, prompt: &str) -> Res<()> {
         && same_conversation(row, agent) && row.text.trim() == prompt.trim()
         && matches!(row.phase, Phase::Delivering | Phase::Written | Phase::Received | Phase::Unknown)
         && !(row.phase == Phase::Received && row.native_receipt_end.is_some_and(|end| end <= candidate.transcript_offset))) {
-        return Ok(());
+        return Ok(None);
     }
     let (dest, input) = &mut history[index];
     input.phase = Phase::Received;
     input.reason = None;
-    save(dest, input)
+    save(dest, input)?;
+    Ok(Some(input.clone()))
 }
 
 #[cfg(test)]

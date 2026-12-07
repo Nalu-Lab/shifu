@@ -318,9 +318,20 @@ fn handle(kind: &str, event: &str) -> Res<()> {
     agent::save(&updated)?;
     drop(lock);
     if event == "UserPromptSubmit" && !input.from_sub_agent {
-        if let Some(prompt) = input.prompt.as_deref() {
-            crate::inbox::acknowledge(&agent::shifu_home(), &updated, prompt)?;
+        let started = match input.prompt.as_deref() {
+            Some(prompt) => crate::inbox::acknowledge(&agent::shifu_home(), &updated, prompt)?,
+            None => None,
+        };
+        // Who handed this turn over, so its end can report back to them (#366).
+        if let Err(e) = crate::report::handed(&agent::shifu_home(), &name, started.as_ref()) {
+            log_error(event, &e);
         }
+    }
+    // A turn just finished: work another conversation handed over goes back to it (#366).
+    if event == "Stop" && updated.turn_done && !agent.turn_done
+        && let Err(e) = crate::report::report_back(&agent::shifu_home(), &name, &updated)
+    {
+        log_error(event, &e);
     }
     if updated.status != agent.status {
         announce_status(updated.status)?;
@@ -533,13 +544,13 @@ fn lead_note(home: &std::path::Path, name: &str, agents: &[String], order: &[Str
     if lead == name {
         let others = agents.iter().filter(|m| **m != name).map(|m| format!("`{m}`")).collect::<Vec<_>>().join(", ");
         crate::trf!(
-            "你是这个任务的组长，同任务的 {others} 向你汇报：用 shifu read 看它们的进展，用 shifu tell 交代事；只把需要我决定的事带给我。",
-            "You lead this task; {others} in it report to you. Check on them with shifu read, hand work out with shifu tell, and bring me only what needs my decision.",
+            "你是这个任务的组长，同任务的 {others} 向你汇报：用 shifu tell 交代事，它们做完会自动把结果发回给你；用 shifu read 看进展；只把需要我决定的事带给我。",
+            "You lead this task; {others} in it report to you. Hand work out with shifu tell, and each one's result comes back to you by itself when it finishes; check on them with shifu read, and bring me only what needs my decision.",
         )
     } else {
         crate::trf!(
-            "这个任务的组长是 `{lead}`：做完一件事用 shifu tell 告诉它，拿不准的先 shifu ask 它；我直接跟你说的事照我说的做。",
-            "This task's lead is `{lead}`: when you finish something, tell it with shifu tell, and ask it with shifu ask when unsure; what I tell you directly still comes first.",
+            "这个任务的组长是 `{lead}`：它用 shifu tell 交给你的事，你做完时最后一段话会自动发回给它，所以把结果写在最后；别的进展用 shifu tell 告诉它，拿不准的先 shifu ask 它；我直接跟你说的事照我说的做。",
+            "This task's lead is `{lead}`: when you finish work it handed you with shifu tell, your closing message goes back to it by itself, so end with the result; tell it other news with shifu tell, and ask it with shifu ask when unsure; what I tell you directly still comes first.",
         )
     }
 }

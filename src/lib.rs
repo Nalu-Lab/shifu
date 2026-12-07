@@ -34,6 +34,7 @@ pub mod stepfun;
 pub mod subprocess;
 pub mod qwen;
 pub mod record;
+pub mod report;
 pub mod tabs;
 pub mod tmux;
 pub mod topic;

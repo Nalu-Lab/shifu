@@ -80,6 +80,7 @@ async function start(browser, server, state) {
           const text = state.screens?.[args.name] ?? null;
           return new Promise((done) => setTimeout(() => { state.reading -= 1; done(text); }, state.peekDelayMs ?? 0));
         }
+        case "task_set_quiet_reports": { const t = state.file.tasks.find((x) => x.id === args.task); t.quiet_reports = args.quiet; return copy(state.file); }
         case "agent_reorder": case "task_make_lead": (state.file.agent_order ??= {})[args.task] = args.names; return copy(state.file);
         case "pm_dir": return "/h/pm";
         case "daily_dir": return "/h/daily";
@@ -256,4 +257,18 @@ scene("with the sidebar hidden, the team bar leaves the window buttons' corner f
   })()`);
   expect(hit).toBe(true);
   await shot(page, "4-side-hidden");
+});
+
+scene("Reports back is on unless the task turns it off, and the switch saves the choice", async (open) => {
+  const page = await open(state());
+  const reports = page.locator(".team-reports");
+  await expect.poll(() => reports.textContent()).toBe("Reports back: on");
+  expect(await reports.getAttribute("aria-pressed")).toBe("true");
+  await reports.click();
+  await expect.poll(() => reports.textContent()).toBe("Reports back: off");
+  expect(await page.evaluate("window.__calls.task_set_quiet_reports")).toEqual([{ task: "t-release", quiet: true }]);
+  expect(await page.evaluate("window.__state.file.tasks.find((t) => t.id === 't-release').quiet_reports")).toBe(true);
+  await reports.click();
+  await expect.poll(() => reports.textContent()).toBe("Reports back: on");
+  await shot(page, "5-reports");
 });

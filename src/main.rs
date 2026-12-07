@@ -15,6 +15,7 @@ const USAGE: &str = "shifu — 多 agent 终端工作台
   shifu status [--json]        Shifu 应用里每个对话在干什么、等了多久、在等什么、最后一句
   shifu tell <对话> [--from 谁] <话>
                                往停着的对话发消息；加 --queue --id <ID> 可向原会话排队追加
+                               从另一个对话发出时，那件事做完会自动把结果发回给你
   shifu sign … / shifu signs   记录、查看任务签字
   shifu ask <对话> [--wait 秒] <问题>
                                问另一个对话并等它用 shifu reply 回答；等不到时答复自动送回你的对话
@@ -54,6 +55,7 @@ usage:
   shifu status [--json]        what each conversation in the Shifu app is doing, how long it has waited, what for, its last line
   shifu tell <conversation> [--from who] <message>
                                send a message to a conversation that has stopped; add --queue --id <ID> to queue it for that session
+                               sent from another conversation, the work comes back to you when it is done
   shifu sign … / shifu signs   record and list task sign-offs
   shifu ask <conversation> [--wait seconds] <question>
                                ask another conversation and wait for its shifu reply; if it comes late, the answer is sent to your conversation
