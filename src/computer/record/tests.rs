@@ -330,6 +330,7 @@ fn waiting_gate(during_wait: impl Fn() + 'static) -> Gate {
         }),
         sleep: Box::new(|_| {}),
         clock: None,
+        typing_wait: false,
         stop: Box::new(|| false),
     }
 }
@@ -785,5 +786,25 @@ fn an_oversized_switch_is_refused_whole_even_if_it_starts_with_a_running_state()
     text.push_str("garbage");
     fs::write(dir.join(CONTROL_FILE), &text).unwrap();
     assert!(read_control(&dir).is_err(), "the trailing bytes past the limit were not seen");
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn the_record_names_exactly_the_requests_paused_while_the_person_types() {
+    // observation pauses by foreground::changes_screen on every platform; the record's kinds are macOS-only.
+    for method in ["click", "performSecondaryAction", "setValue", "typeText", "pasteText", "pressKey", "hotkey", "scroll", "drag",
+        "getAppState", "getDesktopState", "zoom", "listApps", "listWindows", "handshake", "stop"] {
+        assert_eq!(kind(method).is_some(), crate::computer::foreground::changes_screen(method), "{method}");
+    }
+}
+
+#[test]
+fn an_outdated_helper_is_not_asked_the_typing_question_and_nothing_is_recorded() {
+    let dir = temp("typing-outdated");
+    let mut relay = Relay::new(dir.clone());
+    relay.helper_current = false;
+    let answer = relay.handle(json!({"id":1,"method":"typingState","params":{"app":"x"},"conversation":"c"}), |_| panic!("forwarded")).unwrap();
+    assert_eq!(answer["ok"], false);
+    assert!(!dir.join("actions").exists(), "the question was recorded");
     let _ = fs::remove_dir_all(&dir);
 }

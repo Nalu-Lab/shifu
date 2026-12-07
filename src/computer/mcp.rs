@@ -82,13 +82,13 @@ const WAIT_FOR: Param = p("wait_for", "--wait-for", Kind::Text, "Observe again u
 const WAIT_FOR_GONE: Param = p("wait_for_gone", "--wait-for-gone", Kind::Text, "Observe again until element text containing this is gone.");
 const WAIT_FOR_ENABLED: Param = p("wait_for_enabled", "--wait-for-enabled", Kind::Text, "Observe again until the element matching this text is enabled.");
 const WAIT_FOR_WINDOW: Param = p("wait_for_window", "--wait-for-window", Kind::Text, "Wait for a window whose title contains this; after an action, a newly opened one in the same process.");
-const TIMEOUT_MS: Param = p("timeout_ms", "--timeout-ms", Kind::Integer, "Most milliseconds to wait for the conditions (at most 30000).");
+const TIMEOUT_MS: Param = p("timeout_ms", "--timeout-ms", Kind::Integer, "Most milliseconds to wait for the conditions (at most 30000). On an action without idle_wait_ms, also the most to wait for the person to stop typing in the target app (or, for foreground or clipboard steps, to be idle).");
 const EXPECT_PATH: Param = p("expect_path", "--expect-path", Kind::Text, "Absolute path that must exist afterwards.");
 const EXPECT_MISSING_PATH: Param = p("expect_missing_path", "--expect-missing-path", Kind::Text, "Absolute path that must not exist afterwards.");
 const FOREGROUND_FALLBACK: Param = p("foreground_fallback", "--foreground-fallback", Kind::Flag, "With a wait condition: read once briefly in the foreground before timing out, then restore the previous app. Skipped while the person is using the computer. Only with the person's permission to take the foreground.");
 const RESTORE_WINDOW: Param = p("restore_window", "--restore-window", Kind::Flag, "Bring the window to the front for this step. Runs only after the person has been idle for 10 seconds (else user_active), then restores their app, window and mouse. Only when the background route does not work and the person allows it.");
 const KEEP_FOREGROUND: Param = p("keep_foreground", "--keep-foreground", Kind::Flag, "With restore_window, in the middle of a multi-step foreground flow: keep the foreground for the next step (leave it off the last step).");
-const IDLE_WAIT_MS: Param = p("idle_wait_ms", "--idle-wait-ms", Kind::Integer, "For foreground or clipboard steps: most milliseconds to wait for the person to be idle (default 90000, at most 600000).");
+const IDLE_WAIT_MS: Param = p("idle_wait_ms", "--idle-wait-ms", Kind::Integer, "Most milliseconds to wait for the person before an action: to stop typing in the target app, or, for foreground or clipboard steps, to be idle (default 90000, at most 600000).");
 const TEXT: Param = p("text", "--text", Kind::Text, "The text, sent literally.");
 const KEY: Param = p("key", "--key", Kind::Text, "Key or chord, e.g. Return, Escape, Tab, CmdOrCtrl+A, Cmd+Shift+G.");
 
@@ -848,7 +848,8 @@ impl<'a> Server<'a> {
         let (shared, key, call, dispatched, dispatch, accepted) = (&self.shared, self.current.clone(), &mut self.backend.call, &mut self.dispatched, &self.backend.dispatch, &self.accepted);
         let mut guarded = |request: Value, before_write: &dyn Fn() -> Option<Value>| {
             if lock(shared).stopped(key.as_deref()) { return Ok(super::observation::not_sent()); }
-            if request["method"] != "handshake" { *dispatched = true; }
+            // Neither the handshake nor the typing question reads a window, so neither leaves a snapshot behind.
+            if request["method"] != "handshake" && request["method"] != "typingState" { *dispatched = true; }
             let stopped = || lock(shared).stopped(key.as_deref());
             call(request, &|| if stopped() { Some(super::observation::not_sent()) } else { before_write() })
         };
@@ -1638,6 +1639,85 @@ mod tests {
         kinds.sort();
         assert_eq!(kinds, [("click".to_string(), "x".to_string()), ("paste-text".to_string(), "x".to_string())]);
         let _ = std::fs::remove_dir_all(&control);
+    }
+
+    /// An MCP click aimed at the app the person types in: the helper says they are typing for the first `typing`
+    /// questions, then not; at dispatch it refuses the click if `typing_at_dispatch`. During the wait the gate's
+    /// sleep runs `between` (nothing, or a Stop and Resume). Returns the click's reply body, the methods the fake
+    /// helper saw and the record's rows.
+    #[cfg(target_os = "macos")]
+    fn mcp_click_while_typing(name: &str, typing: usize, typing_at_dispatch: bool, between: impl Fn(&Path) + 'static) -> (Value, Vec<String>, Vec<Value>) {
+        use super::super::record;
+        let control = temp(name);
+        std::fs::create_dir_all(&control).unwrap();
+        let relay = Rc::new(RefCell::new(record::Relay::new(control.clone())));
+        let forwarded: Rc<RefCell<Vec<String>>> = Rc::default();
+        let (to_helper, seen) = (relay.clone(), forwarded.clone());
+        let switch = control.clone();
+        let between = Rc::new(between);
+        let backend = Backend {
+            call: Box::new(move |r, before_write| {
+                if let Some(stopped) = before_write() { return Ok(stopped); }
+                to_helper.borrow_mut().handle(r, |f| {
+                    let method = f["method"].as_str().unwrap_or("").to_string();
+                    let asked = seen.borrow().iter().filter(|m| *m == "typingState").count();
+                    seen.borrow_mut().push(method.clone());
+                    if let Some(h) = supports_everything(f) { return Ok(h); }
+                    Ok(match method.as_str() {
+                        "typingState" => json!({"id":1,"ok":true,"result":{"pid":45,"typing":asked < typing,"secondsSinceKey":0.2}}),
+                        _ if typing_at_dispatch => json!({"id":1,"ok":false,"error":{"code":"user_active","message":"typing","reason":"typing","secondsSinceKey":"0.10"}}),
+                        _ => json!({"id":1,"ok":true,"result":{"action":{"targetWindowId":42}}}),
+                    })
+                })
+            }),
+            gate: Box::new(move || {
+                let mut gate = foreground::test_gate(Mode::WhenIdle, vec![100.0]);
+                gate.typing_wait = true;
+                let (switch, between) = (switch.clone(), between.clone());
+                gate.sleep = Box::new(move |_| between(&switch));
+                Ok(gate)
+            }),
+            persist: Box::new(|_| true),
+            acknowledge: Box::new(|_| {}),
+            doctor: Box::new(|| Ok(json!({}))),
+            dispatch: record_dispatch(control.clone(), None, Box::new(|| Ok(()))),
+        };
+        let mut s = Server::new("mcp-test".into(), backend);
+        s.accept = read_accept(control.clone());
+        let messages = [json!({"jsonrpc":"2.0","id":"click","method":"tools/call","params":{"name":"click","arguments":{"app":"x","x":5,"y":5,"no_screenshot":true}}})];
+        let out = Sink::default();
+        s.serve(open_until(&messages, &out, 1), out.clone()).unwrap();
+        let reply = out.replies().into_iter().find(|r| r["id"] == "click").unwrap();
+        let rows = records(&control);
+        let _ = std::fs::remove_dir_all(&control);
+        (body(&reply["result"]), forwarded.take(), rows)
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn an_mcp_action_waits_while_the_person_types_and_is_never_resent() {
+        use super::super::record;
+        let clicks = |saw: &[String]| saw.iter().filter(|m| *m == "click").count();
+        // Typing, then not: the click is sent once, after the wait.
+        let (reply, saw, rows) = mcp_click_while_typing("typing-wait", 2, false, |_| {});
+        assert_eq!(reply["ok"], true, "{reply}");
+        assert_eq!((saw.iter().filter(|m| *m == "typingState").count(), clicks(&saw)), (3, 1));
+        assert!(reply["result"]["typingPause"]["waitedMs"].is_u64());
+        assert_eq!(rows.iter().filter(|l| l["kind"] == "click").count(), 1, "{rows:?}");
+        // Typing starts after the wait: refused at dispatch, once, and not sent again.
+        let (reply, saw, rows) = mcp_click_while_typing("typing-dispatch", 0, true, |_| {});
+        assert_eq!((reply["error"]["code"].as_str(), reply["result"]["recovery"]["nextStep"].as_str()), (Some("user_active"), Some("observe")));
+        assert_eq!(clicks(&saw), 1);
+        assert_eq!(rows.iter().filter(|l| l["kind"] == "click").count(), 1, "{rows:?}");
+        // The person Stops and Resumes during the wait and keeps typing: the wait ends at the next question, as the
+        // click's one refusal, and the helper never sees the click.
+        let (reply, saw, rows) = mcp_click_while_typing("typing-stop", usize::MAX, false, |switch| {
+            record::stop_all(switch, std::time::SystemTime::now()).unwrap();
+            record::resume(switch, std::time::SystemTime::now(), |_| Ok(())).unwrap();
+        });
+        assert_eq!(reply["error"]["code"], "computer_stopped", "{reply}");
+        assert_eq!((clicks(&saw), saw.iter().filter(|m| *m == "typingState").count()), (0, 1), "{saw:?}");
+        assert_eq!(rows.iter().map(|l| (l["kind"].clone(), l["error"]["code"].clone())).collect::<Vec<_>>(), [(json!("click"), json!("computer_stopped"))]);
     }
 
     #[test]

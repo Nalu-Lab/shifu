@@ -55,6 +55,7 @@ pub const HELP: &str = "shifu computer — 操作本机窗口，不依赖 Orca
 --background-only 强制只读或对文本框 AXSetValue；拒绝前台恢复、点击、合成输入和剪贴板。
 默认后台操作，不切前台、不动鼠标和剪贴板。--restore-window 和 paste-text 会占用前台或剪贴板：
 只在本人已有 10 秒没碰键盘鼠标时执行：默认最多等 90 秒（--idle-wait-ms 可改，上限 600000；只给 --timeout-ms 时按它），仍在用才返回 user_active；结束后还原原应用、窗口和鼠标位置。
+本人正在目标应用里打字时，任何动作都等本人停手再发（同一个上限，--idle-wait-ms 对后台动作也可用），一直在打字就返回 user_active。
 多步前台流程的中间一步可加 --keep-foreground，暂不还原前台（鼠标仍还原）。
 SHIFU_COMPUTER_FOREGROUND=never 或 settings.json 的 \"computer_foreground\": \"never\" 完全禁止前台；
 SHIFU_COMPUTER_IDLE_SECONDS / \"computer_idle_seconds\" 调整空闲秒数。
@@ -104,6 +105,7 @@ Add --capture-id to a coordinate click, scroll or drag: good once, within 60 s o
 --background-only allows only reads and AXSetValue on text fields; refuses foreground restore, clicks, synthetic input and the clipboard.
 Actions run in the background by default: no switching apps, no moving the mouse, no clipboard. --restore-window and paste-text take the foreground or the clipboard:
 they run only once the person has not touched keyboard or mouse for 10 seconds: by default wait up to 90 seconds (--idle-wait-ms changes it, up to 600000; with only --timeout-ms, that is used), and return user_active if they are still busy; afterwards the previous app, window and mouse position are restored.
+While the person is typing in the target app, any action waits for them to stop (same limit; --idle-wait-ms works for background actions too), and returns user_active if they keep typing.
 A middle step of a multi-step foreground flow may add --keep-foreground to keep the foreground for now (the mouse is still restored).
 SHIFU_COMPUTER_FOREGROUND=never or \"computer_foreground\": \"never\" in settings.json forbids the foreground entirely;
 SHIFU_COMPUTER_IDLE_SECONDS / \"computer_idle_seconds\" sets the idle seconds.
@@ -222,14 +224,30 @@ fn dispatch(request: Value, gate: &foreground::Gate, fixed: &std::path::Path, st
     }
     let record_request = request.clone();
     let method = request["method"].as_str().unwrap_or("").to_string();
-    // Whether the request itself went out (not just a capability handshake): if it did, the relay recorded it.
+    let generation = request["stopGeneration"].as_u64();
+    // Whether the request itself went out (not just a capability handshake or the typing question): if it did, and
+    // was written, the relay recorded it.
     let mut sent = false;
     let response = observation::execute_gated(request, gate, |r: Value, before_write: &dyn Fn() -> Option<Value>| {
-        if r["method"] != "handshake" { sent = true; }
+        if r["method"] != "handshake" && r["method"] != "typingState" { sent = true; }
+        // Between the typing questions, the switch as the relay reads it for the action: a Stop since the action was
+        // accepted (even one already lifted) ends the wait, as the action's own refusal.
+        if r["method"] == "typingState" && let Some(accepted) = generation {
+            match record::read_control(fixed) {
+                Ok(control) if control.generation == accepted && !control.stopped => {}
+                Ok(_) => return Ok(record::stopped_refusal(None)),
+                Err(e) => return Ok(record::stopped_refusal(Some(e))),
+            }
+        }
         call(r, before_write)
     })?;
+    let written = sent && response["result"]["notSent"] != true;
     let local = match response["error"]["code"].as_str() {
-        Some(code @ ("user_active" | "foreground_disabled")) if guarded => Some(code),
+        // The gates' refusals before anything was written; the helper's own (typing just before dispatch) went
+        // through the relay, which recorded it.
+        Some(code @ ("user_active" | "foreground_disabled")) if guarded && !written => Some(code),
+        // The typing question's answer that ended the wait (a Stop, a protected app): the action was never sent.
+        Some(code) if guarded && !written && foreground::ENDS_TYPING_WAIT.contains(&code) => Some(code),
         // A helper without a capability the request needs: refused here, before the request is sent.
         Some(code @ ("feature_unsupported" | "background_only_unsupported")) if !sent && method != "handshake" => Some(code),
         _ => None,
@@ -369,7 +387,7 @@ mod tests {
         let waited = std::rc::Rc::new(std::cell::Cell::new(false));
         let seen = waited.clone();
         let gate = foreground::Gate {
-            mode: foreground::Mode::WhenIdle, idle_seconds: 10.0, sleep: Box::new(|_| {}), clock: None, stop: Box::new(|| false),
+            mode: foreground::Mode::WhenIdle, idle_seconds: 10.0, sleep: Box::new(|_| {}), clock: None, stop: Box::new(|| false), typing_wait: false,
             person_idle: Box::new(move || {
                 // Were the request to wait, the person resumes meanwhile.
                 seen.set(true);
@@ -484,7 +502,7 @@ mod tests {
     fn a_foreground_request_refused_by_the_gate_is_recorded_without_being_sent() {
         let control = std::env::temp_dir().join(format!("shifu-gate-record-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&control);
-        let gate = foreground::Gate { mode: foreground::Mode::Never, idle_seconds: 10.0, sleep: Box::new(|_| {}), clock: None, stop: Box::new(|| false),
+        let gate = foreground::Gate { mode: foreground::Mode::Never, idle_seconds: 10.0, sleep: Box::new(|_| {}), clock: None, stop: Box::new(|| false), typing_wait: false,
             person_idle: Box::new(|| Some(0.0)) };
         let r = request(&args(&["paste-text", "--app", "x", "--text", "hello"]), "a").unwrap();
         let mut relay = record::Relay::new(control.clone());
@@ -527,6 +545,138 @@ mod tests {
         let response = dispatch(r, &gate, &control, false, |r, _| relay.handle(r, |_| panic!("dispatched"))).unwrap();
         assert_eq!(response["error"]["code"], "feature_unsupported");
         assert_eq!(lines().len(), 2);
+        let _ = std::fs::remove_dir_all(&control);
+    }
+
+    #[cfg(target_os = "macos")]
+    fn typing_record_rows(control: &std::path::Path) -> Vec<Value> {
+        let Ok(days) = std::fs::read_dir(control.join("actions")) else { return Vec::new() };
+        days.flatten().filter(|e| e.path().extension().is_some_and(|x| x == "jsonl"))
+            .flat_map(|e| std::fs::read_to_string(e.path()).unwrap().lines().map(|l| serde_json::from_str::<Value>(l).unwrap()).collect::<Vec<_>>()).collect()
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn an_action_held_back_while_the_person_types_is_recorded_once_and_never_sent() {
+        let control = std::env::temp_dir().join(format!("shifu-typing-record-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&control);
+        let gate = foreground::Gate { typing_wait: true, ..foreground::test_gate(foreground::Mode::WhenIdle, vec![f64::MAX]) };
+        let mut relay = record::Relay::new(control.clone());
+        // The wait limit goes through the real parser and its checks, as a caller would give it.
+        let mut r = request(&args(&["click", "--app", "x", "--x", "1", "--y", "1", "--idle-wait-ms", "1000"]), "a").unwrap();
+        r["stopGeneration"] = json!(0);
+        let mut asked = 0;
+        let response = dispatch(r, &gate, &control, false, |r, _| relay.handle(r, |f| {
+            assert_eq!(f["method"], "typingState", "the click was sent");
+            asked += 1;
+            Ok(json!({"id":1,"ok":true,"result":{"pid":45,"typing":true,"secondsSinceKey":0.2,"typingWindowSeconds":3}}))
+        })).unwrap();
+        assert_eq!(response["error"]["code"], "user_active");
+        assert_eq!(response["result"]["foregroundGate"]["reason"], "typing");
+        assert!(asked > 1, "it did not wait");
+        let rows = typing_record_rows(&control);
+        assert_eq!(rows.len(), 1, "{rows:?}");
+        assert_eq!((&rows[0]["kind"], &rows[0]["error"]), (&json!("click"), &json!({"code":"user_active"})));
+        // Reads never wait and are never asked about.
+        let mut read = request(&args(&["get-app-state", "--app", "x"]), "a").unwrap();
+        read["stopGeneration"] = json!(0);
+        let answer = dispatch(read, &gate, &control, false, |r, _| relay.handle(r, |f| { assert_eq!(f["method"], "getAppState"); Ok(json!({"id":1,"ok":true,"result":{}})) })).unwrap();
+        assert_eq!(answer["ok"], true);
+        let _ = std::fs::remove_dir_all(&control);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_stop_during_the_typing_wait_ends_it_as_the_actions_one_refusal() {
+        for resume in [false, true] {
+            let control = std::env::temp_dir().join(format!("shifu-typing-stop-{}-{resume}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&control);
+            std::fs::create_dir_all(&control).unwrap();
+            let generation = record::read_control(&control).unwrap().generation;
+            let switch = control.clone();
+            // The person keeps typing throughout; during the first pause they press Stop (and, in the second run,
+            // Resume right after).
+            let once = std::cell::Cell::new(false);
+            let gate = foreground::Gate { typing_wait: true, sleep: Box::new(move |_| {
+                if !once.replace(true) {
+                    record::stop_all(&switch, std::time::SystemTime::now()).unwrap();
+                    if resume { record::resume(&switch, std::time::SystemTime::now(), |_| Ok(())).unwrap(); }
+                }
+            }), ..foreground::test_gate(foreground::Mode::WhenIdle, vec![f64::MAX]) };
+            let mut relay = record::Relay::new(control.clone());
+            let mut r = request(&args(&["click", "--app", "x", "--x", "1", "--y", "1"]), "a").unwrap();
+            r["stopGeneration"] = json!(generation);
+            let mut asked = 0;
+            let response = dispatch(r, &gate, &control, false, |r, _| relay.handle(r, |f| {
+                assert_eq!(f["method"], "typingState", "the click was sent");
+                asked += 1;
+                Ok(json!({"id":1,"ok":true,"result":{"pid":45,"typing":true,"secondsSinceKey":0.2}}))
+            })).unwrap();
+            assert_eq!((response["error"]["code"].as_str(), asked), (Some("computer_stopped"), 1), "resume {resume}");
+            let rows = typing_record_rows(&control);
+            assert_eq!(rows.len(), 1, "{rows:?}");
+            assert_eq!((&rows[0]["kind"], &rows[0]["error"]), (&json!("click"), &json!({"code":"computer_stopped"})));
+            let _ = std::fs::remove_dir_all(&control);
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_protected_app_ends_the_typing_question_and_is_recorded_once_as_the_action() {
+        let control = std::env::temp_dir().join(format!("shifu-typing-protected-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&control);
+        let gate = foreground::Gate { typing_wait: true, ..foreground::test_gate(foreground::Mode::WhenIdle, vec![f64::MAX]) };
+        let mut relay = record::Relay::new(control.clone());
+        let mut r = request(&args(&["click", "--app", "Passwords", "--x", "1", "--y", "1"]), "a").unwrap();
+        r["stopGeneration"] = json!(0);
+        let mut sent = Vec::new();
+        let response = dispatch(r, &gate, &control, false, |r, _| relay.handle(r, |f| {
+            sent.push(f["method"].as_str().unwrap().to_string());
+            Ok(json!({"id":1,"ok":false,"error":{"code":"app_blocked","message":"blocked"}}))
+        })).unwrap();
+        assert_eq!(sent, ["typingState"], "the click was sent");
+        assert_eq!(response["error"]["code"], "app_blocked");
+        let rows = typing_record_rows(&control);
+        assert_eq!(rows.len(), 1, "{rows:?}");
+        assert_eq!((&rows[0]["kind"], &rows[0]["error"]), (&json!("click"), &json!({"code":"app_blocked"})));
+        // A helper that does not know the question: the click goes, and only it is recorded.
+        let _ = std::fs::remove_dir_all(&control);
+        let mut relay = record::Relay::new(control.clone());
+        let mut r = request(&args(&["click", "--app", "x", "--x", "1", "--y", "1"]), "a").unwrap();
+        r["stopGeneration"] = json!(0);
+        let mut sent = Vec::new();
+        let response = dispatch(r, &gate, &control, false, |r, _| relay.handle(r, |f| {
+            sent.push(f["method"].as_str().unwrap().to_string());
+            Ok(if f["method"] == "typingState" { json!({"id":1,"ok":false,"error":{"code":"invalid_argument","message":"unknown method 'typingState'"}}) }
+               else { json!({"id":1,"ok":true,"result":{"action":{"targetWindowId":1}}}) })
+        })).unwrap();
+        assert_eq!((sent.as_slice(), response["ok"].as_bool()), (["typingState".to_string(), "click".to_string()].as_slice(), Some(true)));
+        assert_eq!(typing_record_rows(&control).len(), 1);
+        let _ = std::fs::remove_dir_all(&control);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn typing_that_starts_just_before_dispatch_is_refused_once_and_recorded_once() {
+        let control = std::env::temp_dir().join(format!("shifu-typing-dispatch-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&control);
+        let gate = foreground::Gate { typing_wait: true, ..foreground::test_gate(foreground::Mode::WhenIdle, vec![f64::MAX]) };
+        let mut relay = record::Relay::new(control.clone());
+        let mut r = request(&args(&["type-text", "--app", "x", "--text", "secret words"]), "a").unwrap();
+        r["stopGeneration"] = json!(0);
+        let mut sent = Vec::new();
+        let response = dispatch(r, &gate, &control, false, |r, _| relay.handle(r, |f| {
+            sent.push(f["method"].as_str().unwrap().to_string());
+            Ok(if f["method"] == "typingState" { json!({"id":1,"ok":true,"result":{"pid":45,"typing":false}}) }
+               else { json!({"id":1,"ok":false,"error":{"code":"user_active","message":"typing","reason":"typing","secondsSinceKey":"0.20"}}) })
+        })).unwrap();
+        assert_eq!(sent, ["typingState", "typeText"], "not resent");
+        assert_eq!(response["error"]["code"], "user_active");
+        assert_eq!(response["result"]["recovery"]["nextStep"], "observe");
+        let rows = typing_record_rows(&control);
+        assert_eq!(rows.len(), 1, "recorded by the relay and again by the CLI: {rows:?}");
+        assert_eq!((&rows[0]["kind"], &rows[0]["error"]), (&json!("type-text"), &json!({"code":"user_active"})));
+        assert!(!rows[0].to_string().contains("secret words"));
         let _ = std::fs::remove_dir_all(&control);
     }
 

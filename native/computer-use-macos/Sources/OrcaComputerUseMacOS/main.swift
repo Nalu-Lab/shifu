@@ -298,6 +298,11 @@ final class Provider {
             throw ProviderError.coded("feature_unsupported", "this request did not pass a current Shifu relay (stop switch and action record); run shifu computer stop, then try again")
         }
         try rejectProtectedInput(method: method, params: params)
+        // The CLI waited for the person to stop typing in the target app before sending (`typingState`). If they
+        // started again since, the action is refused here, not delayed: nothing is resolved or sent yet.
+        if AppProtection.inputMethods.contains(method), let query = params["app"]?.string, !query.isEmpty, let app = try? resolveApp(query) {
+            try refuseIfPersonTyping(pid: app.pid)
+        }
         // Why: a foreground request borrows the person's desktop; hand back the frontmost app, its focused
         // window and the pointer afterwards, even when the action fails. Multi-step flows may keep the target
         // in front with keepForeground (the pointer is still restored).
@@ -325,6 +330,13 @@ final class Provider {
         switch method {
         case "handshake":
             return providerHandshake()
+        case "typingState":
+            // Read-only, for the CLI's wait before it sends an action: resolves the app, nothing else.
+            let app = try resolveApp(try requiredString(params, "app"))
+            let decision = typingDecision(pid: app.pid)
+            var state: [String: Any] = ["pid": Int(app.pid), "typing": decision != .proceed, "typingWindowSeconds": TypingPause.windowSeconds]
+            if case let .personTyping(seconds) = decision { state["secondsSinceKey"] = jsonNullable(seconds) }
+            return state
         case "listApps":
             // Apps whose windows may not be read are not listed either.
             return ["apps": listApps().filter { AppProtection.classify(bundleId: $0.bundleId)?.refusesReads != true }.map(renderListedApp)]
@@ -644,19 +656,39 @@ final class Provider {
         // Why: cached AX frames can be stale after a window move or resize, and
         // stale geometry can turn an intended action into a misclick.
         let readParams = params.merging(["noScreenshot": .bool(true)]) { _, replacement in replacement }
-        let snapshot = try observe(params: readParams, expectedIndexedWindow: cached) { snapshot in
+        // Not cached yet: a typing refusal below leaves the window's latest snapshot as the caller saw it (it is told
+        // to observe again). Any other outcome caches it, as before.
+        let snapshot = try observe(params: readParams, expectedIndexedWindow: cached, remember: false) { snapshot in
             try validateRequestedElements(cached: cached, current: snapshot, params: params)
+            // The tree read takes time: the person may have started typing in the target meanwhile. Checked again
+            // here, after the target is known (and after a --restore-window raise, whose refusal hands the desktop
+            // back as any failed foreground request does) and before the action's first event or write.
+            if AppProtection.inputMethods.contains(method) { try refuseIfPersonTyping(pid: snapshot.app.pid) }
         }
-        // The rendered tree stops at 1,200 elements and shows only visible rows; the check reads the whole window and
-        // its attached sheets, and a window it cannot read to the end counts as one that may hold a password field.
-        let scan: SecureFieldScan.Outcome = snapshot.holdsSecureField ? .secureField : snapshot.windowElement.map(secureFieldScan) ?? .incomplete
+        let remember = { [self] in
+            rememberSnapshot(query: try requiredString(readParams, "app"), app: snapshot.app, snapshot: snapshot.withoutScreenshotPayload(),
+                             params: readParams, windowIndex: try requestedWindowIndex(readParams))
+        }
         do {
-            try SecureInputPolicy.validateWindow(method: method, scan: scan)
-        } catch let refusal as SecureInputPolicy.UncheckedWindow {
-            throw ProviderError.coded(SecureInputPolicy.UncheckedWindow.code, refusal.description)
+            // The rendered tree stops at 1,200 elements and shows only visible rows; the check reads the whole window
+            // and its attached sheets, and a window it cannot read to the end counts as one that may hold a password field.
+            let scan: SecureFieldScan.Outcome = snapshot.holdsSecureField ? .secureField : snapshot.windowElement.map(secureFieldScan) ?? .incomplete
+            do {
+                try SecureInputPolicy.validateWindow(method: method, scan: scan)
+            } catch let refusal as SecureInputPolicy.UncheckedWindow {
+                throw ProviderError.coded(SecureInputPolicy.UncheckedWindow.code, refusal.description)
+            } catch {
+                throw ProviderError.coded(SecureInputPolicy.SignInRefusal.code, SecureInputPolicy.SignInRefusal.message)
+            }
+            // Once more after the whole-window scan, right before dispatch: a key pressed during the scan counts.
+            if AppProtection.inputMethods.contains(method) { try refuseIfPersonTyping(pid: snapshot.app.pid) }
+        } catch let typing as DetailedProviderError where typing.code == TypingPause.code {
+            throw typing
         } catch {
-            throw ProviderError.coded(SecureInputPolicy.SignInRefusal.code, SecureInputPolicy.SignInRefusal.message)
+            try remember()
+            throw error
         }
+        try remember()
         deliverySnapshot = snapshot
         return snapshot
     }
@@ -783,6 +815,7 @@ final class Provider {
                     "protectedApps": true,
                     "secureFields": true,
                     "stopBetweenSteps": true,
+                    "typingPause": true,
                 ],
                 "apps": [
                     "list": true,
@@ -2843,8 +2876,52 @@ private func requireOnScreenWindow(_ snapshot: Snapshot) throws {
     }
 }
 
+/// When the helper last posted keys at the HID tap, which the input clock counts like the person's (see `TypingPause`).
+nonisolated(unsafe) private var ownKeyPosts: TypingPause.OwnKeys?
+
+/// Posts one delivery's keys at the HID tap and records the span from its first post to its latest, so a refused
+/// check (nothing posted) or a key the person presses before the first post is never taken for the helper's.
+private final class OwnKeyPoster {
+    private var first: Double?
+
+    func post(_ event: CGEvent) {
+        let at = Date().timeIntervalSince1970
+        let from = first ?? at
+        first = from
+        event.post(tap: .cghidEventTap)
+        ownKeyPosts = TypingPause.OwnKeys(from: from, until: Date().timeIntervalSince1970)
+    }
+}
+
+/// Seconds since the last key press or modifier change at the HID level, as the CLI's idle gate reads its clock;
+/// nil when it cannot be read.
+private func secondsSinceKeyboardInput() -> Double? {
+    let seconds = [CGEventType.keyDown, .flagsChanged]
+        .map { CGEventSource.secondsSinceLastEventType(.hidSystemState, eventType: $0) }
+        .min() ?? .infinity
+    return seconds.isFinite ? seconds : nil
+}
+
+/// Whether the person is typing in the app `pid` (it is in front, a key in the last few seconds that was not the
+/// helper's), as `typingState` reports it and the checks before dispatch decide it.
+private func typingDecision(pid: pid_t) -> TypingPause.Decision {
+    TypingPause.decide(targetPid: pid, frontmostPid: currentForegroundApplication()?.processIdentifier,
+                       secondsSinceKey: secondsSinceKeyboardInput(), own: ownKeyPosts, now: Date().timeIntervalSince1970)
+}
+
+/// Refuses an action whose target app the person started typing in after the CLI's wait: refused outright
+/// (`user_active`, reason `typing`), never resent; the caller observes again.
+private func refuseIfPersonTyping(pid: pid_t) throws {
+    guard case let .personTyping(seconds) = typingDecision(pid: pid) else { return }
+    throw DetailedProviderError(
+        code: TypingPause.code,
+        message: "the person started typing in this app just before the action; nothing was sent. Observe again before acting",
+        details: ["reason": "typing", "secondsSinceKey": seconds.map { String(format: "%.2f", $0) } ?? "", "typingWindowSeconds": String(TypingPause.windowSeconds)]
+    )
+}
+
 /// `isStopped`, when given, is checked before each down/up pair (text events come in pairs, so no key is held).
-/// `checkRecipient` runs once the target window is key, just before the first event, so the element it inspects is
+/// `recipient` is checked once the target window is key, just before the first event, so the element it inspects is
 /// the one the keys will reach.
 private func deliverKeys(_ events: [CGEvent], snapshot: Snapshot, params: [String: JSONValue], isStopped: (() -> Bool)? = nil,
                          recipient: FocusedFieldCheck? = nil) throws {
@@ -2873,13 +2950,14 @@ private func deliverKeys(_ events: [CGEvent], snapshot: Snapshot, params: [Strin
                 prepare: prepareForegroundRestore,
                 check: recipientCheck,
                 arm: armForegroundRestore,
-                act: { for event in events { event.post(tap: .cghidEventTap) } }
+                act: { let poster = OwnKeyPoster(); for event in events { poster.post(event) } }
             )
             return
         }
         // Typed text: every pair is a whole character, so a check between pairs leaves nothing held.
         prepareForegroundRestore()
-        try KeyPairDelivery.deliver(events, isStopped: isStopped, checkRecipient: recipientCheck) { armForegroundRestore(); $0.post(tap: .cghidEventTap) }
+        let poster = OwnKeyPoster()
+        try KeyPairDelivery.deliver(events, isStopped: isStopped, checkRecipient: recipientCheck) { armForegroundRestore(); poster.post($0) }
         return
     }
     try withTransportErrors {
