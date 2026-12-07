@@ -7,6 +7,7 @@ public enum ScreenshotGeometry {
     /// outward and clipped to the image. Nil when nothing of it is in the image.
     public static func pixelFrame(_ local: CGRect, scaleX: Double, scaleY: Double, imageWidth: Int, imageHeight: Int) -> [Int]? {
         guard local.width.isFinite, local.height.isFinite, local.minX.isFinite, local.minY.isFinite,
+              local.width > 0, local.height > 0,
               scaleX > 0, scaleY > 0, imageWidth > 0, imageHeight > 0 else { return nil }
         let x0 = max(0, (Double(local.minX) * scaleX).rounded(.down))
         let y0 = max(0, (Double(local.minY) * scaleY).rounded(.down))

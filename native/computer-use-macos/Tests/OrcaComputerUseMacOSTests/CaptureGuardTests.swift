@@ -280,6 +280,8 @@ final class ScreenshotGeometryTests: XCTestCase {
         XCTAssertEqual(ScreenshotGeometry.pixelFrame(CGRect(x: -10, y: 90, width: 30, height: 30), scaleX: 1, scaleY: 1, imageWidth: 100, imageHeight: 100), [0, 90, 20, 10])
         XCTAssertNil(ScreenshotGeometry.pixelFrame(CGRect(x: 200, y: 0, width: 10, height: 10), scaleX: 1, scaleY: 1, imageWidth: 100, imageHeight: 100))
         XCTAssertNil(ScreenshotGeometry.pixelFrame(CGRect(x: 0, y: 0, width: 0, height: 10), scaleX: 1, scaleY: 1, imageWidth: 100, imageHeight: 100))
+        // An empty frame at a fractional position must not round into a visible box.
+        XCTAssertNil(ScreenshotGeometry.pixelFrame(CGRect(x: 10.25, y: 0, width: 0, height: 4), scaleX: 1, scaleY: 1, imageWidth: 100, imageHeight: 100))
     }
 
     func testZoomCropsAtNativeResolutionInsideTheWindow() {

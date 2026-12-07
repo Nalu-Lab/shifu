@@ -1010,7 +1010,7 @@ final class Provider {
         let capture = try redeemCapture(params)
         try precheckCapture(capture, params: params, pointKeys: [("x", "y")])
         // Raising the target for --restore-window can hide a window that covered an element since the last read.
-        let preRaise = isForegroundRequest(params) ? onScreenCaptureWindows() : nil
+        let preRaise: PreRaiseStack = isForegroundRequest(params) ? .read(onScreenCaptureWindows()) : .notRaised
         let snapshot = try currentSnapshot(params: params)
         let button = try mouseButton(params["mouseButton"]?.string)
         let count = try positiveInteger(params["clickCount"]?.number, defaultValue: 1, name: "clickCount")
@@ -1227,7 +1227,7 @@ final class Provider {
         let capture = try redeemCapture(params)
         try precheckCapture(capture, params: params, pointKeys: [("x", "y")])
         // Raising the target for --restore-window can hide a window that covered an element since the last read.
-        let preRaise = isForegroundRequest(params) ? onScreenCaptureWindows() : nil
+        let preRaise: PreRaiseStack = isForegroundRequest(params) ? .read(onScreenCaptureWindows()) : .notRaised
         let snapshot = try currentSnapshot(params: params)
         let direction = try scrollDirection(try requiredString(params, "direction"))
         let pages = try positiveNumber(params["pages"]?.number, defaultValue: 1, name: "pages")
@@ -1258,7 +1258,7 @@ final class Provider {
         try rejectCaptureIdWithElements(params, keys: ["fromElementIndex", "toElementIndex"])
         let capture = try redeemCapture(params)
         try precheckCapture(capture, params: params, pointKeys: [("fromX", "fromY"), ("toX", "toY")])
-        let preRaise = isForegroundRequest(params) ? onScreenCaptureWindows() : nil
+        let preRaise: PreRaiseStack = isForegroundRequest(params) ? .read(onScreenCaptureWindows()) : .notRaised
         let snapshot = try currentSnapshot(params: params)
         try requireOnScreenWindow(snapshot)
         let start: CGPoint
@@ -1675,8 +1675,17 @@ private func precheckCapture(_ record: CaptureRecord?, params: [String: JSONValu
 
 /// A pixel fallback for an element index, checked against the caller's last read. With --restore-window the
 /// stacking order from before the raise is checked too, since raising can hide what came to cover the element.
-private func requireElementPointCurrent(_ baseline: CaptureRecord, snapshot: Snapshot, points: [CGPoint], preRaise: [CaptureWindow]?) throws {
-    if let preRaise {
+private enum PreRaiseStack {
+    case notRaised
+    /// Read before --restore-window raised the target; nil when the window server did not answer.
+    case read([CaptureWindow]?)
+}
+
+private func requireElementPointCurrent(_ baseline: CaptureRecord, snapshot: Snapshot, points: [CGPoint], preRaise: PreRaiseStack) throws {
+    if case let .read(stack) = preRaise {
+        guard let preRaise = stack else {
+            throw ProviderError.coded("stale_capture", "the window stacking order could not be read before the window was raised; nothing was sent. Run get-app-state again")
+        }
         let before = CaptureCoverCheck.check(record: baseline, current: preRaise, target: snapshot.windowId, points: points, ignoringPid: getpid())
         guard before == .unchanged else {
             throw ProviderError.coded("stale_capture", "\(before.message) before the window was raised; nothing was sent. Run get-app-state again")
