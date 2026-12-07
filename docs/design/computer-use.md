@@ -119,10 +119,55 @@ Windows, website DOM work.
 - VMs cost disk and memory, and Apple allows two macOS guests per Mac.
 - Granting permissions inside a VM needs the person once per VM; there is no way around TCC without MDM.
 
-## 6. Decision needed
+## 6. Decision
 
-Start with phases 1 to 4 on the real Mac (MCP server, desktop observation, per-task limits and record, watch and
-stop) and add the Lume VM as phase 5, even though POSITIONING.md suggested pausing new capabilities?
+Eddie, 2026-12-07: start phases 1 to 4 on the real Mac now; the VM (phase 5) comes later. Make the watch view look
+good, with some particle effects: enough to be fun to watch, not so many that they distract.
+
+### Pull requests
+
+| PR | Phase | What |
+|---|---|---|
+| A | 1 | `shifu computer mcp` |
+| B | 2 | `get-desktop-state`, screenshot-pixel frames, `zoom`, capture-ID check |
+| C | 3 | Action record, stop switch, refusal of security and consent prompts |
+| D | 3 | Grants: an agent asks, the person approves in the app; tokens; revoke |
+| E | 4 | Watch panel in the desktop app (live activity, record, Stop, approvals), with particles |
+| F | 4 | Agent cursor on screen: a click-through overlay drawn by the helper, with a particle burst where it acts |
+
+A, B and C start together; D after C; E after C (it reads C's files) and gains approvals after D; F after B.
+
+### Files shared between the relay and the desktop app
+
+Shifu's rule is "files are the interface". All of these live in the computer home (`~/.shifu/computer`, or
+`SHIFU_COMPUTER_HOME`), are private to the user, and are written atomically (write a temporary file, then rename).
+
+- `actions/<YYYY-MM-DD>.jsonl`: the relay appends one line per request that changes the screen (and per refusal):
+  `{"v":1,"id","at","conversation","task","app","bundleId","windowId","kind","summary","ok","verification",
+  "point":{"x","y","display"}|null,"before","after","error"}`. `before` and `after` are screenshot file names in
+  `actions/shots/`, or null. `summary` is short text for people (`click "Save"`), never typed text: `type-text`
+  records only the length. Reads are not recorded. Files older than 14 days are deleted by the relay.
+- `control.json`: `{"v":1,"stopped":false,"stoppedAt":null,"overlay":true}`. Written by the desktop app or by
+  `shifu computer stop-all` / `resume`. While `stopped` is true, the relay refuses every request that changes the
+  screen with `computer_stopped`; reads still work. `overlay` turns the agent cursor (PR F) on or off.
+- `grants/<conversation>.json` (PR D): `{"v":1,"conversation","task","tokenSha256","apps":[bundle IDs],
+  "foreground":bool,"expiresAt","approvedAt","revokedAt"}`. `grant-requests/<id>.json`: what an agent asked for and
+  why; the app shows it as a card and writes the grant when the person approves. There is no command that writes a
+  grant. A same-user process could still write the file; the guard is against a mistaken agent, not a hostile one.
+
+### What the watch view looks like (PR E, F)
+
+- **Activity chip**: in the team bar, while any conversation of the task has acted in the last few seconds: a small
+  glowing orb, the conversation's name and the app it is acting on. The orb gives off a few slow motes (a canvas,
+  at most about 20 particles, `requestAnimationFrame` only while visible, none when the system asks for reduced
+  motion). Clicking it opens the panel.
+- **Panel**: the action record as a timeline with before/after thumbnails, newest first, grouped by conversation;
+  approval cards (PR D); a large Stop button. Stop sends a short burst of particles inward and the chip turns grey
+  until Resume. A global hotkey (Control-Option-Command-period) does the same from anywhere.
+- **Agent cursor (PR F)**: a transparent, click-through, non-activating panel above other windows, drawn by the
+  helper. It shows a soft ring that glides to each action's point and a small spark burst on click, then fades out
+  within a second. It never takes focus or moves the real pointer, and screenshots leave it out. On by default, off
+  in the panel or with `overlay: false`.
 
 ## 7. Review record
 
