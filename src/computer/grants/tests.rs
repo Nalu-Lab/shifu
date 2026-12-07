@@ -1,0 +1,301 @@
+use super::*;
+
+fn temp(name: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!("shifu-grants-{}-{name}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    dir
+}
+
+/// 2026-12-07T09:30:00.123Z
+fn noon() -> SystemTime { UNIX_EPOCH + Duration::from_millis(1_796_635_800_123) }
+
+fn me(name: &str) -> Caller { Caller { name: name.into(), key: name.into() } }
+
+/// The launch secret of the process called `who` in a test.
+fn tk(who: &str) -> String { sha256_hex(&format!("launch secret of {who}")) }
+
+fn ask(apps: &[&str], foreground: bool) -> Ask {
+    Ask { apps: apps.iter().map(|a| a.to_string()).collect(), foreground, duration: DEFAULT_DURATION, reason: "fill in the form".into() }
+}
+
+fn id_of(response: &Value) -> String { response["result"]["requestId"].as_str().unwrap().to_string() }
+
+/// Every file under `dir`, with its text.
+fn files(dir: &Path) -> Vec<(PathBuf, String)> {
+    let mut out = Vec::new();
+    for entry in fs::read_dir(dir).into_iter().flatten().flatten() {
+        let path = entry.path();
+        if path.is_dir() { out.extend(files(&path)); } else { out.push((path.clone(), String::from_utf8_lossy(&fs::read(&path).unwrap()).into_owned())); }
+    }
+    out
+}
+
+#[test]
+fn a_request_and_its_grant_keep_only_the_launch_tokens_hash() {
+    let dir = temp("token");
+    let token = tk("claude-a");
+    let response = request(&dir, &me("claude-a"), &token, Some("task-1"), &ask(&["com.apple.TextEdit"], false), noon()).unwrap();
+    assert!(!response.to_string().contains(token.as_str()), "the token is printed");
+    let stored: Value = serde_json::from_str(&fs::read_to_string(dir.join(REQUESTS).join(format!("{}.json", id_of(&response)))).unwrap()).unwrap();
+    assert_eq!(stored["tokenSha256"], sha256_hex(&token));
+    assert_eq!((&stored["conversation"], &stored["task"], &stored["apps"], &stored["foreground"], &stored["durationSeconds"], &stored["createdAt"]),
+        (&json!("claude-a"), &json!("task-1"), &json!(["com.apple.TextEdit"]), &json!(false), &json!(7200), &json!("2026-12-07T09:30:00.123Z")));
+    // The person's view has no hash either; the approved grant keeps only the hash.
+    let listed = list_requests(&dir, noon());
+    assert_eq!(listed.len(), 1);
+    assert!(listed[0]["tokenSha256"].is_null());
+    let grant = approve(&dir, &id_of(&response), noon()).unwrap();
+    assert!(grant["tokenSha256"].is_null(), "the app is shown the hash");
+    // The token itself is in no file at all, and there is no token folder.
+    assert!(files(&dir).iter().all(|(_, text)| !text.contains(token.as_str())), "the token was written down");
+    assert!(!dir.join("tokens").exists());
+    assert!(dir.join(GRANTS).join(format!("{}.json", &sha256_hex(&token)[..32])).exists());
+    // Not a launch token: nothing is asked.
+    assert!(request(&dir, &me("claude-a"), "not a token", None, &ask(&["com.apple.TextEdit"], false), noon()).is_err());
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn an_approved_grant_is_bound_to_the_stop_generation_and_a_stop_voids_it_for_good() {
+    let dir = temp("generation");
+    record::stop_all(&dir, noon()).unwrap();
+    record::resume(&dir, noon(), |_| Ok(())).unwrap();
+    let asked = request(&dir, &me("a"), &tk("a"), None, &ask(&["com.apple.TextEdit"], false), noon()).unwrap();
+    let grant = approve(&dir, &id_of(&asked), noon()).unwrap();
+    assert_eq!(grant["generation"], 1);
+    assert_eq!((&grant["approvedAt"], &grant["expiresAt"], &grant["revokedAt"]), (&json!("2026-12-07T09:30:00.123Z"), &json!("2026-12-07T11:30:00.123Z"), &Value::Null));
+    let tokens = vec![tk("a")];
+    let found = find(&dir, &tokens, 1, noon()).unwrap();
+    assert_eq!(found.apps, vec!["com.apple.TextEdit".to_string()]);
+    // Stop, then Resume: the grant stays revoked.
+    record::stop_all(&dir, noon()).unwrap();
+    record::resume(&dir, noon(), |_| Ok(())).unwrap();
+    assert_eq!(find(&dir, &tokens, 2, noon()), Err(Denial::Revoked));
+    assert!(fs::read_to_string(dir.join(GRANTS).join(format!("{}.json", &sha256_hex(&tk("a"))[..32]))).unwrap().contains("\"revokedAt\": \"2026"));
+
+    // A Stop interrupted before it marked the files: the generation alone voids the grant.
+    let asked = request(&dir, &me("b"), &tk("b"), None, &ask(&["com.apple.TextEdit"], false), noon()).unwrap();
+    approve(&dir, &id_of(&asked), noon()).unwrap();
+    let tokens = vec![tk("b")];
+    assert!(find(&dir, &tokens, 2, noon()).is_ok());
+    assert_eq!(find(&dir, &tokens, 3, noon()), Err(Denial::Revoked), "approved before the last Stop");
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn nothing_is_approved_while_stopped_and_answered_requests_are_gone() {
+    let dir = temp("approve");
+    let first = id_of(&request(&dir, &me("a"), &tk("a"), None, &ask(&["com.apple.TextEdit"], false), noon()).unwrap());
+    record::stop_all(&dir, noon()).unwrap();
+    assert!(approve(&dir, &first, noon()).is_err(), "approved while stopped");
+    assert!(!dir.join(GRANTS).exists());
+    record::resume(&dir, noon(), |_| Ok(())).unwrap();
+    approve(&dir, &first, noon()).unwrap();
+    assert!(approve(&dir, &first, noon()).is_err(), "approved twice");
+    let second = id_of(&request(&dir, &me("b"), &tk("b"), None, &ask(&["com.apple.Notes"], false), noon()).unwrap());
+    deny(&dir, &second).unwrap();
+    assert!(list_requests(&dir, noon()).is_empty());
+    assert!(approve(&dir, &second, noon()).is_err(), "a denied request was approved");
+    assert_eq!(find(&dir, &[tk("b")], 1, noon()), Err(Denial::Missing));
+    for bad in ["../a", "x/y", "", "UPPER"] { assert!(approve(&dir, bad, noon()).is_err() && deny(&dir, bad).is_err(), "{bad}"); }
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn asking_again_never_widens_the_grant_until_the_person_approves_the_new_request() {
+    let dir = temp("again");
+    let first = id_of(&request(&dir, &me("a"), &tk("a"), None, &ask(&["com.apple.TextEdit"], false), noon()).unwrap());
+    approve(&dir, &first, noon()).unwrap();
+    let wider = id_of(&request(&dir, &me("a"), &tk("a"), None, &ask(&["com.apple.TextEdit", "com.apple.finder"], true), noon()).unwrap());
+    let tokens = vec![tk("a")];
+    // The same token's grant keeps working, as it was, while the wider request waits.
+    let grant = find(&dir, &tokens, 0, noon()).unwrap();
+    assert_eq!((grant.apps, grant.foreground), (vec!["com.apple.TextEdit".to_string()], false));
+    approve(&dir, &wider, noon()).unwrap();
+    let grant = find(&dir, &tokens, 0, noon()).unwrap();
+    assert_eq!((grant.apps.len(), grant.foreground), (2, true));
+    assert_eq!(fs::read_dir(dir.join(GRANTS)).unwrap().count(), 1, "replaced, not added");
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn many_new_requests_keep_the_working_grant_and_replace_each_other() {
+    let dir = temp("many");
+    approve(&dir, &id_of(&request(&dir, &me("a"), &tk("a"), None, &ask(&["com.apple.TextEdit"], false), noon()).unwrap()), noon()).unwrap();
+    let mut last = String::new();
+    for _ in 0..6 {
+        let earlier = last.clone();
+        last = id_of(&request(&dir, &me("a"), &tk("a"), None, &ask(&["com.apple.Notes"], false), noon()).unwrap());
+        // The earlier waiting request is withdrawn: approving it now does nothing.
+        if !earlier.is_empty() { assert!(approve(&dir, &earlier, noon()).is_err()); }
+    }
+    assert_eq!(list_requests(&dir, noon()).len(), 1);
+    assert_eq!(find(&dir, &[tk("a")], 0, noon()).unwrap().apps, ["com.apple.TextEdit"], "the working grant still works");
+    approve(&dir, &last, noon()).unwrap();
+    assert_eq!(find(&dir, &[tk("a")], 0, noon()).unwrap().apps, ["com.apple.Notes"]);
+    // A denied request cannot be approved afterwards.
+    let denied = id_of(&request(&dir, &me("a"), &tk("a"), None, &ask(&["com.apple.Safari"], false), noon()).unwrap());
+    deny(&dir, &denied).unwrap();
+    assert!(approve(&dir, &denied, noon()).is_err());
+    assert_eq!(find(&dir, &[tk("a")], 0, noon()).unwrap().apps, ["com.apple.Notes"]);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_waiting_request_expiry_and_revocation_each_say_so() {
+    let dir = temp("states");
+    assert_eq!(find(&dir, &[], 0, noon()), Err(Denial::NoToken));
+    assert_eq!(find(&dir, &["not a token".into()], 0, noon()), Err(Denial::NoToken));
+    let asked = id_of(&request(&dir, &me("a"), &tk("a"), None, &Ask { duration: Duration::from_secs(60), ..ask(&["com.apple.TextEdit"], false) }, noon()).unwrap());
+    let tokens = vec![tk("a")];
+    assert_eq!(find(&dir, &tokens, 0, noon()), Err(Denial::Waiting(asked.clone())));
+    assert!(denial_refusal(&Denial::Waiting(asked.clone()))["error"]["message"].as_str().unwrap().contains(&asked));
+    approve(&dir, &asked, noon()).unwrap();
+    assert!(find(&dir, &tokens, 0, noon() + Duration::from_secs(59)).is_ok());
+    assert_eq!(find(&dir, &tokens, 0, noon() + Duration::from_secs(60)), Err(Denial::Expired));
+    assert_eq!(revoke(&dir, Which::Conversation("a"), noon()).unwrap(), 1);
+    assert_eq!(find(&dir, &tokens, 0, noon()), Err(Denial::Revoked));
+    assert_eq!(revoke(&dir, Which::All, noon()).unwrap(), 0, "revoked twice");
+    for (denial, code) in [(Denial::NoToken, "grant_required"), (Denial::Missing, "grant_required"), (Denial::Expired, "grant_expired"), (Denial::Revoked, "grant_revoked")] {
+        assert_eq!(denial_refusal(&denial)["error"]["code"], code);
+    }
+    // Renewing: while the new request waits, the caller hears that, not the old grant's state.
+    let renewal = id_of(&request(&dir, &me("a"), &tk("a"), None, &ask(&["com.apple.TextEdit"], false), noon()).unwrap());
+    assert_eq!(find(&dir, &[tk("a")], 0, noon()), Err(Denial::Waiting(renewal)));
+    // A request nobody answered for a day is dropped.
+    let late = noon() + REQUEST_LIFETIME + Duration::from_secs(1);
+    let old = id_of(&request(&dir, &me("b"), &tk("b"), None, &ask(&["com.apple.TextEdit"], false), noon()).unwrap());
+    assert!(list_requests(&dir, late).is_empty());
+    assert!(approve(&dir, &old, late).is_err());
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_name_without_the_launch_token_holds_nothing() {
+    let dir = temp("borrow");
+    let root = temp("borrow-homes");
+    let (default_home, other_home) = (root.join(".shifu"), root.join("elsewhere"));
+    fs::create_dir_all(&default_home).unwrap();
+    fs::create_dir_all(&other_home).unwrap();
+    let here = caller(Some("claude-a"), None, &default_home, Some(&default_home)).unwrap();
+    let there = caller(Some("claude-a"), None, &other_home, Some(&default_home)).unwrap();
+    assert_eq!(here.key, "claude-a");
+    assert!(there.key.starts_with("claude-a@") && there.key != here.key, "{there:?}");
+    let asked = id_of(&request(&dir, &here, &tk("first"), None, &ask(&["com.apple.TextEdit"], false), noon()).unwrap());
+    approve(&dir, &asked, noon()).unwrap();
+    assert!(find(&dir, &[tk("first")], 0, noon()).is_ok());
+    // A second process with the same SHIFU_ID (or --session), but not the first one's launch token: nothing.
+    assert_eq!(find(&dir, &[], 0, noon()), Err(Denial::NoToken));
+    assert_eq!(find(&dir, &[tk("second")], 0, noon()), Err(Denial::Missing));
+    // Its own request, under the same name, neither withdraws the first one's nor opens its grant.
+    let second = id_of(&request(&dir, &here, &tk("second"), None, &ask(&["com.apple.TextEdit"], true), noon()).unwrap());
+    request(&dir, &there, &tk("third"), None, &ask(&["com.apple.TextEdit"], false), noon()).unwrap();
+    assert_eq!(find(&dir, &[tk("second")], 0, noon()), Err(Denial::Waiting(second.clone())));
+    assert!(find(&dir, &[tk("first")], 0, noon()).is_ok_and(|g| !g.foreground));
+    assert_eq!(list_requests(&dir, noon()).len(), 2);
+    // Handing one's own grant back (by token) leaves the others alone; by name takes back every one of that name.
+    approve(&dir, &second, noon()).unwrap();
+    assert_eq!(revoke(&dir, Which::Token(&sha256_hex(&tk("first"))), noon()).unwrap(), 1);
+    assert!(find(&dir, &[tk("second")], 0, noon()).is_ok());
+    approve(&dir, list_requests(&dir, noon())[0]["id"].as_str().unwrap(), noon()).unwrap();
+    assert_eq!(revoke(&dir, Which::Conversation("claude-a"), noon()).unwrap(), 2, "both homes' grants of that name");
+    // No name, or an unsafe one: no caller.
+    assert!(caller(None, None, &default_home, Some(&default_home)).is_none());
+    assert!(caller(Some("../x"), None, &default_home, Some(&default_home)).is_none());
+    for path in [&dir, &root] { let _ = fs::remove_dir_all(path); }
+}
+
+#[test]
+fn requests_are_checked_before_anything_is_written() {
+    let words = |w: &[&str]| w.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+    let (asked, session) = parse_ask(&words(&["--app", "com.apple.TextEdit, com.apple.finder,com.apple.TextEdit", "--foreground", "--for", "30m", "--reason", "rename\tfiles", "--session", "s"])).unwrap();
+    assert_eq!(asked, Ask { apps: vec!["com.apple.TextEdit".into(), "com.apple.finder".into()], foreground: true, duration: Duration::from_secs(1800), reason: "rename files".into() });
+    assert_eq!(session.as_deref(), Some("s"));
+    assert_eq!(parse_ask(&words(&["--app", "a.b", "--reason", "x"])).unwrap().0.duration, DEFAULT_DURATION);
+    for bad in [
+        vec!["--reason", "x"],
+        vec!["--app", "com.apple.TextEdit"],
+        vec!["--app", "com.apple.TextEdit", "--reason", "  "],
+        vec!["--app", "TextEdit", "--reason", "x"],
+        vec!["--app", "com.apple.TextEdit;rm", "--reason", "x"],
+        vec!["--app", "a.b", "--reason", "x", "--for", "25h"],
+        vec!["--app", "a.b", "--reason", "x", "--for", "0m"],
+        vec!["--app", "a.b", "--reason", "x", "--for", "2d"],
+        vec!["--app", "a.b", "--reason", "x", "--for", "中h"],
+        vec!["--app", "a.b", "--app", "c.d", "--reason", "x"],
+        vec!["--app", "a.b", "--reason", "x", "--typo"],
+    ] { assert!(parse_ask(&words(&bad)).is_err(), "{bad:?}"); }
+    assert_eq!(parse_duration("24h").unwrap(), MAX_DURATION);
+}
+
+#[test]
+fn times_read_back_as_they_were_written() {
+    for at in [noon(), UNIX_EPOCH, UNIX_EPOCH + Duration::from_secs(951_782_400), noon() + Duration::from_millis(7)] {
+        assert_eq!(parse_time(&record::iso_time(at)), Some(at), "{}", record::iso_time(at));
+    }
+    assert_eq!(parse_time("2026-12-07T09:30:00Z"), Some(UNIX_EPOCH + Duration::from_secs(1_796_635_800)));
+    for bad in ["2026-12-07T09:30:00", "2026-13-07T09:30:00Z", "2026-12-07 09:30:00Z", "2026-12-07T09:30:00.1Z", "２026-12-07T09:30:00Z"] {
+        assert_eq!(parse_time(bad), None, "{bad}");
+    }
+}
+
+#[test]
+fn revoking_never_skips_a_grant_it_cannot_read() {
+    let dir = temp("unreadable");
+    approve(&dir, &id_of(&request(&dir, &me("a"), &tk("a"), None, &ask(&["com.apple.TextEdit"], false), noon()).unwrap()), noon()).unwrap();
+    // A grant file that does not read as one (half written, too big, damaged).
+    let damaged = dir.join(GRANTS).join(format!("{}.json", &sha256_hex(&tk("b"))[..32]));
+    fs::write(&damaged, "{ not json").unwrap();
+    // Revoking by name cannot tell whose it is: reported, not passed over as done.
+    assert!(revoke(&dir, Which::Conversation("c"), noon()).is_err());
+    assert!(damaged.exists());
+    // Another token's revoke leaves it; its own token's deletes it.
+    assert_eq!(revoke(&dir, Which::Token(&sha256_hex(&tk("z"))), noon()).unwrap(), 0);
+    assert_eq!(revoke(&dir, Which::Token(&sha256_hex(&tk("b"))), noon()).unwrap(), 1);
+    assert!(!damaged.exists());
+    // Revoking all deletes one it cannot read.
+    fs::write(&damaged, "").unwrap();
+    assert_eq!(revoke(&dir, Which::All, noon()).unwrap(), 2);
+    assert!(!damaged.exists());
+    assert_eq!(find(&dir, &[tk("a")], 0, noon()), Err(Denial::Revoked));
+    // A folder that cannot be listed is an error, not "nothing to revoke".
+    let blocked = temp("unlistable");
+    fs::create_dir_all(&blocked).unwrap();
+    fs::write(blocked.join(GRANTS), "a file where the folder should be").unwrap();
+    assert!(revoke(&blocked, Which::All, noon()).is_err());
+    let _ = fs::remove_dir_all(&dir);
+    let _ = fs::remove_dir_all(&blocked);
+}
+
+#[test]
+fn a_late_stop_sweep_leaves_a_grant_approved_after_the_resume() {
+    let dir = temp("late-sweep");
+    approve(&dir, &id_of(&request(&dir, &me("a"), &tk("a"), None, &ask(&["com.apple.TextEdit"], false), noon()).unwrap()), noon()).unwrap();
+    // The Stop writes generation 1 and is slow to sweep; meanwhile the person resumes and approves "b" afresh.
+    let stop = crate::computer::record::stop_all(&dir, noon()).unwrap();
+    assert_eq!(stop["result"]["stopGeneration"], 1);
+    crate::computer::record::resume(&dir, noon(), |_| Ok(())).unwrap();
+    approve(&dir, &id_of(&request(&dir, &me("b"), &tk("b"), None, &ask(&["com.apple.Notes"], false), noon()).unwrap()), noon()).unwrap();
+    // The first Stop's sweep, run again late, takes back only what came before it.
+    assert_eq!(revoke(&dir, Which::Before(1), noon()).unwrap(), 0);
+    assert!(find(&dir, &[tk("b")], 1, noon()).is_ok());
+    assert_eq!(find(&dir, &[tk("a")], 1, noon()), Err(Denial::Revoked));
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_grant_is_for_the_task_it_was_approved_in() {
+    let dir = temp("task");
+    approve(&dir, &id_of(&request(&dir, &me("a"), &tk("a"), Some("t-1"), &ask(&["com.apple.TextEdit"], false), noon()).unwrap()), noon()).unwrap();
+    let grant = find(&dir, &[tk("a")], 0, noon()).unwrap();
+    assert!(!moved(&grant, &json!("t-1")));
+    assert!(moved(&grant, &json!("t-2")), "moved to another task");
+    assert!(moved(&grant, &Value::Null), "taken out of its task");
+    assert_eq!(moved_refusal()["error"]["code"], "grant_scope");
+    // Approved while in no task: it holds only while the conversation stays in none.
+    approve(&dir, &id_of(&request(&dir, &me("b"), &tk("b"), None, &ask(&["com.apple.TextEdit"], false), noon()).unwrap()), noon()).unwrap();
+    let taskless = find(&dir, &[tk("b")], 0, noon()).unwrap();
+    assert!(!moved(&taskless, &Value::Null));
+    assert!(moved(&taskless, &json!("t-2")), "joined a task the card never named");
+    let _ = fs::remove_dir_all(&dir);
+}

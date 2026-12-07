@@ -8,10 +8,22 @@ mod runtime;
 /// Public for the desktop app, which reads and writes the same switch and record (and its tests run this relay).
 #[cfg(target_os = "macos")]
 pub mod record;
+/// Per-task grants; the desktop app approves through these functions.
+#[cfg(target_os = "macos")]
+pub mod grants;
 mod guide;
 mod mcp;
 mod observation;
 pub(crate) mod foreground;
+
+/// `SHIFU_COMPUTER_TOKEN=<fresh secret>`, for the environment Shifu starts a conversation's agent process in (beside
+/// `SHIFU_ID`): the launch secret computer-use grants are bound to (`grants`). Made new for every start, kept nowhere
+/// else; `None` when no randomness could be read (the conversation then simply cannot ask for a grant).
+pub fn launch_token_env() -> Option<String> {
+    let mut random = [0u8; 32];
+    std::fs::File::open("/dev/urandom").and_then(|mut f| f.read_exact(&mut random)).ok()?;
+    Some(format!("SHIFU_COMPUTER_TOKEN={}", random.iter().map(|b| format!("{b:02x}")).collect::<String>()))
+}
 
 pub const HELP: &str = "shifu computer — 操作本机窗口，不依赖 Orca
 
@@ -21,16 +33,20 @@ pub const HELP: &str = "shifu computer — 操作本机窗口，不依赖 Orca
   install                       把 Shifu 自带的辅助程序装到 ~/Applications（首次操作时也会自动装）
   capabilities / list-apps / permissions / stop
   stop-all                      让所有 Agent 停止改变屏幕（任何人可用）；resume 由本人恢复，macOS 确认本人
+  request --app <bundle-id>[,…] [--foreground] [--for 2h] --reason <为什么>
+                                申请操作这些应用，由本人在 Shifu 桌面应用里批准（最长 24h）；
+                                授权绑定 Shifu 启动 Agent 时给的令牌 SHIFU_COMPUTER_TOKEN
+  revoke [--conversation <名字> | --all]   收回授权（任何人可用）；不加选项收回自己令牌的
   list-windows --app <bundle-id|pid:PID|应用名>
   get-app-state --app <应用> [--window-id ID] [--no-screenshot]
     [--match 文字] [--role 类型[,类型]] [--within 控件索引] [--ancestors] [--limit 数量] [--wait-for 控件文字] [--wait-for-gone 控件文字] [--timeout-ms 5000]
     [--wait-for-enabled 控件文字] [--wait-for-window 窗口标题]
     [--screenshot-format png|jpeg] [--screenshot-scale 比例] [--screenshot-max-edge 像素]
     [--foreground-fallback]
-  get-desktop-state [--display ID] [--no-screenshot] [截图选项]   各显示器、前台应用和在屏窗口（不含密码管理器；显示器截图暂未开放）
+  get-desktop-state [--display ID] [--no-screenshot] [截图选项]   各显示器、前台应用和授权应用的在屏窗口；截图只拍授权应用
   zoom --app <应用> --window-id ID --x X --y Y --width 宽 --height 高 [--screenshot-format png|jpeg]
                                 窗口局部点的区域，按原生分辨率裁图
-  zoom --display ID --x X --y Y --width 宽 --height 高   显示器上的区域（暂未开放，返回 needs_grants）
+  zoom --display ID --x X --y Y --width 宽 --height 高   显示器上的区域（只含授权应用的窗口）
   click --app <应用> --element-index N
   click --app <应用> --x X --y Y [--capture-id 截图的 captureId]
   set-value --app <应用> --element-index N --value <文字>
@@ -39,6 +55,8 @@ pub const HELP: &str = "shifu computer — 操作本机窗口，不依赖 Orca
   scroll --app <应用> --element-index N --direction <up|down|left|right>
   drag --app <应用> --from-element-index N --to-element-index N
 
+先申请授权：没有本人批准的授权时，除 guide、capabilities、doctor、stop-all、resume、request、revoke 外一律拒绝（grant_required），
+连应用列表也看不到；授权只覆盖申请的应用，--foreground 才能占用前台。停止（Stop）会收回所有授权，恢复后要重新申请。
 所有操作返回 JSON；截图保存为本地文件。先读窗口再使用返回的控件索引。
 --snapshot-id 把控件索引绑定到读出它的那次快照（result.snapshot.id）；辅助程序手里的已不是那次快照时拒绝（observe_first）。
 --text-stdin / --value-stdin 从标准输入读文字。--session 指定独立操作上下文。
@@ -71,16 +89,20 @@ pub const HELP_EN: &str = "shifu computer — operate windows on this Mac, witho
   install                       install the helper Shifu ships into ~/Applications (also done on first use)
   capabilities / list-apps / permissions / stop
   stop-all                      stop every agent from changing the screen (anyone may); resume is the person's, confirmed by macOS
+  request --app <bundle-id>[,…] [--foreground] [--for 2h] --reason <why>
+                                ask to operate these apps; the person approves in the Shifu desktop app (24h at most);
+                                bound to the token Shifu gave the agent at start, SHIFU_COMPUTER_TOKEN
+  revoke [--conversation <name> | --all]   take grants back (anyone may); with neither, your token's own
   list-windows --app <bundle-id|pid:PID|app name>
   get-app-state --app <app> [--window-id ID] [--no-screenshot]
     [--match text] [--role type[,type]] [--within element-index] [--ancestors] [--limit count] [--wait-for element text] [--wait-for-gone element text] [--timeout-ms 5000]
     [--wait-for-enabled element text] [--wait-for-window window title]
     [--screenshot-format png|jpeg] [--screenshot-scale ratio] [--screenshot-max-edge pixels]
     [--foreground-fallback]
-  get-desktop-state [--display ID] [--no-screenshot] [screenshot options]   displays, the frontmost app and on-screen windows (password managers left out; display screenshots are not open yet)
+  get-desktop-state [--display ID] [--no-screenshot] [screenshot options]   displays, the frontmost app and the granted apps' on-screen windows; the screenshot shows only granted apps
   zoom --app <app> --window-id ID --x X --y Y --width W --height H [--screenshot-format png|jpeg]
                                 a region in window points, cropped at native resolution
-  zoom --display ID --x X --y Y --width W --height H   a region of a display (not open yet: answers needs_grants)
+  zoom --display ID --x X --y Y --width W --height H   a region of a display (the granted apps' windows only)
   click --app <app> --element-index N
   click --app <app> --x X --y Y [--capture-id the screenshot's captureId]
   set-value --app <app> --element-index N --value <text>
@@ -89,6 +111,9 @@ pub const HELP_EN: &str = "shifu computer — operate windows on this Mac, witho
   scroll --app <app> --element-index N --direction <up|down|left|right>
   drag --app <app> --from-element-index N --to-element-index N
 
+Ask first: without a grant the person approved, everything but guide, capabilities, doctor, stop-all, resume, request and revoke
+is refused (grant_required), the app list included; a grant covers only the apps asked for, and the foreground only with --foreground.
+Stop takes every grant back; after Resume, ask again.
 Every action returns JSON; screenshots are saved as local files. Read the window first, then use the element indexes it returns.
 --snapshot-id binds element indexes to the snapshot they were read from (result.snapshot.id); the helper refuses (observe_first) once it no longer holds that snapshot.
 --text-stdin / --value-stdin read the text from standard input. --session picks a separate operation context.
@@ -143,6 +168,17 @@ pub fn run(args: &[String]) -> Result<(), String> {
             println!("{}", serde_json::to_string_pretty(&response).map_err(|e| e.to_string())?);
             return Ok(());
         }
+        if args[0] == "request" {
+            let response = ask_for_grant(&args[1..], grants::env_token())?;
+            println!("{}", serde_json::to_string_pretty(&response).map_err(|e| e.to_string())?);
+            if response["ok"] == false { return Err(crate::lang::tr("没有申请，原因见上方 error", "Nothing was asked; see error above").into()); }
+            return Ok(());
+        }
+        if args[0] == "revoke" {
+            let response = revoke(&args[1..])?;
+            println!("{}", serde_json::to_string_pretty(&response).map_err(|e| e.to_string())?);
+            return Ok(());
+        }
         if args[0] == "permissions" {
             if args.iter().any(|arg| arg == "--background-only") {
                 return Err(crate::lang::tr("--background-only 不会打开权限窗口；请由本人单独处理权限", "--background-only does not open the permissions window; the person should handle permissions separately").into());
@@ -153,6 +189,9 @@ pub fn run(args: &[String]) -> Result<(), String> {
             let stopped_at_start = attribute(&mut attempt, std::env::var("SHIFU_ID").ok().as_deref(), &crate::agent::shifu_home(), &fixed);
             // At the start (a Resume after it does not help), before setup and again just before the window opens.
             permissions_start(&fixed, attempt.clone(), stopped_at_start)?;
+            // The permission window is the person's, as Resume is: macOS confirms the owner first (refused before any
+            // dialog in a conversation). The readiness panel's button runs this too and gets the same dialog.
+            crate::sign::confirm_owner(crate::lang::tr("打开 Shifu Computer Use 的权限窗口", "open the Shifu Computer Use permission window"))?;
             return runtime::permissions(|| permissions_allowed(&fixed, attempt));
         }
         let namespace = std::env::var("SHIFU_ID").unwrap_or_else(|_| "default".into());
@@ -161,8 +200,17 @@ pub fn run(args: &[String]) -> Result<(), String> {
         let start = record::read_control(&fixed);
         let mut r = request(args, &namespace)?;
         let stopped_at_start = attribute_with(&mut r, std::env::var("SHIFU_ID").ok().as_deref(), &crate::agent::shifu_home(), start);
+        // The launch secret Shifu gave this conversation's process; a name alone (SHIFU_ID, --session) holds nothing.
+        if let Some(token) = grants::env_token() { r["grantTokens"] = json!([token]); }
+        let stopped_refusal = stopped_at_start && record::guarded(r["method"].as_str().unwrap_or(""), &r["params"]);
+        // Without a usable grant nothing is started: no relay, no helper, no idle wait. The relay checks again.
+        if !stopped_refusal && let Some(refusal) = grant_precheck(&r, &fixed, std::time::SystemTime::now()) {
+            let refusal = record::Relay::new(fixed.clone()).refuse_with(r, refusal);
+            println!("{}", serde_json::to_string_pretty(&refusal).map_err(|e| e.to_string())?);
+            return Err(crate::lang::tr("操作未完成，原因见上方 error", "The action did not complete; see error above").into());
+        }
         // A stopped guarded request is refused in this process: no relay is probed or replaced first.
-        if !(stopped_at_start && record::guarded(r["method"].as_str().unwrap_or(""), &r["params"])) {
+        if !stopped_refusal {
             runtime::ensure_current_relay()?;
         }
         let gate = foreground::Gate::from_environment(runtime::home()?)?;
@@ -174,6 +222,91 @@ pub fn run(args: &[String]) -> Result<(), String> {
     }
     #[cfg(not(target_os = "macos"))]
     Err(crate::lang::tr("computer use 目前只支持 macOS", "computer use only supports macOS for now").into())
+}
+
+/// `shifu computer request`: a request the person approves in the app, for the launch secret `token` this process
+/// was given (`SHIFU_COMPUTER_TOKEN`). Without one there is nothing a grant could be bound to: refused as
+/// `grant_needs_launch_token`.
+#[cfg(target_os = "macos")]
+fn ask_for_grant(args: &[String], token: Option<String>) -> Result<Value, String> {
+    grants::parse_ask(args)?;
+    let Some(token) = token else {
+        let message = crate::lang::tr("这个进程没有 Shifu 给的启动令牌（SHIFU_COMPUTER_TOKEN），授权无从绑定，没有申请。由 Shifu 启动或重启这个 Agent（旧对话在下次启动时拿到令牌），或改用 MCP 服务器 shifu computer mcp 的 request_access 工具",
+            "This process has no launch token from Shifu (SHIFU_COMPUTER_TOKEN), so a grant has nothing to bind to; nothing was asked. Start or restart the agent from Shifu (older conversations get one on their next start), or use the MCP server (shifu computer mcp) and its request_access tool");
+        return Ok(json!({"ok":false,"error":{"code":"grant_needs_launch_token","message":message},
+            "result":{"recovery":{"automaticRetry":false,"actionReported":false,"nextStep":"stop","message":message}}}));
+    };
+    file_request(&record::fixed_dir()?, args, &token, std::env::var("SHIFU_ID").ok().as_deref(), "")
+}
+
+/// Files a request (`shifu computer request`'s arguments) for `token`, as conversation `SHIFU_ID`, else the
+/// `--session` the option parser read (never a scan that could take a `--reason` text for it), else `name` (an MCP
+/// connection's session), in the task the conversation is in now. The CLI and MCP's
+/// `request_access` both come here.
+#[cfg(target_os = "macos")]
+fn file_request(fixed: &std::path::Path, args: &[String], token: &str, shifu_id: Option<&str>, name: &str) -> Result<Value, String> {
+    let (ask, session) = grants::parse_ask(args)?;
+    let me = grants::caller(shifu_id, session.as_deref().or(Some(name)).filter(|n| !n.is_empty()), &crate::agent::shifu_home(),
+        record::default_shifu_home().as_deref()).ok_or(crate::lang::tr("申请要知道是谁：在 Shifu 对话里运行（SHIFU_ID），或加 --session <名字>", "A request needs to know who asks: run it in a Shifu conversation (SHIFU_ID), or add --session <name>"))?;
+    // The task the grant will hold in. When it cannot be told (the task list unreadable, or the conversation in two
+    // tasks), nothing is asked: a taskless grant would hold in any task.
+    let task = match shifu_id.filter(|id| *id == me.name) {
+        Some(id) => crate::sign::task_membership(&crate::agent::shifu_home(), id)
+            .map_err(|e| crate::trf!("看不出这个对话在哪个任务里（{e}），没有申请；稍后再试", "Cannot tell which task this conversation is in ({e}); nothing was asked. Try again shortly"))?,
+        None => None,
+    };
+    grants::request(fixed, &me, token, task.as_deref(), &ask, std::time::SystemTime::now())
+}
+
+/// `shifu computer revoke [--conversation <name> | --all]`: anyone may take grants back; with neither, the grant of
+/// this process's launch token.
+#[cfg(target_os = "macos")]
+fn revoke(args: &[String]) -> Result<Value, String> {
+    let (mut all, mut conversation) = (false, None);
+    let mut words = args.iter();
+    while let Some(flag) = words.next() {
+        match flag.as_str() {
+            "--json" => {}
+            "--all" => all = true,
+            "--conversation" => conversation = Some(words.next().ok_or_else(|| crate::trf!("{flag} 缺少值", "{flag} needs a value"))?.clone()),
+            // Accepted and ignored: the token, not the name, says whose grant it is.
+            "--session" => { words.next(); }
+            _ => return Err(crate::trf!("不认识的选项 {flag}", "Unknown option {flag}")),
+        }
+    }
+    if all && conversation.is_some() { return Err(crate::lang::tr("--all 和 --conversation 只能选一个", "Use either --all or --conversation, not both").into()); }
+    let own;
+    let which = if all { grants::Which::All } else if let Some(name) = conversation.as_deref() { grants::Which::Conversation(name) } else {
+        own = grants::env_token().map(|t| grants::sha256_hex(&t))
+            .ok_or(crate::lang::tr("说明撤销谁的授权：--conversation <名字> 或 --all", "Say whose grants to revoke: --conversation <name> or --all"))?;
+        grants::Which::Token(&own)
+    };
+    let revoked = grants::revoke(&record::fixed_dir()?, which, std::time::SystemTime::now())?;
+    Ok(json!({"ok":true,"result":{"revoked":revoked}}))
+}
+
+/// The grant check, in this process before anything is started: a request with no usable grant (or a foreground
+/// effect the grant does not cover) is refused here. The relay checks again just before dispatch.
+#[cfg(target_os = "macos")]
+fn grant_precheck(request: &Value, fixed: &std::path::Path, now: std::time::SystemTime) -> Option<Value> {
+    let method = request["method"].as_str().unwrap_or("");
+    // `capabilities` and `stop` (which ends this user's relay and helper) need no grant.
+    if matches!(method, "handshake" | "stop") { return None; }
+    // An unreadable switch is the relay's to refuse, as stopped.
+    let generation = record::read_control(fixed).ok()?.generation;
+    // A request accepted before a Stop that came since (an MCP call that waited, a read included): the Stop is why
+    // it does not run, as the relay would say, not the grant the Stop took back.
+    if request["stopGeneration"].as_u64().is_some_and(|g| g < generation) {
+        return Some(record::stopped_refusal(None));
+    }
+    if let Some(why) = request["taskUnknown"].as_str() { return Some(grants::task_unknown_refusal(why)); }
+    let tokens: Vec<String> = request["grantTokens"].as_array().map(|all| all.iter().filter_map(|t| t.as_str().map(str::to_string)).collect()).unwrap_or_default();
+    match grants::find(fixed, &tokens, generation, now) {
+        Err(denial) => Some(grants::denial_refusal(&denial)),
+        Ok(grant) if grants::moved(&grant, &request["task"]) => Some(grants::moved_refusal()),
+        Ok(grant) if record::needs_foreground_grant(method, &request["params"]) && !grant.foreground => Some(grants::foreground_refusal()),
+        Ok(_) => None,
+    }
 }
 
 /// Saves the response's screenshot, writes and flushes the response, and only then tells the relay whether the
@@ -203,7 +336,12 @@ fn attribute(request: &mut Value, shifu_id: Option<&str>, shifu_home: &std::path
 fn attribute_with(request: &mut Value, shifu_id: Option<&str>, shifu_home: &std::path::Path, start: Result<record::Control, String>) -> bool {
     if let Some(name) = shifu_id.filter(|n| crate::agent::is_safe_name(n)) {
         request["conversation"] = json!(name);
-        if let Some(task) = crate::sign::task_of(shifu_home, name) { request["task"] = json!(task); }
+        // An unreadable task list or two memberships is not "in no task": carried, so the grant check refuses.
+        match crate::sign::task_membership(shifu_home, name) {
+            Ok(Some(task)) => request["task"] = json!(task),
+            Ok(None) => {}
+            Err(e) => request["taskUnknown"] = json!(e),
+        }
     }
     match start {
         Ok(state) => { request["stopGeneration"] = json!(state.generation); state.stopped }
@@ -423,6 +561,43 @@ mod tests {
 
     #[cfg(target_os = "macos")]
     #[test]
+    fn without_a_usable_grant_the_cli_refuses_before_starting_anything() {
+        let control = std::env::temp_dir().join(format!("shifu-precheck-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&control);
+        let now = std::time::SystemTime::now();
+        let read = request(&args(&["list-apps"]), "a").unwrap();
+        assert_eq!(grant_precheck(&read, &control, now).unwrap()["error"]["code"], "grant_required");
+        assert!(grant_precheck(&request(&args(&["capabilities"]), "a").unwrap(), &control, now).is_none(), "capabilities needs no grant");
+        assert!(grant_precheck(&request(&args(&["stop"]), "a").unwrap(), &control, now).is_none(), "stop needs no grant");
+        let me = grants::Caller { name: "a".into(), key: "a".into() };
+        let ask = grants::Ask { apps: vec!["com.apple.TextEdit".into()], foreground: false, duration: grants::DEFAULT_DURATION, reason: "x".into() };
+        let token = grants::sha256_hex("launch a");
+        let asked = grants::request(&control, &me, &token, None, &ask, now).unwrap();
+        grants::approve(&control, asked["result"]["requestId"].as_str().unwrap(), now).unwrap();
+        let tokens = json!([token]);
+        let mut read = read;
+        // The name alone (a second process with the same SHIFU_ID or --session) holds nothing.
+        read["conversation"] = json!("a");
+        assert_eq!(grant_precheck(&read, &control, now).unwrap()["error"]["code"], "grant_required");
+        read["grantTokens"] = tokens.clone();
+        assert!(grant_precheck(&read, &control, now).is_none());
+        // Its task could not be told: refused, never taken for "in no task".
+        let mut unknown = read.clone();
+        unknown["taskUnknown"] = json!("tasks.json: unreadable");
+        assert_eq!(grant_precheck(&unknown, &control, now).unwrap()["error"]["code"], "task_unknown");
+        // A clipboard shortcut is a foreground step.
+        let mut paste = request(&args(&["hotkey", "--app", "com.apple.TextEdit", "--key", "cmd+v"]), "a").unwrap();
+        paste["grantTokens"] = tokens.clone();
+        assert_eq!(grant_precheck(&paste, &control, now).unwrap()["error"]["code"], "grant_scope");
+        // A foreground request the grant does not cover is refused before any idle wait.
+        let mut fore = request(&args(&["click", "--app", "com.apple.TextEdit", "--element-index", "1", "--restore-window"]), "a").unwrap();
+        fore["grantTokens"] = tokens;
+        assert_eq!(grant_precheck(&fore, &control, now).unwrap()["error"]["code"], "grant_scope");
+        let _ = std::fs::remove_dir_all(&control);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
     fn a_response_that_could_not_be_printed_is_not_confirmed_to_the_relay() {
         use std::os::unix::net::UnixStream;
         let response = json!({"ok":true,"result":{"screenshot":{"path":"/tmp/shot.png"}}});
@@ -493,6 +668,33 @@ mod tests {
             if current { assert_eq!((rows[0]["kind"].as_str(), rows[0]["app"].as_str()), (Some("click"), Some("x"))); } else { assert!(rows.is_empty()); }
             let _ = std::fs::remove_dir_all(&control);
         }
+    }
+
+    /// An action whose grant is gone by the time the relay sees its first preparing read (the handshake): refused
+    /// there, before the helper sees anything, and recorded once, by the CLI, as the action with its own app.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_grant_refusal_of_a_preparing_read_is_recorded_once_as_the_action() {
+        let control = std::env::temp_dir().join(format!("shifu-prepared-grant-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&control);
+        std::fs::create_dir_all(&control).unwrap();
+        let mut r = request(&args(&["click", "--app", "com.apple.TextEdit", "--x", "1", "--y", "1", "--wait-for-window", "Done", "--timeout-ms", "100"]), "a").unwrap();
+        assert!(!attribute(&mut r, Some("a"), &control, &control));
+        // A token whose grant was never approved (or was revoked after the CLI's own check).
+        r["grantTokens"] = json!([grants::sha256_hex("launch a")]);
+        let gate = foreground::Gate { typing_wait: true, ..foreground::test_gate(foreground::Mode::WhenIdle, vec![f64::MAX]) };
+        let mut relay = record::Relay::new(control.clone());
+        relay.test_grant = None;
+        let response = dispatch(r, &gate, &control, false, |r, _| relay.handle(r, |f| panic!("{} reached the helper", f["method"]))).unwrap();
+        assert_eq!(response["error"]["code"], "grant_required", "{response}");
+        assert!(response.get("preparing").is_none());
+        let rows: Vec<Value> = std::fs::read_dir(control.join("actions")).map(|days| days.flatten()
+            .filter(|e| e.path().extension().is_some_and(|x| x == "jsonl"))
+            .flat_map(|e| std::fs::read_to_string(e.path()).unwrap().lines().map(|l| serde_json::from_str(l).unwrap()).collect::<Vec<Value>>())
+            .collect()).unwrap_or_default();
+        assert_eq!(rows.iter().map(|l| (l["kind"].clone(), l["app"].clone(), l["error"]["code"].clone())).collect::<Vec<_>>(),
+            [(json!("click"), json!("com.apple.TextEdit"), json!("grant_required"))]);
+        let _ = std::fs::remove_dir_all(&control);
     }
 
     /// A foreground click on a protected app that first lists the app's windows: the relay refuses that read with

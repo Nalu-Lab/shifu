@@ -123,6 +123,8 @@ const DOCTOR_TIMEOUT: Duration = Duration::from_secs(30);
 const INSTALL_TIMEOUT: Duration = Duration::from_secs(120);
 /// Asking macOS to open a window.
 const OPEN_TIMEOUT: Duration = Duration::from_secs(30);
+/// `shifu computer permissions`: macOS asks the owner to confirm first (Touch ID or password), then opens the window.
+const PERMISSIONS_TIMEOUT: Duration = Duration::from_secs(120);
 
 /// The JSON `bin args` prints, waiting at most `timeout`; `None` when it could not run, did not answer in time (it
 /// is killed then) or printed something else.
@@ -166,7 +168,7 @@ pub async fn setup_open(cfg: State<'_, Config>, what: String) -> Result<(), Stri
             if installed["ok"] != true {
                 return Err(installed["error"]["message"].as_str().unwrap_or("the Computer Use helper could not be installed").to_string());
             }
-            run(Command::new(&bin).args(["computer", "permissions"]), OPEN_TIMEOUT)
+            run(Command::new(&bin).args(["computer", "permissions"]), PERMISSIONS_TIMEOUT)
         }
         "notifications" => run(Command::new("/usr/bin/open").arg("x-apple.systempreferences:com.apple.Notifications-Settings.extension"), OPEN_TIMEOUT),
         _ => Err(format!("unknown setup item {what}")),

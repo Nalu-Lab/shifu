@@ -567,13 +567,71 @@ final class ScreenshotGeometryTests: XCTestCase {
 }
 
 final class DisplayCaptureSwitchTests: XCTestCase {
-    func testDisplayScreenshotsShipOffUntilGrants() {
-        XCTAssertFalse(DisplayCaptureSwitch.enabledUntilGrants)
-        XCTAssertEqual(DisplayCaptureSwitch.decide(noScreenshot: false), .needsGrants)
-        XCTAssertEqual(DisplayCaptureSwitch.decide(noScreenshot: true), .skipped)
-        // The switch PR D turns on leads to the include-only capture path.
-        XCTAssertEqual(DisplayCaptureSwitch.decide(enabled: true, noScreenshot: false), .capture)
-        XCTAssertEqual(DisplayCaptureSwitch.decide(enabled: true, noScreenshot: true), .skipped)
+    func testDisplayScreenshotsNeedTheGrantsScope() {
+        let scope = GrantScope(bundleIds: ["com.apple.TextEdit"])
+        XCTAssertEqual(DisplayCaptureSwitch.decide(scope: nil, noScreenshot: false), .needsGrants)
+        XCTAssertEqual(DisplayCaptureSwitch.decide(scope: nil, noScreenshot: true), .skipped)
+        XCTAssertEqual(DisplayCaptureSwitch.decide(scope: scope, noScreenshot: false), .capture(scope))
+        XCTAssertEqual(DisplayCaptureSwitch.decide(scope: scope, noScreenshot: true), .skipped)
+    }
+}
+
+final class GrantScopeTests: XCTestCase {
+    let policy = DisclosurePolicy(ownPid: 50, ownBundleId: "dev.longado.shifu.computer-use")
+
+    struct Found: Error {}
+
+    func testResolvingNeverTellsAnUngrantedAppFromAMissingOne() {
+        let scope = GrantScope(bundleIds: ["com.apple.TextEdit"])
+        let id: (String) -> String? = { $0 }
+        func outcome(_ query: String, _ resolve: () throws -> String) -> String {
+            switch scope.resolve(query, bundleId: id, using: resolve) {
+            case .app(let app): return "app \(app)"
+            case .outside: return "outside"
+            case .failed: return "failed"
+            }
+        }
+        XCTAssertEqual(outcome("TextEdit") { "com.apple.textedit" }, "app com.apple.textedit")
+        // A pid or name that resolves to an ungranted app, and one that resolves to nothing or a blocked app: the same.
+        XCTAssertEqual(outcome("pid:812") { "com.apple.mail" }, "outside")
+        XCTAssertEqual(outcome("pid:813") { throw Found() }, "outside")
+        XCTAssertEqual(outcome("1Password") { throw Found() }, "outside")
+        // A granted bundle ID that is not running keeps its own error.
+        XCTAssertEqual(outcome(" com.apple.TextEdit ") { throw Found() }, "failed")
+    }
+
+    func testOnlyTheGrantedAppsRunningInstancesAreCaptured() {
+        let scope = GrantScope(bundleIds: ["com.apple.TextEdit", "com.apple.finder"])
+        let editor = DisclosurePolicy.AppRef(pid: 3, bundleId: "com.apple.textedit")
+        let secondEditor = DisclosurePolicy.AppRef(pid: 4, bundleId: "com.apple.TextEdit")
+        let mail = DisclosurePolicy.AppRef(pid: 5, bundleId: "com.apple.mail")
+        let anonymous = DisclosurePolicy.AppRef(pid: 6, bundleId: nil)
+        let helper = DisclosurePolicy.AppRef(pid: 50, bundleId: "dev.longado.shifu.computer-use")
+        let windows: [DisclosurePolicy.WindowRef] = [
+            .init(id: 1, owner: editor), .init(id: 2, owner: mail), .init(id: 3, owner: secondEditor),
+            .init(id: 4, owner: anonymous), .init(id: 5, owner: nil), .init(id: 6, owner: helper),
+        ]
+        let captureScope = scope.captureScope(engineWindows: windows)
+        XCTAssertEqual(captureScope, .only(pids: [3, 4]))
+        XCTAssertEqual(policy.shownWindows(scope: captureScope, engineWindows: windows), [1, 3])
+        // A granted app's window that opens after the filter is built is not in it either.
+        let late = DisclosurePolicy.WindowRef(id: 9, owner: DisclosurePolicy.AppRef(pid: 7, bundleId: "com.apple.TextEdit"))
+        XCTAssertFalse(policy.shownWindows(scope: captureScope, engineWindows: windows + [late]).contains(9))
+    }
+
+    func testABlockedAppStaysOutEvenWhenGranted() {
+        let vault = DisclosurePolicy.AppRef(pid: 1, bundleId: "com.1password.1password")
+        let scope = GrantScope(bundleIds: ["com.1password.1password"])
+        let windows = [DisclosurePolicy.WindowRef(id: 1, owner: vault)]
+        XCTAssertEqual(policy.shownWindows(scope: scope.captureScope(engineWindows: windows), engineWindows: windows), [])
+    }
+
+    func testAnAppWithoutABundleIdIsNeverInAGrant() {
+        let scope = GrantScope(bundleIds: ["com.apple.TextEdit"])
+        XCTAssertTrue(scope.contains(bundleId: "COM.APPLE.TEXTEDIT"))
+        XCTAssertFalse(scope.contains(bundleId: nil))
+        XCTAssertFalse(scope.contains(bundleId: "com.apple.TextEdit.helper"))
+        XCTAssertEqual(GrantScope(bundleIds: []).captureScope(engineWindows: []), .only(pids: []))
     }
 }
 

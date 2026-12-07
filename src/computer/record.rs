@@ -1,7 +1,8 @@
 //! What the person can check and control: the record of what agents did to the screen (`actions/`) and the switch
 //! that stops them (`control.json`). Both live at one fixed place, `~/.shifu/computer/` under the home directory the
 //! system reports for this user (not `$HOME`, not `SHIFU_COMPUTER_HOME`), so every relay sees the same Stop and writes
-//! the one record the desktop app reads. Only test builds point elsewhere.
+//! the one record the desktop app reads. Only test builds point elsewhere. Grants (`grants.rs`) live there too, and
+//! the relay checks them here, just before each dispatch.
 use serde_json::{Value, json};
 use std::collections::VecDeque;
 use std::fs::{self, File, OpenOptions};
@@ -20,7 +21,7 @@ const BEFORE_MAX_AGE: Duration = Duration::from_secs(120);
 /// How many windows' last screenshots the relay keeps in memory for "before" images.
 const REMEMBERED_WINDOWS: usize = 8;
 
-/// The fixed place of `control.json`, `actions/` (and, later, `grants/`).
+/// The fixed place of `control.json`, `actions/`, `grants/` and `grant-requests/`.
 pub fn fixed_dir() -> Result<PathBuf, String> {
     #[cfg(test)]
     {
@@ -56,13 +57,22 @@ fn user_home() -> Result<PathBuf, String> {
     Ok(path)
 }
 
-fn private_dir(path: &Path) -> Result<(), String> {
+/// The default Shifu home (`.shifu` in the system's home directory): conversations of another home get a tag in
+/// their grant files (`grants::home_tag`).
+pub fn default_shifu_home() -> Option<PathBuf> {
+    #[cfg(test)]
+    { None }
+    #[cfg(not(test))]
+    { user_home().ok().map(|home| home.join(".shifu")) }
+}
+
+pub(super) fn private_dir(path: &Path) -> Result<(), String> {
     fs::DirBuilder::new().recursive(true).mode(0o700).create(path).map_err(|e| crate::trf!("创建 {} 失败：{e}", "Could not create {}: {e}", path.display()))?;
     fs::set_permissions(path, fs::Permissions::from_mode(0o700)).map_err(|e| e.to_string())
 }
 
 /// Writes `bytes` to a private temporary file beside `path`, then renames it over `path`.
-fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
+pub(super) fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
     static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("file");
     let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -123,14 +133,20 @@ fn stored_control(dir: &Path) -> Value {
         .unwrap_or_else(|| json!({}))
 }
 
-/// `resuming` is the generation the person confirmed: a Stop since then is not lifted by that confirmation.
-fn write_control(dir: &Path, stopped: bool, now: SystemTime, resuming: Option<u64>) -> Result<Value, String> {
+/// Takes `control.lock` (exclusive, released when the file is dropped). Every read-modify-write of control.json
+/// (here and in the desktop app) holds it, so two Stops never count as one and a Resume never undoes a Stop it did not
+/// see; an approval holds it too, so the generation it binds a grant to is the current one.
+pub(super) fn lock_control(dir: &Path) -> Result<File, String> {
     private_dir(dir)?;
-    // Every read-modify-write of control.json (here and in the desktop app) holds this lock, so two Stops never
-    // count as one and a Resume never undoes a Stop it did not see.
     let lock = OpenOptions::new().read(true).write(true).create(true).truncate(false).mode(0o600).open(dir.join(CONTROL_LOCK))
         .map_err(|e| e.to_string())?;
     lock.lock().map_err(|e| e.to_string())?;
+    Ok(lock)
+}
+
+/// `resuming` is the generation the person confirmed: a Stop since then is not lifted by that confirmation.
+fn write_control(dir: &Path, stopped: bool, now: SystemTime, resuming: Option<u64>) -> Result<Value, String> {
+    let _lock = lock_control(dir)?;
     let path = dir.join(CONTROL_FILE);
     // Keep what the desktop app wrote (overlay and anything newer).
     let mut control = stored_control(dir);
@@ -154,14 +170,18 @@ fn write_control(dir: &Path, stopped: bool, now: SystemTime, resuming: Option<u6
     Ok(control)
 }
 
-/// Grants arrive with PR D. Stop revokes every one of them for good (`revokedAt`); until then there is nothing to
-/// revoke. `stop_all` already calls this so the order (switch first, then grants) is fixed.
-pub fn revoke_all_grants(_dir: &Path, _now: SystemTime) -> Result<(), String> { Ok(()) }
+/// Stop revokes every grant for good (`revokedAt`), after the switch: the new generation already voids them, so a
+/// Stop interrupted here still leaves none usable.
+pub fn revoke_all_grants(dir: &Path, now: SystemTime) -> Result<(), String> {
+    super::grants::revoke(dir, super::grants::Which::All, now).map(|_| ())
+}
 
 /// `shifu computer stop-all`: anyone may stop, with no token and no helper.
 pub fn stop_all(dir: &Path, now: SystemTime) -> Result<Value, String> {
     let control = write_control(dir, true, now, None)?;
-    revoke_all_grants(dir, now)?;
+    // Only grants approved before this Stop: a Resume and an approval that slipped in since stay.
+    let before = control["stopGeneration"].as_u64().unwrap_or(u64::MAX);
+    super::grants::revoke(dir, super::grants::Which::Before(before), now)?;
     Ok(json!({"ok":true,"result":{"stopped":true,"stoppedAt":control["stoppedAt"],"stopGeneration":control["stopGeneration"],
         "control":dir.join(CONTROL_FILE),
         "nextStep":crate::lang::tr("所有改变屏幕的操作和占用前台的读取都会被拒绝；只有本人能恢复：桌面应用里的恢复按钮，或 shifu computer resume", "Every action that changes the screen and every read that takes the foreground is refused; only the person can resume: the Resume button in the desktop app, or shifu computer resume")}}))
@@ -259,9 +279,11 @@ pub fn guarded(method: &str, params: &Value) -> bool { kind(method).is_some() ||
 
 /// Refusals that guard the person's windows; recorded even for reads, so attempts to reach them show up.
 /// Read refusals that are recorded (with the read's kind, the code and no images): protections, the switch, a
-/// helper that lacks a feature, missing permission, and display capture that needs per-task grants.
-pub(crate) const PROTECTION_CODES: [&str; 10] = ["app_blocked", "security_prompt_protected", "shifu_protected", "secure_field_protected", "sign_in_protected",
-    "window_unchecked", "computer_stopped", "feature_unsupported", "permission_denied", "needs_grants"];
+/// helper that lacks a feature, missing permission, display capture without a grant scope, and the grant codes: a
+/// caller without a grant, or reaching outside it, shows up.
+pub(crate) const PROTECTION_CODES: [&str; 15] = ["app_blocked", "security_prompt_protected", "shifu_protected", "secure_field_protected", "sign_in_protected",
+    "window_unchecked", "computer_stopped", "feature_unsupported", "permission_denied", "needs_grants",
+    "grant_required", "grant_scope", "grant_expired", "grant_revoked", "task_unknown"];
 
 fn read_kind(method: &str) -> &'static str {
     match method {
@@ -272,13 +294,20 @@ fn read_kind(method: &str) -> &'static str {
 
 /// What the helper will actually do, not which flag asked for it: bring a window forward (`restoreWindow`, the
 /// fallback read's `briefForeground`, `keepForeground`) or use the clipboard (`pasteText`, a screen change anyway).
-fn takes_foreground(method: &str, params: &Value) -> bool {
+pub(super) fn takes_foreground(method: &str, params: &Value) -> bool {
     params["restoreWindow"] == true || params["briefForeground"] == true || params["keepForeground"] == true
         || params["foregroundFallback"] == true || method == "pasteText"
 }
 
-/// Who asked, as the CLI says (`conversation`, `task`, `stopGeneration` at the top of the request), and `interim`:
-/// the response is a step of a `--wait-for` the caller may never receive. The helper never sees these.
+/// What a grant must allow with `foreground: true`: the foreground effects, and the person's clipboard
+/// (`foreground::uses_clipboard`, the idle gate's own classifier).
+pub(super) fn needs_foreground_grant(method: &str, params: &Value) -> bool {
+    takes_foreground(method, params) || super::foreground::uses_clipboard(method, params)
+}
+
+/// Who asked, as the CLI says (`conversation`, `task`, `stopGeneration` and `grantTokens` at the top of the
+/// request), and `interim`: the response is a step of a `--wait-for` the caller may never receive. The helper never
+/// sees these, and the record keeps no token.
 #[derive(Clone)]
 struct Caller {
     conversation: Value,
@@ -288,17 +317,24 @@ struct Caller {
     /// A read made only to prepare another request (`observation::preparing`): its refusal is that request's, and
     /// the CLI records it as that request, so it is not recorded here.
     preparing: bool,
+    tokens: Vec<String>,
+    /// Why the caller's task could not be told (`taskUnknown`): its grant cannot be checked against it.
+    task_unknown: Option<String>,
 }
 
 impl Caller {
     fn take(request: &mut Value) -> Caller {
-        let (conversation, task, generation, interim, preparing) = match request.as_object_mut() {
-            Some(map) => (map.remove("conversation"), map.remove("task"), map.remove("stopGeneration"), map.remove("interim"), map.remove("preparing")),
-            None => (None, None, None, None, None),
+        let (conversation, task, generation, interim, preparing, tokens, task_unknown) = match request.as_object_mut() {
+            Some(map) => (map.remove("conversation"), map.remove("task"), map.remove("stopGeneration"), map.remove("interim"), map.remove("preparing"),
+                map.remove("grantTokens"), map.remove("taskUnknown")),
+            None => (None, None, None, None, None, None, None),
         };
         let name = |value: Option<Value>| value.filter(|v| v.as_str().is_some_and(|s| !s.is_empty() && s.len() <= 200)).unwrap_or(Value::Null);
+        let tokens = tokens.as_ref().and_then(Value::as_array).map(|all| all.iter().take(8)
+            .filter_map(|t| t.as_str().filter(|t| super::grants::valid_token(t)).map(str::to_string)).collect()).unwrap_or_default();
         Caller { conversation: name(conversation), task: name(task), generation: generation.and_then(|g| g.as_u64()),
-                 interim: interim.is_some_and(|i| i != false), preparing: preparing.is_some_and(|p| p == true) }
+                 interim: interim.is_some_and(|i| i != false), preparing: preparing.is_some_and(|p| p == true), tokens,
+                 task_unknown: task_unknown.map(|v| v.as_str().unwrap_or("unknown").chars().take(200).collect()) }
     }
 }
 
@@ -341,19 +377,42 @@ struct Seen {
 
 /// What `relayInfo` answers; a CLI that gets anything else is talking to an older relay and replaces it.
 /// Unchanged by later features: a CLI from before them replaces any relay that answers something else, which also
-/// ends the helper and every session's snapshots. A feature says so in the replies it changes (`preparing`).
+/// ends the helper and every session's snapshots. A feature says so in the replies it changes (`preparing`), or in
+/// `relayInfo` beside the protocol (`grants`, which this CLI requires: a relay without it enforces no grant).
 pub const RELAY_PROTOCOL: u64 = 1;
 
 pub struct Relay {
-    /// False when the helper's handshake lacks `supports.safety` (an older helper): guarded requests are refused.
+    /// False when the helper's handshake lacks `supports.safety` (an older helper): only its handshake passes.
     pub helper_current: bool,
     dir: PathBuf,
     seen: VecDeque<Seen>,
     clock: Box<dyn Fn() -> SystemTime>,
+    /// Tests of the record and the switch stand in this grant (its apps) for the caller's own; the grant tests set
+    /// `None` and go through the files like a release build.
+    #[cfg(test)]
+    pub test_grant: Option<Vec<String>>,
 }
 
 impl Relay {
-    pub fn new(dir: PathBuf) -> Relay { Relay { helper_current: true, dir, seen: VecDeque::new(), clock: Box::new(SystemTime::now) } }
+    pub fn new(dir: PathBuf) -> Relay {
+        Relay { helper_current: true, dir, seen: VecDeque::new(), clock: Box::new(SystemTime::now),
+            #[cfg(test)]
+            test_grant: Some(vec!["*".into()]) }
+    }
+
+    /// The apps the caller's grant covers, checked now (a grant that expired or was revoked while the request waited
+    /// stops it here), or the refusal. A foreground effect needs `foreground` in the grant.
+    fn authorize(&self, caller: &Caller, method: &str, params: &Value) -> Result<Vec<String>, Value> {
+        #[cfg(test)]
+        if let Some(apps) = &self.test_grant { return Ok(apps.clone()); }
+        let generation = read_control(&self.dir).map_err(|e| stopped_refusal(Some(e)))?.generation;
+        let grant = super::grants::find(&self.dir, &caller.tokens, generation, (self.clock)())
+            .map_err(|denial| super::grants::denial_refusal(&denial))?;
+        if let Some(why) = &caller.task_unknown { return Err(super::grants::task_unknown_refusal(why)); }
+        if super::grants::moved(&grant, &caller.task) { return Err(super::grants::moved_refusal()); }
+        if needs_foreground_grant(method, params) && !grant.foreground { return Err(super::grants::foreground_refusal()); }
+        Ok(grant.apps)
+    }
 
     fn actions(&self) -> PathBuf { self.dir.join("actions") }
 
@@ -417,7 +476,7 @@ impl Relay {
         let method = request["method"].as_str().unwrap_or("").to_string();
         if method == "relayInfo" {
             // Answered here: an older relay passes it to the helper, which does not know it, so the CLI can tell.
-            return (Ok(json!({"id":request["id"],"ok":true,"result":{"relay":RELAY_PROTOCOL,"helperCurrent":self.helper_current}})), None);
+            return (Ok(json!({"id":request["id"],"ok":true,"result":{"relay":RELAY_PROTOCOL,"grants":true,"helperCurrent":self.helper_current}})), None);
         }
         if !request["params"].is_object() && !request["params"].is_null() {
             return (Ok(json!({"id":request["id"],"ok":false,"error":{"code":"invalid_request","message":"params must be an object"}})), None);
@@ -431,7 +490,7 @@ impl Relay {
             return (Ok(json!({"id":request["id"],"ok":false,"error":{"code":"feature_unsupported","message":"typingState needs a current helper"}})), None);
         }
         if !self.helper_current && method != "handshake" {
-            let message = crate::lang::tr("辅助程序太旧，不会拒绝受保护的窗口、也不会在多步动作中途停下；未发送。重新安装：bash scripts/install-computer.sh，或更新 Shifu 桌面应用", "The helper is too old to refuse protected windows or stop multi-step actions midway; nothing was sent. Reinstall it: bash scripts/install-computer.sh, or update the Shifu desktop app");
+            let message = crate::lang::tr("辅助程序太旧，不会拒绝受保护的窗口、不会在多步动作中途停下、也不会守住授权范围；未发送。重新安装：bash scripts/install-computer.sh，或更新 Shifu 桌面应用", "The helper is too old to refuse protected windows, stop multi-step actions midway or keep to a grant; nothing was sent. Reinstall it: bash scripts/install-computer.sh, or update the Shifu desktop app");
             let refusal = json!({"ok":false,"error":{"code":"feature_unsupported","message":message},
                 "result":{"recovery":{"automaticRetry":false,"actionReported":false,"nextStep":"stop","message":message}}});
             // Every refusal is recorded, reads included (a preparing read's by the caller, as its request).
@@ -460,9 +519,25 @@ impl Relay {
                 request["params"]["stopControl"] = json!({"path":self.dir.join(CONTROL_FILE),"generation":control.generation});
             }
         }
+        if request["params"].is_null() { request["params"] = json!({}); }
+        // The grant, checked here, after the switch: every request but a bare capability read (`capabilities`) needs
+        // one. A read that prepares another request (its handshake, window list or typing question) is checked like
+        // it: the same caller, and the action's own app in its params, which the helper resolves within the scope.
+        // The helper limits the request to the granted apps (`grantScope`: which apps it may resolve, list and
+        // capture); whatever a caller wrote there is replaced.
+        if let Some(params) = request["params"].as_object_mut() { params.remove("grantScope"); }
+        if method != "handshake" || caller.preparing {
+            match self.authorize(&caller, &method, &request["params"]) {
+                Ok(apps) => request["params"]["grantScope"] = json!({"bundleIds": apps}),
+                Err(refusal) => {
+                    // A preparing read's refusal is the request's: the caller records it once, as that request.
+                    if !caller.preparing { self.record(&request, &caller, kind.unwrap_or_else(|| read_kind(&method)), &refusal, true); }
+                    return (Ok(refusal), None);
+                }
+            }
+        }
         // The helper takes input only from a relay that has done the checks above; whatever a caller wrote here is
         // replaced. An older relay never sets it, so a newer helper refuses what it passes on.
-        if request["params"].is_null() { request["params"] = json!({}); }
         request["params"]["relayChecked"] = json!(true);
         let result = forward(&request);
         let pending = match (&result, kind) {
@@ -488,10 +563,14 @@ impl Relay {
     /// Records a refusal the CLI decided itself (stopped when the request started, the foreground gate, a stopped
     /// `permissions`) and returns it. Runs in the CLI's own process: nothing is sent anywhere, so no relay, helper
     /// or older version can turn it into an action.
-    pub fn refuse(&mut self, mut request: Value, code: &str) -> Value {
+    pub fn refuse(&mut self, request: Value, code: &str) -> Value {
+        self.refuse_with(request, decided_refusal(code))
+    }
+
+    /// As `refuse`, with the refusal given (a missing grant, decided before any relay or helper is started).
+    pub fn refuse_with(&mut self, mut request: Value, refusal: Value) -> Value {
         let caller = Caller::take(&mut request);
         let method = request["method"].as_str().unwrap_or("").to_string();
-        let refusal = decided_refusal(code);
         let kind = kind(&method).unwrap_or(if method == "permissions" { "permissions" } else { read_kind(&method) });
         self.record(&request, &caller, kind, &refusal, true);
         refusal

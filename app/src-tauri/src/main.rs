@@ -865,7 +865,7 @@ fn build_menu(app: &AppHandle) -> tauri::Result<Menu<tauri::Wry>> {
         .item(&language::submenu(app, chinese)?)
         .item(&MenuItemBuilder::with_id("setup-check", tr("准备情况…", "Setup Checklist…")).build(app)?)
         // Always there, whether or not an agent acted lately; it says so while Stop is on (computerwatch.rs).
-        .item(&MenuItemBuilder::with_id(computerwatch::MENU_ID, computerwatch::menu_label(chinese, false)).build(app)?)
+        .item(&MenuItemBuilder::with_id(computerwatch::MENU_ID, computerwatch::menu_label(chinese, false, 0)).build(app)?)
         .separator()
         .hide()
         .hide_others()
@@ -1133,7 +1133,8 @@ fn main() {
             update::computer_helper_sync,
             computerwatch::computer_watch_get,
             computerwatch::computer_control_set,
-            computerwatch::computer_shot
+            computerwatch::computer_shot,
+            computerwatch::computer_grant_answer
         ])
         .build(context)
         .expect("error while building Shifu")

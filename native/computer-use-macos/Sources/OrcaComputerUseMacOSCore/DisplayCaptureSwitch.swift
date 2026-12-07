@@ -1,18 +1,17 @@
-/// Display screenshots ship switched off. A whole-display picture discloses every app on that display, so it waits
-/// for per-task grants (phase 3, PR D), which turn this one switch on and pass the granted apps to
-/// `DisclosurePolicy.shownWindows`. Until then `get-desktop-state` returns displays and windows without pixels.
+/// Display screenshots and display zoom need a grant (phase 3, PR D). A whole-display picture discloses every app on
+/// that display, so it is taken only with the granted apps' scope, include-only (`GrantScope.captureScope`); without
+/// one, `get-desktop-state` returns displays and windows without pixels (`needs_grants`).
 public enum DisplayCaptureSwitch {
-    public static let enabledUntilGrants = false
-
     public enum Decision: Equatable, Sendable {
-        case capture
+        case capture(GrantScope)
         case skipped
-        /// Off until grants exist; the caller reads a single window instead.
+        /// No grant scope came with the request; the caller reads a single window instead.
         case needsGrants
     }
 
-    public static func decide(enabled: Bool = enabledUntilGrants, noScreenshot: Bool) -> Decision {
+    public static func decide(scope: GrantScope?, noScreenshot: Bool) -> Decision {
         if noScreenshot { return .skipped }
-        return enabled ? .capture : .needsGrants
+        guard let scope else { return .needsGrants }
+        return .capture(scope)
     }
 }

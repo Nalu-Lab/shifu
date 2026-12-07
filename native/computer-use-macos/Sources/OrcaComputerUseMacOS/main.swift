@@ -266,6 +266,8 @@ final class Provider {
     /// never land here, so a refused action cannot acknowledge a screen the caller did not see.
     private var delivered = DeliveredBaselines()
     private let disclosure = DisclosurePolicy(ownPid: getpid(), ownBundleId: Bundle.main.bundleIdentifier)
+    /// The apps the current request may reach (`grantScope`, set by the relay after checking the caller's grant).
+    private var grantScope: GrantScope?
 
     init() {
         // Why: the system-wide element sets the wait for every AX call in this process, so a hung app costs one bounded timeout whatever the macOS default.
@@ -273,6 +275,19 @@ final class Provider {
     }
 
     func handle(method: String, params: [String: JSONValue]) throws -> Any {
+        // Every request but the handshake comes with the apps its caller's grant covers; one without did not pass a
+        // relay that checks grants. Apps outside the scope are refused where they are resolved (`resolveApp`), left
+        // out of lists, and kept out of display captures.
+        // The handshake carries no grant: it answers with fixed capabilities before any parameter is looked at, so
+        // it cannot be used to find out whether an app runs.
+        if method == "handshake" { return providerHandshake() }
+        grantScope = try parseGrantScope(params["grantScope"])
+        defer { grantScope = nil }
+        if grantScope == nil {
+            throw ProviderError.coded(GrantScope.missingCode, "this request carries no grant scope: it did not pass a current Shifu relay; run shifu computer stop, then try again")
+        }
+        // The named app first, before anything is read or sent.
+        if let query = params["app"]?.string, !query.isEmpty { _ = try resolveApp(query) }
         if let mode = params["backgroundOnly"] {
             guard let enabled = mode.bool else {
                 throw ProviderError.coded("invalid_argument", "backgroundOnly must be a boolean")
@@ -320,10 +335,28 @@ final class Provider {
             _ = arming.finish { $0.restore(keepForeground: keep) }
             throw error
         }
-        let report = arming.finish { $0.restore(keepForeground: keep) } ?? ["app": "untouched", "pointer": "unchanged"]
+        var report = arming.finish { $0.restore(keepForeground: keep) } ?? ["app": "untouched", "pointer": "unchanged"]
+        // The app put back in front is named only when it is in the grant and may be disclosed (it is still restored).
+        if let pid = report["appPid"] as? Int {
+            let app = NSRunningApplication(processIdentifier: pid_t(pid))
+            if app == nil || !inGrant(app?.bundleIdentifier) || disclosure.excludes(.init(pid: pid_t(pid), bundleId: app?.bundleIdentifier)) {
+                report.removeValue(forKey: "appPid")
+            }
+        }
         guard var dictionary = result as? [String: Any] else { return result }
         dictionary["foregroundRestore"] = report
         return dictionary
+    }
+
+    /// `{"bundleIds": [...]}` as the relay writes it; anything else is refused rather than read as no limit.
+    private func parseGrantScope(_ value: JSONValue?) throws -> GrantScope? {
+        guard let value else { return nil }
+        guard case let .object(object) = value, case let .array(items)? = object["bundleIds"] else {
+            throw ProviderError.coded("invalid_argument", "grantScope must be an object with bundleIds")
+        }
+        let ids = items.compactMap(\.string)
+        guard ids.count == items.count else { throw ProviderError.coded("invalid_argument", "grantScope.bundleIds must be strings") }
+        return GrantScope(bundleIds: ids)
     }
 
     private func dispatch(method: String, params: [String: JSONValue]) throws -> Any {
@@ -338,8 +371,8 @@ final class Provider {
             if case let .personTyping(seconds) = decision { state["secondsSinceKey"] = jsonNullable(seconds) }
             return state
         case "listApps":
-            // Apps whose windows may not be read are not listed either.
-            return ["apps": listApps().filter { AppProtection.classify(bundleId: $0.bundleId)?.refusesReads != true }.map(renderListedApp)]
+            // Apps whose windows may not be read are not listed either, nor apps outside the grant.
+            return ["apps": listApps().filter { AppProtection.classify(bundleId: $0.bundleId)?.refusesReads != true && inGrant($0.bundleId) }.map(renderListedApp)]
         case "listWindows":
             return try listWindows(params: params)
         case "getAppState":
@@ -810,12 +843,14 @@ final class Provider {
             "providerVersion": providerVersion,
             "protocolVersion": providerProtocolVersion,
             "supports": [
-                // Refuses protected apps and password fields, and stops multi-step input between steps (stopControl).
+                // Refuses protected apps and password fields, stops multi-step input between steps (stopControl), and
+                // keeps every request inside the caller's grant (grantScope).
                 "safety": [
                     "protectedApps": true,
                     "secureFields": true,
                     "stopBetweenSteps": true,
                     "typingPause": true,
+                    "grantScope": true,
                 ],
                 "apps": [
                     "list": true,
@@ -838,8 +873,8 @@ final class Provider {
                     "elementFrames": true,
                     "screenshotPixelFrames": true,
                     "desktopState": true,
-                    // Off until per-task grants exist: get-desktop-state lists without pixels (needs_grants).
-                    "displayScreenshot": DisplayCaptureSwitch.enabledUntilGrants,
+                    // Only the granted apps' windows, include-only (grantScope).
+                    "displayScreenshot": true,
                     "zoom": true,
                     "captureIds": true,
                     "treeDiff": true,
@@ -880,7 +915,24 @@ final class Provider {
         ]
     }
 
+    /// Whether an app is inside the current request's grant (always, for the handshake, which has none).
+    private func inGrant(_ bundleId: String?) -> Bool {
+        grantScope.map { $0.contains(bundleId: bundleId) } ?? true
+    }
+
+    /// The app a request names, refused when it is protected or outside the caller's grant.
     private func resolveApp(_ query: String) throws -> AppDescriptor {
+        guard let scope = grantScope else { return try resolveAnyApp(query) }
+        switch scope.resolve(query, bundleId: { $0.bundleId }, using: { try resolveAnyApp(query) }) {
+        case .app(let app): return app
+        case .failed(let error): throw error
+        case .outside:
+            // Only the caller's own words: whether such an app runs, or which one a pid is, stays unsaid.
+            throw ProviderError.coded(GrantScope.outsideCode, "app '\(query)' is not a running app of this conversation's grant; stay within the granted apps (name them by bundle id), or ask again with shifu computer request --app <bundle id> (the person sees it)")
+        }
+    }
+
+    private func resolveAnyApp(_ query: String) throws -> AppDescriptor {
         let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else {
             throw ProviderError.coded("invalid_argument", "app query must not be empty")
@@ -1181,7 +1233,14 @@ final class Provider {
                 "captureId": jsonNullable(snapshot.captureId),
             ]
         }
-        let frontmostAppPid = currentForegroundApplication()?.processIdentifier
+        let frontmost = currentForegroundApplication()
+        let frontmostAppPid = frontmost?.processIdentifier
+        // Which other app is in front is not said unless it is in the grant and may be disclosed: "other_app" is enough.
+        let shownFrontmostPid = frontmost.flatMap { app -> Int? in
+            app.processIdentifier == snapshot.app.pid
+                || (inGrant(app.bundleIdentifier) && !disclosure.excludes(.init(pid: app.processIdentifier, bundleId: app.bundleIdentifier)))
+                ? Int(app.processIdentifier) : nil
+        }
         let foregroundState: String
         if let frontmostAppPid = frontmostAppPid {
             foregroundState = frontmostAppPid == snapshot.app.pid ? "target_app" : "other_app"
@@ -1199,7 +1258,7 @@ final class Provider {
             "foreground": [
                 "state": foregroundState,
                 "targetAppPid": Int(snapshot.app.pid),
-                "frontmostAppPid": jsonNullable(frontmostAppPid.map(Int.init)),
+                "frontmostAppPid": jsonNullable(shownFrontmostPid),
             ],
             "window": [
                 "id": Int(snapshot.windowId),
@@ -1827,8 +1886,9 @@ final class Provider {
             else { continue }
             let running = NSRunningApplication(processIdentifier: pid)
             let bundleId = running?.bundleIdentifier
-            // An owner that cannot be looked up (it may have just quit) cannot be cleared: leave it out.
-            if running == nil || disclosure.excludes(.init(pid: pid, bundleId: bundleId)) {
+            // An owner that cannot be looked up (it may have just quit) cannot be cleared: leave it out, as are apps
+            // outside the grant.
+            if running == nil || disclosure.excludes(.init(pid: pid, bundleId: bundleId)) || !inGrant(bundleId) {
                 excludedWindows += 1
                 continue
             }
@@ -1847,25 +1907,26 @@ final class Provider {
             ])
         }
         let frontmost = NSWorkspace.shared.frontmostApplication.flatMap { app -> [String: Any]? in
-            guard disclosure.shownFrontmost(.init(pid: app.processIdentifier, bundleId: app.bundleIdentifier)) != nil else { return nil }
+            guard disclosure.shownFrontmost(.init(pid: app.processIdentifier, bundleId: app.bundleIdentifier)) != nil,
+                  inGrant(app.bundleIdentifier) else { return nil }
             return ["name": jsonNullable(app.localizedName), "bundleId": jsonNullable(app.bundleIdentifier), "pid": Int(app.processIdentifier)]
         }
         var screenshot: Any = NSNull()
         let status: [String: Any]
-        switch DisplayCaptureSwitch.decide(noScreenshot: params["noScreenshot"]?.bool == true) {
+        switch DisplayCaptureSwitch.decide(scope: grantScope, noScreenshot: params["noScreenshot"]?.bool == true) {
         case .skipped:
             status = ["state": "skipped", "reason": "no_screenshot_flag"]
         case .needsGrants:
             status = [
                 "state": "skipped", "code": "needs_grants", "recovery": "window_capture",
-                "message": "display screenshots are off until per-task grants exist; read one window with get-app-state --window-id (or zoom) for pixels",
+                "message": "display screenshots need a grant; read one window with get-app-state --window-id (or zoom) for pixels",
             ]
         case .capture where !screenCaptureTrustedSettled():
             status = ["state": "failed", "code": "permission_denied", "message": "Screen Recording permission is required for a display screenshot; the person grants it with shifu computer permissions, or pass --no-screenshot."]
-        case .capture:
+        case let .capture(scope):
             let display = displays.first { $0.id == selected }!
             do {
-                let shot = try displayScreenshot(display, options: shotOptions, namespace: snapshotNamespace(params))
+                let shot = try displayScreenshot(display, scope: scope, options: shotOptions, namespace: snapshotNamespace(params))
                 screenshot = shot.payload
                 status = ["state": "captured", "metadata": ["engine": "screenCaptureKit", "displayId": Int(selected), "excludedApps": shot.excludedApps]]
             } catch let error as ProviderError {
@@ -1894,12 +1955,12 @@ final class Provider {
 
     /// Captures one display through an include-only filter (`captureDisplay`).
     /// Refuses, and never falls back to another capture method, when ScreenCaptureKit cannot do it.
-    private func displayScreenshot(_ display: DisplayInfo, options: ScreenshotOptions, namespace: String) throws -> (payload: [String: Any], excludedApps: Int) {
+    private func displayScreenshot(_ display: DisplayInfo, scope: GrantScope, options: ScreenshotOptions, namespace: String) throws -> (payload: [String: Any], excludedApps: Int) {
         // Read before the image, so a window that appears in between counts as new at the capture check.
         let stack = onScreenCaptureWindows()
         // The ID's lifetime starts here, before the image, not when the result is put together.
         let takenAt = Date()
-        let captured = try captureDisplay(display)
+        let captured = try captureDisplay(display, scope: scope)
         guard let encoded = ScreenshotEncoding.encode(captured.image, windowSize: display.frame.size, options: options) else {
             throw ProviderError.coded("screenshot_failed", "the display screenshot could not be encoded")
         }
@@ -1919,9 +1980,9 @@ final class Provider {
         ], captured.excludedApps)
     }
 
-    /// One display through an include-only ScreenCaptureKit filter: the windows listed at one moment, minus those the
-    /// disclosure policy excludes. A window that opens later is in no list and cannot appear.
-    private func captureDisplay(_ display: DisplayInfo) throws -> DisplayCapture {
+    /// One display through an include-only ScreenCaptureKit filter: the granted apps' windows listed at one moment,
+    /// minus those the disclosure policy excludes. A window that opens later is in no list and cannot appear.
+    private func captureDisplay(_ display: DisplayInfo, scope: GrantScope) throws -> DisplayCapture {
         let policy = disclosure
         let displayID = display.id
         return try BlockingAsync.run(timeout: 5) { () async throws -> DisplayCapture in
@@ -1935,8 +1996,8 @@ final class Provider {
                     owner: window.owningApplication.map { DisclosurePolicy.AppRef(pid: $0.processID, bundleId: $0.bundleIdentifier) }
                 )
             }
-            // Phase 3 grants pass `.only(granted pids)` as the scope here.
-            let shown = Set(policy.shownWindows(scope: .allExcept, engineWindows: engineWindows))
+            // Only the running instances of the granted apps, as the engine lists them now.
+            let shown = Set(policy.shownWindows(scope: scope.captureScope(engineWindows: engineWindows), engineWindows: engineWindows))
             let filter = SCContentFilter(display: scDisplay, including: content.windows.filter { shown.contains($0.windowID) })
             let configuration = SCStreamConfiguration()
             let pixelScale = CGFloat(filter.pointPixelScale)
@@ -1951,8 +2012,8 @@ final class Provider {
 
     // MARK: Zoom
 
-    /// A crop of one display, built like a display screenshot (include-only) and, like it, switched off until per-task
-    /// grants exist: until then it answers needs_grants and the caller zooms into one window instead.
+    /// A crop of one display, built like a display screenshot: include-only, the granted apps' windows only. Without a
+    /// grant scope it answers needs_grants and the caller zooms into one window instead.
     private func displayZoom(params: [String: JSONValue]) throws -> [String: Any] {
         let requested = try optionalInteger(params, "display")
         guard let requested, let id = UInt32(exactly: requested), let display = activeDisplays().first(where: { $0.id == id }) else {
@@ -1963,10 +2024,10 @@ final class Provider {
             width: try requiredNumber(params, "width"), height: try requiredNumber(params, "height")
         )
         let format = try screenshotOptions(params).format
-        guard DisplayCaptureSwitch.decide(noScreenshot: false) == .capture else {
+        guard case let .capture(scope) = DisplayCaptureSwitch.decide(scope: grantScope, noScreenshot: false) else {
             throw DetailedProviderError(
                 code: "needs_grants",
-                message: "display-level zoom is off until per-task grants exist; zoom into one window with --app and --window-id",
+                message: "display-level zoom needs a grant; zoom into one window with --app and --window-id",
                 details: ["recovery": "window_capture"]
             )
         }
@@ -1976,7 +2037,7 @@ final class Provider {
         let stack = onScreenCaptureWindows()
         // The ID's lifetime starts here, before the image, not when the result is put together.
         let takenAt = Date()
-        let captured = try captureDisplay(display)
+        let captured = try captureDisplay(display, scope: scope)
         guard let crop = ScreenshotGeometry.zoomCrop(region: region, windowSize: display.frame.size, imageWidth: captured.image.width, imageHeight: captured.image.height) else {
             throw ProviderError.coded("invalid_argument", "the zoom region is empty or outside the display (\(Int(display.frame.width))x\(Int(display.frame.height)) points)")
         }

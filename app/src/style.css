@@ -3943,6 +3943,20 @@ body.fullscreen.side-hidden .team-bar {
   background: var(--bg-active);
 }
 
+/* An agent waits for the person to approve a request for apps: amber and still, nobody acts yet. */
+.watch-chip[data-state="asking"] {
+  border-color: color-mix(in srgb, var(--amber) 50%, var(--line-strong));
+  background: color-mix(in srgb, var(--amber) 12%, transparent);
+}
+
+.watch-chip[data-state="asking"]:hover {
+  background: color-mix(in srgb, var(--amber) 20%, transparent);
+}
+
+.watch-chip[data-state="asking"] .watch-orb {
+  color: var(--amber);
+}
+
 /* Stop was pressed but the switch could not be written: red, still, until a Stop works. */
 .watch-chip[data-state="failed"] {
   border-color: color-mix(in srgb, var(--red) 55%, var(--line-strong));
@@ -4294,7 +4308,99 @@ body.fullscreen.side-hidden .team-bar {
   color: var(--text-3);
 }
 
-/* Approval requests (PR D) go here; until then only the place for them. */
+/* Approval requests (PR D): one card each. */
+.watch-requests {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.watch-request {
+  padding: 10px 12px;
+  border: 1px solid var(--line-strong);
+  border-radius: 8px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  font-size: 12px;
+}
+
+.watch-request-head {
+  display: flex;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.watch-request-who {
+  font-weight: 600;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.watch-request-home {
+  margin-right: auto;
+  color: var(--amber);
+  font-size: 11px;
+}
+
+.watch-request-age,
+.watch-request-terms {
+  color: var(--text-3);
+}
+
+.watch-request-terms.foreground {
+  color: var(--text-2);
+}
+
+.watch-request-apps {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+
+.watch-request-app {
+  padding: 1px 6px;
+  border-radius: 4px;
+  background: var(--line);
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 11px;
+}
+
+.watch-request-reason {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.watch-request-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 6px;
+}
+
+.watch-approve,
+.watch-deny {
+  padding: 3px 12px;
+  border-radius: 6px;
+  border: 1px solid var(--line-strong);
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  cursor: pointer;
+}
+
+.watch-approve {
+  background: var(--blue);
+  border-color: var(--blue);
+  color: #fff;
+}
+
+.watch-approve:disabled,
+.watch-deny:disabled {
+  opacity: 0.5;
+  cursor: default;
+}
+
 .watch-approvals-empty {
   padding: 10px 12px;
   border: 1px dashed var(--line-strong);

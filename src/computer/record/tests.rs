@@ -863,5 +863,234 @@ fn an_outdated_helper_is_not_asked_the_typing_question_and_nothing_is_recorded()
     let answer = relay.handle(json!({"id":1,"method":"typingState","params":{"app":"x"},"conversation":"c"}), |_| panic!("forwarded")).unwrap();
     assert_eq!(answer["ok"], false);
     assert!(!dir.join("actions").exists(), "the question was recorded");
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Grants (PR D): checked by the relay just before each dispatch, as a release build does (`test_grant: None`).
+
+use crate::computer::grants;
+
+/// A relay that checks the grant files, at `fixed_time()` unless the test moves its clock.
+fn checking_relay(dir: &Path) -> Relay {
+    let mut relay = relay(dir);
+    relay.test_grant = None;
+    relay
+}
+
+/// The launch secret of conversation `name` in these tests.
+fn launch_token(name: &str) -> String { grants::sha256_hex(&format!("launch {name}")) }
+
+/// Asks as conversation `name` and has the person approve it; the tokens the caller presents.
+fn approved(dir: &Path, name: &str, apps: &[&str], foreground: bool, duration: Duration) -> Vec<String> {
+    let me = grants::Caller { name: name.into(), key: name.into() };
+    let ask = grants::Ask { apps: apps.iter().map(|a| a.to_string()).collect(), foreground, duration, reason: "test".into() };
+    let asked = grants::request(dir, &me, &launch_token(name), None, &ask, fixed_time()).unwrap();
+    grants::approve(dir, asked["result"]["requestId"].as_str().unwrap(), fixed_time()).unwrap();
+    vec![launch_token(name)]
+}
+
+fn with_tokens(mut request: Value, tokens: &[String]) -> Value {
+    request["grantTokens"] = json!(tokens);
+    request
+}
+
+#[test]
+fn a_caller_without_a_grant_sees_nothing_and_is_recorded() {
+    let dir = temp("tokenless");
+    let mut relay = checking_relay(&dir);
+    let reads = [
+        json!({"id":1,"method":"listApps","params":{"session":"s"}}),
+        json!({"id":1,"method":"listWindows","params":{"app":"com.apple.TextEdit","session":"s"}}),
+        json!({"id":1,"method":"getAppState","params":{"app":"com.apple.TextEdit","session":"s","windowId":7}}),
+        json!({"id":1,"method":"getDesktopState","params":{"session":"s","noScreenshot":true}}),
+        json!({"id":1,"method":"zoom","params":{"display":1,"x":0,"y":0,"width":10,"height":10,"session":"s"}}),
+        json!({"id":1,"method":"click","params":{"app":"com.apple.TextEdit","session":"s","elementIndex":1}}),
+    ];
+    for request in &reads {
+        let refused = relay.handle_current(request.clone(), |r| panic!("sent to the helper: {r}")).unwrap();
+        assert_eq!(refused["error"]["code"], "grant_required", "{request}");
+        assert_eq!(refused["result"]["recovery"]["nextStep"], "request_grant");
+    }
+    let kinds: Vec<Value> = lines(&dir).iter().map(|l| l["kind"].clone()).collect();
+    assert_eq!(kinds, [json!("list-apps"), json!("list-windows"), json!("get-app-state"), json!("get-desktop-state"), json!("zoom"), json!("click")]);
+    // Tokens that hold no grant are no better; one of a waiting request says so.
+    let refused = relay.handle_current(with_tokens(reads[0].clone(), &["0".repeat(64)]), |_| panic!("sent")).unwrap();
+    assert_eq!(refused["error"]["code"], "grant_required");
+    let me = grants::Caller { name: "a".into(), key: "a".into() };
+    let ask = grants::Ask { apps: vec!["com.apple.TextEdit".into()], foreground: false, duration: grants::DEFAULT_DURATION, reason: "x".into() };
+    grants::request(&dir, &me, &launch_token("a"), None, &ask, fixed_time()).unwrap();
+    let refused = relay.handle_current(with_tokens(reads[0].clone(), &[launch_token("a")]), |_| panic!("sent")).unwrap();
+    assert_eq!((&refused["error"]["code"], &refused["result"]["recovery"]["nextStep"]), (&json!("grant_required"), &json!("wait_for_approval")));
+    // The handshake (`capabilities`) needs no grant.
+    let shook = relay.handle_current(json!({"id":1,"method":"handshake","params":{}}), |r| {
+        assert!(r["params"]["grantScope"].is_null());
+        Ok(json!({"id":1,"ok":true,"result":{}}))
+    }).unwrap();
+    assert_eq!(shook["ok"], true);
     let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_granted_caller_reaches_the_helper_limited_to_its_apps_and_its_token_goes_nowhere() {
+    let dir = temp("granted");
+    let mut relay = checking_relay(&dir);
+    let tokens = approved(&dir, "claude-a", &["com.apple.TextEdit", "com.apple.finder"], false, grants::DEFAULT_DURATION);
+    let token = tokens[0].clone();
+    let forwarded = RefCell::new(Vec::new());
+    let helper = |r: &Value| { forwarded.borrow_mut().push(r.clone()); Ok(json!({"id":1,"ok":true,"result":{"apps":[]}})) };
+    // A caller cannot widen the scope by writing it itself.
+    let request = json!({"id":1,"method":"listApps","conversation":"claude-a","params":{"session":"s","grantScope":{"bundleIds":["com.1password.1password"]}}});
+    relay.handle_current(with_tokens(request, &tokens), helper).unwrap();
+    let click = json!({"id":1,"method":"click","conversation":"claude-a","params":{"app":"com.apple.TextEdit","session":"s","elementIndex":1}});
+    relay.handle_current(with_tokens(click, &tokens), helper).unwrap();
+    // The display reads (also MCP's get_desktop_state and zoom) capture only the granted apps' windows.
+    for read in [json!({"id":1,"method":"getDesktopState","params":{"session":"s","noScreenshot":true}}),
+                 json!({"id":1,"method":"zoom","params":{"display":1,"x":0,"y":0,"width":10,"height":10,"session":"s"}})] {
+        relay.handle_current(with_tokens(read, &tokens), helper).unwrap();
+    }
+    assert_eq!(forwarded.borrow().iter().map(|r| r["method"].clone()).collect::<Vec<_>>(),
+        [json!("listApps"), json!("click"), json!("getDesktopState"), json!("zoom")]);
+    for sent in forwarded.borrow().iter() {
+        assert_eq!(sent["params"]["grantScope"], json!({"bundleIds":["com.apple.TextEdit","com.apple.finder"]}), "{sent}");
+        assert!(!sent.to_string().contains(&token), "the helper got the token");
+    }
+    assert_eq!(lines(&dir).len(), 1, "the click is recorded");
+    // The token is in no file the relay or the CLI writes: only the process's environment holds it.
+    fn all(dir: &Path) -> Vec<(PathBuf, String)> {
+        fs::read_dir(dir).into_iter().flatten().flatten().flat_map(|e| if e.path().is_dir() { all(&e.path()) } else {
+            vec![(e.path(), String::from_utf8_lossy(&fs::read(e.path()).unwrap()).into_owned())] }).collect()
+    }
+    let holding: Vec<PathBuf> = all(&dir).into_iter().filter(|(_, t)| t.contains(&token)).map(|(p, _)| p).collect();
+    assert!(holding.is_empty(), "{holding:?}");
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn the_foreground_needs_a_grant_that_says_so() {
+    let dir = temp("grant-foreground");
+    let mut relay = checking_relay(&dir);
+    let background = approved(&dir, "a", &["com.apple.TextEdit"], false, grants::DEFAULT_DURATION);
+    let foreground = approved(&dir, "b", &["com.apple.TextEdit"], true, grants::DEFAULT_DURATION);
+    let ok = |_: &Value| Ok(json!({"id":1,"ok":true,"result":{}}));
+    let asks = [
+        json!({"id":1,"method":"click","params":{"app":"com.apple.TextEdit","session":"s","elementIndex":1,"restoreWindow":true}}),
+        json!({"id":1,"method":"click","params":{"app":"com.apple.TextEdit","session":"s","elementIndex":1,"keepForeground":true,"restoreWindow":true}}),
+        json!({"id":1,"method":"pasteText","params":{"app":"com.apple.TextEdit","session":"s","text":"hi"}}),
+        json!({"id":1,"method":"getAppState","params":{"app":"com.apple.TextEdit","session":"s","briefForeground":true}}),
+        json!({"id":1,"method":"getAppState","params":{"app":"com.apple.TextEdit","session":"s","foregroundFallback":true}}),
+    ];
+    for ask in &asks {
+        let refused = relay.handle_current(with_tokens(ask.clone(), &background), |_| panic!("sent: {ask}")).unwrap();
+        assert_eq!(refused["error"]["code"], "grant_scope", "{ask}");
+        assert_eq!(relay.handle_current(with_tokens(ask.clone(), &foreground), ok).unwrap()["ok"], true, "{ask}");
+    }
+    let plain = json!({"id":1,"method":"click","params":{"app":"com.apple.TextEdit","session":"s","elementIndex":1}});
+    assert_eq!(relay.handle_current(with_tokens(plain, &background), ok).unwrap()["ok"], true);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_grant_revoked_or_expired_while_a_request_waits_for_the_person_stops_it() {
+    let dir = temp("grant-wait");
+    let log = Rc::new(RefCell::new(Vec::new()));
+    let mut helper = fake_helper(log.clone());
+    let click = |tokens: &[String]| with_tokens(json!({"id":1,"method":"click","stopGeneration":0,
+        "params":{"app":"com.apple.TextEdit","session":"s","elementIndex":3,"restoreWindow":true}}), tokens);
+
+    // Revoked during the idle wait (`shifu computer revoke`, not a Stop: the generation is unchanged).
+    let tokens = approved(&dir, "a", &["com.apple.TextEdit"], true, grants::DEFAULT_DURATION);
+    let relay = RefCell::new(checking_relay(&dir));
+    let revoke_dir = dir.clone();
+    let gate = waiting_gate(move || { grants::revoke(&revoke_dir, grants::Which::Conversation("a"), fixed_time()).unwrap(); });
+    let response = execute_gated(click(&tokens), &gate, |r, _| relay.borrow_mut().handle(r, &mut helper)).unwrap();
+    assert_eq!(response["error"]["code"], "grant_revoked", "{response}");
+    assert_eq!(response["result"]["recovery"]["nextStep"], "stop");
+
+    // Expired during the wait.
+    let tokens = approved(&dir, "b", &["com.apple.TextEdit"], true, Duration::from_secs(60));
+    let now = Rc::new(Cell::new(fixed_time()));
+    let mut relay = checking_relay(&dir);
+    let clock = now.clone();
+    relay.clock = Box::new(move || clock.get());
+    let relay = RefCell::new(relay);
+    let later = now.clone();
+    let gate = waiting_gate(move || later.set(fixed_time() + Duration::from_secs(61)));
+    let response = execute_gated(click(&tokens), &gate, |r, _| relay.borrow_mut().handle(r, &mut helper)).unwrap();
+    assert_eq!(response["error"]["code"], "grant_expired", "{response}");
+
+    let methods: Vec<String> = log.borrow().iter().map(|r| r["method"].as_str().unwrap().to_string()).collect();
+    assert_eq!(methods, ["handshake", "handshake"], "the helper never received a click");
+    let codes: Vec<Value> = lines(&dir).iter().map(|l| l["error"]["code"].clone()).collect();
+    assert_eq!(codes, [json!("grant_revoked"), json!("grant_expired")], "both refusals are recorded");
+    // Without either, the same click goes through.
+    let tokens = approved(&dir, "c", &["com.apple.TextEdit"], true, grants::DEFAULT_DURATION);
+    execute_gated(click(&tokens), &waiting_gate(|| {}), |r, _| relay.borrow_mut().handle(r, &mut helper)).unwrap();
+    assert!(log.borrow().iter().any(|r| r["method"] == "click"));
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_read_that_prepares_an_action_is_checked_against_the_actions_grant_and_left_to_the_caller_to_record() {
+    let dir = temp("preparing-grant");
+    let mut relay = checking_relay(&dir);
+    let prepared = |method: &str| json!({"id":1,"method":method,"conversation":"a","params":{"app":"com.apple.TextEdit","session":"s"},"preparing":true});
+    // No grant: the handshake, the window list and the typing question that prepare an action are refused, with the
+    // mark echoed, and nothing is recorded (the caller records the action once).
+    for method in ["handshake", "listWindows", "typingState"] {
+        let refused = relay.handle_current(prepared(method), |f| panic!("{f} reached the helper")).unwrap();
+        assert_eq!((refused["error"]["code"].clone(), refused["preparing"].clone()), (json!("grant_required"), json!(true)), "{method}");
+    }
+    assert!(lines(&dir).is_empty(), "{:?}", lines(&dir));
+    // A bare capability read needs no grant.
+    let shook = relay.handle_current(json!({"id":1,"method":"handshake","params":{}}), |f| { assert!(f["params"]["grantScope"].is_null()); Ok(json!({"id":1,"ok":true,"result":{}})) }).unwrap();
+    assert_eq!(shook["ok"], true);
+    // With the grant they go out limited to its apps: the helper resolves the action's app within the scope, and its
+    // refusal of one outside it (grant_scope) is the caller's to record too.
+    let tokens = approved(&dir, "a", &["com.apple.TextEdit"], false, grants::DEFAULT_DURATION);
+    let forwarded = RefCell::new(Vec::new());
+    for method in ["handshake", "listWindows", "typingState"] {
+        let answered = relay.handle_current(with_tokens(prepared(method), &tokens), |f| {
+            forwarded.borrow_mut().push(f["params"]["grantScope"].clone());
+            Ok(json!({"id":1,"ok":true,"result":{}}))
+        }).unwrap();
+        assert_eq!(answered["ok"], true, "{method}: {answered}");
+    }
+    assert!(forwarded.borrow().iter().all(|scope| *scope == json!({"bundleIds":["com.apple.TextEdit"]})), "{forwarded:?}");
+    let outside = relay.handle_current(with_tokens(prepared("listWindows"), &tokens), |_| Ok(json!({"id":1,"ok":false,"error":{"code":"grant_scope"}}))).unwrap();
+    assert_eq!(outside["preparing"], true);
+    assert!(lines(&dir).is_empty(), "{:?}", lines(&dir));
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn stop_then_resume_voids_every_grant_approved_before_it() {
+    let dir = temp("grant-stop");
+    let mut relay = checking_relay(&dir);
+    let tokens = approved(&dir, "a", &["com.apple.TextEdit"], false, grants::DEFAULT_DURATION);
+    let list = || with_tokens(json!({"id":1,"method":"listApps","params":{"session":"s"}}), &tokens);
+    assert_eq!(relay.handle_current(list(), |_| Ok(json!({"id":1,"ok":true,"result":{"apps":[]}}))).unwrap()["ok"], true);
+    stop_all(&dir, fixed_time()).unwrap();
+    resume(&dir, fixed_time(), |_| Ok(())).unwrap();
+    let refused = relay.handle_current(list(), |_| panic!("sent")).unwrap();
+    assert_eq!(refused["error"]["code"], "grant_revoked");
+    // Even with revokedAt cleared by hand, the old generation keeps it void.
+    let path = dir.join(grants::GRANTS).join(format!("{}.json", &grants::sha256_hex(&tokens[0])[..32]));
+    let mut grant: Value = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+    grant["revokedAt"] = Value::Null;
+    fs::write(&path, grant.to_string()).unwrap();
+    assert_eq!(relay.handle_current(list(), |_| panic!("sent")).unwrap()["error"]["code"], "grant_revoked");
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn clipboard_shortcuts_need_the_foreground_grant() {
+    for key in ["cmd+v", "Command+C", "CmdOrCtrl+X", " meta + v ", "v+cmd", "shift+c+command"] {
+        assert!(needs_foreground_grant("pressKey", &json!({"key":key})), "{key}");
+        assert!(needs_foreground_grant("hotkey", &json!({"key":key})), "{key}");
+    }
+    for key in ["v", "ctrl+v", "cmd+s", "cmd+shift+g", "shift+x"] {
+        assert!(!needs_foreground_grant("hotkey", &json!({"key":key})), "{key}");
+    }
+    assert!(needs_foreground_grant("pasteText", &json!({})));
+    assert!(!needs_foreground_grant("typeText", &json!({"key":"cmd+v"})));
 }

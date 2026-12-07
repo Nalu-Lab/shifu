@@ -196,9 +196,9 @@ fn conditions(options: &Value, response: &Value) -> Result<Vec<Value>, String> {
     Ok(checks)
 }
 
-/// Fields at the top of a request that every sub-request carries to the relay: who asked, and the stop generation
-/// noted when the request started (a Stop since then refuses the rest of it).
-const CARRIED: [&str; 3] = ["stopGeneration", "conversation", "task"];
+/// Fields at the top of a request that every sub-request carries to the relay: who asked, the stop generation
+/// noted when the request started (a Stop since then refuses the rest of it), and the caller's grant tokens.
+const CARRIED: [&str; 5] = ["stopGeneration", "conversation", "task", "taskUnknown", "grantTokens"];
 
 fn carried(request: &Value, mut sub: Value) -> Value {
     for key in CARRIED {
@@ -534,18 +534,27 @@ pub fn execute_gated(mut request: Value, gate: &Gate, mut call: impl FnMut(Value
             Some("sign_in_protected" | "secure_field_protected") => ("stop", crate::lang::tr("这个窗口或表单里有密码框：登录和认证由本人完成，Agent 不在里面输入或点击；请本人处理", "This window or form has a password field: signing in is the person's to do, and agents neither type nor click in it; ask the person")),
             Some("window_unchecked") => ("stop", crate::lang::tr("这个窗口太大（或层级太深），查不完是否有密码框，所以不接受 Agent 输入；请本人完成这一步", "This window is too large (or too deep) to check fully for a password field, so it takes no agent input; ask the person to do this step")),
             Some("recipient_unknown") => ("observe", crate::lang::tr("辅助功能说不出键盘焦点在哪个输入框，文字没有发出（或只发出了一部分）；先观察，再用 type-text --element-index 或 set-value 指定输入框", "Accessibility cannot say which field has keyboard focus, so the text was not sent (or only partly); observe, then name the field with type-text --element-index or set-value")),
+            // The relay's own advice says which (ask, wait, or stop); this is for a refusal that lost it.
+            Some("grant_required" | "grant_expired" | "grant_scope") => ("request_grant", crate::lang::tr("没有覆盖这个请求的电脑操作授权：用 shifu computer request --app <bundle-id> --reason <为什么> 申请，等本人在 Shifu 桌面应用里批准后再试；不会自动重试", "No computer-use grant covers this request: ask with shifu computer request --app <bundle-id> --reason <why>, and try again once the person approves it in the Shifu desktop app; nothing is retried automatically")),
+            Some("grant_revoked") => ("stop", crate::lang::tr("本人已收回授权（撤销或停止）；不要绕过，告诉本人，只有本人希望继续时才重新申请", "The person took the grant back (revoked, or Stop); do not get around it, tell the person, and ask again only if they want you to continue")),
             Some("client_outdated") => ("stop", crate::lang::tr("这个 shifu 命令比转接进程旧；请更新 Shifu 后再试", "This shifu command is older than the relay; update Shifu, then try again")),
             Some("security_prompt_protected" | "shifu_protected") => ("stop", crate::lang::tr("这是系统安全／授权提示、系统设置或 Shifu 自己的窗口，Agent 不能操作；请本人处理", "This is a system security or consent prompt, System Settings, or Shifu's own window, which agents may not operate; ask the person to handle it")),
             Some("app_blocked" | "invalid_argument" | "background_only_unsupported") => ("stop", crate::lang::tr("请停止当前请求，检查应用限制、后台模式或修正参数后再决定下一步", "Stop this request; check the app's limits or background mode, or fix the options, before deciding the next step")),
             _ => ("observe", crate::lang::tr("请先观察当前状态，确认动作是否已执行，再决定下一步；不会自动重试", "Observe the current state first and confirm whether the action ran before deciding the next step; nothing is retried automatically")),
         };
         let action_reported = !response["result"]["action"].is_null();
-        response["result"]["recovery"] = json!({
-            "automaticRetry": false,
-            "actionReported": action_reported,
-            "nextStep": next_step,
-            "message": message,
-        });
+        // A grant refusal comes with the relay's advice (ask, wait for the person, or stop): kept as it is.
+        // Not after an action that ran: then the advice ("nothing was sent") would be about a later poll, not the action.
+        let relay_advice = response["error"]["code"].as_str().is_some_and(|c| c.starts_with("grant_"))
+            && response["result"]["recovery"]["nextStep"].is_string() && !action_reported;
+        if !relay_advice {
+            response["result"]["recovery"] = json!({
+                "automaticRetry": false,
+                "actionReported": action_reported,
+                "nextStep": next_step,
+                "message": message,
+            });
+        }
     }
     if FILTERS.iter().any(|key| !options[key].is_null()) {
         let snap = &mut response["result"]["snapshot"];
@@ -853,7 +862,9 @@ mod tests {
     fn foreground_waits_for_the_person_and_never_sends_while_they_are_active() {
         use foreground::{Mode, test_gate};
         for (gate, code) in [(test_gate(Mode::WhenIdle, vec![1.0]), "user_active"), (test_gate(Mode::Never, vec![1000.0]), "foreground_disabled")] {
-            for (method, options) in [("click", json!({"restoreWindow":true,"elementIndex":1,"timeoutMs":0})), ("pasteText", json!({"text":"x","timeoutMs":0}))] {
+            // A copy, cut or paste shortcut reaches the clipboard as paste-text does, in any order of its parts.
+            for (method, options) in [("click", json!({"restoreWindow":true,"elementIndex":1,"timeoutMs":0})), ("pasteText", json!({"text":"x","timeoutMs":0})),
+                ("hotkey", json!({"key":"cmd+v","timeoutMs":0})), ("pressKey", json!({"key":"C+Command","timeoutMs":0})), ("hotkey", json!({"key":"CmdOrCtrl+X","timeoutMs":0}))] {
                 let mut sent = vec![];
                 let r = execute_gated(request(method, options), &gate, |q, _| {
                     if q["method"] == "handshake" { return Ok(restoring_helper()); }
@@ -1245,6 +1256,25 @@ mod tests {
         let success = execute(request("getAppState", json!({})), |_| Ok(snapshot("0 window"))).unwrap();
         assert!(success["result"].get("recovery").is_none());
     }
+    #[test]
+    fn a_grant_refusal_keeps_the_relays_advice_unless_an_action_already_ran() {
+        let refusal = json!({"ok":false,"error":{"code":"grant_required","message":"waiting"},
+            "result":{"recovery":{"automaticRetry":false,"actionReported":false,"nextStep":"wait_for_approval","message":"waiting"}}});
+        let r = execute(request("getAppState", json!({})), |_| Ok(refusal.clone())).unwrap();
+        assert_eq!(r["result"]["recovery"]["nextStep"], "wait_for_approval");
+        // The click ran; the grant was revoked before the wait's next poll: the receipt stands.
+        let mut calls = 0;
+        let r = execute(request("click", json!({"waitFor":"Ready","timeoutMs":1000})), |_| {
+            calls += 1;
+            if calls == 1 { let mut s = snapshot("0 window"); s["result"]["action"] = json!({"targetWindowId":23}); return Ok(s); }
+            Ok(json!({"ok":false,"error":{"code":"grant_revoked","message":"nothing was sent"},
+                "result":{"recovery":{"automaticRetry":false,"actionReported":false,"nextStep":"stop","message":"nothing was sent"}}}))
+        }).unwrap();
+        assert_eq!(r["result"]["action"]["targetWindowId"], 23);
+        assert_eq!(r["result"]["recovery"]["actionReported"], true, "{r}");
+        assert_eq!(r["result"]["recovery"]["nextStep"], "stop");
+    }
+
     #[test]
     fn rejects_invalid_or_ignored_options() {
         for (method, params) in [

@@ -227,19 +227,26 @@ fn connect(request: &Value) -> Result<Option<UnixStream>, String> {
     Ok(Some(stream))
 }
 
-/// Replaces a relay started by an older Shifu, which would neither check the stop switch nor keep the record: it
-/// does not answer `relayInfo` itself, so it is stopped and the next request starts a current one.
+/// Replaces a relay started by an older Shifu, which would not check the stop switch, keep the record or check
+/// grants: it does not answer `relayInfo` itself, or answers without `grants`, so it is stopped and the next request
+/// starts a current one.
 pub fn ensure_current_relay() -> Result<(), String> {
     let socket = home()?.join("bridge.sock");
     let Ok(mut stream) = UnixStream::connect(&socket) else { return Ok(()) };
     let info = exchange(&mut stream, &json!({"id":1,"method":"relayInfo","params":{}}));
     drop(stream);
-    if info.as_ref().is_ok_and(|i| i["result"]["relay"].as_u64() == Some(super::record::RELAY_PROTOCOL)) { return Ok(()); }
+    if info.as_ref().is_ok_and(relay_is_current) { return Ok(()); }
     call(json!({"id":1,"method":"stop","params":{}}))?;
     // Wait for the old relay to let go of its lock and socket before a new one starts.
     let until = Instant::now() + Duration::from_secs(5);
     while socket.exists() && Instant::now() < until { std::thread::sleep(Duration::from_millis(50)); }
     Ok(())
+}
+
+/// Whether a relay's `relayInfo` answer is one this CLI keeps: the same protocol, and grants checked (a relay from
+/// before them answers the same protocol without `grants`, and would pass every request on).
+fn relay_is_current(info: &Value) -> bool {
+    info["result"]["relay"].as_u64() == Some(super::record::RELAY_PROTOCOL) && info["result"]["grants"] == true
 }
 
 /// Saves the response's screenshot for the caller. False when there was one and it could not be saved: the caller
@@ -312,9 +319,11 @@ pub fn serve() -> Result<(), String> {
     let mut native = Native::start(&home)?;
     let mut relay = super::record::Relay::new(super::record::fixed_dir()?);
     relay.prune();
-    // An older helper would not refuse protected windows or stop between steps: then nothing guarded is sent.
+    // An older helper would not refuse protected windows, stop between steps or keep to the caller's grant: then
+    // only its handshake is sent.
     let handshake = exchange(&mut native.stream, &json!({"id":1,"method":"handshake","params":{},"token":native.token}));
-    relay.helper_current = handshake.is_ok_and(|h| h["result"]["supports"]["safety"]["stopBetweenSteps"] == true);
+    relay.helper_current = handshake.is_ok_and(|h| h["result"]["supports"]["safety"]["stopBetweenSteps"] == true
+        && h["result"]["supports"]["safety"]["grantScope"] == true);
     let mut last = Instant::now();
     let result = loop {
         let mut client = match listener.accept() {
@@ -526,6 +535,18 @@ mod tests {
     use super::*;
 
     use serde_json::json;
+
+    #[test]
+    fn a_relay_that_checks_no_grant_is_replaced() {
+        assert!(relay_is_current(&json!({"ok":true,"result":{"relay":1,"grants":true,"helperCurrent":true}})));
+        assert!(!relay_is_current(&json!({"ok":true,"result":{"relay":1,"helperCurrent":true}})), "a relay from before grants");
+        assert!(!relay_is_current(&json!({"ok":false,"error":{"code":"unknown_method"}})), "one from before relayInfo");
+        // This relay's own answer is kept.
+        let dir = std::env::temp_dir().join(format!("shifu-relayinfo-{}", std::process::id()));
+        let info = super::super::record::Relay::new(dir.clone()).handle(json!({"id":1,"method":"relayInfo","params":{}}), |_| panic!("forwarded")).unwrap();
+        assert!(relay_is_current(&info), "{info}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     fn screenshot_home(name: &str) -> PathBuf {
         let home = std::env::temp_dir().join(format!("shifu-shots-{}-{name}", std::process::id()));

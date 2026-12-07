@@ -113,6 +113,12 @@ async function start(browser, server, { computer, theme, reducedMotion = "no-pre
           if (typeof args.overlay === "boolean") c.overlay = args.overlay;
           return snapshot();
         }
+        case "computer_grant_answer": {
+          // As computerwatch.rs: approving is refused while stopped; either answer takes the request off the list.
+          if (args.approve && state.computer.control.stopped) throw "Computer use is stopped";
+          state.computer.requests = (state.computer.requests ?? []).filter((r) => r.id !== args.id);
+          return snapshot();
+        }
         case "computer_shot": return shot(args.name);
         case "resources_get": return { agents: [], shifu: { app: 0, web: 0, tmux: 0, cpu: 0 }, strays: [], host_total: 16e9, host_used_percent: 40, pressure: 1, swap_used: 0, swap_total: 0, warn: false };
         case "pm_dir": return "/h/pm";
@@ -502,4 +508,65 @@ scene("Computer Use from another task's menu opens the panel there: that task is
     expect(await waiting.textContent()).toBe(before);
     await page.locator(".watch-close").click();
   }
+});
+
+const waiting = (createdAgoMs, overrides = {}) => ({ id: "1796637845000-0a1b2c3d", conversation: "claude-r", task: "t-release",
+  apps: ["com.apple.TextEdit", "com.apple.Notes"], foreground: false, durationSeconds: 7200, reason: "Check the release notes render",
+  createdAt: new Date(Date.now() - createdAgoMs).toISOString(), ...overrides });
+
+for (const [tone, theme] of [["dark", undefined], ["light", LIGHT]]) {
+  scene(`(${tone}) a request for apps shows in the chip and as a card the person approves or denies`, async (open) => {
+    const requests = [waiting(60000), waiting(30000, { id: "1796637900000-ffffffff", conversation: "codex-r", apps: ["com.apple.Safari"],
+      foreground: true, durationSeconds: 1800, reason: "Merge the PR in the browser" })];
+    // Nobody acts (the last action is old): the chip is there only for the requests.
+    const page = await open({ computer: computer({ actions: record(10 * 60000), requests }), theme });
+    await expect.poll(() => chip(page).isVisible()).toBe(true);
+    expect(await chip(page).getAttribute("data-state")).toBe("asking");
+    expect(await chip(page).locator(".watch-chip-name").textContent()).toBe("2 requests waiting");
+    await shot(page, `watch-${tone}-requests-chip`, barClip);
+
+    await chip(page).click();
+    await expect.poll(() => panel(page).isVisible()).toBe(true);
+    const cards = page.locator(".watch-approvals .watch-request");
+    expect(await cards.count()).toBe(2);
+    expect(await page.locator(".watch-approvals-empty").isVisible()).toBe(false);
+    expect(await cards.first().locator(".watch-request-who").textContent()).toBe("Release notes");
+    expect(await cards.first().locator(".watch-request-app").allTextContents()).toEqual(["com.apple.TextEdit", "com.apple.Notes"]);
+    expect(await cards.first().locator(".watch-request-terms").textContent()).toBe("For 2 h · Background only");
+    expect(await cards.nth(1).locator(".watch-request-terms").textContent()).toBe("For 30 min · May take the foreground (switch apps, clipboard)");
+    expect(await cards.nth(1).locator(".watch-request-reason").textContent()).toBe("Merge the PR in the browser");
+    expect(await cards.first().locator(".watch-request-home").count()).toBe(0);
+    await page.waitForTimeout(400);
+    await shot(page, `watch-${tone}-requests-panel`);
+
+    await cards.first().locator(".watch-approve").click();
+    await expect.poll(() => cards.count()).toBe(1);
+    await cards.first().locator(".watch-deny").click();
+    await expect.poll(() => page.locator(".watch-approvals-empty").isVisible()).toBe(true);
+    expect(await page.evaluate(() => window.__calls.computer_grant_answer)).toEqual([
+      { id: "1796637845000-0a1b2c3d", approve: true }, { id: "1796637900000-ffffffff", approve: false },
+    ]);
+  });
+}
+
+scene("a request from another Shifu home names its home and not this window's title", async (open) => {
+  const page = await open({ computer: computer({ actions: record(10 * 60000), requests: [waiting(5000, { caller: "claude-r@0123456789ab" })] }) });
+  await expect.poll(() => chip(page).isVisible()).toBe(true);
+  await chip(page).click();
+  const card = page.locator(".watch-approvals .watch-request");
+  await expect.poll(() => card.count()).toBe(1);
+  expect(await card.locator(".watch-request-who").textContent()).toBe("claude-r");
+  expect(await card.locator(".watch-request-home").textContent()).toBe("other Shifu home 0123456789ab");
+});
+
+scene("while stopped a request can be denied but not approved", async (open) => {
+  const page = await open({ computer: computer({ actions: record(10 * 60000), requests: [waiting(5000)],
+    control: { v: 1, stopped: true, stoppedAt: new Date().toISOString(), stopGeneration: 2, overlay: true } }) });
+  await expect.poll(() => chip(page).isVisible()).toBe(true);
+  expect(await chip(page).getAttribute("data-state")).toBe("stopped");
+  await chip(page).click();
+  const card = page.locator(".watch-approvals .watch-request");
+  await expect.poll(() => card.count()).toBe(1);
+  expect(await card.locator(".watch-approve").isDisabled()).toBe(true);
+  expect(await card.locator(".watch-deny").isDisabled()).toBe(false);
 });

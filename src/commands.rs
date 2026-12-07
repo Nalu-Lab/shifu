@@ -407,6 +407,11 @@ pub fn open_agent_window(tmux: &Tmux, shifu: &str, record: &Agent, launch: &str,
         args.push("-e".into());
         args.push(format!("{key}={value}"));
     }
+    // The conversation's computer-use launch secret: in the pane's environment only, never in a file or a title.
+    if let Some(token) = crate::computer::launch_token_env() {
+        args.push("-e".into());
+        args.push(token);
+    }
     args.push(launch.to_string());
     let created = tmux.run(args)?;
     let (window_id, pane_id) = match created.split_once(' ') {

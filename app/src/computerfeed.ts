@@ -47,6 +47,57 @@ export interface Hotkey {
 }
 
 /** What the backend sends (`computer_watch_get`, the `computer` event). */
+/** A request an agent made for apps (`shifu computer request`), waiting for the person: src/computer/grants.rs
+ *  `list_requests`. The token's hash is never sent to the page. */
+export interface GrantRequest {
+  id: string;
+  conversation: string;
+  /** The Shifu home the conversation runs under, when it is not the default one (`name@<tag>` callers): two homes
+   *  can have conversations of the same name, with separate grants. */
+  home: string | null;
+  task: string | null;
+  apps: string[];
+  foreground: boolean;
+  /** How long the grant lasts once approved. */
+  durationSeconds: number;
+  reason: string;
+  createdAt: number;
+}
+
+const REQUEST_ID = /^[0-9a-f-]{1,40}$/;
+
+/** One waiting request as the backend lists it, or null when it is not one. */
+export function toRequest(raw: unknown): GrantRequest | null {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+  const r = raw as Record<string, unknown>;
+  const id = typeof r.id === "string" && REQUEST_ID.test(r.id) ? r.id : null;
+  const conversation = typeof r.conversation === "string" && r.conversation ? r.conversation : null;
+  const apps = Array.isArray(r.apps) && r.apps.length > 0 && r.apps.every((a) => typeof a === "string" && a) ? (r.apps as string[]) : null;
+  const duration = typeof r.durationSeconds === "number" && Number.isSafeInteger(r.durationSeconds) && r.durationSeconds > 0 ? r.durationSeconds : null;
+  const createdAt = parseTime(r.createdAt);
+  if (!id || !conversation || !apps || !duration || createdAt === null) return null;
+  return {
+    id, conversation, apps, durationSeconds: duration, createdAt,
+    task: typeof r.task === "string" && r.task ? r.task : null,
+    home: typeof r.caller === "string" && /^[^@]+@[0-9a-f]{1,32}$/.test(r.caller) ? r.caller.split("@")[1] : null,
+    foreground: r.foreground === true,
+    reason: typeof r.reason === "string" ? r.reason : "",
+  };
+}
+
+/** The waiting requests, oldest first; what is not one is left out. */
+export function toRequests(raw: unknown): GrantRequest[] {
+  if (!Array.isArray(raw)) return [];
+  return raw.map(toRequest).filter((r): r is GrantRequest => r !== null).sort((a, b) => a.createdAt - b.createdAt || a.id.localeCompare(b.id));
+}
+
+/** "2 h", "30 min": how long a grant lasts. */
+export function durationText(seconds: number): string {
+  const minutes = Math.round(seconds / 60);
+  if (minutes % 60 === 0) return tr(`${minutes / 60} 小时`, `${minutes / 60} h`);
+  return minutes < 60 ? tr(`${minutes} 分钟`, `${minutes} min`) : tr(`${Math.floor(minutes / 60)} 小时 ${minutes % 60} 分`, `${Math.floor(minutes / 60)} h ${minutes % 60} min`);
+}
+
 export interface WatchSnapshot {
   actions: unknown[];
   skipped: number;
@@ -55,6 +106,8 @@ export interface WatchSnapshot {
   hotkey: Hotkey;
   /** Only in Stop's answer: Stop is on, but these permissions could not be withdrawn. */
   revokeError?: string | null;
+  /** Requests for apps waiting for the person (PR D). */
+  requests?: unknown[];
 }
 
 const text = (v: unknown): string | null => (typeof v === "string" && v.trim() ? v.trim() : null);
@@ -93,6 +146,7 @@ export const REFUSAL_CODES = [
   "computer_stopped", "client_outdated", "app_blocked", "security_prompt_protected", "secure_field_protected",
   "sign_in_protected", "shifu_protected", "window_unchecked", "recipient_unknown", "user_active", "foreground_disabled",
   "feature_unsupported", "background_only_unsupported", "pixel_fallback_needs_background", "permission_denied", "needs_grants",
+  "grant_required", "grant_scope", "grant_expired", "grant_revoked", "task_unknown",
 ] as const;
 const REFUSED = new Set<string>(REFUSAL_CODES);
 /** A newer code of the same families. */
@@ -118,6 +172,11 @@ export function reasonOf(code: string): string | null {
     case "pixel_fallback_needs_background": return tr("要改走后台路径", "Needs the background path");
     case "permission_denied": return tr("缺少 macOS 权限", "A macOS permission is missing");
     case "needs_grants": return tr("还没批准", "Not approved yet");
+    case "grant_required": return tr("没有你批准的授权", "No permission from you");
+    case "grant_scope": return tr("超出你批准的范围", "Outside what you approved");
+    case "grant_expired": return tr("授权已到期", "The permission had expired");
+    case "grant_revoked": return tr("授权已收回", "The permission was withdrawn");
+    case "task_unknown": return tr("看不出属于哪个任务", "Which task it belongs to could not be told");
     default: return null;
   }
 }

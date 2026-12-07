@@ -10,9 +10,10 @@
  *
  *  Everything comes from the backend (computerwatch.rs), pushed as `computer` whenever the files change. */
 import { listen } from "@tauri-apps/api/event";
-import { computerControlSet, computerShot, computerWatchGet } from "./api";
+import { computerControlSet, computerGrantAnswer, computerShot, computerWatchGet } from "./api";
 import {
-  type ComputerAction, type Control, type Hotkey, type WatchSnapshot, actingNow, groupByConversation, reasonOf, toActions, toControl,
+  type ComputerAction, type Control, type GrantRequest, type Hotkey, type WatchSnapshot, actingNow, durationText, groupByConversation, reasonOf,
+  toActions, toControl, toRequests,
 } from "./computerfeed";
 import { tr } from "./i18n";
 import { MoteCanvas } from "./motes";
@@ -96,6 +97,12 @@ export class ComputerWatch {
   private readonly hotkeyLine = el("div", "watch-hotkey");
   private readonly overlaySwitch = el("button", "watch-switch");
   private readonly approvals = el("section", "watch-approvals");
+  private readonly approvalsEmpty = el("div", "watch-approvals-empty");
+  private readonly approvalsList = el("div", "watch-requests");
+  /** Requests for apps waiting for the person (PR D), oldest first. */
+  private requests: GrantRequest[] = [];
+  /** Requests whose answer is on its way: their buttons wait. */
+  private answering = new Set<string>();
   private readonly timeline = el("div", "watch-timeline");
   private readonly empty = el("div", "watch-empty");
   private readonly skippedNote = el("div", "watch-skipped");
@@ -165,9 +172,11 @@ export class ComputerWatch {
   }
 
   /** What the permanent ways in (the task menu; the app menu says the same from computerwatch.rs) show beside
-   *  their name: "Stopped" while Stop is on. PR D adds approval requests waiting for the person here. */
+   *  their name: "Stopped" while Stop is on, else how many requests wait for the person. */
   badge(): string | null {
-    return this.control.stopped ? tr("已停止", "Stopped") : null;
+    if (this.control.stopped) return tr("已停止", "Stopped");
+    const waiting = this.requests.length;
+    return waiting ? tr(`${waiting} 个待批准`, `${waiting} waiting`) : null;
   }
 
   get chipShown(): boolean {
@@ -192,6 +201,7 @@ export class ComputerWatch {
     this.control = control;
     this.controlError = snapshot.controlError ?? null;
     this.hotkey = snapshot.hotkey ?? { registered: false, error: null };
+    this.requests = toRequests(snapshot.requests);
     this.render();
   }
 
@@ -216,8 +226,9 @@ export class ComputerWatch {
     const acting = this.control.stopped ? null : actingNow(this.actions, this.hooks.currentTask(), now);
     const stopped = this.control.stopped;
     const failed = this.stopFailure !== null && !(stopped && this.control.readable);
-    const visible = stopped || failed || acting !== null;
-    this.chip.dataset.state = failed ? "failed" : stopped ? "stopped" : "acting";
+    const asking = !stopped && !failed && acting === null && this.requests.length > 0;
+    const visible = stopped || failed || acting !== null || asking;
+    this.chip.dataset.state = failed ? "failed" : stopped ? "stopped" : asking ? "asking" : "acting";
     if (failed) {
       this.chipName.textContent = tr("没能停止", "Stop failed");
       this.chipApp.textContent = "";
@@ -234,10 +245,15 @@ export class ComputerWatch {
         `Acting on ${acting.latest.app}: ${acting.latest.summary}\nClick for the record and Stop`);
       // Gone once it has been quiet for the window, unless something newer comes first.
       this.expiry = window.setTimeout(() => this.render(), Math.max(50, acting.until - now + 20));
+    } else if (asking) {
+      const waiting = this.requests.length;
+      this.chipName.textContent = tr(`${waiting} 个请求待批准`, waiting === 1 ? "1 request waiting" : `${waiting} requests waiting`);
+      this.chipApp.textContent = "";
+      this.chip.title = tr("有 agent 在等你批准它操作某些 App。点开看并批准或拒绝", "An agent is waiting for you to let it operate some apps. Click to approve or deny");
     }
     this.chip.setAttribute("aria-label", this.chip.title.split("\n")[0]);
     this.chip.setAttribute("aria-expanded", String(this.panelOpen));
-    this.chipOrb.motes.setEmitting(visible && !stopped && !failed);
+    this.chipOrb.motes.setEmitting(acting !== null && !stopped && !failed);
     if (visible !== this.chipVisible) {
       this.chipVisible = visible;
       this.chip.hidden = !visible;
@@ -281,10 +297,10 @@ export class ComputerWatch {
     const controls = el("div", "watch-controls");
     controls.append(this.stopButton, this.stopNote, this.hotkeyLine, overlayRow);
 
-    // PR D fills this with the requests agents make for apps; until then it is only the place for them.
+    // The requests agents make for apps (shifu computer request), each a card to approve or deny.
     this.approvals.dataset.slot = "approvals";
-    this.approvals.append(el("h3", "watch-section-title", tr("待批准", "Requests")),
-      el("div", "watch-approvals-empty", tr("没有等你批准的请求", "No requests waiting for you")));
+    this.approvalsEmpty.textContent = tr("没有等你批准的请求", "No requests waiting for you");
+    this.approvals.append(el("h3", "watch-section-title", tr("待批准", "Requests")), this.approvalsEmpty, this.approvalsList);
 
     const record = el("section", "watch-record");
     record.append(el("h3", "watch-section-title", tr("记录", "Activity")), this.empty, this.timeline, this.skippedNote);
@@ -400,9 +416,67 @@ export class ComputerWatch {
         `Could not read the switch (${this.controlError}), so it counts as stopped, as the relay reads it. Stop rewrites it; then you can resume`)));
     }
     this.overlaySwitch.setAttribute("aria-checked", String(this.control.overlay));
+    this.renderApprovals();
     this.skippedNote.hidden = this.skipped === 0;
     this.skippedNote.textContent = tr(`${this.skipped} 行记录读不了，已跳过`, `${this.skipped} unreadable ${this.skipped === 1 ? "line" : "lines"} skipped`);
     this.renderTimeline();
+  }
+
+  /** One card per waiting request: who asks, for which apps, foreground or not, for how long and why. Only here can
+   *  a grant be given: there is no command for it, and agents cannot reach Shifu's windows. */
+  private renderApprovals(): void {
+    this.approvalsEmpty.hidden = this.requests.length > 0;
+    const stopped = this.control.stopped;
+    this.approvalsList.replaceChildren(...this.requests.map((request) => {
+      const card = el("div", "watch-request");
+      card.dataset.id = request.id;
+      const head = el("div", "watch-request-head");
+      // A conversation of another Shifu home is named as it is, with its home: this window's titles are another's.
+      const who = el("span", "watch-request-who", request.home ? request.conversation : this.hooks.label(request.conversation));
+      who.title = request.task ? `${request.conversation} · ${request.task}` : request.conversation;
+      head.append(who);
+      if (request.home) head.append(el("span", "watch-request-home", tr(`另一个 Shifu 目录 ${request.home}`, `other Shifu home ${request.home}`)));
+      head.append(el("span", "watch-request-age", clock(request.createdAt)));
+      const apps = el("div", "watch-request-apps");
+      for (const app of request.apps) apps.append(el("span", "watch-request-app", app));
+      const terms = el("div", "watch-request-terms", [
+        tr(`${durationText(request.durationSeconds)}`, `For ${durationText(request.durationSeconds)}`),
+        request.foreground ? tr("可以占用前台（切换 App、剪贴板）", "May take the foreground (switch apps, clipboard)") : tr("只在后台", "Background only"),
+      ].join(" · "));
+      if (request.foreground) terms.classList.add("foreground");
+      const reason = el("div", "watch-request-reason", request.reason);
+      const actions = el("div", "watch-request-actions");
+      const busy = this.answering.has(request.id);
+      const approve = el("button", "watch-approve", tr("批准", "Approve"));
+      approve.type = "button";
+      approve.disabled = busy || stopped;
+      approve.title = stopped ? tr("电脑操作已停止：先恢复，再批准", "Computer use is stopped: resume first, then approve")
+        : tr("只允许它操作上面这些 App，到期自动收回；你随时可以按停止", "Lets it operate only the apps above, until it expires; you can press Stop at any time");
+      approve.addEventListener("click", () => void this.answer(request.id, true));
+      const deny = el("button", "watch-deny", tr("拒绝", "Deny"));
+      deny.type = "button";
+      deny.disabled = busy;
+      deny.addEventListener("click", () => void this.answer(request.id, false));
+      actions.append(deny, approve);
+      card.append(head, apps, terms);
+      if (request.reason) card.append(reason);
+      card.append(actions);
+      return card;
+    }));
+  }
+
+  private async answer(id: string, approve: boolean): Promise<void> {
+    if (this.answering.has(id)) return;
+    this.answering.add(id);
+    this.renderApprovals();
+    try {
+      await this.fetchApply(computerGrantAnswer(id, approve));
+    } catch (e) {
+      this.hooks.report(e);
+    } finally {
+      this.answering.delete(id);
+      this.render();
+    }
   }
 
   private renderTimeline(): void {

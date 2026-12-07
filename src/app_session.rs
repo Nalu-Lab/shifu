@@ -420,6 +420,8 @@ pub fn new_session_args(agent_name: &str, cwd: &str, launch: &str) -> Vec<String
     .map(|s| s.to_string())
     .collect();
     args.extend(path_env());
+    // The conversation's computer-use launch secret: in the pane's environment only, never in a file or a title.
+    if let Some(token) = crate::computer::launch_token_env() { args.extend(["-e".to_string(), token]); }
     args.push(launch.to_string());
     args
 }
@@ -644,6 +646,7 @@ fn restart_agent(cfg: &Config, name: &str, retry: bool) -> Res<()> {
             let mut args: Vec<String> =
                 ["respawn-pane", "-k", "-t", pane.as_str(), "-c", restarted.cwd.as_str(), "-e", id.as_str()].map(String::from).to_vec();
             args.extend(path_env());
+            if let Some(token) = crate::computer::launch_token_env() { args.extend(["-e".to_string(), token]); }
             args.push(launch.clone());
             tmux.run(args).map(|_| ())
         }
@@ -1265,7 +1268,14 @@ mod tests {
 
     #[test]
     fn new_session_args_pass_cwd_id_and_launch_verbatim() {
-        let got = new_session_args("codex-a.b", "/tmp/中文 目录", "'codex' -c 'x'");
+        let mut got = new_session_args("codex-a.b", "/tmp/中文 目录", "'codex' -c 'x'");
+        // A fresh computer-use launch secret each start, in the pane's environment.
+        let at = got.iter().position(|a| a.starts_with("SHIFU_COMPUTER_TOKEN=")).expect("a launch secret");
+        assert_eq!(got[at - 1], "-e");
+        let token = got[at]["SHIFU_COMPUTER_TOKEN=".len()..].to_string();
+        assert!(token.len() == 64 && token.bytes().all(|b| b.is_ascii_hexdigit()), "{token}");
+        assert!(!new_session_args("codex-a.b", "/tmp", "x").iter().any(|a| a.ends_with(&token)), "the same secret twice");
+        got.drain(at - 1..=at);
         let want = [
             "new-session", "-d", "-P", "-F", "#{pane_id} #{window_id}", "-s", "codex-a_b", "-c", "/tmp/中文 目录", "-e",
             "SHIFU_ID=codex-a.b", "-x", "120", "-y", "40", "'codex' -c 'x'",
