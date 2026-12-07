@@ -63,6 +63,9 @@ interface ClosedPanel {
   batch?: number;
 }
 
+/** How many closed tabs Undo can bring back. */
+const HISTORY = 20;
+
 /** A just-opened panel's agent may not be in the list yet; give the list this long to catch up. */
 const GRACE_MS = 5000;
 
@@ -388,7 +391,20 @@ export class Workspace {
     if (closed.length) {
       const batch = ++this.batches;
       this.closed.slice(-closed.length).forEach((tab) => { tab.batch = batch; });
+      this.trimHistory();
       this.hooks.tabClosed(tr(`已收起 ${closed.length} 个对话，它们照常运行`, `Collapsed ${closed.length} conversation${closed.length === 1 ? "" : "s"}; they keep running`));
+    }
+  }
+
+  /** Keeps the reopen history to the last `HISTORY` closes, dropping whole actions from the oldest end: a batch
+   *  goes as one, and the newest action always stays, however many tabs it closed (#364). */
+  private trimHistory(): void {
+    while (this.closed.length > HISTORY) {
+      const oldest = this.closed[0];
+      const newest = this.closed[this.closed.length - 1];
+      if (oldest.batch !== undefined && oldest.batch === newest.batch) return;
+      const n = oldest.batch === undefined ? 1 : this.closed.findIndex((tab) => tab.batch !== oldest.batch);
+      this.closed.splice(0, n === -1 ? this.closed.length : n);
     }
   }
 
@@ -414,7 +430,7 @@ export class Workspace {
     };
     panel.api.close();
     this.closed.push(closed);
-    if (this.closed.length > 20) this.closed.shift();
+    if (!quiet) this.trimHistory();
     if (quiet) return true;
     const agent = findAgent(id);
     this.hooks.tabClosed(agent ? tr(`已收起 ${agentLabel(agent)}`, `Collapsed ${agentLabel(agent)}`) : tr(`已关闭 ${panel.title ?? id}`, `Closed ${panel.title ?? id}`));

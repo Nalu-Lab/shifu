@@ -79,12 +79,16 @@ export class TeamBar {
   private readonly onlyLeadButton = el("button", "team-only-lead", tr("只留组长", "Only the lead"));
   private readonly chips = new Map<string, ChipView>();
   private shown: TeamChip[] = [];
-  private peek: { name: string; box: HTMLElement; screen: HTMLPreElement; head: HTMLElement; timer: number; seq: number } | null = null;
+  /** The open peek; `reading` while a read of it is under way (one at a time, so a slow one is never overtaken). */
+  private peek: { name: string; box: HTMLElement; screen: HTMLPreElement; head: HTMLElement; timer: number; reading: boolean } | null = null;
   private openTimer: number | undefined;
   private closeTimer: number | undefined;
 
   constructor(private readonly hooks: TeamHooks, private readonly now = () => Math.floor(Date.now() / 1000)) {
     this.element.setAttribute("role", "toolbar");
+    // The bar is the window's top edge now: its empty space moves the window, as the tab strip's did.
+    this.element.dataset.tauriDragRegion = "";
+    this.list.dataset.tauriDragRegion = "";
     this.element.setAttribute("aria-label", tr("这个任务里的对话", "Conversations in this task"));
     this.element.hidden = true;
     this.onlyLeadButton.type = "button";
@@ -200,7 +204,7 @@ export class TeamBar {
     const timer = window.setInterval(() => {
       if (!document.hidden) void this.read();
     }, PEEK_REFRESH_MS);
-    this.peek = { name, box, screen, head, timer, seq: 0 };
+    this.peek = { name, box, screen, head, timer, reading: false };
     box.setAttribute("aria-label", tr(`「${chip.label.textContent}」最近的输出`, `What ${chip.label.textContent} showed lately`));
     this.paintHead(name);
     void this.read();
@@ -215,17 +219,19 @@ export class TeamBar {
 
   private async read(): Promise<void> {
     const peek = this.peek;
-    if (!peek) return;
-    const seq = ++peek.seq;
+    if (!peek || peek.reading) return;
+    peek.reading = true;
     let text: string | null;
     try {
       text = await agentPeek(peek.name, PEEK_LINES);
     } catch (err) {
       text = null;
       console.warn("peek", err);
+    } finally {
+      peek.reading = false;
     }
-    // Closed, moved to another chip, or overtaken by a later read meanwhile.
-    if (this.peek !== peek || seq !== peek.seq) return;
+    // Closed, or moved to another chip, meanwhile: a new peek is a new object.
+    if (this.peek !== peek) return;
     const fallback = this.hooks.find(peek.name)?.last_message;
     peek.screen.textContent = text?.trim() ? text : fallback?.trim() ? fallback : tr("（还没有可看的输出）", "(nothing to show yet)");
     peek.screen.scrollTop = peek.screen.scrollHeight;

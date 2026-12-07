@@ -73,7 +73,13 @@ async function start(browser, server, state) {
           return copy(state.file);
         }
         case "task_set_current": state.file.current = args.id; return copy(state.file);
-        case "agent_peek": state.peeks = (state.peeks ?? 0) + 1; return state.screens?.[args.name] ?? null;
+        case "agent_peek": {
+          state.peeks = (state.peeks ?? 0) + 1;
+          state.reading = (state.reading ?? 0) + 1;
+          state.mostReading = Math.max(state.mostReading ?? 0, state.reading);
+          const text = state.screens?.[args.name] ?? null;
+          return new Promise((done) => setTimeout(() => { state.reading -= 1; done(text); }, state.peekDelayMs ?? 0));
+        }
         case "agent_reorder": case "task_make_lead": (state.file.agent_order ??= {})[args.task] = args.names; return copy(state.file);
         case "pm_dir": return "/h/pm";
         case "daily_dir": return "/h/daily";
@@ -214,4 +220,40 @@ scene("Only the lead closes the task's other tabs; the conversations keep runnin
   await chip(page, "Smoke tests").click();
   await frontIs(page, "Smoke tests");
   await expect.poll(() => page.locator(".team-only-lead").isDisabled()).toBe(false);
+});
+
+scene("one Undo brings back every tab Only the lead closed, even more than the history keeps", async (open) => {
+  const names = Array.from({ length: 23 }, (_, i) => `claude-${i}`);
+  const big = task("t-big", "Big team", 1, names);
+  const page = await open({ agents: names.map((n, i) => agentView(n, `Helper ${i}`)), screens: {}, file: { current: "t-big", tasks: [big] } });
+  await chip(page, "Helper 0").waitFor();
+  for (let i = 1; i < 23; i++) await page.locator(`.team-chip[data-agent="claude-${i}"]`).click();
+  await expect.poll(async () => (await tabTitles(page)).length).toBe(23);
+  const before = (await tabTitles(page)).sort();
+  await page.locator(".team-only-lead").click();
+  await expect.poll(() => tabTitles(page)).toEqual(["Helper 0"]);
+  await page.locator(".undo-close button", { hasText: "Undo" }).click();
+  await expect.poll(async () => (await tabTitles(page)).sort(), { timeout: 8000 }).toEqual(before);
+});
+
+scene("a peek whose reads are slower than its refresh still shows them, one read at a time", async (open) => {
+  const page = await open({ ...state(), peekDelayMs: 1800 });
+  await chip(page, "Review release PR").hover();
+  await expect.poll(() => page.locator(".team-peek .team-peek-screen").textContent(), { timeout: 6000 }).toContain("Allow running");
+  await page.waitForTimeout(2500);
+  expect(await page.evaluate("window.__state.mostReading")).toBe(1);
+});
+
+scene("with the sidebar hidden, the team bar leaves the window buttons' corner free", async (open) => {
+  const page = await open({ ...state(), agents: [{ ...agentView("claude-r", "A") }, ...agents().slice(1)] });
+  await chip(page, "Review release PR").waitFor();
+  await page.locator('[aria-label="Hide Sidebar"]').click();
+  await expect.poll(() => page.evaluate("document.body.classList.contains('side-hidden')")).toBe(true);
+  const hit = await page.evaluate(`(() => {
+    const label = document.querySelector(".team-chip .team-chip-name");
+    const r = label.getBoundingClientRect();
+    return document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2)?.closest(".team-chip") === label.closest(".team-chip");
+  })()`);
+  expect(hit).toBe(true);
+  await shot(page, "4-side-hidden");
 });

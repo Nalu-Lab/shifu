@@ -472,6 +472,11 @@ body.side-hidden .under-lights .dv-tabs-and-actions-container {
   padding-left: calc(82px - var(--tool-rail-width));
 }
 
+/* The team bar (#364), when there is one, is the top row: it leaves the traffic lights' corner free too. */
+body.side-hidden .team-bar {
+  padding-left: calc(82px - var(--tool-rail-width));
+}
+
 /* Full screen: the traffic lights move into macOS's own strip above the page, so their corner is free; the page
    pads its top by whatever that strip and the menu bar cover (--fullscreen-top, set from fullscreen.rs). */
 body.fullscreen {
@@ -493,6 +498,10 @@ body.fullscreen .lights-drag {
 
 body.fullscreen.side-hidden .under-lights .dv-tabs-and-actions-container {
   padding-left: 0;
+}
+
+body.fullscreen.side-hidden .team-bar {
+  padding-left: 8px;
 }
 
 
