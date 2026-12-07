@@ -754,62 +754,85 @@ fn composer_blank(tmux: &Tmux, pane: &str, kind: agent::Kind) -> bool {
     tmux.run(["capture-pane", "-e", "-p", "-t", pane]).is_ok_and(|screen| crate::inbox::box_surely_empty(kind, &screen))
 }
 
-/// Whether anything below the agent `pid` might be work that a sleep would kill (#361). Every process below it must
-/// be one of its own helpers, or below one: from the agent's own app (Codex's helpers in ChatGPT.app), `caffeinate`
-/// (Claude keeps the Mac awake with it), a Codex plugin's server (started in `~/.codex/plugins`), or a child started
-/// with the agent itself, within `HELPER_START` of it (MCP servers start with it; a command needs a turn first).
-/// Anything else, a shell or a program a shell became, keeps it awake. `None` when that cannot be told.
-fn stray_work(pid: i32) -> Option<bool> {
-    let mut ps = std::process::Command::new("ps");
-    ps.args(["-axo", "pid=,ppid=,etime=,args="]);
-    let limits = crate::subprocess::Limits { timeout: std::time::Duration::from_secs(5), max_bytes: 8 << 20, own_group: true };
-    let out = crate::subprocess::run(&mut ps, &limits).ok().filter(|o| !o.timed_out() && !o.stdout_truncated)?;
-    struct P { pid: i32, ppid: i32, age: u64, args: String }
-    let rows: Vec<P> = String::from_utf8_lossy(&out.stdout).lines().filter_map(|l| {
-        let mut it = l.split_whitespace();
-        let (pid, ppid, age) = (it.next()?.parse().ok()?, it.next()?.parse().ok()?, elapsed(it.next()?)?);
-        Some(P { pid, ppid, age, args: it.collect::<Vec<_>>().join(" ") })
-    }).collect();
-    let agent_age = rows.iter().find(|p| p.pid == pid)?.age;
-    let children: Vec<&P> = rows.iter().filter(|p| p.ppid == pid && p.pid != pid).collect();
-    let home = std::env::var("HOME").unwrap_or_default();
-    let plugins = format!("{home}/.codex/plugins/");
-    let mut unknown: Vec<i32> = Vec::new();
-    for child in &children {
-        let program = child.args.split_whitespace().next().unwrap_or("");
-        let own = program.starts_with("/Applications/ChatGPT.app/Contents/Resources/")
-            || matches!(program, "caffeinate" | "/usr/bin/caffeinate")
-            || agent_age.saturating_sub(child.age) <= HELPER_START.as_secs();
-        if !own {
-            unknown.push(child.pid);
-        }
-    }
-    if unknown.is_empty() {
-        return Some(false);
-    }
-    // The rest may be a Codex plugin's server, told by the folder it runs in.
-    let list = unknown.iter().map(i32::to_string).collect::<Vec<_>>().join(",");
-    let mut lsof = std::process::Command::new("lsof");
-    lsof.args(["-a", "-d", "cwd", "-p", &list, "-Fpn"]);
-    let out = crate::subprocess::run(&mut lsof, &limits).ok().filter(|o| !o.timed_out())?;
-    let mut at = None;
-    let mut plugin = std::collections::HashSet::new();
-    for line in String::from_utf8_lossy(&out.stdout).lines() {
-        if let Some(p) = line.strip_prefix('p') { at = p.parse::<i32>().ok(); }
-        else if let Some(dir) = line.strip_prefix('n') && dir.starts_with(&plugins) && let Some(p) = at { plugin.insert(p); }
-    }
-    Some(unknown.iter().any(|p| !plugin.contains(p)))
+/// A process the sleep's signal could reach, as `ps` and `lsof` show it.
+#[derive(Debug, Clone)]
+pub struct Proc {
+    pub pid: i32,
+    pub ppid: i32,
+    pub pgid: i32,
+    pub zombie: bool,
+    pub program: String,
+    pub cwd: Option<String>,
 }
 
-/// A child started this close to the agent itself is one it started with itself (an MCP server), not a command.
-const HELPER_START: std::time::Duration = std::time::Duration::from_secs(5);
+/// The processes a sleep's signal to the agent `pid` could end that are not known to be its own idle helpers (#361):
+/// everything below the agent, at any depth, and everything in its process group. Known: a program of the agent's
+/// own app (Codex's helpers in ChatGPT.app), `caffeinate` (Claude keeps the Mac awake with it), and a Codex
+/// plugin's server, a child of the agent itself run from `plugins` (`~/.codex/plugins`). Each is judged by what it
+/// is, never by its parent or when it started, so a job started by a helper is still a job. An ended process
+/// waiting to be reaped does nothing.
+pub fn strays(procs: &[Proc], pid: i32, plugins: &str) -> Vec<i32> {
+    let Some(agent) = procs.iter().find(|p| p.pid == pid) else { return vec![pid] };
+    let mut reach = vec![pid];
+    let mut i = 0;
+    while i < reach.len() {
+        let parent = reach[i];
+        reach.extend(procs.iter().filter(|p| p.ppid == parent && !reach.contains(&p.pid)).map(|p| p.pid).collect::<Vec<_>>());
+        i += 1;
+    }
+    if agent.pgid == pid {
+        reach.extend(procs.iter().filter(|p| p.pgid == pid && !reach.contains(&p.pid)).map(|p| p.pid).collect::<Vec<_>>());
+    }
+    let known = |p: &Proc| {
+        let base = p.program.rsplit('/').next().unwrap_or(&p.program);
+        p.program.starts_with("/Applications/ChatGPT.app/Contents/Resources/")
+            || base == "caffeinate"
+            || (p.ppid == pid && p.cwd.as_deref().is_some_and(|dir| dir.starts_with(plugins)))
+    };
+    procs.iter().filter(|p| p.pid != pid && reach.contains(&p.pid) && !p.zombie && !known(p)).map(|p| p.pid).collect()
+}
 
-/// `ps`'s elapsed time (`[[dd-]hh:]mm:ss`) in seconds.
-fn elapsed(text: &str) -> Option<u64> {
-    let (days, rest) = match text.split_once('-') { Some((d, r)) => (d.parse::<u64>().ok()?, r), None => (0, text) };
-    let parts: Vec<u64> = rest.split(':').map(|p| p.parse().ok()).collect::<Option<_>>()?;
-    let secs = match parts.as_slice() { [m, s] => m * 60 + s, [h, m, s] => h * 3600 + m * 60 + s, _ => return None };
-    Some(days * 86_400 + secs)
+/// Whether the sleep's signal to `pid` could end something besides it and its own helpers (`strays`): a job a turn
+/// left running, say. `None` when that cannot be told.
+fn stray_work(pid: i32) -> Option<bool> {
+    let limits = crate::subprocess::Limits { timeout: std::time::Duration::from_secs(5), max_bytes: 8 << 20, own_group: true };
+    let mut ps = std::process::Command::new(crate::subprocess::system_tool("ps"));
+    ps.args(["-axo", "pid=,ppid=,pgid=,stat=,args="]).env("LC_ALL", "C").stdin(std::process::Stdio::null());
+    let out = crate::subprocess::run(&mut ps, &limits).ok().filter(|o| o.status.is_some_and(|s| s.success()) && !o.timed_out() && !o.stdout_truncated)?;
+    let mut procs: Vec<Proc> = String::from_utf8_lossy(&out.stdout).lines().filter_map(|l| {
+        let mut it = l.split_whitespace();
+        let (pid, ppid, pgid) = (it.next()?.parse().ok()?, it.next()?.parse().ok()?, it.next()?.parse().ok()?);
+        let zombie = it.next()?.starts_with('Z');
+        Some(Proc { pid, ppid, pgid, zombie, program: it.next().unwrap_or("").to_string(), cwd: None })
+    }).collect();
+    let home = std::env::var("HOME").ok().filter(|h| !h.is_empty())?;
+    let plugins = format!("{home}/.codex/plugins/");
+    // Only a child of the agent can be a plugin's server: read the folders those run in.
+    let children: Vec<String> = procs.iter().filter(|p| p.ppid == pid && !p.zombie).map(|p| p.pid.to_string()).collect();
+    if !children.is_empty() {
+        let mut lsof = std::process::Command::new("lsof");
+        lsof.args(["-a", "-d", "cwd", "-p", &children.join(","), "-Fpn"]).stdin(std::process::Stdio::null());
+        let out = crate::subprocess::run(&mut lsof, &limits).ok().filter(|o| !o.timed_out() && !o.stdout_truncated)?;
+        let mut at = None;
+        for line in String::from_utf8_lossy(&out.stdout).lines() {
+            if let Some(p) = line.strip_prefix('p') {
+                at = p.parse::<i32>().ok();
+            } else if let (Some(dir), Some(p)) = (line.strip_prefix('n'), at)
+                && let Some(proc) = procs.iter_mut().find(|q| q.pid == p)
+            {
+                proc.cwd = Some(dir.to_string());
+            }
+        }
+    }
+    procs.iter().any(|p| p.pid == pid).then(|| !strays(&procs, pid, &plugins).is_empty())
+}
+
+fn stray_refusal(name: &str, pid: i32) -> Res<()> {
+    match stray_work(pid) {
+        Some(false) => Ok(()),
+        Some(true) => Err(crate::trf!("「{name}」下面还有它跑的程序在运行（比如后台任务），没有让它睡", "{name} still has a program it ran going (a background job, say); it was left running")),
+        None => Err(crate::trf!("「{name}」没能确认它跑的程序都结束了，没有让它睡", "{name}: could not confirm the programs it ran have ended; it was left running")),
+    }
 }
 
 /// Whether a program `pid` started (not `pid` itself: Claude and Codex keep a local port of their own) listens on a
@@ -918,16 +941,12 @@ pub fn close_idle(seen: &Seen, check: &dyn Fn(&Agent) -> Res<()>) -> Res<()> {
         return Err(crate::trf!("「{name}」这类对话收到消息时叫不醒，没有让它睡", "{name} is a kind a message cannot wake; it was left running"));
     }
     if seen.sleep {
-        match stray_work(target.pid) {
-            Some(false) => {}
-            Some(true) => return Err(crate::trf!("「{name}」下面还有它跑的程序在运行（比如后台任务），没有让它睡", "{name} still has a program it ran going (a background job, say); it was left running")),
-            None => return Err(crate::trf!("「{name}」没能确认它跑的程序都结束了，没有让它睡", "{name}: could not confirm the programs it ran have ended; it was left running")),
-        }
         match serves(target.pid) {
             Some(false) => {}
             Some(true) => return Err(crate::trf!("「{name}」启动的程序在监听端口（比如开发服务器），没有让它睡", "{name} started a program that listens on a port (a dev server, say); it was left running")),
             None => return Err(crate::trf!("「{name}」没能确认它启动的程序没在监听端口，没有让它睡", "{name}: could not confirm nothing it started listens on a port; it was left running")),
         }
+        stray_refusal(name, target.pid)?;
     }
     let ended = || Target::of(target.pid) != Some(target);
     for signal in [libc::SIGHUP, libc::SIGKILL] {
@@ -945,6 +964,10 @@ pub fn close_idle(seen: &Seen, check: &dyn Fn(&Agent) -> Res<()>) -> Res<()> {
             // draft in its input box. Only a box positively seen empty, as the queue sees it before it types (#361).
             if seen.sleep && signal == libc::SIGHUP && !composer_blank(&tmux, &pane, now.kind) {
                 return Err(crate::trf!("「{name}」的输入框里有没发出的字（或认不出输入框），没有让它睡", "{name} has unsent text in its input box (or the box could not be read); it was left running"));
+            }
+            // Again just before the signal: a job may have started since the first look.
+            if seen.sleep && signal == libc::SIGHUP {
+                stray_refusal(name, target.pid)?;
             }
             // Last, after the transcript scan and the process probe, and held while the signal goes out: a report
             // of what is on screen that arrives meanwhile either lands before this look or waits until after.

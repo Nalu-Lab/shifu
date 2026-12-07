@@ -21,16 +21,26 @@ fn sleeper() {
             // SAFETY: sets this process's own SIGHUP disposition, as an agent busy shutting down slowly would.
             unsafe { libc::signal(libc::SIGHUP, libc::SIG_IGN) };
         }
-        let _kids: Vec<_> = (0..2).map(|_| Command::new("/bin/sleep").arg("600").spawn().unwrap()).collect();
-        // As a background job an agent started in a turn, later than itself: through a shell that becomes the job's own
-        // program (no shell is left), running for a while and then done.
-        let _job = std::env::var_os("SHIFU_TEST_JOB").map(|ready| std::thread::spawn(move || {
-            std::thread::sleep(Duration::from_secs(7));
-            let mut job = Command::new("/bin/zsh").args(["-fc", "/bin/sleep 8"]).spawn().unwrap();
-            fs::write(ready, job.id().to_string()).unwrap();
-            // Reaped when it ends, so the test sees it gone.
-            let _ = job.wait();
-        }));
+        // Children to measure and to end with it; the sleep tests start only the ones they name.
+        let alone = std::env::var_os("SHIFU_TEST_ALONE").is_some();
+        let _kids: Vec<_> = (0..if alone { 0 } else { 2 }).map(|_| Command::new("/bin/sleep").arg("600").spawn().unwrap()).collect();
+        // A finite job, started with the agent through a shell that becomes the job's own program (no shell is left).
+        // Its pid goes to the file named, and its exit code to that file with ".done" once it ends by itself.
+        let _job = std::env::var_os("SHIFU_TEST_JOB").map(|ready| {
+            let mut job = Command::new("/bin/sh").args(["-c", "exec /bin/sleep 10"]).spawn().unwrap();
+            fs::write(&ready, job.id().to_string()).unwrap();
+            std::thread::spawn(move || {
+                let code = job.wait().unwrap().code().map_or("signal".to_string(), |c| c.to_string());
+                fs::write(format!("{}.done", ready.to_string_lossy()), code).unwrap();
+            })
+        });
+        // A helper started with the agent that starts the same job a few seconds later, as the agent's grandchild.
+        let _helper = std::env::var_os("SHIFU_TEST_HELPER_JOB").map(|ready| {
+            Command::new("/bin/sh")
+                .args(["-c", "sleep 3; /bin/sleep 10 & job=$!; echo $job > \"$0\"; wait $job; echo $? > \"$0.done\"", &ready.to_string_lossy()])
+                .spawn()
+                .unwrap()
+        });
         // As an agent's dev server: a child of its own that listens on a port.
         let _server = std::env::var_os("SHIFU_TEST_LISTEN").map(|_| {
             Command::new(std::env::current_exe().unwrap()).args(["--exact", "listener", "--nocapture"]).env_remove("SHIFU_TEST_SLEEPER").env("SHIFU_TEST_LISTENER", "1").spawn().unwrap()
@@ -362,12 +372,16 @@ fn sleep_marks_it_asleep_and_spares_one_serving_a_port() {
     let sleep = |a: &Agent| app_session::close_idle(&app_session::Seen { sleep: true, ..seen_of(a) }, &|_| Ok(()));
 
     let empty = "SHIFU_TEST_COMPOSER=";
-    // Started first: its job begins seven seconds after it, while the cases below run.
+    let alone = "SHIFU_TEST_ALONE=1";
+    // Started first, so their jobs run while the cases below do: one started with the agent, one by a helper later.
     let job_ready = home.join("job-started");
     let job_env = format!("SHIFU_TEST_JOB={}", job_ready.display());
-    let (working_on, working_on_pid) = conversation_env(&socket, &home, "claude-job", Status::NeedsReply, Some("saved-j"), &[job_env.as_str(), empty]);
+    let (working_on, working_on_pid) = conversation_env(&socket, &home, "claude-job", Status::NeedsReply, Some("saved-j"), &[job_env.as_str(), empty, alone]);
+    let helper_ready = home.join("helper-job-started");
+    let helper_env = format!("SHIFU_TEST_HELPER_JOB={}", helper_ready.display());
+    let (helped, helped_pid) = conversation_env(&socket, &home, "claude-helped", Status::NeedsReply, Some("saved-h"), &[helper_env.as_str(), empty, alone]);
     // A reply being typed, or a box that cannot be read, keeps it awake.
-    let (drafting, drafting_pid) = conversation_env(&socket, &home, "claude-drafting", Status::NeedsReply, Some("saved-d"), &["SHIFU_TEST_COMPOSER=half a reply"]);
+    let (drafting, drafting_pid) = conversation_env(&socket, &home, "claude-drafting", Status::NeedsReply, Some("saved-d"), &["SHIFU_TEST_COMPOSER=half a reply", alone]);
     let (unread, unread_pid) = conversation(&socket, &home, "claude-unread", Status::NeedsReply, Some("saved-u"));
     for (a, pid) in [(&drafting, drafting_pid), (&unread, unread_pid)] {
         assert!(sleep(a).is_err(), "{}", a.name);
@@ -375,7 +389,7 @@ fn sleep_marks_it_asleep_and_spares_one_serving_a_port() {
         assert_eq!(agent::load(&a.name).unwrap().unwrap(), *a, "not even rewritten");
     }
 
-    let (plain, plain_pid) = conversation_env(&socket, &home, "claude-plain", Status::NeedsReply, Some("saved-p"), &[empty]);
+    let (plain, plain_pid) = conversation_env(&socket, &home, "claude-plain", Status::NeedsReply, Some("saved-p"), &[empty, alone]);
     sleep(&plain).unwrap();
     wait_for("the agent did not end", || !alive(plain_pid));
     let slept = agent::load(&plain.name).unwrap().unwrap();
@@ -392,7 +406,7 @@ fn sleep_marks_it_asleep_and_spares_one_serving_a_port() {
     assert!(agent::load(&by_hand.name).unwrap().unwrap().asleep);
 
     // Its own dev server would end with it: not put to sleep (where lsof can tell; elsewhere it is refused too).
-    let (serving, serving_pid) = conversation_env(&socket, &home, "claude-serving", Status::NeedsReply, Some("saved-s"), &["SHIFU_TEST_LISTEN=1", empty]);
+    let (serving, serving_pid) = conversation_env(&socket, &home, "claude-serving", Status::NeedsReply, Some("saved-s"), &["SHIFU_TEST_LISTEN=1", empty, alone]);
     wait_for("the listener did not start", || home.join("listening-claude-serving").exists());
     let refused = sleep(&serving).unwrap_err();
     assert!(refused.contains("port") || refused.contains("端口"), "{refused}");
@@ -402,21 +416,22 @@ fn sleep_marks_it_asleep_and_spares_one_serving_a_port() {
     close(&serving).unwrap();
     wait_for("the agent did not end", || !alive(serving_pid));
 
-    // A program it ran still going (a background job, say) keeps it awake, and the job runs to its end.
-    wait_for_long("the job did not start", || job_ready.exists());
-    let refused = sleep(&working_on).unwrap_err();
-    assert!(refused.contains("program") || refused.contains("程序"), "{refused}");
-    assert!(alive(working_on_pid));
-    let job: i32 = fs::read_to_string(&job_ready).unwrap().parse().unwrap();
-    assert!(alive(job), "the job was signalled");
-    let deadline = Instant::now() + Duration::from_secs(15);
-    while alive(job) && Instant::now() < deadline { std::thread::sleep(Duration::from_millis(100)); }
-    assert!(!alive(job), "the job did not finish on its own");
-    // SAFETY: a pid this test started.
-    unsafe { libc::kill(working_on_pid, libc::SIGKILL) };
+    // A job still going keeps it awake until the job has finished by itself, whoever started it and when (review,
+    // 2026-12-06): the agent at its own start, or a helper of its later.
+    for (who, pid, ready) in [(&working_on, working_on_pid, &job_ready), (&helped, helped_pid, &helper_ready)] {
+        wait_for_long("the job did not start", || fs::read_to_string(ready).is_ok_and(|t| t.trim().parse::<i32>().is_ok()));
+        let refused = sleep(who).unwrap_err();
+        assert!(refused.contains("program") || refused.contains("程序"), "{}: {refused}", who.name);
+        assert!(alive(pid));
+        let done = std::path::PathBuf::from(format!("{}.done", ready.display()));
+        wait_for_long("the job did not finish", || fs::read_to_string(&done).is_ok_and(|t| !t.trim().is_empty()));
+        assert_eq!(fs::read_to_string(&done).unwrap().trim(), "0", "{}: the job was ended before it finished", who.name);
+        // SAFETY: a pid this test started.
+        unsafe { libc::kill(pid, libc::SIGKILL) };
+    }
 
     // Its own SessionEnd hook writes Exited while the close waits for it to end: still asleep afterwards.
-    let (ending, ending_pid) = conversation_env(&socket, &home, "claude-ending", Status::NeedsReply, Some("saved-e"), &["SHIFU_TEST_IGNORE_HUP=1", empty]);
+    let (ending, ending_pid) = conversation_env(&socket, &home, "claude-ending", Status::NeedsReply, Some("saved-e"), &["SHIFU_TEST_IGNORE_HUP=1", empty, alone]);
     let closing = std::thread::spawn({
         let seen = app_session::Seen { sleep: true, ..seen_of(&ending) };
         move || app_session::close_idle(&seen, &|_| Ok(()))
@@ -439,4 +454,36 @@ fn sleep_marks_it_asleep_and_spares_one_serving_a_port() {
 /// Closes `a` as last read, with nothing more for the app to check.
 fn close(a: &Agent) -> Result<(), String> {
     app_session::close_idle(&seen_of(a), &|_| Ok(()))
+}
+
+fn proc(pid: i32, ppid: i32, program: &str, cwd: Option<&str>) -> app_session::Proc {
+    app_session::Proc { pid, ppid, pgid: 100, zombie: false, program: program.into(), cwd: cwd.map(Into::into) }
+}
+
+#[test]
+fn only_the_agents_own_helpers_may_run_under_a_sleep() {
+    let plugins = "/Users/x/.codex/plugins/";
+    let mut codex = vec![
+        app_session::Proc { pid: 100, ppid: 50, pgid: 100, zombie: false, program: "codex".into(), cwd: None },
+        proc(101, 100, "/Applications/ChatGPT.app/Contents/Resources/cua_node/bin/node_repl", None),
+        proc(102, 100, "node", Some("/Users/x/.codex/plugins/cache/creative/0.1")),
+        proc(103, 100, "/Applications/ChatGPT.app/Contents/Resources/codex-cli/bin/codex-code-mode-host", None),
+        proc(104, 100, "caffeinate", None),
+        app_session::Proc { pid: 105, ppid: 100, pgid: 100, zombie: true, program: "<defunct>".into(), cwd: None },
+        // Someone else's process.
+        app_session::Proc { pid: 900, ppid: 1, pgid: 900, zombie: false, program: "/bin/zsh".into(), cwd: None },
+    ];
+    assert!(app_session::strays(&codex, 100, plugins).is_empty());
+    // A job started by a known helper is still a job, wherever it runs from.
+    codex.push(proc(110, 101, "/bin/sleep", None));
+    codex.push(proc(111, 102, "/usr/bin/python3", Some("/Users/x/.codex/plugins/cache/creative/0.1")));
+    // A shell that became the job's own program, a child of the agent from its start.
+    codex.push(proc(112, 100, "/usr/local/bin/writer", None));
+    // Left in its process group after its parent ended.
+    codex.push(app_session::Proc { pid: 113, ppid: 1, pgid: 100, zombie: false, program: "/bin/sleep".into(), cwd: None });
+    let mut found = app_session::strays(&codex, 100, plugins);
+    found.sort();
+    assert_eq!(found, vec![110, 111, 112, 113]);
+    // A process list without the agent cannot vouch for anything.
+    assert_eq!(app_session::strays(&codex[1..], 100, plugins), vec![100]);
 }
