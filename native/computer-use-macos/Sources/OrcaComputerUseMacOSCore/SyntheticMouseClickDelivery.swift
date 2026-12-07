@@ -84,6 +84,9 @@ public enum SyntheticMouseClickDelivery {
         post(wheel)
     }
 
+    /// `continueToDestination` is asked once, before the last move; when it says no, the drag stops where the
+    /// pointer is and `stopUp` (a release at the last point reached) ends it. A drag is never moved back.
+    @discardableResult
     public static func deliverDrag<Event>(
         move: Event,
         down: Event,
@@ -92,18 +95,25 @@ public enum SyntheticMouseClickDelivery {
         target: Recipient,
         currentObservation: () -> RecipientObservation,
         post: (Event) -> Void,
-        pause: (UInt32) -> Void
-    ) throws {
+        pause: (UInt32) -> Void,
+        stopUp: Event? = nil,
+        continueToDestination: () -> Bool = { true }
+    ) throws -> DragFinish {
         try requireRecipient(target, currentObservation: currentObservation)
         post(move)
         try requireRecipient(target, currentObservation: currentObservation)
         post(down)
         pause(interEventPauseMicroseconds)
-        for event in dragged {
+        for (index, event) in dragged.enumerated() {
+            if index == dragged.count - 1, let stopUp, !continueToDestination() {
+                post(stopUp)
+                return .stoppedShort
+            }
             post(event)
             pause(10_000)
         }
         post(up)
+        return .atDestination
     }
 
     private static func requireRecipient(_ target: Recipient, currentObservation: () -> RecipientObservation) throws {

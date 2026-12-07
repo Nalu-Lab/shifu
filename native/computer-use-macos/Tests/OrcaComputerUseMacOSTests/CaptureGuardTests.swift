@@ -1,0 +1,273 @@
+import CoreGraphics
+import XCTest
+@testable import OrcaComputerUseMacOSCore
+
+final class CaptureStoreTests: XCTestCase {
+    private let start = Date(timeIntervalSince1970: 1_000)
+    private func record(_ namespace: String = "a", at date: Date? = nil) -> CaptureRecord {
+        CaptureRecord(namespace: namespace, createdAt: date ?? start, windows: [])
+    }
+
+    func testAnIdIsGoodForOneActionWithinItsLifetime() {
+        var store = CaptureStore()
+        store.register(record(), id: "cap_1")
+        XCTAssertEqual(try store.redeem("cap_1", namespace: "a", now: start.addingTimeInterval(59)).get(), record())
+        XCTAssertEqual(store.redeem("cap_1", namespace: "a", now: start.addingTimeInterval(59)), .failure(.used))
+    }
+
+    func testUnknownExpiredAndOtherSessionsAreRefused() {
+        var store = CaptureStore()
+        store.register(record(), id: "cap_1")
+        store.register(record(), id: "cap_2")
+        XCTAssertEqual(store.redeem("cap_nope", namespace: "a", now: start), .failure(.unknown))
+        XCTAssertEqual(store.redeem("cap_1", namespace: "b", now: start), .failure(.unknown))
+        XCTAssertEqual(store.redeem("cap_2", namespace: "a", now: start.addingTimeInterval(60.5)), .failure(.expired))
+        // An expired ID stays spent.
+        XCTAssertEqual(store.redeem("cap_2", namespace: "a", now: start.addingTimeInterval(61)), .failure(.used))
+        // The other session's attempt did not spend the first ID.
+        XCTAssertNoThrow(try store.redeem("cap_1", namespace: "a", now: start).get())
+    }
+
+    func testOldEntriesAreForgottenAndTheStoreStaysBounded() {
+        var store = CaptureStore()
+        store.register(record(), id: "old")
+        store.register(record(at: start.addingTimeInterval(CaptureStore.retention + 1)), id: "new")
+        XCTAssertEqual(store.count, 1)
+        XCTAssertEqual(store.redeem("old", namespace: "a", now: start.addingTimeInterval(CaptureStore.retention + 1)), .failure(.unknown))
+        for n in 0..<(CaptureStore.capacity + 10) {
+            store.register(record(at: start.addingTimeInterval(CaptureStore.retention + 2)), id: "n\(n)")
+        }
+        XCTAssertEqual(store.count, CaptureStore.capacity)
+    }
+
+    func testNewIdsAreDistinctAndShort() {
+        let ids = Set((0..<100).map { _ in CaptureStore.newId() })
+        XCTAssertEqual(ids.count, 100)
+        XCTAssertTrue(ids.allSatisfy { $0.hasPrefix("cap_") && $0.count == 20 })
+    }
+}
+
+final class CaptureCoverCheckTests: XCTestCase {
+    let target = CaptureWindow(id: 10, pid: 100, layer: 0, frame: CGRect(x: 100, y: 100, width: 800, height: 600))
+    let point = CGPoint(x: 400, y: 300)
+
+    func testUnchangedScreenPasses() {
+        let other = CaptureWindow(id: 20, pid: 200, layer: 0, frame: CGRect(x: 1000, y: 0, width: 200, height: 200))
+        XCTAssertEqual(CaptureCoverCheck.check(captured: [other, target], current: [other, target], target: 10, points: [point]), .unchanged)
+    }
+
+    func testMovedResizedOrClosedTargetIsStale() {
+        let moved = CaptureWindow(id: 10, pid: 100, layer: 0, frame: target.frame.offsetBy(dx: 5, dy: 0))
+        let nudged = CaptureWindow(id: 10, pid: 100, layer: 0, frame: target.frame.offsetBy(dx: 1, dy: 1))
+        XCTAssertEqual(CaptureCoverCheck.check(captured: [target], current: [moved], target: 10, points: [point]), .targetMoved)
+        XCTAssertEqual(CaptureCoverCheck.check(captured: [target], current: [nudged], target: 10, points: [point]), .unchanged)
+        XCTAssertEqual(CaptureCoverCheck.check(captured: [target], current: [], target: 10, points: [point]), .targetGone)
+        XCTAssertEqual(CaptureCoverCheck.check(captured: [], current: [target], target: 10, points: [point]), .targetNotInCapture)
+    }
+
+    func testANewSheetOverThePointIsStale() {
+        let sheet = CaptureWindow(id: 11, pid: 100, layer: 0, frame: CGRect(x: 300, y: 120, width: 300, height: 250))
+        XCTAssertEqual(
+            CaptureCoverCheck.check(captured: [target], current: [sheet, target], target: 10, points: [point]),
+            .covered(by: 11, point: point)
+        )
+        // A new window elsewhere does not matter.
+        XCTAssertEqual(
+            CaptureCoverCheck.check(captured: [target], current: [sheet, target], target: 10, points: [CGPoint(x: 150, y: 650)]),
+            .unchanged
+        )
+        // Nor does a window below the target.
+        XCTAssertEqual(CaptureCoverCheck.check(captured: [target], current: [target, sheet], target: 10, points: [point]), .unchanged)
+    }
+
+    /// Coordinate scrolls take the same check as clicks: a sheet that slid over the scroll point refuses it.
+    func testASheetOverAScrollPointBeforeDispatchIsStale() {
+        let sheet = CaptureWindow(id: 17, pid: 100, layer: 0, frame: CGRect(x: 200, y: 100, width: 600, height: 400))
+        let scrollPoint = CGPoint(x: 500, y: 450)
+        XCTAssertEqual(CaptureCoverCheck.check(captured: [target], current: [target], target: 10, points: [scrollPoint]), .unchanged)
+        XCTAssertEqual(
+            CaptureCoverCheck.check(captured: [target], current: [sheet, target], target: 10, points: [scrollPoint]),
+            .covered(by: 17, point: scrollPoint)
+        )
+    }
+
+    /// An element without an AX press is clicked (or scrolled) at its centre; that pixel fallback is checked
+    /// against the stacking order of the read the index came from.
+    func testAnElementClickedByPixelIsRefusedWhenANewSheetCoversItsCentre() {
+        let button = CGRect(x: 380, y: 260, width: 80, height: 24)
+        let centre = CaptureCoverCheck.elementCenter(localFrame: button, windowFrame: target.frame)
+        XCTAssertEqual(centre, CGPoint(x: 520, y: 372))
+        let sheet = CaptureWindow(id: 18, pid: 100, layer: 0, frame: CGRect(x: 250, y: 120, width: 500, height: 320))
+        XCTAssertEqual(CaptureCoverCheck.check(captured: [target], current: [sheet, target], target: 10, points: [centre]), .covered(by: 18, point: centre))
+        XCTAssertEqual(CaptureCoverCheck.check(captured: [target], current: [target], target: 10, points: [centre]), .unchanged)
+    }
+
+    func testAWindowThatWasAlreadyOverThePointIsNotNew() {
+        let popover = CaptureWindow(id: 12, pid: 100, layer: 3, frame: CGRect(x: 350, y: 250, width: 100, height: 100))
+        XCTAssertEqual(CaptureCoverCheck.check(captured: [popover, target], current: [popover, target], target: 10, points: [point]), .unchanged)
+        // The same window moving over the point counts as new coverage.
+        let elsewhere = CaptureWindow(id: 12, pid: 100, layer: 3, frame: CGRect(x: 0, y: 0, width: 100, height: 100))
+        XCTAssertEqual(
+            CaptureCoverCheck.check(captured: [elsewhere, target], current: [popover, target], target: 10, points: [point]),
+            .covered(by: 12, point: point)
+        )
+    }
+
+    func testEveryPointIsChecked() {
+        let dialog = CaptureWindow(id: 13, pid: 300, layer: 0, frame: CGRect(x: 600, y: 500, width: 100, height: 100))
+        let end = CGPoint(x: 650, y: 550)
+        XCTAssertEqual(
+            CaptureCoverCheck.check(captured: [target], current: [dialog, target], target: 10, points: [point, end]),
+            .covered(by: 13, point: end)
+        )
+    }
+
+    /// The check reads the real stacking order, not the filtered screenshot: a password manager left out of the
+    /// image still counts when it appears over the point.
+    func testAnExcludedAppsWindowOverThePointIsStale() {
+        let policy = DisclosurePolicy(ownPid: 999, ownBundleId: nil)
+        XCTAssertTrue(policy.excludes(.init(pid: 400, bundleId: "com.1password.1password")))
+        let vault = CaptureWindow(id: 40, pid: 400, layer: 0, frame: CGRect(x: 350, y: 250, width: 300, height: 300))
+        XCTAssertEqual(
+            CaptureCoverCheck.check(captured: [target], current: [vault, target], target: 10, points: [point], ignoringPid: 999),
+            .covered(by: 40, point: point)
+        )
+        // Over a drag's destination (checked before mouse-down with both endpoints, and again before the last move).
+        let start = CGPoint(x: 150, y: 150)
+        let destination = CGPoint(x: 600, y: 500)
+        XCTAssertEqual(
+            CaptureCoverCheck.check(captured: [target], current: [vault, target], target: 10, points: [start, destination], ignoringPid: 999),
+            .covered(by: 40, point: destination)
+        )
+        XCTAssertEqual(
+            CaptureCoverCheck.check(captured: [target], current: [vault, target], target: 10, points: [destination], ignoringPid: 999, ignoringLayers: [500]),
+            .covered(by: 40, point: destination)
+        )
+    }
+
+    func testOwnOverlayInvisibleWindowsAndIgnoredLayersDoNotCover() {
+        let overlay = CaptureWindow(id: 14, pid: 999, layer: 25, frame: CGRect(x: 0, y: 0, width: 2000, height: 2000))
+        let clear = CaptureWindow(id: 15, pid: 300, layer: 0, frame: target.frame, alpha: 0)
+        let dragImage = CaptureWindow(id: 16, pid: 100, layer: 500, frame: CGRect(x: 380, y: 280, width: 40, height: 40))
+        XCTAssertEqual(
+            CaptureCoverCheck.check(captured: [target], current: [overlay, clear, dragImage, target], target: 10, points: [point],
+                                    ignoringPid: 999, ignoringLayers: [500]),
+            .unchanged
+        )
+        XCTAssertEqual(
+            CaptureCoverCheck.check(captured: [target], current: [dragImage, target], target: 10, points: [point]),
+            .covered(by: 16, point: point)
+        )
+    }
+}
+
+final class CaptureDragTests: XCTestCase {
+    private let target = SyntheticMouseClickDelivery.Recipient(ownerPID: 1, windowID: 2)
+
+    private func drag(continuing: Bool) throws -> (DragFinish, [String]) {
+        var posted: [String] = []
+        let finish = try SyntheticMouseClickDelivery.deliverDrag(
+            move: "move", down: "down", dragged: ["d1", "d2", "d3"], up: "up@end",
+            target: target, currentObservation: { .focused(self.target) },
+            post: { posted.append($0) }, pause: { _ in },
+            stopUp: "up@d2", continueToDestination: { continuing }
+        )
+        return (finish, posted)
+    }
+
+    func testDragReachesTheDestinationWhenItStillMatches() throws {
+        let (finish, posted) = try drag(continuing: true)
+        XCTAssertEqual(finish, .atDestination)
+        XCTAssertEqual(posted, ["move", "down", "d1", "d2", "d3", "up@end"])
+    }
+
+    func testDragStopsWhereThePointerIsAndNeverMovesBack() throws {
+        let (finish, posted) = try drag(continuing: false)
+        XCTAssertEqual(finish, .stoppedShort)
+        XCTAssertEqual(posted, ["move", "down", "d1", "d2", "up@d2"])
+    }
+
+    func testDestinationDecisionFollowsTheCoverCheck() {
+        let window = CaptureWindow(id: 10, pid: 100, layer: 0, frame: CGRect(x: 0, y: 0, width: 500, height: 500))
+        let dialog = CaptureWindow(id: 11, pid: 300, layer: 0, frame: CGRect(x: 300, y: 300, width: 100, height: 100))
+        let destination = CGPoint(x: 350, y: 350)
+        XCTAssertEqual(CaptureCoverCheck.check(captured: [window], current: [window], target: 10, points: [destination]), .unchanged)
+        XCTAssertNotEqual(CaptureCoverCheck.check(captured: [window], current: [dialog, window], target: 10, points: [destination]), .unchanged)
+    }
+}
+
+final class DisclosurePolicyTests: XCTestCase {
+    let policy = DisclosurePolicy(ownPid: 50, ownBundleId: "dev.longado.shifu.computer-use")
+
+    func testPasswordManagersAndTheHelperItselfAreLeftOut() {
+        XCTAssertTrue(policy.excludes(.init(pid: 1, bundleId: "com.1password.1password")))
+        XCTAssertTrue(policy.excludes(.init(pid: 1, bundleId: "com.lastpass.LastPass")))
+        XCTAssertTrue(policy.excludes(.init(pid: 2, bundleId: "DEV.longado.shifu.computer-use")))
+        XCTAssertTrue(policy.excludes(.init(pid: 50, bundleId: nil)))
+        XCTAssertFalse(policy.excludes(.init(pid: 3, bundleId: "com.apple.TextEdit")))
+        XCTAssertFalse(policy.excludes(.init(pid: 4, bundleId: nil)))
+        XCTAssertTrue(DisclosurePolicy.isBlocked(bundleId: "com.bitwarden.desktop"))
+    }
+
+    func testTheCaptureIncludesOnlyClearedWindowsOfTheEnumeration() {
+        let vault = DisclosurePolicy.AppRef(pid: 1, bundleId: "com.1password.1password")
+        let editor = DisclosurePolicy.AppRef(pid: 3, bundleId: "com.apple.TextEdit")
+        let helper = DisclosurePolicy.AppRef(pid: 50, bundleId: "dev.longado.shifu.computer-use")
+        let enumerated: [DisclosurePolicy.WindowRef] = [
+            .init(id: 10, owner: editor), .init(id: 11, owner: vault), .init(id: 12, owner: helper), .init(id: 13, owner: nil),
+        ]
+        let shown = policy.shownWindows(engineWindows: enumerated)
+        XCTAssertEqual(shown, [10])
+        // A blocked app's window that opens after enumeration is in no include list, so it cannot be captured.
+        let late = DisclosurePolicy.WindowRef(id: 99, owner: vault)
+        XCTAssertFalse(shown.contains(late.id))
+        XCTAssertFalse(policy.shownWindows(engineWindows: enumerated + [late]).contains(99))
+    }
+
+    func testAnAllowedSetNamesOnlyThoseAppsAndNeverABlockedOne() {
+        let windows: [DisclosurePolicy.WindowRef] = [
+            .init(id: 1, owner: .init(pid: 1, bundleId: "com.1password.1password")), .init(id: 2, owner: .init(pid: 3, bundleId: "com.apple.TextEdit")),
+            .init(id: 3, owner: .init(pid: 4, bundleId: "com.apple.Notes")),
+        ]
+        XCTAssertEqual(policy.shownWindows(scope: .only(pids: [1, 3, 9]), engineWindows: windows), [2])
+    }
+}
+
+final class ScreenshotGeometryTests: XCTestCase {
+    func testElementFramesBecomeScreenshotPixelsRoundedOutwardAndClipped() {
+        XCTAssertEqual(ScreenshotGeometry.pixelFrame(CGRect(x: 10, y: 20, width: 30, height: 40), scaleX: 2, scaleY: 2, imageWidth: 1000, imageHeight: 1000), [20, 40, 60, 80])
+        XCTAssertEqual(ScreenshotGeometry.pixelFrame(CGRect(x: 10.3, y: 0, width: 10, height: 10), scaleX: 0.5, scaleY: 0.5, imageWidth: 100, imageHeight: 100), [5, 0, 6, 5])
+        XCTAssertEqual(ScreenshotGeometry.pixelFrame(CGRect(x: -10, y: 90, width: 30, height: 30), scaleX: 1, scaleY: 1, imageWidth: 100, imageHeight: 100), [0, 90, 20, 10])
+        XCTAssertNil(ScreenshotGeometry.pixelFrame(CGRect(x: 200, y: 0, width: 10, height: 10), scaleX: 1, scaleY: 1, imageWidth: 100, imageHeight: 100))
+        XCTAssertNil(ScreenshotGeometry.pixelFrame(CGRect(x: 0, y: 0, width: 0, height: 10), scaleX: 1, scaleY: 1, imageWidth: 100, imageHeight: 100))
+    }
+
+    func testZoomCropsAtNativeResolutionInsideTheWindow() {
+        let crop = ScreenshotGeometry.zoomCrop(region: CGRect(x: 100, y: 50, width: 200, height: 100), windowSize: CGSize(width: 800, height: 600), imageWidth: 1600, imageHeight: 1200)
+        XCTAssertEqual(crop?.pixels, CGRect(x: 200, y: 100, width: 400, height: 200))
+        XCTAssertEqual(crop?.points, CGRect(x: 100, y: 50, width: 200, height: 100))
+        let clipped = ScreenshotGeometry.zoomCrop(region: CGRect(x: 700, y: 500, width: 300, height: 300), windowSize: CGSize(width: 800, height: 600), imageWidth: 1600, imageHeight: 1200)
+        XCTAssertEqual(clipped?.points, CGRect(x: 700, y: 500, width: 100, height: 100))
+        XCTAssertEqual(clipped?.pixels, CGRect(x: 1400, y: 1000, width: 200, height: 200))
+        XCTAssertNil(ScreenshotGeometry.zoomCrop(region: CGRect(x: 900, y: 0, width: 10, height: 10), windowSize: CGSize(width: 800, height: 600), imageWidth: 1600, imageHeight: 1200))
+        XCTAssertNil(ScreenshotGeometry.zoomCrop(region: CGRect(x: 0, y: 0, width: 0, height: 10), windowSize: CGSize(width: 800, height: 600), imageWidth: 1600, imageHeight: 1200))
+    }
+
+    func testWindowsBelongToTheDisplayHoldingMostOfThem() {
+        let displays = [CGRect(x: 0, y: 0, width: 1440, height: 900), CGRect(x: 1440, y: 0, width: 1920, height: 1080)]
+        XCTAssertEqual(ScreenshotGeometry.displayIndex(for: CGRect(x: 100, y: 100, width: 400, height: 300), displays: displays), 0)
+        XCTAssertEqual(ScreenshotGeometry.displayIndex(for: CGRect(x: 1300, y: 100, width: 400, height: 300), displays: displays), 1)
+        XCTAssertNil(ScreenshotGeometry.displayIndex(for: CGRect(x: -900, y: 0, width: 400, height: 300), displays: displays))
+    }
+}
+
+final class DisplayCaptureSwitchTests: XCTestCase {
+    func testDisplayScreenshotsShipOffUntilGrants() {
+        XCTAssertFalse(DisplayCaptureSwitch.enabledUntilGrants)
+        XCTAssertEqual(DisplayCaptureSwitch.decide(noScreenshot: false), .needsGrants)
+        XCTAssertEqual(DisplayCaptureSwitch.decide(noScreenshot: true), .skipped)
+        // The switch PR D turns on leads to the include-only capture path.
+        XCTAssertEqual(DisplayCaptureSwitch.decide(enabled: true, noScreenshot: false), .capture)
+        XCTAssertEqual(DisplayCaptureSwitch.decide(enabled: true, noScreenshot: true), .skipped)
+    }
+}

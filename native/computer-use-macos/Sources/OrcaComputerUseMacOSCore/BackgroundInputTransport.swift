@@ -101,19 +101,33 @@ public enum BackgroundInputTransport {
 
     /// Runs inside the key-window scope: NSTextView only tracks a drag selection in a key window.
     /// Chromium still ignores it, because it reads the held button from the hardware state.
-    public static func drag(_ target: Target, from start: CGPoint, to end: CGPoint) throws {
+    /// `continueToDestination` is asked once, before the last move; when it says no, the drag is released where
+    /// the pointer is. A drag is never moved back: what it already did cannot be undone safely.
+    @discardableResult
+    public static func drag(
+        _ target: Target, from start: CGPoint, to end: CGPoint,
+        continueToDestination: () -> Bool = { true }
+    ) throws -> DragFinish {
         let symbols = try PrivateSymbols.shared.require()
+        var finish = DragFinish.atDestination
         try withKeyWindow(target) {
             try mouseEvent(.leftMouseDown, target: target, at: start, button: .left, clickState: 1, flags: [], symbols: symbols).postToPid(target.pid)
             usleep(pressPauseMicroseconds)
+            var reached = start
             for step in 1...10 {
+                if step == 10, !continueToDestination() {
+                    finish = .stoppedShort
+                    break
+                }
                 let progress = CGFloat(step) / 10
                 let point = CGPoint(x: start.x + (end.x - start.x) * progress, y: start.y + (end.y - start.y) * progress)
                 try mouseEvent(.leftMouseDragged, target: target, at: point, button: .left, clickState: 1, flags: [], symbols: symbols).postToPid(target.pid)
+                reached = point
                 usleep(10_000)
             }
-            try mouseEvent(.leftMouseUp, target: target, at: end, button: .left, clickState: 1, flags: [], symbols: symbols).postToPid(target.pid)
+            try mouseEvent(.leftMouseUp, target: target, at: reached, button: .left, clickState: 1, flags: [], symbols: symbols).postToPid(target.pid)
         }
+        return finish
     }
 
     /// Mouse event routed to `target`'s window: AppKit drops pid-posted mouse events unless field 51

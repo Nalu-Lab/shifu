@@ -74,7 +74,41 @@ shifu computer type-text --app com.apple.TextEdit --window-id 123 --element-inde
 - `ok: true` 表示请求执行成功，动作是否达成要看 `action.verification` 和实际回读。`unverified`、超时、断线均不能宣称完成；先观察再决定下一步，不能盲目重试可能发送/删除的操作。
 - 动作已返回、后续读取失败时，返回 `ok: false / observation_failed`，保留 `result.action` 和实际目标窗口；`result.observationError`（原生读取）或 `result.postcondition.state`（等待核对）说明失败发生在观察阶段。此时不要重复动作，先重新读取目标。
 - 返回 JSON 的失败响应还包含 `result.recovery`：`nextStep` 为 `observe`、`check_permissions` 或 `stop`，`automaticRetry` 始终为 false。`actionReported` 仅说明是否有动作回执，为 false 时不能推断动作未发生。原始错误、快照和动作保留；恢复建议不会自行执行输入、切前台或重做动作。首次传输错误仍直接报告结果未知。
-- 不自动接管授权框、提交表单、发送消息、购买或删除。调用者仍受当前任务授权约束。辅助程序保留上游对敏感系统应用的拦截。
+- 不自动接管授权框、提交表单、发送消息、购买或删除。调用者仍受当前任务授权约束。辅助程序保留上游对敏感系统应用（密码管理器）的拦截：不读、不操作，也不出现在显示器截图和桌面窗口列表里。
+
+## 整个桌面、放大和截图核对
+
+```bash
+# 各显示器、前台应用、每个显示器上的在屏窗口（显示器截图暂未开放，见下）。
+shifu computer get-desktop-state --json
+# 读窗口时给每个控件附上它在截图里的像素框。
+shifu computer get-app-state --app com.apple.TextEdit --window-id 123 --element-frames
+# 把窗口里 (40,80) 起 200×60 点的一块按原生分辨率裁出来。
+shifu computer zoom --app com.apple.TextEdit --window-id 123 --x 40 --y 80 --width 200 --height 60
+# 按截图坐标点击，并带上那张截图的 captureId。
+shifu computer click --app com.apple.TextEdit --window-id 123 --x 120 --y 96 --capture-id cap_0123456789abcdef
+```
+
+**`get-desktop-state`** 只读。返回 `displays`（`id`、`frame`、`scale`、`isMain`，以及该显示器上的普通在屏窗口 `windows`：`app`、`bundleId`、`pid`、`windowId`、`title`、`frame`，从前到后）、`frontmostApp` 和 `excludedWindowCount`。坐标是全局点（左上角为原点，与 `list-windows` 一致）；窗口按面积最大的那块归到一个显示器。
+
+**显示器截图目前关闭。** 整个显示器的画面会露出上面所有应用，要等按任务授权（之后的版本）才打开，由辅助程序里唯一的开关 `DisplayCaptureSwitch.enabledUntilGrants` 控制；`capabilities` 的 `supports.observation.displayScreenshot` 报告它。关闭时 `get-desktop-state` 只返回列表，`screenshot` 为 null，`screenshotStatus` 为 `{"state":"skipped","code":"needs_grants","recovery":"window_capture"}`：需要画面时用 `get-app-state --window-id` 或 `zoom` 拍单个窗口。`--display`（用 `displays[].id` 选显示器，默认主显示器）和截图选项留给开放之后。
+
+开放后的显示器截图已经按披露规则写好：截图只用 ScreenCaptureKit，过滤器是“只包含”式的：在截图那一刻列出在屏窗口，去掉被拦截的应用（上面那份密码管理器名单）、Shifu Computer Use 自己和认不出所属应用的窗口，只拍剩下这些窗口。之后才打开的窗口不在名单里，拍不进去。被拦截的窗口也不出现在窗口列表和 `frontmostApp` 里（`excludedWindowCount` 只给个数）。ScreenCaptureKit 不可用或出错时截图被拒绝（`screenshotStatus.state: failed`，`code` 如 `capture_unavailable`），列表照常返回；不会退回 CGWindowList 等别的截图方式。没有屏幕录制权限时 `code` 为 `permission_denied`，不会弹授权框。哪些窗口可以拍由一个函数决定（`DisclosurePolicy.shownWindows`，它用 `excludes`），之后的任务授权在这里传入授权应用，只拍授权应用的窗口。
+
+显示器截图上的像素换成窗口局部点：`像素x / scaleX + 显示器 frame.x - 窗口 frame.x`（纵向同理）；`screenshot.origin` 是该显示器的左上角。
+
+**`--element-frames`**（`get-app-state` 和窗口动作的回读）在 `snapshot.elementFrames` 里给出 `{"space":"screenshot","frames":{"控件索引":[x,y,宽,高]}}`：控件在本次截图里的像素框，向外取整、裁到图内，完全在图外的控件不列。没有截图时 `space` 为 `window`，单位是窗口点。控件树文字不变；只按需返回，`--match` 等筛选后只保留显示出来的行的框。窗口点 = 像素 / `scaleX`（`scaleY`）。
+
+**`zoom`** 用窗口局部点指定区域（超出窗口的部分裁掉），用 ScreenCaptureKit 只拍这一个窗口（盖在上面的其他窗口不会进图，失败时不换别的方式），返回该区域在原生分辨率下的裁图，保存路径同普通截图；`screenshot.region` 是实际裁取的区域（窗口点），图上像素换回窗口点为 `region.x + 像素x / scaleX`。只能放大在屏窗口；`--screenshot-format` 可选，不接受缩放参数。
+
+**截图核对（captureId）：** 每张截图（窗口截图、zoom，以及开放后的显示器截图）都带 `screenshot.captureId`。坐标 `click`、`scroll`、`drag` 可以加 `--capture-id`，建议都加：
+
+- 该 ID 必须是本操作上下文（`--session`/`SHIFU_ID`）拍的、60 秒内、还没用过；一个 ID 只能用一次，检查时即作废。
+- 发送前，辅助程序按窗口服务器的真实叠放顺序（`CGWindowListCopyWindowInfo` 在屏列表，从前到后）比对：目标窗口仍是同一个窗口、位置大小不变（容差 2 点），并且目标点上没有截图时不在那里的窗口（表单、对话框、弹层等）。这里比的是真实窗口，不是截图：被排除、截图里看不到的应用窗口挡住目标点同样算变化。读不到叠放顺序时一律拒绝。
+- 不符时什么也不发送，返回 `stale_capture`，`result.recovery.nextStep` 为 `observe`：重新观察，拿新截图和新 ID；不要去掉 `--capture-id` 重试。
+- 拖拽在按下前核对起点和终点，在最后一段移动前再核对终点。终点不符时停止移动、在当前位置松开，返回 `stale_capture` 和 `error.effect: "unknown"`：拖拽已部分生效（滑块会随移动生效，松开也可能放下东西），不会拖回原处；先观察，不要重做。
+- 按控件索引点击、滚动或拖拽时，若控件没有对应的辅助功能动作、要改在它的中心按像素派发，也做同样的核对，对照的是取得该索引的那次读取：窗口变了或中心点上多了新窗口，就返回 `stale_capture`，不发送。
+- 不带 `--capture-id` 的坐标动作和以前一样。旧辅助程序不认识这些请求或参数时，CLI 先查能力，返回 `feature_unsupported`，目标请求不发送。
 
 ## 筛选、等待和结果核对
 
