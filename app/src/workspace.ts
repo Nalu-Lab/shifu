@@ -326,6 +326,14 @@ export class Workspace {
     });
   }
 
+  /** The keyboard to the terminal in front, unless a text field has it. */
+  focusActive(): void {
+    const field = document.activeElement;
+    if (field instanceof HTMLInputElement || (field instanceof HTMLTextAreaElement && !field.closest(".term-panel"))) return;
+    const content = this.api.activePanel?.view.content;
+    if (content instanceof TerminalPanel) content.focus();
+  }
+
   activeAgent(): string | null {
     const id = this.api.activePanel?.id ?? null;
     return id && !isFilePanel(id) ? id : null;

@@ -73,6 +73,8 @@ async function start(browser, server, state) {
           return copy(state.file);
         }
         case "task_set_current": state.file.current = args.id; return copy(state.file);
+        // Each conversation's terminal gets its own PTY id, so a test can tell who receives a key.
+        case "term_attach": return { "claude-r": 1, "codex-r": 2, "kimi-r": 3, "qwen-r": 4 }[args.name] ?? 9;
         case "agent_peek": {
           state.peeks = (state.peeks ?? 0) + 1;
           state.reading = (state.reading ?? 0) + 1;
@@ -316,4 +318,59 @@ scene("what another conversation waits for shows in the lead's window; Answer op
   await inDrawer(page, "Changelog");
   await taskEl(page, "t-solo").locator(".row-task").click();
   await expect.poll(() => drawerShows(page)).toBe(null);
+});
+
+const lastKeyTo = (page) => page.evaluate("(window.__calls.pty_write ?? []).at(-1)?.id ?? null");
+const emitAgents = (page, change) => page.evaluate(`window.__state.agents = window.__state.agents.map(${change}); import("/node_modules/@tauri-apps/api/event.js").then(({ emit }) => emit("agents", { seq: Date.now(), agents: window.__state.agents }))`);
+
+scene("choosing a tab over an open drawer closes it and types into that tab; closing the drawer gives the keyboard back", async (open) => {
+  const page = await open(state());
+  await asTab(page, "Smoke tests");
+  await chip(page, "Changelog").click();
+  await inDrawer(page, "Changelog");
+  await page.waitForTimeout(300);
+  await page.keyboard.type("a");
+  await expect.poll(() => lastKeyTo(page)).toBe(3);
+  // The tab of Smoke tests chosen while Changelog is in the drawer: the drawer goes, the keys go to Smoke tests.
+  await chip(page, "Smoke tests").click();
+  await expect.poll(() => drawerShows(page)).toBe(null);
+  await frontIs(page, "Smoke tests");
+  await page.waitForTimeout(300);
+  await page.keyboard.type("b");
+  await expect.poll(() => lastKeyTo(page)).toBe(4);
+  // Closed with its button: the keyboard is back in the tab in front, without a click.
+  await chip(page, "Changelog").click();
+  await inDrawer(page, "Changelog");
+  await page.locator(".agent-drawer-close").click();
+  await expect.poll(() => drawerShows(page)).toBe(null);
+  await page.waitForTimeout(300);
+  await page.keyboard.type("c");
+  await expect.poll(() => lastKeyTo(page)).toBe(4);
+});
+
+scene("a reply read in the drawer is seen; the tab in front is the one looked at again once it closes", async (open) => {
+  const page = await open(state());
+  await chip(page, "Release plan").waitFor();
+  await emitAgents(page, `(a) => a.name === "kimi-r" ? { ...a, status_since: 1000, last_message: "New changelog." } : a`);
+  const seenAt = () => page.evaluate("(window.__calls.seen_save ?? []).at(-1)?.seen?.['kimi-r'] ?? null");
+  await page.waitForTimeout(2000);
+  expect(await seenAt()).not.toBe(1000);
+  await chip(page, "Changelog").click();
+  await inDrawer(page, "Changelog");
+  expect(await page.evaluate(`import("/src/store.ts").then((m) => m.getActiveAgent())`)).toBe("kimi-r");
+  await expect.poll(seenAt, { timeout: 5000 }).toBe(1000);
+  await page.locator(".agent-drawer-close").click();
+  await expect.poll(() => page.evaluate(`import("/src/store.ts").then((m) => m.getActiveAgent())`)).toBe("claude-r");
+});
+
+scene("choosing the conversation again while its answered drawer is about to close still lets it close", async (open) => {
+  const waits = state();
+  waits.agents = waits.agents.map((a) => a.name === "codex-r" ? { ...a, waiting_for: "npm publish --dry-run" } : a);
+  const page = await open(waits);
+  await page.locator(".team-ask-answer").click();
+  await inDrawer(page, "Review release PR");
+  await emitAgents(page, `(a) => a.name === "codex-r" ? { ...a, status: "running", waiting_for: null } : a`);
+  await page.waitForTimeout(300);
+  await chip(page, "Review release PR").click();
+  await expect.poll(() => drawerShows(page), { timeout: 5000 }).toBe(null);
 });

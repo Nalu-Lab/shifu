@@ -17,6 +17,8 @@ export interface DrawerHooks {
   opened(name: string): void;
   /** It opened or closed. */
   changed(): void;
+  /** It closed while the person was typing in it: give the keyboard back to the window under it. */
+  restoreFocus(): void;
 }
 
 /** How long a drawer opened to answer stays after its conversation stopped needing the person, so the answer is
@@ -70,13 +72,14 @@ export class AgentDrawer {
 
   /** Shows `name` in the drawer, replacing whatever was there. `answer`: opened to answer what it waits for. */
   show(name: string, answer = false): void {
-    window.clearTimeout(this.closeTimer);
     if (this.agent === name) {
+      // Chosen again: a close already on its way after an answer stays on its way.
       this.answering ||= answer;
-      this.panel?.element.querySelector<HTMLElement>("textarea")?.focus();
+      this.panel?.focus();
+      this.render();
       return;
     }
-    this.close();
+    this.close(false);
     this.agent = name;
     this.answering = answer;
     const panel = TerminalPanel.create(name);
@@ -92,7 +95,9 @@ export class AgentDrawer {
     this.render();
     this.hooks.opened(name);
     this.hooks.changed();
-    requestAnimationFrame(() => panel.element.querySelector<HTMLElement>("textarea")?.focus());
+    requestAnimationFrame(() => {
+      if (this.panel === panel) panel.focus();
+    });
   }
 
   /** Brings the head up to date, and closes the drawer when its conversation left the task on screen, or was opened
@@ -123,10 +128,12 @@ export class AgentDrawer {
     }
   }
 
-  close(): void {
+  /** `restore`: when the keyboard was in the drawer, it goes back to the window under it. */
+  close(restore = true): void {
     window.clearTimeout(this.closeTimer);
     this.closeTimer = undefined;
     if (!this.agent) return;
+    const hadFocus = this.element.contains(document.activeElement);
     // Parked like a closed tab's (terminal.ts `dispose`): "Open as tab" picks the same screen up again.
     this.panel?.dispose();
     this.panel?.element.remove();
@@ -135,5 +142,6 @@ export class AgentDrawer {
     this.answering = false;
     this.element.hidden = true;
     this.hooks.changed();
+    if (restore && hadFocus) this.hooks.restoreFocus();
   }
 }

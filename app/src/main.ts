@@ -330,7 +330,10 @@ async function main() {
       drawer.show(name);
       return;
     }
+    // A tab chosen in front: the drawer over it goes, and the keyboard goes to the tab.
+    if (latest) drawer.close(false);
     workspace.open(name, undefined, !latest);
+    if (latest) focusSoon(name);
     if (latest && workspace.activeAgent() === name) openedByUser(name);
   };
   /** The end of a launch that request `nav` asked for: `agent` (if one started) now runs in task `taskId`.
@@ -863,6 +866,13 @@ async function main() {
   };
   undoButton.addEventListener("click", reopenClosed);
 
+  /** The conversation in the drawer (#369), if any: it is the one being looked at, ahead of the tab in front. */
+  let inDrawerNow: string | null = null;
+  /** The conversation the person is looking at: the drawer's, else the tab in front. Its reply is the one seen. */
+  const looking = (name: string | null) => {
+    sidebar.setActive(name);
+    setActiveAgent(name);
+  };
   const workspace = new Workspace(dockArea, {
     requestAddAgent: (anchor, group) => showAddAgentPopover(anchor, (kind) => addAgent(kind, group)),
     requestSplit: (anchor, group, direction) => split(direction, group, anchor),
@@ -870,8 +880,7 @@ async function main() {
     requestNewTask: (anchor) => requestNewTask(anchor),
     addProject: () => void addProject().catch(reportError),
     activeChanged: (name) => {
-      sidebar.setActive(name);
-      setActiveAgent(name);
+      if (!inDrawerNow) looking(name);
     },
     tabChosen: resumeExited,
     // ⇧⌘T for a tab of another task is a request for the view.
@@ -906,8 +915,11 @@ async function main() {
     setQuietReports: (taskId, quiet) => void taskSetQuietReports(taskId, quiet).then(setTaskFile).catch(reportError),
     answer: (name) => {
       hideProgress();
-      if (workspace.api.getPanel(name)) workspace.open(name);
-      else drawer.show(name, true);
+      if (workspace.api.getPanel(name)) {
+        drawer.close(false);
+        workspace.open(name);
+        focusSoon(name);
+      } else drawer.show(name, true);
     },
     drawerShowing: () => drawer.showing,
   });
@@ -923,10 +935,21 @@ async function main() {
     openAsTab: (name) => workspace.open(name),
     opened: openedByUser,
     changed: () => {
+      inDrawerNow = drawer.showing;
+      looking(drawer.showing ?? workspace.activeAgent());
       reportOnScreen(onScreenNow());
       teamBar.render();
     },
+    restoreFocus: () => requestAnimationFrame(() => {
+      if (!drawer.showing && (document.activeElement === document.body || document.activeElement === null)) workspace.focusActive();
+    }),
   });
+  /** The keyboard to `name`'s tab once it is laid out in front, unless something newer took the front meanwhile. */
+  function focusSoon(name: string): void {
+    requestAnimationFrame(() => {
+      if (!drawer.showing && workspace.activeAgent() === name) workspace.focusActive();
+    });
+  }
   /** The conversations on screen: the front tab of every group, and the one in the drawer. */
   function onScreenNow(): string[] {
     const names = workspace.visibleAgents();
