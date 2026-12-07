@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import type { AgentView, Mark, Status } from "./format";
-import { inDraggedOrder, isOwnedDir, setupOnlyDirs, newTaskFolders, newTaskPreselect, ownershipKnown, ownTasks, pickFolder, projectsOf, type Task, runningMember, taskLabel, taskNeedsYou, taskStatus, waitingList, waitingPresentation, withPickedFolders } from "./tasks";
+import { setChinese } from "./i18n";
+import { inDraggedOrder, isOwnedDir, setupOnlyDirs, newTaskFolders, newTaskPreselect, ownershipKnown, ownTasks, pickFolder, projectsOf, type Task, foldedLine, leadFirst, leadOrder, taskDoor, taskLead, taskLabel, taskNeedsYou, taskStatus, waitingList, waitingPresentation, withPickedFolders } from "./tasks";
 
 function agent(name: string, status: Status, since = 1, mark?: Mark, title: string | null = null): AgentView {
   return { name, kind: "claude", cwd: "/w", dir_name: "w", branch: null, title, status, status_since: since, last_message: null, exited: status === "exited", mark };
@@ -56,21 +57,75 @@ describe("projectsOf", () => {
   });
 });
 
-describe("runningMember", () => {
-  const trip = task("trip", "/w", 1, ["codex-trip", "claude-trip", "idle"]);
-  const working = [agent("outside", "running"), agent("codex-trip", "running"), agent("claude-trip", "running", 2), agent("idle", "idle")];
+describe("taskLead", () => {
+  const trip = task("trip", "/w", 1, ["codex-trip", "claude-trip", "kimi-trip"]);
+  const members = [agent("outside", "running"), agent("kimi-trip", "needs_reply", 1, "new"), agent("claude-trip", "running", 2), agent("codex-trip", "idle")];
 
-  it("finds a working conversation for a restored file, empty dock or idle tab", () => {
-    expect(runningMember(trip, working, null)?.name).toBe("codex-trip");
-    expect(runningMember(trip, working, "idle")?.name).toBe("codex-trip");
-    expect(runningMember(trip, working, null, ["claude-trip", "codex-trip"])?.name).toBe("claude-trip");
-    expect(runningMember(trip, working, "claude-trip")?.name).toBe("claude-trip");
+  it("is the first conversation the task started, whatever their states", () => {
+    expect(taskLead(trip, members)?.name).toBe("codex-trip");
+    // Not the status-first order the sidebar used before (#355): the lead does not move when a state changes.
+    expect(taskLead(trip, [...members].reverse())?.name).toBe("codex-trip");
   });
 
-  it("leaves the saved layout alone once the last member stops", () => {
-    const stopped = [agent("outside", "running"), agent("codex-trip", "idle")];
-    expect(taskStatus(trip, stopped)).toBe("idle");
-    expect(runningMember(trip, stopped, null)).toBeUndefined();
+  it("is the first of the dragged order, which may name only some of them", () => {
+    expect(taskLead(trip, members, ["claude-trip", "codex-trip"])?.name).toBe("claude-trip");
+    expect(taskLead(trip, members, ["gone", "outside", "kimi-trip"])?.name).toBe("kimi-trip");
+  });
+
+  it("skips a conversation that no longer exists, and is undefined for an empty task", () => {
+    expect(taskLead(trip, members.filter((a) => a.name !== "codex-trip"))?.name).toBe("claude-trip");
+    expect(taskLead(task("empty", "/w", 1), members)).toBeUndefined();
+  });
+
+  it("lists the lead first, then the dragged order", () => {
+    expect(leadFirst(trip, members, ["kimi-trip", "claude-trip", "codex-trip"]).map((a) => a.name)).toEqual(["kimi-trip", "claude-trip", "codex-trip"]);
+    // Without an order the lead still comes first, the rest by status.
+    expect(leadFirst(trip, members).map((a) => a.name)).toEqual(["codex-trip", "kimi-trip", "claude-trip"]);
+  });
+
+  it("makes a conversation the lead by putting it first and keeping the rest as shown", () => {
+    expect(leadOrder(trip, members, undefined, "claude-trip")).toEqual(["claude-trip", "codex-trip", "kimi-trip"]);
+    expect(taskLead(trip, members, leadOrder(trip, members, undefined, "claude-trip"))?.name).toBe("claude-trip");
+  });
+});
+
+describe("taskDoor", () => {
+  const trip = task("trip", "/w", 1, ["codex-trip", "claude-trip", "kimi-trip"]);
+
+  it("opens on the lead, even when another conversation is working", () => {
+    const busy = [agent("codex-trip", "idle"), agent("claude-trip", "running"), agent("kimi-trip", "running")];
+    expect(taskDoor(trip, busy)?.name).toBe("codex-trip");
+    expect(taskDoor(trip, busy, ["kimi-trip"])?.name).toBe("kimi-trip");
+  });
+
+  it("opens on a conversation that needs the user first, an approval before a reply", () => {
+    const waiting = [agent("codex-trip", "running"), agent("claude-trip", "needs_reply", 1, "new"), agent("kimi-trip", "needs_approval", 5)];
+    expect(taskDoor(trip, waiting)?.name).toBe("kimi-trip");
+    expect(taskDoor(trip, waiting.slice(0, 2))?.name).toBe("claude-trip");
+  });
+
+  it("opens an exited lead too: opening it is what resumes it", () => {
+    expect(taskDoor(trip, [agent("codex-trip", "exited"), agent("claude-trip", "idle")])?.name).toBe("codex-trip");
+  });
+});
+
+describe("foldedLine", () => {
+  const trip = task("trip", "/w", 1, ["codex-trip", "claude-trip", "kimi-trip", "qwen-trip"]);
+
+  it("says the lead's state and counts the others, most urgent first", () => {
+    const members = [agent("codex-trip", "running"), agent("claude-trip", "needs_reply", 1, "new"), agent("kimi-trip", "needs_approval"), agent("qwen-trip", "needs_reply", 1, "new")];
+    expect(foldedLine(trip, members, undefined, 10)).toBe("运行中  +3：1 等你批准，2 做完了");
+    setChinese(false);
+    try {
+      expect(foldedLine(trip, members, undefined, 10)).toBe("Running  +3: 1 needs your approval, 2 done");
+    } finally {
+      setChinese(true);
+    }
+  });
+
+  it("is null for a task of one conversation, or none", () => {
+    expect(foldedLine(trip, [agent("codex-trip", "running")], undefined, 10)).toBeNull();
+    expect(foldedLine(trip, [], undefined, 10)).toBeNull();
   });
 });
 

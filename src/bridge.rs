@@ -24,6 +24,9 @@ pub struct Row {
     pub task: Option<String>,
     pub task_id: Option<String>,
     pub task_title: Option<String>,
+    /// It leads its task of several conversations (#355): the first in the task's own order (`task_lead`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub lead: bool,
     pub status: Status,
     /// 进入当前状态的时刻（Unix 秒）。
     pub since: u64,
@@ -191,10 +194,25 @@ fn status_sections(app: &[Row], app_signoffs: Option<String>, terminal: &Termina
 }
 
 /// Keep task identity separate from its display name: two tasks can share a name.
+/// A task's lead (#355): the first of its conversations in its dragged order (`agent_order`), else in the order they
+/// started (`agents`), skipping one that no longer `exists`. The app's `taskLead` (app/src/tasks.ts) is the same rule.
+pub(crate) fn task_lead<'a>(order: &[&'a str], agents: &[&'a str], exists: impl Fn(&str) -> bool) -> Option<&'a str> {
+    order.iter().chain(agents).copied().find(|name| agents.contains(name) && exists(name))
+}
+
+fn strings(value: &Value) -> Vec<&str> {
+    value.as_array().into_iter().flatten().filter_map(Value::as_str).collect()
+}
+
 fn apply_tasks(rows: &mut [Row], file: &Value) {
     for t in file["tasks"].as_array().into_iter().flatten() {
         let Some(name) = t["name"].as_str() else { continue };
-        let members: Vec<&str> = t["agents"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
+        let members = strings(&t["agents"]);
+        let present = |member: &str| rows.iter().any(|row| row.name == member);
+        let order = t["id"].as_str().map(|id| strings(&file["agent_order"][id])).unwrap_or_default();
+        // A task of one conversation has no lead to speak of.
+        let lead = (members.iter().filter(|m| present(m)).count() > 1).then(|| task_lead(&order, &members, present)).flatten()
+            .map(str::to_string);
         let automatic = t["auto_name"].as_bool() == Some(true);
         let title = if automatic {
             members.iter().find_map(|member| rows.iter().find(|row| row.name == *member).map(|row| row.title.as_str())).unwrap_or(name)
@@ -204,6 +222,7 @@ fn apply_tasks(rows: &mut [Row], file: &Value) {
             if !automatic { row.task = Some(name.to_string()); }
             row.task_id = t["id"].as_str().map(str::to_string);
             row.task_title = Some(title.clone());
+            row.lead = lead.as_deref() == Some(row.name.as_str());
         }
     }
 }
@@ -254,6 +273,7 @@ fn rows_of(agents: Vec<agent::Agent>, include_queue: bool) -> Vec<Row> {
                 task: None,
                 task_id: None,
                 task_title: None,
+                lead: false,
                 status,
                 since: a.status_since,
                 kind: a.kind.as_str().to_string(),
@@ -321,6 +341,7 @@ pub fn status_text(rows: &[Row], now: u64) -> String {
         out.push_str(&crate::trf!("{heading}（{}）\n", "{heading} ({})\n", group.len()));
         for r in group {
             let task = r.task.as_deref().map(|t| crate::trf!("  任务「{t}」", "  task \"{t}\"")).unwrap_or_default();
+            let task = if r.lead { format!("{task}{}", crate::lang::tr("（组长）", " (lead)")) } else { task };
             let memory = r.memory.map(|m| format!("  {}", crate::memory::format_bytes(m.bytes))).unwrap_or_default();
             out.push_str(&format!("  {}{}  {}  {}{memory}  [{}]\n", r.title, task, r.kind, format_age(now.saturating_sub(r.since)), r.name));
             if r.queue_unreadable {
@@ -851,6 +872,7 @@ mod tests {
             task: task.map(Into::into),
             task_id: None,
             task_title: None,
+            lead: false,
             progress: None,
             progress_error: None,
             status,
@@ -887,6 +909,28 @@ mod tests {
         assert_eq!(json[2]["task_id"], "t2");
         assert_eq!(json[2]["task"], "自动话题");
         assert!(json[3]["task_id"].is_null());
+        // The first conversation that still exists leads a task of several; a task of one has no lead (#355).
+        assert_eq!((json[0]["lead"].as_bool(), json[1].get("lead"), json[2].get("lead")), (Some(true), None, None));
+    }
+
+    #[test]
+    fn the_dragged_order_names_the_lead_and_status_marks_it() {
+        let mut rows = [
+            row("a", "写代码", None, Status::Running, 1, None),
+            row("b", "审查", None, Status::Idle, 2, None),
+            row("c", "测试", None, Status::Idle, 3, None),
+        ];
+        apply_tasks(&mut rows, &serde_json::json!({
+            "tasks": [{"id": "t1", "name": "大任务", "auto_name": false, "agents": ["a", "b", "c"]}],
+            // An order may name a conversation of another task, or only some of its own.
+            "agent_order": {"t1": ["x", "c", "a"]},
+        }));
+        assert_eq!(rows.iter().map(|r| r.lead).collect::<Vec<_>>(), [false, false, true]);
+        let text = status_text(&rows, 10);
+        assert!(text.contains("测试  任务「大任务」（组长）"), "{text}");
+        assert!(text.contains("审查  任务「大任务」  claude"), "{text}");
+        assert_eq!(task_lead(&[], &["gone", "b"], |n| n != "gone"), Some("b"));
+        assert_eq!(task_lead(&["x"], &[], |_| true), None);
     }
 
     #[test]

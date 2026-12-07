@@ -416,6 +416,9 @@ pub(crate) fn talk_note_for(path: &str) -> String {
 struct TaskList {
     #[serde(default)]
     tasks: Vec<TaskEntry>,
+    /// Each task's dragged conversation order, by task id: its first names the lead (#355).
+    #[serde(default)]
+    agent_order: std::collections::BTreeMap<String, Vec<String>>,
 }
 
 #[derive(serde::Deserialize)]
@@ -437,6 +440,7 @@ fn task_note(home: &std::path::Path, name: &str) -> Res<Option<String>> {
     let Some(task) = list.tasks.into_iter().find(|t| t.agents.iter().any(|a| a == name)) else {
         return Ok(None);
     };
+    let lead = lead_note(home, name, &task.agents, list.agent_order.get(&task.id).map(Vec::as_slice).unwrap_or_default());
     // Resident roles take their purpose from the instructions in their own folder.
     let project = std::path::Path::new(&task.project);
     if project == home.join("pm") || project == home.join("daily") || project.parent() == Some(home.join("bots").as_path()) {
@@ -463,7 +467,32 @@ fn task_note(home: &std::path::Path, name: &str) -> Res<Option<String>> {
         )
     };
     let sign = crate::lang::tr("用 shifu sign 记录你检查过的工作。", "Record work you checked with shifu sign.");
-    Ok(Some(format!("{note} {sign}")))
+    Ok(Some([note, lead, sign.to_string()].iter().filter(|part| !part.is_empty()).cloned().collect::<Vec<_>>().join(" ")))
+}
+
+/// Who leads the task, for a task of several conversations (#355): the lead is told it leads; the others are told
+/// whom to report to, so results go to the lead and not through the person. Empty for a task of one.
+fn lead_note(home: &std::path::Path, name: &str, agents: &[String], order: &[String]) -> String {
+    // The conversations whose record is still there; this one is starting, so it counts.
+    let exists = |member: &str| member == name || home.join("agents").join(format!("{member}.json")).is_file();
+    let agents: Vec<&str> = agents.iter().map(String::as_str).filter(|m| exists(m)).collect();
+    if agents.len() < 2 {
+        return String::new();
+    }
+    let order: Vec<&str> = order.iter().map(String::as_str).collect();
+    let Some(lead) = crate::bridge::task_lead(&order, &agents, exists) else { return String::new() };
+    if lead == name {
+        let others = agents.iter().filter(|m| **m != name).map(|m| format!("`{m}`")).collect::<Vec<_>>().join(", ");
+        crate::trf!(
+            "你是这个任务的组长，同任务的 {others} 向你汇报：用 shifu read 看它们的进展，用 shifu tell 交代事；只把需要我决定的事带给我。",
+            "You lead this task; {others} in it report to you. Check on them with shifu read, hand work out with shifu tell, and bring me only what needs my decision.",
+        )
+    } else {
+        crate::trf!(
+            "这个任务的组长是 `{lead}`：做完一件事用 shifu tell 告诉它，拿不准的先 shifu ask 它；我直接跟你说的事照我说的做。",
+            "This task's lead is `{lead}`: when you finish something, tell it with shifu tell, and ask it with shifu ask when unsure; what I tell you directly still comes first.",
+        )
+    }
 }
 
 /// Same rule as the app's `taskgoals::written`: a goal file counts once it says more than its headings.
@@ -518,6 +547,33 @@ mod tests {
             effort: None,
             label: None, turn_done: false, prompted: None, rev: 0,
         }
+    }
+
+    #[test]
+    fn a_conversation_is_told_who_leads_its_task() {
+        let home = std::env::temp_dir().join(format!("shifu-lead-note-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&home);
+        std::fs::create_dir_all(home.join("agents")).unwrap();
+        std::fs::create_dir_all(home.join("goals")).unwrap();
+        for member in ["claude-a", "codex-b", "kimi-c"] {
+            std::fs::write(home.join("agents").join(format!("{member}.json")), "{}").unwrap();
+        }
+        let tasks = |order: &str| format!(r#"{{"tasks":[{{"id":"t-1","name":"大任务","project":"/w","agents":["gone","claude-a","codex-b","kimi-c"]}},
+            {{"id":"t-2","name":"小任务","project":"/w","agents":["solo"]}}]{order}}}"#);
+        std::fs::write(home.join("tasks.json"), tasks("")).unwrap();
+        // Without a dragged order the first that still exists leads; "gone" has no record.
+        let led = task_note(&home, "codex-b").unwrap().unwrap();
+        assert!(led.contains("这个任务的组长是 `claude-a`"), "{led}");
+        let lead = task_note(&home, "claude-a").unwrap().unwrap();
+        assert!(lead.contains("你是这个任务的组长，同任务的 `codex-b`, `kimi-c` 向你汇报"), "{lead}");
+        // The dragged order wins, and the note still ends with the sign-off line.
+        std::fs::write(home.join("tasks.json"), tasks(r#","agent_order":{"t-1":["kimi-c"]}"#)).unwrap();
+        let moved = task_note(&home, "claude-a").unwrap().unwrap();
+        assert!(moved.contains("组长是 `kimi-c`") && moved.ends_with("用 shifu sign 记录你检查过的工作。"), "{moved}");
+        // A task of one conversation says nothing about a lead.
+        let solo = task_note(&home, "solo").unwrap().unwrap();
+        assert!(!solo.contains("组长"), "{solo}");
+        let _ = std::fs::remove_dir_all(&home);
     }
 
     #[test]

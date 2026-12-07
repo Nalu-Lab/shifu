@@ -49,6 +49,8 @@ export interface WorkspaceHooks {
   tabChosen(name: string): void;
   selectTask(id: string): Promise<void>;
   endAgent(name: string): void;
+  /** A tab's "Make Lead" (#355). */
+  makeLead(name: string): void;
   tabClosed(message: string): void;
 }
 
@@ -186,7 +188,7 @@ export class Workspace {
         : undefined,
       createComponent: (o): IContentRenderer => (o.name === "file" ? new FilePanel() : TerminalPanel.create(o.id)),
       createTabComponent: (o): ITabRenderer => o.name === "agent"
-        ? new AgentTab((id) => this.closeTab(id), hooks.endAgent)
+        ? new AgentTab((id) => this.closeTab(id), hooks.endAgent, hooks.makeLead)
         : new FileTab((id) => this.closeTab(id)),
       createRightHeaderActionComponent: (group) => new GroupActions(group, hooks),
       createWatermarkComponent: () => new EmptyState(hooks),

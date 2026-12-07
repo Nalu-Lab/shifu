@@ -120,7 +120,7 @@ import {
   setWindowFocused,
   subscribe,
 } from "./store";
-import { isOwnedDir, setupOnlyDirs, newTaskFolders, newTaskPreselect, ownershipKnown, ownTasks, runningMember, taskOfAgent } from "./tasks";
+import { isOwnedDir, setupOnlyDirs, newTaskFolders, newTaskPreselect, ownershipKnown, leadOrder, ownTasks, taskDoor, taskOfAgent } from "./tasks";
 import { loadWaitingSeen, WAITING_SEEN_KEY } from "./waitingseen";
 
 const PINNED_TASKS_KEY = "shifu.pinnedTasks";
@@ -279,9 +279,10 @@ async function main() {
     if (!isLatestNav(nav)) return;
     const task = getCurrentTask();
     if (task?.id !== id || workspace.shown !== id) return;
-    const active = workspace.activeAgent();
-    const worker = runningMember(task, getAgents(), active, getAgentOrder()[id]);
-    if (worker && worker.name !== active) workspace.open(worker.name);
+    // One door per task (#355): it opens on a conversation that needs you, else on its lead. Opening is the user's
+    // own click, so an exited lead resumes below, as a click on its row would.
+    const door = taskDoor(task, getAgents(), getAgentOrder()[id]);
+    if (door && door.name !== workspace.activeAgent()) workspace.open(door.name);
     const opened = workspace.activeAgent();
     if (opened) openedByUser(opened);
   };
@@ -604,6 +605,7 @@ async function main() {
         .catch(reportError),
     removeEmptyFolder: (project) => dropPickedFolder(project),
     killAgent: endAgent,
+    makeLead,
     reorderProject: (paths) => void projectReorder(paths).then(syncTasks).catch(reportError),
     reorderTask: (project, ids) => void taskReorder(project, ids).then(syncTasks).catch(reportError),
     reorderAgents: (task, names) => void agentReorder(task, names).then(syncTasks).catch(reportError),
@@ -783,6 +785,12 @@ async function main() {
     const agent = findAgent(name);
     if (agent) endNotices.schedule(name, agentLabel(agent));
   }
+  /** "Make Lead" on a tab or a sidebar row (#355): it moves to the top of its task's order, which is what leads. */
+  function makeLead(name: string): void {
+    const task = taskOfAgent(getTasks(), name);
+    if (!task) return;
+    void agentReorder(task.id, leadOrder(task, getAgents(), getAgentOrder()[task.id], name)).then(syncTasks).catch(reportError);
+  }
   const notices = document.createElement("div");
   notices.className = "undo-notices";
   notices.append(undoNotice, endNotices.element);
@@ -833,6 +841,7 @@ async function main() {
       return selectTask(id);
     },
     endAgent,
+    makeLead,
     tabClosed: (message) => {
       undoMessage.textContent = message;
       undoNotice.hidden = false;
