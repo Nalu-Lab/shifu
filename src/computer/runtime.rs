@@ -524,6 +524,7 @@ pub(super) fn decode_base64(text: &str) -> Option<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
     use serde_json::json;
 
     fn screenshot_home(name: &str) -> PathBuf {

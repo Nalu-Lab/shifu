@@ -79,4 +79,30 @@ final class SnapshotBindingTests: XCTestCase {
         XCTAssertNil(diff("r2", "p", "p"))
         XCTAssertEqual(diff(nil, "p", nil), "p")
     }
+
+    /// Indexed type_text compares the element at the index now with the one the caller saw (`CFEqual`). Read by
+    /// window ID, then typed by window index: the window-index entry is empty, so the element the caller saw comes
+    /// from the snapshot it named; a different element at the index is still refused.
+    func testIndexedTypingReadByWindowIdThenTypedByWindowIndex() {
+        struct Snap { let id: String; let elements: [Int: String] }
+        let read = Snap(id: "r1", elements: [3: "name field"])
+        var cache: [String: Snap] = ["windowId:42": read]
+        let session = { (id: String) in cache.values.first { $0.id == id } }
+        // The lookup typeText itself uses.
+        let prior = { (requested: String?, selector: String) in
+            SnapshotBinding.priorElement(index: 3, requested: requested, selectorEntry: { cache[selector] }, session: session,
+                                         id: { $0.id }, element: { $0.elements[$1] })
+        }
+        // The window's latest snapshot is r1, so the binding accepts it.
+        XCTAssertEqual(baseline("r1", selector: nil, window: "r1"), "r1")
+        let typeInto = { (now: String) -> Bool in prior("r1", "windowIndex:0").map { $0 == now } ?? false }
+        XCTAssertTrue(typeInto("name field"), "a valid target was refused")
+        XCTAssertFalse(typeInto("password hint"), "another element at the index was accepted")
+        // Without a snapshot ID, the selector's own entry as before: none for this selector, so it is refused.
+        XCTAssertNil(prior(nil, "windowIndex:0"))
+        cache["windowIndex:0"] = Snap(id: "r0", elements: [3: "name field"])
+        XCTAssertEqual(prior(nil, "windowIndex:0"), "name field")
+        // A named snapshot that is not the one found is no reference.
+        XCTAssertNil(SnapshotBinding.referenced(requested: "r9", selectorEntry: read, bound: read, id: { $0.id }))
+    }
 }

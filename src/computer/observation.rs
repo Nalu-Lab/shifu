@@ -207,6 +207,16 @@ fn carried(request: &Value, mut sub: Value) -> Value {
     sub
 }
 
+/// A read made only to prepare the request (its capability handshake, the windows before a --wait-for-window
+/// action). It carries the request's stop generation, so a Stop is refused before anything else (even an app that
+/// has quit), but the relay does not record its refusal (`preparing`): the caller records the request itself
+/// (`computer::dispatch`), so the record names the action, once.
+fn preparing(request: &Value, sub: Value) -> Value {
+    let mut sub = carried(request, sub);
+    sub["preparing"] = json!(true);
+    sub
+}
+
 fn window_query(request: &Value) -> Value {
     let mut params = request["params"].as_object().unwrap().clone();
     params.retain(|key, _| matches!(key.as_str(), "app" | "session" | "backgroundOnly"));
@@ -277,12 +287,8 @@ pub fn execute_gated(mut request: Value, gate: &Gate, mut call: impl FnMut(Value
         (!params["snapshotId"].is_null(), "actions", "snapshotBinding", "feature_unsupported", crate::lang::tr("按快照核对控件索引", "binding element indexes to the snapshot they were read from")),
     ];
     if !required_by_caller.is_empty() || verification_capabilities.iter().any(|&(required, ..)| required) {
-        // Older helpers ignore unknown parameters. Verify support before sending the target request. The handshake
-        // carries who asks but not the stop generation: it changes nothing, and a Stop must be refused (and
-        // recorded) as the request itself, not as this capability read.
-        let mut handshake = carried(&request, json!({"id":1,"method":"handshake","params":{}}));
-        handshake.as_object_mut().unwrap().remove("stopGeneration");
-        let capabilities = call_now(handshake)?;
+        // Older helpers ignore unknown parameters. Verify support before sending the target request.
+        let capabilities = call_now(preparing(&request, json!({"id":1,"method":"handshake","params":{}})))?;
         if capabilities["ok"] == false { return Ok(capabilities); }
         let unsupported = |category: &str, capability: &str, code: &str, label: &str| json!({"ok":false,"error":{
             "code":code,
@@ -310,11 +316,12 @@ pub fn execute_gated(mut request: Value, gate: &Gate, mut call: impl FnMut(Value
     };
     // An action aimed at the app the person is typing in waits for them to stop, before anything is resolved or sent
     // (foreground::wait_while_typing); a request that needs the foreground has just waited for them to be idle,
-    // which covers typing. Reads never wait. The question carries who asks but not the stop generation, like the
-    // handshake: a Stop meanwhile is refused (and recorded) as the action itself, when it is sent.
+    // which covers typing. Reads never wait. The question is a read that prepares the action (`preparing`) but
+    // carries no stop generation: the CLI reads the switch itself before each question (`computer::dispatch`), and
+    // a Stop is refused and recorded as the action itself.
     let mut typing_waited = Duration::ZERO;
     if gate.typing_wait && gate_reason.is_none() && foreground::changes_screen(request["method"].as_str().unwrap_or("")) {
-        let mut question = carried(&request, json!({"id":1,"method":"typingState","params":{"app":request["params"]["app"].clone()}}));
+        let mut question = preparing(&request, json!({"id":1,"method":"typingState","params":{"app":request["params"]["app"].clone()}}));
         question.as_object_mut().unwrap().remove("stopGeneration");
         match foreground::wait_while_typing(gate, foreground_budget, || call_now(question.clone()))? {
             Ok(waited) => typing_waited = waited,
@@ -333,7 +340,7 @@ pub fn execute_gated(mut request: Value, gate: &Gate, mut call: impl FnMut(Value
     let window_title = options["waitForWindow"].as_str();
     let is_read = request["method"] == "getAppState";
     let window_baseline = if !is_read && window_title.is_some() {
-        let inventory = call_now(window_query(&request))?;
+        let inventory = call_now(preparing(&request, window_query(&request)))?;
         if inventory["ok"] != true { return Ok(inventory); }
         let result = &inventory["result"];
         let pid = result["app"]["pid"].as_u64().ok_or(crate::lang::tr("无法确定窗口所属进程，动作未发送", "Cannot tell which process owns the window; the action was not sent"))?;

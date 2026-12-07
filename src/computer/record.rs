@@ -260,7 +260,7 @@ pub fn guarded(method: &str, params: &Value) -> bool { kind(method).is_some() ||
 /// Refusals that guard the person's windows; recorded even for reads, so attempts to reach them show up.
 /// Read refusals that are recorded (with the read's kind, the code and no images): protections, the switch, a
 /// helper that lacks a feature, missing permission, and display capture that needs per-task grants.
-const PROTECTION_CODES: [&str; 10] = ["app_blocked", "security_prompt_protected", "shifu_protected", "secure_field_protected", "sign_in_protected",
+pub(crate) const PROTECTION_CODES: [&str; 10] = ["app_blocked", "security_prompt_protected", "shifu_protected", "secure_field_protected", "sign_in_protected",
     "window_unchecked", "computer_stopped", "feature_unsupported", "permission_denied", "needs_grants"];
 
 fn read_kind(method: &str) -> &'static str {
@@ -285,17 +285,20 @@ struct Caller {
     task: Value,
     generation: Option<u64>,
     interim: bool,
+    /// A read made only to prepare another request (`observation::preparing`): its refusal is that request's, and
+    /// the CLI records it as that request, so it is not recorded here.
+    preparing: bool,
 }
 
 impl Caller {
     fn take(request: &mut Value) -> Caller {
-        let (conversation, task, generation, interim) = match request.as_object_mut() {
-            Some(map) => (map.remove("conversation"), map.remove("task"), map.remove("stopGeneration"), map.remove("interim")),
-            None => (None, None, None, None),
+        let (conversation, task, generation, interim, preparing) = match request.as_object_mut() {
+            Some(map) => (map.remove("conversation"), map.remove("task"), map.remove("stopGeneration"), map.remove("interim"), map.remove("preparing")),
+            None => (None, None, None, None, None),
         };
         let name = |value: Option<Value>| value.filter(|v| v.as_str().is_some_and(|s| !s.is_empty() && s.len() <= 200)).unwrap_or(Value::Null);
         Caller { conversation: name(conversation), task: name(task), generation: generation.and_then(|g| g.as_u64()),
-                 interim: interim.is_some_and(|i| i != false) }
+                 interim: interim.is_some_and(|i| i != false), preparing: preparing.is_some_and(|p| p == true) }
     }
 }
 
@@ -337,6 +340,8 @@ struct Seen {
 }
 
 /// What `relayInfo` answers; a CLI that gets anything else is talking to an older relay and replaces it.
+/// Unchanged by later features: a CLI from before them replaces any relay that answers something else, which also
+/// ends the helper and every session's snapshots. A feature says so in the replies it changes (`preparing`).
 pub const RELAY_PROTOCOL: u64 = 1;
 
 pub struct Relay {
@@ -398,7 +403,16 @@ impl Relay {
         result
     }
 
-    fn dispatch(&mut self, mut request: Value, forward: impl FnOnce(&Value) -> Result<Value, String>) -> (Result<Value, String>, Option<Pending>) {
+    /// A read marked `preparing` gets the mark back on its reply: this relay left any refusal of it to the caller
+    /// to record. A relay from before the mark returns no such echo, and the caller knows it recorded the refusal.
+    fn dispatch(&mut self, request: Value, forward: impl FnOnce(&Value) -> Result<Value, String>) -> (Result<Value, String>, Option<Pending>) {
+        let preparing = request["preparing"] == true;
+        let (mut result, pending) = self.dispatch_request(request, forward);
+        if preparing && let Ok(response) = &mut result && response.is_object() { response["preparing"] = json!(true); }
+        (result, pending)
+    }
+
+    fn dispatch_request(&mut self, mut request: Value, forward: impl FnOnce(&Value) -> Result<Value, String>) -> (Result<Value, String>, Option<Pending>) {
         let caller = Caller::take(&mut request);
         let method = request["method"].as_str().unwrap_or("").to_string();
         if method == "relayInfo" {
@@ -420,8 +434,8 @@ impl Relay {
             let message = crate::lang::tr("辅助程序太旧，不会拒绝受保护的窗口、也不会在多步动作中途停下；未发送。重新安装：bash scripts/install-computer.sh，或更新 Shifu 桌面应用", "The helper is too old to refuse protected windows or stop multi-step actions midway; nothing was sent. Reinstall it: bash scripts/install-computer.sh, or update the Shifu desktop app");
             let refusal = json!({"ok":false,"error":{"code":"feature_unsupported","message":message},
                 "result":{"recovery":{"automaticRetry":false,"actionReported":false,"nextStep":"stop","message":message}}});
-            // Every refusal is recorded, reads included.
-            self.record(&request, &caller, kind.unwrap_or_else(|| read_kind(&method)), &refusal, true);
+            // Every refusal is recorded, reads included (a preparing read's by the caller, as its request).
+            if !caller.preparing { self.record(&request, &caller, kind.unwrap_or_else(|| read_kind(&method)), &refusal, true); }
             return (Ok(refusal), None);
         }
         // Checked here, just before dispatch: after any idle wait the caller went through. A request that started
@@ -436,7 +450,7 @@ impl Relay {
                 Ok(_) => None,
             };
             if let Some(refusal) = refusal {
-                self.record(&request, &caller, kind.unwrap_or("get-app-state"), &refusal, true);
+                if !caller.preparing { self.record(&request, &caller, kind.unwrap_or_else(|| read_kind(&method)), &refusal, true); }
                 return (Ok(refusal), None);
             }
             // Actions made of several steps (pages of a scroll, moves of a drag, characters, the presses of a double
@@ -457,8 +471,9 @@ impl Relay {
                 let response = json!({"ok":false,"error":{"code":"transport_error","message":e}});
                 Some(Pending::Record { request, caller, kind, response })
             }
-            // The typing question's refusal ends the CLI's wait, and the CLI records it once, as the action.
-            (Ok(response), None) if PROTECTION_CODES.contains(&response["error"]["code"].as_str().unwrap_or("")) && method != "typingState" => {
+            // The refusal of the typing question, or of any read marked `preparing`, ends what the CLI was preparing,
+            // and the CLI records it once, as the action.
+            (Ok(response), None) if PROTECTION_CODES.contains(&response["error"]["code"].as_str().unwrap_or("")) && method != "typingState" && !caller.preparing => {
                 Some(Pending::Record { request, caller, kind: read_kind(&method), response: response.clone() })
             }
             // Only an observation the caller receives becomes the window's last seen state: a poll does not.

@@ -225,11 +225,14 @@ fn dispatch(request: Value, gate: &foreground::Gate, fixed: &std::path::Path, st
     let record_request = request.clone();
     let method = request["method"].as_str().unwrap_or("").to_string();
     let generation = request["stopGeneration"].as_u64();
-    // Whether the request itself went out (not just a capability handshake or the typing question): if it did, and
-    // was written, the relay recorded it.
+    // Whether the relay may have recorded a refusal for this call: the request itself went out, or a relay from
+    // before `preparing` refused a read that prepared it (a current relay echoes the mark, leaving that refusal to
+    // this process; none records the typing question).
     let mut sent = false;
     let response = observation::execute_gated(request, gate, |r: Value, before_write: &dyn Fn() -> Option<Value>| {
-        if r["method"] != "handshake" && r["method"] != "typingState" { sent = true; }
+        let prepares = r["preparing"] == true;
+        let question = r["method"] == "typingState";
+        if !prepares { sent = true; }
         // Between the typing questions, the switch as the relay reads it for the action: a Stop since the action was
         // accepted (even one already lifted) ends the wait, as the action's own refusal.
         if r["method"] == "typingState" && let Some(accepted) = generation {
@@ -239,17 +242,27 @@ fn dispatch(request: Value, gate: &foreground::Gate, fixed: &std::path::Path, st
                 Err(e) => return Ok(record::stopped_refusal(Some(e))),
             }
         }
-        call(r, before_write)
+        let mut response = call(r, before_write);
+        if prepares && let Ok(reply) = &mut response {
+            let echoed = reply.as_object_mut().and_then(|o| o.remove("preparing")).is_some_and(|v| v == true);
+            if !echoed && !question && reply["ok"] == false && reply["result"]["notSent"] != true { sent = true; }
+        }
+        response
     })?;
     let written = sent && response["result"]["notSent"] != true;
     let local = match response["error"]["code"].as_str() {
         // The gates' refusals before anything was written; the helper's own (typing just before dispatch) went
         // through the relay, which recorded it.
         Some(code @ ("user_active" | "foreground_disabled")) if guarded && !written => Some(code),
-        // The typing question's answer that ended the wait (a Stop, a protected app): the action was never sent.
+        // The typing question's answer that ended the wait (a Stop, a protected app), or a Stop met by a read marked
+        // `preparing`: the action was never sent, and is recorded here as itself.
         Some(code) if guarded && !written && foreground::ENDS_TYPING_WAIT.contains(&code) => Some(code),
-        // A helper without a capability the request needs: refused here, before the request is sent.
+        // A helper without a capability the request needs: refused before the request is sent, and recorded here.
         Some(code @ ("feature_unsupported" | "background_only_unsupported")) if !sent && method != "handshake" => Some(code),
+        // A Stop or a protection met by a read that prepared the request: recorded here as the request, which a
+        // current relay leaves to this process (an older one recorded the read itself, and `sent` says so).
+        Some(code) if !sent && method != "handshake"
+            && (matches!(code, "computer_stopped" | "client_outdated") || record::PROTECTION_CODES.contains(&code)) => Some(code),
         _ => None,
     };
     if let Some(code) = local { record::Relay::new(fixed.to_path_buf()).refuse(record_request, code); }
@@ -427,6 +440,109 @@ mod tests {
         assert!(String::from_utf8(printed).unwrap().contains("/tmp/shot.png"));
         hand_over(&mut response.clone(), |_| false, &mut Vec::new(), |ok| confirmed = Some(ok)).unwrap();
         assert_eq!(confirmed, Some(false));
+    }
+
+    /// A click with --wait-for-window that a Stop then Resume invalidated: one record for one refusal, whether the
+    /// relay is current (it leaves the preparing read's refusal to the CLI) or from before `preparing` (it records it).
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_stopped_click_that_reads_windows_first_is_recorded_once_by_either_relay() {
+        for current in [true, false] {
+            let control = std::env::temp_dir().join(format!("shifu-prepared-{current}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&control);
+            let mut r = request(&args(&["click", "--app", "x", "--x", "1", "--y", "1", "--wait-for-window", "Done", "--timeout-ms", "100"]), "a").unwrap();
+            assert!(!attribute(&mut r, None, &control, &control));
+            record::stop_all(&control, std::time::SystemTime::now()).unwrap();
+            record::resume(&control, std::time::SystemTime::now(), |_| Ok(())).unwrap();
+            // With the typing question on, as outside tests (the person is not typing).
+            let gate = foreground::Gate { typing_wait: true, ..foreground::test_gate(foreground::Mode::WhenIdle, vec![f64::MAX]) };
+            let helper = |r: &Value| -> Result<Value, String> {
+                Ok(match r["method"].as_str().unwrap() {
+                    "handshake" => json!({"id":1,"ok":true,"result":{"supports":{"windows":{"offscreenDiscovery":true}}}}),
+                    "typingState" => json!({"id":1,"ok":true,"result":{"pid":45,"typing":false}}),
+                    other => panic!("{other} reached the helper"),
+                })
+            };
+            let mut relay = record::Relay::new(control.clone());
+            // The relay on main: knows no mark (it passes it on, and echoes nothing), refuses a request with a stale
+            // generation and records it (one it has no kind for as get-app-state).
+            let mut old_rows = Vec::new();
+            let mut methods = Vec::new();
+            let response = if current {
+                dispatch(r, &gate, &control, false, |r, _| { methods.push(r["method"].as_str().unwrap().to_string()); relay.handle(r, helper) }).unwrap()
+            } else {
+                dispatch(r, &gate, &control, false, |r, _| {
+                    methods.push(r["method"].as_str().unwrap().to_string());
+                    if r["stopGeneration"].as_u64().is_some_and(|g| g != record::read_control(&control).unwrap().generation) {
+                        old_rows.push(record::kind(r["method"].as_str().unwrap()).unwrap_or("get-app-state"));
+                        return Ok(record::stopped_refusal(None));
+                    }
+                    helper(&r)
+                }).unwrap()
+            };
+            // Either relay refuses the handshake, which carries the generation; only the current one leaves the row
+            // to the CLI (it echoes the mark), and the CLI never shows the echo.
+            assert_eq!(methods, ["handshake"], "current {current}");
+            assert!(response.get("preparing").is_none(), "{response}");
+            assert_eq!(response["error"]["code"], "computer_stopped", "{response}");
+            let rows: Vec<Value> = std::fs::read_dir(control.join("actions")).map(|days| days.flatten()
+                .filter(|e| e.path().extension().is_some_and(|x| x == "jsonl"))
+                .flat_map(|e| std::fs::read_to_string(e.path()).unwrap().lines().map(|l| serde_json::from_str(l).unwrap()).collect::<Vec<Value>>())
+                .collect()).unwrap_or_default();
+            assert_eq!(rows.len() + old_rows.len(), 1, "current {current}: {rows:?} {old_rows:?}");
+            if current { assert_eq!((rows[0]["kind"].as_str(), rows[0]["app"].as_str()), (Some("click"), Some("x"))); } else { assert!(rows.is_empty()); }
+            let _ = std::fs::remove_dir_all(&control);
+        }
+    }
+
+    /// A foreground click on a protected app that first lists the app's windows: the relay refuses that read with
+    /// the protection and leaves it to the CLI, which records the click once.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_protected_app_refusing_the_window_list_is_recorded_once_as_the_click() {
+      for current in [true, false] {
+        let control = std::env::temp_dir().join(format!("shifu-prepared-protected-{current}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&control);
+        std::fs::create_dir_all(&control).unwrap();
+        let mut r = request(&args(&["click", "--app", "com.1password.1password", "--x", "1", "--y", "1", "--restore-window",
+            "--wait-for-window", "Done", "--timeout-ms", "100"]), "a").unwrap();
+        assert!(!attribute(&mut r, None, &control, &control));
+        // Idle: admitted to the foreground, so no typing question.
+        let gate = foreground::Gate { typing_wait: true, ..foreground::test_gate(foreground::Mode::WhenIdle, vec![100.0]) };
+        let mut relay = record::Relay::new(control.clone());
+        let mut forwarded = Vec::new();
+        let mut helper = |f: &Value| {
+            forwarded.push(f["method"].as_str().unwrap().to_string());
+            Ok(match f["method"].as_str().unwrap() {
+                "handshake" => json!({"id":1,"ok":true,"result":{"supports":{"windows":{"offscreenDiscovery":true},"input":{"foregroundRestore":true}}}}),
+                "listWindows" => json!({"id":1,"ok":false,"error":{"code":"app_blocked","message":"blocked"}}),
+                other => panic!("{other} was sent"),
+            })
+        };
+        // The relay on main records a protection refusal of a read itself (as list-windows) and echoes no mark.
+        let mut old_rows = 0;
+        let response = if current {
+            dispatch(r, &gate, &control, false, |r, _| relay.handle(r, &mut helper)).unwrap()
+        } else {
+            dispatch(r, &gate, &control, false, |r, _| {
+                let reply = helper(&r);
+                if reply.as_ref().is_ok_and(|v: &Value| v["error"]["code"] == "app_blocked") { old_rows += 1; }
+                reply
+            }).unwrap()
+        };
+        assert_eq!(forwarded, ["handshake", "listWindows"]);
+        assert_eq!(response["error"]["code"], "app_blocked", "{response}");
+        let rows: Vec<Value> = std::fs::read_dir(control.join("actions")).map(|days| days.flatten()
+            .filter(|e| e.path().extension().is_some_and(|x| x == "jsonl"))
+            .flat_map(|e| std::fs::read_to_string(e.path()).unwrap().lines().map(|l| serde_json::from_str(l).unwrap()).collect::<Vec<Value>>())
+            .collect()).unwrap_or_default();
+        assert_eq!(rows.len() + old_rows, 1, "current {current}: {rows:?}");
+        if current {
+            assert_eq!((rows[0]["kind"].as_str(), rows[0]["app"].as_str(), rows[0]["error"]["code"].as_str()),
+                (Some("click"), Some("com.1password.1password"), Some("app_blocked")));
+        }
+        let _ = std::fs::remove_dir_all(&control);
+      }
     }
 
     #[cfg(target_os = "macos")]
