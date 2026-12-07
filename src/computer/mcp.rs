@@ -26,6 +26,9 @@ fn batchable(params: &Value) -> bool {
         .iter().any(|key| params["arguments"].get(*key).is_some_and(|v| !v.is_null() && *v != false));
     BATCHABLE.contains(&params["name"].as_str().unwrap_or("")) && !foreground
 }
+/// How long a call waits for its reply to be written before telling the relay it was not delivered; under the
+/// relay's own wait for that answer (`runtime::ACK_TIMEOUT`, 5 s).
+const ACK_WAIT: std::time::Duration = std::time::Duration::from_secs(4);
 /// One incoming message at most; a longer line is answered with a parse error and skipped.
 const MAX_LINE: usize = 8 * 1024 * 1024;
 /// Messages waiting behind a running call; more are refused (-32000) so a pipelining client cannot exhaust memory.
@@ -61,6 +64,7 @@ const WINDOW_ID: Param = p("window_id", "--window-id", Kind::Integer, "Window ID
 const WINDOW_INDEX: Param = p("window_index", "--window-index", Kind::Integer, "Window position in list_windows order; instead of window_id.");
 const BACKGROUND_ONLY: Param = p("background_only", "--background-only", Kind::Flag, "Strict no-interruption mode: only reads and set_value on text fields are allowed; anything else is refused before it runs. Use it when the person asked not to be interrupted, and do not drop it to get around a refusal.");
 const ELEMENT_INDEX: Param = p("element_index", "--element-index", Kind::Integer, "Element index from the latest observation's treeText; pass that observation's snapshot.id as snapshot_id. Indexes go stale after the window changes: observe again rather than guess.");
+const CAPTURE_ID: Param = p("capture_id", "--capture-id", Kind::Text, "For a coordinate action: result.snapshot.captureId of the screenshot the point was read from. Good once, within 60 s; if the window moved or something now covers the point, nothing is sent (stale_capture).");
 const SNAPSHOT_ID: Param = p("snapshot_id", "--snapshot-id", Kind::Text, "Required with any element index: result.snapshot.id of the observation the index was read from. The helper refuses (observe_first) unless that is still its latest snapshot of the window.");
 const X: Param = p("x", "--x", Kind::Number, "Window-local x in points (screenshot pixels divided by scaleX).");
 const Y: Param = p("y", "--y", Kind::Number, "Window-local y in points (screenshot pixels divided by scaleY).");
@@ -215,7 +219,7 @@ fn tools() -> Vec<Tool> {
             vec![&APP, &MATCH, &ROLE, &WITHIN, &ANCESTORS, &LIMIT, &FOREGROUND_FALLBACK], app_only,
             "Read one window: its accessibility tree (treeText, one line per element with its index) and a screenshot, returned as an image. Filters narrow the tree and keep indexes; waits observe again until a condition holds. Read the window before acting and use the indexes it returns."),
         tool("click", Some("click"), false, true,
-            vec![&APP, &ELEMENT_INDEX, &X, &Y,
+            vec![&APP, &ELEMENT_INDEX, &X, &Y, &CAPTURE_ID,
                 const { &p("mouse_button", "--mouse-button", Kind::OneOf(&["left", "right", "middle"]), "Mouse button; default left. right on an element opens its menu.") },
                 const { &p("click_count", "--click-count", Kind::Integer, "1 to 3; default 1.") },
                 const { &p("modifiers", "--modifiers", Kind::Text, "Modifier keys held during the click, e.g. cmd or cmd+shift.") }],
@@ -234,7 +238,7 @@ fn tools() -> Vec<Tool> {
         tool("hotkey", Some("hotkey"), false, true, vec![&APP, &KEY], &["app", "key"],
             "Press a keyboard shortcut in the window, e.g. CmdOrCtrl+A."),
         tool("scroll", Some("scroll"), false, true,
-            vec![&APP, &ELEMENT_INDEX, &X, &Y,
+            vec![&APP, &ELEMENT_INDEX, &X, &Y, &CAPTURE_ID,
                 const { &p("direction", "--direction", Kind::OneOf(&["up", "down", "left", "right"]), "Scroll direction.") },
                 const { &p("pages", "--pages", Kind::Number, "How many pages to scroll; default 1.") }],
             &["app", "direction"],
@@ -246,7 +250,7 @@ fn tools() -> Vec<Tool> {
                 const { &p("from_x", "--from-x", Kind::Number, "Window-local start x in points.") },
                 const { &p("from_y", "--from-y", Kind::Number, "Window-local start y in points.") },
                 const { &p("to_x", "--to-x", Kind::Number, "Window-local end x in points.") },
-                const { &p("to_y", "--to-y", Kind::Number, "Window-local end y in points.") }],
+                const { &p("to_y", "--to-y", Kind::Number, "Window-local end y in points.") }, &CAPTURE_ID],
             app_only,
             "Drag from one element to another, or between two window-local points. The window must be on screen."),
         tool("perform_secondary_action", Some("perform-secondary-action"), false, true,
@@ -299,26 +303,45 @@ pub struct Backend<'a> {
     pub dispatch: Box<Dispatch<'a>>,
 }
 
-/// One request through the stop switch, the record and the gate, given the gate and the relay call.
-pub type Dispatch<'a> = dyn Fn(Value, &Gate, &mut dyn FnMut(Value, &dyn Fn() -> Option<Value>) -> Result<Value, String>) -> Result<Value, String> + 'a;
+/// One request through the stop switch, the record and the gate, given the switch as the call was accepted
+/// (`Accept`; null: read it now), the gate and the relay call.
+pub type Dispatch<'a> = dyn Fn(Value, &Value, &Gate, &mut dyn FnMut(Value, &dyn Fn() -> Option<Value>) -> Result<Value, String>) -> Result<Value, String> + 'a;
+
+/// Reads the stop switch for a tool call being accepted: `{"stopped","stoppedAt","generation"}`, `{"error"}` when
+/// it cannot be read (treated as stopped), or null where there is no switch (tests).
+pub type Accept = dyn Fn() -> Value + Send + Sync;
 
 /// `computer::dispatch` for this connection: the stop switch read when each call starts, the conversation for the
 /// record, and a relay from an older Shifu replaced first (`ensure`), unless the call is refused as stopped.
 #[cfg(target_os = "macos")]
 pub fn record_dispatch<'a>(fixed: std::path::PathBuf, shifu_id: Option<String>, ensure: Box<dyn Fn() -> Result<(), String> + 'a>) -> Box<Dispatch<'a>> {
     use super::record;
-    Box::new(move |mut request, gate, call| {
-        let start = record::read_control(&fixed);
+    Box::new(move |mut request, accepted, gate, call| {
+        // The switch as it was when the call was accepted, for every request it sends (the handshake included).
+        let start = match accepted {
+            Value::Null => record::read_control(&fixed),
+            v if v["error"].is_string() => Err(v["error"].as_str().unwrap_or("").to_string()),
+            v => Ok(record::Control { stopped: v["stopped"] == true, stopped_at: v["stoppedAt"].clone(), generation: v["generation"].as_u64().unwrap_or(0) }),
+        };
         let stopped = super::attribute_with(&mut request, shifu_id.as_deref(), &crate::agent::shifu_home(), start);
         if !(stopped && record::guarded(request["method"].as_str().unwrap_or(""), &request["params"])) { ensure()?; }
         super::dispatch(request, gate, &fixed, stopped, |r: Value, before_write: &dyn Fn() -> Option<Value>| call(r, before_write))
     })
 }
 
+/// The stop switch read now, as `Accept` wants it.
+#[cfg(target_os = "macos")]
+pub fn read_accept(fixed: std::path::PathBuf) -> Arc<Accept> {
+    Arc::new(move || match super::record::read_control(&fixed) {
+        Ok(c) => json!({"stopped":c.stopped,"stoppedAt":c.stopped_at,"generation":c.generation}),
+        Err(e) => json!({"error":e}),
+    })
+}
+
 /// `execute_gated` alone, without the record (tests).
 #[cfg(test)]
 fn plain_dispatch<'a>() -> Box<Dispatch<'a>> {
-    Box::new(|request, gate, call| super::observation::execute_gated(request, gate, |r: Value, before_write: &dyn Fn() -> Option<Value>| call(r, before_write)))
+    Box::new(|request, _, gate, call| super::observation::execute_gated(request, gate, |r: Value, before_write: &dyn Fn() -> Option<Value>| call(r, before_write)))
 }
 
 pub struct Server<'a> {
@@ -340,6 +363,13 @@ pub struct Server<'a> {
     shared: Arc<Mutex<Shared>>,
     /// The request being handled.
     current: Option<String>,
+    /// Reads the stop switch when a tool call is accepted (`Accept`).
+    pub accept: Arc<Accept>,
+    /// The switch as the call being handled was accepted: every request it sends carries it.
+    accepted: Value,
+    /// Whether the relay may keep the screenshot of the call just handled: decided by `call_tool`, confirmed to the
+    /// relay (`Backend::acknowledge`) only once the reply carrying it has been written and flushed.
+    pending_ack: Option<bool>,
 }
 
 /// Requests read but not answered yet, the ones among them the client cancelled (`notifications/cancelled`), and
@@ -354,6 +384,8 @@ struct Shared {
     batches: bool,
     /// Messages read and not handled yet; past `MAX_QUEUED` the reader refuses requests instead of queueing them.
     queued: usize,
+    /// The stop switch as it was when each pending tool call was accepted (`Server::accept`), by request key.
+    accepted: std::collections::HashMap<String, Value>,
 }
 
 impl Shared {
@@ -407,9 +439,12 @@ fn parse(line: &[u8]) -> Option<Result<Value, String>> {
 /// Replies on their way to the writer thread. Sending never blocks; past `limit` bytes not yet written (a client not
 /// reading its output) the connection is closed instead of growing without bound: nothing more goes to the helper,
 /// and further replies are dropped.
+/// A reply for the writer, with where to say whether it was written and flushed.
+type Outgoing = (String, Option<std::sync::mpsc::Sender<bool>>);
+
 #[derive(Clone)]
 struct Outbox {
-    sender: std::sync::mpsc::Sender<String>,
+    sender: std::sync::mpsc::Sender<Outgoing>,
     pending: Arc<std::sync::atomic::AtomicUsize>,
     limit: usize,
     shared: Arc<Mutex<Shared>>,
@@ -419,29 +454,42 @@ struct Outbox {
 }
 
 impl Outbox {
-    fn new(shared: Arc<Mutex<Shared>>, limit: usize) -> (Self, std::sync::mpsc::Receiver<String>) {
+    fn new(shared: Arc<Mutex<Shared>>, limit: usize) -> (Self, std::sync::mpsc::Receiver<Outgoing>) {
         let (sender, receiver) = std::sync::mpsc::channel();
         (Self { sender, pending: Arc::default(), limit, shared, overflowed: Arc::default() }, receiver)
     }
 
-    fn send(&self, reply: &Value) {
+    fn send(&self, reply: &Value) { self.queue(reply, None); }
+
+    /// Sends a reply and gives a receiver that says whether the writer wrote and flushed it (false at once when it
+    /// did not fit; disconnected when the writer stopped before reaching it).
+    fn send_tracked(&self, reply: &Value) -> std::sync::mpsc::Receiver<bool> {
+        let (done, written) = std::sync::mpsc::channel();
+        self.queue(reply, Some(done));
+        written
+    }
+
+    fn queue(&self, reply: &Value, done: Option<std::sync::mpsc::Sender<bool>>) {
         use std::sync::atomic::Ordering;
-        if self.overflowed.load(Ordering::SeqCst) { return; }
+        let refuse = |done: Option<std::sync::mpsc::Sender<bool>>| if let Some(done) = done { let _ = done.send(false); };
+        if self.overflowed.load(Ordering::SeqCst) { return refuse(done); }
         let text = serde_json::to_string(reply).unwrap_or_else(|e| error(Value::Null, -32603, e.to_string()).to_string());
         if self.pending.fetch_add(text.len(), Ordering::SeqCst) + text.len() > self.limit {
             self.pending.fetch_sub(text.len(), Ordering::SeqCst);
             self.overflowed.store(true, Ordering::SeqCst);
             lock(&self.shared).closed = true;
-            return;
+            return refuse(done);
         }
-        if self.sender.send(text).is_err() { lock(&self.shared).closed = true; }
+        if self.sender.send((text, done)).is_err() { lock(&self.shared).closed = true; }
     }
 }
 
 /// Writes replies as they come; a client gone from the other end of the output counts as closed.
-fn write_replies(replies: std::sync::mpsc::Receiver<String>, pending: Arc<std::sync::atomic::AtomicUsize>, mut output: impl Write, shared: Arc<Mutex<Shared>>) -> std::io::Result<()> {
-    for text in replies {
-        if let Err(e) = writeln!(output, "{text}").and_then(|()| output.flush()) {
+fn write_replies(replies: std::sync::mpsc::Receiver<Outgoing>, pending: Arc<std::sync::atomic::AtomicUsize>, mut output: impl Write, shared: Arc<Mutex<Shared>>) -> std::io::Result<()> {
+    for (text, done) in replies {
+        let written = writeln!(output, "{text}").and_then(|()| output.flush());
+        if let Some(done) = done { let _ = done.send(written.is_ok()); }
+        if let Err(e) = written {
             lock(&shared).closed = true;
             return Err(e);
         }
@@ -453,7 +501,8 @@ fn write_replies(replies: std::sync::mpsc::Receiver<String>, pending: Arc<std::s
 /// Reads messages into `lines` until the input ends, then marks the connection closed: from then on nothing more
 /// is sent to the helper, so an action the client abandoned cannot happen later. Its own replies (pings, busy) go to
 /// the writer thread, so a client not reading its output cannot keep this thread from seeing a cancellation.
-fn read_messages(mut input: impl BufRead, lines: std::sync::mpsc::Sender<Incoming>, shared: Arc<Mutex<Shared>>, replies: Outbox) -> std::io::Result<()> {
+fn read_messages(mut input: impl BufRead, lines: std::sync::mpsc::Sender<Incoming>, shared: Arc<Mutex<Shared>>, replies: Outbox,
+    accept: Arc<Accept>) -> std::io::Result<()> {
     let send = |reply: Value| replies.send(&reply);
     let result = (|| loop {
         let mut line = Vec::new();
@@ -477,6 +526,10 @@ fn read_messages(mut input: impl BufRead, lines: std::sync::mpsc::Sender<Incomin
             };
             if let Ok(message) = &message {
                 if let Some(reply) = ping_reply(message) { send(reply); continue; }
+                // A tool call is bound to the stop switch as it is now, when it is accepted: a Stop (even one
+                // followed by a Resume) while it waits behind another call cancels it.
+                let calls: Vec<String> = members(message).into_iter().filter(|m| m["method"] == "tools/call").filter_map(request_key).collect();
+                let control = (!calls.is_empty()).then(|| accept());
                 let mut state = lock(&shared);
                 if state.queued >= MAX_QUEUED {
                     if message.is_array() && !state.batches {
@@ -498,7 +551,10 @@ fn read_messages(mut input: impl BufRead, lines: std::sync::mpsc::Sender<Incomin
                     }
                     continue;
                 }
-                if state.batches || !message.is_array() { state.register(message); }
+                if state.batches || !message.is_array() {
+                    state.register(message);
+                    if let Some(control) = control { for key in calls { state.accepted.insert(key, control.clone()); } }
+                }
             }
             lock(&shared).queued += 1;
             Incoming::Message(message)
@@ -516,7 +572,8 @@ fn error(id: Value, code: i64, message: impl Into<String>) -> Value {
 impl<'a> Server<'a> {
     pub fn new(session: String, backend: Backend<'a>) -> Self {
         Self { base_session: session.clone(), session, rotations: 0, dispatched: false, batch_budget: MAX_PENDING_OUTPUT, output_budget: MAX_PENDING_OUTPUT,
-            backend, tools: tools(), shared: Arc::default(), current: None }
+            backend, tools: tools(), shared: Arc::default(), current: None,
+            accept: Arc::new(|| Value::Null), accepted: Value::Null, pending_ack: None }
     }
 
     /// Moves the connection to a fresh helper session. The helper keeps element snapshots per session, so after a
@@ -539,7 +596,8 @@ impl<'a> Server<'a> {
         let writer = std::thread::spawn(move || write_replies(outgoing, pending, output, shared));
         let (sender, receiver) = std::sync::mpsc::channel();
         let (shared, reader_replies) = (self.shared.clone(), replies.clone());
-        let reader = std::thread::spawn(move || read_messages(input, sender, shared, reader_replies));
+        let accept = self.accept.clone();
+        let reader = std::thread::spawn(move || read_messages(input, sender, shared, reader_replies, accept));
         loop {
             // Past the output budget the connection ends here, without waiting for the reader (blocked on input)
             // or the writer (blocked on a client that does not read): `run` returns and the process exits.
@@ -555,7 +613,18 @@ impl<'a> Server<'a> {
                     self.handle_parsed(message)
                 }
             };
-            if let Some(reply) = reply { replies.send(&reply); }
+            match (reply, self.pending_ack.take()) {
+                // The relay keeps the screenshot only once the reply carrying it is written and flushed. Its own
+                // wait for this answer is a few seconds; a writer slower than that counts as not delivered.
+                (Some(reply), Some(true)) => {
+                    let written = replies.send_tracked(&reply).recv_timeout(ACK_WAIT).unwrap_or(false);
+                    (self.backend.acknowledge)(written);
+                }
+                (reply, ack) => {
+                    if ack.is_some() { (self.backend.acknowledge)(false); }
+                    if let Some(reply) = reply { replies.send(&reply); }
+                }
+            }
         }
         if overflowed.load(std::sync::atomic::Ordering::SeqCst) { return Err(over_budget()); }
         drop(replies);
@@ -571,7 +640,10 @@ impl<'a> Server<'a> {
             let mut state = lock(&self.shared);
             if state.batches || !message.is_array() { state.register(message); }
         }
-        self.handle_parsed(message)
+        let reply = self.handle_parsed(message);
+        // No writer here: a reply returned counts as delivered.
+        if let Some(ack) = self.pending_ack.take() { (self.backend.acknowledge)(ack && reply.is_some()); }
+        reply
     }
 
     /// The reply to one parsed message or batch, already registered.
@@ -589,7 +661,7 @@ impl<'a> Server<'a> {
             // batch may hold only calls that change nothing on screen; any other tool refuses the batch before it runs.
             Value::Array(batch) if batch.iter().any(|m| m["method"] == "tools/call" && !batchable(&m["params"])) => {
                 let mut shared = lock(&self.shared);
-                for key in batch.iter().filter_map(request_key) { shared.pending.remove(&key); shared.cancelled.remove(&key); }
+                for key in batch.iter().filter_map(request_key) { shared.pending.remove(&key); shared.cancelled.remove(&key); shared.accepted.remove(&key); }
                 Some(error(Value::Null, -32600, format!("a batch may only call {}, and none that may take the foreground (restore_window, keep_foreground, foreground_fallback); send the rest one at a time", BATCHABLE.join(", "))))
             }
             // Answer each request in one array, in order.
@@ -603,11 +675,15 @@ impl<'a> Server<'a> {
                             let mut shared = lock(&self.shared);
                             shared.pending.remove(&key);
                             shared.cancelled.remove(&key);
+                            shared.accepted.remove(&key);
                             replies.push(error(member["id"].clone(), -32000, "not run: the batch's replies are over the output budget"));
                         }
                         continue;
                     }
-                    let Some(reply) = self.handle_message(member) else { continue };
+                    let reply = self.handle_message(member);
+                    // The next member's request ends this one's wait at the relay: a batch keeps no screenshots.
+                    if self.pending_ack.take().is_some() { (self.backend.acknowledge)(false); }
+                    let Some(reply) = reply else { continue };
                     let size = serde_json::to_string(&reply).map_or(0, |t| t.len());
                     if used + size > self.batch_budget {
                         over = true;
@@ -634,6 +710,7 @@ impl<'a> Server<'a> {
         let cancelled = {
             let mut shared = lock(&self.shared);
             shared.pending.remove(&key);
+            shared.accepted.remove(&key);
             shared.cancelled.remove(&key)
         };
         if !cancelled { return reply; }
@@ -660,6 +737,9 @@ impl<'a> Server<'a> {
         if key.is_some_and(|key| lock(&self.shared).cancelled.contains(key)) { return None; }
         let params = object.get("params").cloned().unwrap_or(Value::Null);
         self.current = key.map(str::to_string);
+        // As accepted by the reader; a call handled without it (tests) reads the switch now.
+        let accepted = key.and_then(|key| lock(&self.shared).accepted.remove(key));
+        self.accepted = match accepted { Some(state) => state, None if method == "tools/call" => (self.accept)(), None => Value::Null };
         let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.dispatch(method, &params)));
         self.current = None;
         Some(match outcome {
@@ -751,12 +831,14 @@ impl<'a> Server<'a> {
         // window before checking its target, even when it then fails). Unless the client gets that snapshot now,
         // in full, the session moves on so no index it holds can resolve against a tree it never saw.
         if window_tool && self.dispatched && !response["result"]["snapshot"]["treeText"].is_string() { self.rotate(); }
+        // What the relay waits to have confirmed (`runtime::deliver`): a reply with a screenshot, or an action's.
+        let confirm = !response["result"]["screenshot"]["data"].is_null() || response["result"]["action"].is_object();
         let saved = (self.backend.persist)(&mut response);
         let image = inline_screenshot(&mut response);
         // The relay keeps the screenshot in its record only if the client gets it: not when it was withheld, could
-        // not be saved, or the call was cancelled (its reply is dropped).
-        let delivered = saved && !withheld && !lock(&self.shared).stopped(self.current.as_deref());
-        (self.backend.acknowledge)(delivered);
+        // not be saved, or the call was cancelled (its reply is dropped); otherwise once the reply is written.
+        let deliverable = saved && !withheld && !lock(&self.shared).stopped(self.current.as_deref());
+        if confirm && deliverable { self.pending_ack = Some(true); } else { (self.backend.acknowledge)(false); }
         json_result(&response, image.into_iter().collect())
     }
 
@@ -767,14 +849,14 @@ impl<'a> Server<'a> {
         // A cancelled call or a closed connection stops waiting for the person, so what is queued behind goes ahead.
         let (shared, key) = (self.shared.clone(), self.current.clone());
         gate.stop = Box::new(move || lock(&shared).stopped(key.as_deref()));
-        let (shared, key, call, dispatched, dispatch) = (&self.shared, self.current.clone(), &mut self.backend.call, &mut self.dispatched, &self.backend.dispatch);
+        let (shared, key, call, dispatched, dispatch, accepted) = (&self.shared, self.current.clone(), &mut self.backend.call, &mut self.dispatched, &self.backend.dispatch, &self.accepted);
         let mut guarded = |request: Value, before_write: &dyn Fn() -> Option<Value>| {
             if lock(shared).stopped(key.as_deref()) { return Ok(super::observation::not_sent()); }
             if request["method"] != "handshake" { *dispatched = true; }
             let stopped = || lock(shared).stopped(key.as_deref());
             call(request, &|| if stopped() { Some(super::observation::not_sent()) } else { before_write() })
         };
-        dispatch(request, &gate, &mut guarded).map_err(|e| failure("call_failed", &e))
+        dispatch(request, accepted, &gate, &mut guarded).map_err(|e| failure("call_failed", &e))
     }
 }
 
@@ -886,6 +968,7 @@ pub fn run(args: &[String]) -> Result<(), String> {
         dispatch: record_dispatch(super::record::fixed_dir()?, std::env::var("SHIFU_ID").ok(), Box::new(runtime::ensure_current_relay)),
     };
     let mut server = Server::new(session, backend);
+    server.accept = read_accept(super::record::fixed_dir()?);
     server.serve(std::io::BufReader::new(std::io::stdin()), std::io::stdout()).map_err(|e| e.to_string())
 }
 
@@ -1428,6 +1511,109 @@ mod tests {
         s.backend.persist = Box::new(|_| false);
         call(&mut s, 3, "get_window_state", json!({"app":"x","window_id":42}));
         assert_eq!(*acks.borrow(), vec![true, false, false]);
+    }
+
+    /// What the relay is told about one get_window_state reply with a screenshot, served to `output` with this
+    /// output budget while the client keeps its input open until the answer is given.
+    fn acks_when_served(output: impl Write + Send + 'static, budget: usize) -> Vec<bool> {
+        let shot = encode_base64(&[7u8; 2000]);
+        let mut s = server(Rc::default(), move |r| supports_everything(r).unwrap_or_else(|| json!({"id":1,"ok":true,"result":{
+            "snapshot":{"id":"x","window":{"id":42},"treeText":"0 text"},"screenshot":{"format":"png","data":shot}}})), temp("ack-serve"));
+        s.output_budget = budget;
+        let acks: Rc<RefCell<Vec<bool>>> = Rc::default();
+        let answered = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (seen, told) = (acks.clone(), answered.clone());
+        s.backend.acknowledge = Box::new(move |ok| { seen.borrow_mut().push(ok); told.store(true, std::sync::atomic::Ordering::SeqCst); });
+        let line = format!("{}\n", json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"get_window_state","arguments":{"app":"x","window_id":42}}}));
+        let input = std::io::BufReader::new(EndsWhen { data: std::io::Cursor::new(line.into_bytes()), done: move || answered.load(std::sync::atomic::Ordering::SeqCst) });
+        let _ = s.serve(input, output);
+        acks.take()
+    }
+
+    struct BrokenPipe;
+    impl Write for BrokenPipe {
+        fn write(&mut self, _: &[u8]) -> std::io::Result<usize> { Err(std::io::ErrorKind::BrokenPipe.into()) }
+        fn flush(&mut self) -> std::io::Result<()> { Ok(()) }
+    }
+
+    #[test]
+    fn the_relay_is_told_a_screenshot_was_delivered_only_once_its_reply_is_written() {
+        assert_eq!(acks_when_served(Sink::default(), MAX_PENDING_OUTPUT), vec![true]);
+        // The client closed its output: the writer fails, so the relay keeps nothing.
+        assert_eq!(acks_when_served(BrokenPipe, MAX_PENDING_OUTPUT), vec![false]);
+        // The reply does not fit the output budget: nothing is kept either.
+        assert_eq!(acks_when_served(Sink::default(), 500), vec![false]);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_click_queued_before_a_stop_does_not_run_after_the_resume() {
+        use super::super::record;
+        let control = temp("stop-resume");
+        std::fs::create_dir_all(&control).unwrap();
+        let relay = Rc::new(RefCell::new(record::Relay::new(control.clone())));
+        let forwarded: Rc<RefCell<Vec<String>>> = Rc::default();
+        let shared: Arc<Mutex<Shared>> = Arc::default();
+        let (to_helper, seen, queued) = (relay.clone(), forwarded.clone(), shared.clone());
+        let switch = control.clone();
+        let backend = Backend {
+            // The real relay's record and stop check in front of a fake helper.
+            call: Box::new(move |r, before_write| {
+                if let Some(stopped) = before_write() { return Ok(stopped); }
+                to_helper.borrow_mut().handle(r, |f| {
+                    seen.borrow_mut().push(f["method"].as_str().unwrap_or("").to_string());
+                    Ok(supports_everything(f).unwrap_or(json!({"id":1,"ok":true,"result":{"action":{"targetWindowId":42}}})))
+                })
+            }),
+            // The paste waits for the person; meanwhile, with the click already accepted (the paste's own entry is
+            // taken when it starts), they Stop and Resume.
+            gate: Box::new(move || {
+                let mut gate = foreground::test_gate(Mode::WhenIdle, vec![100.0]);
+                let (queued, switch) = (queued.clone(), switch.clone());
+                let once = std::cell::Cell::new(false);
+                gate.person_idle = Box::new(move || {
+                    if !once.replace(true) {
+                        let until = std::time::Instant::now() + std::time::Duration::from_secs(5);
+                        while lock(&queued).accepted.is_empty() && std::time::Instant::now() < until { std::thread::sleep(std::time::Duration::from_millis(5)); }
+                        record::stop_all(&switch, std::time::SystemTime::now()).unwrap();
+                        record::resume(&switch, std::time::SystemTime::now(), |_| Ok(())).unwrap();
+                    }
+                    Some(100.0)
+                });
+                Ok(gate)
+            }),
+            persist: Box::new(|_| true),
+            acknowledge: Box::new(|_| {}),
+            doctor: Box::new(|| Ok(json!({}))),
+            dispatch: record_dispatch(control.clone(), None, Box::new(|| Ok(()))),
+        };
+        let mut s = Server::new("mcp-test".into(), backend);
+        s.shared = shared;
+        s.accept = read_accept(control.clone());
+        let messages = [
+            json!({"jsonrpc":"2.0","id":"paste","method":"tools/call","params":{"name":"paste_text","arguments":{"app":"x","text":"hi","no_screenshot":true}}}),
+            json!({"jsonrpc":"2.0","id":"click","method":"tools/call","params":{"name":"click","arguments":{"app":"x","x":5,"y":5,"no_screenshot":true}}}),
+        ];
+        let out = Sink::default();
+        s.serve(open_until(&messages, &out, 2), out.clone()).unwrap();
+        assert!(!forwarded.borrow().iter().any(|m| m == "click" || m == "pasteText"), "nothing accepted before the Stop ran: {:?}", forwarded.borrow());
+        let replies = out.replies();
+        let click = replies.iter().find(|r| r["id"] == "click").unwrap();
+        assert_eq!(body(&click["result"])["error"]["code"], "computer_stopped", "{click}");
+        let _ = std::fs::remove_dir_all(&control);
+    }
+
+    #[test]
+    fn coordinate_actions_take_the_screenshots_capture_id_as_the_cli_does() {
+        let log: Rc<RefCell<Vec<Value>>> = Rc::default();
+        let mut s = server(log.clone(), |r| supports_everything(r).map(|mut h| { h["result"]["supports"]["actions"]["captureId"] = json!(true); h })
+            .unwrap_or(json!({"id":1,"ok":true,"result":{"action":{"targetWindowId":42}}})), temp("capture"));
+        for tool in ["click", "scroll", "drag"] {
+            let schema = s.tools.iter().find(|t| t.name == tool).unwrap().schema();
+            assert!(schema["properties"]["capture_id"].is_object(), "{tool}");
+        }
+        call(&mut s, 1, "click", json!({"app":"x","window_id":42,"x":5,"y":5,"capture_id":"cap_1","no_screenshot":true}));
+        assert_eq!(log.borrow().iter().find(|r| r["method"] == "click").unwrap()["params"]["captureId"], "cap_1");
     }
 
     #[test]
@@ -2032,8 +2218,8 @@ mod tests {
     fn read_alone(input: String, shared: &Arc<Mutex<Shared>>) -> (Vec<Value>, usize) {
         let (sender, receiver) = std::sync::mpsc::channel();
         let (replies, written) = Outbox::new(shared.clone(), MAX_PENDING_OUTPUT);
-        read_messages(std::io::Cursor::new(input.into_bytes()), sender, shared.clone(), replies).unwrap();
-        (written.try_iter().map(|t| serde_json::from_str(&t).unwrap()).collect(), receiver.try_iter().count())
+        read_messages(std::io::Cursor::new(input.into_bytes()), sender, shared.clone(), replies, Arc::new(|| Value::Null)).unwrap();
+        (written.try_iter().map(|(t, _)| serde_json::from_str(&t).unwrap()).collect(), receiver.try_iter().count())
     }
 
     #[test]
@@ -2044,9 +2230,9 @@ mod tests {
         let pings: String = (0..50).map(|i| format!("{}\n", json!({"jsonrpc":"2.0","id":i,"method":"ping"}))).collect();
         let (sender, _receiver) = std::sync::mpsc::channel();
         // The reader goes through all of it without blocking, and the connection is closed.
-        read_messages(std::io::Cursor::new(pings.into_bytes()), sender, shared.clone(), replies.clone()).unwrap();
+        read_messages(std::io::Cursor::new(pings.into_bytes()), sender, shared.clone(), replies.clone(), Arc::new(|| Value::Null)).unwrap();
         assert!(lock(&shared).closed);
-        let held: Vec<String> = written.try_iter().collect();
+        let held: Vec<String> = written.try_iter().map(|(t, _)| t).collect();
         assert!(!held.is_empty() && held.iter().map(String::len).sum::<usize>() <= 100, "{held:?}");
         assert_eq!(replies.pending.load(std::sync::atomic::Ordering::SeqCst), held.iter().map(String::len).sum::<usize>());
     }
