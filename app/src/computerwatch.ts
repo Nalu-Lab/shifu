@@ -120,6 +120,10 @@ export class ComputerWatch {
   private resumed = false;
   /** Rows by action id, kept between renders so their screenshots stay loaded and new ones can be told apart. */
   private rows = new Map<string, HTMLElement>();
+  /** How many steps each conversation's group shows, once "earlier steps" was pressed; forgotten on close. */
+  private shownPerGroup = new Map<string, number>();
+  /** Raised by each zoom and by closing: a screenshot that loads after either is not shown. */
+  private zoomSeq = 0;
   private rendered = false;
   private shots = new Map<string, Promise<string>>();
   private shotObserver: IntersectionObserver | null = null;
@@ -329,6 +333,9 @@ export class ComputerWatch {
     for (const url of this.shots.values()) void url.then((u) => u && URL.revokeObjectURL(u));
     this.shots.clear();
     this.rows.clear();
+    this.shownPerGroup.clear();
+    this.zoomSeq++;
+    this.zoomedFrom = null;
     this.timeline.replaceChildren();
     this.chip.setAttribute("aria-expanded", "false");
     if (hadFocus && !this.chip.hidden) this.chip.focus({ preventScroll: true });
@@ -411,7 +418,9 @@ export class ComputerWatch {
         el("span", "watch-group-count", String(group.actions.length)));
       head.title = group.conversation;
       const list = el("ol", "watch-items");
-      for (const action of group.actions.slice(0, PER_GROUP)) {
+      // Thirty at first; each press of "earlier steps" adds thirty more, so a long record is built only as it is read.
+      const shown = this.shownPerGroup.get(group.conversation) ?? PER_GROUP;
+      for (const action of group.actions.slice(0, shown)) {
         seen.add(action.id);
         let row = this.rows.get(action.id);
         if (!row) {
@@ -422,9 +431,24 @@ export class ComputerWatch {
         list.append(row);
       }
       box.append(head, list);
-      if (group.actions.length > PER_GROUP) {
-        const rest = group.actions.length - PER_GROUP;
-        box.append(el("div", "watch-more", tr(`还有 ${rest} 步更早的`, `${rest} earlier ${rest === 1 ? "step" : "steps"}`)));
+      if (group.actions.length > shown) {
+        const rest = group.actions.length - shown;
+        const next = Math.min(rest, PER_GROUP);
+        const more = el("button", "watch-more", rest > next
+          ? tr(`显示更早的 ${next} 步（还有 ${rest} 步）`, `Show ${next} earlier steps (${rest} in all)`)
+          : tr(`显示更早的 ${rest} 步`, `Show ${rest} earlier ${rest === 1 ? "step" : "steps"}`));
+        more.type = "button";
+        more.addEventListener("click", () => {
+          this.shownPerGroup.set(group.conversation, shown + PER_GROUP);
+          // Older steps are not new arrivals: no arrival animation for them.
+          this.rendered = false;
+          this.renderTimeline();
+          // The keyboard stays in the group, on the first step just shown.
+          const first = group.actions[shown];
+          const row = first && this.rows.get(first.id);
+          if (row) { row.tabIndex = -1; row.focus({ preventScroll: true }); }
+        });
+        box.append(more);
       }
       return box;
     });
@@ -526,8 +550,11 @@ export class ComputerWatch {
   }
 
   private async zoom(name: string, caption: string): Promise<void> {
+    const seq = ++this.zoomSeq;
     try {
       const url = await this.shotUrl(name);
+      // The panel closed (or another screenshot was asked for) while this one loaded.
+      if (seq !== this.zoomSeq || !this.panelOpen) return;
       const img = el("img", "watch-lightbox-img");
       img.alt = caption;
       img.src = url;
@@ -537,7 +564,7 @@ export class ComputerWatch {
       this.lightbox.hidden = false;
       this.lightbox.focus({ preventScroll: true });
     } catch (error) {
-      this.hooks.report(error);
+      if (seq === this.zoomSeq && this.panelOpen) this.hooks.report(error);
     }
   }
 

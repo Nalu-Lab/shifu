@@ -61,6 +61,8 @@ async function start(browser, server, { computer, theme, reducedMotion = "no-pre
     const snapshot = () => copy({ skipped: 1, controlError: null, ...state.computer });
     /** A stand-in screenshot: a window of an app, drawn here. */
     const shot = async (name) => {
+      // A slow disk, when a scene asks for one.
+      if (window.__shotDelay) await new Promise((done) => setTimeout(done, window.__shotDelay));
       if (name.startsWith("c1")) throw "no such screenshot";
       const c = new OffscreenCanvas(640, 400);
       const g = c.getContext("2d");
@@ -380,9 +382,12 @@ scene("a Stop that could not write the switch says so, from the button and from 
   await quiet.evaluate(`import("/node_modules/@tauri-apps/api/event.js").then(({ emit }) =>
     emit("computer-stop-failed", "⌃⌥⌘. was pressed but computer use was not stopped: control.json: Read-only file system"))`);
   await expect.poll(() => chip(quiet).getAttribute("data-state")).toBe("failed");
-  // A click on that notification opens the panel on the failure.
+  // A click on that notification opens the panel on the failure, out of Progress if that was on screen.
+  await quiet.locator(".sidebar .nav-row", { hasText: "Progress" }).click();
+  await expect.poll(() => quiet.locator(".progress-page").isVisible()).toBe(true);
   await quiet.evaluate(`import("/node_modules/@tauri-apps/api/event.js").then(({ emit }) => emit("notify-jump", { agent: "@computer" }))`);
   await expect.poll(() => panel(quiet).isVisible()).toBe(true);
+  expect(await quiet.locator(".progress-page").isVisible()).toBe(false);
   expect(await quiet.locator(".watch-stop-note.fail").textContent()).toContain("Read-only file system");
 });
 
@@ -398,4 +403,64 @@ scene("a switch the relay would not believe counts as stopped, and only Stop rew
   await expect.poll(() => page.locator(".watch-stop-label").textContent()).toBe("Resume computer use");
   expect(await page.evaluate("window.__calls.computer_control_set")).toEqual([{ stopped: true }]);
   expect(await page.locator(".watch-control-error").count()).toBe(0);
+});
+
+/** `n` steps of one conversation, newest last; the `withShots`-th newest has screenshots before and after. */
+function longRecord(n, withShots) {
+  const now = Date.now() - 800;
+  return Array.from({ length: n }, (_, i) => {
+    const fromNewest = n - i;
+    const shots = fromNewest === withShots;
+    return { v: 1, id: `long-${fromNewest}`, at: new Date(now - (fromNewest - 1) * 1000).toISOString(), conversation: "claude-r",
+      task: "t-release", app: "TextEdit", kind: "click", summary: `click step ${fromNewest}`, ok: true, verification: "verified",
+      before: shots ? `long${fromNewest}-before.png` : null, after: shots ? `long${fromNewest}-after.png` : null, error: null };
+  });
+}
+
+scene("earlier steps of a long conversation open thirty at a time, screenshots and all", async (open) => {
+  const page = await open({ computer: computer({ actions: longRecord(70, 31) }) });
+  await chip(page).click();
+  await expect.poll(() => panel(page).isVisible()).toBe(true);
+  const items = page.locator(".watch-group").first().locator(".watch-item");
+  expect(await items.count()).toBe(30);
+  const more = page.locator(".watch-more");
+  expect(await more.textContent()).toBe("Show 30 earlier steps (40 in all)");
+  await more.click();
+  expect(await items.count()).toBe(60);
+  // The 31st newest is there, with the keyboard on it, its screenshots load and open large.
+  const step = page.locator('.watch-item[data-id="long-31"]');
+  await expect.poll(() => step.evaluate((e) => e === document.activeElement)).toBe(true);
+  await step.scrollIntoViewIfNeeded();
+  await expect.poll(() => step.locator(".watch-thumb.loaded").count(), { timeout: 5000 }).toBe(2);
+  await step.locator(".watch-thumb.loaded").first().click();
+  await expect.poll(() => page.locator(".watch-lightbox").isVisible()).toBe(true);
+  expect(await page.locator(".watch-lightbox-caption").textContent()).toBe("Before · long31-before.png");
+  await page.keyboard.press("Escape");
+  // Older ones are not "new": no arrival animation.
+  expect(await step.getAttribute("class")).not.toContain("arrived");
+  expect(await more.textContent()).toBe("Show 10 earlier steps");
+  await more.click();
+  expect(await items.count()).toBe(70);
+  expect(await more.count()).toBe(0);
+  // Closed and opened again: thirty, as at first.
+  await page.locator(".watch-close").click();
+  await page.evaluate(`import("/node_modules/@tauri-apps/api/event.js").then(({ emit }) => emit("menu", "computer-watch"))`);
+  await expect.poll(() => items.count()).toBe(30);
+});
+
+scene("a screenshot that loads after the panel closed is not shown", async (open) => {
+  const page = await open({ computer: computer() });
+  await page.evaluate("window.__shotDelay = 900");
+  await chip(page).click();
+  await expect.poll(() => panel(page).isVisible()).toBe(true);
+  // Asked for large before it has loaded; the panel closes while it loads.
+  await page.locator('.watch-item[data-id="a1"] .watch-thumb').first().click();
+  await page.locator(".watch-close").click();
+  await page.waitForTimeout(1200);
+  expect(await page.locator(".watch-lightbox").isVisible()).toBe(false);
+  await page.evaluate("window.__shotDelay = 0");
+  await page.evaluate(`import("/node_modules/@tauri-apps/api/event.js").then(({ emit }) => emit("menu", "computer-watch"))`);
+  await expect.poll(() => panel(page).isVisible()).toBe(true);
+  await page.waitForTimeout(300);
+  expect(await page.locator(".watch-lightbox").isVisible()).toBe(false);
 });

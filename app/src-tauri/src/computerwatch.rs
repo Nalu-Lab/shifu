@@ -162,10 +162,14 @@ fn default_control() -> Map<String, Value> {
 /// the map), as the relay counts it. The fields the file does have are kept, so Stop can rewrite it without losing them.
 pub fn read_control(home: &Path) -> (Map<String, Value>, Option<String>) {
     let path = home.join("control.json");
-    let verdict = shifu::computer::record::read_control(home);
-    // What is stored, leniently, as the relay keeps it when rewriting: whatever object is there.
-    let stored = fs::read(&path).ok().and_then(|b| serde_json::from_slice::<Value>(&b).ok())
-        .and_then(|v| match v { Value::Object(map) => Some(map), _ => None }).unwrap_or_default();
+    // Something other than a file there (a pipe would block the relay's open) counts as unreadable unopened.
+    let verdict = match fs::metadata(&path) {
+        Ok(meta) if !meta.is_file() => Err("not a regular file".to_string()),
+        _ => shifu::computer::record::read_control(home),
+    };
+    // What is stored, leniently, as the relay keeps it when rewriting: whatever object is there, read no further
+    // than the relay would (one that is too large is left behind whole, and Stop writes a fresh switch).
+    let stored = stored_control(&path).unwrap_or_default();
     match verdict {
         Ok(control) => {
             let mut map = default_control();
@@ -178,6 +182,20 @@ pub fn read_control(home: &Path) -> (Map<String, Value>, Option<String>) {
         Err(e) => (stopped_control(stored), Some(format!("{}: {e}", path.display()))),
     }
 }
+
+/// Whatever JSON object `control.json` holds, when it is within the relay's limit. Opened without waiting (a pipe
+/// put there never blocks the watcher), following a link as the relay does.
+fn stored_control(path: &Path) -> Option<Map<String, Value>> {
+    let file = OpenOptions::new().read(true).custom_flags(libc::O_NONBLOCK).open(path).ok()?;
+    if !file.metadata().ok()?.is_file() { return None; }
+    let mut bytes = Vec::new();
+    file.take(CONTROL_LIMIT + 1).read_to_end(&mut bytes).ok()?;
+    if bytes.len() as u64 > CONTROL_LIMIT { return None; }
+    match serde_json::from_slice::<Value>(&bytes).ok()? { Value::Object(map) => Some(map), _ => None }
+}
+
+/// The relay reads no more of `control.json` than this, and refuses a larger one (src/computer/record.rs).
+const CONTROL_LIMIT: u64 = 64 * 1024;
 
 /// The defaults under what was found, read as stopped.
 fn stopped_control(found: Map<String, Value>) -> Map<String, Value> {
@@ -669,6 +687,35 @@ mod tests {
         assert_eq!(read_control(&home.0).0["stopped"], json!(true));
         write_control_seen(&home.0, Some(false), None, now, Some(2)).unwrap();
         assert_eq!(read_control(&home.0).0["stopped"], json!(false));
+    }
+
+    #[test]
+    fn an_oversized_switch_counts_as_stopped_is_read_no_further_and_stop_writes_one_the_relay_accepts() {
+        let home = Home::new("oversized");
+        // Valid JSON, but past the relay's 64 KB limit: the relay refuses it, so it counts as stopped.
+        let big = format!(r#"{{"stopped":false,"stopGeneration":3,"padding":"{}"}}"#, "x".repeat(70 * 1024));
+        home.write("control.json", &big);
+        let (control, error) = read_control(&home.0);
+        assert!(error.is_some_and(|e| e.contains("larger")), "an oversized switch was believed");
+        assert_eq!(control["stopped"], json!(true));
+        // Not read past the limit: none of its fields came along.
+        assert!(control.get("padding").is_none());
+        assert!(stored_control(&home.0.join("control.json")).is_none());
+        // Overlay and Resume leave it alone; Stop rewrites it small, and the relay reads that one as stopped.
+        assert!(write_control(&home.0, None, Some(false), SystemTime::now()).is_err());
+        assert_eq!(fs::read_to_string(home.0.join("control.json")).unwrap(), big);
+        stop_all(&home.0).unwrap();
+        let relay = shifu::computer::record::read_control(&home.0).expect("the relay reads the rewritten switch");
+        assert!(relay.stopped);
+        assert_eq!(read_control(&home.0).1, None);
+        // A pipe where the switch goes never blocks the reader.
+        let piped = Home::new("piped");
+        let fifo = std::ffi::CString::new(piped.0.join("control.json").to_str().unwrap()).unwrap();
+        // SAFETY: a valid NUL-terminated path.
+        assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o600) }, 0);
+        assert!(stored_control(&piped.0.join("control.json")).is_none());
+        let (control, error) = read_control(&piped.0);
+        assert!(error.is_some() && control["stopped"] == json!(true));
     }
 
     #[test]

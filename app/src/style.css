@@ -4318,8 +4318,26 @@ body.fullscreen.side-hidden .team-bar {
 }
 
 .watch-more {
-  padding: 2px 0 0 72px;
+  display: block;
+  margin: 2px 0 0 58px;
+  padding: 3px 8px;
+  border: 0;
+  border-radius: 6px;
+  background: none;
+  color: var(--text-2);
+  font: inherit;
   font-size: 11px;
+  cursor: pointer;
+}
+
+.watch-more:hover {
+  background: var(--bg-hover);
+  color: var(--text);
+}
+
+.watch-more:focus-visible {
+  outline: 2px solid var(--line-focus);
+  outline-offset: 1px;
 }
 
 /* The record: a thread per conversation, a node per action. */

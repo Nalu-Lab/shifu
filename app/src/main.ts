@@ -1104,7 +1104,8 @@ async function main() {
     closeMenu();
     closeNewPopover();
     if (payload.agent === MEMORY_NOTICE) return memoryBar.unfold();
-    if (payload.agent === STOP_NOTICE) return watch.open();
+    // As from the menu: out of Progress, then the panel over the task.
+    if (payload.agent === STOP_NOTICE) { hideProgress(); return watch.open(); }
     const task = taskOfAgent(getTasks(), payload.agent);
     if (task) void focusAgent(task.id, payload.agent).catch(reportError);
   });
