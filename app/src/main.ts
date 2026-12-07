@@ -136,6 +136,7 @@ function loadPinnedTasks(storage: Pick<Storage, "getItem">): string[] {
 }
 import { type Place, Workspace } from "./workspace";
 import type { DockviewGroupPanel } from "dockview";
+import { TeamBar } from "./teambar";
 import { pauseAnimationsWhileHidden } from "./visibility";
 
 async function main() {
@@ -224,6 +225,10 @@ async function main() {
   const app = document.getElementById("app")!;
   const dock = document.createElement("div");
   dock.className = "dock";
+  // The tabs live under the team bar (#364); 进度 still covers both.
+  const dockArea = document.createElement("div");
+  dockArea.className = "dock-area";
+  dock.append(dockArea);
 
   /** Saves which task is current, one write at a time and the latest last (nav.ts): `task_set_current` runs off the
    *  main thread, so two saves sent together could land in either order and leave another task stored than the one
@@ -848,7 +853,7 @@ async function main() {
   };
   undoButton.addEventListener("click", reopenClosed);
 
-  const workspace = new Workspace(dock, {
+  const workspace = new Workspace(dockArea, {
     requestAddAgent: (anchor, group) => showAddAgentPopover(anchor, (kind) => addAgent(kind, group)),
     requestSplit: (anchor, group, direction) => split(direction, group, anchor),
     addAgent: (kind) => void addAgent(kind).catch(reportError),
@@ -872,7 +877,29 @@ async function main() {
       expireUndo();
     },
   });
-  workspace.watchOnScreen(onScreenReporter((names) => void onScreenSet(names).catch(reportError)));
+  const reportOnScreen = onScreenReporter((names) => void onScreenSet(names).catch(reportError));
+  // Glass walls (#364): the task on screen's conversations, the lead first, each one look away.
+  const teamBar = new TeamBar({
+    current: () => {
+      const task = getCurrentTask();
+      if (!task || workspace.shown !== task.id) return null;
+      return { task, agents: getAgents(), order: getAgentOrder()[task.id] };
+    },
+    onScreen: () => workspace.visibleAgents(),
+    openTabs: () => workspace.openAgents(),
+    open: (name) => {
+      const id = workspace.shown;
+      if (id) void focusAgent(id, name).catch(reportError);
+    },
+    onlyLead: (lead, others) => workspace.onlyLead(lead, others),
+    find: findAgent,
+  });
+  dock.prepend(teamBar.element);
+  subscribe(() => teamBar.render());
+  workspace.watchOnScreen((names) => {
+    reportOnScreen(names);
+    teamBar.render();
+  });
 
   /** Split a group (the active one by default): its front tab moves over, or a new agent opens on that side. */
   function split(direction: "below" | "right", group = workspace.api.activeGroup, anchor?: HTMLElement): void {

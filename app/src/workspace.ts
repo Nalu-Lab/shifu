@@ -59,6 +59,8 @@ interface ClosedPanel {
   groupId: string;
   index: number;
   options: Pick<AddPanelOptions, "id" | "component" | "tabComponent" | "title" | "params" | "renderer">;
+  /** Closed together ("Only the lead", #364): one Undo reopens them all. */
+  batch?: number;
 }
 
 /** A just-opened panel's agent may not be in the list yet; give the list this long to catch up. */
@@ -177,6 +179,7 @@ export class Workspace {
   private readonly pending = new Map<string, number>();
   private readonly taskDock: TaskDock;
   private closed: ClosedPanel[] = [];
+  private batches = 0;
 
   constructor(root: HTMLElement, private readonly hooks: WorkspaceHooks) {
     this.api = createDockview(root, {
@@ -372,11 +375,29 @@ export class Workspace {
     if (panel) this.closeTab(panel.id);
   }
 
-  /** Only explicit panel closes enter history; task switches, moves and ending an agent do not. */
-  closeTab(id: string): void {
+  /** Conversations with an open tab in the task on screen, shown or behind. */
+  openAgents(): string[] {
+    return this.api.panels.map((panel) => panel.id).filter((id) => !isFilePanel(id));
+  }
+
+  /** "Only the lead" (#364): bring `lead`'s tab to the front and close `others`, each into the reopen history, with
+   *  one note for all of them. */
+  onlyLead(lead: string, others: readonly string[]): void {
+    this.open(lead);
+    const closed = others.filter((id) => id !== lead && this.closeTab(id, true));
+    if (closed.length) {
+      const batch = ++this.batches;
+      this.closed.slice(-closed.length).forEach((tab) => { tab.batch = batch; });
+      this.hooks.tabClosed(tr(`已收起 ${closed.length} 个对话，它们照常运行`, `Collapsed ${closed.length} conversation${closed.length === 1 ? "" : "s"}; they keep running`));
+    }
+  }
+
+  /** Only explicit panel closes enter history; task switches, moves and ending an agent do not. `quiet`: no note
+   *  (the caller gives one for several). False when there was no such tab to close. */
+  closeTab(id: string, quiet = false): boolean {
     const panel = this.api.getPanel(id);
     const taskId = this.taskDock.shown;
-    if (!panel || !taskId) return;
+    if (!panel || !taskId) return false;
     const saved = panel.toJSON();
     const closed: ClosedPanel = {
       taskId,
@@ -394,12 +415,23 @@ export class Workspace {
     panel.api.close();
     this.closed.push(closed);
     if (this.closed.length > 20) this.closed.shift();
+    if (quiet) return true;
     const agent = findAgent(id);
     this.hooks.tabClosed(agent ? tr(`已收起 ${agentLabel(agent)}`, `Collapsed ${agentLabel(agent)}`) : tr(`已关闭 ${panel.title ?? id}`, `Closed ${panel.title ?? id}`));
+    return true;
   }
 
   /** Restore one tab without replacing any layout changes made after it was closed. */
   async reopenClosed(): Promise<void> {
+    const first = await this.reopenOne();
+    if (first?.batch === undefined) return;
+    while (this.closed.at(-1)?.batch === first.batch) {
+      if (!(await this.reopenOne())) return;
+    }
+  }
+
+  /** Reopens the latest closed tab that can be, and says which; null when none could. */
+  private async reopenOne(): Promise<ClosedPanel | null> {
     let tab: ClosedPanel | undefined;
     while ((tab = this.closed.pop())) {
       const taskId = tab.taskId;
@@ -411,20 +443,21 @@ export class Workspace {
       // not added to that other task, and stays ready to reopen (#317).
       if (getCurrentId() !== taskId || this.taskDock.shown !== taskId) {
         this.closed.push(tab);
-        return;
+        return null;
       }
       const existing = this.api.getPanel(id);
       if (existing) {
         existing.api.setActive();
-        return;
+        return tab;
       }
       const group = this.api.getGroup(tab.groupId) ?? this.api.activeGroup;
       this.api.addPanel({
         ...tab.options,
         ...(group ? { position: { referenceGroup: group.id, direction: "within", index: tab.index } } : {}),
       });
-      return;
+      return tab;
     }
+    return null;
   }
 
   /** Close panels whose agent is gone from the list. */

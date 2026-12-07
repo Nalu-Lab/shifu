@@ -132,6 +132,8 @@ export interface RecordEvent {
 }
 /** What the task's conversations told, asked, answered and signed, oldest first (the last 200). */
 export const taskRecord = (id: string) => invoke<RecordEvent[]>("task_record", { id });
+/** The last `lines` lines a conversation shows, read-only (#364); null when it has no pane of its own to read. */
+export const agentPeek = (name: string, lines: number) => invoke<string | null>("agent_peek", { name, lines });
 export const agentReorder = (task: string, names: string[]) => invoke<TaskFile>("agent_reorder", { task, names });
 /** "Make Lead" (#355): `names` is the new order, the lead first. The lead and the task's others are told. */
 export const taskMakeLead = (task: string, names: string[]) => invoke<TaskFile>("task_make_lead", { task, names });
