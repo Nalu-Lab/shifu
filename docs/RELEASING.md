@@ -22,8 +22,14 @@ when something fails. The scripts are the source of truth: `.github/workflows/re
      bundled tmux, the CLI) and that the update package is the same app as the zip's;
    - creates a **draft** pre-release with the zip, `SHA256SUMS`, the update package, its `.sig` and `latest.json`.
 3. Edit the draft's notes (Chinese, a line with `---`, then English: the app's update card shows the half in the
-   menu language) and publish it. `update-feed.yml` then copies its `latest.json` onto the fixed
-   `update-feed-preview` release, which is where installed apps look for updates.
+   menu language) and publish it. `update-feed.yml` then waits for Eddie's approval (the run shows "Review deployments" for the
+   `update-feed` environment), and once approved copies its `latest.json` onto the fixed
+   `update-feed-preview` release, which is where installed apps look for updates. Until he approves, the release is
+   published but no installed app is offered it. An approval can still end with the feed unchanged (no
+   `latest.json`, or the feed already offers something newer). A run nobody approves fails after 30 days: start
+   the workflow by hand for that tag. A second run waits behind one that is still waiting for approval, and a
+   third replaces the second, so approve or reject the waiting run before publishing again or rolling back.
+   Agents never approve or bypass this themselves, though the shared GitHub account would let them.
 
 Nothing is public until the draft is published. A broken draft can simply be deleted together with its tag.
 
