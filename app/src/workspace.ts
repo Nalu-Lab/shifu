@@ -18,7 +18,8 @@ import { tr } from "./i18n";
 import { markFor, vendorIcon } from "./vendoricons";
 import { TerminalPanel } from "./terminal";
 import { FILE_PREFIX, FilePanel, isFilePanel, setFileOpener } from "./preview";
-import { findAgent, getCurrentId, getCurrentTask, getTasks, reportError, subscribe } from "./store";
+import { findAgent, getAgentOrder, getAgents, getCurrentId, getCurrentTask, getTasks, reportError, subscribe } from "./store";
+import { taskLead } from "./tasks";
 import { agentLabel } from "./format";
 import { showMenu } from "./menu";
 import { type DockPort, TaskDock } from "./taskdock";
@@ -255,8 +256,15 @@ export class Workspace {
 
   /** Show the task's saved layout, minus agents moved out of it and plus agents moved into it since. */
   async show(task: { id: string; agents: readonly string[] }): Promise<void> {
-    await this.taskDock.show(task.id, task.agents.filter((n) => findAgent(n)));
+    const present = task.agents.filter((n) => findAgent(n));
+    // One window per task (#369): with no saved layout, a task of several opens on its lead alone; the others open
+    // in the drawer when the person asks for them.
+    const full = getTasks().find((t) => t.id === task.id);
+    const lead = full ? taskLead(full, getAgents(), getAgentOrder()[task.id]) : undefined;
+    await this.taskDock.show(task.id, lead && present.length > 1 ? [lead.name] : present);
     this.reconcile();
+    // The task now on screen may already have its lead in front, so no layout event says it changed.
+    this.screenChanged?.();
   }
 
   /** Save the move in affected layouts too, so restarting cannot bring an old copy back. */
@@ -298,8 +306,12 @@ export class Workspace {
   }
 
   /** Calls `report` with the conversations on screen after every tab, split, group or focus change. */
+  /** Set by `watchOnScreen`: tells the watcher the screen may have changed. */
+  private screenChanged: (() => void) | null = null;
+
   watchOnScreen(report: (names: string[]) => void): void {
     const now = () => report(this.visibleAgents());
+    this.screenChanged = now;
     this.api.onDidLayoutChange(now);
     this.api.onDidActivePanelChange(now);
     this.api.onDidActiveGroupChange(now);
@@ -312,6 +324,14 @@ export class Workspace {
       const id = g.activePanel?.id;
       return id && !isFilePanel(id) ? [id] : [];
     });
+  }
+
+  /** The keyboard to the terminal in front, unless a text field has it. */
+  focusActive(): void {
+    const field = document.activeElement;
+    if (field instanceof HTMLInputElement || (field instanceof HTMLTextAreaElement && !field.closest(".term-panel"))) return;
+    const content = this.api.activePanel?.view.content;
+    if (content instanceof TerminalPanel) content.focus();
   }
 
   activeAgent(): string | null {

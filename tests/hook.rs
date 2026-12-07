@@ -289,8 +289,11 @@ fn a_told_turn_reports_back_to_its_sender_when_it_finishes() {
     let mut again = told.clone();
     again["id"] = "tell-1-3".into();
     again["text"] = "(from claude-lead) and PR 13".into();
+    // Delivered now: as many turns had ended as have, so this turn is the tell's.
+    again["turns_ended"] = turns().into();
     fs::write(home.join("inbox/claude-w/tell-1-3.json"), again.to_string()).unwrap();
     run_hook(&home, Some("claude-w"), "UserPromptSubmit", r#"{"session_id":"s-w","prompt":"(from claude-lead) and PR 13"}"#);
+    assert!(home.join("inbox/claude-w/.handed").exists(), "the handover the next step has to clear");
     fs::write(home.join("inbox/claude-w/tell-1-4.json"), "{broken").unwrap();
     run_hook(&home, Some("claude-w"), "UserPromptSubmit", r#"{"session_id":"s-w","prompt":"my own question"}"#);
     run_hook(&home, Some("claude-w"), "Stop", r#"{"session_id":"s-w","last_assistant_message":"My own answer."}"#);

@@ -160,14 +160,19 @@ scene("a task of several folds to one line naming the lead's state and the other
   await shot(page, "1-folded");
 });
 
-scene("opening a task lands on its lead, or first on a conversation that needs you", async (open) => {
+scene("opening a task lands on its lead, one tab, and what another conversation waits for shows in its window", async (open) => {
   const page = await open(state());
   await taskEl(page, "t-docs").locator(".task-row").click();
   await frontIs(page, "Docs outline");
   // It stays folded when opened; clicking the open task's row unfolds it, lead first with its tag.
   expect(await taskEl(page, "t-docs").locator(".task-agents").isHidden()).toBe(true);
+  // One window per task (#369): the lead's tab alone, even while another conversation needs the person; that one
+  // is named in the lead's window instead.
   await taskEl(page, "t-release").locator(".task-fold").click();
-  await frontIs(page, "Review release PR");
+  await frontIs(page, "Release plan");
+  expect(await page.evaluate("[...document.querySelectorAll('.dv-tab')].map((t) => t.textContent)")).toEqual(["Release plan"]);
+  await expect.poll(() => page.locator(".team-asks").isVisible()).toBe(true);
+  expect(await page.locator(".team-ask-text").textContent()).toMatch(/^Review release PR: /);
   await taskEl(page, "t-release").locator(".task-row").click();
   const rows = taskEl(page, "t-release").locator(".task-agents .row");
   await expect.poll(() => rows.count()).toBe(4);

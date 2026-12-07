@@ -3,7 +3,7 @@
  *  lines it printed, read-only, so a look at another conversation needs no tab of its own. "Only the lead" closes
  *  the task's other tabs; their conversations keep running, one click away in the bar. */
 import { agentPeek } from "./api";
-import { type AgentView, type ViewKey, agentLabel, displayKey, needsYou, statusLine } from "./format";
+import { type AgentView, type ViewKey, agentLabel, displayKey, needsYou, statusLine, waitingFor } from "./format";
 import { tr } from "./i18n";
 import { type Task, leadFirst, taskLead } from "./tasks";
 
@@ -17,6 +17,8 @@ export interface TeamChip {
   onScreen: boolean;
   /** Its state and for how long, as the sidebar's tooltip says it. */
   line: string;
+  /** What it waits on the person for (the question, the command to approve), when it does. */
+  waiting: string;
 }
 
 /** The bar's chips: the task's conversations as the sidebar lists them, the lead first. Null for a task of one
@@ -34,6 +36,7 @@ export function teamChips(task: Task, agents: readonly AgentView[], order: reado
     needsYou: needsYou(agent),
     onScreen: onScreen.includes(agent.name),
     line: statusLine(agent, nowSecs),
+    waiting: needsYou(agent) ? waitingFor(agent) : "",
   }));
 }
 
@@ -59,6 +62,10 @@ export interface TeamHooks {
   find(name: string): AgentView | undefined;
   /** The "Reports back" switch (#366): `quiet` stops the task's conversations reporting back by themselves. */
   setQuietReports(taskId: string, quiet: boolean): void;
+  /** Open this conversation to answer what it waits for (#369: the drawer, which closes once it is answered). */
+  answer(name: string): void;
+  /** The conversation in the drawer, if any: what it waits for is in front of the person already. */
+  drawerShowing(): string | null;
 }
 
 function el<K extends keyof HTMLElementTagNameMap>(tag: K, className: string, text = ""): HTMLElementTagNameMap[K] {
@@ -80,6 +87,11 @@ export class TeamBar {
   private readonly list = el("div", "team-chips");
   private readonly onlyLeadButton = el("button", "team-only-lead", tr("只留组长", "Only the lead"));
   private readonly reportsButton = el("button", "team-reports");
+  /** One window per task (#369): what another conversation waits on the person for, in the lead's window. */
+  readonly asks = el("div", "team-asks");
+  private readonly askText = el("span", "team-ask-text");
+  private readonly askButton = el("button", "team-ask-answer", tr("去回答", "Answer"));
+  private asking: string | null = null;
   private taskId: string | null = null;
   private readonly chips = new Map<string, ChipView>();
   private shown: TeamChip[] = [];
@@ -112,6 +124,13 @@ export class TeamBar {
       this.hooks.setQuietReports(this.taskId, quiet);
     });
     this.element.append(this.list, this.reportsButton, this.onlyLeadButton);
+    this.asks.hidden = true;
+    this.asks.setAttribute("role", "status");
+    this.askButton.type = "button";
+    this.askButton.addEventListener("click", () => {
+      if (this.asking) this.hooks.answer(this.asking);
+    });
+    this.asks.append(el("span", "dot s-needs_approval"), this.askText, this.askButton);
     document.addEventListener("keydown", (e) => {
       if (e.key === "Escape" && this.peek) this.closePeek();
     });
@@ -156,6 +175,19 @@ export class TeamBar {
     const lead = this.shown.find((chip) => chip.lead);
     const others = lead ? this.hooks.openTabs().filter((name) => name !== lead.name && this.shown.some((chip) => chip.name === name)) : [];
     this.onlyLeadButton.disabled = others.length === 0;
+    // Another conversation waits on the person, and its screen is not in front of them: say so here.
+    const drawer = this.hooks.drawerShowing();
+    const waiting = this.shown.filter((chip) => chip.needsYou && !chip.lead && !chip.onScreen && chip.name !== drawer);
+    const first = waiting[0];
+    this.asks.hidden = !first;
+    this.asking = first?.name ?? null;
+    if (first) {
+      (this.asks.firstChild as HTMLElement).className = `dot s-${first.key}`;
+      const more = waiting.length > 1 ? tr(`（还有 ${waiting.length - 1} 个）`, ` (+${waiting.length - 1} more)`) : "";
+      // What it waits for when that is known, else its state ("Needs your approval 3m").
+      this.askText.textContent = `${first.label}${tr("：", ": ")}${first.waiting || first.line}${more}`;
+      this.askText.title = this.askText.textContent;
+    }
     if (this.peek) this.paintHead(this.peek.name);
   }
 
