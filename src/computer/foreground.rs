@@ -28,6 +28,8 @@ pub struct Gate {
     pub sleep: Box<dyn Fn(Duration)>,
     /// Where the helper's own foreground input is remembered (`foreground-input.json` in the computer home).
     pub clock: Option<PathBuf>,
+    /// True once the caller has given up on the request (an MCP client cancelled it): the wait ends at once.
+    pub stop: Box<dyn Fn() -> bool>,
 }
 
 /// Foreground clicks and keys are posted at the HID tap, so the input clock counts them as the person's.
@@ -63,7 +65,7 @@ impl Gate {
             &settings,
         )?;
         Ok(Gate { mode, idle_seconds, person_idle: Box::new(seconds_since_person_input), sleep: Box::new(std::thread::sleep),
-            clock: Some(computer_home.join("foreground-input.json")) })
+            clock: Some(computer_home.join("foreground-input.json")), stop: Box::new(|| false) })
     }
 
     fn own_input(&self) -> Option<OwnInput> {
@@ -117,6 +119,10 @@ pub fn admit(gate: &Gate, reason: &str, budget: Duration) -> Result<Value, Value
     }
     let start = Instant::now();
     loop {
+        if (gate.stop)() {
+            return Err(refusal("cancelled", reason, None, required, start.elapsed().as_millis() as u64,
+                crate::lang::tr("请求已被取消，未切换前台、未动剪贴板", "The request was cancelled; the foreground and clipboard were left alone")));
+        }
         let idle = gate.person_idle();
         if let Some(seconds) = idle.filter(|&seconds| seconds >= required) {
             return Ok(json!({"reason":reason,"idleSeconds":round(seconds),"requiredIdleSeconds":required,
@@ -169,6 +175,7 @@ pub fn test_gate(mode: Mode, idle: Vec<f64>) -> Gate {
         person_idle: Box::new(move || { if let Some(v) = samples.borrow_mut().next() { last.set(v); } Some(last.get()) }),
         sleep: Box::new(|_| {}),
         clock: None,
+        stop: Box::new(|| false),
     }
 }
 

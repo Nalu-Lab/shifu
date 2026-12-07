@@ -282,7 +282,7 @@ fn a_wait_s_polls_are_not_what_the_caller_saw_so_they_never_become_a_before_imag
     // A successful intermediate poll, then the final poll fails: the caller gets an error and no screenshot.
     let mut calls = 0;
     let wait = json!({"id":1,"method":"getAppState","params":{"app":"Fixture","session":"s","windowId":7,"waitFor":"Ready","timeoutMs":1000}});
-    let outcome = execute_gated(wait, &gate, |r| {
+    let outcome = execute_gated(wait, &gate, |r, _| {
         calls += 1;
         assert_eq!(r["interim"], true, "the CLI marks every step of a wait");
         relay.borrow_mut().handle_current(r, |f| {
@@ -301,7 +301,7 @@ fn a_wait_s_polls_are_not_what_the_caller_saw_so_they_never_become_a_before_imag
     // A click that waits: the caller is handed a later poll instead of the click's response, so its screenshot is
     // neither stored as the after image nor the next click's before image.
     let waiting_click = json!({"id":1,"method":"click","params":{"app":"Fixture","session":"s","windowId":7,"x":5,"y":6,"waitFor":"Ready","timeoutMs":0}});
-    execute_gated(waiting_click, &gate, |r| relay.borrow_mut().handle_current(r, |_| Ok(action_response(7, json!({"state":"unverified"}), target.clone(), b"unseen")))).unwrap();
+    execute_gated(waiting_click, &gate, |r, _| relay.borrow_mut().handle_current(r, |_| Ok(action_response(7, json!({"state":"unverified"}), target.clone(), b"unseen")))).unwrap();
     relay.borrow_mut().handle_current(click, |_| Ok(action_response(7, json!({"state":"unverified"}), target.clone(), b"last"))).unwrap();
     let records = lines(&dir);
     assert_eq!(records.len(), 3);
@@ -330,6 +330,7 @@ fn waiting_gate(during_wait: impl Fn() + 'static) -> Gate {
         }),
         sleep: Box::new(|_| {}),
         clock: None,
+        stop: Box::new(|| false),
     }
 }
 
@@ -357,7 +358,7 @@ fn a_click_waiting_for_the_person_is_cancelled_by_a_stop_even_if_resumed_during_
         stop_all(&stop_dir, SystemTime::now()).unwrap();
         resume(&stop_dir, SystemTime::now(), |_| Ok(())).unwrap();
     });
-    let response = execute_gated(request, &gate, |r| relay.borrow_mut().handle_current(r, &mut helper)).unwrap();
+    let response = execute_gated(request, &gate, |r, _| relay.borrow_mut().handle_current(r, &mut helper)).unwrap();
     assert_eq!(response["error"]["code"], "computer_stopped", "{response}");
     assert_eq!(response["result"]["recovery"]["nextStep"], "stop");
     let methods: Vec<String> = log.borrow().iter().map(|r| r["method"].as_str().unwrap().to_string()).collect();
@@ -369,7 +370,7 @@ fn a_click_waiting_for_the_person_is_cancelled_by_a_stop_even_if_resumed_during_
     let fresh = json!({"id":1,"method":"click","stopGeneration":generation(&dir).unwrap(),
         "params":{"app":"Fixture","session":"s","elementIndex":3,"restoreWindow":true}});
     let calm = waiting_gate(|| {});
-    execute_gated(fresh, &calm, |r| relay.borrow_mut().handle_current(r, &mut helper)).unwrap();
+    execute_gated(fresh, &calm, |r, _| relay.borrow_mut().handle_current(r, &mut helper)).unwrap();
     assert!(log.borrow().iter().any(|r| r["method"] == "click"));
     let _ = fs::remove_dir_all(&dir);
 }
@@ -386,7 +387,7 @@ fn a_waiting_read_does_not_reach_its_foreground_fallback_after_a_stop() {
     let request = json!({"id":1,"method":"getAppState","params":{"app":"Fixture","session":"s","windowId":7,
         "waitFor":"Ready","timeoutMs":400,"foregroundFallback":true}});
     let gate = waiting_gate(|| {});
-    let response = execute_gated(request, &gate, |r| {
+    let response = execute_gated(request, &gate, |r, _| {
         polls += 1;
         if polls == 2 { stop_all(&stop_dir, SystemTime::now()).unwrap(); }
         relay.borrow_mut().handle_current(r, &mut helper)

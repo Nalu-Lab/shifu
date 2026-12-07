@@ -365,8 +365,15 @@ final class Provider {
     }
 
     private func actionResult(params: [String: JSONValue], action runAction: () throws -> [String: Any]) throws -> [String: Any] {
-        let visibleBefore = try cachedSnapshot(params: params)
-        var target = describeTarget(params: params, snapshot: visibleBefore)
+        let selectorBefore = try cachedSnapshot(params: params)
+        // The snapshot the caller saw, for the reply's tree diff: with snapshotId, the one it named (looked up
+        // before the action replaces it); otherwise the selector's entry, as before.
+        let requestedSnapshotId = params["snapshotId"]?.string
+        let visibleBefore = SnapshotBinding.diffBaseline(
+            requested: requestedSnapshotId, selectorEntry: selectorBefore,
+            bound: requestedSnapshotId.flatMap { sessionSnapshot(id: $0, namespace: snapshotNamespace(params)) }, id: { $0.id }
+        )
+        var target = describeTarget(params: params, snapshot: selectorBefore)
         deliverySnapshot = nil
         var action = try runAction()
         // The point is where the input went: from the fresh tree the action was delivered on, not the agent's last read
@@ -484,9 +491,9 @@ final class Provider {
         let deadline = Date().addingTimeInterval(1)
         while Date() < deadline {
             Thread.sleep(forTimeInterval: 0.2)
-            let polled = try observe(params: quietParams)
+            // Polls are not cached: the snapshot reported to the caller must stay the one its indexes bind to.
+            let polled = try observe(params: quietParams, remember: false)
             if !polled.showsSameState(as: before) {
-                if params["noScreenshot"]?.bool == true { return polled }
                 return try observe(params: settleParams)
             }
         }
@@ -496,6 +503,7 @@ final class Provider {
     private func observe(
         params: [String: JSONValue],
         expectedIndexedWindow: Snapshot? = nil,
+        remember: Bool = true,
         validate: (Snapshot) throws -> Void = { _ in }
     ) throws -> Snapshot {
         let shotOptions = try screenshotOptions(params)
@@ -542,13 +550,15 @@ final class Provider {
         snapshot.mayDiscard = params["mayDiscard"]?.bool == true
         // Why: cached snapshots only validate element identity for follow-up
         // actions; retaining MB-scale screenshot base64 in the long-lived agent grows memory.
-        rememberSnapshot(
-            query: query,
-            app: app,
-            snapshot: snapshot.withoutScreenshotPayload(),
-            params: params,
-            windowIndex: windowIndex
-        )
+        if remember {
+            rememberSnapshot(
+                query: query,
+                app: app,
+                snapshot: snapshot.withoutScreenshotPayload(),
+                params: params,
+                windowIndex: windowIndex
+            )
+        }
         return snapshot
     }
 
@@ -620,6 +630,12 @@ final class Provider {
         }
     }
 
+    /// A snapshot cached in this caller's session, by its ID.
+    private func sessionSnapshot(id: String, namespace: String) -> Snapshot? {
+        let prefix = namespacedSnapshotKey(namespace, "")
+        return snapshots.first { $0.key.hasPrefix(prefix) && $0.value.id == id }?.value
+    }
+
     /// The fresh tree an input `method` acts on. A window that holds a password field (a sign-in or authentication
     /// form, or a sheet asking for one) takes no input on any control.
     private func currentSnapshot(params: [String: JSONValue], method: String) throws -> Snapshot {
@@ -688,12 +704,20 @@ final class Provider {
             (isExplicitSnapshotNamespace(namespace) ? nil : snapshots[key])
     }
 
-    private func validateRequestedElements(cached: Snapshot?, current: Snapshot, params: [String: JSONValue]) throws {
+    private func validateRequestedElements(cached selectorEntry: Snapshot?, current: Snapshot, params: [String: JSONValue]) throws {
         let requestedIndexes = try ["elementIndex", "fromElementIndex", "toElementIndex"].compactMap { key -> Int? in
             guard params[key]?.number != nil else { return nil }
             return try optionalInteger(params, key)
         }
         guard !requestedIndexes.isEmpty else { return }
+        // The selector (app, window ID or window index) has already resolved to `current`'s window: bind to that
+        // window's own latest snapshot in this session, whichever selector stored it.
+        let windowEntry = snapshots[namespacedSnapshotKey(snapshotNamespace(params), snapshotCanonicalWindowIdKey(current.windowId))]
+        let cached: Snapshot?
+        switch SnapshotBinding.baseline(requested: params["snapshotId"]?.string, selectorEntry: selectorEntry, windowEntry: windowEntry, id: { $0.id }) {
+        case .use(let baseline): cached = baseline
+        case .refuse(let message): throw ProviderError.coded("observe_first", message)
+        }
         guard let cached else {
             throw ProviderError.coded("element_not_found", "element indexes require a fresh get-app-state snapshot for this app/window")
         }
@@ -801,6 +825,10 @@ final class Provider {
                     "performAction": true,
                     // Coordinate click, scroll and drag check a screenshot's capture ID before dispatch.
                     "captureId": true,
+                    // action.targetWindowId is always the window that received the input, never the read-back's.
+                    "dispatchTargetWindowId": true,
+                    // snapshotId binds element indexes to the snapshot the caller read them from.
+                    "snapshotBinding": true,
                 ],
                 "surfaces": [
                     "menus": false,
@@ -1195,9 +1223,8 @@ final class Provider {
             rendered["baselineSnapshotId"] = baseline.id
             result["snapshot"] = rendered
         }
-        var metadata = action
-        if metadata["targetWindowId"] == nil { metadata["targetWindowId"] = Int(snapshot.windowId) }
-        result["action"] = metadata
+        // No fallback to the read-back's window: targetWindowId names only the window that received the input.
+        result["action"] = action
         return result
     }
 
@@ -1234,6 +1261,10 @@ final class Provider {
                     read.removeValue(forKey: "windowIndex")
                     read["windowId"] = .number(Double(pinned.windowId))
                     read["app"] = .string("pid:\(pinned.app.pid)")
+                    // The first read checked the caller's snapshot and replaced it as the window's latest.
+                    if let bound = SnapshotBinding.rescan(requested: params["snapshotId"]?.string, firstRead: pinned.id) {
+                        read["snapshotId"] = .string(bound)
+                    }
                 }
                 return try self.actionSnapshot(capture, params: read, pointKeys: [("x", "y")], method: "click")
             }

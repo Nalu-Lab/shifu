@@ -15,7 +15,41 @@ shifu computer guide --json
 
 Shifu 新建的 Claude、Codex 会话在首次启动时自动收到简短指南入口；Kimi 在该会话首次提交提示时收到一次。使用各家已有 hook 追加上下文，不替换系统提示、不修改项目指令或全局设置，也不向现有/恢复会话补发消息。只有已登记且类型匹配的主会话会收到入口。拿到入口并不代表模型已经执行指南或打开截图。
 
-截图仍返回本地路径。调用 Agent 需要使用自己的看图工具打开 `result.screenshot.path`；文件存在或拿到路径均不代表模型已经看到图片，本轮未增加自动图片反馈。
+命令行的截图仍返回本地路径。调用 Agent 需要使用自己的看图工具打开 `result.screenshot.path`；文件存在或拿到路径均不代表模型已经看到图片。经 [MCP 服务器](#mcp-服务器)调用时，截图同时作为图片直接返回。
+
+## MCP 服务器
+
+`shifu computer mcp` 是同一套操作的 MCP 服务器（标准输入输出，JSON-RPC 2.0，每行一条消息），给只能用 MCP 工具、不方便跑命令行的 Agent 用。它不加新权限，也不另起辅助程序：每次工具调用都换成对应的命令行参数，走与 `shifu computer` 相同的检查、空闲门槛和本地转接进程，所以不打断本人的规则、`computer_foreground: never` 和 `background_only` 的效果与命令行一样。
+
+注册方法（只改你自己的 Agent 配置；Shifu 不替你写全局设置）：
+
+```bash
+# Claude Code
+claude mcp add shifu-computer -- shifu computer mcp
+```
+
+```toml
+# Codex：~/.codex/config.toml
+[mcp_servers.shifu-computer]
+command = "shifu"
+args = ["computer", "mcp"]
+# Codex 默认不把这些环境变量传给 MCP 服务器；列出来，前台规则和 Shifu 目录才与命令行一致
+env_vars = ["SHIFU_HOME", "SHIFU_ID", "SHIFU_COMPUTER_HOME", "SHIFU_COMPUTER_HELPER", "SHIFU_COMPUTER_FOREGROUND", "SHIFU_COMPUTER_IDLE_SECONDS"]
+tool_timeout_sec = 120   # 前台或剪贴板步骤最多等本人空闲 90 秒
+```
+
+Claude Code 把自己的环境原样传给 MCP 服务器，不用另配。
+
+工具：`guide`、`doctor`（只读诊断）、`capabilities`、`list_apps`、`list_windows`、`get_window_state`（即 `get-app-state`，含筛选和等待）、`click`、`set_value`、`type_text`、`paste_text`、`press_key`、`hotkey`、`scroll`、`drag`、`perform_secondary_action`。参数名是命令行选项去掉 `--`、横线换成下划线（`--window-id` 即 `window_id`），每个工具的输入结构都带英文说明。用控件索引的动作（`element_index`、`from_element_index`、`to_element_index`）必须带 `snapshot_id`，即读出这个索引的那次回复里的 `result.snapshot.id`；请求选中的窗口（按应用、`window_id` 或 `window_index`）在本会话里的最新快照已不是它时（比如同时发出的另一次读取刚刷新过），拒绝执行并返回 `observe_first`，要重新读窗口。命令行也可用 `--snapshot-id` 做同样的绑定。`restore_window` 的点击会在拉到前台前后各读一次窗口：第一次核对调用者的 `snapshot_id`，第二次核对第一次读到的快照，所以目标没变就恰好点一次，变了就拒绝。动作工具要求辅助程序在回执里如实报告接收输入的窗口、并支持快照绑定；旧辅助程序上动作一律返回 `feature_unsupported`，什么都不发送，提示更新 Shifu 后运行 `shifu computer install`，读取仍可用。这项核对放在动作自己的请求流程里，所以这种拒绝和停止开关的拒绝一样，按请求的动作种类和应用记录恰好一行。安装、授权、`stop` 这类有副作用的管理命令不作为工具提供，仍由本人在命令行运行。
+
+- 结果：文本内容是与命令行相同的 JSON。有截图时再附一张 MCP 图片（PNG 或 JPEG，base64），`result.screenshot.path` 仍是保存的文件，`result.screenshot.inline` 说明是否附上。调用者没指定截图大小（`screenshot_max_edge` 或 `screenshot_scale`）时，长边默认限制在 1568 像素；文件超过 3 MB 不附图片（`inline.reason: too_large`），只留路径。动作的目标窗口关闭、回读落到同一应用的另一个窗口时（调用者给了 `window_id` 时以它为准，否则以辅助程序报告的接收输入窗口为准；回执没写接收窗口也算），回复只按白名单保留动作回执、快照 ID、两个窗口 ID（`result.withheld`）、错误代码和结果核对状态，不带那个窗口的控件树、标题、截图或窗口清单记录。这时连接换用新的辅助程序会话（名字后加 `.r<序号>`），辅助程序在新会话下没有任何控件快照，客户端手里的控件索引都会被辅助程序拒绝（带着旧 `snapshot_id` 的动作返回 `observe_first`，要求重新读窗口），直到再读一次窗口。凡是发给了辅助程序的窗口读取或动作（`get_window_state` 和各动作工具），只要客户端没收到完整的控件树——失败、被拒绝、被取消、回复被丢弃——都同样换会话，因为辅助程序可能已经在失败前重读了窗口。`list_apps`、`list_windows` 不碰控件快照，不换会话。辅助程序太旧、不支持截图设置时，去掉这个默认值重新请求一次（原请求未发出）。
+- 失败：参数不对、辅助程序报错或连不上时，返回 `isError: true` 和 JSON 错误，不会让连接断开；格式错误或超长的消息由读取线程直接回 JSON-RPC 错误，不进队列，服务器继续处理下一条。辅助程序没能启动或连不上（`relay_unavailable`）时请求一个字节都没发出，等待期间本人的输入不会被记成 agent 的操作。要占前台或剪贴板的请求在连上辅助程序之后、写出请求之前再查一次本人是否空闲（不再等待）：启动辅助程序的几秒里本人回来用电脑了，就返回 `user_active`，请求不发出。`foreground_fallback` 的那次前台读取也一样：这时改为后台读取，之后的轮询再试。
+- 停止开关与操作记录：服务器收下一次工具调用时就读停止开关，这次调用发出的每个请求都带着当时的停止代数和对话（能力握手只带对话：它不改变什么，停止要作为请求本身被拒绝和记录，而不是记成一次读取）；排队等待期间本人按了 Stop，即使随后又 Resume，这次调用也作废。停止期间会动窗口的请求直接返回 `computer_stopped` 并记录，不发给辅助程序。截图只有在带着它的回复真正写出并刷新给客户端之后（保存成功、未被扣下、未被取消、没超输出上限）才确认给中继，记录里才保留。坐标点击、滚动、拖拽可带 `capture_id`（截图的 `result.screenshot.captureId`），与命令行的 `--capture-id` 相同。
+- 会话：每个 MCP 连接用自己的操作上下文，即使在同一个对话里：设置了 `SHIFU_ID`（Shifu 启动的对话）时是 `<SHIFU_ID>.mcp-<进程号>-<随机数>`，开头仍看得出是哪个对话；否则是 `mcp-<进程号>-<随机数>`，从不落到命令行的 `default`。两个连接读同一个窗口也不会混用对方的控件索引，MCP 连接和同一对话的命令行调用也各用各的。工具不接受 `session` 参数。
+- 一个连接按顺序处理工具调用；某次调用在等本人空闲时，后面的调用排队，`ping` 照常立即回复。回复由单独的线程写出，客户端暂时不读输出也不妨碍取消和断开生效；积压未写出的回复超过 64 MB 时，服务器不再回复任何消息（ping 也不回），并结束连接（进程退出），客户端读到的是已写出的回复和输出结束。客户端取消（`notifications/cancelled`）的请求不再给辅助程序发任何东西，也不回复；在等本人空闲的会立刻停下。客户端断开（标准输入关闭）后，正在等的和排队的调用都不再发给辅助程序，排队的 `doctor` 也不再启动权限探测。已经发出的动作不会撤回。
+- 一个批量请求收集的回复超过输出上限时，超出的那条回复被丢弃（并换会话），其余成员不再执行，各自返回 -32000。
+- 只在协商为 2025-03-26 版协议时接受批量消息（一个数组），回复按顺序放在一个数组里；之后的版本取消了批量，整组拒绝。批量里只能调用不改变屏幕的工具（`guide`、`doctor`、`capabilities`、`list_apps`、`list_windows`、`get_window_state`），且 `get_window_state` 不能带 `restore_window`、`keep_foreground` 或 `foreground_fallback`；不符合的批量在执行前整组返回 -32600，这些调用要一条一条发。排队等待的消息超过 64 条时，多出的请求直接返回 -32000（服务器忙），不再积压。
+- `guide` 工具返回的指南把截图说明改成了 MCP 的情形：图片随结果返回，没附上时才需要自己打开路径。
 
 ## 安装与权限
 

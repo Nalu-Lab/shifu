@@ -21,6 +21,7 @@ list-windows 会返回窗口 visibility。可用窗口 ID 后台读取最小化�
 动作回读的 snapshot.treeDiff:true 表示差量：~ 是变化行，- 是删除行，No change 表示控件树未变化；未列出的控件沿用 baselineSnapshotId 对应状态，索引不重排。没有 treeDiff 时按完整树读取。
 需要完整树时使用 get-app-state 或动作 --full-tree；新增、移动、结构变化或缺少可靠基线时自动返回完整树。--match/--limit/--role/--within 筛选之后的下一动作也返回完整树。文字/文件条件始终用完整观察判断，不拿差量中的缺失判消失。
 默认由 SHIFU_ID 隔离操作上下文；外部终端或并发调用应各自指定 --session <名字>。
+只能用 MCP 工具的 Agent 可接 shifu computer mcp（如 claude mcp add shifu-computer -- shifu computer mcp）：工具与子命令同名（get_window_state 即 get-app-state），截图直接作为图片返回；每个 MCP 连接有自己的会话，不与其他连接或命令行调用共用。
 
 每次只执行一个改变界面的动作，等待它的 JSON 回执和新观察后再决定下一步；不要批量盲目操作或自动重试。
 用 --wait-for / --wait-for-gone 和 --timeout-ms 明确界面后置条件；它们只重复观察，不会重做动作。
@@ -78,6 +79,7 @@ Use type-text --element-index N to type into a writable text element you just re
 snapshot.treeDiff:true on an action's read-back means a diff: ~ marks changed lines, - marks removed lines, and No change means the element tree did not change; elements not listed keep their state from baselineSnapshotId, and indexes are not renumbered. Without treeDiff, read it as the full tree.
 When you need the full tree, use get-app-state or --full-tree on an action; additions, moves, structural changes or a missing reliable baseline return the full tree automatically. The action after a --match/--limit/--role/--within filter also returns the full tree. Text and file conditions are always judged on a full observation; absence from a diff never counts as gone.
 SHIFU_ID separates operation contexts by default; external terminals or concurrent calls should each pass --session <name>.
+Agents that can only use MCP tools can connect shifu computer mcp (e.g. claude mcp add shifu-computer -- shifu computer mcp): the tools are named after the subcommands (get_window_state is get-app-state), and screenshots come back as images directly; each MCP connection has its own session, shared with no other connection or CLI call.
 
 Run one interface-changing action at a time, and wait for its JSON receipt and the new observation before deciding the next step; do not batch blind actions or retry automatically.
 State the interface postcondition with --wait-for / --wait-for-gone and --timeout-ms; they only repeat the observation and never redo the action.
