@@ -20,6 +20,7 @@ const USAGE: &str = "shifu — 多 agent 终端工作台
                                问另一个对话并等它用 shifu reply 回答；等不到时答复自动送回你的对话
   shifu reply <提问编号> <答复>   回答别的对话用 shifu ask 问你的问题
   shifu read <对话> [行数]       看另一个对话最近显示的内容，不用去屏幕上打开它
+  shifu record [任务]           一个任务里各对话互相交代、提问、回答和签字的记录，按时间排
   shifu inbox <对话> [消息ID] [--cancel]
                                查看追加消息回执，或取消尚未送入的消息
   shifu stepfun                用 Step Plan 订阅开始或继续 StepFun 会话
@@ -60,6 +61,7 @@ usage:
                                answer a question another conversation asked you with shifu ask
   shifu read <conversation> [lines]
                                see what another conversation showed lately, without opening it on screen
+  shifu record [task]          what a task's conversations told, asked, answered and signed, in time order
   shifu inbox <conversation> [message id] [--cancel]
                                see receipts of queued messages, or cancel one not yet delivered
   shifu stepfun                start or continue a StepFun session with the Step Plan subscription
@@ -101,6 +103,7 @@ fn subcommand_usage(cmd: &str) -> Option<&'static str> {
         "ask" => shifu::lang::tr("用法: shifu ask <对话> [--wait 秒] <问题>", "usage: shifu ask <conversation> [--wait seconds] <question>"),
         "reply" => shifu::lang::tr("用法: shifu reply <提问编号> <答复>", "usage: shifu reply <question id> <answer>"),
         "read" => shifu::lang::tr("用法: shifu read <对话> [行数]", "usage: shifu read <conversation> [lines]"),
+        "record" => shifu::record::usage(),
         "agents" => shifu::lang::tr(shifu::clis::AGENTS_USAGE, shifu::clis::AGENTS_USAGE_EN),
         _ => return None,
     })
@@ -113,7 +116,7 @@ fn wants_help(args: &[String]) -> bool {
 /// Commands that work on the desktop app's conversations and settings. They choose its home before anything else,
 /// in particular before any text is put into a language: `shifu::lang` decides once, from the home in effect, so
 /// the app's own language choice counts.
-const APP_COMMANDS: [&str; 10] = ["added", "agents", "status", "tell", "resume", "inbox", "ask", "reply", "read", "remote"];
+const APP_COMMANDS: [&str; 11] = ["added", "agents", "status", "tell", "resume", "inbox", "ask", "reply", "read", "record", "remote"];
 
 /// Picks the home for this run, once, at the real entry point (it sets environment variables, which is only safe
 /// while the process is single-threaded; `dispatch` itself never does, so tests can call it). App commands use the
@@ -192,6 +195,7 @@ fn dispatch(args: &[String]) -> Result<(), String> {
         Some("read") => {
             bridge::cmd_read(&args[1..])
         }
+        Some("record") => shifu::record::cmd_record(&args[1..]),
         Some("sidebar") => sidebar::run(),
         Some("version") => {
             println!("{}", shifu::SOURCE);
@@ -215,7 +219,7 @@ mod tests {
 
     #[test]
     fn help_flag_is_usage_for_commands_that_create_or_send() {
-        for cmd in ["new", "tell", "resume", "inbox", "act", "status", "ask", "reply", "read", "agents"] {
+        for cmd in ["new", "tell", "resume", "inbox", "act", "status", "ask", "reply", "read", "record", "agents"] {
             assert!(subcommand_usage(cmd).is_some(), "{cmd}");
             assert!(wants_help(&s(&[cmd, "--help"])));
             assert!(wants_help(&s(&[cmd, "-h"])));
@@ -226,7 +230,7 @@ mod tests {
 
     #[test]
     fn help_dispatch_does_not_touch_sessions() {
-        for cmd in ["new", "tell", "resume", "inbox", "act", "status", "ask", "reply", "read", "agents"] {
+        for cmd in ["new", "tell", "resume", "inbox", "act", "status", "ask", "reply", "read", "record", "agents"] {
             assert_eq!(dispatch(&s(&[cmd, "--help"])), Ok(()), "{cmd}");
         }
     }

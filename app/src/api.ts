@@ -121,6 +121,17 @@ export const taskDelete = (id: string) => invoke<TaskFile>("task_delete", { id }
 export const projectReorder = (paths: string[]) => invoke<TaskFile>("project_reorder", { paths });
 export const taskReorder = (project: string, ids: string[]) => invoke<TaskFile>("task_reorder", { project, ids });
 /** Drag a conversation within its task: the whole displayed order of that task is sent. */
+/** One line of a task's record (#359), as `shifu::record::Event`. */
+export interface RecordEvent {
+  at: number;
+  kind: "told" | "asked" | "answered" | "signed" | "sent_back";
+  from: string | null;
+  to: string | null;
+  text: string;
+  commit?: string;
+}
+/** What the task's conversations told, asked, answered and signed, oldest first (the last 200). */
+export const taskRecord = (id: string) => invoke<RecordEvent[]>("task_record", { id });
 export const agentReorder = (task: string, names: string[]) => invoke<TaskFile>("agent_reorder", { task, names });
 /** "Make Lead" (#355): `names` is the new order, the lead first. The lead and the task's others are told. */
 export const taskMakeLead = (task: string, names: string[]) => invoke<TaskFile>("task_make_lead", { task, names });

@@ -119,6 +119,36 @@ fn resolve<'a>(tasks: &'a [Task], wanted: Option<&str>, agent: Option<&str>) -> 
     }
 }
 
+/// A task as the task record (`crate::record`) needs it: id, shown name, its conversations.
+pub(crate) struct TaskInfo {
+    pub id: String,
+    pub name: String,
+    pub agents: Vec<String>,
+}
+
+/// The task `wanted` names (its id or shown name), else the one `agent` belongs to.
+pub(crate) fn find_task(home: &Path, wanted: Option<&str>, agent: Option<&str>) -> Res<TaskInfo> {
+    let list = named_tasks(home)?;
+    let task = resolve(&list, wanted, if wanted.is_some() { None } else { agent })?;
+    Ok(TaskInfo { id: task.id.clone(), name: task.name.clone(), agents: task.agents.clone() })
+}
+
+/// One sign-off for the task record: when, by whom, approved or not, what was checked, at which commit.
+pub(crate) struct SignedRow {
+    pub at: u64,
+    pub by: Option<String>,
+    pub approved: bool,
+    pub checked: String,
+    pub commit: Option<String>,
+}
+
+/// The task's sign-offs, oldest first; none when it has no history yet.
+pub(crate) fn signed(home: &Path, task_id: &str) -> Res<Vec<SignedRow>> {
+    Ok(read(home, task_id)?.into_iter().map(|r| SignedRow {
+        at: r.at, by: r.by, approved: r.verdict == Verdict::Approved, checked: r.checked, commit: r.commit,
+    }).collect())
+}
+
 #[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
 enum Verdict {

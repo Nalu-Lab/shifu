@@ -607,6 +607,13 @@ async fn task_make_lead(app: AppHandle, task: String, names: Vec<String>) -> Res
     }).await
 }
 
+/// The task record (#359): what the task's conversations told, asked, answered and signed, the last 200.
+#[tauri::command]
+async fn task_record(cfg: State<'_, Config>, id: String) -> Result<Vec<shifu::record::Event>, String> {
+    let home = cfg.home.clone();
+    off_main(move || shifu::record::task_events(&home, &id, 200)).await?
+}
+
 #[tauri::command]
 async fn path_reveal(path: String) -> Result<(), String> {
     off_main(move || session::reveal(&path)).await?
@@ -1072,6 +1079,7 @@ fn main() {
             project_reorder,
             task_reorder,
             agent_reorder,
+            task_record,
             task_make_lead,
             task_goals_get,
             task_goal_save,

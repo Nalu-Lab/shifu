@@ -106,6 +106,10 @@ pub struct Input {
     /// message used to sit unsent in the input box.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub full_text: Option<PathBuf>,
+    /// The conversation that sent it (`shifu tell`/`ask` from inside Shifu, #359), for the task record. Older
+    /// messages say it only in their text ("(from X)", "（X转来）").
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub from: Option<String>,
 }
 
 /// Longest message the queue takes; a longer one has to be saved elsewhere and pointed at.
@@ -208,7 +212,13 @@ pub fn enqueue(
     expires_at: Option<u64>,
     stop_file: Option<&Path>,
 ) -> Res<Input> {
-    enqueue_input(home, agent, id, text, expires_at, stop_file, None)
+    enqueue_input(home, agent, id, text, expires_at, stop_file, None, None)
+}
+
+/// `enqueue`, recording the conversation that sends it (#359).
+pub fn enqueue_from(home: &Path, agent: &Agent, id: &str, text: &str, from: Option<&str>, expires_at: Option<u64>,
+                    stop_file: Option<&Path>) -> Res<Input> {
+    enqueue_input(home, agent, id, text, expires_at, stop_file, None, from)
 }
 
 /// A task introduction may already have a receipt even when the membership index was not saved.
@@ -217,7 +227,7 @@ pub fn enqueue_introduction(home: &Path, agent: &Agent, task_id: &str, text: &st
     let prefix = format!("goal-{task_id}-");
     let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
     let id = format!("{prefix}{}", stamp.as_nanos());
-    enqueue_input(home, agent, &id, text, None, None, Some(&prefix))
+    enqueue_input(home, agent, &id, text, None, None, Some(&prefix), None)
 }
 
 fn previous_introduction(dir: &Path, prefix: &str, agent: &Agent, startup_pane_pid: Option<u32>, text: &str) -> Res<Option<Input>> {
@@ -236,8 +246,9 @@ fn previous_introduction(dir: &Path, prefix: &str, agent: &Agent, startup_pane_p
     Ok(None)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn enqueue_input(home: &Path, agent: &Agent, id: &str, text: &str, expires_at: Option<u64>,
-                 stop_file: Option<&Path>, introduction_prefix: Option<&str>) -> Res<Input> {
+                 stop_file: Option<&Path>, introduction_prefix: Option<&str>, from: Option<&str>) -> Res<Input> {
     if !matches!(agent.kind, Kind::Codex | Kind::Claude) {
         return Err("queued input currently supports Codex and Claude conversations".into());
     }
@@ -338,6 +349,7 @@ fn enqueue_input(home: &Path, agent: &Agent, id: &str, text: &str, expires_at: O
         transcript_scanned: transcript_offset,
         native_receipt_end: None,
         full_text,
+        from: from.map(str::to_string),
     };
     save(&dest, &input)?;
     Ok(input)
@@ -1643,6 +1655,11 @@ mod tests {
         assert!(composer_contains(Kind::Claude, &screen, &row.text));
         let short = enqueue(&home, &agent, "short", "（组长转来）测完告诉我", None, None).unwrap();
         assert_eq!((short.text.as_str(), short.full_text.is_none()), ("（组长转来）测完告诉我", true));
+        // The sender is kept with the message (#359), and only when there is one.
+        let sent = enqueue_from(&home, &agent, "sent", "测完了", Some("codex-a"), None, None).unwrap();
+        assert_eq!(read(&path(&home, "demo", "sent").unwrap()).unwrap().from.as_deref(), Some("codex-a"));
+        assert_eq!(sent.from.as_deref(), Some("codex-a"));
+        assert!(!fs::read_to_string(path(&home, "demo", "short").unwrap()).unwrap().contains("\"from\""));
         fs::remove_dir_all(home).unwrap();
     }
     #[test]
