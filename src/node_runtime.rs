@@ -1,0 +1,1601 @@
+//! Shifu's own Node.js, for a Mac without one: most agents' one-line installers are `npm install -g …`, so before
+//! this a newcomer had to install Node.js by hand first.
+//!
+//! - **Where from:** the official build on nodejs.org (`https://nodejs.org/dist`). The version is the newest LTS
+//!   release in `index.json` that has this Mac's tarball, resolved when it is installed or updated, so a Node
+//!   security release needs no Shifu release; it must be Node 20+ (the browser runtime's floor).
+//! - **Checked:** the tarball's SHA-256 must match the line for it in that release's `SHASUMS256.txt`, always fetched
+//!   from nodejs.org over HTTPS (with `index.json`): a mirror (`SHIFU_NODE_MIRROR`) only serves the tarball, never
+//!   the checksum. A mismatch deletes it and installs nothing. Every entry of the archive must lie inside its release
+//!   folder, and its `bin/node` must be a regular file there, before it is run.
+//! - **Where to:** `~/.shifu/runtime/node-<version>`, unpacked in a temporary folder beside it and renamed into
+//!   place, so the folder is either whole or not there. A `node-<version>` that is there and is not whole all the
+//!   same (a crash, a damaged or deleted `bin/node`) is reported by `status` as broken and replaced by the next
+//!   install or update; nothing else in the runtime is touched. `~/.shifu/runtime/node` is a symlink to the version
+//!   in use, switched with one rename on update. Agents go into `~/.shifu/runtime/npm-global` (`npm install -g --prefix`).
+//!   No sudo, and nothing outside `~/.shifu/runtime` is touched: not `/usr/local`, Homebrew or the user's npm config.
+//!   Removing takes only what Shifu made there, and a runtime folder that is a symlink is refused. A file or folder
+//!   named `node` there that is not Shifu's link is never replaced or removed.
+//! - **Downloads:** curl ignores the person's `~/.curlrc`, speaks only HTTPS, and is bounded in time and size.
+//! - **Lock:** `~/.shifu/.node-runtime.lock`, outside the folder removal deletes and never unlinked, so install,
+//!   update and remove always queue on the same file.
+//! - **Its own options:** Shifu runs its Node (the version check) and its npm (the line that installs an agent)
+//!   without the `NODE_OPTIONS` of the shell it was started from. The agents themselves run with the person's
+//!   environment, unchanged.
+//! - **Who wins:** both `bin` folders go at the very end of the PATH Shifu's sessions and detection use
+//!   (`clis::fallback_dirs`), after the user's own PATH, so a Node or agent the user installed is always found first.
+//! - **Used by:** `shifu node install|update|remove|status` and the app's setup checklist (status and remove
+//!   directly; install and update typed into a terminal tab as `shifu node …`, so the person sees it run).
+
+use serde::Serialize;
+use serde_json::json;
+use std::fs;
+use std::io::Read;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::time::Duration;
+
+/// Where official Node.js releases are published, and the only place the release list and checksums are read from.
+pub const DIST: &str = "https://nodejs.org/dist";
+/// StepFun's Pi runtime, in its own folder (`stepfun::default_runtime_path`), pinned as docs/STEPFUN.md says.
+pub const STEPFUN_PI_INSTALL: &str =
+    "npm install --prefix \"$HOME/.local/share/shifu/stepfun\" --no-audit --no-fund --ignore-scripts @mariozechner/pi-coding-agent@0.73.1";
+/// Where a person installs Node.js themselves: what every failure points to.
+pub const DOWNLOAD_PAGE: &str = "https://nodejs.org/en/download";
+/// Free space wanted before a download: the tarball (~50 MB) and the unpacked folder (~200 MB), with room to spare.
+pub const MIN_FREE: u64 = 600 * 1024 * 1024;
+/// The most a tarball may weigh (they are ~50 MB): a server sending more is cut off.
+const MAX_TARBALL: u64 = 512 * 1024 * 1024;
+/// The most `index.json` or `SHASUMS256.txt` may weigh.
+const MAX_TEXT: u64 = 16 * 1024 * 1024;
+/// How long the tarball may take in all, in seconds; a stalled download ends after a minute (`--speed-time`).
+const MAX_DOWNLOAD_SECS: u64 = 2 * 60 * 60;
+/// The oldest Node the agents and the browser runtime accept.
+const MIN_MAJOR: u32 = 20;
+
+/// Shifu's runtime folders under one user home.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Layout {
+    pub root: PathBuf,
+}
+
+impl Layout {
+    /// `<user_home>/.shifu/runtime`: fixed, shared by the app and the CLI whatever `SHIFU_HOME` says.
+    pub fn for_home(user_home: impl AsRef<Path>) -> Layout {
+        Layout { root: user_home.as_ref().join(".shifu/runtime") }
+    }
+
+    /// For `$HOME`.
+    pub fn current() -> Layout {
+        Layout::for_home(std::env::var_os("HOME").unwrap_or_default())
+    }
+
+    /// The symlink to the Node in use.
+    pub fn node_link(&self) -> PathBuf {
+        self.root.join("node")
+    }
+
+    pub fn node_bin(&self) -> PathBuf {
+        self.node_link().join("bin")
+    }
+
+    /// Where agents installed with this Node go.
+    pub fn npm_prefix(&self) -> PathBuf {
+        self.root.join("npm-global")
+    }
+
+    pub fn npm_bin(&self) -> PathBuf {
+        self.npm_prefix().join("bin")
+    }
+
+    fn version_dir(&self, version: &str) -> PathBuf {
+        self.root.join(format!("node-{version}"))
+    }
+
+    /// The version the symlink points at (`v22.12.0`), when it points at a whole install.
+    pub fn version(&self) -> Option<String> {
+        let target = fs::read_link(self.node_link()).ok()?;
+        let version = target.file_name()?.to_str()?.strip_prefix("node-")?.to_string();
+        crate::clis::is_executable(&self.version_dir(&version).join("bin/node")).then_some(version)
+    }
+
+    /// `node-<version>` holds a `bin/node` of its own (a regular, executable file) that runs and says it is that
+    /// version: what install and update take as already installed.
+    fn runs(&self, version: &str) -> bool {
+        let dir = self.version_dir(version);
+        let node = dir.join("bin/node");
+        node_inside(&dir, &node) && crate::clis::is_executable(&node) && node_says(&node).as_deref() == Some(version)
+    }
+
+    /// The version in use, when its `node` really runs.
+    fn working(&self) -> Option<String> {
+        self.version().filter(|v| self.runs(v))
+    }
+
+    /// With no version in use: the one that is there in name only, its `node-<version>` folder without a `bin/node`
+    /// that can be run (an install cut short, a deleted or damaged file). The one the `node` link names, else the
+    /// newest folder. Read from the files alone (nothing is run), so the app can ask often.
+    pub fn broken(&self) -> Option<String> {
+        if self.version().is_some() {
+            return None;
+        }
+        let named = |name: &std::ffi::OsStr| name.to_str()?.strip_prefix("node-").filter(|v| parse_version(v).is_some()).map(str::to_string);
+        let linked = fs::read_link(self.node_link()).ok().and_then(|target| named(target.file_name()?));
+        linked.or_else(|| {
+            let found = fs::read_dir(&self.root).into_iter().flatten().flatten().filter_map(|e| named(&e.file_name()));
+            found.max_by_key(|v| parse_version(v))
+        })
+    }
+
+    /// `path` lies inside Shifu's runtime folder.
+    pub fn owns(&self, path: &Path) -> bool {
+        path.starts_with(&self.root)
+    }
+
+    /// `~/.shifu/.node-runtime.lock`: outside the runtime folder, so removing it never takes the lock with it.
+    pub fn lock_path(&self) -> PathBuf {
+        self.root.parent().unwrap_or(Path::new("/")).join(".node-runtime.lock")
+    }
+
+    /// The home it was made for is an absolute path. With `HOME` unset, empty or relative the root would be
+    /// `.shifu/runtime` inside whatever folder the command runs in: nothing is read, made or removed there.
+    fn absolute(&self) -> Result<(), String> {
+        if self.root.is_absolute() {
+            return Ok(());
+        }
+        Err(crate::trf!(
+            "HOME 没有设置，或不是绝对路径：Shifu 的 Node.js 放在 ~/.shifu/runtime，不会放进当前目录（{}）。什么也没动；设好 HOME 再试。",
+            "HOME is not set or is not an absolute path: Shifu's Node.js lives in ~/.shifu/runtime, never in the current folder ({}). Nothing was changed; set HOME and try again.",
+            self.root.display()
+        ))
+    }
+
+    /// The root is an absolute `<home>/.shifu/runtime` and, when it exists, a real folder (not a symlink to
+    /// somewhere else).
+    fn check(&self) -> Result<(), String> {
+        self.absolute()?;
+        let named = self.root.file_name().is_some_and(|n| n == "runtime")
+            && self.root.parent().and_then(Path::file_name).is_some_and(|n| n == ".shifu");
+        if !named {
+            return Err(crate::trf!("{} 不是 Shifu 的运行时目录（~/.shifu/runtime）", "{} is not Shifu's runtime folder (~/.shifu/runtime)", self.root.display()));
+        }
+        match fs::symlink_metadata(&self.root) {
+            Ok(m) if !m.file_type().is_dir() => Err(crate::trf!(
+                "{} 是链接或文件，不是 Shifu 建的目录；没有动它",
+                "{} is a link or a file, not the folder Shifu made; it was left alone",
+                self.root.display()
+            )),
+            _ => Ok(()),
+        }
+    }
+
+    /// Holds the runtime's lock (released when dropped); the folder holding it is created if needed.
+    fn lock(&self) -> Result<fs::File, String> {
+        let path = self.lock_path();
+        if let Some(dir) = path.parent() {
+            fs::create_dir_all(dir).map_err(|e| crate::trf!("创建 {} 失败：{e}", "Creating {} failed: {e}", dir.display()))?;
+        }
+        let file = fs::OpenOptions::new().create(true).truncate(false).write(true).open(&path)
+            .map_err(|e| crate::trf!("打开 {} 失败：{e}", "Opening {} failed: {e}", path.display()))?;
+        file.lock().map_err(|e| crate::trf!("锁 {} 失败：{e}", "Locking {} failed: {e}", path.display()))?;
+        Ok(file)
+    }
+}
+
+/// The folders sessions and detection look in last: agents installed with Shifu's Node, then that Node. Listed
+/// whether or not they exist yet, so what an install puts there is found without a restart.
+pub fn bin_dirs(user_home: &str) -> Vec<String> {
+    if user_home.is_empty() {
+        return Vec::new();
+    }
+    let layout = Layout::for_home(user_home);
+    [layout.npm_bin(), layout.node_bin()].iter().map(|p| p.to_string_lossy().into_owned()).collect()
+}
+
+/// `path` exactly as it is (empty entries too: they are the current folder, which project-local agents rely on;
+/// a wholly empty PATH is one such entry), with Shifu's runtime folders appended when it does not list them yet.
+pub fn with_managed(path: &str, user_home: &str) -> String {
+    let listed: Vec<&str> = path.split(':').collect();
+    let extra: Vec<String> = bin_dirs(user_home).into_iter().filter(|d| !listed.contains(&d.as_str())).collect();
+    if extra.is_empty() { path.to_string() } else { format!("{path}:{}", extra.join(":")) }
+}
+
+/// This Mac's build on nodejs.org: its name in file names and its key in `index.json`'s `files`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Platform {
+    pub dist: &'static str,
+    pub key: &'static str,
+}
+
+pub const DARWIN_ARM64: Platform = Platform { dist: "darwin-arm64", key: "osx-arm64-tar" };
+pub const DARWIN_X64: Platform = Platform { dist: "darwin-x64", key: "osx-x64-tar" };
+
+/// `None` off macOS: there Shifu does not offer its own Node and the person installs it.
+pub fn platform() -> Option<Platform> {
+    match (std::env::consts::OS, std::env::consts::ARCH) {
+        ("macos", "aarch64") => Some(DARWIN_ARM64),
+        ("macos", "x86_64") => Some(DARWIN_X64),
+        _ => None,
+    }
+}
+
+/// What the checklist and `shifu node status` show.
+#[derive(Serialize, Debug, Clone, PartialEq)]
+pub struct Status {
+    /// Shifu can download Node for this Mac.
+    pub supported: bool,
+    /// The version in use (`v22.12.0`); `None` when Shifu's Node is not installed.
+    pub version: Option<String>,
+    /// A version whose folder is there but cannot be used (see `Layout::broken`); install or update replaces it.
+    pub broken: Option<String>,
+    pub dir: PathBuf,
+    /// The programs agents installed with it put in its `bin` (they go when it is removed).
+    pub agents: Vec<String>,
+}
+
+pub fn status(layout: &Layout) -> Status {
+    let mut agents: Vec<String> = fs::read_dir(layout.npm_bin())
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .filter(|n| !n.starts_with('.'))
+        .collect();
+    agents.sort();
+    Status { supported: platform().is_some(), version: layout.version(), broken: layout.broken(), dir: layout.root.clone(), agents }
+}
+
+/// Why Shifu's Node could not be installed. Every message ends by pointing to nodejs.org, the way it was done before.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Failure {
+    /// nodejs.org could not be reached (offline, DNS, a proxy, a timeout).
+    Offline(String),
+    /// The download does not match its SHA-256 in SHASUMS256.txt.
+    Checksum { file: String, expected: String, actual: String },
+    /// Not enough free space, before or during the download or unpacking.
+    DiskFull,
+    /// Shifu does not download Node for this system.
+    Unsupported,
+    Other(String),
+}
+
+impl Failure {
+    pub fn code(&self) -> &'static str {
+        match self {
+            Failure::Offline(_) => "offline",
+            Failure::Checksum { .. } => "checksum",
+            Failure::DiskFull => "disk_full",
+            Failure::Unsupported => "unsupported",
+            Failure::Other(_) => "failed",
+        }
+    }
+
+    /// One message in the CLI's language, ending with the nodejs.org page.
+    pub fn message(&self) -> String {
+        let what = match self {
+            Failure::Offline(detail) => crate::trf!(
+                "没连上 nodejs.org（{detail}）。联网后再试一次。",
+                "Could not reach nodejs.org ({detail}). Try again once you are online."
+            ),
+            Failure::Checksum { file, expected, actual } => crate::trf!(
+                "下载的 {file} 和 nodejs.org 公布的 SHA-256 不符（应为 {expected}，实为 {actual}），已删除，什么也没装。",
+                "The downloaded {file} does not match the SHA-256 nodejs.org publishes (expected {expected}, got {actual}); it was deleted and nothing was installed."
+            ),
+            Failure::DiskFull => crate::trf!(
+                "磁盘空间不够：Shifu 的 Node.js 需要约 {} MB。清出空间后再试。",
+                "Not enough disk space: Shifu's Node.js needs about {} MB. Free some space and try again.",
+                MIN_FREE / (1024 * 1024)
+            ),
+            Failure::Unsupported => crate::lang::tr("Shifu 只在 Mac 上下载自己的 Node.js。", "Shifu downloads its own Node.js only on a Mac.").to_string(),
+            Failure::Other(detail) => crate::trf!("没装好 Node.js：{detail}", "Node.js was not installed: {detail}"),
+        };
+        crate::trf!("{what}\n也可以自己从 {} 安装 Node.js。", "{what}\nYou can also install Node.js yourself from {}.", DOWNLOAD_PAGE)
+    }
+}
+
+/// A place releases are read from. Tests use a local `http://127.0.0.1` server.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Source {
+    pub base: String,
+}
+
+impl Source {
+    /// nodejs.org itself.
+    pub fn official() -> Source {
+        Source { base: DIST.into() }
+    }
+
+    /// Where the tarball comes from: an `https://` mirror in `mirror` (`SHIFU_NODE_MIRROR`) for people who cannot
+    /// download from nodejs.org, else nodejs.org. The checksum it must match never comes from here.
+    pub fn tarballs(mirror: Option<&str>) -> Source {
+        let mirror = mirror.filter(|m| m.starts_with("https://")).map(|m| m.trim_end_matches('/').to_string());
+        Source { base: mirror.unwrap_or_else(|| DIST.into()) }
+    }
+
+    /// The protocol curl may use: HTTPS, or plain HTTP only to this machine.
+    fn proto(&self) -> Result<&'static str, Failure> {
+        if self.base.starts_with("https://") {
+            Ok("=https")
+        } else if self.base.starts_with("http://127.0.0.1:") || self.base.starts_with("http://localhost:") {
+            Ok("=http")
+        } else {
+            Err(Failure::Other(format!("{} is not an https:// address", self.base)))
+        }
+    }
+}
+
+/// How an install runs; the defaults are the real ones, tests change them.
+#[derive(Debug, Clone)]
+pub struct Options {
+    /// Where the tarball is downloaded from (nodejs.org or a mirror).
+    pub source: Source,
+    /// Where `index.json` and `SHASUMS256.txt` are read from: nodejs.org, whatever `source` is.
+    pub checksums: Source,
+    pub platform: Platform,
+    /// Free bytes required before downloading.
+    pub min_free: u64,
+    /// Show curl's progress bar (on stderr, for a person watching the terminal).
+    pub progress: bool,
+}
+
+impl Options {
+    pub fn here(progress: bool) -> Result<Options, Failure> {
+        let mirror = std::env::var("SHIFU_NODE_MIRROR").ok();
+        Ok(Options {
+            source: Source::tarballs(mirror.as_deref()),
+            checksums: Source::official(),
+            platform: platform().ok_or(Failure::Unsupported)?,
+            min_free: MIN_FREE,
+            progress,
+        })
+    }
+}
+
+/// `v22.12.0` → (22, 12, 0); `None` for anything else (pre-releases included).
+fn parse_version(v: &str) -> Option<(u32, u32, u32)> {
+    let mut parts = v.strip_prefix('v')?.split('.').map(|p| p.parse::<u32>().ok());
+    let version = (parts.next()??, parts.next()??, parts.next()??);
+    parts.next().is_none().then_some(version)
+}
+
+/// The newest LTS release in nodejs.org's `index.json` that has `platform`'s tarball and is Node 20+.
+pub fn latest_lts(index_json: &str, platform: Platform) -> Option<String> {
+    let releases: Vec<serde_json::Value> = serde_json::from_str(index_json).ok()?;
+    releases
+        .iter()
+        .filter(|r| r["lts"].as_str().is_some_and(|name| !name.is_empty()))
+        .filter(|r| r["files"].as_array().is_some_and(|f| f.iter().any(|k| k == platform.key)))
+        .filter_map(|r| r["version"].as_str())
+        .filter_map(|v| parse_version(v).filter(|p| p.0 >= MIN_MAJOR).map(|p| (p, v)))
+        .max_by_key(|(p, _)| *p)
+        .map(|(_, v)| v.to_string())
+}
+
+/// The SHA-256 SHASUMS256.txt gives for `file` (lowercase hex).
+pub fn expected_sha(shasums: &str, file: &str) -> Option<String> {
+    shasums.lines().find_map(|line| {
+        let (hash, name) = line.trim().split_once(char::is_whitespace)?;
+        (name.trim().trim_start_matches('*') == file && hash.len() == 64 && hash.bytes().all(|b| b.is_ascii_hexdigit()))
+            .then(|| hash.to_ascii_lowercase())
+    })
+}
+
+pub fn sha256_file(path: &Path) -> std::io::Result<String> {
+    use sha2::Digest;
+    let mut file = fs::File::open(path)?;
+    let mut hasher = sha2::Sha256::new();
+    let mut buf = vec![0u8; 1 << 16];
+    loop {
+        let n = file.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    Ok(hasher.finalize().iter().map(|b| format!("{b:02x}")).collect())
+}
+
+/// Bytes this user may still write on the disk holding `dir` (or its nearest existing parent).
+fn free_bytes(dir: &Path) -> Option<u64> {
+    use std::os::unix::ffi::OsStrExt;
+    let existing = dir.ancestors().find(|d| d.exists())?;
+    let c = std::ffi::CString::new(existing.as_os_str().as_bytes()).ok()?;
+    // SAFETY: `c` is a valid NUL-terminated path and `stat` a zeroed struct the call fills in.
+    unsafe {
+        let mut stat: libc::statvfs = std::mem::zeroed();
+        (libc::statvfs(c.as_ptr(), &mut stat) == 0).then(|| stat.f_bavail as u64 * stat.f_frsize as u64)
+    }
+}
+
+fn is_disk_full(e: &std::io::Error) -> bool {
+    e.raw_os_error() == Some(libc::ENOSPC)
+}
+
+fn io_failure(what: &str, e: std::io::Error) -> Failure {
+    if is_disk_full(&e) { Failure::DiskFull } else { Failure::Other(format!("{what}: {e}")) }
+}
+
+/// curl without the person's `~/.curlrc` (`-q`, which curl only takes as its first argument): a proxy, output file
+/// or protocol set there would change what Shifu downloads and from where.
+fn curl() -> Command {
+    let mut cmd = Command::new(if Path::new("/usr/bin/curl").is_file() { "/usr/bin/curl" } else { "curl" });
+    cmd.arg("-q");
+    cmd
+}
+
+/// curl's exit codes for a network that is not there (no DNS, no connection, a timeout, TLS cut off).
+fn curl_failure(code: Option<i32>, stderr: &str, url: &str, dir: &Path, min_free: u64) -> Failure {
+    // "curl: (7) Failed to connect…" → "Failed to connect…"
+    let detail = stderr.trim().trim_start_matches("curl: ");
+    let detail = detail.strip_prefix('(').and_then(|d| d.split_once(") ")).map_or(detail, |(_, rest)| rest).to_string();
+    match code {
+        Some(5 | 6 | 7 | 28 | 35 | 52 | 55 | 56) => Failure::Offline(if detail.is_empty() { url.into() } else { detail }),
+        // A write error: most often the disk.
+        Some(23) if free_bytes(dir).is_some_and(|f| f < min_free) => Failure::DiskFull,
+        _ => Failure::Other(if detail.is_empty() { format!("curl {url}: {code:?}") } else { format!("{url}: {detail}") }),
+    }
+}
+
+/// The curl that downloads `url` into `out`: bounded in time and size.
+fn download_command(opts: &Options, url: &str, out: &Path) -> Result<Command, Failure> {
+    let proto = opts.source.proto()?;
+    let mut cmd = curl();
+    cmd.args(["--fail", "--location", "--show-error", "--proto", proto, "--proto-redir", proto])
+        .args(["--connect-timeout", "20", "--speed-limit", "1024", "--speed-time", "60"])
+        .args(["--max-time", &MAX_DOWNLOAD_SECS.to_string(), "--max-filesize", &MAX_TARBALL.to_string()])
+        .arg(if opts.progress { "--progress-bar" } else { "--silent" })
+        .arg("--output")
+        .arg(out)
+        .arg(url)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(if opts.progress { Stdio::inherit() } else { Stdio::piped() });
+    Ok(cmd)
+}
+
+/// Downloads `url` into `out`, failing on HTTP errors, on a download that stalls for a minute and on one that is
+/// larger or slower than any Node tarball.
+fn download(opts: &Options, url: &str, out: &Path) -> Result<(), Failure> {
+    let mut cmd = download_command(opts, url, out)?;
+    let child = cmd.spawn().map_err(|e| Failure::Other(format!("curl: {e}")))?;
+    let output = child.wait_with_output().map_err(|e| Failure::Other(format!("curl: {e}")))?;
+    if output.status.success() {
+        return Ok(());
+    }
+    let dir = out.parent().unwrap_or(Path::new("/"));
+    Err(curl_failure(output.status.code(), &String::from_utf8_lossy(&output.stderr), url, dir, opts.min_free))
+}
+
+/// The curl that prints `url`, read from `opts.checksums`: bounded in time and size.
+fn fetch_command(opts: &Options, url: &str) -> Result<Command, Failure> {
+    let proto = opts.checksums.proto()?;
+    let mut cmd = curl();
+    cmd.args(["--fail", "--location", "--silent", "--show-error", "--proto", proto, "--proto-redir", proto])
+        .args(["--connect-timeout", "20", "--max-time", "120", "--max-filesize", &MAX_TEXT.to_string()])
+        .arg(url)
+        .stdin(Stdio::null());
+    Ok(cmd)
+}
+
+/// A small text file (index.json, SHASUMS256.txt) from `opts.checksums`, that is nodejs.org.
+fn fetch_text(opts: &Options, url: &str) -> Result<String, Failure> {
+    let mut cmd = fetch_command(opts, url)?;
+    let limits = crate::subprocess::Limits { timeout: Duration::from_secs(150), max_bytes: MAX_TEXT as usize, own_group: true };
+    let out = crate::subprocess::run(&mut cmd, &limits).map_err(|e| Failure::Other(format!("curl: {e}")))?;
+    match out.status {
+        Some(s) if s.success() && !out.stdout_truncated => String::from_utf8(out.stdout).map_err(|_| Failure::Other(format!("{url}: not text"))),
+        status => Err(curl_failure(status.and_then(|s| s.code()), &String::from_utf8_lossy(&out.stderr), url, Path::new("/"), 0)),
+    }
+}
+
+/// The newest LTS for `opts.platform`, asked of nodejs.org now.
+pub fn resolve_latest(opts: &Options) -> Result<String, Failure> {
+    let index = fetch_text(opts, &format!("{}/index.json", opts.checksums.base))?;
+    latest_lts(&index, opts.platform).ok_or_else(|| Failure::Other(crate::lang::tr("nodejs.org 的版本列表里没有适合这台 Mac 的 LTS 版本", "nodejs.org's release list has no LTS build for this Mac").into()))
+}
+
+/// A folder deleted when dropped, unless kept: what a failed install leaves behind is removed.
+struct Scratch(PathBuf);
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+/// Checks the root, takes the lock, creates the root and checks it again (it may have changed meanwhile).
+fn lock_root(layout: &Layout) -> Result<fs::File, Failure> {
+    layout.check().map_err(Failure::Other)?;
+    let lock = layout.lock().map_err(Failure::Other)?;
+    layout.check().map_err(Failure::Other)?;
+    fs::create_dir_all(&layout.root).map_err(|e| io_failure(&layout.root.display().to_string(), e))?;
+    layout.check().map_err(Failure::Other)?;
+    Ok(lock)
+}
+
+/// Every entry `tar -tzf` lists lies inside `stem/`: no absolute path, no `..`, nothing beside it.
+pub fn entries_inside(listing: &str, stem: &str) -> Result<(), String> {
+    for entry in listing.lines().map(str::trim).filter(|l| !l.is_empty()) {
+        let entry = entry.strip_prefix("./").unwrap_or(entry);
+        let inside = !entry.starts_with('/')
+            && !entry.split('/').any(|part| part == "..")
+            && (entry.trim_end_matches('/') == stem || entry.starts_with(&format!("{stem}/")));
+        if !inside {
+            return Err(crate::trf!("下载的压缩包里有 {stem}/ 以外的条目：{entry}", "The download has an entry outside {stem}/: {entry}"));
+        }
+    }
+    Ok(())
+}
+
+/// `node` is a regular file (not a link) that really lies inside `top`.
+fn node_inside(top: &Path, node: &Path) -> bool {
+    let regular = fs::symlink_metadata(node).is_ok_and(|m| m.file_type().is_file());
+    let inside = match (fs::canonicalize(top), fs::canonicalize(node)) {
+        (Ok(top), Ok(node)) => node.starts_with(top),
+        _ => false,
+    };
+    regular && inside
+}
+
+/// What `<node> --version` prints, when it runs. Shifu's Node is asked without the person's `NODE_OPTIONS`: a flag
+/// this version does not know makes node exit at once, and a preload there would run inside the check.
+fn node_says(node: &Path) -> Option<String> {
+    let out = Command::new(node).arg("--version").env_remove("NODE_OPTIONS").stdin(Stdio::null()).stderr(Stdio::null()).output().ok()?;
+    out.status.success().then(|| String::from_utf8_lossy(&out.stdout).trim().to_string())
+}
+
+/// `node` in the runtime folder is Shifu's to point at a version: not there yet, or the symlink Shifu made. A file
+/// or folder by that name is someone else's and is left as it is (`remove` leaves it too).
+fn link_is_free(layout: &Layout) -> Result<(), Failure> {
+    let link = layout.node_link();
+    match fs::symlink_metadata(&link) {
+        Ok(m) if !m.file_type().is_symlink() => Err(Failure::Other(crate::trf!(
+            "{} 是文件或目录，不是 Shifu 建的链接；没有动它。把它移走后再试。",
+            "{} is a file or a folder, not the link Shifu makes; it was left alone. Move it away and try again.",
+            link.display()
+        ))),
+        _ => Ok(()),
+    }
+}
+
+/// Temporary folders a crashed run left behind.
+fn clear_leftovers(layout: &Layout) {
+    for entry in fs::read_dir(&layout.root).into_iter().flatten().flatten() {
+        if entry.file_name().to_string_lossy().starts_with(".tmp-") {
+            let path = entry.path();
+            let _ = if path.is_dir() && !path.is_symlink() { fs::remove_dir_all(&path) } else { fs::remove_file(&path) };
+        }
+    }
+}
+
+/// Downloads, checks and unpacks Node `version` into `node-<version>`, then points `node` at it. The caller holds
+/// the lock. A version already unpacked whose `node` runs is not downloaded again; anything else by that name (a
+/// folder without a `bin/node` that runs) is replaced by the new download once that one is checked.
+fn install_version(layout: &Layout, opts: &Options, version: &str) -> Result<(), Failure> {
+    // `node-<version>` is replaced below: it must be a plain version, so the name stays inside the runtime folder.
+    if parse_version(version).is_none() {
+        return Err(Failure::Other(format!("{version} is not a Node.js version")));
+    }
+    // Before anything is downloaded: `node` must be free for the link made at the end.
+    link_is_free(layout)?;
+    let target = layout.version_dir(version);
+    if !layout.runs(version) {
+        if free_bytes(&layout.root).is_some_and(|free| free < opts.min_free) {
+            return Err(Failure::DiskFull);
+        }
+        let scratch = Scratch(layout.root.join(format!(".tmp-{}-{version}", std::process::id())));
+        fs::create_dir_all(&scratch.0).map_err(|e| io_failure("mkdir", e))?;
+        let stem = format!("node-{version}-{}", opts.platform.dist);
+        let file = format!("{stem}.tar.gz");
+        let release = format!("{}/{version}", opts.source.base);
+        // The checksum comes from nodejs.org, even when a mirror serves the tarball.
+        let shasums = fetch_text(opts, &format!("{}/{version}/SHASUMS256.txt", opts.checksums.base)).map_err(|f| match f {
+            Failure::Offline(detail) if opts.checksums != opts.source => Failure::Offline(crate::trf!(
+                "校验值只从 nodejs.org 取，不用镜像的：{detail}",
+                "the checksum is only taken from nodejs.org, never from the mirror: {detail}"
+            )),
+            other => other,
+        })?;
+        let expected = expected_sha(&shasums, &file)
+            .ok_or_else(|| Failure::Other(crate::trf!("SHASUMS256.txt 里没有 {file}", "SHASUMS256.txt does not list {file}")))?;
+        let tarball = scratch.0.join(&file);
+        if opts.progress {
+            eprintln!("{}", crate::trf!("正在下载 Node.js {version}（{}）…", "Downloading Node.js {version} ({})…", opts.platform.dist));
+        }
+        download(opts, &format!("{release}/{file}"), &tarball)?;
+        let actual = sha256_file(&tarball).map_err(|e| io_failure("sha256", e))?;
+        if actual != expected {
+            return Err(Failure::Checksum { file, expected, actual });
+        }
+        let tar = if Path::new("/usr/bin/tar").is_file() { "/usr/bin/tar" } else { "tar" };
+        let listing = Command::new(tar).arg("-tzf").arg(&tarball).stdin(Stdio::null()).output().map_err(|e| Failure::Other(format!("tar: {e}")))?;
+        if !listing.status.success() {
+            return Err(Failure::Other(format!("tar: {}", String::from_utf8_lossy(&listing.stderr).trim())));
+        }
+        entries_inside(&String::from_utf8_lossy(&listing.stdout), &stem).map_err(Failure::Other)?;
+        let unpacked = scratch.0.join("unpacked");
+        fs::create_dir_all(&unpacked).map_err(|e| io_failure("mkdir", e))?;
+        let out = Command::new(tar)
+            .arg("-xzf")
+            .arg(&tarball)
+            .arg("-C")
+            .arg(&unpacked)
+            .stdin(Stdio::null())
+            .output()
+            .map_err(|e| Failure::Other(format!("tar: {e}")))?;
+        if !out.status.success() {
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            let full = stderr.contains("No space left") || free_bytes(&unpacked).is_some_and(|f| f < 16 * 1024 * 1024);
+            return Err(if full { Failure::DiskFull } else { Failure::Other(format!("tar: {}", stderr.trim())) });
+        }
+        let top = unpacked.join(&stem);
+        let node = top.join("bin/node");
+        if !node_inside(&top, &node) {
+            return Err(Failure::Other(crate::trf!(
+                "下载里的 {stem}/bin/node 不是这个目录里的普通文件，没有运行它",
+                "{stem}/bin/node in the download is not a regular file inside its folder; it was not run"
+            )));
+        }
+        let said = node_says(&node);
+        if said.as_deref() != Some(version) {
+            return Err(Failure::Other(crate::trf!(
+                "解开的 {stem}/bin/node 不能运行或版本不对（{}）",
+                "{stem}/bin/node from the download does not run or is not that version ({})",
+                said.unwrap_or_default()
+            )));
+        }
+        // What is at `node-<version>` now is not a whole install: it is moved into the staging folder (the entry
+        // itself, a link is never followed) and deleted with it.
+        if fs::symlink_metadata(&target).is_ok() {
+            fs::rename(&target, scratch.0.join("replaced")).map_err(|e| io_failure("rename", e))?;
+        }
+        fs::rename(&top, &target).map_err(|e| io_failure("rename", e))?;
+        drop(scratch);
+    }
+    // Point `node` at it with one rename, so the PATH never sees a missing folder.
+    let link = layout.root.join(format!(".tmp-link-{}", std::process::id()));
+    let _ = fs::remove_file(&link);
+    std::os::unix::fs::symlink(format!("node-{version}"), &link).map_err(|e| io_failure("symlink", e))?;
+    // A rename would silently replace a file by that name.
+    link_is_free(layout).inspect_err(|_| {
+        let _ = fs::remove_file(&link);
+    })?;
+    fs::rename(&link, layout.node_link()).map_err(|e| {
+        let _ = fs::remove_file(&link);
+        io_failure("rename", e)
+    })
+}
+
+/// Other `node-v*` folders than `keep`'s.
+fn remove_other_versions(layout: &Layout, keep: &str) -> Vec<String> {
+    let mut removed = Vec::new();
+    for entry in fs::read_dir(&layout.root).into_iter().flatten().flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if let Some(v) = name.strip_prefix("node-").filter(|v| *v != keep && parse_version(v).is_some())
+            && fs::remove_dir_all(entry.path()).is_ok()
+        {
+            removed.push(v.to_string());
+        }
+    }
+    removed
+}
+
+/// What `install` and `update` did.
+#[derive(Serialize, Debug, Clone, PartialEq)]
+pub struct Installed {
+    pub version: String,
+    /// The version it replaced, on an update.
+    pub previous: Option<String>,
+    /// Something was downloaded or switched.
+    pub changed: bool,
+}
+
+/// Installs the newest LTS unless Shifu's Node is already there and runs (then nothing is downloaded: it works
+/// offline). A broken one is replaced.
+pub fn install(layout: &Layout, opts: &Options) -> Result<Installed, Failure> {
+    let _lock = lock_root(layout)?;
+    clear_leftovers(layout);
+    if let Some(version) = layout.working() {
+        return Ok(Installed { version, previous: None, changed: false });
+    }
+    let version = resolve_latest(opts)?;
+    install_version(layout, opts, &version)?;
+    remove_other_versions(layout, &version);
+    Ok(Installed { version, previous: None, changed: true })
+}
+
+/// Moves to the newest LTS; the old version's folder goes once the new one is in use. Agents are kept.
+pub fn update(layout: &Layout, opts: &Options) -> Result<Installed, Failure> {
+    let _lock = lock_root(layout)?;
+    clear_leftovers(layout);
+    // A version in use that no longer runs is downloaded again, even when it is the newest.
+    let previous = layout.working();
+    let version = resolve_latest(opts)?;
+    if previous.as_deref() == Some(&version) {
+        return Ok(Installed { version, previous, changed: false });
+    }
+    install_version(layout, opts, &version)?;
+    remove_other_versions(layout, &version);
+    Ok(Installed { version, previous, changed: true })
+}
+
+/// What Shifu makes in the runtime folder, and so may sweep away: `node-<version>` folders, `npm-global` and
+/// `.tmp-*` staging. The `node` link is removed on its own, only while it is a symlink (Shifu never makes anything
+/// else there). Anything else is someone else's.
+fn shifu_made(name: &str) -> bool {
+    name == "npm-global" || name.starts_with(".tmp-") || name.strip_prefix("node-").is_some_and(|v| parse_version(v).is_some())
+}
+
+/// Removes Shifu's Node and the agents installed with it: only what Shifu made in `~/.shifu/runtime` (the folder
+/// itself too once empty). The lock file stays. Returns the version removed.
+pub fn remove(layout: &Layout) -> Result<Option<String>, String> {
+    layout.check()?;
+    let _lock = layout.lock()?;
+    layout.check()?;
+    if fs::symlink_metadata(&layout.root).is_err() {
+        return Ok(None);
+    }
+    let version = layout.version();
+    // The link first, so nothing finds a half-removed Node.
+    if fs::symlink_metadata(layout.node_link()).is_ok_and(|m| m.file_type().is_symlink()) {
+        fs::remove_file(layout.node_link()).map_err(|e| crate::trf!("删不掉 {}：{e}", "Cannot remove {}: {e}", layout.node_link().display()))?;
+    }
+    for entry in fs::read_dir(&layout.root).map_err(|e| e.to_string())?.flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if !shifu_made(&name) {
+            continue;
+        }
+        let path = entry.path();
+        let kind = fs::symlink_metadata(&path).map(|m| m.file_type()).map_err(|e| e.to_string())?;
+        let gone = if kind.is_dir() { fs::remove_dir_all(&path) } else { fs::remove_file(&path) };
+        gone.map_err(|e| crate::trf!("删不掉 {}：{e}", "Cannot remove {}: {e}", path.display()))?;
+    }
+    let _ = fs::remove_dir(&layout.root);
+    Ok(version)
+}
+
+/// The line that installs an agent whose installer is an `npm …` command, given the PATH it runs with:
+/// - with the user's own npm, theirs is used (for `npm install -g`, `clis::install_line`: their global folder, or
+///   `~/.npm-global` when that is not theirs to write);
+/// - without one, on a Mac, Shifu's Node: `shifu node install` first when it is not there yet, then its npm (its
+///   own `bin` first on that one command's PATH, so npm runs on it, and `NODE_OPTIONS` empty for that one command,
+///   so options exported for another Node cannot stop or redirect it); `install -g` goes to Shifu's prefix, an
+///   install with its own `--prefix` (StepFun's Pi runtime) stays where it says;
+/// - anything else is typed as it is.
+pub fn install_line(command: &str, path: &str, user_home: &str, shifu_bin: &str, supported: bool) -> String {
+    let Some(npm_args) = command.strip_prefix("npm ") else { return command.to_string() };
+    let layout = Layout::for_home(user_home);
+    match crate::clis::find_program(path, &["npm"]) {
+        Some(npm) if !layout.owns(&npm) => {
+            let writable = crate::clis::npm_global_prefix(&npm, user_home, |k| std::env::var(k).ok())
+                .is_none_or(|prefix| crate::clis::npm_prefix_writable(&prefix));
+            crate::clis::install_line(command, writable)
+        }
+        _ if !supported || !Path::new(user_home).is_absolute() => command.to_string(),
+        _ => {
+            use crate::launch::sh_quote;
+            let args = match npm_args.strip_prefix("install -g ") {
+                Some(rest) => format!("install -g --prefix {} {rest}", sh_quote(&layout.npm_prefix().to_string_lossy())),
+                None => npm_args.to_string(),
+            };
+            let line = format!("PATH={}:\"$PATH\" NODE_OPTIONS= npm {args}", sh_quote(&layout.node_bin().to_string_lossy()));
+            if layout.version().is_some() { line } else { format!("{} node install && {line}", sh_quote(shifu_bin)) }
+        }
+    }
+}
+
+pub const USAGE: &str = "用法: shifu node install|update|remove|status [--json]
+  没有 Node.js 的 Mac 上，Shifu 自己下载一份官方 Node.js（nodejs.org 最新的 LTS 版，校验 SHA-256），
+  放在 ~/.shifu/runtime，用它把 npm 类 Agent 装进 ~/.shifu/runtime/npm-global。不用 sudo，不改系统、
+  Homebrew 或你的 npm 设置；你自己装的 Node 和 Agent 总是优先。
+  install  没装就下载（装好后不再联网）     update  换成最新的 LTS 版，已装的 Agent 保留
+  remove   删掉 Shifu 的 Node 和用它装的 Agent     status  看装了哪个版本
+  下载慢时可设 SHIFU_NODE_MIRROR=https://…（同样的目录结构）：只从镜像下载压缩包，校验值仍从 nodejs.org 取。";
+
+pub const USAGE_EN: &str = "usage: shifu node install|update|remove|status [--json]
+  On a Mac without Node.js, Shifu downloads its own copy of the official Node.js (the newest LTS on nodejs.org,
+  SHA-256 checked) into ~/.shifu/runtime and installs npm-based agents with it into ~/.shifu/runtime/npm-global.
+  No sudo, and nothing changes in the system, Homebrew or your npm config; a Node or agent you installed always wins.
+  install  download it if it is not there (no network needed after that)
+  update   move to the newest LTS, keeping the agents installed with it
+  remove   delete Shifu's Node and the agents installed with it
+  status   show which version is installed
+  For a faster download, set SHIFU_NODE_MIRROR=https://… (same folder layout): only the tarball comes from the
+  mirror; its checksum is still read from nodejs.org.";
+
+fn usage() -> &'static str {
+    crate::lang::tr(USAGE, USAGE_EN)
+}
+
+/// `shifu node …`. `--json` prints one answer, `{"ok":…, "result"|"error":…}`, as `shifu browser` does.
+pub fn run(args: &[String]) -> Result<(), String> {
+    let json = args.iter().any(|a| a == "--json");
+    let rest: Vec<&str> = args.iter().map(String::as_str).filter(|a| *a != "--json").collect();
+    let layout = Layout::current();
+    let print = |value: serde_json::Value| println!("{}", serde_json::to_string_pretty(&value).unwrap_or_default());
+    // With --json the failure is the one answer on stdout (and the exit status still says it failed).
+    let fail = |f: Failure| -> Result<(), String> {
+        if json {
+            print(json!({"ok":false,"error":{"code":f.code(),"message":f.message(),"url":DOWNLOAD_PAGE}}));
+        }
+        Err(f.message())
+    };
+    match rest.as_slice() {
+        [] | ["status"] => {
+            layout.absolute()?;
+            let s = status(&layout);
+            if json {
+                print(json!({"ok":true,"result":s}));
+            } else {
+                match (&s.version, &s.broken) {
+                    (Some(v), _) => println!("{}", crate::trf!("Shifu 的 Node.js：{v}（{}）", "Shifu's Node.js: {v} ({})", s.dir.display())),
+                    (None, Some(v)) => println!("{}", crate::trf!(
+                        "Shifu 的 Node.js：{v} 坏了，不能用（{} 里的文件不全）。运行 shifu node install 重新下载，用它装的 Agent 会保留。",
+                        "Shifu's Node.js: {v} is broken and cannot be used (files are missing in {}). Run shifu node install to download it again; the agents installed with it are kept.",
+                        s.dir.join(format!("node-{v}")).display()
+                    )),
+                    (None, None) => println!("{}", crate::lang::tr("Shifu 的 Node.js：没装（shifu node install 安装）", "Shifu's Node.js: not installed (shifu node install installs it)")),
+                }
+                if !s.agents.is_empty() {
+                    println!("{}", crate::trf!("用它装的：{}", "Installed with it: {}", s.agents.join(", ")));
+                }
+            }
+            Ok(())
+        }
+        [verb @ ("install" | "update")] => {
+            // Said first, whatever the system: nothing is looked up or made for a home that is not a real one.
+            if let Err(e) = layout.absolute() {
+                return fail(Failure::Other(e));
+            }
+            let opts = match Options::here(!json) {
+                Ok(o) => o,
+                Err(f) => return fail(f),
+            };
+            let done = if *verb == "install" { install(&layout, &opts) } else { update(&layout, &opts) };
+            match done {
+                Ok(d) if json => {
+                    print(json!({"ok":true,"result":d}));
+                    Ok(())
+                }
+                Ok(d) => {
+                    let line = match (&d.previous, d.changed) {
+                        (_, false) => crate::trf!("Shifu 的 Node.js {} 已经是最新的。", "Shifu's Node.js {} is up to date.", d.version),
+                        (Some(old), true) => crate::trf!("Shifu 的 Node.js 从 {old} 更新到 {}。", "Shifu's Node.js was updated from {old} to {}.", d.version),
+                        (None, true) => crate::trf!("Shifu 的 Node.js {} 装好了（{}）。", "Shifu's Node.js {} is installed ({}).", d.version, layout.root.display()),
+                    };
+                    eprintln!("{line}");
+                    Ok(())
+                }
+                Err(f) => fail(f),
+            }
+        }
+        ["remove"] => {
+            let removed = remove(&layout)?;
+            if json {
+                print(json!({"ok":true,"result":{"removed":removed}}));
+            } else {
+                match removed {
+                    Some(v) => println!("{}", crate::trf!("已删除 Shifu 的 Node.js {v} 和用它装的 Agent。", "Removed Shifu's Node.js {v} and the agents installed with it.")),
+                    None => println!("{}", crate::lang::tr("Shifu 的 Node.js 没装，没有要删的。", "Shifu's Node.js is not installed; nothing to remove.")),
+                }
+            }
+            Ok(())
+        }
+        ["help" | "-h" | "--help"] => {
+            println!("{}", usage());
+            Ok(())
+        }
+        _ => Err(crate::trf!("shifu node 不认识 {rest:?}。\n{}", "shifu node does not know {rest:?}.\n{}", usage())),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Write;
+    use std::net::TcpListener;
+    use std::os::unix::fs::PermissionsExt;
+    use std::sync::{Arc, Mutex};
+
+    const VERSION: &str = "v22.99.0";
+
+    fn temp(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("shifu-node-{name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    /// A tiny release: `node-<v>-darwin-arm64/bin/node` (a script that prints its version) and `bin/npm`.
+    fn fake_tarball(work: &Path, version: &str) -> Vec<u8> {
+        fake_tarball_with(work, version, |_, _| Vec::new())
+    }
+
+    /// `fake_tarball`, changed by `tweak(work, release folder)`, which returns more paths (under `work`) to pack.
+    fn fake_tarball_with(work: &Path, version: &str, tweak: impl Fn(&Path, &Path) -> Vec<String>) -> Vec<u8> {
+        let stem = format!("node-{version}-darwin-arm64");
+        let bin = work.join(&stem).join("bin");
+        fs::create_dir_all(&bin).unwrap();
+        for (name, body) in [("node", format!("#!/bin/sh\necho {version}\n")), ("npm", "#!/bin/sh\necho npm\n".to_string())] {
+            fs::write(bin.join(name), body).unwrap();
+            fs::set_permissions(bin.join(name), fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        fs::write(work.join(&stem).join("LICENSE"), "MIT").unwrap();
+        let more = tweak(work, &work.join(&stem));
+        let out = work.join("t.tar.gz");
+        assert!(Command::new("tar").arg("-czf").arg(&out).arg("-C").arg(work).arg(&stem).args(&more).status().unwrap().success());
+        let bytes = fs::read(&out).unwrap();
+        fs::remove_dir_all(work.join(&stem)).unwrap();
+        for extra in more {
+            let _ = fs::remove_dir_all(work.join(&extra));
+            let _ = fs::remove_file(work.join(&extra));
+        }
+        fs::remove_file(out).unwrap();
+        bytes
+    }
+
+    fn sha_hex(bytes: &[u8]) -> String {
+        use sha2::Digest;
+        sha2::Sha256::digest(bytes).iter().map(|b| format!("{b:02x}")).collect()
+    }
+
+    /// A local nodejs.org: path → body; anything else is a 404. Counts the requests.
+    struct Fixture {
+        base: String,
+        files: Arc<Mutex<std::collections::HashMap<String, Vec<u8>>>>,
+        hits: Arc<Mutex<Vec<String>>>,
+    }
+
+    impl Fixture {
+        fn start() -> Fixture {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let base = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
+            let files: Arc<Mutex<std::collections::HashMap<String, Vec<u8>>>> = Arc::default();
+            let hits: Arc<Mutex<Vec<String>>> = Arc::default();
+            let (f, h) = (files.clone(), hits.clone());
+            std::thread::spawn(move || {
+                for stream in listener.incoming().flatten() {
+                    let mut stream = stream;
+                    let mut buf = [0u8; 4096];
+                    let n = stream.read(&mut buf).unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let path = req.split_whitespace().nth(1).unwrap_or("/").to_string();
+                    h.lock().unwrap().push(path.clone());
+                    let body = f.lock().unwrap().get(&path).cloned();
+                    let (status, body) = match body {
+                        Some(b) => ("200 OK", b),
+                        None => ("404 Not Found", b"nope".to_vec()),
+                    };
+                    let _ = write!(stream, "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len());
+                    let _ = stream.write_all(&body);
+                }
+            });
+            Fixture { base, files, hits }
+        }
+
+        fn serve(&self, path: &str, body: Vec<u8>) {
+            self.files.lock().unwrap().insert(path.into(), body);
+        }
+
+        /// index.json naming `version` as the newest LTS, its SHASUMS (with `sha`) and its tarball.
+        fn release(&self, work: &Path, version: &str, sha: Option<&str>) {
+            self.release_of(version, fake_tarball(work, version), sha);
+        }
+
+        fn release_of(&self, version: &str, tarball: Vec<u8>, sha: Option<&str>) {
+            let file = format!("node-{version}-darwin-arm64.tar.gz");
+            let sha = sha.map(Into::into).unwrap_or_else(|| sha_hex(&tarball));
+            let index = format!(
+                r#"[{{"version":"v99.0.0","lts":false,"files":["osx-arm64-tar"]}},{{"version":"{version}","lts":"Jod","files":["osx-arm64-tar"]}},{{"version":"v18.20.0","lts":"Hydrogen","files":["osx-arm64-tar"]}}]"#
+            );
+            self.serve("/index.json", index.into_bytes());
+            self.serve(&format!("/{version}/SHASUMS256.txt"), format!("{}  node-{version}-linux-x64.tar.gz\n{sha}  {file}\n", "0".repeat(64)).into_bytes());
+            self.serve(&format!("/{version}/{file}"), tarball);
+        }
+
+        fn options(&self) -> Options {
+            let here = Source { base: self.base.clone() };
+            Options { source: here.clone(), checksums: here, platform: DARWIN_ARM64, min_free: 0, progress: false }
+        }
+    }
+
+    /// Only the runtime's own files are left in `root` (no temporary folder, no tarball).
+    fn entries(root: &Path) -> Vec<String> {
+        let mut names: Vec<String> = fs::read_dir(root).into_iter().flatten().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect();
+        names.sort();
+        names
+    }
+
+    #[test]
+    fn the_newest_lts_with_this_macs_tarball_is_chosen() {
+        let index = r#"[
+            {"version":"v27.0.0","lts":false,"files":["osx-arm64-tar"]},
+            {"version":"v24.23.0","lts":"Krypton","files":["osx-arm64-tar","osx-x64-tar"]},
+            {"version":"v26.14.0","lts":"Lithium","files":["osx-arm64-tar"]},
+            {"version":"v26.15.0-rc.1","lts":"Lithium","files":["osx-arm64-tar"]},
+            {"version":"v18.20.0","lts":"Hydrogen","files":["osx-arm64-tar"]}
+        ]"#;
+        assert_eq!(latest_lts(index, DARWIN_ARM64).as_deref(), Some("v26.14.0"));
+        assert_eq!(latest_lts(index, DARWIN_X64).as_deref(), Some("v24.23.0"));
+        assert_eq!(latest_lts(r#"[{"version":"v18.20.0","lts":"Hydrogen","files":["osx-arm64-tar"]}]"#, DARWIN_ARM64), None, "below Node 20");
+        assert_eq!(latest_lts("not json", DARWIN_ARM64), None);
+    }
+
+    #[test]
+    fn the_checksum_is_read_for_exactly_that_file() {
+        let a = "a".repeat(64);
+        let sums = format!("{}  node-v22.1.0-darwin-arm64.tar.gz.sig\n{a}  node-v22.1.0-darwin-arm64.tar.gz\n", "b".repeat(64));
+        assert_eq!(expected_sha(&sums, "node-v22.1.0-darwin-arm64.tar.gz"), Some(a));
+        assert_eq!(expected_sha(&sums, "node-v22.1.0-darwin-x64.tar.gz"), None);
+        assert_eq!(expected_sha("short  node.tar.gz", "node.tar.gz"), None);
+    }
+
+    #[test]
+    fn a_verified_download_is_unpacked_whole_and_used() {
+        let work = temp("ok");
+        let fixture = Fixture::start();
+        fixture.release(&work, VERSION, None);
+        let layout = Layout::for_home(work.join("home"));
+        let got = install(&layout, &fixture.options()).unwrap();
+        assert_eq!(got, Installed { version: VERSION.into(), previous: None, changed: true });
+        assert_eq!(layout.version().as_deref(), Some(VERSION));
+        assert!(crate::clis::is_executable(&layout.node_bin().join("node")));
+        assert!(layout.node_link().join("LICENSE").is_file());
+        assert_eq!(entries(&layout.root), ["node", &format!("node-{VERSION}")]);
+        // Installed once, it works offline: no request is made again.
+        let before = fixture.hits.lock().unwrap().len();
+        assert!(!install(&layout, &fixture.options()).unwrap().changed);
+        assert_eq!(fixture.hits.lock().unwrap().len(), before);
+        // Status, then remove: nothing of it is left.
+        fs::create_dir_all(layout.npm_bin()).unwrap();
+        fs::write(layout.npm_bin().join("codex"), "").unwrap();
+        let s = status(&layout);
+        assert_eq!((s.version.as_deref(), s.agents.clone()), (Some(VERSION), vec!["codex".to_string()]));
+        assert_eq!(remove(&layout).unwrap().as_deref(), Some(VERSION));
+        assert!(!layout.root.exists());
+        assert_eq!(remove(&layout).unwrap(), None);
+        fs::remove_dir_all(&work).unwrap();
+    }
+
+    #[test]
+    fn a_checksum_mismatch_installs_nothing_and_leaves_nothing() {
+        let work = temp("badsum");
+        let fixture = Fixture::start();
+        fixture.release(&work, VERSION, Some(&"0".repeat(64)));
+        let layout = Layout::for_home(work.join("home"));
+        let err = install(&layout, &fixture.options()).unwrap_err();
+        assert!(matches!(&err, Failure::Checksum { expected, .. } if expected == &"0".repeat(64)), "{err:?}");
+        assert!(err.message().contains(DOWNLOAD_PAGE));
+        assert_eq!(layout.version(), None);
+        assert!(entries(&layout.root).is_empty());
+        fs::remove_dir_all(&work).unwrap();
+    }
+
+    #[test]
+    fn offline_and_a_full_disk_fail_clearly_and_leave_nothing() {
+        let work = temp("offline");
+        // A port nobody listens on.
+        let closed = TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://127.0.0.1:{}", closed.local_addr().unwrap().port());
+        drop(closed);
+        let layout = Layout::for_home(work.join("home"));
+        let opts = Options { source: Source { base: base.clone() }, checksums: Source { base }, platform: DARWIN_ARM64, min_free: 0, progress: false };
+        let err = install(&layout, &opts).unwrap_err();
+        assert!(matches!(err, Failure::Offline(_)), "{err:?}");
+        assert!(err.message().contains("nodejs.org/en/download"), "{}", err.message());
+        assert!(entries(&layout.root).is_empty());
+
+        let fixture = Fixture::start();
+        fixture.release(&work, VERSION, None);
+        let full = Options { min_free: u64::MAX, ..fixture.options() };
+        assert_eq!(install(&layout, &full).unwrap_err(), Failure::DiskFull);
+        assert!(entries(&layout.root).is_empty());
+        // A release whose tarball is gone (404) is a failure too, with nothing left behind.
+        fixture.files.lock().unwrap().retain(|k, _| !k.ends_with(".tar.gz"));
+        assert!(matches!(install(&layout, &fixture.options()).unwrap_err(), Failure::Other(_)));
+        assert!(entries(&layout.root).is_empty());
+        // Only https, or http to this machine.
+        let far = Options { checksums: Source { base: "http://example.com".into() }, ..fixture.options() };
+        assert!(matches!(install(&layout, &far).unwrap_err(), Failure::Other(_)));
+        fs::remove_dir_all(&work).unwrap();
+    }
+
+    #[test]
+    fn leftovers_of_a_crashed_run_are_cleared_and_an_update_switches_versions() {
+        let work = temp("update");
+        let fixture = Fixture::start();
+        fixture.release(&work, "v22.1.0", None);
+        let layout = Layout::for_home(work.join("home"));
+        install(&layout, &fixture.options()).unwrap();
+        fs::create_dir_all(layout.root.join(".tmp-123-v22.0.0/unpacked")).unwrap();
+        fs::create_dir_all(layout.npm_bin()).unwrap();
+        fs::write(layout.npm_bin().join("gemini"), "").unwrap();
+        fixture.release(&work, "v22.2.0", None);
+        let got = update(&layout, &fixture.options()).unwrap();
+        assert_eq!(got, Installed { version: "v22.2.0".into(), previous: Some("v22.1.0".into()), changed: true });
+        assert_eq!(entries(&layout.root), ["node", "node-v22.2.0", "npm-global"]);
+        assert!(layout.npm_bin().join("gemini").exists(), "agents are kept");
+        assert!(!update(&layout, &fixture.options()).unwrap().changed);
+        fs::remove_dir_all(&work).unwrap();
+    }
+
+    #[test]
+    fn a_broken_version_folder_is_reported_and_replaced_instead_of_wedging_install() {
+        let work = temp("broken");
+        let fixture = Fixture::start();
+        fixture.release(&work, VERSION, None);
+        let layout = Layout::for_home(work.join("home"));
+        let dir = layout.root.join(format!("node-{VERSION}"));
+        let whole = |layout: &Layout| {
+            assert_eq!((layout.version().as_deref(), layout.broken()), (Some(VERSION), None));
+            assert_eq!(node_says(&layout.node_bin().join("node")).as_deref(), Some(VERSION));
+            assert!(layout.node_link().join("LICENSE").is_file());
+        };
+        // An interrupted unpack: the folder is there, without bin/node.
+        fs::create_dir_all(dir.join("lib")).unwrap();
+        fs::write(dir.join("lib/half"), "half").unwrap();
+        let s = status(&layout);
+        assert_eq!((s.version, s.broken.as_deref()), (None, Some(VERSION)));
+        assert_eq!(install(&layout, &fixture.options()).unwrap(), Installed { version: VERSION.into(), previous: None, changed: true });
+        whole(&layout);
+        assert!(!dir.join("lib").exists(), "the broken folder was replaced, not merged into");
+        assert_eq!(entries(&layout.root), ["node", &format!("node-{VERSION}")]);
+
+        // bin/node is gone, or is there and cannot be executed: broken, and the agents installed with it stay.
+        fs::create_dir_all(layout.npm_bin()).unwrap();
+        fs::write(layout.npm_bin().join("codex"), "").unwrap();
+        for (i, verb) in [install, update].into_iter().enumerate() {
+            if i == 0 {
+                fs::remove_file(dir.join("bin/node")).unwrap();
+            } else {
+                fs::set_permissions(dir.join("bin/node"), fs::Permissions::from_mode(0o644)).unwrap();
+            }
+            let s = status(&layout);
+            assert_eq!((s.version, s.broken.as_deref(), s.agents), (None, Some(VERSION), vec!["codex".to_string()]));
+            assert!(verb(&layout, &fixture.options()).unwrap().changed);
+            whole(&layout);
+            assert_eq!(entries(&layout.root), ["node", &format!("node-{VERSION}"), "npm-global"]);
+            assert!(layout.npm_bin().join("codex").exists());
+        }
+
+        // bin/node is an executable file that does not run (a damaged download): install and update replace it too.
+        for verb in [install, update] {
+            fs::write(dir.join("bin/node"), "#!/bin/sh\nexit 9\n").unwrap();
+            assert!(verb(&layout, &fixture.options()).unwrap().changed);
+            whole(&layout);
+        }
+        // Whole again, nothing more is downloaded.
+        let before = fixture.hits.lock().unwrap().len();
+        assert!(!install(&layout, &fixture.options()).unwrap().changed);
+        assert_eq!(fixture.hits.lock().unwrap().len(), before);
+        fs::remove_dir_all(&work).unwrap();
+    }
+
+    #[test]
+    fn a_broken_folder_of_another_version_does_not_stop_the_newest_from_installing() {
+        let work = temp("broken-other");
+        let fixture = Fixture::start();
+        fixture.release(&work, "v22.2.0", None);
+        let layout = Layout::for_home(work.join("home"));
+        // The link still names a version whose folder lost its node.
+        fs::create_dir_all(layout.root.join("node-v22.1.0/bin")).unwrap();
+        std::os::unix::fs::symlink("node-v22.1.0", layout.node_link()).unwrap();
+        assert_eq!((layout.version(), layout.broken().as_deref()), (None, Some("v22.1.0")));
+        assert!(install(&layout, &fixture.options()).unwrap().changed);
+        assert_eq!((layout.version().as_deref(), layout.broken()), (Some("v22.2.0"), None));
+        assert_eq!(entries(&layout.root), ["node", "node-v22.2.0"]);
+        fs::remove_dir_all(&work).unwrap();
+    }
+
+    #[test]
+    fn a_link_in_place_of_the_version_folder_is_replaced_without_touching_what_it_points_at() {
+        let work = temp("broken-link");
+        let fixture = Fixture::start();
+        fixture.release(&work, VERSION, None);
+        let layout = Layout::for_home(work.join("home"));
+        let elsewhere = work.join("elsewhere");
+        fs::create_dir_all(&elsewhere).unwrap();
+        fs::write(elsewhere.join("precious"), "x").unwrap();
+        fs::create_dir_all(&layout.root).unwrap();
+        let dir = layout.root.join(format!("node-{VERSION}"));
+        std::os::unix::fs::symlink(&elsewhere, &dir).unwrap();
+        assert!(install(&layout, &fixture.options()).unwrap().changed);
+        assert!(fs::symlink_metadata(&dir).unwrap().file_type().is_dir(), "a real folder now");
+        assert_eq!(entries(&elsewhere), ["precious"]);
+        assert_eq!(layout.version().as_deref(), Some(VERSION));
+        fs::remove_dir_all(&work).unwrap();
+    }
+
+    #[test]
+    fn a_relative_or_empty_home_is_refused_instead_of_using_the_current_folder() {
+        // `HOME` unset or empty is `for_home("")`: `.shifu/runtime` under whatever folder the command runs in.
+        for home in ["", "relative/home", "."] {
+            let layout = Layout::for_home(home);
+            let err = layout.check().unwrap_err();
+            assert!(err.contains("HOME"), "{home:?}: {err}");
+        }
+        assert!(Layout::for_home("/Users/e").check().is_ok());
+        // Nothing is asked of nodejs.org, and no agent is told to install into a folder beside the project.
+        let fixture = Fixture::start();
+        let relative = Layout::for_home("relative/home");
+        for verb in [install, update] {
+            let err = verb(&relative, &fixture.options()).unwrap_err();
+            assert!(matches!(&err, Failure::Other(m) if m.contains("HOME")), "{err:?}");
+        }
+        assert!(remove(&relative).unwrap_err().contains("HOME"));
+        assert!(fixture.hits.lock().unwrap().is_empty());
+        assert!(!Path::new("relative").exists());
+        let codex = "npm install -g @openai/codex";
+        assert_eq!(install_line(codex, "/nowhere", "relative/home", "shifu", true), codex);
+    }
+
+    #[test]
+    fn a_users_node_options_do_not_reach_shifus_node_or_npm() {
+        // NODE_OPTIONS is inherited from the environment, which a test must not change under the others: this test
+        // runs itself once more, alone, with the value a person might have exported.
+        const INNER: &str = "SHIFU_TEST_NODE_OPTIONS_INNER";
+        if std::env::var_os(INNER).is_none() {
+            let name = format!("{}::a_users_node_options_do_not_reach_shifus_node_or_npm", module_path!().split_once("::").unwrap().1);
+            let out = Command::new(std::env::current_exe().unwrap())
+                .args([&name, "--exact", "--nocapture", "--test-threads=1"])
+                .env(INNER, "1")
+                .env("NODE_OPTIONS", "--definitely-invalid-flag")
+                .output()
+                .unwrap();
+            let said = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+            assert!(out.status.success() && said.contains("1 passed"), "{said}");
+            return;
+        }
+        assert_eq!(std::env::var("NODE_OPTIONS").as_deref(), Ok("--definitely-invalid-flag"));
+        let work = temp("node-options");
+        // Like the real one: with options it does not know, node prints an error and exits 9.
+        let strict = "[ -z \"$NODE_OPTIONS\" ] || { echo \"node: $NODE_OPTIONS is not allowed in NODE_OPTIONS\" >&2; exit 9; }";
+        let fixture = Fixture::start();
+        let tarball = fake_tarball_with(&work, VERSION, |_, dir| {
+            fs::write(dir.join("bin/node"), format!("#!/bin/sh\n{strict}\necho {VERSION}\n")).unwrap();
+            fs::write(dir.join("bin/npm"), format!("#!/bin/sh\n{strict}\necho \"$@\" > \"$NPM_RAN\"\n")).unwrap();
+            Vec::new()
+        });
+        fixture.release_of(VERSION, tarball, None);
+        let home = work.join("home");
+        let h = home.to_string_lossy().into_owned();
+        let layout = Layout::for_home(&home);
+        // The check of the download, then the check of what is installed (nothing is downloaded twice).
+        assert!(install(&layout, &fixture.options()).unwrap().changed);
+        assert!(!install(&layout, &fixture.options()).unwrap().changed);
+        assert!(!update(&layout, &fixture.options()).unwrap().changed);
+        // The line typed to install an agent with Shifu's npm.
+        let line = install_line("npm install -g @openai/codex", &with_managed("/nowhere", &h), &h, "shifu", true);
+        let ran = work.join("npm-ran");
+        let out = Command::new("/bin/sh").arg("-c").arg(&line).env("NPM_RAN", &ran).output().unwrap();
+        assert!(out.status.success(), "{line}: {}", String::from_utf8_lossy(&out.stderr));
+        assert!(fs::read_to_string(&ran).unwrap().contains("@openai/codex"));
+        fs::remove_dir_all(&work).unwrap();
+    }
+
+    #[test]
+    fn a_curlrc_in_the_users_home_does_not_change_what_is_downloaded() {
+        let work = temp("curlrc");
+        let fixture = Fixture::start();
+        fixture.serve("/index.json", b"[]".to_vec());
+        fixture.serve("/big.tar.gz", b"tarball".to_vec());
+        // A ~/.curlrc sending everything through a proxy that is not there.
+        let closed = TcpListener::bind("127.0.0.1:0").unwrap();
+        let home = work.join("home");
+        fs::create_dir_all(&home).unwrap();
+        fs::write(home.join(".curlrc"), format!("proxy = \"http://127.0.0.1:{}\"\n", closed.local_addr().unwrap().port())).unwrap();
+        drop(closed);
+        let opts = fixture.options();
+        let at_home = |mut cmd: Command| cmd.env("HOME", &home).env_remove("CURL_HOME").env_remove("XDG_CONFIG_HOME").output().unwrap();
+        let text = at_home(fetch_command(&opts, &format!("{}/index.json", fixture.base)).unwrap());
+        assert!(text.status.success(), "{}", String::from_utf8_lossy(&text.stderr));
+        assert_eq!(text.stdout, b"[]");
+        let out = work.join("big.tar.gz");
+        let got = at_home(download_command(&opts, &format!("{}/big.tar.gz", fixture.base), &out).unwrap());
+        assert!(got.status.success(), "{}", String::from_utf8_lossy(&got.stderr));
+        assert_eq!(fs::read(&out).unwrap(), b"tarball");
+        fs::remove_dir_all(&work).unwrap();
+    }
+
+    #[test]
+    fn downloads_are_bounded_in_time_and_size() {
+        let opts = Options { source: Source::official(), checksums: Source::official(), platform: DARWIN_ARM64, min_free: 0, progress: false };
+        let args = |cmd: Command| cmd.get_args().map(|a| a.to_string_lossy().into_owned()).collect::<Vec<_>>();
+        let after = |args: &[String], flag: &str| args.iter().position(|a| a == flag).map(|i| args[i + 1].parse::<u64>().unwrap());
+        let tarball = args(download_command(&opts, "https://nodejs.org/dist/x.tar.gz", Path::new("/tmp/x")).unwrap());
+        let text = args(fetch_command(&opts, "https://nodejs.org/dist/index.json").unwrap());
+        for args in [&tarball, &text] {
+            assert_eq!(args[0], "-q", "curl only takes -q first: {args:?}");
+            assert!(after(args, "--max-time").is_some_and(|secs| secs > 0), "{args:?}");
+            assert!(after(args, "--connect-timeout").is_some_and(|secs| secs > 0), "{args:?}");
+        }
+        // Room for a real tarball (~50 MB), not for anything a server cares to send.
+        assert!(after(&tarball, "--max-filesize").is_some_and(|bytes| (100 << 20..=1 << 30).contains(&bytes)), "{tarball:?}");
+        assert!(after(&text, "--max-filesize").is_some_and(|bytes| bytes <= 16 << 20), "{text:?}");
+    }
+
+    #[test]
+    fn a_file_or_folder_named_node_is_not_overwritten_by_install() {
+        for (i, folder) in [true, false].into_iter().enumerate() {
+            let work = temp(&format!("plain-node-install-{i}"));
+            let fixture = Fixture::start();
+            fixture.release(&work, VERSION, None);
+            let layout = Layout::for_home(work.join("home"));
+            fs::create_dir_all(&layout.root).unwrap();
+            if folder {
+                fs::create_dir_all(layout.node_link().join("bin")).unwrap();
+                fs::write(layout.node_link().join("bin/mine"), "x").unwrap();
+            } else {
+                fs::write(layout.node_link(), "mine").unwrap();
+            }
+            for verb in [install, update] {
+                let err = verb(&layout, &fixture.options()).unwrap_err();
+                assert!(matches!(&err, Failure::Other(m) if m.contains(&*layout.node_link().to_string_lossy())), "{err:?}");
+                assert_eq!(entries(&layout.root), ["node"], "nothing was unpacked beside it");
+                assert!(if folder { layout.node_link().join("bin/mine").is_file() } else { fs::read_to_string(layout.node_link()).unwrap() == "mine" });
+            }
+            assert!(!fixture.hits.lock().unwrap().iter().any(|p| p.ends_with(".tar.gz")), "refused before the download");
+            // Moved away, Shifu's Node installs.
+            fs::rename(layout.node_link(), work.join("moved")).unwrap();
+            assert!(install(&layout, &fixture.options()).unwrap().changed);
+            assert_eq!(layout.version().as_deref(), Some(VERSION));
+            fs::remove_dir_all(&work).unwrap();
+        }
+    }
+
+    #[test]
+    fn shifus_folders_come_after_the_users_own() {
+        let home = "/Users/e";
+        let path = with_managed("/Users/e/.nvm/versions/node/v22.0.0/bin:/usr/bin", home);
+        assert_eq!(path, "/Users/e/.nvm/versions/node/v22.0.0/bin:/usr/bin:/Users/e/.shifu/runtime/npm-global/bin:/Users/e/.shifu/runtime/node/bin");
+        // In every list sessions and detection use, they are last.
+        let dirs = crate::clis::fallback_dirs(home);
+        assert_eq!(&dirs[dirs.len() - 2..], ["/Users/e/.shifu/runtime/npm-global/bin", "/Users/e/.shifu/runtime/node/bin"]);
+        assert!(bin_dirs("").is_empty());
+    }
+
+    #[test]
+    fn agents_in_shifus_prefix_are_detected_but_the_users_own_win() {
+        let work = temp("detect");
+        let home = work.join("home");
+        let h = home.to_string_lossy().into_owned();
+        let layout = Layout::for_home(&home);
+        let user_bin = work.join("user-bin");
+        for p in [layout.npm_bin().join("codex"), user_bin.join("gemini"), layout.npm_bin().join("gemini")] {
+            fs::create_dir_all(p.parent().unwrap()).unwrap();
+            fs::write(&p, "#!/bin/sh\n").unwrap();
+            fs::set_permissions(&p, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let path = with_managed(&user_bin.to_string_lossy(), &h);
+        let found = crate::clis::detect_with(&path, &[]);
+        let at = |kind: &str| found.iter().find(|f| f.kind == kind).unwrap().path.clone().unwrap();
+        assert_eq!(at("codex"), layout.npm_bin().join("codex").to_string_lossy());
+        assert_eq!(at("gemini"), user_bin.join("gemini").to_string_lossy());
+        fs::remove_dir_all(&work).unwrap();
+    }
+
+    #[test]
+    fn npm_installs_use_the_users_npm_else_shifus_node() {
+        let work = temp("line");
+        let home = work.join("home");
+        let h = home.to_string_lossy().into_owned();
+        let layout = Layout::for_home(&home);
+        let codex = "npm install -g @openai/codex";
+        let q = |p: PathBuf| crate::launch::sh_quote(&p.to_string_lossy());
+        let managed = format!("PATH={}:\"$PATH\" NODE_OPTIONS= npm install -g --prefix {} @openai/codex", q(layout.node_bin()), q(layout.npm_prefix()));
+        // No npm anywhere: Shifu's Node is installed first.
+        assert_eq!(install_line(codex, "/nowhere", &h, "/A b/shifu", true), format!("'/A b/shifu' node install && {managed}"));
+        // Not on a Mac: as it is.
+        assert_eq!(install_line(codex, "/nowhere", &h, "shifu", false), codex);
+        // Other installers are never changed.
+        assert_eq!(install_line("curl -fsSL https://claude.ai/install.sh | bash", "/nowhere", &h, "shifu", true), "curl -fsSL https://claude.ai/install.sh | bash");
+        // Shifu's Node already there (its npm found on the PATH): straight to npm.
+        let node_dir = home.join(format!(".shifu/runtime/node-{VERSION}/bin"));
+        fs::create_dir_all(&node_dir).unwrap();
+        for name in ["node", "npm"] {
+            fs::write(node_dir.join(name), "#!/bin/sh\n").unwrap();
+            fs::set_permissions(node_dir.join(name), fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        std::os::unix::fs::symlink(format!("node-{VERSION}"), layout.node_link()).unwrap();
+        assert_eq!(install_line(codex, &with_managed("/nowhere", &h), &h, "shifu", true), managed);
+        // The user's own npm wins, with its own prefix when that is writable.
+        let user_bin = work.join("prefix/bin");
+        fs::create_dir_all(&user_bin).unwrap();
+        fs::write(user_bin.join("npm"), "#!/bin/sh\n").unwrap();
+        fs::set_permissions(user_bin.join("npm"), fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(install_line(codex, &with_managed(&user_bin.to_string_lossy(), &h), &h, "shifu", true), codex);
+        fs::remove_dir_all(&work).unwrap();
+    }
+
+    #[test]
+    fn empty_path_entries_are_kept_and_the_managed_bins_appended() {
+        // An empty entry is the current folder: `shifu new` relies on it for project-local agents (#287).
+        assert_eq!(with_managed(":/nowhere", "/Users/e"), ":/nowhere:/Users/e/.shifu/runtime/npm-global/bin:/Users/e/.shifu/runtime/node/bin");
+        assert_eq!(with_managed("/a::/b:", "/Users/e"), "/a::/b::/Users/e/.shifu/runtime/npm-global/bin:/Users/e/.shifu/runtime/node/bin");
+        // Already there: the PATH is left exactly as it is.
+        let full = "/x:/Users/e/.shifu/runtime/npm-global/bin:/Users/e/.shifu/runtime/node/bin";
+        assert_eq!(with_managed(full, "/Users/e"), full);
+        // `PATH=''` is one empty entry, the current folder too: it is kept.
+        assert_eq!(with_managed("", "/Users/e"), ":/Users/e/.shifu/runtime/npm-global/bin:/Users/e/.shifu/runtime/node/bin");
+    }
+
+    #[test]
+    fn remove_takes_only_what_shifu_made() {
+        let work = temp("owned");
+        let fixture = Fixture::start();
+        fixture.release(&work, VERSION, None);
+        let layout = Layout::for_home(work.join("home"));
+        install(&layout, &fixture.options()).unwrap();
+        fs::create_dir_all(layout.npm_bin()).unwrap();
+        fs::create_dir_all(layout.root.join(".tmp-9-v1.0.0")).unwrap();
+        fs::write(layout.root.join("notes.txt"), "mine").unwrap();
+        fs::create_dir_all(layout.root.join("keep-me")).unwrap();
+        fs::create_dir_all(layout.root.join("node-not-a-version")).unwrap();
+        assert_eq!(remove(&layout).unwrap().as_deref(), Some(VERSION));
+        assert_eq!(entries(&layout.root), ["keep-me", "node-not-a-version", "notes.txt"]);
+        fs::remove_dir_all(&work).unwrap();
+    }
+
+    #[test]
+    fn an_ordinary_file_or_folder_named_node_is_never_removed() {
+        for (i, folder) in [true, false].into_iter().enumerate() {
+            let work = temp(&format!("plain-node-{i}"));
+            let layout = Layout::for_home(work.join("home"));
+            fs::create_dir_all(layout.npm_bin()).unwrap();
+            if folder {
+                fs::create_dir_all(layout.node_link().join("bin")).unwrap();
+                fs::write(layout.node_link().join("bin/mine"), "x").unwrap();
+            } else {
+                fs::write(layout.node_link(), "mine").unwrap();
+            }
+            assert_eq!(remove(&layout).unwrap(), None);
+            assert!(!layout.npm_prefix().exists());
+            assert_eq!(entries(&layout.root), ["node"]);
+            assert!(if folder { layout.node_link().join("bin/mine").is_file() } else { layout.node_link().is_file() });
+            fs::remove_dir_all(&work).unwrap();
+        }
+    }
+
+    #[test]
+    fn a_runtime_root_that_is_a_symlink_or_elsewhere_is_refused() {
+        let work = temp("symroot");
+        let elsewhere = work.join("elsewhere");
+        fs::create_dir_all(elsewhere.join("node-v22.1.0")).unwrap();
+        fs::write(elsewhere.join("precious"), "x").unwrap();
+        fs::create_dir_all(work.join("home/.shifu")).unwrap();
+        std::os::unix::fs::symlink(&elsewhere, work.join("home/.shifu/runtime")).unwrap();
+        let layout = Layout::for_home(work.join("home"));
+        assert!(remove(&layout).is_err());
+        assert!(elsewhere.join("node-v22.1.0").is_dir() && elsewhere.join("precious").is_file());
+        let fixture = Fixture::start();
+        fixture.release(&work, VERSION, None);
+        assert!(install(&layout, &fixture.options()).is_err());
+        assert!(!elsewhere.join("node").exists());
+        let odd = Layout { root: work.join("somewhere/else") };
+        assert!(remove(&odd).is_err());
+        fs::remove_dir_all(&work).unwrap();
+    }
+
+    #[test]
+    fn the_lock_lives_outside_the_runtime_and_is_never_unlinked() {
+        let work = temp("lock");
+        let fixture = Fixture::start();
+        fixture.release(&work, VERSION, None);
+        let layout = Layout::for_home(work.join("home"));
+        install(&layout, &fixture.options()).unwrap();
+        let lock = work.join("home/.shifu/.node-runtime.lock");
+        assert!(lock.is_file());
+        assert!(!layout.root.join(".lock").exists());
+        remove(&layout).unwrap();
+        assert!(!layout.root.exists());
+        assert!(lock.is_file(), "a waiting install keeps the same lock file");
+        fs::remove_dir_all(&work).unwrap();
+    }
+
+    #[test]
+    fn stepfuns_pi_runtime_installs_with_shifus_node_into_its_own_folder() {
+        let spec = crate::agents_spec::AGENTS.iter().find(|a| a.id == "stepfun").unwrap();
+        let pi = spec.install_command.expect("StepFun has a one-line install of its Pi runtime");
+        assert_eq!(pi, STEPFUN_PI_INSTALL);
+        assert!(pi.contains("--prefix \"$HOME/.local/share/shifu/stepfun\"") && pi.contains("@mariozechner/pi-coding-agent@0.73.1"), "{pi}");
+        let work = temp("pi");
+        let h = work.join("home").to_string_lossy().into_owned();
+        let layout = Layout::for_home(&h);
+        let line = install_line(pi, "/nowhere", &h, "shifu", true);
+        let rest = pi.strip_prefix("npm ").unwrap();
+        assert_eq!(line, format!("'shifu' node install && PATH={}:\"$PATH\" NODE_OPTIONS= npm {rest}", crate::launch::sh_quote(&layout.node_bin().to_string_lossy())));
+        assert_eq!(install_line(pi, "/nowhere", &h, "shifu", false), pi);
+        fs::remove_dir_all(&work).unwrap();
+    }
+
+    #[test]
+    fn the_checksum_comes_from_nodejs_org_never_from_the_mirror() {
+        // The real options: whatever the mirror, the release list and checksums are nodejs.org's.
+        assert_eq!(Source::tarballs(Some("https://mirror.example/node/")), Source { base: "https://mirror.example/node".into() });
+        assert_eq!(Source::tarballs(Some("http://mirror.example")), Source::official(), "only an https mirror");
+        assert_eq!(Source::tarballs(None), Source::official());
+        assert_eq!(Source::official().base, "https://nodejs.org/dist");
+
+        let work = temp("mirror");
+        let official = Fixture::start();
+        official.release(&work, VERSION, None);
+        // The mirror serves a different tarball, with a SHASUMS256.txt that vouches for it.
+        let mirror = Fixture::start();
+        let tampered = fake_tarball_with(&work, VERSION, |_, dir| {
+            fs::write(dir.join("EXTRA"), "not official").unwrap();
+            Vec::new()
+        });
+        mirror.release_of(VERSION, tampered, None);
+        let layout = Layout::for_home(work.join("home"));
+        let opts = Options { source: Source { base: mirror.base.clone() }, ..official.options() };
+        let err = install(&layout, &opts).unwrap_err();
+        assert!(matches!(err, Failure::Checksum { .. }), "{err:?}");
+        assert!(entries(&layout.root).is_empty());
+        let asked: Vec<String> = mirror.hits.lock().unwrap().clone();
+        assert_eq!(asked, [format!("/{VERSION}/node-{VERSION}-darwin-arm64.tar.gz")], "only the tarball is asked of the mirror");
+        // nodejs.org cannot be reached for the checksum: no install, and the message says why.
+        let closed = TcpListener::bind("127.0.0.1:0").unwrap();
+        let gone = Source { base: format!("http://127.0.0.1:{}", closed.local_addr().unwrap().port()) };
+        drop(closed);
+        let err = install(&layout, &Options { checksums: gone, ..opts.clone() }).unwrap_err();
+        assert!(matches!(err, Failure::Offline(_)), "{err:?}");
+        // With nodejs.org's tarball from the mirror, it installs.
+        mirror.release(&work, VERSION, None);
+        official.release_of(VERSION, mirror.files.lock().unwrap()[&format!("/{VERSION}/node-{VERSION}-darwin-arm64.tar.gz")].clone(), None);
+        assert!(install(&layout, &opts).unwrap().changed);
+        fs::remove_dir_all(&work).unwrap();
+    }
+
+    #[test]
+    fn archive_entries_must_stay_inside_the_release_folder() {
+        let stem = "node-v22.1.0-darwin-arm64";
+        assert!(entries_inside("node-v22.1.0-darwin-arm64/\nnode-v22.1.0-darwin-arm64/bin/node\n./node-v22.1.0-darwin-arm64/LICENSE\n", stem).is_ok());
+        for bad in ["/etc/passwd", "node-v22.1.0-darwin-arm64/../../x", "other/file", "node-v22.1.0-darwin-arm64-evil/x", "../x"] {
+            assert!(entries_inside(bad, stem).is_err(), "{bad}");
+        }
+        // A real archive with something beside the release folder installs nothing.
+        let work = temp("escape");
+        let fixture = Fixture::start();
+        let tarball = fake_tarball_with(&work, VERSION, |work, _| {
+            fs::create_dir_all(work.join("beside")).unwrap();
+            fs::write(work.join("beside/x"), "x").unwrap();
+            vec!["beside".into()]
+        });
+        fixture.release_of(VERSION, tarball, None);
+        let layout = Layout::for_home(work.join("home"));
+        let err = install(&layout, &fixture.options()).unwrap_err();
+        assert!(matches!(&err, Failure::Other(m) if m.contains("beside")), "{err:?}");
+        assert!(entries(&layout.root).is_empty());
+        fs::remove_dir_all(&work).unwrap();
+    }
+
+    #[test]
+    fn a_staged_node_that_is_a_link_is_never_run() {
+        let work = temp("nodelink");
+        let marker = work.join("ran");
+        let outside = work.join("outside-node");
+        fs::write(&outside, format!("#!/bin/sh\ntouch {}\necho {VERSION}\n", marker.display())).unwrap();
+        fs::set_permissions(&outside, fs::Permissions::from_mode(0o755)).unwrap();
+        let fixture = Fixture::start();
+        let tarball = fake_tarball_with(&work, VERSION, |_, dir| {
+            fs::remove_file(dir.join("bin/node")).unwrap();
+            std::os::unix::fs::symlink(&outside, dir.join("bin/node")).unwrap();
+            Vec::new()
+        });
+        fixture.release_of(VERSION, tarball, None);
+        let layout = Layout::for_home(work.join("home"));
+        let err = install(&layout, &fixture.options()).unwrap_err();
+        assert!(matches!(&err, Failure::Other(m) if m.contains("bin/node")), "{err:?}");
+        assert!(!marker.exists(), "the linked program was not run");
+        assert!(entries(&layout.root).is_empty());
+        fs::remove_dir_all(&work).unwrap();
+    }
+
+    #[test]
+    fn every_failure_names_nodejs_org() {
+        for f in [Failure::Offline("x".into()), Failure::DiskFull, Failure::Unsupported, Failure::Other("x".into()), Failure::Checksum { file: "f".into(), expected: "a".into(), actual: "b".into() }] {
+            assert!(f.message().contains(DOWNLOAD_PAGE), "{f:?}");
+            assert!(!f.code().is_empty());
+        }
+    }
+}

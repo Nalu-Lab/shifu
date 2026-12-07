@@ -148,6 +148,9 @@ class AutopilotTests(unittest.TestCase):
     def tearDown(self):
         if getattr(self, "background", False):
             self.run_control("--stop")
+            # A slow controller can still be stopping when the CLI returns.
+            with autopilot.run_lock(Path(self.raw["state_path"] + ".lock"), wait_seconds=10):
+                pass
         self.temp.cleanup()
 
     def save_control(self):
@@ -441,6 +444,20 @@ class AutopilotTests(unittest.TestCase):
         self.assertFalse(state["supervisor"]["user_guard"]["stopped"])
         self.assertEqual(len(self.rows("sends.jsonl")), 1)
 
+    def test_stopped_status_is_published_after_the_final_event(self):
+        controller = autopilot.Autopilot(autopilot.Config(self.raw), quiet=True)
+        controller.config.stop_path.touch()
+        emit = controller.emit
+
+        def observe_shutdown(*args, **kwargs):
+            self.assertEqual(autopilot.controller_status(controller)["status"], "running")
+            return emit(*args, **kwargs)
+
+        with patch.object(controller, "emit", side_effect=observe_shutdown) as final_event:
+            controller.run()
+        final_event.assert_called_once()
+        self.assertEqual(autopilot.controller_status(controller)["status"], "stopped")
+
     def test_concurrent_starts_share_the_one_background_process(self):
         self.record["status"] = "running"
         self.save_record()
@@ -621,6 +638,12 @@ class AutopilotTests(unittest.TestCase):
         repeated = json.loads((self.root / "run/state.json").read_text())
         self.assertEqual(state["metrics"]["judgment_seconds"], repeated["metrics"]["judgment_seconds"])
         self.assertEqual(len(self.rows("judges.jsonl")), 1)
+
+    def test_judge_context_names_the_transcript_not_the_last_artifact(self):
+        self.run_tick("--dry-run")
+        context = self.rows("judges.jsonl")[0]["context"]
+        self.assertEqual(context["transcript"], str(self.transcript))
+        self.assertNotIn(context["transcript"], [artifact["path"] for artifact in context["artifacts"]])
 
     def test_context_cache_invalidates_after_same_size_preserved_mtime_edit(self):
         controller = autopilot.Autopilot(autopilot.Config(self.raw))
@@ -876,6 +899,123 @@ class AutopilotTests(unittest.TestCase):
         _, events = self.run_tick()
         self.assertEqual(events[-1].get("send_state"), "unknown", events)
         self.assertEqual(len(self.rows("sends.jsonl")), 1)
+
+    def test_timeout_is_still_reported_when_the_child_group_is_gone_before_the_forced_kill(self):
+        controller = autopilot.Autopilot(autopilot.Config(self.raw), True)
+        ready = self.root / "child-ignores-term"
+        child = "import pathlib, signal, sys, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); pathlib.Path(sys.argv[1]).touch(); time.sleep(30)"
+        real_popen, real_killpg, started, signals = subprocess.Popen, os.killpg, [], []
+
+        def popen(*args, **kwargs):
+            started.append(real_popen(*args, **kwargs))
+            return started[-1]
+
+        def killpg(pgid, sig):
+            # Only the group of the child started by this test is ever signalled.
+            self.assertEqual([pgid], [process.pid for process in started])
+            signals.append(sig)
+            if sig == autopilot.signal.SIGTERM:
+                self.wait_for(ready.exists)
+                return real_killpg(pgid, sig)
+            # The group exits between the two-second wait and the forced kill.
+            real_killpg(pgid, sig)
+            started[0].wait()
+            raise ProcessLookupError(3, "No such process")
+
+        with patch.object(autopilot.subprocess, "Popen", popen), patch.object(autopilot.os, "killpg", killpg):
+            with self.assertRaisesRegex(autopilot.InputError, "timed out"):
+                controller.command([sys.executable, "-c", child, str(ready)], 0.3)
+        self.assertEqual(signals, [autopilot.signal.SIGTERM, autopilot.signal.SIGKILL])
+        self.assertIsNotNone(started[0].returncode)
+
+    def test_timeout_is_still_reported_when_macos_refuses_to_signal_a_child_that_already_exited(self):
+        controller = autopilot.Autopilot(autopilot.Config(self.raw), True)
+        ready = self.root / "child-ignores-term-eperm"
+        child = "import pathlib, signal, sys, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); pathlib.Path(sys.argv[1]).touch(); time.sleep(30)"
+        real_popen, real_killpg, started, signals = subprocess.Popen, os.killpg, [], []
+
+        def popen(*args, **kwargs):
+            started.append(real_popen(*args, **kwargs))
+            return started[-1]
+
+        def killpg(pgid, sig):
+            # Only the group of the child started by this test is ever signalled.
+            self.assertEqual([pgid], [process.pid for process in started])
+            signals.append(sig)
+            if sig == autopilot.signal.SIGTERM:
+                self.wait_for(ready.exists)
+                return real_killpg(pgid, sig)
+            # The child exits before the forced kill; macOS then answers EPERM for its group.
+            real_killpg(pgid, sig)
+            started[0].wait()
+            raise PermissionError(1, "Operation not permitted")
+
+        with patch.object(autopilot.subprocess, "Popen", popen), patch.object(autopilot.os, "killpg", killpg):
+            with self.assertRaisesRegex(autopilot.InputError, "timed out"):
+                controller.command([sys.executable, "-c", child, str(ready)], 0.3)
+        self.assertEqual(signals, [autopilot.signal.SIGTERM, autopilot.signal.SIGKILL])
+        self.assertIsNotNone(started[0].returncode)
+
+    def test_timeout_is_still_reported_when_macos_refuses_the_first_signal_to_a_child_that_just_exited(self):
+        controller = autopilot.Autopilot(autopilot.Config(self.raw), True)
+        ready = self.root / "child-exits-before-term"
+        child = "import pathlib, sys, time; pathlib.Path(sys.argv[1]).touch(); time.sleep(30)"
+        real_popen, real_killpg, started, signals = subprocess.Popen, os.killpg, [], []
+
+        def popen(*args, **kwargs):
+            started.append(real_popen(*args, **kwargs))
+            return started[-1]
+
+        def killpg(pgid, sig):
+            # Only the group of the child started by this test is ever signalled.
+            self.assertEqual([pgid], [process.pid for process in started])
+            signals.append(sig)
+            self.wait_for(ready.exists)
+            # The child exits between being seen running and the SIGTERM; macOS then answers EPERM for its group.
+            real_killpg(pgid, sig)
+            started[0].wait()
+            raise PermissionError(1, "Operation not permitted")
+
+        try:
+            with patch.object(autopilot.subprocess, "Popen", popen), patch.object(autopilot.os, "killpg", killpg):
+                with self.assertRaisesRegex(autopilot.InputError, "timed out"):
+                    controller.command([sys.executable, "-c", child, str(ready)], 0.3)
+        finally:
+            # If the test fails before its child is ended, end it here: the child is this test's own.
+            for process in started:
+                if process.poll() is None:
+                    process.kill()
+                    process.wait()
+        # Nothing is left to force: the exited child is not signalled a second time.
+        self.assertEqual(signals, [autopilot.signal.SIGTERM])
+        self.assertIsNotNone(started[0].returncode)
+
+    def test_a_refusal_to_signal_a_child_that_is_still_running_is_raised(self):
+        controller = autopilot.Autopilot(autopilot.Config(self.raw), True)
+        ready = self.root / "child-still-running"
+        # Alive when the signal is refused, and gone soon after: were the refusal swallowed, `command` would wait
+        # for the child to end by itself, and this test should fail then, not sit for half a minute.
+        child = "import pathlib, sys, time; pathlib.Path(sys.argv[1]).touch(); time.sleep(5)"
+        real_popen, started = subprocess.Popen, []
+
+        def popen(*args, **kwargs):
+            started.append(real_popen(*args, **kwargs))
+            return started[-1]
+
+        def killpg(pgid, sig):
+            self.assertEqual([pgid], [process.pid for process in started])
+            self.wait_for(ready.exists)
+            raise PermissionError(1, "Operation not permitted")
+
+        try:
+            with patch.object(autopilot.subprocess, "Popen", popen), patch.object(autopilot.os, "killpg", killpg):
+                with self.assertRaises(PermissionError):
+                    controller.command([sys.executable, "-c", child, str(ready)], 0.3)
+        finally:
+            # The refused child is this test's own: end it directly.
+            for process in started:
+                process.kill()
+                process.wait()
 
     def test_exit_zero_without_target_receipt_is_still_unknown(self):
         self.control["tell_no_ack"] = True; self.save_control()

@@ -217,7 +217,7 @@ export function glueRows(sourceRowAt: RowAt, at: number, columns?: { start: numb
     const row = rowAt(y)?.cells ?? [];
     let x = 0;
     if (y > first) {
-      while (x < row.length && x < 8 && row[x].chars === " ") x++;
+      while (x < row.length && x < 8 && row[x].width === 1 && (row[x].chars === "" || row[x].chars === " ")) x++;
       breaks.push(text.length);
       if (join(y) === "soft") soft.push(text.length);
     }
@@ -286,13 +286,23 @@ function renderedLabelStart(text: string, link: FoundLink, breaks: readonly numb
   return action ? rowStart + prefix.indexOf(action[1]) : link.start;
 }
 
-/** Full underlined Codex titles use the source session's unambiguous file destination. */
+/** Full underlined Codex titles use the source session's unambiguous file destination. A title that ran into the
+ *  pane's edge carries on in the rows glued below it; a row that is a title by itself is never joined to the next. */
 export function underlinedFileLinks(text: string, cells: readonly Placed[], source: readonly CodexFileLink[]): FoundLink[][] {
   const links: FoundLink[][] = [];
   for (let start = 0; start < text.length; start++) {
     if (!cells[start]?.underlined) continue;
     let end = start + 1;
     while (end < text.length && cells[end]?.underlined && cells[end].y === cells[start].y) end++;
+    // A title ends where its row's underline does. When that is no title, it may carry on below: the first row
+    // end that completes one, so the title after it, and two titles on neighboring rows, are still read apart.
+    // The cost: a title that wraps exactly after a shorter title's text is read as the shorter one.
+    const known = (to: number) => source.some((item) => item.label === text.slice(start, to));
+    for (let more = end; !known(end) && more < text.length && cells[more]?.underlined;) {
+      const y = cells[more].y;
+      while (more < text.length && cells[more]?.underlined && cells[more].y === y) more++;
+      if (known(more)) end = more;
+    }
     const label = text.slice(start, end);
     const targets = source.filter((item) => item.label === label)
       .map((item) => parseLinkTarget(item.target, true))
@@ -301,7 +311,7 @@ export function underlinedFileLinks(text: string, cells: readonly Placed[], sour
       links.push(pathCandidates(targets[0].target).map((path) => ({ ...targets[0], target: path, start, end })));
     } else if (targets.length > 1) {
       const files = targets.map((target) => pathCandidates(target.target));
-      // The title is clickable if any spelling of any menu entry exists.
+      // The file menu resolves these spellings when the title is clicked.
       links.push(files.flat().map((target) => ({ kind: "path", target, start, end, files })));
     }
     start = end - 1;
@@ -367,15 +377,36 @@ export function opensOutsideShifu(path: string): boolean {
   return dot > 0 && OUTSIDE.has(name.slice(dot + 1).toLowerCase());
 }
 
-/** A path as typed at a shell prompt (what Terminal.app inserts for a dropped file): risky characters get a backslash. */
+// C0 controls, DEL and the C1 controls (U+0080..U+009F, which some terminals read as ESC sequences).
+const CONTROL = /[\u0000-\u001f\u007f-\u009f]/;
+
+/**
+ * A path as typed at a shell prompt (what Terminal.app inserts for a dropped file): risky characters get a backslash.
+ * A backslash does not neutralise a control character (a newline still submits the line when bracketed paste is
+ * off), so a path holding one is written in ANSI-C quotes instead, `$'…'`, with every control as an escape.
+ */
 export function shellEscape(path: string): string {
+  if (CONTROL.test(path)) {
+    const body = path.replace(/[\\'\u0000-\u001f\u007f-\u009f]/g, (c) => {
+      if (c === "\\" || c === "'") return `\\${c}`;
+      const code = c.charCodeAt(0);
+      return code < 0x80 ? `\\x${code.toString(16).padStart(2, "0")}` : `\\u${code.toString(16).padStart(4, "0")}`;
+    });
+    return `$'${body}'`;
+  }
   return path.replace(/[^\w\-.,/:@%+=\u0080-\uffff]/g, "\\$&");
 }
 
-/** Local paths from a drop's `text/uri-list` (one URI per line, `#` lines are comments). */
+/** Local paths from a drop's `text/uri-list` (one URI per line, `#` lines are comments). A malformed URI is skipped. */
 export function fileUris(uriList: string): string[] {
   return uriList
     .split(/\r?\n/)
     .filter((u) => u.startsWith("file://"))
-    .map((u) => decodeURIComponent(new URL(u).pathname));
+    .flatMap((u) => {
+      try {
+        return [decodeURIComponent(new URL(u).pathname)];
+      } catch {
+        return [];
+      }
+    });
 }

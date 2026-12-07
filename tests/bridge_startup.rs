@@ -1,7 +1,9 @@
 //! Exercise the actual status/tell commands; only the external tmux boundary is replaced.
 
+mod common;
+
 use serde_json::{Value, json};
-use std::{fs, os::unix::fs::PermissionsExt, process::Command};
+use std::{fs, process::Command};
 
 const WELCOME: &str = "  >_ OpenAI Codex (v0.169.0)\n  To get started, describe a task or try one of these commands:\n\n› Ask Codex to do anything\n  GPT-6.1-Sol max\n  ← for agents · ? for shortcuts\n";
 
@@ -10,7 +12,7 @@ fn only_a_fresh_codex_at_its_empty_welcome_prompt_accepts_the_first_message() {
     let root = std::env::temp_dir().join(format!("shifu-bridge-startup-{}", std::process::id()));
     fs::create_dir_all(&root).unwrap();
     let tmux = root.join("tmux");
-    fs::write(&tmux, r#"#!/bin/sh
+    common::write_script(&tmux, r#"#!/bin/sh
 case " $* " in
   *" list-panes "*)
     printf 'listed\n' >> "$SHIFU_HOME/queries"
@@ -25,8 +27,7 @@ case " $* " in
   *" set-buffer "*|*" paste-buffer "*|*" send-keys "*)
     printf '%s\n' "$*" >> "$SHIFU_HOME/sent.txt" ;;
 esac
-"#).unwrap();
-    fs::set_permissions(&tmux, fs::Permissions::from_mode(0o755)).unwrap();
+"#);
     for (case, kind, status, screen, dead, capture_fail, expected) in [
         ("ready", "codex", "starting", WELCOME.to_string(), false, false, "idle"),
         ("draft", "codex", "starting", WELCOME.replace("Ask Codex to do anything", "unfinished user draft"), false, false, "starting"),
@@ -73,8 +74,7 @@ fn an_empty_status_report_does_not_launch_tmux() {
     let root = std::env::temp_dir().join(format!("shifu-empty-status-{}", std::process::id()));
     fs::create_dir(&root).unwrap();
     let tmux = root.join("tmux");
-    fs::write(&tmux, "#!/bin/sh\ntouch \"$SHIFU_HOME/called\"\nexit 1\n").unwrap();
-    fs::set_permissions(&tmux, fs::Permissions::from_mode(0o700)).unwrap();
+    common::write_script_mode(&tmux, "#!/bin/sh\ntouch \"$SHIFU_HOME/called\"\nexit 1\n", 0o700);
     let out = Command::new(env!("CARGO_BIN_EXE_shifu")).args(["status", "--json"])
         .env("SHIFU_HOME", &root).env("SHIFU_TMUX", &tmux).output().unwrap();
     assert!(out.status.success());
@@ -84,17 +84,17 @@ fn an_empty_status_report_does_not_launch_tmux() {
 }
 
 #[test]
-fn listing_and_status_finish_quietly_when_the_pipe_reader_leaves() {
+fn reports_finish_quietly_when_the_pipe_reader_leaves() {
     use std::os::fd::OwnedFd;
     use std::os::unix::net::UnixStream;
 
     let root = std::env::temp_dir().join(format!("shifu-closed-report-{}", std::process::id()));
     std::fs::create_dir(&root).unwrap();
-    for args in [&["ls"][..], &["status"], &["status", "--json"]] {
+    for args in [&["ls"][..], &["status"], &["status", "--json"], &["added"], &["added", "--json"], &["added", "--help"]] {
         let (reader, writer) = UnixStream::pair().unwrap();
         drop(reader);
         let result = std::process::Command::new(env!("CARGO_BIN_EXE_shifu")).args(args)
-            .env("SHIFU_HOME", &root).env("SHIFU_TMUX", "/usr/bin/false")
+            .env("HOME", &root).env_remove("KIMI_CODE_HOME").env("SHIFU_HOME", &root).env("SHIFU_TMUX", "/usr/bin/false")
             .stdout(OwnedFd::from(writer)).output().unwrap();
         assert!(result.status.success(), "{args:?}: {}", String::from_utf8_lossy(&result.stderr));
         assert!(result.stderr.is_empty());

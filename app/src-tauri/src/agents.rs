@@ -20,6 +20,8 @@ const BRANCH_TTL: Duration = Duration::from_secs(5);
 pub struct AgentView {
     pub name: String,
     pub kind: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub icon_kind: Option<&'static str>,
     pub cwd: String,
     pub dir_name: String,
     pub branch: Option<String>,
@@ -40,9 +42,57 @@ pub struct AgentView {
     pub pending_question_ids: Vec<String>,
     /// Claude's session id as the hooks recorded it; Jev's log names turns by it. `None` before the first hook.
     pub session_id: Option<String>,
+    /// Its last report was a finished turn (`Agent::turn_done`); only such a conversation is offered for closing.
+    pub turn_done: bool,
+    /// The record's revision (`Agent::rev`): a close goes ahead only while it is still this one.
+    pub rev: u64,
     pub exited: bool,
+    /// Ended because Shifu put it to sleep to free memory (#361); opening it or a message wakes it.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub asleep: bool,
     pub progress: Option<shifu::supervision::Progress>,
     pub progress_error: Option<String>,
+    /// Messages from other conversations queued for it for over a minute (`HeldMessages`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub held: Option<HeldView>,
+}
+
+/// A queue that has waited: how many messages, when the oldest was queued (Unix seconds; the page words the age),
+/// and why the last delivery check held it, in the window's language.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct HeldView {
+    pub count: usize,
+    pub since: u64,
+    pub reason: String,
+}
+
+/// A queue is shown once its oldest message has waited this long, as `shifu status` does.
+const HELD_AFTER_SECS: u64 = 60;
+
+/// What the inbox pump found waiting on its last pass, published by the watcher. Building the views never reads
+/// an inbox for this.
+#[derive(Default)]
+pub struct HeldMessages {
+    queues: Mutex<HashMap<String, shifu::inbox::Queued>>,
+}
+
+impl HeldMessages {
+    pub fn replace(&self, queues: &HashMap<String, shifu::inbox::Queued>) {
+        let mut current = self.queues.lock().unwrap_or_else(|e| e.into_inner());
+        if *current != *queues { current.clone_from(queues); }
+    }
+
+    /// The view carries no age, so it changes when a queue passes the minute and not every second after.
+    fn apply(&self, views: &mut [AgentView], now: u64, english: bool) {
+        let queues = self.queues.lock().unwrap_or_else(|e| e.into_inner());
+        for view in views {
+            view.held = queues.get(&view.name).filter(|q| now.saturating_sub(q.oldest) > HELD_AFTER_SECS).map(|q| HeldView {
+                count: q.count,
+                since: q.oldest,
+                reason: q.reason.description_in(english).to_string(),
+            });
+        }
+    }
 }
 
 /// `branch` is looked up by the caller (it costs a process spawn); `raw_title` is the pane's tmux title.
@@ -62,6 +112,7 @@ pub fn build_view(
         progress, progress_error,
         name: agent.name.clone(),
         kind: agent.kind.as_str().to_string(),
+        icon_kind: (agent.kind == agent::Kind::Other && agent.command == "minimax-code").then_some("minimax-code"),
         cwd: agent.cwd.clone(),
         title: raw_title.and_then(|t| clean_title(t, &dir_name, hostname())),
         label: agent.label.clone(),
@@ -74,7 +125,11 @@ pub fn build_view(
         pending_questions: Vec::new(),
         pending_question_ids: Vec::new(),
         session_id: agent.session_id.clone(),
+        turn_done: agent.turn_done,
+        rev: agent.rev,
         exited: status == Status::Exited,
+        asleep: agent.asleep && status == Status::Exited,
+        held: None,
     }
 }
 
@@ -162,12 +217,57 @@ impl Branches {
     }
 }
 
-/// All agents ordered by name; the frontend decides the display order.
-pub fn snapshot(branches: &Branches, pending: &PendingQuestions) -> Vec<AgentView> {
-    collect(branches, pending, &Tmux::from_env()).1
+/// Orders the agent lists sent to the page. The watcher's `agents` events and the `agents_list` replies travel
+/// separately, so a reply read before an event can arrive after it; the page keeps the list with the highest `seq`
+/// (store.ts `receiveAgents`, #317). Reading and numbering are one step under the lock, so a higher number is
+/// always a later read. `sent` is the newest list handed to the page by either path: the watcher sends again
+/// whenever what it reads differs from that, so the page ends up on the current list.
+#[derive(Default)]
+pub struct SnapshotClock(Mutex<Sent>);
+
+#[derive(Default)]
+struct Sent {
+    seq: u64,
+    agents: Option<Vec<AgentView>>,
 }
 
-fn collect(branches: &Branches, pending: &PendingQuestions, tmux: &Tmux) -> (Vec<Agent>, Vec<AgentView>) {
+/// A list of all agents with its place in the order of reads.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct Stamped {
+    pub seq: u64,
+    pub agents: Vec<AgentView>,
+}
+
+impl SnapshotClock {
+    /// Reads the list and numbers it; the page is always given it (a command's reply).
+    pub fn read(&self, read: impl FnOnce() -> Vec<AgentView>) -> Stamped {
+        let mut sent = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        let agents = read();
+        sent.seq += 1;
+        sent.agents = Some(agents.clone());
+        Stamped { seq: sent.seq, agents }
+    }
+
+    /// The watcher's read: numbered like any other, and `Some` only when it differs from the newest list the page
+    /// was given (`extra` is whatever else the read produced).
+    fn read_changed<T>(&self, read: impl FnOnce() -> (T, Vec<AgentView>)) -> (T, Option<Stamped>) {
+        let mut sent = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        let (extra, agents) = read();
+        sent.seq += 1;
+        if sent.agents.as_ref() == Some(&agents) {
+            return (extra, None);
+        }
+        sent.agents = Some(agents.clone());
+        (extra, Some(Stamped { seq: sent.seq, agents }))
+    }
+}
+
+/// All agents ordered by name, numbered for the page; the frontend decides the display order.
+pub fn snapshot(clock: &SnapshotClock, branches: &Branches, pending: &PendingQuestions, held: &HeldMessages) -> Stamped {
+    clock.read(|| collect(branches, pending, held, &Tmux::from_env()).1)
+}
+
+fn collect(branches: &Branches, pending: &PendingQuestions, held: &HeldMessages, tmux: &Tmux) -> (Vec<Agent>, Vec<AgentView>) {
     let (mut agents, _) = agent::list();
     let table = tmux.pane_snapshot(&agents);
     let mut views = Vec::with_capacity(agents.len());
@@ -180,6 +280,7 @@ fn collect(branches: &Branches, pending: &PendingQuestions, tmux: &Tmux) -> (Vec
     }
     views.sort_by(|a, b| a.name.cmp(&b.name));
     pending.apply(&mut views);
+    held.apply(&mut views, agent::now_secs(), !crate::ui_chinese());
     (agents, views)
 }
 
@@ -201,25 +302,32 @@ pub fn show_waiting(app: &AppHandle, waiting: usize) {
     }
 }
 
-/// Reads every `POLL`, emits `agents` with the whole list only when it changed.
+/// Reads every `POLL`, emits `agents` with the whole list (numbered, see `SnapshotClock`) only when it differs from
+/// the newest list the page was given.
 pub fn spawn_watcher(app: AppHandle) {
     std::thread::spawn(move || {
         let branches = app.state::<Branches>();
         let pending = app.state::<PendingQuestions>();
-        let mut last: Option<Vec<AgentView>> = None;
+        let held = app.state::<HeldMessages>();
+        let clock = app.state::<SnapshotClock>();
         let mut input_error = None;
         let mut inbox = shifu::inbox::InboxPump::default();
         let mut newcomers = crate::taskgoals::NewcomerWatcher::default();
         loop {
             let tmux = Tmux::from_env();
-            let (records, views) = collect(&branches, &pending, &tmux);
-            if last.as_ref() != Some(&views) {
-                if let Err(e) = app.emit("agents", &views) {
+            let (records, changed) = clock.read_changed(|| collect(&branches, &pending, &held, &tmux));
+            if let Some(stamped) = changed {
+                if let Err(e) = app.emit("agents", &stamped) {
                     eprintln!("shifu-app: emit agents failed: {e}");
                 }
-                last = Some(views);
             }
-            let result = inbox.tick(&agent::shifu_home(), &records, &tmux, |pane, send| app.state::<crate::pty::Ptys>().serialize_input(pane, send));
+            let result = inbox.tick(&agent::shifu_home(), &records, &tmux, |pane, send| {
+                // A pane whose gate is held (a keystroke still being written) keeps its message queued for a later
+                // tick; the other conversations are served meanwhile.
+                app.state::<crate::pty::Ptys>().try_serialize_input(pane, send).unwrap_or(Ok(()))
+            });
+            // Shown from the next poll on.
+            held.replace(inbox.held());
             let goals = newcomers.tick(&app.state::<crate::config::Config>(), &records);
             let error = result.and(goals).err();
             if error != input_error {
@@ -276,11 +384,24 @@ mod tests {
             model: None,
             effort: None,
             label: None,
+            turn_done: false, prompted: None, asleep: false, rev: 0,
         }
     }
 
     fn panes(list: &[(&str, bool)]) -> HashMap<String, PaneInfo> {
         list.iter().map(|(id, dead)| (id.to_string(), PaneInfo { dead: *dead, window_id: "@1".to_string(), index: 0 })).collect()
+    }
+
+    #[test]
+    fn custom_minimax_session_keeps_other_kind_with_its_own_icon() {
+        let mut record = agent("session", Status::Starting, None);
+        record.kind = Kind::Other;
+        record.command = "minimax-code".into();
+        let view = build_view(&record, &HashMap::new(), None, None);
+        assert_eq!(view.kind, "other");
+        assert_eq!(view.icon_kind, Some("minimax-code"));
+        record.command = "another-cli".into();
+        assert_eq!(build_view(&record, &HashMap::new(), None, None).icon_kind, None);
     }
 
     #[test]
@@ -293,6 +414,40 @@ mod tests {
         assert_eq!(v.status_since, 42);
         assert_eq!(v.last_message.as_deref(), Some("done"));
         assert_eq!(v.waiting_for.as_deref(), Some("要合并吗？"));
+    }
+
+    #[test]
+    fn a_queue_shows_on_its_conversation_once_it_has_waited_a_minute() {
+        use shifu::inbox::{QueueWait, Queued};
+        let held = HeldMessages::default();
+        held.replace(&HashMap::from([("a".to_string(), Queued { count: 2, oldest: 1000, reason: QueueWait::Composer })]));
+        let table = panes(&[("%1", false)]);
+        let mut views = vec![
+            build_view(&agent("a", Status::Idle, Some("%1")), &table, None, None),
+            build_view(&agent("b", Status::Idle, Some("%1")), &table, None, None),
+        ];
+        assert_eq!(views[0].held, None);
+        assert!(serde_json::to_value(&views[0]).unwrap().get("held").is_none());
+        held.apply(&mut views, 1060, false);
+        assert_eq!(views[0].held, None, "exactly a minute is not over a minute");
+        // The minute passes with no file changing: the view differs, so the watcher sends it.
+        let before = views.clone();
+        held.apply(&mut views, 1061, false);
+        assert_ne!(views, before);
+        assert_eq!(views[0].held, Some(HeldView { count: 2, since: 1000, reason: "输入框里有草稿，或 Shifu 无法识别输入框".into() }));
+        assert_eq!(views[1].held, None);
+        // Later polls leave it as it is: no age ticks inside the view.
+        let shown = views.clone();
+        held.apply(&mut views, 1500, false);
+        assert_eq!(views, shown);
+        assert_eq!(serde_json::to_value(&views[0]).unwrap()["held"],
+            serde_json::json!({"count": 2, "since": 1000, "reason": "输入框里有草稿，或 Shifu 无法识别输入框"}));
+        held.apply(&mut views, 1500, true);
+        assert_eq!(views[0].held.as_ref().unwrap().reason, "the input box has a draft or could not be recognized");
+        // Delivered or cancelled: the pump no longer lists it.
+        held.replace(&HashMap::new());
+        held.apply(&mut views, 1500, false);
+        assert_eq!(views[0].held, None);
     }
 
     #[test]
@@ -375,10 +530,15 @@ mod tests {
     }
 
     #[test]
-    fn agent_without_a_pane_yet_is_not_exited() {
-        let v = build_view(&agent("a", Status::Starting, None), &panes(&[]), None, None);
-        assert!(!v.exited);
-        assert_eq!(v.status, Status::Starting);
+    fn a_start_with_no_pane_and_no_launch_running_shows_as_exited() {
+        // Since #195 such a record is abandoned (its launch died before its session existed), so the view offers
+        // Resume. A start whose launch is still running stays Starting; the CLI's session_records tests hold a
+        // real launch lock in a temporary home, which this crate's tests cannot do without touching ~/.shifu.
+        let v = build_view(&agent("never-launched", Status::Starting, None), &panes(&[]), None, None);
+        assert!(v.exited);
+        assert_eq!(v.status, Status::Exited);
+        let started = build_view(&agent("a", Status::Starting, Some("%1")), &panes(&[("%1", false)]), None, None);
+        assert!(!started.exited);
     }
 
     #[test]
@@ -404,5 +564,73 @@ mod tests {
         assert_eq!(json["title"], "修仙模拟器");
         let v = build_view(&agent("a", Status::NeedsReply, Some("%1")), &panes(&[("%1", false)]), None, Some("中文 proj"));
         assert_eq!(v.title, None);
+    }
+
+    fn listed(names: &[&str]) -> Vec<AgentView> {
+        names.iter().map(|n| build_view(&agent(n, Status::Running, Some("%1")), &panes(&[("%1", false)]), None, None)).collect()
+    }
+
+    #[test]
+    fn a_later_read_of_the_agent_list_always_has_the_higher_number() {
+        let clock = Arc::new(SnapshotClock::default());
+        let world = Arc::new(Mutex::new(vec!["a"]));
+        let (reading, started) = mpsc::channel::<()>();
+        let (release, held) = mpsc::channel::<()>();
+        // The watcher is in the middle of its read (tmux is slow) and has already seen the old list...
+        let watcher = {
+            let (clock, world) = (Arc::clone(&clock), Arc::clone(&world));
+            std::thread::spawn(move || clock.read_changed(|| {
+                let seen = listed(&world.lock().unwrap());
+                reading.send(()).unwrap();
+                held.recv().unwrap();
+                ((), seen)
+            }).1)
+        };
+        started.recv().unwrap();
+        // ...when a conversation starts and the page asks for the list: that read waits its turn.
+        world.lock().unwrap().push("b");
+        let reply = {
+            let (clock, world) = (Arc::clone(&clock), Arc::clone(&world));
+            std::thread::spawn(move || clock.read(|| listed(&world.lock().unwrap())))
+        };
+        std::thread::sleep(Duration::from_millis(30));
+        assert!(!reply.is_finished());
+        release.send(()).unwrap();
+        let event = watcher.join().unwrap().expect("the first list is sent");
+        let reply = reply.join().unwrap();
+        assert_eq!(event.agents.len(), 1);
+        assert_eq!(reply.agents.len(), 2);
+        assert!(reply.seq > event.seq, "the list with the new conversation must win in the page");
+    }
+
+    #[test]
+    fn the_numbered_list_carries_held_messages_and_a_message_becoming_held_is_sent() {
+        use shifu::inbox::{QueueWait, Queued};
+        let clock = SnapshotClock::default();
+        let held = HeldMessages::default();
+        held.replace(&HashMap::from([("a".to_string(), Queued { count: 1, oldest: 1000, reason: QueueWait::Composer })]));
+        let read = |now: u64| clock.read_changed(|| {
+            let mut views = listed(&["a"]);
+            held.apply(&mut views, now, true);
+            ((), views)
+        }).1;
+        assert!(read(1010).expect("the first list is sent").agents[0].held.is_none());
+        // Over a minute in the queue: the list differs, so it is sent, with the held message in what the page gets.
+        let event = read(1100).expect("the held message makes a new list");
+        assert_eq!(serde_json::to_value(&event).unwrap()["agents"][0]["held"]["count"], 1);
+        assert!(read(1200).is_none());
+    }
+
+    #[test]
+    fn the_watcher_sends_again_whenever_the_page_holds_another_list() {
+        let clock = SnapshotClock::default();
+        let read = |names: &[&str]| clock.read_changed(|| ((), listed(names))).1;
+        assert!(read(&["a"]).is_some());
+        assert!(read(&["a"]).is_none(), "unchanged: nothing to send");
+        // A command's reply gave the page a list with a new conversation, which is gone again at the next read.
+        let reply = clock.read(|| listed(&["a", "b"]));
+        let event = read(&["a"]).expect("differs from the list the page was given last");
+        assert!(event.seq > reply.seq);
+        assert_eq!(serde_json::to_value(&event).unwrap()["seq"], event.seq);
     }
 }

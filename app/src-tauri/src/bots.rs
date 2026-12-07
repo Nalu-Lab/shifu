@@ -186,7 +186,7 @@ impl Bots {
         let _held = self.guard();
         let bot = description(cfg, id)?;
         let folder = format!("bots/{id}");
-        let dir = crate::pm::ensure_role_dir(cfg, &folder, &instructions(&bot.name, &bot.purpose))?;
+        let dir = crate::pm::ensure_role_dir(cfg, &folder, &instructions(&bot.name, &bot.purpose), None)?;
         if !bot.joined { write_atomic(&Path::new(&dir).join(JOINED), id)?; }
         clear_left(Path::new(&dir))?;
         Self::descriptions(cfg)
@@ -207,7 +207,7 @@ impl Bots {
         let _held = self.guard();
         // The profile is the commit marker for customization. An interrupted first save can retry with the same id.
         let folder = format!("bots/{id}");
-        let dir = crate::pm::ensure_role_dir(cfg, &folder, &instructions(&profile.name, &profile.purpose))?;
+        let dir = crate::pm::ensure_role_dir(cfg, &folder, &instructions(&profile.name, &profile.purpose), None)?;
         let text = serde_json::to_string_pretty(&profile).map_err(|e| crate::trf!("保存 Bot 设置失败：{e}", "Could not save the Bot settings: {e}"))?;
         write_atomic(&Path::new(&dir).join(PROFILE), &text)?;
         clear_left(Path::new(&dir))?;

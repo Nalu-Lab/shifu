@@ -59,8 +59,13 @@ fn key_from_env_file() -> Option<String> {
     None
 }
 
+/// The Qwen Code program `shifu qwen` runs: `SHIFU_QWEN_BIN` (a path or a command name) when set, else `qwen`.
+pub fn program() -> std::ffi::OsString {
+    std::env::var_os("SHIFU_QWEN_BIN").filter(|p| !p.is_empty()).unwrap_or_else(|| "qwen".into())
+}
+
 pub fn run(args: &[String]) -> Res<()> {
-    let program = std::env::var_os("SHIFU_QWEN_BIN").unwrap_or_else(|| "qwen".into());
+    let program = program();
     if args.len() == 1 && matches!(args[0].as_str(), "--help" | "-h" | "--version" | "-v") {
         let mut cmd = Command::new(program);
         cmd.args(args);
@@ -69,7 +74,10 @@ pub fn run(args: &[String]) -> Res<()> {
     // The key is for this subscription endpoint; never send it to a URL supplied through extra arguments.
     if args.iter().any(|a| ["--openai-api-key", "--openai-base-url", "--auth-type"].iter()
         .any(|flag| a == flag || a.starts_with(&format!("{flag}=")))) {
-        return Err("Qwen 入口固定使用百炼 Token Plan，不能用额外参数替换鉴权或接口地址".into());
+        return Err(crate::lang::tr(
+            "Qwen 入口固定使用百炼 Token Plan，不能用额外参数替换鉴权或接口地址",
+            "The Qwen entry always uses the Bailian Token Plan; extra arguments cannot replace its authentication or endpoint",
+        ).into());
     }
     let executable = std::env::current_exe().map_err(|e| e.to_string())?;
     let env_key_missing = std::env::var_os("DASHSCOPE_API_KEY").is_none_or(|key| key.is_empty());
@@ -92,15 +100,25 @@ pub fn run(args: &[String]) -> Res<()> {
         .env("QWEN_RUNTIME_DIR", &home)
         .env("QWEN_CODE_SYSTEM_SETTINGS_PATH", &config)
         .env("OPENAI_BASE_URL", BASE_URL);
-    // No-approval unless the launch asked for another mode (`launch::Permissions::Own`).
-    if !args.iter().any(|a| a == "--approval-mode" || a.starts_with("--approval-mode=")) {
-        cmd.args(["--approval-mode", "yolo"]);
-    }
+    cmd.args(approval_args(args, crate::launch::permissions()));
     cmd.args(args);
     if !args.iter().any(|a| a == "--model" || a == "-m" || a.starts_with("--model=")) {
         cmd.args(["--model", "auto"]);
     }
     execute(cmd)
+}
+
+/// The approval mode added in front of `args`: none when they pick one (Shifu's own launches pass
+/// `--approval-mode default` for `Own`); otherwise the saved choice decides, so a direct `shifu qwen` with
+/// `agent_permissions: "own"` (or a damaged setting) keeps Qwen's own prompts and only `bypass` gets `yolo`.
+fn approval_args(args: &[String], perms: crate::launch::Permissions) -> &'static [&'static str] {
+    if args.iter().any(|a| a == "--approval-mode" || a.starts_with("--approval-mode=")) {
+        return &[];
+    }
+    match perms {
+        crate::launch::Permissions::Bypass => &["--approval-mode", "yolo"],
+        crate::launch::Permissions::Own => &[],
+    }
 }
 
 fn execute(mut cmd: Command) -> Res<()> {
@@ -112,6 +130,21 @@ fn execute(mut cmd: Command) -> Res<()> {
     #[cfg(not(unix))]
     {
         let status = cmd.status().map_err(|e| e.to_string())?;
-        if status.success() { Ok(()) } else { Err(format!("Qwen Code 退出: {status}")) }
+        if status.success() { Ok(()) } else { Err(crate::trf!("Qwen Code 退出: {status}", "Qwen Code exited: {status}")) }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::launch::Permissions;
+
+    #[test]
+    fn a_direct_start_follows_the_saved_permission_choice() {
+        assert_eq!(approval_args(&[], Permissions::Own), &[] as &[&str]);
+        assert_eq!(approval_args(&[], Permissions::Bypass), ["--approval-mode", "yolo"]);
+        for picked in [vec!["--approval-mode".to_string(), "default".to_string()], vec!["--approval-mode=plan".to_string()]] {
+            assert_eq!(approval_args(&picked, Permissions::Bypass), &[] as &[&str]);
+        }
     }
 }

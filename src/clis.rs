@@ -9,7 +9,7 @@
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::RwLock;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 // Which agents exist, their names, programs and install pages: `agents_spec::AGENTS`, in the picker's order.
 
@@ -63,6 +63,8 @@ pub fn fallback_dirs(home: &str) -> Vec<String> {
         versions.sort_by_key(|v| std::cmp::Reverse(node_version(v)));
         dirs.extend(versions.into_iter().map(|p| p.to_string_lossy().into_owned()));
     }
+    // Shifu's own Node and the agents installed with it, last: anything the user installed is found first.
+    dirs.extend(crate::node_runtime::bin_dirs(home));
     dirs
 }
 
@@ -100,31 +102,22 @@ pub fn parse_shell_output(out: &str) -> Option<String> {
 /// fails, prints no PATH, or takes longer than `timeout` (it is killed). Runs rc files, so call it off the UI thread.
 pub fn login_shell_path(shell: &str, timeout: Duration) -> Option<String> {
     let script = format!("printf '%s%s%s' '{START}' \"$PATH\" '{END}'");
-    let mut child = Command::new(shell)
+    let mut command = Command::new(shell);
+    command
         .args(["-ilc", &script])
         .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
         // Some rc files only skip their interactive extras (prompts, auto-updates) for a dumb terminal.
-        .env("TERM", "dumb")
-        .spawn()
-        .ok()?;
-    let started = Instant::now();
-    loop {
-        match child.try_wait() {
-            Ok(Some(_)) => break,
-            Ok(None) if started.elapsed() < timeout => std::thread::sleep(Duration::from_millis(20)),
-            _ => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return None;
-            }
-        }
-    }
-    let mut out = String::new();
-    std::io::Read::read_to_string(child.stdout.as_mut()?, &mut out).ok()?;
-    parse_shell_output(&out)
+        .env("TERM", "dumb");
+    // Both streams are read while the shell runs, so a chatty rc file cannot fill a pipe and stall it.
+    // No own process group: an interactive shell may want the terminal's foreground.
+    let limits = crate::subprocess::Limits { timeout, max_bytes: SHELL_OUTPUT_LIMIT, own_group: false };
+    let out = crate::subprocess::run(&mut command, &limits).ok()?;
+    out.status?;
+    parse_shell_output(&String::from_utf8_lossy(&out.stdout))
 }
+
+/// What is kept of a login shell's output; an rc file printing more than this hides the PATH (`None`).
+const SHELL_OUTPUT_LIMIT: usize = 4 * 1024 * 1024;
 
 /// `path` is a file this user may run (symlinks followed).
 pub fn is_executable(path: &Path) -> bool {
@@ -220,12 +213,10 @@ pub fn install_line(command: &str, global_writable: bool) -> String {
     }
 }
 
-/// `install_line` for the npm found in `path` (none found: as it is).
-pub fn install_line_here(command: &str, path: &str, home: &str) -> String {
-    let writable = find_program(path, &["npm"])
-        .and_then(|npm| npm_global_prefix(&npm, home, |k| std::env::var(k).ok()))
-        .is_none_or(|prefix| npm_prefix_writable(&prefix));
-    install_line(command, writable)
+/// The install line for the npm found in `path`: the user's own (`install_line`), else Shifu's Node, installed first
+/// by `shifu_bin` when it is not there yet (`node_runtime::install_line`).
+pub fn install_line_here(command: &str, path: &str, home: &str, shifu_bin: &str) -> String {
+    crate::node_runtime::install_line(command, path, home, shifu_bin, crate::node_runtime::platform().is_some())
 }
 
 /// Every agent in `agents_spec::AGENTS`, then the user's own from `<SHIFU_HOME>/agents.json`, with where each was
@@ -317,6 +308,15 @@ pub const AGENTS_USAGE: &str = "用法: shifu agents [--json]
     [{\"id\":\"mybot\",\"label\":\"My Bot\",\"command\":\"mybot\",\"args\":[\"--foo\"],\"install_url\":\"https://…\"}]
   写错的条目会被跳过，并在这里列出原因。";
 
+pub const AGENTS_USAGE_EN: &str = "usage: shifu agents [--json]
+  lists every agent Shifu knows: where it was found (or not installed), whether it is logged in (yes / no / unknown),
+  how it reports status (hook type, or none = only whether its pane is running), and its source (built-in / plain / agents.json).
+  Looks where the desktop app does: the login shell's PATH, the current PATH, common install folders (nvm, volta, bun…);
+  it only looks at files and runs nothing.
+  Your own agents go in <SHIFU_HOME>/agents.json (the desktop app's is ~/.shifu/app/agents.json):
+    [{\"id\":\"mybot\",\"label\":\"My Bot\",\"command\":\"mybot\",\"args\":[\"--foo\"],\"install_url\":\"https://…\"}]
+  Malformed entries are skipped and listed here with the reason.";
+
 /// The PATH `shifu agents` looks in, as the app builds it: the login shell's (asked now; last saved answer if it
 /// does not reply), the inherited one, then the usual install folders.
 fn cli_path() -> String {
@@ -334,10 +334,10 @@ pub fn cmd_agents(args: &[String]) -> Result<(), String> {
         None => false,
         Some("--json") if args.len() == 1 => true,
         Some("-h" | "--help") => {
-            println!("{AGENTS_USAGE}");
+            println!("{}", crate::lang::tr(AGENTS_USAGE, AGENTS_USAGE_EN));
             return Ok(());
         }
-        Some(other) => return Err(format!("shifu agents 不认识 {other:?}。{AGENTS_USAGE}")),
+        Some(other) => return Err(crate::trf!("shifu agents 不认识 {other:?}。{}", "shifu agents does not know {other:?}. {}", crate::lang::tr(AGENTS_USAGE, AGENTS_USAGE_EN))),
     };
     let file = crate::user_agents::path_in(&crate::agent::shifu_home());
     let (users, warnings) = crate::user_agents::load_from(&file);
@@ -352,39 +352,53 @@ pub fn cmd_agents(args: &[String]) -> Result<(), String> {
         return Ok(());
     }
     print!("{}", agents_table(&agents));
-    let shown = if file.is_file() { format!("{}（{} 个）", file.display(), users.len()) } else { format!("{}（没有这个文件）", file.display()) };
-    println!("\n自己的 Agent：{shown}");
+    let shown = if file.is_file() {
+        crate::trf!("{}（{} 个）", "{} ({})", file.display(), users.len())
+    } else {
+        crate::trf!("{}（没有这个文件）", "{} (no such file)", file.display())
+    };
+    println!("{}", crate::trf!("\n自己的 Agent：{shown}", "\nYour own agents: {shown}"));
     for warning in &warnings {
         eprintln!("shifu: {warning}");
     }
     Ok(())
 }
 
-/// One line per agent: label, path or `not installed`, signed in, status reporting, source.
+/// One line per agent: label, path or not installed, signed in, status reporting, source; in the CLI's language.
 pub fn agents_table(agents: &[Found]) -> String {
+    agents_table_in(agents, crate::lang::english())
+}
+
+/// `agents_table` in English or Chinese. Hook types and sources (`claude-settings`, `built-in`, `agents.json`) are
+/// names, as in `--json` and the usage text, so they stay as they are.
+pub fn agents_table_in(agents: &[Found], english: bool) -> String {
+    let tr = |zh: &'static str, en: &'static str| if english { en } else { zh };
     let rows: Vec<[String; 5]> = agents
         .iter()
         .map(|a| {
             let signed = match a.signed_in {
-                Some(true) => "yes",
-                Some(false) => "no",
-                None => "unknown",
+                Some(true) => tr("是", "yes"),
+                Some(false) => tr("否", "no"),
+                None => tr("不确定", "unknown"),
             };
             [
                 a.name.clone(),
-                a.path.clone().unwrap_or_else(|| "not installed".into()),
-                format!("signed in: {signed}"),
-                format!("status: {}", a.hooks),
+                a.path.clone().unwrap_or_else(|| tr("未安装", "not installed").into()),
+                format!("{}{signed}", tr("已登录：", "signed in: ")),
+                format!("{}{}", tr("状态：", "status: "), a.hooks),
                 a.source.clone(),
             ]
         })
         .collect();
-    let width = |i: usize| rows.iter().map(|r| r[i].chars().count()).max().unwrap_or(0);
+    // Columns on screen: a Chinese character takes two.
+    let cols = |s: &str| ratatui::text::Span::raw(s).width();
+    let width = |i: usize| rows.iter().map(|r| cols(&r[i])).max().unwrap_or(0);
     let widths = [width(0), width(1), width(2), width(3)];
     let mut out = String::new();
     for r in &rows {
         for (i, w) in widths.iter().enumerate() {
-            out.push_str(&format!("{:<w$}  ", r[i], w = w));
+            out.push_str(&r[i]);
+            out.push_str(&" ".repeat(w - cols(&r[i]) + 2));
         }
         out.push_str(&r[4]);
         out.push('\n');
@@ -408,6 +422,7 @@ pub fn agent_path() -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::Instant;
 
     #[test]
     fn sign_in_is_read_only_from_the_files_each_cli_keeps() {
@@ -514,14 +529,23 @@ mod tests {
         assert!(path.contains('/'), "{path}");
         assert_eq!(login_shell_path("/nonexistent/shell", Duration::from_secs(1)), None);
 
-        use std::os::unix::fs::PermissionsExt;
         let hung = std::env::temp_dir().join(format!("shifu-hung-shell-{}", std::process::id()));
-        std::fs::write(&hung, "#!/bin/sh\nsleep 30\n").unwrap();
-        std::fs::set_permissions(&hung, std::fs::Permissions::from_mode(0o755)).unwrap();
+        crate::test_common::write_script(&hung, "#!/bin/sh\nsleep 30\n");
         let started = Instant::now();
         assert_eq!(login_shell_path(&hung.to_string_lossy(), Duration::from_millis(300)), None);
         assert!(started.elapsed() < Duration::from_secs(5));
         std::fs::remove_file(&hung).unwrap();
+    }
+
+    #[test]
+    fn a_shell_that_prints_more_than_a_pipe_holds_still_answers() {
+        let chatty = std::env::temp_dir().join(format!("shifu-chatty-shell-{}", std::process::id()));
+        // 256 KiB of rc-file noise on each stream before the PATH, far past any pipe buffer.
+        crate::test_common::write_script(&chatty, format!("#!/bin/sh\nhead -c 262144 /dev/zero | tr '\\0' x >&2\nhead -c 262144 /dev/zero | tr '\\0' x\nprintf '%s' '{START}/chatty/bin{END}'\n"));
+        let started = Instant::now();
+        assert_eq!(login_shell_path(&chatty.to_string_lossy(), Duration::from_secs(5)).as_deref(), Some("/chatty/bin"));
+        assert!(started.elapsed() < Duration::from_secs(4));
+        std::fs::remove_file(&chatty).unwrap();
     }
 
     #[test]
@@ -562,11 +586,17 @@ mod tests {
         let mut found = detect_with("/nonexistent-shifu-path", &[]);
         found[0].path = Some("/bin/claude".into());
         found[0].signed_in = Some(true);
-        let table = agents_table(&found[..2]);
+        let table = agents_table_in(&found[..2], true);
         let lines: Vec<&str> = table.lines().collect();
         assert_eq!(lines.len(), 2);
         assert!(lines[0].starts_with("Claude  /bin/claude    signed in: yes      status: claude-settings  built-in"), "{table}");
         assert!(lines[1].starts_with("Codex   not installed  signed in: unknown  status: codex"), "{table}");
+        // In Chinese the words follow the language (as the footer does); names stay, and columns line up on screen.
+        let table = agents_table_in(&found[..2], false);
+        let lines: Vec<&str> = table.lines().collect();
+        assert!(lines[0].starts_with("Claude  /bin/claude  已登录：是      状态：claude-settings  built-in"), "{table}");
+        assert!(lines[1].starts_with("Codex   未安装       已登录：不确定  状态：codex"), "{table}");
+        assert_eq!(agents_table(&found[..2]), table, "unit tests speak Chinese");
     }
 
     #[test]

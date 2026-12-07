@@ -1,15 +1,17 @@
 import { invoke } from "@tauri-apps/api/core";
 import type { Hit } from "./search";
 import type { Resources } from "./memory";
-import type { AgentView } from "./format";
+import { type AgentView, type AgentsSnapshot, asAgentsSnapshot } from "./format";
 import type { Seen } from "./attention";
 import type { Limits } from "./limits";
 import type { Goals, TaskGoal } from "./progress";
 import type { AgentModels } from "./models";
 import type { Changed, TaskFile } from "./tasks";
 import type { CatAppearance } from "./cattraits";
+import { previewRefusal, type Grant, type PreviewKind } from "./untrusted";
 
-export const agentsList = () => invoke<AgentView[]>("agents_list");
+/** The numbered list; apply it with the store's `receiveAgents`, never `setAgents` (an older list is dropped). */
+export const agentsList = async () => asAgentsSnapshot(await invoke<AgentsSnapshot | AgentView[]>("agents_list"));
 /** Runs before every command that starts an agent's process: on a fresh install it asks the permission question
  *  first (permissions.ts). `kind` is left out where only the agent's name is known. */
 let beforeAgentStart: (kind?: string) => Promise<void> = () => Promise.resolve();
@@ -18,6 +20,13 @@ export const setBeforeAgentStart = (gate: (kind?: string) => Promise<void>) => {
 };
 const starting = <T>(kind: string | undefined, cmd: string, args: Record<string, unknown>) =>
   beforeAgentStart(kind).then(() => invoke<T>(cmd, args));
+/** Runs before an existing conversation's process is started again (Resume, Retry), whoever asks: the sidebar, a
+ *  search result, the exited banner. main.ts brings a pinned role's instructions up to date there (#313). */
+let beforeRelaunch: (name: string) => Promise<void> = () => Promise.resolve();
+export const setBeforeRelaunch = (step: (name: string) => Promise<void>) => {
+  beforeRelaunch = step;
+};
+const relaunching = (name: string, cmd: string) => beforeRelaunch(name).then(() => starting<void>(undefined, cmd, { name }));
 
 export const agentNew = (kind: string, cwd: string) => starting<string>(kind, "agent_new", { kind, cwd });
 /** Ends the agent and takes it off its task. */
@@ -39,6 +48,11 @@ export const limitsGet = () => invoke<Limits>("limits_get");
 export const limitsRefresh = () => invoke<void>("limits_refresh");
 export const goalsGet = () => invoke<Goals>("goals_get");
 export const resourcesGet = () => invoke<Resources>("resources_get");
+/** The conversations on screen now; a close in flight stops for any of them (`app_session::set_on_screen`). */
+export const onScreenSet = (names: string[]) => invoke<void>("on_screen_set", { names });
+/** Ends one idle conversation, as the user saw it (its record's revision), to free memory; it reopens exactly by
+ *  its saved session id. Rejects with the reason when it was left open. */
+export const agentCloseIdle = (seen: { name: string; session_id: string; rev: number; sleep?: boolean }) => invoke<void>("agent_close_idle", { seen });
 export type PowerMode = "off" | "system" | "display";
 export interface PowerStatus {
   mode: PowerMode;
@@ -69,8 +83,19 @@ export const botSave = (id: BotId, profile: BotProfile) => invoke<ResidentBot[]>
 export const botOpen = (id: BotId, kind: string, pick: PickArgs) => starting<Changed>(kind, "bot_open", { id, kind, ...pick });
 
 export const pmDir = () => invoke<string>("pm_dir");
+/** The pinned roles in 我的 Bot (`shown`, null until decided) and the roles whose folder an earlier version left. */
+export const rolesGet = () => invoke<{ shown: string[] | null; present: string[] } | null>("roles_get");
+export const rolesSet = (roles: string[]) => invoke<void>("roles_set", { roles });
+/** `<home>/bots`, where every resident bot's own folder is. */
+export const botsDir = () => invoke<string>("bots_dir");
+/** Brings an open pinned role's Shifu-made instructions up to date (language, version); the user's edits stay. */
+export const roleRefresh = (role: string) => invoke<void>("role_refresh", { role });
 /** Why the installed `shifu` CLI does not match this app, or null when it does. */
 export const cliMismatch = () => invoke<string | null>("cli_mismatch");
+/** After an update that changed the signing certificate: whether the chats still run under the old build (F28). */
+export const staleTerminalCheck = () => invoke<{ chats: number } | null>("stale_terminal_check");
+export const staleTerminalRestart = () => invoke<void>("stale_terminal_restart");
+export const staleTerminalDismiss = () => invoke<void>("stale_terminal_dismiss");
 export const pmOpen = (kind: string, pick: { model: string | null; effort: string | null }) =>
   starting<Changed>(kind, "pm_open", { kind, ...pick });
 export const dailyDir = () => invoke<string>("daily_dir");
@@ -96,7 +121,24 @@ export const taskDelete = (id: string) => invoke<TaskFile>("task_delete", { id }
 export const projectReorder = (paths: string[]) => invoke<TaskFile>("project_reorder", { paths });
 export const taskReorder = (project: string, ids: string[]) => invoke<TaskFile>("task_reorder", { project, ids });
 /** Drag a conversation within its task: the whole displayed order of that task is sent. */
+/** One line of a task's record (#359), as `shifu::record::Event`. */
+export interface RecordEvent {
+  at: number;
+  kind: "told" | "asked" | "answered" | "reported" | "signed" | "sent_back";
+  from: string | null;
+  to: string | null;
+  text: string;
+  commit?: string;
+}
+/** What the task's conversations told, asked, answered and signed, oldest first (the last 200). */
+export const taskRecord = (id: string) => invoke<RecordEvent[]>("task_record", { id });
+/** The team bar's "Reports back" switch (#366): `quiet` stops the task's conversations reporting back. */
+export const taskSetQuietReports = (task: string, quiet: boolean) => invoke<TaskFile>("task_set_quiet_reports", { task, quiet });
+/** The last `lines` lines a conversation shows, read-only (#364); null when it has no pane of its own to read. */
+export const agentPeek = (name: string, lines: number) => invoke<string | null>("agent_peek", { name, lines });
 export const agentReorder = (task: string, names: string[]) => invoke<TaskFile>("agent_reorder", { task, names });
+/** "Make Lead" (#355): `names` is the new order, the lead first. The lead and the task's others are told. */
+export const taskMakeLead = (task: string, names: string[]) => invoke<TaskFile>("task_make_lead", { task, names });
 /** Each task's 终点／重点／清单 file, by task id. */
 export const taskGoalsGet = () => invoke<Record<string, TaskGoal>>("task_goals_get");
 /** Saves an edit made on top of `expected`. `saved` is false when the file changed meanwhile: nothing was written
@@ -126,13 +168,17 @@ export const codexFileLinkLabels = (name: string, sessionId: string) =>
 export const pathOpen = (target: string) => invoke<void>("path_open", { target });
 export const fileRead = (path: string) => invoke<ArrayBuffer>("file_read", { path });
 export const docxPreview = (path: string) => invoke<string>("docx_preview", { path });
+/** Opens what showing `path` as `kind` needs on the `preview:` protocol, which serves nothing otherwise (preview.rs). */
+export const previewAllow = (path: string, kind: PreviewKind) =>
+  invoke<Grant>("preview_allow", { path, kind }).catch((reason) => { throw previewRefusal(reason); });
+export const previewRelease = (id: string) => invoke<void>("preview_release", { id });
 export const fileSave = (path: string, expected: string, text: string) => invoke<void>("file_save", { path, expected, text });
 /** Raw bytes in the body; the name in a header, percent-encoded because headers are ASCII. */
 export const dropSave = (name: string, bytes: ArrayBuffer) =>
   invoke<string>("drop_save", bytes, { headers: { "x-name": encodeURIComponent(name) } });
-export const agentResume = (name: string) => starting<void>(undefined, "agent_resume", { name });
+export const agentResume = (name: string) => relaunching(name, "agent_resume");
 /** Starts an agent that ended at its launch again, fresh (see `retry_agent`). */
-export const agentRetry = (name: string) => starting<void>(undefined, "agent_retry", { name });
+export const agentRetry = (name: string) => relaunching(name, "agent_retry");
 
 /** Why an agent ended right after it started (src/launch_failure.rs). */
 export interface LaunchFailure {
@@ -145,8 +191,17 @@ export interface LaunchFailure {
 export const agentLaunchFailure = (name: string) => invoke<LaunchFailure | null>("agent_launch_failure", { name });
 export const agentReveal = (name: string) => invoke<void>("agent_reveal", { name });
 export const recentDirs = () => invoke<string[]>("recent_dirs");
+/**
+ * This loaded document. Each attachment carries it, so after a reload the native side retires the terminal clients
+ * the previous document attached (they would otherwise stay attached, stalled on acknowledgements nobody sends).
+ */
+export const PAGE_OWNER: string =
+  globalThis.crypto?.randomUUID?.() ?? `${Date.now().toString(36)}-${Math.random().toString(36).slice(2)}`;
+/** When this document's navigation started: orders claims, so a late claim from an older document cannot win. */
+export const PAGE_STARTED: number = globalThis.performance?.timeOrigin ?? Date.now();
+export const ptyClaim = () => invoke<void>("pty_claim", { owner: PAGE_OWNER, navigatedAt: PAGE_STARTED });
 export const termAttach = (name: string, cols: number, rows: number) =>
-  invoke<number>("term_attach", { name, cols, rows });
+  invoke<number>("term_attach", { name, cols, rows, owner: PAGE_OWNER });
 export const ptyWrite = (id: number, data: string) => invoke<void>("pty_write", { id, data });
 export const ptyResize = (id: number, cols: number, rows: number) => invoke<void>("pty_resize", { id, cols, rows });
 export const ptyKill = (id: number) => invoke<void>("pty_kill", { id });
@@ -218,10 +273,24 @@ export interface CliReport {
   /** npm, which most agents' one-line installers need; null without Node. */
   npm?: string | null;
   shell_read: boolean;
+  /** Shifu's own Node (src/node_runtime.rs); missing from an older backend. */
+  node?: ManagedNode | null;
 }
+/** Mirrors `node_runtime::Status`. */
+export interface ManagedNode {
+  /** Shifu can download Node for this Mac. */
+  supported: boolean;
+  /** The version in use ("v24.11.0"); null when Shifu's Node is not installed. */
+  version: string | null;
+  dir?: string;
+  /** Programs of the agents installed with it, which go when it is removed. */
+  agents: string[];
+}
+/** The setup actions that type a command into a terminal tab. */
+export type SetupTabAction = "install" | "login" | "browser" | "node" | "node-update";
 /** The setup checklist's one-click actions (setup.rs). A terminal action opens a tab in task `task` (or, with none,
  *  a new task named `label` in the home folder) and types the command the backend picks for `kind` and `action`. */
-export const setupRun = (kind: string, action: "install" | "login" | "browser", task: string | null, label: string) =>
+export const setupRun = (kind: string, action: SetupTabAction, task: string | null, label: string) =>
   invoke<Changed>("setup_run", { kind, action, task, label });
 /** `computer`: "ready", "permissions" (installed, not allowed yet), "install" (carried, not installed) or "missing". */
 export interface SetupExtras {
@@ -230,6 +299,8 @@ export interface SetupExtras {
 }
 export const setupExtras = () => invoke<SetupExtras>("setup_extras");
 export const setupOpen = (what: "computer" | "notifications") => invoke<void>("setup_open", { what });
+/** Removes Shifu's own Node and the agents installed with it; the version removed, null when there was none. */
+export const setupNodeRemove = () => invoke<string | null>("setup_node_remove");
 /** Whether terminal tab `agent`'s shell is back at its prompt (the typed command exited); null when the tab is gone. */
 export const setupTabIdle = (agent: string) => invoke<boolean | null>("setup_tab_idle", { agent });
 /** Which agent CLIs (and tmux) are installed here: file checks only, nothing is started. */
@@ -246,8 +317,15 @@ export const permissionsSet = (mode: Permissions) => invoke<void>("permissions_s
 export const guideDoneGet = () => invoke<boolean>("guide_done_get");
 export const guideDoneSet = () => invoke<void>("guide_done_set");
 
-/** Whether the system language is Chinese (the same rule as the menu); see i18n.ts. */
+/** Whether the window is Chinese: the language chosen in Shifu → Language, else the Mac's; see i18n.ts. */
 export const uiChinese = () => invoke<boolean>("ui_chinese");
+/** The stored language choice (language.ts): follow the Mac, English or Chinese. */
+export type LanguageChoice = "system" | "en" | "zh";
+export const languageGet = () => invoke<LanguageChoice>("language_get");
+/** Stores the choice; answers whether the window will be Chinese after a restart. */
+export const languageSet = (choice: LanguageChoice) => invoke<boolean>("language_set", { choice });
+/** Restarts Shifu (agents keep running in tmux). */
+export const appRelaunch = () => invoke<void>("app_relaunch");
 
 /** A folder the first-run scan found (projectscan.rs): only names and times were read. */
 export interface FoundProject {

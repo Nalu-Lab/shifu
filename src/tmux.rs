@@ -1,7 +1,8 @@
 //! 和 tmux 打交道：专用 socket、专用配置、起服务、窗格查询。
 
-use crate::agent::{Agent, PaneInfo, Res, shifu_home};
+use crate::agent::{self, Agent, PaneInfo, Res, now_secs, shifu_home};
 use crate::launch::{sh_quote, tmux_dq};
+use crate::status::Status;
 use crate::tabs::{window_status_current_format, window_status_format};
 use std::collections::HashMap;
 use std::ffi::OsStr;
@@ -16,6 +17,8 @@ pub const SIDEBAR_WIDTH: &str = "32";
 pub struct PaneSnapshot {
     pub panes: HashMap<String, PaneInfo>,
     pub titles: HashMap<String, String>,
+    /// Each pane's process, the root of what it takes in memory (`memory::Procs::usage`).
+    pub pids: HashMap<String, i32>,
 }
 
 #[derive(Clone, Debug)]
@@ -93,6 +96,11 @@ fn started_with_file() -> PathBuf {
 }
 
 impl Tmux {
+    /// The tmux program this server is driven with (Shifu's bundled one, when that is the one in use).
+    pub fn bin(&self) -> &Path {
+        &self.bin
+    }
+
     pub fn from_env() -> Tmux {
         let socket = std::env::var("SHIFU_SOCKET").ok().filter(|s| !s.is_empty()).unwrap_or_else(|| "shifu".to_string());
         Tmux { bin: tmux_bin_for(&socket), socket, conf: shifu_home().join("tmux.conf") }
@@ -123,6 +131,13 @@ impl Tmux {
     fn record_server_bin(&self) {
         if self.bin.is_absolute() {
             let _ = fs::write(started_with_file(), self.bin.to_string_lossy().as_bytes());
+            // Remember the actual server for agent attribution even in a subshell with different tmux variables.
+            let dest = shifu_home().join("tmux-origin.json");
+            if let Ok(origin) = serde_json::to_string(&(&self.bin, socket_path(&self.socket)))
+                && !crate::app_session::read_bounded_record(&dest, 16 * 1024, "tmux origin too large")
+                    .is_ok_and(|old| old == origin.as_bytes()) {
+                let _ = crate::app_session::write_atomic_private(&dest, &origin);
+            }
         }
     }
 
@@ -137,6 +152,25 @@ impl Tmux {
         run_command(cmd)
     }
 
+    /// Held by every launch on this socket from its look at the panes (or at whether the server runs) until its
+    /// new pane is on its record, or rolled back: the desktop's `start_session` and `shifu new` alike. Otherwise a
+    /// launch holding a "no server" answer from a moment ago takes a pane another launch just recorded for lost.
+    /// The file sits beside tmux's socket, so every Shifu home using this server shares it. Released on drop or
+    /// when the process dies.
+    pub fn start_lock(&self) -> Res<fs::File> {
+        use std::os::unix::fs::DirBuilderExt;
+        let socket = socket_path(&self.socket);
+        let dir = socket.parent().map(Path::to_path_buf).unwrap_or_else(|| PathBuf::from("/tmp"));
+        // tmux makes this folder itself with these permissions, and refuses one others can open.
+        std::fs::DirBuilder::new().recursive(true).mode(0o700).create(&dir)
+            .map_err(|e| format!("create {} failed: {e}", dir.display()))?;
+        let path = dir.join(format!("{}.shifu-start.lock", self.socket));
+        let file = fs::OpenOptions::new().create(true).truncate(false).write(true).open(&path)
+            .map_err(|e| format!("open {} failed: {e}", path.display()))?;
+        file.lock().map_err(|e| format!("lock {} failed: {e}", path.display()))?;
+        Ok(file)
+    }
+
     /// 当前进程就在这个 tmux 服务里（`TMUX` 的 socket 路径以 `/<socket>` 结尾）。
     pub fn inside(&self) -> bool {
         let var = std::env::var("TMUX").unwrap_or_default();
@@ -147,13 +181,46 @@ impl Tmux {
     pub fn exec_attach(&self) -> String {
         use std::os::unix::process::CommandExt;
         let err = self.command().args(["attach", "-t", &format!("={SESSION}")]).env_remove("TMUX").exec();
-        format!("无法 attach tmux: {err}")
+        crate::trf!("无法 attach tmux: {err}", "Could not attach tmux: {err}")
     }
 
-    /// 全部窗格；服务没起时返回空表（所有窗格当作不存在）。
+    /// 全部窗格；服务没起时返回空表（所有窗格当作不存在）。A failed query also reads as empty here: use
+    /// `known_panes` before acting on a pane's absence (rewriting records, restarting an agent).
     pub fn panes(&self) -> HashMap<String, PaneInfo> {
-        let out = self.run(["list-panes", "-a", "-F", "#{pane_id} #{pane_dead} #{window_id} #{pane_index}"]).unwrap_or_default();
-        parse_panes(&out)
+        self.known_panes().unwrap_or_default()
+    }
+
+    /// Every pane, or an error when tmux could not say. Empty only when the query worked and listed none, or tmux
+    /// reported that no server runs on this socket: a timeout, a busy server or any other failure is unknown
+    /// liveness, not a lost server.
+    pub fn known_panes(&self) -> Res<HashMap<String, PaneInfo>> {
+        match self.run(["list-panes", "-a", "-F", "#{pane_id} #{pane_dead} #{window_id} #{pane_index}"]) {
+            Ok(out) => Ok(parse_panes(&out)),
+            Err(e) if reports_no_server(&e) => Ok(HashMap::new()),
+            Err(e) => Err(format!("tmux could not list panes: {e}")),
+        }
+    }
+
+    /// Called under `start_lock` before a command that can start tmux. A new server reuses pane IDs, so clear
+    /// records from the old one before any pane exists. An unanswered query must leave those records alone.
+    pub(crate) fn forget_lost_panes(&self, starting: Option<&str>) -> Res<()> {
+        if !self.known_panes().or_else(|_| self.known_panes())?.is_empty() {
+            return Ok(());
+        }
+        let now = now_secs();
+        let _lock = agent::lock()?;
+        let (records, _) = agent::list();
+        for record in records {
+            if Some(record.name.as_str()) == starting {
+                continue;
+            }
+            // Another launch can already have reserved a name while waiting for the socket lock.
+            let launching = record.pane_id.is_none() && record.status == Status::Starting && agent::launching(&record.name);
+            if !launching && (record.pane_id.is_some() || record.status != Status::Exited) {
+                agent::save(&Agent { pane_id: None, window_id: None, status: Status::Exited, status_since: now, ..record })?;
+            }
+        }
+        Ok(())
     }
 
     /// Read liveness and titles from the same tmux observation when conversations have panes.
@@ -161,26 +228,27 @@ impl Tmux {
         if agents.iter().all(|agent| agent.pane_id.is_none()) {
             return PaneSnapshot::default();
         }
-        let format = "#{pane_id} #{pane_dead} #{window_id} #{pane_index}\t#{pane_title}";
+        let format = "#{pane_id} #{pane_dead} #{window_id} #{pane_index} #{pane_pid}\t#{pane_title}";
         let out = self.run(["list-panes", "-a", "-F", format]).unwrap_or_default();
         parse_snapshot(&out)
     }
 
-    /// 确保 `shifu` 会话在；没起就写配置、清环境、起服务，并建 home 窗口。
+    /// Ensure the CLI workbench exists, starting tmux if needed. The caller holds `start_lock`.
     pub fn ensure_session(&self, cwd: &Path, shifu: &Path) -> Res<()> {
         let shifu_str = shifu.to_string_lossy();
         let conf = conf_text(&shifu_str, &self.bin.to_string_lossy());
         if self.run(["has-session", "-t", &format!("={SESSION}")]).is_ok() {
             // 服务已在跑：升级后配置变了就写回并重新载入，不用重启 tmux（agent 照跑）
             if fs::read_to_string(&self.conf).ok().as_deref() != Some(conf.as_str()) {
-                fs::write(&self.conf, &conf).map_err(|e| format!("写 {} 失败: {e}", self.conf.display()))?;
+                fs::write(&self.conf, &conf).map_err(|e| crate::trf!("写 {} 失败: {e}", "Could not write {}: {e}", self.conf.display()))?;
                 self.run(["source-file".to_string(), self.conf.to_string_lossy().to_string()])?;
             }
             return Ok(());
         }
+        self.forget_lost_panes(None)?;
         let home = shifu_home();
-        fs::create_dir_all(&home).map_err(|e| format!("创建 {} 失败: {e}", home.display()))?;
-        fs::write(&self.conf, &conf).map_err(|e| format!("写 {} 失败: {e}", self.conf.display()))?;
+        fs::create_dir_all(&home).map_err(|e| crate::trf!("创建 {} 失败: {e}", "Could not create {}: {e}", home.display()))?;
+        fs::write(&self.conf, &conf).map_err(|e| crate::trf!("写 {} 失败: {e}", "Could not write {}: {e}", self.conf.display()))?;
 
         let mut cmd = self.server_command();
         cmd.args(["new-session", "-d", "-P", "-F", "#{pane_id}", "-s", SESSION, "-n", "home", "-c"]).arg(cwd);
@@ -211,25 +279,30 @@ fn server_env_changes(vars: &[(String, String)]) -> (Vec<String>, Option<String>
     };
     let removed = vars.iter().map(|(k, _)| k).filter(|k| drop_var(k)).cloned().collect();
     let path = vars.iter().find(|(k, _)| k == "PATH").and_then(|(_, p)| {
-        let kept: Vec<&str> = p.split(':').filter(|d| !d.trim_end_matches('/').ends_with("/.orca/claude-agent-teams-bin")).collect();
-        let joined = kept.join(":");
+        let joined = without_orca_bin(p);
         (joined != *p).then_some(joined)
     });
     (removed, path)
 }
 
+/// `path` without Orca's tmux stand-in folder, as the server's PATH is started (`server_env_changes`). `shifu new`
+/// gives a new pane this of its own PATH, so what it checked is what the pane runs.
+pub fn without_orca_bin(path: &str) -> String {
+    path.split(':').filter(|d| !d.trim_end_matches('/').ends_with("/.orca/claude-agent-teams-bin")).collect::<Vec<_>>().join(":")
+}
+
 fn crossterm_size() -> std::io::Result<(u16, u16)> {
     let (w, h) = ratatui::crossterm::terminal::size()?;
-    if w == 0 || h == 0 { Err(std::io::Error::other("终端大小为 0")) } else { Ok((w, h)) }
+    if w == 0 || h == 0 { Err(std::io::Error::other(crate::lang::tr("终端大小为 0", "The terminal size is 0"))) } else { Ok((w, h)) }
 }
 
 pub fn run_command(mut cmd: Command) -> Res<String> {
-    let out = cmd.output().map_err(|e| format!("无法运行 {:?}: {e}", cmd.get_program()))?;
+    let out = cmd.output().map_err(|e| crate::trf!("无法运行 {:?}: {e}", "Could not run {:?}: {e}", cmd.get_program()))?;
     if out.status.success() {
         Ok(String::from_utf8_lossy(&out.stdout).trim_end_matches('\n').to_string())
     } else {
         let err = String::from_utf8_lossy(&out.stderr);
-        Err(format!("{:?} 失败: {}", cmd.get_program(), err.trim()))
+        Err(crate::trf!("{:?} 失败: {}", "{:?} failed: {}", cmd.get_program(), err.trim()))
     }
 }
 
@@ -238,9 +311,11 @@ pub fn sidebar_command(shifu: &str) -> String {
 }
 
 /// `command-prompt` 用的模板：把两个回答交给 `shifu new`。
-/// 回答里含 `'` `"` `$` `;` 时会坏掉，这条路径只用于键盘输入的常规目录。
+/// 回答不直接拼进 shell 命令：`%1%` 由 tmux 转义后存进选项，run-shell 再用 `#{q:…}` 取出并按 shell 规则转义，
+/// 所以目录里的 `'` `"` `$` `;` `#` 和空格都原样传到 `shifu new`，跑不出 shell。
 pub fn new_prompt_template(shifu: &str) -> String {
-    format!("run-shell {}", tmux_dq(&format!("{} new '%1' '%2' --focus", sh_quote(shifu))))
+    let run = format!("{} new #{{q:@shifu_new_agent}} #{{q:@shifu_new_dir}} --focus", sh_quote(&shifu.replace('#', "##")));
+    format!("set -g @shifu_new_agent \"%1%\" ; set -g @shifu_new_dir \"%2%\" ; run-shell {}", tmux_dq(&run))
 }
 
 pub fn conf_text(shifu: &str, tmux_bin: &str) -> String {
@@ -260,6 +335,7 @@ pub fn conf_text(shifu: &str, tmux_bin: &str) -> String {
     let tally = tmux_dq(&format!("#({} tally) ", sh_quote(shifu)));
     let tab = tmux_dq(&window_status_format());
     let tab_current = tmux_dq(&window_status_current_format());
+    let dir_prompt = crate::lang::tr("agent:,目录:", "agent:,folder:");
     format!(
         r##"set -g mouse on
 set -s escape-time 10
@@ -286,12 +362,20 @@ bind j run-shell {jump}
 bind s select-pane -t :.0
 bind -n MouseDown1Status select-window -t= \; set -gF @shifu_drag_src "#{{window_id}}" \; set -gF @shifu_drag_idx "#{{window_index}}"
 bind -n MouseDragEnd1Status run-shell {drag_end}
-bind n command-prompt -p "agent:,目录:" -I "claude,#{{pane_current_path}}" {new_binding}
+bind n command-prompt -p "{dir_prompt}" -I "claude,#{{pane_current_path}}" {new_binding}
 set-hook -g client-attached "resize-pane -t :.0 -x {SIDEBAR_WIDTH}"
 set-hook -g window-resized "resize-pane -t :.0 -x {SIDEBAR_WIDTH}"
 set-hook -g after-select-window "resize-pane -t :.0 -x {SIDEBAR_WIDTH}"
 "##
     )
+}
+
+/// tmux's own words when nothing listens on the socket: a socket file nobody serves ("no server running on …"),
+/// or no socket file at all (tmux 3.8: "error connecting to … (No such file or directory)").
+fn reports_no_server(error: &str) -> bool {
+    error.contains("no server running on")
+        || (error.contains("error connecting to")
+            && (error.contains("(No such file or directory)") || error.contains("(Connection refused)")))
 }
 
 fn pane_row(line: &str) -> Option<(String, PaneInfo)> {
@@ -312,6 +396,9 @@ fn parse_snapshot(out: &str) -> PaneSnapshot {
     for line in out.lines() {
         let (fields, title) = line.split_once('\t').unwrap_or((line, ""));
         if let Some((id, pane)) = pane_row(fields) {
+            if let Some(pid) = fields.split(' ').nth(4).and_then(|p| p.parse().ok()) {
+                snapshot.pids.insert(id.clone(), pid);
+            }
             if !title.is_empty() {
                 snapshot.titles.insert(id.clone(), title.to_string());
             }
@@ -370,6 +457,15 @@ mod tests {
     }
 
     #[test]
+    fn only_a_missing_server_counts_as_no_panes() {
+        assert!(reports_no_server("\"tmux\" 失败: no server running on /private/tmp/tmux-501/shifu"));
+        assert!(reports_no_server("\"tmux\" 失败: error connecting to /private/tmp/tmux-501/shifu (No such file or directory)"));
+        assert!(!reports_no_server("\"tmux\" 失败: lost server"));
+        assert!(!reports_no_server("\"tmux\" 失败: error connecting to /private/tmp/tmux-501/shifu (Resource temporarily unavailable)"));
+        assert!(!reports_no_server("无法运行 \"tmux\": Too many open files (os error 24)"));
+    }
+
+    #[test]
     fn parse_panes_reads_dead_flag_window_and_index() {
         let m = parse_panes("%1 0 @1 0\n%5 1 @3 2\n\nbad line\n%6 0 @3");
         assert_eq!(m.len(), 2);
@@ -381,12 +477,14 @@ mod tests {
 
     #[test]
     fn snapshot_preserves_titles_and_accepts_a_pane_without_one() {
-        let table = parse_snapshot("%1 0 @1 0\tReview draft\t第二部分\n%2 1 @2 1\t\ninvalid\ttitle\n%3 0 @3 4");
+        let table = parse_snapshot("%1 0 @1 0 501\tReview draft\t第二部分\n%2 1 @2 1\t\ninvalid\ttitle\n%3 0 @3 4");
         assert_eq!(table.panes.len(), 3);
         assert_eq!(table.titles.len(), 1);
         assert_eq!(table.titles["%1"], "Review draft\t第二部分");
         assert!(table.panes["%2"].dead);
         assert_eq!(table.panes["%3"].index, 4);
+        assert_eq!(table.pids["%1"], 501);
+        assert_eq!(table.pids.len(), 1, "a line without a pid still lists its pane");
     }
 
     #[test]
@@ -425,7 +523,20 @@ mod tests {
 
     #[test]
     fn prompt_template_shape() {
-        assert_eq!(new_prompt_template("/p/shifu"), "run-shell \"'/p/shifu' new '%1' '%2' --focus\"");
+        assert_eq!(
+            new_prompt_template("/p/shifu"),
+            "set -g @shifu_new_agent \"%1%\" ; set -g @shifu_new_dir \"%2%\" ; run-shell \"'/p/shifu' new #{q:@shifu_new_agent} #{q:@shifu_new_dir} --focus\""
+        );
+    }
+
+    #[test]
+    fn prompt_answers_never_land_in_the_shell_command() {
+        // 回答只经 tmux 转义后的选项和 #{q:…} 进入 shell，模板里没有直接拼进去的 %1 %2
+        let t = new_prompt_template("/p/it's #x/shifu");
+        let run = t.split(" ; ").last().unwrap();
+        assert!(run.starts_with("run-shell ") && !run.contains("%1") && !run.contains("%2"), "{run}");
+        // shifu 的路径本身也加引号，`#` 不被 run-shell 当成格式
+        assert!(run.contains(r#"'/p/it'\\''s ##x/shifu' new"#), "{run}");
     }
 
     #[test]
@@ -451,7 +562,7 @@ mod tests {
         assert!(c.contains("bind j run-shell \"'/p/shifu' jump\"\n"));
         assert!(c.contains("bind s select-pane -t :.0\n"));
         assert!(c.contains(
-            "bind n command-prompt -p \"agent:,目录:\" -I \"claude,#{pane_current_path}\" \"run-shell \\\"'/p/shifu' new '%1' '%2' --focus\\\"\"\n"
+            "bind n command-prompt -p \"agent:,目录:\" -I \"claude,#{pane_current_path}\" \"set -g @shifu_new_agent \\\"%1%\\\" ; set -g @shifu_new_dir \\\"%2%\\\" ; run-shell \\\"'/p/shifu' new #{q:@shifu_new_agent} #{q:@shifu_new_dir} --focus\\\"\"\n"
         ));
         // 窗口大小变了（attach、拖动窗口、切到别的 agent 窗口）都把侧栏拉回固定宽度，不按比例拉伸
         for hook in ["client-attached", "window-resized", "after-select-window"] {

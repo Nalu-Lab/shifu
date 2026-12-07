@@ -3,9 +3,9 @@
 //! 一页 = 一个 tmux 窗口，第 0 个窗格是侧栏。agent 的身份是 pane_id，
 //! 它在哪一页每次都从 tmux 现查（`Tmux::panes`），不看 agent 文件里存的 window_id。
 
-use crate::agent::{self, Agent, PaneInfo, Res, now_secs};
+use crate::agent::{self, Agent, PaneInfo, Res};
 use crate::commands::{open_agent_window, write_claude_hooks};
-use crate::launch::{model_flags, resume_command};
+use crate::launch::model_flags;
 use crate::status::Status;
 use crate::tabs::page_name;
 use crate::tmux::{SIDEBAR_WIDTH, Tmux, page_panes, run_command};
@@ -52,17 +52,17 @@ pub fn current_window(tmux: &Tmux) -> Res<String> {
 
 /// 对名叫 `name` 的 agent 做 `action`；`page` 是当前页（窗口 id）。
 pub fn run(tmux: &Tmux, shifu: &str, action: Action, name: &str, page: &str) -> Res<()> {
-    let agent = agent::load(name)?.ok_or_else(|| format!("没有叫 {name} 的 agent"))?;
-    let panes = tmux.panes();
+    agent::check_name(name)?;
+    let agent = agent::load(name)?.ok_or_else(|| crate::trf!("没有叫 {name} 的 agent", "No agent named {name}"))?;
     match action {
-        Action::Jump => jump(tmux, window_of(&agent, &panes), &agent),
-        Action::Right => join(tmux, &agent, &panes, page, "-h"),
-        Action::Below => join(tmux, &agent, &panes, page, "-v"),
-        Action::Own => own(tmux, shifu, &agent, &panes),
+        Action::Jump => jump(tmux, window_of(&agent, &tmux.panes()), &agent),
+        Action::Right => join(tmux, &agent, &tmux.panes(), page, "-h"),
+        Action::Below => join(tmux, &agent, &tmux.panes(), page, "-v"),
+        Action::Own => own(tmux, shifu, &agent, &tmux.panes()),
         Action::Even => even(tmux, page),
         Action::Finder => open_in_finder(&agent),
-        Action::Resume => resume(tmux, shifu, &agent, &panes),
-        Action::Close => close(tmux, &agent, &panes),
+        Action::Resume => resume(tmux, shifu, &agent),
+        Action::Close => close(tmux, &agent.name),
     }
 }
 
@@ -76,13 +76,13 @@ fn live<'a>(agent: &'a Agent, panes: &'a HashMap<String, PaneInfo>) -> Res<(&'a 
         .pane_id
         .as_deref()
         .and_then(|p| panes.get(p).map(|info| (p, info)))
-        .ok_or_else(|| format!("{} 的窗格已经没了", agent.name))
+        .ok_or_else(|| crate::trf!("{} 的窗格已经没了", "The pane of {} is gone", agent.name))
 }
 
 /// 跳到某个 agent：先选窗口再选窗格。`window` 是从 tmux 查到的，不是文件里存的。
 pub fn jump(tmux: &Tmux, window: Option<&str>, agent: &Agent) -> Res<()> {
     let (Some(window), Some(pane)) = (window, agent.pane_id.as_deref()) else {
-        return Err(format!("{} 的窗格已经没了", agent.name));
+        return Err(crate::trf!("{} 的窗格已经没了", "The pane of {} is gone", agent.name));
     };
     tmux.run(["select-window", "-t", window])?;
     tmux.run(["select-pane", "-t", pane])?;
@@ -98,11 +98,11 @@ fn restore_sidebar(tmux: &Tmux, sidebar: &str) -> Res<()> {
 fn join(tmux: &Tmux, agent: &Agent, panes: &HashMap<String, PaneInfo>, page: &str, direction: &str) -> Res<()> {
     let (pane, info) = live(agent, panes)?;
     if info.window_id == page {
-        return Err("已经在这一页了".to_string());
+        return Err(crate::lang::tr("已经在这一页了", "Already on this page").to_string());
     }
     let here = page_panes(panes, page);
     let Some((_, sidebar)) = here.first() else {
-        return Err(format!("{page} 这一页没有侧栏，不能并排"));
+        return Err(crate::trf!("{page} 这一页没有侧栏，不能并排", "Page {page} has no sidebar, so nothing can join it"));
     };
     let target = if here.len() > 1 { &here[here.len() - 1].1 } else { sidebar };
     tmux.run(["join-pane", direction, "-d", "-s", pane, "-t", target])?;
@@ -117,7 +117,7 @@ fn own(tmux: &Tmux, shifu: &str, agent: &Agent, panes: &HashMap<String, PaneInfo
     let (pane, info) = live(agent, panes)?;
     let neighbours = page_panes(panes, &info.window_id).iter().filter(|(index, id)| *index != 0 && id != pane).count();
     if neighbours == 0 {
-        return Err("已经是单独一页".to_string());
+        return Err(crate::lang::tr("已经是单独一页", "Already on its own page").to_string());
     }
     let new_window = tmux.run(["break-pane", "-d", "-P", "-F", "#{window_id}", "-s", pane])?;
     tmux.run(["set-option", "-w", "-t", &new_window, "allow-rename", "off"])?;
@@ -197,7 +197,7 @@ fn even(tmux: &Tmux, page: &str) -> Res<()> {
     let panes = tmux.panes();
     let here = page_panes(&panes, page);
     let Some((_, sidebar)) = here.first() else {
-        return Err(format!("{page} 这一页没有侧栏"));
+        return Err(crate::trf!("{page} 这一页没有侧栏", "Page {page} has no sidebar"));
     };
     let listing = tmux.run(["list-panes", "-t", page, "-F", "#{pane_id} #{pane_left} #{pane_top} #{pane_width} #{pane_height}"])?;
     let agents: Vec<Geometry> = parse_geometry(&listing).into_iter().filter(|g| g.pane != *sidebar).collect();
@@ -205,7 +205,7 @@ fn even(tmux: &Tmux, page: &str) -> Res<()> {
     let (width, height) = size
         .split_once(' ')
         .and_then(|(w, h)| Some((w.parse().ok()?, h.parse().ok()?)))
-        .ok_or_else(|| format!("看不懂窗口大小: {size:?}"))?;
+        .ok_or_else(|| crate::trf!("看不懂窗口大小: {size:?}", "Could not read the window size: {size:?}"))?;
     let sidebar_width = SIDEBAR_WIDTH.parse().expect("侧栏宽度是常量");
     match plan_even(&agents, width, height, sidebar_width) {
         EvenPlan::Widths(sizes) => resize_in_order(tmux, "-x", &sizes)?,
@@ -232,33 +232,79 @@ fn open_in_finder(agent: &Agent) -> Res<()> {
 }
 
 /// 恢复已退出的会话。窗格还在（remain-on-exit 留下的死窗格）就原地重开，pane_id 不变；窗格没了就新开一页。
-fn resume(tmux: &Tmux, shifu: &str, agent: &Agent, panes: &HashMap<String, PaneInfo>) -> Res<()> {
-    if agent.effective_status(panes) != Status::Exited {
-        return Err(format!("{} 还在运行", agent.name));
+fn resume(tmux: &Tmux, shifu: &str, agent: &Agent) -> Res<()> {
+    // One launch at a time, decided on what is there now (see `agent::Launch`): what the caller saw may predate a
+    // create or another Resume that has since given this agent a live pane.
+    let _launch = agent::Launch::begin(&agent.name)?;
+    let _starting = tmux.start_lock()?;
+    let agent = &agent::load(&agent.name)?.ok_or_else(|| crate::trf!("{} 已不在", "{} is gone", agent.name))?;
+    let panes = &tmux.known_panes()?;
+    let abandoned = agent.pane_id.is_none() && agent.status == Status::Starting;
+    if !abandoned && agent.effective_status(panes) != Status::Exited {
+        return Err(crate::trf!("{} 还在运行", "{} is still running", agent.name));
     }
     let settings = write_claude_hooks(agent.kind, shifu)?;
-    let pick = model_flags(agent.kind, agent.model.as_deref(), agent.effort.as_deref());
-    let launch = resume_command(agent.kind, &agent.command, shifu, &settings, agent.session_id.as_deref(), &pick, crate::launch::permissions());
-    // 先写文件再起进程：新进程的第一个 hook 不能被这次写入盖掉
-    let restarted = Agent { status: Status::Starting, status_since: now_secs(), ..agent.clone() };
-    agent::save(&restarted)?;
-    match agent.pane_id.as_ref().filter(|p| panes.contains_key(*p)) {
-        Some(pane) => {
-            tmux.run(["set-option", "-p", "-t", pane, "@shifu_status", agent::initial_tab_status(agent.kind).name()])?;
-            let id = format!("SHIFU_ID={}", agent.name);
-            tmux.run(["respawn-pane", "-k", "-t", pane, "-c", &agent.cwd, "-e", &id, &launch])?;
-            Ok(())
+    // Decided and written on the record as it is now, under the lock every hook takes: a hook that finished while
+    // tmux was asked (a prompt, the id of its conversation) is part of the decision and is kept.
+    let (launch, before, written) = {
+        let _lock = agent::lock()?;
+        let current = agent::load(&agent.name)?.ok_or_else(|| crate::trf!("{} 已不在", "{} is gone", agent.name))?;
+        let pick = model_flags(current.kind, current.model.as_deref(), current.effort.as_deref());
+        // What it opens, decided as in the app (`Agent::launch_intent`).
+        let intent = current.launch_intent(false);
+        let fresh = intent == agent::LaunchIntent::Fresh;
+        let launch = crate::app_session::launch_for(&intent, &current, shifu, &settings, &pick);
+        // 先写文件再起进程：新进程的第一个 hook 不能被这次写入盖掉
+        agent::save(&current.relaunching(Status::Starting, fresh))?;
+        // As saved (its revision raised), to tell later whether a hook wrote since.
+        let written = agent::load(&current.name)?.ok_or_else(|| crate::trf!("{} 已不在", "{} is gone", current.name))?;
+        (launch, current, written)
+    };
+    let agent = &written;
+    let launched = match agent.pane_id.as_ref().filter(|p| panes.contains_key(*p)) {
+        Some(pane) => tmux
+            .run(["set-option", "-p", "-t", pane, "@shifu_status", agent::initial_tab_status(agent.kind).name()])
+            .and_then(|_| {
+                let id = format!("SHIFU_ID={}", agent.name);
+                tmux.run(["respawn-pane", "-k", "-t", pane, "-c", &agent.cwd, "-e", &id, &launch]).map(|_| ())
+            }),
+        None => open_agent_window(tmux, shifu, agent, &launch, &[]).map(|_| ()),
+    };
+    if launched.is_err() {
+        // Nothing was started: reconciled field by field as in the app (`Agent::after_failed_relaunch`), so a hook's
+        // newer id and any turn stay, and otherwise the identity it would have replaced comes back (#315).
+        let _lock = agent::lock()?;
+        if let Some(current) = agent::load(&agent.name)? {
+            let kept = current.after_failed_relaunch(&before, &written);
+            agent::save(&Agent { status: Status::Exited, status_since: crate::agent::now_secs(), ..kept })?;
         }
-        None => open_agent_window(tmux, shifu, &restarted, &launch).map(|_| ()),
     }
+    launched
 }
 
-/// 关闭：先删文件（关最后一个窗格会连侧栏进程一起带走），再关窗格，页里只剩侧栏就关页。
-fn close(tmux: &Tmux, agent: &Agent, panes: &HashMap<String, PaneInfo>) -> Res<()> {
-    agent::remove(&agent.name)?;
-    if let Ok((pane, info)) = live(agent, panes) {
+/// Keep the record until the pane is gone, then close the window if only the sidebar remains.
+fn close(tmux: &Tmux, name: &str) -> Res<()> {
+    let _launch = agent::Launch::begin(name)?;
+    let _starting = tmux.start_lock()?;
+    let agent = agent::load(name)?.ok_or_else(|| crate::trf!("{name} 已不在", "{name} is gone"))?;
+    let window = if let Some(pane) = agent.pane_id.as_deref()
+        && let Some(info) = tmux.known_panes()?.remove(pane)
+    {
+        // An earlier release could already have stored the same pane for two conversations after a restart.
+        if agent::list().0.iter().any(|other| other.name != name && other.pane_id.as_deref() == Some(pane)) {
+            return Err(format!("{name}: multiple conversations refer to pane {pane}; cannot close it safely"));
+        }
         tmux.run(["kill-pane", "-t", pane])?;
-        settle_pages(tmux, &[&info.window_id])?;
+        Some(info.window_id)
+    } else {
+        None
+    };
+    {
+        let _lock = agent::lock()?;
+        agent::remove(name)?;
+    }
+    if let Some(window) = window {
+        settle_pages(tmux, &[&window])?;
     }
     Ok(())
 }

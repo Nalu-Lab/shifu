@@ -1,9 +1,18 @@
 #![cfg(unix)]
+mod common;
+
 use serde_json::Value;
 use std::fs;
-use std::os::unix::fs::PermissionsExt;
 use std::process::{Command, Output};
 use std::time::{SystemTime, UNIX_EPOCH};
+
+/// A home of its own for the CLI: the shell running the tests may point SHIFU_HOME at a real one, whose recorded
+/// language would change the text these tests read.
+fn own_home() -> std::path::PathBuf {
+    let home = std::env::temp_dir().join(format!("shifu-test-home-{}", std::process::id()));
+    std::fs::create_dir_all(&home).unwrap();
+    home
+}
 
 fn directory(name: &str) -> std::path::PathBuf {
     let root = std::env::temp_dir().join(format!(
@@ -19,7 +28,7 @@ fn directory(name: &str) -> std::path::PathBuf {
 }
 
 fn run(root: &std::path::Path, args: &[&str]) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_shifu"))
+    Command::new(env!("CARGO_BIN_EXE_shifu")).env("SHIFU_HOME", own_home())
         .arg("browser")
         .args(args)
         .env("SHIFU_BROWSER_HOME", root)
@@ -40,8 +49,7 @@ fn fake_runtime(root: &std::path::Path, body: &str) {
     )
     .unwrap();
     let node = runtime.join("bin/node");
-    fs::write(&node, format!("#!/bin/sh\n{body}\n")).unwrap();
-    fs::set_permissions(node, fs::Permissions::from_mode(0o755)).unwrap();
+    common::write_script(&node, format!("#!/bin/sh\n{body}\n"));
 }
 
 #[test]

@@ -6,13 +6,18 @@
 //! After Orca's resource manager (11-10): CPU next to memory, Shifu itself split into the app, its web page
 //! (WebKit runs the page in separate processes launchd starts, so they are not our children) and tmux, and
 //! terminals in our tmux that no agent owns, which would otherwise take memory nobody sees.
+//!
+//! The measuring itself (process trees, footprints, the Mac's pressure and swap) is `shifu::memory`, which
+//! `shifu status` shares (#285). Called every few seconds off the main thread (`resources_get`).
 
 use serde::Serialize;
 use shifu::agent;
+use shifu::app_session;
+use shifu::memory::{Host, Procs, WarnGate, footprint};
 use shifu::status::Status;
 use shifu::tmux::Tmux;
-use std::collections::HashMap;
-use std::process::Command;
+use std::process::{Command, Stdio};
+use std::sync::Mutex;
 
 #[derive(Serialize, Debug, PartialEq)]
 pub struct AgentMem {
@@ -22,6 +27,8 @@ pub struct AgentMem {
     pub processes: usize,
     /// `ps` %CPU summed over the tree: 100 is one core busy.
     pub cpu: f32,
+    /// Can be closed now and resumed into the same conversation later (`app_session::resumable_later`).
+    pub resumable: bool,
 }
 
 #[derive(Serialize, Debug, Default)]
@@ -52,74 +59,10 @@ pub struct Resources {
     pub host_used_percent: u32,
     /// 1 normal, 2 warning, 4 critical (`kern.memorystatus_vm_pressure_level`).
     pub pressure: u32,
-}
-
-/// `pid -> children` and `pid -> %CPU` from `ps -axo pid=,ppid=,pcpu=`.
-pub fn parse_ps(ps: &str) -> (HashMap<i32, Vec<i32>>, HashMap<i32, f32>) {
-    let mut kids: HashMap<i32, Vec<i32>> = HashMap::new();
-    let mut cpu = HashMap::new();
-    for line in ps.lines() {
-        let mut it = line.split_whitespace();
-        let (Some(pid), Some(ppid)) = (it.next().and_then(|w| w.parse().ok()), it.next().and_then(|w| w.parse().ok())) else {
-            continue;
-        };
-        kids.entry(ppid).or_default().push(pid);
-        if let Some(c) = it.next().and_then(|w| w.parse::<f32>().ok()) {
-            cpu.insert(pid, c);
-        }
-    }
-    (kids, cpu)
-}
-
-/// `root` and everything under it.
-pub fn tree(root: i32, kids: &HashMap<i32, Vec<i32>>) -> Vec<i32> {
-    let mut all = vec![root];
-    let mut i = 0;
-    while i < all.len() {
-        if let Some(k) = kids.get(&all[i]) {
-            all.extend(k);
-        }
-        i += 1;
-    }
-    all
-}
-
-/// Activity Monitor's "Memory" for one process; 0 when it is gone or not ours to read.
-fn footprint(pid: i32) -> u64 {
-    let mut info: libc::rusage_info_v2 = unsafe { std::mem::zeroed() };
-    // SAFETY: `info` is a rusage_info_v2, the struct the RUSAGE_INFO_V2 flavor fills.
-    let rc = unsafe { libc::proc_pid_rusage(pid, libc::RUSAGE_INFO_V2, &mut info as *mut _ as *mut libc::rusage_info_t) };
-    if rc == 0 { info.ri_phys_footprint } else { 0 }
-}
-
-unsafe extern "C" {
-    /// libsystem's answer to "which app is this process working for" (what Activity Monitor uses to file
-    /// WebKit's helpers under the app). Not in a public header, exported since macOS 10.14.
-    fn responsibility_get_pid_responsible_for_pid(pid: libc::pid_t) -> libc::pid_t;
-}
-
-/// WebKit's helper processes working for `owner`.
-fn web_helpers(owner: i32, cpu: &HashMap<i32, f32>) -> Vec<i32> {
-    let ps = Command::new("pgrep").args(["-f", "com.apple.WebKit"]).output().map(|o| String::from_utf8_lossy(&o.stdout).into_owned());
-    ps.unwrap_or_default()
-        .lines()
-        .filter_map(|l| l.trim().parse::<i32>().ok())
-        // SAFETY: takes a pid and returns one; no memory is shared.
-        .filter(|&p| cpu.contains_key(&p) && unsafe { responsibility_get_pid_responsible_for_pid(p) } == owner)
-        .collect()
-}
-
-fn sysctl_u64(name: &str) -> Option<u64> {
-    let cname = std::ffi::CString::new(name).ok()?;
-    let mut buf = [0u8; 8];
-    let mut len = buf.len();
-    // SAFETY: buf is 8 bytes and `len` says so; the kernel writes at most `len` bytes and updates it.
-    let rc = unsafe { libc::sysctlbyname(cname.as_ptr(), buf.as_mut_ptr().cast(), &mut len, std::ptr::null_mut(), 0) };
-    match (rc, len) {
-        (0, 4) => Some(u32::from_ne_bytes(buf[..4].try_into().ok()?) as u64),
-        (0, 8) => Some(u64::from_ne_bytes(buf)),
-        _ => None,
-    }
+    pub swap_used: u64,
+    pub swap_total: u64,
+    /// Pressure just reached warning: the page sends its one notification (`WarnGate`).
+    pub warn: bool,
 }
 
 /// `(pane_id, pane_pid, session)` from `list-panes -a -F '#{pane_id} #{pane_pid} #{session_name}'`.
@@ -132,52 +75,96 @@ pub fn parse_panes(out: &str) -> Vec<(String, i32, String)> {
         .collect()
 }
 
-fn sum(pids: &[i32], cpu: &HashMap<i32, f32>) -> (u64, f32) {
-    (pids.iter().map(|&p| footprint(p)).sum(), pids.iter().filter_map(|p| cpu.get(p)).sum())
+unsafe extern "C" {
+    /// libsystem's answer to "which app is this process working for" (what Activity Monitor uses to file
+    /// WebKit's helpers under the app). Not in a public header, exported since macOS 10.14.
+    fn responsibility_get_pid_responsible_for_pid(pid: libc::pid_t) -> libc::pid_t;
 }
 
+/// The pids `pgrep` printed, one a line. Nothing when it could not run or did not answer within `timeout` (it is
+/// killed then): the page's share reads as unknown for that refresh rather than holding the monitor up.
+fn pids(pgrep: &mut Command, timeout: std::time::Duration) -> Vec<i32> {
+    let limits = shifu::subprocess::Limits { timeout, max_bytes: 64 * 1024, own_group: true };
+    match shifu::subprocess::run(pgrep.stdin(Stdio::null()), &limits) {
+        Ok(out) if !out.timed_out() => String::from_utf8_lossy(&out.stdout).lines().filter_map(|l| l.trim().parse().ok()).collect(),
+        _ => Vec::new(),
+    }
+}
+
+/// The system's own `pgrep` (not whichever `PATH` finds first) for WebKit's processes.
+fn webkit_pgrep() -> Command {
+    let mut pgrep = Command::new(shifu::subprocess::system_tool("pgrep"));
+    pgrep.args(["-f", "com.apple.WebKit"]).env("LC_ALL", "C");
+    pgrep
+}
+
+/// WebKit's helper processes working for `owner`.
+fn web_helpers(owner: i32, procs: &Procs) -> Vec<i32> {
+    pids(&mut webkit_pgrep(), std::time::Duration::from_secs(5))
+        .into_iter()
+        // SAFETY: takes a pid and returns one; no memory is shared.
+        .filter(|&p| procs.contains(p) && unsafe { responsibility_get_pid_responsible_for_pid(p) } == owner)
+        .collect()
+}
+
+/// Each live conversation's tree, biggest first, from its pane's process. One whose process the sample does not list
+/// (a pane started after it was taken) is left out, not shown as 0 MB: no figure, and none in totals or the warning.
+fn agent_mems(live: &[(String, i32, bool)], procs: &Procs) -> Vec<AgentMem> {
+    let mut agents: Vec<AgentMem> = live
+        .iter()
+        .filter_map(|(name, pid, resumable)| {
+            let u = procs.measure(*pid)?;
+            Some(AgentMem { name: name.clone(), bytes: u.bytes, processes: u.processes, cpu: u.cpu, resumable: *resumable })
+        })
+        .collect();
+    agents.sort_by_key(|a| std::cmp::Reverse(a.bytes));
+    agents
+}
+
+/// Whether to warn now; one gate for the app, so a reloaded page does not warn again.
+static WARN: Mutex<Option<WarnGate>> = Mutex::new(None);
+
 pub fn collect() -> Resources {
-    let ps = Command::new("ps").args(["-axo", "pid=,ppid=,pcpu="]).output().map(|o| String::from_utf8_lossy(&o.stdout).into_owned());
-    let (kids, cpu) = parse_ps(&ps.unwrap_or_default());
+    let procs = Procs::snapshot();
     let tmux = Tmux::from_env();
     let tmux_panes = parse_panes(&tmux.run(["list-panes", "-a", "-F", "#{pane_id} #{pane_pid} #{session_name}"]).unwrap_or_default());
     let pane_pid = |id: &str| tmux_panes.iter().find(|(p, _, _)| p == id).map(|(_, pid, _)| *pid);
     let panes = tmux.panes();
     let (records, _) = agent::list();
-    let mut agents: Vec<AgentMem> = records
+    let live: Vec<(String, i32, bool)> = records
         .iter()
         .filter(|a| a.effective_status(&panes) != Status::Exited)
-        .filter_map(|a| {
-            let pids = tree(pane_pid(a.pane_id.as_deref()?)?, &kids);
-            let (bytes, cpu) = sum(&pids, &cpu);
-            Some(AgentMem { name: a.name.clone(), bytes, processes: pids.len(), cpu })
-        })
+        .filter_map(|a| Some((a.name.clone(), pane_pid(a.pane_id.as_deref()?)?, app_session::resumable_later(a))))
         .collect();
-    agents.sort_by_key(|a| std::cmp::Reverse(a.bytes));
+    let agents = agent_mems(&live, &procs);
     let owned: Vec<&str> = records.iter().filter_map(|a| a.pane_id.as_deref()).collect();
     let mut strays: Vec<Stray> = tmux_panes
         .iter()
         .filter(|(id, _, _)| !owned.contains(&id.as_str()))
-        .map(|(_, pid, session)| {
-            let (bytes, cpu) = sum(&tree(*pid, &kids), &cpu);
-            Stray { session: session.clone(), bytes, cpu }
+        .filter_map(|(_, pid, session)| {
+            let u = procs.measure(*pid)?;
+            Some(Stray { session: session.clone(), bytes: u.bytes, cpu: u.cpu })
         })
         .collect();
     strays.sort_by_key(|s| std::cmp::Reverse(s.bytes));
     let me = std::process::id() as i32;
     let server = tmux.run(["display-message", "-p", "#{pid}"]).ok().and_then(|p| p.trim().parse::<i32>().ok());
-    let (app, app_cpu) = sum(&[me], &cpu);
-    let (web, web_cpu) = sum(&web_helpers(me, &cpu), &cpu);
-    let (tmux_bytes, tmux_cpu) = sum(server.as_slice(), &cpu);
-    let shifu = ShifuMem { app, web, tmux: tmux_bytes, cpu: app_cpu + web_cpu + tmux_cpu };
-    let free = sysctl_u64("kern.memorystatus_level").unwrap_or(100).min(100) as u32;
+    let app = procs.sum(&[me], footprint);
+    let web = procs.sum(&web_helpers(me, &procs), footprint);
+    let tmux_use = procs.sum(server.as_slice(), footprint);
+    let shifu = ShifuMem { app: app.bytes, web: web.bytes, tmux: tmux_use.bytes, cpu: app.cpu + web.cpu + tmux_use.cpu };
+    let host = Host::read();
+    let warn = WARN.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(WarnGate::default).observe(host.pressure, agent::now_secs());
     Resources {
         agents,
         shifu,
         strays,
-        host_total: sysctl_u64("hw.memsize").unwrap_or(0),
-        host_used_percent: 100 - free,
-        pressure: sysctl_u64("kern.memorystatus_vm_pressure_level").unwrap_or(1) as u32,
+        host_total: host.total,
+        host_used_percent: host.used_percent,
+        pressure: host.pressure_level,
+        swap_used: host.swap_used,
+        swap_total: host.swap_total,
+        warn,
     }
 }
 
@@ -186,14 +173,12 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_tree_is_the_root_and_everything_under_it() {
-        let (kids, cpu) = parse_ps("  1     0   0.0\n 10     1  12.5\n 11    10   0.3\n 12    10   0.0\n 13    11 101.0\n 20     1   0.0\nbad line\n");
-        let mut t = tree(10, &kids);
-        t.sort();
-        assert_eq!(t, [10, 11, 12, 13]);
-        assert_eq!(tree(99, &kids), [99]);
-        let total: f32 = t.iter().filter_map(|p| cpu.get(p)).sum();
-        assert!((total - 113.8).abs() < 0.01, "{total}");
+    fn a_pane_missing_from_the_sample_is_unmeasured_not_zero() {
+        let procs = Procs::parse("10 1 2048 0.0\n11 10 1024 0.0\n20 1 4096 0.0\n");
+        let live = [("small".to_string(), 10, true), ("new".to_string(), 30, true), ("big".to_string(), 20, false)];
+        let mems = agent_mems(&live, &procs);
+        assert_eq!(mems.iter().map(|m| m.name.as_str()).collect::<Vec<_>>(), ["big", "small"], "{mems:?}");
+        assert_eq!(mems[1].processes, 2);
     }
 
     #[test]
@@ -208,14 +193,25 @@ mod tests {
     fn this_app_owns_no_webkit_helpers_but_the_lookup_answers() {
         // SAFETY: as in web_helpers.
         assert_eq!(unsafe { responsibility_get_pid_responsible_for_pid(std::process::id() as i32) }, std::process::id() as i32);
-        assert!(web_helpers(std::process::id() as i32, &HashMap::new()).is_empty());
+        assert!(web_helpers(std::process::id() as i32, &Procs::default()).is_empty());
     }
 
     #[test]
-    fn this_process_has_a_footprint_and_the_machine_has_memory() {
-        assert!(footprint(std::process::id() as i32) > 1_000_000);
-        assert_eq!(footprint(-1), 0);
-        assert!(sysctl_u64("hw.memsize").unwrap() > 1 << 30);
-        assert!(sysctl_u64("kern.memorystatus_level").unwrap() <= 100);
+    fn pgrep_is_run_by_absolute_path() {
+        let pgrep = webkit_pgrep();
+        let program = std::path::Path::new(pgrep.get_program());
+        assert!(program.is_absolute() && program.is_file(), "{}", program.display());
+    }
+
+    #[test]
+    fn a_pgrep_that_hangs_is_given_up_on() {
+        let mut hang = Command::new("/bin/sh");
+        hang.args(["-c", "echo 4242; exec sleep 30"]);
+        let started = std::time::Instant::now();
+        assert!(pids(&mut hang, std::time::Duration::from_millis(300)).is_empty());
+        assert!(started.elapsed() < std::time::Duration::from_secs(5), "waited {:?}", started.elapsed());
+        let mut answers = Command::new("/bin/sh");
+        answers.args(["-c", "echo 4242; echo junk; echo ' 7 '"]);
+        assert_eq!(pids(&mut answers, std::time::Duration::from_secs(5)), [4242, 7]);
     }
 }

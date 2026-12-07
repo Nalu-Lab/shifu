@@ -11,6 +11,11 @@ export interface Task {
   auto_name: boolean;
   created_at: number;
   agents: string[];
+  /** Its conversations do not report back by themselves when they finish work handed over with `shifu tell` (#366). */
+  quiet_reports?: boolean;
+  /** Made by the setup checklist for an install or sign-in terminal (in the home folder), not by the user for
+   *  their work (#313). Absent on every other task. */
+  setup?: boolean;
 }
 
 export interface TaskFile {
@@ -78,6 +83,55 @@ export function withPickedFolders(projects: readonly Project[], picked: readonly
   return [...projects, ...empty];
 }
 
+/** Which folders are Shifu's own rather than the user's: the pinned roles' (`<home>/pm`, `<home>/daily`) and every
+ *  resident bot's (`<home>/bots/<id>`). Told by path, so a bot whose profile cannot be read is still recognised
+ *  (#313). `null` parts are not known (the lookup failed). */
+export interface OwnedDirs {
+  roles: readonly (string | null)[];
+  botsRoot: string | null;
+}
+
+/** Whether `path` is one of Shifu's own folders (`owned`). */
+export function isOwnedDir(path: string, owned: OwnedDirs): boolean {
+  if (owned.roles.includes(path)) return true;
+  const root = owned.botsRoot;
+  return root !== null && path.startsWith(`${root}/`) && !path.slice(root.length + 1).replace(/\/$/, "").includes("/");
+}
+
+/** Whether every part of `owned` is known; while one is not, New Task asks for a folder (`newTaskPreselect`). */
+export const ownershipKnown = (owned: OwnedDirs): boolean => owned.botsRoot !== null && !owned.roles.includes(null);
+
+/** The tasks the user made for their own work: not the pinned roles' or resident bots' (their own folders, which
+ *  hold those agents' instructions), and not the setup checklist's install terminals (`setup`). The first-run
+ *  guide counts only these, and New Task starts only in their folders (#313). */
+export const ownTasks = (tasks: readonly Task[], owned: OwnedDirs): Task[] =>
+  tasks.filter((t) => !t.setup && !isOwnedDir(t.project, owned));
+
+/** Folders whose only tasks are the setup checklist's: not offered from the recent list either (the install
+ *  terminal records the home folder there). Once the user makes a task of their own there, or picks it, it is
+ *  theirs like any other. */
+export function setupOnlyDirs(tasks: readonly Task[], owned: OwnedDirs, picked: readonly string[] = []): Set<string> {
+  const own = new Set([...ownTasks(tasks, owned).map((t) => t.project), ...picked]);
+  return new Set(tasks.filter((t) => t.setup && !own.has(t.project)).map((t) => t.project));
+}
+
+/** The folders the new-task popover lists: the user's projects in sidebar order, then folders picked earlier with no
+ *  task yet. A role's or bot's own folder is never offered: a task there would read that agent's instructions. */
+export function newTaskFolders(tasks: readonly Task[], order: readonly string[], picked: readonly string[], owned: OwnedDirs): string[] {
+  const own = picked.filter((path) => !isOwnedDir(path, owned));
+  return withPickedFolders(projectsOf(ownTasks(tasks, owned), order), own).map((p) => p.path);
+}
+
+/** The folder New Task starts with: the current task's while it is the user's own, else the folder of the user's
+ *  newest task, else none (the popover then asks for one). Opening the 项目经理 makes its task the current one, and
+ *  its folder must not become the default for unrelated work, nor does the home folder an install terminal of the
+ *  setup checklist was opened in (`setupOnlyDirs`). While which folders are Shifu's own is not known, none (#313). */
+export function newTaskPreselect(current: string | undefined, tasks: readonly Task[], owned: OwnedDirs, picked: readonly string[] = []): string | undefined {
+  if (!ownershipKnown(owned)) return undefined;
+  if (current !== undefined && !isOwnedDir(current, owned) && !setupOnlyDirs(tasks, owned, picked).has(current)) return current;
+  return [...ownTasks(tasks, owned)].sort(newestFirst)[0]?.project;
+}
+
 /** The new-task popover's folders once `dir` was picked: it goes first, and is the one selected. */
 export function pickFolder(folders: readonly string[], dir: string): { folders: string[]; selected: string } {
   return { folders: [dir, ...folders.filter((f) => f !== dir)], selected: dir };
@@ -97,6 +151,64 @@ export function inDraggedOrder(agents: readonly AgentView[], order: readonly str
   const rank = (a: AgentView) => { const i = order.indexOf(a.name); return i < 0 ? order.length : i; };
   return agents.map((a, i) => ({ a, i })).sort((x, y) => rank(x.a) - rank(y.a) || x.i - y.i).map(({ a }) => a);
 }
+
+/** The task's lead: the first of its conversations in the task's own order (its dragged order, else the order they
+ *  started in). One door per task (#355): a folded task opens on it, and the others report to it. Nothing marks it
+ *  apart from being first, so moving a conversation to the top makes it the lead. `src/bridge.rs` `task_lead`
+ *  follows the same rule for `shifu status`. */
+export function taskLead(task: Task, agents: readonly AgentView[], order?: readonly string[]): AgentView | undefined {
+  const mine = taskAgents(task, agents);
+  for (const name of [...(order ?? []), ...task.agents]) {
+    const found = mine.find((agent) => agent.name === name);
+    if (found) return found;
+  }
+  return undefined;
+}
+
+/** The task's conversations as the sidebar lists them: the lead first, then the dragged order. */
+export function leadFirst(task: Task, agents: readonly AgentView[], order?: readonly string[]): AgentView[] {
+  const lead = taskLead(task, agents, order);
+  const rest = inDraggedOrder(taskAgents(task, agents), order).filter((agent) => agent !== lead);
+  return lead ? [lead, ...rest] : rest;
+}
+
+/** The order that makes `name` the lead: it first, the others as the sidebar lists them now. */
+export function leadOrder(task: Task, agents: readonly AgentView[], order: readonly string[] | undefined, name: string): string[] {
+  return [name, ...leadFirst(task, agents, order).map((agent) => agent.name).filter((other) => other !== name)];
+}
+
+/** Where opening a task lands: a conversation that needs the user (approval first), else the lead. */
+export function taskDoor(task: Task, agents: readonly AgentView[], order?: readonly string[]): AgentView | undefined {
+  return taskAgents(task, agents).find(needsYou) ?? taskLead(task, agents, order);
+}
+
+/** A folded task with several conversations, in one line (#355): its lead and the lead's state, then how many of
+ *  the others are in each state, most urgent first. `text` says it in words (the line's tooltip and what a screen
+ *  reader reads), e.g. "Running  +3: 1 needs your approval, 2 done". Null for a task of one conversation. */
+export interface Folded {
+  lead: AgentView;
+  leadKey: ViewKey;
+  counts: [ViewKey, number][];
+  text: string;
+}
+
+export function folded(task: Task, agents: readonly AgentView[], order: readonly string[] | undefined, nowSecs: number): Folded | null {
+  const lead = taskLead(task, agents, order);
+  const others = leadFirst(task, agents, order).slice(1);
+  if (!lead || !others.length) return null;
+  const byKey = new Map<ViewKey, number>();
+  for (const agent of others) {
+    const key = displayKey(agent, nowSecs);
+    byKey.set(key, (byKey.get(key) ?? 0) + 1);
+  }
+  const counts = [...byKey].sort(([a], [b]) => FOLD_RANK.indexOf(a) - FOLD_RANK.indexOf(b));
+  const leadKey = displayKey(lead, nowSecs);
+  const parts = counts.map(([key, n]) => `${n} ${statusLabel(key).toLowerCase()}`);
+  return { lead, leadKey, counts, text: `${statusLabel(leadKey)}  +${others.length}${tr("：", ": ")}${parts.join(tr("，", ", "))}` };
+}
+
+/** Most urgent first in a folded line. */
+const FOLD_RANK: ViewKey[] = ["needs_approval", "asked", "new", "unready", "running", "starting", "idle", "parked", "asleep", "exited"];
 
 /** A task stays active while any member works; attention ordering belongs to the child rows. */
 export function taskStatus(task: Task, agents: readonly AgentView[], nowSecs = Math.floor(Date.now() / 1000)): ViewKey | null {

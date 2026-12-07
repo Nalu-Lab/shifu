@@ -1,0 +1,113 @@
+name: retry-unacquired
+
+# GitHub's hosted macOS runners are sometimes all busy. A job that no runner picks up is cancelled after about
+# 15 minutes with "The job was not acquired by Runner of type hosted", before any step runs, and the run on main
+# shows as failed although nothing was tested. This re-runs such jobs, up to four attempts in all (best effort if a person re-runs it at the same moment).
+#
+# Deliberately narrow: only `checks` runs from a push to main in this repository. Release builds (signing, tags
+# that can move) and pull requests are left to people. A job counts only if it completed no step AND GitHub's own
+# annotation on it says no runner acquired it; a cancellation for any other reason (a newer run, a person) is never
+# re-run. A run whose commit is no longer the head of main was superseded and is left alone. Nothing is checked out
+# and nothing from the triggering run is executed here.
+on:
+  workflow_run:
+    workflows: [checks]
+    types: [completed]
+    branches: [main]
+
+permissions: {}
+
+jobs:
+  rerun:
+    if: >-
+      github.event.workflow_run.event == 'push' &&
+      github.event.workflow_run.head_branch == 'main' &&
+      github.event.workflow_run.head_repository.id == github.event.workflow_run.repository.id &&
+      (github.event.workflow_run.conclusion == 'failure' || github.event.workflow_run.conclusion == 'cancelled')
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    # One retrier per run: if a re-run does trigger this workflow again, that copy waits, then finds the run done.
+    concurrency:
+      group: retry-unacquired-${{ github.event.workflow_run.id }}
+      cancel-in-progress: false
+    permissions:
+      actions: write
+      checks: read
+      contents: read
+    steps:
+      - name: Re-run jobs no runner picked up
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          RUN_ID: ${{ github.event.workflow_run.id }}
+          HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
+          MAX_ATTEMPTS: '4'
+        run: |
+          set -euo pipefail
+          unacquired='The job was not acquired by Runner of type hosted'
+
+          # Decides one completed attempt. Prints why, and returns 0 only if every unsuccessful job is a runner
+          # that never came: zero completed steps and GitHub's acquisition-failure annotation. Any error answers no:
+          # this runs inside `if`/`||`, where `set -e` does not apply, so every command checks its own result.
+          eligible() {
+            local attempt=$1 page verdict ids id messages
+            page=$(gh api "repos/$REPO/actions/runs/$RUN_ID/attempts/$attempt/jobs?per_page=100") \
+              || { echo "Could not list the jobs of attempt $attempt; not re-running."; return 1; }
+            verdict=$(jq -r '(.jobs | map(select(.conclusion != "success" and .conclusion != "skipped"))) as $bad
+              | if .total_count > (.jobs | length) then "more than 100 jobs; not deciding on a partial list"
+                elif ($bad | length) == 0 then "all jobs succeeded"
+                elif ($bad | any(([.steps[]? | select(.status == "completed")] | length) > 0))
+                  then "a job ran steps and failed: a real failure"
+                else "ok" end' <<<"$page") || { echo "Could not read the job list; not re-running."; return 1; }
+            if [ "$verdict" != ok ]; then echo "Attempt $attempt: $verdict. Not re-running."; return 1; fi
+            ids=$(jq -r '.jobs[] | select(.conclusion != "success" and .conclusion != "skipped") | .id' <<<"$page") \
+              && [ -n "$ids" ] || { echo "Could not read the job ids; not re-running."; return 1; }
+            for id in $ids; do
+              messages=$(gh api "repos/$REPO/check-runs/$id/annotations" --jq '.[].message') \
+                || { echo "Could not read the annotations of job $id; not re-running."; return 1; }
+              if ! grep -qF "$unacquired" <<<"$messages"; then
+                echo "Job $id was cancelled for another reason (${messages:-no annotation}); not re-running."; return 1
+              fi
+            done
+            echo "Attempt $attempt: no runner picked up any of: $ids"
+          }
+
+          # Superseded runs stay as they are.
+          current() {
+            local sha
+            sha=$(gh api "repos/$REPO/git/ref/heads/main" --jq .object.sha) \
+              || { echo "Could not read main; not re-running."; return 1; }
+            if [ "$sha" != "$HEAD_SHA" ]; then echo "main has moved on to $sha; this run was superseded."; return 1; fi
+          }
+
+          # Follows whatever attempt is latest, including one a person started by hand, until there is nothing left
+          # to do. A re-run started with this workflow's token may not trigger this workflow again, so it waits here.
+          while :; do
+            read -r attempt status < <(gh api "repos/$REPO/actions/runs/$RUN_ID" --jq '"\(.run_attempt) \(.status)"') \
+              && [[ "$attempt" =~ ^[0-9]+$ ]] || { echo "Could not read the run; stopping."; exit 1; }
+            if [ "$status" != "completed" ]; then
+              sleep 60; continue
+            fi
+            eligible "$attempt" || exit 0
+            current || exit 0
+            if [ "$attempt" -ge "$MAX_ATTEMPTS" ]; then echo "Reached attempt $MAX_ATTEMPTS; giving up."; exit 1; fi
+            # A person may have finished another attempt while the checks above ran: re-read just before asking,
+            # and start over if anything changed. (GitHub's re-run request names only the run, not an attempt, so
+            # a manual re-run landing between this read and the request can still slip past: the cap is best effort.)
+            read -r again status_again < <(gh api "repos/$REPO/actions/runs/$RUN_ID" --jq '"\(.run_attempt) \(.status)"') \
+              && [[ "$again" =~ ^[0-9]+$ ]] || { echo "Could not read the run; stopping."; exit 1; }
+            if [ "$again" != "$attempt" ] || [ "$status_again" != completed ]; then
+              echo "The run changed to attempt $again ($status_again) meanwhile; checking again."; continue
+            fi
+            echo "No runner picked up these jobs; re-running them."
+            if ! gh run rerun "$RUN_ID" --failed -R "$REPO"; then
+              echo "The re-run request failed (perhaps someone started one already); checking again."
+            fi
+            # Wait until GitHub shows a newer attempt, so the same attempt is never judged (and re-run) twice.
+            for _ in $(seq 1 30); do
+              newer=$(gh api "repos/$REPO/actions/runs/$RUN_ID" --jq .run_attempt) || newer=0
+              [ "$newer" -gt "$attempt" ] && break
+              sleep 10
+            done
+            if [ "$newer" -le "$attempt" ]; then echo "No new attempt appeared after 5 minutes; stopping."; exit 1; fi
+          done

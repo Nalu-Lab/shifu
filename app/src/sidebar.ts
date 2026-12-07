@@ -5,23 +5,32 @@ import { progressSummary } from "./supervision";
 import { getPanelData } from "dockview";
 import { AGENT_MIME, appName, searchConversations, type BotId, type BotProfile, type ResidentBot } from "./api";
 import { findAgents, type Found, highlight, type Hit } from "./search";
-import { type AgentView, agentLabel, ageText, displayKey, statusHint, statusLabel, statusLine } from "./format";
+import { type AgentView, agentLabel, ageText, displayKey, heldSummary, heldText, statusHint, statusLabel, statusLine } from "./format";
 import { type Mark, vendorIcon } from "./vendoricons";
 import { type MenuItem, showMenu } from "./menu";
+import { type Notice, withNotice } from "./attacherror";
 import { getAgentOrder, getAgents, getCurrentId, getPickedFolders, getPinnedTasks, getProjectOrder, getTaskOrder, getTasks, getWaitingList, onError, reportError, subscribe } from "./store";
 import { agentMenuItems, renameAgent } from "./tab";
 import { pinItem, unreadItem } from "./marks";
 import { bindSidebarReorder } from "./sidebarreorder";
+import { agentMemory } from "./memory";
+import { RoleSaves } from "./roles";
+import { showRecord } from "./record";
+import { whileShown } from "./visibility";
 import {
+  isOwnedDir,
+  type OwnedDirs,
+  ownTasks,
   type Project,
   projectsOf,
   withPickedFolders,
   type Task,
-  inDraggedOrder,
   taskAgents,
   taskLabel,
   taskNeedsYou,
   taskStatus,
+  folded,
+  leadFirst,
   WAITING_GROUPS,
   type Waiting,
   type WaitingGroup,
@@ -46,6 +55,8 @@ export interface SidebarActions {
   reorderProject(paths: string[]): void;
   reorderTask(project: string, ids: string[]): void;
   reorderAgents(task: string, names: string[]): void;
+  /** "Make Lead" on a conversation's row (#355); the tab offers the same. */
+  makeLead(name: string): void;
   renameTask(id: string, name: string): void;
   revealPath(path: string): void;
   deleteTask(id: string): void;
@@ -57,6 +68,10 @@ export interface SidebarActions {
   openRole(role: Role, anchor: HTMLElement): void;
   /** Forget the role's agent and model; the next start asks again. */
   repickRole(role: Role): void;
+  /** Saves the pinned roles now in 我的 Bot for the next start (`RoleSaves` runs one at a time). */
+  saveRoles(roles: Role[]): Promise<void>;
+  /** Reads the saved roles again (`save`: decided now, still to be written); null while they cannot be read. */
+  loadRoles(): Promise<{ roles: Role[]; save: boolean } | null>;
   listBots(): Promise<readonly ResidentBot[]>;
   joinBot(id: BotId): Promise<readonly ResidentBot[]>;
   /** Off 我的 Bot; its folder and conversation stay for when it is added back. */
@@ -68,8 +83,9 @@ export interface SidebarActions {
 export type Role = "pm" | "daily";
 
 const HEADER_CAT_KEY = "shifu.headerCat";
-/** Roles the user took off 我的 Bot. */
-const HIDDEN_ROLES_KEY = "shifu.hiddenRoles";
+/** Roles the user took off 我的 Bot, as earlier versions saved them; read once to decide `shown_roles` (roles.ts). */
+export const HIDDEN_ROLES_KEY = "shifu.hiddenRoles";
+export const ROLES: readonly Role[] = ["pm", "daily"];
 
 const ROLE_ICONS: Record<Role, string> = {
   pm: '<svg width="18" height="18" viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="2.5" y="5.5" width="13" height="10" rx="2"/><path d="M6.5 5.5v-2h5v2M2.5 9.5a16 16 0 0 0 13 0M9 9v3"/></svg>',
@@ -82,6 +98,7 @@ class PinnedRow {
   readonly element = el("button", "row nav-row pm-row");
   private readonly dot = el("span", "dot");
   private readonly note = el("span", "pm-note");
+  private readonly held = new HeldMark();
   dir: string | null = null;
 
   constructor(actions: SidebarActions, readonly role: Role, readonly name: string, readonly description: string,
@@ -89,7 +106,7 @@ class PinnedRow {
     const icon = el("span", "pm-icon");
     icon.innerHTML = ROLE_ICONS[role];
     icon.append(this.dot);
-    this.element.append(icon, el("span", "pm-name", name), this.note);
+    this.element.append(icon, el("span", "pm-name", name), this.held.element, this.note);
     this.element.setAttribute("aria-label", name);
     this.element.title = description;
     this.note.hidden = true;
@@ -111,7 +128,9 @@ class PinnedRow {
     this.note.title = waitingText(waiting);
     const status = task ? taskStatus(task, getAgents()) : null;
     const hint = status === "unready" || status === "asked" ? `${statusLabel(status)}${tr("：", ": ")}${statusHint(status)}` : "";
-    this.element.title = hint || this.description;
+    const held = heldIn(this.dir, nowSecs());
+    this.held.set(held.count, held.text);
+    this.element.title = [hint || this.description, held.text].filter(Boolean).join("\n");
     this.element.setAttribute("aria-label", [this.name, waiting ? waitingText(waiting) : "", hint].filter(Boolean).join(tr("，", ", ")));
     this.dot.className = `dot ${status ? `s-${status}` : "pm-idle"}`;
     this.element.classList.toggle("active", !!task && task.id === currentId);
@@ -124,13 +143,14 @@ const waitingText = (n: number): string => tr(`${n} 件事等你`, `${n} waiting
 /** Wait this long after the last key before reading transcripts. */
 const SEARCH_DEBOUNCE_MS = 200;
 const REFRESH_AGE_MS = 15000;
-const KIND_NAMES: Record<string, string> = { claude: "Claude", codex: "Codex", codebuddy: "CodeBuddy", kimi: "Kimi", antigravity: "Antigravity", stepfun: "StepFun", qwen: "Qwen Code", opencode: "opencode", pi: "Pi" };
+const KIND_NAMES: Record<string, string> = { claude: "Claude", codex: "Codex", codebuddy: "CodeBuddy", kimi: "Kimi", antigravity: "Antigravity", stepfun: "StepFun", qwen: "Qwen Code", opencode: "opencode", pi: "Pi", "minimax-code": "MiniMax Code" };
 
-const MARKED = new Set(["claude", "codex", "codebuddy", "kimi", "antigravity", "stepfun", "opencode", "pi"]);
+const MARKED = new Set(["claude", "codex", "codebuddy", "kimi", "antigravity", "stepfun", "opencode", "pi", "minimax-code"]);
 
 /** The agent's own mark (Claude, Codex, CodeBuddy, Kimi), named on hover; empty for other programs. Redrawn only
  *  when the kind changes, so a refresh does not rebuild the SVG. */
-function paintMark(box: HTMLElement, kind: string): void {
+function paintMark(box: HTMLElement, agent: AgentView): void {
+  const kind = agent.icon_kind ?? agent.kind;
   if (box.dataset.kind === kind) return;
   box.dataset.kind = kind;
   box.title = KIND_NAMES[kind] ?? kind;
@@ -173,8 +193,37 @@ const chevron =
   '<svg width="10" height="10" viewBox="0 0 10 10" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"><path d="M3 2l3 3-3 3"/></svg>';
 const cross =
   '<svg width="12" height="12" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" aria-hidden="true"><path d="M3 3l6 6M9 3l-6 6"/></svg>';
+const envelope =
+  '<svg width="12" height="12" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="1.5" y="2.5" width="9" height="7" rx="1"/><path d="M1.8 3.2L6 6.5l4.2-3.3"/></svg>';
 const plus =
   '<svg width="12" height="12" viewBox="0 0 14 14" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"><path d="M7 2.5v9M2.5 7h9"/></svg>';
+
+/** The envelope on a row whose conversation has messages from other conversations still queued; hidden when none
+ *  are held. The count shows from two on; `text` is its tooltip and what a screen reader says. */
+class HeldMark {
+  readonly element = el("span", "row-held");
+  private readonly count = el("span", "row-held-count");
+
+  constructor() {
+    this.element.innerHTML = envelope;
+    this.element.append(this.count);
+    this.element.setAttribute("role", "img");
+    this.element.hidden = true;
+  }
+
+  set(count: number, text: string): void {
+    this.element.hidden = !text;
+    this.element.title = text;
+    this.element.setAttribute("aria-label", text);
+    this.count.textContent = count > 1 ? String(count) : "";
+  }
+}
+
+/** The messages held for the conversations of the task in `project` (a role's or a bot's own folder). */
+function heldIn(project: string | null, now: number): { count: number; text: string } {
+  const task = project === null ? undefined : getTasks().find((t) => t.project === project);
+  return heldSummary(task ? taskAgents(task, getAgents()) : [], now);
+}
 
 /** When a row stands for a whole task (a task with one agent), the task's actions replace the agent's. */
 interface TaskHooks {
@@ -193,6 +242,9 @@ class Row {
   readonly name = el("span", "row-name");
   private readonly dot = el("span", "dot");
   private readonly mark = el("span", "row-mark-box");
+  private readonly held = new HeldMark();
+  /** "Lead" on the first conversation of a task of several (#355). */
+  private readonly leadTag = el("span", "row-lead", tr("组长", "Lead"));
   private readonly stateRight = el("span", "row-state");
   private readonly where = el("span", "row-where");
   private readonly state = el("span", "row-state");
@@ -209,7 +261,10 @@ class Row {
     this.element.draggable = !taskHooks;
     this.element.dataset.agent = agentName;
     const head = el("div", "row-head");
-    head.append(this.dot, this.mark, this.name, this.stateRight);
+    this.leadTag.hidden = true;
+    this.leadTag.title = tr("其他对话向它汇报；打开任务时先到它（除非别的对话在等你）。右键别的对话可「设为组长」。",
+      "The others report to it, and opening the task lands here unless another conversation needs you. Right-click another conversation to make it the lead.");
+    head.append(this.dot, this.mark, this.name, this.leadTag, this.held.element, this.stateRight);
     this.sub.append(this.where, this.state);
     this.element.append(head, this.session, this.sub, this.message);
     this.element.classList.toggle("row-task", !!taskHooks);
@@ -249,6 +304,7 @@ class Row {
       rename: () => this.startEdit(),
       putAway: this.actions.putAway(name),
       end: () => this.actions.killAgent(name),
+      makeLead: () => this.actions.makeLead(name),
     });
   }
 
@@ -288,11 +344,13 @@ class Row {
     for (const type of ["click", "dblclick", "contextmenu"]) input.addEventListener(type, (e) => e.stopPropagation());
   }
 
-  /** `highlight`: the active panel (agent row) or the current task (task line). `label`: the name to show. */
-  update(agent: AgentView, highlight: boolean, now: number, label: string): void {
+  /** `highlight`: the active panel (agent row) or the current task (task line). `label`: the name to show.
+   *  `lead`: it leads a task of several conversations. */
+  update(agent: AgentView, highlight: boolean, now: number, label: string, lead = false): void {
+    this.leadTag.hidden = !lead;
     const status = displayKey(agent, now);
     this.dot.className = `dot s-${status}`;
-    paintMark(this.mark, agent.kind);
+    paintMark(this.mark, agent);
     this.element.classList.toggle("active", highlight);
     this.name.textContent = label;
     const conversation = agentLabel(agent);
@@ -301,7 +359,11 @@ class Row {
     this.session.hidden = !this.taskHooks || conversation === label;
     // The session name is only a hover away.
     const hint = statusHint(status);
-    this.element.title = hint ? `${agent.name}\n${statusLabel(status)}${tr("：", ": ")}${hint}` : agent.name;
+    const memory = agentMemory(agent.name);
+    const head = memory ? `${agent.name}  ${tr(`内存 ${memory}`, `Memory ${memory}`)}` : agent.name;
+    const held = heldText(agent, now);
+    this.held.set(agent.held?.count ?? 0, held);
+    this.element.title = [head, hint && `${statusLabel(status)}${tr("：", ": ")}${hint}`, held].filter(Boolean).join("\n");
     this.where.textContent = agent.branch ? `${agent.dir_name}  ${agent.branch}` : agent.dir_name;
     this.where.title = agent.cwd;
     this.state.textContent = statusLine(agent, now);
@@ -333,7 +395,7 @@ class WaitingRow {
     const { status, line, full } = waitingSummary(waiting.agent, now);
     this.dot.className = `dot s-${status}`;
     this.task.textContent = agentLabel(waiting.agent);
-    paintMark(this.kind, waiting.agent.kind);
+    paintMark(this.kind, waiting.agent);
     // A background question can arrive long after the agent entered its current state.
     this.age.hidden = status === "asked" && !!waiting.agent.pending_questions?.length;
     this.age.textContent = ageText(now - waiting.agent.status_since);
@@ -359,6 +421,7 @@ function draggedAgent(e: DragEvent): string | null {
 
 /** A task with one agent uses its agent's row. A task with several agents can disclose them underneath. */
 const GRIP_ICON = '<svg width="10" height="14" viewBox="0 0 10 14" fill="currentColor" aria-hidden="true"><circle cx="3" cy="3" r="1"/><circle cx="7" cy="3" r="1"/><circle cx="3" cy="7" r="1"/><circle cx="7" cy="7" r="1"/><circle cx="3" cy="11" r="1"/><circle cx="7" cy="11" r="1"/></svg>';
+const RECORD_ICON = '<svg width="12" height="12" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.2" stroke-linecap="round" aria-hidden="true"><path d="M2 3h8M2 6h8M2 9h5"/></svg>';
 const PIN_ICON = '<svg width="10" height="14" viewBox="0 0 10 14" fill="none" stroke="currentColor" stroke-width="1.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 1.5h4M3.5 1.5v4L2 8h6L6.5 5.5v-4M5 8v4.5"/></svg>';
 
 class TaskView {
@@ -367,6 +430,14 @@ class TaskView {
   private readonly dot = el("span", "dot");
   private readonly nameBox = el("span", "task-name");
   private readonly soloBox = el("div", "task-solo");
+  /** A folded task of several conversations, in one line: its lead's mark and state, and what the others do (#355). */
+  private readonly foldBox = el("div", "task-fold");
+  private readonly foldMark = el("span", "row-mark-box");
+  private readonly foldText = el("span", "task-fold-text");
+  /** The others: a status dot and how many, per state. */
+  private readonly foldCounts = el("span", "task-fold-counts");
+  /** What `foldCounts` shows now, so a refresh that changes nothing rebuilds nothing. */
+  private foldShown = "";
   private readonly agentBox = el("div", "task-agents");
   private readonly progressBox = el("details", "task-progress");
   private readonly progressLabel = el("summary", "task-progress-label");
@@ -375,8 +446,12 @@ class TaskView {
   private readonly receiptButtons = new Map<string, HTMLButtonElement>();
   private readonly grip = el("button", "task-reorder-handle");
   private readonly disclosure = el("button", "task-disclosure");
+  /** Opens the task's record (#359); shown while the row is hovered or focused. */
+  private readonly recordButton = el("button", "task-record-button");
   private readonly rows = new Map<string, Row>();
   private readonly solo = new Map<string, Row>();
+  /** What its conversations have held, while they are folded away; unfolded, each row carries its own. */
+  private readonly held = new HeldMark();
   private task: Task;
   private editing = false;
   private expanded: boolean | undefined;
@@ -397,19 +472,28 @@ class TaskView {
       render();
     });
     this.disclosure.addEventListener("dblclick", (e) => e.stopPropagation());
-    this.head.append(this.dot, this.nameBox, this.disclosure);
+    this.recordButton.type = "button";
+    this.recordButton.innerHTML = RECORD_ICON;
+    this.recordButton.addEventListener("click", (e) => {
+      e.stopPropagation();
+      showRecord(this.recordButton, this.task.id, taskLabel(this.task, getAgents()));
+    });
+    this.recordButton.addEventListener("dblclick", (e) => e.stopPropagation());
+    this.head.append(this.dot, this.nameBox, this.held.element, this.recordButton, this.disclosure);
     this.progressBox.append(this.progressLabel, this.progressDetail, this.receiptActions);
-    this.element.append(this.head, this.soloBox, this.grip, this.progressBox, this.agentBox);
-    // Clicking the row of the open task folds or unfolds its conversations; clicking another task opens it unfolded.
+    this.foldBox.append(this.foldMark, this.foldText, this.foldCounts);
+    this.element.append(this.head, this.foldBox, this.soloBox, this.grip, this.progressBox, this.agentBox);
+    // One door per task (#355): clicking another task opens it on its lead and leaves it folded as it was; clicking
+    // the open task's row folds or unfolds its conversations. The folded line always opens the lead.
     this.head.addEventListener("click", () => {
       if (this.current) {
         this.expanded = this.disclosure.getAttribute("aria-expanded") !== "true";
         render();
         return;
       }
-      this.expanded = true;
       actions.selectTask(this.task.id);
     });
+    this.foldBox.addEventListener("click", () => actions.selectTask(this.task.id));
     this.head.addEventListener("dblclick", () => this.startEdit(this.nameBox));
     this.head.addEventListener("contextmenu", (e) => {
       e.preventDefault();
@@ -489,6 +573,12 @@ class TaskView {
       { label: tr("重命名", "Rename"), run: () => this.startEdit(this.currentNameElement()) },
       ...(mine.length === 1 ? unreadItem(mine[0]) : []),
       ...pinItem(id),
+      {
+        label: tr("查看记录", "Show Record"),
+        hint: tr("各对话互相交代、提问、回答和签字的记录", "What its conversations told, asked, answered and signed"),
+        // Anchored to the task's own line, so a click on one of its conversations still closes it.
+        run: () => showRecord(this.head.hidden ? this.soloBox : this.head, id, taskLabel(this.task, getAgents())),
+      },
       { label: tr("在 Finder 中显示", "Show in Finder"), run: () => this.actions.revealPath(this.task.project) },
       {
         label: tr("删除任务", "Delete Task"),
@@ -601,21 +691,46 @@ class TaskView {
     this.head.classList.toggle("current", current);
     this.nameBox.textContent = label;
     const hint = status === "unready" || status === "asked" ? `${statusLabel(status)}${tr("：", ": ")}${statusHint(status)}` : "";
-    this.head.title = hint ? `${task.project}\n${hint}` : task.project;
-
     const expandable = mine.length > 1;
-    const expanded = expandable && (this.expanded ?? current);
+    // Folded until unfolded, the open task too: its tabs are on screen, and the sidebar stays one line per task.
+    const expanded = expandable && (this.expanded ?? false);
+    const order = getAgentOrder()[task.id];
+    const line = expandable && !expanded ? folded(task, agents, order, ctx.now) : null;
+    this.foldBox.hidden = !line;
+    if (line) {
+      paintMark(this.foldMark, line.lead);
+      const state = statusLabel(line.leadKey);
+      if (this.foldText.textContent !== state) this.foldText.textContent = state;
+      const shown = JSON.stringify(line.counts);
+      if (shown !== this.foldShown) {
+        this.foldShown = shown;
+        const counts = line.counts.flatMap(([key, n]) => [el("span", `dot s-${key}`), el("span", "task-fold-count", String(n))]);
+        this.foldCounts.replaceChildren(el("span", "task-fold-plus", `+${line.counts.reduce((sum, [, n]) => sum + n, 0)}`), ...counts);
+      }
+      const said = tr(`组长 ${agentLabel(line.lead)}：${line.text}。点开到组长，有对话在等你时先到它。`,
+        `Lead ${agentLabel(line.lead)}: ${line.text}. Click to open the lead, or first a conversation that needs you.`);
+      this.foldBox.title = said;
+      this.foldBox.setAttribute("aria-label", said);
+    }
+    const held = heldSummary(expanded ? [] : mine, ctx.now);
+    this.held.set(held.count, held.text);
+    this.head.title = [task.project, hint, held.text].filter(Boolean).join("\n");
     this.disclosure.hidden = !expandable;
     this.disclosure.setAttribute("aria-expanded", String(expanded));
     const disclosureLabel = expanded
       ? tr(`收起「${label}」的会话`, `Collapse "${label}" conversations`)
       : tr(`展开「${label}」的会话`, `Expand "${label}" conversations`);
     this.disclosure.title = disclosureLabel;
+    const recordLabel = tr(`「${label}」的记录`, `Record of "${label}"`);
+    if (this.recordButton.title !== recordLabel) {
+      this.recordButton.title = recordLabel;
+      this.recordButton.setAttribute("aria-label", recordLabel);
+    }
     this.disclosure.setAttribute("aria-label", disclosureLabel);
     this.agentBox.hidden = !expanded;
-    const open = expanded ? inDraggedOrder(mine, getAgentOrder()[task.id]) : [];
+    const open = expanded ? leadFirst(task, agents, order) : [];
     const rows = cached(this.rows, open.map((a) => a.name), (name) => new Row(name, this.actions, task.id));
-    open.forEach((agent, i) => rows[i].update(agent, agent.name === ctx.activeAgent, ctx.now, agentLabel(agent)));
+    open.forEach((agent, i) => rows[i].update(agent, agent.name === ctx.activeAgent, ctx.now, agentLabel(agent), i === 0));
     syncChildren(this.agentBox, rows.map((r) => r.element));
   }
 }
@@ -704,13 +819,28 @@ export class Sidebar {
   private readonly catImage = el("img", "header-cat-portrait");
   private readonly botSection = el("div", "resident-section");
   private readonly addBot = el("button", "icon-btn side-label-add");
-  private hiddenRoles = new Set<Role>(JSON.parse(localStorage.getItem(HIDDEN_ROLES_KEY) ?? "[]"));
+  /** None until `setShownRoles`: a new user's 我的 Bot starts empty, so nothing shows before the choice is read. */
+  private shownRoles = new Set<Role>();
+  private roleSaves = this.newRoleSaves([]);
+  /** False while the saved roles could not be read: nothing is written over them until a read succeeds. */
+  private rolesKnown = true;
+  /** The read that recovers them, shared by every change made while it runs. */
+  private recovering: Promise<boolean> | null = null;
+  /** Repaints the picker shown last with the roles as saved (`rolesSettled`). */
+  private pickerFollow: ((roles: readonly PickerRole[]) => void) | null = null;
+  /** `<home>/bots`: every resident bot's folder is in it (`setBotsRoot`). */
+  private botsRoot: string | null = null;
   private readonly botRows = el("div", "resident-bots");
+  /** Each bot row's held-messages mark and its usual tooltip, by the bot's folder. */
+  private readonly botHeld = new Map<string, { mark: HeldMark; purpose: string }>();
   private bots: readonly ResidentBot[] = [];
   private readonly waitingLabel = el("div", "side-label", tr("在等你", "Waiting for you"));
   private readonly waitingBox = el("div", "waiting");
   private readonly projectBox = el("div", "projects");
-  private readonly errorBox = el("div", "sidebar-error");
+  /** Errors, one notice each (see `withNotice`); the box itself has no frame. */
+  private readonly errorBox = el("div", "sidebar-errors");
+  private errors: Notice[] = [];
+  private nextErrorId = 0;
   private readonly noticeBox = el("div", "sidebar-error");
   private readonly waitingRows = new Map<string, WaitingRow>();
   /** One quiet heading per urgency group in 在等你 (等你批准, 待回复, 做完了), shown when the group has rows. */
@@ -720,7 +850,6 @@ export class Sidebar {
   private readonly projectViews = new Map<string, ProjectView>();
   private readonly collapsed = new Set<string>();
   private activeName: string | null = null;
-  private errorTimer: number | undefined;
   readonly newButton = el("button", "icon-btn new-task");
   private readonly progressRow = el("div", "row nav-row", tr("进度", "Progress"));
   private readonly pinned: Record<Role, PinnedRow>;
@@ -759,9 +888,9 @@ export class Sidebar {
     this.progressRow.addEventListener("click", () => actions.showProgress());
     this.pinned = {
       pm: new PinnedRow(actions, "pm", tr("项目经理", "Project Manager"), tr("常驻的助理：问它哪些在等你、某件事做到哪了，也能替你给某个对话传话", "Your resident assistant: ask what's waiting for you or how something is going; it can also pass a message to a conversation"),
-        () => this.setRoleShown("pm", false)),
+        () => void this.setRoleShown("pm", false)),
       daily: new PinnedRow(actions, "daily", tr("每日分析", "Daily Analysis"), tr("汇总各项目推进与阻碍；安全、云机和用量报告需自行配置来源", "Sums up each project's progress and blockers; security, cloud machine and usage reports need their sources set up"),
-        () => this.setRoleShown("daily", false)),
+        () => void this.setRoleShown("daily", false)),
     };
     // Hidden until its folder is known (an older backend without the role leaves it hidden).
     this.pinned.daily.element.hidden = true;
@@ -785,7 +914,7 @@ export class Sidebar {
     this.render();
     onError((m) => this.showError(m));
     // Wait times tick up without any event from the backend.
-    window.setInterval(() => this.render(), REFRESH_AGE_MS);
+    whileShown(() => this.render(), REFRESH_AGE_MS);
   }
 
   /** Name, task, folder and what was said in each open conversation. ⌘K comes here. */
@@ -843,7 +972,7 @@ export class Sidebar {
       const name = el("span", "search-name");
       name.append(...highlight(agentLabel(f.agent), this.query));
       const mark = el("span", "row-mark-box");
-      paintMark(mark, f.agent.kind);
+      paintMark(mark, f.agent);
       head.append(mark, name);
       // A one-agent task is usually named after its agent; the same words twice say nothing.
       const taskName = taskLabel(f.task, getAgents());
@@ -873,6 +1002,7 @@ export class Sidebar {
     const current = joined.find((bot) => bot.id === localStorage.getItem(HEADER_CAT_KEY));
     if (current) this.catImage.src = residentPortrait(current);
     this.botRows.replaceChildren();
+    this.botHeld.clear();
     for (const bot of joined) {
       const row = el("button", "row nav-row pm-row resident-row");
       row.type = "button";
@@ -881,7 +1011,9 @@ export class Sidebar {
       const image = el("img", "resident-portrait");
       image.src = residentPortrait(bot);
       image.alt = "";
-      row.append(image, el("span", "pm-name", bot.name));
+      const held = new HeldMark();
+      this.botHeld.set(bot.dir, { mark: held, purpose: bot.purpose });
+      row.append(image, el("span", "pm-name", bot.name), held.element);
       row.addEventListener("click", () => this.chatWithBot(bot, row));
       row.addEventListener("contextmenu", (e) => {
         e.preventDefault();
@@ -893,19 +1025,80 @@ export class Sidebar {
     this.render();
   }
 
-  private setRoleShown(role: Role, shown: boolean): void {
-    const hidden = new Set(this.hiddenRoles);
-    if (shown) hidden.delete(role);
-    else hidden.add(role);
-    this.hiddenRoles = hidden;
-    localStorage.setItem(HIDDEN_ROLES_KEY, JSON.stringify([...hidden]));
+  /** Writes go one at a time; once none is left the rows show what was saved, so a failed write does not leave a
+   *  role looking added (or removed). */
+  private newRoleSaves(saved: readonly Role[]): RoleSaves<Role> {
+    return new RoleSaves<Role>(saved, (roles) => this.actions.saveRoles(roles), (roles) => {
+      this.shownRoles = new Set(roles);
+      this.rolesSettled();
+    }, reportError);
+  }
+
+  /** The rows changed to what is saved: the open picker (the one shown last) follows, whichever picker the change
+   *  was made in. */
+  private rolesSettled(): void {
     this.render();
+    this.pickerFollow?.(this.pickerRoles());
+  }
+
+  /** The pinned roles in 我的 Bot: as saved, or as main.ts decided them the first time (`save`, then written). */
+  setShownRoles(roles: readonly Role[], save = false): void {
+    this.rolesKnown = true;
+    this.shownRoles = new Set(roles);
+    this.roleSaves = this.newRoleSaves(roles);
+    if (save) void this.roleSaves.save(roles);
+    this.rolesSettled();
+  }
+
+  /** The saved roles could not be read: none is shown, and a change waits for a successful read (`setRoleShown`), so
+   *  a guess never replaces what is saved. */
+  setRolesUnknown(): void {
+    this.rolesKnown = false;
+    this.shownRoles = new Set();
+    this.rolesSettled();
+  }
+
+  /** Adds or removes a role; resolves once that is saved or has failed, the rows then showing what is saved. */
+  private async setRoleShown(role: Role, shown: boolean): Promise<void> {
+    if (!this.rolesKnown) {
+      // One read for every change made meanwhile: each is applied after it, in the order made, to what it found.
+      this.recovering ??= this.actions.loadRoles().then((read) => {
+        this.recovering = null;
+        if (read) this.setShownRoles(read.roles, read.save);
+        else reportError(tr("读不到「我的 Bot」的设置，没有改动。", "Couldn't read your My Bots settings; nothing was changed."));
+        return read !== null;
+      });
+      if (!(await this.recovering)) return;
+    }
+    const next = new Set(this.shownRoles);
+    if (shown) next.add(role);
+    else next.delete(role);
+    this.shownRoles = next;
+    this.render();
+    await this.roleSaves.save(ROLES.filter((r) => next.has(r)));
+  }
+
+  /** The pinned role whose own folder `dir` is, if any. */
+  roleOfDir(dir: string): Role | null {
+    return ROLES.find((role) => this.pinned[role].dir === dir) ?? null;
+  }
+
+  setBotsRoot(dir: string): void {
+    this.botsRoot = dir;
+    this.render();
+  }
+
+  /** The folders that belong to a pinned role or a resident bot rather than to the user's own work: their tasks
+   *  are not projects, New Task never offers them, and the first-run guide does not count them (#313). Removed
+   *  bots and hidden roles still own their folders; a bot is told by its path even when its profile is unreadable. */
+  ownedDirs(): OwnedDirs {
+    return { roles: [this.pinned.pm.dir, this.pinned.daily.dir, ...this.bots.map((bot) => bot.dir)], botsRoot: this.botsRoot };
   }
 
   /** 项目经理 always; 每日分析 once its folder is known. */
   private pickerRoles(): PickerRole[] {
     return Object.values(this.pinned).filter((row) => row.role === "pm" || row.dir !== null).map((row) => ({
-      id: row.role, name: row.name, purpose: row.description, icon: ROLE_ICONS[row.role], joined: !this.hiddenRoles.has(row.role),
+      id: row.role, name: row.name, purpose: row.description, icon: ROLE_ICONS[row.role], joined: this.shownRoles.has(row.role),
     }));
   }
 
@@ -917,11 +1110,13 @@ export class Sidebar {
         this.setBots(bots);
         return bots;
       },
-      setRole: (id, joined) => {
-        this.setRoleShown(id as Role, joined);
+      // Resolves with the roles as saved, so the open picker shows a failed Add as not added, ready to try again.
+      setRole: async (id, joined) => {
+        await this.setRoleShown(id as Role, joined);
         return this.pickerRoles();
       },
       openRole: (id, opener) => this.actions.openRole(id as Role, opener),
+      follow: (update) => (this.pickerFollow = update),
       join: async (id) => {
         const bots = await this.actions.joinBot(id);
         localStorage.setItem(HEADER_CAT_KEY, id);
@@ -975,13 +1170,18 @@ export class Sidebar {
       : getAgents().some((agent) => agent.status === "running") ? "working" : "idle";
     const searching = this.query.trim() !== "";
     this.results.hidden = !searching;
-    this.pinned.pm.element.hidden = searching || this.hiddenRoles.has("pm");
-    this.pinned.daily.element.hidden = searching || this.pinned.daily.dir === null || this.hiddenRoles.has("daily");
+    this.pinned.pm.element.hidden = searching || !this.shownRoles.has("pm");
+    this.pinned.daily.element.hidden = searching || this.pinned.daily.dir === null || !this.shownRoles.has("daily");
     this.progressRow.hidden = searching;
     this.botSection.hidden = searching;
     const currentProject = getTasks().find((task) => task.id === getCurrentId())?.project;
     this.botSection.querySelectorAll<HTMLElement>(".resident-row").forEach((row) => {
       row.classList.toggle("active", row.dataset.project === currentProject);
+      const shown = this.botHeld.get(row.dataset.project ?? "");
+      if (!shown) return;
+      const held = heldIn(row.dataset.project ?? null, nowSecs());
+      shown.mark.set(held.count, held.text);
+      row.title = [shown.purpose, held.text].filter(Boolean).join("\n");
     });
     this.projectBox.hidden = searching;
     if (searching) {
@@ -1014,11 +1214,9 @@ export class Sidebar {
 
   /** Project folders in sidebar order, excluding resident bot folders. */
   shownProjects(): Project[] {
-    const pinnedDirs = new Set([this.pinned.pm.dir, this.pinned.daily.dir]);
-    // Removed bots still own their existing conversations.
-    for (const bot of this.bots) pinnedDirs.add(bot.dir);
-    const projects = projectsOf(getTasks().filter((t) => !pinnedDirs.has(t.project)), getProjectOrder(), getTaskOrder(), getPinnedTasks());
-    return withPickedFolders(projects, getPickedFolders(), pinnedDirs);
+    const owned = this.ownedDirs();
+    const projects = projectsOf(ownTasks(getTasks(), owned), getProjectOrder(), getTaskOrder(), getPinnedTasks());
+    return withPickedFolders(projects, getPickedFolders().filter((path) => !isOwnedDir(path, owned)));
   }
 
   private toggle(path: string): void {
@@ -1027,15 +1225,51 @@ export class Sidebar {
   }
 
   /** A problem that lasts until the user fixes it outside the app; unlike an error it does not fade. */
-  setNotice(message: string): void {
-    this.noticeBox.textContent = message;
+  /** `info`: a heads-up rather than a problem, shown in the ordinary text colour. */
+  setNotice(message: string, actions: { label: string; run: () => Promise<void> }[] = [], info = false): void {
+    this.noticeBox.classList.toggle("sidebar-notice", info);
+    this.noticeBox.replaceChildren(message);
+    const row = el("div", "notice-actions");
+    for (const action of actions) {
+      const button = el("button", "notice-action", action.label);
+      button.addEventListener("click", () => {
+        button.disabled = true;
+        void action.run().then(() => (this.noticeBox.hidden = true), (error) => {
+          button.disabled = false;
+          this.showError(String(error));
+        });
+      });
+      row.append(button);
+    }
+    if (actions.length) this.noticeBox.append(row);
     this.noticeBox.hidden = false;
   }
 
+  /** Each error is its own notice, gone after `ERROR_SHOW_MS` or its ×; a later one no longer hides it. */
   private showError(message: string): void {
-    this.errorBox.textContent = message;
-    this.errorBox.hidden = false;
-    window.clearTimeout(this.errorTimer);
-    this.errorTimer = window.setTimeout(() => (this.errorBox.hidden = true), ERROR_SHOW_MS);
+    const id = ++this.nextErrorId;
+    this.errors = withNotice(this.errors, message, id);
+    window.setTimeout(() => this.dropError(id), ERROR_SHOW_MS);
+    this.renderErrors();
+  }
+
+  private dropError(id: number): void {
+    const left = this.errors.filter((n) => n.id !== id);
+    if (left.length === this.errors.length) return;
+    this.errors = left;
+    this.renderErrors();
+  }
+
+  private renderErrors(): void {
+    this.errorBox.replaceChildren(...this.errors.map((notice) => {
+      const item = el("div", "sidebar-error");
+      const close = el("button", "sidebar-error-close", "×");
+      close.title = tr("关闭", "Close");
+      close.setAttribute("aria-label", close.title);
+      close.addEventListener("click", () => this.dropError(notice.id));
+      item.append(el("span", "", notice.text), close);
+      return item;
+    }));
+    this.errorBox.hidden = this.errors.length === 0;
   }
 }

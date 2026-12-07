@@ -57,6 +57,11 @@ fn text_width(s: &str) -> usize {
 }
 
 /// 按显示宽度截断，超出时末尾放 `…`。
+/// The keys hint at the bottom. The English one fits the sidebar's default width whole (tmux::SIDEBAR_WIDTH),
+/// so no key loses its action; the Chinese one was written for it and ends with what may be cut.
+const FOOTER: &str = "⏎ 跳  v 右  b 下  u 拆  n 新建  右键 更多";
+const FOOTER_EN: &str = "⏎ go v right b down u own n new";
+
 pub fn fit(s: &str, max: usize) -> String {
     if text_width(s) <= max {
         return s.to_string();
@@ -259,9 +264,9 @@ impl App {
         let offset = scroll_offset(&lines, self.cursor, (height as usize).saturating_sub(2));
         let waiting = self.items.iter().filter(|i| i.entry.status.is_waiting()).count();
         let footer = match (&self.pending_kill, &self.notice) {
-            (Some((name, _)), _) => Line::styled(fit(&format!("再按 X 关闭 {name}"), width as usize), Style::default().fg(Color::Yellow)),
+            (Some((name, _)), _) => Line::styled(fit(&crate::trf!("再按 X 关闭 {name}", "Press X again to close {name}"), width as usize), Style::default().fg(Color::Yellow)),
             (None, Some((msg, _))) => Line::styled(fit(msg, width as usize), Style::default().fg(Color::Red)),
-            _ => Line::styled(fit("⏎ 跳  v 右  b 下  u 拆  n 新建  右键 更多", width as usize), Style::default().fg(Color::DarkGray)),
+            _ => Line::styled(fit(crate::lang::tr(FOOTER, FOOTER_EN), width as usize), Style::default().fg(Color::DarkGray)),
         };
         View { lines, offset, waiting, footer }
     }
@@ -315,7 +320,7 @@ impl App {
             Vec::new()
         });
         let items = new_menu(&self.shifu, &base, &recent);
-        self.show_menu("新建 agent", at, &items);
+        self.show_menu(crate::lang::tr("新建 agent", "New agent"), at, &items);
     }
 
     fn open_agent_menu(&mut self, at: (u16, u16)) {
@@ -394,7 +399,7 @@ fn draw(frame: &mut Frame, view: &View) {
     let [header, body, footer] = Layout::vertical([Constraint::Length(1), Constraint::Min(0), Constraint::Length(1)]).areas(frame.area());
     let mut head = vec![Span::styled("shifu", Style::default().add_modifier(Modifier::BOLD))];
     if view.waiting > 0 {
-        head.push(Span::styled(format!("  {} 个在等你", view.waiting), Style::default().fg(Color::Yellow)));
+        head.push(Span::styled(crate::trf!("  {} 个在等你", "  {} waiting for you", view.waiting), Style::default().fg(Color::Yellow)));
     }
     frame.render_widget(Paragraph::new(Line::from(head)), header);
     let visible: Vec<Line> = view.lines.iter().skip(view.offset).take(body.height as usize).map(|l| l.line.clone()).collect();
@@ -413,7 +418,7 @@ pub fn run() -> Res<()> {
     let shifu = crate::commands::shifu_exe()?.to_string_lossy().to_string();
     let mut app = App::new(Tmux::from_env(), shifu.clone());
     let mut terminal = ratatui::init();
-    execute!(std::io::stdout(), EnableMouseCapture).map_err(|e| format!("开启鼠标失败: {e}"))?;
+    execute!(std::io::stdout(), EnableMouseCapture).map_err(|e| crate::trf!("开启鼠标失败: {e}", "Could not turn on the mouse: {e}"))?;
     let result = event_loop(&mut app, &mut terminal);
     let _ = execute!(std::io::stdout(), DisableMouseCapture);
     ratatui::restore();
@@ -422,7 +427,7 @@ pub fn run() -> Res<()> {
         LoopEnd::Upgraded => {
             use std::os::unix::process::CommandExt;
             let err = Command::new(&shifu).arg("sidebar").exec();
-            Err(format!("换新版侧栏失败: {err}"))
+            Err(crate::trf!("换新版侧栏失败: {err}", "Could not restart the sidebar on the new version: {err}"))
         }
     }
 }
@@ -439,14 +444,14 @@ pub fn cursor_on_page(items: &[Item], current_window: &str) -> Option<usize> {
 
 /// 还没有 agent 时侧栏里的提示。行不属于任何 agent（item 越界），点了不会跳。
 fn empty_hint(width: usize) -> Vec<BodyLine> {
-    ["", "还没有 agent", "按 n 或右键新建"]
+    ["", crate::lang::tr("还没有 agent", "No agents yet"), crate::lang::tr("按 n 或右键新建", "Press n or right-click to add one")]
         .iter()
         .map(|t| BodyLine { line: Line::styled(fit(t, width), Style::default().fg(Color::DarkGray)), item: usize::MAX })
         .collect()
 }
 
 fn event_loop(app: &mut App, terminal: &mut ratatui::DefaultTerminal) -> Res<LoopEnd> {
-    let io = |e: std::io::Error| format!("终端出错: {e}");
+    let io = |e: std::io::Error| crate::trf!("终端出错: {e}", "Terminal error: {e}");
     let started_mtime = exe_mtime(&app.shifu);
     let mut visible = true;
     let mut first_round = true;
@@ -508,9 +513,16 @@ mod cursor_tests {
             last_message: None, waiting_for: None, approval: None,
             model: None,
             effort: None,
-            label: None,
+            label: None, turn_done: false, prompted: None, asleep: false, rev: 0,
         };
         Item { entry: Entry { agent, status: Status::Running, window: window.map(str::to_string) }, branch: None }
+    }
+
+    #[test]
+    fn the_english_keys_hint_fits_the_sidebar() {
+        let width: usize = crate::tmux::SIDEBAR_WIDTH.parse().unwrap();
+        assert!(text_width(FOOTER_EN) <= width, "{} columns", text_width(FOOTER_EN));
+        assert_eq!(fit(FOOTER_EN, width), FOOTER_EN);
     }
 
     #[test]
@@ -545,7 +557,7 @@ mod tests {
                     last_message: msg.map(str::to_string), waiting_for: None, approval: None,
                     model: None,
                     effort: None,
-                    label: None,
+                    label: None, turn_done: false, prompted: None, asleep: false, rev: 0,
                 },
                 status,
                 window: Some(window.to_string()),

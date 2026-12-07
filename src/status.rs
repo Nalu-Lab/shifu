@@ -16,12 +16,12 @@ pub enum Status {
 impl Status {
     pub fn label(self) -> &'static str {
         match self {
-            Status::Starting => "启动中",
-            Status::Idle => "空闲",
-            Status::Running => "运行中",
-            Status::NeedsApproval => "等你批准",
-            Status::NeedsReply => "等你回复",
-            Status::Exited => "已退出",
+            Status::Starting => crate::lang::tr("启动中", "starting"),
+            Status::Idle => crate::lang::tr("空闲", "idle"),
+            Status::Running => crate::lang::tr("运行中", "running"),
+            Status::NeedsApproval => crate::lang::tr("等你批准", "needs approval"),
+            Status::NeedsReply => crate::lang::tr("等你回复", "needs reply"),
+            Status::Exited => crate::lang::tr("已退出", "exited"),
         }
     }
 
@@ -80,13 +80,13 @@ pub fn next_status(current: Status, event: &str, tool_name: Option<&str>) -> Sta
     }
 }
 
-/// 「刚刚」「N分」「N时」「N天」。
+/// 「刚刚」「N分」「N时」「N天」; in English "just now", "Nm", "Nh", "Nd".
 pub fn format_age(secs: u64) -> String {
     match secs {
-        0..=59 => "刚刚".to_string(),
-        60..=3599 => format!("{}分", secs / 60),
-        3600..=86399 => format!("{}时", secs / 3600),
-        _ => format!("{}天", secs / 86400),
+        0..=59 => crate::lang::tr("刚刚", "just now").to_string(),
+        60..=3599 => crate::trf!("{}分", "{}m", secs / 60),
+        3600..=86399 => crate::trf!("{}时", "{}h", secs / 3600),
+        _ => crate::trf!("{}天", "{}d", secs / 86400),
     }
 }
 

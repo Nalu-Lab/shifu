@@ -34,6 +34,25 @@ const GUIDE: &str = "shifu find — 按用户的描述找本机文件，列出�
 结果按时间从新到旧；同一文件可能在多个来源各出现一次（比如拖进 Shifu 的副本和原件）。
 微信只能看到收到的文件本身，看不出来自哪个聊天；聊天归属仍要在微信里核对。";
 
+const GUIDE_EN: &str = "shifu find — find files on this Mac from the user's description and list candidates (read-only: nothing is opened or copied)
+
+usage:
+  shifu find [keyword ...] [--kind kind] [--since time] [--from source] [--limit N] [--json]
+
+  keyword     words that must all appear in the file name, case-insensitive, e.g. draft, quote, Screenshot
+  --kind      image | pdf | doc | sheet | slide | video | audio | archive,
+              or an extension (docx, png); separate several with commas
+  --since     how recent: 30m, 36h, 7d, or a date 2026-11-20 (from midnight local time)
+  --from      only these sources, comma-separated: sent (files dropped into Shifu, images pasted into Codex), wechat (files
+              and videos received in WeChat), downloads (the Downloads folder), spotlight (the system index, needs keywords). Default: all
+  --limit     how many to list at most, default 20
+
+When the user says \"the picture I sent you\", \"that short PDF from before\" or \"the files I got in WeChat this week\",
+turn the description into the conditions above first, e.g. shifu find --from sent --kind image --since 2d,
+shifu find draft --kind pdf,doc, shifu find --from wechat --since 7d.
+Results run from newest to oldest; one file can show up once per source (e.g. the copy dropped into Shifu and the original).
+For WeChat only the received file itself is visible, not which chat it came from; check that in WeChat.";
+
 const SCAN_LIMIT: usize = 200_000;
 const SPOTLIGHT_TIMEOUT: Duration = Duration::from_secs(10);
 const SKIP_DIRS: [&str; 6] = ["node_modules", ".git", "target", "Caches", ".Trash", "__pycache__"];
@@ -65,14 +84,14 @@ impl Source {
             "wechat" | "微信" => Ok(Source::Wechat),
             "downloads" | "下载" => Ok(Source::Downloads),
             "spotlight" => Ok(Source::Spotlight),
-            other => Err(format!("不认识的来源 {other:?}：可用 sent、wechat、downloads、spotlight")),
+            other => Err(crate::trf!("不认识的来源 {other:?}：可用 sent、wechat、downloads、spotlight", "Unknown source {other:?}: use sent, wechat, downloads or spotlight")),
         }
     }
     fn label(self) -> &'static str {
         match self {
-            Source::Sent => "发给Agent",
-            Source::Wechat => "微信",
-            Source::Downloads => "下载",
+            Source::Sent => crate::lang::tr("发给Agent", "Sent"),
+            Source::Wechat => crate::lang::tr("微信", "WeChat"),
+            Source::Downloads => crate::lang::tr("下载", "Downloads"),
             Source::Spotlight => "Spotlight",
         }
     }
@@ -110,12 +129,12 @@ fn kind_exts(kind: &str) -> Vec<String> {
 
 /// `30m`, `36h`, `7d`, or a local date `2026-11-20`, as an absolute epoch second.
 fn parse_since(text: &str, now: i64) -> Res<i64> {
-    let bad = || format!("看不懂时间 {text:?}：用 30m、36h、7d 或 2026-11-20");
-    if let Some((num, unit)) = text.char_indices().last().map(|(i, c)| (&text[..i], c)) {
-        if let (Ok(n), Some(secs)) = (num.parse::<i64>(), match unit { 'm' => Some(60), 'h' => Some(3600), 'd' => Some(86_400), _ => None }) {
-            if n < 0 { return Err(bad()); }
-            return Ok(now - n * secs);
-        }
+    let bad = || crate::trf!("看不懂时间 {text:?}：用 30m、36h、7d 或 2026-11-20", "Cannot read the time {text:?}: use 30m, 36h, 7d or 2026-11-20");
+    if let Some((num, unit)) = text.char_indices().last().map(|(i, c)| (&text[..i], c))
+        && let (Ok(n), Some(secs)) = (num.parse::<i64>(), match unit { 'm' => Some(60), 'h' => Some(3600), 'd' => Some(86_400), _ => None })
+    {
+        // Checked: `99999999999999999d` is an unreadable time, not an overflow panic or a wrapped date.
+        return n.checked_mul(secs).filter(|_| n >= 0).and_then(|ago| now.checked_sub(ago)).ok_or_else(bad);
     }
     let parts: Vec<&str> = text.split('-').collect();
     if let [y, m, d] = parts[..] {
@@ -138,7 +157,7 @@ fn parse(args: &[String], now: i64) -> Res<Query> {
     let mut q = Query { limit: 20, ..Query::default() };
     let mut it = args.iter();
     while let Some(a) = it.next() {
-        let mut value = |name: &str| it.next().cloned().ok_or(format!("{name} 后面要跟一个值"));
+        let mut value = |name: &str| it.next().cloned().ok_or(crate::trf!("{name} 后面要跟一个值", "{name} needs a value"));
         match a.as_str() {
             "--kind" => {
                 for k in value("--kind")?.split(',').map(str::trim).filter(|k| !k.is_empty()) {
@@ -152,9 +171,9 @@ fn parse(args: &[String], now: i64) -> Res<Query> {
                     if !q.from.contains(&s) { q.from.push(s); }
                 }
             }
-            "--limit" => q.limit = value("--limit")?.parse().ok().filter(|n| *n > 0).ok_or("--limit 要一个正整数")?,
+            "--limit" => q.limit = value("--limit")?.parse().ok().filter(|n| *n > 0).ok_or(crate::lang::tr("--limit 要一个正整数", "--limit needs a positive integer"))?,
             "--json" => q.json = true,
-            flag if flag.starts_with("--") => return Err(format!("不认识的选项 {flag}；运行 shifu find help 看用法")),
+            flag if flag.starts_with("--") => return Err(crate::trf!("不认识的选项 {flag}；运行 shifu find help 看用法", "Unknown option {flag}; run shifu find help for usage")),
             word => q.words.push(word.to_lowercase()),
         }
     }
@@ -274,7 +293,7 @@ fn spotlight(roots: &Roots, q: &Query, out: &mut Vec<Found>) -> Option<String> {
         match child.try_wait() {
             Ok(Some(_)) => break,
             Ok(None) if start.elapsed() < SPOTLIGHT_TIMEOUT => thread::sleep(Duration::from_millis(50)),
-            _ => { let _ = child.kill(); let _ = child.wait(); return Some("Spotlight 超过 10 秒没有返回，已跳过".into()); }
+            _ => { let _ = child.kill(); let _ = child.wait(); return Some(crate::lang::tr("Spotlight 超过 10 秒没有返回，已跳过", "Spotlight gave no answer within 10 seconds; skipped").into()); }
         }
     }
     let text = reader.join().unwrap_or_default();
@@ -295,7 +314,7 @@ fn search(roots: &Roots, q: &Query) -> (Vec<Found>, Vec<String>) {
     for &s in &q.from {
         if s == Source::Spotlight {
             if q.words.is_empty() {
-                if q.from.len() == 1 { notes.push("Spotlight 需要至少一个关键词".into()); }
+                if q.from.len() == 1 { notes.push(crate::lang::tr("Spotlight 需要至少一个关键词", "Spotlight needs at least one keyword").into()); }
             } else if let Some(n) = spotlight(roots, q, &mut out) {
                 notes.push(n);
             }
@@ -316,16 +335,22 @@ fn iso_utc(t: i64) -> String {
     format!("{:04}-{:02}-{:02}T{:02}:{:02}:{:02}Z", tm.tm_year + 1900, tm.tm_mon + 1, tm.tm_mday, tm.tm_hour, tm.tm_min, tm.tm_sec)
 }
 
-fn local_time(t: i64) -> String {
+pub(crate) fn local_time(t: i64) -> String {
     let tm = broken_down(t, true);
     format!("{:04}-{:02}-{:02} {:02}:{:02}", tm.tm_year + 1900, tm.tm_mon + 1, tm.tm_mday, tm.tm_hour, tm.tm_min)
 }
 
+/// `t` split into calendar fields; the epoch (1970-01-01 00:00 UTC) when the C library cannot represent it.
 fn broken_down(t: i64, local: bool) -> libc::tm {
     let secs = t as libc::time_t;
-    // SAFETY: both functions fill the struct we own from a value we own.
+    // SAFETY: both functions fill the struct we own from a value we own, and return null when they cannot.
     let mut tm: libc::tm = unsafe { std::mem::zeroed() };
-    unsafe { if local { libc::localtime_r(&secs, &mut tm) } else { libc::gmtime_r(&secs, &mut tm) } };
+    let filled = unsafe { if local { libc::localtime_r(&secs, &mut tm) } else { libc::gmtime_r(&secs, &mut tm) } };
+    if filled.is_null() {
+        tm = unsafe { std::mem::zeroed() };
+        tm.tm_year = 70;
+        tm.tm_mday = 1;
+    }
     tm
 }
 
@@ -340,12 +365,12 @@ fn size(bytes: u64) -> String {
 
 pub fn run(args: &[String]) -> Res<()> {
     if matches!(args.first().map(String::as_str), Some("help" | "-h" | "--help" | "guide")) {
-        println!("{GUIDE}");
+        println!("{}", crate::lang::tr(GUIDE, GUIDE_EN));
         return Ok(());
     }
     let now = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0);
     let q = parse(args, now)?;
-    let home = PathBuf::from(std::env::var("HOME").map_err(|_| "没有 HOME 环境变量")?);
+    let home = PathBuf::from(std::env::var("HOME").map_err(|_| crate::lang::tr("没有 HOME 环境变量", "HOME is not set"))?);
     let shifu_home = std::env::var("SHIFU_HOME").ok().filter(|v| !v.is_empty()).map(PathBuf::from)
         .unwrap_or_else(|| home.join(".shifu/app"));
     let (found, notes) = search(&Roots { home, shifu_home }, &q);
@@ -357,13 +382,13 @@ pub fn run(args: &[String]) -> Res<()> {
     }
     for n in &notes { eprintln!("{n}"); }
     if shown.is_empty() {
-        println!("没有找到。可以少给一个关键词、放宽 --since，或换 --from 来源。");
+        println!("{}", crate::lang::tr("没有找到。可以少给一个关键词、放宽 --since，或换 --from 来源。", "Nothing found. Try one keyword fewer, a wider --since, or another --from source."));
         return Ok(());
     }
     for f in &shown {
         println!("{}  {:<9} {:>7}  {}", local_time(f.time), f.source.label(), size(f.bytes), f.path);
     }
-    if total > shown.len() { println!("另有 {} 个，加关键词或 --limit 看更多。", total - shown.len()); }
+    if total > shown.len() { println!("{}", crate::trf!("另有 {} 个，加关键词或 --limit 看更多。", "{} more; add keywords or raise --limit to see them.", total - shown.len())); }
     Ok(())
 }
 
@@ -395,6 +420,21 @@ mod tests {
         assert_eq!(parse_since("2026-11-21", 0).unwrap() - day, 86_400);
         assert!(parse_since("yesterday", 0).is_err());
         assert!(parse_since("2026-13-01", 0).is_err());
+    }
+
+    #[test]
+    fn since_too_far_back_is_an_error_not_an_overflow() {
+        assert!(parse_since("9223372036854775807d", 0).is_err());
+        assert!(parse_since("200000000000000000m", 0).is_err());
+        assert!(parse_since("1d", i64::MIN).is_err());
+        assert!(parse_since("-1d", 0).is_err());
+    }
+
+    #[test]
+    fn a_time_the_c_library_cannot_split_shows_as_the_epoch() {
+        assert_eq!(iso_utc(i64::MAX), "1970-01-01T00:00:00Z");
+        assert_eq!(iso_utc(0), "1970-01-01T00:00:00Z");
+        assert_eq!(iso_utc(86_400), "1970-01-02T00:00:00Z");
     }
 
     #[test]

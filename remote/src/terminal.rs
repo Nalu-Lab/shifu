@@ -1,12 +1,18 @@
 //! A remote view attaches to an existing tmux session; it never starts an agent.
 
+use crate::lang::{tr, trf};
 use portable_pty::{ChildKiller, CommandBuilder, MasterPty, PtySize, native_pty_system};
 use std::{
     fs::File,
     io::{Read, Write},
     os::fd::BorrowedFd,
+    sync::{Arc, Mutex},
+    time::Duration,
 };
 use tokio::sync::mpsc;
+
+/// Longest a write to the PTY may take before the view gives up on it.
+const WRITE_LIMIT: Duration = Duration::from_secs(10);
 
 pub struct Target {
     pub session: String,
@@ -19,7 +25,7 @@ pub enum Output {
 }
 pub struct Terminal {
     master: Box<dyn MasterPty + Send>,
-    writer: File,
+    writer: Arc<Mutex<File>>,
     killer: Box<dyn ChildKiller + Send + Sync>,
 }
 
@@ -52,17 +58,29 @@ pub fn open(target: Target) -> super::Result<(Terminal, mpsc::Receiver<Output>)>
         .spawn_command(command)
         .map_err(|e| e.to_string())?;
     drop(pair.slave);
-    let mut reader = pair.master.try_clone_reader().map_err(|e| e.to_string())?;
-    // portable-pty's take_writer() sends EOF on Drop; that can quit the original agent.
-    let fd = pair.master.as_raw_fd().ok_or("PTY 缺少文件描述符")?;
-    let writer = File::from(
-        unsafe { BorrowedFd::borrow_raw(fd) }
-            .try_clone_to_owned()
-            .map_err(|e| e.to_string())?,
-    );
+    let opened = (|| {
+        let reader = pair.master.try_clone_reader().map_err(|e| e.to_string())?;
+        // portable-pty's take_writer() sends EOF on Drop; that can quit the original agent.
+        let fd = pair.master.as_raw_fd().ok_or(tr("PTY 缺少文件描述符", "The PTY has no file descriptor"))?;
+        let writer = File::from(
+            unsafe { BorrowedFd::borrow_raw(fd) }
+                .try_clone_to_owned()
+                .map_err(|e| e.to_string())?,
+        );
+        super::Result::Ok((reader, writer))
+    })();
+    let (mut reader, writer) = match opened {
+        Ok(opened) => opened,
+        Err(error) => {
+            // Only the tmux attach client is ours to stop; reap it so it does not linger.
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(error);
+        }
+    };
     let terminal = Terminal {
         master: pair.master,
-        writer,
+        writer: Arc::new(Mutex::new(writer)),
         killer: child.clone_killer(),
     };
     let (tx, rx) = mpsc::channel(16);
@@ -83,12 +101,27 @@ pub fn open(target: Target) -> super::Result<(Terminal, mpsc::Receiver<Output>)>
     Ok((terminal, rx))
 }
 
+fn unconfirmed(e: impl std::fmt::Display) -> String {
+    trf!("输入未确认，请查看原终端后再决定是否重发：{e}", "Input not confirmed; check the terminal before sending again: {e}")
+}
+
 impl Terminal {
-    pub fn write(&mut self, data: &[u8]) -> super::Result<()> {
-        self.writer
-            .write_all(data)
-            .and_then(|_| self.writer.flush())
-            .map_err(|e| format!("输入未确认，请查看原终端后再决定是否重发：{e}"))
+    /// Writes to the PTY on the blocking pool: a terminal that stops reading (XOFF, a stuck program) must not
+    /// stall an async worker. Gives up after `WRITE_LIMIT`; dropping the terminal then ends the stuck write.
+    pub fn write(&self, data: Vec<u8>) -> impl Future<Output = super::Result<()>> + Send + 'static {
+        let writer = self.writer.clone();
+        async move {
+            let written = tokio::task::spawn_blocking(move || {
+                let mut writer = writer.lock().unwrap_or_else(|e| e.into_inner());
+                writer.write_all(&data).and_then(|_| writer.flush())
+            });
+            match tokio::time::timeout(WRITE_LIMIT, written).await {
+                Ok(Ok(Ok(()))) => Ok(()),
+                Ok(Ok(Err(e))) => Err(unconfirmed(e)),
+                Ok(Err(e)) => Err(unconfirmed(e)),
+                Err(_) => Err(tr("输入未确认（终端没有接收），请查看原终端后再决定是否重发。", "Input not confirmed (the terminal did not take it); check the terminal before sending again.").into()),
+            }
+        }
     }
     pub fn resize(&self, cols: u16, rows: u16) -> super::Result<()> {
         self.master

@@ -8,6 +8,7 @@ use shifu::agent::{self, Res};
 use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Task {
@@ -23,6 +24,15 @@ pub struct Task {
     pub created_at: u64,
     #[serde(default)]
     pub agents: Vec<String>,
+    /// Made by the setup checklist for an install or sign-in terminal (`Tasks::create_setup`), in the home folder,
+    /// not by the user for their work: the first-run guide does not count it and New Task does not start there
+    /// (#313). A task the user makes in the same folder is theirs as usual.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub setup: bool,
+    /// Its conversations do not report back by themselves when they finish work another one handed them with
+    /// `shifu tell` (#366, `shifu::report`). Off unless the person turns reports off on the team bar.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub quiet_reports: bool,
 }
 
 fn yes() -> bool {
@@ -88,6 +98,8 @@ fn unique_id(tasks: &[Task], mut now_ms: u64) -> String {
 }
 
 /// Puts every agent that is in no task into one: the project's newest task, or a new task named after the folder.
+/// A task the setup checklist made (`setup`) never takes one: a conversation started in that folder (`shifu new` in
+/// Home) is the user's work and gets a task of its own, shown with their projects (#313).
 /// With an empty `file` this is the A1 migration (one task per folder). Also repairs a `current` that points nowhere.
 pub fn adopt_orphans(mut file: TaskFile, agents: &[AgentRef], now_ms: u64) -> TaskFile {
     let mut orphans: Vec<&AgentRef> =
@@ -95,7 +107,7 @@ pub fn adopt_orphans(mut file: TaskFile, agents: &[AgentRef], now_ms: u64) -> Ta
     // Oldest first, so a folder's task is born at its oldest agent and later ones join it.
     orphans.sort_by(|a, b| (a.created_at, &a.name).cmp(&(b.created_at, &b.name)));
     for a in orphans {
-        let home = newest(file.tasks.iter().filter(|t| t.project == a.cwd)).map(|t| t.id.clone());
+        let home = newest(file.tasks.iter().filter(|t| t.project == a.cwd && !t.setup)).map(|t| t.id.clone());
         match home.and_then(|id| file.tasks.iter_mut().find(|t| t.id == id)) {
             Some(task) => task.agents.push(a.name.clone()),
             None => {
@@ -107,6 +119,7 @@ pub fn adopt_orphans(mut file: TaskFile, agents: &[AgentRef], now_ms: u64) -> Ta
                     auto_name: true,
                     created_at: a.created_at,
                     agents: vec![a.name.clone()],
+                    setup: false, quiet_reports: false,
                 });
             }
         }
@@ -208,7 +221,7 @@ pub fn new_task_with_agent(mut file: TaskFile, project: &str, agent: &str, now_m
         None => (default_name(&file, project), true),
     };
     let id = unique_id(&file.tasks, now_ms);
-    file.tasks.push(Task { id, project: project.to_string(), name, auto_name, created_at: now_secs, agents: vec![agent.to_string()] });
+    file.tasks.push(Task { id, project: project.to_string(), name, auto_name, created_at: now_secs, agents: vec![agent.to_string()], setup: false, quiet_reports: false });
     file
 }
 
@@ -286,9 +299,30 @@ fn canonical_dir(path: &str) -> Res<String> {
 }
 
 /// Every change reads, edits and writes `tasks.json` while holding the lock; commands may arrive in parallel.
+/// Starting an agent (tmux, the CLI: up to seconds) happens outside it, so loading and editing the task list never
+/// waits on a launch; `launching` counts those in flight.
 #[derive(Default)]
 pub struct Tasks {
     lock: Mutex<()>,
+    launching: AtomicUsize,
+    /// Opening a pinned role (项目经理, 每日分析, a bot): its lookup and its creation are one step.
+    pinned: Mutex<()>,
+}
+
+/// Counts a launch in flight while held.
+struct Launching<'a>(&'a AtomicUsize);
+
+impl<'a> Launching<'a> {
+    fn start(count: &'a AtomicUsize) -> Self {
+        count.fetch_add(1, Ordering::SeqCst);
+        Launching(count)
+    }
+}
+
+impl Drop for Launching<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
 }
 
 impl Tasks {
@@ -309,8 +343,9 @@ impl Tasks {
         let refs: Vec<AgentRef> =
             agents.into_iter().map(|a| AgentRef { name: a.name, cwd: a.cwd, created_at: a.created_at }).collect();
         // A record that cannot be read is not gone: only a missing file drops its name.
-        let repaired = repair_names(file.clone(), &refs, |name| matches!(agent::load(name), Ok(None)));
-        let adopted = adopt_orphans(repaired, &refs, now_ms());
+        let repaired = repair_names(file.clone(), &refs, |name| !agent::is_safe_name(name) || matches!(agent::load(name), Ok(None)));
+        // An agent being launched has a record but is not in the file until its launch finishes: not an orphan.
+        let adopted = if self.launching.load(Ordering::SeqCst) == 0 { adopt_orphans(repaired, &refs, now_ms()) } else { repaired };
         if adopted != file {
             write(cfg, &adopted)?;
         }
@@ -319,16 +354,33 @@ impl Tasks {
 
     /// New task in `project` with its first agent; becomes the current task.
     pub fn create(&self, cfg: &Config, project: &str, name: &str, kind: &str, pick: Pick) -> Res<Changed> {
-        let _held = self.guard();
+        self.create_via(cfg, project, name, |project| session::create_offered_agent(cfg, kind, project, pick.model, pick.effort))
+    }
+
+    /// `create` for the setup checklist's install or sign-in terminal: the task is marked `setup`.
+    pub fn create_setup(&self, cfg: &Config, project: &str, name: &str, kind: &str, pick: Pick) -> Res<Changed> {
+        self.create_marked(cfg, project, name, true, |project| session::create_offered_agent(cfg, kind, project, pick.model, pick.effort))
+    }
+
+    fn create_via(&self, cfg: &Config, project: &str, name: &str, launch: impl FnOnce(&str) -> Res<String>) -> Res<Changed> {
+        self.create_marked(cfg, project, name, false, launch)
+    }
+
+    fn create_marked(&self, cfg: &Config, project: &str, name: &str, setup: bool, launch: impl FnOnce(&str) -> Res<String>) -> Res<Changed> {
         let project = canonical_dir(project)?;
+        // The file lock is taken before the launch stops counting, so no `load` sees the new agent as an orphan.
+        let (agent, _held) = {
+            let _launching = Launching::start(&self.launching);
+            let agent = launch(&project)?;
+            (agent, self.guard())
+        };
         let mut file = Self::current_file(cfg)?;
-        let agent = session::create_agent(cfg, kind, &project, pick.model, pick.effort)?;
         let (name, auto_name) = match name.trim() {
             "" => (default_name(&file, &project), true),
             n => (n.to_string(), false),
         };
         let id = unique_id(&file.tasks, now_ms());
-        file.tasks.push(Task { id: id.clone(), project, name, auto_name, created_at: agent::now_secs(), agents: vec![agent.clone()] });
+        file.tasks.push(Task { id: id.clone(), project, name, auto_name, created_at: agent::now_secs(), agents: vec![agent.clone()], setup, quiet_reports: false });
         file.current = Some(id);
         write(cfg, &file)?;
         Ok(Changed { file, agent: Some(agent) })
@@ -337,6 +389,7 @@ impl Tasks {
     /// A conversation dropped on a folder that has no task yet: a new task there, named after the folder, takes it
     /// over from its old task. No new session starts.
     pub fn create_with_agent(&self, cfg: &Config, project: &str, agent: &str) -> Res<TaskFile> {
+        agent::check_name(agent)?;
         let _held = self.guard();
         let project = canonical_dir(project)?;
         let file = Self::current_file(cfg)?;
@@ -349,13 +402,47 @@ impl Tasks {
     }
 
     pub fn add_agent(&self, cfg: &Config, task_id: &str, kind: &str, pick: Pick) -> Res<Changed> {
-        let _held = self.guard();
+        self.add_agent_via(cfg, task_id, |project| session::create_offered_agent(cfg, kind, project, pick.model, pick.effort))
+    }
+
+    /// A task deleted while its new agent was starting leaves that agent without a task: the next `load` adopts it
+    /// into a task of its folder, as any orphan.
+    fn add_agent_via(&self, cfg: &Config, task_id: &str, launch: impl FnOnce(&str) -> Res<String>) -> Res<Changed> {
+        let project = {
+            let _held = self.guard();
+            let file = Self::current_file(cfg)?;
+            file.tasks.iter().find(|t| t.id == task_id).ok_or_else(|| format!("no task {task_id}"))?.project.clone()
+        };
+        let (agent, _held) = {
+            let _launching = Launching::start(&self.launching);
+            let agent = launch(&project)?;
+            (agent, self.guard())
+        };
         let mut file = Self::current_file(cfg)?;
         let task = file.tasks.iter_mut().find(|t| t.id == task_id).ok_or_else(|| format!("no task {task_id}"))?;
-        let agent = session::create_agent(cfg, kind, &task.project, pick.model, pick.effort)?;
         task.agents.push(agent.clone());
         write(cfg, &file)?;
         Ok(Changed { file, agent: Some(agent) })
+    }
+
+    /// A pinned role's task (the one whose project is `dir`): created the first time, given an agent again after it
+    /// was ended, left alone while it has one. Two opens at once give one task.
+    pub fn open_pinned(&self, cfg: &Config, dir: &str, name: &str, kind: &str, pick: Pick) -> Res<Changed> {
+        self.open_pinned_via(cfg, dir, name, |project| session::create_offered_agent(cfg, kind, project, pick.model, pick.effort))
+    }
+
+    fn open_pinned_via(&self, cfg: &Config, dir: &str, name: &str, launch: impl FnOnce(&str) -> Res<String>) -> Res<Changed> {
+        let _pinned = self.pinned.lock().unwrap_or_else(|e| e.into_inner());
+        let file = self.load(cfg)?;
+        match file.tasks.iter().find(|t| t.project == dir) {
+            // Ending it (the tab's 叉) leaves the task empty; a click on the row starts it again.
+            Some(t) if t.agents.is_empty() => {
+                let id = t.id.clone();
+                self.add_agent_via(cfg, &id, launch)
+            }
+            Some(_) => Ok(Changed { file, agent: None }),
+            None => self.create_via(cfg, dir, name, launch),
+        }
     }
 
     pub fn rename(&self, cfg: &Config, task_id: &str, name: &str) -> Res<TaskFile> {
@@ -390,7 +477,8 @@ impl Tasks {
         let file = Self::current_file(cfg)?;
         let task = file.tasks.iter().find(|t| t.id == task_id).ok_or_else(|| format!("no task {task_id}"))?;
         for name in &task.agents {
-            if agent::load(name)?.is_some() {
+            // A name no record can have (not `is_safe_name`) has nothing to end.
+            if agent::is_safe_name(name) && agent::load(name)?.is_some() {
                 session::kill_agent(name)?;
             }
         }
@@ -402,6 +490,7 @@ impl Tasks {
 
     /// Ends one agent and takes its name off its task.
     pub fn kill_agent(&self, cfg: &Config, name: &str) -> Res<TaskFile> {
+        agent::check_name(name)?;
         let _held = self.guard();
         session::kill_agent(name)?;
         let file = forget_agent(Self::current_file(cfg)?, name);
@@ -412,6 +501,7 @@ impl Tasks {
     /// Dragging an agent's tab onto another task changes only its ownership: the agent keeps running and no
     /// layout file is touched. `current` stays put, so the dock keeps showing whatever it was showing.
     pub fn move_agent(&self, cfg: &Config, name: &str, to_id: &str) -> Res<TaskFile> {
+        agent::check_name(name)?;
         let _held = self.guard();
         let file = Self::current_file(cfg)?;
         if !file.tasks.iter().any(|t| t.id == to_id) {
@@ -444,6 +534,16 @@ impl Tasks {
         write(cfg, &file)?;
         Ok(file)
     }
+
+    /// The team bar's "Reports back" switch (#366): `quiet` stops the task's conversations reporting back.
+    pub fn set_quiet_reports(&self, cfg: &Config, task_id: &str, quiet: bool) -> Res<TaskFile> {
+        let _held = self.guard();
+        let mut file = Self::current_file(cfg)?;
+        let task = file.tasks.iter_mut().find(|t| t.id == task_id).ok_or("no such task")?;
+        task.quiet_reports = quiet;
+        write(cfg, &file)?;
+        Ok(file)
+    }
 }
 
 #[cfg(test)]
@@ -462,6 +562,7 @@ mod tests {
             auto_name: true,
             created_at,
             agents: agents.iter().map(|s| s.to_string()).collect(),
+            setup: false, quiet_reports: false,
         }
     }
 
@@ -690,5 +791,91 @@ mod tests {
         // A second, unrelated drag on the repaired file still works.
         let got = move_agent_file(got, "stray", "t-3");
         assert_eq!(got.tasks[2].agents, ["r", "stray"]);
+    }
+
+    fn scratch(tag: &str) -> (Config, String) {
+        let home = std::env::temp_dir().join(format!("shifu-tasks-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&home);
+        let project = home.join("project");
+        std::fs::create_dir_all(&project).unwrap();
+        let project = project.canonicalize().unwrap().to_string_lossy().into_owned();
+        (Config { home, socket: "s".into(), shifu_bin: "shifu".into(), user_statusline: None }, project)
+    }
+
+    #[test]
+    fn a_slow_launch_does_not_hold_up_loading_or_editing_the_task_list() {
+        let (cfg, project) = scratch("slow-launch");
+        let tasks = Tasks::default();
+        let (release, held) = std::sync::mpsc::channel::<()>();
+        let (started, starts) = std::sync::mpsc::channel::<()>();
+        std::thread::scope(|threads| {
+            let (tasks, cfg, project) = (&tasks, &cfg, &project);
+            let launch = threads.spawn(move || tasks.create_via(cfg, project, "slow", move |_| {
+                started.send(()).unwrap();
+                held.recv().ok();
+                Ok("shifu-test-slow-launch".to_string())
+            }));
+            starts.recv().unwrap();
+            // tmux is still starting the agent: the window's own reads and edits answer at once.
+            let (done, finished) = std::sync::mpsc::channel();
+            threads.spawn(move || {
+                done.send(tasks.load(cfg).map(|f| f.tasks.len())).unwrap();
+            });
+            let loaded = finished.recv_timeout(std::time::Duration::from_secs(2)).expect("load waited for the launch");
+            assert_eq!(loaded, Ok(0));
+            release.send(()).unwrap();
+            let changed = launch.join().unwrap().unwrap();
+            assert_eq!(changed.agent.as_deref(), Some("shifu-test-slow-launch"));
+            let file = read(cfg).unwrap().unwrap();
+            assert_eq!(file.tasks.len(), 1);
+            assert_eq!(file.tasks[0].agents, ["shifu-test-slow-launch"]);
+        });
+        let _ = std::fs::remove_dir_all(&cfg.home);
+    }
+
+    #[test]
+    fn two_opens_of_a_pinned_role_at_once_give_one_task() {
+        let (cfg, project) = scratch("pinned");
+        let tasks = Tasks::default();
+        let launches = std::sync::atomic::AtomicUsize::new(0);
+        let launch = |_: &str| {
+            let n = launches.fetch_add(1, Ordering::SeqCst);
+            std::thread::sleep(std::time::Duration::from_millis(150));
+            Ok(format!("shifu-test-pinned-{n}"))
+        };
+        std::thread::scope(|threads| {
+            let a = threads.spawn(|| tasks.open_pinned_via(&cfg, &project, "PM", launch));
+            let b = threads.spawn(|| tasks.open_pinned_via(&cfg, &project, "PM", launch));
+            a.join().unwrap().unwrap();
+            b.join().unwrap().unwrap();
+        });
+        let file = read(&cfg).unwrap().unwrap();
+        assert_eq!(file.tasks.iter().filter(|t| t.project == project).count(), 1, "{:?}", file.tasks);
+        let _ = std::fs::remove_dir_all(&cfg.home);
+    }
+
+    #[test]
+    fn a_conversation_started_where_setup_made_a_task_gets_a_personal_task() {
+        let install = Task { setup: true, quiet_reports: false, ..task("t-1", "/Users/me", 1, &["terminal-install"]) };
+        let file = TaskFile { current: Some("t-1".into()), tasks: vec![install.clone()], ..Default::default() };
+        let got = adopt_orphans(file, &[aref("codex-a", "/Users/me", 5), aref("codex-b", "/Users/me", 6)], 9);
+        assert_eq!(got.tasks[0], install, "the setup task takes no conversation");
+        assert_eq!(got.tasks.len(), 2);
+        let own = &got.tasks[1];
+        assert_eq!((own.project.as_str(), own.setup, own.agents.as_slice()), ("/Users/me", false, &["codex-a".to_string(), "codex-b".to_string()][..]));
+    }
+
+    #[test]
+    fn a_setup_terminal_s_task_is_marked_and_the_user_s_own_in_the_same_folder_is_not() {
+        let (cfg, project) = scratch("setup");
+        let tasks = Tasks::default();
+        tasks.create_marked(&cfg, &project, "Install Codex", true, |_| Ok("shifu-test-setup".to_string())).unwrap();
+        tasks.create_via(&cfg, &project, "", |_| Ok("shifu-test-own".to_string())).unwrap();
+        let file = read(&cfg).unwrap().unwrap();
+        assert_eq!(file.tasks.iter().map(|t| t.setup).collect::<Vec<_>>(), [true, false]);
+        // Only a setup task carries the field, so files read by older builds look as before.
+        let text = std::fs::read_to_string(cfg.home.join("tasks.json")).unwrap();
+        assert_eq!(text.matches("\"setup\"").count(), 1, "{text}");
+        let _ = std::fs::remove_dir_all(&cfg.home);
     }
 }

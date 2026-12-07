@@ -10,14 +10,18 @@ const USAGE: &str = "shifu — 多 agent 终端工作台
                                --focus 建好后切到它
   shifu ls                     列出所有 agent
   shifu agents [--json]        这台 Mac 上找到哪些 Agent CLI、是否登录、怎么回报状态（含 agents.json 里自己加的）
+  shifu added [--context] [--json]  查看 Shifu 加入的配置、启动参数和会话说明
   shifu jump                   跳到最急的在等你的 agent（先批准，再提问，再做完的）
   shifu status [--json]        Shifu 应用里每个对话在干什么、等了多久、在等什么、最后一句
   shifu tell <对话> [--from 谁] <话>
                                往停着的对话发消息；加 --queue --id <ID> 可向原会话排队追加
+                               从另一个对话发出时，那件事做完会自动把结果发回给你
+  shifu sign … / shifu signs   记录、查看任务签字
   shifu ask <对话> [--wait 秒] <问题>
                                问另一个对话并等它用 shifu reply 回答；等不到时答复自动送回你的对话
   shifu reply <提问编号> <答复>   回答别的对话用 shifu ask 问你的问题
   shifu read <对话> [行数]       看另一个对话最近显示的内容，不用去屏幕上打开它
+  shifu record [任务]           一个任务里各对话互相交代、提问、回答和签字的记录，按时间排
   shifu inbox <对话> [消息ID] [--cancel]
                                查看追加消息回执，或取消尚未送入的消息
   shifu stepfun                用 Step Plan 订阅开始或继续 StepFun 会话
@@ -29,52 +33,120 @@ const USAGE: &str = "shifu — 多 agent 终端工作台
   shifu computer help          看窗口、点击、输入（macOS，不依赖 Orca）
   shifu find help              按用户的描述找本机文件：拖进 Shifu 的、微信收到的、下载的、Spotlight
   shifu browser help           浏览器 DOM、标签页、截图（Playwright）
+  shifu node help              没有 Node.js 时，Shifu 自己下载一份（装 npm 类 Agent 和浏览器用）
   shifu web help               多个 Agent 并行查网页：按本机内存限额、排队、用完释放
   shifu remote help            从手机连接桌面应用里的现有会话
 
 快捷键（在 Shifu 的 tmux 里，先按 Ctrl-b）:
   j  跳到等你的 agent    s  光标回侧栏    n  新建 agent";
 
+
+const USAGE_EN: &str = "shifu — a terminal workbench for many agents
+
+usage:
+  shifu                        open the workbench (creates a session if there is none)
+  shifu new <agent> [dir] [-- extra args...]
+                               start an agent: claude, codex or any command name
+                               --focus switch to it once it is up
+  shifu ls                     list all agents
+  shifu agents [--json]        which agent CLIs this Mac has, whether they are logged in, how they report status (including your own in agents.json)
+  shifu added [--context] [--json]  show what Shifu adds to agent launches and conversations
+  shifu jump                   jump to the most urgent agent waiting for you (approvals, then questions, then finished ones)
+  shifu status [--json]        what each conversation in the Shifu app is doing, how long it has waited, what for, its last line
+  shifu tell <conversation> [--from who] <message>
+                               send a message to a conversation that has stopped; add --queue --id <ID> to queue it for that session
+                               sent from another conversation, the work comes back to you when it is done
+  shifu sign … / shifu signs   record and list task sign-offs
+  shifu ask <conversation> [--wait seconds] <question>
+                               ask another conversation and wait for its shifu reply; if it comes late, the answer is sent to your conversation
+  shifu reply <question id> <answer>
+                               answer a question another conversation asked you with shifu ask
+  shifu read <conversation> [lines]
+                               see what another conversation showed lately, without opening it on screen
+  shifu record [task]          what a task's conversations told, asked, answered and signed, in time order
+  shifu inbox <conversation> [message id] [--cancel]
+                               see receipts of queued messages, or cancel one not yet delivered
+  shifu stepfun                start or continue a StepFun session with the Step Plan subscription
+  shifu qwen                   start or continue a Qwen Code session with the Bailian Token Plan
+  shifu resume <conversation>  resume a desktop session whose process has exited
+  shifu workspace help         Git workspaces, warnings about parallel collisions, the merge step and the read-only cleanup plan
+  shifu help                   show this
+  shifu version                this CLI's source fingerprint, which the desktop app uses to check the two match
+  shifu computer help          see windows, click, type (macOS, no Orca needed)
+  shifu find help              find files on this Mac from the user's description: dropped into Shifu, received in WeChat, downloaded, Spotlight
+  shifu browser help           browser DOM, tabs, screenshots (Playwright)
+  shifu node help              without Node.js, Shifu downloads its own (for npm-based agents and the browser)
+  shifu web help               web lookups for many agents in parallel: within this Mac's memory limit, queued, released when done
+  shifu remote help            connect from a phone to existing sessions in the desktop app
+
+Shortcuts (in Shifu's tmux, press Ctrl-b first):
+  j  jump to a waiting agent    s  cursor back to the sidebar    n  new agent";
+
 /// Restore an exited desktop agent without restarting the application or another live pane.
 fn cmd_resume(args: &[String]) -> Result<(), String> {
-    let name = args.first().ok_or("用法：shifu resume <对话名>")?;
-    let var = |k: &str| std::env::var(k).ok().filter(|v| !v.is_empty());
-    let user_home = var("HOME").unwrap_or_default();
-    let cfg = shifu::app_session::Config {
-        home: var("SHIFU_HOME").map(Into::into).unwrap_or_else(|| std::path::Path::new(&user_home).join(".shifu/app")),
-        socket: var("SHIFU_SOCKET").unwrap_or_else(|| "shifu-app".into()),
-        // This CLI itself runs, so it stands in for the app's bundled copy when nothing is set.
-        shifu_bin: shifu::clis::resolve_shifu(
-            var("SHIFU_APP_SHIFU").as_deref(),
-            std::env::current_exe().ok().as_deref(),
-            &user_home,
-            &var("PATH").unwrap_or_default(),
-        )
-        .unwrap_or_else(|| "shifu".into()),
-        user_statusline: shifu::app_statusline::user_command_from_file(&std::path::Path::new(&user_home).join(".claude/settings.json")),
-    };
+    let name = args.first().ok_or(shifu::lang::tr("用法：shifu resume <对话名>", "usage: shifu resume <conversation>"))?;
+    let cfg = shifu::app_session::cli_config();
     shifu::app_session::resume_agent(&cfg, name)
 }
 
 /// 会建、改或发东西的子命令：第一个参数是 -h/--help 时只打印用法，不能把它当成对话名或 agent 名。
 fn subcommand_usage(cmd: &str) -> Option<&'static str> {
     Some(match cmd {
-        "new" => commands::NEW_USAGE,
-        "tell" => "用法: shifu tell <对话名或话题里的几个字> [--from 谁] <要说的话>\n  加 --queue --id <ID> [--expires-at 秒] [--stop-file 路径] 可向原会话排队追加",
-        "resume" => "用法: shifu resume <对话名>\n  恢复进程已退出的桌面会话",
-        "inbox" => "用法: shifu inbox <对话名> [消息ID] [--cancel]",
-        "act" => "用法: shifu act jump|right|below|own|even|finder|resume|close <名字> [页]",
-        "status" => "用法: shifu status [--json]",
-        "ask" => "用法: shifu ask <对话> [--wait 秒] <问题>",
-        "reply" => "用法: shifu reply <提问编号> <答复>",
-        "read" => "用法: shifu read <对话> [行数]",
-        "agents" => shifu::clis::AGENTS_USAGE,
+        "new" => shifu::lang::tr(commands::NEW_USAGE, commands::NEW_USAGE_EN),
+        "tell" => shifu::lang::tr(
+            "用法: shifu tell <对话名或话题里的几个字> [--from 谁] <要说的话>\n  加 --queue --id <ID> [--expires-at 秒] [--stop-file 路径] 可向原会话排队追加",
+            "usage: shifu tell <conversation name or words from its topic> [--from who] <message>\n  add --queue --id <ID> [--expires-at seconds] [--stop-file path] to queue it for that session",
+        ),
+        "resume" => shifu::lang::tr("用法: shifu resume <对话名>\n  恢复进程已退出的桌面会话", "usage: shifu resume <conversation>\n  resume a desktop session whose process has exited"),
+        "inbox" => shifu::lang::tr("用法: shifu inbox <对话名> [消息ID] [--cancel]", "usage: shifu inbox <conversation> [message id] [--cancel]"),
+        "act" => shifu::lang::tr("用法: shifu act jump|right|below|own|even|finder|resume|close <名字> [页]", "usage: shifu act jump|right|below|own|even|finder|resume|close <name> [page]"),
+        "sign" | "signs" => shifu::sign::usage(),
+        "status" => shifu::lang::tr("用法: shifu status [--json]", "usage: shifu status [--json]"),
+        "ask" => shifu::lang::tr("用法: shifu ask <对话> [--wait 秒] <问题>", "usage: shifu ask <conversation> [--wait seconds] <question>"),
+        "reply" => shifu::lang::tr("用法: shifu reply <提问编号> <答复>", "usage: shifu reply <question id> <answer>"),
+        "read" => shifu::lang::tr("用法: shifu read <对话> [行数]", "usage: shifu read <conversation> [lines]"),
+        "record" => shifu::record::usage(),
+        "agents" => shifu::lang::tr(shifu::clis::AGENTS_USAGE, shifu::clis::AGENTS_USAGE_EN),
         _ => return None,
     })
 }
 
 fn wants_help(args: &[String]) -> bool {
     matches!(args.get(1).map(String::as_str), Some("-h" | "--help"))
+}
+
+/// Commands that work on the desktop app's conversations and settings. They choose its home before anything else,
+/// in particular before any text is put into a language: `shifu::lang` decides once, from the home in effect, so
+/// the app's own language choice counts.
+const APP_COMMANDS: [&str; 11] = ["added", "agents", "status", "tell", "resume", "inbox", "ask", "reply", "read", "record", "remote"];
+
+/// Picks the home for this run, once, at the real entry point (it sets environment variables, which is only safe
+/// while the process is single-threaded; `dispatch` itself never does, so tests can call it). App commands use the
+/// desktop app's home. `computer` uses it only where the app has been set up (`app_installed`): its foreground policy lives in that
+/// home's settings.json, and a CLI-only install keeps `~/.shifu/settings.json`, as docs/COMPUTER-USE.md says.
+fn choose_home(args: &[String]) {
+    let Some(cmd) = args.first().map(String::as_str) else { return };
+    // Files only the desktop app writes into its home when it starts (its permissions choice in settings.json, the
+    // Mac's language), not the folder: the CLI itself can create `~/.shifu/app` and its subfolders (`shifu ask`).
+    let app_installed = || {
+        let app = std::path::Path::new(&std::env::var_os("HOME").unwrap_or_default()).join(".shifu/app");
+        app.join("settings.json").is_file() || app.join(shifu::lang::SYSTEM_LANGUAGE_FILE).is_file()
+    };
+    if matches!(cmd, "sign" | "signs") && std::env::var_os("SHIFU_HOME").is_none_or(|home| home.is_empty()) {
+        let workbench = std::path::PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join(".shifu");
+        if shifu::sign::caller_in_workbench(&workbench) {
+            // SAFETY: at CLI startup only this thread reads the environment. The probe’s pipe readers
+            // only drain already-open file descriptors.
+            unsafe {
+                std::env::set_var("SHIFU_HOME", workbench);
+                std::env::set_var("SHIFU_SOCKET", "shifu");
+            }
+            return;
+        }
+    }
+    if matches!(cmd, "sign" | "signs") || APP_COMMANDS.contains(&cmd) || (cmd == "computer" && app_installed()) {
+        bridge::default_to_app();
+    }
 }
 
 fn dispatch(args: &[String]) -> Result<(), String> {
@@ -85,14 +157,15 @@ fn dispatch(args: &[String]) -> Result<(), String> {
     match args.first().map(String::as_str) {
         None => commands::cmd_open(),
         Some("new") => commands::cmd_new(&args[1..]),
+        Some("added") => shifu::added::run(&args[1..]),
         Some("ls") => commands::cmd_ls(),
         Some("agents") => {
-            bridge::default_to_app();
             shifu::clis::cmd_agents(&args[1..])
         }
         Some("jump") => commands::cmd_jump(),
         Some("computer") => computer::run(&args[1..]),
         Some("browser") => shifu::browser::run(&args[1..]),
+        Some("node") => shifu::node_runtime::run(&args[1..]),
         Some("find") => shifu::find::run(&args[1..]),
         Some("web") => shifu::web::run(&args[1..]),
         Some("remote") => shifu::remote::run(&args[1..]),
@@ -101,44 +174,40 @@ fn dispatch(args: &[String]) -> Result<(), String> {
         Some("workspace") => shifu::workspace::run(&args[1..]),
         Some("tally") => commands::cmd_tally(),
         Some("act") => commands::cmd_act(&args[1..]),
+        Some("sign") => shifu::sign::cmd_sign(&args[1..]),
+        Some("signs") => shifu::sign::cmd_signs(&args[1..]),
         Some("status") => {
-            bridge::default_to_app();
             bridge::cmd_status(&args[1..])
         }
         Some("tell") => {
-            bridge::default_to_app();
             bridge::cmd_tell(&args[1..])
         }
         Some("resume") => {
-            bridge::default_to_app();
             cmd_resume(&args[1..])
         }
         Some("inbox") => {
-            bridge::default_to_app();
             bridge::cmd_inbox(&args[1..])
         }
         Some("ask") => {
-            bridge::default_to_app();
             bridge::cmd_ask(&args[1..])
         }
         Some("reply") => {
-            bridge::default_to_app();
             bridge::cmd_reply(&args[1..])
         }
         Some("read") => {
-            bridge::default_to_app();
             bridge::cmd_read(&args[1..])
         }
+        Some("record") => shifu::record::cmd_record(&args[1..]),
         Some("sidebar") => sidebar::run(),
         Some("version") => {
             println!("{}", shifu::SOURCE);
             Ok(())
         }
         Some("help" | "-h" | "--help") => {
-            println!("{USAGE}");
+            println!("{}", shifu::lang::tr(USAGE, USAGE_EN));
             Ok(())
         }
-        Some(other) => Err(format!("不认识的命令 {other:?}。运行 shifu help 看用法。")),
+        Some(other) => Err(shifu::trf!("不认识的命令 {other:?}。运行 shifu help 看用法。", "Unknown command {other:?}. Run shifu help for usage.")),
     }
 }
 
@@ -152,7 +221,7 @@ mod tests {
 
     #[test]
     fn help_flag_is_usage_for_commands_that_create_or_send() {
-        for cmd in ["new", "tell", "resume", "inbox", "act", "status", "ask", "reply", "read", "agents"] {
+        for cmd in ["new", "tell", "resume", "inbox", "act", "status", "ask", "reply", "read", "record", "agents"] {
             assert!(subcommand_usage(cmd).is_some(), "{cmd}");
             assert!(wants_help(&s(&[cmd, "--help"])));
             assert!(wants_help(&s(&[cmd, "-h"])));
@@ -163,7 +232,7 @@ mod tests {
 
     #[test]
     fn help_dispatch_does_not_touch_sessions() {
-        for cmd in ["new", "tell", "resume", "inbox", "act", "status", "ask", "reply", "read", "agents"] {
+        for cmd in ["new", "tell", "resume", "inbox", "act", "status", "ask", "reply", "read", "record", "agents"] {
             assert_eq!(dispatch(&s(&[cmd, "--help"])), Ok(()), "{cmd}");
         }
     }
@@ -176,6 +245,7 @@ fn main() -> ExitCode {
         hook::run(args.get(1).map(String::as_str).unwrap_or(""), args.get(2).map(String::as_str).unwrap_or(""));
         return ExitCode::SUCCESS;
     }
+    choose_home(&args);
     match dispatch(&args) {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {

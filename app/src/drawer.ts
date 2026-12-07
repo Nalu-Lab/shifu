@@ -1,0 +1,147 @@
+/** One window per task (#369): another conversation of the task on screen opens in this drawer over the lead's
+ *  window, not in a tab of its own. It holds the conversation's real terminal (the same panel a tab holds, so an
+ *  approval or a question is answered on the agent's own screen), with "Open as tab" and "Close". One at a time.
+ *  Opened to answer something, it closes by itself once that conversation no longer needs the person. */
+import type { GroupPanelPartInitParameters } from "dockview";
+import { type AgentView, agentLabel, displayKey, needsYou, statusLine } from "./format";
+import { tr } from "./i18n";
+import { TerminalPanel } from "./terminal";
+
+export interface DrawerHooks {
+  find(name: string): AgentView | undefined;
+  /** The conversations of the task on screen; the drawer closes when its own is no longer one of them. */
+  taskAgents(): readonly string[];
+  /** Move it to a tab of its own. */
+  openAsTab(name: string): void;
+  /** It was opened by the person (as a click on its row is): resume an ended one, mark a reply seen. */
+  opened(name: string): void;
+  /** It opened or closed. */
+  changed(): void;
+  /** It closed while the person was typing in it: give the keyboard back to the window under it. */
+  restoreFocus(): void;
+}
+
+/** How long a drawer opened to answer stays after its conversation stopped needing the person, so the answer is
+ *  seen going in. */
+export const ANSWERED_CLOSE_MS = 1200;
+
+function el<K extends keyof HTMLElementTagNameMap>(tag: K, className: string, text = ""): HTMLElementTagNameMap[K] {
+  const node = document.createElement(tag);
+  node.className = className;
+  node.textContent = text;
+  return node;
+}
+
+export class AgentDrawer {
+  readonly element = el("div", "agent-drawer");
+  private readonly head = el("div", "agent-drawer-head");
+  private readonly dot = el("span", "dot");
+  private readonly name = el("span", "agent-drawer-name");
+  private readonly state = el("span", "agent-drawer-state");
+  private readonly body = el("div", "agent-drawer-body");
+  private panel: TerminalPanel | null = null;
+  private agent: string | null = null;
+  /** Opened by "Answer": it closes by itself once the conversation stops needing the person. */
+  private answering = false;
+  private closeTimer: number | undefined;
+
+  constructor(private readonly hooks: DrawerHooks) {
+    this.element.hidden = true;
+    this.element.setAttribute("role", "dialog");
+    const asTab = el("button", "agent-drawer-tab", tr("在标签页打开", "Open as tab"));
+    asTab.type = "button";
+    asTab.addEventListener("click", () => {
+      const name = this.agent;
+      if (!name) return;
+      this.close();
+      this.hooks.openAsTab(name);
+    });
+    const close = el("button", "agent-drawer-close", "×");
+    close.type = "button";
+    close.title = tr("关上（对话照常运行）", "Close (the conversation keeps running)");
+    close.setAttribute("aria-label", tr("关上", "Close"));
+    close.addEventListener("click", () => this.close());
+    this.head.append(this.dot, this.name, this.state, asTab, close);
+    this.element.append(this.head, this.body);
+  }
+
+  /** The conversation in the drawer, if it is open. */
+  get showing(): string | null {
+    return this.agent;
+  }
+
+  /** Shows `name` in the drawer, replacing whatever was there. `answer`: opened to answer what it waits for. */
+  show(name: string, answer = false): void {
+    if (this.agent === name) {
+      // Chosen again: a close already on its way after an answer stays on its way.
+      this.answering ||= answer;
+      this.panel?.focus();
+      this.render();
+      return;
+    }
+    this.close(false);
+    this.agent = name;
+    this.answering = answer;
+    const panel = TerminalPanel.create(name);
+    this.panel = panel;
+    this.body.append(panel.element);
+    this.element.hidden = false;
+    const noop = () => ({ dispose: () => {} });
+    // The panel is dockview's; here it stands alone: always shown and active, in no group.
+    panel.init({
+      params: { agent: name },
+      api: { id: name, group: undefined, isVisible: true, isActive: true, onDidGroupChange: noop, onDidActiveChange: noop },
+    } as unknown as GroupPanelPartInitParameters);
+    this.render();
+    this.hooks.opened(name);
+    this.hooks.changed();
+    requestAnimationFrame(() => {
+      if (this.panel === panel) panel.focus();
+    });
+  }
+
+  /** Brings the head up to date, and closes the drawer when its conversation left the task on screen, or was opened
+   *  to answer and no longer needs the person. Cheap: called on every change. */
+  render(): void {
+    const name = this.agent;
+    if (!name) return;
+    const agent = this.hooks.find(name);
+    if (!agent || !this.hooks.taskAgents().includes(name)) {
+      this.close();
+      return;
+    }
+    const now = Math.floor(Date.now() / 1000);
+    this.dot.className = `dot s-${displayKey(agent, now)}`;
+    this.name.textContent = agentLabel(agent);
+    this.state.textContent = statusLine(agent, now);
+    this.element.setAttribute("aria-label", agentLabel(agent));
+    if (this.answering && !needsYou(agent) && this.closeTimer === undefined) {
+      this.closeTimer = window.setTimeout(() => {
+        this.closeTimer = undefined;
+        const still = this.agent && this.hooks.find(this.agent);
+        if (this.agent === name && this.answering && still && !needsYou(still)) this.close();
+      }, ANSWERED_CLOSE_MS);
+    } else if (this.answering && needsYou(agent) && this.closeTimer !== undefined) {
+      // It asks again (the next approval): stay.
+      window.clearTimeout(this.closeTimer);
+      this.closeTimer = undefined;
+    }
+  }
+
+  /** `restore`: when the keyboard was in the drawer, it goes back to the window under it. */
+  close(restore = true): void {
+    window.clearTimeout(this.closeTimer);
+    this.closeTimer = undefined;
+    if (!this.agent) return;
+    const hadFocus = this.element.contains(document.activeElement);
+    // Parked like a closed tab's (terminal.ts `dispose`): "Open as tab" picks the same screen up again.
+    this.panel?.dispose();
+    this.panel?.element.remove();
+    this.panel = null;
+    this.agent = null;
+    this.answering = false;
+    this.element.hidden = true;
+    this.hooks.changed();
+    if (restore && hadFocus) this.hooks.restoreFocus();
+  }
+}

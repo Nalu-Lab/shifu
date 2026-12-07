@@ -1,6 +1,6 @@
 # 轻量后台托管
 
-[回到 Shifu](../README.md) · [English](#english)
+[回到 Shifu](../README.zh-CN.md) · [English](#english)
 
 让主控在你离开后查看一至两个现有 Codex 会话的完整回复和必要交付文件，在已批准目标内安排下一步，到期结束。入口是源码中的 `scripts/autopilot.py`，需要 Python 3.9+、已安装的 Shifu CLI 和已登录的 Codex CLI，不另装 Python 依赖。预发布包的 scripts/ 目录也提供该入口，桌面版没有新增托管按钮。
 

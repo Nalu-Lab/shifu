@@ -1,11 +1,22 @@
-import { resourcesGet } from "./api";
+import { agentCloseIdle, resourcesGet } from "./api";
 import { tr } from "./i18n";
-import { agentLabel } from "./format";
+import { type AgentView, agentLabel } from "./format";
 import { findAgent, getTasks, reportError } from "./store";
+import { whileShown } from "./visibility";
+
+/** One live conversation's process tree (the agent plus what it started). */
+export interface AgentMem {
+  name: string;
+  bytes: number;
+  processes: number;
+  cpu: number;
+  /** Can be closed now and resumed into the same conversation later (`app_session::resumable_later`). */
+  resumable: boolean;
+}
 
 /** Mirrors `Resources` in app/src-tauri/src/resources.rs. */
 export interface Resources {
-  agents: { name: string; bytes: number; processes: number; cpu: number }[];
+  agents: AgentMem[];
   shifu: { app: number; web: number; tmux: number; cpu: number };
   /** Terminals in Shifu's tmux that no agent owns. */
   strays: { session: string; bytes: number; cpu: number }[];
@@ -13,9 +24,21 @@ export interface Resources {
   host_used_percent: number;
   /** 1 normal, 2 warning, 4 critical: the kernel's own judgement. */
   pressure: number;
+  swap_used: number;
+  swap_total: number;
+  /** Pressure just reached warning: send the one notification (`WarnGate` in src/memory.rs). */
+  warn: boolean;
 }
 
 const REFRESH_MS = 5000;
+/** While the window is hidden: still often enough for the low-memory warning and for sleep. */
+const HIDDEN_REFRESH_MS = 60_000;
+/** How often Shifu looks for conversations to put to sleep. */
+const SLEEP_EVERY_MS = 60_000;
+
+/** The low-memory notification's key in the notification path; no conversation can have this name, so a click on
+ *  it opens this list instead of a conversation. */
+export const MEMORY_NOTICE = "@memory";
 
 /** Binary units, as Activity Monitor counts them: 1.5 GB, 480 MB; four-digit MB read as GB. */
 export function formatBytes(bytes: number): string {
@@ -34,9 +57,211 @@ export function summary(r: Resources): string {
   return tr(`${n} 个对话 · ${formatBytes(total)}`, `${n} conversation${n === 1 ? "" : "s"} · ${formatBytes(total)}`);
 }
 
+/** The latest figures, for the sidebar's hover text. */
+let latest: Resources | null = null;
+
+/** "512 MB" for a live conversation, `null` when it is not measured (exited, or before the first refresh). */
+export function agentMemory(name: string): string | null {
+  const a = latest?.agents.find((x) => x.name === name);
+  return a ? formatBytes(a.bytes) : null;
+}
+
+/** Shown next to the Mac's share at warning and critical; nothing while memory is normal. */
+export function pressureWord(pressure: number): string {
+  if (pressure >= 4) return tr("内存告急", "Memory critical");
+  if (pressure >= 2) return tr("内存紧张", "Memory tight");
+  return "";
+}
+
+export function hostHint(r: Resources): string {
+  const base = tr(`本机 ${formatBytes(r.host_total)} 内存用了 ${r.host_used_percent}%`, `${r.host_used_percent}% of this Mac's ${formatBytes(r.host_total)} memory in use`);
+  const swap = r.swap_total > 0 ? tr(`，交换 ${formatBytes(r.swap_used)} / ${formatBytes(r.swap_total)}`, `, swap ${formatBytes(r.swap_used)} of ${formatBytes(r.swap_total)}`) : "";
+  const word = pressureWord(r.pressure);
+  return word ? `${word}${tr("：", ": ")}${base}${swap}` : `${base}${swap}`;
+}
+
+type Named = (name: string) =>
+  | Pick<AgentView, "name" | "label" | "title" | "status" | "status_since" | "exited" | "rev" | "session_id" | "turn_done" | "pending_questions">
+  | undefined;
+
+const nameOf = (find: Named, name: string): string => {
+  const agent = find(name);
+  return agent ? agentLabel(agent) : name;
+};
+
+/** The one notification when memory gets tight: the three biggest conversations, and where to look further (a click
+ *  opens the process monitor). It promises nothing about closing: not every conversation reopens as it was. */
+export function warningNotice(r: Resources, find: Named): { title: string; body: string } {
+  const top = r.agents.slice(0, 3).map((a) => `${nameOf(find, a.name)} ${formatBytes(a.bytes)}`).join(tr("、", ", "));
+  const title = r.pressure >= 4 ? tr("Mac 内存告急", "Mac memory is critical") : tr("Mac 内存紧张", "Mac memory is getting tight");
+  const body = top
+    ? tr(`最占内存：${top}。点这条通知打开进程监控，看每个对话占多少。`, `Biggest: ${top}. Click to open Process Monitor and see what each conversation uses.`)
+    : tr("点这条通知打开进程监控，看每个对话占多少。", "Click to open Process Monitor and see what each conversation uses.");
+  return { title, body };
+}
+
+/** Whether `agent` waits on a reply to a turn the new hook saw finish (`turn_done`; a record from before it, or one
+ *  with a question tool open, has none) and no Codex question tool of its is open. */
+const finished = (agent: ReturnType<Named>): boolean =>
+  !!agent && !agent.exited && agent.status === "needs_reply" && agent.turn_done === true && !agent.pending_questions?.length;
+
+/** Conversations that may be closed to free memory: finished (see above), resumable by their saved session id so
+ *  reopening picks up exactly that conversation, and not on screen in any pane. Biggest first. */
+export function idleToClose(r: Resources, find: Named, visible: ReadonlySet<string>): AgentMem[] {
+  return r.agents.filter((a) => a.resumable && !visible.has(a.name) && finished(find(a.name)));
+}
+
+/** How long a finished conversation waits before Shifu puts it to sleep (#361), in hours; 0 is never. */
+export const SLEEP_CHOICES = [0, 1, 4, 24] as const;
+export const SLEEP_DEFAULT = 4;
+const SLEEP_KEY = "shifu.sleepAfterHours";
+
+export function loadSleepAfter(store: Pick<Storage, "getItem"> | undefined = globalThis.localStorage): number {
+  let text: string | null = null;
+  try { text = store?.getItem(SLEEP_KEY) ?? null; } catch { /* storage unavailable: the default */ }
+  const saved = Number(text);
+  return text !== null && (SLEEP_CHOICES as readonly number[]).includes(saved) ? saved : SLEEP_DEFAULT;
+}
+
+export function sleepChoiceLabel(hours: number): string {
+  if (hours === 0) return tr("从不", "Never");
+  return tr(`${hours} 小时`, `${hours} hour${hours === 1 ? "" : "s"}`);
+}
+
+/** The conversations to put to sleep now: those `idleToClose` offers whose finished turn is at least `afterHours`
+ *  old, leaving out each one already refused at its present revision (`refused`). */
+export function toSleep(r: Resources, find: Named, visible: ReadonlySet<string>, nowSecs: number, afterHours: number,
+  refused: ReadonlyMap<string, number> = new Map()): AgentMem[] {
+  if (afterHours <= 0) return [];
+  return idleToClose(r, find, visible).filter((a) => {
+    const agent = find(a.name);
+    return !!agent && nowSecs - agent.status_since >= afterHours * 3600 && refused.get(a.name) !== (agent.rev ?? 0);
+  });
+}
+
+/** A conversation as the user saw it when asked to confirm; mirrors `app_session::Seen` plus what is shown. */
+export interface Frozen {
+  name: string;
+  session_id: string;
+  rev: number;
+  label: string;
+  bytes: number;
+}
+
+/** What the backend is told: close this conversation only while its record is still this revision. */
+export interface SeenAgent {
+  name: string;
+  session_id: string;
+  rev: number;
+  /** Shifu's own sleep, not the person's click: the backend also keeps one whose programs serve on a port. */
+  sleep?: boolean;
+}
+
+/** The offer as it stands at the first click: from then on the confirmation shows and closes only these. */
+export function freeze(candidates: readonly AgentMem[], find: Named): Frozen[] {
+  return candidates.flatMap((a) => {
+    const agent = find(a.name);
+    if (!agent?.session_id) return [];
+    return [{ name: a.name, session_id: agent.session_id, rev: agent.rev ?? 0, label: agentLabel(agent), bytes: a.bytes }];
+  });
+}
+
+/** The frozen conversations still exactly as seen (same conversation and revision, still finished, not on screen)
+ *  are kept; the others are skipped and named. */
+export function recheck(frozen: readonly Frozen[], find: Named, visible: ReadonlySet<string>): { keep: SeenAgent[]; skipped: string[] } {
+  const keep: SeenAgent[] = [];
+  const skipped: string[] = [];
+  for (const f of frozen) {
+    const agent = find(f.name);
+    const same = !!agent && agent.session_id === f.session_id && agent.rev === f.rev && finished(agent) && !visible.has(f.name);
+    if (same) keep.push({ name: f.name, session_id: f.session_id, rev: f.rev });
+    else skipped.push(f.name);
+  }
+  return { keep, skipped };
+}
+
+/** Closes the frozen conversations one after another. Each is checked right before its turn against what is on
+ *  screen then and its latest record, and the backend checks it again at every step; what was left open is named
+ *  with why ("changed", or the backend's reason). */
+export async function closeEach(
+  frozen: readonly Frozen[],
+  find: Named,
+  visible: () => ReadonlySet<string>,
+  close: (seen: SeenAgent) => Promise<void>,
+): Promise<{ closed: string[]; left: { name: string; why: string }[] }> {
+  const closed: string[] = [];
+  const left: { name: string; why: string }[] = [];
+  for (const f of frozen) {
+    const { keep } = recheck([f], find, visible());
+    if (keep.length === 0) {
+      left.push({ name: f.name, why: "changed" });
+      continue;
+    }
+    try {
+      await close(keep[0]);
+      closed.push(f.name);
+    } catch (e) {
+      left.push({ name: f.name, why: String(e) });
+    }
+  }
+  return { closed, left };
+}
+
+/** Passes the conversations on screen to `send` (the backend's set, `app_session::set_on_screen`) each time the
+ *  set changes, sorted; a close in flight checks that set before every signal and stops for one on screen. */
+export function onScreenReporter(send: (names: string[]) => void): (names: readonly string[]) => void {
+  let last: string | null = null;
+  return (names) => {
+    const sorted = [...new Set(names)].sort();
+    const key = JSON.stringify(sorted);
+    if (key === last) return;
+    last = key;
+    send(sorted);
+  };
+}
+
+/** Every fetch of the figures goes through here, the poll and the one after closing alike, so the one low-memory
+ *  warning the backend hands out (`warn`) is always delivered. Fetches may overlap (a slow poll, then the refresh
+ *  after a close): an answer is shown only when no fetch started after it has been shown already, so older figures
+ *  never replace newer ones. */
+export class ResourceFeed {
+  latest: Resources | null = null;
+  /** Fetches started so far; each takes the next number. */
+  private started = 0;
+  /** The number of the fetch whose answer is shown. */
+  private shown = 0;
+
+  constructor(
+    private readonly fetch: () => Promise<Resources>,
+    private readonly update: (r: Resources) => void,
+    private readonly notify: (title: string, body: string) => void,
+    private readonly find: Named,
+  ) {}
+
+  async refresh(): Promise<void> {
+    const mine = ++this.started;
+    const r = await this.fetch();
+    // The warning is handed out once, to whichever fetch asked: deliver it even when the figures came too late.
+    if (r.warn) {
+      const n = warningNotice(r, this.find);
+      this.notify(n.title, n.body);
+    }
+    if (mine < this.shown) return;
+    this.shown = mine;
+    this.latest = r;
+    this.update(r);
+  }
+}
+
 export interface MemoryActions {
   focusAgent(taskId: string, name: string): void;
   openAgent(name: string): void;
+  /** Sends the low-memory notification. */
+  notify(title: string, body: string): void;
+  /** Conversations on screen in any pane (split panes too), never offered for closing. */
+  visibleAgents(): string[];
+  /** The saved task is restored on screen; until then nothing is put to sleep (#361). Absent means ready. */
+  ready?(): boolean;
 }
 
 /** At the window's lower right: how many agents are open and the memory they take; the machine's share on the right,
@@ -49,6 +274,19 @@ export class MemoryBar {
   private readonly list = document.createElement("div");
   private last: Resources | null = null;
   private unfolded = false;
+  /** The offer as frozen at its first click, while the confirmation shows; null otherwise. */
+  private confirming: Frozen[] | null = null;
+  private closing = false;
+  /** What the last close left open, and why. */
+  private report = "";
+  /** Hours a finished conversation waits before it sleeps (#361); 0 is never. */
+  private sleepAfter = loadSleepAfter();
+  private lastSleep = 0;
+  /** Conversations a sleep was refused for, at the revision refused: tried again only once they change. */
+  private readonly refused = new Map<string, number>();
+  /** Put to sleep since the window opened, and the memory that freed. */
+  private slept = { count: 0, bytes: 0 };
+  private readonly feed: ResourceFeed;
 
   constructor(private readonly actions: MemoryActions) {
     this.element.className = "membar";
@@ -76,12 +314,176 @@ export class MemoryBar {
         this.line.focus();
       }
     });
-    const refresh = () => void resourcesGet().then((r) => {
+    this.feed = new ResourceFeed(resourcesGet, (r) => {
       this.last = r;
-      this.render();
-    }).catch(reportError);
+      latest = r;
+      this.render(true);
+      void this.sleepIdle(r);
+    }, (title, body) => this.actions.notify(title, body), findAgent);
+    const refresh = () => void this.feed.refresh().catch(reportError);
     refresh();
-    window.setInterval(refresh, REFRESH_MS);
+    whileShown(refresh, REFRESH_MS, HIDDEN_REFRESH_MS);
+  }
+
+  /** The saved task is on screen after startup: the first look for conversations to sleep runs now (#361). */
+  restored(): void {
+    if (this.last) void this.sleepIdle(this.last);
+  }
+
+  /** Opens the list, as a click on the low-memory notification does. */
+  unfold(): void {
+    this.unfolded = true;
+    this.render();
+  }
+
+  private visible(): Set<string> {
+    return new Set(this.actions.visibleAgents());
+  }
+
+  /** Puts finished conversations that have waited longer than the setting to sleep (#361), at most once a minute and
+   *  never while the person is closing some by hand. Each goes through the same checks as a close the person
+   *  confirms, plus the backend's look for programs serving on a port; one refused is not tried again until it
+   *  changes. Opening it, or a message to it, brings it back. */
+  private async sleepIdle(r: Resources): Promise<void> {
+    const now = Date.now();
+    if (this.closing || this.confirming || this.actions.ready?.() === false || now - this.lastSleep < SLEEP_EVERY_MS) return;
+    this.lastSleep = now;
+    const due = toSleep(r, findAgent, this.visible(), Math.floor(now / 1000), this.sleepAfter, this.refused);
+    if (due.length === 0) return;
+    const frozen = freeze(due, findAgent);
+    this.closing = true;
+    try {
+      const { closed, left } = await closeEach(frozen, findAgent, () => this.visible(), (seen) => agentCloseIdle({ ...seen, sleep: true }));
+      for (const name of closed) {
+        this.slept.count += 1;
+        this.slept.bytes += frozen.find((f) => f.name === name)?.bytes ?? 0;
+      }
+      for (const l of left) {
+        const agent = findAgent(l.name);
+        if (agent) this.refused.set(l.name, agent.rev ?? 0);
+      }
+    } catch (e) {
+      reportError(e);
+    } finally {
+      this.closing = false;
+      await this.feed.refresh().catch(reportError);
+    }
+  }
+
+  /** The sleep setting, and what it has freed since the window opened. */
+  private sleepSetting(): HTMLElement {
+    const box = document.createElement("label");
+    box.className = "membar-sleep";
+    const text = document.createElement("span");
+    text.textContent = tr("等你回复的对话，闲置多久后睡着", "Sleep conversations waiting on you after");
+    box.title = tr(
+      "答完一轮、在等你回复、存下了会话编号、没开在屏幕上的对话，等到这个时间就会被关掉以省内存，显示「睡着」。点开它，或别的对话给它发消息，就会接回原来的对话。它启动的程序在监听端口（比如开发服务器）时不会睡。",
+      "A conversation that finished a turn, waits on your reply, has a saved session id and is not on screen is closed after this long to save memory, and shows as Asleep. Opening it, or a message from another conversation, brings back the same conversation. One whose programs listen on a port (a dev server, say) stays awake.",
+    );
+    const select = document.createElement("select");
+    select.className = "membar-sleep-after";
+    for (const hours of SLEEP_CHOICES) {
+      const option = document.createElement("option");
+      option.value = String(hours);
+      option.textContent = sleepChoiceLabel(hours);
+      option.selected = hours === this.sleepAfter;
+      select.append(option);
+    }
+    select.addEventListener("click", (e) => e.stopPropagation());
+    select.addEventListener("change", () => {
+      this.sleepAfter = Number(select.value);
+      try { localStorage.setItem(SLEEP_KEY, select.value); } catch (error) { reportError(error); }
+      this.lastSleep = 0;
+      if (this.last) void this.sleepIdle(this.last);
+    });
+    box.append(text, select);
+    if (this.slept.count) {
+      const done = document.createElement("div");
+      done.className = "membar-free-note";
+      done.textContent = tr(`这次打开以来睡了 ${this.slept.count} 个，省了约 ${formatBytes(this.slept.bytes)}`, `${this.slept.count} put to sleep since Shifu opened, about ${formatBytes(this.slept.bytes)} freed`);
+      const wrap = document.createElement("div");
+      wrap.append(box, done);
+      return wrap;
+    }
+    return box;
+  }
+
+  /** Closes the frozen conversations one at a time, each checked right before; says which were left open and why. */
+  private async closeIdle(frozen: readonly Frozen[]): Promise<void> {
+    const label = (name: string) => frozen.find((f) => f.name === name)?.label ?? name;
+    this.closing = true;
+    this.render();
+    try {
+      const { left } = await closeEach(frozen, findAgent, () => this.visible(), (seen) => agentCloseIdle(seen));
+      const named = left.map((l) => (l.why === "changed" ? tr(`${label(l.name)}（刚有变化）`, `${label(l.name)} (changed meanwhile)`) : tr(`${label(l.name)}（${l.why}）`, `${label(l.name)} (${l.why})`)));
+      this.report = named.length ? tr(`没有关：${named.join("、")}`, `Left open: ${named.join(", ")}`) : "";
+    } catch (e) {
+      reportError(e);
+    } finally {
+      this.closing = false;
+      this.confirming = null;
+      await this.feed.refresh().catch(reportError);
+      this.render();
+    }
+  }
+
+  /** At the end of the list: close the idle conversations, after a second click that names them. The list is frozen
+   *  at the first click, so the refresh every few seconds cannot change what the confirmation closes. */
+  private offer(r: Resources): HTMLElement[] {
+    const box = document.createElement("div");
+    box.className = "membar-free";
+    if (this.report) {
+      const report = document.createElement("div");
+      report.className = "membar-free-note";
+      report.textContent = this.report;
+      box.append(report);
+    }
+    const button = (text: string, cls: string, act: () => void) => {
+      const b = document.createElement("button");
+      b.className = cls;
+      b.textContent = text;
+      b.disabled = this.closing;
+      b.addEventListener("click", (e) => {
+        e.stopPropagation();
+        act();
+      });
+      return b;
+    };
+    const frozen = this.confirming;
+    if (!frozen) {
+      const idle = idleToClose(r, findAgent, this.visible());
+      if (idle.length === 0) return this.report ? [box] : [];
+      const n = idle.length;
+      const total = formatBytes(idle.reduce((s, a) => s + a.bytes, 0));
+      const b = button(tr(`关掉 ${n} 个在等回复的对话，约省 ${total}`, `Close ${n} conversation${n === 1 ? "" : "s"} waiting on a reply, about ${total}`), "membar-free-ask", () => {
+        // What was offered may be gone by now (replied to, opened on screen): then there is nothing to confirm.
+        const next = freeze(idleToClose(r, findAgent, this.visible()), findAgent);
+        this.confirming = next.length ? next : null;
+        this.report = "";
+        this.render();
+      });
+      b.title = tr("只列出答完一轮在等你回复、并且存下了会话编号的对话：之后点开会按编号接回原来那一个", "Only conversations that finished a turn and wait on your reply, with a saved session id: opening one later reopens exactly that conversation by its id");
+      box.append(b);
+      return [box];
+    }
+    const names = document.createElement("div");
+    names.className = "membar-free-names";
+    names.textContent = frozen.map((f) => `${f.label} ${formatBytes(f.bytes)}`).join(tr("、", ", "));
+    const note = document.createElement("div");
+    note.className = "membar-free-note";
+    note.textContent = tr("这些都存下了会话编号：点开会按编号接回原来那一个对话。Claude 和 Codex 的对话显示「睡着」，别的对话给它发消息也会叫醒它。", "Each has a saved session id: opening one reopens exactly that conversation by its id. Claude and Codex ones show as Asleep, and a message from another conversation wakes them too.");
+    const actions = document.createElement("div");
+    actions.className = "membar-free-actions";
+    const n = frozen.length;
+    actions.append(
+      button(tr("取消", "Cancel"), "btn", () => {
+        this.confirming = null;
+        this.render();
+      }),
+      button(this.closing ? tr("正在关…", "Closing…") : tr(`关掉这 ${n} 个`, `Close ${n}`), "btn primary", () => void this.closeIdle(frozen)),
+    );
+    box.append(names, note, actions);
+    return [box];
   }
 
   private open(name: string): void {
@@ -92,14 +494,17 @@ export class MemoryBar {
     else this.actions.openAgent(name);
   }
 
-  private render(): void {
+  /** `background`: new figures from the feed, not something the person did. The line always shows them; the list
+   *  is left as it is while a confirmation is open, so the buttons being read keep their place and focus. */
+  private render(background = false): void {
     const r = this.last;
     if (!r) return;
     this.element.hidden = false;
     const host = document.createElement("span");
     host.className = `membar-host${r.pressure >= 4 ? " critical" : r.pressure >= 2 ? " tight" : ""}`;
-    host.textContent = tr(`本机 ${r.host_used_percent}%`, `Mac ${r.host_used_percent}%`);
-    host.title = tr(`本机 ${formatBytes(r.host_total)} 内存用了 ${r.host_used_percent}%`, `${r.host_used_percent}% of this Mac's ${formatBytes(r.host_total)} memory in use`);
+    const word = pressureWord(r.pressure);
+    host.textContent = word ? `${word} ${r.host_used_percent}%` : tr(`本机 ${r.host_used_percent}%`, `Mac ${r.host_used_percent}%`);
+    host.title = hostHint(r);
     const text = document.createElement("span");
     text.className = "membar-text";
     text.textContent = summary(r);
@@ -115,7 +520,11 @@ export class MemoryBar {
     this.line.setAttribute("aria-label", tr(`进程监控，${summary(r)}，本机内存 ${r.host_used_percent}%`, `Process Monitor, ${summary(r)}, Mac memory ${r.host_used_percent}%`));
     this.line.setAttribute("aria-expanded", String(this.unfolded));
     this.list.hidden = !this.unfolded;
-    if (!this.unfolded) return;
+    if (!this.unfolded) {
+      if (!this.closing) this.confirming = null;
+      return;
+    }
+    if (background && this.confirming) return;
     const row = (name: string, bytes: number, cpu: number, hint: string, cls = "") => {
       const e = document.createElement("div");
       e.className = `membar-row ${cls}`.trim();
@@ -159,6 +568,6 @@ export class MemoryBar {
       row(tr("页面", "Pages"), s.web, 0, tr("WebKit 替 Shifu 跑页面、图形和网络的几个进程", "WebKit processes running Shifu's pages, graphics and networking"), "membar-sub"),
       row("tmux", s.tmux, 0, tr("托管所有对话终端的 tmux 服务", "The tmux server hosting all conversation terminals"), "membar-sub"),
     ];
-    this.list.replaceChildren(head, ...agents, ...strays, ...shifu);
+    this.list.replaceChildren(head, ...agents, ...strays, ...shifu, ...this.offer(r), this.sleepSetting());
   }
 }

@@ -1,20 +1,22 @@
 import { listen } from "@tauri-apps/api/event";
 import { open as openPanel } from "@tauri-apps/plugin-dialog";
 import { pickedPaths } from "./filekind";
-import { applyStoredFontSizes, stepTerminal } from "./fontsize";
+import { applyStoredFontSizes, stepSidebar, stepTerminal } from "./fontsize";
 import "@xterm/xterm/css/xterm.css";
 import "dockview/dist/styles/dockview.css";
 import "./style.css";
 import { showAppearancePopover } from "./appearance";
-import { checkForUpdates, startUpdateChecks } from "./update";
+import { bindSidebarResize } from "./sidebarresize";
+import { checkForUpdates, startUpdateChecks, updateButton } from "./update";
 import { applyStoredTheme } from "./theme";
 import { ProgressPage } from "./progress";
 import { progressReader } from "./progressrefresh";
 import { EndNotices } from "./endnotices";
-import { getClis, onClisChange, pickArgs, pickFor, refreshClis, refreshModels, setClis } from "./models";
+import { getClis, onClisChange, pickArgs, pickFor, refreshClis, refreshModels, setClis, usableKind } from "./models";
 import {
   agentKill,
   agentResume,
+  agentRetry,
   agentsList,
   botList,
   botJoin,
@@ -26,10 +28,18 @@ import {
   jevLogTail,
   notifyRemove,
   notifySend,
+  onScreenSet,
   pathReveal,
   cliMismatch,
+  staleTerminalCheck,
+  staleTerminalRestart,
+  staleTerminalDismiss,
   pmDir,
   pmOpen,
+  rolesGet,
+  rolesSet,
+  botsDir,
+  roleRefresh,
   dailyDir,
   dailyOpen,
   fullscreenInset,
@@ -46,35 +56,48 @@ import {
   taskRename,
   taskReorder,
   agentReorder,
+  taskMakeLead,
+  taskSetQuietReports,
   guideDoneGet,
   taskGoalsGet,
   taskSetCurrent,
   tasksLoad,
   type CliReport,
   setBeforeAgentStart,
+  setBeforeRelaunch,
   setupRun,
   uiChinese,
+  languageGet,
+  languageSet,
 } from "./api";
+import { handleLanguageMenu, initLanguage } from "./language";
+import { routeMenu } from "./menuroute";
 import { setChinese, tr } from "./i18n";
+import { watchAgents } from "./agentwatch";
 import { baselineSeen } from "./attention";
-import { agentLabel, type AgentView } from "./format";
+import { agentLabel, asAgentsSnapshot, type AgentView, type AgentsSnapshot } from "./format";
 import { closeMenu } from "./menu";
 import { waitForVerdict } from "./jev";
 import { currentlyNeeding, nextNotices, type Notice, type Notified, staleNotices } from "./notify";
-import { closeNewPopover, currentDefaultKind, showAddAgentPopover, showNewTaskPopover } from "./newpopover";
-import { shouldShowGuide, showGuide } from "./onboarding";
+import { closeNewPopover, currentDefaultKind, setDefaultKind, showAddAgentPopover, showNewTaskPopover } from "./newpopover";
+import { WELCOME_GUIDE, shouldShowGuide, showGuide } from "./onboarding";
 import { ensurePermissionsChosen } from "./permissions";
-import { setSetupTabOpener, setupReady, showSetupChecklist } from "./setupcheck";
+import { setRelaunch, showRelaunchBusy } from "./launchfailure";
+import { endSetupWait, setSetupTabOpener, setupReady, showSetupChecklist } from "./setupcheck";
 import { startPtyBus } from "./ptybus";
-import { Sidebar, type Role } from "./sidebar";
+import { beginNav, coalescingSync, isLatestNav, latestWriter } from "./nav";
+import { HIDDEN_ROLES_KEY, ROLES as ROLE_IDS, Sidebar, type Role } from "./sidebar";
+import { initialShownRoles, knownRoles } from "./roles";
+import { storedItem } from "./storedjson";
 import { botKindKey } from "./botpicker";
-import { MemoryBar } from "./memory";
+import { MEMORY_NOTICE, MemoryBar, onScreenReporter } from "./memory";
 import { LimitsBar } from "./limitsbar";
 import { PowerButton } from "./power";
 import { RemoteButton } from "./remote";
 import { handleRemoteControlMenu, leaveRemoteController } from "./remotecontrol";
 import {
   getActiveAgent,
+  getAgentOrder,
   getWaitingList,
   dismissWaitingFor,
   dropPickedFolder,
@@ -92,14 +115,14 @@ import {
   onAttentionChange,
   onSeenChange,
   reportError,
+  receiveAgents,
   setActiveAgent,
-  setAgents,
   setCurrent,
   setTaskFile,
   setWindowFocused,
   subscribe,
 } from "./store";
-import { type TaskFile, projectsOf, taskOfAgent, withPickedFolders } from "./tasks";
+import { isOwnedDir, setupOnlyDirs, newTaskFolders, newTaskPreselect, ownershipKnown, leadOrder, ownTasks, taskLead, taskOfAgent } from "./tasks";
 import { loadWaitingSeen, WAITING_SEEN_KEY } from "./waitingseen";
 
 const PINNED_TASKS_KEY = "shifu.pinnedTasks";
@@ -112,14 +135,18 @@ function loadPinnedTasks(storage: Pick<Storage, "getItem">): string[] {
     return [];
   }
 }
-import { Workspace } from "./workspace";
+import { type Place, Workspace } from "./workspace";
 import type { DockviewGroupPanel } from "dockview";
+import { TeamBar } from "./teambar";
+import { AgentDrawer } from "./drawer";
+import { pauseAnimationsWhileHidden } from "./visibility";
 
 async function main() {
   // A fresh install is asked how agents may act before the first one starts (permissions.ts).
   setBeforeAgentStart(ensurePermissionsChosen);
-  // The first-run screens, the new-task form and the empty page follow the system language (i18n.ts).
+  // The page follows the language chosen in Shifu → Language, else the Mac's (i18n.ts, language.ts).
   setChinese(await uiChinese().catch(() => true));
+  initLanguage(await languageGet().catch(() => "system" as const));
   applyStoredTheme();
   applyStoredFontSizes();
   // The picker uses last launch's list until this answers (a couple of seconds).
@@ -133,9 +160,10 @@ async function main() {
   // First start with this version: everything that exists counts as seen. The baseline is written right away,
   // so a restart before any reply is seen does not make them all new.
   const stored = await seenLoad();
-  const seen = stored ?? baselineSeen(initial);
+  const seen = stored ?? baselineSeen(initial.agents);
   if (!stored) await seenSave(seen).catch(reportError);
   initSeen(seen);
+  pauseAnimationsWhileHidden();
   initWaitingOpened(loadWaitingSeen(localStorage));
   initPinnedTasks(loadPinnedTasks(localStorage), (ids) => {
     try { localStorage.setItem(PINNED_TASKS_KEY, JSON.stringify(ids)); } catch (error) { reportError(error); }
@@ -151,7 +179,7 @@ async function main() {
     void refreshClis().catch(reportError);
   });
   window.addEventListener("blur", () => setWindowFocused(false));
-  setAgents(initial);
+  receiveAgents(initial);
   // Notifications (APP-SPEC-B4): what already needs the user at start-up is not announced.
   let notified: Notified = currentlyNeeding(getAgents());
   // A new Claude reply waits (at most 3 s) for Jev's verdict; when Jev says it was a report there is no notification.
@@ -182,18 +210,43 @@ async function main() {
   });
   const file = await tasksLoad();
   setTaskFile(file);
+  /** The task list, read again after every change and applied one read at a time (nav.ts): a command's own reply
+   *  is never applied, since a change made after it may already be on screen (#317). */
+  const syncTasks = coalescingSync(tasksLoad, (latest) => {
+    savedCurrent = latest.current;
+    setTaskFile(latest);
+  }, reportError);
+  /** The current task as the backend had it at the last read: where to go when the selected task is deleted. */
+  let savedCurrent = file.current;
+  /** The agent list after a command changed it. The backend numbers its lists, and one older than the list already
+   *  shown (a watcher event got here first) is dropped (store.ts `receiveAgents`). */
+  const syncAgents = async () => {
+    receiveAgents(await agentsList());
+  };
 
   const app = document.getElementById("app")!;
   const dock = document.createElement("div");
   dock.className = "dock";
+  // The tabs live under the team bar (#364); 进度 still covers both.
+  const dockArea = document.createElement("div");
+  dockArea.className = "dock-area";
+  dock.append(dockArea);
 
+  /** Saves which task is current, one write at a time and the latest last (nav.ts): `task_set_current` runs off the
+   *  main thread, so two saves sent together could land in either order and leave another task stored than the one
+   *  on screen. Navigation saves through here, and so does a launch that was overtaken: the backend made its new
+   *  task current, and the selection on screen is saved over that again (#317). */
+  const persistCurrent = latestWriter(taskSetCurrent, reportError);
+  /** Startup's own request for the view (nav.ts): the task open last time is restored unless the user already
+   *  asked for something else. */
+  const startup = beginNav();
   let showingTask: Promise<void> = Promise.resolve();
   /** Make `id` the current task: its layout (or its agents as tabs) replaces the one on screen. */
   const showTask = async (id: string) => {
     const task = getTasks().find((t) => t.id === id);
     if (!task) return;
     setCurrent(id);
-    taskSetCurrent(id).catch(reportError);
+    void persistCurrent(id);
     showingTask = workspace.show(task);
     await showingTask;
   };
@@ -206,52 +259,176 @@ async function main() {
    *  comes back on its own here; the others wait until they are opened (Eddie 11-22). */
   const openedByUser = (name: string) => {
     dismissWaitingFor(name);
-    if (findAgent(name)?.exited) agentResume(name).catch(reportError);
+    resumeExited(name);
   };
-  const focusAgent = async (taskId: string, name: string) => {
+  /** Conversations whose resume or retry was asked for and is not answered yet. */
+  const relaunching = new Set<string>();
+  /** Starts the process of a conversation whose process is gone, when the user chose it: its row in the sidebar, its
+   *  tab (#348), or its banner's Resume or Retry. Asked once: another start of it while one is on its way would be
+   *  refused by the backend ("still running"), or launch it twice when the first dies at once, so the list is read
+   *  again before the next one may be asked. One that fails is reported and left as it is, until the user chooses
+   *  it again. */
+  const relaunch = (name: string, action: "resume" | "retry") => {
+    if (!findAgent(name)?.exited || relaunching.has(name)) return;
+    relaunching.add(name);
+    showRelaunchBusy();
+    void (action === "retry" ? agentRetry(name) : agentResume(name))
+      // It started: a list that cannot be read now is that read's failure, not the start's.
+      .then(() => syncAgents().catch(reportError), reportError)
+      .finally(() => {
+        relaunching.delete(name);
+        showRelaunchBusy();
+      });
+  };
+  const resumeExited = (name: string) => relaunch(name, "resume");
+  setRelaunch({ run: relaunch, busy: (name) => relaunching.has(name) });
+  /** An asleep conversation with a message waiting for it (one Shifu queued: a lead note, a late answer) is woken
+   *  through the same guarded relaunch, once per sleep (#361). `shifu tell`/`ask` wake it themselves. */
+  // Tried once until it is seen awake: a wake that fails leaves it asleep with the message still held, and is not
+  // repeated by itself (opening it, or a new `shifu tell`, still tries again).
+  const woken = new Set<string>();
+  subscribe(() => {
+    for (const agent of getAgents()) {
+      if (!agent.exited) woken.delete(agent.name);
+      if (!agent.exited || !agent.asleep || !agent.held || woken.has(agent.name)) continue;
+      woken.add(agent.name);
+      resumeExited(agent.name);
+    }
+  });
+  /** A click on a task (a request of its own), or the end of a flow that holds `nav`. */
+  const openSidebarTask = async (id: string, nav = beginNav()) => {
+    await selectTask(id);
+    // A later request has the focus now; and the task may not be the one on screen (its switch was overtaken).
+    if (!isLatestNav(nav)) return;
+    const task = getCurrentTask();
+    if (task?.id !== id || workspace.shown !== id) return;
+    // One window per task (#369): it opens on its lead; what another conversation waits for shows in the lead's
+    // window (the team bar's line). Opening is the user's own click, so an exited lead resumes below, as a click on
+    // its row would.
+    const door = taskLead(task, getAgents(), getAgentOrder()[id]);
+    if (door && door.name !== workspace.activeAgent()) workspace.open(door.name);
+    const opened = workspace.activeAgent();
+    if (opened) openedByUser(opened);
+  };
+  /** A click on a conversation (a request of its own), or the end of a flow that holds `nav`. */
+  const focusAgent = async (taskId: string, name: string, nav = beginNav()) => {
     hideProgress();
     await selectTask(taskId);
-    workspace.open(name);
-    if (getCurrentId() === taskId && workspace.activeAgent() === name) openedByUser(name);
+    // Its tab opens only in its own task: when another task was picked meanwhile, that one is left alone (#317).
+    if (getCurrentId() !== taskId || workspace.shown !== taskId) {
+      // Its task is selected but off screen while it is being deleted: remembered in case the delete fails.
+      const held = deleting.get(taskId);
+      if (held && getCurrentId() === taskId) held.focus = name;
+      return;
+    }
+    // Overtaken by a later request in the same task: the tab still opens, behind the one that request put in front.
+    const latest = isLatestNav(nav);
+    // One window per task (#369): another conversation of a task of several, without a tab, opens in the drawer
+    // over the lead's window instead of a tab of its own.
+    const task = getCurrentTask();
+    if (latest && task && inDrawer(task, name)) {
+      drawer.show(name);
+      return;
+    }
+    // A tab chosen in front: the drawer over it goes, and the keyboard goes to the tab.
+    if (latest) drawer.close(false);
+    workspace.open(name, undefined, !latest);
+    if (latest) focusSoon(name);
+    if (latest && workspace.activeAgent() === name) openedByUser(name);
+  };
+  /** The end of a launch that request `nav` asked for: `agent` (if one started) now runs in task `taskId`.
+   *
+   *  Who may take the view and whose tab must still be opened are separate questions (#317). The view (the task on
+   *  screen, uncovering it from the progress page, the tab in front) goes to the launch only while its request is
+   *  still the latest. One exception: while nothing is selected at all (the task the user was in was deleted
+   *  meanwhile) an overtaken launch's task is still put on screen, so the dock is not blank, but a progress page
+   *  opened since stays open over it. When it was overtaken and a task is selected, that selection is saved again,
+   *  because the backend may have made the new task current. The tab is placed either way: opened in its task if that is on screen, else noted in that task's
+   *  layout for when the user returns. */
+  const landLaunch = async (nav: number, taskId: string, agent?: string | null, place?: Place) => {
+    if (isLatestNav(nav) || getCurrentId() === null) {
+      if (isLatestNav(nav)) hideProgress();
+      await selectTask(taskId);
+    } else {
+      const here = getCurrentId();
+      if (here) void persistCurrent(here);
+    }
+    if (!agent) return;
+    const focus = () => isLatestNav(nav);
+    const opened = await placeTab(taskId, agent, focus, place);
+    if (opened && focus() && workspace.activeAgent() === agent) openedByUser(agent);
+  };
+  /** Tasks whose delete is under way, with what has to wait for its outcome: the conversation clicked in it while
+   *  its dock was empty, and the tabs of conversations that finished starting in it. If the delete fails they are
+   *  put back (`deleteTask`); if it succeeds they are gone with the task. */
+  const deleting = new Map<string, { focus: string | null; tabs: string[] }>();
+  /** The tab of a conversation that just started in `taskId` (workspace.ts `ensureAgentTab`). */
+  const placeTab = async (taskId: string, agent: string, focus: () => boolean, place?: Place): Promise<boolean> => {
+    const held = deleting.get(taskId);
+    if (held && workspace.shown !== taskId) {
+      held.tabs.push(agent);
+      return false;
+    }
+    return workspace.ensureAgentTab(taskId, agent, { focus, place });
   };
 
   // The setup checklist's Install / Sign In / browser setup: a terminal tab in the current task (or a new one).
   setSetupTabOpener(async (kind, action, label) => {
-    const { file, agent } = await setupRun(kind, action, getCurrentId(), label);
-    setAgents(await agentsList());
-    setTaskFile(file);
-    if (file.current && agent) await focusAgent(file.current, agent);
+    // The task it was asked in, read once: the user may switch tasks while the folder is being prepared.
+    const taskId = getCurrentId();
+    const nav = beginNav();
+    await prepareLaunchDir(taskDir(taskId));
+    const { file, agent } = await setupRun(kind, action, taskId, label);
+    await syncAgents();
+    await syncTasks();
+    // The tab belongs to the task the terminal was added to (by membership), not to whatever is current now. If the
+    // user asked for something else while it started, it is neither opened where they are nor saved in that task's
+    // layout: it waits in its own task (`landLaunch`).
+    const owner = agent ? taskOfAgent(file.tasks, agent)?.id : undefined;
+    if (owner && agent) await landLaunch(nav, owner, agent);
+    else if (!isLatestNav(nav)) {
+      const here = getCurrentId();
+      if (here) void persistCurrent(here);
+    }
     return agent ?? null;
   });
 
   const createTask = async (project: string, name: string, kind: string) => {
-    const { file } = await taskNew(project, name, kind, pickArgs(pickFor(kind)));
+    const nav = beginNav();
+    // A role's folder is never offered, but one can still be picked by hand.
+    await prepareLaunchDir(project);
+    const { file, agent } = await taskNew(project, name, kind, pickArgs(pickFor(kind)));
     dropPickedFolder(project);
     // The new agent has to be in the list before its task is shown, or the panel would be dropped as stale.
-    setAgents(await agentsList());
-    setTaskFile(file);
-    if (file.current) await showTask(file.current);
+    await syncAgents();
+    await syncTasks();
+    // The reply names the new task (it was current when the reply was made); the list itself was read again.
+    const made = (agent ? taskOfAgent(file.tasks, agent)?.id : undefined) ?? file.current;
+    if (made) await landLaunch(nav, made, agent);
   };
 
   /** The first-run guide's 开始: one task per ticked folder with `kind`, then the first one opened. A folder that
    *  fails is reported and the rest still go ahead. */
   const createTasks = async (projects: string[], kind: string): Promise<number> => {
+    const nav = beginNav();
     let first: string | null = null;
-    let last: TaskFile | null = null;
+    let made = false;
     for (const project of projects) {
       try {
+        // The guide's Choose Folder… can be a role's folder too.
+        await prepareLaunchDir(project);
         const { file } = await taskNew(project, "", kind, pickArgs(pickFor(kind)));
         first ??= file.current;
-        last = file;
+        made = true;
         dropPickedFolder(project);
       } catch (e) {
         reportError(e);
       }
     }
-    if (!last) return 0;
-    setAgents(await agentsList());
-    setTaskFile(last);
-    if (first) await showTask(first);
+    if (!made) return 0;
+    await syncAgents();
+    await syncTasks();
+    if (first) await landLaunch(nav, first);
     return projects.length;
   };
 
@@ -261,13 +438,42 @@ async function main() {
     if (typeof dir === "string") await createTask(dir, "", currentDefaultKind());
   };
 
-  /** Add an agent to the current task and open it (in `group` if given, or split off it toward `direction`). */
+  /** Every start and resume goes through here with the folder its process will launch in: a pinned role's folder
+   *  gets its Shifu-made instructions brought up to the current language and version first, as opening its row
+   *  does; the user's edits stay (#313). Keyed on the launch folder, not the task holding the conversation: a role
+   *  conversation moved into a personal task still runs in the role's folder. A failure is reported and the work
+   *  goes ahead. */
+  async function prepareLaunchDir(dir: string | undefined): Promise<void> {
+    const role = dir === undefined ? null : sidebar.roleOfDir(dir);
+    if (role) await roleRefresh(role).catch(reportError);
+  }
+  const taskDir = (taskId: string | null) => getTasks().find((t) => t.id === taskId)?.project;
+  // Resume and Retry, from wherever (the sidebar, a search result, the exited banner): the conversation relaunches
+  // in its own folder (its cwd), whatever task it is in now.
+  setBeforeRelaunch((name) => prepareLaunchDir(findAgent(name)?.cwd ?? taskDir(taskOfAgent(getTasks(), name)?.id ?? null)));
+
+  /** Add an agent to the current task and open it (in `group` if given, or split off it toward `direction`). Every
+   *  way of adding a conversation comes here (⌘T, a split, a group's "+"). A task the setup checklist made for an
+   *  install terminal is not a place for work: New Task asks for the user's project instead, with the picked agent
+   *  (#313). */
   const addAgent = async (kind: string, group?: DockviewGroupPanel, direction?: "below" | "right") => {
     const id = getCurrentId();
     if (!id) throw new Error(tr("先新建一个任务", "Create a task first"));
-    const { file, agent } = await taskAddAgent(id, kind, pickArgs(pickFor(kind)));
-    setTaskFile(file);
-    if (agent && getCurrentId() === id) workspace.open(agent, { group, direction });
+    if (getTasks().find((t) => t.id === id)?.setup) {
+      setDefaultKind(kind);
+      requestNewTask(sidebar.newButton);
+      return;
+    }
+    const nav = beginNav();
+    await prepareLaunchDir(taskDir(id));
+    const { agent } = await taskAddAgent(id, kind, pickArgs(pickFor(kind)));
+    if (!agent) return void (await syncTasks());
+    // In the list before its tab is placed: a tab noted for a task the user left is opened from the list.
+    await syncAgents();
+    await syncTasks();
+    // Every conversation that started gets its tab in its task, also the earlier of two started in a row and one
+    // whose task the user left meanwhile; only the latest request's tab comes to the front (#317).
+    await placeTab(id, agent, () => isLatestNav(nav), { group, direction });
   };
 
   /** Which agent each pinned role is (its model is remembered per agent, like everywhere else). Asked the first
@@ -276,119 +482,183 @@ async function main() {
     pm: { kindKey: "shifu.pmKind", dir: pmDir, open: pmOpen },
     daily: { kindKey: "shifu.dailyKind", dir: dailyDir, open: dailyOpen },
   };
-  const startRole = async (role: Role, kind: string) => {
+  /** `nav`: the request (the row's click, or the agent picked) it was started by. */
+  const startRole = async (role: Role, kind: string, nav: number) => {
     const { file, agent } = await ROLES[role].open(kind, pickArgs(pickFor(kind)));
     // A just-started agent has to be in the list before its task is shown, or its panel is dropped as stale.
-    if (agent) setAgents(await agentsList());
-    setTaskFile(file);
+    if (agent) await syncAgents();
+    await syncTasks();
     const dir = await ROLES[role].dir();
     const task = file.tasks.find((t) => t.project === dir);
-    if (task) await selectTask(task.id);
+    if (task) await landLaunch(nav, task.id, agent);
   };
   const openRole = async (role: Role, anchor: HTMLElement) => {
+    const nav = beginNav();
     const dir = await ROLES[role].dir();
+    // A lookup that failed at startup and works now: the sidebar learns the folder too.
+    sidebar.setRoleDir(role, dir);
     const running = getTasks().find((t) => t.project === dir && t.agents.length > 0);
     if (running) {
-      await selectTask(running.id);
-      const active = workspace.activeAgent();
-      if (getCurrentId() === running.id && active) openedByUser(active);
+      // Its Shifu-made instructions follow the current language and version (the user's edits stay); starting it
+      // does the same. The role is known here, so it is refreshed directly. A failure is reported and the
+      // conversation still opens.
+      await roleRefresh(role).catch(reportError);
+      // A task or conversation picked while it refreshed keeps the view (#317).
+      if (isLatestNav(nav)) await openSidebarTask(running.id, nav);
       return;
     }
-    const kind = localStorage.getItem(ROLES[role].kindKey);
-    if (kind) return startRole(role, kind);
+    // A saved agent that is gone (its agents.json entry removed, the CLI uninstalled) is asked for again.
+    const kind = usableKind(getClis(), localStorage.getItem(ROLES[role].kindKey));
+    // With a saved agent the role still starts when another request came during the lookup: the user asked for
+    // it, and `landLaunch` leaves the view alone. The picker is different: it would pop up over what they are
+    // doing now, so it is only shown to the latest request.
+    if (kind) return startRole(role, kind, nav);
+    if (!isLatestNav(nav)) return;
     showAddAgentPopover(anchor, async (picked) => {
       localStorage.setItem(ROLES[role].kindKey, picked);
-      await startRole(role, picked);
+      await startRole(role, picked, beginNav());
     }, { agentsOnly: true });
   };
 
   const openBot = async (bot: ResidentBot, anchor: HTMLElement) => {
+    const clicked = beginNav();
     const existing = getTasks().find((task) => task.project === bot.dir);
-    if (existing?.agents.length) return focusAgent(existing.id, existing.agents[0]);
+    if (existing?.agents.length) return focusAgent(existing.id, existing.agents[0], clicked);
 
     const kindKey = botKindKey(bot.id);
-    const start = async (kind: string) => {
+    const start = async (kind: string, nav: number) => {
       const { file, agent } = await botOpen(bot.id, kind, pickArgs(pickFor(kind)));
-      if (agent) setAgents(await agentsList());
-      setTaskFile(file);
+      if (agent) await syncAgents();
+      await syncTasks();
       const task = file.tasks.find((item) => item.project === bot.dir);
       const name = agent ?? task?.agents[0];
       if (!task || !name) throw new Error(tr(`无法打开${bot.name}的对话`, `Couldn't open ${bot.name}'s conversation`));
       localStorage.setItem(kindKey, kind);
-      await focusAgent(task.id, name);
+      await landLaunch(nav, task.id, name);
     };
-    const kind = localStorage.getItem(kindKey);
-    if (kind) await start(kind);
-    else showAddAgentPopover(anchor, start, { agentsOnly: true });
+    const kind = usableKind(getClis(), localStorage.getItem(kindKey));
+    if (kind) await start(kind, clicked);
+    else showAddAgentPopover(anchor, (picked) => start(picked, beginNav()), { agentsOnly: true });
   };
 
   const deleteTask = async (id: string) => {
-    const task = getTasks().find((t) => t.id === id);
+    // Asked again while it is being deleted (its row stays until the backend answers): the delete under way is
+    // the one. A second one would fail with "no task" once the first went through, and its recovery would put the
+    // deleted task back on screen and let its layout be saved again.
+    if (deleting.has(id)) return;
     const wasCurrent = getCurrentId() === id;
-    // Its panels go first; its layout must not be saved again after the file is deleted.
-    if (wasCurrent) await workspace.detach();
+    const held = { focus: null as string | null, tabs: [] as string[] };
+    deleting.set(id, held);
+    // From here its layout is not saved again, whatever happens on screen meanwhile: a save landing after the
+    // backend removed the file would bring it back. Its panels go first when it is the task on screen.
+    workspace.dropLayout(id);
+    if (wasCurrent) {
+      // Emptying waits its turn behind whatever the dock is doing. A conversation of this task clicked before then
+      // waits for it too (`selectTask`), so it is remembered for a failed delete, not opened into the dock that is
+      // about to be emptied.
+      showingTask = workspace.detach().then(() => {});
+      await showingTask;
+    }
     try {
-      const file = await taskDelete(id);
-      setTaskFile(file);
-      setAgents(await agentsList());
-      if (wasCurrent) {
-        setCurrent(file.current);
-        if (file.current) await showTask(file.current);
+      await taskDelete(id);
+    } catch (e) {
+      reportError(e);
+      deleting.delete(id);
+      workspace.keepLayout(id);
+      // The task is still there. Its layout comes back only where the delete left a hole: it is still the selected
+      // task and the dock is still empty. If the user picked another task meanwhile, that one stays (#317).
+      const task = getTasks().find((t) => t.id === id);
+      if (wasCurrent && task && getCurrentId() === id && workspace.shown === null) await workspace.show(task);
+      for (const tab of held.tabs) await workspace.ensureAgentTab(id, tab, { focus: () => false });
+      // The conversation clicked while the dock was empty is the one in front.
+      if (held.focus && getCurrentId() === id && workspace.shown === id) {
+        workspace.open(held.focus);
+        if (workspace.activeAgent() === held.focus) openedByUser(held.focus);
+      }
+      return;
+    }
+    try {
+      // It may have become the selected task while it was being deleted (the user clicked into it).
+      const selected = wasCurrent || getCurrentId() === id;
+      await syncTasks();
+      await syncAgents();
+      // After the read no switch to it can start any more; one already under way is emptied here, unsaved.
+      const emptied = await workspace.detach(id);
+      // The selected task is gone and the user picked no other: on to the task the backend made current, or else
+      // the newest, so the dock is not left blank while tasks exist. A selection made meanwhile stays.
+      if (getCurrentId() === null && (selected || emptied)) {
+        const tasks = getTasks();
+        const next = tasks.find((t) => t.id === savedCurrent) ?? [...tasks].sort((a, b) => b.created_at - a.created_at)[0];
+        if (next) await showTask(next.id);
       }
     } catch (e) {
       reportError(e);
-      if (wasCurrent && task) await workspace.show(task);
+    } finally {
+      deleting.delete(id);
     }
   };
 
-  const requestNewTask = (anchor: HTMLElement, project?: string) =>
+  /** New Task, from the sidebar's "+", ⌘N or a project row's "+" (`project`). It never starts in a pinned role's or
+   *  bot's own folder: after the 项目经理 was opened it takes the user's newest project, or asks for one (#313). */
+  const requestNewTask = (anchor: HTMLElement, project?: string) => {
+    const owned = sidebar.ownedDirs();
+    // While Shifu's own folders are not known, nothing is offered that could be one: the user picks a folder.
+    const known = ownershipKnown(owned);
+    // The home folder an install terminal was opened in is not offered from the recent list either.
+    const setupOnly = setupOnlyDirs(getTasks(), owned, getPickedFolders());
     void showNewTaskPopover(anchor, {
-      projects: withPickedFolders(projectsOf(getTasks(), getProjectOrder()), getPickedFolders()).map((p) => p.path),
-      preselect: project ?? getCurrentTask()?.project,
+      projects: known ? newTaskFolders(getTasks(), getProjectOrder(), getPickedFolders(), owned) : [],
+      // A project row's "+" names its folder; while ownership is unknown such a row can be a role's or bot's, so it
+      // gets the same check as the current task's folder.
+      preselect: newTaskPreselect(project ?? getCurrentTask()?.project, getTasks(), owned, getPickedFolders()),
+      exclude: (dir) => !known || isOwnedDir(dir, owned) || setupOnly.has(dir),
       create: createTask,
     });
+  };
 
   const sidebar = new Sidebar({
     selectTask: (id) => {
       hideProgress();
-      void selectTask(id).then(() => {
-        const active = workspace.activeAgent();
-        if (getCurrentId() === id && active) openedByUser(active);
-      }).catch(reportError);
+      void openSidebarTask(id).catch(reportError);
     },
     focusAgent: (taskId, name) => void focusAgent(taskId, name).catch(reportError),
     putAway: (name) => (workspace.api.getPanel(name) ? () => workspace.closeTab(name) : undefined),
     moveAgent: (name, toId) =>
       void taskMoveAgent(name, toId)
-        .then((file) => {
-          setTaskFile(file);
-          return workspace.moved(name, toId, file.tasks.map((task) => task.id));
-        })
+        .then(() => syncTasks())
+        .then(() => workspace.moved(name, toId, getTasks().map((task) => task.id)))
         .catch(reportError),
     moveAgentToFolder: (name, project) =>
       void taskNewWithAgent(project, name)
-        .then((file) => {
-          setTaskFile(file);
+        .then(() => syncTasks())
+        .then(() => {
           dropPickedFolder(project);
-          const made = file.tasks.find((task) => task.agents.includes(name));
-          return made ? workspace.moved(name, made.id, file.tasks.map((task) => task.id)) : undefined;
+          const made = getTasks().find((task) => task.agents.includes(name));
+          return made ? workspace.moved(name, made.id, getTasks().map((task) => task.id)) : undefined;
         })
         .catch(reportError),
     removeEmptyFolder: (project) => dropPickedFolder(project),
     killAgent: endAgent,
-    reorderProject: (paths) => void projectReorder(paths).then(setTaskFile).catch(reportError),
-    reorderTask: (project, ids) => void taskReorder(project, ids).then(setTaskFile).catch(reportError),
-    reorderAgents: (task, names) => void agentReorder(task, names).then(setTaskFile).catch(reportError),
-    renameTask: (id, name) => void taskRename(id, name).then(setTaskFile).catch(reportError),
+    makeLead,
+    reorderProject: (paths) => void projectReorder(paths).then(syncTasks).catch(reportError),
+    reorderTask: (project, ids) => void taskReorder(project, ids).then(syncTasks).catch(reportError),
+    reorderAgents: (task, names) => void agentReorder(task, names).then(syncTasks).catch(reportError),
+    renameTask: (id, name) => void taskRename(id, name).then(syncTasks).catch(reportError),
     revealPath: (path) => void pathReveal(path).catch(reportError),
     deleteTask: (id) => void deleteTask(id),
     requestNewTask,
-    showProgress: () => showProgress(),
+    // The progress page is a request for the view too: a launch that finishes later does not close it.
+    showProgress: () => {
+      beginNav();
+      showProgress();
+    },
     openRole: (role, anchor) => {
       hideProgress();
       void openRole(role, anchor).catch(reportError);
     },
     repickRole: (role) => localStorage.removeItem(ROLES[role].kindKey),
+    saveRoles: rolesSet,
+    loadRoles: () => readRoles(false),
     listBots: botList,
     joinBot: botJoin,
     leaveBot: botLeave,
@@ -402,25 +672,100 @@ async function main() {
     reportError(error);
     // The cat retries the catalog if the initial read failed.
   }
-  void pmDir().then((dir) => sidebar.setRoleDir("pm", dir)).catch(reportError);
   void cliMismatch().then((why) => why && sidebar.setNotice(why)).catch(reportError);
+  void staleTerminalCheck().then((found) => found && sidebar.setNotice(
+    found.chats > 0
+      ? tr(`更新前的旧版 Shifu 留下了后台程序，${found.chats} 个对话也还在旧版下运行。macOS 若反复询问文件夹权限，点「重启对话」：正在进行的工作会停下，每个对话点开时恢复。`,
+        `Programs from the Shifu build before this update are still running, including ${found.chats} chat(s). If macOS keeps asking for folder access, click "Restart chats": work in progress stops, and each chat comes back when you open it.`)
+      : tr("更新前的旧版 Shifu 留下了后台程序。macOS 若反复询问文件夹权限，点「清理」。",
+        "Programs from the Shifu build before this update are still running. If macOS keeps asking for folder access, click \"Clean up\"."),
+    [
+      { label: found.chats > 0 ? tr("重启对话", "Restart chats") : tr("清理", "Clean up"), run: staleTerminalRestart },
+      { label: tr("以后再说", "Not now"), run: staleTerminalDismiss },
+    ],
+    true,
+  )).catch(reportError);
   startUpdateChecks((why) => sidebar.setNotice(why));
-  // Preview mocks answer unknown commands with null; the 每日分析 row then stays hidden.
-  void dailyDir().then((dir) => dir && sidebar.setRoleDir("daily", dir)).catch(reportError);
+  // The roles' folders are only named here, not made (that waits until a role is opened). Awaited: the first-run
+  // guide below leaves their tasks out. Preview mocks answer unknown commands with null; the 每日分析 row then
+  // stays hidden.
+  // Bots are told by their folder under `<home>/bots`, not by their profiles, which may fail to load.
+  const [pmPath, dailyPath, botsPath] = await Promise.all([pmDir(), dailyDir(), botsDir()].map((dir) => dir.catch((e) => {
+    reportError(e);
+    return null;
+  })));
+  if (pmPath) sidebar.setRoleDir("pm", pmPath);
+  if (dailyPath) sidebar.setRoleDir("daily", dailyPath);
+  if (botsPath) sidebar.setBotsRoot(botsPath);
+  const guideDone = await guideDoneGet().catch(() => true);
+  /** 我的 Bot's pinned roles: as saved, or decided once from what an earlier version left (roles.ts, #313), then
+   *  `save`d. Null while settings.json cannot be read, after a few tries: a guess must not replace a saved choice
+   *  (a preview, with no backend, gets the guess and saves nothing). */
+  async function readRoles(retry: boolean): Promise<{ roles: Role[]; save: boolean } | null> {
+    for (let attempt = 1; ; attempt++) {
+      try {
+        const state = await rolesGet();
+        if (state?.shown) return { roles: knownRoles(state.shown, ROLE_IDS), save: false };
+        const roles = initialShownRoles(ROLE_IDS, {
+          // The setup checklist's install terminals are not use of Shifu by the person.
+          tasks: getTasks().filter((t) => !t.setup).length,
+          guideDone,
+          present: state?.present ?? [],
+          hiddenRaw: storedItem(HIDDEN_ROLES_KEY),
+        });
+        return { roles, save: state !== null };
+      } catch (e) {
+        if (!retry || attempt >= 3) {
+          reportError(e);
+          return null;
+        }
+        await new Promise((resolve) => setTimeout(resolve, 300 * attempt));
+      }
+    }
+  }
+  const roles = await readRoles(true);
+  if (roles) sidebar.setShownRoles(roles.roles, roles.save);
+  else sidebar.setRolesUnknown();
   const body = document.createElement("div");
   body.className = "app-body";
+  const tools = document.createElement("nav");
+  tools.className = "tool-rail";
+  tools.setAttribute("aria-label", tr("工作区工具栏", "Workspace tools"));
+  const sideToggle = document.createElement("button");
+  sideToggle.className = "icon-btn side-toggle";
+  sideToggle.innerHTML =
+    '<svg width="18" height="18" viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="1.4" aria-hidden="true"><rect x="2" y="3" width="14" height="12" rx="2"/><path d="M7 3v12"/></svg>';
+  const search = document.createElement("button");
+  search.className = "icon-btn";
+  search.title = tr("搜索对话  ⌘K", "Search Conversations  ⌘K");
+  search.setAttribute("aria-label", tr("搜索对话", "Search conversations"));
+  search.innerHTML = '<svg width="18" height="18" viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" aria-hidden="true"><circle cx="7.5" cy="7.5" r="4.8"/><path d="m11 11 4.3 4.3"/></svg>';
+  const focusSearch = () => {
+    setSidebarHidden(false);
+    sidebar.focusSearch();
+  };
+  search.addEventListener("click", focusSearch);
+  tools.append(sideToggle, search, updateButton());
   const statusbar = document.createElement("footer");
   statusbar.className = "statusbar";
   statusbar.setAttribute("aria-label", tr("用量与进程监控", "Usage & Process Monitor"));
   const usage = document.createElement("div");
   usage.className = "status-usage";
   const limitsBar = new LimitsBar(() => setSidebarHidden(false));
-  body.append(sidebar.element, dock);
+  body.append(tools, sidebar.element, dock);
+  bindSidebarResize(sidebar.element);
   usage.append(limitsBar.element);
-  statusbar.append(usage, new MemoryBar({
+  /** The saved task is back on screen after startup (see `ready` below). */
+  let startupShown = false;
+  const memoryBar = new MemoryBar({
     focusAgent: (id, name) => void focusAgent(id, name).catch(reportError),
     openAgent: (name) => { hideProgress(); workspace.open(name); },
-  }).element, new RemoteButton().element, new PowerButton().element);
+    notify: (title, body) => void notifySend(MEMORY_NOTICE, title, body).catch(reportError),
+    visibleAgents: () => workspace.visibleAgents(),
+    // Nothing sleeps before the saved task is back on screen: its tabs are what "on screen" means (#361).
+    ready: () => startupShown,
+  });
+  statusbar.append(usage, memoryBar.element, new RemoteButton().element, new PowerButton().element);
   app.append(body, statusbar);
 
   // 进度 covers the task layout without touching it; picking any task or agent brings the layout back.
@@ -447,8 +792,12 @@ async function main() {
     sidebar.setProgressActive(true);
     refreshGoals();
     window.clearInterval(progressTimer);
-    progressTimer = window.setInterval(refreshGoals, 5000);
+    // Nobody reads the progress page while the window is hidden; it refreshes when shown (#361).
+    progressTimer = window.setInterval(() => { if (!document.hidden) refreshGoals(); }, 5000);
   }
+  document.addEventListener("visibilitychange", () => {
+    if (!document.hidden && !progress.element.hidden) refreshGoals();
+  });
   function hideProgress(): void {
     if (progress.element.hidden) return;
     progress.element.hidden = true;
@@ -470,13 +819,19 @@ async function main() {
   dismissUndo.setAttribute("aria-label", tr("关闭撤销提示", "Dismiss undo notice"));
   undoNotice.append(undoMessage, undoButton, dismissUndo);
   const endNotices = new EndNotices(async (name) => {
-    const file = await agentKill(name);
-    setTaskFile(file);
+    await agentKill(name);
+    await syncTasks();
     workspace.closePanel(name);
   }, () => workspace.api.activePanel?.view.content.focus?.());
   function endAgent(name: string): void {
     const agent = findAgent(name);
     if (agent) endNotices.schedule(name, agentLabel(agent));
+  }
+  /** "Make Lead" on a tab or a sidebar row (#355): it moves to the top of its task's order, which is what leads. */
+  function makeLead(name: string): void {
+    const task = taskOfAgent(getTasks(), name);
+    if (!task) return;
+    void taskMakeLead(task.id, leadOrder(task, getAgents(), getAgentOrder()[task.id], name)).then(syncTasks).catch(reportError);
   }
   const notices = document.createElement("div");
   notices.className = "undo-notices";
@@ -511,23 +866,116 @@ async function main() {
   };
   undoButton.addEventListener("click", reopenClosed);
 
-  const workspace = new Workspace(dock, {
+  /** The conversation in the drawer (#369), if any: it is the one being looked at, ahead of the tab in front. */
+  let inDrawerNow: string | null = null;
+  /** The conversation the person is looking at: the drawer's, else the tab in front. Its reply is the one seen. */
+  const looking = (name: string | null) => {
+    sidebar.setActive(name);
+    setActiveAgent(name);
+  };
+  const workspace = new Workspace(dockArea, {
     requestAddAgent: (anchor, group) => showAddAgentPopover(anchor, (kind) => addAgent(kind, group)),
     requestSplit: (anchor, group, direction) => split(direction, group, anchor),
     addAgent: (kind) => void addAgent(kind).catch(reportError),
     requestNewTask: (anchor) => requestNewTask(anchor),
     addProject: () => void addProject().catch(reportError),
     activeChanged: (name) => {
-      sidebar.setActive(name);
-      setActiveAgent(name);
+      if (!inDrawerNow) looking(name);
     },
-    selectTask,
+    tabChosen: resumeExited,
+    // ⇧⌘T for a tab of another task is a request for the view.
+    selectTask: (id) => {
+      if (getCurrentId() !== id) beginNav();
+      return selectTask(id);
+    },
     endAgent,
+    makeLead,
     tabClosed: (message) => {
       undoMessage.textContent = message;
       undoNotice.hidden = false;
       expireUndo();
     },
+  });
+  const reportOnScreen = onScreenReporter((names) => void onScreenSet(names).catch(reportError));
+  // Glass walls (#364): the task on screen's conversations, the lead first, each one look away.
+  const teamBar = new TeamBar({
+    current: () => {
+      const task = getCurrentTask();
+      if (!task || workspace.shown !== task.id) return null;
+      return { task, agents: getAgents(), order: getAgentOrder()[task.id] };
+    },
+    onScreen: () => onScreenNow(),
+    openTabs: () => workspace.openAgents(),
+    open: (name) => {
+      const id = workspace.shown;
+      if (id) void focusAgent(id, name).catch(reportError);
+    },
+    onlyLead: (lead, others) => workspace.onlyLead(lead, others),
+    find: findAgent,
+    setQuietReports: (taskId, quiet) => void taskSetQuietReports(taskId, quiet).then(setTaskFile).catch(reportError),
+    answer: (name) => {
+      hideProgress();
+      if (workspace.api.getPanel(name)) {
+        drawer.close(false);
+        workspace.open(name);
+        focusSoon(name);
+      } else drawer.show(name, true);
+    },
+    drawerShowing: () => drawer.showing,
+  });
+  dock.prepend(teamBar.element);
+  teamBar.element.after(teamBar.asks);
+  // One window per task (#369): the task's other conversations open here, over the lead's window.
+  const drawer = new AgentDrawer({
+    find: findAgent,
+    taskAgents: () => {
+      const task = getCurrentTask();
+      return task && workspace.shown === task.id ? task.agents : [];
+    },
+    openAsTab: (name) => workspace.open(name),
+    opened: openedByUser,
+    changed: () => {
+      inDrawerNow = drawer.showing;
+      looking(drawer.showing ?? workspace.activeAgent());
+      reportOnScreen(onScreenNow());
+      teamBar.render();
+    },
+    restoreFocus: () => requestAnimationFrame(() => {
+      // Nothing else took the keyboard meanwhile: it is nowhere, or still on the hidden drawer's own button.
+      const at = document.activeElement;
+      if (!drawer.showing && (at === null || at === document.body || drawer.element.contains(at))) workspace.focusActive();
+    }),
+  });
+  /** The keyboard to `name`'s tab once it is laid out in front, unless something newer took the front meanwhile. */
+  function focusSoon(name: string): void {
+    requestAnimationFrame(() => {
+      if (!drawer.showing && workspace.activeAgent() === name) workspace.focusActive();
+    });
+  }
+  /** The conversations on screen: the front tab of every group, and the one in the drawer. */
+  function onScreenNow(): string[] {
+    const names = workspace.visibleAgents();
+    return drawer.showing && !names.includes(drawer.showing) ? [...names, drawer.showing] : names;
+  }
+  dockArea.append(drawer.element);
+  // A click or the keyboard landing anywhere in the dock outside the drawer (a tab header, the visible part of the
+  // terminal under it) chooses that window: the drawer goes, and that one is looked at and typed into.
+  const leaveDrawer = (e: Event) => {
+    if (drawer.showing && e.target instanceof Node && !drawer.element.contains(e.target)) drawer.close(false);
+  };
+  dockArea.addEventListener("pointerdown", leaveDrawer, true);
+  dockArea.addEventListener("focusin", leaveDrawer, true);
+  /** Whether `name` opens in the drawer: a conversation of a task of several that is not its lead and has no tab. */
+  function inDrawer(task: NonNullable<ReturnType<typeof getCurrentTask>>, name: string): boolean {
+    const present = task.agents.filter((member) => findAgent(member));
+    const lead = taskLead(task, getAgents(), getAgentOrder()[task.id]);
+    return present.length > 1 && present.includes(name) && lead?.name !== name && !workspace.api.getPanel(name);
+  }
+  subscribe(() => teamBar.render());
+  subscribe(() => drawer.render());
+  workspace.watchOnScreen(() => {
+    reportOnScreen(onScreenNow());
+    teamBar.render();
   });
 
   /** Split a group (the active one by default): its front tab moves over, or a new agent opens on that side. */
@@ -537,26 +985,22 @@ async function main() {
     showAddAgentPopover(at, (kind) => addAgent(kind, group, direction));
   }
 
-  // The sidebar can be hidden (button by the traffic lights, Cmd+B); the choice survives a restart.
+  // Hiding the conversation list leaves the tools accessible. The choice survives a restart.
   const SIDEBAR_KEY = "shifu.sidebarHidden";
-  const sideToggle = document.createElement("button");
-  sideToggle.className = "icon-btn side-toggle";
-  sideToggle.innerHTML =
-    '<svg width="15" height="15" viewBox="0 0 15 15" fill="none" stroke="currentColor" stroke-width="1.3"><rect x="1.5" y="2.5" width="12" height="10" rx="1.8"/><path d="M5.5 2.5v10"/></svg>';
   const lightsDrag = document.createElement("div");
   lightsDrag.className = "lights-drag";
   lightsDrag.dataset.tauriDragRegion = "";
-  document.body.append(lightsDrag, sideToggle);
+  document.body.append(lightsDrag);
   const setSidebarHidden = (hidden: boolean) => {
     if (hidden) limitsBar.close();
     document.body.classList.toggle("side-hidden", hidden);
     sideToggle.title = hidden ? tr("显示侧栏  ⌘B", "Show Sidebar  ⌘B") : tr("隐藏侧栏  ⌘B", "Hide Sidebar  ⌘B");
     sideToggle.setAttribute("aria-label", hidden ? tr("显示侧栏", "Show Sidebar") : tr("隐藏侧栏", "Hide Sidebar"));
+    sideToggle.setAttribute("aria-expanded", String(!hidden));
     localStorage.setItem(SIDEBAR_KEY, hidden ? "1" : "0");
   };
   sideToggle.addEventListener("click", () => setSidebarHidden(!document.body.classList.contains("side-hidden")));
-  // With the sidebar hidden the traffic lights and this button sit over the top-left group's tab bar; that group
-  // (the first in document order) leaves them room.
+  // With the sidebar hidden, the top-left tab group leaves room for the macOS traffic lights.
   const markCorner = () => {
     dock.querySelectorAll(".under-lights").forEach((g) => g.classList.remove("under-lights"));
     dock.querySelector(".dv-groupview")?.classList.add("under-lights");
@@ -575,6 +1019,10 @@ async function main() {
     });
   };
   workspace.api.onDidLayoutChange(markCorner);
+  // The sidebar's width gives way to what the dock's groups need side by side (style.css `.sidebar`).
+  const dockMinimum = () => document.documentElement.style.setProperty("--dock-min", `${workspace.api.minimumWidth}px`);
+  workspace.api.onDidLayoutChange(dockMinimum);
+  dockMinimum();
   markCorner();
   setSidebarHidden(localStorage.getItem(SIDEBAR_KEY) === "1");
   // In full screen macOS draws the menu bar and the title bar strip (traffic lights) over the top of the page, and
@@ -585,10 +1033,19 @@ async function main() {
   };
   await listen<FullscreenInset>("fullscreen-inset", ({ payload }) => applyFullscreen(payload));
   fullscreenInset().then(applyFullscreen, reportError);
-  // The statusbar is already visible while restoring a task; its sidebar action must be ready first.
-  if (file.current) await showTask(file.current);
-  // First open: the one-screen guide (docs/ONBOARDING.md, 第 3 阶段). A failed read shows nothing.
-  if (shouldShowGuide(file.tasks.length, await guideDoneGet().catch(() => true))) showGuide(createTasks);
+  // The statusbar is already visible while restoring a task; its sidebar action must be ready first. So is the
+  // sidebar: a task picked there in that moment keeps the view (#317).
+  if (file.current && isLatestNav(startup)) await showTask(file.current);
+  startupShown = true;
+  memoryBar.restored();
+  // A restored role task: its folder's instructions are brought up to date before anything new starts there.
+  await prepareLaunchDir(taskDir(file.current));
+  // First open: the one-screen guide (docs/ONBOARDING.md, 第 3 阶段). A failed read shows nothing. Only the
+  // user's own tasks count: having opened the 项目经理 or a bot does not make it a returning start (#313).
+  // While which folders are Shifu's own is not known, no task counts (`ownershipKnown`).
+  const owned = sidebar.ownedDirs();
+  const ownCount = ownershipKnown(owned) ? ownTasks(file.tasks, owned).length : 0;
+  if (shouldShowGuide(ownCount, guideDone)) showGuide(createTasks);
   // Otherwise, while tmux or every agent CLI is missing, the setup checklist (the guide has it in step 1).
   else {
     const check = () => {
@@ -601,28 +1058,37 @@ async function main() {
     check();
   }
 
-  await listen<AgentView[]>("agents", async ({ payload }) => {
-    // Sessions created by the remote helper join their project's existing task without changing focus.
-    if (payload.some(agent => !taskOfAgent(getTasks(), agent.name))) {
-      try {setTaskFile(await tasksLoad());} catch (error) {reportError(error);}
-    }
-    setAgents(payload);
-    workspace.reconcile();
-  });
+  await watchAgents(
+    receive => listen<AgentsSnapshot | AgentView[]>("agents", ({ payload }) => receive(asAgentsSnapshot(payload))),
+    agentsList,
+    snapshot => {
+      // An event older than a list a command already brought is dropped.
+      if (!receiveAgents(snapshot)) return;
+      workspace.reconcile();
+      // Remote sessions join their existing task. A slow membership read must not hold up status changes.
+      if (snapshot.agents.some(agent => !taskOfAgent(getTasks(), agent.name))) void syncTasks();
+    },
+  ).catch(reportError);
 
   // The backend brings the window forward when a notification is clicked, then names the agent to jump to.
   await listen<{ agent: string }>("notify-jump", ({ payload }) => {
     if (!leaveRemoteController()) return;
     closeMenu();
     closeNewPopover();
+    if (payload.agent === MEMORY_NOTICE) return memoryBar.unfold();
     const task = taskOfAgent(getTasks(), payload.agent);
     if (task) void focusAgent(task.id, payload.agent).catch(reportError);
   });
   await listen<string>("notify-error", ({ payload }) => reportError(payload));
 
   // Cmd+N / Cmd+T / Cmd+W / Cmd+J / Cmd+O come from the native menu (the default Cmd+W would close the window).
-  await listen<string>("menu", ({ payload }) => {
-    if (handleRemoteControlMenu(payload)) return;
+  // Shifu → Language is saved whatever is in front, even the remote controller (menuroute.ts); when the window needs a
+  // restart to show it, the Appearance panel says so and offers the restart.
+  const languageMenu = (payload: string) => handleLanguageMenu(payload, languageSet, () => {
+    if (!document.querySelector(".theme-pop")) showAppearancePopover(sidebar.newButton);
+  }, reportError);
+  await listen<string>("menu", ({ payload }) => routeMenu(payload, { app: languageMenu, remote: handleRemoteControlMenu, leaveRemote: leaveRemoteController, workspace: workspaceMenu }));
+  function workspaceMenu(payload: string): void {
     closeMenu();
     if (payload === "new-task") requestNewTask(sidebar.newButton);
     else if (payload === "new")
@@ -636,12 +1102,19 @@ async function main() {
     else if (payload === "font-bigger") stepTerminal(1);
     else if (payload === "font-smaller") stepTerminal(-1);
     else if (payload === "font-default") stepTerminal(0);
-    else if (payload === "search") {
-      setSidebarHidden(false);
-      sidebar.focusSearch();
-    }
+    else if (payload === "sidebar-font-bigger") stepSidebar(1);
+    else if (payload === "sidebar-font-smaller") stepSidebar(-1);
+    else if (payload === "sidebar-font-default") stepSidebar(0);
+    else if (payload === "search") focusSearch();
     else if (payload === "appearance") showAppearancePopover(sidebar.newButton);
     else if (payload === "check-update") checkForUpdates();
+    // Help → Welcome Guide: the first-run guide again, at any time, over the Setup Checklist too (#313). One at a
+    // time. The remote controller steps aside for it (menuroute.ts). A guide (or checklist) waiting behind "Back to
+    // Setup" is brought back first, so the guide in the page is the one on screen (#322).
+    else if (payload === "welcome-guide") {
+      endSetupWait();
+      if (!document.querySelector(`.${WELCOME_GUIDE}`)) showGuide(createTasks);
+    }
     else if (payload === "setup-check") {
       void refreshClis().catch(reportError);
       showSetupChecklist();
@@ -651,7 +1124,7 @@ async function main() {
       const first = getWaitingList()[0];
       if (first) void focusAgent(first.task.id, first.agent.name).catch(reportError);
     }
-  });
+  }
 }
 
 main().catch((e) => {

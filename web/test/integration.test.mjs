@@ -9,6 +9,8 @@ import { spawn } from 'node:child_process';
 import { once } from 'node:events';
 import { fileURLToPath } from 'node:url';
 import { createService, call } from '../service.mjs';
+import { inLanguage } from '../lang.mjs';
+import { MAX_REQUEST } from '../broker.mjs';
 import { fixture } from './fixture.mjs';
 import { machineCapacity, readCapacity } from '../capacity.mjs';
 
@@ -21,7 +23,8 @@ const ok = response => { assert.equal(response.ok, true, JSON.stringify(response
 async function setup(options = {}) {
   const home = await mkdtemp(join(tmpdir(), 'sf-b-'));
   const web = await fixture();
-  const service = await createService({ home, connect, ...options });
+  // The fixture is on loopback, which task pages may only reach when opted in; only its own port is allowed.
+  const service = await createService({ home, connect, allowLocal: new URL(web.url).host, ...options });
   const request = value => call(home, value);
   const open = async task => ok(await request({ method: 'open', task, url: web.url }));
   const actor = async (task, label) => ok(await request({ method: 'join', task, label })).actorId;
@@ -443,9 +446,9 @@ test('大观察按需分页且UTF-8完整；回执轮转后旧顺序号仍不重
   } finally { await s.cleanup(); }
 });
 
-async function startWorker(home) {
+async function startWorker(home, allowLocal) {
   const child = spawn(process.execPath, [fileURLToPath(new URL('./worker.mjs', import.meta.url))], {
-    env: { ...process.env, SHIFU_WEB_HOME: home }, stdio: ['ignore', 'pipe', 'pipe'],
+    env: { ...process.env, SHIFU_WEB_HOME: home, SHIFU_WEB_ALLOW_LOCAL: allowLocal }, stdio: ['ignore', 'pipe', 'pipe'],
   });
   let stderr = '';
   child.stderr.on('data', chunk => { stderr += chunk.toString(); });
@@ -466,7 +469,7 @@ test('真实服务崩溃：未决记录保留、临时页丢失不伪造恢复�
   const request = value => call(home, value);
   const admin = async value => request({ ...value, controlToken: JSON.parse(await readFile(join(home, 'control.json'), 'utf8')).token });
   try {
-    worker = await startWorker(home);
+    worker = await startWorker(home, new URL(web.url).host);
     ok(await request({ method: 'open', task: 'crash', url: web.url }));
     const actorId = ok(await request({ method: 'join', task: 'crash', label: '崩溃测试A' })).actorId;
     const lease = ok(await request({ method: 'claim', task: 'crash', actorId })).lease;
@@ -487,7 +490,7 @@ test('真实服务崩溃：未决记录保留、临时页丢失不伪造恢复�
     });
     worker.kill('SIGKILL'); await once(worker, 'exit'); assert.equal((await pending).phase, 'outcome_unknown'); await destroyed;
     assert(!(await inventory.send('Target.getBrowserContexts')).browserContextIds.includes(info.browserContextId));
-    worker = await startWorker(home);
+    worker = await startWorker(home, new URL(web.url).host);
     const status = ok(await request({ method: 'status' }));
     assert.equal(status.tasks.length, 0);
     assert.equal(status.recovery[0].pending.phase, 'outcome_unknown');
@@ -612,5 +615,33 @@ test('读取失败是普通失败：范围不存在时不报未知结果，任�
     assert.equal(failed.error.phase, 'not_dispatched');
     assert.equal(ok(await s.request({ method: 'find', task: 'scope', actorId: a, lease, queries: ['ONLY-NEXT-PAGE'] })).results[0].found, true);
     ok(await s.request({ method: 'close', task: 'scope', actorId: a, lease, discard: true }));
+  } finally { await s.cleanup(); }
+});
+
+test('同一服务按每个调用方的语言回复，错误码和阶段不变', required, async () => {
+  const s = await setup();
+  try {
+    const missing = { method: 'join', task: 'no-such-task', label: 'A' };
+    const zh = await inLanguage('zh', () => s.request(missing));
+    const en = await inLanguage('en', () => s.request(missing));
+    assert.equal(zh.ok, false);
+    assert.deepEqual([en.error.code, en.error.phase], [zh.error.code, zh.error.phase]);
+    assert.match(zh.error.message, /[一-鿿]/);
+    assert.doesNotMatch(en.error.message, /[一-鿿]/, en.error.message);
+  } finally { await s.cleanup(); }
+});
+
+test('语言字段不占请求上限：正好64 KiB的请求仍送到服务', required, async () => {
+  const s = await setup();
+  try {
+    const request = { method: 'join', task: 'no-such-task', label: 'A', note: '' };
+    request.note = 'x'.repeat(MAX_REQUEST - Buffer.byteLength(JSON.stringify(request) + '\n'));
+    assert.equal(Buffer.byteLength(JSON.stringify(request) + '\n'), MAX_REQUEST);
+    for (const language of ['zh', 'en']) {
+      const reply = await inLanguage(language, () => s.request(request));
+      assert.equal(reply.error.code, 'TASK_NOT_FOUND', JSON.stringify(reply.error));
+    }
+    request.note += 'x';
+    await assert.rejects(s.request(request), error => error.code === 'REQUEST_TOO_LARGE');
   } finally { await s.cleanup(); }
 });

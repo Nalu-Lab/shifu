@@ -3,10 +3,12 @@ import { PtySize } from "./ptysize";
 import { Terminal } from "@xterm/xterm";
 import type { IBufferCellPosition, ILink } from "@xterm/xterm";
 import type { GroupPanelPartInitParameters, IContentRenderer } from "dockview";
+import { attachErrorText } from "./attacherror";
 import { agentLaunchFailure, clipboardWrite, codexFileLinkLabels, dropSave, pathOpen, pathReveal, pathsResolve, ptyKill, ptyResize, ptyWrite, termAttach, termLeaveScroll, termShiftEnter } from "./api";
 import { TerminalInput } from "./terminalinput";
-import { decodeOsc52 } from "./clipboard";
+import { decodeOsc52, osc52Allowed } from "./clipboard";
 import { catchDroppedInput } from "./imeinput";
+import { saveDroppedFiles } from "./drops";
 import { mouseReport } from "./mousereport";
 import { pageNotches, ScrollStrip, wheelNotches, wheelReport } from "./scrollstrip";
 import { type Cell, CodexFileLinkLabelCache, fileUris, glueRows, linkColumns, linkChoices, needsCodexFileLinkLabels, opensOutsideShifu, parseLinkTarget, pathCandidates, shellEscape, underlinedFileLinks } from "./links";
@@ -15,7 +17,7 @@ import { wordFormat } from "./filekind";
 import { openFile } from "./preview";
 import { getTheme, isDark, onThemeChange, terminalTheme, type Theme } from "./theme";
 import { getFontSizes, onFontSizesChange } from "./fontsize";
-import { beginPtyAttach, register, unregister } from "./ptybus";
+import { beginPtyAttach, ensurePtyClaim, register, unregister } from "./ptybus";
 import { findAgent, reportError, subscribe } from "./store";
 import { paintBanner } from "./launchfailure";
 import { tr } from "./i18n";
@@ -30,6 +32,34 @@ function terminalAppearance(theme: Theme) {
     // xterm uses half this target for dim text, including the composer placeholder.
     minimumContrastRatio: isDark(theme.bg) ? 1 : 6,
   };
+}
+
+/**
+ * How long a press on underlined Codex text may wait to learn whether it is a file link (`holdPress`). The answer
+ * normally takes a few milliseconds; the limit is for when it does not come (a first read of a
+ * long transcript, a backend that is busy). 300 ms is about the longest a click can lag before it feels unanswered,
+ * and it is shorter than a double click's interval, so the second click of one is rarely the first to wait.
+ */
+const HOLD_LIMIT_MS = 300;
+
+interface HeldPress {
+  at: IBufferCellPosition;
+  screen: HTMLElement;
+  /** The press, then its release and any further clicks on the same cell, as they came. */
+  events: MouseEvent[];
+  /** Set once the press is known to be on a file link; it then only waits for its release. */
+  link?: ILink;
+  end: () => void;
+}
+
+const inLink = (link: ILink, cell: IBufferCellPosition | undefined) => !!cell
+  && (cell.y > link.range.start.y || (cell.y === link.range.start.y && cell.x >= link.range.start.x))
+  && (cell.y < link.range.end.y || (cell.y === link.range.end.y && cell.x <= link.range.end.x));
+
+/** An SGR report of the mouse moving with no button down (button bits 3, motion bit 32). */
+function mouseMoved(data: string): boolean {
+  const m = /^\x1b\[<(\d+);\d+;\d+M$/.exec(data);
+  return !!m && (Number(m[1]) & 35) === 35;
 }
 
 /** A dockview panel holding one xterm.js bound to `tmux attach` for one agent. */
@@ -54,6 +84,9 @@ export class TerminalPanel implements IContentRenderer {
   private size: PtySize | null = null;
   private name = "";
   private readonly fileLinkLabels = new CodexFileLinkLabelCache();
+  /** A held press is being handed to the program (see `holdPress`). */
+  private replayingPress = false;
+  private held: HeldPress | null = null;
   /** The dock group this terminal sits in; file tabs open beside it. */
   private group: unknown = undefined;
   private ptyId: number | null = null;
@@ -68,6 +101,12 @@ export class TerminalPanel implements IContentRenderer {
   /** Keys go out in order, also when one first waits for tmux to leave scroll mode. */
   private readonly outbox = new TerminalInput();
   private destroyed = false;
+  /** When the user last clicked or typed in this terminal (see `osc52Allowed`). */
+  private lastInput = -Infinity;
+  /** Dockview's view of whether this panel is on screen (an inactive tab is not), read by the OSC 52 gate. */
+  private dockVisible: () => boolean = () => true;
+  /** The one reconnect check after the client exited; cancelled when the panel goes. */
+  private retryTimer: number | undefined;
   /** The start time of the exited agent the banner was last painted for (null: running); a change repaints it. */
   private shownExited: number | null = null;
   /** Bumped per question to the backend, so an older answer never paints over a newer one. */
@@ -105,6 +144,7 @@ export class TerminalPanel implements IContentRenderer {
   init(params: GroupPanelPartInitParameters): void {
     this.name = params.params?.agent ?? params.api.id;
     this.group = params.api.group;
+    this.dockVisible = () => params.api.isVisible;
     params.api.onDidGroupChange(() => (this.group = params.api.group));
     if (!this.opened) this.open();
     params.api.onDidActiveChange(({ isActive }) => {
@@ -132,18 +172,31 @@ export class TerminalPanel implements IContentRenderer {
     // Codex also opens links on mouse input, so forwarding the same click opens a second browser tab.
     const screen = this.host.querySelector<HTMLElement>(".xterm-screen")!;
     screen.addEventListener("mousedown", (e) => {
-      if (e.button === 0 && this.term.modes.mouseTrackingMode !== "none" && screen.classList.contains("xterm-cursor-pointer")) {
+      if (this.replayingPress) return;
+      const claim = () => {
         e.preventDefault();
         this.term.focus();
         e.stopPropagation();
-      }
+      };
+      if (this.held && this.joinsHeld(e, screen)) return claim();
+      if (e.button !== 0 || this.term.modes.mouseTrackingMode === "none") return;
+      const known = screen.classList.contains("xterm-cursor-pointer");
+      const at = known ? undefined : this.codexTitleAt(e, screen);
+      if (!known && !at) return;
+      claim();
+      if (at) this.holdPress(e, at, screen);
     });
     this.term.attachCustomKeyEventHandler((e) => this.onKey(e));
     // The OSC 52 arrives after the mouse button is up, outside any click or key, so the page may not be allowed
     // to write the clipboard itself; the backend can.
+    // Only the terminal the user is working in may write the clipboard (see `osc52Allowed`).
+    for (const type of ["pointerdown", "pointerup", "keydown"])
+      this.host.addEventListener(type, () => (this.lastInput = Date.now()), true);
     this.term.parser.registerOscHandler(52, (data) => {
       const text = decodeOsc52(data);
-      if (text !== null) void clipboardWrite(text).catch(reportError);
+      const visibility = this.dockVisible() ? getComputedStyle(this.host).visibility : "hidden";
+      if (text !== null && osc52Allowed(document, this.host, visibility, Date.now() - this.lastInput))
+        void clipboardWrite(text).catch(reportError);
       return true;
     });
     this.term.registerLinkProvider({ provideLinks: (y, done) => void this.provideLinks(y).then(done, () => done(undefined)) });
@@ -197,6 +250,7 @@ export class TerminalPanel implements IContentRenderer {
     // keydown must be swallowed too, or xterm.js sends its own CR for it and the message is submitted.
     if (e.key === "Enter" && e.shiftKey) {
       if (e.type === "keydown") {
+        this.flushHeld();
         const kind = findAgent(this.name)?.kind;
         if (kind === "claude" || kind === "codex" || kind === "codebuddy") this.afterScroll(() => termShiftEnter(this.name, this.ptyId ?? undefined).catch(reportError));
         // Kimi and Antigravity take Ctrl-J as a new line.
@@ -257,20 +311,27 @@ export class TerminalPanel implements IContentRenderer {
           path.start < title.end && path.end > title.start));
         return !overlapsPath;
       });
-      return [...explicitPaths, ...titles]
-        .map((alternatives) => alternatives
+      return [
+        ...explicitPaths.map((links) => ({ links, titled: false })),
+        ...titles.map((links) => ({ links, titled: true })),
+      ].map(({ links, titled }) => ({
+        titled,
+        alternatives: links
           .filter((link) => cells[link.start].y <= y && cells[link.end - 1].y >= y)
-          .map((link) => ({ link, cells, split })))
-        .filter((alternatives) => alternatives.length > 0);
+          .map((link) => ({ link, cells, split })),
+      })).filter(({ alternatives }) => alternatives.length > 0);
     });
     if (choices.length === 0) return undefined;
     const cwd = agent?.cwd ?? "";
-    const paths = choices.flat().filter(({ link }) => link.kind === "path");
+    // A title from the transcript is still a link if its destination has moved. Check it on click, so
+    // the press stays in Shifu even when the file is missing or the filesystem is slow.
+    const paths = choices.filter(({ titled }) => !titled)
+      .flatMap(({ alternatives }) => alternatives.filter(({ link }) => link.kind === "path"));
     const resolved = paths.length ? await pathsResolve(paths.map(({ link }) => link.target), cwd) : [];
     const links: ILink[] = [];
-    for (const alts of choices) {
-      // The first choice that is a web link or names something that exists.
-      const found = alts.find((candidate) => candidate.link.kind === "url" || resolved[paths.indexOf(candidate)]);
+    for (const { alternatives, titled } of choices) {
+      const found = titled ? alternatives[0]
+        : alternatives.find((candidate) => candidate.link.kind === "url" || resolved[paths.indexOf(candidate)]);
       if (!found) continue;
       const l = found.link;
       // In a split, a multirow range would also make the neighboring pane clickable.
@@ -284,11 +345,143 @@ export class TerminalPanel implements IContentRenderer {
         links.push({ range, text: l.target, activate: () => void pathOpen(l.target).catch(reportError) });
         continue;
       }
+      if (titled) {
+        const files = l.files;
+        links.push({
+          range,
+          text: l.target,
+          activate: (e) => void (files
+            ? this.filesMenu(e, files, cwd)
+            : this.resolvePathMenu(e, l.target, cwd, l.line)).catch(reportError),
+        });
+        continue;
+      }
       const hit = resolved[paths.indexOf(found)]!;
-      const files = l.files;
-      links.push({ range, text: hit.path, activate: (e) => files ? void this.filesMenu(e, files, cwd).catch(reportError) : this.pathMenu(e, hit.path, hit.is_dir, l.line) });
+      links.push({ range, text: hit.path, activate: (e) => this.pathMenu(e, hit.path, hit.is_dir, l.line) });
     }
     return links;
+  }
+
+  /** The cell under the mouse (1-based, as link ranges are). */
+  private cellAt(e: MouseEvent, screen: HTMLElement): IBufferCellPosition | undefined {
+    const box = screen.getBoundingClientRect();
+    const x = Math.floor((e.clientX - box.left) * this.term.cols / box.width) + 1;
+    const row = Math.floor((e.clientY - box.top) * this.term.rows / box.height);
+    if (x < 1 || x > this.term.cols || row < 0 || row >= this.term.rows) return undefined;
+    return { x, y: row + this.term.buffer.active.viewportY + 1 };
+  }
+
+  /** Where a press lands on underlined text in a Codex conversation, which may be a file title (see `holdPress`). */
+  private codexTitleAt(e: MouseEvent, screen: HTMLElement): IBufferCellPosition | undefined {
+    if (findAgent(this.name)?.kind !== "codex") return undefined;
+    const at = this.cellAt(e, screen);
+    return at && this.term.buffer.active.getLine(at.y - 1)?.getCell(at.x - 1)?.isUnderline() ? at : undefined;
+  }
+
+  /**
+   * A press on underlined Codex text that xterm has no link for. xterm learns a row's links when the mouse enters
+   * the row, and the answer for a file title comes from the backend: a press can arrive before it does (a tap right
+   * after the pointer moves), and a title drawn on the row the pointer was already in is not asked about again.
+   * Codex opens such a title in its own reader inside the terminal (#335), so the press waits here for a fresh
+   * answer, at most `HOLD_LIMIT_MS`: a file link opens Shifu's menu on release, and anything else gets the press,
+   * and what followed it, in order (`releaseHeld`). One press is held at a time. Until the answer, its release and
+   * further clicks on the same cell (a double click) wait with it; any other input sends it on first.
+   */
+  private holdPress(down: MouseEvent, at: IBufferCellPosition, screen: HTMLElement): void {
+    const onUp = (e: MouseEvent) => {
+      // Only the release of the press waiting last; `releaseHeld` has ended the hold before its copies go out.
+      if (e.button !== 0 || held.events[held.events.length - 1].type !== "mousedown") return;
+      held.events.push(e);
+      if (held.link) this.activateHeld(held);
+    };
+    // A link's release that never arrives (the window lost the mouse meanwhile): the hold ends when the window
+    // loses focus, or the mouse next moves with no button down.
+    const lost = (e: Event) => {
+      const waiting = !!held.link && held.events.length === 1;
+      if (waiting && (e.type === "blur" || (e as MouseEvent).buttons === 0)) held.end();
+    };
+    const timer = window.setTimeout(() => {
+      if (this.held === held && !held.link) this.releaseHeld();
+    }, HOLD_LIMIT_MS);
+    const held: HeldPress = {
+      at, screen, events: [down],
+      end: () => {
+        window.clearTimeout(timer);
+        document.removeEventListener("mouseup", onUp, true);
+        document.removeEventListener("mousemove", lost, true);
+        window.removeEventListener("blur", lost);
+        if (this.held === held) this.held = null;
+      },
+    };
+    this.held = held;
+    document.addEventListener("mouseup", onUp, true);
+    document.addEventListener("mousemove", lost, true);
+    window.addEventListener("blur", lost);
+    this.linkAt(at).then((link) => {
+      if (this.held !== held) return;
+      if (!link) return this.releaseHeld();
+      held.link = link;
+      window.clearTimeout(timer);
+      if (held.events.length > 1) this.activateHeld(held);
+    }, () => {
+      if (this.held === held) this.releaseHeld();
+    });
+  }
+
+  /** The link under a cell, asked afresh. Asked once more when the conversation moved on meanwhile (a reply ending
+   *  as its title is clicked), since `provideLinks` gives no answer about a screen that may have changed. */
+  private async linkAt(at: IBufferCellPosition): Promise<ILink | undefined> {
+    for (let attempt = 0; ; attempt++) {
+      const before = findAgent(this.name);
+      const link = (await this.provideLinks(at.y))?.find((candidate) => inLink(candidate, at));
+      const now = findAgent(this.name);
+      const moved = now?.session_id !== before?.session_id || now?.status_since !== before?.status_since || now?.last_message !== before?.last_message;
+      if (link || !moved || attempt === 1) return link;
+    }
+  }
+
+  /** Whether a press while another is held belongs with it: a left press on the same cell, before the answer. Any
+   *  other press sends the held one on first, so the program sees them in the order they were made. */
+  private joinsHeld(e: MouseEvent, screen: HTMLElement): boolean {
+    const held = this.held!;
+    const at = e.button === 0 && !held.link ? this.cellAt(e, screen) : undefined;
+    if (at?.x === held.at.x && at.y === held.at.y) {
+      held.events.push(e);
+      return true;
+    }
+    // A link still waiting for its release here lost it (the button came up outside the window).
+    this.releaseHeld();
+    return false;
+  }
+
+  /** The held press was on a file link and has been released: one menu, however many clicks waited with it. */
+  private activateHeld(held: HeldPress): void {
+    const release = held.events[1];
+    held.end();
+    if (held.link && inLink(held.link, this.cellAt(release, held.screen))) held.link.activate(release, held.link.text);
+  }
+
+  /** Later input goes after a press still waiting to be sent on. */
+  private flushHeld(): void {
+    if (this.held && !this.held.link && !this.replayingPress) this.releaseHeld();
+  }
+
+  /** Give the program the held press and what waited with it, through xterm so each report keeps its encoding.
+   *  A button still down is released by the hand: xterm listens for that once it has seen the press. */
+  private releaseHeld(): void {
+    const held = this.held;
+    if (!held) return;
+    held.end();
+    // Never from a screen that is off the page or has no size (a parked panel): xterm would measure nothing and
+    // write NaN coordinates to the pane, which the program reads as typed text starting with Esc.
+    const box = held.screen.getBoundingClientRect();
+    if (held.link || !held.screen.isConnected || box.width <= 0 || box.height <= 0) return;
+    this.replayingPress = true;
+    try {
+      for (const e of held.events) (e.type === "mousedown" ? held.screen : document).dispatchEvent(new MouseEvent(e.type, e));
+    } finally {
+      this.replayingPress = false;
+    }
   }
 
   /** OSC 8 labels in Codex/Claude output use the same file menu as visible paths, rather than window.open. */
@@ -296,15 +489,19 @@ export class TerminalPanel implements IContentRenderer {
     const link = parseLinkTarget(uri, true);
     if (!link) return;
     if (link.kind === "url") return pathOpen(link.target);
-    const paths = await pathsResolve(pathCandidates(link.target), findAgent(this.name)?.cwd ?? "");
+    return this.resolvePathMenu(e, link.target, findAgent(this.name)?.cwd ?? "", link.line);
+  }
+
+  private async resolvePathMenu(e: MouseEvent, target: string, cwd: string, line?: number): Promise<void> {
+    const paths = await pathsResolve(pathCandidates(target), cwd);
     const hit = paths.find((p) => p !== null);
-    if (!hit) throw new Error(tr(`文件不存在：${link.target}`, `File not found: ${link.target}`));
-    this.pathMenu(e, hit.path, hit.is_dir, link.line);
+    if (!hit) throw new Error(tr(`文件不存在：${target}`, `File not found: ${target}`));
+    this.pathMenu(e, hit.path, hit.is_dir, line);
   }
 
   /** Real paths when the drop names them; otherwise WebKit only hands over bytes, so save a copy and use its path. */
   private async dropFiles(paths: string[], files: File[]): Promise<void> {
-    const all = paths.length ? paths : await Promise.all(files.map(async (f) => dropSave(f.name, await f.arrayBuffer())));
+    const all = paths.length ? paths : await saveDroppedFiles(files, dropSave);
     if (all.length === 0) return;
     this.term.paste(all.map(shellEscape).join(" ") + " ");
     this.term.focus();
@@ -339,6 +536,7 @@ export class TerminalPanel implements IContentRenderer {
       const hit = hits.find((h) => h !== null && !h.is_dir);
       return hit ? [hit] : [];
     });
+    if (!found.length) throw new Error(tr("找不到链接指向的文件", "No linked file found"));
     showMenu(e.clientX, e.clientY, found.map(({ path }) => {
       const inShifu = !opensOutsideShifu(path) || wordFormat(path) !== null;
       return {
@@ -362,6 +560,8 @@ export class TerminalPanel implements IContentRenderer {
   /** Typed or mouse input from xterm.js. The first key after a wheel turn takes tmux out of scroll mode first, so
    *  it reaches the program: CodeBuddy does not take the mouse, and its pickers ignored Enter after a scroll. */
   private key(data: string): void {
+    // Keys, wheel turns and other presses do not overtake a press still waiting; the mouse merely moving may.
+    if (!mouseMoved(data)) this.flushHeld();
     this.typed?.sent(); // now, not when it goes out: the input-method check runs before a queued key leaves
     const mouse = mouseReport(data);
     if (mouse) {
@@ -380,6 +580,7 @@ export class TerminalPanel implements IContentRenderer {
   /** Wheel turns from the scroll bar: the same reports a mouse over the middle of the terminal sends. */
   private wheel(up: boolean, count: number): void {
     const report = wheelReport(up, Math.ceil(this.term.cols / 2), Math.ceil(this.term.rows / 2));
+    this.flushHeld();
     this.scrolled = true;
     this.strip.noteWheel(up ? count : -count);
     this.afterScroll(() => this.send(report.repeat(count)), false);
@@ -455,6 +656,7 @@ export class TerminalPanel implements IContentRenderer {
     const finish = beginPtyAttach();
     try {
       const [cols, rows] = [this.term.cols, this.term.rows];
+      await ensurePtyClaim();
       const id = await termAttach(this.name, cols, rows);
       if (this.destroyed) {
         unregister(id);
@@ -467,7 +669,7 @@ export class TerminalPanel implements IContentRenderer {
       this.outbox.attach(id);
       this.syncScrollStrip();
       register(id, {
-        data: (data) => this.term.write(data),
+        data: (data, done) => this.term.write(data, done),
         exit: (code) => {
           if (this.ptyId !== id) return;
           this.outbox.invalidate();
@@ -478,7 +680,10 @@ export class TerminalPanel implements IContentRenderer {
           this.needsReattach = true;
           this.term.write(tr(`\r\n[已断开 ${code ?? "?"}]\r\n`, `\r\n[Disconnected ${code ?? "?"}]\r\n`));
           // One retry for a client that died while its agent is still running.
-          setTimeout(() => this.onAgents(), 1000);
+          window.clearTimeout(this.retryTimer);
+          this.retryTimer = window.setTimeout(() => {
+            if (!this.destroyed) this.onAgents();
+          }, 1000);
         },
       });
     } catch (e) {
@@ -486,7 +691,7 @@ export class TerminalPanel implements IContentRenderer {
       // Drop keys intended for the failed attachment and reconnect on a live-agent update.
       this.outbox.invalidate();
       this.needsReattach = true;
-      if (!this.destroyed && !findAgent(this.name)?.exited) reportError(e);
+      if (!this.destroyed && !findAgent(this.name)?.exited) reportError(attachErrorText(this.name, e instanceof Error ? e.message : String(e)));
     } finally {
       finish();
       this.attaching = false;
@@ -517,6 +722,8 @@ export class TerminalPanel implements IContentRenderer {
   }
 
   dispose(): void {
+    // A press still waiting belongs to a screen that is leaving the page: it is dropped, not sent on later.
+    this.held?.end();
     const pool = TerminalPanel.parked;
     if (!this.opened || this.ptyId === null || pool.has(this.name) || findAgent(this.name)?.exited) {
       this.destroy();
@@ -540,6 +747,8 @@ export class TerminalPanel implements IContentRenderer {
 
   private destroy(): void {
     this.destroyed = true;
+    this.held?.end();
+    window.clearTimeout(this.retryTimer);
     this.outbox.invalidate();
     this.unsubscribe?.();
     this.unsubscribeTheme();

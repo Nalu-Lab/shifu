@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import type { AgentView, Mark, Status } from "./format";
-import { inDraggedOrder, pickFolder, projectsOf, type Task, taskLabel, taskNeedsYou, taskStatus, waitingList, waitingPresentation, withPickedFolders } from "./tasks";
+import { setChinese } from "./i18n";
+import { inDraggedOrder, isOwnedDir, setupOnlyDirs, newTaskFolders, newTaskPreselect, ownershipKnown, ownTasks, pickFolder, projectsOf, type Task, folded, leadFirst, leadOrder, taskDoor, taskLead, taskLabel, taskNeedsYou, taskStatus, waitingList, waitingPresentation, withPickedFolders } from "./tasks";
 
 function agent(name: string, status: Status, since = 1, mark?: Mark, title: string | null = null): AgentView {
   return { name, kind: "claude", cwd: "/w", dir_name: "w", branch: null, title, status, status_since: since, last_message: null, exited: status === "exited", mark };
@@ -53,6 +54,80 @@ describe("projectsOf", () => {
       ["a", ["t1", "t3", "t4"]],
       ["b", ["t2"]],
     ]);
+  });
+});
+
+describe("taskLead", () => {
+  const trip = task("trip", "/w", 1, ["codex-trip", "claude-trip", "kimi-trip"]);
+  const members = [agent("outside", "running"), agent("kimi-trip", "needs_reply", 1, "new"), agent("claude-trip", "running", 2), agent("codex-trip", "idle")];
+
+  it("is the first conversation the task started, whatever their states", () => {
+    expect(taskLead(trip, members)?.name).toBe("codex-trip");
+    // Not the status-first order the sidebar used before (#355): the lead does not move when a state changes.
+    expect(taskLead(trip, [...members].reverse())?.name).toBe("codex-trip");
+  });
+
+  it("is the first of the dragged order, which may name only some of them", () => {
+    expect(taskLead(trip, members, ["claude-trip", "codex-trip"])?.name).toBe("claude-trip");
+    expect(taskLead(trip, members, ["gone", "outside", "kimi-trip"])?.name).toBe("kimi-trip");
+  });
+
+  it("skips a conversation that no longer exists, and is undefined for an empty task", () => {
+    expect(taskLead(trip, members.filter((a) => a.name !== "codex-trip"))?.name).toBe("claude-trip");
+    expect(taskLead(task("empty", "/w", 1), members)).toBeUndefined();
+  });
+
+  it("lists the lead first, then the dragged order", () => {
+    expect(leadFirst(trip, members, ["kimi-trip", "claude-trip", "codex-trip"]).map((a) => a.name)).toEqual(["kimi-trip", "claude-trip", "codex-trip"]);
+    // Without an order the lead still comes first, the rest by status.
+    expect(leadFirst(trip, members).map((a) => a.name)).toEqual(["codex-trip", "kimi-trip", "claude-trip"]);
+  });
+
+  it("makes a conversation the lead by putting it first and keeping the rest as shown", () => {
+    expect(leadOrder(trip, members, undefined, "claude-trip")).toEqual(["claude-trip", "codex-trip", "kimi-trip"]);
+    expect(taskLead(trip, members, leadOrder(trip, members, undefined, "claude-trip"))?.name).toBe("claude-trip");
+  });
+});
+
+describe("taskDoor", () => {
+  const trip = task("trip", "/w", 1, ["codex-trip", "claude-trip", "kimi-trip"]);
+
+  it("opens on the lead, even when another conversation is working", () => {
+    const busy = [agent("codex-trip", "idle"), agent("claude-trip", "running"), agent("kimi-trip", "running")];
+    expect(taskDoor(trip, busy)?.name).toBe("codex-trip");
+    expect(taskDoor(trip, busy, ["kimi-trip"])?.name).toBe("kimi-trip");
+  });
+
+  it("opens on a conversation that needs the user first, an approval before a reply", () => {
+    const waiting = [agent("codex-trip", "running"), agent("claude-trip", "needs_reply", 1, "new"), agent("kimi-trip", "needs_approval", 5)];
+    expect(taskDoor(trip, waiting)?.name).toBe("kimi-trip");
+    expect(taskDoor(trip, waiting.slice(0, 2))?.name).toBe("claude-trip");
+  });
+
+  it("opens an exited lead too: opening it is what resumes it", () => {
+    expect(taskDoor(trip, [agent("codex-trip", "exited"), agent("claude-trip", "idle")])?.name).toBe("codex-trip");
+  });
+});
+
+describe("folded", () => {
+  const trip = task("trip", "/w", 1, ["codex-trip", "claude-trip", "kimi-trip", "qwen-trip"]);
+
+  it("says the lead's state and counts the others, most urgent first", () => {
+    const members = [agent("codex-trip", "running"), agent("claude-trip", "needs_reply", 1, "new"), agent("kimi-trip", "needs_approval"), agent("qwen-trip", "needs_reply", 1, "new")];
+    const got = folded(trip, members, undefined, 10);
+    expect([got?.lead.name, got?.leadKey, got?.counts]).toEqual(["codex-trip", "running", [["needs_approval", 1], ["new", 2]]]);
+    expect(folded(trip, members, undefined, 10)?.text).toBe("运行中  +3：1 等你批准，2 做完了");
+    setChinese(false);
+    try {
+      expect(folded(trip, members, undefined, 10)?.text).toBe("Running  +3: 1 needs your approval, 2 done");
+    } finally {
+      setChinese(true);
+    }
+  });
+
+  it("is null for a task of one conversation, or none", () => {
+    expect(folded(trip, [agent("codex-trip", "running")], undefined, 10)).toBeNull();
+    expect(folded(trip, [], undefined, 10)).toBeNull();
   });
 });
 
@@ -256,5 +331,60 @@ describe("a folder picked for a new task", () => {
     const projects = projectsOf([task("t1", "/w/a", 10)]);
     expect(withPickedFolders(projects, ["/w/pm"], new Set(["/w/pm", null]))).toEqual(projects);
     expect(withPickedFolders(projects, [])).toEqual(projects);
+  });
+});
+
+describe("New Task outside the pinned roles' folders (#313)", () => {
+  const owned = { roles: ["/h/pm", "/h/daily"], botsRoot: "/h/bots" };
+  const tasks = [task("pm", "/h/pm", 30), task("old", "/w/old", 10), task("new", "/w/new", 20), task("cat", "/h/bots/tabby", 40)];
+
+  it("tells Shifu's own folders by path, bots included whether or not their profiles could be read", () => {
+    for (const path of ["/h/pm", "/h/daily", "/h/bots/tabby", "/h/bots/my-cat"]) expect(isOwnedDir(path, owned)).toBe(true);
+    for (const path of ["/w/old", "/h/bots", "/h/bots/tabby/src", "/h/botsy/x", "/h/pm2"]) expect(isOwnedDir(path, owned)).toBe(false);
+  });
+
+  it("counts only the user's own tasks", () => {
+    expect(ownTasks(tasks, owned).map((t) => t.id)).toEqual(["old", "new"]);
+    expect(ownTasks([task("pm", "/h/pm", 1)], owned)).toEqual([]);
+  });
+
+  it("keeps the current task's folder while it is the user's own", () => {
+    expect(newTaskPreselect("/w/old", tasks, owned)).toBe("/w/old");
+  });
+
+  it("falls back to the newest own project after the Project Manager or a bot was opened", () => {
+    expect(newTaskPreselect("/h/pm", tasks, owned)).toBe("/w/new");
+    expect(newTaskPreselect("/h/bots/tabby", tasks, owned)).toBe("/w/new");
+    expect(newTaskPreselect(undefined, tasks, owned)).toBe("/w/new");
+  });
+
+  it("selects nothing when the user has no project yet, or while Shifu's folders are not known", () => {
+    expect(newTaskPreselect("/h/pm", [task("pm", "/h/pm", 1)], owned)).toBeUndefined();
+    expect(newTaskPreselect(undefined, [], owned)).toBeUndefined();
+    expect(ownershipKnown({ roles: ["/h/pm", null], botsRoot: "/h/bots" })).toBe(false);
+    expect(newTaskPreselect("/w/old", tasks, { roles: ["/h/pm", "/h/daily"], botsRoot: null })).toBeUndefined();
+    // A project row's "+" names its folder; a role's or bot's never becomes the suggestion.
+    expect(newTaskPreselect("/h/bots/cheddar", tasks, owned)).toBe("/w/new");
+    expect(newTaskPreselect("/h/bots/cheddar", tasks, { roles: [null, "/h/daily"], botsRoot: null })).toBeUndefined();
+  });
+
+  it("leaves the setup checklist's install task out, unless the user works in that folder too", () => {
+    const install = { ...task("setup", "/Users/me", 50), setup: true };
+    expect(ownTasks([install], owned)).toEqual([]);
+    expect(newTaskPreselect("/Users/me", [install], owned)).toBeUndefined();
+    expect(newTaskPreselect("/Users/me", [install, ...tasks], owned)).toBe("/w/new");
+    expect(newTaskFolders([install], [], [], owned)).toEqual([]);
+    expect([...setupOnlyDirs([install], owned)]).toEqual(["/Users/me"]);
+    // Chosen on purpose: a task of their own there, or a picked folder.
+    const mine = task("mine", "/Users/me", 60);
+    expect(newTaskPreselect("/Users/me", [install, mine], owned)).toBe("/Users/me");
+    expect([...setupOnlyDirs([install, mine], owned)]).toEqual([]);
+    expect([...setupOnlyDirs([install], owned, ["/Users/me"])]).toEqual([]);
+    expect(newTaskFolders([install], [], ["/Users/me"], owned)).toEqual(["/Users/me"]);
+  });
+
+  it("never lists a role's or bot's folder, picked or not", () => {
+    expect(newTaskFolders(tasks, [], ["/w/fresh", "/h/daily", "/h/bots/calico"], owned)).toEqual(["/w/new", "/w/old", "/w/fresh"]);
+    expect(newTaskFolders([task("pm", "/h/pm", 1)], [], [], owned)).toEqual([]);
   });
 });

@@ -5,7 +5,7 @@
  *  checklist steps aside meanwhile and comes back by itself once the detection sees the result. Nothing runs
  *  without a click. Shown on the empty page and in the first-run guide until ready, and from the app menu any
  *  time. */
-import { type CliFound, type CliReport, type SetupExtras, clipboardWrite, pathOpen, setupExtras, setupOpen, setupTabIdle } from "./api";
+import { type CliFound, type CliReport, type SetupExtras, type SetupTabAction, clipboardWrite, pathOpen, setupExtras, setupNodeRemove, setupOpen, setupTabIdle } from "./api";
 import { getClis, onClisChange, refreshClis, splitAgents } from "./models";
 import { missingLine } from "./newpopover";
 import { reportError } from "./store";
@@ -14,8 +14,9 @@ import { tr } from "./i18n";
 export type CheckState = "ok" | "missing" | "note" | "info";
 
 /** One click: install or sign in to agent `kind`, set up browser use, set up Computer Use or allow it once set up
- *  (both install the helper Shifu carries if needed and open its permission window), open notification settings. */
-export type SetupDo = "install" | "login" | "browser" | "computer" | "allow" | "notifications";
+ *  (both install the helper Shifu carries if needed and open its permission window), open notification settings;
+ *  install, update or remove Shifu's own Node.js (src/node_runtime.rs). */
+export type SetupDo = "install" | "login" | "browser" | "computer" | "allow" | "notifications" | "node" | "node-update" | "node-remove";
 export interface SetupAction {
   do: SetupDo;
   kind: string;
@@ -28,6 +29,8 @@ export interface CheckItem {
   detail: string;
   /** The button for this row. */
   action?: SetupAction;
+  /** A second button (Remove next to Update). */
+  also?: SetupAction;
   /** A command to copy, only where Shifu cannot run it (tmux in a build that does not carry it). */
   command?: string;
   url?: string;
@@ -47,9 +50,10 @@ export function setupReady(report: CliReport | null): boolean {
 /** Its one-line installer needs npm, which comes with Node. */
 const needsNode = (agent: CliFound): boolean => /^\s*(npm|npx)\s/.test(agent.install_command ?? "");
 
-/** Shifu can run its one-line installer here: it has one, and npm is there when it needs npm. */
+/** Shifu can run its one-line installer here: it has one, and npm is there when it needs npm, or Shifu can download
+ *  its own Node first (setup.rs types `shifu node install` before the npm line). */
 const canInstall = (report: CliReport, agent: CliFound): boolean =>
-  Boolean(agent.install_command) && !(needsNode(agent) && !report.npm);
+  Boolean(agent.install_command) && !(needsNode(agent) && !report.npm && !report.node?.supported);
 
 /** A row for an agent that is not installed: Install when Shifu can run its installer here. */
 export function missingItem(report: CliReport, agent: CliFound): CheckItem {
@@ -94,6 +98,35 @@ export const pageOnly = (report: CliReport): CliFound[] => missingAgents(report)
 /** "Not installed: Kimi · Antigravity": each opens its install page; null when there is none. */
 export const pageLinks = (report: CliReport): HTMLElement | null => missingLine(pageOnly(report).map((a) => ({ kind: a.kind, name: a.name })));
 
+/** Shifu's own Node.js: once installed, its version with Update and Remove; with no Node at all, Install (an
+ *  npm-based agent's Install also gets it first). Nothing where Shifu cannot download Node, or the person's own
+ *  Node is there and Shifu's is not. */
+export function nodeItem(report: CliReport): CheckItem | null {
+  const node = report.node;
+  if (!node?.supported) return null;
+  if (node.version) {
+    const own = Boolean(report.npm && node.dir && !report.npm.startsWith(node.dir));
+    const detail = own
+      ? tr(`${node.version}，Shifu 自带；你自己的 Node 优先`, `${node.version}, Shifu's own; your own Node comes first`)
+      : tr(`${node.version}，Shifu 自带`, `${node.version}, Shifu's own`);
+    return {
+      label: "Node.js",
+      state: "ok",
+      detail,
+      action: { do: "node-update", kind: "", name: "Node.js" },
+      also: { do: "node-remove", kind: "", name: "Node.js" },
+    };
+  }
+  if (report.npm) return null;
+  return {
+    label: "Node.js",
+    state: "info",
+    detail: tr("没装；装 npm 类 Agent 时 Shifu 会自己下载", "Not installed; Shifu downloads it when an npm-based agent needs it"),
+    action: { do: "node", kind: "", name: "Node.js" },
+    url: NODE_URL,
+  };
+}
+
 function tmuxItem(report: CliReport): CheckItem {
   if (report.tmux) return { label: "tmux", state: "ok", detail: report.tmux_bundled ? tr("内置", "Built in") : tr("已装", "Installed") };
   return { label: "tmux", state: "missing", detail: tr("必需。在终端里运行：", "Required. Run in Terminal:"), command: "brew install tmux", url: TMUX_URL };
@@ -105,7 +138,7 @@ export function extraItems(report: CliReport, extras: SetupExtras | null): Check
   const computer: CheckItem = { label: tr("电脑操作", "Computer use"), state: "info", detail: tr("正在检查…", "Checking…") };
   if (extras) {
     if (extras.browser) Object.assign(browser, { state: "ok", detail: tr("可用", "Ready") });
-    else if (report.npm) Object.assign(browser, { state: "note", detail: tr("未设置", "Not set up"), action: { do: "browser", kind: "", name: "" } });
+    else if (report.npm || report.node?.supported) Object.assign(browser, { state: "note", detail: tr("未设置", "Not set up"), action: { do: "browser", kind: "", name: "" } });
     else Object.assign(browser, { state: "note", detail: tr("需要 Node.js", "Needs Node.js"), url: NODE_URL });
     if (extras.computer === "ready") Object.assign(computer, { state: "ok", detail: tr("可用", "Ready") });
     else if (extras.computer === "permissions") Object.assign(computer, { state: "note", detail: tr("需授权", "Needs permission"), action: { do: "allow", kind: "", name: "" } });
@@ -129,6 +162,8 @@ export function setupChecks(report: CliReport, extras: SetupExtras | null = null
   const installed = agentsOf(report).filter((a) => a.path !== null);
   if (installed.length > 0) items.push(...installed.map((a) => agentItem(report, a)));
   else items.push({ label: "Agent", state: "missing", detail: tr("没找到，装一个：", "None found. Install one:") }, ...installItems(report));
+  const node = nodeItem(report);
+  if (node) items.push(node);
   return [...items, ...extraItems(report, extras)];
 }
 
@@ -143,7 +178,12 @@ function button(text: string, className: string, onClick: () => void): HTMLButto
 export function actionText(action: SetupAction): string {
   switch (action.do) {
     case "install":
+    case "node":
       return tr("安装", "Install");
+    case "node-update":
+      return tr("更新", "Update");
+    case "node-remove":
+      return tr("移除…", "Remove…");
     case "login":
       return tr("登录", "Sign In");
     case "allow":
@@ -160,23 +200,31 @@ export function actionText(action: SetupAction): string {
 export function tabLabel(action: SetupAction): string {
   if (action.do === "install") return tr(`安装 ${action.name}`, `Install ${action.name}`);
   if (action.do === "login") return tr(`登录 ${action.name}`, `Sign in to ${action.name}`);
+  if (action.do === "node") return tr("安装 Node.js", "Install Node.js");
+  if (action.do === "node-update") return tr("更新 Node.js", "Update Node.js");
   return tr("设置浏览器", "Browser Setup");
 }
 
 /** Opens a terminal action's tab (main.ts: setup_run, then shows it); the tab's agent name. */
-type OpenTab = (kind: string, action: "install" | "login" | "browser", label: string) => Promise<string | null>;
+type OpenTab = (kind: string, action: SetupTabAction, label: string) => Promise<string | null>;
 let openTab: OpenTab = () => Promise.reject(new Error("not ready"));
 export function setSetupTabOpener(open: OpenTab): void {
   openTab = open;
 }
 
-/** Whether the detection now shows what `action` was for. */
+/** Whether the detection now shows what `action` was for. An update has no such sign (it may find nothing newer):
+ *  it is done when its command exits. */
 function done(action: SetupAction, extras: SetupExtras | null): boolean {
   const agent = getClis()?.agents.find((a) => a.kind === action.kind);
   if (action.do === "install") return agent?.path != null;
   if (action.do === "login") return agent?.signed_in !== false;
+  if (action.do === "node") return getClis()?.node?.version != null;
+  if (action.do === "node-update") return false;
   return extras?.browser === true;
 }
+
+/** The terminal action whose tab's shell is watched for the command exiting. */
+const watchesTab = (action: SetupAction): boolean => action.do === "install" || action.do === "node" || action.do === "node-update";
 
 const POLL_MS = 3000;
 const POLL_FOR_MS = 20 * 60 * 1000;
@@ -184,6 +232,9 @@ const POLL_FOR_MS = 20 * 60 * 1000;
 const START_GRACE_MS = 10_000;
 /** Which action is under way, shown on its row. */
 let running: SetupAction | null = null;
+/** A terminal action's tab is being opened (a second click meanwhile would open a second tab), or Shifu's Node is
+ *  being removed (a tab opened meanwhile would run a command on a runtime that is on its way out). */
+let opening = false;
 /** The install whose command exited without the agent showing up (offline, a proxy, an npm error). */
 let stalled: SetupAction | null = null;
 
@@ -191,6 +242,40 @@ let stalled: SetupAction | null = null;
  *  time for a command that failed at once) and the agent is still not found. */
 export function installStalled(idle: boolean | null, seenBusy: boolean, elapsedMs: number): boolean {
   return idle === true && (seenBusy || elapsedMs >= START_GRACE_MS);
+}
+
+/** One terminal action's run. Its polls answer late: one may land after 返回 and a newer action has started. */
+export interface SetupRun {
+  /** Still the latest run and not finished: its poll results still count. */
+  live(): boolean;
+  /** Ends the run once; later calls do nothing. */
+  finish(): void;
+}
+let latestRun = 0;
+
+/** Starts a run; `end` is called once, told whether the run is still the latest (only then may it touch the shared
+ *  setup state: `running`, the overlay). */
+export function startSetupRun(end: (latest: boolean) => void): SetupRun {
+  const token = ++latestRun;
+  let over = false;
+  return {
+    live: () => !over && token === latestRun,
+    finish: () => {
+      if (over) return;
+      over = true;
+      end(token === latestRun);
+    },
+  };
+}
+
+/** The run whose 返回 button is up, and the overlay waiting behind it. */
+let waiting: { overlay: HTMLElement; run: SetupRun } | null = null;
+
+/** Ends the wait an overlay is hidden behind, as 返回 does: the overlay is back on screen. An overlay names itself
+ *  when it closes, so its 返回 button, its polls and its row's "in progress" never outlive it. With no overlay named
+ *  it is whichever one waits: the menu asked for the checklist or the guide, and the one in the page is hidden. */
+export function endSetupWait(overlay?: HTMLElement): void {
+  if (waiting && (!overlay || waiting.overlay === overlay)) waiting.run.finish();
 }
 
 const STALLED = (): string => tr("没装完，见标签页", "Install didn't finish — see the tab");
@@ -203,34 +288,70 @@ export async function runAction(action: SetupAction, overlay: HTMLElement, repai
     repaint();
     return;
   }
-  const tab = await openTab(action.kind, action.do, tabLabel(action));
+  // Nothing below starts while a tab is opening or its command may still be running: not a second tab, and not the
+  // removal of the Node an install or update is using.
+  if (running || opening) return;
+  if (action.do === "node-remove") {
+    opening = true;
+    delete overlay.dataset.removeArmed;
+    try {
+      await setupNodeRemove();
+      await refreshClis();
+    } finally {
+      opening = false;
+    }
+    repaint();
+    return;
+  }
+  opening = true;
+  let tab: string | null;
+  try {
+    tab = await openTab(action.kind, action.do as SetupTabAction, tabLabel(action));
+  } finally {
+    opening = false;
+  }
+  // Closed while the tab was opening (Escape, 关闭, 跳过): the command runs in its tab, and there is no overlay left
+  // to step aside for it or to come back.
+  if (!overlay.isConnected) return;
   running = action;
   stalled = null;
   overlay.hidden = true;
+  // Stepping aside for another action is not a confirmation left waiting.
+  delete overlay.dataset.removeArmed;
   const backText = tr("返回准备情况", "Back to Setup");
-  const back = button(backText, "btn primary setup-back", () => finish());
-  document.body.append(back);
-  const started = Date.now();
-  let seenBusy = false;
-  const timer = window.setInterval(() => {
-    if (Date.now() - started > POLL_FOR_MS) return window.clearInterval(timer);
-    const extras = action.do === "browser" ? setupExtras().catch(() => null) : Promise.resolve(null);
-    // Asked before the detection, so a command that exited after installing is seen installed, not stalled.
-    const idle = action.do === "install" && tab ? setupTabIdle(tab).catch(() => null) : Promise.resolve(null);
-    void idle.then((i) => Promise.all([i, refreshClis(), extras])).then(([i, , e]) => {
-      if (done(action, e)) return finish();
-      if (i === false) seenBusy = true;
-      stalled = installStalled(i, seenBusy, Date.now() - started) ? action : null;
-      back.textContent = stalled ? `${STALLED()} · ${backText}` : backText;
-    }).catch(() => undefined);
-  }, POLL_MS);
-  function finish(): void {
+  const run = startSetupRun((latest) => {
     window.clearInterval(timer);
     back.remove();
+    if (waiting?.run === run) waiting = null;
+    if (!latest) return;
     running = null;
     overlay.hidden = false;
     repaint();
-  }
+  });
+  const back = button(backText, "btn primary setup-back", () => run.finish());
+  document.body.append(back);
+  waiting = { overlay, run };
+  const started = Date.now();
+  let seenBusy = false;
+  const timer = window.setInterval(() => {
+    if (!run.live()) return window.clearInterval(timer);
+    // Given up: bring the overlay back rather than leave the row "in progress" and the 返回 button up for good.
+    if (Date.now() - started > POLL_FOR_MS) return run.finish();
+    const extras = action.do === "browser" ? setupExtras().catch(() => null) : Promise.resolve(null);
+    // Asked before the detection, so a command that exited after installing is seen installed, not stalled.
+    const idle = watchesTab(action) && tab ? setupTabIdle(tab).catch(() => null) : Promise.resolve(null);
+    void idle.then((i) => Promise.all([i, refreshClis(), extras])).then(([i, , e]) => {
+      // A poll that answers after 返回 (or after a newer action started) changes nothing.
+      if (!run.live()) return;
+      if (done(action, e)) return run.finish();
+      if (i === false) seenBusy = true;
+      const exited = installStalled(i, seenBusy, Date.now() - started);
+      // An update that exited is over, whatever it found; its tab says what it did.
+      if (exited && action.do === "node-update") return run.finish();
+      stalled = exited ? action : null;
+      back.textContent = stalled ? `${STALLED()} · ${backText}` : backText;
+    }).catch(() => undefined);
+  }, POLL_MS);
 }
 
 function row(item: CheckItem, overlay: HTMLElement | null, repaint: () => void): HTMLElement {
@@ -239,20 +360,37 @@ function row(item: CheckItem, overlay: HTMLElement | null, repaint: () => void):
   const head = document.createElement("div");
   head.className = "setup-item-head";
   const same = (a: SetupAction | null): boolean => Boolean(item.action && a?.do === item.action.do && a.kind === item.action.kind);
-  const detail = same(stalled) ? STALLED() : same(running) ? tr("进行中…", "In progress…") : item.detail;
+  // 移除… clicked once, waiting for the second click. Kept on the overlay, not on the button: the rows are built again
+  // whenever the detection or the permission check answers, and that is no reason to forget the first click.
+  const armed = (action: SetupAction): boolean => action.do === "node-remove" && overlay?.dataset.removeArmed === "1";
+  const removing = [item.action, item.also].some((a) => a && armed(a));
+  const detail = removing
+    ? removeWarning(getClis()?.node?.agents ?? [])
+    : same(stalled) ? STALLED() : same(running) ? tr("进行中…", "In progress…") : item.detail;
   head.append(
     Object.assign(document.createElement("span"), { className: "setup-mark", textContent: MARKS[item.state], ariaHidden: "true" }),
     Object.assign(document.createElement("span"), { className: "setup-label", textContent: item.label }),
     Object.assign(document.createElement("span"), { className: "setup-detail", textContent: detail }),
   );
-  if (item.action && overlay) {
-    const action = item.action;
-    const go = button(actionText(action), "btn setup-go", () => {
+  const detailEl = head.lastElementChild as HTMLElement;
+  for (const action of overlay ? [item.action, item.also] : []) {
+    if (!action || !overlay) continue;
+    const confirm = tr("确认移除", "Confirm Remove");
+    const go = button(armed(action) ? confirm : actionText(action), "btn setup-go", () => {
+      // Removing takes the agents installed with it too: a second click confirms, after saying so.
+      if (action.do === "node-remove" && !armed(action)) {
+        overlay.dataset.removeArmed = "1";
+        go.textContent = confirm;
+        detailEl.textContent = removeWarning(getClis()?.node?.agents ?? []);
+        return;
+      }
       go.disabled = true;
       runAction(action, overlay, repaint).catch(reportError).finally(() => (go.disabled = false));
     });
     head.append(go);
-  } else if (item.url) {
+  }
+  // nodejs.org stays next to Shifu's own Install: the way to do it by hand when the download cannot be made.
+  if (item.url && (!item.action || !overlay || item.action.do === "node")) {
     const url = item.url;
     const link = button(item.url === NODE_URL ? "nodejs.org" : tr("安装说明", "Install guide"), "link-btn", () => pathOpen(url).catch(reportError));
     link.title = url;
@@ -270,6 +408,13 @@ function row(item: CheckItem, overlay: HTMLElement | null, repaint: () => void):
     li.append(line);
   }
   return li;
+}
+
+/** What removing Shifu's Node also removes. */
+export function removeWarning(agents: string[]): string {
+  if (agents.length === 0) return tr("移除 Shifu 自带的 Node.js？", "Remove Shifu's own Node.js?");
+  const names = agents.join(tr("、", ", "));
+  return tr(`连同用它装的 ${names} 一起移除？`, `Remove it along with ${names}, installed with it?`);
 }
 
 /** A list of rows; buttons act and hide `overlay` while a terminal action runs. */
@@ -309,8 +454,10 @@ export function setupNotes(report: CliReport | null): HTMLElement[] {
 let openClose: (() => void) | null = null;
 
 /** The checklist over the window, from the menu or at start while something is missing. Repainted whenever the
- *  detection answers again (重新检查, coming back to the window, an action finishing). */
+ *  detection answers again (重新检查, coming back to the window, an action finishing). Asked for while it (or the
+ *  guide) waits behind 返回, it comes back as 返回 would bring it. */
 export function showSetupChecklist(): void {
+  endSetupWait();
   if (openClose) return;
   const overlay = document.createElement("div");
   overlay.className = "guide setup-overlay";
@@ -352,6 +499,7 @@ export function showSetupChecklist(): void {
     stop();
     window.removeEventListener("keydown", onKey, true);
     window.removeEventListener("focus", checkExtras);
+    endSetupWait(overlay);
     overlay.remove();
     openClose = null;
   };

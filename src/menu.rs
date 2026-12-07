@@ -32,32 +32,40 @@ fn recent_path() -> std::path::PathBuf {
 pub fn load_recent() -> Res<Vec<String>> {
     let path = recent_path();
     match std::fs::read_to_string(&path) {
-        Ok(text) => serde_json::from_str(&text).map_err(|e| format!("{} 格式不对: {e}", path.display())),
+        Ok(text) => serde_json::from_str(&text).map_err(|e| crate::trf!("{} 格式不对: {e}", "{} is malformed: {e}", path.display())),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
-        Err(e) => Err(format!("读 {} 失败: {e}", path.display())),
+        Err(e) => Err(crate::trf!("读 {} 失败: {e}", "Could not read {}: {e}", path.display())),
     }
 }
 
-/// `shifu new` 成功后调用。原子写入，和 agent 文件一样。
+/// `shifu new` 成功后调用。读、改、写在 recent.json 所在目录的锁里做，两个同时开的对话不会互相吞掉记录；
+/// 写入是原子的，读的人不会读到半个文件。
 pub fn record_recent(dir: &str) -> Res<()> {
-    let list = push_recent(&load_recent().unwrap_or_default(), dir);
     let path = recent_path();
-    let tmp = path.with_extension(format!("json.{}.tmp", std::process::id()));
-    let text = serde_json::to_string_pretty(&list).map_err(|e| format!("序列化失败: {e}"))?;
-    std::fs::write(&tmp, text).map_err(|e| format!("写 {} 失败: {e}", tmp.display()))?;
-    std::fs::rename(&tmp, &path).map_err(|e| format!("改名到 {} 失败: {e}", path.display()))
+    let home = shifu_home();
+    std::fs::create_dir_all(&home).map_err(|e| crate::trf!("创建 {} 失败: {e}", "Creating {} failed: {e}", home.display()))?;
+    let _lock = crate::agent::lock_in(&home)?;
+    let list = push_recent(&load_recent().unwrap_or_default(), dir);
+    let text = serde_json::to_string_pretty(&list).map_err(|e| crate::trf!("序列化失败: {e}", "Could not serialize: {e}"))?;
+    crate::app_session::write_atomic(&path, &text).map_err(|e| crate::trf!("写 {} 失败: {e}", "Could not write {}: {e}", path.display()))
 }
 
 fn base_name(dir: &str) -> &str {
     dir.rsplit('/').find(|p| !p.is_empty()).unwrap_or(dir)
 }
 
+/// display-menu 会先把命令当格式展开一次，所以 `#` 写成 `##`，命令到 tmux 手里还是原样。
 fn item(name: String, key: &str, command: String) -> MenuItem {
-    MenuItem { name, key: key.to_string(), command }
+    MenuItem { name, key: key.to_string(), command: no_format(&command) }
 }
 
+fn no_format(s: &str) -> String {
+    s.replace('#', "##")
+}
+
+/// run-shell 也会把命令展开一次格式，`#` 同样要写成 `##`。
 fn run_shell(shell_command: &str) -> String {
-    format!("run-shell {}", tmux_dq(shell_command))
+    format!("run-shell {}", tmux_dq(&no_format(shell_command)))
 }
 
 fn new_in(shifu: &str, kind: &str, dir: &str) -> String {
@@ -79,11 +87,11 @@ pub fn new_menu(shifu: &str, base_dir: &str, recent: &[String]) -> Vec<MenuItem>
     let initial = if menu_safe(base_dir) { base_dir } else { "" };
     let prompt = format!(
         "command-prompt -p {} -I {} {}",
-        tmux_dq("agent:,目录:"),
+        tmux_dq(crate::lang::tr("agent:,目录:", "agent:,folder:")),
         tmux_dq(&format!("claude,{initial}")),
         tmux_dq(&new_prompt_template(shifu))
     );
-    items.push(item("其他目录…".to_string(), "o", prompt));
+    items.push(item(crate::lang::tr("其他目录…", "Other folder…").to_string(), "o", prompt));
     items
 }
 
@@ -91,20 +99,22 @@ pub fn new_menu(shifu: &str, base_dir: &str, recent: &[String]) -> Vec<MenuItem>
 /// `page` 是打开菜单时侧栏所在的页（窗口 id）：菜单项经 run-shell 执行时拿不到可靠的「当前页」，
 /// 实测会落到主页上，所以把页直接写进命令。
 pub fn agent_menu(shifu: &str, name: &str, exited: bool, page: &str) -> Vec<MenuItem> {
-    let act = |action: &str| run_shell(&format!("{} act {action} {name} {page}", sh_quote(shifu)));
+    // 名字和页都来自记录文件和 tmux，加引号；页为空时不传，和以前一样让 `shifu act` 自己去问当前页
+    let page = if page.is_empty() { String::new() } else { format!(" {}", sh_quote(page)) };
+    let act = |action: &str| run_shell(&format!("{} act {action} {}{page}", sh_quote(shifu), sh_quote(name)));
     let mut items = vec![
-        item("跳过去".to_string(), "j", act("jump")),
-        item("并排到右边".to_string(), "v", act("right")),
-        item("并排到下面".to_string(), "b", act("below")),
-        item("单独成页".to_string(), "u", act("own")),
-        item("平均排列".to_string(), "=", act("even")),
-        item("在 Finder 打开".to_string(), "o", act("finder")),
+        item(crate::lang::tr("跳过去", "Jump to").to_string(), "j", act("jump")),
+        item(crate::lang::tr("并排到右边", "Split right").to_string(), "v", act("right")),
+        item(crate::lang::tr("并排到下面", "Split below").to_string(), "b", act("below")),
+        item(crate::lang::tr("单独成页", "Own page").to_string(), "u", act("own")),
+        item(crate::lang::tr("平均排列", "Even out").to_string(), "=", act("even")),
+        item(crate::lang::tr("在 Finder 打开", "Open in Finder").to_string(), "o", act("finder")),
     ];
     if exited {
-        items.push(item("恢复会话".to_string(), "R", act("resume")));
+        items.push(item(crate::lang::tr("恢复会话", "Resume session").to_string(), "R", act("resume")));
     }
     items.push(item(String::new(), "", String::new()));
-    items.push(item("关闭".to_string(), "X", act("close")));
+    items.push(item(crate::lang::tr("关闭", "Close").to_string(), "X", act("close")));
     items
 }
 
@@ -192,7 +202,7 @@ mod tests {
         assert_eq!(last.name, "其他目录…");
         assert_eq!(
             last.command,
-            "command-prompt -p \"agent:,目录:\" -I \"claude,/w/proj\" \"run-shell \\\"'/p/shifu' new '%1' '%2' --focus\\\"\""
+            "command-prompt -p \"agent:,目录:\" -I \"claude,/w/proj\" \"set -g @shifu_new_agent \\\"%1%\\\" ; set -g @shifu_new_dir \\\"%2%\\\" ; run-shell \\\"'/p/shifu' new ##{q:@shifu_new_agent} ##{q:@shifu_new_dir} --focus\\\"\""
         );
     }
 
@@ -203,13 +213,13 @@ mod tests {
             names(&running),
             ["跳过去", "并排到右边", "并排到下面", "单独成页", "平均排列", "在 Finder 打开", "", "关闭"]
         );
-        assert_eq!(running[0].command, "run-shell \"'/p/shifu' act jump claude-a @7\"");
-        assert_eq!(running[1].command, "run-shell \"'/p/shifu' act right claude-a @7\"");
-        assert_eq!(running[2].command, "run-shell \"'/p/shifu' act below claude-a @7\"");
-        assert_eq!(running[3].command, "run-shell \"'/p/shifu' act own claude-a @7\"");
-        assert_eq!(running[4].command, "run-shell \"'/p/shifu' act even claude-a @7\"");
-        assert_eq!(running[5].command, "run-shell \"'/p/shifu' act finder claude-a @7\"");
-        assert_eq!(running.last().unwrap().command, "run-shell \"'/p/shifu' act close claude-a @7\"");
+        assert_eq!(running[0].command, "run-shell \"'/p/shifu' act jump 'claude-a' '@7'\"");
+        assert_eq!(running[1].command, "run-shell \"'/p/shifu' act right 'claude-a' '@7'\"");
+        assert_eq!(running[2].command, "run-shell \"'/p/shifu' act below 'claude-a' '@7'\"");
+        assert_eq!(running[3].command, "run-shell \"'/p/shifu' act own 'claude-a' '@7'\"");
+        assert_eq!(running[4].command, "run-shell \"'/p/shifu' act even 'claude-a' '@7'\"");
+        assert_eq!(running[5].command, "run-shell \"'/p/shifu' act finder 'claude-a' '@7'\"");
+        assert_eq!(running.last().unwrap().command, "run-shell \"'/p/shifu' act close 'claude-a' '@7'\"");
     }
 
     #[test]
@@ -217,8 +227,20 @@ mod tests {
         let exited = agent_menu("/p/shifu", "claude-a", true, "@7");
         assert!(names(&exited).contains(&"恢复会话"));
         let item = exited.iter().find(|i| i.name == "恢复会话").unwrap();
-        assert_eq!(item.command, "run-shell \"'/p/shifu' act resume claude-a @7\"");
+        assert_eq!(item.command, "run-shell \"'/p/shifu' act resume 'claude-a' '@7'\"");
         assert!(!names(&agent_menu("/p/shifu", "claude-a", false, "@7")).contains(&"恢复会话"));
+    }
+
+    #[test]
+    fn agent_menu_quotes_name_and_page() {
+        // 名字和页来自记录文件，含引号、`$`、`;`、空格时也只是一个参数；`#` 要挡住 display-menu 和 run-shell 两次格式展开
+        let items = agent_menu("/p/shifu", "a'b \"c\" $x; #{d}", false, "@1; #(e)");
+        assert_eq!(
+            items[0].command,
+            r#"run-shell "'/p/shifu' act jump 'a'\\''b \"c\" \$x; ####{d}' '@1; ####(e)'""#
+        );
+        // 没有页时不传，`shifu act` 自己去问当前页
+        assert_eq!(agent_menu("/p/shifu", "claude-a", false, "")[0].command, "run-shell \"'/p/shifu' act jump 'claude-a'\"");
     }
 
     #[test]

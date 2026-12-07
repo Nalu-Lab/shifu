@@ -4,6 +4,8 @@
 import { spawn } from "node:child_process";
 
 const SHIFU = "__SHIFU_BIN__";
+const HOOK_TIMEOUT = 5000;
+const KILL_GRACE = 2000;
 
 export default function (pi) {
   // A pi started from inside this agent (its bash tool) inherits SHIFU_ID; only the outermost one reports.
@@ -12,6 +14,8 @@ export default function (pi) {
   process.env.SHIFU_STATUS_OWNER = String(process.pid);
 
   let queue = Promise.resolve();
+  // A hook gets HOOK_TIMEOUT, then SIGTERM, then SIGKILL after KILL_GRACE; the queue moves on regardless, so a
+  // hook that ignores SIGTERM (or a child of it holding the pipe) cannot hold up the ones after it.
   function send(event, input) {
     return new Promise((resolve) => {
       let child;
@@ -20,9 +24,14 @@ export default function (pi) {
       } catch {
         return resolve();
       }
-      const timer = setTimeout(() => child.kill(), 5000);
-      child.on("error", () => { clearTimeout(timer); resolve(); });
-      child.on("close", () => { clearTimeout(timer); resolve(); });
+      let kill;
+      const finish = () => { clearTimeout(term); clearTimeout(kill); resolve(); };
+      const term = setTimeout(() => {
+        try { child.kill("SIGTERM"); } catch {}
+        kill = setTimeout(() => { try { child.kill("SIGKILL"); } catch {} finish(); }, KILL_GRACE);
+      }, HOOK_TIMEOUT);
+      child.on("error", finish);
+      child.on("exit", finish);
       child.stdin.on("error", () => {}); // The hook may exit before reading when the agent was removed.
       child.stdin.end(JSON.stringify(input));
     });
@@ -34,11 +43,15 @@ export default function (pi) {
     return queue;
   }
 
-  pi.on("session_start", (_event, ctx) => hook("SessionStart", ctx));
+  // Why the session started (Pi's `reason`: startup, reload, new, resume, fork), passed on as `source`: a session
+  // picked with /resume or forked has history to reopen even before the next prompt (#315).
+  pi.on("session_start", (event, ctx) => hook("SessionStart", ctx, typeof event?.reason === "string" ? { source: event.reason } : {}));
   pi.on("agent_start", (_event, ctx) => hook("UserPromptSubmit", ctx));
   pi.on("agent_end", (event, ctx) => {
-    const last = [...event.messages].reverse().find((m) => m.role === "assistant");
-    const text = (last?.content ?? []).filter((c) => c.type === "text").map((c) => c.text).join("\n")
+    const messages = Array.isArray(event?.messages) ? event.messages : [];
+    const last = [...messages].reverse().find((m) => m?.role === "assistant");
+    const content = Array.isArray(last?.content) ? last.content : typeof last?.content === "string" ? [{ type: "text", text: last.content }] : [];
+    const text = content.filter((c) => c?.type === "text" && typeof c.text === "string").map((c) => c.text).join("\n")
       || (last?.errorMessage ? `Error: ${last.errorMessage}` : "");
     return hook("Stop", ctx, text ? { last_assistant_message: text } : {});
   });

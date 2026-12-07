@@ -2,10 +2,11 @@
 import { convertFileSrc } from "@tauri-apps/api/core";
 import type { GroupPanelPartInitParameters, IContentRenderer, PanelUpdateEvent, Parameters } from "dockview";
 import MarkdownIt from "markdown-it";
-import { docxPreview, fileRead, fileSave, pathOpen, pathReveal } from "./api";
+import { docxPreview, fileRead, fileSave, pathOpen, pathReveal, previewAllow, previewRelease } from "./api";
 import { CANNOT_SHOW, cannotShow, wordFormat } from "./filekind";
 import { reportError } from "./store";
 import { tr } from "./i18n";
+import { PAGE_SANDBOX, PreviewRefused, TabGrants, markdownImageAllowed, markdownTarget, previewUrl, type PreviewKind } from "./untrusted";
 
 const IMAGE: Record<string, string> = {
   png: "image/png",
@@ -22,7 +23,7 @@ const MARKDOWN = new Set(["md", "markdown", "mdown"]);
 // File contents run in the app's own document: raw HTML must stay escaped.
 const markdown = new MarkdownIt({ html: false, linkify: true });
 /**
- * Played straight from disk over the asset protocol, which answers range requests: a 100 MB video starts at once,
+ * Played straight from disk over the `preview:` protocol (preview.rs), which answers range requests: a 100 MB video starts at once,
  * seeks, and never goes through `file_read` (that copies the whole file over IPC and refuses anything past 30 MB).
  */
 const MEDIA: Record<string, "video" | "audio"> = {
@@ -54,7 +55,13 @@ export class FilePanel implements IContentRenderer {
   readonly element = document.createElement("div");
   private readonly body = document.createElement("div");
   private readonly urls: string[] = [];
+  /** What this tab opened on the `preview:` protocol; given back when it closes. */
+  private readonly grants = new TabGrants(previewAllow, previewRelease);
   private loaded = false;
+  /** Counts `load` calls: one that was overtaken (Reload clicked again) shows nothing when its file arrives. */
+  private loads = 0;
+  private htmlToggle: HTMLButtonElement | null = null;
+  private htmlSource: HTMLElement | null = null;
   private markdownToggle: HTMLButtonElement | null = null;
   private markdownSource = false;
   private line?: number;
@@ -132,21 +139,12 @@ export class FilePanel implements IContentRenderer {
     }
     // A web page is shown rendered; the button flips to its source, which is where a clicked line number points.
     if (HTML.has(ext)) {
-      let showingSource = false;
-      const toggle = button(tr("看源码", "View Source"), async () => {
-        const showSource = !showingSource;
-        showingSource = showSource;
-        toggle.textContent = showSource ? tr("看页面", "View Page") : tr("看源码", "View Source");
-        this.body.replaceChildren();
-        this.loaded = false;
-        if (showSource) await this.load(path, params.params?.line);
-        else this.showPage(path);
-      });
-      head.append(toggle);
+      this.htmlToggle = button(tr("看源码", "View Source"), () => this.setHtmlMode(!this.htmlSource));
+      head.append(this.htmlToggle);
     }
     head.append(button(tr("用默认程序打开", "Open with Default App"), () => pathOpen(path)), button(tr("在 Finder 中显示", "Show in Finder"), () => pathReveal(path)));
     this.element.append(head, this.editError, this.body);
-    if (HTML.has(ext)) this.showPage(path);
+    if (this.htmlToggle) void this.setHtmlMode(typeof this.line === "number");
     else if (MEDIA[ext]) this.showMedia(path, MEDIA[ext]);
     else void this.load(path, params.params?.line);
   }
@@ -154,6 +152,13 @@ export class FilePanel implements IContentRenderer {
   /** Clicking the same path again, maybe with another line number. */
   update(event: PanelUpdateEvent<Parameters>): void {
     const line = event.params.line;
+    if (this.htmlToggle) {
+      this.line = line;
+      const source = typeof line === "number";
+      if (source !== !!this.htmlSource) void this.setHtmlMode(source);
+      else if (source) this.scrollTo(line);
+      return;
+    }
     if (typeof line === "number") {
       this.line = line;
       if (this.markdownToggle) {
@@ -161,6 +166,18 @@ export class FilePanel implements IContentRenderer {
         this.updateMarkdownMode();
       } else this.scrollTo(line);
     }
+  }
+
+  /** A normal link selects the page even when its existing tab was left in source mode. */
+  private async setHtmlMode(source: boolean): Promise<void> {
+    this.htmlToggle!.textContent = source ? tr("看页面", "View Page") : tr("看源码", "View Source");
+    this.body.replaceChildren();
+    this.loaded = false;
+    this.htmlSource = source ? document.createElement("div") : null;
+    if (this.htmlSource) {
+      this.body.append(this.htmlSource);
+      await this.load(this.path, this.line);
+    } else this.showPage(this.path);
   }
 
   private updateMarkdownMode(): void {
@@ -217,34 +234,58 @@ export class FilePanel implements IContentRenderer {
   private renderMarkdown(path: string, text: string): HTMLElement {
     const article = document.createElement("article");
     article.className = "file-markdown";
-    article.innerHTML = markdown.render(text);
-    const base = new URL(`file://${path.split("/").map(encodeURIComponent).join("/")}`);
-    article.querySelectorAll("img").forEach((img) => {
-      const target = markdownUrl(img.getAttribute("src") ?? "", base);
-      if (!target) img.removeAttribute("src");
-      else img.src = target.protocol === "file:" ? assetUrl(decodeURIComponent(target.pathname)) : target.href;
+    // Parsed in a template, whose document loads nothing: an image written "shot.png" would otherwise be asked for
+    // relative to the app's own page the moment it is parsed (WebKit starts the load at once), before it is rewritten.
+    const source = document.createElement("template");
+    source.innerHTML = markdown.render(text);
+    const images = Array.from(source.content.querySelectorAll("img"), (img) => {
+      const target = markdownTarget(img.getAttribute("src") ?? "", path);
+      img.removeAttribute("src");
+      return { img, target };
     });
+    article.append(source.content);
+    // Each local image holds a preview open, and those are limited in number: past the limit the reader is told how
+    // many images are missing. An image refused for any other reason stays empty without a word.
+    const missing = note("");
+    missing.classList.add("file-images-note");
+    let refused = 0;
+    const notShown = (error: unknown) => {
+      if (!(error instanceof PreviewRefused && error.full)) return;
+      refused += 1;
+      missing.textContent = tr(
+        `有 ${refused} 张本地图片没有加载：同时打开的预览已到上限。先关掉一些别的文件标签页，再关掉这个标签页、重新打开这个文件。`,
+        `${refused} local ${refused === 1 ? "image was" : "images were"} not loaded: too many previews are open at once. Close some other file tabs, then close this tab and open the file again.`,
+      );
+      if (!missing.parentNode) article.prepend(missing);
+    };
+    for (const { img, target } of images) {
+      if (!target) continue;
+      if ("url" in target) img.src = target.url;
+      else if (markdownImageAllowed(target.file)) void this.showFile(target.file, "image", (url) => { img.src = url; }).catch(notShown);
+    }
     article.addEventListener("click", (event) => {
       const link = (event.target as Element).closest<HTMLAnchorElement>("a[href]");
       if (!link) return;
       event.preventDefault();
-      const target = markdownUrl(link.getAttribute("href")!, base);
-      if (target?.protocol === "file:") openFile(decodeURIComponent(target.pathname), undefined, undefined);
-      else if (target?.protocol === "http:" || target?.protocol === "https:") void pathOpen(target.href).catch(reportError);
+      const target = markdownTarget(link.getAttribute("href")!, path);
+      if (!target) return;
+      if ("file" in target) openFile(target.file, undefined, undefined);
+      else if (/^https?:/.test(target.url)) void pathOpen(target.url).catch(reportError);
     });
     return article;
   }
 
   /**
-   * Loaded from the file's own location (asset protocol), so its relative CSS, scripts and images come along.
-   * Sandboxed without top navigation, so a page's script cannot move the Shifu window away.
+   * Loaded from the file's own location (`preview:` protocol), so its relative CSS, scripts and modules come along.
+   * Sandboxed without top navigation or an origin of its own (see PAGE_SANDBOX): its scripts run, but cannot read
+   * other files, move the Shifu window away, or reach the app.
    */
   private showPage(path: string): void {
     const frame = document.createElement("iframe");
     frame.className = "file-page";
-    frame.sandbox.add("allow-scripts", "allow-same-origin", "allow-forms", "allow-modals");
-    frame.src = assetUrl(path);
+    frame.sandbox.add(...PAGE_SANDBOX);
     this.body.append(frame);
+    void this.showFile(path, "page", (url) => { frame.src = url; }).catch((error) => frame.replaceWith(note(String(error))));
   }
 
   private showMedia(path: string, kind: "video" | "audio"): void {
@@ -257,11 +298,12 @@ export class FilePanel implements IContentRenderer {
       () => this.body.replaceChildren(note(tr("这个文件 Shifu 里放不了，请用默认程序打开。", "Shifu can't play this file. Open it with the default app."))),
       { once: true },
     );
-    media.src = assetUrl(path);
     this.body.append(media);
+    void this.showFile(path, "media", (url) => { media.src = url; }).catch((error) => media.replaceWith(note(String(error))));
   }
 
   private async load(path: string, line?: number): Promise<void> {
+    const turn = ++this.loads;
     const ext = path.split(".").pop()?.toLowerCase() ?? "";
     if (cannotShow(path)) {
       this.body.append(note(CANNOT_SHOW()));
@@ -273,23 +315,28 @@ export class FilePanel implements IContentRenderer {
       this.body.append(loading);
       try {
         const article = this.renderDocx(await docxPreview(path));
+        if (turn !== this.loads) return;
         if (article.textContent?.replace(/[\s\u200b-\u200f\u202a-\u202e\u2060-\u206f\ufeff\ufffc]/g, "")) {
           this.body.replaceChildren(article);
         } else {
           this.body.replaceChildren(note(tr("没有可预览的正文；图片或其他内容请用默认程序打开。", "No text to preview. Open it with the default app for images and other content.")));
         }
       } catch (error) {
-        this.body.replaceChildren(note(String(error)));
+        if (turn === this.loads) this.body.replaceChildren(note(String(error)));
       }
       return;
     }
+    const htmlSource = this.htmlSource;
     let bytes: Uint8Array;
     try {
       bytes = new Uint8Array(await fileRead(path));
     } catch (e) {
-      this.body.append(note(String(e)));
+      if (turn === this.loads && htmlSource === this.htmlSource) this.body.append(note(String(e)));
       return;
     }
+    // A later load (Reload clicked twice) owns the tab now; so does a reopened page that replaced the source view
+    // while its file read was in flight.
+    if (turn !== this.loads || htmlSource !== this.htmlSource) return;
     const blobUrl = (type: string) => {
       const url = URL.createObjectURL(new Blob([bytes as BlobPart], { type }));
       this.urls.push(url);
@@ -344,11 +391,12 @@ export class FilePanel implements IContentRenderer {
           this.markdownToggle!.title = tr("内容未完整显示或不是 UTF-8，不能在此编辑", "Can't edit here: the content is cut short or not UTF-8");
           this.body.append(this.renderMarkdown(path, pre.textContent), pre);
         }
-      } else this.body.append(pre);
+      } else (htmlSource ?? this.body).append(pre);
       if (this.markdownToggle) this.updateMarkdownMode();
       else {
         this.loaded = true;
-        if (line) this.scrollTo(line);
+        const selectedLine = htmlSource ? this.line : line;
+        if (selectedLine) this.scrollTo(selectedLine);
       }
     }
   }
@@ -399,26 +447,15 @@ export class FilePanel implements IContentRenderer {
     if (this.loaded) (this.editor ?? this.body).scrollTop = Math.max(0, (line - 4) * LINE_HEIGHT);
   }
 
+  /** The `preview:` protocol only serves what a tab has opened, so open it first, then point the element at it. */
+  private async showFile(path: string, kind: PreviewKind, show: (url: string) => void): Promise<void> {
+    show(previewUrl(convertFileSrc("", "preview"), await this.grants.open(path, kind)));
+  }
+
   dispose(): void {
     this.urls.forEach((u) => URL.revokeObjectURL(u));
+    this.grants.close();
   }
-}
-
-function markdownUrl(value: string, base: URL): URL | null {
-  try {
-    return new URL(value, base);
-  } catch {
-    return null;
-  }
-}
-
-/**
- * convertFileSrc encodes every `/` as %2F, so the page's relative links resolve to the protocol root. Keep the
- * folders as real segments; only the leading slash stays encoded, since Tauri strips one `/` before decoding.
- */
-function assetUrl(path: string): string {
-  const base = convertFileSrc("");
-  return base + "%2F" + path.replace(/^\/+/, "").split("/").map(encodeURIComponent).join("/");
 }
 
 function note(text: string): HTMLElement {

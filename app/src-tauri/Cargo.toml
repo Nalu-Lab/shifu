@@ -1,14 +1,14 @@
 [package]
 license = "MIT"
 name = "shifu-app"
-version = "0.4.6"
+version = "0.4.18"
 edition = "2024"
 
 [build-dependencies]
 tauri-build = { version = "2", features = [] }
 
 [dependencies]
-tauri = { version = "2", features = ["protocol-asset"] }
+tauri = { version = "2", features = [] }
 serde = { version = "1", features = ["derive"] }
 portable-pty = "0.9"
 shifu = { path = "../.." }

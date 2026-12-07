@@ -1,4 +1,5 @@
 mod control;
+mod lang;
 mod network;
 mod management;
 mod lifecycle;
@@ -16,10 +17,16 @@ use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
+use lang::{tr, trf};
 
 type Result<T> = std::result::Result<T, String>;
 const SERVICE_API: u8 = 2;
-const HELP: &str = "Shifu 远程入口\n\nshifu remote start [--port 3842] [--web-root 目录]  后台启动\nshifu remote serve [--port 3842] [--web-root 目录]  前台运行\nshifu remote status                              查看本机入口\nshifu remote code                                在本机显示管理访问码\nshifu remote stop                                停止入口，保留原会话\nshifu remote link https://中继 --key-file 文件      配置内置加密连接\nshifu remote pair                                显示一次性配对地址\nshifu remote devices                             查看待批准与已配对设备\nshifu remote approve 申请ID                       批准配对\nshifu remote revoke 设备ID                        撤销设备\nshifu remote relay help                          中继服务器用法\n\n本机管理页只监听127.0.0.1；配置中继后，其他设备无需安装Tailscale。";
+fn help() -> &'static str {
+    tr(
+        "Shifu 远程入口\n\nshifu remote start [--port 3842] [--web-root 目录]  后台启动\nshifu remote serve [--port 3842] [--web-root 目录]  前台运行\nshifu remote status                              查看本机入口\nshifu remote code                                在本机显示管理访问码\nshifu remote stop                                停止入口，保留原会话\nshifu remote link https://中继 --key-file 文件      配置内置加密连接\nshifu remote pair                                显示一次性配对地址\nshifu remote devices                             查看待批准与已配对设备\nshifu remote approve 申请ID                       批准配对\nshifu remote revoke 设备ID                        撤销设备\nshifu remote relay help                          中继服务器用法\n\n本机管理页只监听127.0.0.1；配置中继后，其他设备无需安装Tailscale。",
+        "Shifu remote gateway\n\nshifu remote start [--port 3842] [--web-root DIR]   start in the background\nshifu remote serve [--port 3842] [--web-root DIR]   run in the foreground\nshifu remote status                                 show this Mac's gateway\nshifu remote code                                   show the management access code on this Mac\nshifu remote stop                                   stop the gateway; sessions keep running\nshifu remote link https://RELAY --key-file FILE     set up the built-in encrypted connection\nshifu remote pair                                   show a one-time pairing address\nshifu remote devices                                list pending and paired devices\nshifu remote approve REQUEST-ID                     approve a pairing\nshifu remote revoke DEVICE-ID                       revoke a device\nshifu remote relay help                             how to run a relay server\n\nThe management page listens on 127.0.0.1 only; with a relay set up, other devices need no Tailscale.",
+    )
+}
 
 #[derive(Serialize, Deserialize)]
 struct Service {
@@ -35,6 +42,32 @@ fn home() -> PathBuf {
         .unwrap_or_else(|| {
             PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join(".shifu/remote")
         })
+}
+
+/// Resolves on Ctrl-C (SIGINT) or SIGTERM, which is how launchd (`launchctl bootout`) and Docker stop a
+/// service: both get the same clean shutdown.
+async fn stop_signal() {
+    let terminate = async {
+        match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+            Ok(mut signal) => {
+                signal.recv().await;
+            }
+            Err(_) => std::future::pending().await,
+        }
+    };
+    tokio::select! {
+        _ = tokio::signal::ctrl_c() => {}
+        _ = terminate => {}
+    }
+}
+
+/// Runs a service to completion, then gives blocking work still in flight (a PTY write that will not finish)
+/// a moment instead of waiting on it forever.
+fn block_on(service: impl std::future::Future<Output = Result<()>>) -> Result<()> {
+    let runtime = tokio::runtime::Runtime::new().map_err(|e| e.to_string())?;
+    let result = runtime.block_on(service);
+    runtime.shutdown_timeout(Duration::from_secs(2));
+    result
 }
 
 fn private_dir(path: &Path) -> Result<()> {
@@ -67,7 +100,7 @@ fn access_code(directory: &Path) -> Result<String> {
     let path = directory.join("access-code");
     match fs::read_to_string(&path) {
         Ok(code) if code.len() == 32 && code.bytes().all(|b| b.is_ascii_hexdigit()) => Ok(code),
-        Ok(_) => Err("访问码文件无效；请先停止入口，再移走该文件并重新启动。".into()),
+        Ok(_) => Err(tr("访问码文件无效；请先停止入口，再移走该文件并重新启动。", "The access code file is invalid. Stop the gateway, move the file away, and start it again.").into()),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
             let key = random_key()?;
             private_write(&path, key.as_bytes())?;
@@ -77,16 +110,20 @@ fn access_code(directory: &Path) -> Result<String> {
     }
 }
 
+fn not_running() -> String {
+    tr("远程入口未运行。", "The remote gateway is not running.").into()
+}
+
 fn service() -> Result<Service> {
     let bytes =
-        fs::read(home().join("service.json")).map_err(|_| "远程入口未运行。".to_string())?;
-    serde_json::from_slice(&bytes).map_err(|e| format!("远程入口状态无效: {e}"))
+        fs::read(home().join("service.json")).map_err(|_| not_running())?;
+    serde_json::from_slice(&bytes).map_err(|e| trf!("远程入口状态无效: {e}", "The remote gateway's state is invalid: {e}"))
 }
 
 fn request(service: &Service, method: &str, path: &str, code: Option<&str>) -> Result<String> {
     let address = SocketAddrV4::new(Ipv4Addr::LOCALHOST, service.port);
     let mut stream = TcpStream::connect_timeout(&address.into(), Duration::from_secs(1))
-        .map_err(|_| "远程入口未运行。".to_string())?;
+        .map_err(|_| not_running())?;
     stream
         .set_read_timeout(Some(Duration::from_secs(2)))
         .map_err(|e| e.to_string())?;
@@ -99,7 +136,7 @@ fn request(service: &Service, method: &str, path: &str, code: Option<&str>) -> R
         .read_to_string(&mut response)
         .map_err(|e| e.to_string())?;
     if !response.starts_with("HTTP/1.1 200") {
-        return Err("远程入口没有接受此请求。".into());
+        return Err(tr("远程入口没有接受此请求。", "The remote gateway did not accept this request.").into());
     }
     Ok(response
         .split_once("\r\n\r\n")
@@ -111,9 +148,9 @@ fn request(service: &Service, method: &str, path: &str, code: Option<&str>) -> R
 fn running() -> Result<Service> {
     let saved = service()?;
     let live: Service = serde_json::from_str(&request(&saved, "GET", "/health", None)?)
-        .map_err(|_| "该端口不是 Shifu 远程入口。".to_string())?;
+        .map_err(|_| tr("该端口不是 Shifu 远程入口。", "That port is not a Shifu remote gateway.").to_string())?;
     if saved.pid != live.pid {
-        return Err("远程入口状态已过期。".into());
+        return Err(tr("远程入口状态已过期。", "The remote gateway's state is out of date.").into());
     }
     Ok(live)
 }
@@ -126,7 +163,7 @@ fn stop_service() -> Result<()> {
     while home().join("service.json").exists() && Instant::now() < end {
         std::thread::sleep(Duration::from_millis(50));
     }
-    if home().join("service.json").exists() { return Err("停止尚未完成，请稍后查看状态".into()); }
+    if home().join("service.json").exists() { return Err(tr("停止尚未完成，请稍后查看状态", "Stopping has not finished yet; check the status in a moment").into()); }
     Ok(())
 }
 
@@ -139,19 +176,19 @@ fn options(args: &[String]) -> Result<(u16, PathBuf)> {
             "--port" => {
                 port = iter
                     .next()
-                    .ok_or("--port 缺少端口")?
+                    .ok_or(tr("--port 缺少端口", "--port needs a port"))?
                     .parse()
-                    .map_err(|_| "端口应为 0–65535")?
+                    .map_err(|_| tr("端口应为 0–65535", "The port must be 0–65535"))?
             }
-            "--web-root" => web = PathBuf::from(iter.next().ok_or("--web-root 缺少目录")?),
-            _ => return Err(format!("不认识 {flag:?}")),
+            "--web-root" => web = PathBuf::from(iter.next().ok_or(tr("--web-root 缺少目录", "--web-root needs a directory"))?),
+            _ => return Err(trf!("不认识 {flag:?}", "Unknown option {flag:?}")),
         }
     }
     let web = web
         .canonicalize()
-        .map_err(|_| format!("网页尚未安装: {}", web.display()))?;
+        .map_err(|_| trf!("网页尚未安装: {}", "The web pages are not installed: {}", web.display()))?;
     if !web.join("index.html").is_file() {
-        return Err("网页目录缺少 index.html。".into());
+        return Err(tr("网页目录缺少 index.html。", "The web directory has no index.html.").into());
     }
     Ok((port, web))
 }
@@ -161,7 +198,7 @@ fn run() -> Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     match args.first().map(String::as_str).unwrap_or("help") {
         "manage" => {
-            let value = serde_json::from_reader(std::io::stdin()).map_err(|_| "远程管理请求无效")?;
+            let value = serde_json::from_reader(std::io::stdin()).map_err(|_| tr("远程管理请求无效", "Invalid remote management request"))?;
             println!("{}", management::control(value)?);
         }
         "relay" => {
@@ -169,9 +206,10 @@ fn run() -> Result<()> {
                 .get(1)
                 .is_some_and(|a| matches!(a.as_str(), "help" | "--help" | "-h"))
             {
-                println!(
-                    "shifu remote relay --port 3843 --key-file 接入凭证文件 --web-root 网页目录 [--bind 127.0.0.1]\n公网部署使用HTTPS反向代理。接入凭证不存在时自动生成，不打印到日志。"
-                );
+                println!("{}", tr(
+                    "shifu remote relay --port 3843 --key-file 接入凭证文件 --web-root 网页目录 [--bind 127.0.0.1]\n公网部署使用HTTPS反向代理。接入凭证不存在时自动生成，不打印到日志。",
+                    "shifu remote relay --port 3843 --key-file CREDENTIAL-FILE --web-root WEB-DIR [--bind 127.0.0.1]\nOn a public server, put it behind an HTTPS reverse proxy. A missing access credential is generated, and never printed to the log."
+                ));
                 return Ok(());
             }
             let mut rest = Vec::new();
@@ -181,14 +219,14 @@ fn run() -> Result<()> {
             while let Some(flag) = iter.next() {
                 match flag.as_str() {
                     "--key-file" => {
-                        key_file = Some(PathBuf::from(iter.next().ok_or("缺少密钥文件")?))
+                        key_file = Some(PathBuf::from(iter.next().ok_or(tr("缺少密钥文件", "--key-file needs a file"))?))
                     }
-                    "--bind" => bind = iter.next().ok_or("缺少监听地址")?.clone(),
+                    "--bind" => bind = iter.next().ok_or(tr("缺少监听地址", "--bind needs an address"))?.clone(),
                     _ => rest.push(flag.clone()),
                 }
             }
             let (port, web) = options(&rest)?;
-            let key_file=key_file.ok_or("用法: shifu remote relay --port 3843 --key-file 文件 [--web-root 网页目录] [--bind 监听地址]")?;
+            let key_file=key_file.ok_or(tr("用法: shifu remote relay --port 3843 --key-file 文件 [--web-root 网页目录] [--bind 监听地址]", "Usage: shifu remote relay --port 3843 --key-file FILE [--web-root WEB-DIR] [--bind ADDRESS]"))?;
             let token = match fs::read_to_string(&key_file) {
                 Ok(key) => key.trim().to_string(),
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
@@ -202,33 +240,46 @@ fn run() -> Result<()> {
                 Err(e) => return Err(e.to_string()),
             };
             if token.len() < 32 || token.bytes().any(|b| b.is_ascii_whitespace()) {
-                return Err("中继接入凭证无效".into());
+                return Err(tr("中继接入凭证无效", "The relay access credential is invalid").into());
             }
-            tokio::runtime::Runtime::new()
-                .map_err(|e| e.to_string())?
-                .block_on(relay::serve(port, web, token, bind))?;
+            block_on(relay::serve(port, web, token, bind))?;
         }
         "link" => {
             let (Some(url), Some(flag), Some(file)) = (args.get(1), args.get(2), args.get(3))
             else {
-                return Err(
-                    "用法: shifu remote link https://中继地址 --key-file 接入凭证文件".into(),
-                );
+                return Err(tr(
+                    "用法: shifu remote link https://中继地址 --key-file 接入凭证文件",
+                    "Usage: shifu remote link https://RELAY-ADDRESS --key-file CREDENTIAL-FILE",
+                )
+                .into());
             };
             if flag != "--key-file" {
-                return Err("接入凭证通过 --key-file 读取。".into());
+                return Err(tr("接入凭证通过 --key-file 读取。", "The access credential is read with --key-file.").into());
             }
             let token = fs::read_to_string(file).map_err(|e| e.to_string())?;
             let cfg = pairing::Store::new(home()).configure(url, token.trim())?;
+            // The page of the gateway actually running, found as `status` finds it; the default port may not be it.
+            let page = match running() {
+                Ok(s) => trf!("本机管理入口：http://127.0.0.1:{}", "Management page on this Mac: http://127.0.0.1:{}", s.port),
+                Err(_) => tr("本机管理入口：远程入口启动后运行 shifu remote status 查看", "Management page on this Mac: run shifu remote status once the gateway is running").to_string(),
+            };
             println!(
-                "中继已配置：{}\n本机管理入口：http://127.0.0.1:3842\n生成配对码：shifu remote pair",
-                cfg.relay
+                "{}",
+                trf!(
+                    "中继已配置：{}\n{page}\n生成配对码：shifu remote pair",
+                    "Relay set up: {}\n{page}\nMake a pairing code: shifu remote pair",
+                    cfg.relay
+                )
             );
         }
         "pair" => {
             let (_, url) = pairing::Store::new(home()).pair()?;
             println!(
-                "一次性配对地址（10分钟有效，请仅在本机显示）：\n{url}\n手机申请后，在本机网页批准或运行 shifu remote approve <申请ID>。"
+                "{}",
+                trf!(
+                    "一次性配对地址（10分钟有效，请仅在本机显示）：\n{url}\n手机申请后，在本机网页批准或运行 shifu remote approve <申请ID>。",
+                    "One-time pairing address (valid for 10 minutes; show it on this Mac only):\n{url}\nOnce the phone asks to pair, approve it on the management page or run shifu remote approve <REQUEST-ID>."
+                )
             );
         }
         "devices" => {
@@ -249,38 +300,43 @@ fn run() -> Result<()> {
             );
         }
         "approve" => {
-            pairing::Store::new(home()).approve(args.get(1).ok_or("缺少申请ID")?)?;
-            println!("配对已批准。");
+            pairing::Store::new(home()).approve(args.get(1).ok_or(tr("缺少申请ID", "Give the request ID"))?)?;
+            println!("{}", tr("配对已批准。", "Pairing approved."));
         }
         "revoke" => {
-            pairing::Store::new(home()).revoke(args.get(1).ok_or("缺少设备ID")?)?;
-            println!("设备已撤销。");
+            pairing::Store::new(home()).revoke(args.get(1).ok_or(tr("缺少设备ID", "Give the device ID"))?)?;
+            println!("{}", tr("设备已撤销。", "Device revoked."));
         }
-        "help" | "--help" | "-h" => println!("{HELP}\n\n{}", control::HELP),
+        "help" | "--help" | "-h" => println!("{}\n\n{}", help(), control::help()),
         command @ ("macs" | "agents" | "read" | "tell" | "new" | "keys" | "wait" | "close" | "mcp") => control::run(command, &args[1..])?,
         "code" => println!(
             "{}",
-            fs::read_to_string(home().join("access-code")).map_err(|_| "尚未启动远程入口。")?
+            fs::read_to_string(home().join("access-code")).map_err(|_| tr("尚未启动远程入口。", "The remote gateway has not been started yet."))?
         ),
         "status" => {
             let s = running()?;
-            println!("本机管理入口：http://127.0.0.1:{}", s.port);
+            println!("{}", trf!("本机管理入口：http://127.0.0.1:{}", "Management page on this Mac: http://127.0.0.1:{}", s.port));
             if let Ok(cfg) = pairing::Store::new(home()).network() {
                 println!(
-                    "远程入口：{}/h/{}\n连接状态在本机管理页查看。",
-                    cfg.relay, cfg.host
+                    "{}",
+                    trf!(
+                        "远程入口：{}/h/{}\n连接状态在本机管理页查看。",
+                        "Remote address: {}/h/{}\nThe connection state is on the management page.",
+                        cfg.relay,
+                        cfg.host
+                    )
                 );
             } else {
-                println!("内置中继尚未配置，请在本机管理页的“远程连接”中设置。");
+                println!("{}", tr("内置中继尚未配置，请在本机管理页的“远程连接”中设置。", "No relay is set up yet. Set one up under \"Remote connection\" on the management page."));
             }
         }
         "stop" => {
             lifecycle::stop(true)?;
-            println!("远程入口已停止，原会话继续运行。");
+            println!("{}", tr("远程入口已停止，原会话继续运行。", "The remote gateway stopped; sessions keep running."));
         }
         "start" => {
             if let Ok(s) = running() {
-                println!("远程入口已在运行：http://127.0.0.1:{}", s.port);
+                println!("{}", trf!("远程入口已在运行：http://127.0.0.1:{}", "The remote gateway is already running: http://127.0.0.1:{}", s.port));
                 return Ok(());
             }
             let (port, web) = options(&args[1..])?;
@@ -307,20 +363,26 @@ fn run() -> Result<()> {
             loop {
                 if let Ok(s) = running() {
                     println!(
-                        "远程入口已启动：http://127.0.0.1:{}\n在本机运行 shifu remote code 查看访问码。",
-                        s.port
+                        "{}",
+                        trf!(
+                            "远程入口已启动：http://127.0.0.1:{}\n在本机运行 shifu remote code 查看访问码。",
+                            "The remote gateway started: http://127.0.0.1:{}\nRun shifu remote code on this Mac to see the access code.",
+                            s.port
+                        )
                     );
                     break;
                 }
                 if child.try_wait().map_err(|e| e.to_string())?.is_some() {
-                    return Err(format!(
+                    return Err(trf!(
                         "启动失败，查看 {}",
+                        "Starting failed; see {}",
                         home().join("server.log").display()
                     ));
                 }
                 if Instant::now() >= end {
-                    return Err(format!(
+                    return Err(trf!(
                         "启动尚未完成，查看 {}",
+                        "Starting has not finished yet; see {}",
                         home().join("server.log").display()
                     ));
                 }
@@ -329,16 +391,14 @@ fn run() -> Result<()> {
         }
         "serve" => {
             if running().is_ok() {
-                return Err("远程入口已运行。".into());
+                return Err(tr("远程入口已运行。", "The remote gateway is already running.").into());
             }
             let (port, web) = options(&args[1..])?;
             private_dir(&home())?;
             let code = access_code(&home())?;
-            tokio::runtime::Runtime::new()
-                .map_err(|e| e.to_string())?
-                .block_on(server::serve(port, web, code))?;
+            block_on(server::serve(port, web, code))?;
         }
-        other => return Err(format!("不认识 {other:?}。shifu remote help 看用法。")),
+        other => return Err(trf!("不认识 {other:?}。shifu remote help 看用法。", "Unknown command {other:?}. See shifu remote help.")),
     }
     Ok(())
 }

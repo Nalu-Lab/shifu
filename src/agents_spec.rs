@@ -189,7 +189,8 @@ pub const AGENTS: &[AgentSpec] = &[
         detect: &["node"],
         label: "StepFun",
         install_url: "https://github.com/Nalu-Lab/shifu/blob/main/docs/STEPFUN.md",
-        install_command: None,
+        // Its own Pi runtime, in its own folder; without Node, with Shifu's (`node_runtime::install_line`).
+        install_command: Some(crate::node_runtime::STEPFUN_PI_INSTALL),
         login_command: None,
         bypass_args: NONE,
         own_args: NONE,
@@ -382,6 +383,32 @@ pub fn of_command(command: &str) -> Option<&'static AgentSpec> {
     AGENTS.iter().find(|s| s.commands.contains(&command))
 }
 
+/// Whether the app may start `kind`: a row's id or one of its commands, `terminal`, or an agent from
+/// `<SHIFU_HOME>/agents.json`. The app's new-conversation commands take nothing else, so a caller cannot have it run
+/// an arbitrary program as a plain agent (`shifu new` on the command line still runs any program it is given).
+pub fn offered_with(kind: &str, users: &[crate::user_agents::UserAgent]) -> bool {
+    kind == "terminal" || AGENTS.iter().any(|s| s.id == kind || s.commands.contains(&kind)) || users.iter().any(|u| u.id == kind)
+}
+
+/// The user's agents (`<SHIFU_HOME>/agents.json`, read once) when the app may start `kind` (`offered_with`), for the
+/// launch to resolve `kind` from the same read (`launch::agent_command_with`). An error when it may not, including
+/// when `kind` was the id of an agents.json entry that is gone.
+pub fn offered_snapshot(kind: &str) -> Result<Vec<crate::user_agents::UserAgent>, String> {
+    let (users, _) = crate::user_agents::load();
+    check_offered_in(kind, users)
+}
+
+fn check_offered_in(kind: &str, users: Vec<crate::user_agents::UserAgent>) -> Result<Vec<crate::user_agents::UserAgent>, String> {
+    if offered_with(kind, &users) {
+        Ok(users)
+    } else {
+        Err(crate::trf!(
+            "不认识的 Agent {kind:?}，或它在 agents.json 里的条目已经没了",
+            "Unknown agent {kind:?}, or its agents.json entry is gone"
+        ))
+    }
+}
+
 /// `template` with `{name}` replaced by `value`.
 pub fn fill(template: &[&str], name: &str, value: &str) -> Vec<String> {
     let key = format!("{{{name}}}");
@@ -444,5 +471,21 @@ mod tests {
         assert_eq!(plain_launch_with("sh", &users), ("sh".to_string(), vec![]));
         // A hooked agent's command is not a plain one.
         assert_eq!(plain_launch_with("claude", &[]).0, "claude");
+    }
+
+    #[test]
+    fn the_app_starts_only_known_agents() {
+        use crate::user_agents::UserAgent;
+        let users = [UserAgent { id: "mybot".into(), label: "My Bot".into(), command: "mybot".into(), args: vec![], install_url: None }];
+        for kind in ["claude", "codex", "kimi-cli", "agy", "cursor-agent", "terminal", "mybot"] {
+            assert!(offered_with(kind, &users), "{kind}");
+        }
+        for kind in ["", "sh", "/bin/sh", "rm -rf ~", "../claude", "other"] {
+            assert!(!offered_with(kind, &users), "{kind}");
+        }
+        assert!(!offered_with("mybot", &[]));
+        // The list that was checked is the list handed on for the launch.
+        assert_eq!(check_offered_in("mybot", users.to_vec()).unwrap(), users);
+        assert!(check_offered_in("mybot", Vec::new()).is_err());
     }
 }

@@ -5,12 +5,9 @@
 use crate::limits::{secs, utc_seconds, VendorLimits, Window};
 use serde::Serialize;
 use serde_json::Value;
-use std::io::Read;
-use std::os::fd::AsRawFd;
-use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::time::{Duration, Instant, SystemTime};
+use std::time::{Duration, SystemTime};
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize)]
 pub struct Tokens {
@@ -207,7 +204,7 @@ const TIMEOUT: Duration = Duration::from_secs(30);
 pub fn read_quota() -> Result<VendorLimits, String> {
     let now = secs(SystemTime::now());
     let program = locate().ok_or_else(not_found)?;
-    let out = ask(&program)?;
+    let out = ask(&program, TIMEOUT)?;
     if !out.status.success() {
         let text = String::from_utf8_lossy(&out.stderr)
             .lines()
@@ -225,53 +222,26 @@ pub fn read_quota() -> Result<VendorLimits, String> {
     parse_quota(&String::from_utf8_lossy(&out.stdout), now)
 }
 
-/// Run the report call without letting a stalled client hold the reader thread.
-fn ask(program: &Path) -> Result<std::process::Output, String> {
-    let mut child = Command::new(program)
-        .args(["usage", "token-plan", "--output", "json"])
-        .env_remove("SHIFU_ID")
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .process_group(0)
-        .spawn()
-        .map_err(|_| not_found())?;
-    let mut stdout = child.stdout.take().ok_or_else(not_found)?;
-    let mut stderr = child.stderr.take().ok_or_else(not_found)?;
-    // Nonblocking reads bound the whole call, including a client that never prints anything.
-    for fd in [stdout.as_raw_fd(), stderr.as_raw_fd()] {
-        // SAFETY: fcntl on the pipes this child was spawned with; O_NONBLOCK only changes how reads answer.
-        unsafe {
-            let flags = libc::fcntl(fd, libc::F_GETFL);
-            if flags < 0 || libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) < 0 {
-                return Err(crate::tr("无法准备 Token Plan 额度查询", "Could not prepare the Token Plan limits check").into());
-            }
-        }
-    }
-    let start = Instant::now();
-    let (mut out, mut err) = (Vec::new(), Vec::new());
-    let status = loop {
-        for (buffer, stream) in [(&mut out, &mut stdout as &mut dyn Read), (&mut err, &mut stderr as &mut dyn Read)] {
-            let mut bytes = [0u8; 8192];
-            match stream.read(&mut bytes) {
-                Ok(n) if n > 0 => buffer.extend_from_slice(&bytes[..n]),
-                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
-                Err(_) => return Err(crate::tr("Token Plan 额度读取失败", "Could not read Token Plan limits").into()),
-                _ => {}
-            }
-        }
-        if let Some(status) = child.try_wait().map_err(|_| crate::tr("无法读取 bl 进程状态", "Could not read the bl process status").to_string())? {
-            break status;
-        }
-        if start.elapsed() >= TIMEOUT {
-            // SAFETY: process_group(0) made this child the leader of a group holding only this call.
-            unsafe { libc::kill(-(child.id() as i32), libc::SIGKILL) };
-            return Err(crate::tr("Token Plan 额度查询超时", "Token Plan limits check timed out").into());
-        }
-        std::thread::sleep(Duration::from_millis(50));
+/// What is kept of each of the client's outputs; a report is a few hundred bytes.
+const OUTPUT_LIMIT: usize = 1024 * 1024;
+
+/// Run the report call without letting a stalled client hold the reader thread: both outputs are read to
+/// the end, and on timeout the client's whole process group is killed and reaped.
+fn ask(program: &Path, timeout: Duration) -> Result<std::process::Output, String> {
+    let mut command = Command::new(program);
+    command.args(["usage", "token-plan", "--output", "json"]).env_remove("SHIFU_ID").stdin(Stdio::null());
+    let limits = shifu::subprocess::Limits { timeout, max_bytes: OUTPUT_LIMIT, own_group: true };
+    let out = shifu::subprocess::run(&mut command, &limits).map_err(|e| match e.kind() {
+        std::io::ErrorKind::NotFound | std::io::ErrorKind::PermissionDenied => not_found(),
+        _ => crate::tr("无法读取 bl 进程状态", "Could not read the bl process status").to_string(),
+    })?;
+    let Some(status) = out.status else {
+        return Err(crate::tr("Token Plan 额度查询超时", "Token Plan limits check timed out").into());
     };
-    let _ = child.wait();
-    Ok(std::process::Output { status, stdout: out, stderr: err })
+    if out.stdout_truncated {
+        return Err(crate::tr("Token Plan 额度响应超过 1 MiB，没有读取", "The Token Plan limits response is over 1 MiB and was not read").into());
+    }
+    Ok(std::process::Output { status, stdout: out.stdout, stderr: out.stderr })
 }
 
 #[cfg(test)]
@@ -397,7 +367,7 @@ mod tests {
         )
         .unwrap();
         fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
-        let out = ask(&script).unwrap();
+        let out = ask(&script, TIMEOUT).unwrap();
         assert!(out.status.success(), "wrong arguments would leave exit 7");
         let data = parse_quota(&String::from_utf8_lossy(&out.stdout), 1_794_880_000).unwrap();
         assert_eq!(data.windows, vec![Window { used_percent: 20.0, window_minutes: 300, resets_at: 1_794_910_000 }]);
@@ -415,10 +385,52 @@ mod tests {
             .unwrap();
         fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
         // Same wording as the real client, checked against the same parser path.
-        let out = ask(&script).unwrap();
+        let out = ask(&script, TIMEOUT).unwrap();
         assert!(!out.status.success());
         let text = String::from_utf8_lossy(&out.stderr).to_string();
         assert!(text.contains("console access token"), "{text}");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_report_printed_just_before_exit_is_read_in_full() {
+        let root = std::env::temp_dir().join(format!("shifu-qwen-bl-big-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        let script = root.join("bl");
+        // 200 KB on stdout and on stderr, then exit at once: more than a pipe holds, all of it still unread.
+        fs::write(&script, "#!/bin/sh\nhead -c 200000 /dev/zero | tr '\\0' e >&2\nhead -c 200000 /dev/zero | tr '\\0' o\n").unwrap();
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+        let out = ask(&script, TIMEOUT).unwrap();
+        assert!(out.status.success());
+        assert_eq!(out.stdout.len(), 200_000);
+        assert_eq!(out.stderr.len(), 200_000);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_stalled_client_is_killed_and_reaped_with_its_children() {
+        let root = std::env::temp_dir().join(format!("shifu-qwen-bl-stall-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        let script = root.join("bl");
+        let (pid, child) = (root.join("pid"), root.join("child"));
+        fs::write(&script, format!("#!/bin/sh\necho $$ > '{}'\nsleep 30 &\necho $! > '{}'\nwait\n", pid.display(), child.display())).unwrap();
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+        let started = std::time::Instant::now();
+        let err = ask(&script, Duration::from_millis(500)).unwrap_err();
+        assert!(err.contains("超时") || err.contains("timed out"), "{err}");
+        assert!(started.elapsed() < Duration::from_secs(5));
+        for file in [&pid, &child] {
+            let id: i32 = fs::read_to_string(file).unwrap().trim().parse().unwrap();
+            // ESRCH only once the process is gone and reaped; a zombie still answers signal 0.
+            let gone = (0..100).any(|_| {
+                let dead = unsafe { libc::kill(id, 0) } != 0 && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH);
+                if !dead { std::thread::sleep(Duration::from_millis(20)); }
+                dead
+            });
+            assert!(gone, "{} is still running or a zombie", file.display());
+        }
         let _ = fs::remove_dir_all(&root);
     }
 }

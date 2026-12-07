@@ -7,6 +7,7 @@ pub const SOURCE: &str = env!("SHIFU_SOURCE");
 pub mod actions;
 pub mod app_session;
 pub mod app_statusline;
+pub mod added;
 pub mod agent;
 pub mod agents_spec;
 pub mod bridge;
@@ -18,17 +19,29 @@ pub mod computer;
 pub mod find;
 pub mod hook;
 pub mod inbox;
+pub mod lang;
 pub mod launch;
 pub mod launch_failure;
+pub mod memory;
 pub mod menu;
+pub mod node_runtime;
 pub mod remote;
 pub mod sidebar;
 pub mod status;
+pub mod sign;
 pub mod supervision;
 pub mod stepfun;
+pub mod subprocess;
 pub mod qwen;
+pub mod record;
+pub mod report;
 pub mod tabs;
 pub mod tmux;
 pub mod topic;
 pub mod user_agents;
 pub mod workspace;
+
+/// The integration tests' helpers (`tests/common/mod.rs`), for the unit tests here that run a script they write.
+#[cfg(test)]
+#[path = "../tests/common/mod.rs"]
+mod test_common;

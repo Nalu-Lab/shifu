@@ -1,6 +1,9 @@
 import { present } from "./newpopover";
 import { tr } from "./i18n";
-import { SIDEBAR_RANGE, TERMINAL_RANGE, getFontSizes, setFontSizes, type FontSizes } from "./fontsize";
+import { appRelaunch, languageSet } from "./api";
+import { LANGUAGE_CHOICES, chooseLanguage, getLanguage, languageName, onLanguageChange, restartHint, restartPending } from "./language";
+import { reportError } from "./store";
+import { SIDEBAR_RANGE, SIDEBAR_WIDTH_RANGE, TERMINAL_RANGE, getFontSizes, onFontSizesChange, setFontSizes, type FontSizes } from "./fontsize";
 import { PRESETS, type Theme, getTheme, resetTheme, sameTheme, setTheme } from "./theme";
 
 const FIELDS = (): { key: keyof Theme; name: string }[] => [
@@ -10,7 +13,7 @@ const FIELDS = (): { key: keyof Theme; name: string }[] => [
 ];
 
 /** Shifu 菜单「外观…」: four presets, the three colors everything else is mixed from, then text sizes. Changes apply
- *  live. */
+ *  live. Last the language (language.ts), which applies when Shifu restarts; the panel offers the restart. */
 export function showAppearancePopover(anchor: HTMLElement): void {
   const pop = document.createElement("div");
   pop.className = "popup theme-pop";
@@ -47,7 +50,7 @@ export function showAppearancePopover(anchor: HTMLElement): void {
     return [key, input, row] as const;
   });
 
-  // − value +, for the terminals (points) and the sidebar (percent).
+  // − value +, for the terminals (points), the sidebar's text (percent) and its width (pixels).
   const sizeRow = (name: string, key: keyof FontSizes, range: { min: number; max: number; step: number }, unit: string) => {
     const row = document.createElement("div");
     row.className = "theme-color font-size-row";
@@ -78,7 +81,7 @@ export function showAppearancePopover(anchor: HTMLElement): void {
     };
     return { row, update };
   };
-  const sizes = [sizeRow(tr("终端", "Terminal"), "terminal", TERMINAL_RANGE, ""), sizeRow(tr("侧栏", "Sidebar"), "sidebar", SIDEBAR_RANGE, "%")];
+  const sizes = [sizeRow(tr("终端", "Terminal"), "terminal", TERMINAL_RANGE, ""), sizeRow(tr("侧栏", "Sidebar"), "sidebar", SIDEBAR_RANGE, "%"), sizeRow(tr("侧栏宽度", "Sidebar Width"), "sidebarWidth", SIDEBAR_WIDTH_RANGE, "px")];
 
   const foot = document.createElement("div");
   foot.className = "pop-foot";
@@ -91,6 +94,35 @@ export function showAppearancePopover(anchor: HTMLElement): void {
   });
   foot.append(reset);
 
+  // Follow the Mac / English / 中文, as Shifu → Language in the menu bar.
+  const languages = document.createElement("div");
+  languages.className = "seg language-seg";
+  const languageButtons = LANGUAGE_CHOICES.map((choice) => {
+    const b = document.createElement("button");
+    b.className = "seg-btn";
+    b.textContent = languageName(choice);
+    b.addEventListener("click", () => void chooseLanguage(choice, languageSet).catch(reportError));
+    languages.append(b);
+    return [choice, b] as const;
+  });
+  const restart = document.createElement("div");
+  restart.className = "language-restart";
+  const hint = Object.assign(document.createElement("p"), { className: "update-hint", textContent: restartHint() });
+  const restartNow = document.createElement("button");
+  restartNow.className = "btn";
+  restartNow.textContent = tr("现在重启", "Restart Now");
+  restartNow.addEventListener("click", () => void appRelaunch().catch(reportError));
+  restart.append(hint, restartNow);
+  const paintLanguage = () => {
+    languageButtons.forEach(([choice, b]) => b.setAttribute("aria-pressed", String(choice === getLanguage())));
+    restart.hidden = !restartPending();
+  };
+  // A choice from the menu bar while this is open moves the mark here too. Ends with the popover.
+  const stopLanguage = onLanguageChange(() => {
+    if (!pop.isConnected) return stopLanguage();
+    paintLanguage();
+  });
+
   const paint = () => {
     const t = getTheme();
     presetButtons.forEach(([theme, b]) => b.setAttribute("aria-pressed", String(sameTheme(theme, t))));
@@ -98,16 +130,25 @@ export function showAppearancePopover(anchor: HTMLElement): void {
       if (input.value !== t[key]) input.value = t[key];
     });
     sizes.forEach((size) => size.update());
+    paintLanguage();
   };
   paint();
+  // ⌥⌘= / ⌥⌘- and ⌘= / ⌘- change sizes while this is open; its rows follow. Ends with the popover.
+  const stop = onFontSizesChange(() => {
+    if (!pop.isConnected) return stop();
+    sizes.forEach((size) => size.update());
+  });
 
   pop.append(
     label(tr("配色", "Colors")),
     presets,
     label(tr("自定义", "Custom")),
     ...inputs.map(([, , row]) => row),
-    label(tr("字号（终端也可用 ⌘= ⌘- ⌘0）", "Text Size (terminal also ⌘= ⌘- ⌘0)")),
+    label(tr("字号（终端 ⌘= ⌘- ⌘0，侧栏 ⌥⌘= ⌥⌘- ⌥⌘0）", "Text Size (terminal ⌘= ⌘- ⌘0, sidebar ⌥⌘= ⌥⌘- ⌥⌘0)")),
     ...sizes.map((size) => size.row),
+    label(tr("语言", "Language")),
+    languages,
+    restart,
     foot,
   );
   // The system color picker takes focus from the window; that must not close the popover.

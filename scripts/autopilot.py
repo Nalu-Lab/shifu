@@ -580,15 +580,30 @@ class Autopilot:
                 return child.returncode, out.read().decode("utf-8"), err.read().decode("utf-8", errors="replace")
             finally:
                 if child.poll() is None:
-                    try:
-                        os.killpg(child.pid, signal.SIGTERM)
-                    except ProcessLookupError:
-                        pass
+                    self.signal_group(child, signal.SIGTERM)
                     try:
                         child.wait(timeout=2)
                     except subprocess.TimeoutExpired:
-                        os.killpg(child.pid, signal.SIGKILL)
+                        self.signal_group(child, signal.SIGKILL)
                         child.wait()
+
+    @staticmethod
+    def signal_group(child, sig):
+        """Signal the child's process group; a group that is already gone is not an error.
+
+        Linux reports a vanished group as ProcessLookupError. macOS reports a group whose only member has
+        exited but is not yet reaped as PermissionError, so that one is ignored only once the child is seen
+        to have exited: with a live child it is a real refusal and is raised. That child is then left
+        running, neither stopped nor waited for, and the PermissionError takes the place of the error that
+        was on its way (a timeout, for one); callers of `command` report it as any other OSError.
+        """
+        try:
+            os.killpg(child.pid, sig)
+        except ProcessLookupError:
+            pass
+        except PermissionError:
+            if child.poll() is None:
+                raise
 
     def snapshot(self, scope):
         code, out, _ = self.command([self.config.shifu, "status", "--json"], self.config.command_timeout_seconds)
@@ -679,15 +694,15 @@ class Autopilot:
         return None
 
     def context(self, scope):
-        path = self.transcript(scope)
+        transcript_path = self.transcript(scope)
         cached = self.context_cache.get(scope.name)
         if cached and all(file_stamp(Path(name)) == stamp for name, stamp in cached[0]):
             self.state["metrics"]["context_cache_hits"] += 1
             return cached[1]
-        stamps = [(str(path), file_stamp(path))]
+        stamps = [(str(transcript_path), file_stamp(transcript_path))]
         self.state.setdefault("metrics", {}).setdefault("context_reads", 0)
         self.state["metrics"]["context_reads"] += 1
-        reply = recent_reply(path, scope.session_id, self.config.max_transcript_bytes, self.config.recent_messages)
+        reply = recent_reply(transcript_path, scope.session_id, self.config.max_transcript_bytes, self.config.recent_messages)
         if reply is None:
             self.context_cache[scope.name] = (stamps, None)
             self.artifact_cache.pop(scope.name, None)
@@ -738,7 +753,7 @@ class Autopilot:
             current_artifacts[str(path)] = (stamp, artifact)
         # Drop old delivery links so a long run retains only its current evidence.
         self.artifact_cache[scope.name] = current_artifacts
-        context = {"controller_scope": {"run_id": self.config.run_id, "deadline": self.config.deadline_text, "agent": scope.name, "goal": scope.goal, "allowed_paths": list(map(str, scope.allowed_paths)), "read_paths": list(map(str, scope.read_paths)), "preserve": list(scope.preserve)}, "transcript": str(path), "messages": reply["messages"], "artifacts": artifacts}
+        context = {"controller_scope": {"run_id": self.config.run_id, "deadline": self.config.deadline_text, "agent": scope.name, "goal": scope.goal, "allowed_paths": list(map(str, scope.allowed_paths)), "read_paths": list(map(str, scope.read_paths)), "preserve": list(scope.preserve)}, "transcript": str(transcript_path), "messages": reply["messages"], "artifacts": artifacts}
         prompt = JUDGE_INSTRUCTIONS + "\n" + json.dumps(context, ensure_ascii=False)
         if len(prompt.encode()) > self.config.max_context_bytes:
             raise InputError("complete replies/artifacts exceed max_context_bytes; nothing was truncated")
@@ -1425,10 +1440,11 @@ class Autopilot:
                 self.publish_progress(scope, stopped=True)
             if self.state["agents"] or self.state_path.exists():
                 self.save()
-            runtime.update(status="stopped", stop_reason=stop_reason, finished_at=datetime.now(timezone.utc).isoformat())
-            write_json(self.runtime_path, runtime)
             if self.stopped():
                 self.emit(None, "done", "controller stopped; no new dispatch", stopped=True)
+            # Callers may remove the run directory as soon as they observe stopped.
+            runtime.update(status="stopped", stop_reason=stop_reason, finished_at=datetime.now(timezone.utc).isoformat())
+            write_json(self.runtime_path, runtime)
 
 
 def controller_status(controller):

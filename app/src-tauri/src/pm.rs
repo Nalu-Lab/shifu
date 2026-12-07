@@ -2,40 +2,16 @@
 //! 读 AGENTS.md）写着它的职责和两条命令（`shifu status`、`shifu tell`），所以重开、续接、/clear 之后都还记得。
 
 use crate::config::Config;
-use std::path::Path;
 
 pub const TASK_NAME: &str = "项目经理";
 
-fn brief(shifu: &str) -> String {
-    let shifu = shifu::launch::sh_word(shifu);
-    format!(
-        "# 你是 用户 的项目经理
-
-你常驻在 Shifu 里。用户 同时开着很多个 agent 对话（Claude、Codex、CodeBuddy、Kimi），你替他盯全局，回答他「现在怎么样」「哪些在等我」「某件事做到哪了」，需要时替他给某个对话传话。用中文，说人话，先给结论。
-
-## 看全局
-
-- 回答之前先跑 `{shifu} status`。它按「等你批准 / 等你回复 / 在干活 / 启动中 / 空闲 / 已结束」列出每个对话：显示名、任务、哪家、在这个状态多久、方括号里的内部名、最后一句。
-- 要细看某个对话做到哪：`{shifu} status --json` 里有每个对话的工作目录（cwd），去读那里的 HANDOFF.md、CHANGELOG.md 或最近的 git log。
-- 汇报先说要他马上处理的（等批准、等回复），每个一句话说清是什么事、卡在哪；再说在干活的；空闲和已结束的只在他问时说。用显示名，不报内部名。
-
-## 传话
-
-- 只在 用户 明确让你传话时才发：`{shifu} tell <对话> --from 项目经理 <要说的话>`。<对话> 写方括号里的内部名最稳。
-- 发之前跟他确认发给谁、原话是什么；他说「直接发」就不用再确认。
-- 只能发给停着的对话（等你回复、空闲）。在干活或等批准的会被拒绝，告诉他稍后再发，不要绕过。
-
-## 操作本机窗口
-
-- 需要查看或操作本机窗口时，先读 `{shifu} computer guide`，按其中的目标选择、回读、错误恢复和授权要求执行。
-- 需要读取或操作网页时，先读 `{shifu} browser guide`，优先用 DOM 快照和元素引用，保持会话隔离并核对结果。
-
-## 不做
-
-- 不结束、不新开、不改别的对话，不替他批准任何东西。
-- 不改各个项目的代码和文件，除非他明确让你改。
-"
-    )
+fn brief(shifu: &str, chinese: bool) -> String {
+    let template = if chinese {
+        include_str!("../role-notes/project-manager.zh.md")
+    } else {
+        include_str!("../role-notes/project-manager.en.md")
+    };
+    template.replace("{shifu}", &shifu::launch::sh_word(shifu))
 }
 
 /// What the user is told when no `shifu` CLI can be run at all (sidebar notice, and why the 项目经理 does not start).
@@ -47,10 +23,37 @@ pub fn require_cli(cfg: &Config) -> Result<(), String> {
     if shifu::clis::shifu_usable(&cfg.shifu_bin) { Ok(()) } else { Err(crate::tr(NO_CLI, NO_CLI_EN).into()) }
 }
 
-/// The folder exists and its instructions are current (rewritten when the text or the `shifu` path changed).
+/// The role directory follows the desktop language and configured CLI path for unmodified defaults.
 /// Returns the folder as tasks store it (canonical).
 pub fn ensure_dir(cfg: &Config) -> Result<String, String> {
-    ensure_role_dir(cfg, "pm", &brief(&cfg.shifu_bin))
+    ensure_dir_for(cfg, crate::ui_chinese())
+}
+
+fn ensure_dir_for(cfg: &Config, chinese: bool) -> Result<String, String> {
+    let legacy = (!chinese).then(|| brief(&cfg.shifu_bin, true));
+    ensure_role_dir(cfg, "pm", &brief(&cfg.shifu_bin, chinese), legacy.as_deref())
+}
+
+/// Where a pinned role's folder `<home>/<folder>` is, as tasks store it (canonical), without making it: the sidebar
+/// needs the path to tell the role's task apart, but the folder and its instructions are prepared only when the
+/// role is opened (`ensure_role_dir`), so a new user who never adds it gets none (#313).
+pub fn role_dir_path(cfg: &Config, folder: &str) -> Result<String, String> {
+    let dir = cfg.home.join(folder);
+    let real = match dir.canonicalize() {
+        Ok(real) => real,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            std::fs::create_dir_all(&cfg.home).map_err(|e| format!("create {} failed: {e}", cfg.home.display()))?;
+            cfg.home.canonicalize().map_err(|e| format!("{}: {e}", cfg.home.display()))?.join(folder)
+        }
+        Err(e) => return Err(format!("{}: {e}", dir.display())),
+    };
+    Ok(real.to_string_lossy().into_owned())
+}
+
+/// The pinned roles whose folder is already there: an earlier version made both at every start, so a folder means
+/// the person used Shifu before and keeps the roles they had in 我的 Bot (#313).
+pub fn roles_present(cfg: &Config) -> Vec<String> {
+    ["pm", "daily"].into_iter().filter(|folder| cfg.home.join(folder).is_dir()).map(str::to_string).collect()
 }
 
 /// Shifu's own text as of the last start, kept beside the instructions so an edited file can be told apart.
@@ -59,42 +62,46 @@ const SHIPPED: &str = ".shifu-default";
 /// A pinned role's own folder `<home>/<folder>` with its instructions (CLAUDE.md for Claude, AGENTS.md for Codex
 /// and Kimi). Shared by the 项目经理 and 每日分析 rows. A file the user has edited is theirs and stays as it is;
 /// one that is missing, or still what Shifu last wrote, follows the current text.
-pub fn ensure_role_dir(cfg: &Config, folder: &str, text: &str) -> Result<String, String> {
+pub fn ensure_role_dir(cfg: &Config, folder: &str, text: &str, legacy_default: Option<&str>) -> Result<String, String> {
     let dir = cfg.home.join(folder);
     std::fs::create_dir_all(&dir).map_err(|e| format!("create {} failed: {e}", dir.display()))?;
-    let shipped = std::fs::read_to_string(dir.join(SHIPPED)).ok();
+    let marker = dir.join(SHIPPED);
+    let shipped = shifu::app_session::read_optional_text(&marker).map_err(|e| format!("read {} failed: {e}", marker.display()))?;
+    // Homes from before the marker can migrate only an exact known default. Once tracked, the marker is authoritative.
+    let previous = shipped.as_deref().or(legacy_default).map(str::as_bytes);
     for name in ["CLAUDE.md", "AGENTS.md"] {
         let path = dir.join(name);
-        let current = std::fs::read_to_string(&path).ok();
-        if current.is_none() || current == shipped {
-            write_if_changed(&path, text)?;
+        let current = match std::fs::symlink_metadata(&path) {
+            Ok(meta) if !meta.is_file() => continue,
+            Ok(_) => Some(std::fs::read(&path).map_err(|e| format!("read {} failed: {e}", path.display()))?),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            Err(e) => return Err(format!("inspect {} failed: {e}", path.display())),
+        };
+        if current.as_deref() != Some(text.as_bytes()) && (current.is_none() || current.as_deref() == previous) {
+            shifu::app_session::write_atomic(&path, text)?;
         }
     }
-    write_if_changed(&dir.join(SHIPPED), text)?;
+    if shipped.as_deref() != Some(text) {
+        shifu::app_session::write_atomic(&marker, text)?;
+    }
     let real = dir.canonicalize().map_err(|e| format!("{}: {e}", dir.display()))?;
     Ok(real.to_string_lossy().into_owned())
-}
-
-fn write_if_changed(path: &Path, text: &str) -> Result<(), String> {
-    if std::fs::read_to_string(path).ok().as_deref() == Some(text) {
-        return Ok(());
-    }
-    std::fs::write(path, text).map_err(|e| format!("write {} failed: {e}", path.display()))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::path::Path;
 
     #[test]
     fn brief_names_the_installed_shifu_for_both_commands() {
-        let b = brief("/Users/e/.cargo/bin/shifu");
+        let b = brief("/Users/e/.cargo/bin/shifu", true);
         assert!(b.contains("`/Users/e/.cargo/bin/shifu status`"));
         assert!(b.contains("`/Users/e/.cargo/bin/shifu tell <对话> --from 项目经理"));
     }
     #[test]
     fn brief_exposes_computer_guide_without_replacing_existing_duties() {
-        let b = brief("/Users/e/.cargo/bin/shifu");
+        let b = brief("/Users/e/.cargo/bin/shifu", true);
         assert!(b.contains("/Users/e/.cargo/bin/shifu computer guide"));
         assert!(!b.contains(" waimai"));
         assert!(b.contains("/Users/e/.cargo/bin/shifu status"));
@@ -102,7 +109,11 @@ mod tests {
 
     #[test]
     fn a_path_with_spaces_is_quoted_so_the_commands_still_run() {
-        assert!(brief("/Users/e/My Apps/Shifu.app/Contents/Resources/bin/shifu").contains("`'/Users/e/My Apps/Shifu.app/Contents/Resources/bin/shifu' status`"));
+        for chinese in [true, false] {
+            let text = brief("/Users/e/My Apps/Shifu.app/Contents/Resources/bin/shifu", chinese);
+            assert!(text.contains("`'/Users/e/My Apps/Shifu.app/Contents/Resources/bin/shifu' status`"));
+            assert!(text.contains("shifu' computer guide") && text.contains("shifu' browser guide"));
+        }
     }
 
     #[test]
@@ -127,17 +138,62 @@ mod tests {
     }
 
     #[test]
+    fn the_role_path_is_known_before_its_folder_is_made_and_matches_the_made_one() {
+        let cfg = role_home("path");
+        std::fs::create_dir_all(&cfg.home).unwrap();
+        let before = role_dir_path(&cfg, "pm").unwrap();
+        assert!(!cfg.home.join("pm").exists(), "asking for the path makes nothing");
+        assert!(roles_present(&cfg).is_empty());
+        assert_eq!(ensure_role_dir(&cfg, "pm", "duties", None).unwrap(), before, "the task found by path is the role's");
+        assert_eq!(role_dir_path(&cfg, "pm").unwrap(), before);
+        assert_eq!(roles_present(&cfg), ["pm"]);
+        std::fs::remove_dir_all(&cfg.home).unwrap();
+    }
+
+    #[test]
     fn instructions_the_user_edited_survive_a_restart_and_a_new_default() {
         let cfg = role_home("edited");
-        let dir = ensure_role_dir(&cfg, "pm", "first default").unwrap();
+        let dir = ensure_role_dir(&cfg, "pm", "first default", None).unwrap();
         let claude = Path::new(&dir).join("CLAUDE.md");
         std::fs::write(&claude, "my own duties").unwrap();
-        ensure_role_dir(&cfg, "pm", "first default").unwrap();
-        ensure_role_dir(&cfg, "pm", "second default").unwrap();
+        ensure_role_dir(&cfg, "pm", "first default", None).unwrap();
+        ensure_role_dir(&cfg, "pm", "second default", None).unwrap();
         assert_eq!(std::fs::read_to_string(&claude).unwrap(), "my own duties");
         // The one left alone keeps following Shifu.
         assert_eq!(std::fs::read_to_string(Path::new(&dir).join("AGENTS.md")).unwrap(), "second default");
         std::fs::remove_dir_all(&cfg.home).unwrap();
+    }
+
+    #[test]
+    fn english_default_replaces_shipped_chinese_and_preserves_user_edits_independently() {
+        let cfg = role_home("languages");
+        let dir = std::path::PathBuf::from(ensure_dir_for(&cfg, true).unwrap());
+        let claude = dir.join("CLAUDE.md");
+        let agents = dir.join("AGENTS.md");
+        let zh = std::fs::read_to_string(&agents).unwrap();
+        assert!(zh.contains("用中文"));
+        std::fs::write(&claude, "My own Project Manager instructions").unwrap();
+        ensure_dir_for(&cfg, false).unwrap();
+        let en = std::fs::read_to_string(&agents).unwrap();
+        assert!(en.contains("Work and reply in English"));
+        assert!(en.contains("shifu tell <conversation> --from 'Project Manager'"));
+        assert_eq!(std::fs::read_to_string(&claude).unwrap(), "My own Project Manager instructions");
+        ensure_dir_for(&cfg, true).unwrap();
+        assert_eq!(std::fs::read_to_string(&agents).unwrap(), zh);
+        std::fs::remove_dir_all(cfg.home).unwrap();
+    }
+
+    #[test]
+    fn a_markerless_install_keeps_binary_edits_and_migrates_only_the_known_default() {
+        let cfg = role_home("markerless");
+        let dir = cfg.home.join("pm");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("CLAUDE.md"), [255, 254]).unwrap();
+        std::fs::write(dir.join("AGENTS.md"), brief(&cfg.shifu_bin, true)).unwrap();
+        ensure_dir_for(&cfg, false).unwrap();
+        assert_eq!(std::fs::read(dir.join("CLAUDE.md")).unwrap(), [255, 254]);
+        assert_eq!(std::fs::read_to_string(dir.join("AGENTS.md")).unwrap(), brief(&cfg.shifu_bin, false));
+        std::fs::remove_dir_all(cfg.home).unwrap();
     }
 
     #[test]
@@ -146,7 +202,7 @@ mod tests {
         let dir = cfg.home.join("pm");
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("CLAUDE.md"), "written by an older build or by hand").unwrap();
-        ensure_role_dir(&cfg, "pm", "current default").unwrap();
+        ensure_role_dir(&cfg, "pm", "current default", None).unwrap();
         assert_eq!(std::fs::read_to_string(dir.join("CLAUDE.md")).unwrap(), "written by an older build or by hand");
         assert_eq!(std::fs::read_to_string(dir.join("AGENTS.md")).unwrap(), "current default");
         std::fs::remove_dir_all(&cfg.home).unwrap();

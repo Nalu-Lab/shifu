@@ -7,12 +7,13 @@ export type Mark = "new" | "parked";
 
 /** What a row shows: the status, with "needs_reply" split by its mark, and a new reply that ends on a question
  *  split off as "asked". */
-export type ViewKey = Exclude<Status, "needs_reply"> | Mark | "asked" | "unready";
+export type ViewKey = Exclude<Status, "needs_reply"> | Mark | "asked" | "unready" | "asleep";
 
 export const STARTUP_CHECK_SECS = 60;
 
 /** Mirrors `AgentView` in app/src-tauri/src/agents.rs; `mark` is put on by the store (see attention.ts). */
 export interface AgentView {
+  icon_kind?: string;
   name: string;
   kind: string;
   cwd: string;
@@ -34,7 +35,13 @@ export interface AgentView {
   pending_question_ids?: string[];
   /** Claude's session id from the hooks; null before the first one. */
   session_id?: string | null;
+  /** Its last report was a finished turn (`Agent::turn_done`); absent in records from before the marker. */
+  turn_done?: boolean;
+  /** The record's revision, raised by every save (`Agent::rev`). */
+  rev?: number;
   exited: boolean;
+  /** Ended because Shifu put it to sleep to free memory (#361); opening it or a message wakes it. */
+  asleep?: boolean;
   progress?: {
     run_id: string;
     batch: string | null;
@@ -49,7 +56,23 @@ export interface AgentView {
     receipt?: { id: string; evidence: string; sha256: string } | null;
   } | null;
   progress_error?: string | null;
+  /** Messages from other conversations queued for it for over a minute: how many, when the oldest was queued
+   *  (Unix seconds) and why delivery holds them, already in the window's language. Absent when none wait. */
+  held?: { count: number; since: number; reason: string } | null;
   mark?: Mark;
+}
+
+/** A list of all agents with its place in the backend's order of reads (`Stamped` in agents.rs): a command's
+ *  reply and a watcher event travel separately, and the higher `seq` is the later read. Null where the backend
+ *  does not number its lists (the mocked ones in tests): those count in the order they arrive. */
+export interface AgentsSnapshot {
+  seq: number | null;
+  agents: AgentView[];
+}
+
+/** What `agents_list` answered or an `agents` event carried. */
+export function asAgentsSnapshot(payload: AgentsSnapshot | AgentView[]): AgentsSnapshot {
+  return Array.isArray(payload) ? { seq: null, agents: payload } : payload;
 }
 
 export interface ReviewUsage {
@@ -70,6 +93,7 @@ const LABELS = (): Record<ViewKey, string> => ({
   asked: tr("待回复", "Needs reply"),
   parked: tr("停着", "Stopped"),
   exited: tr("已退出", "Exited"),
+  asleep: tr("睡着", "Asleep"),
 });
 
 /** Lower number sits higher in the sidebar. */
@@ -83,6 +107,7 @@ const RANK: Record<ViewKey, number> = {
   unready: 4,
   idle: 4,
   exited: 5,
+  asleep: 5,
 };
 
 /** An unmarked reply counts as new: it is shown rather than hidden. */
@@ -103,7 +128,7 @@ function endsOnQuestion(text: string | null): boolean {
   return /[?？]$/.test(plain);
 }
 
-type Waits = Pick<AgentView, "status" | "mark" | "last_message" | "waiting_for">;
+type Waits = Pick<AgentView, "status" | "mark" | "last_message" | "waiting_for"> & { asleep?: boolean };
 
 /** `last_message` keeps only the start of a long reply, so the closing line is asked first when it is known. */
 const asks = (agent: Pick<AgentView, "last_message" | "waiting_for">): boolean =>
@@ -111,6 +136,7 @@ const asks = (agent: Pick<AgentView, "last_message" | "waiting_for">): boolean =
     ? agent.waiting_for : agent.last_message || agent.waiting_for || null);
 
 export function viewKey(agent: Waits): ViewKey {
+  if (agent.status === "exited" && agent.asleep) return "asleep";
   if (agent.status !== "needs_reply") return agent.status;
   if (agent.mark === "parked") return "parked";
   return asks(agent) ? "asked" : "new";
@@ -186,7 +212,8 @@ export const statusLabel = (key: ViewKey): string => LABELS()[key];
 export const statusHint = (key: ViewKey): string =>
   key === "unready" ? tr("尚未收到就绪状态，打开终端查看提示。", "No ready signal yet. Open the terminal to check.")
     : key === "asked" ? tr("打开会话回复追问。", "Open the conversation to answer the follow-up question.")
-    : key === "exited" ? tr("点开会自动恢复，也可右键选「恢复会话」。", "Click to resume, or right-click and choose \"Resume Conversation\".") : "";
+    : key === "exited" ? tr("点开会自动恢复，也可右键选「恢复会话」。", "Click to resume, or right-click and choose \"Resume Conversation\".")
+    : key === "asleep" ? tr("Shifu 让它睡了以省内存。点开它，或别的对话给它发消息，就会接回原来的对话。", "Shifu put it to sleep to save memory. Opening it, or a message from another conversation, brings back the same conversation.") : "";
 
 export const viewRank = (agent: Waits): number => RANK[viewKey(agent)];
 
@@ -199,6 +226,25 @@ export function ageText(secs: number): string {
   if (secs < 3600) return tr(`${Math.floor(secs / 60)} 分钟`, `${Math.floor(secs / 60)}m`);
   if (secs < 86400) return tr(`${Math.floor(secs / 3600)} 小时`, `${Math.floor(secs / 3600)}h`);
   return tr(`${Math.floor(secs / 86400)} 天`, `${Math.floor(secs / 86400)}d`);
+}
+
+/** What a row says about messages held in its queue ("1 条消息已等 3 分钟：…"); empty when none are. */
+export function heldText(agent: Pick<AgentView, "held">, nowSecs: number): string {
+  const held = agent.held;
+  if (!held || held.count < 1) return "";
+  // Held queues are reported after a minute; a clock slightly behind must not read "just now".
+  const age = ageText(Math.max(60, nowSecs - held.since));
+  return tr(`${held.count} 条消息已等 ${age}：${held.reason}`, `${held.count} ${held.count === 1 ? "message" : "messages"} waiting ${age}: ${held.reason}`);
+}
+
+/** The same for a row that stands for several conversations (a folded task, a role, a bot): how many messages are
+ *  held among them, and one line per conversation that has some, each starting with its name. */
+export function heldSummary(agents: readonly Pick<AgentView, "held" | "label" | "title" | "name">[], nowSecs: number): { count: number; text: string } {
+  const holding = agents.filter((a) => heldText(a, nowSecs));
+  return {
+    count: holding.reduce((sum, a) => sum + (a.held?.count ?? 0), 0),
+    text: holding.map((a) => `${agentLabel(a)}${tr("：", ": ")}${heldText(a, nowSecs)}`).join("\n"),
+  };
 }
 
 export function statusLine(agent: AgentView, nowSecs: number): string {

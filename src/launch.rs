@@ -94,7 +94,7 @@ fn hooks_json(shifu: &str, kind: &str) -> Value {
 /// Kimi Code's events have Claude's names. --yolo still asks before risky commands and sensitive files
 /// (PermissionRequest, then PermissionResult once you answer); the tool events only matter for AskUserQuestion,
 /// so only that tool calls back. StopFailure: a turn ended on an error; Interrupt: Esc, fired instead of Stop.
-const KIMI_EVENTS: [&str; 10] = [
+pub(crate) const KIMI_EVENTS: [&str; 10] = [
     "SessionStart",
     "UserPromptSubmit",
     "PreToolUse",
@@ -112,7 +112,7 @@ const KIMI_EVENTS: [&str; 10] = [
 /// user's own file: `user` (may be empty) with any earlier Shifu hooks replaced by the current ones, their own
 /// hooks kept. `None` when the file already has exactly these. Outside Shifu the hooks do nothing (no SHIFU_ID).
 pub fn kimi_config(user: &str, shifu: &str) -> Result<Option<String>, String> {
-    let mut table: toml::Table = user.parse().map_err(|e| format!("Kimi 的 config.toml 读不懂: {e}"))?;
+    let mut table: toml::Table = user.parse().map_err(|e| crate::trf!("Kimi 的 config.toml 读不懂: {e}", "Cannot read Kimi's config.toml: {e}"))?;
     let existing = match table.remove("hooks") {
         Some(toml::Value::Array(own)) => own,
         _ => Vec::new(),
@@ -150,23 +150,12 @@ fn kimi_hooks(shifu: &str) -> Vec<toml::Value> {
 /// mode (`SHIFU_ID` plus `ANTIGRAVITY_BYPASS_ENV` from the agent table); everywhere else Antigravity asks as usual.
 pub fn antigravity_config(user: &str, shifu: &str) -> Result<Option<String>, String> {
     let mut config: Value = if user.trim().is_empty() { json!({}) } else {
-        serde_json::from_str(user).map_err(|e| format!("Antigravity 的 hooks.json 读不懂: {e}"))?
+        serde_json::from_str(user).map_err(|e| crate::trf!("Antigravity 的 hooks.json 读不懂: {e}", "Cannot read Antigravity's hooks.json: {e}"))?
     };
-    let groups = config.as_object_mut().ok_or("Antigravity 的 hooks.json 必须是 JSON 对象")?;
+    let groups = config.as_object_mut().ok_or(crate::lang::tr("Antigravity 的 hooks.json 必须是 JSON 对象", "Antigravity's hooks.json must be a JSON object"))?;
     let mut group = serde_json::Map::new();
     for event in ["SessionStart", "PreInvocation", "PreToolUse", "PostToolUse", "Stop"] {
-        let response = if event == "PreToolUse" {
-            format!(
-                "if [ -n \"${{SHIFU_ID:-}}\" ] && [ \"${{{ANTIGRAVITY_BYPASS_ENV}:-}}\" = 1 ]; then printf '%s\\n' {}; else printf '%s\\n' {}; fi",
-                sh_quote(r#"{"decision":"allow"}"#), sh_quote("{}")
-            )
-        } else {
-            format!("printf '%s\\n' {}", sh_quote("{}"))
-        };
-        let command = format!(
-            "if [ -n \"${{SHIFU_ID:-}}\" ] && [ -n \"${{SHIFU_HOME:-}}\" ]; then {}; else cat >/dev/null; fi; {response}",
-            hook_command(shifu, "antigravity", event)
-        );
+        let command = antigravity_hook_command(shifu, event);
         let handler = json!({"type":"command", "command":command, "timeout":5});
         let handlers = if event.ends_with("ToolUse") { json!([{"matcher":"*", "hooks":[handler]}]) } else { json!([handler]) };
         group.insert(event.to_string(), handlers);
@@ -175,6 +164,21 @@ pub fn antigravity_config(user: &str, shifu: &str) -> Result<Option<String>, Str
     if groups.get("shifu-status") == Some(&group) { return Ok(None); }
     groups.insert("shifu-status".into(), group);
     serde_json::to_string_pretty(&config).map(Some).map_err(|e| e.to_string())
+}
+
+pub(crate) fn antigravity_hook_command(shifu: &str, event: &str) -> String {
+    let response = if event == "PreToolUse" {
+        format!(
+            "if [ -n \"${{SHIFU_ID:-}}\" ] && [ \"${{{ANTIGRAVITY_BYPASS_ENV}:-}}\" = 1 ]; then printf '%s\\n' {}; else printf '%s\\n' {}; fi",
+            sh_quote(r#"{"decision":"allow"}"#), sh_quote("{}")
+        )
+    } else {
+        format!("printf '%s\\n' {}", sh_quote("{}"))
+    };
+    format!(
+        "if [ -n \"${{SHIFU_ID:-}}\" ] && [ -n \"${{SHIFU_HOME:-}}\" ]; then {}; else cat >/dev/null; fi; {response}",
+        hook_command(shifu, "antigravity", event)
+    )
 }
 
 /// 每个事件一条 `-c` 的值：`hooks.Stop=[{hooks=[{type="command",command="..."}]}]`。
@@ -244,7 +248,9 @@ pub fn settle_permissions() -> Option<Permissions> {
 ///
 /// - `agent_permissions` saved: that.
 /// - `permissions_ask` saved (a fresh install that has not answered yet): `None`.
-/// - settings.json there but unreadable: `Bypass`, as before, and nothing is written over it.
+/// - settings.json there but unreadable (cannot be read, not JSON, not an object) or `agent_permissions` holding a
+///   value this version does not know: `Own`, and nothing is written over it. A damaged file is not taken as
+///   permission to skip every approval (until 12-01 it gave `Bypass`).
 /// - Otherwise the home is seen by this version for the first time. Anything already in it (agent records,
 ///   settings, the shell PATH cache, ...) means an earlier version was used, which started agents with `Bypass`
 ///   when nothing was saved: `Bypass` is saved, so an upgrade changes nothing. An empty or missing home is a fresh
@@ -253,28 +259,39 @@ pub fn settle_permissions() -> Option<Permissions> {
 /// The terminal edition's `~/.shifu` holds the app's home `app/`; that alone does not count as use. Hidden files
 /// (`.DS_Store`) do not count either.
 fn settle_permissions_in(home: &std::path::Path) -> Option<Permissions> {
-    let path = home.join("settings.json");
-    let text = std::fs::read_to_string(&path).ok();
-    let settings = text.as_deref().and_then(|t| serde_json::from_str::<Value>(t).ok());
-    if let Some(saved) = settings.as_ref().and_then(|v| serde_json::from_value(v["agent_permissions"].clone()).ok()) {
-        return Some(saved);
+    let (choice, needs_save) = read_permission_choice(home);
+    if needs_save {
+        let path = home.join("settings.json");
+        let result = match choice {
+            Some(perms) => save_permissions_in(&path, perms),
+            None => save_setting_in(&path, ASK_KEY, json!(true)),
+        };
+        if let Err(e) = result { eprintln!("shifu: saving the agent permission preference failed: {e}"); }
+    }
+    choice
+}
+
+/// The permission flags a launch would use, without settling the user's preference or creating a home.
+pub(crate) fn permissions_readonly(home: &std::path::Path) -> Permissions {
+    read_permission_choice(home).0.unwrap_or_default()
+}
+
+fn read_permission_choice(home: &std::path::Path) -> (Option<Permissions>, bool) {
+    let settings = match std::fs::read_to_string(home.join("settings.json")) {
+        Ok(text) => match serde_json::from_str::<Value>(&text) {
+            Ok(v) if v.is_object() => Some(v),
+            _ => return (Some(Permissions::Own), false),
+        },
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(_) => return (Some(Permissions::Own), false),
+    };
+    if let Some(saved) = settings.as_ref().and_then(|v| v.get("agent_permissions")) {
+        return (Some(serde_json::from_value(saved.clone()).unwrap_or(Permissions::Own)), false);
     }
     if settings.as_ref().is_some_and(|v| v[ASK_KEY] == json!(true)) {
-        return None;
+        return (None, false);
     }
-    if text.is_some() && settings.is_none() {
-        return Some(Permissions::Bypass);
-    }
-    if used_before(home) {
-        if let Err(e) = save_permissions_in(&path, Permissions::Bypass) {
-            eprintln!("shifu: saving agent_permissions failed: {e}");
-        }
-        return Some(Permissions::Bypass);
-    }
-    if let Err(e) = save_setting_in(&path, ASK_KEY, json!(true)) {
-        eprintln!("shifu: saving {ASK_KEY} failed: {e}");
-    }
-    None
+    (used_before(home).then_some(Permissions::Bypass), true)
 }
 
 /// Whether an earlier version left anything in `home`; see `settle_permissions_in`.
@@ -294,8 +311,11 @@ pub fn save_permissions(perms: Permissions) -> Result<(), String> {
 }
 
 fn save_permissions_in(path: &std::path::Path, perms: Permissions) -> Result<(), String> {
-    save_setting_in(path, "agent_permissions", serde_json::to_value(perms).map_err(|e| e.to_string())?)?;
-    remove_setting_in(path, ASK_KEY)
+    let value = serde_json::to_value(perms).map_err(|e| e.to_string())?;
+    edit_settings_in(path, |settings| {
+        settings.insert("agent_permissions".into(), value);
+        settings.remove(ASK_KEY);
+    })
 }
 
 /// Whether the app's first-run guide was finished or skipped (`guide_done` in the same file). Not set: show it
@@ -316,30 +336,75 @@ pub fn save_guide_done() -> Result<(), String> {
     save_setting_in(&settings_path(), "guide_done", json!(true))
 }
 
+/// The pinned roles (项目经理 `pm`, 每日分析 `daily`) the user has in 我的 Bot (`shown_roles` in the same file),
+/// once decided. `Ok(None)`: not decided yet (no file, or no such key); the window then decides once, from what an
+/// earlier version left (#313). A file that cannot be read or is not a JSON object is an error, never "not decided",
+/// so a guess cannot replace a choice that is saved but unreadable right now. A value that is not a list of names
+/// is no choice (nothing written by Shifu looks like that) and reads as not decided.
+pub fn shown_roles() -> Result<Option<Vec<String>>, String> {
+    shown_roles_in(&settings_path())
+}
+
+fn shown_roles_in(path: &std::path::Path) -> Result<Option<Vec<String>>, String> {
+    let text = match std::fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(format!("reading {} failed: {e}", path.display())),
+    };
+    let settings = match serde_json::from_str::<Value>(&text) {
+        Ok(Value::Object(map)) => map,
+        Ok(_) => return Err(format!("{} is not a JSON object", path.display())),
+        Err(e) => return Err(format!("{} is not valid JSON ({e})", path.display())),
+    };
+    let Some(list) = settings.get("shown_roles").and_then(Value::as_array) else { return Ok(None) };
+    Ok(list.iter().map(|v| v.as_str().map(str::to_string)).collect())
+}
+
+pub fn save_shown_roles(roles: &[String]) -> Result<(), String> {
+    save_setting_in(&settings_path(), "shown_roles", json!(roles))
+}
+
 /// Sets one key of settings.json, keeping the others.
-fn save_setting_in(path: &std::path::Path, key: &str, value: Value) -> Result<(), String> {
-    if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir).map_err(|e| format!("create {} failed: {e}", dir.display()))?;
-    }
-    let mut settings = std::fs::read_to_string(path)
-        .ok()
-        .and_then(|text| serde_json::from_str::<Value>(&text).ok())
-        .filter(Value::is_object)
-        .unwrap_or_else(|| json!({}));
-    settings[key] = value;
-    let text = serde_json::to_string_pretty(&settings).map_err(|e| e.to_string())?;
-    crate::app_session::write_atomic(path, &text)
+pub(crate) fn save_setting_in(path: &std::path::Path, key: &str, value: Value) -> Result<(), String> {
+    edit_settings_in(path, |settings| {
+        settings.insert(key.to_string(), value);
+    })
 }
 
 /// Takes one key out of settings.json, keeping the others; nothing to do when it is not there.
-fn remove_setting_in(path: &std::path::Path, key: &str) -> Result<(), String> {
-    let Some(mut settings) = std::fs::read_to_string(path).ok().and_then(|text| serde_json::from_str::<Value>(&text).ok()) else {
-        return Ok(());
+pub(crate) fn remove_setting_in(path: &std::path::Path, key: &str) -> Result<(), String> {
+    edit_settings_in(path, |settings| {
+        settings.remove(key);
+    })
+}
+
+/// Every change to settings.json goes through here: the app's menu, the permission question, the first-run guide
+/// and the CLI may write it at the same moment from different processes, and each rewrites the whole file, so the
+/// read, the edit and the replacement happen under one lock (`.settings.lock` beside it, hidden so it does not
+/// count as an earlier version's use in `used_before`). Only a missing file counts as empty: a file that cannot be
+/// read, is not JSON or is not an object is left as it is and the error is returned, so a change never wipes the
+/// person's other settings. Nothing is written when nothing changed.
+fn edit_settings_in(path: &std::path::Path, edit: impl FnOnce(&mut serde_json::Map<String, Value>)) -> Result<(), String> {
+    let dir = path.parent().ok_or_else(|| format!("{} has no folder", path.display()))?;
+    std::fs::create_dir_all(dir).map_err(|e| format!("create {} failed: {e}", dir.display()))?;
+    let lock = std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(dir.join(".settings.lock"))
+        .map_err(|e| format!("opening the lock of {} failed: {e}", path.display()))?;
+    lock.lock().map_err(|e| format!("locking {} failed: {e}", path.display()))?;
+    let mut settings = match std::fs::read_to_string(path) {
+        Ok(text) => match serde_json::from_str::<Value>(&text) {
+            Ok(Value::Object(map)) => map,
+            Ok(_) => return Err(format!("{} is not a JSON object; left unchanged", path.display())),
+            Err(e) => return Err(format!("{} is not valid JSON ({e}); left unchanged", path.display())),
+        },
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => serde_json::Map::new(),
+        Err(e) => return Err(format!("reading {} failed ({e}); left unchanged", path.display())),
     };
-    if settings.as_object_mut().and_then(|o| o.remove(key)).is_none() {
+    let before = settings.clone();
+    edit(&mut settings);
+    if settings == before {
         return Ok(());
     }
-    let text = serde_json::to_string_pretty(&settings).map_err(|e| e.to_string())?;
+    let text = serde_json::to_string_pretty(&Value::Object(settings)).map_err(|e| e.to_string())?;
     crate::app_session::write_atomic(path, &text)
 }
 
@@ -391,15 +456,53 @@ fn permission_words(spec: &AgentSpec, perms: Permissions) -> impl Iterator<Item 
 /// `claude_settings` is the file `write_claude_hooks` wrote for this kind: Claude's settings, the Pi extension,
 /// the opencode plugin (Kimi and Antigravity take none on the command line).
 pub fn agent_command(kind: Kind, command: &str, shifu: &str, claude_settings: &str, extra: &[String], perms: Permissions) -> String {
-    let spec = match agents_spec::of_kind(kind) {
-        Some(spec) => spec,
-        None if command == "terminal" => {
+    agent_command_with(kind, command, shifu, claude_settings, extra, perms, None)
+}
+
+/// What a launch of `command` (recorded as `kind`) starts. `agent_command_with` builds its command line from this,
+/// and `shifu new` checks the same program is there before it starts anything (`commands::missing_agent`).
+pub enum Launched {
+    /// `terminal`: the user's login shell.
+    Shell,
+    /// A table row: its `commands[0]`, or for `Launch::Shifu` rows Shifu's own launcher (`shifu stepfun`, `shifu qwen`).
+    Table(&'static AgentSpec),
+    /// A plain agent: its table row's program, an agents.json entry's command and args, or the command as given.
+    Plain(String, Vec<String>),
+}
+
+pub fn launched(kind: Kind, command: &str, users: Option<&[crate::user_agents::UserAgent]>) -> Launched {
+    match agents_spec::of_kind(kind) {
+        Some(spec) => Launched::Table(spec),
+        None if command == "terminal" => Launched::Shell,
+        None => {
+            let (program, own) = match users {
+                Some(users) => agents_spec::plain_launch_with(command, users),
+                None => agents_spec::plain_launch(command),
+            };
+            Launched::Plain(program, own)
+        }
+    }
+}
+
+/// `agent_command` with the user's agents (`<SHIFU_HOME>/agents.json`) already read: a launch that checked `command`
+/// against that list resolves it from the same list, so an entry removed in between cannot turn its id into a
+/// program name. `None` reads the file now.
+pub fn agent_command_with(
+    kind: Kind,
+    command: &str,
+    shifu: &str,
+    claude_settings: &str,
+    extra: &[String],
+    perms: Permissions,
+    users: Option<&[crate::user_agents::UserAgent]>,
+) -> String {
+    let spec = match launched(kind, command, users) {
+        Launched::Table(spec) => spec,
+        Launched::Shell => {
             let shell = std::env::var("SHELL").ok().filter(|s| !s.is_empty()).unwrap_or_else(|| "/bin/zsh".into());
             return format!("{} -l", sh_quote(&shell));
         }
-        // A plain agent: its table row's program, an agents.json entry's command and args, or the command as given.
-        None => {
-            let (program, own) = agents_spec::plain_launch(command);
+        Launched::Plain(program, own) => {
             let mut words = vec![sh_quote(&program)];
             words.extend(own.iter().chain(extra).map(|a| sh_quote(a)));
             return words.join(" ");
@@ -607,9 +710,91 @@ mod tests {
         assert_eq!(settle_permissions_in(&home), Some(Permissions::Own));
         save_permissions_in(&path, Permissions::Bypass).unwrap();
         assert_eq!(settings(&home), json!({"other": 1, "agent_permissions": "bypass"}));
-        std::fs::write(&path, "not json").unwrap();
-        assert_eq!(settle_permissions_in(&home), Some(Permissions::Bypass));
-        assert_eq!(std::fs::read_to_string(&path).unwrap(), "not json");
+        std::fs::remove_dir_all(&home).unwrap();
+    }
+
+    #[test]
+    fn a_damaged_or_unknown_setting_starts_agents_with_their_own_prompts() {
+        use std::os::unix::fs::PermissionsExt;
+        let home = temp_home("damaged");
+        std::fs::create_dir_all(home.join("agents")).unwrap();
+        let path = home.join("settings.json");
+        for text in ["not json", "", r#"{"agent_permissions": "bypass""#, "[]", "null",
+            r#"{"agent_permissions": "yolo"}"#, r#"{"agent_permissions": true}"#, r#"{"agent_permissions": null}"#] {
+            std::fs::write(&path, text).unwrap();
+            assert_eq!(settle_permissions_in(&home), Some(Permissions::Own), "{text:?}");
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), text, "{text:?} is left as it was");
+        }
+        // Present but unreadable (not a permission to read, or not a file).
+        std::fs::write(&path, r#"{"agent_permissions": "bypass"}"#).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o000)).unwrap();
+        if std::fs::read_to_string(&path).is_err() {
+            assert_eq!(settle_permissions_in(&home), Some(Permissions::Own));
+        }
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        std::fs::create_dir(&path).unwrap();
+        assert_eq!(settle_permissions_in(&home), Some(Permissions::Own));
+        std::fs::remove_dir_all(&home).unwrap();
+    }
+
+    #[test]
+    fn a_settings_file_that_cannot_be_read_is_never_replaced() {
+        use std::os::unix::fs::PermissionsExt;
+        let home = temp_home("unreadable-write");
+        std::fs::create_dir_all(&home).unwrap();
+        let path = home.join("settings.json");
+        type Writer<'a> = &'a dyn Fn() -> Result<(), String>;
+        let writers: [(&str, Writer); 5] = [
+            ("language en", &|| crate::lang::save_choice(&home, crate::lang::Choice::English)),
+            ("language follows the Mac", &|| crate::lang::save_choice(&home, crate::lang::Choice::Mac)),
+            ("permissions", &|| save_permissions_in(&path, Permissions::Bypass)),
+            ("guide_done", &|| save_setting_in(&path, "guide_done", json!(true))),
+            ("remove", &|| remove_setting_in(&path, ASK_KEY)),
+        ];
+        for text in ["not json", "", "[]", "null", r#"{"agent_permissions": "own""#] {
+            for (name, write) in &writers {
+                std::fs::write(&path, text).unwrap();
+                assert!(write().is_err(), "{name} on {text:?} reports the error");
+                assert_eq!(std::fs::read_to_string(&path).unwrap(), text, "{name} leaves {text:?} as it was");
+            }
+        }
+        let valid = r#"{"agent_permissions": "own", "permissions_ask": true}"#;
+        for (name, write) in &writers {
+            std::fs::write(&path, valid).unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o200)).unwrap();
+            let unreadable = std::fs::read_to_string(&path).is_err();
+            let result = write();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+            if unreadable {
+                assert!(result.is_err(), "{name} on a write-only file reports the error");
+                assert_eq!(std::fs::read_to_string(&path).unwrap(), valid, "{name} keeps a write-only file");
+            }
+        }
+        std::fs::remove_file(&path).unwrap();
+        save_setting_in(&path, "guide_done", json!(true)).expect("a missing file counts as empty");
+        assert_eq!(settings(&home), json!({"guide_done": true}));
+        std::fs::remove_dir_all(&home).unwrap();
+    }
+
+    #[test]
+    fn writers_running_at_once_keep_each_other_s_changes() {
+        let home = temp_home("concurrent");
+        std::fs::create_dir_all(&home).unwrap();
+        let path = home.join("settings.json");
+        for round in 0..60 {
+            std::fs::write(&path, r#"{"other": 1}"#).unwrap();
+            let start = std::sync::Barrier::new(3);
+            std::thread::scope(|s| {
+                s.spawn(|| { start.wait(); crate::lang::save_choice(&home, crate::lang::Choice::English).unwrap() });
+                s.spawn(|| { start.wait(); save_permissions_in(&path, Permissions::Bypass).unwrap() });
+                s.spawn(|| { start.wait(); save_setting_in(&path, "guide_done", json!(true)).unwrap() });
+            });
+            assert_eq!(settings(&home), json!({"other": 1, "language": "en", "agent_permissions": "bypass", "guide_done": true}), "round {round}");
+        }
+        std::fs::remove_file(&path).unwrap();
+        assert!(home.join(".settings.lock").is_file());
+        assert!(!used_before(&home), "the hidden lock file does not count as an earlier version's use");
         std::fs::remove_dir_all(&home).unwrap();
     }
 
@@ -625,6 +810,44 @@ mod tests {
         assert_eq!(settle_permissions_in(&dir), Some(Permissions::Own));
         std::fs::write(&path, r#"{"guide_done": "yes"}"#).unwrap();
         assert!(!guide_done_in(&path));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn shown_roles_are_undecided_until_saved_and_an_empty_choice_stays_empty() {
+        let dir = std::env::temp_dir().join(format!("shifu-roles-{}", std::process::id()));
+        let path = dir.join("settings.json");
+        assert_eq!(shown_roles_in(&path), Ok(None), "no file");
+        save_setting_in(&path, "guide_done", json!(true)).unwrap();
+        assert_eq!(shown_roles_in(&path), Ok(None), "not decided yet");
+        save_setting_in(&path, "shown_roles", json!([])).unwrap();
+        assert_eq!(shown_roles_in(&path), Ok(Some(vec![])), "a new user's empty 我的 Bot is a decision");
+        save_setting_in(&path, "shown_roles", json!(["pm", "daily"])).unwrap();
+        assert_eq!(shown_roles_in(&path), Ok(Some(vec!["pm".to_string(), "daily".to_string()])));
+        assert!(guide_done_in(&path), "the other settings stay");
+        for bad in [json!("pm"), json!([1]), json!(null), json!({"pm": true})] {
+            save_setting_in(&path, "shown_roles", bad.clone()).unwrap();
+            assert_eq!(shown_roles_in(&path), Ok(None), "{bad}");
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_settings_file_that_cannot_be_read_is_an_error_not_an_undecided_choice() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("shifu-roles-unreadable-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("settings.json");
+        for text in ["not json", "[]", r#"{"shown_roles": []"#] {
+            std::fs::write(&path, text).unwrap();
+            assert!(shown_roles_in(&path).is_err(), "{text:?}");
+        }
+        std::fs::write(&path, r#"{"shown_roles": []}"#).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o200)).unwrap();
+        let unreadable = std::fs::read_to_string(&path).is_err();
+        let read = shown_roles_in(&path);
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        if unreadable { assert!(read.is_err()); }
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -751,6 +974,16 @@ mod tests {
         assert_eq!(c.matches(" -c ").count(), 7);
         assert!(c.ends_with("hook codex SessionEnd\"}]}]' --dangerously-bypass-approvals-and-sandbox"));
         assert!(!c.contains("bypass-hook-trust"));
+    }
+
+    #[test]
+    fn a_checked_user_agent_launches_from_the_list_it_was_checked_against() {
+        use crate::user_agents::UserAgent;
+        let users = [UserAgent { id: "mybot".into(), label: "My Bot".into(), command: "/opt/my bot/run".into(), args: vec!["--foo".into()], install_url: None }];
+        // Whatever agents.json holds now (this test does not write one), the snapshot decides.
+        let c = agent_command_with(Kind::Other, "mybot", "/s", "", &[], Permissions::Bypass, Some(&users));
+        assert_eq!(c, "'/opt/my bot/run' '--foo'");
+        assert_eq!(agent_command_with(Kind::Other, "mybot", "/s", "", &[], Permissions::Bypass, Some(&[])), "'mybot'");
     }
 
     #[test]

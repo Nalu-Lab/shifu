@@ -3,22 +3,21 @@ use serde_json::{Value, json};
 use std::fs::{self, OpenOptions};
 use std::io::Read;
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
-use std::os::unix::process::CommandExt;
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 const CLI: &str = "node_modules/@playwright/cli/playwright-cli.js";
-const MAX_OUTPUT: u64 = 16 * 1024 * 1024;
+const MAX_OUTPUT: usize = 16 * 1024 * 1024;
 
 fn home() -> Result<PathBuf, String> {
     let path = if let Some(path) = std::env::var_os("SHIFU_BROWSER_HOME") {
         PathBuf::from(path)
     } else {
-        PathBuf::from(std::env::var_os("HOME").ok_or("找不到用户目录")?).join(".shifu/browser")
+        PathBuf::from(std::env::var_os("HOME").ok_or(crate::lang::tr("找不到用户目录", "Cannot find the home folder"))?).join(".shifu/browser")
     };
     if !path.is_absolute() {
-        return Err("SHIFU_BROWSER_HOME 必须是绝对路径".into());
+        return Err(crate::lang::tr("SHIFU_BROWSER_HOME 必须是绝对路径", "SHIFU_BROWSER_HOME must be an absolute path").into());
     }
     Ok(path)
 }
@@ -48,7 +47,10 @@ fn private_dir(path: &Path) -> Result<(), String> {
 const PACKAGE_JSON: &str = include_str!("../../browser/package.json");
 const PACKAGE_LOCK: &str = include_str!("../../browser/package-lock.json");
 const INSTALL: &str = "shifu browser install";
-const NEEDS_NODE: &str = "浏览器功能需要 Node.js 20+（https://nodejs.org）；装好后运行 shifu browser install";
+const NEEDS_NODE: &str = "浏览器功能需要 Node.js 20+：运行 shifu node install 让 Shifu 下载一份（或从 https://nodejs.org 安装），再运行 shifu browser install";
+const NEEDS_NODE_EN: &str = "The browser needs Node.js 20+: run shifu node install to have Shifu download one (or install it from https://nodejs.org), then run shifu browser install";
+
+fn needs_node() -> &'static str { crate::lang::tr(NEEDS_NODE, NEEDS_NODE_EN) }
 
 /// `node` and `npm` (Node 20+) on PATH or in the usual install folders; `None` when either is missing or too old.
 fn system_node() -> Option<(PathBuf, PathBuf)> {
@@ -73,10 +75,30 @@ fn node_license(bin: &Path) -> Option<PathBuf> {
 /// Node's LICENSE. An existing runtime is kept in `backups/` until the new one is in place. npm's output goes to
 /// stderr, so stdout stays one JSON answer.
 pub(super) fn install() -> Result<Value, String> {
+    let home = home()?;
+    private_dir(&home)?;
+    let _lock = crate::agent::lock_in(&home)?;
+    install_locked()
+}
+
+/// Installs under `home`'s lock unless `ready` says the runtime is there, checked again once the lock is held: a
+/// concurrent first use that waited gets the runtime the other one put in place, instead of a second `npm ci` into
+/// the same folders.
+fn install_once(home: &Path, ready: impl Fn() -> bool, install: impl FnOnce() -> Result<Value, String>) -> Result<Value, String> {
+    private_dir(home)?;
+    let _lock = crate::agent::lock_in(home)?;
+    if ready() {
+        return Ok(json!({"ok":true}));
+    }
+    install()
+}
+
+/// `install` for a caller that holds `home`'s lock.
+fn install_locked() -> Result<Value, String> {
     let Some((node_src, npm)) = system_node() else {
-        return Ok(json!({"ok":false,"error":{"code":"node_missing","message":NEEDS_NODE}}));
+        return Ok(json!({"ok":false,"error":{"code":"node_missing","message":needs_node()}}));
     };
-    let license = node_license(&node_src).ok_or("找不到 Node 的 LICENSE；请使用官方 Node.js 安装包或 Homebrew 的 node")?;
+    let license = node_license(&node_src).ok_or(crate::lang::tr("找不到 Node 的 LICENSE；请使用官方 Node.js 安装包或 Homebrew 的 node", "Cannot find Node's LICENSE; use the official Node.js installer or Homebrew's node"))?;
     let home = home()?;
     let target = runtime(&home);
     private_dir(&home)?;
@@ -88,7 +110,7 @@ pub(super) fn install() -> Result<Value, String> {
         fs::create_dir_all(stage.join("licenses")).map_err(|e| e.to_string())?;
         fs::write(stage.join("package.json"), PACKAGE_JSON).map_err(|e| e.to_string())?;
         fs::write(stage.join("package-lock.json"), PACKAGE_LOCK).map_err(|e| e.to_string())?;
-        eprintln!("正在安装浏览器运行时（首次使用，约需一分钟）…");
+        eprintln!("{}", crate::lang::tr("正在安装浏览器运行时（首次使用，约需一分钟）…", "Installing the browser runtime (first use, about a minute)..."));
         let node_dir = node_src.parent().unwrap_or(Path::new("/"));
         let status = Command::new(&npm)
             .args(["ci", "--ignore-scripts", "--omit=dev", "--no-audit", "--no-fund"])
@@ -98,17 +120,17 @@ pub(super) fn install() -> Result<Value, String> {
             .stdin(Stdio::null())
             .stdout(std::io::stderr())
             .status()
-            .map_err(|e| format!("无法运行 npm：{e}"))?;
+            .map_err(|e| crate::trf!("无法运行 npm：{e}", "Cannot run npm: {e}"))?;
         if !status.success() {
-            return Err("npm ci 没有完成（见上方输出）；联网后再运行 shifu browser install".into());
+            return Err(crate::lang::tr("npm ci 没有完成（见上方输出）；联网后再运行 shifu browser install", "npm ci did not finish (see the output above); run shifu browser install again once online").into());
         }
-        fs::copy(&node_src, stage.join("bin/node")).map_err(|e| format!("复制 node 失败：{e}"))?;
+        fs::copy(&node_src, stage.join("bin/node")).map_err(|e| crate::trf!("复制 node 失败：{e}", "Copying node failed: {e}"))?;
         // Homebrew's node keeps its code in ../lib/libnode.*.dylib (found through @loader_path/../lib).
         if let Some(lib) = fs::canonicalize(&node_src).ok().and_then(|n| n.parent()?.parent().map(|d| d.join("lib"))) {
             for entry in fs::read_dir(&lib).into_iter().flatten().flatten() {
                 if entry.file_name().to_string_lossy().starts_with("libnode") {
                     fs::create_dir_all(stage.join("lib")).map_err(|e| e.to_string())?;
-                    fs::copy(entry.path(), stage.join("lib").join(entry.file_name())).map_err(|e| format!("复制 libnode 失败：{e}"))?;
+                    fs::copy(entry.path(), stage.join("lib").join(entry.file_name())).map_err(|e| crate::trf!("复制 libnode 失败：{e}", "Copying libnode failed: {e}"))?;
                 }
             }
         }
@@ -123,7 +145,7 @@ pub(super) fn install() -> Result<Value, String> {
             .status()
             .map_err(|e| e.to_string())?;
         if !check.success() {
-            return Err("装好的浏览器运行时无法启动".into());
+            return Err(crate::lang::tr("装好的浏览器运行时无法启动", "The installed browser runtime does not start").into());
         }
         Ok(())
     })();
@@ -144,7 +166,7 @@ pub(super) fn install() -> Result<Value, String> {
             let _ = fs::rename(dir.join("runtime"), &target);
         }
         let _ = fs::remove_dir_all(&stage);
-        return Err(format!("放置浏览器运行时失败：{e}"));
+        return Err(crate::trf!("放置浏览器运行时失败：{e}", "Putting the browser runtime in place failed: {e}"));
     }
     Ok(json!({"ok":true,"result":{"runtime":target,"node":target.join("bin/node"),"previous":backup,
         "nextStep":"shifu browser doctor；shifu browser open https://example.com"}}))
@@ -155,7 +177,7 @@ pub(super) fn doctor() -> Result<Value, String> {
     let runtime = runtime(&home);
     let node = node(&runtime);
     if !runtime.is_absolute() || !node.is_absolute() {
-        return Err("浏览器运行时和 Node 必须是绝对路径".into());
+        return Err(crate::lang::tr("浏览器运行时和 Node 必须是绝对路径", "The browser runtime and Node must be absolute paths").into());
     }
     let cli = runtime.join(CLI);
     let version = if node.is_file() {
@@ -181,8 +203,8 @@ pub(super) fn doctor() -> Result<Value, String> {
     let ready = compatible && cli.is_file();
     Ok(
         json!({"ok":ready,"result":{"runtime":runtime,"node":node,"nodeVersion":version,"installed":node.is_file() && cli.is_file(),
-        "install":if system_node().is_some() { INSTALL } else { NEEDS_NODE },
-        "browser":"默认使用本机 Chrome；本检查不启动浏览器、不读取登录信息"}}),
+        "install":if system_node().is_some() { INSTALL } else { needs_node() },
+        "browser":crate::lang::tr("默认使用本机 Chrome；本检查不启动浏览器、不读取登录信息", "Uses this Mac's Chrome by default; this check does not start a browser or read logins")}}),
     )
 }
 
@@ -194,15 +216,16 @@ pub(super) fn call(request: &Request) -> Result<Value, String> {
     // First use: set the runtime up now when Node is there (the runtime keeps its own copy of Node afterwards).
     if !node.is_file() || !cli.is_file() {
         if std::env::var_os("SHIFU_BROWSER_RUNTIME").is_some() || std::env::var_os("SHIFU_BROWSER_NODE").is_some() {
-            return Ok(json!({"ok":false,"error":{"code":"runtime_missing","message":"SHIFU_BROWSER_RUNTIME / SHIFU_BROWSER_NODE 指向的运行时不存在"}}));
+            return Ok(json!({"ok":false,"error":{"code":"runtime_missing","message":crate::lang::tr("SHIFU_BROWSER_RUNTIME / SHIFU_BROWSER_NODE 指向的运行时不存在", "The runtime SHIFU_BROWSER_RUNTIME / SHIFU_BROWSER_NODE points to does not exist")}}));
         }
-        let installed = install()?;
+        // Several first commands at once (parallel agents): one installs, the others wait for it and use its runtime.
+        let installed = install_once(&home, || node.is_file() && cli.is_file(), install_locked)?;
         if installed["ok"] != true {
             return Ok(json!({"ok":false,"error":{"code":"runtime_missing","message":installed["error"]["message"]}}));
         }
     }
     if !runtime.is_absolute() || !node.is_absolute() {
-        return Err("浏览器运行时和 Node 必须是绝对路径".into());
+        return Err(crate::lang::tr("浏览器运行时和 Node 必须是绝对路径", "The browser runtime and Node must be absolute paths").into());
     }
     private_dir(&home)?;
     let workspace = home.join("sessions").join(&request.session);
@@ -221,7 +244,7 @@ pub(super) fn call(request: &Request) -> Result<Value, String> {
         Ok(()) => {}
         Err(std::fs::TryLockError::WouldBlock) => {
             return Ok(
-                json!({"ok":false,"error":{"code":"session_busy","message":"该浏览器会话正在执行另一个命令"},"result":{"recovery":{"automaticRetry":false}}}),
+                json!({"ok":false,"error":{"code":"session_busy","message":crate::lang::tr("该浏览器会话正在执行另一个命令", "This browser session is running another command")},"result":{"recovery":{"automaticRetry":false}}}),
             );
         }
         Err(e) => return Err(e.to_string()),
@@ -239,7 +262,8 @@ pub(super) fn call(request: &Request) -> Result<Value, String> {
     }
     #[cfg(target_os = "macos")]
     let mut focus_guard = visible_marker.exists().then(super::focus::Guard::start);
-    let mut child = Command::new(&node)
+    let mut command = Command::new(&node);
+    command
         .arg(&cli)
         .arg(format!("-s={}", request.session))
         .arg("--json")
@@ -258,37 +282,23 @@ pub(super) fn call(request: &Request) -> Result<Value, String> {
                 std::env::var("PATH").unwrap_or_default()
             ),
         )
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .process_group(0)
-        .spawn()
-        .map_err(|e| format!("无法启动浏览器运行时：{e}"))?;
-    let stdout = child.stdout.take().unwrap();
-    let stderr = child.stderr.take().unwrap();
-    let out = std::thread::spawn(move || capture(stdout));
-    let err = std::thread::spawn(move || capture(stderr));
-    let deadline = Instant::now() + Duration::from_millis(request.timeout_ms);
+        .stdin(Stdio::null());
+    // Its own process group, killed whole on timeout: a page or driver process left behind cannot hold the pipes.
+    let limits = crate::subprocess::Limits {
+        timeout: Duration::from_millis(request.timeout_ms),
+        max_bytes: MAX_OUTPUT,
+        own_group: true,
+    };
     #[cfg(target_os = "macos")]
     let mut ticks = 0u32;
-    let status = loop {
-        match child.try_wait().map_err(|e| e.to_string())? {
-            Some(status) => break Some(status),
-            None if Instant::now() < deadline => {
-                std::thread::sleep(Duration::from_millis(25));
-                #[cfg(target_os = "macos")]
-                {
-                    ticks += 1;
-                    if ticks.is_multiple_of(4) && let Some(guard) = focus_guard.as_mut() { guard.poll(); }
-                }
-            }
-            None => {
-                let _ = child.kill();
-                let _ = child.wait();
-                break None;
-            }
+    let captured = crate::subprocess::run_ticking(&mut command, &limits, || {
+        #[cfg(target_os = "macos")]
+        {
+            ticks += 1;
+            if ticks.is_multiple_of(5) && let Some(guard) = focus_guard.as_mut() { guard.poll(); }
         }
-    };
+    })
+    .map_err(|e| crate::trf!("无法启动浏览器运行时：{e}", "Cannot start the browser runtime: {e}"))?;
     #[cfg(target_os = "macos")]
     let focus = focus_guard.as_mut().map(|guard| {
         // Chrome may activate just after the command returns (a window finishing its launch).
@@ -301,25 +311,27 @@ pub(super) fn call(request: &Request) -> Result<Value, String> {
     if request.args[0] == "close" {
         let _ = fs::remove_file(&visible_marker);
     }
-    let stdout = out.join().map_err(|_| "读取浏览器结果失败")??;
-    let stderr = err.join().map_err(|_| "读取浏览器错误失败")??;
+    if captured.stdout_truncated || captured.stderr_truncated {
+        return Err(too_large());
+    }
+    let crate::subprocess::Captured { status, stdout, stderr, .. } = captured;
     let Some(status) = status else {
         return Ok(
-            json!({"ok":false,"session":request.session,"error":{"code":"result_unknown","message":"等待超时；页面动作可能已经发生，请先 snapshot/tab-list 观察，不能盲目重试"},"result":{"recovery":{"automaticRetry":false}}}),
+            json!({"ok":false,"session":request.session,"error":{"code":"result_unknown","message":crate::lang::tr("等待超时；页面动作可能已经发生，请先 snapshot/tab-list 观察，不能盲目重试", "Timed out; the page action may have happened. Observe with snapshot/tab-list first and do not retry blindly")},"result":{"recovery":{"automaticRetry":false}}}),
         );
     };
     let mut raw: Value = match serde_json::from_slice::<Value>(&stdout) {
         Ok(value) if value.is_object() => value,
         _ => {
             return Ok(
-                json!({"ok":false,"error":{"code":"invalid_response","message":"浏览器返回的结果无法解析；动作结果未知，请先重新观察"},"result":{"stderr":String::from_utf8_lossy(&stderr),"recovery":{"automaticRetry":false}}}),
+                json!({"ok":false,"error":{"code":"invalid_response","message":crate::lang::tr("浏览器返回的结果无法解析；动作结果未知，请先重新观察", "The browser's result cannot be parsed; the action's result is unknown, observe again first")},"result":{"stderr":String::from_utf8_lossy(&stderr),"recovery":{"automaticRetry":false}}}),
             );
         }
     };
     let ok = status.success() && raw["isError"] != true && raw["result"]["isError"] != true;
     normalize_files(&mut raw, &workspace);
     if request.args[0] == "screenshot"
-        && let Some(path) = screenshot_path(&raw, &workspace)
+        && let Some(path) = screenshot_path(&raw, &workspace, &args)
     {
         raw["screenshot"] = json!({"path":path});
     }
@@ -330,22 +342,14 @@ pub(super) fn call(request: &Request) -> Result<Value, String> {
         response["focus"] = focus;
     }
     if !ok {
-        response["error"] = json!({"code":"browser_error","message":raw["error"].as_str().unwrap_or("浏览器命令未完成；查看 result，先重新观察")});
+        response["error"] = json!({"code":"browser_error","message":raw["error"].as_str().unwrap_or(crate::lang::tr("浏览器命令未完成；查看 result，先重新观察", "The browser command did not complete; see result and observe again first"))});
         response["recovery"] = json!({"automaticRetry":false,"nextStep":"observe"});
     }
     Ok(response)
 }
 
-fn capture(reader: impl Read) -> Result<Vec<u8>, String> {
-    let mut bytes = Vec::new();
-    reader
-        .take(MAX_OUTPUT + 1)
-        .read_to_end(&mut bytes)
-        .map_err(|e| e.to_string())?;
-    if bytes.len() as u64 > MAX_OUTPUT {
-        return Err("浏览器结果超过 16 MiB；不要重试动作，请缩小 snapshot 范围后重新观察".into());
-    }
-    Ok(bytes)
+fn too_large() -> String {
+    crate::lang::tr("浏览器结果超过 16 MiB；不要重试动作，请缩小 snapshot 范围后重新观察", "The browser result is over 16 MiB; do not retry the action, narrow the snapshot and observe again").into()
 }
 
 fn prepare_args(args: &[String], caller: &Path) -> Result<Vec<String>, String> {
@@ -355,12 +359,12 @@ fn prepare_args(args: &[String], caller: &Path) -> Result<Vec<String>, String> {
             || index != args.len() - 1
         {
             return Err(
-                "--text-stdin 用于 fill <引用> / type / eval / run-code，且放在最后".into(),
+                crate::lang::tr("--text-stdin 用于 fill <引用> / type / eval / run-code，且放在最后", "--text-stdin is for fill <ref> / type / eval / run-code, and goes last").into(),
             );
         }
         let expected = if args[0] == "fill" { 3 } else { 2 };
         if args.len() != expected {
-            return Err("--text-stdin 不能与已有文字同时使用".into());
+            return Err(crate::lang::tr("--text-stdin 不能与已有文字同时使用", "--text-stdin cannot be used together with text already given").into());
         }
         let mut text = String::new();
         std::io::stdin()
@@ -368,7 +372,7 @@ fn prepare_args(args: &[String], caller: &Path) -> Result<Vec<String>, String> {
             .read_to_string(&mut text)
             .map_err(|e| e.to_string())?;
         if text.len() > 1024 * 1024 {
-            return Err("标准输入文字超过 1 MiB，未执行任何操作".into());
+            return Err(crate::lang::tr("标准输入文字超过 1 MiB，未执行任何操作", "Standard input text is over 1 MiB; nothing was done").into());
         }
         args[index] = text;
     }
@@ -414,7 +418,7 @@ fn prepare_args(args: &[String], caller: &Path) -> Result<Vec<String>, String> {
             .iter()
             .any(|s| s == "--persistent" || s == "--profile" || s.starts_with("--profile="));
         if (headless && headed) || (ephemeral && profile) {
-            return Err("--headless 不能与 --show/--headed 同用，--ephemeral 不能与持久化配置同用".into());
+            return Err(crate::lang::tr("--headless 不能与 --show/--headed 同用，--ephemeral 不能与持久化配置同用", "--headless cannot be used with --show/--headed, and --ephemeral cannot be used with a persistent profile").into());
         }
         args.retain(|s| !matches!(s.as_str(), "--headless" | "--ephemeral" | "--show" | "--headed"));
         if !args
@@ -466,12 +470,45 @@ fn normalize_files(value: &mut Value, base: &Path) {
     }
 }
 
-fn screenshot_path(raw: &Value, base: &Path) -> Option<PathBuf> {
+/// The screenshot file named in the result's last Markdown link, reported only when it is where a screenshot can be:
+/// inside the session's `.playwright-cli/` (the same rule as `normalize_files`), or exactly the `--filename` this
+/// command asked for. Any other path (`..`, another absolute path, link text a page put in the result) is not
+/// reported as the screenshot.
+fn screenshot_path(raw: &Value, base: &Path, args: &[String]) -> Option<PathBuf> {
     let result = raw["result"].as_str()?;
     let (_, link) = result.rsplit_once("](")?;
     let (file, _) = link.rsplit_once(')')?;
-    let path = absolute(base, file);
-    path.is_file().then_some(path)
+    let in_workspace = file.starts_with(".playwright-cli/") && !Path::new(file).components().any(|c| c == Component::ParentDir);
+    let path = lexical(&absolute(base, file));
+    let asked = requested_filename(args).is_some_and(|asked| lexical(&asked) == path);
+    ((in_workspace || asked) && path.is_file()).then_some(path)
+}
+
+/// `path` with `.` and `..` resolved by name alone (no symlinks followed).
+fn lexical(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for c in path.components() {
+        match c {
+            Component::CurDir => {}
+            Component::ParentDir => { out.pop(); }
+            other => out.push(other),
+        }
+    }
+    out
+}
+
+/// The `--filename` among prepared `args` (already absolute, see `prepare_args`), before any `--`.
+fn requested_filename(args: &[String]) -> Option<PathBuf> {
+    let mut it = args.iter().take_while(|a| *a != "--");
+    while let Some(arg) = it.next() {
+        if arg == "--filename" {
+            return it.next().map(PathBuf::from);
+        }
+        if let Some(value) = arg.strip_prefix("--filename=") {
+            return Some(PathBuf::from(value));
+        }
+    }
+    None
 }
 
 #[cfg(test)]
@@ -490,6 +527,53 @@ mod tests {
         let mut traversal = json!({"file":".playwright-cli/../../private"});
         normalize_files(&mut traversal, Path::new("/private/session"));
         assert!(traversal["path"].is_null());
+    }
+
+    #[test]
+    fn a_screenshot_is_reported_only_inside_the_workspace_or_where_it_was_asked_for() {
+        let dir = std::env::temp_dir().join(format!("shifu-browser-shot-{}", std::process::id()));
+        let base = dir.join("session");
+        fs::create_dir_all(base.join(".playwright-cli")).unwrap();
+        fs::write(base.join(".playwright-cli/page.png"), b"png").unwrap();
+        fs::write(dir.join("secret.png"), b"png").unwrap();
+        fs::write(dir.join("asked.png"), b"png").unwrap();
+        let result = |file: &str| json!({"result": format!("### Result\n- [Screenshot of viewport]({file})")});
+        let none: [String; 1] = ["screenshot".into()];
+        assert_eq!(screenshot_path(&result(".playwright-cli/page.png"), &base, &none), Some(base.join(".playwright-cli/page.png")));
+        let secret = dir.join("secret.png");
+        for file in [secret.to_str().unwrap(), "../secret.png", ".playwright-cli/../../secret.png", "/etc/hosts"] {
+            assert_eq!(screenshot_path(&result(file), &base, &none), None, "{file}");
+        }
+        let asked = dir.join("asked.png");
+        let args = ["screenshot".to_string(), format!("--filename={}", asked.display())];
+        assert_eq!(screenshot_path(&result(asked.to_str().unwrap()), &base, &args), Some(asked.clone()));
+        assert_eq!(screenshot_path(&result(secret.to_str().unwrap()), &base, &args), None);
+        let split = ["screenshot".to_string(), "--filename".to_string(), asked.display().to_string()];
+        assert_eq!(screenshot_path(&result(asked.to_str().unwrap()), &base, &split), Some(asked.clone()));
+        // Reported relative to the session folder, it is still the file that was asked for.
+        assert_eq!(screenshot_path(&result("../asked.png"), &base, &split), Some(asked));
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn concurrent_first_uses_install_the_runtime_once() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let home = std::env::temp_dir().join(format!("shifu-browser-install-{}", std::process::id()));
+        let installed = AtomicUsize::new(0);
+        std::thread::scope(|scope| {
+            for _ in 0..8 {
+                scope.spawn(|| {
+                    let answer = install_once(&home, || installed.load(Ordering::SeqCst) > 0, || {
+                        std::thread::sleep(Duration::from_millis(50));
+                        installed.fetch_add(1, Ordering::SeqCst);
+                        Ok(json!({"ok":true}))
+                    }).unwrap();
+                    assert_eq!(answer["ok"], true);
+                });
+            }
+        });
+        assert_eq!(installed.load(Ordering::SeqCst), 1);
+        fs::remove_dir_all(&home).unwrap();
     }
 
     #[test]

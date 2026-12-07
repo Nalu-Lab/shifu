@@ -1,0 +1,404 @@
+// Run with SHIFU_TEST_CONNECTOR. Glass walls (#364): over a task of several conversations, a bar with one chip each,
+// the lead first; hovering a chip shows that conversation's last lines read-only (refreshed while open), a click
+// brings its tab to the front, and "Only the lead" closes the task's other tabs while their conversations run on.
+// The real main.ts in the browser, against a small backend. SHIFU_SHOTS=<dir> saves pictures.
+import { createRequire } from "node:module";
+import { expect, it } from "vitest";
+import { createServer } from "vite";
+
+const connector = process.env.SHIFU_TEST_CONNECTOR;
+
+/** A Vite server for the app that never loads the generated remote crypto module (not built in the browser job). */
+async function appServer() {
+  const unusedCrypto = "\0team-bar-unused-crypto";
+  return createServer({
+    configFile: false, server: { host: "127.0.0.1", port: 0, hmr: false }, logLevel: "error",
+    plugins: [{
+      name: "team-bar-unused-crypto",
+      resolveId(id) { if (id.endsWith("/crypto/pkg/shifu_channel.js")) return unusedCrypto; },
+      load(id) {
+        if (id === unusedCrypto) return 'export default function init() { throw Error("Unexpected remote connection"); } export class Channel {}';
+      },
+    }],
+  });
+}
+
+const agentView = (name, title, status = "running", kind = "claude", mark) => ({ name, kind, cwd: "/w/mine", dir_name: "w", branch: null, title,
+  status, status_since: 1, last_message: null, exited: status === "exited", mark });
+const task = (id, name, created, agents) => ({ id, project: "/w/mine", name, auto_name: false, created_at: created, agents });
+const clis = { agents: ["claude", "codex", "kimi", "qwen"].map((kind) => ({ kind, name: kind, path: "/bin/" + kind, install_url: "https://example.com" })), tmux: "/bin/tmux", shell_read: true };
+
+/** Loads main.ts with a backend that keeps `state` like the native one: tasks, agents, saved layouts. A resume
+ *  starts the conversation's process (it is no longer exited), or fails while `state.resumeFails`; one asked for a
+ *  conversation that is running is refused, as the native one does. `__hold("agent_resume")` makes later resumes
+ *  wait until `__unhold`; `__parked` counts the ones waiting. */
+async function start(browser, server, state) {
+  const page = await browser.newPage();
+  await page.setViewportSize({ width: 1200, height: 700 });
+  await page.route("**/team-bar-fixture", route => route.fulfill({ contentType: "text/html", body: '<div id="app"></div>' }));
+  await page.goto(server.resolvedUrls.local[0] + "team-bar-fixture");
+  await page.evaluate(`(async () => {
+    const state = ${JSON.stringify({ layouts: {}, resumeFails: false, ...state })};
+    window.__state = state;
+    window.__calls = {};
+    const copy = (v) => JSON.parse(JSON.stringify(v));
+    const held = {};
+    window.__hold = (cmd) => { held[cmd] ??= []; };
+    window.__parked = (cmd) => held[cmd]?.length ?? 0;
+    window.__unhold = (cmd) => { const waiting = held[cmd] ?? []; delete held[cmd]; waiting.forEach((go) => go()); };
+    let seq = 0;
+    const listed = () => ({ seq: ++seq, agents: copy(state.agents) });
+    const work = (cmd, args) => {
+      switch (cmd) {
+        case "agents_list": return listed();
+        case "tasks_load": return copy(state.file);
+        case "layout_load": return state.layouts[args.taskId] ?? null;
+        case "layout_save": state.layouts[args.taskId] = args.json; return null;
+        case "agent_resume": case "agent_retry": {
+          const agent = state.agents.find((a) => a.name === args.name);
+          if (!agent) throw "no agent named " + args.name;
+          if (!agent.exited) throw args.name + " is still running";
+          if (state.resumeFails) throw "could not start " + args.name;
+          Object.assign(agent, { exited: false, status: "running", status_since: agent.status_since + 1 });
+          return null;
+        }
+        case "agent_launch_failure": return state.launchFailure ?? null;
+        case "task_delete": {
+          const gone = state.file.tasks.find((t) => t.id === args.id);
+          if (!gone) throw "no task " + args.id;
+          state.file.tasks = state.file.tasks.filter((t) => t !== gone);
+          state.agents = state.agents.filter((a) => !gone.agents.includes(a.name));
+          delete state.layouts[args.id];
+          if (state.file.current === args.id) state.file.current = state.file.tasks.at(-1)?.id ?? null;
+          return copy(state.file);
+        }
+        case "task_set_current": state.file.current = args.id; return copy(state.file);
+        // Each conversation's terminal gets its own PTY id, so a test can tell who receives a key.
+        case "term_attach": return { "claude-r": 1, "codex-r": 2, "kimi-r": 3, "qwen-r": 4 }[args.name] ?? 9;
+        case "agent_peek": {
+          state.peeks = (state.peeks ?? 0) + 1;
+          state.reading = (state.reading ?? 0) + 1;
+          state.mostReading = Math.max(state.mostReading ?? 0, state.reading);
+          const text = state.screens?.[args.name] ?? null;
+          return new Promise((done) => setTimeout(() => { state.reading -= 1; done(text); }, state.peekDelayMs ?? 0));
+        }
+        case "task_set_quiet_reports": { const t = state.file.tasks.find((x) => x.id === args.task); t.quiet_reports = args.quiet; return copy(state.file); }
+        case "agent_reorder": case "task_make_lead": (state.file.agent_order ??= {})[args.task] = args.names; return copy(state.file);
+        case "pm_dir": return "/h/pm";
+        case "daily_dir": return "/h/daily";
+        case "bots_dir": return "/h/bots";
+        case "roles_get": return { shown: [], present: [] };
+        case "recent_dirs": return [];
+        case "projects_scan": return { projects: [], protected_left: [], partial: false };
+        case "permissions_get": return "own";
+        case "permissions_chosen": return true;
+        case "clis_detect": return ${JSON.stringify(clis)};
+        case "language_get": return "en";
+        case "ui_chinese": return false;
+        case "guide_done_get": return true;
+        case "fullscreen_inset": return { fullscreen: false, top: 0 };
+        case "limits_get": return { antigravity: { groups: [], updated_at: 0, error: null } };
+        case "goals_get": return { files: [], agents: {} };
+        case "task_goals_get": return {};
+        case "search_conversations": case "bot_list": case "models_list": return [];
+        default: return null;
+      }
+    };
+    const { mockIPC } = await import("/node_modules/@tauri-apps/api/mocks.js");
+    mockIPC(async (cmd, args) => {
+      (window.__calls[cmd] ??= []).push(args);
+      if (held[cmd]) await new Promise((go) => held[cmd].push(go));
+      return work(cmd, args);
+    }, { shouldMockEvents: true });
+    await import("/src/main.ts");
+  })()`);
+  await page.locator(".sidebar .new-task").waitFor({ timeout: 5000 });
+  return page;
+}
+
+/** Runs `body` in the shared browser; `open(state)` starts the app on a new page with that backend state. */
+function scene(name, body) {
+  it.skipIf(!connector)(name, async () => {
+    const browser = await createRequire(import.meta.url)(connector).connect();
+    const server = await appServer();
+    const pages = [];
+    try {
+      await server.listen();
+      await body(async (state) => {
+        const page = await start(browser, server, state);
+        pages.push(page);
+        return page;
+      });
+    } finally {
+      for (const page of pages) await page.close();
+      await browser.close();
+      await server.close();
+    }
+  }, 30000);
+}
+
+const shots = process.env.SHIFU_SHOTS;
+const shot = async (page, name) => { if (shots) await page.screenshot({ path: `${shots}/${name}.png` }); };
+const activeTab = (page) => page.evaluate("document.querySelector('.dv-groupview.dv-active-group .dv-tab.dv-active-tab')?.textContent ?? null");
+const frontIs = (page, title) => expect.poll(() => activeTab(page), { timeout: 5000 }).toBe(title);
+const taskEl = (page, id) => page.locator(`.task[data-task-id="${id}"]`);
+
+const release = task("t-release", "Ship the release", 1, ["claude-r", "codex-r", "kimi-r", "qwen-r"]);
+const solo = task("t-solo", "Fix the login bug", 3, ["claude-s"]);
+const agents = () => [
+  agentView("claude-r", "Release plan"), agentView("codex-r", "Review release PR", "needs_approval", "codex"),
+  { ...agentView("kimi-r", "Changelog", "needs_reply", "kimi", "new"), last_message: "Changelog drafted under Changed." },
+  agentView("qwen-r", "Smoke tests", "idle", "qwen"), agentView("claude-s", "Login bug"),
+];
+const screens = { "codex-r": "Reviewing PR #12\n  ✓ tests pass\nAllow running `npm publish --dry-run`? (y/n)" };
+const state = () => ({ agents: agents(), screens, file: { current: "t-release", tasks: [release, solo] } });
+const bar = (page) => page.locator(".team-bar");
+const chip = (page, title) => page.locator(".team-chip", { hasText: title });
+const tabTitles = (page) => page.evaluate("[...document.querySelectorAll('.dv-tab')].map((t) => t.textContent)");
+// One window per task (#369): the task's other conversations open in the drawer over the lead's window.
+const drawerShows = (page) => page.evaluate("document.querySelector('.agent-drawer:not([hidden]) .agent-drawer-name')?.textContent ?? null");
+const inDrawer = (page, title) => expect.poll(() => drawerShows(page), { timeout: 5000 }).toBe(title);
+/** Opens `title` from its chip and moves it to a tab of its own. */
+const asTab = async (page, title) => {
+  await chip(page, title).click();
+  await inDrawer(page, title);
+  await page.locator(".agent-drawer-tab").click();
+  await frontIs(page, title);
+};
+
+scene("a task of several shows its team over the tabs, the lead first; a task of one shows none", async (open) => {
+  const page = await open(state());
+  await expect.poll(() => page.locator(".team-chip .team-chip-name").allTextContents()).toEqual(["Release plan", "Review release PR", "Changelog", "Smoke tests"]);
+  expect(await chip(page, "Release plan").locator(".row-lead").isVisible()).toBe(true);
+  expect(await chip(page, "Changelog").locator(".row-lead").isVisible()).toBe(false);
+  expect(await chip(page, "Review release PR").getAttribute("class")).toContain("needs-you");
+  expect(await chip(page, "Review release PR").locator(".dot").getAttribute("class")).toBe("dot s-needs_approval");
+  expect(await chip(page, "Smoke tests").getAttribute("title")).toContain("Idle");
+  await shot(page, "1-team-bar");
+  // A click opens that conversation in the drawer over the lead's window, not a tab, and the chip says it is on
+  // screen.
+  await chip(page, "Changelog").click();
+  await inDrawer(page, "Changelog");
+  expect(await tabTitles(page)).toEqual(["Release plan"]);
+  await expect.poll(() => chip(page, "Changelog").getAttribute("aria-pressed")).toBe("true");
+  await shot(page, "1b-drawer");
+  // The task of one conversation is its own door: no bar.
+  await taskEl(page, "t-solo").locator(".row-task").click();
+  await expect.poll(() => bar(page).isHidden()).toBe(true);
+});
+
+scene("hovering a chip shows its last lines, read again while open, and nothing is read once it closes", async (open) => {
+  const page = await open(state());
+  await chip(page, "Review release PR").waitFor();
+  await chip(page, "Review release PR").hover();
+  const peek = page.locator(".team-peek");
+  await expect.poll(() => peek.locator(".team-peek-screen").textContent()).toContain("Allow running `npm publish --dry-run`?");
+  expect(await peek.locator(".team-peek-name").textContent()).toBe("Review release PR");
+  await shot(page, "2-peek");
+  // It reads the screen again while open.
+  await page.evaluate(`window.__state.screens = { "codex-r": "Published the dry run.\\nDone." }`);
+  await expect.poll(() => peek.locator(".team-peek-screen").textContent(), { timeout: 5000 }).toBe("Published the dry run.\nDone.");
+  // A conversation with no pane to read shows its last message instead.
+  await chip(page, "Changelog").hover();
+  await expect.poll(() => peek.locator(".team-peek-screen").textContent()).toBe("Changelog drafted under Changed.");
+  // Leaving closes it, and the reading stops.
+  await page.mouse.move(600, 600);
+  await expect.poll(() => peek.count()).toBe(0);
+  const reads = await page.evaluate("window.__state.peeks");
+  await page.waitForTimeout(2000);
+  expect(await page.evaluate("window.__state.peeks")).toBe(reads);
+  // Open in a peek opens it in the drawer.
+  await chip(page, "Smoke tests").hover();
+  await peek.locator(".team-peek-open").click();
+  await inDrawer(page, "Smoke tests");
+  expect(await peek.count()).toBe(0);
+});
+
+scene("Only the lead closes the task's other tabs; the conversations keep running and reopen from the bar", async (open) => {
+  const page = await open(state());
+  for (const title of ["Review release PR", "Changelog", "Smoke tests"]) await asTab(page, title);
+  await expect.poll(async () => (await tabTitles(page)).length).toBeGreaterThan(1);
+  await page.locator(".team-only-lead").click();
+  await expect.poll(() => tabTitles(page)).toEqual(["Release plan"]);
+  await frontIs(page, "Release plan");
+  expect(await page.locator(".team-only-lead").isDisabled()).toBe(true);
+  expect(await page.locator(".team-chip").count()).toBe(4);
+  expect(await page.evaluate("window.__calls.agent_kill ?? []")).toEqual([]);
+  await shot(page, "3-only-lead");
+  // One Undo brings all of them back.
+  await page.locator(".undo-close button", { hasText: "Undo" }).click();
+  await expect.poll(async () => (await tabTitles(page)).sort()).toEqual(["Changelog", "Release plan", "Review release PR", "Smoke tests"]);
+  await page.locator(".team-only-lead").click();
+  await expect.poll(() => tabTitles(page)).toEqual(["Release plan"]);
+  await asTab(page, "Smoke tests");
+  await expect.poll(() => page.locator(".team-only-lead").isDisabled()).toBe(false);
+});
+
+scene("one Undo brings back every tab Only the lead closed, even more than the history keeps", async (open) => {
+  const names = Array.from({ length: 23 }, (_, i) => `claude-${i}`);
+  const big = task("t-big", "Big team", 1, names);
+  const page = await open({ agents: names.map((n, i) => agentView(n, `Helper ${i}`)), screens: {}, file: { current: "t-big", tasks: [big] } });
+  await chip(page, "Helper 0").waitFor();
+  for (let i = 1; i < 23; i++) {
+    await page.locator(`.team-chip[data-agent="claude-${i}"]`).click();
+    await inDrawer(page, `Helper ${i}`);
+    await page.locator(".agent-drawer-tab").click();
+  }
+  await expect.poll(async () => (await tabTitles(page)).length).toBe(23);
+  const before = (await tabTitles(page)).sort();
+  await page.locator(".team-only-lead").click();
+  await expect.poll(() => tabTitles(page)).toEqual(["Helper 0"]);
+  await page.locator(".undo-close button", { hasText: "Undo" }).click();
+  await expect.poll(async () => (await tabTitles(page)).sort(), { timeout: 8000 }).toEqual(before);
+});
+
+scene("a peek whose reads are slower than its refresh still shows them, one read at a time", async (open) => {
+  const page = await open({ ...state(), peekDelayMs: 1800 });
+  await chip(page, "Review release PR").hover();
+  await expect.poll(() => page.locator(".team-peek .team-peek-screen").textContent(), { timeout: 6000 }).toContain("Allow running");
+  await page.waitForTimeout(2500);
+  expect(await page.evaluate("window.__state.mostReading")).toBe(1);
+});
+
+scene("with the sidebar hidden, the team bar leaves the window buttons' corner free", async (open) => {
+  const page = await open({ ...state(), agents: [{ ...agentView("claude-r", "A") }, ...agents().slice(1)] });
+  await chip(page, "Review release PR").waitFor();
+  await page.locator('[aria-label="Hide Sidebar"]').click();
+  await expect.poll(() => page.evaluate("document.body.classList.contains('side-hidden')")).toBe(true);
+  const hit = await page.evaluate(`(() => {
+    const label = document.querySelector(".team-chip .team-chip-name");
+    const r = label.getBoundingClientRect();
+    return document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2)?.closest(".team-chip") === label.closest(".team-chip");
+  })()`);
+  expect(hit).toBe(true);
+  await shot(page, "4-side-hidden");
+});
+
+scene("Reports back is on unless the task turns it off, and the switch saves the choice", async (open) => {
+  const page = await open(state());
+  const reports = page.locator(".team-reports");
+  await expect.poll(() => reports.textContent()).toBe("Reports back: on");
+  expect(await reports.getAttribute("aria-pressed")).toBe("true");
+  await reports.click();
+  await expect.poll(() => reports.textContent()).toBe("Reports back: off");
+  expect(await page.evaluate("window.__calls.task_set_quiet_reports")).toEqual([{ task: "t-release", quiet: true }]);
+  expect(await page.evaluate("window.__state.file.tasks.find((t) => t.id === 't-release').quiet_reports")).toBe(true);
+  await reports.click();
+  await expect.poll(() => reports.textContent()).toBe("Reports back: on");
+  await shot(page, "5-reports");
+});
+
+scene("what another conversation waits for shows in the lead's window; Answer opens it in the drawer, which closes once answered", async (open) => {
+  const waits = state();
+  waits.agents = waits.agents.map((a) => a.name === "codex-r" ? { ...a, waiting_for: "npm publish --dry-run" } : a);
+  const page = await open(waits);
+  await chip(page, "Release plan").waitFor();
+  expect(await tabTitles(page)).toEqual(["Release plan"]);
+  const asks = page.locator(".team-asks");
+  await expect.poll(() => asks.isVisible()).toBe(true);
+  expect(await page.locator(".team-ask-text").textContent()).toBe("Review release PR: npm publish --dry-run");
+  await shot(page, "7-asks");
+  await page.locator(".team-ask-answer").click();
+  await inDrawer(page, "Review release PR");
+  expect(await tabTitles(page)).toEqual(["Release plan"]);
+  // While it is in front of the person the line is not needed.
+  await expect.poll(() => asks.isHidden()).toBe(true);
+  await shot(page, "8-answering");
+  // Approved: it goes back to work, and the drawer closes by itself.
+  await page.evaluate(`window.__state.agents = window.__state.agents.map((a) => a.name === "codex-r" ? { ...a, status: "running", waiting_for: null } : a); import("/node_modules/@tauri-apps/api/event.js").then(({ emit }) => emit("agents", { seq: 1000, agents: window.__state.agents }))`);
+  await expect.poll(() => drawerShows(page), { timeout: 8000 }).toBe(null);
+  // A conversation with a tab of its own opens there; another task closes the drawer.
+  await asTab(page, "Smoke tests");
+  await chip(page, "Release plan").click();
+  await frontIs(page, "Release plan");
+  await chip(page, "Smoke tests").click();
+  await frontIs(page, "Smoke tests");
+  expect(await drawerShows(page)).toBe(null);
+  await chip(page, "Changelog").click();
+  await inDrawer(page, "Changelog");
+  await taskEl(page, "t-solo").locator(".row-task").click();
+  await expect.poll(() => drawerShows(page)).toBe(null);
+});
+
+const tab = (page, title) => page.locator(".dv-tabs-container .dv-tab", { hasText: title });
+const lastKeyTo = (page) => page.evaluate("(window.__calls.pty_write ?? []).at(-1)?.id ?? null");
+const emitAgents = (page, change) => page.evaluate(`window.__state.agents = window.__state.agents.map(${change}); import("/node_modules/@tauri-apps/api/event.js").then(({ emit }) => emit("agents", { seq: Date.now(), agents: window.__state.agents }))`);
+
+scene("choosing a tab over an open drawer closes it and types into that tab; closing the drawer gives the keyboard back", async (open) => {
+  const page = await open(state());
+  await asTab(page, "Smoke tests");
+  await chip(page, "Changelog").click();
+  await inDrawer(page, "Changelog");
+  await page.waitForTimeout(300);
+  await page.keyboard.type("a");
+  await expect.poll(() => lastKeyTo(page)).toBe(3);
+  // The tab of Smoke tests chosen while Changelog is in the drawer: the drawer goes, the keys go to Smoke tests.
+  await chip(page, "Smoke tests").click();
+  await expect.poll(() => drawerShows(page)).toBe(null);
+  await frontIs(page, "Smoke tests");
+  await page.waitForTimeout(300);
+  await page.keyboard.type("b");
+  await expect.poll(() => lastKeyTo(page)).toBe(4);
+  // The tab header itself, clicked while Changelog is in the drawer.
+  await chip(page, "Changelog").click();
+  await inDrawer(page, "Changelog");
+  await tab(page, "Release plan").click();
+  await expect.poll(() => drawerShows(page)).toBe(null);
+  await frontIs(page, "Release plan");
+  await page.waitForTimeout(300);
+  await page.keyboard.type("d");
+  await expect.poll(() => lastKeyTo(page)).toBe(1);
+  expect(await page.evaluate(`import("/src/store.ts").then((m) => m.getActiveAgent())`)).toBe("claude-r");
+  // The visible part of the terminal in front, clicked while Changelog is in the drawer: no tab changes.
+  await chip(page, "Changelog").click();
+  await inDrawer(page, "Changelog");
+  // Left of the drawer and below the tab row: the lead's terminal.
+  const box = await page.locator(".dock-area").boundingBox();
+  expect(await page.evaluate(([x, y]) => !!document.elementFromPoint(x, y)?.closest(".term-panel") && !document.elementFromPoint(x, y)?.closest(".agent-drawer"), [box.x + 100, box.y + 200])).toBe(true);
+  await page.mouse.click(box.x + 100, box.y + 200);
+  await expect.poll(() => drawerShows(page)).toBe(null);
+  await page.waitForTimeout(300);
+  await page.keyboard.type("e");
+  await expect.poll(() => lastKeyTo(page)).toBe(1);
+  expect(await page.evaluate(`import("/src/store.ts").then((m) => m.getActiveAgent())`)).toBe("claude-r");
+  await chip(page, "Smoke tests").click();
+  await frontIs(page, "Smoke tests");
+  // Closed with its button: the keyboard is back in the tab in front, without a click.
+  await chip(page, "Changelog").click();
+  await inDrawer(page, "Changelog");
+  await page.waitForTimeout(300);
+  await page.keyboard.type("x");
+  await expect.poll(() => lastKeyTo(page)).toBe(3);
+  await page.locator(".agent-drawer-close").click();
+  await expect.poll(() => drawerShows(page)).toBe(null);
+  await page.waitForTimeout(300);
+  await page.keyboard.type("c");
+  await expect.poll(() => lastKeyTo(page)).toBe(4);
+});
+
+scene("a reply read in the drawer is seen; the tab in front is the one looked at again once it closes", async (open) => {
+  const page = await open(state());
+  await chip(page, "Release plan").waitFor();
+  await emitAgents(page, `(a) => a.name === "kimi-r" ? { ...a, status_since: 1000, last_message: "New changelog." } : a`);
+  const seenAt = () => page.evaluate("(window.__calls.seen_save ?? []).at(-1)?.seen?.['kimi-r'] ?? null");
+  await page.waitForTimeout(2000);
+  expect(await seenAt()).not.toBe(1000);
+  await chip(page, "Changelog").click();
+  await inDrawer(page, "Changelog");
+  expect(await page.evaluate(`import("/src/store.ts").then((m) => m.getActiveAgent())`)).toBe("kimi-r");
+  await expect.poll(seenAt, { timeout: 5000 }).toBe(1000);
+  await page.locator(".agent-drawer-close").click();
+  await expect.poll(() => page.evaluate(`import("/src/store.ts").then((m) => m.getActiveAgent())`)).toBe("claude-r");
+});
+
+scene("choosing the conversation again while its answered drawer is about to close still lets it close", async (open) => {
+  const waits = state();
+  waits.agents = waits.agents.map((a) => a.name === "codex-r" ? { ...a, waiting_for: "npm publish --dry-run" } : a);
+  const page = await open(waits);
+  await page.locator(".team-ask-answer").click();
+  await inDrawer(page, "Review release PR");
+  await emitAgents(page, `(a) => a.name === "codex-r" ? { ...a, status: "running", waiting_for: null } : a`);
+  await page.waitForTimeout(300);
+  await chip(page, "Review release PR").click();
+  await expect.poll(() => drawerShows(page), { timeout: 5000 }).toBe(null);
+});

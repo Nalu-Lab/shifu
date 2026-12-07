@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Command;
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tauri::{AppHandle, Emitter, Manager};
@@ -238,8 +238,18 @@ pub struct Slow {
     pub qwen: Mutex<Option<crate::qwen::QwenUse>>,
     pub qwen_quota: Mutex<Option<VendorLimits>>,
     pub refresh: Refresh,
+    /// The newest Codex rollout's last read, shared by the watcher and `limits_get` so neither walks the sessions
+    /// folder and re-reads the file when nothing changed.
+    codex_files: Mutex<CodexCache>,
 }
 pub type SlowLimits = Arc<Slow>;
+
+impl Slow {
+    pub fn codex_cache(&self) -> std::sync::MutexGuard<'_, CodexCache> {
+        // A panic mid-read leaves at worst a stale key: the next newer file replaces it.
+        self.codex_files.lock().unwrap_or_else(|e| e.into_inner())
+    }
+}
 
 /// All explicit requests wake the existing reader threads; a client is never queried concurrently.
 /// Repeated opens/focus events coalesce to at most one query per minute per provider.
@@ -462,21 +472,47 @@ pub fn parse_kimi(text: &str) -> Result<Vec<Window>, String> {
 /// The token goes to curl on stdin, not in its arguments, where any process could read it.
 fn ask_kimi(token: &str) -> Result<VendorLimits, String> {
     let base = std::env::var("KIMI_CODE_BASE_URL").unwrap_or_else(|_| "https://api.kimi.com/coding/v1".to_string());
-    let mut child = Command::new("curl")
-        .args(["-sS", "--fail", "--max-time", "20", "-K", "-"])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|e| crate::trf!("启动 curl 失败: {e}", "Could not start curl: {e}"))?;
-    let config = format!("url = \"{}/usages\"\nheader = \"Authorization: Bearer {token}\"\n", base.trim_end_matches('/'));
-    child.stdin.take().ok_or(crate::tr("curl 没有输入", "curl has no input"))?.write_all(config.as_bytes()).map_err(|e| e.to_string())?;
-    let out = child.wait_with_output().map_err(|e| e.to_string())?;
-    if !out.status.success() {
-        return Err(crate::trf!("查用量失败: {}", "Usage check failed: {}", String::from_utf8_lossy(&out.stderr).trim()));
+    let (args, config) = kimi_request(&base, token)?;
+    // The config is one short line, well under a pipe's buffer: written whole before curl starts.
+    let (reader, mut writer) = std::io::pipe().map_err(|e| e.to_string())?;
+    writer.write_all(config.as_bytes()).map_err(|e| e.to_string())?;
+    drop(writer);
+    let mut command = Command::new("curl");
+    command.args(&args).stdin(reader);
+    let limits = shifu::subprocess::Limits { timeout: Duration::from_secs(25), max_bytes: 1 << 20, own_group: true };
+    let out = shifu::subprocess::run(&mut command, &limits).map_err(|e| crate::trf!("启动 curl 失败: {e}", "Could not start curl: {e}"))?;
+    match out.status {
+        Some(status) if status.success() && !out.stdout_truncated => {}
+        Some(_) => return Err(crate::trf!("查用量失败: {}", "Usage check failed: {}", String::from_utf8_lossy(&out.stderr).trim())),
+        None => return Err(crate::tr("查用量超时", "Usage check timed out").into()),
     }
     let windows = parse_kimi(&String::from_utf8_lossy(&out.stdout))?;
     Ok(VendorLimits { windows, credits: None, updated_at: secs(SystemTime::now()), error: None })
+}
+
+/// curl's arguments and the config it reads on stdin for Kimi's `/usages`. Nothing given can become a curl option
+/// or directive: the URL is the value of `--url` (a separate argument, never read as an option) and must be a plain
+/// http(s) address, and the token, the only thing in the config, may hold only the characters of a bearer token
+/// (no quote, backslash, space or line break that would end its line and start another directive).
+fn kimi_request(base: &str, token: &str) -> Result<(Vec<String>, String), String> {
+    let bad_base = || crate::trf!("KIMI_CODE_BASE_URL 不是有效的地址：{base:?}", "KIMI_CODE_BASE_URL is not a valid address: {base:?}");
+    if base.chars().any(|c| c.is_control() || c.is_whitespace() || matches!(c, '"' | '\\')) {
+        return Err(bad_base());
+    }
+    let url = tauri::Url::parse(base).map_err(|_| bad_base())?;
+    if !matches!(url.scheme(), "https" | "http") || !url.username().is_empty() || url.password().is_some()
+        || url.query().is_some() || url.fragment().is_some() || url.host_str().is_none_or(str::is_empty)
+    {
+        return Err(bad_base());
+    }
+    if token.is_empty() || !token.chars().all(|c| c.is_ascii_alphanumeric() || "-._~+/=".contains(c)) {
+        return Err(crate::tr("Kimi 登录信息里的令牌格式不对", "The token in Kimi's sign-in is not in the expected format").into());
+    }
+    let address = format!("{}/usages", url.as_str().trim_end_matches('/'));
+    let args = ["-sS", "--fail", "--max-time", "20", "--proto", "=https,http", "-K", "-", "--url", &address]
+        .map(String::from)
+        .to_vec();
+    Ok((args, format!("header = \"Authorization: Bearer {token}\"\n")))
 }
 
 /// Kimi's last answer, kept across restarts: Shifu can ask only while Kimi Code's own login is fresh (about a quarter of
@@ -491,10 +527,8 @@ pub fn load_kimi(path: &Path) -> Option<VendorLimits> {
 }
 
 /// Written whole and renamed into place, so a reader never sees half a file.
-pub fn save_kimi(path: &Path, limits: &VendorLimits) -> std::io::Result<()> {
-    let tmp = path.with_extension("json.tmp");
-    std::fs::write(&tmp, serde_json::to_vec(limits)?)?;
-    std::fs::rename(&tmp, path)
+pub fn save_kimi(path: &Path, limits: &VendorLimits) -> Result<(), String> {
+    crate::config::write_atomic(path, &serde_json::to_string(limits).map_err(|e| e.to_string())?)
 }
 
 /// Reads every `POLL`, emits `limits` only when the numbers changed. Kimi and CodeBuddy have their own threads.
@@ -562,10 +596,12 @@ pub fn spawn_watcher(app: AppHandle) {
         }, move || clear(&empty.kimi));
     }
     let projects = PathBuf::from(std::env::var("HOME").unwrap_or_default()).join(".codebuddy/projects");
-    if projects.is_dir() {
+    {
+        // Checked on every round, like the other providers: CodeBuddy installed or first run after the app started
+        // is picked up without a restart.
         let slow = slow.clone();
         std::thread::spawn(move || loop {
-            let found = crate::clis::installed("codebuddy").then(|| read_codebuddy(&projects));
+            let found = (projects.is_dir() && crate::clis::installed("codebuddy")).then(|| read_codebuddy(&projects));
             if let Ok(mut c) = slow.codebuddy.lock() {
                 *c = found;
             }
@@ -574,10 +610,9 @@ pub fn spawn_watcher(app: AppHandle) {
     }
     std::thread::spawn(move || {
         let cfg = app.state::<Config>();
-        let mut cache = CodexCache::default();
         let mut last: Option<Limits> = None;
         loop {
-            let limits = collect(&cfg, &mut cache, &slow);
+            let limits = collect(&cfg, &mut slow.codex_cache(), &slow);
             if last.as_ref() != Some(&limits) {
                 if let Err(e) = app.emit("limits", &limits) {
                     eprintln!("shifu-app: emit limits failed: {e}");
@@ -632,6 +667,22 @@ mod tests {
         assert_eq!(parse_kimi(only_remaining).unwrap(), vec![w(25.0, 10080, 1794361666)]);
         assert!(parse_kimi(r#"{"error":{"code":"unauthorized"}}"#).is_err());
         assert!(parse_kimi("<html>").is_err());
+    }
+
+    #[test]
+    fn kimi_request_keeps_every_value_out_of_curls_options() {
+        let (args, config) = kimi_request("https://api.kimi.com/coding/v1/", "eyJ.a-b_c+d/e=").unwrap();
+        assert_eq!(args[args.len() - 2..], ["--url".to_string(), "https://api.kimi.com/coding/v1/usages".to_string()]);
+        assert_eq!(config, "header = \"Authorization: Bearer eyJ.a-b_c+d/e=\"\n");
+        assert!(kimi_request("http://127.0.0.1:8080", "t").is_ok());
+        // Each would add a curl directive or option: another url/output/config line, or a value read as a flag.
+        for token in ["t\"\nurl = \"https://evil.example", "t\noutput = /tmp/x", "t\\\"", "t t", "", "t\r-K /etc/passwd"] {
+            assert!(kimi_request("https://api.kimi.com/coding/v1", token).is_err(), "{token:?}");
+        }
+        for base in ["-K/etc/passwd", "--config=/etc/passwd", "https://a.example/\"\nurl = \"https://evil", "https://a.example/\n-o /tmp/x",
+            "file:///etc/passwd", "https://u:p@a.example", "https://a.example/?x=1", "https://a.example/ -K x", "a.example"] {
+            assert!(kimi_request(base, "t").is_err(), "{base:?}");
+        }
     }
 
     #[test]

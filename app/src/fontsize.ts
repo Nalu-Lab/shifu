@@ -1,14 +1,18 @@
-/** Text size of the terminals (points) and the sidebar (percent), set in 外观… and with Cmd+= / Cmd+- / Cmd+0 (the
- *  terminals). Kept in localStorage like the theme; changes apply live. */
+import { storedItem } from "./storedjson";
+/** Text size of the terminals (points) and the sidebar (percent), and the sidebar's width (pixels on screen), set in
+ *  外观…, with Cmd+= / Cmd+- / Cmd+0 (the terminals), Option-Cmd+= / - / 0 (the sidebar's text) and by dragging the
+ *  sidebar's edge. Kept in localStorage like the theme; changes apply live. */
 
 export interface FontSizes {
   terminal: number;
   sidebar: number;
+  sidebarWidth: number;
 }
 
-export const DEFAULT_SIZES: FontSizes = { terminal: 14, sidebar: 100 };
+export const DEFAULT_SIZES: FontSizes = { terminal: 14, sidebar: 100, sidebarWidth: 248 };
 export const TERMINAL_RANGE = { min: 10, max: 24, step: 1 };
 export const SIDEBAR_RANGE = { min: 80, max: 150, step: 10 };
+export const SIDEBAR_WIDTH_RANGE = { min: 180, max: 520, step: 20 };
 
 const KEY = "shifu.fontSizes";
 const listeners = new Set<(s: FontSizes) => void>();
@@ -28,11 +32,11 @@ export function readSizes(stored: string | null): FontSizes {
   return {
     terminal: clamp(v.terminal, TERMINAL_RANGE, DEFAULT_SIZES.terminal),
     sidebar: clamp(v.sidebar, SIDEBAR_RANGE, DEFAULT_SIZES.sidebar),
+    sidebarWidth: clamp(v.sidebarWidth, SIDEBAR_WIDTH_RANGE, DEFAULT_SIZES.sidebarWidth),
   };
 }
 
-/** localStorage is missing outside the window (tests). */
-const stored = (): string | null => (typeof localStorage === "undefined" ? null : localStorage.getItem(KEY));
+const stored = (): string | null => storedItem(KEY);
 
 let current = readSizes(stored());
 
@@ -40,6 +44,21 @@ export const getFontSizes = (): FontSizes => current;
 
 function paint(s: FontSizes): void {
   document.documentElement.style.setProperty("--sidebar-zoom", String(s.sidebar / 100));
+  paintWidth(s.sidebarWidth);
+}
+
+function paintWidth(px: number): void {
+  document.documentElement.style.setProperty("--sidebar-width", `${px}px`);
+}
+
+/** The sidebar's width in range, whole pixels. */
+export const clampSidebarWidth = (px: number): number => clamp(px, SIDEBAR_WIDTH_RANGE, DEFAULT_SIZES.sidebarWidth);
+
+/** While the edge is dragged: shown at once, saved by `setFontSizes` when the drag ends. */
+export function previewSidebarWidth(px: number): number {
+  const width = clampSidebarWidth(px);
+  paintWidth(width);
+  return width;
 }
 
 export function applyStoredFontSizes(): void {
@@ -51,6 +70,12 @@ export function setFontSizes(next: Partial<FontSizes>): void {
   localStorage.setItem(KEY, JSON.stringify(current));
   paint(current);
   listeners.forEach((f) => f(current));
+}
+
+/** One step bigger (+1) or smaller (-1) for the sidebar's text; 0 goes back to the default. */
+export function stepSidebar(direction: -1 | 0 | 1): void {
+  const sidebar = direction === 0 ? DEFAULT_SIZES.sidebar : current.sidebar + direction * SIDEBAR_RANGE.step;
+  setFontSizes({ sidebar });
 }
 
 /** One step bigger (+1) or smaller (-1) for the terminals; 0 goes back to the default. */

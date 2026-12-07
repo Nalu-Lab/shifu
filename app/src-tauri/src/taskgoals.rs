@@ -271,13 +271,47 @@ fn deliver(cfg: &Config, agent: &Agent, task_id: &str, text: &str, way: &Way, tm
             // Codex may fold a long first prompt into a paste summary. Its visible text is not
             // a receipt of the complete prompt; retain the established welcome-page first send.
             Ok(if shifu::bridge::send(tmux, pane, text).is_ok() { DeliveryState::Written } else { DeliveryState::Unknown })
-        }),
+        }).and_then(|sent| sent),
     }
 }
 
 /// The task's agents as live records with their current status; ones whose record is gone are left out.
 fn live(task_agents: &[String], records: &[Agent]) -> Vec<Agent> {
     task_agents.iter().filter_map(|n| records.iter().find(|r| &r.name == n).cloned()).collect()
+}
+
+/// What "Make Lead" tells the task's conversations once `lead` is first in its order (#355): the lead hears that it
+/// leads and who reports to it; each other one hears whom to report to now. Only conversations that can take a
+/// queued message are told; the others learn it from `shifu status` or at their next start.
+pub fn lead_notes(file: &TaskFile, task_id: &str, lead: &str, records: &[Agent]) -> Vec<(Agent, String)> {
+    let Some(task) = file.tasks.iter().find(|t| t.id == task_id) else { return Vec::new() };
+    let members = live(&task.agents, records);
+    if members.len() < 2 || !members.iter().any(|a| a.name == lead) {
+        return Vec::new();
+    }
+    let others: Vec<String> = members.iter().filter(|a| a.name != lead).map(|a| format!("`{}`", a.name)).collect();
+    let others = others.join(", ");
+    members.into_iter().filter(can_queue).map(|agent| {
+        let note = if agent.name == lead {
+            crate::trf!(
+                "你现在是这个任务的组长，同任务的 {others} 向你汇报：用 shifu read 看它们的进展，用 shifu tell 交代事；只把需要我决定的事带给我。",
+                "You lead this task now; {others} in it report to you. Check on them with shifu read, hand work out with shifu tell, and bring me only what needs my decision.",
+            )
+        } else {
+            crate::trf!(
+                "这个任务的组长现在是 `{lead}`：做完一件事用 shifu tell 告诉它，拿不准的先 shifu ask 它；我直接跟你说的事照我说的做。",
+                "This task's lead is now `{lead}`: when you finish something, tell it with shifu tell, and ask it with shifu ask when unsure; what I tell you directly still comes first.",
+            )
+        };
+        (agent, note)
+    }).collect()
+}
+
+/// Queues `lead_notes`. A note that cannot be queued is left out: the new order is already saved.
+pub fn tell_lead(cfg: &Config, file: &TaskFile, task_id: &str, lead: &str, records: &[Agent]) {
+    for (agent, note) in lead_notes(file, task_id, lead, records) {
+        let _ = queue(cfg, &agent, task_id, &note);
+    }
 }
 
 /// `draft`: one agent (an idle one first) writes the first version. Otherwise every agent is told where it is.
@@ -490,7 +524,7 @@ mod tests {
         let home = std::env::temp_dir().join(format!("shifu-taskgoals-save-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&home);
         let cfg = Config { home: home.clone(), socket: "s".into(), shifu_bin: "shifu".into(), user_statusline: None };
-        let task = crate::tasks::Task { id: "t-1".into(), project: "/w".into(), name: "求职".into(), auto_name: false, created_at: 0, agents: vec![] };
+        let task = crate::tasks::Task { id: "t-1".into(), project: "/w".into(), name: "求职".into(), auto_name: false, created_at: 0, agents: vec![], setup: false, quiet_reports: false };
         let file = TaskFile { tasks: vec![task], ..TaskFile::default() };
         let opened = "# 清单\n- [ ] 投十家\n";
         // The first save starts from no file at all.
@@ -550,7 +584,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&home);
         ensure_dir(&home).unwrap();
         let cfg = Config { home, socket: "goals-test".into(), shifu_bin: "shifu".into(), user_statusline: None };
-        let task = crate::tasks::Task { id: "t-1".into(), project: "/w".into(), name: "task".into(), auto_name: false, created_at: 0, agents: vec!["codex-test".into()] };
+        let task = crate::tasks::Task { id: "t-1".into(), project: "/w".into(), name: "task".into(), auto_name: false, created_at: 0, agents: vec!["codex-test".into()], setup: false, quiet_reports: false };
         (cfg, TaskFile { tasks: vec![task], ..TaskFile::default() })
     }
 
@@ -561,6 +595,29 @@ mod tests {
             "window_id": "@1", "pane_id": "%1", "session_id": null,
             "last_message": null, "waiting_for": null, "model": null, "effort": null, "label": null
         })).unwrap()
+    }
+
+    #[test]
+    fn make_lead_tells_the_lead_and_each_other_conversation_that_can_take_a_message() {
+        let (_cfg, mut file) = fixture("lead");
+        let mut records = Vec::new();
+        for (name, kind, status) in [("codex-a", "codex", Status::Idle), ("claude-b", "claude", Status::Running),
+            ("kimi-c", "kimi", Status::Idle), ("codex-d", "codex", Status::Exited)] {
+            let mut a = test_agent();
+            a.name = name.into(); a.kind = serde_json::from_value(serde_json::json!(kind)).unwrap(); a.status = status;
+            records.push(a);
+        }
+        file.tasks[0].agents = vec!["codex-a".into(), "claude-b".into(), "kimi-c".into(), "codex-d".into(), "gone".into()];
+        let notes = lead_notes(&file, "t-1", "claude-b", &records);
+        let told: Vec<&str> = notes.iter().map(|(a, _)| a.name.as_str()).collect();
+        // Kimi cannot take a queued message and an exited one is not running: both are left out.
+        assert_eq!(told, ["codex-a", "claude-b"]);
+        assert!(notes[1].1.contains("组长") && notes[1].1.contains("`codex-a`, `kimi-c`, `codex-d`"), "{}", notes[1].1);
+        assert!(notes[0].1.contains("组长现在是 `claude-b`"), "{}", notes[0].1);
+        // Nobody is told about a lead outside the task, or in a task of one.
+        assert!(lead_notes(&file, "t-1", "outside", &records).is_empty());
+        file.tasks[0].agents = vec!["codex-a".into()];
+        assert!(lead_notes(&file, "t-1", "codex-a", &records).is_empty());
     }
 
     #[test]
@@ -761,7 +818,7 @@ elif a[0]=='send-keys':
             let held = GOAL_FILES.lock().unwrap();
             threads.spawn(|| { done_tx.send(save(&cfg, &file, "t-1", "", "# 清单\n- [ ] one\n- [ ] two\n")).unwrap(); });
             // A file-lock waiter must not hold the pane gate (or any PTY registry lock).
-            ptys.serialize_input("%other", || ());
+            ptys.serialize_input("%other", || ()).unwrap();
             assert!(done_rx.recv_timeout(Duration::from_millis(30)).is_err());
             drop(held);
             assert!(done_rx.recv_timeout(Duration::from_secs(2)).unwrap().unwrap().saved);

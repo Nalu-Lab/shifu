@@ -186,6 +186,11 @@ fn closing_line(message: &str) -> Option<String> {
     })
 }
 
+/// The events that come only from a turn the user started: a prompt, a tool call, an approval, a turn that ended
+/// or was stopped. They mark the agent `prompted`.
+pub const TURN_EVENTS: [&str; 9] =
+    ["UserPromptSubmit", "PreInvocation", "PreToolUse", "PostToolUse", "PermissionRequest", "PermissionResult", "Stop", "StopFailure", "Interrupt"];
+
 /// 事件作用到 agent 上，返回新值。状态变了才更新 `status_since`。
 pub fn apply_event(agent: &Agent, event: &str, input: &HookInput, now: u64) -> Agent {
     // A sub-agent working in the background says nothing about whether the agent itself waits for you.
@@ -229,6 +234,16 @@ pub fn apply_event(agent: &Agent, event: &str, input: &HookInput, now: u64) -> A
     } else {
         agent.approval.clone()
     };
+    // Only a turn sends these, a sub-agent's included: from now on it has a conversation to resume (#313). A startup
+    // hook (SessionStart) or the end of the process is not one.
+    // So does a native resume, compaction or fork (Pi's /fork copies the history) that names its conversation:
+    // that conversation has history to reopen.
+    let reopened = event == "SessionStart"
+        && matches!(input.source.as_deref(), Some("resume" | "compact" | "fork"))
+        && input.session_id.as_deref().is_some_and(|id| !id.trim().is_empty());
+    if TURN_EVENTS.contains(&event) || (reopened && !input.from_sub_agent) {
+        next.prompted = Some(true);
+    }
     // A sub-agent's events never name the conversation (a Codex sub-agent runs as a thread of its own).
     if input.session_id.is_some() && !input.from_sub_agent {
         next.session_id = input.session_id.clone();
@@ -264,6 +279,8 @@ pub fn apply_event(agent: &Agent, event: &str, input: &HookInput, now: u64) -> A
     } else {
         agent.waiting_for.clone()
     };
+    // A finished turn of the conversation itself; any other event, a sub-agent's Stop included, clears it.
+    next.turn_done = status == Status::NeedsReply && matches!(event, "Stop" | "StopFailure") && !input.from_sub_agent && !input.background_work;
     next
 }
 
@@ -274,7 +291,7 @@ pub fn run(kind: &str, event: &str) {
     let error = match outcome {
         Ok(Ok(())) => return,
         Ok(Err(e)) => e,
-        Err(_) => "hook 内部 panic".to_string(),
+        Err(_) => crate::lang::tr("hook 内部 panic", "panic inside the hook").to_string(),
     };
     log_error(event, &error);
 }
@@ -284,11 +301,11 @@ fn handle(kind: &str, event: &str) -> Res<()> {
         return Ok(());
     };
     if !agent::is_safe_name(&name) {
-        return Err(format!("SHIFU_ID 不是合法名字: {name:?}"));
+        return Err(crate::trf!("SHIFU_ID 不是合法名字: {name:?}", "SHIFU_ID is not a valid name: {name:?}"));
     }
     let mut raw = String::new();
     if let Err(e) = std::io::stdin().read_to_string(&mut raw) {
-        log_error(event, &format!("读 stdin 失败: {e}"));
+        log_error(event, &crate::trf!("读 stdin 失败: {e}", "Reading stdin failed: {e}"));
     }
     let input = parse_input(&raw);
     let lock = agent::lock()?;
@@ -301,15 +318,43 @@ fn handle(kind: &str, event: &str) -> Res<()> {
     agent::save(&updated)?;
     drop(lock);
     if event == "UserPromptSubmit" && !input.from_sub_agent {
-        if let Some(prompt) = input.prompt.as_deref() {
-            crate::inbox::acknowledge(&agent::shifu_home(), &updated, prompt)?;
+        // A new turn: who handed the last one over is forgotten before anything here can fail (#366).
+        if let Err(e) = crate::report::forget(&agent::shifu_home(), &name) {
+            log_error(event, &e);
         }
+        let started = match input.prompt.as_deref() {
+            Some(prompt) => crate::inbox::acknowledge(&agent::shifu_home(), &updated, prompt)?,
+            None => None,
+        };
+        // Who handed this turn over, so its end can report back to them.
+        if let Err(e) = crate::report::handed(&agent::shifu_home(), &updated, started.as_ref()) {
+            log_error(event, &e);
+        }
+    }
+    // A turn just finished: work another conversation handed over goes back to it, with this Stop's own closing
+    // message (#366).
+    if event == "Stop" && updated.turn_done && !agent.turn_done
+        && let Err(e) = crate::report::report_back(&agent::shifu_home(), &updated, input.last_message.as_deref())
+    {
+        log_error(event, &e);
+    }
+    // Where its transcript stands now: a submission before this is never taken for a later prompt.
+    // Codex's Esc ends a turn with Interrupt: that turn reports nothing, but it ended all the same.
+    if event == "Interrupt" && !input.from_sub_agent
+        && let Err(e) = crate::report::forget(&agent::shifu_home(), &name)
+    {
+        log_error(event, &e);
+    }
+    if matches!(event, "Stop" | "StopFailure" | "Interrupt") && !input.from_sub_agent
+        && let Err(e) = crate::inbox::turn_ended(&agent::shifu_home(), &updated)
+    {
+        log_error(event, &e);
     }
     if updated.status != agent.status {
         announce_status(updated.status)?;
     }
     if let Some(context) = guide_context(kind, event, &name, &agent, &input)? {
-        writeln!(std::io::stdout().lock(), "{context}").map_err(|e| format!("写指南上下文失败: {e}"))?;
+        writeln!(std::io::stdout().lock(), "{context}").map_err(|e| crate::trf!("写指南上下文失败: {e}", "Writing the guide context failed: {e}"))?;
     }
     Ok(())
 }
@@ -358,6 +403,9 @@ fn guide_context(kind: &str, event: &str, name: &str, registered: &Agent, input:
         log_error(event, &e);
         None
     });
+    if fresh && event == "SessionStart" && let Err(e) = tell_lead_joined(&home, name) {
+        log_error(event, &e);
+    }
     let guide = if fresh || kind == "kimi" { Some(computer_note()?) } else { None };
     let context = match (guide, task) {
         (Some(g), Some(t)) => format!("{g}\n\n{t}"),
@@ -371,27 +419,37 @@ fn guide_context(kind: &str, event: &str, name: &str, registered: &Agent, input:
     }}).to_string()))
 }
 
-fn computer_note() -> Res<String> {
+pub(crate) fn computer_note() -> Res<String> {
     // `shifu` is spelled out once, at the start of the context (`talk_note`).
     let (command, browser, find) = ("shifu computer guide", "shifu browser guide", "shifu find");
-    Ok(format!(
-        "优先用已有 API/CLI；网页先读 {browser}，本机窗口先读 {command}；用户提到“我发的、之前那份、微信里的”文件时先用 {find} 查候选。Shifu 自带后台截图、点击、输入和滚动，不依赖 Orca；前台操作遇 user_active 改走后台，不绕过。--background-only 仅允许读取和文本框赋值，不得去掉限制重试。截图路径须打开查看；不扩大前台接管、发送或交易授权。"
+    Ok(crate::trf!(
+        "优先用已有 API/CLI；网页先读 {browser}，本机窗口先读 {command}；用户提到“我发的、之前那份、微信里的”文件时先用 {find} 查候选。Shifu 自带后台截图、点击、输入和滚动，不依赖 Orca；前台操作遇 user_active 改走后台，不绕过。--background-only 仅允许读取和文本框赋值，不得去掉限制重试。截图路径须打开查看；不扩大前台接管、发送或交易授权。",
+        "Prefer existing APIs and CLIs; for web pages read {browser} first, for windows on this Mac {command}; when the user mentions a file they sent, an earlier one or one from WeChat, look for candidates with {find} first. Shifu has its own background screenshots, clicks, typing and scrolling, without Orca; when a foreground action meets user_active, switch to the background, do not work around it. --background-only allows only reading and setting text fields; do not retry without the limit. Open every screenshot path to look at it; do not widen foreground takeover, sending or transaction permission.",
     ))
 }
 
 /// How to reach the other conversations. Without it agents opened them by clicking through the window.
 fn talk_note() -> Res<String> {
     let executable = std::env::current_exe().map_err(|e| e.to_string())?;
-    let shifu = crate::launch::sh_quote(executable.to_str().ok_or("Shifu 程序路径不是 UTF-8")?);
-    Ok(format!(
-        "下面的 shifu 指 {shifu}。找 Shifu 里别的对话用命令，别截图点开：shifu status 看有谁；shifu read <对话> 看它最近输出；shifu ask <对话> <问题> 问并等回复；shifu tell <对话> <话> 只通知。收到带「编号 ask-…」的提问，答完用 shifu reply <编号> <答复>。"
-    ))
+    let path = executable.to_str().ok_or_else(|| crate::lang::tr("Shifu 程序路径不是 UTF-8", "the Shifu program path is not UTF-8"))?;
+    Ok(talk_note_for(path))
+}
+
+pub(crate) fn talk_note_for(path: &str) -> String {
+    let shifu = crate::launch::sh_quote(path);
+    crate::trf!(
+        "下面的 shifu 指 {shifu}。找 Shifu 里别的对话用命令，别截图点开：shifu status 看有谁；shifu read <对话> 看它最近输出；shifu ask <对话> <问题> 问并等回复；shifu tell <对话> <话> 只通知。收到带「编号 ask-…」的提问，答完用 shifu reply <编号> <答复>。",
+        "Below, shifu means {shifu}. Reach the other conversations in Shifu with commands, not by screenshots and clicks: shifu status shows who is there; shifu read <conversation> shows its recent output; shifu ask <conversation> <question> asks and waits for the answer; shifu tell <conversation> <message> only tells. When a question comes with \"id ask-…\", answer it with shifu reply <id> <answer>.",
+    )
 }
 
 #[derive(serde::Deserialize)]
 struct TaskList {
     #[serde(default)]
     tasks: Vec<TaskEntry>,
+    /// Each task's dragged conversation order, by task id: its first names the lead (#355).
+    #[serde(default)]
+    agent_order: std::collections::BTreeMap<String, Vec<String>>,
 }
 
 #[derive(serde::Deserialize)]
@@ -408,11 +466,12 @@ struct TaskEntry {
 /// (`goals/<id>.md`, the app's `taskgoals.rs`). Told at every start, so a conversation never works without it.
 fn task_note(home: &std::path::Path, name: &str) -> Res<Option<String>> {
     let Some(text) = crate::app_session::read_optional_text(&home.join("tasks.json"))
-        .map_err(|e| format!("读 tasks.json 失败: {e}"))? else { return Ok(None) };
-    let list: TaskList = serde_json::from_str(&text).map_err(|e| format!("tasks.json 解析失败: {e}"))?;
+        .map_err(|e| crate::trf!("读 tasks.json 失败: {e}", "Reading tasks.json failed: {e}"))? else { return Ok(None) };
+    let list: TaskList = serde_json::from_str(&text).map_err(|e| crate::trf!("tasks.json 解析失败: {e}", "Parsing tasks.json failed: {e}"))?;
     let Some(task) = list.tasks.into_iter().find(|t| t.agents.iter().any(|a| a == name)) else {
         return Ok(None);
     };
+    let lead = lead_note(home, name, &task.agents, list.agent_order.get(&task.id).map(Vec::as_slice).unwrap_or_default());
     // Resident roles take their purpose from the instructions in their own folder.
     let project = std::path::Path::new(&task.project);
     if project == home.join("pm") || project == home.join("daily") || project.parent() == Some(home.join("bots").as_path()) {
@@ -422,19 +481,95 @@ fn task_note(home: &std::path::Path, name: &str) -> Res<Option<String>> {
     let (task_name, path) = (task.name, file.display());
     let goal = match crate::app_session::read_optional_text(&file) {
         Ok(text) => text.unwrap_or_default(),
-        Err(e) => return Ok(Some(format!(
-            "你在 Shifu 里属于任务「{task_name}」，你的名字是 `{name}`。任务文件 {path} 暂时无法读取（{e}）。保留原文件，继续处理用户当前交代的工作。"
-        ))),
+        Err(e) => {
+            let note = crate::trf!(
+                "你在 Shifu 里属于任务「{task_name}」，你的名字是 `{name}`。任务文件 {path} 暂时无法读取（{e}）。保留原文件，继续处理用户当前交代的工作。",
+                "In Shifu you belong to the task \"{task_name}\", and your name is `{name}`. The task file {path} cannot be read right now ({e}). Leave the file as it is and carry on with what the user asked.",
+            );
+            return Ok(Some(joined(note, lead)));
+        }
     };
-    Ok(Some(if written(&goal) {
-        format!(
-            "你在 Shifu 里属于任务「{task_name}」，你的名字是 `{name}`。这个任务的终点、重点和清单在 {path}，动手前先读。做完清单里的一步，把那一行的 `- [ ]` 改成 `- [x]`；行末标了别的 `@名字` 的不要做，没标的等我交给你再做。别的对话需要知道的发现和决定，在「# 记录」下面追加一行 `- 日期 内容`。要改终点或重点，先跟我说。用户交代的工作和这个终点对不上时，照用户说的做，不按文件推进也不改它，并告诉我一声。"
+    let note = if written(&goal) {
+        crate::trf!(
+            "你在 Shifu 里属于任务「{task_name}」，你的名字是 `{name}`。这个任务的终点、重点和清单在 {path}，动手前先读。做完清单里的一步，把那一行的 `- [ ]` 改成 `- [x]`；行末标了别的 `@名字` 的不要做，没标的等我交给你再做。别的对话需要知道的发现和决定，在「# 记录」下面追加一行 `- 日期 内容`。要改终点或重点，先跟我说。用户交代的工作和这个终点对不上时，照用户说的做，不按文件推进也不改它，并告诉我一声。",
+            "In Shifu you belong to the task \"{task_name}\", and your name is `{name}`. The task's end point, focus and checklist are in {path}; read it before you start. When you finish a checklist step, change that line's `- [ ]` to `- [x]`; leave steps marked with another `@name` at the end, and wait for me to hand you the unmarked ones. Findings and decisions other conversations need go under \"# 记录\" as one line `- date content`. Ask me before changing the end point or focus. When what the user asks does not match this end point, do as the user says, do not follow or change the file, and tell me.",
         )
     } else {
-        format!(
-            "你在 Shifu 里属于任务「{task_name}」，你的名字是 `{name}`。这个任务的终点、重点和清单还没写，文件是 {path}（可能还不存在）。等你从对话里弄清这个任务要做成什么样，就起草它：「# 终点」一两句写做完是什么样子，「# 重点」写现在最该推的一件事，「# 清单」每步一行 `- [ ] `，「# 记录」先留空。起草前再读一次这个文件，别的对话已经写了就照它做，不要覆盖。写完告诉我，我来确认；不要为了起草打断我交代的事。如果别的对话已经写了，而你手上的工作和它对不上，照用户说的做，不改它，告诉我一声。"
+        crate::trf!(
+            "你在 Shifu 里属于任务「{task_name}」，你的名字是 `{name}`。这个任务的终点、重点和清单还没写，文件是 {path}（可能还不存在）。等你从对话里弄清这个任务要做成什么样，就起草它：「# 终点」一两句写做完是什么样子，「# 重点」写现在最该推的一件事，「# 清单」每步一行 `- [ ] `，「# 记录」先留空。起草前再读一次这个文件，别的对话已经写了就照它做，不要覆盖。写完告诉我，我来确认；不要为了起草打断我交代的事。如果别的对话已经写了，而你手上的工作和它对不上，照用户说的做，不改它，告诉我一声。",
+            "In Shifu you belong to the task \"{task_name}\", and your name is `{name}`. The task's end point, focus and checklist are not written yet; the file is {path} (it may not exist yet). Once the conversation makes clear what this task should achieve, draft it: \"# 终点\" says in a sentence or two what done looks like, \"# 重点\" the one thing to push now, \"# 清单\" one step per line `- [ ] `, and \"# 记录\" stays empty. Read the file again just before drafting; if another conversation has written it, follow that and do not overwrite it. Tell me when it is written and I will confirm; do not interrupt what I asked you to do for the draft. If another conversation wrote it and your work does not match it, do as the user says, leave it unchanged and tell me.",
         )
-    }))
+    };
+    Ok(Some(joined(note, lead)))
+}
+
+/// A task note, then who leads (when anyone does), then the sign-off line.
+fn joined(note: String, lead: String) -> String {
+    let sign = crate::lang::tr("用 shifu sign 记录你检查过的工作。", "Record work you checked with shifu sign.");
+    [note, lead, sign.to_string()].into_iter().filter(|part| !part.is_empty()).collect::<Vec<_>>().join(" ")
+}
+
+/// The lead of `name`'s task when that is another conversation, read from `tasks.json` with the same rule as
+/// `lead_note`.
+fn other_lead(home: &std::path::Path, name: &str) -> Option<String> {
+    let text = crate::app_session::read_optional_text(&home.join("tasks.json")).ok()??;
+    let list: TaskList = serde_json::from_str(&text).ok()?;
+    let task = list.tasks.iter().find(|t| t.agents.iter().any(|a| a == name))?;
+    let exists = |member: &str| member == name || home.join("agents").join(format!("{member}.json")).is_file();
+    let agents: Vec<&str> = task.agents.iter().map(String::as_str).filter(|m| exists(m)).collect();
+    let order: Vec<&str> = list.agent_order.get(&task.id).into_iter().flatten().map(String::as_str).collect();
+    let lead = crate::bridge::task_lead(&order, &agents, exists)?;
+    (agents.len() > 1 && lead != name).then(|| lead.to_string())
+}
+
+/// A brand-new conversation joined a task someone else leads (#355): the lead is told who now reports to it, so
+/// reports from it do not arrive out of nowhere. Only a Claude or Codex lead takes a queued note.
+fn tell_lead_joined(home: &std::path::Path, name: &str) -> Res<()> {
+    let Some(lead) = other_lead(home, name) else { return Ok(()) };
+    let Some(record) = agent::load(&lead)? else { return Ok(()) };
+    queue_joined(home, name, &record)
+}
+
+/// Queues the "`name` just joined" note for the lead `record`, when it can take one now.
+fn queue_joined(home: &std::path::Path, name: &str, record: &Agent) -> Res<()> {
+    // As `taskgoals::can_queue`: a busy or starting lead would refuse the note, so it is not offered one.
+    let free = matches!(record.status, Status::Running | Status::Idle | Status::NeedsReply);
+    if !matches!(record.kind, agent::Kind::Claude | agent::Kind::Codex) || !free || record.session_id.is_none() {
+        return Ok(());
+    }
+    let note = crate::trf!(
+        "`{name}` 刚加入你带的这个任务，会向你汇报：用 shifu read {name} 看它的进展，用 shifu tell 交代事。",
+        "`{name}` just joined the task you lead and will report to you: check on it with shifu read {name}, and hand it work with shifu tell.",
+    );
+    // A message id takes only letters, digits, `_` and `-`; a conversation's name may have a dot or be long.
+    let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_nanos();
+    let id = format!("lead-{stamp}");
+    crate::inbox::enqueue(home, record, &id, &note, None, None).map(|_| ())
+}
+
+/// Who leads the task, for a task of several conversations (#355): the lead is told it leads; the others are told
+/// whom to report to, so results go to the lead and not through the person. Empty for a task of one.
+fn lead_note(home: &std::path::Path, name: &str, agents: &[String], order: &[String]) -> String {
+    // The conversations whose record is still there; this one is starting, so it counts.
+    let exists = |member: &str| member == name || home.join("agents").join(format!("{member}.json")).is_file();
+    let agents: Vec<&str> = agents.iter().map(String::as_str).filter(|m| exists(m)).collect();
+    if agents.len() < 2 {
+        return String::new();
+    }
+    let order: Vec<&str> = order.iter().map(String::as_str).collect();
+    let Some(lead) = crate::bridge::task_lead(&order, &agents, exists) else { return String::new() };
+    if lead == name {
+        let others = agents.iter().filter(|m| **m != name).map(|m| format!("`{m}`")).collect::<Vec<_>>().join(", ");
+        crate::trf!(
+            "你是这个任务的组长，同任务的 {others} 向你汇报：用 shifu tell 交代事，它们做完会自动把结果发回给你；用 shifu read 看进展；只把需要我决定的事带给我。",
+            "You lead this task; {others} in it report to you. Hand work out with shifu tell, and each one's result comes back to you by itself when it finishes; check on them with shifu read, and bring me only what needs my decision.",
+        )
+    } else {
+        crate::trf!(
+            "这个任务的组长是 `{lead}`：它用 shifu tell 交给你的事，你做完时最后一段话会自动发回给它，所以把结果写在最后；别的进展用 shifu tell 告诉它，拿不准的先 shifu ask 它；我直接跟你说的事照我说的做。",
+            "This task's lead is `{lead}`: when you finish work it handed you with shifu tell, your closing message goes back to it by itself, so end with the result; tell it other news with shifu tell, and ask it with shifu ask when unsure; what I tell you directly still comes first.",
+        )
+    }
 }
 
 /// Same rule as the app's `taskgoals::written`: a goal file counts once it says more than its headings.
@@ -487,8 +622,107 @@ mod tests {
             waiting_for: None, approval: None,
             model: None,
             effort: None,
-            label: None,
+            label: None, turn_done: false, prompted: None, asleep: false, rev: 0,
         }
+    }
+
+    #[test]
+    fn a_conversation_is_told_who_leads_its_task() {
+        let home = std::env::temp_dir().join(format!("shifu-lead-note-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&home);
+        std::fs::create_dir_all(home.join("agents")).unwrap();
+        std::fs::create_dir_all(home.join("goals")).unwrap();
+        for member in ["claude-a", "codex-b", "kimi-c"] {
+            std::fs::write(home.join("agents").join(format!("{member}.json")), "{}").unwrap();
+        }
+        let tasks = |order: &str| format!(r#"{{"tasks":[{{"id":"t-1","name":"大任务","project":"/w","agents":["gone","claude-a","codex-b","kimi-c"]}},
+            {{"id":"t-2","name":"小任务","project":"/w","agents":["solo"]}}]{order}}}"#);
+        std::fs::write(home.join("tasks.json"), tasks("")).unwrap();
+        // Without a dragged order the first that still exists leads; "gone" has no record.
+        let led = task_note(&home, "codex-b").unwrap().unwrap();
+        assert!(led.contains("这个任务的组长是 `claude-a`"), "{led}");
+        let lead = task_note(&home, "claude-a").unwrap().unwrap();
+        assert!(lead.contains("你是这个任务的组长，同任务的 `codex-b`, `kimi-c` 向你汇报"), "{lead}");
+        // The dragged order wins, and the note still ends with the sign-off line.
+        std::fs::write(home.join("tasks.json"), tasks(r#","agent_order":{"t-1":["kimi-c"]}"#)).unwrap();
+        let moved = task_note(&home, "claude-a").unwrap().unwrap();
+        assert!(moved.contains("组长是 `kimi-c`") && moved.ends_with("用 shifu sign 记录你检查过的工作。"), "{moved}");
+        // A task of one conversation says nothing about a lead.
+        let solo = task_note(&home, "solo").unwrap().unwrap();
+        assert!(!solo.contains("组长"), "{solo}");
+        // Whom a newly started conversation's lead is: told that it joined (`tell_lead_joined`); none for the lead.
+        assert_eq!(other_lead(&home, "codex-b").as_deref(), Some("kimi-c"));
+        assert_eq!((other_lead(&home, "kimi-c"), other_lead(&home, "solo")), (None, None));
+        // The lead's note is queued under an id the inbox takes, whatever the joining conversation is called;
+        // a lead that is busy is not offered one.
+        let mut lead = agent(Status::Idle);
+        lead.name = "claude-a".into();
+        lead.session_id = Some("s-1".into());
+        queue_joined(&home, "claude-nalu-lab.com-with-a-rather-long-project-folder-name-0123456789-0123456789", &lead).unwrap();
+        let queued = std::fs::read_dir(home.join("inbox").join("claude-a")).unwrap().filter_map(Result::ok)
+            .filter(|e| e.path().extension().is_some_and(|x| x == "json")).count();
+        assert_eq!(queued, 1);
+        lead.status = Status::NeedsApproval;
+        queue_joined(&home, "codex-b", &lead).unwrap();
+        assert_eq!(std::fs::read_dir(home.join("inbox").join("claude-a")).unwrap().filter_map(Result::ok)
+            .filter(|e| e.path().extension().is_some_and(|x| x == "json")).count(), 1);
+        // A goal file that cannot be read still leaves the lead and the sign-off line in the note.
+        std::fs::create_dir_all(home.join("goals").join("t-1.md")).unwrap();
+        let unreadable = task_note(&home, "codex-b").unwrap().unwrap();
+        assert!(unreadable.contains("暂时无法读取") && unreadable.contains("组长是 `kimi-c`") && unreadable.ends_with("检查过的工作。"), "{unreadable}");
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn only_a_turn_marks_the_agent_prompted_and_nothing_takes_it_back() {
+        let fresh = Agent { prompted: Some(false), ..agent(Status::Starting) };
+        // opencode's startup hook names no session and makes it idle: still no turn.
+        let started = apply_event(&fresh, "SessionStart", &HookInput::default(), 2);
+        assert_eq!((started.status, started.prompted), (Status::Idle, Some(false)));
+        let ended = apply_event(&started, "SessionEnd", &HookInput::default(), 3);
+        assert_eq!(ended.prompted, Some(false));
+        for event in TURN_EVENTS {
+            assert_eq!(apply_event(&fresh, event, &HookInput::default(), 2).prompted, Some(true), "{event}");
+        }
+        // An ID-less prompt, then a startup and an end: it keeps its turn.
+        let mut later = apply_event(&fresh, "UserPromptSubmit", &HookInput::default(), 2);
+        for event in ["SessionStart", "SessionEnd", "Notification"] {
+            later = apply_event(&later, event, &HookInput::default(), 3);
+            assert_eq!(later.prompted, Some(true), "{event}");
+        }
+        // A native resume of a named conversation has history even before a new prompt; a plain startup does not.
+        let input = |source: &str, id: Option<&str>| HookInput { source: Some(source.into()), session_id: id.map(Into::into), ..Default::default() };
+        let picked = apply_event(&fresh, "SessionStart", &input("resume", Some("old-conversation")), 2);
+        assert_eq!((picked.prompted, picked.session_id.as_deref()), (Some(true), Some("old-conversation")));
+        assert_eq!(apply_event(&fresh, "SessionStart", &input("compact", Some("c")), 2).prompted, Some(true));
+        // Pi's /fork starts a session that carries the history over.
+        assert_eq!(apply_event(&fresh, "SessionStart", &input("fork", Some("/s/forked.jsonl")), 2).prompted, Some(true));
+        assert_eq!(apply_event(&fresh, "SessionStart", &input("new", Some("/s/new.jsonl")), 2).prompted, Some(false));
+        assert_eq!(apply_event(&fresh, "SessionStart", &input("resume", None), 2).prompted, Some(false));
+        assert_eq!(apply_event(&fresh, "SessionStart", &input("startup", Some("new")), 2).prompted, Some(false));
+        // A record from before the field gains it from its next turn only.
+        assert_eq!(apply_event(&agent(Status::Idle), "SessionStart", &HookInput::default(), 2).prompted, None);
+    }
+
+    #[test]
+    fn only_a_finished_turn_is_marked_done() {
+        let step = |a: &Agent, event: &str, raw: &str| apply_event(a, event, &parse_input(raw), 200);
+        let ask = r#"{"session_id":"s","tool_name":"AskUserQuestion","tool_input":{"questions":[{"question":"Which?"}]}}"#;
+        let asked = step(&agent(Status::Running), "PreToolUse", ask);
+        assert_eq!((asked.status, asked.turn_done), (Status::NeedsReply, false), "an open question is no finished turn");
+        let prompted = step(&agent(Status::Running), "PermissionRequest", ask);
+        assert_eq!((prompted.status, prompted.turn_done), (Status::NeedsReply, false));
+        let done = step(&step(&asked, "PostToolUse", ask), "Stop", r#"{"session_id":"s","last_assistant_message":"Done."}"#);
+        assert_eq!((done.status, done.turn_done), (Status::NeedsReply, true));
+        assert!(step(&agent(Status::Running), "StopFailure", r#"{"session_id":"s"}"#).turn_done);
+        // A sub-agent's Stop is not the conversation's; anything after a finished turn clears the mark until the next.
+        assert!(!step(&agent(Status::Running), "Stop", r#"{"session_id":"s","agent_id":"sub-1"}"#).turn_done);
+        assert!(!step(&done, "PostToolUse", r#"{"session_id":"s","tool_name":"Bash","agent_id":"sub-1"}"#).turn_done);
+        assert!(!step(&done, "Notification", "{}").turn_done);
+        assert!(!step(&done, "UserPromptSubmit", "{}").turn_done);
+        assert!(!step(&agent(Status::Running), "Interrupt", "{}").turn_done, "an interrupted turn did not finish");
+        // Antigravity's Stop while its background tasks still run is no finished turn either.
+        assert!(!step(&agent(Status::Running), "Stop", r#"{"session_id":"s","fullyIdle":false}"#).turn_done);
     }
 
     #[test]
@@ -708,9 +942,12 @@ mod tests {
         let memories = parse_input(r#"{"session_id":"memory","cwd":"/Users/x/.codex/memories","hook_event_name":"SessionEnd"}"#);
         assert_eq!(memories.cwd.as_deref(), Some("/Users/x/.codex/memories"));
         assert!(foreign_thread("codex", "/tmp", &memories));
-        // The conversation itself, also when macOS names the same folder through its symlink.
+        // The conversation itself, also when macOS names the same folder through its symlink. Skipped elsewhere:
+        // only macOS has /tmp as a symlink to /private/tmp, so on Linux the two are different folders.
         let own = parse_input(r#"{"session_id":"chat","cwd":"/private/tmp"}"#);
-        assert!(!foreign_thread("codex", "/tmp", &own));
+        if cfg!(target_os = "macos") {
+            assert!(!foreign_thread("codex", "/tmp", &own));
+        }
         assert!(!foreign_thread("codex", "/tmp", &parse_input(r#"{"session_id":"chat"}"#)));
         // Claude's hook cwd follows `cd` inside the conversation, so it says nothing about which thread it is.
         assert!(!foreign_thread("claude", "/tmp", &memories));

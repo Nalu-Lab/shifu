@@ -4,53 +4,81 @@ on:
   pull_request:
   push:
     branches: [main]
+  workflow_dispatch:
+  schedule:
+    # Weekly, so macOS keeps being exercised even in a quiet week (Mondays 06:00 UTC).
+    - cron: "0 6 * * 1"
 
 permissions:
   contents: read
 
+# Third-party actions are pinned to commits, with the release in a comment (docs/RELEASING.md, "Pinned actions").
+
 concurrency:
-  group: checks-${{ github.ref }}
+  group: checks-${{ github.event_name }}-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:
   supervision:
     name: Background supervision with local fixtures
+    if: github.event_name != 'schedule'
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - run: python3 tests/test_autopilot.py
+      # The update feed's ordering and downgrade guard (update-feed.yml runs update-manifest.py).
+      - run: python3 scripts/release/test_update_manifest.py
+      # Package links: relink-docs.py (run by package.sh and package-remote-mac.sh).
+      - run: python3 scripts/release/test_relink_docs.py
 
+  # Pull requests test the CLI on Linux: GitHub's macOS runners are often unavailable for 15 minutes and the run is
+  # cancelled before a step runs. The few tests that need macOS say why they are ignored elsewhere (`ignore = "..."`).
   cli:
     name: CLI (cargo test)
+    if: github.event_name != 'schedule'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - run: rustup toolchain install stable --profile minimal && rustup default stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      # The terminal session tests drive a real, isolated tmux server.
+      - run: sudo apt-get update && sudo apt-get install -y tmux
+      - run: cargo test --locked
+
+  # The same suite on macOS, the platform Shifu ships on, including the macOS-only tests. Not run for pull requests
+  # and not a required check: it runs after each merge to main, weekly, and on demand (Actions > checks > Run workflow).
+  cli-macos:
+    name: CLI on macOS (cargo test)
+    if: github.event_name != 'pull_request'
     runs-on: macos-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - run: rustup toolchain install stable --profile minimal && rustup default stable
-      - uses: Swatinem/rust-cache@v2
-      # The terminal session tests drive a real, isolated tmux server.
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - run: brew install tmux
       - run: cargo test --locked
 
   app:
     name: Desktop frontend (test + build)
-    runs-on: macos-latest
+    if: github.event_name != 'schedule'
+    runs-on: ubuntu-latest
     defaults:
       run:
         working-directory: app
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - run: rustup toolchain install stable --profile minimal && rustup default stable
-      - uses: actions/cache@v4
+      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
         with:
           path: target/remote-tools
           key: wasm-bindgen-0.2.130-${{ runner.os }}
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           workspaces: remote/crypto
       # The remote channel imports a WASM crypto module built from remote/crypto.
       - run: bash scripts/build-remote-crypto.sh
         working-directory: .
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: 22
           cache: npm
@@ -61,13 +89,14 @@ jobs:
 
   web:
     name: shifu web runtime (real headless Chromium)
+    if: github.event_name != 'schedule'
     runs-on: ubuntu-latest
     defaults:
       run:
         working-directory: web
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: 22
           cache: npm
@@ -78,5 +107,13 @@ jobs:
           node test/ci-connector.cjs serve &
           for i in $(seq 1 30); do nc -z 127.0.0.1 9339 && break; sleep 1; done
       - run: npm test
+        env:
+          SHIFU_TEST_CONNECTOR: ${{ github.workspace }}/web/test/ci-connector.cjs
+      - name: Exercise the desktop update card in the shared browser
+        working-directory: app
+        run: |
+          npm ci
+          # One file at a time: both start Vite in app/ and share its dependency cache.
+          npm test -- --no-file-parallelism tests/update-card.test.mjs tests/sidebar-resize.test.mjs tests/preview-sandbox.test.mjs tests/task-lead.test.mjs tests/task-record.test.mjs tests/sleep-idle.test.mjs tests/team-bar.test.mjs
         env:
           SHIFU_TEST_CONNECTOR: ${{ github.workspace }}/web/test/ci-connector.cjs

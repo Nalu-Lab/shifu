@@ -7,7 +7,7 @@ use serde_json::Value;
 use std::collections::HashMap;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 pub struct Msg {
     pub user: bool,
@@ -16,6 +16,9 @@ pub struct Msg {
 
 #[derive(Default)]
 struct FileIdx {
+    /// Which file the offset is into (device, inode) and when it last changed: a transcript replaced by another
+    /// file, or rewritten in place, is read again from the start.
+    file: Option<(u64, u64, i64, i64)>,
     offset: u64,
     msgs: Vec<Msg>,
     questions: PendingQuestions,
@@ -40,14 +43,65 @@ struct QuestionCall {
     accepted: bool,
 }
 
+/// Whether an async question's receipt says plainly what happened, for the close path: `accepted` true (shown) or
+/// false (declined), an `error` that is a non-empty string or object, or a `status` of "failed" or "error". Null,
+/// false, empty or anything else ambiguous does not, and the question stays unknown.
+fn async_receipt_settles(output: &Value) -> bool {
+    let failed = match &output["error"] {
+        Value::String(s) => !s.trim().is_empty(),
+        Value::Object(o) => !o.is_empty(),
+        _ => false,
+    };
+    output["accepted"].is_boolean() || failed || matches!(output["status"].as_str(), Some("failed" | "error"))
+}
+
 impl PendingQuestions {
-    fn observe(&mut self, line: &[u8]) {
+    /// Whether `line` can change this projection: a question call, its response, or the explicit user answer
+    /// envelope. Outputs dominate the transcript; ordinary work does not answer an async question.
+    fn relevant(&self, line: &[u8]) -> bool {
         let mentions = |needle: &[u8]| memchr::memmem::find(line, needle).is_some();
-        // Outputs dominate the transcript. Only a question call, its response, or the explicit user answer
-        // envelope can change this projection. In particular, ordinary work does not answer an async question.
-        if !mentions(b"request_user_input") && !mentions(b"send_user_message_question_reply")
-            && !(mentions(b"function_call_output") && self.calls.iter().any(|c| mentions(c.id.as_bytes())))
-        {
+        mentions(b"request_user_input") || mentions(b"send_user_message_question_reply")
+            || (mentions(b"function_call_output") && self.calls.iter().any(|c| mentions(c.id.as_bytes())))
+    }
+
+    /// `observe` for the close path (#285): a line that could change the projection but cannot be read is an error,
+    /// where search just skips it. That is a line that is not JSON, a question call whose arguments are not, or a
+    /// result for a question call that does not parse or, for an async one, does not say plainly what happened
+    /// (`async_receipt_settles`).
+    fn observe_strict(&mut self, line: &[u8]) -> Result<(), String> {
+        if self.relevant(line) {
+            let record = serde_json::from_slice::<Value>(line).map_err(|e| format!("a question event cannot be read: {e}"))?;
+            let event = &record["payload"];
+            if event["type"] == "function_call" && event["name"].as_str().is_some_and(|n| n.contains("request_user_input")) {
+                let arguments = event["arguments"].as_str().and_then(|a| serde_json::from_str::<Value>(a).ok());
+                if !arguments.is_some_and(|a| a["questions"].is_array()) {
+                    return Err("a question call's arguments cannot be read".into());
+                }
+            }
+            if event["type"] == "function_call_output"
+                && let Some(call) = event["call_id"].as_str().and_then(|id| self.calls.iter().find(|c| c.id == id))
+            {
+                let output = match &event["output"] {
+                    Value::String(raw) => serde_json::from_str::<Value>(raw).map_err(|e| format!("a question's result cannot be read: {e}"))?,
+                    value => value.clone(),
+                };
+                if call.tool == "request_user_input_async" && !async_receipt_settles(&output) {
+                    return Err("a question's result says neither accepted, declined nor failed".into());
+                }
+            }
+        }
+        self.observe(line);
+        Ok(())
+    }
+
+    /// For the close path: every question still open or not yet known to be shown (an async call with no result
+    /// yet may be on screen any moment), not only the accepted ones search lists.
+    fn blocking(&self) -> usize {
+        self.calls.iter().map(|c| c.questions.iter().filter(|q| q.is_some()).count()).sum()
+    }
+
+    fn observe(&mut self, line: &[u8]) {
+        if !self.relevant(line) {
             return;
         }
         let Ok(record) = serde_json::from_slice::<Value>(line) else { return };
@@ -115,11 +169,31 @@ impl PendingQuestions {
 }
 
 /// Messages per transcript, plus where each session's transcript was found.
+///
+/// Locks: `files` and `paths` guard only their maps and are held for a lookup or an insert, never while a folder
+/// or a transcript is read. Each transcript has its own lock, held while it is caught up and while the caller
+/// looks at its messages, so the offset and the messages always move together: two callers on the same transcript
+/// take turns, and the second finds the first's work done (nothing read twice, nothing skipped), while a search of
+/// one transcript no longer waits behind 100 MB of another being read. No caller holds two transcripts' locks, or
+/// a map's lock together with a transcript's; `keep_only` takes `paths` then `files`, the only place two are held.
 #[derive(Default)]
 pub struct SearchCache {
-    files: Mutex<HashMap<PathBuf, FileIdx>>,
-    paths: Mutex<HashMap<String, PathBuf>>,
+    files: Mutex<HashMap<PathBuf, Arc<Mutex<FileIdx>>>>,
+    /// By CLI and session id: two CLIs may use the same id for different conversations.
+    paths: Mutex<HashMap<(String, String), Lookup>>,
 }
+
+/// Where a session's transcript is, or when to look for it again.
+enum Lookup {
+    Found(PathBuf),
+    /// Not there at the last look (a CLI writes the file some time after it names the session). Looking means
+    /// listing folders, for Codex every day's folder, so the next look waits: `MISS_WAIT`, doubled after each miss
+    /// up to `MISS_WAIT_MAX`.
+    Missing { again: std::time::Instant, wait: std::time::Duration },
+}
+
+const MISS_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
+const MISS_WAIT_MAX: std::time::Duration = std::time::Duration::from_secs(16);
 
 #[derive(Serialize, Debug, PartialEq)]
 pub struct Hit {
@@ -176,36 +250,124 @@ pub fn said(line: &str) -> Option<Msg> {
     (!text.is_empty()).then_some(Msg { user, text })
 }
 
-/// Read what was appended since `idx.offset`, up to the last complete line.
-fn catch_up(path: &Path, idx: &mut FileIdx) {
-    let Ok(mut f) = std::fs::File::open(path) else { return };
-    let len = f.metadata().map(|m| m.len()).unwrap_or(0);
-    if len < idx.offset {
+/// Open question tools in the transcript at `path`, read on its own (no offsets kept) one line at a time, so a large
+/// transcript costs one line of memory, not the whole file. Or why that is not known: it could not be opened or read,
+/// a question event cannot be read (`observe_strict`), its last event is still being written (no final newline), or
+/// the file at `path` was replaced or changed by the time the scan ended (device, inode, length or modification time
+/// differ from when it was opened, or more was read than it held then).
+fn strict_questions(path: &Path) -> Result<usize, String> {
+    strict_questions_with(path, &mut |_| {})
+}
+
+/// The longest line held in memory. For `strict_questions` a longer one makes the answer unknown; search passes
+/// over it (`catch_up`).
+const MAX_LINE: u64 = 16 << 20;
+
+/// `strict_questions`, calling `after_line` with each line's number once it is parsed (tests change the file there).
+fn strict_questions_with(path: &Path, after_line: &mut dyn FnMut(usize)) -> Result<usize, String> {
+    use std::io::BufRead;
+    use std::os::unix::fs::MetadataExt;
+    let shown = path.display();
+    let f = std::fs::File::open(path).map_err(|e| format!("{shown}: {e}"))?;
+    let before = f.metadata().map_err(|e| format!("{shown}: {e}"))?;
+    if !before.is_file() {
+        return Err(format!("{shown} is not a file"));
+    }
+    let mut reader = std::io::BufReader::with_capacity(256 * 1024, f);
+    let mut questions = PendingQuestions::default();
+    let (mut line, mut read, mut n) = (Vec::new(), 0u64, 0usize);
+    loop {
+        line.clear();
+        let got = std::io::Read::take(&mut reader, MAX_LINE + 1).read_until(b'\n', &mut line).map_err(|e| format!("{shown}: {e}"))?;
+        if got == 0 {
+            break;
+        }
+        if got as u64 > MAX_LINE {
+            return Err(format!("{shown} has a line over {} MiB", MAX_LINE >> 20));
+        }
+        read += got as u64;
+        if line.last() != Some(&b'\n') {
+            return Err(format!("{shown} ends in an event still being written"));
+        }
+        let text = &line[..line.len() - 1];
+        if !text.is_empty() {
+            questions.observe_strict(text).map_err(|e| format!("{shown}: {e}"))?;
+            after_line(n);
+            n += 1;
+        }
+    }
+    let after = std::fs::metadata(path).map_err(|e| format!("{shown}: {e}"))?;
+    let id = |m: &std::fs::Metadata| (m.dev(), m.ino(), m.len(), m.mtime(), m.mtime_nsec());
+    if id(&before) != id(&after) || read != before.len() {
+        return Err(format!("{shown} changed while it was read"));
+    }
+    Ok(questions.blocking())
+}
+
+/// Read what was appended since `idx.offset`, up to the last complete line, one line at a time: memory is one line
+/// (at most `MAX_LINE`), not everything appended, which for a transcript read for the first time is the whole file.
+/// A longer line is passed over without being held, so what it says is not searched. Only what the file held when
+/// it was opened is read, so a transcript being written to cannot keep one call going. `false` when the file is no
+/// longer there.
+fn catch_up(path: &Path, idx: &mut FileIdx) -> bool {
+    use std::io::BufRead;
+    use std::os::unix::fs::MetadataExt;
+    let mut f = match std::fs::File::open(path) {
+        Ok(f) => f,
+        Err(e) => return e.kind() != std::io::ErrorKind::NotFound,
+    };
+    let Ok(meta) = f.metadata() else { return true };
+    let len = meta.len();
+    let (file, changed) = ((meta.dev(), meta.ino()), (meta.mtime(), meta.mtime_nsec()));
+    // Shorter, another file, or modified with nothing appended: not the file the offset was into.
+    let replaced = idx.file.is_some_and(|(dev, ino, sec, nsec)| (dev, ino) != file || (len == idx.offset && (sec, nsec) != changed));
+    if len < idx.offset || replaced {
         *idx = FileIdx::default();
     }
+    idx.file = Some((file.0, file.1, changed.0, changed.1));
     if len == idx.offset || f.seek(SeekFrom::Start(idx.offset)).is_err() {
-        return;
+        return true;
     }
-    let mut bytes = Vec::new();
-    if f.read_to_end(&mut bytes).is_err() {
-        return;
-    }
-    let Some(end) = memchr::memrchr(b'\n', &bytes) else { return };
     // Most of a transcript is tool calls and their output; every message carries a role, so only lines with one
     // are parsed (a few hundred of Codex's 6000).
     let role = memchr::memmem::Finder::new(b"\"role\"");
-    let mut start = 0;
-    for nl in memchr::memchr_iter(b'\n', &bytes[..=end]) {
-        let line = &bytes[start..nl];
-        start = nl + 1;
-        idx.questions.observe(line);
-        if role.find(line).is_some()
-            && let Some(m) = std::str::from_utf8(line).ok().and_then(said)
+    let mut reader = std::io::BufReader::with_capacity(256 * 1024, f.take(len - idx.offset));
+    let mut line = Vec::new();
+    loop {
+        line.clear();
+        let Ok(mut got) = (&mut reader).take(MAX_LINE + 1).read_until(b'\n', &mut line) else { return true };
+        if got == 0 {
+            return true;
+        }
+        let mut whole = line.last() == Some(&b'\n');
+        let long = !whole && got as u64 > MAX_LINE;
+        while long && !whole {
+            line.clear();
+            match (&mut reader).take(MAX_LINE).read_until(b'\n', &mut line) {
+                Ok(n) if n > 0 => {
+                    got += n;
+                    whole = line.last() == Some(&b'\n');
+                }
+                _ => break,
+            }
+        }
+        // A line still being written is read next time, from the same offset.
+        if !whole {
+            return true;
+        }
+        // The offset moves with the messages, line by line: a read that fails part-way has counted nothing twice.
+        idx.offset += got as u64;
+        if long {
+            continue;
+        }
+        let text = &line[..line.len() - 1];
+        idx.questions.observe(text);
+        if role.find(text).is_some()
+            && let Some(m) = std::str::from_utf8(text).ok().and_then(said)
         {
             idx.msgs.push(m);
         }
     }
-    idx.offset += end as u64 + 1;
 }
 
 /// One line of text around byte range `at..at + len` of `text`.
@@ -252,29 +414,93 @@ fn in_subdir(root: &Path, file: &str) -> Option<PathBuf> {
     std::fs::read_dir(root).ok()?.flatten().map(|e| e.path().join(file)).find(|p| p.is_file())
 }
 
+/// How far below Codex's sessions folder a transcript is looked for (Codex writes `<year>/<month>/<day>/<file>`),
+/// and how many files and folders one lookup looks at before it gives up.
+const CODEX_DEPTH: usize = 8;
+const CODEX_ENTRIES: usize = 200_000;
+
+/// The Codex transcript whose name ends in `suffix`, somewhere under `dir`.
 fn find_codex(dir: &Path, suffix: &str) -> Option<PathBuf> {
+    find_codex_within(dir, suffix, CODEX_DEPTH, &mut { CODEX_ENTRIES })
+}
+
+/// `find_codex` within `depth` levels of folders and `left` entries. A link to a folder is not entered, so folders
+/// that link back to each other cannot make the walk run forever; a link to a file is still a transcript. Newest
+/// names first: the folders are dates, a live session is almost always in the latest, and if the entry limit is
+/// ever reached it is the oldest days that go unsearched.
+fn find_codex_within(dir: &Path, suffix: &str, depth: usize, left: &mut usize) -> Option<PathBuf> {
+    let mut folders = Vec::new();
     for e in std::fs::read_dir(dir).ok()?.flatten() {
-        let p = e.path();
-        if p.is_dir() {
-            if let Some(found) = find_codex(&p, suffix) {
-                return Some(found);
-            }
-        } else if p.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.ends_with(suffix)) {
-            return Some(p);
+        if *left == 0 {
+            break;
+        }
+        *left -= 1;
+        let Ok(kind) = e.file_type() else { continue };
+        if kind.is_dir() {
+            folders.push(e.file_name());
+        } else if e.file_name().to_str().is_some_and(|n| n.ends_with(suffix)) && (kind.is_file() || e.path().is_file()) {
+            return Some(e.path());
         }
     }
-    None
+    if depth == 0 {
+        return None;
+    }
+    folders.sort_unstable_by(|a, b| b.cmp(a));
+    folders.into_iter().find_map(|name| find_codex_within(&dir.join(name), suffix, depth - 1, left))
+}
+
+/// Where each CLI keeps its transcripts.
+struct Roots {
+    claude: PathBuf,
+    codebuddy: PathBuf,
+    codex: PathBuf,
+    kimi: PathBuf,
+}
+
+impl Roots {
+    fn from_env() -> Self {
+        Roots {
+            claude: home().join(".claude/projects"),
+            codebuddy: home().join(".codebuddy/projects"),
+            codex: crate::limits::codex_sessions_dir(),
+            kimi: kimi_sessions_dir(std::env::var_os("KIMI_CODE_HOME"), &home()),
+        }
+    }
+}
+
+/// `$KIMI_CODE_HOME/sessions`, else `~/.kimi-code/sessions`; a variable set to nothing counts as unset, as in
+/// `limits::kimi_home`.
+fn kimi_sessions_dir(set: Option<std::ffi::OsString>, home: &Path) -> PathBuf {
+    set.filter(|d| !d.is_empty()).map(PathBuf::from).unwrap_or_else(|| home.join(".kimi-code")).join("sessions")
 }
 
 fn transcript(kind: &str, sid: &str) -> Option<PathBuf> {
+    transcript_in(&Roots::from_env(), kind, sid)
+}
+
+/// Whether a session id can be one file or folder name. The id comes from the CLI's hook input and is joined onto
+/// a transcript folder, so one holding a separator, `..` or an absolute path would name a file outside it. Ids are
+/// UUIDs (Claude, Codex) or short names such as `session_1377-abc` (Kimi Code); the rule is what a path needs, not
+/// one CLI's alphabet: not empty, not `.` or `..`, no `/`, `\`, NUL or other control character, no space, and at
+/// most 200 bytes (a file name holds 255, and `.jsonl` or `rollout-<time>-` is added to it).
+fn session_id_is_a_file_name(sid: &str) -> bool {
+    !sid.is_empty()
+        && sid.len() <= 200
+        && sid != "."
+        && sid != ".."
+        && !sid.chars().any(|c| matches!(c, '/' | '\\') || c.is_control() || c.is_whitespace())
+}
+
+fn transcript_in(roots: &Roots, kind: &str, sid: &str) -> Option<PathBuf> {
+    if !session_id_is_a_file_name(sid) {
+        return None;
+    }
     match kind {
-        "claude" => in_subdir(&home().join(".claude/projects"), &format!("{sid}.jsonl")),
-        "codebuddy" => in_subdir(&home().join(".codebuddy/projects"), &format!("{sid}.jsonl")),
-        "codex" => find_codex(&crate::limits::codex_sessions_dir(), &format!("-{sid}.jsonl")),
-        "kimi" => {
-            let root = std::env::var_os("KIMI_CODE_HOME").map(PathBuf::from).unwrap_or_else(|| home().join(".kimi-code"));
-            in_subdir(&root.join("sessions"), sid).map(|d| d.join("agents/main/wire.jsonl")).filter(|p| p.is_file())
-        }
+        "claude" => in_subdir(&roots.claude, &format!("{sid}.jsonl")),
+        "codebuddy" => in_subdir(&roots.codebuddy, &format!("{sid}.jsonl")),
+        "codex" => find_codex(&roots.codex, &format!("-{sid}.jsonl")),
+        // Kimi Code keeps a folder per session, inside one per working directory.
+        "kimi" => in_subdir(&roots.kimi, &format!("{sid}/agents/main/wire.jsonl")),
         _ => None,
     }
 }
@@ -285,12 +511,73 @@ pub struct CodexFileLink {
     pub target: String,
 }
 
+/// `main.rs` of `main.rs:42` or `main.rs:42:7`: what is left when a line number (and column) is taken off the end
+/// of a bare file name with an extension, as `parseLinkTarget` in `app/src/links.ts` reads it. `None` for anything
+/// else, so `localhost:3000` and `mailto:42` stay what they are.
+fn before_line_number(target: &str) -> Option<&str> {
+    fn digits_off(s: &str) -> Option<&str> {
+        let rest = s.trim_end_matches(|c: char| c.is_ascii_digit());
+        (rest.len() < s.len()).then(|| rest.strip_suffix(':')).flatten()
+    }
+    let name = digits_off(target).map(|rest| digits_off(rest).unwrap_or(rest))?;
+    let (stem, extension) = name.rsplit_once('.')?;
+    let named = !stem.is_empty() && !name.contains([':', '/']);
+    let lettered = extension.starts_with(|c: char| c.is_ascii_alphabetic()) && extension.chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
+    (named && lettered).then_some(name)
+}
+
 fn local_file_target(target: &str) -> bool {
     let local = target.strip_prefix("file://").unwrap_or(target);
+    // A file name is all letters, digits and dots, like a URI scheme: `main.rs:42` is the file, not scheme `main.rs`.
+    let local = before_line_number(local).unwrap_or(local);
     let scheme = local.find(':').is_some_and(|at| {
         local[..at].chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'))
     });
     !target.is_empty() && !target.starts_with('#') && !scheme
+}
+
+/// A terminal hyperlink displays the contents of a Markdown code span without its matching backtick runs.
+fn displayed_link_label(label: &str) -> std::borrow::Cow<'_, str> {
+    if !label.contains('`') { return label.into() }
+    let mut out = String::with_capacity(label.len());
+    let mut rest = label;
+    while let Some(open) = rest.find(['`', '\\']) {
+        out.push_str(&rest[..open]);
+        rest = &rest[open..];
+        if let Some(after) = rest.strip_prefix('\\') {
+            // An escaped backtick is visible punctuation, never a code-span delimiter.
+            if let Some(escaped) = after.chars().next().filter(char::is_ascii_punctuation) {
+                out.push(escaped);
+                rest = &after[1..];
+            } else {
+                out.push('\\');
+                rest = after;
+            }
+            continue;
+        }
+        let content = rest.trim_start_matches('`');
+        let delimiter = &rest[..rest.len() - content.len()];
+        let mut search = content;
+        let mut closing = None;
+        while let Some(index) = search.find('`') {
+            let run = &search[index..];
+            search = run.trim_start_matches('`');
+            if run.len() - search.len() == delimiter.len() {
+                closing = Some(&content[..content.len() - run.len()]);
+                break;
+            }
+        }
+        if let Some(code) = closing {
+            let padded = code.starts_with(' ') && code.ends_with(' ') && !code.trim_matches(' ').is_empty();
+            out.push_str(if padded { &code[1..code.len() - 1] } else { code });
+            rest = search;
+        } else {
+            out.push_str(delimiter);
+            rest = content;
+        }
+    }
+    out.push_str(rest);
+    out.into()
 }
 
 fn markdown_links(text: &str, mut visit: impl FnMut(&str, &str)) {
@@ -321,7 +608,7 @@ fn markdown_links(text: &str, mut visit: impl FnMut(&str, &str)) {
                 }) else { continue };
                 &destination[..end]
             };
-            visit(label, target);
+            visit(&displayed_link_label(label), target);
         }
     }
 }
@@ -353,12 +640,16 @@ impl SearchCache {
     }
 
     pub fn search(&self, sessions: &[Session], query: &str) -> Vec<Hit> {
+        self.search_in(&Roots::from_env(), sessions, query)
+    }
+
+    fn search_in(&self, roots: &Roots, sessions: &[Session], query: &str) -> Vec<Hit> {
         let query = query.trim();
         let mut hits = Vec::new();
         if query.is_empty() {
             return hits;
         }
-        self.each(sessions, |s, idx| {
+        self.each_in(roots, sessions, |s, idx| {
             if let Some((count, snippet, user)) = find(&idx.msgs, query) {
                 hits.push(Hit { agent: s.agent.to_string(), count, snippet, user });
             }
@@ -396,26 +687,99 @@ impl SearchCache {
         pending
     }
 
+    /// For a close (#285): unanswered question tools in this Codex session, from its whole transcript read now
+    /// (`strict_questions`), not the search cache or the watcher's two-second copy. `Err` when that cannot be known
+    /// for sure (no transcript, a failed read, an event still being written, the file changing while read), and an
+    /// unknown answer stops the close.
+    pub fn open_questions_now(session_id: &str) -> Result<usize, String> {
+        let path = transcript("codex", session_id).ok_or_else(|| format!("no transcript for {session_id}"))?;
+        strict_questions(&path)
+    }
+
+    #[cfg(test)]
+    fn questions_at(&self, path: &Path) -> usize {
+        let slot = self.slot(path);
+        let mut idx = slot.lock().unwrap_or_else(|e| e.into_inner());
+        catch_up(path, &mut idx);
+        idx.questions.items().len()
+    }
+
+    /// Forget every session not in `sessions` (closed and removed, or its conversation replaced by a new one) and
+    /// the messages kept for its transcript, which otherwise stay in memory until the app quits.
+    pub fn keep_only(&self, sessions: &[Session]) {
+        let mut paths = self.paths.lock().unwrap_or_else(|e| e.into_inner());
+        paths.retain(|(kind, id), _| sessions.iter().any(|s| s.kind == kind && s.session_id == id));
+        let mut files = self.files.lock().unwrap_or_else(|e| e.into_inner());
+        files.retain(|path, _| paths.values().any(|found| matches!(found, Lookup::Found(p) if p == path)));
+    }
+
+    /// The messages kept for the transcript at `path`, behind that transcript's own lock.
+    fn slot(&self, path: &Path) -> Arc<Mutex<FileIdx>> {
+        self.files.lock().unwrap_or_else(|e| e.into_inner()).entry(path.to_path_buf()).or_default().clone()
+    }
+
+    /// The transcript at `path` is gone: forget where this session's was and what it said, so the next call looks
+    /// for it again (a CLI may have moved it) instead of answering from a file that no longer exists.
+    fn forget(&self, s: &Session, path: &Path, slot: &Arc<Mutex<FileIdx>>) {
+        let key = (s.kind.to_string(), s.session_id.to_string());
+        {
+            let mut paths = self.paths.lock().unwrap_or_else(|e| e.into_inner());
+            if matches!(paths.get(&key), Some(Lookup::Found(p)) if p == path) {
+                paths.remove(&key);
+            }
+        }
+        let mut files = self.files.lock().unwrap_or_else(|e| e.into_inner());
+        if files.get(path).is_some_and(|kept| Arc::ptr_eq(kept, slot)) {
+            files.remove(path);
+        }
+    }
+
     /// Each session's messages, caught up with its transcript.
-    fn each(&self, sessions: &[Session], mut f: impl FnMut(&Session, &FileIdx)) {
+    fn each(&self, sessions: &[Session], f: impl FnMut(&Session, &FileIdx)) {
+        self.each_in(&Roots::from_env(), sessions, f);
+    }
+
+    /// Where this session's transcript is: remembered once found, and after a miss not looked for again until the
+    /// wait is over (`Lookup::Missing`). The folders are read with no lock held.
+    fn path_of(&self, roots: &Roots, s: &Session, now: std::time::Instant) -> Option<PathBuf> {
+        self.path_with(s, now, || transcript_in(roots, s.kind, s.session_id))
+    }
+
+    /// `path_of` with the look at the folders handed in, so a test can place another caller's look inside this one.
+    fn path_with(&self, s: &Session, now: std::time::Instant, look: impl FnOnce() -> Option<PathBuf>) -> Option<PathBuf> {
+        let key = (s.kind.to_string(), s.session_id.to_string());
+        let wait = match self.paths.lock().unwrap_or_else(|e| e.into_inner()).get(&key) {
+            Some(Lookup::Found(path)) => return Some(path.clone()),
+            Some(Lookup::Missing { again, .. }) if now < *again => return None,
+            Some(Lookup::Missing { wait, .. }) => (*wait * 2).min(MISS_WAIT_MAX),
+            None => MISS_WAIT,
+        };
+        let found = look();
+        let mut paths = self.paths.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(path) = found else {
+            // Another caller may have looked later than this one and found the file: its hit stays, and answers
+            // this caller too. (A transcript that has gone is dropped by `forget`, never by a miss here.)
+            if let Some(Lookup::Found(path)) = paths.get(&key) {
+                return Some(path.clone());
+            }
+            paths.insert(key, Lookup::Missing { again: now + wait, wait });
+            return None;
+        };
+        paths.insert(key, Lookup::Found(path.clone()));
+        Some(path)
+    }
+
+    fn each_in(&self, roots: &Roots, sessions: &[Session], mut f: impl FnMut(&Session, &FileIdx)) {
         for s in sessions {
-            let path = {
-                let mut paths = self.paths.lock().unwrap_or_else(|e| e.into_inner());
-                match paths.get(s.session_id) {
-                    Some(p) => p.clone(),
-                    None => match transcript(s.kind, s.session_id) {
-                        Some(p) => {
-                            paths.insert(s.session_id.to_string(), p.clone());
-                            p
-                        }
-                        None => continue,
-                    },
-                }
-            };
-            let mut files = self.files.lock().unwrap_or_else(|e| e.into_inner());
-            let idx = files.entry(path.clone()).or_default();
-            catch_up(&path, idx);
-            f(s, idx);
+            let Some(path) = self.path_of(roots, s, std::time::Instant::now()) else { continue };
+            let slot = self.slot(&path);
+            let mut idx = slot.lock().unwrap_or_else(|e| e.into_inner());
+            if !catch_up(&path, &mut idx) {
+                drop(idx);
+                self.forget(s, &path, &slot);
+                continue;
+            }
+            f(s, &idx);
         }
     }
 }
@@ -439,6 +803,518 @@ mod tests {
 
     fn question_titles(questions: &[PendingQuestion]) -> Vec<&str> {
         questions.iter().map(|question| question.title.as_str()).collect()
+    }
+
+    fn asked(id: &str) -> String {
+        format!("{}\n{}\n", question_call("request_user_input_async", id, serde_json::json!([{"title":"Ship?"}])), question_output(id, serde_json::json!({"accepted":true})))
+    }
+
+    fn quiet(id: &str) -> String {
+        // The same length as `asked(id)`, with no question in it.
+        let filler = question_output(id, serde_json::json!({"output":"x"}));
+        let pad = asked(id).len() - filler.len() - 1;
+        format!("{}\n", question_output(id, serde_json::json!({"output":"x".repeat(1 + pad)})))
+    }
+
+    /// A folder to build transcripts in, removed when dropped.
+    struct Scratch(PathBuf);
+
+    impl Scratch {
+        fn new(name: &str) -> Self {
+            let dir = std::env::temp_dir().join(format!("shifu-search-{name}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            Scratch(dir.canonicalize().unwrap())
+        }
+
+        fn roots(&self) -> Roots {
+            Roots {
+                claude: self.0.join(".claude/projects"),
+                codebuddy: self.0.join(".codebuddy/projects"),
+                codex: self.0.join(".codex/sessions"),
+                kimi: self.0.join(".kimi-code/sessions"),
+            }
+        }
+
+        fn write(&self, relative: &str, text: &str) -> PathBuf {
+            let path = self.0.join(relative);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(&path, text).unwrap();
+            path
+        }
+    }
+
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn a_kimi_conversation_is_found_and_searched() {
+        let scratch = Scratch::new("kimi");
+        // Kimi Code: sessions/<working directory>/<session>/agents/main/wire.jsonl, next to the session's own files.
+        let said = r#"{"type":"context.append_message","message":{"role":"user","content":[{"type":"text","text":"Kimi 新版怎么分屏"}],"toolCalls":[]}}"#;
+        let wire = scratch.write(".kimi-code/sessions/3f2a9c1d/session_1377-abc/agents/main/wire.jsonl", &format!("{said}\n"));
+        scratch.write(".kimi-code/sessions/3f2a9c1d/session_1377-abc/state.json", "{}");
+        scratch.write(".kimi-code/sessions/77aa/session_0001-zzz/agents/main/wire.jsonl", "");
+        let roots = scratch.roots();
+        assert_eq!(transcript_in(&roots, "kimi", "session_1377-abc"), Some(wire));
+        assert_eq!(transcript_in(&roots, "kimi", "session_9999-none"), None);
+        // A session folder with no conversation written yet is not a transcript.
+        std::fs::create_dir_all(scratch.0.join(".kimi-code/sessions/77aa/session_0002-new")).unwrap();
+        assert_eq!(transcript_in(&roots, "kimi", "session_0002-new"), None);
+        let cache = SearchCache::default();
+        let hits = cache.search_in(&roots, &[Session { agent: "kimi-a", kind: "kimi", session_id: "session_1377-abc" }], "分屏");
+        assert_eq!(hits, vec![Hit { agent: "kimi-a".into(), count: 1, snippet: "Kimi 新版怎么分屏".into(), user: true }]);
+    }
+
+    #[test]
+    fn an_empty_kimi_code_home_means_the_default_folder() {
+        let home = Path::new("/Users/someone");
+        assert_eq!(kimi_sessions_dir(None, home), home.join(".kimi-code/sessions"));
+        assert_eq!(kimi_sessions_dir(Some("".into()), home), home.join(".kimi-code/sessions"));
+        assert_eq!(kimi_sessions_dir(Some("/elsewhere/kimi".into()), home), Path::new("/elsewhere/kimi/sessions"));
+    }
+
+    #[test]
+    fn a_session_id_that_is_not_one_file_name_finds_no_transcript() {
+        let scratch = Scratch::new("session-id");
+        let roots = scratch.roots();
+        let uuid = "0199a2b4-7c1e-7d30-9f6a-2b1c3d4e5f60";
+        let claude = scratch.write(&format!(".claude/projects/-Users-x-work/{uuid}.jsonl"), "");
+        let codex = scratch.write(&format!(".codex/sessions/2026/12/03/rollout-2026-12-03T10-00-00-{uuid}.jsonl"), "");
+        let kimi = scratch.write(".kimi-code/sessions/3f2a/session_1377-abc/agents/main/wire.jsonl", "");
+        assert_eq!(transcript_in(&roots, "claude", uuid), Some(claude));
+        assert_eq!(transcript_in(&roots, "codex", uuid), Some(codex));
+        assert_eq!(transcript_in(&roots, "kimi", "session_1377-abc"), Some(kimi));
+        // Files a crafted id could reach: next to the transcript folders, and anywhere by absolute path.
+        let outside = scratch.write(".claude/secret.jsonl", "");
+        scratch.write(".kimi-code/other/agents/main/wire.jsonl", "");
+        scratch.write(".claude/projects/-Users-x-work/sub/nested.jsonl", "");
+        let absolute = outside.to_str().unwrap().trim_end_matches(".jsonl").to_string();
+        let kimi_absolute = scratch.0.join(".kimi-code/other").to_str().unwrap().to_string();
+        for (kind, id) in [
+            ("claude", "../../secret"),
+            ("claude", "sub/nested"),
+            ("claude", absolute.as_str()),
+            ("codebuddy", absolute.as_str()),
+            ("kimi", "../../other"),
+            ("kimi", kimi_absolute.as_str()),
+            ("kimi", ".."),
+            ("kimi", "."),
+            ("codex", ""),
+            ("claude", ""),
+        ] {
+            assert_eq!(transcript_in(&roots, kind, id), None, "{kind} {id:?}");
+        }
+        for id in ["", " ", ".", "..", "a/b", "/a", "a\\b", "a\0b", "a\nb", "../a", &"a".repeat(201)] {
+            assert!(!session_id_is_a_file_name(id), "{id:?}");
+        }
+        for id in [uuid, "session_1377-abc", "ses_1", "a.b", &"a".repeat(200)] {
+            assert!(session_id_is_a_file_name(id), "{id:?}");
+        }
+    }
+
+    #[test]
+    fn the_codex_lookup_ends_when_folders_link_back_to_each_other() {
+        use std::os::unix::fs::symlink;
+        let scratch = Scratch::new("codex-cycle");
+        let uuid = "0199a2b4-7c1e-7d30-9f6a-2b1c3d4e5f60";
+        let rollout = scratch.write(&format!(".codex/sessions/2026/12/03/rollout-2026-12-03T10-00-00-{uuid}.jsonl"), "");
+        scratch.write(".codex/sessions/2026/12/02/rollout-2026-12-02T09-00-00-0199a2b4-0000-7000-8000-000000000001.jsonl", "");
+        let sessions = scratch.0.join(".codex/sessions");
+        // Links back up the tree: followed, each one multiplies the walk by itself at every level.
+        for (link, to) in [("2026/again", ".."), ("2026/12/up", "../.."), ("2026/12/03/here", "."), ("2026/12/03/top", "../../..")] {
+            symlink(to, sessions.join(link)).unwrap();
+        }
+        let (done, result) = std::sync::mpsc::channel();
+        let root = sessions.clone();
+        std::thread::spawn(move || {
+            let found = find_codex(&root, &format!("-{uuid}.jsonl"));
+            let missing = find_codex(&root, "-0199a2b4-ffff-7000-8000-00000000ffff.jsonl");
+            let _ = done.send((found, missing));
+        });
+        let (found, missing) = result.recv_timeout(std::time::Duration::from_secs(20)).expect("the lookup did not end");
+        assert_eq!(found, Some(rollout.clone()));
+        assert_eq!(missing, None);
+        // A transcript that is itself a link to a file is still a transcript.
+        let linked = sessions.join("2026/12/03/rollout-2026-12-03T11-00-00-0199a2b4-1111-7000-8000-000000000002.jsonl");
+        symlink(&rollout, &linked).unwrap();
+        assert_eq!(find_codex(&sessions, "-0199a2b4-1111-7000-8000-000000000002.jsonl"), Some(linked));
+    }
+
+    #[test]
+    fn the_codex_lookup_stops_at_its_depth_and_entry_limits() {
+        let scratch = Scratch::new("codex-bounds");
+        let sessions = scratch.0.join(".codex/sessions");
+        let deep = scratch.write(".codex/sessions/a/b/c/d/rollout-x-deep.jsonl", "");
+        assert_eq!(find_codex_within(&sessions, "-deep.jsonl", 4, &mut { 100 }), Some(deep.clone()));
+        assert_eq!(find_codex_within(&sessions, "-deep.jsonl", 3, &mut { 100 }), None);
+        assert_eq!(find_codex(&sessions, "-deep.jsonl"), Some(deep));
+        // The newest day is read first, so a limit on entries leaves out old days, not today.
+        for day in 1..=9 {
+            for n in 0..10 {
+                scratch.write(&format!(".codex/sessions/2026/11/0{day}/rollout-{n}-day{day}file{n}.jsonl"), "");
+            }
+        }
+        // 1 (2026) + 1 (11) + 9 days + the 10 files of day 09 = 21 entries reach every file of the newest day.
+        let mut left = 22;
+        assert!(find_codex_within(&sessions.join("2026"), "-day9file7.jsonl", 4, &mut left).is_some());
+        assert_eq!(find_codex_within(&sessions.join("2026"), "-day1file7.jsonl", 4, &mut { 22 }), None);
+        assert!(find_codex_within(&sessions.join("2026"), "-day1file7.jsonl", 4, &mut { 1000 }).is_some());
+    }
+
+    #[test]
+    fn a_transcript_not_written_yet_is_looked_for_again_only_after_a_wait() {
+        let scratch = Scratch::new("miss-wait");
+        let roots = scratch.roots();
+        std::fs::create_dir_all(&roots.codex).unwrap();
+        let uuid = "0199a2b4-7c1e-7d30-9f6a-2b1c3d4e5f60";
+        let session = Session { agent: "codex-a", kind: "codex", session_id: uuid };
+        let cache = SearchCache::default();
+        let start = std::time::Instant::now();
+        let at = |secs: u64| start + std::time::Duration::from_secs(secs);
+        assert_eq!(cache.path_of(&roots, &session, at(0)), None);
+        let rollout = scratch.write(&format!(".codex/sessions/2026/12/03/rollout-2026-12-03T10-00-00-{uuid}.jsonl"), "");
+        // Within the wait the folders are not walked again, so the new file is not seen yet.
+        assert_eq!(cache.path_of(&roots, &session, at(1)), None);
+        assert_eq!(cache.path_of(&roots, &session, at(2)), Some(rollout.clone()));
+        // Found: remembered, with no further look.
+        std::fs::rename(&rollout, scratch.0.join("moved.jsonl")).unwrap();
+        assert_eq!(cache.path_of(&roots, &session, at(3)), Some(rollout));
+        // The wait doubles after each miss and stops growing at MISS_WAIT_MAX.
+        let never = Session { agent: "codex-b", kind: "codex", session_id: "0199a2b4-0000-7000-8000-00000000dead" };
+        let mut now = 0;
+        let mut waits = Vec::new();
+        for _ in 0..6 {
+            assert_eq!(cache.path_of(&roots, &never, at(now)), None);
+            let paths = cache.paths.lock().unwrap();
+            let Some(Lookup::Missing { again, wait }) = paths.get(&("codex".to_string(), never.session_id.to_string())) else { panic!("no miss kept") };
+            assert_eq!(*again, at(now) + *wait);
+            waits.push(wait.as_secs());
+            now += wait.as_secs();
+        }
+        assert_eq!(waits, [2, 4, 8, 16, 16, 16]);
+    }
+
+    #[test]
+    fn a_transcript_one_caller_found_is_kept_when_another_callers_earlier_miss_arrives_after_it() {
+        let scratch = Scratch::new("miss-after-hit");
+        let roots = scratch.roots();
+        std::fs::create_dir_all(&roots.codex).unwrap();
+        let uuid = "0199a2b4-7c1e-7d30-9f6a-2b1c3d4e5f61";
+        let session = Session { agent: "codex-a", kind: "codex", session_id: uuid };
+        let key = ("codex".to_string(), uuid.to_string());
+        let cache = SearchCache::default();
+        let now = std::time::Instant::now();
+        let mut rollout = None;
+        // The first caller looks before the file is written. Before it records its miss, the file appears and a
+        // second caller looks, finds it and records it: all of that happens inside the first caller's look.
+        let late = cache.path_with(&session, now, || {
+            let missed = transcript_in(&roots, session.kind, session.session_id);
+            assert_eq!(missed, None);
+            let written = scratch.write(&format!(".codex/sessions/2026/12/03/rollout-2026-12-03T10-00-00-{uuid}.jsonl"), "");
+            assert_eq!(cache.path_of(&roots, &session, now), Some(written.clone()));
+            rollout = Some(written);
+            missed
+        });
+        let rollout = rollout.unwrap();
+        // The hit stays, the late caller answers with it, and no wait was started.
+        assert!(matches!(cache.paths.lock().unwrap().get(&key), Some(Lookup::Found(path)) if *path == rollout));
+        assert_eq!(late, Some(rollout.clone()));
+        assert_eq!(cache.path_of(&roots, &session, now), Some(rollout));
+    }
+
+    #[test]
+    fn the_same_id_under_two_clis_is_two_conversations() {
+        let scratch = Scratch::new("same-id");
+        let roots = scratch.roots();
+        let id = "0199a2b4-7c1e-7d30-9f6a-2b1c3d4e5f60";
+        scratch.write(&format!(".claude/projects/-Users-x-work/{id}.jsonl"), "{\"type\":\"user\",\"message\":{\"role\":\"user\",\"content\":\"said to Claude\"}}\n");
+        scratch.write(&format!(".codex/sessions/2026/12/03/rollout-2026-12-03T10-00-00-{id}.jsonl"), "{\"type\":\"response_item\",\"payload\":{\"type\":\"message\",\"role\":\"user\",\"content\":[{\"type\":\"input_text\",\"text\":\"said to Codex\"}]}}\n");
+        let cache = SearchCache::default();
+        let sessions = [Session { agent: "claude-a", kind: "claude", session_id: id }, Session { agent: "codex-a", kind: "codex", session_id: id }];
+        let hits = cache.search_in(&roots, &sessions, "said to");
+        assert_eq!(hits.iter().map(|h| (h.agent.as_str(), h.snippet.as_str())).collect::<Vec<_>>(), [("claude-a", "said to Claude"), ("codex-a", "said to Codex")]);
+    }
+
+    fn user_line(text: &str) -> String {
+        format!("{}\n", serde_json::json!({"type":"user","message":{"role":"user","content":text}}))
+    }
+
+    #[test]
+    fn a_search_of_one_transcript_does_not_wait_for_another_being_read() {
+        let scratch = Scratch::new("per-file-lock");
+        let roots = scratch.roots();
+        scratch.write(".claude/projects/-w/slow.jsonl", &user_line("slow one"));
+        scratch.write(".claude/projects/-w/quick.jsonl", &user_line("quick one"));
+        let cache = SearchCache::default();
+        let (entered, is_inside) = std::sync::mpsc::channel();
+        let (release, released) = std::sync::mpsc::channel::<()>();
+        let (answered, answer) = std::sync::mpsc::channel();
+        let (cache, roots) = (&cache, &roots);
+        std::thread::scope(|scope| {
+            // One caller is in the middle of the slow transcript, holding whatever lock that takes.
+            scope.spawn(move || {
+                cache.each_in(roots, &[Session { agent: "slow", kind: "claude", session_id: "slow" }], |_, _| {
+                    entered.send(()).unwrap();
+                    let _ = released.recv_timeout(std::time::Duration::from_secs(20));
+                });
+            });
+            is_inside.recv().unwrap();
+            scope.spawn(move || {
+                let hits = cache.search_in(roots, &[Session { agent: "quick", kind: "claude", session_id: "quick" }], "quick");
+                let _ = answered.send(hits.len());
+            });
+            let got = answer.recv_timeout(std::time::Duration::from_secs(5));
+            release.send(()).unwrap();
+            assert_eq!(got, Ok(1), "the other transcript's search waited for the slow one");
+        });
+    }
+
+    #[test]
+    fn two_callers_on_one_transcript_read_each_message_once() {
+        let scratch = Scratch::new("same-file");
+        let roots = scratch.roots();
+        let path = scratch.write(".claude/projects/-w/shared.jsonl", "");
+        let cache = SearchCache::default();
+        let session = Session { agent: "a", kind: "claude", session_id: "shared" };
+        let mut text = String::new();
+        for round in 0..20 {
+            for n in 0..50 {
+                text.push_str(&user_line(&format!("needle {round}-{n}")));
+            }
+            std::fs::write(&path, &text).unwrap();
+            std::thread::scope(|scope| {
+                for _ in 0..4 {
+                    scope.spawn(|| {
+                        let hits = cache.search_in(&roots, std::slice::from_ref(&session), "needle");
+                        assert_eq!(hits[0].count, (round + 1) * 50);
+                    });
+                }
+            });
+        }
+    }
+
+    #[test]
+    fn a_line_too_long_to_hold_is_passed_over_and_the_rest_is_read_once() {
+        let scratch = Scratch::new("long-message");
+        let path = scratch.write("t.jsonl", "");
+        let long = user_line(&format!("oversized {}", "x".repeat(MAX_LINE as usize)));
+        std::fs::write(&path, format!("{}{long}{}{}", user_line("before"), user_line("after"), "{\"type\":\"user\",\"mess")).unwrap();
+        let mut idx = FileIdx::default();
+        assert!(catch_up(&path, &mut idx));
+        assert_eq!(idx.msgs.iter().map(|m| m.text.as_str()).collect::<Vec<_>>(), ["before", "after"]);
+        let unfinished = "{\"type\":\"user\",\"mess".len() as u64;
+        assert_eq!(idx.offset, std::fs::metadata(&path).unwrap().len() - unfinished);
+        // A long line still being written is not counted until its end is there.
+        let mut growing = std::fs::OpenOptions::new().append(true).open(&path).unwrap();
+        let rest = user_line(&"y".repeat(MAX_LINE as usize + 10));
+        let (first, second) = rest.split_at(rest.len() - 5);
+        std::io::Write::write_all(&mut growing, format!("age\":{{\"role\":\"user\",\"content\":\"third\"}}}}\n{first}").as_bytes()).unwrap();
+        assert!(catch_up(&path, &mut idx));
+        let held = idx.offset;
+        assert_eq!(idx.msgs.last().unwrap().text, "third");
+        assert!(catch_up(&path, &mut idx));
+        assert_eq!(idx.offset, held);
+        std::io::Write::write_all(&mut growing, format!("{second}{}", user_line("last")).as_bytes()).unwrap();
+        assert!(catch_up(&path, &mut idx));
+        assert_eq!(idx.msgs.iter().map(|m| m.text.as_str()).collect::<Vec<_>>(), ["before", "after", "third", "last"]);
+        assert_eq!(idx.offset, std::fs::metadata(&path).unwrap().len());
+    }
+
+    #[test]
+    fn a_deleted_transcript_is_forgotten_and_found_again_where_it_moved() {
+        let scratch = Scratch::new("deleted");
+        let roots = scratch.roots();
+        let path = scratch.write(".claude/projects/-w-old/moved.jsonl", &user_line("needle in the old place"));
+        let cache = SearchCache::default();
+        let session = Session { agent: "a", kind: "claude", session_id: "moved" };
+        assert_eq!(cache.search_in(&roots, std::slice::from_ref(&session), "needle").len(), 1);
+        std::fs::remove_file(&path).unwrap();
+        // Nothing is answered from a file that is gone, and nothing is kept for it.
+        assert!(cache.search_in(&roots, std::slice::from_ref(&session), "needle").is_empty());
+        assert!(cache.files.lock().unwrap().is_empty() && cache.paths.lock().unwrap().is_empty());
+        scratch.write(".claude/projects/-w-new/moved.jsonl", &user_line("needle in the new place"));
+        let hits = cache.search_in(&roots, std::slice::from_ref(&session), "needle");
+        assert_eq!(hits.iter().map(|h| h.snippet.as_str()).collect::<Vec<_>>(), ["needle in the new place"]);
+    }
+
+    #[test]
+    fn a_session_that_is_gone_no_longer_takes_memory() {
+        let scratch = Scratch::new("keep-only");
+        let roots = scratch.roots();
+        scratch.write(".claude/projects/-w/open.jsonl", &user_line("needle open"));
+        scratch.write(".claude/projects/-w/closed.jsonl", &user_line("needle closed"));
+        let cache = SearchCache::default();
+        let open = Session { agent: "a", kind: "claude", session_id: "open" };
+        let closed = Session { agent: "b", kind: "claude", session_id: "closed" };
+        let unwritten = Session { agent: "c", kind: "claude", session_id: "unwritten" };
+        assert_eq!(cache.search_in(&roots, &[Session { ..open }, Session { ..closed }, Session { ..unwritten }], "needle").len(), 2);
+        assert_eq!((cache.files.lock().unwrap().len(), cache.paths.lock().unwrap().len()), (2, 3));
+        cache.keep_only(std::slice::from_ref(&open));
+        assert_eq!((cache.files.lock().unwrap().len(), cache.paths.lock().unwrap().len()), (1, 1));
+        // What is kept is still caught up from where it was, not read again.
+        assert_eq!(cache.search_in(&roots, std::slice::from_ref(&open), "needle")[0].count, 1);
+        cache.keep_only(&[]);
+        assert!(cache.files.lock().unwrap().is_empty() && cache.paths.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_file_name_with_a_line_number_is_a_file_not_a_web_address() {
+        for file in ["main.rs:42", "main.rs:42:7", "file://main.rs:42", "src/main.rs:42", "/w/main.rs:42:7", "notes.md", "a.b.rs:3", "读我.md:12"] {
+            assert!(local_file_target(file), "{file}");
+        }
+        // Still a scheme or a host, whatever follows the colon; `app/src/links.ts` reads these the same way.
+        for other in ["mailto:42", "tel:5551234", "localhost:3000", "localhost:3000:1", "https://example.com:8080", "vscode:42", "main.rs:", "main.rs:x", "x.1:2", "", "#L42"] {
+            assert!(!local_file_target(other), "{other}");
+        }
+        let reply = "[handler](main.rs:42) [设置](settings.json:7:3) [端口](localhost:3000)";
+        let mut labels = Vec::new();
+        file_link_labels(reply, &mut labels);
+        reject_conflicting_file_labels(reply, &mut labels);
+        labels.retain(|link| local_file_target(&link.target));
+        assert_eq!(labels, vec![
+            CodexFileLink { label: "handler".into(), target: "main.rs:42".into() },
+            CodexFileLink { label: "设置".into(), target: "settings.json:7:3".into() },
+        ]);
+        // The same title on a file with a line number and on another file is two files, not a conflict.
+        let both = "[入口](main.rs:42) [入口](src/lib.rs)";
+        let mut labels = Vec::new();
+        file_link_labels(both, &mut labels);
+        reject_conflicting_file_labels(both, &mut labels);
+        assert_eq!(labels.iter().map(|l| l.target.as_str()).collect::<Vec<_>>(), ["main.rs:42", "src/lib.rs"]);
+    }
+
+    #[test]
+    fn the_close_path_reads_open_questions_strictly() {
+        let dir = std::env::temp_dir().join(format!("shifu-strict-questions-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("rollout-x.jsonl");
+        std::fs::write(&path, quiet("q")).unwrap();
+        assert_eq!(strict_questions(&path), Ok(0));
+        // A question tool accepted a moment later is seen on the next look, with no wait for any watcher.
+        std::io::Write::write_all(&mut std::fs::OpenOptions::new().append(true).open(&path).unwrap(), asked("r").as_bytes()).unwrap();
+        assert_eq!(strict_questions(&path), Ok(1));
+        // An event still being written: unknown, not "none".
+        std::io::Write::write_all(&mut std::fs::OpenOptions::new().append(true).open(&path).unwrap(), b"{\"type\":\"resp").unwrap();
+        assert!(strict_questions(&path).is_err());
+        // Unreadable: unknown.
+        assert!(strict_questions(&dir.join("missing.jsonl")).is_err());
+        assert!(strict_questions(&dir).is_err());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_question_appended_while_the_close_path_reads_is_unknown_not_none() {
+        let dir = std::env::temp_dir().join(format!("shifu-growing-transcript-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("rollout-g.jsonl");
+        std::fs::write(&path, format!("{}{}{}", quiet("a"), quiet("b"), quiet("c"))).unwrap();
+        let mut appended = false;
+        let outcome = strict_questions_with(&path, &mut |n| {
+            if n == 0 && !appended {
+                appended = true;
+                std::io::Write::write_all(&mut std::fs::OpenOptions::new().append(true).open(&path).unwrap(), asked("late").as_bytes()).unwrap();
+            }
+        });
+        assert!(outcome.is_err(), "missed a question appended during the scan: {outcome:?}");
+        assert_eq!(strict_questions(&path), Ok(1));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_damaged_question_event_is_unknown_in_the_close_path() {
+        let dir = std::env::temp_dir().join(format!("shifu-damaged-question-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("rollout-d.jsonl");
+        let whole = question_call("request_user_input", "s", serde_json::json!([{"question":"Ship?"}]));
+        std::fs::write(&path, format!("{whole}\n")).unwrap();
+        assert_eq!(strict_questions(&path), Ok(1));
+        // Its closing delimiters lost, its newline still there.
+        std::fs::write(&path, format!("{}\n", whole.trim_end_matches('}'))).unwrap();
+        assert!(strict_questions(&path).is_err(), "a damaged question read as none");
+        // A question call whose arguments cannot be read is unknown too.
+        let bad_args = serde_json::json!({"type":"response_item","payload":{"type":"function_call","name":"request_user_input","call_id":"t","arguments":"{\"questions\": ["}}).to_string();
+        std::fs::write(&path, format!("{bad_args}\n")).unwrap();
+        assert!(strict_questions(&path).is_err());
+        // Search stays lenient: the same damaged line is skipped there.
+        let mut lenient = PendingQuestions::default();
+        lenient.observe(whole.trim_end_matches('}').as_bytes());
+        assert!(lenient.items().is_empty());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn an_async_question_blocks_a_close_until_its_outcome_is_known() {
+        let dir = std::env::temp_dir().join(format!("shifu-ack-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("rollout-a.jsonl");
+        let call = question_call("request_user_input_async", "q", serde_json::json!([{"title":"Ship?"}]));
+        let with = |ack: Option<String>| {
+            std::fs::write(&path, format!("{call}\n{}", ack.map(|a| format!("{a}\n")).unwrap_or_default())).unwrap();
+            strict_questions(&path)
+        };
+        assert_eq!(with(Some(question_output("q", serde_json::json!({"accepted":true})))), Ok(1), "accepted: open");
+        assert_eq!(with(Some(question_output("q", serde_json::json!({"accepted":false})))), Ok(0), "declined");
+        assert_eq!(with(Some(question_output("q", serde_json::json!({"error":"unavailable"})))), Ok(0), "tool failure");
+        // Not acknowledged yet: the question may be on screen any moment, so it blocks.
+        assert!(with(None).is_ok_and(|n| n > 0), "no acknowledgement counted as no question");
+        // An acknowledgement whose own JSON is cut short, inside an otherwise valid line: unknown.
+        let cut = serde_json::json!({"type":"response_item","payload":{"type":"function_call_output","call_id":"q","output":"{\"accepted\": tr"}}).to_string();
+        assert!(with(Some(cut)).is_err(), "a malformed acknowledgement read as none");
+        // One that says nothing recognisable: unknown as well.
+        assert!(with(Some(question_output("q", serde_json::json!({"shown":"maybe"})))).is_err());
+        // A failure only counts when it says so: a non-empty error, or a failed status.
+        assert_eq!(with(Some(question_output("q", serde_json::json!({"error":{"code":"unavailable"}})))), Ok(0));
+        assert_eq!(with(Some(question_output("q", serde_json::json!({"status":"failed"})))), Ok(0));
+        for ambiguous in [
+            serde_json::json!({"status":"pending","error":null}),
+            serde_json::json!({"error":false}),
+            serde_json::json!({"error":""}),
+            serde_json::json!({"error":{}}),
+            serde_json::json!({"error":[]}),
+            serde_json::json!({"error":0}),
+            serde_json::json!({"accepted":null}),
+            serde_json::json!({"status":"pending"}),
+        ] {
+            assert!(with(Some(question_output("q", ambiguous.clone()))).is_err(), "{ambiguous} cleared the question");
+        }
+        // Search keeps counting only questions known to be shown.
+        let mut lenient = PendingQuestions::default();
+        lenient.observe(call.as_bytes());
+        assert!(lenient.items().is_empty());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_line_too_long_to_hold_is_unknown() {
+        let dir = std::env::temp_dir().join(format!("shifu-long-line-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("rollout-l.jsonl");
+        let long = question_output("work", serde_json::json!({"output":"x".repeat(MAX_LINE as usize)}));
+        std::fs::write(&path, format!("{}{long}\n", quiet("q"))).unwrap();
+        assert!(strict_questions(&path).unwrap_err().contains("MiB"));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_replaced_transcript_is_read_again_from_the_start() {
+        let dir = std::env::temp_dir().join(format!("shifu-replaced-transcript-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("rollout-y.jsonl");
+        std::fs::write(&path, quiet("q")).unwrap();
+        let cache = SearchCache::default();
+        assert_eq!(cache.questions_at(&path), 0);
+        // Replaced by a file of exactly the same length that does hold a question.
+        let next = dir.join("next.jsonl");
+        std::fs::write(&next, asked("q")).unwrap();
+        assert_eq!(std::fs::metadata(&next).unwrap().len(), std::fs::metadata(&path).unwrap().len());
+        std::fs::rename(&next, &path).unwrap();
+        assert_eq!(cache.questions_at(&path), 1, "the cache kept the old file's offset");
+        assert_eq!(strict_questions(&path), Ok(1));
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
@@ -510,7 +1386,7 @@ mod tests {
             question_output("call-b", serde_json::json!({"accepted":true}))
         )).unwrap();
         let cache = SearchCache::default();
-        cache.paths.lock().unwrap().extend([("a".into(),a.clone()),("b".into(),b.clone())]);
+        cache.paths.lock().unwrap().extend([(("codex".into(),"a".into()),Lookup::Found(a.clone())),(("codex".into(),"b".into()),Lookup::Found(b.clone()))]);
         let sessions = [Session { agent:"one",kind:"codex",session_id:"a" },Session { agent:"two",kind:"codex",session_id:"b" }];
         let pending = cache.pending_questions(&sessions[..1]);
         let original_id = pending["a"][0].id.clone();
@@ -527,10 +1403,11 @@ mod tests {
         std::fs::write(&a,format!("{call}\n{}\n",question_output("call-a",serde_json::json!({"accepted":true})))).unwrap();
         assert_eq!(question_titles(&cache.pending_questions(&sessions[..1])["a"]),["Confirm export"]);
         let restarted = SearchCache::default();
-        restarted.paths.lock().unwrap().insert("a".into(),a.clone());
+        restarted.paths.lock().unwrap().insert(("codex".into(),"a".into()),Lookup::Found(a.clone()));
         let rebuilt = restarted.pending_questions(&sessions[..1]);
         assert_eq!(question_titles(&rebuilt["a"]),["Confirm export"]);
         assert_eq!(rebuilt["a"][0].id, original_id);
+        cache.paths.lock().unwrap().insert(("claude".into(),"a".into()),Lookup::Found(a.clone()));
         assert!(cache.pending_questions(&[Session { agent:"one",kind:"claude",session_id:"a" }]).is_empty());
         std::fs::remove_dir_all(dir).unwrap();
     }
@@ -575,6 +1452,22 @@ mod tests {
     }
 
     #[test]
+    fn inline_code_uses_the_displayed_file_label_and_preserves_target_spelling() {
+        let reply = "[试玩 `abc123`](</tmp/%E5%B0%8F%E6%B8%B8%E6%88%8F.html>) [其他](</tmp/b/%E5%B0%8F%E6%B8%B8%E6%88%8F.html>) [Open `` a`b ``](file.htm) [literal `mark](notes.md)";
+        let mut labels = Vec::new();
+        file_link_labels(reply, &mut labels);
+        assert_eq!(labels.iter().map(|l| (l.label.as_str(), l.target.as_str())).collect::<Vec<_>>(), [
+            ("试玩 abc123", "/tmp/%E5%B0%8F%E6%B8%B8%E6%88%8F.html"),
+            ("其他", "/tmp/b/%E5%B0%8F%E6%B8%B8%E6%88%8F.html"),
+            ("Open a`b", "file.htm"),
+            ("literal `mark", "notes.md"),
+        ]);
+        assert_eq!(displayed_link_label(r"show \`literal\` and `code`"), "show `literal` and code");
+        reject_conflicting_file_labels("[试玩 abc123](#elsewhere) [`其他`](https://example.org)", &mut labels);
+        assert!(labels[0].target.is_empty() && labels[1].target.is_empty());
+    }
+
+    #[test]
     fn session_file_labels_use_only_recent_assistant_replies_and_incremental_updates() {
         let dir = std::env::temp_dir().join(format!("shifu-file-labels-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
@@ -588,7 +1481,7 @@ mod tests {
         std::fs::write(&a, &text).unwrap();
         std::fs::write(&b, message("assistant", "[别的会话](reports/b.docx)")).unwrap();
         let cache = SearchCache::default();
-        cache.paths.lock().unwrap().extend([("a".into(), a.clone()), ("b".into(), b.clone())]);
+        cache.paths.lock().unwrap().extend([(("codex".into(), "a".into()), Lookup::Found(a.clone())), (("codex".into(), "b".into()), Lookup::Found(b.clone()))]);
         let session = Session { agent: "one", kind: "codex", session_id: "a" };
         assert_eq!(cache.codex_file_link_labels(&session), vec![CodexFileLink { label: "本会话成果".into(), target: "reports/a.docx".into() }]);
         text.push_str(&message("assistant", "[新成果](reports/new.docx)"));

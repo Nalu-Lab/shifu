@@ -20,8 +20,11 @@ export interface PickerRole {
 interface BotPickerActions {
   join(id: BotId): Promise<readonly ResidentBot[]>;
   leave(id: BotId): Promise<readonly ResidentBot[]>;
-  setRole(id: string, joined: boolean): readonly PickerRole[];
+  /** Resolves with the roles as saved once the change is written or has failed. */
+  setRole(id: string, joined: boolean): Promise<readonly PickerRole[]>;
   openRole(id: string, anchor: HTMLElement): void;
+  /** Gives the sidebar a way to repaint this picker's roles with what is saved, until another picker is shown. */
+  follow?(update: (roles: readonly PickerRole[]) => void): void;
   save(id: BotId, profile: BotProfile): Promise<readonly ResidentBot[]>;
   chat(id: BotId, anchor: HTMLElement): void;
 }
@@ -317,8 +320,14 @@ export function showBotPicker(anchor: HTMLElement, bots: readonly ResidentBot[],
       toggle.disabled = busy;
       toggle.setAttribute("aria-label", role.joined ? tr(`移除${role.name}`, `Remove ${role.name}`) : tr(`加入${role.name}`, `Add ${role.name}`));
       toggle.addEventListener("click", () => {
-        roles = actions.setRole(role.id, !role.joined);
+        // Shown at once; then what was saved, so a failed save shows Add again (#313).
+        const saved = actions.setRole(role.id, !role.joined);
+        roles = roles.map((r) => (r.id === role.id ? { ...r, joined: !role.joined } : r));
         render();
+        void saved.then((next) => {
+          roles = next;
+          render();
+        });
       });
       controls.append(toggle);
       if (role.joined) {
@@ -426,6 +435,13 @@ export function showBotPicker(anchor: HTMLElement, bots: readonly ResidentBot[],
     showError();
   };
   render();
+  // Follows what is saved, also for a change made in an earlier picker that finished after this one opened. Only a
+  // change in the roles repaints, so an open cat editor is not disturbed for nothing.
+  actions.follow?.((next) => {
+    if (next.length === roles.length && next.every((role, i) => role.id === roles[i].id && role.joined === roles[i].joined)) return;
+    roles = next;
+    render();
+  });
   pop.append(tabs, content, feedback);
   if (present(anchor, "resident-bots", pop, { suspended: false })) {
     tabs.querySelector<HTMLButtonElement>('[aria-pressed="true"]')?.focus();

@@ -1,5 +1,6 @@
+import { workbenchOnlyText } from "./attacherror";
 import { markAgents, recordViewed, type Seen } from "./attention";
-import { type AgentView, needsYou } from "./format";
+import { type AgentView, type AgentsSnapshot, needsYou } from "./format";
 import { type Task, type TaskFile, waitingList } from "./tasks";
 import { type WaitingSeen, recordWaitingOpened } from "./waitingseen";
 
@@ -70,6 +71,20 @@ export function initSeen(initial: Seen): void {
 export function setAgents(next: readonly AgentView[]): void {
   rawAgents = next;
   refresh();
+}
+
+let agentsSeq = -1;
+
+/** The list from the backend, from a command's reply or a watcher event. One read earlier than the list already
+ *  shown is dropped (false): a reply overtaken by an event would otherwise hide a conversation that just started
+ *  (#317). */
+export function receiveAgents(snapshot: AgentsSnapshot): boolean {
+  if (snapshot.seq !== null) {
+    if (snapshot.seq <= agentsSeq) return false;
+    agentsSeq = snapshot.seq;
+  }
+  setAgents(snapshot.agents);
+  return true;
 }
 
 export function initWaitingOpened(initial: WaitingSeen): void {
@@ -192,6 +207,8 @@ export const onAttentionChange = (l: (count: number) => void) => attentionListen
 const errorListeners = new Set<(message: string) => void>();
 export const onError = (l: (message: string) => void) => errorListeners.add(l);
 export function reportError(e: unknown): void {
-  const message = e instanceof Error ? e.message : String(e);
+  const raw = e instanceof Error ? e.message : String(e);
+  // Close and other actions can meet a conversation only the workbench can move; say what to run.
+  const message = workbenchOnlyText(raw) ?? raw;
   for (const l of errorListeners) l(message);
 }

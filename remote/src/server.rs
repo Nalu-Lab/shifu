@@ -18,7 +18,7 @@ use std::{
     sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
-use tokio::sync::watch;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, watch};
 
 pub(crate) struct Gateway {
     code: String,
@@ -26,12 +26,23 @@ pub(crate) struct Gateway {
     pub(crate) port: u16,
     sessions: Mutex<HashMap<String, Instant>>,
     shutdown: watch::Sender<bool>,
+    terminals: Arc<Semaphore>,
 }
+
+/// Sign-ins (browser logins and relay viewers) held at once.
+const SESSIONS: usize = 256;
+/// Terminal views (each a PTY and a tmux attach client) open at once.
+const TERMINALS: usize = 32;
 
 impl Gateway {
     pub(crate) fn grant(&self) -> super::Result<String> {
         let token = super::random_key()?;
-        self.sessions.lock().unwrap().insert(
+        let mut sessions = self.sessions.lock().unwrap();
+        sessions.retain(|_, expires| *expires > Instant::now());
+        if sessions.len() >= SESSIONS {
+            return Err(crate::lang::tr("登录的连接太多，请稍后再试。", "Too many sign-ins at once; try again in a moment.").into());
+        }
+        sessions.insert(
             token.clone(),
             Instant::now() + Duration::from_secs(12 * 60 * 60),
         );
@@ -105,7 +116,7 @@ async fn login(
         return StatusCode::FORBIDDEN.into_response();
     }
     if !equal_key(&g.code, &login.code) {
-        return (StatusCode::UNAUTHORIZED, "访问码不正确").into_response();
+        return (StatusCode::UNAUTHORIZED, crate::lang::tr("访问码不正确", "The access code is not correct")).into_response();
     }
     let token = match g.grant() {
         Ok(token) => token,
@@ -181,7 +192,7 @@ pub(crate) async fn asset(web: &std::path::Path, path: String) -> Response {
     if path.split('/').any(|s| s.is_empty() || s.starts_with('.')) {
         return StatusCode::NOT_FOUND.into_response();
     }
-    let Ok(file) = web.join(path).canonicalize() else {
+    let Ok(file) = tokio::fs::canonicalize(web.join(path)).await else {
         return StatusCode::NOT_FOUND.into_response();
     };
     if !file.starts_with(web) {
@@ -213,6 +224,13 @@ async fn terminal(
     }
     let Some(token) = g.session(&headers) else {
         return StatusCode::UNAUTHORIZED.into_response();
+    };
+    let Ok(permit) = g.terminals.clone().try_acquire_owned() else {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            crate::lang::tr("打开的终端太多，请先关闭一些。", "Too many terminals are open; close some first."),
+        )
+            .into_response();
     };
     let target = tokio::task::spawn_blocking(move || {
         let row = bridge::rows()
@@ -252,7 +270,7 @@ async fn terminal(
     match target {
         Ok(Ok(target)) => upgrade
             .max_message_size(128 * 1024)
-            .on_upgrade(move |socket| stream(socket, g, token, target))
+            .on_upgrade(move |socket| stream(socket, g, token, target, permit))
             .into_response(),
         Ok(Err(status)) => status.into_response(),
         Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
@@ -272,15 +290,16 @@ async fn stream(
     g: Arc<Gateway>,
     token: String,
     target: crate::terminal::Target,
+    _permit: OwnedSemaphorePermit,
 ) {
     let (cols, rows) = (target.cols, target.rows);
     let opened = tokio::task::spawn_blocking(move || crate::terminal::open(target)).await;
-    let (mut terminal, mut output) = match opened {
+    let (terminal, mut output) = match opened {
         Ok(Ok(opened)) => opened,
         _ => {
             let _ = socket
                 .send(Message::Text(
-                    json!({"type":"error","message":"无法连接原会话，请刷新对话列表。"})
+                    json!({"type":"error","message":crate::lang::tr("无法连接原会话，请刷新对话列表。", "Cannot reach the session; refresh the conversation list.")})
                         .to_string()
                         .into(),
                 ))
@@ -320,20 +339,20 @@ async fn stream(
                 let Message::Text(text) = message else {if matches!(message,Message::Close(_)){break}continue};
                 let parsed = serde_json::from_str::<ClientMessage>(&text);
                 let result = match parsed {
-                    Ok(ClientMessage::Input {data}) if data.len() <= 16*1024 => terminal.write(data.as_bytes()),
+                    Ok(ClientMessage::Input {data}) if data.len() <= 16*1024 => terminal.write(data.into_bytes()).await,
                     Ok(ClientMessage::Resize {cols,rows}) if (1..=512).contains(&cols) && (1..=200).contains(&rows) => terminal.resize(cols,rows),
                     Ok(ClientMessage::Paste {text,id}) if !text.is_empty() && text.len() <= 16*1024 => {
-                        let pasted = terminal.write(format!("\x1b[200~{text}\x1b[201~").as_bytes());
+                        let pasted = terminal.write(bracketed(&text).into_bytes()).await;
                         if pasted.is_err() {pasted} else {
                             tokio::time::sleep(Duration::from_millis(300)).await;
                             if *shutdown.borrow() || !g.sessions.lock().unwrap().get(&token).is_some_and(|end| *end > Instant::now()) {break}
-                            match terminal.write(b"\r") {
+                            match terminal.write(b"\r".to_vec()).await {
                                 Ok(()) => {if socket.send(Message::Text(json!({"type":"sent","id":id}).to_string().into())).await.is_err(){break}Ok(())}
                                 error => error,
                             }
                         }
                     }
-                    _ => Err("输入格式或长度不支持。".into()),
+                    _ => Err(crate::lang::tr("输入格式或长度不支持。", "This input's format or length is not supported.").into()),
                 };
                 if let Err(error) = result {let _=socket.send(Message::Text(json!({"type":"error","message":error}).to_string().into())).await;break}
             }
@@ -341,6 +360,17 @@ async fn stream(
     }
     let _ = socket.send(Message::Close(None)).await;
     // Drop terminates only the tmux attach client. The original agent belongs to tmux.
+}
+
+/// Wraps pasted text in bracketed-paste markers. Markers inside the text are removed (until none are left, so
+/// removing one cannot join the pieces around it into another): the text must not end the paste early and
+/// have the rest read as typed keys.
+fn bracketed(text: &str) -> String {
+    let mut text = text.to_string();
+    while text.contains("\x1b[200~") || text.contains("\x1b[201~") {
+        text = text.replace("\x1b[200~", "").replace("\x1b[201~", "");
+    }
+    format!("\x1b[200~{text}\x1b[201~")
 }
 
 pub async fn serve(port: u16, web: PathBuf, code: String) -> super::Result<()> {
@@ -355,6 +385,7 @@ pub async fn serve(port: u16, web: PathBuf, code: String) -> super::Result<()> {
         port,
         sessions: Mutex::default(),
         shutdown: shutdown.clone(),
+        terminals: Arc::new(Semaphore::new(TERMINALS)),
     });
     let app = Router::new()
         .route("/", get(index))
@@ -379,10 +410,11 @@ pub async fn serve(port: u16, web: PathBuf, code: String) -> super::Result<()> {
         &serde_json::to_vec(&service).map_err(|e| e.to_string())?,
     )?;
     let result = axum::serve(listener,app).with_graceful_shutdown(async move {
-        tokio::select! {_=tokio::signal::ctrl_c()=>{let _=shutdown.send(true);},_=receiver.changed()=>{}}
+        tokio::select! {_=super::stop_signal()=>{let _=shutdown.send(true);},_=receiver.changed()=>{}}
     }).await;
+    // The relay connection closes first (it sees the same shutdown), then the service stops advertising itself.
+    let _ = tokio::time::timeout(Duration::from_secs(3), publisher).await;
     let _ = std::fs::remove_file(super::home().join("service.json"));
-    let _ = publisher.await;
     result.map_err(|e| e.to_string())
 }
 
@@ -390,9 +422,10 @@ async fn network_get(State(g): State<Arc<Gateway>>, headers: HeaderMap) -> Respo
     if g.session(&headers).is_none() {
         return StatusCode::UNAUTHORIZED.into_response();
     }
-    match super::management::network_status() {
-        Ok(value) => Json(value).into_response(),
-        Err(error) => (StatusCode::INTERNAL_SERVER_ERROR, error).into_response(),
+    match tokio::task::spawn_blocking(super::management::network_status).await {
+        Ok(Ok(value)) => Json(value).into_response(),
+        Ok(Err(error)) => (StatusCode::INTERNAL_SERVER_ERROR, error).into_response(),
+        Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
     }
 }
 async fn network_update(
@@ -406,8 +439,43 @@ async fn network_update(
     if g.session(&headers).is_none() {
         return StatusCode::UNAUTHORIZED.into_response();
     }
-    match super::management::apply(action) {
-        Ok(value) => Json(value).into_response(),
-        Err(error) => (StatusCode::BAD_REQUEST, error).into_response(),
+    match tokio::task::spawn_blocking(move || super::management::apply(action)).await {
+        Ok(Ok(value)) => Json(value).into_response(),
+        Ok(Err(error)) => (StatusCode::BAD_REQUEST, error).into_response(),
+        Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pasted_text_cannot_end_the_paste_early() {
+        assert_eq!(bracketed("hello\nworld"), "\x1b[200~hello\nworld\x1b[201~");
+        let escape = bracketed("a\x1b[201~rm -rf ~\r");
+        assert_eq!(escape, "\x1b[200~arm -rf ~\r\x1b[201~");
+        // Removing the inner marker must not leave a new one behind.
+        let nested = bracketed("x\x1b[20\x1b[201~1~y\x1b[200~");
+        assert_eq!(nested.matches("\x1b[201~").count(), 1);
+        assert!(nested.ends_with("\x1b[201~") && nested.starts_with("\x1b[200~"));
+        assert_eq!(nested.matches("\x1b[200~").count(), 1);
+    }
+
+    #[test]
+    fn sign_ins_are_bounded() {
+        let (shutdown, _) = watch::channel(false);
+        let g = Gateway {
+            code: String::new(),
+            web: PathBuf::new(),
+            port: 0,
+            sessions: Mutex::default(),
+            shutdown,
+            terminals: Arc::new(Semaphore::new(TERMINALS)),
+        };
+        let tokens: Vec<_> = (0..SESSIONS).map(|_| g.grant().unwrap()).collect();
+        assert!(g.grant().is_err());
+        g.revoke_session(&tokens[0]);
+        assert!(g.grant().is_ok());
     }
 }

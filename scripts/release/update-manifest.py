@@ -14,7 +14,10 @@
         --release release.json [--current feed-latest.json] [--force] --out feed.json
 
 The app (tauri.conf.json plugins.updater) reads FEED_URL. `feed` exits 3 without writing when the feed already
-offers a newer version than this release (publishing an older draft late must not move users back), unless --force.
+offers a newer release than this one (publishing an older draft late must not move users back), unless --force.
+Releases are ordered by their tags, preview number included (0.4.4-preview.1 < 0.4.4-preview.2 < 0.4.4 <
+0.4.10-preview.1): the manifest's "version" is only X.Y.Z, so the feed's current release is read from its package
+URL. The same tag again is allowed (to refresh its notes). Package URLs must be assets of REPO.
 Standard library only.
 """
 import argparse
@@ -24,8 +27,9 @@ import re
 import sys
 from datetime import datetime, timezone
 
+REPO = "Nalu-Lab/shifu"
 FEED_TAG = "update-feed-preview"
-FEED_URL = f"https://github.com/Nalu-Lab/shifu/releases/download/{FEED_TAG}/latest.json"
+FEED_URL = f"https://github.com/{REPO}/releases/download/{FEED_TAG}/latest.json"
 PLATFORM = "darwin-aarch64"
 
 
@@ -36,8 +40,27 @@ def version_of(tag):
     return m.group(1)
 
 
-def key(version):
-    return tuple(int(p) for p in version.split("."))
+TAG_RE = re.compile(r"remote-v(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.-]+))?$")
+ASSET_RE = re.compile(r"https://github\.com/([^/]+/[^/]+)/releases/download/([^/]+)/([^/]+)$")
+
+
+def tag_key(tag):
+    """Sort key of a release tag, semver precedence: remote-v0.4.4-preview.1 < -preview.2 < remote-v0.4.4."""
+    m = TAG_RE.match(tag)
+    if not m:
+        raise SystemExit(f"tag must look like remote-v1.2.3 or remote-v1.2.3-preview.N: {tag}")
+    core = tuple(int(m.group(i)) for i in (1, 2, 3))
+    if m.group(4) is None:
+        return core + (1, ())  # a final release sorts after its previews
+    # Numeric identifiers compare as numbers and sort before alphanumeric ones (semver 11.4).
+    ids = tuple((0, int(p), "") if p.isdigit() else (1, 0, p) for p in m.group(4).split("."))
+    return core + (0, ids)
+
+
+def tag_of_url(url):
+    """The release tag a package URL of REPO points into, or None."""
+    m = ASSET_RE.match(url or "")
+    return m.group(2) if m and m.group(1) == REPO else None
 
 
 def make(args):
@@ -65,11 +88,11 @@ def problems_of(manifest, tag, assets):
     url, signature = entry.get("url", ""), entry.get("signature", "")
     if not signature:
         found.append(f"no {PLATFORM} signature")
-    m = re.match(r"https://github\.com/[\w.-]+/[\w.-]+/releases/download/([^/]+)/([^/]+)$", url)
-    if not m or m.group(1) != tag:
-        found.append(f"package URL {url!r} is not an asset of {tag}")
-    elif m.group(2) not in assets:
-        found.append(f"{m.group(2)} is not attached to {tag}")
+    m = ASSET_RE.match(url)
+    if not m or m.group(1) != REPO or m.group(2) != tag:
+        found.append(f"package URL {url!r} is not an asset of {REPO} {tag}")
+    elif m.group(3) not in assets:
+        found.append(f"{m.group(3)} is not attached to {tag}")
     return found
 
 
@@ -99,11 +122,14 @@ def feed(args):
     found = problems_of(manifest, args.tag, assets)
     if found:
         raise SystemExit(f"{args.tag}: not putting it on the feed:\n  - " + "\n  - ".join(found))
-    if args.current and os.path.exists(args.current) and not args.force:
+    if args.current and not args.force:
+        # update-feed.yml passes --current only when the feed has a latest.json and it was downloaded: a missing
+        # file here is an error, not "no feed yet" (that would skip the downgrade check).
         with open(args.current, encoding="utf-8") as fh:
-            current = json.load(fh).get("version", "0.0.0")
-        if key(current) > key(manifest["version"]):
-            print(f"the feed offers {current}, newer than {manifest['version']}; left as it is (--force to replace)")
+            current = json.load(fh)
+        verdict = feed_verdict(current, args.tag)
+        if verdict:
+            print(verdict)
             return 3
     body = (release.get("body") or "").strip()
     if body:
@@ -113,6 +139,17 @@ def feed(args):
     write(args.out, manifest)
     print(f"feed: {manifest['version']} from {args.tag}")
     return 0
+
+
+def feed_verdict(current, tag):
+    """Why the feed's current manifest must not be replaced by release `tag`, or None when it may be."""
+    url = (current.get("platforms", {}).get(PLATFORM) or {}).get("url", "")
+    current_tag = tag_of_url(url)
+    if current_tag is None or not TAG_RE.match(current_tag):
+        return f"the feed's package URL {url!r} names no {REPO} release; left as it is (--force to replace)"
+    if tag_key(current_tag) > tag_key(tag):
+        return f"the feed offers {current_tag}, newer than {tag}; left as it is (--force to replace)"
+    return None
 
 
 def write(path, manifest):

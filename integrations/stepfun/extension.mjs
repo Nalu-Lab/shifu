@@ -1,5 +1,12 @@
-import { execFile } from "node:child_process";
+// Shifu's StepFun provider and status extension for its isolated Pi runtime. `shifu stepfun` writes this file
+// under SHIFU_HOME/stepfun at every start; edits here are overwritten. The status part behaves like Pi's own
+// (integrations/pi/shifu-status.mjs): it only reports to `shifu hook stepfun <event>` while running as a Shifu
+// agent, and only from the outermost session.
+import { spawn } from "node:child_process";
 import { readFileSync } from "node:fs";
+
+const HOOK_TIMEOUT = 5000;
+const KILL_GRACE = 2000;
 
 export default function (pi) {
   const catalog = JSON.parse(readFileSync(new URL("./catalog.json", import.meta.url), "utf8"));
@@ -15,28 +22,55 @@ export default function (pi) {
     })),
   });
 
-  function hook(event, ctx, lastMessage) {
-    if (!process.env.SHIFU_ID || !process.env.SHIFU_STEPFUN_BIN) return Promise.resolve();
-    const input = JSON.stringify({
-      session_id: ctx.sessionManager.getSessionFile(),
-      ...(lastMessage ? { last_assistant_message: lastMessage } : {}),
-    });
+  // A StepFun session started from inside this agent (its bash tool) inherits SHIFU_ID; only the outermost one
+  // reports, so a nested one cannot replace this agent's status or session.
+  const shifu = process.env.SHIFU_STEPFUN_BIN;
+  const owner = process.env.SHIFU_STATUS_OWNER;
+  if (!process.env.SHIFU_ID || !shifu || (owner && owner !== String(process.pid))) return;
+  process.env.SHIFU_STATUS_OWNER = String(process.pid);
+
+  // A hook gets HOOK_TIMEOUT, then SIGTERM, then SIGKILL after KILL_GRACE; the queue moves on regardless.
+  // Failures stay silent: anything written here would land in Pi's terminal UI.
+  function send(event, input) {
     return new Promise((resolve) => {
-      const child = execFile(process.env.SHIFU_STEPFUN_BIN, ["hook", "stepfun", event],
-        { timeout: 5000 }, (error) => {
-          if (error) console.error("Shifu: StepFun 状态回传失败");
-          resolve();
-        });
+      let child;
+      try {
+        child = spawn(shifu, ["hook", "stepfun", event], { stdio: ["pipe", "ignore", "ignore"] });
+      } catch {
+        return resolve();
+      }
+      let kill;
+      const finish = () => { clearTimeout(term); clearTimeout(kill); resolve(); };
+      const term = setTimeout(() => {
+        try { child.kill("SIGTERM"); } catch {}
+        kill = setTimeout(() => { try { child.kill("SIGKILL"); } catch {} finish(); }, KILL_GRACE);
+      }, HOOK_TIMEOUT);
+      child.on("error", finish);
+      child.on("exit", finish);
       child.stdin.on("error", () => {}); // The hook may exit before it needs stdin when the agent was removed.
-      child.stdin.end(input);
+      child.stdin.end(JSON.stringify(input));
     });
   }
-  pi.on("session_start", (_event, ctx) => hook("SessionStart", ctx));
+  // Hooks are separate processes: one at a time keeps the order Pi emitted.
+  let queue = Promise.resolve();
+  function hook(event, ctx, extra = {}) {
+    const input = { session_id: ctx.sessionManager.getSessionFile(), ...extra };
+    queue = queue.then(() => send(event, input));
+    return queue;
+  }
+
+  // Why the session started (Pi's `reason`: startup, reload, new, resume, fork), passed on as `source`: a session
+  // picked with /resume or forked has history to reopen even before the next prompt (#315).
+  pi.on("session_start", (event, ctx) => hook("SessionStart", ctx, typeof event?.reason === "string" ? { source: event.reason } : {}));
   pi.on("agent_start", (_event, ctx) => hook("UserPromptSubmit", ctx));
   pi.on("agent_end", (event, ctx) => {
-    const last = [...event.messages].reverse().find((m) => m.role === "assistant");
-    const text = last?.content.filter((c) => c.type === "text").map((c) => c.text).join("\n");
-    return hook("Stop", ctx, text);
+    const messages = Array.isArray(event?.messages) ? event.messages : [];
+    const last = [...messages].reverse().find((m) => m?.role === "assistant");
+    const content = Array.isArray(last?.content) ? last.content : typeof last?.content === "string" ? [{ type: "text", text: last.content }] : [];
+    const text = content.filter((c) => c?.type === "text" && typeof c.text === "string").map((c) => c.text).join("\n")
+      || (last?.errorMessage ? `Error: ${last.errorMessage}` : "");
+    return hook("Stop", ctx, text ? { last_assistant_message: text } : {});
   });
-  pi.on("session_shutdown", (_event, ctx) => hook("SessionEnd", ctx));
+  // /new, /resume and /fork end this session and start another (session_start follows); only quitting is an end.
+  pi.on("session_shutdown", (event, ctx) => (!event?.reason || event.reason === "quit") ? hook("SessionEnd", ctx) : undefined);
 }

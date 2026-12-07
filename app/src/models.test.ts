@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { AGENTS, specOf, defaultKind, effortsFor, installUrl, isInstalled, mergeCatalog, splitAgents, validPick, type ModelInfo } from "./models";
+import { AGENTS, specOf, defaultKind, effortsFor, installUrl, isInstalled, mergeCatalog, splitAgents, usableKind, validPick, type ModelInfo } from "./models";
 import type { CliReport } from "./api";
 import { markFor } from "./vendoricons";
 
@@ -91,10 +91,36 @@ describe("installed agents", () => {
     expect(installed.find((a) => a.kind === "mybot")?.name).toBe("My Bot");
     expect(defaultKind({ ...r, agents: r.agents.map((a) => (a.kind === "codex" ? { ...a, path: null } : a)) }, "claude")).toBe("aider");
     expect(markFor("aider")).toBe("plain");
+    expect(markFor("minimax-code")).toBe("minimax-code");
     expect(markFor("codex")).toBe("codex");
   });
 
   it("an agent the report does not list is not hidden", () => {
     expect(isInstalled({ agents: [], tmux: null, shell_read: false }, "claude")).toBe(true);
+  });
+
+  it("a remembered custom agent whose agents.json entry is gone is not offered or kept as the default", () => {
+    const base = report(["codex"]);
+    const mybot = { kind: "mybot", name: "My Bot", path: "/opt/mybot", install_url: "", source: "agents.json", hooks: "none", extra: true };
+    const withBot: CliReport = { ...base, agents: [...base.agents, mybot] };
+    expect(defaultKind(withBot, "mybot")).toBe("mybot");
+    // Removed or renamed in agents.json: the report no longer lists it, and the backend would refuse it.
+    expect(isInstalled(base, "mybot")).toBe(false);
+    expect(defaultKind(base, "mybot")).toBe("codex");
+    expect(defaultKind(report([]), "mybot")).toBe("terminal");
+    // Before the first report nothing is judged.
+    expect(defaultKind(null, "mybot")).toBe("mybot");
+  });
+
+  it("a pinned role or bot asks again when its saved agent is gone", () => {
+    const base = report(["codex"]);
+    const mybot = { kind: "mybot", name: "My Bot", path: "/opt/mybot", install_url: "", source: "agents.json", hooks: "none", extra: true };
+    expect(usableKind({ ...base, agents: [...base.agents, mybot] }, "mybot")).toBe("mybot");
+    expect(usableKind(base, "mybot")).toBeNull();
+    expect(usableKind(base, "claude")).toBeNull();
+    expect(usableKind(base, "codex")).toBe("codex");
+    expect(usableKind(base, "terminal")).toBe("terminal");
+    expect(usableKind(base, null)).toBeNull();
+    expect(usableKind(null, "mybot")).toBe("mybot");
   });
 });

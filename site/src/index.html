@@ -119,8 +119,8 @@
       </a>
     </div>
     <p class="hero-note">
-      <span data-l="zh">仅支持 Apple Silicon · 早期预览版 · 未经 Apple 公证</span>
-      <span data-l="en">Apple Silicon only · Early preview · Not notarized · The app window is in Chinese for now</span>
+      <span data-l="zh">仅支持 Apple Silicon · 早期预览版 · 经 Apple 公证</span>
+      <span data-l="en">Apple Silicon only · Early preview · Notarized by Apple</span>
     </p>
     <!-- Release-specific: generated from RELEASE["permission"] in tools/build.py, checked against docs/INSTALL*.md. -->
     <p class="hero-note hero-perm" id="hero-permission"><span class="dot dot-amber" aria-hidden="true"></span><span>{{HERO_PERMISSION}}</span></p>
@@ -324,8 +324,8 @@
       <span data-l="en">“Full” means the sidebar shows running, waiting for approval, asking you and done, which feed “waiting for you” and notifications; “Partial” agents never show waiting for approval, and Shifu cannot tell when a “Terminal only” agent stops for you.</span>
     </p>
     <p class="agents-note">
-      <span data-l="zh">每个 Agent 怎么接入，见 <a href="https://github.com/Nalu-Lab/shifu/blob/main/docs/AGENTS.md">Agent 描述表</a>。opencode 和 Pi 用的是中性字母标记；其余图标为各家标记（单色），归各自公司所有。</span>
-      <span data-l="en">How each agent is wired in: <a href="https://github.com/Nalu-Lab/shifu/blob/main/docs/AGENTS.md">the agent table</a> (Chinese). opencode and Pi are shown with neutral letter marks; the other marks belong to their owners.</span>
+      <span data-l="zh">每个 Agent 怎么接入，见 <a href="https://github.com/Nalu-Lab/shifu/blob/main/docs/AGENTS.zh-CN.md">Agent 描述表</a>。opencode 和 Pi 用的是中性字母标记；其余图标为各家标记（单色），归各自公司所有。</span>
+      <span data-l="en">How each agent is wired in: <a href="https://github.com/Nalu-Lab/shifu/blob/main/docs/AGENTS.md">the agent table</a>. opencode and Pi are shown with neutral letter marks; the other marks belong to their owners.</span>
     </p>
   </div>
 </section>
@@ -388,8 +388,8 @@
     </p>
     <p class="requirements">
       <b><span data-l="zh">安装要求</span><span data-l="en">Requirements</span></b>
-      <span data-l="zh">Apple Silicon Mac · tmux · 至少一个已安装并登录的编程 Agent</span>
-      <span data-l="en">Apple Silicon Mac · tmux · at least one installed, signed-in coding agent</span>
+      <span data-l="zh">Apple Silicon Mac · 一个编程 Agent（多数能在第一屏安装；Claude 和 Codex 能在第一屏登录；其他 Agent 按各自的设置来，<a href="https://github.com/Nalu-Lab/shifu/blob/main/docs/STEPFUN.md">StepFun</a> 和 <a href="https://github.com/Nalu-Lab/shifu/blob/main/docs/QWEN.md">Qwen</a> 要先有 API 密钥；tmux 已随 App 带）</span>
+      <span data-l="en">Apple Silicon Mac · a coding agent (most agents install from the first screen; Claude and Codex can sign in from the first screen; other agents follow their own setup, and <a href="https://github.com/Nalu-Lab/shifu/blob/main/docs/STEPFUN.md#english">StepFun</a> and <a href="https://github.com/Nalu-Lab/shifu/blob/main/docs/QWEN.md#english">Qwen</a> need an API key first; tmux comes with the app)</span>
     </p>
 
     <!-- Release-specific warnings first, above both routes. -->
@@ -398,10 +398,10 @@
       <ul>
         <li class="permission-release"><b>{{HERO_PERMISSION}}</b></li>
         <li class="permission-note">{{PERMISSION_NOTE}}</li>
-        <li><span data-l="zh"><b>未经 Apple 公证。</b>App 用 Shifu 自己的固定证书签名。若被 macOS 拦下，确认来源后在「系统设置 → 隐私与安全性」里按提示放行。</span><span data-l="en"><b>Not notarized.</b> The app is signed with Shifu's own fixed certificate. If macOS blocks it, confirm the source and allow it under System Settings → Privacy &amp; Security.</span></li>
+        <li><span data-l="zh"><b>经 Apple 公证。</b>App 用 Apple 开发者证书签名，首次打开时 macOS 只问一次。</span><span data-l="en"><b>Notarized by Apple.</b> The app is signed with Apple's Developer ID; macOS asks once on first open.</span></li>
         <li><span data-l="zh"><b>只支持 Apple Silicon。</b>Intel、Linux、Windows 都没试过，没有对应的包。</span><span data-l="en"><b>Apple Silicon only.</b> Intel, Linux and Windows are untried and have no package.</span></li>
         <li><span data-l="zh"><b>Codex 首次启动</b>会让你检查 Shifu 传入的 hooks，读过再决定是否信任。</span><span data-l="en"><b>On first Codex launch</b> you are asked to review the hooks Shifu passes; read them before trusting.</span></li>
-        <li><span data-l="zh"><b>窗口界面目前大多是中文。</b>菜单栏、第一次打开的引导和新建任务窗口跟随系统语言。</span><span data-l="en"><b>Most of the window UI is in Chinese for now.</b> The menu bar, the first-run screen and the new-task form follow the system language.</span></li>
+        <li><span data-l="zh"><b>界面跟随系统语言。</b>中文系统上是中文，其他语言的系统上是英文。</span><span data-l="en"><b>The window follows your system language:</b> Chinese on a Chinese Mac, English otherwise.</span></li>
       </ul>
     </aside>
 
@@ -431,8 +431,8 @@
       <article class="route" aria-labelledby="route-manual-title">
         <h3 id="route-manual-title"><span data-l="zh">手动安装</span><span data-l="en">Manual installation</span></h3>
         <p>
-          <span data-l="zh">自己下载安装包、核对校验值，再把 App 放到 <code>~/Applications</code>；App 自带配套的 <code>shifu</code> 命令行，要在终端里用时再另装。</span>
-          <span data-l="en">Download the package, verify its checksum and move the app to <code>~/Applications</code>. It carries its matching <code>shifu</code> CLI; install it separately only to use it in a terminal.</span>
+          <span data-l="zh">下载并核对安装包，把 App 拷贝到 <code>~/Applications</code>（没有就先建这个文件夹），打开后勾选项目点「开始」。</span>
+          <span data-l="en">Download and verify the package, copy the app to <code>~/Applications</code> (create the folder if needed), open it, tick your projects and press Start.</span>
         </p>
         <div class="route-actions">
           <!-- Opens the release in a new tab; main.js also opens the steps below. -->
@@ -446,8 +446,8 @@
           <summary><span data-l="zh">安装步骤</span><span data-l="en">Installation steps</span></summary>
           {{INSTALL_STEPS}}
           <p class="after-install">
-            <span data-l="zh">PATH 设置只对当前终端生效；新终端可用 <code>"$HOME/.cargo/bin/shifu"</code>，或把该目录加进 shell 配置。</span>
-            <span data-l="en">The PATH setting only affects the current terminal; in a new one use <code>"$HOME/.cargo/bin/shifu"</code> or add the folder to your shell config.</span>
+            <span data-l="zh">App 自带配套的 <code>shifu</code> 命令行；要在终端里用，见<a href="https://github.com/Nalu-Lab/shifu/blob/main/{{INSTALL_DOC}}">安装说明</a>里的「在终端里用 shifu（可选）」。</span>
+            <span data-l="en">The app carries its matching <code>shifu</code> CLI; to use it in a terminal, see “Use shifu in a terminal (optional)” in the <a href="https://github.com/Nalu-Lab/shifu/blob/main/{{INSTALL_DOC}}">install guide</a>.</span>
           </p>
         </details>
       </article>
@@ -577,8 +577,8 @@
       <details>
         <summary><span data-l="zh">远程访问需要什么？</span><span data-l="en">What does remote access need?</span></summary>
         <div class="a">
-          <span data-l="zh">连另一台 Mac：两边都装 Shifu，再准备一个两边都能访问的 HTTPS 中继（可用仓库里的 Docker 配置自建），然后配对。连手机：在电脑上装本机服务，再用 Tailscale 等私有网络从手机打开。都不提供公共托管服务。<a href="https://github.com/Nalu-Lab/shifu/blob/main/docs/REMOTE-RELAY.md">远程设置</a> · <a href="https://github.com/Nalu-Lab/shifu/blob/main/docs/REMOTE.md">手机连接</a></span>
-          <span data-l="en">Another Mac: install Shifu on both, run an HTTPS relay both can reach (the repo has a Docker setup), then pair them. A phone: install the local service on the Mac and open it over a private network such as Tailscale. No hosted service is provided. <a href="https://github.com/Nalu-Lab/shifu/blob/main/docs/REMOTE-RELAY.en.md">Remote setup</a> · <a href="https://github.com/Nalu-Lab/shifu/blob/main/docs/REMOTE.md">Phone access</a> (Chinese)</span>
+          <span data-l="zh">连另一台 Mac：两边都装 Shifu，再准备一个两边都能访问的 HTTPS 中继（可用仓库里的 Docker 配置自建），然后配对。连手机：在电脑上装本机服务，再用 Tailscale 等私有网络从手机打开。都不提供公共托管服务。<a href="https://github.com/Nalu-Lab/shifu/blob/main/docs/REMOTE-RELAY.zh-CN.md">远程设置</a> · <a href="https://github.com/Nalu-Lab/shifu/blob/main/docs/REMOTE.md">手机连接</a></span>
+          <span data-l="en">Another Mac: install Shifu on both, run an HTTPS relay both can reach (the repo has a Docker setup), then pair them. A phone: install the local service on the Mac and open it over a private network such as Tailscale. No hosted service is provided. <a href="https://github.com/Nalu-Lab/shifu/blob/main/docs/REMOTE-RELAY.md">Remote setup</a> · <a href="https://github.com/Nalu-Lab/shifu/blob/main/docs/REMOTE.md">Phone access</a> (Chinese)</span>
         </div>
       </details>
       <details>

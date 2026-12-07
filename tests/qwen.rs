@@ -1,3 +1,5 @@
+mod common;
+
 use shifu::agent::Kind;
 use shifu::launch::{Permissions, agent_command, model_flags, resume_command};
 use serde_json::{Value, json};
@@ -20,12 +22,10 @@ fn launch_and_resume_pin_the_qwen_conversation_and_chosen_model() {
 
 #[test]
 fn launcher_supplies_only_environment_credentials_and_its_isolated_settings() {
-    use std::os::unix::fs::PermissionsExt;
     let root = std::env::temp_dir().join(format!("shifu-qwen-launch-{}", std::process::id()));
     fs::create_dir_all(&root).unwrap();
     let fake = root.join("fake-qwen");
-    fs::write(&fake, "#!/usr/bin/env python3\nimport json,os,sys\nprint(json.dumps({'args':sys.argv[1:],'home':os.environ['QWEN_HOME'],'runtime':os.environ['QWEN_RUNTIME_DIR'],'settings':os.environ['QWEN_CODE_SYSTEM_SETTINGS_PATH'],'base':os.environ['OPENAI_BASE_URL'],'has_key':bool(os.environ.get('DASHSCOPE_API_KEY'))}))\n").unwrap();
-    fs::set_permissions(&fake, fs::Permissions::from_mode(0o700)).unwrap();
+    common::write_script_mode(&fake, "#!/usr/bin/env python3\nimport json,os,sys\nprint(json.dumps({'args':sys.argv[1:],'home':os.environ['QWEN_HOME'],'runtime':os.environ['QWEN_RUNTIME_DIR'],'settings':os.environ['QWEN_CODE_SYSTEM_SETTINGS_PATH'],'base':os.environ['OPENAI_BASE_URL'],'has_key':bool(os.environ.get('DASHSCOPE_API_KEY'))}))\n", 0o700);
     let run = |args: &[&str]| Command::new(env!("CARGO_BIN_EXE_shifu")).arg("qwen").args(args)
         .env("SHIFU_HOME", &root).env("SHIFU_QWEN_BIN", &fake)
         .env("DASHSCOPE_API_KEY", "synthetic-credential-do-not-persist").output().unwrap();
@@ -98,10 +98,8 @@ fn generated_hooks_track_lifecycle_without_modifying_another_agent_kind() {
 }
 
 fn fake_qwen(root: &std::path::Path) -> std::path::PathBuf {
-    use std::os::unix::fs::PermissionsExt;
     let fake = root.join("fake-qwen");
-    fs::write(&fake, "#!/usr/bin/env python3\nimport json,os,sys\nprint(json.dumps({'args':sys.argv[1:],'has_key':bool(os.environ.get('DASHSCOPE_API_KEY'))}))\n").unwrap();
-    fs::set_permissions(&fake, fs::Permissions::from_mode(0o700)).unwrap();
+    common::write_script_mode(&fake, "#!/usr/bin/env python3\nimport json,os,sys\nprint(json.dumps({'args':sys.argv[1:],'has_key':bool(os.environ.get('DASHSCOPE_API_KEY'))}))\n", 0o700);
     fake
 }
 
@@ -124,12 +122,10 @@ fn env_file_supplies_the_key_when_the_environment_has_none() {
 
 #[test]
 fn without_env_or_file_the_launcher_falls_back_to_hk() {
-    use std::os::unix::fs::PermissionsExt;
     let root = std::env::temp_dir().join(format!("shifu-qwen-hk-{}", std::process::id()));
     fs::create_dir_all(root.join(".local/bin")).unwrap();
     let vault = root.join(".local/bin/hk");
-    fs::write(&vault, "#!/bin/sh\necho hk-fallback \"$@\"\n").unwrap();
-    fs::set_permissions(&vault, fs::Permissions::from_mode(0o700)).unwrap();
+    common::write_script_mode(&vault, "#!/bin/sh\necho hk-fallback \"$@\"\n", 0o700);
     let fake = fake_qwen(&root);
     let output = Command::new(env!("CARGO_BIN_EXE_shifu")).arg("qwen")
         .env("SHIFU_HOME", &root).env("SHIFU_QWEN_BIN", &fake).env("HOME", &root)

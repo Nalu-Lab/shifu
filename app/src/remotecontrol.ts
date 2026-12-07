@@ -1,7 +1,8 @@
 import { Terminal } from "@xterm/xterm";
 import { FitAddon } from "@xterm/addon-fit";
 import { RemoteChannel, parsePairLink, type Credential, type RelayTarget, type TerminalSocket } from "../remote/channel";
-import { remoteMacsLoad, remoteMacsSave, remoteMacsForget } from "./api";
+import { remoteMacsLoad, remoteMacsSave, remoteMacsForget, type RemoteMac } from "./api";
+import { pairingName } from "./remotenames";
 import { present, closeNewPopover } from "./newpopover";
 import { specOf } from "./models";
 import { markFor, vendorIcon } from "./vendoricons";
@@ -206,7 +207,9 @@ class RemoteView {
     ws.onmessage = event => {
       if (this.socket !== ws) return;
       if (event.data instanceof ArrayBuffer) {this.term.write(new Uint8Array(event.data)); return;}
-      const message = JSON.parse(event.data);
+      let message;
+      try {message = JSON.parse(event.data);} catch {return;}
+      if (!message || typeof message !== "object") return;
       if (message.type === "ready") {
         this.empty.hidden = true;
         this.term.reset(); this.term.resize(message.cols, message.rows); this.ready = true; this.resize(); this.controls();
@@ -378,8 +381,9 @@ export function showRemoteController(anchor: HTMLElement, hostSettings: () => vo
     if (active && !active.close()) return;
     address.value = ""; closeNewPopover(); active = new RemoteView(label, target, credential, temporary, online, anchor);
   };
+  let known: RemoteMac[] = [];
   const load = async () => {
-    const macs = await remoteMacsLoad(); saved.replaceChildren();
+    const macs = await remoteMacsLoad(); known = macs; saved.replaceChildren();
     for (const mac of macs) {
       const row = document.createElement("div"); row.className = "remote-device";
       const enter = button(mac.name); enter.classList.add("remote-control-enter"); enter.onclick = () => open(mac.name, mac, mac.credential, false);
@@ -394,7 +398,7 @@ export function showRemoteController(anchor: HTMLElement, hostSettings: () => vo
   };
   form.onsubmit = e => {
     e.preventDefault();
-    try {const {target, credential} = parsePairLink(address.value.trim()); open(name.value.trim() || tr("远程 Mac", "Remote Mac"), target, credential, true);}
+    try {const {target, credential} = parsePairLink(address.value.trim()); open(pairingName(name.value, tr("远程 Mac", "Remote Mac"), known, target), target, credential, true);}
     catch (e) {showError(e);}
   };
   position(); void load().catch(showError);

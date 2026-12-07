@@ -1,9 +1,9 @@
 //! One agent = one tmux session on the app's own socket. Creating, resuming and ending them.
 
 use crate::app_statusline as statusline;
-use crate::agent::{self, Agent, Kind, Res, make_name, now_secs};
+use crate::agent::{self, Agent, Kind, Res, now_secs};
 use crate::commands::write_claude_hooks;
-use crate::launch::{agent_command, model_flags, resume_command};
+use crate::launch::{agent_command, agent_command_with, model_flags, resume_command};
 use crate::menu::record_recent;
 use crate::status::Status;
 use crate::tmux::{Tmux, run_command};
@@ -51,6 +51,21 @@ impl FileStamp {
         Ok(Self { device: m.dev(), inode: m.ino(), size: m.len(),
             modified: (m.mtime(), m.mtime_nsec()), changed: (m.ctime(), m.ctime_nsec()) })
     }
+
+    /// Whether a change made after this stamp was read could leave it as it is. File systems stamp with a clock
+    /// that may be coarse (Linux updates a folder's times every few milliseconds, some file systems every second or
+    /// two), so a change in the same tick as the last one keeps the same time; one well after it cannot.
+    pub fn may_hide_changes(&self, now: std::time::SystemTime) -> bool {
+        const CLOCK_TICK: std::time::Duration = std::time::Duration::from_secs(2);
+        let (secs, nanos) = self.modified;
+        let Ok(secs) = u64::try_from(secs) else { return false };
+        let modified = std::time::UNIX_EPOCH + std::time::Duration::new(secs, nanos.clamp(0, 999_999_999) as u32);
+        match now.duration_since(modified) {
+            Ok(age) => age < CLOCK_TICK,
+            // Stamped ahead of this clock: a change now gets an earlier time, unless it is within the same tick.
+            Err(ahead) => ahead.duration() < CLOCK_TICK,
+        }
+    }
 }
 
 fn open_regular_file(path: &Path) -> std::io::Result<(std::fs::File, u64)> {
@@ -81,8 +96,24 @@ pub(crate) fn read_bounded_record(path: &Path, limit: usize, too_large: &'static
     Ok(bytes)
 }
 
-/// Publish one complete version, even when multiple threads save in the same directory.
+/// Publish one complete version, even when multiple threads save in the same directory. A reader sees the old
+/// file or the new one, never part of one. An existing file keeps its mode.
 pub fn write_atomic(dest: &Path, text: &str) -> Result<(), String> {
+    write_atomic_mode(dest, text, None, false)
+}
+
+/// `write_atomic` for a file only its owner may read (credentials): the new version is `0600` from its first byte,
+/// whatever mode the old one had.
+pub fn write_atomic_private(dest: &Path, text: &str) -> Result<(), String> {
+    write_atomic_mode(dest, text, Some(0o600), false)
+}
+
+/// Sync the private record and its directory before acknowledging a durable decision.
+pub(crate) fn write_durable_private(dest: &Path, text: &str) -> Result<(), String> {
+    write_atomic_mode(dest, text, Some(0o600), true)
+}
+
+fn write_atomic_mode(dest: &Path, text: &str, forced: Option<u32>, durable: bool) -> Result<(), String> {
     use std::fs::{self, OpenOptions, Permissions};
     use std::io::{ErrorKind, Write};
     use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
@@ -91,6 +122,7 @@ pub fn write_atomic(dest: &Path, text: &str) -> Result<(), String> {
     static NEXT_TEMP: AtomicU64 = AtomicU64::new(0);
     let parent = dest.parent().ok_or_else(|| format!("missing parent for {}", dest.display()))?;
     let mode = match dest.symlink_metadata() {
+        _ if forced.is_some() => forced,
         Ok(meta) if meta.is_file() => Some(meta.permissions().mode() & 0o777),
         Ok(_) => None,
         Err(e) if e.kind() == ErrorKind::NotFound => None,
@@ -115,13 +147,54 @@ pub fn write_atomic(dest: &Path, text: &str) -> Result<(), String> {
         if let Some(mode) = mode {
             file.set_permissions(Permissions::from_mode(mode))?;
         }
+        if durable { file.sync_all()?; }
         drop(file);
-        fs::rename(&tmp, dest)
+        fs::rename(&tmp, dest)?;
+        if durable { fs::File::open(parent)?.sync_all()?; }
+        Ok::<(), std::io::Error>(())
     })();
     if result.is_err() {
         let _ = fs::remove_file(&tmp);
     }
     result.map_err(|e| format!("save {} failed: {e}", dest.display()))
+}
+
+/// The desktop app's tmux server: `shifu-app`, or a `shifu-app-…` one an app was pointed at for development or
+/// tests. A conversation there lives in a session of its own name; the terminal workbench's layout (one `shifu`
+/// session, a sidebar pane in every window) is for the workbench's own server.
+pub fn app_socket(socket: &str) -> bool {
+    socket == "shifu-app" || socket.starts_with("shifu-app-")
+}
+
+/// Marks the app's server (`conf_text`, and again at every launch for a server an older app started), so a CLI
+/// pointed at it under another name (`SHIFU_APP_SOCKET`) knows it too.
+const APP_MARK: &str = "@shifu_app";
+
+/// Whether `tmux` is the desktop app's server: by its name (`app_socket`), the app's own socket setting, or the mark
+/// the app leaves on it.
+pub fn is_app_server(tmux: &Tmux) -> bool {
+    app_socket(&tmux.socket)
+        || std::env::var("SHIFU_APP_SOCKET").is_ok_and(|s| s == tmux.socket)
+        || tmux.run(["show-options", "-gqv", APP_MARK]).is_ok_and(|v| v.trim() == "1")
+}
+
+/// The app's settings as a CLI started inside it sees them (`SHIFU_HOME`, `SHIFU_SOCKET`, `SHIFU_APP_SHIFU`).
+pub fn cli_config() -> Config {
+    let var = |k: &str| std::env::var(k).ok().filter(|v| !v.is_empty());
+    let user_home = var("HOME").unwrap_or_default();
+    Config {
+        home: var("SHIFU_HOME").map(Into::into).unwrap_or_else(|| Path::new(&user_home).join(".shifu/app")),
+        socket: var("SHIFU_SOCKET").unwrap_or_else(|| "shifu-app".into()),
+        // This CLI itself runs, so it stands in for the app's bundled copy when nothing is set.
+        shifu_bin: crate::clis::resolve_shifu(
+            var("SHIFU_APP_SHIFU").as_deref(),
+            std::env::current_exe().ok().as_deref(),
+            &user_home,
+            &var("PATH").unwrap_or_default(),
+        )
+        .unwrap_or_else(|| "shifu".into()),
+        user_statusline: statusline::user_command_from_file(&Path::new(&user_home).join(".claude/settings.json")),
+    }
 }
 
 /// Size of a freshly created session; the first attached terminal resizes it.
@@ -141,6 +214,12 @@ pub fn exact_target(agent_name: &str) -> String {
 /// Resolve the named conversation and its active pane together. For a missing target,
 /// tmux display-message can succeed with empty output; attaching to "" picks another session.
 pub fn attachment_target(tmux: &Tmux, agent: &Agent) -> Res<(String, String)> {
+    match reclaim_moved(tmux, agent) {
+        // Only the workbench can move this one: say how, instead of "can't find session".
+        Err(e) if e.starts_with(WORKBENCH_ONLY) => return Err(e),
+        Err(e) => eprintln!("shifu-app: could not give {} its own session back: {e}", agent.name),
+        Ok(_) => {}
+    }
     let target = format!("{}:", exact_target(&agent.name));
     let actual = tmux.run(["display-message", "-p", "-t", &target, "#{session_id} #{pane_id}"])?;
     let (session, pane) = actual.trim().split_once(' ').ok_or("会话还未接回")?;
@@ -150,10 +229,157 @@ pub fn attachment_target(tmux: &Tmux, agent: &Agent) -> Res<(String, String)> {
     Ok((session.to_string(), pane.to_string()))
 }
 
+/// A conversation whose own session is gone while its pane still runs elsewhere on the server: the terminal
+/// workbench's `shifu` session, where `shifu new` used to put conversations it started on the app's server (and where
+/// the workbench's split actions move panes). The app opens a conversation by its session name, so such a pane could
+/// not be opened ("can't find session"). The pane moves into a session of its name again, and a workbench sidebar
+/// left alone in its old window goes. Returns whether it moved one.
+pub fn reclaim_moved(tmux: &Tmux, agent: &Agent) -> Res<bool> {
+    if agent.pane_id.is_none() || !plain_name(&agent.name) || tmux.run(["has-session", "-t", &exact_target(&agent.name)]).is_ok() {
+        return Ok(false);
+    }
+    let _starting = tmux.start_lock()?;
+    let Some(current) = agent::load(&agent.name)? else { return Ok(false) };
+    if current.pane_id != agent.pane_id {
+        return Ok(false);
+    }
+    reclaim_locked(tmux, &current)
+}
+
+/// Only a name `agent::is_safe_name` accepts goes into the tmux format and command below.
+fn plain_name(name: &str) -> bool {
+    agent::is_safe_name(name)
+}
+
+/// `reclaim_moved` for a caller holding `Tmux::start_lock` (launches, Resume and Close hold it too), with `record`
+/// read under that lock: after a tmux restart a launch clears pane ids the new server may reuse (`forget_lost_panes`),
+/// so the id is current. The pane must be in the workbench's session and claimed by no other record; that check and
+/// the move are one tmux command, so nothing moves it in between.
+fn reclaim_locked(tmux: &Tmux, record: &Agent) -> Res<bool> {
+    let name = &record.name;
+    let own = exact_target(name);
+    let Some(pane) = record.pane_id.clone() else { return Ok(false) };
+    if !plain_name(name) || tmux.run(["has-session", "-t", &own]).is_ok() {
+        return Ok(false);
+    }
+    if agent::list().0.iter().filter(|a| a.pane_id.as_deref() == Some(pane.as_str())).count() != 1 {
+        return Ok(false);
+    }
+    let Ok(found) = tmux.run(["display-message", "-p", "-t", &pane, "#{pane_dead} #{window_id} #{session_name}"]) else {
+        return Ok(false);
+    };
+    let [dead, old_window, session] = found.trim().splitn(3, ' ').collect::<Vec<_>>()[..] else { return Ok(false) };
+    if dead != "0" || session != crate::tmux::SESSION {
+        return Ok(false);
+    }
+    match owns(tmux, &pane, record) {
+        Owner::Yes => {}
+        Owner::No => return Ok(false),
+        Owner::Unconfirmed => {
+            let detail = serde_json::json!({ "name": name, "socket": tmux.socket, "tmux": tmux.bin().to_string_lossy() });
+            return Err(format!("{WORKBENCH_ONLY}{detail}"));
+        }
+    }
+    let old_window = old_window.to_string();
+    // The session needs a window to exist; a placeholder holds it while the pane moves in, then goes.
+    let placeholder = tmux.run([
+        "new-session", "-d", "-P", "-F", "#{window_id}", "-s", &session_name(name), "-x", NEW_COLS, "-y", NEW_ROWS,
+        "-c", &record.cwd, "sleep 30",
+    ])?;
+    let in_workbench = format!("#{{==:#{{session_name}},{}}}", crate::tmux::SESSION);
+    let moved = tmux.run(["if-shell", "-F", "-t", &pane, &in_workbench, &format!("break-pane -d -s {pane} -t '{own}:'"), ""]);
+    let now = tmux.run(["display-message", "-p", "-t", &pane, "#{session_name} #{window_id}"]).unwrap_or_default();
+    let window = now.trim().strip_prefix(&format!("{} ", session_name(name))).map(str::to_string);
+    let _ = tmux.run(["kill-window", "-t", placeholder.trim()]);
+    moved?;
+    let Some(window) = window else { return Ok(false) };
+    for option in ["allow-rename", "automatic-rename"] {
+        let _ = tmux.run(["set-option", "-w", "-t", &window, option, "off"]);
+    }
+    // A workbench sidebar now alone in the old window goes. Whether it is still alone is asked again by tmux when it
+    // removes it, so a conversation joined there meanwhile keeps its sidebar.
+    let left = tmux.run(["list-panes", "-t", &old_window, "-F", "#{pane_id} #{pane_start_command}"]).unwrap_or_default();
+    if let [(sidebar, command)] = left.lines().filter_map(|l| l.split_once(' ')).collect::<Vec<_>>()[..]
+        && workbench_sidebar(command)
+    {
+        let _ = tmux.run(["if-shell", "-F", "-t", &old_window, "#{==:#{window_panes},1}", &format!("kill-pane -t {sidebar}"), ""]);
+    }
+    let _lock = agent::lock()?;
+    if let Some(latest) = agent::load(name)?
+        && latest.pane_id.as_deref() == Some(pane.as_str())
+    {
+        agent::save(&Agent { window_id: Some(window), ..latest })?;
+    }
+    Ok(true)
+}
+
+/// What tmux shows about whether a workbench pane is a conversation's own.
+#[derive(Debug, PartialEq, Eq)]
+enum Owner {
+    Yes,
+    No,
+    /// Marked as a conversation's, with no identity to read: left to the workbench, see `WORKBENCH_ONLY`.
+    Unconfirmed,
+}
+
+/// Starts the error `reclaim_locked` gives for an `Owner::Unconfirmed` pane, followed by JSON with the conversation's
+/// `name`, the server's `socket` and the `tmux` program driving it; the app turns it into how to open the workbench
+/// and use or end that shell there (app/src/attacherror.ts).
+pub const WORKBENCH_ONLY: &str = "workbench-only:";
+
+/// Positive evidence that `pane` is `record`'s, not one a restarted server gave the same id (the workbench's home
+/// pane, another conversation): SHIFU_ID in its process's environment, which every launch sets, says whose it is.
+/// A process whose environment macOS does not show (its own binaries, such as the stock /bin/zsh of a terminal
+/// conversation) carries no identity Shifu can read: window titles and status marks come from the same records,
+/// and start times can match a shell that took over a stale id. Such a marked pane is `Unconfirmed`: the app does
+/// not move or end it, and says how to keep using or close it in the workbench.
+fn owns(tmux: &Tmux, pane: &str, record: &Agent) -> Owner {
+    match pane_owner(tmux, pane) {
+        Some(owner) if owner == record.name => Owner::Yes,
+        Some(_) => Owner::No,
+        None => {
+            let mark = tmux.run(["display-message", "-p", "-t", pane, "#{@shifu_status}"]).unwrap_or_default();
+            if mark.trim().is_empty() { Owner::No } else { Owner::Unconfirmed }
+        }
+    }
+}
+
+/// The conversation a pane was started for: `SHIFU_ID` in the environment of the pane's process (`new_session_args`,
+/// `open_agent_window` and Resume all set it). `None` when it has none or it cannot be read.
+fn pane_owner(tmux: &Tmux, pane: &str) -> Option<String> {
+    let pid = tmux.run(["display-message", "-p", "-t", pane, "#{pane_pid}"]).ok()?;
+    let pid: u32 = pid.trim().parse().ok()?;
+    let environ = std::fs::read(format!("/proc/{pid}/environ")).map(|bytes| {
+        bytes.split(|b| *b == 0).map(|v| String::from_utf8_lossy(v).into_owned()).collect::<Vec<_>>()
+    });
+    let vars = match environ {
+        Ok(vars) => vars,
+        // macOS has no /proc: `ps -E` prints the command followed by its environment.
+        Err(_) => {
+            let mut ps = Command::new(crate::subprocess::system_tool("ps"));
+            ps.args(["-E", "-ww", "-o", "command=", "-p", &pid.to_string()]);
+            run_command(ps).ok()?.split_whitespace().map(str::to_string).collect()
+        }
+    };
+    vars.iter().rev().find_map(|v| v.strip_prefix("SHIFU_ID=")).map(str::to_string)
+}
+
+/// The workbench's sidebar pane as tmux reports its start command: `"'<…>/shifu' sidebar"`, the
+/// `tmux::sidebar_command` text in double quotes.
+fn workbench_sidebar(command: &str) -> bool {
+    let command = command.trim();
+    let command = command.strip_prefix('"').and_then(|c| c.strip_suffix('"')).unwrap_or(command);
+    command
+        .strip_suffix(" sidebar")
+        .and_then(|program| program.strip_prefix('\'').and_then(|p| p.strip_suffix('\'')))
+        .is_some_and(|path| Path::new(path).file_name().is_some_and(|f| f == "shifu"))
+}
+
 /// Config the app writes before it starts a tmux server (APP-SPEC-A1 §1).
 pub fn conf_text() -> String {
     "\
 set -g mouse on
+set -g @shifu_app 1
 set -g status off
 set -s escape-time 10
 set -g history-limit 50000
@@ -206,8 +432,8 @@ fn path_env() -> Vec<String> {
 
 fn write_conf(cfg: &Config) -> Res<()> {
     std::fs::create_dir_all(&cfg.home).map_err(|e| format!("create {} failed: {e}", cfg.home.display()))?;
-    let path = cfg.home.join("tmux.conf");
-    std::fs::write(&path, conf_text()).map_err(|e| format!("write {} failed: {e}", path.display()))
+    // Whole or not at all: a tmux server another launch is starting at this moment may be reading it.
+    write_atomic(&cfg.home.join("tmux.conf"), &conf_text())
 }
 
 /// Starts the session (and the tmux server if it is not running) and records pane/window ids on the agent file.
@@ -215,10 +441,18 @@ fn write_conf(cfg: &Config) -> Res<()> {
 fn start_session(cfg: &Config, record: &Agent, launch: &str) -> Res<()> {
     write_conf(cfg)?;
     let tmux = Tmux::from_env();
-    forget_lost_panes(&tmux, &record.name)?;
+    // See `Tmux::start_lock`. Held over new-session, which returns once the session exists.
+    let _starting = tmux.start_lock()?;
+    start_session_locked(&tmux, record, launch)
+}
+
+/// `start_session` for a caller already holding `Tmux::start_lock` (Resume holds it from its decision on).
+fn start_session_locked(tmux: &Tmux, record: &Agent, launch: &str) -> Res<()> {
+    tmux.forget_lost_panes(Some(&record.name))?;
     let mut cmd = tmux.server_command();
     cmd.args(new_session_args(&record.name, &record.cwd, launch));
     let created = run_command(cmd)?;
+    let _ = tmux.run(["set-option", "-g", APP_MARK, "1"]);
     let (pane, window) = created.split_once(' ').ok_or_else(|| format!("unexpected new-session output: {created:?}"))?;
     // Re-read under the lock so a hook that already fired, or fires now, is not overwritten.
     let _lock = agent::lock()?;
@@ -226,30 +460,20 @@ fn start_session(cfg: &Config, record: &Agent, launch: &str) -> Res<()> {
     agent::save(&Agent { pane_id: Some(pane.to_string()), window_id: Some(window.to_string()), ..current })
 }
 
-/// With no pane left, the tmux server is gone (the Mac restarted, or tmux was killed) and the session about to be
-/// created starts a new one that numbers its panes from %0 again. The other records still name panes of the old
-/// server; left alone, such an id soon belongs to another agent, whose live pane would then make a lost agent look
-/// alive and take its restart. So they are marked exited with no pane, before the new server exists.
-fn forget_lost_panes(tmux: &Tmux, starting: &str) -> Res<()> {
-    if !tmux.panes().is_empty() {
-        return Ok(());
-    }
-    let now = now_secs();
-    for lost in agent::list().0 {
-        if lost.name != starting && (lost.pane_id.is_some() || lost.status != Status::Exited) {
-            agent::save(&Agent { pane_id: None, window_id: None, status: Status::Exited, status_since: now, ..lost })?;
-        }
-    }
-    Ok(())
-}
 
-/// The shared library writes Claude's hooks file; the app adds its `statusLine` to it (APP-SPEC-B3).
+/// The shared library writes the agent's hooks file. Claude's gets the app's `statusLine` too (APP-SPEC-B3), in the
+/// same single write: a Claude starting meanwhile reads the file with both or with the previous version, never the
+/// hooks without the status line.
 fn write_settings(cfg: &Config, kind: Kind) -> Res<String> {
-    let path = write_claude_hooks(kind, &cfg.shifu_bin)?;
-    if kind == Kind::Claude {
-        statusline::install(cfg, &path)?;
+    if kind != Kind::Claude {
+        return write_claude_hooks(kind, &cfg.shifu_bin);
     }
-    Ok(path)
+    let path = crate::commands::agent_hook_path(kind);
+    let mut settings = crate::launch::claude_hooks_json(&cfg.shifu_bin);
+    statusline::install(cfg, &mut settings)?;
+    let text = serde_json::to_string_pretty(&settings).map_err(|e| e.to_string())?;
+    write_atomic(&path, &text)?;
+    Ok(path.to_string_lossy().to_string())
 }
 
 /// `kind` is `claude`, `codex`, or any other program name. Returns the agent's name.
@@ -257,8 +481,9 @@ fn write_settings(cfg: &Config, kind: Kind) -> Res<String> {
 /// `claude-opus-5-5`, `gpt-6.1-sol` or `high` are expected.
 fn check_pick(what: &str, value: Option<&str>) -> Res<()> {
     match value {
-        // '/' for Kimi's, opencode's and Pi's ids (`kimi-code/k3`, `openrouter/x:free`).
-        Some(v) if v.is_empty() || !v.chars().all(|c| c.is_ascii_alphanumeric() || "._-/:".contains(c)) => {
+        // '/' for Kimi's, opencode's and Pi's ids (`kimi-code/k3`, `openrouter/x:free`);
+        // '[' ']' for Claude's long-context ids (`opus[1m]`), which its own model list offers.
+        Some(v) if v.is_empty() || !v.chars().all(|c| c.is_ascii_alphanumeric() || "._-/:[]".contains(c)) => {
             Err(format!("{what} {v:?} is not a model id"))
         }
         _ => Ok(()),
@@ -279,6 +504,30 @@ fn names_in_tasks(home: &Path) -> Vec<String> {
 }
 
 pub fn create_agent(cfg: &Config, command: &str, cwd: &str, model: Option<&str>, effort: Option<&str>) -> Res<String> {
+    create_agent_with(cfg, command, cwd, model, effort, &[])
+}
+
+/// `create_agent` for the app's pickers: only an agent the app offers (`agents_spec::offered_with`), resolved from the
+/// same read of agents.json it was checked against, so it runs the chosen entry or reports that the entry is gone.
+pub fn create_offered_agent(cfg: &Config, kind: &str, cwd: &str, model: Option<&str>, effort: Option<&str>) -> Res<String> {
+    let users = crate::agents_spec::offered_snapshot(kind)?;
+    create_agent_in(cfg, kind, cwd, model, effort, &[], Some(&users))
+}
+
+/// `create_agent`, with `extra` words passed on to the agent after the model flags (`shifu new … -- <extra>`).
+pub fn create_agent_with(cfg: &Config, command: &str, cwd: &str, model: Option<&str>, effort: Option<&str>, extra: &[String]) -> Res<String> {
+    create_agent_in(cfg, command, cwd, model, effort, extra, None)
+}
+
+fn create_agent_in(
+    cfg: &Config,
+    command: &str,
+    cwd: &str,
+    model: Option<&str>,
+    effort: Option<&str>,
+    extra: &[String],
+    users: Option<&[crate::user_agents::UserAgent]>,
+) -> Res<String> {
     check_pick("model", model)?;
     check_pick("effort", effort)?;
     let dir = Path::new(cwd).canonicalize().map_err(|e| format!("directory {cwd} unusable: {e}"))?;
@@ -286,16 +535,10 @@ pub fn create_agent(cfg: &Config, command: &str, cwd: &str, model: Option<&str>,
         return Err(format!("{} is not a directory", dir.display()));
     }
     let kind = Kind::of_command(command);
-    let (existing, _) = agent::list();
-    let mut taken: Vec<String> = existing.into_iter().map(|a| a.name).collect();
-    // A task may still list an agent whose record is gone; reusing that name would put the new agent in two tasks.
-    taken.extend(names_in_tasks(&cfg.home));
-    let name = make_name(command, &dir, &taken);
-    let settings = write_settings(cfg, kind)?;
-    let launch = agent_command(kind, command, &cfg.shifu_bin, &settings, &model_flags(kind, model, effort), crate::launch::permissions());
     let now = now_secs();
-    let record = Agent {
-        name: name.clone(),
+    // A task may still list an agent whose record is gone; reusing that name would put the new agent in two tasks.
+    let (record, _launch) = agent::reserve(&names_in_tasks(&cfg.home), command, &dir, |name| Agent {
+        name,
         kind,
         command: command.to_string(),
         cwd: dir.to_string_lossy().to_string(),
@@ -308,11 +551,17 @@ pub fn create_agent(cfg: &Config, command: &str, cwd: &str, model: Option<&str>,
         last_message: None, waiting_for: None, approval: None,
         model: model.map(str::to_string),
         effort: effort.map(str::to_string),
-        label: (command == "terminal").then(|| "终端".to_string()),
-    };
-    agent::save(&record)?;
-    if let Err(e) = start_session(cfg, &record, &launch) {
-        agent::remove(&name)?;
+        label: (command == "terminal").then(|| "终端".to_string()), turn_done: false, prompted: Some(false), asleep: false, rev: 0,
+    })?;
+    let name = record.name.clone();
+    let started = write_settings(cfg, kind).and_then(|settings| {
+        let mut flags = model_flags(kind, model, effort);
+        flags.extend(extra.iter().cloned());
+        let launch = agent_command_with(kind, command, &cfg.shifu_bin, &settings, &flags, crate::launch::permissions(), users);
+        start_session(cfg, &record, &launch)
+    });
+    if let Err(e) = started {
+        agent::release(&record)?;
         return Err(e);
     }
     if let Err(e) = record_recent(&record.cwd) {
@@ -326,67 +575,486 @@ pub fn resume_agent(cfg: &Config, name: &str) -> Res<()> {
     restart_agent(cfg, name, false)
 }
 
-/// Starts an agent that ended right at its launch again the way it was first started: it never began a
-/// conversation, so resuming (`--continue`) could pick up another one in the same folder.
+/// Starts an agent that ended right at its launch again, the way it was meant to start: a conversation with history
+/// (`prompted`, or an older record that names its session) is resumed again, as the launch that failed meant to; one
+/// that never began starts fresh, and so does an older record with no session id, where "the latest conversation in
+/// this folder" (`--continue`) could be another one (#315).
 pub fn retry_agent(cfg: &Config, name: &str) -> Res<()> {
     restart_agent(cfg, name, true)
 }
 
-fn restart_agent(cfg: &Config, name: &str, fresh: bool) -> Res<()> {
-    let record = agent::load(name)?.ok_or_else(|| format!("no agent named {name}"))?;
+/// The command a relaunch runs for `intent` (`Agent::launch_intent`); the app's and the workbench's relaunches share it.
+pub fn launch_for(intent: &agent::LaunchIntent, record: &Agent, shifu: &str, settings: &str, pick: &[String]) -> String {
+    let perms = crate::launch::permissions();
+    match intent {
+        agent::LaunchIntent::Fresh => agent_command(record.kind, &record.command, shifu, settings, pick, perms),
+        agent::LaunchIntent::ResumeById(id) => resume_command(record.kind, &record.command, shifu, settings, Some(id), pick, perms),
+        agent::LaunchIntent::ResumeLatest => resume_command(record.kind, &record.command, shifu, settings, None, pick, perms),
+    }
+}
+
+fn restart_agent(cfg: &Config, name: &str, retry: bool) -> Res<()> {
+    agent::check_name(name)?;
+    agent::load(name)?.ok_or_else(|| format!("no agent named {name}"))?;
+    // Decided and carried out as one launch: a create or another Resume of this agent finishes first, and no
+    // launch on the socket looks at the panes until this one's pane is recorded (see `agent::Launch`).
+    let _launch = agent::Launch::begin(name)?;
+    write_conf(cfg)?;
     let tmux = Tmux::from_env();
-    let panes = tmux.panes();
-    if record.effective_status(&panes) != Status::Exited {
+    let _starting = tmux.start_lock()?;
+    // Read now, not before the wait: the launch waited for may have given it a live pane.
+    let record = agent::load(name)?.ok_or_else(|| format!("no agent named {name}"))?;
+    // An unanswered query is not an exited agent: restarting a live one would collide with its session.
+    let panes = tmux.known_panes()?;
+    // Starting with no pane, while this holds its `Launch`: no launch of it is running, so one died.
+    let abandoned = record.pane_id.is_none() && record.status == Status::Starting;
+    if !abandoned && record.effective_status(&panes) != Status::Exited {
         return Err(format!("{name} is still running"));
     }
     let settings = write_settings(cfg, record.kind)?;
-    let pick = model_flags(record.kind, record.model.as_deref(), record.effort.as_deref());
-    let launch = if fresh {
-        agent_command(record.kind, &record.command, &cfg.shifu_bin, &settings, &pick, crate::launch::permissions())
-    } else {
-        resume_command(record.kind, &record.command, &cfg.shifu_bin, &settings, record.session_id.as_deref(), &pick, crate::launch::permissions())
+    // Decided and written on the record as it is now, under the lock every hook takes: a hook that finished while
+    // tmux was asked (a prompt, the id of its conversation) is part of the decision and is kept, never overwritten
+    // by the copy read before.
+    let (fresh, launch, before, written) = {
+        let _lock = agent::lock()?;
+        let current = agent::load(name)?.ok_or_else(|| format!("no agent named {name}"))?;
+        let pick = model_flags(current.kind, current.model.as_deref(), current.effort.as_deref());
+        // What it opens: a new conversation, that one, or the folder's latest (`Agent::launch_intent`).
+        let intent = current.launch_intent(retry);
+        let fresh = intent == agent::LaunchIntent::Fresh;
+        let launch = launch_for(&intent, &current, &cfg.shifu_bin, &settings, &pick);
+        // Reattaching a saved Codex conversation need not emit SessionStart, and does not submit a turn.
+        // Write before launch so a prompt/tool hook during startup can still replace this idle state.
+        let status = if current.kind == Kind::Codex && matches!(intent, agent::LaunchIntent::ResumeById(_)) { Status::Idle } else { Status::Starting };
+        agent::save(&current.relaunching(status, fresh))?;
+        // As saved (its revision raised), to tell later whether a hook wrote since.
+        let written = agent::load(name)?.ok_or_else(|| format!("no agent named {name}"))?;
+        (fresh, launch, current, written)
     };
-    // Reattaching a saved Codex conversation need not emit SessionStart, and does not submit a turn.
-    // Write before launch so a prompt/tool hook during startup can still replace this idle state.
-    let status = if !fresh && record.kind == Kind::Codex && record.session_id.is_some() { Status::Idle } else { Status::Starting };
-    let restarted = Agent { status, status_since: now_secs(), ..record.clone() };
-    agent::save(&restarted)?;
-    let live_pane = record.pane_id.as_ref().filter(|p| panes.contains_key(*p));
-    let launched = match live_pane {
+    let restarted = &written;
+    let live_pane = restarted.pane_id.clone().filter(|p| panes.contains_key(p));
+    let launched = match &live_pane {
         Some(pane) => {
-            // A retry starts from a blank pane, so the next failure is read from its own output only.
-            if fresh {
+            // A retry or a fresh start begins from a blank pane, so the next failure is read from its own output only.
+            if fresh || retry {
                 let _ = tmux.run(["send-keys", "-R", "-t", pane.as_str()]);
                 let _ = tmux.run(["clear-history", "-t", pane.as_str()]);
             }
             let id = format!("SHIFU_ID={name}");
             let mut args: Vec<String> =
-                ["respawn-pane", "-k", "-t", pane.as_str(), "-c", record.cwd.as_str(), "-e", id.as_str()].map(String::from).to_vec();
+                ["respawn-pane", "-k", "-t", pane.as_str(), "-c", restarted.cwd.as_str(), "-e", id.as_str()].map(String::from).to_vec();
             args.extend(path_env());
             args.push(launch.clone());
             tmux.run(args).map(|_| ())
         }
-        None => start_session(cfg, &restarted, &launch),
+        None => start_session_locked(&tmux, restarted, &launch),
     };
     if launched.is_err() {
-        // Nothing was started: say so, and keep only a pane that is really there to restart in.
-        let window_id = live_pane.and(record.window_id.clone());
-        let failed = Agent { status: Status::Exited, status_since: now_secs(), pane_id: live_pane.cloned(), window_id, ..record };
-        agent::save(&failed)?;
+        // Nothing was started: say so, and keep only a pane that is really there to restart in. Written on the
+        // record as it is now, reconciled field by field (`Agent::after_failed_relaunch`): a hook's newer id and any
+        // turn stay, otherwise the conversation it would have replaced is still the one on record (#315).
+        let _lock = agent::lock()?;
+        if let Some(current) = agent::load(name)? {
+            let window_id = live_pane.as_ref().and(current.window_id.clone());
+            let kept = current.after_failed_relaunch(&before, &written);
+            // Still the conversation that was asleep: it stays asleep, so the next message tries to wake it again.
+            let asleep = before.asleep && kept.session_id == before.session_id;
+            agent::save(&Agent { status: Status::Exited, status_since: now_secs(), pane_id: live_pane, window_id, asleep, ..kept })?;
+        }
     }
     launched
 }
 
-/// Deletes the record first (the hooks of a dying process must not recreate state), then the session.
+/// Keep the record until the conversation ends. A live workbench pane must be reclaimed before its session can
+/// be ended. An exited workbench pane has no process left to identify, so Close dismisses only the record.
 pub fn kill_agent(name: &str) -> Res<()> {
+    agent::check_name(name)?;
     let record = agent::load(name)?.ok_or_else(|| format!("no agent named {name}"))?;
-    agent::remove(name)?;
+    let _launch = agent::Launch::begin(&record.name)?;
     let tmux = Tmux::from_env();
-    let session_alive = record.pane_id.as_ref().is_some_and(|p| tmux.panes().contains_key(p));
-    if session_alive {
-        tmux.run(["kill-session", "-t", &exact_target(name)])?;
+    let _starting = tmux.start_lock()?;
+    let record = agent::load(name)?.ok_or_else(|| format!("no agent named {name}"))?;
+    if let Some(pane) = &record.pane_id
+        && let Some(info) = tmux.known_panes()?.get(pane)
+    {
+        let exited_workbench = info.dead
+            && tmux.run(["display-message", "-p", "-t", pane, "#{pane_dead} #{session_name}"])?
+                == format!("1 {}", crate::tmux::SESSION);
+        if !exited_workbench {
+            end_conversation_pane(&tmux, &record, pane)?;
+        }
+    }
+    // A hook that is already saving finishes first. Later hooks see that the record is gone.
+    let _lock = agent::lock()?;
+    agent::remove(name)
+}
+
+/// Whether `record`'s conversation can be ended now and picked up again later (#285): its agent type resumes a
+/// saved conversation by its id, and the id is known. Without one, Resume falls back to "the latest conversation
+/// in this folder" (`--continue`, `--last`), which can be another one, so those are never offered for closing.
+pub fn resumable_later(record: &Agent) -> bool {
+    record.session_id.as_deref().is_some_and(|s| !s.trim().is_empty())
+        && crate::agents_spec::of_kind(record.kind).is_some_and(|spec| !spec.resume_by_id.is_empty())
+}
+
+/// The conversations on screen in the app right now (the shown tab of every pane, the focused one included), as
+/// the page reports them on every tab, split and focus change (`set_on_screen`). A close stops if its conversation
+/// is among them at any step (#285).
+static ON_SCREEN: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+
+/// Replaces the set of conversations on screen.
+pub fn set_on_screen(names: Vec<String>) {
+    *ON_SCREEN.lock().unwrap_or_else(|e| e.into_inner()) = names;
+}
+
+fn on_screen(name: &str) -> bool {
+    ON_SCREEN.lock().unwrap_or_else(|e| e.into_inner()).iter().any(|n| n == name)
+}
+
+/// A conversation as the user saw it when they confirmed closing it (#285). It is closed only while its record is
+/// still exactly this revision of this saved conversation: any save since (a hook, a new pane) changes `rev`.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct Seen {
+    pub name: String,
+    pub session_id: String,
+    pub rev: u64,
+    /// Shifu's own sleep of a long-waiting conversation (#361), not the person's click: it is also left open while
+    /// something it started serves on a port (`serves`), which would end with it.
+    #[serde(default)]
+    pub sleep: bool,
+}
+
+/// Why `record` may not be closed now, or `Ok` when it may: still the revision seen, of the same saved conversation
+/// in the same pane, its last report a finished turn (`Agent::turn_done`, which records from before it lack), still
+/// waiting on a reply, resumable by its id, and passing `check` (the app's fresh look for open Codex questions).
+fn closable(record: &Agent, seen: &Seen, pane: Option<&str>, panes: &std::collections::HashMap<String, agent::PaneInfo>, check: &dyn Fn(&Agent) -> Res<()>) -> Res<()> {
+    let name = &record.name;
+    if !resumable_later(record) || record.session_id.as_deref() != Some(seen.session_id.as_str()) {
+        return Err(crate::trf!("「{name}」没有存下能原样接回的会话，没有关闭", "{name} has no saved conversation to reopen exactly; it was left open"));
+    }
+    if record.rev != seen.rev || pane.is_some_and(|p| record.pane_id.as_deref() != Some(p)) {
+        return Err(crate::trf!("「{name}」刚有了新动静，没有关闭", "{name} changed since it was offered; it was left open"));
+    }
+    if !record.turn_done {
+        return Err(crate::trf!("「{name}」上一轮没确认答完（可能在等你回答提问），没有关闭", "{name} has no finished turn on record (it may be waiting on an answer to a question); it was left open"));
+    }
+    if on_screen(name) {
+        return Err(crate::trf!("「{name}」正开在屏幕上，没有关闭", "{name} is open on screen; it was left open"));
+    }
+    let status = record.effective_status(panes);
+    if status != Status::NeedsReply {
+        return Err(crate::trf!("「{name}」{}，只关在等回复的对话", "{name} is {}; only conversations waiting on a reply are closed", status.label()));
+    }
+    check(record)
+}
+
+/// The pane's input box is positively empty (`inbox::box_surely_empty`, stricter than the queue's check): a sleep
+/// would lose a draft, so anything that might be one keeps the conversation awake.
+fn composer_blank(tmux: &Tmux, pane: &str, kind: agent::Kind) -> bool {
+    tmux.run(["capture-pane", "-e", "-p", "-t", pane]).is_ok_and(|screen| crate::inbox::box_surely_empty(kind, &screen))
+}
+
+/// A process the sleep's signal could reach, as `ps` shows it, with the file it runs (`exe`) when known.
+#[derive(Debug, Clone)]
+pub struct Proc {
+    pub pid: i32,
+    pub ppid: i32,
+    pub pgid: i32,
+    pub zombie: bool,
+    pub exe: Option<String>,
+}
+
+/// The only helper a sleep may stop alongside the agent: the system's `caffeinate`, which Claude runs to keep the Mac
+/// awake and whose one job ends with it. Told by the file it runs, not its name. Anything else under an agent may be
+/// doing work, an interpreter or a plugin's server included, however it was started (review of #362, 2026-12-06).
+pub const SAFE_TO_STOP: &[&str] = &["/usr/bin/caffeinate"];
+
+/// The processes a sleep's signal to the agent `pid` could end that are not known to be safe to stop (#361):
+/// everything below the agent, at any depth, and everything in its process group, each judged by the file it runs
+/// (`SAFE_TO_STOP`), never by its parent or when it started. A process that has ended and waits to be reaped does
+/// nothing. A list without the agent vouches for nothing.
+pub fn strays(procs: &[Proc], pid: i32) -> Vec<i32> {
+    let Some(agent) = procs.iter().find(|p| p.pid == pid) else { return vec![pid] };
+    let mut reach = vec![pid];
+    let mut i = 0;
+    while i < reach.len() {
+        let parent = reach[i];
+        reach.extend(procs.iter().filter(|p| p.ppid == parent && !reach.contains(&p.pid)).map(|p| p.pid).collect::<Vec<_>>());
+        i += 1;
+    }
+    if agent.pgid == pid {
+        reach.extend(procs.iter().filter(|p| p.pgid == pid && !reach.contains(&p.pid)).map(|p| p.pid).collect::<Vec<_>>());
+    }
+    let safe = |p: &Proc| p.exe.as_deref().is_some_and(|exe| SAFE_TO_STOP.contains(&exe));
+    procs.iter().filter(|p| p.pid != pid && reach.contains(&p.pid) && !p.zombie && !safe(p)).map(|p| p.pid).collect()
+}
+
+/// The file a process runs, from the system rather than its command line.
+#[cfg(target_os = "macos")]
+fn executable(pid: i32) -> Option<String> {
+    let mut buf = vec![0u8; 4096];
+    // SAFETY: the buffer is as long as the size passed; the call writes at most that many bytes.
+    let n = unsafe { libc::proc_pidpath(pid, buf.as_mut_ptr().cast(), buf.len() as u32) };
+    (n > 0).then(|| String::from_utf8_lossy(&buf[..n as usize]).into_owned())
+}
+
+#[cfg(not(target_os = "macos"))]
+fn executable(pid: i32) -> Option<String> {
+    std::fs::read_link(format!("/proc/{pid}/exe")).ok().map(|p| p.to_string_lossy().into_owned())
+}
+
+/// Whether the sleep's signal to `pid` could end something besides it and what is safe to stop (`strays`): a job a
+/// turn left running, say. `None` when that cannot be told.
+fn stray_work(pid: i32) -> Option<bool> {
+    let limits = crate::subprocess::Limits { timeout: std::time::Duration::from_secs(5), max_bytes: 8 << 20, own_group: true };
+    let mut ps = std::process::Command::new(crate::subprocess::system_tool("ps"));
+    ps.args(["-axo", "pid=,ppid=,pgid=,stat="]).env("LC_ALL", "C").stdin(std::process::Stdio::null());
+    let out = crate::subprocess::run(&mut ps, &limits).ok().filter(|o| o.status.is_some_and(|s| s.success()) && !o.timed_out() && !o.stdout_truncated)?;
+    let procs: Vec<Proc> = String::from_utf8_lossy(&out.stdout).lines().filter_map(|l| {
+        let mut it = l.split_whitespace();
+        let (pid, ppid, pgid) = (it.next()?.parse().ok()?, it.next()?.parse().ok()?, it.next()?.parse().ok()?);
+        Some(Proc { pid, ppid, pgid, zombie: it.next()?.starts_with('Z'), exe: None })
+    }).collect();
+    if !procs.iter().any(|p| p.pid == pid) {
+        return None;
+    }
+    // Only what is reached is looked up; a pid gone by now reads as unknown, which keeps it awake.
+    let reached: Vec<Proc> = strays(&procs, pid).iter().filter_map(|s| procs.iter().find(|p| p.pid == *s)).map(|p| Proc { exe: executable(p.pid), ..p.clone() }).collect();
+    let mut known: Vec<Proc> = procs.iter().filter(|p| !reached.iter().any(|r| r.pid == p.pid)).cloned().collect();
+    known.extend(reached);
+    Some(!strays(&known, pid).is_empty())
+}
+
+fn stray_refusal(name: &str, pid: i32) -> Res<()> {
+    match stray_work(pid) {
+        Some(false) => Ok(()),
+        Some(true) => Err(crate::trf!("「{name}」下面还有它跑的程序在运行（比如后台任务），没有让它睡", "{name} still has a program it ran going (a background job, say); it was left running")),
+        None => Err(crate::trf!("「{name}」没能确认它跑的程序都结束了，没有让它睡", "{name}: could not confirm the programs it ran have ended; it was left running")),
+    }
+}
+
+/// Whether a program `pid` started (not `pid` itself: Claude and Codex keep a local port of their own) listens on a
+/// TCP port: a dev server or preview it runs would end with it. `None` when that cannot be told.
+fn serves(pid: i32) -> Option<bool> {
+    let procs = crate::memory::Procs::snapshot();
+    // A listing that failed or missed the process cannot say what is below it.
+    if !procs.contains(pid) {
+        return None;
+    }
+    let below: Vec<i32> = procs.tree(pid).into_iter().filter(|p| *p != pid).collect();
+    if below.is_empty() {
+        return Some(false);
+    }
+    let list = below.iter().map(i32::to_string).collect::<Vec<_>>().join(",");
+    let mut lsof = std::process::Command::new("lsof");
+    lsof.args(["-nP", "-a", "-p", &list, "-iTCP", "-sTCP:LISTEN", "-t"]);
+    let limits = crate::subprocess::Limits { timeout: std::time::Duration::from_secs(5), max_bytes: 1 << 16, own_group: true };
+    let out = crate::subprocess::run(&mut lsof, &limits).ok().filter(|o| !o.timed_out())?;
+    // lsof exits 1 with nothing printed when no such file is open; a pid printed is a listener.
+    match (out.status.and_then(|s| s.code()), out.stdout.iter().any(|b| !b.is_ascii_whitespace())) {
+        (_, true) => Some(true),
+        (Some(0 | 1), false) => Some(false),
+        _ => None,
+    }
+}
+
+/// The exact process a close signals: the pane's process, its group and when it started. A pid reused by another
+/// process, or a pane given another process, no longer matches.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Target {
+    pid: i32,
+    pgid: i32,
+    started: u64,
+}
+
+impl Target {
+    fn of(pid: i32) -> Option<Target> {
+        let (pgid, started) = process_identity(pid)?;
+        Some(Target { pid, pgid, started })
+    }
+
+    /// Still the pane's process and still the same process.
+    fn current(&self, tmux: &Tmux, pane: &str) -> bool {
+        pane_process(tmux, pane) == Some(self.pid) && Target::of(self.pid) == Some(*self)
+    }
+
+    /// Its process group when it leads one (as the process tmux starts in a pane does), else only itself.
+    fn signal(&self, signal: libc::c_int) {
+        let to = if self.pgid == self.pid { -self.pid } else { self.pid };
+        // SAFETY: a plain syscall; `to` is checked to be this conversation's own process just before.
+        unsafe { libc::kill(to, signal) };
+    }
+}
+
+fn pane_process(tmux: &Tmux, pane: &str) -> Option<i32> {
+    tmux.run(["display-message", "-p", "-t", pane, "#{pane_dead} #{pane_pid}"]).ok()?.trim().strip_prefix("0 ")?.parse().ok()
+}
+
+/// `(process group, start time in microseconds)` of a live process.
+#[cfg(target_os = "macos")]
+fn process_identity(pid: i32) -> Option<(i32, u64)> {
+    let mut info: libc::proc_bsdinfo = unsafe { std::mem::zeroed() };
+    let size = std::mem::size_of::<libc::proc_bsdinfo>() as libc::c_int;
+    // SAFETY: `info` is a proc_bsdinfo of `size` bytes, what PROC_PIDTBSDINFO fills.
+    let n = unsafe { libc::proc_pidinfo(pid, libc::PROC_PIDTBSDINFO, 0, &mut info as *mut _ as *mut libc::c_void, size) };
+    (n == size).then(|| (info.pbi_pgid as i32, info.pbi_start_tvsec * 1_000_000 + info.pbi_start_tvusec))
+}
+
+/// From `/proc/<pid>/stat`: the process group (field 5) and the start time in clock ticks (field 22).
+#[cfg(not(target_os = "macos"))]
+fn process_identity(pid: i32) -> Option<(i32, u64)> {
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    let fields: Vec<&str> = stat.rsplit_once(')')?.1.split_whitespace().collect();
+    Some((fields.get(2)?.parse().ok()?, fields.get(19)?.parse().ok()?))
+}
+
+/// The last `lines` lines a conversation shows, read-only, for a look through the glass without opening its tab
+/// (#364), as `shifu read` gives them: wrapped lines joined, trailing blank ones dropped. `None` when it has no pane
+/// of its own to read (never started here, or the pane is not confirmed as its own).
+pub fn peek(name: &str, lines: u32) -> Res<Option<String>> {
+    agent::check_name(name)?;
+    let Some(record) = agent::load(name)? else { return Ok(None) };
+    let Some(pane) = record.pane_id.clone() else { return Ok(None) };
+    let tmux = Tmux::from_env();
+    if !matches!(owns(&tmux, &pane, &record), Owner::Yes) {
+        return Ok(None);
+    }
+    let start = format!("-{}", lines.clamp(1, 200));
+    let screen = tmux.run(["capture-pane", "-J", "-p", "-S", &start, "-t", &pane])?;
+    Ok(Some(last_lines(&screen, lines.clamp(1, 200) as usize)))
+}
+
+/// The last `n` lines of a captured screen, without the blank lines under its last text.
+pub fn last_lines(screen: &str, n: usize) -> String {
+    let lines: Vec<&str> = screen.lines().map(str::trim_end).collect();
+    let end = lines.iter().rposition(|l| !l.is_empty()).map_or(0, |i| i + 1);
+    lines[end.saturating_sub(n)..end].join("\n")
+}
+
+/// Ends an idle conversation's agent to free its memory, as if it had quit by itself (#285): its pane stays,
+/// dead, its record stays with its session id, so it shows as exited and opening it resumes the same conversation
+/// (`resume_agent`). Only on the user's word, for the conversation as they saw it (`Seen`). `check` is asked again
+/// at every step, under the record lock: the app reads open Codex question tools fresh there.
+///
+/// Its process group gets SIGHUP, what closing its terminal would send, and SIGKILL if it is still there after
+/// `CLOSE_WAIT`. Before each signal, under the record lock the hooks write under, the conversation must still be
+/// closable (`closable`: same revision, session and pane) and the pane must still hold the very process first found
+/// there; anything else stops the close. Should it end on its own after reporting something (its SessionEnd), the
+/// close stops too: nothing newer than what the user saw is ever acted on.
+pub fn close_idle(seen: &Seen, check: &dyn Fn(&Agent) -> Res<()>) -> Res<()> {
+    let name = seen.name.as_str();
+    agent::check_name(name)?;
+    let _launch = agent::Launch::begin(name)?;
+    let tmux = Tmux::from_env();
+    let _starting = tmux.start_lock()?;
+    let record = agent::load(name)?.ok_or_else(|| format!("no agent named {name}"))?;
+    closable(&record, seen, None, &tmux.known_panes()?, check)?;
+    let pane = record.pane_id.clone().ok_or_else(|| format!("{name} has no pane"))?;
+    if agent::list().0.iter().any(|other| other.name != record.name && other.pane_id.as_deref() == Some(pane.as_str())) {
+        return Err(format!("{name}: another conversation refers to pane {pane}; nothing was closed"));
+    }
+    let target = pane_process(&tmux, &pane).and_then(Target::of).ok_or_else(|| format!("{name}: no process in pane {pane}"))?;
+    if !matches!(owns(&tmux, &pane, &record), Owner::Yes) || !target.current(&tmux, &pane) {
+        return Err(format!("{name}: pane {pane} is not confirmed as its own; nothing was closed"));
+    }
+    // Only a conversation a message can wake (`bridge::woken`, the queue's kinds) is put to sleep.
+    if seen.sleep && !matches!(record.kind, agent::Kind::Claude | agent::Kind::Codex) {
+        return Err(crate::trf!("「{name}」这类对话收到消息时叫不醒，没有让它睡", "{name} is a kind a message cannot wake; it was left running"));
+    }
+    if seen.sleep {
+        match serves(target.pid) {
+            Some(false) => {}
+            Some(true) => return Err(crate::trf!("「{name}」启动的程序在监听端口（比如开发服务器），没有让它睡", "{name} started a program that listens on a port (a dev server, say); it was left running")),
+            None => return Err(crate::trf!("「{name}」没能确认它启动的程序没在监听端口，没有让它睡", "{name}: could not confirm nothing it started listens on a port; it was left running")),
+        }
+        stray_refusal(name, target.pid)?;
+    }
+    let ended = || Target::of(target.pid) != Some(target);
+    for signal in [libc::SIGHUP, libc::SIGKILL] {
+        {
+            let _lock = agent::lock()?;
+            if ended() {
+                break;
+            }
+            let now = agent::load(name)?.ok_or_else(|| format!("no agent named {name}"))?;
+            closable(&now, seen, Some(&pane), &tmux.known_panes()?, check)?;
+            if !target.current(&tmux, &pane) {
+                return Err(format!("{name}: pane {pane} has another process now; nothing more was signalled"));
+            }
+            // Shifu's own sleep keeps a reply being typed: a saved session brings the conversation back, not a
+            // draft in its input box. Only a box positively seen empty, as the queue sees it before it types (#361).
+            if seen.sleep && signal == libc::SIGHUP && !composer_blank(&tmux, &pane, now.kind) {
+                return Err(crate::trf!("「{name}」的输入框里有没发出的字（或认不出输入框），没有让它睡", "{name} has unsent text in its input box (or the box could not be read); it was left running"));
+            }
+            // Again just before the signal: a job may have started since the first look.
+            if seen.sleep && signal == libc::SIGHUP {
+                stray_refusal(name, target.pid)?;
+            }
+            // Last, after the transcript scan and the process probe, and held while the signal goes out: a report
+            // of what is on screen that arrives meanwhile either lands before this look or waits until after.
+            let screen = ON_SCREEN.lock().unwrap_or_else(|e| e.into_inner());
+            if screen.iter().any(|n| n == name) {
+                return Err(crate::trf!("「{name}」正开在屏幕上，没有关闭", "{name} is open on screen; it was left open"));
+            }
+            target.signal(signal);
+            drop(screen);
+        }
+        let end = std::time::Instant::now() + CLOSE_WAIT;
+        while !ended() && std::time::Instant::now() < end {
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+        if ended() {
+            break;
+        }
+    }
+    if !ended() {
+        return Err(format!("{name} did not end; it was left as it was"));
+    }
+    // tmux marks the pane dead once it has reaped the process; until then a saved Exited would read as running.
+    let end = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    while pane_process(&tmux, &pane).is_some() && std::time::Instant::now() < end {
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    // Written only over the very revision the user saw, in the same conversation and pane; anything saved since (its
+    // SessionEnd, or newer activity) stands.
+    let _lock = agent::lock()?;
+    let current = agent::load(name)?.ok_or_else(|| format!("no agent named {name}"))?;
+    let same = current.session_id.as_deref() == Some(seen.session_id.as_str()) && current.pane_id.as_deref() == Some(pane.as_str());
+    // Asleep is what a message can wake (`bridge::woken`): Claude and Codex. Other kinds closed by hand show Exited.
+    let wakeable = matches!(current.kind, agent::Kind::Claude | agent::Kind::Codex);
+    if same && current.rev == seen.rev {
+        agent::save(&Agent { status: Status::Exited, status_since: now_secs(), turn_done: false, asleep: wakeable, ..current })?;
+    } else if wakeable && same && current.status == Status::Exited && !current.asleep {
+        // Its own SessionEnd hook, run as the signal ended it, wrote Exited first: still this conversation in this
+        // pane, ended by this close, so it is marked asleep as well and a message can wake it (#361).
+        agent::save(&Agent { asleep: true, ..current })?;
     }
     Ok(())
+}
+
+/// How long `close_idle` waits for an agent to end after each signal.
+const CLOSE_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// End a pane under the socket lock. Older records can point to the same pane, even when their names normalize
+/// to the same tmux session name. Check the record claim before relying on the session name.
+fn end_conversation_pane(tmux: &Tmux, record: &Agent, pane: &str) -> Res<()> {
+    let name = &record.name;
+    if agent::list().0.iter().any(|other| other.name != *name && other.pane_id.as_deref() == Some(pane)) {
+        return Err(format!("{name}: multiple conversations refer to pane {pane}; cannot close it safely"));
+    }
+    reclaim_locked(tmux, record)?;
+    let own = session_name(name);
+    if !plain_name(name) {
+        return Err(format!("{name} is not a name Shifu makes; nothing was closed"));
+    }
+    // tmux checks that the pane is still in the intended session when it ends the session.
+    let holds = format!("#{{==:#{{session_name}},{own}}}");
+    let ended = tmux.run(["if-shell", "-F", "-t", pane, &holds, &format!("kill-session -t ={own}"), ""]);
+    match ended {
+        _ if !tmux.known_panes()?.contains_key(pane) => Ok(()),
+        Ok(_) => Err(format!("{name}'s pane is not in its own session; nothing was closed")),
+        Err(e) => Err(e),
+    }
 }
 
 /// Shift+Enter in the CSI u form, which Claude Code and Codex both read as "new line".
@@ -395,8 +1063,26 @@ const SHIFT_ENTER: &str = "\x1b[13;2u";
 /// Written straight into the agent's pane. Sent through the attached terminal instead, tmux parses it as a key and,
 /// for programs that did not ask for extended keys (Codex), turns it into a plain Enter, which submits.
 pub fn send_shift_enter(name: &str) -> Res<()> {
+    let tmux = Tmux::from_env();
+    let pane = own_pane(&tmux, name)?;
+    tmux.run(["send-keys", "-t", &pane, "-l", SHIFT_ENTER]).map(|_| ())
+}
+
+/// The pane of the conversation `name`, once its session (`exact_target`) is seen to hold that pane. Keys go to that
+/// pane only: two names can share a session name (`claude-my.proj` and `claude-my_proj`, from before `make_name`
+/// kept them apart), and then the session found by name may be the other conversation's.
+fn own_pane(tmux: &Tmux, name: &str) -> Res<String> {
+    let record = agent::load(name)?.ok_or_else(|| crate::trf!("没有叫 {name} 的对话", "No conversation named {name}"))?;
+    let pane = record.pane_id.ok_or_else(|| crate::trf!("{name} 没有窗格", "{name} has no pane"))?;
     let target = format!("{}:", exact_target(name));
-    Tmux::from_env().run(["send-keys", "-t", &target, "-l", SHIFT_ENTER]).map(|_| ())
+    let active = tmux.run(["display-message", "-p", "-t", &target, "#{pane_id}"]).unwrap_or_default();
+    if active.trim() != pane {
+        return Err(crate::trf!(
+            "{name} 的会话里不是它自己的窗格，按键没有发出",
+            "{name}'s session does not hold its own pane; no keys were sent"
+        ));
+    }
+    Ok(pane)
 }
 
 /// Leaves tmux's scroll mode, if the pane is in it. A wheel turn over a program that does not take the mouse
@@ -404,9 +1090,14 @@ pub fn send_shift_enter(name: &str) -> Res<()> {
 /// The inner command names the pane too: left bare it goes to whichever session tmux thinks is current, which with
 /// several agents open is another one, and that one answers "not in a mode".
 pub fn leave_scroll(name: &str) -> Res<()> {
-    let target = format!("{}:", exact_target(name));
-    let cancel = format!("send-keys -t '{target}' -X cancel");
-    Tmux::from_env().run(["if-shell", "-F", "-t", &target, "#{pane_in_mode}", &cancel]).map(|_| ())
+    let tmux = Tmux::from_env();
+    let pane = own_pane(&tmux, name)?;
+    tmux.run(["if-shell", "-F", "-t", &pane, "#{pane_in_mode}", &cancel_scroll(&pane)]).map(|_| ())
+}
+
+/// The inner command is parsed by tmux again, so the target goes in a tmux double-quoted string: a `'` in it can't end it.
+fn cancel_scroll(target: &str) -> String {
+    format!("send-keys -t {} -X cancel", crate::launch::tmux_dq(target))
 }
 
 pub fn reveal(cwd: &str) -> Res<()> {
@@ -417,7 +1108,57 @@ pub fn reveal(cwd: &str) -> Res<()> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_peek_is_the_last_lines_above_the_blank_bottom() {
+        let screen = "one\ntwo  \nthree\n\n   \n";
+        assert_eq!(super::last_lines(screen, 2), "two\nthree");
+        assert_eq!(super::last_lines(screen, 10), "one\ntwo\nthree");
+        assert_eq!(super::last_lines("\n\n", 5), "");
+    }
+
     use super::*;
+
+    #[test]
+    fn a_close_target_is_one_exact_process() {
+        let me = std::process::id() as i32;
+        let target = Target::of(me).expect("this process has an identity");
+        assert_eq!(Target::of(me), Some(target), "the same process reads the same each time");
+        // SAFETY: getpgrp only reads this process's group.
+        assert_eq!(target.pgid, unsafe { libc::getpgrp() });
+        assert!(target.started > 0);
+        assert_ne!(Target { started: target.started + 1, ..target }, target, "a reused pid starts at another time");
+        assert_eq!(Target::of(-1), None);
+        let mut child = Command::new("/bin/sleep").arg("30").spawn().unwrap();
+        let other = Target::of(child.id() as i32).unwrap();
+        assert!(other.started >= target.started);
+        child.kill().unwrap();
+        child.wait().unwrap();
+        assert_eq!(Target::of(other.pid), None, "a reaped process has no identity left");
+    }
+
+    #[test]
+    fn cancel_scroll_quotes_the_target() {
+        assert_eq!(cancel_scroll("=claude-a:"), "send-keys -t \"=claude-a:\" -X cancel");
+        assert_eq!(cancel_scroll("=a'b \"c\" $d; e:"), "send-keys -t \"=a'b \\\"c\\\" \\$d; e:\" -X cancel");
+    }
+
+    #[test]
+    fn only_the_workbench_sidebar_counts_as_one() {
+        assert!(workbench_sidebar("\"'/Users/me/.cargo/bin/shifu' sidebar\""));
+        assert!(workbench_sidebar("'/Applications/Shifu.app/Contents/Resources/bin/shifu' sidebar"));
+        assert!(!workbench_sidebar("\"tail -f sidebar-notes.txt\""));
+        assert!(!workbench_sidebar("\"sh -c 'sleep 603' notes sidebar\""));
+        assert!(!workbench_sidebar("\"'/usr/bin/vim' sidebar\""));
+        assert!(!workbench_sidebar(""));
+    }
+
+    #[test]
+    fn model_picks_allow_claude_long_context_ids_but_not_shell_text() {
+        assert!(check_pick("model", Some("opus[1m]")).is_ok());
+        assert!(check_pick("model", Some("kimi-code/k3")).is_ok());
+        assert!(check_pick("model", Some("opus; rm -rf ~")).is_err());
+        assert!(check_pick("model", Some("")).is_err());
+    }
 
     #[test]
     fn names_a_task_still_lists_count_as_taken() {
@@ -457,6 +1198,21 @@ mod tests {
         assert_eq!(text.unwrap_err().kind(), std::io::ErrorKind::InvalidData);
         assert!(fs::metadata(&pipe).unwrap().file_type().is_fifo());
         fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_private_save_is_owner_only_even_over_a_readable_file() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("shifu-private-write-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("keys.json");
+        std::fs::write(&path, "old").unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        write_atomic_private(&path, "new").unwrap();
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        let text = std::fs::read_to_string(&path).unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!((mode, text.as_str()), (0o600, "new"));
     }
 
     #[test]
