@@ -41,17 +41,32 @@ pub fn handed(home: &Path, worker: &Agent, started: Option<&Input>) -> Res<()> {
     forget(home, &worker.name)?;
     let Some(input) = started.filter(|input| input.sent_as == Some(SentAs::Tell)) else { return Ok(()) };
     let Some(from) = input.from.as_deref().filter(|from| *from != worker.name && agent::is_safe_name(from)) else { return Ok(()) };
-    let Some(sender) = load(home, from) else { return Ok(()) };
+    // The sender as it was when the message was queued; one queued before that was kept reports nothing.
+    let Some(from_created_at) = input.from_created_at else { return Ok(()) };
     let path = mark(home, &worker.name)?;
     if let Some(dir) = path.parent() { std::fs::create_dir_all(dir).map_err(|e| e.to_string())?; }
-    let handed = Handed { from: from.to_string(), from_created_at: sender.created_at, session_id: worker.session_id.clone() };
+    let handed = Handed { from: from.to_string(), from_created_at, session_id: worker.session_id.clone() };
     crate::app_session::write_atomic(&path, &serde_json::to_string(&handed).map_err(|e| e.to_string())?)
 }
 
 /// What a report says: who it is from (as `shifu tell` marks it, so the record and the reader both know), then the
 /// closing message of the turn.
+/// At most what the queue takes (`inbox::MAX_TEXT`): a longer closing message keeps its end, where the result is.
 pub fn text(name: &str, closing: Option<&str>) -> String {
     let closing = closing.map(str::trim).filter(|c| !c.is_empty());
+    let whole = said(name, closing);
+    if whole.len() <= LIMIT { return whole; }
+    let Some(closing) = closing else { return whole };
+    let room = LIMIT.saturating_sub(said(name, Some("… ")).len());
+    let mut start = closing.len().saturating_sub(room);
+    while !closing.is_char_boundary(start) { start += 1; }
+    said(name, Some(&format!("… {}", &closing[start..])))
+}
+
+/// What a report may take of the queue's limit, leaving room for a prefix the queue adds.
+const LIMIT: usize = crate::inbox::MAX_TEXT - 512;
+
+fn said(name: &str, closing: Option<&str>) -> String {
     match closing {
         Some(c) => crate::trf!("（{name}转来）做完了你交代的事：{c}", "(from {name}) Done with what you handed over: {c}"),
         None => crate::trf!(
@@ -92,7 +107,7 @@ pub fn report_back(home: &Path, finished: &Agent, closing: Option<&str>) -> Res<
 }
 
 /// A conversation's record under `home` (the hook's home is the app's), none when it is gone or unreadable.
-fn load(home: &Path, name: &str) -> Option<Agent> {
+pub(crate) fn load(home: &Path, name: &str) -> Option<Agent> {
     let text = std::fs::read_to_string(home.join("agents").join(format!("{name}.json"))).ok()?;
     serde_json::from_str(&text).ok()
 }
@@ -112,7 +127,7 @@ fn quiet(home: &Path, name: &str) -> Option<bool> {
         let member = task.get("agents").and_then(|a| a.as_array()).is_some_and(|a| a.iter().any(|m| m.as_str() == Some(name)));
         if !member { continue; }
         match task.get("quiet_reports") {
-            None | Some(serde_json::Value::Null) => {}
+            None => {}
             Some(serde_json::Value::Bool(b)) => quiet |= b,
             Some(_) => return None,
         }
@@ -140,6 +155,7 @@ mod tests {
         })).unwrap();
         input.from = from.map(str::to_string);
         input.sent_as = sent_as;
+        input.from_created_at = from.map(|_| 5);
         input
     }
 
@@ -207,9 +223,18 @@ mod tests {
         handed(&home.0, &worker, Some(&sent(Some("lead"), "tell-7", TELL))).unwrap();
         let restarted = Agent { session_id: Some("s-other".into()), ..worker.clone() };
         assert_eq!(report_back(&home.0, &restarted, Some("done")).unwrap(), None);
-        // The sender's name now belongs to a later conversation.
-        handed(&home.0, &worker, Some(&sent(Some("lead"), "tell-8", TELL))).unwrap();
+        // The sender's name now belongs to a later conversation: given before the turn began, or after.
         home.save(&agent("lead", Kind::Claude, Status::Running, 99));
+        handed(&home.0, &worker, Some(&sent(Some("lead"), "tell-8", TELL))).unwrap();
+        assert_eq!(report_back(&home.0, &worker, Some("done")).unwrap(), None);
+        home.save(&agent("lead", Kind::Claude, Status::Running, 5));
+        handed(&home.0, &worker, Some(&sent(Some("lead"), "tell-8b", TELL))).unwrap();
+        home.save(&agent("lead", Kind::Claude, Status::Running, 99));
+        assert_eq!(report_back(&home.0, &worker, Some("done")).unwrap(), None);
+        // A message queued before the sender's start time was kept.
+        home.save(&agent("lead", Kind::Claude, Status::Running, 5));
+        let older = Input { from_created_at: None, ..sent(Some("lead"), "tell-8c", TELL) };
+        handed(&home.0, &worker, Some(&older)).unwrap();
         assert_eq!(report_back(&home.0, &worker, Some("done")).unwrap(), None);
         // A sender that has ended cannot take it.
         home.save(&agent("lead", Kind::Claude, Status::Exited, 5));
@@ -233,6 +258,7 @@ mod tests {
             // Unreadable: no telling, so nothing goes.
             "{not json".to_string(),
             r#"{"tasks":[{"id":"t","agents":["worker"],"quiet_reports":"yes"}]}"#.to_string(),
+            r#"{"tasks":[{"id":"t","agents":["worker"],"quiet_reports":null}]}"#.to_string(),
         ] {
             std::fs::write(&tasks, &file).unwrap();
             handed(&home.0, &worker, Some(&sent(Some("lead"), "tell-1", TELL))).unwrap();
@@ -249,5 +275,9 @@ mod tests {
         let said = text("worker", Some(" Done.\n"));
         assert!(said == "(from worker) Done with what you handed over: Done." || said == "（worker转来）做完了你交代的事：Done.", "{said}");
         assert!(text("worker", None).contains("shifu read worker"));
+        // A closing message longer than the queue takes keeps its end, within the limit, on a character boundary.
+        let long = format!("{}\nVerdict: ready", "汉字 and words ".repeat(2000));
+        let said = text("worker", Some(&long));
+        assert!(said.len() <= crate::inbox::MAX_TEXT && said.ends_with("Verdict: ready"), "{}", said.len());
     }
 }

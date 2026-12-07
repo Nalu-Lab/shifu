@@ -260,7 +260,7 @@ fn a_told_turn_reports_back_to_its_sender_when_it_finishes() {
     write_agent(&home, "claude-w", "idle");
     fs::create_dir_all(home.join("inbox/claude-w")).unwrap();
     let told = serde_json::json!({"id": "tell-1-2", "agent": "claude-w", "session_id": "s-w", "pane": "%1", "cwd": "/tmp",
-        "agent_created_at": 100, "created_at": 100, "text": "(from claude-lead) review PR 12", "phase": "written", "from": "claude-lead", "sent_as": "tell"});
+        "agent_created_at": 100, "created_at": 100, "text": "(from claude-lead) review PR 12", "phase": "written", "from": "claude-lead", "sent_as": "tell", "from_created_at": lead["created_at"]});
     fs::write(home.join("inbox/claude-w/tell-1-2.json"), told.to_string()).unwrap();
     let reports = || fs::read_dir(home.join("inbox/claude-lead")).map(|d| d.flatten()
         .filter(|e| e.file_name().to_string_lossy().starts_with("report-")).count()).unwrap_or(0);
@@ -291,5 +291,21 @@ fn a_told_turn_reports_back_to_its_sender_when_it_finishes() {
     run_hook(&home, Some("claude-w"), "UserPromptSubmit", r#"{"session_id":"s-w","prompt":"my own question"}"#);
     run_hook(&home, Some("claude-w"), "Stop", r#"{"session_id":"s-w","last_assistant_message":"My own answer."}"#);
     assert_eq!(reports(), 1);
+    fs::remove_file(home.join("inbox/claude-w/tell-1-4.json")).unwrap();
+
+    // The transcript scan confirmed a tell before its prompt hook ran: the hook still takes it, once.
+    let mut seen = told.clone();
+    seen["id"] = "tell-1-5".into();
+    seen["text"] = "(from claude-lead) and PR 14".into();
+    seen["phase"] = "received".into();
+    seen["native_receipt_end"] = 10.into();
+    fs::write(home.join("inbox/claude-w/tell-1-5.json"), seen.to_string()).unwrap();
+    run_hook(&home, Some("claude-w"), "UserPromptSubmit", r#"{"session_id":"s-w","prompt":"(from claude-lead) and PR 14"}"#);
+    run_hook(&home, Some("claude-w"), "Stop", r#"{"session_id":"s-w","last_assistant_message":"PR 14 merged."}"#);
+    assert_eq!(reports(), 2);
+    // The person types the same text later: that turn is theirs.
+    run_hook(&home, Some("claude-w"), "UserPromptSubmit", r#"{"session_id":"s-w","prompt":"(from claude-lead) and PR 14"}"#);
+    run_hook(&home, Some("claude-w"), "Stop", r#"{"session_id":"s-w","last_assistant_message":"Again."}"#);
+    assert_eq!(reports(), 2);
     fs::remove_dir_all(&home).unwrap();
 }

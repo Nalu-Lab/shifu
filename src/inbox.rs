@@ -114,6 +114,14 @@ pub struct Input {
     /// only a `shifu tell` hands work over that reports back. None for an older message or a plain one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sent_as: Option<SentAs>,
+    /// When `from` was made, read as the message was queued: a later conversation given the same name before this
+    /// one is taken is not its sender (#366).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub from_created_at: Option<u64>,
+    /// The prompt hook has matched this message to a turn already (`acknowledge`), so a later prompt with the same
+    /// text is not it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub hook_claimed: bool,
 }
 
 /// What a message from another conversation is (#366).
@@ -375,6 +383,8 @@ fn enqueue_input(home: &Path, agent: &Agent, id: &str, text: &str, expires_at: O
         full_text,
         from: from.map(str::to_string),
         sent_as,
+        from_created_at: from.filter(|_| sent_as.is_some()).and_then(|from| crate::report::load(home, from)).map(|a| a.created_at),
+        hook_claimed: false,
     };
     save(&dest, &input)?;
     Ok(input)
@@ -1209,7 +1219,9 @@ pub fn acknowledge(home: &Path, agent: &Agent, prompt: &str) -> Res<Option<Input
     let mut written = history.iter().enumerate().filter(|(_, (_, row))| {
         matches(row, agent) && row.phase == Phase::Written && row.text.trim() == prompt.trim()
     });
-    let Some((index, _)) = written.next() else { return Ok(None) };
+    let Some((index, _)) = written.next() else {
+        return claim_seen(&mut history, agent, prompt);
+    };
     if written.next().is_some() { return Ok(None); }
 
     // A hook and its transcript row are two observations of the same submission.
@@ -1236,6 +1248,22 @@ pub fn acknowledge(home: &Path, agent: &Agent, prompt: &str) -> Res<Option<Input
     let (dest, input) = &mut history[index];
     input.phase = Phase::Received;
     input.reason = None;
+    input.hook_claimed = true;
+    save(dest, input)?;
+    Ok(Some(input.clone()))
+}
+
+/// The transcript scan can confirm a message before its prompt hook runs (#366): then the hook takes the one
+/// message the scan confirmed with this text that no hook took yet, once. None when there is not exactly one.
+fn claim_seen(history: &mut [(PathBuf, Input)], agent: &Agent, prompt: &str) -> Res<Option<Input>> {
+    let mut seen = history.iter().enumerate().filter(|(_, (_, row))| {
+        matches(row, agent) && row.phase == Phase::Received && row.native_receipt_end.is_some() && !row.hook_claimed
+            && row.sent_as.is_some() && row.text.trim() == prompt.trim()
+    });
+    let Some((index, _)) = seen.next() else { return Ok(None) };
+    if seen.next().is_some() { return Ok(None); }
+    let (dest, input) = &mut history[index];
+    input.hook_claimed = true;
     save(dest, input)?;
     Ok(Some(input.clone()))
 }

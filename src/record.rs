@@ -166,20 +166,33 @@ fn messages(home: &Path, members: &Members) -> Res<Vec<Event>> {
 }
 
 fn message_event(m: Message) -> Option<Event> {
-    if m.id.starts_with("goal-") || m.id.starts_with("lead-") || m.phase == crate::inbox::Phase::Cancelled {
-        return None;
-    }
+    use crate::inbox::SentAs;
+    if m.phase == crate::inbox::Phase::Cancelled { return None; }
+    // A message that says what it is (#366) is read from that; only an older one is told from its id and text.
+    if m.sent_as.is_none() && (m.id.starts_with("goal-") || m.id.starts_with("lead-")) { return None; }
     // A long message's typed text is cut short; its first line is read from the saved whole text when it is there.
     let whole = m.full_text.as_deref().and_then(read_start);
-    let said = said(whole.as_deref().unwrap_or(&m.text))?;
-    let reported = m.sent_as == Some(crate::inbox::SentAs::Report);
+    let raw = whole.as_deref().unwrap_or(&m.text);
+    let said = match (said(raw), m.sent_as) {
+        (Some(said), _) => said,
+        // A typed tell with its own id may carry no "(from …)" head: its sender is in the receipt.
+        (None, Some(_)) if m.from.is_some() => Said { from: None, asked: false, text: raw.trim() },
+        (None, _) => return None,
+    };
+    let kind = match m.sent_as {
+        Some(SentAs::Report) => Kind::Reported,
+        Some(SentAs::Ask) => Kind::Asked,
+        Some(SentAs::Tell) => Kind::Told,
+        None if said.asked => Kind::Asked,
+        None => Kind::Told,
+    };
     Some(Event {
         at: m.created_at,
-        kind: if reported { Kind::Reported } else if said.asked { Kind::Asked } else { Kind::Told },
+        kind,
         from: m.from.or(said.from),
         to: Some(m.agent),
         // A report says what it is in its head (`report::text`); the record's head says it already.
-        text: shorten(if reported {
+        text: shorten(if kind == Kind::Reported {
             said.text.trim_start_matches("Done with what you handed over: ").trim_start_matches("做完了你交代的事：")
         } else { said.text }),
         commit: None,
@@ -409,6 +422,11 @@ mod tests {
         assert_eq!(all.iter().filter(|e| e.kind == Kind::Reported).count(), 1);
         assert!(all.iter().any(|e| e.kind == Kind::Told && e.text == "a report-looking id"));
         std::fs::remove_file(home.join("inbox/claude-b/report-9-9.json")).unwrap();
+        // A typed tell with its own id and no "(from …)" head still counts: its sender is in the receipt.
+        let bare = msg("fixed-id", "claude-b", 33, "please rebase", "received", Some("codex-a")).replacen('{', r#"{"sent_as":"tell","#, 1);
+        write("inbox/claude-b/fixed-id.json", &bare);
+        assert!(events(&home, "t-1", &members).unwrap().iter().any(|e| e.kind == Kind::Told && e.text == "please rebase" && e.from.as_deref() == Some("codex-a")));
+        std::fs::remove_file(home.join("inbox/claude-b/fixed-id.json")).unwrap();
         let reported = events(&home, "t-1", &members).unwrap().into_iter().find(|e| e.kind == Kind::Reported).unwrap();
         assert_eq!((reported.from.as_deref(), reported.to.as_deref(), reported.text.as_str()), (Some("codex-a"), Some("claude-b"), "merged #12"));
         std::fs::remove_file(home.join("inbox/claude-b/report-1-2.json")).unwrap();
