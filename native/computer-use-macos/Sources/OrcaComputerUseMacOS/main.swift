@@ -1007,6 +1007,7 @@ final class Provider {
     private func click(params: [String: JSONValue]) throws -> [String: Any] {
         try rejectCaptureIdWithElements(params, keys: ["elementIndex"])
         let capture = try redeemCapture(params)
+        try precheckCaptureBeforeForeground(capture, params: params, pointKeys: [("x", "y")])
         let snapshot = try currentSnapshot(params: params)
         let button = try mouseButton(params["mouseButton"]?.string)
         let count = try positiveInteger(params["clickCount"]?.number, defaultValue: 1, name: "clickCount")
@@ -1221,6 +1222,7 @@ final class Provider {
     private func scroll(params: [String: JSONValue]) throws -> [String: Any] {
         try rejectCaptureIdWithElements(params, keys: ["elementIndex"])
         let capture = try redeemCapture(params)
+        try precheckCaptureBeforeForeground(capture, params: params, pointKeys: [("x", "y")])
         let snapshot = try currentSnapshot(params: params)
         let direction = try scrollDirection(try requiredString(params, "direction"))
         let pages = try positiveNumber(params["pages"]?.number, defaultValue: 1, name: "pages")
@@ -1250,6 +1252,7 @@ final class Provider {
     private func drag(params: [String: JSONValue]) throws -> [String: Any] {
         try rejectCaptureIdWithElements(params, keys: ["fromElementIndex", "toElementIndex"])
         let capture = try redeemCapture(params)
+        try precheckCaptureBeforeForeground(capture, params: params, pointKeys: [("fromX", "fromY"), ("toX", "toY")])
         let snapshot = try currentSnapshot(params: params)
         try requireOnScreenWindow(snapshot)
         let start: CGPoint
@@ -1278,16 +1281,8 @@ final class Provider {
         var destinationProblem: String?
         let continueToDestination: () -> Bool = {
             guard let baseline else { return true }
-            do {
-                try requireCaptureCurrent(baseline, snapshot: snapshot, points: [end], ignoringLayers: [Int(CGWindowLevelForKey(.draggingWindow))])
-                return true
-            } catch let error as ProviderError {
-                destinationProblem = error.message
-                return false
-            } catch {
-                destinationProblem = String(describing: error)
-                return false
-            }
+            destinationProblem = captureProblem(baseline, target: snapshot.windowId, points: [end], ignoringLayers: [Int(CGWindowLevelForKey(.draggingWindow))])
+            return destinationProblem == nil
         }
         let finish: DragFinish
         if isForegroundRequest(params) {
@@ -1632,17 +1627,40 @@ private func onScreenCaptureWindows() -> [CaptureWindow]? {
 
 /// Throws `stale_capture` unless the target window is where the capture showed it and nothing new lies over
 /// any of `points` (global). Reads the real stacking order, so a blocked app left out of the image still counts.
-private func requireCaptureCurrent(_ record: CaptureRecord, snapshot: Snapshot, points: [CGPoint], ignoringLayers: Set<Int> = []) throws {
-    guard let current = onScreenCaptureWindows() else {
-        throw ProviderError.coded("stale_capture", "the window stacking order cannot be read, so the capture cannot be checked; nothing was sent. Observe again")
+private func requireCaptureCurrent(_ record: CaptureRecord, snapshot: Snapshot, points: [CGPoint]) throws {
+    try requireCaptureCurrent(record, target: snapshot.windowId, points: points)
+}
+
+private func requireCaptureCurrent(_ record: CaptureRecord, target: CGWindowID, points: [CGPoint]) throws {
+    if let problem = captureProblem(record, target: target, points: points) {
+        throw ProviderError.coded("stale_capture", "\(problem); the screen no longer matches the capture, so nothing was sent. Observe again and use the new captureId")
     }
+}
+
+/// Why the screen no longer matches `record` at `points`, or nil when it still does. Fails closed: an unreadable
+/// stacking order is a problem too.
+private func captureProblem(_ record: CaptureRecord, target: CGWindowID, points: [CGPoint], ignoringLayers: Set<Int> = []) -> String? {
+    guard let current = onScreenCaptureWindows() else { return "the window stacking order cannot be read" }
     let outcome = CaptureCoverCheck.check(
-        record: record, current: current, target: snapshot.windowId, points: points,
+        record: record, current: current, target: target, points: points,
         ignoringPid: getpid(), ignoringLayers: ignoringLayers
     )
-    guard outcome == .unchanged else {
-        throw ProviderError.coded("stale_capture", "\(outcome.message); the screen no longer matches the capture, so nothing was sent. Observe again and use the new captureId")
+    return outcome == .unchanged ? nil : outcome.message
+}
+
+/// With --restore-window the target is raised while it is read, which can hide a window that opened over the
+/// point since the capture. So check once before that, against the window's current frame, as well as just
+/// before dispatch. Skipped when the capture names no window and the request none either.
+private func precheckCaptureBeforeForeground(_ record: CaptureRecord?, params: [String: JSONValue], pointKeys: [(String, String)]) throws {
+    guard let record, isForegroundRequest(params) else { return }
+    guard let target = try requestedWindowId(params) ?? record.subjectWindow else { return }
+    guard let frame = onScreenCaptureWindows()?.first(where: { $0.id == target })?.frame else {
+        throw ProviderError.coded("stale_capture", "the target window is not on screen as the capture showed it; nothing was sent. Observe again and use the new captureId")
     }
+    let points = try pointKeys.map { xKey, yKey in
+        CGPoint(x: frame.minX + (try requiredNumber(params, xKey)), y: frame.minY + (try requiredNumber(params, yKey)))
+    }
+    try requireCaptureCurrent(record, target: target, points: points)
 }
 
 private struct DeliveredStack {
@@ -3457,7 +3475,8 @@ private struct WindowCapture {
             }
             let filter = SCContentFilter(desktopIndependentWindow: window)
             let configuration = SCStreamConfiguration()
-            let scale = NSScreen.screens.first(where: { $0.frame.intersects(bounds) })?.backingScaleFactor ?? NSScreen.main?.backingScaleFactor ?? 2
+            // The filter knows the window's own display scale; screen frames use another origin.
+            let scale = CGFloat(filter.pointPixelScale)
             configuration.width = size_t(max(1, Int((bounds.width * scale).rounded(.up))))
             configuration.height = size_t(max(1, Int((bounds.height * scale).rounded(.up))))
             configuration.scalesToFit = true

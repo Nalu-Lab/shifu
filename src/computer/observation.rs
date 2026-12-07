@@ -439,7 +439,7 @@ pub fn execute_gated(mut request: Value, gate: &Gate, mut call: impl FnMut(Value
             snap["treeText"] = json!(text);
             snap["view"] = view;
             // Frames follow the rows shown, so a filtered read stays small.
-            if let Some(frames) = snap["elementFrames"]["frames"].as_object_mut() {
+            if let Some(frames) = snap.get_mut("elementFrames").and_then(|f| f.get_mut("frames")).and_then(Value::as_object_mut) {
                 frames.retain(|index, _| shown.contains(index));
             }
         }
@@ -594,6 +594,7 @@ mod tests {
     fn filtered_output_preserves_indexes_and_reports_omissions() {
         let r = execute(request("getAppState", json!({"match":"保存","limit":1})), |_| Ok(snapshot("App=x\nWindow: 保存\n\n0 window\n\t17 button 保存\n\t28 button 另存保存\nThe focused UI element is 17 button 保存."))).unwrap();
         assert_eq!(r["result"]["snapshot"]["treeText"], "\t17 button 保存");
+        assert!(r["result"]["snapshot"].get("elementFrames").is_none(), "frames appear only when asked for");
         assert_eq!(r["result"]["snapshot"]["view"]["matched"], 2);
         assert_eq!(r["result"]["snapshot"]["view"]["shown"], 1);
     }

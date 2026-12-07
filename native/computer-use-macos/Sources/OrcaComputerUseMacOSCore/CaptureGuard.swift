@@ -132,16 +132,21 @@ public enum CaptureCoverCheck {
             case .targetGone: return "the target window is no longer on screen"
             case .targetMoved: return "the target window moved or changed size since the capture"
             case let .covered(window, point):
-                return "window \(window) now covers (\(Int(point.x)), \(Int(point.y))), and it did not in the capture"
+                return "window \(window) now covers \(describe(point)), and it did not in the capture"
             case let .otherWindow(window):
                 return "the capture shows window \(window), not the window this action targets"
             case let .outsideCapture(point):
-                return "(\(Int(point.x)), \(Int(point.y))) lies outside what the capture showed"
+                return "\(describe(point)) lies outside what the capture showed"
             }
         }
     }
 
     static let frameTolerance: CGFloat = 2
+
+    /// Formats any finite or infinite coordinate without converting it to an integer.
+    static func describe(_ point: CGPoint) -> String {
+        String(format: "(%.0f, %.0f)", Double(point.x), Double(point.y))
+    }
 
     /// The global point a pixel fallback for an element dispatches at: the centre of its window-local frame.
     public static func elementCenter(localFrame: CGRect, windowFrame: CGRect) -> CGPoint {

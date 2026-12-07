@@ -137,6 +137,15 @@ final class CaptureCoverCheckTests: XCTestCase {
         XCTAssertEqual(CaptureCoverCheck.check(record: display, current: [target], target: 10, points: [point]), .unchanged)
     }
 
+    func testHugeCoordinatesAreReportedWithoutTrapping() {
+        let far = CGPoint(x: 1e300, y: -1e300)
+        let record = CaptureRecord(namespace: "a", createdAt: Date(), windows: [target], subjectWindow: 10, region: target.frame)
+        let outcome = CaptureCoverCheck.check(record: record, current: [target], target: 10, points: [far])
+        XCTAssertEqual(outcome, .outsideCapture(point: far))
+        XCTAssertTrue(outcome.message.contains("lies outside"))
+        XCTAssertTrue(CaptureCoverCheck.Outcome.covered(by: 1, point: far).message.contains("now covers"))
+    }
+
     func testEveryPointIsChecked() {
         let dialog = CaptureWindow(id: 13, pid: 300, layer: 0, frame: CGRect(x: 600, y: 500, width: 100, height: 100))
         let end = CGPoint(x: 650, y: 550)
