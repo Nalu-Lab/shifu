@@ -378,20 +378,20 @@ final class StopSwitchTests: XCTestCase {
             return activations > 0 ? "raised window" : "window"
         }
         let raise = { (_: String) in activations += 1 }
-        XCTAssertThrowsError(try GuardedClick.perform(isStopped: stop.isStopped, scan: { try observe($0, stopDuringInventory: true) },
+        XCTAssertThrowsError(try GuardedClick.perform(isStopped: stop.isStopped, scan: { restore, _ in try observe(restore, stopDuringInventory: true) },
                                                       raise: raise) { _ in pressed = true }) { XCTAssertTrue($0 is StepwiseInput.Cancelled) }
         XCTAssertEqual(activations, 0, "the app was activated after the Stop")
         XCTAssertFalse(pressed, "AXPress was performed")
         // A Stop while the window is raised: the click is not sent.
         try #"{"stopped":false,"stopGeneration":0}"#.write(toFile: path, atomically: true, encoding: .utf8)
-        XCTAssertThrowsError(try GuardedClick.perform(isStopped: stop.isStopped, scan: { try observe($0, stopDuringInventory: false) }, raise: { _ in
+        XCTAssertThrowsError(try GuardedClick.perform(isStopped: stop.isStopped, scan: { restore, _ in try observe(restore, stopDuringInventory: false) }, raise: { _ in
             try? #"{"stopped":true,"stopGeneration":1}"#.write(toFile: path, atomically: true, encoding: .utf8)
         }) { _ in pressed = true })
         XCTAssertFalse(pressed)
         // Running: one activation (the raise, not the scan), and the click gets the window as read after the raise.
         try #"{"stopped":false,"stopGeneration":0}"#.write(toFile: path, atomically: true, encoding: .utf8)
         activations = 0
-        XCTAssertEqual(try GuardedClick.perform(isStopped: stop.isStopped, scan: { try observe($0, stopDuringInventory: false) }, raise: raise) { $0 },
+        XCTAssertEqual(try GuardedClick.perform(isStopped: stop.isStopped, scan: { restore, _ in try observe(restore, stopDuringInventory: false) }, raise: raise) { $0 },
                        "raised window")
         XCTAssertEqual(activations, 1)
     }
@@ -404,7 +404,7 @@ final class StopSwitchTests: XCTestCase {
         // raise (with its sign-in check) refuses, so the click does not use the tree read before activation.
         var activated = false
         var pressed = false
-        let scan = { (_: Bool) throws -> String in
+        let scan = { (_: Bool, _: String?) throws -> String in
             if activated { throw SignInSheet() }
             return "visible window"
         }
@@ -414,7 +414,7 @@ final class StopSwitchTests: XCTestCase {
         XCTAssertFalse(pressed, "clicked with the security scan from before activation")
         // Activation that brings a different window forward: refused by `verify`.
         var raised = false
-        XCTAssertThrowsError(try GuardedClick.perform(isStopped: { false }, scan: { _ in raised ? "window 8" : "window 7" }, raise: { _ in raised = true },
+        XCTAssertThrowsError(try GuardedClick.perform(isStopped: { false }, scan: { _, _ in raised ? "window 8" : "window 7" }, raise: { _ in raised = true },
                                                       verify: { before, after in if before != after { throw SignInSheet() } }) { _ in pressed = true })
         XCTAssertFalse(pressed)
         // A prompt on screen before the raise: the window is not raised at all.
@@ -423,6 +423,26 @@ final class StopSwitchTests: XCTestCase {
                                                       raise: { _ in activated = true }) { _ in pressed = true }) { XCTAssertTrue($0 is PromptOnScreen) }
         XCTAssertFalse(activated, "raised while a prompt was on screen")
         XCTAssertFalse(pressed)
+    }
+
+    func testTheReadAfterTheRaiseIsPinnedToTheWindowTheFirstReadFound() throws {
+        // Two equal-ranked windows; the caller asked for index 1 (the rear one), and raising it moves it to index 0.
+        var order = ["front", "rear"]
+        var pressed: String?
+        let scan = { (_: Bool, pinned: String?) -> String in pinned.map { id in order.first { $0 == id }! } ?? order[1] }
+        let verify = { (before: String, after: String) throws in if before != after { throw SignInSheet() } }
+        let clicked = try GuardedClick.perform(isStopped: { false }, scan: scan, raise: { raised in order = [raised, "front"] },
+                                               verify: verify) { window -> String in pressed = window; return window }
+        XCTAssertEqual(clicked, "rear")
+        XCTAssertEqual(pressed, "rear", "the click went to the window that took the index after the raise")
+        // The pinned read still runs the full checks: a sign-in sheet on the raised window refuses.
+        order = ["front", "rear"]
+        pressed = nil
+        XCTAssertThrowsError(try GuardedClick.perform(isStopped: { false }, scan: { _, pinned in
+            if pinned != nil { throw SignInSheet() }
+            return order[1]
+        }, raise: { _ in }, verify: verify) { pressed = $0 })
+        XCTAssertNil(pressed)
     }
 
     func testAStopDuringTheScanWhileThePersonSwitchesAppsRestoresNothing() throws {
@@ -435,7 +455,7 @@ final class StopSwitchTests: XCTestCase {
         let stop = StopSwitch(path: path, generation: 0)
         let arming = ForegroundRestoreArming { frontApp }
         // During the background scan the person switches to Shifu and presses Stop.
-        XCTAssertThrowsError(try GuardedClick.perform(isStopped: stop.isStopped, scan: { _ -> String in
+        XCTAssertThrowsError(try GuardedClick.perform(isStopped: stop.isStopped, scan: { _, _ -> String in
             frontApp = "Shifu"
             try #"{"stopped":true,"stopGeneration":1}"#.write(toFile: path, atomically: true, encoding: .utf8)
             return "window"
@@ -447,11 +467,39 @@ final class StopSwitchTests: XCTestCase {
         try #"{"stopped":false,"stopGeneration":0}"#.write(toFile: path, atomically: true, encoding: .utf8)
         frontApp = "Mail"
         let raisedArming = ForegroundRestoreArming { frontApp }
-        _ = try GuardedClick.perform(isStopped: stop.isStopped, scan: { _ in "window" }, raise: { _ in
+        _ = try GuardedClick.perform(isStopped: stop.isStopped, scan: { _, _ in "window" }, raise: { _ in
             raisedArming.prepare(); raisedArming.arm(); frontApp = "Target"
         }) { _ in raisedArming.arm() }
         XCTAssertEqual(raisedArming.finish(restore), "restored")
         XCTAssertEqual(reactivations, ["Mail"])
+    }
+
+    func testAStopOrPromptBeforeTheClickMovesNothing() {
+        let target = SyntheticMouseClickDelivery.Recipient(ownerPID: 42, windowID: 7)
+        var posted: [SyntheticMouseClickDelivery.Step] = []
+        XCTAssertThrowsError(try SyntheticMouseClickDelivery.deliver(
+            clickCount: 1, target: target, currentObservation: { .focused(target) }, makeEvent: { $0 },
+            post: { posted.append($0) }, pause: { _ in }, isStopped: { true })) { XCTAssertTrue($0 is StepwiseInput.Cancelled) }
+        XCTAssertThrowsError(try SyntheticMouseClickDelivery.deliver(
+            clickCount: 1, target: target, currentObservation: { .focused(target) }, makeEvent: { $0 },
+            post: { posted.append($0) }, pause: { _ in }, checkPrompt: { _ in throw PromptOnScreen() })) { XCTAssertTrue($0 is PromptOnScreen) }
+        XCTAssertEqual(posted, [], "the pointer moved after a Stop or with a prompt on screen")
+    }
+
+    func testDesktopStateLeavesOutEveryAppWhoseWindowsMayNotBeRead() {
+        let policy = DisclosurePolicy(ownPid: 1, ownBundleId: "dev.longado.shifu.computer-use")
+        let protected = ["com.apple.Passwords", "com.apple.keychainaccess", "dev.longado.shifu", "dev.longado.shifu.desktop", "com.1password.1password"]
+        let owners = protected.enumerated().map { DisclosurePolicy.AppRef(pid: Int32(100 + $0.offset), bundleId: $0.element) }
+        let editor = DisclosurePolicy.AppRef(pid: 200, bundleId: "com.apple.TextEdit")
+        // The window list (title, owner and ID come only from shown windows).
+        let windows = (owners + [editor]).enumerated().map { DisclosurePolicy.WindowRef(id: UInt32(10 + $0.offset), owner: $0.element) }
+        XCTAssertEqual(policy.shownWindows(engineWindows: windows), [UInt32(10 + owners.count)])
+        // frontmostApp.
+        for owner in owners { XCTAssertNil(policy.shownFrontmost(owner), "\(owner.bundleId!) shown as the front app") }
+        XCTAssertEqual(policy.shownFrontmost(editor), editor)
+        XCTAssertNil(policy.shownFrontmost(nil))
+        // System Settings is readable in the background (it is protected from input only).
+        XCTAssertFalse(policy.excludes(.init(pid: 300, bundleId: "com.apple.systempreferences")))
     }
 
     func testAPromptThatOpensBetweenThePressesOfADoubleClickStopsTheSecondPress() {

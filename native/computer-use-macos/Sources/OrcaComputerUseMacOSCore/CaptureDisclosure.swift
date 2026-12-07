@@ -64,7 +64,15 @@ public struct DisclosurePolicy: Sendable {
         if let own = ownBundleId, let bundle = app.bundleId, bundle.caseInsensitiveCompare(own) == .orderedSame {
             return true
         }
-        return Self.isBlocked(bundleId: app.bundleId)
+        // The apps whose window reads are refused (password stores, Apple Passwords, Keychain Access, Shifu itself)
+        // are left out of the desktop too: their titles, owners and window IDs would otherwise show there.
+        return Self.isBlocked(bundleId: app.bundleId) || AppProtection.classify(bundleId: app.bundleId)?.refusesReads == true
+    }
+
+    /// The front app as the desktop state reports it: nil when it is one the policy leaves out.
+    public func shownFrontmost(_ app: AppRef?) -> AppRef? {
+        guard let app, !excludes(app) else { return nil }
+        return app
     }
 
     /// The capture filter, the one seam between policy and capture engine: the windows a capture may include.

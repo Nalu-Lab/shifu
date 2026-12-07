@@ -59,15 +59,17 @@ public struct StopSwitch: Sendable {
 /// A click once the helper has its fresh tree. The scan is always background-only (`scan(false)`: the observation
 /// would otherwise raise the window itself, before any checkpoint), and the switch is read after it. A foreground
 /// click then checks that no password or consent prompt is on screen, raises the window once, and reads the same
-/// window again (`scan(false)` with its sign-in check and fresh geometry; `verify` refuses a different window):
+/// window again (`scan(false, first)`: pinned to the first read's process and window ID, never the caller's window
+/// index, which the raise itself can reorder; with its sign-in check and fresh geometry; `verify` refuses a different
+/// window):
 /// activation can attach a sheet or move controls. The switch and the prompt check run once more before the click
 /// (an AX action or pointer events). A Stop or a refusal at any of these points leaves the click unsent.
 public enum GuardedClick {
-    public static func perform<Snapshot, Result>(isStopped: () -> Bool, scan: (_ restoreWindow: Bool) throws -> Snapshot,
+    public static func perform<Snapshot, Result>(isStopped: () -> Bool, scan: (_ restoreWindow: Bool, _ pinnedTo: Snapshot?) throws -> Snapshot,
                                                  checkPrompt: () throws -> Void = {}, raise: ((Snapshot) -> Void)?,
                                                  verify: (_ before: Snapshot, _ after: Snapshot) throws -> Void = { _, _ in },
                                                  click: (Snapshot) throws -> Result) throws -> Result {
-        var snapshot = try scan(false)
+        var snapshot = try scan(false, nil)
         func checkpoint() throws {
             if isStopped() { throw StepwiseInput.Cancelled(completedSteps: 0, totalSteps: 1) }
         }
@@ -75,7 +77,7 @@ public enum GuardedClick {
         if let raise {
             try checkPrompt()
             raise(snapshot)
-            let raised = try scan(false)
+            let raised = try scan(false, snapshot)
             try verify(snapshot, raised)
             snapshot = raised
             try checkpoint()

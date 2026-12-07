@@ -1225,9 +1225,17 @@ final class Provider {
             // One raise only, and no pixel fallback after it. The scan never raises (restoreWindow is set from
             // GuardedClick's argument, always false); the raise comes after the checkpoint and the prompt check, and
             // the same window is read again after it.
-            let scan = { (restore: Bool) in
-                try self.actionSnapshot(capture, params: params.merging(["restoreWindow": .bool(restore)]) { _, new in new },
-                                        pointKeys: [("x", "y")], method: "click")
+            let scan = { (restore: Bool, pinned: Snapshot?) in
+                var read = params
+                read["restoreWindow"] = .bool(restore)
+                // The read after the raise is of the window the first read found (its process and ID): the raise
+                // reorders windows, so the caller's window index can name another one by then.
+                if let pinned {
+                    read.removeValue(forKey: "windowIndex")
+                    read["windowId"] = .number(Double(pinned.windowId))
+                    read["app"] = .string("pid:\(pinned.app.pid)")
+                }
+                return try self.actionSnapshot(capture, params: read, pointKeys: [("x", "y")], method: "click")
             }
             return try GuardedClick.perform(isStopped: isStopped, scan: scan,
                                             checkPrompt: { try requireNoPromptOnScreen(during: "the click") },
@@ -1767,7 +1775,7 @@ final class Provider {
             ])
         }
         let frontmost = NSWorkspace.shared.frontmostApplication.flatMap { app -> [String: Any]? in
-            guard !disclosure.excludes(.init(pid: app.processIdentifier, bundleId: app.bundleIdentifier)) else { return nil }
+            guard disclosure.shownFrontmost(.init(pid: app.processIdentifier, bundleId: app.bundleIdentifier)) != nil else { return nil }
             return ["name": jsonNullable(app.localizedName), "bundleId": jsonNullable(app.bundleIdentifier), "pid": Int(app.processIdentifier)]
         }
         var screenshot: Any = NSNull()

@@ -189,6 +189,9 @@ public enum SyntheticMouseClickDelivery {
         }
         // Checked before the move too: the move is a global event, and over another window it can open hover UI.
         try requireRecipient(target, currentObservation: currentObservation, stillCurrent: stillCurrent)
+        // The move can open hover UI: no Stop and no prompt may have arrived since the caller's last check.
+        if isStopped() { throw StepwiseInput.Cancelled(completedSteps: 0, totalSteps: pressCount) }
+        try checkPrompt(0)
         guard stillCurrent() else { throw FenceFailure.captureChanged(deliveredPresses: 0) }
         post(move)
         pause(interEventPauseMicroseconds)
