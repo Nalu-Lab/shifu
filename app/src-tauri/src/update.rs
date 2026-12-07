@@ -1,8 +1,8 @@
 //! In-app updates with Tauri's updater plugin, and keeping an installed Computer Use helper in step.
 //!
 //! The feed is `latest.json` on the fixed `update-feed-preview` release (tauri.conf.json `plugins.updater`):
-//! the release workflow attaches one to every draft, and `update-feed.yml` copies it there when the draft is
-//! published, so the app is only ever offered a release people can download. The package it names is the
+//! the release workflow attaches one to every draft, and `update-feed.yml` copies it there once the draft is
+//! published and Eddie has approved the run, so the app is only ever offered a release people can download. The package it names is the
 //! signed `Shifu.app` as a `.app.tar.gz`; the plugin checks its minisign signature (and that the signature was
 //! made for the announced version) before anything is replaced.
 //!
