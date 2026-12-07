@@ -136,6 +136,7 @@ function loadPinnedTasks(storage: Pick<Storage, "getItem">): string[] {
 }
 import { type Place, Workspace } from "./workspace";
 import type { DockviewGroupPanel } from "dockview";
+import { pauseAnimationsWhileHidden } from "./visibility";
 
 async function main() {
   // A fresh install is asked how agents may act before the first one starts (permissions.ts).
@@ -159,6 +160,7 @@ async function main() {
   const seen = stored ?? baselineSeen(initial.agents);
   if (!stored) await seenSave(seen).catch(reportError);
   initSeen(seen);
+  pauseAnimationsWhileHidden();
   initWaitingOpened(loadWaitingSeen(localStorage));
   initPinnedTasks(loadPinnedTasks(localStorage), (ids) => {
     try { localStorage.setItem(PINNED_TASKS_KEY, JSON.stringify(ids)); } catch (error) { reportError(error); }
@@ -273,6 +275,19 @@ async function main() {
   };
   const resumeExited = (name: string) => relaunch(name, "resume");
   setRelaunch({ run: relaunch, busy: (name) => relaunching.has(name) });
+  /** An asleep conversation with a message waiting for it (one Shifu queued: a lead note, a late answer) is woken
+   *  through the same guarded relaunch, once per sleep (#361). `shifu tell`/`ask` wake it themselves. */
+  // Tried once until it is seen awake: a wake that fails leaves it asleep with the message still held, and is not
+  // repeated by itself (opening it, or a new `shifu tell`, still tries again).
+  const woken = new Set<string>();
+  subscribe(() => {
+    for (const agent of getAgents()) {
+      if (!agent.exited) woken.delete(agent.name);
+      if (!agent.exited || !agent.asleep || !agent.held || woken.has(agent.name)) continue;
+      woken.add(agent.name);
+      resumeExited(agent.name);
+    }
+  });
   /** A click on a task (a request of its own), or the end of a flow that holds `nav`. */
   const openSidebarTask = async (id: string, nav = beginNav()) => {
     await selectTask(id);
@@ -722,11 +737,15 @@ async function main() {
   body.append(tools, sidebar.element, dock);
   bindSidebarResize(sidebar.element);
   usage.append(limitsBar.element);
+  /** The saved task is back on screen after startup (see `ready` below). */
+  let startupShown = false;
   const memoryBar = new MemoryBar({
     focusAgent: (id, name) => void focusAgent(id, name).catch(reportError),
     openAgent: (name) => { hideProgress(); workspace.open(name); },
     notify: (title, body) => void notifySend(MEMORY_NOTICE, title, body).catch(reportError),
     visibleAgents: () => workspace.visibleAgents(),
+    // Nothing sleeps before the saved task is back on screen: its tabs are what "on screen" means (#361).
+    ready: () => startupShown,
   });
   statusbar.append(usage, memoryBar.element, new RemoteButton().element, new PowerButton().element);
   app.append(body, statusbar);
@@ -755,8 +774,12 @@ async function main() {
     sidebar.setProgressActive(true);
     refreshGoals();
     window.clearInterval(progressTimer);
-    progressTimer = window.setInterval(refreshGoals, 5000);
+    // Nobody reads the progress page while the window is hidden; it refreshes when shown (#361).
+    progressTimer = window.setInterval(() => { if (!document.hidden) refreshGoals(); }, 5000);
   }
+  document.addEventListener("visibilitychange", () => {
+    if (!document.hidden && !progress.element.hidden) refreshGoals();
+  });
   function hideProgress(): void {
     if (progress.element.hidden) return;
     progress.element.hidden = true;
@@ -909,6 +932,8 @@ async function main() {
   // The statusbar is already visible while restoring a task; its sidebar action must be ready first. So is the
   // sidebar: a task picked there in that moment keeps the view (#317).
   if (file.current && isLatestNav(startup)) await showTask(file.current);
+  startupShown = true;
+  memoryBar.restored();
   // A restored role task: its folder's instructions are brought up to date before anything new starts there.
   await prepareLaunchDir(taskDir(file.current));
   // First open: the one-screen guide (docs/ONBOARDING.md, 第 3 阶段). A failed read shows nothing. Only the

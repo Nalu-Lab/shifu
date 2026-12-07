@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { type Resources, ResourceFeed, closeEach, onScreenReporter, freeze, hostHint, idleToClose, pressureWord, recheck, summary, warningNotice, formatBytes, formatCpu } from "./memory";
+import { type Resources, ResourceFeed, closeEach, onScreenReporter, freeze, hostHint, idleToClose, loadSleepAfter, pressureWord, recheck, summary, toSleep, warningNotice, formatBytes, formatCpu } from "./memory";
 import { setChinese } from "./i18n";
 import type { Status } from "./format";
 
@@ -18,13 +18,13 @@ const res = (over: Partial<Resources> = {}): Resources => ({
   ...over,
 });
 type Seen = {
-  name: string; label: string | null; title: string | null; status: Status; exited: boolean;
+  name: string; label: string | null; title: string | null; status: Status; status_since: number; exited: boolean;
   rev: number; session_id: string | null; turn_done?: boolean; pending_questions?: string[];
 };
 const lookup = (agents: Seen[]) => (name: string) => agents.find((a) => a.name === name);
 /** As the new hook writes it: waiting on a reply after a finished turn. */
 const seen = (name: string, status: Status, label: string | null = null, more: Partial<Seen> = {}): Seen =>
-  ({ name, label, title: null, status, exited: status === "exited", rev: 7, session_id: `s-${name}`, turn_done: status === "needs_reply", ...more });
+  ({ name, label, title: null, status, status_since: 1000, exited: status === "exited", rev: 7, session_id: `s-${name}`, turn_done: status === "needs_reply", ...more });
 
 describe("memory line", () => {
   it("shows GB from one binary gigabyte up, MB below", () => {
@@ -107,6 +107,31 @@ describe("memory line", () => {
     ]);
     expect(idleToClose(r, find, new Set(["front", "split"])).map((a) => a.name)).toEqual(["waiting"]);
     expect(idleToClose(r, lookup([]), new Set())).toEqual([]);
+  });
+
+  it("puts to sleep only what the close offers, once it has waited the set hours, and not one refused as it is", () => {
+    const r = res({ agents: [mem("old", 3 * GB), mem("new", 2 * GB), mem("shown", GB), mem("asking", GB)] });
+    const now = 1000 + 5 * 3600;
+    const find = lookup([
+      seen("old", "needs_reply"),
+      seen("new", "needs_reply", null, { status_since: now - 600 }),
+      seen("shown", "needs_reply"),
+      seen("asking", "needs_reply", null, { turn_done: false }),
+    ]);
+    const names = (hours: number, refused = new Map<string, number>()) =>
+      toSleep(r, find, new Set(["shown"]), now, hours, refused).map((a) => a.name);
+    expect(names(4)).toEqual(["old"]);
+    expect(names(1)).toEqual(["old"]);
+    expect(names(24)).toEqual([]);
+    expect(names(0)).toEqual([]);
+    // Refused at revision 7 (a dev server, say): left alone until its record changes.
+    expect(names(4, new Map([["old", 7]]))).toEqual([]);
+    expect(names(4, new Map([["old", 6]]))).toEqual(["old"]);
+  });
+
+  it("reads the sleep setting, four hours unless one of the choices was saved", () => {
+    const store = (v: string | null) => ({ getItem: () => v });
+    expect([null, "0", "1", "24", "3", "x"].map((v) => loadSleepAfter(store(v)))).toEqual([4, 0, 1, 24, 4, 4]);
   });
 
   it("closes exactly the conversations confirmed, skipping any that changed since", () => {

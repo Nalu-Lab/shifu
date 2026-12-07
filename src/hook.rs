@@ -594,7 +594,7 @@ mod tests {
             waiting_for: None, approval: None,
             model: None,
             effort: None,
-            label: None, turn_done: false, prompted: None, rev: 0,
+            label: None, turn_done: false, prompted: None, asleep: false, rev: 0,
         }
     }
 

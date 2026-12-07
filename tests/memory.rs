@@ -21,8 +21,54 @@ fn sleeper() {
             // SAFETY: sets this process's own SIGHUP disposition, as an agent busy shutting down slowly would.
             unsafe { libc::signal(libc::SIGHUP, libc::SIG_IGN) };
         }
-        let _kids: Vec<_> = (0..2).map(|_| Command::new("/bin/sleep").arg("600").spawn().unwrap()).collect();
+        // Children to measure and to end with it; the sleep tests start only the ones they name.
+        let alone = std::env::var_os("SHIFU_TEST_ALONE").is_some();
+        let _kids: Vec<_> = (0..if alone { 0 } else { 2 }).map(|_| Command::new("/bin/sleep").arg("600").spawn().unwrap()).collect();
+        // As Claude keeps the Mac awake: the system's caffeinate, the one helper a sleep may stop.
+        let _awake = std::env::var_os("SHIFU_TEST_CAFFEINATE")
+            .filter(|_| Path::new("/usr/bin/caffeinate").exists())
+            .map(|_| Command::new("/usr/bin/caffeinate").args(["-i", "-t", "600"]).spawn().unwrap());
+        // A finite job, started with the agent through a shell that becomes the job's own program (no shell is left).
+        // Its pid goes to the file named, and its exit code to that file with ".done" once it ends by itself.
+        let _job = std::env::var_os("SHIFU_TEST_JOB").map(|ready| {
+            let mut job = Command::new("/bin/sh").args(["-c", "exec /bin/sleep 10"]).spawn().unwrap();
+            fs::write(&ready, job.id().to_string()).unwrap();
+            std::thread::spawn(move || {
+                let code = job.wait().unwrap().code().map_or("signal".to_string(), |c| c.to_string());
+                fs::write(format!("{}.done", ready.to_string_lossy()), code).unwrap();
+            })
+        });
+        // A helper started with the agent that starts the same job a few seconds later, as the agent's grandchild.
+        let _helper = std::env::var_os("SHIFU_TEST_HELPER_JOB").map(|ready| {
+            Command::new("/bin/sh")
+                .args(["-c", "sleep 3; /bin/sleep 10 & job=$!; echo $job > \"$0\"; wait $job; echo $? > \"$0.done\"", &ready.to_string_lossy()])
+                .spawn()
+                .unwrap()
+        });
+        // As an agent's dev server: a child of its own that listens on a port.
+        let _server = std::env::var_os("SHIFU_TEST_LISTEN").map(|_| {
+            Command::new(std::env::current_exe().unwrap()).args(["--exact", "listener", "--nocapture"]).env_remove("SHIFU_TEST_SLEEPER").env("SHIFU_TEST_LISTENER", "1").spawn().unwrap()
+        });
+        // Claude's input box, as the queue reads it: empty, or holding a reply being typed.
+        if let Ok(box_text) = std::env::var("SHIFU_TEST_COMPOSER") {
+            let rule = "─".repeat(40);
+            print!("\n{rule}\n❯ {box_text}\n{rule}\n  ⏵⏵ bypass permissions on");
+            use std::io::Write;
+            std::io::stdout().flush().unwrap();
+        }
         if let Some(ready) = std::env::var_os("SHIFU_TEST_SLEEPER_READY") {
+            fs::write(ready, "").unwrap();
+        }
+        std::thread::sleep(Duration::from_secs(600));
+    }
+}
+
+/// The listening child above; does nothing in a normal run.
+#[test]
+fn listener() {
+    if std::env::var_os("SHIFU_TEST_LISTENER").is_some() {
+        let _port = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        if let Some(ready) = std::env::var_os("SHIFU_TEST_LISTENER_READY") {
             fs::write(ready, "").unwrap();
         }
         std::thread::sleep(Duration::from_secs(600));
@@ -44,12 +90,22 @@ fn conversation(socket: &str, home: &Path, name: &str, status: Status, session: 
 
 /// `stubborn`: its process ignores SIGHUP, so closing it has to wait and escalate.
 fn conversation_with(socket: &str, home: &Path, name: &str, status: Status, session: Option<&str>, stubborn: bool) -> (Agent, i32) {
+    conversation_env(socket, home, name, status, session, &[if stubborn { "SHIFU_TEST_IGNORE_HUP=1" } else { "SHIFU_TEST_QUIET=1" }])
+}
+
+/// `env`: more variables for the pane's process (`NAME=value`).
+fn conversation_env(socket: &str, home: &Path, name: &str, status: Status, session: Option<&str>, env: &[&str]) -> (Agent, i32) {
     let ready = home.join(format!("ready-{name}"));
     let sleeper = format!("'{}' --exact sleeper --nocapture", std::env::current_exe().unwrap().display());
-    let created = tmux(socket, &[
-        "new-session", "-d", "-P", "-F", "#{window_id} #{pane_id} #{pane_pid}", "-s", &app_session::session_name(name),
-        "-e", &format!("SHIFU_ID={name}"), "-e", "SHIFU_TEST_SLEEPER=1", "-e", if stubborn { "SHIFU_TEST_IGNORE_HUP=1" } else { "SHIFU_TEST_QUIET=1" }, "-e", &format!("SHIFU_TEST_SLEEPER_READY={}", ready.display()), &sleeper,
-    ]);
+    let id = format!("SHIFU_ID={name}");
+    let listening = format!("SHIFU_TEST_LISTENER_READY={}", home.join(format!("listening-{name}")).display());
+    let ready_env = format!("SHIFU_TEST_SLEEPER_READY={}", ready.display());
+    let name_of_session = app_session::session_name(name);
+    let mut args = vec!["new-session", "-d", "-P", "-F", "#{window_id} #{pane_id} #{pane_pid}", "-s", name_of_session.as_str(),
+        "-e", id.as_str(), "-e", "SHIFU_TEST_SLEEPER=1", "-e", listening.as_str(), "-e", ready_env.as_str()];
+    for e in env { args.extend(["-e", e]); }
+    args.push(&sleeper);
+    let created = tmux(socket, &args);
     wait_for(&format!("the sleeper in {name} did not start"), || ready.exists());
     let mut words = created.split(' ');
     let (window, pane, pid) = (words.next().unwrap(), words.next().unwrap(), words.next().unwrap().parse().unwrap());
@@ -58,10 +114,18 @@ fn conversation_with(socket: &str, home: &Path, name: &str, status: Status, sess
         status, status_since: 1, window_id: Some(window.into()), pane_id: Some(pane.into()), session_id: session.map(Into::into),
         last_message: Some("done".into()), waiting_for: None, approval: None, model: None, effort: None, label: None,
         // As the new hook writes a finished turn.
-        turn_done: status == Status::NeedsReply, prompted: None, rev: 0,
+        turn_done: status == Status::NeedsReply, prompted: None, asleep: false, rev: 0,
     };
     agent::save(&record).unwrap();
     (agent::load(name).unwrap().unwrap(), pid)
+}
+
+fn wait_for_long(what: &str, mut done: impl FnMut() -> bool) {
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while !done() {
+        assert!(Instant::now() < deadline, "{what}");
+        std::thread::sleep(Duration::from_millis(100));
+    }
 }
 
 fn alive(pid: i32) -> bool {
@@ -296,10 +360,136 @@ fn closing_stops_when_the_conversation_or_its_process_changes() {
 }
 
 fn seen_of(a: &Agent) -> app_session::Seen {
-    app_session::Seen { name: a.name.clone(), session_id: a.session_id.clone().unwrap_or_default(), rev: a.rev }
+    app_session::Seen { name: a.name.clone(), session_id: a.session_id.clone().unwrap_or_default(), rev: a.rev, sleep: false }
+}
+
+/// Shifu's own sleep of a waiting conversation (#361): it ends as the close by hand does and is marked asleep, which
+/// any later status clears; one that started a program listening on a port is left running.
+#[test]
+fn sleep_marks_it_asleep_and_spares_one_serving_a_port() {
+    if in_private_tmux("sleep_marks_it_asleep_and_spares_one_serving_a_port") {
+        return;
+    }
+    let home = agent::shifu_home();
+    let socket = std::env::var("SHIFU_SOCKET").unwrap();
+    server(&socket);
+    let sleep = |a: &Agent| app_session::close_idle(&app_session::Seen { sleep: true, ..seen_of(a) }, &|_| Ok(()));
+
+    let empty = "SHIFU_TEST_COMPOSER=";
+    let alone = "SHIFU_TEST_ALONE=1";
+    // Started first, so their jobs run while the cases below do: one started with the agent, one by a helper later.
+    let job_ready = home.join("job-started");
+    let job_env = format!("SHIFU_TEST_JOB={}", job_ready.display());
+    let (working_on, working_on_pid) = conversation_env(&socket, &home, "claude-job", Status::NeedsReply, Some("saved-j"), &[job_env.as_str(), empty, alone]);
+    let helper_ready = home.join("helper-job-started");
+    let helper_env = format!("SHIFU_TEST_HELPER_JOB={}", helper_ready.display());
+    let (helped, helped_pid) = conversation_env(&socket, &home, "claude-helped", Status::NeedsReply, Some("saved-h"), &[helper_env.as_str(), empty, alone]);
+    // A reply being typed, or a box that cannot be read, keeps it awake.
+    let (drafting, drafting_pid) = conversation_env(&socket, &home, "claude-drafting", Status::NeedsReply, Some("saved-d"), &["SHIFU_TEST_COMPOSER=half a reply", alone]);
+    let (unread, unread_pid) = conversation(&socket, &home, "claude-unread", Status::NeedsReply, Some("saved-u"));
+    for (a, pid) in [(&drafting, drafting_pid), (&unread, unread_pid)] {
+        assert!(sleep(a).is_err(), "{}", a.name);
+        assert!(alive(pid), "{}", a.name);
+        assert_eq!(agent::load(&a.name).unwrap().unwrap(), *a, "not even rewritten");
+    }
+
+    let (plain, plain_pid) = conversation_env(&socket, &home, "claude-plain", Status::NeedsReply, Some("saved-p"), &[empty, alone, "SHIFU_TEST_CAFFEINATE=1"]);
+    sleep(&plain).unwrap();
+    wait_for("the agent did not end", || !alive(plain_pid));
+    let slept = agent::load(&plain.name).unwrap().unwrap();
+    assert_eq!((slept.status, slept.asleep, slept.session_id.as_deref()), (Status::Exited, true, Some("saved-p")));
+    let row = shifu::bridge::rows().into_iter().find(|r| r.name == plain.name).unwrap();
+    assert!(row.asleep, "shown as asleep");
+    // A resume (or any status but Exited) ends the sleep, even when the copy saved still says asleep.
+    agent::save(&Agent { status: Status::Starting, ..slept.clone() }).unwrap();
+    assert!(!agent::load(&plain.name).unwrap().unwrap().asleep);
+    // A close by hand marks it asleep too: it comes back the same way.
+    let (by_hand, by_hand_pid) = conversation(&socket, &home, "claude-by-hand", Status::NeedsReply, Some("saved-h"));
+    close(&by_hand).unwrap();
+    wait_for("the agent did not end", || !alive(by_hand_pid));
+    assert!(agent::load(&by_hand.name).unwrap().unwrap().asleep);
+
+    // Its own dev server would end with it: not put to sleep (where lsof can tell; elsewhere it is refused too).
+    let (serving, serving_pid) = conversation_env(&socket, &home, "claude-serving", Status::NeedsReply, Some("saved-s"), &["SHIFU_TEST_LISTEN=1", empty, alone]);
+    wait_for("the listener did not start", || home.join("listening-claude-serving").exists());
+    let refused = sleep(&serving).unwrap_err();
+    assert!(refused.contains("port") || refused.contains("端口"), "{refused}");
+    assert!(alive(serving_pid));
+    assert_eq!(agent::load(&serving.name).unwrap().unwrap(), serving, "not even rewritten");
+    // The person can still close it by hand.
+    close(&serving).unwrap();
+    wait_for("the agent did not end", || !alive(serving_pid));
+
+    // A job still going keeps it awake until the job has finished by itself, whoever started it and when (review,
+    // 2026-12-06): the agent at its own start, or a helper of its later.
+    for (who, pid, ready) in [(&working_on, working_on_pid, &job_ready), (&helped, helped_pid, &helper_ready)] {
+        wait_for_long("the job did not start", || fs::read_to_string(ready).is_ok_and(|t| t.trim().parse::<i32>().is_ok()));
+        let refused = sleep(who).unwrap_err();
+        assert!(refused.contains("program") || refused.contains("程序"), "{}: {refused}", who.name);
+        assert!(alive(pid));
+        let done = std::path::PathBuf::from(format!("{}.done", ready.display()));
+        wait_for_long("the job did not finish", || fs::read_to_string(&done).is_ok_and(|t| !t.trim().is_empty()));
+        assert_eq!(fs::read_to_string(&done).unwrap().trim(), "0", "{}: the job was ended before it finished", who.name);
+        // SAFETY: a pid this test started.
+        unsafe { libc::kill(pid, libc::SIGKILL) };
+    }
+
+    // Its own SessionEnd hook writes Exited while the close waits for it to end: still asleep afterwards.
+    let (ending, ending_pid) = conversation_env(&socket, &home, "claude-ending", Status::NeedsReply, Some("saved-e"), &["SHIFU_TEST_IGNORE_HUP=1", empty, alone]);
+    let closing = std::thread::spawn({
+        let seen = app_session::Seen { sleep: true, ..seen_of(&ending) };
+        move || app_session::close_idle(&seen, &|_| Ok(()))
+    });
+    std::thread::sleep(Duration::from_millis(1000));
+    {
+        let _lock = agent::lock().unwrap();
+        let now = agent::load(&ending.name).unwrap().unwrap();
+        agent::save(&Agent { status: Status::Exited, turn_done: false, ..now }).unwrap();
+        // SAFETY: a pid this test started.
+        unsafe { libc::kill(ending_pid, libc::SIGKILL) };
+    }
+    closing.join().unwrap().unwrap();
+    let ended = agent::load(&ending.name).unwrap().unwrap();
+    assert_eq!((ended.status, ended.asleep), (Status::Exited, true));
+    // SAFETY: pids this test started.
+    unsafe { libc::kill(drafting_pid, libc::SIGKILL); libc::kill(unread_pid, libc::SIGKILL) };
 }
 
 /// Closes `a` as last read, with nothing more for the app to check.
 fn close(a: &Agent) -> Result<(), String> {
     app_session::close_idle(&seen_of(a), &|_| Ok(()))
+}
+
+fn proc(pid: i32, ppid: i32, exe: &str) -> app_session::Proc {
+    app_session::Proc { pid, ppid, pgid: 100, zombie: false, exe: Some(exe.into()) }
+}
+
+#[test]
+fn only_what_is_safe_to_stop_may_run_under_a_sleep() {
+    let mut claude = vec![
+        app_session::Proc { pid: 100, ppid: 50, pgid: 100, zombie: false, exe: Some("/Users/x/.local/bin/claude".into()) },
+        proc(101, 100, "/usr/bin/caffeinate"),
+        app_session::Proc { pid: 102, ppid: 100, pgid: 100, zombie: true, exe: None },
+        // Someone else's process.
+        app_session::Proc { pid: 900, ppid: 1, pgid: 900, zombie: false, exe: Some("/bin/zsh".into()) },
+    ];
+    assert!(app_session::strays(&claude, 100).is_empty());
+    // A program named like caffeinate is not it; nor is anything caffeinate runs.
+    claude.push(proc(103, 100, "/tmp/caffeinate"));
+    claude.push(proc(104, 101, "/usr/local/bin/writer"));
+    // Codex's helpers may be running code: its bundled Node, node_repl, a plugin's server (review, 2026-12-06).
+    claude.push(proc(105, 100, "/Applications/ChatGPT.app/Contents/Resources/cua_node/bin/node"));
+    claude.push(proc(106, 100, "/Applications/ChatGPT.app/Contents/Resources/cua_node/bin/node_repl"));
+    claude.push(proc(107, 100, "/opt/homebrew/bin/node"));
+    // A job started with the agent through a shell that became it, and one left in its group after its parent ended.
+    claude.push(proc(108, 100, "/bin/sleep"));
+    claude.push(app_session::Proc { pid: 109, ppid: 1, pgid: 100, zombie: false, exe: Some("/bin/sleep".into()) });
+    // A grandchild of a known-safe helper's sibling is reached too.
+    claude.push(proc(110, 106, "/bin/sleep"));
+    // Unknown file: not safe.
+    claude.push(app_session::Proc { pid: 111, ppid: 100, pgid: 100, zombie: false, exe: None });
+    let mut found = app_session::strays(&claude, 100);
+    found.sort();
+    assert_eq!(found, (103..=111).collect::<Vec<_>>());
+    assert_eq!(app_session::strays(&claude[1..], 100), vec![100], "a list without the agent vouches for nothing");
 }

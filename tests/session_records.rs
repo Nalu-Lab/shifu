@@ -17,7 +17,7 @@ fn live(home: &Path, name: &str, pane: &str) -> Agent {
         name: name.into(), kind: Kind::Claude, command: "claude".into(), cwd: home.to_string_lossy().into(), created_at: 100,
         status: Status::Running, status_since: 100, pane_id: Some(pane.into()), window_id: Some("@1".into()),
         session_id: Some("first-conversation".into()), last_message: None, waiting_for: None, approval: None,
-        model: None, effort: None, label: None, turn_done: false, prompted: None, rev: 0,
+        model: None, effort: None, label: None, turn_done: false, prompted: None, asleep: false, rev: 0,
     }
 }
 

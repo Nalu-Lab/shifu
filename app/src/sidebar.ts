@@ -16,6 +16,7 @@ import { bindSidebarReorder } from "./sidebarreorder";
 import { agentMemory } from "./memory";
 import { RoleSaves } from "./roles";
 import { showRecord } from "./record";
+import { whileShown } from "./visibility";
 import {
   isOwnedDir,
   type OwnedDirs,
@@ -913,7 +914,7 @@ export class Sidebar {
     this.render();
     onError((m) => this.showError(m));
     // Wait times tick up without any event from the backend.
-    window.setInterval(() => this.render(), REFRESH_AGE_MS);
+    whileShown(() => this.render(), REFRESH_AGE_MS);
   }
 
   /** Name, task, folder and what was said in each open conversation. ⌘K comes here. */
