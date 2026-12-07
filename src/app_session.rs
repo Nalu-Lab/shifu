@@ -748,11 +748,41 @@ fn closable(record: &Agent, seen: &Seen, pane: Option<&str>, panes: &std::collec
     check(record)
 }
 
-/// The pane's input box is positively empty. Stricter than the queue (`inbox::composer_empty_at` without the
-/// cursor): with colour off, plain text in the box may be Claude's suggestion or a draft whose cursor was moved to
-/// its start, and a sleep would lose the draft, so it counts as one.
+/// The pane's input box is positively empty (`inbox::box_surely_empty`, stricter than the queue's check): a sleep
+/// would lose a draft, so anything that might be one keeps the conversation awake.
 fn composer_blank(tmux: &Tmux, pane: &str, kind: agent::Kind) -> bool {
-    tmux.run(["capture-pane", "-e", "-p", "-t", pane]).is_ok_and(|screen| crate::inbox::composer_empty(kind, &screen))
+    tmux.run(["capture-pane", "-e", "-p", "-t", pane]).is_ok_and(|screen| crate::inbox::box_surely_empty(kind, &screen))
+}
+
+/// Whether a command `pid` ran is still going: a shell anywhere below it. Claude and Codex run every command through
+/// a shell (`zsh -c …`), a background job included, while their own helpers (MCP servers, Codex's node_repl,
+/// `caffeinate`) are not shells; a job writing a file without listening on a port would die with a sleep (#361).
+/// `None` when the process list cannot be read or does not show `pid`.
+fn runs_commands(pid: i32) -> Option<bool> {
+    let mut ps = std::process::Command::new("ps");
+    ps.args(["-axo", "pid=,ppid=,comm="]);
+    let limits = crate::subprocess::Limits { timeout: std::time::Duration::from_secs(5), max_bytes: 4 << 20, own_group: true };
+    let out = crate::subprocess::run(&mut ps, &limits).ok().filter(|o| !o.timed_out() && !o.stdout_truncated)?;
+    let rows: Vec<(i32, i32, String)> = String::from_utf8_lossy(&out.stdout).lines().filter_map(|l| {
+        let mut it = l.split_whitespace();
+        let (child, parent) = (it.next()?.parse().ok()?, it.next()?.parse().ok()?);
+        Some((child, parent, it.collect::<Vec<_>>().join(" ")))
+    }).collect();
+    if !rows.iter().any(|(p, _, _)| *p == pid) {
+        return None;
+    }
+    let mut below = vec![pid];
+    let mut i = 0;
+    while i < below.len() {
+        let parent = below[i];
+        below.extend(rows.iter().filter(|(c, p, _)| *p == parent && !below.contains(c)).map(|(c, _, _)| *c).collect::<Vec<_>>());
+        i += 1;
+    }
+    let shell = |comm: &str| {
+        let base = comm.rsplit('/').next().unwrap_or(comm).trim_start_matches('-');
+        matches!(base, "sh" | "bash" | "zsh" | "dash" | "fish" | "ksh" | "tcsh" | "csh")
+    };
+    Some(rows.iter().any(|(c, _, comm)| *c != pid && below.contains(c) && shell(comm)))
 }
 
 /// Whether a program `pid` started (not `pid` itself: Claude and Codex keep a local port of their own) listens on a
@@ -861,6 +891,11 @@ pub fn close_idle(seen: &Seen, check: &dyn Fn(&Agent) -> Res<()>) -> Res<()> {
         return Err(crate::trf!("「{name}」这类对话收到消息时叫不醒，没有让它睡", "{name} is a kind a message cannot wake; it was left running"));
     }
     if seen.sleep {
+        match runs_commands(target.pid) {
+            Some(false) => {}
+            Some(true) => return Err(crate::trf!("「{name}」还有它跑的命令在运行（比如后台任务），没有让它睡", "{name} still has a command it ran going (a background job, say); it was left running")),
+            None => return Err(crate::trf!("「{name}」没能确认它跑的命令都结束了，没有让它睡", "{name}: could not confirm the commands it ran have ended; it was left running")),
+        }
         match serves(target.pid) {
             Some(false) => {}
             Some(true) => return Err(crate::trf!("「{name}」启动的程序在监听端口（比如开发服务器），没有让它睡", "{name} started a program that listens on a port (a dev server, say); it was left running")),

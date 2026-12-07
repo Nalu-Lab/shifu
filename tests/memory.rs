@@ -22,6 +22,8 @@ fn sleeper() {
             unsafe { libc::signal(libc::SIGHUP, libc::SIG_IGN) };
         }
         let _kids: Vec<_> = (0..2).map(|_| Command::new("/bin/sleep").arg("600").spawn().unwrap()).collect();
+        // As a background job an agent left running: a shell still going under it.
+        let _job = std::env::var_os("SHIFU_TEST_JOB").map(|_| Command::new("/bin/sh").args(["-c", "sleep 600; echo done"]).spawn().unwrap());
         // As an agent's dev server: a child of its own that listens on a port.
         let _server = std::env::var_os("SHIFU_TEST_LISTEN").map(|_| {
             Command::new(std::env::current_exe().unwrap()).args(["--exact", "listener", "--nocapture"]).env_remove("SHIFU_TEST_SLEEPER").env("SHIFU_TEST_LISTENER", "1").spawn().unwrap()
@@ -380,6 +382,14 @@ fn sleep_marks_it_asleep_and_spares_one_serving_a_port() {
     // The person can still close it by hand.
     close(&serving).unwrap();
     wait_for("the agent did not end", || !alive(serving_pid));
+
+    // A command it ran still going (a background job writing a file, say) keeps it awake.
+    let (working_on, working_on_pid) = conversation_env(&socket, &home, "claude-job", Status::NeedsReply, Some("saved-j"), &["SHIFU_TEST_JOB=1", empty]);
+    let refused = sleep(&working_on).unwrap_err();
+    assert!(refused.contains("command") || refused.contains("命令"), "{refused}");
+    assert!(alive(working_on_pid));
+    close(&working_on).unwrap();
+    wait_for("the agent did not end", || !alive(working_on_pid));
 
     // Its own SessionEnd hook writes Exited while the close waits for it to end: still asleep afterwards.
     let (ending, ending_pid) = conversation_env(&socket, &home, "claude-ending", Status::NeedsReply, Some("saved-e"), &["SHIFU_TEST_IGNORE_HUP=1", empty]);
