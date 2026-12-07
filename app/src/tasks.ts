@@ -180,21 +180,29 @@ export function taskDoor(task: Task, agents: readonly AgentView[], order?: reado
   return taskAgents(task, agents).find(needsYou) ?? taskLead(task, agents, order);
 }
 
-/** One line for a folded task with several conversations: who leads and what the others are doing,
- *  e.g. "Claude · Running  +3: 1 needs your approval, 2 done". Null for a task of one conversation. */
-export function foldedLine(task: Task, agents: readonly AgentView[], order: readonly string[] | undefined, nowSecs: number): string | null {
+/** A folded task with several conversations, in one line (#355): its lead and the lead's state, then how many of
+ *  the others are in each state, most urgent first. `text` says it in words (the line's tooltip and what a screen
+ *  reader reads), e.g. "Running  +3: 1 needs your approval, 2 done". Null for a task of one conversation. */
+export interface Folded {
+  lead: AgentView;
+  leadKey: ViewKey;
+  counts: [ViewKey, number][];
+  text: string;
+}
+
+export function folded(task: Task, agents: readonly AgentView[], order: readonly string[] | undefined, nowSecs: number): Folded | null {
   const lead = taskLead(task, agents, order);
   const others = leadFirst(task, agents, order).slice(1);
   if (!lead || !others.length) return null;
-  const counts = new Map<ViewKey, number>();
+  const byKey = new Map<ViewKey, number>();
   for (const agent of others) {
     const key = displayKey(agent, nowSecs);
-    counts.set(key, (counts.get(key) ?? 0) + 1);
+    byKey.set(key, (byKey.get(key) ?? 0) + 1);
   }
-  const parts = [...counts]
-    .sort(([a], [b]) => FOLD_RANK.indexOf(a) - FOLD_RANK.indexOf(b))
-    .map(([key, n]) => `${n} ${statusLabel(key).toLowerCase()}`);
-  return `${statusLabel(displayKey(lead, nowSecs))}  +${others.length}${tr("：", ": ")}${parts.join(tr("，", ", "))}`;
+  const counts = [...byKey].sort(([a], [b]) => FOLD_RANK.indexOf(a) - FOLD_RANK.indexOf(b));
+  const leadKey = displayKey(lead, nowSecs);
+  const parts = counts.map(([key, n]) => `${n} ${statusLabel(key).toLowerCase()}`);
+  return { lead, leadKey, counts, text: `${statusLabel(leadKey)}  +${others.length}${tr("：", ": ")}${parts.join(tr("，", ", "))}` };
 }
 
 /** Most urgent first in a folded line. */

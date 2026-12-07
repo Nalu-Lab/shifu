@@ -1018,6 +1018,19 @@ body.fullscreen.side-hidden .under-lights .dv-tabs-and-actions-container {
   white-space: nowrap;
 }
 
+/* The others: "+3" then a status dot and a count per state, in the dots' own colours. */
+.task-fold-counts {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  margin-left: 2px;
+}
+
+.task-fold-plus { margin-right: 2px; color: var(--text-3); }
+
+.task-fold-count { margin-right: 4px; }
+
 /* "Lead" beside the first conversation of a task of several (#355). */
 .row-lead {
   flex: none;

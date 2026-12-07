@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import type { AgentView, Mark, Status } from "./format";
 import { setChinese } from "./i18n";
-import { inDraggedOrder, isOwnedDir, setupOnlyDirs, newTaskFolders, newTaskPreselect, ownershipKnown, ownTasks, pickFolder, projectsOf, type Task, foldedLine, leadFirst, leadOrder, taskDoor, taskLead, taskLabel, taskNeedsYou, taskStatus, waitingList, waitingPresentation, withPickedFolders } from "./tasks";
+import { inDraggedOrder, isOwnedDir, setupOnlyDirs, newTaskFolders, newTaskPreselect, ownershipKnown, ownTasks, pickFolder, projectsOf, type Task, folded, leadFirst, leadOrder, taskDoor, taskLead, taskLabel, taskNeedsYou, taskStatus, waitingList, waitingPresentation, withPickedFolders } from "./tasks";
 
 function agent(name: string, status: Status, since = 1, mark?: Mark, title: string | null = null): AgentView {
   return { name, kind: "claude", cwd: "/w", dir_name: "w", branch: null, title, status, status_since: since, last_message: null, exited: status === "exited", mark };
@@ -109,23 +109,25 @@ describe("taskDoor", () => {
   });
 });
 
-describe("foldedLine", () => {
+describe("folded", () => {
   const trip = task("trip", "/w", 1, ["codex-trip", "claude-trip", "kimi-trip", "qwen-trip"]);
 
   it("says the lead's state and counts the others, most urgent first", () => {
     const members = [agent("codex-trip", "running"), agent("claude-trip", "needs_reply", 1, "new"), agent("kimi-trip", "needs_approval"), agent("qwen-trip", "needs_reply", 1, "new")];
-    expect(foldedLine(trip, members, undefined, 10)).toBe("运行中  +3：1 等你批准，2 做完了");
+    const got = folded(trip, members, undefined, 10);
+    expect([got?.lead.name, got?.leadKey, got?.counts]).toEqual(["codex-trip", "running", [["needs_approval", 1], ["new", 2]]]);
+    expect(folded(trip, members, undefined, 10)?.text).toBe("运行中  +3：1 等你批准，2 做完了");
     setChinese(false);
     try {
-      expect(foldedLine(trip, members, undefined, 10)).toBe("Running  +3: 1 needs your approval, 2 done");
+      expect(folded(trip, members, undefined, 10)?.text).toBe("Running  +3: 1 needs your approval, 2 done");
     } finally {
       setChinese(true);
     }
   });
 
   it("is null for a task of one conversation, or none", () => {
-    expect(foldedLine(trip, [agent("codex-trip", "running")], undefined, 10)).toBeNull();
-    expect(foldedLine(trip, [], undefined, 10)).toBeNull();
+    expect(folded(trip, [agent("codex-trip", "running")], undefined, 10)).toBeNull();
+    expect(folded(trip, [], undefined, 10)).toBeNull();
   });
 });
 

@@ -27,9 +27,8 @@ import {
   taskLabel,
   taskNeedsYou,
   taskStatus,
-  foldedLine,
+  folded,
   leadFirst,
-  taskLead,
   WAITING_GROUPS,
   type Waiting,
   type WaitingGroup,
@@ -432,6 +431,10 @@ class TaskView {
   private readonly foldBox = el("div", "task-fold");
   private readonly foldMark = el("span", "row-mark-box");
   private readonly foldText = el("span", "task-fold-text");
+  /** The others: a status dot and how many, per state. */
+  private readonly foldCounts = el("span", "task-fold-counts");
+  /** What `foldCounts` shows now, so a refresh that changes nothing rebuilds nothing. */
+  private foldShown = "";
   private readonly agentBox = el("div", "task-agents");
   private readonly progressBox = el("details", "task-progress");
   private readonly progressLabel = el("summary", "task-progress-label");
@@ -466,7 +469,7 @@ class TaskView {
     this.disclosure.addEventListener("dblclick", (e) => e.stopPropagation());
     this.head.append(this.dot, this.nameBox, this.held.element, this.disclosure);
     this.progressBox.append(this.progressLabel, this.progressDetail, this.receiptActions);
-    this.foldBox.append(this.foldMark, this.foldText);
+    this.foldBox.append(this.foldMark, this.foldText, this.foldCounts);
     this.element.append(this.head, this.foldBox, this.soloBox, this.grip, this.progressBox, this.agentBox);
     // One door per task (#355): clicking another task opens it on its lead and leaves it folded as it was; clicking
     // the open task's row folds or unfolds its conversations. The folded line always opens the lead.
@@ -674,13 +677,21 @@ class TaskView {
     // Folded until unfolded, the open task too: its tabs are on screen, and the sidebar stays one line per task.
     const expanded = expandable && (this.expanded ?? false);
     const order = getAgentOrder()[task.id];
-    const lead = expandable ? taskLead(task, agents, order) : undefined;
-    const line = expandable && !expanded ? foldedLine(task, agents, order, ctx.now) : null;
+    const line = expandable && !expanded ? folded(task, agents, order, ctx.now) : null;
     this.foldBox.hidden = !line;
-    if (line && lead) {
-      paintMark(this.foldMark, lead);
-      if (this.foldText.textContent !== line) this.foldText.textContent = line;
-      this.foldBox.title = tr(`组长：${agentLabel(lead)}，点开到它`, `Lead: ${agentLabel(lead)}. Click to open it.`);
+    if (line) {
+      paintMark(this.foldMark, line.lead);
+      const state = statusLabel(line.leadKey);
+      if (this.foldText.textContent !== state) this.foldText.textContent = state;
+      const shown = JSON.stringify(line.counts);
+      if (shown !== this.foldShown) {
+        this.foldShown = shown;
+        const counts = line.counts.flatMap(([key, n]) => [el("span", `dot s-${key}`), el("span", "task-fold-count", String(n))]);
+        this.foldCounts.replaceChildren(el("span", "task-fold-plus", `+${line.counts.reduce((sum, [, n]) => sum + n, 0)}`), ...counts);
+      }
+      const said = tr(`组长 ${agentLabel(line.lead)}：${line.text}。点开到它。`, `Lead ${agentLabel(line.lead)}: ${line.text}. Click to open it.`);
+      this.foldBox.title = said;
+      this.foldBox.setAttribute("aria-label", said);
     }
     const held = heldSummary(expanded ? [] : mine, ctx.now);
     this.held.set(held.count, held.text);
@@ -695,7 +706,7 @@ class TaskView {
     this.agentBox.hidden = !expanded;
     const open = expanded ? leadFirst(task, agents, order) : [];
     const rows = cached(this.rows, open.map((a) => a.name), (name) => new Row(name, this.actions, task.id));
-    open.forEach((agent, i) => rows[i].update(agent, agent.name === ctx.activeAgent, ctx.now, agentLabel(agent), agent === lead));
+    open.forEach((agent, i) => rows[i].update(agent, agent.name === ctx.activeAgent, ctx.now, agentLabel(agent), i === 0));
     syncChildren(this.agentBox, rows.map((r) => r.element));
   }
 }
