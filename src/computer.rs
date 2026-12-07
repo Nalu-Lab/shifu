@@ -8,6 +8,7 @@ mod runtime;
 #[cfg(target_os = "macos")]
 mod record;
 mod guide;
+mod mcp;
 mod observation;
 pub(crate) mod foreground;
 
@@ -15,6 +16,7 @@ pub const HELP: &str = "shifu computer — 操作本机窗口，不依赖 Orca
 
   doctor [--json]               检查辅助程序、签名和系统权限，不打开授权框
   guide [--json]
+  mcp                           以 MCP 服务器（标准输入输出）提供以下操作，截图作为图片返回
   install                       把 Shifu 自带的辅助程序装到 ~/Applications（首次操作时也会自动装）
   capabilities / list-apps / permissions / stop
   stop-all                      让所有 Agent 停止改变屏幕（任何人可用）；resume 由本人恢复，macOS 确认本人
@@ -37,6 +39,7 @@ pub const HELP: &str = "shifu computer — 操作本机窗口，不依赖 Orca
   drag --app <应用> --from-element-index N --to-element-index N
 
 所有操作返回 JSON；截图保存为本地文件。先读窗口再使用返回的控件索引。
+--snapshot-id 把控件索引绑定到读出它的那次快照（result.snapshot.id）；辅助程序手里的已不是那次快照时拒绝（observe_first）。
 --text-stdin / --value-stdin 从标准输入读文字。--session 指定独立操作上下文。
 --full-tree 要求动作返回完整控件树；默认可返回基于上次完整快照的变化。
 --element-frames 给每个控件附上它在本次截图里的像素框 [x,y,宽,高]（snapshot.elementFrames）。
@@ -62,6 +65,7 @@ pub const HELP_EN: &str = "shifu computer — operate windows on this Mac, witho
 
   doctor [--json]               check the helper, its signature and system permissions; opens no permission prompt
   guide [--json]
+  mcp                           serve these operations as an MCP server (stdio); screenshots come back as images
   install                       install the helper Shifu ships into ~/Applications (also done on first use)
   capabilities / list-apps / permissions / stop
   stop-all                      stop every agent from changing the screen (anyone may); resume is the person's, confirmed by macOS
@@ -84,6 +88,7 @@ pub const HELP_EN: &str = "shifu computer — operate windows on this Mac, witho
   drag --app <app> --from-element-index N --to-element-index N
 
 Every action returns JSON; screenshots are saved as local files. Read the window first, then use the element indexes it returns.
+--snapshot-id binds element indexes to the snapshot they were read from (result.snapshot.id); the helper refuses (observe_first) once it no longer holds that snapshot.
 --text-stdin / --value-stdin read the text from standard input. --session picks a separate operation context.
 --full-tree makes an action return the full element tree; by default it may return the changes since the last full snapshot.
 --element-frames adds each element's box in this screenshot's pixels, [x,y,width,height] (snapshot.elementFrames).
@@ -121,6 +126,7 @@ pub fn run(args: &[String]) -> Result<(), String> {
             return Ok(());
         }
         if args[0] == "_serve" { return runtime::serve(); }
+        if args[0] == "mcp" { return mcp::run(&args[1..]); }
         if args[0] == "install" {
             let response = runtime::install()?;
             println!("{}", serde_json::to_string_pretty(&response).map_err(|e| e.to_string())?);
@@ -157,7 +163,7 @@ pub fn run(args: &[String]) -> Result<(), String> {
             runtime::ensure_current_relay()?;
         }
         let gate = foreground::Gate::from_environment(runtime::home()?)?;
-        let mut response = dispatch(r, &gate, &fixed, stopped_at_start, runtime::call)?;
+        let mut response = dispatch(r, &gate, &fixed, stopped_at_start, runtime::call_unless)?;
         hand_over(&mut response, runtime::persist_screenshot, &mut std::io::stdout().lock(), runtime::acknowledge)
             .map_err(|e| crate::trf!("无法输出结果：{e}", "Cannot write the result: {e}"))?;
         if response["ok"] == false { return Err(crate::lang::tr("操作未完成，原因见上方 error", "The action did not complete; see error above").into()); }
@@ -208,7 +214,7 @@ fn attribute_with(request: &mut Value, shifu_id: Option<&str>, shifu_home: &std:
 /// same way.
 #[cfg(target_os = "macos")]
 fn dispatch(request: Value, gate: &foreground::Gate, fixed: &std::path::Path, stopped_at_start: bool,
-    mut call: impl FnMut(Value) -> Result<Value, String>) -> Result<Value, String> {
+    mut call: impl FnMut(Value, &dyn Fn() -> Option<Value>) -> Result<Value, String>) -> Result<Value, String> {
     let guarded = record::guarded(request["method"].as_str().unwrap_or(""), &request["params"]);
     if stopped_at_start && guarded {
         return Ok(record::Relay::new(fixed.to_path_buf()).refuse(request, "computer_stopped"));
@@ -217,9 +223,9 @@ fn dispatch(request: Value, gate: &foreground::Gate, fixed: &std::path::Path, st
     let method = request["method"].as_str().unwrap_or("").to_string();
     // Whether the request itself went out (not just a capability handshake): if it did, the relay recorded it.
     let mut sent = false;
-    let response = observation::execute_gated(request, gate, |r: Value| {
+    let response = observation::execute_gated(request, gate, |r: Value, before_write: &dyn Fn() -> Option<Value>| {
         if r["method"] != "handshake" { sent = true; }
-        call(r)
+        call(r, before_write)
     })?;
     let local = match response["error"]["code"].as_str() {
         Some(code @ ("user_active" | "foreground_disabled")) if guarded => Some(code),
@@ -303,6 +309,7 @@ pub fn request(args: &[String], namespace: &str) -> Result<Value, String> {
             "--wait-for-window" => ("waitForWindow", "text"),
             "--expect-path" => ("expectPath", "text"), "--expect-missing-path" => ("expectMissingPath", "text"),
             "--foreground-fallback" => ("foregroundFallback", "bool"),
+            "--snapshot-id" => ("snapshotId", "text"),
             "--text-stdin" => ("text", "stdin"), "--value-stdin" => ("value", "stdin"),
             _ => return Err(crate::trf!("不认识的选项 {flag}", "Unknown option {flag}")),
         };
@@ -361,7 +368,7 @@ mod tests {
         let waited = std::rc::Rc::new(std::cell::Cell::new(false));
         let seen = waited.clone();
         let gate = foreground::Gate {
-            mode: foreground::Mode::WhenIdle, idle_seconds: 10.0, sleep: Box::new(|_| {}), clock: None,
+            mode: foreground::Mode::WhenIdle, idle_seconds: 10.0, sleep: Box::new(|_| {}), clock: None, stop: Box::new(|| false),
             person_idle: Box::new(move || {
                 // Were the request to wait, the person resumes meanwhile.
                 seen.set(true);
@@ -374,7 +381,7 @@ mod tests {
         assert!(stopped_at_start);
         // The person resumes before the request is dispatched: it still started while stopped.
         record::resume(&control, std::time::SystemTime::now(), |_| Ok(())).unwrap();
-        let response = dispatch(r, &gate, &control, stopped_at_start, |_| panic!("sent to a relay")).unwrap();
+        let response = dispatch(r, &gate, &control, stopped_at_start, |_, _| panic!("sent to a relay")).unwrap();
         assert_eq!(response["error"]["code"], "computer_stopped");
         assert!(!waited.get(), "it did not wait for the person");
         let day = std::fs::read_dir(control.join("actions")).unwrap().flatten().find(|e| e.path().extension().is_some_and(|x| x == "jsonl")).unwrap();
@@ -416,7 +423,7 @@ mod tests {
         assert!(!attribute_with(&mut r, None, &control, start));
         let gate = foreground::test_gate(foreground::Mode::WhenIdle, vec![f64::MAX]);
         let mut relay = record::Relay::new(control.clone());
-        let response = dispatch(r, &gate, &control, false, |r| relay.handle(r, |_| panic!("typed"))).unwrap();
+        let response = dispatch(r, &gate, &control, false, |r, _| relay.handle(r, |_| panic!("typed"))).unwrap();
         assert_eq!(response["error"]["code"], "computer_stopped", "{response}");
         let _ = std::fs::remove_dir_all(&control);
     }
@@ -476,11 +483,11 @@ mod tests {
     fn a_foreground_request_refused_by_the_gate_is_recorded_without_being_sent() {
         let control = std::env::temp_dir().join(format!("shifu-gate-record-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&control);
-        let gate = foreground::Gate { mode: foreground::Mode::Never, idle_seconds: 10.0, sleep: Box::new(|_| {}), clock: None,
+        let gate = foreground::Gate { mode: foreground::Mode::Never, idle_seconds: 10.0, sleep: Box::new(|_| {}), clock: None, stop: Box::new(|| false),
             person_idle: Box::new(|| Some(0.0)) };
         let r = request(&args(&["paste-text", "--app", "x", "--text", "hello"]), "a").unwrap();
         let mut relay = record::Relay::new(control.clone());
-        let response = dispatch(r, &gate, &control, false, |r| relay.handle(r, |_| panic!("dispatched"))).unwrap();
+        let response = dispatch(r, &gate, &control, false, |r, _| relay.handle(r, |_| panic!("dispatched"))).unwrap();
         assert_eq!(response["error"]["code"], "foreground_disabled");
         let day = std::fs::read_dir(control.join("actions")).unwrap().flatten().find(|e| e.path().extension().is_some_and(|x| x == "jsonl")).unwrap();
         let line: Value = serde_json::from_str(std::fs::read_to_string(day.path()).unwrap().trim()).unwrap();
@@ -499,7 +506,7 @@ mod tests {
         // The helper answers the handshake without `actions.typeTextElement`.
         let mut r = request(&args(&["type-text", "--app", "x", "--element-index", "3", "--text", "secret words"]), "a").unwrap();
         r["stopGeneration"] = json!(0);
-        let response = dispatch(r, &gate, &control, false, |r| relay.handle(r, |r| {
+        let response = dispatch(r, &gate, &control, false, |r, _| relay.handle(r, |r| {
             assert_eq!(r["method"], "handshake", "the type-text request was sent");
             Ok(json!({"id":1,"ok":true,"result":{"supports":{"actions":{}}}}))
         })).unwrap();
@@ -516,7 +523,7 @@ mod tests {
         relay.helper_current = false;
         let mut r = request(&args(&["click", "--app", "x", "--element-index", "1"]), "a").unwrap();
         r["stopGeneration"] = json!(0);
-        let response = dispatch(r, &gate, &control, false, |r| relay.handle(r, |_| panic!("dispatched"))).unwrap();
+        let response = dispatch(r, &gate, &control, false, |r, _| relay.handle(r, |_| panic!("dispatched"))).unwrap();
         assert_eq!(response["error"]["code"], "feature_unsupported");
         assert_eq!(lines().len(), 2);
         let _ = std::fs::remove_dir_all(&control);

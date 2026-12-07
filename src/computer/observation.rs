@@ -229,11 +229,31 @@ fn window_check(inventory: &Value, title: &str, previous_ids: Option<&HashSet<u6
 }
 
 #[cfg(test)]
-pub fn execute(request: Value, call: impl FnMut(Value) -> Result<Value, String>) -> Result<Value, String> {
-    execute_gated(request, &foreground::test_gate(foreground::Mode::WhenIdle, vec![f64::MAX]), call)
+pub fn execute(request: Value, mut call: impl FnMut(Value) -> Result<Value, String>) -> Result<Value, String> {
+    execute_gated(request, &foreground::test_gate(foreground::Mode::WhenIdle, vec![f64::MAX]), |r, _| call(r))
 }
 
-pub fn execute_gated(mut request: Value, gate: &Gate, mut call: impl FnMut(Value) -> Result<Value, String>) -> Result<Value, String> {
+/// The code of a request that was abandoned before it was written to the helper (an MCP client cancelled or went
+/// away): nothing reached the helper, so nothing of the person's input since admission is the agent's.
+pub const NOT_SENT: &str = "cancelled_before_send";
+
+/// The response for a request abandoned before it was written.
+pub fn not_sent() -> Value {
+    not_written(NOT_SENT, crate::lang::tr("请求已取消或客户端已断开，未发送给辅助程序", "The request was cancelled or the client went away; it was not sent to the helper"))
+}
+
+/// A failure known to come before any byte of the request was written (the relay could not be reached or started,
+/// the request was too large, the caller gave up): `result.notSent` marks it, so nothing since admission is taken
+/// for the agent's own input. A failure that may come after a write stays an `Err`.
+pub fn not_written(code: &str, message: &str) -> Value {
+    json!({"ok":false,"error":{"code":code,"message":message},
+        "result":{"notSent":true,"recovery":{"automaticRetry":false,"actionReported":false,"nextStep":"stop"}}})
+}
+
+/// `call` sends one request; the check it is given runs just before the write and, when it returns a response,
+/// that response stands in for the request, which is not written (`runtime::call_unless`).
+pub fn execute_gated(mut request: Value, gate: &Gate, mut call: impl FnMut(Value, &dyn Fn() -> Option<Value>) -> Result<Value, String>) -> Result<Value, String> {
+    let mut call_now = |request: Value| call(request, &|| None);
     let params = &request["params"];
     let verification_capabilities = [
         (params["backgroundOnly"] == true && request["method"] != "handshake", "input", "backgroundOnly", "background_only_unsupported", crate::lang::tr("严格后台模式", "strict background mode")),
@@ -248,10 +268,12 @@ pub fn execute_gated(mut request: Value, gate: &Gate, mut call: impl FnMut(Value
         (params["elementFrames"] == true, "observation", "screenshotPixelFrames", "feature_unsupported", crate::lang::tr("控件截图像素框", "element frames in screenshot pixels")),
         // An older helper would ignore the ID and click a screen that may have changed.
         (!params["captureId"].is_null(), "actions", "captureId", "feature_unsupported", crate::lang::tr("截图 captureId 核对", "checking a screenshot's captureId")),
+        // An older helper would ignore the snapshot ID and use whatever snapshot it holds.
+        (!params["snapshotId"].is_null(), "actions", "snapshotBinding", "feature_unsupported", crate::lang::tr("按快照核对控件索引", "binding element indexes to the snapshot they were read from")),
     ];
     if verification_capabilities.iter().any(|&(required, ..)| required) {
         // Older helpers ignore unknown parameters. Verify support before sending the target request.
-        let capabilities = call(carried(&request, json!({"id":1,"method":"handshake","params":{}})))?;
+        let capabilities = call_now(carried(&request, json!({"id":1,"method":"handshake","params":{}})))?;
         if capabilities["ok"] == false { return Ok(capabilities); }
         for (required, category, capability, code, label) in verification_capabilities {
             if !required || (capabilities["ok"] == true && capabilities["result"]["supports"][category][capability] == true) {
@@ -267,7 +289,8 @@ pub fn execute_gated(mut request: Value, gate: &Gate, mut call: impl FnMut(Value
     let params = &request["params"];
     let foreground_budget = params["idleWaitMs"].as_u64().or_else(|| params["timeoutMs"].as_u64())
         .map_or(foreground::DEFAULT_WAIT, Duration::from_millis);
-    let mut gate_details = match foreground::reason(request["method"].as_str().unwrap_or(""), &request["params"]) {
+    let gate_reason = foreground::reason(request["method"].as_str().unwrap_or(""), &request["params"]);
+    let mut gate_details = match gate_reason {
         None => None,
         Some(reason) => match foreground::admit(gate, reason, foreground_budget) {
             Ok(details) => Some(details),
@@ -286,7 +309,7 @@ pub fn execute_gated(mut request: Value, gate: &Gate, mut call: impl FnMut(Value
     let window_title = options["waitForWindow"].as_str();
     let is_read = request["method"] == "getAppState";
     let window_baseline = if !is_read && window_title.is_some() {
-        let inventory = call(window_query(&request))?;
+        let inventory = call_now(window_query(&request))?;
         if inventory["ok"] != true { return Ok(inventory); }
         let result = &inventory["result"];
         let pid = result["app"]["pid"].as_u64().ok_or(crate::lang::tr("无法确定窗口所属进程，动作未发送", "Cannot tell which process owns the window; the action was not sent"))?;
@@ -309,14 +332,31 @@ pub fn execute_gated(mut request: Value, gate: &Gate, mut call: impl FnMut(Value
     let timeout = Duration::from_millis(options["timeoutMs"].as_u64().unwrap_or(5000));
     let start = Instant::now();
     let explicit_window = !request["params"]["windowId"].is_null() || !request["params"]["windowIndex"].is_null();
-    let response = call(request.clone());
+    // Starting the relay can take seconds: the person may have come back meanwhile, so admission is checked again
+    // right before the write, without waiting. A refusal then is the answer, and nothing is written.
+    let readmitted = std::cell::RefCell::new(None);
+    let recheck = || {
+        let reason = gate_reason.filter(|_| gate_details.is_some())?;
+        match foreground::admit(gate, reason, Duration::ZERO) {
+            Ok(fresh) => { *readmitted.borrow_mut() = Some(fresh); None }
+            Err(mut refusal) => { refusal["result"]["notSent"] = json!(true); Some(refusal) }
+        }
+    };
+    let response = call(request.clone(), &recheck);
+    let sent = !matches!(&response, Ok(r) if r["result"]["notSent"] == true);
+    if let (Some(details), Some(fresh)) = (&mut gate_details, readmitted.into_inner()) {
+        // Only input after the last admission can be the agent's.
+        for key in ["admittedAt", "idleSeconds"] { details[key] = fresh[key].clone(); }
+    }
     if let Some(details) = &mut gate_details {
-        gate.remember(details);
+        // Only input the helper may have made is the agent's; a request never written made none.
+        if sent { gate.remember(details); }
         details.as_object_mut().unwrap().remove("admittedAt");
     }
     let mut response = response?;
+    // A refusal at the last check carries its own measurement (the person active again), which stays.
     if let Some(details) = &gate_details
-        && response["result"].is_object() { response["result"]["foregroundGate"] = details.clone(); }
+        && response["result"].is_object() && response["result"]["foregroundGate"].is_null() { response["result"]["foregroundGate"] = details.clone(); }
     let action = response["result"]["action"].clone();
     let mut used_foreground = false;
     let mut fallback_skipped: Option<&str> = None;
@@ -346,7 +386,7 @@ pub fn execute_gated(mut request: Value, gate: &Gate, mut call: impl FnMut(Value
         let check_results = (|| {
             let mut checks = conditions(&options, &response)?;
             if let (Some(title), Some(query)) = (window_title, &window_request) {
-                checks.push(window_check(&call(query.clone())?, title, window_baseline.as_ref())?);
+                checks.push(window_check(&call(query.clone(), &|| None)?, title, window_baseline.as_ref())?);
             }
             Ok(checks)
         })();
@@ -400,7 +440,24 @@ pub fn execute_gated(mut request: Value, gate: &Gate, mut call: impl FnMut(Value
                 Err(refusal) => fallback_skipped = Some(if refusal["error"]["code"] == "user_active" { "user_active" } else { "foreground_disabled" }),
             }
         }
-        response = match call(request.clone()) {
+        // A poll that may bring the window forward checks the person once more right before the write, as the
+        // first request does: the relay may have restarted, and they may have come back while it did.
+        let brief = request["params"]["briefForeground"] == true;
+        let recheck = || {
+            if !brief { return None; }
+            foreground::admit(gate, "foreground_fallback", Duration::ZERO).err()
+                .map(|mut refusal| { refusal["result"]["notSent"] = json!(true); refusal })
+        };
+        let mut polled = call(request.clone(), &recheck);
+        if brief && matches!(&polled, Ok(r) if r["result"]["notSent"] == true) {
+            // Not written: poll in the background instead, and try the fallback again on a later poll.
+            let code = polled.as_ref().map_or("", |r| r["error"]["code"].as_str().unwrap_or(""));
+            fallback_skipped = Some(if code == "foreground_disabled" { "foreground_disabled" } else { "user_active" });
+            used_foreground = false;
+            request["params"].as_object_mut().unwrap().remove("briefForeground");
+            polled = call(request.clone(), &|| None);
+        }
+        response = match polled {
             Ok(response) => response,
             Err(message) if !action.is_null() => {
                 json!({"ok":false,"error":{"code":"observation_failed","message":message},"result":{"postcondition":{"state":"observation_failed"}}})
@@ -498,6 +555,17 @@ mod tests {
         assert_eq!(response["ok"], false);
         assert_eq!(response["error"]["code"], "background_only_unsupported");
         assert_eq!(response["result"]["recovery"]["actionReported"], false);
+    }
+
+    #[test]
+    fn a_snapshot_id_is_not_sent_to_a_helper_that_would_ignore_it() {
+        let mut methods = Vec::new();
+        let response = execute(request("click", json!({"elementIndex":3,"snapshotId":"s1"})), |r| {
+            methods.push(r["method"].as_str().unwrap().to_owned());
+            Ok(json!({"ok":true,"result":{"supports":{"actions":{"click":true}}}}))
+        }).unwrap();
+        assert_eq!(methods, ["handshake"]);
+        assert_eq!(response["error"]["code"], "feature_unsupported");
     }
 
     #[test]
@@ -731,7 +799,7 @@ mod tests {
         for (gate, code) in [(test_gate(Mode::WhenIdle, vec![1.0]), "user_active"), (test_gate(Mode::Never, vec![1000.0]), "foreground_disabled")] {
             for (method, options) in [("click", json!({"restoreWindow":true,"elementIndex":1,"timeoutMs":0})), ("pasteText", json!({"text":"x","timeoutMs":0}))] {
                 let mut sent = vec![];
-                let r = execute_gated(request(method, options), &gate, |q| {
+                let r = execute_gated(request(method, options), &gate, |q, _| {
                     if q["method"] == "handshake" { return Ok(restoring_helper()); }
                     sent.push(q["method"].clone()); Ok(snapshot("0 window"))
                 }).unwrap();
@@ -741,7 +809,7 @@ mod tests {
             }
         }
         let idle = test_gate(Mode::WhenIdle, vec![30.0]);
-        let r = execute_gated(request("click", json!({"restoreWindow":true,"elementIndex":1})), &idle, |q| {
+        let r = execute_gated(request("click", json!({"restoreWindow":true,"elementIndex":1})), &idle, |q, _| {
             if q["method"] == "handshake" { return Ok(restoring_helper()); }
             Ok(json!({"ok":true,"result":{"action":{"targetWindowId":1}}}))
         }).unwrap();
@@ -762,7 +830,7 @@ mod tests {
     #[test]
     fn foreground_fallback_is_skipped_while_the_person_works() {
         let gate = foreground::test_gate(foreground::Mode::WhenIdle, vec![0.5]);
-        let r = execute_gated(request("getAppState", json!({"waitFor":"body","timeoutMs":20,"foregroundFallback":true})), &gate, |q| {
+        let r = execute_gated(request("getAppState", json!({"waitFor":"body","timeoutMs":20,"foregroundFallback":true})), &gate, |q, _| {
             if q["method"] == "handshake" { return Ok(restoring_helper()); }
             assert_ne!(q["params"]["briefForeground"], true);
             Ok(snapshot("0 window"))

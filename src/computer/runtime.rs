@@ -171,19 +171,39 @@ pub(super) fn open_permissions(setup: impl FnOnce() -> Result<PathBuf, String>, 
     Ok(())
 }
 
-pub fn call(request: Value) -> Result<Value, String> {
+pub fn call(request: Value) -> Result<Value, String> { call_unless(request, &|| None) }
+
+/// One request to the relay, starting it if needed. `before_write` runs after connecting, which can take seconds
+/// while the relay starts, and immediately before the request is written: a response from it (the caller gave up,
+/// or the person became active meanwhile) is returned instead and nothing is written. Failures before the write
+/// (too large, relay not reachable or not started) are `observation::not_written` responses; only a failure that may
+/// follow the write is an `Err`.
+pub fn call_unless(request: Value, before_write: &dyn Fn() -> Option<Value>) -> Result<Value, String> {
     // A response this CLI moved past without confirming was not handled: the relay reads end-of-file.
     PENDING.with(|pending| pending.borrow_mut().take());
     if request.to_string().len() as u64 + 1 > MAX_REQUEST {
-        return Err(crate::lang::tr("请求超过传输上限，未执行任何操作", "The request is over the transfer limit; nothing was done").into());
+        return Ok(super::observation::not_written("request_too_large", crate::lang::tr("请求超过传输上限，未执行任何操作", "The request is over the transfer limit; nothing was done")));
     }
+    let mut stream = match connect(&request) {
+        Ok(Some(stream)) => stream,
+        Ok(None) => return Ok(json!({"ok":true,"result":{"stopped":true}})),
+        Err(e) => return Ok(super::observation::not_written("relay_unavailable", &e)),
+    };
+    if let Some(stopped) = before_write() { return Ok(stopped); }
+    let response = exchange(&mut stream, &request)?;
+    PENDING.with(|pending| *pending.borrow_mut() = Some(stream));
+    Ok(response)
+}
+
+/// A connection to the relay, starting it if needed; `None` for a `stop` with no relay running. Writes nothing.
+fn connect(request: &Value) -> Result<Option<UnixStream>, String> {
     let home = home()?;
     private_dir(&home)?;
     let socket = home.join("bridge.sock");
-    let mut stream = match UnixStream::connect(&socket) {
+    let stream = match UnixStream::connect(&socket) {
         Ok(s) => s,
         Err(e) if matches!(e.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::ConnectionRefused) => {
-            if request["method"] == "stop" { return Ok(json!({"ok":true,"result":{"stopped":true}})); }
+            if request["method"] == "stop" { return Ok(None); }
             helper()?;
             let log = OpenOptions::new().create(true).append(true).mode(0o600).open(home.join("runtime.log")).map_err(|e| e.to_string())?;
             Command::new(std::env::current_exe().map_err(|e| e.to_string())?)
@@ -204,9 +224,7 @@ pub fn call(request: Value) -> Result<Value, String> {
         }
         Err(e) => return Err(e.to_string()),
     };
-    let response = exchange(&mut stream, &request)?;
-    PENDING.with(|pending| *pending.borrow_mut() = Some(stream));
-    Ok(response)
+    Ok(Some(stream))
 }
 
 /// Replaces a relay started by an older Shifu, which would neither check the stop switch nor keep the record: it
