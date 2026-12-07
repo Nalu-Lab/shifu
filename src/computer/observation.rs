@@ -403,6 +403,7 @@ pub fn execute_gated(mut request: Value, gate: &Gate, mut call: impl FnMut(Value
         if !response["result"].is_object() { response["result"] = json!({}); }
         let (next_step, message) = match response["error"]["code"].as_str() {
             Some("permission_denied") => ("check_permissions", crate::lang::tr("请检查辅助功能与屏幕录制权限，完成授权后再决定下一步；不会自动重试", "Check the Accessibility and Screen Recording permissions, and decide the next step once access is granted; nothing is retried automatically")),
+            Some("pixel_fallback_needs_background") => ("use_background", crate::lang::tr("这个控件只能按像素点击或滚动，前台模式不这样做；请去掉 --restore-window 重试，走带核对的后台路径", "This element can only be clicked or scrolled by pixels, which foreground mode does not do; retry without --restore-window so the checked background path is used")),
             Some("app_blocked" | "invalid_argument" | "background_only_unsupported") => ("stop", crate::lang::tr("请停止当前请求，检查应用限制、后台模式或修正参数后再决定下一步", "Stop this request; check the app's limits or background mode, or fix the options, before deciding the next step")),
             _ => ("observe", crate::lang::tr("请先观察当前状态，确认动作是否已执行，再决定下一步；不会自动重试", "Observe the current state first and confirm whether the action ran before deciding the next step; nothing is retried automatically")),
         };
@@ -907,6 +908,16 @@ mod tests {
         assert_eq!(r["error"]["code"], "stale_capture");
         assert_eq!(r["result"]["recovery"]["nextStep"], "observe");
         assert_eq!(r["result"]["recovery"]["automaticRetry"], false);
+    }
+
+    #[test]
+    fn a_refused_foreground_pixel_fallback_points_to_the_background_path() {
+        let r = execute(json!({"id":1,"method":"click","params":{"app":"x","elementIndex":3,"restoreWindow":true}}), |q| {
+            if q["method"] == "handshake" { return Ok(json!({"ok":true,"result":{"supports":{"input":{"foregroundRestore":true}}}})); }
+            Ok(json!({"ok":false,"error":{"code":"pixel_fallback_needs_background","message":"retry without --restore-window"}}))
+        }).unwrap();
+        assert_eq!(r["error"]["code"], "pixel_fallback_needs_background");
+        assert_eq!(r["result"]["recovery"]["nextStep"], "use_background");
     }
     #[test]
     fn stopped_drag_reports_an_unknown_effect_and_asks_to_observe() {

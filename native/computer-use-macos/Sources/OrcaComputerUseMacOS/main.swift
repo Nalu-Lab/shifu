@@ -867,26 +867,34 @@ final class Provider {
     /// The snapshot an action works on. With a capture ID (background only), the requested window is resolved, checked
     /// against the capture, and only that window is then read. Without one, the stacking order before the single
     /// --restore-window raise is kept for element pixel fallbacks.
-    private func actionSnapshot(_ capture: CaptureRecord?, params: [String: JSONValue], pointKeys: [(String, String)]) throws -> (snapshot: Snapshot, preRaise: PreRaiseStack) {
-        guard let capture else {
-            // Raising the target for --restore-window can hide a window that covered an element since the last read.
-            let preRaise: PreRaiseStack = isForegroundRequest(params) ? .read(onScreenCaptureWindows()) : .notRaised
-            return (try currentSnapshot(params: params), preRaise)
+    /// The snapshot an action works on. With a capture ID (background only), the requested window is resolved,
+    /// checked against the capture, and only that window is then read; a target that closes at any point before that
+    /// read reads as a changed screen (`stale_capture`), since the ID is already spent.
+    private func actionSnapshot(_ capture: CaptureRecord?, params: [String: JSONValue], pointKeys: [(String, String)]) throws -> Snapshot {
+        guard let capture else { return try currentSnapshot(params: params) }
+        func closedTargetIsStale<T>(_ body: () throws -> T) throws -> T {
+            do {
+                return try body()
+            } catch let error as ProviderError where CaptureTargetLoss.isClosedTarget(code: error.code) {
+                throw ProviderError.coded("stale_capture", "\(error.message); the capture no longer matches, so nothing was sent. Observe again and use the new captureId")
+            }
         }
-        // Guarded actions run in the background (captureId with --restore-window is refused), so nothing is raised:
-        // resolve the window, check it against the capture, then read exactly that window.
-        let target: CGWindowID
-        do {
-            target = try unraisedWindowId(params)
-        } catch let error as ProviderError where ["app_not_found", "window_not_found"].contains(error.code) {
-            // The capture's ID is spent: a closed target reads as a changed screen, like every other case.
-            throw ProviderError.coded("stale_capture", "\(error.message); the capture no longer matches, so nothing was sent. Observe again and use the new captureId")
-        }
+        let target = try closedTargetIsStale { try unraisedWindowId(params) }
         try precheckCapture(capture, target: target, params: params, pointKeys: pointKeys)
         var pinned = params
         pinned.removeValue(forKey: "windowIndex")
         pinned["windowId"] = .number(Double(target))
-        return (try currentSnapshot(params: pinned), .notRaised)
+        return try closedTargetIsStale { try currentSnapshot(params: pinned) }
+    }
+
+    /// Refuses, before anything is raised, an element-index action under --restore-window that would have to be
+    /// dispatched by pixels (`ElementDispatchRoute`).
+    private func refusePixelFallbackInForeground(_ params: [String: JSONValue], needsPixels: (ElementRecord?) -> Bool) throws {
+        guard isForegroundRequest(params) else { return }
+        let cached = try? cachedSnapshot(params: params)
+        let index = try optionalInteger(params, "elementIndex")
+        let record = index.flatMap { index in cached?.elements[index] }
+        if needsPixels(record) { throw pixelFallbackNeedsBackground() }
     }
 
     private func buildSnapshot(
@@ -1076,8 +1084,6 @@ final class Provider {
 
     private func click(params: [String: JSONValue]) throws -> [String: Any] {
         try rejectCaptureIdWithElements(params, keys: ["elementIndex"])
-        let capture = try redeemCapture(params)
-        let (snapshot, preRaise) = try actionSnapshot(capture, params: params, pointKeys: [("x", "y")])
         let button = try mouseButton(params["mouseButton"]?.string)
         let count = try positiveInteger(params["clickCount"]?.number, defaultValue: 1, name: "clickCount")
         guard count <= SyntheticMouseClickDelivery.maxClickCount else {
@@ -1088,22 +1094,31 @@ final class Provider {
         }
         let modifiers = try KeyMap.parseModifiers(params["modifiers"]?.string)
         let foreground = isForegroundRequest(params)
-        // One raise only, at the start (in currentSnapshot). Raising again after the tree walk could put the target
-        // back over a window the person brought forward meanwhile and hide it from the final stacking check.
+        let accessibilityClick = modifiers.isEmpty && count <= 1 && button.hasAccessibilityAction
+        let clickActions = button == .right ? ["AXShowMenu"] : ["AXPress", "AXConfirm", "AXOpen"]
+        if params["elementIndex"] != nil {
+            try refusePixelFallbackInForeground(params) { record in
+                !(accessibilityClick && (record.map { offers($0, clickActions) } ?? true))
+            }
+        }
+        let capture = try redeemCapture(params)
+        let snapshot = try actionSnapshot(capture, params: params, pointKeys: [("x", "y")])
+        // One raise only, at the start (in currentSnapshot), and no pixel fallback after it.
         if let elementIndex = try optionalInteger(params, "elementIndex") {
             let record = try element(snapshot, elementIndex)
             if !foreground {
                 try requireBackgroundClickAllowed(backgroundClickHit(record.element, snapshot: snapshot))
             }
-            if modifiers.isEmpty,
-               count <= 1,
-               button.hasAccessibilityAction,
+            if accessibilityClick,
                let actionName = try performClickAction(record: record, mouseButton: button) {
                 return actionMetadata(targetWindowId: snapshot.windowId, path: "accessibility", actionName: actionName)
             }
+            if ElementDispatchRoute.route(accessibilityAction: false, foreground: foreground) == .refused {
+                throw pixelFallbackNeedsBackground()
+            }
             if let point = center(record.localFrame, in: snapshot.windowBounds) {
                 let baseline = try elementBaseline(params, snapshot: snapshot)
-                try requireElementPointCurrent(baseline, snapshot: snapshot, points: [point], preRaise: preRaise)
+                try requireElementPointCurrent(baseline, snapshot: snapshot, points: [point])
                 try clickPointer(at: point, button: button, count: count, modifiers: modifiers, snapshot: snapshot, foreground: foreground, element: record.element, baseline: baseline)
                 return actionMetadata(
                     targetWindowId: snapshot.windowId,
@@ -1291,10 +1306,16 @@ final class Provider {
 
     private func scroll(params: [String: JSONValue]) throws -> [String: Any] {
         try rejectCaptureIdWithElements(params, keys: ["elementIndex"])
-        let capture = try redeemCapture(params)
-        let (snapshot, preRaise) = try actionSnapshot(capture, params: params, pointKeys: [("x", "y")])
         let direction = try scrollDirection(try requiredString(params, "direction"))
         let pages = try positiveNumber(params["pages"]?.number, defaultValue: 1, name: "pages")
+        let wholePages = pages.rounded() == pages && boundedInteger(pages, as: Int.self) != nil
+        if params["elementIndex"] != nil {
+            try refusePixelFallbackInForeground(params) { record in
+                !(wholePages && (record.map { offers($0, ["AXScroll\(direction.capitalized)ByPage"]) } ?? true))
+            }
+        }
+        let capture = try redeemCapture(params)
+        let snapshot = try actionSnapshot(capture, params: params, pointKeys: [("x", "y")])
         if let elementIndex = try optionalInteger(params, "elementIndex") {
             let record = try element(snapshot, elementIndex)
             let action = "AXScroll\(direction.capitalized)ByPage"
@@ -1305,11 +1326,14 @@ final class Provider {
                 }
                 return actionMetadata(targetWindowId: snapshot.windowId, path: "accessibility", actionName: action)
             }
+            if ElementDispatchRoute.route(accessibilityAction: false, foreground: isForegroundRequest(params)) == .refused {
+                throw pixelFallbackNeedsBackground()
+            }
             guard let point = center(record.localFrame, in: snapshot.windowBounds) else {
                 throw ProviderError.coded("element_not_found", "element \(record.index) has no scrollable frame")
             }
             let baseline = try elementBaseline(params, snapshot: snapshot)
-            try requireElementPointCurrent(baseline, snapshot: snapshot, points: [point], preRaise: preRaise)
+            try requireElementPointCurrent(baseline, snapshot: snapshot, points: [point])
             try scrollPointer(at: point, direction: direction, pages: pages, snapshot: snapshot, params: params, baseline: baseline)
             return actionMetadata(targetWindowId: snapshot.windowId, path: "synthetic", fallbackReason: "actionUnsupported")
         }
@@ -1321,8 +1345,13 @@ final class Provider {
 
     private func drag(params: [String: JSONValue]) throws -> [String: Any] {
         try rejectCaptureIdWithElements(params, keys: ["fromElementIndex", "toElementIndex"])
+        // An element-index drag is always dispatched by pixels: under --restore-window it is refused before any raise.
+        if params["fromElementIndex"] != nil || params["toElementIndex"] != nil,
+           ElementDispatchRoute.route(accessibilityAction: false, foreground: isForegroundRequest(params)) == .refused {
+            throw pixelFallbackNeedsBackground()
+        }
         let capture = try redeemCapture(params)
-        let (snapshot, preRaise) = try actionSnapshot(capture, params: params, pointKeys: [("fromX", "fromY"), ("toX", "toY")])
+        let snapshot = try actionSnapshot(capture, params: params, pointKeys: [("fromX", "fromY"), ("toX", "toY")])
         try requireOnScreenWindow(snapshot)
         let start: CGPoint
         let end: CGPoint
@@ -1340,7 +1369,7 @@ final class Provider {
             start = fromPoint
             end = toPoint
             let elementBase = try elementBaseline(params, snapshot: snapshot)
-            try requireElementPointCurrent(elementBase, snapshot: snapshot, points: [start, end], preRaise: preRaise)
+            try requireElementPointCurrent(elementBase, snapshot: snapshot, points: [start, end])
             baseline = elementBase
         } else {
             start = try coordinatePoint(params: params, xKey: "fromX", yKey: "fromY", snapshot: snapshot)
@@ -1421,7 +1450,10 @@ final class Provider {
     private func registerCapture(namespace: String, takenAt: Date, windows: [CaptureWindow]?, subject: CGWindowID?, region: CGRect) -> String? {
         guard let windows else { return nil }
         let id = CaptureStore.newId()
-        captures.register(CaptureRecord(namespace: namespace, createdAt: takenAt, windows: windows, subjectWindow: subject, region: region), id: id)
+        captures.register(CaptureRecord(
+            namespace: namespace, createdAt: takenAt, windows: windows, subjectWindow: subject, region: region,
+            expiresAt: takenAt.addingTimeInterval(CaptureStore.lifetime)
+        ), id: id)
         return id
     }
 
@@ -1861,25 +1893,18 @@ private func precheckCapture(_ record: CaptureRecord, target: CGWindowID, params
     try requireCaptureCurrent(record, target: target, points: points)
 }
 
-/// A pixel fallback for an element index, checked against the caller's last read. With --restore-window the
-/// stacking order from before the raise is checked too, since raising can hide what came to cover the element.
-private enum PreRaiseStack {
-    case notRaised
-    /// Read before --restore-window raised the target; nil when the window server did not answer.
-    case read([CaptureWindow]?)
+/// A pixel fallback for an element index (background only), checked against the caller's last read.
+private func requireElementPointCurrent(_ baseline: CaptureRecord, snapshot: Snapshot, points: [CGPoint]) throws {
+    try requireCaptureCurrent(baseline, snapshot: snapshot, points: points)
 }
 
-private func requireElementPointCurrent(_ baseline: CaptureRecord, snapshot: Snapshot, points: [CGPoint], preRaise: PreRaiseStack) throws {
-    if case let .read(stack) = preRaise {
-        guard let preRaise = stack else {
-            throw ProviderError.coded("stale_capture", "the window stacking order could not be read before the window was raised; nothing was sent. Run get-app-state again")
-        }
-        let before = CaptureCoverCheck.check(record: baseline, current: preRaise, target: snapshot.windowId, points: points, ignoringPid: getpid())
-        guard before == .unchanged else {
-            throw ProviderError.coded("stale_capture", "\(before.message) before the window was raised; nothing was sent. Run get-app-state again")
-        }
-    }
-    try requireCaptureCurrent(baseline, snapshot: snapshot, points: points)
+private func pixelFallbackNeedsBackground() -> ProviderError {
+    ProviderError.coded("pixel_fallback_needs_background", "this element has no accessibility action for the request, so it would be dispatched by pixels, which --restore-window does not do (the raise can hide a window that came over it); nothing was sent. Retry without --restore-window so the background path, with its stacking checks, is used")
+}
+
+/// Whether an element offered one of `actions` when it was read.
+private func offers(_ record: ElementRecord, _ actions: [String]) -> Bool {
+    record.actions.contains { name in actions.contains { $0.caseInsensitiveCompare(name) == .orderedSame } }
 }
 
 private struct DeliveredStack {

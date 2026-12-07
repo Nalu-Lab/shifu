@@ -694,28 +694,6 @@ final class ForegroundRestoreArmingTests: XCTestCase {
         XCTAssertEqual(posted, [], "every pair is made before the first press")
     }
 
-    func testAnElementWithoutAXPressIsRefusedWhenAWindowComesForwardDuringTheWalk() {
-        // --restore-window click on an element index whose element has no AXPress, so it falls back to pixels at
-        // its centre. The target is raised once, at the start; the tree walk follows; there is no second raise.
-        let target = CaptureWindow(id: 10, pid: 100, layer: 0, frame: CGRect(x: 0, y: 0, width: 500, height: 500))
-        let mail = CaptureWindow(id: 30, pid: 200, layer: 0, frame: CGRect(x: 100, y: 100, width: 300, height: 300))
-        let centre = CaptureCoverCheck.elementCenter(localFrame: CGRect(x: 180, y: 180, width: 40, height: 40), windowFrame: target.frame)
-        let lastRead = CaptureRecord(namespace: "s", createdAt: Date(), windows: [target, mail], subjectWindow: 10, region: target.frame)
-        var stack = [mail, target]
-        var raises = 0
-        var presses = 0
-        raises += 1 // the single raise at the start
-        stack = [target, mail]
-        let preRaise = [mail, target]
-        stack = [mail, target] // during the walk the person brings Mail forward over the element
-        let before = CaptureCoverCheck.check(record: lastRead, current: preRaise, target: 10, points: [centre])
-        let now = CaptureCoverCheck.check(record: lastRead, current: stack, target: 10, points: [centre])
-        if before == .unchanged, now == .unchanged { presses += 1 }
-        XCTAssertEqual(now, .covered(by: 30, point: centre), "refused with stale_capture")
-        XCTAssertEqual(raises, 1)
-        XCTAssertEqual(presses, 0)
-    }
-
     func testAForegroundScrollOrDragWithAMatchingRecipientAndAStaleCaptureSendsNothing() throws {
         var posted: [String] = []
         XCTAssertThrowsError(try SyntheticMouseClickDelivery.deliverScroll(
@@ -746,5 +724,69 @@ final class ForegroundRestoreArmingTests: XCTestCase {
         arming.arm()
         XCTAssertEqual(arming.finish { self.restore(desk, to: $0) }, "restored")
         XCTAssertEqual(desk.activations, ["Notes"])
+    }
+}
+
+final class ForegroundPixelFallbackTests: XCTestCase {
+    func testAForegroundElementWithoutAnActionIsRefusedEvenIfAWindowCameForwardDuringInventory() {
+        // --restore-window on an element index without AXPress: a window came over the element while the app's
+        // inventory was read, and the raise then hid it from every later stack read. The pixel fallback is refused
+        // outright, so neither a press nor a wheel event is sent.
+        var presses = 0
+        var wheels = 0
+        for action in ["click", "scroll"] {
+            switch ElementDispatchRoute.route(accessibilityAction: false, foreground: true) {
+            case .pixels: if action == "click" { presses += 1 } else { wheels += 1 }
+            case .accessibility, .refused: break
+            }
+        }
+        XCTAssertEqual(ElementDispatchRoute.route(accessibilityAction: false, foreground: true), .refused)
+        XCTAssertEqual(presses, 0)
+        XCTAssertEqual(wheels, 0)
+    }
+
+    func testAccessibilityActionsAndBackgroundFallbacksAreUnchanged() {
+        XCTAssertEqual(ElementDispatchRoute.route(accessibilityAction: true, foreground: true), .accessibility)
+        XCTAssertEqual(ElementDispatchRoute.route(accessibilityAction: true, foreground: false), .accessibility)
+        XCTAssertEqual(ElementDispatchRoute.route(accessibilityAction: false, foreground: false), .pixels)
+    }
+}
+
+final class CaptureDeadlineTests: XCTestCase {
+    private let window = CaptureWindow(id: 10, pid: 100, layer: 0, frame: CGRect(x: 0, y: 0, width: 500, height: 500))
+
+    func testAnIdRedeemedJustBeforeExpiryCannotAuthorizeInputAfterIt() throws {
+        let takenAt = Date(timeIntervalSince1970: 1_000)
+        let record = CaptureRecord(namespace: "s", createdAt: takenAt, windows: [window], subjectWindow: 10, region: window.frame,
+                                   expiresAt: takenAt.addingTimeInterval(CaptureStore.lifetime))
+        var store = CaptureStore()
+        store.register(record, id: "cap_1")
+        var now = takenAt.addingTimeInterval(59)
+        let redeemed = try store.redeem("cap_1", namespace: "s", now: now).get()
+        let point = CGPoint(x: 50, y: 50)
+        XCTAssertEqual(CaptureCoverCheck.check(record: redeemed, current: [window], target: 10, points: [point], now: now), .unchanged)
+        now = takenAt.addingTimeInterval(61) // a slow tree walk
+        var presses: [Int64] = []
+        let pressed = BackgroundInputTransport.gatedPresses(
+            clickCount: 1,
+            stillCurrent: { CaptureCoverCheck.check(record: redeemed, current: [self.window], target: 10, points: [point], now: now) == .unchanged },
+            make: { ($0, $0) }, post: { down, _ in presses.append(down) }
+        )
+        XCTAssertEqual(CaptureCoverCheck.check(record: redeemed, current: [window], target: 10, points: [point], now: now), .expired)
+        XCTAssertTrue(CaptureCoverCheck.Outcome.expired.message.contains("expired"))
+        XCTAssertEqual(pressed, 0)
+        XCTAssertEqual(presses, [])
+    }
+
+    func testAnElementBaselineHasNoDeadline() {
+        let baseline = CaptureRecord(namespace: "s", createdAt: Date(timeIntervalSince1970: 0), windows: [window], subjectWindow: 10)
+        XCTAssertEqual(CaptureCoverCheck.check(record: baseline, current: [window], target: 10, points: [CGPoint(x: 5, y: 5)]), .unchanged)
+    }
+
+    func testATargetClosedBetweenReadsIsAStaleCapture() {
+        for code in ["app_not_found", "window_not_found", "window_stale"] {
+            XCTAssertTrue(CaptureTargetLoss.isClosedTarget(code: code), code)
+        }
+        XCTAssertFalse(CaptureTargetLoss.isClosedTarget(code: "permission_denied"))
     }
 }

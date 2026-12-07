@@ -30,13 +30,17 @@ public struct CaptureRecord: Equatable, Sendable {
     public let subjectWindow: UInt32?
     /// What the image covered, in global points: the window, the zoomed region or the display.
     public let region: CGRect?
+    /// When a capture ID stops authorizing input, checked again at every check up to the input itself (a slow
+    /// tree walk can outlast it). Nil for an element index's baseline read, which has no lifetime of its own.
+    public let expiresAt: Date?
 
-    public init(namespace: String, createdAt: Date, windows: [CaptureWindow], subjectWindow: UInt32? = nil, region: CGRect? = nil) {
+    public init(namespace: String, createdAt: Date, windows: [CaptureWindow], subjectWindow: UInt32? = nil, region: CGRect? = nil, expiresAt: Date? = nil) {
         self.namespace = namespace
         self.createdAt = createdAt
         self.windows = windows
         self.subjectWindow = subjectWindow
         self.region = region
+        self.expiresAt = expiresAt
     }
 }
 
@@ -125,6 +129,8 @@ public enum CaptureCoverCheck {
         case otherWindow(UInt32)
         /// The point lies outside what the screenshot showed.
         case outsideCapture(point: CGPoint)
+        /// The capture ID's lifetime ran out before the input.
+        case expired
         /// The point is no longer inside the target window as it is now (it moved within tolerance, or the point
         /// sits at its edge), so input there would reach the window behind it.
         case offTarget(point: CGPoint)
@@ -139,6 +145,8 @@ public enum CaptureCoverCheck {
                 return "window \(window) now covers \(describe(point)), and it did not in the capture"
             case let .otherWindow(window):
                 return "the capture shows window \(window), not the window this action targets"
+            case .expired:
+                return "the capture expired (older than \(Int(CaptureStore.lifetime)) seconds) before the input was sent"
             case let .offTarget(point):
                 return "\(describe(point)) is no longer inside the target window"
             case let .outsideCapture(point):
@@ -179,8 +187,10 @@ public enum CaptureCoverCheck {
         target: UInt32,
         points: [CGPoint],
         ignoringPid: Int32? = nil,
-        ignoringLayers: Set<Int> = []
+        ignoringLayers: Set<Int> = [],
+        now: Date = Date()
     ) -> Outcome {
+        if let expiresAt = record.expiresAt, now > expiresAt { return .expired }
         if let subject = record.subjectWindow, subject != target { return .otherWindow(subject) }
         if let region = record.region, let outside = points.first(where: { !region.contains($0) }) {
             return .outsideCapture(point: outside)
@@ -307,6 +317,29 @@ public enum DragSequence {
         let changed = !stillCurrent(.beforeRelease)
         post(up)
         return changed ? .releasedAfterChange : .atDestination
+    }
+}
+
+/// How an element-index click or scroll is dispatched. With --restore-window the target is raised while it is read,
+/// which can hide a window the person brought over the element in the meantime, so a pixel fallback there is refused;
+/// the background path, which raises nothing, keeps its stacking checks. Accessibility actions are unaffected.
+public enum ElementDispatchRoute: Equatable, Sendable {
+    case accessibility
+    case pixels
+    case refused
+
+    public static func route(accessibilityAction: Bool, foreground: Bool) -> ElementDispatchRoute {
+        if accessibilityAction { return .accessibility }
+        return foreground ? .refused : .pixels
+    }
+}
+
+/// A capture target that quit or closed after its ID was spent reads as a changed screen.
+public enum CaptureTargetLoss {
+    public static let closedTargetCodes: Set<String> = ["app_not_found", "window_not_found", "window_stale"]
+
+    public static func isClosedTarget(code: String) -> Bool {
+        closedTargetCodes.contains(code)
     }
 }
 
