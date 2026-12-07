@@ -797,3 +797,14 @@ fn the_record_names_exactly_the_requests_paused_while_the_person_types() {
         assert_eq!(kind(method).is_some(), crate::computer::foreground::changes_screen(method), "{method}");
     }
 }
+
+#[test]
+fn an_outdated_helper_is_not_asked_the_typing_question_and_nothing_is_recorded() {
+    let dir = temp("typing-outdated");
+    let mut relay = Relay::new(dir.clone());
+    relay.helper_current = false;
+    let answer = relay.handle(json!({"id":1,"method":"typingState","params":{"app":"x"},"conversation":"c"}), |_| panic!("forwarded")).unwrap();
+    assert_eq!(answer["ok"], false);
+    assert!(!dir.join("actions").exists(), "the question was recorded");
+    let _ = fs::remove_dir_all(&dir);
+}

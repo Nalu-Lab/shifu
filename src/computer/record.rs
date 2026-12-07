@@ -411,6 +411,11 @@ impl Relay {
         let kind = kind(&method);
         let guarded = kind.is_some() || takes_foreground(&method, &request["params"]);
         // An older helper protects neither Shifu's windows nor password stores from reads: only its handshake passes.
+        // The CLI's typing question is answered "unknown" without a record: the CLI then sends the action, whose own
+        // refusal is the one recorded.
+        if !self.helper_current && method == "typingState" {
+            return (Ok(json!({"id":request["id"],"ok":false,"error":{"code":"feature_unsupported","message":"typingState needs a current helper"}})), None);
+        }
         if !self.helper_current && method != "handshake" {
             let message = crate::lang::tr("辅助程序太旧，不会拒绝受保护的窗口、也不会在多步动作中途停下；未发送。重新安装：bash scripts/install-computer.sh，或更新 Shifu 桌面应用", "The helper is too old to refuse protected windows or stop multi-step actions midway; nothing was sent. Reinstall it: bash scripts/install-computer.sh, or update the Shifu desktop app");
             let refusal = json!({"ok":false,"error":{"code":"feature_unsupported","message":message},
@@ -452,7 +457,8 @@ impl Relay {
                 let response = json!({"ok":false,"error":{"code":"transport_error","message":e}});
                 Some(Pending::Record { request, caller, kind, response })
             }
-            (Ok(response), None) if PROTECTION_CODES.contains(&response["error"]["code"].as_str().unwrap_or("")) => {
+            // The typing question's refusal ends the CLI's wait, and the CLI records it once, as the action.
+            (Ok(response), None) if PROTECTION_CODES.contains(&response["error"]["code"].as_str().unwrap_or("")) && method != "typingState" => {
                 Some(Pending::Record { request, caller, kind: read_kind(&method), response: response.clone() })
             }
             // Only an observation the caller receives becomes the window's last seen state: a poll does not.

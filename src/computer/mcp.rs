@@ -82,13 +82,13 @@ const WAIT_FOR: Param = p("wait_for", "--wait-for", Kind::Text, "Observe again u
 const WAIT_FOR_GONE: Param = p("wait_for_gone", "--wait-for-gone", Kind::Text, "Observe again until element text containing this is gone.");
 const WAIT_FOR_ENABLED: Param = p("wait_for_enabled", "--wait-for-enabled", Kind::Text, "Observe again until the element matching this text is enabled.");
 const WAIT_FOR_WINDOW: Param = p("wait_for_window", "--wait-for-window", Kind::Text, "Wait for a window whose title contains this; after an action, a newly opened one in the same process.");
-const TIMEOUT_MS: Param = p("timeout_ms", "--timeout-ms", Kind::Integer, "Most milliseconds to wait for the conditions (at most 30000).");
+const TIMEOUT_MS: Param = p("timeout_ms", "--timeout-ms", Kind::Integer, "Most milliseconds to wait for the conditions (at most 30000). On an action without idle_wait_ms, also the most to wait for the person to stop typing in the target app (or, for foreground or clipboard steps, to be idle).");
 const EXPECT_PATH: Param = p("expect_path", "--expect-path", Kind::Text, "Absolute path that must exist afterwards.");
 const EXPECT_MISSING_PATH: Param = p("expect_missing_path", "--expect-missing-path", Kind::Text, "Absolute path that must not exist afterwards.");
 const FOREGROUND_FALLBACK: Param = p("foreground_fallback", "--foreground-fallback", Kind::Flag, "With a wait condition: read once briefly in the foreground before timing out, then restore the previous app. Skipped while the person is using the computer. Only with the person's permission to take the foreground.");
 const RESTORE_WINDOW: Param = p("restore_window", "--restore-window", Kind::Flag, "Bring the window to the front for this step. Runs only after the person has been idle for 10 seconds (else user_active), then restores their app, window and mouse. Only when the background route does not work and the person allows it.");
 const KEEP_FOREGROUND: Param = p("keep_foreground", "--keep-foreground", Kind::Flag, "With restore_window, in the middle of a multi-step foreground flow: keep the foreground for the next step (leave it off the last step).");
-const IDLE_WAIT_MS: Param = p("idle_wait_ms", "--idle-wait-ms", Kind::Integer, "For foreground or clipboard steps: most milliseconds to wait for the person to be idle (default 90000, at most 600000).");
+const IDLE_WAIT_MS: Param = p("idle_wait_ms", "--idle-wait-ms", Kind::Integer, "Most milliseconds to wait for the person before an action: to stop typing in the target app, or, for foreground or clipboard steps, to be idle (default 90000, at most 600000).");
 const TEXT: Param = p("text", "--text", Kind::Text, "The text, sent literally.");
 const KEY: Param = p("key", "--key", Kind::Text, "Key or chord, e.g. Return, Escape, Tab, CmdOrCtrl+A, Cmd+Shift+G.");
 
@@ -1709,14 +1709,15 @@ mod tests {
         assert_eq!((reply["error"]["code"].as_str(), reply["result"]["recovery"]["nextStep"].as_str()), (Some("user_active"), Some("observe")));
         assert_eq!(clicks(&saw), 1);
         assert_eq!(rows.iter().filter(|l| l["kind"] == "click").count(), 1, "{rows:?}");
-        // The person Stops and Resumes during the wait: the click carries the generation the call was accepted under,
-        // so the relay refuses it and the helper never sees it.
-        let (reply, saw, _) = mcp_click_while_typing("typing-stop", 2, false, |switch| {
+        // The person Stops and Resumes during the wait and keeps typing: the wait ends at the next question, as the
+        // click's one refusal, and the helper never sees the click.
+        let (reply, saw, rows) = mcp_click_while_typing("typing-stop", usize::MAX, false, |switch| {
             record::stop_all(switch, std::time::SystemTime::now()).unwrap();
             record::resume(switch, std::time::SystemTime::now(), |_| Ok(())).unwrap();
         });
         assert_eq!(reply["error"]["code"], "computer_stopped", "{reply}");
-        assert_eq!(clicks(&saw), 0, "{saw:?}");
+        assert_eq!((clicks(&saw), saw.iter().filter(|m| *m == "typingState").count()), (0, 1), "{saw:?}");
+        assert_eq!(rows.iter().map(|l| (l["kind"].clone(), l["error"]["code"].clone())).collect::<Vec<_>>(), [(json!("click"), json!("computer_stopped"))]);
     }
 
     #[test]

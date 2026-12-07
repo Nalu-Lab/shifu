@@ -150,6 +150,11 @@ pub fn changes_screen(method: &str) -> bool {
 /// How recent a key press counts as typing, as the helper decides it.
 const TYPING_WINDOW_SECONDS: f64 = 3.0;
 
+/// Answers to the typing question that end the wait and stand for the action, which is not sent: the person's Stop
+/// (since the action was accepted) and the protections that would refuse the action itself. Any other failure (an
+/// older helper that does not know the question, an app it cannot find) is no reason to wait, and the action goes.
+pub const ENDS_TYPING_WAIT: [&str; 5] = ["computer_stopped", "app_blocked", "shifu_protected", "security_prompt_protected", "permission_denied"];
+
 /// Before an action is sent, waits while the person is typing in the app it aims at, like the idle gate: `query`
 /// asks the helper (`typingState`, read-only, resolves only the app), and the wait lasts up to `budget`. `Ok(waited)`
 /// to send the action now; `Err(response)` to refuse it unsent: `user_active` (reason `typing`) when they kept typing,
@@ -168,7 +173,12 @@ pub fn wait_while_typing(gate: &Gate, budget: Duration, mut query: impl FnMut() 
                 "foregroundGate":{"reason":"typing","waitedMs":elapsed.as_millis() as u64},
                 "recovery":{"automaticRetry":false,"actionReported":false,"nextStep":"stop","message":message}}})));
         }
-        let state = query()?;
+        let mut state = query()?;
+        if ENDS_TYPING_WAIT.contains(&state["error"]["code"].as_str().unwrap_or("")) {
+            if !state["result"].is_object() { state["result"] = json!({}); }
+            state["result"]["notSent"] = json!(true);
+            return Ok(Err(state));
+        }
         if state["ok"] != true || state["result"]["typing"] != true { return Ok(Ok(if slept.is_zero() { Duration::ZERO } else { elapsed })); }
         let since = state["result"]["secondsSinceKey"].as_f64();
         if elapsed >= budget {

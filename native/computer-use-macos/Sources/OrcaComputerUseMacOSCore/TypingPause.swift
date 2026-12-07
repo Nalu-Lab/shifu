@@ -40,6 +40,8 @@ public enum TypingPause {
         let lastKey = now - seconds
         // Both times come from this process, so the margin for the helper's own keys is small; past the last post
         // it is only clock rounding, since a key after it is the person's (and would be hidden for the whole window).
+        // Tagging the helper's events (event source user data) cannot replace the window: the HID clock says only how
+        // long ago the last key event was, not which event it was.
         if let own, lastKey >= own.from - 0.05, lastKey <= own.until + ownKeyTolerance { return .proceed }
         return .personTyping(secondsSinceKey: seconds)
     }
