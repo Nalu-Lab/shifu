@@ -361,5 +361,48 @@ fn a_told_turn_reports_back_to_its_sender_when_it_finishes() {
     hook("UserPromptSubmit", r#"{"session_id":"s-w","prompt":"continue 3"}"#);
     hook("Stop", r#"{"session_id":"s-w","last_assistant_message":"The person's own result."}"#);
     assert_eq!(reports(), 2);
+
+    // A tell still marked Written (its prompt hook failed) whose submission the transcript shows before the turn that
+    // has since ended: the person's later "continue 5" is theirs.
+    let user_line = |text: &str| format!("{}\n", serde_json::json!({"type": "user", "message": {"role": "user", "content": text}}));
+    let base = format!("{}\n", "x".repeat(300));
+    fs::write(&transcript, format!("{base}{}", user_line("continue 5"))).unwrap();
+    let written = |id: &str, text: &str, offset: usize| {
+        let mut row = told.clone();
+        row["id"] = id.into();
+        row["text"] = text.into();
+        row["phase"] = "written".into();
+        row["transcript"] = transcript.to_string_lossy().into_owned().into();
+        row["transcript_offset"] = offset.into();
+        fs::write(home.join(format!("inbox/claude-w/{id}.json")), row.to_string()).unwrap();
+    };
+    written("fixed-5", "continue 5", base.len());
+    hook("Stop", r#"{"session_id":"s-w","last_assistant_message":"Delegated turn done."}"#);
+    hook("UserPromptSubmit", r#"{"session_id":"s-w","prompt":"continue 5"}"#);
+    hook("Stop", r#"{"session_id":"s-w","last_assistant_message":"The person's own result."}"#);
+    assert_eq!(reports(), 2);
+
+    // Codex's Esc (Interrupt) ends a turn as Stop does: a tell the scan confirmed before it is not the person's next.
+    let len = fs::metadata(&transcript).unwrap().len();
+    receipt("fixed-6", "continue 6", len);
+    fs::write(&transcript, format!("{base}{}{}", user_line("continue 5"), user_line("continue 6"))).unwrap();
+    hook("Interrupt", r#"{"session_id":"s-w"}"#);
+    hook("UserPromptSubmit", r#"{"session_id":"s-w","prompt":"continue 6"}"#);
+    hook("Stop", r#"{"session_id":"s-w","last_assistant_message":"The person's own result."}"#);
+    assert_eq!(reports(), 2);
+
+    // A tell delivered now, after those boundaries, still reports: not in the transcript yet, or already past it.
+    let len = fs::metadata(&transcript).unwrap().len() as usize;
+    written("tell-7", "(from claude-lead) PR 15", len);
+    hook("UserPromptSubmit", r#"{"session_id":"s-w","prompt":"(from claude-lead) PR 15"}"#);
+    hook("Stop", r#"{"session_id":"s-w","last_assistant_message":"PR 15 done."}"#);
+    assert_eq!(reports(), 3);
+    let len = fs::metadata(&transcript).unwrap().len() as usize;
+    written("tell-8", "(from claude-lead) PR 16", len);
+    let before = fs::read_to_string(&transcript).unwrap();
+    fs::write(&transcript, format!("{before}{}", user_line("(from claude-lead) PR 16"))).unwrap();
+    hook("UserPromptSubmit", r#"{"session_id":"s-w","prompt":"(from claude-lead) PR 16"}"#);
+    hook("Stop", r#"{"session_id":"s-w","last_assistant_message":"PR 16 done."}"#);
+    assert_eq!(reports(), 4);
     fs::remove_dir_all(&home).unwrap();
 }

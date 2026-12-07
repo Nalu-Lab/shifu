@@ -339,7 +339,13 @@ fn handle(kind: &str, event: &str) -> Res<()> {
         log_error(event, &e);
     }
     // Where its transcript stands now: a submission before this is never taken for a later prompt.
-    if matches!(event, "Stop" | "StopFailure") && !input.from_sub_agent
+    // Codex's Esc ends a turn with Interrupt: that turn reports nothing, but it ended all the same.
+    if event == "Interrupt" && !input.from_sub_agent
+        && let Err(e) = crate::report::forget(&agent::shifu_home(), &name)
+    {
+        log_error(event, &e);
+    }
+    if matches!(event, "Stop" | "StopFailure" | "Interrupt") && !input.from_sub_agent
         && let Err(e) = crate::inbox::turn_ended(&agent::shifu_home(), &updated)
     {
         log_error(event, &e);

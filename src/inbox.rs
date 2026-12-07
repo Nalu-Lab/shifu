@@ -1245,12 +1245,40 @@ pub fn acknowledge(home: &Path, agent: &Agent, prompt: &str) -> Res<Option<Input
         && !(row.phase == Phase::Received && row.native_receipt_end.is_some_and(|end| end <= candidate.transcript_offset))) {
         return Ok(None);
     }
+    // Which turn it began (#366): a message the transcript shows submitted before the session's last turn ended is
+    // that earlier turn's, not this prompt's, and is left as it is. One whose turn cannot be told is confirmed but
+    // not given to this turn.
+    let trusted = match submitted_before_last_turn(home, agent, candidate, &history) {
+        Some(true) => return Ok(None),
+        Some(false) => true,
+        None => false,
+    };
     let (dest, input) = &mut history[index];
     input.phase = Phase::Received;
     input.reason = None;
     input.hook_claimed = true;
     save(dest, input)?;
-    Ok(Some(input.clone()))
+    Ok(trusted.then(|| input.clone()))
+}
+
+/// Whether the transcript shows `candidate` submitted before its session's last turn ended (`turn_ended`): false
+/// when no turn of that session ended yet, or its submission is past the boundary or not in the transcript; None
+/// when that cannot be told (no session, the boundary unknown or unreadable, the transcript unreadable).
+fn submitted_before_last_turn(home: &Path, agent: &Agent, candidate: &Input, history: &[(PathBuf, Input)]) -> Option<bool> {
+    let session = candidate.session_id.as_deref().or(agent.session_id.as_deref()).filter(|s| !s.is_empty())?;
+    let stopped = read_stopped(&stopped_file(home, &agent.name).ok()?).ok()?;
+    let len = match stopped.get(session) {
+        None => return Some(false),
+        Some(len) => (*len)?,
+    };
+    let mut probe = candidate.clone();
+    // Read the whole window again, whatever a scan before read of it.
+    probe.transcript_scanned = 0;
+    match native_received(&mut probe, history) {
+        Ok(true) => Some(probe.native_receipt_end.is_some_and(|end| end <= len)),
+        Ok(false) => Some(false),
+        Err(_) => None,
+    }
 }
 
 /// Where each session's transcript stood when its last turn ended (`turn_ended`), by session id. None: a turn of
