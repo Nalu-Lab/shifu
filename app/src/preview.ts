@@ -41,6 +41,8 @@ const LINE_HEIGHT = 20;
 
 export const FILE_PREFIX = "file:";
 export const isFilePanel = (id: string) => id.startsWith(FILE_PREFIX);
+/** A file the image preview shows. */
+export const isImagePath = (path: string) => Object.hasOwn(IMAGE, path.split(".").pop()?.toLowerCase() ?? "");
 
 /** Set by the workspace: open `path` as a tab beside `fromGroup` (the terminal it was clicked in). */
 let opener: ((path: string, line: number | undefined, fromGroup: unknown) => void) | null = null;
