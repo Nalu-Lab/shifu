@@ -1,0 +1,628 @@
+//! The watch view's side of Shifu computer use (PR E of docs/design/computer-use.md): what agents did on this Mac,
+//! read from the relay's files, and the Stop switch, written back to them. Files are the interface; all of them live
+//! in the one computer home, `~/.shifu/computer` under the user's home folder as the system reports it (`home`):
+//!
+//! - `actions/<YYYY-MM-DD>.jsonl`: one line per action that changed the screen, appended by the relay. Read here as a
+//!   bounded tail of the two newest days; a half-written last line or a bad line is skipped, never fatal.
+//! - `actions/shots/<name>`: the before/after screenshots those lines name. Served only by bare file name.
+//! - `control.json`: `{"v":1,"stopped","stoppedAt","stopGeneration","overlay","tokenless"}`. Stop and Resume here,
+//!   or `shifu computer stop-all` / `resume`. Fields the app does not own (`tokenless`) are kept as they are.
+//! - `grants/<conversation>.json` (PR D): Stop sets `revokedAt` on each, for good.
+//!
+//! A watcher stats those files every `POLL` and pushes `computer` to the page when anything changed, the way the
+//! agent list is pushed (agents.rs).
+
+use serde::Serialize;
+use serde_json::{Map, Value, json};
+use std::fs::{self, File, OpenOptions};
+use std::io::{Read, Seek, SeekFrom};
+use std::os::fd::AsRawFd;
+use std::os::unix::fs::OpenOptionsExt;
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use tauri::{AppHandle, Emitter, Manager};
+
+const POLL: Duration = Duration::from_millis(500);
+/// The page shows at most this many actions: the newest ones.
+pub const MAX_ACTIONS: usize = 400;
+/// Read from the end of each day's file at most this much; older lines of a busy day are left out.
+const MAX_TAIL: u64 = 512 * 1024;
+/// A screenshot bigger than this is not sent to the page.
+const MAX_SHOT: u64 = 24 * 1024 * 1024;
+
+/// The one computer home every relay driving this Mac reads its Stop from and writes its record to:
+/// `~/.shifu/computer` under the home folder the system has for this user. Not `$HOME` and not
+/// `SHIFU_COMPUTER_HOME`, so no caller's choice of home hides an agent from the panel or from Stop.
+pub fn home() -> PathBuf {
+    system_home().unwrap_or_else(|| PathBuf::from("/var/empty")).join(".shifu/computer")
+}
+
+/// The user's home folder from the user database (`getpwuid_r`).
+fn system_home() -> Option<PathBuf> {
+    use std::ffi::CStr;
+    use std::os::unix::ffi::OsStrExt;
+    let mut buf = vec![0 as libc::c_char; 4096];
+    let mut pwd: libc::passwd = unsafe { std::mem::zeroed() };
+    let mut found: *mut libc::passwd = std::ptr::null_mut();
+    // SAFETY: every pointer is to memory owned here and sized as passed; `found` is null or points to `pwd`.
+    let rc = unsafe { libc::getpwuid_r(libc::getuid(), &mut pwd, buf.as_mut_ptr(), buf.len(), &mut found) };
+    if rc != 0 || found.is_null() || pwd.pw_dir.is_null() { return None; }
+    // SAFETY: `pw_dir` points into `buf`, NUL-terminated by getpwuid_r.
+    let dir = unsafe { CStr::from_ptr(pwd.pw_dir) };
+    let path = PathBuf::from(std::ffi::OsStr::from_bytes(dir.to_bytes()));
+    path.is_absolute().then_some(path)
+}
+
+/// What the page gets: the newest actions (oldest first, as they were written), how many lines could not be read,
+/// the switch, and whether the global hotkey works.
+#[derive(Serialize, Clone, Debug, PartialEq)]
+pub struct Snapshot {
+    pub actions: Vec<Value>,
+    pub skipped: usize,
+    pub control: Value,
+    #[serde(rename = "controlError")]
+    pub control_error: Option<String>,
+    pub hotkey: Hotkey,
+}
+
+#[derive(Serialize, Clone, Debug, PartialEq, Default)]
+pub struct Hotkey {
+    pub registered: bool,
+    pub error: Option<String>,
+}
+
+/// The hotkey's state, set once at startup.
+#[derive(Default)]
+pub struct HotkeyState(pub Mutex<Hotkey>);
+
+/// `2026-12-07.jsonl`: a day's file of the action record.
+fn is_day_file(name: &str) -> bool {
+    let b = name.as_bytes();
+    name.len() == 16 && name.ends_with(".jsonl")
+        && b[..10].iter().enumerate().all(|(i, c)| if i == 4 || i == 7 { *c == b'-' } else { c.is_ascii_digit() })
+}
+
+/// The two newest days' files, newest first. Named by date, so the newest sorts last whatever clock wrote them.
+fn day_files(home: &Path) -> Vec<PathBuf> {
+    let Ok(entries) = fs::read_dir(home.join("actions")) else { return Vec::new() };
+    let mut names: Vec<String> = entries.flatten()
+        .filter_map(|e| e.file_name().into_string().ok())
+        .filter(|n| is_day_file(n))
+        .collect();
+    names.sort_unstable_by(|a, b| b.cmp(a));
+    names.truncate(2);
+    names.into_iter().map(|n| home.join("actions").join(n)).collect()
+}
+
+/// The complete lines in the last `MAX_TAIL` bytes of `path`, parsed; `skipped` counts complete lines that are not
+/// a JSON object. A last line without its newline is still being written: kept only if it already parses.
+fn tail(path: &Path, max: u64) -> (Vec<Value>, usize) {
+    let Ok(mut file) = open_regular(path) else { return (Vec::new(), 0) };
+    let len = file.metadata().map(|m| m.len()).unwrap_or(0);
+    // One byte before the window too, to tell whether the window starts a line.
+    let start = len.saturating_sub(max).saturating_sub(1);
+    if file.seek(SeekFrom::Start(start)).is_err() { return (Vec::new(), 0); }
+    let mut bytes = Vec::with_capacity((len - start) as usize);
+    if file.take(max + 1).read_to_end(&mut bytes).is_err() { return (Vec::new(), 0); }
+    let mut text = &bytes[..];
+    // Started inside a line: drop its end.
+    if start > 0 {
+        match text.iter().position(|b| *b == b'\n') {
+            Some(at) => text = &text[at + 1..],
+            None => return (Vec::new(), 0),
+        }
+    }
+    let complete = text.ends_with(b"\n");
+    let mut lines: Vec<&[u8]> = text.split(|b| *b == b'\n').collect();
+    if complete { lines.pop(); }
+    let last = lines.len().saturating_sub(1);
+    let (mut out, mut skipped) = (Vec::new(), 0);
+    for (i, line) in lines.into_iter().enumerate() {
+        if line.iter().all(u8::is_ascii_whitespace) { continue; }
+        match serde_json::from_slice::<Value>(line) {
+            Ok(value @ Value::Object(_)) => out.push(value),
+            _ if i == last && !complete => {}
+            _ => skipped += 1,
+        }
+    }
+    (out, skipped)
+}
+
+/// The newest `max` actions of the two newest days, oldest first.
+pub fn read_actions(home: &Path, max: usize) -> (Vec<Value>, usize) {
+    let (mut actions, mut skipped) = (Vec::new(), 0);
+    for path in day_files(home).into_iter().rev() {
+        let (lines, bad) = tail(&path, MAX_TAIL);
+        actions.extend(lines);
+        skipped += bad;
+    }
+    let over = actions.len().saturating_sub(max);
+    actions.drain(..over);
+    (actions, skipped)
+}
+
+fn default_control() -> Map<String, Value> {
+    match json!({"v": 1, "stopped": false, "stoppedAt": null, "stopGeneration": 0, "overlay": true, "tokenless": "none"}) {
+        Value::Object(map) => map,
+        _ => unreachable!(),
+    }
+}
+
+/// `control.json` as the relay reads it: missing means not stopped, overlay on. One that cannot be read is reported,
+/// and the defaults stand in for it.
+pub fn read_control(home: &Path) -> (Map<String, Value>, Option<String>) {
+    let path = home.join("control.json");
+    let text = match open_regular(&path).and_then(|mut f| { let mut s = String::new(); f.read_to_string(&mut s).map(|_| s) }) {
+        Ok(text) => text,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return (default_control(), None),
+        Err(e) => return (default_control(), Some(format!("{}: {e}", path.display()))),
+    };
+    match serde_json::from_str::<Value>(&text) {
+        Ok(Value::Object(found)) => {
+            let mut control = default_control();
+            control.extend(found);
+            (control, None)
+        }
+        _ => (default_control(), Some(format!("{}: not a JSON object", path.display()))),
+    }
+}
+
+/// Changes the switch: `stopped` and `overlay` as given, the rest of the file kept (`tokenless`, a newer relay's
+/// fields). Every Stop raises `stopGeneration`, so a request that waited through Stop and Resume is still refused;
+/// the first one records when. Resume clears `stoppedAt` and leaves the generation. Written whole, private, by rename.
+/// Holds `control.lock` exclusively, as the CLI does around its own read-modify-write of `control.json`, so neither
+/// writes from a stale copy: a Stop is never cleared and `stopGeneration` never goes back. Released on drop.
+struct ControlLock(File);
+
+impl ControlLock {
+    fn take(home: &Path) -> Result<ControlLock, String> {
+        let path = home.join("control.lock");
+        let file = OpenOptions::new().read(true).write(true).create(true).mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC).open(&path)
+            .map_err(|e| format!("{}: {e}", path.display()))?;
+        loop {
+            // SAFETY: a valid descriptor owned by `file`.
+            if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) } == 0 { return Ok(ControlLock(file)); }
+            let error = std::io::Error::last_os_error();
+            if error.kind() != std::io::ErrorKind::Interrupted { return Err(format!("{}: {error}", path.display())); }
+        }
+    }
+}
+
+impl Drop for ControlLock {
+    fn drop(&mut self) {
+        // SAFETY: as above; closing the file would release it too.
+        unsafe { libc::flock(self.0.as_raw_fd(), libc::LOCK_UN) };
+    }
+}
+
+pub fn write_control(home: &Path, stopped: Option<bool>, overlay: Option<bool>, now: SystemTime) -> Result<Map<String, Value>, String> {
+    fs::create_dir_all(home).map_err(|e| format!("{}: {e}", home.display()))?;
+    let _lock = ControlLock::take(home)?;
+    // A file that cannot be read is replaced: Stop must work whatever state the switch was left in.
+    let (mut control, _) = read_control(home);
+    control.insert("v".into(), json!(1));
+    if let Some(stopped) = stopped {
+        let was = control.get("stopped").and_then(Value::as_bool).unwrap_or(false);
+        control.insert("stopped".into(), json!(stopped));
+        if stopped {
+            let generation = control.get("stopGeneration").and_then(Value::as_u64).unwrap_or(0);
+            control.insert("stopGeneration".into(), json!(generation + 1));
+            if !was || control.get("stoppedAt").is_none_or(Value::is_null) {
+                control.insert("stoppedAt".into(), json!(rfc3339(now)));
+            }
+        } else {
+            control.insert("stoppedAt".into(), Value::Null);
+        }
+    }
+    if let Some(overlay) = overlay {
+        control.insert("overlay".into(), json!(overlay));
+    }
+    let text = serde_json::to_string_pretty(&Value::Object(control.clone())).map_err(|e| e.to_string())? + "\n";
+    shifu::app_session::write_atomic_private(&home.join("control.json"), &text)?;
+    Ok(control)
+}
+
+/// Stop takes back every grant for good (PR D's `grants/*.json`): `revokedAt` is set on each that has none.
+/// Returns how many it revoked; a file it cannot read or write is reported and the others are still done.
+pub fn revoke_grants(home: &Path, now: SystemTime) -> (usize, Vec<String>) {
+    let dir = home.join("grants");
+    let Ok(entries) = fs::read_dir(&dir) else { return (0, Vec::new()) };
+    let (mut revoked, mut errors) = (0, Vec::new());
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.extension().is_none_or(|e| e != "json") || entry.file_name().to_string_lossy().starts_with('.') { continue; }
+        let result = (|| {
+            let mut text = String::new();
+            open_regular(&path).and_then(|mut f| f.read_to_string(&mut text)).map_err(|e| e.to_string())?;
+            let Value::Object(mut grant) = serde_json::from_str::<Value>(&text).map_err(|e| e.to_string())? else {
+                return Err("not a JSON object".to_string());
+            };
+            if grant.get("revokedAt").is_some_and(|v| !v.is_null()) { return Ok(false); }
+            grant.insert("revokedAt".into(), json!(rfc3339(now)));
+            let text = serde_json::to_string_pretty(&Value::Object(grant)).map_err(|e| e.to_string())? + "\n";
+            shifu::app_session::write_atomic_private(&path, &text).map(|_| true)
+        })();
+        match result {
+            Ok(true) => revoked += 1,
+            Ok(false) => {}
+            Err(e) => errors.push(format!("{}: {e}", path.display())),
+        }
+    }
+    (revoked, errors)
+}
+
+/// A screenshot's file name as the action record gives it: one plain name, no folder, nothing hidden.
+pub fn safe_shot_name(name: &str) -> bool {
+    let ext_ok = name.rsplit_once('.').is_some_and(|(stem, ext)| {
+        !stem.is_empty() && matches!(ext.to_ascii_lowercase().as_str(), "png" | "jpg" | "jpeg")
+    });
+    ext_ok && name.len() <= 200 && !name.starts_with('.')
+        && name.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+}
+
+/// The bytes of `actions/shots/<name>`, when `name` is a plain screenshot name and the file is a regular file there
+/// (no link followed, neither the file nor its folder).
+pub fn read_shot(home: &Path, name: &str) -> Result<Vec<u8>, String> {
+    if !safe_shot_name(name) { return Err(format!("not a screenshot name: {name:?}")); }
+    let dir = home.join("actions").join("shots");
+    let meta = fs::symlink_metadata(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    if !meta.is_dir() { return Err(format!("{} is not a folder", dir.display())); }
+    let mut file = open_regular(&dir.join(name)).map_err(|e| format!("{name}: {e}"))?;
+    let len = file.metadata().map_err(|e| e.to_string())?.len();
+    if len > MAX_SHOT { return Err(format!("{name}: too large ({len} bytes)")); }
+    let mut bytes = Vec::with_capacity(len as usize);
+    file.read_to_end(&mut bytes).map_err(|e| e.to_string())?;
+    Ok(bytes)
+}
+
+/// Opens a regular file without following a link at its last component.
+fn open_regular(path: &Path) -> std::io::Result<File> {
+    let file = OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK).open(path)?;
+    if !file.metadata()?.is_file() {
+        return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "not a regular file"));
+    }
+    Ok(file)
+}
+
+/// `2026-12-07T10:04:05Z`.
+pub fn rfc3339(at: SystemTime) -> String {
+    let secs = at.duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+    let (days, rem) = ((secs / 86_400) as i64, secs % 86_400);
+    // Howard Hinnant's civil_from_days.
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = yoe + era * 400 + i64::from(month <= 2);
+    format!("{year:04}-{month:02}-{day:02}T{:02}:{:02}:{:02}Z", rem / 3600, rem % 3600 / 60, rem % 60)
+}
+
+pub fn snapshot(home: &Path, hotkey: Hotkey) -> Snapshot {
+    let (actions, skipped) = read_actions(home, MAX_ACTIONS);
+    let (control, control_error) = read_control(home);
+    Snapshot { actions, skipped, control: Value::Object(control), control_error, hotkey }
+}
+
+/// What changing files look like from outside: name, length and modification time of each file the page reads.
+fn signature(home: &Path) -> Vec<(PathBuf, u64, Option<SystemTime>)> {
+    let mut files = day_files(home);
+    files.push(home.join("control.json"));
+    files.into_iter().filter_map(|p| {
+        let meta = fs::symlink_metadata(&p).ok()?;
+        Some((p, meta.len(), meta.modified().ok()))
+    }).collect()
+}
+
+fn hotkey_of(app: &AppHandle) -> Hotkey {
+    app.state::<HotkeyState>().0.lock().map(|h| h.clone()).unwrap_or_default()
+}
+
+fn push(app: &AppHandle) {
+    if let Err(e) = app.emit("computer", snapshot(&home(), hotkey_of(app))) {
+        eprintln!("shifu-app: emit computer failed: {e}");
+    }
+}
+
+/// Pushes `computer` whenever the record or the switch changes on disk.
+pub fn spawn_watcher(app: AppHandle) {
+    std::thread::spawn(move || {
+        let mut seen = signature(&home());
+        loop {
+            std::thread::sleep(POLL);
+            let now = signature(&home());
+            if now != seen {
+                seen = now;
+                push(&app);
+            }
+        }
+    });
+}
+
+/// Stops every agent's computer use: the switch first (the relay refuses from its next request on), then the grants.
+fn stop_all(home: &Path) -> Result<(), String> {
+    let now = SystemTime::now();
+    write_control(home, Some(true), None, now)?;
+    let (_, errors) = revoke_grants(home, now);
+    for e in errors { eprintln!("shifu-app: revoke grant: {e}"); }
+    Ok(())
+}
+
+/// Control-Option-Command-period, from anywhere: the same as the panel's Stop. Registering it can fail (another app
+/// holds the combination); the app runs on and the panel says the hotkey is unavailable.
+pub fn register_hotkey(app: &tauri::App) {
+    use tauri_plugin_global_shortcut::{Code, GlobalShortcutExt, Modifiers, Shortcut, ShortcutState};
+    let result = app.handle().plugin(tauri_plugin_global_shortcut::Builder::new().build())
+        .map_err(|e| e.to_string())
+        .and_then(|_| {
+            let shortcut = Shortcut::new(Some(Modifiers::CONTROL | Modifiers::ALT | Modifiers::SUPER), Code::Period);
+            app.global_shortcut().on_shortcut(shortcut, |app, _, event| {
+                if event.state() != ShortcutState::Pressed { return; }
+                match stop_all(&home()) {
+                    Ok(()) => {
+                        let _ = app.emit("computer-stopped", "hotkey");
+                        push(app);
+                    }
+                    Err(e) => eprintln!("shifu-app: stop computer use: {e}"),
+                }
+            }).map_err(|e| e.to_string())
+        });
+    let state = match result {
+        Ok(()) => Hotkey { registered: true, error: None },
+        Err(e) => {
+            eprintln!("shifu-app: hotkey Control-Option-Command-period unavailable: {e}");
+            Hotkey { registered: false, error: Some(e) }
+        }
+    };
+    if let Ok(mut hotkey) = app.state::<HotkeyState>().0.lock() { *hotkey = state; }
+}
+
+#[tauri::command]
+pub async fn computer_watch_get(app: AppHandle) -> Snapshot {
+    let hotkey = hotkey_of(&app);
+    tauri::async_runtime::spawn_blocking(move || snapshot(&home(), hotkey)).await.unwrap_or_else(|_| Snapshot {
+        actions: Vec::new(), skipped: 0, control: Value::Object(default_control()), control_error: None, hotkey: Hotkey::default(),
+    })
+}
+
+/// Stop (`stopped: true`), Resume (`false`), the agent cursor (`overlay`). Resume is the person's: it comes only from
+/// this button (or `shifu computer resume`, which asks macOS to confirm the owner); grants stay revoked.
+#[tauri::command]
+pub async fn computer_control_set(app: AppHandle, stopped: Option<bool>, overlay: Option<bool>) -> Result<Snapshot, String> {
+    let hotkey = hotkey_of(&app);
+    tauri::async_runtime::spawn_blocking(move || {
+        let home = home();
+        if stopped == Some(true) {
+            stop_all(&home)?;
+            if overlay.is_some() { write_control(&home, None, overlay, SystemTime::now())?; }
+        } else {
+            write_control(&home, stopped, overlay, SystemTime::now())?;
+        }
+        Ok(snapshot(&home, hotkey))
+    }).await.map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+pub async fn computer_shot(name: String) -> Result<tauri::ipc::Response, String> {
+    tauri::async_runtime::spawn_blocking(move || read_shot(&home(), &name).map(tauri::ipc::Response::new))
+        .await.map_err(|e| e.to_string())?
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Write;
+
+    struct Home(PathBuf);
+    impl Home {
+        fn new(tag: &str) -> Home {
+            let path = std::env::temp_dir().join(format!("shifu-watch-{tag}-{}-{:?}", std::process::id(), SystemTime::now()
+                .duration_since(UNIX_EPOCH).unwrap().as_nanos()));
+            fs::create_dir_all(path.join("actions/shots")).unwrap();
+            Home(path)
+        }
+        fn write(&self, rel: &str, text: &str) {
+            let path = self.0.join(rel);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, text).unwrap();
+        }
+    }
+    impl Drop for Home {
+        fn drop(&mut self) { let _ = fs::remove_dir_all(&self.0); }
+    }
+
+    fn line(id: &str) -> String { format!("{{\"v\":1,\"id\":\"{id}\",\"at\":\"2026-12-07T10:00:00Z\",\"kind\":\"click\"}}\n") }
+    fn ids(values: &[Value]) -> Vec<&str> { values.iter().map(|v| v["id"].as_str().unwrap()).collect() }
+    const AT: Duration = Duration::from_secs(1_796_637_845); // 2026-12-07T10:04:05Z
+
+    #[test]
+    fn reads_the_two_newest_days_oldest_first_and_skips_bad_lines() {
+        let home = Home::new("days");
+        home.write("actions/2026-12-05.jsonl", &line("old"));
+        home.write("actions/2026-12-06.jsonl", &format!("{}not json\n[1,2]\n\n{}", line("a"), line("b")));
+        home.write("actions/2026-12-07.jsonl", &line("c"));
+        home.write("actions/notes.jsonl", &line("stray"));
+        let (actions, skipped) = read_actions(&home.0, 100);
+        assert_eq!(ids(&actions), ["a", "b", "c"]);
+        assert_eq!(skipped, 2);
+    }
+
+    #[test]
+    fn a_half_written_last_line_is_left_for_the_next_read() {
+        let home = Home::new("partial");
+        home.write("actions/2026-12-07.jsonl", &format!("{}{{\"v\":1,\"id\":\"half", line("a")));
+        assert_eq!(read_actions(&home.0, 100), (vec![serde_json::from_str(&line("a")).unwrap()], 0));
+    }
+
+    #[test]
+    fn keeps_only_the_newest_actions_and_reads_a_bounded_tail() {
+        let home = Home::new("bounded");
+        let many: String = (0..50).map(|i| line(&format!("n{i:02}"))).collect();
+        home.write("actions/2026-12-07.jsonl", &many);
+        let (actions, _) = read_actions(&home.0, 3);
+        assert_eq!(ids(&actions), ["n47", "n48", "n49"]);
+        // A tail that starts inside a line drops that line's end, not the next line.
+        let path = home.0.join("actions/2026-12-07.jsonl");
+        let each = line("n00").len() as u64;
+        let (lines, skipped) = tail(&path, each * 2 + 5);
+        assert_eq!((ids(&lines), skipped), (vec!["n48", "n49"], 0));
+        // One that starts exactly at a line keeps that line.
+        let (lines, _) = tail(&path, each * 2);
+        assert_eq!(ids(&lines), ["n48", "n49"]);
+        let (lines, _) = tail(&path, each * 2 - 1);
+        assert_eq!(ids(&lines), ["n49"]);
+    }
+
+    #[test]
+    fn a_missing_home_has_no_actions_and_a_default_switch() {
+        let missing = std::env::temp_dir().join("shifu-watch-no-such-home");
+        assert_eq!(read_actions(&missing, 10), (Vec::new(), 0));
+        let (control, error) = read_control(&missing);
+        assert_eq!(Value::Object(control), json!({"v":1,"stopped":false,"stoppedAt":null,"stopGeneration":0,"overlay":true,"tokenless":"none"}));
+        assert_eq!(error, None);
+    }
+
+    #[test]
+    fn stop_and_resume_rewrite_the_switch_keeping_other_fields() {
+        let home = Home::new("control");
+        home.write("control.json", r#"{"v":1,"stopped":false,"stoppedAt":null,"stopGeneration":4,"overlay":true,"tokenless":"read-only","future":7}"#);
+        let now = UNIX_EPOCH + AT;
+        write_control(&home.0, Some(true), None, now).unwrap();
+        let (control, error) = read_control(&home.0);
+        assert_eq!(error, None);
+        assert_eq!(Value::Object(control), json!({"v":1,"stopped":true,"stoppedAt":"2026-12-07T10:04:05Z","stopGeneration":5,
+            "overlay":true,"tokenless":"read-only","future":7}));
+        // Stopping again raises the generation and keeps the first time.
+        write_control(&home.0, Some(true), Some(false), now + Duration::from_secs(60)).unwrap();
+        let control = read_control(&home.0).0;
+        assert_eq!((&control["stoppedAt"], &control["stopGeneration"], &control["overlay"]), (&json!("2026-12-07T10:04:05Z"), &json!(6), &json!(false)));
+        // Resume: not stopped, the generation stays, the fields the app does not own stay.
+        write_control(&home.0, Some(false), None, now).unwrap();
+        let control = read_control(&home.0).0;
+        assert_eq!((&control["stopped"], &control["stoppedAt"], &control["stopGeneration"], &control["tokenless"], &control["future"]),
+            (&json!(false), &Value::Null, &json!(6), &json!("read-only"), &json!(7)));
+        // The overlay switch alone changes nothing else.
+        write_control(&home.0, None, Some(true), now).unwrap();
+        let control = read_control(&home.0).0;
+        assert_eq!((&control["stopped"], &control["stopGeneration"], &control["overlay"]), (&json!(false), &json!(6), &json!(true)));
+        // Private, and no temporary file left behind.
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(fs::metadata(home.0.join("control.json")).unwrap().permissions().mode() & 0o777, 0o600);
+        let names: Vec<_> = fs::read_dir(&home.0).unwrap().flatten().map(|e| e.file_name().into_string().unwrap()).collect();
+        assert!(names.iter().all(|n| !n.ends_with(".tmp")), "{names:?}");
+    }
+
+    #[test]
+    fn writers_in_turn_never_lose_a_stop_or_roll_back_the_generation() {
+        let home = Home::new("lock");
+        let threads: Vec<_> = (0..4).map(|i| {
+            let home = home.0.clone();
+            std::thread::spawn(move || for n in 0..40 {
+                // Two stop, two switch the overlay: every Stop must be counted, whoever wrote in between.
+                if i % 2 == 0 { write_control(&home, Some(true), None, SystemTime::now()).unwrap(); }
+                else { write_control(&home, None, Some(n % 2 == 0), SystemTime::now()).unwrap(); }
+            })
+        }).collect();
+        for thread in threads { thread.join().unwrap(); }
+        let control = read_control(&home.0).0;
+        assert_eq!((&control["stopped"], &control["stopGeneration"]), (&json!(true), &json!(80)));
+        // The lock is a file of its own, private.
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(fs::metadata(home.0.join("control.lock")).unwrap().permissions().mode() & 0o777, 0o600);
+    }
+
+    #[test]
+    fn a_held_lock_makes_the_app_wait_for_the_other_writer() {
+        let home = Home::new("held");
+        let held = ControlLock::take(&home.0).unwrap();
+        let writer = { let home = home.0.clone(); std::thread::spawn(move || write_control(&home, Some(true), None, SystemTime::now())) };
+        std::thread::sleep(Duration::from_millis(150));
+        assert!(!writer.is_finished(), "wrote while another writer held control.lock");
+        drop(held);
+        writer.join().unwrap().unwrap();
+        assert_eq!(read_control(&home.0).0["stopGeneration"], json!(1));
+    }
+
+    #[test]
+    fn a_broken_switch_is_reported_and_stop_still_works() {
+        let home = Home::new("broken");
+        home.write("control.json", "{\"v\":1,\"stop");
+        assert!(read_control(&home.0).1.is_some());
+        stop_all(&home.0).unwrap();
+        let (control, error) = read_control(&home.0);
+        assert_eq!((control["stopped"].clone(), error), (json!(true), None));
+    }
+
+    #[test]
+    fn stop_revokes_every_grant_for_good() {
+        let home = Home::new("grants");
+        home.write("grants/claude-1.json", r#"{"v":1,"conversation":"claude-1","apps":["com.apple.TextEdit"],"revokedAt":null}"#);
+        home.write("grants/codex-2.json", r#"{"v":1,"conversation":"codex-2","revokedAt":"2026-12-01T00:00:00Z"}"#);
+        home.write("grants/bad.json", "nope");
+        stop_all(&home.0).unwrap();
+        let read = |name: &str| serde_json::from_str::<Value>(&fs::read_to_string(home.0.join("grants").join(name)).unwrap()).unwrap();
+        assert!(read("claude-1.json")["revokedAt"].is_string());
+        assert_eq!(read("claude-1.json")["apps"], json!(["com.apple.TextEdit"]));
+        assert_eq!(read("codex-2.json")["revokedAt"], json!("2026-12-01T00:00:00Z"));
+        assert!(read_control(&home.0).0["stopped"].as_bool().unwrap());
+        let (revoked, errors) = revoke_grants(&home.0, SystemTime::now());
+        assert_eq!((revoked, errors.len()), (0, 1));
+    }
+
+    #[test]
+    fn screenshots_are_served_only_by_plain_name_from_their_folder() {
+        let home = Home::new("shots");
+        home.write("actions/shots/a1-before.png", "png");
+        home.write("secret.png", "secret");
+        assert_eq!(read_shot(&home.0, "a1-before.png").unwrap(), b"png");
+        for bad in ["../secret.png", "../../secret.png", "/etc/passwd", "shots/a1-before.png", ".hidden.png", "a1-before.txt",
+            "..png", "a b.png", "a\0.png", "", "x.png/..", "%2e%2e%2fsecret.png"] {
+            assert!(read_shot(&home.0, bad).is_err(), "{bad:?} was served");
+        }
+        // A link inside the folder is not followed.
+        std::os::unix::fs::symlink(home.0.join("secret.png"), home.0.join("actions/shots/link.png")).unwrap();
+        assert!(read_shot(&home.0, "link.png").is_err());
+        // Nor is a shots folder that is itself a link.
+        let other = Home::new("shots-elsewhere");
+        fs::remove_dir_all(other.0.join("actions/shots")).unwrap();
+        std::os::unix::fs::symlink(home.0.join("actions/shots"), other.0.join("actions/shots")).unwrap();
+        assert!(read_shot(&other.0, "a1-before.png").is_err());
+    }
+
+    #[test]
+    fn the_watcher_notices_an_appended_action_and_a_new_switch() {
+        let home = Home::new("signature");
+        let before = signature(&home.0);
+        home.write("actions/2026-12-07.jsonl", &line("a"));
+        let one = signature(&home.0);
+        assert_ne!(before, one);
+        let mut file = OpenOptions::new().append(true).open(home.0.join("actions/2026-12-07.jsonl")).unwrap();
+        file.write_all(line("b").as_bytes()).unwrap();
+        assert_ne!(signature(&home.0), one);
+        let two = signature(&home.0);
+        write_control(&home.0, Some(true), None, SystemTime::now()).unwrap();
+        assert_ne!(signature(&home.0), two);
+    }
+
+    #[test]
+    fn the_computer_home_is_the_system_users_whatever_the_environment_says() {
+        let system = system_home().expect("a home folder in the user database");
+        assert_eq!(home(), system.join(".shifu/computer"));
+        // Neither variable is read: a caller's choice of home cannot hide the record or the switch.
+        let source = include_str!("computerwatch.rs");
+        let body = &source[source.find("pub fn home()").unwrap()..source.find("/// The user's home folder").unwrap()];
+        assert!(!body.contains("var_os") && !body.contains("env::var"), "{body}");
+    }
+
+    #[test]
+    fn dates_are_written_in_utc() {
+        assert_eq!(rfc3339(UNIX_EPOCH), "1970-01-01T00:00:00Z");
+        assert_eq!(rfc3339(UNIX_EPOCH + AT), "2026-12-07T10:04:05Z");
+        assert_eq!(rfc3339(UNIX_EPOCH + Duration::from_secs(951_782_400)), "2000-02-29T00:00:00Z");
+    }
+}

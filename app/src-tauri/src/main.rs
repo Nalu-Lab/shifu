@@ -3,6 +3,7 @@ mod bots;
 mod antigravity;
 mod clamshell;
 mod clis;
+mod computerwatch;
 mod config;
 mod files;
 mod fullscreen;
@@ -891,6 +892,7 @@ fn build_menu(app: &AppHandle) -> tauri::Result<Menu<tauri::Wry>> {
     let view_menu = SubmenuBuilder::new(app, tr("显示", "View"))
         .item(&item("search", tr("搜索对话", "Search Conversations"), "CmdOrCtrl+K")?)
         .item(&item("sidebar", tr("显示或隐藏侧栏", "Show or Hide Sidebar"), "CmdOrCtrl+B")?)
+        .item(&MenuItemBuilder::with_id("computer-watch", tr("电脑操作记录…", "Computer Use Activity…")).build(app)?)
         .separator()
         .item(&item("font-bigger", tr("终端字号放大", "Bigger Terminal Text"), "CmdOrCtrl+=")?)
         .item(&item("font-smaller", tr("终端字号缩小", "Smaller Terminal Text"), "CmdOrCtrl+-")?)
@@ -956,6 +958,7 @@ fn main() {
         .manage(power)
         .manage(remotecontrol::RemoteMacs::default())
         .manage(preview::Grants::default())
+        .manage(computerwatch::HotkeyState::default())
         .register_asynchronous_uri_scheme_protocol(preview::SCHEME, |ctx, request, responder| {
             let app = ctx.app_handle().clone();
             tauri::async_runtime::spawn_blocking(move || {
@@ -980,6 +983,9 @@ fn main() {
             agents::spawn_watcher(app.handle().clone());
             limits::spawn_watcher(app.handle().clone());
             fullscreen::spawn_watcher(app.handle().clone());
+            // Computer use (docs/design/computer-use.md, PR E): the record and the Stop switch, and ⌃⌥⌘. to stop.
+            computerwatch::spawn_watcher(app.handle().clone());
+            computerwatch::register_hotkey(app);
             // After a restart of the Mac nothing is reopened here: a conversation comes back when it is opened
             // (Eddie 11-22), so starting up does not relaunch every agent at once.
             // Read the open conversations once now, so the first search does not wait (about a second for 150 MB).
@@ -1123,7 +1129,10 @@ fn main() {
             fullscreen::fullscreen_inset,
             update::update_check,
             update::update_install,
-            update::computer_helper_sync
+            update::computer_helper_sync,
+            computerwatch::computer_watch_get,
+            computerwatch::computer_control_set,
+            computerwatch::computer_shot
         ])
         .build(context)
         .expect("error while building Shifu")
