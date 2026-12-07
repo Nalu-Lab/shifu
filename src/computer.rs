@@ -261,9 +261,10 @@ fn dispatch(request: Value, gate: &foreground::Gate, fixed: &std::path::Path, st
         Some(code) if guarded && !written && foreground::ENDS_TYPING_WAIT.contains(&code) => Some(code),
         // A helper without a capability the request needs: refused before the request is sent, and recorded here.
         Some(code @ ("feature_unsupported" | "background_only_unsupported")) if !sent && method != "handshake" => Some(code),
-        // A Stop met by a read that prepared the request: recorded here as the request, which a current relay leaves
-        // to this process (an older one recorded the read itself).
-        Some(code @ ("computer_stopped" | "client_outdated")) if !sent && preparing && method != "handshake" => Some(code),
+        // A Stop or a protection met by a read that prepared the request: recorded here as the request, which a
+        // current relay leaves to this process (an older one recorded the read itself).
+        Some(code) if !sent && preparing && method != "handshake"
+            && (matches!(code, "computer_stopped" | "client_outdated") || record::PROTECTION_CODES.contains(&code)) => Some(code),
         _ => None,
     };
     if let Some(code) = local { record::Relay::new(fixed.to_path_buf()).refuse(record_request, code); }
@@ -496,6 +497,41 @@ mod tests {
             if current { assert_eq!((rows[0]["kind"].as_str(), rows[0]["app"].as_str()), (Some("click"), Some("x"))); }
             let _ = std::fs::remove_dir_all(&control);
         }
+    }
+
+    /// A foreground click on a protected app that first lists the app's windows: the relay refuses that read with
+    /// the protection and leaves it to the CLI, which records the click once.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_protected_app_refusing_the_window_list_is_recorded_once_as_the_click() {
+        let control = std::env::temp_dir().join(format!("shifu-prepared-protected-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&control);
+        std::fs::create_dir_all(&control).unwrap();
+        let mut r = request(&args(&["click", "--app", "com.1password.1password", "--x", "1", "--y", "1", "--restore-window",
+            "--wait-for-window", "Done", "--timeout-ms", "100"]), "a").unwrap();
+        assert!(!attribute(&mut r, None, &control, &control));
+        // Idle: admitted to the foreground, so no typing question.
+        let gate = foreground::Gate { typing_wait: true, ..foreground::test_gate(foreground::Mode::WhenIdle, vec![100.0]) };
+        let mut relay = record::Relay::new(control.clone());
+        let mut forwarded = Vec::new();
+        let response = dispatch(r, &gate, &control, false, true, |r, _| relay.handle(r, |f| {
+            forwarded.push(f["method"].as_str().unwrap().to_string());
+            Ok(match f["method"].as_str().unwrap() {
+                "handshake" => json!({"id":1,"ok":true,"result":{"supports":{"windows":{"offscreenDiscovery":true},"input":{"foregroundRestore":true}}}}),
+                "listWindows" => json!({"id":1,"ok":false,"error":{"code":"app_blocked","message":"blocked"}}),
+                other => panic!("{other} was sent"),
+            })
+        })).unwrap();
+        assert_eq!(forwarded, ["handshake", "listWindows"]);
+        assert_eq!(response["error"]["code"], "app_blocked", "{response}");
+        let rows: Vec<Value> = std::fs::read_dir(control.join("actions")).map(|days| days.flatten()
+            .filter(|e| e.path().extension().is_some_and(|x| x == "jsonl"))
+            .flat_map(|e| std::fs::read_to_string(e.path()).unwrap().lines().map(|l| serde_json::from_str(l).unwrap()).collect::<Vec<Value>>())
+            .collect()).unwrap_or_default();
+        assert_eq!(rows.len(), 1, "{rows:?}");
+        assert_eq!((rows[0]["kind"].as_str(), rows[0]["app"].as_str(), rows[0]["error"]["code"].as_str()),
+            (Some("click"), Some("com.1password.1password"), Some("app_blocked")));
+        let _ = std::fs::remove_dir_all(&control);
     }
 
     #[cfg(target_os = "macos")]

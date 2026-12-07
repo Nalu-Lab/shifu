@@ -260,7 +260,7 @@ pub fn guarded(method: &str, params: &Value) -> bool { kind(method).is_some() ||
 /// Refusals that guard the person's windows; recorded even for reads, so attempts to reach them show up.
 /// Read refusals that are recorded (with the read's kind, the code and no images): protections, the switch, a
 /// helper that lacks a feature, missing permission, and display capture that needs per-task grants.
-const PROTECTION_CODES: [&str; 10] = ["app_blocked", "security_prompt_protected", "shifu_protected", "secure_field_protected", "sign_in_protected",
+pub(crate) const PROTECTION_CODES: [&str; 10] = ["app_blocked", "security_prompt_protected", "shifu_protected", "secure_field_protected", "sign_in_protected",
     "window_unchecked", "computer_stopped", "feature_unsupported", "permission_denied", "needs_grants"];
 
 fn read_kind(method: &str) -> &'static str {
@@ -464,8 +464,9 @@ impl Relay {
                 let response = json!({"ok":false,"error":{"code":"transport_error","message":e}});
                 Some(Pending::Record { request, caller, kind, response })
             }
-            // The typing question's refusal ends the CLI's wait, and the CLI records it once, as the action.
-            (Ok(response), None) if PROTECTION_CODES.contains(&response["error"]["code"].as_str().unwrap_or("")) && method != "typingState" => {
+            // The refusal of the typing question, or of any read marked `preparing`, ends what the CLI was preparing,
+            // and the CLI records it once, as the action.
+            (Ok(response), None) if PROTECTION_CODES.contains(&response["error"]["code"].as_str().unwrap_or("")) && method != "typingState" && !caller.preparing => {
                 Some(Pending::Record { request, caller, kind: read_kind(&method), response: response.clone() })
             }
             // Only an observation the caller receives becomes the window's last seen state: a poll does not.

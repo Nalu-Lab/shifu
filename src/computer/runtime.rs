@@ -234,8 +234,15 @@ fn connect(request: &Value) -> Result<Option<UnixStream>, String> {
 /// CLI then sends no `preparing` marks and records as it did with that relay.
 pub fn ensure_current_relay() -> Result<bool, String> {
     let socket = home()?.join("bridge.sock");
-    // None running: the one the next request starts is this version's.
-    let Ok(mut stream) = UnixStream::connect(&socket) else { return Ok(true) };
+    // None running: start it now, as the next request would, and ask the relay that answers (another version's CLI
+    // may have started its own first). With no helper to start, no relay records anything.
+    let mut stream = match UnixStream::connect(&socket) {
+        Ok(stream) => stream,
+        Err(_) => match connect(&json!({"method":"relayInfo"})) {
+            Ok(Some(stream)) => stream,
+            _ => return Ok(true),
+        },
+    };
     let info = exchange(&mut stream, &json!({"id":1,"method":"relayInfo","params":{}}));
     drop(stream);
     if let Some(preparing) = relay_kept(&info) { return Ok(preparing); }
