@@ -839,8 +839,9 @@ final class Provider {
 
     /// The window an action's app and window selector resolve to right now, read without raising or activating
     /// anything (no recovery), so it can be checked against a capture before --restore-window raises it.
-    private func unraisedWindowId(_ params: [String: JSONValue]) throws -> CGWindowID {
+    private func unraisedWindowId(_ params: [String: JSONValue], resolvedPid: inout pid_t?) throws -> CGWindowID {
         let app = try resolveApp(try requiredString(params, "app"))
+        resolvedPid = app.pid
         let appElement = AXUIElementCreateApplication(app.pid)
         let inventory = windowInventory(app: app, appElement: appElement)
         if let windowId = try requestedWindowId(params) {
@@ -870,10 +871,11 @@ final class Provider {
             let preRaise: PreRaiseStack = isForegroundRequest(params) ? .read(onScreenCaptureWindows()) : .notRaised
             return (try currentSnapshot(params: params), preRaise)
         }
+        var verifiedPid: pid_t?
         return try CaptureTargetGate.raiseVerified(
             resolveWithoutRaising: {
                 do {
-                    return try unraisedWindowId(params)
+                    return try unraisedWindowId(params, resolvedPid: &verifiedPid)
                 } catch let error as ProviderError where ["app_not_found", "window_not_found"].contains(error.code) {
                     // The capture's ID is spent: a closed target reads as a changed screen, like every other case.
                     throw ProviderError.coded("stale_capture", "\(error.message); the capture no longer matches, so nothing was raised or sent. Observe again and use the new captureId")
@@ -884,6 +886,8 @@ final class Provider {
                 var pinned = params
                 pinned.removeValue(forKey: "windowIndex")
                 pinned["windowId"] = .number(Double(target))
+                // The verified process too: a name can match another app by the time it is looked up again.
+                if let verifiedPid { pinned["app"] = .string("pid:\(verifiedPid)") }
                 return (try currentSnapshot(params: pinned), PreRaiseStack.notRaised)
             }
         )
@@ -1358,10 +1362,15 @@ final class Provider {
             let (points, layers): ([CGPoint], Set<Int>) = checkpoint == .beforePress
                 ? ([start, end], [])
                 : ([end], [Int(CGWindowLevelForKey(.draggingWindow))])
-            dragProblem = captureProblem(baseline, target: snapshot.windowId, points: points, ignoringLayers: layers)
+            // One stack read per checkpoint, for both checks; unreadable means refused.
+            guard let current = onScreenCaptureWindows() else {
+                dragProblem = "the window stacking order cannot be read"
+                return false
+            }
+            dragProblem = captureProblem(baseline, current: current, target: snapshot.windowId, points: points, ignoringLayers: layers)
             // Foreground events go to whatever window is under the pointer: the drop point must show the target
             // itself, not a floating window that was already there (and that the screenshot may have left out).
-            if dragProblem == nil, foreground, let current = onScreenCaptureWindows(),
+            if dragProblem == nil, foreground,
                let cover = CaptureCoverCheck.anyCover(current: current, target: snapshot.windowId, point: end, ignoringPid: getpid(), ignoringLayers: layers) {
                 dragProblem = "window \(cover) lies over the destination, so a foreground drop would land in it"
             }
@@ -1428,7 +1437,9 @@ final class Provider {
               seen.pid == snapshot.app.pid, let stack = seen.stack else {
             throw ProviderError.coded("stale_capture", "this element would be dispatched by pixels, and the read its index came from cannot be checked against the screen; nothing was sent. Run get-app-state again")
         }
-        return CaptureRecord(namespace: snapshotNamespace(params), createdAt: seen.at, windows: stack, subjectWindow: snapshot.windowId)
+        // The window's frame in that read bounds the points: an element centre outside it is not in the window.
+        let frame = stack.first { $0.id == snapshot.windowId }?.frame
+        return CaptureRecord(namespace: snapshotNamespace(params), createdAt: seen.at, windows: stack, subjectWindow: snapshot.windowId, region: frame)
     }
 
     private func rejectCaptureIdWithElements(_ params: [String: JSONValue], keys: [String]) throws {
@@ -1817,6 +1828,10 @@ private func requireCaptureCurrent(_ record: CaptureRecord, target: CGWindowID, 
 /// stacking order is a problem too.
 private func captureProblem(_ record: CaptureRecord, target: CGWindowID, points: [CGPoint], ignoringLayers: Set<Int> = []) -> String? {
     guard let current = onScreenCaptureWindows() else { return "the window stacking order cannot be read" }
+    return captureProblem(record, current: current, target: target, points: points, ignoringLayers: ignoringLayers)
+}
+
+private func captureProblem(_ record: CaptureRecord, current: [CaptureWindow], target: CGWindowID, points: [CGPoint], ignoringLayers: Set<Int> = []) -> String? {
     let outcome = CaptureCoverCheck.check(
         record: record, current: current, target: target, points: points,
         ignoringPid: getpid(), ignoringLayers: ignoringLayers
