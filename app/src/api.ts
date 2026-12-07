@@ -122,6 +122,8 @@ export const projectReorder = (paths: string[]) => invoke<TaskFile>("project_reo
 export const taskReorder = (project: string, ids: string[]) => invoke<TaskFile>("task_reorder", { project, ids });
 /** Drag a conversation within its task: the whole displayed order of that task is sent. */
 export const agentReorder = (task: string, names: string[]) => invoke<TaskFile>("agent_reorder", { task, names });
+/** "Make Lead" (#355): `names` is the new order, the lead first. The lead and the task's others are told. */
+export const taskMakeLead = (task: string, names: string[]) => invoke<TaskFile>("task_make_lead", { task, names });
 /** Each task's 终点／重点／清单 file, by task id. */
 export const taskGoalsGet = () => invoke<Record<string, TaskGoal>>("task_goals_get");
 /** Saves an edit made on top of `expected`. `saved` is false when the file changed meanwhile: nothing was written

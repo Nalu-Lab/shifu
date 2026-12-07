@@ -163,7 +163,8 @@ scene("a click on an exited conversation's top tab asks for one resume; a second
   await frontIs(page, "Gone work");
   expect(await bannerShown(page)).toBe(true);
   await tab(page, "Gone work").click();
-  // Nor does its row in the sidebar meanwhile.
+  // Nor does its row in the sidebar meanwhile (the task is folded, #355: unfolding it asks for nothing).
+  await page.locator('.task[data-task-id="o"] .task-disclosure').click();
   await page.locator('.sidebar [data-agent="gone"]:visible').first().click();
   await settle(page);
   expect(await resumes(page)).toEqual(["gone"]);
@@ -268,10 +269,11 @@ scene("a click on another task in the sidebar asks only for the conversation it 
     agents: [agentView("live", "Live work"), agentView("gone", "Gone work", true), agentView("gone2", "Gone too", true)] });
   await frontIs(page, "Live work");
   await page.locator('.task[data-task-id="b"] .task-row:visible').first().click({ timeout: 5000 });
-  await frontIs(page, "Gone too");
-  await expect.poll(() => resumes(page), { timeout: 5000 }).toEqual(["gone2"]);
+  // The task opens on its lead, the first conversation it started (#355); "Gone too" stays behind, not resumed.
+  await frontIs(page, "Gone work");
+  await expect.poll(() => resumes(page), { timeout: 5000 }).toEqual(["gone"]);
   await settle(page);
-  expect(await resumes(page)).toEqual(["gone2"]);
+  expect(await resumes(page)).toEqual(["gone"]);
 });
 
 scene("an exited conversation's tab that comes to the front because its neighbour was closed asks for no resume", async (open) => {

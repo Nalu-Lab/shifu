@@ -72,7 +72,7 @@ async function start(browser, server, state) {
           return copy(state.file);
         }
         case "task_set_current": state.file.current = args.id; return copy(state.file);
-        case "agent_reorder": (state.file.agent_order ??= {})[args.task] = args.names; return copy(state.file);
+        case "agent_reorder": case "task_make_lead": (state.file.agent_order ??= {})[args.task] = args.names; return copy(state.file);
         case "pm_dir": return "/h/pm";
         case "daily_dir": return "/h/daily";
         case "bots_dir": return "/h/bots";
@@ -146,7 +146,7 @@ const state = () => ({ agents: agents(), file: { current: "t-solo", tasks: [rele
 scene("a task of several folds to one line naming the lead's state and the others'", async (open) => {
   const page = await open(state());
   const fold = taskEl(page, "t-release").locator(".task-fold");
-  await expect.poll(() => fold.getAttribute("aria-label")).toBe("Lead Release plan: Running  +3: 1 needs your approval, 1 idle, 1 stopped. Click to open it.");
+  await expect.poll(() => fold.getAttribute("aria-label")).toBe("Lead Release plan: Running  +3: 1 needs your approval, 1 idle, 1 stopped. Click to open the lead, or first a conversation that needs you.");
   expect(await fold.locator(".task-fold-counts .dot").evaluateAll((dots) => dots.map((d) => d.className))).toEqual(["dot s-needs_approval", "dot s-idle", "dot s-parked"]);
   expect(await taskEl(page, "t-docs").locator(".task-fold").textContent()).toBe("Idle+11");
   // Folded: none of its conversation rows are shown, and a task of one has no folded line.
@@ -185,6 +185,8 @@ scene("Make Lead moves a conversation to the top of its task's order", async (op
   await row.click({ button: "right" });
   await page.locator(".ctx-menu .popup-item", { hasText: "Make Lead" }).click();
   await expect.poll(() => page.evaluate("window.__state.file.agent_order?.['t-release']")).toEqual(["qwen-r", "claude-r", "codex-r", "kimi-r"]);
+  // Through the command that also tells the task's conversations.
+  expect(await page.evaluate("window.__calls.task_make_lead?.length")).toBe(1);
   const first = taskEl(page, "t-release").locator(".task-agents .row").first();
   await expect.poll(() => first.getAttribute("data-agent")).toBe("qwen-r");
   // The lead itself is not offered Make Lead.

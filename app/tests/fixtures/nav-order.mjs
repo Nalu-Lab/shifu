@@ -179,6 +179,11 @@ async function addConversation(page) {
 const savedTabs = async (page, id) => Object.keys(JSON.parse((await layoutOf(page, id)) || '{"panels":{}}').panels);
 const loadedLayouts = (page) => page.evaluate("(window.__calls.layout_load ?? []).map((a) => a.taskId)");
 /** Clicks the task's row in the sidebar (a task with one conversation shows that conversation's row). */
+/** A task of several conversations is folded (#355): this shows its rows without opening it (no request). */
+const unfold = async (page, id) => {
+  const disclosure = page.locator(`.task[data-task-id="${id}"] .task-disclosure`);
+  if (await disclosure.getAttribute("aria-expanded") === "false") await disclosure.click({ timeout: 5000 });
+};
 const clickTask = (page, id) => page.locator(`.task[data-task-id="${id}"] :is(.task-row, .row-task):visible`).first().click({ timeout: 5000 });
 
 const orig = () => ({ file: { current: "o", tasks: [task("o", "Orig", 1, ["claude-o", "claude-o2"])] },
@@ -434,6 +439,7 @@ scene("a failed delete leaves the task as it was, with the conversation clicked 
     await deleteTask(page, "o");
     await parked(page, "task_delete", 1);
     await expect.poll(() => tabs(page), { timeout: 5000 }).toEqual([]); // its panels are gone while it is deleted
+    await unfold(page, "o");
     await page.locator('.projects .row[data-agent="claude-o"]').click({ timeout: 5000 });
     await release(page, "task_delete");
     await expect.poll(() => tabs(page), { timeout: 5000 }).toEqual(["Orig work", "Orig more"]);
@@ -485,6 +491,7 @@ scene("deleting the only task while a new one starts ends on the new task, also 
   await hold(page, "task_new");
   await newTask(page, "Alpha");
   await parked(page, "task_new", 1);
+  await unfold(page, "o");
   await page.locator('.projects .row[data-agent="claude-o"]').click({ timeout: 5000 }); // a later request than New Task
   await deleteTask(page, "o");
   await expect.poll(() => selected(page), { timeout: 5000 }).toBeNull();
@@ -563,6 +570,7 @@ scene("a conversation clicked just as its task's delete begins, before the dock 
     await parked(page, "layout_load", 1);
     await hold(page, "task_delete");
     await deleteTask(page, "o"); // emptying the dock waits its turn
+    await unfold(page, "o");
     await page.locator('.projects .row[data-agent="claude-o"]').click({ timeout: 5000 });
     await unhold(page, "layout_load");
     await parked(page, "task_delete", 1);

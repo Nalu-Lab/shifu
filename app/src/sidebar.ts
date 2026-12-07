@@ -260,8 +260,8 @@ class Row {
     this.element.dataset.agent = agentName;
     const head = el("div", "row-head");
     this.leadTag.hidden = true;
-    this.leadTag.title = tr("打开任务时先到它；其他对话向它汇报。右键别的对话可「设为组长」。",
-      "Opening the task lands here, and the others report to it. Right-click another conversation to make it the lead.");
+    this.leadTag.title = tr("其他对话向它汇报；打开任务时先到它（除非别的对话在等你）。右键别的对话可「设为组长」。",
+      "The others report to it, and opening the task lands here unless another conversation needs you. Right-click another conversation to make it the lead.");
     head.append(this.dot, this.mark, this.name, this.leadTag, this.held.element, this.stateRight);
     this.sub.append(this.where, this.state);
     this.element.append(head, this.session, this.sub, this.message);
@@ -689,7 +689,8 @@ class TaskView {
         const counts = line.counts.flatMap(([key, n]) => [el("span", `dot s-${key}`), el("span", "task-fold-count", String(n))]);
         this.foldCounts.replaceChildren(el("span", "task-fold-plus", `+${line.counts.reduce((sum, [, n]) => sum + n, 0)}`), ...counts);
       }
-      const said = tr(`组长 ${agentLabel(line.lead)}：${line.text}。点开到它。`, `Lead ${agentLabel(line.lead)}: ${line.text}. Click to open it.`);
+      const said = tr(`组长 ${agentLabel(line.lead)}：${line.text}。点开到组长，有对话在等你时先到它。`,
+        `Lead ${agentLabel(line.lead)}: ${line.text}. Click to open the lead, or first a conversation that needs you.`);
       this.foldBox.title = said;
       this.foldBox.setAttribute("aria-label", said);
     }

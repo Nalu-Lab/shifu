@@ -56,6 +56,7 @@ import {
   taskRename,
   taskReorder,
   agentReorder,
+  taskMakeLead,
   guideDoneGet,
   taskGoalsGet,
   taskSetCurrent,
@@ -789,7 +790,7 @@ async function main() {
   function makeLead(name: string): void {
     const task = taskOfAgent(getTasks(), name);
     if (!task) return;
-    void agentReorder(task.id, leadOrder(task, getAgents(), getAgentOrder()[task.id], name)).then(syncTasks).catch(reportError);
+    void taskMakeLead(task.id, leadOrder(task, getAgents(), getAgentOrder()[task.id], name)).then(syncTasks).catch(reportError);
   }
   const notices = document.createElement("div");
   notices.className = "undo-notices";

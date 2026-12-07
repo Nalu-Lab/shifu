@@ -592,6 +592,21 @@ async fn agent_reorder(app: AppHandle, task: String, names: Vec<String>) -> Resu
     with_state(app, move |cfg, tasks, _| tasks.reorder_agents(cfg, &task, &names)).await
 }
 
+/// "Make Lead" (#355): `names` is the task's new order, its lead first; the lead and the others are told.
+#[tauri::command]
+async fn task_make_lead(app: AppHandle, task: String, names: Vec<String>) -> Result<TaskFile, String> {
+    names.iter().try_for_each(|name| shifu::agent::check_name(name))?;
+    let lead = names.first().cloned().ok_or("no conversation named")?;
+    with_state(app, move |cfg, tasks, _| {
+        let file = tasks.reorder_agents(cfg, &task, &names)?;
+        let (mut records, _) = shifu::agent::list();
+        let panes = shifu::tmux::Tmux::from_env().panes();
+        for record in &mut records { record.status = record.effective_status(&panes); }
+        taskgoals::tell_lead(cfg, &file, &task, &lead, &records);
+        Ok(file)
+    }).await
+}
+
 #[tauri::command]
 async fn path_reveal(path: String) -> Result<(), String> {
     off_main(move || session::reveal(&path)).await?
@@ -1057,6 +1072,7 @@ fn main() {
             project_reorder,
             task_reorder,
             agent_reorder,
+            task_make_lead,
             task_goals_get,
             task_goal_save,
             task_goal_tell,

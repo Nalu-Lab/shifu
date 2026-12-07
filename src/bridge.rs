@@ -341,7 +341,12 @@ pub fn status_text(rows: &[Row], now: u64) -> String {
         out.push_str(&crate::trf!("{heading}（{}）\n", "{heading} ({})\n", group.len()));
         for r in group {
             let task = r.task.as_deref().map(|t| crate::trf!("  任务「{t}」", "  task \"{t}\"")).unwrap_or_default();
-            let task = if r.lead { format!("{task}{}", crate::lang::tr("（组长）", " (lead)")) } else { task };
+            // An automatic task name is not in `task`; the lead mark still says which task it leads.
+            let task = match (r.lead, r.task.as_deref(), r.task_title.as_deref()) {
+                (false, _, _) => task,
+                (true, Some(_), _) | (true, None, None) => format!("{task}{}", crate::lang::tr("（组长）", " (lead)")),
+                (true, None, Some(t)) => crate::trf!("  任务「{t}」的组长", "  lead of task \"{t}\""),
+            };
             let memory = r.memory.map(|m| format!("  {}", crate::memory::format_bytes(m.bytes))).unwrap_or_default();
             out.push_str(&format!("  {}{}  {}  {}{memory}  [{}]\n", r.title, task, r.kind, format_age(now.saturating_sub(r.since)), r.name));
             if r.queue_unreadable {
@@ -929,6 +934,11 @@ mod tests {
         let text = status_text(&rows, 10);
         assert!(text.contains("测试  任务「大任务」（组长）"), "{text}");
         assert!(text.contains("审查  任务「大任务」  claude"), "{text}");
+        // A task with an automatic name: the mark names the task it leads.
+        let mut rows = [row("a", "写代码", None, Status::Running, 1, None), row("b", "审查", None, Status::Idle, 2, None)];
+        apply_tasks(&mut rows, &serde_json::json!({"tasks": [{"id": "t2", "name": "任务 2", "auto_name": true, "agents": ["a", "b"]}]}));
+        let text = status_text(&rows, 10);
+        assert!(text.contains("写代码  任务「写代码」的组长  claude"), "{text}");
         assert_eq!(task_lead(&[], &["gone", "b"], |n| n != "gone"), Some("b"));
         assert_eq!(task_lead(&["x"], &[], |_| true), None);
     }
