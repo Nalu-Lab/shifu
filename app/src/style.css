@@ -472,6 +472,11 @@ body.side-hidden .under-lights .dv-tabs-and-actions-container {
   padding-left: calc(82px - var(--tool-rail-width));
 }
 
+/* The team bar (#364), when there is one, is the top row: it leaves the traffic lights' corner free too. */
+body.side-hidden .team-bar {
+  padding-left: calc(82px - var(--tool-rail-width));
+}
+
 /* Full screen: the traffic lights move into macOS's own strip above the page, so their corner is free; the page
    pads its top by whatever that strip and the menu bar cover (--fullscreen-top, set from fullscreen.rs). */
 body.fullscreen {
@@ -493,6 +498,10 @@ body.fullscreen .lights-drag {
 
 body.fullscreen.side-hidden .under-lights .dv-tabs-and-actions-container {
   padding-left: 0;
+}
+
+body.fullscreen.side-hidden .team-bar {
+  padding-left: 8px;
 }
 
 
@@ -1803,6 +1812,137 @@ body.fullscreen.side-hidden .under-lights .dv-tabs-and-actions-container {
   flex: 1;
   min-width: 0;
   height: 100%;
+  display: flex;
+  flex-direction: column;
+}
+
+.dock-area {
+  position: relative;
+  flex: 1;
+  min-height: 0;
+}
+
+/* Glass walls (#364): the task's conversations in one row over its tabs. */
+.team-bar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 4px 8px;
+  border-bottom: 1px solid var(--line);
+  min-height: 30px;
+}
+
+.team-bar[hidden] {
+  display: none;
+}
+
+.team-chips {
+  display: flex;
+  gap: 4px;
+  flex: 1;
+  min-width: 0;
+  overflow-x: auto;
+  scrollbar-width: none;
+}
+
+.team-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex: none;
+  max-width: 220px;
+  padding: 2px 8px;
+  border: 1px solid transparent;
+  border-radius: var(--radius);
+  background: transparent;
+  color: var(--text-2);
+  font: inherit;
+  font-size: 12px;
+  cursor: pointer;
+}
+
+.team-chip:hover,
+.team-chip:focus-visible {
+  background: var(--bg-hover);
+  color: var(--text);
+}
+
+.team-chip.on-screen {
+  color: var(--text);
+  background: var(--bg-active);
+  border-color: var(--line-strong);
+}
+
+.team-chip.needs-you .team-chip-name {
+  font-weight: 600;
+  color: var(--text);
+}
+
+.team-chip-name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.team-chip .row-lead[hidden] {
+  display: none;
+}
+
+.team-only-lead {
+  flex: none;
+  padding: 2px 8px;
+  border: 1px solid var(--line-strong);
+  border-radius: var(--radius);
+  background: transparent;
+  color: var(--text-2);
+  font: inherit;
+  font-size: 12px;
+  cursor: pointer;
+}
+
+.team-only-lead:disabled {
+  opacity: 0.4;
+  cursor: default;
+}
+
+.team-peek {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 8px;
+}
+
+.team-peek-head {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+}
+
+.team-peek-name {
+  font-weight: 600;
+}
+
+.team-peek-state {
+  color: var(--text-2);
+}
+
+.team-peek-screen {
+  margin: 0;
+  max-height: 320px;
+  overflow: auto;
+  font-family: "Maple Mono NF CN", Menlo, monospace;
+  font-size: 11px;
+  line-height: 1.35;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+.team-peek-open {
+  align-self: flex-end;
+  padding: 2px 10px;
+  font: inherit;
+  font-size: 12px;
 }
 
 .dockview-theme-dark {

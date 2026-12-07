@@ -908,6 +908,29 @@ fn process_identity(pid: i32) -> Option<(i32, u64)> {
     Some((fields.get(2)?.parse().ok()?, fields.get(19)?.parse().ok()?))
 }
 
+/// The last `lines` lines a conversation shows, read-only, for a look through the glass without opening its tab
+/// (#364), as `shifu read` gives them: wrapped lines joined, trailing blank ones dropped. `None` when it has no pane
+/// of its own to read (never started here, or the pane is not confirmed as its own).
+pub fn peek(name: &str, lines: u32) -> Res<Option<String>> {
+    agent::check_name(name)?;
+    let Some(record) = agent::load(name)? else { return Ok(None) };
+    let Some(pane) = record.pane_id.clone() else { return Ok(None) };
+    let tmux = Tmux::from_env();
+    if !matches!(owns(&tmux, &pane, &record), Owner::Yes) {
+        return Ok(None);
+    }
+    let start = format!("-{}", lines.clamp(1, 200));
+    let screen = tmux.run(["capture-pane", "-J", "-p", "-S", &start, "-t", &pane])?;
+    Ok(Some(last_lines(&screen, lines.clamp(1, 200) as usize)))
+}
+
+/// The last `n` lines of a captured screen, without the blank lines under its last text.
+pub fn last_lines(screen: &str, n: usize) -> String {
+    let lines: Vec<&str> = screen.lines().map(str::trim_end).collect();
+    let end = lines.iter().rposition(|l| !l.is_empty()).map_or(0, |i| i + 1);
+    lines[end.saturating_sub(n)..end].join("\n")
+}
+
 /// Ends an idle conversation's agent to free its memory, as if it had quit by itself (#285): its pane stays,
 /// dead, its record stays with its session id, so it shows as exited and opening it resumes the same conversation
 /// (`resume_agent`). Only on the user's word, for the conversation as they saw it (`Seen`). `check` is asked again
@@ -1085,6 +1108,14 @@ pub fn reveal(cwd: &str) -> Res<()> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_peek_is_the_last_lines_above_the_blank_bottom() {
+        let screen = "one\ntwo  \nthree\n\n   \n";
+        assert_eq!(super::last_lines(screen, 2), "two\nthree");
+        assert_eq!(super::last_lines(screen, 10), "one\ntwo\nthree");
+        assert_eq!(super::last_lines("\n\n", 5), "");
+    }
+
     use super::*;
 
     #[test]

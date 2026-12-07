@@ -607,6 +607,12 @@ async fn task_make_lead(app: AppHandle, task: String, names: Vec<String>) -> Res
     }).await
 }
 
+/// A conversation's last lines, read-only, for the team bar's peek (#364). `None`: no pane of its own to read.
+#[tauri::command]
+async fn agent_peek(name: String, lines: u32) -> Result<Option<String>, String> {
+    off_main(move || shifu::app_session::peek(&name, lines)).await?
+}
+
 /// The task record (#359): what the task's conversations told, asked, answered and signed, the last 200.
 #[tauri::command]
 async fn task_record(cfg: State<'_, Config>, id: String) -> Result<Vec<shifu::record::Event>, String> {
@@ -1080,6 +1086,7 @@ fn main() {
             task_reorder,
             agent_reorder,
             task_record,
+            agent_peek,
             task_make_lead,
             task_goals_get,
             task_goal_save,
