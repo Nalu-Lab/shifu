@@ -15,7 +15,8 @@ it or the worker remembered to tell. The lead's start note already promised "rep
   in the transcript comes after where the transcript stood when the last turn ended, kept per session in
   `inbox/<name>/.stopped` at every Stop; a session whose transcript could not be read then is marked unknown, and
   nothing is taken for it). Codex's Interrupt ends a turn too (it reports nothing). A tell still marked Written is
-  checked against the same boundary: if the transcript shows it submitted before, it was the earlier turn's. If it was a `shifu tell`
+  confirmed as before, but starts a handover only when it was written (transcript cursor kept at delivery) at or
+  past the session's boundary, or no turn of that session ended yet. If it was a `shifu tell`
   from another conversation, `inbox/<name>/.handed` keeps the sender, the sender's start time and the worker's
   session.
 - `Stop` that finishes the turn (`turn_done` turning on): the closing message of this Stop (none: a line saying

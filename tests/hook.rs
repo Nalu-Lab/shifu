@@ -382,6 +382,18 @@ fn a_told_turn_reports_back_to_its_sender_when_it_finishes() {
     hook("Stop", r#"{"session_id":"s-w","last_assistant_message":"The person's own result."}"#);
     assert_eq!(reports(), 2);
 
+    // The same with no transcript cursor kept for it (delivery could not read the transcript): nothing shows it came
+    // after the boundary, so it is confirmed but reports nothing. (A delegated row beyond the scan window is the
+    // case above too: the cursor it was written at, not a scan, decides.)
+    let mut blind = told.clone();
+    blind["id"] = "fixed-5b".into();
+    blind["text"] = "continue 5b".into();
+    blind["phase"] = "written".into();
+    fs::write(home.join("inbox/claude-w/fixed-5b.json"), blind.to_string()).unwrap();
+    hook("UserPromptSubmit", r#"{"session_id":"s-w","prompt":"continue 5b"}"#);
+    hook("Stop", r#"{"session_id":"s-w","last_assistant_message":"The person's own result."}"#);
+    assert_eq!(reports(), 2);
+
     // Codex's Esc (Interrupt) ends a turn as Stop does: a tell the scan confirmed before it is not the person's next.
     let len = fs::metadata(&transcript).unwrap().len();
     receipt("fixed-6", "continue 6", len);
