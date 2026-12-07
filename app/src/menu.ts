@@ -10,6 +10,8 @@ export interface MenuItem {
   confirmLabel?: string;
   /** Replaces the hint after the first click. */
   confirmHint?: string;
+  /** A small tag after the label: a state worth seeing before opening it ("Stopped"). */
+  badge?: string;
 }
 
 let close: (() => void) | null = null;
@@ -30,6 +32,12 @@ export function showMenu(x: number, y: number, items: MenuItem[]): void {
     const label = document.createElement("span");
     label.textContent = item.label;
     row.append(label);
+    if (item.badge) {
+      const badge = document.createElement("span");
+      badge.className = "popup-badge";
+      badge.textContent = item.badge;
+      label.append(badge);
+    }
     const hint = document.createElement("span");
     hint.className = "popup-hint";
     if (item.hint) {

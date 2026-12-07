@@ -3830,3 +3830,825 @@ body.fullscreen.side-hidden .team-bar {
   gap: 6px;
   margin-top: 6px;
 }
+
+/* ---------- computer use: the watch view (computerwatch.ts, docs/design/computer-use.md PR E) ---------- */
+
+/* The orb: a small lit sphere in the accent colour, grey once computer use is stopped. Its motes are drawn on a
+   canvas centred a little below it, so they rise out of it (motes.ts). */
+.watch-orb {
+  position: relative;
+  flex: none;
+  width: 10px;
+  height: 10px;
+  color: var(--blue);
+}
+
+.watch-orb.large {
+  width: 16px;
+  height: 16px;
+}
+
+.watch-orb-core {
+  position: absolute;
+  inset: 0;
+  border-radius: 50%;
+  background: radial-gradient(circle at 34% 30%, #fff 0, color-mix(in srgb, currentColor 45%, #fff) 22%, currentColor 62%,
+    color-mix(in srgb, currentColor 72%, #000) 100%);
+  box-shadow: 0 0 5px 1px color-mix(in srgb, currentColor 60%, transparent), 0 0 14px 3px color-mix(in srgb, currentColor 22%, transparent);
+}
+
+.watch-motes {
+  position: absolute;
+  left: 50%;
+  top: 50%;
+  width: 44px;
+  height: 40px;
+  transform: translate(-50%, -62%);
+  pointer-events: none;
+  color: color-mix(in srgb, var(--blue) 65%, #fff);
+}
+
+.watch-orb.large .watch-motes {
+  width: 76px;
+  height: 64px;
+}
+
+[data-theme-tone="light"] .watch-motes {
+  color: var(--blue);
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  :is(.watch-chip, .watch-panel)[data-state="acting"] .watch-orb-core {
+    animation: watch-breathe 2.8s ease-in-out infinite;
+  }
+}
+
+@keyframes watch-breathe {
+  0%, 100% { transform: scale(0.92); filter: brightness(0.95); }
+  50% { transform: scale(1.06); filter: brightness(1.12); }
+}
+
+:is(.watch-chip, .watch-panel)[data-state="stopped"] .watch-orb,
+:is(.watch-chip, .watch-panel)[data-state="idle"] .watch-orb {
+  color: var(--gray);
+}
+
+:is(.watch-chip, .watch-panel)[data-state="stopped"] .watch-orb-core,
+:is(.watch-chip, .watch-panel)[data-state="idle"] .watch-orb-core {
+  background: radial-gradient(circle at 34% 30%, color-mix(in srgb, currentColor 40%, #fff) 0, currentColor 65%);
+  box-shadow: none;
+}
+
+/* The chip, in the team bar: a pill, lit while an agent acts, grey while stopped. */
+.team-watch {
+  display: flex;
+  flex: none;
+  min-width: 0;
+}
+
+.watch-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  max-width: 300px;
+  height: 22px;
+  padding: 0 10px 0 7px;
+  border: 1px solid color-mix(in srgb, var(--blue) 38%, var(--line-strong));
+  border-radius: 11px;
+  background: color-mix(in srgb, var(--blue) 10%, transparent);
+  color: var(--text);
+  font: inherit;
+  font-size: 12px;
+  cursor: pointer;
+  transition: background var(--ease), border-color var(--ease);
+}
+
+.watch-chip:hover,
+.watch-chip[aria-expanded="true"] {
+  background: color-mix(in srgb, var(--blue) 17%, transparent);
+}
+
+.watch-chip:focus-visible {
+  outline: 2px solid var(--line-focus);
+  outline-offset: 1px;
+}
+
+.watch-chip[data-state="stopped"] {
+  border-color: var(--line-strong);
+  background: var(--bg-hover);
+  color: var(--text-2);
+}
+
+.watch-chip[data-state="stopped"]:hover {
+  background: var(--bg-active);
+}
+
+/* Stop was pressed but the switch could not be written: red, still, until a Stop works. */
+.watch-chip[data-state="failed"] {
+  border-color: color-mix(in srgb, var(--red) 55%, var(--line-strong));
+  background: color-mix(in srgb, var(--red) 12%, transparent);
+  color: color-mix(in srgb, var(--red) 70%, var(--text));
+}
+
+.watch-chip[data-state="failed"]:hover {
+  background: color-mix(in srgb, var(--red) 19%, transparent);
+}
+
+:is(.watch-chip, .watch-panel)[data-state="failed"] .watch-orb {
+  color: var(--red);
+}
+
+.watch-chip-name {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.watch-chip-app {
+  flex: none;
+  max-width: 120px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--text-2);
+}
+
+.watch-chip-app:empty {
+  display: none;
+}
+
+.watch-chip-app::before {
+  content: "·";
+  margin-right: 6px;
+  color: var(--text-3);
+}
+
+/* The panel: a card floating over the right of the task area. */
+.watch-panel {
+  position: absolute;
+  top: 8px;
+  right: 8px;
+  bottom: 8px;
+  z-index: 9;
+  display: flex;
+  flex-direction: column;
+  width: min(400px, calc(100% - 16px));
+  border: 0.5px solid var(--line-strong);
+  border-radius: 12px;
+  background: var(--bg-pop);
+  box-shadow: 0 18px 48px var(--shadow), 0 2px 8px var(--shadow);
+  overflow: hidden;
+  opacity: 0;
+  transform: translateX(10px);
+  transition: opacity 160ms ease-out, transform 220ms cubic-bezier(0.2, 0.8, 0.2, 1);
+}
+
+.watch-panel.open {
+  opacity: 1;
+  transform: none;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .watch-panel {
+    transform: none;
+    transition: none;
+  }
+}
+
+.watch-head {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 16px 12px 14px 18px;
+  border-bottom: 1px solid var(--line);
+  background: radial-gradient(130% 120% at 0% 0%, color-mix(in srgb, var(--blue) 13%, transparent), transparent 62%);
+  transition: background 400ms ease;
+}
+
+.watch-panel[data-state="idle"] .watch-head {
+  background: radial-gradient(130% 120% at 0% 0%, color-mix(in srgb, var(--blue) 5%, transparent), transparent 62%);
+}
+
+.watch-panel[data-state="stopped"] .watch-head {
+  background: radial-gradient(130% 120% at 0% 0%, color-mix(in srgb, var(--gray) 12%, transparent), transparent 62%);
+}
+
+.watch-panel[data-state="failed"] .watch-head {
+  background: radial-gradient(130% 120% at 0% 0%, color-mix(in srgb, var(--red) 14%, transparent), transparent 62%);
+}
+
+.watch-titles {
+  flex: 1;
+  min-width: 0;
+}
+
+.watch-title {
+  font-size: 14px;
+  font-weight: 600;
+}
+
+.watch-head-state {
+  margin-top: 2px;
+  font-size: 12px;
+  color: var(--text-2);
+}
+
+.watch-close {
+  flex: none;
+  align-self: flex-start;
+  width: 24px;
+  height: 24px;
+  padding: 0;
+  border: 0;
+  border-radius: var(--radius);
+  background: transparent;
+  color: var(--text-2);
+  font-size: 16px;
+  line-height: 1;
+  cursor: pointer;
+}
+
+.watch-close:hover {
+  background: var(--bg-pressed);
+  color: var(--text);
+}
+
+.watch-body {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  padding: 14px 16px 18px;
+}
+
+.watch-controls {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+/* Stop: large, unmistakable, calm. Resume takes its place while stopped. */
+.watch-stop {
+  --tone: var(--red);
+  position: relative;
+  display: flex;
+  align-items: center;
+  gap: 11px;
+  width: 100%;
+  height: 46px;
+  padding: 0 14px 0 16px;
+  border: 1px solid color-mix(in srgb, var(--tone) 42%, transparent);
+  border-radius: 10px;
+  background: linear-gradient(180deg, color-mix(in srgb, var(--tone) 17%, var(--bg-pop)), color-mix(in srgb, var(--tone) 10%, var(--bg-pop)));
+  color: color-mix(in srgb, var(--tone) 82%, var(--text));
+  font: inherit;
+  font-size: 14px;
+  font-weight: 600;
+  cursor: pointer;
+  transition: background var(--ease), border-color var(--ease), transform 120ms ease-out;
+}
+
+.watch-stop:hover {
+  background: linear-gradient(180deg, color-mix(in srgb, var(--tone) 24%, var(--bg-pop)), color-mix(in srgb, var(--tone) 15%, var(--bg-pop)));
+  border-color: color-mix(in srgb, var(--tone) 60%, transparent);
+}
+
+.watch-stop:active {
+  transform: scale(0.985);
+}
+
+.watch-stop:focus-visible {
+  outline: 2px solid color-mix(in srgb, var(--tone) 60%, transparent);
+  outline-offset: 2px;
+}
+
+.watch-stop:disabled {
+  cursor: progress;
+}
+
+.watch-stop.resume {
+  --tone: var(--blue);
+}
+
+.watch-stop-icon {
+  flex: none;
+  width: 12px;
+  height: 12px;
+  border-radius: 3px;
+  background: currentColor;
+  box-shadow: 0 0 10px color-mix(in srgb, var(--tone) 55%, transparent);
+}
+
+.watch-stop.resume .watch-stop-icon {
+  border-radius: 1px;
+  clip-path: polygon(15% 0, 100% 50%, 15% 100%);
+}
+
+.watch-stop-label {
+  flex: 1;
+  text-align: left;
+}
+
+.watch-stop-keys {
+  flex: none;
+  padding: 1px 6px;
+  border: 0.5px solid color-mix(in srgb, currentColor 35%, transparent);
+  border-radius: 5px;
+  background: color-mix(in srgb, currentColor 8%, transparent);
+  font-family: -apple-system, BlinkMacSystemFont, sans-serif;
+  font-size: 11px;
+  font-weight: 500;
+  letter-spacing: 0.08em;
+}
+
+.watch-burst {
+  position: absolute;
+  left: -16px;
+  top: -24px;
+  width: calc(100% + 32px);
+  height: calc(100% + 48px);
+  pointer-events: none;
+  color: color-mix(in srgb, var(--red) 75%, #fff);
+}
+
+[data-theme-tone="light"] .watch-burst {
+  color: var(--red);
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .watch-stop.pulse {
+    animation: watch-stop-pulse 700ms ease-out;
+  }
+}
+
+@keyframes watch-stop-pulse {
+  0% { box-shadow: 0 0 0 10px color-mix(in srgb, var(--red) 0%, transparent); }
+  55% { box-shadow: 0 0 0 0 color-mix(in srgb, var(--red) 28%, transparent); }
+  100% { box-shadow: 0 0 0 0 transparent; }
+}
+
+.watch-stop-note {
+  padding: 8px 10px;
+  border-radius: 8px;
+  background: var(--bg-active);
+  color: var(--text-2);
+  font-size: 12px;
+  line-height: 1.45;
+}
+
+.watch-stop-note.warn {
+  background: color-mix(in srgb, var(--amber) 14%, transparent);
+  color: color-mix(in srgb, var(--amber) 75%, var(--text));
+}
+
+.watch-stop-note.fail {
+  border: 1px solid color-mix(in srgb, var(--red) 40%, transparent);
+  background: color-mix(in srgb, var(--red) 11%, transparent);
+  color: color-mix(in srgb, var(--red) 70%, var(--text));
+}
+
+.watch-hotkey {
+  padding: 0 2px;
+  color: var(--text-3);
+  font-size: 11px;
+}
+
+.watch-hotkey.unavailable {
+  color: var(--amber);
+}
+
+.watch-control-error {
+  margin-top: 4px;
+  color: var(--amber);
+}
+
+.watch-row {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  margin-top: 6px;
+  padding: 10px 2px 2px;
+  border-top: 1px solid var(--line);
+}
+
+.watch-row-text {
+  flex: 1;
+  min-width: 0;
+}
+
+.watch-row-title {
+  font-size: 12px;
+}
+
+.watch-row-hint {
+  margin-top: 1px;
+  font-size: 11px;
+  color: var(--text-3);
+}
+
+.watch-switch {
+  position: relative;
+  flex: none;
+  width: 30px;
+  height: 18px;
+  padding: 0;
+  border: 0;
+  border-radius: 9px;
+  background: var(--bg-pressed);
+  box-shadow: inset 0 0 0 0.5px var(--line-strong);
+  cursor: pointer;
+  transition: background var(--ease);
+}
+
+.watch-switch[aria-checked="true"] {
+  background: var(--blue);
+}
+
+.watch-switch:focus-visible {
+  outline: 2px solid var(--line-focus);
+  outline-offset: 2px;
+}
+
+.watch-switch-knob {
+  position: absolute;
+  top: 2px;
+  left: 2px;
+  width: 14px;
+  height: 14px;
+  border-radius: 50%;
+  background: #fff;
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.3);
+  transition: transform 160ms ease-out;
+}
+
+.watch-switch[aria-checked="true"] .watch-switch-knob {
+  transform: translateX(12px);
+}
+
+.watch-section-title {
+  margin: 20px 0 8px;
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  color: var(--text-3);
+}
+
+/* Approval requests (PR D) go here; until then only the place for them. */
+.watch-approvals-empty {
+  padding: 10px 12px;
+  border: 1px dashed var(--line-strong);
+  border-radius: 8px;
+  color: var(--text-3);
+  font-size: 12px;
+  text-align: center;
+}
+
+.watch-empty,
+.watch-skipped,
+.watch-more {
+  color: var(--text-3);
+  font-size: 12px;
+  line-height: 1.45;
+}
+
+.watch-skipped {
+  margin-top: 14px;
+  font-size: 11px;
+}
+
+.watch-more {
+  display: block;
+  margin: 2px 0 0 58px;
+  padding: 3px 8px;
+  border: 0;
+  border-radius: 6px;
+  background: none;
+  color: var(--text-2);
+  font: inherit;
+  font-size: 11px;
+  cursor: pointer;
+}
+
+.watch-more:hover {
+  background: var(--bg-hover);
+  color: var(--text);
+}
+
+.watch-more:focus-visible {
+  outline: 2px solid var(--line-focus);
+  outline-offset: 1px;
+}
+
+/* The record: a thread per conversation, a node per action. */
+.watch-group + .watch-group {
+  margin-top: 16px;
+}
+
+.watch-group-head {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  padding-bottom: 4px;
+  font-size: 12px;
+}
+
+.watch-group-name {
+  flex: none;
+  max-width: 60%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-weight: 600;
+}
+
+.watch-group-apps {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--text-3);
+}
+
+.watch-group-count {
+  flex: none;
+  color: var(--text-3);
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+}
+
+.watch-items {
+  position: relative;
+  margin: 0;
+  padding: 0 0 0 14px;
+  list-style: none;
+}
+
+.watch-items::before {
+  content: "";
+  position: absolute;
+  left: 3.5px;
+  top: 12px;
+  bottom: 12px;
+  width: 1px;
+  background: linear-gradient(180deg, var(--line-strong), var(--line) 85%, transparent);
+}
+
+.watch-item {
+  --tone: var(--green);
+  position: relative;
+  padding: 5px 0 6px;
+}
+
+.watch-item.o-failed { --tone: var(--red); }
+.watch-item.o-refused { --tone: var(--amber); }
+.watch-item.o-done { --tone: var(--green); }
+
+.watch-node {
+  position: absolute;
+  left: -14px;
+  top: 5px;
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: var(--tone);
+  box-shadow: 0 0 0 3px var(--bg-pop);
+}
+
+.watch-item.o-done .watch-node {
+  background: var(--bg-pop);
+  box-shadow: 0 0 0 3px var(--bg-pop), inset 0 0 0 1.5px var(--tone);
+}
+
+.watch-item.o-refused .watch-node {
+  border-radius: 1.5px;
+  transform: rotate(45deg) scale(0.9);
+}
+
+.watch-item-line {
+  position: relative;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 18px;
+  font-size: 12px;
+}
+
+.watch-when {
+  flex: none;
+  width: 50px;
+  color: var(--text-3);
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+}
+
+.watch-what {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.watch-badge {
+  flex: none;
+  padding: 0 7px;
+  border-radius: 8px;
+  background: color-mix(in srgb, var(--tone) 14%, transparent);
+  color: color-mix(in srgb, var(--tone) 80%, var(--text));
+  font-size: 10.5px;
+  line-height: 16px;
+}
+
+.watch-badge.b-done {
+  background: var(--bg-active);
+  color: var(--text-2);
+}
+
+.watch-item-meta,
+.watch-shots {
+  margin-left: 58px;
+}
+
+.watch-item-meta {
+  display: flex;
+  gap: 8px;
+  min-width: 0;
+  margin-top: 1px;
+  font-size: 11px;
+  color: var(--text-3);
+}
+
+.watch-app {
+  flex: none;
+}
+
+.watch-error {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: color-mix(in srgb, var(--tone) 80%, var(--text));
+  font-family: "Maple Mono NF CN", Menlo, monospace;
+  font-size: 10.5px;
+}
+
+/* A refusal said in words: the text face, its code on hover. */
+.watch-error.watch-reason {
+  font-family: inherit;
+  font-size: 11.5px;
+}
+
+/* A refusal never reached the screen: a hatched amber card behind it, so it reads apart from what was done. */
+.watch-item.o-refused {
+  margin: 6px 0;
+}
+
+.watch-item.o-refused::before {
+  content: "";
+  position: absolute;
+  inset: -1px 0 -1px -6px;
+  z-index: 0;
+  border: 1px dashed color-mix(in srgb, var(--amber) 45%, transparent);
+  border-radius: 8px;
+  background: repeating-linear-gradient(135deg, color-mix(in srgb, var(--amber) 8%, transparent) 0 6px, transparent 6px 12px);
+}
+
+.watch-item.o-refused > * {
+  position: relative;
+  z-index: 1;
+  padding-right: 6px;
+}
+
+.watch-item.o-refused .watch-what {
+  color: var(--text-2);
+}
+
+.watch-shots {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin-top: 6px;
+}
+
+.watch-arrow {
+  color: var(--text-3);
+  font-size: 11px;
+}
+
+.watch-thumb {
+  position: relative;
+  flex: none;
+  width: 116px;
+  height: 72px;
+  padding: 0;
+  border: 0.5px solid var(--line-strong);
+  border-radius: 7px;
+  background: linear-gradient(135deg, var(--bg-active), var(--bg-hover));
+  overflow: hidden;
+  cursor: zoom-in;
+  transition: transform 160ms ease-out, box-shadow 160ms ease-out;
+}
+
+.watch-thumb:hover:not(:disabled) {
+  transform: translateY(-1px);
+  box-shadow: 0 6px 16px var(--shadow);
+}
+
+.watch-thumb:focus-visible {
+  outline: 2px solid var(--line-focus);
+  outline-offset: 1px;
+}
+
+.watch-thumb.missing {
+  cursor: default;
+}
+
+.watch-thumb-img {
+  display: block;
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  object-position: top left;
+  opacity: 0;
+  transition: opacity 240ms ease-out;
+}
+
+.watch-thumb.loaded .watch-thumb-img {
+  opacity: 1;
+}
+
+.watch-thumb-caption {
+  position: absolute;
+  left: 4px;
+  bottom: 4px;
+  padding: 0 5px;
+  border-radius: 4px;
+  background: rgba(0, 0, 0, 0.55);
+  color: #fff;
+  font-size: 9.5px;
+  line-height: 14px;
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .watch-item.arrived {
+    animation: watch-arrive 520ms cubic-bezier(0.2, 0.8, 0.2, 1);
+  }
+
+  .watch-item.arrived .watch-node {
+    animation: watch-node-flash 900ms ease-out;
+  }
+}
+
+@keyframes watch-arrive {
+  from { opacity: 0; transform: translateY(-6px); }
+  to { opacity: 1; transform: none; }
+}
+
+@keyframes watch-node-flash {
+  0% { box-shadow: 0 0 0 3px var(--bg-pop), 0 0 0 3px color-mix(in srgb, var(--tone) 60%, transparent); }
+  100% { box-shadow: 0 0 0 3px var(--bg-pop), 0 0 0 10px transparent; }
+}
+
+/* A screenshot made large, over the panel. */
+.watch-lightbox {
+  position: absolute;
+  inset: 0;
+  z-index: 2;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 10px;
+  padding: 16px;
+  background: color-mix(in srgb, var(--bg-pop) 82%, transparent);
+  backdrop-filter: blur(10px);
+  cursor: zoom-out;
+}
+
+.watch-lightbox-img {
+  max-width: 100%;
+  max-height: calc(100% - 30px);
+  border: 0.5px solid var(--line-strong);
+  border-radius: 8px;
+  box-shadow: 0 12px 32px var(--shadow);
+}
+
+.watch-lightbox-caption {
+  color: var(--text-2);
+  font-size: 11px;
+}
+
+/* A state beside a menu item's name (menu.ts `badge`), such as Computer Use… while Stop is on. */
+.popup-badge {
+  display: inline-block;
+  margin-left: 8px;
+  padding: 0 6px;
+  border-radius: 8px;
+  background: color-mix(in srgb, var(--red) 16%, transparent);
+  color: color-mix(in srgb, var(--red) 80%, var(--text));
+  font-size: 10.5px;
+  line-height: 16px;
+  vertical-align: 1px;
+}

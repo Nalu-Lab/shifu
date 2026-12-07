@@ -5,8 +5,9 @@ use std::io::Read;
 
 #[cfg(target_os = "macos")]
 mod runtime;
+/// Public for the desktop app, which reads and writes the same switch and record (and its tests run this relay).
 #[cfg(target_os = "macos")]
-mod record;
+pub mod record;
 mod guide;
 mod mcp;
 mod observation;

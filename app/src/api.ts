@@ -8,6 +8,7 @@ import type { Goals, TaskGoal } from "./progress";
 import type { AgentModels } from "./models";
 import type { Changed, TaskFile } from "./tasks";
 import type { CatAppearance } from "./cattraits";
+import type { WatchSnapshot } from "./computerfeed";
 import { previewRefusal, type Grant, type PreviewKind } from "./untrusted";
 
 /** The numbered list; apply it with the store's `receiveAgents`, never `setAgents` (an older list is dropped). */
@@ -342,3 +343,12 @@ export interface ProjectScan {
 }
 /** `protectedToo` also looks through Desktop, Documents and Downloads, which makes macOS ask the first time. */
 export const projectsScan = (protectedToo: boolean) => invoke<ProjectScan>("projects_scan", { protected: protectedToo });
+
+/** Shifu computer use (computerwatch.rs): the action record, the Stop switch and the hotkey's state. */
+export const computerWatchGet = () => invoke<WatchSnapshot>("computer_watch_get");
+/** Stop (`stopped: true`, which also takes back every grant), Resume (`false`, with the `generation` of the Stop
+ *  the person saw: refused if another came since), the agent cursor (`overlay`). */
+export const computerControlSet = (change: { stopped?: boolean; overlay?: boolean; generation?: number }) =>
+  invoke<WatchSnapshot>("computer_control_set", change);
+/** A screenshot of the record (`actions/shots/<name>`), as bytes. */
+export const computerShot = (name: string) => invoke<ArrayBuffer>("computer_shot", { name });

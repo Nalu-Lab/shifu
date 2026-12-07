@@ -60,6 +60,10 @@ export interface SidebarActions {
   renameTask(id: string, name: string): void;
   revealPath(path: string): void;
   deleteTask(id: string): void;
+  /** Computer use (computerwatch.ts): the panel, for the whole Mac. Neither switches task nor wakes a conversation. */
+  openComputer?(): void;
+  /** What the task menu's Computer item says beside its name ("Stopped"), or null. */
+  computerBadge?(): string | null;
   /** `project` preselects a folder (the "+" on a project row). */
   requestNewTask(anchor: HTMLElement, project?: string): void;
   /** The 进度 row: every project's GOALS.md checklist in the main area. */
@@ -579,6 +583,12 @@ class TaskView {
         // Anchored to the task's own line, so a click on one of its conversations still closes it.
         run: () => showRecord(this.head.hidden ? this.soloBox : this.head, id, taskLabel(this.task, getAgents())),
       },
+      ...(this.actions.openComputer ? [{
+        label: tr("电脑操作…", "Computer Use…"),
+        hint: tr("agent 在这台 Mac 上做了什么，以及停止", "What agents did on this Mac, and Stop"),
+        badge: this.actions.computerBadge?.() ?? undefined,
+        run: () => this.actions.openComputer?.(),
+      }] : []),
       { label: tr("在 Finder 中显示", "Show in Finder"), run: () => this.actions.revealPath(this.task.project) },
       {
         label: tr("删除任务", "Delete Task"),
