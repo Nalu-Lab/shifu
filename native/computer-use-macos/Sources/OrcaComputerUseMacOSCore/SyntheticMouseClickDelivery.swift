@@ -26,6 +26,8 @@ public enum SyntheticMouseClickDelivery {
 
     public enum FenceFailure: Error, Equatable {
         case recipientChanged(expected: Recipient, actual: Recipient?, deliveredPresses: Int)
+        /// The screen no longer matched the capture just before a mouse-down or wheel event.
+        case captureChanged(deliveredPresses: Int)
     }
 
     public enum Step: Equatable {
@@ -75,12 +77,15 @@ public enum SyntheticMouseClickDelivery {
         target: Recipient,
         currentObservation: () -> RecipientObservation,
         post: (Event) -> Void,
-        pause: (UInt32) -> Void
+        pause: (UInt32) -> Void,
+        stillCurrent: () -> Bool = { true }
     ) throws {
         try requireRecipient(target, currentObservation: currentObservation)
         post(move)
         pause(interEventPauseMicroseconds)
         try requireRecipient(target, currentObservation: currentObservation)
+        // After the move and its pause, immediately before the wheel: the window may have moved under the point.
+        guard stillCurrent() else { throw FenceFailure.captureChanged(deliveredPresses: 0) }
         post(wheel)
     }
 
@@ -134,7 +139,8 @@ public enum SyntheticMouseClickDelivery {
         currentObservation: () -> RecipientObservation,
         makeEvent: (Step) throws -> Event,
         post: (Event) -> Void,
-        pause: (UInt32) -> Void
+        pause: (UInt32) -> Void,
+        stillCurrent: () -> Bool = { true }
     ) throws {
         post(try makeEvent(.move))
         pause(interEventPauseMicroseconds)
@@ -148,6 +154,8 @@ public enum SyntheticMouseClickDelivery {
                     deliveredPresses: pressIndex - 1
                 )
             }
+            // Immediately before each mouse-down: the move, or an earlier press, can move the window or open a sheet.
+            guard stillCurrent() else { throw FenceFailure.captureChanged(deliveredPresses: pressIndex - 1) }
             let down = try makeEvent(.buttonDown(pressIndex: pressIndex))
             let up = try makeEvent(.buttonUp(pressIndex: pressIndex))
             post(down)

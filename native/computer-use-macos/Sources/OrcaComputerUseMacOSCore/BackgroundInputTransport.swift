@@ -59,9 +59,9 @@ public enum BackgroundInputTransport {
         flags: CGEventFlags,
         hit: PointerHit,
         stillCurrent: () -> Bool = { true }
-    ) throws -> Bool {
+    ) throws -> Int {
         let symbols = try PrivateSymbols.shared.require()
-        var pressed = false
+        var pressed = 0
         func clicks() throws {
             pressed = try gatedPresses(clickCount: clickCount, stillCurrent: stillCurrent) { clickState in
                 try press(target, at: point, button: button, clickState: clickState, flags: flags, symbols: symbols)
@@ -76,14 +76,15 @@ public enum BackgroundInputTransport {
         return pressed
     }
 
-    /// Asks `stillCurrent` immediately before the first mouse-down (inside any key-window scope, after its focus
-    /// records); when it says no, nothing is pressed and false is returned.
-    static func gatedPresses(clickCount: Int, stillCurrent: () -> Bool, press: (Int64) throws -> Void) rethrows -> Bool {
-        guard stillCurrent() else { return false }
-        for clickState in 1...max(clickCount, 1) {
+    /// Asks `stillCurrent` immediately before each mouse-down (inside any key-window scope, after its focus records);
+    /// stops at the first no. Returns how many presses were posted.
+    static func gatedPresses(clickCount: Int, stillCurrent: () -> Bool, press: (Int64) throws -> Void) rethrows -> Int {
+        let count = max(clickCount, 1)
+        for clickState in 1...count {
+            guard stillCurrent() else { return clickState - 1 }
             try press(Int64(clickState))
         }
-        return true
+        return count
     }
 
     /// One down/up pair whose click state is its position in a double or triple click.

@@ -271,11 +271,52 @@ final class CaptureDragTests: XCTestCase {
         let check = { CaptureCoverCheck.check(captured: [self.window], current: stack, target: 10, points: [point]) == .unchanged }
         stack = [sheet, window] // the key-window scope's focus change
         let pressed = BackgroundInputTransport.gatedPresses(clickCount: 2, stillCurrent: check) { presses.append($0) }
-        XCTAssertFalse(pressed)
+        XCTAssertEqual(pressed, 0)
         XCTAssertEqual(presses, [])
         stack = [window]
-        XCTAssertTrue(BackgroundInputTransport.gatedPresses(clickCount: 2, stillCurrent: check) { presses.append($0) })
+        XCTAssertEqual(BackgroundInputTransport.gatedPresses(clickCount: 2, stillCurrent: check) { presses.append($0) }, 2)
         XCTAssertEqual(presses, [1, 2])
+    }
+
+    func testADoubleClickStopsWhenItsFirstPressOpensASheet() {
+        var stack = [window]
+        var presses: [Int64] = []
+        let point = start
+        let check = { CaptureCoverCheck.check(captured: [self.window], current: stack, target: 10, points: [point]) == .unchanged }
+        let pressed = BackgroundInputTransport.gatedPresses(clickCount: 2, stillCurrent: check) { state in
+            presses.append(state)
+            stack = [self.sheet, self.window]
+        }
+        XCTAssertEqual(pressed, 1)
+        XCTAssertEqual(presses, [1])
+    }
+
+    func testAForegroundClickChecksTheCaptureAfterTheMoveBeforeEachPress() {
+        var posted: [String] = []
+        var current = true
+        XCTAssertThrowsError(try SyntheticMouseClickDelivery.deliver(
+            clickCount: 2, target: target, currentObservation: { .focused(self.target) },
+            makeEvent: { step in "\(step)" },
+            post: { event in
+                posted.append(event)
+                if event.hasPrefix("buttonUp") { current = false }
+            },
+            pause: { _ in }, stillCurrent: { current }
+        )) { error in
+            XCTAssertEqual(error as? SyntheticMouseClickDelivery.FenceFailure, .captureChanged(deliveredPresses: 1))
+        }
+        XCTAssertEqual(posted, ["move", "buttonDown(pressIndex: 1)", "buttonUp(pressIndex: 1)"])
+    }
+
+    func testAForegroundScrollSendsNoWheelWhenTheWindowMovedDuringTheMove() {
+        var posted: [String] = []
+        XCTAssertThrowsError(try SyntheticMouseClickDelivery.deliverScroll(
+            move: "move", wheel: "wheel", target: target, currentObservation: { .focused(self.target) },
+            post: { posted.append($0) }, pause: { _ in }, stillCurrent: { false }
+        )) { error in
+            XCTAssertEqual(error as? SyntheticMouseClickDelivery.FenceFailure, .captureChanged(deliveredPresses: 0))
+        }
+        XCTAssertEqual(posted, ["move"])
     }
 
     func testABackgroundDragReleasesInPlaceWhenTheFinalMoveOpensADropSheet() {

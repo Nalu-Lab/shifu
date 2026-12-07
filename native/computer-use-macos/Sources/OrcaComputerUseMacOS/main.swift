@@ -841,9 +841,15 @@ final class Provider {
     /// anything (no recovery), so it can be checked against a capture before --restore-window raises it.
     private func unraisedWindowId(_ params: [String: JSONValue]) throws -> CGWindowID {
         let app = try resolveApp(try requiredString(params, "app"))
-        if let windowId = try requestedWindowId(params) { return windowId }
         let appElement = AXUIElementCreateApplication(app.pid)
         let inventory = windowInventory(app: app, appElement: appElement)
+        if let windowId = try requestedWindowId(params) {
+            // Another app's window would pass the capture check and then bring this app forward.
+            guard inventory.contains(where: { $0.candidate.windowId == windowId }) else {
+                throw ProviderError.coded("stale_capture", "window \(windowId) is not a window of \(app.name); nothing was raised or sent. Observe again and use the new captureId")
+            }
+            return windowId
+        }
         if let windowIndex = try requestedWindowIndex(params) {
             let windows = inventory.filter { $0.candidate.layer == 0 }
             guard windows.indices.contains(windowIndex) else {
@@ -911,6 +917,8 @@ final class Provider {
         let canCaptureScreenshot = includeScreenshot && selected.visibility == .onScreen && screenCaptureTrustedSettled()
         // Read before the image, so a window that appears in between counts as new at the capture check.
         let stack = onScreenCaptureWindows()
+        // The ID's lifetime starts here, before the image, not when the result is put together.
+        let takenAt = Date()
         let capture = WindowCapture(candidate: selected.candidate, captureImage: canCaptureScreenshot)
         let title = stringAttribute(window, kAXTitleAttribute as String) ?? capture.title ?? app.name
         let renderer = TreeRenderer(
@@ -957,7 +965,7 @@ final class Provider {
             maxDepthReached: renderer.maxDepthReached,
             appWindowIds: inventory.map(\.candidate.windowId).sorted(),
             captureId: screenshot == nil || !CaptureCoverCheck.stack(stack, shows: capture.windowId, at: capture.bounds) ? nil
-                : registerCapture(namespace: namespace, windows: stack, subject: capture.windowId, region: capture.bounds),
+                : registerCapture(namespace: namespace, takenAt: takenAt, windows: stack, subject: capture.windowId, region: capture.bounds),
             stack: stack,
             namespace: namespace
         )
@@ -1293,13 +1301,14 @@ final class Provider {
             guard let point = center(record.localFrame, in: snapshot.windowBounds) else {
                 throw ProviderError.coded("element_not_found", "element \(record.index) has no scrollable frame")
             }
-            try requireElementPointCurrent(try elementBaseline(params, snapshot: snapshot), snapshot: snapshot, points: [point], preRaise: preRaise)
-            try scrollPointer(at: point, direction: direction, pages: pages, snapshot: snapshot, params: params)
+            let baseline = try elementBaseline(params, snapshot: snapshot)
+            try requireElementPointCurrent(baseline, snapshot: snapshot, points: [point], preRaise: preRaise)
+            try scrollPointer(at: point, direction: direction, pages: pages, snapshot: snapshot, params: params, baseline: baseline)
             return actionMetadata(targetWindowId: snapshot.windowId, path: "synthetic", fallbackReason: "actionUnsupported")
         }
         let point = try coordinatePoint(params: params, xKey: "x", yKey: "y", snapshot: snapshot)
         if let capture { try requireCaptureCurrent(capture, snapshot: snapshot, points: [point]) }
-        try scrollPointer(at: point, direction: direction, pages: pages, snapshot: snapshot, params: params)
+        try scrollPointer(at: point, direction: direction, pages: pages, snapshot: snapshot, params: params, baseline: capture)
         return actionMetadata(targetWindowId: snapshot.windowId, path: "synthetic")
     }
 
@@ -1380,10 +1389,10 @@ final class Provider {
 
     /// Registers a delivered screenshot. `windows` is the stacking order read just before the image; without it
     /// no capture ID is given, since a later check would have nothing to compare with.
-    private func registerCapture(namespace: String, windows: [CaptureWindow]?, subject: CGWindowID?, region: CGRect) -> String? {
+    private func registerCapture(namespace: String, takenAt: Date, windows: [CaptureWindow]?, subject: CGWindowID?, region: CGRect) -> String? {
         guard let windows else { return nil }
         let id = CaptureStore.newId()
-        captures.register(CaptureRecord(namespace: namespace, createdAt: Date(), windows: windows, subjectWindow: subject, region: region), id: id)
+        captures.register(CaptureRecord(namespace: namespace, createdAt: takenAt, windows: windows, subjectWindow: subject, region: region), id: id)
         return id
     }
 
@@ -1552,6 +1561,8 @@ final class Provider {
     private func displayScreenshot(_ display: DisplayInfo, options: ScreenshotOptions, namespace: String) throws -> (payload: [String: Any], excludedApps: Int) {
         // Read before the image, so a window that appears in between counts as new at the capture check.
         let stack = onScreenCaptureWindows()
+        // The ID's lifetime starts here, before the image, not when the result is put together.
+        let takenAt = Date()
         let captured = try captureDisplay(display)
         guard let encoded = ScreenshotEncoding.encode(captured.image, windowSize: display.frame.size, options: options) else {
             throw ProviderError.coded("screenshot_failed", "the display screenshot could not be encoded")
@@ -1568,7 +1579,7 @@ final class Provider {
             "scaleY": scaleY,
             "displayId": Int(display.id),
             "origin": ["x": Int(display.frame.minX.rounded()), "y": Int(display.frame.minY.rounded())],
-            "captureId": jsonNullable(registerCapture(namespace: namespace, windows: stack, subject: nil, region: display.frame)),
+            "captureId": jsonNullable(registerCapture(namespace: namespace, takenAt: takenAt, windows: stack, subject: nil, region: display.frame)),
         ], captured.excludedApps)
     }
 
@@ -1627,6 +1638,8 @@ final class Provider {
             throw ProviderError.coded("permission_denied", "Screen Recording permission is required for zoom; the person grants it with shifu computer permissions.")
         }
         let stack = onScreenCaptureWindows()
+        // The ID's lifetime starts here, before the image, not when the result is put together.
+        let takenAt = Date()
         let captured = try captureDisplay(display)
         guard let crop = ScreenshotGeometry.zoomCrop(region: region, windowSize: display.frame.size, imageWidth: captured.image.width, imageHeight: captured.image.height) else {
             throw ProviderError.coded("invalid_argument", "the zoom region is empty or outside the display (\(Int(display.frame.width))x\(Int(display.frame.height)) points)")
@@ -1654,7 +1667,7 @@ final class Provider {
                 "region": ["x": Double(crop.points.minX), "y": Double(crop.points.minY), "width": Double(crop.points.width), "height": Double(crop.points.height)],
                 "displayId": Int(display.id),
                 "captureId": jsonNullable(registerCapture(
-                    namespace: snapshotNamespace(params), windows: stack, subject: nil,
+                    namespace: snapshotNamespace(params), takenAt: takenAt, windows: stack, subject: nil,
                     region: crop.points.offsetBy(dx: display.frame.minX, dy: display.frame.minY)
                 )),
             ] as [String: Any],
@@ -1685,6 +1698,8 @@ final class Provider {
             throw ProviderError.coded("permission_denied", "Screen Recording permission is required for zoom; the person grants it with shifu computer permissions.")
         }
         let stack = onScreenCaptureWindows()
+        // The ID's lifetime starts here, before the image, not when the result is put together.
+        let takenAt = Date()
         let bounds = window.candidate.bounds
         // Include-only: ScreenCaptureKit renders this one window and nothing else, whatever opens over it.
         guard let image = WindowCapture.captureImageWithScreenCaptureKit(windowId: windowId, bounds: bounds) else {
@@ -1718,7 +1733,7 @@ final class Provider {
                 "region": ["x": Double(crop.points.minX), "y": Double(crop.points.minY), "width": Double(crop.points.width), "height": Double(crop.points.height)],
                 "windowId": Int(windowId),
                 "captureId": !CaptureCoverCheck.stack(stack, shows: windowId, at: bounds) ? NSNull() : jsonNullable(registerCapture(
-                    namespace: snapshotNamespace(params), windows: stack, subject: windowId,
+                    namespace: snapshotNamespace(params), takenAt: takenAt, windows: stack, subject: windowId,
                     region: crop.points.offsetBy(dx: bounds.minX, dy: bounds.minY)
                 )),
             ] as [String: Any],
@@ -2274,8 +2289,13 @@ private func clickPointer(
     baseline: CaptureRecord? = nil
 ) throws {
     try requireOnScreenWindow(snapshot)
+    let late = LateCaptureCheck(baseline: baseline, target: snapshot.windowId, points: [point])
     if foreground {
-        try Input.click(at: point, button: button, count: count, modifiers: modifiers, targetWindow: snapshot)
+        do {
+            try Input.click(at: point, button: button, count: count, modifiers: modifiers, targetWindow: snapshot, stillCurrent: late.stillCurrent)
+        } catch let SyntheticMouseClickDelivery.FenceFailure.captureChanged(delivered) {
+            throw late.refusal(delivered: delivered, of: count)
+        }
         return
     }
     let hitElement: AXUIElement
@@ -2293,9 +2313,8 @@ private func clickPointer(
     }
     let hit = try backgroundClickHit(hitElement, snapshot: snapshot)
     try requireBackgroundClickAllowed(hit)
-    // Checked again just before mouse-down, inside the key-window scope a WebKit click needs: its focus change can
-    // open a sheet over the point after the last check.
-    var problem: String?
+    // Checked again just before each mouse-down, inside the key-window scope a WebKit click needs: its focus change
+    // can open a sheet over the point after the last check.
     let pressed = try withTransportErrors {
         try BackgroundInputTransport.click(
             backgroundTarget(snapshot),
@@ -2304,15 +2323,41 @@ private func clickPointer(
             clickCount: count,
             flags: eventFlags(modifiers),
             hit: hit,
-            stillCurrent: {
-                guard let baseline else { return true }
-                problem = captureProblem(baseline, target: snapshot.windowId, points: [point])
-                return problem == nil
-            }
+            stillCurrent: late.stillCurrent
         )
     }
-    guard pressed else {
-        throw ProviderError.coded("stale_capture", "\(problem ?? "the screen changed") just before the button went down; nothing was pressed. Observe again (get-app-state) and use the new screenshot")
+    guard pressed == max(count, 1) else { throw late.refusal(delivered: pressed, of: count) }
+}
+
+/// Re-checks a capture (or an element's baseline read) at the last moment before input, and remembers why it failed.
+private final class LateCaptureCheck {
+    let baseline: CaptureRecord?
+    let target: CGWindowID
+    let points: [CGPoint]
+    private(set) var problem: String?
+
+    init(baseline: CaptureRecord?, target: CGWindowID, points: [CGPoint]) {
+        self.baseline = baseline
+        self.target = target
+        self.points = points
+    }
+
+    func stillCurrent() -> Bool {
+        guard let baseline else { return true }
+        problem = captureProblem(baseline, target: target, points: points)
+        return problem == nil
+    }
+
+    func refusal(delivered: Int, of total: Int) -> Error {
+        let why = problem ?? "the screen changed"
+        guard delivered > 0 else {
+            return ProviderError.coded("stale_capture", "\(why) just before the input was sent; nothing was pressed or scrolled. Observe again and use a new screenshot")
+        }
+        return DetailedProviderError(
+            code: "stale_capture",
+            message: "\(why) after \(delivered) of \(max(total, 1)) presses; the rest were not sent and what the delivered ones did is unknown, observe before anything else",
+            details: ["effect": "unknown"]
+        )
     }
 }
 
@@ -2332,7 +2377,7 @@ private func requireBackgroundClickAllowed(_ hit: BackgroundInputTransport.Point
     }
 }
 
-private func scrollPointer(at point: CGPoint, direction: String, pages: Double, snapshot: Snapshot, params: [String: JSONValue]) throws {
+private func scrollPointer(at point: CGPoint, direction: String, pages: Double, snapshot: Snapshot, params: [String: JSONValue], baseline: CaptureRecord? = nil) throws {
     try requireOnScreenWindow(snapshot)
     guard let delta = boundedInteger(max(1, (12 * pages).rounded()), as: Int32.self) else {
         throw ProviderError.coded("invalid_argument", "pages is out of range")
@@ -2341,7 +2386,12 @@ private func scrollPointer(at point: CGPoint, direction: String, pages: Double, 
     let wheel2: Int32 = direction == "left" ? delta : direction == "right" ? -delta : 0
     if isForegroundRequest(params) {
         try requireTargetWindowFocused(snapshot, restoreWindowRequested: true)
-        try Input.scroll(at: point, wheel1: wheel1, wheel2: wheel2, targetWindow: snapshot)
+        let late = LateCaptureCheck(baseline: baseline, target: snapshot.windowId, points: [point])
+        do {
+            try Input.scroll(at: point, wheel1: wheel1, wheel2: wheel2, targetWindow: snapshot, stillCurrent: late.stillCurrent)
+        } catch SyntheticMouseClickDelivery.FenceFailure.captureChanged {
+            throw late.refusal(delivered: 0, of: 1)
+        }
         return
     }
     try withTransportErrors {
@@ -3687,7 +3737,8 @@ private enum Input {
         button: MouseButtonSelection,
         count: Int,
         modifiers: [KeyModifier],
-        targetWindow: Snapshot
+        targetWindow: Snapshot,
+        stillCurrent: () -> Bool = { true }
     ) throws {
         guard let source = CGEventSource(stateID: .combinedSessionState) else {
             throw ProviderError.coded("accessibility_error", "failed to create event source")
@@ -3727,7 +3778,8 @@ private enum Input {
                     return event
                 },
                 post: { $0.post(tap: .cghidEventTap) },
-                pause: { _ = usleep($0) }
+                pause: { _ = usleep($0) },
+                stillCurrent: stillCurrent
             )
         }
     }
@@ -3737,6 +3789,9 @@ private enum Input {
             try body()
         } catch let failure as SyntheticMouseClickDelivery.FenceFailure {
             switch failure {
+            case .captureChanged:
+                // The caller knows which capture and why; it reports this one.
+                throw failure
             case let .recipientChanged(expected, actual, deliveredPresses):
                 let actualDescription = actual.map {
                     "pid \($0.ownerPID) window \($0.windowID)"
@@ -3752,7 +3807,7 @@ private enum Input {
         }
     }
 
-    static func scroll(at point: CGPoint, wheel1: Int32, wheel2: Int32, targetWindow: Snapshot) throws {
+    static func scroll(at point: CGPoint, wheel1: Int32, wheel2: Int32, targetWindow: Snapshot, stillCurrent: () -> Bool = { true }) throws {
         let move = try mouseEvent(.mouseMoved, at: point)
         guard let wheel = CGEvent(scrollWheelEvent2Source: nil, units: .line, wheelCount: 2, wheel1: wheel1, wheel2: wheel2, wheel3: 0) else {
             throw ProviderError.coded("accessibility_error", "failed to create scroll event")
@@ -3764,7 +3819,8 @@ private enum Input {
                 target: syntheticClickRecipient(pid: targetWindow.app.pid, windowId: targetWindow.windowId),
                 currentObservation: { currentSyntheticClickRecipient(snapshot: targetWindow, point: point) },
                 post: { $0.post(tap: .cghidEventTap) },
-                pause: { _ = usleep($0) }
+                pause: { _ = usleep($0) },
+                stillCurrent: stillCurrent
             )
         }
     }
