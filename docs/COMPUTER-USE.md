@@ -89,7 +89,7 @@ shifu computer zoom --app com.apple.TextEdit --window-id 123 --x 40 --y 80 --wid
 shifu computer click --app com.apple.TextEdit --window-id 123 --x 120 --y 96 --capture-id cap_0123456789abcdef
 ```
 
-**`get-desktop-state`** 只读。返回 `displays`（`id`、`frame`、`scale`、`isMain`，以及该显示器上的普通在屏窗口 `windows`：`app`、`bundleId`、`pid`、`windowId`、`title`、`frame`，从前到后）、`frontmostApp` 和 `excludedWindowCount`。坐标是全局点（左上角为原点，与 `list-windows` 一致）；窗口按面积最大的那块归到一个显示器。
+**`get-desktop-state`** 只读。返回 `displays`（`id`、`frame`、`scale`、`isMain`，以及该显示器上的普通在屏窗口 `windows`：`app`、`bundleId`、`pid`、`windowId`、`title`、`frame`，从前到后）、`frontmostApp` 和 `excludedWindowCount`。不列出选择不共享的窗口（和 `list-windows` 一样）。坐标是全局点（左上角为原点，与 `list-windows` 一致）；窗口按面积最大的那块归到一个显示器。
 
 **显示器截图目前关闭。** 整个显示器的画面会露出上面所有应用，要等按任务授权（之后的版本）才打开，由辅助程序里唯一的开关 `DisplayCaptureSwitch.enabledUntilGrants` 控制；`capabilities` 的 `supports.observation.displayScreenshot` 报告它。关闭时 `get-desktop-state` 只返回列表，`screenshot` 为 null，`screenshotStatus` 为 `{"state":"skipped","code":"needs_grants","recovery":"window_capture"}`：需要画面时用 `get-app-state --window-id` 或 `zoom` 拍单个窗口。`--display`（用 `displays[].id` 选显示器，默认主显示器）和截图选项留给开放之后。
 
@@ -99,7 +99,7 @@ shifu computer click --app com.apple.TextEdit --window-id 123 --x 120 --y 96 --c
 
 **`--element-frames`**（`get-app-state` 和窗口动作的回读）在 `snapshot.elementFrames` 里给出 `{"space":"screenshot","frames":{"控件索引":[x,y,宽,高]}}`：控件在本次截图里的像素框，向外取整、裁到图内，完全在图外的控件不列。没有截图时 `space` 为 `window`，单位是窗口点。控件树文字不变；只按需返回，`--match` 等筛选后只保留显示出来的行的框。窗口点 = 像素 / `scaleX`（`scaleY`）。
 
-**`zoom`** 用窗口局部点指定区域（超出窗口的部分裁掉），用 ScreenCaptureKit 只拍这一个窗口（盖在上面的其他窗口不会进图，失败时不换别的方式），返回该区域在原生分辨率下的裁图，保存路径同普通截图；`screenshot.region` 是实际裁取的区域（窗口点），图上像素换回窗口点为 `region.x + 像素x / scaleX`。只能放大在屏窗口；`--screenshot-format` 可选，不接受缩放参数。裁图不会被缩小：按原生分辨率超过 8 MB 时拒绝（`invalid_argument`），请缩小区域。`zoom --display <displays[].id> --x --y --width --height`（显示器局部点，不带 `--app`）放大显示器上的一块，和显示器截图一样目前关闭，返回 `needs_grants`（`error.recovery` 为 `window_capture`），请改放大单个窗口。
+**`zoom`** 用窗口局部点指定区域（`--x`、`--y` 可以为负，超出窗口的部分裁掉），用 ScreenCaptureKit 只拍这一个窗口（盖在上面的其他窗口不会进图，失败时不换别的方式），返回该区域在原生分辨率下的裁图，保存路径同普通截图；`screenshot.region` 是实际裁取的区域（窗口点），图上像素换回窗口点为 `region.x + 像素x / scaleX`。只能放大在屏窗口；`--screenshot-format` 可选，不接受缩放参数。裁图不会被缩小：按原生分辨率超过 8 MB 时拒绝（`invalid_argument`），请缩小区域。`zoom --display <displays[].id> --x --y --width --height`（显示器局部点，不带 `--app`）放大显示器上的一块，和显示器截图一样目前关闭，返回 `needs_grants`（`error.recovery` 为 `window_capture`），请改放大单个窗口。
 
 **截图核对（captureId）：** 每张截图（窗口截图、zoom，以及开放后的显示器截图）都带 `screenshot.captureId`。60 秒从截图前读取窗口叠放顺序的那一刻算起。坐标 `click`、`scroll`、`drag` 可以加 `--capture-id`，建议都加：
 

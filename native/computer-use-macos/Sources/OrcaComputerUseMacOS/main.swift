@@ -1528,7 +1528,9 @@ final class Provider {
                 excludedWindows += 1
                 continue
             }
+            // A window that opts out of sharing is left out, as list-windows leaves it out.
             guard ((info[kCGWindowAlpha as String] as? NSNumber)?.doubleValue ?? 1) > 0.01,
+                  (info[kCGWindowSharingState as String] as? NSNumber)?.intValue != 0,
                   let display = ScreenshotGeometry.displayIndex(for: bounds, displays: displays.map(\.frame))
             else { continue }
             perDisplay[display].append([

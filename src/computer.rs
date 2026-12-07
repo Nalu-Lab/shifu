@@ -158,6 +158,8 @@ pub fn request(args: &[String], namespace: &str) -> Result<Value, String> {
             "--window-id" => ("windowId", "integer"), "--window-index" => ("windowIndex", "integer"),
             "--element-index" => ("elementIndex", "integer"),
             "--from-element-index" => ("fromElementIndex", "integer"), "--to-element-index" => ("toElementIndex", "integer"),
+            // A zoom region may start left of or above the window; the helper clips it.
+            "--x" if command == "zoom" => ("x", "signed"), "--y" if command == "zoom" => ("y", "signed"),
             "--x" => ("x", "number"), "--y" => ("y", "number"),
             "--width" => ("width", "number"), "--height" => ("height", "number"),
             "--display" => ("display", "integer"), "--capture-id" => ("captureId", "text"),
@@ -200,6 +202,11 @@ pub fn request(args: &[String], namespace: &str) -> Result<Value, String> {
                 let text = words.next().ok_or_else(|| crate::trf!("{flag} 缺少值", "{flag} needs a value"))?;
                 match kind {
                     "integer" => json!(text.parse::<u32>().map_err(|_| crate::trf!("{flag} 需要非负整数", "{flag} needs a non-negative integer"))?),
+                    "signed" => {
+                        let n = text.parse::<f64>().map_err(|_| crate::trf!("{flag} 需要数字", "{flag} needs a number"))?;
+                        if !n.is_finite() { return Err(crate::trf!("{flag} 需要有限数字", "{flag} needs a finite number")); }
+                        json!(n)
+                    }
                     "number" => {
                         let n = text.parse::<f64>().map_err(|_| crate::trf!("{flag} 需要数字", "{flag} needs a number"))?;
                         if !n.is_finite() || n < 0.0 { return Err(crate::trf!("{flag} 需要非负有限数字", "{flag} needs a non-negative finite number")); }
@@ -325,6 +332,14 @@ mod tests {
             vec!["zoom", "--display", "1", "--window-id", "7", "--x", "1", "--y", "1", "--width", "1", "--height", "1"],
             vec!["zoom", "--display", "1", "--x", "1", "--y", "1", "--width", "1"],
         ] { assert!(request(&args(&words), "a").is_err(), "{words:?}"); }
+    }
+
+    #[test]
+    fn a_zoom_region_may_start_outside_the_window_but_a_click_may_not() {
+        let r = request(&args(&["zoom", "--app", "x", "--window-id", "7", "--x", "-5", "--y", "-2.5", "--width", "10", "--height", "10"]), "a").unwrap();
+        assert_eq!((r["params"]["x"].as_f64(), r["params"]["y"].as_f64()), (Some(-5.0), Some(-2.5)));
+        assert!(request(&args(&["zoom", "--app", "x", "--window-id", "7", "--x", "1", "--y", "1", "--width", "-1", "--height", "1"]), "a").is_err());
+        assert!(request(&args(&["click", "--app", "x", "--x", "-5", "--y", "1"]), "a").is_err());
     }
 
     #[test]
