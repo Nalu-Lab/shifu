@@ -12,8 +12,9 @@ it or the worker remembered to tell. The lead's start note already promised "rep
 - `UserPromptSubmit`: the last turn's handover is forgotten first, before anything that can fail. Then the hook
   confirms which queued message the turn's prompt was (`inbox::acknowledge` returns it; when the transcript scan
   confirmed it first, the hook takes that one, once, marked `hook_claimed`, and only when its submission
-  in the transcript comes after where the transcript stood when the last turn ended, kept in
-  `inbox/<name>/.stopped` at every Stop). If it was a `shifu tell`
+  in the transcript comes after where the transcript stood when the last turn ended, kept per session in
+  `inbox/<name>/.stopped` at every Stop; a session whose transcript could not be read then is marked unknown, and
+  nothing is taken for it). If it was a `shifu tell`
   from another conversation, `inbox/<name>/.handed` keeps the sender, the sender's start time and the worker's
   session.
 - `Stop` that finishes the turn (`turn_done` turning on): the closing message of this Stop (none: a line saying

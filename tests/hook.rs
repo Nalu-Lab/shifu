@@ -329,5 +329,37 @@ fn a_told_turn_reports_back_to_its_sender_when_it_finishes() {
     hook("UserPromptSubmit", r#"{"session_id":"s-w","prompt":"continue"}"#);
     hook("Stop", r#"{"session_id":"s-w","last_assistant_message":"The person's own result."}"#);
     assert_eq!(reports(), 2);
+
+    // The same, when the transcript could not be read as the delegated turn ended: no boundary is known, so the
+    // person's later turn is not taken for it.
+    let receipt = |id: &str, text: &str, end: u64| {
+        let mut row = told.clone();
+        row["id"] = id.into();
+        row["text"] = text.into();
+        row["phase"] = "received".into();
+        row["transcript"] = transcript.to_string_lossy().into_owned().into();
+        row["native_receipt_end"] = end.into();
+        fs::write(home.join(format!("inbox/claude-w/{id}.json")), row.to_string()).unwrap();
+    };
+    fs::write(&transcript, "x".repeat(260)).unwrap();
+    receipt("fixed-2", "continue 2", 250);
+    let hidden = transcript.with_extension("hidden");
+    fs::rename(&transcript, &hidden).unwrap();
+    hook("Stop", r#"{"session_id":"s-w","last_assistant_message":"Delegated work done."}"#);
+    fs::rename(&hidden, &transcript).unwrap();
+    hook("UserPromptSubmit", r#"{"session_id":"s-w","prompt":"continue 2"}"#);
+    hook("Stop", r#"{"session_id":"s-w","last_assistant_message":"The person's own result."}"#);
+    assert_eq!(reports(), 2);
+
+    // And when another session ended a turn in between and this one was resumed: each session keeps its own.
+    fs::write(&transcript, "x".repeat(300)).unwrap();
+    hook("Stop", r#"{"session_id":"s-w","last_assistant_message":"Known again."}"#);
+    receipt("fixed-3", "continue 3", 280);
+    fs::write(transcript.with_file_name("s-b.jsonl"), "y".repeat(10)).unwrap();
+    hook("UserPromptSubmit", r#"{"session_id":"s-b","prompt":"other session"}"#);
+    hook("Stop", r#"{"session_id":"s-b","last_assistant_message":"Other session done."}"#);
+    hook("UserPromptSubmit", r#"{"session_id":"s-w","prompt":"continue 3"}"#);
+    hook("Stop", r#"{"session_id":"s-w","last_assistant_message":"The person's own result."}"#);
+    assert_eq!(reports(), 2);
     fs::remove_dir_all(&home).unwrap();
 }

@@ -1253,46 +1253,44 @@ pub fn acknowledge(home: &Path, agent: &Agent, prompt: &str) -> Res<Option<Input
     Ok(Some(input.clone()))
 }
 
-/// Where a conversation's transcript stood when its last turn ended (`turn_ended`).
-#[derive(Serialize, Deserialize)]
-struct Stopped {
-    transcript: PathBuf,
-    len: u64,
-}
+/// Where each session's transcript stood when its last turn ended (`turn_ended`), by session id. None: a turn of
+/// that session ended while its transcript could not be read, so no boundary is known.
+type Stopped = std::collections::BTreeMap<String, Option<u64>>;
 
 fn stopped_file(home: &Path, name: &str) -> Res<PathBuf> {
     Ok(directory(home, name)?.join(".stopped"))
 }
 
-/// A turn of `agent` ended: keep where its transcript stands, so a submission before it is never taken for a later
-/// prompt (`claim_seen`). Removed when the transcript cannot be found, so nothing older is trusted.
-pub fn turn_ended(home: &Path, agent: &Agent) -> Res<()> {
-    let path = stopped_file(home, &agent.name)?;
-    let transcript = agent.session_id.as_deref().filter(|s| !s.is_empty()).and_then(|s| transcript_path(agent.kind, s));
-    let Some((transcript, len)) = transcript.and_then(|t| t.metadata().ok().map(|m| (t, m.len()))) else {
-        return match fs::remove_file(&path) {
-            Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e.to_string()),
-            _ => Ok(()),
-        };
-    };
-    if let Some(dir) = path.parent() { fs::create_dir_all(dir).map_err(|e| e.to_string())?; }
-    write_atomic(&path, &serde_json::to_string(&Stopped { transcript, len }).map_err(|e| e.to_string())?)
+fn read_stopped(path: &Path) -> Res<Stopped> {
+    match fs::read_to_string(path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Stopped::new()),
+        Err(e) => Err(e.to_string()),
+        Ok(text) => serde_json::from_str(&text).map_err(|e| e.to_string()),
+    }
 }
 
-/// Whether the submission a scan confirmed, ending at `end` in `transcript`, came after the conversation's last
-/// turn ended. Not known (no record of that turn's end for this transcript, or none readable): only when no turn of
-/// this transcript ended yet is it after.
-fn after_last_turn(home: &Path, name: &str, transcript: &Path, end: u64) -> bool {
-    let Ok(path) = stopped_file(home, name) else { return false };
-    match fs::read_to_string(&path) {
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => true,
-        Err(_) => false,
-        Ok(text) => match serde_json::from_str::<Stopped>(&text) {
-            Ok(stopped) if stopped.transcript == transcript => end > stopped.len,
-            // The last turn that ended was in another transcript (an earlier session).
-            Ok(_) => true,
-            Err(_) => false,
-        },
+/// A turn of `agent` ended: keep where its session's transcript stands, so a submission before it is never taken
+/// for a later prompt (`claim_seen`); unknown when the transcript cannot be read.
+pub fn turn_ended(home: &Path, agent: &Agent) -> Res<()> {
+    let Some(session) = agent.session_id.as_deref().filter(|s| !s.is_empty()) else { return Ok(()) };
+    let path = stopped_file(home, &agent.name)?;
+    let dir = directory(home, &agent.name)?;
+    fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    let _lock = lock(&dir)?;
+    // An unreadable record is not overwritten: `claim_seen` then takes nothing until it is fixed or removed.
+    let mut stopped = read_stopped(&path)?;
+    let len = transcript_path(agent.kind, session).and_then(|t| t.metadata().ok()).map(|m| m.len());
+    stopped.insert(session.to_string(), len);
+    write_atomic(&path, &serde_json::to_string(&stopped).map_err(|e| e.to_string())?)
+}
+
+/// Whether the submission a scan confirmed, ending at `end` in session `session`'s transcript, came after that
+/// session's last turn ended. Only when no turn of that session ended yet, or its end is known and before, is it.
+fn after_last_turn(stopped: &Stopped, session: &str, end: u64) -> bool {
+    match stopped.get(session) {
+        None => true,
+        Some(Some(len)) => end > *len,
+        Some(None) => false,
     }
 }
 
@@ -1300,11 +1298,13 @@ fn after_last_turn(home: &Path, name: &str, transcript: &Path, end: u64) -> bool
 /// message the scan confirmed with this text, submitted after the conversation's last turn ended, that no hook took
 /// yet, once. None when there is not exactly one.
 fn claim_seen(home: &Path, history: &mut [(PathBuf, Input)], agent: &Agent, prompt: &str) -> Res<Option<Input>> {
+    // Not readable: no telling which turn a confirmed message began, so none is taken.
+    let Ok(stopped) = read_stopped(&stopped_file(home, &agent.name)?) else { return Ok(None) };
     let mut seen = history.iter().enumerate().filter(|(_, (_, row))| {
         matches(row, agent) && row.phase == Phase::Received && !row.hook_claimed
             && row.sent_as.is_some() && row.text.trim() == prompt.trim()
-            && row.transcript.as_deref().zip(row.native_receipt_end)
-                .is_some_and(|(transcript, end)| after_last_turn(home, &agent.name, transcript, end))
+            && row.session_id.as_deref().zip(row.native_receipt_end)
+                .is_some_and(|(session, end)| after_last_turn(&stopped, session, end))
     });
     let Some((index, _)) = seen.next() else { return Ok(None) };
     if seen.next().is_some() { return Ok(None); }
