@@ -275,6 +275,16 @@ async function main() {
   };
   const resumeExited = (name: string) => relaunch(name, "resume");
   setRelaunch({ run: relaunch, busy: (name) => relaunching.has(name) });
+  /** An asleep conversation with a message waiting for it (one Shifu queued: a lead note, a late answer) is woken
+   *  through the same guarded relaunch, once per sleep (#361). `shifu tell`/`ask` wake it themselves. */
+  const woken = new Map<string, number>();
+  subscribe(() => {
+    for (const agent of getAgents()) {
+      if (!agent.exited || !agent.asleep || !agent.held || woken.get(agent.name) === agent.status_since) continue;
+      woken.set(agent.name, agent.status_since);
+      resumeExited(agent.name);
+    }
+  });
   /** A click on a task (a request of its own), or the end of a flow that holds `nav`. */
   const openSidebarTask = async (id: string, nav = beginNav()) => {
     await selectTask(id);

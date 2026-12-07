@@ -847,6 +847,10 @@ pub fn close_idle(seen: &Seen, check: &dyn Fn(&Agent) -> Res<()>) -> Res<()> {
     if !matches!(owns(&tmux, &pane, &record), Owner::Yes) || !target.current(&tmux, &pane) {
         return Err(format!("{name}: pane {pane} is not confirmed as its own; nothing was closed"));
     }
+    // Only a conversation a message can wake (`bridge::woken`, the queue's kinds) is put to sleep.
+    if seen.sleep && !matches!(record.kind, agent::Kind::Claude | agent::Kind::Codex) {
+        return Err(crate::trf!("「{name}」这类对话收到消息时叫不醒，没有让它睡", "{name} is a kind a message cannot wake; it was left running"));
+    }
     if seen.sleep {
         match serves(target.pid) {
             Some(false) => {}

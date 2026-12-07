@@ -180,3 +180,13 @@ scene("a finished conversation that waited past the setting is put to sleep, and
   await page.locator(".membar-sleep-after").selectOption("1");
   await expect.poll(() => closes(page).then((c) => c.map((x) => x.name))).toEqual(["codex-old", "codex-later"]);
 });
+
+scene("an asleep conversation with a message waiting for it is woken once", async (open) => {
+  const s = state();
+  s.agents.find((a) => a.name === "claude-z").held = { count: 1, since: now - 90, reason: "the conversation has ended" };
+  const page = await open(s);
+  await expect.poll(() => page.evaluate("(window.__calls.agent_resume ?? []).map((c) => c.name)")).toEqual(["claude-z"]);
+  // An asleep one with nothing waiting stays asleep.
+  await page.waitForTimeout(500);
+  expect(await page.evaluate("(window.__calls.agent_resume ?? []).length")).toBe(1);
+});

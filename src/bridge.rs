@@ -533,8 +533,13 @@ fn woken(rows: Vec<Row>, target: &str) -> Res<Vec<Row>> {
         return Ok(rows);
     }
     let (name, title) = (row.name.clone(), row.title.clone());
-    crate::app_session::resume_agent(&crate::app_session::cli_config(), &name)
-        .map_err(|e| crate::trf!("「{title}」睡着了，没能叫醒：{e}", "\"{title}\" is asleep and could not be woken: {e}"))?;
+    if let Err(e) = crate::app_session::resume_agent(&crate::app_session::cli_config(), &name) {
+        // Woken meanwhile by someone else (the app, on a click or a waiting message): wait for it all the same.
+        let still_asleep = agent::load(&name).ok().flatten().is_none_or(|a| a.asleep && a.status == Status::Exited);
+        if still_asleep {
+            return Err(crate::trf!("「{title}」睡着了，没能叫醒：{e}", "\"{title}\" is asleep and could not be woken: {e}"));
+        }
+    }
     eprintln!("{}", crate::trf!("「{title}」睡着了，正在叫醒…", "\"{title}\" was asleep; waking it…"));
     // A resumed conversation starts before it can take a message (Claude says so with its SessionStart hook).
     let end = std::time::Instant::now() + WAKE_WAIT;
