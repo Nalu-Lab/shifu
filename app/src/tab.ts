@@ -6,8 +6,8 @@ import { type AgentView, agentLabel, displayKey, STARTUP_CHECK_SECS, statusHint,
 import { type MenuItem, showMenu } from "./menu";
 import { specOf } from "./models";
 import { pinItem, unreadItem } from "./marks";
-import { findAgent, getTasks, receiveAgents, reportError, subscribe } from "./store";
-import { taskOfAgent } from "./tasks";
+import { findAgent, getAgentOrder, getAgents, getTasks, receiveAgents, reportError, subscribe } from "./store";
+import { taskAgents, taskLead, taskOfAgent } from "./tasks";
 
 /** What ending does, said the same way here and in the sidebar. */
 export const ENDS = (): string => tr("5 秒后结束并移除，期间可撤销", "Ends and removes it in 5s; you can undo until then");
@@ -17,6 +17,16 @@ export interface AgentMenuHooks {
   rename(): void;
   putAway?: () => void;
   end(): void;
+  /** Make it its task's lead (#355). Offered only in a task of several conversations, to one that does not lead. */
+  makeLead?: () => void;
+}
+
+/** "Make Lead" when `name` shares its task and is not its lead. */
+function leadItem(name: string, makeLead: (() => void) | undefined): MenuItem[] {
+  const task = makeLead && taskOfAgent(getTasks(), name);
+  if (!task || taskAgents(task, getAgents()).length < 2) return [];
+  if (taskLead(task, getAgents(), getAgentOrder()[task.id])?.name === name) return [];
+  return [{ label: tr("设为组长", "Make Lead"), hint: tr("其他对话向它汇报；能收消息的 Claude、Codex 对话会收到通知", "The others report to it; Claude and Codex conversations that can take a message are told"), run: makeLead! }];
 }
 
 /** A working agent takes two clicks to end; putting a panel away never ends it. */
@@ -38,7 +48,7 @@ function putAwayItem(run: () => void): MenuItem {
 export function agentMenuItems(name: string, hooks: AgentMenuHooks): MenuItem[] {
   const agent = findAgent(name);
   const items: MenuItem[] = [{ label: tr("重命名", "Rename"), run: hooks.rename }];
-  items.push(...unreadItem(agent), ...pinItem(taskOfAgent(getTasks(), name)?.id));
+  items.push(...leadItem(name, hooks.makeLead), ...unreadItem(agent), ...pinItem(taskOfAgent(getTasks(), name)?.id));
   if (agent) items.push(...endItems(agent, hooks.putAway, hooks.end));
   else if (hooks.putAway) items.push(putAwayItem(hooks.putAway));
   return items;
@@ -55,7 +65,11 @@ export class AgentTab implements ITabRenderer {
   private startupTimer: number | undefined;
   private editing = false;
 
-  constructor(private readonly closePanel: (id: string) => void, private readonly endAgent: (name: string) => void) {
+  constructor(
+    private readonly closePanel: (id: string) => void,
+    private readonly endAgent: (name: string) => void,
+    private readonly makeLead: (name: string) => void,
+  ) {
     // dv-default-tab brings dockview's own hover/active styling for the close button.
     this.element.className = "dv-default-tab agent-tab";
     this.dot.className = "dot";
@@ -88,7 +102,7 @@ export class AgentTab implements ITabRenderer {
     this.element.addEventListener("dblclick", () => this.startEdit(name));
     this.element.addEventListener("contextmenu", (e) => {
       e.preventDefault();
-      showMenu(e.clientX, e.clientY, agentMenuItems(name, { rename: () => this.startEdit(name), putAway, end }));
+      showMenu(e.clientX, e.clientY, agentMenuItems(name, { rename: () => this.startEdit(name), putAway, end, makeLead: () => this.makeLead(name) }));
     });
     const paint = () => {
       window.clearTimeout(this.startupTimer);

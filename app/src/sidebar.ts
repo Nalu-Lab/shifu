@@ -23,11 +23,12 @@ import {
   projectsOf,
   withPickedFolders,
   type Task,
-  inDraggedOrder,
   taskAgents,
   taskLabel,
   taskNeedsYou,
   taskStatus,
+  folded,
+  leadFirst,
   WAITING_GROUPS,
   type Waiting,
   type WaitingGroup,
@@ -52,6 +53,8 @@ export interface SidebarActions {
   reorderProject(paths: string[]): void;
   reorderTask(project: string, ids: string[]): void;
   reorderAgents(task: string, names: string[]): void;
+  /** "Make Lead" on a conversation's row (#355); the tab offers the same. */
+  makeLead(name: string): void;
   renameTask(id: string, name: string): void;
   revealPath(path: string): void;
   deleteTask(id: string): void;
@@ -238,6 +241,8 @@ class Row {
   private readonly dot = el("span", "dot");
   private readonly mark = el("span", "row-mark-box");
   private readonly held = new HeldMark();
+  /** "Lead" on the first conversation of a task of several (#355). */
+  private readonly leadTag = el("span", "row-lead", tr("组长", "Lead"));
   private readonly stateRight = el("span", "row-state");
   private readonly where = el("span", "row-where");
   private readonly state = el("span", "row-state");
@@ -254,7 +259,10 @@ class Row {
     this.element.draggable = !taskHooks;
     this.element.dataset.agent = agentName;
     const head = el("div", "row-head");
-    head.append(this.dot, this.mark, this.name, this.held.element, this.stateRight);
+    this.leadTag.hidden = true;
+    this.leadTag.title = tr("其他对话向它汇报；打开任务时先到它（除非别的对话在等你）。右键别的对话可「设为组长」。",
+      "The others report to it, and opening the task lands here unless another conversation needs you. Right-click another conversation to make it the lead.");
+    head.append(this.dot, this.mark, this.name, this.leadTag, this.held.element, this.stateRight);
     this.sub.append(this.where, this.state);
     this.element.append(head, this.session, this.sub, this.message);
     this.element.classList.toggle("row-task", !!taskHooks);
@@ -294,6 +302,7 @@ class Row {
       rename: () => this.startEdit(),
       putAway: this.actions.putAway(name),
       end: () => this.actions.killAgent(name),
+      makeLead: () => this.actions.makeLead(name),
     });
   }
 
@@ -333,8 +342,10 @@ class Row {
     for (const type of ["click", "dblclick", "contextmenu"]) input.addEventListener(type, (e) => e.stopPropagation());
   }
 
-  /** `highlight`: the active panel (agent row) or the current task (task line). `label`: the name to show. */
-  update(agent: AgentView, highlight: boolean, now: number, label: string): void {
+  /** `highlight`: the active panel (agent row) or the current task (task line). `label`: the name to show.
+   *  `lead`: it leads a task of several conversations. */
+  update(agent: AgentView, highlight: boolean, now: number, label: string, lead = false): void {
+    this.leadTag.hidden = !lead;
     const status = displayKey(agent, now);
     this.dot.className = `dot s-${status}`;
     paintMark(this.mark, agent);
@@ -416,6 +427,14 @@ class TaskView {
   private readonly dot = el("span", "dot");
   private readonly nameBox = el("span", "task-name");
   private readonly soloBox = el("div", "task-solo");
+  /** A folded task of several conversations, in one line: its lead's mark and state, and what the others do (#355). */
+  private readonly foldBox = el("div", "task-fold");
+  private readonly foldMark = el("span", "row-mark-box");
+  private readonly foldText = el("span", "task-fold-text");
+  /** The others: a status dot and how many, per state. */
+  private readonly foldCounts = el("span", "task-fold-counts");
+  /** What `foldCounts` shows now, so a refresh that changes nothing rebuilds nothing. */
+  private foldShown = "";
   private readonly agentBox = el("div", "task-agents");
   private readonly progressBox = el("details", "task-progress");
   private readonly progressLabel = el("summary", "task-progress-label");
@@ -450,17 +469,19 @@ class TaskView {
     this.disclosure.addEventListener("dblclick", (e) => e.stopPropagation());
     this.head.append(this.dot, this.nameBox, this.held.element, this.disclosure);
     this.progressBox.append(this.progressLabel, this.progressDetail, this.receiptActions);
-    this.element.append(this.head, this.soloBox, this.grip, this.progressBox, this.agentBox);
-    // Clicking the row of the open task folds or unfolds its conversations; clicking another task opens it unfolded.
+    this.foldBox.append(this.foldMark, this.foldText, this.foldCounts);
+    this.element.append(this.head, this.foldBox, this.soloBox, this.grip, this.progressBox, this.agentBox);
+    // One door per task (#355): clicking another task opens it on its lead and leaves it folded as it was; clicking
+    // the open task's row folds or unfolds its conversations. The folded line always opens the lead.
     this.head.addEventListener("click", () => {
       if (this.current) {
         this.expanded = this.disclosure.getAttribute("aria-expanded") !== "true";
         render();
         return;
       }
-      this.expanded = true;
       actions.selectTask(this.task.id);
     });
+    this.foldBox.addEventListener("click", () => actions.selectTask(this.task.id));
     this.head.addEventListener("dblclick", () => this.startEdit(this.nameBox));
     this.head.addEventListener("contextmenu", (e) => {
       e.preventDefault();
@@ -653,7 +674,26 @@ class TaskView {
     this.nameBox.textContent = label;
     const hint = status === "unready" || status === "asked" ? `${statusLabel(status)}${tr("：", ": ")}${statusHint(status)}` : "";
     const expandable = mine.length > 1;
-    const expanded = expandable && (this.expanded ?? current);
+    // Folded until unfolded, the open task too: its tabs are on screen, and the sidebar stays one line per task.
+    const expanded = expandable && (this.expanded ?? false);
+    const order = getAgentOrder()[task.id];
+    const line = expandable && !expanded ? folded(task, agents, order, ctx.now) : null;
+    this.foldBox.hidden = !line;
+    if (line) {
+      paintMark(this.foldMark, line.lead);
+      const state = statusLabel(line.leadKey);
+      if (this.foldText.textContent !== state) this.foldText.textContent = state;
+      const shown = JSON.stringify(line.counts);
+      if (shown !== this.foldShown) {
+        this.foldShown = shown;
+        const counts = line.counts.flatMap(([key, n]) => [el("span", `dot s-${key}`), el("span", "task-fold-count", String(n))]);
+        this.foldCounts.replaceChildren(el("span", "task-fold-plus", `+${line.counts.reduce((sum, [, n]) => sum + n, 0)}`), ...counts);
+      }
+      const said = tr(`组长 ${agentLabel(line.lead)}：${line.text}。点开到组长，有对话在等你时先到它。`,
+        `Lead ${agentLabel(line.lead)}: ${line.text}. Click to open the lead, or first a conversation that needs you.`);
+      this.foldBox.title = said;
+      this.foldBox.setAttribute("aria-label", said);
+    }
     const held = heldSummary(expanded ? [] : mine, ctx.now);
     this.held.set(held.count, held.text);
     this.head.title = [task.project, hint, held.text].filter(Boolean).join("\n");
@@ -665,9 +705,9 @@ class TaskView {
     this.disclosure.title = disclosureLabel;
     this.disclosure.setAttribute("aria-label", disclosureLabel);
     this.agentBox.hidden = !expanded;
-    const open = expanded ? inDraggedOrder(mine, getAgentOrder()[task.id]) : [];
+    const open = expanded ? leadFirst(task, agents, order) : [];
     const rows = cached(this.rows, open.map((a) => a.name), (name) => new Row(name, this.actions, task.id));
-    open.forEach((agent, i) => rows[i].update(agent, agent.name === ctx.activeAgent, ctx.now, agentLabel(agent)));
+    open.forEach((agent, i) => rows[i].update(agent, agent.name === ctx.activeAgent, ctx.now, agentLabel(agent), i === 0));
     syncChildren(this.agentBox, rows.map((r) => r.element));
   }
 }

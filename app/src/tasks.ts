@@ -150,11 +150,63 @@ export function inDraggedOrder(agents: readonly AgentView[], order: readonly str
   return agents.map((a, i) => ({ a, i })).sort((x, y) => rank(x.a) - rank(y.a) || x.i - y.i).map(({ a }) => a);
 }
 
-/** On an explicit task opening, keep the active worker or choose the first one in sidebar order. */
-export function runningMember(task: Task, agents: readonly AgentView[], active: string | null, order?: readonly string[]): AgentView | undefined {
-  const running = taskAgents(task, agents).filter(agent => agent.status === "running");
-  return running.find(agent => agent.name === active) ?? inDraggedOrder(running, order)[0];
+/** The task's lead: the first of its conversations in the task's own order (its dragged order, else the order they
+ *  started in). One door per task (#355): a folded task opens on it, and the others report to it. Nothing marks it
+ *  apart from being first, so moving a conversation to the top makes it the lead. `src/bridge.rs` `task_lead`
+ *  follows the same rule for `shifu status`. */
+export function taskLead(task: Task, agents: readonly AgentView[], order?: readonly string[]): AgentView | undefined {
+  const mine = taskAgents(task, agents);
+  for (const name of [...(order ?? []), ...task.agents]) {
+    const found = mine.find((agent) => agent.name === name);
+    if (found) return found;
+  }
+  return undefined;
 }
+
+/** The task's conversations as the sidebar lists them: the lead first, then the dragged order. */
+export function leadFirst(task: Task, agents: readonly AgentView[], order?: readonly string[]): AgentView[] {
+  const lead = taskLead(task, agents, order);
+  const rest = inDraggedOrder(taskAgents(task, agents), order).filter((agent) => agent !== lead);
+  return lead ? [lead, ...rest] : rest;
+}
+
+/** The order that makes `name` the lead: it first, the others as the sidebar lists them now. */
+export function leadOrder(task: Task, agents: readonly AgentView[], order: readonly string[] | undefined, name: string): string[] {
+  return [name, ...leadFirst(task, agents, order).map((agent) => agent.name).filter((other) => other !== name)];
+}
+
+/** Where opening a task lands: a conversation that needs the user (approval first), else the lead. */
+export function taskDoor(task: Task, agents: readonly AgentView[], order?: readonly string[]): AgentView | undefined {
+  return taskAgents(task, agents).find(needsYou) ?? taskLead(task, agents, order);
+}
+
+/** A folded task with several conversations, in one line (#355): its lead and the lead's state, then how many of
+ *  the others are in each state, most urgent first. `text` says it in words (the line's tooltip and what a screen
+ *  reader reads), e.g. "Running  +3: 1 needs your approval, 2 done". Null for a task of one conversation. */
+export interface Folded {
+  lead: AgentView;
+  leadKey: ViewKey;
+  counts: [ViewKey, number][];
+  text: string;
+}
+
+export function folded(task: Task, agents: readonly AgentView[], order: readonly string[] | undefined, nowSecs: number): Folded | null {
+  const lead = taskLead(task, agents, order);
+  const others = leadFirst(task, agents, order).slice(1);
+  if (!lead || !others.length) return null;
+  const byKey = new Map<ViewKey, number>();
+  for (const agent of others) {
+    const key = displayKey(agent, nowSecs);
+    byKey.set(key, (byKey.get(key) ?? 0) + 1);
+  }
+  const counts = [...byKey].sort(([a], [b]) => FOLD_RANK.indexOf(a) - FOLD_RANK.indexOf(b));
+  const leadKey = displayKey(lead, nowSecs);
+  const parts = counts.map(([key, n]) => `${n} ${statusLabel(key).toLowerCase()}`);
+  return { lead, leadKey, counts, text: `${statusLabel(leadKey)}  +${others.length}${tr("：", ": ")}${parts.join(tr("，", ", "))}` };
+}
+
+/** Most urgent first in a folded line. */
+const FOLD_RANK: ViewKey[] = ["needs_approval", "asked", "new", "unready", "running", "starting", "idle", "parked", "exited"];
 
 /** A task stays active while any member works; attention ordering belongs to the child rows. */
 export function taskStatus(task: Task, agents: readonly AgentView[], nowSecs = Math.floor(Date.now() / 1000)): ViewKey | null {

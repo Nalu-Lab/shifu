@@ -375,6 +375,9 @@ fn guide_context(kind: &str, event: &str, name: &str, registered: &Agent, input:
         log_error(event, &e);
         None
     });
+    if fresh && event == "SessionStart" && let Err(e) = tell_lead_joined(&home, name) {
+        log_error(event, &e);
+    }
     let guide = if fresh || kind == "kimi" { Some(computer_note()?) } else { None };
     let context = match (guide, task) {
         (Some(g), Some(t)) => format!("{g}\n\n{t}"),
@@ -416,6 +419,9 @@ pub(crate) fn talk_note_for(path: &str) -> String {
 struct TaskList {
     #[serde(default)]
     tasks: Vec<TaskEntry>,
+    /// Each task's dragged conversation order, by task id: its first names the lead (#355).
+    #[serde(default)]
+    agent_order: std::collections::BTreeMap<String, Vec<String>>,
 }
 
 #[derive(serde::Deserialize)]
@@ -437,6 +443,7 @@ fn task_note(home: &std::path::Path, name: &str) -> Res<Option<String>> {
     let Some(task) = list.tasks.into_iter().find(|t| t.agents.iter().any(|a| a == name)) else {
         return Ok(None);
     };
+    let lead = lead_note(home, name, &task.agents, list.agent_order.get(&task.id).map(Vec::as_slice).unwrap_or_default());
     // Resident roles take their purpose from the instructions in their own folder.
     let project = std::path::Path::new(&task.project);
     if project == home.join("pm") || project == home.join("daily") || project.parent() == Some(home.join("bots").as_path()) {
@@ -446,10 +453,13 @@ fn task_note(home: &std::path::Path, name: &str) -> Res<Option<String>> {
     let (task_name, path) = (task.name, file.display());
     let goal = match crate::app_session::read_optional_text(&file) {
         Ok(text) => text.unwrap_or_default(),
-        Err(e) => return Ok(Some(crate::trf!(
-            "你在 Shifu 里属于任务「{task_name}」，你的名字是 `{name}`。任务文件 {path} 暂时无法读取（{e}）。保留原文件，继续处理用户当前交代的工作。",
-            "In Shifu you belong to the task \"{task_name}\", and your name is `{name}`. The task file {path} cannot be read right now ({e}). Leave the file as it is and carry on with what the user asked.",
-        ))),
+        Err(e) => {
+            let note = crate::trf!(
+                "你在 Shifu 里属于任务「{task_name}」，你的名字是 `{name}`。任务文件 {path} 暂时无法读取（{e}）。保留原文件，继续处理用户当前交代的工作。",
+                "In Shifu you belong to the task \"{task_name}\", and your name is `{name}`. The task file {path} cannot be read right now ({e}). Leave the file as it is and carry on with what the user asked.",
+            );
+            return Ok(Some(joined(note, lead)));
+        }
     };
     let note = if written(&goal) {
         crate::trf!(
@@ -462,8 +472,76 @@ fn task_note(home: &std::path::Path, name: &str) -> Res<Option<String>> {
             "In Shifu you belong to the task \"{task_name}\", and your name is `{name}`. The task's end point, focus and checklist are not written yet; the file is {path} (it may not exist yet). Once the conversation makes clear what this task should achieve, draft it: \"# 终点\" says in a sentence or two what done looks like, \"# 重点\" the one thing to push now, \"# 清单\" one step per line `- [ ] `, and \"# 记录\" stays empty. Read the file again just before drafting; if another conversation has written it, follow that and do not overwrite it. Tell me when it is written and I will confirm; do not interrupt what I asked you to do for the draft. If another conversation wrote it and your work does not match it, do as the user says, leave it unchanged and tell me.",
         )
     };
+    Ok(Some(joined(note, lead)))
+}
+
+/// A task note, then who leads (when anyone does), then the sign-off line.
+fn joined(note: String, lead: String) -> String {
     let sign = crate::lang::tr("用 shifu sign 记录你检查过的工作。", "Record work you checked with shifu sign.");
-    Ok(Some(format!("{note} {sign}")))
+    [note, lead, sign.to_string()].into_iter().filter(|part| !part.is_empty()).collect::<Vec<_>>().join(" ")
+}
+
+/// The lead of `name`'s task when that is another conversation, read from `tasks.json` with the same rule as
+/// `lead_note`.
+fn other_lead(home: &std::path::Path, name: &str) -> Option<String> {
+    let text = crate::app_session::read_optional_text(&home.join("tasks.json")).ok()??;
+    let list: TaskList = serde_json::from_str(&text).ok()?;
+    let task = list.tasks.iter().find(|t| t.agents.iter().any(|a| a == name))?;
+    let exists = |member: &str| member == name || home.join("agents").join(format!("{member}.json")).is_file();
+    let agents: Vec<&str> = task.agents.iter().map(String::as_str).filter(|m| exists(m)).collect();
+    let order: Vec<&str> = list.agent_order.get(&task.id).into_iter().flatten().map(String::as_str).collect();
+    let lead = crate::bridge::task_lead(&order, &agents, exists)?;
+    (agents.len() > 1 && lead != name).then(|| lead.to_string())
+}
+
+/// A brand-new conversation joined a task someone else leads (#355): the lead is told who now reports to it, so
+/// reports from it do not arrive out of nowhere. Only a Claude or Codex lead takes a queued note.
+fn tell_lead_joined(home: &std::path::Path, name: &str) -> Res<()> {
+    let Some(lead) = other_lead(home, name) else { return Ok(()) };
+    let Some(record) = agent::load(&lead)? else { return Ok(()) };
+    queue_joined(home, name, &record)
+}
+
+/// Queues the "`name` just joined" note for the lead `record`, when it can take one now.
+fn queue_joined(home: &std::path::Path, name: &str, record: &Agent) -> Res<()> {
+    // As `taskgoals::can_queue`: a busy or starting lead would refuse the note, so it is not offered one.
+    let free = matches!(record.status, Status::Running | Status::Idle | Status::NeedsReply);
+    if !matches!(record.kind, agent::Kind::Claude | agent::Kind::Codex) || !free || record.session_id.is_none() {
+        return Ok(());
+    }
+    let note = crate::trf!(
+        "`{name}` 刚加入你带的这个任务，会向你汇报：用 shifu read {name} 看它的进展，用 shifu tell 交代事。",
+        "`{name}` just joined the task you lead and will report to you: check on it with shifu read {name}, and hand it work with shifu tell.",
+    );
+    // A message id takes only letters, digits, `_` and `-`; a conversation's name may have a dot or be long.
+    let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_nanos();
+    let id = format!("lead-{stamp}");
+    crate::inbox::enqueue(home, record, &id, &note, None, None).map(|_| ())
+}
+
+/// Who leads the task, for a task of several conversations (#355): the lead is told it leads; the others are told
+/// whom to report to, so results go to the lead and not through the person. Empty for a task of one.
+fn lead_note(home: &std::path::Path, name: &str, agents: &[String], order: &[String]) -> String {
+    // The conversations whose record is still there; this one is starting, so it counts.
+    let exists = |member: &str| member == name || home.join("agents").join(format!("{member}.json")).is_file();
+    let agents: Vec<&str> = agents.iter().map(String::as_str).filter(|m| exists(m)).collect();
+    if agents.len() < 2 {
+        return String::new();
+    }
+    let order: Vec<&str> = order.iter().map(String::as_str).collect();
+    let Some(lead) = crate::bridge::task_lead(&order, &agents, exists) else { return String::new() };
+    if lead == name {
+        let others = agents.iter().filter(|m| **m != name).map(|m| format!("`{m}`")).collect::<Vec<_>>().join(", ");
+        crate::trf!(
+            "你是这个任务的组长，同任务的 {others} 向你汇报：用 shifu read 看它们的进展，用 shifu tell 交代事；只把需要我决定的事带给我。",
+            "You lead this task; {others} in it report to you. Check on them with shifu read, hand work out with shifu tell, and bring me only what needs my decision.",
+        )
+    } else {
+        crate::trf!(
+            "这个任务的组长是 `{lead}`：做完一件事用 shifu tell 告诉它，拿不准的先 shifu ask 它；我直接跟你说的事照我说的做。",
+            "This task's lead is `{lead}`: when you finish something, tell it with shifu tell, and ask it with shifu ask when unsure; what I tell you directly still comes first.",
+        )
+    }
 }
 
 /// Same rule as the app's `taskgoals::written`: a goal file counts once it says more than its headings.
@@ -518,6 +596,53 @@ mod tests {
             effort: None,
             label: None, turn_done: false, prompted: None, rev: 0,
         }
+    }
+
+    #[test]
+    fn a_conversation_is_told_who_leads_its_task() {
+        let home = std::env::temp_dir().join(format!("shifu-lead-note-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&home);
+        std::fs::create_dir_all(home.join("agents")).unwrap();
+        std::fs::create_dir_all(home.join("goals")).unwrap();
+        for member in ["claude-a", "codex-b", "kimi-c"] {
+            std::fs::write(home.join("agents").join(format!("{member}.json")), "{}").unwrap();
+        }
+        let tasks = |order: &str| format!(r#"{{"tasks":[{{"id":"t-1","name":"大任务","project":"/w","agents":["gone","claude-a","codex-b","kimi-c"]}},
+            {{"id":"t-2","name":"小任务","project":"/w","agents":["solo"]}}]{order}}}"#);
+        std::fs::write(home.join("tasks.json"), tasks("")).unwrap();
+        // Without a dragged order the first that still exists leads; "gone" has no record.
+        let led = task_note(&home, "codex-b").unwrap().unwrap();
+        assert!(led.contains("这个任务的组长是 `claude-a`"), "{led}");
+        let lead = task_note(&home, "claude-a").unwrap().unwrap();
+        assert!(lead.contains("你是这个任务的组长，同任务的 `codex-b`, `kimi-c` 向你汇报"), "{lead}");
+        // The dragged order wins, and the note still ends with the sign-off line.
+        std::fs::write(home.join("tasks.json"), tasks(r#","agent_order":{"t-1":["kimi-c"]}"#)).unwrap();
+        let moved = task_note(&home, "claude-a").unwrap().unwrap();
+        assert!(moved.contains("组长是 `kimi-c`") && moved.ends_with("用 shifu sign 记录你检查过的工作。"), "{moved}");
+        // A task of one conversation says nothing about a lead.
+        let solo = task_note(&home, "solo").unwrap().unwrap();
+        assert!(!solo.contains("组长"), "{solo}");
+        // Whom a newly started conversation's lead is: told that it joined (`tell_lead_joined`); none for the lead.
+        assert_eq!(other_lead(&home, "codex-b").as_deref(), Some("kimi-c"));
+        assert_eq!((other_lead(&home, "kimi-c"), other_lead(&home, "solo")), (None, None));
+        // The lead's note is queued under an id the inbox takes, whatever the joining conversation is called;
+        // a lead that is busy is not offered one.
+        let mut lead = agent(Status::Idle);
+        lead.name = "claude-a".into();
+        lead.session_id = Some("s-1".into());
+        queue_joined(&home, "claude-nalu-lab.com-with-a-rather-long-project-folder-name-0123456789-0123456789", &lead).unwrap();
+        let queued = std::fs::read_dir(home.join("inbox").join("claude-a")).unwrap().filter_map(Result::ok)
+            .filter(|e| e.path().extension().is_some_and(|x| x == "json")).count();
+        assert_eq!(queued, 1);
+        lead.status = Status::NeedsApproval;
+        queue_joined(&home, "codex-b", &lead).unwrap();
+        assert_eq!(std::fs::read_dir(home.join("inbox").join("claude-a")).unwrap().filter_map(Result::ok)
+            .filter(|e| e.path().extension().is_some_and(|x| x == "json")).count(), 1);
+        // A goal file that cannot be read still leaves the lead and the sign-off line in the note.
+        std::fs::create_dir_all(home.join("goals").join("t-1.md")).unwrap();
+        let unreadable = task_note(&home, "codex-b").unwrap().unwrap();
+        assert!(unreadable.contains("暂时无法读取") && unreadable.contains("组长是 `kimi-c`") && unreadable.ends_with("检查过的工作。"), "{unreadable}");
+        let _ = std::fs::remove_dir_all(&home);
     }
 
     #[test]
