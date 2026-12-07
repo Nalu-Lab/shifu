@@ -297,146 +297,52 @@ fn a_told_turn_reports_back_to_its_sender_when_it_finishes() {
     assert_eq!(reports(), 1);
     fs::remove_file(home.join("inbox/claude-w/tell-1-4.json")).unwrap();
 
-    // The transcript scan confirmed a tell before its prompt hook ran: the hook still takes it, once, when the
-    // submission came after the last turn ended. HOME points at a transcript of the test's own.
-    let transcript = home.join(".claude/projects/p/s-w.jsonl");
-    fs::create_dir_all(transcript.parent().unwrap()).unwrap();
-    fs::write(&transcript, "x".repeat(50)).unwrap();
-    let hook = |event: &str, stdin: &str| run_hook_env(&home, Some("claude-w"), event, stdin, &[("HOME", home.as_path())]);
-    hook("Stop", r#"{"session_id":"s-w","last_assistant_message":"Idle."}"#);
-    fs::write(&transcript, "x".repeat(90)).unwrap();
-    let mut seen = told.clone();
-    seen["id"] = "tell-1-5".into();
-    seen["text"] = "(from claude-lead) and PR 14".into();
-    seen["phase"] = "received".into();
-    seen["transcript"] = transcript.to_string_lossy().into_owned().into();
-    seen["native_receipt_end"] = 90.into();
-    fs::write(home.join("inbox/claude-w/tell-1-5.json"), seen.to_string()).unwrap();
-    hook("UserPromptSubmit", r#"{"session_id":"s-w","prompt":"(from claude-lead) and PR 14"}"#);
-    fs::write(&transcript, "x".repeat(200)).unwrap();
-    hook("Stop", r#"{"session_id":"s-w","last_assistant_message":"PR 14 merged."}"#);
-    assert_eq!(reports(), 2);
-    // The person types the same text later: that turn is theirs.
-    hook("UserPromptSubmit", r#"{"session_id":"s-w","prompt":"(from claude-lead) and PR 14"}"#);
-    hook("Stop", r#"{"session_id":"s-w","last_assistant_message":"Again."}"#);
-    assert_eq!(reports(), 2);
-
-    // A tell no hook took (its prompt hook failed), confirmed by the scan at a submission before the turn that has
-    // since ended: when the person later types the same text, that turn is theirs too.
-    let mut missed = told.clone();
-    missed["id"] = "fixed-id".into();
-    missed["text"] = "continue".into();
-    missed["phase"] = "received".into();
-    missed["transcript"] = transcript.to_string_lossy().into_owned().into();
-    missed["native_receipt_end"] = 150.into();
-    fs::write(home.join("inbox/claude-w/fixed-id.json"), missed.to_string()).unwrap();
-    hook("UserPromptSubmit", r#"{"session_id":"s-w","prompt":"continue"}"#);
-    hook("Stop", r#"{"session_id":"s-w","last_assistant_message":"The person's own result."}"#);
-    assert_eq!(reports(), 2);
-
-    // The same, when the transcript could not be read as the delegated turn ended: no boundary is known, so the
-    // person's later turn is not taken for it.
-    let receipt = |id: &str, text: &str, end: u64| {
+    // Which turn a tell begins is told by how many turns of its session had ended when it was delivered: the same
+    // count now means this turn. A row is delivered here as the queue would leave it, Written, or Received when the
+    // transcript scan confirmed it before the prompt hook ran.
+    let hook = |event: &str, stdin: &str| run_hook(&home, Some("claude-w"), event, stdin);
+    let deliver = |id: &str, text: &str, scanned: bool, count: Option<u64>| {
         let mut row = told.clone();
         row["id"] = id.into();
         row["text"] = text.into();
-        row["phase"] = "received".into();
-        row["transcript"] = transcript.to_string_lossy().into_owned().into();
-        row["native_receipt_end"] = end.into();
+        row["turns_ended"] = count.map_or(serde_json::Value::Null, |c| c.into());
+        if scanned {
+            row["phase"] = "received".into();
+            row["native_receipt_end"] = 10.into();
+        }
         fs::write(home.join(format!("inbox/claude-w/{id}.json")), row.to_string()).unwrap();
     };
-    fs::write(&transcript, "x".repeat(260)).unwrap();
-    receipt("fixed-2", "continue 2", 250);
-    let hidden = transcript.with_extension("hidden");
-    fs::rename(&transcript, &hidden).unwrap();
-    hook("Stop", r#"{"session_id":"s-w","last_assistant_message":"Delegated work done."}"#);
-    fs::rename(&hidden, &transcript).unwrap();
-    hook("UserPromptSubmit", r#"{"session_id":"s-w","prompt":"continue 2"}"#);
-    hook("Stop", r#"{"session_id":"s-w","last_assistant_message":"The person's own result."}"#);
-    assert_eq!(reports(), 2);
-
-    // And when another session ended a turn in between and this one was resumed: each session keeps its own.
-    fs::write(&transcript, "x".repeat(300)).unwrap();
-    hook("Stop", r#"{"session_id":"s-w","last_assistant_message":"Known again."}"#);
-    receipt("fixed-3", "continue 3", 280);
-    fs::write(transcript.with_file_name("s-b.jsonl"), "y".repeat(10)).unwrap();
+    let turn = |prompt: &str, closing: &str| {
+        hook("UserPromptSubmit", &serde_json::json!({"session_id": "s-w", "prompt": prompt}).to_string());
+        hook("Stop", &serde_json::json!({"session_id": "s-w", "last_assistant_message": closing}).to_string());
+    };
+    let mut expected = reports();
+    for (end, scanned) in [("Stop", false), ("Stop", true), ("Interrupt", false), ("Interrupt", true)] {
+        let tag = format!("{end}-{scanned}");
+        // Delivered before a turn ended (its prompt hook failed): the person's later turn with the same text is
+        // theirs.
+        deliver(&format!("old-{tag}"), &format!("continue {tag}"), scanned, Some(turns()));
+        hook(end, r#"{"session_id":"s-w","last_assistant_message":"The delegated turn."}"#);
+        turn(&format!("continue {tag}"), "The person's own result.");
+        assert_eq!(reports(), expected, "{tag}: delivered before the turn ended");
+        // Delivered after it: this turn is the tell's, and reports, once; the same text typed later does not.
+        deliver(&format!("new-{tag}"), &format!("(from claude-lead) job {tag}"), scanned, Some(turns()));
+        turn(&format!("(from claude-lead) job {tag}"), "Job done.");
+        expected += 1;
+        assert_eq!(reports(), expected, "{tag}: delivered after the turn ended");
+        turn(&format!("(from claude-lead) job {tag}"), "The person's own result.");
+        assert_eq!(reports(), expected, "{tag}: typed again by the person");
+    }
+    // No count kept at delivery: nothing shows which turn it began.
+    deliver("blind", "(from claude-lead) blind", false, None);
+    turn("(from claude-lead) blind", "Blind result.");
+    assert_eq!(reports(), expected);
+    // Another session ended a turn meanwhile, and this one was resumed: each session counts its own.
+    deliver("old-resumed", "continue resumed", true, Some(turns()));
+    hook("Stop", r#"{"session_id":"s-w","last_assistant_message":"The delegated turn."}"#);
     hook("UserPromptSubmit", r#"{"session_id":"s-b","prompt":"other session"}"#);
     hook("Stop", r#"{"session_id":"s-b","last_assistant_message":"Other session done."}"#);
-    hook("UserPromptSubmit", r#"{"session_id":"s-w","prompt":"continue 3"}"#);
-    hook("Stop", r#"{"session_id":"s-w","last_assistant_message":"The person's own result."}"#);
-    assert_eq!(reports(), 2);
-
-    // A tell still marked Written (its prompt hook failed) whose submission the transcript shows before the turn that
-    // has since ended: the person's later "continue 5" is theirs.
-    let user_line = |text: &str| format!("{}\n", serde_json::json!({"type": "user", "message": {"role": "user", "content": text}}));
-    let base = format!("{}\n", "x".repeat(300));
-    fs::write(&transcript, format!("{base}{}", user_line("continue 5"))).unwrap();
-    let written = |id: &str, text: &str, offset: usize| {
-        let mut row = told.clone();
-        row["turns_ended"] = turns().into();
-        row["id"] = id.into();
-        row["text"] = text.into();
-        row["phase"] = "written".into();
-        row["transcript"] = transcript.to_string_lossy().into_owned().into();
-        row["transcript_offset"] = offset.into();
-        fs::write(home.join(format!("inbox/claude-w/{id}.json")), row.to_string()).unwrap();
-    };
-    written("fixed-5", "continue 5", base.len());
-    hook("Stop", r#"{"session_id":"s-w","last_assistant_message":"Delegated turn done."}"#);
-    hook("UserPromptSubmit", r#"{"session_id":"s-w","prompt":"continue 5"}"#);
-    hook("Stop", r#"{"session_id":"s-w","last_assistant_message":"The person's own result."}"#);
-    assert_eq!(reports(), 2);
-
-    // The same with no transcript cursor kept for it (delivery could not read the transcript): nothing shows it came
-    // after the boundary, so it is confirmed but reports nothing. (A delegated row beyond the scan window is the
-    // case above too: the cursor it was written at, not a scan, decides.)
-    let mut blind = told.clone();
-    blind["id"] = "fixed-5b".into();
-    blind["text"] = "continue 5b".into();
-    blind["phase"] = "written".into();
-    fs::write(home.join("inbox/claude-w/fixed-5b.json"), blind.to_string()).unwrap();
-    hook("UserPromptSubmit", r#"{"session_id":"s-w","prompt":"continue 5b"}"#);
-    hook("Stop", r#"{"session_id":"s-w","last_assistant_message":"The person's own result."}"#);
-    assert_eq!(reports(), 2);
-
-    // Delivered, then Interrupt with the transcript the same length (its user row written late): the tell was the
-    // interrupted turn's, so the person's later "continue 5c" is theirs. A tell delivered after the Interrupt at the
-    // same length is the next turn's.
-    let len = fs::metadata(&transcript).unwrap().len() as usize;
-    written("fixed-5c", "continue 5c", len);
-    hook("Interrupt", r#"{"session_id":"s-w"}"#);
-    let before = fs::read_to_string(&transcript).unwrap();
-    hook("UserPromptSubmit", r#"{"session_id":"s-w","prompt":"continue 5c"}"#);
-    hook("Stop", r#"{"session_id":"s-w","last_assistant_message":"The person's own result."}"#);
-    assert_eq!(reports(), 2);
-    assert_eq!(fs::read_to_string(&transcript).unwrap(), before);
-    hook("Interrupt", r#"{"session_id":"s-w"}"#);
-    written("tell-5d", "(from claude-lead) PR 14b", len);
-    hook("UserPromptSubmit", r#"{"session_id":"s-w","prompt":"(from claude-lead) PR 14b"}"#);
-    hook("Stop", r#"{"session_id":"s-w","last_assistant_message":"PR 14b done."}"#);
-    assert_eq!(reports(), 3);
-
-    // Codex's Esc (Interrupt) ends a turn as Stop does: a tell the scan confirmed before it is not the person's next.
-    let len = fs::metadata(&transcript).unwrap().len();
-    receipt("fixed-6", "continue 6", len);
-    fs::write(&transcript, format!("{base}{}{}", user_line("continue 5"), user_line("continue 6"))).unwrap();
-    hook("Interrupt", r#"{"session_id":"s-w"}"#);
-    hook("UserPromptSubmit", r#"{"session_id":"s-w","prompt":"continue 6"}"#);
-    hook("Stop", r#"{"session_id":"s-w","last_assistant_message":"The person's own result."}"#);
-    assert_eq!(reports(), 3);
-
-    // A tell delivered now, after those boundaries, still reports: not in the transcript yet, or already past it.
-    let len = fs::metadata(&transcript).unwrap().len() as usize;
-    written("tell-7", "(from claude-lead) PR 15", len);
-    hook("UserPromptSubmit", r#"{"session_id":"s-w","prompt":"(from claude-lead) PR 15"}"#);
-    hook("Stop", r#"{"session_id":"s-w","last_assistant_message":"PR 15 done."}"#);
-    assert_eq!(reports(), 4);
-    let len = fs::metadata(&transcript).unwrap().len() as usize;
-    written("tell-8", "(from claude-lead) PR 16", len);
-    let before = fs::read_to_string(&transcript).unwrap();
-    fs::write(&transcript, format!("{before}{}", user_line("(from claude-lead) PR 16"))).unwrap();
-    hook("UserPromptSubmit", r#"{"session_id":"s-w","prompt":"(from claude-lead) PR 16"}"#);
-    hook("Stop", r#"{"session_id":"s-w","last_assistant_message":"PR 16 done."}"#);
-    assert_eq!(reports(), 5);
+    turn("continue resumed", "The person's own result.");
+    assert_eq!(reports(), expected);
     fs::remove_dir_all(&home).unwrap();
 }

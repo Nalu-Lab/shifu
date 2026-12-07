@@ -1270,14 +1270,12 @@ fn written_this_turn(home: &Path, agent: &Agent, candidate: &Input) -> bool {
     candidate.turns_ended.is_some() && candidate.turns_ended == turns_ended(home, &agent.name, session)
 }
 
-/// Per session id, the turns that ended (`turn_ended`): how many, and where the transcript stood when the last one
-/// did (None: it could not be read then, so no boundary is known).
+/// Per session id, how many of its turns have ended (`turn_ended`).
 type Stopped = std::collections::BTreeMap<String, Ended>;
 
 #[derive(Clone, Copy, Default, Serialize, Deserialize)]
 struct Ended {
     turns: u64,
-    len: Option<u64>,
 }
 
 /// How many turns of `session` have ended, read under the inbox lock as a message is delivered (#366): a turn that
@@ -1300,44 +1298,27 @@ fn read_stopped(path: &Path) -> Res<Stopped> {
     }
 }
 
-/// A turn of `agent` ended: keep where its session's transcript stands, so a submission before it is never taken
-/// for a later prompt (`claim_seen`); unknown when the transcript cannot be read.
+/// A turn of `agent` ended: count it for its session, so a message delivered before it is never taken for a later
+/// prompt (`written_this_turn`).
 pub fn turn_ended(home: &Path, agent: &Agent) -> Res<()> {
     let Some(session) = agent.session_id.as_deref().filter(|s| !s.is_empty()) else { return Ok(()) };
     let path = stopped_file(home, &agent.name)?;
     let dir = directory(home, &agent.name)?;
     fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     let _lock = lock(&dir)?;
-    // An unreadable record is not overwritten: `claim_seen` then takes nothing until it is fixed or removed.
+    // An unreadable record is not overwritten: no message is then given to a turn until it is fixed or removed.
     let mut stopped = read_stopped(&path)?;
-    let len = transcript_path(agent.kind, session).and_then(|t| t.metadata().ok()).map(|m| m.len());
-    let ended = stopped.entry(session.to_string()).or_default();
-    ended.turns += 1;
-    ended.len = len;
+    stopped.entry(session.to_string()).or_default().turns += 1;
     write_atomic(&path, &serde_json::to_string(&stopped).map_err(|e| e.to_string())?)
 }
 
-/// Whether the submission a scan confirmed, ending at `end` in session `session`'s transcript, came after that
-/// session's last turn ended. Only when no turn of that session ended yet, or its end is known and before, is it.
-fn after_last_turn(stopped: &Stopped, session: &str, end: u64) -> bool {
-    match stopped.get(session) {
-        None => true,
-        Some(Ended { len: Some(len), .. }) => end > *len,
-        Some(Ended { len: None, .. }) => false,
-    }
-}
-
 /// The transcript scan can confirm a message before its prompt hook runs (#366): then the hook takes the one
-/// message the scan confirmed with this text, submitted after the conversation's last turn ended, that no hook took
+/// message the scan confirmed with this text, delivered in this same turn (`written_this_turn`), that no hook took
 /// yet, once. None when there is not exactly one.
 fn claim_seen(home: &Path, history: &mut [(PathBuf, Input)], agent: &Agent, prompt: &str) -> Res<Option<Input>> {
-    // Not readable: no telling which turn a confirmed message began, so none is taken.
-    let Ok(stopped) = read_stopped(&stopped_file(home, &agent.name)?) else { return Ok(None) };
     let mut seen = history.iter().enumerate().filter(|(_, (_, row))| {
-        matches(row, agent) && row.phase == Phase::Received && !row.hook_claimed
-            && row.sent_as.is_some() && row.text.trim() == prompt.trim()
-            && row.session_id.as_deref().zip(row.native_receipt_end)
-                .is_some_and(|(session, end)| after_last_turn(&stopped, session, end))
+        matches(row, agent) && row.phase == Phase::Received && row.native_receipt_end.is_some() && !row.hook_claimed
+            && row.sent_as.is_some() && row.text.trim() == prompt.trim() && written_this_turn(home, agent, row)
     });
     let Some((index, _)) = seen.next() else { return Ok(None) };
     if seen.next().is_some() { return Ok(None); }

@@ -11,14 +11,11 @@ it or the worker remembered to tell. The lead's start note already promised "rep
   was queued.
 - `UserPromptSubmit`: the last turn's handover is forgotten first, before anything that can fail. Then the hook
   confirms which queued message the turn's prompt was (`inbox::acknowledge` returns it; when the transcript scan
-  confirmed it first, the hook takes that one, once, marked `hook_claimed`, and only when its submission
-  in the transcript comes after where the transcript stood when the last turn ended, kept per session in
-  `inbox/<name>/.stopped` at every Stop; a session whose transcript could not be read then is marked unknown, and
-  nothing is taken for it). Codex's Interrupt ends a turn too (it reports nothing). A tell still marked Written is
-  confirmed as before, but starts a handover only when as many turns of its session had ended when it was delivered
-  (`turns_ended`, read under the inbox lock just before Enter) as have now. If it was a `shifu tell`
-  from another conversation, `inbox/<name>/.handed` keeps the sender, the sender's start time and the worker's
-  session.
+  confirmed it first, the hook takes that one, once, marked `hook_claimed`). It starts a handover only when it was
+  delivered in this same turn: every Stop, StopFailure and Codex Interrupt counts an ended turn per session in
+  `inbox/<name>/.stopped`, delivery keeps that count (`turns_ended`, read under the inbox lock just before Enter),
+  and the two must still match. If it was a `shifu tell` from another conversation, `inbox/<name>/.handed` keeps
+  the sender, the sender's start time and the worker's session.
 - `Stop` that finishes the turn (`turn_done` turning on): the closing message of this Stop (none: a line saying
   there was none, pointing at `shifu read`; CRLF becomes a new line, other control characters go; a longer one than the queue takes keeps its end) goes back, queued like any message (`sent_as: report`), once, to the
   same sender (same start time) from the same worker session.
