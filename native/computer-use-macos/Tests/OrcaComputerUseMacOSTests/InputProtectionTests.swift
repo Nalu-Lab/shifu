@@ -869,3 +869,26 @@ final class FollowUpTests: XCTestCase {
         XCTAssertEqual(posted, ["a-down", "a-up"], "the second character reached the app the person switched to")
     }
 }
+
+final class TypingPauseTests: XCTestCase {
+    func testAnActionAimedAtTheAppThePersonTypesInWaits() {
+        let now = 1_000.0
+        // The person pressed a key 0.4 s ago in the app in front, which is the target.
+        XCTAssertEqual(TypingPause.decide(targetPid: 7, frontmostPid: 7, secondsSinceKey: 0.4, own: nil, now: now), .personTyping(secondsSinceKey: 0.4))
+        // An action aimed at another app is not in their way.
+        XCTAssertEqual(TypingPause.decide(targetPid: 8, frontmostPid: 7, secondsSinceKey: 0.4, own: nil, now: now), .proceed)
+        // They stopped typing a while ago.
+        XCTAssertEqual(TypingPause.decide(targetPid: 7, frontmostPid: 7, secondsSinceKey: 3.5, own: nil, now: now), .proceed)
+        // The last key was the helper's own (foreground typing posted at the HID tap until 999.7).
+        let own = TypingPause.OwnKeys(from: 998.0, until: 999.7)
+        XCTAssertEqual(TypingPause.decide(targetPid: 7, frontmostPid: 7, secondsSinceKey: 0.4, own: own, now: now), .proceed)
+        // A key after the helper's own is the person's.
+        XCTAssertEqual(TypingPause.decide(targetPid: 7, frontmostPid: 7, secondsSinceKey: 0.1, own: own, now: now), .personTyping(secondsSinceKey: 0.1))
+        // So is one 50 ms after the helper's last post: it is not hidden for the rest of the window.
+        XCTAssertEqual(TypingPause.decide(targetPid: 7, frontmostPid: 7, secondsSinceKey: 0.25, own: own, now: now), .personTyping(secondsSinceKey: 0.25))
+        // An unreadable input clock, with the target in front: wait rather than assume.
+        XCTAssertEqual(TypingPause.decide(targetPid: 7, frontmostPid: 7, secondsSinceKey: nil, own: nil, now: now), .personTyping(secondsSinceKey: nil))
+        // Nothing known in front: the keys go nowhere the action aims at.
+        XCTAssertEqual(TypingPause.decide(targetPid: 7, frontmostPid: nil, secondsSinceKey: 0.1, own: nil, now: now), .proceed)
+    }
+}

@@ -51,11 +51,11 @@ pub fn validate(method: &str, params: &Value) -> Result<(), String> {
     if params["ancestors"] == true && params["match"].is_null() && params["role"].is_null() { return Err(crate::lang::tr("--ancestors 需要和 --match 或 --role 一起用", "--ancestors needs --match or --role").into()); }
     if params["timeoutMs"].as_u64().is_some_and(|n| n > 30000) { return Err(crate::lang::tr("--timeout-ms 最多 30000 毫秒", "--timeout-ms is at most 30000 milliseconds").into()); }
     if params["idleWaitMs"].as_u64().is_some_and(|n| n > foreground::MAX_IDLE_WAIT_MS) { return Err(crate::lang::tr("--idle-wait-ms 最多 600000 毫秒", "--idle-wait-ms is at most 600000 milliseconds").into()); }
-    if !params["idleWaitMs"].is_null() && foreground::reason(method, params).is_none() {
-        return Err(crate::lang::tr("--idle-wait-ms 只用于需要前台／剪贴板的请求（等本人空闲的上限）", "--idle-wait-ms is only for requests that need the foreground/clipboard (the most to wait for the person to be idle)").into());
+    if !params["idleWaitMs"].is_null() && foreground::reason(method, params).is_none() && !foreground::changes_screen(method) {
+        return Err(crate::lang::tr("--idle-wait-ms 只用于动作（等本人停止打字、或等本人空闲后用前台／剪贴板的上限）", "--idle-wait-ms is only for actions (the most to wait for the person to stop typing, or to be idle before the foreground/clipboard is used)").into());
     }
-    if !params["timeoutMs"].is_null() && !waiting && foreground::reason(method, params).is_none() {
-        return Err(crate::lang::tr("--timeout-ms 需要至少一个等待条件，或用于需要前台／剪贴板的请求（等本人空闲的上限）", "--timeout-ms needs at least one wait condition, or a request that needs the foreground/clipboard (the most to wait for the person to be idle)").into());
+    if !params["timeoutMs"].is_null() && !waiting && foreground::reason(method, params).is_none() && !foreground::changes_screen(method) {
+        return Err(crate::lang::tr("--timeout-ms 需要至少一个等待条件，或用于动作（等本人停止打字或空闲的上限）", "--timeout-ms needs at least one wait condition, or an action (the most to wait for the person to stop typing or be idle)").into());
     }
     if params["keepForeground"] == true && params["restoreWindow"] != true {
         return Err(crate::lang::tr("--keep-foreground 只和 --restore-window 一起用", "--keep-foreground only goes with --restore-window").into());
@@ -308,6 +308,19 @@ pub fn execute_gated(mut request: Value, gate: &Gate, mut call: impl FnMut(Value
             Err(refusal) => return Ok(refusal),
         },
     };
+    // An action aimed at the app the person is typing in waits for them to stop, before anything is resolved or sent
+    // (foreground::wait_while_typing); a request that needs the foreground has just waited for them to be idle,
+    // which covers typing. Reads never wait. The question carries who asks but not the stop generation, like the
+    // handshake: a Stop meanwhile is refused (and recorded) as the action itself, when it is sent.
+    let mut typing_waited = Duration::ZERO;
+    if gate.typing_wait && gate_reason.is_none() && foreground::changes_screen(request["method"].as_str().unwrap_or("")) {
+        let mut question = carried(&request, json!({"id":1,"method":"typingState","params":{"app":request["params"]["app"].clone()}}));
+        question.as_object_mut().unwrap().remove("stopGeneration");
+        match foreground::wait_while_typing(gate, foreground_budget, || call_now(question.clone()))? {
+            Ok(waited) => typing_waited = waited,
+            Err(refusal) => return Ok(refusal),
+        }
+    }
     let mut options = json!({});
     for &key in OPTIONS {
         if let Some(value) = request["params"].as_object_mut().unwrap().remove(key) { options[key] = value; }
@@ -354,6 +367,9 @@ pub fn execute_gated(mut request: Value, gate: &Gate, mut call: impl FnMut(Value
         }
     };
     let response = call(request.clone(), &recheck);
+    // The helper refused because the person started typing after the wait: nothing was sent, and their keys are
+    // theirs, not the helper's.
+    let typing_refused = matches!(&response, Ok(r) if r["error"]["code"] == "user_active" && r["error"]["reason"] == "typing");
     let sent = !matches!(&response, Ok(r) if r["result"]["notSent"] == true);
     if let (Some(details), Some(fresh)) = (&mut gate_details, readmitted.into_inner()) {
         // Only input after the last admission can be the agent's.
@@ -361,14 +377,23 @@ pub fn execute_gated(mut request: Value, gate: &Gate, mut call: impl FnMut(Value
     }
     if let Some(details) = &mut gate_details {
         // Only input the helper may have made is the agent's; a request never written made none.
-        if sent { gate.remember(details); }
+        if sent && !typing_refused { gate.remember(details); }
         details.as_object_mut().unwrap().remove("admittedAt");
     }
     let mut response = response?;
-    // A refusal at the last check carries its own measurement (the person active again), which stays.
+    if typing_refused && response["result"]["foregroundGate"].is_null() {
+        if !response["result"].is_object() { response["result"] = json!({}); }
+        let since = response["error"]["secondsSinceKey"].as_str().and_then(|s| s.parse::<f64>().ok());
+        response["result"]["foregroundGate"] = json!({"reason":"typing","secondsSinceKey":since,"atDispatch":true});
+    }
+    if !typing_waited.is_zero() && response["result"].is_object() {
+        response["result"]["typingPause"] = json!({"waitedMs": typing_waited.as_millis() as u64});
+    }
+    // A refusal at the last check carries its own measurement (the person active again, or typing), which stays.
     if let Some(details) = &gate_details
         && response["result"].is_object() && response["result"]["foregroundGate"].is_null() { response["result"]["foregroundGate"] = details.clone(); }
     let action = response["result"]["action"].clone();
+    let typing_pause = response["result"]["typingPause"].clone();
     let mut used_foreground = false;
     let mut fallback_skipped: Option<&str> = None;
     loop {
@@ -483,10 +508,18 @@ pub fn execute_gated(mut request: Value, gate: &Gate, mut call: impl FnMut(Value
             response["result"]["action"]["verification"]["scope"] = json!("element");
         }
         response["result"]["action"]["taskCompletion"] = json!("not_checked");
+        // The poll that answered last does not know the action waited for the person to stop typing.
+        if !typing_pause.is_null() { response["result"]["typingPause"] = typing_pause; }
     }
-    if response["ok"] == false {
+    // The CLI's own refusal while the person keeps typing already says what to do next.
+    let gate_refusal = response["error"]["code"] == "user_active" && response["result"]["recovery"].is_object();
+    if response["ok"] == false && !gate_refusal {
         if !response["result"].is_object() { response["result"] = json!({}); }
         let (next_step, message) = match response["error"]["code"].as_str() {
+            // Only the helper's refusal reaches here (the CLI's own carry their recovery): typing started after the
+            // wait, just before dispatch. Nothing was sent, and it is not resent: what the action aimed at may have
+            // changed under the typing.
+            Some("user_active") => ("observe", crate::lang::tr("本人在动作发出前一刻开始在这个应用里打字，动作没有发出、也不会自动重发；先重新观察，确认目标还在，再决定下一步", "The person started typing in this app just before the action was sent; nothing was sent and it is not resent. Observe again to check the target is still there before deciding the next step")),
             Some("permission_denied") => ("check_permissions", crate::lang::tr("请检查辅助功能与屏幕录制权限，完成授权后再决定下一步；不会自动重试", "Check the Accessibility and Screen Recording permissions, and decide the next step once access is granted; nothing is retried automatically")),
             Some("needs_grants") => ("window_capture", crate::lang::tr("整屏截图和整屏放大还没有开放；请改用一个窗口的截图或 zoom --app --window-id", "Whole-display screenshots and display zoom are not available yet; use a window's screenshot or zoom --app --window-id instead")),
             Some("pixel_fallback_needs_background") => ("use_background", crate::lang::tr("这个控件只能按像素点击或滚动，前台模式不这样做；请去掉 --restore-window 重试，走带核对的后台路径", "This element can only be clicked or scrolled by pixels, which foreground mode does not do; retry without --restore-window so the checked background path is used")),
@@ -761,7 +794,12 @@ mod tests {
         assert!(validate("click", &json!({"restoreWindow":true,"idleWaitMs":600000})).is_ok());
         assert!(validate("pasteText", &json!({"idleWaitMs":0})).is_ok());
         assert!(validate("click", &json!({"restoreWindow":true,"idleWaitMs":600001})).is_err());
-        assert!(validate("click", &json!({"idleWaitMs":1000})).is_err());
+        // A background action waits for the person to stop typing in its app, up to this limit; a read never waits.
+        assert!(validate("click", &json!({"idleWaitMs":1000})).is_ok());
+        // --timeout-ms is that limit too when no postcondition is asked for; a read without a wait has no use for it.
+        assert!(validate("typeText", &json!({"text":"x","timeoutMs":1000})).is_ok());
+        assert!(validate("getAppState", &json!({"timeoutMs":1000})).is_err());
+        assert!(validate("getAppState", &json!({"idleWaitMs":1000})).is_err());
         assert_eq!(foreground::DEFAULT_WAIT, std::time::Duration::from_secs(90));
     }
     #[test]
@@ -827,6 +865,93 @@ mod tests {
         assert_eq!(r["ok"], true);
         assert_eq!(r["result"]["foregroundGate"]["idleSeconds"], 30.0);
         assert!(r["result"]["foregroundGate"]["admittedAt"].is_null());
+    }
+    /// `execute` with the typing question on, as outside tests.
+    fn execute_typing(request: Value, mut call: impl FnMut(Value) -> Result<Value, String>) -> Result<Value, String> {
+        let gate = foreground::Gate { typing_wait: true, ..foreground::test_gate(foreground::Mode::WhenIdle, vec![f64::MAX]) };
+        execute_gated(request, &gate, |r, _| call(r))
+    }
+    fn typing_state(typing: bool) -> Value {
+        if typing { json!({"ok":true,"result":{"pid":45,"typing":true,"secondsSinceKey":2.5,"typingWindowSeconds":3}}) }
+        else { json!({"ok":true,"result":{"pid":45,"typing":false,"typingWindowSeconds":3}}) }
+    }
+    #[test]
+    fn an_action_waits_before_it_is_sent_while_the_person_types_then_goes_once() {
+        // A real half-second wait before the click (typing 2.5 s ago), with only 200 ms to see its result after.
+        let gate = foreground::Gate { mode: foreground::Mode::WhenIdle, idle_seconds: foreground::DEFAULT_IDLE_SECONDS,
+            person_idle: Box::new(|| Some(100.0)), sleep: Box::new(std::thread::sleep), clock: None, stop: Box::new(|| false), typing_wait: true };
+        let mut methods = Vec::new();
+        let r = execute_gated(request("click", json!({"elementIndex":1,"idleWaitMs":5000,"waitFor":"Ready","timeoutMs":200})), &gate, |q, _| {
+            let method = q["method"].as_str().unwrap().to_owned();
+            methods.push(method.clone());
+            match method.as_str() {
+                "typingState" => {
+                    // Only the app is asked about, and the question carries no stop generation.
+                    assert_eq!(q["params"], json!({"app":"test"}));
+                    Ok(typing_state(methods.len() == 1))
+                }
+                "click" => { let mut s = snapshot("0 window"); s["result"]["action"] = json!({"targetWindowId":23}); Ok(s) }
+                _ => Ok(snapshot("0 window\n8 text Ready")),
+            }
+        }).unwrap();
+        assert_eq!(methods, ["typingState", "typingState", "click", "getAppState"]);
+        assert_eq!(r["result"]["postcondition"]["state"], "met", "{r}");
+        assert!(r["result"]["typingPause"]["waitedMs"].as_u64().unwrap() >= 500);
+    }
+    #[test]
+    fn an_action_is_not_sent_while_the_person_keeps_typing() {
+        let mut methods = Vec::new();
+        let r = execute_typing(request("typeText", json!({"text":"hello","idleWaitMs":2000})), |q| {
+            methods.push(q["method"].as_str().unwrap().to_owned());
+            Ok(typing_state(true))
+        }).unwrap();
+        assert_eq!(r["error"]["code"], "user_active");
+        assert_eq!(r["result"]["foregroundGate"]["reason"], "typing");
+        assert_eq!(r["result"]["recovery"]["nextStep"], "wait");
+        assert!(methods.len() > 1 && methods.iter().all(|m| m == "typingState"), "{methods:?}");
+    }
+    #[test]
+    fn typing_that_starts_after_the_wait_refuses_the_action_outright() {
+        // Not typing when asked; typing by the time the helper has read the window: refused, nothing sent, and not
+        // sent again.
+        let mut methods = Vec::new();
+        let r = execute_typing(request("typeText", json!({"text":"hello","idleWaitMs":60000})), |q| {
+            methods.push(q["method"].as_str().unwrap().to_owned());
+            Ok(if q["method"] == "typingState" { typing_state(false) }
+               else { json!({"ok":false,"error":{"code":"user_active","message":"typing","reason":"typing","secondsSinceKey":"0.30","typingWindowSeconds":"3"}}) })
+        }).unwrap();
+        assert_eq!(methods, ["typingState", "typeText"]);
+        assert_eq!(r["error"]["code"], "user_active");
+        assert_eq!(r["result"]["foregroundGate"]["reason"], "typing");
+        assert_eq!(r["result"]["foregroundGate"]["secondsSinceKey"], 0.3);
+        assert_eq!(r["result"]["recovery"]["nextStep"], "observe");
+        assert_eq!(r["result"]["recovery"]["actionReported"], false);
+    }
+    #[test]
+    fn a_foreground_request_waits_for_idle_not_typing_and_a_typing_refusal_is_not_the_helpers_input() {
+        let clock = std::env::temp_dir().join(format!("shifu-typing-clock-{}", std::process::id()));
+        let _ = std::fs::remove_file(&clock);
+        let gate = foreground::Gate { clock: Some(clock.clone()), ..foreground::test_gate(foreground::Mode::WhenIdle, vec![30.0]) };
+        let mut methods = Vec::new();
+        let r = execute_gated(request("pasteText", json!({"text":"x"})), &gate, |q, _| {
+            methods.push(q["method"].as_str().unwrap().to_owned());
+            Ok(json!({"ok":false,"error":{"code":"user_active","message":"typing","reason":"typing","secondsSinceKey":"0.10"}}))
+        }).unwrap();
+        // The idle gate (10 s without any input) covers typing: no typing question.
+        assert_eq!(methods, ["pasteText"]);
+        assert_eq!(r["result"]["foregroundGate"]["reason"], "typing", "the refusal keeps its own details");
+        assert!(!clock.exists(), "the person's keys were taken for the helper's");
+    }
+    #[test]
+    fn a_read_that_used_up_its_wait_is_not_given_another() {
+        let mut calls = 0;
+        let r = execute(request("getAppState", json!({"waitFor":"Ready","timeoutMs":150})), |_| {
+            calls += 1;
+            std::thread::sleep(Duration::from_millis(200));
+            Ok(snapshot("0 window"))
+        }).unwrap();
+        assert_eq!((r["error"]["code"].as_str(), calls), (Some("postcondition_timeout"), 1));
+        assert!(r["result"]["postcondition"]["elapsedMs"].as_u64().unwrap() >= 200);
     }
     #[test]
     fn helpers_that_cannot_restore_the_desktop_get_no_foreground_request() {
