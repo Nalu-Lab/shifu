@@ -83,7 +83,7 @@ coordinate click carries the capture ID of the screenshot it came from; the ID e
 helper checks that the target window and the region around the point still match the capture (no new window or sheet
 on top). "On top" is decided from the real window stacking order (WindowServer's list), not from the filtered image,
 so a blocked window covering the point is caught even though it is invisible in the screenshot; when the stacking
-cannot be read, the action is refused. On a mismatch it asks for a fresh observation instead of clicking. A drag checks both endpoints before
+cannot be read, the action is refused. On a mismatch it asks for a fresh observation instead of clicking. A coordinate scroll gets the same capture and stacking check as a click. A drag checks both endpoints before
 mouse-down and the destination again before mouse-up. A drag cannot be undone safely (a slider commits while it
 moves, and any release can drop something), so on a mismatch it stops moving, releases where it is, and reports
 `stale_capture` with `effect: "unknown"` and recovery `observe`; it never claims the item went back.
@@ -96,8 +96,9 @@ and MCP request, with revocation checked on each request too. A caller without a
 policy. Until grants ship that is today's behaviour; once they ship (PR D), a caller without a valid token (missing,
 expired or revoked, through the CLI or MCP alike) can only run `guide`, `capabilities`, `doctor`, `stop-all` and ask for a grant:
 no app list, window titles, trees, screenshots or zoom. A child process that loses its token therefore sees nothing.
-The person can choose the old behaviour for tokenless callers (`"tokenless": "full"` in `control.json`, which lives at
-the fixed place below and is set from the desktop app), for agents they run outside Shifu. Refuse input to security and
+There is no compatibility switch: an agent outside Shifu asks for a grant like any other. `shifu computer request`
+makes a fresh token, keeps it for the caller and puts only its hash in the request; the person's approval binds the
+grant to that hash. Asking again never widens an existing grant; it is a new request the person sees. Refuse input to security and
 consent prompts (SecurityAgent, UserNotificationCenter, System Settings privacy panes) the way password managers are
 refused today. Refuse input to Shifu itself (the desktop app and the helper), so an agent cannot press Approve,
 Resume or anything else in Shifu's own windows by element, coordinate or key. A per-task action log: one record per
@@ -151,8 +152,9 @@ good, with some particle effects: enough to be fun to watch, not so many that th
 | D | 3 | Grants: an agent asks, the person approves in the app; tokens; revoke |
 | E | 4 | Watch panel in the desktop app (live activity, record, Stop, approvals), with particles |
 | F | 4 | Agent cursor on screen: a click-through overlay drawn by the helper, with a particle burst where it acts |
+| G | 4 | Pause while the person types: just before dispatch, a screen-changing action aimed at the app the person is typing in (keyboard input in the last few seconds) waits, like the idle gate, and is refused as `user_active` if they keep typing |
 
-A, B and C start together; D after C; E after C (it reads C's files) and gains approvals after D; F after B and C
+A, B and C start together; G after C; D after C; E after C (it reads C's files) and gains approvals after D; F after B and C
 (it reads C's `overlay` setting).
 
 ### Files shared between the relay and the desktop app
@@ -160,16 +162,20 @@ A, B and C start together; D after C; E after C (it reads C's files) and gains a
 Shifu's rule is "files are the interface". All of these live at the fixed place described in the first bullet (never
 `SHIFU_COMPUTER_HOME`), are private to the user, and are written atomically (write a temporary file, then rename).
 
-- `actions/<YYYY-MM-DD>.jsonl`: the relay appends one line per request that changes the screen (and per refusal):
+- `actions/<YYYY-MM-DD>.jsonl` (the one file here that is appended to, not replaced: each line is one `write` with
+  `O_APPEND` under an exclusive `flock` on `actions.lock`, so lines from several relays never mix or get lost): the
+  relay appends one line per request that changes the screen (and per refusal):
   `{"v":1,"id","at","conversation","task","app","bundleId","windowId","kind","summary","ok","verification",
   "point":{"x","y","display"}|null,"before","after","error"}`. `before` and `after` are screenshot file names in
-  `actions/shots/`, or null (always null for refusals and text entry). `summary` is short text for people (`click "Save"`), never typed text: `type-text`
+  `actions/shots/`, or null (always null for refusals and text entry). `verification` and `error` are copied
+  through an allowlist (status, scope, error code); never the expected or read-back values, previews or messages
+  that can quote them. `summary` is short text for people (`click "Save"`), never typed text: `type-text`
   records only the length. Reads are not recorded. Files older than 14 days are deleted by the relay.
 - `control.json`, `grants/`, `grant-requests/` and `actions/` live at one fixed place, `~/.shifu/computer/` under the user's home
   directory as the system reports it (not `$HOME`, not `SHIFU_COMPUTER_HOME`), so every relay driving the real Mac
   sees the same Stop and policy and writes to the one record the panel reads, whatever computer home its caller chose.
   Only test builds may point them elsewhere.
-- `control.json`: `{"v":1,"stopped":false,"stoppedAt":null,"stopGeneration":0,"overlay":true,"tokenless":"none"}`. Written by the desktop app or by
+- `control.json`: `{"v":1,"stopped":false,"stoppedAt":null,"stopGeneration":0,"overlay":true}`. Written by the desktop app or by
   `shifu computer stop-all` / `resume`. While `stopped` is true, the relay refuses every request that changes the
   screen with `computer_stopped`, and every read that would touch the foreground (`--restore-window`,
   `--foreground-fallback`); plain background reads still work. The check runs just before dispatch, after any idle
@@ -267,3 +273,13 @@ Fifth independent review (fresh Codex session) of `9383599`: 3 blocking, 1 non-b
 | An app launched after the exclusion filter is built can appear | Granted callers get include-only captures (and zoom) |
 | `press-key` and paste hotkeys enter text too | Counted as text entry: no images, keys not named |
 | The opening paragraph still named `SHIFU_COMPUTER_HOME` (non-blocking) | Fixed |
+
+Sixth independent review (fresh Codex session) of `9dab6d3`: 3 blocking, 2 non-blocking.
+
+| Finding | Resolution |
+|---|---|
+| `verification` can carry the typed value into the record | Allowlist of status, scope and error code only |
+| `"tokenless": "full"` lets a restricted task drop its token | Removed; outside agents ask for a grant bound to a token they generate |
+| Coordinate scrolls skip the capture check | Same check as clicks |
+| Concurrent appends (non-blocking) | `O_APPEND` under `flock` on `actions.lock` |
+| Nobody owned "pause while the person types" (non-blocking) | New PR G |
