@@ -199,8 +199,12 @@ impl Drop for ControlLock {
 pub fn write_control(home: &Path, stopped: Option<bool>, overlay: Option<bool>, now: SystemTime) -> Result<Map<String, Value>, String> {
     fs::create_dir_all(home).map_err(|e| format!("{}: {e}", home.display()))?;
     let _lock = ControlLock::take(home)?;
-    // A file that cannot be read is replaced: Stop must work whatever state the switch was left in.
-    let (mut control, _) = read_control(home);
+    // A file that cannot be read is replaced by Stop, which must work whatever state the switch was left in. Anything
+    // else leaves it alone: writing the defaults back would resume computer use without anyone asking.
+    let (mut control, unreadable) = read_control(home);
+    if let Some(error) = unreadable && stopped != Some(true) {
+        return Err(error);
+    }
     control.insert("v".into(), json!(1));
     if let Some(stopped) = stopped {
         let was = control.get("stopped").and_then(Value::as_bool).unwrap_or(false);
@@ -227,7 +231,11 @@ pub fn write_control(home: &Path, stopped: Option<bool>, overlay: Option<bool>, 
 /// Returns how many it revoked; a file it cannot read or write is reported and the others are still done.
 pub fn revoke_grants(home: &Path, now: SystemTime) -> (usize, Vec<String>) {
     let dir = home.join("grants");
-    let Ok(entries) = fs::read_dir(&dir) else { return (0, Vec::new()) };
+    let entries = match fs::read_dir(&dir) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return (0, Vec::new()),
+        Err(e) => return (0, vec![format!("{}: {e}", dir.display())]),
+    };
     let (mut revoked, mut errors) = (0, Vec::new());
     for entry in entries.flatten() {
         let path = entry.path();
@@ -375,12 +383,15 @@ pub fn spawn_watcher(app: AppHandle) {
 }
 
 /// Stops every agent's computer use: the switch first (the relay refuses from its next request on), then the grants.
+/// A grant that could not be taken back is an error, with Stop still on, so the panel never claims they all were.
 fn stop_all(home: &Path) -> Result<(), String> {
     let now = SystemTime::now();
     write_control(home, Some(true), None, now)?;
     let (_, errors) = revoke_grants(home, now);
-    for e in errors { eprintln!("shifu-app: revoke grant: {e}"); }
-    Ok(())
+    if errors.is_empty() { return Ok(()); }
+    for e in &errors { eprintln!("shifu-app: revoke grant: {e}"); }
+    Err(shifu::trf!("已停止，但有 {} 份批准没能收回，恢复前请检查：{}", "Stopped, but {} permissions could not be withdrawn; check them before resuming: {}",
+        errors.len(), errors.join("; ")))
 }
 
 /// Control-Option-Command-period, from anywhere: the same as the panel's Stop. Registering it can fail (another app
@@ -393,13 +404,13 @@ pub fn register_hotkey(app: &tauri::App) {
             let shortcut = Shortcut::new(Some(Modifiers::CONTROL | Modifiers::ALT | Modifiers::SUPER), Code::Period);
             app.global_shortcut().on_shortcut(shortcut, |app, _, event| {
                 if event.state() != ShortcutState::Pressed { return; }
-                match stop_all(&home()) {
-                    Ok(()) => {
-                        let _ = app.emit("computer-stopped", "hotkey");
-                        push(app);
-                    }
-                    Err(e) => eprintln!("shifu-app: stop computer use: {e}"),
+                let result = stop_all(&home());
+                if let Err(e) = &result { eprintln!("shifu-app: stop computer use: {e}"); }
+                // Stopped even when a grant could not be taken back: show it.
+                if read_control(&home()).0.get("stopped").and_then(Value::as_bool) == Some(true) {
+                    let _ = app.emit("computer-stopped", result.err().unwrap_or_default());
                 }
+                push(app);
             }).map_err(|e| e.to_string())
         });
     let state = match result {
@@ -591,12 +602,41 @@ mod tests {
     }
 
     #[test]
+    fn only_stop_replaces_a_switch_it_cannot_read() {
+        let home = Home::new("unreadable");
+        home.write("control.json", "{\"v\":1,\"stopped\":tr");
+        // The overlay switch, or a Resume, would write the defaults back (not stopped): refused, file untouched.
+        assert!(write_control(&home.0, None, Some(false), SystemTime::now()).is_err());
+        assert!(write_control(&home.0, Some(false), None, SystemTime::now()).is_err());
+        assert_eq!(fs::read_to_string(home.0.join("control.json")).unwrap(), "{\"v\":1,\"stopped\":tr");
+        write_control(&home.0, Some(true), None, SystemTime::now()).unwrap();
+        assert_eq!(read_control(&home.0).0["stopped"], json!(true));
+    }
+
+    #[test]
+    fn a_grant_that_cannot_be_taken_back_is_an_error_and_stop_stays_on() {
+        let home = Home::new("stuck-grant");
+        home.write("grants/claude-1.json", r#"{"v":1,"conversation":"claude-1","revokedAt":null}"#);
+        home.write("grants/broken.json", "{");
+        let error = stop_all(&home.0).unwrap_err();
+        assert!(error.contains("broken.json"), "{error}");
+        assert_eq!(read_control(&home.0).0["stopped"], json!(true));
+        // The others were still taken back.
+        let grant: Value = serde_json::from_str(&fs::read_to_string(home.0.join("grants/claude-1.json")).unwrap()).unwrap();
+        assert!(grant["revokedAt"].is_string());
+        // A grants folder that cannot be listed is not an empty one.
+        let unlisted = Home::new("unlisted");
+        fs::write(unlisted.0.join("grants"), "not a folder").unwrap();
+        assert_eq!(revoke_grants(&unlisted.0, SystemTime::now()).1.len(), 1);
+    }
+
+    #[test]
     fn stop_revokes_every_grant_for_good() {
         let home = Home::new("grants");
         home.write("grants/claude-1.json", r#"{"v":1,"conversation":"claude-1","apps":["com.apple.TextEdit"],"revokedAt":null}"#);
         home.write("grants/codex-2.json", r#"{"v":1,"conversation":"codex-2","revokedAt":"2026-12-01T00:00:00Z"}"#);
-        home.write("grants/bad.json", "nope");
         stop_all(&home.0).unwrap();
+        home.write("grants/bad.json", "nope");
         let read = |name: &str| serde_json::from_str::<Value>(&fs::read_to_string(home.0.join("grants").join(name)).unwrap()).unwrap();
         assert!(read("claude-1.json")["revokedAt"].is_string());
         assert_eq!(read("claude-1.json")["apps"], json!(["com.apple.TextEdit"]));

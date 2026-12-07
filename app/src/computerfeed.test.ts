@@ -25,10 +25,17 @@ describe("the action record", () => {
     const byId = Object.fromEntries(toActions(lines).actions.map((a) => [a.id, a]));
     expect(byId.a1.outcome).toBe("verified");
     expect(byId.a2).toMatchObject({ outcome: "done", verification: "unverified" });
-    expect(byId.b1).toMatchObject({ outcome: "refused", error: "blocked_app" });
+    expect(byId.b1).toMatchObject({ outcome: "refused", error: "app_blocked" });
     expect(byId.a3).toMatchObject({ outcome: "refused", error: "computer_stopped" });
     expect(byId.c1).toMatchObject({ outcome: "failed", error: "timeout", before: "c1-before.png", after: null });
     expect(byId.b2).toMatchObject({ outcome: "verified", before: "b2-before.png", after: "b2-after.png" });
+  });
+
+  it("knows the relay's refusals from its failures", () => {
+    const refusal = (code: string) => toAction({ v: 1, conversation: "c", at: 1, ok: false, error: { code } })!.outcome;
+    for (const code of ["computer_stopped", "app_blocked", "security_prompt_protected", "secure_field_protected", "shifu_protected",
+      "user_active", "foreground_disabled"]) expect(refusal(code), code).toBe("refused");
+    for (const code of ["timeout", "verification_failed", "transport_error", "permission_denied", "unknown"]) expect(refusal(code), code).toBe("failed");
   });
 
   it("keeps only plain screenshot names", () => {
@@ -44,6 +51,9 @@ describe("the action record", () => {
     expect(parseTime(1796637600000)).toBe(1796637600000);
     expect(parseTime("1796637600")).toBe(1796637600000);
     expect([parseTime(null), parseTime(""), parseTime(-5), parseTime("soon")]).toEqual([null, null, null, null]);
+    // Past what a Date holds: not a time, and the line is dropped rather than breaking the panel.
+    expect(parseTime(1e20)).toBeNull();
+    expect(toActions([{ v: 1, conversation: "c", at: 1e20 }, { v: 1, conversation: "c", at: 1 }])).toMatchObject({ dropped: 1 });
   });
 
   it("keeps the last line of a repeated id", () => {

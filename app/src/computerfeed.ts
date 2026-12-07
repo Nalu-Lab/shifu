@@ -51,8 +51,14 @@ export interface WatchSnapshot {
 const text = (v: unknown): string | null => (typeof v === "string" && v.trim() ? v.trim() : null);
 
 /** A time as the record may write it: an ISO 8601 string, or a number of seconds or milliseconds. */
+/** The latest time a JavaScript Date can hold; anything later is not a time. */
+const MAX_TIME = 8.64e15;
+
 export function parseTime(v: unknown): number | null {
-  if (typeof v === "number" && Number.isFinite(v) && v > 0) return v < 1e11 ? v * 1000 : v;
+  if (typeof v === "number" && Number.isFinite(v) && v > 0) {
+    const ms = v < 1e11 ? v * 1000 : v;
+    return ms <= MAX_TIME ? ms : null;
+  }
   if (typeof v === "string" && v.trim()) {
     const n = Number(v);
     if (Number.isFinite(n) && /^\d+(\.\d+)?$/.test(v.trim())) return parseTime(n);
@@ -72,8 +78,10 @@ function errorText(v: unknown): string | null {
   return null;
 }
 
-/** Refused before it reached the screen: Stop, a blocked app (password managers, security prompts), no grant. */
-const REFUSAL = /computer_stopped|refus|blocked|denied|not_granted|grant|forbidden|not_allowed/i;
+/** Refused before it reached the screen, by the relay's codes (PR C): Stop (`computer_stopped`), a blocked app
+ *  (`app_blocked`), a protected prompt, field or Shifu window (`*_protected`), the person at the keyboard
+ *  (`user_active`), no foreground (`foreground_disabled`); and no grant (PR D). */
+const REFUSAL = /computer_stopped|_protected$|blocked|user_active|foreground_disabled|refus|grant|forbidden|not_allowed/i;
 
 function outcomeOf(raw: Record<string, unknown>, ok: boolean, verification: string | null, error: string | null): Outcome {
   if (raw.refused === true || raw.kind === "refusal" || raw.kind === "refused" || (!ok && error && REFUSAL.test(error))) return "refused";

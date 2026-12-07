@@ -126,9 +126,11 @@ export class ComputerWatch {
   async start(): Promise<void> {
     await listen<WatchSnapshot>("computer", ({ payload }) => this.apply(payload));
     // The hotkey stopped everything from another app: show it the way the button does.
-    await listen<string>("computer-stopped", () => {
+    await listen<string>("computer-stopped", ({ payload }) => {
       this.resumed = false;
       this.playStop();
+      // Stopped, but a permission could not be taken back: the person should know before resuming.
+      if (payload) this.hooks.report(payload);
     });
     this.apply(await computerWatchGet());
   }
@@ -520,6 +522,8 @@ export class ComputerWatch {
       this.busy = false;
       this.render();
       this.hooks.report(error);
+      // A Stop whose permissions were not all taken back is still a Stop: show the switch as it is now.
+      void computerWatchGet().then((snapshot) => this.apply(snapshot)).catch(() => {});
     }
   }
 

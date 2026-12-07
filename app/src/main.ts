@@ -1127,7 +1127,10 @@ async function main() {
     else if (payload === "split-down") split("below");
     else if (payload === "split-right") split("right");
     else if (payload === "sidebar") sideToggle.click();
-    else if (payload === "computer-watch") watch.open();
+    else if (payload === "computer-watch") {
+      hideProgress();
+      watch.open();
+    }
     else if (payload === "font-bigger") stepTerminal(1);
     else if (payload === "font-smaller") stepTerminal(-1);
     else if (payload === "font-default") stepTerminal(0);
