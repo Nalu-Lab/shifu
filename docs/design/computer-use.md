@@ -79,7 +79,9 @@ ScreenCaptureKit filter that leaves out blocked apps (password managers today, a
 phase 3), and it is refused when that exclusion cannot be guaranteed; window metadata follows the same rule. A
 coordinate click carries the capture ID of the screenshot it came from; the ID expires, and just before dispatch the
 helper checks that the target window and the region around the point still match the capture (no new window or sheet
-on top). On a mismatch it asks for a fresh observation instead of clicking. A drag checks both endpoints before
+on top). "On top" is decided from the real window stacking order (WindowServer's list), not from the filtered image,
+so a blocked window covering the point is caught even though it is invisible in the screenshot; when the stacking
+cannot be read, the action is refused. On a mismatch it asks for a fresh observation instead of clicking. A drag checks both endpoints before
 mouse-down and the destination again before mouse-up. A drag cannot be undone safely (a slider commits while it
 moves, and any release can drop something), so on a mismatch it stops moving, releases where it is, and reports
 `stale_capture` with `effect: "unknown"` and recovery `observe`; it never claims the item went back.
@@ -90,10 +92,10 @@ the session name, which the caller chooses (`SHIFU_ID` or `--session`). It is bo
 pick: a grant token Shifu hands to the conversation's process when it launches it, checked by the relay on every CLI
 and MCP request, with revocation checked on each request too. A caller without a token gets the person's default
 policy. Until grants ship that is today's behaviour; once they ship (PR D), a caller without a valid token (missing,
-expired or revoked, through the CLI or MCP alike) can only run `guide`, `capabilities`, `doctor` and ask for a grant:
+expired or revoked, through the CLI or MCP alike) can only run `guide`, `capabilities`, `doctor`, `stop-all` and ask for a grant:
 no app list, window titles, trees, screenshots or zoom. A child process that loses its token therefore sees nothing.
-The person can choose the old behaviour for tokenless callers (`"computer_tokenless": "full"` in settings.json), for
-agents they run outside Shifu. Refuse input to security and
+The person can choose the old behaviour for tokenless callers (`"tokenless": "full"` in `control.json`, which lives at
+the fixed place below and is set from the desktop app), for agents they run outside Shifu. Refuse input to security and
 consent prompts (SecurityAgent, UserNotificationCenter, System Settings privacy panes) the way password managers are
 refused today. Refuse input to Shifu itself (the desktop app and the helper), so an agent cannot press Approve,
 Resume or anything else in Shifu's own windows by element, coordinate or key. A per-task action log: one record per
@@ -160,15 +162,17 @@ Shifu's rule is "files are the interface". All of these live in the computer hom
   "point":{"x","y","display"}|null,"before","after","error"}`. `before` and `after` are screenshot file names in
   `actions/shots/`, or null (always null for refusals and text entry). `summary` is short text for people (`click "Save"`), never typed text: `type-text`
   records only the length. Reads are not recorded. Files older than 14 days are deleted by the relay.
-- `control.json` and `grants/` live at one fixed place, `~/.shifu/computer/` under the user's home directory as the
-  system reports it (not `$HOME`, not `SHIFU_COMPUTER_HOME`), so every relay driving the real Mac sees the same Stop,
-  whatever computer home its caller chose. Only test builds may point them elsewhere. `actions/` follows the computer
-  home, as screenshots do today.
-- `control.json`: `{"v":1,"stopped":false,"stoppedAt":null,"overlay":true}`. Written by the desktop app or by
+- `control.json`, `grants/` and `actions/` live at one fixed place, `~/.shifu/computer/` under the user's home
+  directory as the system reports it (not `$HOME`, not `SHIFU_COMPUTER_HOME`), so every relay driving the real Mac
+  sees the same Stop and policy and writes to the one record the panel reads, whatever computer home its caller chose.
+  Only test builds may point them elsewhere.
+- `control.json`: `{"v":1,"stopped":false,"stoppedAt":null,"stopGeneration":0,"overlay":true,"tokenless":"none"}`. Written by the desktop app or by
   `shifu computer stop-all` / `resume`. While `stopped` is true, the relay refuses every request that changes the
   screen with `computer_stopped`, and every read that would touch the foreground (`--restore-window`,
   `--foreground-fallback`); plain background reads still work. The check runs just before dispatch, after any idle
-  wait, so a request queued before Stop is refused too. Stop also revokes every grant for good (`revokedAt` is set);
+  wait, so a request queued before Stop is refused too. Every Stop increases `stopGeneration`; a request notes the
+  generation when it arrives and is refused at dispatch if the generation has changed, so Stop then Resume during
+  its wait still cancels it. Stop also revokes every grant for good (`revokedAt` is set);
   Resume does not bring grants back, so each task asks again. Anyone may stop. Only the person resumes: the button in
   the desktop app, or `shifu computer resume`, which asks macOS to confirm the owner (as `shifu sign` does).
   `overlay` turns the agent cursor (PR F) on or off.
@@ -224,3 +228,13 @@ Second independent review (fresh Codex session) of `3926e16`: 5 blocking, 1 non-
 | Releasing a drag at its start can still change things | Phase 2: stop, release in place, report `effect: unknown` |
 | Record screenshots can leak refused windows or typed text | No images for refusals or text entry; only images the caller already received |
 | F also needs C's `overlay` (non-blocking) | Dependency added |
+
+Third independent review (fresh Codex session) of `7cd417f`: 4 blocking, 1 non-blocking.
+
+| Finding | Resolution |
+|---|---|
+| Tokenless opt-in in a caller-chosen settings file | Moved to `control.json` at the fixed place |
+| A blocked window over the target is invisible in a filtered image | Phase 2: cover check uses the real stacking order; refused when unreadable |
+| Stop then Resume during an idle wait | `stopGeneration` in `control.json`; a request from an earlier generation is refused |
+| Records from another computer home miss the panel | `actions/` moved to the fixed place too |
+| `stop-all` missing from the tokenless list (non-blocking) | Added |
