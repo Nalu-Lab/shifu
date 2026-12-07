@@ -15,6 +15,7 @@ import { pinItem, unreadItem } from "./marks";
 import { bindSidebarReorder } from "./sidebarreorder";
 import { agentMemory } from "./memory";
 import { RoleSaves } from "./roles";
+import { showRecord } from "./record";
 import {
   isOwnedDir,
   type OwnedDirs,
@@ -419,6 +420,7 @@ function draggedAgent(e: DragEvent): string | null {
 
 /** A task with one agent uses its agent's row. A task with several agents can disclose them underneath. */
 const GRIP_ICON = '<svg width="10" height="14" viewBox="0 0 10 14" fill="currentColor" aria-hidden="true"><circle cx="3" cy="3" r="1"/><circle cx="7" cy="3" r="1"/><circle cx="3" cy="7" r="1"/><circle cx="7" cy="7" r="1"/><circle cx="3" cy="11" r="1"/><circle cx="7" cy="11" r="1"/></svg>';
+const RECORD_ICON = '<svg width="12" height="12" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.2" stroke-linecap="round" aria-hidden="true"><path d="M2 3h8M2 6h8M2 9h5"/></svg>';
 const PIN_ICON = '<svg width="10" height="14" viewBox="0 0 10 14" fill="none" stroke="currentColor" stroke-width="1.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 1.5h4M3.5 1.5v4L2 8h6L6.5 5.5v-4M5 8v4.5"/></svg>';
 
 class TaskView {
@@ -443,6 +445,8 @@ class TaskView {
   private readonly receiptButtons = new Map<string, HTMLButtonElement>();
   private readonly grip = el("button", "task-reorder-handle");
   private readonly disclosure = el("button", "task-disclosure");
+  /** Opens the task's record (#359); shown while the row is hovered or focused. */
+  private readonly recordButton = el("button", "task-record-button");
   private readonly rows = new Map<string, Row>();
   private readonly solo = new Map<string, Row>();
   /** What its conversations have held, while they are folded away; unfolded, each row carries its own. */
@@ -467,7 +471,14 @@ class TaskView {
       render();
     });
     this.disclosure.addEventListener("dblclick", (e) => e.stopPropagation());
-    this.head.append(this.dot, this.nameBox, this.held.element, this.disclosure);
+    this.recordButton.type = "button";
+    this.recordButton.innerHTML = RECORD_ICON;
+    this.recordButton.addEventListener("click", (e) => {
+      e.stopPropagation();
+      showRecord(this.recordButton, this.task.id, taskLabel(this.task, getAgents()));
+    });
+    this.recordButton.addEventListener("dblclick", (e) => e.stopPropagation());
+    this.head.append(this.dot, this.nameBox, this.held.element, this.recordButton, this.disclosure);
     this.progressBox.append(this.progressLabel, this.progressDetail, this.receiptActions);
     this.foldBox.append(this.foldMark, this.foldText, this.foldCounts);
     this.element.append(this.head, this.foldBox, this.soloBox, this.grip, this.progressBox, this.agentBox);
@@ -561,6 +572,12 @@ class TaskView {
       { label: tr("重命名", "Rename"), run: () => this.startEdit(this.currentNameElement()) },
       ...(mine.length === 1 ? unreadItem(mine[0]) : []),
       ...pinItem(id),
+      {
+        label: tr("查看记录", "Show Record"),
+        hint: tr("各对话互相交代、提问、回答和签字的记录", "What its conversations told, asked, answered and signed"),
+        // Anchored to the task's own line, so a click on one of its conversations still closes it.
+        run: () => showRecord(this.head.hidden ? this.soloBox : this.head, id, taskLabel(this.task, getAgents())),
+      },
       { label: tr("在 Finder 中显示", "Show in Finder"), run: () => this.actions.revealPath(this.task.project) },
       {
         label: tr("删除任务", "Delete Task"),
@@ -703,6 +720,11 @@ class TaskView {
       ? tr(`收起「${label}」的会话`, `Collapse "${label}" conversations`)
       : tr(`展开「${label}」的会话`, `Expand "${label}" conversations`);
     this.disclosure.title = disclosureLabel;
+    const recordLabel = tr(`「${label}」的记录`, `Record of "${label}"`);
+    if (this.recordButton.title !== recordLabel) {
+      this.recordButton.title = recordLabel;
+      this.recordButton.setAttribute("aria-label", recordLabel);
+    }
     this.disclosure.setAttribute("aria-label", disclosureLabel);
     this.agentBox.hidden = !expanded;
     const open = expanded ? leadFirst(task, agents, order) : [];

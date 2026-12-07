@@ -33,6 +33,7 @@ pub mod supervision;
 pub mod stepfun;
 pub mod subprocess;
 pub mod qwen;
+pub mod record;
 pub mod tabs;
 pub mod tmux;
 pub mod topic;

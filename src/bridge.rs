@@ -490,11 +490,18 @@ pub fn cmd_tell(args: &[String]) -> Res<()> {
     let text = rest[1..].join(" ");
     let rows = rows();
     let row = resolve(&rows, target)?;
+    // Who sends it (#359): the calling conversation, else what --from says. The text names the sender too, so a
+    // message from another conversation never arrives as if the person had typed it.
+    // Only a conversation of this Shifu counts: SHIFU_ID can be inherited from elsewhere (a test, another home).
+    let caller = std::env::var("SHIFU_ID").ok().filter(|n| *n != row.name && rows.iter().any(|r| r.name == *n));
+    let sender = caller.clone().or_else(|| from.clone());
+    // A message with a fixed --id keeps its text as given: re-sending that id must match what was queued before.
+    let from = if id.is_some() { from } else { from.or(caller) };
     if queued {
         let mut agent = agent::load(&row.name)?.ok_or("conversation disappeared")?;
         agent.status = row.status;
         let id = id.unwrap_or_else(|| format!("{}-{}", std::process::id(), std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_nanos()));
-        let input = crate::inbox::enqueue(&shifu_home(), &agent, &id, &message(from.as_deref(), &text), expires_at, stop_file.as_deref())?;
+        let input = crate::inbox::enqueue_from(&shifu_home(), &agent, &id, &message(from.as_deref(), &text), sender.as_deref(), expires_at, stop_file.as_deref())?;
         return print_input_receipt(&input);
     }
     if id.is_some() || expires_at.is_some() || stop_file.is_some() { return Err("--id, --expires-at and --stop-file require --queue".into()); }
@@ -502,7 +509,7 @@ pub fn cmd_tell(args: &[String]) -> Res<()> {
     if queue_takes(&row.kind) && has_session {
         // Through the queue: it waits for an empty input box and checks the text before pressing Enter.
         // A Codex that has never been prompted has no session to check receipts against; it keeps the direct send.
-        let input = enqueue_to(row, &message(from.as_deref(), &text))?;
+        let input = enqueue_to(row, &message(from.as_deref(), &text), sender.as_deref())?;
         println!("{}", delivery_report(row, &awaited(row, &input, 20)));
         return Ok(());
     }
@@ -524,10 +531,10 @@ fn new_id(prefix: &str) -> String {
     format!("{prefix}-{}-{nanos}", std::process::id())
 }
 
-fn enqueue_to(row: &Row, text: &str) -> Res<crate::inbox::Input> {
+fn enqueue_to(row: &Row, text: &str, from: Option<&str>) -> Res<crate::inbox::Input> {
     let mut agent = agent::load(&row.name)?.ok_or("conversation disappeared")?;
     agent.status = row.status;
-    crate::inbox::enqueue(&shifu_home(), &agent, &new_id("tell"), text, None, None)
+    crate::inbox::enqueue_from(&shifu_home(), &agent, &new_id("tell"), text, from, None, None)
 }
 
 /// The desktop app sends queued messages; wait a little for it so the sender learns whether it went in.
@@ -587,6 +594,9 @@ struct Ask {
     /// The asking conversation, when the question came from inside Shifu.
     asker: Option<String>,
     asker_title: String,
+    /// The asked conversation's name (#359); older records have only its title.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    target: Option<String>,
     target_title: String,
     /// The start of the question, so a late answer says what it answers.
     #[serde(default)]
@@ -638,7 +648,8 @@ pub fn cmd_ask(args: &[String]) -> Res<()> {
     let question = rest[1..].join(" ");
     let rows = rows();
     let row = resolve(&rows, target)?;
-    let asker = std::env::var("SHIFU_ID").ok().filter(|n| !n.is_empty());
+    // As in `tell`: only a conversation of this Shifu is an asker.
+    let asker = std::env::var("SHIFU_ID").ok().filter(|n| rows.iter().any(|r| r.name == *n));
     if asker.as_deref() == Some(row.name.as_str()) {
         return Err(crate::lang::tr("不能问自己", "cannot ask yourself").into());
     }
@@ -656,7 +667,7 @@ pub fn cmd_ask(args: &[String]) -> Res<()> {
     let waiting = std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(reply.with_extension("wait"))
         .map_err(|e| e.to_string())?;
     waiting.lock().map_err(|e| e.to_string())?;
-    let ask = Ask { id: id.clone(), asker, asker_title: asker_title.clone(), target_title: row.title.clone(),
+    let ask = Ask { id: id.clone(), asker, asker_title: asker_title.clone(), target: Some(row.name.clone()), target_title: row.title.clone(),
         question: question.chars().take(80).collect(), pid: std::process::id() };
     crate::app_session::write_atomic(&record, &serde_json::to_string(&ask).map_err(|e| e.to_string())?)?;
     let text = question_text(&asker_title, &id, &question);
@@ -664,7 +675,7 @@ pub fn cmd_ask(args: &[String]) -> Res<()> {
         // Nothing confirms a direct send; the answer comes back through `shifu reply` all the same.
         send(&Tmux::from_env(), pane, &text)?;
     } else {
-        let sent = await_delivery(&enqueue_to(row, &text)?, wait.min(20));
+        let sent = await_delivery(&enqueue_to(row, &text, ask.asker.as_deref())?, wait.min(20));
         if matches!(sent.phase, crate::inbox::Phase::Cancelled | crate::inbox::Phase::Unknown) {
             println!("{}", delivery_report(row, &sent));
             return Ok(());
@@ -733,7 +744,8 @@ fn hand_on_unprinted(ask: &Ask, answer: &str, reply: &Path, error: std::io::Erro
         // This conversation is the one running `shifu ask`, so its input box is not free to paste into.
         return Err(saved);
     }
-    let input = enqueue_to(row, &late_answer(ask, answer, reply)).map_err(|e| format!("{saved}; {e}"))?;
+    // An answer is in the record from its reply file (`record`), so its delivery names no sender.
+    let input = enqueue_to(row, &late_answer(ask, answer, reply), None).map_err(|e| format!("{saved}; {e}"))?;
     Err(crate::trf!("答复没能输出（{error}），已排队送进这个对话（编号 {}）", "Could not print the answer ({error}); it is queued into this conversation (id {})", input.id))
 }
 
@@ -811,7 +823,7 @@ pub fn cmd_reply(args: &[String]) -> Res<()> {
         println!("{}", late_answer_direct(row, &text, &reply)?);
         return Ok(());
     }
-    let input = enqueue_to(row, &text)?;
+    let input = enqueue_to(row, &text, None)?;
     println!("{}", delivery_report(row, &awaited(row, &input, 20)));
     Ok(())
 }
