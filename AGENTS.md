@@ -1,20 +1,26 @@
 # Rules for agents working on Shifu
 
-Read [CONTRIBUTING.md](CONTRIBUTING.md) before you change anything; it is the full text. These are the rules that
-have been broken before:
+[CONTRIBUTING.md](CONTRIBUTING.md) has the details and the reasons. These are the rules that have been broken before:
 
 1. **Work starts from an issue you have claimed** (label `in progress`, comment `Taking this: <session> on <Mac>`).
-   One branch and one pull request per issue, with `Closes #<issue>` in its description.
-2. **Nothing merges without an independent review of the current head commit.** The review is posted on the pull
-   request by a session or agent that did not write the change, and ends with `Verdict: ready to merge`. Then, with
-   the four CI checks green, merge exactly that commit: `gh pr merge <n> --squash --match-head-commit <sha>`.
-   Never `--auto`, never `gh pr update-branch`, and never your own unreviewed pull request.
+   One branch and one pull request per issue, with `Closes #<issue>` in its description. The one exception: a change
+   Eddie asked for directly needs no issue, and its pull request says that he asked.
+2. **Nothing merges without an independent review of the current head commit.** The reviewer did not write the
+   change: it is a reviewer session Eddie has named, or a fresh agent that is given the pull request and its diff and
+   not the author's conclusions (a fork of the author, or an agent briefed with the author's verdict, does not count).
+   The review is posted on the pull request, says which head commit it read and who reviewed, and ends with
+   `Verdict: ready to merge`. Then, with the four CI checks green, merge exactly that commit:
+   `gh pr merge <n> --squash --match-head-commit <sha>`. Never `--auto`, never `gh pr update-branch`, and never an
+   unreviewed pull request, yours or anyone else's.
 3. **Tags, draft releases and publishing happen only when Eddie says so**, under a release claim on the release pull
-   request. Do not push a `remote-v*` tag or create a release for any other reason, test builds included.
+   request. Do not push a `remote-v*` tag or create a release for any other reason, test builds included. Never
+   approve or bypass a deployment that waits for Eddie (the `update-feed` environment), though the shared GitHub
+   account would let you.
 4. **Every bug gets a priority label, P0 to P3**, as CONTRIBUTING.md section 6 defines them. Only P0 and P1 are fixed
-   right away. A finding from reading code is P3 until someone has seen it happen. A reviewer's non-blocking note is
-   not a new issue.
+   right away. A finding from reading code is P3 until someone has seen it happen, unless it is a security hole or a
+   way to lose data. A reviewer's non-blocking note is not a new issue unless it is P0 or P1.
 5. **Tests never touch the Shifu that is running on the machine**: use a temporary `SHIFU_HOME` and a private tmux
    socket, with `SHIFU_SOCKET`, `TMUX`, `TMUX_PANE` and `SHIFU_ID` unset. Never stop, restart or pair the relay.
 6. If `git config --get shifu.rules` names a file, read and follow it as well: it holds working rules that are not
-   committed to this public repository.
+   committed to this public repository. `shifu workspace create` no longer writes pointers to it here, because this
+   file and `CLAUDE.md` already exist.

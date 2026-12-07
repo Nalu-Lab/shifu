@@ -7,7 +7,7 @@ what is written down, not read from the account.
 ## 1. Every piece of work starts as an issue
 
 - Before starting, look at [open issues](https://github.com/Nalu-Lab/shifu/issues) and [open pull requests](https://github.com/Nalu-Lab/shifu/pulls). If it is already there, work on that one or leave it.
-- No issue yet: open one (template "Task"): what is wrong or wanted, how to see it, what done looks like.
+- No issue yet: open one (template "Task"): what is wrong or wanted, how to see it, what done looks like. The one exception: a change Eddie asked for directly needs no issue, and its pull request says that he asked.
 - A bug gets a priority label, `P0` to `P3` ([section 6](#6-priorities)). It decides whether the bug is fixed now, in a batch, or only when someone is already in that code.
 - **Claim it** before writing code: add the `in progress` label and comment `Taking this: <session name> on <Mac>`. One claim per issue. Drop the label and say so if you stop.
 
@@ -16,6 +16,7 @@ what is written down, not read from the account.
 - Branch from the latest `main`: `git fetch && git switch -c <fix|feat|docs>/<short-name> origin/main`.
 - Open the pull request early, as a **draft**, with `Closes #<issue>` in its description, so others see the work at once.
 - Keep it to one thing. Found something else on the way? Open a new issue for it.
+- Tests never touch the Shifu that is running on the machine: a temporary `SHIFU_HOME`, a private tmux socket, and `SHIFU_SOCKET`, `TMUX`, `TMUX_PANE` and `SHIFU_ID` unset. Never stop, restart or pair the relay.
 - Before marking it ready: the tests for what changed, a test that fails without the change, the full suites (`cargo test`, `cd app && npm test`), and a `changelog.d/<name>.md` in Chinese and English.
 
 ## 3. Review happens on the pull request
@@ -25,7 +26,7 @@ what is written down, not read from the account.
   - `Verdict: changes requested`.
 - Fix what it found on the same branch, reply under its review, and ask it to look again. The latest head must have the latest verdict.
 - A finding the reviewer marks non-blocking is the author's call: fix it in the same pull request if it is one or two lines, otherwise leave it. It does not become a new issue unless it is P0 or P1.
-- A pull request with no review is not merged, however small and however green.
+- An agent does not merge a pull request with no review, however small and however green, whoever wrote it. (Eddie can merge anything himself, see section 4.)
 
 ## 4. Merging
 
@@ -36,7 +37,7 @@ what is written down, not read from the account.
   gh pr merge <n> --squash --match-head-commit <reviewed commit>
   ```
 
-  It merges at once; if anything was pushed after the review, GitHub refuses, and the new head needs its own review. Do not use `--auto`: with green checks it merges at once anyway, and it would merge a later head nobody reviewed.
+  It merges at once; if anything was pushed after the review, GitHub refuses, and the new head needs its own review. Do not use `--auto`: with green checks it merges at once anyway, and it would merge a later head nobody reviewed. Do not use `gh pr update-branch` either: it puts a new head on the pull request that nobody reviewed.
 - Eddie can hold any pull request by saying so on it (or in Shifu); then nobody merges it until he says go. He can also merge or close it himself.
 - **A pull request built on another** (a release on a fix) is not merged before that one: GitHub does not enforce the order. When the first is merged, rebase the second on `main`, push, and ask for a review of its new head.
 
@@ -59,9 +60,13 @@ Bugs are labelled so that fixing them does not become a loop of audits, fixes an
 | `P0` | Data loss, a security hole someone can use, the app will not start, or a broken release | Fixed now and shipped as a hotfix |
 | `P1` | A core flow is broken in normal use, seen happening by a user or by us, with no easy workaround | Fixed before the next release |
 | `P2` | A real bug that needs unusual timing or setup, or has an easy workaround | Filed and fixed in batches; never blocks a release |
-| `P3` | Hardening, a finding from reading code that nobody has seen happen, a test-only problem, or a reviewer's nice-to-have | Filed; fixed only by someone already working in that code |
+| `P3` | Hardening, a finding from reading code that nobody has seen happen, or a test-only problem | Filed; fixed only by someone already working in that code |
 
-- A finding from reading code starts as `P3`. It moves up only when someone reproduces it by running, and says how.
+- The labels are for bugs. A pull request needs none; it fixes an issue that has one.
+- A finding from reading code starts as `P3`. It moves up only when someone reproduces it by running, and says how. The exception is a security hole or a way to lose data: it gets the level its harm would have, and reproducing it is the first step of the fix, not a condition for it.
+- An issue that lists several findings takes the level of its highest one.
+- A test that fails in CI with no fault in the code is `P3` while a rerun passes, and `P1` once it keeps pull requests from merging.
+- A reviewer's non-blocking note stays in its pull request. It is filed only if it is `P0` or `P1`.
 - Only `P0` and `P1` are picked up as soon as they are filed. `P2` waits for a batch; `P3` waits for a reason to be in that code.
 - An audit is filed as one issue with a list, not one issue per finding, until a finding is reproduced.
 - A release goes out when no `P0` or `P1` is open against it. Open `P2` and `P3` issues do not hold it.
