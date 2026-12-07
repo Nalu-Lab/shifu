@@ -1,7 +1,8 @@
 //! Exercise the same session backend as the desktop in an isolated tmux server.
+mod common;
+
 use shifu::{agent, app_session, status::Status, tmux::Tmux};
 use std::fs;
-use std::os::unix::fs::PermissionsExt;
 use std::process::Command;
 use std::time::{Duration, Instant};
 
@@ -19,8 +20,7 @@ fn terminal_opens_in_project_accepts_input_and_restarts() {
         let dir = std::env::temp_dir().join(format!("shifu-terminal-{}", std::process::id()));
         fs::create_dir_all(dir.join("project folder")).unwrap();
         let shell = dir.join("login shell's wrapper");
-        fs::write(&shell, "#!/bin/sh\nif [ \"$1\" = -l ]; then printf '%s\\n' \"$@\" >> \"$SHIFU_HOME/shell-args\"; fi\nexec /bin/sh \"$@\"\n").unwrap();
-        fs::set_permissions(&shell, fs::Permissions::from_mode(0o700)).unwrap();
+        common::write_script_mode(&shell, "#!/bin/sh\nif [ \"$1\" = -l ]; then printf '%s\\n' \"$@\" >> \"$SHIFU_HOME/shell-args\"; fi\nexec /bin/sh \"$@\"\n", 0o700);
         let socket = format!("shifu-terminal-test-{}", std::process::id());
         let output = Command::new(std::env::current_exe().unwrap())
             .args([

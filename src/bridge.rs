@@ -24,7 +24,13 @@ pub struct Row {
     pub task: Option<String>,
     pub task_id: Option<String>,
     pub task_title: Option<String>,
+    /// It leads its task of several conversations (#355): the first in the task's own order (`task_lead`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub lead: bool,
     pub status: Status,
+    /// Ended because Shifu put it to sleep to free memory (#361): a message wakes it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub asleep: bool,
     /// 进入当前状态的时刻（Unix 秒）。
     pub since: u64,
     pub last_message: Option<String>,
@@ -191,10 +197,25 @@ fn status_sections(app: &[Row], app_signoffs: Option<String>, terminal: &Termina
 }
 
 /// Keep task identity separate from its display name: two tasks can share a name.
+/// A task's lead (#355): the first of its conversations in its dragged order (`agent_order`), else in the order they
+/// started (`agents`), skipping one that no longer `exists`. The app's `taskLead` (app/src/tasks.ts) is the same rule.
+pub(crate) fn task_lead<'a>(order: &[&'a str], agents: &[&'a str], exists: impl Fn(&str) -> bool) -> Option<&'a str> {
+    order.iter().chain(agents).copied().find(|name| agents.contains(name) && exists(name))
+}
+
+fn strings(value: &Value) -> Vec<&str> {
+    value.as_array().into_iter().flatten().filter_map(Value::as_str).collect()
+}
+
 fn apply_tasks(rows: &mut [Row], file: &Value) {
     for t in file["tasks"].as_array().into_iter().flatten() {
         let Some(name) = t["name"].as_str() else { continue };
-        let members: Vec<&str> = t["agents"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
+        let members = strings(&t["agents"]);
+        let present = |member: &str| rows.iter().any(|row| row.name == member);
+        let order = t["id"].as_str().map(|id| strings(&file["agent_order"][id])).unwrap_or_default();
+        // A task of one conversation has no lead to speak of.
+        let lead = (members.iter().filter(|m| present(m)).count() > 1).then(|| task_lead(&order, &members, present)).flatten()
+            .map(str::to_string);
         let automatic = t["auto_name"].as_bool() == Some(true);
         let title = if automatic {
             members.iter().find_map(|member| rows.iter().find(|row| row.name == *member).map(|row| row.title.as_str())).unwrap_or(name)
@@ -204,6 +225,7 @@ fn apply_tasks(rows: &mut [Row], file: &Value) {
             if !automatic { row.task = Some(name.to_string()); }
             row.task_id = t["id"].as_str().map(str::to_string);
             row.task_title = Some(title.clone());
+            row.lead = lead.as_deref() == Some(row.name.as_str());
         }
     }
 }
@@ -254,6 +276,8 @@ fn rows_of(agents: Vec<agent::Agent>, include_queue: bool) -> Vec<Row> {
                 task: None,
                 task_id: None,
                 task_title: None,
+                lead: false,
+                asleep: a.asleep && status == Status::Exited,
                 status,
                 since: a.status_since,
                 kind: a.kind.as_str().to_string(),
@@ -321,8 +345,15 @@ pub fn status_text(rows: &[Row], now: u64) -> String {
         out.push_str(&crate::trf!("{heading}（{}）\n", "{heading} ({})\n", group.len()));
         for r in group {
             let task = r.task.as_deref().map(|t| crate::trf!("  任务「{t}」", "  task \"{t}\"")).unwrap_or_default();
+            // An automatic task name is not in `task`; the lead mark still says which task it leads.
+            let task = match (r.lead, r.task.as_deref(), r.task_title.as_deref()) {
+                (false, _, _) => task,
+                (true, Some(_), _) | (true, None, None) => format!("{task}{}", crate::lang::tr("（组长）", " (lead)")),
+                (true, None, Some(t)) => crate::trf!("  任务「{t}」的组长", "  lead of task \"{t}\""),
+            };
             let memory = r.memory.map(|m| format!("  {}", crate::memory::format_bytes(m.bytes))).unwrap_or_default();
-            out.push_str(&format!("  {}{}  {}  {}{memory}  [{}]\n", r.title, task, r.kind, format_age(now.saturating_sub(r.since)), r.name));
+            let asleep = if r.asleep { crate::lang::tr("  睡着（发消息会叫醒）", "  asleep (a message wakes it)") } else { "" };
+            out.push_str(&format!("  {}{}  {}  {}{memory}{asleep}  [{}]\n", r.title, task, r.kind, format_age(now.saturating_sub(r.since)), r.name));
             if r.queue_unreadable {
                 out.push_str(crate::lang::tr("    无法读取消息队列。\n", "    Could not read the message queue.\n"));
             }
@@ -462,13 +493,21 @@ pub fn cmd_tell(args: &[String]) -> Res<()> {
         return Err(crate::lang::tr("用法: shifu tell <对话名或话题里的几个字> [--from 谁] <要说的话>", "usage: shifu tell <conversation name or words from its topic> [--from who] <message>").to_string());
     };
     let text = rest[1..].join(" ");
-    let rows = rows();
+    let rows = woken(rows(), target)?;
     let row = resolve(&rows, target)?;
+    // Who sends it (#359): the calling conversation, else what --from says. The text names the sender too, so a
+    // message from another conversation never arrives as if the person had typed it.
+    // Only a conversation of this Shifu counts: SHIFU_ID can be inherited from elsewhere (a test, another home).
+    let caller = std::env::var("SHIFU_ID").ok().filter(|n| *n != row.name && rows.iter().any(|r| r.name == *n));
+    let sender = caller.clone().or_else(|| from.clone());
+    // A message with a fixed --id keeps its text as given: re-sending that id must match what was queued before.
+    let from = if id.is_some() { from } else { from.or(caller) };
     if queued {
         let mut agent = agent::load(&row.name)?.ok_or("conversation disappeared")?;
         agent.status = row.status;
         let id = id.unwrap_or_else(|| format!("{}-{}", std::process::id(), std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_nanos()));
-        let input = crate::inbox::enqueue(&shifu_home(), &agent, &id, &message(from.as_deref(), &text), expires_at, stop_file.as_deref())?;
+        let input = crate::inbox::enqueue_sent(&shifu_home(), &agent, &id, &message(from.as_deref(), &text), sender.as_deref(),
+            crate::inbox::SentAs::Tell, expires_at, stop_file.as_deref())?;
         return print_input_receipt(&input);
     }
     if id.is_some() || expires_at.is_some() || stop_file.is_some() { return Err("--id, --expires-at and --stop-file require --queue".into()); }
@@ -476,7 +515,7 @@ pub fn cmd_tell(args: &[String]) -> Res<()> {
     if queue_takes(&row.kind) && has_session {
         // Through the queue: it waits for an empty input box and checks the text before pressing Enter.
         // A Codex that has never been prompted has no session to check receipts against; it keeps the direct send.
-        let input = enqueue_to(row, &message(from.as_deref(), &text))?;
+        let input = enqueue_to(row, &message(from.as_deref(), &text), sender.as_deref(), Some(crate::inbox::SentAs::Tell))?;
         println!("{}", delivery_report(row, &awaited(row, &input, 20)));
         return Ok(());
     }
@@ -486,6 +525,40 @@ pub fn cmd_tell(args: &[String]) -> Res<()> {
     println!("{}", crate::trf!("已发给「{}」[{}]", "Sent to \"{}\" [{}]", row.title, row.name));
     Ok(())
 }
+
+/// The rows again after waking the conversation `target` names when it is asleep (#361): it is resumed into the
+/// same conversation, so a message to it is queued and arrives once it is ready, instead of failing as ended.
+fn woken(rows: Vec<Row>, target: &str) -> Res<Vec<Row>> {
+    let Ok(row) = resolve(&rows, target) else { return Ok(rows) };
+    if !row.asleep || !queue_takes(&row.kind) {
+        return Ok(rows);
+    }
+    let (name, title) = (row.name.clone(), row.title.clone());
+    if let Err(e) = crate::app_session::resume_agent(&crate::app_session::cli_config(), &name) {
+        // Woken meanwhile by someone else (the app, on a click or a waiting message): wait for it all the same.
+        let still_asleep = agent::load(&name).ok().flatten().is_none_or(|a| a.asleep && a.status == Status::Exited);
+        if still_asleep {
+            return Err(crate::trf!("「{title}」睡着了，没能叫醒：{e}", "\"{title}\" is asleep and could not be woken: {e}"));
+        }
+    }
+    eprintln!("{}", crate::trf!("「{title}」睡着了，正在叫醒…", "\"{title}\" was asleep; waking it…"));
+    // A resumed conversation starts before it can take a message (Claude says so with its SessionStart hook).
+    let end = std::time::Instant::now() + WAKE_WAIT;
+    loop {
+        let rows = self::rows();
+        let ready = rows.iter().find(|r| r.name == name).is_some_and(|r| matches!(r.status, Status::Idle | Status::NeedsReply | Status::Running));
+        if ready {
+            return Ok(rows);
+        }
+        if std::time::Instant::now() >= end {
+            return Err(crate::trf!("「{title}」已叫醒，但 {} 秒内还没准备好；稍后再发一次。", "\"{title}\" was woken but is not ready after {} seconds; send it again in a moment.", WAKE_WAIT.as_secs()));
+        }
+        std::thread::sleep(std::time::Duration::from_millis(300));
+    }
+}
+
+/// How long `shifu tell`/`ask` waits for a conversation it woke to be ready for the message.
+const WAKE_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
 
 /// The agents whose input box the queue can check (`inbox::enqueue`). Every other kind gets a message pasted
 /// straight into its pane, once it has stopped (`can_tell`).
@@ -498,10 +571,14 @@ fn new_id(prefix: &str) -> String {
     format!("{prefix}-{}-{nanos}", std::process::id())
 }
 
-fn enqueue_to(row: &Row, text: &str) -> Res<crate::inbox::Input> {
+/// Queues `text` for `row`; `sent_as` says what kind of message it is (#366), none for an answer delivered late.
+fn enqueue_to(row: &Row, text: &str, from: Option<&str>, sent_as: Option<crate::inbox::SentAs>) -> Res<crate::inbox::Input> {
     let mut agent = agent::load(&row.name)?.ok_or("conversation disappeared")?;
     agent.status = row.status;
-    crate::inbox::enqueue(&shifu_home(), &agent, &new_id("tell"), text, None, None)
+    match sent_as {
+        Some(kind) => crate::inbox::enqueue_sent(&shifu_home(), &agent, &new_id("tell"), text, from, kind, None, None),
+        None => crate::inbox::enqueue_from(&shifu_home(), &agent, &new_id("tell"), text, from, None, None),
+    }
 }
 
 /// The desktop app sends queued messages; wait a little for it so the sender learns whether it went in.
@@ -561,6 +638,9 @@ struct Ask {
     /// The asking conversation, when the question came from inside Shifu.
     asker: Option<String>,
     asker_title: String,
+    /// The asked conversation's name (#359); older records have only its title.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    target: Option<String>,
     target_title: String,
     /// The start of the question, so a late answer says what it answers.
     #[serde(default)]
@@ -610,9 +690,10 @@ pub fn cmd_ask(args: &[String]) -> Res<()> {
         return Err(crate::lang::tr("用法: shifu ask <对话> [--wait 秒] <问题>", "usage: shifu ask <conversation> [--wait seconds] <question>").into());
     };
     let question = rest[1..].join(" ");
-    let rows = rows();
+    let rows = woken(rows(), target)?;
     let row = resolve(&rows, target)?;
-    let asker = std::env::var("SHIFU_ID").ok().filter(|n| !n.is_empty());
+    // As in `tell`: only a conversation of this Shifu is an asker.
+    let asker = std::env::var("SHIFU_ID").ok().filter(|n| rows.iter().any(|r| r.name == *n));
     if asker.as_deref() == Some(row.name.as_str()) {
         return Err(crate::lang::tr("不能问自己", "cannot ask yourself").into());
     }
@@ -630,7 +711,7 @@ pub fn cmd_ask(args: &[String]) -> Res<()> {
     let waiting = std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(reply.with_extension("wait"))
         .map_err(|e| e.to_string())?;
     waiting.lock().map_err(|e| e.to_string())?;
-    let ask = Ask { id: id.clone(), asker, asker_title: asker_title.clone(), target_title: row.title.clone(),
+    let ask = Ask { id: id.clone(), asker, asker_title: asker_title.clone(), target: Some(row.name.clone()), target_title: row.title.clone(),
         question: question.chars().take(80).collect(), pid: std::process::id() };
     crate::app_session::write_atomic(&record, &serde_json::to_string(&ask).map_err(|e| e.to_string())?)?;
     let text = question_text(&asker_title, &id, &question);
@@ -638,7 +719,7 @@ pub fn cmd_ask(args: &[String]) -> Res<()> {
         // Nothing confirms a direct send; the answer comes back through `shifu reply` all the same.
         send(&Tmux::from_env(), pane, &text)?;
     } else {
-        let sent = await_delivery(&enqueue_to(row, &text)?, wait.min(20));
+        let sent = await_delivery(&enqueue_to(row, &text, ask.asker.as_deref(), Some(crate::inbox::SentAs::Ask))?, wait.min(20));
         if matches!(sent.phase, crate::inbox::Phase::Cancelled | crate::inbox::Phase::Unknown) {
             println!("{}", delivery_report(row, &sent));
             return Ok(());
@@ -707,7 +788,8 @@ fn hand_on_unprinted(ask: &Ask, answer: &str, reply: &Path, error: std::io::Erro
         // This conversation is the one running `shifu ask`, so its input box is not free to paste into.
         return Err(saved);
     }
-    let input = enqueue_to(row, &late_answer(ask, answer, reply)).map_err(|e| format!("{saved}; {e}"))?;
+    // An answer is in the record from its reply file (`record`), so its delivery names no sender.
+    let input = enqueue_to(row, &late_answer(ask, answer, reply), None, None).map_err(|e| format!("{saved}; {e}"))?;
     Err(crate::trf!("答复没能输出（{error}），已排队送进这个对话（编号 {}）", "Could not print the answer ({error}); it is queued into this conversation (id {})", input.id))
 }
 
@@ -785,7 +867,7 @@ pub fn cmd_reply(args: &[String]) -> Res<()> {
         println!("{}", late_answer_direct(row, &text, &reply)?);
         return Ok(());
     }
-    let input = enqueue_to(row, &text)?;
+    let input = enqueue_to(row, &text, None, None)?;
     println!("{}", delivery_report(row, &awaited(row, &input, 20)));
     Ok(())
 }
@@ -842,6 +924,15 @@ mod tests {
         assert!(!codex_startup_prompt(&format!("{logo}\nesc to interrupt")));
     }
 
+    #[test]
+    fn status_says_which_ended_conversations_are_asleep() {
+        let rows = [Row { asleep: true, ..row("claude-a", "Docs", None, Status::Exited, 100, None) }, row("claude-b", "Gone", None, Status::Exited, 100, None)];
+        let text = status_text(&rows, 200);
+        let word = crate::lang::tr("睡着（发消息会叫醒）", "asleep (a message wakes it)");
+        assert!(text.lines().any(|l| l.contains("[claude-a]") && l.contains(word)), "{text}");
+        assert!(!text.lines().any(|l| l.contains("[claude-b]") && l.contains(word)), "{text}");
+    }
+
     fn row(name: &str, title: &str, task: Option<&str>, status: Status, since: u64, last: Option<&str>) -> Row {
         Row {
             name: name.into(),
@@ -851,9 +942,11 @@ mod tests {
             task: task.map(Into::into),
             task_id: None,
             task_title: None,
+            lead: false,
             progress: None,
             progress_error: None,
             status,
+            asleep: false,
             since,
             last_message: last.map(Into::into),
             waiting_for: None,
@@ -887,6 +980,33 @@ mod tests {
         assert_eq!(json[2]["task_id"], "t2");
         assert_eq!(json[2]["task"], "自动话题");
         assert!(json[3]["task_id"].is_null());
+        // The first conversation that still exists leads a task of several; a task of one has no lead (#355).
+        assert_eq!((json[0]["lead"].as_bool(), json[1].get("lead"), json[2].get("lead")), (Some(true), None, None));
+    }
+
+    #[test]
+    fn the_dragged_order_names_the_lead_and_status_marks_it() {
+        let mut rows = [
+            row("a", "写代码", None, Status::Running, 1, None),
+            row("b", "审查", None, Status::Idle, 2, None),
+            row("c", "测试", None, Status::Idle, 3, None),
+        ];
+        apply_tasks(&mut rows, &serde_json::json!({
+            "tasks": [{"id": "t1", "name": "大任务", "auto_name": false, "agents": ["a", "b", "c"]}],
+            // An order may name a conversation of another task, or only some of its own.
+            "agent_order": {"t1": ["x", "c", "a"]},
+        }));
+        assert_eq!(rows.iter().map(|r| r.lead).collect::<Vec<_>>(), [false, false, true]);
+        let text = status_text(&rows, 10);
+        assert!(text.contains("测试  任务「大任务」（组长）"), "{text}");
+        assert!(text.contains("审查  任务「大任务」  claude"), "{text}");
+        // A task with an automatic name: the mark names the task it leads.
+        let mut rows = [row("a", "写代码", None, Status::Running, 1, None), row("b", "审查", None, Status::Idle, 2, None)];
+        apply_tasks(&mut rows, &serde_json::json!({"tasks": [{"id": "t2", "name": "任务 2", "auto_name": true, "agents": ["a", "b"]}]}));
+        let text = status_text(&rows, 10);
+        assert!(text.contains("写代码  任务「写代码」的组长  claude"), "{text}");
+        assert_eq!(task_lead(&[], &["gone", "b"], |n| n != "gone"), Some("b"));
+        assert_eq!(task_lead(&["x"], &[], |_| true), None);
     }
 
     #[test]

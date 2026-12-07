@@ -119,6 +119,46 @@ fn resolve<'a>(tasks: &'a [Task], wanted: Option<&str>, agent: Option<&str>) -> 
     }
 }
 
+/// A task as the task record (`crate::record`) needs it: id, shown name, its conversations.
+pub(crate) struct TaskInfo {
+    pub id: String,
+    pub name: String,
+    pub agents: Vec<String>,
+}
+
+/// The task `wanted` names (its id or shown name), else the one `agent` belongs to.
+pub(crate) fn find_task(home: &Path, wanted: Option<&str>, agent: Option<&str>) -> Res<TaskInfo> {
+    let list = named_tasks(home)?;
+    let found: Vec<&Task> = match (wanted, agent) {
+        (Some(w), _) if list.iter().any(|t| t.id == w) => list.iter().filter(|t| t.id == w).collect(),
+        (Some(w), _) => list.iter().filter(|t| t.name == w).collect(),
+        (None, Some(a)) => list.iter().filter(|t| t.agents.iter().any(|m| m == a)).collect(),
+        (None, None) => Vec::new(),
+    };
+    match found.as_slice() {
+        [task] => Ok(TaskInfo { id: task.id.clone(), name: task.name.clone(), agents: task.agents.clone() }),
+        [] if wanted.is_some() => Err(tr("没有这个任务；可以写任务名或任务 ID", "No such task; give its name or its ID").into()),
+        [] => Err(tr("这个对话不在任何任务里；写上任务名或任务 ID", "This conversation is in no task; give a task name or ID").into()),
+        _ => Err(tr("不止一个任务叫这个名字；用任务 ID", "More than one task has this name; use its ID").into()),
+    }
+}
+
+/// One sign-off for the task record: when, by whom, approved or not, what was checked, at which commit.
+pub(crate) struct SignedRow {
+    pub at: u64,
+    pub by: Option<String>,
+    pub approved: bool,
+    pub checked: String,
+    pub commit: Option<String>,
+}
+
+/// The task's sign-offs, oldest first; none when it has no history yet.
+pub(crate) fn signed(home: &Path, task_id: &str) -> Res<Vec<SignedRow>> {
+    Ok(read(home, task_id)?.into_iter().map(|r| SignedRow {
+        at: r.at, by: r.by, approved: r.verdict == Verdict::Approved, checked: r.checked, commit: r.commit,
+    }).collect())
+}
+
 #[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
 enum Verdict {

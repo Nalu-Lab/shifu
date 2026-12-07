@@ -472,6 +472,11 @@ body.side-hidden .under-lights .dv-tabs-and-actions-container {
   padding-left: calc(82px - var(--tool-rail-width));
 }
 
+/* The team bar (#364), when there is one, is the top row: it leaves the traffic lights' corner free too. */
+body.side-hidden .team-bar {
+  padding-left: calc(82px - var(--tool-rail-width));
+}
+
 /* Full screen: the traffic lights move into macOS's own strip above the page, so their corner is free; the page
    pads its top by whatever that strip and the menu bar cover (--fullscreen-top, set from fullscreen.rs). */
 body.fullscreen {
@@ -493,6 +498,10 @@ body.fullscreen .lights-drag {
 
 body.fullscreen.side-hidden .under-lights .dv-tabs-and-actions-container {
   padding-left: 0;
+}
+
+body.fullscreen.side-hidden .team-bar {
+  padding-left: 8px;
 }
 
 
@@ -994,6 +1003,130 @@ body.fullscreen.side-hidden .under-lights .dv-tabs-and-actions-container {
   color: var(--text-2);
 }
 
+/* A folded task of several conversations (#355): one line under its name, aligned with it (24px + dot 8px + gap 8px):
+   the lead's mark and state, then what the others do. Clicking it opens the lead. */
+.task-fold {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin-top: -3px;
+  padding: 0 10px 5px 40px;
+  font-size: 12px;
+  color: var(--text-2);
+  cursor: default;
+}
+
+.task-fold[hidden] { display: none; }
+
+.task-fold:hover { color: var(--text); }
+
+.task-fold-text {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* The others: "+3" then a status dot and a count per state, in the dots' own colours. */
+.task-fold-counts {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  margin-left: 2px;
+}
+
+.task-fold-plus { margin-right: 2px; color: var(--text-3); }
+
+.task-fold-count { margin-right: 4px; }
+
+/* "Lead" beside the first conversation of a task of several (#355). */
+.row-lead {
+  flex: none;
+  padding: 0 4px;
+  border: 1px solid var(--line-strong);
+  border-radius: 3px;
+  font-size: 10px;
+  line-height: 14px;
+  color: var(--text-2);
+}
+
+.row-lead[hidden] { display: none; }
+
+/* The task record button (#359): only while the task row is hovered or has focus inside it. */
+.task-record-button {
+  display: grid;
+  flex: none;
+  place-items: center;
+  width: 20px;
+  height: 18px;
+  padding: 0;
+  border: 0;
+  border-radius: var(--radius);
+  background: transparent;
+  color: var(--text-2);
+  cursor: pointer;
+  opacity: 0;
+}
+
+.task-row:hover .task-record-button,
+.task-record-button:focus-visible { opacity: 1; }
+
+.task-record-button:hover { background: var(--bg-pressed); }
+
+/* The task record popover: newest first, one entry per event. */
+.task-record {
+  width: 340px;
+  max-height: min(70vh, 520px);
+  display: flex;
+  flex-direction: column;
+  padding: 0;
+}
+
+.task-record-head {
+  padding: 10px 12px 8px;
+  border-bottom: 1px solid var(--line);
+  font-weight: 600;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.task-record-note { padding: 10px 12px; font-size: 12px; color: var(--text-2); }
+.task-record-note[hidden] { display: none; }
+
+.task-record-list {
+  margin: 0;
+  padding: 4px 0;
+  overflow-y: auto;
+  list-style: none;
+}
+
+.task-record-item { padding: 6px 12px; }
+.task-record-item + .task-record-item { border-top: 1px solid var(--line); }
+
+.task-record-line {
+  display: flex;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 12px;
+}
+
+.task-record-who { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.task-record-when { flex: none; color: var(--text-3); }
+.task-record-item.k-signed .task-record-who { color: var(--green); }
+.task-record-item.k-sent_back .task-record-who { color: var(--red); }
+
+.task-record-text {
+  margin-top: 2px;
+  font-size: 12px;
+  color: var(--text-2);
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+}
+
 /* Messages queued for this conversation and not yet delivered. */
 .row-held {
   flex: none;
@@ -1395,9 +1528,20 @@ body.fullscreen.side-hidden .under-lights .dv-tabs-and-actions-container {
 }
 
 .dot.s-exited,
+.dot.s-asleep,
 .dot.s-none {
   background: transparent;
   box-shadow: inset 0 0 0 1.5px var(--gray);
+}
+
+/* Asleep (#361): an exited ring, fainter; it comes back on its own when opened or sent a message. */
+.dot.s-asleep { opacity: 0.5; }
+
+/* While the window is hidden, endless animations stop (#361); they resume when it is shown. */
+.window-hidden *,
+.window-hidden *::before,
+.window-hidden *::after {
+  animation-play-state: paused !important;
 }
 
 /* ---------- in-app update card (update.ts) ---------- */
@@ -1668,6 +1812,254 @@ body.fullscreen.side-hidden .under-lights .dv-tabs-and-actions-container {
   flex: 1;
   min-width: 0;
   height: 100%;
+  display: flex;
+  flex-direction: column;
+}
+
+.dock-area {
+  position: relative;
+  flex: 1;
+  min-height: 0;
+}
+
+/* Glass walls (#364): the task's conversations in one row over its tabs. */
+.team-bar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 4px 8px;
+  border-bottom: 1px solid var(--line);
+  min-height: 30px;
+}
+
+.team-bar[hidden] {
+  display: none;
+}
+
+.team-chips {
+  display: flex;
+  gap: 4px;
+  flex: 1;
+  min-width: 0;
+  overflow-x: auto;
+  scrollbar-width: none;
+}
+
+.team-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex: none;
+  max-width: 220px;
+  padding: 2px 8px;
+  border: 1px solid transparent;
+  border-radius: var(--radius);
+  background: transparent;
+  color: var(--text-2);
+  font: inherit;
+  font-size: 12px;
+  cursor: pointer;
+}
+
+.team-chip:hover,
+.team-chip:focus-visible {
+  background: var(--bg-hover);
+  color: var(--text);
+}
+
+.team-chip.on-screen {
+  color: var(--text);
+  background: var(--bg-active);
+  border-color: var(--line-strong);
+}
+
+.team-chip.needs-you .team-chip-name {
+  font-weight: 600;
+  color: var(--text);
+}
+
+.team-chip-name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.team-chip .row-lead[hidden] {
+  display: none;
+}
+
+/* One window per task (#369): what another conversation waits for, in the lead's window. */
+.team-asks {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 4px 8px;
+  border-bottom: 1px solid var(--line);
+  background: var(--bg-hover);
+  font-size: 12px;
+}
+
+.team-asks[hidden] {
+  display: none;
+}
+
+.team-ask-text {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.team-ask-answer {
+  flex: none;
+  padding: 2px 10px;
+  border: 1px solid var(--line-strong);
+  border-radius: var(--radius);
+  background: var(--bg-active);
+  color: var(--text);
+  font: inherit;
+  cursor: pointer;
+}
+
+/* The task's other conversations open here, over the lead's window, instead of in tabs (#369). */
+.agent-drawer {
+  position: absolute;
+  top: 0;
+  right: 0;
+  bottom: 0;
+  z-index: 8;
+  width: min(62%, 820px);
+  display: flex;
+  flex-direction: column;
+  border-left: 1px solid var(--line-strong);
+  background: var(--bg);
+  box-shadow: -8px 0 24px var(--shadow);
+}
+
+.agent-drawer[hidden] {
+  display: none;
+}
+
+.agent-drawer-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 8px;
+  border-bottom: 1px solid var(--line);
+  font-size: 12px;
+}
+
+.agent-drawer-name {
+  font-weight: 600;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.agent-drawer-state {
+  flex: 1;
+  min-width: 0;
+  color: var(--text-2);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.agent-drawer-tab,
+.agent-drawer-close {
+  flex: none;
+  padding: 2px 8px;
+  border: 1px solid var(--line-strong);
+  border-radius: var(--radius);
+  background: transparent;
+  color: var(--text-2);
+  font: inherit;
+  cursor: pointer;
+}
+
+.agent-drawer-body {
+  position: relative;
+  flex: 1;
+  min-height: 0;
+}
+
+.agent-drawer-body > .term-panel {
+  position: absolute;
+  inset: 0;
+}
+
+.team-reports {
+  flex: none;
+  padding: 2px 8px;
+  border: 1px solid var(--line-strong);
+  border-radius: var(--radius);
+  background: transparent;
+  color: var(--text-2);
+  font: inherit;
+  font-size: 12px;
+  cursor: pointer;
+}
+
+.team-reports[aria-pressed="true"] {
+  color: var(--text);
+}
+
+.team-only-lead {
+  flex: none;
+  padding: 2px 8px;
+  border: 1px solid var(--line-strong);
+  border-radius: var(--radius);
+  background: transparent;
+  color: var(--text-2);
+  font: inherit;
+  font-size: 12px;
+  cursor: pointer;
+}
+
+.team-only-lead:disabled {
+  opacity: 0.4;
+  cursor: default;
+}
+
+.team-peek {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 8px;
+}
+
+.team-peek-head {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+}
+
+.team-peek-name {
+  font-weight: 600;
+}
+
+.team-peek-state {
+  color: var(--text-2);
+}
+
+.team-peek-screen {
+  margin: 0;
+  max-height: 320px;
+  overflow: auto;
+  font-family: "Maple Mono NF CN", Menlo, monospace;
+  font-size: 11px;
+  line-height: 1.35;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+.team-peek-open {
+  align-self: flex-end;
+  padding: 2px 10px;
+  font: inherit;
+  font-size: 12px;
 }
 
 .dockview-theme-dark {
@@ -2669,6 +3061,12 @@ body.fullscreen.side-hidden .under-lights .dv-tabs-and-actions-container {
 
 .file-markdown a { color: var(--blue); }
 .file-markdown img { max-width: 100%; }
+.file-markdown .file-images-note {
+  margin: 0 0 12px;
+  padding: 0;
+  font-size: 12px;
+  line-height: 1.5;
+}
 .file-markdown blockquote {
   margin: 1em 0;
   padding-left: 16px;
@@ -3404,6 +3802,27 @@ body.fullscreen.side-hidden .under-lights .dv-tabs-and-actions-container {
 .membar-free-ask:hover { background: var(--bg-hover); color: var(--text); }
 .membar-free-names { color: var(--text); overflow-wrap: anywhere; }
 .membar-free-note { margin-top: 2px; color: var(--text-3); }
+
+/* Sleep setting (#361): "Sleep finished conversations after [4 hours]". */
+.membar-sleep {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-top: 4px;
+  padding: 6px 4px 2px;
+  border-top: 1px solid var(--line);
+  color: var(--text-2);
+}
+
+.membar-sleep select {
+  font: inherit;
+  color: var(--text);
+  background: var(--bg-2, transparent);
+  border: 1px solid var(--line);
+  border-radius: 4px;
+  padding: 1px 4px;
+}
 
 .membar-free-actions {
   display: flex;

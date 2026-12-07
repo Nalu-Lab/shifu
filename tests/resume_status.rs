@@ -1,7 +1,9 @@
 //! Restore the real agent record through the shared lifecycle, with only tmux replaced.
 
+mod common;
+
 use shifu::{actions::{self, Action}, agent::{self, Agent, Kind}, app_session::{self, Config}, status::Status, tmux::Tmux};
-use std::{fs, io::Write, os::unix::fs::PermissionsExt, path::Path, process::{Command, Stdio}};
+use std::{fs, io::Write, path::Path, process::{Command, Stdio}};
 
 const NAME: &str = "codex-restore";
 
@@ -20,6 +22,7 @@ fn hook(home: &Path, event: &str) {
 }
 
 fn fixture(scenario: &str) {
+    if scenario.starts_with("asleep-tell") { return asleep_fixture(scenario); }
     let home = agent::shifu_home();
     fs::create_dir_all(home.join("agents")).unwrap();
     let record = Agent {
@@ -31,7 +34,7 @@ fn fixture(scenario: &str) {
         session_id: if scenario == "fresh" { None } else { Some("saved-conversation".into()) },
         last_message: Some("Previous work finished".into()),
         waiting_for: None, approval: None,
-        model: Some("test-model".into()), effort: Some("high".into()), label: Some("Keep my label".into()), turn_done: false, prompted: None, rev: 0,
+        model: Some("test-model".into()), effort: Some("high".into()), label: Some("Keep my label".into()), turn_done: false, prompted: None, asleep: false, rev: 0,
     };
     agent::save(&record).unwrap();
     // As saved: every save raises the record's revision.
@@ -91,6 +94,45 @@ fn fixture(scenario: &str) {
     assert_eq!(agent::load(NAME).unwrap().unwrap().status, Status::Running);
 }
 
+/// A conversation Shifu put to sleep (#361): a message to it wakes it into the same conversation and is queued for
+/// it, instead of failing because it has ended. One that has merely ended is not woken.
+fn asleep_fixture(scenario: &str) {
+    let home = agent::shifu_home();
+    fs::create_dir_all(home.join("agents")).unwrap();
+    let record = Agent {
+        name: NAME.into(), kind: Kind::Codex, command: "codex".into(), cwd: home.to_string_lossy().into(), created_at: 100,
+        status: Status::Exited, status_since: 100, pane_id: Some("%old".into()), window_id: Some("@old".into()),
+        session_id: Some("saved-conversation".into()), last_message: Some("Done".into()), waiting_for: None, approval: None,
+        model: None, effort: None, label: None, turn_done: false, prompted: Some(true), asleep: true, rev: 0,
+    };
+    agent::save(&Agent { name: "codex-ended".into(), asleep: false, ..record.clone() }).unwrap();
+    agent::save(&record).unwrap();
+    let tell = |to: &str| Command::new(env!("CARGO_BIN_EXE_shifu"))
+        .args(["tell", to, "--queue", "--id", &format!("wake-{to}"), "are you there?"])
+        .env_remove("SHIFU_ID").output().unwrap();
+    let ended = tell("codex-ended");
+    assert!(!home.join("launch.txt").exists(), "woke one that had only ended: {}", String::from_utf8_lossy(&ended.stderr));
+    if scenario == "asleep-tell-fail" {
+        // The wake's launch fails: still asleep, so the next message tries again.
+        assert!(!tell(NAME).status.success());
+        let failed = agent::load(NAME).unwrap().unwrap();
+        assert_eq!((failed.status, failed.asleep, failed.session_id.as_deref()), (Status::Exited, true, Some("saved-conversation")));
+        fs::remove_file(home.join("launch.txt")).unwrap();
+        assert!(!tell(NAME).status.success());
+        assert!(home.join("launch.txt").exists(), "tried to wake it again");
+        return;
+    }
+    let out = tell(NAME);
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let launch = fs::read_to_string(home.join("launch.txt")).unwrap();
+    assert!(launch.contains("saved-conversation"), "{launch}");
+    let woken = agent::load(NAME).unwrap().unwrap();
+    assert!(!woken.asleep && woken.status != Status::Exited, "{woken:?}");
+    let queued = fs::read_dir(home.join(format!("inbox/{NAME}"))).unwrap().filter_map(|e| e.ok())
+        .any(|e| fs::read_to_string(e.path()).is_ok_and(|t| t.contains("are you there?")));
+    assert!(queued, "the message is queued for it");
+}
+
 /// The tmux server is gone (a restart of the Mac): every record still names a pane of the old server.
 fn lost_server_fixture(scenario: &str) {
     let home = agent::shifu_home();
@@ -99,7 +141,7 @@ fn lost_server_fixture(scenario: &str) {
         name: name.into(), kind, command: kind.as_str().into(), cwd: home.to_string_lossy().into(), created_at: 100,
         status, status_since: since, pane_id: Some(pane.into()), window_id: Some("@old".into()),
         session_id: session.map(Into::into), last_message: Some("Previous work finished".into()), waiting_for: None, approval: None,
-        model: None, effort: None, label: None, turn_done: false, prompted: None, rev: 0,
+        model: None, effort: None, label: None, turn_done: false, prompted: None, asleep: false, rev: 0,
     };
     // Made by this version (`prompted` known) and never given a turn, or given one whose hook named no session.
     let untouched = |name: &str, kind: Kind, pane: &str| Agent { last_message: None, prompted: Some(false), ..record(name, kind, pane, Status::Starting, 100, None) };
@@ -192,7 +234,7 @@ fn identity_fixture(scenario: &str) {
         name: NAME.into(), kind: Kind::Codex, command: "codex".into(), cwd: home.to_string_lossy().into(), created_at: 100,
         status: Status::Exited, status_since: 100, pane_id: Some("%old".into()), window_id: Some("@old".into()),
         session_id: session.map(Into::into), last_message: None, waiting_for: None, approval: None,
-        model: None, effort: None, label: None, turn_done: false, prompted: Some(false), rev: 0,
+        model: None, effort: None, label: None, turn_done: false, prompted: Some(false), asleep: false, rev: 0,
     };
     let load = || agent::load(NAME).unwrap().unwrap();
     let launch = || fs::read_to_string(home.join("launch.txt")).unwrap_or_default();
@@ -368,7 +410,7 @@ fn restored_sessions_and_activity_without_startup_callbacks() {
     let root = std::env::temp_dir().join(format!("shifu-restore-status-{}", std::process::id()));
     fs::create_dir_all(&root).unwrap();
     let tmux = root.join("tmux");
-    fs::write(&tmux, r#"#!/bin/sh
+    common::write_script(&tmux, r#"#!/bin/sh
 for last do :; done
 case " $* " in
   *" list-panes "*)
@@ -378,6 +420,7 @@ case " $* " in
     case "$SHIFU_TEST_RESTORE" in
       *dead) printf '%%old 1 @old 0\n';;
       active) printf '%%old 0 @old 0\n';;
+      asleep-tell) if [ -e "$SHIFU_HOME/launch.txt" ]; then printf '%%new 0 @new 0\n'; fi;;
     esac
     ;;
   *" new-session "*|*" respawn-pane "*)
@@ -395,20 +438,19 @@ case " $* " in
           exit 1
         fi ;;
       idfail-hook-*) printf '{"session_id":"newer-conversation"}' | SHIFU_ID=codex-restore "$SHIFU_TEST_CLI" hook codex UserPromptSubmit; exit 1 ;;
-      fail-*|race-fail-*|idfail-*|server-gone-launch-fails) exit 1 ;;
+      fail-*|race-fail-*|idfail-*|server-gone-launch-fails|asleep-tell-fail) exit 1 ;;
     esac
     case " $* " in *" new-session "*) printf '%%new @new\n';; esac
     ;;
 esac
-"#).unwrap();
-    fs::set_permissions(&tmux, fs::Permissions::from_mode(0o755)).unwrap();
+"#);
     for scenario in ["new", "dead", "prompt-new", "prompt-dead", "fresh", "claude", "fail-new", "fail-dead", "active", "server-gone", "server-gone-launch-fails",
         "race-new", "race-fail-new", "race-workbench-dead", "native-resume-new", "fresh-forgets-new",
         "retry-resume-new", "retry-old-new", "idfail-fresh-new", "idfail-retry-new", "idfail-workbench-dead", "idfail-hook-new",
         "pi-resume-new", "pi-resume-workbench-dead", "retry-legacy-work-new",
         "late-prompt-new", "late-prompt-workbench-dead", "late-end-new", "late-end-workbench-dead",
         "late-newid-new", "late-newid-workbench-dead", "late-resume-new", "late-resume-workbench-dead",
-        "legacy-turn-new", "legacy-turn-workbench-dead"] {
+        "legacy-turn-new", "legacy-turn-workbench-dead", "asleep-tell", "asleep-tell-fail"] {
         let out = Command::new(std::env::current_exe().unwrap())
             .args(["--exact", "restored_sessions_and_activity_without_startup_callbacks", "--nocapture"])
             .env("SHIFU_TEST_RESTORE", scenario).env("SHIFU_TEST_CLI", env!("CARGO_BIN_EXE_shifu"))

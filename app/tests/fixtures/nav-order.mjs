@@ -26,6 +26,17 @@ const agentView = (name, title, cwd = "/w/mine") => ({ name, kind: "claude", cwd
 const task = (id, name, created, agents = [], project = "/w/mine") => ({ id, project, name, auto_name: false, created_at: created, agents });
 const clis = { agents: [{ kind: "claude", name: "Claude", path: "/bin/claude", install_url: "https://example.com" }], tmux: "/bin/tmux", shell_read: true };
 
+/** A layout as a returning user has it: every conversation of a task of several in one group, the last in front (as opening them all used to leave it).
+ *  Since #369 a task with no saved layout opens on its lead alone; these scenes are about tabs, so they start where
+ *  every tab is open. */
+const tabsLayout = (names) => JSON.stringify({
+  grid: { root: { type: "branch", data: [{ type: "leaf", data: { views: names, activeView: names[names.length - 1], id: "1" }, size: 1000 }], size: 800 },
+    width: 1000, height: 800, orientation: "HORIZONTAL" },
+  panels: Object.fromEntries(names.map((n) => [n, { id: n, contentComponent: "terminal", tabComponent: "agent", params: { agent: n }, title: n, renderer: "always" }])),
+  activeGroup: "1",
+});
+const allTabs = (state) => Object.fromEntries((state.file?.tasks ?? []).filter((t) => (t.agents ?? []).length > 1).map((t) => [t.id, tabsLayout(t.agents)]));
+
 /** Loads main.ts with a backend that keeps `state` like the native one: the task list, the agents (their lists
  *  numbered in the order they are read), the saved layouts and the saved current task.
  *
@@ -37,7 +48,7 @@ async function start(browser, server, state) {
   await page.route("**/nav-fixture", route => route.fulfill({ contentType: "text/html", body: '<div id="app"></div>' }));
   await page.goto(server.resolvedUrls.local[0] + "nav-fixture");
   await page.evaluate(`(async () => {
-    const state = ${JSON.stringify({ roles: { shown: [], present: [] }, recent: [], clis, agents: [], layouts: {}, ...state })};
+    const state = ${JSON.stringify({ roles: { shown: [], present: [] }, recent: [], clis, agents: [], layouts: allTabs(state), ...state })};
     window.__state = state;
     window.__calls = {};
     const copy = (v) => JSON.parse(JSON.stringify(v));
@@ -179,6 +190,11 @@ async function addConversation(page) {
 const savedTabs = async (page, id) => Object.keys(JSON.parse((await layoutOf(page, id)) || '{"panels":{}}').panels);
 const loadedLayouts = (page) => page.evaluate("(window.__calls.layout_load ?? []).map((a) => a.taskId)");
 /** Clicks the task's row in the sidebar (a task with one conversation shows that conversation's row). */
+/** A task of several conversations is folded (#355): this shows its rows without opening it (no request). */
+const unfold = async (page, id) => {
+  const disclosure = page.locator(`.task[data-task-id="${id}"] .task-disclosure`);
+  if (await disclosure.getAttribute("aria-expanded") === "false") await disclosure.click({ timeout: 5000 });
+};
 const clickTask = (page, id) => page.locator(`.task[data-task-id="${id}"] :is(.task-row, .row-task):visible`).first().click({ timeout: 5000 });
 
 const orig = () => ({ file: { current: "o", tasks: [task("o", "Orig", 1, ["claude-o", "claude-o2"])] },
@@ -434,6 +450,7 @@ scene("a failed delete leaves the task as it was, with the conversation clicked 
     await deleteTask(page, "o");
     await parked(page, "task_delete", 1);
     await expect.poll(() => tabs(page), { timeout: 5000 }).toEqual([]); // its panels are gone while it is deleted
+    await unfold(page, "o");
     await page.locator('.projects .row[data-agent="claude-o"]').click({ timeout: 5000 });
     await release(page, "task_delete");
     await expect.poll(() => tabs(page), { timeout: 5000 }).toEqual(["Orig work", "Orig more"]);
@@ -485,6 +502,7 @@ scene("deleting the only task while a new one starts ends on the new task, also 
   await hold(page, "task_new");
   await newTask(page, "Alpha");
   await parked(page, "task_new", 1);
+  await unfold(page, "o");
   await page.locator('.projects .row[data-agent="claude-o"]').click({ timeout: 5000 }); // a later request than New Task
   await deleteTask(page, "o");
   await expect.poll(() => selected(page), { timeout: 5000 }).toBeNull();
@@ -563,6 +581,7 @@ scene("a conversation clicked just as its task's delete begins, before the dock 
     await parked(page, "layout_load", 1);
     await hold(page, "task_delete");
     await deleteTask(page, "o"); // emptying the dock waits its turn
+    await unfold(page, "o");
     await page.locator('.projects .row[data-agent="claude-o"]').click({ timeout: 5000 });
     await unhold(page, "layout_load");
     await parked(page, "task_delete", 1);

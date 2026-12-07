@@ -2,6 +2,25 @@ import { agentResume, agentRetry, clipboardWrite, pathOpen, type LaunchFailure }
 import { reportError } from "./store";
 import { tr } from "./i18n";
 
+/** How the banner's Resume or Retry starts the conversation again, and whether a start of it is under way. main.ts
+ *  passes the one the sidebar and the tabs use, which asks once per conversation until it is answered (#348). */
+export interface Relaunch {
+  run(name: string, action: "resume" | "retry"): void;
+  busy(name: string): boolean;
+}
+let relaunch: Relaunch = {
+  run: (name, action) => void (action === "retry" ? agentRetry(name) : agentResume(name)).catch(reportError),
+  busy: () => false,
+};
+export const setRelaunch = (next: Relaunch) => {
+  relaunch = next;
+};
+/** The banners' Resume and Retry are disabled while their conversation is being started, from wherever it was asked. */
+export function showRelaunchBusy(): void {
+  document.querySelectorAll<HTMLButtonElement>(".term-banner button[data-relaunch]")
+    .forEach((b) => (b.disabled = relaunch.busy(b.dataset.relaunch!)));
+}
+
 /** What the exited banner says and offers: plain "已退出" + resume, or why it ended at launch + retry. */
 export interface BannerView {
   message: string;
@@ -45,7 +64,11 @@ export function paintBanner(banner: HTMLElement, name: string, failure: LaunchFa
     link.title = url;
     head.append(link);
   }
-  head.append(button(view.actionLabel, "btn", () => (view.action === "retry" ? agentRetry(name) : agentResume(name)).catch(reportError)));
+  const action = view.action;
+  const start = button(view.actionLabel, "btn", () => relaunch.run(name, action));
+  start.dataset.relaunch = name;
+  start.disabled = relaunch.busy(name);
+  head.append(start);
   banner.append(head);
   if (view.command) {
     const command = view.command;

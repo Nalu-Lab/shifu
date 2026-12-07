@@ -2,6 +2,7 @@ import { agentCloseIdle, resourcesGet } from "./api";
 import { tr } from "./i18n";
 import { type AgentView, agentLabel } from "./format";
 import { findAgent, getTasks, reportError } from "./store";
+import { whileShown } from "./visibility";
 
 /** One live conversation's process tree (the agent plus what it started). */
 export interface AgentMem {
@@ -30,6 +31,10 @@ export interface Resources {
 }
 
 const REFRESH_MS = 5000;
+/** While the window is hidden: still often enough for the low-memory warning and for sleep. */
+const HIDDEN_REFRESH_MS = 60_000;
+/** How often Shifu looks for conversations to put to sleep. */
+const SLEEP_EVERY_MS = 60_000;
 
 /** The low-memory notification's key in the notification path; no conversation can have this name, so a click on
  *  it opens this list instead of a conversation. */
@@ -76,7 +81,7 @@ export function hostHint(r: Resources): string {
 }
 
 type Named = (name: string) =>
-  | Pick<AgentView, "name" | "label" | "title" | "status" | "exited" | "rev" | "session_id" | "turn_done" | "pending_questions">
+  | Pick<AgentView, "name" | "label" | "title" | "status" | "status_since" | "exited" | "rev" | "session_id" | "turn_done" | "pending_questions">
   | undefined;
 
 const nameOf = (find: Named, name: string): string => {
@@ -106,6 +111,34 @@ export function idleToClose(r: Resources, find: Named, visible: ReadonlySet<stri
   return r.agents.filter((a) => a.resumable && !visible.has(a.name) && finished(find(a.name)));
 }
 
+/** How long a finished conversation waits before Shifu puts it to sleep (#361), in hours; 0 is never. */
+export const SLEEP_CHOICES = [0, 1, 4, 24] as const;
+export const SLEEP_DEFAULT = 4;
+const SLEEP_KEY = "shifu.sleepAfterHours";
+
+export function loadSleepAfter(store: Pick<Storage, "getItem"> | undefined = globalThis.localStorage): number {
+  let text: string | null = null;
+  try { text = store?.getItem(SLEEP_KEY) ?? null; } catch { /* storage unavailable: the default */ }
+  const saved = Number(text);
+  return text !== null && (SLEEP_CHOICES as readonly number[]).includes(saved) ? saved : SLEEP_DEFAULT;
+}
+
+export function sleepChoiceLabel(hours: number): string {
+  if (hours === 0) return tr("从不", "Never");
+  return tr(`${hours} 小时`, `${hours} hour${hours === 1 ? "" : "s"}`);
+}
+
+/** The conversations to put to sleep now: those `idleToClose` offers whose finished turn is at least `afterHours`
+ *  old, leaving out each one already refused at its present revision (`refused`). */
+export function toSleep(r: Resources, find: Named, visible: ReadonlySet<string>, nowSecs: number, afterHours: number,
+  refused: ReadonlyMap<string, number> = new Map()): AgentMem[] {
+  if (afterHours <= 0) return [];
+  return idleToClose(r, find, visible).filter((a) => {
+    const agent = find(a.name);
+    return !!agent && nowSecs - agent.status_since >= afterHours * 3600 && refused.get(a.name) !== (agent.rev ?? 0);
+  });
+}
+
 /** A conversation as the user saw it when asked to confirm; mirrors `app_session::Seen` plus what is shown. */
 export interface Frozen {
   name: string;
@@ -120,6 +153,8 @@ export interface SeenAgent {
   name: string;
   session_id: string;
   rev: number;
+  /** Shifu's own sleep, not the person's click: the backend also keeps one whose programs serve on a port. */
+  sleep?: boolean;
 }
 
 /** The offer as it stands at the first click: from then on the confirmation shows and closes only these. */
@@ -225,6 +260,8 @@ export interface MemoryActions {
   notify(title: string, body: string): void;
   /** Conversations on screen in any pane (split panes too), never offered for closing. */
   visibleAgents(): string[];
+  /** The saved task is restored on screen; until then nothing is put to sleep (#361). Absent means ready. */
+  ready?(): boolean;
 }
 
 /** At the window's lower right: how many agents are open and the memory they take; the machine's share on the right,
@@ -242,6 +279,13 @@ export class MemoryBar {
   private closing = false;
   /** What the last close left open, and why. */
   private report = "";
+  /** Hours a finished conversation waits before it sleeps (#361); 0 is never. */
+  private sleepAfter = loadSleepAfter();
+  private lastSleep = 0;
+  /** Conversations a sleep was refused for, at the revision refused: tried again only once they change. */
+  private readonly refused = new Map<string, number>();
+  /** Put to sleep since the window opened, and the memory that freed. */
+  private slept = { count: 0, bytes: 0 };
   private readonly feed: ResourceFeed;
 
   constructor(private readonly actions: MemoryActions) {
@@ -274,10 +318,16 @@ export class MemoryBar {
       this.last = r;
       latest = r;
       this.render(true);
+      void this.sleepIdle(r);
     }, (title, body) => this.actions.notify(title, body), findAgent);
     const refresh = () => void this.feed.refresh().catch(reportError);
     refresh();
-    window.setInterval(refresh, REFRESH_MS);
+    whileShown(refresh, REFRESH_MS, HIDDEN_REFRESH_MS);
+  }
+
+  /** The saved task is on screen after startup: the first look for conversations to sleep runs now (#361). */
+  restored(): void {
+    if (this.last) void this.sleepIdle(this.last);
   }
 
   /** Opens the list, as a click on the low-memory notification does. */
@@ -288,6 +338,74 @@ export class MemoryBar {
 
   private visible(): Set<string> {
     return new Set(this.actions.visibleAgents());
+  }
+
+  /** Puts finished conversations that have waited longer than the setting to sleep (#361), at most once a minute and
+   *  never while the person is closing some by hand. Each goes through the same checks as a close the person
+   *  confirms, plus the backend's look for programs serving on a port; one refused is not tried again until it
+   *  changes. Opening it, or a message to it, brings it back. */
+  private async sleepIdle(r: Resources): Promise<void> {
+    const now = Date.now();
+    if (this.closing || this.confirming || this.actions.ready?.() === false || now - this.lastSleep < SLEEP_EVERY_MS) return;
+    this.lastSleep = now;
+    const due = toSleep(r, findAgent, this.visible(), Math.floor(now / 1000), this.sleepAfter, this.refused);
+    if (due.length === 0) return;
+    const frozen = freeze(due, findAgent);
+    this.closing = true;
+    try {
+      const { closed, left } = await closeEach(frozen, findAgent, () => this.visible(), (seen) => agentCloseIdle({ ...seen, sleep: true }));
+      for (const name of closed) {
+        this.slept.count += 1;
+        this.slept.bytes += frozen.find((f) => f.name === name)?.bytes ?? 0;
+      }
+      for (const l of left) {
+        const agent = findAgent(l.name);
+        if (agent) this.refused.set(l.name, agent.rev ?? 0);
+      }
+    } catch (e) {
+      reportError(e);
+    } finally {
+      this.closing = false;
+      await this.feed.refresh().catch(reportError);
+    }
+  }
+
+  /** The sleep setting, and what it has freed since the window opened. */
+  private sleepSetting(): HTMLElement {
+    const box = document.createElement("label");
+    box.className = "membar-sleep";
+    const text = document.createElement("span");
+    text.textContent = tr("等你回复的对话，闲置多久后睡着", "Sleep conversations waiting on you after");
+    box.title = tr(
+      "答完一轮、在等你回复、存下了会话编号、没开在屏幕上的对话，等到这个时间就会被关掉以省内存，显示「睡着」。点开它，或别的对话给它发消息，就会接回原来的对话。它启动的程序在监听端口（比如开发服务器）时不会睡。",
+      "A conversation that finished a turn, waits on your reply, has a saved session id and is not on screen is closed after this long to save memory, and shows as Asleep. Opening it, or a message from another conversation, brings back the same conversation. One whose programs listen on a port (a dev server, say) stays awake.",
+    );
+    const select = document.createElement("select");
+    select.className = "membar-sleep-after";
+    for (const hours of SLEEP_CHOICES) {
+      const option = document.createElement("option");
+      option.value = String(hours);
+      option.textContent = sleepChoiceLabel(hours);
+      option.selected = hours === this.sleepAfter;
+      select.append(option);
+    }
+    select.addEventListener("click", (e) => e.stopPropagation());
+    select.addEventListener("change", () => {
+      this.sleepAfter = Number(select.value);
+      try { localStorage.setItem(SLEEP_KEY, select.value); } catch (error) { reportError(error); }
+      this.lastSleep = 0;
+      if (this.last) void this.sleepIdle(this.last);
+    });
+    box.append(text, select);
+    if (this.slept.count) {
+      const done = document.createElement("div");
+      done.className = "membar-free-note";
+      done.textContent = tr(`这次打开以来睡了 ${this.slept.count} 个，省了约 ${formatBytes(this.slept.bytes)}`, `${this.slept.count} put to sleep since Shifu opened, about ${formatBytes(this.slept.bytes)} freed`);
+      const wrap = document.createElement("div");
+      wrap.append(box, done);
+      return wrap;
+    }
+    return box;
   }
 
   /** Closes the frozen conversations one at a time, each checked right before; says which were left open and why. */
@@ -353,7 +471,7 @@ export class MemoryBar {
     names.textContent = frozen.map((f) => `${f.label} ${formatBytes(f.bytes)}`).join(tr("、", ", "));
     const note = document.createElement("div");
     note.className = "membar-free-note";
-    note.textContent = tr("这些都存下了会话编号：关掉后显示「已退出」，点开会按编号接回原来那一个对话。", "Each has a saved session id: they show as Exited, and opening one reopens exactly that conversation by its id.");
+    note.textContent = tr("这些都存下了会话编号：点开会按编号接回原来那一个对话。Claude 和 Codex 的对话显示「睡着」，别的对话给它发消息也会叫醒它。", "Each has a saved session id: opening one reopens exactly that conversation by its id. Claude and Codex ones show as Asleep, and a message from another conversation wakes them too.");
     const actions = document.createElement("div");
     actions.className = "membar-free-actions";
     const n = frozen.length;
@@ -450,6 +568,6 @@ export class MemoryBar {
       row(tr("页面", "Pages"), s.web, 0, tr("WebKit 替 Shifu 跑页面、图形和网络的几个进程", "WebKit processes running Shifu's pages, graphics and networking"), "membar-sub"),
       row("tmux", s.tmux, 0, tr("托管所有对话终端的 tmux 服务", "The tmux server hosting all conversation terminals"), "membar-sub"),
     ];
-    this.list.replaceChildren(head, ...agents, ...strays, ...shifu, ...this.offer(r));
+    this.list.replaceChildren(head, ...agents, ...strays, ...shifu, ...this.offer(r), this.sleepSetting());
   }
 }

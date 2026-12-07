@@ -1,4 +1,6 @@
 //! The real CLI, disk queue, tmux adapter and hook acknowledgement, with only the terminal boundary isolated.
+mod common;
+
 use shifu::{
     agent::{Agent, Kind},
     inbox::{self, Phase},
@@ -9,9 +11,21 @@ use std::fs;
 use std::io::Write;
 use std::process::{Command, Stdio};
 
-#[test]
-fn queued_native_input_preserves_drafts_and_never_retries_an_ambiguous_send() {
-    let root = std::env::temp_dir().join(format!("shifu-inbox-{}", std::process::id()));
+/// One test at a time: each points the process environment at its own fixture.
+static TURN: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+struct Fixture {
+    root: std::path::PathBuf,
+    home: std::path::PathBuf,
+    native_log: std::path::PathBuf,
+    agent: Agent,
+    _turn: std::sync::MutexGuard<'static, ()>,
+}
+
+/// A fake tmux with one Codex conversation in pane `%1`, and the environment pointing at them.
+fn fixture(name: &str) -> Fixture {
+    let _turn = TURN.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    let root = std::env::temp_dir().join(format!("shifu-inbox-{name}-{}", std::process::id()));
     fs::create_dir_all(root.join("home/agents")).unwrap();
     fs::create_dir_all(root.join("codex/sessions")).unwrap();
     let native_log = root.join("codex/sessions/rollout-native-demo.jsonl");
@@ -22,7 +36,7 @@ fn queued_native_input_preserves_drafts_and_never_retries_an_ambiguous_send() {
     .unwrap();
     let home = root.join("home");
     let fake = root.join("tmux");
-    fs::write(
+    common::write_script(
         &fake,
         r##"#!/usr/bin/env python3
 import os, pathlib, sys
@@ -49,15 +63,13 @@ elif a[0]=='paste-buffer':
  if (p/'edit-after-paste').exists(): text=text.replace('blue file','bluefile')
  screen.write_text('Working\n'+('»' if pane=='%3' else '›')+' '+text+'\nGPT-6')
  if (p/'stop-on-paste').exists(): (p/'STOP').touch()
+ if (p/'scroll-after-paste').exists(): (p/'copy-mode').touch()
 elif a[0]=='send-keys':
  with (p/'enters').open('a') as f: f.write('Enter\n')
  if (p/'fail').exists(): sys.exit(1)
  screen.write_text('Working\n'+('»' if pane=='%3' else '›')+' Ask Codex to do anything\nGPT-6')
 "##,
-    )
-    .unwrap();
-    use std::os::unix::fs::PermissionsExt;
-    fs::set_permissions(&fake, fs::Permissions::from_mode(0o755)).unwrap();
+    );
     let agent = Agent {
         name: "codex-demo".into(),
         kind: Kind::Codex,
@@ -72,14 +84,14 @@ elif a[0]=='send-keys':
         last_message: None, waiting_for: None, approval: None,
         model: None,
         effort: None,
-        label: None, turn_done: false, prompted: None, rev: 0,
+        label: None, turn_done: false, prompted: None, asleep: false, rev: 0,
     };
     fs::write(
         home.join("agents/codex-demo.json"),
         serde_json::to_vec(&agent).unwrap(),
     )
     .unwrap();
-    // This test binary has one test; other integration binaries have separate environments.
+    // The tests of this binary take turns (`fixture`'s guard); other integration binaries have separate environments.
     unsafe {
         std::env::set_var("SHIFU_HOME", &home);
         std::env::set_var("SHIFU_SOCKET", "inbox-fixture");
@@ -87,6 +99,12 @@ elif a[0]=='send-keys':
         std::env::set_var("INBOX_FIXTURE", &root);
         std::env::set_var("CODEX_HOME", root.join("codex"));
     }
+    Fixture { root, home, native_log, agent, _turn }
+}
+
+#[test]
+fn queued_native_input_preserves_drafts_and_never_retries_an_ambiguous_send() {
+    let Fixture { root, home, native_log, agent, _turn } = fixture("delivery");
     let cli = |args: &[&str]| {
         Command::new(env!("CARGO_BIN_EXE_shifu"))
             .args(args)
@@ -488,5 +506,33 @@ elif a[0]=='send-keys':
     inbox::pump_one(&home, std::slice::from_ref(&replacement), &Tmux::from_env()).unwrap();
     assert_eq!(inbox::receipt(&home, &replacement.name, "stale").unwrap().phase, Phase::Cancelled);
     assert_eq!(fs::read(root.join("enters")).unwrap(), before);
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn a_pane_scrolled_back_between_the_paste_and_the_enter_is_not_submitted_or_retried() {
+    let Fixture { root, home, agent, _turn, .. } = fixture("scrolled-after-paste");
+    fs::write(root.join("screen"), "Working\n› Ask Codex to do anything\nGPT-6").unwrap();
+    inbox::enqueue(&home, &agent, "scrolled", "read this when you are back", None, None).unwrap();
+    // Not in copy mode when the pane is looked at; another tmux client enters it right after the paste.
+    fs::write(root.join("scroll-after-paste"), "").unwrap();
+    inbox::pump_one(&home, std::slice::from_ref(&agent), &Tmux::from_env()).unwrap();
+    assert_eq!(fs::read_to_string(root.join("pastes")).unwrap(), "read this when you are back\n");
+    assert!(root.join("copy-mode").exists());
+    assert!(!root.join("enters").exists(), "Enter would have gone to copy mode");
+    let receipt = inbox::receipt(&home, &agent.name, "scrolled").unwrap();
+    assert_eq!(receipt.phase, Phase::Unknown);
+    assert_eq!(
+        receipt.reason.as_deref(),
+        Some("composer changed after paste; input not submitted, inspect original pane")
+    );
+    // Back at the latest output with an empty box: the unsent message is still not sent a second time.
+    fs::remove_file(root.join("scroll-after-paste")).unwrap();
+    fs::remove_file(root.join("copy-mode")).unwrap();
+    fs::write(root.join("screen"), "Working\n› Ask Codex to do anything\nGPT-6").unwrap();
+    inbox::pump_one(&home, std::slice::from_ref(&agent), &Tmux::from_env()).unwrap();
+    assert_eq!(fs::read_to_string(root.join("pastes")).unwrap(), "read this when you are back\n");
+    assert!(!root.join("enters").exists());
+    assert_eq!(inbox::receipt(&home, &agent.name, "scrolled").unwrap().phase, Phase::Unknown);
     fs::remove_dir_all(root).unwrap();
 }

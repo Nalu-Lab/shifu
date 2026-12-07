@@ -7,6 +7,7 @@ import { vendorIcon } from "./vendoricons";
 import { antigravityLines } from "./antigravity";
 import { findAgent, getActiveAgent, getAgents, reportError, subscribe } from "./store";
 import { getClis, isInstalled, onClisChange } from "./models";
+import { whileShown } from "./visibility";
 
 const REFRESH_MS = 15000;
 /** How long each vendor stays on the rotating line. Picked by hand. */
@@ -38,8 +39,8 @@ export class LimitsBar {
     window.setInterval(() => {
       if (!document.hidden && document.hasFocus()) this.refresh();
     }, 60_000);
-    window.setInterval(() => this.render(), REFRESH_MS);
-    window.setInterval(() => {
+    whileShown(() => this.render(), REFRESH_MS);
+    whileShown(() => {
       if (this.unfolded || this.pointed) return;
       this.render(true);
     }, TURN_MS);

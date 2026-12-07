@@ -1,9 +1,10 @@
 //! `Ctrl-b n` asks for an agent and a folder, then runs `shifu new`. The folder comes from `#{pane_current_path}`, so a
 //! folder named with quotes, `$`, `;` or `#(…)` used to break out of the shell command. Drives the real binding on an
 //! isolated tmux server with an attached client, and checks the answers reach `shifu new` unchanged.
+mod common;
+
 use std::fs;
 use std::io::Read;
-use std::os::unix::fs::PermissionsExt;
 use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -31,8 +32,7 @@ fn new_prompt_passes_awkward_folder_unchanged() {
     let folder = folder.canonicalize().unwrap();
     let record = dir.join("args.txt");
     let fake = dir.join("fake shifu");
-    fs::write(&fake, format!("#!/bin/sh\nfor a in \"$@\"; do printf '[%s]\\n' \"$a\"; done > '{}'\n", record.display())).unwrap();
-    fs::set_permissions(&fake, fs::Permissions::from_mode(0o700)).unwrap();
+    common::write_script_mode(&fake, format!("#!/bin/sh\nfor a in \"$@\"; do printf '[%s]\\n' \"$a\"; done > '{}'\n", record.display()), 0o700);
 
     let tmux_bin = shifu::tmux::find_tmux_bin();
     let conf = shifu::tmux::conf_text(fake.to_str().unwrap(), &tmux_bin.to_string_lossy());

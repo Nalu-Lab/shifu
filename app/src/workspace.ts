@@ -18,7 +18,8 @@ import { tr } from "./i18n";
 import { markFor, vendorIcon } from "./vendoricons";
 import { TerminalPanel } from "./terminal";
 import { FILE_PREFIX, FilePanel, isFilePanel, setFileOpener } from "./preview";
-import { findAgent, getCurrentId, getCurrentTask, getTasks, reportError, subscribe } from "./store";
+import { findAgent, getAgentOrder, getAgents, getCurrentId, getCurrentTask, getTasks, reportError, subscribe } from "./store";
+import { taskLead } from "./tasks";
 import { agentLabel } from "./format";
 import { showMenu } from "./menu";
 import { type DockPort, TaskDock } from "./taskdock";
@@ -43,8 +44,14 @@ export interface WorkspaceHooks {
   /** 添加项目: the folder dialog, then a task there with the default agent. */
   addProject(): void;
   activeChanged(name: string | null): void;
+  /** The user chose this conversation's tab themselves: a click on it, or Enter or Space with the keyboard on
+   *  it. Never called for a tab that came to the front another way (a restored layout, a task switch, a launch, a
+   *  neighbour closing). */
+  tabChosen(name: string): void;
   selectTask(id: string): Promise<void>;
   endAgent(name: string): void;
+  /** A tab's "Make Lead" (#355). */
+  makeLead(name: string): void;
   tabClosed(message: string): void;
 }
 
@@ -53,7 +60,12 @@ interface ClosedPanel {
   groupId: string;
   index: number;
   options: Pick<AddPanelOptions, "id" | "component" | "tabComponent" | "title" | "params" | "renderer">;
+  /** Closed together ("Only the lead", #364): one Undo reopens them all. */
+  batch?: number;
 }
+
+/** How many closed tabs Undo can bring back. */
+const HISTORY = 20;
 
 /** A just-opened panel's agent may not be in the list yet; give the list this long to catch up. */
 const GRACE_MS = 5000;
@@ -171,6 +183,7 @@ export class Workspace {
   private readonly pending = new Map<string, number>();
   private readonly taskDock: TaskDock;
   private closed: ClosedPanel[] = [];
+  private batches = 0;
 
   constructor(root: HTMLElement, private readonly hooks: WorkspaceHooks) {
     this.api = createDockview(root, {
@@ -182,7 +195,7 @@ export class Workspace {
         : undefined,
       createComponent: (o): IContentRenderer => (o.name === "file" ? new FilePanel() : TerminalPanel.create(o.id)),
       createTabComponent: (o): ITabRenderer => o.name === "agent"
-        ? new AgentTab((id) => this.closeTab(id), hooks.endAgent)
+        ? new AgentTab((id) => this.closeTab(id), hooks.endAgent, hooks.makeLead)
         : new FileTab((id) => this.closeTab(id)),
       createRightHeaderActionComponent: (group) => new GroupActions(group, hooks),
       createWatermarkComponent: () => new EmptyState(hooks),
@@ -198,6 +211,17 @@ export class Workspace {
       this.open(name, { group: e.group, direction: POSITION_TO_DIRECTION[e.position], index: e.index });
     });
     this.api.onDidActivePanelChange((e) => hooks.activeChanged(e.panel && !isFilePanel(e.panel.id) ? e.panel.id : null));
+    // Told from the user's own click or key, not from the panel becoming active: that also happens when a layout
+    // is restored, a task is switched to, a launch places its tab or the tab in front is closed (#348).
+    root.addEventListener("click", (e) => {
+      // Its close button (which opens a menu) handles its own click, as dockview's own listener sees too. Only a
+      // plain primary click chooses: dockview brings a tab forward on the primary button alone, and a Control-click
+      // is the Mac's right click (WebKit may still deliver either as a click).
+      if (!e.defaultPrevented && e.button === 0 && !e.ctrlKey) this.chosenTab(e.target, false);
+    });
+    root.addEventListener("keydown", (e) => {
+      if ((e.key === "Enter" || e.key === " ") && !e.isComposing) this.chosenTab(e.target, true);
+    });
     setFileOpener((path, line, fromGroup) => this.openFile(path, line, fromGroup as DockviewGroupPanel | undefined));
 
     const port: DockPort = {
@@ -219,10 +243,28 @@ export class Workspace {
     this.api.onDidLayoutChange(() => this.taskDock.changed());
   }
 
+  /** Reports the conversation whose tab a click or key landed on (tab.ts names it on the tab). A key counts on the
+   *  tab itself, where dockview takes Enter and Space as choosing it; a click anywhere on the tab but in a field
+   *  (its name being edited). */
+  private chosenTab(target: EventTarget | null, onTabItself: boolean): void {
+    if (!(target instanceof Element)) return;
+    const tab = target.closest(".dv-tab");
+    if (!tab || (onTabItself ? tab !== target : target.closest("input"))) return;
+    const name = tab.querySelector<HTMLElement>(".agent-tab")?.dataset.agent;
+    if (name) this.hooks.tabChosen(name);
+  }
+
   /** Show the task's saved layout, minus agents moved out of it and plus agents moved into it since. */
   async show(task: { id: string; agents: readonly string[] }): Promise<void> {
-    await this.taskDock.show(task.id, task.agents.filter((n) => findAgent(n)));
+    const present = task.agents.filter((n) => findAgent(n));
+    // One window per task (#369): with no saved layout, a task of several opens on its lead alone; the others open
+    // in the drawer when the person asks for them.
+    const full = getTasks().find((t) => t.id === task.id);
+    const lead = full ? taskLead(full, getAgents(), getAgentOrder()[task.id]) : undefined;
+    await this.taskDock.show(task.id, lead && present.length > 1 ? [lead.name] : present);
     this.reconcile();
+    // The task now on screen may already have its lead in front, so no layout event says it changed.
+    this.screenChanged?.();
   }
 
   /** Save the move in affected layouts too, so restarting cannot bring an old copy back. */
@@ -264,8 +306,12 @@ export class Workspace {
   }
 
   /** Calls `report` with the conversations on screen after every tab, split, group or focus change. */
+  /** Set by `watchOnScreen`: tells the watcher the screen may have changed. */
+  private screenChanged: (() => void) | null = null;
+
   watchOnScreen(report: (names: string[]) => void): void {
     const now = () => report(this.visibleAgents());
+    this.screenChanged = now;
     this.api.onDidLayoutChange(now);
     this.api.onDidActivePanelChange(now);
     this.api.onDidActiveGroupChange(now);
@@ -278,6 +324,14 @@ export class Workspace {
       const id = g.activePanel?.id;
       return id && !isFilePanel(id) ? [id] : [];
     });
+  }
+
+  /** The keyboard to the terminal in front, unless a text field has it. */
+  focusActive(): void {
+    const field = document.activeElement;
+    if (field instanceof HTMLInputElement || (field instanceof HTMLTextAreaElement && !field.closest(".term-panel"))) return;
+    const content = this.api.activePanel?.view.content;
+    if (content instanceof TerminalPanel) content.focus();
   }
 
   activeAgent(): string | null {
@@ -344,11 +398,42 @@ export class Workspace {
     if (panel) this.closeTab(panel.id);
   }
 
-  /** Only explicit panel closes enter history; task switches, moves and ending an agent do not. */
-  closeTab(id: string): void {
+  /** Conversations with an open tab in the task on screen, shown or behind. */
+  openAgents(): string[] {
+    return this.api.panels.map((panel) => panel.id).filter((id) => !isFilePanel(id));
+  }
+
+  /** "Only the lead" (#364): bring `lead`'s tab to the front and close `others`, each into the reopen history, with
+   *  one note for all of them. */
+  onlyLead(lead: string, others: readonly string[]): void {
+    this.open(lead);
+    const closed = others.filter((id) => id !== lead && this.closeTab(id, true));
+    if (closed.length) {
+      const batch = ++this.batches;
+      this.closed.slice(-closed.length).forEach((tab) => { tab.batch = batch; });
+      this.trimHistory();
+      this.hooks.tabClosed(tr(`已收起 ${closed.length} 个对话，它们照常运行`, `Collapsed ${closed.length} conversation${closed.length === 1 ? "" : "s"}; they keep running`));
+    }
+  }
+
+  /** Keeps the reopen history to the last `HISTORY` closes, dropping whole actions from the oldest end: a batch
+   *  goes as one, and the newest action always stays, however many tabs it closed (#364). */
+  private trimHistory(): void {
+    while (this.closed.length > HISTORY) {
+      const oldest = this.closed[0];
+      const newest = this.closed[this.closed.length - 1];
+      if (oldest.batch !== undefined && oldest.batch === newest.batch) return;
+      const n = oldest.batch === undefined ? 1 : this.closed.findIndex((tab) => tab.batch !== oldest.batch);
+      this.closed.splice(0, n === -1 ? this.closed.length : n);
+    }
+  }
+
+  /** Only explicit panel closes enter history; task switches, moves and ending an agent do not. `quiet`: no note
+   *  (the caller gives one for several). False when there was no such tab to close. */
+  closeTab(id: string, quiet = false): boolean {
     const panel = this.api.getPanel(id);
     const taskId = this.taskDock.shown;
-    if (!panel || !taskId) return;
+    if (!panel || !taskId) return false;
     const saved = panel.toJSON();
     const closed: ClosedPanel = {
       taskId,
@@ -365,13 +450,24 @@ export class Workspace {
     };
     panel.api.close();
     this.closed.push(closed);
-    if (this.closed.length > 20) this.closed.shift();
+    if (!quiet) this.trimHistory();
+    if (quiet) return true;
     const agent = findAgent(id);
     this.hooks.tabClosed(agent ? tr(`已收起 ${agentLabel(agent)}`, `Collapsed ${agentLabel(agent)}`) : tr(`已关闭 ${panel.title ?? id}`, `Closed ${panel.title ?? id}`));
+    return true;
   }
 
   /** Restore one tab without replacing any layout changes made after it was closed. */
   async reopenClosed(): Promise<void> {
+    const first = await this.reopenOne();
+    if (first?.batch === undefined) return;
+    while (this.closed.at(-1)?.batch === first.batch) {
+      if (!(await this.reopenOne())) return;
+    }
+  }
+
+  /** Reopens the latest closed tab that can be, and says which; null when none could. */
+  private async reopenOne(): Promise<ClosedPanel | null> {
     let tab: ClosedPanel | undefined;
     while ((tab = this.closed.pop())) {
       const taskId = tab.taskId;
@@ -383,20 +479,21 @@ export class Workspace {
       // not added to that other task, and stays ready to reopen (#317).
       if (getCurrentId() !== taskId || this.taskDock.shown !== taskId) {
         this.closed.push(tab);
-        return;
+        return null;
       }
       const existing = this.api.getPanel(id);
       if (existing) {
         existing.api.setActive();
-        return;
+        return tab;
       }
       const group = this.api.getGroup(tab.groupId) ?? this.api.activeGroup;
       this.api.addPanel({
         ...tab.options,
         ...(group ? { position: { referenceGroup: group.id, direction: "within", index: tab.index } } : {}),
       });
-      return;
+      return tab;
     }
+    return null;
   }
 
   /** Close panels whose agent is gone from the list. */

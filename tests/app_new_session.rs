@@ -1,6 +1,8 @@
 //! Conversations started on the desktop app's tmux server live in sessions of their own name, which is how the app
 //! opens them. `shifu new` run inside the app used to put them in the terminal workbench's `shifu` session instead,
 //! where the app failed with "can't find session". Runs against an isolated `shifu-app-…` server.
+mod common;
+
 use shifu::{agent, app_session, tmux::Tmux};
 use std::fs;
 use std::process::Command;
@@ -72,8 +74,7 @@ fn app_conversations_get_their_own_session() {
     // 2. One already in the workbench's session (made by an older `shifu new`), with its sidebar beside it.
     let fake_shifu = home.join("bin/shifu");
     fs::create_dir_all(fake_shifu.parent().unwrap()).unwrap();
-    fs::write(&fake_shifu, "#!/bin/sh\nexec sleep 600\n").unwrap();
-    fs::set_permissions(&fake_shifu, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+    common::write_script(&fake_shifu, "#!/bin/sh\nexec sleep 600\n");
     let sidebar = format!("'{}' sidebar", fake_shifu.display());
     let workbench_window = |name: &str| {
         // As `open_agent_window` starts one: named after the conversation, SHIFU_ID in its environment.

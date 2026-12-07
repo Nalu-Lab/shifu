@@ -551,7 +551,7 @@ fn create_agent_in(
         last_message: None, waiting_for: None, approval: None,
         model: model.map(str::to_string),
         effort: effort.map(str::to_string),
-        label: (command == "terminal").then(|| "终端".to_string()), turn_done: false, prompted: Some(false), rev: 0,
+        label: (command == "terminal").then(|| "终端".to_string()), turn_done: false, prompted: Some(false), asleep: false, rev: 0,
     })?;
     let name = record.name.clone();
     let started = write_settings(cfg, kind).and_then(|settings| {
@@ -657,7 +657,9 @@ fn restart_agent(cfg: &Config, name: &str, retry: bool) -> Res<()> {
         if let Some(current) = agent::load(name)? {
             let window_id = live_pane.as_ref().and(current.window_id.clone());
             let kept = current.after_failed_relaunch(&before, &written);
-            agent::save(&Agent { status: Status::Exited, status_since: now_secs(), pane_id: live_pane, window_id, ..kept })?;
+            // Still the conversation that was asleep: it stays asleep, so the next message tries to wake it again.
+            let asleep = before.asleep && kept.session_id == before.session_id;
+            agent::save(&Agent { status: Status::Exited, status_since: now_secs(), pane_id: live_pane, window_id, asleep, ..kept })?;
         }
     }
     launched
@@ -716,6 +718,10 @@ pub struct Seen {
     pub name: String,
     pub session_id: String,
     pub rev: u64,
+    /// Shifu's own sleep of a long-waiting conversation (#361), not the person's click: it is also left open while
+    /// something it started serves on a port (`serves`), which would end with it.
+    #[serde(default)]
+    pub sleep: bool,
 }
 
 /// Why `record` may not be closed now, or `Ok` when it may: still the revision seen, of the same saved conversation
@@ -740,6 +746,116 @@ fn closable(record: &Agent, seen: &Seen, pane: Option<&str>, panes: &std::collec
         return Err(crate::trf!("「{name}」{}，只关在等回复的对话", "{name} is {}; only conversations waiting on a reply are closed", status.label()));
     }
     check(record)
+}
+
+/// The pane's input box is positively empty (`inbox::box_surely_empty`, stricter than the queue's check): a sleep
+/// would lose a draft, so anything that might be one keeps the conversation awake.
+fn composer_blank(tmux: &Tmux, pane: &str, kind: agent::Kind) -> bool {
+    tmux.run(["capture-pane", "-e", "-p", "-t", pane]).is_ok_and(|screen| crate::inbox::box_surely_empty(kind, &screen))
+}
+
+/// A process the sleep's signal could reach, as `ps` shows it, with the file it runs (`exe`) when known.
+#[derive(Debug, Clone)]
+pub struct Proc {
+    pub pid: i32,
+    pub ppid: i32,
+    pub pgid: i32,
+    pub zombie: bool,
+    pub exe: Option<String>,
+}
+
+/// The only helper a sleep may stop alongside the agent: the system's `caffeinate`, which Claude runs to keep the Mac
+/// awake and whose one job ends with it. Told by the file it runs, not its name. Anything else under an agent may be
+/// doing work, an interpreter or a plugin's server included, however it was started (review of #362, 2026-12-06).
+pub const SAFE_TO_STOP: &[&str] = &["/usr/bin/caffeinate"];
+
+/// The processes a sleep's signal to the agent `pid` could end that are not known to be safe to stop (#361):
+/// everything below the agent, at any depth, and everything in its process group, each judged by the file it runs
+/// (`SAFE_TO_STOP`), never by its parent or when it started. A process that has ended and waits to be reaped does
+/// nothing. A list without the agent vouches for nothing.
+pub fn strays(procs: &[Proc], pid: i32) -> Vec<i32> {
+    let Some(agent) = procs.iter().find(|p| p.pid == pid) else { return vec![pid] };
+    let mut reach = vec![pid];
+    let mut i = 0;
+    while i < reach.len() {
+        let parent = reach[i];
+        reach.extend(procs.iter().filter(|p| p.ppid == parent && !reach.contains(&p.pid)).map(|p| p.pid).collect::<Vec<_>>());
+        i += 1;
+    }
+    if agent.pgid == pid {
+        reach.extend(procs.iter().filter(|p| p.pgid == pid && !reach.contains(&p.pid)).map(|p| p.pid).collect::<Vec<_>>());
+    }
+    let safe = |p: &Proc| p.exe.as_deref().is_some_and(|exe| SAFE_TO_STOP.contains(&exe));
+    procs.iter().filter(|p| p.pid != pid && reach.contains(&p.pid) && !p.zombie && !safe(p)).map(|p| p.pid).collect()
+}
+
+/// The file a process runs, from the system rather than its command line.
+#[cfg(target_os = "macos")]
+fn executable(pid: i32) -> Option<String> {
+    let mut buf = vec![0u8; 4096];
+    // SAFETY: the buffer is as long as the size passed; the call writes at most that many bytes.
+    let n = unsafe { libc::proc_pidpath(pid, buf.as_mut_ptr().cast(), buf.len() as u32) };
+    (n > 0).then(|| String::from_utf8_lossy(&buf[..n as usize]).into_owned())
+}
+
+#[cfg(not(target_os = "macos"))]
+fn executable(pid: i32) -> Option<String> {
+    std::fs::read_link(format!("/proc/{pid}/exe")).ok().map(|p| p.to_string_lossy().into_owned())
+}
+
+/// Whether the sleep's signal to `pid` could end something besides it and what is safe to stop (`strays`): a job a
+/// turn left running, say. `None` when that cannot be told.
+fn stray_work(pid: i32) -> Option<bool> {
+    let limits = crate::subprocess::Limits { timeout: std::time::Duration::from_secs(5), max_bytes: 8 << 20, own_group: true };
+    let mut ps = std::process::Command::new(crate::subprocess::system_tool("ps"));
+    ps.args(["-axo", "pid=,ppid=,pgid=,stat="]).env("LC_ALL", "C").stdin(std::process::Stdio::null());
+    let out = crate::subprocess::run(&mut ps, &limits).ok().filter(|o| o.status.is_some_and(|s| s.success()) && !o.timed_out() && !o.stdout_truncated)?;
+    let procs: Vec<Proc> = String::from_utf8_lossy(&out.stdout).lines().filter_map(|l| {
+        let mut it = l.split_whitespace();
+        let (pid, ppid, pgid) = (it.next()?.parse().ok()?, it.next()?.parse().ok()?, it.next()?.parse().ok()?);
+        Some(Proc { pid, ppid, pgid, zombie: it.next()?.starts_with('Z'), exe: None })
+    }).collect();
+    if !procs.iter().any(|p| p.pid == pid) {
+        return None;
+    }
+    // Only what is reached is looked up; a pid gone by now reads as unknown, which keeps it awake.
+    let reached: Vec<Proc> = strays(&procs, pid).iter().filter_map(|s| procs.iter().find(|p| p.pid == *s)).map(|p| Proc { exe: executable(p.pid), ..p.clone() }).collect();
+    let mut known: Vec<Proc> = procs.iter().filter(|p| !reached.iter().any(|r| r.pid == p.pid)).cloned().collect();
+    known.extend(reached);
+    Some(!strays(&known, pid).is_empty())
+}
+
+fn stray_refusal(name: &str, pid: i32) -> Res<()> {
+    match stray_work(pid) {
+        Some(false) => Ok(()),
+        Some(true) => Err(crate::trf!("「{name}」下面还有它跑的程序在运行（比如后台任务），没有让它睡", "{name} still has a program it ran going (a background job, say); it was left running")),
+        None => Err(crate::trf!("「{name}」没能确认它跑的程序都结束了，没有让它睡", "{name}: could not confirm the programs it ran have ended; it was left running")),
+    }
+}
+
+/// Whether a program `pid` started (not `pid` itself: Claude and Codex keep a local port of their own) listens on a
+/// TCP port: a dev server or preview it runs would end with it. `None` when that cannot be told.
+fn serves(pid: i32) -> Option<bool> {
+    let procs = crate::memory::Procs::snapshot();
+    // A listing that failed or missed the process cannot say what is below it.
+    if !procs.contains(pid) {
+        return None;
+    }
+    let below: Vec<i32> = procs.tree(pid).into_iter().filter(|p| *p != pid).collect();
+    if below.is_empty() {
+        return Some(false);
+    }
+    let list = below.iter().map(i32::to_string).collect::<Vec<_>>().join(",");
+    let mut lsof = std::process::Command::new("lsof");
+    lsof.args(["-nP", "-a", "-p", &list, "-iTCP", "-sTCP:LISTEN", "-t"]);
+    let limits = crate::subprocess::Limits { timeout: std::time::Duration::from_secs(5), max_bytes: 1 << 16, own_group: true };
+    let out = crate::subprocess::run(&mut lsof, &limits).ok().filter(|o| !o.timed_out())?;
+    // lsof exits 1 with nothing printed when no such file is open; a pid printed is a listener.
+    match (out.status.and_then(|s| s.code()), out.stdout.iter().any(|b| !b.is_ascii_whitespace())) {
+        (_, true) => Some(true),
+        (Some(0 | 1), false) => Some(false),
+        _ => None,
+    }
 }
 
 /// The exact process a close signals: the pane's process, its group and when it started. A pid reused by another
@@ -792,6 +908,29 @@ fn process_identity(pid: i32) -> Option<(i32, u64)> {
     Some((fields.get(2)?.parse().ok()?, fields.get(19)?.parse().ok()?))
 }
 
+/// The last `lines` lines a conversation shows, read-only, for a look through the glass without opening its tab
+/// (#364), as `shifu read` gives them: wrapped lines joined, trailing blank ones dropped. `None` when it has no pane
+/// of its own to read (never started here, or the pane is not confirmed as its own).
+pub fn peek(name: &str, lines: u32) -> Res<Option<String>> {
+    agent::check_name(name)?;
+    let Some(record) = agent::load(name)? else { return Ok(None) };
+    let Some(pane) = record.pane_id.clone() else { return Ok(None) };
+    let tmux = Tmux::from_env();
+    if !matches!(owns(&tmux, &pane, &record), Owner::Yes) {
+        return Ok(None);
+    }
+    let start = format!("-{}", lines.clamp(1, 200));
+    let screen = tmux.run(["capture-pane", "-J", "-p", "-S", &start, "-t", &pane])?;
+    Ok(Some(last_lines(&screen, lines.clamp(1, 200) as usize)))
+}
+
+/// The last `n` lines of a captured screen, without the blank lines under its last text.
+pub fn last_lines(screen: &str, n: usize) -> String {
+    let lines: Vec<&str> = screen.lines().map(str::trim_end).collect();
+    let end = lines.iter().rposition(|l| !l.is_empty()).map_or(0, |i| i + 1);
+    lines[end.saturating_sub(n)..end].join("\n")
+}
+
 /// Ends an idle conversation's agent to free its memory, as if it had quit by itself (#285): its pane stays,
 /// dead, its record stays with its session id, so it shows as exited and opening it resumes the same conversation
 /// (`resume_agent`). Only on the user's word, for the conversation as they saw it (`Seen`). `check` is asked again
@@ -818,6 +957,18 @@ pub fn close_idle(seen: &Seen, check: &dyn Fn(&Agent) -> Res<()>) -> Res<()> {
     if !matches!(owns(&tmux, &pane, &record), Owner::Yes) || !target.current(&tmux, &pane) {
         return Err(format!("{name}: pane {pane} is not confirmed as its own; nothing was closed"));
     }
+    // Only a conversation a message can wake (`bridge::woken`, the queue's kinds) is put to sleep.
+    if seen.sleep && !matches!(record.kind, agent::Kind::Claude | agent::Kind::Codex) {
+        return Err(crate::trf!("「{name}」这类对话收到消息时叫不醒，没有让它睡", "{name} is a kind a message cannot wake; it was left running"));
+    }
+    if seen.sleep {
+        match serves(target.pid) {
+            Some(false) => {}
+            Some(true) => return Err(crate::trf!("「{name}」启动的程序在监听端口（比如开发服务器），没有让它睡", "{name} started a program that listens on a port (a dev server, say); it was left running")),
+            None => return Err(crate::trf!("「{name}」没能确认它启动的程序没在监听端口，没有让它睡", "{name}: could not confirm nothing it started listens on a port; it was left running")),
+        }
+        stray_refusal(name, target.pid)?;
+    }
     let ended = || Target::of(target.pid) != Some(target);
     for signal in [libc::SIGHUP, libc::SIGKILL] {
         {
@@ -829,6 +980,15 @@ pub fn close_idle(seen: &Seen, check: &dyn Fn(&Agent) -> Res<()>) -> Res<()> {
             closable(&now, seen, Some(&pane), &tmux.known_panes()?, check)?;
             if !target.current(&tmux, &pane) {
                 return Err(format!("{name}: pane {pane} has another process now; nothing more was signalled"));
+            }
+            // Shifu's own sleep keeps a reply being typed: a saved session brings the conversation back, not a
+            // draft in its input box. Only a box positively seen empty, as the queue sees it before it types (#361).
+            if seen.sleep && signal == libc::SIGHUP && !composer_blank(&tmux, &pane, now.kind) {
+                return Err(crate::trf!("「{name}」的输入框里有没发出的字（或认不出输入框），没有让它睡", "{name} has unsent text in its input box (or the box could not be read); it was left running"));
+            }
+            // Again just before the signal: a job may have started since the first look.
+            if seen.sleep && signal == libc::SIGHUP {
+                stray_refusal(name, target.pid)?;
             }
             // Last, after the transcript scan and the process probe, and held while the signal goes out: a report
             // of what is on screen that arrives meanwhile either lands before this look or waits until after.
@@ -859,9 +1019,15 @@ pub fn close_idle(seen: &Seen, check: &dyn Fn(&Agent) -> Res<()>) -> Res<()> {
     // SessionEnd, or newer activity) stands.
     let _lock = agent::lock()?;
     let current = agent::load(name)?.ok_or_else(|| format!("no agent named {name}"))?;
-    let unchanged = current.rev == seen.rev && current.session_id.as_deref() == Some(seen.session_id.as_str()) && current.pane_id.as_deref() == Some(pane.as_str());
-    if unchanged {
-        agent::save(&Agent { status: Status::Exited, status_since: now_secs(), turn_done: false, ..current })?;
+    let same = current.session_id.as_deref() == Some(seen.session_id.as_str()) && current.pane_id.as_deref() == Some(pane.as_str());
+    // Asleep is what a message can wake (`bridge::woken`): Claude and Codex. Other kinds closed by hand show Exited.
+    let wakeable = matches!(current.kind, agent::Kind::Claude | agent::Kind::Codex);
+    if same && current.rev == seen.rev {
+        agent::save(&Agent { status: Status::Exited, status_since: now_secs(), turn_done: false, asleep: wakeable, ..current })?;
+    } else if wakeable && same && current.status == Status::Exited && !current.asleep {
+        // Its own SessionEnd hook, run as the signal ended it, wrote Exited first: still this conversation in this
+        // pane, ended by this close, so it is marked asleep as well and a message can wake it (#361).
+        agent::save(&Agent { asleep: true, ..current })?;
     }
     Ok(())
 }
@@ -942,6 +1108,14 @@ pub fn reveal(cwd: &str) -> Res<()> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_peek_is_the_last_lines_above_the_blank_bottom() {
+        let screen = "one\ntwo  \nthree\n\n   \n";
+        assert_eq!(super::last_lines(screen, 2), "two\nthree");
+        assert_eq!(super::last_lines(screen, 10), "one\ntwo\nthree");
+        assert_eq!(super::last_lines("\n\n", 5), "");
+    }
+
     use super::*;
 
     #[test]

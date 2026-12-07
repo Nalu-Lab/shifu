@@ -106,6 +106,37 @@ pub struct Input {
     /// message used to sit unsent in the input box.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub full_text: Option<PathBuf>,
+    /// The conversation that sent it (`shifu tell`/`ask` from inside Shifu, #359), for the task record. Older
+    /// messages say it only in their text ("(from X)", "（X转来）").
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub from: Option<String>,
+    /// What kind of message it is, kept apart from its id (#366): a caller may pick any id for a queued tell, and
+    /// only a `shifu tell` hands work over that reports back. None for an older message or a plain one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sent_as: Option<SentAs>,
+    /// When `from` was made, read as the message was queued: a later conversation given the same name before this
+    /// one is taken is not its sender (#366).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub from_created_at: Option<u64>,
+    /// The prompt hook has matched this message to a turn already (`acknowledge`), so a later prompt with the same
+    /// text is not it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub hook_claimed: bool,
+    /// How many turns of its session had ended when it was written into the conversation (`turns_ended`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub turns_ended: Option<u64>,
+}
+
+/// What a message from another conversation is (#366).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SentAs {
+    /// `shifu tell`: work handed over; the turn it starts reports back.
+    Tell,
+    /// `shifu ask`: answered with `shifu reply`, not reported.
+    Ask,
+    /// A report going back (`report::report_back`); it never starts one of its own.
+    Report,
 }
 
 /// Longest message the queue takes; a longer one has to be saved elsewhere and pointed at.
@@ -208,7 +239,20 @@ pub fn enqueue(
     expires_at: Option<u64>,
     stop_file: Option<&Path>,
 ) -> Res<Input> {
-    enqueue_input(home, agent, id, text, expires_at, stop_file, None)
+    enqueue_input(home, agent, id, text, expires_at, stop_file, None, None, None)
+}
+
+/// `enqueue`, recording the conversation that sends it (#359).
+pub fn enqueue_from(home: &Path, agent: &Agent, id: &str, text: &str, from: Option<&str>, expires_at: Option<u64>,
+                    stop_file: Option<&Path>) -> Res<Input> {
+    enqueue_input(home, agent, id, text, expires_at, stop_file, None, from, None)
+}
+
+/// `enqueue_from`, saying what kind of message it is (#366).
+#[allow(clippy::too_many_arguments)]
+pub fn enqueue_sent(home: &Path, agent: &Agent, id: &str, text: &str, from: Option<&str>, sent_as: SentAs,
+                    expires_at: Option<u64>, stop_file: Option<&Path>) -> Res<Input> {
+    enqueue_input(home, agent, id, text, expires_at, stop_file, None, from, Some(sent_as))
 }
 
 /// A task introduction may already have a receipt even when the membership index was not saved.
@@ -217,7 +261,7 @@ pub fn enqueue_introduction(home: &Path, agent: &Agent, task_id: &str, text: &st
     let prefix = format!("goal-{task_id}-");
     let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
     let id = format!("{prefix}{}", stamp.as_nanos());
-    enqueue_input(home, agent, &id, text, None, None, Some(&prefix))
+    enqueue_input(home, agent, &id, text, None, None, Some(&prefix), None, None)
 }
 
 fn previous_introduction(dir: &Path, prefix: &str, agent: &Agent, startup_pane_pid: Option<u32>, text: &str) -> Res<Option<Input>> {
@@ -236,8 +280,10 @@ fn previous_introduction(dir: &Path, prefix: &str, agent: &Agent, startup_pane_p
     Ok(None)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn enqueue_input(home: &Path, agent: &Agent, id: &str, text: &str, expires_at: Option<u64>,
-                 stop_file: Option<&Path>, introduction_prefix: Option<&str>) -> Res<Input> {
+                 stop_file: Option<&Path>, introduction_prefix: Option<&str>, from: Option<&str>,
+                 sent_as: Option<SentAs>) -> Res<Input> {
     if !matches!(agent.kind, Kind::Codex | Kind::Claude) {
         return Err("queued input currently supports Codex and Claude conversations".into());
     }
@@ -338,6 +384,11 @@ fn enqueue_input(home: &Path, agent: &Agent, id: &str, text: &str, expires_at: O
         transcript_scanned: transcript_offset,
         native_receipt_end: None,
         full_text,
+        from: from.map(str::to_string),
+        sent_as,
+        from_created_at: from.filter(|_| sent_as.is_some()).and_then(|from| crate::report::load(home, from)).map(|a| a.created_at),
+        hook_claimed: false,
+        turns_ended: None,
     };
     save(&dest, &input)?;
     Ok(input)
@@ -545,6 +596,35 @@ fn composer_line(kind: Kind, lines: &[&str]) -> Option<(usize, char)> {
 
 pub fn composer_empty(kind: Kind, screen: &str) -> bool {
     composer_empty_at(kind, screen, None)
+}
+
+/// Stricter than `composer_empty`, for closing a conversation (#361), where a draft taken for empty is lost: only the
+/// layouts the agents draw today with nothing typed count, and anything else is a draft. Claude: the box's line holds
+/// nothing but dim text (its suggestion; with colour off, nothing at all) and the rule under the box comes on the very
+/// next line. Codex: the box's line holds only its dim placeholder, which it draws only while nothing is typed (on
+/// every Codex screen on Eddie's Mac, 2026-12-06), and a blank line follows; with colour off nothing counts.
+pub fn box_surely_empty(kind: Kind, screen: &str) -> bool {
+    let styled: Vec<Vec<(char, bool)>> = screen.lines().map(styled).collect();
+    let plain: Vec<String> = styled.iter().map(|line| line.iter().map(|(c, _)| c).collect()).collect();
+    let lines: Vec<&str> = plain.iter().map(String::as_str).collect();
+    let Some((at, marker)) = composer_line(kind, &lines) else { return false };
+    let coloured = screen.contains("\x1b[");
+    let after: Vec<(char, bool)> = styled[at].iter().copied().skip_while(|(c, _)| *c != marker).skip(1).collect();
+    let only_dim = after.iter().all(|(c, dim)| c.is_whitespace() || (*dim && coloured));
+    let rest = &lines[at + 1..];
+    match kind {
+        Kind::Claude => {
+            let rule = rest.first().is_some_and(|l| { let t = l.trim(); !t.is_empty() && t.chars().all(|c| c == '─') });
+            only_dim && rule
+        }
+        // Codex draws its placeholder, dim, only while nothing is typed; typed words are not dim, and without colour
+        // the two cannot be told apart. Under an empty box comes a blank line before its footer.
+        Kind::Codex => {
+            let text: String = after.iter().filter(|(_, dim)| *dim).map(|(c, _)| c).collect();
+            coloured && only_dim && text.trim() == "Ask Codex to do anything" && rest.first().is_some_and(|l| l.trim().is_empty())
+        }
+        _ => false,
+    }
 }
 
 /// The pane is in tmux's copy mode (the user scrolled back). `capture-pane`, the cursor and a paste still reach the
@@ -947,6 +1027,8 @@ impl InboxPump {
                     if input.expires_at.is_some_and(|end| now_secs() >= end)
                         || input.stop_file.as_ref().is_some_and(|p| p.exists())
                         || !current_target(&input, tmux)?
+                        // Another tmux client can enter copy mode during the pause; Enter would go to that mode.
+                        || scrolled_back(tmux, &input.pane)
                         || !composer_contains(agent.kind, &screen, &input.text)
                     {
                         return Err(
@@ -965,6 +1047,8 @@ impl InboxPump {
                             input.transcript = None;
                         }
                     }
+                    // Still under the inbox lock that `turn_ended` takes: no turn can end between this and Enter.
+                    input.turns_ended = turns_ended(home, &input.agent, input.session_id.as_deref());
                     tmux.run(["send-keys", "-t", &input.pane, "Enter"])?;
                     Ok::<_, String>(())
                 })();
@@ -1129,11 +1213,11 @@ fn native_received(input: &mut Input, history: &[(PathBuf, Input)]) -> Res<bool>
     Ok(false)
 }
 
-/// A native UserPromptSubmit hook confirms receipt; writing bytes alone does not.
-pub fn acknowledge(home: &Path, agent: &Agent, prompt: &str) -> Res<()> {
+/// A native UserPromptSubmit hook confirms receipt; writing bytes alone does not. Returns the message it confirmed.
+pub fn acknowledge(home: &Path, agent: &Agent, prompt: &str) -> Res<Option<Input>> {
     let dir = directory(home, &agent.name)?;
     if !dir.exists() {
-        return Ok(());
+        return Ok(None);
     }
     let _lock = lock(&dir)?;
     let mut history = inputs(home, &agent.name)?;
@@ -1141,8 +1225,10 @@ pub fn acknowledge(home: &Path, agent: &Agent, prompt: &str) -> Res<()> {
     let mut written = history.iter().enumerate().filter(|(_, (_, row))| {
         matches(row, agent) && row.phase == Phase::Written && row.text.trim() == prompt.trim()
     });
-    let Some((index, _)) = written.next() else { return Ok(()) };
-    if written.next().is_some() { return Ok(()); }
+    let Some((index, _)) = written.next() else {
+        return claim_seen(home, &mut history, agent, prompt);
+    };
+    if written.next().is_some() { return Ok(None); }
 
     // A hook and its transcript row are two observations of the same submission.
     // Resolve earlier hook receipts before giving this text to the pending input.
@@ -1163,12 +1249,83 @@ pub fn acknowledge(home: &Path, agent: &Agent, prompt: &str) -> Res<()> {
         && same_conversation(row, agent) && row.text.trim() == prompt.trim()
         && matches!(row.phase, Phase::Delivering | Phase::Written | Phase::Received | Phase::Unknown)
         && !(row.phase == Phase::Received && row.native_receipt_end.is_some_and(|end| end <= candidate.transcript_offset))) {
-        return Ok(());
+        return Ok(None);
     }
+    // Confirmed either way; but it may begin this turn's handover only when it was written after the session's last
+    // turn ended (#366). One written before could be that earlier turn's, even when the transcript cannot show it.
+    let reports = written_this_turn(home, agent, candidate);
     let (dest, input) = &mut history[index];
     input.phase = Phase::Received;
     input.reason = None;
-    save(dest, input)
+    input.hook_claimed = true;
+    save(dest, input)?;
+    Ok(reports.then(|| input.clone()))
+}
+
+/// Whether `candidate` was written into the conversation after its session's last turn ended: as many turns of that
+/// session had ended when it was delivered as have now. False whenever that cannot be shown (no count kept at
+/// delivery, or none readable now).
+fn written_this_turn(home: &Path, agent: &Agent, candidate: &Input) -> bool {
+    let session = candidate.session_id.as_deref().or(agent.session_id.as_deref());
+    candidate.turns_ended.is_some() && candidate.turns_ended == turns_ended(home, &agent.name, session)
+}
+
+/// Per session id, how many of its turns have ended (`turn_ended`).
+type Stopped = std::collections::BTreeMap<String, Ended>;
+
+#[derive(Clone, Copy, Default, Serialize, Deserialize)]
+struct Ended {
+    turns: u64,
+}
+
+/// How many turns of `session` have ended, read under the inbox lock as a message is delivered (#366): a turn that
+/// ends after that makes the message an earlier turn's, even when the transcript did not grow. None: unreadable.
+fn turns_ended(home: &Path, name: &str, session: Option<&str>) -> Option<u64> {
+    let session = session.filter(|s| !s.is_empty())?;
+    let stopped = read_stopped(&stopped_file(home, name).ok()?).ok()?;
+    Some(stopped.get(session).map_or(0, |ended| ended.turns))
+}
+
+fn stopped_file(home: &Path, name: &str) -> Res<PathBuf> {
+    Ok(directory(home, name)?.join(".stopped"))
+}
+
+fn read_stopped(path: &Path) -> Res<Stopped> {
+    match fs::read_to_string(path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Stopped::new()),
+        Err(e) => Err(e.to_string()),
+        Ok(text) => serde_json::from_str(&text).map_err(|e| e.to_string()),
+    }
+}
+
+/// A turn of `agent` ended: count it for its session, so a message delivered before it is never taken for a later
+/// prompt (`written_this_turn`).
+pub fn turn_ended(home: &Path, agent: &Agent) -> Res<()> {
+    let Some(session) = agent.session_id.as_deref().filter(|s| !s.is_empty()) else { return Ok(()) };
+    let path = stopped_file(home, &agent.name)?;
+    let dir = directory(home, &agent.name)?;
+    fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    let _lock = lock(&dir)?;
+    // An unreadable record is not overwritten: no message is then given to a turn until it is fixed or removed.
+    let mut stopped = read_stopped(&path)?;
+    stopped.entry(session.to_string()).or_default().turns += 1;
+    write_atomic(&path, &serde_json::to_string(&stopped).map_err(|e| e.to_string())?)
+}
+
+/// The transcript scan can confirm a message before its prompt hook runs (#366): then the hook takes the one
+/// message the scan confirmed with this text, delivered in this same turn (`written_this_turn`), that no hook took
+/// yet, once. None when there is not exactly one.
+fn claim_seen(home: &Path, history: &mut [(PathBuf, Input)], agent: &Agent, prompt: &str) -> Res<Option<Input>> {
+    let mut seen = history.iter().enumerate().filter(|(_, (_, row))| {
+        matches(row, agent) && row.phase == Phase::Received && row.native_receipt_end.is_some() && !row.hook_claimed
+            && row.sent_as.is_some() && row.text.trim() == prompt.trim() && written_this_turn(home, agent, row)
+    });
+    let Some((index, _)) = seen.next() else { return Ok(None) };
+    if seen.next().is_some() { return Ok(None); }
+    let (dest, input) = &mut history[index];
+    input.hook_claimed = true;
+    save(dest, input)?;
+    Ok(Some(input.clone()))
 }
 
 #[cfg(test)]
@@ -1641,7 +1798,35 @@ mod tests {
         assert!(composer_contains(Kind::Claude, &screen, &row.text));
         let short = enqueue(&home, &agent, "short", "（组长转来）测完告诉我", None, None).unwrap();
         assert_eq!((short.text.as_str(), short.full_text.is_none()), ("（组长转来）测完告诉我", true));
+        // The sender is kept with the message (#359), and only when there is one.
+        let sent = enqueue_from(&home, &agent, "sent", "测完了", Some("codex-a"), None, None).unwrap();
+        assert_eq!(read(&path(&home, "demo", "sent").unwrap()).unwrap().from.as_deref(), Some("codex-a"));
+        assert_eq!(sent.from.as_deref(), Some("codex-a"));
+        assert!(!fs::read_to_string(path(&home, "demo", "short").unwrap()).unwrap().contains("\"from\""));
         fs::remove_dir_all(home).unwrap();
+    }
+    #[test]
+    fn closing_takes_only_a_box_that_is_surely_empty() {
+        let rule = "─".repeat(20);
+        let claude = |inside: &str| format!("{rule}\n❯ {inside}\n{rule}\n  ⏵⏵ bypass permissions on");
+        assert!(box_surely_empty(Kind::Claude, &claude("")));
+        // A suggestion is drawn dim; with colour off the same words are a draft.
+        assert!(box_surely_empty(Kind::Claude, &format!("\x1b[0m{}", claude("\x1b[2mrun the tests\x1b[0m"))));
+        assert!(!box_surely_empty(Kind::Claude, &claude("run the tests")));
+        // A draft that starts on a second line, even one reading like Codex's model footer (review, 2026-12-06).
+        assert!(!box_surely_empty(Kind::Claude, &claude("\n  GPT-5 migration plan\n  Preserve the customer notes.")));
+        assert!(!box_surely_empty(Kind::Claude, "❯ \n? for shortcuts"));
+        let codex = "\x1b[1m»\x1b[0m \x1b[2mAsk Codex to do anything\x1b[0m\n\n  \x1b[2mGPT-6.2-Sol xhigh · Main\x1b[0m\n  \x1b[2m← for agents · ? for shortcuts\x1b[0m";
+        assert!(box_surely_empty(Kind::Codex, codex));
+        assert!(!box_surely_empty(Kind::Codex, &codex.replace("\x1b[2mAsk Codex to do anything\x1b[0m", "half a reply")));
+        // As captured from a real Codex (2026-12-06): plain model line, wrapped, bold marks in the footer.
+        let real = "\x1b[1m›\x1b[0m \x1b[2mAsk Codex to do anything\x1b[0m\n\n  GPT-6.2-Astra medium · ~/Desktop/Workspace/nalu-dev · Review Shifu\n  code\n  \x1b[1m←\x1b[0m for agents · \x1b[1m?\x1b[0m for shortcuts";
+        assert!(box_surely_empty(Kind::Codex, real));
+        // Without colour the placeholder and the same words typed look alike (review, 2026-12-06): awake.
+        assert!(!box_surely_empty(Kind::Codex, "» Ask Codex to do anything\n\n  GPT-6.2-Sol xhigh\n  ← for agents · ? for shortcuts"));
+        assert!(!box_surely_empty(Kind::Codex, "\x1b[0m» Ask Codex to do anything\n    the second line of a draft\n\n  GPT-6.2-Sol xhigh"));
+        assert!(!box_surely_empty(Kind::Codex, "» \n  GPT-5 migration plan\n\n  GPT-6.2-Sol xhigh\n  ← for agents · ? for shortcuts"));
+        assert!(!box_surely_empty(Kind::Codex, "» \n\n  GPT-5 migration plan\n  Preserve the customer notes."));
     }
     #[test]
     fn codex_with_the_agents_footer_marks_its_box_with_a_double_angle() {

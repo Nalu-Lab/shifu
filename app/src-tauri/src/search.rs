@@ -742,6 +742,11 @@ impl SearchCache {
     /// Where this session's transcript is: remembered once found, and after a miss not looked for again until the
     /// wait is over (`Lookup::Missing`). The folders are read with no lock held.
     fn path_of(&self, roots: &Roots, s: &Session, now: std::time::Instant) -> Option<PathBuf> {
+        self.path_with(s, now, || transcript_in(roots, s.kind, s.session_id))
+    }
+
+    /// `path_of` with the look at the folders handed in, so a test can place another caller's look inside this one.
+    fn path_with(&self, s: &Session, now: std::time::Instant, look: impl FnOnce() -> Option<PathBuf>) -> Option<PathBuf> {
         let key = (s.kind.to_string(), s.session_id.to_string());
         let wait = match self.paths.lock().unwrap_or_else(|e| e.into_inner()).get(&key) {
             Some(Lookup::Found(path)) => return Some(path.clone()),
@@ -749,13 +754,19 @@ impl SearchCache {
             Some(Lookup::Missing { wait, .. }) => (*wait * 2).min(MISS_WAIT_MAX),
             None => MISS_WAIT,
         };
-        let found = transcript_in(roots, s.kind, s.session_id);
-        let lookup = match &found {
-            Some(path) => Lookup::Found(path.clone()),
-            None => Lookup::Missing { again: now + wait, wait },
+        let found = look();
+        let mut paths = self.paths.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(path) = found else {
+            // Another caller may have looked later than this one and found the file: its hit stays, and answers
+            // this caller too. (A transcript that has gone is dropped by `forget`, never by a miss here.)
+            if let Some(Lookup::Found(path)) = paths.get(&key) {
+                return Some(path.clone());
+            }
+            paths.insert(key, Lookup::Missing { again: now + wait, wait });
+            return None;
         };
-        self.paths.lock().unwrap_or_else(|e| e.into_inner()).insert(key, lookup);
-        found
+        paths.insert(key, Lookup::Found(path.clone()));
+        Some(path)
     }
 
     fn each_in(&self, roots: &Roots, sessions: &[Session], mut f: impl FnMut(&Session, &FileIdx)) {
@@ -985,6 +996,34 @@ mod tests {
             now += wait.as_secs();
         }
         assert_eq!(waits, [2, 4, 8, 16, 16, 16]);
+    }
+
+    #[test]
+    fn a_transcript_one_caller_found_is_kept_when_another_callers_earlier_miss_arrives_after_it() {
+        let scratch = Scratch::new("miss-after-hit");
+        let roots = scratch.roots();
+        std::fs::create_dir_all(&roots.codex).unwrap();
+        let uuid = "0199a2b4-7c1e-7d30-9f6a-2b1c3d4e5f61";
+        let session = Session { agent: "codex-a", kind: "codex", session_id: uuid };
+        let key = ("codex".to_string(), uuid.to_string());
+        let cache = SearchCache::default();
+        let now = std::time::Instant::now();
+        let mut rollout = None;
+        // The first caller looks before the file is written. Before it records its miss, the file appears and a
+        // second caller looks, finds it and records it: all of that happens inside the first caller's look.
+        let late = cache.path_with(&session, now, || {
+            let missed = transcript_in(&roots, session.kind, session.session_id);
+            assert_eq!(missed, None);
+            let written = scratch.write(&format!(".codex/sessions/2026/12/03/rollout-2026-12-03T10-00-00-{uuid}.jsonl"), "");
+            assert_eq!(cache.path_of(&roots, &session, now), Some(written.clone()));
+            rollout = Some(written);
+            missed
+        });
+        let rollout = rollout.unwrap();
+        // The hit stays, the late caller answers with it, and no wait was started.
+        assert!(matches!(cache.paths.lock().unwrap().get(&key), Some(Lookup::Found(path)) if *path == rollout));
+        assert_eq!(late, Some(rollout.clone()));
+        assert_eq!(cache.path_of(&roots, &session, now), Some(rollout));
     }
 
     #[test]

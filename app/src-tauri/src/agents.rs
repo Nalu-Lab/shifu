@@ -47,6 +47,9 @@ pub struct AgentView {
     /// The record's revision (`Agent::rev`): a close goes ahead only while it is still this one.
     pub rev: u64,
     pub exited: bool,
+    /// Ended because Shifu put it to sleep to free memory (#361); opening it or a message wakes it.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub asleep: bool,
     pub progress: Option<shifu::supervision::Progress>,
     pub progress_error: Option<String>,
     /// Messages from other conversations queued for it for over a minute (`HeldMessages`).
@@ -125,6 +128,7 @@ pub fn build_view(
         turn_done: agent.turn_done,
         rev: agent.rev,
         exited: status == Status::Exited,
+        asleep: agent.asleep && status == Status::Exited,
         held: None,
     }
 }
@@ -380,7 +384,7 @@ mod tests {
             model: None,
             effort: None,
             label: None,
-            turn_done: false, prompted: None, rev: 0,
+            turn_done: false, prompted: None, asleep: false, rev: 0,
         }
     }
 

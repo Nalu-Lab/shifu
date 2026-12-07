@@ -2,6 +2,33 @@
 
 [Back to Shifu](../README.md)　[中文](#中文)
 
+## 0.4.18 preview · December 7, 2026
+
+- One window per task: a task with several conversations opens on its lead's tab alone (saved layouts stay as they are). Clicking another conversation of the task (in the team bar, the sidebar or Waiting for you) opens it in a drawer on the right of the lead's window: its real terminal, so you approve or answer right there. "Open as tab" turns it into a tab, and a conversation that already has a tab still opens in it. When another conversation waits for your approval or answer, a line under the team bar says who and what; Answer opens the drawer, which closes by itself once answered. Opening a task lands on its lead instead of jumping to the one that waits. Needs only the app updated.
+- Reports back: when one conversation hands another work with shifu tell, the other's closing message goes back to it by itself once that work is done, so you are not the messenger between them. A turn you start yourself, a shifu ask (which has shifu reply) and a report itself never trigger a report. The task's record shows it as "reported"; the team bar's "Reports back" switch turns it off for a task.
+- 0.4.4 and later can update to this version from inside the app. From 0.4.7 on the signature is the same and every permission is kept; coming from 0.4.4–0.4.6, turn Accessibility and Screen Recording back on for the Computer Use helper in System Settings → Privacy & Security, and macOS may ask again for folders such as Desktop. If the prompts keep coming, see [macOS permissions across updates](MACOS-PERMISSIONS.md).
+
+Built by GitHub from the public source, signed with Apple's Developer ID and notarized by Apple; see BUILD-INFO.json in the package.
+
+## 0.4.17 preview · December 6, 2026
+
+- One door per task: in a task with several conversations, the first one is its lead (right-click another conversation or its tab and choose Make Lead, or drag it to the top), tagged "Lead". Such a task folds to one line in the sidebar by default: what the lead is doing, and how many of the others need you, are working or are done. Clicking the task opens the lead, or first a conversation that needs you. `shifu status` marks the lead, each conversation is told at start who leads its task, and the lead hears when a conversation joins.
+- See through the glass: a task with several conversations gets a small bar over its tabs, one name per conversation, the lead first, each with its status dot; one that needs you is in bold. Rest the pointer on a name to see the last lines it showed (read-only, refreshed while open) without opening a tab for it; click a name to bring its tab to the front. "Only the lead" closes the task's other tabs while those conversations keep running, and one Undo brings them all back.
+- Task record: the record button on a task's row, or Show Record on its right-click menu, lists newest first what the task's conversations told, asked and answered each other and what they signed off. `shifu record [task]` prints the same in a terminal. It reads what Shifu already keeps and stores nothing new; from now on a message between conversations says who sent it, even without `--from`.
+- Save memory: a conversation that finished a turn and waits on your reply is closed by Shifu once it has waited longer than the set time (4 hours by default; Never / 1 / 4 / 24 hours in Process Monitor), and shows as Asleep. Opening it, or a `shifu tell` / `shifu ask` from another conversation, brings back the same conversation by its session id, and the message arrives once it is ready. One with a program still running under it or unsent text in its input box stays awake. While the window is hidden or minimized, Shifu's own refreshes and spinners pause and its process check slows to once a minute.
+- Messages between conversations arrive, and you can see when they do not. With colour off in the terminal (a tmux started with `NO_COLOR`, for example), any link on screen made Claude's suggested next message read as a draft you typed, and a message to that conversation waited until its next turn; that is fixed. A message queued for over a minute shows as an envelope mark on the recipient's sidebar row; hover it for how many wait, for how long and why. `shifu tell` names the reason when it could not deliver. `shifu ask` now also reaches Antigravity, Kimi and other conversations. A message for a terminal that is scrolled back waits until it is back at the latest output.
+- Clicking an exited conversation's tab at the top resumes it, as clicking its name in the sidebar does; choosing the tab from the keyboard counts too. Restoring the layout after a restart, switching tasks or a tab coming to the front on its own still resumes nothing.
+- The window no longer jumps around when you act faster than conversations start and saves finish: pressing ⌘T twice opens and keeps both tabs, picking another task while a new one is starting leaves you where you clicked, a late reply no longer makes a task you just started vanish from the sidebar, and Shifu reopens on the task you looked at last.
+- File links in agent replies: a local file link that a Codex reply shows as its title alone opens Shifu's file menu also when the click comes right as the pointer arrives, as the reply ends, or when the title wraps at the pane's edge; such clicks used to open the file in Codex's own reader inside the terminal. A file link with a line number in a Codex reply (such as `main.rs:42`) can now be clicked, and a wrapped path keeps its link across the indentation of the next line. If a file linked in a Codex conversation disappears, Shifu reports that it cannot find the file and leaves the conversation visible.
+- Safer previews: a local web page previewed in a tab can use only the files in its own folder plus public https resources; it can no longer send requests to any server, reach services on this Mac or your network over http, or submit a form elsewhere. Open pages that fetch live data in your default browser. A single file a page loads in one piece may be at most 64 MB (video and audio are not affected), at most 128 previews are open at once, and a Markdown preview says when images were left out for that reason. A `%` in an image or link file name no longer leaves a Markdown preview blank.
+- Conversation search (⌘K) now finds Kimi Code conversations. Large transcripts are read line by line, so the first search no longer takes a hundred MB of memory at once, and folder links that point back at each other inside `~/.codex/sessions` no longer hang the lookup.
+- Setup: Shifu's own Node.js repairs itself when a version's folder in `~/.shifu/runtime` is incomplete, where every attempt used to download everything and then fail; `NODE_OPTIONS` from your terminal and `~/.curlrc` no longer affect the install. The Setup Checklist and the Welcome Guide no longer leave a dead "Back to Setup" button or a row stuck on "In progress…" when closed while an Install or Sign In tab is still opening, and the menu brings a hidden one back.
+- `shifu sign` keeps working after a conversation is moved to another page with `shifu act right`, `below` or `own`. A master sign-off (`shifu sign --master`) brings up the macOS authentication dialog only when you type it in a terminal of your own; from a Shifu conversation or with no terminal it is refused with no dialog.
+- Also: Process Monitor shows CPU use under system languages that write decimals with a comma (German, French), and reading the process list and the Setup Checklist's checks now have time limits; the new-session menu and sidebar show the official MiniMax Code icon; Autopilot hands its judge the real transcript path and still reports a timeout when the timed-out process has just exited.
+- 0.4.4 and later can update to this version from inside the app. From 0.4.7 on the signature is the same and every permission is kept; coming from 0.4.4–0.4.6, turn Accessibility and Screen Recording back on for the Computer Use helper in System Settings → Privacy & Security, and macOS may ask again for folders such as Desktop. If the prompts keep coming, see [macOS permissions across updates](MACOS-PERMISSIONS.md).
+
+Built by GitHub from the public source, signed with Apple's Developer ID and notarized by Apple; see BUILD-INFO.json in the package.
+
 ## 0.4.16 preview · December 2, 2026
 
 - New users start in their own workspace. My Bots starts empty: add Project Manager and Daily Analysis from "Add or Remove Bots", and their folders are made only when they are opened. Anyone who used Shifu before keeps what they had. New Task and the + on a project row no longer list or preselect the Project Manager's, Daily Analysis's or a bot's own folder; New Task keeps the project you are in when it is your own, otherwise picks your most recent project, or asks you to choose one. Opening the Project Manager no longer hides the first-run guide, and Help → Welcome Guide opens it again at any time. The terminal task that installing an agent opens no longer counts as your project, and Sign In from the Setup Checklist opens in the task where you clicked it.
@@ -315,6 +342,33 @@ Finder standalone rename editors can now be observed, edited and committed; veri
 ## 中文
 
 [回到 Shifu](../README.zh-CN.md)
+
+### 0.4.18 预发布 · 2026-12-07
+
+- 一个任务一个窗口：有几个对话的任务打开时只有组长的标签（已存的布局照旧）。点任务里别的对话（对话栏、侧栏、"等你"列表），它在组长窗口右侧的抽屉里打开，就是它真正的终端，可以在里面批准或回答；"在标签页打开"把它变成标签，已有标签的对话照旧在标签里打开。别的对话在等你批准或回答时，对话栏下面一行写着是谁、等什么，点"去回答"打开抽屉，答完它自己关上。打开任务落在组长上，不再跳到等你的那个对话。只需更新 App。
+- 自动汇报：一个对话用 shifu tell 把事交给另一个对话，对方做完时，它最后的话会自动发回给交代的那个对话，不用你在中间传话。你自己开始的一轮、shifu ask（有 shifu reply）和汇报本身都不会再触发汇报。任务的记录里显示为「汇报」；对话栏上的「自动汇报」开关可以按任务关掉。
+- 0.4.4 及之后的版本可以在 App 里直接更新到这一版。从 0.4.7 起签名相同，授权全部保留；从 0.4.4–0.4.6 更新过来时，Computer Use 助手要在「系统设置 → 隐私与安全性」里重新打开「辅助功能」和「屏幕录制」，macOS 也可能再问一次桌面等文件夹的访问；反复弹出时见 [macOS 权限说明](MACOS-PERMISSIONS.md)。
+
+本包由 GitHub 云端从公开源码构建，用 Apple 开发者证书签名并经 Apple 公证；构建来源见包内 BUILD-INFO.json。
+
+### 0.4.17 预发布 · 2026-12-06
+
+- 一个任务一扇门：任务里有几个对话时，排在最前的是组长（右键别的对话或它的标签可「设为组长」，拖到最上面也一样），旁边标「组长」。这样的任务在侧栏默认收成一行，写着组长在做什么、其他对话各几个在等你、在干活或做完了；点任务就到组长，有对话在等你时先到它。`shifu status` 会标出组长，对话开工时被告知谁是组长，新对话加入时组长会收到通知。
+- 透过玻璃看：一个任务有几个对话时，对话区上方有一条小栏，每个对话一个名字，组长在前，带状态点；需要你的对话加粗。鼠标停在名字上，就能看到它最近显示的几十行（只读，开着时自动刷新），不用为它开标签页；点名字把它的标签页放到最前。「只留组长」把这个任务里其他对话的标签页收起来，对话照常运行，撤销一次全部回来。
+- 任务记录：任务行上的记录按钮或右键「查看记录」，按时间倒序列出这个任务里各对话互相交代、提问、回答和签字的事；`shifu record [任务]` 在终端里看同一份。记录读的是 Shifu 本来就留着的内容，不另存东西；从现在起，对话之间发的消息会注明是谁发的，没写 `--from` 也一样。
+- 省内存：答完一轮、在等你回复的对话，闲置超过设定时间（默认 4 小时；在进程监控里改：从不 / 1 / 4 / 24 小时）就由 Shifu 关掉，显示「睡着」。点开它，或别的对话用 `shifu tell` / `shifu ask` 给它发消息，都会按会话编号接回原来的对话，消息在它准备好后送到。它下面还有程序在跑、或输入框里有没发出的字时不睡。窗口隐藏或最小化时，Shifu 自己的定时刷新和转圈动画也暂停，进程检查放慢到每分钟一次。
+- 对话之间的消息送得到，送不到时也看得见：终端没有颜色时（比如 tmux 里带着 `NO_COLOR`），屏幕上任何一个链接都会让 Claude 建议的下一句话被当成你打的草稿，发给这个对话的消息要等到它下一轮才送进去，现已修复。排队超过一分钟的消息，会在侧栏收件对话那一行显示信封标记，悬停可看有几条、等了多久、为什么没送进去。`shifu tell` 没能送进去时会说明原因。`shifu ask` 现在也能问 Antigravity、Kimi 等对话。终端停在往回翻看的位置时，消息等你回到最新输出再送。
+- 点一下已退出对话的顶部标签页，和点侧栏里它的名字一样，会恢复这个对话；用键盘选中标签页也算。重启后恢复布局、切换任务、标签页自己被顶到前面，仍然不会自动恢复任何对话。
+- 操作快过启动和保存时，窗口不再乱跳：连按两次 ⌘T，两个标签都会打开并保留；新任务还在启动时点了别的任务，就留在你点的那个；较早的回复晚到，不再让刚建的任务从侧栏消失；下次打开 Shifu 时回到你最后看的那个任务。
+- Agent 回复里的文件链接：Codex 回复里只显示标题的本地文件链接，鼠标刚移到就点、回复刚结束时点、或标题在窗格边缘折成两行时，也会弹出 Shifu 的文件菜单；以前这类点击会落到 Codex 自己的终端阅读器里。Codex 回复里带行号的文件链接（如 `main.rs:42`）现在能点开；路径换行时，续行的缩进不再打断链接。Codex 对话中的文件链接失效时，Shifu 会提示文件不存在，聊天仍留在原处。
+- 预览更安全：在标签页预览的本地网页只能用自己文件夹里的文件和公开的 https 资源；不能再向任何服务器发请求，不能通过 http 访问本机或内网的服务，也不能把表单提交到别处。需要实时取数据的页面请用默认浏览器打开。页面一次整个载入的单个文件上限为 64 MB（视频和音频不受影响），同时打开的预览上限为 128 个，Markdown 预览会说明有几张图片因此没有加载。图片或链接的文件名里带 `%` 不再让 Markdown 预览变成空白。
+- 搜索对话（⌘K）现在搜得到 Kimi Code 的对话。很大的对话记录改成一行一行读，第一次搜索不再一次占用上百 MB 内存；`~/.codex/sessions` 里有互相指向的文件夹链接时不再卡死。
+- 准备环境：`~/.shifu/runtime` 里某个版本的目录不完整时，Shifu 自带的 Node.js 能自己修好，以前每次都下载完再失败；你终端里的 `NODE_OPTIONS` 和 `~/.curlrc` 文件不再影响安装。「准备情况」和「欢迎指南」在安装、登录的标签页还没打开时被关掉，不会再留下点了没反应的「返回准备情况」按钮或一直显示「进行中…」的那一行，藏起来的窗口能从菜单带回来。
+- `shifu sign` 在对话被 `shifu act right`、`below`、`own` 挪到别的页以后照样能签字。师傅签字（`shifu sign --master`）只在你本人从自己的终端输入时才弹出 macOS 认证；从 Shifu 对话里或没有终端的地方运行会直接拒绝，不弹窗。
+- 另外：进程监控在使用逗号小数点的系统语言（如德语、法语）下也能显示 CPU 占用，读取进程列表和「准备情况」里的检查都有时限；新建会话菜单和侧栏为 minimax-code 显示 MiniMax Code 官方图标；Autopilot 交给判断器的是真正的对话记录路径，超时的进程恰好已经退出时仍然报告超时。
+- 0.4.4 及之后的版本可以在 App 里直接更新到这一版。从 0.4.7 起签名相同，授权全部保留；从 0.4.4–0.4.6 更新过来时，Computer Use 助手要在「系统设置 → 隐私与安全性」里重新打开「辅助功能」和「屏幕录制」，macOS 也可能再问一次桌面等文件夹的访问；反复弹出时见 [macOS 权限说明](MACOS-PERMISSIONS.md)。
+
+本包由 GitHub 云端从公开源码构建，用 Apple 开发者证书签名并经 Apple 公证；构建来源见包内 BUILD-INFO.json。
 
 ### 0.4.16 预发布 · 2026-12-02
 

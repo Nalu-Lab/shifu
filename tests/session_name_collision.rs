@@ -1,9 +1,10 @@
 //! tmux turns `.` into `_` in session names, so conversations in folders `my.proj` and `my_proj` used to get one
 //! session name between them: the second failed to start ("duplicate session"), and keys meant for one could reach
 //! the other. Runs against an isolated `shifu-app-…` server.
+mod common;
+
 use shifu::{agent, app_session};
 use std::fs;
-use std::os::unix::fs::PermissionsExt;
 use std::process::Command;
 use std::time::Duration;
 
@@ -27,8 +28,7 @@ fn folders_differing_only_by_dot_and_underscore_get_separate_sessions() {
         fs::create_dir_all(dir.join("bin")).unwrap();
         // The "terminal" conversations run this instead of a login shell: it echoes what is typed into it.
         let shell = dir.join("bin/echo-shell");
-        fs::write(&shell, "#!/bin/sh\nexec cat\n").unwrap();
-        fs::set_permissions(&shell, fs::Permissions::from_mode(0o755)).unwrap();
+        common::write_script(&shell, "#!/bin/sh\nexec cat\n");
         let socket = format!("shifu-app-collision-{}", std::process::id());
         let output = Command::new(std::env::current_exe().unwrap())
             .args(["--exact", "folders_differing_only_by_dot_and_underscore_get_separate_sessions", "--nocapture"])

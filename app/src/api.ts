@@ -8,7 +8,7 @@ import type { Goals, TaskGoal } from "./progress";
 import type { AgentModels } from "./models";
 import type { Changed, TaskFile } from "./tasks";
 import type { CatAppearance } from "./cattraits";
-import type { Grant, PreviewKind } from "./untrusted";
+import { previewRefusal, type Grant, type PreviewKind } from "./untrusted";
 
 /** The numbered list; apply it with the store's `receiveAgents`, never `setAgents` (an older list is dropped). */
 export const agentsList = async () => asAgentsSnapshot(await invoke<AgentsSnapshot | AgentView[]>("agents_list"));
@@ -52,7 +52,7 @@ export const resourcesGet = () => invoke<Resources>("resources_get");
 export const onScreenSet = (names: string[]) => invoke<void>("on_screen_set", { names });
 /** Ends one idle conversation, as the user saw it (its record's revision), to free memory; it reopens exactly by
  *  its saved session id. Rejects with the reason when it was left open. */
-export const agentCloseIdle = (seen: { name: string; session_id: string; rev: number }) => invoke<void>("agent_close_idle", { seen });
+export const agentCloseIdle = (seen: { name: string; session_id: string; rev: number; sleep?: boolean }) => invoke<void>("agent_close_idle", { seen });
 export type PowerMode = "off" | "system" | "display";
 export interface PowerStatus {
   mode: PowerMode;
@@ -121,7 +121,24 @@ export const taskDelete = (id: string) => invoke<TaskFile>("task_delete", { id }
 export const projectReorder = (paths: string[]) => invoke<TaskFile>("project_reorder", { paths });
 export const taskReorder = (project: string, ids: string[]) => invoke<TaskFile>("task_reorder", { project, ids });
 /** Drag a conversation within its task: the whole displayed order of that task is sent. */
+/** One line of a task's record (#359), as `shifu::record::Event`. */
+export interface RecordEvent {
+  at: number;
+  kind: "told" | "asked" | "answered" | "reported" | "signed" | "sent_back";
+  from: string | null;
+  to: string | null;
+  text: string;
+  commit?: string;
+}
+/** What the task's conversations told, asked, answered and signed, oldest first (the last 200). */
+export const taskRecord = (id: string) => invoke<RecordEvent[]>("task_record", { id });
+/** The team bar's "Reports back" switch (#366): `quiet` stops the task's conversations reporting back. */
+export const taskSetQuietReports = (task: string, quiet: boolean) => invoke<TaskFile>("task_set_quiet_reports", { task, quiet });
+/** The last `lines` lines a conversation shows, read-only (#364); null when it has no pane of its own to read. */
+export const agentPeek = (name: string, lines: number) => invoke<string | null>("agent_peek", { name, lines });
 export const agentReorder = (task: string, names: string[]) => invoke<TaskFile>("agent_reorder", { task, names });
+/** "Make Lead" (#355): `names` is the new order, the lead first. The lead and the task's others are told. */
+export const taskMakeLead = (task: string, names: string[]) => invoke<TaskFile>("task_make_lead", { task, names });
 /** Each task's 终点／重点／清单 file, by task id. */
 export const taskGoalsGet = () => invoke<Record<string, TaskGoal>>("task_goals_get");
 /** Saves an edit made on top of `expected`. `saved` is false when the file changed meanwhile: nothing was written
@@ -152,7 +169,8 @@ export const pathOpen = (target: string) => invoke<void>("path_open", { target }
 export const fileRead = (path: string) => invoke<ArrayBuffer>("file_read", { path });
 export const docxPreview = (path: string) => invoke<string>("docx_preview", { path });
 /** Opens what showing `path` as `kind` needs on the `preview:` protocol, which serves nothing otherwise (preview.rs). */
-export const previewAllow = (path: string, kind: PreviewKind) => invoke<Grant>("preview_allow", { path, kind });
+export const previewAllow = (path: string, kind: PreviewKind) =>
+  invoke<Grant>("preview_allow", { path, kind }).catch((reason) => { throw previewRefusal(reason); });
 export const previewRelease = (id: string) => invoke<void>("preview_release", { id });
 export const fileSave = (path: string, expected: string, text: string) => invoke<void>("file_save", { path, expected, text });
 /** Raw bytes in the body; the name in a header, percent-encoded because headers are ASCII. */

@@ -258,7 +258,7 @@ pub fn cmd_new(args: &[String]) -> Res<()> {
         last_message: None, waiting_for: None, approval: None,
         model: None,
         effort: None,
-        label: None, turn_done: false, prompted: Some(false), rev: 0,
+        label: None, turn_done: false, prompted: Some(false), asleep: false, rev: 0,
     })?;
     let name = record.name.clone();
     let launch = agent_command_with(kind, &parsed.agent, &shifu_str, &settings_path, &parsed.extra, perms, Some(&users));

@@ -91,6 +91,10 @@ pub struct Agent {
     /// existed, which cannot tell (#313).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub prompted: Option<bool>,
+    /// Shifu closed it to free memory while it waited on a reply (#285, #361): it is `Exited` but comes back exactly as
+    /// it was, when it is opened or sent a message (`shifu tell`/`ask` wake it). Cleared by any save that is not Exited.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub asleep: bool,
     /// Raised by every save of the record (`save`), so anyone holding an older copy can tell it changed since, even
     /// within the same second. Records from before it start at 0.
     #[serde(default)]
@@ -364,7 +368,8 @@ fn save_in(dir: &Path, agent: &Agent) -> Res<()> {
     let _lock = lock_dir(dir)?;
     // One past both the copy being saved and what is on disk, so the revision only ever moves forward.
     let on_disk = fs::read_to_string(&dest).ok().and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok()).and_then(|v| v["rev"].as_u64()).unwrap_or(0);
-    let agent = &Agent { rev: agent.rev.max(on_disk) + 1, ..agent.clone() };
+    // Asleep only while it has ended: a resume, a hook or any other status ends the sleep (#361).
+    let agent = &Agent { rev: agent.rev.max(on_disk) + 1, asleep: agent.asleep && agent.status == Status::Exited, ..agent.clone() };
     let text = serde_json::to_string_pretty(agent).map_err(|e| crate::trf!("序列化失败: {e}", "Serializing failed: {e}"))?;
     // A temporary file of its own per save: two threads of one process saving the same record once shared
     // `.<name>.<pid>.tmp`, so one could rename the other's half-written file into place.
@@ -689,7 +694,7 @@ mod tests {
             last_message: None, waiting_for: None, approval: None,
             model: None,
             effort: None,
-            label: None, turn_done: false, prompted: None, rev: 0,
+            label: None, turn_done: false, prompted: None, asleep: false, rev: 0,
         }
     }
 

@@ -529,10 +529,8 @@ mod tests {
         assert!(path.contains('/'), "{path}");
         assert_eq!(login_shell_path("/nonexistent/shell", Duration::from_secs(1)), None);
 
-        use std::os::unix::fs::PermissionsExt;
         let hung = std::env::temp_dir().join(format!("shifu-hung-shell-{}", std::process::id()));
-        std::fs::write(&hung, "#!/bin/sh\nsleep 30\n").unwrap();
-        std::fs::set_permissions(&hung, std::fs::Permissions::from_mode(0o755)).unwrap();
+        crate::test_common::write_script(&hung, "#!/bin/sh\nsleep 30\n");
         let started = Instant::now();
         assert_eq!(login_shell_path(&hung.to_string_lossy(), Duration::from_millis(300)), None);
         assert!(started.elapsed() < Duration::from_secs(5));
@@ -541,11 +539,9 @@ mod tests {
 
     #[test]
     fn a_shell_that_prints_more_than_a_pipe_holds_still_answers() {
-        use std::os::unix::fs::PermissionsExt;
         let chatty = std::env::temp_dir().join(format!("shifu-chatty-shell-{}", std::process::id()));
         // 256 KiB of rc-file noise on each stream before the PATH, far past any pipe buffer.
-        std::fs::write(&chatty, format!("#!/bin/sh\nhead -c 262144 /dev/zero | tr '\\0' x >&2\nhead -c 262144 /dev/zero | tr '\\0' x\nprintf '%s' '{START}/chatty/bin{END}'\n")).unwrap();
-        std::fs::set_permissions(&chatty, std::fs::Permissions::from_mode(0o755)).unwrap();
+        crate::test_common::write_script(&chatty, format!("#!/bin/sh\nhead -c 262144 /dev/zero | tr '\\0' x >&2\nhead -c 262144 /dev/zero | tr '\\0' x\nprintf '%s' '{START}/chatty/bin{END}'\n"));
         let started = Instant::now();
         assert_eq!(login_shell_path(&chatty.to_string_lossy(), Duration::from_secs(5)).as_deref(), Some("/chatty/bin"));
         assert!(started.elapsed() < Duration::from_secs(4));

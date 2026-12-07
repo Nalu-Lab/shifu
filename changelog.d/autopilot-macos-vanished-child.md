@@ -1,2 +1,0 @@
-- Autopilot 在 macOS 上判断命令超时后，如果子进程恰好已经退出，仍然报告「超时」，不再被一条「没有权限」的错误盖掉。
-- Autopilot on macOS: when a judged command times out and its child has just exited, the timeout is still reported instead of being replaced by a "permission denied" error.

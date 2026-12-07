@@ -6,7 +6,7 @@ import { docxPreview, fileRead, fileSave, pathOpen, pathReveal, previewAllow, pr
 import { CANNOT_SHOW, cannotShow, wordFormat } from "./filekind";
 import { reportError } from "./store";
 import { tr } from "./i18n";
-import { PAGE_SANDBOX, TabGrants, markdownImageAllowed, markdownTarget, previewUrl, type PreviewKind } from "./untrusted";
+import { PAGE_SANDBOX, PreviewRefused, TabGrants, markdownImageAllowed, markdownTarget, previewUrl, type PreviewKind } from "./untrusted";
 
 const IMAGE: Record<string, string> = {
   png: "image/png",
@@ -244,10 +244,24 @@ export class FilePanel implements IContentRenderer {
       return { img, target };
     });
     article.append(source.content);
+    // Each local image holds a preview open, and those are limited in number: past the limit the reader is told how
+    // many images are missing. An image refused for any other reason stays empty without a word.
+    const missing = note("");
+    missing.classList.add("file-images-note");
+    let refused = 0;
+    const notShown = (error: unknown) => {
+      if (!(error instanceof PreviewRefused && error.full)) return;
+      refused += 1;
+      missing.textContent = tr(
+        `有 ${refused} 张本地图片没有加载：同时打开的预览已到上限。先关掉一些别的文件标签页，再关掉这个标签页、重新打开这个文件。`,
+        `${refused} local ${refused === 1 ? "image was" : "images were"} not loaded: too many previews are open at once. Close some other file tabs, then close this tab and open the file again.`,
+      );
+      if (!missing.parentNode) article.prepend(missing);
+    };
     for (const { img, target } of images) {
       if (!target) continue;
       if ("url" in target) img.src = target.url;
-      else if (markdownImageAllowed(target.file)) void this.showFile(target.file, "image", (url) => { img.src = url; }).catch(() => {});
+      else if (markdownImageAllowed(target.file)) void this.showFile(target.file, "image", (url) => { img.src = url; }).catch(notShown);
     }
     article.addEventListener("click", (event) => {
       const link = (event.target as Element).closest<HTMLAnchorElement>("a[href]");
