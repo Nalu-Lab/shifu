@@ -902,7 +902,8 @@ final class Provider {
             truncated: renderer.truncated,
             maxDepthReached: renderer.maxDepthReached,
             appWindowIds: inventory.map(\.candidate.windowId).sorted(),
-            captureId: screenshot == nil ? nil : registerCapture(namespace: namespace, windows: stack, subject: capture.windowId, region: capture.bounds),
+            captureId: screenshot == nil || !CaptureCoverCheck.stack(stack, shows: capture.windowId, at: capture.bounds) ? nil
+                : registerCapture(namespace: namespace, windows: stack, subject: capture.windowId, region: capture.bounds),
             stack: stack,
             namespace: namespace
         )
@@ -1007,7 +1008,9 @@ final class Provider {
     private func click(params: [String: JSONValue]) throws -> [String: Any] {
         try rejectCaptureIdWithElements(params, keys: ["elementIndex"])
         let capture = try redeemCapture(params)
-        try precheckCaptureBeforeForeground(capture, params: params, pointKeys: [("x", "y")])
+        try precheckCapture(capture, params: params, pointKeys: [("x", "y")])
+        // Raising the target for --restore-window can hide a window that covered an element since the last read.
+        let preRaise = isForegroundRequest(params) ? onScreenCaptureWindows() : nil
         let snapshot = try currentSnapshot(params: params)
         let button = try mouseButton(params["mouseButton"]?.string)
         let count = try positiveInteger(params["clickCount"]?.number, defaultValue: 1, name: "clickCount")
@@ -1034,7 +1037,7 @@ final class Provider {
                 return actionMetadata(targetWindowId: snapshot.windowId, path: "accessibility", actionName: actionName)
             }
             if let point = center(record.localFrame, in: snapshot.windowBounds) {
-                try requireCaptureCurrent(try elementBaseline(params, snapshot: snapshot), snapshot: snapshot, points: [point])
+                try requireElementPointCurrent(try elementBaseline(params, snapshot: snapshot), snapshot: snapshot, points: [point], preRaise: preRaise)
                 try clickPointer(at: point, button: button, count: count, modifiers: modifiers, snapshot: snapshot, foreground: foreground, element: record.element)
                 return actionMetadata(
                     targetWindowId: snapshot.windowId,
@@ -1222,7 +1225,9 @@ final class Provider {
     private func scroll(params: [String: JSONValue]) throws -> [String: Any] {
         try rejectCaptureIdWithElements(params, keys: ["elementIndex"])
         let capture = try redeemCapture(params)
-        try precheckCaptureBeforeForeground(capture, params: params, pointKeys: [("x", "y")])
+        try precheckCapture(capture, params: params, pointKeys: [("x", "y")])
+        // Raising the target for --restore-window can hide a window that covered an element since the last read.
+        let preRaise = isForegroundRequest(params) ? onScreenCaptureWindows() : nil
         let snapshot = try currentSnapshot(params: params)
         let direction = try scrollDirection(try requiredString(params, "direction"))
         let pages = try positiveNumber(params["pages"]?.number, defaultValue: 1, name: "pages")
@@ -1239,7 +1244,7 @@ final class Provider {
             guard let point = center(record.localFrame, in: snapshot.windowBounds) else {
                 throw ProviderError.coded("element_not_found", "element \(record.index) has no scrollable frame")
             }
-            try requireCaptureCurrent(try elementBaseline(params, snapshot: snapshot), snapshot: snapshot, points: [point])
+            try requireElementPointCurrent(try elementBaseline(params, snapshot: snapshot), snapshot: snapshot, points: [point], preRaise: preRaise)
             try scrollPointer(at: point, direction: direction, pages: pages, snapshot: snapshot, params: params)
             return actionMetadata(targetWindowId: snapshot.windowId, path: "synthetic", fallbackReason: "actionUnsupported")
         }
@@ -1252,7 +1257,8 @@ final class Provider {
     private func drag(params: [String: JSONValue]) throws -> [String: Any] {
         try rejectCaptureIdWithElements(params, keys: ["fromElementIndex", "toElementIndex"])
         let capture = try redeemCapture(params)
-        try precheckCaptureBeforeForeground(capture, params: params, pointKeys: [("fromX", "fromY"), ("toX", "toY")])
+        try precheckCapture(capture, params: params, pointKeys: [("fromX", "fromY"), ("toX", "toY")])
+        let preRaise = isForegroundRequest(params) ? onScreenCaptureWindows() : nil
         let snapshot = try currentSnapshot(params: params)
         try requireOnScreenWindow(snapshot)
         let start: CGPoint
@@ -1270,7 +1276,9 @@ final class Provider {
             }
             start = fromPoint
             end = toPoint
-            baseline = try elementBaseline(params, snapshot: snapshot)
+            let elementBase = try elementBaseline(params, snapshot: snapshot)
+            try requireElementPointCurrent(elementBase, snapshot: snapshot, points: [start, end], preRaise: preRaise)
+            baseline = elementBase
         } else {
             start = try coordinatePoint(params: params, xKey: "fromX", yKey: "fromY", snapshot: snapshot)
             end = try coordinatePoint(params: params, xKey: "toX", yKey: "toY", snapshot: snapshot)
@@ -1412,7 +1420,8 @@ final class Provider {
             else { continue }
             let running = NSRunningApplication(processIdentifier: pid)
             let bundleId = running?.bundleIdentifier
-            if disclosure.excludes(.init(pid: pid, bundleId: bundleId)) {
+            // An owner that cannot be looked up (it may have just quit) cannot be cleared: leave it out.
+            if running == nil || disclosure.excludes(.init(pid: pid, bundleId: bundleId)) {
                 excludedWindows += 1
                 continue
             }
@@ -1420,7 +1429,7 @@ final class Provider {
                   let display = ScreenshotGeometry.displayIndex(for: bounds, displays: displays.map(\.frame))
             else { continue }
             perDisplay[display].append([
-                "app": jsonNullable(running?.localizedName ?? info[kCGWindowOwnerName as String] as? String),
+                "app": jsonNullable(running?.localizedName),
                 "bundleId": jsonNullable(bundleId),
                 "pid": Int(pid),
                 "windowId": Int(number.uint32Value),
@@ -1580,7 +1589,7 @@ final class Provider {
                 "scaleY": scaleY,
                 "region": ["x": Double(crop.points.minX), "y": Double(crop.points.minY), "width": Double(crop.points.width), "height": Double(crop.points.height)],
                 "windowId": Int(windowId),
-                "captureId": jsonNullable(registerCapture(
+                "captureId": !CaptureCoverCheck.stack(stack, shows: windowId, at: bounds) ? NSNull() : jsonNullable(registerCapture(
                     namespace: snapshotNamespace(params), windows: stack, subject: windowId,
                     region: crop.points.offsetBy(dx: bounds.minX, dy: bounds.minY)
                 )),
@@ -1648,11 +1657,12 @@ private func captureProblem(_ record: CaptureRecord, target: CGWindowID, points:
     return outcome == .unchanged ? nil : outcome.message
 }
 
-/// With --restore-window the target is raised while it is read, which can hide a window that opened over the
-/// point since the capture. So check once before that, against the window's current frame, as well as just
-/// before dispatch. Skipped when the capture names no window and the request none either.
-private func precheckCaptureBeforeForeground(_ record: CaptureRecord?, params: [String: JSONValue], pointKeys: [(String, String)]) throws {
-    guard let record, isForegroundRequest(params) else { return }
+/// Checks a capture before the action resolves its target: with --restore-window the target is raised while it is
+/// read, which can hide a window that opened over the point, and a closed target would otherwise surface as
+/// window_not_found. The check is repeated just before dispatch. Skipped when neither the capture nor the request
+/// names a window.
+private func precheckCapture(_ record: CaptureRecord?, params: [String: JSONValue], pointKeys: [(String, String)]) throws {
+    guard let record else { return }
     guard let target = try requestedWindowId(params) ?? record.subjectWindow else { return }
     guard let frame = onScreenCaptureWindows()?.first(where: { $0.id == target })?.frame else {
         throw ProviderError.coded("stale_capture", "the target window is not on screen as the capture showed it; nothing was sent. Observe again and use the new captureId")
@@ -1661,6 +1671,18 @@ private func precheckCaptureBeforeForeground(_ record: CaptureRecord?, params: [
         CGPoint(x: frame.minX + (try requiredNumber(params, xKey)), y: frame.minY + (try requiredNumber(params, yKey)))
     }
     try requireCaptureCurrent(record, target: target, points: points)
+}
+
+/// A pixel fallback for an element index, checked against the caller's last read. With --restore-window the
+/// stacking order from before the raise is checked too, since raising can hide what came to cover the element.
+private func requireElementPointCurrent(_ baseline: CaptureRecord, snapshot: Snapshot, points: [CGPoint], preRaise: [CaptureWindow]?) throws {
+    if let preRaise {
+        let before = CaptureCoverCheck.check(record: baseline, current: preRaise, target: snapshot.windowId, points: points, ignoringPid: getpid())
+        guard before == .unchanged else {
+            throw ProviderError.coded("stale_capture", "\(before.message) before the window was raised; nothing was sent. Run get-app-state again")
+        }
+    }
+    try requireCaptureCurrent(baseline, snapshot: snapshot, points: points)
 }
 
 private struct DeliveredStack {

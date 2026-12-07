@@ -146,6 +146,13 @@ final class CaptureCoverCheckTests: XCTestCase {
         XCTAssertTrue(CaptureCoverCheck.Outcome.covered(by: 1, point: far).message.contains("now covers"))
     }
 
+    func testACaptureIdNeedsTheStackToShowTheWindowWhereItWasPhotographed() {
+        XCTAssertTrue(CaptureCoverCheck.stack([target], shows: 10, at: target.frame))
+        XCTAssertFalse(CaptureCoverCheck.stack([target], shows: 10, at: target.frame.insetBy(dx: 0, dy: -20)))
+        XCTAssertFalse(CaptureCoverCheck.stack([target], shows: 11, at: target.frame))
+        XCTAssertFalse(CaptureCoverCheck.stack(nil, shows: 10, at: target.frame))
+    }
+
     func testEveryPointIsChecked() {
         let dialog = CaptureWindow(id: 13, pid: 300, layer: 0, frame: CGRect(x: 600, y: 500, width: 100, height: 100))
         let end = CGPoint(x: 650, y: 550)

@@ -143,6 +143,13 @@ public enum CaptureCoverCheck {
 
     static let frameTolerance: CGFloat = 2
 
+    /// Whether `stack` has `window` at `bounds`: a capture ID is only issued when the frame the guard will later
+    /// compare against is the frame the image was taken at.
+    public static func stack(_ stack: [CaptureWindow]?, shows window: UInt32, at bounds: CGRect) -> Bool {
+        guard let frame = stack?.first(where: { $0.id == window })?.frame else { return false }
+        return framesMatch(frame, bounds)
+    }
+
     /// Formats any finite or infinite coordinate without converting it to an integer.
     static func describe(_ point: CGPoint) -> String {
         String(format: "(%.0f, %.0f)", Double(point.x), Double(point.y))
