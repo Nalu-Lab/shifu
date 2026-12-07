@@ -79,10 +79,10 @@ ScreenCaptureKit filter that leaves out blocked apps (password managers today, a
 phase 3), and it is refused when that exclusion cannot be guaranteed; window metadata follows the same rule. The filter
 is include-only from the first release: it lists the windows that may be shown (today: every on-screen window except
 blocked apps; with grants: only the granted app instances), so a window that opens after the filter was built cannot
-appear. `zoom` follows the same rule. Until grants ship, a display capture reaches exactly what per-window capture
-reaches today (`get-app-state` can already screenshot any window of any app that is not blocked), so B adds no new
-reach; on real Macs, display capture and display zoom are behind the same setting as foreground use
-(`computer_foreground: never` turns them off), and from PR D on both are limited to the granted apps. A
+appear. `zoom` follows the same rule. Display screenshots and display-level zoom ship switched off: B builds them,
+but they answer `needs_grants` until PR D turns them on, limited to the granted apps. Until then
+`get-desktop-state` returns the display and window list without pixels, and window-level capture and zoom work as
+today. A
 coordinate click carries the capture ID of the screenshot it came from; the ID expires, and just before dispatch the
 helper checks that the target window and the region around the point still match the capture (no new window or sheet
 on top). "On top" is decided from the real window stacking order (WindowServer's list), not from the filtered image,
@@ -100,7 +100,8 @@ the session name, which the caller chooses (`SHIFU_ID` or `--session`). It is bo
 pick: a grant token Shifu hands to the conversation's process when it launches it, checked by the relay on every CLI
 and MCP request, with revocation checked on each request too. A caller without a token gets the person's default
 policy. Until grants ship that is today's behaviour; once they ship (PR D), a caller without a valid token (missing,
-expired or revoked, through the CLI or MCP alike) can only run `guide`, `capabilities`, `doctor`, `stop-all`, `resume` (which always asks macOS to confirm the owner)
+expired or revoked, through the CLI or MCP alike) can only run `guide`, `capabilities`, `doctor`, `stop-all`, `resume` (which always asks macOS to confirm the owner; called from an agent conversation or its child processes,
+it is refused before any dialog opens, the way `shifu sign` tells them apart)
 and ask for a grant:
 no app list, window titles, trees, screenshots or zoom. A child process that loses its token therefore sees nothing.
 There is no compatibility switch: an agent outside Shifu asks for a grant like any other. `shifu computer request`
@@ -163,7 +164,8 @@ good, with some particle effects: enough to be fun to watch, not so many that th
 | F | 4 | Agent cursor on screen: a click-through overlay drawn by the helper, with a particle burst where it acts |
 | G | 4 | Pause while the person types: just before dispatch, a screen-changing action aimed at the app the person is typing in (keyboard input in the last few seconds) waits, like the idle gate, and is refused as `user_active` if they keep typing |
 
-A, B and C start together; G after C; D after C; E after C (it reads C's files) and gains approvals after D; F after B and C
+A, B and C start together; G after C; D after C and merged only together with or after E's approval cards, so
+no release requires grants that nobody can approve; E after C (it reads C's files) and gains approvals after D; F after B and C
 (it reads C's `overlay` setting).
 
 ### Files shared between the relay and the desktop app
@@ -317,3 +319,11 @@ Eighth independent review (fresh Codex session, asked to judge the document as a
 | Display capture before grants shows unrelated windows | Same reach as today's per-window capture, which is noted; off with `computer_foreground: never`; limited to granted apps from PR D |
 | Panel only reachable through the activity chip (non-blocking) | Permanent Computer menu item with a badge for waiting requests and Stop |
 | CLI `resume` after Stop has no token (non-blocking) | `resume` is in the tokenless list; it always asks macOS to confirm the owner |
+
+Ninth independent review (fresh Codex session, judging the plan) of `b6b93ad`: 1 blocking, 2 non-blocking.
+
+| Finding | Resolution |
+|---|---|
+| A caller-chosen setting cannot reliably switch display capture off | Display screenshots and display zoom are off until PR D enforces grants |
+| `resume` from an agent should be refused before a dialog (non-blocking) | Refused for agent conversations and their children, as `shifu sign` does |
+| D without E would require grants nobody can approve (non-blocking) | D merges only with or after E's approval cards |
