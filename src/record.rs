@@ -410,7 +410,8 @@ mod tests {
         write("inbox/outsider/full/tell-6.md", "(claude-b（A very long title that goes on and on） asks you, id ask-9-9) which build?\n\nWhen…");
         write("inbox/outsider/tell-6.json", &cut);
         let got = events(&home, "t-1", &members).unwrap();
-        assert_eq!((got.len(), got.last().map(|e| (e.kind, e.text.as_str()))), (5, Some((Kind::Asked, "which build?"))));
+        let asked = got.iter().find(|e| e.kind == Kind::Asked).map(|e| (e.from.as_deref(), e.to.as_deref(), e.text.as_str()));
+        assert_eq!((got.len(), asked), (5, Some((Some("claude-b"), Some("outsider"), "which build?"))));
         let _ = std::fs::remove_dir_all(&home);
     }
 }
