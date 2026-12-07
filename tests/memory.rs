@@ -24,6 +24,10 @@ fn sleeper() {
         // Children to measure and to end with it; the sleep tests start only the ones they name.
         let alone = std::env::var_os("SHIFU_TEST_ALONE").is_some();
         let _kids: Vec<_> = (0..if alone { 0 } else { 2 }).map(|_| Command::new("/bin/sleep").arg("600").spawn().unwrap()).collect();
+        // As Claude keeps the Mac awake: the system's caffeinate, the one helper a sleep may stop.
+        let _awake = std::env::var_os("SHIFU_TEST_CAFFEINATE")
+            .filter(|_| Path::new("/usr/bin/caffeinate").exists())
+            .map(|_| Command::new("/usr/bin/caffeinate").args(["-i", "-t", "600"]).spawn().unwrap());
         // A finite job, started with the agent through a shell that becomes the job's own program (no shell is left).
         // Its pid goes to the file named, and its exit code to that file with ".done" once it ends by itself.
         let _job = std::env::var_os("SHIFU_TEST_JOB").map(|ready| {
@@ -389,7 +393,7 @@ fn sleep_marks_it_asleep_and_spares_one_serving_a_port() {
         assert_eq!(agent::load(&a.name).unwrap().unwrap(), *a, "not even rewritten");
     }
 
-    let (plain, plain_pid) = conversation_env(&socket, &home, "claude-plain", Status::NeedsReply, Some("saved-p"), &[empty, alone]);
+    let (plain, plain_pid) = conversation_env(&socket, &home, "claude-plain", Status::NeedsReply, Some("saved-p"), &[empty, alone, "SHIFU_TEST_CAFFEINATE=1"]);
     sleep(&plain).unwrap();
     wait_for("the agent did not end", || !alive(plain_pid));
     let slept = agent::load(&plain.name).unwrap().unwrap();
@@ -456,34 +460,36 @@ fn close(a: &Agent) -> Result<(), String> {
     app_session::close_idle(&seen_of(a), &|_| Ok(()))
 }
 
-fn proc(pid: i32, ppid: i32, program: &str, cwd: Option<&str>) -> app_session::Proc {
-    app_session::Proc { pid, ppid, pgid: 100, zombie: false, program: program.into(), cwd: cwd.map(Into::into) }
+fn proc(pid: i32, ppid: i32, exe: &str) -> app_session::Proc {
+    app_session::Proc { pid, ppid, pgid: 100, zombie: false, exe: Some(exe.into()) }
 }
 
 #[test]
-fn only_the_agents_own_helpers_may_run_under_a_sleep() {
-    let plugins = "/Users/x/.codex/plugins/";
-    let mut codex = vec![
-        app_session::Proc { pid: 100, ppid: 50, pgid: 100, zombie: false, program: "codex".into(), cwd: None },
-        proc(101, 100, "/Applications/ChatGPT.app/Contents/Resources/cua_node/bin/node_repl", None),
-        proc(102, 100, "node", Some("/Users/x/.codex/plugins/cache/creative/0.1")),
-        proc(103, 100, "/Applications/ChatGPT.app/Contents/Resources/codex-cli/bin/codex-code-mode-host", None),
-        proc(104, 100, "caffeinate", None),
-        app_session::Proc { pid: 105, ppid: 100, pgid: 100, zombie: true, program: "<defunct>".into(), cwd: None },
+fn only_what_is_safe_to_stop_may_run_under_a_sleep() {
+    let mut claude = vec![
+        app_session::Proc { pid: 100, ppid: 50, pgid: 100, zombie: false, exe: Some("/Users/x/.local/bin/claude".into()) },
+        proc(101, 100, "/usr/bin/caffeinate"),
+        app_session::Proc { pid: 102, ppid: 100, pgid: 100, zombie: true, exe: None },
         // Someone else's process.
-        app_session::Proc { pid: 900, ppid: 1, pgid: 900, zombie: false, program: "/bin/zsh".into(), cwd: None },
+        app_session::Proc { pid: 900, ppid: 1, pgid: 900, zombie: false, exe: Some("/bin/zsh".into()) },
     ];
-    assert!(app_session::strays(&codex, 100, plugins).is_empty());
-    // A job started by a known helper is still a job, wherever it runs from.
-    codex.push(proc(110, 101, "/bin/sleep", None));
-    codex.push(proc(111, 102, "/usr/bin/python3", Some("/Users/x/.codex/plugins/cache/creative/0.1")));
-    // A shell that became the job's own program, a child of the agent from its start.
-    codex.push(proc(112, 100, "/usr/local/bin/writer", None));
-    // Left in its process group after its parent ended.
-    codex.push(app_session::Proc { pid: 113, ppid: 1, pgid: 100, zombie: false, program: "/bin/sleep".into(), cwd: None });
-    let mut found = app_session::strays(&codex, 100, plugins);
+    assert!(app_session::strays(&claude, 100).is_empty());
+    // A program named like caffeinate is not it; nor is anything caffeinate runs.
+    claude.push(proc(103, 100, "/tmp/caffeinate"));
+    claude.push(proc(104, 101, "/usr/local/bin/writer"));
+    // Codex's helpers may be running code: its bundled Node, node_repl, a plugin's server (review, 2026-12-06).
+    claude.push(proc(105, 100, "/Applications/ChatGPT.app/Contents/Resources/cua_node/bin/node"));
+    claude.push(proc(106, 100, "/Applications/ChatGPT.app/Contents/Resources/cua_node/bin/node_repl"));
+    claude.push(proc(107, 100, "/opt/homebrew/bin/node"));
+    // A job started with the agent through a shell that became it, and one left in its group after its parent ended.
+    claude.push(proc(108, 100, "/bin/sleep"));
+    claude.push(app_session::Proc { pid: 109, ppid: 1, pgid: 100, zombie: false, exe: Some("/bin/sleep".into()) });
+    // A grandchild of a known-safe helper's sibling is reached too.
+    claude.push(proc(110, 106, "/bin/sleep"));
+    // Unknown file: not safe.
+    claude.push(app_session::Proc { pid: 111, ppid: 100, pgid: 100, zombie: false, exe: None });
+    let mut found = app_session::strays(&claude, 100);
     found.sort();
-    assert_eq!(found, vec![110, 111, 112, 113]);
-    // A process list without the agent cannot vouch for anything.
-    assert_eq!(app_session::strays(&codex[1..], 100, plugins), vec![100]);
+    assert_eq!(found, (103..=111).collect::<Vec<_>>());
+    assert_eq!(app_session::strays(&claude[1..], 100), vec![100], "a list without the agent vouches for nothing");
 }

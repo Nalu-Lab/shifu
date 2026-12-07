@@ -754,24 +754,26 @@ fn composer_blank(tmux: &Tmux, pane: &str, kind: agent::Kind) -> bool {
     tmux.run(["capture-pane", "-e", "-p", "-t", pane]).is_ok_and(|screen| crate::inbox::box_surely_empty(kind, &screen))
 }
 
-/// A process the sleep's signal could reach, as `ps` and `lsof` show it.
+/// A process the sleep's signal could reach, as `ps` shows it, with the file it runs (`exe`) when known.
 #[derive(Debug, Clone)]
 pub struct Proc {
     pub pid: i32,
     pub ppid: i32,
     pub pgid: i32,
     pub zombie: bool,
-    pub program: String,
-    pub cwd: Option<String>,
+    pub exe: Option<String>,
 }
 
-/// The processes a sleep's signal to the agent `pid` could end that are not known to be its own idle helpers (#361):
-/// everything below the agent, at any depth, and everything in its process group. Known: a program of the agent's
-/// own app (Codex's helpers in ChatGPT.app), `caffeinate` (Claude keeps the Mac awake with it), and a Codex
-/// plugin's server, a child of the agent itself run from `plugins` (`~/.codex/plugins`). Each is judged by what it
-/// is, never by its parent or when it started, so a job started by a helper is still a job. An ended process
-/// waiting to be reaped does nothing.
-pub fn strays(procs: &[Proc], pid: i32, plugins: &str) -> Vec<i32> {
+/// The only helper a sleep may stop alongside the agent: the system's `caffeinate`, which Claude runs to keep the Mac
+/// awake and whose one job ends with it. Told by the file it runs, not its name. Anything else under an agent may be
+/// doing work, an interpreter or a plugin's server included, however it was started (review of #362, 2026-12-06).
+pub const SAFE_TO_STOP: &[&str] = &["/usr/bin/caffeinate"];
+
+/// The processes a sleep's signal to the agent `pid` could end that are not known to be safe to stop (#361):
+/// everything below the agent, at any depth, and everything in its process group, each judged by the file it runs
+/// (`SAFE_TO_STOP`), never by its parent or when it started. A process that has ended and waits to be reaped does
+/// nothing. A list without the agent vouches for nothing.
+pub fn strays(procs: &[Proc], pid: i32) -> Vec<i32> {
     let Some(agent) = procs.iter().find(|p| p.pid == pid) else { return vec![pid] };
     let mut reach = vec![pid];
     let mut i = 0;
@@ -783,48 +785,44 @@ pub fn strays(procs: &[Proc], pid: i32, plugins: &str) -> Vec<i32> {
     if agent.pgid == pid {
         reach.extend(procs.iter().filter(|p| p.pgid == pid && !reach.contains(&p.pid)).map(|p| p.pid).collect::<Vec<_>>());
     }
-    let known = |p: &Proc| {
-        let base = p.program.rsplit('/').next().unwrap_or(&p.program);
-        p.program.starts_with("/Applications/ChatGPT.app/Contents/Resources/")
-            || base == "caffeinate"
-            || (p.ppid == pid && p.cwd.as_deref().is_some_and(|dir| dir.starts_with(plugins)))
-    };
-    procs.iter().filter(|p| p.pid != pid && reach.contains(&p.pid) && !p.zombie && !known(p)).map(|p| p.pid).collect()
+    let safe = |p: &Proc| p.exe.as_deref().is_some_and(|exe| SAFE_TO_STOP.contains(&exe));
+    procs.iter().filter(|p| p.pid != pid && reach.contains(&p.pid) && !p.zombie && !safe(p)).map(|p| p.pid).collect()
 }
 
-/// Whether the sleep's signal to `pid` could end something besides it and its own helpers (`strays`): a job a turn
-/// left running, say. `None` when that cannot be told.
+/// The file a process runs, from the system rather than its command line.
+#[cfg(target_os = "macos")]
+fn executable(pid: i32) -> Option<String> {
+    let mut buf = vec![0u8; 4096];
+    // SAFETY: the buffer is as long as the size passed; the call writes at most that many bytes.
+    let n = unsafe { libc::proc_pidpath(pid, buf.as_mut_ptr().cast(), buf.len() as u32) };
+    (n > 0).then(|| String::from_utf8_lossy(&buf[..n as usize]).into_owned())
+}
+
+#[cfg(not(target_os = "macos"))]
+fn executable(pid: i32) -> Option<String> {
+    std::fs::read_link(format!("/proc/{pid}/exe")).ok().map(|p| p.to_string_lossy().into_owned())
+}
+
+/// Whether the sleep's signal to `pid` could end something besides it and what is safe to stop (`strays`): a job a
+/// turn left running, say. `None` when that cannot be told.
 fn stray_work(pid: i32) -> Option<bool> {
     let limits = crate::subprocess::Limits { timeout: std::time::Duration::from_secs(5), max_bytes: 8 << 20, own_group: true };
     let mut ps = std::process::Command::new(crate::subprocess::system_tool("ps"));
-    ps.args(["-axo", "pid=,ppid=,pgid=,stat=,args="]).env("LC_ALL", "C").stdin(std::process::Stdio::null());
+    ps.args(["-axo", "pid=,ppid=,pgid=,stat="]).env("LC_ALL", "C").stdin(std::process::Stdio::null());
     let out = crate::subprocess::run(&mut ps, &limits).ok().filter(|o| o.status.is_some_and(|s| s.success()) && !o.timed_out() && !o.stdout_truncated)?;
-    let mut procs: Vec<Proc> = String::from_utf8_lossy(&out.stdout).lines().filter_map(|l| {
+    let procs: Vec<Proc> = String::from_utf8_lossy(&out.stdout).lines().filter_map(|l| {
         let mut it = l.split_whitespace();
         let (pid, ppid, pgid) = (it.next()?.parse().ok()?, it.next()?.parse().ok()?, it.next()?.parse().ok()?);
-        let zombie = it.next()?.starts_with('Z');
-        Some(Proc { pid, ppid, pgid, zombie, program: it.next().unwrap_or("").to_string(), cwd: None })
+        Some(Proc { pid, ppid, pgid, zombie: it.next()?.starts_with('Z'), exe: None })
     }).collect();
-    let home = std::env::var("HOME").ok().filter(|h| !h.is_empty())?;
-    let plugins = format!("{home}/.codex/plugins/");
-    // Only a child of the agent can be a plugin's server: read the folders those run in.
-    let children: Vec<String> = procs.iter().filter(|p| p.ppid == pid && !p.zombie).map(|p| p.pid.to_string()).collect();
-    if !children.is_empty() {
-        let mut lsof = std::process::Command::new("lsof");
-        lsof.args(["-a", "-d", "cwd", "-p", &children.join(","), "-Fpn"]).stdin(std::process::Stdio::null());
-        let out = crate::subprocess::run(&mut lsof, &limits).ok().filter(|o| !o.timed_out() && !o.stdout_truncated)?;
-        let mut at = None;
-        for line in String::from_utf8_lossy(&out.stdout).lines() {
-            if let Some(p) = line.strip_prefix('p') {
-                at = p.parse::<i32>().ok();
-            } else if let (Some(dir), Some(p)) = (line.strip_prefix('n'), at)
-                && let Some(proc) = procs.iter_mut().find(|q| q.pid == p)
-            {
-                proc.cwd = Some(dir.to_string());
-            }
-        }
+    if !procs.iter().any(|p| p.pid == pid) {
+        return None;
     }
-    procs.iter().any(|p| p.pid == pid).then(|| !strays(&procs, pid, &plugins).is_empty())
+    // Only what is reached is looked up; a pid gone by now reads as unknown, which keeps it awake.
+    let reached: Vec<Proc> = strays(&procs, pid).iter().filter_map(|s| procs.iter().find(|p| p.pid == *s)).map(|p| Proc { exe: executable(p.pid), ..p.clone() }).collect();
+    let mut known: Vec<Proc> = procs.iter().filter(|p| !reached.iter().any(|r| r.pid == p.pid)).cloned().collect();
+    known.extend(reached);
+    Some(!strays(&known, pid).is_empty())
 }
 
 fn stray_refusal(name: &str, pid: i32) -> Res<()> {
