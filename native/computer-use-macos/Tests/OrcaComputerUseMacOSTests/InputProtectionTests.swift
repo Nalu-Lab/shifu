@@ -790,19 +790,20 @@ final class StopSwitchTests: XCTestCase {
 
 final class FollowUpTests: XCTestCase {
     func testAPointOnADisplayAboveTheMainOneIsOnThatDisplay() {
-        // The main display, and a taller one stacked above it (Quartz: y grows downward from the main display's top).
-        let quartz = [CGRect(x: 0, y: 0, width: 1440, height: 900), CGRect(x: 0, y: -1080, width: 1920, height: 1080)]
-        // The same displays as AppKit frames (y grows upward from the main display's bottom).
-        let appKit = [CGRect(x: 0, y: 0, width: 1440, height: 900), CGRect(x: 0, y: 900, width: 1920, height: 1080)]
-        let onUpper = CGRect(x: 100, y: -500, width: 1, height: 1)
-        let onMainLowerPart = CGRect(x: 100, y: 800, width: 1, height: 1)
-        XCTAssertEqual(ScreenshotGeometry.displayIndex(for: onUpper, displays: quartz), 1)
-        XCTAssertEqual(ScreenshotGeometry.displayIndex(for: onMainLowerPart, displays: quartz), 0)
-        // What comparing Quartz points with AppKit frames gave: no display for the upper one.
-        XCTAssertNil(ScreenshotGeometry.displayIndex(for: onUpper, displays: appKit))
-        XCTAssertNil(ScreenshotGeometry.displayIndex(for: CGRect(x: 5000, y: 5000, width: 1, height: 1), displays: quartz))
+        // Two screens, as NSScreen lists them (display IDs), and their Quartz bounds as CGDisplayBounds gives them:
+        // the main display, and a taller one stacked above it (y grows downward from the main display's top). Their
+        // AppKit frames would be (0, 0, 1440, 900) and (0, 900, 1920, 1080).
+        let screens: [UInt32?] = [1, 2]
+        let quartz: [UInt32: CGRect] = [1: CGRect(x: 0, y: 0, width: 1440, height: 900), 2: CGRect(x: 0, y: -1080, width: 1920, height: 1080)]
+        let index = { (frame: CGRect) in ScreenshotGeometry.screenIndex(for: frame, screens: screens) { quartz[$0]! } }
+        XCTAssertEqual(index(CGRect(x: 100, y: -500, width: 1, height: 1)), 1, "a point on the upper display")
+        XCTAssertEqual(index(CGRect(x: 100, y: 800, width: 1, height: 1)), 0)
+        // With AppKit frames, this point (below the main display's bottom edge in Quartz) was put on the upper one.
+        XCTAssertNil(index(CGRect(x: 100, y: 950, width: 1, height: 1)))
         // A window mostly on the upper display that reaches a few points onto the main one is on the upper one.
-        XCTAssertEqual(ScreenshotGeometry.displayIndex(for: CGRect(x: 100, y: -600, width: 800, height: 610), displays: quartz), 1)
+        XCTAssertEqual(index(CGRect(x: 100, y: -600, width: 800, height: 610)), 1)
+        // A screen whose display ID is unknown matches nothing.
+        XCTAssertNil(ScreenshotGeometry.screenIndex(for: CGRect(x: 1, y: 1, width: 1, height: 1), screens: [nil]) { _ in .infinite })
     }
 
     private struct HitTestFailed: Error {}
@@ -847,6 +848,14 @@ final class FollowUpTests: XCTestCase {
             field: { cleared = focusedField },
             sameField: { if focusedField != cleared { throw NotFocused() } }
         )) { XCTAssertTrue($0 is NotFocused, "the key went to the password field") }
+        // The person switches apps while that last field read is in flight (the old app still reports the same
+        // field): the front-app check, which reads no Accessibility, refuses.
+        var frontApp = "target"
+        XCTAssertThrowsError(try ForegroundKeyCheck.run(
+            windowFocused: {}, noPrompt: {}, field: {},
+            sameField: { frontApp = "other" },
+            appInFront: { if frontApp != "target" { throw NotFocused() } }
+        )) { XCTAssertTrue($0 is NotFocused, "the key went to the app the person switched to") }
         // Pairs are posted only after the whole check passes.
         targetFocused = true
         var posted: [String] = []

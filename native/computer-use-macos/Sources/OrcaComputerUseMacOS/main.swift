@@ -2827,7 +2827,12 @@ private func deliverKeys(_ events: [CGEvent], snapshot: Snapshot, params: [Strin
                 windowFocused: { try requireTargetWindowFocused(snapshot, restoreWindowRequested: true) },
                 noPrompt: { try requireNoPromptOnScreen(during: "the rest of the keys") },
                 field: { try recipient?.check() },
-                sameField: { try recipient?.unchanged() }
+                sameField: { try recipient?.unchanged() },
+                appInFront: {
+                    guard currentForegroundApplication()?.processIdentifier == snapshot.app.pid else {
+                        throw ProviderError.coded("window_not_focused", "another app came to the front while the keys were being checked; the rest was not sent. Observe again")
+                    }
+                }
             )
         }
         guard let isStopped else {
@@ -3311,11 +3316,8 @@ private func center(_ localFrame: CGRect?, in windowBounds: CGRect) -> CGPoint? 
 
 /// The `NSScreen.screens` index of the display `bounds` (Quartz, global) is on.
 private func screenIndex(for bounds: CGRect) -> Int? {
-    let displays = NSScreen.screens.map { screen -> CGRect in
-        guard let number = screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber else { return .null }
-        return CGDisplayBounds(number.uint32Value)
-    }
-    return ScreenshotGeometry.displayIndex(for: bounds, displays: displays)
+    let screens = NSScreen.screens.map { ($0.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber)?.uint32Value }
+    return ScreenshotGeometry.screenIndex(for: bounds, screens: screens) { CGDisplayBounds($0) }
 }
 
 private func coordinatePoint(params: [String: JSONValue], xKey: String, yKey: String, snapshot: Snapshot) throws -> CGPoint {
