@@ -1,2 +1,2 @@
-- 改善 macOS 桌面版对豆包等输入法的 Fn 语音快捷键兼容性。（还没装）
+- 改善 macOS 桌面版对豆包等输入法的 Fn 语音快捷键兼容性。
 - Improve Fn dictation shortcut compatibility with Doubao and other macOS input methods.
