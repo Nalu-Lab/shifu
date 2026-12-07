@@ -286,8 +286,10 @@ public enum DragSequence {
         }
     }
 
-    /// Every event, the early release included, is made before the button goes down: once it is down nothing can
-    /// fail, so the drag always ends with a release. A failure to make an event sends nothing at all.
+    /// Every event, each early release included, is made before the button goes down: once it is down nothing can
+    /// fail, so the drag always ends with exactly one release, at the pointer's last position. A failure to make an
+    /// event sends nothing at all. `stop(i)` (the stop switch; it throws to stop) is asked before the press (nothing
+    /// is sent) and before move `i` (the button is let go where the pointer is, and its error is thrown).
     public static func run<Event>(
         from start: CGPoint,
         to end: CGPoint,
@@ -297,16 +299,37 @@ public enum DragSequence {
         post: (Event) -> Void,
         pause: (UInt32) -> Void
     ) rethrows -> DragFinish {
+        try run(from: start, to: end, pressPauseMicroseconds: pressPauseMicroseconds, stillCurrent: stillCurrent, stop: { _ in },
+                make: make, post: post, pause: pause)
+    }
+
+    public static func run<Event>(
+        from start: CGPoint,
+        to end: CGPoint,
+        pressPauseMicroseconds: UInt32,
+        stillCurrent: (PointerCheckpoint) -> Bool,
+        stop: (_ completedMoves: Int) throws -> Void,
+        make: (Step) throws -> Event,
+        post: (Event) -> Void,
+        pause: (UInt32) -> Void
+    ) rethrows -> DragFinish {
         let points = points(from: start, to: end)
         let down = try make(.down(start))
         let moves = try points.map { try make(.dragged($0)) }
-        // Released where the pointer is when the drag stops before its last move.
-        let stopUp = try make(.up(points[points.count - 2]))
+        // `releases[i]` lets go where the pointer is before move `i` (the start, then each point reached); the last
+        // one is also the release when the drag stops before its last move.
+        let releases = try ([start] + points.dropLast()).map { try make(.up($0)) }
+        let stopUp = releases[moves.count - 1]
         let up = try make(.up(points[points.count - 1]))
         guard stillCurrent(.beforePress) else { return .notStarted }
+        try stop(0)
         post(down)
         pause(pressPauseMicroseconds)
         for (index, move) in moves.enumerated() {
+            do { try stop(index) } catch {
+                post(releases[index])
+                throw error
+            }
             if index == moves.count - 1, !stillCurrent(.beforeLastMove) {
                 post(stopUp)
                 return .stoppedShort

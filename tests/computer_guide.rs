@@ -11,7 +11,7 @@ fn own_home() -> std::path::PathBuf {
 #[test]
 fn common_guide_is_available_without_a_native_helper() {
     let run = |extra: &[&str]| {
-        Command::new(env!("CARGO_BIN_EXE_shifu")).env("SHIFU_HOME", own_home())
+        Command::new(env!("CARGO_BIN_EXE_shifu")).env("SHIFU_HOME", own_home()).env("SHIFU_COMPUTER_TEST_FIXED_HOME", own_home().join("computer-fixed"))
             .args(["computer", "guide"])
             .args(extra)
             .env("SHIFU_COMPUTER_HELPER", "/nonexistent/shifu-guide-helper")
@@ -40,7 +40,7 @@ fn background_only_rejects_foreground_routes_without_starting_a_helper() {
         vec!["paste-text", "--app", "test", "--text", "hello", "--background-only"],
         vec!["get-app-state", "--app", "test", "--restore-window", "--background-only"],
     ] {
-        let output = Command::new(env!("CARGO_BIN_EXE_shifu")).env("SHIFU_HOME", own_home())
+        let output = Command::new(env!("CARGO_BIN_EXE_shifu")).env("SHIFU_HOME", own_home()).env("SHIFU_COMPUTER_TEST_FIXED_HOME", own_home().join("computer-fixed"))
             .arg("computer").args(&args)
             .env("SHIFU_COMPUTER_HELPER", "/nonexistent/strict-background-helper")
             .output().unwrap();
@@ -65,24 +65,32 @@ fn background_only_stops_after_the_real_cli_sees_an_old_helper() {
     listener.set_nonblocking(true).unwrap();
     let server = std::thread::spawn(move || {
         let start = std::time::Instant::now();
-        let mut stream = loop {
-            match listener.accept() {
-                Ok((stream, _)) => break stream,
-                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock && start.elapsed() < Duration::from_secs(5) => std::thread::sleep(Duration::from_millis(10)),
-                Err(e) => panic!("CLI did not connect: {e}"),
+        loop {
+            let mut stream = loop {
+                match listener.accept() {
+                    Ok((stream, _)) => break stream,
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock && start.elapsed() < Duration::from_secs(5) => std::thread::sleep(Duration::from_millis(10)),
+                    Err(e) => panic!("CLI did not connect: {e}"),
+                }
+            };
+            // On macOS an accepted socket inherits the listener's O_NONBLOCK: a read before the CLI has written its
+            // handshake failed with WouldBlock. Read blocking, bounded by the timeout.
+            stream.set_nonblocking(false).unwrap();
+            stream.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+            let mut line = String::new();
+            BufReader::new(stream.try_clone().unwrap()).read_line(&mut line).unwrap();
+            let request: serde_json::Value = serde_json::from_str(&line).unwrap();
+            // The CLI first checks that it talks to a current relay (one that keeps the stop switch and record).
+            if request["method"] == "relayInfo" {
+                writeln!(stream, "{}", serde_json::json!({"ok":true,"result":{"relay":1,"helperCurrent":true}})).unwrap();
+                continue;
             }
-        };
-        // On macOS an accepted socket inherits the listener's O_NONBLOCK: a read before the CLI has written its
-        // handshake failed with WouldBlock. Read blocking, bounded by the timeout.
-        stream.set_nonblocking(false).unwrap();
-        stream.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
-        let mut line = String::new();
-        BufReader::new(stream.try_clone().unwrap()).read_line(&mut line).unwrap();
-        let request: serde_json::Value = serde_json::from_str(&line).unwrap();
-        assert_eq!(request["method"], "handshake", "an action was sent before capability negotiation");
-        writeln!(stream, "{}", serde_json::json!({"ok":true,"result":{"supports":{"input":{"background":true}}}})).unwrap();
+            assert_eq!(request["method"], "handshake", "an action was sent before capability negotiation");
+            writeln!(stream, "{}", serde_json::json!({"ok":true,"result":{"supports":{"input":{"background":true}}}})).unwrap();
+            break;
+        }
     });
-    let output = Command::new(env!("CARGO_BIN_EXE_shifu")).env("SHIFU_HOME", own_home())
+    let output = Command::new(env!("CARGO_BIN_EXE_shifu")).env("SHIFU_HOME", own_home()).env("SHIFU_COMPUTER_TEST_FIXED_HOME", own_home().join("computer-fixed"))
         .args(["computer", "set-value", "--app", "test", "--element-index", "1", "--value", "hello", "--background-only"])
         .env("SHIFU_COMPUTER_HOME", &home)
         .env("SHIFU_COMPUTER_HELPER", "/nonexistent/strict-background-helper")
@@ -99,7 +107,7 @@ fn background_only_stops_after_the_real_cli_sees_an_old_helper() {
 #[cfg(target_os = "macos")]
 #[test]
 fn doctor_reports_the_missing_helper_without_opening_permissions() {
-    let output = Command::new(env!("CARGO_BIN_EXE_shifu")).env("SHIFU_HOME", own_home())
+    let output = Command::new(env!("CARGO_BIN_EXE_shifu")).env("SHIFU_HOME", own_home()).env("SHIFU_COMPUTER_TEST_FIXED_HOME", own_home().join("computer-fixed"))
         .args(["computer", "doctor", "--json"])
         .env("SHIFU_COMPUTER_HELPER", "/nonexistent/shifu-doctor-helper")
         .output().unwrap();

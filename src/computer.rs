@@ -5,6 +5,8 @@ use std::io::Read;
 
 #[cfg(target_os = "macos")]
 mod runtime;
+#[cfg(target_os = "macos")]
+mod record;
 mod guide;
 mod observation;
 pub(crate) mod foreground;
@@ -15,6 +17,7 @@ pub const HELP: &str = "shifu computer — 操作本机窗口，不依赖 Orca
   guide [--json]
   install                       把 Shifu 自带的辅助程序装到 ~/Applications（首次操作时也会自动装）
   capabilities / list-apps / permissions / stop
+  stop-all                      让所有 Agent 停止改变屏幕（任何人可用）；resume 由本人恢复，macOS 确认本人
   list-windows --app <bundle-id|pid:PID|应用名>
   get-app-state --app <应用> [--window-id ID] [--no-screenshot]
     [--match 文字] [--role 类型[,类型]] [--within 控件索引] [--ancestors] [--limit 数量] [--wait-for 控件文字] [--wait-for-gone 控件文字] [--timeout-ms 5000]
@@ -51,6 +54,8 @@ pub const HELP: &str = "shifu computer — 操作本机窗口，不依赖 Orca
 多步前台流程的中间一步可加 --keep-foreground，暂不还原前台（鼠标仍还原）。
 SHIFU_COMPUTER_FOREGROUND=never 或 settings.json 的 \"computer_foreground\": \"never\" 完全禁止前台；
 SHIFU_COMPUTER_IDLE_SECONDS / \"computer_idle_seconds\" 调整空闲秒数。
+改变屏幕的请求和每次拒绝记在 ~/.shifu/computer/actions/（不含输入的文字）。密码管理器、系统安全／同意提示、系统设置、
+Shifu 自己的窗口和任何密码框都不接受 Agent 输入。
 首次使用运行 permissions，由本人在系统设置给 Shifu Computer Use 授权。";
 
 pub const HELP_EN: &str = "shifu computer — operate windows on this Mac, without Orca
@@ -59,6 +64,7 @@ pub const HELP_EN: &str = "shifu computer — operate windows on this Mac, witho
   guide [--json]
   install                       install the helper Shifu ships into ~/Applications (also done on first use)
   capabilities / list-apps / permissions / stop
+  stop-all                      stop every agent from changing the screen (anyone may); resume is the person's, confirmed by macOS
   list-windows --app <bundle-id|pid:PID|app name>
   get-app-state --app <app> [--window-id ID] [--no-screenshot]
     [--match text] [--role type[,type]] [--within element-index] [--ancestors] [--limit count] [--wait-for element text] [--wait-for-gone element text] [--timeout-ms 5000]
@@ -95,6 +101,8 @@ they run only once the person has not touched keyboard or mouse for 10 seconds: 
 A middle step of a multi-step foreground flow may add --keep-foreground to keep the foreground for now (the mouse is still restored).
 SHIFU_COMPUTER_FOREGROUND=never or \"computer_foreground\": \"never\" in settings.json forbids the foreground entirely;
 SHIFU_COMPUTER_IDLE_SECONDS / \"computer_idle_seconds\" sets the idle seconds.
+Requests that change the screen, and every refusal, are recorded in ~/.shifu/computer/actions/ (never the text typed).
+Password managers, system security and consent prompts, System Settings, Shifu's own windows and any password field take no agent input.
 On first use run permissions, and the person grants Shifu Computer Use access in System Settings.";
 
 pub fn run(args: &[String]) -> Result<(), String> {
@@ -118,23 +126,132 @@ pub fn run(args: &[String]) -> Result<(), String> {
             println!("{}", serde_json::to_string_pretty(&response).map_err(|e| e.to_string())?);
             return Ok(());
         }
+        if args[0] == "stop-all" || args[0] == "resume" {
+            if !args[1..].iter().all(|arg| arg == "--json") { return Err(crate::trf!("computer {} 只接受 --json", "computer {} only takes --json", args[0])); }
+            let dir = record::fixed_dir()?;
+            let response = if args[0] == "stop-all" { record::stop_all(&dir, std::time::SystemTime::now())? }
+                else { record::resume(&dir, std::time::SystemTime::now(), crate::sign::confirm_person)? };
+            println!("{}", serde_json::to_string_pretty(&response).map_err(|e| e.to_string())?);
+            return Ok(());
+        }
         if args[0] == "permissions" {
             if args.iter().any(|arg| arg == "--background-only") {
                 return Err(crate::lang::tr("--background-only 不会打开权限窗口；请由本人单独处理权限", "--background-only does not open the permissions window; the person should handle permissions separately").into());
             }
-            return runtime::permissions();
+            // The permission window is the way in to the screen: not while the person has stopped agents.
+            let fixed = record::fixed_dir()?;
+            let mut attempt = json!({"id":1,"method":"permissions","params":{}});
+            let stopped_at_start = attribute(&mut attempt, std::env::var("SHIFU_ID").ok().as_deref(), &crate::agent::shifu_home(), &fixed);
+            // At the start (a Resume after it does not help), before setup and again just before the window opens.
+            permissions_start(&fixed, attempt.clone(), stopped_at_start)?;
+            return runtime::permissions(|| permissions_allowed(&fixed, attempt));
         }
         let namespace = std::env::var("SHIFU_ID").unwrap_or_else(|_| "default".into());
-        let r = request(args, &namespace)?;
+        let fixed = record::fixed_dir()?;
+        // Sampled before the request is parsed: --text-stdin and --value-stdin can block on a pipe across a Stop.
+        let start = record::read_control(&fixed);
+        let mut r = request(args, &namespace)?;
+        let stopped_at_start = attribute_with(&mut r, std::env::var("SHIFU_ID").ok().as_deref(), &crate::agent::shifu_home(), start);
+        // A stopped guarded request is refused in this process: no relay is probed or replaced first.
+        if !(stopped_at_start && record::guarded(r["method"].as_str().unwrap_or(""), &r["params"])) {
+            runtime::ensure_current_relay()?;
+        }
         let gate = foreground::Gate::from_environment(runtime::home()?)?;
-        let mut response = observation::execute_gated(r, &gate, runtime::call)?;
-        runtime::persist_screenshot(&mut response);
-        println!("{}", serde_json::to_string_pretty(&response).map_err(|e| e.to_string())?);
+        let mut response = dispatch(r, &gate, &fixed, stopped_at_start, runtime::call)?;
+        hand_over(&mut response, runtime::persist_screenshot, &mut std::io::stdout().lock(), runtime::acknowledge)
+            .map_err(|e| crate::trf!("无法输出结果：{e}", "Cannot write the result: {e}"))?;
         if response["ok"] == false { return Err(crate::lang::tr("操作未完成，原因见上方 error", "The action did not complete; see error above").into()); }
         Ok(())
     }
     #[cfg(not(target_os = "macos"))]
     Err(crate::lang::tr("computer use 目前只支持 macOS", "computer use only supports macOS for now").into())
+}
+
+/// Saves the response's screenshot, writes and flushes the response, and only then tells the relay whether the
+/// caller got both: a screenshot whose path never reached the caller (a closed output pipe) is not kept by the
+/// relay either (no after image, no before image).
+#[cfg(target_os = "macos")]
+fn hand_over(response: &mut Value, persist: impl FnOnce(&mut Value) -> bool, out: &mut impl std::io::Write,
+    acknowledge: impl FnOnce(bool)) -> std::io::Result<()> {
+    let saved = persist(response);
+    let printed = serde_json::to_string_pretty(response).map_err(std::io::Error::other)
+        .and_then(|text| writeln!(out, "{text}")).and_then(|_| out.flush());
+    acknowledge(saved && printed.is_ok());
+    printed
+}
+
+/// Who is asking, for the action record, and the stop generation at the start of the request: noted before any idle
+/// wait, so a Stop (even one followed by a Resume) during the wait cancels every later step. Every sub-request the
+/// observation loop sends carries the same fields; the relay strips them before the helper.
+#[cfg(target_os = "macos")]
+/// Returns whether the switch was off (or unreadable) when the request started: such a request is only refused.
+fn attribute(request: &mut Value, shifu_id: Option<&str>, shifu_home: &std::path::Path, control: &std::path::Path) -> bool {
+    attribute_with(request, shifu_id, shifu_home, record::read_control(control))
+}
+
+/// As `attribute`, with the switch as it was read when the command started.
+#[cfg(target_os = "macos")]
+fn attribute_with(request: &mut Value, shifu_id: Option<&str>, shifu_home: &std::path::Path, start: Result<record::Control, String>) -> bool {
+    if let Some(name) = shifu_id.filter(|n| crate::agent::is_safe_name(n)) {
+        request["conversation"] = json!(name);
+        if let Some(task) = crate::sign::task_of(shifu_home, name) { request["task"] = json!(task); }
+    }
+    match start {
+        Ok(state) => { request["stopGeneration"] = json!(state.generation); state.stopped }
+        Err(_) => true,
+    }
+}
+
+/// Sends a request through the foreground gate and the observation loop. A guarded request that started while the
+/// switch was off (`stopped_at_start`) is refused here and recorded in this process: it never waits for the person,
+/// never reaches a relay, and cannot run after a later Resume. Refusals by the foreground gate are recorded the
+/// same way.
+#[cfg(target_os = "macos")]
+fn dispatch(request: Value, gate: &foreground::Gate, fixed: &std::path::Path, stopped_at_start: bool,
+    mut call: impl FnMut(Value) -> Result<Value, String>) -> Result<Value, String> {
+    let guarded = record::guarded(request["method"].as_str().unwrap_or(""), &request["params"]);
+    if stopped_at_start && guarded {
+        return Ok(record::Relay::new(fixed.to_path_buf()).refuse(request, "computer_stopped"));
+    }
+    let record_request = request.clone();
+    let method = request["method"].as_str().unwrap_or("").to_string();
+    // Whether the request itself went out (not just a capability handshake): if it did, the relay recorded it.
+    let mut sent = false;
+    let response = observation::execute_gated(request, gate, |r: Value| {
+        if r["method"] != "handshake" { sent = true; }
+        call(r)
+    })?;
+    let local = match response["error"]["code"].as_str() {
+        Some(code @ ("user_active" | "foreground_disabled")) if guarded => Some(code),
+        // A helper without a capability the request needs: refused here, before the request is sent.
+        Some(code @ ("feature_unsupported" | "background_only_unsupported")) if !sent && method != "handshake" => Some(code),
+        _ => None,
+    };
+    if let Some(code) = local { record::Relay::new(fixed.to_path_buf()).refuse(record_request, code); }
+    Ok(response)
+}
+
+/// A `permissions` that started while stopped is refused at once, even if the person resumed since: Resume keeps
+/// the generation, so the later checks alone would let it through. Otherwise as `permissions_allowed`.
+#[cfg(target_os = "macos")]
+fn permissions_start(fixed: &std::path::Path, attempt: Value, stopped_at_start: bool) -> Result<(), String> {
+    if !stopped_at_start { return permissions_allowed(fixed, attempt); }
+    refuse_permissions(fixed, attempt, record::stopped_refusal(None))
+}
+
+#[cfg(target_os = "macos")]
+fn refuse_permissions(fixed: &std::path::Path, attempt: Value, refusal: Value) -> Result<(), String> {
+    record::Relay::new(fixed.to_path_buf()).refuse(attempt, "computer_stopped");
+    println!("{}", serde_json::to_string_pretty(&refusal).map_err(|e| e.to_string())?);
+    Err(crate::lang::tr("已停止（Stop），未打开权限窗口", "Stopped (Stop); the permissions window was not opened").into())
+}
+
+/// The generation read when `permissions` started (in `attempt`) must still be current, and running, just before
+/// the window opens; otherwise the refusal is printed and recorded.
+#[cfg(target_os = "macos")]
+fn permissions_allowed(fixed: &std::path::Path, attempt: Value) -> Result<(), String> {
+    let Err(refusal) = record::still_running(fixed, attempt["stopGeneration"].as_u64().or(Some(u64::MAX))) else { return Ok(()) };
+    refuse_permissions(fixed, attempt, refusal)
 }
 
 pub fn request(args: &[String], namespace: &str) -> Result<Value, String> {
@@ -233,6 +350,197 @@ pub fn request(args: &[String], namespace: &str) -> Result<Value, String> {
 mod tests {
     use super::*;
     fn args(words: &[&str]) -> Vec<String> { words.iter().map(|s| s.to_string()).collect() }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_request_made_while_stopped_is_refused_at_once_and_not_run_after_a_resume() {
+        let control = std::env::temp_dir().join(format!("shifu-dispatch-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&control);
+        record::stop_all(&control, std::time::SystemTime::now()).unwrap();
+        let resume_dir = control.clone();
+        let waited = std::rc::Rc::new(std::cell::Cell::new(false));
+        let seen = waited.clone();
+        let gate = foreground::Gate {
+            mode: foreground::Mode::WhenIdle, idle_seconds: 10.0, sleep: Box::new(|_| {}), clock: None,
+            person_idle: Box::new(move || {
+                // Were the request to wait, the person resumes meanwhile.
+                seen.set(true);
+                record::resume(&resume_dir, std::time::SystemTime::now(), |_| Ok(())).unwrap();
+                Some(100.0)
+            }),
+        };
+        let mut r = request(&args(&["click", "--app", "x", "--element-index", "1", "--restore-window"]), "a").unwrap();
+        let stopped_at_start = attribute(&mut r, None, &control, &control);
+        assert!(stopped_at_start);
+        // The person resumes before the request is dispatched: it still started while stopped.
+        record::resume(&control, std::time::SystemTime::now(), |_| Ok(())).unwrap();
+        let response = dispatch(r, &gate, &control, stopped_at_start, |_| panic!("sent to a relay")).unwrap();
+        assert_eq!(response["error"]["code"], "computer_stopped");
+        assert!(!waited.get(), "it did not wait for the person");
+        let day = std::fs::read_dir(control.join("actions")).unwrap().flatten().find(|e| e.path().extension().is_some_and(|x| x == "jsonl")).unwrap();
+        assert!(std::fs::read_to_string(day.path()).unwrap().contains("computer_stopped"), "the refusal is recorded");
+        let _ = std::fs::remove_dir_all(&control);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_response_that_could_not_be_printed_is_not_confirmed_to_the_relay() {
+        use std::os::unix::net::UnixStream;
+        let response = json!({"ok":true,"result":{"screenshot":{"path":"/tmp/shot.png"}}});
+        // The screenshot was saved, but the caller closed its end of the output pipe.
+        let (mut out, reader) = UnixStream::pair().unwrap();
+        drop(reader);
+        let mut confirmed = None;
+        let result = hand_over(&mut response.clone(), |_| true, &mut out, |ok| confirmed = Some(ok));
+        assert!(result.is_err());
+        assert_eq!(confirmed, Some(false), "the relay was told the caller had the screenshot");
+        // Printed and saved: ok. Printed but not saved: failed.
+        let mut printed = Vec::new();
+        hand_over(&mut response.clone(), |_| true, &mut printed, |ok| confirmed = Some(ok)).unwrap();
+        assert_eq!(confirmed, Some(true));
+        assert!(String::from_utf8(printed).unwrap().contains("/tmp/shot.png"));
+        hand_over(&mut response.clone(), |_| false, &mut Vec::new(), |ok| confirmed = Some(ok)).unwrap();
+        assert_eq!(confirmed, Some(false));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_stop_while_the_text_is_still_arriving_on_stdin_cancels_the_request() {
+        let control = std::env::temp_dir().join(format!("shifu-stdin-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&control);
+        // The switch is read when the command starts; the person stops and resumes while the pipe is still open.
+        let start = record::read_control(&control);
+        record::stop_all(&control, std::time::SystemTime::now()).unwrap();
+        record::resume(&control, std::time::SystemTime::now(), |_| Ok(())).unwrap();
+        let mut r = request(&args(&["type-text", "--app", "x", "--text", "late"]), "a").unwrap();
+        assert!(!attribute_with(&mut r, None, &control, start));
+        let gate = foreground::test_gate(foreground::Mode::WhenIdle, vec![f64::MAX]);
+        let mut relay = record::Relay::new(control.clone());
+        let response = dispatch(r, &gate, &control, false, |r| relay.handle(r, |_| panic!("typed"))).unwrap();
+        assert_eq!(response["error"]["code"], "computer_stopped", "{response}");
+        let _ = std::fs::remove_dir_all(&control);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn permissions_asked_while_stopped_is_refused_even_if_the_person_resumes_right_after() {
+        let control = std::env::temp_dir().join(format!("shifu-permissions-start-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&control);
+        record::stop_all(&control, std::time::SystemTime::now()).unwrap();
+        let mut attempt = json!({"id":1,"method":"permissions","params":{}});
+        let stopped_at_start = attribute(&mut attempt, None, &control, &control);
+        assert!(stopped_at_start);
+        // Resume between the first read and the next: it keeps the generation, so only the start state can tell.
+        record::resume(&control, std::time::SystemTime::now(), |_| Ok(())).unwrap();
+        assert!(permissions_allowed(&control, attempt.clone()).is_ok(), "the later check alone would pass");
+        assert!(permissions_start(&control, attempt, stopped_at_start).is_err());
+        let day = std::fs::read_dir(control.join("actions")).unwrap().flatten().find(|e| e.path().extension().is_some_and(|x| x == "jsonl")).unwrap();
+        assert!(std::fs::read_to_string(day.path()).unwrap().contains("\"kind\":\"permissions\""), "the refusal is recorded");
+        let _ = std::fs::remove_dir_all(&control);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_stop_while_the_helper_is_set_up_keeps_the_permissions_window_closed() {
+        let control = std::env::temp_dir().join(format!("shifu-permissions-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&control);
+        let helper = control.join("Shifu Computer Use.app/Contents/MacOS/shifu-computer-use-macos");
+        let open_with = |during_setup: &dyn Fn()| {
+            let mut attempt = json!({"id":1,"method":"permissions","params":{}});
+            attribute(&mut attempt, None, &control, &control);
+            permissions_allowed(&control, attempt.clone()).unwrap();
+            let opened = std::cell::Cell::new(false);
+            // A fake installer: copying and verifying the helper takes a while, and the person stops agents meanwhile.
+            let result = runtime::open_permissions(|| { during_setup(); Ok(helper.clone()) },
+                || permissions_allowed(&control, attempt), |_| { opened.set(true); Ok(()) });
+            (result, opened.get())
+        };
+        let (result, opened) = open_with(&|| { record::stop_all(&control, std::time::SystemTime::now()).unwrap(); });
+        assert!(result.is_err() && !opened, "the window opened after a Stop during setup");
+        let day = std::fs::read_dir(control.join("actions")).unwrap().flatten().find(|e| e.path().extension().is_some_and(|x| x == "jsonl")).unwrap();
+        assert!(std::fs::read_to_string(day.path()).unwrap().contains("\"kind\":\"permissions\""), "the refusal is recorded");
+        // A Stop and a Resume during setup still count: the generation moved on.
+        record::resume(&control, std::time::SystemTime::now(), |_| Ok(())).unwrap();
+        let (result, opened) = open_with(&|| {
+            record::stop_all(&control, std::time::SystemTime::now()).unwrap();
+            record::resume(&control, std::time::SystemTime::now(), |_| Ok(())).unwrap();
+        });
+        assert!(result.is_err() && !opened);
+        let (result, opened) = open_with(&|| {});
+        assert!(result.is_ok() && opened, "{result:?}");
+        let _ = std::fs::remove_dir_all(&control);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_foreground_request_refused_by_the_gate_is_recorded_without_being_sent() {
+        let control = std::env::temp_dir().join(format!("shifu-gate-record-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&control);
+        let gate = foreground::Gate { mode: foreground::Mode::Never, idle_seconds: 10.0, sleep: Box::new(|_| {}), clock: None,
+            person_idle: Box::new(|| Some(0.0)) };
+        let r = request(&args(&["paste-text", "--app", "x", "--text", "hello"]), "a").unwrap();
+        let mut relay = record::Relay::new(control.clone());
+        let response = dispatch(r, &gate, &control, false, |r| relay.handle(r, |_| panic!("dispatched"))).unwrap();
+        assert_eq!(response["error"]["code"], "foreground_disabled");
+        let day = std::fs::read_dir(control.join("actions")).unwrap().flatten().find(|e| e.path().extension().is_some_and(|x| x == "jsonl")).unwrap();
+        let line: Value = serde_json::from_str(std::fs::read_to_string(day.path()).unwrap().trim()).unwrap();
+        assert_eq!((&line["kind"], &line["error"]), (&json!("paste-text"), &json!({"code":"foreground_disabled"})));
+        assert!(!line.to_string().contains("hello"));
+        let _ = std::fs::remove_dir_all(&control);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_request_refused_here_for_a_missing_helper_capability_is_recorded_once() {
+        let control = std::env::temp_dir().join(format!("shifu-capability-record-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&control);
+        let gate = foreground::test_gate(foreground::Mode::WhenIdle, vec![f64::MAX]);
+        let mut relay = record::Relay::new(control.clone());
+        // The helper answers the handshake without `actions.typeTextElement`.
+        let mut r = request(&args(&["type-text", "--app", "x", "--element-index", "3", "--text", "secret words"]), "a").unwrap();
+        r["stopGeneration"] = json!(0);
+        let response = dispatch(r, &gate, &control, false, |r| relay.handle(r, |r| {
+            assert_eq!(r["method"], "handshake", "the type-text request was sent");
+            Ok(json!({"id":1,"ok":true,"result":{"supports":{"actions":{}}}}))
+        })).unwrap();
+        assert_eq!(response["error"]["code"], "feature_unsupported");
+        let lines = || -> Vec<Value> {
+            let day = std::fs::read_dir(control.join("actions")).unwrap().flatten().find(|e| e.path().extension().is_some_and(|x| x == "jsonl")).unwrap();
+            std::fs::read_to_string(day.path()).unwrap().lines().map(|l| serde_json::from_str(l).unwrap()).collect()
+        };
+        let records = lines();
+        assert_eq!(records.len(), 1, "{records:?}");
+        assert_eq!((&records[0]["kind"], &records[0]["error"]), (&json!("type-text"), &json!({"code":"feature_unsupported"})));
+        assert!(!records[0].to_string().contains("secret words"));
+        // Refused by the relay instead (an outdated helper): the relay's record is the only one.
+        relay.helper_current = false;
+        let mut r = request(&args(&["click", "--app", "x", "--element-index", "1"]), "a").unwrap();
+        r["stopGeneration"] = json!(0);
+        let response = dispatch(r, &gate, &control, false, |r| relay.handle(r, |_| panic!("dispatched"))).unwrap();
+        assert_eq!(response["error"]["code"], "feature_unsupported");
+        assert_eq!(lines().len(), 2);
+        let _ = std::fs::remove_dir_all(&control);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn requests_say_which_conversation_and_task_asked_and_the_stop_generation_they_started_under() {
+        let root = std::env::temp_dir().join(format!("shifu-attribute-{}", std::process::id()));
+        let (home, control) = (root.join("home"), root.join("computer"));
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::write(home.join("tasks.json"), r#"{"tasks":[{"id":"task-1","name":"One","agents":["claude-a"]},{"id":"task-2","name":"Two","agents":["codex-b"]}]}"#).unwrap();
+        record::stop_all(&control, std::time::SystemTime::now()).unwrap();
+        let mut r = request(&args(&["click", "--app", "x", "--element-index", "1"]), "claude-a").unwrap();
+        attribute(&mut r, Some("claude-a"), &home, &control);
+        assert_eq!((&r["conversation"], &r["task"], &r["stopGeneration"]), (&json!("claude-a"), &json!("task-1"), &json!(1)));
+        let mut outside = request(&args(&["click", "--app", "x", "--element-index", "1"]), "default").unwrap();
+        attribute(&mut outside, None, &home, &control);
+        assert!(outside["conversation"].is_null() && outside["task"].is_null());
+        let mut odd = request(&args(&["list-apps"]), "a").unwrap();
+        attribute(&mut odd, Some("../x"), &home, &control);
+        assert!(odd["conversation"].is_null(), "an unsafe name is not recorded");
+        let _ = std::fs::remove_dir_all(&root);
+    }
 
     #[test]
     fn window_observation_preserves_target_and_agent_namespace() {
