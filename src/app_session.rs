@@ -748,10 +748,11 @@ fn closable(record: &Agent, seen: &Seen, pane: Option<&str>, panes: &std::collec
     check(record)
 }
 
-/// The pane's input box is positively empty, as the message queue judges it before it types (`inbox::composer_empty_at`).
+/// The pane's input box is positively empty. Stricter than the queue (`inbox::composer_empty_at` without the
+/// cursor): with colour off, plain text in the box may be Claude's suggestion or a draft whose cursor was moved to
+/// its start, and a sleep would lose the draft, so it counts as one.
 fn composer_blank(tmux: &Tmux, pane: &str, kind: agent::Kind) -> bool {
-    tmux.run(["capture-pane", "-e", "-p", "-t", pane])
-        .is_ok_and(|screen| crate::inbox::composer_empty_at(kind, &screen, crate::inbox::cursor(tmux, pane)))
+    tmux.run(["capture-pane", "-e", "-p", "-t", pane]).is_ok_and(|screen| crate::inbox::composer_empty(kind, &screen))
 }
 
 /// Whether a program `pid` started (not `pid` itself: Claude and Codex keep a local port of their own) listens on a
@@ -913,9 +914,11 @@ pub fn close_idle(seen: &Seen, check: &dyn Fn(&Agent) -> Res<()>) -> Res<()> {
     let _lock = agent::lock()?;
     let current = agent::load(name)?.ok_or_else(|| format!("no agent named {name}"))?;
     let same = current.session_id.as_deref() == Some(seen.session_id.as_str()) && current.pane_id.as_deref() == Some(pane.as_str());
+    // Asleep is what a message can wake (`bridge::woken`): Claude and Codex. Other kinds closed by hand show Exited.
+    let wakeable = matches!(current.kind, agent::Kind::Claude | agent::Kind::Codex);
     if same && current.rev == seen.rev {
-        agent::save(&Agent { status: Status::Exited, status_since: now_secs(), turn_done: false, asleep: true, ..current })?;
-    } else if same && current.status == Status::Exited && !current.asleep {
+        agent::save(&Agent { status: Status::Exited, status_since: now_secs(), turn_done: false, asleep: wakeable, ..current })?;
+    } else if wakeable && same && current.status == Status::Exited && !current.asleep {
         // Its own SessionEnd hook, run as the signal ended it, wrote Exited first: still this conversation in this
         // pane, ended by this close, so it is marked asleep as well and a message can wake it (#361).
         agent::save(&Agent { asleep: true, ..current })?;

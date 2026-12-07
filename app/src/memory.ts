@@ -260,6 +260,8 @@ export interface MemoryActions {
   notify(title: string, body: string): void;
   /** Conversations on screen in any pane (split panes too), never offered for closing. */
   visibleAgents(): string[];
+  /** The saved task is restored on screen; until then nothing is put to sleep (#361). Absent means ready. */
+  ready?(): boolean;
 }
 
 /** At the window's lower right: how many agents are open and the memory they take; the machine's share on the right,
@@ -323,6 +325,11 @@ export class MemoryBar {
     whileShown(refresh, REFRESH_MS, HIDDEN_REFRESH_MS);
   }
 
+  /** The saved task is on screen after startup: the first look for conversations to sleep runs now (#361). */
+  restored(): void {
+    if (this.last) void this.sleepIdle(this.last);
+  }
+
   /** Opens the list, as a click on the low-memory notification does. */
   unfold(): void {
     this.unfolded = true;
@@ -339,7 +346,7 @@ export class MemoryBar {
    *  changes. Opening it, or a message to it, brings it back. */
   private async sleepIdle(r: Resources): Promise<void> {
     const now = Date.now();
-    if (this.closing || this.confirming || now - this.lastSleep < SLEEP_EVERY_MS) return;
+    if (this.closing || this.confirming || this.actions.ready?.() === false || now - this.lastSleep < SLEEP_EVERY_MS) return;
     this.lastSleep = now;
     const due = toSleep(r, findAgent, this.visible(), Math.floor(now / 1000), this.sleepAfter, this.refused);
     if (due.length === 0) return;
@@ -464,7 +471,7 @@ export class MemoryBar {
     names.textContent = frozen.map((f) => `${f.label} ${formatBytes(f.bytes)}`).join(tr("、", ", "));
     const note = document.createElement("div");
     note.className = "membar-free-note";
-    note.textContent = tr("这些都存下了会话编号：关掉后显示「睡着」，点开或别的对话给它发消息，会按编号接回原来那一个对话。", "Each has a saved session id: they show as Asleep, and opening one, or a message to it, reopens exactly that conversation by its id.");
+    note.textContent = tr("这些都存下了会话编号：点开会按编号接回原来那一个对话。Claude 和 Codex 的对话显示「睡着」，别的对话给它发消息也会叫醒它。", "Each has a saved session id: opening one reopens exactly that conversation by its id. Claude and Codex ones show as Asleep, and a message from another conversation wakes them too.");
     const actions = document.createElement("div");
     actions.className = "membar-free-actions";
     const n = frozen.length;

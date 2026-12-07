@@ -41,7 +41,7 @@ async function start(browser, server, state) {
     window.__state = state;
     window.__calls = {};
     const copy = (v) => JSON.parse(JSON.stringify(v));
-    const held = {};
+    const held = state.holdAtStart ? { [state.holdAtStart]: [] } : {};
     window.__hold = (cmd) => { held[cmd] ??= []; };
     window.__parked = (cmd) => held[cmd]?.length ?? 0;
     window.__unhold = (cmd) => { const waiting = held[cmd] ?? []; delete held[cmd]; waiting.forEach((go) => go()); };
@@ -189,4 +189,36 @@ scene("an asleep conversation with a message waiting for it is woken once", asyn
   // An asleep one with nothing waiting stays asleep.
   await page.waitForTimeout(500);
   expect(await page.evaluate("(window.__calls.agent_resume ?? []).length")).toBe(1);
+});
+
+scene("nothing sleeps before the saved task is back on screen, and what it shows stays awake", async (open) => {
+  const s = state();
+  // The saved current task is the one whose conversation waited five hours.
+  s.file.current = "t-docs";
+  s.file.tasks[1].agents = ["codex-old"];
+  s.file.tasks[2].agents.push("codex-new");
+  s.holdAtStart = "layout_load";
+  const p = await open(s);
+  await p.waitForTimeout(1500);
+  expect(await p.evaluate("window.__parked('layout_load')")).toBeGreaterThan(0);
+  expect(await closes(p)).toEqual([]);
+  await p.evaluate("window.__unhold('layout_load')");
+  await p.waitForTimeout(1500);
+  expect((await closes(p)).map((c) => c.name)).not.toContain("codex-old");
+});
+
+scene("a wake that fails is not repeated by itself for the same waiting message", async (open) => {
+  const s = state();
+  s.resumeFails = true;
+  s.agents.find((a) => a.name === "claude-z").held = { count: 1, since: now - 90, reason: "the conversation has ended" };
+  const page = await open(s);
+  const resumes = () => page.evaluate("(window.__calls.agent_resume ?? []).length");
+  await expect.poll(resumes).toBe(1);
+  // The failed launch writes the record again (a new status_since); the page hears of it twice.
+  for (const since of [now + 1, now + 2]) {
+    await page.evaluate(`(() => { const z = window.__state.agents.find((a) => a.name === "claude-z"); z.status_since = ${since};
+      return import("/node_modules/@tauri-apps/api/event.js").then(({ emit }) => emit("agents", { seq: ${since}, agents: window.__state.agents })); })()`);
+  }
+  await page.waitForTimeout(800);
+  expect(await resumes()).toBe(1);
 });

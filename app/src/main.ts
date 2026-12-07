@@ -277,11 +277,14 @@ async function main() {
   setRelaunch({ run: relaunch, busy: (name) => relaunching.has(name) });
   /** An asleep conversation with a message waiting for it (one Shifu queued: a lead note, a late answer) is woken
    *  through the same guarded relaunch, once per sleep (#361). `shifu tell`/`ask` wake it themselves. */
-  const woken = new Map<string, number>();
+  // Tried once until it is seen awake: a wake that fails leaves it asleep with the message still held, and is not
+  // repeated by itself (opening it, or a new `shifu tell`, still tries again).
+  const woken = new Set<string>();
   subscribe(() => {
     for (const agent of getAgents()) {
-      if (!agent.exited || !agent.asleep || !agent.held || woken.get(agent.name) === agent.status_since) continue;
-      woken.set(agent.name, agent.status_since);
+      if (!agent.exited) woken.delete(agent.name);
+      if (!agent.exited || !agent.asleep || !agent.held || woken.has(agent.name)) continue;
+      woken.add(agent.name);
       resumeExited(agent.name);
     }
   });
@@ -734,11 +737,15 @@ async function main() {
   body.append(tools, sidebar.element, dock);
   bindSidebarResize(sidebar.element);
   usage.append(limitsBar.element);
+  /** The saved task is back on screen after startup (see `ready` below). */
+  let startupShown = false;
   const memoryBar = new MemoryBar({
     focusAgent: (id, name) => void focusAgent(id, name).catch(reportError),
     openAgent: (name) => { hideProgress(); workspace.open(name); },
     notify: (title, body) => void notifySend(MEMORY_NOTICE, title, body).catch(reportError),
     visibleAgents: () => workspace.visibleAgents(),
+    // Nothing sleeps before the saved task is back on screen: its tabs are what "on screen" means (#361).
+    ready: () => startupShown,
   });
   statusbar.append(usage, memoryBar.element, new RemoteButton().element, new PowerButton().element);
   app.append(body, statusbar);
@@ -925,6 +932,8 @@ async function main() {
   // The statusbar is already visible while restoring a task; its sidebar action must be ready first. So is the
   // sidebar: a task picked there in that moment keeps the view (#317).
   if (file.current && isLatestNav(startup)) await showTask(file.current);
+  startupShown = true;
+  memoryBar.restored();
   // A restored role task: its folder's instructions are brought up to date before anything new starts there.
   await prepareLaunchDir(taskDir(file.current));
   // First open: the one-screen guide (docs/ONBOARDING.md, 第 3 阶段). A failed read shows nothing. Only the
