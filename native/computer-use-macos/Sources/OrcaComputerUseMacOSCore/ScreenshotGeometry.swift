@@ -56,3 +56,12 @@ public enum ScreenshotGeometry {
         return best?.index
     }
 }
+
+/// Which display a global point or window frame is on. Window frames and action points are Quartz coordinates
+/// (origin at the top left of the main display, y growing downward); AppKit screen frames run the other way, so
+/// the lookup takes each display's Quartz bounds (`CGDisplayBounds`), listed in `NSScreen.screens` order.
+public enum DisplayIndex {
+    public static func containing(_ bounds: CGRect, quartzDisplayBounds displays: [CGRect]) -> Int? {
+        displays.firstIndex { $0.intersects(bounds) }
+    }
+}

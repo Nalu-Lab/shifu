@@ -409,6 +409,18 @@ public enum CaptureTargetLoss {
     public static func isClosedTarget(code: String) -> Bool {
         closedTargetCodes.contains(code)
     }
+
+    /// A step that failed after the capture check passed (the hit test under a guarded click): the capture is checked
+    /// again, and if it no longer matches (the target closed or moved) that is the error, `stale`, with its observe
+    /// recovery. Without a capture, or while it still matches, the step's own error stands.
+    public static func afterCheckPassed<T>(captureStillCurrent: (() -> Bool)?, stale: () -> Error, _ step: () throws -> T) throws -> T {
+        do {
+            return try step()
+        } catch {
+            if let captureStillCurrent, !captureStillCurrent() { throw stale() }
+            throw error
+        }
+    }
 }
 
 /// What a foreground request borrows from the person (front app, focused window, pointer), handed back only when

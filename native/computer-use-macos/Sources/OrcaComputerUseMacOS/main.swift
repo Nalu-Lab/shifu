@@ -2668,20 +2668,25 @@ private func clickPointer(
         }
         return
     }
-    let hitElement: AXUIElement
-    if let element {
-        hitElement = element
-    } else {
-        var found: AXUIElement?
-        guard Float(point.x).isFinite, Float(point.y).isFinite,
-              AXUIElementCopyElementAtPosition(AXUIElementCreateApplication(snapshot.app.pid), Float(point.x), Float(point.y), &found) == .success,
-              let found
-        else {
-            throw ProviderError.coded("background_unavailable", "cannot identify the background click target; run get-app-state again or retry with --restore-window")
+    // A hit test that fails after the capture check passed may mean the target closed meanwhile: the capture is
+    // checked again, so a closed target answers stale_capture (observe again), not background_unavailable.
+    let hit = try CaptureTargetLoss.afterCheckPassed(captureStillCurrent: baseline == nil ? nil : late.stillCurrent,
+                                                     stale: { late.refusal(delivered: 0, of: count) }) { () throws -> BackgroundInputTransport.PointerHit in
+        let hitElement: AXUIElement
+        if let element {
+            hitElement = element
+        } else {
+            var found: AXUIElement?
+            guard Float(point.x).isFinite, Float(point.y).isFinite,
+                  AXUIElementCopyElementAtPosition(AXUIElementCreateApplication(snapshot.app.pid), Float(point.x), Float(point.y), &found) == .success,
+                  let found
+            else {
+                throw ProviderError.coded("background_unavailable", "cannot identify the background click target; run get-app-state again or retry with --restore-window")
+            }
+            hitElement = found
         }
-        hitElement = found
+        return try backgroundClickHit(hitElement, snapshot: snapshot)
     }
-    let hit = try backgroundClickHit(hitElement, snapshot: snapshot)
     try requireBackgroundClickAllowed(hit)
     // Checked again just before each mouse-down, inside the key-window scope a WebKit click needs: its focus change
     // can open a sheet over the point after the last check.
@@ -2790,12 +2795,15 @@ private func deliverKeys(_ events: [CGEvent], snapshot: Snapshot, params: [Strin
                          checkRecipient: (() throws -> Void)? = nil) throws {
     if isForegroundRequest(params) {
         // Foreground keys go to whatever is in front: before each pair, the target window (not just its app) must
-        // still be the focused one and no password or consent prompt may have opened. The person's state is read
-        // before the check: nothing that reads AX sits between it and the keys.
+        // still be the focused one and no password or consent prompt may have opened; the window is checked again
+        // after the focused-field read. The person's state is read before the check: nothing that reads AX sits
+        // between it and the keys.
         let recipientCheck = {
-            try requireTargetWindowFocused(snapshot, restoreWindowRequested: true)
-            try requireNoPromptOnScreen(during: "the rest of the keys")
-            try checkRecipient?()
+            try ForegroundKeyCheck.run(
+                windowFocused: { try requireTargetWindowFocused(snapshot, restoreWindowRequested: true) },
+                noPrompt: { try requireNoPromptOnScreen(during: "the rest of the keys") },
+                field: { try checkRecipient?() }
+            )
         }
         guard let isStopped else {
             // A key or shortcut is one chord: checked once, then posted whole, so a check that fails after the
@@ -3275,11 +3283,13 @@ private func center(_ localFrame: CGRect?, in windowBounds: CGRect) -> CGPoint? 
     return CGPoint(x: windowBounds.minX + localFrame.midX, y: windowBounds.minY + localFrame.midY)
 }
 
+/// The `NSScreen.screens` index of the display `bounds` (Quartz, global) is on.
 private func screenIndex(for bounds: CGRect) -> Int? {
-    guard let index = NSScreen.screens.firstIndex(where: { $0.frame.intersects(bounds) }) else {
-        return nil
+    let displays = NSScreen.screens.map { screen -> CGRect in
+        guard let number = screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber else { return .null }
+        return CGDisplayBounds(number.uint32Value)
     }
-    return index
+    return DisplayIndex.containing(bounds, quartzDisplayBounds: displays)
 }
 
 private func coordinatePoint(params: [String: JSONValue], xKey: String, yKey: String, snapshot: Snapshot) throws -> CGPoint {
