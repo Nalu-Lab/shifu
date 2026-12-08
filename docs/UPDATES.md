@@ -2,6 +2,14 @@
 
 [Back to Shifu](../README.md)　[中文](#中文)
 
+## 0.4.21 preview · December 8, 2026
+
+- Two modes: Simple and Team. After this update every task is in Simple mode, as before 0.4.17: no lead, no team bar, no automatic reports back, every conversation of a task opens as a tab, tasks no longer fold to one line in the sidebar, and conversations are not told at start who leads. `shifu tell`, `ask`, `read` and `status` still work by hand. Team mode is what 0.4.17 introduced: a lead the others report to, a team bar, results that come back by themselves, and teammates in a drawer beside the lead. The first time you open Shifu after updating, a "New: Team mode" card appears in the bottom right (it does not take focus). It lists your tasks of several conversations first, each with its lead as before; "Turn On Team Mode" brings them back, or tick "All tasks, and new tasks from now on". To turn it on later, right-click a task and choose "Turn On Team Mode", or use Shifu → Team Mode…; "Mode (new tasks)" in the New Task window sets the mode later tasks start in. Leads and orders are still stored and come back as they were. The Project Manager, Daily Analysis and My Bots always stay in Simple mode. A Team task's menu has "Choose Lead…". On a new install the first screen offers Simple or Team (Simple preselected), and with Team the agent you pick is the lead. Needs both the app and the `shifu` CLI updated.
+- The team bar no longer repeats the tabs. A conversation of the task that has a tab is switched to on its tab; the team bar lists only the conversations without one, the lead first. Each conversation has one place in the window, so the two rows can no longer disagree on order. The lead's tab is marked "Lead", a conversation waiting for your approval or answer has its name in bold, and a tab's tooltip gives its state and for how long. Resting the pointer on a tab behind another (or reaching it with the arrow keys) shows its latest output, as a team-bar chip does. Clicking a tab, the one in front included, does what clicking its chip did: the keyboard goes to its terminal, an open drawer closes, and what it waited for leaves Waiting for you. Reports back and Only the lead stay in the team bar. Needs only the app updated.
+- 0.4.4 and later can update to this version from inside the app. From 0.4.7 on the signature is the same and every permission is kept; coming from 0.4.4–0.4.6, turn Accessibility and Screen Recording back on for the Computer Use helper in System Settings → Privacy & Security, and macOS may ask again for folders such as Desktop. If the prompts keep coming, see [macOS permissions across updates](MACOS-PERMISSIONS.md).
+
+Built by GitHub from the public source, signed with Apple's Developer ID and notarized by Apple; see BUILD-INFO.json in the package.
+
 ## 0.4.20 preview · December 8, 2026
 
 - The sidebar's right edge is easier to drag. Over the line between the sidebar and the terminals the pointer turns into a left-right arrow, and a thin line lights up after a moment. Dragging it changes the width pixel by pixel, still between 180 and 520 pixels, and the width is kept when you let go: Shifu → Appearance… shows the dragged value under Sidebar Width, and its − / + move 20 pixels from there. Double-click the line for the default width. While you drag, the terminals keep their size and lay out once when you let go, so Claude and Codex do not redraw all through the drag. The line works from the keyboard too: Tab to it, then ← / → change the width by 20 pixels, and Home and End go to the narrowest and widest. There is no line while the sidebar is hidden. Needs only the app updated.
@@ -372,6 +380,14 @@ Finder standalone rename editors can now be observed, edited and committed; veri
 ## 中文
 
 [回到 Shifu](../README.zh-CN.md)
+
+### 0.4.21 预发布 · 2026-12-08
+
+- 两种模式：简单和团队。更新后每个任务都是简单模式，和 0.4.17 以前一样：没有组长，没有团队栏，交出去的事不会自动汇报回来，任务里每个对话都开成标签页，侧栏里的任务不再收成一行，对话开工时也不再被告知谁是组长。`shifu tell`、`ask`、`read`、`status` 照常能手动用。团队模式就是 0.4.17 起的做法：一个组长，其他对话向它汇报，上方一条团队栏，做完自动汇报，其他对话在组长旁的抽屉里打开。更新后第一次打开，右下角会出一张「新功能：团队模式」卡片（不抢焦点），先列出有几个对话的任务，组长照原来的，点「打开团队模式」就恢复；也可以勾「所有任务，以及以后新建的任务」。以后想打开：右键任务选「打开团队模式」，或 Shifu 菜单「团队模式…」；新建任务窗口里的「模式（新任务）」决定以后新建的任务用哪种模式。组长和顺序都还存着，打开后照旧。项目经理、每日分析和我的 Bot 一直是简单模式。团队任务的右键菜单里有「选组长…」。新装的第一屏可选简单或团队（默认简单），选团队时选的 Agent 就是组长。需要同时更新 App 和 `shifu` 命令行。
+- 对话栏不再把标签页重复列一遍：一个任务里已经开了标签页的对话，只在标签页上切换，对话栏只列还没开标签页的对话（组长在前），所以每个对话在窗口里只有一个入口，两排也不会顺序对不上。组长的标签页上标着"组长"，等你批准或回答的对话名字加粗，标签页的提示写着它的状态和持续多久；鼠标停在（或用方向键移到）后面的标签页上，也能像对话栏一样预览它最近的输出。点一个标签页（包括前面那个）就像以前点对话栏：键盘回到它的终端，抽屉开着会收起，它等你的事从"等你"里拿掉。"自动汇报"和"只留组长"照旧在对话栏里。只需更新 App。
+- 0.4.4 及之后的版本可以在 App 里直接更新到这一版。从 0.4.7 起签名相同，授权全部保留；从 0.4.4–0.4.6 更新过来时，Computer Use 助手要在「系统设置 → 隐私与安全性」里重新打开「辅助功能」和「屏幕录制」，macOS 也可能再问一次桌面等文件夹的访问；反复弹出时见 [macOS 权限说明](MACOS-PERMISSIONS.md)。
+
+本包由 GitHub 云端从公开源码构建，用 Apple 开发者证书签名并经 Apple 公证；构建来源见包内 BUILD-INFO.json。
 
 ### 0.4.20 预发布 · 2026-12-08
 
