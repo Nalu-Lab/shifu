@@ -260,6 +260,8 @@ final class Provider {
     private var snapshots: [String: Snapshot] = [:]
     /// The fresh tree the current action is delivered on (`currentSnapshot`), for the recorded point.
     private var deliverySnapshot: Snapshot?
+    /// Where the current drag releases the button, as `drag` resolved it, for the agent cursor.
+    private var dropPoint: CGPoint?
     private var snapshotEntries: [CachedSnapshotEntry] = []
     private var captures = CaptureStore()
     /// The stacking order of the last snapshot each caller was shown, per window. Silent refreshes before an action
@@ -422,6 +424,7 @@ final class Provider {
         )
         var target = describeTarget(params: params, snapshot: visibleBefore)
         deliverySnapshot = nil
+        dropPoint = nil
         // The agent cursor leaves the screen before any input is aimed, and comes back where this input landed.
         agentCursor.inputWillStart()
         var action = try runAction()
@@ -513,15 +516,12 @@ final class Provider {
     }
 
     /// Where the agent cursor marks the action, from the arguments the action itself uses (the element before the
-    /// point, as click and scroll resolve them; a drag's drop point, while the record keeps its start). Arguments an
-    /// action ignores never move it.
+    /// point, as click and scroll resolve them); for a drag, the drop point `drag` resolved (the record keeps its
+    /// start). Arguments an action ignores never move it.
     private func cursorPoint(_ target: CursorTarget, params: [String: JSONValue], snapshot: Snapshot) -> CGPoint? {
-        let (indexKey, xKey, yKey): (String, String?, String?) = switch target {
-        case .element: ("elementIndex", nil, nil)
-        case .elementOrPoint: ("elementIndex", "x", "y")
-        case .drop: ("toElementIndex", "toX", "toY")
-        }
-        if let index = (try? optionalInteger(params, indexKey)) ?? nil {
+        if target == .drop { return dropPoint }
+        let (xKey, yKey): (String?, String?) = target == .elementOrPoint ? ("x", "y") : (nil, nil)
+        if let index = (try? optionalInteger(params, "elementIndex")) ?? nil {
             return snapshot.elements[index].flatMap { center($0.localFrame, in: snapshot.windowBounds) }
         }
         guard let xKey, let yKey else { return nil }
@@ -1716,6 +1716,7 @@ final class Provider {
             start = try coordinatePoint(params: params, xKey: "fromX", yKey: "fromY", snapshot: snapshot)
             end = try coordinatePoint(params: params, xKey: "toX", yKey: "toY", snapshot: snapshot)
         }
+        dropPoint = end
         // Both ends must still match the capture before anything is sent, and again just before the button goes down
         // (inside the key-window scope, since its focus change can open a sheet); the destination is checked again
         // before the last move and before the release, since the drag itself can open a sheet or a drop target.
