@@ -429,7 +429,9 @@ final class Provider {
         if let delivery = deliverySnapshot {
             target["point"] = targetPoint(params: params, snapshot: delivery)
         }
-        if let snapshot = deliverySnapshot ?? visibleBefore {
+        // Only for a window on screen: an action on a minimized window or one on another Space has nothing to point
+        // at on the desktop the person is looking at.
+        if let snapshot = deliverySnapshot ?? visibleBefore, snapshot.windowVisibility == .onScreen {
             agentCursor.actionLanded(at: cursorPoint(params: params, snapshot: snapshot), click: burst, controlPath: controlPath(params))
         }
         if !target.isEmpty { action["target"] = target }
