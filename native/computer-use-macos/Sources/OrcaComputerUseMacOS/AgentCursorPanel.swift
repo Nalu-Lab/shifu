@@ -86,16 +86,16 @@ final class AgentCursorPanel: AgentCursorSurface {
         window.backgroundColor = .clear
         window.hasShadow = false
         window.ignoresMouseEvents = true
-        window.level = agentCursorLevel
         window.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary, .ignoresCycle, .transient]
         window.sharingType = .none
         window.isReleasedWhenClosed = false
         window.hidesOnDeactivate = false
-        window.isFloatingPanel = true
         window.becomesKeyOnlyIfNeeded = true
         window.animationBehavior = .none
         window.isExcludedFromWindowsMenu = true
         window.setAccessibilityElement(false)
+        // Last: other panel settings (`isFloatingPanel`) reset the level, and the cover checks find sibling cursors by it.
+        window.level = agentCursorLevel
         let view = NSView(frame: .zero)
         view.wantsLayer = true
         view.setAccessibilityElement(false)

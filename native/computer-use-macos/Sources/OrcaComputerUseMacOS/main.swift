@@ -429,8 +429,8 @@ final class Provider {
         if let delivery = deliverySnapshot {
             target["point"] = targetPoint(params: params, snapshot: delivery)
         }
-        if let point = target["point"] as? [String: Any], let x = point["x"] as? Double, let y = point["y"] as? Double {
-            agentCursor.actionLanded(at: CGPoint(x: x, y: y), click: burst, controlPath: controlPath(params))
+        if let snapshot = deliverySnapshot ?? visibleBefore {
+            agentCursor.actionLanded(at: cursorPoint(params: params, snapshot: snapshot), click: burst, controlPath: controlPath(params))
         }
         if !target.isEmpty { action["target"] = target }
         // Observe the window that actually received input, even if the action reordered windows.
@@ -507,6 +507,18 @@ final class Provider {
             "x": Double(point.x), "y": Double(point.y),
             "display": jsonNullable(screenIndex(for: CGRect(origin: point, size: CGSize(width: 1, height: 1)))),
         ]
+    }
+
+    /// Where the agent cursor marks the action: where the input ended, which for a drag is its drop point (the record
+    /// keeps its starting point), otherwise the action's point.
+    private func cursorPoint(params: [String: JSONValue], snapshot: Snapshot) -> CGPoint? {
+        if let index = (try? optionalInteger(params, "toElementIndex")) ?? nil {
+            return snapshot.elements[index].flatMap { center($0.localFrame, in: snapshot.windowBounds) }
+        }
+        if let drop = try? coordinatePoint(params: params, xKey: "toX", yKey: "toY", snapshot: snapshot) { return drop }
+        let point = targetPoint(params: params, snapshot: snapshot)
+        guard let x = point?["x"] as? Double, let y = point?["y"] as? Double else { return nil }
+        return CGPoint(x: x, y: y)
     }
 
     private func observeActionResult(action: inout [String: Any], before: Snapshot?, diffBaseline: Snapshot?, params observationParams: [String: JSONValue]) throws -> [String: Any] {
