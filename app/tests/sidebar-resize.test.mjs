@@ -67,11 +67,11 @@ it.skipIf(!connector)("drags the sidebar's edge to a remembered width; double-cl
     // From the keyboard: a separator with its value, the arrows by one step of 外观…'s − / +, Home and End.
     const handle = page.locator(".sidebar-resizer");
     const aria = () => handle.evaluate(el => ["role", "tabindex", "aria-orientation", "aria-valuemin", "aria-valuemax", "aria-valuenow"].map(a => el.getAttribute(a)));
-    expect(await aria()).toEqual(["separator", "0", "vertical", "180", "520", "248"]);
+    await expect.poll(aria).toEqual(["separator", "0", "vertical", "180", "520", "248"]);
     await handle.focus();
     await page.keyboard.press("ArrowRight");
     expect(await width()).toBe(268);
-    expect(await aria()).toEqual(["separator", "0", "vertical", "180", "520", "268"]);
+    await expect.poll(aria).toEqual(["separator", "0", "vertical", "180", "520", "268"]);
     await page.keyboard.press("Home");
     expect(await width()).toBe(180);
     await page.keyboard.press("End");
@@ -107,13 +107,19 @@ it.skipIf(!connector)("drags the sidebar's edge to a remembered width; double-cl
     await narrow.locator(".sidebar-resizer").click();
     expect(JSON.parse(await narrow.evaluate(() => localStorage.getItem("shifu.fontSizes"))).sidebarWidth).toBe(520);
 
-    // ← there starts from the width on screen, so the edge moves at once.
+    // There the edge reports where it is; → keeps the wider saved width; ← starts from the width on screen, so the
+    // edge moves at once.
     const capped = await narrow.locator(".sidebar").evaluate(el => Math.round(el.getBoundingClientRect().width));
     expect(capped).toBeLessThan(520);
+    const edgeAt = () => narrow.locator(".sidebar-resizer").getAttribute("aria-valuenow");
+    await expect.poll(edgeAt).toBe(String(capped));
     await narrow.locator(".sidebar-resizer").focus();
+    await narrow.keyboard.press("ArrowRight");
+    expect(JSON.parse(await narrow.evaluate(() => localStorage.getItem("shifu.fontSizes"))).sidebarWidth).toBe(520);
     await narrow.keyboard.press("ArrowLeft");
     expect(JSON.parse(await narrow.evaluate(() => localStorage.getItem("shifu.fontSizes"))).sidebarWidth).toBe(capped - 20);
     expect(await narrow.locator(".sidebar").evaluate(el => Math.round(el.getBoundingClientRect().width))).toBe(capped - 20);
+    await expect.poll(edgeAt).toBe(String(capped - 20));
   } finally {
     await browser.close();
     await server.close();
@@ -240,7 +246,7 @@ it.skipIf(!connector)("in the app, the edge is grabbed beside the rows and the t
     await expect.poll(() => row.locator(".font-size-value").textContent(), { timeout: 5000 }).toBe("301px");
     await row.getByRole("button", { name: "Larger Sidebar Width" }).click();
     expect(await row.locator(".font-size-value").textContent()).toBe("321px");
-    expect(await page.locator(".sidebar-resizer").getAttribute("aria-valuenow")).toBe("321");
+    await expect.poll(() => page.locator(".sidebar-resizer").getAttribute("aria-valuenow")).toBe("321");
     await page.keyboard.press("Escape");
 
     // Double-click: the default again, refit once more.

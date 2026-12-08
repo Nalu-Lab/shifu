@@ -1,4 +1,4 @@
-import { DEFAULT_SIZES, SIDEBAR_WIDTH_RANGE, clampSidebarWidth, getFontSizes, onFontSizesChange, previewSidebarWidth, setFontSizes } from "./fontsize";
+import { DEFAULT_SIZES, SIDEBAR_WIDTH_RANGE, clampSidebarWidth, getFontSizes, previewSidebarWidth, setFontSizes } from "./fontsize";
 import { tr } from "./i18n";
 
 /** The width a drag that started at `startX` on a sidebar `startWidth` wide gives at `x`: whole pixels, in range. */
@@ -64,9 +64,13 @@ export function bindSidebarResize(sidebar: HTMLElement): void {
   handle.setAttribute("aria-valuemin", String(SIDEBAR_WIDTH_RANGE.min));
   handle.setAttribute("aria-valuemax", String(SIDEBAR_WIDTH_RANGE.max));
   handle.title = tr("拖动调整侧栏宽度，双击恢复默认", "Drag to resize the sidebar; double-click for the default width");
-  const showValue = (width: number) => handle.setAttribute("aria-valuenow", String(width));
-  showValue(getFontSizes().sidebarWidth);
-  onFontSizesChange((s) => showValue(s.sidebarWidth));
+  // The value is where the edge is: in a narrow window the dock caps the sidebar below the saved width (style.css),
+  // and the window and the dock move the edge too. Not while hidden (no size).
+  handle.setAttribute("aria-valuenow", String(getFontSizes().sidebarWidth));
+  new ResizeObserver(() => {
+    const shown = Math.round(sidebar.getBoundingClientRect().width);
+    if (shown > 0) handle.setAttribute("aria-valuenow", String(shown));
+  }).observe(sidebar);
   sidebar.append(handle);
 
   handle.addEventListener("pointerdown", (down) => {
@@ -84,7 +88,6 @@ export function bindSidebarResize(sidebar: HTMLElement): void {
       if (e.pointerId !== down.pointerId || (e.clientX === down.clientX && !dragged)) return;
       dragged = true;
       width = previewSidebarWidth(draggedWidth(startWidth, down.clientX, e.clientX));
-      showValue(width);
     };
     const end = (e: PointerEvent) => {
       if (e.pointerId !== down.pointerId) return;
@@ -112,13 +115,14 @@ export function bindSidebarResize(sidebar: HTMLElement): void {
   handle.addEventListener("dblclick", () => saveWidth(DEFAULT_SIZES.sidebarWidth));
   handle.addEventListener("keydown", (e) => {
     if (e.metaKey || e.ctrlKey || e.altKey || e.shiftKey) return;
-    // From the width on screen, as a drag is: in a narrow window the dock caps it below the saved one (style.css),
-    // and ← should move the edge at once.
-    const shown = Math.min(getFontSizes().sidebarWidth, Math.round(sidebar.getBoundingClientRect().width));
-    const width = keyedWidth(shown, e.key);
+    // ← starts from the width on screen, as a drag does: in a narrow window the dock caps it below the saved one
+    // (style.css), and the edge should move at once. → starts from the saved one, so it never narrows it.
+    const saved = getFontSizes().sidebarWidth;
+    const from = e.key === "ArrowLeft" ? Math.min(saved, Math.round(sidebar.getBoundingClientRect().width)) : saved;
+    const width = keyedWidth(from, e.key);
     if (width === null) return;
     e.preventDefault();
     e.stopPropagation();
-    if (width !== getFontSizes().sidebarWidth) saveWidth(width);
+    if (width !== saved) saveWidth(width);
   });
 }
