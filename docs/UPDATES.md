@@ -2,6 +2,14 @@
 
 [Back to Shifu](../README.md)　[中文](#中文)
 
+## 0.4.20 preview · December 8, 2026
+
+- The sidebar's right edge is easier to drag. Over the line between the sidebar and the terminals the pointer turns into a left-right arrow, and a thin line lights up after a moment. Dragging it changes the width pixel by pixel, still between 180 and 520 pixels, and the width is kept when you let go: Shifu → Appearance… shows the dragged value under Sidebar Width, and its − / + move 20 pixels from there. Double-click the line for the default width. While you drag, the terminals keep their size and lay out once when you let go, so Claude and Codex do not redraw all through the drag. The line works from the keyboard too: Tab to it, then ← / → change the width by 20 pixels, and Home and End go to the narrowest and widest. There is no line while the sidebar is hidden. Needs only the app updated.
+- The computer use guide (docs/COMPUTER-USE.md) is now in English.
+- 0.4.4 and later can update to this version from inside the app. From 0.4.7 on the signature is the same and every permission is kept; coming from 0.4.4–0.4.6, turn Accessibility and Screen Recording back on for the Computer Use helper in System Settings → Privacy & Security, and macOS may ask again for folders such as Desktop. If the prompts keep coming, see [macOS permissions across updates](MACOS-PERMISSIONS.md).
+
+Built by GitHub from the public source, signed with Apple's Developer ID and notarized by Apple; see BUILD-INFO.json in the package.
+
 ## 0.4.19 preview · December 7, 2026
 
 - Computer use now works per task grant, a breaking change: an agent without a grant cannot even list apps, window titles or screenshots; every read and action returns `grant_required` (only `guide`, `capabilities`, `doctor`, `stop-all`, `resume`, `request` and `revoke` remain). The agent first runs `shifu computer request --app <bundle-id>[,…] --reason <why> [--foreground] [--for 2h]` and tells you it is waiting; you see a card in the Computer Use… panel of the Shifu desktop app (which conversation, which apps, foreground or not, how long, why) and approve or deny it. Once approved it can read and operate only those apps, and the foreground only if it asked for it; the grant ends when it expires (2 hours by default, at most 24), with `shifu computer revoke`, or with Stop, and after Resume the agent asks again. Display screenshots and display zoom are on now, showing only the granted apps' windows. Needs the app, the `shifu` CLI and the Shifu Computer Use helper all updated.
@@ -364,6 +372,14 @@ Finder standalone rename editors can now be observed, edited and committed; veri
 ## 中文
 
 [回到 Shifu](../README.zh-CN.md)
+
+### 0.4.20 预发布 · 2026-12-08
+
+- 侧栏的右边缘更好拖了：鼠标移到侧栏和终端之间的分隔线上，指针变成左右箭头，停一下会亮出一条细线；按住左右拖动，侧栏宽度逐像素跟着变，范围仍是 180 到 520 像素，松手后记住，Shifu →「外观…」里的「侧栏宽度」显示的就是拖出来的数值，− / + 从这个数值起每次 20 像素。双击分隔线恢复默认宽度。拖动过程中终端先保持原来的大小，松手后才重新排版一次，Claude、Codex 不会在拖动中反复重画。分隔线也能用键盘操作：Tab 到它上面后，← / → 每次调 20 像素，Home、End 到最窄、最宽。侧栏隐藏时没有分隔线。只需更新 App。
+- 电脑操作说明（docs/COMPUTER-USE.md）改为英文。
+- 0.4.4 及之后的版本可以在 App 里直接更新到这一版。从 0.4.7 起签名相同，授权全部保留；从 0.4.4–0.4.6 更新过来时，Computer Use 助手要在「系统设置 → 隐私与安全性」里重新打开「辅助功能」和「屏幕录制」，macOS 也可能再问一次桌面等文件夹的访问；反复弹出时见 [macOS 权限说明](MACOS-PERMISSIONS.md)。
+
+本包由 GitHub 云端从公开源码构建，用 Apple 开发者证书签名并经 Apple 公证；构建来源见包内 BUILD-INFO.json。
 
 ### 0.4.19 预发布 · 2026-12-07
 
