@@ -173,7 +173,7 @@ Guides marked (Chinese) are written in Chinese only.
 | Install and update | [Install guide](docs/INSTALL.md) · [Updates](docs/UPDATES.md) · [macOS permissions across updates](docs/MACOS-PERMISSIONS.md) |
 | Other Macs and your phone | [Remote setup and pairing](docs/REMOTE-RELAY.md) · [Phone access](docs/REMOTE.md) (Chinese) |
 | Agents | [Agent table and your own CLIs](docs/AGENTS.md) · [Qwen Code](docs/QWEN.md#english) · [StepFun](docs/STEPFUN.md#english) |
-| Browser and Computer Use | [`shifu computer`](docs/COMPUTER-USE.md) (Chinese) · [`shifu browser`](docs/BROWSER-USE.md) (Chinese) · [Chrome bridge](docs/CHROME-BRIDGE.md#english) · [`shifu web`](docs/WEB-POOL.md) (Chinese) |
+| Browser and Computer Use | [`shifu computer`](docs/COMPUTER-USE.md) · [`shifu browser`](docs/BROWSER-USE.md) (Chinese) · [Chrome bridge](docs/CHROME-BRIDGE.md#english) · [`shifu web`](docs/WEB-POOL.md) (Chinese) |
 | Long-running work | [Cup menu](docs/STEAMCUP.md) (Chinese) · [Background follow-up](docs/AUTOPILOT.md#english) · [Workspaces and session recovery](docs/WORKSPACES.md) · [Daily analysis](docs/DAILY-ANALYSIS.md#english) · [Progress page](docs/PROGRESS.md#english) |
 | Development | [Contributing](CONTRIBUTING.md) · [Architecture](docs/ARCHITECTURE.md) (Chinese) · [First-run design notes](docs/ONBOARDING.md) (Chinese) · [Releasing](docs/RELEASING.md) · [Build caches](docs/BUILD-CACHE.md) · [Changelog](CHANGELOG.md) |
 
