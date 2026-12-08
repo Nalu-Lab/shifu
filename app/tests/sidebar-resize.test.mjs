@@ -64,6 +64,21 @@ it.skipIf(!connector)("drags the sidebar's edge to a remembered width; double-cl
     await page.locator(".sidebar-resizer").dblclick();
     expect(await width()).toBe(248);
 
+    // From the keyboard: a separator with its value, the arrows by one step of 外观…'s − / +, Home and End.
+    const handle = page.locator(".sidebar-resizer");
+    const aria = () => handle.evaluate(el => ["role", "tabindex", "aria-orientation", "aria-valuemin", "aria-valuemax", "aria-valuenow"].map(a => el.getAttribute(a)));
+    await expect.poll(aria).toEqual(["separator", "0", "vertical", "180", "520", "248"]);
+    await handle.focus();
+    await page.keyboard.press("ArrowRight");
+    expect(await width()).toBe(268);
+    await expect.poll(aria).toEqual(["separator", "0", "vertical", "180", "520", "268"]);
+    await page.keyboard.press("Home");
+    expect(await width()).toBe(180);
+    await page.keyboard.press("End");
+    await page.keyboard.press("ArrowLeft");
+    expect(await width()).toBe(500);
+    expect(JSON.parse(await page.evaluate(() => localStorage.getItem("shifu.fontSizes"))).sidebarWidth).toBe(500);
+
     // With the real stylesheet, at the narrowest window, the widest setting still leaves the dock its room.
     const narrow = await browser.newPage();
     await narrow.setViewportSize({ width: 720, height: 600 });
@@ -91,6 +106,160 @@ it.skipIf(!connector)("drags the sidebar's edge to a remembered width; double-cl
     })()`);
     await narrow.locator(".sidebar-resizer").click();
     expect(JSON.parse(await narrow.evaluate(() => localStorage.getItem("shifu.fontSizes"))).sidebarWidth).toBe(520);
+
+    // There the edge reports where it is; → keeps the wider saved width; ← starts from the width on screen, so the
+    // edge moves at once.
+    const capped = await narrow.locator(".sidebar").evaluate(el => Math.round(el.getBoundingClientRect().width));
+    expect(capped).toBeLessThan(520);
+    const edgeAt = () => narrow.locator(".sidebar-resizer").getAttribute("aria-valuenow");
+    await expect.poll(edgeAt).toBe(String(capped));
+    await narrow.locator(".sidebar-resizer").focus();
+    await narrow.keyboard.press("ArrowRight");
+    expect(JSON.parse(await narrow.evaluate(() => localStorage.getItem("shifu.fontSizes"))).sidebarWidth).toBe(520);
+    await narrow.keyboard.press("ArrowLeft");
+    expect(JSON.parse(await narrow.evaluate(() => localStorage.getItem("shifu.fontSizes"))).sidebarWidth).toBe(capped - 20);
+    expect(await narrow.locator(".sidebar").evaluate(el => Math.round(el.getBoundingClientRect().width))).toBe(capped - 20);
+    await expect.poll(edgeAt).toBe(String(capped - 20));
+  } finally {
+    await browser.close();
+    await server.close();
+  }
+}, 30000);
+
+/** A Vite server for the whole app that never loads the generated remote crypto module (not built in this job). */
+async function appServer() {
+  const unusedCrypto = "\0sidebar-resize-unused-crypto";
+  return createServer({
+    configFile: false, server: { host: "127.0.0.1", port: 0, hmr: false }, logLevel: "error",
+    plugins: [{
+      name: "sidebar-resize-unused-crypto",
+      resolveId(id) { if (id.endsWith("/crypto/pkg/shifu_channel.js")) return unusedCrypto; },
+      load(id) {
+        if (id === unusedCrypto) return 'export default function init() { throw Error("Unexpected remote connection"); } export class Channel {}';
+      },
+    }],
+  });
+}
+
+it.skipIf(!connector)("in the app, the edge is grabbed beside the rows and the terminals, which refit once when the drag ends", async () => {
+  const browser = await createRequire(import.meta.url)(connector).connect();
+  const server = await appServer();
+  try {
+    await server.listen();
+    const page = await browser.newPage();
+    await page.setViewportSize({ width: 1200, height: 700 });
+    await page.route("**/sidebar-app", route => route.fulfill({ contentType: "text/html", body: '<div id="app"></div>' }));
+    await page.goto(server.resolvedUrls.local[0] + "sidebar-app");
+    await page.evaluate(`(async () => {
+      const agent = (name, title) => ({ name, kind: "claude", cwd: "/w/mine", dir_name: "w", branch: null, title,
+        status: "running", status_since: 1, last_message: null, exited: false });
+      const agents = [agent("live", "Live work"), agent("side", "Side work")];
+      const file = { current: "o", tasks: [{ id: "o", project: "/w/mine", name: "Orig", auto_name: false, created_at: 1, agents: ["live", "side"] }] };
+      // Two groups side by side, one conversation in each.
+      const leaf = (name, id) => ({ type: "leaf", data: { views: [name], activeView: name, id }, size: 450 });
+      const layout = JSON.stringify({
+        grid: { root: { type: "branch", data: [leaf("live", "1"), leaf("side", "2")], size: 670 }, width: 900, height: 670, orientation: "HORIZONTAL" },
+        panels: Object.fromEntries(["live", "side"].map((n) => [n, { id: n, contentComponent: "terminal", tabComponent: "agent", params: { agent: n }, title: n, renderer: "always" }])),
+        activeGroup: "1",
+      });
+      window.__calls = {};
+      let seq = 0;
+      let pty = 0;
+      const { mockIPC } = await import("/node_modules/@tauri-apps/api/mocks.js");
+      mockIPC(async (cmd, args) => {
+        (window.__calls[cmd] ??= []).push(args);
+        switch (cmd) {
+          case "agents_list": return { seq: ++seq, agents };
+          case "tasks_load": return file;
+          case "layout_load": return layout;
+          case "term_attach": return ++pty;
+          case "pm_dir": return "/h/pm";
+          case "daily_dir": return "/h/daily";
+          case "bots_dir": return "/h/bots";
+          case "roles_get": return { shown: [], present: [] };
+          case "recent_dirs": return [];
+          case "projects_scan": return { projects: [], protected_left: [], partial: false };
+          case "permissions_get": return "own";
+          case "permissions_chosen": return true;
+          case "clis_detect": return { agents: [{ kind: "claude", name: "Claude", path: "/bin/claude", install_url: "https://example.com" }], tmux: "/bin/tmux", shell_read: true };
+          case "language_get": return "en";
+          case "ui_chinese": return false;
+          case "guide_done_get": return true;
+          case "fullscreen_inset": return { fullscreen: false, top: 0 };
+          case "limits_get": return { antigravity: { groups: [], updated_at: 0, error: null } };
+          case "goals_get": return { files: [], agents: {} };
+          case "task_goals_get": return {};
+          case "search_conversations": case "bot_list": case "models_list": return [];
+          default: return null;
+        }
+      }, { shouldMockEvents: true });
+      await import("/src/main.ts");
+    })()`);
+    await page.locator(".sidebar .new-task").waitFor({ timeout: 5000 });
+    await expect.poll(() => page.evaluate("(window.__calls.term_attach ?? []).length"), { timeout: 5000 }).toBe(2);
+    const resizes = () => page.evaluate("(window.__calls.pty_resize ?? []).length");
+    /** Each terminal's width in columns, as tmux was last told. */
+    const cols = () => page.evaluate(`[1, 2].map((id) => (window.__calls.pty_resize ?? []).findLast((r) => r.id === id)?.cols
+      ?? window.__calls.term_attach[id - 1].cols)`);
+    await page.waitForTimeout(300);
+    const before = { resizes: await resizes(), cols: await cols() };
+    const sidebar = page.locator(".sidebar");
+    const width = () => sidebar.evaluate(el => el.getBoundingClientRect().width);
+    expect(await width()).toBe(248);
+
+    // The edge takes the pointer about 4 px each side of the border, over the rows and over the terminal; further
+    // out, the rows and the terminal have it again.
+    const hit = (x, y) => page.evaluate(([x, y]) => {
+      const el = document.elementFromPoint(x, y);
+      return el?.closest(".sidebar-resizer") ? "edge" : el?.closest(".sidebar") ? "sidebar" : el?.closest(".dock") ? "dock" : el?.className ?? null;
+    }, [x, y]);
+    const border = (await sidebar.boundingBox()).x + 248;
+    const y = 400;
+    expect([await hit(border - 6, y), await hit(border - 4, y), await hit(border + 3, y), await hit(border + 4, y)])
+      .toEqual(["sidebar", "edge", "edge", "dock"]);
+
+    // A drag of 53 px in many small moves: the sidebar follows each pixel, the terminals keep their size meanwhile,
+    // then refit once each at the end, narrower.
+    await page.mouse.move(border, y);
+    await page.mouse.down();
+    await page.mouse.move(border + 20, y, { steps: 20 });
+    expect(await width()).toBe(268);
+    expect(await page.evaluate(() => document.body.classList.contains("sidebar-resizing"))).toBe(true);
+    await page.mouse.move(border + 53, y, { steps: 33 });
+    expect(await width()).toBe(301);
+    await page.waitForTimeout(300);
+    expect(await resizes()).toBe(before.resizes);
+    // Nothing was selected on the way.
+    expect(await page.evaluate(() => String(getSelection()))).toBe("");
+    await page.mouse.up();
+    await expect.poll(resizes, { timeout: 5000 }).toBe(before.resizes + 2);
+    const after = await cols();
+    expect(after[0]).toBeLessThan(before.cols[0]);
+    expect(after[1]).toBeLessThan(before.cols[1]);
+    await page.waitForTimeout(300);
+    expect(await resizes()).toBe(before.resizes + 2);
+    expect(JSON.parse(await page.evaluate(() => localStorage.getItem("shifu.fontSizes"))).sidebarWidth).toBe(301);
+
+    // 外观… shows the dragged width; its + steps from there, and the edge says so.
+    await page.evaluate(`import("/node_modules/@tauri-apps/api/event.js").then(({ emit }) => emit("menu", "appearance"))`);
+    const row = page.locator(".theme-pop .font-size-row", { hasText: "Sidebar Width" });
+    await expect.poll(() => row.locator(".font-size-value").textContent(), { timeout: 5000 }).toBe("301px");
+    await row.getByRole("button", { name: "Larger Sidebar Width" }).click();
+    expect(await row.locator(".font-size-value").textContent()).toBe("321px");
+    await expect.poll(() => page.locator(".sidebar-resizer").getAttribute("aria-valuenow")).toBe("321");
+    await page.keyboard.press("Escape");
+
+    // Double-click: the default again, refit once more.
+    const settled = await resizes();
+    await page.mouse.dblclick(border + 73, y);
+    expect(await width()).toBe(248);
+    await expect.poll(resizes, { timeout: 5000 }).toBeGreaterThan(settled);
+
+    // With the sidebar hidden there is no edge to grab or to tab to.
+    await page.getByRole("button", { name: "Hide Sidebar" }).click();
+    expect(await page.locator(".sidebar-resizer").isVisible()).toBe(false);
+    expect(await hit(4, y)).not.toBe("edge");
+    await page.close();
   } finally {
     await browser.close();
     await server.close();
