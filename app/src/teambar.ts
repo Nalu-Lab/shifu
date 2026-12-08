@@ -51,6 +51,9 @@ export const PEEK_REFRESH_MS = 1500;
 /** A pointer resting this long on a chip opens its peek; leaving chip and peek for this long closes it. */
 const HOVER_OPEN_MS = 350;
 const HOVER_CLOSE_MS = 250;
+/** About how tall a peek grows (its screen's 320px, its head and Open): it opens above its anchor when below has less
+ *  room than this and above has more (a tab low in a split, #386). */
+const PEEK_TALL_PX = 400;
 
 export interface TeamHooks {
   /** The task on screen, with what the bar needs of it; null while none is (switching, or 进度 covers it). */
@@ -250,17 +253,20 @@ export class TeamBar {
    *  the bar no longer lists a conversation that has a tab. The tab in front shows its own screen, so it has none. */
   watchTabs(root: HTMLElement): void {
     const tabOf = (target: EventTarget | null) => (target instanceof Element ? target.closest<HTMLElement>(".dv-tab") : null);
+    const nameOf = (tab: HTMLElement) => tab.querySelector<HTMLElement>(".agent-tab")?.dataset.agent ?? null;
     root.addEventListener("pointerover", (e) => {
       const tab = tabOf(e.target);
       // Moving within the tab it is already on.
       if (!tab || (e.relatedTarget instanceof Node && tab.contains(e.relatedTarget))) return;
-      const name = tab.querySelector<HTMLElement>(".agent-tab")?.dataset.agent;
-      // No bar, no peeks from tabs either: hiding the bar hides all of it.
-      if (this.element.hidden || !name || !this.shown.some((chip) => chip.name === name && chip.tab && !chip.onScreen)) return;
+      const name = nameOf(tab);
+      if (!name || !this.behind(name)) return;
       window.clearTimeout(this.closeTimer);
       window.clearTimeout(this.openTimer);
       if (this.peek?.anchor === tab) return;
-      this.openTimer = window.setTimeout(() => this.openPeek(name, tab), this.peek ? 0 : HOVER_OPEN_MS);
+      // Asked again when the delay is up: a shortcut may have brought the tab forward meanwhile.
+      this.openTimer = window.setTimeout(() => {
+        if (this.behind(name)) this.openPeek(name, tab);
+      }, this.peek ? 0 : HOVER_OPEN_MS);
     });
     root.addEventListener("pointerout", (e) => {
       const tab = tabOf(e.target);
@@ -268,8 +274,25 @@ export class TeamBar {
       window.clearTimeout(this.openTimer);
       if (this.peek?.anchor === tab) this.scheduleClose();
     });
+    // The keyboard on a tab header behind does what the pointer resting on it does, as on a chip.
+    root.addEventListener("focusin", (e) => {
+      const tab = e.target instanceof HTMLElement && e.target.matches(".dv-tab") ? e.target : null;
+      const name = tab && nameOf(tab);
+      if (!tab || !name || !tab.matches(":focus-visible") || !this.behind(name) || this.peek?.anchor === tab) return;
+      this.openPeek(name, tab);
+    });
+    root.addEventListener("focusout", (e) => {
+      if (!this.peek || e.target !== this.peek.anchor) return;
+      if (!(e.relatedTarget instanceof Node && this.peek.box.contains(e.relatedTarget))) this.scheduleClose();
+    });
     // Choosing or dragging a tab: what it shows is about to be in front, or moved.
     root.addEventListener("pointerdown", () => this.closePeek(), true);
+  }
+
+  /** Whether `name` has a tab that is behind another, while the bar is up (no bar, no peeks from tabs either: hiding
+   *  the bar hides all of it). */
+  private behind(name: string): boolean {
+    return !this.element.hidden && this.shown.some((chip) => chip.name === name && chip.tab && !chip.onScreen);
   }
 
   /** Shows the conversation's last lines under `anchor` (its chip, or its tab), read again every `PEEK_REFRESH_MS`
@@ -299,7 +322,13 @@ export class TeamBar {
     const width = Math.min(560, window.innerWidth - 8);
     box.style.width = `${width}px`;
     box.style.left = `${Math.max(4, Math.min(at.left, window.innerWidth - width - 4))}px`;
-    box.style.top = `${at.bottom + 4}px`;
+    // Below its anchor, or above when that has more room and below too little; never taller than the room it has.
+    const below = window.innerHeight - at.bottom - 8;
+    const above = at.top - 8;
+    const up = below < PEEK_TALL_PX && above > below;
+    box.style.maxHeight = `${Math.max(120, up ? above : below)}px`;
+    if (up) box.style.bottom = `${window.innerHeight - at.top + 4}px`;
+    else box.style.top = `${at.bottom + 4}px`;
     const timer = window.setInterval(() => {
       if (!document.hidden) void this.read();
     }, PEEK_REFRESH_MS);

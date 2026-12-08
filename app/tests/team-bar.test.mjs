@@ -473,3 +473,34 @@ scene("each conversation has one place to switch to it: its tab when it has one,
   await expect.poll(() => tabTitles(saved)).toEqual(["Release plan"]);
   await expect.poll(() => chipTitles(saved)).toEqual(["Review release PR", "Changelog", "Smoke tests"]);
 });
+
+scene("a tab behind shows its peek from the keyboard too, and a tab low in a split opens it above, inside the window", async (open) => {
+  const split = JSON.stringify({
+    grid: { root: { type: "branch", data: [
+      { type: "leaf", data: { views: ["claude-r"], activeView: "claude-r", id: "1" }, size: 520 },
+      { type: "leaf", data: { views: ["kimi-r", "codex-r"], activeView: "kimi-r", id: "2" }, size: 140 },
+    ], size: 900 }, width: 900, height: 660, orientation: "VERTICAL" },
+    panels: Object.fromEntries(["claude-r", "kimi-r", "codex-r"].map((n) => [n, { id: n, contentComponent: "terminal", tabComponent: "agent", params: { agent: n }, title: n, renderer: "always" }])),
+    activeGroup: "1",
+  });
+  const page = await open({ ...state(), layouts: { "t-release": split } });
+  await frontIs(page, "Release plan");
+  await expect.poll(() => chipTitles(page)).toEqual(["Smoke tests"]);
+  // The keyboard: from the front tab of the lower group to the tab behind it (the tab list's arrow keys).
+  await tab(page, "Changelog").click();
+  await page.keyboard.press("ArrowRight");
+  await expect.poll(() => page.evaluate("document.activeElement?.closest('.dv-tab')?.textContent ?? null")).toBe("Review release PR");
+  const peek = page.locator(".team-peek");
+  await expect.poll(() => peek.locator(".team-peek-name").textContent()).toBe("Review release PR");
+  // That tab sits low in the window: the peek opens above it and stays inside, its Open button reachable.
+  const box = await peek.boundingBox();
+  const at = await tab(page, "Review release PR").boundingBox();
+  expect(box.y + box.height).toBeLessThanOrEqual(at.y);
+  expect(box.y).toBeGreaterThanOrEqual(0);
+  const openButton = await peek.locator(".team-peek-open").boundingBox();
+  expect(openButton.y + openButton.height).toBeLessThanOrEqual(700);
+  await shot(page, "9d-split-peek");
+  // The keyboard moves on: the peek goes.
+  await page.keyboard.press("ArrowLeft");
+  await expect.poll(() => peek.count(), { timeout: 3000 }).toBe(0);
+});
