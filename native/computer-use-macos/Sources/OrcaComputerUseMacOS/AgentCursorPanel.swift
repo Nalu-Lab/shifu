@@ -1,4 +1,5 @@
 import AppKit
+import Security
 import OrcaComputerUseMacOSCore
 import QuartzCore
 
@@ -26,13 +27,33 @@ let agentCursor = AgentCursor(
 /// helper checks (`AgentCursorWindows`).
 let agentCursorLevel = NSWindow.Level.screenSaver
 
-/// The helper processes, this one and those of other relays, by bundle ID.
-func helperPids() -> Set<Int32> {
-    var pids: Set<Int32> = [getpid()]
-    if let id = Bundle.main.bundleIdentifier {
-        for app in NSRunningApplication.runningApplications(withBundleIdentifier: id) { pids.insert(app.processIdentifier) }
+/// The helper processes among `candidates`: this one, and other relays' helpers whose running code satisfies this
+/// helper's own designated requirement (its signature, not just a bundle ID any app can declare). When that cannot be
+/// checked, only this process counts, so no other window is ever left out of a cover check on trust.
+func verifiedHelperPids(among candidates: Set<Int32>) -> Set<Int32> {
+    let own = getpid()
+    var pids: Set<Int32> = [own]
+    guard let id = Bundle.main.bundleIdentifier else { return pids }
+    let others = NSRunningApplication.runningApplications(withBundleIdentifier: id).map(\.processIdentifier)
+        .filter { $0 != own && candidates.contains($0) }
+    guard !others.isEmpty, let requirement = ownDesignatedRequirement() else { return pids }
+    for pid in others {
+        var code: SecCode?
+        guard SecCodeCopyGuestWithAttributes(nil, [kSecGuestAttributePid: pid] as CFDictionary, [], &code) == errSecSuccess,
+              let code, SecCodeCheckValidity(code, [], requirement) == errSecSuccess else { continue }
+        pids.insert(pid)
     }
     return pids
+}
+
+private func ownDesignatedRequirement() -> SecRequirement? {
+    var own: SecCode?
+    var staticCode: SecStaticCode?
+    var requirement: SecRequirement?
+    guard SecCodeCopySelf([], &own) == errSecSuccess, let own,
+          SecCodeCopyStaticCode(own, [], &staticCode) == errSecSuccess, let staticCode,
+          SecCodeCopyDesignatedRequirement(staticCode, [], &requirement) == errSecSuccess else { return nil }
+    return requirement
 }
 
 /// A panel that can never become key or main, so showing it cannot take focus from anyone.

@@ -392,7 +392,8 @@ struct Seen {
 /// What `relayInfo` answers; a CLI that gets anything else is talking to an older relay and replaces it.
 /// Unchanged by later features: a CLI from before them replaces any relay that answers something else, which also
 /// ends the helper and every session's snapshots. A feature says so in the replies it changes (`preparing`), or in
-/// `relayInfo` beside the protocol (`grants`, which this CLI requires: a relay without it enforces no grant).
+/// `relayInfo` beside the protocol (`grants`, which this CLI requires: a relay without it enforces no grant;
+/// `actionControl`: every action carries `control.json`'s path, where the helper reads the agent cursor's setting).
 pub const RELAY_PROTOCOL: u64 = 1;
 
 pub struct Relay {
@@ -493,7 +494,7 @@ impl Relay {
         let method = request["method"].as_str().unwrap_or("").to_string();
         if method == "relayInfo" {
             // Answered here: an older relay passes it to the helper, which does not know it, so the CLI can tell.
-            return (Ok(json!({"id":request["id"],"ok":true,"result":{"relay":RELAY_PROTOCOL,"grants":true,"helperCurrent":self.helper_current}})), None);
+            return (Ok(json!({"id":request["id"],"ok":true,"result":{"relay":RELAY_PROTOCOL,"grants":true,"actionControl":true,"helperCurrent":self.helper_current}})), None);
         }
         if !request["params"].is_object() && !request["params"].is_null() {
             return (Ok(json!({"id":request["id"],"ok":false,"error":{"code":"invalid_request","message":"params must be an object"}})), None);

@@ -2183,8 +2183,11 @@ private func onScreenCaptureWindows() -> [CaptureWindow]? {
         let alpha = (info[kCGWindowAlpha as String] as? NSNumber)?.doubleValue ?? 1
         return CaptureWindow(id: number.uint32Value, pid: pid, layer: layer, frame: bounds, alpha: alpha)
     }
-    // Agent cursors (this helper's and other relays' helpers') never cover anything.
-    return AgentCursorWindows.removingCursorPanels(windows, helperPids: helperPids(), level: agentCursorLevel.rawValue)
+    // Agent cursors (this helper's and verified other relays' helpers') never cover anything.
+    let level = agentCursorLevel.rawValue
+    let candidates = Set(windows.filter { $0.layer == level }.map(\.pid))
+    guard !candidates.isEmpty else { return windows }
+    return AgentCursorWindows.removingCursorPanels(windows, helperPids: verifiedHelperPids(among: candidates), level: level)
 }
 
 /// Throws `stale_capture` unless the target window is where the capture showed it and nothing new lies over

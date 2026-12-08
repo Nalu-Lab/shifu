@@ -131,8 +131,8 @@ public enum SparkBurst {
     }
 }
 
-/// The cursor panels of the helper's own processes (this one and the helpers of other relays, which share its bundle
-/// ID) are not windows the person can see or click: they ignore the mouse and fade within a second. They are left out
+/// The cursor panels of the helper's own processes (this one and the helpers of other relays, verified by their
+/// code signature) are not windows the person can see or click: they ignore the mouse and fade within a second. They are left out
 /// of the stacking order the helper checks captures and drops against, so one relay's cursor never makes another's
 /// capture look covered. Only at the cursor's own window level: any other window of a helper (the permission window)
 /// still counts.
