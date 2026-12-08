@@ -455,6 +455,9 @@ scene("each conversation has one place to switch to it: its tab when it has one,
   expect(await chipTitles(saved)).toEqual([]);
   expect((await doors(saved)).sort()).toEqual([...everyTitle].sort());
   expect(await leadTab(saved)).toEqual(["Release plan"]);
+  // A screen reader hears on each tab what its chip said: the name, the lead, the state.
+  await expect.poll(() => tab(saved, "Release plan").getAttribute("aria-label")).toBe("Release plan, lead, Running");
+  expect(await tab(saved, "Review release PR").getAttribute("aria-label")).toBe("Review release PR, Needs your approval");
   expect(await saved.locator(".team-reports").isVisible()).toBe(true);
   expect(await saved.locator(".team-only-lead").isDisabled()).toBe(false);
   // A tab behind still says who waits on the person, and its last lines show on a hover, as a chip's do.

@@ -128,12 +128,20 @@ export class AgentTab implements ITabRenderer {
       const hint = statusHint(status);
       const who = lead ? `${name}${tr("（组长）", " (lead)")}` : name;
       this.element.title = hint ? `${who}\n${statusLabel(status)}${tr("：", ": ")}${hint}` : who;
+      // What a screen reader says on the focusable tab: its name, whether it leads, and its state, as the chip said.
+      // dockview names it once from the panel title (the session name), which never changes after.
+      this.element.closest(".dv-tab")?.setAttribute("aria-label",
+        `${this.title.textContent}${lead ? tr("，组长", ", lead") : ""}${tr("，", ", ")}${statusLabel(status)}`);
       // The backend only emits when agents change; this deadline must also paint without a new callback.
       if (agent && status === "starting")
         this.startupTimer = window.setTimeout(paint, (agent.status_since + STARTUP_CHECK_SECS) * 1000 - Date.now());
     };
     this.unsubscribe = subscribe(paint);
     paint();
+    // Once dockview has put the tab in its header, so the header's name is set too.
+    requestAnimationFrame(() => {
+      if (this.unsubscribe) paint();
+    });
   }
 
   /** Rename in place. Enter confirms, Esc cancels; the form lets WebKit tell a Pinyin pick from a plain Enter. */
@@ -182,6 +190,7 @@ export class AgentTab implements ITabRenderer {
 
   dispose(): void {
     this.unsubscribe?.();
+    this.unsubscribe = null;
     window.clearTimeout(this.startupTimer);
   }
 }
