@@ -177,7 +177,8 @@ fn write_control(dir: &Path, stopped: bool, now: SystemTime, resuming: Option<u6
         control["stoppedAt"] = Value::Null;
     }
     control["stopped"] = json!(stopped);
-    if !control["overlay"].is_boolean() { control["overlay"] = json!(true); }
+    // The agent cursor is off unless the person turned it on.
+    if !control["overlay"].is_boolean() { control["overlay"] = json!(false); }
     let bytes = serde_json::to_vec_pretty(&control).map_err(|e| e.to_string())?;
     write_atomic(&path, &bytes)?;
     Ok(control)
@@ -530,8 +531,9 @@ impl Relay {
             }
             // Actions made of several steps (pages of a scroll, moves of a drag, characters, the presses of a double
             // click): the helper reads the switch between steps and stops, letting go of the button, if this
-            // generation has passed.
-            if let (Ok(control), true) = (&control, matches!(method.as_str(), "scroll" | "drag" | "typeText" | "click")) {
+            // generation has passed. Every action carries it: the helper also reads the agent cursor's setting
+            // (`overlay`) there.
+            if let (Ok(control), true) = (&control, kind.is_some()) {
                 request["params"]["stopControl"] = json!({"path":self.dir.join(CONTROL_FILE),"generation":control.generation});
             }
         }

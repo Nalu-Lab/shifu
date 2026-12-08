@@ -387,7 +387,7 @@ final class Provider {
         case "zoom":
             return try zoom(params: params)
         case "click":
-            return try actionResult(params: params) { try click(params: params) }
+            return try actionResult(params: params, burst: true) { try click(params: params) }
         case "performSecondaryAction":
             return try actionResult(params: params) { try performSecondaryAction(params: params) }
         case "setValue":
@@ -409,7 +409,8 @@ final class Provider {
         }
     }
 
-    private func actionResult(params: [String: JSONValue], action runAction: () throws -> [String: Any]) throws -> [String: Any] {
+    /// `burst`: the agent cursor, when on, marks this action's point with a spark burst (a click), not only the ring.
+    private func actionResult(params: [String: JSONValue], burst: Bool = false, action runAction: () throws -> [String: Any]) throws -> [String: Any] {
         let selectorBefore = try cachedSnapshot(params: params)
         // The snapshot the caller saw, for the reply's tree diff: with snapshotId, the one it named (looked up
         // before the action replaces it); otherwise the selector's entry, as before.
@@ -420,11 +421,16 @@ final class Provider {
         )
         var target = describeTarget(params: params, snapshot: visibleBefore)
         deliverySnapshot = nil
+        // The agent cursor leaves the screen before any input is aimed, and comes back where this input landed.
+        agentCursor.inputWillStart()
         var action = try runAction()
         // The point is where the input went: from the fresh tree the action was delivered on, not the agent's last read
         // (the window can have moved in between).
         if let delivery = deliverySnapshot {
             target["point"] = targetPoint(params: params, snapshot: delivery)
+        }
+        if let point = target["point"] as? [String: Any], let x = point["x"] as? Double, let y = point["y"] as? Double {
+            agentCursor.actionLanded(at: CGPoint(x: x, y: y), click: burst, controlPath: controlPath(params))
         }
         if !target.isEmpty { action["target"] = target }
         // Observe the window that actually received input, even if the action reordered windows.
@@ -2401,6 +2407,13 @@ private func stopSwitch(_ params: [String: JSONValue]) -> StopSwitch? {
     guard case let .object(control)? = params["stopControl"], let path = control["path"]?.string,
           let generation = control["generation"]?.number, generation >= 0 else { return nil }
     return StopSwitch(path: path, generation: UInt64(generation))
+}
+
+/// The person's `control.json`, as the relay passes it with every action (`stopControl.path`); it also holds the
+/// agent cursor's setting (`overlay`).
+private func controlPath(_ params: [String: JSONValue]) -> String? {
+    guard case let .object(control)? = params["stopControl"] else { return nil }
+    return control["path"]?.string
 }
 
 private func stopped(_ error: Error) -> Error {

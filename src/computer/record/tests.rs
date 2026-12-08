@@ -245,7 +245,8 @@ fn control_json_has_the_agreed_shape_and_keeps_what_the_app_wrote() {
     let dir = temp("control");
     stop_all(&dir, fixed_time()).unwrap();
     let written: Value = serde_json::from_slice(&fs::read(dir.join(CONTROL_FILE)).unwrap()).unwrap();
-    assert_eq!(written, json!({"v":1,"stopped":true,"stoppedAt":"2026-12-07T09:30:00.123Z","stopGeneration":1,"overlay":true}));
+    // The agent cursor is off unless the person turned it on.
+    assert_eq!(written, json!({"v":1,"stopped":true,"stoppedAt":"2026-12-07T09:30:00.123Z","stopGeneration":1,"overlay":false}));
     assert_eq!(fs::metadata(dir.join(CONTROL_FILE)).unwrap().permissions().mode() & 0o777, 0o600);
     fs::write(dir.join(CONTROL_FILE), r#"{"v":1,"stopped":true,"stoppedAt":"earlier","stopGeneration":4,"overlay":false,"later":"x"}"#).unwrap();
     stop_all(&dir, fixed_time()).unwrap();
@@ -473,23 +474,18 @@ fn test_builds_never_use_the_real_switch() {
 }
 
 #[test]
-fn multi_step_actions_carry_the_switch_so_the_helper_can_stop_between_steps() {
+fn actions_carry_the_switch_so_the_helper_can_stop_between_steps_and_read_the_cursor_setting() {
     let dir = temp("step-control");
     let mut relay = relay(&dir);
     stop_all(&dir, fixed_time()).unwrap();
     resume(&dir, fixed_time(), |_| Ok(())).unwrap();
-    for (method, carries) in [("scroll", true), ("drag", true), ("typeText", true), ("click", true), ("setValue", false)] {
+    for method in ["scroll", "drag", "typeText", "click", "setValue", "performSecondaryAction", "pressKey"] {
         let forwarded = RefCell::new(Value::Null);
         relay.handle_current(json!({"id":1,"method":method,"params":{"app":"Fixture","session":"s","elementIndex":1}}), |r| {
             *forwarded.borrow_mut() = r.clone();
             Ok(json!({"id":1,"ok":true,"result":{}}))
         }).unwrap();
-        let control = forwarded.borrow()["params"]["stopControl"].clone();
-        if carries {
-            assert_eq!(control, json!({"path":dir.join(CONTROL_FILE),"generation":1}), "{method}");
-        } else {
-            assert!(control.is_null(), "{method}");
-        }
+        assert_eq!(forwarded.borrow()["params"]["stopControl"], json!({"path":dir.join(CONTROL_FILE),"generation":1}), "{method}");
     }
     let _ = fs::remove_dir_all(&dir);
 }

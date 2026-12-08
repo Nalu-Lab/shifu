@@ -257,7 +257,8 @@ export function toControl(raw: Record<string, unknown> | null | undefined, error
     readable,
     stopGeneration: whole ? generation : 0,
     stoppedAt: parseTime(raw?.stoppedAt),
-    overlay: raw?.overlay !== false,
+    // The agent cursor is off unless the person turned it on: only `"overlay": true` counts.
+    overlay: raw?.overlay === true,
   };
 }
 

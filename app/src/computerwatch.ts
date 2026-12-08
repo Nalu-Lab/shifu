@@ -108,7 +108,7 @@ export class ComputerWatch {
   private readonly skippedNote = el("div", "watch-skipped");
   private readonly lightbox = el("div", "watch-lightbox");
   private actions: ComputerAction[] = [];
-  private control: Control = { stopped: false, readable: true, stopGeneration: 0, stoppedAt: null, overlay: true };
+  private control: Control = { stopped: false, readable: true, stopGeneration: 0, stoppedAt: null, overlay: false };
   /** Every snapshot applied counts one: a command's answer older than a pushed snapshot is not applied over it. */
   private applied = 0;
   /** Stop could not take every permission back: said beside Resume until the next Stop or Resume works. */

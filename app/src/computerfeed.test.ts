@@ -122,8 +122,14 @@ describe("the switch", () => {
     expect(toControl({ v: 1, stopped: true, stoppedAt: "2026-12-07T10:04:05Z", stopGeneration: 3, overlay: false })).toEqual({
       stopped: true, readable: true, stopGeneration: 3, stoppedAt: at("2026-12-07T10:04:05Z"), overlay: false,
     });
-    expect(toControl({ stopped: false })).toEqual({ stopped: false, readable: true, stopGeneration: 0, stoppedAt: null, overlay: true });
+    expect(toControl({ stopped: false })).toEqual({ stopped: false, readable: true, stopGeneration: 0, stoppedAt: null, overlay: false });
     expect(toControl({ stopped: false, stopGeneration: null }).readable).toBe(true);
+  });
+
+  it("shows the agent cursor only when control.json says overlay: true", () => {
+    expect(toControl({ stopped: false, overlay: true }).overlay).toBe(true);
+    for (const overlay of [undefined, null, false, "true", 1, {}]) expect(toControl({ stopped: false, overlay }).overlay).toBe(false);
+    expect(toControl(null).overlay).toBe(false);
   });
 
   it("counts a switch the relay would not believe as stopped, as the relay does", () => {

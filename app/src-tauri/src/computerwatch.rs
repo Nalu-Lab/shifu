@@ -153,14 +153,14 @@ pub fn read_actions(home: &Path, max: usize) -> (Vec<Value>, usize) {
 }
 
 fn default_control() -> Map<String, Value> {
-    match json!({"v": 1, "stopped": false, "stoppedAt": null, "stopGeneration": 0, "overlay": true}) {
+    match json!({"v": 1, "stopped": false, "stoppedAt": null, "stopGeneration": 0, "overlay": false}) {
         Value::Object(map) => map,
         _ => unreachable!(),
     }
 }
 
 /// `control.json` as the relay reads it, by the relay's own `read_control` (src/computer/record.rs): missing means
-/// not stopped, overlay on. One the relay cannot read or would not believe (`stopped` not true or false,
+/// not stopped, overlay (the agent cursor) off. One the relay cannot read or would not believe (`stopped` not true or false,
 /// `stopGeneration` not a whole number, too large, not JSON) is reported and counts as stopped (`stopped: true` in
 /// the map), as the relay counts it. The fields the file does have are kept, so Stop can rewrite it without losing them.
 pub fn read_control(home: &Path) -> (Map<String, Value>, Option<String>) {
@@ -280,7 +280,8 @@ pub fn write_control_seen(home: &Path, stopped: Option<bool>, overlay: Option<bo
     if let Some(overlay) = overlay {
         control.insert("overlay".into(), json!(overlay));
     } else if !control.get("overlay").is_some_and(Value::is_boolean) {
-        control.insert("overlay".into(), json!(true));
+        // The agent cursor is off unless the person turned it on.
+        control.insert("overlay".into(), json!(false));
     }
     let text = serde_json::to_string_pretty(&Value::Object(control.clone())).map_err(|e| e.to_string())? + "\n";
     shifu::app_session::write_atomic_private(&home.join("control.json"), &text)?;
@@ -694,7 +695,7 @@ mod tests {
         let missing = std::env::temp_dir().join("shifu-watch-no-such-home");
         assert_eq!(read_actions(&missing, 10), (Vec::new(), 0));
         let (control, error) = read_control(&missing);
-        assert_eq!(Value::Object(control), json!({"v":1,"stopped":false,"stoppedAt":null,"stopGeneration":0,"overlay":true}));
+        assert_eq!(Value::Object(control), json!({"v":1,"stopped":false,"stoppedAt":null,"stopGeneration":0,"overlay":false}));
         assert_eq!(error, None);
     }
 
@@ -854,7 +855,7 @@ mod tests {
         let (control, error) = read_control(&home.0);
         assert_eq!(error, None);
         assert_eq!((&control["stopped"], &control["stopGeneration"], &control["policy"], &control["overlay"]),
-            (&json!(true), &json!(1), &json!("read-only"), &json!(true)));
+            (&json!(true), &json!(1), &json!("read-only"), &json!(false)));
         assert!(control["stoppedAt"].is_string());
     }
 
