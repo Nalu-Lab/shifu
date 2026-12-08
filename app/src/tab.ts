@@ -21,11 +21,25 @@ export interface AgentMenuHooks {
   makeLead?: () => void;
 }
 
+/** The leads of the tasks of several conversations, worked out once per store state (the store replaces these
+ *  lists rather than changing them): every open tab asks on every store change. */
+let leads: { tasks: unknown; agents: unknown; orders: unknown; names: Set<string> } | null = null;
+
 /** Whether `name` leads a task of several conversations: its tab says so (#386), as its sidebar row does. */
 export function leadsTeam(name: string): boolean {
-  const task = taskOfAgent(getTasks(), name);
-  if (!task || taskAgents(task, getAgents()).length < 2) return false;
-  return taskLead(task, getAgents(), getAgentOrder()[task.id])?.name === name;
+  const tasks = getTasks();
+  const agents = getAgents();
+  const orders = getAgentOrder();
+  if (leads?.tasks !== tasks || leads.agents !== agents || leads.orders !== orders) {
+    const names = new Set<string>();
+    for (const task of tasks) {
+      if (taskAgents(task, agents).length < 2) continue;
+      const lead = taskLead(task, agents, orders[task.id]);
+      if (lead) names.add(lead.name);
+    }
+    leads = { tasks, agents, orders, names };
+  }
+  return leads.names.has(name);
 }
 
 /** "Make Lead" when `name` shares its task and is not its lead. */

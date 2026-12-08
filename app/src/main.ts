@@ -997,7 +997,9 @@ async function main() {
     drawer.close(false);
     // A tab header pressed (#386: a tab is its conversation's one place, so it is how the person goes back to it, the
     // tab in front included, whose press changes no panel): the keyboard goes to the tab in front, not the header.
-    const header = e.type === "pointerdown" && e.target instanceof Element ? e.target.closest(".dv-tab") : null;
+    // A plain primary press only, as a tab choice is (workspace.ts): a right or Control press opens the tab's menu.
+    const primary = e instanceof PointerEvent && e.button === 0 && !e.ctrlKey;
+    const header = primary && e.target instanceof Element ? e.target.closest(".dv-tab") : null;
     if (header && !(e.target as Element).closest(".dv-default-tab-action")) {
       requestAnimationFrame(() => {
         if (!drawer.showing) workspace.focusActive();

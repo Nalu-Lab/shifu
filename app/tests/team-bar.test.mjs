@@ -491,6 +491,9 @@ scene("a tab behind shows its peek from the keyboard too, and a tab low in a spl
   await expect.poll(() => chipTitles(page)).toEqual(["Smoke tests"]);
   // The keyboard: from the front tab of the lower group to the tab behind it (the tab list's arrow keys).
   await tab(page, "Changelog").click();
+  // Clicking its group brings that group's terminal the keyboard on the next frame; then the header is focused itself.
+  await page.waitForTimeout(300);
+  await tab(page, "Changelog").focus();
   await page.keyboard.press("ArrowRight");
   await expect.poll(() => page.evaluate("document.activeElement?.closest('.dv-tab')?.textContent ?? null")).toBe("Review release PR");
   const peek = page.locator(".team-peek");
