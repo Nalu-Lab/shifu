@@ -403,14 +403,15 @@ final class Provider {
         case "scroll":
             return try actionResult(params: params) { try scroll(params: params) }
         case "drag":
-            return try actionResult(params: params) { try drag(params: params) }
+            return try actionResult(params: params, drop: true) { try drag(params: params) }
         default:
             throw ProviderError.coded("invalid_argument", "unknown method '\(method)'")
         }
     }
 
     /// `burst`: the agent cursor, when on, marks this action's point with a spark burst (a click), not only the ring.
-    private func actionResult(params: [String: JSONValue], burst: Bool = false, action runAction: () throws -> [String: Any]) throws -> [String: Any] {
+    /// `drop`: it marks where the input was released (a drag's destination), not where it started.
+    private func actionResult(params: [String: JSONValue], burst: Bool = false, drop: Bool = false, action runAction: () throws -> [String: Any]) throws -> [String: Any] {
         let selectorBefore = try cachedSnapshot(params: params)
         // The snapshot the caller saw, for the reply's tree diff: with snapshotId, the one it named (looked up
         // before the action replaces it); otherwise the selector's entry, as before.
@@ -432,7 +433,7 @@ final class Provider {
         // Only for a window on screen: an action on a minimized window or one on another Space has nothing to point
         // at on the desktop the person is looking at.
         if let snapshot = deliverySnapshot ?? visibleBefore, snapshot.windowVisibility == .onScreen {
-            agentCursor.actionLanded(at: cursorPoint(params: params, snapshot: snapshot), click: burst, controlPath: controlPath(params))
+            agentCursor.actionLanded(at: cursorPoint(params: params, snapshot: snapshot, drop: drop), click: burst, controlPath: controlPath(params))
         }
         if !target.isEmpty { action["target"] = target }
         // Observe the window that actually received input, even if the action reordered windows.
@@ -511,13 +512,13 @@ final class Provider {
         ]
     }
 
-    /// Where the agent cursor marks the action: where the input ended, which for a drag is its drop point (the record
-    /// keeps its starting point), otherwise the action's point.
-    private func cursorPoint(params: [String: JSONValue], snapshot: Snapshot) -> CGPoint? {
-        if let index = (try? optionalInteger(params, "toElementIndex")) ?? nil {
+    /// Where the agent cursor marks the action: for a drag (`drop`) its drop point (the record keeps its starting
+    /// point), otherwise the action's point. Destination arguments other actions ignore never move it.
+    private func cursorPoint(params: [String: JSONValue], snapshot: Snapshot, drop: Bool) -> CGPoint? {
+        if drop, let index = (try? optionalInteger(params, "toElementIndex")) ?? nil {
             return snapshot.elements[index].flatMap { center($0.localFrame, in: snapshot.windowBounds) }
         }
-        if let drop = try? coordinatePoint(params: params, xKey: "toX", yKey: "toY", snapshot: snapshot) { return drop }
+        if drop, let end = try? coordinatePoint(params: params, xKey: "toX", yKey: "toY", snapshot: snapshot) { return end }
         let point = targetPoint(params: params, snapshot: snapshot)
         guard let x = point?["x"] as? Double, let y = point?["y"] as? Double else { return nil }
         return CGPoint(x: x, y: y)
