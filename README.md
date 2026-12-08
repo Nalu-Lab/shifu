@@ -12,7 +12,7 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/Nalu-Lab/shifu/releases/tag/remote-v0.4.20-preview.1"><strong>Download preview</strong></a> ·
+  <a href="https://github.com/Nalu-Lab/shifu/releases/tag/remote-v0.4.21-preview.1"><strong>Download preview</strong></a> ·
   <a href="#quick-start">Quick start</a> ·
   <a href="#docs">Docs</a> ·
   <a href="README.zh-CN.md">中文</a>
@@ -43,7 +43,7 @@ Paste this into Claude Code or Codex:
 ```text
 Install Shifu (https://github.com/Nalu-Lab/shifu) for me. Read README.md and docs/INSTALL.md first.
 1. Confirm this is an Apple Silicon Mac and check which agents I have installed. Do not install tmux (the app carries its own); a missing or signed-out agent needs nothing up front: most agents install from Shifu's first screen; Claude and Codex can sign in from the first screen; other agents follow their own setup (StepFun and Qwen need an API key first, see their guides).
-2. Download the ZIP and SHA256SUMS from release remote-v0.4.20-preview.1 (https://github.com/Nalu-Lab/shifu/releases/tag/remote-v0.4.20-preview.1), not any other release. Verify the download and extracted-file checksums. Use the packaged app and CLI by default; do not install Rust or build from source.
+2. Download the ZIP and SHA256SUMS from release remote-v0.4.21-preview.1 (https://github.com/Nalu-Lab/shifu/releases/tag/remote-v0.4.21-preview.1), not any other release. Verify the download and extracted-file checksums. Use the packaged app and CLI by default; do not install Rust or build from source.
 3. Follow the package instructions: copy (do not move) Shifu.app into ~/Applications (create the folder if it does not exist) and keep the extracted folder. The app carries its matching CLI for conversation status, notifications and the project manager, so nothing else is needed. Ask me whether I want shifu in a terminal; if so, install the package's bin/shifu to ~/.cargo/bin/shifu, add ~/.cargo/bin to the current shell PATH, verify shifu --help, and explain the full-path option for new terminals. For an existing installation, explain the brief quit needed for the upgrade and preserve the old app, CLI and sessions. Do not overwrite a running app.
 4. Tell me that the package is notarized by Apple, so macOS only asks once whether to open it, and that: Before your first conversation, Shifu asks once how agents may act, with Agent's own settings preselected; change it any time under Permissions in the new-task form. Leave system security prompts to me. Configure StepFun, computer use, a remote relay or background follow-up only if I request them.
 5. When it opens, the first screen finds agents and projects: let me tick the projects and decide on the No confirmation switch (off by default, which is Agent's own settings) before pressing Start. On the first Codex launch, let me review its hooks before deciding whether to trust them.
@@ -51,7 +51,7 @@ Install Shifu (https://github.com/Nalu-Lab/shifu) for me. Read README.md and doc
 
 ### Option B: install it yourself
 
-1. Download the ZIP and `SHA256SUMS` from [release remote-v0.4.20-preview.1](https://github.com/Nalu-Lab/shifu/releases/tag/remote-v0.4.20-preview.1). In the download folder, run `shasum -a 256 -c SHA256SUMS` and extract the ZIP once it says `OK`.
+1. Download the ZIP and `SHA256SUMS` from [release remote-v0.4.21-preview.1](https://github.com/Nalu-Lab/shifu/releases/tag/remote-v0.4.21-preview.1). In the download folder, run `shasum -a 256 -c SHA256SUMS` and extract the ZIP once it says `OK`.
 2. **Copy** (do not move) `Shifu.app` to `~/Applications`: select it in Finder and press ⌘C, then ⌘V in `~/Applications`; or run `ditto Shifu.app ~/Applications/Shifu.app` in the extracted folder. If that folder does not exist yet, create it: `mkdir -p ~/Applications`, or press ⇧⌘H in Finder to open your home folder and make a new folder named `Applications`. Keep the extracted folder: installing the optional terminal `shifu` verifies all of it.
 3. Open Shifu. The package is notarized by Apple, so macOS asks only once whether to open it.
 4. The first screen finds the agents and projects on this Mac: tick your projects and press Start to get one task per project, with the first conversation open. If an agent is missing, press Install on that screen to run its installer in a Shifu terminal tab (on a Mac without Node.js, Shifu first downloads its own copy from nodejs.org into `~/.shifu/runtime` for agents installed with npm, with no admin password; a few only have an install link); Claude and Codex can sign in from the first screen with Sign In; other agents follow their own setup (StepFun and Qwen need an API key first, see the [StepFun](docs/STEPFUN.md#english) and [Qwen](docs/QWEN.md#english) guides). Or press Skip and use Add Project on the empty page later.
