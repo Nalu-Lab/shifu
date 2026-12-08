@@ -412,21 +412,42 @@ button {
   -webkit-user-select: none;
 }
 
-/* The right edge: drag to resize (sidebarresize.ts). Over the border, above the rows. */
+/* The right edge: drag to resize, or focus it and use the arrows (sidebarresize.ts). Over the border, above the
+   rows: 4 px each side of it, inside the rows' and the terminal's own padding, so it takes no click from either.
+   It shows as a line in the dock's sash colour, like the dock's own dividers. */
 .sidebar-resizer {
   position: absolute;
   top: 0;
-  right: -3px;
+  /* Centred on the 0.5 px border, which the box's right edge is measured from the inside of. */
+  right: -4.5px;
   bottom: 0;
-  width: 6px;
+  width: 8px;
   cursor: col-resize;
   z-index: 5;
   zoom: 1;
+  outline: none;
 }
 
-.sidebar-resizer:hover,
-body.sidebar-resizing .sidebar-resizer {
-  background: var(--line);
+.sidebar-resizer::after {
+  content: "";
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  left: 3px;
+  width: 2px;
+  background: transparent;
+  transition: background-color var(--ease);
+}
+
+.sidebar-resizer:hover::after {
+  background: var(--sash);
+  transition-delay: 0.15s;
+}
+
+body.sidebar-resizing .sidebar-resizer::after,
+.sidebar-resizer:focus-visible::after {
+  background: var(--line-focus);
+  transition-delay: 0s;
 }
 
 body.sidebar-resizing,
