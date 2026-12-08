@@ -335,6 +335,13 @@ const emitAgents = (page, change) => page.evaluate(`window.__state.agents = wind
 
 scene("choosing a tab over an open drawer closes it and types into that tab; closing the drawer gives the keyboard back", async (open) => {
   const page = await open(state());
+  // The tab in front, chosen with the keyboard elsewhere: the keys go to its terminal, not its header (#386).
+  await chip(page, "Smoke tests").waitFor();
+  await page.locator(".team-reports").focus();
+  await tab(page, "Release plan").click();
+  await page.waitForTimeout(300);
+  await page.keyboard.type("z");
+  await expect.poll(() => lastKeyTo(page)).toBe(1);
   await asTab(page, "Smoke tests");
   await chip(page, "Changelog").click();
   await inDrawer(page, "Changelog");

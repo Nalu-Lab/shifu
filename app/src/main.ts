@@ -891,10 +891,13 @@ async function main() {
       if (!inDrawerNow) looking(name);
     },
     // The person's own choice of a tab (#386: for a conversation with a tab, its tab is the one place to switch to it,
-    // as its chip was): it counts as the latest request, as a chip's click did, and as opening what it waits for.
+    // as its chip was). As a chip's click did, it counts as the latest request and as opening what it waits for, and
+    // the keyboard goes to its terminal, the tab in front included (whose choice changes no panel). The header keeps
+    // the keyboard only while the arrow keys move along the tabs, which choose nothing.
     tabChosen: (name) => {
       beginNav();
       openedByUser(name);
+      focusSoon(name);
     },
     // ⇧⌘T for a tab of another task is a request for the view.
     selectTask: (id) => {
@@ -993,18 +996,7 @@ async function main() {
   // A click or the keyboard landing anywhere in the dock outside the drawer (a tab header, the visible part of the
   // terminal under it) chooses that window: the drawer goes, and that one is looked at and typed into.
   const leaveDrawer = (e: Event) => {
-    if (!drawer.showing || !(e.target instanceof Node) || drawer.element.contains(e.target)) return;
-    drawer.close(false);
-    // A tab header pressed (#386: a tab is its conversation's one place, so it is how the person goes back to it, the
-    // tab in front included, whose press changes no panel): the keyboard goes to the tab in front, not the header.
-    // A plain primary press only, as a tab choice is (workspace.ts): a right or Control press opens the tab's menu.
-    const primary = e instanceof PointerEvent && e.button === 0 && !e.ctrlKey;
-    const header = primary && e.target instanceof Element ? e.target.closest(".dv-tab") : null;
-    if (header && !(e.target as Element).closest(".dv-default-tab-action")) {
-      requestAnimationFrame(() => {
-        if (!drawer.showing) workspace.focusActive();
-      });
-    }
+    if (drawer.showing && e.target instanceof Node && !drawer.element.contains(e.target)) drawer.close(false);
   };
   dockArea.addEventListener("pointerdown", leaveDrawer, true);
   dockArea.addEventListener("focusin", leaveDrawer, true);
