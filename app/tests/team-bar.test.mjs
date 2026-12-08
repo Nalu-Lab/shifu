@@ -504,3 +504,16 @@ scene("a tab behind shows its peek from the keyboard too, and a tab low in a spl
   await page.keyboard.press("ArrowLeft");
   await expect.poll(() => peek.count(), { timeout: 3000 }).toBe(0);
 });
+
+scene("choosing a tab counts as opening it: what it waits for leaves Waiting for you (#386)", async (open) => {
+  const page = await open({ ...state(), layouts: { "t-release": tabsLayout(["claude-r", "codex-r"]) } });
+  await frontIs(page, "Release plan");
+  const waitingRow = page.locator(".sidebar", { hasText: "Waiting for you" }).getByText("Review release PR", { exact: true });
+  await expect.poll(() => waitingRow.count()).toBeGreaterThan(0);
+  // Restoring the layout alone dismisses nothing.
+  await page.waitForTimeout(500);
+  expect(await waitingRow.count()).toBeGreaterThan(0);
+  await tab(page, "Review release PR").click();
+  await frontIs(page, "Review release PR");
+  await expect.poll(() => waitingRow.count()).toBe(0);
+});

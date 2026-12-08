@@ -890,7 +890,12 @@ async function main() {
     activeChanged: (name) => {
       if (!inDrawerNow) looking(name);
     },
-    tabChosen: resumeExited,
+    // The person's own choice of a tab (#386: for a conversation with a tab, its tab is the one place to switch to it,
+    // as its chip was): it counts as the latest request, as a chip's click did, and as opening what it waits for.
+    tabChosen: (name) => {
+      beginNav();
+      openedByUser(name);
+    },
     // ⇧⌘T for a tab of another task is a request for the view.
     selectTask: (id) => {
       if (getCurrentId() !== id) beginNav();
