@@ -896,7 +896,10 @@ async function main() {
     // the keyboard only while the arrow keys move along the tabs, which choose nothing.
     tabChosen: (name) => {
       beginNav();
-      openedByUser(name);
+      // A click alone (an assistive technology's) does not bring a tab forward in dockview: it is brought here, and
+      // what it waits for counts as opened only once it is in front.
+      workspace.open(name);
+      if (workspace.activeAgent() === name) openedByUser(name);
       focusSoon(name);
     },
     // ⇧⌘T for a tab of another task is a request for the view.

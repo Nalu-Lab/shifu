@@ -273,7 +273,8 @@ export class TeamBar {
       const tab = tabOf(e.target);
       if (!tab || (e.relatedTarget instanceof Node && tab.contains(e.relatedTarget))) return;
       window.clearTimeout(this.openTimer);
-      if (this.peek?.anchor === tab) this.scheduleClose();
+      // Off its own tab, or off another one on the way to it (whose peek will not open now): the open one goes.
+      if (this.peek) this.scheduleClose();
     });
     // The keyboard on a tab header behind does what the pointer resting on it does, as on a chip.
     root.addEventListener("focusin", (e) => {
