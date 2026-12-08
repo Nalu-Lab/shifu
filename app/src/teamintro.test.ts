@@ -72,6 +72,9 @@ describe("Team mode", () => {
   it("says in plain lines what a lead is and what Team mode adds", () => {
     setChinese(false);
     expect(leadExplanation()).toBe("The lead is the conversation the others report to, and where the task opens.");
-    expect(teamExplanation()).toMatch(/lead the others report to, a team bar .* results that come back .* drawer/);
+    expect(teamExplanation()).toMatch(/lead the others report to, whose tab is marked Lead, a team bar listing the conversations that have no tab, results that come back .* drawer/);
+    // The bar lists only the conversations without a tab of their own (#391), in both languages.
+    setChinese(true);
+    expect(teamExplanation()).toContain("团队栏列出没开成标签页的对话");
   });
 });

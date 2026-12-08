@@ -397,6 +397,17 @@ scene("reopened with some tasks in Team mode, the card does not call every task 
   expect(await card.getByLabel("Team mode for Ship the release").isDisabled()).toBe(false);
 });
 
+scene("from the menu, with the first listed task already Team, the keyboard goes to that task's lead picker", async (open) => {
+  const s = simple();
+  s.file.tasks.find((t) => t.id === "t-release").mode = "team";
+  const page = await open(s);
+  await emitMenu(page, "team-mode");
+  const card = page.locator(".team-intro");
+  await card.waitFor({ timeout: 5000 });
+  expect(await card.getByLabel("Team mode for Ship the release").isDisabled()).toBe(true);
+  await expect.poll(() => page.evaluate("document.activeElement?.getAttribute('aria-label') ?? null")).toBe("Lead of Ship the release");
+});
+
 scene("a new person in the welcome guide, or one with no tasks, is not shown the pop-up, and it is settled", async (open) => {
   const empty = state();
   empty.file = { current: null, tasks: [] };
