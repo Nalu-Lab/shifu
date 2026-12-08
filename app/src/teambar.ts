@@ -179,9 +179,10 @@ export class TeamBar {
         if (this.peek?.anchor === view.button) this.closePeek();
       }
     }
-    // Its conversation left the task, or the tab it was peeked from came to the front.
+    // Its conversation left the task, the tab it was peeked from came to the front, or what it hangs from is gone (a
+    // tab closed from the keyboard).
     const peeked = this.shown.find((chip) => chip.name === this.peek?.name);
-    if (this.peek && (!peeked || (peeked.tab && peeked.onScreen))) this.closePeek();
+    if (this.peek && (!peeked || (peeked.tab && peeked.onScreen) || !this.peek.anchor.isConnected)) this.closePeek();
     listed.forEach((chip, index) => {
       const view = this.chips.get(chip.name) ?? this.makeChip(chip.name);
       // Moved only when out of place: moving the node under the pointer would end its hover.
@@ -278,8 +279,10 @@ export class TeamBar {
     root.addEventListener("focusin", (e) => {
       const tab = e.target instanceof HTMLElement && e.target.matches(".dv-tab") ? e.target : null;
       const name = tab && nameOf(tab);
-      if (!tab || !name || !tab.matches(":focus-visible") || !this.behind(name) || this.peek?.anchor === tab) return;
-      this.openPeek(name, tab);
+      if (!tab || !name || !tab.matches(":focus-visible") || !this.behind(name)) return;
+      // Back on the tab whose peek is open: it stays.
+      window.clearTimeout(this.closeTimer);
+      if (this.peek?.anchor !== tab) this.openPeek(name, tab);
     });
     root.addEventListener("focusout", (e) => {
       if (!this.peek || e.target !== this.peek.anchor) return;
