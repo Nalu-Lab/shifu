@@ -2,7 +2,7 @@ import { createCloseButton, DefaultTab } from "dockview";
 import { tr } from "./i18n";
 import type { ITabRenderer, TabPartInitParameters } from "dockview";
 import { agentRename, agentsList } from "./api";
-import { type AgentView, agentLabel, displayKey, STARTUP_CHECK_SECS, statusHint, statusLabel } from "./format";
+import { type AgentView, agentLabel, displayKey, needsYou, STARTUP_CHECK_SECS, statusHint, statusLabel } from "./format";
 import { type MenuItem, showMenu } from "./menu";
 import { specOf } from "./models";
 import { pinItem, unreadItem } from "./marks";
@@ -19,6 +19,13 @@ export interface AgentMenuHooks {
   end(): void;
   /** Make it its task's lead (#355). Offered only in a task of several conversations, to one that does not lead. */
   makeLead?: () => void;
+}
+
+/** Whether `name` leads a task of several conversations: its tab says so (#386), as its sidebar row does. */
+export function leadsTeam(name: string): boolean {
+  const task = taskOfAgent(getTasks(), name);
+  if (!task || taskAgents(task, getAgents()).length < 2) return false;
+  return taskLead(task, getAgents(), getAgentOrder()[task.id])?.name === name;
 }
 
 /** "Make Lead" when `name` shares its task and is not its lead. */
@@ -110,9 +117,17 @@ export class AgentTab implements ITabRenderer {
       const status = agent ? displayKey(agent) : "exited";
       this.dot.className = `dot s-${status}`;
       this.title.textContent = agent ? agentLabel(agent) : name;
+      // The tab is the conversation's one place in the window (#386): who leads and who needs the person show here,
+      // as they did on its chip. The mark is drawn from an attribute so the tab's text stays its name.
+      const lead = !!agent && leadsTeam(name);
+      this.element.classList.toggle("lead", lead);
+      this.element.classList.toggle("needs-you", !!agent && needsYou(agent));
+      if (lead) this.title.dataset.lead = tr("组长", "Lead");
+      else delete this.title.dataset.lead;
       // The session name stays reachable for anyone who needs it (`shifu attach`, logs).
       const hint = statusHint(status);
-      this.element.title = hint ? `${name}\n${statusLabel(status)}${tr("：", ": ")}${hint}` : name;
+      const who = lead ? `${name}${tr("（组长）", " (lead)")}` : name;
+      this.element.title = hint ? `${who}\n${statusLabel(status)}${tr("：", ": ")}${hint}` : who;
       // The backend only emits when agents change; this deadline must also paint without a new callback.
       if (agent && status === "starting")
         this.startupTimer = window.setTimeout(paint, (agent.status_since + STARTUP_CHECK_SECS) * 1000 - Date.now());

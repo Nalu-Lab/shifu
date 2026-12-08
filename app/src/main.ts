@@ -948,6 +948,8 @@ async function main() {
   });
   teamBar.watchSlot.append(watch.chip);
   dock.prepend(teamBar.element);
+  // A conversation with a tab has no chip (#386): hovering its tab, when another is in front, shows its last lines.
+  teamBar.watchTabs(dockArea);
   teamBar.element.after(teamBar.asks);
   // One window per task (#369): the task's other conversations open here, over the lead's window.
   const drawer = new AgentDrawer({
@@ -986,7 +988,16 @@ async function main() {
   // A click or the keyboard landing anywhere in the dock outside the drawer (a tab header, the visible part of the
   // terminal under it) chooses that window: the drawer goes, and that one is looked at and typed into.
   const leaveDrawer = (e: Event) => {
-    if (drawer.showing && e.target instanceof Node && !drawer.element.contains(e.target)) drawer.close(false);
+    if (!drawer.showing || !(e.target instanceof Node) || drawer.element.contains(e.target)) return;
+    drawer.close(false);
+    // A tab header pressed (#386: a tab is its conversation's one place, so it is how the person goes back to it, the
+    // tab in front included, whose press changes no panel): the keyboard goes to the tab in front, not the header.
+    const header = e.type === "pointerdown" && e.target instanceof Element ? e.target.closest(".dv-tab") : null;
+    if (header && !(e.target as Element).closest(".dv-default-tab-action")) {
+      requestAnimationFrame(() => {
+        if (!drawer.showing) workspace.focusActive();
+      });
+    }
   };
   dockArea.addEventListener("pointerdown", leaveDrawer, true);
   dockArea.addEventListener("focusin", leaveDrawer, true);

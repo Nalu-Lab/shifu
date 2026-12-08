@@ -2109,6 +2109,27 @@ body.fullscreen.side-hidden .team-bar {
   padding: 0 4px 0 12px;
 }
 
+/* The lead's tab says so (#386), with the same mark as its sidebar row; from an attribute, so the tab's text is
+   still only its name. */
+.agent-tab .dv-default-tab-content[data-lead]::after {
+  content: attr(data-lead);
+  display: inline-block;
+  margin-left: 6px;
+  padding: 0 4px;
+  border: 1px solid var(--line-strong);
+  border-radius: 3px;
+  font-size: 10px;
+  font-weight: normal;
+  line-height: 14px;
+  vertical-align: 1px;
+  color: var(--text-2);
+}
+
+/* Waiting on the person: its name stands out, as a chip's does. */
+.agent-tab.needs-you .dv-default-tab-content {
+  font-weight: 600;
+}
+
 .agent-tab .task-edit {
   flex: none;
   width: 180px;
