@@ -106,6 +106,14 @@ it.skipIf(!connector)("drags the sidebar's edge to a remembered width; double-cl
     })()`);
     await narrow.locator(".sidebar-resizer").click();
     expect(JSON.parse(await narrow.evaluate(() => localStorage.getItem("shifu.fontSizes"))).sidebarWidth).toBe(520);
+
+    // ← there starts from the width on screen, so the edge moves at once.
+    const capped = await narrow.locator(".sidebar").evaluate(el => Math.round(el.getBoundingClientRect().width));
+    expect(capped).toBeLessThan(520);
+    await narrow.locator(".sidebar-resizer").focus();
+    await narrow.keyboard.press("ArrowLeft");
+    expect(JSON.parse(await narrow.evaluate(() => localStorage.getItem("shifu.fontSizes"))).sidebarWidth).toBe(capped - 20);
+    expect(await narrow.locator(".sidebar").evaluate(el => Math.round(el.getBoundingClientRect().width))).toBe(capped - 20);
   } finally {
     await browser.close();
     await server.close();

@@ -94,10 +94,15 @@ export function bindSidebarResize(sidebar: HTMLElement): void {
       handle.removeEventListener("lostpointercapture", end);
       if (handle.hasPointerCapture(down.pointerId)) handle.releasePointerCapture(down.pointerId);
       document.body.classList.remove("sidebar-resizing");
-      if (dragged) saveWidth(width);
-      // The last pixel's layout reaches the dock (its ResizeObserver) in the coming frame, and the terminals' after
-      // it: refit in the frame after that, once, at the final size.
-      requestAnimationFrame(() => requestAnimationFrame(release));
+      try {
+        if (dragged) saveWidth(width);
+      } finally {
+        // The last pixel's layout reaches the dock (its ResizeObserver) in the coming frame, and the terminals'
+        // after it: refit in the frame after that, once, at the final size. A window that draws no frames (hidden)
+        // still gets its refits, a little later; and a width that could not be saved never keeps them held.
+        requestAnimationFrame(() => requestAnimationFrame(release));
+        setTimeout(release, 500);
+      }
     };
     handle.addEventListener("pointermove", move);
     handle.addEventListener("pointerup", end);
@@ -107,7 +112,10 @@ export function bindSidebarResize(sidebar: HTMLElement): void {
   handle.addEventListener("dblclick", () => saveWidth(DEFAULT_SIZES.sidebarWidth));
   handle.addEventListener("keydown", (e) => {
     if (e.metaKey || e.ctrlKey || e.altKey || e.shiftKey) return;
-    const width = keyedWidth(getFontSizes().sidebarWidth, e.key);
+    // From the width on screen, as a drag is: in a narrow window the dock caps it below the saved one (style.css),
+    // and ← should move the edge at once.
+    const shown = Math.min(getFontSizes().sidebarWidth, Math.round(sidebar.getBoundingClientRect().width));
+    const width = keyedWidth(shown, e.key);
     if (width === null) return;
     e.preventDefault();
     e.stopPropagation();
