@@ -19,6 +19,13 @@ describe("teamChips", () => {
     expect(chips.map((c) => c.label)).toEqual(["Docs", "Plan", "Review"]);
   });
 
+  it("says which have a tab, so the bar lists only the others and each conversation has one place (#386)", () => {
+    const chips = teamChips(task, agents, undefined, ["a"], 160, ["a", "c"])!;
+    expect(chips.map((c) => [c.name, c.tab])).toEqual([["a", true], ["b", false], ["c", true]]);
+    expect(chips.filter((c) => !c.tab).map((c) => c.name)).toEqual(["b"]);
+    expect(teamChips(task, agents, undefined, [], 160)!.every((c) => !c.tab)).toBe(true);
+  });
+
   it("marks who needs you and says their state as the sidebar does", () => {
     const chips = teamChips(task, agents, undefined, [], 160)!;
     const review = chips.find((c) => c.name === "b")!;

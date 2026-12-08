@@ -890,7 +890,20 @@ async function main() {
     activeChanged: (name) => {
       if (!inDrawerNow) looking(name);
     },
-    tabChosen: resumeExited,
+    // The person's own choice of a tab (#386: for a conversation with a tab, its tab is the one place to switch to it,
+    // as its chip was). As a chip's click did, it counts as the latest request and as opening what it waits for, and
+    // the keyboard goes to its terminal, the tab in front included (whose choice changes no panel). The header keeps
+    // the keyboard only while the arrow keys move along the tabs, which choose nothing.
+    tabChosen: (name) => {
+      beginNav();
+      // Chosen without a press in the dock (an assistive technology's click): the drawer over it goes all the same.
+      drawer.close(false);
+      // A click alone (an assistive technology's) does not bring a tab forward in dockview: it is brought here, and
+      // what it waits for counts as opened only once it is in front.
+      workspace.open(name);
+      if (workspace.activeAgent() === name) openedByUser(name);
+      focusSoon(name);
+    },
     // ⇧⌘T for a tab of another task is a request for the view.
     selectTask: (id) => {
       if (getCurrentId() !== id) beginNav();
@@ -948,6 +961,8 @@ async function main() {
   });
   teamBar.watchSlot.append(watch.chip);
   dock.prepend(teamBar.element);
+  // A conversation with a tab has no chip (#386): hovering its tab, when another is in front, shows its last lines.
+  teamBar.watchTabs(dockArea);
   teamBar.element.after(teamBar.asks);
   // One window per task (#369): the task's other conversations open here, over the lead's window.
   const drawer = new AgentDrawer({
