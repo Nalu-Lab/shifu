@@ -2173,7 +2173,7 @@ private func onScreenCaptureWindows() -> [CaptureWindow]? {
     guard let infos = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] else {
         return nil
     }
-    return infos.compactMap { info in
+    let windows: [CaptureWindow] = infos.compactMap { info in
         guard let pid = info[kCGWindowOwnerPID as String] as? pid_t,
               let number = info[kCGWindowNumber as String] as? NSNumber,
               let layer = info[kCGWindowLayer as String] as? Int,
@@ -2183,6 +2183,8 @@ private func onScreenCaptureWindows() -> [CaptureWindow]? {
         let alpha = (info[kCGWindowAlpha as String] as? NSNumber)?.doubleValue ?? 1
         return CaptureWindow(id: number.uint32Value, pid: pid, layer: layer, frame: bounds, alpha: alpha)
     }
+    // Agent cursors (this helper's and other relays' helpers') never cover anything.
+    return AgentCursorWindows.removingCursorPanels(windows, helperPids: helperPids(), level: agentCursorLevel.rawValue)
 }
 
 /// Throws `stale_capture` unless the target window is where the capture showed it and nothing new lies over

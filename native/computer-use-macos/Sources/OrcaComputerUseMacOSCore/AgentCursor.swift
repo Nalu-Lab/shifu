@@ -131,6 +131,17 @@ public enum SparkBurst {
     }
 }
 
+/// The cursor panels of the helper's own processes (this one and the helpers of other relays, which share its bundle
+/// ID) are not windows the person can see or click: they ignore the mouse and fade within a second. They are left out
+/// of the stacking order the helper checks captures and drops against, so one relay's cursor never makes another's
+/// capture look covered. Only at the cursor's own window level: any other window of a helper (the permission window)
+/// still counts.
+public enum AgentCursorWindows {
+    public static func removingCursorPanels(_ windows: [CaptureWindow], helperPids: Set<Int32>, level: Int) -> [CaptureWindow] {
+        windows.filter { !(helperPids.contains($0.pid) && $0.layer == level) }
+    }
+}
+
 /// The window the cursor is drawn in. The helper's is a click-through, non-activating panel; tests use a fake.
 @MainActor
 public protocol AgentCursorSurface: AnyObject {
@@ -156,8 +167,10 @@ public final class AgentCursor: @unchecked Sendable {
     // Main thread only.
     private var surface: AgentCursorSurface?
     private var last: (placement: AgentCursorPlacement, at: Date)?
-    // Under `lock`: until when a showing may still be on screen.
-    private var onScreenUntil: Date?
+    // Under `lock`: a showing was asked for and the main thread has not hidden it since. Set before the showing is
+    // even queued and cleared only by a hide that ran after it, never by an estimate of how long the fade takes (the
+    // main thread can be late).
+    private var mayBeOnScreen = false
 
     public init(hop: @escaping MainHop,
                 makeSurface: @escaping @MainActor @Sendable () -> AgentCursorSurface,
@@ -174,15 +187,21 @@ public final class AgentCursor: @unchecked Sendable {
     }
 
     /// Before input is sent: the cursor leaves the screen, so no window of the helper's lies under the point when the
-    /// input is aimed and checked (a hit test that does not skip click-through windows would find it). Waits only when
-    /// a showing may still be up.
+    /// input is aimed and checked (a hit test that does not skip click-through windows would find it). Waits for the
+    /// main thread only when a showing was asked for since the last such hide; the hide runs after any showing still
+    /// queued, so none appears during the input. (Requests reach the helper one at a time, so no showing is asked
+    /// for while this runs.)
     public func inputWillStart() {
         lock.lock()
-        let until = onScreenUntil
-        onScreenUntil = nil
+        let shown = mayBeOnScreen
         lock.unlock()
-        guard let until, now() < until else { return }
-        hop(true) { [self] in surface?.hide() }
+        guard shown else { return }
+        hop(true) { [self] in
+            surface?.hide()
+            lock.lock()
+            mayBeOnScreen = false
+            lock.unlock()
+        }
     }
 
     /// After an action landed on `point` (global, Quartz), with `controlPath` the person's `control.json`.
@@ -190,9 +209,9 @@ public final class AgentCursor: @unchecked Sendable {
         guard let point, AgentCursorSetting.isOn(controlPath: controlPath) else { return }
         let at = now()
         let seed = seed()
-        // Counted from now, before the main thread draws: the next action hides it even if it comes first.
+        // Before the main thread draws: the next action hides it even if it comes first.
         lock.lock()
-        onScreenUntil = at.addingTimeInterval(AgentCursorMotion.longest + 0.1)
+        mayBeOnScreen = true
         lock.unlock()
         hop(false) { [self] in
             guard let placement = AgentCursorGeometry.place(point, displays: displays()) else { return }

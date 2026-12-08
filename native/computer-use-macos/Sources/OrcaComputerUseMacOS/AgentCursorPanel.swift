@@ -22,6 +22,19 @@ let agentCursor = AgentCursor(
     reduceMotion: { NSWorkspace.shared.accessibilityDisplayShouldReduceMotion }
 )
 
+/// The cursor's window level; windows of helper processes at this level are left out of the stacking order the
+/// helper checks (`AgentCursorWindows`).
+let agentCursorLevel = NSWindow.Level.screenSaver
+
+/// The helper processes, this one and those of other relays, by bundle ID.
+func helperPids() -> Set<Int32> {
+    var pids: Set<Int32> = [getpid()]
+    if let id = Bundle.main.bundleIdentifier {
+        for app in NSRunningApplication.runningApplications(withBundleIdentifier: id) { pids.insert(app.processIdentifier) }
+    }
+    return pids
+}
+
 /// A panel that can never become key or main, so showing it cannot take focus from anyone.
 private final class AgentCursorWindow: NSPanel {
     override var canBecomeKey: Bool { false }
@@ -52,7 +65,7 @@ final class AgentCursorPanel: AgentCursorSurface {
         window.backgroundColor = .clear
         window.hasShadow = false
         window.ignoresMouseEvents = true
-        window.level = .screenSaver
+        window.level = agentCursorLevel
         window.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary, .ignoresCycle, .transient]
         window.sharingType = .none
         window.isReleasedWhenClosed = false
@@ -171,7 +184,9 @@ final class AgentCursorPanel: AgentCursorSurface {
         group.animations = [fly, fade, shrink]
         group.beginTime = start + spark.delay
         group.duration = spark.duration
-        group.fillMode = .both
+        // Not backwards: until its delay is over the spark keeps its model opacity (0), so nothing shows at the
+        // destination before the ring arrives.
+        group.fillMode = .forwards
         group.isRemovedOnCompletion = false
         dot.add(group, forKey: "spark")
     }
