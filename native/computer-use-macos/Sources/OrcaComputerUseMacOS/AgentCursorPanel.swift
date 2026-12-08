@@ -86,7 +86,7 @@ final class AgentCursorPanel: AgentCursorSurface {
         window.backgroundColor = .clear
         window.hasShadow = false
         window.ignoresMouseEvents = true
-        window.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary, .ignoresCycle, .transient]
+        window.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .ignoresCycle, .transient]
         window.sharingType = .none
         window.isReleasedWhenClosed = false
         window.hidesOnDeactivate = false
