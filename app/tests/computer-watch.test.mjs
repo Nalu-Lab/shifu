@@ -231,7 +231,8 @@ for (const [tone, theme] of [["dark", undefined], ["light", LIGHT]]) {
     expect(await page.locator('.watch-approvals[data-slot="approvals"] .watch-approvals-empty').textContent()).toBe("No requests waiting for you");
     expect(await page.locator(".watch-approvals .watch-card").count()).toBe(0);
     expect(await page.locator(".watch-hotkey").textContent()).toBe("Press ⌃⌥⌘. in any app to stop computer use, even with Shifu in the background");
-    expect(await page.locator(".watch-switch").getAttribute("aria-checked")).toBe("true");
+    // The agent cursor is off: the switch file has no `overlay`.
+    expect(await page.locator(".watch-switch").getAttribute("aria-checked")).toBe("false");
     // Screenshots load as they come into view; a missing one says so.
     await expect.poll(() => page.locator(".watch-thumb.loaded").count(), { timeout: 5000 }).toBe(4);
     await expect.poll(() => page.locator(".watch-thumb.missing").count()).toBe(1);
