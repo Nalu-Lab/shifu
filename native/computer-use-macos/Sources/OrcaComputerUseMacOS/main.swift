@@ -387,13 +387,13 @@ final class Provider {
         case "zoom":
             return try zoom(params: params)
         case "click":
-            return try actionResult(params: params, burst: true) { try click(params: params) }
+            return try actionResult(params: params, cursor: .elementOrPoint, burst: true) { try click(params: params) }
         case "performSecondaryAction":
-            return try actionResult(params: params) { try performSecondaryAction(params: params) }
+            return try actionResult(params: params, cursor: .element) { try performSecondaryAction(params: params) }
         case "setValue":
-            return try actionResult(params: params) { try setValue(params: params) }
+            return try actionResult(params: params, cursor: .element) { try setValue(params: params) }
         case "typeText":
-            return try actionResult(params: params) { try typeText(params: params) }
+            return try actionResult(params: params, cursor: .element) { try typeText(params: params) }
         case "pressKey":
             return try actionResult(params: params) { try pressKey(params: params) }
         case "hotkey":
@@ -401,17 +401,17 @@ final class Provider {
         case "pasteText":
             return try actionResult(params: params) { try pasteText(params: params) }
         case "scroll":
-            return try actionResult(params: params) { try scroll(params: params) }
+            return try actionResult(params: params, cursor: .elementOrPoint) { try scroll(params: params) }
         case "drag":
-            return try actionResult(params: params, drop: true) { try drag(params: params) }
+            return try actionResult(params: params, cursor: .drop) { try drag(params: params) }
         default:
             throw ProviderError.coded("invalid_argument", "unknown method '\(method)'")
         }
     }
 
-    /// `burst`: the agent cursor, when on, marks this action's point with a spark burst (a click), not only the ring.
-    /// `drop`: it marks where the input was released (a drag's destination), not where it started.
-    private func actionResult(params: [String: JSONValue], burst: Bool = false, drop: Bool = false, action runAction: () throws -> [String: Any]) throws -> [String: Any] {
+    /// `cursor`: which of the action's arguments the agent cursor (when on) marks, the ones the action itself uses;
+    /// nil for an action with no point (keys, paste). `burst`: a spark burst too (a click), not only the ring.
+    private func actionResult(params: [String: JSONValue], cursor: CursorTarget? = nil, burst: Bool = false, action runAction: () throws -> [String: Any]) throws -> [String: Any] {
         let selectorBefore = try cachedSnapshot(params: params)
         // The snapshot the caller saw, for the reply's tree diff: with snapshotId, the one it named (looked up
         // before the action replaces it); otherwise the selector's entry, as before.
@@ -432,8 +432,8 @@ final class Provider {
         }
         // Only for a window on screen: an action on a minimized window or one on another Space has nothing to point
         // at on the desktop the person is looking at.
-        if let snapshot = deliverySnapshot ?? visibleBefore, snapshot.windowVisibility == .onScreen {
-            agentCursor.actionLanded(at: cursorPoint(params: params, snapshot: snapshot, drop: drop), click: burst, controlPath: controlPath(params))
+        if let cursor, let snapshot = deliverySnapshot ?? visibleBefore, snapshot.windowVisibility == .onScreen {
+            agentCursor.actionLanded(at: cursorPoint(cursor, params: params, snapshot: snapshot), click: burst, controlPath: controlPath(params))
         }
         if !target.isEmpty { action["target"] = target }
         // Observe the window that actually received input, even if the action reordered windows.
@@ -512,16 +512,20 @@ final class Provider {
         ]
     }
 
-    /// Where the agent cursor marks the action: for a drag (`drop`) its drop point (the record keeps its starting
-    /// point), otherwise the action's point. Destination arguments other actions ignore never move it.
-    private func cursorPoint(params: [String: JSONValue], snapshot: Snapshot, drop: Bool) -> CGPoint? {
-        if drop, let index = (try? optionalInteger(params, "toElementIndex")) ?? nil {
+    /// Where the agent cursor marks the action, from the arguments the action itself uses (the element before the
+    /// point, as click and scroll resolve them; a drag's drop point, while the record keeps its start). Arguments an
+    /// action ignores never move it.
+    private func cursorPoint(_ target: CursorTarget, params: [String: JSONValue], snapshot: Snapshot) -> CGPoint? {
+        let (indexKey, xKey, yKey): (String, String?, String?) = switch target {
+        case .element: ("elementIndex", nil, nil)
+        case .elementOrPoint: ("elementIndex", "x", "y")
+        case .drop: ("toElementIndex", "toX", "toY")
+        }
+        if let index = (try? optionalInteger(params, indexKey)) ?? nil {
             return snapshot.elements[index].flatMap { center($0.localFrame, in: snapshot.windowBounds) }
         }
-        if drop, let end = try? coordinatePoint(params: params, xKey: "toX", yKey: "toY", snapshot: snapshot) { return end }
-        let point = targetPoint(params: params, snapshot: snapshot)
-        guard let x = point?["x"] as? Double, let y = point?["y"] as? Double else { return nil }
-        return CGPoint(x: x, y: y)
+        guard let xKey, let yKey else { return nil }
+        return try? coordinatePoint(params: params, xKey: xKey, yKey: yKey, snapshot: snapshot)
     }
 
     private func observeActionResult(action: inout [String: Any], before: Snapshot?, diffBaseline: Snapshot?, params observationParams: [String: JSONValue]) throws -> [String: Any] {
@@ -2428,6 +2432,9 @@ private func stopSwitch(_ params: [String: JSONValue]) -> StopSwitch? {
           let generation = control["generation"]?.number, generation >= 0 else { return nil }
     return StopSwitch(path: path, generation: UInt64(generation))
 }
+
+/// Which arguments of an action the agent cursor marks.
+private enum CursorTarget { case element, elementOrPoint, drop }
 
 /// The person's `control.json`, as the relay passes it with every action (`stopControl.path`); it also holds the
 /// agent cursor's setting (`overlay`).
