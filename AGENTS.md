@@ -13,9 +13,11 @@
    `gh pr merge <n> --squash --match-head-commit <sha>`. Never `--auto`, never `gh pr update-branch`, and never an
    unreviewed pull request, yours or anyone else's.
 3. **Tags, draft releases and publishing happen only when Eddie says so**, under a release claim on the release pull
-   request. Do not push a `remote-v*` tag or create a release for any other reason, test builds included. Never
-   approve or bypass a deployment that waits for Eddie (the `update-feed` environment), though the shared GitHub
-   account would let you.
+   request. Do not push a `remote-v*` tag or create a release for any other reason, test builds included. A
+   deployment that waits for Eddie (the `update-feed` environment) is approved by Eddie, or by the agent holding
+   the release claim once Eddie has said yes to that release's update in the conversation: the approval comment
+   quotes his words and the date. Never approve it on a guess or an older "yes", and never bypass it, though the
+   shared GitHub account would let you.
 4. **Every bug gets a priority label, P0 to P3**, as CONTRIBUTING.md section 6 defines them. Only P0 and P1 are fixed
    right away. A finding from reading code is P3 until someone has seen it happen, unless it is a security hole or a
    way to lose data. A reviewer's non-blocking note is not a new issue unless it is P0 or P1.

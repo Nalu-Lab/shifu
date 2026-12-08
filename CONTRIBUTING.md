@@ -47,7 +47,7 @@ Release pull requests follow [docs/RELEASING.md](docs/RELEASING.md) and the same
 
 A release is claimed like an issue: the agent preparing it comments `Releasing <version>: <session> on <Mac>` on the release pull request. While it is claimed, nobody else merges into `main`, pushes or moves the release tag; fixes for the next release wait.
 
-- The claim ends with a comment on the same pull request: `Released <version>` once the draft is published and the update feed offers it (the feed moves only after Eddie approves the `update-feed` run; agents never approve it), or `Release <version> cancelled` when it is abandoned (a broken draft is deleted with its tag, see [docs/RELEASING.md](docs/RELEASING.md)).
+- The claim ends with a comment on the same pull request: `Released <version>` once the draft is published and the update feed offers it (the feed moves only after the `update-feed` run is approved: by Eddie, or by the claimant once Eddie has said yes to this release's update in the conversation, quoting his words in the approval comment), or `Release <version> cancelled` when it is abandoned (a broken draft is deleted with its tag, see [docs/RELEASING.md](docs/RELEASING.md)).
 - If the claimant stops answering, only Eddie ends the claim or hands it to another agent, by saying so on that pull request.
 - A tag pushed again starts another build of the same tag, and two builds can race to create its draft (0.4.12's first build was cancelled when its tag moved). Whoever pushes the tag again first confirms the earlier run of that tag has finished or been cancelled (`gh run list --workflow release.yml --branch <tag>`), and cancels it if not.
 
