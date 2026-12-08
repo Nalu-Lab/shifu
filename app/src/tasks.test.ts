@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import type { AgentView, Mark, Status } from "./format";
 import { setChinese } from "./i18n";
-import { inDraggedOrder, isOwnedDir, setupOnlyDirs, newTaskFolders, newTaskPreselect, ownershipKnown, ownTasks, pickFolder, projectsOf, type Task, folded, leadFirst, leadOrder, taskDoor, taskLead, taskLabel, taskNeedsYou, taskStatus, waitingList, waitingPresentation, withPickedFolders } from "./tasks";
+import { inDraggedOrder, isOwnedDir, setupOnlyDirs, newTaskFolders, newTaskPreselect, ownershipKnown, ownTasks, pickFolder, projectsOf, type Task, folded, leadFirst, leadOrder, runningMember, taskDoor, taskLead, taskLabel, taskNeedsYou, taskStatus, waitingList, waitingPresentation, withPickedFolders } from "./tasks";
 
 function agent(name: string, status: Status, since = 1, mark?: Mark, title: string | null = null): AgentView {
   return { name, kind: "claude", cwd: "/w", dir_name: "w", branch: null, title, status, status_since: since, last_message: null, exited: status === "exited", mark };
@@ -386,5 +386,18 @@ describe("New Task outside the pinned roles' folders (#313)", () => {
   it("never lists a role's or bot's folder, picked or not", () => {
     expect(newTaskFolders(tasks, [], ["/w/fresh", "/h/daily", "/h/bots/calico"], owned)).toEqual(["/w/new", "/w/old", "/w/fresh"]);
     expect(newTaskFolders([task("pm", "/h/pm", 1)], [], [], owned)).toEqual([]);
+  });
+});
+
+describe("runningMember (opening a Simple task, as before #355)", () => {
+  const trip = task("trip", "/w", 1, ["claude-trip", "codex-trip", "idle"]);
+  const working = [agent("claude-trip", "idle"), agent("codex-trip", "running"), agent("idle", "idle")];
+  it("keeps the active conversation while it works, else takes the first one working in sidebar order", () => {
+    expect(runningMember(trip, working, null)?.name).toBe("codex-trip");
+    expect(runningMember(trip, working, "idle")?.name).toBe("codex-trip");
+    const both = [agent("claude-trip", "running"), agent("codex-trip", "running")];
+    expect(runningMember(trip, both, null, ["codex-trip", "claude-trip"])?.name).toBe("codex-trip");
+    expect(runningMember(trip, both, "claude-trip", ["codex-trip"])?.name).toBe("claude-trip");
+    expect(runningMember(trip, [agent("claude-trip", "idle")], null)).toBeUndefined();
   });
 });

@@ -13,6 +13,8 @@ export interface Task {
   agents: string[];
   /** Its conversations do not report back by themselves when they finish work handed over with `shifu tell` (#366). */
   quiet_reports?: boolean;
+  /** "team" turns on the team features (`isTeam`); absent, or anything else, is Simple. */
+  mode?: string;
   /** Made by the setup checklist for an install or sign-in terminal (in the home folder), not by the user for
    *  their work (#313). Absent on every other task. */
   setup?: boolean;
@@ -143,6 +145,19 @@ export const taskOfAgent = (tasks: readonly Task[], name: string): Task | undefi
 /** The task's agents that still exist, most urgent first. */
 export function taskAgents(task: Task, agents: readonly AgentView[]): AgentView[] {
   return sortAgents(agents.filter((a) => task.agents.includes(a.name)));
+}
+
+/** Whether a task works as a team (Eddie, 2026-12-08: a lightweight mode as before, and a team mode). Team: a lead
+ *  (tag, Make Lead, the task opens on it, its sidebar line folds), the team bar, the drawer for the others, reports
+ *  back and the lead told at start. Simple, the default and what a task with no mode recorded is: Shifu as before
+ *  0.4.17. The CLI and the backend ask the same question in `src/taskmode.rs`. */
+export const isTeam = (task: Pick<Task, "mode">): boolean => task.mode === "team";
+
+/** Opening a Simple task as before the lead (#355): keep the active conversation if it works, else the first one
+ *  working in sidebar order. */
+export function runningMember(task: Task, agents: readonly AgentView[], active: string | null, order?: readonly string[]): AgentView | undefined {
+  const running = taskAgents(task, agents).filter((agent) => agent.status === "running");
+  return running.find((agent) => agent.name === active) ?? inDraggedOrder(running, order)[0];
 }
 
 /** A dragged order wins; conversations it does not name yet follow in the status-first default. */

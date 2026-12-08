@@ -460,6 +460,9 @@ struct TaskEntry {
     project: String,
     #[serde(default)]
     agents: Vec<String>,
+    /// Simple unless `"team"` (taskmode.rs): only a Team task has a lead to tell about.
+    #[serde(default, deserialize_with = "crate::taskmode::loose")]
+    mode: Option<String>,
 }
 
 /// The task this conversation belongs to (the app's `tasks.json`) and what to do with the task's goal file
@@ -471,7 +474,11 @@ fn task_note(home: &std::path::Path, name: &str) -> Res<Option<String>> {
     let Some(task) = list.tasks.into_iter().find(|t| t.agents.iter().any(|a| a == name)) else {
         return Ok(None);
     };
-    let lead = lead_note(home, name, &task.agents, list.agent_order.get(&task.id).map(Vec::as_slice).unwrap_or_default());
+    let lead = if crate::taskmode::is_team_task(home, task.mode.as_deref(), &task.project) {
+        lead_note(home, name, &task.agents, list.agent_order.get(&task.id).map(Vec::as_slice).unwrap_or_default())
+    } else {
+        String::new()
+    };
     // Resident roles take their purpose from the instructions in their own folder.
     let project = std::path::Path::new(&task.project);
     if project == home.join("pm") || project == home.join("daily") || project.parent() == Some(home.join("bots").as_path()) {
@@ -515,6 +522,9 @@ fn other_lead(home: &std::path::Path, name: &str) -> Option<String> {
     let text = crate::app_session::read_optional_text(&home.join("tasks.json")).ok()??;
     let list: TaskList = serde_json::from_str(&text).ok()?;
     let task = list.tasks.iter().find(|t| t.agents.iter().any(|a| a == name))?;
+    if !crate::taskmode::is_team_task(home, task.mode.as_deref(), &task.project) {
+        return None;
+    }
     let exists = |member: &str| member == name || home.join("agents").join(format!("{member}.json")).is_file();
     let agents: Vec<&str> = task.agents.iter().map(String::as_str).filter(|m| exists(m)).collect();
     let order: Vec<&str> = list.agent_order.get(&task.id).into_iter().flatten().map(String::as_str).collect();
@@ -635,7 +645,7 @@ mod tests {
         for member in ["claude-a", "codex-b", "kimi-c"] {
             std::fs::write(home.join("agents").join(format!("{member}.json")), "{}").unwrap();
         }
-        let tasks = |order: &str| format!(r#"{{"tasks":[{{"id":"t-1","name":"大任务","project":"/w","agents":["gone","claude-a","codex-b","kimi-c"]}},
+        let tasks = |order: &str| format!(r#"{{"tasks":[{{"id":"t-1","name":"大任务","project":"/w","mode":"team","agents":["gone","claude-a","codex-b","kimi-c"]}},
             {{"id":"t-2","name":"小任务","project":"/w","agents":["solo"]}}]{order}}}"#);
         std::fs::write(home.join("tasks.json"), tasks("")).unwrap();
         // Without a dragged order the first that still exists leads; "gone" has no record.
@@ -653,6 +663,13 @@ mod tests {
         // Whom a newly started conversation's lead is: told that it joined (`tell_lead_joined`); none for the lead.
         assert_eq!(other_lead(&home, "codex-b").as_deref(), Some("kimi-c"));
         assert_eq!((other_lead(&home, "kimi-c"), other_lead(&home, "solo")), (None, None));
+        // The Project Manager's task is Simple even if the file says team: no lead note, no lead told.
+        let pm = tasks("").replace(r#""project":"/w","mode":"team""#, &format!(r#""project":"{}","mode":"team""#, home.join("pm").display()));
+        std::fs::write(home.join("tasks.json"), &pm).unwrap();
+        let in_pm = task_note(&home, "codex-b").unwrap().unwrap_or_default();
+        assert!(!in_pm.contains("组长"), "{in_pm}");
+        assert_eq!(other_lead(&home, "codex-b"), None);
+        std::fs::write(home.join("tasks.json"), tasks(r#","agent_order":{"t-1":["kimi-c"]}"#)).unwrap();
         // The lead's note is queued under an id the inbox takes, whatever the joining conversation is called;
         // a lead that is busy is not offered one.
         let mut lead = agent(Status::Idle);
@@ -670,6 +687,12 @@ mod tests {
         std::fs::create_dir_all(home.join("goals").join("t-1.md")).unwrap();
         let unreadable = task_note(&home, "codex-b").unwrap().unwrap();
         assert!(unreadable.contains("暂时无法读取") && unreadable.contains("组长是 `kimi-c`") && unreadable.ends_with("检查过的工作。"), "{unreadable}");
+        // A Simple task (no mode recorded, as every task before Team mode existed) has no lead: none is named at
+        // start, and no lead is told when a conversation joins.
+        std::fs::write(home.join("tasks.json"), tasks("").replace(r#""mode":"team","#, "")).unwrap();
+        let simple = task_note(&home, "codex-b").unwrap().unwrap();
+        assert!(!simple.contains("组长") && simple.ends_with("检查过的工作。"), "{simple}");
+        assert_eq!(other_lead(&home, "codex-b"), None);
         let _ = std::fs::remove_dir_all(&home);
     }
 

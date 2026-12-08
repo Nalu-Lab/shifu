@@ -1565,6 +1565,94 @@ body.fullscreen.side-hidden .team-bar {
   animation-play-state: paused !important;
 }
 
+/* ---------- Team mode and its lead (teamintro.ts): a quiet card in the bottom-right notices ---------- */
+
+.lead-card {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  width: 340px;
+  max-width: calc(100vw - 32px);
+  max-height: min(360px, calc(100vh - 120px));
+  padding: 12px 14px;
+  border: 0.5px solid var(--line-strong);
+  border-radius: var(--radius);
+  background: var(--bg-pop);
+  box-shadow: 0 6px 24px var(--shadow);
+}
+
+.lead-card-title {
+  font-weight: 600;
+}
+
+.lead-card-sub {
+  margin: 0;
+  color: var(--text-2);
+  font-size: 12px;
+}
+
+.lead-card-rows {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-height: 0;
+  overflow-y: auto;
+}
+
+.lead-card-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.lead-card-task {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.lead-card-pick {
+  flex: none;
+  max-width: 190px;
+}
+
+.lead-card .lead-card-select {
+  padding: 3px 24px 3px 8px;
+  font-size: 12px;
+}
+
+.lead-card-foot {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+}
+
+.lead-card-note,
+.lead-card-all {
+  color: var(--text-2);
+  font-size: 12px;
+}
+
+.lead-card-all,
+.team-intro-row .lead-card-task {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+/* The pop-up's rows: the task's name gets the room and wraps when long; the lead picker keeps a fixed width and
+   cuts its own text instead. */
+.team-intro-row .lead-card-task {
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+
+.team-intro-row .lead-card-pick {
+  flex: 0 0 136px;
+}
+
 /* ---------- in-app update card (update.ts) ---------- */
 
 .update-card {
@@ -3501,6 +3589,13 @@ body.fullscreen.side-hidden .team-bar {
   font-size: 12px;
 }
 
+/* The lead step's one line under its title (onboarding.ts leadStepNote). */
+.guide-step-note {
+  display: block;
+  margin-top: 2px;
+  color: var(--text-2);
+}
+
 .guide-body {
   display: flex;
   flex-direction: column;
@@ -3593,6 +3688,42 @@ body.fullscreen.side-hidden .team-bar {
 .guide-chip[aria-checked="true"] {
   border-color: var(--text-2);
   background: var(--bg-active);
+}
+
+/* The two modes on the first screen (onboarding.ts guideModes): a name and its one line each. */
+.guide-modes {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 8px;
+}
+
+.guide-mode {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 2px;
+  padding: 8px 10px;
+  border: 0.5px solid var(--line-strong);
+  border-radius: var(--radius);
+  background: transparent;
+  color: var(--text);
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+
+.guide-mode[aria-checked="true"] {
+  border-color: var(--text-2);
+  background: var(--bg-active);
+}
+
+.guide-mode-name {
+  font-weight: 600;
+}
+
+.guide-mode-line {
+  color: var(--text-2);
+  font-size: 12px;
 }
 
 .guide-tag {

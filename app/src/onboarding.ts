@@ -1,6 +1,6 @@
 /** The first-run guide (docs/ONBOARDING.md): one screen shown on first open, while there are no tasks and it was
- *  neither finished nor skipped. Scan, show what was found, tick, go: the agents found on this Mac (one is the
- *  default), the projects found in the usual code folders (the newest one ticked), one 权限 toggle, and 开始, which
+ *  neither finished nor skipped. Scan, show what was found, tick, go: the agents found on this Mac (the one picked
+ *  is the lead: each task starts with it, so it is first in the task and the others report to it), the projects found in the usual code folders (the newest one ticked), one 权限 toggle, and 开始, which
  *  creates a task per ticked project with the default agent and opens the first. Nothing is saved on 跳过 except
  *  that the guide was seen; 权限 and the default agent are saved on 开始 only. Words are kept to a minimum: one lead
  *  line says what 开始 does, an empty project list says what to do next, and a greyed 开始 says why. */
@@ -109,6 +109,24 @@ export const guideLead = (): string =>
     "Shifu runs coding agents in your projects. Start opens the ticked project with the chosen agent; each agent's own settings decide when it asks you. You can change all of this later.",
   );
 
+/** The two modes (tasks.ts `isTeam`), each with one plain line. Simple is preselected: Shifu as before. */
+export type GuideMode = "simple" | "team";
+export const guideModes = (): { mode: GuideMode; name: string; line: string }[] => [
+  { mode: "simple", name: tr("简单", "Simple"), line: tr("每个对话各管各的，开成标签页，和以前一样。", "Each conversation on its own, in its own tab, as before.") },
+  { mode: "team", name: tr("团队", "Team"), line: tr("一个组长，其他对话向它汇报，做完的事自动汇报回来。", "One lead; the others report to it, and finished work comes back by itself.") },
+];
+
+/** The agent step's title: in Team mode the agent picked here leads every task 开始 makes (it is each task's first
+ *  conversation, and the first in a task's order leads it, #355), and a line says so. It is also the default agent
+ *  for new tasks. */
+export const agentStepTitle = (mode: GuideMode): string => (mode === "team" ? leadStepTitle() : "Agent");
+export const leadStepTitle = (): string => tr("组长", "Lead");
+export const leadStepNote = (): string =>
+  tr("每个任务从它开始：其他对话向它汇报，打开任务时先到它。", "Each task starts with it: the other conversations report to it, and the task opens on it.");
+
+/** Saves whether new tasks start in Team mode (settings.json `task_mode`), before 开始 makes them. */
+export type SaveMode = (team: boolean) => Promise<void>;
+
 /** Creates one task per folder with `kind`, in order, and opens the first. Resolves with how many were made. */
 export type CreateTasks = (projects: string[], kind: string) => Promise<number>;
 
@@ -130,7 +148,7 @@ function btn(text: string, className: string, onClick: () => void): HTMLButtonEl
 export const WELCOME_GUIDE = "welcome-guide";
 
 /** Puts the guide over the window. Finishing or skipping saves `guide_done`, so it does not come back. */
-export function showGuide(createTasks: CreateTasks): void {
+export function showGuide(createTasks: CreateTasks, saveMode: SaveMode): void {
   const overlay = el("div", `guide ${WELCOME_GUIDE}`);
   const card = el("div", "guide-card guide-scan");
   card.setAttribute("role", "dialog");
@@ -138,6 +156,7 @@ export function showGuide(createTasks: CreateTasks): void {
   overlay.append(card);
 
   let kind: string | null = null;
+  let mode: GuideMode = "simple";
   let found: FoundProject[] = [];
   const ticked = new Set<string>();
   let touched = false;
@@ -183,6 +202,7 @@ export function showGuide(createTasks: CreateTasks): void {
     } else {
       const chips = el("div", "guide-chips");
       chips.setAttribute("role", "radiogroup");
+      chips.setAttribute("aria-label", agentStepTitle(mode));
       for (const spec of agents) {
         const chip = btn("", "guide-chip", () => {
           kind = spec.kind;
@@ -307,6 +327,8 @@ export function showGuide(createTasks: CreateTasks): void {
       // The toggle is the answer to the first-run permission question, so it is not asked again.
       if (permKnown) await permissionsSet((permBox.checked ? "bypass" : "own") as Permissions);
       setDefaultKind(chosen);
+      // The tasks 开始 makes start in the chosen mode, and so do later ones.
+      await saveMode(mode === "team");
       if ((await createTasks(projects, chosen)) > 0) close();
       else {
         busy = false;
@@ -331,10 +353,33 @@ export function showGuide(createTasks: CreateTasks): void {
   const foot = el("div", "guide-foot");
   foot.append(why, skip, start);
 
+  // Mode: Simple or Team, each with its line. Team turns the agent step into the lead's.
+  const modeBox = el("div", "guide-modes");
+  modeBox.setAttribute("role", "radiogroup");
+  modeBox.setAttribute("aria-label", tr("模式", "Mode"));
+  const leadStep = el("div", "guide-step-title guide-lead-step");
+  const paintMode = () => {
+    modeBox.replaceChildren(...guideModes().map((m) => {
+      const choice = btn("", "guide-mode", () => {
+        mode = m.mode;
+        paintMode();
+        paintAgents();
+      });
+      choice.setAttribute("role", "radio");
+      choice.setAttribute("aria-checked", String(m.mode === mode));
+      choice.append(el("span", "guide-mode-name", m.name), el("span", "guide-mode-line", m.line));
+      return choice;
+    }));
+    leadStep.replaceChildren(agentStepTitle(mode));
+    if (mode === "team") leadStep.append(el("span", "guide-step-note", leadStepNote()));
+  };
+  paintMode();
   card.append(
     el("h1", "guide-title", tr("开始使用 Shifu", "Welcome to Shifu")),
     el("p", "guide-lead", guideLead()),
-    el("div", "guide-step-title", "Agent"),
+    el("div", "guide-step-title", tr("模式", "Mode")),
+    modeBox,
+    leadStep,
     agentBox,
     el("div", "guide-step-title", tr("项目", "Projects")),
     projectList,

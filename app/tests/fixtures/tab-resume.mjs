@@ -23,7 +23,8 @@ async function appServer() {
 
 const agentView = (name, title, exited = false) => ({ name, kind: "claude", cwd: "/w/mine", dir_name: "w", branch: null, title,
   status: exited ? "exited" : "running", status_since: 1, last_message: null, exited });
-const task = (id, name, created, agents) => ({ id, project: "/w/mine", name, auto_name: false, created_at: created, agents });
+/** Team tasks (`isTeam`): these scenes are about the lead, the team bar and the drawer, as on main before Simple. */
+const task = (id, name, created, agents) => ({ id, project: "/w/mine", name, auto_name: false, created_at: created, agents, mode: "team" });
 const clis = { agents: [{ kind: "claude", name: "Claude", path: "/bin/claude", install_url: "https://example.com" }], tmux: "/bin/tmux", shell_read: true };
 
 /** A layout as a returning user has it: every conversation of a task of several in one group, the last in front (as opening them all used to leave it).

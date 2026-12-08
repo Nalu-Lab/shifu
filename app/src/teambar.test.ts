@@ -9,7 +9,7 @@ setChinese(false);
 function agent(name: string, status: Status, title: string, mark?: Mark): AgentView {
   return { name, kind: "claude", cwd: "/w", dir_name: "w", branch: null, title, status, status_since: 100, last_message: null, exited: status === "exited", mark };
 }
-const task: Task = { id: "t", project: "/w", name: "t", auto_name: false, created_at: 1, agents: ["a", "b", "c"] };
+const task: Task = { id: "t", project: "/w", name: "t", auto_name: false, created_at: 1, agents: ["a", "b", "c"], mode: "team" };
 const agents = [agent("a", "running", "Plan"), agent("b", "needs_approval", "Review"), agent("c", "idle", "Docs")];
 
 describe("teamChips", () => {
@@ -38,5 +38,10 @@ describe("teamChips", () => {
   it("has no bar for a task of one conversation, or one whose others are gone", () => {
     expect(teamChips({ ...task, agents: ["a"] }, agents, undefined, [], 160)).toBeNull();
     expect(teamChips(task, [agents[0]], undefined, [], 160)).toBeNull();
+  });
+
+  it("has no bar for a Simple task: no mode recorded, as every task before Team mode existed", () => {
+    expect(teamChips({ ...task, mode: undefined }, agents, ["c"], [], 160)).toBeNull();
+    expect(teamChips({ ...task, mode: "simple" }, agents, ["c"], [], 160)).toBeNull();
   });
 });

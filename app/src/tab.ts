@@ -7,7 +7,7 @@ import { type MenuItem, showMenu } from "./menu";
 import { specOf } from "./models";
 import { pinItem, unreadItem } from "./marks";
 import { findAgent, getAgentOrder, getAgents, getTasks, receiveAgents, reportError, subscribe } from "./store";
-import { taskAgents, taskLead, taskOfAgent } from "./tasks";
+import { isTeam, taskAgents, taskLead, taskOfAgent } from "./tasks";
 
 /** What ending does, said the same way here and in the sidebar. */
 export const ENDS = (): string => tr("5 秒后结束并移除，期间可撤销", "Ends and removes it in 5s; you can undo until then");
@@ -45,6 +45,8 @@ export function leadsTeam(name: string): boolean {
 /** "Make Lead" when `name` shares its task and is not its lead. */
 function leadItem(name: string, makeLead: (() => void) | undefined): MenuItem[] {
   const task = makeLead && taskOfAgent(getTasks(), name);
+  // A Simple task has no lead (`isTeam`).
+  if (task && !isTeam(task)) return [];
   if (!task || taskAgents(task, getAgents()).length < 2) return [];
   if (taskLead(task, getAgents(), getAgentOrder()[task.id])?.name === name) return [];
   return [{ label: tr("设为组长", "Make Lead"), hint: tr("其他对话向它汇报；能收消息的 Claude、Codex 对话会收到通知", "The others report to it; Claude and Codex conversations that can take a message are told"), run: makeLead! }];
