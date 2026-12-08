@@ -2,7 +2,7 @@ import { createCloseButton, DefaultTab } from "dockview";
 import { tr } from "./i18n";
 import type { ITabRenderer, TabPartInitParameters } from "dockview";
 import { agentRename, agentsList } from "./api";
-import { type AgentView, agentLabel, displayKey, needsYou, STARTUP_CHECK_SECS, statusHint, statusLabel } from "./format";
+import { type AgentView, agentLabel, displayKey, needsYou, STARTUP_CHECK_SECS, statusHint, statusLabel, statusLine } from "./format";
 import { type MenuItem, showMenu } from "./menu";
 import { specOf } from "./models";
 import { pinItem, unreadItem } from "./marks";
@@ -141,7 +141,9 @@ export class AgentTab implements ITabRenderer {
       // The session name stays reachable for anyone who needs it (`shifu attach`, logs).
       const hint = statusHint(status);
       const who = lead ? `${name}${tr("（组长）", " (lead)")}` : name;
-      this.element.title = hint ? `${who}\n${statusLabel(status)}${tr("：", ": ")}${hint}` : who;
+      // Its state and for how long, as its chip said it (#386); worked out again when the pointer comes onto it.
+      const line = agent ? statusLine(agent, Math.floor(Date.now() / 1000)) : statusLabel(status);
+      this.element.title = `${who}\n${line}${hint ? `${tr("：", ": ")}${hint}` : ""}`;
       // What a screen reader says on the focusable tab: its name, whether it leads, and its state, as the chip said.
       // dockview names it once from the panel title (the session name), which never changes after.
       this.element.closest(".dv-tab")?.setAttribute("aria-label",
@@ -152,6 +154,7 @@ export class AgentTab implements ITabRenderer {
     };
     this.unsubscribe = subscribe(paint);
     paint();
+    this.element.addEventListener("pointerenter", paint);
     // Once dockview has put the tab in its header, so the header's name is set too.
     requestAnimationFrame(() => {
       if (this.unsubscribe) paint();

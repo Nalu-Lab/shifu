@@ -896,6 +896,8 @@ async function main() {
     // the keyboard only while the arrow keys move along the tabs, which choose nothing.
     tabChosen: (name) => {
       beginNav();
+      // Chosen without a press in the dock (an assistive technology's click): the drawer over it goes all the same.
+      drawer.close(false);
       // A click alone (an assistive technology's) does not bring a tab forward in dockview: it is brought here, and
       // what it waits for counts as opened only once it is in front.
       workspace.open(name);
