@@ -102,6 +102,8 @@ async function start(browser, server, state) {
         case "goals_get": return { files: [], agents: {} };
         case "task_goals_get": return {};
         case "search_conversations": case "bot_list": case "models_list": return [];
+        // The memory meter reads warn from this every few seconds: an answer with nothing to warn about.
+        case "resources_get": return { agents: [], shifu: { app: 0, web: 0, tmux: 0, cpu: 0 }, strays: [], host_total: 16e9, host_used_percent: 40, pressure: 1, swap_used: 0, swap_total: 0, warn: false };
         default: return null;
       }
     };
@@ -532,4 +534,34 @@ scene("choosing a tab counts as opening it: what it waits for leaves Waiting for
   await tab(page, "Review release PR").click();
   await frontIs(page, "Review release PR");
   await expect.poll(() => waitingRow.count()).toBe(0);
+});
+
+scene("a Simple task's tabs are plain, as before 0.4.17: no lead mark, no bold, no peek; a Team task's tabs still have them", async (open) => {
+  const layouts = { "t-release": tabsLayout(["claude-r", "qwen-r", "kimi-r", "codex-r"]) };
+  const simple = state();
+  simple.file.tasks = simple.file.tasks.map(({ mode, ...t }) => t);
+  const page = await open({ ...simple, layouts });
+  await frontIs(page, "Release plan");
+  await expect.poll(() => tabTitles(page)).toEqual(["Release plan", "Smoke tests", "Changelog", "Review release PR"]);
+  await page.waitForTimeout(300);
+  expect(await leadTab(page)).toEqual([]);
+  expect(await page.locator(".agent-tab.needs-you").count()).toBe(0);
+  expect(await page.locator(".agent-tab[title*='(lead)']").count()).toBe(0);
+  await expect.poll(() => tab(page, "Release plan").getAttribute("aria-label")).toBe("Release plan, Running");
+  // Its dot still says it waits on the person.
+  expect(await tab(page, "Review release PR").locator(".dot").getAttribute("class")).toContain("s-needs_approval");
+  expect(await page.locator(".team-bar").isVisible()).toBe(false);
+  await tab(page, "Review release PR").hover();
+  await page.waitForTimeout(700);
+  expect(await page.locator(".team-peek").count()).toBe(0);
+  expect(await page.evaluate("window.__state.peeks ?? 0")).toBe(0);
+  await shot(page, "9e-simple-tabs");
+
+  // The same tabs in a Team task: the lead's mark, the bold of one that waits, and its peek.
+  const team = await open({ ...state(), layouts });
+  await frontIs(team, "Release plan");
+  await expect.poll(() => leadTab(team)).toEqual(["Release plan"]);
+  expect(await team.locator(".agent-tab.needs-you .dv-default-tab-content").allTextContents()).toContain("Review release PR");
+  await tab(team, "Review release PR").hover();
+  await expect.poll(() => team.locator(".team-peek .team-peek-name").textContent()).toBe("Review release PR");
 });

@@ -248,7 +248,10 @@ scene("a task with no mode recorded is Simple: no fold, lead, team bar or drawer
   await expect.poll(() => page.evaluate("window.__state.file.tasks.find((t) => t.id === 't-release').mode")).toBe("team");
   // Team now: the stored lead leads again, its tag and the team bar are back. The task folds to one line, as a
   // Team task does; clicking it unfolds it, the lead first.
-  await expect.poll(() => page.locator(".team-chip").count(), { timeout: 5000 }).toBe(4);
+  // Every conversation has a tab, so the bar lists none of them (#386) and the stored lead's tab carries the mark.
+  await expect.poll(() => page.locator(".team-reports").isVisible(), { timeout: 5000 }).toBe(true);
+  expect(await page.locator(".team-chip").count()).toBe(0);
+  await expect.poll(() => page.locator(".dv-tab .agent-tab.lead .dv-default-tab-content").allTextContents()).toEqual(["Changelog"]);
   await expect.poll(() => taskEl(page, "t-release").locator(".task-fold").isVisible(), { timeout: 5000 }).toBe(true);
   await taskEl(page, "t-release").locator(".task-row").click();
   await expect.poll(() => rows.first().getAttribute("data-agent", { timeout: 1000 }).catch(() => null), { timeout: 5000 }).toBe("kimi-r");

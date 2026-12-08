@@ -100,6 +100,8 @@ async function start(browser, server, state) {
         case "goals_get": return { files: [], agents: {} };
         case "task_goals_get": return {};
         case "search_conversations": case "bot_list": case "models_list": return [];
+        // The memory meter reads warn from this every few seconds: an answer with nothing to warn about.
+        case "resources_get": return { agents: [], shifu: { app: 0, web: 0, tmux: 0, cpu: 0 }, strays: [], host_total: 16e9, host_used_percent: 40, pressure: 1, swap_used: 0, swap_total: 0, warn: false };
         default: return null;
       }
     };

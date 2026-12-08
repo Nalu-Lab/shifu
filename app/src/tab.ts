@@ -25,7 +25,8 @@ export interface AgentMenuHooks {
  *  lists rather than changing them): every open tab asks on every store change. */
 let leads: { tasks: unknown; agents: unknown; orders: unknown; names: Set<string> } | null = null;
 
-/** Whether `name` leads a task of several conversations: its tab says so (#386), as its sidebar row does. */
+/** Whether `name` leads a Team task of several conversations: its tab says so (#386), as its sidebar row does. A
+ *  Simple task has no lead (`isTeam`). */
 export function leadsTeam(name: string): boolean {
   const tasks = getTasks();
   const agents = getAgents();
@@ -33,7 +34,7 @@ export function leadsTeam(name: string): boolean {
   if (leads?.tasks !== tasks || leads.agents !== agents || leads.orders !== orders) {
     const names = new Set<string>();
     for (const task of tasks) {
-      if (taskAgents(task, agents).length < 2) continue;
+      if (!isTeam(task) || taskAgents(task, agents).length < 2) continue;
       const lead = taskLead(task, agents, orders[task.id]);
       if (lead) names.add(lead.name);
     }
@@ -137,7 +138,11 @@ export class AgentTab implements ITabRenderer {
       // as they did on its chip. The mark is drawn from an attribute so the tab's text stays its name.
       const lead = !!agent && leadsTeam(name);
       this.element.classList.toggle("lead", lead);
-      this.element.classList.toggle("needs-you", !!agent && needsYou(agent));
+      // In bold as the team bar's chip was: a Simple task has no team bar, and its tab is plain as before 0.4.17
+      // (its dot still shows the state).
+      const task = agent && taskOfAgent(getTasks(), name);
+      const team = !!task && isTeam(task);
+      this.element.classList.toggle("needs-you", team && needsYou(agent));
       if (lead) this.title.dataset.lead = tr("组长", "Lead");
       else delete this.title.dataset.lead;
       // The session name stays reachable for anyone who needs it (`shifu attach`, logs).
