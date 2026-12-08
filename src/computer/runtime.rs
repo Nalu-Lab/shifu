@@ -230,8 +230,8 @@ fn connect(request: &Value) -> Result<Option<UnixStream>, String> {
 }
 
 /// Replaces a relay started by an older Shifu, which would not check the stop switch, keep the record or check
-/// grants: it does not answer `relayInfo` itself, or answers without `grants`, so it is stopped and the next request
-/// starts a current one.
+/// grants: it does not answer `relayInfo` itself, or answers without `grants` (or `actionControl`), so it is stopped
+/// and the next request starts a current one.
 pub fn ensure_current_relay() -> Result<(), String> {
     let socket = home()?.join("bridge.sock");
     let Ok(mut stream) = UnixStream::connect(&socket) else { return Ok(()) };
@@ -246,9 +246,12 @@ pub fn ensure_current_relay() -> Result<(), String> {
 }
 
 /// Whether a relay's `relayInfo` answer is one this CLI keeps: the same protocol, and grants checked (a relay from
-/// before them answers the same protocol without `grants`, and would pass every request on).
+/// before them answers the same protocol without `grants`, and would pass every request on), and `control.json`'s
+/// path sent with every action (one from before `actionControl` sends it with a few, so the agent cursor would show
+/// for those only).
 fn relay_is_current(info: &Value) -> bool {
     info["result"]["relay"].as_u64() == Some(super::record::RELAY_PROTOCOL) && info["result"]["grants"] == true
+        && info["result"]["actionControl"] == true
 }
 
 /// Saves the response's screenshot for the caller. False when there was one and it could not be saved: the caller
@@ -540,8 +543,10 @@ mod tests {
 
     #[test]
     fn a_relay_that_checks_no_grant_is_replaced() {
-        assert!(relay_is_current(&json!({"ok":true,"result":{"relay":1,"grants":true,"helperCurrent":true}})));
-        assert!(!relay_is_current(&json!({"ok":true,"result":{"relay":1,"helperCurrent":true}})), "a relay from before grants");
+        assert!(relay_is_current(&json!({"ok":true,"result":{"relay":1,"grants":true,"actionControl":true,"helperCurrent":true}})));
+        assert!(!relay_is_current(&json!({"ok":true,"result":{"relay":1,"actionControl":true,"helperCurrent":true}})), "a relay from before grants");
+        assert!(!relay_is_current(&json!({"ok":true,"result":{"relay":1,"grants":true,"helperCurrent":true}})),
+            "a relay that sends control.json's path with a few actions only");
         assert!(!relay_is_current(&json!({"ok":false,"error":{"code":"unknown_method"}})), "one from before relayInfo");
         // This relay's own answer is kept.
         let dir = std::env::temp_dir().join(format!("shifu-relayinfo-{}", std::process::id()));

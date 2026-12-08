@@ -260,6 +260,8 @@ final class Provider {
     private var snapshots: [String: Snapshot] = [:]
     /// The fresh tree the current action is delivered on (`currentSnapshot`), for the recorded point.
     private var deliverySnapshot: Snapshot?
+    /// Where the current drag releases the button, as `drag` resolved it, for the agent cursor.
+    private var dropPoint: CGPoint?
     private var snapshotEntries: [CachedSnapshotEntry] = []
     private var captures = CaptureStore()
     /// The stacking order of the last snapshot each caller was shown, per window. Silent refreshes before an action
@@ -387,13 +389,13 @@ final class Provider {
         case "zoom":
             return try zoom(params: params)
         case "click":
-            return try actionResult(params: params) { try click(params: params) }
+            return try actionResult(params: params, cursor: .elementOrPoint, burst: true) { try click(params: params) }
         case "performSecondaryAction":
-            return try actionResult(params: params) { try performSecondaryAction(params: params) }
+            return try actionResult(params: params, cursor: .element) { try performSecondaryAction(params: params) }
         case "setValue":
-            return try actionResult(params: params) { try setValue(params: params) }
+            return try actionResult(params: params, cursor: .element) { try setValue(params: params) }
         case "typeText":
-            return try actionResult(params: params) { try typeText(params: params) }
+            return try actionResult(params: params, cursor: .element) { try typeText(params: params) }
         case "pressKey":
             return try actionResult(params: params) { try pressKey(params: params) }
         case "hotkey":
@@ -401,15 +403,17 @@ final class Provider {
         case "pasteText":
             return try actionResult(params: params) { try pasteText(params: params) }
         case "scroll":
-            return try actionResult(params: params) { try scroll(params: params) }
+            return try actionResult(params: params, cursor: .elementOrPoint) { try scroll(params: params) }
         case "drag":
-            return try actionResult(params: params) { try drag(params: params) }
+            return try actionResult(params: params, cursor: .drop) { try drag(params: params) }
         default:
             throw ProviderError.coded("invalid_argument", "unknown method '\(method)'")
         }
     }
 
-    private func actionResult(params: [String: JSONValue], action runAction: () throws -> [String: Any]) throws -> [String: Any] {
+    /// `cursor`: which of the action's arguments the agent cursor (when on) marks, the ones the action itself uses;
+    /// nil for an action with no point (keys, paste). `burst`: a spark burst too (a click), not only the ring.
+    private func actionResult(params: [String: JSONValue], cursor: CursorTarget? = nil, burst: Bool = false, action runAction: () throws -> [String: Any]) throws -> [String: Any] {
         let selectorBefore = try cachedSnapshot(params: params)
         // The snapshot the caller saw, for the reply's tree diff: with snapshotId, the one it named (looked up
         // before the action replaces it); otherwise the selector's entry, as before.
@@ -420,11 +424,19 @@ final class Provider {
         )
         var target = describeTarget(params: params, snapshot: visibleBefore)
         deliverySnapshot = nil
+        dropPoint = nil
+        // The agent cursor leaves the screen before any input is aimed, and comes back where this input landed.
+        agentCursor.inputWillStart()
         var action = try runAction()
         // The point is where the input went: from the fresh tree the action was delivered on, not the agent's last read
         // (the window can have moved in between).
         if let delivery = deliverySnapshot {
             target["point"] = targetPoint(params: params, snapshot: delivery)
+        }
+        // Only for a window on screen: an action on a minimized window or one on another Space has nothing to point
+        // at on the desktop the person is looking at.
+        if let cursor, let snapshot = deliverySnapshot ?? visibleBefore, snapshot.windowVisibility == .onScreen {
+            agentCursor.actionLanded(at: cursorPoint(cursor, params: params, snapshot: snapshot), click: burst, controlPath: controlPath(params))
         }
         if !target.isEmpty { action["target"] = target }
         // Observe the window that actually received input, even if the action reordered windows.
@@ -501,6 +513,19 @@ final class Provider {
             "x": Double(point.x), "y": Double(point.y),
             "display": jsonNullable(screenIndex(for: CGRect(origin: point, size: CGSize(width: 1, height: 1)))),
         ]
+    }
+
+    /// Where the agent cursor marks the action, from the arguments the action itself uses (the element before the
+    /// point, as click and scroll resolve them); for a drag, the drop point `drag` resolved (the record keeps its
+    /// start). Arguments an action ignores never move it.
+    private func cursorPoint(_ target: CursorTarget, params: [String: JSONValue], snapshot: Snapshot) -> CGPoint? {
+        if target == .drop { return dropPoint }
+        let (xKey, yKey): (String?, String?) = target == .elementOrPoint ? ("x", "y") : (nil, nil)
+        if let index = (try? optionalInteger(params, "elementIndex")) ?? nil {
+            return snapshot.elements[index].flatMap { center($0.localFrame, in: snapshot.windowBounds) }
+        }
+        guard let xKey, let yKey else { return nil }
+        return try? coordinatePoint(params: params, xKey: xKey, yKey: yKey, snapshot: snapshot)
     }
 
     private func observeActionResult(action: inout [String: Any], before: Snapshot?, diffBaseline: Snapshot?, params observationParams: [String: JSONValue]) throws -> [String: Any] {
@@ -1691,6 +1716,7 @@ final class Provider {
             start = try coordinatePoint(params: params, xKey: "fromX", yKey: "fromY", snapshot: snapshot)
             end = try coordinatePoint(params: params, xKey: "toX", yKey: "toY", snapshot: snapshot)
         }
+        dropPoint = end
         // Both ends must still match the capture before anything is sent, and again just before the button goes down
         // (inside the key-window scope, since its focus change can open a sheet); the destination is checked again
         // before the last move and before the release, since the drag itself can open a sheet or a drop target.
@@ -2167,7 +2193,7 @@ private func onScreenCaptureWindows() -> [CaptureWindow]? {
     guard let infos = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] else {
         return nil
     }
-    return infos.compactMap { info in
+    let windows: [CaptureWindow] = infos.compactMap { info in
         guard let pid = info[kCGWindowOwnerPID as String] as? pid_t,
               let number = info[kCGWindowNumber as String] as? NSNumber,
               let layer = info[kCGWindowLayer as String] as? Int,
@@ -2177,6 +2203,11 @@ private func onScreenCaptureWindows() -> [CaptureWindow]? {
         let alpha = (info[kCGWindowAlpha as String] as? NSNumber)?.doubleValue ?? 1
         return CaptureWindow(id: number.uint32Value, pid: pid, layer: layer, frame: bounds, alpha: alpha)
     }
+    // Agent cursors (this helper's and verified other relays' helpers') never cover anything.
+    let level = agentCursorLevel.rawValue
+    let candidates = Set(windows.filter { $0.layer == level }.map(\.pid))
+    guard !candidates.isEmpty else { return windows }
+    return AgentCursorWindows.removingCursorPanels(windows, helperPids: verifiedHelperPids(among: candidates), level: level)
 }
 
 /// Throws `stale_capture` unless the target window is where the capture showed it and nothing new lies over
@@ -2401,6 +2432,16 @@ private func stopSwitch(_ params: [String: JSONValue]) -> StopSwitch? {
     guard case let .object(control)? = params["stopControl"], let path = control["path"]?.string,
           let generation = control["generation"]?.number, generation >= 0 else { return nil }
     return StopSwitch(path: path, generation: UInt64(generation))
+}
+
+/// Which arguments of an action the agent cursor marks.
+private enum CursorTarget { case element, elementOrPoint, drop }
+
+/// The person's `control.json`, as the relay passes it with every action (`stopControl.path`); it also holds the
+/// agent cursor's setting (`overlay`).
+private func controlPath(_ params: [String: JSONValue]) -> String? {
+    guard case let .object(control)? = params["stopControl"] else { return nil }
+    return control["path"]?.string
 }
 
 private func stopped(_ error: Error) -> Error {

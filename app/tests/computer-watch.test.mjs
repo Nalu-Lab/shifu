@@ -177,7 +177,8 @@ const shots = process.env.SHIFU_SHOTS;
 const shot = async (page, name, clip) => { if (shots) await page.screenshot({ path: `${shots}/${name}.png`, ...(clip ? { clip } : {}) }); };
 const computer = (overrides = {}) => ({
   actions: record(800),
-  control: { v: 1, stopped: false, stoppedAt: null, stopGeneration: 0, overlay: true },
+  // No `overlay`: the agent cursor is off unless the person turned it on.
+  control: { v: 1, stopped: false, stoppedAt: null, stopGeneration: 0 },
   hotkey: { registered: true, error: null },
   ...overrides,
 });
@@ -230,7 +231,8 @@ for (const [tone, theme] of [["dark", undefined], ["light", LIGHT]]) {
     expect(await page.locator('.watch-approvals[data-slot="approvals"] .watch-approvals-empty').textContent()).toBe("No requests waiting for you");
     expect(await page.locator(".watch-approvals .watch-card").count()).toBe(0);
     expect(await page.locator(".watch-hotkey").textContent()).toBe("Press ⌃⌥⌘. in any app to stop computer use, even with Shifu in the background");
-    expect(await page.locator(".watch-switch").getAttribute("aria-checked")).toBe("true");
+    // The agent cursor is off: the switch file has no `overlay`.
+    expect(await page.locator(".watch-switch").getAttribute("aria-checked")).toBe("false");
     // Screenshots load as they come into view; a missing one says so.
     await expect.poll(() => page.locator(".watch-thumb.loaded").count(), { timeout: 5000 }).toBe(4);
     await expect.poll(() => page.locator(".watch-thumb.missing").count()).toBe(1);
@@ -325,10 +327,12 @@ scene("the switch writes overlay; a hotkey that could not be registered is said 
   await expect.poll(() => panel(page).isVisible()).toBe(true);
   expect(await page.locator(".watch-hotkey").textContent()).toBe("The ⌃⌥⌘. hotkey is unavailable: HotKey already registered; use the button above");
   expect(await page.locator(".watch-stop-keys").isVisible()).toBe(false);
+  // Off by default; the switch turns it on.
+  expect(await page.locator(".watch-switch").getAttribute("aria-checked")).toBe("false");
   await page.locator(".watch-switch").click();
-  await expect.poll(() => page.locator(".watch-switch").getAttribute("aria-checked")).toBe("false");
-  expect(await page.evaluate("window.__calls.computer_control_set")).toEqual([{ overlay: false }]);
-  expect(await page.evaluate("window.__state.computer.control")).toMatchObject({ overlay: false, stopped: false });
+  await expect.poll(() => page.locator(".watch-switch").getAttribute("aria-checked")).toBe("true");
+  expect(await page.evaluate("window.__calls.computer_control_set")).toEqual([{ overlay: true }]);
+  expect(await page.evaluate("window.__state.computer.control")).toMatchObject({ overlay: true, stopped: false });
   await shot(page, "watch-dark-7-hotkey-unavailable");
 });
 

@@ -84,7 +84,7 @@ fn background_only_stops_after_the_real_cli_sees_an_old_helper() {
             let request: serde_json::Value = serde_json::from_str(&line).unwrap();
             // The CLI first checks that it talks to a current relay (one that keeps the stop switch and record).
             if request["method"] == "relayInfo" {
-                writeln!(stream, "{}", serde_json::json!({"ok":true,"result":{"relay":1,"grants":true,"helperCurrent":true,"preparing":true}})).unwrap();
+                writeln!(stream, "{}", serde_json::json!({"ok":true,"result":{"relay":1,"grants":true,"actionControl":true,"helperCurrent":true,"preparing":true}})).unwrap();
                 continue;
             }
             assert_eq!(request["method"], "handshake", "an action was sent before capability negotiation");
@@ -151,7 +151,7 @@ fn a_relay_from_before_preparing_is_kept_and_a_refusal_is_recorded_once() {
             let request: serde_json::Value = serde_json::from_str(&line).unwrap();
             seen.push(request.clone());
             match request["method"].as_str().unwrap_or("") {
-                "relayInfo" => writeln!(stream, "{}", serde_json::json!({"ok":true,"result":{"relay":1,"grants":true,"helperCurrent":true}})).unwrap(),
+                "relayInfo" => writeln!(stream, "{}", serde_json::json!({"ok":true,"result":{"relay":1,"grants":true,"actionControl":true,"helperCurrent":true}})).unwrap(),
                 "handshake" => writeln!(stream, "{}", serde_json::json!({"ok":true,"result":{"supports":{"windows":{"offscreenDiscovery":true}}}})).unwrap(),
                 "typingState" => writeln!(stream, "{}", serde_json::json!({"ok":true,"result":{"pid":45,"typing":false}})).unwrap(),
                 // As that relay does with a request from before a Stop: refuses it, and records it itself.
