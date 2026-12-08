@@ -317,6 +317,14 @@ export const permissionsSet = (mode: Permissions) => invoke<void>("permissions_s
 /** Whether the first-run guide was finished or skipped (`guide_done` in settings.json). */
 export const guideDoneGet = () => invoke<boolean>("guide_done_get");
 export const guideDoneSet = () => invoke<void>("guide_done_set");
+/** Whether the "New: Team mode" pop-up was shown once after updating (`team_intro_seen` in settings.json). */
+export const teamIntroSeenGet = () => invoke<boolean>("team_intro_seen_get");
+export const teamIntroSeenSet = () => invoke<void>("team_intro_seen_set");
+/** Whether new tasks start in Team mode (`task_mode` in settings.json; Simple unless "team"). */
+export const teamDefaultGet = () => invoke<boolean>("team_default_get");
+export const teamDefaultSet = (team: boolean) => invoke<void>("team_default_set", { team });
+/** A task's Team mode switch. Turned on, its stored lead and the others are told who leads. */
+export const taskSetTeam = (task: string, team: boolean) => invoke<TaskFile>("task_set_team", { task, team });
 
 /** Whether the window is Chinese: the language chosen in Shifu → Language, else the Mac's; see i18n.ts. */
 export const uiChinese = () => invoke<boolean>("ui_chinese");

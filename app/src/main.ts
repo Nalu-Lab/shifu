@@ -12,7 +12,7 @@ import { applyStoredTheme } from "./theme";
 import { ProgressPage } from "./progress";
 import { progressReader } from "./progressrefresh";
 import { EndNotices } from "./endnotices";
-import { getClis, onClisChange, pickArgs, pickFor, refreshClis, refreshModels, setClis, usableKind } from "./models";
+import { getClis, onClisChange, pickArgs, pickFor, refreshClis, refreshModels, setClis, specOf, usableKind } from "./models";
 import {
   agentKill,
   agentResume,
@@ -59,6 +59,10 @@ import {
   taskMakeLead,
   taskSetQuietReports,
   guideDoneGet,
+  teamIntroSeenGet,
+  teamIntroSeenSet,
+  teamDefaultSet,
+  taskSetTeam,
   taskGoalsGet,
   taskSetCurrent,
   tasksLoad,
@@ -81,6 +85,7 @@ import { waitForVerdict } from "./jev";
 import { currentlyNeeding, nextNotices, type Notice, type Notified, staleNotices } from "./notify";
 import { closeNewPopover, currentDefaultKind, setDefaultKind, showAddAgentPopover, showNewTaskPopover } from "./newpopover";
 import { WELCOME_GUIDE, shouldShowGuide, showGuide } from "./onboarding";
+import { type TeamPlan, showLeadCard, showTeamIntro, teamIntroAtStart } from "./teamintro";
 import { ensurePermissionsChosen } from "./permissions";
 import { setRelaunch, showRelaunchBusy } from "./launchfailure";
 import { endSetupWait, setSetupTabOpener, setupReady, showSetupChecklist } from "./setupcheck";
@@ -122,7 +127,7 @@ import {
   setWindowFocused,
   subscribe,
 } from "./store";
-import { isOwnedDir, setupOnlyDirs, newTaskFolders, newTaskPreselect, ownershipKnown, leadOrder, ownTasks, taskLead, taskOfAgent } from "./tasks";
+import { isOwnedDir, isTeam, setupOnlyDirs, newTaskFolders, newTaskPreselect, ownershipKnown, leadOrder, ownTasks, runningMember, taskLead, taskOfAgent } from "./tasks";
 import { loadWaitingSeen, WAITING_SEEN_KEY } from "./waitingseen";
 
 const PINNED_TASKS_KEY = "shifu.pinnedTasks";
@@ -303,10 +308,12 @@ async function main() {
     if (!isLatestNav(nav)) return;
     const task = getCurrentTask();
     if (task?.id !== id || workspace.shown !== id) return;
-    // One window per task (#369): it opens on its lead; what another conversation waits for shows in the lead's
-    // window (the team bar's line). Opening is the user's own click, so an exited lead resumes below, as a click on
-    // its row would.
-    const door = taskLead(task, getAgents(), getAgentOrder()[id]);
+    // Team, one window per task (#369): it opens on its lead; what another conversation waits for shows in the
+    // lead's window (the team bar's line). Opening is the user's own click, so an exited lead resumes below, as a
+    // click on its row would. Simple, as before: the active conversation if it works, else the first one working.
+    const door = isTeam(task)
+      ? taskLead(task, getAgents(), getAgentOrder()[id])
+      : runningMember(task, getAgents(), workspace.activeAgent(), getAgentOrder()[id]);
     if (door && door.name !== workspace.activeAgent()) workspace.open(door.name);
     const opened = workspace.activeAgent();
     if (opened) openedByUser(opened);
@@ -641,6 +648,14 @@ async function main() {
     removeEmptyFolder: (project) => dropPickedFolder(project),
     killAgent: endAgent,
     makeLead,
+    chooseLead: (id) => leadCard(id),
+    setTeam: (id, team) => void taskSetTeam(id, team).then(syncTasks).then(() => {
+      // Simple has no drawer: a teammate open in it moves to a tab of its own, as Open as tab does.
+      const shown = drawer.showing;
+      if (team || !shown || taskOfAgent(getTasks(), shown)?.id !== id) return;
+      drawer.close(false);
+      workspace.open(shown);
+    }).catch(reportError),
     reorderProject: (paths) => void projectReorder(paths).then(syncTasks).catch(reportError),
     reorderTask: (project, ids) => void taskReorder(project, ids).then(syncTasks).catch(reportError),
     reorderAgents: (task, names) => void agentReorder(task, names).then(syncTasks).catch(reportError),
@@ -837,9 +852,48 @@ async function main() {
   }
   /** "Make Lead" on a tab or a sidebar row (#355): it moves to the top of its task's order, which is what leads. */
   function makeLead(name: string): void {
+    void setLead(name).catch(reportError);
+  }
+  /** `expected`: the task the person picked in ("Choose Lead…"); a conversation that has moved to another task since
+   *  is not made that task's lead. */
+  async function setLead(name: string, expected?: string): Promise<void> {
     const task = taskOfAgent(getTasks(), name);
     if (!task) return;
-    void taskMakeLead(task.id, leadOrder(task, getAgents(), getAgentOrder()[task.id], name)).then(syncTasks).catch(reportError);
+    if (expected !== undefined && task.id !== expected) throw new Error(tr("这个对话已经不在这个任务里了", "That conversation is no longer in this task"));
+    await taskMakeLead(task.id, leadOrder(task, getAgents(), getAgentOrder()[task.id], name));
+    await syncTasks();
+  }
+  const taskState = () => ({ tasks: getTasks(), agents: getAgents(), orders: getAgentOrder() });
+  /** The pop-up's tasks: the person's own. A pinned role's or resident bot's is always Simple (taskmode.rs) and its
+   *  row has no mode switch, so neither the list nor All tasks touches it. */
+  const introState = () => ({ ...taskState(), tasks: ownTasks(getTasks(), sidebar.ownedDirs()) });
+  const kindName = (kind: string) => specOf(kind)?.name ?? kind;
+  /** "Choose Lead…" on a Team task's menu (teamintro.ts), in the bottom-right notices. */
+  function leadCard(task: string): void {
+    showLeadCard(notices, { task, read: taskState, kindName, makeLead: (id, name) => setLead(name, id) });
+  }
+  /** "Turn On Team Mode" in the pop-up: a picked lead goes first in its task's order without telling anyone, then
+   *  Team goes on, which tells the lead and the others who leads (as Make Lead does). A task that is Team already
+   *  (turned on meanwhile, or before the card was reopened) gets a changed lead through Make Lead itself. */
+  async function turnOnTeam(plan: TeamPlan): Promise<void> {
+    if (plan.all) await teamDefaultSet(true);
+    for (const id of plan.tasks) {
+      const task = getTasks().find((t) => t.id === id);
+      // Deleted since the card read it: nothing to turn on.
+      if (!task) continue;
+      const lead = plan.leads[id];
+      if (isTeam(task)) {
+        if (lead) await setLead(lead, id);
+        continue;
+      }
+      if (lead) await agentReorder(id, leadOrder(task, getAgents(), getAgentOrder()[id], lead));
+      await taskSetTeam(id, true);
+    }
+    await syncTasks();
+  }
+  /** The "New: Team mode" pop-up (teamintro.ts): once after updating without focus, or from Shifu → Team Mode…. */
+  function teamIntro(focus = false): void {
+    showTeamIntro(notices, { read: introState, kindName, turnOn: turnOnTeam, focus });
   }
   const notices = document.createElement("div");
   notices.className = "undo-notices";
@@ -1005,8 +1059,10 @@ async function main() {
   };
   dockArea.addEventListener("pointerdown", leaveDrawer, true);
   dockArea.addEventListener("focusin", leaveDrawer, true);
-  /** Whether `name` opens in the drawer: a conversation of a task of several that is not its lead and has no tab. */
+  /** Whether `name` opens in the drawer: a conversation of a Team task of several that is not its lead and has no
+   *  tab. In a Simple task every conversation opens as a tab, as before. */
   function inDrawer(task: NonNullable<ReturnType<typeof getCurrentTask>>, name: string): boolean {
+    if (!isTeam(task)) return false;
     const present = task.agents.filter((member) => findAgent(member));
     const lead = taskLead(task, getAgents(), getAgentOrder()[task.id]);
     return present.length > 1 && present.includes(name) && lead?.name !== name && !workspace.api.getPanel(name);
@@ -1089,7 +1145,8 @@ async function main() {
   // While which folders are Shifu's own is not known, no task counts (`ownershipKnown`).
   const owned = sidebar.ownedDirs();
   const ownCount = ownershipKnown(owned) ? ownTasks(file.tasks, owned).length : 0;
-  if (shouldShowGuide(ownCount, guideDone)) showGuide(createTasks);
+  const guideShown = shouldShowGuide(ownCount, guideDone);
+  if (guideShown) showGuide(createTasks, teamDefaultSet);
   // Otherwise, while tmux or every agent CLI is missing, the setup checklist (the guide has it in step 1).
   else {
     const check = () => {
@@ -1101,6 +1158,16 @@ async function main() {
     const stopCheck = onClisChange(check);
     check();
   }
+  // Once after updating to the version with two modes: every task is Simple now, so the pop-up says what Team
+  // mode adds and offers it back (teamintro.ts). Saved as seen whether shown or not needed. A failed read shows
+  // nothing, as for the guide.
+  void teamIntroSeenGet().catch(() => true).then((seen) => {
+    // Any task counts here, a role's too: its conversations change mode as well.
+    const now = teamIntroAtStart(seen, guideShown, getTasks().filter((t) => !t.setup).length);
+    if (now === "none") return;
+    if (now === "show") teamIntro();
+    return teamIntroSeenSet();
+  }).catch(reportError);
 
   await watchAgents(
     receive => listen<AgentsSnapshot | AgentView[]>("agents", ({ payload }) => receive(asAgentsSnapshot(payload))),
@@ -1163,8 +1230,9 @@ async function main() {
     // Setup" is brought back first, so the guide in the page is the one on screen (#322).
     else if (payload === "welcome-guide") {
       endSetupWait();
-      if (!document.querySelector(`.${WELCOME_GUIDE}`)) showGuide(createTasks);
+      if (!document.querySelector(`.${WELCOME_GUIDE}`)) showGuide(createTasks, teamDefaultSet);
     }
+    else if (payload === "team-mode") teamIntro(true);
     else if (payload === "setup-check") {
       void refreshClis().catch(reportError);
       showSetupChecklist();

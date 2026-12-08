@@ -285,6 +285,10 @@ fn live(task_agents: &[String], records: &[Agent]) -> Vec<Agent> {
 /// queued message are told; the others learn it from `shifu status` or at their next start.
 pub fn lead_notes(file: &TaskFile, task_id: &str, lead: &str, records: &[Agent]) -> Vec<(Agent, String)> {
     let Some(task) = file.tasks.iter().find(|t| t.id == task_id) else { return Vec::new() };
+    // A Simple task has no lead to tell about (`shifu::taskmode`).
+    if !task.is_team() {
+        return Vec::new();
+    }
     let members = live(&task.agents, records);
     if members.len() < 2 || !members.iter().any(|a| a.name == lead) {
         return Vec::new();
@@ -305,6 +309,18 @@ pub fn lead_notes(file: &TaskFile, task_id: &str, lead: &str, records: &[Agent])
         };
         (agent, note)
     }).collect()
+}
+
+/// The task's lead by the same rule as everywhere (`shifu::bridge::task_lead`): the first in its stored order, else
+/// in the order they started, that still has a record. None for a task of one conversation.
+pub fn lead_of(file: &TaskFile, task_id: &str, records: &[Agent]) -> Option<String> {
+    let task = file.tasks.iter().find(|t| t.id == task_id)?;
+    let members: Vec<&str> = task.agents.iter().map(String::as_str).filter(|n| records.iter().any(|r| r.name == *n)).collect();
+    if members.len() < 2 {
+        return None;
+    }
+    let order: Vec<&str> = file.agent_order.get(task_id).into_iter().flatten().map(String::as_str).collect();
+    order.iter().chain(members.iter()).copied().find(|n| members.contains(n)).map(str::to_string)
 }
 
 /// Queues `lead_notes`. A note that cannot be queued is left out: the new order is already saved.
@@ -524,7 +540,7 @@ mod tests {
         let home = std::env::temp_dir().join(format!("shifu-taskgoals-save-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&home);
         let cfg = Config { home: home.clone(), socket: "s".into(), shifu_bin: "shifu".into(), user_statusline: None };
-        let task = crate::tasks::Task { id: "t-1".into(), project: "/w".into(), name: "求职".into(), auto_name: false, created_at: 0, agents: vec![], setup: false, quiet_reports: false };
+        let task = crate::tasks::Task { id: "t-1".into(), project: "/w".into(), name: "求职".into(), auto_name: false, created_at: 0, agents: vec![], setup: false, quiet_reports: false, mode: None };
         let file = TaskFile { tasks: vec![task], ..TaskFile::default() };
         let opened = "# 清单\n- [ ] 投十家\n";
         // The first save starts from no file at all.
@@ -584,7 +600,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&home);
         ensure_dir(&home).unwrap();
         let cfg = Config { home, socket: "goals-test".into(), shifu_bin: "shifu".into(), user_statusline: None };
-        let task = crate::tasks::Task { id: "t-1".into(), project: "/w".into(), name: "task".into(), auto_name: false, created_at: 0, agents: vec!["codex-test".into()], setup: false, quiet_reports: false };
+        let task = crate::tasks::Task { id: "t-1".into(), project: "/w".into(), name: "task".into(), auto_name: false, created_at: 0, agents: vec!["codex-test".into()], setup: false, quiet_reports: false, mode: None };
         (cfg, TaskFile { tasks: vec![task], ..TaskFile::default() })
     }
 
@@ -608,6 +624,13 @@ mod tests {
             records.push(a);
         }
         file.tasks[0].agents = vec!["codex-a".into(), "claude-b".into(), "kimi-c".into(), "codex-d".into(), "gone".into()];
+        // A Simple task (no mode recorded) has no lead: nobody is told.
+        assert!(lead_notes(&file, "t-1", "claude-b", &records).is_empty());
+        file.tasks[0].mode = Some("team".into());
+        // Turning Team on names the stored lead: the first of the stored order that is still there.
+        assert_eq!(lead_of(&file, "t-1", &records).as_deref(), Some("codex-a"));
+        file.agent_order.insert("t-1".into(), vec!["gone".into(), "kimi-c".into()]);
+        assert_eq!(lead_of(&file, "t-1", &records).as_deref(), Some("kimi-c"));
         let notes = lead_notes(&file, "t-1", "claude-b", &records);
         let told: Vec<&str> = notes.iter().map(|(a, _)| a.name.as_str()).collect();
         // Kimi cannot take a queued message and an exited one is not running: both are left out.

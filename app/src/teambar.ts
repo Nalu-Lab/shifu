@@ -7,7 +7,7 @@
 import { agentPeek } from "./api";
 import { type AgentView, type ViewKey, agentLabel, displayKey, needsYou, statusLine, waitingFor } from "./format";
 import { tr } from "./i18n";
-import { type Task, leadFirst, taskLead } from "./tasks";
+import { type Task, isTeam, leadFirst, taskLead } from "./tasks";
 
 export interface TeamChip {
   name: string;
@@ -30,7 +30,8 @@ export interface TeamChip {
 export function teamChips(task: Task, agents: readonly AgentView[], order: readonly string[] | undefined,
   onScreen: readonly string[], nowSecs: number, tabs: readonly string[] = []): TeamChip[] | null {
   const all = leadFirst(task, agents, order);
-  if (all.length < 2) return null;
+  // A Simple task has no team to show (`isTeam`): the bar stays for the computer-use chip only.
+  if (all.length < 2 || !isTeam(task)) return null;
   const lead = taskLead(task, agents, order);
   return all.map((agent) => ({
     name: agent.name,

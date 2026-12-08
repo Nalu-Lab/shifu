@@ -258,6 +258,8 @@ fn a_told_turn_reports_back_to_its_sender_when_it_finishes() {
     lead["session_id"] = "s-lead".into();
     fs::write(home.join("agents/claude-lead.json"), lead.to_string()).unwrap();
     write_agent(&home, "claude-w", "idle");
+    // Both in a Team task: only Team reports back (src/taskmode.rs; Simple, the default, does not).
+    fs::write(home.join("tasks.json"), r#"{"tasks":[{"id":"t","name":"t","mode":"team","agents":["claude-lead","claude-w"]}]}"#).unwrap();
     fs::create_dir_all(home.join("inbox/claude-w")).unwrap();
     let told = serde_json::json!({"id": "tell-1-2", "agent": "claude-w", "session_id": "s-w", "pane": "%1", "cwd": "/tmp",
         "agent_created_at": 100, "created_at": 100, "text": "(from claude-lead) review PR 12", "phase": "written", "from": "claude-lead", "sent_as": "tell", "from_created_at": lead["created_at"], "turns_ended": 0});
