@@ -5,8 +5,11 @@
 //! Only the plain layouts are read here: a `.git` folder, or a `.git` file that names the folder (`gitdir:`, as a
 //! linked worktree or a submodule has), with `HEAD` naming a branch or holding a commit. Anything else (a bare
 //! repository, a reftable store, a symbolic ref that names another one, a folder git would refuse as owned by
-//! someone else, git's discovery variables set) answers "not sure", and the caller asks git as before, so what the
-//! sidebar shows never differs from what `git branch --show-current` prints.
+//! someone else, git's discovery variables set, a config it cannot read plainly) answers "not sure", and the caller
+//! asks git as before. So the sidebar shows what `git branch --show-current` prints, with one known exception: a
+//! repository whose config holds a value git rejects (say `core.abbrev = true`, or `color.branch = invalid`) makes git
+//! fail and print nothing, while this reader, which does not validate every setting, still shows the branch HEAD
+//! names.
 
 use std::fs;
 use std::os::unix::fs::MetadataExt;
@@ -285,20 +288,49 @@ pub(crate) mod tests {
     use super::*;
     use std::process::Command;
 
-    /// A fresh folder under the system's temporary folder, removed when dropped.
+    /// A fresh folder under the system's temporary folder, removed when dropped. Claimed with `create_dir`, so it is
+    /// always one this run made: a folder already at a name (another run's, a reused process id) is left alone and
+    /// the next name is tried.
     pub(crate) struct Temp(pub PathBuf);
     impl Temp {
         pub(crate) fn new(label: &str) -> Temp {
             static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-            let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            let path = std::env::temp_dir().join(format!("shifu-githead-{label}-{}-{n}", std::process::id()));
-            let _ = fs::remove_dir_all(&path);
-            fs::create_dir_all(&path).unwrap();
-            Temp(path)
+            Temp::claim(|| {
+                let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                std::env::temp_dir().join(format!("shifu-githead-{label}-{}-{n}", std::process::id()))
+            })
+        }
+
+        fn claim(mut name: impl FnMut() -> PathBuf) -> Temp {
+            for _ in 0..1000 {
+                let path = name();
+                match fs::create_dir(&path) {
+                    Ok(()) => return Temp(path),
+                    Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                    Err(e) => panic!("cannot create {}: {e}", path.display()),
+                }
+            }
+            panic!("no free name for a temporary folder");
         }
     }
     impl Drop for Temp {
         fn drop(&mut self) { let _ = fs::remove_dir_all(&self.0); }
+    }
+
+    #[test]
+    fn a_temporary_folder_never_takes_over_one_that_was_already_there() {
+        let base = std::env::temp_dir().join(format!("shifu-githead-claim-{}", std::process::id()));
+        let _ = fs::create_dir(&base);
+        let taken = base.join("0");
+        fs::create_dir_all(&taken).unwrap();
+        fs::write(taken.join("sentinel"), "kept").unwrap();
+        let mut n = 0;
+        let temp = Temp::claim(|| { let path = base.join(n.to_string()); n += 1; path });
+        assert_eq!(temp.0, base.join("1"));
+        drop(temp);
+        assert!(!base.join("1").exists(), "its own folder is removed");
+        assert_eq!(fs::read_to_string(taken.join("sentinel")).unwrap(), "kept", "the folder it did not make is untouched");
+        fs::remove_dir_all(&base).unwrap();
     }
 
     pub(crate) fn git(dir: &Path, args: &[&str]) {
