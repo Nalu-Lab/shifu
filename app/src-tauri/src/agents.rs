@@ -437,6 +437,7 @@ mod tests {
             let real_tmux = shifu::tmux::choose_tmux(None, &[Path::new("/opt/homebrew/bin/tmux"), Path::new("/usr/local/bin/tmux")],
                 &std::env::var("PATH").unwrap_or_default(), None).to_string_lossy().into_owned();
             let real_git = which("git");
+            assert!(Path::new(&real_tmux).is_absolute() && Path::new(&real_git).is_absolute(), "no installed tmux or git to measure with");
             let bin = root.join("bin");
             std::fs::create_dir_all(&bin).unwrap();
             let log = root.join("spawns.log");

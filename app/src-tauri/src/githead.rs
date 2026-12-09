@@ -160,8 +160,9 @@ fn read_head(git: &Path, common: &Path, owned: &[&Path], uid: u32) -> Option<Opt
     object_id(text).then_some(None)
 }
 
-/// `config` says format version 0 and names no extension. Read as text: a version line other than `= 0`, an
-/// `[extensions]` section or a config too big to glance at all count as "not default".
+/// `config` says format version 0, names no extension and does not move or drop the checkout (`core.worktree`,
+/// `core.bare`). Read as text: a version line other than `= 0`, an `[extensions]` section, any `worktree` key, a
+/// `bare` key that is not `false`, or a config too big to glance at all count as "not default".
 fn default_format(common: &Path) -> bool {
     use std::io::Read;
     const MOST: u64 = 64 * 1024;
@@ -173,6 +174,11 @@ fn default_format(common: &Path) -> bool {
     let mut version_zero = false;
     for line in text.lines().map(|l| l.trim().to_ascii_lowercase()) {
         if line.starts_with("[extensions") {
+            return false;
+        }
+        // `core.worktree` moves the checkout elsewhere, `core.bare` makes it none: git decides what it prints.
+        let key = line.split('=').next().unwrap_or("").trim();
+        if key == "worktree" || key == "bare" && !line.ends_with("false") {
             return false;
         }
         if let Some(value) = line.strip_prefix("repositoryformatversion") {
@@ -239,7 +245,7 @@ pub(crate) mod tests {
             if key.to_string_lossy().starts_with("GIT_") { command.env_remove(&key); }
         }
         let out = command.arg("-C").arg(dir)
-            .args(["-c", "user.name=t", "-c", "user.email=t@example.com", "-c", "init.defaultBranch=main", "-c", "commit.gpgsign=false"])
+            .args(["-c", "user.name=t", "-c", "user.email=t@example.com", "-c", "init.defaultBranch=main", "-c", "commit.gpgsign=false", "-c", "core.hooksPath=/dev/null"])
             .args(args).output().unwrap();
         assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
     }
@@ -341,6 +347,10 @@ pub(crate) mod tests {
         git(&extended, &["config", "core.repositoryformatversion", "1"]);
         git(&extended, &["config", "extensions.somethingnew", "true"]);
         cases.push(("unknown extension", extended));
+        // A checkout moved by `core.worktree` to a folder that is gone: git fails there.
+        let moved = repo(root, "moved", "main");
+        git(&moved, &["config", "core.worktree", root.join("nowhere").to_str().unwrap()]);
+        cases.push(("core.worktree", moved));
         // A `.git` file far bigger than a pointer is not read.
         let big = root.join("big");
         fs::create_dir_all(&big).unwrap();
