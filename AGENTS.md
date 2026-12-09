@@ -26,3 +26,6 @@
 6. If `git config --get shifu.rules` names a file, read and follow it as well: it holds working rules that are not
    committed to this public repository. `shifu workspace create` no longer writes pointers to it here, because this
    file and `CLAUDE.md` already exist.
+
+When several agents work together, [docs/DEV-TEAM.md](docs/DEV-TEAM.md) says who does what (lead, scout, builder,
+reviewer, tester, release manager); each role's brief is a file in `.claude/agents/`.

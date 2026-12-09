@@ -1,0 +1,116 @@
+//! `scripts/dev/isolated-test.sh` is how agents run the test suites beside a running Shifu (AGENTS.md rule 5,
+//! docs/DEV-TEAM.md). If it let a variable of the live session through, left tmux its default socket folder, or
+//! kept the person's home, a test run from inside a Shifu conversation could reach the real app, its sessions or
+//! the person's own files; if it stopped deleting its temporary folders, every run would leave two behind.
+
+use std::ffi::OsStr;
+use std::os::unix::ffi::OsStrExt;
+use std::path::Path;
+use std::process::Command;
+
+fn wrapper() -> Command {
+    let mut cmd = Command::new("sh");
+    cmd.arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("scripts/dev/isolated-test.sh"));
+    cmd
+}
+
+/// What a shell inside a Shifu conversation may carry: every value has "live" in it, so that the wrapped command
+/// can tell a seeded value from the wrapper's own. `SHIFU_SOMETHING_NEW` stands for an override the wrapper has
+/// never heard of.
+const LIVE: [(&str, &str); 24] = [
+    ("SHIFU_SOCKET", "/live/bridge.sock"),
+    ("SHIFU_APP_SOCKET", "live-shifu"),
+    ("SHIFU_ID", "claude-live"),
+    ("SHIFU_COMPUTER_TOKEN", "live-token"),
+    ("SHIFU_HOME", "/live/home"),
+    ("SHIFU_APP_HOME", "/live/app"),
+    ("SHIFU_COMPUTER_HOME", "/live/computer"),
+    ("SHIFU_COMPUTER_TEST_FIXED_HOME", "/live/computer-fixed"),
+    ("SHIFU_BROWSER_HOME", "/live/browser"),
+    ("SHIFU_BROWSER_RUNTIME", "/live/runtime"),
+    ("SHIFU_REMOTE_HOME", "/live/remote"),
+    ("SHIFU_REMOTE_LAUNCH_DIR", "/live/launch"),
+    ("SHIFU_REMOTE_LAUNCH_LABEL", "live.label"),
+    ("SHIFU_WORKBUDDY_HOME", "/live/workbuddy"),
+    ("SHIFU_SOMETHING_NEW", "/live/new"),
+    ("TMUX", "/live/tmux,1,0"),
+    ("TMUX_PANE", "%live"),
+    ("TMUX_TMPDIR", "/live/tmux"),
+    ("CODEX_HOME", "/live/codex"),
+    ("KIMI_CODE_HOME", "/live/kimi"),
+    ("CLAUDE_CONFIG_DIR", "/live/claude"),
+    ("XDG_CONFIG_HOME", "/live/config"),
+    ("DASHSCOPE_API_KEY", "live-key"),
+    ("STEP_API_KEY", "live-key"),
+];
+
+#[test]
+fn the_wrapper_hides_the_running_shifu_and_the_persons_home_and_cleans_up() {
+    let mut cmd = wrapper();
+    cmd.envs(LIVE).env("HOME", "/caller/user").env_remove("CARGO_HOME").env("RUSTUP_HOME", "/elsewhere/rustup");
+    // A value that is not text must not stop the wrapper from finding the names (sed gives up on such a byte).
+    cmd.env("SHIFU_NOT_TEXT", OsStr::from_bytes(b"/live/\xff"));
+    let names: Vec<&str> = LIVE.iter().map(|(name, _)| *name).chain(["SHIFU_NOT_TEXT"]).collect();
+    // Only the seeded names are looked at, and only a name is ever printed: the environment of whoever runs the
+    // suite may hold secrets, and a failure message ends up in a log.
+    let check = format!(
+        r#"for v in {}; do
+              eval "val=\${{$v-}}"
+              case "$val" in *live*) echo "$v kept its live value"; exit 1;; esac
+            done
+            for v in SHIFU_SOCKET SHIFU_APP_SOCKET SHIFU_ID TMUX TMUX_PANE CODEX_HOME KIMI_CODE_HOME SHIFU_NOT_TEXT; do
+              eval "[ -z \"\${{$v+set}}\" ]" || {{ echo "$v is still set"; exit 1; }}
+            done
+"#,
+        names.join(" ")
+    );
+    let report = r#"
+            [ -d "$HOME" ] || { echo "HOME is not a folder"; exit 1; }
+            [ -d "$TMUX_TMPDIR" ] || { echo "TMUX_TMPDIR is not a folder"; exit 1; }
+            printf '%s\n' "$HOME" "$SHIFU_HOME" "$SHIFU_APP_HOME" "$SHIFU_COMPUTER_HOME" "$SHIFU_BROWSER_HOME" \
+              "$SHIFU_REMOTE_HOME" "$SHIFU_REMOTE_LAUNCH_DIR" "$TMUX_TMPDIR" "$CARGO_HOME" "$RUSTUP_HOME" \
+              "$SHIFU_COMPUTER_TEST_FIXED_HOME"
+            exit 7
+        "#;
+    let out = cmd.args(["sh", "-c", &format!("{check}{report}")]).output().expect("run the wrapper");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert_eq!(out.status.code(), Some(7), "the command's own exit status comes back; output: {stdout}");
+    let lines: Vec<&str> = stdout.lines().collect();
+    assert_eq!(lines.len(), 11, "output: {stdout}");
+    // HOME first: parts of Shifu, and every agent CLI, find their folder from it alone.
+    let homes: Vec<&Path> = lines[..7].iter().map(Path::new).collect();
+    let temp = homes[0].parent().expect("the home sits in a temporary folder");
+    assert!(temp.file_name().unwrap().to_string_lossy().starts_with("shifu-iso."), "{}", temp.display());
+    for home in &homes {
+        assert_eq!(home.parent(), Some(temp), "every folder Shifu keeps state in sits in the same temporary folder: {}", home.display());
+    }
+    // tmux looks for `-L <name>` sockets under TMUX_TMPDIR, and under /tmp without it: that is where the running
+    // Shifu's socket is, so unsetting TMUX alone would leave it reachable.
+    let sockets = Path::new(lines[7]);
+    assert!(sockets.file_name().unwrap().to_string_lossy().starts_with("shifu-tmux."), "{}", sockets.display());
+    assert!(sockets.as_os_str().len() <= 30, "the socket folder stays short: {}", sockets.display());
+    // The toolchains in the real home stay reachable: named from the caller's HOME unless already set.
+    assert_eq!(lines[8], "/caller/user/.cargo");
+    assert_eq!(lines[9], "/elsewhere/rustup");
+    // Computer use's switch and record: a debug build takes this override before anything else, so an inherited one
+    // must not survive. It sits where a temporary SHIFU_HOME would put it anyway.
+    assert_eq!(Path::new(lines[10]), homes[1].join("computer-fixed"));
+    assert!(!temp.exists(), "the temporary home is deleted when the command ends: {}", temp.display());
+    assert!(!sockets.exists(), "the socket folder is deleted when the command ends: {}", sockets.display());
+}
+
+#[test]
+fn a_variable_given_in_the_command_reaches_it() {
+    let out = wrapper()
+        .env("SHIFU_BROWSER_RUNTIME", "/live/runtime")
+        .args(["env", "SHIFU_BROWSER_RUNTIME=/chosen/runtime", "sh", "-c", r#"printf '%s' "$SHIFU_BROWSER_RUNTIME""#])
+        .output()
+        .expect("run the wrapper");
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "/chosen/runtime");
+}
+
+#[test]
+fn the_wrapper_refuses_to_run_without_a_command() {
+    let out = wrapper().output().expect("run the wrapper");
+    assert_eq!(out.status.code(), Some(2));
+}

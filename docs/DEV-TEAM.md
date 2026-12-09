@@ -1,0 +1,60 @@
+# The dev team
+
+Shifu is built by agents working in parallel, for one person (Eddie) whose attention is the bottleneck. The rules
+are in [AGENTS.md](../AGENTS.md) and [CONTRIBUTING.md](../CONTRIBUTING.md). This page says who does what, so that a
+new session can take a role without being told the whole history.
+
+There are six roles. One session is the **Lead**, and it is also the Release manager unless Eddie names another
+session; the others are agents the Lead starts for one piece of work and that end when it is handed over. Their
+briefs are the files in [`.claude/agents/`](../.claude/agents), which Claude Code offers as agent types; any other
+agent can be given the same file to read.
+
+| Role | Does | Hands over | Never |
+|---|---|---|---|
+| **Lead** | Talks to Eddie. Splits his ask into pieces, briefs the others, relays findings between them, and merges what is reviewed and green: the Builders work for it, so it is the author in CONTRIBUTING.md's sense for claiming an issue and for merging. | A short report to Eddie: what is done, what is not verified, and the one question that needs him. | Merges a change it wrote itself without another role's verdict; acts on a guess of what Eddie would say. |
+| **Scout** (`shifu-scout`) | Before a large or uncertain change: reads the code, measures, and writes a ranked plan in `docs/design/`. | A plan pull request in which every figure has the command that produced it. | Presents an estimate as a measurement; changes product code. |
+| **Builder** (`shifu-builder`) | One change, one pull request, in its own workspace: code, tests, the `changelog.d` note, docs, its own Codex review recorded in the description. | A pull request marked ready, with "Not verified" stated. | Merges; posts a verdict on its own work; edits the main checkout. |
+| **Reviewer** (`shifu-reviewer`, or `scripts/dev/review-pr.sh`) | The independent review of the current head commit (CONTRIBUTING.md section 3). Is given the pull request and its diff, not the author's conclusions. | A review posted on the pull request, ending with the verdict line. | Fixes the code; reviews a change it wrote or was briefed on by its author. |
+| **Tester** (`shifu-tester`) | Before a release: builds the candidate as the release workflow does (unsigned, never launched), measures it, and hunts for regressions across all the changes since the last release. | A report: findings with P0–P3, which ones should hold the release, and what only a person can confirm on screen. | Fixes anything; launches the app; opens a window. |
+| **Release manager** (the Lead, unless Eddie names another session; `shifu-release` prepares for it) | Runs one release under its own claim ([CONTRIBUTING.md](../CONTRIBUTING.md) section 5, [docs/RELEASING.md](RELEASING.md)): has the release pull request and the notes prepared, claims the release, and after Eddie's yes merges, tags and publishes. Approves the `update-feed` run only on Eddie's yes for that release's update, quoting his words and the date. | `Released <version>` on the release pull request, once the feed offers it. | Tags, publishes or approves on an older yes, or a yes for another release. |
+
+## How a piece of work moves
+
+1. Eddie asks the Lead. The Lead claims an issue, or notes that Eddie asked directly (AGENTS.md rule 1).
+2. If nobody knows yet what to change, or the claim is "faster" or "smaller", a Scout measures first and the plan is
+   merged like any other pull request.
+3. One Builder per change, each in its own workspace (`shifu workspace create`). At most three or four agents run at
+   once.
+4. The Builder runs `codex review --base origin/main`, records the findings and what it did about each in the
+   description, and marks the pull request ready.
+5. The Reviewer reads that head commit and posts a verdict. The preferred Reviewer is a model the Builder is not:
+   `scripts/dev/review-pr.sh <pr> <worktree>` runs a fresh Codex session. Findings go back to the same Builder; a new
+   head needs a new verdict.
+6. With `Verdict: ready to merge` on the current head and the four checks green, the Lead merges exactly that commit.
+7. Before a release, a Tester checks the candidate while a `shifu-release` agent prepares the pull request for the
+   Release manager, who puts the Tester's report in front of Eddie. The release is claimed, merged, tagged and
+   published only on his yes for that release; moving the update feed needs his yes for that release's update.
+
+## What every role keeps to
+
+- **Eddie's screen is his.** No window opens or comes to the front, nothing takes keyboard focus, no app he may be
+  using is clicked, typed into, restarted or reinstalled, and no macOS permission prompt appears without him being
+  told first. Checks are headless. What can only be seen in the real app goes under "Not verified", and the Lead asks
+  Eddie before anything needs his screen.
+- **The running Shifu is not a test fixture** (AGENTS.md rule 5). Every test command goes through
+  `scripts/dev/isolated-test.sh`, for example `scripts/dev/isolated-test.sh cargo test`.
+- **No `git stash`.** The stash is shared by every worktree of a repository; two agents have popped each other's work
+  into the wrong one. Set work aside with a commit on your own branch or a patch file.
+- **A script or test deletes only what it created**, and never follows a path it was handed into something that
+  already existed.
+- **Credentials, money and releases wait for Eddie**, each time.
+- **English** for notes, pull requests, briefs and reports. The `changelog.d` notes are bilingual, the Chinese line
+  first; `docs/UPDATES.md` has its English section on top and the Chinese one under `## 中文`.
+- **A report is short and honest**: what changed, what was verified and how, what was not, and any decision the brief
+  did not settle. A figure is measured, with its command, or it is called an estimate.
+
+## Briefing an agent
+
+The Lead's brief names the role, the one piece of work, what is already known or ruled out, the files worth reading,
+and what to report back. It does not hand a Reviewer or a Tester the answer the Lead expects: they are given the
+questions and the diff, and reach their own view.
