@@ -323,6 +323,12 @@ fn wait_left(schedule: Schedule, seen: u64, elapsed: Duration) -> Option<Duratio
     period.checked_sub(elapsed).filter(|left| !left.is_zero())
 }
 
+/// Whether the last request, made `asked_at`, is answered by a round that ended at `ended`: it came while the round
+/// ran, or within `same_occasion` after it.
+fn answered_by_round(asked_at: Option<Instant>, ended: Instant, same_occasion: Duration) -> bool {
+    asked_at.is_some_and(|at| at.saturating_duration_since(ended) < same_occasion)
+}
+
 impl Refresh {
     fn lock(&self) -> std::sync::MutexGuard<'_, Schedule> {
         self.schedule.lock().expect("quota refresh lock")
@@ -355,7 +361,7 @@ impl Refresh {
         let mut seen = schedule.generation;
         let pace = |s: Schedule| Schedule { shown: s.shown || on_screen_pace, ..s };
         loop {
-            if schedule.asked_at.is_some_and(|at| at.saturating_duration_since(ended) < self.same_occasion) {
+            if answered_by_round(schedule.asked_at, ended, self.same_occasion) {
                 seen = schedule.generation;
             }
             let Some(left) = wait_left(pace(*schedule), seen, started.elapsed()) else { return };
@@ -988,16 +994,16 @@ mod tests {
     fn queued_refreshes_coalesce_and_wake_the_existing_reader() {
         let refresh = quick();
         // Twenty requests before a round ends (the window coming forward, Refresh clicked while it ran) are answered
-        // by it: the reader waits its normal period, here the 2 seconds left of 5 minutes.
+        // by it: the reader waits its normal period, here 3 more minutes.
         for _ in 0..20 { refresh.request(); }
         let signal = refresh.clone();
         let (tx, rx) = std::sync::mpsc::channel();
         let reader = std::thread::spawn(move || {
-            signal.after_round(Started::ago(Duration::from_secs(298)), false);
+            signal.after_round(Started::ago(Duration::from_secs(120)), false);
             tx.send(()).unwrap();
         });
         assert!(rx.recv_timeout(Duration::from_millis(25)).is_err());
-        // One after it, with the round over a minute old, wakes the reader at once.
+        // One after it, with the round over a minute old, wakes the reader at once (well before its 5 minutes).
         ask_until_woken(&refresh, &rx);
         reader.join().unwrap();
     }
@@ -1121,21 +1127,18 @@ mod tests {
         // Only a request after the round brings the next one forward.
         ask_until_woken(&refresh, &rx);
         reader.join().unwrap();
+    }
 
-        // A quick round (Kimi's `curl`) can end before the page's request arrives: a request a moment after the
-        // round ended is the same occasion, and answered by it too.
-        let signal = refresh.clone();
-        let (tx, rx) = std::sync::mpsc::channel();
-        let reader = std::thread::spawn(move || {
-            signal.after_round(Started::ago(Duration::from_secs(90)), false);
-            tx.send(()).unwrap();
-        });
-        std::thread::sleep(Duration::from_millis(20));
-        refresh.request();
-        assert!(rx.recv_timeout(Duration::from_millis(100)).is_err(), "a second round a minute after the first");
-        // A request later than that is a new one.
-        ask_until_woken(&refresh, &rx);
-        reader.join().unwrap();
+    #[test]
+    fn a_request_while_a_round_runs_or_just_after_it_is_answered_by_it() {
+        let ended = Instant::now();
+        // While it ran: the page's request on a reveal in front, after the window's report woke the reader.
+        assert!(answered_by_round(Some(ended - Duration::from_secs(10)), ended, SAME_OCCASION));
+        // A moment after: a quick round (Kimi's `curl`) ended before the page's request arrived.
+        assert!(answered_by_round(Some(ended + Duration::from_secs(1)), ended, SAME_OCCASION));
+        // Later: a new request (Refresh, the next minute in front), which brings a round a minute after the last.
+        assert!(!answered_by_round(Some(ended + Duration::from_secs(6)), ended, SAME_OCCASION));
+        assert!(!answered_by_round(None, ended, SAME_OCCASION));
     }
 
     #[test]
