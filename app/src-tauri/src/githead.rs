@@ -173,6 +173,10 @@ fn default_format(common: &Path) -> bool {
     }
     let mut version_zero = false;
     for line in text.lines().map(|l| l.trim().to_ascii_lowercase()) {
+        // Only lines plainly well formed; anything git might reject (and then print nothing) is git's to read.
+        if !plain_config_line(&line) {
+            return false;
+        }
         // An included file could say anything, a broken one makes git fail.
         if line.starts_with("[extensions") || line.starts_with("[include") {
             return false;
@@ -189,6 +193,25 @@ fn default_format(common: &Path) -> bool {
         }
     }
     version_zero
+}
+
+/// A blank or comment line, a section header (`[core]`, `[remote "origin"]`), or `key = value` / a bare `key` with
+/// no quoting or line continuation to interpret.
+fn plain_config_line(line: &str) -> bool {
+    let word = |w: &str| !w.is_empty() && w.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '.');
+    if line.is_empty() || line.starts_with('#') || line.starts_with(';') {
+        return true;
+    }
+    if let Some(inner) = line.strip_prefix('[').and_then(|l| l.strip_suffix(']')) {
+        return match inner.split_once(' ') {
+            None => word(inner),
+            Some((name, sub)) => word(name) && sub.len() >= 2 && sub.starts_with('"') && sub.ends_with('"') && !sub[1..sub.len() - 1].contains(['"', '\\']),
+        };
+    }
+    let (key, value) = line.split_once('=').unwrap_or((line, ""));
+    let key = key.trim();
+    key.starts_with(|c: char| c.is_ascii_alphabetic()) && key.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
+        && !value.contains(['"', '\\'])
 }
 
 /// The bytes of a small regular file (`HEAD`, a ref, a `gitdir:` pointer: a line each); `None` for anything else,
@@ -357,6 +380,12 @@ pub(crate) mod tests {
         fs::write(included.join(".git/extra.config"), "[core\n").unwrap();
         git(&included, &["config", "include.path", "extra.config"]);
         cases.push(("include", included));
+        // A config git cannot parse (an unclosed section): git fails.
+        let unparsed = repo(root, "unparsed", "main");
+        let mut config = fs::read_to_string(unparsed.join(".git/config")).unwrap();
+        config.push_str("[broken\n");
+        fs::write(unparsed.join(".git/config"), config).unwrap();
+        cases.push(("unparsable config", unparsed));
         // A `.git` file far bigger than a pointer is not read.
         let big = root.join("big");
         fs::create_dir_all(&big).unwrap();
