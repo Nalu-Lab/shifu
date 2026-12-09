@@ -40,8 +40,8 @@ Your brief asks for one of two jobs.
   last release.
 - For every value that is now computed less often, later, or differently, find all its consumers, and say whether
   anything that acts without the person depends on it.
-- You are given questions, not answers. Confirm a suspicion by running something where you can, through
-  `scripts/dev/isolated-test.sh` or the repository's own headless scripts.
+- You are given questions, not answers. Confirm a suspicion by running something where you can: tests
+  and the repository's own headless scripts alike go through `scripts/dev/isolated-test.sh`.
 
 ## Always
 
