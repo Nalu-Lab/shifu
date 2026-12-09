@@ -433,7 +433,10 @@ mod tests {
             let temp = crate::githead::tests::Temp::new("spawns");
             let root = temp.0.clone();
             let which = |name: &str| String::from_utf8(Cmd::new("/usr/bin/which").arg(name).output().unwrap().stdout).unwrap().trim().to_string();
-            let (real_tmux, real_git) = (which("tmux"), which("git"));
+            // tmux as the app finds it (an installed one first, then PATH without Orca's stand-in), not just `which`.
+            let real_tmux = shifu::tmux::choose_tmux(None, &[Path::new("/opt/homebrew/bin/tmux"), Path::new("/usr/local/bin/tmux")],
+                &std::env::var("PATH").unwrap_or_default(), None).to_string_lossy().into_owned();
+            let real_git = which("git");
             let bin = root.join("bin");
             std::fs::create_dir_all(&bin).unwrap();
             let log = root.join("spawns.log");

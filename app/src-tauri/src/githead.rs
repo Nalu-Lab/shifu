@@ -130,6 +130,11 @@ fn read_head(git: &Path, common: &Path, owned: &[&Path], uid: u32) -> Option<Opt
     if common.join("reftable").exists() || !common.join("objects").is_dir() || !common.join("refs").is_dir() {
         return None;
     }
+    // Only the default repository format: one with extensions (another object format, reftable, anything this git
+    // may not even know) is git's to read, and git may refuse it.
+    if !default_format(common) {
+        return None;
+    }
     let bytes = read_small(&git.join("HEAD"))?;
     let text = std::str::from_utf8(&bytes).ok()?;
     let text = text.strip_suffix('\n').unwrap_or(text);
@@ -153,6 +158,30 @@ fn read_head(git: &Path, common: &Path, owned: &[&Path], uid: u32) -> Option<Opt
         };
     }
     object_id(text).then_some(None)
+}
+
+/// `config` says format version 0 and names no extension. Read as text: a version line other than `= 0`, an
+/// `[extensions]` section or a config too big to glance at all count as "not default".
+fn default_format(common: &Path) -> bool {
+    use std::io::Read;
+    const MOST: u64 = 64 * 1024;
+    let Ok(file) = fs::File::open(common.join("config")) else { return false };
+    let mut text = String::new();
+    if file.take(MOST + 1).read_to_string(&mut text).is_err() || text.len() as u64 > MOST {
+        return false;
+    }
+    let mut version_zero = false;
+    for line in text.lines().map(|l| l.trim().to_ascii_lowercase()) {
+        if line.starts_with("[extensions") {
+            return false;
+        }
+        if let Some(value) = line.strip_prefix("repositoryformatversion") {
+            let value = value.trim_start().strip_prefix('=').map(str::trim);
+            if value != Some("0") { return false; }
+            version_zero = true;
+        }
+    }
+    version_zero
 }
 
 /// The bytes of a small regular file (`HEAD`, a ref, a `gitdir:` pointer: a line each); `None` for anything else,
@@ -220,9 +249,10 @@ pub(crate) mod tests {
         crate::agents::git_branch(dir.to_str().unwrap())
     }
 
-    /// Reads `dir` without git; `Some` means the files settled it.
+    /// Reads `dir` without git; `Some` means the files settled it. Past the discovery-variable check, which
+    /// `discovery_variables_hand_the_question_to_git` covers, so a caller's `GIT_*` does not decide these cases.
     fn read(dir: &Path) -> Option<Option<String>> {
-        current_branch(dir)
+        current_branch_in(dir, euid())
     }
 
     fn repo(root: &Path, name: &str, branch: &str) -> PathBuf {
@@ -306,6 +336,11 @@ pub(crate) mod tests {
         let reftable = repo(root, "reftable", "main");
         fs::create_dir_all(reftable.join(".git/reftable")).unwrap();
         cases.push(("reftable", reftable));
+        // A repository format git may not read (version 1 with an extension it does not know).
+        let extended = repo(root, "extended", "main");
+        git(&extended, &["config", "core.repositoryformatversion", "1"]);
+        git(&extended, &["config", "extensions.somethingnew", "true"]);
+        cases.push(("unknown extension", extended));
         // A `.git` file far bigger than a pointer is not read.
         let big = root.join("big");
         fs::create_dir_all(&big).unwrap();
