@@ -18,6 +18,10 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tauri::{AppHandle, Emitter, Manager};
 
 const POLL: Duration = Duration::from_secs(3);
+/// While the window is hidden nobody reads the limits bar; it is read again at once when the window shows.
+const POLL_HIDDEN: Duration = Duration::from_secs(30);
+/// The Qwen and CodeBuddy readers re-parse two days of records; while hidden, this often.
+const READERS_HIDDEN: Duration = Duration::from_secs(120);
 /// A rollout file can be tens of MB; the last `token_count` is almost always in the tail. Grow the read only when
 /// it is not found.
 const TAIL_SIZES: [u64; 3] = [256 * 1024, 4 * 1024 * 1024, 32 * 1024 * 1024];
@@ -570,7 +574,7 @@ pub fn spawn_watcher(app: AppHandle) {
             if let Ok(mut q) = slow.qwen.lock() {
                 *q = Some(found);
             }
-            std::thread::sleep(crate::qwen::EVERY);
+            crate::hidden::WINDOW.pause(crate::qwen::EVERY, READERS_HIDDEN);
         });
     }
     {
@@ -605,7 +609,7 @@ pub fn spawn_watcher(app: AppHandle) {
             if let Ok(mut c) = slow.codebuddy.lock() {
                 *c = found;
             }
-            std::thread::sleep(CODEBUDDY_EVERY);
+            crate::hidden::WINDOW.pause(CODEBUDDY_EVERY, READERS_HIDDEN);
         });
     }
     std::thread::spawn(move || {
@@ -619,7 +623,7 @@ pub fn spawn_watcher(app: AppHandle) {
                 }
                 last = Some(limits);
             }
-            std::thread::sleep(POLL);
+            crate::hidden::WINDOW.pause(POLL, POLL_HIDDEN);
         }
     });
 }

@@ -25,6 +25,9 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tauri::{AppHandle, Emitter, Manager};
 
 const POLL: Duration = Duration::from_millis(500);
+/// While the window is hidden: what the watcher pushes is drawn only by the page (and the app menu's count of
+/// waiting requests). Stop is not on this path: the panel's button and ⌃⌥⌘. write the switch directly.
+const POLL_HIDDEN: Duration = Duration::from_secs(2);
 /// The page shows at most this many actions: the newest ones.
 pub const MAX_ACTIONS: usize = 400;
 /// Read from the end of each day's file at most this much; older lines of a busy day are left out.
@@ -490,7 +493,7 @@ pub fn spawn_watcher(app: AppHandle) {
         let first = snapshot(&home(), Hotkey::default());
         mark_menu(&app, first.control.get("stopped").and_then(Value::as_bool).unwrap_or(false), first.requests.len());
         loop {
-            std::thread::sleep(POLL);
+            crate::hidden::WINDOW.pause(POLL, POLL_HIDDEN);
             let now = signature(&home());
             if now != seen {
                 seen = now;

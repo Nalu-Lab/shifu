@@ -29,6 +29,7 @@ import {
   notifyRemove,
   notifySend,
   onScreenSet,
+  windowHiddenSet,
   pathReveal,
   cliMismatch,
   staleTerminalCheck,
@@ -146,6 +147,7 @@ import { TeamBar } from "./teambar";
 import { ComputerWatch, STOP_NOTICE } from "./computerwatch";
 import { AgentDrawer } from "./drawer";
 import { pauseAnimationsWhileHidden } from "./visibility";
+import { reportHidden } from "./backendhidden";
 
 async function main() {
   // A fresh install is asked how agents may act before the first one starts (permissions.ts).
@@ -170,6 +172,7 @@ async function main() {
   if (!stored) await seenSave(seen).catch(reportError);
   initSeen(seen);
   pauseAnimationsWhileHidden();
+  reportHidden((hidden) => void windowHiddenSet(hidden).catch(reportError));
   initWaitingOpened(loadWaitingSeen(localStorage));
   initPinnedTasks(loadPinnedTasks(localStorage), (ids) => {
     try { localStorage.setItem(PINNED_TASKS_KEY, JSON.stringify(ids)); } catch (error) { reportError(error); }
