@@ -559,8 +559,8 @@ body.fullscreen.side-hidden .team-bar {
 
 .header-cat[data-state="waiting"] img { transform: rotate(-6deg); }
 @media (prefers-reduced-motion: no-preference) {
-  .header-cat[data-state="working"] img { animation: cat-nod 5s ease-in-out infinite; }
-  .header-cat[data-state="waiting"] img { animation: cat-tilt 8s ease-in-out infinite; }
+  .header-cat[data-state="working"] img { animation: cat-nod 5s ease-in-out infinite; animation-play-state: var(--endless, running); }
+  .header-cat[data-state="waiting"] img { animation: cat-tilt 8s ease-in-out infinite; animation-play-state: var(--endless, running); }
 }
 
 @keyframes cat-nod {
@@ -1472,16 +1472,45 @@ body.fullscreen.side-hidden .team-bar {
 /* Each state has its own shape as well as colour: approval pulses (it blocks the agent), a question is a ringed
    dot (your turn to talk), a finished turn is a tick. */
 .dot.s-needs_approval {
+  display: inline-grid;
+  /* The fill is ::after, drawn over the pulse; the PM icon's dot fills with the sidebar's colour instead. */
+  background: transparent;
+  /* The pulse is drawn at its full size, 5px past the dot's edge all round, and starts shrunk to the dot's own size:
+     8 of 18px (a 7px dot sets its own). */
+  --dot-pulse-from: calc(8 / 18);
+}
+
+/* The pulse is a disc behind the dot that grows and fades: what a box-shadow growing from 0 to 5px did, but moved by
+   the compositor, so the page is not restyled every frame (docs/design/performance.md, row 3). ::after is the dot's
+   fill, drawn over it, so only the part outside the dot shows, as the shadow did. */
+.dot.s-needs_approval::before,
+.dot.s-needs_approval::after {
+  content: "";
+  grid-area: 1 / 1;
+  border-radius: 50%;
+}
+
+.dot.s-needs_approval::before {
+  margin: -5px;
   background: var(--amber);
+  opacity: 0;
+  /* A signal someone may watch from another app: it keeps going while the window is shown, in front or not. */
   animation: dot-pulse 1.6s ease-out infinite;
+}
+
+.dot.s-needs_approval::after {
+  position: relative;
+  background: var(--dot-fill, var(--amber));
 }
 
 @keyframes dot-pulse {
   0% {
-    box-shadow: 0 0 0 0 color-mix(in srgb, var(--amber) 70%, transparent);
+    opacity: 0.7;
+    transform: scale(var(--dot-pulse-from));
   }
   100% {
-    box-shadow: 0 0 0 5px transparent;
+    opacity: 0;
+    transform: scale(1);
   }
 }
 
@@ -1520,6 +1549,7 @@ body.fullscreen.side-hidden .team-bar {
   border: 1.5px solid var(--green);
   border-right-color: transparent;
   animation: dot-spin 0.9s linear infinite;
+  animation-play-state: var(--endless, running);
 }
 
 .dot.s-unready {
@@ -1546,6 +1576,10 @@ body.fullscreen.side-hidden .team-bar {
     animation: none;
     border-right-color: currentColor;
   }
+
+  .dot.s-needs_approval::before {
+    animation: none;
+  }
 }
 
 .dot.s-exited,
@@ -1558,7 +1592,15 @@ body.fullscreen.side-hidden .team-bar {
 /* Asleep (#361): an exited ring, fainter; it comes back on its own when opened or sent a message. */
 .dot.s-asleep { opacity: 0.5; }
 
-/* While the window is hidden, endless animations stop (#361); they resume when it is shown. */
+/* While the window is in the background (shown, but another window or app has the keyboard) or hidden, the endless
+   animations that only decorate (the header cat, the running ring) hold still where they are, through their
+   animation-play-state, and go on when the window comes back (visibility.ts). The signals someone may watch from
+   another app (the approval pulse, the computer-use orb) keep going while the window is shown; a test holds every
+   endless animation to one of the two. While hidden, every animation stops (#361). */
+:root.window-away {
+  --endless: paused;
+}
+
 .window-hidden *,
 .window-hidden *::before,
 .window-hidden *::after {
@@ -2662,6 +2704,8 @@ body.fullscreen.side-hidden .team-bar {
 }
 
 .pm-icon .dot {
+  --dot-pulse-from: calc(7 / 17);
+  --dot-fill: var(--bg-side);
   position: absolute;
   right: -4px;
   bottom: -2px;
@@ -2682,6 +2726,10 @@ body.fullscreen.side-hidden .team-bar {
   font-variant-numeric: tabular-nums;
   font-size: 12px;
   color: var(--amber);
+}
+
+.pm-icon .dot.s-needs_approval {
+  background-color: transparent;
 }
 
 .dot.pm-idle {
@@ -4052,6 +4100,7 @@ body.fullscreen.side-hidden .team-bar {
 
 @media (prefers-reduced-motion: no-preference) {
   :is(.watch-chip, .watch-panel)[data-state="acting"] .watch-orb-core {
+    /* A signal: it keeps going while the window is shown, in front or not (docs/COMPUTER-USE.md). */
     animation: watch-breathe 2.8s ease-in-out infinite;
   }
 }

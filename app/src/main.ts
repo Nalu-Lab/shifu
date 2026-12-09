@@ -146,7 +146,7 @@ import type { DockviewGroupPanel } from "dockview";
 import { TeamBar } from "./teambar";
 import { ComputerWatch, STOP_NOTICE } from "./computerwatch";
 import { AgentDrawer } from "./drawer";
-import { pauseAnimationsWhileHidden } from "./visibility";
+import { pauseAnimationsWhileAway } from "./visibility";
 import { reportHidden } from "./backendhidden";
 
 async function main() {
@@ -171,7 +171,7 @@ async function main() {
   const seen = stored ?? baselineSeen(initial.agents);
   if (!stored) await seenSave(seen).catch(reportError);
   initSeen(seen);
-  pauseAnimationsWhileHidden();
+  pauseAnimationsWhileAway();
   reportHidden((hidden) => void windowHiddenSet(hidden).catch(reportError));
   initWaitingOpened(loadWaitingSeen(localStorage));
   initPinnedTasks(loadPinnedTasks(localStorage), (ids) => {
