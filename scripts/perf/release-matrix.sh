@@ -9,7 +9,8 @@
 # The out dir must not exist yet (it is created); without one, a new folder under target/ is made.
 #   e.g. scripts/perf/release-matrix.sh "base safe" "cli remote"
 # The app needs the frontend built first: scripts/build-remote-crypto.sh, then npm --prefix app run build.
-# Results: <out dir>/matrix.tsv (crate, variant, bytes, seconds) and the binaries.
+# Results: <out dir>/matrix.tsv (crate, variant, bytes or FAIL, seconds) and the binaries; it ends with DONE, or with
+# FAILED and a non-zero exit when any build failed.
 set -u
 W=$(cd "$(dirname "$0")/../.." && pwd)
 if [ -n "${3:-}" ]; then
@@ -22,6 +23,7 @@ else
 fi
 echo "results: $OUT" >&2
 td=""
+failed=()
 cleanup() { if [ -n "$td" ]; then rm -rf "$td"; td=""; fi }
 trap cleanup EXIT
 trap 'cleanup; exit 130' INT TERM
@@ -54,9 +56,14 @@ for c in $CRATES; do
     env -u SHIFU_SOCKET -u TMUX -u TMUX_PANE -u SHIFU_ID ${=V[$v]} CARGO_TARGET_DIR=$td cargo build --locked --release $args > $OUT/$c-$v.log 2>&1
     rc=$?
     e=$(( $(date +%s) - s ))
-    if [ $rc -eq 0 ]; then cp $td/release/$bin $OUT/$c-$v; sz=$(stat -f %z $OUT/$c-$v); else sz=FAIL; fi
+    if [ $rc -eq 0 ]; then cp $td/release/$bin $OUT/$c-$v; sz=$(stat -f %z $OUT/$c-$v); else sz=FAIL; failed+=("$c-$v"); fi
     printf '%s\t%s\t%s\t%s\n' $c $v $sz $e >> $LOG
     rm -rf "$td"; td=""
   done
 done
+# The other variants are still built after a failure; the exit status says whether the matrix is complete.
+if (( ${#failed} )); then
+  echo "FAILED: ${failed[*]} (logs in $OUT)" | tee -a $LOG >&2
+  exit 1
+fi
 echo DONE >> $LOG
