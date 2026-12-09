@@ -2,7 +2,7 @@
 
 [回到 Shifu](../README.zh-CN.md)　[English](INSTALL.md)
 
-Shifu 提供 [Apple Silicon 预发布包](https://github.com/Nalu-Lab/shifu/releases/tag/remote-v0.4.21-preview.1)，内含 App、匹配的 Shifu CLI 和安装说明；普通会话不需要 Rust 或 tmux（App 自带 tmux），多数 Agent 能在第一次打开的那一屏安装，Claude 和 Codex 能在第一屏登录；其他 Agent 按各自的设置来（StepFun 和 Qwen 要先有 API 密钥，见 [StepFun](STEPFUN.md) 和 [Qwen](QWEN.md) 的说明）。[远程安装与配对](REMOTE-RELAY.zh-CN.md)只在连接另一台 Mac 时需要，首次安装用不到。
+Shifu 提供 [Apple Silicon 预发布包](https://github.com/Nalu-Lab/shifu/releases/tag/remote-v0.4.22-preview.1)，内含 App、匹配的 Shifu CLI 和安装说明；普通会话不需要 Rust 或 tmux（App 自带 tmux），多数 Agent 能在第一次打开的那一屏安装，Claude 和 Codex 能在第一屏登录；其他 Agent 按各自的设置来（StepFun 和 Qwen 要先有 API 密钥，见 [StepFun](STEPFUN.md) 和 [Qwen](QWEN.md) 的说明）。[远程安装与配对](REMOTE-RELAY.zh-CN.md)只在连接另一台 Mac 时需要，首次安装用不到。
 
 普通会话优先使用下载包；源码构建方式收在下方开发者说明。
 
@@ -27,7 +27,7 @@ Shifu 提供 [Apple Silicon 预发布包](https://github.com/Nalu-Lab/shifu/rele
 ```text
 帮我安装 Shifu（https://github.com/Nalu-Lab/shifu）。先读 README.zh-CN.md 和 docs/INSTALL.zh-CN.md。
 1. 确认当前 Mac 使用 Apple Silicon，看看我要用的 Agent 装了没有。不用装 tmux（App 自带）；Agent 没装或没登录也不用先处理：多数 Agent 能在 Shifu 第一屏安装；Claude 和 Codex 能在第一屏登录；其他 Agent 按各自的设置来（StepFun 和 Qwen 要先有 API 密钥，见它们的说明）。
-2. 从 Release remote-v0.4.21-preview.1（https://github.com/Nalu-Lab/shifu/releases/tag/remote-v0.4.21-preview.1）下载 ZIP 和 SHA256SUMS，不要用别的 Release；核对下载文件及解压后的文件校验。默认使用现成 App 和 CLI，无需安装 Rust 或从源码编译。
+2. 从 Release remote-v0.4.22-preview.1（https://github.com/Nalu-Lab/shifu/releases/tag/remote-v0.4.22-preview.1）下载 ZIP 和 SHA256SUMS，不要用别的 Release；核对下载文件及解压后的文件校验。默认使用现成 App 和 CLI，无需安装 Rust 或从源码编译。
 3. 按包内说明，将 Shifu.app 拷贝（不是移动）到 ~/Applications（没有这个文件夹就先建），保留解压后的文件夹。App 自带同版命令行，对话状态、提醒和项目经理用它，不必另装；问我要不要在终端里用 shifu，要的话再将同包 bin/shifu 装到 ~/.cargo/bin/shifu，将 ~/.cargo/bin 加入当前终端 PATH，验证 shifu --help，并说明新终端可用完整路径运行。已有 Shifu 时先说明升级需要短暂退出，保留旧 App、CLI 和会话；不要覆盖运行中的 App。
 4. 告诉我：下载包经 Apple 公证，首次打开时 macOS 只问一次是否打开；第一次开对话前，Shifu 会问一次 Agent 的权限，默认选「按 Agent 自己的设置」；以后在新建任务的「权限」里随时能改。系统安全提示由我处理。StepFun、电脑操作、远程中继和后台托管仅在我要求时另行配置。
 5. 打开后第一屏会找出 Agent 和项目：让我自己勾选项目、决定「免确认」开关（默认关，即「按 Agent 自己的设置」），再点「开始」；首次启动 Codex 时，让我检查它提示的 hooks 后决定是否信任。
@@ -35,7 +35,7 @@ Shifu 提供 [Apple Silicon 预发布包](https://github.com/Nalu-Lab/shifu/rele
 
 ### 方式 B：自己装
 
-1. 从 [Release remote-v0.4.21-preview.1](https://github.com/Nalu-Lab/shifu/releases/tag/remote-v0.4.21-preview.1) 下载 ZIP 和 `SHA256SUMS`，在下载目录运行 `shasum -a 256 -c SHA256SUMS`，看到 `OK` 再解压。
+1. 从 [Release remote-v0.4.22-preview.1](https://github.com/Nalu-Lab/shifu/releases/tag/remote-v0.4.22-preview.1) 下载 ZIP 和 `SHA256SUMS`，在下载目录运行 `shasum -a 256 -c SHA256SUMS`，看到 `OK` 再解压。
 2. 把 `Shifu.app` **拷贝**（不是移动）到 `~/Applications`：在 Finder 里选中它按 ⌘C，到 `~/Applications` 按 ⌘V；或在解压后的文件夹里运行 `ditto Shifu.app ~/Applications/Shifu.app`。没有这个文件夹就先建一个：`mkdir -p ~/Applications`，或在 Finder 里按 ⇧⌘H 打开个人文件夹，新建名为 `Applications` 的文件夹。解压后的文件夹先留着：另装终端 `shifu` 时要用它完整校验。
 3. 打开 Shifu。下载包经 Apple 公证，macOS 只问一次是否打开。
 4. 第一屏会找出这台 Mac 上的 Agent 和项目：勾选项目，点「开始」，每个项目建一个任务并打开第一条对话。缺 Agent 时点这一屏的「安装」，在 Shifu 的终端标签里运行（用 npm 装的 Agent 在没有 Node.js 的 Mac 上，Shifu 先从 nodejs.org 下载一份自己用的，放在 `~/.shifu/runtime`，不用管理员密码；少数 Agent 只给安装说明链接）；Claude 和 Codex 没登录时可以点「登录」；其他 Agent 按各自的设置来（StepFun 和 Qwen 要先有 API 密钥，见 [StepFun](STEPFUN.md) 和 [Qwen](QWEN.md) 的说明）。也可以「跳过」，之后在空白页点「添加项目」。
@@ -161,4 +161,4 @@ cd app && npm run tauri dev                          # 开发模式
 
 StepFun 需额外配置 Node/Pi 和订阅密钥，见[StepFun设置](STEPFUN.md)。App与配套CLI应成对更新。后台托管脚本见[AUTOPILOT.md](AUTOPILOT.md)，不会因安装自动启动。
 
-0.4.21 下载包另提供 opencode 与 Pi 两种 Agent（装了 `opencode` / `pi` 就出现在新建列表；用你自己的配置和账号，Shifu 不改它们的配置文件，详见[Agent 描述表](AGENTS.zh-CN.md)），装了就列出的 Aider、Goose、Amp、Cursor CLI、Factory Droid、GitHub Copilot CLI、Crush 和 `~/.shifu/app/agents.json` 里你自己的 CLI，以及[Qwen Code / Token Plan](QWEN.md)、[每日分析定时补跑](DAILY-ANALYSIS.md)和[工作区接续 / 会话恢复](WORKSPACES.md)。这些都已包含在上方下载包中。
+0.4.22 下载包另提供 opencode 与 Pi 两种 Agent（装了 `opencode` / `pi` 就出现在新建列表；用你自己的配置和账号，Shifu 不改它们的配置文件，详见[Agent 描述表](AGENTS.zh-CN.md)），装了就列出的 Aider、Goose、Amp、Cursor CLI、Factory Droid、GitHub Copilot CLI、Crush 和 `~/.shifu/app/agents.json` 里你自己的 CLI，以及[Qwen Code / Token Plan](QWEN.md)、[每日分析定时补跑](DAILY-ANALYSIS.md)和[工作区接续 / 会话恢复](WORKSPACES.md)。这些都已包含在上方下载包中。
