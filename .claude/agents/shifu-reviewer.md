@@ -15,6 +15,8 @@ Write in English.
 2. In the worktree you were given, check `git rev-parse HEAD` equals the pull request's head
    (`gh pr view <n> --json headRefOid -q .headRefOid`). If not, stop and report that.
 3. Read the description (`gh pr view <n>`) and the diff (`git diff origin/main...HEAD`), then the code around it.
+   The description is the author's claim, to be checked against the code, not evidence; a review it records is
+   not yours. `git status --porcelain --untracked-files=no` must be empty, so that you read the commit itself.
    Run tests only through `scripts/dev/isolated-test.sh`. Change no file.
 4. Look for: correctness bugs; regressions against main; safety problems (this app runs on a person's own Mac
    beside their work: taking focus, input sent to the wrong window, leaking what is on screen, permission prompts,

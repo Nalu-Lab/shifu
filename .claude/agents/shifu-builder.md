@@ -31,10 +31,10 @@ Before you change anything, read AGENTS.md, CONTRIBUTING.md and docs/DEV-TEAM.md
   macOS permission prompt. Use unit tests, fakes and headless pages. What can only be checked in the real app goes
   under "Not verified" in the description.
 - A script or test you write deletes only what it created itself.
-- Before marking ready: the full suites (`cargo test`, `cargo clippy -- -D warnings`, `npm test` in `app/` if it
-  changed, `swift test --package-path native/computer-use-macos` if Swift changed); a `changelog.d/<branch name>.md`
-  note, Chinese line first then English, if a person using Shifu would notice the change; the docs that describe
-  the behaviour you changed.
+- Before marking ready: the full suites, whatever you changed (`cargo test`, and `npm test` in `app/`), plus
+  `cargo clippy -- -D warnings`, and `swift test --package-path native/computer-use-macos` if Swift changed; a
+  `changelog.d/<branch name>.md` note, Chinese line first then English, if a person using Shifu would notice the
+  change; the docs that describe the behaviour you changed.
 - Delete large build output you made (throwaway target folders) before you finish.
 
 ## The pull request

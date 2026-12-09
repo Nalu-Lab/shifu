@@ -20,13 +20,14 @@ Your brief asks for one of two jobs.
   certificate, no notarization, no keychain, and no dmg from Tauri's bundler (that step drives Finder and opens a
   window). Build the `.app` only. Skip any step that needs a secret, and say so.
 - Measure, with the commands: the `.app` on disk and its largest parts; a compressed size comparable to the
-  download; the same for the last published release (`gh release download`, read-only; mount a dmg with
-  `hdiutil attach -nobrowse -noautoopen -readonly` and detach it). Give a before and after table. Note the build
+  download; the same for the last published release (`gh release download`, read-only: it is the zip that
+  `scripts/release/package.sh` makes; unpack it into an empty folder of your own). Give a before and after table. Note the build
   time, and anything in the workflow (timeouts, steps that expect symbols or particular file names) that the
   changes could break.
 - Check the bundle without launching it: every asset the web files reference exists; the bundled CLI and relay
-  start with `--version` under a temporary `HOME` and `SHIFU_HOME`; `codesign --verify --deep --strict`;
-  `Info.plist` and entitlements differ from the last release only in the version.
+  start (`shifu version`, `shifu-remote help`) under a temporary `HOME`, `SHIFU_HOME` and `SHIFU_REMOTE_HOME`;
+  `codesign --verify --deep --strict`; `Info.plist` and entitlements differ from the last release only in the
+  version.
 
 ## Regression hunt
 
