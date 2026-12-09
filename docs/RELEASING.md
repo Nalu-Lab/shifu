@@ -33,8 +33,8 @@ when something fails. The scripts are the source of truth: `.github/workflows/re
    writes in the approval comment which it was: the rule's conditions held, or Eddie said yes to this release in
    the conversation (then his words and the date)
    (`gh api -X POST repos/Nalu-Lab/shifu/actions/runs/<run>/pending_deployments -F 'environment_ids[]=<id>' -f state=approved -f comment=…`;
-   the id comes from a GET of the same path). A yes Eddie gave for one release does not cover a later one that fails the conditions. Nobody bypasses
-   the environment, though the shared GitHub account would allow it.
+   the id comes from a GET of the same path). A yes Eddie gave for one release does not cover a later one that
+   fails the conditions. Nobody bypasses the environment, though the shared GitHub account would allow it.
 
 Nothing is public until the draft is published. A broken draft can simply be deleted together with its tag.
 
