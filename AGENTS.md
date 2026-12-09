@@ -17,12 +17,14 @@
    time. The release pull request merges like any other, under rule 2, always. Under a release claim on it, the
    Release manager then tags and publishes without asking first when both of these hold: changes a user will notice
    have merged since the last release; the Tester's report on the candidate has no P0 or P1, and no P0 or P1 issue
-   is open. It approves that release's `update-feed` run after checking again, just before approving, that no P0 or
-   P1 is open and that the build, signing, notarization and package checks went as expected. The claim and the
-   approval comment say that these hold, and Eddie is told when it is out. When one of them fails or anything is
-   unexpected, ask Eddie first: his yes to tag and publish a release is not a yes for its update, and the feed
-   then moves only on his yes for that release's update, quoted with its date in the approval comment. Ask him
-   too before withdrawing a release or moving the feed back. Do not push a `remote-v*` tag or create a release for
+   is open. The claim says which way the release goes out: by default, or on Eddie's yes. For a release that went
+   out by default, the Release manager approves its `update-feed` run after checking again, just before
+   approving, that no P0 or P1 is open and that the build, signing, notarization and package checks went as
+   expected; the approval comment says so, and Eddie is told when it is out. When a condition fails or anything
+   is unexpected, ask Eddie first. A release that went out on his yes stays on that path: his yes to tag and
+   publish it is not a yes for its update, and its feed run is approved only on his yes for that release's update,
+   quoted with its date in the approval comment, whatever has changed since. Ask him too before withdrawing a
+   release or moving the feed back. Do not push a `remote-v*` tag or create a release for
    any other reason, test builds included, and never bypass the `update-feed` environment, though the shared
    GitHub account would let you.
 4. **Every bug gets a priority label, P0 to P3**, as CONTRIBUTING.md section 6 defines them. Only P0 and P1 are fixed
