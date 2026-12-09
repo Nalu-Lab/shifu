@@ -45,7 +45,10 @@ fn current_branch_in(cwd: &Path, uid: u32) -> Option<Option<String>> {
     let mut dir = start.as_path();
     loop {
         match found(dir) {
-            Some(Found::Folder(git)) => return read_head(&git, &git, &[dir, &git], uid),
+            Some(Found::Folder(git)) => {
+                let common = common_dir(&git)?;
+                return read_head(&git, &common, &[dir, &git], uid);
+            }
             Some(Found::File(file)) => {
                 let git = gitdir_of(&file, dir)?;
                 let common = common_dir(&git)?;
@@ -134,7 +137,7 @@ fn read_head(git: &Path, common: &Path, owned: &[&Path], uid: u32) -> Option<Opt
     let text = text.strip_suffix('\n').unwrap_or(text);
     if let Some(target) = text.strip_prefix("ref: ") {
         let name = target.strip_prefix("refs/heads/")?;
-        if name.is_empty() || name == ".invalid" || name.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        if !plain_branch_name(name) {
             return None;
         }
         // `refs/heads/<name>` may itself be a symbolic ref; git prints where the chain ends.
@@ -151,6 +154,15 @@ fn read_head(git: &Path, common: &Path, owned: &[&Path], uid: u32) -> Option<Opt
     }
     let detached = matches!(text.len(), 40 | 64) && text.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase());
     detached.then_some(None)
+}
+
+/// A name git itself would accept as a branch (`git check-ref-format`), kept to the plain cases; anything else, a
+/// placeholder such as reftable's `.invalid` included, is left to git.
+fn plain_branch_name(name: &str) -> bool {
+    !name.is_empty()
+        && !name.ends_with('/') && !name.ends_with('.') && !name.contains("..") && !name.contains("@{") && name != "@"
+        && !name.chars().any(|c| c.is_whitespace() || c.is_control() || "~^:?*[\\".contains(c))
+        && name.split('/').all(|part| !part.is_empty() && !part.starts_with('.') && !part.ends_with(".lock"))
 }
 
 #[cfg(test)]
@@ -279,10 +291,12 @@ pub(crate) mod tests {
         for (what, dir) in cases {
             assert_eq!(read(&dir), None, "{what}: should be left to git");
         }
-        // HEAD pointing outside refs/heads.
+        // HEAD pointing outside refs/heads, or at a name git would not make.
         let odd = repo(root, "odd", "main");
-        fs::write(odd.join(".git/HEAD"), "ref: refs/remotes/origin/main\n").unwrap();
-        assert_eq!(read(&odd), None);
+        for head in ["ref: refs/remotes/origin/main\n", "ref: refs/heads/../config\n", "ref: refs/heads/a//b\n", "ref: refs/heads/.invalid\n", "ref: refs/heads/x.lock\n", "deadbeef\n"] {
+            fs::write(odd.join(".git/HEAD"), head).unwrap();
+            assert_eq!(read(&odd), None, "{head:?}");
+        }
     }
 
     #[test]
