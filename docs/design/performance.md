@@ -4,7 +4,7 @@ Eddie, 2026-12-08: "can us make shifu to run faster and save memory while making
 where the time, memory and bytes go today, measured where it could be measured, and a ranked list of small changes.
 Nothing here is implemented yet.
 
-Numbers were taken on Eddie's Mac (Apple M6, 12 cores, 24 GB, macOS 27) on 2026-12-08. The installed app is
+Numbers were taken on the development Mac (Apple M6, 12 cores, 24 GB, macOS 27) on 2026-12-08. The installed app is
 0.4.16; fresh builds are of `main` at 94e48a2 (0.4.21). MB means 10^6 bytes. **Measured** numbers say how they were
 measured; **est.** marks an estimate and says how it was made.
 
@@ -12,9 +12,9 @@ measured; **est.** marks an estimate and says how it was made.
 
 | | Today | Where it goes | Biggest safe win |
 |---|---|---|---|
-| App size | Shifu.app 65.7 MB, zip 41.9 MB (0.4.16) | `shifu-app` 50.9 MB, of which 29.3 MB are cat portraits embedded in the binary; symbols and unwind tables; no LTO | Re-encode the portraits (−24.9 MB measured), then strip + fat LTO + one codegen unit (−TBD MB measured) |
-| Memory | About 1.0 GB footprint for Shifu's own processes | The window's WebKit process: **842 MB** footprint, 508 MB of it swapped-out "Untagged" pages that were written once and never touched again | Send terminal output over a channel or a pull instead of one `eval` per chunk (in a benchmark, the eval path kept ~55 MB per 314 MB delivered; the alternative returned to baseline) |
-| Idle CPU | About 8–9% of one core across Shifu's processes | App 2.0%, WebKit page 1.8–2.4%, WebKit GPU 1.7–2.2%, tmux 0.9%, 4 stray `shifu sidebar` 0.8% | Stop endless CSS animations when nothing needs them (headless: 8–17 ms/s of main-thread work drops to 0.8 ms/s) |
+| App size | Shifu.app 65.7 MB, zip 41.9 MB (0.4.16) | `shifu-app` 50.9 MB, of which 29.3 MB are cat portraits embedded in the binary; symbols and unwind tables; no LTO | Re-encode the portraits and use strip + fat LTO + one codegen unit: `shifu-app` 52.4 → 16.9 MB (measured), app est. ~68 → ~28 MB |
+| Memory | About 1.0 GB footprint for Shifu's own processes | The window's WebKit process: **842 MB** footprint, 508 MB of it "Untagged" pages that macOS has swapped out because nothing touches them | Send terminal output over a channel or a pull instead of one `eval` per chunk (in a benchmark, the eval path kept ~55 MB per 314 MB delivered; the alternative returned to baseline) |
+| Idle CPU | About 8–9% of one core across Shifu's processes | App 2.0%, WebKit page 1.8–2.4%, WebKit GPU 1.7–2.2%, tmux 0.9%, 4 stray `shifu sidebar` 0.8% | Stop endless CSS animations when nothing needs them (headless: 6–18 ms/s of main-thread work drops to 0.8 ms/s) |
 | Process churn | ~280 short-lived subprocesses a minute from the app with 20 agents (est., from code) | `tmux list-panes` every 500 ms, `git branch` per folder every 5 s, `ps`/`pgrep`/`tmux` every 5 s | Read `.git/HEAD` directly; slow the watchers while the window is hidden |
 
 ## 2. Baseline
@@ -69,16 +69,21 @@ in section 6). Bytes of the binary:
 | `codegen-units = 1` | 45.83 (−6.61) | 5.66 (−1.70) | 3.78 (−0.64) |
 | `opt-level = "s"` | 54.10 (+1.66) | 7.69 (+0.33) | 4.85 (+0.43) |
 | `opt-level = "z"` | 53.64 (+1.20) | 7.92 (+0.56) | 4.83 (+0.41) |
-| `panic = "abort"` | TBD | 5.69 (−1.67) | 3.77 (−0.65) |
-| **strip + fat LTO + 1 CGU** | TBD | **4.12 (−3.25, −44%)** | **3.19 (−1.23, −28%)** |
-| same + `opt-level = "s"` | TBD | 3.39 (−3.97, −54%) | 2.68 (−1.74, −39%) |
-| strip + fat LTO + 1 CGU + abort | TBD | 3.39 (−3.97) | 2.71 (−1.71) |
+| `panic = "abort"` | 45.84 (−6.60) | 5.69 (−1.67) | 3.77 (−0.65) |
+| **strip + fat LTO + 1 CGU** | **41.96 (−10.47, −20%)** | **4.12 (−3.25, −44%)** | **3.19 (−1.23, −28%)** |
+| same + `opt-level = "s"` | 39.62 (−12.82, −24%) | 3.39 (−3.97, −54%) | 2.68 (−1.74, −39%) |
+| strip + fat LTO + 1 CGU + abort | 39.15 (−13.28) | 3.39 (−3.97) | 2.71 (−1.71) |
+
+**Both together** (measured: the re-encoded portraits below copied into `app/src/assets`, `npm run build`, then the
+strip + fat LTO + 1 CGU build): `shifu-app` **16.90 MB**, down from 52.44 MB (−68%); `__TEXT,__const` 6.0 MB,
+`__LINKEDIT` 0.2 MB. With the relay and CLI on the same profile, a 0.4.21 Shifu.app would be about 28 MB instead of
+about 68 MB (est.: the measured parts summed with tmux, the phone page and the helper unchanged).
 
 Notes: a fresh 0.4.21 `shifu-app` (52.4 MB) is 1.5 MB larger than the installed 0.4.16 one. Single settings
 overlap: fat LTO and one codegen unit each remove the cross-unit duplication, so their gains do not add; `strip`
 adds on top of both. `opt-level = "s"` alone makes the binaries *larger* (less inlining without LTO, so more
 call-site glue), but it shrinks them once LTO is on. Clean release build times (machine busy, so rough): CLI 12 s →
-32 s, relay 23 s → 49 s, app 66 s → TBD with strip + fat LTO + 1 CGU.
+32 s, relay 23 s → 49 s, app 66 s → 154 s with strip + fat LTO + 1 CGU.
 
 **Portrait re-encoding** (measured: `cwebp` 1.6 on all 288 files; script in section 6):
 
@@ -89,7 +94,7 @@ call-site glue), but it shrinks them once LTO is on. Clean release build times (
 | **lossy q85, full 304×342 (2× the 152 px box), faces 96×96** | **4.39 MB (−24.9)** | 4.13 MB | 0.26 MB |
 | lossless, same reduced sizes | 15.68 MB | 14.94 MB | 0.74 MB |
 
-A side-by-side look at one portrait showed no visible difference at the size it is shown; all of them need a look
+A side-by-side look at one portrait (calico, folded, long, amber) showed no visible difference at the size it is shown; all of them need a look
 before shipping (section 5, PR 1).
 
 ### 2.2 Memory (running system)
@@ -98,7 +103,7 @@ Measured with `footprint <pid>` and `vmmap -summary <pid>` (no sudo, no prompt),
 
 | Process | Footprint | Notes |
 |---|---|---|
-| WebKit WebContent of the app window | **842 MB** | RSS only 300 MB. `vmmap`: "Untagged" 508 MB *swapped* in 9,505 regions (written once, then never touched), "WebKit Malloc" 234 MB dirty, JIT code 11 MB |
+| WebKit WebContent of the app window | **842 MB** | RSS only 300 MB. `vmmap`: "Untagged" 508 MB *swapped* in 9,505 regions (pages not touched for long enough that macOS compressed or swapped them), "WebKit Malloc" 234 MB dirty, JIT code 11 MB |
 | `shifu-app` | 82 MB | 52 MB malloc, 12 MB WebKit malloc, 18 MB clean mapped files |
 | WebKit GPU of the app | 80 MB | |
 | tmux server (`-L shifu-app`, ~30 panes, `history-limit 50000`) | 13 MB | |
@@ -124,11 +129,11 @@ live application data; section 3.2 shows what is most likely holding it.
 | `shifu sidebar` × 4 | 0.45% each (~160 CPU-min in 24 d) | 0.2% each |
 | `shifu-remote` | 0.02% | 0.0% |
 
-Together about 8–9% of one core, all day, mostly while nobody looks at the window.
+Together about 8–9% of one core at the time of measuring, and about 8.8% averaged since each process started.
 
 ### 2.4 Experiments
 
-**WebKit delivery benchmark** (measured; `evalbench.swift`, section 6): an off-screen `WKWebView` (no window) receives
+**WebKit delivery benchmark** (measured; `scripts/perf/webkit-delivery.swift`): an off-screen `WKWebView` (no window) receives
 16 KiB terminal-like chunks (escape sequences, box drawing, CJK) three ways. Fresh WebContent footprint is ~12 MB.
 
 | Delivery | Delivered | WebContent CPU | Footprint after | After 15 s idle |
@@ -140,27 +145,30 @@ Together about 8–9% of one core, all day, mostly while nobody looks at the win
 | page pulls batches (one call, many fetches) | 942 MB | 6.5 s | 62 MB | **14 MB** |
 
 The eval path keeps memory that grows with the volume delivered and is not given back after the page goes idle;
-the pull path returns to baseline. This matches the 508 MB of written-once "Untagged" pages in the real WebContent.
+the pull path returns to baseline. This fits the 508 MB of swapped-out "Untagged" pages in the real WebContent.
 It is a strong lead, not proof: the real chunks are usually smaller than 16 KiB, and the agents snapshot (also an
 `emit`, about twice a second while agents work) goes the same way.
 
-**Headless frontend idle profile** (measured; `idle.mjs`, section 6): the real `main.ts` in headless Chromium against
+**Headless frontend idle profile** (measured; `scripts/perf/frontend-idle.mjs`): the real `main.ts` in headless Chromium against
 a fake backend (the pattern of `app/tests/sleep-idle.test.mjs`), 30 conversations, 20 s window, Chrome DevTools
 Protocol `Performance.getMetrics`:
 
 | Scene | Main-thread task time | Style recalcs | JS heap | DOM nodes |
 |---|---|---|---|---|
-| 0 running | 8.2 ms/s | 60 /s | 10.7 MB | 1,410 |
-| 10 running | 16.5 ms/s | 60 /s | 10.6 MB | 1,305 |
-| 30 running | 17.5 ms/s | 60 /s | 10.5 MB | 1,202 |
-| 10 running, CSS animations off | **0.8 ms/s** | 0.45 /s | 11.1 MB | 1,413 |
+| 0 running | 6.1 ms/s | ~60 /s | 10.7 MB | 1,410 |
+| 10 running | 13.3 ms/s | ~60 /s | 10.6 MB | 1,305 |
+| 30 running | 18.4 ms/s | ~60 /s | 10.5 MB | 1,202 |
+| 0 or 10 running, CSS animations off | **0.7–0.8 ms/s** | 0.45 /s | 11.1 MB | 1,413 |
 
 Script time is ~0.1 ms/s in every row: the idle cost is the endless CSS animations, which restyle at 60 frames a
 second (`style.css:562-563` header cat, `:1476` `dot-pulse` on `box-shadow`, `:1522` `dot-spin`, `:4055`
 `watch-breathe`). Chromium is not WebKit; on the Mac the same frames also cost the WebKit GPU process.
 
-**CLI start** (measured; 5 × 200 runs): `shifu help` takes ~4.5 ms per run, the same as a hello-world Rust binary
-with or without AppKit linked. Process start is not worth optimising; the number of processes is (section 3.3).
+**CLI start** (measured on a quiet machine; median of 5 × 200 runs, each through `env`): `shifu help` 4.7 ms; a
+hello-world Rust binary 2.75 ms, the same binary linking AppKit, Foundation, CoreGraphics and LocalAuthentication
+(as the CLI does, for `src/browser/focus.rs:40`, `src/computer/foreground.rs:226` and `src/sign_auth.m`) 4.56 ms.
+So about 1.8 ms of every `shifu` start is loading frameworks most commands never use. It matters because every
+agent tool call runs two hooks (`PreToolUse`, `PostToolUse`); the LTO profile does not change start time (4.6–4.9 ms).
 
 ## 3. Where it goes
 
@@ -253,9 +261,9 @@ days, L a week or more.
 | # | Change | Expected gain | Risk | Effort | How to verify |
 |---|---|---|---|---|---|
 | 1 | Re-encode the cat portraits: lossy WebP q85, full 304×342, faces 96×96 (a build step or committed files) | **−24.9 MB** app and ~−24 MB zip (measured, 29.26 → 4.39 MB) | Low: visual quality; check every portrait at 1× and 2× | S | `scripts/perf-baseline.sh` `app/dist:*.webp`; screenshots of picker, sidebar, header |
-| 2 | `[profile.release]` strip = "symbols", lto = "fat", codegen-units = 1 in all three `Cargo.toml` | app −TBD MB, relay −3.25 MB, CLI −1.23 MB (measured) | Low: longer release builds (≈2–3×); crash reports lose symbol names (keep a dSYM or build with `split-debuginfo` if wanted) | S | perf-baseline before/after; full `cargo test`; smoke the packaged app |
-| 3 | Stop endless animations when they are not needed: pause on window blur as well as hidden; `dot-pulse` on `opacity`/`transform` of a pseudo-element instead of `box-shadow`; a static or slow-stepped "running" mark | Page main thread 8–17 → ~1 ms/s (measured headless); est. 1–3% of a core across WebContent + GPU on the Mac | Low: looks less alive | S | `idle.mjs` scene rows; `top` of a dev instance's WebContent/GPU |
-| 4 | Terminal output without `eval`: raw bytes per PTY over a `tauri::ipc::Channel`, or a pull (`pty_read` returning bytes, which also replaces `pty_ack`); `term.write(Uint8Array)` | Est. most of the WebContent growth (benchmark: 65–133 MB kept per 314–942 MB vs 14 MB); fewer copies and no JSON escaping | Medium: ordering, flow control, reattach; tests exist for flow control | M | `evalbench.swift`-style soak on a dev build; `footprint` of a dev instance after replaying a recorded stream |
+| 2 | `[profile.release]` strip = "symbols", lto = "fat", codegen-units = 1 in all three `Cargo.toml` | app −10.47 MB, relay −3.25 MB, CLI −1.23 MB (measured) | Low: longer release builds (≈2–3×); crash reports lose symbol names (keep a dSYM or build with `split-debuginfo` if wanted) | S | perf-baseline before/after; full `cargo test`; smoke the packaged app |
+| 3 | Stop endless animations when they are not needed: pause on window blur as well as hidden; `dot-pulse` on `opacity`/`transform` of a pseudo-element instead of `box-shadow`; a static or slow-stepped "running" mark | Page main thread 6–18 → ~0.8 ms/s (measured headless); est. 1–3% of a core across WebContent + GPU on the Mac | Low: looks less alive | S | `scripts/perf/frontend-idle.mjs` scenes; `top` of a dev instance's WebContent/GPU |
+| 4 | Terminal output without `eval`: raw bytes per PTY over a `tauri::ipc::Channel`, or a pull (`pty_read` returning bytes, which also replaces `pty_ack`); `term.write(Uint8Array)` | Est. most of the WebContent growth (benchmark: 65–133 MB kept per 314–942 MB vs 14 MB); fewer copies and no JSON escaping | Medium: ordering, flow control, reattach; tests exist for flow control | M | `scripts/perf/webkit-delivery.swift`-style soak on a dev build; `footprint` of a dev instance after replaying a recorded stream |
 | 5 | Detach or freeze terminals nobody sees: `display: none` on hidden tab hosts so xterm pauses, a smaller park limit/time, stop acknowledging (so flow control stops reading) for off-screen terminals | Est. ~75% of xterm parse/draw CPU while agents stream; fewer `tmux attach` clients | Low–medium: OSC 52 visibility check (`terminal.ts:198`), focus timing, repaint on show | S–M | headless scene with 6 hidden + 1 shown terminal replaying output |
 | 6 | Agents watcher: read `.git/HEAD` (and worktree `gitdir`) instead of spawning `git`; 2–5 s period while hidden; later a tmux control-mode client + folder watch instead of polling | −96 git spawns/min (est. from code, 8 folders); −216 spawns/min hidden; est. 0.7–1.8% of a core system-wide | Low for git; medium for control mode | S, then L | count spawns with `sudo`-free `ps` sampling on a dev instance; unit tests for HEAD parsing |
 | 7 | Agents snapshot: send only changed agents, over a channel; repaint only changed rows | Est. less WebContent growth (same mechanism as 4) and CPU while agents work | Low–medium | M | payload size/rate logged in a dev build |
@@ -268,7 +276,8 @@ days, L a week or more.
 | 14 | `opt-level = "s"` with LTO for the relay and the CLI (not the app); `panic = "abort"` for the app only after an audit of its threads | relay −0.73 MB, CLI −0.51 MB more than row 2 (measured) | Low for `s` (both are I/O-bound); medium for abort | S | perf-baseline; relay latency unchanged in its tests |
 | 15 | Raise `ACK_MS` from 5 to 16–50 ms (unless 4 removes acks) | Up to 200 → 20–60 IPC calls/s per busy terminal (from code) | Low: 640 KiB in-flight window is ample | S | flow-control tests |
 | 16 | Bound the search cache (per conversation and total, drop exited ones after a while) | Unknown today; a cap on growth | Low | S | log the cache's bytes |
-| 17 | `scrollback: 0` for agent terminals (tmux keeps history); `_serve` blocking accept instead of 50 ms polling; wasm `opt-level = "z"` | Small (≤ 2 MB per terminal worst case; 20 wake-ups/s while `_serve` lives; ≤ 50 KB) | Low | S | |
+| 17 | Load AppKit/CoreGraphics/LocalAuthentication only where used (`dlopen` or a helper), so hooks and most CLI commands start without them | ~1.8 ms of ~4.7 ms per `shifu` start (measured with hello-world binaries); est. well under 1% of a core even with busy agents | Low–medium: link-time to run-time lookup for three call sites | S | `startup` timing loop as in 2.4 |
+| 18 | `scrollback: 0` for agent terminals (tmux keeps history); `_serve` blocking accept instead of 50 ms polling; wasm `opt-level = "z"` | Small (≤ 2 MB per terminal worst case; 20 wake-ups/s while `_serve` lives; ≤ 50 KB) | Low | S | |
 
 ## 5. Order of pull requests
 
@@ -277,7 +286,7 @@ Small, separate, each showing `scripts/perf-baseline.sh` (size) or the matching 
 1. **Portraits** (row 1). Biggest, safest size win. One PR: a script that regenerates the WebP files from the current
    ones, the regenerated files, screenshots. App −24.9 MB.
 2. **Release profile** (row 2). Three `[profile.release]` blocks; note the longer build in `docs/RELEASING.md` if it
-   matters for CI time. App −TBD MB, relay −3.3 MB, CLI −1.2 MB.
+   matters for CI time. App −10.5 MB, relay −3.3 MB, CLI −1.2 MB.
 3. **Animations** (row 3). CSS and `visibility.ts`; the headless scene from section 2.4 as a test that counts style
    recalcs while idle.
 4. **Watchers without spawns** (rows 6, 12, 11). `.git/HEAD`, libproc, the sidebar's redraw-on-change.
@@ -286,7 +295,7 @@ Small, separate, each showing `scripts/perf-baseline.sh` (size) or the matching 
 6. **Terminal output without eval** (rows 4, 15, then 7). The largest memory change and the riskiest; after it, the
    agents snapshot the same way. Before starting, confirm the lead on a dev instance (section 7).
 7. **Browser Use idle exit** (row 8).
-8. **Start-up and bundle** (row 13), then the small ones (14, 16, 17).
+8. **Start-up and bundle** (row 13), then the small ones (14, 16, 17, 18).
 
 1–3 can go in parallel; 4 and 5 touch the same threads and are best done in that order.
 
@@ -305,9 +314,11 @@ Small, separate, each showing `scripts/perf-baseline.sh` (size) or the matching 
   `scripts/build-remote-crypto.sh` once).
 - Portraits: `for f in app/src/assets/cats/painted/*.webp; do cwebp -q 85 -alpha_q 90 -m 6 -resize W H "$f" -o
   out/$(basename "$f"); done` with 304×342 for full portraits and 96×96 for `*-face.webp`.
-- WebKit delivery benchmark and headless idle profile: the two scripts used here are attached to the pull request
-  that adds this document. The headless one is `app/tests/sleep-idle.test.mjs`'s fake backend plus CDP
-  `Performance.getMetrics`; it is worth turning into a test in PR 3.
+- Release-profile matrix in one go: `scripts/perf/release-matrix.sh` (all variants, all three binaries; slow).
+- WebKit delivery benchmark: `swiftc -O scripts/perf/webkit-delivery.swift -o /tmp/wd && /tmp/wd eval 20000` (also
+  `channel`, `pull`). It opens no window.
+- Headless idle profile: `scripts/perf/frontend-idle.mjs <running> <total> [noanim]` (usage in the file). It is
+  `app/tests/sleep-idle.test.mjs`'s fake backend plus CDP `Performance.getMetrics`; worth turning into a test in PR 3.
 - Spawn counts and timer tables: read from the code at 94e48a2 (file:line above).
 
 ## 7. Not measured, and what would settle it
