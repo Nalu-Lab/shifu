@@ -265,12 +265,17 @@ const SHOWN: Duration = Duration::from_secs(300);
 /// bottom bar, so a window merely behind another one still shows it). Numbers past 10 minutes old are marked stale on the
 /// page; coming back on screen after longer than `SHOWN` starts a round at once.
 const UNSEEN: Duration = Duration::from_secs(1800);
+/// A request this soon after a round ended is answered by it: on a reveal in front the window's report wakes the
+/// reader and the page's request follows, and a quick round (Kimi's `curl`) can end before that request arrives.
+const SAME_OCCASION: Duration = Duration::from_secs(5);
 
 /// All explicit requests wake the existing reader threads; a client is never queried concurrently.
 /// Repeated opens/focus events coalesce to at most one query per minute per provider.
 pub struct Refresh {
     schedule: Mutex<Schedule>,
     wake: Condvar,
+    /// `SAME_OCCASION`; shorter in tests.
+    same_occasion: Duration,
 }
 
 #[derive(Clone, Copy)]
@@ -279,11 +284,13 @@ struct Schedule {
     generation: u64,
     /// Whether the window is shown, as `hidden::report` passes it on. Until the page says, it is taken to be.
     shown: bool,
+    /// When the last request came.
+    asked_at: Option<Instant>,
 }
 
 impl Default for Refresh {
     fn default() -> Self {
-        Self { schedule: Mutex::new(Schedule { generation: 0, shown: true }), wake: Condvar::new() }
+        Self { schedule: Mutex::new(Schedule { generation: 0, shown: true, asked_at: None }), wake: Condvar::new(), same_occasion: SAME_OCCASION }
     }
 }
 
@@ -322,7 +329,9 @@ impl Refresh {
     }
 
     pub fn request(&self) {
-        self.lock().generation += 1;
+        let mut schedule = self.lock();
+        schedule.generation += 1;
+        schedule.asked_at = Some(Instant::now());
         self.wake.notify_all();
     }
 
@@ -336,15 +345,20 @@ impl Refresh {
         }
     }
 
-    /// After a round that started at `started`, waits until the next is due. Every request made until now is
-    /// answered by that round, one made while it ran too: on a reveal in front the window's report wakes the reader
-    /// and the page's request follows a moment later, and one round answers both. `on_screen_pace`: the reader keeps
-    /// the on-screen pace even while the window is hidden.
+    /// After a round that started at `started`, waits until the next is due. Requests made while the round ran, or
+    /// within `SAME_OCCASION` after it ended, are answered by it: on a reveal in front the window's report wakes the
+    /// reader and the page's request follows a moment later, and one round answers both, whichever comes first and
+    /// however quick the round. `on_screen_pace`: the reader keeps the on-screen pace even while the window is hidden.
     fn after_round(&self, started: Started, on_screen_pace: bool) {
+        let ended = Instant::now();
         let mut schedule = self.lock();
-        let seen = schedule.generation;
+        let mut seen = schedule.generation;
         let pace = |s: Schedule| Schedule { shown: s.shown || on_screen_pace, ..s };
-        while let Some(left) = wait_left(pace(*schedule), seen, started.elapsed()) {
+        loop {
+            if schedule.asked_at.is_some_and(|at| at.saturating_duration_since(ended) < self.same_occasion) {
+                seen = schedule.generation;
+            }
+            let Some(left) = wait_left(pace(*schedule), seen, started.elapsed()) else { return };
             schedule = self.wake.wait_timeout(schedule, left).expect("quota refresh wait").0;
         }
     }
@@ -972,7 +986,7 @@ mod tests {
 
     #[test]
     fn queued_refreshes_coalesce_and_wake_the_existing_reader() {
-        let refresh = Arc::new(Refresh::default());
+        let refresh = quick();
         // Twenty requests before a round ends (the window coming forward, Refresh clicked while it ran) are answered
         // by it: the reader waits its normal period, here the 2 seconds left of 5 minutes.
         for _ in 0..20 { refresh.request(); }
@@ -986,6 +1000,11 @@ mod tests {
         // One after it, with the round over a minute old, wakes the reader at once.
         ask_until_woken(&refresh, &rx);
         reader.join().unwrap();
+    }
+
+    /// A schedule whose `SAME_OCCASION` is 200 ms, so that a test need not wait 5 seconds to ask again.
+    fn quick() -> Arc<Refresh> {
+        Arc::new(Refresh { same_occasion: Duration::from_millis(200), ..Refresh::default() })
     }
 
     /// Asks until the reader is woken. A request is answered by the round before it when the reader has not yet taken
@@ -1010,7 +1029,7 @@ mod tests {
     /// given what the page says when. The reader's first round is at 0, as when the app starts.
     fn rounds(hours: u64, changes: &[(u64, Change)]) -> Vec<u64> {
         let end = hours * 3600;
-        let mut schedule = Schedule { generation: 0, shown: true };
+        let mut schedule = Schedule { generation: 0, shown: true, asked_at: None };
         let (mut seen, mut last, mut now, mut next) = (0, 0, 0, 0);
         let mut started = vec![0];
         loop {
@@ -1060,7 +1079,7 @@ mod tests {
 
     #[test]
     fn coming_on_screen_wakes_a_reader_whose_numbers_are_old() {
-        let refresh = Arc::new(Refresh::default());
+        let refresh = quick();
         refresh.set_shown(false);
         let signal = refresh.clone();
         let (tx, rx) = std::sync::mpsc::channel();
@@ -1084,7 +1103,7 @@ mod tests {
     fn a_reveal_in_front_starts_one_round_not_two() {
         // The window shows: its report woke the reader and a round started (here 90 seconds ago, so that a second
         // round a minute after it would be due now). The page, in front, asks too, while that round runs.
-        let refresh = Arc::new(Refresh::default());
+        let refresh = quick();
         let started = Started::ago(Duration::from_secs(90));
         refresh.request();
         let signal = refresh.clone();
@@ -1100,6 +1119,21 @@ mod tests {
         refresh.set_shown(true);
         assert!(rx.recv_timeout(Duration::from_millis(50)).is_err());
         // Only a request after the round brings the next one forward.
+        ask_until_woken(&refresh, &rx);
+        reader.join().unwrap();
+
+        // A quick round (Kimi's `curl`) can end before the page's request arrives: a request a moment after the
+        // round ended is the same occasion, and answered by it too.
+        let signal = refresh.clone();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let reader = std::thread::spawn(move || {
+            signal.after_round(Started::ago(Duration::from_secs(90)), false);
+            tx.send(()).unwrap();
+        });
+        std::thread::sleep(Duration::from_millis(20));
+        refresh.request();
+        assert!(rx.recv_timeout(Duration::from_millis(100)).is_err(), "a second round a minute after the first");
+        // A request later than that is a new one.
         ask_until_woken(&refresh, &rx);
         reader.join().unwrap();
     }
