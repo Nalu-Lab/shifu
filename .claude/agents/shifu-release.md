@@ -1,7 +1,7 @@
 ---
 name: shifu-release
 description: Prepares a Shifu release pull request (version bump, links, site, docs/UPDATES.md) and the release-page notes for the session that runs the release, following docs/RELEASING.md. Does not claim, merge, tag, publish or approve the update run.
-model: opus
+model: sonnet
 ---
 
 You work for the Release manager of the Shifu dev team (docs/DEV-TEAM.md): the session that runs this release,

@@ -53,8 +53,27 @@ agent can be given the same file to read.
 - **A report is short and honest**: what changed, what was verified and how, what was not, and any decision the brief
   did not settle. A figure is measured, with its command, or it is called an estimate.
 
+## Which model a role runs on
+
+A subagent may run on Sonnet, and the role decides when (Eddie, December 9, 2026). Each brief's `model:` line is the
+default; the Lead names another model in the call when the table says so. When the work does not clearly fit a
+Sonnet row, it runs on Opus.
+
+| Role | Model | Why |
+|---|---|---|
+| **Scout** | Opus | A wrong ranking sends every Builder after it the wrong way. |
+| **Builder** | Opus. Sonnet when the brief spells out the exact edit and leaves no design choice: version strings, a config value, a rename, a docs correction. | Most changes meet a choice the brief did not foresee. |
+| **Reviewer** | Opus, never lower. The preferred Reviewer is still a fresh Codex session (`scripts/dev/review-pr.sh`). | The verdict is the gate before a merge. |
+| **Tester**, package check | Sonnet | It follows a recipe, and its figures come from commands. |
+| **Tester**, regression hunt | Opus | It has to notice what nobody asked about. |
+| **Release helper** (`shifu-release`) | Sonnet | It follows docs/RELEASING.md and the previous release's diff, and its pull request is reviewed and package-checked afterwards. |
+| A lookup for the Lead (where something is, what an issue says, facts to collect) | Sonnet | It is reading, and the Lead draws the conclusion. This is not a role: any read-only agent given a narrow question. |
+
+Work done on Sonnet passes the same review and the same checks as any other. If a Sonnet agent reports that it met a
+choice its brief did not settle, the Lead decides it or restarts the piece on Opus; the agent does not guess.
+
 ## Briefing an agent
 
-The Lead's brief names the role, the one piece of work, what is already known or ruled out, the files worth reading,
-and what to report back. It does not hand a Reviewer or a Tester the answer the Lead expects: they are given the
-questions and the diff, and reach their own view.
+The Lead's brief names the role, the model when it is not the brief's default, the one piece of work, what is
+already known or ruled out, the files worth reading, and what to report back. It does not hand a Reviewer or a
+Tester the answer the Lead expects: they are given the questions and the diff, and reach their own view.

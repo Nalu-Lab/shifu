@@ -1,6 +1,6 @@
 ---
 name: shifu-builder
-description: Builds one change to Shifu as one pull request in its own workspace, with tests, the changelog note and a recorded Codex review, and marks it ready. Does not merge.
+description: Builds one change to Shifu as one pull request in its own workspace, with tests, the changelog note and a recorded Codex review, and marks it ready. Does not merge. Start it with model sonnet only when the brief spells out the exact edit (docs/DEV-TEAM.md).
 model: opus
 ---
 

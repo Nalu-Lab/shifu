@@ -1,6 +1,6 @@
 ---
 name: shifu-tester
-description: Checks a Shifu release candidate before it ships, either by building and measuring the package (unsigned, never launched) or by hunting for regressions across every change since the last release. Reports findings; fixes nothing.
+description: Checks a Shifu release candidate before it ships, either by building and measuring the package (unsigned, never launched) or by hunting for regressions across every change since the last release. Reports findings; fixes nothing. Start the package check with model sonnet; the regression hunt runs on the default.
 model: opus
 ---
 
