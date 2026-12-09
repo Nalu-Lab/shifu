@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Tests for encode-portraits.py: it never writes a lossy portrait over the lossless master it was made from.
+"""Tests for encode-portraits.py: it never writes a lossy portrait over a lossless master.
 
     python3 scripts/test_encode_portraits.py
 """
@@ -14,6 +14,9 @@ import unittest
 sys.dont_write_bytecode = True
 HERE = os.path.dirname(os.path.abspath(__file__))
 SCRIPT = os.path.join(HERE, "encode-portraits.py")
+spec = importlib.util.spec_from_file_location("encode_portraits", SCRIPT)
+ep = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(ep)
 MASTERS = ("orange-pointed-long-green.webp", "orange-pointed-green-face.webp")
 
 
@@ -63,6 +66,77 @@ class RefuseOverwriteTest(unittest.TestCase):
         os.mkdir(out)
         os.link(os.path.join(self.masters, MASTERS[0]), os.path.join(out, MASTERS[0]))
         self.assertRefusedAndUntouched(run("--from", self.masters, "--out", out))
+
+    def assertRefusedBeforeWriting(self, out):
+        before = sorted(os.listdir(out))
+        self.assertRefusedAndUntouched(run("--from", self.masters, "--out", out))
+        self.assertEqual(sorted(os.listdir(out)), before)
+
+    def test_output_file_linked_to_another_master(self):
+        out = os.path.join(self.tmp.name, "out")
+        os.mkdir(out)
+        # out/A -> src/B: writing portrait A would replace master B.
+        os.symlink(os.path.join(self.masters, MASTERS[1]), os.path.join(out, MASTERS[0]))
+        self.assertRefusedBeforeWriting(out)
+
+    def test_output_file_hard_linked_to_another_master(self):
+        out = os.path.join(self.tmp.name, "out")
+        os.mkdir(out)
+        os.link(os.path.join(self.masters, MASTERS[0]), os.path.join(out, MASTERS[1]))
+        self.assertRefusedBeforeWriting(out)
+
+
+class WriteOutputTest(unittest.TestCase):
+    """write_output on its own, as if the guard had missed a link: the link is replaced, its target keeps its bytes."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.master = os.path.join(self.tmp.name, "master.webp")
+        with open(self.master, "wb") as f:
+            f.write(b"lossless master")
+        self.out = os.path.join(self.tmp.name, "out")
+        os.mkdir(self.out)
+        self.dest = os.path.join(self.out, "portrait.webp")
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def produce(self, path):
+        with open(path, "wb") as f:
+            f.write(b"lossy portrait")
+
+    def assertReplaced(self):
+        with open(self.master, "rb") as f:
+            self.assertEqual(f.read(), b"lossless master")
+        self.assertFalse(os.path.islink(self.dest))
+        with open(self.dest, "rb") as f:
+            self.assertEqual(f.read(), b"lossy portrait")
+        self.assertEqual(os.listdir(self.out), ["portrait.webp"])
+
+    def test_symlinked_output_is_replaced_not_written_through(self):
+        os.symlink(self.master, self.dest)
+        ep.write_output(self.dest, self.produce)
+        self.assertReplaced()
+
+    def test_hard_linked_output_is_replaced_not_written_through(self):
+        os.link(self.master, self.dest)
+        ep.write_output(self.dest, self.produce)
+        self.assertReplaced()
+
+    def test_failed_encode_leaves_no_temporary_file_and_the_old_output(self):
+        with open(self.dest, "wb") as f:
+            f.write(b"old portrait")
+
+        def fail(path):
+            with open(path, "wb") as f:
+                f.write(b"half")
+            raise RuntimeError("cwebp failed")
+
+        with self.assertRaises(RuntimeError):
+            ep.write_output(self.dest, fail)
+        self.assertEqual(os.listdir(self.out), ["portrait.webp"])
+        with open(self.dest, "rb") as f:
+            self.assertEqual(f.read(), b"old portrait")
 
 
 @unittest.skipUnless(importlib.util.find_spec("PIL") and shutil.which("cwebp"), "needs Pillow and cwebp")
