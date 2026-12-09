@@ -1,3 +1,4 @@
+import { contactNote } from "./contactnote";
 import { FitAddon } from "@xterm/addon-fit";
 import { PtySize } from "./ptysize";
 import { Terminal } from "@xterm/xterm";
@@ -139,7 +140,7 @@ export class TerminalPanel implements IContentRenderer {
     this.banner.hidden = true;
     this.host.className = "term-host";
     this.host.append(this.strip.element);
-    this.element.append(this.banner, this.host);
+    this.element.append(this.banner, this.host, contactNote(() => findAgent(this.name)?.session_id ?? undefined, reportError));
   }
 
   init(params: GroupPanelPartInitParameters): void {

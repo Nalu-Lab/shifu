@@ -4980,3 +4980,20 @@ body.fullscreen.side-hidden .team-bar {
   line-height: 16px;
   vertical-align: 1px;
 }
+
+.term-panel { position: relative; }
+.contact-note {
+  position: absolute; top: 5px; right: 14px; z-index: 3;
+  max-width: calc(100% - 24px); max-height: calc(100% - 12px); overflow: auto;
+  border: 1px solid var(--line); border-radius: var(--radius);
+  background: var(--bg-pop); color: var(--text);
+}
+.contact-note summary { padding: 3px 8px; cursor: pointer; color: var(--text-2); font-size: 12px; }
+.contact-note[open] { width: 300px; box-shadow: 0 3px 12px var(--shadow); }
+.contact-note > div { padding: 2px 8px 8px; }
+.contact-note ul { list-style: none; margin: 0; padding: 0; }
+.contact-note li, .contact-note form { display: flex; align-items: center; gap: 6px; margin-top: 6px; }
+.contact-note li span, .contact-note input { flex: 1; min-width: 0; overflow-wrap: anywhere; }
+.contact-note button, .contact-note input, .contact-note select {
+  font: inherit; color: var(--text); background: var(--bg); border: 1px solid var(--line-strong); border-radius: 4px; padding: 3px 5px;
+}
