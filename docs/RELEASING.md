@@ -29,10 +29,11 @@ when something fails. The scripts are the source of truth: `.github/workflows/re
    `latest.json`, or the feed already offers something newer). A run nobody approves fails after 30 days: start
    the workflow by hand for that tag. A second run waits behind one that is still waiting for approval, and a
    third replaces the second, so approve or reject the waiting run before publishing again or rolling back.
-   The agent holding the release claim may approve the run only after Eddie has said yes to this release's update
-   in the conversation, and writes his words and the date in the approval comment
+   The agent holding the release claim approves the run when the release went out under AGENTS.md rule 3, and
+   writes in the approval comment which it was: the rule's conditions held, or Eddie said yes to this release in
+   the conversation (then his words and the date)
    (`gh api -X POST repos/Nalu-Lab/shifu/actions/runs/<run>/pending_deployments -F 'environment_ids[]=<id>' -f state=approved -f comment=…`;
-   the id comes from a GET of the same path). A "yes" for one release does not cover the next. Nobody bypasses
+   the id comes from a GET of the same path). A yes Eddie gave for one release does not cover a later one that fails the conditions. Nobody bypasses
    the environment, though the shared GitHub account would allow it.
 
 Nothing is public until the draft is published. A broken draft can simply be deleted together with its tag.
