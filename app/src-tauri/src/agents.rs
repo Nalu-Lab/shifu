@@ -432,6 +432,8 @@ mod tests {
         let Some(root) = std::env::var_os("SHIFU_SPAWN_MEASURE").map(std::path::PathBuf::from) else {
             let temp = crate::githead::tests::Temp::new("spawns");
             let root = temp.0.clone();
+            let token = format!("{}-{:?}", std::process::id(), std::time::SystemTime::now());
+            std::fs::write(root.join("measure-token"), &token).unwrap();
             let which = |name: &str| String::from_utf8(Cmd::new("/usr/bin/which").arg(name).output().unwrap().stdout).unwrap().trim().to_string();
             // tmux as the app finds it (an installed one first, then PATH without Orca's stand-in), not just `which`.
             let real_tmux = shifu::tmux::choose_tmux(None, &[Path::new("/opt/homebrew/bin/tmux"), Path::new("/usr/local/bin/tmux")],
@@ -459,6 +461,7 @@ mod tests {
             }
             let status = child
                 .env("SHIFU_SPAWN_MEASURE", &root)
+                .env("SHIFU_SPAWN_TOKEN", &token)
                 .env("SHIFU_HOME", root.join("home"))
                 .env("SHIFU_TMUX", bin.join("tmux"))
                 .env("TMUX_TMPDIR", &sockets)
@@ -475,6 +478,10 @@ mod tests {
         let (home, log, real_tmux) = (root.join("home"), root.join("spawns.log"), std::env::var("REAL_TMUX").unwrap());
         assert!(root.starts_with(std::env::temp_dir()) && root.file_name().unwrap().to_string_lossy().starts_with("shifu-githead-spawns-"),
             "not a measurement folder: {}", root.display());
+        // The folder is this parent's: it wrote the token there, and only the child it started was told it. Only
+        // then does anything under it get written or removed.
+        let token = std::env::var("SHIFU_SPAWN_TOKEN").expect("started without a token");
+        assert_eq!(std::fs::read_to_string(root.join("measure-token")).ok().as_deref(), Some(token.as_str()), "not this measurement's folder");
         assert_eq!(agent::shifu_home(), home, "the records would not go to the measurement's own home");
         assert!(std::env::var_os("TMUX_TMPDIR").is_some() && std::env::var_os("SHIFU_SOCKET").is_none(), "no private tmux");
         std::fs::create_dir_all(home.join("agents")).unwrap();

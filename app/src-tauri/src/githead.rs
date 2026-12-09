@@ -319,18 +319,17 @@ pub(crate) mod tests {
 
     #[test]
     fn a_temporary_folder_never_takes_over_one_that_was_already_there() {
-        let base = std::env::temp_dir().join(format!("shifu-githead-claim-{}", std::process::id()));
-        let _ = fs::create_dir(&base);
-        let taken = base.join("0");
-        fs::create_dir_all(&taken).unwrap();
+        // Everything inside a folder this test claimed itself, so its cleanup is the guard's.
+        let outer = Temp::new("claim");
+        let taken = outer.0.join("0");
+        fs::create_dir(&taken).unwrap();
         fs::write(taken.join("sentinel"), "kept").unwrap();
         let mut n = 0;
-        let temp = Temp::claim(|| { let path = base.join(n.to_string()); n += 1; path });
-        assert_eq!(temp.0, base.join("1"));
+        let temp = Temp::claim(|| { let path = outer.0.join(n.to_string()); n += 1; path });
+        assert_eq!(temp.0, outer.0.join("1"));
         drop(temp);
-        assert!(!base.join("1").exists(), "its own folder is removed");
+        assert!(!outer.0.join("1").exists(), "its own folder is removed");
         assert_eq!(fs::read_to_string(taken.join("sentinel")).unwrap(), "kept", "the folder it did not make is untouched");
-        fs::remove_dir_all(&base).unwrap();
     }
 
     pub(crate) fn git(dir: &Path, args: &[&str]) {
