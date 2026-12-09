@@ -3,7 +3,8 @@
 //   eval     one evaluateJavaScript per chunk with the data inlined, as Tauri's `emit` does today
 //   channel  a tiny eval per chunk and the bytes fetched as an ArrayBuffer, as a Tauri Channel does for >= 1 KiB
 //   pull     the page fetches batches of chunks itself (one call, many fetches)
-// Then prints the WebContent process's CPU time and footprint, right away and after 15 s idle.
+// Then prints the WebContent process's CPU time and footprint, right away and after 15 s idle. Sizes are binary:
+// MiB here, and `footprint` prints "MB" meaning MiB as well.
 //   swiftc -O scripts/perf/webkit-delivery.swift -o /tmp/webkit-delivery && /tmp/webkit-delivery eval 20000
 import Foundation
 import WebKit
@@ -99,8 +100,8 @@ Task { @MainActor in
     print("mode is eval, channel or pull"); exit(2)
   }
   let secs = Date().timeIntervalSince(t0)
-  let mb = Double(n * chunkData.count) / 1048576
-  print(String(format: "mode=%@ chunks=%d MB=%.0f wall=%.2fs (%.1f ms/MB)", mode, n, mb, secs, secs * 1000 / mb))
+  let mib = Double(n * chunkData.count) / 1048576
+  print(String(format: "mode=%@ chunks=%d MiB=%.0f wall=%.2fs (%.1f ms/MiB)", mode, n, mib, secs, secs * 1000 / mib))
   print("WebContent cpu: " + sh("/bin/ps", ["-o", "time=", "-p", String(pid)]).trimmingCharacters(in: .whitespacesAndNewlines))
   let total = (try? await web.evaluateJavaScript("total")) as? Int ?? -1
   guard total == n * perChunk else { fail("the page received \(total) characters, expected \(n * perChunk)") }

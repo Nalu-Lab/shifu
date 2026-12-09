@@ -5,7 +5,7 @@ where the time, memory and bytes go today, measured where it could be measured, 
 Nothing here is implemented yet.
 
 Numbers were taken on the development Mac (Apple M6, 12 cores, 24 GB, macOS 27) on 2026-12-08. The installed app is
-0.4.16; fresh builds are of `main` at 94e48a2 (0.4.21). MB means 10^6 bytes. **Measured** numbers say how they were
+0.4.16; fresh builds are of `main` at 94e48a2 (0.4.21). File and binary sizes are byte counts in MB = 10^6 bytes; memory and disk-usage figures are in MiB = 2^20 bytes, as `footprint`, `vmmap`, `top`, `du -h` and the scripts here report them (macOS's tools print MiB as "MB"). **Measured** numbers say how they were
 measured; **est.** marks an estimate and says how it was made.
 
 ## 1. In one page
@@ -13,7 +13,7 @@ measured; **est.** marks an estimate and says how it was made.
 | | Today | Where it goes | Biggest safe win |
 |---|---|---|---|
 | App size | Shifu.app 65.7 MB, 41.9 MB zipped alone (0.4.16) | `shifu-app` 50.9 MB, of which 29.3 MB are cat portraits embedded in the binary; symbols and unwind tables; no LTO | Re-encode the portraits and use strip + fat LTO + one codegen unit: `shifu-app` 52.4 → 16.9 MB (measured), app est. ~68 → ~28 MB |
-| Memory | About 1.0 GB footprint for Shifu's own processes | The window's WebKit process: **842 MB** footprint, 508 MB of it "Untagged" pages that macOS has swapped out because nothing touches them | Send terminal output over a channel or a pull instead of one `eval` per chunk (in a benchmark, the eval path kept ~55 MB per 314 MB delivered; the alternative returned to baseline) |
+| Memory | About 1.0 GiB footprint for Shifu's own processes | The window's WebKit process: **842 MiB** footprint, 508 MiB of it "Untagged" pages that macOS has swapped out because nothing touches them | Send terminal output over a channel or a pull instead of one `eval` per chunk (in a benchmark, the eval path kept ~55 MiB per 314 MiB delivered; the alternative returned to baseline) |
 | Idle CPU | About 8–9% of one core across Shifu's processes | App 2.0%, WebKit page 1.8–2.4%, WebKit GPU 1.7–2.2%, tmux 0.9%, 4 stray `shifu sidebar` 0.8% | Stop endless CSS animations when nothing needs them (headless: 6–18 ms/s of main-thread work drops to 0.8 ms/s) |
 | Process churn | ~280 short-lived subprocesses a minute from the app with 20 agents (est., from code) | `tmux list-panes` every 500 ms, `git branch` per folder every 5 s, `ps`/`pgrep`/`tmux` every 5 s | Read `.git/HEAD` directly; slow the watchers while the window is hidden |
 
@@ -88,7 +88,8 @@ call-site glue), but it shrinks them once LTO is on. Clean release build times, 
 build scripts included; one run each, wall clock, other agents may have been building on the same Mac): CLI 19 s →
 70 s, relay 33 s → 65 s, app 65 s → 224 s. The sizes matched the matrix above to the byte.
 
-**Portrait re-encoding** (measured: `cwebp` 1.6 on all 288 files; script in section 6):
+**Portrait re-encoding** (measured: `cwebp` 1.6 on all 288 files with `scripts/perf/portraits.sh`; the other rows
+used the same `cwebp` options without `-resize`, and `-lossless -z 9` with it):
 
 | Encoding | All 288 | Full (216) | Faces (72) |
 |---|---|---|---|
@@ -106,19 +107,19 @@ Measured with `footprint <pid>` and `vmmap -summary <pid>` (no sudo, no prompt),
 
 | Process | Footprint | Notes |
 |---|---|---|
-| WebKit WebContent of the app window | **842 MB** | RSS only 300 MB. `vmmap`: "Untagged" 508 MB *swapped* in 9,505 regions (pages not touched for long enough that macOS compressed or swapped them), "WebKit Malloc" 234 MB dirty, JIT code 11 MB |
-| `shifu-app` | 82 MB | 52 MB malloc, 12 MB WebKit malloc, 18 MB clean mapped files |
-| WebKit GPU of the app | 80 MB | |
-| tmux server (`-L shifu-app`, ~30 panes, `history-limit 50000`) | 13 MB | |
-| `shifu-remote serve` | 6.8 MB | idle relay |
-| `shifu sidebar` × 4 | 2.9 MB each | RSS 7 MB each; see 3.2 |
-| `tmux attach` × 8 (one per attached terminal) | RSS 0.8–5 MB each | |
-| Browser Use daemon (`cliDaemon.js colab`) and its Chrome | 82 MB + ~420 MB | only while a Browser Use session is open; see 3.2 |
+| WebKit WebContent of the app window | **842 MiB** | RSS only 300 MiB. `vmmap`: "Untagged" 508 MiB *swapped* in 9,505 regions (pages not touched for long enough that macOS compressed or swapped them), "WebKit Malloc" 234 MiB dirty, JIT code 11 MiB |
+| `shifu-app` | 82 MiB | 52 MiB malloc, 12 MiB WebKit malloc, 18 MiB clean mapped files |
+| WebKit GPU of the app | 80 MiB | |
+| tmux server (`-L shifu-app`, ~30 panes, `history-limit 50000`) | 13 MiB | |
+| `shifu-remote serve` | 6.8 MiB | idle relay |
+| `shifu sidebar` × 4 | 2.9 MiB each | RSS 7 MiB each; see 3.2 |
+| `tmux attach` × 8 (one per attached terminal) | RSS 0.8–5 MiB each | |
+| Browser Use daemon (`cliDaemon.js colab`) and its Chrome | 82 MiB + ~420 MiB | only while a Browser Use session is open; see 3.2 |
 
 The page's own data is small. In headless Chromium (section 2.4) the real `main.ts` with 30 conversations holds a
-10.7 MB JS heap and ~1,400 DOM nodes. xterm keeps 1,000 lines of scrollback by default, but agents run in tmux's
+10.7 MiB JS heap and ~1,400 DOM nodes. xterm keeps 1,000 lines of scrollback by default, but agents run in tmux's
 alternate screen, so each terminal holds about two screens: est. 144–240 KB per terminal (rows × columns × 12 bytes),
-worst case 2.4 MB. Computer-use screenshots and preview blob URLs are capped and revoked. So the 842 MB is not
+worst case 2.4 MiB. Computer-use screenshots and preview blob URLs are capped and revoked. So the 842 MiB is not
 live application data; section 3.2 shows what is most likely holding it.
 
 ### 2.3 CPU (running system)
@@ -137,18 +138,18 @@ Together about 8–9% of one core at the time of measuring, and about 8.8% avera
 ### 2.4 Experiments
 
 **WebKit delivery benchmark** (measured; `scripts/perf/webkit-delivery.swift`): an off-screen `WKWebView` (no window) receives
-16 KiB terminal-like chunks (escape sequences, box drawing, CJK) three ways. Fresh WebContent footprint is ~12 MB.
+16 KiB terminal-like chunks (escape sequences, box drawing, CJK) three ways. Fresh WebContent footprint is ~12 MiB.
 
 | Delivery | Delivered | WebContent CPU | Footprint after | After 15 s idle |
 |---|---|---|---|---|
-| one `evaluateJavaScript` per chunk with the data inlined — what Tauri's `emit` does (`tauri-2.12.5/src/event/mod.rs:194`) | 314 MB | 3.8 s | 64 MB | 65 MB |
-| same | 942 MB | 10.6 s | 117 MB | **133 MB** |
-| a tiny eval per chunk, bytes fetched as an ArrayBuffer — what a Tauri `Channel` does for ≥ 1 KiB | 314 MB | 4.6 s | 34 MB | 31 MB |
-| same | 942 MB | 8.8 s | 45 MB | 40 MB |
-| page pulls batches (one call, many fetches) | 942 MB | 6.5 s | 62 MB | **14 MB** |
+| one `evaluateJavaScript` per chunk with the data inlined — what Tauri's `emit` does (`tauri-2.12.5/src/event/mod.rs:194`) | 314 MiB | 3.8 s | 64 MiB | 65 MiB |
+| same | 942 MiB | 10.6 s | 117 MiB | **133 MiB** |
+| a tiny eval per chunk, bytes fetched as an ArrayBuffer — what a Tauri `Channel` does for ≥ 1 KiB | 314 MiB | 4.6 s | 34 MiB | 31 MiB |
+| same | 942 MiB | 8.8 s | 45 MiB | 40 MiB |
+| page pulls batches (one call, many fetches) | 942 MiB | 6.5 s | 62 MiB | **14 MiB** |
 
 The eval path keeps memory that grows with the volume delivered and is not given back after the page goes idle;
-the pull path returns to baseline. This fits the 508 MB of swapped-out "Untagged" pages in the real WebContent.
+the pull path returns to baseline. This fits the 508 MiB of swapped-out "Untagged" pages in the real WebContent.
 It is a strong lead, not proof: the real chunks are usually smaller than 16 KiB, and the agents snapshot (also an
 `emit`, about twice a second while agents work) goes the same way.
 
@@ -158,10 +159,10 @@ Protocol `Performance.getMetrics`:
 
 | Scene | Main-thread task time | Style recalcs | JS heap | DOM nodes |
 |---|---|---|---|---|
-| 0 running | 6.1 ms/s | ~60 /s | 10.7 MB | 1,410 |
-| 10 running | 13.3 ms/s | ~60 /s | 10.6 MB | 1,305 |
-| 30 running | 18.4 ms/s | ~60 /s | 10.5 MB | 1,202 |
-| 0 or 10 running, CSS animations off | **0.7–0.8 ms/s** | 0.45 /s | 11.1 MB | 1,413 |
+| 0 running | 6.1 ms/s | ~60 /s | 10.7 MiB | 1,410 |
+| 10 running | 13.3 ms/s | ~60 /s | 10.6 MiB | 1,305 |
+| 30 running | 18.4 ms/s | ~60 /s | 10.5 MiB | 1,202 |
+| 0 or 10 running, CSS animations off | **0.7–0.8 ms/s** | 0.45 /s | 11.1 MiB | 1,413 |
 
 Script time is ~0.1 ms/s in every row: the idle cost is the endless CSS animations, which restyle at 60 frames a
 second (`style.css:562-563` header cat, `:1476` `dot-pulse` on `box-shadow`, `:1522` `dot-spin`, `:4055`
@@ -188,7 +189,8 @@ agent tool call runs two hooks (`PreToolUse`, `PostToolUse`); the LTO profile do
    `src/computer/mcp.rs:796` rely on `catch_unwind` (a hook must never fail its agent), and in the app a panic in a
    PTY thread would end the whole app. Not recommended for the CLI; for the app only with care (row 14).
 4. **JS and CSS**, 1.4 MB, compressed in the binary, so small on disk. The single 1.17 MB chunk is dockview 348 KB,
-   xterm 331 KB, markdown-it family 96 KB, and app code; it matters for start-up parse time, not size.
+   xterm 331 KB, markdown-it family 98 KB, and app code (measured with `scripts/perf/bundle-attribution.mjs`); it
+   matters for start-up parse time, not size.
 
 ### 3.2 Memory
 
@@ -199,18 +201,18 @@ agent tool call runs two hooks (`PreToolUse`, `PostToolUse`); the LTO profile do
    memory that the pull path does not. The agents snapshot (`agents.rs:305-322`) uses the same path.
 2. **Terminals nobody sees stay attached.** Inactive tabs use `renderer: "always"` (`workspace.ts:370`) and up to 6
    parked panels stay attached for 10 minutes (`terminal.ts:716-718`). Each attached terminal keeps an xterm, a
-   `tmux attach` client, 3 threads in the app, and receives all its output. Small each (est. 0.2–2.4 MB in the page,
-   1–5 MB for the client), but it is all the output volume of point 1.
+   `tmux attach` client, 3 threads in the app, and receives all its output. Small each (est. 0.2–2.4 MiB in the page,
+   1–5 MiB for the client), but it is all the output volume of point 1.
 3. **Browser Use keeps a Chrome per session for up to an hour.** `shifu browser … open` starts Playwright's
    `cliDaemon.js` (detached, parent 1) with `--persistent` (`src/browser/runtime.rs:411-435`). Its own idle timer is
    one hour, only for headless sessions; headed and attached ones never time out; nothing in Shifu stops it on
-   conversation end or app quit. One daemon per session name: 82 MB node + ~420 MB Chrome. On disk
-   `~/Library/Caches/ms-playwright/daemon` holds 3.0 GB in 146 profile folders and `~/.shifu/browser/sessions` 231
-   MB; nothing prunes them. The profiles are kept on purpose (logins survive `close`/`open`), so only the session files
+   conversation end or app quit. One daemon per session name: 82 MiB node + ~420 MiB Chrome. On disk
+   `~/Library/Caches/ms-playwright/daemon` holds 3.0 GiB in 146 profile folders and `~/.shifu/browser/sessions` 231
+   MiB; nothing prunes them. The profiles are kept on purpose (logins survive `close`/`open`), so only the session files
    are candidates for cleanup. Playwright already accepts `--idle-timeout=<ms>` on `open`/`attach`.
 4. **The search cache** (`search.rs:180`) keeps the message text of every conversation with a session id, exited
-   ones included, and grows without a bound. Bounded today by the app's 82 MB total, so not urgent.
-5. **Four `shifu sidebar` processes** (2.9 MB each) are leftovers: children of the app's tmux server, run from
+   ones included, and grows without a bound. Bounded today by the app's 82 MiB total, so not urgent.
+5. **Four `shifu sidebar` processes** (2.9 MiB each) are leftovers: children of the app's tmux server, run from
    `~/.cargo/bin/shifu`, 16–24 days old. The app does not start sidebars. They are a CPU problem more than a memory
    one (3.3).
 
@@ -270,21 +272,21 @@ days, L a week or more.
 | 1 | Re-encode the cat portraits: lossy WebP q85, full 304×342, faces 96×96 (a build step or committed files) | **−24.9 MB** of embedded assets, so of the app (measured: portrait bytes 29.26 → 4.39 MB); release zip est. ~−24 MB (WebP does not recompress; the zip itself was not rebuilt) | Low: visual quality; check every portrait at 1× and 2× | S | `scripts/perf-baseline.sh` `app/dist:*.webp`; screenshots of picker, sidebar, header |
 | 2 | `[profile.release]` strip = "symbols", lto = "fat", codegen-units = 1 in all three `Cargo.toml` | app −10.47 MB, relay −3.25 MB, CLI −1.23 MB (measured) | Low: longer clean release builds (measured 2–3.7×, app 65 → 224 s); crash reports lose symbol names (keep a dSYM or build with `split-debuginfo` if wanted) | S | perf-baseline before/after; full `cargo test`; smoke the packaged app |
 | 3 | Stop endless animations when they are not needed: pause on window blur as well as hidden; `dot-pulse` on `opacity`/`transform` of a pseudo-element instead of `box-shadow`; a static or slow-stepped "running" mark | Page main thread 6–18 → ~0.8 ms/s (measured headless); est. 1–3% of a core across WebContent + GPU on the Mac | Low: looks less alive | S | `scripts/perf/frontend-idle.mjs` scenes; `top` of a dev instance's WebContent/GPU |
-| 4 | Terminal output without `eval`: raw bytes per PTY over a `tauri::ipc::Channel`, or a pull (`pty_read` returning bytes, which also replaces `pty_ack`); `term.write(Uint8Array)` | Est. most of the WebContent growth (benchmark: 65–133 MB kept per 314–942 MB vs 14 MB); fewer copies and no JSON escaping | Medium: ordering, flow control, reattach; tests exist for flow control | M | `scripts/perf/webkit-delivery.swift`-style soak on a dev build; `footprint` of a dev instance after replaying a recorded stream |
+| 4 | Terminal output without `eval`: raw bytes per PTY over a `tauri::ipc::Channel`, or a pull (`pty_read` returning bytes, which also replaces `pty_ack`); `term.write(Uint8Array)` | Est. most of the WebContent growth (benchmark: 65–133 MiB kept per 314–942 MiB vs 14 MiB); fewer copies and no JSON escaping | Medium: ordering, flow control, reattach; tests exist for flow control | M | `scripts/perf/webkit-delivery.swift`-style soak on a dev build; `footprint` of a dev instance after replaying a recorded stream |
 | 5 | Detach or freeze terminals nobody sees: `display: none` on hidden tab hosts so xterm pauses, a smaller park limit/time, stop acknowledging (so flow control stops reading) for off-screen terminals | Est. ~75% of xterm parse/draw CPU while agents stream; fewer `tmux attach` clients | Low–medium: OSC 52 visibility check (`terminal.ts:198`), focus timing, repaint on show | S–M | headless scene with 6 hidden + 1 shown terminal replaying output; plus a terminal-switch test that types right after returning to a frozen or detached pane and checks that the keys reach that pane and no other (lost keystrokes are why panels are parked, `terminal.ts:712`) |
 | 6 | Agents watcher: read `.git/HEAD` (and worktree `gitdir`) instead of spawning `git`; 2–5 s period while hidden; later a tmux control-mode client + folder watch instead of polling | −96 git spawns/min (est. from code, 8 folders); −216 spawns/min hidden; est. 0.7–1.8% of a core system-wide | Low for git; medium for control mode | S, then L | count spawns with `sudo`-free `ps` sampling on a dev instance; unit tests for HEAD parsing |
 | 7 | Agents snapshot: send only changed agents, over a channel; repaint only changed rows | Est. less WebContent growth (same mechanism as 4) and CPU while agents work | Low–medium | M | payload size/rate logged in a dev build |
-| 8 | Browser Use: pass `--idle-timeout` (e.g. 15 min headless, 30 min headed/attached) and close the `SHIFU_ID` session when its conversation ends. Automatic cleanup only of disposable, Shifu-owned files (session snapshots and logs under `~/.shifu/browser/sessions`); never profiles: they hold the logins and site data Shifu keeps across `close`/`open` on purpose, and `--profile` folders are the person's (`docs/BROWSER-USE.md:48`) | ~500 MB per idle session, freed ~45 min sooner (est. from the measured daemon + Chrome footprint); up to 231 MB of session files on disk (the 3 GB of profiles stay) | Low: lost tabs; the next command must re-open (turn "not open" into a clear next step) | S | temporary `SHIFU_BROWSER_HOME`, 5 s timeout: daemon and Chrome leave `ps`; after the idle exit a persistent profile still has its cookie login on the next `open`, and a `--profile` folder is untouched; an attached session (`attach`) only disconnects and the person's browser keeps all its tabs |
+| 8 | Browser Use: pass `--idle-timeout` (e.g. 15 min headless, 30 min headed/attached) and close the `SHIFU_ID` session when its conversation ends. Automatic cleanup only of disposable, Shifu-owned files (session snapshots and logs under `~/.shifu/browser/sessions`); never profiles: they hold the logins and site data Shifu keeps across `close`/`open` on purpose, and `--profile` folders are the person's (`docs/BROWSER-USE.md:48`) | ~500 MiB per idle session, freed ~45 min sooner (est. from the measured daemon + Chrome footprint); up to 231 MiB of session files on disk (the 3 GiB of profiles stay) | Low: lost tabs; the next command must re-open (turn "not open" into a clear next step) | S | temporary `SHIFU_BROWSER_HOME`, 5 s timeout: daemon and Chrome leave `ps`; after the idle exit a persistent profile still has its cookie login on the next `open`, and a `--profile` folder is untouched; an attached session (`attach`) only disconnects and the person's browser keeps all its tabs |
 | 9 | Quota probes only while the limits bar is visible, ~30 min otherwise; skip the Claude probe while its status-line file is fresh | Est. 0.3–1% of a core unfocused, 2–5% focused, in child processes | Low: staler numbers | S | count probe spawns over 10 min |
 | 10 | A backend "hidden" flag from the page: slow fullscreen (or use AppKit notifications), the 2 s transcript loop, the 3 s Codex walk (stat only today's folder), computer-use 500 ms, the 30 s readers | Est. ~10 wake-ups/s → ~1; file traffic that no longer grows with history | Low | M | `top` wake-ups of a dev instance hidden vs shown |
 | 11 | `shifu sidebar`: draw only on change, poll slower when hidden | −0.45% per sidebar (measured average), 4 running here | Low | S | `ps` CPU time of a sidebar in a private tmux server |
 | 12 | Memory line via libproc (`proc_listpids`/`proc_pidinfo`) and the watcher's pane table instead of `ps`/`pgrep`/`tmux` | −60 spawns/min shown (from code) | Low | S | unit test against `ps` output |
-| 13 | Start-up: run the independent first calls together (`Promise.all`), draw the sidebar shell first; lazy-load markdown-it, remote control, computer use, onboarding, bot picker; ship only the dockview theme used | Est. tens to low hundreds of ms to first paint; −250 KB (22%) of the first JS chunk (measured from a source map); −~140 KB CSS | Low | M | `performance.now()` marks in a dev build; perf-baseline `app/dist:largest.js` |
+| 13 | Start-up: run the independent first calls together (`Promise.all`), draw the sidebar shell first; lazy-load markdown-it, remote control, computer use, onboarding, bot picker; ship only the dockview theme used | Est. tens to low hundreds of ms to first paint; est. −250 KB (21%) of the first JS chunk: the candidates' bytes in today's chunk, attributed through a source map by `scripts/perf/bundle-attribution.mjs` (an upper bound until a split build is measured: loader glue and shared code stay); est. up to −140 KB CSS: `dockview.css` is 160 KB with every theme and Shifu uses one (how much of the file the other themes are was not measured) | Low | M | `performance.now()` marks in a dev build; perf-baseline `app/dist:largest.js` |
 | 14 | `opt-level = "s"` with LTO for the relay and the CLI (not the app); `panic = "abort"` for the app only after an audit of its threads | relay −0.73 MB, CLI −0.51 MB more than row 2 (measured) | Low for `s` (both are I/O-bound); medium for abort | S | perf-baseline; relay latency unchanged in its tests |
 | 15 | Raise `ACK_MS` from 5 to 16–50 ms (unless 4 removes acks) | Up to 200 → 20–60 IPC calls/s per busy terminal (from code) | Low: 640 KiB in-flight window is ample | S | flow-control tests |
 | 16 | Bound the search cache (per conversation and total, drop exited ones after a while) | Unknown today; a cap on growth | Low | S | log the cache's bytes |
 | 17 | Load AppKit/CoreGraphics/LocalAuthentication only where used (`dlopen` or a helper), so hooks and most CLI commands start without them | est. ~1.8 ms of ~4.7 ms per `shifu` start (the difference measured between two hello-world control binaries, not yet on the CLI itself); est. well under 1% of a core even with busy agents | Low–medium: link-time to run-time lookup for three call sites | S | `scripts/perf/startup.sh <shifu before>` and `<shifu after>`: the CLI's `help` time should drop by about the control binaries' difference |
-| 18 | `scrollback: 0` for agent terminals (tmux keeps history); `_serve` blocking accept instead of 50 ms polling; wasm `opt-level = "z"` | Small (≤ 2 MB per terminal worst case; 20 wake-ups/s while `_serve` lives; ≤ 50 KB) | Low | S | |
+| 18 | `scrollback: 0` for agent terminals (tmux keeps history); `_serve` blocking accept instead of 50 ms polling; wasm `opt-level = "z"` | Small (≤ 2 MiB per terminal worst case; 20 wake-ups/s while `_serve` lives; ≤ 50 KB) | Low | S | |
 
 ## 5. Order of pull requests
 
@@ -319,21 +321,31 @@ Small, separate, each showing `scripts/perf-baseline.sh` (size) or the matching 
   CARGO_PROFILE_RELEASE_CODEGEN_UNITS=1 cargo build --locked --release --manifest-path <Cargo.toml>`; for the app add
   `--features tauri/custom-protocol` after `npm --prefix app run build` (which needs
   `scripts/build-remote-crypto.sh` once).
-- Portraits: `for f in app/src/assets/cats/painted/*.webp; do cwebp -q 85 -alpha_q 90 -m 6 -resize W H "$f" -o
-  out/$(basename "$f"); done` with 304×342 for full portraits and 96×96 for `*-face.webp`.
+- Portraits: `scripts/perf/portraits.sh <new out dir>` re-encodes all 288 into a new folder and prints the byte
+  totals before and after (all, full portraits, faces). For "both together": in a throwaway `git worktree`, copy that
+  folder's files over `app/src/assets/cats/painted`, run `npm --prefix app run build`, then the strip + fat LTO + 1
+  CGU app build above, and `scripts/perf-baseline.sh <the shifu-app binary>`; remove the worktree afterwards.
+- Dependency counts: `cargo tree --manifest-path <Cargo.toml> -e normal --prefix none | sort -u | wc -l` and
+  `cargo tree --manifest-path <Cargo.toml> -d -e normal` for the duplicates.
+- Bundle composition and row 13's candidates: `node scripts/perf/bundle-attribution.mjs` (builds `app/` with a source
+  map into a temporary folder it removes, prints bytes per package and per file, and the sum of the candidates it
+  lists). `dockview.css`: `ls -l app/node_modules/dockview/dist/styles/dockview.css` (160,319 bytes).
+- Browser Use files on disk: `du -sh ~/Library/Caches/ms-playwright/daemon ~/.shifu/browser/sessions` and
+  `ls ~/Library/Caches/ms-playwright/daemon | wc -l`.
 - Release-profile matrix in one go, with clean build times: `scripts/perf/release-matrix.sh` (all variants, all
   three binaries, each from an empty target dir; slow).
 - Process start and framework loading: `scripts/perf/startup.sh [path/to/shifu]` (builds the two control binaries
   in a temporary folder and times them, and the CLI's `help` if given).
-- WebKit delivery benchmark: `swiftc -O scripts/perf/webkit-delivery.swift -o /tmp/wd && /tmp/wd eval 20000` (also
-  `channel`, `pull`). It opens no window.
-- Headless idle profile: `scripts/perf/frontend-idle.mjs <running> <total> [noanim]` (usage in the file). It is
+- WebKit delivery benchmark: `d=$(mktemp -d) && swiftc -O scripts/perf/webkit-delivery.swift -o "$d/wd" &&
+  "$d/wd" eval 20000` (also `channel`, `pull`; 60000 for the larger rows). It opens no window.
+- Headless idle profile: `node scripts/perf/frontend-idle.mjs <running> <total> [noanim]` (usage in the file; the
+  table's rows are `0 30`, `10 30`, `30 30`, `10 30 noanim`, `0 30 noanim`). It is
   `app/tests/sleep-idle.test.mjs`'s fake backend plus CDP `Performance.getMetrics`; worth turning into a test in PR 3.
 - Spawn counts and timer tables: read from the code at 94e48a2 (file:line above).
 
 ## 7. Not measured, and what would settle it
 
-- **What exactly holds the 842 MB.** The benchmark points at per-chunk `eval`; a Web Inspector heap snapshot or
+- **What exactly holds the 842 MiB.** The benchmark points at per-chunk `eval`; a Web Inspector heap snapshot or
   `vmmap -v` of a *dev* instance (temporary `SHIFU_HOME`, private tmux socket) replaying a recorded agent stream for
   an hour would confirm it. The installed app is 0.4.16 and five days old; how fast it grows on 0.4.21 is unknown.
 - **CPU split inside `shifu-app`** between PTY events, the watchers and the main-thread hops: needs a `sample` or

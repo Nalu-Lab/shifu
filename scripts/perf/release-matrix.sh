@@ -1,17 +1,30 @@
 #!/bin/zsh
 # Build the shifu CLI, the relay and the desktop app under several release-profile variants (Cargo's
 # CARGO_PROFILE_RELEASE_* overrides, nothing committed) and record each binary's size and clean build time
-# (docs/design/performance.md, 2.1). Every build starts from an empty target dir (removed again afterwards), so the
-# time includes all dependencies and build scripts; the crates' sources come from ~/.cargo's cache. Slow.
+# (docs/design/performance.md, 2.1). Every build gets a new empty target dir from `mktemp -d` (removed again
+# afterwards, and on exit), so the time includes all dependencies and build scripts; the crates' sources come from
+# ~/.cargo's cache. Two runs never share a folder. Slow.
 # Times are wall-clock: run it on an otherwise idle machine if the times matter.
 #   scripts/perf/release-matrix.sh [variants] [crates] [out dir]
+# The out dir must not exist yet (it is created); without one, a new folder under target/ is made.
 #   e.g. scripts/perf/release-matrix.sh "base safe" "cli remote"
 # The app needs the frontend built first: scripts/build-remote-crypto.sh, then npm --prefix app run build.
-# Results: <out dir>/matrix.tsv (crate, variant, bytes, seconds) and the binaries. Target dir: target/perf-build.
+# Results: <out dir>/matrix.tsv (crate, variant, bytes, seconds) and the binaries.
 set -u
 W=$(cd "$(dirname "$0")/../.." && pwd)
-OUT=${3:-$W/target/perf-matrix}
-mkdir -p $OUT
+if [ -n "${3:-}" ]; then
+  OUT=$3
+  [ -e "$OUT" ] && { echo "out dir already exists, give a new one: $OUT" >&2; exit 2; }
+  mkdir -p "$OUT"
+else
+  mkdir -p "$W/target"
+  OUT=$(mktemp -d "$W/target/perf-matrix.XXXXXX")
+fi
+echo "results: $OUT" >&2
+td=""
+cleanup() { if [ -n "$td" ]; then rm -rf "$td"; td=""; fi }
+trap cleanup EXIT
+trap 'cleanup; exit 130' INT TERM
 LOG=$OUT/matrix.tsv
 typeset -A V
 V[base]=""
@@ -36,15 +49,14 @@ for c in $CRATES; do
   esac
   for v in $ORDER; do
     (( ${+V[$v]} )) || { echo "unknown variant: $v" >&2; exit 2; }
-    td=$W/target/perf-build
-    rm -rf $td
+    td=$(mktemp -d "${TMPDIR:-/tmp}/shifu-perf-build.XXXXXX")
     s=$(date +%s)
     env -u SHIFU_SOCKET -u TMUX -u TMUX_PANE -u SHIFU_ID ${=V[$v]} CARGO_TARGET_DIR=$td cargo build --locked --release $args > $OUT/$c-$v.log 2>&1
     rc=$?
     e=$(( $(date +%s) - s ))
     if [ $rc -eq 0 ]; then cp $td/release/$bin $OUT/$c-$v; sz=$(stat -f %z $OUT/$c-$v); else sz=FAIL; fi
     printf '%s\t%s\t%s\t%s\n' $c $v $sz $e >> $LOG
-    rm -rf $td
+    rm -rf "$td"; td=""
   done
 done
 echo DONE >> $LOG

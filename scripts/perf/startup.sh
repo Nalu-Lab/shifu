@@ -41,12 +41,24 @@ time_runs() {
   local results=() s e b i
   for b in 1 2 3 4 5; do
     s=$(now)
-    for i in $(seq "$n"); do env -u SHIFU_SOCKET -u TMUX -u TMUX_PANE -u SHIFU_ID SHIFU_HOME="$tmp/home" "$@" >/dev/null 2>&1 || true; done
+    for i in $(seq "$n"); do
+      env -u SHIFU_SOCKET -u TMUX -u TMUX_PANE -u SHIFU_ID SHIFU_HOME="$tmp/home" "$@" >/dev/null 2>&1 ||
+        { echo "failed during timing: $*" >&2; exit 1; }
+    done
     e=$(now)
     results+=("$(perl -e "printf '%.2f', ($e - $s) * 1000 / $n")")
   done
   printf '%s\t%s ms (batches: %s)\n' "$*" "$(printf '%s\n' "${results[@]}" | sort -n | sed -n 3p)" "${results[*]}"
 }
+# Every timed command must succeed once in the same environment first, so a missing or failing binary cannot
+# pass for a fast one.
+check() {
+  env -u SHIFU_SOCKET -u TMUX -u TMUX_PANE -u SHIFU_ID SHIFU_HOME="$tmp/home" "$@" >/dev/null 2>&1 ||
+    { echo "does not run successfully: $*" >&2; exit 1; }
+}
+check "$tmp/target/release/plain"
+check "$tmp/target/release/frameworks"
+if [ -n "${1:-}" ]; then check "$1" help; fi
 time_runs "$tmp/target/release/plain"
 time_runs "$tmp/target/release/frameworks"
 if [ -n "${1:-}" ]; then time_runs "$1" help; fi

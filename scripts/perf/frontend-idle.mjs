@@ -7,6 +7,9 @@
 //   env -u SHIFU_SOCKET -u TMUX -u TMUX_PANE -u SHIFU_ID node scripts/perf/frontend-idle.mjs <running> <total> [noanim]
 // e.g. `... 10 30` (10 of 30 conversations running); `noanim` turns CSS animations off to show what they cost.
 import { createRequire } from "node:module";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
 import { fileURLToPath } from "node:url";
 const root = fileURLToPath(new URL("../..", import.meta.url));
 const appDir = root + "app", pwDir = root + "web";
@@ -25,7 +28,10 @@ const tasks = Array.from({ length: Math.ceil(total / 3) }, (_, t) => ({ id: `t${
 const state = { agents, file: { current: "t0", tasks }, layouts: {},
   resources: { agents: agents.map((a) => ({ name: a.name, bytes: 3e8, processes: 3, cpu: 0, resumable: true })), shifu: { app: 80e6, web: 200e6, tmux: 5e6, cpu: 1 }, strays: [], host_total: 24 * 2 ** 30, host_used_percent: 70, pressure: 1, swap_used: 0, swap_total: 0, warn: false } };
 const unused = "\0perf-unused-crypto";
-const server = await createServer({ root: appDir, configFile: false, logLevel: "error", server: { host: "127.0.0.1", port: 0, hmr: false },
+// Vite's dependency cache goes to a folder made here and removed at the end, never into app/node_modules/.vite.
+const cacheDir = fs.mkdtempSync(path.join(os.tmpdir(), "shifu-perf-vite-"));
+process.on("exit", () => fs.rmSync(cacheDir, { recursive: true, force: true }));
+const server = await createServer({ root: appDir, configFile: false, cacheDir, logLevel: "error", server: { host: "127.0.0.1", port: 0, hmr: false },
   plugins: [{ name: "perf-unused-crypto", resolveId(id) { if (id.endsWith("/crypto/pkg/shifu_channel.js")) return unused; },
     load(id) { if (id === unused) return "export default function init() {} export class Channel {}"; } }] });
 await server.listen();
@@ -81,7 +87,7 @@ const c0 = JSON.parse(calls0);
 const per = (k) => ((b[k] - a[k]) * 1000 / secs).toFixed(1);
 console.log(JSON.stringify({
   running, total, first_sidebar_ms_dev_server: startMs,
-  js_heap_used_mb: +(b.JSHeapUsedSize / 2 ** 20).toFixed(1), dom_nodes: b.Nodes, documents: b.Documents, listeners: b.JSEventListeners,
+  js_heap_used_mib: +(b.JSHeapUsedSize / 2 ** 20).toFixed(1), dom_nodes: b.Nodes, documents: b.Documents, listeners: b.JSEventListeners,
   per_second_ms: { task: per("TaskDuration"), script: per("ScriptDuration"), layout: per("LayoutDuration"), style: per("RecalcStyleDuration") },
   per_second_counts: { layouts: ((b.LayoutCount - a.LayoutCount) / secs).toFixed(2), style_recalcs: ((b.RecalcStyleCount - a.RecalcStyleCount) / secs).toFixed(2) },
   invokes_in_window: Object.fromEntries(Object.entries(calls1).map(([k, v]) => [k, v - (c0[k] ?? 0)]).filter(([, v]) => v > 0)),
