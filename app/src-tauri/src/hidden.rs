@@ -4,8 +4,10 @@
 //! short period while the window shows, the long one while it is hidden, and it returns at once when the window is
 //! shown again, so what comes back on screen is read fresh.
 //!
-//! Work that must stay timely while hidden does not wait here at its old speed: needs-you notifications, the inbox
-//! (messages and reports between conversations) and the computer-use Stop switch (see each loop).
+//! Nothing that needs-you notifications depend on waits here: the agents watcher (records, pane table, inbox
+//! delivery) and the pending-question scan keep their pace. Nor does the computer-use Stop switch, which is written
+//! directly. Only what the window alone shows slows down: full screen, limits, the usage readers, the computer-use
+//! record.
 
 use std::sync::{Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant};

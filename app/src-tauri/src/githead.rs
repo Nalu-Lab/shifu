@@ -13,8 +13,8 @@ use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
 /// Variables that change where git looks for the repository; with any of them set, git decides.
-const DISCOVERY_VARS: [&str; 6] =
-    ["GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR", "GIT_CEILING_DIRECTORIES", "GIT_DISCOVERY_ACROSS_FILESYSTEM", "GIT_NAMESPACE"];
+const DISCOVERY_VARS: [&str; 7] = ["GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR", "GIT_OBJECT_DIRECTORY",
+    "GIT_CEILING_DIRECTORIES", "GIT_DISCOVERY_ACROSS_FILESYSTEM", "GIT_NAMESPACE"];
 
 /// What `git -C <cwd> branch --show-current` would print, as the sidebar takes it: `Some(Some(name))` on a branch
 /// (an unborn one included), `Some(None)` when it prints nothing or fails (a detached HEAD, not a repository, no

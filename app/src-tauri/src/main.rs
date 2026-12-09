@@ -1055,9 +1055,8 @@ fn main() {
                     }).collect();
                     let pending = handle.state::<search::SearchCache>().pending_questions(&sessions);
                     handle.state::<PendingQuestions>().replace(&agents, pending);
-                    // Pending questions are shown in the sidebar and are not what notifications follow (status is);
-                    // `agent_close_idle` reads the transcript again itself. So while hidden, every 10 s.
-                    hidden::WINDOW.pause(std::time::Duration::from_secs(2), std::time::Duration::from_secs(10));
+                    // Not slowed while the window is hidden: it feeds the needs-you state notifications come from.
+                    std::thread::sleep(std::time::Duration::from_secs(2));
                 }
             });
             Ok(())
