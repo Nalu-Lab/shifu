@@ -30,6 +30,13 @@ objc2-foundation = { version = "0.3", default-features = false, features = ["std
 objc2 = "0.6"
 objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "NSWindow", "NSResponder", "NSView", "NSControl", "NSButton", "NSScreen"] }
 
-# The app ships as a debug build; the byte search over transcripts is optimised even there.
+# `tauri dev` runs a debug build; the byte search over transcripts is optimised even there.
 [profile.dev.package.memchr]
 opt-level = 3
+
+# Release builds are what ships (docs/design/performance.md, row 2): no symbol table, whole-program LTO and one codegen
+# unit make the binary much smaller. Unwinding panics stay (hooks catch them). tests/release_profile.rs checks this.
+[profile.release]
+strip = "symbols"
+lto = "fat"
+codegen-units = 1

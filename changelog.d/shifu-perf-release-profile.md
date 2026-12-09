@@ -1,0 +1,2 @@
+- 安装包更小：App、远程中继和 `shifu` 命令行改为去掉符号表、整体链接优化（LTO）后再发布。App 程序本身约小 10 MB，中继约小 3 MB，命令行约小 1 MB；功能不变。
+- Smaller download: the app, the remote relay and the `shifu` CLI are now built without symbol tables and with whole-program link-time optimization. The app's executable is about 10 MB smaller, the relay about 3 MB and the CLI about 1 MB; nothing else changes.
