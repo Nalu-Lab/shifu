@@ -14,6 +14,9 @@ let unit = "\u{1b}[38;5;245m│\u{1b}[0m \u{1b}[1mRunning\u{1b}[0m cargo test --
 var chunk = ""
 while chunk.utf8.count < 16 * 1024 { chunk += unit }
 let chunkData = chunk.data(using: .utf8)!
+/// What the page counts per chunk (JS string length, UTF-16 units): every result is checked against it.
+let perChunk = chunk.utf16.count
+func fail(_ why: String) -> Never { print("FAILED: " + why); exit(1) }
 func jsonString(_ s: String) -> String {
   let d = try! JSONSerialization.data(withJSONObject: [s], options: [])
   let a = String(data: d, encoding: .utf8)!
@@ -60,20 +63,38 @@ web.loadHTMLString(page, baseURL: URL(string: "bench://x/"))
 
 Task { @MainActor in
   try? await Task.sleep(nanoseconds: 1_500_000_000)
-  let pid = webContentPIDs().subtracting(before).first ?? -1
+  // The renderer is a launchd child, not ours: take it only if exactly one WebContent appeared meanwhile, so a
+  // renderer another app started at the same moment is never measured by mistake.
+  let fresh = webContentPIDs().subtracting(before)
+  guard fresh.count == 1, let pid = fresh.first else {
+    fail("expected exactly one new WebContent process, found \(fresh.sorted()); run again when no other app starts one")
+  }
   let t0 = Date()
   if mode == "eval" {
     for i in 0..<n {
       let js = "(function () { const fn = window['__emit']; fn && fn({event: 'pty-data', payload: {\"id\":\"pty-1\",\"data\":\(chunkJSON),\"seq\":\(i)}}, [1]) })()"
-      do { _ = try await web.evaluateJavaScript(js) } catch { if i == 0 { print("eval error: \(error)") } }
+      do { _ = try await web.evaluateJavaScript(js) } catch { fail("eval \(i): \(error)") }
     }
   } else if mode == "channel" {
     // Tauri's Channel for payloads of 1 KiB or more: a tiny eval names the message, the page fetches its bytes.
     for i in 0..<n { _ = try? await web.evaluateJavaScript("window.__pullOne(\(i))") }
-    while true { let t = (try? await web.evaluateJavaScript("total")) as? Int ?? 0; if t >= n * 12921 { break }; try? await Task.sleep(nanoseconds: 20_000_000) }
+    let deadline = Date().addingTimeInterval(600)
+    while true {
+      let t = (try? await web.evaluateJavaScript("total")) as? Int ?? 0
+      if t >= n * perChunk { break }
+      if Date() > deadline { fail("channel: the page received \(t) of \(n * perChunk) characters in 10 minutes") }
+      try? await Task.sleep(nanoseconds: 20_000_000)
+    }
   } else if mode == "pull" {
     var done = 0
-    while done < n { let k = min(500, n - done); _ = try? await web.callAsyncJavaScript("return await window.__pull(k)", arguments: ["k": k], contentWorld: .page); done += k }
+    while done < n {
+      let k = min(500, n - done)
+      let got: Any?
+      do { got = try await web.callAsyncJavaScript("return await window.__pull(k)", arguments: ["k": k], contentWorld: .page) } catch { fail("pull after \(done) chunks: \(error)") }
+      // A batch counts only once the page has really received it.
+      guard let t = got as? Int, t == (done + k) * perChunk else { fail("pull: the page reports \(String(describing: got)) characters, expected \((done + k) * perChunk)") }
+      done += k
+    }
   } else {
     print("mode is eval, channel or pull"); exit(2)
   }
@@ -81,8 +102,9 @@ Task { @MainActor in
   let mb = Double(n * chunkData.count) / 1048576
   print(String(format: "mode=%@ chunks=%d MB=%.0f wall=%.2fs (%.1f ms/MB)", mode, n, mb, secs, secs * 1000 / mb))
   print("WebContent cpu: " + sh("/bin/ps", ["-o", "time=", "-p", String(pid)]).trimmingCharacters(in: .whitespacesAndNewlines))
-  let total = (try? await web.evaluateJavaScript("total")) ?? "error"
-  print("page received chars: \(total)")
+  let total = (try? await web.evaluateJavaScript("total")) as? Int ?? -1
+  guard total == n * perChunk else { fail("the page received \(total) characters, expected \(n * perChunk)") }
+  print("page received chars: \(total) (all \(n) chunks)")
   print(String(sh("/usr/bin/footprint", [String(pid)]).split(separator: "\n").prefix(2).last ?? ""))
   try? await Task.sleep(nanoseconds: 15_000_000_000)
   print("after 15 s idle: " + String(sh("/usr/bin/footprint", [String(pid)]).split(separator: "\n").prefix(2).last ?? ""))
