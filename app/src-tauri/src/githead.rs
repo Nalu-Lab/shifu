@@ -161,8 +161,8 @@ fn read_head(git: &Path, common: &Path, owned: &[&Path], uid: u32) -> Option<Opt
 }
 
 /// `config` says format version 0, names no extension and does not move or drop the checkout (`core.worktree`,
-/// `core.bare`). Read as text: a version line other than `= 0`, an `[extensions]` section, any `worktree` key, a
-/// `bare` key that is not `false`, or a config too big to glance at all count as "not default".
+/// `core.bare`). Read as text: a version line other than `= 0`, an `[extensions]` or `[include…]` section, any
+/// `worktree` key, a `bare` key that is not `false`, or a config too big to glance at all count as "not default".
 fn default_format(common: &Path) -> bool {
     use std::io::Read;
     const MOST: u64 = 64 * 1024;
@@ -173,7 +173,8 @@ fn default_format(common: &Path) -> bool {
     }
     let mut version_zero = false;
     for line in text.lines().map(|l| l.trim().to_ascii_lowercase()) {
-        if line.starts_with("[extensions") {
+        // An included file could say anything, a broken one makes git fail.
+        if line.starts_with("[extensions") || line.starts_with("[include") {
             return false;
         }
         // `core.worktree` moves the checkout elsewhere, `core.bare` makes it none: git decides what it prints.
@@ -351,6 +352,11 @@ pub(crate) mod tests {
         let moved = repo(root, "moved", "main");
         git(&moved, &["config", "core.worktree", root.join("nowhere").to_str().unwrap()]);
         cases.push(("core.worktree", moved));
+        // A config that includes another file (here a broken one, which makes git fail).
+        let included = repo(root, "included", "main");
+        fs::write(included.join(".git/extra.config"), "[core\n").unwrap();
+        git(&included, &["config", "include.path", "extra.config"]);
+        cases.push(("include", included));
         // A `.git` file far bigger than a pointer is not read.
         let big = root.join("big");
         fs::create_dir_all(&big).unwrap();

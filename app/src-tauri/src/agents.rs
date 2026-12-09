@@ -449,7 +449,8 @@ mod tests {
             // tmux puts its socket under TMUX_TMPDIR, Shifu's default name in a folder of its own; kept short, a socket
         // path has a length limit.
             let sockets = std::env::temp_dir().join(format!("sc{}", std::process::id()));
-            std::fs::create_dir_all(&sockets).unwrap();
+            // Made here or not used: cleanup below only ever kills and removes a folder this run created.
+            std::fs::create_dir(&sockets).expect("the tmux folder for the measurement exists already");
             let mut child = Cmd::new(std::env::current_exe().unwrap());
             child.args(["--exact", "agents::tests::spawns_per_minute", "--ignored", "--nocapture", "--test-threads=1"]);
             for (key, _) in std::env::vars_os() {
