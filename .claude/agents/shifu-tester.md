@@ -29,6 +29,8 @@ Your brief asks for one of two jobs.
   start (`shifu version`, `shifu-remote help`) under a temporary `HOME`, `SHIFU_HOME` and `SHIFU_REMOTE_HOME`;
   `codesign --verify --deep --strict`; `Info.plist` and entitlements differ from the last release only in the
   version.
+  A packaged binary finds computer use's switch and record from the account's real home whatever the
+  environment says: run nothing from it but those two commands, and never `shifu computer`.
 
 ## Regression hunt
 

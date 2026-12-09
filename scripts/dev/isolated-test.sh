@@ -11,6 +11,9 @@
 #   socket lives) is out of reach.
 # Both folders are deleted when the command ends. Left alone on purpose: the overrides that only name a runtime to
 # use (SHIFU_BROWSER_RUNTIME and the like), so that a caller can still point a run at one.
+# This covers what the tests build (debug builds). A packaged release binary ignores the test override of computer
+# use's switch and record and finds them from the account's home whatever HOME says: with one of those, run only
+# commands that change nothing (`shifu version`, `shifu help`), and never `shifu computer`.
 # Usage: scripts/dev/isolated-test.sh <command...>     e.g. scripts/dev/isolated-test.sh cargo test
 if [ $# -eq 0 ]; then
   echo 'usage: scripts/dev/isolated-test.sh <command...>' >&2
@@ -31,5 +34,6 @@ fi
 mkdir "$t/user" || exit 1
 env -u SHIFU_SOCKET -u SHIFU_APP_SOCKET -u TMUX -u TMUX_PANE -u SHIFU_ID -u SHIFU_COMPUTER_TOKEN \
   -u SHIFU_REMOTE_LAUNCH_LABEL HOME="$t/user" \
-  SHIFU_HOME="$t/home" SHIFU_APP_HOME="$t/app" SHIFU_COMPUTER_HOME="$t/computer" SHIFU_BROWSER_HOME="$t/browser" \
+  SHIFU_HOME="$t/home" SHIFU_APP_HOME="$t/app" SHIFU_COMPUTER_HOME="$t/computer" \
+  SHIFU_COMPUTER_TEST_FIXED_HOME="$t/home/computer-fixed" SHIFU_BROWSER_HOME="$t/browser" \
   SHIFU_REMOTE_HOME="$t/remote" SHIFU_REMOTE_LAUNCH_DIR="$t/launch" TMUX_TMPDIR="$s" "$@"

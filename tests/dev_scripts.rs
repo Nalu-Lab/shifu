@@ -27,6 +27,7 @@ fn the_wrapper_hides_the_running_shifu_and_cleans_up_its_temporary_home() {
         .env("SHIFU_BROWSER_HOME", "/live/browser")
         .env("SHIFU_REMOTE_LAUNCH_DIR", "/live/launch")
         .env("SHIFU_REMOTE_LAUNCH_LABEL", "live.label")
+        .env("SHIFU_COMPUTER_TEST_FIXED_HOME", "/live/computer-fixed")
         .env("HOME", "/live/user")
         .env_remove("CARGO_HOME")
         .env("RUSTUP_HOME", "/elsewhere/rustup")
@@ -38,7 +39,8 @@ fn the_wrapper_hides_the_running_shifu_and_cleans_up_its_temporary_home() {
             [ -d "$TMUX_TMPDIR" ] || { echo "TMUX_TMPDIR is not a folder"; exit 1; }
             [ -d "$HOME" ] || { echo "HOME is not a folder"; exit 1; }
             printf '%s\n' "$HOME" "$SHIFU_HOME" "$SHIFU_APP_HOME" "$SHIFU_COMPUTER_HOME" "$SHIFU_BROWSER_HOME" \
-              "$SHIFU_REMOTE_HOME" "$SHIFU_REMOTE_LAUNCH_DIR" "$TMUX_TMPDIR" "$CARGO_HOME" "$RUSTUP_HOME"
+              "$SHIFU_REMOTE_HOME" "$SHIFU_REMOTE_LAUNCH_DIR" "$TMUX_TMPDIR" "$CARGO_HOME" "$RUSTUP_HOME" \
+              "$SHIFU_COMPUTER_TEST_FIXED_HOME"
             exit 7
         "#])
         .output()
@@ -46,7 +48,7 @@ fn the_wrapper_hides_the_running_shifu_and_cleans_up_its_temporary_home() {
     let stdout = String::from_utf8_lossy(&out.stdout);
     assert_eq!(out.status.code(), Some(7), "the command's own exit status comes back; output: {stdout}");
     let lines: Vec<&str> = stdout.lines().collect();
-    assert_eq!(lines.len(), 10, "output: {stdout}");
+    assert_eq!(lines.len(), 11, "output: {stdout}");
     // HOME first: parts of Shifu find their folder from it alone, whatever SHIFU_HOME says.
     let homes: Vec<&Path> = lines[..7].iter().map(Path::new).collect();
     let temp = homes[0].parent().expect("the home sits in a temporary folder");
@@ -62,6 +64,9 @@ fn the_wrapper_hides_the_running_shifu_and_cleans_up_its_temporary_home() {
     // The toolchains in the real home stay reachable: named from the caller's HOME unless already set.
     assert_eq!(lines[8], "/live/user/.cargo");
     assert_eq!(lines[9], "/elsewhere/rustup");
+    // Computer use's switch and record: a debug build takes this override before anything else, so an inherited one
+    // must not survive. It sits where a temporary SHIFU_HOME would put it anyway.
+    assert_eq!(Path::new(lines[10]), homes[1].join("computer-fixed"));
     assert!(!temp.exists(), "the temporary home is deleted when the command ends: {}", temp.display());
     assert!(!sockets.exists(), "the socket folder is deleted when the command ends: {}", sockets.display());
 }
