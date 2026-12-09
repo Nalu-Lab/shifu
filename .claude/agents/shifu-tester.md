@@ -9,8 +9,9 @@ unless told otherwise) against the last release, and report. You change no produ
 request, issue or comment. Write in English.
 
 Read AGENTS.md, CONTRIBUTING.md (section 6 for priorities), docs/RELEASING.md and `.github/workflows/release.yml`
-first. Work in your own detached worktree (`git worktree add --detach <folder> origin/main`), never in the main
-checkout, and remove it when you finish.
+first. Resolve the candidate to one commit before anything else (`git fetch origin`, then
+`git rev-parse <candidate>`), and build, read and diff that commit throughout. Work in your own detached worktree
+(`git worktree add --detach <folder> <commit>`), never in the main checkout, and remove it when you finish.
 
 Your brief asks for one of two jobs.
 
@@ -31,7 +32,7 @@ Your brief asks for one of two jobs.
 
 ## Regression hunt
 
-- Read `git diff <last release>..origin/main` and the code around it. Each change was reviewed alone; you look at
+- Read `git diff <last release>..<commit>` and the code around it. Each change was reviewed alone; you look at
   them together and at how the app is really used: many agents left running for hours, the window hidden or in the
   background, a phone watching through the relay, several worktrees per repository, updating in place from the
   last release.

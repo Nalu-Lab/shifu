@@ -22,13 +22,18 @@ fn the_wrapper_hides_the_running_shifu_and_cleans_up_its_temporary_home() {
         .env("SHIFU_HOME", "/live/home")
         .env("SHIFU_COMPUTER_HOME", "/live/computer")
         .env("SHIFU_REMOTE_HOME", "/live/remote")
+        .env("SHIFU_APP_HOME", "/live/app")
+        .env("SHIFU_APP_SOCKET", "shifu")
+        .env("SHIFU_BROWSER_HOME", "/live/browser")
+        .env("SHIFU_REMOTE_LAUNCH_DIR", "/live/launch")
         .env("TMUX_TMPDIR", "/live/tmux")
         .args(["sh", "-c", r#"
-            for v in SHIFU_SOCKET TMUX TMUX_PANE SHIFU_ID SHIFU_COMPUTER_TOKEN; do
+            for v in SHIFU_SOCKET SHIFU_APP_SOCKET TMUX TMUX_PANE SHIFU_ID SHIFU_COMPUTER_TOKEN; do
               eval "[ -z \"\${$v+set}\" ]" || { echo "$v is still set"; exit 1; }
             done
             [ -d "$TMUX_TMPDIR" ] || { echo "TMUX_TMPDIR is not a folder"; exit 1; }
-            printf '%s\n%s\n%s\n%s\n' "$SHIFU_HOME" "$SHIFU_COMPUTER_HOME" "$SHIFU_REMOTE_HOME" "$TMUX_TMPDIR"
+            printf '%s\n' "$SHIFU_HOME" "$SHIFU_APP_HOME" "$SHIFU_COMPUTER_HOME" "$SHIFU_BROWSER_HOME" \
+              "$SHIFU_REMOTE_HOME" "$SHIFU_REMOTE_LAUNCH_DIR" "$TMUX_TMPDIR"
             exit 7
         "#])
         .output()
@@ -36,16 +41,16 @@ fn the_wrapper_hides_the_running_shifu_and_cleans_up_its_temporary_home() {
     let stdout = String::from_utf8_lossy(&out.stdout);
     assert_eq!(out.status.code(), Some(7), "the command's own exit status comes back; output: {stdout}");
     let lines: Vec<&str> = stdout.lines().collect();
-    assert_eq!(lines.len(), 4, "output: {stdout}");
-    let homes: Vec<&Path> = lines[..3].iter().map(Path::new).collect();
+    assert_eq!(lines.len(), 7, "output: {stdout}");
+    let homes: Vec<&Path> = lines[..6].iter().map(Path::new).collect();
     let temp = homes[0].parent().expect("the home sits in a temporary folder");
     assert!(temp.file_name().unwrap().to_string_lossy().starts_with("shifu-iso."), "{}", temp.display());
     for home in &homes {
-        assert_eq!(home.parent(), Some(temp), "every home sits in the same temporary folder: {}", home.display());
+        assert_eq!(home.parent(), Some(temp), "every folder Shifu keeps state in sits in the same temporary folder: {}", home.display());
     }
     // tmux looks for `-L <name>` sockets under TMUX_TMPDIR, and under /tmp without it: that is where the running
     // Shifu's socket is, so unsetting TMUX alone would leave it reachable.
-    let sockets = Path::new(lines[3]);
+    let sockets = Path::new(lines[6]);
     assert!(sockets.file_name().unwrap().to_string_lossy().starts_with("shifu-tmux."), "{}", sockets.display());
     assert!(sockets.as_os_str().len() <= 30, "the socket folder stays short: {}", sockets.display());
     assert!(!temp.exists(), "the temporary home is deleted when the command ends: {}", temp.display());
