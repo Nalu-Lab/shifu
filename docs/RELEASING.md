@@ -30,12 +30,15 @@ when something fails. The scripts are the source of truth: `.github/workflows/re
    the workflow by hand for that tag. A second run waits behind one that is still waiting for approval, and a
    third replaces the second, so approve or reject the waiting run before publishing again or rolling back.
    The agent holding the release claim approves the run in one of two cases (AGENTS.md rule 3), and writes in the
-   approval comment which it was; the claim comment already says which way this release went out. A release
-   claimed as going out by default: just before approving, check again that no P0 or P1 issue is open (one
-   reported after publishing counts) and that the build, signing, notarization and package checks of this tag
-   went as expected; if not, ask Eddie. A release claimed on Eddie's yes: only when he has said yes to this
-   release's update in the conversation; quote his words and the date. His yes to tag or publish it, for example
-   so that he can download it, is not that yes, and conditions that come to hold later do not replace it
+   approval comment which it was. The release pull request says which way this release went out: the claim comment,
+   and a later comment if a default release came to need Eddie's yes at any step (a condition failed, or something
+   unexpected happened, before the feed moved); the claimant writes that comment when it happens, and the release does
+   not switch back. A release that went out by default at every step: just before approving, check again that no P0 or
+   P1 issue is open (one reported after publishing counts) and that the build, signing, notarization and package
+   checks of this tag went as expected; if not, ask Eddie. A release that needed Eddie's yes at any step: only when he
+   has said yes to this release's update in the conversation; quote his words and the date. His yes to tag or publish
+   it, for example so that he can download it, is not that yes, and conditions that come to hold later do not replace
+   it
    (`gh api -X POST repos/Nalu-Lab/shifu/actions/runs/<run>/pending_deployments -F 'environment_ids[]=<id>' -f state=approved -f comment=…`;
    the id comes from a GET of the same path). A yes Eddie gave for one release's update does not cover the
    next. Nobody bypasses the environment, though the shared GitHub account would allow it.
