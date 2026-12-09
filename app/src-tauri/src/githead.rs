@@ -1,0 +1,304 @@
+//! The branch the sidebar shows beside a folder, read from git's own files instead of starting `git` (performance
+//! plan, row 6: the watcher started `git branch --show-current` for every folder every five seconds, about 96
+//! processes a minute with 20 agents in 8 folders).
+//!
+//! Only the plain layouts are read here: a `.git` folder, or a `.git` file that names the folder (`gitdir:`, as a
+//! linked worktree or a submodule has), with `HEAD` naming a branch or holding a commit. Anything else (a bare
+//! repository, a reftable store, a symbolic ref that names another one, a folder git would refuse as owned by
+//! someone else, git's discovery variables set) answers "not sure", and the caller asks git as before, so what the
+//! sidebar shows never differs from what `git branch --show-current` prints.
+
+use std::fs;
+use std::os::unix::fs::MetadataExt;
+use std::path::{Path, PathBuf};
+
+/// Variables that change where git looks for the repository; with any of them set, git decides.
+const DISCOVERY_VARS: [&str; 6] =
+    ["GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR", "GIT_CEILING_DIRECTORIES", "GIT_DISCOVERY_ACROSS_FILESYSTEM", "GIT_NAMESPACE"];
+
+/// What `git -C <cwd> branch --show-current` would print, as the sidebar takes it: `Some(Some(name))` on a branch
+/// (an unborn one included), `Some(None)` when it prints nothing or fails (a detached HEAD, not a repository, no
+/// such folder), and `None` when the files are laid out in a way this reader does not know: then ask git.
+pub fn current_branch(cwd: &Path) -> Option<Option<String>> {
+    if DISCOVERY_VARS.iter().any(|name| std::env::var_os(name).is_some()) {
+        return None;
+    }
+    current_branch_in(cwd, euid())
+}
+
+fn euid() -> u32 {
+    // SAFETY: geteuid has no preconditions and cannot fail.
+    unsafe { libc::geteuid() }
+}
+
+fn current_branch_in(cwd: &Path, uid: u32) -> Option<Option<String>> {
+    if !cwd.is_absolute() {
+        return None;
+    }
+    // git changes into the folder and works from the real path (symbolic links resolved), as `canonicalize` gives.
+    let start = match fs::canonicalize(cwd) {
+        Ok(path) => path,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Some(None),
+        Err(_) => return None,
+    };
+    let device = fs::metadata(&start).ok()?.dev();
+    let mut dir = start.as_path();
+    loop {
+        match found(dir) {
+            Some(Found::Folder(git)) => return read_head(&git, &git, &[dir, &git], uid),
+            Some(Found::File(file)) => {
+                let git = gitdir_of(&file, dir)?;
+                let common = common_dir(&git)?;
+                return read_head(&git, &common, &[dir, &file, &git], uid);
+            }
+            Some(Found::Unknown) => return None,
+            None => {}
+        }
+        // A folder that is itself a repository (a bare one, or the inside of `.git`): git's to answer.
+        if looks_like_git_dir(dir) {
+            return None;
+        }
+        // Up one folder, but like git not onto another file system (a mounted volume ends the search).
+        let Some(parent) = dir.parent() else { return Some(None) };
+        if fs::metadata(parent).ok()?.dev() != device {
+            return Some(None);
+        }
+        dir = parent;
+    }
+}
+
+enum Found {
+    Folder(PathBuf),
+    File(PathBuf),
+    Unknown,
+}
+
+/// `dir/.git` as git's discovery sees it, or `None` when there is none.
+fn found(dir: &Path) -> Option<Found> {
+    let path = dir.join(".git");
+    match fs::symlink_metadata(&path) {
+        Ok(meta) if meta.is_dir() => Some(Found::Folder(path)),
+        Ok(meta) if meta.is_file() => Some(Found::File(path)),
+        Ok(_) => Some(Found::Unknown),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(_) => Some(Found::Unknown),
+    }
+}
+
+fn looks_like_git_dir(dir: &Path) -> bool {
+    dir.join("HEAD").exists() && dir.join("objects").is_dir() && dir.join("refs").is_dir()
+}
+
+/// The folder a `.git` file points at: `gitdir: <path>`, relative to the folder holding the file.
+fn gitdir_of(file: &Path, worktree: &Path) -> Option<PathBuf> {
+    let text = fs::read_to_string(file).ok()?;
+    let line = text.strip_suffix('\n').unwrap_or(&text);
+    let named = line.strip_prefix("gitdir: ")?;
+    if named.is_empty() || named.contains('\n') {
+        return None;
+    }
+    let path = worktree.join(named);
+    fs::metadata(&path).ok()?.is_dir().then_some(path)
+}
+
+/// Where a linked worktree's shared refs live (`commondir`, relative to its own folder), or the folder itself.
+fn common_dir(git: &Path) -> Option<PathBuf> {
+    match fs::read_to_string(git.join("commondir")) {
+        Ok(text) => {
+            let named = text.trim_end_matches('\n');
+            if named.is_empty() || named.contains('\n') { return None; }
+            let path = git.join(named);
+            fs::metadata(&path).ok()?.is_dir().then_some(path)
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Some(git.to_path_buf()),
+        Err(_) => None,
+    }
+}
+
+/// `HEAD` of the repository folder `git`, whose branches live under `common`. `owned` are the places git checks
+/// belong to the user before it works in them (`safe.directory`).
+fn read_head(git: &Path, common: &Path, owned: &[&Path], uid: u32) -> Option<Option<String>> {
+    if owned.iter().any(|path| fs::symlink_metadata(path).map_or(true, |meta| meta.uid() != uid)) {
+        return None;
+    }
+    // Repositories that keep their refs in a reftable store write a placeholder HEAD.
+    if common.join("reftable").exists() || !common.join("objects").is_dir() || !common.join("refs").is_dir() {
+        return None;
+    }
+    let head = git.join("HEAD");
+    if !fs::symlink_metadata(&head).ok()?.is_file() {
+        return None;
+    }
+    let bytes = fs::read(&head).ok()?;
+    let text = std::str::from_utf8(&bytes).ok()?;
+    let text = text.strip_suffix('\n').unwrap_or(text);
+    if let Some(target) = text.strip_prefix("ref: ") {
+        let name = target.strip_prefix("refs/heads/")?;
+        if name.is_empty() || name == ".invalid" || name.chars().any(|c| c.is_whitespace() || c.is_control()) {
+            return None;
+        }
+        // `refs/heads/<name>` may itself be a symbolic ref; git prints where the chain ends.
+        return match fs::symlink_metadata(common.join("refs/heads").join(name)) {
+            Ok(meta) if meta.is_file() => {
+                let content = fs::read(common.join("refs/heads").join(name)).ok()?;
+                if content.starts_with(b"ref:") { None } else { Some(Some(name.to_string())) }
+            }
+            Ok(_) => None,
+            // Packed, or a branch with no commit yet: git prints the name either way.
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Some(Some(name.to_string())),
+            Err(_) => None,
+        };
+    }
+    let detached = matches!(text.len(), 40 | 64) && text.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase());
+    detached.then_some(None)
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::*;
+    use std::process::Command;
+
+    /// A fresh folder under the system's temporary folder, removed when dropped.
+    pub(crate) struct Temp(pub PathBuf);
+    impl Temp {
+        pub(crate) fn new(label: &str) -> Temp {
+            static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+            let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let path = std::env::temp_dir().join(format!("shifu-githead-{label}-{}-{n}", std::process::id()));
+            let _ = fs::remove_dir_all(&path);
+            fs::create_dir_all(&path).unwrap();
+            Temp(path)
+        }
+    }
+    impl Drop for Temp {
+        fn drop(&mut self) { let _ = fs::remove_dir_all(&self.0); }
+    }
+
+    pub(crate) fn git(dir: &Path, args: &[&str]) {
+        let out = Command::new("git").arg("-C").arg(dir)
+            .args(["-c", "user.name=t", "-c", "user.email=t@example.com", "-c", "init.defaultBranch=main", "-c", "commit.gpgsign=false"])
+            .args(args).output().unwrap();
+        assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+    }
+
+    /// What the sidebar showed before: git's own answer, as `agents::git_branch` takes it.
+    fn printed(dir: &Path) -> Option<String> {
+        crate::agents::git_branch(dir.to_str().unwrap())
+    }
+
+    /// Reads `dir` without git; `Some` means the files settled it.
+    fn read(dir: &Path) -> Option<Option<String>> {
+        current_branch(dir)
+    }
+
+    fn repo(root: &Path, name: &str, branch: &str) -> PathBuf {
+        let dir = root.join(name);
+        fs::create_dir_all(&dir).unwrap();
+        git(&dir, &["init", "-q", "-b", branch]);
+        dir
+    }
+
+    #[test]
+    fn plain_layouts_are_read_without_git_and_match_what_git_prints() {
+        let temp = Temp::new("plain");
+        let root = temp.0.as_path();
+        let mut cases: Vec<(&str, PathBuf, Option<&str>)> = Vec::new();
+
+        // A branch with commits; then the same branch packed away (no loose ref file left).
+        let main = repo(root, "main", "main");
+        git(&main, &["commit", "-q", "--allow-empty", "-m", "one"]);
+        cases.push(("branch", main.clone(), Some("main")));
+        let sub = main.join("deep/er");
+        fs::create_dir_all(&sub).unwrap();
+        cases.push(("subfolder", sub, Some("main")));
+        let packed = repo(root, "packed", "release/1.0");
+        git(&packed, &["commit", "-q", "--allow-empty", "-m", "one"]);
+        git(&packed, &["pack-refs", "--all"]);
+        assert!(!packed.join(".git/refs/heads/release/1.0").exists());
+        cases.push(("packed ref", packed, Some("release/1.0")));
+        // A new repository: no commit yet, the branch still has its name.
+        cases.push(("unborn", repo(root, "unborn", "feature/中文-x"), Some("feature/中文-x")));
+        // Detached: git prints nothing, the sidebar shows no branch.
+        let detached = repo(root, "detached", "main");
+        git(&detached, &["commit", "-q", "--allow-empty", "-m", "one"]);
+        git(&detached, &["checkout", "-q", "--detach"]);
+        cases.push(("detached", detached, None));
+        // A linked worktree: `.git` is a file naming the folder, branches live in the main repository.
+        git(&main, &["worktree", "add", "-q", "-b", "wt/side", root.join("wt").to_str().unwrap()]);
+        cases.push(("worktree", root.join("wt"), Some("wt/side")));
+        git(&main, &["worktree", "add", "-q", "--detach", root.join("wt-detached").to_str().unwrap()]);
+        cases.push(("detached worktree", root.join("wt-detached"), None));
+        // A separate git folder (`--separate-git-dir`, as submodules have): absolute and relative `gitdir:`.
+        let separate = root.join("separate");
+        git(root, &["init", "-q", "-b", "sep", "--separate-git-dir", root.join("separate.git").to_str().unwrap(), separate.to_str().unwrap()]);
+        cases.push(("separate git dir", separate.clone(), Some("sep")));
+        let relative = root.join("relative");
+        fs::create_dir_all(&relative).unwrap();
+        fs::write(relative.join(".git"), "gitdir: ../separate.git\n").unwrap();
+        cases.push(("relative gitdir", relative, Some("sep")));
+        // Not a repository, and a folder that does not exist.
+        let plain = root.join("plain");
+        fs::create_dir_all(&plain).unwrap();
+        cases.push(("no repository", plain, None));
+        cases.push(("no folder", root.join("gone"), None));
+
+        for (what, dir, expected) in cases {
+            let git_says = printed(&dir);
+            assert_eq!(git_says.as_deref(), expected, "{what}: git printed something else than the test expects");
+            assert_eq!(read(&dir), Some(expected.map(str::to_string)), "{what}: read without git");
+        }
+    }
+
+    #[test]
+    fn unusual_layouts_are_left_to_git() {
+        let temp = Temp::new("unusual");
+        let root = temp.0.as_path();
+        let mut cases: Vec<(&str, PathBuf)> = Vec::new();
+        // A bare repository, and the inside of `.git`.
+        let bare = root.join("bare.git");
+        git(root, &["init", "-q", "--bare", "-b", "trunk", bare.to_str().unwrap()]);
+        cases.push(("bare", bare));
+        let main = repo(root, "main", "main");
+        git(&main, &["commit", "-q", "--allow-empty", "-m", "one"]);
+        cases.push(("inside .git", main.join(".git")));
+        // A symbolic ref that names another branch: git prints where the chain ends.
+        let chained = repo(root, "chained", "main");
+        git(&chained, &["commit", "-q", "--allow-empty", "-m", "one"]);
+        git(&chained, &["symbolic-ref", "refs/heads/alias", "refs/heads/main"]);
+        git(&chained, &["symbolic-ref", "HEAD", "refs/heads/alias"]);
+        cases.push(("symref chain", chained));
+        // Refs in a reftable store.
+        let reftable = root.join("reftable");
+        git(root, &["init", "-q", "-b", "rt", "--ref-format=reftable", reftable.to_str().unwrap()]);
+        cases.push(("reftable", reftable));
+        // A `.git` file that names nothing usable.
+        let broken = root.join("broken");
+        fs::create_dir_all(&broken).unwrap();
+        fs::write(broken.join(".git"), "gitdir: ../nowhere\n").unwrap();
+        cases.push(("broken gitdir", broken));
+        for (what, dir) in cases {
+            assert_eq!(read(&dir), None, "{what}: should be left to git");
+        }
+        // HEAD pointing outside refs/heads.
+        let odd = repo(root, "odd", "main");
+        fs::write(odd.join(".git/HEAD"), "ref: refs/remotes/origin/main\n").unwrap();
+        assert_eq!(read(&odd), None);
+    }
+
+    #[test]
+    fn a_folder_owned_by_someone_else_is_left_to_git() {
+        // git refuses a repository another user owns (`safe.directory`); the reader does not guess what it says.
+        let temp = Temp::new("owner");
+        let dir = repo(&temp.0, "mine", "main");
+        let me = euid();
+        assert_eq!(current_branch_in(&dir, me), Some(Some("main".into())));
+        assert_eq!(current_branch_in(&dir, me.wrapping_add(1)), None);
+    }
+
+    #[test]
+    fn discovery_variables_hand_the_question_to_git() {
+        // Checked by name only: setting one here would change every other test's git.
+        assert!(DISCOVERY_VARS.contains(&"GIT_DIR") && DISCOVERY_VARS.contains(&"GIT_CEILING_DIRECTORIES"));
+        assert!(current_branch_in(Path::new("relative/path"), euid()).is_none());
+    }
+}

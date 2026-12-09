@@ -26,10 +26,13 @@ pub fn fullscreen_inset() -> Inset {
 }
 
 /// Polls the main window a few times a second (the strip has no notification of its own) and emits
-/// `fullscreen-inset` when the covered height changes.
+/// `fullscreen-inset` when the covered height changes. While the window is hidden nothing of it can be seen, so every
+/// `HIDDEN`; shown again (also after moving into or out of a full-screen Space), at once.
 pub fn spawn_watcher(app: AppHandle) {
+    const SHOWN: std::time::Duration = std::time::Duration::from_millis(150);
+    const HIDDEN: std::time::Duration = std::time::Duration::from_secs(2);
     std::thread::spawn(move || loop {
-        std::thread::sleep(std::time::Duration::from_millis(150));
+        crate::hidden::WINDOW.pause(SHOWN, HIDDEN);
         let Some(window) = app.get_webview_window("main") else { continue };
         let handle = app.clone();
         let w = window.clone();

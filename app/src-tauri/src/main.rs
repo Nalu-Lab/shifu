@@ -7,7 +7,9 @@ mod computerwatch;
 mod config;
 mod files;
 mod fullscreen;
+mod githead;
 mod goals;
+mod hidden;
 mod models;
 mod workbuddy;
 mod layout;
@@ -1013,6 +1015,8 @@ fn main() {
         .on_page_load(|webview, payload| {
             if payload.event() == tauri::webview::PageLoadEvent::Started {
                 webview.app_handle().state::<preview::Grants>().page_loaded(webview.label());
+                // The new page reports whether it is hidden once it runs; until then nothing waits on the old one's word.
+                hidden::WINDOW.set(false);
             }
         })
         .menu(build_menu)
@@ -1051,7 +1055,9 @@ fn main() {
                     }).collect();
                     let pending = handle.state::<search::SearchCache>().pending_questions(&sessions);
                     handle.state::<PendingQuestions>().replace(&agents, pending);
-                    std::thread::sleep(std::time::Duration::from_secs(2));
+                    // Pending questions are shown in the sidebar and are not what notifications follow (status is);
+                    // `agent_close_idle` reads the transcript again itself. So while hidden, every 10 s.
+                    hidden::WINDOW.pause(std::time::Duration::from_secs(2), std::time::Duration::from_secs(10));
                 }
             });
             Ok(())
@@ -1099,6 +1105,7 @@ fn main() {
             resources_get,
             agent_close_idle,
             on_screen_set,
+            hidden::window_hidden_set,
             pm_open,
             daily_dir,
             daily_open,

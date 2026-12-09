@@ -5,8 +5,8 @@ use serde::Serialize;
 use shifu::agent::{self, Agent, PaneInfo};
 use shifu::topic::{clean_title, hostname};
 use shifu::status::Status;
-use shifu::tmux::Tmux;
-use std::collections::HashMap;
+use shifu::tmux::{PaneSnapshot, Tmux};
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::process::Command;
 use std::sync::{Arc, Mutex};
@@ -15,6 +15,11 @@ use tauri::{AppHandle, Emitter, Manager};
 
 const POLL: Duration = Duration::from_millis(500);
 const BRANCH_TTL: Duration = Duration::from_secs(5);
+/// While the window is hidden: a branch nobody can see is read again this often...
+const BRANCH_TTL_HIDDEN: Duration = Duration::from_secs(60);
+/// ...and tmux's pane table (pane gone or dead, terminal titles) this often, or at once for a pane not seen before.
+/// Agent records are still read every `POLL`: their status drives the needs-you notifications and the inbox.
+const PANES_HIDDEN: Duration = Duration::from_secs(5);
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct AgentView {
@@ -140,12 +145,14 @@ struct Lookup {
     running: bool,
 }
 
-/// Git branch per directory, refreshed at most once per `BRANCH_TTL`.
+/// Git branch per directory, refreshed at most once per `BRANCH_TTL` (`BRANCH_TTL_HIDDEN` while the window is
+/// hidden).
 ///
-/// Asking never waits for git: the answer is what the last lookup found (nothing before the first one returns),
-/// and a stale directory is looked up on its own thread, one lookup per directory at a time. `git` can sit for as
-/// long as a macOS folder-access prompt stays open; when the lookup ran under the lock, on the caller's thread,
-/// that froze the whole window.
+/// The branch is read from the repository's files (`githead`); `git` is started only for a layout those files do not
+/// settle. Asking never waits for the lookup: the answer is what the last lookup found (nothing before the first one
+/// returns), and a stale directory is looked up on its own thread, one lookup per directory at a time. Reading a
+/// folder can sit for as long as a macOS folder-access prompt stays open; when the lookup ran under the lock, on the
+/// caller's thread, that froze the whole window.
 #[derive(Default)]
 pub struct Branches {
     seen: Arc<Mutex<HashMap<String, Lookup>>>,
@@ -189,7 +196,14 @@ impl PendingQuestions {
     }
 }
 
-fn git_branch(cwd: &str) -> Option<String> {
+/// Every folder `git_branch` started git for, so a test can tell the watcher no longer does for an ordinary one.
+#[cfg(test)]
+static GIT_STARTED_IN: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+/// What `git branch --show-current` prints in `cwd`, or `None` when it prints nothing or fails. Starts a process.
+pub(crate) fn git_branch(cwd: &str) -> Option<String> {
+    #[cfg(test)]
+    GIT_STARTED_IN.lock().unwrap().push(cwd.to_string());
     let out = Command::new("git").args(["-C", cwd, "branch", "--show-current"]).output().ok();
     out.filter(|o| o.status.success())
         .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
@@ -197,14 +211,15 @@ fn git_branch(cwd: &str) -> Option<String> {
 }
 
 impl Branches {
-    fn of(&self, cwd: &str) -> Option<String> {
-        self.of_with(cwd, git_branch)
+    fn of(&self, cwd: &str, hidden: bool) -> Option<String> {
+        let ttl = if hidden { BRANCH_TTL_HIDDEN } else { BRANCH_TTL };
+        self.of_with(cwd, ttl, |cwd| crate::githead::current_branch(Path::new(cwd)).unwrap_or_else(|| git_branch(cwd)))
     }
 
-    fn of_with(&self, cwd: &str, look_up: impl FnOnce(&str) -> Option<String> + Send + 'static) -> Option<String> {
+    fn of_with(&self, cwd: &str, ttl: Duration, look_up: impl FnOnce(&str) -> Option<String> + Send + 'static) -> Option<String> {
         let mut seen = self.seen.lock().unwrap();
         let entry = seen.entry(cwd.to_string()).or_default();
-        let fresh = entry.at.is_some_and(|at| at.elapsed() < BRANCH_TTL);
+        let fresh = entry.at.is_some_and(|at| at.elapsed() < ttl);
         if !fresh && !entry.running {
             entry.running = true;
             let (seen, cwd) = (Arc::clone(&self.seen), cwd.to_string());
@@ -214,6 +229,32 @@ impl Branches {
             });
         }
         entry.branch.clone()
+    }
+}
+
+/// The watcher's copy of tmux's pane table. While the window shows it is read on every poll, as before; while it is
+/// hidden, every `PANES_HIDDEN`, and at once when a record names a pane the last read was not asked about (a new or
+/// resumed conversation), so a new pane is never taken for a gone one. What it holds back while hidden is only a
+/// pane that ended (shown as running a few seconds longer) and terminal titles; the records themselves, with the
+/// status that notifications and the inbox follow, are read on every poll.
+#[derive(Default)]
+struct Panes {
+    table: PaneSnapshot,
+    at: Option<Instant>,
+    asked: HashSet<String>,
+}
+
+impl Panes {
+    fn get(&mut self, agents: &[Agent], hidden: bool, now: Instant, read: impl FnOnce(&[Agent]) -> PaneSnapshot) -> &PaneSnapshot {
+        let due = !hidden
+            || self.at.is_none_or(|at| now.saturating_duration_since(at) >= PANES_HIDDEN)
+            || agents.iter().any(|a| a.pane_id.as_ref().is_some_and(|id| !self.asked.contains(id)));
+        if due {
+            self.table = read(agents);
+            self.at = Some(now);
+            self.asked = agents.iter().filter_map(|a| a.pane_id.clone()).collect();
+        }
+        &self.table
     }
 }
 
@@ -264,16 +305,20 @@ impl SnapshotClock {
 
 /// All agents ordered by name, numbered for the page; the frontend decides the display order.
 pub fn snapshot(clock: &SnapshotClock, branches: &Branches, pending: &PendingQuestions, held: &HeldMessages) -> Stamped {
-    clock.read(|| collect(branches, pending, held, &Tmux::from_env()).1)
+    let tmux = Tmux::from_env();
+    let hidden = crate::hidden::WINDOW.hidden();
+    clock.read(|| {
+        let agents = agent::list().0;
+        let table = tmux.pane_snapshot(&agents);
+        collect(branches, pending, held, hidden, agents, &table).1
+    })
 }
 
-fn collect(branches: &Branches, pending: &PendingQuestions, held: &HeldMessages, tmux: &Tmux) -> (Vec<Agent>, Vec<AgentView>) {
-    let (mut agents, _) = agent::list();
-    let table = tmux.pane_snapshot(&agents);
+fn collect(branches: &Branches, pending: &PendingQuestions, held: &HeldMessages, hidden: bool, mut agents: Vec<Agent>, table: &PaneSnapshot) -> (Vec<Agent>, Vec<AgentView>) {
     let mut views = Vec::with_capacity(agents.len());
     for agent in &mut agents {
         let status = agent.effective_status(&table.panes);
-        let branch = if status == Status::Exited { None } else { branches.of(&agent.cwd) };
+        let branch = if status == Status::Exited { None } else { branches.of(&agent.cwd, hidden) };
         let title = agent.pane_id.as_ref().and_then(|id| table.titles.get(id)).map(String::as_str);
         views.push(build_view(agent, &table.panes, branch, title));
         agent.status = status;
@@ -282,6 +327,23 @@ fn collect(branches: &Branches, pending: &PendingQuestions, held: &HeldMessages,
     pending.apply(&mut views);
     held.apply(&mut views, agent::now_secs(), !crate::ui_chinese());
     (agents, views)
+}
+
+/// One read of the watcher: the records, the pane table (see `Panes`), the views; `Some` when the page should get
+/// them (see `SnapshotClock::read_changed`).
+#[derive(Default)]
+struct Poll {
+    panes: Panes,
+}
+
+impl Poll {
+    fn read(&mut self, clock: &SnapshotClock, branches: &Branches, pending: &PendingQuestions, held: &HeldMessages, tmux: &Tmux, hidden: bool) -> (Vec<Agent>, Option<Stamped>) {
+        clock.read_changed(|| {
+            let agents = agent::list().0;
+            let table = self.panes.get(&agents, hidden, Instant::now(), |agents| tmux.pane_snapshot(agents));
+            collect(branches, pending, held, hidden, agents, table)
+        })
+    }
 }
 
 pub fn window_title(waiting: usize) -> String {
@@ -303,7 +365,10 @@ pub fn show_waiting(app: &AppHandle, waiting: usize) {
 }
 
 /// Reads every `POLL`, emits `agents` with the whole list (numbered, see `SnapshotClock`) only when it differs from
-/// the newest list the page was given.
+/// the newest list the page was given, and serves the inboxes. The period stays `POLL` while the window is hidden:
+/// a conversation that starts waiting is notified about and a queued message delivered as fast as before. What
+/// slows down while hidden is what the records do not carry: tmux's pane table (`Panes`) and branches. Shown again,
+/// the wait ends at once and both are read fresh.
 pub fn spawn_watcher(app: AppHandle) {
     std::thread::spawn(move || {
         let branches = app.state::<Branches>();
@@ -311,11 +376,13 @@ pub fn spawn_watcher(app: AppHandle) {
         let held = app.state::<HeldMessages>();
         let clock = app.state::<SnapshotClock>();
         let mut input_error = None;
+        let mut poll = Poll::default();
         let mut inbox = shifu::inbox::InboxPump::default();
         let mut newcomers = crate::taskgoals::NewcomerWatcher::default();
         loop {
             let tmux = Tmux::from_env();
-            let (records, changed) = clock.read_changed(|| collect(&branches, &pending, &held, &tmux));
+            let hidden = crate::hidden::WINDOW.hidden();
+            let (records, changed) = poll.read(&clock, &branches, &pending, &held, &tmux, hidden);
             if let Some(stamped) = changed {
                 if let Err(e) = app.emit("agents", &stamped) {
                     eprintln!("shifu-app: emit agents failed: {e}");
@@ -334,7 +401,7 @@ pub fn spawn_watcher(app: AppHandle) {
                 if let Some(ref message) = error { eprintln!("shifu-app: queued input: {message}"); }
                 input_error = error;
             }
-            std::thread::sleep(POLL);
+            crate::hidden::WINDOW.pause(POLL, POLL);
         }
     });
 }
@@ -356,14 +423,123 @@ mod tests {
         let (started, starts) = mpsc::channel::<()>();
         let stuck = move |_: &str| { started.send(()).unwrap(); held.recv().ok(); Some("main".to_string()) };
         // git sits in /stuck (a folder-access prompt): the caller gets an answer at once, and so does every other directory.
-        assert_eq!(branches.of_with("/stuck", stuck), None);
+        assert_eq!(branches.of_with("/stuck", BRANCH_TTL, stuck), None);
         starts.recv().unwrap();
-        assert_eq!(branches.of_with("/stuck", |_| panic!("a second lookup while the first one runs")), None);
-        assert_eq!(branches.of_with("/other", |_| Some("dev".to_string())), None);
-        assert!(eventually(|| branches.of_with("/other", |_| Some("dev".to_string())).as_deref() == Some("dev")));
+        assert_eq!(branches.of_with("/stuck", BRANCH_TTL, |_| panic!("a second lookup while the first one runs")), None);
+        assert_eq!(branches.of_with("/other", BRANCH_TTL, |_| Some("dev".to_string())), None);
+        assert!(eventually(|| branches.of_with("/other", BRANCH_TTL, |_| Some("dev".to_string())).as_deref() == Some("dev")));
         // Once git returns, the next ask has the branch.
         release.send(()).unwrap();
-        assert!(eventually(|| branches.of_with("/stuck", |_| Some("main".to_string())).as_deref() == Some("main")));
+        assert!(eventually(|| branches.of_with("/stuck", BRANCH_TTL, |_| Some("main".to_string())).as_deref() == Some("main")));
+    }
+
+    #[test]
+    fn the_watcher_reads_branches_from_the_files_without_starting_git() {
+        use crate::githead::tests::{Temp, git};
+        let temp = Temp::new("watcher");
+        let root = temp.0.as_path();
+        let repo = root.join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        git(&repo, &["init", "-q", "-b", "main"]);
+        git(&repo, &["commit", "-q", "--allow-empty", "-m", "one"]);
+        git(&repo, &["worktree", "add", "-q", "-b", "side", root.join("wt").to_str().unwrap()]);
+        let detached = root.join("detached");
+        git(&repo, &["worktree", "add", "-q", "--detach", detached.to_str().unwrap()]);
+        let plain = root.join("plain");
+        std::fs::create_dir_all(&plain).unwrap();
+        let bare = root.join("bare.git");
+        git(root, &["init", "-q", "--bare", "-b", "trunk", bare.to_str().unwrap()]);
+
+        let path = |p: &std::path::Path| p.to_str().unwrap().to_string();
+        let started_here = || GIT_STARTED_IN.lock().unwrap().iter().filter(|dir| dir.starts_with(root.to_str().unwrap())).count();
+        let expected = [(path(&repo), Some("main")), (path(&root.join("wt")), Some("side")), (path(&detached), None), (path(&plain), None)];
+        for (dir, branch) in &expected {
+            // What the sidebar showed before this change: git's own answer.
+            let out = std::process::Command::new("git").args(["-C", dir, "branch", "--show-current"]).output().unwrap();
+            let printed = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            assert_eq!((!printed.is_empty()).then_some(printed.as_str()), *branch, "{dir}");
+        }
+        for hidden in [false, true] {
+            let branches = Branches::default();
+            for (dir, branch) in &expected {
+                branches.of(dir, hidden);
+                assert!(eventually(|| branches.seen.lock().unwrap().get(dir).is_some_and(|l| l.at.is_some())), "{dir}");
+                assert_eq!(branches.of(dir, hidden).as_deref(), *branch, "{dir}");
+            }
+        }
+        assert_eq!(started_here(), 0, "the watcher started git for an ordinary repository");
+        // A layout the files do not settle still gets git's answer.
+        let (branches, bare) = (Branches::default(), path(&bare));
+        branches.of(&bare, false);
+        assert!(eventually(|| branches.of(&bare, false).as_deref() == Some("trunk")));
+        assert_eq!(started_here(), 1);
+    }
+
+    #[test]
+    fn a_hidden_branch_is_read_again_less_often_and_at_the_normal_pace_once_shown() {
+        let branches = Branches::default();
+        let lookups = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let ask = |ttl| {
+            let lookups = Arc::clone(&lookups);
+            branches.of_with("/r", ttl, move |_| { lookups.fetch_add(1, std::sync::atomic::Ordering::SeqCst); Some("main".into()) })
+        };
+        ask(BRANCH_TTL);
+        assert!(eventually(|| ask(BRANCH_TTL).is_some()));
+        // Six seconds later: stale for a shown window, still fresh for a hidden one.
+        branches.seen.lock().unwrap().get_mut("/r").unwrap().at = Some(Instant::now() - Duration::from_secs(6));
+        ask(BRANCH_TTL_HIDDEN);
+        assert_eq!(lookups.load(std::sync::atomic::Ordering::SeqCst), 1);
+        ask(BRANCH_TTL);
+        assert!(eventually(|| lookups.load(std::sync::atomic::Ordering::SeqCst) == 2));
+    }
+
+    /// Polls the pane cache once every `POLL` for a minute of made-up time; returns how many times tmux was asked.
+    fn tmux_reads_in_a_minute(panes: &mut Panes, agents: &[Agent], hidden: impl Fn(u32) -> bool, start: Instant) -> usize {
+        let mut reads = 0;
+        for tick in 0..120u32 {
+            let now = start + POLL * tick;
+            panes.get(agents, hidden(tick), now, |agents| { reads += 1; table_of(agents) });
+        }
+        reads
+    }
+
+    fn table_of(agents: &[Agent]) -> PaneSnapshot {
+        PaneSnapshot { panes: agents.iter().filter_map(|a| a.pane_id.clone()).map(|id| (id, PaneInfo { dead: false, window_id: "@1".into(), index: 0 })).collect(), ..Default::default() }
+    }
+
+    #[test]
+    fn while_hidden_the_pane_table_is_read_every_five_seconds_and_at_once_for_a_new_pane() {
+        let twenty: Vec<Agent> = (0..20).map(|i| agent(&format!("a{i}"), Status::Running, Some(&format!("%{i}")))).collect();
+        let start = Instant::now();
+        // Shown: every poll asks tmux, as before.
+        assert_eq!(tmux_reads_in_a_minute(&mut Panes::default(), &twenty, |_| false, start), 120);
+        // Hidden: once per five seconds.
+        assert_eq!(tmux_reads_in_a_minute(&mut Panes::default(), &twenty, |_| true, start), 12);
+        // Shown again after 30 s: the very next poll reads, and every one after it.
+        assert_eq!(tmux_reads_in_a_minute(&mut Panes::default(), &twenty, |tick| tick < 60, start), 6 + 60);
+        // No agent with a pane: tmux is not asked at all (`pane_snapshot` returns at once), hidden or not.
+        let mut panes = Panes::default();
+        let mut asked = 0;
+        for tick in 0..120u32 {
+            panes.get(&[], true, start + POLL * tick, |agents| { if agents.iter().any(|a| a.pane_id.is_some()) { asked += 1; } table_of(agents) });
+        }
+        assert_eq!(asked, 0);
+
+        // A conversation that starts while hidden is read at once, so its new pane is never taken for a gone one.
+        let mut panes = Panes::default();
+        let t0 = start;
+        assert_eq!(panes.get(&twenty, true, t0, table_of).panes.len(), 20);
+        let mut more = twenty.clone();
+        more.push(agent("new", Status::Starting, Some("%99")));
+        let table = panes.get(&more, true, t0 + POLL, table_of);
+        assert!(table.panes.contains_key("%99"));
+        assert_eq!(more.last().unwrap().effective_status(&table.panes), Status::Starting);
+        // A conversation whose pane ended stays in the records; it does not make every poll ask tmux again.
+        let mut reads = 0;
+        for tick in 2..13u32 {
+            panes.get(&more, true, t0 + POLL * tick, |agents| { reads += 1; let mut t = table_of(agents); t.panes.remove("%3"); t });
+        }
+        assert_eq!(reads, 1, "only the five-second read");
     }
 
     fn agent(name: &str, status: Status, pane: Option<&str>) -> Agent {

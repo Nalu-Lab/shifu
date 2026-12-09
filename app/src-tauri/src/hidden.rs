@@ -1,0 +1,126 @@
+//! Whether the window can be seen, as the page reports it (`document.hidden`: minimized, on another Space, covered,
+//! or the app hidden), so the backend's polling loops can slow down while nobody looks (performance plan, row 10).
+//! The page sends the flag once at start and once per change (`window_hidden_set`). A loop waits with `pause`: the
+//! short period while the window shows, the long one while it is hidden, and it returns at once when the window is
+//! shown again, so what comes back on screen is read fresh.
+//!
+//! Work that must stay timely while hidden does not wait here at its old speed: needs-you notifications, the inbox
+//! (messages and reports between conversations) and the computer-use Stop switch (see each loop).
+
+use std::sync::{Condvar, Mutex, MutexGuard};
+use std::time::{Duration, Instant};
+
+pub struct Visibility {
+    state: Mutex<State>,
+    changed: Condvar,
+}
+
+struct State {
+    hidden: bool,
+    /// Counts the times the window was shown again; a waiting loop that sees it move returns.
+    shown: u64,
+}
+
+/// The window's flag. Starts as shown: until the page says otherwise, every loop runs at its normal speed.
+pub static WINDOW: Visibility = Visibility::new();
+
+impl Visibility {
+    pub const fn new() -> Self {
+        Visibility { state: Mutex::new(State { hidden: false, shown: 0 }), changed: Condvar::new() }
+    }
+
+    fn lock(&self) -> MutexGuard<'_, State> {
+        self.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    pub fn hidden(&self) -> bool {
+        self.lock().hidden
+    }
+
+    /// Records what the page reported. Showing wakes every loop waiting in `pause`.
+    pub fn set(&self, hidden: bool) {
+        let mut state = self.lock();
+        if state.hidden == hidden {
+            return;
+        }
+        state.hidden = hidden;
+        if !hidden {
+            state.shown += 1;
+        }
+        self.changed.notify_all();
+    }
+
+    /// Waits `visible` while the window shows, `hidden` while it is hidden, counted from now; a change of the flag
+    /// in between applies to the rest of the wait. Returns early when the window is shown again.
+    pub fn pause(&self, visible: Duration, hidden: Duration) {
+        let started = Instant::now();
+        let mut state = self.lock();
+        let shown = state.shown;
+        loop {
+            if state.shown != shown {
+                return;
+            }
+            let period = if state.hidden { hidden } else { visible };
+            let Some(left) = period.checked_sub(started.elapsed()).filter(|left| !left.is_zero()) else { return };
+            state = self.changed.wait_timeout(state, left).unwrap_or_else(|e| e.into_inner()).0;
+        }
+    }
+}
+
+/// The page's report: sent once when it starts and on every change of `document.hidden`. Cheap: no I/O.
+#[tauri::command]
+pub fn window_hidden_set(hidden: bool) {
+    WINDOW.set(hidden);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Arc;
+
+    const SHORT: Duration = Duration::from_millis(40);
+    const LONG: Duration = Duration::from_secs(30);
+
+    fn timed(flag: &Visibility) -> Duration {
+        let started = Instant::now();
+        flag.pause(SHORT, LONG);
+        started.elapsed()
+    }
+
+    #[test]
+    fn shown_waits_the_short_period() {
+        let flag = Visibility::new();
+        assert!(!flag.hidden(), "a window nobody reported on counts as shown");
+        let waited = timed(&flag);
+        assert!(waited >= SHORT && waited < Duration::from_secs(5), "{waited:?}");
+    }
+
+    #[test]
+    fn hidden_waits_the_long_period_and_showing_ends_it_at_once() {
+        let flag = Arc::new(Visibility::new());
+        flag.set(true);
+        assert!(flag.hidden());
+        let waiter = { let flag = Arc::clone(&flag); std::thread::spawn(move || timed(&flag)) };
+        std::thread::sleep(SHORT * 3);
+        assert!(!waiter.is_finished(), "still waiting out the hidden period");
+        flag.set(false);
+        let waited = waiter.join().unwrap();
+        assert!(waited < Duration::from_secs(5), "returned when shown, not after the hidden period: {waited:?}");
+    }
+
+    #[test]
+    fn hiding_during_a_short_wait_stretches_it_and_repeating_a_flag_changes_nothing() {
+        let flag = Arc::new(Visibility::new());
+        let waiter = { let flag = Arc::clone(&flag); std::thread::spawn(move || timed(&flag)) };
+        flag.set(true);
+        flag.set(true);
+        std::thread::sleep(SHORT * 3);
+        assert!(!waiter.is_finished(), "hidden: the rest of the wait is the long period");
+        flag.set(false);
+        waiter.join().unwrap();
+        // Shown twice in a row is one showing: a wait that starts after it is the normal short one.
+        flag.set(false);
+        let waited = timed(&flag);
+        assert!(waited >= SHORT, "{waited:?}");
+    }
+}
