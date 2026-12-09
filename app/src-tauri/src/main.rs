@@ -1016,7 +1016,7 @@ fn main() {
             if payload.event() == tauri::webview::PageLoadEvent::Started {
                 webview.app_handle().state::<preview::Grants>().page_loaded(webview.label());
                 // The new page reports whether it is hidden once it runs; until then nothing waits on the old one's word.
-                hidden::WINDOW.set(false);
+                hidden::report(webview.app_handle(), false);
             }
         })
         .menu(build_menu)

@@ -3,7 +3,8 @@
 // is not restyled every frame; and the decorative ones hold still while the window is in the background. The real
 // main.ts in the browser, against a small backend; style recalcs counted with the DevTools Protocol. In the background
 // only the decoration stops: the approval pulse and the computer-use orb, signals, keep going (they cost no
-// restyles).
+// restyles). Also: the backend hears whether the window, and so the usage bar, is shown, and the page asks for usage
+// only when it is in front (row 9).
 // scripts/perf/idle-scenes.mjs measures the same scenes for longer and in WebKit too.
 import { createRequire } from "node:module";
 import { expect, it } from "vitest";
@@ -75,7 +76,9 @@ async function start(browser, server) {
         verification: null, point: null, before: null, after: null, error: null }];
       await (await import("/node_modules/@tauri-apps/api/event.js")).emit("computer", computer());
     };
-    mockIPC(async (cmd) => work(cmd), { shouldMockEvents: true });
+    window.__hidden = [];
+    window.__asked = 0;
+    mockIPC(async (cmd, args) => { if (cmd === "window_hidden_set") window.__hidden.push(args.hidden); if (cmd === "limits_refresh") window.__asked++; return work(cmd); }, { shouldMockEvents: true });
     await import("/src/main.ts");
   })()`);
   await page.locator(".sidebar .new-task").waitFor({ timeout: 10000 });
@@ -156,6 +159,44 @@ it.skipIf(!connector)("endless animations do not restyle the page, and decoratio
     const after = await motes(page);
     expect(after.ink).toBeGreaterThan(0);
     expect(after.print).not.toBe(before.print);
+  } finally {
+    await browser.close();
+    await server.close();
+  }
+}, 40000);
+
+it.skipIf(!connector)("the backend hears whether the window is shown, and the page asks for usage only in front", async () => {
+  const browser = await createRequire(import.meta.url)(connector).connect();
+  const server = await appServer();
+  try {
+    await server.listen();
+    const page = await start(browser, server);
+    const hidden = () => page.evaluate("window.__hidden");
+    const asked = () => page.evaluate("window.__asked");
+    // One report, at start; the page, shown, asks for usage once.
+    await expect.poll(hidden).toEqual([false]);
+    await expect.poll(asked).toBeGreaterThanOrEqual(1);
+    await page.waitForTimeout(200);
+    const count = await asked();
+    // The window is hidden (covered, minimized, another Space), as WebKit reports it, then shown again.
+    const visibility = (hidden) => page.evaluate(`Object.defineProperty(document, "hidden", { configurable: true, get: () => ${hidden} });
+      document.dispatchEvent(new Event("visibilitychange"))`);
+    await visibility(true);
+    await expect.poll(hidden).toEqual([false, true]);
+    // Shown behind another app's window: the backend hears it (and asks if its numbers are old); the page does not ask.
+    await page.evaluate("document.hasFocus = () => false");
+    await visibility(false);
+    await expect.poll(hidden).toEqual([false, true, false]);
+    await page.waitForTimeout(300);
+    expect(await asked()).toBe(count);
+    // Shown in front: the page asks too, once (the backend lets one round answer both).
+    await visibility(true);
+    await page.evaluate("document.hasFocus = () => true");
+    await visibility(false);
+    await expect.poll(hidden).toEqual([false, true, false, true, false]);
+    await expect.poll(asked).toBe(count + 1);
+    await page.waitForTimeout(300);
+    expect(await asked()).toBe(count + 1);
   } finally {
     await browser.close();
     await server.close();

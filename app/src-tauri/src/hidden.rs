@@ -7,7 +7,7 @@
 //! Nothing that needs-you notifications depend on waits here: the agents watcher (records, pane table, inbox
 //! delivery) and the pending-question scan keep their pace. Nor does the computer-use Stop switch, which is written
 //! directly. Only what the window alone shows slows down: full screen, limits, the usage readers, the computer-use
-//! record.
+//! record. The quota readers (`limits.rs`, each round a CLI or a request) hear the same flag through `report`.
 
 use std::sync::{Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
@@ -64,8 +64,19 @@ impl Visibility {
 
 /// The page's report: sent once when it starts and on every change of `document.hidden`. Cheap: no I/O.
 #[tauri::command]
-pub fn window_hidden_set(hidden: bool) {
+pub fn window_hidden_set(app: tauri::AppHandle, hidden: bool) {
+    report(&app, hidden);
+}
+
+/// The one way the window's flag changes: the page's report, or a page load (shown until the new page says). The
+/// quota readers (`limits::Refresh`) wait on their own lock, which also holds the page's refresh requests, so they
+/// are told here rather than through `pause`; they mean the same thing by hidden.
+pub fn report(app: &tauri::AppHandle, hidden: bool) {
+    use tauri::Manager;
     WINDOW.set(hidden);
+    if let Some(slow) = app.try_state::<crate::limits::SlowLimits>() {
+        slow.refresh.set_shown(!hidden);
+    }
 }
 
 #[cfg(test)]
