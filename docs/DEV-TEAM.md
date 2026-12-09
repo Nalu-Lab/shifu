@@ -16,7 +16,7 @@ agent can be given the same file to read.
 | **Builder** (`shifu-builder`) | One change, one pull request, in its own workspace: code, tests, the `changelog.d` note, docs, its own Codex review recorded in the description. | A pull request marked ready, with "Not verified" stated. | Merges; posts a verdict on its own work; edits the main checkout. |
 | **Reviewer** (`shifu-reviewer`, or `scripts/dev/review-pr.sh`) | The independent review of the current head commit (CONTRIBUTING.md section 3). Is given the pull request and its diff, not the author's conclusions. | A review posted on the pull request, ending with the verdict line. | Fixes the code; reviews a change it wrote or was briefed on by its author. |
 | **Tester** (`shifu-tester`) | Before a release: builds the candidate as the release workflow does (unsigned, never launched), measures it, and hunts for regressions across all the changes since the last release. | A report: findings with P0–P3, which ones should hold the release, and what only a person can confirm on screen. | Fixes anything; launches the app; opens a window. |
-| **Release manager** (the Lead, unless Eddie names another session; `shifu-release` prepares for it) | Runs one release under its own claim ([CONTRIBUTING.md](../CONTRIBUTING.md) section 5, [docs/RELEASING.md](RELEASING.md)): has the release pull request and the notes prepared, claims the release, and merges, tags, publishes and approves its `update-feed` run under AGENTS.md rule 3: by default when the rule's conditions hold, otherwise on Eddie's yes. Tells Eddie when it is out. | `Released <version>` on the release pull request, once the feed offers it. | Releases while a condition of rule 3 fails, without Eddie's yes for that release; hides a surprise in the build, signing or feed. |
+| **Release manager** (the Lead, unless Eddie names another session; `shifu-release` prepares for it) | Runs one release under its own claim ([CONTRIBUTING.md](../CONTRIBUTING.md) section 5, [docs/RELEASING.md](RELEASING.md)): has the release pull request and the notes prepared, claims the release, merges it once it is reviewed and green like any other pull request, then tags, publishes and approves its `update-feed` run under AGENTS.md rule 3: by default when the rule's conditions hold, otherwise on Eddie's yes (a separate yes for the update). Tells Eddie when it is out. | `Released <version>` on the release pull request, once the feed offers it. | Merges a release pull request without its review and checks; tags, publishes or approves while a condition of rule 3 fails, without Eddie's yes; hides a surprise in the build, signing or feed. |
 
 ## How a piece of work moves
 
@@ -32,9 +32,10 @@ agent can be given the same file to read.
    head needs a new verdict.
 6. With `Verdict: ready to merge` on the current head and the four checks green, the Lead merges exactly that commit.
 7. Before a release, a Tester checks the candidate while a `shifu-release` agent prepares the pull request for the
-   Release manager. When the conditions of AGENTS.md rule 3 hold, the Release manager claims, merges, tags,
-   publishes and approves the update run, then tells Eddie what went out and what the Tester could not verify.
-   When one fails, the Tester's report goes to Eddie first and the release waits for his yes.
+   Release manager. The release pull request is reviewed and merged as in steps 5 and 6. When the conditions of
+   AGENTS.md rule 3 hold, the Release manager then tags, publishes and, after checking them again, approves the
+   update run, and tells Eddie what went out and what the Tester could not verify. When one fails, the Tester's
+   report goes to Eddie first; the tag and the update each wait for his yes.
 
 ## What every role keeps to
 

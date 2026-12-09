@@ -14,14 +14,17 @@
    unreviewed pull request, yours or anyone else's.
 3. **A release goes out by default once a version's work is merged, and for no other reason.** Eddie's standing word
    (December 9, 2026): releasing is "default" and a "must" after every big version change, and he is not asked each
-   time. Under a release claim on the release pull request, the Release manager merges, tags, publishes and approves
-   that release's `update-feed` run without asking first when all of this holds: changes a user will notice have
-   merged since the last release; the release pull request has its independent review and green checks; the
-   Tester's report on the candidate has no P0 or P1, and no P0 or P1 issue is open. The claim and the approval
-   comment say that these hold, and Eddie is told when it is out. Ask Eddie first when any of them fails, when the
-   build, signing, notarization or feed does anything unexpected, and before withdrawing a release or moving the
-   feed back. Do not push a `remote-v*` tag or create a release for any other reason, test builds included, and
-   never bypass the `update-feed` environment, though the shared GitHub account would let you.
+   time. The release pull request merges like any other, under rule 2, always. Under a release claim on it, the
+   Release manager then tags and publishes without asking first when both of these hold: changes a user will notice
+   have merged since the last release; the Tester's report on the candidate has no P0 or P1, and no P0 or P1 issue
+   is open. It approves that release's `update-feed` run after checking again, just before approving, that no P0 or
+   P1 is open and that the build, signing, notarization and package checks went as expected. The claim and the
+   approval comment say that these hold, and Eddie is told when it is out. When one of them fails or anything is
+   unexpected, ask Eddie first: his yes to tag and publish a release is not a yes for its update, and the feed
+   then moves only on his yes for that release's update, quoted with its date in the approval comment. Ask him
+   too before withdrawing a release or moving the feed back. Do not push a `remote-v*` tag or create a release for
+   any other reason, test builds included, and never bypass the `update-feed` environment, though the shared
+   GitHub account would let you.
 4. **Every bug gets a priority label, P0 to P3**, as CONTRIBUTING.md section 6 defines them. Only P0 and P1 are fixed
    right away. A finding from reading code is P3 until someone has seen it happen, unless it is a security hole or a
    way to lose data. A reviewer's non-blocking note is not a new issue unless it is P0 or P1.
