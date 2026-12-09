@@ -542,6 +542,91 @@ mod tests {
         assert_eq!(reads, 1, "only the five-second read");
     }
 
+    /// Measures the processes the watcher starts in a minute, for 0, 5 and 20 conversations (in up to 8 folders,
+    /// each an ordinary git repository), with the window shown and hidden: real tmux on a private socket, real git,
+    /// each behind a counting stand-in. Run alone (it sets process environment), `SPAWN_SECONDS` per scene (60):
+    /// `cargo test --locked spawns_per_minute -- --ignored --nocapture --test-threads=1`.
+    #[test]
+    #[ignore = "measurement; runs for minutes and changes this process's environment"]
+    fn spawns_per_minute() {
+        use std::process::Command as Cmd;
+        let seconds: u64 = std::env::var("SPAWN_SECONDS").ok().and_then(|s| s.parse().ok()).unwrap_or(60);
+        let temp = crate::githead::tests::Temp::new("spawns");
+        let root = temp.0.clone();
+        let which = |name: &str| String::from_utf8(Cmd::new("/usr/bin/which").arg(name).output().unwrap().stdout).unwrap().trim().to_string();
+        let (real_tmux, real_git) = (which("tmux"), which("git"));
+        let bin = root.join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let log = root.join("spawns.log");
+        for (name, real) in [("tmux", &real_tmux), ("git", &real_git)] {
+            let shim = bin.join(name);
+            std::fs::write(&shim, format!("#!/bin/sh\necho \"{name} $1 $2 $3 $4 $5 $6\" >> '{}'\nexec '{real}' \"$@\"\n", log.display())).unwrap();
+            Cmd::new("/bin/chmod").arg("+x").arg(&shim).status().unwrap();
+        }
+        let home = root.join("home");
+        std::fs::create_dir_all(home.join("agents")).unwrap();
+        let socket = format!("shifu-spawncount-{}", std::process::id());
+        // SAFETY: an ignored test run on its own (`--test-threads=1`, by name): nothing else reads the environment.
+        unsafe {
+            std::env::set_var("SHIFU_HOME", &home);
+            std::env::set_var("SHIFU_SOCKET", &socket);
+            std::env::set_var("SHIFU_TMUX", bin.join("tmux"));
+            std::env::set_var("PATH", format!("{}:{}", bin.display(), std::env::var("PATH").unwrap_or_default()));
+        }
+        let tmux = |args: &[&str]| {
+            let out = Cmd::new(&real_tmux).args(["-L", &socket, "-f", "/dev/null"]).args(args).output().unwrap();
+            assert!(out.status.success(), "tmux {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+            String::from_utf8(out.stdout).unwrap().trim().to_string()
+        };
+        let mut panes = vec![tmux(&["new-session", "-d", "-P", "-F", "#{pane_id}", "-s", "s", "-x", "120", "-y", "40", "sleep 900"])];
+        for _ in 1..20 { panes.push(tmux(&["new-window", "-d", "-P", "-F", "#{pane_id}", "-t", "s", "sleep 900"])); }
+        let repos: Vec<String> = (0..8).map(|i| {
+            let dir = root.join(format!("repos/r{i}"));
+            std::fs::create_dir_all(&dir).unwrap();
+            crate::githead::tests::git(&dir, &["init", "-q", "-b", &format!("branch-{i}")]);
+            crate::githead::tests::git(&dir, &["commit", "-q", "--allow-empty", "-m", "one"]);
+            dir.to_str().unwrap().to_string()
+        }).collect();
+        let mut report = Vec::new();
+        for count in [0usize, 5, 20] {
+            for entry in std::fs::read_dir(home.join("agents")).unwrap() { std::fs::remove_file(entry.unwrap().path()).unwrap(); }
+            for i in 0..count {
+                let mut record = agent(&format!("a{i}"), Status::Running, Some(&panes[i]));
+                record.cwd = repos[i % repos.len()].clone();
+                agent::save(&record).unwrap();
+            }
+            for hidden in [false, true] {
+                let _ = std::fs::remove_file(&log);
+                let scene = measure_scene(hidden, Duration::from_secs(seconds));
+                let lines = std::fs::read_to_string(&log).unwrap_or_default();
+                let tmux_n = lines.lines().filter(|l| l.starts_with("tmux ")).count();
+                let git_n = lines.lines().filter(|l| l.starts_with("git ")).count();
+                let per_minute = |n: usize| n as f64 * 60.0 / seconds as f64;
+                report.push(format!("{count:>2} agents, {:<7}: {:>6.1} tmux + {:>5.1} git = {:>6.1} spawns/min ({scene} polls)",
+                    if hidden { "hidden" } else { "shown" }, per_minute(tmux_n), per_minute(git_n), per_minute(tmux_n + git_n)));
+            }
+        }
+        let _ = Cmd::new(&real_tmux).args(["-L", &socket, "kill-server"]).output();
+        println!("\n{}", report.join("\n"));
+    }
+
+    /// One scene of `spawns_per_minute`: the watcher's poll as `spawn_watcher` runs it (records, pane table, views,
+    /// inbox), every `POLL`, for `length`; returns how many polls ran.
+    fn measure_scene(hidden: bool, length: Duration) -> usize {
+        let (clock, branches, pending, held) = (SnapshotClock::default(), Branches::default(), PendingQuestions::default(), HeldMessages::default());
+        let (mut poll, mut inbox) = (Poll::default(), shifu::inbox::InboxPump::default());
+        let started = Instant::now();
+        let mut polls = 0;
+        while started.elapsed() < length {
+            let tmux = Tmux::from_env();
+            let (records, _) = poll.read(&clock, &branches, &pending, &held, &tmux, hidden);
+            inbox.tick(&agent::shifu_home(), &records, &tmux, |_, send| send()).unwrap();
+            polls += 1;
+            std::thread::sleep(POLL);
+        }
+        polls
+    }
+
     fn agent(name: &str, status: Status, pane: Option<&str>) -> Agent {
         Agent {
             name: name.to_string(),
