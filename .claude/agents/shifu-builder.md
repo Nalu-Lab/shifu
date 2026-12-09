@@ -33,8 +33,8 @@ Before you change anything, read AGENTS.md, CONTRIBUTING.md and docs/DEV-TEAM.md
 - A script or test you write deletes only what it created itself.
 - Before marking ready: the full suites, whatever you changed (`cargo test`, and `npm test` in `app/`), plus
   `cargo clippy -- -D warnings`, and `swift test --package-path native/computer-use-macos` if Swift changed; a
-  `changelog.d/<branch name>.md` note, Chinese line first then English, if a person using Shifu would notice the
-  change; the docs that describe the behaviour you changed.
+  `changelog.d/<branch name>.md` note, Chinese line first then English (CONTRIBUTING.md section 2); the docs that
+  describe the behaviour you changed.
 - Delete large build output you made (throwaway target folders) before you finish.
 
 ## The pull request

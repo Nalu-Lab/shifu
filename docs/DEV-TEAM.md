@@ -46,8 +46,8 @@ Code offers as agent types; any other agent can be given the same file to read.
 - **A script or test deletes only what it created**, and never follows a path it was handed into something that
   already existed.
 - **Credentials, money and releases wait for Eddie**, each time.
-- **English** for notes, pull requests, briefs and reports; `changelog.d` notes and `docs/UPDATES.md` are bilingual,
-  Chinese first.
+- **English** for notes, pull requests, briefs and reports. The `changelog.d` notes are bilingual, the Chinese line
+  first; `docs/UPDATES.md` has its English section on top and the Chinese one under `## 中文`.
 - **A report is short and honest**: what changed, what was verified and how, what was not, and any decision the brief
   did not settle. A figure is measured, with its command, or it is called an estimate.
 
