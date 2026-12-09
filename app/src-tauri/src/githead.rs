@@ -179,10 +179,13 @@ fn default_format(common: &Path) -> bool {
         if !plain_config_line(&line) {
             return false;
         }
-        // git reads `[core]` as it starts, and stops at a value it cannot take: only plain booleans and numbers there.
+        // git reads `[core]` as it starts, and stops at a value it cannot take: there only plain booleans and numbers,
+        // or a text setting git takes as it is (a hooks folder, as husky sets, an editor).
         if section == "core" && !line.is_empty() && !line.starts_with(['#', ';']) {
-            let value = line.split_once('=').map_or("true", |(_, v)| v.trim());
-            let plain = ["true", "false", "yes", "no", "on", "off"].contains(&value) || (!value.is_empty() && value.bytes().all(|b| b.is_ascii_digit()));
+            const TEXT: [&str; 7] = ["hookspath", "editor", "pager", "excludesfile", "attributesfile", "sshcommand", "askpass"];
+            let (key, value) = line.split_once('=').map_or((line.as_str(), "true"), |(k, v)| (k.trim(), v.trim()));
+            let plain = TEXT.contains(&key) || ["true", "false", "yes", "no", "on", "off"].contains(&value)
+                || (!value.is_empty() && value.bytes().all(|b| b.is_ascii_digit()));
             if !plain { return false; }
         }
         // An included file could say anything, a broken one makes git fail.
@@ -377,6 +380,15 @@ pub(crate) mod tests {
             assert_eq!(git_says.as_deref(), expected, "{what}: git printed something else than the test expects");
             assert_eq!(read(&dir), Some(expected.map(str::to_string)), "{what}: read without git");
         }
+    }
+
+    #[test]
+    fn a_local_hooks_folder_stays_on_the_fast_path() {
+        let temp = Temp::new("hooks");
+        let dir = repo(&temp.0, "husky", "main");
+        git(&dir, &["config", "core.hooksPath", ".husky/_"]);
+        assert_eq!(printed(&dir).as_deref(), Some("main"));
+        assert_eq!(read(&dir), Some(Some("main".into())));
     }
 
     #[test]
