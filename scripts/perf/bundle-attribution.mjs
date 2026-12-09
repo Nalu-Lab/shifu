@@ -14,14 +14,33 @@ const root = fileURLToPath(new URL("../..", import.meta.url));
 const appDir = path.join(root, "app");
 const { build } = await import(createRequire(path.join(appDir, "package.json")).resolve("vite"));
 
-/** Row 13's candidates: loaded only when their feature is opened. */
+/** Row 13's candidates. `defer`: files that can load on first use, counted in the estimate. `stays`: what must still
+ *  run at start-up, so it stays in the first chunk and is not counted (a file is counted only if all of it can wait). */
 const candidates = {
-  "markdown (preview only)": ["markdown-it", "entities", "linkify-it", "uc.micro", "mdurl", "punycode.js"],
-  "remote control": ["app/src/remotecontrol.ts", "app/src/remote.ts", "app/src/remoteagents.ts", "app/src/remotenames.ts", "app/remote/channel.ts", "remote/crypto/pkg/shifu_channel.js"],
-  "computer use": ["app/src/computerwatch.ts", "app/src/computerfeed.ts", "app/src/motes.ts"],
-  "onboarding and setup": ["app/src/onboarding.ts", "app/src/teamintro.ts", "app/src/setupcheck.ts"],
-  "progress panel": ["app/src/progress.ts"],
-  "bot picker and portraits": ["app/src/botpicker.ts", "app/src/catart.ts"],
+  "markdown": {
+    defer: ["markdown-it", "entities", "linkify-it", "uc.micro", "mdurl", "punycode.js"],
+    stays: "preview.ts (file panels restored from a saved layout, openFile); markdown-it loads on the first render, also at start when a restored panel shows markdown",
+  },
+  "remote control": {
+    defer: ["app/src/remotecontrol.ts", "app/src/remoteagents.ts", "app/src/remotenames.ts", "app/remote/channel.ts", "remote/crypto/pkg/shifu_channel.js"],
+    stays: "remote.ts (the status-bar button); handleRemoteControlMenu and leaveRemoteController as small stubs that answer synchronously while no controller is loaded",
+  },
+  "computer use": {
+    defer: [],
+    stays: "computerwatch.ts's chip, its initial state read and its subscriptions to activity and Stop events (computer-watch.test.mjs:200, :399), computerfeed.ts and motes.ts (the chip draws motes); only the panel's contents may wait, and they share computerwatch.ts with the chip, so nothing is counted",
+  },
+  "onboarding": {
+    defer: ["app/src/onboarding.ts", "app/src/teamintro.ts"],
+    stays: "the start-up decisions shouldShowGuide and teamIntroAtStart (moved to a small module; their few hundred bytes are counted here, so the estimate is slightly high) and all of setupcheck.ts (setupReady and setupNotes run at start)",
+  },
+  "progress page": {
+    defer: ["app/src/progress.ts"],
+    stays: "the sidebar's Progress row; the page loads on its first show (main.ts:674), and its per-snapshot setAgents (main.ts:806) starts then",
+  },
+  "bot picker": {
+    defer: ["app/src/botpicker.ts"],
+    stays: "catart.ts (the face portraits in the sidebar and header, through botportraits.ts) and botKindKey (moved out of botpicker.ts)",
+  },
 };
 
 const out = fs.mkdtempSync(path.join(os.tmpdir(), "shifu-bundle-"));
@@ -78,12 +97,13 @@ try {
   console.log(`chunk\t${js[0]}\t${total} bytes`);
   for (const [k, n] of [...group].sort((a, b) => b[1] - a[1]).slice(0, 30)) console.log(`${String(n).padStart(9)} ${pct(n)}  ${k}`);
   let sum = 0;
-  console.log("\nlazy-loading candidates (row 13):");
-  for (const [label, keys] of Object.entries(candidates)) {
-    const n = keys.reduce((s, k) => s + (group.get(k) ?? 0), 0);
-    const missing = keys.filter((k) => !group.has(k));
+  console.log("\nlazy-loading candidates (row 13): bytes that can wait, and what stays at start-up");
+  for (const [label, { defer, stays }] of Object.entries(candidates)) {
+    const n = defer.reduce((s, k) => s + (group.get(k) ?? 0), 0);
+    const missing = defer.filter((k) => !group.has(k));
     sum += n;
     console.log(`${String(n).padStart(9)} ${pct(n)}  ${label}${missing.length ? `  (not in the chunk: ${missing.join(", ")})` : ""}`);
+    console.log(`                   stays: ${stays}`);
   }
   console.log(`${String(sum).padStart(9)} ${pct(sum)}  all candidates (estimate of the first-chunk reduction)`);
 } finally {

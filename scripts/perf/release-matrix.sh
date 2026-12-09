@@ -56,7 +56,10 @@ for c in $CRATES; do
     env -u SHIFU_SOCKET -u TMUX -u TMUX_PANE -u SHIFU_ID ${=V[$v]} CARGO_TARGET_DIR=$td cargo build --locked --release $args > $OUT/$c-$v.log 2>&1
     rc=$?
     e=$(( $(date +%s) - s ))
-    if [ $rc -eq 0 ]; then cp $td/release/$bin $OUT/$c-$v; sz=$(stat -f %z $OUT/$c-$v); else sz=FAIL; failed+=("$c-$v"); fi
+    # A row counts only with a binary copied and sized; a failed build, copy or size is a failed row.
+    sz=""
+    if [ $rc -eq 0 ] && cp "$td/release/$bin" "$OUT/$c-$v"; then sz=$(stat -f %z "$OUT/$c-$v" 2>/dev/null || true); fi
+    if [[ ! $sz =~ ^[0-9]+$ ]]; then sz=FAIL; failed+=("$c-$v"); fi
     printf '%s\t%s\t%s\t%s\n' $c $v $sz $e >> $LOG
     rm -rf "$td"; td=""
   done
