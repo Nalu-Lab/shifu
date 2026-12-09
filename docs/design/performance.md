@@ -271,7 +271,7 @@ days, L a week or more.
 | # | Change | Expected gain | Risk | Effort | How to verify |
 |---|---|---|---|---|---|
 | 1 | Re-encode the cat portraits: lossy WebP q85, full 304×342, faces 96×96 (a build step or committed files) | **−24.9 MB** of embedded assets, so of the app (measured: portrait bytes 29.26 → 4.39 MB); release zip est. ~−24 MB (WebP does not recompress; the zip itself was not rebuilt) | Low: visual quality; check every portrait at 1× and 2× | S | `scripts/perf-baseline.sh` `app/dist:*.webp`; screenshots of picker, sidebar, header |
-| 2 | `[profile.release]` strip = "symbols", lto = "fat", codegen-units = 1 in all three `Cargo.toml` | app −10.47 MB, relay −3.25 MB, CLI −1.23 MB (measured) | Low: longer clean release builds (measured 2–3.7×, app 65 → 224 s); crash reports lose symbol names (keep a dSYM or build with `split-debuginfo` if wanted) | S | perf-baseline before/after; full `cargo test`; smoke the packaged app under a separate macOS account or in a VM, by `docs/RELEASING.md:208` (a release build writes the account's real computer-use record whatever its environment), with Eddie's OK first (section 6, "Running the app") |
+| 2 | `[profile.release]` strip = "symbols", lto = "fat", codegen-units = 1 in all three `Cargo.toml` | app −10.47 MB, relay −3.25 MB, CLI −1.23 MB (measured) | Low: longer clean release builds (measured 2–3.7×, app 65 → 224 s); crash reports lose symbol names (keep a dSYM or build with `split-debuginfo` if wanted) | S | perf-baseline before/after; full `cargo test`; smoke the packaged app only under a separate macOS account or in a VM, following `docs/RELEASING.md:208` there (a release build reads and writes the account's real computer-use folder whatever its environment); never in Eddie's account; with Eddie's OK first (section 6, "Running the app") |
 | 3 | Fewer endless animations: while the window is unfocused as well as hidden, stop the decorative ones (header cat `cat-nod`/`cat-tilt`) and show a static "running" mark instead of `dot-spin`; keep the signals someone may be watching from another app — the needs-approval pulse, moved from `box-shadow` to compositor-only `opacity`/`transform`, and the computer-use activity marker, which `docs/COMPUTER-USE.md:330` says animates whenever the window is visible | Page main thread 6–18 → ~0.8 ms/s with all animations off (measured headless), so this partial version saves up to that much; est. 1–3% of a core across WebContent + GPU on the Mac | Low: looks less alive | S | `scripts/perf/frontend-idle.mjs` scenes; `top` of a dev instance's WebContent/GPU; the activity marker still animates in an unfocused, visible window (`app/tests/computer-watch.test.mjs` scenes) |
 | 4 | Terminal output without `eval`: raw bytes per PTY over a `tauri::ipc::Channel`, or a pull (`pty_read` returning bytes, which also replaces `pty_ack`, but advances flow control only for bytes xterm's write callback has reported written, not for bytes merely fetched: `app/src/ptybus.test.ts:109` covers the difference); `term.write(Uint8Array)` | Est. most of the WebContent growth (benchmark: 65–133 MiB kept per 314–942 MiB vs 14 MiB); fewer copies and no JSON escaping | Medium: ordering, flow control, reattach; tests exist for flow control | M | `scripts/perf/webkit-delivery.swift`-style soak on a dev build; `footprint` of a dev instance (run as in section 6, "Running the app") after replaying a recorded stream |
 | 5 | Draw less for terminals nobody sees: `display: none` (or `content-visibility: hidden`) on hidden tab hosts so xterm stops rebuilding rows, and a smaller park limit/time. Not withholding acknowledgements for off-screen terminals: output no terminal will write is acknowledged at once by design, so it never holds a PTY back (`app/src/ptybus.test.ts:133`) | Est. the DOM-row rebuilding of inactive tabs, a large part of the ~75% of xterm work for unseen terminals (parsing continues); fewer `tmux attach` clients with a smaller park limit | Low–medium: OSC 52 visibility check (`terminal.ts:198`), focus timing, repaint on show | S–M | headless scene with 6 hidden + 1 shown terminal replaying output; plus a terminal-switch test that types right after returning to a hidden or parked pane and checks that the keys reach that pane and no other (lost keystrokes are why panels are parked, `terminal.ts:712`); `ptybus.test.ts` unchanged and passing |
@@ -296,7 +296,8 @@ Small, separate, each showing `scripts/perf-baseline.sh` (size) or the matching 
 1. **Portraits** (row 1). Biggest, safest size win. One PR: a script that regenerates the WebP files from the current
    ones, the regenerated files, screenshots. App −24.9 MB.
 2. **Release profile** (row 2). Three `[profile.release]` blocks; note the longer build in `docs/RELEASING.md` if it
-   matters for CI time. App −10.5 MB, relay −3.3 MB, CLI −1.2 MB.
+   matters for CI time. App −10.5 MB, relay −3.3 MB, CLI −1.2 MB. Its packaged smoke test runs only under a
+   separate macOS account or in a VM; checks in Eddie's account use the debug build (section 6, "Running the app").
 3. **Animations** (row 3). CSS and `visibility.ts`; the headless scene from section 2.4 as a test that counts style
    recalcs while idle.
 4. **Watchers without spawns** (rows 6, 12, 11). `.git/HEAD`, libproc, the sidebar's redraw-on-change.
@@ -345,23 +346,23 @@ Small, separate, each showing `scripts/perf-baseline.sh` (size) or the matching 
   `app/tests/sleep-idle.test.mjs`'s fake backend plus CDP `Performance.getMetrics`; worth turning into a test in PR 3.
 - Spawn counts and timer tables: read from the code at 94e48a2 (file:line above).
 
-### Running the app (dev or packaged)
+### Running the app
 
 None of the numbers above needed the app to run; several verification steps do, and every "dev instance" or
 "dev build" run in section 4 means a **debug** build run as below. **Any run that opens a window needs Eddie's OK
 first**: he works at this Mac and must not be interrupted, so ask before starting one.
 
-**Packaged (release) builds run under a separate macOS account or in a VM.** A release build keeps the computer-use record,
-the Stop switch, grants, grant requests and launch records at the account's real `~/.shifu/computer`, found
-through the user database whatever `HOME`, the temporary homes or the bundle id say (`src/computer/record.rs:25`,
-`fixed_dir()`; the panel reads the same place, `app/src-tauri/src/computerwatch.rs:38`). Even a refused
-`shifu computer` call writes to the live action log (`src/computer.rs:334`), and the copy's Stop button would
-write the live Stop switch. So row 2's packaged smoke test, and anything else that needs a release build, follows
-`docs/RELEASING.md:208` in that other account or VM. The only same-account alternative is that isolated copy with
-every `shifu computer` call left out (`docs/RELEASING.md:214`), the computer-use panel and Stop hotkey untouched,
-and the relay and lid rows of the table below applied.
+**A packaged (release) build is tested only under a separate macOS account or in a VM, never in Eddie's account.**
+A release build keeps the computer-use record, the Stop switch, grants, grant requests and launch records at the
+account's real `~/.shifu/computer`, found through the user database whatever `HOME`, the temporary homes or the
+bundle id say (`src/computer/record.rs:25`, `fixed_dir()`). The app starts its computer-use watcher at every
+launch (`app/src-tauri/src/main.rs:1031`), and with the panel closed it still reads the recent actions, the Stop
+state and pending grants from that folder and sends them to the window (`app/src-tauri/src/computerwatch.rs:398`,
+`:488`); a `shifu computer` call writes to the live action log even when refused (`src/computer.rs:334`). Leaving
+out calls or panels therefore isolates nothing. Row 2's packaged smoke test, and anything else that needs a release
+build, follows `docs/RELEASING.md:208` inside that other account or VM.
 
-**Debug builds in Eddie's account** set, at least:
+**Runs in Eddie's account use the debug build** and set, at least:
 
 ```sh
 t=$(mktemp -d); env -u SHIFU_SOCKET -u TMUX -u TMUX_PANE -u SHIFU_ID \
@@ -377,20 +378,20 @@ then quit it by PID, kill its tmux server (`tmux -L "shifu-perf-$$" kill-server`
 (`app/src-tauri/src/config.rs:27`); without them it uses `~/.shifu/app` and the `shifu-app` tmux socket, and its
 agents watcher delivers queued input to the panes it finds (`app/src-tauri/src/agents.rs:318`).
 
-State kept at a fixed place whatever the environment, and how a same-account debug run stays off it (from code;
+State kept at a fixed place whatever the environment, and how a debug run in Eddie's account stays off it (from code;
 none of this was tried):
 
 | State | Where | How the run avoids it |
 |---|---|---|
-| Computer-use record, Stop switch, grants, grant requests, launch records | real `~/.shifu/computer` (`record.rs:25`) | debug builds only: `SHIFU_COMPUTER_TEST_FIXED_HOME` (also a temporary `SHIFU_HOME`) moves it; release builds ignore both, hence the separate account or VM |
+| Computer-use record, Stop switch, grants, grant requests, launch records | real `~/.shifu/computer` (`record.rs:25`) | debug builds only: `SHIFU_COMPUTER_TEST_FIXED_HOME` (also a temporary `SHIFU_HOME`) moves it; release builds ignore both, which is why a release build is never run in this account |
 | Stop hotkey ⌃⌥⌘. | one system-wide shortcut (`computerwatch.rs:547`) | cannot be moved: while the copy runs, the shortcut may reach it instead of the installed app. Tell Eddie before the run; this is part of why it needs his OK |
 | Computer Use helper | `$HOME/Applications` (`src/computer/runtime.rs:92`, `app/src-tauri/src/update.rs:251`) | the temporary `HOME`; no `shifu computer install` or helper sync is run |
 | Remote relay's launchd job | label `dev.longado.shifu.remote` when its data folder is `$HOME/.shifu/remote` (`remote/src/lifecycle.rs:13`), so a temporary `HOME` alone gives the live job's label | `SHIFU_REMOTE_HOME` outside `$HOME/.shifu/remote` gives a separate label and `SHIFU_REMOTE_LAUNCH_DIR` a separate plist folder; and the remote panel (start, stop, pair, start at login) is not used at all |
 | Lid-sleep recovery (login item) and `pmset` | `<bundle id>.power.recovery` in the `gui/<uid>` domain (`app/src-tauri/src/lid.rs:165`); an unbundled debug build falls back to `dev.longado.shifu`, the installed app's id; `pmset` settings are system-wide | the lid setting is not turned on |
 | Update check and install | the public feed; install replaces the running bundle (`app/src-tauri/src/update.rs`) | the check only reads; "install" is never pressed |
 | Signature sweep of old helpers | stops browser helpers and the remote server on a known signer change (`app/src-tauri/src/stale.rs:174`), recorded in the app home | a fresh `SHIFU_APP_HOME` per launch has no record, so nothing is stopped (`stale.rs:172`); an unbundled debug build skips it |
-| Notifications | registered per bundle id | not exercised in a debug run (no `shifu hook` calls); a packaged copy, in the separate account or VM, uses its test id and is `lsregister -u`'d afterwards (`docs/RELEASING.md:208`) |
-| WebKit storage and caches | `~/Library/{WebKit,Caches}/<bundle id>` | the temporary `HOME` for a debug run (est.: not checked that WebKit follows `HOME`); the test bundle id for a packaged copy, removed afterwards |
+| Notifications | registered per bundle id | not exercised in a debug run (no `shifu hook` calls); (a packaged build is not run in this account) |
+| WebKit storage and caches | `~/Library/{WebKit,Caches}/<bundle id>` | the temporary `HOME` (est.: not checked that WebKit follows `HOME`) |
 
 ## 7. Not measured, and what would settle it
 
@@ -402,4 +403,6 @@ none of this was tried):
 - **WebKit's cost of the animations** (WebContent + GPU): measured only in Chromium; on WebKit only the totals above.
 - **Real event rates and agents-snapshot sizes**, real start-up timings, and the real cost of the quota probes.
 - **The search cache's real size.**
+- **The packaged build with the row 2 profile** was only sized, never run. Running it needs a separate macOS
+  account or a VM (section 6, "Running the app"); it is not run in Eddie's account.
 - Whether `opt-level = "s"` slows anything a person would notice in the relay (expected not; it is I/O-bound).
