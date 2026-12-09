@@ -3,6 +3,8 @@
 //! kept the person's home, a test run from inside a Shifu conversation could reach the real app, its sessions or
 //! the person's own files; if it stopped deleting its temporary folders, every run would leave two behind.
 
+use std::ffi::OsStr;
+use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
 use std::process::Command;
 
@@ -13,7 +15,8 @@ fn wrapper() -> Command {
 }
 
 /// What a shell inside a Shifu conversation may carry: every value has "live" in it, so that the wrapped command
-/// can look for that one word. `SHIFU_SOMETHING_NEW` stands for an override the wrapper has never heard of.
+/// can tell a seeded value from the wrapper's own. `SHIFU_SOMETHING_NEW` stands for an override the wrapper has
+/// never heard of.
 const LIVE: [(&str, &str); 24] = [
     ("SHIFU_SOCKET", "/live/bridge.sock"),
     ("SHIFU_APP_SOCKET", "live-shifu"),
@@ -45,21 +48,31 @@ const LIVE: [(&str, &str); 24] = [
 fn the_wrapper_hides_the_running_shifu_and_the_persons_home_and_cleans_up() {
     let mut cmd = wrapper();
     cmd.envs(LIVE).env("HOME", "/caller/user").env_remove("CARGO_HOME").env("RUSTUP_HOME", "/elsewhere/rustup");
-    let out = cmd
-        .args(["sh", "-c", r#"
-            if env | grep live; then echo "a value of the live session got through"; exit 1; fi
-            for v in SHIFU_SOCKET SHIFU_APP_SOCKET SHIFU_ID TMUX TMUX_PANE CODEX_HOME KIMI_CODE_HOME; do
-              eval "[ -z \"\${$v+set}\" ]" || { echo "$v is still set"; exit 1; }
+    // A value that is not text must not stop the wrapper from finding the names (sed gives up on such a byte).
+    cmd.env("SHIFU_NOT_TEXT", OsStr::from_bytes(b"/live/\xff"));
+    let names: Vec<&str> = LIVE.iter().map(|(name, _)| *name).chain(["SHIFU_NOT_TEXT"]).collect();
+    // Only the seeded names are looked at, and only a name is ever printed: the environment of whoever runs the
+    // suite may hold secrets, and a failure message ends up in a log.
+    let check = format!(
+        r#"for v in {}; do
+              eval "val=\${{$v-}}"
+              case "$val" in *live*) echo "$v kept its live value"; exit 1;; esac
             done
+            for v in SHIFU_SOCKET SHIFU_APP_SOCKET SHIFU_ID TMUX TMUX_PANE CODEX_HOME KIMI_CODE_HOME SHIFU_NOT_TEXT; do
+              eval "[ -z \"\${{$v+set}}\" ]" || {{ echo "$v is still set"; exit 1; }}
+            done
+"#,
+        names.join(" ")
+    );
+    let report = r#"
             [ -d "$HOME" ] || { echo "HOME is not a folder"; exit 1; }
             [ -d "$TMUX_TMPDIR" ] || { echo "TMUX_TMPDIR is not a folder"; exit 1; }
             printf '%s\n' "$HOME" "$SHIFU_HOME" "$SHIFU_APP_HOME" "$SHIFU_COMPUTER_HOME" "$SHIFU_BROWSER_HOME" \
               "$SHIFU_REMOTE_HOME" "$SHIFU_REMOTE_LAUNCH_DIR" "$TMUX_TMPDIR" "$CARGO_HOME" "$RUSTUP_HOME" \
               "$SHIFU_COMPUTER_TEST_FIXED_HOME"
             exit 7
-        "#])
-        .output()
-        .expect("run the wrapper");
+        "#;
+    let out = cmd.args(["sh", "-c", &format!("{check}{report}")]).output().expect("run the wrapper");
     let stdout = String::from_utf8_lossy(&out.stdout);
     assert_eq!(out.status.code(), Some(7), "the command's own exit status comes back; output: {stdout}");
     let lines: Vec<&str> = stdout.lines().collect();

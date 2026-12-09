@@ -34,8 +34,14 @@ if [ -n "${HOME:-}" ]; then
   : "${PLAYWRIGHT_BROWSERS_PATH:=$HOME/Library/Caches/ms-playwright}"
   export CARGO_HOME RUSTUP_HOME npm_config_cache PLAYWRIGHT_BROWSERS_PATH
 fi
-# The names come out of a pattern that only matches identifiers, so each is safe to hand to unset.
-for v in $(env | sed -n 's/^\(SHIFU_[A-Za-z0-9_]*\)=.*/\1/p'); do
+# The names are read from awk's own table of the environment, in the C locale, so that no value (several lines, or
+# bytes that are not text) can hide a name or stop the listing; each matches an identifier pattern, so it is safe
+# to hand to unset. If the listing fails, nothing is run.
+names=$(LC_ALL=C awk 'BEGIN { for (k in ENVIRON) if (k ~ /^SHIFU_[A-Za-z0-9_]+$/) print k }') || {
+  echo 'isolated-test.sh: could not list the environment; nothing was run' >&2
+  exit 1
+}
+for v in $names; do
   unset "$v"
 done
 unset TMUX TMUX_PANE CODEX_HOME KIMI_CODE_HOME KIMI_CODE_BASE_URL CLAUDE_CONFIG_DIR \
