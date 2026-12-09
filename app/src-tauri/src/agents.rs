@@ -251,7 +251,10 @@ impl Panes {
             || agents.iter().any(|a| a.pane_id.as_ref().is_some_and(|id| !self.asked.contains(id)));
         if due {
             self.table = read(agents);
-            self.at = Some(now);
+            // `pane_snapshot` answers an empty table when tmux could not be asked: that is not kept as fresh while
+            // conversations name panes, so the next poll asks again instead of showing them all gone for 5 s.
+            let failed = self.table.panes.is_empty() && agents.iter().any(|a| a.pane_id.is_some());
+            self.at = (!failed).then_some(now);
             self.asked = agents.iter().filter_map(|a| a.pane_id.clone()).collect();
         }
         &self.table
@@ -533,6 +536,13 @@ mod tests {
         let table = panes.get(&more, true, t0 + POLL, table_of);
         assert!(table.panes.contains_key("%99"));
         assert_eq!(more.last().unwrap().effective_status(&table.panes), Status::Starting);
+        // tmux could not be asked (an empty table while records name panes): asked again on the next poll.
+        let mut failing = Panes::default();
+        let mut reads = 0;
+        for tick in 0..3u32 {
+            failing.get(&twenty, true, start + POLL * tick, |agents| { reads += 1; if tick == 0 { PaneSnapshot::default() } else { table_of(agents) } });
+        }
+        assert_eq!(reads, 2, "the failed read and the one after it; then the 5 s period");
         // A conversation whose pane ended stays in the records; it does not make every poll ask tmux again.
         let mut reads = 0;
         for tick in 2..13u32 {
@@ -587,9 +597,13 @@ mod tests {
             assert!(status.success());
             return;
         };
-        // The child: everything it reads comes from the environment the parent gave it.
+        // The child. Its home is the measurement folder's, and nothing is written unless the records really go there.
         let seconds: u64 = std::env::var("SPAWN_SECONDS").ok().and_then(|s| s.parse().ok()).unwrap_or(60);
-        let (home, log, real_tmux) = (agent::shifu_home(), root.join("spawns.log"), std::env::var("REAL_TMUX").unwrap());
+        let (home, log, real_tmux) = (root.join("home"), root.join("spawns.log"), std::env::var("REAL_TMUX").unwrap());
+        assert!(root.starts_with(std::env::temp_dir()) && root.file_name().unwrap().to_string_lossy().starts_with("shifu-githead-spawns-"),
+            "not a measurement folder: {}", root.display());
+        assert_eq!(agent::shifu_home(), home, "the records would not go to the measurement's own home");
+        assert!(std::env::var_os("TMUX_TMPDIR").is_some() && std::env::var("SHIFU_SOCKET").as_deref() == Ok("s"), "no private tmux");
         std::fs::create_dir_all(home.join("agents")).unwrap();
         let tmux = |args: &[&str]| {
             let out = Cmd::new(&real_tmux).args(["-L", "s", "-f", "/dev/null"]).args(args).output().unwrap();
@@ -649,10 +663,10 @@ mod tests {
         let clock = SnapshotClock::default();
         let records = [agent("a", Status::Running, Some("%1"))];
         let alive = |_: &[Agent]| table_of(&records);
-        let gone = |_: &[Agent]| PaneSnapshot::default();
+        let gone = |agents: &[Agent]| { let mut t = table_of(agents); t.panes.get_mut("%1").unwrap().dead = true; t };
         let t0 = Instant::now();
         let status = |table: &PaneSnapshot| records[0].effective_status(&table.panes);
-        // The watcher reads while hidden, then a command's reply sees the pane gone...
+        // The watcher reads while hidden, then a command's reply sees the pane dead...
         clock.read_changed(|panes| ((), vec![build_view(&records[0], &panes.get(&records, true, t0, alive).panes, None, None)]));
         let reply = clock.read(|panes| vec![build_view(&records[0], &panes.get(&records, false, t0 + POLL, gone).panes, None, None)]);
         assert!(reply.agents[0].exited);

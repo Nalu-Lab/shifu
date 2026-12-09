@@ -94,7 +94,7 @@ fn looks_like_git_dir(dir: &Path) -> bool {
 
 /// The folder a `.git` file points at: `gitdir: <path>`, relative to the folder holding the file.
 fn gitdir_of(file: &Path, worktree: &Path) -> Option<PathBuf> {
-    let text = fs::read_to_string(file).ok()?;
+    let text = String::from_utf8(read_small(file)?).ok()?;
     let line = text.strip_suffix('\n').unwrap_or(&text);
     let named = line.strip_prefix("gitdir: ")?;
     if named.is_empty() || named.contains('\n') {
@@ -106,8 +106,10 @@ fn gitdir_of(file: &Path, worktree: &Path) -> Option<PathBuf> {
 
 /// Where a linked worktree's shared refs live (`commondir`, relative to its own folder), or the folder itself.
 fn common_dir(git: &Path) -> Option<PathBuf> {
-    match fs::read_to_string(git.join("commondir")) {
-        Ok(text) => {
+    let path = git.join("commondir");
+    match fs::symlink_metadata(&path) {
+        Ok(_) => {
+            let text = String::from_utf8(read_small(&path)?).ok()?;
             let named = text.trim_end_matches('\n');
             if named.is_empty() || named.contains('\n') { return None; }
             let path = git.join(named);
@@ -128,11 +130,7 @@ fn read_head(git: &Path, common: &Path, owned: &[&Path], uid: u32) -> Option<Opt
     if common.join("reftable").exists() || !common.join("objects").is_dir() || !common.join("refs").is_dir() {
         return None;
     }
-    let head = git.join("HEAD");
-    if !fs::symlink_metadata(&head).ok()?.is_file() {
-        return None;
-    }
-    let bytes = fs::read(&head).ok()?;
+    let bytes = read_small(&git.join("HEAD"))?;
     let text = std::str::from_utf8(&bytes).ok()?;
     let text = text.strip_suffix('\n').unwrap_or(text);
     if let Some(target) = text.strip_prefix("ref: ") {
@@ -144,7 +142,7 @@ fn read_head(git: &Path, common: &Path, owned: &[&Path], uid: u32) -> Option<Opt
         return match fs::symlink_metadata(common.join("refs/heads").join(name)) {
             Ok(meta) if meta.is_file() => {
                 // An object id; anything else (a symbolic ref, a damaged file git fails on) is git's to answer.
-                let content = fs::read(common.join("refs/heads").join(name)).ok()?;
+                let content = read_small(&common.join("refs/heads").join(name))?;
                 let id = std::str::from_utf8(&content).ok()?;
                 object_id(id.strip_suffix('\n').unwrap_or(id)).then(|| Some(name.to_string()))
             }
@@ -155,6 +153,19 @@ fn read_head(git: &Path, common: &Path, owned: &[&Path], uid: u32) -> Option<Opt
         };
     }
     object_id(text).then_some(None)
+}
+
+/// The bytes of a small regular file (`HEAD`, a ref, a `gitdir:` pointer: a line each); `None` for anything else,
+/// which is left to git, so a big or odd file is never read into the app.
+fn read_small(path: &Path) -> Option<Vec<u8>> {
+    use std::io::Read;
+    const MOST: u64 = 4096;
+    if !fs::symlink_metadata(path).ok()?.is_file() {
+        return None;
+    }
+    let mut bytes = Vec::new();
+    fs::File::open(path).ok()?.take(MOST + 1).read_to_end(&mut bytes).ok()?;
+    (bytes.len() as u64 <= MOST).then_some(bytes)
 }
 
 /// A full SHA-1 or SHA-256 object id as git writes it.
@@ -290,10 +301,16 @@ pub(crate) mod tests {
         git(&chained, &["symbolic-ref", "refs/heads/alias", "refs/heads/main"]);
         git(&chained, &["symbolic-ref", "HEAD", "refs/heads/alias"]);
         cases.push(("symref chain", chained));
-        // Refs in a reftable store.
-        let reftable = root.join("reftable");
-        git(root, &["init", "-q", "-b", "rt", "--ref-format=reftable", reftable.to_str().unwrap()]);
+        // Refs in a reftable store (git 2.45 and later): its folder is what the reader looks for, made by hand so
+        // the test runs with any git.
+        let reftable = repo(root, "reftable", "main");
+        fs::create_dir_all(reftable.join(".git/reftable")).unwrap();
         cases.push(("reftable", reftable));
+        // A `.git` file far bigger than a pointer is not read.
+        let big = root.join("big");
+        fs::create_dir_all(&big).unwrap();
+        fs::write(big.join(".git"), format!("gitdir: ../separate.git\n{}", "x".repeat(10_000))).unwrap();
+        cases.push(("oversized .git file", big));
         // A `.git` file that names nothing usable.
         let broken = root.join("broken");
         fs::create_dir_all(&broken).unwrap();
