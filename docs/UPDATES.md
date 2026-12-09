@@ -2,6 +2,17 @@
 
 [Back to Shifu](../README.md)　[中文](#中文)
 
+## 0.4.22 preview · December 9, 2026
+
+- A smaller app. The 288 painted cat portraits are now lossy WebP, stored at the largest size they are ever drawn (Retina 2×, sidebar text at 150%): 4.5 MB instead of 29.3 MB, and they look the same. Needs only the app updated.
+- Smaller programs. The app, the remote relay and the `shifu` CLI are now built without symbol tables and with whole-program link-time optimization. Measured on their own: the app's program 52.4 → 42.0 MB, the relay 7.4 → 4.1 MB, the CLI 4.4 → 3.2 MB. The portraits above live inside the app's program, and these figures leave that change out. Nothing else changes.
+- Less CPU while Shifu is in the background. While its window can still be seen but another app or window has the keyboard, the header cat and the running rings hold still on their current frame and go on when the window comes back to the front. The amber approval pulse and the Computer Use orb keep moving, so you can still notice them from another app. While the window is hidden (fully covered, minimized, on another Space, or the app hidden), everything stops, as before. The approval pulse is now drawn by the compositor: it looks the same, but while a conversation waits for your approval it no longer makes the window restyle 60 times a second. Needs only the app updated.
+- Fewer processes in the background. The branch beside each folder in the sidebar is read straight from the repository's `.git/HEAD` instead of running `git` for every folder every 5 seconds: with 20 conversations in 8 folders, that is 96 fewer processes a minute. Only unusual repository layouts still ask git. The branch shown is the same as before, with one exception: in a repository whose config holds a value git rejects, git failed and the sidebar showed no branch; it now shows the branch HEAD names. Needs only the app updated.
+- Usage limits are checked less often while the window is hidden (fully covered, minimized, on another Space, or the app hidden). Each installed CLI is then asked for its limits every 30 minutes instead of every 5. Kimi stays at 5 minutes: its login goes stale soon after Kimi Code stops, and a missed check could not be made up. The other things only the window shows are read less often too: the usage Shifu reads from local files (such as Codex sessions, Qwen and CodeBuddy), the full-screen state and the computer-use record. A window that is only partly behind other windows counts as shown and keeps the usual pace: each CLI every 5 minutes, every minute while Shifu is in front. When the window shows again, all of this is read again at once, except that the CLIs are asked again at once only if the last check is more than 5 minutes old; until new numbers arrive, numbers older than 10 minutes are marked stale, as before. Needs-you notifications, messages and reports between conversations, and the computer-use Stop switch are as quick as before. Needs only the app updated.
+- 0.4.4 and later can update to this version from inside the app. From 0.4.7 on the signature is the same and every permission is kept; coming from 0.4.4–0.4.6, turn Accessibility and Screen Recording back on for the Computer Use helper in System Settings → Privacy & Security, and macOS may ask again for folders such as Desktop. If the prompts keep coming, see [macOS permissions across updates](MACOS-PERMISSIONS.md).
+
+Built by GitHub from the public source, signed with Apple's Developer ID and notarized by Apple; see BUILD-INFO.json in the package.
+
 ## 0.4.21 preview · December 8, 2026
 
 - Two modes: Simple and Team. After this update every task is in Simple mode, as before 0.4.17: no lead, no team bar, no automatic reports back, every conversation of a task opens as a tab, tasks no longer fold to one line in the sidebar, and conversations are not told at start who leads. `shifu tell`, `ask`, `read` and `status` still work by hand. Team mode is what 0.4.17 introduced: a lead the others report to, a team bar, results that come back by themselves, and teammates in a drawer beside the lead. The first time you open Shifu after updating, a "New: Team mode" card appears in the bottom right (it does not take focus). It lists your tasks of several conversations first, each with its lead as before; "Turn On Team Mode" brings them back, or tick "All tasks, and new tasks from now on". To turn it on later, right-click a task and choose "Turn On Team Mode", or use Shifu → Team Mode…; "Mode (new tasks)" in the New Task window sets the mode later tasks start in. Leads and orders are still stored and come back as they were. The Project Manager, Daily Analysis and My Bots always stay in Simple mode. A Team task's menu has "Choose Lead…". On a new install the first screen offers Simple or Team (Simple preselected), and with Team the agent you pick is the lead. Needs both the app and the `shifu` CLI updated.
@@ -380,6 +391,17 @@ Finder standalone rename editors can now be observed, edited and committed; veri
 ## 中文
 
 [回到 Shifu](../README.zh-CN.md)
+
+### 0.4.22 预发布 · 2026-12-09
+
+- App 更小：288 张猫咪画像改存为有损 WebP，尺寸按它们在屏幕上最大的显示大小（Retina 两倍、侧栏文字 150%）存放，从 29.3 MB 降到 4.5 MB，看起来和以前一样。只需更新 App。
+- 程序更小：App、远程中继和 `shifu` 命令行改为去掉符号表、整体链接优化（LTO）后再发布。单独测量：App 程序 52.4 → 42.0 MB，中继 7.4 → 4.1 MB，命令行 4.4 → 3.2 MB。上面的画像存在 App 程序里，这几个数字不含画像那项改动。功能不变。
+- 在后台时更省 CPU：窗口还看得见、但键盘在别的应用或窗口时，顶栏的猫和运行中的转圈停在当时那一帧，回到前台接着动；等批准的琥珀色脉冲和 Computer Use 的光球照常动，方便你在别的应用里留意。窗口被隐藏时（完全被挡住、最小化、在别的桌面，或 App 被隐藏），和以前一样全部停下。等批准的脉冲改成交给合成器画，样子不变，但有对话等你批准时，不再让窗口每秒重算 60 次样式。只需更新 App。
+- 后台少起很多进程：侧栏里文件夹旁的分支名直接读仓库里的 `.git/HEAD`，不再每 5 秒为每个文件夹启动一次 `git`；20 个对话分在 8 个文件夹时，每分钟少 96 个进程。只有少见的仓库布局还交给 git。显示的分支和以前一样，唯一的例外：仓库配置里有 git 不接受的值时，git 会报错，以前侧栏不显示分支，现在显示 HEAD 指向的分支。只需更新 App。
+- 窗口被隐藏时（完全被挡住、最小化、在别的桌面，或 App 被隐藏），用量查得更少：每个装了的 CLI 改成每 30 分钟问一次额度，以前是每 5 分钟。Kimi 仍是 5 分钟：Kimi Code 停下后它的登录很快过期，错过的那次补不回来。其他只有窗口才显示的东西也读得更慢：Shifu 从本地文件读的用量（如 Codex 会话、Qwen 和 CodeBuddy）、全屏状态和电脑操作记录。窗口只是部分在别的窗口后面时算作看得见，节奏照旧：每个 CLI 每 5 分钟一次，Shifu 在前台时每分钟一次。窗口重新露出来时，这些都立刻重读一次，只有各 CLI 要上次查询超过 5 分钟才马上再问；新数字回来前，超过 10 分钟的数字照旧标「旧数据」。需要你的通知、对话之间的消息和汇报、电脑操作的停止开关照常及时。只需更新 App。
+- 0.4.4 及之后的版本可以在 App 里直接更新到这一版。从 0.4.7 起签名相同，授权全部保留；从 0.4.4–0.4.6 更新过来时，Computer Use 助手要在「系统设置 → 隐私与安全性」里重新打开「辅助功能」和「屏幕录制」，macOS 也可能再问一次桌面等文件夹的访问；反复弹出时见 [macOS 权限说明](MACOS-PERMISSIONS.md)。
+
+本包由 GitHub 云端从公开源码构建，用 Apple 开发者证书签名并经 Apple 公证；构建来源见包内 BUILD-INFO.json。
 
 ### 0.4.21 预发布 · 2026-12-08
 
