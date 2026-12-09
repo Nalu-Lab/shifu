@@ -1,0 +1,2 @@
+- App 安装包小了约 25 MB：288 张猫咪画像改存为有损 WebP，尺寸按它们在屏幕上最大的显示大小（Retina 两倍、侧栏文字 150%）存放，从 29.3 MB 降到 4.5 MB，看起来和以前一样。只需更新 App。
+- The app is about 25 MB smaller: the 288 painted cat portraits are now lossy WebP, stored at the largest size they are ever drawn (Retina 2×, sidebar text at 150%), 4.5 MB instead of 29.3 MB, and look the same. Needs only the app updated.
