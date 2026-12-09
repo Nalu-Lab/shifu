@@ -238,7 +238,7 @@ impl Branches {
 /// pane that ended (shown as running a few seconds longer) and terminal titles; the records themselves, with the
 /// status that notifications and the inbox follow, are read on every poll.
 #[derive(Default)]
-struct Panes {
+pub struct Panes {
     table: PaneSnapshot,
     at: Option<Instant>,
     asked: HashSet<String>,
@@ -262,7 +262,8 @@ impl Panes {
 /// separately, so a reply read before an event can arrive after it; the page keeps the list with the highest `seq`
 /// (store.ts `receiveAgents`, #317). Reading and numbering are one step under the lock, so a higher number is
 /// always a later read. `sent` is the newest list handed to the page by either path: the watcher sends again
-/// whenever what it reads differs from that, so the page ends up on the current list.
+/// whenever what it reads differs from that, so the page ends up on the current list. The pane table both paths
+/// read is kept here too, so a newer read of tmux is never followed by an older one (`Panes`).
 #[derive(Default)]
 pub struct SnapshotClock(Mutex<Sent>);
 
@@ -270,6 +271,7 @@ pub struct SnapshotClock(Mutex<Sent>);
 struct Sent {
     seq: u64,
     agents: Option<Vec<AgentView>>,
+    panes: Panes,
 }
 
 /// A list of all agents with its place in the order of reads.
@@ -281,9 +283,9 @@ pub struct Stamped {
 
 impl SnapshotClock {
     /// Reads the list and numbers it; the page is always given it (a command's reply).
-    pub fn read(&self, read: impl FnOnce() -> Vec<AgentView>) -> Stamped {
+    pub fn read(&self, read: impl FnOnce(&mut Panes) -> Vec<AgentView>) -> Stamped {
         let mut sent = self.0.lock().unwrap_or_else(|e| e.into_inner());
-        let agents = read();
+        let agents = read(&mut sent.panes);
         sent.seq += 1;
         sent.agents = Some(agents.clone());
         Stamped { seq: sent.seq, agents }
@@ -291,9 +293,9 @@ impl SnapshotClock {
 
     /// The watcher's read: numbered like any other, and `Some` only when it differs from the newest list the page
     /// was given (`extra` is whatever else the read produced).
-    fn read_changed<T>(&self, read: impl FnOnce() -> (T, Vec<AgentView>)) -> (T, Option<Stamped>) {
+    fn read_changed<T>(&self, read: impl FnOnce(&mut Panes) -> (T, Vec<AgentView>)) -> (T, Option<Stamped>) {
         let mut sent = self.0.lock().unwrap_or_else(|e| e.into_inner());
-        let (extra, agents) = read();
+        let (extra, agents) = read(&mut sent.panes);
         sent.seq += 1;
         if sent.agents.as_ref() == Some(&agents) {
             return (extra, None);
@@ -307,10 +309,11 @@ impl SnapshotClock {
 pub fn snapshot(clock: &SnapshotClock, branches: &Branches, pending: &PendingQuestions, held: &HeldMessages) -> Stamped {
     let tmux = Tmux::from_env();
     let hidden = crate::hidden::WINDOW.hidden();
-    clock.read(|| {
+    clock.read(|panes| {
         let agents = agent::list().0;
-        let table = tmux.pane_snapshot(&agents);
-        collect(branches, pending, held, hidden, agents, &table).1
+        // A command's reply always asks tmux, and what it read is what the watcher goes on from.
+        let table = panes.get(&agents, false, Instant::now(), |agents| tmux.pane_snapshot(agents));
+        collect(branches, pending, held, hidden, agents, table).1
     })
 }
 
@@ -331,19 +334,12 @@ fn collect(branches: &Branches, pending: &PendingQuestions, held: &HeldMessages,
 
 /// One read of the watcher: the records, the pane table (see `Panes`), the views; `Some` when the page should get
 /// them (see `SnapshotClock::read_changed`).
-#[derive(Default)]
-struct Poll {
-    panes: Panes,
-}
-
-impl Poll {
-    fn read(&mut self, clock: &SnapshotClock, branches: &Branches, pending: &PendingQuestions, held: &HeldMessages, tmux: &Tmux, hidden: bool) -> (Vec<Agent>, Option<Stamped>) {
-        clock.read_changed(|| {
-            let agents = agent::list().0;
-            let table = self.panes.get(&agents, hidden, Instant::now(), |agents| tmux.pane_snapshot(agents));
-            collect(branches, pending, held, hidden, agents, table)
-        })
-    }
+fn poll(clock: &SnapshotClock, branches: &Branches, pending: &PendingQuestions, held: &HeldMessages, tmux: &Tmux, hidden: bool) -> (Vec<Agent>, Option<Stamped>) {
+    clock.read_changed(|panes| {
+        let agents = agent::list().0;
+        let table = panes.get(&agents, hidden, Instant::now(), |agents| tmux.pane_snapshot(agents));
+        collect(branches, pending, held, hidden, agents, table)
+    })
 }
 
 pub fn window_title(waiting: usize) -> String {
@@ -376,13 +372,12 @@ pub fn spawn_watcher(app: AppHandle) {
         let held = app.state::<HeldMessages>();
         let clock = app.state::<SnapshotClock>();
         let mut input_error = None;
-        let mut poll = Poll::default();
         let mut inbox = shifu::inbox::InboxPump::default();
         let mut newcomers = crate::taskgoals::NewcomerWatcher::default();
         loop {
             let tmux = Tmux::from_env();
             let hidden = crate::hidden::WINDOW.hidden();
-            let (records, changed) = poll.read(&clock, &branches, &pending, &held, &tmux, hidden);
+            let (records, changed) = poll(&clock, &branches, &pending, &held, &tmux, hidden);
             if let Some(stamped) = changed {
                 if let Err(e) = app.emit("agents", &stamped) {
                     eprintln!("shifu-app: emit agents failed: {e}");
@@ -455,7 +450,11 @@ mod tests {
         let expected = [(path(&repo), Some("main")), (path(&root.join("wt")), Some("side")), (path(&detached), None), (path(&plain), None)];
         for (dir, branch) in &expected {
             // What the sidebar showed before this change: git's own answer.
-            let out = std::process::Command::new("git").args(["-C", dir, "branch", "--show-current"]).output().unwrap();
+            let mut command = std::process::Command::new("git");
+            for (key, _) in std::env::vars_os() {
+                if key.to_string_lossy().starts_with("GIT_") { command.env_remove(&key); }
+            }
+            let out = command.args(["-C", dir, "branch", "--show-current"]).output().unwrap();
             let printed = String::from_utf8_lossy(&out.stdout).trim().to_string();
             assert_eq!((!printed.is_empty()).then_some(printed.as_str()), *branch, "{dir}");
         }
@@ -543,38 +542,57 @@ mod tests {
     }
 
     /// Measures the processes the watcher starts in a minute, for 0, 5 and 20 conversations (in up to 8 folders,
-    /// each an ordinary git repository), with the window shown and hidden: real tmux on a private socket, real git,
-    /// each behind a counting stand-in. Run alone (it sets process environment), `SPAWN_SECONDS` per scene (60):
-    /// `cargo test --locked spawns_per_minute -- --ignored --nocapture --test-threads=1`.
+    /// each an ordinary git repository), with the window shown and hidden: real tmux on a private socket in a private
+    /// folder, real git, each behind a counting stand-in. The measuring runs in a child test process whose
+    /// environment holds only the temporary homes (no `TMUX`, `TMUX_PANE`, `SHIFU_ID`, `SHIFU_SOCKET` or `GIT_*` of
+    /// the caller). `SPAWN_SECONDS` per scene (60):
+    /// `cargo test --locked spawns_per_minute -- --ignored --nocapture`.
     #[test]
-    #[ignore = "measurement; runs for minutes and changes this process's environment"]
+    #[ignore = "measurement; runs for minutes"]
     fn spawns_per_minute() {
         use std::process::Command as Cmd;
+        let Some(root) = std::env::var_os("SHIFU_SPAWN_MEASURE").map(std::path::PathBuf::from) else {
+            let temp = crate::githead::tests::Temp::new("spawns");
+            let root = temp.0.clone();
+            let which = |name: &str| String::from_utf8(Cmd::new("/usr/bin/which").arg(name).output().unwrap().stdout).unwrap().trim().to_string();
+            let (real_tmux, real_git) = (which("tmux"), which("git"));
+            let bin = root.join("bin");
+            std::fs::create_dir_all(&bin).unwrap();
+            let log = root.join("spawns.log");
+            for (name, real) in [("tmux", &real_tmux), ("git", &real_git)] {
+                let shim = bin.join(name);
+                std::fs::write(&shim, format!("#!/bin/sh\necho \"{name} $1 $2 $3 $4 $5 $6\" >> '{}'\nexec '{real}' \"$@\"\n", log.display())).unwrap();
+                Cmd::new("/bin/chmod").arg("+x").arg(&shim).status().unwrap();
+            }
+            // tmux puts its socket under TMUX_TMPDIR; kept short, a socket path has a length limit.
+            let sockets = std::env::temp_dir().join(format!("sc{}", std::process::id()));
+            std::fs::create_dir_all(&sockets).unwrap();
+            let mut child = Cmd::new(std::env::current_exe().unwrap());
+            child.args(["--exact", "agents::tests::spawns_per_minute", "--ignored", "--nocapture", "--test-threads=1"]);
+            for (key, _) in std::env::vars_os() {
+                let key_text = key.to_string_lossy();
+                if key_text.starts_with("GIT_") || key_text.starts_with("TMUX") || key_text.starts_with("SHIFU_") { child.env_remove(&key); }
+            }
+            let status = child
+                .env("SHIFU_SPAWN_MEASURE", &root)
+                .env("SHIFU_HOME", root.join("home"))
+                .env("SHIFU_SOCKET", "s")
+                .env("SHIFU_TMUX", bin.join("tmux"))
+                .env("TMUX_TMPDIR", &sockets)
+                .env("REAL_TMUX", &real_tmux)
+                .env("PATH", format!("{}:{}", bin.display(), std::env::var("PATH").unwrap_or_default()))
+                .status().unwrap();
+            let _ = Cmd::new(&real_tmux).env("TMUX_TMPDIR", &sockets).args(["-L", "s", "kill-server"]).output();
+            let _ = std::fs::remove_dir_all(&sockets);
+            assert!(status.success());
+            return;
+        };
+        // The child: everything it reads comes from the environment the parent gave it.
         let seconds: u64 = std::env::var("SPAWN_SECONDS").ok().and_then(|s| s.parse().ok()).unwrap_or(60);
-        let temp = crate::githead::tests::Temp::new("spawns");
-        let root = temp.0.clone();
-        let which = |name: &str| String::from_utf8(Cmd::new("/usr/bin/which").arg(name).output().unwrap().stdout).unwrap().trim().to_string();
-        let (real_tmux, real_git) = (which("tmux"), which("git"));
-        let bin = root.join("bin");
-        std::fs::create_dir_all(&bin).unwrap();
-        let log = root.join("spawns.log");
-        for (name, real) in [("tmux", &real_tmux), ("git", &real_git)] {
-            let shim = bin.join(name);
-            std::fs::write(&shim, format!("#!/bin/sh\necho \"{name} $1 $2 $3 $4 $5 $6\" >> '{}'\nexec '{real}' \"$@\"\n", log.display())).unwrap();
-            Cmd::new("/bin/chmod").arg("+x").arg(&shim).status().unwrap();
-        }
-        let home = root.join("home");
+        let (home, log, real_tmux) = (agent::shifu_home(), root.join("spawns.log"), std::env::var("REAL_TMUX").unwrap());
         std::fs::create_dir_all(home.join("agents")).unwrap();
-        let socket = format!("shifu-spawncount-{}", std::process::id());
-        // SAFETY: an ignored test run on its own (`--test-threads=1`, by name): nothing else reads the environment.
-        unsafe {
-            std::env::set_var("SHIFU_HOME", &home);
-            std::env::set_var("SHIFU_SOCKET", &socket);
-            std::env::set_var("SHIFU_TMUX", bin.join("tmux"));
-            std::env::set_var("PATH", format!("{}:{}", bin.display(), std::env::var("PATH").unwrap_or_default()));
-        }
         let tmux = |args: &[&str]| {
-            let out = Cmd::new(&real_tmux).args(["-L", &socket, "-f", "/dev/null"]).args(args).output().unwrap();
+            let out = Cmd::new(&real_tmux).args(["-L", "s", "-f", "/dev/null"]).args(args).output().unwrap();
             assert!(out.status.success(), "tmux {args:?}: {}", String::from_utf8_lossy(&out.stderr));
             String::from_utf8(out.stdout).unwrap().trim().to_string()
         };
@@ -606,7 +624,6 @@ mod tests {
                     if hidden { "hidden" } else { "shown" }, per_minute(tmux_n), per_minute(git_n), per_minute(tmux_n + git_n)));
             }
         }
-        let _ = Cmd::new(&real_tmux).args(["-L", &socket, "kill-server"]).output();
         println!("\n{}", report.join("\n"));
     }
 
@@ -614,17 +631,34 @@ mod tests {
     /// inbox), every `POLL`, for `length`; returns how many polls ran.
     fn measure_scene(hidden: bool, length: Duration) -> usize {
         let (clock, branches, pending, held) = (SnapshotClock::default(), Branches::default(), PendingQuestions::default(), HeldMessages::default());
-        let (mut poll, mut inbox) = (Poll::default(), shifu::inbox::InboxPump::default());
+        let mut inbox = shifu::inbox::InboxPump::default();
         let started = Instant::now();
         let mut polls = 0;
         while started.elapsed() < length {
             let tmux = Tmux::from_env();
-            let (records, _) = poll.read(&clock, &branches, &pending, &held, &tmux, hidden);
+            let (records, _) = poll(&clock, &branches, &pending, &held, &tmux, hidden);
             inbox.tick(&agent::shifu_home(), &records, &tmux, |_, send| send()).unwrap();
             polls += 1;
             std::thread::sleep(POLL);
         }
         polls
+    }
+
+    #[test]
+    fn a_hidden_poll_goes_on_from_the_newest_pane_table_whichever_path_read_it() {
+        let clock = SnapshotClock::default();
+        let records = [agent("a", Status::Running, Some("%1"))];
+        let alive = |_: &[Agent]| table_of(&records);
+        let gone = |_: &[Agent]| PaneSnapshot::default();
+        let t0 = Instant::now();
+        let status = |table: &PaneSnapshot| records[0].effective_status(&table.panes);
+        // The watcher reads while hidden, then a command's reply sees the pane gone...
+        clock.read_changed(|panes| ((), vec![build_view(&records[0], &panes.get(&records, true, t0, alive).panes, None, None)]));
+        let reply = clock.read(|panes| vec![build_view(&records[0], &panes.get(&records, false, t0 + POLL, gone).panes, None, None)]);
+        assert!(reply.agents[0].exited);
+        // ...and the watcher's next hidden poll, with no read of its own due, goes on from that, not the older table.
+        let (seen, _) = clock.read_changed(|panes| (status(panes.get(&records, true, t0 + POLL * 2, |_| panic!("not due"))), Vec::new()));
+        assert_eq!(seen, Status::Exited);
     }
 
     fn agent(name: &str, status: Status, pane: Option<&str>) -> Agent {
@@ -840,7 +874,7 @@ mod tests {
         // The watcher is in the middle of its read (tmux is slow) and has already seen the old list...
         let watcher = {
             let (clock, world) = (Arc::clone(&clock), Arc::clone(&world));
-            std::thread::spawn(move || clock.read_changed(|| {
+            std::thread::spawn(move || clock.read_changed(|_| {
                 let seen = listed(&world.lock().unwrap());
                 reading.send(()).unwrap();
                 held.recv().unwrap();
@@ -852,7 +886,7 @@ mod tests {
         world.lock().unwrap().push("b");
         let reply = {
             let (clock, world) = (Arc::clone(&clock), Arc::clone(&world));
-            std::thread::spawn(move || clock.read(|| listed(&world.lock().unwrap())))
+            std::thread::spawn(move || clock.read(|_| listed(&world.lock().unwrap())))
         };
         std::thread::sleep(Duration::from_millis(30));
         assert!(!reply.is_finished());
@@ -870,7 +904,7 @@ mod tests {
         let clock = SnapshotClock::default();
         let held = HeldMessages::default();
         held.replace(&HashMap::from([("a".to_string(), Queued { count: 1, oldest: 1000, reason: QueueWait::Composer })]));
-        let read = |now: u64| clock.read_changed(|| {
+        let read = |now: u64| clock.read_changed(|_| {
             let mut views = listed(&["a"]);
             held.apply(&mut views, now, true);
             ((), views)
@@ -885,11 +919,11 @@ mod tests {
     #[test]
     fn the_watcher_sends_again_whenever_the_page_holds_another_list() {
         let clock = SnapshotClock::default();
-        let read = |names: &[&str]| clock.read_changed(|| ((), listed(names))).1;
+        let read = |names: &[&str]| clock.read_changed(|_| ((), listed(names))).1;
         assert!(read(&["a"]).is_some());
         assert!(read(&["a"]).is_none(), "unchanged: nothing to send");
         // A command's reply gave the page a list with a new conversation, which is gone again at the next read.
-        let reply = clock.read(|| listed(&["a", "b"]));
+        let reply = clock.read(|_| listed(&["a", "b"]));
         let event = read(&["a"]).expect("differs from the list the page was given last");
         assert!(event.seq > reply.seq);
         assert_eq!(serde_json::to_value(&event).unwrap()["seq"], event.seq);

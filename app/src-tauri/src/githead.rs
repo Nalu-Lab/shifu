@@ -143,8 +143,10 @@ fn read_head(git: &Path, common: &Path, owned: &[&Path], uid: u32) -> Option<Opt
         // `refs/heads/<name>` may itself be a symbolic ref; git prints where the chain ends.
         return match fs::symlink_metadata(common.join("refs/heads").join(name)) {
             Ok(meta) if meta.is_file() => {
+                // An object id; anything else (a symbolic ref, a damaged file git fails on) is git's to answer.
                 let content = fs::read(common.join("refs/heads").join(name)).ok()?;
-                if content.starts_with(b"ref:") { None } else { Some(Some(name.to_string())) }
+                let id = std::str::from_utf8(&content).ok()?;
+                object_id(id.strip_suffix('\n').unwrap_or(id)).then(|| Some(name.to_string()))
             }
             Ok(_) => None,
             // Packed, or a branch with no commit yet: git prints the name either way.
@@ -152,8 +154,12 @@ fn read_head(git: &Path, common: &Path, owned: &[&Path], uid: u32) -> Option<Opt
             Err(_) => None,
         };
     }
-    let detached = matches!(text.len(), 40 | 64) && text.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase());
-    detached.then_some(None)
+    object_id(text).then_some(None)
+}
+
+/// A full SHA-1 or SHA-256 object id as git writes it.
+fn object_id(text: &str) -> bool {
+    matches!(text.len(), 40 | 64) && text.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
 /// A name git itself would accept as a branch (`git check-ref-format`), kept to the plain cases; anything else, a
@@ -187,7 +193,12 @@ pub(crate) mod tests {
     }
 
     pub(crate) fn git(dir: &Path, args: &[&str]) {
-        let out = Command::new("git").arg("-C").arg(dir)
+        let mut command = Command::new("git");
+        // Nothing of the caller's git (a `GIT_DIR` from a hook or a script) may lead these commands into its checkout.
+        for (key, _) in std::env::vars_os() {
+            if key.to_string_lossy().starts_with("GIT_") { command.env_remove(&key); }
+        }
+        let out = command.arg("-C").arg(dir)
             .args(["-c", "user.name=t", "-c", "user.email=t@example.com", "-c", "init.defaultBranch=main", "-c", "commit.gpgsign=false"])
             .args(args).output().unwrap();
         assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
@@ -291,6 +302,11 @@ pub(crate) mod tests {
         for (what, dir) in cases {
             assert_eq!(read(&dir), None, "{what}: should be left to git");
         }
+        // A loose ref git cannot read: git fails, so the reader must not answer.
+        let damaged = repo(root, "damaged", "main");
+        git(&damaged, &["commit", "-q", "--allow-empty", "-m", "one"]);
+        fs::write(damaged.join(".git/refs/heads/main"), "garbage\n").unwrap();
+        assert_eq!(read(&damaged), None);
         // HEAD pointing outside refs/heads, or at a name git would not make.
         let odd = repo(root, "odd", "main");
         for head in ["ref: refs/remotes/origin/main\n", "ref: refs/heads/../config\n", "ref: refs/heads/a//b\n", "ref: refs/heads/.invalid\n", "ref: refs/heads/x.lock\n", "deadbeef\n"] {
