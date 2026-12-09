@@ -984,9 +984,20 @@ mod tests {
         });
         assert!(rx.recv_timeout(Duration::from_millis(25)).is_err());
         // One after it, with the round over a minute old, wakes the reader at once.
-        refresh.request();
-        rx.recv_timeout(Duration::from_secs(1)).unwrap();
+        ask_until_woken(&refresh, &rx);
         reader.join().unwrap();
+    }
+
+    /// Asks until the reader is woken. A request is answered by the round before it when the reader has not yet taken
+    /// its count after that round; on a busy machine the thread may not have got there, so one request is not proof.
+    fn ask_until_woken(refresh: &Refresh, woken: &std::sync::mpsc::Receiver<()>) {
+        for _ in 0..100 {
+            refresh.request();
+            if woken.recv_timeout(Duration::from_millis(50)).is_ok() {
+                return;
+            }
+        }
+        panic!("the reader was not woken");
     }
 
     /// What can happen to a reader's schedule, at a second on a fake clock.
@@ -1089,8 +1100,7 @@ mod tests {
         refresh.set_shown(true);
         assert!(rx.recv_timeout(Duration::from_millis(50)).is_err());
         // Only a request after the round brings the next one forward.
-        refresh.request();
-        rx.recv_timeout(Duration::from_secs(1)).unwrap();
+        ask_until_woken(&refresh, &rx);
         reader.join().unwrap();
     }
 

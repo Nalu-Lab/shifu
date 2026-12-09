@@ -51,7 +51,13 @@ const server = await createServer({ root: appDir, configFile: false, cacheDir, l
 await server.listen();
 /** Playwright's browser processes now, by pid, with their CPU seconds. WebKit's page and GPU processes are launchd's
  *  children, not the browser's, so they are told apart by the path of Playwright's browser build instead. */
-const browsersDir = process.env.PLAYWRIGHT_BROWSERS_PATH || "/ms-playwright/";
+const browsersDir = (() => {
+  // Where Playwright keeps its browser builds, from the engine's own path (PLAYWRIGHT_BROWSERS_PATH may be unset, a
+  // directory, or 0 for the package's own folder); the headless shell sits next to the full browser.
+  const parts = pw[engine].executablePath().split(path.sep);
+  const at = parts.findIndex((p) => p.startsWith(`${engine}-`) || p.startsWith(`${engine}_`));
+  return at > 0 ? parts.slice(0, at).join(path.sep) + path.sep : "/ms-playwright/";
+})();
 const engineProcesses = () => new Map(execFileSync("ps", ["-axo", "pid=,time=,command="]).toString().split("\n")
   .map((l) => l.trim().split(/\s+/)).filter((f) => f.length > 2 && f.slice(2).join(" ").includes(browsersDir) && f.slice(2).join(" ").includes(engine))
   .map(([pid, time]) => [pid, time.split(":").map(Number).reduce((s, p) => s * 60 + p, 0)]));
