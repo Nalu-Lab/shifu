@@ -51,6 +51,17 @@ withdrawn release), run the workflow by hand with that tag and **force**. If the
 or downloaded the run fails rather than skip the check. Tests: `python3 scripts/release/test_update_manifest.py`
 (also run by `checks.yml`).
 
+## Release profile
+
+The CLI, the relay and the app each set `[profile.release]` in their own `Cargo.toml` (`strip = "symbols"`,
+`lto = "fat"`, `codegen-units = 1`; `tests/release_profile.rs` checks all three). The shipped binaries are about a
+fifth to two fifths smaller, and their clean release builds take 2–3.5 times as long (on a busy development Mac:
+CLI 20 → 40 s, relay 27 → 97 s, app 80 → 210 s), well inside the release job's limit. Stripping happens at link
+time, before `package.sh` signs anything. A macOS crash report from a release build shows addresses instead of
+Rust function names (no release keeps a dSYM today; `debug = "line-tables-only"` with `split-debuginfo = "packed"`
+would produce one beside the binary if that is ever wanted). The wasm crate in `remote/crypto` is its own build and
+keeps Cargo's defaults.
+
 ## Pinned actions
 
 Every `uses:` in `.github/workflows/*.yml` names a full commit SHA, with the release it was taken from in a comment
