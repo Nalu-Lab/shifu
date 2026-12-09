@@ -152,8 +152,8 @@ fn read_head(git: &Path, common: &Path, owned: &[&Path], uid: u32) -> Option<Opt
                 object_id(id.strip_suffix('\n').unwrap_or(id)).then(|| Some(name.to_string()))
             }
             Ok(_) => None,
-            // Packed, or a branch with no commit yet: git prints the name either way.
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Some(Some(name.to_string())),
+            // Packed, or a branch with no commit yet: git prints the name either way, once it has read `packed-refs`.
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => packed_refs_readable(common).then(|| Some(name.to_string())),
             Err(_) => None,
         };
     }
@@ -225,6 +225,27 @@ fn read_small(path: &Path) -> Option<Vec<u8>> {
     let mut bytes = Vec::new();
     fs::File::open(path).ok()?.take(MOST + 1).read_to_end(&mut bytes).ok()?;
     (bytes.len() as u64 <= MOST).then_some(bytes)
+}
+
+/// `packed-refs` is absent, or every line is what git writes there (its header, `<id> <ref>`, `^<id>`); a damaged
+/// file, which git fails on, or one too big to glance at is left to git.
+fn packed_refs_readable(common: &Path) -> bool {
+    use std::io::Read;
+    const MOST: u64 = 1024 * 1024;
+    let path = common.join("packed-refs");
+    let file = match fs::File::open(&path) {
+        Ok(file) => file,
+        Err(e) => return e.kind() == std::io::ErrorKind::NotFound,
+    };
+    let mut text = String::new();
+    if file.take(MOST + 1).read_to_string(&mut text).is_err() || text.len() as u64 > MOST {
+        return false;
+    }
+    text.lines().all(|line| {
+        line.starts_with("# pack-refs with:")
+            || line.strip_prefix('^').is_some_and(object_id)
+            || line.split_once(' ').is_some_and(|(id, name)| object_id(id) && name.starts_with("refs/") && !name.contains(char::is_whitespace))
+    })
 }
 
 /// A full SHA-1 or SHA-256 object id as git writes it.
@@ -386,6 +407,10 @@ pub(crate) mod tests {
         config.push_str("[broken\n");
         fs::write(unparsed.join(".git/config"), config).unwrap();
         cases.push(("unparsable config", unparsed));
+        // A branch with no commit yet beside a damaged `packed-refs`: git fails reading it.
+        let damaged_pack = repo(root, "damaged-pack", "main");
+        fs::write(damaged_pack.join(".git/packed-refs"), "not a ref line\n").unwrap();
+        cases.push(("damaged packed-refs", damaged_pack));
         // A `.git` file far bigger than a pointer is not read.
         let big = root.join("big");
         fs::create_dir_all(&big).unwrap();
