@@ -100,7 +100,8 @@ fn gitdir_of(file: &Path, worktree: &Path) -> Option<PathBuf> {
     if named.is_empty() || named.contains('\n') {
         return None;
     }
-    let path = worktree.join(named);
+    // Resolved, so the owner checked later is the folder's own and not a link's.
+    let path = fs::canonicalize(worktree.join(named)).ok()?;
     fs::metadata(&path).ok()?.is_dir().then_some(path)
 }
 
@@ -172,14 +173,25 @@ fn default_format(common: &Path) -> bool {
         return false;
     }
     let mut version_zero = false;
+    let mut section = String::new();
     for line in text.lines().map(|l| l.trim().to_ascii_lowercase()) {
         // Only lines plainly well formed; anything git might reject (and then print nothing) is git's to read.
         if !plain_config_line(&line) {
             return false;
         }
+        // git reads `[core]` as it starts, and stops at a value it cannot take: only plain booleans and numbers there.
+        if section == "core" && !line.is_empty() && !line.starts_with(['#', ';']) {
+            let value = line.split_once('=').map_or("true", |(_, v)| v.trim());
+            let plain = ["true", "false", "yes", "no", "on", "off"].contains(&value) || (!value.is_empty() && value.bytes().all(|b| b.is_ascii_digit()));
+            if !plain { return false; }
+        }
         // An included file could say anything, a broken one makes git fail.
         if line.starts_with("[extensions") || line.starts_with("[include") {
             return false;
+        }
+        if let Some(inner) = line.strip_prefix('[') {
+            section = inner.trim_end_matches(']').split(' ').next().unwrap_or("").to_string();
+            continue;
         }
         // `core.worktree` moves the checkout elsewhere, `core.bare` makes it none: git decides what it prints.
         let key = line.split('=').next().unwrap_or("").trim();
@@ -237,6 +249,9 @@ fn packed_refs_readable(common: &Path) -> bool {
         Ok(file) => file,
         Err(e) => return e.kind() == std::io::ErrorKind::NotFound,
     };
+    if file.metadata().map_or(true, |meta| meta.len() > MOST) {
+        return false;
+    }
     let mut text = String::new();
     if file.take(MOST + 1).read_to_string(&mut text).is_err() || text.len() as u64 > MOST {
         return false;
@@ -411,6 +426,10 @@ pub(crate) mod tests {
         let damaged_pack = repo(root, "damaged-pack", "main");
         fs::write(damaged_pack.join(".git/packed-refs"), "not a ref line\n").unwrap();
         cases.push(("damaged packed-refs", damaged_pack));
+        // A `[core]` value git cannot take.
+        let bad_value = repo(root, "bad-value", "main");
+        git(&bad_value, &["config", "core.filemode", "invalid"]);
+        cases.push(("invalid core value", bad_value));
         // A `.git` file far bigger than a pointer is not read.
         let big = root.join("big");
         fs::create_dir_all(&big).unwrap();
