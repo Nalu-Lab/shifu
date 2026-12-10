@@ -9,6 +9,14 @@ use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const TIMEOUT: Duration = Duration::from_secs(45);
+/// How long the relay waits for the CLI to confirm it saved a response's screenshot.
+const ACK_TIMEOUT: Duration = Duration::from_secs(5);
+
+thread_local! {
+    /// The connection whose response this CLI is still handling. `acknowledge` answers it once the screenshot is
+    /// saved; a new request drops it first, and the relay then reads end-of-file: not confirmed.
+    static PENDING: std::cell::RefCell<Option<UnixStream>> = const { std::cell::RefCell::new(None) };
+}
 const MAX_RESPONSE: u64 = 64 * 1024 * 1024;
 // A supported 1 MiB stdin payload may expand sixfold as JSON \uXXXX escapes.
 const MAX_REQUEST: u64 = 6 * 1024 * 1024 + 64 * 1024;
@@ -143,31 +151,65 @@ fn private_file(path: &Path) -> std::io::Result<File> {
     OpenOptions::new().write(true).create_new(true).mode(0o600).open(path)
 }
 
-pub fn permissions() -> Result<(), String> {
-    let binary = helper()?;
+/// Opens the helper's permissions window. `allowed` runs after the helper is set up (which can copy and verify it
+/// first) and immediately before the window opens: a Stop during setup keeps the window closed.
+pub fn permissions(allowed: impl FnOnce() -> Result<(), String>) -> Result<(), String> {
+    open_permissions(helper, allowed, |app| {
+        let status = Command::new("/usr/bin/open").arg("-n").arg(app).args(["--args", "--permissions"])
+            .status().map_err(|e| e.to_string())?;
+        if status.success() { Ok(()) } else { Err(crate::lang::tr("打不开 Shifu Computer Use 权限窗口", "Cannot open the Shifu Computer Use permissions window").into()) }
+    })
+}
+
+pub(super) fn open_permissions(setup: impl FnOnce() -> Result<PathBuf, String>, allowed: impl FnOnce() -> Result<(), String>,
+    open: impl FnOnce(&Path) -> Result<(), String>) -> Result<(), String> {
+    let binary = setup()?;
     let app = binary.parent().and_then(Path::parent).and_then(Path::parent).ok_or(crate::lang::tr("辅助程序不在 .app 中", "The helper is not inside an .app"))?;
-    let status = Command::new("/usr/bin/open").arg("-n").arg(app).args(["--args", "--permissions"])
-        .status().map_err(|e| e.to_string())?;
-    if !status.success() { return Err(crate::lang::tr("打不开 Shifu Computer Use 权限窗口", "Cannot open the Shifu Computer Use permissions window").into()); }
+    allowed()?;
+    open(app)?;
     println!("{}", crate::lang::tr("已打开 Shifu Computer Use 权限窗口；请在系统设置中亲自授权辅助功能和屏幕录制。", "Opened the Shifu Computer Use permissions window; the person grants Accessibility and Screen Recording in System Settings."));
     Ok(())
 }
 
-pub fn call(request: Value) -> Result<Value, String> {
+pub fn call(request: Value) -> Result<Value, String> { call_unless(request, &|| None) }
+
+/// One request to the relay, starting it if needed. `before_write` runs after connecting, which can take seconds
+/// while the relay starts, and immediately before the request is written: a response from it (the caller gave up,
+/// or the person became active meanwhile) is returned instead and nothing is written. Failures before the write
+/// (too large, relay not reachable or not started) are `observation::not_written` responses; only a failure that may
+/// follow the write is an `Err`.
+pub fn call_unless(request: Value, before_write: &dyn Fn() -> Option<Value>) -> Result<Value, String> {
+    // A response this CLI moved past without confirming was not handled: the relay reads end-of-file.
+    PENDING.with(|pending| pending.borrow_mut().take());
     if request.to_string().len() as u64 + 1 > MAX_REQUEST {
-        return Err(crate::lang::tr("请求超过传输上限，未执行任何操作", "The request is over the transfer limit; nothing was done").into());
+        return Ok(super::observation::not_written("request_too_large", crate::lang::tr("请求超过传输上限，未执行任何操作", "The request is over the transfer limit; nothing was done")));
     }
+    let mut stream = match connect(&request) {
+        Ok(Some(stream)) => stream,
+        Ok(None) => return Ok(json!({"ok":true,"result":{"stopped":true}})),
+        Err(e) => return Ok(super::observation::not_written("relay_unavailable", &e)),
+    };
+    if let Some(stopped) = before_write() { return Ok(stopped); }
+    let response = exchange(&mut stream, &request)?;
+    PENDING.with(|pending| *pending.borrow_mut() = Some(stream));
+    Ok(response)
+}
+
+/// A connection to the relay, starting it if needed; `None` for a `stop` with no relay running. Writes nothing.
+fn connect(request: &Value) -> Result<Option<UnixStream>, String> {
     let home = home()?;
     private_dir(&home)?;
     let socket = home.join("bridge.sock");
-    let mut stream = match UnixStream::connect(&socket) {
+    let stream = match UnixStream::connect(&socket) {
         Ok(s) => s,
         Err(e) if matches!(e.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::ConnectionRefused) => {
-            if request["method"] == "stop" { return Ok(json!({"ok":true,"result":{"stopped":true}})); }
+            if request["method"] == "stop" { return Ok(None); }
             helper()?;
             let log = OpenOptions::new().create(true).append(true).mode(0o600).open(home.join("runtime.log")).map_err(|e| e.to_string())?;
             Command::new(std::env::current_exe().map_err(|e| e.to_string())?)
                 .args(["computer", "_serve"]).stdin(Stdio::null())
+                // Shared by every conversation, so it keeps no one's launch secret (it reads tokens from requests).
+                .env_remove(super::grants::ENV_TOKEN)
                 .stdout(log.try_clone().map_err(|e| e.to_string())?).stderr(log)
                 // Agent command runners terminate the completed command's process group.
                 // The broker must survive that command so the next action keeps its snapshot.
@@ -184,15 +226,79 @@ pub fn call(request: Value) -> Result<Value, String> {
         }
         Err(e) => return Err(e.to_string()),
     };
-    exchange(&mut stream, &request)
+    Ok(Some(stream))
 }
 
-pub fn persist_screenshot(response: &mut Value) {
-    if response["result"]["screenshot"]["data"].is_null() { return; }
-    if let Err(e) = home().and_then(|home| save_screenshot(response, &home)) {
-        response["result"]["screenshot"] = Value::Null;
-        response["result"]["screenshotStatus"] = json!({"state":"failed","reason":e});
+/// Replaces a relay started by an older Shifu, which would not check the stop switch, keep the record or check
+/// grants: it does not answer `relayInfo` itself, or answers without `grants` (or `actionControl`), so it is stopped
+/// and the next request starts a current one.
+pub fn ensure_current_relay() -> Result<(), String> {
+    let socket = home()?.join("bridge.sock");
+    let Ok(mut stream) = UnixStream::connect(&socket) else { return Ok(()) };
+    let info = exchange(&mut stream, &json!({"id":1,"method":"relayInfo","params":{}}));
+    drop(stream);
+    if info.as_ref().is_ok_and(relay_is_current) { return Ok(()); }
+    call(json!({"id":1,"method":"stop","params":{}}))?;
+    // Wait for the old relay to let go of its lock and socket before a new one starts.
+    let until = Instant::now() + Duration::from_secs(5);
+    while socket.exists() && Instant::now() < until { std::thread::sleep(Duration::from_millis(50)); }
+    Ok(())
+}
+
+/// Whether a relay's `relayInfo` answer is one this CLI keeps: the same protocol, and grants checked (a relay from
+/// before them answers the same protocol without `grants`, and would pass every request on), and `control.json`'s
+/// path sent with every action (one from before `actionControl` sends it with a few, so the agent cursor would show
+/// for those only).
+fn relay_is_current(info: &Value) -> bool {
+    info["result"]["relay"].as_u64() == Some(super::record::RELAY_PROTOCOL) && info["result"]["grants"] == true
+        && info["result"]["actionControl"] == true
+}
+
+/// Saves the response's screenshot for the caller. False when there was one and it could not be saved: the caller
+/// then has no image, and the relay must not keep one either (`acknowledge`).
+pub fn persist_screenshot(response: &mut Value) -> bool {
+    match home() {
+        Ok(home) => persist_screenshot_in(response, &home),
+        Err(e) => persist_failed(response, e),
     }
+}
+
+fn persist_screenshot_in(response: &mut Value, home: &Path) -> bool {
+    if response["result"]["screenshot"]["data"].is_null() { return true; }
+    match save_screenshot(response, home) {
+        Ok(()) => true,
+        Err(e) => persist_failed(response, e),
+    }
+}
+
+fn persist_failed(response: &mut Value, e: String) -> bool {
+    if response["result"]["screenshot"]["data"].is_null() { return true; }
+    response["result"]["screenshot"] = Value::Null;
+    response["result"]["screenshotStatus"] = json!({"state":"failed","reason":e});
+    false
+}
+
+/// Tells the relay whether the last response's screenshot reached the caller (saved, or there was none).
+pub fn acknowledge(handled: bool) {
+    if let Some(mut stream) = PENDING.with(|pending| pending.borrow_mut().take()) { confirm(&mut stream, handled); }
+}
+
+fn confirm(stream: &mut UnixStream, handled: bool) {
+    let _ = writeln!(stream, "{}", json!({"ack": if handled { "ok" } else { "failed" }}));
+}
+
+/// Relay side: writes the response to the client. One the record could keep an image for (`confirm`: it carries a
+/// screenshot, or it is an action with a before image) counts as delivered only once the CLI confirms it saved the
+/// image and printed the response; an error, end-of-file or no answer within `ACK_TIMEOUT` means it did not.
+fn deliver(client: &UnixStream, result: &Result<Value, String>, confirm: bool) -> bool {
+    let Ok(response) = result else { return false };
+    let mut writer = client;
+    if writeln!(writer, "{response}").and_then(|_| writer.flush()).is_err() { return false; }
+    if !confirm { return true; }
+    if client.set_read_timeout(Some(ACK_TIMEOUT)).is_err() { return false; }
+    let mut line = String::new();
+    BufReader::new(client).take(1024).read_line(&mut line).is_ok()
+        && serde_json::from_str::<Value>(&line).is_ok_and(|ack| ack["ack"] == "ok")
 }
 
 /// A small local broker keeps the native connection alive between CLI calls. Only this
@@ -216,6 +322,13 @@ pub fn serve() -> Result<(), String> {
     fs::set_permissions(&socket, fs::Permissions::from_mode(0o600)).map_err(|e| e.to_string())?;
     listener.set_nonblocking(true).map_err(|e| e.to_string())?;
     let mut native = Native::start(&home)?;
+    let mut relay = super::record::Relay::new(super::record::fixed_dir()?);
+    relay.prune();
+    // An older helper would not refuse protected windows, stop between steps or keep to the caller's grant: then
+    // only its handshake is sent.
+    let handshake = exchange(&mut native.stream, &json!({"id":1,"method":"handshake","params":{},"token":native.token}));
+    relay.helper_current = handshake.is_ok_and(|h| h["result"]["supports"]["safety"]["stopBetweenSteps"] == true
+        && h["result"]["supports"]["safety"]["grantScope"] == true);
     let mut last = Instant::now();
     let result = loop {
         let mut client = match listener.accept() {
@@ -248,8 +361,11 @@ pub fn serve() -> Result<(), String> {
             break Ok(());
         }
         request["token"] = json!(native.token);
-        match exchange(&mut native.stream, &request) {
-            Ok(response) => { let _ = writeln!(client, "{response}"); }
+        let stream = &mut native.stream;
+        // The stop switch is checked and the action recorded here, on every request from the CLI or MCP.
+        // The response goes to the client before anything is kept: images only once the CLI has saved them.
+        match relay.handle_then(request, |request| exchange(stream, request), |result, confirm| deliver(&client, result, confirm)) {
+            Ok(_) => {}
             Err(e) => {
                 // A timeout may follow an action: report it and stop, never replay it.
                 let _ = writeln!(client, "{}", json!({"ok":false,"error":{"code":"transport_error","message":e}}));
@@ -387,7 +503,7 @@ fn unique_file(directory: &Path, extension: &str) -> Result<(PathBuf, File), Str
 }
 
 /// Standard base64 (`+/`, `=` padding), whitespace ignored, as `base64 -D` reads it. `None` for anything else.
-fn decode_base64(text: &str) -> Option<Vec<u8>> {
+pub(super) fn decode_base64(text: &str) -> Option<Vec<u8>> {
     fn value(c: u8) -> Option<u32> {
         Some(match c {
             b'A'..=b'Z' => c - b'A',
@@ -422,7 +538,22 @@ fn decode_base64(text: &str) -> Option<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
     use serde_json::json;
+
+    #[test]
+    fn a_relay_that_checks_no_grant_is_replaced() {
+        assert!(relay_is_current(&json!({"ok":true,"result":{"relay":1,"grants":true,"actionControl":true,"helperCurrent":true}})));
+        assert!(!relay_is_current(&json!({"ok":true,"result":{"relay":1,"actionControl":true,"helperCurrent":true}})), "a relay from before grants");
+        assert!(!relay_is_current(&json!({"ok":true,"result":{"relay":1,"grants":true,"helperCurrent":true}})),
+            "a relay that sends control.json's path with a few actions only");
+        assert!(!relay_is_current(&json!({"ok":false,"error":{"code":"unknown_method"}})), "one from before relayInfo");
+        // This relay's own answer is kept.
+        let dir = std::env::temp_dir().join(format!("shifu-relayinfo-{}", std::process::id()));
+        let info = super::super::record::Relay::new(dir.clone()).handle(json!({"id":1,"method":"relayInfo","params":{}}), |_| panic!("forwarded")).unwrap();
+        assert!(relay_is_current(&info), "{info}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     fn screenshot_home(name: &str) -> PathBuf {
         let home = std::env::temp_dir().join(format!("shifu-shots-{}-{name}", std::process::id()));
@@ -432,6 +563,90 @@ mod tests {
 
     fn shots(home: &Path) -> Vec<PathBuf> {
         fs::read_dir(home.join("screenshots")).map(|d| d.map(|e| e.unwrap().path()).collect()).unwrap_or_default()
+    }
+
+    #[test]
+    fn a_screenshot_the_cli_could_not_save_is_not_kept_by_the_relay() {
+        let records = screenshot_home("ack-records");
+        let mut relay = super::super::record::Relay::new(records.clone());
+        let read = json!({"id":1,"method":"getAppState","stopGeneration":0,"params":{"app":"Fixture","session":"s","windowId":7}});
+        let seen = json!({"id":1,"ok":true,"result":{"snapshot":{"window":{"id":7}},"screenshot":{"format":"png","data":b64(b"pixels")}}});
+        let click = json!({"id":1,"method":"click","stopGeneration":0,"params":{"app":"Fixture","session":"s","windowId":7,"x":1,"y":1}});
+        let clicked = json!({"id":1,"ok":true,"result":{"snapshot":{"window":{"id":7}},"action":{"targetWindowId":7}}});
+        // The CLI's screenshot folder is a file, so saving fails; then a working one.
+        let broken = screenshot_home("ack-broken");
+        fs::write(&broken, b"not a folder").unwrap();
+        let working = screenshot_home("ack-working");
+        for (home, kept) in [(broken.clone(), false), (working.clone(), true)] {
+            let (relay_end, mut cli_end) = UnixStream::pair().unwrap();
+            let cli = std::thread::spawn(move || {
+                let mut line = String::new();
+                BufReader::new(&cli_end).read_line(&mut line).unwrap();
+                let mut response: Value = serde_json::from_str(&line).unwrap();
+                let handled = persist_screenshot_in(&mut response, &home);
+                confirm(&mut cli_end, handled);
+                response
+            });
+            relay.handle_then(read.clone(), |_| Ok(seen.clone()), |result, confirm| deliver(&relay_end, result, confirm)).unwrap();
+            let response = cli.join().unwrap();
+            assert_eq!(response["result"]["screenshotStatus"]["state"] == "failed", !kept, "{response}");
+            relay.handle(click.clone(), |_| Ok(clicked.clone())).unwrap();
+        }
+        let day = fs::read_dir(records.join("actions")).unwrap().flatten().find(|e| e.path().extension().is_some_and(|x| x == "jsonl")).unwrap();
+        let lines: Vec<Value> = fs::read_to_string(day.path()).unwrap().lines().map(|l| serde_json::from_str(l).unwrap()).collect();
+        assert!(lines[0]["before"].is_null(), "the relay kept a screenshot the CLI could not save: {}", lines[0]);
+        assert!(lines[1]["before"].is_string(), "a saved screenshot is kept: {}", lines[1]);
+        // A CLI that never confirms (it moved on, or is an older one) counts as not delivered.
+        let (relay_end, cli_end) = UnixStream::pair().unwrap();
+        drop(cli_end);
+        assert!(!deliver(&relay_end, &Ok(seen.clone()), true));
+        for path in [&records, &working] { let _ = fs::remove_dir_all(path); }
+        let _ = fs::remove_file(&broken);
+    }
+
+    #[test]
+    fn a_screenshot_free_click_whose_output_failed_keeps_no_before_image() {
+        let records = screenshot_home("ack-before");
+        let mut relay = super::super::record::Relay::new(records.clone());
+        // A read the caller saved and printed: it would be the next click's before image.
+        let read = json!({"id":1,"method":"getAppState","stopGeneration":0,"params":{"app":"Fixture","session":"s","windowId":7}});
+        let seen = json!({"id":1,"ok":true,"result":{"snapshot":{"window":{"id":7}},"screenshot":{"format":"png","data":b64(b"pixels")}}});
+        let (relay_end, mut cli_end) = UnixStream::pair().unwrap();
+        let cli = std::thread::spawn(move || { let mut line = String::new(); BufReader::new(&cli_end).read_line(&mut line).unwrap(); confirm(&mut cli_end, true); });
+        relay.handle_then(read, |_| Ok(seen.clone()), |result, confirm| deliver(&relay_end, result, confirm)).unwrap();
+        cli.join().unwrap();
+        // `click --no-screenshot`; the CLI could not print it (stdout closed), so it answers failed.
+        let click = json!({"id":1,"method":"click","stopGeneration":0,"params":{"app":"Fixture","session":"s","windowId":7,"x":1,"y":1,"noScreenshot":true}});
+        let clicked = json!({"id":1,"ok":true,"result":{"snapshot":{"window":{"id":7}},"action":{"targetWindowId":7}}});
+        let (relay_end, mut cli_end) = UnixStream::pair().unwrap();
+        let cli = std::thread::spawn(move || {
+            let mut line = String::new();
+            BufReader::new(&cli_end).read_line(&mut line).unwrap();
+            let mut response: Value = serde_json::from_str(&line).unwrap();
+            let (mut stdout, reader) = UnixStream::pair().unwrap();
+            drop(reader);
+            let printed = serde_json::to_string_pretty(&response).ok().and_then(|text| writeln!(stdout, "{text}").ok());
+            response["printed"] = json!(printed.is_some());
+            confirm(&mut cli_end, printed.is_some());
+            response
+        });
+        relay.handle_then(click.clone(), |_| Ok(clicked.clone()), |result, confirm| deliver(&relay_end, result, confirm)).unwrap();
+        assert_eq!(cli.join().unwrap()["printed"], false);
+        let day = fs::read_dir(records.join("actions")).unwrap().flatten().find(|e| e.path().extension().is_some_and(|x| x == "jsonl")).unwrap();
+        let lines: Vec<Value> = fs::read_to_string(day.path()).unwrap().lines().map(|l| serde_json::from_str(l).unwrap()).collect();
+        assert_eq!(lines.len(), 1);
+        assert!(lines[0]["before"].is_null(), "the relay kept a before image for a click the caller never got: {}", lines[0]);
+        // A response with nothing to keep (a read without a screenshot) does not wait for the CLI.
+        let (relay_end, cli_end) = UnixStream::pair().unwrap();
+        drop(cli_end);
+        let plain = json!({"id":1,"method":"listApps","stopGeneration":0,"params":{}});
+        let started = Instant::now();
+        relay.handle_then(plain, |_| Ok(json!({"id":1,"ok":true,"result":{"apps":[]}})), |result, confirm| {
+            assert!(!confirm);
+            deliver(&relay_end, result, confirm) || true
+        }).unwrap();
+        assert!(started.elapsed() < ACK_TIMEOUT);
+        let _ = fs::remove_dir_all(&records);
     }
 
     #[test]

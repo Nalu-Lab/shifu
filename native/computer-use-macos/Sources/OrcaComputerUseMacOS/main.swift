@@ -8,7 +8,7 @@ import OrcaComputerUseMacOSCore
 import ScreenCaptureKit
 
 private let providerName = "shifu-computer-use-macos"
-private let providerVersion = "1.0.0"
+private let providerVersion = "1.1.0"
 private let providerProtocolVersion = 1
 
 struct Request: Decodable {
@@ -75,6 +75,13 @@ enum ProviderError: Error {
             return message
         }
     }
+}
+
+/// A coded error that carries extra fields for the caller, such as `effect` on a drag stopped short.
+struct DetailedProviderError: Error {
+    let code: String
+    let message: String
+    let details: [String: String]
 }
 
 struct AppDescriptor {
@@ -168,6 +175,18 @@ struct Snapshot {
     let maxDepthReached: Bool
     /// Observable windows of the app (on-screen menus and sheets included).
     let appWindowIds: [CGWindowID]
+    /// The capture ID of this snapshot's screenshot, when one was delivered.
+    var captureId: String? = nil
+    /// On-screen windows, front to back, when this snapshot was read. Nil when the window server did not answer.
+    var stack: [CaptureWindow]? = nil
+    /// The caller's operation context, so a delivered snapshot is remembered for that caller only.
+    var namespace: String = ""
+    /// Read inside a --wait-for loop, where the caller keeps only the last response: never a delivered baseline.
+    var mayDiscard = false
+    /// The window (its sheets included, as far as the tree was read) has a password field: a sign-in form.
+    var holdsSecureField = false
+    /// The observed window itself, for the sign-in check before input.
+    var windowElement: AXUIElement?
 
     func showsSameState(as other: Snapshot) -> Bool {
         treeText == other.treeText && windowBounds == other.windowBounds && windowVisibility == other.windowVisibility
@@ -196,7 +215,11 @@ struct Snapshot {
             nextFreshElementIndex: nextFreshElementIndex,
             truncated: truncated,
             maxDepthReached: maxDepthReached,
-            appWindowIds: appWindowIds
+            appWindowIds: appWindowIds,
+            stack: stack,
+            namespace: namespace,
+            holdsSecureField: holdsSecureField,
+            windowElement: windowElement
         )
     }
 }
@@ -235,7 +258,18 @@ private struct CachedSnapshotEntry {
 
 final class Provider {
     private var snapshots: [String: Snapshot] = [:]
+    /// The fresh tree the current action is delivered on (`currentSnapshot`), for the recorded point.
+    private var deliverySnapshot: Snapshot?
+    /// Where the current drag releases the button, as `drag` resolved it, for the agent cursor.
+    private var dropPoint: CGPoint?
     private var snapshotEntries: [CachedSnapshotEntry] = []
+    private var captures = CaptureStore()
+    /// The stacking order of the last snapshot each caller was shown, per window. Silent refreshes before an action
+    /// never land here, so a refused action cannot acknowledge a screen the caller did not see.
+    private var delivered = DeliveredBaselines()
+    private let disclosure = DisclosurePolicy(ownPid: getpid(), ownBundleId: Bundle.main.bundleIdentifier)
+    /// The apps the current request may reach (`grantScope`, set by the relay after checking the caller's grant).
+    private var grantScope: GrantScope?
 
     init() {
         // Why: the system-wide element sets the wait for every AX call in this process, so a hung app costs one bounded timeout whatever the macOS default.
@@ -243,6 +277,19 @@ final class Provider {
     }
 
     func handle(method: String, params: [String: JSONValue]) throws -> Any {
+        // Every request but the handshake comes with the apps its caller's grant covers; one without did not pass a
+        // relay that checks grants. Apps outside the scope are refused where they are resolved (`resolveApp`), left
+        // out of lists, and kept out of display captures.
+        // The handshake carries no grant: it answers with fixed capabilities before any parameter is looked at, so
+        // it cannot be used to find out whether an app runs.
+        if method == "handshake" { return providerHandshake() }
+        grantScope = try parseGrantScope(params["grantScope"])
+        defer { grantScope = nil }
+        if grantScope == nil {
+            throw ProviderError.coded(GrantScope.missingCode, "this request carries no grant scope: it did not pass a current Shifu relay; run shifu computer stop, then try again")
+        }
+        // The named app first, before anything is read or sent.
+        if let query = params["app"]?.string, !query.isEmpty { _ = try resolveApp(query) }
         if let mode = params["backgroundOnly"] {
             guard let enabled = mode.bool else {
                 throw ProviderError.coded("invalid_argument", "backgroundOnly must be a boolean")
@@ -260,49 +307,95 @@ final class Provider {
                 }
             }
         }
+        // Input only arrives through a relay that checked the stop switch and records it (it sets relayChecked);
+        // an older relay passes requests on unchecked, so they are refused here.
+        if AppProtection.isInput(method: method, restoreWindow: params["restoreWindow"]?.bool == true,
+                                 briefForeground: params["briefForeground"]?.bool == true),
+           params["relayChecked"]?.bool != true {
+            throw ProviderError.coded("feature_unsupported", "this request did not pass a current Shifu relay (stop switch and action record); run shifu computer stop, then try again")
+        }
+        try rejectProtectedInput(method: method, params: params)
+        // The CLI waited for the person to stop typing in the target app before sending (`typingState`). If they
+        // started again since, the action is refused here, not delayed: nothing is resolved or sent yet.
+        if AppProtection.inputMethods.contains(method), let query = params["app"]?.string, !query.isEmpty, let app = try? resolveApp(query) {
+            try refuseIfPersonTyping(pid: app.pid)
+        }
         // Why: a foreground request borrows the person's desktop; hand back the frontmost app, its focused
         // window and the pointer afterwards, even when the action fails. Multi-step flows may keep the target
         // in front with keepForeground (the pointer is still restored).
         let borrowsForeground = params["restoreWindow"]?.bool == true || params["briefForeground"]?.bool == true
         guard borrowsForeground else { return try dispatch(method: method, params: params) }
-        let scope = ForegroundRestoreScope.capture()
+        // Armed at the first foreground side effect, not here: a request refused or stopped before it touches nothing.
+        let arming = ForegroundRestoreArming { ForegroundRestoreScope.capture() }
+        activeForegroundRestore = arming
+        defer { activeForegroundRestore = nil }
         let keep = params["keepForeground"]?.bool == true && params["briefForeground"]?.bool != true
         let result: Any
         do {
             result = try dispatch(method: method, params: params)
         } catch {
-            _ = scope.restore(keepForeground: keep)
+            _ = arming.finish { $0.restore(keepForeground: keep) }
             throw error
         }
-        let report = scope.restore(keepForeground: keep)
+        var report = arming.finish { $0.restore(keepForeground: keep) } ?? ["app": "untouched", "pointer": "unchanged"]
+        // The app put back in front is named only when it is in the grant and may be disclosed (it is still restored).
+        if let pid = report["appPid"] as? Int {
+            let app = NSRunningApplication(processIdentifier: pid_t(pid))
+            if app == nil || !inGrant(app?.bundleIdentifier) || disclosure.excludes(.init(pid: pid_t(pid), bundleId: app?.bundleIdentifier)) {
+                report.removeValue(forKey: "appPid")
+            }
+        }
         guard var dictionary = result as? [String: Any] else { return result }
         dictionary["foregroundRestore"] = report
         return dictionary
+    }
+
+    /// `{"bundleIds": [...]}` as the relay writes it; anything else is refused rather than read as no limit.
+    private func parseGrantScope(_ value: JSONValue?) throws -> GrantScope? {
+        guard let value else { return nil }
+        guard case let .object(object) = value, case let .array(items)? = object["bundleIds"] else {
+            throw ProviderError.coded("invalid_argument", "grantScope must be an object with bundleIds")
+        }
+        let ids = items.compactMap(\.string)
+        guard ids.count == items.count else { throw ProviderError.coded("invalid_argument", "grantScope.bundleIds must be strings") }
+        return GrantScope(bundleIds: ids)
     }
 
     private func dispatch(method: String, params: [String: JSONValue]) throws -> Any {
         switch method {
         case "handshake":
             return providerHandshake()
+        case "typingState":
+            // Read-only, for the CLI's wait before it sends an action: resolves the app, nothing else.
+            let app = try resolveApp(try requiredString(params, "app"))
+            let decision = typingDecision(pid: app.pid)
+            var state: [String: Any] = ["pid": Int(app.pid), "typing": decision != .proceed, "typingWindowSeconds": TypingPause.windowSeconds]
+            if case let .personTyping(seconds) = decision { state["secondsSinceKey"] = jsonNullable(seconds) }
+            return state
         case "listApps":
-            return ["apps": listApps().map(renderListedApp)]
+            // Apps whose windows may not be read are not listed either, nor apps outside the grant.
+            return ["apps": listApps().filter { AppProtection.classify(bundleId: $0.bundleId)?.refusesReads != true && inGrant($0.bundleId) }.map(renderListedApp)]
         case "listWindows":
             return try listWindows(params: params)
         case "getAppState":
             if params["briefForeground"]?.bool == true {
                 var foregroundParams = params
                 foregroundParams["restoreWindow"] = .bool(true)
-                return try renderSnapshot(observe(params: foregroundParams), includeEnabledElements: params["includeEnabledElements"]?.bool == true)
+                return try renderSnapshot(observe(params: foregroundParams), includeEnabledElements: params["includeEnabledElements"]?.bool == true, elementFrames: params["elementFrames"]?.bool == true)
             }
-            return try renderSnapshot(observe(params: params), includeEnabledElements: params["includeEnabledElements"]?.bool == true)
+            return try renderSnapshot(observe(params: params), includeEnabledElements: params["includeEnabledElements"]?.bool == true, elementFrames: params["elementFrames"]?.bool == true)
+        case "getDesktopState":
+            return try desktopState(params: params)
+        case "zoom":
+            return try zoom(params: params)
         case "click":
-            return try actionResult(params: params) { try click(params: params) }
+            return try actionResult(params: params, cursor: .elementOrPoint, burst: true) { try click(params: params) }
         case "performSecondaryAction":
-            return try actionResult(params: params) { try performSecondaryAction(params: params) }
+            return try actionResult(params: params, cursor: .element) { try performSecondaryAction(params: params) }
         case "setValue":
-            return try actionResult(params: params) { try setValue(params: params) }
+            return try actionResult(params: params, cursor: .element) { try setValue(params: params) }
         case "typeText":
-            return try actionResult(params: params) { try typeText(params: params) }
+            return try actionResult(params: params, cursor: .element) { try typeText(params: params) }
         case "pressKey":
             return try actionResult(params: params) { try pressKey(params: params) }
         case "hotkey":
@@ -310,17 +403,42 @@ final class Provider {
         case "pasteText":
             return try actionResult(params: params) { try pasteText(params: params) }
         case "scroll":
-            return try actionResult(params: params) { try scroll(params: params) }
+            return try actionResult(params: params, cursor: .elementOrPoint) { try scroll(params: params) }
         case "drag":
-            return try actionResult(params: params) { try drag(params: params) }
+            return try actionResult(params: params, cursor: .drop) { try drag(params: params) }
         default:
             throw ProviderError.coded("invalid_argument", "unknown method '\(method)'")
         }
     }
 
-    private func actionResult(params: [String: JSONValue], action runAction: () throws -> [String: Any]) throws -> [String: Any] {
-        let visibleBefore = try cachedSnapshot(params: params)
+    /// `cursor`: which of the action's arguments the agent cursor (when on) marks, the ones the action itself uses;
+    /// nil for an action with no point (keys, paste). `burst`: a spark burst too (a click), not only the ring.
+    private func actionResult(params: [String: JSONValue], cursor: CursorTarget? = nil, burst: Bool = false, action runAction: () throws -> [String: Any]) throws -> [String: Any] {
+        let selectorBefore = try cachedSnapshot(params: params)
+        // The snapshot the caller saw, for the reply's tree diff: with snapshotId, the one it named (looked up
+        // before the action replaces it); otherwise the selector's entry, as before.
+        let requestedSnapshotId = params["snapshotId"]?.string
+        let visibleBefore = SnapshotBinding.diffBaseline(
+            requested: requestedSnapshotId, selectorEntry: selectorBefore,
+            bound: requestedSnapshotId.flatMap { sessionSnapshot(id: $0, namespace: snapshotNamespace(params)) }, id: { $0.id }
+        )
+        var target = describeTarget(params: params, snapshot: visibleBefore)
+        deliverySnapshot = nil
+        dropPoint = nil
+        // The agent cursor leaves the screen before any input is aimed, and comes back where this input landed.
+        agentCursor.inputWillStart()
         var action = try runAction()
+        // The point is where the input went: from the fresh tree the action was delivered on, not the agent's last read
+        // (the window can have moved in between).
+        if let delivery = deliverySnapshot {
+            target["point"] = targetPoint(params: params, snapshot: delivery)
+        }
+        // Only for a window on screen: an action on a minimized window or one on another Space has nothing to point
+        // at on the desktop the person is looking at.
+        if let cursor, let snapshot = deliverySnapshot ?? visibleBefore, snapshot.windowVisibility == .onScreen {
+            agentCursor.actionLanded(at: cursorPoint(cursor, params: params, snapshot: snapshot), click: burst, controlPath: controlPath(params))
+        }
+        if !target.isEmpty { action["target"] = target }
         // Observe the window that actually received input, even if the action reordered windows.
         // Also avoid reopening/raising the app and cancelling an inline editor.
         let targetWindowId = action["targetWindowId"] as? Int
@@ -358,19 +476,72 @@ final class Provider {
         }
     }
 
+    /// The element (as the caller last saw it) or point an action is aimed at, for the action record and the agent
+    /// cursor. A text-entry element is named by its role only.
+    private func describeTarget(params: [String: JSONValue], snapshot: Snapshot?) -> [String: Any] {
+        guard let snapshot else { return [:] }
+        var target: [String: Any] = [:]
+        let index = ((try? optionalInteger(params, "elementIndex")) ?? nil) ?? ((try? optionalInteger(params, "fromElementIndex")) ?? nil)
+        if let index, let record = snapshot.elements[index] {
+            let role = stringAttribute(record.element, kAXRoleAttribute as String)
+            let subrole = stringAttribute(record.element, kAXSubroleAttribute as String)
+            target["elementIndex"] = index
+            target["role"] = jsonNullable(role)
+            target["name"] = jsonNullable(ActionTarget.name(
+                role: role, subrole: subrole,
+                title: stringAttribute(record.element, kAXTitleAttribute as String),
+                label: stringAttribute(record.element, kAXDescriptionAttribute as String)
+            ))
+        }
+        target["point"] = targetPoint(params: params, snapshot: snapshot)
+        return target
+    }
+
+    /// The screen point the input aims at, in `snapshot`'s geometry; nil (no point) when there is none.
+    private func targetPoint(params: [String: JSONValue], snapshot: Snapshot) -> [String: Any]? {
+        var point: CGPoint?
+        let index = ((try? optionalInteger(params, "elementIndex")) ?? nil) ?? ((try? optionalInteger(params, "fromElementIndex")) ?? nil)
+        if let index {
+            point = snapshot.elements[index].flatMap { center($0.localFrame, in: snapshot.windowBounds) }
+        } else if let coordinates = try? coordinatePoint(params: params, xKey: "x", yKey: "y", snapshot: snapshot) {
+            point = coordinates
+        } else if let coordinates = try? coordinatePoint(params: params, xKey: "fromX", yKey: "fromY", snapshot: snapshot) {
+            point = coordinates
+        }
+        guard let point else { return nil }
+        return [
+            "x": Double(point.x), "y": Double(point.y),
+            "display": jsonNullable(screenIndex(for: CGRect(origin: point, size: CGSize(width: 1, height: 1)))),
+        ]
+    }
+
+    /// Where the agent cursor marks the action, from the arguments the action itself uses (the element before the
+    /// point, as click and scroll resolve them); for a drag, the drop point `drag` resolved (the record keeps its
+    /// start). Arguments an action ignores never move it.
+    private func cursorPoint(_ target: CursorTarget, params: [String: JSONValue], snapshot: Snapshot) -> CGPoint? {
+        if target == .drop { return dropPoint }
+        let (xKey, yKey): (String?, String?) = target == .elementOrPoint ? ("x", "y") : (nil, nil)
+        if let index = (try? optionalInteger(params, "elementIndex")) ?? nil {
+            return snapshot.elements[index].flatMap { center($0.localFrame, in: snapshot.windowBounds) }
+        }
+        guard let xKey, let yKey else { return nil }
+        return try? coordinatePoint(params: params, xKey: xKey, yKey: yKey, snapshot: snapshot)
+    }
+
     private func observeActionResult(action: inout [String: Any], before: Snapshot?, diffBaseline: Snapshot?, params observationParams: [String: JSONValue]) throws -> [String: Any] {
         let includeEnabled = observationParams["includeEnabledElements"]?.bool == true
+        let frames = observationParams["elementFrames"]?.bool == true
         do {
             let after = try observe(params: observationParams)
             guard let before, after.showsSameState(as: before) else {
-                return renderActionResult(action: action, snapshot: after, baseline: diffBaseline, includeEnabledElements: includeEnabled)
+                return renderActionResult(action: action, snapshot: after, baseline: diffBaseline, includeEnabledElements: includeEnabled, elementFrames: frames)
             }
             if let changed = try observeLateChange(before: before, params: observationParams) {
-                return renderActionResult(action: action, snapshot: changed, baseline: diffBaseline, includeEnabledElements: includeEnabled)
+                return renderActionResult(action: action, snapshot: changed, baseline: diffBaseline, includeEnabledElements: includeEnabled, elementFrames: frames)
             }
             // Why: an AX call can succeed and do nothing, as AXPress does on many web controls (#31758).
             action["verification"] = unverifiedAction(reason: "suspected_noop")
-            return renderActionResult(action: action, snapshot: after, baseline: diffBaseline, includeEnabledElements: includeEnabled)
+            return renderActionResult(action: action, snapshot: after, baseline: diffBaseline, includeEnabledElements: includeEnabled, elementFrames: frames)
         } catch let error as ProviderError where (error.code == "window_not_found" || error.code == "window_stale") && hasRequestedWindowSelector(observationParams) {
             var fallbackParams = observationParams
             fallbackParams.removeValue(forKey: "windowId")
@@ -378,7 +549,7 @@ final class Provider {
             if action["verification"] == nil {
                 action["verification"] = ["state": "unverified", "reason": "window_changed"]
             }
-            return try renderActionResult(action: action, snapshot: observe(params: fallbackParams), baseline: nil, includeEnabledElements: includeEnabled)
+            return try renderActionResult(action: action, snapshot: observe(params: fallbackParams), baseline: nil, includeEnabledElements: includeEnabled, elementFrames: frames)
         }
     }
 
@@ -390,9 +561,9 @@ final class Provider {
         let deadline = Date().addingTimeInterval(1)
         while Date() < deadline {
             Thread.sleep(forTimeInterval: 0.2)
-            let polled = try observe(params: quietParams)
+            // Polls are not cached: the snapshot reported to the caller must stay the one its indexes bind to.
+            let polled = try observe(params: quietParams, remember: false)
             if !polled.showsSameState(as: before) {
-                if params["noScreenshot"]?.bool == true { return polled }
                 return try observe(params: settleParams)
             }
         }
@@ -402,6 +573,7 @@ final class Provider {
     private func observe(
         params: [String: JSONValue],
         expectedIndexedWindow: Snapshot? = nil,
+        remember: Bool = true,
         validate: (Snapshot) throws -> Void = { _ in }
     ) throws -> Snapshot {
         let shotOptions = try screenshotOptions(params)
@@ -435,7 +607,7 @@ final class Provider {
             includeScreenshot: params["noScreenshot"]?.bool != true,
             screenshotOptions: shotOptions,
             windowId: windowId,
-            restoreWindow: params["restoreWindow"]?.bool == true,
+            namespace: namespace,
             previousSnapshot: { [snapshots] resolvedWindowId in
                 // Why: indexes carry over from this caller's own last view of exactly this window.
                 snapshots[namespacedSnapshotKey(namespace, snapshotCanonicalWindowIdKey(resolvedWindowId))]
@@ -445,15 +617,18 @@ final class Provider {
         try validate(snapshot)
         // The CLI may show only matching lines; that view cannot seed a later delta.
         snapshot.allowsTreeDiffBaseline = params["treeViewFiltered"]?.bool != true
+        snapshot.mayDiscard = params["mayDiscard"]?.bool == true
         // Why: cached snapshots only validate element identity for follow-up
         // actions; retaining MB-scale screenshot base64 in the long-lived agent grows memory.
-        rememberSnapshot(
-            query: query,
-            app: app,
-            snapshot: snapshot.withoutScreenshotPayload(),
-            params: params,
-            windowIndex: windowIndex
-        )
+        if remember {
+            rememberSnapshot(
+                query: query,
+                app: app,
+                snapshot: snapshot.withoutScreenshotPayload(),
+                params: params,
+                windowIndex: windowIndex
+            )
+        }
         return snapshot
     }
 
@@ -525,20 +700,60 @@ final class Provider {
         }
     }
 
-    private func currentSnapshot(params: [String: JSONValue]) throws -> Snapshot {
+    /// A snapshot cached in this caller's session, by its ID.
+    private func sessionSnapshot(id: String, namespace: String) -> Snapshot? {
+        let prefix = namespacedSnapshotKey(namespace, "")
+        return snapshots.first { $0.key.hasPrefix(prefix) && $0.value.id == id }?.value
+    }
+
+    /// The fresh tree an input `method` acts on. A window that holds a password field (a sign-in or authentication
+    /// form, or a sheet asking for one) takes no input on any control.
+    private func currentSnapshot(params: [String: JSONValue], method: String) throws -> Snapshot {
         pruneSnapshotCache()
         let cached = try cachedSnapshot(params: params)
         // Why: cached AX frames can be stale after a window move or resize, and
         // stale geometry can turn an intended action into a misclick.
         let readParams = params.merging(["noScreenshot": .bool(true)]) { _, replacement in replacement }
-        return try observe(params: readParams, expectedIndexedWindow: cached) { snapshot in
+        // Not cached yet: a typing refusal below leaves the window's latest snapshot as the caller saw it (it is told
+        // to observe again). Any other outcome caches it, as before.
+        let snapshot = try observe(params: readParams, expectedIndexedWindow: cached, remember: false) { snapshot in
             try validateRequestedElements(cached: cached, current: snapshot, params: params)
+            // The tree read takes time: the person may have started typing in the target meanwhile. Checked again
+            // here, after the target is known (and after a --restore-window raise, whose refusal hands the desktop
+            // back as any failed foreground request does) and before the action's first event or write.
+            if AppProtection.inputMethods.contains(method) { try refuseIfPersonTyping(pid: snapshot.app.pid) }
         }
+        let remember = { [self] in
+            rememberSnapshot(query: try requiredString(readParams, "app"), app: snapshot.app, snapshot: snapshot.withoutScreenshotPayload(),
+                             params: readParams, windowIndex: try requestedWindowIndex(readParams))
+        }
+        do {
+            // The rendered tree stops at 1,200 elements and shows only visible rows; the check reads the whole window
+            // and its attached sheets, and a window it cannot read to the end counts as one that may hold a password field.
+            let scan: SecureFieldScan.Outcome = snapshot.holdsSecureField ? .secureField : snapshot.windowElement.map(secureFieldScan) ?? .incomplete
+            do {
+                try SecureInputPolicy.validateWindow(method: method, scan: scan)
+            } catch let refusal as SecureInputPolicy.UncheckedWindow {
+                throw ProviderError.coded(SecureInputPolicy.UncheckedWindow.code, refusal.description)
+            } catch {
+                throw ProviderError.coded(SecureInputPolicy.SignInRefusal.code, SecureInputPolicy.SignInRefusal.message)
+            }
+            // Once more after the whole-window scan, right before dispatch: a key pressed during the scan counts.
+            if AppProtection.inputMethods.contains(method) { try refuseIfPersonTyping(pid: snapshot.app.pid) }
+        } catch let typing as DetailedProviderError where typing.code == TypingPause.code {
+            throw typing
+        } catch {
+            try remember()
+            throw error
+        }
+        try remember()
+        deliverySnapshot = snapshot
+        return snapshot
     }
 
-    private func currentKeyboardSnapshot(params: [String: JSONValue]) throws -> Snapshot {
+    private func currentKeyboardSnapshot(params: [String: JSONValue], method: String) throws -> Snapshot {
         // Why: keyboard actions need fresh focused-element state, never pixels.
-        let snapshot = try currentSnapshot(params: params)
+        let snapshot = try currentSnapshot(params: params, method: method)
         try requireOnScreenWindow(snapshot)
         return snapshot
     }
@@ -579,12 +794,20 @@ final class Provider {
             (isExplicitSnapshotNamespace(namespace) ? nil : snapshots[key])
     }
 
-    private func validateRequestedElements(cached: Snapshot?, current: Snapshot, params: [String: JSONValue]) throws {
+    private func validateRequestedElements(cached selectorEntry: Snapshot?, current: Snapshot, params: [String: JSONValue]) throws {
         let requestedIndexes = try ["elementIndex", "fromElementIndex", "toElementIndex"].compactMap { key -> Int? in
             guard params[key]?.number != nil else { return nil }
             return try optionalInteger(params, key)
         }
         guard !requestedIndexes.isEmpty else { return }
+        // The selector (app, window ID or window index) has already resolved to `current`'s window: bind to that
+        // window's own latest snapshot in this session, whichever selector stored it.
+        let windowEntry = snapshots[namespacedSnapshotKey(snapshotNamespace(params), snapshotCanonicalWindowIdKey(current.windowId))]
+        let cached: Snapshot?
+        switch SnapshotBinding.baseline(requested: params["snapshotId"]?.string, selectorEntry: selectorEntry, windowEntry: windowEntry, id: { $0.id }) {
+        case .use(let baseline): cached = baseline
+        case .refuse(let message): throw ProviderError.coded("observe_first", message)
+        }
         guard let cached else {
             throw ProviderError.coded("element_not_found", "element indexes require a fresh get-app-state snapshot for this app/window")
         }
@@ -645,6 +868,15 @@ final class Provider {
             "providerVersion": providerVersion,
             "protocolVersion": providerProtocolVersion,
             "supports": [
+                // Refuses protected apps and password fields, stops multi-step input between steps (stopControl), and
+                // keeps every request inside the caller's grant (grantScope).
+                "safety": [
+                    "protectedApps": true,
+                    "secureFields": true,
+                    "stopBetweenSteps": true,
+                    "typingPause": true,
+                    "grantScope": true,
+                ],
                 "apps": [
                     "list": true,
                     "bundleIds": true,
@@ -664,6 +896,12 @@ final class Provider {
                     "enabledElements": true,
                     "annotatedScreenshot": false,
                     "elementFrames": true,
+                    "screenshotPixelFrames": true,
+                    "desktopState": true,
+                    // Only the granted apps' windows, include-only (grantScope).
+                    "displayScreenshot": true,
+                    "zoom": true,
+                    "captureIds": true,
                     "treeDiff": true,
                     "ocr": false,
                 ],
@@ -678,6 +916,12 @@ final class Provider {
                     "drag": true,
                     "setValue": true,
                     "performAction": true,
+                    // Coordinate click, scroll and drag check a screenshot's capture ID before dispatch.
+                    "captureId": true,
+                    // action.targetWindowId is always the window that received the input, never the read-back's.
+                    "dispatchTargetWindowId": true,
+                    // snapshotId binds element indexes to the snapshot the caller read them from.
+                    "snapshotBinding": true,
                 ],
                 "surfaces": [
                     "menus": false,
@@ -696,7 +940,24 @@ final class Provider {
         ]
     }
 
+    /// Whether an app is inside the current request's grant (always, for the handshake, which has none).
+    private func inGrant(_ bundleId: String?) -> Bool {
+        grantScope.map { $0.contains(bundleId: bundleId) } ?? true
+    }
+
+    /// The app a request names, refused when it is protected or outside the caller's grant.
     private func resolveApp(_ query: String) throws -> AppDescriptor {
+        guard let scope = grantScope else { return try resolveAnyApp(query) }
+        switch scope.resolve(query, bundleId: { $0.bundleId }, using: { try resolveAnyApp(query) }) {
+        case .app(let app): return app
+        case .failed(let error): throw error
+        case .outside:
+            // Only the caller's own words: whether such an app runs, or which one a pid is, stays unsaid.
+            throw ProviderError.coded(GrantScope.outsideCode, "app '\(query)' is not a running app of this conversation's grant; stay within the granted apps (name them by bundle id), or ask again with shifu computer request --app <bundle id> (the person sees it)")
+        }
+    }
+
+    private func resolveAnyApp(_ query: String) throws -> AppDescriptor {
         let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else {
             throw ProviderError.coded("invalid_argument", "app query must not be empty")
@@ -708,8 +969,12 @@ final class Provider {
             }
             throw ProviderError.coded("app_not_found", "app '\(trimmed)' not found")
         }
-        if blockedBundleIds.contains(trimmed) {
+        if DisclosurePolicy.isBlocked(bundleId: trimmed) {
             throw ProviderError.coded("app_blocked", "app '\(trimmed)' is blocked for safety")
+        }
+        if let protection = AppProtection.classify(bundleId: trimmed), protection.refusesReads,
+           let refusal = protection.refusal(method: "getAppState") {
+            throw ProviderError.coded(refusal.code, "app '\(trimmed)': \(refusal.message)")
         }
         if let app = listApps().first(where: { matches($0, query: trimmed) }) {
             try rejectBlockedApp(app)
@@ -719,9 +984,34 @@ final class Provider {
     }
 
     private func rejectBlockedApp(_ app: AppDescriptor) throws {
-        if let bundle = app.bundleId, blockedBundleIds.contains(bundle) {
+        if let bundle = app.bundleId, DisclosurePolicy.isBlocked(bundleId: bundle) {
             throw ProviderError.coded("app_blocked", "app '\(bundle)' is blocked for safety")
         }
+        if let bundle = app.bundleId, let protection = AppProtection.classify(bundleId: bundle), protection.refusesReads,
+           let refusal = protection.refusal(method: "getAppState") {
+            throw ProviderError.coded(refusal.code, "app '\(bundle)': \(refusal.message)")
+        }
+    }
+
+    /// Input (or bringing a window forward) for a protected app is refused before anything is sent; so is foreground
+    /// input while a password or consent prompt is on screen, since synthetic keys and clicks at the HID level could
+    /// land in it.
+    private func rejectProtectedInput(method: String, params: [String: JSONValue]) throws {
+        let restoreWindow = params["restoreWindow"]?.bool == true
+        let briefForeground = params["briefForeground"]?.bool == true
+        guard AppProtection.isInput(method: method, restoreWindow: restoreWindow, briefForeground: briefForeground),
+              let query = params["app"]?.string, !query.isEmpty else { return }
+        let app = try resolveApp(query)
+        if let refusal = AppProtection.classify(bundleId: app.bundleId)?.refusal(method: method, restoreWindow: restoreWindow, briefForeground: briefForeground) {
+            throw ProviderError.coded(refusal.code, refusal.message)
+        }
+        // A prompt whose owner has no bundle ID is known by its process name, as on-screen prompts are below.
+        for name in [app.name, app.app.localizedName, app.app.executableURL?.lastPathComponent]
+        where AppProtection.isPromptAgent(bundleId: nil, processName: name) {
+            throw ProviderError.coded("security_prompt_protected", "\(name ?? app.name) is a macOS password or consent prompt; agents do not give it input. Ask the person to answer it")
+        }
+        let foregroundInput = AppProtection.inputMethods.contains(method) && (restoreWindow || method == "pasteText")
+        if foregroundInput { try requireNoPromptOnScreen(during: "foreground input") }
     }
 
     private func listWindows(params: [String: JSONValue]) throws -> [String: Any] {
@@ -771,6 +1061,98 @@ final class Provider {
         return AppDescriptor(name: name, bundleId: app.bundleIdentifier, pid: pid, app: app)
     }
 
+    /// The window a read or action lands on: the requested one, else the app's focused input window, else its
+    /// focused window. Read-only: --restore-window raises the target once, in `observe`, before this runs.
+    private func selectWindow(
+        app: AppDescriptor,
+        appElement: AXUIElement,
+        inventory: [ObservableWindow],
+        windowId: CGWindowID?
+    ) throws -> (selected: ObservableWindow, focusedInputWindowId: CGWindowID?) {
+        let visible = inventory.filter { $0.visibility == .onScreen }
+        // AX can retain the editor briefly after Return has closed its native window.
+        let focusedInputWindowId = AccessibilityWindowIdentity.focusedInputWindowID(of: appElement)
+            .flatMap { id in visible.contains(where: { $0.candidate.windowId == id }) ? id : nil }
+        let selected: ObservableWindow?
+        if let target = windowId ?? focusedInputWindowId {
+            selected = inventory.first { $0.candidate.windowId == target }
+        } else if !visible.isEmpty {
+            let focused = try focusedWindow(appElement: appElement, app: app)
+            let focusedID = try? AccessibilityWindowIdentity.windowID(of: focused)
+            let title = stringAttribute(focused, kAXTitleAttribute as String) ?? app.name
+            selected = visible.first { $0.candidate.windowId == focusedID }
+                ?? visible.first { $0.candidate.title == title }
+                ?? visible.first
+        } else {
+            selected = inventory.first
+        }
+        guard let selected else {
+            throw ProviderError.coded("window_not_found", "no matching accessibility window for '\(app.name)'; list windows again or show the intended window")
+        }
+        return (selected, focusedInputWindowId)
+    }
+
+    /// The window an action's app and window selector resolve to right now, read without raising or activating
+    /// anything (no recovery), so it can be checked against a capture before --restore-window raises it.
+    private func unraisedWindowId(_ params: [String: JSONValue]) throws -> CGWindowID {
+        let app = try resolveApp(try requiredString(params, "app"))
+        let appElement = AXUIElementCreateApplication(app.pid)
+        let inventory = windowInventory(app: app, appElement: appElement)
+        if let windowId = try requestedWindowId(params) {
+            // Another app's window would pass the capture check and then bring this app forward.
+            guard inventory.contains(where: { $0.candidate.windowId == windowId }) else {
+                throw ProviderError.coded("stale_capture", "window \(windowId) is not a window of \(app.name); nothing was raised or sent. Observe again and use the new captureId")
+            }
+            return windowId
+        }
+        if let windowIndex = try requestedWindowIndex(params) {
+            let windows = inventory.filter { $0.candidate.layer == 0 }
+            guard windows.indices.contains(windowIndex) else {
+                throw ProviderError.coded("window_not_found", "requested window index is not available")
+            }
+            return windows[windowIndex].candidate.windowId
+        }
+        return try selectWindow(app: app, appElement: appElement, inventory: inventory, windowId: nil)
+            .selected.candidate.windowId
+    }
+
+    /// The snapshot an action works on. With a capture ID (background only), the requested window is resolved, checked
+    /// against the capture, and only that window is then read. Without one, the stacking order before the single
+    /// --restore-window raise is kept for element pixel fallbacks.
+    /// The snapshot an action works on. With a capture ID (background only), the requested window is resolved,
+    /// checked against the capture, and only that window is then read; a target that closes at any point before that
+    /// read reads as a changed screen (`stale_capture`), since the ID is already spent.
+    private func actionSnapshot(_ capture: CaptureRecord?, params: [String: JSONValue], pointKeys: [(String, String)], method: String) throws -> Snapshot {
+        guard let capture else { return try currentSnapshot(params: params, method: method) }
+        func closedTargetIsStale<T>(_ body: () throws -> T) throws -> T {
+            do {
+                return try body()
+            } catch let error as ProviderError where CaptureTargetLoss.isClosedTarget(code: error.code) {
+                throw ProviderError.coded("stale_capture", "\(error.message); the capture no longer matches, so nothing was sent. Observe again and use the new captureId")
+            }
+        }
+        let target = try closedTargetIsStale { try unraisedWindowId(params) }
+        try precheckCapture(capture, target: target, params: params, pointKeys: pointKeys)
+        var pinned = params
+        pinned.removeValue(forKey: "windowIndex")
+        pinned["windowId"] = .number(Double(target))
+        return try closedTargetIsStale { try currentSnapshot(params: pinned, method: method) }
+    }
+
+    /// Decides an element-index action under --restore-window before anything is raised, from the caller's own
+    /// read (`ForegroundElementPrecheck`): an index that read does not hold, or one that would need pixels, is refused.
+    private func precheckForegroundElement(_ params: [String: JSONValue], accessibilityPossible: Bool, actions: [String]) throws {
+        guard isForegroundRequest(params), let index = try optionalInteger(params, "elementIndex") else { return }
+        pruneSnapshotCache()
+        let record = (try? cachedSnapshot(params: params))?.elements[index]
+        switch ForegroundElementPrecheck.decide(offersAction: record.map { offers($0, actions) }, accessibilityPossible: accessibilityPossible) {
+        case .proceed: return
+        case .elementNotFound:
+            throw ProviderError.coded("element_not_found", "element \(index) is not in this caller's last get-app-state of this window (never read, or expired); nothing was raised. Run get-app-state again and use a fresh element index")
+        case .needsBackground: throw pixelFallbackNeedsBackground()
+        }
+    }
+
     private func buildSnapshot(
         app: AppDescriptor,
         appElement: AXUIElement,
@@ -778,7 +1160,7 @@ final class Provider {
         includeScreenshot: Bool,
         screenshotOptions: ScreenshotOptions,
         windowId: CGWindowID?,
-        restoreWindow: Bool,
+        namespace: String,
         previousSnapshot: (CGWindowID) -> Snapshot?
     ) throws -> Snapshot {
         guard accessibilityTrustedSettled() else {
@@ -796,30 +1178,17 @@ final class Provider {
             throw AccessibilityMessaging.appNotResponding(app.name)
         }
         enableManualAccessibilityIfNeeded(appElement, app: app)
-        let visible = inventory.filter { $0.visibility == .onScreen }
-        // AX can retain the editor briefly after Return has closed its native window.
-        let focusedInputWindowId = AccessibilityWindowIdentity.focusedInputWindowID(of: appElement)
-            .flatMap { id in visible.contains(where: { $0.candidate.windowId == id }) ? id : nil }
-        let selected: ObservableWindow?
-        if let target = windowId ?? focusedInputWindowId {
-            selected = inventory.first { $0.candidate.windowId == target }
-        } else if !visible.isEmpty {
-            let focused = try focusedWindow(appElement: appElement, app: app, allowRecovery: restoreWindow)
-            let focusedID = try? AccessibilityWindowIdentity.windowID(of: focused)
-            let title = stringAttribute(focused, kAXTitleAttribute as String) ?? app.name
-            selected = visible.first { $0.candidate.windowId == focusedID }
-                ?? visible.first { $0.candidate.title == title }
-                ?? visible.first
-        } else {
-            selected = inventory.first
-        }
-        guard let selected else {
-            throw ProviderError.coded("window_not_found", "no matching accessibility window for '\(app.name)'; list windows again or show the intended window")
-        }
+        let (selected, focusedInputWindowId) = try selectWindow(
+            app: app, appElement: appElement, inventory: inventory, windowId: windowId
+        )
         guard let window = selected.element ?? matchingWindow(appElement: appElement, candidate: selected.candidate) else {
             throw ProviderError.coded("window_not_found", "could not match accessibility window to the requested window; list windows again and use the intended window ID")
         }
         let canCaptureScreenshot = includeScreenshot && selected.visibility == .onScreen && screenCaptureTrustedSettled()
+        // Read before the image, so a window that appears in between counts as new at the capture check.
+        let stack = onScreenCaptureWindows()
+        // The ID's lifetime starts here, before the image, not when the result is put together.
+        let takenAt = Date()
         let capture = WindowCapture(candidate: selected.candidate, captureImage: canCaptureScreenshot)
         let title = stringAttribute(window, kAXTitleAttribute as String) ?? capture.title ?? app.name
         let renderer = TreeRenderer(
@@ -864,11 +1233,18 @@ final class Provider {
             nextFreshElementIndex: indexes.nextFreshIndex,
             truncated: renderer.truncated,
             maxDepthReached: renderer.maxDepthReached,
-            appWindowIds: inventory.map(\.candidate.windowId).sorted()
+            appWindowIds: inventory.map(\.candidate.windowId).sorted(),
+            captureId: screenshot == nil || !CaptureCoverCheck.stack(stack, shows: capture.windowId, at: capture.bounds) ? nil
+                : registerCapture(namespace: namespace, takenAt: takenAt, windows: stack, subject: capture.windowId, region: capture.bounds),
+            stack: stack,
+            namespace: namespace,
+            holdsSecureField: renderer.holdsSecureField,
+            windowElement: window
         )
     }
 
-    private func renderSnapshot(_ snapshot: Snapshot, includeEnabledElements: Bool) -> [String: Any] {
+    private func renderSnapshot(_ snapshot: Snapshot, includeEnabledElements: Bool, elementFrames: Bool = false) -> [String: Any] {
+        rememberDelivered(snapshot)
         var screenshot: Any = NSNull()
         if let payload = snapshot.screenshot {
             screenshot = [
@@ -879,9 +1255,17 @@ final class Provider {
                 "scale": payload.scale,
                 "scaleX": snapshot.screenshotScale.width,
                 "scaleY": snapshot.screenshotScale.height,
+                "captureId": jsonNullable(snapshot.captureId),
             ]
         }
-        let frontmostAppPid = currentForegroundApplication()?.processIdentifier
+        let frontmost = currentForegroundApplication()
+        let frontmostAppPid = frontmost?.processIdentifier
+        // Which other app is in front is not said unless it is in the grant and may be disclosed: "other_app" is enough.
+        let shownFrontmostPid = frontmost.flatMap { app -> Int? in
+            app.processIdentifier == snapshot.app.pid
+                || (inGrant(app.bundleIdentifier) && !disclosure.excludes(.init(pid: app.processIdentifier, bundleId: app.bundleIdentifier)))
+                ? Int(app.processIdentifier) : nil
+        }
         let foregroundState: String
         if let frontmostAppPid = frontmostAppPid {
             foregroundState = frontmostAppPid == snapshot.app.pid ? "target_app" : "other_app"
@@ -899,7 +1283,7 @@ final class Provider {
             "foreground": [
                 "state": foregroundState,
                 "targetAppPid": Int(snapshot.app.pid),
-                "frontmostAppPid": jsonNullable(frontmostAppPid.map(Int.init)),
+                "frontmostAppPid": jsonNullable(shownFrontmostPid),
             ],
             "window": [
                 "id": Int(snapshot.windowId),
@@ -931,6 +1315,9 @@ final class Provider {
         if includeEnabledElements {
             rendered["enabledElementIndices"] = snapshot.elementOrder.filter { snapshot.elements[$0]?.enabled == true }
         }
+        if elementFrames {
+            rendered["elementFrames"] = renderElementFrames(snapshot)
+        }
         return [
             "snapshot": rendered,
             "screenshot": screenshot,
@@ -938,8 +1325,8 @@ final class Provider {
         ]
     }
 
-    private func renderActionResult(action: [String: Any], snapshot: Snapshot, baseline: Snapshot?, includeEnabledElements: Bool) -> [String: Any] {
-        var result = renderSnapshot(snapshot, includeEnabledElements: includeEnabledElements)
+    private func renderActionResult(action: [String: Any], snapshot: Snapshot, baseline: Snapshot?, includeEnabledElements: Bool, elementFrames: Bool = false) -> [String: Any] {
+        var result = renderSnapshot(snapshot, includeEnabledElements: includeEnabledElements, elementFrames: elementFrames)
         if let baseline, baseline.app.pid == snapshot.app.pid, baseline.windowId == snapshot.windowId,
            baseline.windowBounds == snapshot.windowBounds, baseline.appWindowIds == snapshot.appWindowIds,
            snapshot.elements.allSatisfy({ index, record in
@@ -953,14 +1340,13 @@ final class Provider {
             rendered["baselineSnapshotId"] = baseline.id
             result["snapshot"] = rendered
         }
-        var metadata = action
-        if metadata["targetWindowId"] == nil { metadata["targetWindowId"] = Int(snapshot.windowId) }
-        result["action"] = metadata
+        // No fallback to the read-back's window: targetWindowId names only the window that received the input.
+        result["action"] = action
         return result
     }
 
     private func click(params: [String: JSONValue]) throws -> [String: Any] {
-        let snapshot = try currentSnapshot(params: params)
+        try rejectCaptureIdWithElements(params, keys: ["elementIndex"])
         let button = try mouseButton(params["mouseButton"]?.string)
         let count = try positiveInteger(params["clickCount"]?.number, defaultValue: 1, name: "clickCount")
         guard count <= SyntheticMouseClickDelivery.maxClickCount else {
@@ -971,22 +1357,74 @@ final class Provider {
         }
         let modifiers = try KeyMap.parseModifiers(params["modifiers"]?.string)
         let foreground = isForegroundRequest(params)
-        if foreground {
-            recoverWindow(snapshot.app, windowId: snapshot.windowId, windowBounds: snapshot.windowBounds)
+        let accessibilityClick = modifiers.isEmpty && count <= 1 && button.hasAccessibilityAction
+        let clickActions = button == .right ? ["AXShowMenu"] : ["AXPress", "AXConfirm", "AXOpen"]
+        try precheckForegroundElement(params, accessibilityPossible: accessibilityClick, actions: clickActions)
+        let capture = try redeemCapture(params)
+        // The switch is read after the window scan, before the raise and before the click (and between the presses
+        // of a double or triple click).
+        let stop = stopSwitch(params)
+        let isStopped = { stop?.isStopped() ?? false }
+        do {
+            // One raise only, and no pixel fallback after it. The scan never raises (restoreWindow is set from
+            // GuardedClick's argument, always false); the raise comes after the checkpoint and the prompt check, and
+            // the same window is read again after it.
+            let scan = { (restore: Bool, pinned: Snapshot?) in
+                var read = params
+                read["restoreWindow"] = .bool(restore)
+                // The read after the raise is of the window the first read found (its process and ID): the raise
+                // reorders windows, so the caller's window index can name another one by then.
+                if let pinned {
+                    read.removeValue(forKey: "windowIndex")
+                    read["windowId"] = .number(Double(pinned.windowId))
+                    read["app"] = .string("pid:\(pinned.app.pid)")
+                    // The first read checked the caller's snapshot and replaced it as the window's latest.
+                    if let bound = SnapshotBinding.rescan(requested: params["snapshotId"]?.string, firstRead: pinned.id) {
+                        read["snapshotId"] = .string(bound)
+                    }
+                }
+                return try self.actionSnapshot(capture, params: read, pointKeys: [("x", "y")], method: "click")
+            }
+            return try GuardedClick.perform(isStopped: isStopped, scan: scan,
+                                            checkPrompt: { try requireNoPromptOnScreen(during: "the click") },
+                                            raise: foreground ? { snapshot in
+                recoverWindow(snapshot.app, windowId: snapshot.windowId, windowBounds: snapshot.windowBounds)
+            } : nil, verify: { before, after in
+                guard before.app.pid == after.app.pid, before.windowId == after.windowId else {
+                    throw ProviderError.coded("window_stale", "the window changed when it was brought forward; run get-app-state again")
+                }
+            }) { snapshot in
+                try clickOn(snapshot, params: params, button: button, count: count, modifiers: modifiers, foreground: foreground,
+                            accessibilityClick: accessibilityClick, capture: capture, isStopped: isStopped)
+            }
+        } catch {
+            throw stopped(error)
         }
+    }
+
+    private func clickOn(_ snapshot: Snapshot, params: [String: JSONValue], button: MouseButtonSelection, count: Int, modifiers: [KeyModifier],
+                         foreground: Bool, accessibilityClick: Bool, capture: CaptureRecord?, isStopped: @escaping () -> Bool) throws -> [String: Any] {
         if let elementIndex = try optionalInteger(params, "elementIndex") {
             let record = try element(snapshot, elementIndex)
             if !foreground {
                 try requireBackgroundClickAllowed(backgroundClickHit(record.element, snapshot: snapshot))
             }
-            if modifiers.isEmpty,
-               count <= 1,
-               button.hasAccessibilityAction,
-               let actionName = try performClickAction(record: record, mouseButton: button) {
+            // The last Stop and prompt check sits after the app answered which actions the element has.
+            if accessibilityClick,
+               let actionName = try performClickAction(record: record, mouseButton: button, checkpoint: {
+                   if isStopped() { throw StepwiseInput.Cancelled(completedSteps: 0, totalSteps: 1) }
+                   if foreground { try requireNoPromptOnScreen(during: "the click") }
+               }) {
                 return actionMetadata(targetWindowId: snapshot.windowId, path: "accessibility", actionName: actionName)
             }
+            if ElementDispatchRoute.route(accessibilityAction: false, foreground: foreground) == .refused {
+                throw pixelFallbackNeedsBackground()
+            }
             if let point = center(record.localFrame, in: snapshot.windowBounds) {
-                try clickPointer(at: point, button: button, count: count, modifiers: modifiers, snapshot: snapshot, foreground: foreground, element: record.element)
+                let baseline = try elementBaseline(params, snapshot: snapshot)
+                try requireElementPointCurrent(baseline, snapshot: snapshot, points: [point])
+                try clickPointer(at: point, button: button, count: count, modifiers: modifiers, snapshot: snapshot, foreground: foreground,
+                                 element: record.element, baseline: baseline, isStopped: isStopped)
                 return actionMetadata(
                     targetWindowId: snapshot.windowId,
                     path: "synthetic",
@@ -997,7 +1435,9 @@ final class Provider {
             throw ProviderError.coded("element_not_clickable", "element \(record.index) has no clickable frame")
         }
         let point = try coordinatePoint(params: params, xKey: "x", yKey: "y", snapshot: snapshot)
-        try clickPointer(at: point, button: button, count: count, modifiers: modifiers, snapshot: snapshot, foreground: foreground)
+        if let capture { try requireCaptureCurrent(capture, snapshot: snapshot, points: [point]) }
+        try clickPointer(at: point, button: button, count: count, modifiers: modifiers, snapshot: snapshot, foreground: foreground,
+                         baseline: capture, isStopped: isStopped)
         return actionMetadata(
             targetWindowId: snapshot.windowId,
             path: "synthetic",
@@ -1005,12 +1445,12 @@ final class Provider {
         )
     }
 
-    private func performClickAction(record: ElementRecord, mouseButton: MouseButtonSelection) throws -> String? {
+    private func performClickAction(record: ElementRecord, mouseButton: MouseButtonSelection, checkpoint: () throws -> Void) throws -> String? {
         if mouseButton == .right {
-            return try performAction(record.element, "AXShowMenu") ? "AXShowMenu" : nil
+            return try performAction(record.element, "AXShowMenu", checkpoint: checkpoint) ? "AXShowMenu" : nil
         }
         for action in ["AXPress", "AXConfirm", "AXOpen"] {
-            if try performAction(record.element, action) {
+            if try performAction(record.element, action, checkpoint: checkpoint) {
                 return action
             }
         }
@@ -1018,7 +1458,7 @@ final class Provider {
     }
 
     private func performSecondaryAction(params: [String: JSONValue]) throws -> [String: Any] {
-        let snapshot = try currentSnapshot(params: params)
+        let snapshot = try currentSnapshot(params: params, method: "performSecondaryAction")
         let record = try element(snapshot, try requiredInteger(params, "elementIndex"))
         let requested = try requiredString(params, "action")
         let action = record.actions.first { SnapshotRenderHeuristics.prettyAction($0).caseInsensitiveCompare(requested) == .orderedSame || $0.caseInsensitiveCompare(requested) == .orderedSame }
@@ -1032,8 +1472,9 @@ final class Provider {
     }
 
     private func setValue(params: [String: JSONValue]) throws -> [String: Any] {
-        let snapshot = try currentSnapshot(params: params)
+        let snapshot = try currentSnapshot(params: params, method: "setValue")
         let record = try element(snapshot, try requiredInteger(params, "elementIndex"))
+        try rejectSecureInput(method: "setValue", key: nil, recipient: record.element)
         let expected = try requiredStringAllowingEmpty(params, "value")
         guard isSettable(record.element, kAXValueAttribute as String) else {
             throw ProviderError.coded("value_not_settable", "element \(record.index) is not settable")
@@ -1052,7 +1493,9 @@ final class Provider {
             }
         }
         let result: AXError
+        foregroundAXSideEffect()
         let writeStart = CFAbsoluteTimeGetCurrent()
+        foregroundAXSideEffect()
         switch coercion.writeValue {
         case .string:
             result = AXUIElementSetAttributeValue(record.element, kAXValueAttribute as CFString, expected as CFString)
@@ -1083,11 +1526,20 @@ final class Provider {
 
     private func typeText(params: [String: JSONValue]) throws -> [String: Any] {
         let index = try params["elementIndex"].map { _ in try requiredInteger(params, "elementIndex") }
-        let prior = try index.flatMap { try cachedSnapshot(params: params)?.elements[$0] }
-        let snapshot = try currentKeyboardSnapshot(params: params)
+        // The element the caller saw at the index: from the snapshot it named, wherever that read was cached.
+        let requestedSnapshotId = params["snapshotId"]?.string
+        let prior = try index.flatMap { index in
+            try SnapshotBinding.priorElement(
+                index: index, requested: requestedSnapshotId, selectorEntry: { try cachedSnapshot(params: params) },
+                session: { sessionSnapshot(id: $0, namespace: snapshotNamespace(params)) }, id: { $0.id },
+                element: { $0.elements[$1] }
+            )
+        }
+        let snapshot = try currentKeyboardSnapshot(params: params, method: "typeText")
         let text = try requiredString(params, "text")
         if let index {
             let target = try element(snapshot, index)
+            try rejectSecureInput(method: "typeText", key: nil, recipient: target.element)
             // Identical-looking fields can change order without changing their signatures.
             guard let prior, CFEqual(prior.element, target.element) else {
                 throw ProviderError.coded("element_not_found", "element \(index) changed since the last snapshot; run get-app-state again")
@@ -1108,10 +1560,18 @@ final class Provider {
             action["targetElementIndex"] = index
             return action
         }
+        try rejectSecureInput(method: "typeText", key: nil, recipient: focusedElement(pid: snapshot.app.pid) ?? focusedRecord(snapshot)?.element, others: [focusedRecord(snapshot)?.element])
         if let focused = focusedRecord(snapshot), let verification = try TextInput.replaceSelection(focused.element, with: text) {
             return actionMetadata(targetWindowId: snapshot.windowId, path: "accessibility", actionName: "AXReplaceSelection", verification: verification)
         }
-        try deliverKeys(try withTransportErrors { try BackgroundInputTransport.textEvents(text) }, snapshot: snapshot, params: params)
+        // Typed one character at a time; a Stop between characters ends it (each key is already released).
+        let stop = stopSwitch(params)
+        do {
+            try deliverKeys(try withTransportErrors { try BackgroundInputTransport.textEvents(text) }, snapshot: snapshot, params: params,
+                            isStopped: { stop?.isStopped() ?? false }, recipient: FocusedFieldCheck("typeText", key: nil, pid: snapshot.app.pid))
+        } catch {
+            throw stopped(error)
+        }
         return actionMetadata(
             targetWindowId: snapshot.windowId,
             path: "synthetic",
@@ -1121,8 +1581,11 @@ final class Provider {
     }
 
     private func pressKey(params: [String: JSONValue]) throws -> [String: Any] {
-        let snapshot = try currentKeyboardSnapshot(params: params)
-        try deliverKeys(try Input.keyEvents(try requiredString(params, "key")), snapshot: snapshot, params: params)
+        let snapshot = try currentKeyboardSnapshot(params: params, method: "pressKey")
+        let key = try requiredString(params, "key")
+        try rejectSecureInput(method: "pressKey", key: key, recipient: focusedElement(pid: snapshot.app.pid) ?? focusedRecord(snapshot)?.element, others: [focusedRecord(snapshot)?.element])
+        try deliverKeys(try Input.keyEvents(key), snapshot: snapshot, params: params,
+                        recipient: FocusedFieldCheck("pressKey", key: key, pid: snapshot.app.pid))
         return actionMetadata(
             targetWindowId: snapshot.windowId,
             path: "synthetic",
@@ -1132,9 +1595,12 @@ final class Provider {
     }
 
     private func hotkey(params: [String: JSONValue]) throws -> [String: Any] {
-        let snapshot = try currentKeyboardSnapshot(params: params)
+        let snapshot = try currentKeyboardSnapshot(params: params, method: "hotkey")
         let key = try requiredString(params, "key")
-        if isSelectAllHotkey(key), let focused = focusedRecord(snapshot), TextInput.selectAll(focused.element) {
+        // Parsed once, before any shortcut: a malformed chord is refused before select-all could run.
+        let events = try Input.keyEvents(key)
+        try rejectSecureInput(method: "hotkey", key: key, recipient: focusedElement(pid: snapshot.app.pid) ?? focusedRecord(snapshot)?.element, others: [focusedRecord(snapshot)?.element])
+        if KeyChord.isSelectAll(key), let focused = focusedRecord(snapshot), TextInput.selectAll(focused.element) {
             return actionMetadata(
                 targetWindowId: snapshot.windowId,
                 path: "accessibility",
@@ -1142,7 +1608,8 @@ final class Provider {
                 verification: TextInput.selectionVerification(focused.element)
             )
         }
-        try deliverKeys(try Input.keyEvents(key), snapshot: snapshot, params: params)
+        try deliverKeys(events, snapshot: snapshot, params: params,
+                        recipient: FocusedFieldCheck("hotkey", key: key, pid: snapshot.app.pid))
         return actionMetadata(
             targetWindowId: snapshot.windowId,
             path: "synthetic",
@@ -1152,14 +1619,16 @@ final class Provider {
     }
 
     private func pasteText(params: [String: JSONValue]) throws -> [String: Any] {
-        let snapshot = try currentKeyboardSnapshot(params: params)
+        let snapshot = try currentKeyboardSnapshot(params: params, method: "pasteText")
         let text = try requiredString(params, "text")
+        try rejectSecureInput(method: "pasteText", key: nil, recipient: focusedElement(pid: snapshot.app.pid) ?? focusedRecord(snapshot)?.element, others: [focusedRecord(snapshot)?.element])
         if let focused = focusedRecord(snapshot), let verification = try TextInput.replaceSelection(focused.element, with: text) {
             return actionMetadata(targetWindowId: snapshot.windowId, path: "accessibility", actionName: "AXReplaceSelection", verification: verification)
         }
         let pasteKeys = try Input.keyEvents("cmd+v")
         try Input.withPasteboardText(text) {
-            try deliverKeys(pasteKeys, snapshot: snapshot, params: params)
+            try deliverKeys(pasteKeys, snapshot: snapshot, params: params,
+                            recipient: FocusedFieldCheck("pasteText", key: nil, pid: snapshot.app.pid))
         }
         return actionMetadata(
             targetWindowId: snapshot.windowId,
@@ -1170,35 +1639,65 @@ final class Provider {
     }
 
     private func scroll(params: [String: JSONValue]) throws -> [String: Any] {
-        let snapshot = try currentSnapshot(params: params)
+        try rejectCaptureIdWithElements(params, keys: ["elementIndex"])
         let direction = try scrollDirection(try requiredString(params, "direction"))
         let pages = try positiveNumber(params["pages"]?.number, defaultValue: 1, name: "pages")
+        let wholePages = pages.rounded() == pages && boundedInteger(pages, as: Int.self) != nil
+        try precheckForegroundElement(params, accessibilityPossible: wholePages, actions: ["AXScroll\(direction.capitalized)ByPage"])
+        let capture = try redeemCapture(params)
+        let snapshot = try actionSnapshot(capture, params: params, pointKeys: [("x", "y")], method: "scroll")
         if let elementIndex = try optionalInteger(params, "elementIndex") {
             let record = try element(snapshot, elementIndex)
             let action = "AXScroll\(direction.capitalized)ByPage"
             if pages.rounded() == pages, let pageCount = boundedInteger(pages, as: Int.self),
                record.actions.contains(action) {
-                for _ in 0..<max(1, pageCount) {
-                    _ = try performAction(record.element, action)
+                let stop = stopSwitch(params)
+                let isStopped = { stop?.isStopped() ?? false }
+                let total = max(1, pageCount)
+                do {
+                    // The switch is read before each page and again after the app answered which actions the element
+                    // has, immediately before the scroll (`performAction`'s checkpoint).
+                    try StepwiseInput.run(count: total, isStopped: isStopped) { page in
+                        _ = try performAction(record.element, action, checkpoint: {
+                            if isStopped() { throw StepwiseInput.Cancelled(completedSteps: page, totalSteps: total) }
+                        })
+                    }
+                } catch {
+                    throw stopped(error)
                 }
                 return actionMetadata(targetWindowId: snapshot.windowId, path: "accessibility", actionName: action)
+            }
+            if ElementDispatchRoute.route(accessibilityAction: false, foreground: isForegroundRequest(params)) == .refused {
+                throw pixelFallbackNeedsBackground()
             }
             guard let point = center(record.localFrame, in: snapshot.windowBounds) else {
                 throw ProviderError.coded("element_not_found", "element \(record.index) has no scrollable frame")
             }
-            try scrollPointer(at: point, direction: direction, pages: pages, snapshot: snapshot, params: params)
+            let baseline = try elementBaseline(params, snapshot: snapshot)
+            try requireElementPointCurrent(baseline, snapshot: snapshot, points: [point])
+            try scrollPointer(at: point, direction: direction, pages: pages, snapshot: snapshot, params: params, baseline: baseline)
             return actionMetadata(targetWindowId: snapshot.windowId, path: "synthetic", fallbackReason: "actionUnsupported")
         }
         let point = try coordinatePoint(params: params, xKey: "x", yKey: "y", snapshot: snapshot)
-        try scrollPointer(at: point, direction: direction, pages: pages, snapshot: snapshot, params: params)
+        if let capture { try requireCaptureCurrent(capture, snapshot: snapshot, points: [point]) }
+        try scrollPointer(at: point, direction: direction, pages: pages, snapshot: snapshot, params: params, baseline: capture)
         return actionMetadata(targetWindowId: snapshot.windowId, path: "synthetic")
     }
 
     private func drag(params: [String: JSONValue]) throws -> [String: Any] {
-        let snapshot = try currentSnapshot(params: params)
+        try rejectCaptureIdWithElements(params, keys: ["fromElementIndex", "toElementIndex"])
+        // An element-index drag is always dispatched by pixels: under --restore-window it is refused before any raise.
+        if params["fromElementIndex"] != nil || params["toElementIndex"] != nil,
+           ElementDispatchRoute.route(accessibilityAction: false, foreground: isForegroundRequest(params)) == .refused {
+            throw pixelFallbackNeedsBackground()
+        }
+        let capture = try redeemCapture(params)
+        let snapshot = try actionSnapshot(capture, params: params, pointKeys: [("fromX", "fromY"), ("toX", "toY")], method: "drag")
         try requireOnScreenWindow(snapshot)
         let start: CGPoint
         let end: CGPoint
+        // What both ends are checked against: the capture, or for element indexes the read they came from.
+        var baseline = capture
         if let fromIndex = try optionalInteger(params, "fromElementIndex"),
            let toIndex = try optionalInteger(params, "toElementIndex") {
             let from = try element(snapshot, fromIndex)
@@ -1210,19 +1709,464 @@ final class Provider {
             }
             start = fromPoint
             end = toPoint
+            let elementBase = try elementBaseline(params, snapshot: snapshot)
+            try requireElementPointCurrent(elementBase, snapshot: snapshot, points: [start, end])
+            baseline = elementBase
         } else {
             start = try coordinatePoint(params: params, xKey: "fromX", yKey: "fromY", snapshot: snapshot)
             end = try coordinatePoint(params: params, xKey: "toX", yKey: "toY", snapshot: snapshot)
         }
-        if isForegroundRequest(params) {
-            try requireTargetWindowFocused(snapshot, restoreWindowRequested: true)
-            try Input.drag(from: start, to: end, targetWindow: snapshot)
-        } else {
-            try withTransportErrors {
-                try BackgroundInputTransport.drag(backgroundTarget(snapshot), from: start, to: end)
+        dropPoint = end
+        // Both ends must still match the capture before anything is sent, and again just before the button goes down
+        // (inside the key-window scope, since its focus change can open a sheet); the destination is checked again
+        // before the last move and before the release, since the drag itself can open a sheet or a drop target.
+        if let baseline { try requireCaptureCurrent(baseline, snapshot: snapshot, points: [start, end]) }
+        var dragProblem: String?
+        let foreground = isForegroundRequest(params)
+        let stillCurrent: (PointerCheckpoint) -> Bool = { checkpoint in
+            guard let baseline else { return true }
+            // While the button is down the drag image is a window of its own.
+            let (points, layers): ([CGPoint], Set<Int>) = checkpoint == .beforePress
+                ? ([start, end], [])
+                : ([end], [Int(CGWindowLevelForKey(.draggingWindow))])
+            // One stack read per checkpoint, for both checks; unreadable means refused.
+            guard let current = onScreenCaptureWindows() else {
+                dragProblem = "the window stacking order cannot be read"
+                return false
             }
+            dragProblem = captureProblem(baseline, current: current, target: snapshot.windowId, points: points, ignoringLayers: layers)
+            // Foreground events go to whatever window is under the pointer: the drop point must show the target
+            // itself, not a floating window that was already there (and that the screenshot may have left out).
+            if dragProblem == nil, foreground,
+               let cover = CaptureCoverCheck.anyCover(current: current, target: snapshot.windowId, point: end, ignoringPid: getpid(), ignoringLayers: layers) {
+                dragProblem = "window \(cover) lies over the destination, so a foreground drop would land in it"
+            }
+            return dragProblem == nil
+        }
+        let stop = stopSwitch(params)
+        let isStopped = { stop?.isStopped() ?? false }
+        let finish: DragFinish
+        do {
+            if foreground {
+                do {
+                    try requireTargetWindowFocused(snapshot, restoreWindowRequested: true)
+                } catch where !stillCurrent(.beforePress) {
+                    // A sheet that took focus also changed the screen: the caller should observe again.
+                    throw ProviderError.coded("stale_capture", "\(dragProblem ?? "the screen changed") before the drag started; nothing was sent. Observe again")
+                }
+                do {
+                    finish = try Input.drag(from: start, to: end, targetWindow: snapshot, stillCurrent: stillCurrent, isStopped: isStopped)
+                } catch SyntheticMouseClickDelivery.FenceFailure.captureChanged {
+                    // Focus moved because the screen changed (a popover under the pointer); the button never went down.
+                    finish = .notStarted
+                }
+            } else {
+                finish = try withTransportErrors {
+                    try BackgroundInputTransport.drag(backgroundTarget(snapshot), from: start, to: end, stillCurrent: stillCurrent, isStopped: isStopped)
+                }
+            }
+        } catch {
+            throw stopped(error)
+        }
+        let problem = dragProblem ?? "the screen there changed"
+        switch finish {
+        case .atDestination:
+            break
+        case .notStarted:
+            throw ProviderError.coded("stale_capture", "\(problem) just before the button went down; nothing was pressed. Observe again and use the new captureId")
+        case .stoppedShort:
+            // Never moved back: sliders commit while moving and any release can drop something.
+            throw DetailedProviderError(
+                code: "stale_capture",
+                message: "the drag was released short of its destination because \(problem); what the partial drag did is unknown, observe before anything else",
+                details: ["effect": "unknown"]
+            )
+        case .releasedAfterChange:
+            throw DetailedProviderError(
+                code: "stale_capture",
+                message: "the screen at the destination changed during the final move (\(problem)), so the drag was released there, in place; what the drop did is unknown, observe before anything else",
+                details: ["effect": "unknown"]
+            )
         }
         return actionMetadata(targetWindowId: snapshot.windowId, path: "synthetic")
+    }
+
+    // MARK: Capture IDs
+
+    /// Registers a delivered screenshot of a window. `windows` is the stacking order read just before the image;
+    /// without it no capture ID is given, since a later check would have nothing to compare with.
+    private func registerCapture(namespace: String, takenAt: Date, windows: [CaptureWindow]?, subject: CGWindowID, region: CGRect) -> String? {
+        guard let windows else { return nil }
+        let id = CaptureStore.newId()
+        captures.register(CaptureRecord(
+            namespace: namespace, createdAt: takenAt, windows: windows, subjectWindow: subject, region: region,
+            expiresAt: takenAt.addingTimeInterval(CaptureStore.lifetime)
+        ), id: id)
+        return id
+    }
+
+    /// Registers a display screenshot or display zoom: an ID for the caller to refer to, which no input redeems
+    /// (`display_capture_not_actionable`).
+    private func registerDisplayCapture(namespace: String, takenAt: Date) -> String {
+        let id = CaptureStore.newId()
+        captures.registerDisplay(namespace: namespace, createdAt: takenAt, id: id)
+        return id
+    }
+
+    private func rememberDelivered(_ snapshot: Snapshot) {
+        delivered.record(
+            key: namespacedSnapshotKey(snapshot.namespace, snapshotCanonicalWindowIdKey(snapshot.windowId)),
+            pid: snapshot.app.pid, stack: snapshot.stack, mayDiscard: snapshot.mayDiscard
+        )
+    }
+
+    /// What the caller last saw of this window, as a baseline for an element index dispatched by pixels.
+    private func elementBaseline(_ params: [String: JSONValue], snapshot: Snapshot) throws -> CaptureRecord {
+        guard let seen = delivered.baseline(
+                key: namespacedSnapshotKey(snapshotNamespace(params), snapshotCanonicalWindowIdKey(snapshot.windowId)),
+                pid: snapshot.app.pid
+              ), let stack = seen.stack else {
+            throw ProviderError.coded("stale_capture", "this element would be dispatched by pixels, and the read its index came from cannot be checked against the screen; nothing was sent. Run get-app-state again")
+        }
+        // The window's frame in that read bounds the points: an element centre outside it is not in the window.
+        let frame = stack.first { $0.id == snapshot.windowId }?.frame
+        return CaptureRecord(namespace: snapshotNamespace(params), createdAt: seen.at, windows: stack, subjectWindow: snapshot.windowId, region: frame)
+    }
+
+    /// Checked before the ID is redeemed, so a refused combination does not spend it.
+    private func rejectCaptureIdWithElements(_ params: [String: JSONValue], keys: [String]) throws {
+        guard params["captureId"] != nil else { return }
+        if keys.contains(where: { params[$0] != nil }) {
+            throw ProviderError.coded("invalid_argument", "captureId is only for coordinate actions; element indexes are checked against the element tree instead")
+        }
+        if isForegroundRequest(params) {
+            throw ProviderError.coded("invalid_argument", "captureId does not go with --restore-window: guarded coordinate actions run in the background. For foreground work, raise the window first, observe again, then act")
+        }
+    }
+
+    /// Spends the capture ID (one action per ID) and returns what the screen looked like when it was taken.
+    private func redeemCapture(_ params: [String: JSONValue]) throws -> CaptureRecord? {
+        guard let raw = params["captureId"] else { return nil }
+        guard let id = raw.string, !id.isEmpty else {
+            throw ProviderError.coded("invalid_argument", "captureId must be a non-empty string")
+        }
+        switch captures.redeem(id, namespace: snapshotNamespace(params), now: Date()) {
+        case let .success(record):
+            return record
+        case let .failure(failure):
+            throw ProviderError.coded(failure.code, "capture \(id) \(failure.message); nothing was sent. \(failure.hint)")
+        }
+    }
+
+    private func renderElementFrames(_ snapshot: Snapshot) -> [String: Any] {
+        let space: String
+        let scaleX: Double
+        let scaleY: Double
+        let width: Int
+        let height: Int
+        if let shot = snapshot.screenshot {
+            space = "screenshot"
+            scaleX = Double(snapshot.screenshotScale.width)
+            scaleY = Double(snapshot.screenshotScale.height)
+            width = shot.width
+            height = shot.height
+        } else {
+            space = "window"
+            scaleX = 1
+            scaleY = 1
+            width = Int(snapshot.windowBounds.width.rounded(.up))
+            height = Int(snapshot.windowBounds.height.rounded(.up))
+        }
+        var frames: [String: [Int]] = [:]
+        for index in snapshot.elementOrder {
+            guard let local = snapshot.elements[index]?.localFrame,
+                  let frame = ScreenshotGeometry.pixelFrame(local, scaleX: scaleX, scaleY: scaleY, imageWidth: width, imageHeight: height)
+            else { continue }
+            frames[String(index)] = frame
+        }
+        return ["space": space, "frames": frames]
+    }
+
+    // MARK: Desktop state
+
+    private func desktopState(params: [String: JSONValue]) throws -> [String: Any] {
+        let shotOptions = try screenshotOptions(params)
+        let displays = activeDisplays()
+        guard !displays.isEmpty else {
+            throw ProviderError.coded("accessibility_error", "no active display")
+        }
+        let requested = try optionalInteger(params, "display")
+        let selected: CGDirectDisplayID
+        if let requested {
+            guard let id = UInt32(exactly: requested), displays.contains(where: { $0.id == id }) else {
+                throw ProviderError.coded("invalid_argument", "display \(requested) is not active; use an id from displays")
+            }
+            selected = id
+        } else {
+            selected = displays.first(where: \.isMain)?.id ?? displays[0].id
+        }
+        guard let infos = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] else {
+            throw ProviderError.coded("accessibility_error", "the window server did not list on-screen windows")
+        }
+        var perDisplay = Array(repeating: [[String: Any]](), count: displays.count)
+        var excludedWindows = 0
+        for info in infos {
+            guard let pid = info[kCGWindowOwnerPID as String] as? pid_t,
+                  let number = info[kCGWindowNumber as String] as? NSNumber,
+                  let layer = info[kCGWindowLayer as String] as? Int, layer == 0,
+                  let boundsDictionary = info[kCGWindowBounds as String] as? NSDictionary,
+                  let bounds = CGRect(dictionaryRepresentation: boundsDictionary),
+                  bounds.width > 0, bounds.height > 0
+            else { continue }
+            let running = NSRunningApplication(processIdentifier: pid)
+            let bundleId = running?.bundleIdentifier
+            // An owner that cannot be looked up (it may have just quit) cannot be cleared: leave it out, as are apps
+            // outside the grant.
+            if running == nil || disclosure.excludes(.init(pid: pid, bundleId: bundleId)) || !inGrant(bundleId) {
+                excludedWindows += 1
+                continue
+            }
+            // A window that opts out of sharing is left out, as list-windows leaves it out.
+            guard ((info[kCGWindowAlpha as String] as? NSNumber)?.doubleValue ?? 1) > 0.01,
+                  (info[kCGWindowSharingState as String] as? NSNumber)?.intValue != 0,
+                  let display = ScreenshotGeometry.displayIndex(for: bounds, displays: displays.map(\.frame))
+            else { continue }
+            perDisplay[display].append([
+                "app": jsonNullable(running?.localizedName),
+                "bundleId": jsonNullable(bundleId),
+                "pid": Int(pid),
+                "windowId": Int(number.uint32Value),
+                "title": jsonNullable(info[kCGWindowName as String] as? String),
+                "frame": renderFrame(bounds),
+            ])
+        }
+        let frontmost = NSWorkspace.shared.frontmostApplication.flatMap { app -> [String: Any]? in
+            guard disclosure.shownFrontmost(.init(pid: app.processIdentifier, bundleId: app.bundleIdentifier)) != nil,
+                  inGrant(app.bundleIdentifier) else { return nil }
+            return ["name": jsonNullable(app.localizedName), "bundleId": jsonNullable(app.bundleIdentifier), "pid": Int(app.processIdentifier)]
+        }
+        var screenshot: Any = NSNull()
+        let status: [String: Any]
+        switch DisplayCaptureSwitch.decide(scope: grantScope, noScreenshot: params["noScreenshot"]?.bool == true) {
+        case .skipped:
+            status = ["state": "skipped", "reason": "no_screenshot_flag"]
+        case .needsGrants:
+            status = [
+                "state": "skipped", "code": "needs_grants", "recovery": "window_capture",
+                "message": "display screenshots need a grant; read one window with get-app-state --window-id (or zoom) for pixels",
+            ]
+        case .capture where !screenCaptureTrustedSettled():
+            status = ["state": "failed", "code": "permission_denied", "message": "Screen Recording permission is required for a display screenshot; the person grants it with shifu computer permissions, or pass --no-screenshot."]
+        case let .capture(scope):
+            let display = displays.first { $0.id == selected }!
+            do {
+                let shot = try displayScreenshot(display, scope: scope, options: shotOptions, namespace: snapshotNamespace(params))
+                screenshot = shot.payload
+                status = ["state": "captured", "metadata": ["engine": "screenCaptureKit", "displayId": Int(selected), "excludedApps": shot.excludedApps]]
+            } catch let error as ProviderError {
+                status = ["state": "failed", "code": error.code, "message": error.message, "metadata": ["displayId": Int(selected)]]
+            } catch {
+                status = ["state": "failed", "code": "capture_unavailable", "message": "the display could not be captured with ScreenCaptureKit (\(error)); no other capture method is used", "metadata": ["displayId": Int(selected)]]
+            }
+        }
+        return [
+            "coordinateSpace": "global_points",
+            "displays": displays.enumerated().map { index, display in
+                [
+                    "id": Int(display.id),
+                    "frame": renderFrame(display.frame),
+                    "scale": display.scale,
+                    "isMain": display.isMain,
+                    "windows": perDisplay[index],
+                ] as [String: Any]
+            },
+            "frontmostApp": jsonNullable(frontmost),
+            "excludedWindowCount": excludedWindows,
+            "screenshot": screenshot,
+            "screenshotStatus": status,
+        ]
+    }
+
+    /// Captures one display through an include-only filter (`captureDisplay`).
+    /// Refuses, and never falls back to another capture method, when ScreenCaptureKit cannot do it.
+    private func displayScreenshot(_ display: DisplayInfo, scope: GrantScope, options: ScreenshotOptions, namespace: String) throws -> (payload: [String: Any], excludedApps: Int) {
+        // Read before the image, so a window that appears in between counts as new at the capture check.
+        let stack = onScreenCaptureWindows()
+        // The ID's lifetime starts here, before the image, not when the result is put together.
+        let takenAt = Date()
+        let captured = try captureDisplay(display, scope: scope)
+        guard let encoded = ScreenshotEncoding.encode(captured.image, windowSize: display.frame.size, options: options) else {
+            throw ProviderError.coded("screenshot_failed", "the display screenshot could not be encoded")
+        }
+        let scaleX = Double(encoded.width) / max(Double(display.frame.width), 1)
+        let scaleY = Double(encoded.height) / max(Double(display.frame.height), 1)
+        return ([
+            "data": encoded.data.base64EncodedString(),
+            "format": encoded.format.rawValue,
+            "width": encoded.width,
+            "height": encoded.height,
+            "scale": scaleX,
+            "scaleX": scaleX,
+            "scaleY": scaleY,
+            "displayId": Int(display.id),
+            "origin": ["x": Int(display.frame.minX.rounded()), "y": Int(display.frame.minY.rounded())],
+            "captureId": registerDisplayCapture(namespace: namespace, takenAt: takenAt),
+        ], captured.excludedApps)
+    }
+
+    /// One display through an include-only ScreenCaptureKit filter: the granted apps' windows listed at one moment,
+    /// minus those the disclosure policy excludes. A window that opens later is in no list and cannot appear.
+    private func captureDisplay(_ display: DisplayInfo, scope: GrantScope) throws -> DisplayCapture {
+        let policy = disclosure
+        let displayID = display.id
+        return try BlockingAsync.run(timeout: 5) { () async throws -> DisplayCapture in
+            let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
+            guard let scDisplay = content.displays.first(where: { $0.displayID == displayID }) else {
+                throw ProviderError.coded("capture_unavailable", "ScreenCaptureKit does not list display \(displayID)")
+            }
+            let engineWindows = content.windows.map { window in
+                DisclosurePolicy.WindowRef(
+                    id: window.windowID,
+                    owner: window.owningApplication.map { DisclosurePolicy.AppRef(pid: $0.processID, bundleId: $0.bundleIdentifier) }
+                )
+            }
+            // Only the running instances of the granted apps, as the engine lists them now.
+            let shown = Set(policy.shownWindows(scope: scope.captureScope(engineWindows: engineWindows), engineWindows: engineWindows))
+            let filter = SCContentFilter(display: scDisplay, including: content.windows.filter { shown.contains($0.windowID) })
+            let configuration = SCStreamConfiguration()
+            let pixelScale = CGFloat(filter.pointPixelScale)
+            configuration.width = size_t(max(1, Int((filter.contentRect.width * pixelScale).rounded(.up))))
+            configuration.height = size_t(max(1, Int((filter.contentRect.height * pixelScale).rounded(.up))))
+            configuration.showsCursor = false
+            let image = try await SCScreenshotManager.captureImage(contentFilter: filter, configuration: configuration)
+            let leftOut = Set(engineWindows.filter { !shown.contains($0.id) }.compactMap { $0.owner?.pid })
+            return DisplayCapture(image: image, excludedApps: leftOut.count)
+        }
+    }
+
+    // MARK: Zoom
+
+    /// A crop of one display, built like a display screenshot: include-only, the granted apps' windows only. Without a
+    /// grant scope it answers needs_grants and the caller zooms into one window instead.
+    private func displayZoom(params: [String: JSONValue]) throws -> [String: Any] {
+        let requested = try optionalInteger(params, "display")
+        guard let requested, let id = UInt32(exactly: requested), let display = activeDisplays().first(where: { $0.id == id }) else {
+            throw ProviderError.coded("invalid_argument", "display \(requested.map(String.init) ?? "?") is not active; use an id from get-desktop-state's displays")
+        }
+        let region = CGRect(
+            x: try requiredNumber(params, "x"), y: try requiredNumber(params, "y"),
+            width: try requiredNumber(params, "width"), height: try requiredNumber(params, "height")
+        )
+        let format = try screenshotOptions(params).format
+        guard case let .capture(scope) = DisplayCaptureSwitch.decide(scope: grantScope, noScreenshot: false) else {
+            throw DetailedProviderError(
+                code: "needs_grants",
+                message: "display-level zoom needs a grant; zoom into one window with --app and --window-id",
+                details: ["recovery": "window_capture"]
+            )
+        }
+        guard screenCaptureTrustedSettled() else {
+            throw ProviderError.coded("permission_denied", "Screen Recording permission is required for zoom; the person grants it with shifu computer permissions.")
+        }
+        let stack = onScreenCaptureWindows()
+        // The ID's lifetime starts here, before the image, not when the result is put together.
+        let takenAt = Date()
+        let captured = try captureDisplay(display, scope: scope)
+        guard let crop = ScreenshotGeometry.zoomCrop(region: region, windowSize: display.frame.size, imageWidth: captured.image.width, imageHeight: captured.image.height) else {
+            throw ProviderError.coded("invalid_argument", "the zoom region is empty or outside the display (\(Int(display.frame.width))x\(Int(display.frame.height)) points)")
+        }
+        guard let cropped = captured.image.cropping(to: crop.pixels),
+              let encoded = ScreenshotEncoding.encodeNative(cropped, format: format)
+        else {
+            throw ProviderError.coded("screenshot_failed", "the zoomed region could not be encoded")
+        }
+        guard encoded.data.count <= zoomMaxBytes else {
+            throw ProviderError.coded("invalid_argument", "the region is too large at native resolution (\(encoded.data.count / 1024) KB); zoom into a smaller region")
+        }
+        let scaleX = Double(encoded.width) / Double(crop.points.width)
+        let scaleY = Double(encoded.height) / Double(crop.points.height)
+        return [
+            "display": ["id": Int(display.id), "frame": renderFrame(display.frame)],
+            "screenshot": [
+                "data": encoded.data.base64EncodedString(),
+                "format": encoded.format.rawValue,
+                "width": encoded.width,
+                "height": encoded.height,
+                "scale": scaleX,
+                "scaleX": scaleX,
+                "scaleY": scaleY,
+                "region": ["x": Double(crop.points.minX), "y": Double(crop.points.minY), "width": Double(crop.points.width), "height": Double(crop.points.height)],
+                "displayId": Int(display.id),
+                "captureId": registerDisplayCapture(namespace: snapshotNamespace(params), takenAt: takenAt),
+            ] as [String: Any],
+            "screenshotStatus": ["state": "captured", "metadata": ["engine": "screenCaptureKit", "displayId": Int(display.id), "excludedApps": captured.excludedApps]],
+        ]
+    }
+
+    /// A crop of one window at the capture's native resolution. Window-local points in, screenshot pixels out.
+    private func zoom(params: [String: JSONValue]) throws -> [String: Any] {
+        if params["display"] != nil { return try displayZoom(params: params) }
+        let app = try resolveApp(try requiredString(params, "app"))
+        guard let windowId = try requestedWindowId(params) else {
+            throw ProviderError.coded("invalid_argument", "zoom needs windowId")
+        }
+        let region = CGRect(
+            x: try requiredNumber(params, "x"), y: try requiredNumber(params, "y"),
+            width: try requiredNumber(params, "width"), height: try requiredNumber(params, "height")
+        )
+        let format = try screenshotOptions(params).format
+        guard let window = windowInventory(app: app, appElement: AXUIElementCreateApplication(app.pid))
+            .first(where: { $0.candidate.windowId == windowId }) else {
+            throw ProviderError.coded("window_not_found", "window \(windowId) is not a window of \(app.name); list windows again")
+        }
+        guard window.visibility == .onScreen else {
+            throw ProviderError.coded("screenshot_failed", "window is \(window.visibility.rawValue); zoom needs an on-screen window")
+        }
+        guard screenCaptureTrustedSettled() else {
+            throw ProviderError.coded("permission_denied", "Screen Recording permission is required for zoom; the person grants it with shifu computer permissions.")
+        }
+        let stack = onScreenCaptureWindows()
+        // The ID's lifetime starts here, before the image, not when the result is put together.
+        let takenAt = Date()
+        let bounds = window.candidate.bounds
+        // Include-only: ScreenCaptureKit renders this one window and nothing else, whatever opens over it.
+        guard let image = WindowCapture.captureImageWithScreenCaptureKit(windowId: windowId, bounds: bounds) else {
+            throw ProviderError.coded("capture_unavailable", "ScreenCaptureKit could not capture window \(windowId); no other capture method is used")
+        }
+        let captured = CapturedImage(image: image, engine: "screenCaptureKit")
+        guard let crop = ScreenshotGeometry.zoomCrop(region: region, windowSize: bounds.size, imageWidth: captured.image.width, imageHeight: captured.image.height) else {
+            throw ProviderError.coded("invalid_argument", "the zoom region is empty or outside the window (\(Int(bounds.width))x\(Int(bounds.height)) points)")
+        }
+        guard let cropped = captured.image.cropping(to: crop.pixels),
+              let encoded = ScreenshotEncoding.encodeNative(cropped, format: format)
+        else {
+            throw ProviderError.coded("screenshot_failed", "the zoomed region could not be encoded")
+        }
+        // Never shrunk: a region too big to send at native resolution is refused instead.
+        guard encoded.data.count <= zoomMaxBytes else {
+            throw ProviderError.coded("invalid_argument", "the region is too large at native resolution (\(encoded.data.count / 1024) KB); zoom into a smaller region, or use get-app-state for the whole window")
+        }
+        let scaleX = Double(encoded.width) / Double(crop.points.width)
+        let scaleY = Double(encoded.height) / Double(crop.points.height)
+        return [
+            "window": ["id": Int(windowId), "app": app.name, "bundleId": jsonNullable(app.bundleId), "pid": Int(app.pid), "frame": renderFrame(bounds)],
+            "screenshot": [
+                "data": encoded.data.base64EncodedString(),
+                "format": encoded.format.rawValue,
+                "width": encoded.width,
+                "height": encoded.height,
+                "scale": scaleX,
+                "scaleX": scaleX,
+                "scaleY": scaleY,
+                "region": ["x": Double(crop.points.minX), "y": Double(crop.points.minY), "width": Double(crop.points.width), "height": Double(crop.points.height)],
+                "windowId": Int(windowId),
+                "captureId": !CaptureCoverCheck.stack(stack, shows: windowId, at: bounds) ? NSNull() : jsonNullable(registerCapture(
+                    namespace: snapshotNamespace(params), takenAt: takenAt, windows: stack, subject: windowId,
+                    region: crop.points.offsetBy(dx: bounds.minX, dy: bounds.minY)
+                )),
+            ] as [String: Any],
+            "screenshotStatus": ["state": "captured", "metadata": ["engine": captured.engine, "windowId": Int(windowId)]],
+        ]
     }
 
     private func element(_ snapshot: Snapshot, _ index: Int) throws -> ElementRecord {
@@ -1240,16 +2184,270 @@ final class Provider {
     }
 }
 
-private let blockedBundleIds: Set<String> = [
-    "com.1password.1password",
-    "com.1password.safari",
-    "com.bitwarden.desktop",
-    "com.dashlane.dashlanephonefinal",
-    "com.lastpass.LastPass",
-    "com.nordsec.nordpass",
-    "me.proton.pass.electron",
-    "me.proton.pass.catalyst",
-]
+
+// MARK: Window stacking and displays
+
+/// On-screen windows front to back, all apps and layers, as the capture check compares them. Nil when the
+/// window server does not answer: callers then refuse rather than assume nothing changed.
+private func onScreenCaptureWindows() -> [CaptureWindow]? {
+    guard let infos = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] else {
+        return nil
+    }
+    let windows: [CaptureWindow] = infos.compactMap { info in
+        guard let pid = info[kCGWindowOwnerPID as String] as? pid_t,
+              let number = info[kCGWindowNumber as String] as? NSNumber,
+              let layer = info[kCGWindowLayer as String] as? Int,
+              let boundsDictionary = info[kCGWindowBounds as String] as? NSDictionary,
+              let bounds = CGRect(dictionaryRepresentation: boundsDictionary)
+        else { return nil }
+        let alpha = (info[kCGWindowAlpha as String] as? NSNumber)?.doubleValue ?? 1
+        return CaptureWindow(id: number.uint32Value, pid: pid, layer: layer, frame: bounds, alpha: alpha)
+    }
+    // Agent cursors (this helper's and verified other relays' helpers') never cover anything.
+    let level = agentCursorLevel.rawValue
+    let candidates = Set(windows.filter { $0.layer == level }.map(\.pid))
+    guard !candidates.isEmpty else { return windows }
+    return AgentCursorWindows.removingCursorPanels(windows, helperPids: verifiedHelperPids(among: candidates), level: level)
+}
+
+/// Throws `stale_capture` unless the target window is where the capture showed it and nothing new lies over
+/// any of `points` (global). Reads the real stacking order, so a blocked app left out of the image still counts.
+private func requireCaptureCurrent(_ record: CaptureRecord, snapshot: Snapshot, points: [CGPoint]) throws {
+    // The points were translated with the snapshot's frame: it must be the frame the capture saw, even if the window
+    // has since moved back there.
+    guard CaptureCoverCheck.stack(record.windows, shows: snapshot.windowId, at: snapshot.windowBounds) else {
+        throw ProviderError.coded("stale_capture", "the target window was not where the capture showed it while the action was prepared; nothing was sent. Observe again and use the new captureId")
+    }
+    try requireCaptureCurrent(record, target: snapshot.windowId, points: points)
+}
+
+private func requireCaptureCurrent(_ record: CaptureRecord, target: CGWindowID, points: [CGPoint]) throws {
+    if let problem = captureProblem(record, target: target, points: points) {
+        throw ProviderError.coded("stale_capture", "\(problem); the screen no longer matches the capture, so nothing was sent. Observe again and use the new captureId")
+    }
+}
+
+/// Why the screen no longer matches `record` at `points`, or nil when it still does. Fails closed: an unreadable
+/// stacking order is a problem too.
+private func captureProblem(_ record: CaptureRecord, target: CGWindowID, points: [CGPoint], ignoringLayers: Set<Int> = []) -> String? {
+    guard let current = onScreenCaptureWindows() else { return "the window stacking order cannot be read" }
+    return captureProblem(record, current: current, target: target, points: points, ignoringLayers: ignoringLayers)
+}
+
+private func captureProblem(_ record: CaptureRecord, current: [CaptureWindow], target: CGWindowID, points: [CGPoint], ignoringLayers: Set<Int> = []) -> String? {
+    let outcome = CaptureCoverCheck.check(
+        record: record, current: current, target: target, points: points,
+        ignoringPid: getpid(), ignoringLayers: ignoringLayers
+    )
+    return outcome == .unchanged ? nil : outcome.message
+}
+
+/// Checks a capture against the window the action resolved to, before that window is read or raised: with
+/// --restore-window raising it can hide a window that opened over the point, and a closed target would otherwise
+/// surface as window_not_found. The check is repeated just before dispatch.
+private func precheckCapture(_ record: CaptureRecord, target: CGWindowID, params: [String: JSONValue], pointKeys: [(String, String)]) throws {
+    guard let frame = onScreenCaptureWindows()?.first(where: { $0.id == target })?.frame else {
+        throw ProviderError.coded("stale_capture", "the target window is not on screen as the capture showed it; nothing was sent. Observe again and use the new captureId")
+    }
+    let points = try pointKeys.map { xKey, yKey in
+        CGPoint(x: frame.minX + (try requiredNumber(params, xKey)), y: frame.minY + (try requiredNumber(params, yKey)))
+    }
+    try requireCaptureCurrent(record, target: target, points: points)
+}
+
+/// A pixel fallback for an element index (background only), checked against the caller's last read.
+private func requireElementPointCurrent(_ baseline: CaptureRecord, snapshot: Snapshot, points: [CGPoint]) throws {
+    try requireCaptureCurrent(baseline, snapshot: snapshot, points: points)
+}
+
+private func pixelFallbackNeedsBackground() -> ProviderError {
+    ProviderError.coded("pixel_fallback_needs_background", "this element has no accessibility action for the request, so it would be dispatched by pixels, which --restore-window does not do (the raise can hide a window that came over it); nothing was sent. Retry without --restore-window so the background path, with its stacking checks, is used")
+}
+
+/// Whether an element offered one of `actions` when it was read.
+private func offers(_ record: ElementRecord, _ actions: [String]) -> Bool {
+    record.actions.contains { name in actions.contains { $0.caseInsensitiveCompare(name) == .orderedSame } }
+}
+
+/// The most a zoom sends; it is never shrunk to fit.
+private let zoomMaxBytes = 8_000_000
+
+private struct DisplayInfo {
+    let id: CGDirectDisplayID
+    /// Global points, top-left origin, as window frames use.
+    let frame: CGRect
+    let scale: Double
+    let isMain: Bool
+}
+
+private struct DisplayCapture: @unchecked Sendable {
+    let image: CGImage
+    let excludedApps: Int
+}
+
+private func activeDisplays() -> [DisplayInfo] {
+    var count: UInt32 = 0
+    guard CGGetActiveDisplayList(0, nil, &count) == .success, count > 0 else { return [] }
+    var ids = [CGDirectDisplayID](repeating: 0, count: Int(count))
+    guard CGGetActiveDisplayList(count, &ids, &count) == .success else { return [] }
+    return ids.prefix(Int(count)).map { id in
+        let frame = CGDisplayBounds(id)
+        let screen = NSScreen.screens.first { ($0.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber)?.uint32Value == id }
+        let modeScale = CGDisplayCopyDisplayMode(id).map { Double($0.pixelWidth) / max(Double($0.width), 1) }
+        return DisplayInfo(id: id, frame: frame, scale: screen.map { Double($0.backingScaleFactor) } ?? modeScale ?? 1, isMain: CGDisplayIsMain(id) != 0)
+    }
+}
+
+private func renderFrame(_ frame: CGRect) -> [String: Int] {
+    ["x": Int(frame.minX.rounded()), "y": Int(frame.minY.rounded()), "width": Int(frame.width.rounded()), "height": Int(frame.height.rounded())]
+}
+/// The owner of a visible password, authorization or consent prompt window, if one is on screen.
+/// The prompt check over WindowServer's on-screen list (`PromptCheck`); a list it cannot supply is `unknown`.
+private func securityPromptScan() -> PromptCheck.Outcome {
+    let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]]
+    return PromptCheck.scan(list.map { windows in windows.map { info in
+        let pid = info[kCGWindowOwnerPID as String] as? pid_t
+        let bounds = (info[kCGWindowBounds as String] as? NSDictionary).flatMap { CGRect(dictionaryRepresentation: $0 as CFDictionary) } ?? .zero
+        return PromptCheck.Window(bundleId: pid.flatMap { NSRunningApplication(processIdentifier: $0)?.bundleIdentifier },
+                                  ownerName: info[kCGWindowOwnerName as String] as? String,
+                                  alpha: (info[kCGWindowAlpha as String] as? NSNumber)?.doubleValue ?? 1, size: bounds.size)
+    } })
+}
+
+/// Refuses foreground input while a prompt is on screen, or while that cannot be known.
+private func requireNoPromptOnScreen(during: String) throws {
+    do {
+        try PromptCheck.validateForegroundInput(securityPromptScan(), during: during)
+    } catch let refusal as PromptCheck.Refusal {
+        throw ProviderError.coded(PromptCheck.code, refusal.message)
+    }
+}
+
+/// The element of `pid` that keyboard input would reach.
+private func focusedElement(pid: pid_t) -> AXUIElement? {
+    var value: CFTypeRef?
+    guard AXUIElementCopyAttributeValue(AXUIElementCreateApplication(pid), kAXFocusedUIElementAttribute as CFString, &value) == .success,
+          let value, CFGetTypeID(value) == AXUIElementGetTypeID() else { return nil }
+    return (value as! AXUIElement)
+}
+
+/// Scans a window and its sheets for a password entry field (`SecureFieldScan`). Only text-entry roles pay for the
+/// extra metadata reads.
+private func secureFieldScan(_ window: AXUIElement) -> SecureFieldScan.Outcome {
+    SecureFieldScan.scan(window, children: { scanArray($0, kAXChildrenAttribute as String) }, sheets: { element in
+        // Sheets hang off windows; some apps list them only under AXSheets.
+        guard let role = scanRole(element) else { return nil }
+        guard role == kAXWindowRole as String else { return [] }
+        guard let children = scanArray(element, kAXChildrenAttribute as String), let sheets = scanArray(element, "AXSheets") else { return nil }
+        return sheets.filter { sheet in !children.contains { CFEqual($0, sheet) } }
+    }, field: { element in
+        guard let role = scanRole(element) else { return nil }
+        guard SecureInputPolicy.isEntry(role: role) else { return SecureInputPolicy.Field(role: role) }
+        // The role is reused; a failed read of any other attribute leaves the scan incomplete.
+        return SecureInputPolicy.Field.read(role: role) { axStringRead(element, $0) }
+    })
+}
+
+/// An element list for the sign-in scan: empty when the element has none, nil when the read failed (a timeout,
+/// an app that stopped answering), which makes the scan incomplete.
+private func scanArray(_ element: AXUIElement, _ attribute: String) -> [AXUIElement]? {
+    var value: CFTypeRef?
+    switch AXUIElementCopyAttributeValue(element, attribute as CFString, &value) {
+    case .success: return value.flatMap { $0 as? [AXUIElement] } ?? (value == nil ? [] : nil)
+    case .noValue, .attributeUnsupported: return []
+    default: return nil
+    }
+}
+
+/// The element's role for the sign-in scan; nil when it cannot be read.
+private func scanRole(_ element: AXUIElement) -> String? {
+    var value: CFTypeRef?
+    guard AXUIElementCopyAttributeValue(element, kAXRoleAttribute as CFString, &value) == .success else { return nil }
+    return value as? String
+}
+
+/// One attribute read with its Accessibility status: absent (`.noValue`, unsupported) is not a failure; a timeout or
+/// an app that stopped answering is.
+private func axStringRead(_ element: AXUIElement, _ attribute: String) -> SecureInputPolicy.AttributeRead {
+    var value: CFTypeRef?
+    switch AXUIElementCopyAttributeValue(element, attribute as CFString, &value) {
+    case .success: return .value(value as? String)
+    case .noValue, .attributeUnsupported: return .value(nil)
+    default: return .failed
+    }
+}
+
+/// What the shared password-field classification reads (`SecureInputPolicy.isSecure`); nil when a read failed.
+private func secureFieldRead(_ element: AXUIElement) -> SecureInputPolicy.Field? {
+    SecureInputPolicy.Field.read { axStringRead(element, $0) }
+}
+
+/// Refuses text for a password field, and text whose `recipient` (the element that would receive it) is unknown.
+/// `others` are further elements it could reach (the snapshot's focused element), checked when known.
+private func rejectSecureInput(method: String, key: String?, recipient: AXUIElement?, others: [AXUIElement?] = []) throws {
+    guard SecureInputPolicy.entersText(method: method, key: key) else { return }
+    do {
+        // Read with their status: a recipient whose subrole (or any attribute) read failed is not an ordinary field.
+        try SecureInputPolicy.validate(method: method, key: key, recipient: recipient.flatMap(secureFieldRead),
+                                       others: others.compactMap { $0 }.map(secureFieldRead))
+    } catch is SecureInputPolicy.UnknownRecipient {
+        throw ProviderError.coded(SecureInputPolicy.UnknownRecipient.code, SecureInputPolicy.UnknownRecipient.message)
+    } catch {
+        throw ProviderError.coded(SecureInputPolicy.code, SecureInputPolicy.message)
+    }
+}
+
+/// A check of the app's focused element, run once the target window is key (see `deliverKeys`): before synthetic
+/// keys go out and between typed pairs. A focus Accessibility cannot name refuses the rest of the text.
+/// `unchanged()` then confirms, last before a foreground pair, that focus is still on the element `check()` cleared:
+/// focus can move to a password field in the same window while the other checks run.
+private final class FocusedFieldCheck {
+    private let method: String
+    private let key: String?
+    private let pid: pid_t
+    private var cleared: AXUIElement?
+
+    init(_ method: String, key: String?, pid: pid_t) {
+        self.method = method
+        self.key = key
+        self.pid = pid
+    }
+
+    func check() throws {
+        let element = focusedElement(pid: pid)
+        try rejectSecureInput(method: method, key: key, recipient: element)
+        cleared = element
+    }
+
+    func unchanged() throws {
+        guard SecureInputPolicy.entersText(method: method, key: key) else { return }
+        guard let cleared, let now = focusedElement(pid: pid), CFEqual(cleared, now) else {
+            throw ProviderError.coded(SecureInputPolicy.UnknownRecipient.code, "keyboard focus moved to another element while it was being checked; the rest was not sent. Observe again")
+        }
+    }
+}
+
+/// The person's stop switch as the relay passed it for actions made of several steps (`stopControl`).
+private func stopSwitch(_ params: [String: JSONValue]) -> StopSwitch? {
+    guard case let .object(control)? = params["stopControl"], let path = control["path"]?.string,
+          let generation = control["generation"]?.number, generation >= 0 else { return nil }
+    return StopSwitch(path: path, generation: UInt64(generation))
+}
+
+/// Which arguments of an action the agent cursor marks.
+private enum CursorTarget { case element, elementOrPoint, drop }
+
+/// The person's `control.json`, as the relay passes it with every action (`stopControl.path`); it also holds the
+/// agent cursor's setting (`overlay`).
+private func controlPath(_ params: [String: JSONValue]) -> String? {
+    guard case let .object(control)? = params["stopControl"] else { return nil }
+    return control["path"]?.string
+}
+
+private func stopped(_ error: Error) -> Error {
+    guard let cancelled = error as? StepwiseInput.Cancelled else { return error }
+    return ProviderError.coded(StopSwitch.code, cancelled.description)
+}
 
 private func requiredString(_ params: [String: JSONValue], _ key: String) throws -> String {
     guard let value = params[key]?.string, !value.isEmpty else {
@@ -1378,16 +2576,11 @@ private func enableManualAccessibilityIfNeeded(_ appElement: AXUIElement, app: A
     _ = AXUIElementSetAttributeValue(appElement, "AXEnhancedUserInterface" as CFString, kCFBooleanTrue)
 }
 
-private func focusedWindow(appElement: AXUIElement, app: AppDescriptor, allowRecovery: Bool) throws -> AXUIElement {
+/// Read-only: never brings the app forward (`ForegroundRestoreArming.claimRecovery`).
+private func focusedWindow(appElement: AXUIElement, app: AppDescriptor) throws -> AXUIElement {
     let systemWide = AXUIElementCreateSystemWide()
     if let window = lookupUsableWindow(systemWide: systemWide, appElement: appElement, app: app) {
         return window
-    }
-    if allowRecovery {
-        recoverWindow(app)
-        if let window = lookupUsableWindow(systemWide: systemWide, appElement: appElement, app: app) {
-            return window
-        }
     }
     var settledWindow: AXUIElement?
     let outcome = PermissionTrustSettling.settle {
@@ -1663,36 +2856,86 @@ private func clickPointer(
     modifiers: [KeyModifier],
     snapshot: Snapshot,
     foreground: Bool,
-    element: AXUIElement? = nil
+    element: AXUIElement? = nil,
+    baseline: CaptureRecord? = nil,
+    isStopped: @escaping () -> Bool = { false }
 ) throws {
     try requireOnScreenWindow(snapshot)
+    let late = LateCaptureCheck(baseline: baseline, target: snapshot.windowId, points: [point])
     if foreground {
-        try Input.click(at: point, button: button, count: count, modifiers: modifiers, targetWindow: snapshot)
+        do {
+            try Input.click(at: point, button: button, count: count, modifiers: modifiers, targetWindow: snapshot, stillCurrent: late.stillCurrent,
+                            isStopped: isStopped)
+        } catch let SyntheticMouseClickDelivery.FenceFailure.captureChanged(delivered) {
+            throw late.refusal(delivered: delivered, of: count)
+        }
         return
     }
-    let hitElement: AXUIElement
-    if let element {
-        hitElement = element
-    } else {
-        var found: AXUIElement?
-        guard Float(point.x).isFinite, Float(point.y).isFinite,
-              AXUIElementCopyElementAtPosition(AXUIElementCreateApplication(snapshot.app.pid), Float(point.x), Float(point.y), &found) == .success,
-              let found
-        else {
-            throw ProviderError.coded("background_unavailable", "cannot identify the background click target; run get-app-state again or retry with --restore-window")
+    // A hit test that fails after the capture check passed may mean the target closed meanwhile: the capture is
+    // checked again, so a closed target answers stale_capture (observe again), not background_unavailable.
+    let hit = try CaptureTargetLoss.afterCheckPassed(captureStillCurrent: baseline == nil ? nil : late.stillCurrent,
+                                                     stale: { late.refusal(delivered: 0, of: count) }) { () throws -> BackgroundInputTransport.PointerHit in
+        let hitElement: AXUIElement
+        if let element {
+            hitElement = element
+        } else {
+            var found: AXUIElement?
+            guard Float(point.x).isFinite, Float(point.y).isFinite,
+                  AXUIElementCopyElementAtPosition(AXUIElementCreateApplication(snapshot.app.pid), Float(point.x), Float(point.y), &found) == .success,
+                  let found
+            else {
+                throw ProviderError.coded("background_unavailable", "cannot identify the background click target; run get-app-state again or retry with --restore-window")
+            }
+            hitElement = found
         }
-        hitElement = found
+        return try backgroundClickHit(hitElement, snapshot: snapshot)
     }
-    let hit = try backgroundClickHit(hitElement, snapshot: snapshot)
     try requireBackgroundClickAllowed(hit)
-    try withTransportErrors {
+    // Checked again just before each mouse-down, inside the key-window scope a WebKit click needs: its focus change
+    // can open a sheet over the point after the last check.
+    let pressed = try withTransportErrors {
         try BackgroundInputTransport.click(
             backgroundTarget(snapshot),
             at: point,
             button: button,
             clickCount: count,
             flags: eventFlags(modifiers),
-            hit: hit
+            hit: hit,
+            stillCurrent: late.stillCurrent,
+            isStopped: isStopped
+        )
+    }
+    guard pressed == max(count, 1) else { throw late.refusal(delivered: pressed, of: count) }
+}
+
+/// Re-checks a capture (or an element's baseline read) at the last moment before input, and remembers why it failed.
+private final class LateCaptureCheck {
+    let baseline: CaptureRecord?
+    let target: CGWindowID
+    let points: [CGPoint]
+    private(set) var problem: String?
+
+    init(baseline: CaptureRecord?, target: CGWindowID, points: [CGPoint]) {
+        self.baseline = baseline
+        self.target = target
+        self.points = points
+    }
+
+    func stillCurrent() -> Bool {
+        guard let baseline else { return true }
+        problem = captureProblem(baseline, target: target, points: points)
+        return problem == nil
+    }
+
+    func refusal(delivered: Int, of total: Int) -> Error {
+        let why = problem ?? "the screen changed"
+        guard delivered > 0 else {
+            return ProviderError.coded("stale_capture", "\(why) just before the input was sent; nothing was pressed or scrolled. Observe again and use a new screenshot")
+        }
+        return DetailedProviderError(
+            code: "stale_capture",
+            message: "\(why) after \(delivered) of \(max(total, 1)) presses; the rest were not sent and what the delivered ones did is unknown, observe before anything else",
+            details: ["effect": "unknown"]
         )
     }
 }
@@ -1713,7 +2956,7 @@ private func requireBackgroundClickAllowed(_ hit: BackgroundInputTransport.Point
     }
 }
 
-private func scrollPointer(at point: CGPoint, direction: String, pages: Double, snapshot: Snapshot, params: [String: JSONValue]) throws {
+private func scrollPointer(at point: CGPoint, direction: String, pages: Double, snapshot: Snapshot, params: [String: JSONValue], baseline: CaptureRecord? = nil) throws {
     try requireOnScreenWindow(snapshot)
     guard let delta = boundedInteger(max(1, (12 * pages).rounded()), as: Int32.self) else {
         throw ProviderError.coded("invalid_argument", "pages is out of range")
@@ -1721,13 +2964,25 @@ private func scrollPointer(at point: CGPoint, direction: String, pages: Double, 
     let wheel1: Int32 = direction == "up" ? delta : direction == "down" ? -delta : 0
     let wheel2: Int32 = direction == "left" ? delta : direction == "right" ? -delta : 0
     if isForegroundRequest(params) {
-        try requireTargetWindowFocused(snapshot, restoreWindowRequested: true)
-        try Input.scroll(at: point, wheel1: wheel1, wheel2: wheel2, targetWindow: snapshot)
+        let late = LateCaptureCheck(baseline: baseline, target: snapshot.windowId, points: [point])
+        do {
+            try requireTargetWindowFocused(snapshot, restoreWindowRequested: true)
+        } catch where !late.stillCurrent() {
+            // A sheet that took focus also changed the screen: the caller should observe again.
+            throw late.refusal(delivered: 0, of: 1)
+        }
+        do {
+            try Input.scroll(at: point, wheel1: wheel1, wheel2: wheel2, targetWindow: snapshot, stillCurrent: late.stillCurrent)
+        } catch SyntheticMouseClickDelivery.FenceFailure.captureChanged {
+            throw late.refusal(delivered: 0, of: 1)
+        }
         return
     }
-    try withTransportErrors {
-        try BackgroundInputTransport.scroll(backgroundTarget(snapshot), at: point, wheel1: wheel1, wheel2: wheel2)
+    let late = LateCaptureCheck(baseline: baseline, target: snapshot.windowId, points: [point])
+    let scrolled = try withTransportErrors {
+        try BackgroundInputTransport.scroll(backgroundTarget(snapshot), at: point, wheel1: wheel1, wheel2: wheel2, stillCurrent: late.stillCurrent)
     }
+    guard scrolled else { throw late.refusal(delivered: 0, of: 1) }
 }
 
 private func requireOnScreenWindow(_ snapshot: Snapshot) throws {
@@ -1736,16 +2991,93 @@ private func requireOnScreenWindow(_ snapshot: Snapshot) throws {
     }
 }
 
-private func deliverKeys(_ events: [CGEvent], snapshot: Snapshot, params: [String: JSONValue]) throws {
+/// When the helper last posted keys at the HID tap, which the input clock counts like the person's (see `TypingPause`).
+nonisolated(unsafe) private var ownKeyPosts: TypingPause.OwnKeys?
+
+/// Posts one delivery's keys at the HID tap and records the span from its first post to its latest, so a refused
+/// check (nothing posted) or a key the person presses before the first post is never taken for the helper's.
+private final class OwnKeyPoster {
+    private var first: Double?
+
+    func post(_ event: CGEvent) {
+        let at = Date().timeIntervalSince1970
+        let from = first ?? at
+        first = from
+        event.post(tap: .cghidEventTap)
+        ownKeyPosts = TypingPause.OwnKeys(from: from, until: Date().timeIntervalSince1970)
+    }
+}
+
+/// Seconds since the last key press or modifier change at the HID level, as the CLI's idle gate reads its clock;
+/// nil when it cannot be read.
+private func secondsSinceKeyboardInput() -> Double? {
+    let seconds = [CGEventType.keyDown, .flagsChanged]
+        .map { CGEventSource.secondsSinceLastEventType(.hidSystemState, eventType: $0) }
+        .min() ?? .infinity
+    return seconds.isFinite ? seconds : nil
+}
+
+/// Whether the person is typing in the app `pid` (it is in front, a key in the last few seconds that was not the
+/// helper's), as `typingState` reports it and the checks before dispatch decide it.
+private func typingDecision(pid: pid_t) -> TypingPause.Decision {
+    TypingPause.decide(targetPid: pid, frontmostPid: currentForegroundApplication()?.processIdentifier,
+                       secondsSinceKey: secondsSinceKeyboardInput(), own: ownKeyPosts, now: Date().timeIntervalSince1970)
+}
+
+/// Refuses an action whose target app the person started typing in after the CLI's wait: refused outright
+/// (`user_active`, reason `typing`), never resent; the caller observes again.
+private func refuseIfPersonTyping(pid: pid_t) throws {
+    guard case let .personTyping(seconds) = typingDecision(pid: pid) else { return }
+    throw DetailedProviderError(
+        code: TypingPause.code,
+        message: "the person started typing in this app just before the action; nothing was sent. Observe again before acting",
+        details: ["reason": "typing", "secondsSinceKey": seconds.map { String(format: "%.2f", $0) } ?? "", "typingWindowSeconds": String(TypingPause.windowSeconds)]
+    )
+}
+
+/// `isStopped`, when given, is checked before each down/up pair (text events come in pairs, so no key is held).
+/// `recipient` is checked once the target window is key, just before the first event, so the element it inspects is
+/// the one the keys will reach.
+private func deliverKeys(_ events: [CGEvent], snapshot: Snapshot, params: [String: JSONValue], isStopped: (() -> Bool)? = nil,
+                         recipient: FocusedFieldCheck? = nil) throws {
     if isForegroundRequest(params) {
-        try requireTargetWindowFocused(snapshot, restoreWindowRequested: true)
-        for event in events {
-            event.post(tap: .cghidEventTap)
+        // Foreground keys go to whatever is in front: before each pair, the target window (not just its app) must
+        // still be the focused one and no password or consent prompt may have opened; after the focused-field read
+        // the window is checked again, and then that focus is still on the field that was cleared. The person's state is read before the check: nothing that reads AX sits
+        // between it and the keys.
+        let recipientCheck = {
+            try ForegroundKeyCheck.run(
+                windowFocused: { try requireTargetWindowFocused(snapshot, restoreWindowRequested: true) },
+                noPrompt: { try requireNoPromptOnScreen(during: "the rest of the keys") },
+                field: { try recipient?.check() },
+                sameField: { try recipient?.unchanged() },
+                appInFront: {
+                    guard currentForegroundApplication()?.processIdentifier == snapshot.app.pid else {
+                        throw ProviderError.coded("window_not_focused", "another app came to the front while the keys were being checked; the rest was not sent. Observe again")
+                    }
+                }
+            )
         }
+        guard let isStopped else {
+            // A key or shortcut is one chord: checked once, then posted whole, so a check that fails after the
+            // key-down (Cmd+W closing the window) cannot leave a key or modifier held.
+            try ForegroundDispatch.run(
+                prepare: prepareForegroundRestore,
+                check: recipientCheck,
+                arm: armForegroundRestore,
+                act: { let poster = OwnKeyPoster(); for event in events { poster.post(event) } }
+            )
+            return
+        }
+        // Typed text: every pair is a whole character, so a check between pairs leaves nothing held.
+        prepareForegroundRestore()
+        let poster = OwnKeyPoster()
+        try KeyPairDelivery.deliver(events, isStopped: isStopped, checkRecipient: recipientCheck) { armForegroundRestore(); poster.post($0) }
         return
     }
     try withTransportErrors {
-        try BackgroundInputTransport.sendKeys(events, to: backgroundTarget(snapshot))
+        try BackgroundInputTransport.sendKeys(events, to: backgroundTarget(snapshot), isStopped: isStopped,
+                                              checkRecipient: recipient.map { recipient in { try recipient.check() } })
     }
 }
 
@@ -1851,11 +3183,33 @@ private func currentForegroundApplication() -> NSRunningApplication? {
     return DispatchQueue.main.sync { NSWorkspace.shared.frontmostApplication }
 }
 
+/// The current foreground request's restoration (nil outside foreground requests). Requests are handled one at a time.
+nonisolated(unsafe) private var activeForegroundRestore: ForegroundRestoreArming<ForegroundRestoreScope>?
+
+/// Records the person's state; call before the last recipient check, never between it and the input.
+private func prepareForegroundRestore() {
+    activeForegroundRestore?.prepare()
+}
+
+/// Restoration is owed: call at the first actual side effect (an event post, an activation, an AX action or write).
+private func armForegroundRestore() {
+    activeForegroundRestore?.arm()
+}
+
+/// An AX action or write during a foreground request: it can open or focus another app even when the target
+/// already had focus, so restoration is owed from here.
+private func foregroundAXSideEffect() {
+    prepareForegroundRestore()
+    armForegroundRestore()
+}
+
 private func recoverWindow(
     _ app: AppDescriptor,
     windowId: CGWindowID? = nil,
     windowBounds: CGRect? = nil
 ) {
+    // Once per request, at its start: a later raise could cover an app the person chose after the first one.
+    guard activeForegroundRestore?.claimRecovery() ?? true else { return }
     let appElement = AXUIElementCreateApplication(app.pid)
     // Do not reopen/raise an input window that already owns focus. Finder's
     // AXFocusedWindow is absent while its standalone rename editor is active.
@@ -1865,6 +3219,8 @@ private func recoverWindow(
         if let focused = copyElement(appElement, kAXFocusedWindowAttribute as String),
            windowId == nil && windowBounds == nil || windowMatchesCapture(focused, windowId: windowId, windowBounds: windowBounds) { return }
     }
+    prepareForegroundRestore()
+    armForegroundRestore()
     _ = app.app.unhide()
     _ = app.app.activate(options: [.activateAllWindows])
     if let bundleId = app.bundleId {
@@ -1950,13 +3306,7 @@ private func snapshotWindowIndexKey(_ query: String, _ windowIndex: Int) -> Stri
 }
 
 private func snapshotNamespace(_ params: [String: JSONValue]) -> String {
-    if let session = params["session"]?.string, !session.isEmpty {
-        return "session:\(session)"
-    }
-    if let worktree = params["worktree"]?.string, !worktree.isEmpty {
-        return "worktree:\(worktree)"
-    }
-    return "default"
+    SnapshotNamespace.of(grant: params["grantNamespace"]?.string, session: params["session"]?.string, worktree: params["worktree"]?.string)
 }
 
 private func namespacedSnapshotKey(_ namespace: String, _ key: String) -> String {
@@ -2111,26 +3461,31 @@ private enum AccessibilityMessaging {
     }
 }
 
-private func performAction(_ element: AXUIElement, _ action: String) throws -> Bool {
-    var names: CFArray?
-    let start = CFAbsoluteTimeGetCurrent()
-    let namesResult = AXUIElementCopyActionNames(element, &names)
-    if AccessibilityMessaging.timedOut(namesResult, since: start) {
-        throw AccessibilityMessaging.appNotResponding(nil)
+/// `checkpoint` runs after the (possibly slow) supported-action lookup and the restore bookkeeping, immediately
+/// before the action.
+private func performAction(_ element: AXUIElement, _ action: String, checkpoint: () throws -> Void = {}) throws -> Bool {
+    try CheckedAction.perform(supported: {
+        var names: CFArray?
+        let start = CFAbsoluteTimeGetCurrent()
+        let namesResult = AXUIElementCopyActionNames(element, &names)
+        if AccessibilityMessaging.timedOut(namesResult, since: start) {
+            throw AccessibilityMessaging.appNotResponding(nil)
+        }
+        guard namesResult == .success, let names = names as? [String] else { return false }
+        return names.contains(where: { $0.caseInsensitiveCompare(action) == .orderedSame })
+    }, checkpoint: {
+        prepareForegroundRestore()
+        try checkpoint()
+    }) {
+        let pressStart = CFAbsoluteTimeGetCurrent()
+        armForegroundRestore()
+        let result = AXUIElementPerformAction(element, action as CFString)
+        // Why: falling through to another route after a delivered but unanswered press ran the action twice.
+        if AccessibilityMessaging.timedOut(result, since: pressStart) {
+            throw AccessibilityMessaging.unanswered(action)
+        }
+        return result == .success
     }
-    guard namesResult == .success,
-          let names = names as? [String],
-          names.contains(where: { $0.caseInsensitiveCompare(action) == .orderedSame })
-    else {
-        return false
-    }
-    let pressStart = CFAbsoluteTimeGetCurrent()
-    let result = AXUIElementPerformAction(element, action as CFString)
-    // Why: falling through to another route after a delivered but unanswered press ran the action twice.
-    if AccessibilityMessaging.timedOut(result, since: pressStart) {
-        throw AccessibilityMessaging.unanswered(action)
-    }
-    return result == .success
 }
 
 private func isSettable(_ element: AXUIElement, _ attribute: String) -> Bool {
@@ -2177,11 +3532,10 @@ private func center(_ localFrame: CGRect?, in windowBounds: CGRect) -> CGPoint? 
     return CGPoint(x: windowBounds.minX + localFrame.midX, y: windowBounds.minY + localFrame.midY)
 }
 
+/// The `NSScreen.screens` index of the display `bounds` (Quartz, global) is on.
 private func screenIndex(for bounds: CGRect) -> Int? {
-    guard let index = NSScreen.screens.firstIndex(where: { $0.frame.intersects(bounds) }) else {
-        return nil
-    }
-    return index
+    let screens = NSScreen.screens.map { ($0.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber)?.uint32Value }
+    return ScreenshotGeometry.screenIndex(for: bounds, screens: screens) { CGDisplayBounds($0) }
 }
 
 private func coordinatePoint(params: [String: JSONValue], xKey: String, yKey: String, snapshot: Snapshot) throws -> CGPoint {
@@ -2278,6 +3632,7 @@ private final class TreeRenderer {
     static let maxDepth = 64
 
     var appStoppedResponding: Bool { reader.appStoppedResponding }
+    var holdsSecureField: Bool { reader.sawSecureField }
 
     init(windowBounds: CGRect, focused: AXUIElement?, compactBrowserTabs: Bool) {
         self.windowBounds = windowBounds
@@ -2558,8 +3913,12 @@ private final class AXSnapshotReader {
         return copyArray(element, kAXChildrenAttribute as String) ?? []
     }
 
+    /// Set when a value was redacted: the tree read holds a password field.
+    private(set) var sawSecureField = false
+
     func valueString(_ element: AXUIElement, role: String) -> String? {
         if isSecureTextElement(element, role: role) {
+            if SecureInputPolicy.isEntry(role: role) { sawSecureField = true }
             return "[redacted]"
         }
         if let string = stringAttribute(element, kAXValueAttribute as String) {
@@ -2715,22 +4074,17 @@ private final class AXSnapshotReader {
         return Array((visible.isEmpty ? rows : visible).prefix(20))
     }
 
+    /// The same classification the input routes use (`SecureInputPolicy.isSecure`).
     func isSecureTextElement(_ element: AXUIElement, role: String) -> Bool {
-        guard SnapshotRenderHeuristics.shouldProbeSecureTextMetadata(role: role) else {
-            return false
-        }
-        let haystack = [
-            role,
-            stringAttribute(element, kAXSubroleAttribute as String) ?? "",
-            stringAttribute(element, kAXTitleAttribute as String) ?? "",
-            stringAttribute(element, kAXDescriptionAttribute as String) ?? "",
-            placeholderString(element) ?? "",
-        ].joined(separator: " ").lowercased()
-        return haystack.contains("secure") ||
-            haystack.contains("password") ||
-            haystack.contains("passcode") ||
-            haystack.contains("verification code") ||
-            haystack.contains("one-time code")
+        // Cheap role filter first: buttons and containers skip the four extra AX reads during traversal.
+        guard SnapshotRenderHeuristics.shouldProbeSecureTextMetadata(role: role) else { return false }
+        return SecureInputPolicy.isSecure(SecureInputPolicy.Field(
+            role: role,
+            subrole: stringAttribute(element, kAXSubroleAttribute as String),
+            title: stringAttribute(element, kAXTitleAttribute as String),
+            label: stringAttribute(element, kAXDescriptionAttribute as String),
+            placeholder: placeholderString(element)
+        ))
     }
 
     private func isPlainTextSubtree(_ element: AXUIElement, maxDepth: Int) -> Bool {
@@ -3016,7 +4370,7 @@ private struct WindowCapture {
         return nil
     }
 
-    private static func captureImageWithScreenCaptureKit(windowId: CGWindowID, bounds: CGRect) -> CGImage? {
+    static func captureImageWithScreenCaptureKit(windowId: CGWindowID, bounds: CGRect) -> CGImage? {
         try? BlockingAsync.run(timeout: 3) {
             let content = try await SCShareableContent.current
             guard let window = content.windows.first(where: { $0.windowID == windowId }) else {
@@ -3024,7 +4378,8 @@ private struct WindowCapture {
             }
             let filter = SCContentFilter(desktopIndependentWindow: window)
             let configuration = SCStreamConfiguration()
-            let scale = NSScreen.screens.first(where: { $0.frame.intersects(bounds) })?.backingScaleFactor ?? NSScreen.main?.backingScaleFactor ?? 2
+            // The filter knows the window's own display scale; screen frames use another origin.
+            let scale = CGFloat(filter.pointPixelScale)
             configuration.width = size_t(max(1, Int((bounds.width * scale).rounded(.up))))
             configuration.height = size_t(max(1, Int((bounds.height * scale).rounded(.up))))
             configuration.scalesToFit = true
@@ -3067,13 +4422,18 @@ private enum Input {
         button: MouseButtonSelection,
         count: Int,
         modifiers: [KeyModifier],
-        targetWindow: Snapshot
+        targetWindow: Snapshot,
+        stillCurrent: () -> Bool = { true },
+        isStopped: () -> Bool = { false }
     ) throws {
         guard let source = CGEventSource(stateID: .combinedSessionState) else {
             throw ProviderError.coded("accessibility_error", "failed to create event source")
         }
         let flags = eventFlags(modifiers)
+        // Recorded before the delivery's recipient checks; owed only once an event is posted.
+        prepareForegroundRestore()
         let target = syntheticClickRecipient(pid: targetWindow.app.pid, windowId: targetWindow.windowId)
+        prepareForegroundRestore()
         try withRecipientErrors {
             try SyntheticMouseClickDelivery.deliver(
                 clickCount: count,
@@ -3106,8 +4466,13 @@ private enum Input {
                     }
                     return event
                 },
-                post: { $0.post(tap: .cghidEventTap) },
-                pause: { _ = usleep($0) }
+                post: { armForegroundRestore(); $0.post(tap: .cghidEventTap) },
+                pause: { _ = usleep($0) },
+                stillCurrent: stillCurrent,
+                isStopped: isStopped,
+                checkPrompt: { delivered in
+                    try requireNoPromptOnScreen(during: delivered == 0 ? "the click" : "the rest of the click (\(delivered) press(es) already went through)")
+                }
             )
         }
     }
@@ -3117,6 +4482,9 @@ private enum Input {
             try body()
         } catch let failure as SyntheticMouseClickDelivery.FenceFailure {
             switch failure {
+            case .captureChanged:
+                // The caller knows which capture and why; it reports this one.
+                throw failure
             case let .recipientChanged(expected, actual, deliveredPresses):
                 let actualDescription = actual.map {
                     "pid \($0.ownerPID) window \($0.windowID)"
@@ -3124,48 +4492,67 @@ private enum Input {
                 let recovery = deliveredPresses == 0
                     ? "bring the target window forward, run get-app-state again, and retry"
                     : "\(deliveredPresses) press(es) may already have been delivered; run get-app-state and verify state before retrying"
-                throw ProviderError.coded(
-                    "window_not_focused",
-                    "pointer input aborted because target pid \(expected.ownerPID) window \(expected.windowID) is no longer the focused topmost recipient (current: \(actualDescription)); \(recovery)"
-                )
+                let message = "pointer input aborted because target pid \(expected.ownerPID) window \(expected.windowID) is no longer the focused topmost recipient (current: \(actualDescription)); \(recovery)"
+                guard deliveredPresses == 0 else {
+                    // Part of a multi-click already landed: say so in a field, not only in the message.
+                    throw DetailedProviderError(code: "window_not_focused", message: message, details: ["effect": "unknown"])
+                }
+                throw ProviderError.coded("window_not_focused", message)
             }
         }
     }
 
-    static func scroll(at point: CGPoint, wheel1: Int32, wheel2: Int32, targetWindow: Snapshot) throws {
+    static func scroll(at point: CGPoint, wheel1: Int32, wheel2: Int32, targetWindow: Snapshot, stillCurrent: () -> Bool = { true }) throws {
         let move = try mouseEvent(.mouseMoved, at: point)
         guard let wheel = CGEvent(scrollWheelEvent2Source: nil, units: .line, wheelCount: 2, wheel1: wheel1, wheel2: wheel2, wheel3: 0) else {
             throw ProviderError.coded("accessibility_error", "failed to create scroll event")
         }
         wheel.location = point
+        prepareForegroundRestore()
         try withRecipientErrors {
             try SyntheticMouseClickDelivery.deliverScroll(
                 move: move, wheel: wheel,
                 target: syntheticClickRecipient(pid: targetWindow.app.pid, windowId: targetWindow.windowId),
                 currentObservation: { currentSyntheticClickRecipient(snapshot: targetWindow, point: point) },
-                post: { $0.post(tap: .cghidEventTap) },
-                pause: { _ = usleep($0) }
+                post: { armForegroundRestore(); $0.post(tap: .cghidEventTap) },
+                pause: { _ = usleep($0) },
+                stillCurrent: stillCurrent
             )
         }
     }
 
-    static func drag(from start: CGPoint, to end: CGPoint, targetWindow: Snapshot) throws {
+    static func drag(
+        from start: CGPoint, to end: CGPoint, targetWindow: Snapshot, stillCurrent: (PointerCheckpoint) -> Bool = { _ in true },
+        isStopped: () -> Bool = { false }
+    ) throws -> DragFinish {
         let move = try mouseEvent(.mouseMoved, at: start)
         let down = try mouseEvent(.leftMouseDown, at: start)
         let up = try mouseEvent(.leftMouseUp, at: end)
-        let dragged = try (1...10).map { step in
-            let progress = CGFloat(step) / 10
-            return try mouseEvent(.leftMouseDragged, at: CGPoint(x: start.x + (end.x - start.x) * progress, y: start.y + (end.y - start.y) * progress))
-        }
+        let points = DragSequence.points(from: start, to: end)
+        let dragged = try points.map { try mouseEvent(.leftMouseDragged, at: $0) }
+        // `releases[i]` lets go where the pointer is before move `i` (a Stop, or a recipient that changed); the last
+        // one is also the release when the drag stops before its last move.
+        let releases = try ([start] + points.dropLast()).map { try mouseEvent(.leftMouseUp, at: $0) }
+        let stopUp = releases[releases.count - 1]
+        var finish = DragFinish.atDestination
+        prepareForegroundRestore()
         try withRecipientErrors {
-            try SyntheticMouseClickDelivery.deliverDrag(
-                move: move, down: down, dragged: dragged, up: up,
+            finish = try SyntheticMouseClickDelivery.deliverDrag(
+                move: move, down: down, dragged: dragged, up: up, releases: releases, isStopped: isStopped,
                 target: syntheticClickRecipient(pid: targetWindow.app.pid, windowId: targetWindow.windowId),
                 currentObservation: { currentSyntheticClickRecipient(snapshot: targetWindow, point: start) },
-                post: { $0.post(tap: .cghidEventTap) },
-                pause: { _ = usleep($0) }
+                // While the button is held, hit-test where the pointer goes next (move `i`), the destination included.
+                observeAt: { index in
+                    currentSyntheticClickRecipient(snapshot: targetWindow, point: index < points.count ? points[index] : end)
+                },
+                checkPrompt: { try requireNoPromptOnScreen(during: "the rest of the drag (the button was let go where the pointer was; the drag may already have had an effect)") },
+                post: { armForegroundRestore(); $0.post(tap: .cghidEventTap) },
+                pause: { _ = usleep($0) },
+                stopUp: stopUp,
+                stillCurrent: stillCurrent
             )
         }
+        return finish
     }
 
     static func keyEvents(_ key: String) throws -> [CGEvent] {
@@ -3234,7 +4621,9 @@ private enum TextInput {
         let start = String.Index(utf16Offset: startOffset, in: current)
         let end = String.Index(utf16Offset: endOffset, in: current)
         let next = String(current[..<start]) + text + String(current[end...])
+        foregroundAXSideEffect()
         let writeStart = CFAbsoluteTimeGetCurrent()
+        foregroundAXSideEffect()
         let result = AXUIElementSetAttributeValue(element, kAXValueAttribute as CFString, next as CFString)
         // Why: typing the text as keys after an unanswered write could enter it twice.
         if AccessibilityMessaging.timedOut(result, since: writeStart) {
@@ -3299,26 +4688,9 @@ private enum TextInput {
         guard let value = AXValueCreate(.cfRange, &mutableRange) else {
             return false
         }
+        foregroundAXSideEffect()
         return AXUIElementSetAttributeValue(element, kAXSelectedTextRangeAttribute as CFString, value) == .success
     }
-}
-
-private func isSelectAllHotkey(_ key: String) -> Bool {
-    let parts = key
-        .lowercased()
-        .replacingOccurrences(of: " ", with: "")
-        .replacingOccurrences(of: "-", with: "+")
-        .split(separator: "+")
-        .map(String.init)
-    guard parts.last == "a" else {
-        return false
-    }
-    let modifiers = Set(parts.dropLast())
-    return modifiers.contains("cmd") ||
-        modifiers.contains("command") ||
-        modifiers.contains("meta") ||
-        modifiers.contains("cmdorctrl") ||
-        modifiers.contains("commandorcontrol")
 }
 
 private struct KeyModifier {
@@ -3333,20 +4705,11 @@ private struct ParsedKey {
 
 private enum KeyMap {
     static func parse(_ spec: String) throws -> ParsedKey {
-        let parts = spec.split(separator: "+").map { String($0).lowercased() }
-        var modifiers: [KeyModifier] = []
-        var keyName: String?
-        for part in parts {
-            if let modifier = modifier(part) {
-                modifiers.append(modifier)
-            } else {
-                keyName = part
-            }
+        // One parse for what is delivered and for the password-field check (KeyChord): exactly one key.
+        guard let chord = KeyChord.parse(spec), let keyCode = codes[chord.key] else {
+            throw ProviderError.coded("invalid_argument", "unsupported key; give modifiers and exactly one key, such as CmdOrCtrl+S")
         }
-        guard let keyName, let keyCode = codes[keyName] else {
-            throw ProviderError.coded("invalid_argument", "unsupported key '\(spec)'")
-        }
-        return ParsedKey(keyCode: keyCode, modifiers: modifiers)
+        return ParsedKey(keyCode: keyCode, modifiers: chord.modifiers.compactMap(modifier))
     }
 
     static func parseModifiers(_ spec: String?) throws -> [KeyModifier] {
@@ -4672,6 +6035,10 @@ private func handleRequest(
         return ["id": request.id, "ok": true, "result": result]
     } catch let error as ActionObservationFailure {
         return error.response(requestId: request.id)
+    } catch let error as DetailedProviderError {
+        var detail: [String: Any] = ["code": error.code, "message": error.message]
+        for (key, value) in error.details { detail[key] = value }
+        return ["id": request.id, "ok": false, "error": detail]
     } catch let error as ProviderError {
         return ["id": request.id, "ok": false, "error": ["code": error.code, "message": error.message]]
     } catch {

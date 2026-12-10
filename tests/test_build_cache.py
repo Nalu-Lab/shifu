@@ -1,6 +1,7 @@
 import json
 import os
 from pathlib import Path
+import shlex
 import shutil
 import subprocess
 import sys
@@ -260,6 +261,17 @@ for key in ['SHIFU_REMOTE_BUILD_DIR','SHIFU_CRYPTO_BUILD_DIR','SHIFU_REMOTE_TOOL
         value = next(json.loads(line) for line in out.stdout.splitlines() if line.startswith('{"target"'))
         self.assertEqual(value['target'], str(self.path('desktop')))
         self.assertEqual(value['args'], ['build', '--debug'])
+
+    def test_release_desktop_build_has_an_hour_not_the_default_limit(self):
+        # The release profile (fat LTO, one codegen unit) can take a slow runner past the 20-minute default;
+        # package.sh builds the app through build:desktop, whose own limit is one hour (docs/RELEASING.md).
+        repo = SCRIPT.parents[1]
+        self.assertIn('npm --prefix "$root/app" run build:desktop', (repo / 'scripts/release/package.sh').read_text())
+        package = json.loads((repo / 'app/package.json').read_text())
+        words = shlex.split(package['scripts']['build:desktop'])
+        options = words[words.index('run'):words.index('--')]
+        self.assertIn('--timeout-seconds', options, 'build:desktop would fall back to the 1200 s default')
+        self.assertEqual(float(options[options.index('--timeout-seconds') + 1]), 3600)
 
 
 if __name__ == '__main__':

@@ -30,6 +30,8 @@ jobs:
       - run: python3 scripts/release/test_update_manifest.py
       # Package links: relink-docs.py (run by package.sh and package-remote-mac.sh).
       - run: python3 scripts/release/test_relink_docs.py
+      # The portrait encoder never writes over its lossless masters (encode-portraits.py).
+      - run: python3 scripts/test_encode_portraits.py
 
   # Pull requests test the CLI on Linux: GitHub's macOS runners are often unavailable for 15 minutes and the run is
   # cancelled before a step runs. The few tests that need macOS say why they are ignored elsewhere (`ignore = "..."`).
@@ -114,6 +116,6 @@ jobs:
         run: |
           npm ci
           # One file at a time: both start Vite in app/ and share its dependency cache.
-          npm test -- --no-file-parallelism tests/update-card.test.mjs tests/sidebar-resize.test.mjs tests/preview-sandbox.test.mjs tests/task-lead.test.mjs tests/task-record.test.mjs tests/sleep-idle.test.mjs tests/team-bar.test.mjs
+          npm test -- --no-file-parallelism tests/update-card.test.mjs tests/sidebar-resize.test.mjs tests/preview-sandbox.test.mjs tests/task-lead.test.mjs tests/task-record.test.mjs tests/sleep-idle.test.mjs tests/team-bar.test.mjs tests/computer-watch.test.mjs tests/idle-animations.test.mjs
         env:
           SHIFU_TEST_CONNECTOR: ${{ github.workspace }}/web/test/ci-connector.cjs

@@ -186,7 +186,7 @@ Shifu's rule is "files are the interface". All of these live at the fixed place 
   directory as the system reports it (not `$HOME`, not `SHIFU_COMPUTER_HOME`), so every relay driving the real Mac
   sees the same Stop and policy and writes to the one record the panel reads, whatever computer home its caller chose.
   Only test builds may point them elsewhere.
-- `control.json`: `{"v":1,"stopped":false,"stoppedAt":null,"stopGeneration":0,"overlay":true}`. Written by the desktop app or by
+- `control.json`: `{"v":1,"stopped":false,"stoppedAt":null,"stopGeneration":0,"overlay":false}`. Written by the desktop app or by
   `shifu computer stop-all` / `resume`. While `stopped` is true, the relay refuses every request that changes the
   screen with `computer_stopped`, and every read that would touch the foreground (`--restore-window`,
   `--foreground-fallback`); plain background reads still work. The check runs just before dispatch, after any idle
@@ -202,7 +202,7 @@ before it stops. The rule
   stale copy can never clear a Stop or roll back the generation. Stop also revokes every grant for good (`revokedAt` is set);
   Resume does not bring grants back, so each task asks again. Anyone may stop. Only the person resumes: the button in
   the desktop app, or `shifu computer resume`, which asks macOS to confirm the owner (as `shifu sign` does).
-  `overlay` turns the agent cursor (PR F) on or off.
+  `overlay` turns the agent cursor (PR F) on or off; only `true` turns it on, and a missing key means off.
 - `grants/<conversation>.json` (PR D): `{"v":1,"conversation","task","tokenSha256","apps":[bundle IDs],
   "foreground":bool,"expiresAt","approvedAt","revokedAt","generation"}`. `generation` is the `stopGeneration` when the
   person approved it, written under the same `control.lock`; a grant is valid only while it equals the current
@@ -222,8 +222,8 @@ Computer item in the app menu and in the task's menu, and a badge on it while a 
   until Resume. A global hotkey (Control-Option-Command-period) does the same from anywhere.
 - **Agent cursor (PR F)**: a transparent, click-through, non-activating panel above other windows, drawn by the
   helper. It shows a soft ring that glides to each action's point and a small spark burst on click, then fades out
-  within a second. It never takes focus or moves the real pointer, and screenshots leave it out. On by default, off
-  in the panel or with `overlay: false`.
+  within a second. It never takes focus or moves the real pointer, and screenshots leave it out. Off by default
+  (Eddie, 2026-12-07): the panel's switch turns it on (`overlay: true`).
 
 ## 7. Review record
 

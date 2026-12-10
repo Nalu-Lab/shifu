@@ -21,10 +21,11 @@ pub fn validate(method: &str, params: &Value) -> Result<(), String> {
         if params["restoreWindow"] == true || params["foregroundFallback"] == true || params["briefForeground"] == true {
             return Err(crate::lang::tr("--background-only 不能使用前台恢复或前台读取兜底", "--background-only cannot use foreground restore or the foreground read fallback").into());
         }
-        if !matches!(method, "handshake" | "listApps" | "listWindows" | "getAppState" | "setValue") {
+        if !matches!(method, "handshake" | "listApps" | "listWindows" | "getAppState" | "getDesktopState" | "zoom" | "setValue") {
             return Err(crate::lang::tr("--background-only 仅支持读取和文本框 set-value；当前动作可能改变焦点、打开窗口或使用合成输入／剪贴板，未执行", "--background-only only supports reads and set-value on text fields; this action may change focus, open windows or use synthetic input/the clipboard, so it was not run").into());
         }
     }
+    validate_observation(method, params)?;
     let waiting = has_any(params, WAIT_OPTIONS);
     if !params["waitFor"].is_null() && params["waitFor"] == params["waitForGone"] {
         return Err(crate::lang::tr("等待出现和消失的文字不能相同", "The text to wait to appear and to disappear cannot be the same").into());
@@ -50,11 +51,11 @@ pub fn validate(method: &str, params: &Value) -> Result<(), String> {
     if params["ancestors"] == true && params["match"].is_null() && params["role"].is_null() { return Err(crate::lang::tr("--ancestors 需要和 --match 或 --role 一起用", "--ancestors needs --match or --role").into()); }
     if params["timeoutMs"].as_u64().is_some_and(|n| n > 30000) { return Err(crate::lang::tr("--timeout-ms 最多 30000 毫秒", "--timeout-ms is at most 30000 milliseconds").into()); }
     if params["idleWaitMs"].as_u64().is_some_and(|n| n > foreground::MAX_IDLE_WAIT_MS) { return Err(crate::lang::tr("--idle-wait-ms 最多 600000 毫秒", "--idle-wait-ms is at most 600000 milliseconds").into()); }
-    if !params["idleWaitMs"].is_null() && foreground::reason(method, params).is_none() {
-        return Err(crate::lang::tr("--idle-wait-ms 只用于需要前台／剪贴板的请求（等本人空闲的上限）", "--idle-wait-ms is only for requests that need the foreground/clipboard (the most to wait for the person to be idle)").into());
+    if !params["idleWaitMs"].is_null() && foreground::reason(method, params).is_none() && !foreground::changes_screen(method) {
+        return Err(crate::lang::tr("--idle-wait-ms 只用于动作（等本人停止打字、或等本人空闲后用前台／剪贴板的上限）", "--idle-wait-ms is only for actions (the most to wait for the person to stop typing, or to be idle before the foreground/clipboard is used)").into());
     }
-    if !params["timeoutMs"].is_null() && !waiting && foreground::reason(method, params).is_none() {
-        return Err(crate::lang::tr("--timeout-ms 需要至少一个等待条件，或用于需要前台／剪贴板的请求（等本人空闲的上限）", "--timeout-ms needs at least one wait condition, or a request that needs the foreground/clipboard (the most to wait for the person to be idle)").into());
+    if !params["timeoutMs"].is_null() && !waiting && foreground::reason(method, params).is_none() && !foreground::changes_screen(method) {
+        return Err(crate::lang::tr("--timeout-ms 需要至少一个等待条件，或用于动作（等本人停止打字或空闲的上限）", "--timeout-ms needs at least one wait condition, or an action (the most to wait for the person to stop typing or be idle)").into());
     }
     if params["keepForeground"] == true && params["restoreWindow"] != true {
         return Err(crate::lang::tr("--keep-foreground 只和 --restore-window 一起用", "--keep-foreground only goes with --restore-window").into());
@@ -68,6 +69,67 @@ pub fn validate(method: &str, params: &Value) -> Result<(), String> {
     }
     if !params["expectPath"].is_null() && params["expectPath"] == params["expectMissingPath"] {
         return Err(crate::lang::tr("存在和不存在条件不能指向同一路径", "The exists and missing conditions cannot name the same path").into());
+    }
+    Ok(())
+}
+
+/// The keys each new observation request takes; anything else is refused rather than silently ignored.
+const DESKTOP_KEYS: &[&str] = &["session", "display", "noScreenshot", "screenshotFormat", "screenshotScale", "screenshotMaxEdge", "backgroundOnly"];
+const ZOOM_KEYS: &[&str] = &["session", "app", "windowId", "display", "x", "y", "width", "height", "screenshotFormat", "backgroundOnly"];
+/// Methods that act on a window and return its snapshot, so they can carry element frames.
+const WINDOW_SNAPSHOT_METHODS: &[&str] = &["getAppState", "click", "performSecondaryAction", "setValue", "typeText", "pasteText", "pressKey", "hotkey", "scroll", "drag"];
+
+/// get-desktop-state, zoom, element frames and capture IDs.
+fn validate_observation(method: &str, params: &Value) -> Result<(), String> {
+    let only = |keys: &[&str]| -> Result<(), String> {
+        let extra: Vec<&String> = params.as_object().map(|o| o.keys().filter(|k| !keys.contains(&k.as_str())).collect()).unwrap_or_default();
+        match extra.first() {
+            None => Ok(()),
+            Some(key) => Err(crate::trf!("{method} 不接受 {key}", "{method} does not take {key}")),
+        }
+    };
+    match method {
+        "getDesktopState" => only(DESKTOP_KEYS)?,
+        "zoom" => {
+            only(ZOOM_KEYS)?;
+            // A window (--app and --window-id) or a display (--display, answered with needs_grants until grants).
+            let display = !params["display"].is_null();
+            if display && (!params["app"].is_null() || !params["windowId"].is_null()) {
+                return Err(crate::lang::tr("zoom 只放大一个窗口（--app 和 --window-id）或一个显示器（--display），不能同时给", "zoom takes one window (--app and --window-id) or one display (--display), not both").into());
+            }
+            let target: &[&str] = if display { &[] } else { &["windowId"] };
+            for key in target.iter().chain(["x", "y", "width", "height"].iter()) {
+                if params[key].is_null() { return Err(crate::trf!("zoom 需要 {key}", "zoom needs {key}")); }
+            }
+            if params["width"].as_f64() == Some(0.0) || params["height"].as_f64() == Some(0.0) {
+                return Err(crate::lang::tr("zoom 的宽和高需大于零", "zoom's width and height must be greater than zero").into());
+            }
+        }
+        _ => {
+            for (key, owner) in [("display", "get-desktop-state"), ("width", "zoom"), ("height", "zoom")] {
+                if !params[key].is_null() { return Err(crate::trf!("{key} 只用于 {owner}", "{key} is only for {owner}")); }
+            }
+        }
+    }
+    if params["elementFrames"] == true && !WINDOW_SNAPSHOT_METHODS.contains(&method) {
+        return Err(crate::lang::tr("--element-frames 只用于读取或操作窗口", "--element-frames is only for reading or acting on a window").into());
+    }
+    if let Some(id) = params.get("captureId") {
+        if id.as_str().is_none_or(|s| s.trim().is_empty()) { return Err(crate::lang::tr("--capture-id 不能为空", "--capture-id cannot be empty").into()); }
+        let coordinates: &[&str] = match method {
+            "click" | "scroll" => &["x", "y"],
+            "drag" => &["fromX", "fromY", "toX", "toY"],
+            _ => return Err(crate::lang::tr("--capture-id 只用于坐标点击、滚动和拖拽", "--capture-id is only for coordinate clicks, scrolls and drags").into()),
+        };
+        if has_any(params, &["elementIndex", "fromElementIndex", "toElementIndex"]) || coordinates.iter().any(|k| params[*k].is_null()) {
+            return Err(crate::lang::tr("--capture-id 只用于坐标动作，不和控件索引同用", "--capture-id is only for coordinate actions, not with element indexes").into());
+        }
+        if params["restoreWindow"] == true {
+            return Err(crate::lang::tr(
+                "--capture-id 不和 --restore-window 同用：带核对的坐标动作在后台执行。要在前台操作，先把窗口拿到前台，再重新观察，然后操作",
+                "--capture-id does not go with --restore-window: guarded coordinate actions run in the background. For foreground work, raise the window first, observe again, then act",
+            ).into());
+        }
     }
     Ok(())
 }
@@ -134,10 +196,31 @@ fn conditions(options: &Value, response: &Value) -> Result<Vec<Value>, String> {
     Ok(checks)
 }
 
+/// Fields at the top of a request that every sub-request carries to the relay: who asked, the stop generation
+/// noted when the request started (a Stop since then refuses the rest of it), and the caller's grant tokens.
+const CARRIED: [&str; 4] = ["stopGeneration", "conversation", "task", "grantTokens"];
+
+fn carried(request: &Value, mut sub: Value) -> Value {
+    for key in CARRIED {
+        if !request[key].is_null() { sub[key] = request[key].clone(); }
+    }
+    sub
+}
+
+/// A read made only to prepare the request (its capability handshake, the windows before a --wait-for-window
+/// action). It carries the request's stop generation, so a Stop is refused before anything else (even an app that
+/// has quit), but the relay does not record its refusal (`preparing`): the caller records the request itself
+/// (`computer::dispatch`), so the record names the action, once.
+fn preparing(request: &Value, sub: Value) -> Value {
+    let mut sub = carried(request, sub);
+    sub["preparing"] = json!(true);
+    sub
+}
+
 fn window_query(request: &Value) -> Value {
     let mut params = request["params"].as_object().unwrap().clone();
     params.retain(|key, _| matches!(key.as_str(), "app" | "session" | "backgroundOnly"));
-    json!({"id":request["id"],"method":"listWindows","params":params})
+    carried(request, json!({"id":request["id"],"method":"listWindows","params":params}))
 }
 
 fn window_check(inventory: &Value, title: &str, previous_ids: Option<&HashSet<u64>>) -> Result<Value, String> {
@@ -156,11 +239,36 @@ fn window_check(inventory: &Value, title: &str, previous_ids: Option<&HashSet<u6
 }
 
 #[cfg(test)]
-pub fn execute(request: Value, call: impl FnMut(Value) -> Result<Value, String>) -> Result<Value, String> {
-    execute_gated(request, &foreground::test_gate(foreground::Mode::WhenIdle, vec![f64::MAX]), call)
+pub fn execute(request: Value, mut call: impl FnMut(Value) -> Result<Value, String>) -> Result<Value, String> {
+    execute_gated(request, &foreground::test_gate(foreground::Mode::WhenIdle, vec![f64::MAX]), |r, _| call(r))
 }
 
-pub fn execute_gated(mut request: Value, gate: &Gate, mut call: impl FnMut(Value) -> Result<Value, String>) -> Result<Value, String> {
+/// The code of a request that was abandoned before it was written to the helper (an MCP client cancelled or went
+/// away): nothing reached the helper, so nothing of the person's input since admission is the agent's.
+pub const NOT_SENT: &str = "cancelled_before_send";
+
+/// The response for a request abandoned before it was written.
+pub fn not_sent() -> Value {
+    not_written(NOT_SENT, crate::lang::tr("请求已取消或客户端已断开，未发送给辅助程序", "The request was cancelled or the client went away; it was not sent to the helper"))
+}
+
+/// A failure known to come before any byte of the request was written (the relay could not be reached or started,
+/// the request was too large, the caller gave up): `result.notSent` marks it, so nothing since admission is taken
+/// for the agent's own input. A failure that may come after a write stays an `Err`.
+pub fn not_written(code: &str, message: &str) -> Value {
+    json!({"ok":false,"error":{"code":code,"message":message},
+        "result":{"notSent":true,"recovery":{"automaticRetry":false,"actionReported":false,"nextStep":"stop"}}})
+}
+
+/// `call` sends one request; the check it is given runs just before the write and, when it returns a response,
+/// that response stands in for the request, which is not written (`runtime::call_unless`).
+pub fn execute_gated(mut request: Value, gate: &Gate, mut call: impl FnMut(Value, &dyn Fn() -> Option<Value>) -> Result<Value, String>) -> Result<Value, String> {
+    let mut call_now = |request: Value| call(request, &|| None);
+    // Capabilities the caller requires beyond what the request itself needs (`requires`: [category, capability,
+    // label]; MCP's actions), checked first, so their refusal is this request's one refusal.
+    let required_by_caller: Vec<(String, String, String)> = request.as_object_mut().and_then(|o| o.remove("requires"))
+        .and_then(|v| v.as_array().cloned()).unwrap_or_default().iter()
+        .filter_map(|e| Some((e[0].as_str()?.to_string(), e[1].as_str()?.to_string(), e[2].as_str()?.to_string()))).collect();
     let params = &request["params"];
     let verification_capabilities = [
         (params["backgroundOnly"] == true && request["method"] != "handshake", "input", "backgroundOnly", "background_only_unsupported", crate::lang::tr("严格后台模式", "strict background mode")),
@@ -170,42 +278,69 @@ pub fn execute_gated(mut request: Value, gate: &Gate, mut call: impl FnMut(Value
         (request["method"] == "typeText" && !params["elementIndex"].is_null(), "actions", "typeTextElement", "feature_unsupported", crate::lang::tr("按控件索引输入文字", "typing text by element index")),
         // Without it an older helper would leave the person's desktop with the target app in front.
         (params["restoreWindow"] == true || params["foregroundFallback"] == true, "input", "foregroundRestore", "feature_unsupported", crate::lang::tr("前台操作后还原原应用、窗口和鼠标位置", "restoring the previous app, window and mouse position after foreground actions")),
+        (request["method"] == "getDesktopState", "observation", "desktopState", "feature_unsupported", crate::lang::tr("桌面状态与显示器截图", "desktop state and display screenshots")),
+        (request["method"] == "zoom", "observation", "zoom", "feature_unsupported", crate::lang::tr("窗口区域放大", "zooming into a window region")),
+        (params["elementFrames"] == true, "observation", "screenshotPixelFrames", "feature_unsupported", crate::lang::tr("控件截图像素框", "element frames in screenshot pixels")),
+        // An older helper would ignore the ID and click a screen that may have changed.
+        (!params["captureId"].is_null(), "actions", "captureId", "feature_unsupported", crate::lang::tr("截图 captureId 核对", "checking a screenshot's captureId")),
+        // An older helper would ignore the snapshot ID and use whatever snapshot it holds.
+        (!params["snapshotId"].is_null(), "actions", "snapshotBinding", "feature_unsupported", crate::lang::tr("按快照核对控件索引", "binding element indexes to the snapshot they were read from")),
     ];
-    if verification_capabilities.iter().any(|&(required, ..)| required) {
+    if !required_by_caller.is_empty() || verification_capabilities.iter().any(|&(required, ..)| required) {
         // Older helpers ignore unknown parameters. Verify support before sending the target request.
-        let capabilities = call(json!({"id":1,"method":"handshake","params":{}}))?;
+        let capabilities = call_now(preparing(&request, json!({"id":1,"method":"handshake","params":{}})))?;
         if capabilities["ok"] == false { return Ok(capabilities); }
+        let unsupported = |category: &str, capability: &str, code: &str, label: &str| json!({"ok":false,"error":{
+            "code":code,
+            "message":crate::trf!("当前辅助程序不支持{label}，目标请求未发送；请更新 Shifu 后运行 shifu computer install", "The current helper does not support {label}; the target request was not sent. Update Shifu, then run shifu computer install")
+        },"result":{"unsupported":format!("{category}.{capability}"),"recovery":{"automaticRetry":false,"actionReported":false,"nextStep":"stop"}}});
+        let supports = |category: &str, capability: &str| capabilities["ok"] == true && capabilities["result"]["supports"][category][capability] == true;
+        for (category, capability, label) in &required_by_caller {
+            if !supports(category, capability) { return Ok(unsupported(category, capability, "feature_unsupported", label)); }
+        }
         for (required, category, capability, code, label) in verification_capabilities {
-            if !required || (capabilities["ok"] == true && capabilities["result"]["supports"][category][capability] == true) {
-                continue;
-            }
-            return Ok(json!({"ok":false,"error":{
-                "code":code,
-                "message":crate::trf!("当前辅助程序不支持{label}，目标请求未发送；请使用匹配的新辅助程序", "The current helper does not support {label}; the target request was not sent. Use a matching newer helper")
-            },"result":{"recovery":{"automaticRetry":false,"actionReported":false,"nextStep":"stop"}}}));
+            if required && !supports(category, capability) { return Ok(unsupported(category, capability, code, label)); }
         }
     }
     // After the helper is known to restore, before anything is sent that could take the foreground.
     let params = &request["params"];
     let foreground_budget = params["idleWaitMs"].as_u64().or_else(|| params["timeoutMs"].as_u64())
         .map_or(foreground::DEFAULT_WAIT, Duration::from_millis);
-    let mut gate_details = match foreground::reason(request["method"].as_str().unwrap_or(""), &request["params"]) {
+    let gate_reason = foreground::reason(request["method"].as_str().unwrap_or(""), &request["params"]);
+    let mut gate_details = match gate_reason {
         None => None,
         Some(reason) => match foreground::admit(gate, reason, foreground_budget) {
             Ok(details) => Some(details),
             Err(refusal) => return Ok(refusal),
         },
     };
+    // An action aimed at the app the person is typing in waits for them to stop, before anything is resolved or sent
+    // (foreground::wait_while_typing); a request that needs the foreground has just waited for them to be idle,
+    // which covers typing. Reads never wait. The question is a read that prepares the action (`preparing`) but
+    // carries no stop generation: the CLI reads the switch itself before each question (`computer::dispatch`), and
+    // a Stop is refused and recorded as the action itself.
+    let mut typing_waited = Duration::ZERO;
+    if gate.typing_wait && gate_reason.is_none() && foreground::changes_screen(request["method"].as_str().unwrap_or("")) {
+        let mut question = preparing(&request, json!({"id":1,"method":"typingState","params":{"app":request["params"]["app"].clone()}}));
+        question.as_object_mut().unwrap().remove("stopGeneration");
+        match foreground::wait_while_typing(gate, foreground_budget, || call_now(question.clone()))? {
+            Ok(waited) => typing_waited = waited,
+            Err(refusal) => return Ok(refusal),
+        }
+    }
     let mut options = json!({});
     for &key in OPTIONS {
         if let Some(value) = request["params"].as_object_mut().unwrap().remove(key) { options[key] = value; }
     }
     let waiting = has_any(&options, WAIT_OPTIONS);
+    // While waiting, a response is a poll the caller may never get (a later one replaces it, or the wait fails):
+    // the relay records it but keeps none of its screenshots as the window's last seen state.
+    if waiting { request["interim"] = json!(true); }
     let tree_wait = has_any(&options, &["waitFor", "waitForGone", "waitForEnabled"]);
     let window_title = options["waitForWindow"].as_str();
     let is_read = request["method"] == "getAppState";
     let window_baseline = if !is_read && window_title.is_some() {
-        let inventory = call(window_query(&request))?;
+        let inventory = call_now(preparing(&request, window_query(&request)))?;
         if inventory["ok"] != true { return Ok(inventory); }
         let result = &inventory["result"];
         let pid = result["app"]["pid"].as_u64().ok_or(crate::lang::tr("无法确定窗口所属进程，动作未发送", "Cannot tell which process owns the window; the action was not sent"))?;
@@ -220,20 +355,52 @@ pub fn execute_gated(mut request: Value, gate: &Gate, mut call: impl FnMut(Value
     let filtered = FILTERS.iter().any(|key| !options[key].is_null());
     if waiting || filtered { request["params"]["fullTree"] = json!(true); }
     if !options["waitForEnabled"].is_null() { request["params"]["includeEnabledElements"] = json!(true); }
+    // Under a wait the caller keeps only the last response, so no response in the loop may become the helper's
+    // baseline of what the caller saw (an element index sent by pixels is checked against that baseline).
+    if waiting { request["params"]["mayDiscard"] = json!(true); }
     // A client that saw only matching rows cannot reconstruct the next delta.
     if filtered { request["params"]["treeViewFiltered"] = json!(true); }
     let timeout = Duration::from_millis(options["timeoutMs"].as_u64().unwrap_or(5000));
     let start = Instant::now();
     let explicit_window = !request["params"]["windowId"].is_null() || !request["params"]["windowIndex"].is_null();
-    let response = call(request.clone());
+    // Starting the relay can take seconds: the person may have come back meanwhile, so admission is checked again
+    // right before the write, without waiting. A refusal then is the answer, and nothing is written.
+    let readmitted = std::cell::RefCell::new(None);
+    let recheck = || {
+        let reason = gate_reason.filter(|_| gate_details.is_some())?;
+        match foreground::admit(gate, reason, Duration::ZERO) {
+            Ok(fresh) => { *readmitted.borrow_mut() = Some(fresh); None }
+            Err(mut refusal) => { refusal["result"]["notSent"] = json!(true); Some(refusal) }
+        }
+    };
+    let response = call(request.clone(), &recheck);
+    // The helper refused because the person started typing after the wait: nothing was sent, and their keys are
+    // theirs, not the helper's.
+    let typing_refused = matches!(&response, Ok(r) if r["error"]["code"] == "user_active" && r["error"]["reason"] == "typing");
+    let sent = !matches!(&response, Ok(r) if r["result"]["notSent"] == true);
+    if let (Some(details), Some(fresh)) = (&mut gate_details, readmitted.into_inner()) {
+        // Only input after the last admission can be the agent's.
+        for key in ["admittedAt", "idleSeconds"] { details[key] = fresh[key].clone(); }
+    }
     if let Some(details) = &mut gate_details {
-        gate.remember(details);
+        // Only input the helper may have made is the agent's; a request never written made none.
+        if sent && !typing_refused { gate.remember(details); }
         details.as_object_mut().unwrap().remove("admittedAt");
     }
     let mut response = response?;
+    if typing_refused && response["result"]["foregroundGate"].is_null() {
+        if !response["result"].is_object() { response["result"] = json!({}); }
+        let since = response["error"]["secondsSinceKey"].as_str().and_then(|s| s.parse::<f64>().ok());
+        response["result"]["foregroundGate"] = json!({"reason":"typing","secondsSinceKey":since,"atDispatch":true});
+    }
+    if !typing_waited.is_zero() && response["result"].is_object() {
+        response["result"]["typingPause"] = json!({"waitedMs": typing_waited.as_millis() as u64});
+    }
+    // A refusal at the last check carries its own measurement (the person active again, or typing), which stays.
     if let Some(details) = &gate_details
-        && response["result"].is_object() { response["result"]["foregroundGate"] = details.clone(); }
+        && response["result"].is_object() && response["result"]["foregroundGate"].is_null() { response["result"]["foregroundGate"] = details.clone(); }
     let action = response["result"]["action"].clone();
+    let typing_pause = response["result"]["typingPause"].clone();
     let mut used_foreground = false;
     let mut fallback_skipped: Option<&str> = None;
     loop {
@@ -262,7 +429,7 @@ pub fn execute_gated(mut request: Value, gate: &Gate, mut call: impl FnMut(Value
         let check_results = (|| {
             let mut checks = conditions(&options, &response)?;
             if let (Some(title), Some(query)) = (window_title, &window_request) {
-                checks.push(window_check(&call(query.clone())?, title, window_baseline.as_ref())?);
+                checks.push(window_check(&call(query.clone(), &|| None)?, title, window_baseline.as_ref())?);
             }
             Ok(checks)
         })();
@@ -301,7 +468,7 @@ pub fn execute_gated(mut request: Value, gate: &Gate, mut call: impl FnMut(Value
         request["method"] = json!("getAppState");
         request["params"].as_object_mut().unwrap().retain(|k, _| SCREENSHOT_OPTIONS.contains(&k.as_str())
             || matches!(k.as_str(), "app" | "session" | "windowId" | "windowIndex" | "noScreenshot" | "fullTree"
-                | "treeViewFiltered" | "backgroundOnly" | "includeEnabledElements"));
+                | "treeViewFiltered" | "backgroundOnly" | "includeEnabledElements" | "elementFrames" | "mayDiscard"));
         let interval = if options["foregroundFallback"] == true { (timeout / 2).min(Duration::from_millis(200)) } else { Duration::from_millis(200) };
         std::thread::sleep(interval.min(timeout.saturating_sub(start.elapsed())));
         if target_lost { continue; }
@@ -316,7 +483,24 @@ pub fn execute_gated(mut request: Value, gate: &Gate, mut call: impl FnMut(Value
                 Err(refusal) => fallback_skipped = Some(if refusal["error"]["code"] == "user_active" { "user_active" } else { "foreground_disabled" }),
             }
         }
-        response = match call(request.clone()) {
+        // A poll that may bring the window forward checks the person once more right before the write, as the
+        // first request does: the relay may have restarted, and they may have come back while it did.
+        let brief = request["params"]["briefForeground"] == true;
+        let recheck = || {
+            if !brief { return None; }
+            foreground::admit(gate, "foreground_fallback", Duration::ZERO).err()
+                .map(|mut refusal| { refusal["result"]["notSent"] = json!(true); refusal })
+        };
+        let mut polled = call(request.clone(), &recheck);
+        if brief && matches!(&polled, Ok(r) if r["result"]["notSent"] == true) {
+            // Not written: poll in the background instead, and try the fallback again on a later poll.
+            let code = polled.as_ref().map_or("", |r| r["error"]["code"].as_str().unwrap_or(""));
+            fallback_skipped = Some(if code == "foreground_disabled" { "foreground_disabled" } else { "user_active" });
+            used_foreground = false;
+            request["params"].as_object_mut().unwrap().remove("briefForeground");
+            polled = call(request.clone(), &|| None);
+        }
+        response = match polled {
             Ok(response) => response,
             Err(message) if !action.is_null() => {
                 json!({"ok":false,"error":{"code":"observation_failed","message":message},"result":{"postcondition":{"state":"observation_failed"}}})
@@ -331,21 +515,47 @@ pub fn execute_gated(mut request: Value, gate: &Gate, mut call: impl FnMut(Value
             response["result"]["action"]["verification"]["scope"] = json!("element");
         }
         response["result"]["action"]["taskCompletion"] = json!("not_checked");
+        // The poll that answered last does not know the action waited for the person to stop typing.
+        if !typing_pause.is_null() { response["result"]["typingPause"] = typing_pause; }
     }
-    if response["ok"] == false {
+    // The CLI's own refusal while the person keeps typing already says what to do next.
+    let gate_refusal = response["error"]["code"] == "user_active" && response["result"]["recovery"].is_object();
+    if response["ok"] == false && !gate_refusal {
         if !response["result"].is_object() { response["result"] = json!({}); }
         let (next_step, message) = match response["error"]["code"].as_str() {
+            // Only the helper's refusal reaches here (the CLI's own carry their recovery): typing started after the
+            // wait, just before dispatch. Nothing was sent, and it is not resent: what the action aimed at may have
+            // changed under the typing.
+            Some("user_active") => ("observe", crate::lang::tr("本人在动作发出前一刻开始在这个应用里打字，动作没有发出、也不会自动重发；先重新观察，确认目标还在，再决定下一步", "The person started typing in this app just before the action was sent; nothing was sent and it is not resent. Observe again to check the target is still there before deciding the next step")),
             Some("permission_denied") => ("check_permissions", crate::lang::tr("请检查辅助功能与屏幕录制权限，完成授权后再决定下一步；不会自动重试", "Check the Accessibility and Screen Recording permissions, and decide the next step once access is granted; nothing is retried automatically")),
+            Some("needs_grants") => ("window_capture", crate::lang::tr("这个辅助程序或转接进程太旧，不能按授权拍整屏；请改用一个窗口的截图或 zoom --app --window-id，或更新 Shifu", "This helper or relay is too old to capture a display within a grant; use a window's screenshot or zoom --app --window-id instead, or update Shifu")),
+            Some("display_capture_not_actionable") => ("observe", crate::lang::tr("显示器截图和显示器区域 zoom 的 captureId 只用来看，不能用来瞄准动作，什么也没发送；先观察目标窗口（get-app-state，或带 --window-id 的 zoom），用那张截图的 captureId", "A display screenshot's or display zoom's captureId is for looking, not for aiming; nothing was sent. Observe the target window (get-app-state, or zoom with --window-id) and use that capture's captureId")),
+            Some("pixel_fallback_needs_background") => ("use_background", crate::lang::tr("这个控件只能按像素点击或滚动，前台模式不这样做；请去掉 --restore-window 重试，走带核对的后台路径", "This element can only be clicked or scrolled by pixels, which foreground mode does not do; retry without --restore-window so the checked background path is used")),
+            Some("computer_stopped") => ("stop", crate::lang::tr("本人已停止 Agent 操作这台 Mac；不要重试或绕过，等本人恢复后再重新观察", "The person has stopped agents on this Mac; do not retry or get around it, and observe again once they resume")),
+            Some("sign_in_protected" | "secure_field_protected") => ("stop", crate::lang::tr("这个窗口或表单里有密码框：登录和认证由本人完成，Agent 不在里面输入或点击；请本人处理", "This window or form has a password field: signing in is the person's to do, and agents neither type nor click in it; ask the person")),
+            Some("window_unchecked") => ("stop", crate::lang::tr("这个窗口太大（或层级太深），查不完是否有密码框，所以不接受 Agent 输入；请本人完成这一步", "This window is too large (or too deep) to check fully for a password field, so it takes no agent input; ask the person to do this step")),
+            Some("recipient_unknown") => ("observe", crate::lang::tr("辅助功能说不出键盘焦点在哪个输入框，文字没有发出（或只发出了一部分）；先观察，再用 type-text --element-index 或 set-value 指定输入框", "Accessibility cannot say which field has keyboard focus, so the text was not sent (or only partly); observe, then name the field with type-text --element-index or set-value")),
+            // The relay's own advice says which (ask, wait, or stop); this is for a refusal that lost it.
+            Some("grant_required" | "grant_expired" | "grant_scope") => ("request_grant", crate::lang::tr("没有覆盖这个请求的电脑操作授权：用 shifu computer request --app <bundle-id> --reason <为什么> 申请，等本人在 Shifu 桌面应用里批准后再试；不会自动重试", "No computer-use grant covers this request: ask with shifu computer request --app <bundle-id> --reason <why>, and try again once the person approves it in the Shifu desktop app; nothing is retried automatically")),
+            Some("grant_revoked") => ("stop", crate::lang::tr("本人已收回授权（撤销或停止）；不要绕过，告诉本人，只有本人希望继续时才重新申请", "The person took the grant back (revoked, or Stop); do not get around it, tell the person, and ask again only if they want you to continue")),
+            Some("client_outdated") => ("stop", crate::lang::tr("这个 shifu 命令比转接进程旧；请更新 Shifu 后再试", "This shifu command is older than the relay; update Shifu, then try again")),
+            Some("security_prompt_protected" | "shifu_protected") => ("stop", crate::lang::tr("这是系统安全／授权提示、系统设置或 Shifu 自己的窗口，Agent 不能操作；请本人处理", "This is a system security or consent prompt, System Settings, or Shifu's own window, which agents may not operate; ask the person to handle it")),
             Some("app_blocked" | "invalid_argument" | "background_only_unsupported") => ("stop", crate::lang::tr("请停止当前请求，检查应用限制、后台模式或修正参数后再决定下一步", "Stop this request; check the app's limits or background mode, or fix the options, before deciding the next step")),
             _ => ("observe", crate::lang::tr("请先观察当前状态，确认动作是否已执行，再决定下一步；不会自动重试", "Observe the current state first and confirm whether the action ran before deciding the next step; nothing is retried automatically")),
         };
         let action_reported = !response["result"]["action"].is_null();
-        response["result"]["recovery"] = json!({
-            "automaticRetry": false,
-            "actionReported": action_reported,
-            "nextStep": next_step,
-            "message": message,
-        });
+        // A grant refusal comes with the relay's advice (ask, wait for the person, or stop): kept as it is.
+        // Not after an action that ran: then the advice ("nothing was sent") would be about a later poll, not the action.
+        let relay_advice = response["error"]["code"].as_str().is_some_and(|c| c.starts_with("grant_"))
+            && response["result"]["recovery"]["nextStep"].is_string() && !action_reported;
+        if !relay_advice {
+            response["result"]["recovery"] = json!({
+                "automaticRetry": false,
+                "actionReported": action_reported,
+                "nextStep": next_step,
+                "message": message,
+            });
+        }
     }
     if FILTERS.iter().any(|key| !options[key].is_null()) {
         let snap = &mut response["result"]["snapshot"];
@@ -380,8 +590,13 @@ pub fn execute_gated(mut request: Value, gate: &Gate, mut call: impl FnMut(Value
             let mut view = json!({"filtered":true,"matched":matched,"shown":shown,"omitted":matched - shown,"indexesPreserved":true});
             if options["ancestors"] == true { view["ancestorsShown"] = json!(keep.len() - shown); }
             if !options["within"].is_null() { view["withinFound"] = json!(scope.is_some()); }
+            let shown: HashSet<String> = keep.iter().filter_map(|&i| index_of(all[i])).map(|n| n.to_string()).collect();
             snap["treeText"] = json!(text);
             snap["view"] = view;
+            // Frames follow the rows shown, so a filtered read stays small.
+            if let Some(frames) = snap.get_mut("elementFrames").and_then(|f| f.get_mut("frames")).and_then(Value::as_object_mut) {
+                frames.retain(|index, _| shown.contains(index));
+            }
         }
     }
     Ok(response)
@@ -401,6 +616,17 @@ mod tests {
         assert_eq!(response["ok"], false);
         assert_eq!(response["error"]["code"], "background_only_unsupported");
         assert_eq!(response["result"]["recovery"]["actionReported"], false);
+    }
+
+    #[test]
+    fn a_snapshot_id_is_not_sent_to_a_helper_that_would_ignore_it() {
+        let mut methods = Vec::new();
+        let response = execute(request("click", json!({"elementIndex":3,"snapshotId":"s1"})), |r| {
+            methods.push(r["method"].as_str().unwrap().to_owned());
+            Ok(json!({"ok":true,"result":{"supports":{"actions":{"click":true}}}}))
+        }).unwrap();
+        assert_eq!(methods, ["handshake"]);
+        assert_eq!(response["error"]["code"], "feature_unsupported");
     }
 
     #[test]
@@ -534,6 +760,7 @@ mod tests {
     fn filtered_output_preserves_indexes_and_reports_omissions() {
         let r = execute(request("getAppState", json!({"match":"保存","limit":1})), |_| Ok(snapshot("App=x\nWindow: 保存\n\n0 window\n\t17 button 保存\n\t28 button 另存保存\nThe focused UI element is 17 button 保存."))).unwrap();
         assert_eq!(r["result"]["snapshot"]["treeText"], "\t17 button 保存");
+        assert!(r["result"]["snapshot"].get("elementFrames").is_none(), "frames appear only when asked for");
         assert_eq!(r["result"]["snapshot"]["view"]["matched"], 2);
         assert_eq!(r["result"]["snapshot"]["view"]["shown"], 1);
     }
@@ -584,7 +811,12 @@ mod tests {
         assert!(validate("click", &json!({"restoreWindow":true,"idleWaitMs":600000})).is_ok());
         assert!(validate("pasteText", &json!({"idleWaitMs":0})).is_ok());
         assert!(validate("click", &json!({"restoreWindow":true,"idleWaitMs":600001})).is_err());
-        assert!(validate("click", &json!({"idleWaitMs":1000})).is_err());
+        // A background action waits for the person to stop typing in its app, up to this limit; a read never waits.
+        assert!(validate("click", &json!({"idleWaitMs":1000})).is_ok());
+        // --timeout-ms is that limit too when no postcondition is asked for; a read without a wait has no use for it.
+        assert!(validate("typeText", &json!({"text":"x","timeoutMs":1000})).is_ok());
+        assert!(validate("getAppState", &json!({"timeoutMs":1000})).is_err());
+        assert!(validate("getAppState", &json!({"idleWaitMs":1000})).is_err());
         assert_eq!(foreground::DEFAULT_WAIT, std::time::Duration::from_secs(90));
     }
     #[test]
@@ -631,9 +863,11 @@ mod tests {
     fn foreground_waits_for_the_person_and_never_sends_while_they_are_active() {
         use foreground::{Mode, test_gate};
         for (gate, code) in [(test_gate(Mode::WhenIdle, vec![1.0]), "user_active"), (test_gate(Mode::Never, vec![1000.0]), "foreground_disabled")] {
-            for (method, options) in [("click", json!({"restoreWindow":true,"elementIndex":1,"timeoutMs":0})), ("pasteText", json!({"text":"x","timeoutMs":0}))] {
+            // A copy, cut or paste shortcut reaches the clipboard as paste-text does, in any order of its parts.
+            for (method, options) in [("click", json!({"restoreWindow":true,"elementIndex":1,"timeoutMs":0})), ("pasteText", json!({"text":"x","timeoutMs":0})),
+                ("hotkey", json!({"key":"cmd+v","timeoutMs":0})), ("pressKey", json!({"key":"C+Command","timeoutMs":0})), ("hotkey", json!({"key":"CmdOrCtrl+X","timeoutMs":0}))] {
                 let mut sent = vec![];
-                let r = execute_gated(request(method, options), &gate, |q| {
+                let r = execute_gated(request(method, options), &gate, |q, _| {
                     if q["method"] == "handshake" { return Ok(restoring_helper()); }
                     sent.push(q["method"].clone()); Ok(snapshot("0 window"))
                 }).unwrap();
@@ -643,13 +877,100 @@ mod tests {
             }
         }
         let idle = test_gate(Mode::WhenIdle, vec![30.0]);
-        let r = execute_gated(request("click", json!({"restoreWindow":true,"elementIndex":1})), &idle, |q| {
+        let r = execute_gated(request("click", json!({"restoreWindow":true,"elementIndex":1})), &idle, |q, _| {
             if q["method"] == "handshake" { return Ok(restoring_helper()); }
             Ok(json!({"ok":true,"result":{"action":{"targetWindowId":1}}}))
         }).unwrap();
         assert_eq!(r["ok"], true);
         assert_eq!(r["result"]["foregroundGate"]["idleSeconds"], 30.0);
         assert!(r["result"]["foregroundGate"]["admittedAt"].is_null());
+    }
+    /// `execute` with the typing question on, as outside tests.
+    fn execute_typing(request: Value, mut call: impl FnMut(Value) -> Result<Value, String>) -> Result<Value, String> {
+        let gate = foreground::Gate { typing_wait: true, ..foreground::test_gate(foreground::Mode::WhenIdle, vec![f64::MAX]) };
+        execute_gated(request, &gate, |r, _| call(r))
+    }
+    fn typing_state(typing: bool) -> Value {
+        if typing { json!({"ok":true,"result":{"pid":45,"typing":true,"secondsSinceKey":2.5,"typingWindowSeconds":3}}) }
+        else { json!({"ok":true,"result":{"pid":45,"typing":false,"typingWindowSeconds":3}}) }
+    }
+    #[test]
+    fn an_action_waits_before_it_is_sent_while_the_person_types_then_goes_once() {
+        // A real half-second wait before the click (typing 2.5 s ago), with only 200 ms to see its result after.
+        let gate = foreground::Gate { mode: foreground::Mode::WhenIdle, idle_seconds: foreground::DEFAULT_IDLE_SECONDS,
+            person_idle: Box::new(|| Some(100.0)), sleep: Box::new(std::thread::sleep), clock: None, stop: Box::new(|| false), typing_wait: true };
+        let mut methods = Vec::new();
+        let r = execute_gated(request("click", json!({"elementIndex":1,"idleWaitMs":5000,"waitFor":"Ready","timeoutMs":200})), &gate, |q, _| {
+            let method = q["method"].as_str().unwrap().to_owned();
+            methods.push(method.clone());
+            match method.as_str() {
+                "typingState" => {
+                    // Only the app is asked about, and the question carries no stop generation.
+                    assert_eq!(q["params"], json!({"app":"test"}));
+                    Ok(typing_state(methods.len() == 1))
+                }
+                "click" => { let mut s = snapshot("0 window"); s["result"]["action"] = json!({"targetWindowId":23}); Ok(s) }
+                _ => Ok(snapshot("0 window\n8 text Ready")),
+            }
+        }).unwrap();
+        assert_eq!(methods, ["typingState", "typingState", "click", "getAppState"]);
+        assert_eq!(r["result"]["postcondition"]["state"], "met", "{r}");
+        assert!(r["result"]["typingPause"]["waitedMs"].as_u64().unwrap() >= 500);
+    }
+    #[test]
+    fn an_action_is_not_sent_while_the_person_keeps_typing() {
+        let mut methods = Vec::new();
+        let r = execute_typing(request("typeText", json!({"text":"hello","idleWaitMs":2000})), |q| {
+            methods.push(q["method"].as_str().unwrap().to_owned());
+            Ok(typing_state(true))
+        }).unwrap();
+        assert_eq!(r["error"]["code"], "user_active");
+        assert_eq!(r["result"]["foregroundGate"]["reason"], "typing");
+        assert_eq!(r["result"]["recovery"]["nextStep"], "wait");
+        assert!(methods.len() > 1 && methods.iter().all(|m| m == "typingState"), "{methods:?}");
+    }
+    #[test]
+    fn typing_that_starts_after_the_wait_refuses_the_action_outright() {
+        // Not typing when asked; typing by the time the helper has read the window: refused, nothing sent, and not
+        // sent again.
+        let mut methods = Vec::new();
+        let r = execute_typing(request("typeText", json!({"text":"hello","idleWaitMs":60000})), |q| {
+            methods.push(q["method"].as_str().unwrap().to_owned());
+            Ok(if q["method"] == "typingState" { typing_state(false) }
+               else { json!({"ok":false,"error":{"code":"user_active","message":"typing","reason":"typing","secondsSinceKey":"0.30","typingWindowSeconds":"3"}}) })
+        }).unwrap();
+        assert_eq!(methods, ["typingState", "typeText"]);
+        assert_eq!(r["error"]["code"], "user_active");
+        assert_eq!(r["result"]["foregroundGate"]["reason"], "typing");
+        assert_eq!(r["result"]["foregroundGate"]["secondsSinceKey"], 0.3);
+        assert_eq!(r["result"]["recovery"]["nextStep"], "observe");
+        assert_eq!(r["result"]["recovery"]["actionReported"], false);
+    }
+    #[test]
+    fn a_foreground_request_waits_for_idle_not_typing_and_a_typing_refusal_is_not_the_helpers_input() {
+        let clock = std::env::temp_dir().join(format!("shifu-typing-clock-{}", std::process::id()));
+        let _ = std::fs::remove_file(&clock);
+        let gate = foreground::Gate { clock: Some(clock.clone()), ..foreground::test_gate(foreground::Mode::WhenIdle, vec![30.0]) };
+        let mut methods = Vec::new();
+        let r = execute_gated(request("pasteText", json!({"text":"x"})), &gate, |q, _| {
+            methods.push(q["method"].as_str().unwrap().to_owned());
+            Ok(json!({"ok":false,"error":{"code":"user_active","message":"typing","reason":"typing","secondsSinceKey":"0.10"}}))
+        }).unwrap();
+        // The idle gate (10 s without any input) covers typing: no typing question.
+        assert_eq!(methods, ["pasteText"]);
+        assert_eq!(r["result"]["foregroundGate"]["reason"], "typing", "the refusal keeps its own details");
+        assert!(!clock.exists(), "the person's keys were taken for the helper's");
+    }
+    #[test]
+    fn a_read_that_used_up_its_wait_is_not_given_another() {
+        let mut calls = 0;
+        let r = execute(request("getAppState", json!({"waitFor":"Ready","timeoutMs":150})), |_| {
+            calls += 1;
+            std::thread::sleep(Duration::from_millis(200));
+            Ok(snapshot("0 window"))
+        }).unwrap();
+        assert_eq!((r["error"]["code"].as_str(), calls), (Some("postcondition_timeout"), 1));
+        assert!(r["result"]["postcondition"]["elapsedMs"].as_u64().unwrap() >= 200);
     }
     #[test]
     fn helpers_that_cannot_restore_the_desktop_get_no_foreground_request() {
@@ -664,7 +985,7 @@ mod tests {
     #[test]
     fn foreground_fallback_is_skipped_while_the_person_works() {
         let gate = foreground::test_gate(foreground::Mode::WhenIdle, vec![0.5]);
-        let r = execute_gated(request("getAppState", json!({"waitFor":"body","timeoutMs":20,"foregroundFallback":true})), &gate, |q| {
+        let r = execute_gated(request("getAppState", json!({"waitFor":"body","timeoutMs":20,"foregroundFallback":true})), &gate, |q, _| {
             if q["method"] == "handshake" { return Ok(restoring_helper()); }
             assert_ne!(q["params"]["briefForeground"], true);
             Ok(snapshot("0 window"))
@@ -808,12 +1129,111 @@ mod tests {
         }
     }
     #[test]
+    fn new_observation_requests_need_a_helper_that_knows_them() {
+        for (method, params, capability) in [
+            ("getDesktopState", json!({}), "desktopState"),
+            ("zoom", json!({"windowId":1,"x":0,"y":0,"width":5,"height":5}), "zoom"),
+            ("getAppState", json!({"elementFrames":true}), "screenshotPixelFrames"),
+            ("click", json!({"x":1,"y":2,"captureId":"cap_1"}), "captureId"),
+        ] {
+            let mut sent = Vec::new();
+            let r = execute(json!({"id":1,"method":method,"params":params}), |q| {
+                sent.push(q["method"].as_str().unwrap().to_owned());
+                Ok(json!({"ok":true,"result":{"supports":{"observation":{"screenshot":true},"actions":{"click":true}}}}))
+            }).unwrap();
+            assert_eq!(r["error"]["code"], "feature_unsupported", "{capability}");
+            assert_eq!(sent, ["handshake"], "{capability}: the target request must not reach an old helper");
+        }
+        let mut sent = Vec::new();
+        let r = execute(json!({"id":1,"method":"click","params":{"app":"x","x":1,"y":2,"captureId":"cap_1"}}), |q| {
+            sent.push(q["method"].as_str().unwrap().to_owned());
+            if q["method"] == "handshake" { return Ok(json!({"ok":true,"result":{"supports":{"actions":{"captureId":true}}}})); }
+            assert_eq!(q["params"]["captureId"], "cap_1");
+            Ok(json!({"ok":false,"error":{"code":"stale_capture","message":"window 9 now covers (1, 2)"}}))
+        }).unwrap();
+        assert_eq!(sent, ["handshake", "click"]);
+        assert_eq!(r["error"]["code"], "stale_capture");
+        assert_eq!(r["result"]["recovery"]["nextStep"], "observe");
+        assert_eq!(r["result"]["recovery"]["automaticRetry"], false);
+    }
+
+    #[test]
+    fn a_refused_foreground_pixel_fallback_points_to_the_background_path() {
+        let r = execute(json!({"id":1,"method":"click","params":{"app":"x","elementIndex":3,"restoreWindow":true}}), |q| {
+            if q["method"] == "handshake" { return Ok(json!({"ok":true,"result":{"supports":{"input":{"foregroundRestore":true}}}})); }
+            Ok(json!({"ok":false,"error":{"code":"pixel_fallback_needs_background","message":"retry without --restore-window"}}))
+        }).unwrap();
+        assert_eq!(r["error"]["code"], "pixel_fallback_needs_background");
+        assert_eq!(r["result"]["recovery"]["nextStep"], "use_background");
+    }
+    #[test]
+    fn display_zoom_without_grants_points_to_window_capture() {
+        let r = execute(request("zoom", json!({"display":1,"x":0,"y":0,"width":10,"height":10})), |q| {
+            if q["method"] == "handshake" { return Ok(json!({"ok":true,"result":{"supports":{"observation":{"zoom":true,"displayZoom":false}}}})); }
+            Ok(json!({"ok":false,"error":{"code":"needs_grants","message":"display zoom is off","recovery":"window_capture"}}))
+        }).unwrap();
+        assert_eq!(r["error"]["code"], "needs_grants");
+        assert_eq!(r["error"]["recovery"], "window_capture");
+        assert_eq!(r["result"]["recovery"]["nextStep"], "window_capture");
+    }
+    #[test]
+    fn every_read_inside_a_wait_may_be_discarded() {
+        // A failed wait returns only an error: none of its reads may become the baseline of what the caller saw.
+        let mut seen = Vec::new();
+        let r = execute(request("getAppState", json!({"waitFor":"Ready","timeoutMs":250})), |q| {
+            if q["method"] == "handshake" { return Ok(json!({"ok":true,"result":{"supports":{}}})); }
+            seen.push(q["params"]["mayDiscard"].clone());
+            Ok(json!({"ok":true,"result":{"snapshot":{"window":{"id":9},"treeText":"0 AXWindow Busy"}}}))
+        }).unwrap();
+        assert_eq!(r["error"]["code"], "postcondition_timeout");
+        assert!(seen.len() >= 2, "{seen:?}");
+        assert!(seen.iter().all(|flag| *flag == json!(true)), "{seen:?}");
+        let mut plain = Vec::new();
+        execute(request("getAppState", json!({})), |q| {
+            if q["method"] != "handshake" { plain.push(q["params"].get("mayDiscard").cloned()); }
+            Ok(json!({"ok":true,"result":{"snapshot":{"window":{"id":9},"treeText":""}}}))
+        }).unwrap();
+        assert_eq!(plain, [None]);
+    }
+    #[test]
+    fn stopped_drag_reports_an_unknown_effect_and_asks_to_observe() {
+        let r = execute(request("drag", json!({"fromX":1,"fromY":2,"toX":3,"toY":4,"captureId":"cap_1"})), |q| {
+            if q["method"] == "handshake" { return Ok(json!({"ok":true,"result":{"supports":{"actions":{"captureId":true}}}})); }
+            Ok(json!({"ok":false,"error":{"code":"stale_capture","message":"released short","effect":"unknown"}}))
+        }).unwrap();
+        assert_eq!(r["error"]["effect"], "unknown");
+        assert_eq!(r["result"]["recovery"]["nextStep"], "observe");
+    }
+    #[test]
+    fn filtered_reads_keep_only_the_frames_of_rows_shown() {
+        let r = execute(request("getAppState", json!({"match":"保存"})), |_| {
+            let mut s = snapshot("0 window\n\t17 button 保存\n\t28 button 取消");
+            s["result"]["snapshot"]["elementFrames"] = json!({"space":"screenshot","frames":{"0":[0,0,10,10],"17":[1,2,3,4],"28":[5,6,7,8]}});
+            Ok(s)
+        }).unwrap();
+        assert_eq!(r["result"]["snapshot"]["elementFrames"]["frames"], json!({"17":[1,2,3,4]}));
+        assert_eq!(r["result"]["snapshot"]["elementFrames"]["space"], "screenshot");
+    }
+    #[test]
+    fn element_frames_survive_waiting_polls() {
+        let mut calls = 0;
+        execute(request("click", json!({"elementIndex":1,"elementFrames":true,"waitFor":"Ready","timeoutMs":1000})), |q| {
+            if q["method"] == "handshake" { return Ok(json!({"ok":true,"result":{"supports":{"observation":{"screenshotPixelFrames":true}}}})); }
+            calls += 1;
+            assert_eq!(q["params"]["elementFrames"], true);
+            if calls == 1 { let mut s = snapshot("0 window"); s["result"]["action"] = json!({"targetWindowId":23}); Ok(s) }
+            else { Ok(snapshot("0 window\n1 text Ready")) }
+        }).unwrap();
+        assert_eq!(calls, 2);
+    }
+    #[test]
     fn rejects_conflicting_text_conditions() {
         assert!(validate("getAppState", &json!({"waitFor":"Ready","waitForGone":"Ready"})).is_err());
     }
     #[test]
     fn recovery_advice_preserves_error_and_never_replays_input() {
-        for (code, next) in [("permission_denied", "check_permissions"), ("window_not_focused", "observe"), ("transport_error", "observe"), ("app_blocked", "stop"), ("invalid_argument", "stop")] {
+        for (code, next) in [("permission_denied", "check_permissions"), ("window_not_focused", "observe"), ("transport_error", "observe"), ("app_blocked", "stop"), ("invalid_argument", "stop"),
+            ("display_capture_not_actionable", "observe")] {
             let error = json!({"code":code,"message":"original cause"});
             let mut calls = 0;
             let r = execute(request("click", json!({})), |_| {
@@ -838,6 +1258,25 @@ mod tests {
         let success = execute(request("getAppState", json!({})), |_| Ok(snapshot("0 window"))).unwrap();
         assert!(success["result"].get("recovery").is_none());
     }
+    #[test]
+    fn a_grant_refusal_keeps_the_relays_advice_unless_an_action_already_ran() {
+        let refusal = json!({"ok":false,"error":{"code":"grant_required","message":"waiting"},
+            "result":{"recovery":{"automaticRetry":false,"actionReported":false,"nextStep":"wait_for_approval","message":"waiting"}}});
+        let r = execute(request("getAppState", json!({})), |_| Ok(refusal.clone())).unwrap();
+        assert_eq!(r["result"]["recovery"]["nextStep"], "wait_for_approval");
+        // The click ran; the grant was revoked before the wait's next poll: the receipt stands.
+        let mut calls = 0;
+        let r = execute(request("click", json!({"waitFor":"Ready","timeoutMs":1000})), |_| {
+            calls += 1;
+            if calls == 1 { let mut s = snapshot("0 window"); s["result"]["action"] = json!({"targetWindowId":23}); return Ok(s); }
+            Ok(json!({"ok":false,"error":{"code":"grant_revoked","message":"nothing was sent"},
+                "result":{"recovery":{"automaticRetry":false,"actionReported":false,"nextStep":"stop","message":"nothing was sent"}}}))
+        }).unwrap();
+        assert_eq!(r["result"]["action"]["targetWindowId"], 23);
+        assert_eq!(r["result"]["recovery"]["actionReported"], true, "{r}");
+        assert_eq!(r["result"]["recovery"]["nextStep"], "stop");
+    }
+
     #[test]
     fn rejects_invalid_or_ignored_options() {
         for (method, params) in [

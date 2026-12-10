@@ -245,6 +245,12 @@ fn main() -> ExitCode {
         hook::run(args.get(1).map(String::as_str).unwrap_or(""), args.get(2).map(String::as_str).unwrap_or(""));
         return ExitCode::SUCCESS;
     }
+    // An agent's start (`computer::with_launch_token`): straight to the agent, nothing else on the way.
+    if args.first().map(String::as_str) == Some(shifu::computer::WITH_TOKEN) {
+        let e = shifu::computer::run_with_token(&args[1..]).unwrap_err();
+        eprintln!("shifu: {e}");
+        return ExitCode::FAILURE;
+    }
     choose_home(&args);
     match dispatch(&args) {
         Ok(()) => ExitCode::SUCCESS,

@@ -325,15 +325,64 @@ pub fn guide_done() -> bool {
 }
 
 fn guide_done_in(path: &std::path::Path) -> bool {
+    flag_in(path, "guide_done")
+}
+
+/// A `true` setting in the file; missing, unreadable or anything else reads as false.
+fn flag_in(path: &std::path::Path, key: &str) -> bool {
     std::fs::read_to_string(path)
         .ok()
         .and_then(|text| serde_json::from_str::<Value>(&text).ok())
-        .and_then(|v| v["guide_done"].as_bool())
+        .and_then(|v| v[key].as_bool())
         .unwrap_or(false)
 }
 
 pub fn save_guide_done() -> Result<(), String> {
     save_setting_in(&settings_path(), "guide_done", json!(true))
+}
+
+/// The settings key that records the "New: Team mode" pop-up was shown once after updating (or was not needed).
+const TEAM_INTRO_SEEN: &str = "team_intro_seen";
+
+/// Whether the app already showed, once after updating, what Team mode adds (`team_intro_seen` in the same file).
+/// Not set: the app decides at its next start, and saves the answer. A file that is there but cannot be read is an
+/// error, not "not seen": the pop-up could not save that it was seen either, and would come back at every start.
+pub fn team_intro_seen() -> Result<bool, String> {
+    team_intro_seen_in(&settings_path())
+}
+
+fn team_intro_seen_in(path: &std::path::Path) -> Result<bool, String> {
+    let text = match std::fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(e) => return Err(format!("{}: {e}", path.display())),
+    };
+    let settings: Value = serde_json::from_str(&text).map_err(|e| format!("{}: {e}", path.display()))?;
+    Ok(settings[TEAM_INTRO_SEEN].as_bool() == Some(true))
+}
+
+pub fn save_team_intro_seen() -> Result<(), String> {
+    save_setting_in(&settings_path(), TEAM_INTRO_SEEN, json!(true))
+}
+
+/// The settings key for the mode a new task starts in (`crate::taskmode`): `"team"`, else Simple.
+const TASK_MODE: &str = "task_mode";
+
+/// Whether new tasks start in Team mode. Not set, or anything but `"team"`: Simple, the default.
+pub fn team_by_default() -> bool {
+    team_by_default_in(&settings_path())
+}
+
+/// `team_by_default` for the settings file at `path` (a home of its own, as the app's task list has).
+pub fn team_by_default_in(path: &std::path::Path) -> bool {
+    std::fs::read_to_string(path)
+        .ok()
+        .and_then(|text| serde_json::from_str::<Value>(&text).ok())
+        .is_some_and(|v| crate::taskmode::is_team_mode(v[TASK_MODE].as_str()))
+}
+
+pub fn save_team_by_default(team: bool) -> Result<(), String> {
+    save_setting_in(&settings_path(), TASK_MODE, json!(if team { crate::taskmode::TEAM } else { "simple" }))
 }
 
 /// The pinned roles (项目经理 `pm`, 每日分析 `daily`) the user has in 我的 Bot (`shown_roles` in the same file),
@@ -810,6 +859,32 @@ mod tests {
         assert_eq!(settle_permissions_in(&dir), Some(Permissions::Own));
         std::fs::write(&path, r#"{"guide_done": "yes"}"#).unwrap();
         assert!(!guide_done_in(&path));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn team_intro_seen_and_the_default_mode_are_their_own_settings() {
+        let dir = std::env::temp_dir().join(format!("shifu-team-mode-{}", std::process::id()));
+        let path = dir.join("settings.json");
+        assert!(!flag_in(&path, TEAM_INTRO_SEEN), "no file");
+        assert!(!team_by_default_in(&path), "no file: Simple");
+        save_setting_in(&path, "guide_done", json!(true)).unwrap();
+        assert!(!flag_in(&path, TEAM_INTRO_SEEN), "finishing the guide is not seeing the Team mode pop-up");
+        save_setting_in(&path, TEAM_INTRO_SEEN, json!(true)).unwrap();
+        assert!(flag_in(&path, TEAM_INTRO_SEEN));
+        save_setting_in(&path, TASK_MODE, json!("team")).unwrap();
+        assert!(team_by_default_in(&path));
+        save_setting_in(&path, TASK_MODE, json!("simple")).unwrap();
+        assert!(!team_by_default_in(&path));
+        assert!(guide_done_in(&path) && flag_in(&path, TEAM_INTRO_SEEN), "the other settings stay");
+        std::fs::write(&path, r#"{"team_intro_seen": 1, "task_mode": true}"#).unwrap();
+        assert!(!flag_in(&path, TEAM_INTRO_SEEN), "only true counts");
+        assert_eq!(team_intro_seen_in(&path), Ok(false));
+        std::fs::write(&path, "{ not json").unwrap();
+        assert!(team_intro_seen_in(&path).is_err(), "unreadable is not unseen");
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(team_intro_seen_in(&path), Ok(false), "no file: not seen");
+        assert!(!team_by_default_in(&path), "only \"team\" is Team");
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

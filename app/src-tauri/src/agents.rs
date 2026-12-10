@@ -142,10 +142,11 @@ struct Lookup {
 
 /// Git branch per directory, refreshed at most once per `BRANCH_TTL`.
 ///
-/// Asking never waits for git: the answer is what the last lookup found (nothing before the first one returns),
-/// and a stale directory is looked up on its own thread, one lookup per directory at a time. `git` can sit for as
-/// long as a macOS folder-access prompt stays open; when the lookup ran under the lock, on the caller's thread,
-/// that froze the whole window.
+/// The branch is read from the repository's files (`githead`); `git` is started only for a layout those files do not
+/// settle. Asking never waits for the lookup: the answer is what the last lookup found (nothing before the first one
+/// returns), and a stale directory is looked up on its own thread, one lookup per directory at a time. Reading a
+/// folder can sit for as long as a macOS folder-access prompt stays open; when the lookup ran under the lock, on the
+/// caller's thread, that froze the whole window.
 #[derive(Default)]
 pub struct Branches {
     seen: Arc<Mutex<HashMap<String, Lookup>>>,
@@ -189,7 +190,14 @@ impl PendingQuestions {
     }
 }
 
-fn git_branch(cwd: &str) -> Option<String> {
+/// Every folder `git_branch` started git for, so a test can tell the watcher no longer does for an ordinary one.
+#[cfg(test)]
+static GIT_STARTED_IN: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+/// What `git branch --show-current` prints in `cwd`, or `None` when it prints nothing or fails. Starts a process.
+pub(crate) fn git_branch(cwd: &str) -> Option<String> {
+    #[cfg(test)]
+    GIT_STARTED_IN.lock().unwrap().push(cwd.to_string());
     let out = Command::new("git").args(["-C", cwd, "branch", "--show-current"]).output().ok();
     out.filter(|o| o.status.success())
         .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
@@ -198,7 +206,7 @@ fn git_branch(cwd: &str) -> Option<String> {
 
 impl Branches {
     fn of(&self, cwd: &str) -> Option<String> {
-        self.of_with(cwd, git_branch)
+        self.of_with(cwd, |cwd| crate::githead::current_branch(Path::new(cwd)).unwrap_or_else(|| git_branch(cwd)))
     }
 
     fn of_with(&self, cwd: &str, look_up: impl FnOnce(&str) -> Option<String> + Send + 'static) -> Option<String> {
@@ -303,7 +311,8 @@ pub fn show_waiting(app: &AppHandle, waiting: usize) {
 }
 
 /// Reads every `POLL`, emits `agents` with the whole list (numbered, see `SnapshotClock`) only when it differs from
-/// the newest list the page was given.
+/// the newest list the page was given. The same pace whether the window shows or not: the page's needs-you
+/// notifications come from this list, and the pane table decides when a conversation has exited.
 pub fn spawn_watcher(app: AppHandle) {
     std::thread::spawn(move || {
         let branches = app.state::<Branches>();
@@ -364,6 +373,171 @@ mod tests {
         // Once git returns, the next ask has the branch.
         release.send(()).unwrap();
         assert!(eventually(|| branches.of_with("/stuck", |_| Some("main".to_string())).as_deref() == Some("main")));
+    }
+
+    #[test]
+    fn the_watcher_reads_branches_from_the_files_without_starting_git() {
+        use crate::githead::tests::{Temp, git};
+        let temp = Temp::new("watcher");
+        let root = temp.0.as_path();
+        let repo = root.join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        git(&repo, &["init", "-q", "-b", "main"]);
+        git(&repo, &["commit", "-q", "--allow-empty", "-m", "one"]);
+        git(&repo, &["worktree", "add", "-q", "-b", "side", root.join("wt").to_str().unwrap()]);
+        let detached = root.join("detached");
+        git(&repo, &["worktree", "add", "-q", "--detach", detached.to_str().unwrap()]);
+        let plain = root.join("plain");
+        std::fs::create_dir_all(&plain).unwrap();
+        let bare = root.join("bare.git");
+        git(root, &["init", "-q", "--bare", "-b", "trunk", bare.to_str().unwrap()]);
+
+        let path = |p: &std::path::Path| p.to_str().unwrap().to_string();
+        let started_here = || GIT_STARTED_IN.lock().unwrap().iter().filter(|dir| dir.starts_with(root.to_str().unwrap())).count();
+        let expected = [(path(&repo), Some("main")), (path(&root.join("wt")), Some("side")), (path(&detached), None), (path(&plain), None)];
+        for (dir, branch) in &expected {
+            // What the sidebar showed before this change: git's own answer.
+            let mut command = std::process::Command::new("git");
+            for (key, _) in std::env::vars_os() {
+                if key.to_string_lossy().starts_with("GIT_") { command.env_remove(&key); }
+            }
+            let out = command.args(["-C", dir, "branch", "--show-current"]).output().unwrap();
+            let printed = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            assert_eq!((!printed.is_empty()).then_some(printed.as_str()), *branch, "{dir}");
+        }
+        let branches = Branches::default();
+        for (dir, branch) in &expected {
+            branches.of(dir);
+            assert!(eventually(|| branches.seen.lock().unwrap().get(dir).is_some_and(|l| l.at.is_some())), "{dir}");
+            assert_eq!(branches.of(dir).as_deref(), *branch, "{dir}");
+        }
+        assert_eq!(started_here(), 0, "the watcher started git for an ordinary repository");
+        // A layout the files do not settle still gets git's answer.
+        let (branches, bare) = (Branches::default(), path(&bare));
+        branches.of(&bare);
+        assert!(eventually(|| branches.of(&bare).as_deref() == Some("trunk")));
+        assert_eq!(started_here(), 1);
+    }
+
+    /// Measures the processes the watcher starts in a minute, for 0, 5 and 20 conversations (in up to 8 folders,
+    /// each an ordinary git repository), with the window shown and hidden: real tmux on a private socket in a private
+    /// folder, real git, each behind a counting stand-in. The measuring runs in a child test process whose
+    /// environment holds only the temporary homes (no `TMUX`, `TMUX_PANE`, `SHIFU_ID`, `SHIFU_SOCKET` or `GIT_*` of
+    /// the caller). `SPAWN_SECONDS` per scene (60):
+    /// `cargo test --locked spawns_per_minute -- --ignored --nocapture`.
+    #[test]
+    #[ignore = "measurement; runs for minutes"]
+    fn spawns_per_minute() {
+        use std::process::Command as Cmd;
+        let Some(root) = std::env::var_os("SHIFU_SPAWN_MEASURE").map(std::path::PathBuf::from) else {
+            let temp = crate::githead::tests::Temp::new("spawns");
+            let root = temp.0.clone();
+            let token = format!("{}-{:?}", std::process::id(), std::time::SystemTime::now());
+            std::fs::write(root.join("measure-token"), &token).unwrap();
+            let which = |name: &str| String::from_utf8(Cmd::new("/usr/bin/which").arg(name).output().unwrap().stdout).unwrap().trim().to_string();
+            // tmux as the app finds it (an installed one first, then PATH without Orca's stand-in), not just `which`.
+            let real_tmux = shifu::tmux::choose_tmux(None, &[Path::new("/opt/homebrew/bin/tmux"), Path::new("/usr/local/bin/tmux")],
+                &std::env::var("PATH").unwrap_or_default(), None).to_string_lossy().into_owned();
+            let real_git = which("git");
+            assert!(Path::new(&real_tmux).is_absolute() && Path::new(&real_git).is_absolute(), "no installed tmux or git to measure with");
+            let bin = root.join("bin");
+            std::fs::create_dir_all(&bin).unwrap();
+            let log = root.join("spawns.log");
+            for (name, real) in [("tmux", &real_tmux), ("git", &real_git)] {
+                let shim = bin.join(name);
+                std::fs::write(&shim, format!("#!/bin/sh\necho \"{name} $1 $2 $3 $4 $5 $6\" >> '{}'\nexec '{real}' \"$@\"\n", log.display())).unwrap();
+                Cmd::new("/bin/chmod").arg("+x").arg(&shim).status().unwrap();
+            }
+            // tmux puts its socket under TMUX_TMPDIR, Shifu's default name in a folder of its own; kept short, a socket
+        // path has a length limit.
+            let sockets = std::env::temp_dir().join(format!("sc{}", std::process::id()));
+            // Made here or not used: cleanup below only ever kills and removes a folder this run created.
+            std::fs::create_dir(&sockets).expect("the tmux folder for the measurement exists already");
+            let mut child = Cmd::new(std::env::current_exe().unwrap());
+            child.args(["--exact", "agents::tests::spawns_per_minute", "--ignored", "--nocapture", "--test-threads=1"]);
+            for (key, _) in std::env::vars_os() {
+                let key_text = key.to_string_lossy();
+                if key_text.starts_with("GIT_") || key_text.starts_with("TMUX") || key_text.starts_with("SHIFU_") { child.env_remove(&key); }
+            }
+            let status = child
+                .env("SHIFU_SPAWN_MEASURE", &root)
+                .env("SHIFU_SPAWN_TOKEN", &token)
+                .env("SHIFU_HOME", root.join("home"))
+                .env("SHIFU_TMUX", bin.join("tmux"))
+                .env("TMUX_TMPDIR", &sockets)
+                .env("REAL_TMUX", &real_tmux)
+                .env("PATH", format!("{}:{}", bin.display(), std::env::var("PATH").unwrap_or_default()))
+                .status().unwrap();
+            let _ = Cmd::new(&real_tmux).env("TMUX_TMPDIR", &sockets).args(["-L", "shifu", "kill-server"]).output();
+            let _ = std::fs::remove_dir_all(&sockets);
+            assert!(status.success());
+            return;
+        };
+        // The child. Its home is the measurement folder's, and nothing is written unless the records really go there.
+        let seconds: u64 = std::env::var("SPAWN_SECONDS").ok().and_then(|s| s.parse().ok()).unwrap_or(60);
+        let (home, log, real_tmux) = (root.join("home"), root.join("spawns.log"), std::env::var("REAL_TMUX").unwrap());
+        assert!(root.starts_with(std::env::temp_dir()) && root.file_name().unwrap().to_string_lossy().starts_with("shifu-githead-spawns-"),
+            "not a measurement folder: {}", root.display());
+        // The folder is this parent's: it wrote the token there, and only the child it started was told it. Only
+        // then does anything under it get written or removed.
+        let token = std::env::var("SHIFU_SPAWN_TOKEN").expect("started without a token");
+        assert_eq!(std::fs::read_to_string(root.join("measure-token")).ok().as_deref(), Some(token.as_str()), "not this measurement's folder");
+        assert_eq!(agent::shifu_home(), home, "the records would not go to the measurement's own home");
+        assert!(std::env::var_os("TMUX_TMPDIR").is_some() && std::env::var_os("SHIFU_SOCKET").is_none(), "no private tmux");
+        std::fs::create_dir_all(home.join("agents")).unwrap();
+        let tmux = |args: &[&str]| {
+            let out = Cmd::new(&real_tmux).args(["-L", "shifu", "-f", "/dev/null"]).args(args).output().unwrap();
+            assert!(out.status.success(), "tmux {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+            String::from_utf8(out.stdout).unwrap().trim().to_string()
+        };
+        let mut panes = vec![tmux(&["new-session", "-d", "-P", "-F", "#{pane_id}", "-s", "s", "-x", "120", "-y", "40", "sleep 900"])];
+        for _ in 1..20 { panes.push(tmux(&["new-window", "-d", "-P", "-F", "#{pane_id}", "-t", "s", "sleep 900"])); }
+        let repos: Vec<String> = (0..8).map(|i| {
+            let dir = root.join(format!("repos/r{i}"));
+            std::fs::create_dir_all(&dir).unwrap();
+            crate::githead::tests::git(&dir, &["init", "-q", "-b", &format!("branch-{i}")]);
+            crate::githead::tests::git(&dir, &["commit", "-q", "--allow-empty", "-m", "one"]);
+            dir.to_str().unwrap().to_string()
+        }).collect();
+        let mut report = Vec::new();
+        for count in [0usize, 5, 20] {
+            for entry in std::fs::read_dir(home.join("agents")).unwrap() { std::fs::remove_file(entry.unwrap().path()).unwrap(); }
+            for i in 0..count {
+                let mut record = agent(&format!("a{i}"), Status::Running, Some(&panes[i]));
+                record.cwd = repos[i % repos.len()].clone();
+                agent::save(&record).unwrap();
+            }
+            for hidden in [false, true] {
+                let _ = std::fs::remove_file(&log);
+                let scene = measure_scene(hidden, Duration::from_secs(seconds));
+                let lines = std::fs::read_to_string(&log).unwrap_or_default();
+                let tmux_n = lines.lines().filter(|l| l.starts_with("tmux ")).count();
+                let git_n = lines.lines().filter(|l| l.starts_with("git ")).count();
+                let per_minute = |n: usize| n as f64 * 60.0 / seconds as f64;
+                report.push(format!("{count:>2} agents, {:<7}: {:>6.1} tmux + {:>5.1} git = {:>6.1} spawns/min ({scene} polls)",
+                    if hidden { "hidden" } else { "shown" }, per_minute(tmux_n), per_minute(git_n), per_minute(tmux_n + git_n)));
+            }
+        }
+        println!("\n{}", report.join("\n"));
+    }
+
+    /// One scene of `spawns_per_minute`: the watcher's poll as `spawn_watcher` runs it (records, pane table, views,
+    /// inbox), every `POLL`, for `length`, with the window flag set to `hidden`; returns how many polls ran.
+    fn measure_scene(hidden: bool, length: Duration) -> usize {
+        // The watcher does not read the flag; set as the page would, to show it changes nothing.
+        crate::hidden::WINDOW.set(hidden);
+        let (clock, branches, pending, held) = (SnapshotClock::default(), Branches::default(), PendingQuestions::default(), HeldMessages::default());
+        let mut inbox = shifu::inbox::InboxPump::default();
+        let started = Instant::now();
+        let mut polls = 0;
+        while started.elapsed() < length {
+            let tmux = Tmux::from_env();
+            let (records, _) = clock.read_changed(|| collect(&branches, &pending, &held, &tmux));
+            inbox.tick(&agent::shifu_home(), &records, &tmux, |_, send| send()).unwrap();
+            polls += 1;
+            std::thread::sleep(POLL);
+        }
+        polls
     }
 
     fn agent(name: &str, status: Status, pane: Option<&str>) -> Agent {
