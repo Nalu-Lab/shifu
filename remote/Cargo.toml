@@ -1,7 +1,7 @@
 [package]
 license = "MIT"
 name = "shifu-remote"
-version = "0.4.18"
+version = "0.4.22"
 edition = "2024"
 
 [dependencies]
@@ -18,3 +18,10 @@ futures-util = "0.3"
 base64 = "0.22"
 vt100 = "0.16"
 qrcode = { version = "0.14", default-features = false, features = ["svg"] }
+
+# Release builds are what ships (docs/design/performance.md, row 2): no symbol table, whole-program LTO and one codegen
+# unit make the binary much smaller. Unwinding panics stay (hooks catch them). tests/release_profile.rs checks this.
+[profile.release]
+strip = "symbols"
+lto = "fat"
+codegen-units = 1

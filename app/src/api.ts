@@ -8,6 +8,7 @@ import type { Goals, TaskGoal } from "./progress";
 import type { AgentModels } from "./models";
 import type { Changed, TaskFile } from "./tasks";
 import type { CatAppearance } from "./cattraits";
+import type { WatchSnapshot } from "./computerfeed";
 import { previewRefusal, type Grant, type PreviewKind } from "./untrusted";
 
 /** The numbered list; apply it with the store's `receiveAgents`, never `setAgents` (an older list is dropped). */
@@ -50,6 +51,8 @@ export const goalsGet = () => invoke<Goals>("goals_get");
 export const resourcesGet = () => invoke<Resources>("resources_get");
 /** The conversations on screen now; a close in flight stops for any of them (`app_session::set_on_screen`). */
 export const onScreenSet = (names: string[]) => invoke<void>("on_screen_set", { names });
+/** Whether the window is hidden; the backend polls less while it is (`hidden.rs`). */
+export const windowHiddenSet = (hidden: boolean) => invoke<void>("window_hidden_set", { hidden });
 /** Ends one idle conversation, as the user saw it (its record's revision), to free memory; it reopens exactly by
  *  its saved session id. Rejects with the reason when it was left open. */
 export const agentCloseIdle = (seen: { name: string; session_id: string; rev: number; sleep?: boolean }) => invoke<void>("agent_close_idle", { seen });
@@ -324,6 +327,14 @@ export const permissionsSet = (mode: Permissions) => invoke<void>("permissions_s
 /** Whether the first-run guide was finished or skipped (`guide_done` in settings.json). */
 export const guideDoneGet = () => invoke<boolean>("guide_done_get");
 export const guideDoneSet = () => invoke<void>("guide_done_set");
+/** Whether the "New: Team mode" pop-up was shown once after updating (`team_intro_seen` in settings.json). */
+export const teamIntroSeenGet = () => invoke<boolean>("team_intro_seen_get");
+export const teamIntroSeenSet = () => invoke<void>("team_intro_seen_set");
+/** Whether new tasks start in Team mode (`task_mode` in settings.json; Simple unless "team"). */
+export const teamDefaultGet = () => invoke<boolean>("team_default_get");
+export const teamDefaultSet = (team: boolean) => invoke<void>("team_default_set", { team });
+/** A task's Team mode switch. Turned on, its stored lead and the others are told who leads. */
+export const taskSetTeam = (task: string, team: boolean) => invoke<TaskFile>("task_set_team", { task, team });
 
 /** Whether the window is Chinese: the language chosen in Shifu → Language, else the Mac's; see i18n.ts. */
 export const uiChinese = () => invoke<boolean>("ui_chinese");
@@ -350,3 +361,14 @@ export interface ProjectScan {
 }
 /** `protectedToo` also looks through Desktop, Documents and Downloads, which makes macOS ask the first time. */
 export const projectsScan = (protectedToo: boolean) => invoke<ProjectScan>("projects_scan", { protected: protectedToo });
+
+/** Shifu computer use (computerwatch.rs): the action record, the Stop switch and the hotkey's state. */
+export const computerWatchGet = () => invoke<WatchSnapshot>("computer_watch_get");
+/** Stop (`stopped: true`, which also takes back every grant), Resume (`false`, with the `generation` of the Stop
+ *  the person saw: refused if another came since), the agent cursor (`overlay`). */
+export const computerControlSet = (change: { stopped?: boolean; overlay?: boolean; generation?: number }) =>
+  invoke<WatchSnapshot>("computer_control_set", change);
+/** A screenshot of the record (`actions/shots/<name>`), as bytes. */
+export const computerShot = (name: string) => invoke<ArrayBuffer>("computer_shot", { name });
+/** The person's answer to an agent's request for apps (PR D): approve writes its grant, deny drops it. */
+export const computerGrantAnswer = (id: string, approve: boolean) => invoke<WatchSnapshot>("computer_grant_answer", { id, approve });

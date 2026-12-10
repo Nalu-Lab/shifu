@@ -36,6 +36,7 @@ pub mod qwen;
 pub mod record;
 pub mod report;
 pub mod tabs;
+pub mod taskmode;
 pub mod tmux;
 pub mod topic;
 pub mod user_agents;

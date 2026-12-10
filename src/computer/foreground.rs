@@ -28,6 +28,11 @@ pub struct Gate {
     pub sleep: Box<dyn Fn(Duration)>,
     /// Where the helper's own foreground input is remembered (`foreground-input.json` in the computer home).
     pub clock: Option<PathBuf>,
+    /// True once the caller has given up on the request (an MCP client cancelled it): the wait ends at once.
+    pub stop: Box<dyn Fn() -> bool>,
+    /// Whether an action first asks the helper if the person is typing in its app (`wait_while_typing`). Always on
+    /// outside tests; `test_gate` leaves it off for fake helpers that do not answer the question.
+    pub typing_wait: bool,
 }
 
 /// Foreground clicks and keys are posted at the HID tap, so the input clock counts them as the person's.
@@ -63,7 +68,7 @@ impl Gate {
             &settings,
         )?;
         Ok(Gate { mode, idle_seconds, person_idle: Box::new(seconds_since_person_input), sleep: Box::new(std::thread::sleep),
-            clock: Some(computer_home.join("foreground-input.json")) })
+            clock: Some(computer_home.join("foreground-input.json")), stop: Box::new(|| false), typing_wait: true })
     }
 
     fn own_input(&self) -> Option<OwnInput> {
@@ -104,8 +109,22 @@ pub fn policy(mode: Option<&str>, idle: Option<&str>, settings: &Value) -> Resul
 /// Why a request takes the foreground or the clipboard, if it does at the start.
 pub fn reason(method: &str, params: &Value) -> Option<&'static str> {
     if params["restoreWindow"] == true { Some("restore_window") }
-    else if method == "pasteText" { Some("clipboard") }
+    else if uses_clipboard(method, params) { Some("clipboard") }
     else { None }
+}
+
+/// Whether a request reaches the person's clipboard: `paste-text`, and a copy, cut or paste shortcut (Cmd+C, Cmd+X,
+/// Cmd+V) sent with `press-key` or `hotkey`. The one classifier for both the idle gate (`reason`) and the grant
+/// check (`record::needs_foreground_grant`). The helper takes a chord's parts in any order (`KeyChord.parse`), so the
+/// key and the modifier are looked for anywhere in it.
+pub fn uses_clipboard(method: &str, params: &Value) -> bool {
+    method == "pasteText" || (matches!(method, "pressKey" | "hotkey") && params["key"].as_str().is_some_and(clipboard_chord))
+}
+
+fn clipboard_chord(key: &str) -> bool {
+    let parts: Vec<String> = key.split('+').map(|p| p.trim().to_lowercase()).collect();
+    parts.iter().any(|p| matches!(p.as_str(), "v" | "c" | "x"))
+        && parts.iter().any(|m| matches!(m.as_str(), "cmd" | "command" | "meta" | "super" | "win" | "cmdorctrl" | "commandorcontrol" | "⌘"))
 }
 
 /// Waits up to `budget` for the person to pause. `Ok(details)` to go ahead, `Err(response)` to refuse.
@@ -117,6 +136,10 @@ pub fn admit(gate: &Gate, reason: &str, budget: Duration) -> Result<Value, Value
     }
     let start = Instant::now();
     loop {
+        if (gate.stop)() {
+            return Err(refusal("cancelled", reason, None, required, start.elapsed().as_millis() as u64,
+                crate::lang::tr("请求已被取消，未切换前台、未动剪贴板", "The request was cancelled; the foreground and clipboard were left alone")));
+        }
         let idle = gate.person_idle();
         if let Some(seconds) = idle.filter(|&seconds| seconds >= required) {
             return Ok(json!({"reason":reason,"idleSeconds":round(seconds),"requiredIdleSeconds":required,
@@ -129,6 +152,62 @@ pub fn admit(gate: &Gate, reason: &str, budget: Duration) -> Result<Value, Value
         }
         let wait = idle.map_or(Duration::from_millis(250), |s| Duration::from_secs_f64((required - s).max(0.05)));
         (gate.sleep)(wait.min(Duration::from_millis(250)).min(budget - elapsed));
+    }
+}
+
+/// Whether a request changes the screen (an action, not a read): the requests the helper pauses while the person
+/// types in their app (`AppProtection.inputMethods`), and the ones the action record names (`record::kind`).
+pub fn changes_screen(method: &str) -> bool {
+    matches!(method, "click" | "performSecondaryAction" | "setValue" | "typeText" | "pasteText" | "pressKey" | "hotkey" | "scroll" | "drag")
+}
+
+/// How recent a key press counts as typing, as the helper decides it.
+const TYPING_WINDOW_SECONDS: f64 = 3.0;
+
+/// Answers to the typing question that end the wait and stand for the action, which is not sent: the person's Stop
+/// (since the action was accepted), and the protections and grant refusals that would refuse the action itself.
+/// Any other failure (an older helper that does not know the question, an app it cannot find) is no reason to wait,
+/// and the action goes.
+pub const ENDS_TYPING_WAIT: [&str; 10] = ["computer_stopped", "app_blocked", "shifu_protected", "security_prompt_protected", "permission_denied",
+    "grant_required", "grant_scope", "grant_expired", "grant_revoked", "task_unknown"];
+
+/// Before an action is sent, waits while the person is typing in the app it aims at, like the idle gate: `query`
+/// asks the helper (`typingState`, read-only, resolves only the app), and the wait lasts up to `budget`. `Ok(waited)`
+/// to send the action now; `Err(response)` to refuse it unsent: `user_active` (reason `typing`) when they kept typing,
+/// `cancelled` when the caller gave up. A helper that cannot answer (an older one, an app it cannot find) is no reason
+/// to wait: the action goes and meets its own checks. Nothing is resent after this: if they start typing again
+/// before dispatch, the helper refuses the action outright.
+pub fn wait_while_typing(gate: &Gate, budget: Duration, mut query: impl FnMut() -> Result<Value, String>) -> Result<Result<Duration, Value>, String> {
+    let start = Instant::now();
+    let mut slept = Duration::ZERO;
+    loop {
+        // Measured, or counted when the sleep is a test's: whichever is longer.
+        let elapsed = start.elapsed().max(slept);
+        if (gate.stop)() {
+            let message = crate::lang::tr("请求已被取消；本人在打字，动作没有发出", "The request was cancelled while the person was typing; the action was not sent");
+            return Ok(Err(json!({"ok":false,"error":{"code":"cancelled","message":message},"result":{"notSent":true,
+                "foregroundGate":{"reason":"typing","waitedMs":elapsed.as_millis() as u64},
+                "recovery":{"automaticRetry":false,"actionReported":false,"nextStep":"stop","message":message}}})));
+        }
+        let mut state = query()?;
+        if ENDS_TYPING_WAIT.contains(&state["error"]["code"].as_str().unwrap_or("")) {
+            if !state["result"].is_object() { state["result"] = json!({}); }
+            state["result"]["notSent"] = json!(true);
+            return Ok(Err(state));
+        }
+        if state["ok"] != true || state["result"]["typing"] != true { return Ok(Ok(if slept.is_zero() { Duration::ZERO } else { elapsed })); }
+        let since = state["result"]["secondsSinceKey"].as_f64();
+        if elapsed >= budget {
+            let message = crate::lang::tr("本人正在这个应用里打字，动作没有发出；等本人停下再试，不要换应用、换工具或反复重试绕过", "The person is typing in this app, so the action was not sent; try again once they stop, and do not switch apps, switch tools or retry over and over to get around it");
+            return Ok(Err(json!({"ok":false,"error":{"code":"user_active","message":message},"result":{
+                "foregroundGate":{"reason":"typing","secondsSinceKey":since.map(round),"typingWindowSeconds":TYPING_WINDOW_SECONDS,
+                    "waitedMs":elapsed.as_millis() as u64},
+                "recovery":{"automaticRetry":false,"actionReported":false,"nextStep":"wait","message":message}}})));
+        }
+        let pause = since.map_or(Duration::from_millis(250), |s| Duration::from_secs_f64((TYPING_WINDOW_SECONDS - s).max(0.05)));
+        let pause = pause.min(Duration::from_millis(500)).min(budget - elapsed);
+        (gate.sleep)(pause);
+        slept += pause;
     }
 }
 
@@ -169,6 +248,8 @@ pub fn test_gate(mode: Mode, idle: Vec<f64>) -> Gate {
         person_idle: Box::new(move || { if let Some(v) = samples.borrow_mut().next() { last.set(v); } Some(last.get()) }),
         sleep: Box::new(|_| {}),
         clock: None,
+        stop: Box::new(|| false),
+        typing_wait: false,
     }
 }
 
@@ -204,6 +285,37 @@ mod tests {
         for method in ["click", "typeText", "pressKey", "getAppState", "setValue", "scroll"] {
             assert_eq!(reason(method, &json!({})), None, "{method}");
         }
+    }
+
+    #[test]
+    fn an_action_aimed_at_the_app_the_person_types_in_waits_before_it_is_sent() {
+        let typing = || Ok(json!({"id":1,"ok":true,"result":{"pid":45,"typing":true,"secondsSinceKey":0.4,"typingWindowSeconds":3}}));
+        let stopped = || Ok(json!({"id":1,"ok":true,"result":{"pid":45,"typing":false,"typingWindowSeconds":3}}));
+        let sleeps = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let log = sleeps.clone();
+        let gate = Gate { mode: Mode::WhenIdle, idle_seconds: DEFAULT_IDLE_SECONDS, person_idle: Box::new(|| Some(100.0)),
+            sleep: Box::new(move |d| log.borrow_mut().push(d)), clock: None, stop: Box::new(|| false), typing_wait: true };
+        // They stop after two answers: go ahead, having waited.
+        let mut answers = vec![typing(), typing(), stopped()].into_iter();
+        let waited = wait_while_typing(&gate, Duration::from_secs(90), || answers.next().unwrap()).unwrap().unwrap();
+        assert_eq!(sleeps.borrow().len(), 2);
+        assert!(waited > Duration::ZERO);
+        // Not typing: no wait at all.
+        assert_eq!(wait_while_typing(&gate, Duration::from_secs(90), stopped).unwrap().unwrap(), Duration::ZERO);
+        // They keep typing: refused, unsent, once the budget is spent.
+        let mut asked = 0;
+        let refused = wait_while_typing(&gate, Duration::from_secs(2), || { asked += 1; typing() }).unwrap().unwrap_err();
+        assert_eq!(refused["error"]["code"], "user_active");
+        assert_eq!(refused["result"]["foregroundGate"]["reason"], "typing");
+        assert_eq!(refused["result"]["foregroundGate"]["secondsSinceKey"], 0.4);
+        assert_eq!(refused["result"]["recovery"]["nextStep"], "wait");
+        assert!(asked > 1, "it waited and asked again");
+        // A helper that cannot answer (older, or the app is not found) is no reason to wait.
+        assert!(wait_while_typing(&gate, Duration::from_secs(90), || Ok(json!({"ok":false,"error":{"code":"invalid_request"}}))).unwrap().is_ok());
+        // The caller cancels during the wait: refused, unsent.
+        let gate = Gate { stop: Box::new(|| true), ..test_gate(Mode::WhenIdle, vec![100.0]) };
+        let r = wait_while_typing(&gate, Duration::from_secs(90), typing).unwrap().unwrap_err();
+        assert_eq!((r["error"]["code"].as_str(), r["result"]["notSent"].as_bool()), (Some("cancelled"), Some(true)));
     }
 
     #[test]

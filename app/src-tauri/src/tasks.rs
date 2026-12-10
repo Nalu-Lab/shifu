@@ -33,6 +33,31 @@ pub struct Task {
     /// `shifu tell` (#366, `shifu::report`). Off unless the person turns reports off on the team bar.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub quiet_reports: bool,
+    /// `"team"` turns on the team features (`shifu::taskmode`); none, or anything else, is Simple. A string, not an
+    /// enum, so a mode a later version adds cannot make this file unreadable to an earlier one.
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "shifu::taskmode::loose")]
+    pub mode: Option<String>,
+}
+
+impl Task {
+    /// Whether the task works as a team (`shifu::taskmode`).
+    pub fn is_team(&self) -> bool {
+        shifu::taskmode::is_team_mode(self.mode.as_deref())
+    }
+}
+
+/// The mode a new task in `project` starts in: Team when the person chose that as the default (`task_mode` in the
+/// settings.json of the home the task list is in), except in a pinned role's or resident bot's folder.
+fn new_task_mode(cfg: &Config, project: &str) -> Option<String> {
+    if shifu::taskmode::is_own_dir(&cfg.home, project) { return None; }
+    shifu::launch::team_by_default_in(&cfg.home.join("settings.json")).then(|| shifu::taskmode::TEAM.to_string())
+}
+
+/// `file` with the tasks that are not in `before` (just made) given `mode()`, read only when there are any.
+fn with_mode(mut file: TaskFile, before: &[String], cfg: &Config) -> TaskFile {
+    let made = file.tasks.iter_mut().filter(|t| !before.contains(&t.id) && !t.setup);
+    for task in made { task.mode = new_task_mode(cfg, &task.project); }
+    file
 }
 
 fn yes() -> bool {
@@ -119,7 +144,7 @@ pub fn adopt_orphans(mut file: TaskFile, agents: &[AgentRef], now_ms: u64) -> Ta
                     auto_name: true,
                     created_at: a.created_at,
                     agents: vec![a.name.clone()],
-                    setup: false, quiet_reports: false,
+                    setup: false, quiet_reports: false, mode: None,
                 });
             }
         }
@@ -221,7 +246,7 @@ pub fn new_task_with_agent(mut file: TaskFile, project: &str, agent: &str, now_m
         None => (default_name(&file, project), true),
     };
     let id = unique_id(&file.tasks, now_ms);
-    file.tasks.push(Task { id, project: project.to_string(), name, auto_name, created_at: now_secs, agents: vec![agent.to_string()], setup: false, quiet_reports: false });
+    file.tasks.push(Task { id, project: project.to_string(), name, auto_name, created_at: now_secs, agents: vec![agent.to_string()], setup: false, quiet_reports: false, mode: None });
     file
 }
 
@@ -278,7 +303,13 @@ pub fn read(cfg: &Config) -> Res<Option<TaskFile>> {
     let path = file_path(cfg);
     let Some(text) = shifu::app_session::read_optional_text(&path)
         .map_err(|e| format!("read {} failed: {e}", path.display()))? else { return Ok(None) };
-    serde_json::from_str(&text).map(Some).map_err(|e| format!("{} is not valid: {e}", path.display()))
+    let mut file: TaskFile = serde_json::from_str(&text).map_err(|e| format!("{} is not valid: {e}", path.display()))?;
+    // A pinned role's or resident bot's task is Simple (`shifu::taskmode`): a "team" stored there reads as no mode,
+    // so the window and every command here treat it as Simple too.
+    for task in &mut file.tasks {
+        if shifu::taskmode::is_own_dir(&cfg.home, &task.project) { task.mode = None; }
+    }
+    Ok(Some(file))
 }
 
 pub fn write(cfg: &Config, file: &TaskFile) -> Res<()> {
@@ -345,7 +376,11 @@ impl Tasks {
         // A record that cannot be read is not gone: only a missing file drops its name.
         let repaired = repair_names(file.clone(), &refs, |name| !agent::is_safe_name(name) || matches!(agent::load(name), Ok(None)));
         // An agent being launched has a record but is not in the file until its launch finishes: not an orphan.
-        let adopted = if self.launching.load(Ordering::SeqCst) == 0 { adopt_orphans(repaired, &refs, now_ms()) } else { repaired };
+        let adopted = if self.launching.load(Ordering::SeqCst) == 0 {
+            let before: Vec<String> = repaired.tasks.iter().map(|t| t.id.clone()).collect();
+            // A task made for a conversation started outside the app (`shifu new`) starts in the default mode too.
+            with_mode(adopt_orphans(repaired, &refs, now_ms()), &before, cfg)
+        } else { repaired };
         if adopted != file {
             write(cfg, &adopted)?;
         }
@@ -380,7 +415,8 @@ impl Tasks {
             n => (n.to_string(), false),
         };
         let id = unique_id(&file.tasks, now_ms());
-        file.tasks.push(Task { id: id.clone(), project, name, auto_name, created_at: agent::now_secs(), agents: vec![agent.clone()], setup, quiet_reports: false });
+        let mode = if setup { None } else { new_task_mode(cfg, &project) };
+        file.tasks.push(Task { id: id.clone(), project, name, auto_name, created_at: agent::now_secs(), agents: vec![agent.clone()], setup, quiet_reports: false, mode });
         file.current = Some(id);
         write(cfg, &file)?;
         Ok(Changed { file, agent: Some(agent) })
@@ -396,7 +432,8 @@ impl Tasks {
         if !file.tasks.iter().any(|t| t.agents.iter().any(|a| a == agent)) {
             return Err(format!("no agent {agent}"));
         }
-        let file = new_task_with_agent(file, &project, agent, now_ms(), agent::now_secs());
+        let mut file = new_task_with_agent(file, &project, agent, now_ms(), agent::now_secs());
+        if let Some(made) = file.tasks.last_mut() { made.mode = new_task_mode(cfg, &project); }
         write(cfg, &file)?;
         Ok(file)
     }
@@ -535,6 +572,22 @@ impl Tasks {
         Ok(file)
     }
 
+    /// The task's Team mode switch: on, its stored order names the lead again; off, the order stays stored. Also
+    /// says whether the task was Simple and is Team now, the one change the conversations are told about.
+    pub fn set_team(&self, cfg: &Config, task_id: &str, team: bool) -> Res<(TaskFile, bool)> {
+        let _held = self.guard();
+        let mut file = Self::current_file(cfg)?;
+        let task = file.tasks.iter_mut().find(|t| t.id == task_id).ok_or("no such task")?;
+        // A pinned role or resident bot stays Simple: its row has no switch to turn Team off again.
+        if team && shifu::taskmode::is_own_dir(&cfg.home, &task.project) {
+            return Err("A pinned role or resident bot always stays in Simple mode".into());
+        }
+        let turned_on = team && !task.is_team();
+        task.mode = Some(if team { shifu::taskmode::TEAM } else { "simple" }.to_string());
+        write(cfg, &file)?;
+        Ok((file, turned_on))
+    }
+
     /// The team bar's "Reports back" switch (#366): `quiet` stops the task's conversations reporting back.
     pub fn set_quiet_reports(&self, cfg: &Config, task_id: &str, quiet: bool) -> Res<TaskFile> {
         let _held = self.guard();
@@ -562,7 +615,7 @@ mod tests {
             auto_name: true,
             created_at,
             agents: agents.iter().map(|s| s.to_string()).collect(),
-            setup: false, quiet_reports: false,
+            setup: false, quiet_reports: false, mode: None,
         }
     }
 
@@ -608,6 +661,27 @@ mod tests {
         assert_eq!(got.tasks[1].name, "new");
         // "t-9" is taken, so the id is bumped.
         assert_eq!(got.tasks[1].id, "t-10");
+    }
+
+    #[test]
+    fn a_task_made_for_an_orphan_takes_the_default_mode_and_older_tasks_keep_theirs() {
+        let (cfg, _) = scratch("orphan-mode");
+        std::fs::write(cfg.home.join("settings.json"), r#"{"task_mode":"team"}"#).unwrap();
+        let bot = cfg.home.join("bots").join("cat").to_string_lossy().into_owned();
+        let file = TaskFile { current: Some("t-9".into()), tasks: vec![task("t-9", "/w/a", 10, &["x"])], ..Default::default() };
+        let before: Vec<String> = file.tasks.iter().map(|t| t.id.clone()).collect();
+        let got = with_mode(adopt_orphans(file, &[aref("x", "/w/a", 1), aref("n", "/w/new", 2), aref("b", &bot, 3)], 9), &before, &cfg);
+        let modes: Vec<_> = got.tasks.iter().map(|t| (t.project.as_str(), t.mode.as_deref())).collect();
+        // The resident bot's new task stays Simple whatever the default.
+        assert_eq!(modes, [("/w/a", None), ("/w/new", Some("team")), (bot.as_str(), None)]);
+        let _ = std::fs::remove_dir_all(&cfg.home);
+    }
+
+    #[test]
+    fn a_mode_that_is_not_a_string_reads_as_simple_and_keeps_the_file_readable() {
+        let file: TaskFile = serde_json::from_str(r#"{"tasks":[{"id":"a","project":"/w","name":"a","created_at":1,"mode":true},
+            {"id":"b","project":"/w","name":"b","created_at":1,"mode":"team"}]}"#).unwrap();
+        assert_eq!((file.tasks[0].is_team(), file.tasks[1].is_team()), (false, true));
     }
 
     #[test]
@@ -834,6 +908,47 @@ mod tests {
     }
 
     #[test]
+    fn turning_team_on_says_so_only_when_the_task_was_simple() {
+        let (cfg, project) = scratch("set-team");
+        let tasks = Tasks::default();
+        let made = tasks.create_via(&cfg, &project, "t", |_| Ok("shifu-test-set-team".to_string())).unwrap();
+        let id = made.file.current.unwrap();
+        let on = |team| tasks.set_team(&cfg, &id, team).map(|(file, turned_on)| (file.tasks[0].is_team(), turned_on)).unwrap();
+        assert_eq!(on(true), (true, true));
+        assert_eq!(on(true), (true, false), "already Team: nobody is told again");
+        assert_eq!(on(false), (false, false));
+        assert_eq!(on(true), (true, true));
+        assert!(tasks.set_team(&cfg, "nope", true).is_err());
+        let _ = std::fs::remove_dir_all(&cfg.home);
+    }
+
+    #[test]
+    fn a_pinned_role_or_resident_bot_never_becomes_team() {
+        let (cfg, _) = scratch("own-simple");
+        std::fs::write(cfg.home.join("settings.json"), r#"{"task_mode":"team"}"#).unwrap();
+        let tasks = Tasks::default();
+        let mut ids = vec![];
+        for folder in ["pm", "bots/cat"] {
+            let dir = cfg.home.join(folder);
+            std::fs::create_dir_all(&dir).unwrap();
+            let dir = dir.canonicalize().unwrap().to_string_lossy().into_owned();
+            let made = tasks.create_via(&cfg, &dir, "", |_| Ok(format!("shifu-test-own-{}", folder.replace('/', "-")))).unwrap();
+            // Team is the default for new tasks, but not here.
+            assert!(!made.file.tasks.last().unwrap().is_team(), "{folder}");
+            let id = made.file.current.unwrap();
+            assert!(tasks.set_team(&cfg, &id, true).is_err(), "{folder}");
+            ids.push(id);
+        }
+        // A "team" written there by hand reads as Simple.
+        let mut file = read(&cfg).unwrap().unwrap();
+        for task in &mut file.tasks { task.mode = Some("team".into()); }
+        write(&cfg, &file).unwrap();
+        assert!(read(&cfg).unwrap().unwrap().tasks.iter().all(|t| !t.is_team()));
+        assert_eq!(tasks.set_team(&cfg, &ids[0], false).map(|(f, on)| (f.tasks[0].is_team(), on)), Ok((false, false)));
+        let _ = std::fs::remove_dir_all(&cfg.home);
+    }
+
+    #[test]
     fn two_opens_of_a_pinned_role_at_once_give_one_task() {
         let (cfg, project) = scratch("pinned");
         let tasks = Tasks::default();
@@ -856,7 +971,7 @@ mod tests {
 
     #[test]
     fn a_conversation_started_where_setup_made_a_task_gets_a_personal_task() {
-        let install = Task { setup: true, quiet_reports: false, ..task("t-1", "/Users/me", 1, &["terminal-install"]) };
+        let install = Task { setup: true, quiet_reports: false, mode: None, ..task("t-1", "/Users/me", 1, &["terminal-install"]) };
         let file = TaskFile { current: Some("t-1".into()), tasks: vec![install.clone()], ..Default::default() };
         let got = adopt_orphans(file, &[aref("codex-a", "/Users/me", 5), aref("codex-b", "/Users/me", 6)], 9);
         assert_eq!(got.tasks[0], install, "the setup task takes no conversation");

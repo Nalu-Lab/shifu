@@ -1,5 +1,5 @@
 import { open } from "@tauri-apps/plugin-dialog";
-import { type Permissions, pathOpen, permissionsGet, permissionsSet, recentDirs } from "./api";
+import { type Permissions, pathOpen, permissionsGet, permissionsSet, recentDirs, teamDefaultGet, teamDefaultSet } from "./api";
 import { pickFolder, projectName } from "./tasks";
 import { shortPath } from "./format";
 import { addPickedFolder, reportError } from "./store";
@@ -291,6 +291,42 @@ export function permissionPicker(): HTMLElement {
   return box;
 }
 
+/** 模式: whether new tasks start in Simple or Team mode (settings.json `task_mode`, tasks.ts `isTeam`), the global
+ *  default. Filled in once the saved choice is read; a change is saved at once and applies to tasks made from then
+ *  on. A task's own mode is switched on its menu. */
+export function modePicker(): HTMLElement {
+  const box = document.createElement("div");
+  box.className = "perm-picker mode-picker";
+  const sel = document.createElement("select");
+  sel.className = "pick-select";
+  sel.disabled = true;
+  sel.setAttribute("aria-label", tr("新任务的模式", "Mode for new tasks"));
+  sel.append(new Option(tr("简单", "Simple"), "simple"), new Option(tr("团队", "Team"), "team"));
+  const wrap = document.createElement("span");
+  wrap.className = "select-wrap";
+  wrap.append(sel);
+  const hint = document.createElement("div");
+  hint.className = "perm-hint";
+  const paint = () => {
+    hint.textContent = sel.value === "team"
+      ? tr("一个组长，其他对话向它汇报，做完的事自动汇报回来", "One lead; the others report to it, and finished work comes back by itself")
+      : tr("每个对话各管各的，和以前一样", "Each conversation on its own, as before");
+  };
+  sel.addEventListener("change", () => {
+    paint();
+    teamDefaultSet(sel.value === "team").catch(reportError);
+  });
+  teamDefaultGet()
+    .then((team) => {
+      sel.value = team === true ? "team" : "simple";
+      sel.disabled = false;
+      paint();
+    })
+    .catch(reportError);
+  box.append(wrap, hint);
+  return box;
+}
+
 type AddAgent = (kind: string) => Promise<void>;
 
 /** Cmd+T / the "+" on a group: the supported agent CLIs, started in the current task's folder. */
@@ -448,6 +484,8 @@ export async function showNewTaskPopover(anchor: HTMLElement, opts: NewTaskOptio
     agentPicker(),
     label(tr("权限（所有对话）", "Permissions (all conversations)")),
     permissionPicker(),
+    label(tr("模式（新任务）", "Mode (new tasks)")),
+    modePicker(),
     foot,
   );
 

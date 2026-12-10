@@ -18,6 +18,10 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tauri::{AppHandle, Emitter, Manager};
 
 const POLL: Duration = Duration::from_secs(3);
+/// While the window is hidden nobody reads the limits bar; it is read again at once when the window shows.
+const POLL_HIDDEN: Duration = Duration::from_secs(30);
+/// The Qwen and CodeBuddy readers re-parse two days of records; while hidden, this often.
+const READERS_HIDDEN: Duration = Duration::from_secs(120);
 /// A rollout file can be tens of MB; the last `token_count` is almost always in the tail. Grow the read only when
 /// it is not found.
 const TAIL_SIZES: [u64; 3] = [256 * 1024, 4 * 1024 * 1024, 32 * 1024 * 1024];
@@ -251,27 +255,117 @@ impl Slow {
     }
 }
 
+/// How soon a quota reader asks its client again (docs/design/performance.md, row 9). Each round starts a CLI or a
+/// request (`claude`, `codex app-server`, `agy`, `bl`, `curl`), so they run only as often as someone can read them.
+/// After the page asked (its Refresh button, the window coming forward, every minute while it has the keyboard):
+const ASKED: Duration = Duration::from_secs(60);
+/// While the window is shown, and so the limits bar in its bottom bar:
+const SHOWN: Duration = Duration::from_secs(300);
+/// While it is not: the window is covered, minimized, on another Space or the app hidden (the bar sits in the window's
+/// bottom bar, so a window merely behind another one still shows it). Numbers past 10 minutes old are marked stale on the
+/// page; coming back on screen after longer than `SHOWN` starts a round at once.
+const UNSEEN: Duration = Duration::from_secs(1800);
+/// A request this soon after a round ended is answered by it: on a reveal in front the window's report wakes the
+/// reader and the page's request follows, and a quick round (Kimi's `curl`) can end before that request arrives.
+const SAME_OCCASION: Duration = Duration::from_secs(5);
+
 /// All explicit requests wake the existing reader threads; a client is never queried concurrently.
 /// Repeated opens/focus events coalesce to at most one query per minute per provider.
-#[derive(Default)]
 pub struct Refresh {
-    generation: Mutex<u64>,
+    schedule: Mutex<Schedule>,
     wake: Condvar,
+    /// `SAME_OCCASION`; shorter in tests.
+    same_occasion: Duration,
+}
+
+#[derive(Clone, Copy)]
+struct Schedule {
+    /// Requests from the page so far.
+    generation: u64,
+    /// Whether the window is shown, as `hidden::report` passes it on. Until the page says, it is taken to be.
+    shown: bool,
+    /// When the last request came.
+    asked_at: Option<Instant>,
+}
+
+impl Default for Refresh {
+    fn default() -> Self {
+        Self { schedule: Mutex::new(Schedule { generation: 0, shown: true, asked_at: None }), wake: Condvar::new(), same_occasion: SAME_OCCASION }
+    }
+}
+
+/// When a reader's round started. Its age is the larger of the monotonic and the wall clock's: macOS's monotonic clock
+/// stops while the Mac sleeps, and numbers from before a night's sleep are old however little the Mac was awake.
+#[derive(Clone, Copy)]
+struct Started {
+    mono: Instant,
+    wall: SystemTime,
+}
+
+impl Started {
+    fn now() -> Self {
+        Self { mono: Instant::now(), wall: SystemTime::now() }
+    }
+
+    #[cfg(test)]
+    fn ago(age: Duration) -> Self {
+        Self { mono: Instant::now() - age, wall: SystemTime::now() - age }
+    }
+
+    fn elapsed(&self) -> Duration {
+        self.mono.elapsed().max(self.wall.elapsed().unwrap_or_default())
+    }
+}
+
+/// How much longer a reader whose last round started `elapsed` ago waits; `None`: its next round is due now.
+fn wait_left(schedule: Schedule, seen: u64, elapsed: Duration) -> Option<Duration> {
+    let period = if schedule.generation != seen { ASKED } else if schedule.shown { SHOWN } else { UNSEEN };
+    period.checked_sub(elapsed).filter(|left| !left.is_zero())
+}
+
+/// Whether the last request, made `asked_at`, is answered by a round that ended at `ended`: it came while the round
+/// ran, or within `same_occasion` after it.
+fn answered_by_round(asked_at: Option<Instant>, ended: Instant, same_occasion: Duration) -> bool {
+    asked_at.is_some_and(|at| at.saturating_duration_since(ended) < same_occasion)
 }
 
 impl Refresh {
+    fn lock(&self) -> std::sync::MutexGuard<'_, Schedule> {
+        self.schedule.lock().expect("quota refresh lock")
+    }
+
     pub fn request(&self) {
-        let mut generation = self.generation.lock().expect("quota refresh lock");
-        *generation += 1;
+        let mut schedule = self.lock();
+        schedule.generation += 1;
+        schedule.asked_at = Some(Instant::now());
         self.wake.notify_all();
     }
 
-    fn wait(&self, seen: &mut u64, started: Instant) {
-        let mut generation = self.generation.lock().expect("quota refresh lock");
+    /// The window was shown or hidden (`hidden::report`, the one place the page's word arrives). Shown again wakes
+    /// the readers: one whose numbers are older than `SHOWN` asks at once.
+    pub fn set_shown(&self, shown: bool) {
+        let mut schedule = self.lock();
+        if schedule.shown != shown {
+            schedule.shown = shown;
+            self.wake.notify_all();
+        }
+    }
+
+    /// After a round that started at `started`, waits until the next is due. Requests made while the round ran, or
+    /// within `SAME_OCCASION` after it ended, are answered by it: on a reveal in front the window's report wakes the
+    /// reader and the page's request follows a moment later, and one round answers both, whichever comes first and
+    /// however quick the round. `on_screen_pace`: the reader keeps the on-screen pace even while the window is hidden.
+    fn after_round(&self, started: Started, on_screen_pace: bool) {
+        let ended = Instant::now();
+        let mut schedule = self.lock();
+        let mut seen = schedule.generation;
+        let pace = |s: Schedule| Schedule { shown: s.shown || on_screen_pace, ..s };
         loop {
-            let delay = if *generation != *seen { Duration::from_secs(60) } else { Duration::from_secs(300) };
-            let Some(left) = delay.checked_sub(started.elapsed()) else { *seen = *generation; return };
-            generation = self.wake.wait_timeout(generation, left).expect("quota refresh wait").0;
+            if answered_by_round(schedule.asked_at, ended, self.same_occasion) {
+                seen = schedule.generation;
+            }
+            let Some(left) = wait_left(pace(*schedule), seen, started.elapsed()) else { return };
+            schedule = self.wake.wait_timeout(schedule, left).expect("quota refresh wait").0;
         }
     }
 }
@@ -283,14 +377,17 @@ fn round(kind: &str, installed: impl Fn(&str) -> bool, read: &dyn Fn(), skip: &d
 }
 
 /// Installation is looked at every round: a CLI installed while Shifu runs is read from the next round on.
+/// Kimi keeps the on-screen pace while the window is hidden: its login stays fresh only for a while after Kimi
+/// Code last ran, so a short Kimi session could otherwise end, and its login go stale, between two rounds, and its
+/// usage be missed until Kimi runs again. Its round is one `curl`.
 fn spawn_reader(slow: &SlowLimits, kind: &'static str, read: impl Fn() + Send + 'static, skip: impl Fn() + Send + 'static) {
     let slow = slow.clone();
+    let on_screen_pace = kind == "kimi";
     std::thread::spawn(move || {
-        let mut seen = *slow.refresh.generation.lock().expect("quota refresh lock");
         loop {
-            let started = Instant::now();
+            let started = Started::now();
             round(kind, crate::clis::installed, &read, &skip);
-            slow.refresh.wait(&mut seen, started);
+            slow.refresh.after_round(started, on_screen_pace);
         }
     });
 }
@@ -570,7 +667,7 @@ pub fn spawn_watcher(app: AppHandle) {
             if let Ok(mut q) = slow.qwen.lock() {
                 *q = Some(found);
             }
-            std::thread::sleep(crate::qwen::EVERY);
+            crate::hidden::WINDOW.pause(crate::qwen::EVERY, READERS_HIDDEN);
         });
     }
     {
@@ -605,7 +702,7 @@ pub fn spawn_watcher(app: AppHandle) {
             if let Ok(mut c) = slow.codebuddy.lock() {
                 *c = found;
             }
-            std::thread::sleep(CODEBUDDY_EVERY);
+            crate::hidden::WINDOW.pause(CODEBUDDY_EVERY, READERS_HIDDEN);
         });
     }
     std::thread::spawn(move || {
@@ -619,7 +716,7 @@ pub fn spawn_watcher(app: AppHandle) {
                 }
                 last = Some(limits);
             }
-            std::thread::sleep(POLL);
+            crate::hidden::WINDOW.pause(POLL, POLL_HIDDEN);
         }
     });
 }
@@ -895,21 +992,153 @@ mod tests {
 
     #[test]
     fn queued_refreshes_coalesce_and_wake_the_existing_reader() {
-        let refresh = Arc::new(Refresh::default());
+        let refresh = quick();
+        // Twenty requests before a round ends (the window coming forward, Refresh clicked while it ran) are answered
+        // by it: the reader waits its normal period, here 3 more minutes.
         for _ in 0..20 { refresh.request(); }
-        let mut seen = 0;
-        refresh.wait(&mut seen, Instant::now() - Duration::from_secs(61));
-        assert_eq!(seen, 20);
         let signal = refresh.clone();
         let (tx, rx) = std::sync::mpsc::channel();
         let reader = std::thread::spawn(move || {
-            signal.wait(&mut seen, Instant::now() - Duration::from_secs(298));
-            tx.send(seen).unwrap();
+            signal.after_round(Started::ago(Duration::from_secs(120)), false);
+            tx.send(()).unwrap();
         });
         assert!(rx.recv_timeout(Duration::from_millis(25)).is_err());
-        refresh.request();
-        assert_eq!(rx.recv_timeout(Duration::from_secs(1)).unwrap(), 21);
+        // One after it, with the round over a minute old, wakes the reader at once (well before its 5 minutes).
+        ask_until_woken(&refresh, &rx);
         reader.join().unwrap();
+    }
+
+    /// A schedule whose `SAME_OCCASION` is 200 ms, so that a test need not wait 5 seconds to ask again.
+    fn quick() -> Arc<Refresh> {
+        Arc::new(Refresh { same_occasion: Duration::from_millis(200), ..Refresh::default() })
+    }
+
+    /// Asks until the reader is woken. A request is answered by the round before it when the reader has not yet taken
+    /// its count after that round; on a busy machine the thread may not have got there, so one request is not proof.
+    fn ask_until_woken(refresh: &Refresh, woken: &std::sync::mpsc::Receiver<()>) {
+        for _ in 0..100 {
+            refresh.request();
+            if woken.recv_timeout(Duration::from_millis(50)).is_ok() {
+                return;
+            }
+        }
+        panic!("the reader was not woken");
+    }
+
+    /// What can happen to a reader's schedule, at a second on a fake clock.
+    enum Change {
+        Shown(bool),
+        Asked,
+    }
+
+    /// The seconds at which one quota reader starts a round in the first `hours` (end excluded), on a fake clock,
+    /// given what the page says when. The reader's first round is at 0, as when the app starts.
+    fn rounds(hours: u64, changes: &[(u64, Change)]) -> Vec<u64> {
+        let end = hours * 3600;
+        let mut schedule = Schedule { generation: 0, shown: true, asked_at: None };
+        let (mut seen, mut last, mut now, mut next) = (0, 0, 0, 0);
+        let mut started = vec![0];
+        loop {
+            match wait_left(schedule, seen, Duration::from_secs(now - last)) {
+                None => {
+                    started.push(now);
+                    last = now;
+                    seen = schedule.generation;
+                }
+                Some(left) => {
+                    let due = now + left.as_secs();
+                    let change = changes.get(next).map_or(u64::MAX, |(at, _)| *at);
+                    if due <= change && due < end {
+                        now = due;
+                    } else if change < end {
+                        now = change;
+                        match changes[next].1 {
+                            Change::Shown(shown) => schedule.shown = shown,
+                            Change::Asked => schedule.generation += 1,
+                        }
+                        next += 1;
+                    } else {
+                        return started;
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn quota_readers_ask_every_5_minutes_on_screen_and_every_30_off_it() {
+        // On screen, untouched: 12 rounds an hour, as before.
+        assert_eq!(rounds(1, &[]), (0..3600).step_by(300).collect::<Vec<_>>());
+        // Off screen from the start: 2 an hour instead of 12.
+        assert_eq!(rounds(1, &[(0, Change::Shown(false))]), vec![0, 1800]);
+        assert_eq!(rounds(24, &[(0, Change::Shown(false))]).len(), 48);
+        // Back on screen after 40 minutes: the numbers are 10 minutes old, so a round starts at once, then every 5.
+        assert_eq!(rounds(1, &[(0, Change::Shown(false)), (2400, Change::Shown(true))]), vec![0, 1800, 2400, 2700, 3000, 3300]);
+        // Back after a short absence: the numbers are under 5 minutes old and the next round keeps its time.
+        assert_eq!(rounds(1, &[(10, Change::Shown(false)), (200, Change::Shown(true))])[..3], [0, 300, 600]);
+        // The page asking (Refresh, the window coming forward, each minute while it has the keyboard) still means at
+        // most one round a minute, on screen or not.
+        assert_eq!(rounds(1, &[(0, Change::Shown(false)), (30, Change::Asked)])[..3], [0, 60, 1860]);
+        let each_minute: Vec<_> = (1..60).map(|m| (m * 60, Change::Asked)).collect();
+        assert_eq!(rounds(1, &each_minute).len(), 60);
+    }
+
+    #[test]
+    fn coming_on_screen_wakes_a_reader_whose_numbers_are_old() {
+        let refresh = quick();
+        refresh.set_shown(false);
+        let signal = refresh.clone();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let reader = std::thread::spawn(move || {
+            // The last round was 10 minutes ago: not due while hidden (30 minutes), due once shown (5).
+            signal.after_round(Started::ago(Duration::from_secs(600)), false);
+            tx.send(()).unwrap();
+        });
+        assert!(rx.recv_timeout(Duration::from_millis(50)).is_err());
+        // Kimi's reader keeps the on-screen pace while hidden too: 10 minutes after its last round, it is due.
+        refresh.after_round(Started::ago(Duration::from_secs(600)), true);
+        // Asleep: the monotonic clock says a minute, the wall clock ten hours; the reader is due as soon as it is shown.
+        let slept = Started { mono: Instant::now() - Duration::from_secs(60), wall: SystemTime::now() - Duration::from_secs(36_000) };
+        assert!(slept.elapsed() >= Duration::from_secs(36_000));
+        refresh.set_shown(true);
+        rx.recv_timeout(Duration::from_secs(1)).unwrap();
+        reader.join().unwrap();
+    }
+
+    #[test]
+    fn a_reveal_in_front_starts_one_round_not_two() {
+        // The window shows: its report woke the reader and a round started (here 90 seconds ago, so that a second
+        // round a minute after it would be due now). The page, in front, asks too, while that round runs.
+        let refresh = quick();
+        let started = Started::ago(Duration::from_secs(90));
+        refresh.request();
+        let signal = refresh.clone();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let reader = std::thread::spawn(move || {
+            signal.after_round(started, false);
+            tx.send(()).unwrap();
+        });
+        // The round answered the page's request: the next is 5 minutes after it, not one minute.
+        assert!(rx.recv_timeout(Duration::from_millis(100)).is_err());
+        // The other order (the page's request woke the reader first, the window's report came during the round)
+        // changes nothing either: the window was already counted as shown.
+        refresh.set_shown(true);
+        assert!(rx.recv_timeout(Duration::from_millis(50)).is_err());
+        // Only a request after the round brings the next one forward.
+        ask_until_woken(&refresh, &rx);
+        reader.join().unwrap();
+    }
+
+    #[test]
+    fn a_request_while_a_round_runs_or_just_after_it_is_answered_by_it() {
+        let ended = Instant::now();
+        // While it ran: the page's request on a reveal in front, after the window's report woke the reader.
+        assert!(answered_by_round(Some(ended - Duration::from_secs(10)), ended, SAME_OCCASION));
+        // A moment after: a quick round (Kimi's `curl`) ended before the page's request arrived.
+        assert!(answered_by_round(Some(ended + Duration::from_secs(1)), ended, SAME_OCCASION));
+        // Later: a new request (Refresh, the next minute in front), which brings a round a minute after the last.
+        assert!(!answered_by_round(Some(ended + Duration::from_secs(6)), ended, SAME_OCCASION));
+        assert!(!answered_by_round(None, ended, SAME_OCCASION));
     }
 
     #[test]

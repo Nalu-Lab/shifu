@@ -9,6 +9,9 @@ import {
   guideAgents,
   guideKind,
   guideLead,
+  agentStepTitle,
+  guideModes,
+  leadStepNote,
   mergeProjects,
   partialNote,
   preselected,
@@ -131,6 +134,17 @@ describe("first-run guide", () => {
     setChinese(true);
     expect(guideLead()).toContain("由各 Agent 自己的设置决定");
     expect(guideLead()).not.toContain("先问你");
+  });
+
+  it("offers Simple and Team, Simple first, and calls the agent step the lead only in Team", () => {
+    setChinese(false);
+    expect(guideModes().map((m) => [m.mode, m.name])).toEqual([["simple", "Simple"], ["team", "Team"]]);
+    expect(guideModes()[1].line).toBe("One lead; the others report to it, and finished work comes back by itself.");
+    expect(agentStepTitle("simple")).toBe("Agent");
+    expect(agentStepTitle("team")).toBe("Lead");
+    expect(leadStepNote()).toBe("Each task starts with it: the other conversations report to it, and the task opens on it.");
+    setChinese(true);
+    expect(agentStepTitle("team")).toBe("组长");
   });
 
   it("lists a folder found twice once", () => {

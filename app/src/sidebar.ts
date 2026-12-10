@@ -30,6 +30,8 @@ import {
   taskNeedsYou,
   taskStatus,
   folded,
+  inDraggedOrder,
+  isTeam,
   leadFirst,
   WAITING_GROUPS,
   type Waiting,
@@ -57,9 +59,17 @@ export interface SidebarActions {
   reorderAgents(task: string, names: string[]): void;
   /** "Make Lead" on a conversation's row (#355); the tab offers the same. */
   makeLead(name: string): void;
+  /** "Choose Lead…" on the menu of a Team task of several conversations: a picker of its conversations (teamintro.ts). */
+  chooseLead?(task: string): void;
+  /** The task menu's Team mode switch (`isTeam`). */
+  setTeam?(task: string, team: boolean): void;
   renameTask(id: string, name: string): void;
   revealPath(path: string): void;
   deleteTask(id: string): void;
+  /** Computer use (computerwatch.ts): the panel, for the whole Mac. Neither switches task nor wakes a conversation. */
+  openComputer?(): void;
+  /** What the task menu's Computer item says beside its name ("Stopped"), or null. */
+  computerBadge?(): string | null;
   /** `project` preselects a folder (the "+" on a project row). */
   requestNewTask(anchor: HTMLElement, project?: string): void;
   /** The 进度 row: every project's GOALS.md checklist in the main area. */
@@ -508,7 +518,8 @@ class TaskView {
     this.foldBox.append(this.foldMark, this.foldText, this.foldCounts);
     this.element.append(this.head, this.foldBox, this.soloBox, this.grip, this.progressBox, this.agentBox);
     // One door per task (#355): clicking another task opens it on its lead and leaves it folded as it was; clicking
-    // the open task's row folds or unfolds its conversations. The folded line always opens the lead.
+    // the open task's row folds or unfolds its conversations. The folded line always opens the lead. A Simple task
+    // is unfolded while it is the open one (`expanded` below), as before #355, and folds again when another opens.
     this.head.addEventListener("click", () => {
       if (this.current) {
         this.expanded = this.disclosure.getAttribute("aria-expanded") !== "true";
@@ -597,12 +608,32 @@ class TaskView {
       { label: tr("重命名", "Rename"), run: () => this.startEdit(this.currentNameElement()) },
       ...(mine.length === 1 ? unreadItem(mine[0]) : []),
       ...pinItem(id),
+      ...(this.actions.setTeam ? [isTeam(this.task) ? {
+        label: tr("关闭团队模式", "Turn Off Team Mode"),
+        hint: tr("回到简单模式：没有组长、团队栏和自动汇报；组长顺序留着", "Back to Simple: no lead, team bar or automatic reports; the lead is kept for later"),
+        run: () => this.actions.setTeam?.(id, false),
+      } : {
+        label: tr("打开团队模式", "Turn On Team Mode"),
+        hint: tr("一个组长，其他对话向它汇报；团队栏；做完自动汇报", "A lead the others report to, a team bar, and reports back by themselves"),
+        run: () => this.actions.setTeam?.(id, true),
+      }] : []),
+      ...(count > 1 && isTeam(this.task) && this.actions.chooseLead ? [{
+        label: tr("选组长…", "Choose Lead…"),
+        hint: tr("其他对话向它汇报，打开任务时先到它", "The others report to it, and the task opens on it"),
+        run: () => this.actions.chooseLead?.(id),
+      }] : []),
       {
         label: tr("查看记录", "Show Record"),
         hint: tr("各对话互相交代、提问、回答和签字的记录", "What its conversations told, asked, answered and signed"),
         // Anchored to the task's own line, so a click on one of its conversations still closes it.
         run: () => showRecord(this.head.hidden ? this.soloBox : this.head, id, taskLabel(this.task, getAgents())),
       },
+      ...(this.actions.openComputer ? [{
+        label: tr("电脑操作…", "Computer Use…"),
+        hint: tr("agent 在这台 Mac 上做了什么，以及停止", "What agents did on this Mac, and Stop"),
+        badge: this.actions.computerBadge?.() ?? undefined,
+        run: () => this.actions.openComputer?.(),
+      }] : []),
       { label: tr("在 Finder 中显示", "Show in Finder"), run: () => this.actions.revealPath(this.task.project) },
       {
         label: tr("删除任务", "Delete Task"),
@@ -720,10 +751,12 @@ class TaskView {
     this.nameBox.textContent = label;
     const hint = status === "unready" || status === "asked" ? `${statusLabel(status)}${tr("：", ": ")}${statusHint(status)}` : "";
     const expandable = mine.length > 1;
-    // Folded until unfolded, the open task too: its tabs are on screen, and the sidebar stays one line per task.
-    const expanded = expandable && (this.expanded ?? false);
+    // Team (#355): folded until unfolded, the open task too: its tabs are on screen, and the sidebar stays one line
+    // per task. Simple, as before: the open task is unfolded, the others show only their own line.
+    const team = isTeam(task);
+    const expanded = expandable && (this.expanded ?? (team ? false : current));
     const order = getAgentOrder()[task.id];
-    const line = expandable && !expanded ? folded(task, agents, order, ctx.now) : null;
+    const line = team && expandable && !expanded ? folded(task, agents, order, ctx.now) : null;
     this.foldBox.hidden = !line;
     if (line) {
       paintMark(this.foldMark, line.lead);
@@ -756,9 +789,9 @@ class TaskView {
     }
     this.disclosure.setAttribute("aria-label", disclosureLabel);
     this.agentBox.hidden = !expanded;
-    const open = expanded ? leadFirst(task, agents, order) : [];
+    const open = !expanded ? [] : team ? leadFirst(task, agents, order) : inDraggedOrder(mine, order);
     const rows = cached(this.rows, open.map((a) => a.name), (name) => new Row(name, this.actions, task.id));
-    open.forEach((agent, i) => rows[i].update(agent, agent.name === ctx.activeAgent, ctx.now, agentLabel(agent), i === 0));
+    open.forEach((agent, i) => rows[i].update(agent, agent.name === ctx.activeAgent, ctx.now, agentLabel(agent), team && i === 0));
     syncChildren(this.agentBox, rows.map((r) => r.element));
   }
 }

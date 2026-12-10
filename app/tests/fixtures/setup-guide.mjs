@@ -44,6 +44,7 @@ async function start(browser, server, state) {
   await page.evaluate(`(async () => {
     const state = ${JSON.stringify({ clis, agents: [], ...state })};
     window.__calls = {};
+    window.__seq = [];
     const copy = (v) => JSON.parse(JSON.stringify(v));
     const held = {};
     window.__hold = (cmd) => { held[cmd] ??= []; };
@@ -75,7 +76,7 @@ async function start(browser, server, state) {
           return { file: copy(state.file), agent };
         }
         case "task_new": {
-          const agent = launch("claude", args.project, "Work");
+          const agent = launch(args.kind ?? "claude", args.project, "Work");
           const id = "t" + made;
           state.file.tasks.push({ id, project: args.project, name: "Task " + made, auto_name: true, created_at: 100 + made, agents: [agent] });
           state.file.current = id;
@@ -107,6 +108,7 @@ async function start(browser, server, state) {
     const { mockIPC } = await import("/node_modules/@tauri-apps/api/mocks.js");
     mockIPC(async (cmd, args) => {
       (window.__calls[cmd] ??= []).push(args);
+      window.__seq.push(cmd);
       if (held[cmd]) await new Promise((go) => held[cmd].push(go));
       if (window.__fail === cmd) throw cmd + " failed";
       return work(cmd, args);
@@ -338,4 +340,44 @@ scene("the Welcome Guide's Skip works again when Start could not create the task
   expect(await skip.isEnabled()).toBe(true);
   await skip.click();
   await guide(page).waitFor({ state: "detached", timeout: 5000 });
+});
+
+/** Claude and Codex installed and signed in: the Welcome Guide offers both as the lead. */
+const twoAgents = {
+  agents: ["claude", "codex"].map((kind) => ({ kind, name: kind === "claude" ? "Claude" : "Codex", path: "/bin/" + kind, install_url: "https://example.com", signed_in: true })),
+  tmux: "/bin/tmux", shell_read: true,
+};
+
+scene("the Welcome Guide offers Simple and Team, Simple first; Team makes the agent step the lead of each task Start makes", { ...fresh(), clis: twoAgents }, async (page) => {
+  await guide(page).waitFor({ timeout: 5000 });
+  const modes = guide(page).getByRole("radiogroup", { name: "Mode" });
+  expect(await modes.getByRole("radio", { checked: true }).locator(".guide-mode-name").textContent()).toBe("Simple");
+  // Simple: the agent step is just the agent.
+  await guide(page).getByRole("radiogroup", { name: "Agent" }).waitFor({ timeout: 5000 });
+  expect(await guide(page).locator(".guide-step-note").count()).toBe(0);
+  await modes.getByRole("radio", { name: /^Team/ }).click();
+  const lead = guide(page).getByRole("radiogroup", { name: "Lead" });
+  await lead.waitFor({ timeout: 5000 });
+  expect(await guide(page).locator(".guide-lead-step").textContent()).toBe("LeadEach task starts with it: the other conversations report to it, and the task opens on it.");
+  expect(await lead.getByRole("radio", { checked: true }).textContent()).toBe("Claude");
+  await lead.getByRole("radio", { name: "Codex" }).click();
+  await guide(page).getByRole("button", { name: "Choose Folder…" }).click();
+  if (process.env.SHIFU_SHOTS) await page.screenshot({ path: `${process.env.SHIFU_SHOTS}/7-guide-team-lead.png` });
+  await guide(page).getByRole("button", { name: "Start" }).click();
+  await guide(page).waitFor({ state: "detached", timeout: 5000 });
+  // Team is saved as the default before the task is made, so it starts in Team mode, led by the agent picked.
+  expect(await page.evaluate("window.__seq.filter((c) => c === 'team_default_set' || c === 'task_new')")).toEqual(["team_default_set", "task_new"]);
+  expect(await page.evaluate("window.__calls.team_default_set")).toEqual([{ team: true }]);
+  expect(await page.evaluate("window.__calls.task_new.map((c) => c.kind)")).toEqual(["codex"]);
+  await expect.poll(() => tabs(page), { timeout: 5000 }).toEqual(["Work"]);
+  expect(await page.evaluate("localStorage.getItem('shifu.defaultKind')")).toBe("codex");
+});
+
+scene("the Welcome Guide's Start with Simple, as preselected, saves Simple as the default", { ...fresh(), clis: twoAgents }, async (page) => {
+  await guide(page).waitFor({ timeout: 5000 });
+  await guide(page).getByRole("button", { name: "Choose Folder…" }).click();
+  if (process.env.SHIFU_SHOTS) await page.screenshot({ path: `${process.env.SHIFU_SHOTS}/8-guide-simple.png` });
+  await guide(page).getByRole("button", { name: "Start" }).click();
+  await guide(page).waitFor({ state: "detached", timeout: 5000 });
+  expect(await page.evaluate("window.__calls.team_default_set")).toEqual([{ team: false }]);
 });
