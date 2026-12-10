@@ -28,9 +28,13 @@
    date in the approval comment, whatever has changed since. Ask him too before withdrawing a release or moving the feed
    back. Do not push a `remote-v*` tag or create a release for any other reason, test builds included, and never bypass
    the `update-feed` environment, though the shared GitHub account would let you.
-4. **Every bug gets a priority label, P0 to P3**, as CONTRIBUTING.md section 6 defines them. Only P0 and P1 are fixed
-   right away. A finding from reading code is P3 until someone has seen it happen, unless it is a security hole or a
-   way to lose data. A reviewer's non-blocking note is not a new issue unless it is P0 or P1.
+4. **Rank everything P0 to P3 and finish P0 and P1; that is done** (Eddie, 2026-12-07). Bugs get the label, as
+   CONTRIBUTING.md section 6 defines them; review findings, open pull requests and issues are ranked the same way
+   each time they are looked at. Only P0 and P1 are fixed right away. A review ranks each finding; when none at P0
+   or P1 is left, it ends `Verdict: ready to merge` and lists the P2 and P3 ones, which stay in the pull request and
+   are not fixed there unless the author is already changing that code. A finding from reading code is P3 until
+   someone has seen it happen, unless it is a security hole or a way to lose data. A reviewer's non-blocking note
+   is not a new issue unless it is P0 or P1.
 5. **Tests never touch the Shifu that is running on the machine**: use a temporary `SHIFU_HOME` and a private tmux
    socket, with `SHIFU_SOCKET`, `TMUX`, `TMUX_PANE` and `SHIFU_ID` unset. Never stop, restart or pair the relay.
 6. If `git config --get shifu.rules` names a file, read and follow it as well: it holds working rules that are not

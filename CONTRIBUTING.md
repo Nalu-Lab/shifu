@@ -67,6 +67,10 @@ Bugs are labelled so that fixing them does not become a loop of audits, fixes an
 - An issue that lists several findings takes the level of its highest one.
 - A test that fails in CI with no fault in the code is `P3` while a rerun passes, and `P1` once it keeps pull requests from merging.
 - A reviewer's non-blocking note stays in its pull request. It is filed only if it is `P0` or `P1`.
+- A review ranks every finding with these levels. Only `P0` and `P1` findings block a merge: once none is left, the
+  review ends `Verdict: ready to merge` and lists the rest, which the author fixes only if already changing that code.
+- Open pull requests and issues are ranked the same way whenever they are triaged; finishing the `P0` and `P1` ones
+  is the bar, not clearing the list.
 - Only `P0` and `P1` are picked up as soon as they are filed. `P2` waits for a batch; `P3` waits for a reason to be in that code.
 - An audit is filed as one issue with a list, not one issue per finding, until a finding is reproduced.
 - A release goes out when no `P0` or `P1` is open against it. Open `P2` and `P3` issues do not hold it.
