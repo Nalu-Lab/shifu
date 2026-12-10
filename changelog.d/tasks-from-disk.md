@@ -1,0 +1,2 @@
+- 任务列表在应用外被改动后（另一个 Shifu 命令或某个对话改了任务文件），侧栏会在半秒内跟上，不用重启应用。以前侧栏一直显示旧的分组，直到重开 Shifu。
+- The sidebar now follows changes made to the task list outside the app (another Shifu command, or a conversation editing the task file) within half a second. Before, it kept showing the old tasks until Shifu was restarted.

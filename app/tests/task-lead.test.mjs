@@ -451,3 +451,24 @@ scene("New Task's Mode sets whether new tasks start in Team mode", async (open) 
   await shot(page, "7-new-task-mode");
   await page.keyboard.press("Escape");
 });
+
+scene("a task list changed outside the app shows once the backend says the file changed (#415)", async (open) => {
+  const page = await open(state());
+  const name = (id) => taskEl(page, id).locator(".task-name").first().textContent();
+  await expect.poll(() => name("t-docs"), { timeout: 5000 }).toBe("Rewrite the docs");
+  // Another Shifu command (or a conversation) merges the solo task into the docs one and renames it.
+  await page.evaluate(() => {
+    const file = window.__state.file;
+    const docs = file.tasks.find((t) => t.id === "t-docs");
+    docs.name = "Docs and login";
+    docs.agents.push("claude-s");
+    file.tasks = file.tasks.filter((t) => t.id !== "t-solo");
+    file.current = "t-docs";
+  });
+  await page.waitForTimeout(400);
+  expect(await name("t-docs"), "nothing told the page yet").toBe("Rewrite the docs");
+  await page.evaluate(`import("/node_modules/@tauri-apps/api/event.js").then((m) => m.emit("tasks-changed"))`);
+  await expect.poll(() => name("t-docs"), { timeout: 5000 }).toBe("Docs and login");
+  await expect.poll(() => taskEl(page, "t-solo").count(), { timeout: 5000 }).toBe(0);
+  await shot(page, "6-changed-outside");
+});
