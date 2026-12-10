@@ -74,6 +74,8 @@ import {
   uiChinese,
   languageGet,
   languageSet,
+  taskRecordNew,
+  taskRecordUnread,
 } from "./api";
 import { handleLanguageMenu, initLanguage } from "./language";
 import { routeMenu } from "./menuroute";
@@ -128,7 +130,7 @@ import {
   setWindowFocused,
   subscribe,
 } from "./store";
-import { isOwnedDir, isTeam, setupOnlyDirs, newTaskFolders, newTaskPreselect, ownershipKnown, leadOrder, ownTasks, runningMember, taskLead, taskOfAgent } from "./tasks";
+import { isOwnedDir, isTeam, setupOnlyDirs, newTaskFolders, newTaskPreselect, ownershipKnown, leadOrder, ownTasks, runningMember, taskLabel, taskLead, taskOfAgent } from "./tasks";
 import { loadWaitingSeen, WAITING_SEEN_KEY } from "./waitingseen";
 
 const PINNED_TASKS_KEY = "shifu.pinnedTasks";
@@ -146,8 +148,12 @@ import type { DockviewGroupPanel } from "dockview";
 import { TeamBar } from "./teambar";
 import { ComputerWatch, STOP_NOTICE } from "./computerwatch";
 import { AgentDrawer } from "./drawer";
-import { pauseAnimationsWhileAway } from "./visibility";
+import { pauseAnimationsWhileAway, whileShown } from "./visibility";
 import { reportHidden } from "./backendhidden";
+import { SinceLooked } from "./since";
+import { showRecord } from "./record";
+/** How often the sidebar's "new since you looked" counts are read while the window is shown (#373). */
+const SINCE_REFRESH_MS = 20000;
 
 async function main() {
   // A fresh install is asked how agents may act before the first one starts (permissions.ts).
@@ -249,6 +255,8 @@ async function main() {
   /** Startup's own request for the view (nav.ts): the task open last time is restored unless the user already
    *  asked for something else. */
   const startup = beginNav();
+  /** What changed in a task while the person was away (#373); made with the team bar below. */
+  let since: SinceLooked | null = null;
   let showingTask: Promise<void> = Promise.resolve();
   /** Make `id` the current task: its layout (or its agents as tabs) replaces the one on screen. */
   const showTask = async (id: string) => {
@@ -258,6 +266,8 @@ async function main() {
     void persistCurrent(id);
     showingTask = workspace.show(task);
     await showingTask;
+    // Since you looked (#373): a later switch looks again itself.
+    if (getCurrentId() === id) since?.look();
   };
   const selectTask = async (id: string) => {
     if (getCurrentId() !== id) await showTask(id);
@@ -1021,6 +1031,26 @@ async function main() {
   // A conversation with a tab has no chip (#386): hovering its tab, when another is in front, shows its last lines.
   teamBar.watchTabs(dockArea);
   teamBar.element.after(teamBar.asks);
+  // Since you looked (#373): what the task's record got while the person was away, under the team bar.
+  since = new SinceLooked({
+    current: () => {
+      const task = getCurrentTask();
+      return task && workspace.shown === task.id ? { id: task.id, title: taskLabel(task, getAgents()) } : null;
+    },
+    tasks: () => getTasks().map((task) => task.id),
+    looking: () => !document.hidden && document.hasFocus(),
+    unread: taskRecordUnread,
+    counts: taskRecordNew,
+    setCounts: (counts) => sidebar.setNewCounts(counts),
+    showRecord,
+    report: reportError,
+  });
+  teamBar.asks.after(since.element);
+  window.addEventListener("focus", () => since?.look());
+  window.addEventListener("blur", () => since?.away());
+  document.addEventListener("visibilitychange", () => document.hidden ? since?.away() : since?.look());
+  whileShown(() => void since?.refresh(), SINCE_REFRESH_MS);
+  void since.refresh();
   // One window per task (#369): the task's other conversations open here, over the lead's window.
   const drawer = new AgentDrawer({
     find: findAgent,
