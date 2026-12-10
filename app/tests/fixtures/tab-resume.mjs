@@ -23,7 +23,8 @@ async function appServer() {
 
 const agentView = (name, title, exited = false) => ({ name, kind: "claude", cwd: "/w/mine", dir_name: "w", branch: null, title,
   status: exited ? "exited" : "running", status_since: 1, last_message: null, exited });
-const task = (id, name, created, agents) => ({ id, project: "/w/mine", name, auto_name: false, created_at: created, agents });
+/** Team tasks (`isTeam`): these scenes are about the lead, the team bar and the drawer, as on main before Simple. */
+const task = (id, name, created, agents) => ({ id, project: "/w/mine", name, auto_name: false, created_at: created, agents, mode: "team" });
 const clis = { agents: [{ kind: "claude", name: "Claude", path: "/bin/claude", install_url: "https://example.com" }], tmux: "/bin/tmux", shell_read: true };
 
 /** A layout as a returning user has it: every conversation of a task of several in one group, the last in front (as opening them all used to leave it).
@@ -99,6 +100,8 @@ async function start(browser, server, state) {
         case "goals_get": return { files: [], agents: {} };
         case "task_goals_get": return {};
         case "search_conversations": case "bot_list": case "models_list": return [];
+        // The memory meter reads warn from this every few seconds: an answer with nothing to warn about.
+        case "resources_get": return { agents: [], shifu: { app: 0, web: 0, tmux: 0, cpu: 0 }, strays: [], host_total: 16e9, host_used_percent: 40, pressure: 1, swap_used: 0, swap_total: 0, warn: false };
         default: return null;
       }
     };

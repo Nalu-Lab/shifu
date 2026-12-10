@@ -43,4 +43,24 @@ describe("menu routing", () => {
     expect(remote).not.toHaveBeenCalled();
     expect(workspace).toHaveBeenCalledWith("welcome-guide");
   });
+
+  it("opens Team Mode… locally even while the remote controller is in front: it is about this Mac's tasks", () => {
+    const remote = vi.fn(() => true);
+    const leaveRemote = vi.fn();
+    const workspace = vi.fn();
+    routeMenu("team-mode", { app: () => false, remote, leaveRemote, workspace });
+    expect(remote).not.toHaveBeenCalled();
+    expect(leaveRemote).toHaveBeenCalledOnce();
+    expect(workspace).toHaveBeenCalledWith("team-mode");
+  });
+
+  it("opens Computer Use locally even while the remote controller is in front: it is about this Mac", () => {
+    const remote = vi.fn(() => true);
+    const leaveRemote = vi.fn();
+    const workspace = vi.fn();
+    routeMenu("computer-watch", { app: () => false, remote, leaveRemote, workspace });
+    expect(remote).not.toHaveBeenCalled();
+    expect(leaveRemote).toHaveBeenCalled();
+    expect(workspace).toHaveBeenCalledWith("computer-watch");
+  });
 });

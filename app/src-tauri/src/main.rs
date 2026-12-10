@@ -3,10 +3,13 @@ mod bots;
 mod antigravity;
 mod clamshell;
 mod clis;
+mod computerwatch;
 mod config;
 mod files;
 mod fullscreen;
+mod githead;
 mod goals;
+mod hidden;
 mod models;
 mod workbuddy;
 mod layout;
@@ -240,6 +243,28 @@ fn guide_done_get() -> bool {
 #[tauri::command]
 fn guide_done_set() -> Result<(), String> {
     shifu::launch::save_guide_done()
+}
+
+/// Whether the "New: Team mode" pop-up was shown once after updating (settings.json `team_intro_seen`).
+#[tauri::command]
+fn team_intro_seen_get() -> Result<bool, String> {
+    shifu::launch::team_intro_seen()
+}
+
+#[tauri::command]
+fn team_intro_seen_set() -> Result<(), String> {
+    shifu::launch::save_team_intro_seen()
+}
+
+/// Whether new tasks start in Team mode (settings.json `task_mode`; Simple unless `"team"`).
+#[tauri::command]
+fn team_default_get() -> bool {
+    shifu::launch::team_by_default()
+}
+
+#[tauri::command]
+fn team_default_set(team: bool) -> Result<(), String> {
+    shifu::launch::save_team_by_default(team)
 }
 
 /// Models each agent CLI offers here (Claude, Codex, CodeBuddy). Starts two CLIs briefly, so off the main thread.
@@ -598,6 +623,25 @@ async fn task_set_quiet_reports(app: AppHandle, task: String, quiet: bool) -> Re
     with_state(app, move |cfg, tasks, _| tasks.set_quiet_reports(cfg, &task, quiet)).await
 }
 
+/// A task's Team mode switch (`shifu::taskmode`). Turned on, its lead (stored order kept from before) and the
+/// others are told who leads, as Make Lead tells them; turned off, nothing is told and the order stays stored.
+#[tauri::command]
+async fn task_set_team(app: AppHandle, task: String, team: bool) -> Result<TaskFile, String> {
+    with_state(app, move |cfg, tasks, _| {
+        let (file, turned_on) = tasks.set_team(cfg, &task, team)?;
+        // Told once, when it becomes Team: turning on a task that already was tells nobody again.
+        if turned_on {
+            let (mut records, _) = shifu::agent::list();
+            let panes = shifu::tmux::Tmux::from_env().panes();
+            for record in &mut records { record.status = record.effective_status(&panes); }
+            if let Some(lead) = taskgoals::lead_of(&file, &task, &records) {
+                taskgoals::tell_lead(cfg, &file, &task, &lead, &records);
+            }
+        }
+        Ok(file)
+    }).await
+}
+
 /// "Make Lead" (#355): `names` is the task's new order, its lead first; the lead and the others are told.
 #[tauri::command]
 async fn task_make_lead(app: AppHandle, task: String, names: Vec<String>) -> Result<TaskFile, String> {
@@ -863,6 +907,10 @@ fn build_menu(app: &AppHandle) -> tauri::Result<Menu<tauri::Wry>> {
         .item(&item("appearance", tr("外观…", "Appearance…"), "CmdOrCtrl+,")?)
         .item(&language::submenu(app, chinese)?)
         .item(&MenuItemBuilder::with_id("setup-check", tr("准备情况…", "Setup Checklist…")).build(app)?)
+        // What Team mode adds, and turning it on: the pop-up shown once after updating (teamintro.ts).
+        .item(&MenuItemBuilder::with_id("team-mode", tr("团队模式…", "Team Mode…")).build(app)?)
+        // Always there, whether or not an agent acted lately; it says so while Stop is on (computerwatch.rs).
+        .item(&MenuItemBuilder::with_id(computerwatch::MENU_ID, computerwatch::menu_label(chinese, false, 0)).build(app)?)
         .separator()
         .hide()
         .hide_others()
@@ -956,6 +1004,7 @@ fn main() {
         .manage(power)
         .manage(remotecontrol::RemoteMacs::default())
         .manage(preview::Grants::default())
+        .manage(computerwatch::HotkeyState::default())
         .register_asynchronous_uri_scheme_protocol(preview::SCHEME, |ctx, request, responder| {
             let app = ctx.app_handle().clone();
             tauri::async_runtime::spawn_blocking(move || {
@@ -966,6 +1015,8 @@ fn main() {
         .on_page_load(|webview, payload| {
             if payload.event() == tauri::webview::PageLoadEvent::Started {
                 webview.app_handle().state::<preview::Grants>().page_loaded(webview.label());
+                // The new page reports whether it is hidden once it runs; until then nothing waits on the old one's word.
+                hidden::report(webview.app_handle(), false);
             }
         })
         .menu(build_menu)
@@ -980,6 +1031,9 @@ fn main() {
             agents::spawn_watcher(app.handle().clone());
             limits::spawn_watcher(app.handle().clone());
             fullscreen::spawn_watcher(app.handle().clone());
+            // Computer use (docs/design/computer-use.md, PR E): the record and the Stop switch, and ⌃⌥⌘. to stop.
+            computerwatch::spawn_watcher(app.handle().clone());
+            computerwatch::register_hotkey(app);
             // After a restart of the Mac nothing is reopened here: a conversation comes back when it is opened
             // (Eddie 11-22), so starting up does not relaunch every agent at once.
             // Read the open conversations once now, so the first search does not wait (about a second for 150 MB).
@@ -1001,6 +1055,7 @@ fn main() {
                     }).collect();
                     let pending = handle.state::<search::SearchCache>().pending_questions(&sessions);
                     handle.state::<PendingQuestions>().replace(&agents, pending);
+                    // Not slowed while the window is hidden: it feeds the needs-you state notifications come from.
                     std::thread::sleep(std::time::Duration::from_secs(2));
                 }
             });
@@ -1049,6 +1104,7 @@ fn main() {
             resources_get,
             agent_close_idle,
             on_screen_set,
+            hidden::window_hidden_set,
             pm_open,
             daily_dir,
             daily_open,
@@ -1058,6 +1114,11 @@ fn main() {
             permissions_chosen,
             guide_done_get,
             guide_done_set,
+            team_intro_seen_get,
+            team_intro_seen_set,
+            team_default_get,
+            team_default_set,
+            task_set_team,
             clis::clis_detect,
             setup::setup_run,
             setup::setup_extras,
@@ -1123,7 +1184,11 @@ fn main() {
             fullscreen::fullscreen_inset,
             update::update_check,
             update::update_install,
-            update::computer_helper_sync
+            update::computer_helper_sync,
+            computerwatch::computer_watch_get,
+            computerwatch::computer_control_set,
+            computerwatch::computer_shot,
+            computerwatch::computer_grant_answer
         ])
         .build(context)
         .expect("error while building Shifu")

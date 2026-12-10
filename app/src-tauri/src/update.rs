@@ -2,9 +2,10 @@
 //!
 //! The feed is `latest.json` on the fixed `update-feed-preview` release (tauri.conf.json `plugins.updater`):
 //! the release workflow attaches one to every draft, and `update-feed.yml` copies it there once the draft is
-//! published and Eddie has approved the run, so the app is only ever offered a release people can download. The package it names is the
-//! signed `Shifu.app` as a `.app.tar.gz`; the plugin checks its minisign signature (and that the signature was
-//! made for the announced version) before anything is replaced.
+//! published and the run has been approved (by Eddie, or by the release's claimant as AGENTS.md rule 3 allows), so
+//! the app is only ever offered a release people can download. The package it names is the signed `Shifu.app` as a
+//! `.app.tar.gz`; the plugin checks its minisign signature (and that the signature was made for the announced
+//! version) before anything is replaced.
 //!
 //! Relaunching is safe for the work in progress: agents run in tmux, which outlives the app.
 

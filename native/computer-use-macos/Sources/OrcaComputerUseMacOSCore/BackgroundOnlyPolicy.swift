@@ -16,7 +16,7 @@ public enum BackgroundOnlyPolicy {
         }
     }
 
-    public static let methods = ["handshake", "listApps", "listWindows", "getAppState", "setValue"]
+    public static let methods = ["handshake", "listApps", "listWindows", "getAppState", "getDesktopState", "zoom", "setValue"]
 
     public static func validate(method: String, restoreWindow: Bool = false, briefForeground: Bool = false, foregroundFallback: Bool = false) throws {
         guard !restoreWindow, !briefForeground, !foregroundFallback else {

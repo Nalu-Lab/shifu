@@ -424,9 +424,11 @@ case " $* " in
     esac
     ;;
   *" new-session "*|*" respawn-pane "*)
-    printf '%s' "$last" > "$SHIFU_HOME/launch.txt"
+    # The agent's own command, as `shifu _with-token <file> <launch>` would run it (and the one-shot file it reads).
+    (eval "set -- $last"; if [ "$2" = _with-token ]; then rm -f "$SHIFU_HOME/launch-tokens/$3"; printf '%s' "$4"; else printf '%s' "$last"; fi) > "$SHIFU_HOME/launch.txt"
     case "$SHIFU_TEST_RESTORE" in
-      prompt-*) printf '{"session_id":"saved-conversation"}' | "$SHIFU_TEST_CLI" hook codex UserPromptSubmit ;;
+      # The agent's hook knows its name from the pane's own environment (-e SHIFU_ID=...), not from the server's.
+      prompt-*) printf '{"session_id":"saved-conversation"}' | SHIFU_ID=codex-restore "$SHIFU_TEST_CLI" hook codex UserPromptSubmit ;;
       late-*)
         if [ ! -e "$SHIFU_HOME/failed-once" ]; then
           : > "$SHIFU_HOME/failed-once"

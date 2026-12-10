@@ -213,8 +213,9 @@ fn apply_tasks(rows: &mut [Row], file: &Value) {
         let members = strings(&t["agents"]);
         let present = |member: &str| rows.iter().any(|row| row.name == member);
         let order = t["id"].as_str().map(|id| strings(&file["agent_order"][id])).unwrap_or_default();
-        // A task of one conversation has no lead to speak of.
-        let lead = (members.iter().filter(|m| present(m)).count() > 1).then(|| task_lead(&order, &members, present)).flatten()
+        // A task of one conversation has no lead to speak of, and a Simple task has none at all.
+        let team = crate::taskmode::is_team(t) && members.iter().filter(|m| present(m)).count() > 1;
+        let lead = team.then(|| task_lead(&order, &members, present)).flatten()
             .map(str::to_string);
         let automatic = t["auto_name"].as_bool() == Some(true);
         let title = if automatic {
@@ -968,7 +969,7 @@ mod tests {
             row("loose", "独立会话", None, Status::Idle, 4, None),
         ];
         apply_tasks(&mut rows, &serde_json::json!({"tasks": [
-            {"id": "t1", "name": "自动任务", "auto_name": true, "agents": ["missing", "a", "b"]},
+            {"id": "t1", "name": "自动任务", "auto_name": true, "mode": "team", "agents": ["missing", "a", "b"]},
             {"id": "t2", "name": "自动话题", "auto_name": false, "agents": ["c"]},
         ]}));
         let json = serde_json::to_value(&rows).unwrap();
@@ -992,7 +993,7 @@ mod tests {
             row("c", "测试", None, Status::Idle, 3, None),
         ];
         apply_tasks(&mut rows, &serde_json::json!({
-            "tasks": [{"id": "t1", "name": "大任务", "auto_name": false, "agents": ["a", "b", "c"]}],
+            "tasks": [{"id": "t1", "name": "大任务", "auto_name": false, "mode": "team", "agents": ["a", "b", "c"]}],
             // An order may name a conversation of another task, or only some of its own.
             "agent_order": {"t1": ["x", "c", "a"]},
         }));
@@ -1002,9 +1003,15 @@ mod tests {
         assert!(text.contains("审查  任务「大任务」  claude"), "{text}");
         // A task with an automatic name: the mark names the task it leads.
         let mut rows = [row("a", "写代码", None, Status::Running, 1, None), row("b", "审查", None, Status::Idle, 2, None)];
-        apply_tasks(&mut rows, &serde_json::json!({"tasks": [{"id": "t2", "name": "任务 2", "auto_name": true, "agents": ["a", "b"]}]}));
+        apply_tasks(&mut rows, &serde_json::json!({"tasks": [{"id": "t2", "name": "任务 2", "auto_name": true, "mode": "team", "agents": ["a", "b"]}]}));
         let text = status_text(&rows, 10);
         assert!(text.contains("写代码  任务「写代码」的组长  claude"), "{text}");
+        // A Simple task (no mode recorded, as every task before Team mode existed) has no lead to mark.
+        let mut rows = [row("a", "写代码", None, Status::Running, 1, None), row("b", "审查", None, Status::Idle, 2, None)];
+        apply_tasks(&mut rows, &serde_json::json!({"tasks": [{"id": "t3", "name": "小任务", "auto_name": false, "agents": ["a", "b"]}],
+            "agent_order": {"t3": ["b"]}}));
+        assert_eq!(rows.iter().map(|r| r.lead).collect::<Vec<_>>(), [false, false]);
+        assert!(!status_text(&rows, 10).contains("组长"));
         assert_eq!(task_lead(&[], &["gone", "b"], |n| n != "gone"), Some("b"));
         assert_eq!(task_lead(&["x"], &[], |_| true), None);
     }

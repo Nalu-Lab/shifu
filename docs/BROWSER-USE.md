@@ -87,4 +87,4 @@ python3 scripts/verify-browser.py /tmp/shifu-browser-new --cli /absolute/path/to
 
 目录必须尚不存在。脚本只启动自己的无头会话和临时 localhost 页面，核对中文输入、点击回读、失效引用、iframe、标签、截图、会话隔离及专用配置重开；结束时逐个关闭自己的会话。原始响应、截图和 `report.json` 保留在指定目录，不操作日常浏览器。这是脚本驱动的本地功能检查，不代表 Agent 在任意网站上的任务成功率。
 
-前台切换、鼠标移动和剪贴板改动次数用 `scripts/verify-quiet.py` 统计，方法和结果见 [Computer Use 的“不打断本人”](COMPUTER-USE.md#不打断本人)。
+前台切换、鼠标移动和剪贴板改动次数用 `scripts/verify-quiet.py` 统计，方法和结果见 Computer Use 说明的 [Not interrupting you](COMPUTER-USE.md#not-interrupting-you) 一节。

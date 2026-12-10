@@ -412,21 +412,42 @@ button {
   -webkit-user-select: none;
 }
 
-/* The right edge: drag to resize (sidebarresize.ts). Over the border, above the rows. */
+/* The right edge: drag to resize, or focus it and use the arrows (sidebarresize.ts). Over the border, above the
+   rows: 4 px each side of it, inside the rows' and the terminal's own padding, so it takes no click from either.
+   It shows as a line in the dock's sash colour, like the dock's own dividers. */
 .sidebar-resizer {
   position: absolute;
   top: 0;
-  right: -3px;
+  /* Centred on the 0.5 px border, which the box's right edge is measured from the inside of. */
+  right: -4.5px;
   bottom: 0;
-  width: 6px;
+  width: 8px;
   cursor: col-resize;
   z-index: 5;
   zoom: 1;
+  outline: none;
 }
 
-.sidebar-resizer:hover,
-body.sidebar-resizing .sidebar-resizer {
-  background: var(--line);
+.sidebar-resizer::after {
+  content: "";
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  left: 3px;
+  width: 2px;
+  background: transparent;
+  transition: background-color var(--ease);
+}
+
+.sidebar-resizer:hover::after {
+  background: var(--sash);
+  transition-delay: 0.15s;
+}
+
+body.sidebar-resizing .sidebar-resizer::after,
+.sidebar-resizer:focus-visible::after {
+  background: var(--line-focus);
+  transition-delay: 0s;
 }
 
 body.sidebar-resizing,
@@ -538,8 +559,8 @@ body.fullscreen.side-hidden .team-bar {
 
 .header-cat[data-state="waiting"] img { transform: rotate(-6deg); }
 @media (prefers-reduced-motion: no-preference) {
-  .header-cat[data-state="working"] img { animation: cat-nod 5s ease-in-out infinite; }
-  .header-cat[data-state="waiting"] img { animation: cat-tilt 8s ease-in-out infinite; }
+  .header-cat[data-state="working"] img { animation: cat-nod 5s ease-in-out infinite; animation-play-state: var(--endless, running); }
+  .header-cat[data-state="waiting"] img { animation: cat-tilt 8s ease-in-out infinite; animation-play-state: var(--endless, running); }
 }
 
 @keyframes cat-nod {
@@ -1451,16 +1472,45 @@ body.fullscreen.side-hidden .team-bar {
 /* Each state has its own shape as well as colour: approval pulses (it blocks the agent), a question is a ringed
    dot (your turn to talk), a finished turn is a tick. */
 .dot.s-needs_approval {
+  display: inline-grid;
+  /* The fill is ::after, drawn over the pulse; the PM icon's dot fills with the sidebar's colour instead. */
+  background: transparent;
+  /* The pulse is drawn at its full size, 5px past the dot's edge all round, and starts shrunk to the dot's own size:
+     8 of 18px (a 7px dot sets its own). */
+  --dot-pulse-from: calc(8 / 18);
+}
+
+/* The pulse is a disc behind the dot that grows and fades: what a box-shadow growing from 0 to 5px did, but moved by
+   the compositor, so the page is not restyled every frame (docs/design/performance.md, row 3). ::after is the dot's
+   fill, drawn over it, so only the part outside the dot shows, as the shadow did. */
+.dot.s-needs_approval::before,
+.dot.s-needs_approval::after {
+  content: "";
+  grid-area: 1 / 1;
+  border-radius: 50%;
+}
+
+.dot.s-needs_approval::before {
+  margin: -5px;
   background: var(--amber);
+  opacity: 0;
+  /* A signal someone may watch from another app: it keeps going while the window is shown, in front or not. */
   animation: dot-pulse 1.6s ease-out infinite;
+}
+
+.dot.s-needs_approval::after {
+  position: relative;
+  background: var(--dot-fill, var(--amber));
 }
 
 @keyframes dot-pulse {
   0% {
-    box-shadow: 0 0 0 0 color-mix(in srgb, var(--amber) 70%, transparent);
+    opacity: 0.7;
+    transform: scale(var(--dot-pulse-from));
   }
   100% {
-    box-shadow: 0 0 0 5px transparent;
+    opacity: 0;
+    transform: scale(1);
   }
 }
 
@@ -1499,6 +1549,7 @@ body.fullscreen.side-hidden .team-bar {
   border: 1.5px solid var(--green);
   border-right-color: transparent;
   animation: dot-spin 0.9s linear infinite;
+  animation-play-state: var(--endless, running);
 }
 
 .dot.s-unready {
@@ -1525,6 +1576,10 @@ body.fullscreen.side-hidden .team-bar {
     animation: none;
     border-right-color: currentColor;
   }
+
+  .dot.s-needs_approval::before {
+    animation: none;
+  }
 }
 
 .dot.s-exited,
@@ -1537,11 +1592,107 @@ body.fullscreen.side-hidden .team-bar {
 /* Asleep (#361): an exited ring, fainter; it comes back on its own when opened or sent a message. */
 .dot.s-asleep { opacity: 0.5; }
 
-/* While the window is hidden, endless animations stop (#361); they resume when it is shown. */
+/* While the window is in the background (shown, but another window or app has the keyboard) or hidden, the endless
+   animations that only decorate (the header cat, the running ring) hold still where they are, through their
+   animation-play-state, and go on when the window comes back (visibility.ts). The signals someone may watch from
+   another app (the approval pulse, the computer-use orb) keep going while the window is shown; a test holds every
+   endless animation to one of the two. While hidden, every animation stops (#361). */
+:root.window-away {
+  --endless: paused;
+}
+
 .window-hidden *,
 .window-hidden *::before,
 .window-hidden *::after {
   animation-play-state: paused !important;
+}
+
+/* ---------- Team mode and its lead (teamintro.ts): a quiet card in the bottom-right notices ---------- */
+
+.lead-card {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  width: 340px;
+  max-width: calc(100vw - 32px);
+  max-height: min(360px, calc(100vh - 120px));
+  padding: 12px 14px;
+  border: 0.5px solid var(--line-strong);
+  border-radius: var(--radius);
+  background: var(--bg-pop);
+  box-shadow: 0 6px 24px var(--shadow);
+}
+
+.lead-card-title {
+  font-weight: 600;
+}
+
+.lead-card-sub {
+  margin: 0;
+  color: var(--text-2);
+  font-size: 12px;
+}
+
+.lead-card-rows {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-height: 0;
+  overflow-y: auto;
+}
+
+.lead-card-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.lead-card-task {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.lead-card-pick {
+  flex: none;
+  max-width: 190px;
+}
+
+.lead-card .lead-card-select {
+  padding: 3px 24px 3px 8px;
+  font-size: 12px;
+}
+
+.lead-card-foot {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+}
+
+.lead-card-note,
+.lead-card-all {
+  color: var(--text-2);
+  font-size: 12px;
+}
+
+.lead-card-all,
+.team-intro-row .lead-card-task {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+/* The pop-up's rows: the task's name gets the room and wraps when long; the lead picker keeps a fixed width and
+   cuts its own text instead. */
+.team-intro-row .lead-card-task {
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+
+.team-intro-row .lead-card-pick {
+  flex: 0 0 136px;
 }
 
 /* ---------- in-app update card (update.ts) ---------- */
@@ -2088,6 +2239,27 @@ body.fullscreen.side-hidden .team-bar {
   padding: 0 4px 0 12px;
 }
 
+/* The lead's tab says so (#386), with the same mark as its sidebar row; from an attribute, so the tab's text is
+   still only its name. */
+.agent-tab .dv-default-tab-content[data-lead]::after {
+  content: attr(data-lead);
+  display: inline-block;
+  margin-left: 6px;
+  padding: 0 4px;
+  border: 1px solid var(--line-strong);
+  border-radius: 3px;
+  font-size: 10px;
+  font-weight: normal;
+  line-height: 14px;
+  vertical-align: 1px;
+  color: var(--text-2);
+}
+
+/* Waiting on the person: its name stands out, as a chip's does. */
+.agent-tab.needs-you .dv-default-tab-content {
+  font-weight: 600;
+}
+
 .agent-tab .task-edit {
   flex: none;
   width: 180px;
@@ -2532,6 +2704,8 @@ body.fullscreen.side-hidden .team-bar {
 }
 
 .pm-icon .dot {
+  --dot-pulse-from: calc(7 / 17);
+  --dot-fill: var(--bg-side);
   position: absolute;
   right: -4px;
   bottom: -2px;
@@ -2552,6 +2726,10 @@ body.fullscreen.side-hidden .team-bar {
   font-variant-numeric: tabular-nums;
   font-size: 12px;
   color: var(--amber);
+}
+
+.pm-icon .dot.s-needs_approval {
+  background-color: transparent;
 }
 
 .dot.pm-idle {
@@ -3459,6 +3637,13 @@ body.fullscreen.side-hidden .team-bar {
   font-size: 12px;
 }
 
+/* The lead step's one line under its title (onboarding.ts leadStepNote). */
+.guide-step-note {
+  display: block;
+  margin-top: 2px;
+  color: var(--text-2);
+}
+
 .guide-body {
   display: flex;
   flex-direction: column;
@@ -3551,6 +3736,42 @@ body.fullscreen.side-hidden .team-bar {
 .guide-chip[aria-checked="true"] {
   border-color: var(--text-2);
   background: var(--bg-active);
+}
+
+/* The two modes on the first screen (onboarding.ts guideModes): a name and its one line each. */
+.guide-modes {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 8px;
+}
+
+.guide-mode {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 2px;
+  padding: 8px 10px;
+  border: 0.5px solid var(--line-strong);
+  border-radius: var(--radius);
+  background: transparent;
+  color: var(--text);
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+
+.guide-mode[aria-checked="true"] {
+  border-color: var(--text-2);
+  background: var(--bg-active);
+}
+
+.guide-mode-name {
+  font-weight: 600;
+}
+
+.guide-mode-line {
+  color: var(--text-2);
+  font-size: 12px;
 }
 
 .guide-tag {
@@ -3829,4 +4050,933 @@ body.fullscreen.side-hidden .team-bar {
   justify-content: flex-end;
   gap: 6px;
   margin-top: 6px;
+}
+
+/* ---------- computer use: the watch view (computerwatch.ts, docs/design/computer-use.md PR E) ---------- */
+
+/* The orb: a small lit sphere in the accent colour, grey once computer use is stopped. Its motes are drawn on a
+   canvas centred a little below it, so they rise out of it (motes.ts). */
+.watch-orb {
+  position: relative;
+  flex: none;
+  width: 10px;
+  height: 10px;
+  color: var(--blue);
+}
+
+.watch-orb.large {
+  width: 16px;
+  height: 16px;
+}
+
+.watch-orb-core {
+  position: absolute;
+  inset: 0;
+  border-radius: 50%;
+  background: radial-gradient(circle at 34% 30%, #fff 0, color-mix(in srgb, currentColor 45%, #fff) 22%, currentColor 62%,
+    color-mix(in srgb, currentColor 72%, #000) 100%);
+  box-shadow: 0 0 5px 1px color-mix(in srgb, currentColor 60%, transparent), 0 0 14px 3px color-mix(in srgb, currentColor 22%, transparent);
+}
+
+.watch-motes {
+  position: absolute;
+  left: 50%;
+  top: 50%;
+  width: 44px;
+  height: 40px;
+  transform: translate(-50%, -62%);
+  pointer-events: none;
+  color: color-mix(in srgb, var(--blue) 65%, #fff);
+}
+
+.watch-orb.large .watch-motes {
+  width: 76px;
+  height: 64px;
+}
+
+[data-theme-tone="light"] .watch-motes {
+  color: var(--blue);
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  :is(.watch-chip, .watch-panel)[data-state="acting"] .watch-orb-core {
+    /* A signal: it keeps going while the window is shown, in front or not (docs/COMPUTER-USE.md). */
+    animation: watch-breathe 2.8s ease-in-out infinite;
+  }
+}
+
+@keyframes watch-breathe {
+  0%, 100% { transform: scale(0.92); filter: brightness(0.95); }
+  50% { transform: scale(1.06); filter: brightness(1.12); }
+}
+
+:is(.watch-chip, .watch-panel)[data-state="stopped"] .watch-orb,
+:is(.watch-chip, .watch-panel)[data-state="idle"] .watch-orb {
+  color: var(--gray);
+}
+
+:is(.watch-chip, .watch-panel)[data-state="stopped"] .watch-orb-core,
+:is(.watch-chip, .watch-panel)[data-state="idle"] .watch-orb-core {
+  background: radial-gradient(circle at 34% 30%, color-mix(in srgb, currentColor 40%, #fff) 0, currentColor 65%);
+  box-shadow: none;
+}
+
+/* The chip, in the team bar: a pill, lit while an agent acts, grey while stopped. */
+.team-watch {
+  display: flex;
+  flex: none;
+  min-width: 0;
+}
+
+.watch-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  max-width: 300px;
+  height: 22px;
+  padding: 0 10px 0 7px;
+  border: 1px solid color-mix(in srgb, var(--blue) 38%, var(--line-strong));
+  border-radius: 11px;
+  background: color-mix(in srgb, var(--blue) 10%, transparent);
+  color: var(--text);
+  font: inherit;
+  font-size: 12px;
+  cursor: pointer;
+  transition: background var(--ease), border-color var(--ease);
+}
+
+.watch-chip:hover,
+.watch-chip[aria-expanded="true"] {
+  background: color-mix(in srgb, var(--blue) 17%, transparent);
+}
+
+.watch-chip:focus-visible {
+  outline: 2px solid var(--line-focus);
+  outline-offset: 1px;
+}
+
+.watch-chip[data-state="stopped"] {
+  border-color: var(--line-strong);
+  background: var(--bg-hover);
+  color: var(--text-2);
+}
+
+.watch-chip[data-state="stopped"]:hover {
+  background: var(--bg-active);
+}
+
+/* An agent waits for the person to approve a request for apps: amber and still, nobody acts yet. */
+.watch-chip[data-state="asking"] {
+  border-color: color-mix(in srgb, var(--amber) 50%, var(--line-strong));
+  background: color-mix(in srgb, var(--amber) 12%, transparent);
+}
+
+.watch-chip[data-state="asking"]:hover {
+  background: color-mix(in srgb, var(--amber) 20%, transparent);
+}
+
+.watch-chip[data-state="asking"] .watch-orb {
+  color: var(--amber);
+}
+
+/* Stop was pressed but the switch could not be written: red, still, until a Stop works. */
+.watch-chip[data-state="failed"] {
+  border-color: color-mix(in srgb, var(--red) 55%, var(--line-strong));
+  background: color-mix(in srgb, var(--red) 12%, transparent);
+  color: color-mix(in srgb, var(--red) 70%, var(--text));
+}
+
+.watch-chip[data-state="failed"]:hover {
+  background: color-mix(in srgb, var(--red) 19%, transparent);
+}
+
+:is(.watch-chip, .watch-panel)[data-state="failed"] .watch-orb {
+  color: var(--red);
+}
+
+.watch-chip-name {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.watch-chip-app {
+  flex: none;
+  max-width: 120px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--text-2);
+}
+
+.watch-chip-app:empty {
+  display: none;
+}
+
+.watch-chip-app::before {
+  content: "·";
+  margin-right: 6px;
+  color: var(--text-3);
+}
+
+/* The panel: a card floating over the right of the task area. */
+.watch-panel {
+  position: absolute;
+  top: 8px;
+  right: 8px;
+  bottom: 8px;
+  z-index: 9;
+  display: flex;
+  flex-direction: column;
+  width: min(400px, calc(100% - 16px));
+  border: 0.5px solid var(--line-strong);
+  border-radius: 12px;
+  background: var(--bg-pop);
+  box-shadow: 0 18px 48px var(--shadow), 0 2px 8px var(--shadow);
+  overflow: hidden;
+  opacity: 0;
+  transform: translateX(10px);
+  transition: opacity 160ms ease-out, transform 220ms cubic-bezier(0.2, 0.8, 0.2, 1);
+}
+
+.watch-panel.open {
+  opacity: 1;
+  transform: none;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .watch-panel {
+    transform: none;
+    transition: none;
+  }
+}
+
+.watch-head {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 16px 12px 14px 18px;
+  border-bottom: 1px solid var(--line);
+  background: radial-gradient(130% 120% at 0% 0%, color-mix(in srgb, var(--blue) 13%, transparent), transparent 62%);
+  transition: background 400ms ease;
+}
+
+.watch-panel[data-state="idle"] .watch-head {
+  background: radial-gradient(130% 120% at 0% 0%, color-mix(in srgb, var(--blue) 5%, transparent), transparent 62%);
+}
+
+.watch-panel[data-state="stopped"] .watch-head {
+  background: radial-gradient(130% 120% at 0% 0%, color-mix(in srgb, var(--gray) 12%, transparent), transparent 62%);
+}
+
+.watch-panel[data-state="failed"] .watch-head {
+  background: radial-gradient(130% 120% at 0% 0%, color-mix(in srgb, var(--red) 14%, transparent), transparent 62%);
+}
+
+.watch-titles {
+  flex: 1;
+  min-width: 0;
+}
+
+.watch-title {
+  font-size: 14px;
+  font-weight: 600;
+}
+
+.watch-head-state {
+  margin-top: 2px;
+  font-size: 12px;
+  color: var(--text-2);
+}
+
+.watch-close {
+  flex: none;
+  align-self: flex-start;
+  width: 24px;
+  height: 24px;
+  padding: 0;
+  border: 0;
+  border-radius: var(--radius);
+  background: transparent;
+  color: var(--text-2);
+  font-size: 16px;
+  line-height: 1;
+  cursor: pointer;
+}
+
+.watch-close:hover {
+  background: var(--bg-pressed);
+  color: var(--text);
+}
+
+.watch-body {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  padding: 14px 16px 18px;
+}
+
+.watch-controls {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+/* Stop: large, unmistakable, calm. Resume takes its place while stopped. */
+.watch-stop {
+  --tone: var(--red);
+  position: relative;
+  display: flex;
+  align-items: center;
+  gap: 11px;
+  width: 100%;
+  height: 46px;
+  padding: 0 14px 0 16px;
+  border: 1px solid color-mix(in srgb, var(--tone) 42%, transparent);
+  border-radius: 10px;
+  background: linear-gradient(180deg, color-mix(in srgb, var(--tone) 17%, var(--bg-pop)), color-mix(in srgb, var(--tone) 10%, var(--bg-pop)));
+  color: color-mix(in srgb, var(--tone) 82%, var(--text));
+  font: inherit;
+  font-size: 14px;
+  font-weight: 600;
+  cursor: pointer;
+  transition: background var(--ease), border-color var(--ease), transform 120ms ease-out;
+}
+
+.watch-stop:hover {
+  background: linear-gradient(180deg, color-mix(in srgb, var(--tone) 24%, var(--bg-pop)), color-mix(in srgb, var(--tone) 15%, var(--bg-pop)));
+  border-color: color-mix(in srgb, var(--tone) 60%, transparent);
+}
+
+.watch-stop:active {
+  transform: scale(0.985);
+}
+
+.watch-stop:focus-visible {
+  outline: 2px solid color-mix(in srgb, var(--tone) 60%, transparent);
+  outline-offset: 2px;
+}
+
+.watch-stop:disabled {
+  cursor: progress;
+}
+
+.watch-stop.resume {
+  --tone: var(--blue);
+}
+
+.watch-stop-icon {
+  flex: none;
+  width: 12px;
+  height: 12px;
+  border-radius: 3px;
+  background: currentColor;
+  box-shadow: 0 0 10px color-mix(in srgb, var(--tone) 55%, transparent);
+}
+
+.watch-stop.resume .watch-stop-icon {
+  border-radius: 1px;
+  clip-path: polygon(15% 0, 100% 50%, 15% 100%);
+}
+
+.watch-stop-label {
+  flex: 1;
+  text-align: left;
+}
+
+.watch-stop-keys {
+  flex: none;
+  padding: 1px 6px;
+  border: 0.5px solid color-mix(in srgb, currentColor 35%, transparent);
+  border-radius: 5px;
+  background: color-mix(in srgb, currentColor 8%, transparent);
+  font-family: -apple-system, BlinkMacSystemFont, sans-serif;
+  font-size: 11px;
+  font-weight: 500;
+  letter-spacing: 0.08em;
+}
+
+.watch-burst {
+  position: absolute;
+  left: -16px;
+  top: -24px;
+  width: calc(100% + 32px);
+  height: calc(100% + 48px);
+  pointer-events: none;
+  color: color-mix(in srgb, var(--red) 75%, #fff);
+}
+
+[data-theme-tone="light"] .watch-burst {
+  color: var(--red);
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .watch-stop.pulse {
+    animation: watch-stop-pulse 700ms ease-out;
+  }
+}
+
+@keyframes watch-stop-pulse {
+  0% { box-shadow: 0 0 0 10px color-mix(in srgb, var(--red) 0%, transparent); }
+  55% { box-shadow: 0 0 0 0 color-mix(in srgb, var(--red) 28%, transparent); }
+  100% { box-shadow: 0 0 0 0 transparent; }
+}
+
+.watch-stop-note {
+  padding: 8px 10px;
+  border-radius: 8px;
+  background: var(--bg-active);
+  color: var(--text-2);
+  font-size: 12px;
+  line-height: 1.45;
+}
+
+.watch-stop-note.warn {
+  background: color-mix(in srgb, var(--amber) 14%, transparent);
+  color: color-mix(in srgb, var(--amber) 75%, var(--text));
+}
+
+.watch-stop-note.fail {
+  border: 1px solid color-mix(in srgb, var(--red) 40%, transparent);
+  background: color-mix(in srgb, var(--red) 11%, transparent);
+  color: color-mix(in srgb, var(--red) 70%, var(--text));
+}
+
+.watch-hotkey {
+  padding: 0 2px;
+  color: var(--text-3);
+  font-size: 11px;
+}
+
+.watch-hotkey.unavailable {
+  color: var(--amber);
+}
+
+.watch-control-error {
+  margin-top: 4px;
+  color: var(--amber);
+}
+
+.watch-row {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  margin-top: 6px;
+  padding: 10px 2px 2px;
+  border-top: 1px solid var(--line);
+}
+
+.watch-row-text {
+  flex: 1;
+  min-width: 0;
+}
+
+.watch-row-title {
+  font-size: 12px;
+}
+
+.watch-row-hint {
+  margin-top: 1px;
+  font-size: 11px;
+  color: var(--text-3);
+}
+
+.watch-switch {
+  position: relative;
+  flex: none;
+  width: 30px;
+  height: 18px;
+  padding: 0;
+  border: 0;
+  border-radius: 9px;
+  background: var(--bg-pressed);
+  box-shadow: inset 0 0 0 0.5px var(--line-strong);
+  cursor: pointer;
+  transition: background var(--ease);
+}
+
+.watch-switch[aria-checked="true"] {
+  background: var(--blue);
+}
+
+.watch-switch:focus-visible {
+  outline: 2px solid var(--line-focus);
+  outline-offset: 2px;
+}
+
+.watch-switch-knob {
+  position: absolute;
+  top: 2px;
+  left: 2px;
+  width: 14px;
+  height: 14px;
+  border-radius: 50%;
+  background: #fff;
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.3);
+  transition: transform 160ms ease-out;
+}
+
+.watch-switch[aria-checked="true"] .watch-switch-knob {
+  transform: translateX(12px);
+}
+
+.watch-section-title {
+  margin: 20px 0 8px;
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  color: var(--text-3);
+}
+
+/* Approval requests (PR D): one card each. */
+.watch-requests {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.watch-request {
+  padding: 10px 12px;
+  border: 1px solid var(--line-strong);
+  border-radius: 8px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  font-size: 12px;
+}
+
+.watch-request-head {
+  display: flex;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.watch-request-who {
+  font-weight: 600;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.watch-request-home {
+  margin-right: auto;
+  color: var(--amber);
+  font-size: 11px;
+}
+
+.watch-request-age,
+.watch-request-terms {
+  color: var(--text-3);
+}
+
+.watch-request-terms.foreground {
+  color: var(--text-2);
+}
+
+.watch-request-apps {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+
+.watch-request-app {
+  padding: 1px 6px;
+  border-radius: 4px;
+  background: var(--line);
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 11px;
+}
+
+.watch-request-reason {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.watch-request-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 6px;
+}
+
+.watch-approve,
+.watch-deny {
+  padding: 3px 12px;
+  border-radius: 6px;
+  border: 1px solid var(--line-strong);
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  cursor: pointer;
+}
+
+.watch-approve {
+  background: var(--blue);
+  border-color: var(--blue);
+  color: #fff;
+}
+
+.watch-approve:disabled,
+.watch-deny:disabled {
+  opacity: 0.5;
+  cursor: default;
+}
+
+.watch-approvals-empty {
+  padding: 10px 12px;
+  border: 1px dashed var(--line-strong);
+  border-radius: 8px;
+  color: var(--text-3);
+  font-size: 12px;
+  text-align: center;
+}
+
+.watch-empty,
+.watch-skipped,
+.watch-more {
+  color: var(--text-3);
+  font-size: 12px;
+  line-height: 1.45;
+}
+
+.watch-skipped {
+  margin-top: 14px;
+  font-size: 11px;
+}
+
+.watch-more {
+  display: block;
+  margin: 2px 0 0 58px;
+  padding: 3px 8px;
+  border: 0;
+  border-radius: 6px;
+  background: none;
+  color: var(--text-2);
+  font: inherit;
+  font-size: 11px;
+  cursor: pointer;
+}
+
+.watch-more:hover {
+  background: var(--bg-hover);
+  color: var(--text);
+}
+
+.watch-more:focus-visible {
+  outline: 2px solid var(--line-focus);
+  outline-offset: 1px;
+}
+
+/* The record: a thread per conversation, a node per action. */
+.watch-group + .watch-group {
+  margin-top: 16px;
+}
+
+.watch-group-head {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  padding-bottom: 4px;
+  font-size: 12px;
+}
+
+.watch-group-name {
+  flex: none;
+  max-width: 60%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-weight: 600;
+}
+
+.watch-group-apps {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--text-3);
+}
+
+.watch-group-count {
+  flex: none;
+  color: var(--text-3);
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+}
+
+.watch-items {
+  position: relative;
+  margin: 0;
+  padding: 0 0 0 14px;
+  list-style: none;
+}
+
+.watch-items::before {
+  content: "";
+  position: absolute;
+  left: 3.5px;
+  top: 12px;
+  bottom: 12px;
+  width: 1px;
+  background: linear-gradient(180deg, var(--line-strong), var(--line) 85%, transparent);
+}
+
+.watch-item {
+  --tone: var(--green);
+  position: relative;
+  padding: 5px 0 6px;
+}
+
+.watch-item.o-failed { --tone: var(--red); }
+.watch-item.o-refused { --tone: var(--amber); }
+.watch-item.o-done { --tone: var(--green); }
+
+.watch-node {
+  position: absolute;
+  left: -14px;
+  top: 5px;
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: var(--tone);
+  box-shadow: 0 0 0 3px var(--bg-pop);
+}
+
+.watch-item.o-done .watch-node {
+  background: var(--bg-pop);
+  box-shadow: 0 0 0 3px var(--bg-pop), inset 0 0 0 1.5px var(--tone);
+}
+
+.watch-item.o-refused .watch-node {
+  border-radius: 1.5px;
+  transform: rotate(45deg) scale(0.9);
+}
+
+.watch-item-line {
+  position: relative;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 18px;
+  font-size: 12px;
+}
+
+.watch-when {
+  flex: none;
+  width: 50px;
+  color: var(--text-3);
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+}
+
+.watch-what {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.watch-badge {
+  flex: none;
+  padding: 0 7px;
+  border-radius: 8px;
+  background: color-mix(in srgb, var(--tone) 14%, transparent);
+  color: color-mix(in srgb, var(--tone) 80%, var(--text));
+  font-size: 10.5px;
+  line-height: 16px;
+}
+
+.watch-badge.b-done {
+  background: var(--bg-active);
+  color: var(--text-2);
+}
+
+.watch-item-meta,
+.watch-shots {
+  margin-left: 58px;
+}
+
+.watch-item-meta {
+  display: flex;
+  gap: 8px;
+  min-width: 0;
+  margin-top: 1px;
+  font-size: 11px;
+  color: var(--text-3);
+}
+
+.watch-app {
+  flex: none;
+}
+
+.watch-error {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: color-mix(in srgb, var(--tone) 80%, var(--text));
+  font-family: "Maple Mono NF CN", Menlo, monospace;
+  font-size: 10.5px;
+}
+
+/* A refusal said in words: the text face, its code on hover. */
+.watch-error.watch-reason {
+  font-family: inherit;
+  font-size: 11.5px;
+}
+
+/* A refusal never reached the screen: a hatched amber card behind it, so it reads apart from what was done. */
+.watch-item.o-refused {
+  margin: 6px 0;
+}
+
+.watch-item.o-refused::before {
+  content: "";
+  position: absolute;
+  inset: -1px 0 -1px -6px;
+  z-index: 0;
+  border: 1px dashed color-mix(in srgb, var(--amber) 45%, transparent);
+  border-radius: 8px;
+  background: repeating-linear-gradient(135deg, color-mix(in srgb, var(--amber) 8%, transparent) 0 6px, transparent 6px 12px);
+}
+
+.watch-item.o-refused > * {
+  position: relative;
+  z-index: 1;
+  padding-right: 6px;
+}
+
+.watch-item.o-refused .watch-what {
+  color: var(--text-2);
+}
+
+.watch-shots {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin-top: 6px;
+}
+
+.watch-arrow {
+  color: var(--text-3);
+  font-size: 11px;
+}
+
+.watch-thumb {
+  position: relative;
+  flex: none;
+  width: 116px;
+  height: 72px;
+  padding: 0;
+  border: 0.5px solid var(--line-strong);
+  border-radius: 7px;
+  background: linear-gradient(135deg, var(--bg-active), var(--bg-hover));
+  overflow: hidden;
+  cursor: zoom-in;
+  transition: transform 160ms ease-out, box-shadow 160ms ease-out;
+}
+
+.watch-thumb:hover:not(:disabled) {
+  transform: translateY(-1px);
+  box-shadow: 0 6px 16px var(--shadow);
+}
+
+.watch-thumb:focus-visible {
+  outline: 2px solid var(--line-focus);
+  outline-offset: 1px;
+}
+
+.watch-thumb.missing {
+  cursor: default;
+}
+
+.watch-thumb-img {
+  display: block;
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  object-position: top left;
+  opacity: 0;
+  transition: opacity 240ms ease-out;
+}
+
+.watch-thumb.loaded .watch-thumb-img {
+  opacity: 1;
+}
+
+.watch-thumb-caption {
+  position: absolute;
+  left: 4px;
+  bottom: 4px;
+  padding: 0 5px;
+  border-radius: 4px;
+  background: rgba(0, 0, 0, 0.55);
+  color: #fff;
+  font-size: 9.5px;
+  line-height: 14px;
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .watch-item.arrived {
+    animation: watch-arrive 520ms cubic-bezier(0.2, 0.8, 0.2, 1);
+  }
+
+  .watch-item.arrived .watch-node {
+    animation: watch-node-flash 900ms ease-out;
+  }
+}
+
+@keyframes watch-arrive {
+  from { opacity: 0; transform: translateY(-6px); }
+  to { opacity: 1; transform: none; }
+}
+
+@keyframes watch-node-flash {
+  0% { box-shadow: 0 0 0 3px var(--bg-pop), 0 0 0 3px color-mix(in srgb, var(--tone) 60%, transparent); }
+  100% { box-shadow: 0 0 0 3px var(--bg-pop), 0 0 0 10px transparent; }
+}
+
+/* A screenshot made large, over the panel. */
+.watch-lightbox {
+  position: absolute;
+  inset: 0;
+  z-index: 2;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 10px;
+  padding: 16px;
+  background: color-mix(in srgb, var(--bg-pop) 82%, transparent);
+  backdrop-filter: blur(10px);
+  cursor: zoom-out;
+}
+
+.watch-lightbox-img {
+  max-width: 100%;
+  max-height: calc(100% - 30px);
+  border: 0.5px solid var(--line-strong);
+  border-radius: 8px;
+  box-shadow: 0 12px 32px var(--shadow);
+}
+
+.watch-lightbox-caption {
+  color: var(--text-2);
+  font-size: 11px;
+}
+
+/* A state beside a menu item's name (menu.ts `badge`), such as Computer Use… while Stop is on. */
+.popup-badge {
+  display: inline-block;
+  margin-left: 8px;
+  padding: 0 6px;
+  border-radius: 8px;
+  background: color-mix(in srgb, var(--red) 16%, transparent);
+  color: color-mix(in srgb, var(--red) 80%, var(--text));
+  font-size: 10.5px;
+  line-height: 16px;
+  vertical-align: 1px;
 }

@@ -30,8 +30,10 @@ concurrency:
 jobs:
   feed:
     runs-on: ubuntu-latest
-    # Eddie approves each move of the feed (repository environment "update-feed", required reviewer): the feed is
-    # what every installed app updates from, so publishing a release alone no longer moves it.
+    # Each move of the feed is approved (repository environment "update-feed", required reviewer) by Eddie, or by
+    # the release's claimant as AGENTS.md rule 3 allows (a release that went out by default: its conditions
+    # checked again just before; one that went out on Eddie's yes: only his yes for that release's update): the
+    # feed is what every installed app updates from, so publishing a release alone no longer moves it.
     environment: update-feed
     permissions:
       contents: write  # gh release create/upload on update-feed-preview
