@@ -1,0 +1,2 @@
+- 在对话里点开图片链接（PNG、JPG、GIF、WebP、SVG），图片在这段对话旁边打开，对话仍然看得见：够宽时放右边，窄时放下面，太小才作为标签页。只有这段对话让出位置，其他对话的宽度不变，关掉图片后空间还给它；之后再点开的图片放进同一个图片区。
+- Opening an image link from a conversation (PNG, JPG, GIF, WebP, SVG) shows the image beside that conversation, which stays in view: to its right when wide enough, below it when narrow, as a tab only when small. Only that conversation gives up room; the others keep their widths, and closing the image gives the room back. Later images open in the same image area.
