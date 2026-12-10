@@ -2,12 +2,12 @@ import { createCloseButton, DefaultTab } from "dockview";
 import { tr } from "./i18n";
 import type { ITabRenderer, TabPartInitParameters } from "dockview";
 import { agentRename, agentsList } from "./api";
-import { type AgentView, agentLabel, displayKey, STARTUP_CHECK_SECS, statusHint, statusLabel } from "./format";
+import { type AgentView, agentLabel, displayKey, needsYou, STARTUP_CHECK_SECS, statusHint, statusLabel, statusLine } from "./format";
 import { type MenuItem, showMenu } from "./menu";
 import { specOf } from "./models";
 import { pinItem, unreadItem } from "./marks";
 import { findAgent, getAgentOrder, getAgents, getTasks, receiveAgents, reportError, subscribe } from "./store";
-import { taskAgents, taskLead, taskOfAgent } from "./tasks";
+import { isTeam, taskAgents, taskLead, taskOfAgent } from "./tasks";
 
 /** What ending does, said the same way here and in the sidebar. */
 export const ENDS = (): string => tr("5 秒后结束并移除，期间可撤销", "Ends and removes it in 5s; you can undo until then");
@@ -21,9 +21,33 @@ export interface AgentMenuHooks {
   makeLead?: () => void;
 }
 
+/** The leads of the tasks of several conversations, worked out once per store state (the store replaces these
+ *  lists rather than changing them): every open tab asks on every store change. */
+let leads: { tasks: unknown; agents: unknown; orders: unknown; names: Set<string> } | null = null;
+
+/** Whether `name` leads a Team task of several conversations: its tab says so (#386), as its sidebar row does. A
+ *  Simple task has no lead (`isTeam`). */
+export function leadsTeam(name: string): boolean {
+  const tasks = getTasks();
+  const agents = getAgents();
+  const orders = getAgentOrder();
+  if (leads?.tasks !== tasks || leads.agents !== agents || leads.orders !== orders) {
+    const names = new Set<string>();
+    for (const task of tasks) {
+      if (!isTeam(task) || taskAgents(task, agents).length < 2) continue;
+      const lead = taskLead(task, agents, orders[task.id]);
+      if (lead) names.add(lead.name);
+    }
+    leads = { tasks, agents, orders, names };
+  }
+  return leads.names.has(name);
+}
+
 /** "Make Lead" when `name` shares its task and is not its lead. */
 function leadItem(name: string, makeLead: (() => void) | undefined): MenuItem[] {
   const task = makeLead && taskOfAgent(getTasks(), name);
+  // A Simple task has no lead (`isTeam`).
+  if (task && !isTeam(task)) return [];
   if (!task || taskAgents(task, getAgents()).length < 2) return [];
   if (taskLead(task, getAgents(), getAgentOrder()[task.id])?.name === name) return [];
   return [{ label: tr("设为组长", "Make Lead"), hint: tr("其他对话向它汇报；能收消息的 Claude、Codex 对话会收到通知", "The others report to it; Claude and Codex conversations that can take a message are told"), run: makeLead! }];
@@ -110,15 +134,38 @@ export class AgentTab implements ITabRenderer {
       const status = agent ? displayKey(agent) : "exited";
       this.dot.className = `dot s-${status}`;
       this.title.textContent = agent ? agentLabel(agent) : name;
+      // The tab is the conversation's one place in the window (#386): who leads and who needs the person show here,
+      // as they did on its chip. The mark is drawn from an attribute so the tab's text stays its name.
+      const lead = !!agent && leadsTeam(name);
+      this.element.classList.toggle("lead", lead);
+      // In bold as the team bar's chip was: a Simple task has no team bar, and its tab is plain as before 0.4.17
+      // (its dot still shows the state).
+      const task = agent && taskOfAgent(getTasks(), name);
+      const team = !!task && isTeam(task);
+      this.element.classList.toggle("needs-you", team && needsYou(agent));
+      if (lead) this.title.dataset.lead = tr("组长", "Lead");
+      else delete this.title.dataset.lead;
       // The session name stays reachable for anyone who needs it (`shifu attach`, logs).
       const hint = statusHint(status);
-      this.element.title = hint ? `${name}\n${statusLabel(status)}${tr("：", ": ")}${hint}` : name;
+      const who = lead ? `${name}${tr("（组长）", " (lead)")}` : name;
+      // Its state and for how long, as its chip said it (#386); worked out again when the pointer comes onto it.
+      const line = agent ? statusLine(agent, Math.floor(Date.now() / 1000)) : statusLabel(status);
+      this.element.title = `${who}\n${line}${hint ? `${tr("：", ": ")}${hint}` : ""}`;
+      // What a screen reader says on the focusable tab: its name, whether it leads, and its state, as the chip said.
+      // dockview names it once from the panel title (the session name), which never changes after.
+      this.element.closest(".dv-tab")?.setAttribute("aria-label",
+        `${this.title.textContent}${lead ? tr("，组长", ", lead") : ""}${tr("，", ", ")}${statusLabel(status)}`);
       // The backend only emits when agents change; this deadline must also paint without a new callback.
       if (agent && status === "starting")
         this.startupTimer = window.setTimeout(paint, (agent.status_since + STARTUP_CHECK_SECS) * 1000 - Date.now());
     };
     this.unsubscribe = subscribe(paint);
     paint();
+    this.element.addEventListener("pointerenter", paint);
+    // Once dockview has put the tab in its header, so the header's name is set too.
+    requestAnimationFrame(() => {
+      if (this.unsubscribe) paint();
+    });
   }
 
   /** Rename in place. Enter confirms, Esc cancels; the form lets WebKit tell a Pinyin pick from a plain Enter. */
@@ -167,6 +214,7 @@ export class AgentTab implements ITabRenderer {
 
   dispose(): void {
     this.unsubscribe?.();
+    this.unsubscribe = null;
     window.clearTimeout(this.startupTimer);
   }
 }

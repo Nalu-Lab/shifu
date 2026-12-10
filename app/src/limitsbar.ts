@@ -31,10 +31,19 @@ export class LimitsBar {
     this.element.hidden = true;
     void listen<Limits>("limits", ({ payload }) => this.set(payload)).catch(reportError);
     limitsGet().then((l) => this.set(l)).catch(reportError);
-    this.refresh();
-    window.addEventListener("focus", () => this.refresh());
-    document.addEventListener("visibilitychange", () => {
+    // Usage is checked only while someone can read it (performance.md, row 9). The bar sits in the window's bottom bar,
+    // so a shown window shows it: the backend hears `document.hidden` from `backendhidden.ts` and asks each CLI every 5
+    // minutes while the window is shown, every 30 while it is hidden, and at once when it shows again with numbers over
+    // 5 minutes old. The page asks for more only while the window is shown: at start, when it comes forward, and each
+    // minute in front; the backend coalesces these to one round a minute.
+    if (!document.hidden) this.refresh();
+    window.addEventListener("focus", () => {
       if (!document.hidden) this.refresh();
+    });
+    // Shown again in front (focus may have come first, while the window still counted as hidden): the page asks too,
+    // as when it comes forward. Shown behind another app's window it does not: the backend's own wake covers that.
+    document.addEventListener("visibilitychange", () => {
+      if (!document.hidden && document.hasFocus()) this.refresh();
     });
     window.setInterval(() => {
       if (!document.hidden && document.hasFocus()) this.refresh();

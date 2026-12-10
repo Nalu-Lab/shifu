@@ -19,7 +19,7 @@ import { markFor, vendorIcon } from "./vendoricons";
 import { TerminalPanel } from "./terminal";
 import { FILE_PREFIX, FilePanel, isFilePanel, isImagePath, setFileOpener } from "./preview";
 import { findAgent, getAgentOrder, getAgents, getCurrentId, getCurrentTask, getTasks, reportError, subscribe } from "./store";
-import { taskLead } from "./tasks";
+import { isTeam, taskLead } from "./tasks";
 import { agentLabel } from "./format";
 import { showMenu } from "./menu";
 import { type DockPort, TaskDock } from "./taskdock";
@@ -277,7 +277,8 @@ export class Workspace {
     // One window per task (#369): with no saved layout, a task of several opens on its lead alone; the others open
     // in the drawer when the person asks for them.
     const full = getTasks().find((t) => t.id === task.id);
-    const lead = full ? taskLead(full, getAgents(), getAgentOrder()[task.id]) : undefined;
+    // A Simple task opens all its conversations as tabs, as before (`isTeam`).
+    const lead = full && isTeam(full) ? taskLead(full, getAgents(), getAgentOrder()[task.id]) : undefined;
     await this.taskDock.show(task.id, lead && present.length > 1 ? [lead.name] : present);
     this.reconcile();
     // The task now on screen may already have its lead in front, so no layout event says it changed.

@@ -2,7 +2,8 @@
 //! the person is not the messenger between them. The turn a told message starts is marked (`handed`); when that turn
 //! finishes, its closing line is queued to the sender (`report_back`). Only a `shifu tell` from another conversation
 //! counts: a turn the person starts reports nothing, a `shifu ask` has its own `shifu reply`, and a report is never a
-//! told message, so it starts no report of its own. A task can turn its reports off (`quiet_reports` in tasks.json).
+//! told message, so it starts no report of its own. Only a Team task reports back (taskmode.rs: a Simple task, the
+//! default, is Shifu as it was before), and a Team task can turn its reports off (`quiet_reports` in tasks.json).
 
 use crate::agent::{self, Agent, Kind, Res};
 use crate::inbox::{Input, SentAs};
@@ -115,27 +116,33 @@ pub(crate) fn load(home: &Path, name: &str) -> Option<Agent> {
     serde_json::from_str(&text).ok()
 }
 
-/// Whether the task `name` belongs to turned reports off: `Some(false)` when it did not (or there is no task file
-/// at all), `None` when the file or the task's switch cannot be read. Read loosely, so another task's entry cannot
-/// make this one's unreadable.
+/// Whether `name` reports nothing back: `Some(false)` only when it is in a Team task that did not turn reports
+/// off; `Some(true)` in a Simple task, outside any task, or with no task file at all; `None` when the file or the
+/// task's switch cannot be read. Read loosely, so another task's entry cannot make this one's unreadable.
 fn quiet(home: &Path, name: &str) -> Option<bool> {
     let text = match crate::app_session::read_optional_text(&home.join("tasks.json")) {
-        Ok(None) => return Some(false),
+        Ok(None) => return Some(true),
         Ok(Some(text)) => text,
         Err(_) => return None,
     };
     let file: serde_json::Value = serde_json::from_str(&text).ok()?;
-    let mut quiet = false;
+    let (mut quiet, mut team) = (false, false);
     for task in file.get("tasks")?.as_array()? {
         let member = task.get("agents").and_then(|a| a.as_array()).is_some_and(|a| a.iter().any(|m| m.as_str() == Some(name)));
         if !member { continue; }
+        // Only a Team task reports back by itself; Simple is Shifu as before (taskmode.rs).
+        if !crate::taskmode::is_team_in(home, task) {
+            quiet = true;
+            continue;
+        }
+        team = true;
         match task.get("quiet_reports") {
             None => {}
             Some(serde_json::Value::Bool(b)) => quiet |= b,
             Some(_) => return None,
         }
     }
-    Some(quiet)
+    Some(quiet || !team)
 }
 
 #[cfg(test)]
@@ -171,6 +178,8 @@ mod tests {
             let root = std::env::temp_dir().join(format!("shifu-report-{tag}-{}", std::process::id()));
             let _ = std::fs::remove_dir_all(&root);
             std::fs::create_dir_all(root.join("agents")).unwrap();
+            // Both in a Team task, which reports back (taskmode.rs).
+            std::fs::write(root.join("tasks.json"), r#"{"tasks":[{"id":"t","mode":"team","agents":["lead","worker"]}]}"#).unwrap();
             Home(root)
         }
         fn save(&self, a: &Agent) {
@@ -253,22 +262,34 @@ mod tests {
         home.save(&agent("lead", Kind::Claude, Status::Running, 5));
         let worker = agent("worker", Kind::Codex, Status::NeedsReply, 7);
         let tasks = home.0.join("tasks.json");
-        let mine = r#"{"id":"t","project":"/w","name":"t","created_at":1,"agents":["lead","worker"],"quiet_reports":true}"#;
+        let mine = r#"{"id":"t","project":"/w","name":"t","created_at":1,"mode":"team","agents":["lead","worker"],"quiet_reports":true}"#;
         for file in [
             format!(r#"{{"tasks":[{mine}]}}"#),
             // Another task's broken entry does not unlock this one.
             format!(r#"{{"tasks":[{mine},{{"id":"u","agents":null}}]}}"#),
             // Unreadable: no telling, so nothing goes.
             "{not json".to_string(),
-            r#"{"tasks":[{"id":"t","agents":["worker"],"quiet_reports":"yes"}]}"#.to_string(),
-            r#"{"tasks":[{"id":"t","agents":["worker"],"quiet_reports":null}]}"#.to_string(),
+            r#"{"tasks":[{"id":"t","mode":"team","agents":["worker"],"quiet_reports":"yes"}]}"#.to_string(),
+            r#"{"tasks":[{"id":"t","mode":"team","agents":["worker"],"quiet_reports":null}]}"#.to_string(),
+            // Simple mode (no mode recorded, as every task before Team mode existed, or "simple"): as before
+            // reports back existed, nothing goes by itself.
+            r#"{"tasks":[{"id":"t","agents":["lead","worker"]}]}"#.to_string(),
+            r#"{"tasks":[{"id":"t","mode":"simple","agents":["lead","worker"]}]}"#.to_string(),
+            // In no task, or no task file at all.
+            r#"{"tasks":[{"id":"u","mode":"team","agents":["lead"]}]}"#.to_string(),
+            // A pinned role's or resident bot's task is Simple whatever it says (taskmode.rs).
+            format!(r#"{{"tasks":[{{"id":"t","mode":"team","project":"{}","agents":["lead","worker"]}}]}}"#, home.0.join("pm").display()),
+            format!(r#"{{"tasks":[{{"id":"t","mode":"team","project":"{}","agents":["lead","worker"]}}]}}"#, home.0.join("bots/cat").display()),
         ] {
             std::fs::write(&tasks, &file).unwrap();
             handed(&home.0, &worker, Some(&sent(Some("lead"), "tell-1", TELL))).unwrap();
             assert_eq!(report_back(&home.0, &worker, Some("done")).unwrap(), None, "{file}");
         }
-        // Switched on (or never set): it goes.
-        std::fs::write(&tasks, r#"{"tasks":[{"id":"t","agents":["lead","worker"]},{"id":"u","agents":null}]}"#).unwrap();
+        std::fs::remove_file(&tasks).unwrap();
+        handed(&home.0, &worker, Some(&sent(Some("lead"), "tell-0", TELL))).unwrap();
+        assert_eq!(report_back(&home.0, &worker, Some("done")).unwrap(), None, "no task file");
+        // A Team task with reports switched on (or never set): it goes.
+        std::fs::write(&tasks, r#"{"tasks":[{"id":"t","mode":"team","agents":["lead","worker"]},{"id":"u","agents":null}]}"#).unwrap();
         handed(&home.0, &worker, Some(&sent(Some("lead"), "tell-2", TELL))).unwrap();
         assert_eq!(report_back(&home.0, &worker, Some("done")).unwrap().as_deref(), Some("lead"));
     }

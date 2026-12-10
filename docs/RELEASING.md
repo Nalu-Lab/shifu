@@ -22,14 +22,26 @@ when something fails. The scripts are the source of truth: `.github/workflows/re
      bundled tmux, the CLI) and that the update package is the same app as the zip's;
    - creates a **draft** pre-release with the zip, `SHA256SUMS`, the update package, its `.sig` and `latest.json`.
 3. Edit the draft's notes (Chinese, a line with `---`, then English: the app's update card shows the half in the
-   menu language) and publish it. `update-feed.yml` then waits for Eddie's approval (the run shows "Review deployments" for the
+   menu language) and publish it. `update-feed.yml` then waits for approval (the run shows "Review deployments" for the
    `update-feed` environment), and once approved copies its `latest.json` onto the fixed
-   `update-feed-preview` release, which is where installed apps look for updates. Until he approves, the release is
+   `update-feed-preview` release, which is where installed apps look for updates. Until it is approved, the release is
    published but no installed app is offered it. An approval can still end with the feed unchanged (no
    `latest.json`, or the feed already offers something newer). A run nobody approves fails after 30 days: start
    the workflow by hand for that tag. A second run waits behind one that is still waiting for approval, and a
    third replaces the second, so approve or reject the waiting run before publishing again or rolling back.
-   Agents never approve or bypass this themselves, though the shared GitHub account would let them.
+   The agent holding the release claim approves the run in one of two cases (AGENTS.md rule 3), and writes in the
+   approval comment which it was. The release pull request says which way this release went out: the claim comment,
+   and a later comment if a default release came to need Eddie's yes at any step (a condition failed, or something
+   unexpected happened, before the feed moved); the claimant writes that comment when it happens, and the release does
+   not switch back. A release that went out by default at every step: just before approving, check again that no P0 or
+   P1 issue is open (one reported after publishing counts) and that the build, signing, notarization and package
+   checks of this tag went as expected; if not, ask Eddie. A release that needed Eddie's yes at any step: only when he
+   has said yes to this release's update in the conversation; quote his words and the date. His yes to tag or publish
+   it, for example so that he can download it, is not that yes, and conditions that come to hold later do not replace
+   it
+   (`gh api -X POST repos/Nalu-Lab/shifu/actions/runs/<run>/pending_deployments -F 'environment_ids[]=<id>' -f state=approved -f comment=…`;
+   the id comes from a GET of the same path). A yes Eddie gave for one release's update does not cover the
+   next. Nobody bypasses the environment, though the shared GitHub account would allow it.
 
 Nothing is public until the draft is published. A broken draft can simply be deleted together with its tag.
 
@@ -46,6 +58,20 @@ A refused release fails the run with the reason and leaves the feed as it is. To
 withdrawn release), run the workflow by hand with that tag and **force**. If the feed's `latest.json` cannot be listed
 or downloaded the run fails rather than skip the check. Tests: `python3 scripts/release/test_update_manifest.py`
 (also run by `checks.yml`).
+
+## Release profile
+
+The CLI, the relay and the app each set `[profile.release]` in their own `Cargo.toml` (`strip = "symbols"`,
+`lto = "fat"`, `codegen-units = 1`; `tests/release_profile.rs` checks all three). The shipped binaries are about a
+fifth to two fifths smaller, and their clean release builds take 2–3.5 times as long (on a busy development Mac:
+CLI 20 → 40 s, relay 27 → 97 s, app 80 → 210 s). `build-cache.py run` stops a build after 20 minutes unless told
+otherwise, which a slow runner could reach: the last seven release runs before this profile already spent 290–914 s
+in `tauri build`, always with a cold cache. So `build:desktop`, which `package.sh` uses, gives it an hour
+(`--timeout-seconds 3600`, checked by `tests/test_build_cache.py`); the release job has GitHub's six-hour limit.
+Stripping happens at link time, before `package.sh` signs anything. A macOS crash report from a release build
+shows addresses instead of Rust function names (no release keeps a dSYM today; `debug = "line-tables-only"` with
+`split-debuginfo = "packed"` would produce one beside the binary if that is ever wanted). The wasm crate in
+`remote/crypto` is its own build and keeps Cargo's defaults.
 
 ## Pinned actions
 
@@ -256,8 +282,12 @@ patch that carried their wording has been retired.
 ## When notarization fails
 
 The `Build the package` step stops at `notarize_zip` and prints Apple's log (also in
-`target/release-package.noindex/notarization/<helper|app>-log.json` on the runner). Nothing is uploaded; delete the
-tag (`git push --delete origin <tag>`), fix, tag again.
+`target/release-package.noindex/notarization/<helper|app>-log.json` on the runner). Nothing is uploaded. Re-running
+the same job for the same tag, with nothing changed, is allowed (the last three cases below). A failure that needs
+a change is "unexpected" under AGENTS.md rule 3: before deleting or pushing any tag, write on the release pull
+request that this release now waits for Eddie's yes, tell him what failed, and go on only with his yes. Then delete
+the tag (`git push --delete origin <tag>`), fix, tag again; the update of such a release needs his yes for that
+update as well (step 3 of [The flow](#the-flow)).
 
 - **`Invalid`** with issues in the log: usually a Mach-O that is not signed with the Developer ID, lacks the hardened
   runtime (`The executable does not have the hardened runtime enabled`) or the secure timestamp (`The signature does
