@@ -219,7 +219,8 @@ scene("a task never looked at before is not news, and a task on its own row show
 
 scene("coming back to the window shows what the task on screen got meanwhile", async (open) => {
   const page = await open(state({ seen: { "t-release": now, "t-solo": now }, file: { current: "t-release", tasks: [release, solo] } }));
-  await page.locator(".team-bar:visible").waitFor();
+  // The first look at the task on screen has been read (a Simple task has no team bar to wait for, #392).
+  await expect.poll(() => page.evaluate(() => (window.__calls.task_record_unread ?? []).filter((c) => c.id === "t-release").length), { timeout: 5000 }).toBe(1);
   await page.waitForTimeout(300);
   expect(await strip(page).count()).toBe(0);
   await page.evaluate(() => { window.__focused = false; window.dispatchEvent(new Event("blur")); });
