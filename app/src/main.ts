@@ -1172,6 +1172,9 @@ async function main() {
   startupShown = true;
   memoryBar.restored();
   // A restored role task: its folder's instructions are brought up to date before anything new starts there.
+  // The task list changed on disk (#415): another Shifu command or a conversation may have written it, and the
+  // sidebar would otherwise keep the old list until a restart.
+  await listen("tasks-changed", () => void syncTasks());
   await prepareLaunchDir(taskDir(file.current));
   // First open: the one-screen guide (docs/ONBOARDING.md, 第 3 阶段). A failed read shows nothing. Only the
   // user's own tasks count: having opened the 项目经理 or a bot does not make it a returning start (#313).

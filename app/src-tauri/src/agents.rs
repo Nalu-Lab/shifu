@@ -322,7 +322,14 @@ pub fn spawn_watcher(app: AppHandle) {
         let mut input_error = None;
         let mut inbox = shifu::inbox::InboxPump::default();
         let mut newcomers = crate::taskgoals::NewcomerWatcher::default();
+        let mut task_list = crate::tasks::FileWatch::default();
         loop {
+            // The task list changed on disk, by the app or from outside it (#415): the page reads it again.
+            if task_list.changed(&crate::tasks::file_path(&app.state::<crate::config::Config>())) {
+                if let Err(e) = app.emit("tasks-changed", ()) {
+                    eprintln!("shifu-app: emit tasks-changed failed: {e}");
+                }
+            }
             let tmux = Tmux::from_env();
             let (records, changed) = clock.read_changed(|| collect(&branches, &pending, &held, &tmux));
             if let Some(stamped) = changed {

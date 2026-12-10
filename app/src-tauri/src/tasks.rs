@@ -299,6 +299,21 @@ pub(super) fn file_path(cfg: &Config) -> std::path::PathBuf {
     cfg.home.join("tasks.json")
 }
 
+/// Notices when the task list on disk changes, whoever wrote it (#415): the page reads the list at start and after
+/// its own commands, so a change made outside the app (another Shifu command, a conversation editing the file)
+/// would otherwise not show until a restart. Compares the file's modification time and length at each look.
+#[derive(Default)]
+pub struct FileWatch(Option<Option<(std::time::SystemTime, u64)>>);
+
+impl FileWatch {
+    /// Whether `path` changed since the last look; the first look only takes note. A file that appears, goes
+    /// away or cannot be read counts as a change of what was there.
+    pub fn changed(&mut self, path: &Path) -> bool {
+        let now = std::fs::metadata(path).ok().map(|m| (m.modified().unwrap_or(std::time::UNIX_EPOCH), m.len()));
+        matches!(self.0.replace(now), Some(before) if before != now)
+    }
+}
+
 pub fn read(cfg: &Config) -> Res<Option<TaskFile>> {
     let path = file_path(cfg);
     let Some(text) = shifu::app_session::read_optional_text(&path)
@@ -601,6 +616,29 @@ impl Tasks {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_task_list_written_outside_the_app_is_noticed_once_and_its_first_look_is_not_a_change() {
+        let dir = std::env::temp_dir().join(format!("shifu-tasks-watch-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("tasks.json");
+        let mut watch = FileWatch::default();
+        assert!(!watch.changed(&path), "the first look only takes note, even of a missing file");
+        std::fs::write(&path, r#"{"tasks":[]}"#).unwrap();
+        assert!(watch.changed(&path), "a file that appears");
+        assert!(!watch.changed(&path), "nothing new since");
+        std::fs::write(&path, r#"{"tasks":[{"id":"t-1"}]}"#).unwrap();
+        assert!(watch.changed(&path), "a longer file");
+        let later = std::time::SystemTime::now() + std::time::Duration::from_secs(5);
+        std::fs::write(&path, r#"{"tasks":[{"id":"t-2"}]}"#).unwrap();
+        std::fs::File::options().write(true).open(&path).unwrap().set_modified(later).unwrap();
+        assert!(watch.changed(&path), "same length, written again");
+        std::fs::remove_file(&path).unwrap();
+        assert!(watch.changed(&path), "a file that goes away");
+        assert!(!watch.changed(&path));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
     use super::*;
 
     fn aref(name: &str, cwd: &str, created_at: u64) -> AgentRef {
