@@ -8,6 +8,8 @@ mod config;
 mod files;
 mod fullscreen;
 mod githead;
+#[cfg(target_os = "macos")]
+mod mac_input;
 mod goals;
 mod hidden;
 mod models;
@@ -1040,6 +1042,11 @@ fn main() {
             }
         })
         .setup(|app| {
+            #[cfg(target_os = "macos")]
+            if let Some(window) = app.get_webview_window("main")
+                && let Err(error) = mac_input::install(&window) {
+                eprintln!("shifu-app: could not forward Fn events to the input method: {error}");
+            }
             clis::spawn_shell_read(app.handle().clone(), app.state::<Config>().home.clone());
             power::spawn_watcher(app.handle().clone());
             agents::spawn_watcher(app.handle().clone());
@@ -1209,6 +1216,10 @@ fn main() {
         .build(context)
         .expect("error while building Shifu")
         .run(|app, event| {
+            #[cfg(target_os = "macos")]
+            if matches!(event, tauri::RunEvent::Exit) {
+                mac_input::remove();
+            }
             if matches!(event, tauri::RunEvent::Exit)
                 && let Err(e) = app.state::<power::Power>().shutdown() {
                 eprintln!("Shifu 合盖恢复：{e}");

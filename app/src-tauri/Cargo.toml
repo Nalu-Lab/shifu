@@ -28,7 +28,8 @@ mac-notification-sys = "0.6"
 objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSProcessInfo", "NSBundle", "NSString", "NSUserNotification", "NSArray", "NSLocale"] }
 # Already in Tauri's tree; reads where the full-screen title bar strip sits (fullscreen.rs).
 objc2 = "0.6"
-objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "NSWindow", "NSResponder", "NSView", "NSControl", "NSButton", "NSScreen"] }
+objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "NSWindow", "NSResponder", "NSView", "NSControl", "NSButton", "NSScreen", "NSEvent", "NSTextInputContext", "block2"] }
+block2 = "0.6"
 
 # `tauri dev` runs a debug build; the byte search over transcripts is optimised even there.
 [profile.dev.package.memchr]

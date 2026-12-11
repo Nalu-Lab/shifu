@@ -3860,6 +3860,7 @@ dependencies = [
 name = "shifu-app"
 version = "0.4.22"
 dependencies = [
+ "block2",
  "libc",
  "mac-notification-sys",
  "memchr",
