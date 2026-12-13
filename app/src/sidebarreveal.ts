@@ -21,9 +21,17 @@ export function revealDelta(view: Span, target: Span): number {
   return 0;
 }
 
+/** A text field or other editable element: keys typed there edit, they do not scroll. */
+function editable(target: EventTarget | null): boolean {
+  return target instanceof HTMLElement && (target.isContentEditable || target.matches("input, textarea, select"));
+}
+
 export class CurrentRowReveal {
   private shown: string | null | undefined = undefined;
-  private pending: { id: string; until: number } | null = null;
+  /** A current task has been seen: the list has drawn one before (the very first comes once the task list loads). */
+  private started = false;
+  /** A change still to be shown. `behavior`: how, when it is not the usual (the first task at startup, at once). */
+  private pending: { id: string; until: number; behavior?: ScrollBehavior } | null = null;
   private userScrolledAt = -Infinity;
   private ownScrollUntil = -Infinity;
   private settle: number | undefined;
@@ -44,8 +52,11 @@ export class CurrentRowReveal {
       // A window that loses focus mid-drag may never see the release.
       for (const type of RELEASES) window.addEventListener(type, release);
     });
-    // The scrolling keys, unless a control in the list took the key (the reorder handle's arrows).
-    scroller.addEventListener("keydown", (e) => { if (SCROLL_KEYS.has(e.key) && !e.defaultPrevented) mine(); });
+    // The scrolling keys, unless a control in the list took the key (the reorder handle's arrows) or they are typed
+    // into a text field (a task name being edited).
+    scroller.addEventListener("keydown", (e) => {
+      if (SCROLL_KEYS.has(e.key) && !e.defaultPrevented && !editable(e.target)) mine();
+    });
     // Shown again after ⌘B: a change made meanwhile comes into view now; the wait for its row starts now too.
     new ResizeObserver(() => {
       if (!scroller.clientHeight) return;
@@ -60,16 +71,17 @@ export class CurrentRowReveal {
   rendered(id: string | null): void {
     const now = performance.now();
     if (id !== this.shown) {
-      // The first current task, at startup, is put in view at once; later changes glide.
-      const first = this.shown === undefined;
+      // The first current task, at startup, is put in view at once, also when its row is drawn only later (the
+      // sidebar is not in the page yet at its first render); later changes glide.
+      const first = !this.started && id !== null;
+      if (first) this.started = true;
       this.shown = id;
-      this.pending = id === null ? null : { id, until: now + PENDING_MS };
-      if (first && this.pending) return void this.reveal(now, "auto");
+      this.pending = id === null ? null : { id, until: now + PENDING_MS, ...(first ? { behavior: "auto" as const } : {}) };
     }
     this.reveal(now);
   }
 
-  private reveal(now: number, behavior?: ScrollBehavior): void {
+  private reveal(now: number): void {
     const pending = this.pending;
     if (!pending) return;
     // While the sidebar is hidden the change waits for it to be shown again.
@@ -79,7 +91,7 @@ export class CurrentRowReveal {
     this.pending = null;
     if (now - this.userScrolledAt < USER_SCROLL_QUIET_MS) return;
     // A glide of ours toward the task before is replaced even when this one is in view, so it cannot carry it out.
-    this.place(pending.id, now, behavior ?? (matchMedia("(prefers-reduced-motion: reduce)").matches ? "auto" : "smooth"), now < this.ownScrollUntil);
+    this.place(pending.id, now, pending.behavior ?? (matchMedia("(prefers-reduced-motion: reduce)").matches ? "auto" : "smooth"), now < this.ownScrollUntil);
   }
 
   /** The span of the task's drawn lines, or null while none is drawn. */

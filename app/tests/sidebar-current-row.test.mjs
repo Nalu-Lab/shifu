@@ -90,6 +90,13 @@ async function start(browser, server, { current, chinese = false, width = 248, h
         default: return null;
       }
     }, { shouldMockEvents: true });
+    // How the sidebar's list is scrolled, each time.
+    window.__scrolls = [];
+    const scrollTo = Element.prototype.scrollTo;
+    Element.prototype.scrollTo = function (...args) {
+      if (this.classList.contains("side-scroll")) window.__scrolls.push(args[0]?.behavior ?? "auto");
+      return scrollTo.apply(this, args);
+    };
     await import("/src/main.ts");
   })()`);
   await page.locator(".sidebar .new-task").waitFor({ timeout: 5000 });
@@ -136,6 +143,8 @@ scene("the current task's row comes into view when the current task changes, not
   await expect.poll(() => inView(page, "t0"), { timeout: 5000 }).toBe(true);
   expect(await scrollTop(page)).toBeGreaterThan(0);
   expect(await inView(page, "t20")).toBe(false);
+  // At once, not gliding: the window has just opened.
+  expect(await page.evaluate("window.__scrolls")).toEqual(["auto"]);
   await shot(page, "current-row-start");
 
   // A notification for the top task: the list moves up to it.
@@ -194,6 +203,35 @@ scene("a change while the sidebar is hidden comes into view when it is shown aga
   await page.waitForTimeout(3500);
   await page.getByRole("button", { name: "Show Sidebar" }).click();
   await expect.poll(() => inView(page, "t0"), { timeout: 3000 }).toBe(true);
+});
+
+scene("keys scroll the list as the person's own scrolling; keys typed into a task's name do not", async (open) => {
+  const page = await open({ current: "t20" });
+  await expect.poll(() => inView(page, "t20"), { timeout: 5000 }).toBe(true);
+  await page.waitForTimeout(300);
+  // Typing a new name with spaces in it, then a notification for a task out of sight: it comes into view.
+  await page.locator('.task[data-task-id="t20"] .row-task .row-name').dblclick();
+  const name = page.locator(".sidebar .task-edit");
+  await name.waitFor();
+  await name.pressSequentially("Upgrade it now", { delay: 10 });
+  await name.press("Escape");
+  expect(await scrollTop(page)).toBe(0);
+  await emit(page, "notify-jump", { agent: "a0" });
+  await expect.poll(() => inView(page, "t0"), { timeout: 3000 }).toBe(true);
+
+  // Page Up from a row's handle scrolls the list; a change right after leaves it where the person put it.
+  await page.waitForTimeout(2200);
+  await page.locator('.task[data-task-id="t1"] .task-reorder-handle').focus();
+  const before = await scrollTop(page);
+  for (let i = 0; i < 4; i++) await page.keyboard.press("PageUp");
+  await expect.poll(() => scrollTop(page)).toBeLessThan(before);
+  await expect.poll(() => inView(page, "t0")).toBe(false);
+  await page.waitForTimeout(500);
+  const moved = await scrollTop(page);
+  await emit(page, "notify-jump", { agent: "a1" });
+  await expect.poll(() => page.locator('.task[data-task-id="t1"] .row-task').getAttribute("class")).toContain("active");
+  await page.waitForTimeout(600);
+  expect(await scrollTop(page)).toBe(moved);
 });
 
 scene("at the narrowest sidebar a long name keeps its room: the age on the right, the state word below", async (open) => {
