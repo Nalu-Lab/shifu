@@ -21,8 +21,8 @@ export interface DrawerHooks {
   restoreFocus(): void;
 }
 
-/** How long a drawer opened to answer stays after its conversation stopped needing the person, so the answer is
- *  seen going in. */
+/** How long a drawer opened to answer stays after its conversation went back to work, so the answer is seen going
+ *  in. */
 export const ANSWERED_CLOSE_MS = 1200;
 
 function el<K extends keyof HTMLElementTagNameMap>(tag: K, className: string, text = ""): HTMLElementTagNameMap[K] {
@@ -41,8 +41,10 @@ export class AgentDrawer {
   private readonly body = el("div", "agent-drawer-body");
   private panel: TerminalPanel | null = null;
   private agent: string | null = null;
-  /** Opened by "Answer": it closes by itself once the conversation stops needing the person. */
+  /** Opened by "Answer": it closes by itself once the conversation's status moves on from `answeringFrom`, the one
+   *  it was opened on. A reply that only became seen keeps its status, so the drawer stays for the answer (#412). */
   private answering = false;
+  private answeringFrom: string | null = null;
   private closeTimer: number | undefined;
 
   constructor(private readonly hooks: DrawerHooks) {
@@ -74,6 +76,7 @@ export class AgentDrawer {
   show(name: string, answer = false): void {
     if (this.agent === name) {
       // Chosen again: a close already on its way after an answer stays on its way.
+      if (answer && !this.answering) this.answeringFrom = this.hooks.find(name)?.status ?? null;
       this.answering ||= answer;
       this.panel?.focus();
       this.render();
@@ -82,6 +85,7 @@ export class AgentDrawer {
     this.close(false);
     this.agent = name;
     this.answering = answer;
+    this.answeringFrom = answer ? this.hooks.find(name)?.status ?? null : null;
     const panel = TerminalPanel.create(name);
     this.panel = panel;
     this.body.append(panel.element);
@@ -115,13 +119,14 @@ export class AgentDrawer {
     this.name.textContent = agentLabel(agent);
     this.state.textContent = statusLine(agent, now);
     this.element.setAttribute("aria-label", agentLabel(agent));
-    if (this.answering && !needsYou(agent) && this.closeTimer === undefined) {
+    const answered = (a: typeof agent) => !needsYou(a) && a.status !== this.answeringFrom;
+    if (this.answering && answered(agent) && this.closeTimer === undefined) {
       this.closeTimer = window.setTimeout(() => {
         this.closeTimer = undefined;
         const still = this.agent && this.hooks.find(this.agent);
-        if (this.agent === name && this.answering && still && !needsYou(still)) this.close();
+        if (this.agent === name && this.answering && still && answered(still)) this.close();
       }, ANSWERED_CLOSE_MS);
-    } else if (this.answering && needsYou(agent) && this.closeTimer !== undefined) {
+    } else if (this.answering && !answered(agent) && this.closeTimer !== undefined) {
       // It asks again (the next approval): stay.
       window.clearTimeout(this.closeTimer);
       this.closeTimer = undefined;
@@ -140,6 +145,7 @@ export class AgentDrawer {
     this.panel = null;
     this.agent = null;
     this.answering = false;
+    this.answeringFrom = null;
     this.element.hidden = true;
     this.hooks.changed();
     if (restore && hadFocus) this.hooks.restoreFocus();
