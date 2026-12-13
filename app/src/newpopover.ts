@@ -212,9 +212,12 @@ function agentPicker(): HTMLElement {
   return box;
 }
 
-/** Shows `pop` under `anchor` until Esc, a click elsewhere, or the window losing focus. Clicking the anchor again
- *  closes it (`which` tells popovers of one anchor apart). Returns false when it just closed that popover. */
-export function present(anchor: HTMLElement, which: string, pop: HTMLElement, blurGuard: { suspended: boolean }): boolean {
+/** Shows `pop` under `anchor` (over it with `above`, for the status bar) until Esc, a click elsewhere, or the window
+ *  losing focus. Clicking the anchor again closes it (`which` tells popovers of one anchor apart). Returns false when
+ *  it just closed that popover. Only this places the popover: a caller that also set `top` or `bottom` squeezed it
+ *  into a strip (#413). */
+export function present(anchor: HTMLElement, which: string, pop: HTMLElement, blurGuard: { suspended: boolean },
+  { above = false }: { above?: boolean } = {}): boolean {
   const wasOpenHere = anchorOpen?.anchor === anchor && anchorOpen.which === which;
   closeNewPopover();
   if (wasOpenHere) return false;
@@ -226,7 +229,8 @@ export function present(anchor: HTMLElement, which: string, pop: HTMLElement, bl
     const rect = anchor.getBoundingClientRect();
     const { width, height } = pop.getBoundingClientRect();
     pop.style.left = `${Math.max(4, Math.min(rect.left, window.innerWidth - width - 4))}px`;
-    pop.style.top = `${Math.max(4, Math.min(rect.bottom + 4, window.innerHeight - height - 4))}px`;
+    const top = above ? rect.top - 4 - height : rect.bottom + 4;
+    pop.style.top = `${Math.max(4, Math.min(top, window.innerHeight - height - 4))}px`;
   };
   place();
   const resized = new ResizeObserver(place);

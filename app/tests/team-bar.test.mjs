@@ -101,7 +101,7 @@ async function start(browser, server, state) {
         case "limits_get": return { antigravity: { groups: [], updated_at: 0, error: null } };
         case "goals_get": return { files: [], agents: {} };
         case "task_goals_get": return {};
-        case "search_conversations": case "bot_list": case "models_list": return [];
+        case "search_conversations": case "bot_list": case "models_list": case "remote_macs_load": return [];
         // The memory meter reads warn from this every few seconds: an answer with nothing to warn about.
         case "resources_get": return { agents: [], shifu: { app: 0, web: 0, tmux: 0, cpu: 0 }, strays: [], host_total: 16e9, host_used_percent: 40, pressure: 1, swap_used: 0, swap_total: 0, warn: false };
         default: return null;
@@ -564,4 +564,26 @@ scene("a Simple task's tabs are plain, as before 0.4.17: no lead mark, no bold, 
   expect(await team.locator(".agent-tab.needs-you .dv-default-tab-content").allTextContents()).toContain("Review release PR");
   await tab(team, "Review release PR").hover();
   await expect.poll(() => team.locator(".team-peek .team-peek-name").textContent()).toBe("Review release PR");
+});
+
+scene("the Remote Mac popover opens whole above the status bar, and stays whole as it fills in (#413)", async (open) => {
+  const page = await open(state());
+  await chip(page, "Smoke tests").waitFor();
+  await page.locator(".remote-button").click();
+  const pop = page.locator(".remote-control-pop");
+  await pop.waitFor();
+  await page.waitForTimeout(300);
+  const anchor = await page.locator(".remote-button").boundingBox();
+  const box = await pop.boundingBox();
+  // Its form can be reached: taller than the title alone, and above the button, inside the window.
+  expect(box.height).toBeGreaterThan(150);
+  expect(box.y).toBeGreaterThanOrEqual(4);
+  expect(box.y + box.height).toBeLessThanOrEqual(anchor.y);
+  expect(await pop.locator(".remote-form button[type=submit]").isVisible()).toBe(true);
+  await shot(page, "9-remote-pop");
+  // Placed by one function: a resize places it again without squeezing it.
+  await page.setViewportSize({ width: 1000, height: 640 });
+  await page.waitForTimeout(300);
+  const after = await pop.boundingBox();
+  expect(after.height).toBeCloseTo(box.height, 0);
 });
