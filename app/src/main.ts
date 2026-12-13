@@ -130,7 +130,7 @@ import {
   setWindowFocused,
   subscribe,
 } from "./store";
-import { isOwnedDir, isTeam, setupOnlyDirs, newTaskFolders, newTaskPreselect, ownershipKnown, leadOrder, ownTasks, runningMember, taskLabel, taskLead, taskOfAgent } from "./tasks";
+import { isOwnedDir, isTeam, setupOnlyDirs, newTaskFolders, newTaskPreselect, nextWaiting, ownershipKnown, leadOrder, ownTasks, runningMember, taskLabel, taskLead, taskOfAgent } from "./tasks";
 import { loadWaitingSeen, WAITING_SEEN_KEY } from "./waitingseen";
 
 const PINNED_TASKS_KEY = "shifu.pinnedTasks";
@@ -1297,8 +1297,9 @@ async function main() {
     }
     else if (payload === "jump") {
       closeNewPopover();
-      const first = getWaitingList()[0];
-      if (first) void focusAgent(first.task.id, first.agent.name).catch(reportError);
+      // The next row of Waiting for you after the one being looked at (drawer, else tab), unseen ones first (#422).
+      const next = nextWaiting(getWaitingList(), getActiveAgent());
+      if (next) void focusAgent(next.task.id, next.agent.name).catch(reportError);
     }
   }
 }

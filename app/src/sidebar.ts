@@ -403,6 +403,8 @@ class WaitingRow {
     this.waiting = waiting;
     const { status, line, full } = waitingSummary(waiting.agent, now);
     this.dot.className = `dot s-${status}`;
+    // Opened but not answered yet (#422): still listed, drawn quieter than the ones not looked at.
+    this.element.classList.toggle("seen", !!waiting.seen);
     this.task.textContent = agentLabel(waiting.agent);
     paintMark(this.kind, waiting.agent);
     // A background question can arrive long after the agent entered its current state.

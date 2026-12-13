@@ -741,6 +741,11 @@ body.fullscreen.side-hidden .team-bar {
   background: var(--bg-hover);
 }
 
+/* Opened but not answered yet (#422): stays in its group, dimmed. */
+.wait-row.seen {
+  opacity: 0.55;
+}
+
 .wait-head {
   display: flex;
   align-items: center;
