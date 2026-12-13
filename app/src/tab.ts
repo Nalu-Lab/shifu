@@ -143,9 +143,12 @@ export class AgentTab implements ITabRenderer {
     const end = () => this.endAgent(name);
     const putAway = () => this.closePanel(name);
     // Collapse, as "Collapse, Keep Running" does: the tab goes into the Undo history (`closeTab`), the conversation
-    // is not ended.
+    // is not ended. Only on a plain primary click: a Control-click is the Mac's right click, and WebKit may deliver
+    // it, or another button, as a click (as the workspace's own tab click checks).
     close.addEventListener("click", (event) => {
-      event.preventDefault();
+      const e = event as MouseEvent;
+      e.preventDefault();
+      if (e.button !== 0 || e.ctrlKey) return;
       putAway();
     });
     this.element.addEventListener("dblclick", () => this.startEdit(name));
