@@ -934,7 +934,12 @@ export class Sidebar {
     scroll.append(this.results, this.botSection, this.progressRow, this.waitingBox, this.projectBox);
     this.reveal = new CurrentRowReveal(scroll, (id) => {
       const task = this.projectBox.querySelector(`.task[data-task-id="${CSS.escape(id)}"]`);
-      return task ? Array.from(task.querySelectorAll<HTMLElement>(":scope > .task-row, :scope > .task-fold, :scope > .task-solo")) : [];
+      if (!task) return [];
+      const lines = Array.from(task.querySelectorAll<HTMLElement>(":scope > .task-row, :scope > .task-fold, :scope > .task-solo"));
+      // In a folded project, its heading stands for the task.
+      if (lines.some((line) => line.offsetHeight > 0)) return lines;
+      const project = task.closest<HTMLElement>(".project")?.querySelector<HTMLElement>(":scope > .project-row");
+      return project ? [project] : [];
     });
     this.errorBox.hidden = true;
     this.noticeBox.hidden = true;

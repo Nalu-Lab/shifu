@@ -174,6 +174,18 @@ scene("the current task's row comes into view when the current task changes, not
   await expect.poll(() => inView(page, "t18"), { timeout: 5000 }).toBe(true);
 });
 
+scene("a quick switch away and back leaves the current row in view", async (open) => {
+  const page = await open({ current: "t0" });
+  await expect.poll(() => inView(page, "t0"), { timeout: 5000 }).toBe(true);
+  await page.waitForTimeout(300);
+  await emit(page, "notify-jump", { agent: "a20" });
+  await expect.poll(() => page.locator('.task[data-task-id="t20"] .row-task').getAttribute("class")).toContain("active");
+  await emit(page, "notify-jump", { agent: "a0" });
+  await expect.poll(() => page.locator('.task[data-task-id="t0"] .row-task').getAttribute("class")).toContain("active");
+  await page.waitForTimeout(1200);
+  await expect.poll(() => inView(page, "t0"), { timeout: 3000 }).toBe(true);
+});
+
 scene("at the narrowest sidebar a long name keeps its room: the age on the right, the state word below", async (open) => {
   for (const chinese of [false, true]) {
     if (shots) await shot(await open({ current: "t20", chinese }), `wide-${chinese ? "zh" : "en"}`);

@@ -24,6 +24,7 @@ export class CurrentRowReveal {
   private pending: { id: string; until: number } | null = null;
   private userScrolledAt = -Infinity;
   private ownScrollUntil = -Infinity;
+  private settle: number | undefined;
 
   /** `find`: the visible lines that stand for a task, or none while it is not drawn. */
   constructor(private readonly scroller: HTMLElement, private readonly find: (id: string) => HTMLElement[]) {
@@ -51,15 +52,34 @@ export class CurrentRowReveal {
     const pending = this.pending;
     if (!pending) return;
     if (now > pending.until) return void (this.pending = null);
-    const lines = this.find(pending.id).map((el) => el.getBoundingClientRect()).filter((r) => r.height > 0);
-    if (!lines.length) return;
+    if (!this.lines(pending.id)) return;
     this.pending = null;
     if (now - this.userScrolledAt < USER_SCROLL_QUIET_MS) return;
-    const view = this.scroller.getBoundingClientRect();
-    const delta = revealDelta(view, { top: Math.min(...lines.map((r) => r.top)), bottom: Math.max(...lines.map((r) => r.bottom)) });
-    if (Math.abs(delta) < 1) return;
-    const reduce = matchMedia("(prefers-reduced-motion: reduce)").matches;
+    // A glide of ours toward the task before is replaced even when this one is in view, so it cannot carry it out.
+    this.place(pending.id, now, behavior ?? (matchMedia("(prefers-reduced-motion: reduce)").matches ? "auto" : "smooth"), now < this.ownScrollUntil);
+  }
+
+  /** The span of the task's drawn lines, or null while none is drawn. */
+  private lines(id: string): { top: number; bottom: number } | null {
+    const rects = this.find(id).map((el) => el.getBoundingClientRect()).filter((r) => r.height > 0);
+    return rects.length ? { top: Math.min(...rects.map((r) => r.top)), bottom: Math.max(...rects.map((r) => r.bottom)) } : null;
+  }
+
+  /** Scrolls the task's lines into view. A glide that was cut short or replaced can stop a few pixels off its goal,
+   *  so once it is over the row is checked again, once. */
+  private place(id: string, now: number, behavior: ScrollBehavior, always: boolean): void {
+    const lines = this.lines(id);
+    if (!lines) return;
+    const delta = revealDelta(this.scroller.getBoundingClientRect(), lines);
+    if (Math.abs(delta) < 1 && !always) return;
     this.ownScrollUntil = now + OWN_SCROLL_MS;
-    this.scroller.scrollBy({ top: delta, behavior: behavior ?? (reduce ? "auto" : "smooth") });
+    this.scroller.scrollTo({ top: this.scroller.scrollTop + delta, behavior });
+    clearTimeout(this.settle);
+    if (behavior !== "smooth") return;
+    this.settle = window.setTimeout(() => {
+      const later = performance.now();
+      if (this.shown !== id || later - this.userScrolledAt < USER_SCROLL_QUIET_MS) return;
+      this.place(id, later, "auto", false);
+    }, OWN_SCROLL_MS);
   }
 }
