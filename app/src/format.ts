@@ -256,6 +256,24 @@ export function statusLine(agent: AgentView, nowSecs: number): string {
   return key === "asked" ? age : `${statusLabel(key)} ${age}`;
 }
 
+/** A task row's second line (#423): the state word first, then the conversation's title unless it nearly repeats
+ *  the name on the first line. A follow-up question says no word, as in `statusLine`. */
+export function rowSubline(agent: AgentView, nowSecs: number, name: string): string {
+  const key = displayKey(agent, nowSecs);
+  const state = key === "asked" ? "" : statusLabel(key);
+  const title = agentLabel(agent);
+  return [state, nearlySame(title, name) ? "" : title].filter(Boolean).join(" · ");
+}
+
+/** Two names that say the same: equal, or one inside the other, ignoring case and white space ("Login bug" and
+ *  "Fix the login bug"). An empty one repeats anything. */
+export function nearlySame(a: string, b: string): boolean {
+  const flat = (s: string) => s.replace(/\s+/g, "").toLocaleLowerCase();
+  const x = flat(a);
+  const y = flat(b);
+  return x.includes(y) || y.includes(x);
+}
+
 export function sortAgents(agents: readonly AgentView[]): AgentView[] {
   return [...agents].sort(
     (a, b) => viewRank(a) - viewRank(b) || a.status_since - b.status_since || a.name.localeCompare(b.name),
