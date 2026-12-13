@@ -654,8 +654,11 @@ fn relaunch_locked(cfg: &Config, tmux: &Tmux, name: &str, retry: bool, exact: bo
                 let _ = tmux.run(["clear-history", "-t", pane.as_str()]);
             }
             let id = format!("SHIFU_ID={name}");
-            let mut args: Vec<String> =
-                ["respawn-pane", "-k", "-t", pane.as_str(), "-c", restarted.cwd.as_str(), "-e", id.as_str()].map(String::from).to_vec();
+            // Restart (`exact`) has seen its own agent end: without -k, tmux refuses to replace a process the pane
+            // may have been given since, which nothing here has checked.
+            let kill: &[&str] = if exact { &[] } else { &["-k"] };
+            let mut args: Vec<String> = ["respawn-pane"].iter().chain(kill).chain(&["-t", pane.as_str(), "-c", restarted.cwd.as_str(), "-e", id.as_str()])
+                .map(|s| s.to_string()).collect();
             args.extend(path_env());
             let (launch, token_file) = crate::computer::with_launch_token(&cfg.shifu_bin, &launch, name, restarted.label.as_deref());
             args.push(launch);
