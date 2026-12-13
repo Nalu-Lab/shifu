@@ -192,7 +192,6 @@ scene("a task of several shows its team over the tabs, the lead first; a task of
   // Collapsed, the lead's tab goes, and its chip comes first in the bar with the mark.
   await page.locator(".agent-drawer-close").click();
   await tab(page, "Release plan").locator(".dv-default-tab-action").click();
-  await page.locator(".ctx-menu .popup-item", { hasText: "Collapse, Keep Running" }).click();
   await expect.poll(() => page.locator(".team-chip .team-chip-name").allTextContents()).toEqual(everyTitle);
   expect(await chip(page, "Release plan").locator(".row-lead").isVisible()).toBe(true);
   // The task of one conversation is its own door: no bar.
@@ -245,6 +244,35 @@ scene("Only the lead closes the task's other tabs; the conversations keep runnin
   await expect.poll(() => tabTitles(page)).toEqual(["Release plan"]);
   await asTab(page, "Smoke tests");
   await expect.poll(() => page.locator(".team-only-lead").isDisabled()).toBe(false);
+});
+
+scene("× on a conversation's tab collapses it with Undo and ends nothing; End is on its right-click menu", async (open) => {
+  const page = await open(state());
+  await asTab(page, "Smoke tests");
+  await expect.poll(async () => (await tabTitles(page)).sort()).toEqual(["Release plan", "Smoke tests"]);
+  const close = tab(page, "Smoke tests").locator(".dv-default-tab-action");
+  expect(await close.getAttribute("title")).toBe("Collapse (keeps running)");
+  // One click, no menu: the tab goes, the Undo card says so, and the conversation runs on (#424).
+  await close.click();
+  await expect.poll(() => tabTitles(page)).toEqual(["Release plan"]);
+  expect(await page.locator(".ctx-menu").count()).toBe(0);
+  const undo = page.locator(".undo-notices > .undo-close");
+  await expect.poll(() => undo.isVisible()).toBe(true);
+  expect(await undo.locator("[role=status]").textContent()).toBe("Collapsed Smoke tests");
+  await expect.poll(() => page.locator(".team-chip .team-chip-name").allTextContents()).toEqual(["Review release PR", "Changelog", "Smoke tests"]);
+  expect(await page.locator(".end-notices .undo-close").count()).toBe(0);
+  await shot(page, "10-collapsed-undo");
+  // Undo brings the tab back.
+  await undo.locator("button", { hasText: "Undo" }).click();
+  await expect.poll(async () => (await tabTitles(page)).sort()).toEqual(["Release plan", "Smoke tests"]);
+  expect(await page.evaluate("window.__calls.agent_kill ?? []")).toEqual([]);
+  // End, and Collapse, stay on the tab's right-click menu.
+  await tab(page, "Smoke tests").click({ button: "right" });
+  const items = await page.locator(".ctx-menu .popup-item").allTextContents();
+  expect(items.some((t) => t.startsWith("Collapse, Keep Running"))).toBe(true);
+  expect(items.some((t) => /^End \S/.test(t))).toBe(true);
+  await page.keyboard.press("Escape");
+  expect(await page.evaluate("window.__calls.agent_kill ?? []")).toEqual([]);
 });
 
 scene("one Undo brings back every tab Only the lead closed, even more than the history keeps", async (open) => {
