@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { setChinese } from "./i18n";
-import { ageText, agentLabel, displayKey, heldSummary, heldText, needsYou, shortPath, sortAgents, statusHint, statusLabel, statusLine, viewKey, waitingFor, type AgentView, type Mark, type Status } from "./format";
+import { ageText, agentLabel, displayKey, heldSummary, heldText, nearlySame, needsYou, rowSubline, shortPath, sortAgents, statusHint, statusLabel, statusLine, viewKey, waitingFor, type AgentView, type Mark, type Status } from "./format";
 
 function agent(name: string, status: Status, since: number, mark?: Mark, title: string | null = null, last: string | null = null): AgentView {
   return {
@@ -286,5 +286,28 @@ describe("shortPath", () => {
 
   it("ignores a trailing slash", () => {
     expect(shortPath("/a/b/c/d/")).toBe("…/b/c/d");
+  });
+});
+
+describe("nearlySame / rowSubline (#423)", () => {
+  it("counts a title as a repeat when equal or one holds the other, ignoring case and white space", () => {
+    expect(nearlySame("Login bug", "Login bug")).toBe(true);
+    expect(nearlySame("Fix the login bug", "Login Bug")).toBe(true);
+    expect(nearlySame("login  bug", "Fix the LoginBug now")).toBe(true);
+    expect(nearlySame("修登录 bug", "修登录bug")).toBe(true);
+    expect(nearlySame("", "Anything")).toBe(true);
+    expect(nearlySame("Upgrade React", "Login bug")).toBe(false);
+    expect(nearlySame("Release plan", "Ship the release")).toBe(false);
+  });
+
+  it("starts with the state word and keeps the title only when it adds something", () => {
+    setChinese(true);
+    const a = { ...agent("a", "running", 1000), title: "Login bug" };
+    expect(rowSubline(a, 1010, "Upgrade React Native")).toBe("运行中 · Login bug");
+    expect(rowSubline(a, 1010, "Fix the login bug")).toBe("运行中");
+    expect(rowSubline({ ...a, label: "My name" }, 1010, "Fix the login bug")).toBe("运行中 · My name");
+    setChinese(false);
+    expect(rowSubline({ ...a, status: "exited" }, 1010, "Upgrade React Native")).toBe("Exited · Login bug");
+    setChinese(true);
   });
 });

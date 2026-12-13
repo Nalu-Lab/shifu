@@ -5,7 +5,7 @@ import { progressSummary } from "./supervision";
 import { getPanelData } from "dockview";
 import { AGENT_MIME, appName, searchConversations, type BotId, type BotProfile, type ResidentBot } from "./api";
 import { findAgents, type Found, highlight, type Hit } from "./search";
-import { type AgentView, agentLabel, ageText, displayKey, heldSummary, heldText, statusHint, statusLabel, statusLine } from "./format";
+import { type AgentView, agentLabel, ageText, displayKey, heldSummary, heldText, rowSubline, statusHint, statusLabel, statusLine } from "./format";
 import { type Mark, vendorIcon } from "./vendoricons";
 import { type MenuItem, showMenu } from "./menu";
 import { editInPlace } from "./inlineedit";
@@ -17,6 +17,7 @@ import { bindSidebarReorder } from "./sidebarreorder";
 import { agentMemory } from "./memory";
 import { RoleSaves } from "./roles";
 import { showRecord } from "./record";
+import { CurrentRowReveal } from "./sidebarreveal";
 import { whileShown } from "./visibility";
 import {
   isOwnedDir,
@@ -362,10 +363,13 @@ class Row {
     paintMark(this.mark, agent);
     this.element.classList.toggle("active", highlight);
     this.name.textContent = label;
+    // A task's row (#423): the name has the first line to itself but for the age; the state word starts the
+    // second, then the conversation's title unless it nearly repeats the name.
     const conversation = agentLabel(agent);
-    this.session.textContent = conversation;
+    const subline = this.taskHooks ? rowSubline(agent, now, label) : "";
+    if (this.session.textContent !== subline) this.session.textContent = subline;
     this.session.title = conversation;
-    this.session.hidden = !this.taskHooks || conversation === label;
+    this.session.hidden = !subline;
     // The session name is only a hover away.
     const hint = statusHint(status);
     const memory = agentMemory(agent.name);
@@ -376,7 +380,7 @@ class Row {
     this.where.textContent = agent.branch ? `${agent.dir_name}  ${agent.branch}` : agent.dir_name;
     this.where.title = agent.cwd;
     this.state.textContent = statusLine(agent, now);
-    this.stateRight.textContent = statusLine(agent, now);
+    this.stateRight.textContent = ageText(now - agent.status_since);
     const text = agent.last_message?.replace(/\s+/g, " ").trim() ?? "";
     this.message.textContent = text;
     this.message.hidden = status === "asked" || !text || (!!this.taskHooks && !highlight);
@@ -881,6 +885,8 @@ export class Sidebar {
   private hits: Hit[] = [];
   private searchSeq = 0;
   private searchTimer: number | undefined;
+  /** Brings the current task's row into view when the current task changes (#423). */
+  private readonly reveal: CurrentRowReveal;
 
   constructor(private readonly actions: SidebarActions) {
     const header = el("div", "sidebar-head");
@@ -926,6 +932,10 @@ export class Sidebar {
     botLabel.append(el("span", "", tr("我的 Bot", "My Bots")), this.addBot);
     this.botSection.append(botLabel, this.pinned.pm.element, this.pinned.daily.element, this.botRows);
     scroll.append(this.results, this.botSection, this.progressRow, this.waitingBox, this.projectBox);
+    this.reveal = new CurrentRowReveal(scroll, (id) => {
+      const task = this.projectBox.querySelector(`.task[data-task-id="${CSS.escape(id)}"]`);
+      return task ? Array.from(task.querySelectorAll<HTMLElement>(":scope > .task-row, :scope > .task-fold, :scope > .task-solo")) : [];
+    });
     this.errorBox.hidden = true;
     this.noticeBox.hidden = true;
     this.noticeBox.setAttribute("role", "alert");
@@ -1281,6 +1291,7 @@ export class Sidebar {
     );
     projects.forEach((p, i) => views[i].update(p, this.collapsed.has(p.path), ctx));
     syncChildren(this.projectBox, views.map((v) => v.element));
+    this.reveal.rendered(ctx.currentId);
   }
 
   /** Project folders in sidebar order, excluding resident bot folders. */

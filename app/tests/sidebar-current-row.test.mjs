@@ -1,0 +1,195 @@
+// Run with SHIFU_TEST_CONNECTOR. The sidebar's current task (#423): its row comes into view when the current task
+// changes, but not on a refresh or while the person scrolls; a task's name keeps the first line, with only the age
+// beside it, and the state word starts the second line. The real main.ts in the browser, against a small backend.
+// SHIFU_SHOTS=<dir> saves pictures.
+import { createRequire } from "node:module";
+import { expect, it } from "vitest";
+import { createServer } from "vite";
+
+const connector = process.env.SHIFU_TEST_CONNECTOR;
+
+/** A Vite server for the app that never loads the generated remote crypto module (not built in the browser job). */
+async function appServer() {
+  const unusedCrypto = "\0current-row-unused-crypto";
+  return createServer({
+    configFile: false, server: { host: "127.0.0.1", port: 0, hmr: false }, logLevel: "error",
+    plugins: [{
+      name: "current-row-unused-crypto",
+      resolveId(id) { if (id.endsWith("/crypto/pkg/shifu_channel.js")) return unusedCrypto; },
+      load(id) {
+        if (id === unusedCrypto) return 'export default function init() { throw Error("Unexpected remote connection"); } export class Channel {}';
+      },
+    }],
+  });
+}
+
+const LONG = "Upgrade React Native to 0.76 and fix the iOS build";
+/** Many tasks of one conversation each (the newest first, so t20 on top and t0 at the bottom), one long name, a conversation titled as its task, and a team of four. */
+function backend(current) {
+  const names = ["Ship the beta", "Fix the login bug", "Write the release notes", "Dark mode for settings", "Flaky upload test",
+    "Translate onboarding", "Clean up old branches", "Speed up cold start", "Crash on empty folder", "Audit the logs",
+    "Docs for the CLI", "Retry on network loss", "Pin the toolchain", "Shrink the bundle", "Fix tab order",
+    "Sort the inbox", "Rename the settings", "Check the license", "Tidy the sidebar", "Cache the avatars",
+    LONG];
+  const titles = ["Bump RN", "Login bug", "Release notes", "Settings colours", "Upload test"];
+  const statuses = ["needs_reply", "running", "idle", "exited", "running"];
+  const agents = names.map((_, i) => ({
+    name: `a${i}`, kind: "claude", cwd: "/w/mine", dir_name: "w", branch: null, title: titles[i % titles.length],
+    status: statuses[i % statuses.length], mark: statuses[i % statuses.length] === "needs_reply" ? "parked" : undefined,
+    status_since: -420, last_message: null, exited: statuses[i % statuses.length] === "exited",
+  }));
+  const team = ["lead", "m1", "m2", "m3"].map((name, i) => ({ name, kind: "claude", cwd: "/w/mine", dir_name: "w",
+    branch: null, title: ["Plan", "Build", "Test", "Docs"][i], status: "running", status_since: -120, last_message: null, exited: false }));
+  const tasks = names.map((name, i) => ({ id: `t${i}`, project: "/w/mine", name, auto_name: false, created_at: i + 1, agents: [`a${i}`] }));
+  tasks.splice(3, 0, { id: "team", project: "/w/mine", name: "Release team", auto_name: false, created_at: 99, agents: team.map((a) => a.name), mode: "team" });
+  return { agents: [...agents, ...team], file: { current, tasks } };
+}
+
+/** Loads main.ts; `chinese` picks the page's language, `width` the sidebar's. */
+async function start(browser, server, { current, chinese = false, width = 248, height = 700 }) {
+  const page = await browser.newPage();
+  await page.setViewportSize({ width: 1200, height });
+  await page.route("**/current-row-fixture", route => route.fulfill({ contentType: "text/html", body: '<div id="app"></div>' }));
+  await page.goto(server.resolvedUrls.local[0] + "current-row-fixture");
+  await page.evaluate(`(async () => {
+    localStorage.setItem("shifu.fontSizes", JSON.stringify({ terminal: 14, sidebar: 100, sidebarWidth: ${width} }));
+    const state = ${JSON.stringify(backend(current))};
+    const now = Math.floor(Date.now() / 1000);
+    state.agents.forEach((a) => { a.status_since += now; });
+    window.__state = state;
+    let seq = 0;
+    const copy = (v) => JSON.parse(JSON.stringify(v));
+    const { mockIPC } = await import("/node_modules/@tauri-apps/api/mocks.js");
+    mockIPC(async (cmd, args) => {
+      switch (cmd) {
+        case "agents_list": return { seq: ++seq, agents: copy(state.agents) };
+        case "tasks_load": return copy(state.file);
+        case "task_set_current": state.file.current = args.id; return copy(state.file);
+        case "task_record": return [];
+        case "task_record_unread": return { total: 0, events: [] };
+        case "task_record_new": return {};
+        case "term_attach": return 1;
+        case "pm_dir": return "/h/pm";
+        case "daily_dir": return "/h/daily";
+        case "bots_dir": return "/h/bots";
+        case "roles_get": return { shown: [], present: [] };
+        case "recent_dirs": return [];
+        case "projects_scan": return { projects: [], protected_left: [], partial: false };
+        case "permissions_get": return "own";
+        case "permissions_chosen": return true;
+        case "clis_detect": return { agents: [{ kind: "claude", name: "Claude", path: "/bin/claude", install_url: "https://example.com" }], tmux: "/bin/tmux", shell_read: true };
+        case "language_get": return ${chinese ? '"zh"' : '"en"'};
+        case "ui_chinese": return ${chinese};
+        case "guide_done_get": return true;
+        case "fullscreen_inset": return { fullscreen: false, top: 0 };
+        case "limits_get": return { antigravity: { groups: [], updated_at: 0, error: null } };
+        case "goals_get": return { files: [], agents: {} };
+        case "task_goals_get": return {};
+        case "search_conversations": case "bot_list": case "models_list": case "remote_macs_load": return [];
+        case "resources_get": return { agents: [], shifu: { app: 0, web: 0, tmux: 0, cpu: 0 }, strays: [], host_total: 16e9, host_used_percent: 40, pressure: 1, swap_used: 0, swap_total: 0, warn: false };
+        default: return null;
+      }
+    }, { shouldMockEvents: true });
+    await import("/src/main.ts");
+  })()`);
+  await page.locator(".sidebar .new-task").waitFor({ timeout: 5000 });
+  await page.locator('.task[data-task-id="t0"]').waitFor({ state: "attached", timeout: 5000 });
+  return page;
+}
+
+function scene(name, body) {
+  it.skipIf(!connector)(name, async () => {
+    const browser = await createRequire(import.meta.url)(connector).connect();
+    const server = await appServer();
+    const pages = [];
+    try {
+      await server.listen();
+      await body(async (options) => {
+        const page = await start(browser, server, options);
+        pages.push(page);
+        return page;
+      });
+    } finally {
+      for (const page of pages) await page.close();
+      await browser.close();
+      await server.close();
+    }
+  }, 30000);
+}
+
+const shots = process.env.SHIFU_SHOTS;
+const shot = async (page, name) => { if (shots) await page.screenshot({ path: `${shots}/${name}.png` }); };
+const emit = (page, event, payload) => page.evaluate(`import("/node_modules/@tauri-apps/api/event.js").then(({ emit }) => emit(${JSON.stringify(event)}, ${JSON.stringify(payload)}))`);
+const scrollTop = (page) => page.locator(".sidebar .side-scroll").evaluate((el) => Math.round(el.scrollTop));
+/** Whether the task's own line is wholly inside the sidebar's scrolled area. */
+const inView = (page, id) => page.evaluate((id) => {
+  const box = document.querySelector(".sidebar .side-scroll").getBoundingClientRect();
+  const task = document.querySelector(`.task[data-task-id="${id}"]`);
+  const line = [...task.children].find((el) => el.matches(".task-solo, .task-row") && el.getBoundingClientRect().height > 0);
+  const r = line.getBoundingClientRect();
+  return r.top >= box.top - 0.5 && r.bottom <= box.bottom + 0.5;
+}, id);
+
+scene("the current task's row comes into view when the current task changes, not on a refresh or while scrolling", async (open) => {
+  // Started on the bottom task, in a window too short for the list: its row is on screen.
+  const page = await open({ current: "t0" });
+  await expect.poll(() => inView(page, "t0"), { timeout: 5000 }).toBe(true);
+  expect(await scrollTop(page)).toBeGreaterThan(0);
+  expect(await inView(page, "t20")).toBe(false);
+  await shot(page, "current-row-start");
+
+  // A notification for the top task: the list moves up to it.
+  await emit(page, "notify-jump", { agent: "a20" });
+  await expect.poll(() => inView(page, "t20"), { timeout: 5000 }).toBe(true);
+
+  // A click on a row already in view moves nothing.
+  await page.waitForTimeout(1200);
+  const before = await scrollTop(page);
+  await page.locator('.task[data-task-id="t19"] .row-task').click();
+  await expect.poll(() => page.locator('.task[data-task-id="t19"] .row-task').getAttribute("class")).toContain("active");
+  await page.waitForTimeout(600);
+  expect(await scrollTop(page)).toBe(before);
+
+  // The person scrolls to the bottom; a change of task right after leaves the list where they put it.
+  const side = await page.locator(".sidebar .side-scroll").boundingBox();
+  await page.mouse.move(side.x + 60, side.y + 200);
+  await page.mouse.wheel(0, 3000);
+  await expect.poll(() => inView(page, "t0")).toBe(true);
+  const bottom = await scrollTop(page);
+  await emit(page, "notify-jump", { agent: "a20" });
+  await expect.poll(() => page.locator('.task[data-task-id="t20"] .row-task').getAttribute("class")).toContain("active");
+  await page.waitForTimeout(600);
+  expect(await scrollTop(page)).toBe(bottom);
+  expect(await inView(page, "t20")).toBe(false);
+
+  // Later refreshes do not bring it back: the current task did not change.
+  await page.waitForTimeout(2200);
+  await emit(page, "tasks-changed", null);
+  await emit(page, "agents", { seq: 1000, agents: await page.evaluate("window.__state.agents") });
+  await page.waitForTimeout(800);
+  expect(await scrollTop(page)).toBe(bottom);
+
+  // The next change, once the person has stopped scrolling, does.
+  await emit(page, "notify-jump", { agent: "a18" });
+  await expect.poll(() => inView(page, "t18"), { timeout: 5000 }).toBe(true);
+});
+
+scene("at the narrowest sidebar a long name keeps its room: the age on the right, the state word below", async (open) => {
+  for (const chinese of [false, true]) {
+    if (shots) await shot(await open({ current: "t20", chinese }), `wide-${chinese ? "zh" : "en"}`);
+    const page = await open({ current: "t20", chinese, width: 180 });
+    const row = page.locator('.task[data-task-id="t20"] .row-task');
+    await shot(page, `narrow-${chinese ? "zh" : "en"}`);
+    // The first line's right side is the age alone.
+    await expect.poll(() => row.locator(".row-head .row-state").textContent()).toBe(chinese ? "7 分钟" : "7m");
+    // The name shows several words, not "U…".
+    const shown = await row.locator(".row-name").evaluate((el) => el.getBoundingClientRect().width);
+    expect(shown).toBeGreaterThan(45);
+    // The state word starts the second line, then the title.
+    expect(await row.locator(".row-session").textContent()).toBe(chinese ? "停着 · Bump RN" : "Stopped · Bump RN");
+    // A title that nearly repeats the name is left out; the state word stays.
+    expect(await page.locator('.task[data-task-id="t1"] .row-session').textContent()).toBe(chinese ? "运行中" : "Running");
+    // A team keeps its "+3" line.
+    expect(await page.locator('.task[data-task-id="team"] .task-fold-plus').textContent()).toBe("+3");
+  }
+});
