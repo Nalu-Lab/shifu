@@ -47,6 +47,12 @@ export class CurrentRowReveal {
       this.userScrolledAt = Infinity;
       if (holding) return;
       holding = true;
+      // A glide of ours still running stops where it is, so the list does not move under the pointer.
+      clearTimeout(this.settle);
+      if (performance.now() < this.ownScrollUntil) {
+        this.ownScrollUntil = -Infinity;
+        scroller.scrollTo({ top: scroller.scrollTop, behavior: "auto" });
+      }
       const release = () => {
         holding = false;
         mine();
