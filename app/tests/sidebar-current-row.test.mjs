@@ -234,6 +234,22 @@ scene("keys scroll the list as the person's own scrolling; keys typed into a tas
   expect(await scrollTop(page)).toBe(moved);
 });
 
+scene("a change while a task is being dragged in the list does not scroll it under the pointer", async (open) => {
+  const page = await open({ current: "t20" });
+  await expect.poll(() => inView(page, "t20"), { timeout: 5000 }).toBe(true);
+  await page.waitForTimeout(300);
+  const handle = await page.locator('.task[data-task-id="t19"] .task-reorder-handle').boundingBox();
+  await page.mouse.move(handle.x + handle.width / 2, handle.y + handle.height / 2);
+  await page.mouse.down();
+  await page.mouse.move(handle.x + handle.width / 2, handle.y + 40, { steps: 5 });
+  await emit(page, "notify-jump", { agent: "a0" });
+  await expect.poll(() => page.locator('.task[data-task-id="t0"] .row-task').getAttribute("class")).toContain("active");
+  await page.waitForTimeout(600);
+  expect(await page.evaluate("window.__scrolls")).toEqual([]);
+  await page.keyboard.press("Escape");
+  await page.mouse.up();
+});
+
 scene("at the narrowest sidebar a long name keeps its room: the age on the right, the state word below", async (open) => {
   for (const chinese of [false, true]) {
     if (shots) await shot(await open({ current: "t20", chinese }), `wide-${chinese ? "zh" : "en"}`);

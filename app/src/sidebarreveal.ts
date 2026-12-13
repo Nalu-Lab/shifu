@@ -52,6 +52,9 @@ export class CurrentRowReveal {
       // A window that loses focus mid-drag may never see the release.
       for (const type of RELEASES) window.addEventListener(type, release);
     });
+    // Dragging in the list (a task or folder being reordered scrolls it at the edges, a conversation moved to a task).
+    scroller.addEventListener("pointermove", (e) => { if (e.buttons) mine(); }, { passive: true });
+    scroller.addEventListener("dragover", mine, { passive: true });
     // The scrolling keys, unless a control in the list took the key (the reorder handle's arrows) or they are typed
     // into a text field (a task name being edited).
     scroller.addEventListener("keydown", (e) => {
