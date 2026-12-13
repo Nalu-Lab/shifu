@@ -202,6 +202,8 @@ export function subscribe(l: Listener): () => void {
 export const onSeenChange = (l: (seen: Seen) => void) => seenListeners.add(l);
 /** Called when the number of agents that need the user changes (and once at the first list). */
 export const onAttentionChange = (l: (count: number) => void) => attentionListeners.add(l);
+/** How many agents need the user now: the number the Dock badge shows (0 before the first list). */
+export const attentionCount = () => Math.max(lastAttention, 0);
 
 /** Errors from backend commands show in the sidebar footer. */
 const errorListeners = new Set<(message: string) => void>();
