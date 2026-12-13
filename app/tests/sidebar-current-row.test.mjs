@@ -186,6 +186,16 @@ scene("a quick switch away and back leaves the current row in view", async (open
   await expect.poll(() => inView(page, "t0"), { timeout: 3000 }).toBe(true);
 });
 
+scene("a change while the sidebar is hidden comes into view when it is shown again", async (open) => {
+  const page = await open({ current: "t20" });
+  await expect.poll(() => inView(page, "t20"), { timeout: 5000 }).toBe(true);
+  await page.getByRole("button", { name: "Hide Sidebar" }).click();
+  await emit(page, "notify-jump", { agent: "a0" });
+  await page.waitForTimeout(3500);
+  await page.getByRole("button", { name: "Show Sidebar" }).click();
+  await expect.poll(() => inView(page, "t0"), { timeout: 3000 }).toBe(true);
+});
+
 scene("at the narrowest sidebar a long name keeps its room: the age on the right, the state word below", async (open) => {
   for (const chinese of [false, true]) {
     if (shots) await shot(await open({ current: "t20", chinese }), `wide-${chinese ? "zh" : "en"}`);

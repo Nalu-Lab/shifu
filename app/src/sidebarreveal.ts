@@ -8,6 +8,7 @@ export const USER_SCROLL_QUIET_MS = 2000;
 const OWN_SCROLL_MS = 1000;
 /** A task made current before its row is drawn (a new task, a list still loading) is looked for this long. */
 const PENDING_MS = 3000;
+const SCROLL_KEYS = new Set(["ArrowUp", "ArrowDown", "PageUp", "PageDown", "Home", "End", " "]);
 
 interface Span { top: number; bottom: number }
 
@@ -31,7 +32,12 @@ export class CurrentRowReveal {
     const mine = () => { this.userScrolledAt = performance.now(); };
     scroller.addEventListener("wheel", mine, { passive: true });
     scroller.addEventListener("touchmove", mine, { passive: true });
-    // The scroll bar and the keyboard only show as scroll events; ours are told apart by time.
+    // A press on the scroll bar itself, and the scrolling keys, count even while a glide of ours runs.
+    scroller.addEventListener("pointerdown", (e) => { if (e.target === scroller) mine(); });
+    scroller.addEventListener("keydown", (e) => { if (SCROLL_KEYS.has(e.key)) mine(); });
+    // Shown again after ⌘B: a change made meanwhile comes into view now.
+    new ResizeObserver(() => { if (scroller.clientHeight) this.reveal(performance.now()); }).observe(scroller);
+    // Otherwise scrolling shows only as scroll events; ours are told apart by time.
     scroller.addEventListener("scroll", () => { if (performance.now() > this.ownScrollUntil) mine(); }, { passive: true });
   }
 
@@ -51,6 +57,8 @@ export class CurrentRowReveal {
   private reveal(now: number, behavior?: ScrollBehavior): void {
     const pending = this.pending;
     if (!pending) return;
+    // While the sidebar is hidden the change waits for it to be shown again.
+    if (!this.scroller.clientHeight) return void (pending.until = now + PENDING_MS);
     if (now > pending.until) return void (this.pending = null);
     if (!this.lines(pending.id)) return;
     this.pending = null;
