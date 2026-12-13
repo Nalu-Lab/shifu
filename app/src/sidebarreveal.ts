@@ -32,9 +32,20 @@ export class CurrentRowReveal {
     const mine = () => { this.userScrolledAt = performance.now(); };
     scroller.addEventListener("wheel", mine, { passive: true });
     scroller.addEventListener("touchmove", mine, { passive: true });
-    // A press on the scroll bar itself, and the scrolling keys.
-    scroller.addEventListener("pointerdown", (e) => { if (e.target === scroller) mine(); });
-    scroller.addEventListener("keydown", (e) => { if (SCROLL_KEYS.has(e.key)) mine(); });
+    // A drag of the scroll bar itself, from the press until a moment after the release.
+    scroller.addEventListener("pointerdown", (e) => {
+      if (e.target !== scroller) return;
+      this.userScrolledAt = Infinity;
+      const release = () => {
+        mine();
+        window.removeEventListener("pointerup", release);
+        window.removeEventListener("pointercancel", release);
+      };
+      window.addEventListener("pointerup", release);
+      window.addEventListener("pointercancel", release);
+    });
+    // The scrolling keys, unless a control in the list took the key (the reorder handle's arrows).
+    scroller.addEventListener("keydown", (e) => { if (SCROLL_KEYS.has(e.key) && !e.defaultPrevented) mine(); });
     // Shown again after ⌘B: a change made meanwhile comes into view now; the wait for its row starts now too.
     new ResizeObserver(() => {
       if (!scroller.clientHeight) return;
