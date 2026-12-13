@@ -2,6 +2,18 @@
 
 [Back to Shifu](../README.md)　[中文](#中文)
 
+## 0.4.23 preview · December 12, 2026
+
+- A conversation's right-click menu (on its tab and its sidebar row) has Restart: one click ends the conversation's agent process and brings back the same conversation in the same tab, with its name, task, place and lead unchanged. After updating Claude, Codex or Shifu, it gets the conversation running the newly installed version without ending and resuming it by hand. Offered only for a conversation its saved session id brings back exactly (Claude, Codex and others); one that is still working takes a second click to confirm. Unsent text in its input box is lost. An exited or asleep conversation still resumes when you open it. Needs the app updated.
+- A bot in My Bots has Rename on its right-click menu: rename it right in the sidebar, Enter to confirm and Esc to cancel, as for a conversation. Its role and look stay as they are, and the name is still 1–24 characters. The Project Manager and Daily Analysis keep their names, which follow the app's language. Needs the app updated.
+- Coming back after a while shows what happened in each task: a task row in the sidebar counts what its record got since you last looked at it, and opening the task (or coming back to the Shifu window) lists the newest few under the team bar, with send-backs, reports and sign-offs first; Record shows all of it, × closes the line. A task seen for the first time starts with nothing new.
+- Opening an image link from a conversation (PNG, JPG, GIF, WebP, SVG) shows the image beside that conversation, which stays in view: to its right when wide enough, below it when narrow, as a tab only when small. Only that conversation gives up room; the others keep their widths, and closing the image gives the room back. Later images open in the same image area.
+- The sidebar now follows changes made to the task list outside the app (another Shifu command, or a conversation editing the task file) within half a second. Before, it kept showing the old tasks until Shifu was restarted.
+- Fixes: in a Team task, Answer on a conversation that asked a question or finished with a reply opened it in the drawer, which closed by itself about three seconds later; it now stays open until your answer sends the conversation back to work. The Remote Mac popover (status bar → Remote) and the host settings popover open whole above the status bar, where they used to open as a strip about 30 px tall at the bottom of the window.
+- 0.4.4 and later can update to this version from inside the app. From 0.4.7 on the signature is the same and every permission is kept; coming from 0.4.4–0.4.6, turn Accessibility and Screen Recording back on for the Computer Use helper in System Settings → Privacy & Security, and macOS may ask again for folders such as Desktop. If the prompts keep coming, see [macOS permissions across updates](MACOS-PERMISSIONS.md).
+
+Built by GitHub from the public source, signed with Apple's Developer ID and notarized by Apple; see BUILD-INFO.json in the package.
+
 ## 0.4.22 preview · December 9, 2026
 
 - Less than half the size. The app is 28.8 MB installed instead of 68.4 MB; the download is 21.8 MB instead of 49.4 MB, and an update from inside the app downloads 15.5 MB instead of 42.9 MB. These were measured on a build of this version before it was signed, so the published package can differ slightly. The next two items are where it comes from.
@@ -392,6 +404,18 @@ Finder standalone rename editors can now be observed, edited and committed; veri
 ## 中文
 
 [回到 Shifu](../README.zh-CN.md)
+
+### 0.4.23 预发布 · 2026-12-12
+
+- 对话的右键菜单（标签和侧栏行都有）多了「重启」：一步结束这个对话的 agent 进程，再在同一个标签里接回同一个对话，名字、任务、位置和组长都不变；更新 Claude、Codex 或 Shifu 之后，用它让对话跑上新装的版本，不用再先结束、再恢复。只给能凭存下的会话 ID 原样接回的对话（Claude、Codex 等）；还在干活的对话要点两下确认。输入框里没发出的字会丢失。已退出或睡着的对话照旧点开即恢复。需要更新 App。
+- 「我的 Bot」里的 Bot 右键多了「重命名」：直接在侧栏里改名，回车确认，Esc 取消，和改对话名一样；职责和外观不变，名字仍是 1–24 个字。项目经理和每日分析的名字跟随 App 语言，不能改。需要更新 App。
+- 离开一阵回来，能看到任务里发生了什么：侧栏的任务行显示你上次看它之后记录里多了几条；打开任务（或回到 Shifu 窗口）时，团队栏下面一行列出最新的几条，打回、汇报、签字排在前面，「记录」看全部，× 关掉。第一次看到的任务不算新的。
+- 在对话里点开图片链接（PNG、JPG、GIF、WebP、SVG），图片在这段对话旁边打开，对话仍然看得见：够宽时放右边，窄时放下面，太小才作为标签页。只有这段对话让出位置，其他对话的宽度不变，关掉图片后空间还给它；之后再点开的图片放进同一个图片区。
+- 任务列表在应用外被改动后（另一个 Shifu 命令或某个对话改了任务文件），侧栏会在半秒内跟上，不用重启应用。以前侧栏一直显示旧的分组，直到重开 Shifu。
+- 修复：团队模式的任务里，对提了问题或答完一轮的对话点「去回答」，抽屉打开约三秒后会自己关上；现在一直开着，直到你的回答让它继续干活。状态栏「远程」里的远程 Mac 弹窗和主机设置弹窗现在完整地开在状态栏上方，以前只在窗口底部露出约 30 像素高的一条。
+- 0.4.4 及之后的版本可以在 App 里直接更新到这一版。从 0.4.7 起签名相同，授权全部保留；从 0.4.4–0.4.6 更新过来时，Computer Use 助手要在「系统设置 → 隐私与安全性」里重新打开「辅助功能」和「屏幕录制」，macOS 也可能再问一次桌面等文件夹的访问；反复弹出时见 [macOS 权限说明](MACOS-PERMISSIONS.md)。
+
+本包由 GitHub 云端从公开源码构建，用 Apple 开发者证书签名并经 Apple 公证；构建来源见包内 BUILD-INFO.json。
 
 ### 0.4.22 预发布 · 2026-12-09
 
