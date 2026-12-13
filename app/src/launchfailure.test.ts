@@ -3,6 +3,8 @@ import { describe, expect, it, vi } from "vitest";
 vi.mock("./api", () => ({}));
 vi.mock("./store", () => ({ reportError: () => undefined }));
 
+import { statusHint } from "./format";
+import { setChinese } from "./i18n";
 import { bannerView } from "./launchfailure";
 
 describe("bannerView", () => {
@@ -23,5 +25,23 @@ describe("bannerView", () => {
     expect(view.command).toBe("npm install -g @openai/codex");
     expect(view.url).toBe("https://github.com/openai/codex");
     expect(view.output).toEqual(["zsh:1: command not found: codex"]);
+  });
+});
+
+describe("the exited hint", () => {
+  // It once named a right-click item "Resume Conversation" that no menu has (#424): it names the banner's buttons.
+  it("names the buttons the exited banner really shows, in both languages", () => {
+    const failure = { reason: "not_found", message: "", command: null, install_url: null, output: [] } as never;
+    try {
+      for (const chinese of [true, false]) {
+        setChinese(chinese);
+        const hint = statusHint("exited");
+        expect(hint).toContain(bannerView(null).actionLabel);
+        expect(hint).toContain(bannerView(failure).actionLabel);
+        expect(hint).not.toMatch(chinese ? /右键/ : /right-click/i);
+      }
+    } finally {
+      setChinese(true);
+    }
   });
 });

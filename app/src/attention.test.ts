@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { baselineSeen, markAgents, markOf, recordViewed } from "./attention";
 import type { AgentView, Status } from "./format";
+import { type Task, waitingList } from "./tasks";
 
 function agent(name: string, status: Status, since: number): AgentView {
   return { name, kind: "claude", cwd: "/w", dir_name: "w", branch: null, title: null, status, status_since: since, last_message: null, exited: false };
@@ -12,6 +13,15 @@ describe("baselineSeen", () => {
     const seen = baselineSeen(agents);
     expect(seen).toEqual({ a: 100, b: 50, c: 7 });
     expect(markAgents(agents, seen).map((a) => a.mark)).toEqual(["parked", undefined, undefined]);
+  });
+
+  it("leaves out a reply that asks a question, so Waiting for you does not show it as seen (#422)", () => {
+    const asks = { ...agent("q", "needs_reply", 9), last_message: "Tests pass. Should I publish now?" };
+    const done = { ...agent("d", "needs_reply", 8), last_message: "Published." };
+    const seen = baselineSeen([asks, done]);
+    expect(seen).toEqual({ d: 8 });
+    const task: Task = { id: "t", project: "/w", name: "T", auto_name: false, created_at: 1, agents: ["q", "d"] };
+    expect(waitingList([task], markAgents([asks, done], seen)).map((w) => [w.agent.name, !!w.seen])).toEqual([["q", false]]);
   });
 });
 

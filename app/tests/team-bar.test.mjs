@@ -192,7 +192,6 @@ scene("a task of several shows its team over the tabs, the lead first; a task of
   // Collapsed, the lead's tab goes, and its chip comes first in the bar with the mark.
   await page.locator(".agent-drawer-close").click();
   await tab(page, "Release plan").locator(".dv-default-tab-action").click();
-  await page.locator(".ctx-menu .popup-item", { hasText: "Collapse, Keep Running" }).click();
   await expect.poll(() => page.locator(".team-chip .team-chip-name").allTextContents()).toEqual(everyTitle);
   expect(await chip(page, "Release plan").locator(".row-lead").isVisible()).toBe(true);
   // The task of one conversation is its own door: no bar.
@@ -245,6 +244,35 @@ scene("Only the lead closes the task's other tabs; the conversations keep runnin
   await expect.poll(() => tabTitles(page)).toEqual(["Release plan"]);
   await asTab(page, "Smoke tests");
   await expect.poll(() => page.locator(".team-only-lead").isDisabled()).toBe(false);
+});
+
+scene("× on a conversation's tab collapses it with Undo and ends nothing; End is on its right-click menu", async (open) => {
+  const page = await open(state());
+  await asTab(page, "Smoke tests");
+  await expect.poll(async () => (await tabTitles(page)).sort()).toEqual(["Release plan", "Smoke tests"]);
+  const close = tab(page, "Smoke tests").locator(".dv-default-tab-action");
+  expect(await close.getAttribute("title")).toBe("Collapse (keeps running)");
+  // One click, no menu: the tab goes, the Undo card says so, and the conversation runs on (#424).
+  await close.click();
+  await expect.poll(() => tabTitles(page)).toEqual(["Release plan"]);
+  expect(await page.locator(".ctx-menu").count()).toBe(0);
+  const undo = page.locator(".undo-notices > .undo-close");
+  await expect.poll(() => undo.isVisible()).toBe(true);
+  expect(await undo.locator("[role=status]").textContent()).toBe("Collapsed Smoke tests");
+  await expect.poll(() => page.locator(".team-chip .team-chip-name").allTextContents()).toEqual(["Review release PR", "Changelog", "Smoke tests"]);
+  expect(await page.locator(".end-notices .undo-close").count()).toBe(0);
+  await shot(page, "10-collapsed-undo");
+  // Undo brings the tab back.
+  await undo.locator("button", { hasText: "Undo" }).click();
+  await expect.poll(async () => (await tabTitles(page)).sort()).toEqual(["Release plan", "Smoke tests"]);
+  expect(await page.evaluate("window.__calls.agent_kill ?? []")).toEqual([]);
+  // End, and Collapse, stay on the tab's right-click menu.
+  await tab(page, "Smoke tests").click({ button: "right" });
+  const items = await page.locator(".ctx-menu .popup-item").allTextContents();
+  expect(items.some((t) => t.startsWith("Collapse, Keep Running"))).toBe(true);
+  expect(items.some((t) => /^End \S/.test(t))).toBe(true);
+  await page.keyboard.press("Escape");
+  expect(await page.evaluate("window.__calls.agent_kill ?? []")).toEqual([]);
 });
 
 scene("one Undo brings back every tab Only the lead closed, even more than the history keeps", async (open) => {
@@ -565,17 +593,83 @@ scene("a tab behind shows its peek from the keyboard too, and a tab low in a spl
   await expect.poll(() => peek.count(), { timeout: 3000 }).toBe(0);
 });
 
-scene("choosing a tab counts as opening it: what it waits for leaves Waiting for you (#386)", async (open) => {
+// #386 made choosing a tab count as opening it, and an opened approval left Waiting for you. Since #422 (Eddie,
+// 2026-12-12) an approval or a question stays listed, dimmed, until it is answered; a finished reply still leaves.
+const waitRow = (page, title) => page.locator(".wait-row", { has: page.locator(".wait-task", { hasText: title }) });
+const waitRows = (page) => page.evaluate("[...document.querySelectorAll('.wait-row')].map((r) => [r.querySelector('.wait-task').textContent, r.classList.contains('seen')])");
+const badge = (page) => page.evaluate("(window.__calls.set_attention ?? []).at(-1)?.count ?? null");
+/** The badge and the list agree, row for row. */
+const badgeMatches = (page) => expect.poll(async () => (await badge(page)) === (await waitRows(page)).length).toBe(true);
+
+scene("choosing a tab counts as opening it: its approval stays in Waiting for you, dimmed, until approved (#386, #422)", async (open) => {
   const page = await open({ ...state(), layouts: { "t-release": tabsLayout(["claude-r", "codex-r"]) } });
   await frontIs(page, "Release plan");
-  const waitingRow = page.locator(".sidebar", { hasText: "Waiting for you" }).getByText("Review release PR", { exact: true });
-  await expect.poll(() => waitingRow.count()).toBeGreaterThan(0);
-  // Restoring the layout alone dismisses nothing.
+  const row = waitRow(page, "Review release PR");
+  await expect.poll(() => row.count()).toBe(1);
+  // Restoring the layout alone opens nothing.
   await page.waitForTimeout(500);
-  expect(await waitingRow.count()).toBeGreaterThan(0);
+  expect(await row.getAttribute("class")).not.toContain("seen");
   await tab(page, "Review release PR").click();
   await frontIs(page, "Review release PR");
-  await expect.poll(() => waitingRow.count()).toBe(0);
+  await expect.poll(() => row.getAttribute("class")).toContain("seen");
+  expect(await waitRows(page)).toEqual([["Review release PR", true]]);
+  expect(Number(await row.evaluate((r) => getComputedStyle(r).opacity))).toBeLessThan(1);
+  await badgeMatches(page);
+  // Approved: it leaves the list and the badge.
+  await emitAgents(page, `(a) => a.name === "codex-r" ? { ...a, status: "running", status_since: 2, waiting_for: null } : a`);
+  await expect.poll(() => row.count()).toBe(0);
+  await badgeMatches(page);
+  expect(await badge(page)).toBe(0);
+});
+
+scene("Waiting for you keeps an opened question dimmed and drops an opened finished reply; the badge counts the list (#422)", async (open) => {
+  const page = await open(state());
+  await chip(page, "Smoke tests").waitFor();
+  // A finished reply waiting at start-up counts as seen on a first run; these two arrive afterwards.
+  await emitAgents(page, `(a) => a.name === "qwen-r" ? { ...a, status: "needs_reply", status_since: 1001, last_message: "Smoke tests pass on macOS. Should I run them on Linux too?" }
+    : a.name === "kimi-r" ? { ...a, status_since: 1002 } : a`);
+  await expect.poll(() => waitRows(page)).toEqual([["Review release PR", false], ["Smoke tests", false], ["Changelog", false]]);
+  await badgeMatches(page);
+  expect(await badge(page)).toBe(3);
+  // The question, opened from its row: it stays, dimmed.
+  await waitRow(page, "Smoke tests").click();
+  await inDrawer(page, "Smoke tests");
+  await expect.poll(() => waitRows(page)).toEqual([["Review release PR", false], ["Smoke tests", true], ["Changelog", false]]);
+  await badgeMatches(page);
+  expect(await badge(page)).toBe(3);
+  await shot(page, "9g-waiting-dimmed");
+  // The finished reply, opened from its row: it leaves, and the badge follows.
+  await waitRow(page, "Changelog").click();
+  await inDrawer(page, "Changelog");
+  await expect.poll(() => waitRows(page)).toEqual([["Review release PR", false], ["Smoke tests", true]]);
+  await badgeMatches(page);
+  expect(await badge(page)).toBe(2);
+  // ⌘J from here goes to the row not looked at yet, then on to the dimmed one.
+  const jump = () => page.evaluate(`import("/node_modules/@tauri-apps/api/event.js").then(({ emit }) => emit("menu", "jump"))`);
+  await jump();
+  await inDrawer(page, "Review release PR");
+  await expect.poll(() => waitRows(page)).toEqual([["Review release PR", true], ["Smoke tests", true]]);
+  await jump();
+  await inDrawer(page, "Smoke tests");
+  // Answered: the question leaves too.
+  await emitAgents(page, `(a) => a.name === "qwen-r" ? { ...a, status: "running", status_since: 3, last_message: null } : a`);
+  await expect.poll(() => waitRows(page)).toEqual([["Review release PR", true]]);
+  await badgeMatches(page);
+});
+
+scene("a question already waiting when Shifu first starts is not dimmed: nobody has opened it yet (#422)", async (open) => {
+  // No saved seen state (`seen_load` answers null): the first-run baseline.
+  const asks = state();
+  asks.agents = asks.agents.map((a) => a.name === "qwen-r"
+    ? { ...a, status: "needs_reply", status_since: 2, last_message: "Smoke tests pass on macOS. Should I run them on Linux too?" } : a);
+  const page = await open(asks);
+  await chip(page, "Smoke tests").waitFor();
+  await expect.poll(() => waitRows(page)).toEqual([["Review release PR", false], ["Smoke tests", false]]);
+  await badgeMatches(page);
+  // Opened: now it is dimmed.
+  await waitRow(page, "Smoke tests").click();
+  await inDrawer(page, "Smoke tests");
+  await expect.poll(() => waitRows(page)).toEqual([["Review release PR", false], ["Smoke tests", true]]);
 });
 
 scene("a Simple task's tabs are plain, as before 0.4.17: no lead mark, no bold, no peek; a Team task's tabs still have them", async (open) => {
