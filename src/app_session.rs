@@ -605,6 +605,13 @@ fn restart_agent(cfg: &Config, name: &str, retry: bool) -> Res<()> {
     write_conf(cfg)?;
     let tmux = Tmux::from_env();
     let _starting = tmux.start_lock()?;
+    relaunch_locked(cfg, &tmux, name, retry, false)
+}
+
+/// `restart_agent` for a caller that holds the agent's `Launch` and the socket's `Tmux::start_lock`, as Restart does
+/// from ending the process to starting it again. `exact`: only a relaunch that reopens the saved id goes ahead (Restart
+/// promised that conversation); anything else is refused before the record is touched, for the Resume banner.
+fn relaunch_locked(cfg: &Config, tmux: &Tmux, name: &str, retry: bool, exact: bool) -> Res<()> {
     // Read now, not before the wait: the launch waited for may have given it a live pane.
     let record = agent::load(name)?.ok_or_else(|| format!("no agent named {name}"))?;
     // An unanswered query is not an exited agent: restarting a live one would collide with its session.
@@ -624,6 +631,9 @@ fn restart_agent(cfg: &Config, name: &str, retry: bool) -> Res<()> {
         let pick = model_flags(current.kind, current.model.as_deref(), current.effort.as_deref());
         // What it opens: a new conversation, that one, or the folder's latest (`Agent::launch_intent`).
         let intent = current.launch_intent(retry);
+        if exact && !matches!(intent, agent::LaunchIntent::ResumeById(_)) {
+            return Err(not_restartable(name));
+        }
         let fresh = intent == agent::LaunchIntent::Fresh;
         let launch = launch_for(&intent, &current, &cfg.shifu_bin, &settings, &pick);
         // Reattaching a saved Codex conversation need not emit SessionStart, and does not submit a turn.
@@ -644,14 +654,17 @@ fn restart_agent(cfg: &Config, name: &str, retry: bool) -> Res<()> {
                 let _ = tmux.run(["clear-history", "-t", pane.as_str()]);
             }
             let id = format!("SHIFU_ID={name}");
-            let mut args: Vec<String> =
-                ["respawn-pane", "-k", "-t", pane.as_str(), "-c", restarted.cwd.as_str(), "-e", id.as_str()].map(String::from).to_vec();
+            // Restart (`exact`) has seen its own agent end: without -k, tmux refuses to replace a process the pane
+            // may have been given since, which nothing here has checked.
+            let kill: &[&str] = if exact { &[] } else { &["-k"] };
+            let mut args: Vec<String> = ["respawn-pane"].iter().chain(kill).chain(&["-t", pane.as_str(), "-c", restarted.cwd.as_str(), "-e", id.as_str()])
+                .map(|s| s.to_string()).collect();
             args.extend(path_env());
             let (launch, token_file) = crate::computer::with_launch_token(&cfg.shifu_bin, &launch, name, restarted.label.as_deref());
             args.push(launch);
             tmux.run(args).map(|_| ()).inspect_err(|_| { if let Some(file) = &token_file { let _ = std::fs::remove_file(file); } })
         }
-        None => start_session_locked(&tmux, &cfg.shifu_bin, restarted, &launch),
+        None => start_session_locked(tmux, &cfg.shifu_bin, restarted, &launch),
     };
     if launched.is_err() {
         // Nothing was started: say so, and keep only a pane that is really there to restart in. Written on the
@@ -699,6 +712,12 @@ pub fn kill_agent(name: &str) -> Res<()> {
 pub fn resumable_later(record: &Agent) -> bool {
     record.session_id.as_deref().is_some_and(|s| !s.trim().is_empty())
         && crate::agents_spec::of_kind(record.kind).is_some_and(|spec| !spec.resume_by_id.is_empty())
+}
+
+/// Whether Restart can bring back `record`'s very conversation: resumable by its saved id (`resumable_later`), and a
+/// relaunch would open that id (`Agent::launch_intent`), not start fresh as it does for one never given a turn.
+pub fn restartable(record: &Agent) -> bool {
+    resumable_later(record) && matches!(record.launch_intent(false), agent::LaunchIntent::ResumeById(_))
 }
 
 /// The conversations on screen in the app right now (the shown tab of every pane, the focused one included), as
@@ -1036,8 +1055,103 @@ pub fn close_idle(seen: &Seen, check: &dyn Fn(&Agent) -> Res<()>) -> Res<()> {
     Ok(())
 }
 
-/// How long `close_idle` waits for an agent to end after each signal.
+/// How long `close_idle` and `restart_conversation` wait for an agent to end after each signal.
 const CLOSE_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// Restart, from a conversation's menu: ends its agent and starts it again in the same pane, resuming the same saved
+/// conversation, so it runs the agent CLI and Shifu hooks installed now (an update). Only for one a relaunch reopens
+/// by its saved id (`restartable`): anything else could come back as another conversation or a blank one, so it is
+/// refused before anything is signalled. One already ended is resumed as it is.
+///
+/// Unlike `close_idle` this is the person's own word on this very conversation, given now: it goes ahead whether it is
+/// on screen, focused or working. What it keeps is the safety of the signal: the agent's `Launch` and the socket's
+/// start lock are held from the first look to the new start (no Resume, wake or second Restart runs in between), the
+/// pane must be positively its own (`owns`), no other record may name the pane, and before each signal, under the
+/// record lock, the pane must still hold the very process first found there (`Target`) and the record must still be
+/// resumable in that pane. SIGHUP first, SIGKILL after `CLOSE_WAIT`. If it does not end, it is left running and the
+/// error says so; if the new start fails, the record is left exited with its saved id, for the Resume banner.
+pub fn restart_conversation(cfg: &Config, name: &str, confirmed: bool) -> Res<()> {
+    agent::check_name(name)?;
+    agent::load(name)?.ok_or_else(|| format!("no agent named {name}"))?;
+    let _launch = agent::Launch::begin(name)?;
+    write_conf(cfg)?;
+    let tmux = Tmux::from_env();
+    let _starting = tmux.start_lock()?;
+    let record = agent::load(name)?.ok_or_else(|| format!("no agent named {name}"))?;
+    if !restartable(&record) {
+        return Err(not_restartable(name));
+    }
+    if record.effective_status(&tmux.known_panes()?) != Status::Exited {
+        end_own_agent(&tmux, &record, confirmed)?;
+    }
+    relaunch_locked(cfg, &tmux, name, false, true)
+}
+
+fn not_restartable(name: &str) -> String {
+    crate::trf!("「{name}」没有存下能原样接回的会话，没有重启", "{name} has no saved conversation to reopen exactly; it was not restarted")
+}
+
+/// Whether a Restart would cut off work in progress: a running turn, an approval or a question waiting on the person
+/// (a reply asked for without a finished turn on record, as Claude's question tool leaves it). The menu asks for a
+/// second click then; the backend looks again before its first signal.
+pub fn restart_interrupts(record: &Agent, panes: &std::collections::HashMap<String, agent::PaneInfo>) -> bool {
+    match record.effective_status(panes) {
+        Status::Running | Status::NeedsApproval => true,
+        Status::NeedsReply => !record.turn_done,
+        _ => false,
+    }
+}
+
+/// Ends `record`'s own agent process for a Restart and waits until tmux shows its pane dead. Held by the caller: the
+/// agent's `Launch` and the socket's start lock. `confirmed`: the person confirmed restarting it while it works; if
+/// not, it must still be between turns (`restart_interrupts`) when the first signal goes out.
+fn end_own_agent(tmux: &Tmux, record: &Agent, confirmed: bool) -> Res<()> {
+    let name = record.name.as_str();
+    let pane = record.pane_id.clone().ok_or_else(|| format!("{name} has no pane"))?;
+    if agent::list().0.iter().any(|other| other.name != record.name && other.pane_id.as_deref() == Some(pane.as_str())) {
+        return Err(format!("{name}: another conversation refers to pane {pane}; nothing was restarted"));
+    }
+    let target = pane_process(tmux, &pane).and_then(Target::of).ok_or_else(|| format!("{name}: no process in pane {pane}"))?;
+    if !matches!(owns(tmux, &pane, record), Owner::Yes) || !target.current(tmux, &pane) {
+        return Err(format!("{name}: pane {pane} is not confirmed as its own; nothing was restarted"));
+    }
+    let ended = || Target::of(target.pid) != Some(target);
+    for signal in [libc::SIGHUP, libc::SIGKILL] {
+        {
+            let _lock = agent::lock()?;
+            if ended() {
+                break;
+            }
+            let now = agent::load(name)?.ok_or_else(|| format!("no agent named {name}"))?;
+            if !restartable(&now) {
+                return Err(not_restartable(name));
+            }
+            if now.pane_id.as_deref() != Some(pane.as_str()) || !target.current(tmux, &pane) {
+                return Err(format!("{name}: pane {pane} has another process now; nothing more was signalled"));
+            }
+            if !confirmed && signal == libc::SIGHUP && restart_interrupts(&now, &tmux.known_panes()?) {
+                return Err(crate::trf!("「{name}」刚开始干活，没有重启；要重启请再选一次「重启」并确认", "{name} has just started working; it was not restarted. Choose Restart again and confirm to restart it"));
+            }
+            target.signal(signal);
+        }
+        let end = std::time::Instant::now() + CLOSE_WAIT;
+        while !ended() && std::time::Instant::now() < end {
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        if ended() {
+            break;
+        }
+    }
+    if !ended() {
+        return Err(crate::trf!("「{name}」没有结束，仍在运行，没有重启", "{name} did not end; it is still running and was not restarted"));
+    }
+    // tmux marks the pane dead once it has reaped the process; until then the relaunch would find it running.
+    let end = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    while pane_process(tmux, &pane).is_some() && std::time::Instant::now() < end {
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    Ok(())
+}
 
 /// End a pane under the socket lock. Older records can point to the same pane, even when their names normalize
 /// to the same tmux session name. Check the record claim before relying on the session name.

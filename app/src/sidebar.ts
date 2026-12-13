@@ -1,6 +1,6 @@
 import { botPortraits, residentPortrait } from "./botportraits";
 import { tr } from "./i18n";
-import { type PickerRole, showBotPicker } from "./botpicker";
+import { botNameError, type PickerRole, showBotPicker } from "./botpicker";
 import { progressSummary } from "./supervision";
 import { getPanelData } from "dockview";
 import { AGENT_MIME, appName, searchConversations, type BotId, type BotProfile, type ResidentBot } from "./api";
@@ -8,9 +8,10 @@ import { findAgents, type Found, highlight, type Hit } from "./search";
 import { type AgentView, agentLabel, ageText, displayKey, heldSummary, heldText, statusHint, statusLabel, statusLine } from "./format";
 import { type Mark, vendorIcon } from "./vendoricons";
 import { type MenuItem, showMenu } from "./menu";
+import { editInPlace } from "./inlineedit";
 import { type Notice, withNotice } from "./attacherror";
 import { getAgentOrder, getAgents, getCurrentId, getPickedFolders, getPinnedTasks, getProjectOrder, getTaskOrder, getTasks, getWaitingList, onError, reportError, subscribe } from "./store";
-import { agentMenuItems, renameAgent } from "./tab";
+import { agentMenuItems, renameAgent, restartItem } from "./tab";
 import { pinItem, unreadItem } from "./marks";
 import { bindSidebarReorder } from "./sidebarreorder";
 import { agentMemory } from "./memory";
@@ -87,6 +88,8 @@ export interface SidebarActions {
   /** Off 我的 Bot; its folder and conversation stay for when it is added back. */
   leaveBot(id: BotId): Promise<readonly ResidentBot[]>;
   saveBot(id: BotId, profile: BotProfile): Promise<readonly ResidentBot[]>;
+  /** A new name alone, from the bot's row; its role and look stay as saved. */
+  renameBot(id: BotId, name: string): Promise<readonly ResidentBot[]>;
   openBot(bot: ResidentBot, anchor: HTMLElement): void;
 }
 
@@ -340,37 +343,14 @@ class Row {
   /** Rename in place, as on the tab. Enter confirms, Esc cancels; the form lets WebKit tell a Pinyin pick from Enter. */
   private startEdit(): void {
     if (!this.name.isConnected) return;
-    const shown = this.name.textContent ?? "";
-    const form = el("form", "inline-form");
-    const input = el("input", "task-edit");
-    input.value = shown;
-    form.append(input);
     const wasDraggable = this.element.draggable;
     this.element.draggable = false;
-    this.name.replaceWith(form);
-    input.focus();
-    input.select();
-    let done = false;
-    const finish = (save: boolean) => {
-      if (done) return;
-      done = true;
+    editInPlace(this.name, this.name.textContent ?? "", (label) => {
       this.element.draggable = wasDraggable;
-      const label = input.value.trim();
-      form.replaceWith(this.name);
-      if (save && label && label !== shown) {
-        this.name.textContent = label;
-        void renameAgent(this.agentName, label);
-      }
-    };
-    form.addEventListener("submit", (e) => {
-      e.preventDefault();
-      finish(true);
-    });
-    input.addEventListener("keydown", (e) => {
-      if (e.key === "Escape" && !e.isComposing) finish(false);
-    });
-    input.addEventListener("blur", () => finish(true));
-    for (const type of ["click", "dblclick", "contextmenu"]) input.addEventListener(type, (e) => e.stopPropagation());
+      if (label === null) return;
+      this.name.textContent = label;
+      void renameAgent(this.agentName, label);
+    }, ["click", "dblclick", "contextmenu"]);
   }
 
   /** `highlight`: the active panel (agent row) or the current task (task line). `label`: the name to show.
@@ -607,6 +587,8 @@ class TaskView {
     return [
       { label: tr("重命名", "Rename"), run: () => this.startEdit(this.currentNameElement()) },
       ...(mine.length === 1 ? unreadItem(mine[0]) : []),
+      // The row stands for its one conversation, so its Restart is here too, as on the conversation's tab.
+      ...(mine.length === 1 ? restartItem(mine[0]) : []),
       ...pinItem(id),
       ...(this.actions.setTeam ? [isTeam(this.task) ? {
         label: tr("关闭团队模式", "Turn Off Team Mode"),
@@ -651,37 +633,14 @@ class TaskView {
     return this.head.hidden ? ([...this.solo.values()][0]?.name ?? this.nameBox) : this.nameBox;
   }
 
-  /** Rename in place. Enter confirms, Esc cancels. The input sits in a form so WebKit decides what Enter means:
-   * the Enter that picks a Pinyin candidate does not submit, a plain Enter does. */
+  /** Rename in place (`editInPlace`). */
   private startEdit(target: HTMLElement): void {
     if (this.editing) return;
     this.editing = true;
-    const shown = taskLabel(this.task, getAgents());
-    const form = el("form", "inline-form");
-    const input = el("input", "task-edit");
-    input.value = shown;
-    form.append(input);
-    target.replaceWith(form);
-    input.focus();
-    input.select();
-    let done = false;
-    const finish = (save: boolean) => {
-      if (done) return;
-      done = true;
+    editInPlace(target, taskLabel(this.task, getAgents()), (name) => {
       this.editing = false;
-      const name = input.value.trim();
-      form.replaceWith(target);
-      if (save && name && name !== shown) this.actions.renameTask(this.task.id, name);
-    };
-    form.addEventListener("submit", (e) => {
-      e.preventDefault();
-      finish(true);
+      if (name !== null) this.actions.renameTask(this.task.id, name);
     });
-    input.addEventListener("keydown", (e) => {
-      if (e.key === "Escape" && !e.isComposing) finish(false);
-    });
-    input.addEventListener("blur", () => finish(true));
-    input.addEventListener("click", (e) => e.stopPropagation());
   }
 
   update(task: Task, ctx: Ctx): void {
@@ -1076,16 +1035,60 @@ export class Sidebar {
       image.alt = "";
       const held = new HeldMark();
       this.botHeld.set(bot.dir, { mark: held, purpose: bot.purpose });
-      row.append(image, el("span", "pm-name", bot.name), held.element);
+      const name = el("span", "pm-name", bot.name);
+      row.append(image, name, held.element);
       row.addEventListener("click", () => this.chatWithBot(bot, row));
       row.addEventListener("contextmenu", (e) => {
         e.preventDefault();
-        showMenu(e.clientX, e.clientY, [{ label: tr("从我的 Bot 移除", "Remove from My Bots"), hint: tr("对话保留，可从＋加回", "The conversation is kept; add it back with +"),
-          run: () => void this.actions.leaveBot(bot.id).then((bots) => this.setBots(bots)).catch(reportError) }]);
+        showMenu(e.clientX, e.clientY, [
+          { label: tr("重命名", "Rename"), run: () => this.renameBot(bot, row, name) },
+          { label: tr("从我的 Bot 移除", "Remove from My Bots"), hint: tr("对话保留，可从＋加回", "The conversation is kept; add it back with +"),
+            run: () => void this.actions.leaveBot(bot.id).then((bots) => this.setBots(bots)).catch(reportError) },
+        ]);
       });
       this.botRows.append(row);
     }
     this.render();
+  }
+
+  /** Rename a bot in its row, as a conversation's row is renamed (`editInPlace`): the name alone is saved (its role
+   *  and look stay as saved, `Bots::rename`), under the editor's name rule. The row shows the new name at once; a failed save puts
+   *  the old one back and says why. The row is a button, which may not hold an input, so a look-alike of it holds
+   *  the input while it is edited. */
+  private renameBot(bot: ResidentBot, row: HTMLButtonElement, name: HTMLElement): void {
+    if (!row.isConnected) return;
+    const editing = el("div", `${row.className} editing`);
+    const slot = el("span", "pm-name", bot.name);
+    const image = row.querySelector("img")?.cloneNode(true);
+    editing.append(...(image ? [image] : []), slot);
+    row.replaceWith(editing);
+    editInPlace(slot, bot.name, (next) => {
+      editing.replaceWith(row);
+      if (next === null) return;
+      const invalid = botNameError(next);
+      if (invalid) return reportError(invalid);
+      name.textContent = next;
+      void this.saveBot(bot.id, () => this.actions.renameBot(bot.id, next))
+        .catch((reason) => {
+          name.textContent = bot.name;
+          reportError(reason);
+        });
+    }, ["click", "dblclick", "contextmenu", "keydown", "keyup"]);
+  }
+
+  /** Saves a change to a bot (`write`) and shows what was saved. Its own task, while still named as the bot was,
+   *  takes the new name too (where a task's name shows: search, Since you looked); a name the person gave the task
+   *  stays. */
+  private async saveBot(id: BotId, write: () => Promise<readonly ResidentBot[]>, saved?: () => void): Promise<readonly ResidentBot[]> {
+    const before = this.bots.find((bot) => bot.id === id);
+    const bots = await write();
+    saved?.();
+    this.setBots(bots);
+    const after = bots.find((bot) => bot.id === id);
+    const task = before && after && after.name !== before.name
+      ? getTasks().find((t) => t.project === after.dir && !t.auto_name && t.name === before.name) : undefined;
+    if (task && after) this.actions.renameTask(task.id, after.name);
+    return bots;
   }
 
   /** Writes go one at a time; once none is left the rows show what was saved, so a failed write does not leave a
@@ -1187,10 +1190,7 @@ export class Sidebar {
         return bots;
       },
       save: async (id, profile) => {
-        const bots = await this.actions.saveBot(id, profile);
-        localStorage.setItem(HEADER_CAT_KEY, id);
-        this.setBots(bots);
-        return bots;
+        return this.saveBot(id, () => this.actions.saveBot(id, profile), () => localStorage.setItem(HEADER_CAT_KEY, id));
       },
       chat: (id, anchor) => {
         const bot = this.bots.find((candidate) => candidate.id === id && candidate.joined);

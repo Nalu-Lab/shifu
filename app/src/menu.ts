@@ -10,6 +10,9 @@ export interface MenuItem {
   confirmLabel?: string;
   /** Replaces the hint after the first click. */
   confirmHint?: string;
+  /** Whether the click asks for the confirmation now (default: always, when `confirmLabel` is set): asked again on
+   *  each click, so a state that changed while the menu was open counts. */
+  confirmNow?: () => boolean;
   /** A small tag after the label: a state worth seeing before opening it ("Stopped"). */
   badge?: string;
 }
@@ -47,7 +50,7 @@ export function showMenu(x: number, y: number, items: MenuItem[]): void {
     }
     let armed = false;
     row.addEventListener("click", () => {
-      if (item.confirmLabel && !armed) {
+      if (item.confirmLabel && !armed && (item.confirmNow?.() ?? true)) {
         armed = true;
         label.textContent = item.confirmLabel;
         if (item.confirmHint) {

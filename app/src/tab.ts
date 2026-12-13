@@ -4,8 +4,10 @@ import type { ITabRenderer, TabPartInitParameters } from "dockview";
 import { agentRename, agentsList } from "./api";
 import { type AgentView, agentLabel, displayKey, needsYou, STARTUP_CHECK_SECS, statusHint, statusLabel, statusLine } from "./format";
 import { type MenuItem, showMenu } from "./menu";
+import { editInPlace } from "./inlineedit";
 import { specOf } from "./models";
 import { pinItem, unreadItem } from "./marks";
+import { restartConversation } from "./launchfailure";
 import { findAgent, getAgentOrder, getAgents, getTasks, receiveAgents, reportError, subscribe } from "./store";
 import { isTeam, taskAgents, taskLead, taskOfAgent } from "./tasks";
 
@@ -63,6 +65,30 @@ function endItems(agent: AgentView, putAway: (() => void) | undefined, end: () =
   return putAway ? [putAwayItem(putAway), endIt] : [endIt];
 }
 
+/** Restart: ends the agent's process and starts it again on the same conversation, so it runs what an update
+ *  installed. Only for a running conversation its saved id brings back (`restartable`); an exited or asleep one has
+ *  Resume instead (a click on it). A working one takes two clicks, as End does. */
+export function restartItem(agent: AgentView | undefined): MenuItem[] {
+  if (!agent || agent.exited || !agent.restartable) return [];
+  const name = agent.name;
+  let confirmed = false;
+  const hint = tr("结束进程后接回同一个对话；输入框里没发出的字会丢失", "Brings back the same conversation; unsent text in its input box is lost");
+  // Working, or in a turn that is not over: an open question (Claude's waits without a finished turn on record,
+  // Codex lists its open question tools), which a restart would cut off.
+  const working = (a: AgentView | undefined) => a?.status === "running" || a?.status === "needs_approval"
+    || (a?.status === "needs_reply" && a.turn_done === false) || (a?.pending_questions?.length ?? 0) > 0;
+  return [{
+    label: tr("重启", "Restart"),
+    hint: working(agent) ? tr("它还在干活", "Still working") : hint,
+    confirmLabel: tr("确认重启", "Confirm Restart"),
+    confirmHint: hint,
+    // Looked at again on the click: one that started work while the menu was open asks first too. The backend is
+    // told whether it was confirmed, and refuses an unconfirmed one it finds working.
+    confirmNow: () => (confirmed = working(findAgent(name) ?? agent)),
+    run: () => restartConversation(name, confirmed),
+  }];
+}
+
 function putAwayItem(run: () => void): MenuItem {
   return { label: tr("收起，继续运行", "Collapse, Keep Running"), hint: tr("会话留在原任务中，可以撤销收起", "The conversation stays in its task; you can undo"), run };
 }
@@ -72,7 +98,7 @@ function putAwayItem(run: () => void): MenuItem {
 export function agentMenuItems(name: string, hooks: AgentMenuHooks): MenuItem[] {
   const agent = findAgent(name);
   const items: MenuItem[] = [{ label: tr("重命名", "Rename"), run: hooks.rename }];
-  items.push(...leadItem(name, hooks.makeLead), ...unreadItem(agent), ...pinItem(taskOfAgent(getTasks(), name)?.id));
+  items.push(...leadItem(name, hooks.makeLead), ...unreadItem(agent), ...pinItem(taskOfAgent(getTasks(), name)?.id), ...restartItem(agent));
   if (agent) items.push(...endItems(agent, hooks.putAway, hooks.end));
   else if (hooks.putAway) items.push(putAwayItem(hooks.putAway));
   return items;
@@ -172,44 +198,18 @@ export class AgentTab implements ITabRenderer {
   private startEdit(name: string): void {
     if (this.editing) return;
     this.editing = true;
-    const shown = this.title.textContent ?? "";
-    const form = document.createElement("form");
-    form.className = "inline-form";
-    const input = document.createElement("input");
-    input.className = "task-edit";
-    input.value = shown;
-    form.append(input);
-    // While typing, the tab must not be dragged or let dockview take the pointer (selecting text in the input).
+    // While typing, the tab must not be dragged or let dockview take the pointer (selecting text in the input), nor
+    // its keys reach dockview.
     const dragHost = this.element.closest<HTMLElement>("[draggable]");
     const wasDraggable = dragHost?.draggable ?? false;
     if (dragHost) dragHost.draggable = false;
-    for (const type of ["pointerdown", "mousedown", "dblclick", "contextmenu"])
-      input.addEventListener(type, (e) => e.stopPropagation());
-    this.title.replaceWith(form);
-    input.focus();
-    input.select();
-    let done = false;
-    const finish = (save: boolean) => {
-      if (done) return;
-      done = true;
+    editInPlace(this.title, this.title.textContent ?? "", (label) => {
       this.editing = false;
       if (dragHost) dragHost.draggable = wasDraggable;
-      const label = input.value.trim();
-      form.replaceWith(this.title);
-      if (save && label && label !== shown) {
-        this.title.textContent = label;
-        void renameAgent(name, label);
-      }
-    };
-    form.addEventListener("submit", (e) => {
-      e.preventDefault();
-      finish(true);
-    });
-    input.addEventListener("keydown", (e) => {
-      e.stopPropagation();
-      if (e.key === "Escape" && !e.isComposing) finish(false);
-    });
-    input.addEventListener("blur", () => finish(true));
+      if (label === null) return;
+      this.title.textContent = label;
+      void renameAgent(name, label);
+    }, ["pointerdown", "mousedown", "dblclick", "contextmenu", "keydown"]);
   }
 
   dispose(): void {

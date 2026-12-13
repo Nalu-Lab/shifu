@@ -27,7 +27,8 @@ let beforeRelaunch: (name: string) => Promise<void> = () => Promise.resolve();
 export const setBeforeRelaunch = (step: (name: string) => Promise<void>) => {
   beforeRelaunch = step;
 };
-const relaunching = (name: string, cmd: string) => beforeRelaunch(name).then(() => starting<void>(undefined, cmd, { name }));
+const relaunching = (name: string, cmd: string, more: Record<string, unknown> = {}) =>
+  beforeRelaunch(name).then(() => starting<void>(undefined, cmd, { name, ...more }));
 
 export const agentNew = (kind: string, cwd: string) => starting<string>(kind, "agent_new", { kind, cwd });
 /** Ends the agent and takes it off its task. */
@@ -83,6 +84,8 @@ export const botList = () => invoke<ResidentBot[]>("bot_list");
 export const botJoin = (id: BotId) => invoke<ResidentBot[]>("bot_join", { id });
 export const botLeave = (id: BotId) => invoke<ResidentBot[]>("bot_leave", { id });
 export const botSave = (id: BotId, profile: BotProfile) => invoke<ResidentBot[]>("bot_save", { id, profile });
+/** A new name alone; its role and look stay as saved (`Bots::rename`). */
+export const botRename = (id: BotId, name: string) => invoke<ResidentBot[]>("bot_rename", { id, name });
 export const botOpen = (id: BotId, kind: string, pick: PickArgs) => starting<Changed>(kind, "bot_open", { id, kind, ...pick });
 
 export const pmDir = () => invoke<string>("pm_dir");
@@ -190,6 +193,9 @@ export const dropSave = (name: string, bytes: ArrayBuffer) =>
 export const agentResume = (name: string) => relaunching(name, "agent_resume");
 /** Starts an agent that ended at its launch again, fresh (see `retry_agent`). */
 export const agentRetry = (name: string) => relaunching(name, "agent_retry");
+/** Ends a running conversation's agent and resumes the same conversation in its pane (`restart_conversation`).
+ *  `confirmed`: the person confirmed it while it was working; without that the backend refuses one that is. */
+export const agentRestart = (name: string, confirmed = false) => relaunching(name, "agent_restart", { confirmed });
 
 /** Why an agent ended right after it started (src/launch_failure.rs). */
 export interface LaunchFailure {

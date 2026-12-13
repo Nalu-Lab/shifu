@@ -1,5 +1,7 @@
 //! Memory per conversation and closing idle ones to free it (#285), against a private tmux server: a pane whose
 //! process starts children, measured the way `shifu status` and the app measure it, then closed and left resumable.
+mod common;
+
 use shifu::{agent::{self, Agent, Kind}, app_session, memory, status::Status, tmux::Tmux};
 use std::fs;
 use std::path::Path;
@@ -453,6 +455,113 @@ fn sleep_marks_it_asleep_and_spares_one_serving_a_port() {
     assert_eq!((ended.status, ended.asleep), (Status::Exited, true));
     // SAFETY: pids this test started.
     unsafe { libc::kill(drafting_pid, libc::SIGKILL); libc::kill(unread_pid, libc::SIGKILL) };
+}
+
+/// Restart from a conversation's menu: its own agent is ended, working or on screen, and started again in the same
+/// pane on the same saved conversation; the record keeps its id, name and label. Refused, with nothing signalled, for
+/// one its saved id cannot bring back (none saved, or never given a turn) and for a pane that is not positively its
+/// own. The agent CLIs here are scripts
+/// that note how they were started and then run the sleeper, so the restarted agent is one a later Restart can end.
+#[test]
+fn restart_ends_its_own_agent_and_resumes_the_same_conversation() {
+    if in_private_tmux("restart_ends_its_own_agent_and_resumes_the_same_conversation") {
+        return;
+    }
+    let home = agent::shifu_home();
+    let socket = std::env::var("SHIFU_SOCKET").unwrap();
+    // Claude starts as `claude` from PATH: only the fake below is found there, never a real CLI. This child process
+    // runs this one test alone, and tmux passes a command's PATH on to the panes it starts.
+    let bin = home.join("bin");
+    fs::create_dir_all(&bin).unwrap();
+    // SAFETY: this process runs only this test, on this thread, and nothing reads the environment meanwhile.
+    unsafe { std::env::set_var("PATH", format!("{}:/usr/bin:/bin:/usr/sbin:/sbin", bin.display())) };
+    server(&socket);
+    let cfg = app_session::Config { home: home.clone(), socket: socket.clone(), shifu_bin: env!("CARGO_BIN_EXE_shifu").into(), user_statusline: None };
+    let restart = |name: &str| app_session::restart_conversation(&cfg, name, true);
+    let fake = |name: &str, path: std::path::PathBuf| {
+        common::write_script(&path, format!(
+            "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{log}'\nexport SHIFU_TEST_SLEEPER=1 SHIFU_TEST_ALONE=1 SHIFU_TEST_SLEEPER_READY='{ready}'\nexec '{exe}' --exact sleeper --nocapture\n",
+            log = home.join(format!("started-{name}")).display(),
+            ready = home.join(format!("restarted-{name}")).display(),
+            exe = std::env::current_exe().unwrap().display(),
+        ));
+        path.to_string_lossy().into_owned()
+    };
+    let starts = |name: &str| fs::read_to_string(home.join(format!("started-{name}"))).unwrap_or_default();
+    let pane_pid = |pane: &str| tmux(&socket, &["display-message", "-p", "-t", pane, "#{pane_dead} #{pane_pid}"]);
+
+    // No saved id to resume by: refused before anything is signalled, the record untouched.
+    let (unsaved, unsaved_pid) = conversation(&socket, &home, "claude-unsaved", Status::Running, None);
+    let refused = restart(&unsaved.name).unwrap_err();
+    assert!(refused.contains("no saved conversation") || refused.contains("没有存下"), "{refused}");
+    assert!(alive(unsaved_pid));
+    assert_eq!(agent::load(&unsaved.name).unwrap().unwrap(), unsaved, "not even rewritten");
+
+    // An id from its startup alone, never given a turn: a relaunch would start blank, so it is refused too.
+    let (untouched, untouched_pid) = conversation(&socket, &home, "codex-untouched", Status::Idle, Some("startup-only"));
+    agent::save(&Agent { kind: Kind::Codex, command: "codex".into(), prompted: Some(false), ..untouched }).unwrap();
+    let untouched = agent::load("codex-untouched").unwrap().unwrap();
+    assert!(!app_session::restartable(&untouched));
+    assert!(restart(&untouched.name).is_err());
+    assert!(alive(untouched_pid));
+    assert_eq!(agent::load(&untouched.name).unwrap().unwrap(), untouched, "not even rewritten");
+
+    // A record naming a pane that is not positively its own (the server's first pane): nothing is signalled.
+    let keep = tmux(&socket, &["display-message", "-p", "-t", "=keep:", "#{pane_id}"]);
+    let keep_pid = pane_pid(&keep);
+    agent::save(&Agent { name: "claude-impostor".into(), pane_id: Some(keep.clone()), session_id: Some("saved-x".into()), ..unsaved.clone() }).unwrap();
+    assert!(restart("claude-impostor").unwrap_err().contains("not confirmed"));
+    assert_eq!(pane_pid(&keep), keep_pid, "the pane's process runs on");
+    agent::remove("claude-impostor").unwrap();
+
+    // Not confirmed, and working by the time the backend looks (a turn began after the menu's snapshot): refused.
+    let (busy, busy_pid) = conversation(&socket, &home, "claude-busy", Status::Running, Some("busy-saved"));
+    let refused = app_session::restart_conversation(&cfg, &busy.name, false).unwrap_err();
+    assert!(refused.contains("Restart again") || refused.contains("再选一次"), "{refused}");
+    assert!(alive(busy_pid));
+    assert_eq!(agent::load(&busy.name).unwrap().unwrap(), busy, "not even rewritten");
+
+    // A working Codex conversation, on screen and in front: ended and resumed by its id in the same pane.
+    let (codex, codex_pid) = conversation(&socket, &home, "codex-working", Status::Running, Some("codex-saved"));
+    let command = fake("codex-working", home.join("fake-codex"));
+    agent::save(&Agent { kind: Kind::Codex, command: command.clone(), label: Some("Keep my label".into()), ..codex.clone() }).unwrap();
+    app_session::set_on_screen(vec![codex.name.clone()]);
+    restart(&codex.name).unwrap();
+    wait_for("the old agent did not end", || !alive(codex_pid));
+    wait_for("the restarted agent did not start", || home.join("restarted-codex-working").exists());
+    let started = starts("codex-working");
+    assert!(started.contains("resume") && started.contains("codex-saved"), "{started}");
+    let after = agent::load(&codex.name).unwrap().unwrap();
+    assert_eq!((after.pane_id.as_deref(), after.session_id.as_deref(), after.label.as_deref()), (codex.pane_id.as_deref(), Some("codex-saved"), Some("Keep my label")));
+    assert_eq!((after.status, after.asleep), (Status::Idle, false), "a saved Codex conversation resumes idle");
+    let pane = codex.pane_id.clone().unwrap();
+    let new_pid: i32 = pane_pid(&pane).strip_prefix("0 ").expect("the pane runs again").parse().unwrap();
+    assert_ne!(new_pid, codex_pid);
+    // The restarted agent is its own too: a second Restart ends it and resumes once more.
+    restart(&codex.name).unwrap();
+    wait_for("the restarted agent did not end", || !alive(new_pid));
+    wait_for("it did not start a third time", || starts("codex-working").lines().count() == 2);
+    app_session::set_on_screen(Vec::new());
+
+    // A Claude conversation that ignores SIGHUP: the restart escalates to SIGKILL, then resumes it.
+    let (stubborn, stubborn_pid) = conversation_with(&socket, &home, "claude-stubborn", Status::NeedsReply, Some("claude-saved"), true);
+    fake("claude-stubborn", bin.join("claude"));
+    // Waiting on the person after a finished turn: one click, not confirmed, is enough.
+    app_session::restart_conversation(&cfg, &stubborn.name, false).unwrap();
+    assert!(!alive(stubborn_pid));
+    wait_for("the restarted agent did not start", || home.join("restarted-claude-stubborn").exists());
+    assert!(starts("claude-stubborn").contains("claude-saved"), "{}", starts("claude-stubborn"));
+    assert_eq!(agent::load(&stubborn.name).unwrap().unwrap().session_id.as_deref(), Some("claude-saved"));
+
+    // One already ended is resumed as it is.
+    let ended_pid: i32 = pane_pid(stubborn.pane_id.as_deref().unwrap()).strip_prefix("0 ").unwrap().parse().unwrap();
+    // SAFETY: a pid this test started.
+    unsafe { libc::kill(ended_pid, libc::SIGKILL) };
+    wait_for("the pane did not die", || pane_pid(stubborn.pane_id.as_deref().unwrap()).starts_with('1'));
+    restart(&stubborn.name).unwrap();
+    wait_for("it was not resumed", || starts("claude-stubborn").lines().count() == 2);
+    // SAFETY: pids this test started.
+    unsafe { libc::kill(unsaved_pid, libc::SIGKILL); libc::kill(untouched_pid, libc::SIGKILL); libc::kill(busy_pid, libc::SIGKILL) };
 }
 
 /// Closes `a` as last read, with nothing more for the app to check.

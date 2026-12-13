@@ -2850,6 +2850,17 @@ body.fullscreen.side-hidden .team-bar {
   text-align: center;
 }
 
+/* A bot being renamed takes the whole line, so its name fits while it is typed. */
+.resident-section .pm-row.editing {
+  grid-column: 1 / -1;
+  flex-direction: row;
+  padding: 4px 6px;
+}
+
+.resident-section .pm-row.editing .task-edit {
+  font-size: 12px;
+}
+
 .resident-section .pm-icon,
 .resident-section .resident-portrait {
   width: 32px;

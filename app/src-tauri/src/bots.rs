@@ -205,6 +205,22 @@ impl Bots {
         validate_id(id)?;
         let profile = validate_profile(id, profile)?;
         let _held = self.guard();
+        Self::write_profile(cfg, id, profile)
+    }
+
+    /// A new name alone, from a bot's row in the sidebar: its role and look are read again under the same lock as
+    /// every save, so what another window saved meanwhile is kept, not written back from an older copy.
+    pub fn rename(&self, cfg: &Config, id: &str, name: &str) -> Result<Vec<ResidentBot>, String> {
+        validate_id(id)?;
+        let _held = self.guard();
+        let current = description(cfg, id)?;
+        if !current.joined { return Err(crate::tr("先把这只 Bot 加入我的 Bot", "Add this Bot to My Bots first").into()); }
+        let profile = validate_profile(id, Profile { name: name.into(), purpose: current.purpose, appearance: current.appearance })?;
+        Self::write_profile(cfg, id, profile)
+    }
+
+    /// Writes a checked profile; the caller holds `guard`.
+    fn write_profile(cfg: &Config, id: &str, profile: Profile) -> Result<Vec<ResidentBot>, String> {
         // The profile is the commit marker for customization. An interrupted first save can retry with the same id.
         let folder = format!("bots/{id}");
         let dir = crate::pm::ensure_role_dir(cfg, &folder, &instructions(&profile.name, &profile.purpose), None)?;
@@ -372,6 +388,28 @@ mod tests {
         assert_eq!(std::fs::read_to_string(dir.join("profile.json")).unwrap(), "existing project artifact");
         assert!(dir.join(PROFILE).is_file());
         assert_eq!(Bots::default().open(&cfg, "tabby", |b| Ok(b.name.clone())).unwrap(), "雪团");
+        std::fs::remove_dir_all(cfg.home).unwrap();
+    }
+
+    #[test]
+    fn a_rename_changes_the_name_alone_and_follows_the_name_rule() {
+        let cfg = config("rename");
+        let bots = Bots::default();
+        bots.join(&cfg, "tabby").unwrap();
+        // Saved meanwhile from another window: a new role and look, which the rename must keep.
+        bots.save(&cfg, "tabby", profile("雪团")).unwrap();
+        let renamed = bots.rename(&cfg, "tabby", "  Snowball ").unwrap();
+        assert_eq!(renamed[0].name, "Snowball");
+        assert_eq!(renamed[0].purpose, "一起写作");
+        assert_eq!(renamed[0].appearance.as_ref().unwrap().eyes, Eyes::Blue);
+        assert!(std::fs::read_to_string(Path::new(&renamed[0].dir).join("CLAUDE.md")).unwrap().contains("Snowball"));
+        for bad in ["", "   ", &"猫".repeat(25), "two\nlines"] {
+            assert!(bots.rename(&cfg, "tabby", bad).is_err(), "{bad:?}");
+        }
+        assert_eq!(bots.list(&cfg).unwrap()[0].name, "Snowball");
+        // Only a bot in My Bots is renamed.
+        assert!(bots.rename(&cfg, "calico", "Patch").is_err());
+        assert!(!cfg.home.join("bots").join("calico").join(PROFILE).exists());
         std::fs::remove_dir_all(cfg.home).unwrap();
     }
 

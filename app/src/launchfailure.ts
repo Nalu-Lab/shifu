@@ -1,20 +1,35 @@
-import { agentResume, agentRetry, clipboardWrite, pathOpen, type LaunchFailure } from "./api";
+import { agentRestart, agentResume, agentRetry, clipboardWrite, pathOpen, type LaunchFailure } from "./api";
 import { reportError } from "./store";
+import type { AgentView } from "./format";
 import { tr } from "./i18n";
 
-/** How the banner's Resume or Retry starts the conversation again, and whether a start of it is under way. main.ts
- *  passes the one the sidebar and the tabs use, which asks once per conversation until it is answered (#348). */
+export type RelaunchAction = "resume" | "retry" | "restart";
+/** How the banner's Resume or Retry (and a menu's Restart) starts the conversation again, and whether a start of it is
+ *  under way. main.ts passes the one the sidebar and the tabs use, which asks once per conversation until it is
+ *  answered (#348). */
 export interface Relaunch {
-  run(name: string, action: "resume" | "retry"): void;
+  /** `confirmed`: a Restart the person confirmed while the conversation worked. */
+  run(name: string, action: RelaunchAction, confirmed?: boolean): void;
   busy(name: string): boolean;
 }
+/** The backend command each action asks for. */
+export const relaunchCommand = (action: RelaunchAction, confirmed = false): ((name: string) => Promise<void>) =>
+  action === "retry" ? agentRetry : action === "restart" ? (name) => agentRestart(name, confirmed) : agentResume;
 let relaunch: Relaunch = {
-  run: (name, action) => void (action === "retry" ? agentRetry(name) : agentResume(name)).catch(reportError),
+  run: (name, action, confirmed) => void relaunchCommand(action, confirmed)(name).catch(reportError),
   busy: () => false,
 };
 export const setRelaunch = (next: Relaunch) => {
   relaunch = next;
 };
+/** Whether `action` may be asked for `agent` now: Resume and Retry for one whose process is gone, Restart for a
+ *  running one that its saved id brings back (`AgentView.restartable`). */
+export function relaunchAllowed(agent: Pick<AgentView, "exited" | "restartable"> | undefined, action: RelaunchAction): boolean {
+  if (!agent) return false;
+  return action === "restart" ? !agent.exited && agent.restartable === true : agent.exited;
+}
+/** Restart from a conversation's menu (tab.ts), through the same guarded start as Resume and Retry. */
+export const restartConversation = (name: string, confirmed: boolean) => relaunch.run(name, "restart", confirmed);
 /** The banners' Resume and Retry are disabled while their conversation is being started, from wherever it was asked. */
 export function showRelaunchBusy(): void {
   document.querySelectorAll<HTMLButtonElement>(".term-banner button[data-relaunch]")
