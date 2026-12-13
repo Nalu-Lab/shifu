@@ -72,7 +72,10 @@ export function restartItem(agent: AgentView | undefined): MenuItem[] {
   if (!agent || agent.exited || !agent.restartable) return [];
   const name = agent.name;
   const hint = tr("结束进程后接回同一个对话；输入框里没发出的字会丢失", "Brings back the same conversation; unsent text in its input box is lost");
-  const working = (a: AgentView | undefined) => a?.status === "running" || a?.status === "needs_approval";
+  // Working, or in a turn that is not over: an open question (Claude's waits without a finished turn on record,
+  // Codex lists its open question tools), which a restart would cut off.
+  const working = (a: AgentView | undefined) => a?.status === "running" || a?.status === "needs_approval"
+    || (a?.status === "needs_reply" && a.turn_done === false) || (a?.pending_questions?.length ?? 0) > 0;
   return [{
     label: tr("重启", "Restart"),
     hint: working(agent) ? tr("它还在干活", "Still working") : hint,

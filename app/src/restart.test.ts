@@ -82,6 +82,18 @@ describe("Restart on a conversation's menu", () => {
     }
   });
 
+  it("asks first while a question it asked is open, not when its turn is simply over", () => {
+    const asks = (over: Partial<AgentView>) => {
+      agents = [view("q", over)];
+      return restartItem(agents[0])[0].confirmNow?.();
+    };
+    expect(asks({ status: "needs_reply", turn_done: false })).toBe(true);
+    expect(asks({ status: "needs_reply", pending_questions: ["Which branch?"] })).toBe(true);
+    expect(asks({ status: "needs_reply", turn_done: true })).toBe(false);
+    // A record from before the finished-turn marker says nothing either way.
+    expect(asks({ status: "needs_reply" })).toBe(false);
+  });
+
   it("asks for the confirmation after all when it started working while the menu was open", () => {
     agents = [view("calm", { status: "idle" })];
     const [item] = restartItem(agents[0]);
