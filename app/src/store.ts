@@ -207,9 +207,10 @@ export function subscribe(l: Listener): () => void {
 
 /** Called with the whole map whenever a reply was seen; the owner stores it. */
 export const onSeenChange = (l: (seen: Seen) => void) => seenListeners.add(l);
-/** Called when the number of agents that need the user changes (and once at the first list). */
+/** Called when the number of rows in Waiting for you changes (#422), the Dock badge's number. */
 export const onAttentionChange = (l: (count: number) => void) => attentionListeners.add(l);
-/** How many agents need the user now: the number the Dock badge shows (0 before the first list). */
+/** How many rows Waiting for you lists now, seen ones included (#422): the number the Dock badge and the rail's
+ *  sidebar button show (0 before the first list). */
 export const attentionCount = () => Math.max(lastAttention, 0);
 
 /** Errors from backend commands show in the sidebar footer. */
