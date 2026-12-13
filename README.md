@@ -121,7 +121,7 @@ The CLI works on its own too: `shifu` opens the workbench, `shifu new claude ~/p
 | Cmd+J | Jump to a waiting conversation, approvals first |
 | Cmd+, | Appearance |
 | Double-click a tab | Rename the agent; leave it empty to go back to the topic name |
-| × on a tab | Hide the tab while the agent keeps running, or end it; ending a running agent asks again |
+| × on a tab | Collapse the tab while the agent keeps running (Undo brings it back); to end the agent, right-click the tab and choose End, which asks again while it is running |
 
 </details>
 

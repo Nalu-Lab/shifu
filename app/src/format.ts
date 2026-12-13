@@ -215,7 +215,7 @@ export const statusLabel = (key: ViewKey): string => LABELS()[key];
 export const statusHint = (key: ViewKey): string =>
   key === "unready" ? tr("尚未收到就绪状态，打开终端查看提示。", "No ready signal yet. Open the terminal to check.")
     : key === "asked" ? tr("打开会话回复追问。", "Open the conversation to answer the follow-up question.")
-    : key === "exited" ? tr("点开会自动恢复，也可右键选「恢复会话」。", "Click to resume, or right-click and choose \"Resume Conversation\".")
+    : key === "exited" ? tr("点开会自动恢复；没接回的话，点它终端上方横条里的「恢复会话」或「重试」。", "Click to resume; if it does not come back, use Resume or Retry on the bar above its terminal.")
     : key === "asleep" ? tr("Shifu 让它睡了以省内存。点开它，或别的对话给它发消息，就会接回原来的对话。", "Shifu put it to sleep to save memory. Opening it, or a message from another conversation, brings back the same conversation.") : "";
 
 export const viewRank = (agent: Waits): number => RANK[viewKey(agent)];

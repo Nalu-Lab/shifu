@@ -104,8 +104,8 @@ export function agentMenuItems(name: string, hooks: AgentMenuHooks): MenuItem[] 
   return items;
 }
 
-/** Closing always offers to put the panel away or end its agent .
- *  Cmd+W only drops the panel.
+/** The × collapses the tab at once: the conversation keeps running and the Undo card brings the tab back (#424).
+ *  Ending it is on the right-click menu (End), as on its sidebar row. Cmd+W only drops the panel.
  *  Right-click or double-click renames it; the name is kept on the agent, so the sidebar shows it too. */
 export class AgentTab implements ITabRenderer {
   readonly element = document.createElement("div");
@@ -128,8 +128,8 @@ export class AgentTab implements ITabRenderer {
     close.className = "dv-default-tab-action";
     close.setAttribute("role", "button");
     close.setAttribute("tabindex", "-1");
-    close.setAttribute("aria-label", tr("收起或结束会话", "Collapse or end conversation"));
-    close.setAttribute("title", tr("收起或结束会话", "Collapse or end conversation"));
+    close.setAttribute("aria-label", tr("收起（继续运行）", "Collapse (keeps running)"));
+    close.setAttribute("title", tr("收起（继续运行）", "Collapse (keeps running)"));
     close.append(createCloseButton());
     this.element.append(this.dot, this.title, close);
   }
@@ -142,12 +142,11 @@ export class AgentTab implements ITabRenderer {
     close.addEventListener("pointerdown", (e) => e.preventDefault());
     const end = () => this.endAgent(name);
     const putAway = () => this.closePanel(name);
+    // Collapse, as "Collapse, Keep Running" does: the tab goes into the Undo history (`closeTab`), the conversation
+    // is not ended.
     close.addEventListener("click", (event) => {
-      const e = event as MouseEvent;
-      e.preventDefault();
-      const agent = findAgent(name);
-      if (!agent) return params.api.close();
-      showMenu(e.clientX, e.clientY, endItems(agent, putAway, end));
+      event.preventDefault();
+      putAway();
     });
     this.element.addEventListener("dblclick", () => this.startEdit(name));
     this.element.addEventListener("contextmenu", (e) => {

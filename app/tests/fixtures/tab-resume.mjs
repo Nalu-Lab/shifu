@@ -319,18 +319,19 @@ scene("an exited conversation's tab that comes to the front because its neighbou
   expect(await resumes(page)).toEqual([]);
 });
 
-scene("the close button and the menu of an exited conversation's tab ask for no resume", async (open) => {
+scene("the menu and the close button of an exited conversation's tab ask for no resume", async (open) => {
   const page = await open(pair());
   await tab(page, "Live work").click();
   await frontIs(page, "Live work");
-  await tab(page, "Gone work").hover();
-  await tab(page, "Gone work").locator(".dv-default-tab-action").click({ force: true });
-  await page.locator(".ctx-menu").waitFor({ timeout: 5000 });
-  await page.keyboard.press("Escape");
-  await page.locator(".ctx-menu").waitFor({ state: "detached", timeout: 5000 });
   await tab(page, "Gone work").click({ button: "right" });
   await page.locator(".ctx-menu").waitFor({ timeout: 5000 });
   await page.keyboard.press("Escape");
+  await page.locator(".ctx-menu").waitFor({ state: "detached", timeout: 5000 });
+  // The × collapses the tab at once (#424), with no menu.
+  await tab(page, "Gone work").hover();
+  await tab(page, "Gone work").locator(".dv-default-tab-action").click({ force: true });
+  await expect.poll(() => tab(page, "Gone work").count(), { timeout: 5000 }).toBe(0);
+  expect(await page.locator(".ctx-menu").count()).toBe(0);
   await settle(page);
   expect(await resumes(page)).toEqual([]);
 });
