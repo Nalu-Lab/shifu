@@ -374,9 +374,8 @@ export function showRemoteController(anchor: HTMLElement, hostSettings: () => vo
   const note = Object.assign(document.createElement("p"), {className: "remote-note", textContent: tr("在远端 Mac 的 Shifu 中生成配对地址，连接后仍需远端批准。", "Generate a pairing address in Shifu on the remote Mac. The remote still has to approve the connection.")});
   const host = button(tr("允许其他设备访问本机…", "Allow Other Devices to Access This Mac…")); host.classList.add("remote-control-host"); host.onclick = hostSettings;
   pop.append(saved, error, form, note, host);
-  if (!present(anchor, "remote-control", pop, {suspended: true})) return;
-  const position = () => {pop.style.top = "auto"; const rect = anchor.getBoundingClientRect(); pop.style.bottom = `${window.innerHeight - rect.top + 4}px`; pop.style.left = `${Math.max(4, Math.min(rect.left, innerWidth - pop.offsetWidth - 4))}px`;};
-  const showError = (e: unknown) => {error.textContent = String(e); error.hidden = false; position();};
+  if (!present(anchor, "remote-control", pop, {suspended: true}, {above: true})) return;
+  const showError = (e: unknown) => {error.textContent = String(e); error.hidden = false;};
   const open = (label: string, target: RelayTarget, credential: Credential, temporary: boolean) => {
     if (active && !active.close()) return;
     address.value = ""; closeNewPopover(); active = new RemoteView(label, target, credential, temporary, online, anchor);
@@ -394,12 +393,11 @@ export function showRemoteController(anchor: HTMLElement, hostSettings: () => vo
       };
       row.append(enter, forget); saved.append(row);
     }
-    position();
   };
   form.onsubmit = e => {
     e.preventDefault();
     try {const {target, credential} = parsePairLink(address.value.trim()); open(pairingName(name.value, tr("远程 Mac", "Remote Mac"), known, target), target, credential, true);}
     catch (e) {showError(e);}
   };
-  position(); void load().catch(showError);
+  void load().catch(showError);
 }

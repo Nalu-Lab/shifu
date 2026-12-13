@@ -72,7 +72,7 @@ export class RemoteButton {
     const note = Object.assign(document.createElement("p"), {className: "remote-note", textContent: tr("授权设备可操作本机全部Shifu会话。保持Shifu打开，并在杯子菜单选择「保持运行」。",
       "Authorized devices can control every Shifu conversation on this Mac. Keep Shifu open and choose \"Stay Awake\" in the cup menu.")});
     pop.append(head, state, update, error, form, login, pair, qr, devices, note);
-    if (!present(this.element, "remote-host", pop, {suspended: true})) return;
+    if (!present(this.element, "remote-host", pop, {suspended: true}, {above: true})) return;
 
     let status: RemoteStatus | null = null;
     let busy = false;
@@ -80,12 +80,6 @@ export class RemoteButton {
     let formLoaded = false;
     let shownDevices = "";
     let pairing: RemotePair | null = null;
-    const place = () => {
-      const rect = this.element.getBoundingClientRect();
-      pop.style.top = "auto";
-      pop.style.bottom = `${Math.max(4, window.innerHeight - rect.top + 4)}px`;
-      pop.style.left = `${Math.max(4, Math.min(rect.left, window.innerWidth - pop.offsetWidth - 4))}px`;
-    };
     let qrUrl = "";
     const clearPair = () => {
       pairing = null; qr.replaceChildren(); qr.hidden = true;
@@ -143,7 +137,6 @@ export class RemoteButton {
         clearPair(); qr.hidden = false;
         qr.textContent = tr("配对码已过期，请重新生成。", "The pairing code expired. Generate a new one.");
       }
-      place();
     };
     const refresh = async () => {
       if (reading) return;
@@ -185,12 +178,11 @@ export class RemoteButton {
       qr.append(address, Object.assign(document.createElement("p"), {className: "remote-note", textContent: tr("在控制端 Shifu 粘贴配对地址，或用手机扫码。十分钟内在这里批准。",
         "Paste the pairing address into Shifu on the controlling device, or scan the code with a phone. Approve it here within ten minutes.")}));
     }));
-    paint(); place();
+    paint();
     void refresh().catch(showError);
     const timer = window.setInterval(() => {
-      if (!pop.isConnected) { window.clearInterval(timer); window.removeEventListener("resize", place); clearPair(); return; }
+      if (!pop.isConnected) { window.clearInterval(timer); clearPair(); return; }
       if (!busy) void refresh().catch(showError);
     }, 2000);
-    window.addEventListener("resize", place);
   }
 }
