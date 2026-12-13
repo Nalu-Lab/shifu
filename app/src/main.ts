@@ -120,6 +120,7 @@ import {
   findAgent,
   initSeen,
   onAttentionChange,
+  attentionCount,
   onSeenChange,
   reportError,
   receiveAgents,
@@ -772,6 +773,12 @@ async function main() {
   sideToggle.className = "icon-btn side-toggle";
   sideToggle.innerHTML =
     '<svg width="18" height="18" viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="1.4" aria-hidden="true"><rect x="2" y="3" width="14" height="12" rx="2"/><path d="M7 3v12"/></svg>';
+  // With the sidebar hidden, "Waiting for you" is out of sight: the button counts what waits, the Dock badge's number.
+  const sideCount = document.createElement("span");
+  sideCount.className = "side-toggle-count";
+  sideCount.setAttribute("aria-hidden", "true");
+  sideCount.hidden = true;
+  sideToggle.append(sideCount);
   const search = document.createElement("button");
   search.className = "icon-btn";
   search.title = tr("搜索对话  ⌘K", "Search Conversations  ⌘K");
@@ -1128,11 +1135,23 @@ async function main() {
   const setSidebarHidden = (hidden: boolean) => {
     if (hidden) limitsBar.close();
     document.body.classList.toggle("side-hidden", hidden);
-    sideToggle.title = hidden ? tr("显示侧栏  ⌘B", "Show Sidebar  ⌘B") : tr("隐藏侧栏  ⌘B", "Hide Sidebar  ⌘B");
-    sideToggle.setAttribute("aria-label", hidden ? tr("显示侧栏", "Show Sidebar") : tr("隐藏侧栏", "Hide Sidebar"));
     sideToggle.setAttribute("aria-expanded", String(!hidden));
+    labelSideToggle();
     localStorage.setItem(SIDEBAR_KEY, hidden ? "1" : "0");
   };
+  /** The button's label, and its count while the sidebar is hidden and something waits for the user (#421). */
+  function labelSideToggle(): void {
+    const hidden = document.body.classList.contains("side-hidden");
+    const waiting = hidden ? attentionCount() : 0;
+    sideCount.hidden = waiting === 0;
+    sideCount.textContent = waiting === 0 ? "" : String(waiting);
+    const label = !hidden ? tr("隐藏侧栏", "Hide Sidebar")
+      : waiting === 0 ? tr("显示侧栏", "Show Sidebar")
+      : tr(`显示侧栏 — ${waiting} 个在等你`, `Show Sidebar — ${waiting} waiting for you`);
+    sideToggle.title = `${label}  ⌘B`;
+    sideToggle.setAttribute("aria-label", label);
+  }
+  onAttentionChange(labelSideToggle);
   sideToggle.addEventListener("click", () => setSidebarHidden(!document.body.classList.contains("side-hidden")));
   // With the sidebar hidden, the top-left tab group leaves room for the macOS traffic lights.
   const markCorner = () => {

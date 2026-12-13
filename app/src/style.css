@@ -397,6 +397,32 @@ button {
   margin-top: auto;
 }
 
+/* What waits for you, counted on the sidebar button while the sidebar is hidden (#421): the Dock badge's number. */
+.tool-rail .side-toggle {
+  position: relative;
+}
+
+.side-toggle-count {
+  position: absolute;
+  top: -4px;
+  right: -4px;
+  min-width: 14px;
+  padding: 0 4px;
+  border-radius: 7px;
+  background: var(--blue);
+  color: var(--bg);
+  font-size: 10px;
+  font-weight: 600;
+  line-height: 14px;
+  text-align: center;
+  font-variant-numeric: tabular-nums;
+  pointer-events: none;
+}
+
+.side-toggle-count[hidden] {
+  display: none;
+}
+
 .sidebar {
   flex: none;
   position: relative;
