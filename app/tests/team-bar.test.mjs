@@ -625,7 +625,7 @@ scene("choosing a tab counts as opening it: its approval stays in Waiting for yo
 scene("Waiting for you keeps an opened question dimmed and drops an opened finished reply; the badge counts the list (#422)", async (open) => {
   const page = await open(state());
   await chip(page, "Smoke tests").waitFor();
-  // What waits at start-up counts as seen on a first run; these two arrive afterwards.
+  // A finished reply waiting at start-up counts as seen on a first run; these two arrive afterwards.
   await emitAgents(page, `(a) => a.name === "qwen-r" ? { ...a, status: "needs_reply", status_since: 1001, last_message: "Smoke tests pass on macOS. Should I run them on Linux too?" }
     : a.name === "kimi-r" ? { ...a, status_since: 1002 } : a`);
   await expect.poll(() => waitRows(page)).toEqual([["Review release PR", false], ["Smoke tests", false], ["Changelog", false]]);
@@ -655,6 +655,21 @@ scene("Waiting for you keeps an opened question dimmed and drops an opened finis
   await emitAgents(page, `(a) => a.name === "qwen-r" ? { ...a, status: "running", status_since: 3, last_message: null } : a`);
   await expect.poll(() => waitRows(page)).toEqual([["Review release PR", true]]);
   await badgeMatches(page);
+});
+
+scene("a question already waiting when Shifu first starts is not dimmed: nobody has opened it yet (#422)", async (open) => {
+  // No saved seen state (`seen_load` answers null): the first-run baseline.
+  const asks = state();
+  asks.agents = asks.agents.map((a) => a.name === "qwen-r"
+    ? { ...a, status: "needs_reply", status_since: 2, last_message: "Smoke tests pass on macOS. Should I run them on Linux too?" } : a);
+  const page = await open(asks);
+  await chip(page, "Smoke tests").waitFor();
+  await expect.poll(() => waitRows(page)).toEqual([["Review release PR", false], ["Smoke tests", false]]);
+  await badgeMatches(page);
+  // Opened: now it is dimmed.
+  await waitRow(page, "Smoke tests").click();
+  await inDrawer(page, "Smoke tests");
+  await expect.poll(() => waitRows(page)).toEqual([["Review release PR", false], ["Smoke tests", true]]);
 });
 
 scene("a Simple task's tabs are plain, as before 0.4.17: no lead mark, no bold, no peek; a Team task's tabs still have them", async (open) => {

@@ -2,13 +2,15 @@
  * New replies versus parked ones (APP-SPEC-B2). `seen` maps an agent name to the `status_since` it had when the
  * user last had it in front of them. A reply is new while its `status_since` is newer than that.
  */
-import type { AgentView, Mark } from "./format";
+import { type AgentView, type Mark, displayKey } from "./format";
 
 export type Seen = Record<string, number>;
 
-/** First start after the upgrade: everything that exists now counts as seen, or twenty agents would all be new. */
+/** First start after the upgrade: everything that exists now counts as seen, or twenty agents would all be new.
+ *  Except a reply that asks a question: nobody has read it, and Waiting for you dims only what was seen (#422). */
 export function baselineSeen(agents: readonly AgentView[]): Seen {
-  return Object.fromEntries(agents.map((a) => [a.name, a.status_since]));
+  const unread = (a: AgentView) => a.status === "needs_reply" && displayKey(a) === "asked";
+  return Object.fromEntries(agents.filter((a) => !unread(a)).map((a) => [a.name, a.status_since]));
 }
 
 export function markOf(agent: Pick<AgentView, "name" | "status" | "status_since">, seen: Seen): Mark | undefined {
