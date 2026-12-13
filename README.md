@@ -23,7 +23,7 @@
 
 ## Why Shifu
 
-- **What needs you comes first.** When an agent stops for an approval or a reply, it moves to “Waiting for you” at the top of the sidebar. ⌘J jumps to the next one, approvals first.
+- **What needs you comes first.** When an agent stops for an approval or a reply, it moves to “Waiting for you” at the top of the sidebar. An approval or a question stays there, dimmed once you have opened it, until you answer it. ⌘J jumps to the next one after the conversation in front: first the ones you have not opened (approvals, then questions, then finished replies), then the dimmed ones, starting over at the end.
 - **Real terminals, untouched.** Each agent runs its own CLI with its own controls. Shifu adds status hooks, not a layer on top.
 - **Closing the window stops nothing.** A dedicated tmux server owns the sessions. Reopen Shifu and your tasks and split layouts come back.
 - **Stays on your Mac.** No account, no telemetry. See [Privacy](#privacy).

@@ -110,7 +110,7 @@ From 0.4.4 on, Shifu updates itself from inside the app. 0.4.3 and earlier do no
 | Cmd+N | New task |
 | Cmd+T | Add an agent to the current task |
 | Cmd+W | Close the current panel (the agent keeps running) |
-| Cmd+J | Jump to the most urgent waiting agent (approvals, then questions, then finished results; longest wait first in each) |
+| Cmd+J | Jump to the next agent in Waiting for you after the one in front: first the ones not opened yet (approvals, then questions, then finished results, the longest wait first in each), then the dimmed ones; starts over at the end |
 | Cmd+, | Appearance |
 | Double-click a tab | Rename the agent; leave it empty to go back to the topic name |
 | × on a tab | Collapse the tab; the agent keeps running, and Undo brings the tab back. To end the agent, right-click the tab (or its sidebar row) and choose End; ending a running agent needs another confirmation |

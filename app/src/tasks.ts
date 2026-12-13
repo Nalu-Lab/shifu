@@ -256,6 +256,9 @@ export const taskNeedsYou = (task: Task, agents: readonly AgentView[]): boolean 
 export interface Waiting {
   agent: WaitingAgent;
   task: Task;
+  /** Opened, or looked at, but not answered yet (#422): an approval or a question stays listed, dimmed, after the
+   *  unseen rows of its group, until its state changes. A finished reply leaves the list once opened instead. */
+  seen?: boolean;
 }
 
 /** The waiting area's state can ask for an answer while the conversation itself continues working. */
@@ -303,18 +306,40 @@ export function waitingSummary(agent: WaitingAgent, nowSecs?: number): { status:
   return { status, line, full: items.join("\n") };
 }
 
-/** "在等你": approvals first, then questions, then finished replies; the longest wait first in each. The order
- *  depends only on each record (state, `status_since`, name), so rows do not jump about between polls. */
+/** "在等你": approvals first, then questions, then finished replies; in each, the unseen before the seen (#422),
+ *  then the longest wait first. The order depends only on each record (state, `status_since`, name) and on what
+ *  was opened, so rows do not jump about between polls. An approval or a question that was opened, or a question
+ *  that stayed in front long enough to count as read (`mark` "parked"), stays as a seen row until it is answered;
+ *  a finished reply that asks nothing leaves once opened. The Dock badge counts this list (store.ts). */
 export function waitingList(tasks: readonly Task[], agents: readonly AgentView[], opened: WaitingSeen = {}): Waiting[] {
   const out: Waiting[] = [];
   for (const agent of agents) {
     const task = taskOfAgent(tasks, agent.name);
     if (!task || (!needsYou(agent) && waitingPresentation(agent).status !== "asked")) continue;
     const unseen = unseenWaitingAgent(agent, opened);
-    if (unseen) out.push({ agent: unseen, task });
+    const unanswered = waitingGroup(agent) !== "new";
+    if (!unseen) {
+      if (unanswered) out.push({ agent, task, seen: true });
+    } else {
+      // A question read in place (in front for a moment, not opened from the list) counts as seen too.
+      const read = unseen === agent && agent.mark === "parked" && waitingGroup(agent) === "asked" && !agent.pending_questions?.length;
+      out.push(read ? { agent, task, seen: true } : { agent: unseen, task });
+    }
   }
   const rank = (w: Waiting) => WAITING_GROUPS.findIndex((g) => g.key === waitingGroup(w.agent));
   return out.sort(
-    (a, b) => rank(a) - rank(b) || a.agent.status_since - b.agent.status_since || a.agent.name.localeCompare(b.agent.name),
+    (a, b) => rank(a) - rank(b) || Number(!!a.seen) - Number(!!b.seen) || a.agent.status_since - b.agent.status_since
+      || a.agent.name.localeCompare(b.agent.name),
   );
+}
+
+/** Where ⌘J goes from `current` (#422): the next listed row after it, wrapping, taking unseen rows before seen
+ *  ones; null when nothing is listed. With nothing unseen left it steps through the seen rows in list order. */
+export function nextWaiting(list: readonly Waiting[], current: string | null): Waiting | null {
+  const at = list.findIndex((w) => w.agent.name === current);
+  const others = list.filter((w) => w.agent.name !== current);
+  const pool = others.some((w) => !w.seen) ? others.filter((w) => !w.seen) : list;
+  if (!pool.length) return null;
+  if (at < 0) return pool[0];
+  return pool.find((w) => list.indexOf(w) > at) ?? pool[0];
 }

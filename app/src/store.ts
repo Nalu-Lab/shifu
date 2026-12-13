@@ -1,6 +1,6 @@
 import { workbenchOnlyText } from "./attacherror";
 import { markAgents, recordViewed, type Seen } from "./attention";
-import { type AgentView, type AgentsSnapshot, needsYou } from "./format";
+import type { AgentView, AgentsSnapshot } from "./format";
 import { type Task, type TaskFile, waitingList } from "./tasks";
 import { type WaitingSeen, recordWaitingOpened } from "./waitingseen";
 
@@ -33,7 +33,19 @@ const seenListeners = new Set<(seen: Seen) => void>();
 const attentionListeners = new Set<(count: number) => void>();
 const waitingOpenedListeners = new Set<(seen: WaitingSeen) => void>();
 
-const emit = () => listeners.forEach((l) => l());
+/** The Dock badge counts exactly the rows of Waiting for you, seen ones included (#422), so the two never disagree.
+ *  Told on every change of agents, tasks or openings, and only when the count moves. */
+function tellAttention(): void {
+  const attention = getWaitingList().length;
+  if (attention === lastAttention) return;
+  lastAttention = attention;
+  attentionListeners.forEach((l) => l(attention));
+}
+
+const emit = () => {
+  tellAttention();
+  listeners.forEach((l) => l());
+};
 
 export const getAgents = () => agents;
 export const getTasks = () => tasks;
@@ -55,11 +67,6 @@ function refresh(): void {
     seenListeners.forEach((l) => l(seen));
   }
   agents = markAgents(rawAgents, seen);
-  const attention = agents.filter(needsYou).length;
-  if (attention !== lastAttention) {
-    lastAttention = attention;
-    attentionListeners.forEach((l) => l(attention));
-  }
   emit();
 }
 
@@ -200,9 +207,10 @@ export function subscribe(l: Listener): () => void {
 
 /** Called with the whole map whenever a reply was seen; the owner stores it. */
 export const onSeenChange = (l: (seen: Seen) => void) => seenListeners.add(l);
-/** Called when the number of agents that need the user changes (and once at the first list). */
+/** Called when the number of rows in Waiting for you changes (#422), the Dock badge's number. */
 export const onAttentionChange = (l: (count: number) => void) => attentionListeners.add(l);
-/** How many agents need the user now: the number the Dock badge shows (0 before the first list). */
+/** How many rows Waiting for you lists now, seen ones included (#422): the number the Dock badge and the rail's
+ *  sidebar button show (0 before the first list). */
 export const attentionCount = () => Math.max(lastAttention, 0);
 
 /** Errors from backend commands show in the sidebar footer. */
