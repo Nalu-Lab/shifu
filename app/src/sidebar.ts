@@ -934,7 +934,8 @@ export class Sidebar {
     scroll.append(this.results, this.botSection, this.progressRow, this.waitingBox, this.projectBox);
     this.reveal = new CurrentRowReveal(scroll, (id) => {
       const task = this.projectBox.querySelector(`.task[data-task-id="${CSS.escape(id)}"]`);
-      if (!task) return [];
+      // A role's or a resident bot's task has its row up in 我的 Bot.
+      if (!task) return Array.from(this.botSection.querySelectorAll<HTMLElement>(".pm-row.active"));
       const lines = Array.from(task.querySelectorAll<HTMLElement>(":scope > .task-row, :scope > .task-fold, :scope > .task-solo"));
       // In a folded project, its heading stands for the task.
       if (lines.some((line) => line.offsetHeight > 0)) return lines;

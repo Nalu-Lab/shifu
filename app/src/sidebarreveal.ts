@@ -32,13 +32,17 @@ export class CurrentRowReveal {
     const mine = () => { this.userScrolledAt = performance.now(); };
     scroller.addEventListener("wheel", mine, { passive: true });
     scroller.addEventListener("touchmove", mine, { passive: true });
-    // A press on the scroll bar itself, and the scrolling keys, count even while a glide of ours runs.
+    // A press on the scroll bar itself, and the scrolling keys.
     scroller.addEventListener("pointerdown", (e) => { if (e.target === scroller) mine(); });
     scroller.addEventListener("keydown", (e) => { if (SCROLL_KEYS.has(e.key)) mine(); });
-    // Shown again after ⌘B: a change made meanwhile comes into view now.
-    new ResizeObserver(() => { if (scroller.clientHeight) this.reveal(performance.now()); }).observe(scroller);
-    // Otherwise scrolling shows only as scroll events; ours are told apart by time.
-    scroller.addEventListener("scroll", () => { if (performance.now() > this.ownScrollUntil) mine(); }, { passive: true });
+    // Shown again after ⌘B: a change made meanwhile comes into view now; the wait for its row starts now too.
+    new ResizeObserver(() => {
+      if (!scroller.clientHeight) return;
+      const now = performance.now();
+      if (this.pending) this.pending.until = Math.max(this.pending.until, now + PENDING_MS);
+      this.reveal(now);
+    }).observe(scroller);
+    // Scroll events alone are not the person's: the browser also moves the list when rows above change height.
   }
 
   /** After each render: `id` is the current task as the sidebar shows it now. */
