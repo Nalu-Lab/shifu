@@ -395,7 +395,7 @@ scene("choosing a tab over an open drawer closes it and types into that tab; clo
   await expect.poll(() => lastKeyTo(page)).toBe(4);
 });
 
-scene("Answer on a question or a finished reply keeps the drawer open until the conversation goes back to work (#412)", async (open) => {
+scene("Answer on a question keeps the drawer open until the conversation goes back to work (#412)", async (open) => {
   const quiet = state();
   quiet.agents = quiet.agents.map((a) => a.name === "codex-r" ? { ...a, status: "running", waiting_for: null }
     : a.name === "kimi-r" ? { ...a, mark: "parked" } : a);
@@ -414,6 +414,24 @@ scene("Answer on a question or a finished reply keeps the drawer open until the 
   expect(await drawerShows(page)).toBe("Review release PR");
   // Answered: it goes back to work, and the drawer closes by itself.
   await emitAgents(page, `(a) => a.name === "codex-r" ? { ...a, status: "running", status_since: Math.floor(Date.now() / 1000), last_message: null } : a`);
+  await expect.poll(() => drawerShows(page), { timeout: 8000 }).toBe(null);
+});
+
+scene("an approval answered and then a reply within moments: the drawer stays for the reply (#412)", async (open) => {
+  const quiet = state();
+  quiet.agents = quiet.agents.map((a) => a.name === "kimi-r" ? { ...a, mark: "parked" } : a);
+  const page = await open(quiet);
+  await chip(page, "Smoke tests").waitFor();
+  await page.locator(".team-ask-answer").click();
+  await inDrawer(page, "Review release PR");
+  // Approved, and before the drawer's close is due a reply comes in.
+  await emitAgents(page, `(a) => a.name === "codex-r" ? { ...a, status: "running", status_since: Math.floor(Date.now() / 1000), waiting_for: null } : a`);
+  await page.waitForTimeout(300);
+  await emitAgents(page, `(a) => a.name === "codex-r" ? { ...a, status: "needs_reply", status_since: Math.floor(Date.now() / 1000) + 1, last_message: "Published the dry run. Tag it now?" } : a`);
+  // Read, and well past the close delay: still open for the answer.
+  await page.waitForTimeout(4500);
+  expect(await drawerShows(page)).toBe("Review release PR");
+  await emitAgents(page, `(a) => a.name === "codex-r" ? { ...a, status: "running", status_since: Math.floor(Date.now() / 1000) + 2, last_message: null } : a`);
   await expect.poll(() => drawerShows(page), { timeout: 8000 }).toBe(null);
 });
 
