@@ -83,6 +83,8 @@ export const botList = () => invoke<ResidentBot[]>("bot_list");
 export const botJoin = (id: BotId) => invoke<ResidentBot[]>("bot_join", { id });
 export const botLeave = (id: BotId) => invoke<ResidentBot[]>("bot_leave", { id });
 export const botSave = (id: BotId, profile: BotProfile) => invoke<ResidentBot[]>("bot_save", { id, profile });
+/** A new name alone; its role and look stay as saved (`Bots::rename`). */
+export const botRename = (id: BotId, name: string) => invoke<ResidentBot[]>("bot_rename", { id, name });
 export const botOpen = (id: BotId, kind: string, pick: PickArgs) => starting<Changed>(kind, "bot_open", { id, kind, ...pick });
 
 export const pmDir = () => invoke<string>("pm_dir");

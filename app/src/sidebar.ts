@@ -88,6 +88,8 @@ export interface SidebarActions {
   /** Off 我的 Bot; its folder and conversation stay for when it is added back. */
   leaveBot(id: BotId): Promise<readonly ResidentBot[]>;
   saveBot(id: BotId, profile: BotProfile): Promise<readonly ResidentBot[]>;
+  /** A new name alone, from the bot's row; its role and look stay as saved. */
+  renameBot(id: BotId, name: string): Promise<readonly ResidentBot[]>;
   openBot(bot: ResidentBot, anchor: HTMLElement): void;
 }
 
@@ -1049,8 +1051,8 @@ export class Sidebar {
     this.render();
   }
 
-  /** Rename a bot in its row, as a conversation's row is renamed (`editInPlace`): saved with its purpose and
-   *  appearance as they are, under the editor's name rule. The row shows the new name at once; a failed save puts
+  /** Rename a bot in its row, as a conversation's row is renamed (`editInPlace`): the name alone is saved (its role
+   *  and look stay as saved, `Bots::rename`), under the editor's name rule. The row shows the new name at once; a failed save puts
    *  the old one back and says why. The row is a button, which may not hold an input, so a look-alike of it holds
    *  the input while it is edited. */
   private renameBot(bot: ResidentBot, row: HTMLButtonElement, name: HTMLElement): void {
@@ -1066,7 +1068,7 @@ export class Sidebar {
       const invalid = botNameError(next);
       if (invalid) return reportError(invalid);
       name.textContent = next;
-      void this.saveBotProfile(bot.id, { name: next, purpose: bot.purpose, appearance: bot.appearance })
+      void this.saveBot(bot.id, () => this.actions.renameBot(bot.id, next))
         .catch((reason) => {
           name.textContent = bot.name;
           reportError(reason);
@@ -1074,11 +1076,12 @@ export class Sidebar {
     }, ["click", "dblclick", "contextmenu", "keydown", "keyup"]);
   }
 
-  /** Saves a bot's profile and shows what was saved. Its own task, while still named as the bot was, takes the new
-   *  name too (where a task's name shows: search, Since you looked); a name the person gave the task stays. */
-  private async saveBotProfile(id: BotId, profile: BotProfile, saved?: () => void): Promise<readonly ResidentBot[]> {
+  /** Saves a change to a bot (`write`) and shows what was saved. Its own task, while still named as the bot was,
+   *  takes the new name too (where a task's name shows: search, Since you looked); a name the person gave the task
+   *  stays. */
+  private async saveBot(id: BotId, write: () => Promise<readonly ResidentBot[]>, saved?: () => void): Promise<readonly ResidentBot[]> {
     const before = this.bots.find((bot) => bot.id === id);
-    const bots = await this.actions.saveBot(id, profile);
+    const bots = await write();
     saved?.();
     this.setBots(bots);
     const after = bots.find((bot) => bot.id === id);
@@ -1187,7 +1190,7 @@ export class Sidebar {
         return bots;
       },
       save: async (id, profile) => {
-        return this.saveBotProfile(id, profile, () => localStorage.setItem(HEADER_CAT_KEY, id));
+        return this.saveBot(id, () => this.actions.saveBot(id, profile), () => localStorage.setItem(HEADER_CAT_KEY, id));
       },
       chat: (id, anchor) => {
         const bot = this.bots.find((candidate) => candidate.id === id && candidate.joined);

@@ -707,6 +707,12 @@ pub fn resumable_later(record: &Agent) -> bool {
         && crate::agents_spec::of_kind(record.kind).is_some_and(|spec| !spec.resume_by_id.is_empty())
 }
 
+/// Whether Restart can bring back `record`'s very conversation: resumable by its saved id (`resumable_later`), and a
+/// relaunch would open that id (`Agent::launch_intent`), not start fresh as it does for one never given a turn.
+pub fn restartable(record: &Agent) -> bool {
+    resumable_later(record) && matches!(record.launch_intent(false), agent::LaunchIntent::ResumeById(_))
+}
+
 /// The conversations on screen in the app right now (the shown tab of every pane, the focused one included), as
 /// the page reports them on every tab, split and focus change (`set_on_screen`). A close stops if its conversation
 /// is among them at any step (#285).
@@ -1046,8 +1052,8 @@ pub fn close_idle(seen: &Seen, check: &dyn Fn(&Agent) -> Res<()>) -> Res<()> {
 const CLOSE_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// Restart, from a conversation's menu: ends its agent and starts it again in the same pane, resuming the same saved
-/// conversation, so it runs the agent CLI and Shifu hooks installed now (an update). Only for one its agent type
-/// resumes by its saved id (`resumable_later`): anything else could come back as another conversation, so it is
+/// conversation, so it runs the agent CLI and Shifu hooks installed now (an update). Only for one a relaunch reopens
+/// by its saved id (`restartable`): anything else could come back as another conversation or a blank one, so it is
 /// refused before anything is signalled. One already ended is resumed as it is.
 ///
 /// Unlike `close_idle` this is the person's own word on this very conversation, given now: it goes ahead whether it is
@@ -1065,7 +1071,7 @@ pub fn restart_conversation(cfg: &Config, name: &str) -> Res<()> {
     let tmux = Tmux::from_env();
     let _starting = tmux.start_lock()?;
     let record = agent::load(name)?.ok_or_else(|| format!("no agent named {name}"))?;
-    if !resumable_later(&record) {
+    if !restartable(&record) {
         return Err(not_restartable(name));
     }
     if record.effective_status(&tmux.known_panes()?) != Status::Exited {
@@ -1098,7 +1104,7 @@ fn end_own_agent(tmux: &Tmux, record: &Agent) -> Res<()> {
                 break;
             }
             let now = agent::load(name)?.ok_or_else(|| format!("no agent named {name}"))?;
-            if !resumable_later(&now) {
+            if !restartable(&now) {
                 return Err(not_restartable(name));
             }
             if now.pane_id.as_deref() != Some(pane.as_str()) || !target.current(tmux, &pane) {

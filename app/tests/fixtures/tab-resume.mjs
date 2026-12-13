@@ -80,9 +80,9 @@ async function start(browser, server, state) {
           return null;
         }
         case "bot_list": return copy(state.bots ?? []);
-        case "bot_save": {
+        case "bot_rename": {
           if (state.botSaveFails) throw state.botSaveFails;
-          Object.assign(state.bots.find((b) => b.id === args.id), copy(args.profile));
+          state.bots.find((b) => b.id === args.id).name = args.name.trim();
           return copy(state.bots);
         }
         case "agent_launch_failure": return state.launchFailure ?? null;
@@ -458,8 +458,8 @@ const restarts = (page) => page.evaluate("(window.__calls.agent_restart ?? []).m
 /** The open right-click menu's item labelled `label` (its first line). */
 const menuItem = (page, label) => page.locator(".ctx-menu .popup-item", { has: page.locator(`span:text-is("${label}")`) });
 const menuLabels = (page) => page.evaluate("[...document.querySelectorAll('.ctx-menu .popup-item > span:first-child')].map((s) => s.textContent)");
-/** A running conversation its saved id brings back (`resumable`), and one with no id saved. */
-const restartable = (name, title, status = "running") => ({ ...agentView(name, title), status, session_id: "saved-" + name, resumable: true });
+/** A running conversation its saved id brings back (`restartable`). */
+const restartable = (name, title, status = "running") => ({ ...agentView(name, title), status, session_id: "saved-" + name, restartable: true });
 
 scene("Restart on a working conversation's tab takes two clicks and asks once; nothing starts it again meanwhile", async (open) => {
   const page = await open({ file: { current: "o", tasks: [task("o", "Orig", 1, ["live", "plain"])] },
@@ -501,7 +501,7 @@ scene("Restart on a working conversation's tab takes two clicks and asks once; n
 
 scene("Restart on a waiting conversation is one click; none is offered without a saved id or once it has exited", async (open) => {
   const page = await open({ file: { current: "o", tasks: [task("o", "Orig", 1, ["live", "plain", "gone"])] },
-    agents: [restartable("live", "Live work", "needs_reply"), agentView("plain", "Plain work"), { ...agentView("gone", "Gone work", true), session_id: "s", resumable: true }] });
+    agents: [restartable("live", "Live work", "needs_reply"), agentView("plain", "Plain work"), { ...agentView("gone", "Gone work", true), session_id: "s", restartable: true }] });
   for (const title of ["Plain work", "Gone work"]) {
     await tab(page, title).click({ button: "right" });
     expect(await menuLabels(page), title).not.toContain("Restart");
@@ -528,7 +528,7 @@ scene("a Restart that fails says why and can be asked again", async (open) => {
 const kumquat = { id: "tabby", name: "Kumquat", purpose: "Sorts your to-dos", dir: "/h/bots/tabby", joined: true,
   appearance: { coat: "orange", ears: "pointed", tail: "long", eyes: "green" } };
 const botRow = (page) => page.locator(".resident-bots .resident-row");
-const botSaves = (page) => page.evaluate("window.__calls.bot_save ?? []");
+const botSaves = (page) => page.evaluate("[...(window.__calls.bot_save ?? []), ...(window.__calls.bot_rename ?? [])]");
 
 scene("a bot is renamed in its row: Esc cancels, Enter saves the name alone, a failed save shows the old name and why", async (open) => {
   const page = await open({ ...pair(), bots: [kumquat] });
@@ -548,8 +548,8 @@ scene("a bot is renamed in its row: Esc cancels, Enter saves the name alone, a f
   expect(await botSaves(page)).toEqual([]);
   expect(await botRow(page).textContent()).toBe("Kumquat");
   await rename("  Snowball ", "Enter");
-  await expect.poll(() => botSaves(page), { timeout: 5000 }).toEqual([{ id: "tabby",
-    profile: { name: "Snowball", purpose: "Sorts your to-dos", appearance: kumquat.appearance } }]);
+  // The name alone: its role and look are the backend's to keep as saved.
+  await expect.poll(() => botSaves(page), { timeout: 5000 }).toEqual([{ id: "tabby", name: "Snowball" }]);
   await expect.poll(() => botRow(page).textContent(), { timeout: 5000 }).toBe("Snowball");
   // Over 24 characters: refused before saving, as the editor does.
   await rename("A".repeat(25), "Enter");
@@ -560,4 +560,18 @@ scene("a bot is renamed in its row: Esc cancels, Enter saves the name alone, a f
   await rename("Pumpkin", "Enter");
   await expect.poll(() => errorShown(page, "disk full"), { timeout: 5000 }).toBe(true);
   await expect.poll(() => botRow(page).textContent(), { timeout: 5000 }).toBe("Snowball");
+});
+
+scene("a Restart clicked once on a conversation that started working while its menu was open asks first", async (open) => {
+  const page = await open({ file: { current: "o", tasks: [task("o", "Orig", 1, ["live", "plain"])] },
+    agents: [restartable("live", "Live work", "idle"), agentView("plain", "Plain work")] });
+  await tab(page, "Live work").click({ button: "right" });
+  await page.evaluate(() => { Object.assign(window.__state.agents[0], { status: "running" }); return window.__push(); });
+  await expect.poll(() => page.evaluate("window.__state.agents[0].status"), { timeout: 5000 }).toBe("running");
+  await settle(page, 200);
+  await menuItem(page, "Restart").click();
+  await settle(page, 100);
+  expect(await restarts(page)).toEqual([]);
+  await menuItem(page, "Confirm Restart").click();
+  await expect.poll(() => restarts(page), { timeout: 5000 }).toEqual(["live"]);
 });

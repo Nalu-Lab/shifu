@@ -414,6 +414,12 @@ async fn bot_save(app: AppHandle, id: String, profile: bots::Profile) -> Result<
     with_state(app, move |cfg, _, bots| bots.save(cfg, &id, profile)).await
 }
 
+/// A bot's new name from its row's Rename; its role and look stay as saved (`Bots::rename`).
+#[tauri::command]
+async fn bot_rename(app: AppHandle, id: String, name: String) -> Result<Vec<bots::ResidentBot>, String> {
+    with_state(app, move |cfg, _, bots| bots.rename(cfg, &id, &name)).await
+}
+
 #[tauri::command]
 async fn bot_open(app: AppHandle, id: String, kind: String, model: Option<String>, effort: Option<String>) -> Result<Changed, String> {
     off_main(move || {
@@ -1117,6 +1123,7 @@ fn main() {
             bot_join,
             bot_leave,
             bot_save,
+            bot_rename,
             bot_open,
             pm_dir,
             roles_get,

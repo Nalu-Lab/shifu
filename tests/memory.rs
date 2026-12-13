@@ -459,7 +459,8 @@ fn sleep_marks_it_asleep_and_spares_one_serving_a_port() {
 
 /// Restart from a conversation's menu: its own agent is ended, working or on screen, and started again in the same
 /// pane on the same saved conversation; the record keeps its id, name and label. Refused, with nothing signalled, for
-/// one its saved id cannot bring back and for a pane that is not positively its own. The agent CLIs here are scripts
+/// one its saved id cannot bring back (none saved, or never given a turn) and for a pane that is not positively its
+/// own. The agent CLIs here are scripts
 /// that note how they were started and then run the sleeper, so the restarted agent is one a later Restart can end.
 #[test]
 fn restart_ends_its_own_agent_and_resumes_the_same_conversation() {
@@ -495,6 +496,15 @@ fn restart_ends_its_own_agent_and_resumes_the_same_conversation() {
     assert!(refused.contains("no saved conversation") || refused.contains("没有存下"), "{refused}");
     assert!(alive(unsaved_pid));
     assert_eq!(agent::load(&unsaved.name).unwrap().unwrap(), unsaved, "not even rewritten");
+
+    // An id from its startup alone, never given a turn: a relaunch would start blank, so it is refused too.
+    let (untouched, untouched_pid) = conversation(&socket, &home, "codex-untouched", Status::Idle, Some("startup-only"));
+    agent::save(&Agent { kind: Kind::Codex, command: "codex".into(), prompted: Some(false), ..untouched }).unwrap();
+    let untouched = agent::load("codex-untouched").unwrap().unwrap();
+    assert!(!app_session::restartable(&untouched));
+    assert!(restart(&untouched.name).is_err());
+    assert!(alive(untouched_pid));
+    assert_eq!(agent::load(&untouched.name).unwrap().unwrap(), untouched, "not even rewritten");
 
     // A record naming a pane that is not positively its own (the server's first pane): nothing is signalled.
     let keep = tmux(&socket, &["display-message", "-p", "-t", "=keep:", "#{pane_id}"]);
@@ -543,7 +553,7 @@ fn restart_ends_its_own_agent_and_resumes_the_same_conversation() {
     restart(&stubborn.name).unwrap();
     wait_for("it was not resumed", || starts("claude-stubborn").lines().count() == 2);
     // SAFETY: pids this test started.
-    unsafe { libc::kill(unsaved_pid, libc::SIGKILL) };
+    unsafe { libc::kill(unsaved_pid, libc::SIGKILL); libc::kill(untouched_pid, libc::SIGKILL) };
 }
 
 /// Closes `a` as last read, with nothing more for the app to check.

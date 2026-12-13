@@ -66,17 +66,22 @@ function endItems(agent: AgentView, putAway: (() => void) | undefined, end: () =
 }
 
 /** Restart: ends the agent's process and starts it again on the same conversation, so it runs what an update
- *  installed. Only for a running conversation its saved id brings back (`resumable`); an exited or asleep one has
+ *  installed. Only for a running conversation its saved id brings back (`restartable`); an exited or asleep one has
  *  Resume instead (a click on it). A working one takes two clicks, as End does. */
 export function restartItem(agent: AgentView | undefined): MenuItem[] {
-  if (!agent || agent.exited || !agent.resumable) return [];
-  const label = tr("重启", "Restart");
+  if (!agent || agent.exited || !agent.restartable) return [];
+  const name = agent.name;
   const hint = tr("结束进程后接回同一个对话；输入框里没发出的字会丢失", "Brings back the same conversation; unsent text in its input box is lost");
-  const run = () => restartConversation(agent.name);
-  const working = agent.status === "running" || agent.status === "needs_approval";
-  return [working
-    ? { label, hint: tr("它还在干活", "Still working"), confirmLabel: tr("确认重启", "Confirm Restart"), confirmHint: hint, run }
-    : { label, hint, run }];
+  const working = (a: AgentView | undefined) => a?.status === "running" || a?.status === "needs_approval";
+  return [{
+    label: tr("重启", "Restart"),
+    hint: working(agent) ? tr("它还在干活", "Still working") : hint,
+    confirmLabel: tr("确认重启", "Confirm Restart"),
+    confirmHint: hint,
+    // Looked at again on the click: one that started work while the menu was open asks first too.
+    confirmNow: () => working(findAgent(name) ?? agent),
+    run: () => restartConversation(name),
+  }];
 }
 
 function putAwayItem(run: () => void): MenuItem {

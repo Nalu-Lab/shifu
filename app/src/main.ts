@@ -20,6 +20,7 @@ import {
   botJoin,
   botLeave,
   botOpen,
+  botRename,
   botSave,
   type ResidentBot,
   goalsGet,
@@ -698,6 +699,7 @@ async function main() {
     joinBot: botJoin,
     leaveBot: botLeave,
     saveBot: botSave,
+    renameBot: botRename,
     openBot: (bot, anchor) => void openBot(bot, anchor).catch(reportError),
   });
   try {

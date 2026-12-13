@@ -33,7 +33,7 @@ import { relaunchAllowed, restartConversation, setRelaunch } from "./launchfailu
 
 const view = (name: string, over: Partial<AgentView> = {}): AgentView => ({
   name, kind: "codex", cwd: "/w", dir_name: "w", branch: null, title: null, status: "needs_reply", status_since: 1,
-  last_message: null, exited: false, session_id: "saved", resumable: true, ...over,
+  last_message: null, exited: false, session_id: "saved", restartable: true, ...over,
 });
 const hooks = { rename: () => undefined, end: () => undefined };
 const labels = (name: string) => agentMenuItems(name, hooks).map((item) => item.label);
@@ -56,23 +56,37 @@ describe("Restart on a conversation's menu", () => {
 
   it("is left out where it could lose the conversation, and where Resume already covers it", () => {
     agents = [
-      view("no-id", { resumable: false, session_id: null }),
+      view("no-id", { restartable: false, session_id: null }),
       view("older-shifu"),
       view("exited", { exited: true, status: "exited" }),
       view("asleep", { exited: true, status: "exited", asleep: true }),
     ];
-    delete agents[1].resumable;
+    delete agents[1].restartable;
     for (const name of ["no-id", "older-shifu", "exited", "asleep"]) expect(labels(name), name).not.toContain("重启");
     expect(restartItem(undefined)).toEqual([]);
   });
 
   it("takes two clicks while the conversation works, one when it waits", () => {
     for (const status of ["running", "needs_approval"] as const) {
-      const [item] = restartItem(view("busy", { status }));
+      agents = [view("busy", { status })];
+      const [item] = restartItem(agents[0]);
       expect(item.hint).toBe("它还在干活");
       expect(item.confirmLabel).toBe("确认重启");
+      expect(item.confirmNow?.()).toBe(true);
     }
-    for (const status of ["needs_reply", "idle", "starting"] as const) expect(restartItem(view("calm", { status }))[0].confirmLabel).toBeUndefined();
+    for (const status of ["needs_reply", "idle", "starting"] as const) {
+      agents = [view("calm", { status })];
+      const [item] = restartItem(agents[0]);
+      expect(item.hint).not.toBe("它还在干活");
+      expect(item.confirmNow?.()).toBe(false);
+    }
+  });
+
+  it("asks for the confirmation after all when it started working while the menu was open", () => {
+    agents = [view("calm", { status: "idle" })];
+    const [item] = restartItem(agents[0]);
+    agents = [view("calm", { status: "running" })];
+    expect(item.confirmNow?.()).toBe(true);
   });
 
   it("asks the backend for a restart of that conversation", async () => {
@@ -84,9 +98,9 @@ describe("Restart on a conversation's menu", () => {
 });
 
 describe("the start guard Restart shares with Resume and Retry", () => {
-  it("lets Restart through only for a running, resumable conversation, and Resume or Retry only for an exited one", () => {
+  it("lets Restart through only for a running, restartable conversation, and Resume or Retry only for an exited one", () => {
     expect(relaunchAllowed(view("a"), "restart")).toBe(true);
-    expect(relaunchAllowed(view("a", { resumable: false }), "restart")).toBe(false);
+    expect(relaunchAllowed(view("a", { restartable: false }), "restart")).toBe(false);
     expect(relaunchAllowed(view("a", { exited: true }), "restart")).toBe(false);
     expect(relaunchAllowed(view("a"), "resume")).toBe(false);
     expect(relaunchAllowed(view("a", { exited: true }), "resume")).toBe(true);

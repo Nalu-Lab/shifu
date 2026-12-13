@@ -22,10 +22,10 @@ export const setRelaunch = (next: Relaunch) => {
   relaunch = next;
 };
 /** Whether `action` may be asked for `agent` now: Resume and Retry for one whose process is gone, Restart for a
- *  running one that its saved id brings back (`AgentView.resumable`). */
-export function relaunchAllowed(agent: Pick<AgentView, "exited" | "resumable"> | undefined, action: RelaunchAction): boolean {
+ *  running one that its saved id brings back (`AgentView.restartable`). */
+export function relaunchAllowed(agent: Pick<AgentView, "exited" | "restartable"> | undefined, action: RelaunchAction): boolean {
   if (!agent) return false;
-  return action === "restart" ? !agent.exited && agent.resumable === true : agent.exited;
+  return action === "restart" ? !agent.exited && agent.restartable === true : agent.exited;
 }
 /** Restart from a conversation's menu (tab.ts), through the same guarded start as Resume and Retry. */
 export const restartConversation = (name: string) => relaunch.run(name, "restart");
