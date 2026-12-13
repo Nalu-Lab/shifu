@@ -234,7 +234,7 @@ scene("keys scroll the list as the person's own scrolling; keys typed into a tas
   expect(await scrollTop(page)).toBe(moved);
 });
 
-scene("a change while a task is being dragged in the list does not scroll it under the pointer", async (open) => {
+scene("a change while a task is being dragged in the list, even held still, does not scroll it under the pointer", async (open) => {
   const page = await open({ current: "t20" });
   await expect.poll(() => inView(page, "t20"), { timeout: 5000 }).toBe(true);
   await page.waitForTimeout(300);
@@ -242,6 +242,8 @@ scene("a change while a task is being dragged in the list does not scroll it und
   await page.mouse.move(handle.x + handle.width / 2, handle.y + handle.height / 2);
   await page.mouse.down();
   await page.mouse.move(handle.x + handle.width / 2, handle.y + 40, { steps: 5 });
+  // Held still for longer than the quiet after scrolling: still the person's.
+  await page.waitForTimeout(2300);
   await emit(page, "notify-jump", { agent: "a0" });
   await expect.poll(() => page.locator('.task[data-task-id="t0"] .row-task').getAttribute("class")).toContain("active");
   await page.waitForTimeout(600);

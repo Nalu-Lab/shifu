@@ -41,19 +41,26 @@ export class CurrentRowReveal {
     const mine = () => { this.userScrolledAt = performance.now(); };
     scroller.addEventListener("wheel", mine, { passive: true });
     scroller.addEventListener("touchmove", mine, { passive: true });
-    // A drag of the scroll bar itself, from the press until a moment after the release.
-    scroller.addEventListener("pointerdown", (e) => {
-      if (e.target !== scroller) return;
+    /** The person holds the list (a drag): nothing moves it until a moment after the release. */
+    let holding = false;
+    const hold = () => {
       this.userScrolledAt = Infinity;
+      if (holding) return;
+      holding = true;
       const release = () => {
+        holding = false;
         mine();
         for (const type of RELEASES) window.removeEventListener(type, release);
       };
       // A window that loses focus mid-drag may never see the release.
       for (const type of RELEASES) window.addEventListener(type, release);
-    });
-    // Dragging in the list (a task or folder being reordered scrolls it at the edges, a conversation moved to a task).
-    scroller.addEventListener("pointermove", (e) => { if (e.buttons) mine(); }, { passive: true });
+    };
+    // A drag of the scroll bar itself, from the press.
+    scroller.addEventListener("pointerdown", (e) => { if (e.target === scroller) hold(); });
+    // A drag in the list, from its first move: a task or folder being reordered scrolls the list at its edges, even
+    // while the pointer is held still there.
+    scroller.addEventListener("pointermove", (e) => { if (e.buttons) hold(); }, { passive: true });
+    // A conversation dragged to a task (the browser's own drag, which ends in a drop or dragend).
     scroller.addEventListener("dragover", mine, { passive: true });
     // The scrolling keys, unless a control in the list took the key (the reorder handle's arrows) or they are typed
     // into a text field (a task name being edited).
