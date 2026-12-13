@@ -190,6 +190,8 @@ export const dropSave = (name: string, bytes: ArrayBuffer) =>
 export const agentResume = (name: string) => relaunching(name, "agent_resume");
 /** Starts an agent that ended at its launch again, fresh (see `retry_agent`). */
 export const agentRetry = (name: string) => relaunching(name, "agent_retry");
+/** Ends a running conversation's agent and resumes the same conversation in its pane (`restart_conversation`). */
+export const agentRestart = (name: string) => relaunching(name, "agent_restart");
 
 /** Why an agent ended right after it started (src/launch_failure.rs). */
 export interface LaunchFailure {

@@ -50,6 +50,9 @@ pub struct AgentView {
     /// Ended because Shifu put it to sleep to free memory (#361); opening it or a message wakes it.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub asleep: bool,
+    /// Its agent type resumes it by its saved id (`app_session::resumable_later`): Restart is offered for it.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub resumable: bool,
     pub progress: Option<shifu::supervision::Progress>,
     pub progress_error: Option<String>,
     /// Messages from other conversations queued for it for over a minute (`HeldMessages`).
@@ -129,6 +132,7 @@ pub fn build_view(
         rev: agent.rev,
         exited: status == Status::Exited,
         asleep: agent.asleep && status == Status::Exited,
+        resumable: shifu::app_session::resumable_later(agent),
         held: None,
     }
 }

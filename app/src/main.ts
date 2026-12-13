@@ -15,8 +15,6 @@ import { EndNotices } from "./endnotices";
 import { getClis, onClisChange, pickArgs, pickFor, refreshClis, refreshModels, setClis, specOf, usableKind } from "./models";
 import {
   agentKill,
-  agentResume,
-  agentRetry,
   agentsList,
   botList,
   botJoin,
@@ -90,7 +88,7 @@ import { closeNewPopover, currentDefaultKind, setDefaultKind, showAddAgentPopove
 import { WELCOME_GUIDE, shouldShowGuide, showGuide } from "./onboarding";
 import { type TeamPlan, showLeadCard, showTeamIntro, teamIntroAtStart } from "./teamintro";
 import { ensurePermissionsChosen } from "./permissions";
-import { setRelaunch, showRelaunchBusy } from "./launchfailure";
+import { type RelaunchAction, relaunchAllowed, relaunchCommand, setRelaunch, showRelaunchBusy } from "./launchfailure";
 import { endSetupWait, setSetupTabOpener, setupReady, showSetupChecklist } from "./setupcheck";
 import { startPtyBus } from "./ptybus";
 import { beginNav, coalescingSync, isLatestNav, latestWriter } from "./nav";
@@ -280,18 +278,19 @@ async function main() {
     dismissWaitingFor(name);
     resumeExited(name);
   };
-  /** Conversations whose resume or retry was asked for and is not answered yet. */
+  /** Conversations whose resume, retry or restart was asked for and is not answered yet. */
   const relaunching = new Set<string>();
   /** Starts the process of a conversation whose process is gone, when the user chose it: its row in the sidebar, its
-   *  tab (#348), or its banner's Resume or Retry. Asked once: another start of it while one is on its way would be
-   *  refused by the backend ("still running"), or launch it twice when the first dies at once, so the list is read
-   *  again before the next one may be asked. One that fails is reported and left as it is, until the user chooses
-   *  it again. */
-  const relaunch = (name: string, action: "resume" | "retry") => {
-    if (!findAgent(name)?.exited || relaunching.has(name)) return;
+   *  tab (#348), or its banner's Resume or Retry; or restarts a running one from its menu (Restart). Asked once:
+   *  another start of it while one is on its way would be refused by the backend ("still running"), or launch it
+   *  twice when the first dies at once, so the list is read again before the next one may be asked. A Restart holds
+   *  the same place: while its process is ended and started again, the row's click, the banner and a wake for a held
+   *  message ask for nothing. One that fails is reported and left as it is, until the user chooses it again. */
+  const relaunch = (name: string, action: RelaunchAction) => {
+    if (relaunching.has(name) || !relaunchAllowed(findAgent(name), action)) return;
     relaunching.add(name);
     showRelaunchBusy();
-    void (action === "retry" ? agentRetry(name) : agentResume(name))
+    void relaunchCommand(action)(name)
       // It started: a list that cannot be read now is that read's failure, not the start's.
       .then(() => syncAgents().catch(reportError), reportError)
       .finally(() => {

@@ -42,6 +42,9 @@ export interface AgentView {
   exited: boolean;
   /** Ended because Shifu put it to sleep to free memory (#361); opening it or a message wakes it. */
   asleep?: boolean;
+  /** Its agent type resumes it by its saved id (`app_session::resumable_later`): Restart can bring back the same
+   *  conversation. Absent when it cannot. */
+  resumable?: boolean;
   progress?: {
     run_id: string;
     batch: string | null;

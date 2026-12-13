@@ -51,6 +51,13 @@ function button(text: string, className = "btn"): HTMLButtonElement {
 
 /** Choose what is on 我的 Bot: join or remove a companion or role, or edit a cat while keeping its conversation.
  *  `adding` opens on 添加 Bot. */
+/** Why `name` cannot be a bot's name (1–24 characters once trimmed, as `bots.rs` checks), or "" when it can. The
+ *  editor here and the rename on a bot's sidebar row both use it. */
+export function botNameError(name: string): string {
+  const trimmed = name.trim();
+  return trimmed.length === 0 || [...trimmed].length > 24 ? tr("名字需要 1–24 个字", "Name must be 1–24 characters") : "";
+}
+
 export function showBotPicker(anchor: HTMLElement, bots: readonly ResidentBot[], builtIn: readonly PickerRole[],
   actions: BotPickerActions, adding = false): void {
   const pop = document.createElement("div");
@@ -233,7 +240,7 @@ export function showBotPicker(anchor: HTMLElement, bots: readonly ResidentBot[],
     form.addEventListener("submit", async (event) => {
       event.preventDefault();
       if (busy) return;
-      name.setCustomValidity(name.value.trim().length === 0 || [...name.value.trim()].length > 24 ? tr("名字需要 1–24 个字", "Name must be 1–24 characters") : "");
+      name.setCustomValidity(botNameError(name.value));
       purpose.setCustomValidity(purpose.value.trim().length === 0 || [...purpose.value.trim()].length > 160 ? tr("职责需要 1–160 个字", "Role must be 1–160 characters") : "");
       if (!form.reportValidity()) return;
       current.profile.name = name.value.trim();

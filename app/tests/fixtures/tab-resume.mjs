@@ -38,7 +38,7 @@ const tabsLayout = (names, active = names[names.length - 1]) => JSON.stringify({
 });
 const allTabs = (state) => Object.fromEntries((state.file?.tasks ?? []).filter((t) => (t.agents ?? []).length > 1).map((t) => [t.id, tabsLayout(t.agents)]));
 
-/** Loads main.ts with a backend that keeps `state` like the native one: tasks, agents, saved layouts. A resume
+/** Loads main.ts with a backend that keeps `state` like the native one: tasks, agents, saved layouts, bots. A resume
  *  starts the conversation's process (it is no longer exited), or fails while `state.resumeFails`; one asked for a
  *  conversation that is running is refused, as the native one does. `__hold("agent_resume")` makes later resumes
  *  wait until `__unhold`; `__parked` counts the ones waiting. */
@@ -72,6 +72,19 @@ async function start(browser, server, state) {
           Object.assign(agent, { exited: false, status: "running", status_since: agent.status_since + 1 });
           return null;
         }
+        case "agent_restart": {
+          const agent = state.agents.find((a) => a.name === args.name);
+          if (!agent) throw "no agent named " + args.name;
+          if (state.restartFails) throw "could not restart " + args.name;
+          Object.assign(agent, { exited: false, status: "idle", status_since: agent.status_since + 1 });
+          return null;
+        }
+        case "bot_list": return copy(state.bots ?? []);
+        case "bot_save": {
+          if (state.botSaveFails) throw state.botSaveFails;
+          Object.assign(state.bots.find((b) => b.id === args.id), copy(args.profile));
+          return copy(state.bots);
+        }
         case "agent_launch_failure": return state.launchFailure ?? null;
         case "task_delete": {
           const gone = state.file.tasks.find((t) => t.id === args.id);
@@ -99,7 +112,7 @@ async function start(browser, server, state) {
         case "limits_get": return { antigravity: { groups: [], updated_at: 0, error: null } };
         case "goals_get": return { files: [], agents: {} };
         case "task_goals_get": return {};
-        case "search_conversations": case "bot_list": case "models_list": return [];
+        case "search_conversations": case "models_list": return [];
         // The memory meter reads warn from this every few seconds: an answer with nothing to warn about.
         case "resources_get": return { agents: [], shifu: { app: 0, web: 0, tmux: 0, cpu: 0 }, strays: [], host_total: 16e9, host_used_percent: 40, pressure: 1, swap_used: 0, swap_total: 0, warn: false };
         default: return null;
@@ -111,6 +124,9 @@ async function start(browser, server, state) {
       if (held[cmd]) await new Promise((go) => held[cmd].push(go));
       return work(cmd, args);
     }, { shouldMockEvents: true });
+    // The backend's own push of the agent list, as its watcher sends one when a record changes.
+    const { emit } = await import("/node_modules/@tauri-apps/api/event.js");
+    window.__push = () => emit("agents", listed());
     await import("/src/main.ts");
   })()`);
   await page.locator(".sidebar .new-task").waitFor({ timeout: 5000 });
@@ -435,4 +451,113 @@ scene("a middle click or a Control-click on an exited conversation's tab asks fo
   // A plain click on the same spot still does.
   await tab(page, "Gone work").evaluate((el) => el.dispatchEvent(new MouseEvent("click", { bubbles: true, cancelable: true, button: 0 })));
   await expect.poll(() => resumes(page), { timeout: 5000 }).toEqual(["gone"]);
+});
+
+/** Every restart asked for, in order. */
+const restarts = (page) => page.evaluate("(window.__calls.agent_restart ?? []).map((a) => a.name)");
+/** The open right-click menu's item labelled `label` (its first line). */
+const menuItem = (page, label) => page.locator(".ctx-menu .popup-item", { has: page.locator(`span:text-is("${label}")`) });
+const menuLabels = (page) => page.evaluate("[...document.querySelectorAll('.ctx-menu .popup-item > span:first-child')].map((s) => s.textContent)");
+/** A running conversation its saved id brings back (`resumable`), and one with no id saved. */
+const restartable = (name, title, status = "running") => ({ ...agentView(name, title), status, session_id: "saved-" + name, resumable: true });
+
+scene("Restart on a working conversation's tab takes two clicks and asks once; nothing starts it again meanwhile", async (open) => {
+  const page = await open({ file: { current: "o", tasks: [task("o", "Orig", 1, ["live", "plain"])] },
+    agents: [restartable("live", "Live work"), agentView("plain", "Plain work")] });
+  await tab(page, "Live work").click();
+  await frontIs(page, "Live work");
+  await page.evaluate(() => window.__hold("agent_restart"));
+  await tab(page, "Live work").click({ button: "right" });
+  expect(await menuLabels(page)).toContain("Restart");
+  const restart = menuItem(page, "Restart");
+  expect(await restart.textContent()).toContain("Still working");
+  await restart.click();
+  expect(await menuItem(page, "Confirm Restart").textContent()).toContain("unsent text in its input box is lost");
+  await settle(page, 100);
+  expect(await restarts(page)).toEqual([]);
+  await menuItem(page, "Confirm Restart").click();
+  await parked(page, "agent_restart", 1);
+  // While it is ended and started again the list says exited for a moment: neither a click on its tab or row, nor
+  // another Restart from the row, asks for anything.
+  await page.evaluate(() => { Object.assign(window.__state.agents[0], { exited: true, status: "exited" }); return window.__push(); });
+  await expect.poll(() => bannerShown(page), { timeout: 5000 }).toBe(true);
+  await tab(page, "Plain work").click();
+  await tab(page, "Live work").click();
+  await page.locator('.task[data-task-id="o"] .task-disclosure').click();
+  await page.locator('.sidebar [data-agent="live"]:visible').first().click();
+  await page.evaluate(() => { Object.assign(window.__state.agents[0], { exited: false, status: "running" }); return window.__push(); });
+  await page.locator('.sidebar [data-agent="live"]:visible').first().click({ button: "right" });
+  await menuItem(page, "Restart").click();
+  await menuItem(page, "Confirm Restart").click();
+  await settle(page);
+  expect(await restarts(page)).toEqual(["live"]);
+  expect(await starts(page)).toEqual([]);
+  await unhold(page, "agent_restart");
+  await expect.poll(() => bannerShown(page), { timeout: 5000 }).toBe(false);
+  await settle(page);
+  expect(await restarts(page)).toEqual(["live"]);
+  expect(await starts(page)).toEqual([]);
+});
+
+scene("Restart on a waiting conversation is one click; none is offered without a saved id or once it has exited", async (open) => {
+  const page = await open({ file: { current: "o", tasks: [task("o", "Orig", 1, ["live", "plain", "gone"])] },
+    agents: [restartable("live", "Live work", "needs_reply"), agentView("plain", "Plain work"), { ...agentView("gone", "Gone work", true), session_id: "s", resumable: true }] });
+  for (const title of ["Plain work", "Gone work"]) {
+    await tab(page, title).click({ button: "right" });
+    expect(await menuLabels(page), title).not.toContain("Restart");
+    await page.keyboard.press("Escape");
+  }
+  await tab(page, "Live work").click({ button: "right" });
+  expect(await menuItem(page, "Restart").textContent()).toContain("Brings back the same conversation");
+  await menuItem(page, "Restart").click();
+  await expect.poll(() => restarts(page), { timeout: 5000 }).toEqual(["live"]);
+});
+
+scene("a Restart that fails says why and can be asked again", async (open) => {
+  const page = await open({ file: { current: "o", tasks: [task("o", "Orig", 1, ["live", "plain"])] },
+    agents: [restartable("live", "Live work", "idle"), agentView("plain", "Plain work")], restartFails: true });
+  await tab(page, "Live work").click({ button: "right" });
+  await menuItem(page, "Restart").click();
+  await expect.poll(() => errorShown(page, "could not restart live"), { timeout: 5000 }).toBe(true);
+  await page.evaluate(() => { window.__state.restartFails = false; });
+  await tab(page, "Live work").click({ button: "right" });
+  await menuItem(page, "Restart").click();
+  await expect.poll(() => restarts(page), { timeout: 5000 }).toEqual(["live", "live"]);
+});
+
+const kumquat = { id: "tabby", name: "Kumquat", purpose: "Sorts your to-dos", dir: "/h/bots/tabby", joined: true,
+  appearance: { coat: "orange", ears: "pointed", tail: "long", eyes: "green" } };
+const botRow = (page) => page.locator(".resident-bots .resident-row");
+const botSaves = (page) => page.evaluate("window.__calls.bot_save ?? []");
+
+scene("a bot is renamed in its row: Esc cancels, Enter saves the name alone, a failed save shows the old name and why", async (open) => {
+  const page = await open({ ...pair(), bots: [kumquat] });
+  await expect.poll(() => botRow(page).textContent(), { timeout: 5000 }).toBe("Kumquat");
+  const rename = async (text, key) => {
+    await botRow(page).click({ button: "right" });
+    expect((await menuLabels(page))[0]).toBe("Rename");
+    await menuItem(page, "Rename").click();
+    const input = page.locator(".resident-section input.task-edit");
+    expect(await input.inputValue()).toBe(await page.evaluate(() => window.__state.bots[0].name));
+    await input.fill(text);
+    await input.press(key);
+    await expect.poll(() => input.count(), { timeout: 5000 }).toBe(0);
+  };
+  await rename("Snowball", "Escape");
+  await settle(page, 100);
+  expect(await botSaves(page)).toEqual([]);
+  expect(await botRow(page).textContent()).toBe("Kumquat");
+  await rename("  Snowball ", "Enter");
+  await expect.poll(() => botSaves(page), { timeout: 5000 }).toEqual([{ id: "tabby",
+    profile: { name: "Snowball", purpose: "Sorts your to-dos", appearance: kumquat.appearance } }]);
+  await expect.poll(() => botRow(page).textContent(), { timeout: 5000 }).toBe("Snowball");
+  // Over 24 characters: refused before saving, as the editor does.
+  await rename("A".repeat(25), "Enter");
+  await expect.poll(() => errorShown(page, "Name must be 1–24 characters"), { timeout: 5000 }).toBe(true);
+  expect((await botSaves(page)).length).toBe(1);
+  expect(await botRow(page).textContent()).toBe("Snowball");
+  await page.evaluate(() => { window.__state.botSaveFails = "disk full"; });
+  await rename("Pumpkin", "Enter");
+  await expect.poll(() => errorShown(page, "disk full"), { timeout: 5000 }).toBe(true);
+  await expect.poll(() => botRow(page).textContent(), { timeout: 5000 }).toBe("Snowball");
 });

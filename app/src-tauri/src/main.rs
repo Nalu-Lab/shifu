@@ -763,6 +763,14 @@ async fn agent_retry(app: AppHandle, name: String) -> Result<(), String> {
     off_main(move || session::retry_agent(&app.state::<Config>(), &name)).await?
 }
 
+/// Restart from a conversation's menu: ends its agent and resumes the same conversation in its pane
+/// (`app_session::restart_conversation`).
+#[tauri::command]
+async fn agent_restart(app: AppHandle, name: String) -> Result<(), String> {
+    shifu::agent::check_name(&name)?;
+    off_main(move || session::restart_conversation(&app.state::<Config>(), &name)).await?
+}
+
 /// Why `name` ended right after it started; `None` when it did not (or its dead pane is gone).
 #[tauri::command]
 async fn agent_launch_failure(name: String) -> Result<Option<shifu::launch_failure::LaunchFailure>, String> {
@@ -1188,6 +1196,7 @@ fn main() {
             app_name,
             agent_resume,
             agent_retry,
+            agent_restart,
             agent_launch_failure,
             agent_reveal,
             recent_dirs,
