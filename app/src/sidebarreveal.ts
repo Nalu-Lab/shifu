@@ -8,6 +8,7 @@ export const USER_SCROLL_QUIET_MS = 2000;
 const OWN_SCROLL_MS = 1000;
 /** A task made current before its row is drawn (a new task, a list still loading) is looked for this long. */
 const PENDING_MS = 3000;
+const RELEASES = ["pointerup", "pointercancel", "blur"] as const;
 const SCROLL_KEYS = new Set(["ArrowUp", "ArrowDown", "PageUp", "PageDown", "Home", "End", " "]);
 
 interface Span { top: number; bottom: number }
@@ -38,11 +39,10 @@ export class CurrentRowReveal {
       this.userScrolledAt = Infinity;
       const release = () => {
         mine();
-        window.removeEventListener("pointerup", release);
-        window.removeEventListener("pointercancel", release);
+        for (const type of RELEASES) window.removeEventListener(type, release);
       };
-      window.addEventListener("pointerup", release);
-      window.addEventListener("pointercancel", release);
+      // A window that loses focus mid-drag may never see the release.
+      for (const type of RELEASES) window.addEventListener(type, release);
     });
     // The scrolling keys, unless a control in the list took the key (the reorder handle's arrows).
     scroller.addEventListener("keydown", (e) => { if (SCROLL_KEYS.has(e.key) && !e.defaultPrevented) mine(); });
