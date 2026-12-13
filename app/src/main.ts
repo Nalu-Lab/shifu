@@ -287,11 +287,11 @@ async function main() {
    *  twice when the first dies at once, so the list is read again before the next one may be asked. A Restart holds
    *  the same place: while its process is ended and started again, the row's click, the banner and a wake for a held
    *  message ask for nothing. One that fails is reported and left as it is, until the user chooses it again. */
-  const relaunch = (name: string, action: RelaunchAction) => {
+  const relaunch = (name: string, action: RelaunchAction, confirmed = false) => {
     if (relaunching.has(name) || !relaunchAllowed(findAgent(name), action)) return;
     relaunching.add(name);
     showRelaunchBusy();
-    void relaunchCommand(action)(name)
+    void relaunchCommand(action, confirmed)(name)
       // It started: a list that cannot be read now is that read's failure, not the start's.
       .then(() => syncAgents().catch(reportError), reportError)
       .finally(() => {

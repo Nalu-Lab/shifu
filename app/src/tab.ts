@@ -71,6 +71,7 @@ function endItems(agent: AgentView, putAway: (() => void) | undefined, end: () =
 export function restartItem(agent: AgentView | undefined): MenuItem[] {
   if (!agent || agent.exited || !agent.restartable) return [];
   const name = agent.name;
+  let confirmed = false;
   const hint = tr("结束进程后接回同一个对话；输入框里没发出的字会丢失", "Brings back the same conversation; unsent text in its input box is lost");
   // Working, or in a turn that is not over: an open question (Claude's waits without a finished turn on record,
   // Codex lists its open question tools), which a restart would cut off.
@@ -81,9 +82,10 @@ export function restartItem(agent: AgentView | undefined): MenuItem[] {
     hint: working(agent) ? tr("它还在干活", "Still working") : hint,
     confirmLabel: tr("确认重启", "Confirm Restart"),
     confirmHint: hint,
-    // Looked at again on the click: one that started work while the menu was open asks first too.
-    confirmNow: () => working(findAgent(name) ?? agent),
-    run: () => restartConversation(name),
+    // Looked at again on the click: one that started work while the menu was open asks first too. The backend is
+    // told whether it was confirmed, and refuses an unconfirmed one it finds working.
+    confirmNow: () => (confirmed = working(findAgent(name) ?? agent)),
+    run: () => restartConversation(name, confirmed),
   }];
 }
 

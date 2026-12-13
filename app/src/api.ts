@@ -27,7 +27,8 @@ let beforeRelaunch: (name: string) => Promise<void> = () => Promise.resolve();
 export const setBeforeRelaunch = (step: (name: string) => Promise<void>) => {
   beforeRelaunch = step;
 };
-const relaunching = (name: string, cmd: string) => beforeRelaunch(name).then(() => starting<void>(undefined, cmd, { name }));
+const relaunching = (name: string, cmd: string, more: Record<string, unknown> = {}) =>
+  beforeRelaunch(name).then(() => starting<void>(undefined, cmd, { name, ...more }));
 
 export const agentNew = (kind: string, cwd: string) => starting<string>(kind, "agent_new", { kind, cwd });
 /** Ends the agent and takes it off its task. */
@@ -192,8 +193,9 @@ export const dropSave = (name: string, bytes: ArrayBuffer) =>
 export const agentResume = (name: string) => relaunching(name, "agent_resume");
 /** Starts an agent that ended at its launch again, fresh (see `retry_agent`). */
 export const agentRetry = (name: string) => relaunching(name, "agent_retry");
-/** Ends a running conversation's agent and resumes the same conversation in its pane (`restart_conversation`). */
-export const agentRestart = (name: string) => relaunching(name, "agent_restart");
+/** Ends a running conversation's agent and resumes the same conversation in its pane (`restart_conversation`).
+ *  `confirmed`: the person confirmed it while it was working; without that the backend refuses one that is. */
+export const agentRestart = (name: string, confirmed = false) => relaunching(name, "agent_restart", { confirmed });
 
 /** Why an agent ended right after it started (src/launch_failure.rs). */
 export interface LaunchFailure {

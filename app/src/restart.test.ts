@@ -9,7 +9,7 @@ vi.mock("dockview", () => ({ createCloseButton: () => null, DefaultTab: class {}
 vi.mock("./api", () => ({
   agentRename: async () => undefined,
   agentsList: async () => [],
-  agentRestart: async (name: string) => void calls.push(`restart ${name}`),
+  agentRestart: async (name: string, confirmed: boolean) => void calls.push(`restart ${name}${confirmed ? " confirmed" : ""}`),
   agentResume: async (name: string) => void calls.push(`resume ${name}`),
   agentRetry: async (name: string) => void calls.push(`retry ${name}`),
   clipboardWrite: async () => undefined,
@@ -101,11 +101,17 @@ describe("Restart on a conversation's menu", () => {
     expect(item.confirmNow?.()).toBe(true);
   });
 
-  it("asks the backend for a restart of that conversation", async () => {
+  it("asks the backend for a restart of that conversation, saying whether it was confirmed", async () => {
     agents = [view("codex-a")];
-    restartItem(agents[0])[0].run();
+    const [calm] = restartItem(agents[0]);
+    expect(calm.confirmNow?.()).toBe(false);
+    calm.run();
+    agents = [view("codex-a", { status: "running" })];
+    const [busy] = restartItem(agents[0]);
+    expect(busy.confirmNow?.()).toBe(true);
+    busy.run();
     await Promise.resolve();
-    expect(calls).toEqual(["restart codex-a"]);
+    expect(calls).toEqual(["restart codex-a", "restart codex-a confirmed"]);
   });
 });
 
@@ -131,7 +137,7 @@ describe("the start guard Restart shares with Resume and Retry", () => {
       },
       busy: (name) => busy.has(name),
     });
-    for (let i = 0; i < 3; i++) restartConversation("codex-a");
+    for (let i = 0; i < 3; i++) restartConversation("codex-a", false);
     expect(asked).toEqual(["restart codex-a"]);
   });
 });

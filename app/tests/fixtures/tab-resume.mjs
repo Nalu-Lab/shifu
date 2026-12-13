@@ -454,7 +454,7 @@ scene("a middle click or a Control-click on an exited conversation's tab asks fo
 });
 
 /** Every restart asked for, in order. */
-const restarts = (page) => page.evaluate("(window.__calls.agent_restart ?? []).map((a) => a.name)");
+const restarts = (page) => page.evaluate("(window.__calls.agent_restart ?? []).map((a) => a.name + (a.confirmed ? ' confirmed' : ''))");
 /** The open right-click menu's item labelled `label` (its first line). */
 const menuItem = (page, label) => page.locator(".ctx-menu .popup-item", { has: page.locator(`span:text-is("${label}")`) });
 const menuLabels = (page) => page.evaluate("[...document.querySelectorAll('.ctx-menu .popup-item > span:first-child')].map((s) => s.textContent)");
@@ -490,12 +490,12 @@ scene("Restart on a working conversation's tab takes two clicks and asks once; n
   await menuItem(page, "Restart").click();
   await menuItem(page, "Confirm Restart").click();
   await settle(page);
-  expect(await restarts(page)).toEqual(["live"]);
+  expect(await restarts(page)).toEqual(["live confirmed"]);
   expect(await starts(page)).toEqual([]);
   await unhold(page, "agent_restart");
   await expect.poll(() => bannerShown(page), { timeout: 5000 }).toBe(false);
   await settle(page);
-  expect(await restarts(page)).toEqual(["live"]);
+  expect(await restarts(page)).toEqual(["live confirmed"]);
   expect(await starts(page)).toEqual([]);
 });
 
@@ -573,5 +573,5 @@ scene("a Restart clicked once on a conversation that started working while its m
   await settle(page, 100);
   expect(await restarts(page)).toEqual([]);
   await menuItem(page, "Confirm Restart").click();
-  await expect.poll(() => restarts(page), { timeout: 5000 }).toEqual(["live"]);
+  await expect.poll(() => restarts(page), { timeout: 5000 }).toEqual(["live confirmed"]);
 });

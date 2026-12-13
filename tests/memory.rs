@@ -477,7 +477,7 @@ fn restart_ends_its_own_agent_and_resumes_the_same_conversation() {
     unsafe { std::env::set_var("PATH", format!("{}:/usr/bin:/bin:/usr/sbin:/sbin", bin.display())) };
     server(&socket);
     let cfg = app_session::Config { home: home.clone(), socket: socket.clone(), shifu_bin: env!("CARGO_BIN_EXE_shifu").into(), user_statusline: None };
-    let restart = |name: &str| app_session::restart_conversation(&cfg, name);
+    let restart = |name: &str| app_session::restart_conversation(&cfg, name, true);
     let fake = |name: &str, path: std::path::PathBuf| {
         common::write_script(&path, format!(
             "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{log}'\nexport SHIFU_TEST_SLEEPER=1 SHIFU_TEST_ALONE=1 SHIFU_TEST_SLEEPER_READY='{ready}'\nexec '{exe}' --exact sleeper --nocapture\n",
@@ -514,6 +514,13 @@ fn restart_ends_its_own_agent_and_resumes_the_same_conversation() {
     assert_eq!(pane_pid(&keep), keep_pid, "the pane's process runs on");
     agent::remove("claude-impostor").unwrap();
 
+    // Not confirmed, and working by the time the backend looks (a turn began after the menu's snapshot): refused.
+    let (busy, busy_pid) = conversation(&socket, &home, "claude-busy", Status::Running, Some("busy-saved"));
+    let refused = app_session::restart_conversation(&cfg, &busy.name, false).unwrap_err();
+    assert!(refused.contains("Restart again") || refused.contains("再选一次"), "{refused}");
+    assert!(alive(busy_pid));
+    assert_eq!(agent::load(&busy.name).unwrap().unwrap(), busy, "not even rewritten");
+
     // A working Codex conversation, on screen and in front: ended and resumed by its id in the same pane.
     let (codex, codex_pid) = conversation(&socket, &home, "codex-working", Status::Running, Some("codex-saved"));
     let command = fake("codex-working", home.join("fake-codex"));
@@ -539,7 +546,8 @@ fn restart_ends_its_own_agent_and_resumes_the_same_conversation() {
     // A Claude conversation that ignores SIGHUP: the restart escalates to SIGKILL, then resumes it.
     let (stubborn, stubborn_pid) = conversation_with(&socket, &home, "claude-stubborn", Status::NeedsReply, Some("claude-saved"), true);
     fake("claude-stubborn", bin.join("claude"));
-    restart(&stubborn.name).unwrap();
+    // Waiting on the person after a finished turn: one click, not confirmed, is enough.
+    app_session::restart_conversation(&cfg, &stubborn.name, false).unwrap();
     assert!(!alive(stubborn_pid));
     wait_for("the restarted agent did not start", || home.join("restarted-claude-stubborn").exists());
     assert!(starts("claude-stubborn").contains("claude-saved"), "{}", starts("claude-stubborn"));
@@ -553,7 +561,7 @@ fn restart_ends_its_own_agent_and_resumes_the_same_conversation() {
     restart(&stubborn.name).unwrap();
     wait_for("it was not resumed", || starts("claude-stubborn").lines().count() == 2);
     // SAFETY: pids this test started.
-    unsafe { libc::kill(unsaved_pid, libc::SIGKILL); libc::kill(untouched_pid, libc::SIGKILL) };
+    unsafe { libc::kill(unsaved_pid, libc::SIGKILL); libc::kill(untouched_pid, libc::SIGKILL); libc::kill(busy_pid, libc::SIGKILL) };
 }
 
 /// Closes `a` as last read, with nothing more for the app to check.

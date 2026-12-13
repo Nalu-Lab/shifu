@@ -605,12 +605,13 @@ fn restart_agent(cfg: &Config, name: &str, retry: bool) -> Res<()> {
     write_conf(cfg)?;
     let tmux = Tmux::from_env();
     let _starting = tmux.start_lock()?;
-    relaunch_locked(cfg, &tmux, name, retry)
+    relaunch_locked(cfg, &tmux, name, retry, false)
 }
 
 /// `restart_agent` for a caller that holds the agent's `Launch` and the socket's `Tmux::start_lock`, as Restart does
-/// from ending the process to starting it again.
-fn relaunch_locked(cfg: &Config, tmux: &Tmux, name: &str, retry: bool) -> Res<()> {
+/// from ending the process to starting it again. `exact`: only a relaunch that reopens the saved id goes ahead (Restart
+/// promised that conversation); anything else is refused before the record is touched, for the Resume banner.
+fn relaunch_locked(cfg: &Config, tmux: &Tmux, name: &str, retry: bool, exact: bool) -> Res<()> {
     // Read now, not before the wait: the launch waited for may have given it a live pane.
     let record = agent::load(name)?.ok_or_else(|| format!("no agent named {name}"))?;
     // An unanswered query is not an exited agent: restarting a live one would collide with its session.
@@ -630,6 +631,9 @@ fn relaunch_locked(cfg: &Config, tmux: &Tmux, name: &str, retry: bool) -> Res<()
         let pick = model_flags(current.kind, current.model.as_deref(), current.effort.as_deref());
         // What it opens: a new conversation, that one, or the folder's latest (`Agent::launch_intent`).
         let intent = current.launch_intent(retry);
+        if exact && !matches!(intent, agent::LaunchIntent::ResumeById(_)) {
+            return Err(not_restartable(name));
+        }
         let fresh = intent == agent::LaunchIntent::Fresh;
         let launch = launch_for(&intent, &current, &cfg.shifu_bin, &settings, &pick);
         // Reattaching a saved Codex conversation need not emit SessionStart, and does not submit a turn.
@@ -1063,7 +1067,7 @@ const CLOSE_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
 /// record lock, the pane must still hold the very process first found there (`Target`) and the record must still be
 /// resumable in that pane. SIGHUP first, SIGKILL after `CLOSE_WAIT`. If it does not end, it is left running and the
 /// error says so; if the new start fails, the record is left exited with its saved id, for the Resume banner.
-pub fn restart_conversation(cfg: &Config, name: &str) -> Res<()> {
+pub fn restart_conversation(cfg: &Config, name: &str, confirmed: bool) -> Res<()> {
     agent::check_name(name)?;
     agent::load(name)?.ok_or_else(|| format!("no agent named {name}"))?;
     let _launch = agent::Launch::begin(name)?;
@@ -1075,18 +1079,30 @@ pub fn restart_conversation(cfg: &Config, name: &str) -> Res<()> {
         return Err(not_restartable(name));
     }
     if record.effective_status(&tmux.known_panes()?) != Status::Exited {
-        end_own_agent(&tmux, &record)?;
+        end_own_agent(&tmux, &record, confirmed)?;
     }
-    relaunch_locked(cfg, &tmux, name, false)
+    relaunch_locked(cfg, &tmux, name, false, true)
 }
 
 fn not_restartable(name: &str) -> String {
     crate::trf!("「{name}」没有存下能原样接回的会话，没有重启", "{name} has no saved conversation to reopen exactly; it was not restarted")
 }
 
+/// Whether a Restart would cut off work in progress: a running turn, an approval or a question waiting on the person
+/// (a reply asked for without a finished turn on record, as Claude's question tool leaves it). The menu asks for a
+/// second click then; the backend looks again before its first signal.
+pub fn restart_interrupts(record: &Agent, panes: &std::collections::HashMap<String, agent::PaneInfo>) -> bool {
+    match record.effective_status(panes) {
+        Status::Running | Status::NeedsApproval => true,
+        Status::NeedsReply => !record.turn_done,
+        _ => false,
+    }
+}
+
 /// Ends `record`'s own agent process for a Restart and waits until tmux shows its pane dead. Held by the caller: the
-/// agent's `Launch` and the socket's start lock.
-fn end_own_agent(tmux: &Tmux, record: &Agent) -> Res<()> {
+/// agent's `Launch` and the socket's start lock. `confirmed`: the person confirmed restarting it while it works; if
+/// not, it must still be between turns (`restart_interrupts`) when the first signal goes out.
+fn end_own_agent(tmux: &Tmux, record: &Agent, confirmed: bool) -> Res<()> {
     let name = record.name.as_str();
     let pane = record.pane_id.clone().ok_or_else(|| format!("{name} has no pane"))?;
     if agent::list().0.iter().any(|other| other.name != record.name && other.pane_id.as_deref() == Some(pane.as_str())) {
@@ -1109,6 +1125,9 @@ fn end_own_agent(tmux: &Tmux, record: &Agent) -> Res<()> {
             }
             if now.pane_id.as_deref() != Some(pane.as_str()) || !target.current(tmux, &pane) {
                 return Err(format!("{name}: pane {pane} has another process now; nothing more was signalled"));
+            }
+            if !confirmed && signal == libc::SIGHUP && restart_interrupts(&now, &tmux.known_panes()?) {
+                return Err(crate::trf!("「{name}」刚开始干活，没有重启；要重启请再选一次「重启」并确认", "{name} has just started working; it was not restarted. Choose Restart again and confirm to restart it"));
             }
             target.signal(signal);
         }
