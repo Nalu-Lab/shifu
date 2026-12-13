@@ -424,6 +424,8 @@ scene("an approval answered and then a reply within moments: the drawer stays fo
   await chip(page, "Smoke tests").waitFor();
   await page.locator(".team-ask-answer").click();
   await inDrawer(page, "Review release PR");
+  // On screen past VIEW_SETTLE_MS, so the reply below counts as seen the moment it arrives.
+  await page.waitForTimeout(2500);
   // Approved, and before the drawer's close is due a reply comes in.
   await emitAgents(page, `(a) => a.name === "codex-r" ? { ...a, status: "running", status_since: Math.floor(Date.now() / 1000), waiting_for: null } : a`);
   await page.waitForTimeout(300);

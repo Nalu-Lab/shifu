@@ -121,7 +121,8 @@ export class AgentDrawer {
     this.element.setAttribute("aria-label", agentLabel(agent));
     // Whatever it waits for now is what is being answered: a reply that came in after an approval, or after an
     // Answer line that was already out of date, keeps the drawer until it too is answered.
-    if (this.answering && needsYou(agent)) this.answeringFrom = agent.status;
+    // A reply that arrives while the drawer is on screen is seen at once, so this goes by the status, not needsYou.
+    if (this.answering && (agent.status === "needs_approval" || agent.status === "needs_reply")) this.answeringFrom = agent.status;
     const answered = (a: typeof agent) => !needsYou(a) && a.status !== this.answeringFrom;
     if (this.answering && answered(agent) && this.closeTimer === undefined) {
       this.closeTimer = window.setTimeout(() => {
