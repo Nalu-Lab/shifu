@@ -8,6 +8,8 @@ export const USER_SCROLL_QUIET_MS = 2000;
 const OWN_SCROLL_MS = 1000;
 /** A task made current before its row is drawn (a new task, a list still loading) is looked for this long. */
 const PENDING_MS = 3000;
+/** How far a pressed pointer moves before it is a drag, as in sidebarreorder.ts. */
+const DRAG_PX = 5;
 const RELEASES = ["pointerup", "pointercancel", "blur"] as const;
 const SCROLL_KEYS = new Set(["ArrowUp", "ArrowDown", "PageUp", "PageDown", "Home", "End", " "]);
 
@@ -62,10 +64,16 @@ export class CurrentRowReveal {
       for (const type of RELEASES) window.addEventListener(type, release);
     };
     // A drag of the scroll bar itself, from the press.
-    scroller.addEventListener("pointerdown", (e) => { if (e.target === scroller) hold(); });
-    // A drag in the list, from its first move: a task or folder being reordered scrolls the list at its edges, even
-    // while the pointer is held still there.
-    scroller.addEventListener("pointermove", (e) => { if (e.buttons) hold(); }, { passive: true });
+    let pressed: { x: number; y: number } | null = null;
+    scroller.addEventListener("pointerdown", (e) => {
+      pressed = { x: e.clientX, y: e.clientY };
+      if (e.target === scroller) hold();
+    });
+    // A drag in the list, once it moves as far as a reorder needs (a click that wobbles is a click): a task or folder
+    // being reordered scrolls the list at its edges, even while the pointer is held still there.
+    scroller.addEventListener("pointermove", (e) => {
+      if (e.buttons && pressed && Math.hypot(e.clientX - pressed.x, e.clientY - pressed.y) >= DRAG_PX) hold();
+    }, { passive: true });
     // A conversation dragged to a task (the browser's own drag, which ends in a drop or dragend).
     scroller.addEventListener("dragover", mine, { passive: true });
     // The scrolling keys, unless a control in the list took the key (the reorder handle's arrows) or they are typed
