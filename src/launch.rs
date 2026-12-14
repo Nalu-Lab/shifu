@@ -258,7 +258,7 @@ pub fn settle_permissions() -> Option<Permissions> {
 ///
 /// The terminal edition's `~/.shifu` holds the app's home `app/`; that alone does not count as use. Hidden files
 /// (`.DS_Store`) do not count either.
-fn settle_permissions_in(home: &std::path::Path) -> Option<Permissions> {
+pub(crate) fn settle_permissions_in(home: &std::path::Path) -> Option<Permissions> {
     let (choice, needs_save) = read_permission_choice(home);
     if needs_save {
         let path = home.join("settings.json");

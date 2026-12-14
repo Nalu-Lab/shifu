@@ -238,8 +238,10 @@ async function main() {
     if (pending.some(([name]) => !findAgent(name))) await syncAgents();
     const ids = latest.tasks.map(t => t.id);
     const ready = pending.filter(([name, id]) => findAgent(name) && taskOfAgent(latest.tasks, name)?.id === id);
-    for (const [name, id] of ready) await workspace.moved(name, id, ids, true);
-    if (ready.length) await cliTabsApplied(Object.fromEntries(ready));
+    // A placement whose layout could not be saved stays pending, to be applied again on the next read.
+    const applied: [string, string][] = [];
+    for (const [name, id] of ready) if (await workspace.moved(name, id, ids, true)) applied.push([name, id]);
+    if (applied.length) await cliTabsApplied(Object.fromEntries(applied));
   }, reportError);
   /** The current task as the backend had it at the last read: where to go when the selected task is deleted. */
   let savedCurrent = file.current;
@@ -573,7 +575,7 @@ async function main() {
     else showAddAgentPopover(anchor, (picked) => start(picked, beginNav()), { agentsOnly: true });
   };
 
-  const deleteTask = async (id: string) => {
+  const deleteTask = async (id: string, expected: readonly string[]) => {
     // Asked again while it is being deleted (its row stays until the backend answers): the delete under way is
     // the one. A second one would fail with "no task" once the first went through, and its recovery would put the
     // deleted task back on screen and let its layout be saved again.
@@ -592,7 +594,7 @@ async function main() {
       await showingTask;
     }
     try {
-      await taskDelete(id);
+      await taskDelete(id, expected);
     } catch (e) {
       reportError(e);
       deleting.delete(id);
@@ -685,7 +687,7 @@ async function main() {
     reorderAgents: (task, names) => void agentReorder(task, names).then(syncTasks).catch(reportError),
     renameTask: (id, name) => void taskRename(id, name).then(syncTasks).catch(reportError),
     revealPath: (path) => void pathReveal(path).catch(reportError),
-    deleteTask: (id) => void deleteTask(id),
+    deleteTask: (id, expected) => void deleteTask(id, expected),
     // The panel is about the whole Mac, not this task: it opens where the user is, and the task (and its lead,
     // waiting or exited) is left exactly as it was.
     openComputer: () => {

@@ -5,10 +5,11 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::path::Path;
 
-/// Lock a stable sibling because the JSON file is atomically replaced on every write.
+/// Lock a stable sibling because the JSON file is atomically replaced on every write. Hidden, so that it never
+/// counts as an earlier version's use of the home (`launch::used_before`).
 pub fn lock(cfg: &Config) -> Res<std::fs::File> {
     std::fs::create_dir_all(&cfg.home).map_err(|e| e.to_string())?;
-    let path = cfg.home.join("tasks.lock");
+    let path = cfg.home.join(".tasks.lock");
     let file = std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(&path)
         .map_err(|e| format!("open {}: {e}", path.display()))?;
     file.lock().map_err(|e| format!("lock {}: {e}", path.display()))?;

@@ -123,7 +123,9 @@ export const taskSetCurrent = (id: string) => invoke<TaskFile>("task_set_current
 /** Drag an agent's tab onto another task: only its ownership changes, the agent keeps running. */
 export const taskMoveAgent = (name: string, toId: string) => invoke<TaskFile>("task_move_agent", { name, toId });
 export const taskNewWithAgent = (project: string, name: string) => invoke<TaskFile>("task_new_with_agent", { project, name });
-export const taskDelete = (id: string) => invoke<TaskFile>("task_delete", { id });
+/** `expected`: the conversations the person confirmed ending; the backend ends nothing if the task holds others by
+ *  then (another agent may have moved one in while the menu was open). */
+export const taskDelete = (id: string, expected?: readonly string[]) => invoke<TaskFile>("task_delete", { id, expected });
 /** Drag a project folder onto another: the whole displayed order is sent, and only the order changes. */
 export const projectReorder = (paths: string[]) => invoke<TaskFile>("project_reorder", { paths });
 export const taskReorder = (project: string, ids: string[]) => invoke<TaskFile>("task_reorder", { project, ids });

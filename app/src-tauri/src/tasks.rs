@@ -400,15 +400,23 @@ impl Tasks {
 
     /// Ends the task's agents, deletes its layout and the task. If an agent cannot be ended the task stays (the
     /// agents already ended are gone from it on the next try, since a missing record counts as ended).
-    pub fn delete(&self, cfg: &Config, task_id: &str) -> Res<TaskFile> {
+    /// `expected`: the conversations the person confirmed ending. When the task holds any other by now (an agent
+    /// moved one in with `shifu move` while the menu was open), nothing is ended and the task stays.
+    pub fn delete(&self, cfg: &Config, task_id: &str, expected: Option<&[String]>) -> Res<TaskFile> {
         let _held = lock(cfg)?;
         let file = Self::current_file(cfg)?;
         let task = file.tasks.iter().find(|t| t.id == task_id).ok_or_else(|| format!("no task {task_id}"))?;
-        for name in &task.agents {
-            // A name no record can have (not `is_safe_name`) has nothing to end.
-            if agent::is_safe_name(name) && agent::load(name)?.is_some() {
-                session::kill_agent(name)?;
-            }
+        // A name no record can have (not `is_safe_name`) has nothing to end.
+        let live = task.agents.iter().filter(|name| agent::is_safe_name(name)).map(|name| Ok((name, agent::load(name)?.is_some())))
+            .collect::<Res<Vec<_>>>()?.into_iter().filter(|(_, live)| *live).map(|(name, _)| name).collect::<Vec<_>>();
+        if let Some(other) = unconfirmed(&live, expected) {
+            return Err(crate::trf!(
+                "任务里多了对话 {other}，没有删除。请再看一下再删。",
+                "{other} joined the task since you chose Delete; nothing was ended. Check the task and delete it again."
+            ));
+        }
+        for name in live {
+            session::kill_agent(name)?;
         }
         layout::remove(cfg, task_id)?;
         let file = remove_task(file, task_id);
@@ -488,6 +496,11 @@ impl Tasks {
         write(cfg, &file)?;
         Ok(file)
     }
+}
+
+/// The first conversation `delete` would end that the person did not confirm (`expected`), if any.
+fn unconfirmed<'a>(live: &[&'a String], expected: Option<&[String]>) -> Option<&'a String> {
+    expected.and_then(|expected| live.iter().copied().find(|name| !expected.contains(name)))
 }
 
 #[cfg(test)]
@@ -781,6 +794,17 @@ mod tests {
         // A second, unrelated drag on the repaired file still works.
         let got = move_agent_file(got, "stray", "t-3");
         assert_eq!(got.tasks[2].agents, ["r", "stray"]);
+    }
+
+    #[test]
+    fn delete_ends_only_what_the_person_confirmed() {
+        let (p, q) = ("p".to_string(), "q".to_string());
+        // Confirmed on an empty task, and a conversation was moved in since: refused.
+        assert_eq!(super::unconfirmed(&[&p], Some(&[])), Some(&p));
+        assert_eq!(super::unconfirmed(&[&p, &q], Some(&[p.clone()])), Some(&q));
+        // The same members, or fewer (one ended meanwhile): goes ahead. No list (an older caller): as before.
+        assert_eq!(super::unconfirmed(&[&p], Some(&[p.clone(), q.clone()])), None);
+        assert_eq!(super::unconfirmed(&[&p, &q], None), None);
     }
 
     #[test]

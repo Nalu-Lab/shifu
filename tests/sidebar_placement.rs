@@ -22,7 +22,9 @@ impl Desktop {
         cmd.current_dir(&self.home).args(args)
             .env("SHIFU_HOME", &self.home).env("SHIFU_SOCKET", &self.socket)
             .env("SHIFU_APP_SHIFU", env!("CARGO_BIN_EXE_shifu"))
-            .env_remove("SHIFU_ID").env_remove("TMUX").env_remove("TMUX_PANE");
+            .env_remove("SHIFU_ID").env_remove("TMUX").env_remove("TMUX_PANE")
+            // A debug build would otherwise keep computer-use launch records there, outside this fixture.
+            .env_remove("SHIFU_COMPUTER_TEST_FIXED_HOME");
         cmd
     }
 
@@ -114,4 +116,23 @@ fn a_failed_launch_releases_both_the_record_and_membership() {
     assert_eq!(d.json(&["tree"])["tasks"][0]["agents"], serde_json::json!([]));
     assert!(d.json(&["tree"])["pending_cli_tabs"].is_null());
     assert!(!fs::read_dir(d.home.join("agents")).unwrap().flatten().any(|e| e.path().extension().is_some_and(|x| x == "json")));
+}
+
+#[test]
+fn creating_a_task_in_a_home_the_app_never_opened_keeps_the_permission_question() {
+    let root = std::env::temp_dir().join(format!("shifu-placement-fresh-{}", std::process::id()));
+    let (home, project) = (root.join("home"), root.join("project"));
+    fs::create_dir_all(&project).unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_shifu"))
+        .current_dir(&root).args(["task", "create", "Games", "--project"]).arg(&project)
+        .env("SHIFU_HOME", &home).env("SHIFU_SOCKET", format!("shifu-app-placement-fresh-{}", std::process::id()))
+        .env_remove("SHIFU_ID").env_remove("TMUX").env_remove("TMUX_PANE").env_remove("SHIFU_COMPUTER_TEST_FIXED_HOME")
+        .output().unwrap();
+    let settings = fs::read_to_string(home.join("settings.json")).unwrap_or_default();
+    fs::remove_dir_all(&root).unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    // Settled as a fresh install (asks on first launch), not as an earlier version's home (Bypass).
+    let settings: Value = serde_json::from_str(&settings).unwrap();
+    assert_eq!(settings["permissions_ask"], Value::Bool(true), "{settings}");
+    assert!(settings.get("agent_permissions").is_none(), "{settings}");
 }

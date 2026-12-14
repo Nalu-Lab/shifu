@@ -16,7 +16,7 @@ import { missingLine } from "./newpopover";
 import { setupNotes } from "./setupcheck";
 import { tr } from "./i18n";
 import { markFor, vendorIcon } from "./vendoricons";
-import { TerminalPanel } from "./terminal";
+import { TerminalPanel, holdTerminalFocus } from "./terminal";
 import { FILE_PREFIX, FilePanel, isFilePanel, isImagePath, setFileOpener } from "./preview";
 import { findAgent, getAgentOrder, getAgents, getCurrentId, getCurrentTask, getTasks, reportError, subscribe } from "./store";
 import { isTeam, taskLead } from "./tasks";
@@ -246,7 +246,10 @@ export class Workspace {
       clear: () => this.api.clear(),
       fromJSON: (json) => this.api.fromJSON(JSON.parse(json)),
       openAgents: (names, behind) => names.filter((n) => findAgent(n)).forEach((n) => this.open(n, undefined, behind)),
-      closeAgents: (names) => names.forEach((n) => this.closePanel(n)),
+      closeAgents: (names, quiet) => {
+        if (quiet) holdTerminalFocus();
+        names.forEach((n) => this.closePanel(n));
+      },
       // dockview delivers layout-change events in a microtask; one macrotask later they are all in.
       settled: () => new Promise((resolve) => setTimeout(resolve, 0)),
     };
@@ -286,7 +289,7 @@ export class Workspace {
   }
 
   /** Save the move in affected layouts too, so restarting cannot bring an old copy back. */
-  moved(name: string, toId: string, taskIds: readonly string[], behind = false): Promise<void> {
+  moved(name: string, toId: string, taskIds: readonly string[], behind = false): Promise<boolean> {
     this.closed = this.closed.filter((tab) => tab.options.id !== name);
     return this.taskDock.moveAgent(name, toId, taskIds, behind);
   }

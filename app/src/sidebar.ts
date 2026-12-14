@@ -67,7 +67,7 @@ export interface SidebarActions {
   setTeam?(task: string, team: boolean): void;
   renameTask(id: string, name: string): void;
   revealPath(path: string): void;
-  deleteTask(id: string): void;
+  deleteTask(id: string, expected: readonly string[]): void;
   /** Computer use (computerwatch.ts): the panel, for the whole Mac. Neither switches task nor wakes a conversation. */
   openComputer?(): void;
   /** What the task menu's Computer item says beside its name ("Stopped"), or null. */
@@ -629,7 +629,7 @@ class TaskView {
           ? tr(`结束这个任务的 ${count} 个 agent 并删掉任务`, `End ${count} agent${count === 1 ? "" : "s"} and Delete Task`)
           : tr("删掉任务", "Delete Task"),
         danger: true,
-        run: () => this.actions.deleteTask(id),
+        run: () => this.actions.deleteTask(id, mine.map((a) => a.name)),
       },
     ];
   }
