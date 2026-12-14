@@ -522,6 +522,7 @@ pub fn create_agent_with(cfg: &Config, command: &str, cwd: &str, model: Option<&
     create_agent_in(cfg, command, cwd, model, effort, extra, None, None)
 }
 
+#[allow(clippy::too_many_arguments)] // each is one launch setting the callers above pass straight through
 pub(crate) fn create_agent_in(
     cfg: &Config,
     command: &str,
