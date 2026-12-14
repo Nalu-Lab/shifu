@@ -126,13 +126,21 @@ mod tests {
 
     // A fake pasteboard is the list of paths it holds (`Vec<PathBuf>` is a `DragPasteboard`).
 
-    /// A folder of this test's own, removed when the test ends.
+    /// A folder this test made itself, removed when the test ends. `create_dir` fails on a folder that is already
+    /// there, so a name someone else holds is skipped, never adopted and later deleted.
     struct Dir(PathBuf);
     impl Dir {
         fn new(tag: &str) -> Dir {
-            let dir = std::env::temp_dir().join(format!("shifu-dragpaths-{tag}-{}", std::process::id()));
-            std::fs::create_dir_all(&dir).unwrap();
-            Dir(dir)
+            let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+            for n in 0..1000 {
+                let dir = std::env::temp_dir().join(format!("shifu-dragpaths-{tag}-{}-{nanos}-{n}", std::process::id()));
+                match std::fs::create_dir(&dir) {
+                    Ok(()) => return Dir(dir),
+                    Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                    Err(e) => panic!("cannot make {}: {e}", dir.display()),
+                }
+            }
+            panic!("no free folder name for {tag}");
         }
         /// A sparse file of `size` bytes: takes no room on disk.
         fn file(&self, sub: &str, size: u64) -> PathBuf {
