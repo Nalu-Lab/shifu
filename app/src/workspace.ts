@@ -16,9 +16,9 @@ import { missingLine } from "./newpopover";
 import { setupNotes } from "./setupcheck";
 import { tr } from "./i18n";
 import { markFor, vendorIcon } from "./vendoricons";
-import { TerminalPanel } from "./terminal";
+import { TerminalPanel, holdTerminalFocus } from "./terminal";
 import { FILE_PREFIX, FilePanel, isFilePanel, isImagePath, setFileOpener } from "./preview";
-import { findAgent, getAgentOrder, getAgents, getCurrentId, getCurrentTask, getTasks, reportError, subscribe } from "./store";
+import { findAgent, getAgentOrder, getAgents, getCurrentId, getCurrentTask, getPendingCliTabs, getTasks, reportError, subscribe } from "./store";
 import { isTeam, taskLead } from "./tasks";
 import { agentLabel } from "./format";
 import { showMenu } from "./menu";
@@ -245,8 +245,12 @@ export class Workspace {
       toJSON: () => JSON.stringify(this.api.toJSON()),
       clear: () => this.api.clear(),
       fromJSON: (json) => this.api.fromJSON(JSON.parse(json)),
-      openAgents: (names) => names.filter((n) => findAgent(n)).forEach((n) => this.open(n)),
-      closeAgents: (names) => names.forEach((n) => this.closePanel(n)),
+      openAgents: (names, behind) => names.filter((n) => findAgent(n)).forEach((n) => this.open(n, undefined, behind)),
+      closeAgents: (names, quiet) => {
+        // Only when the tab in front goes: that is when dockview activates another one in its place.
+        if (quiet && names.includes(this.api.activePanel?.id ?? "")) holdTerminalFocus();
+        names.forEach((n) => this.closePanel(n));
+      },
       // dockview delivers layout-change events in a microtask; one macrotask later they are all in.
       settled: () => new Promise((resolve) => setTimeout(resolve, 0)),
     };
@@ -279,16 +283,19 @@ export class Workspace {
     const full = getTasks().find((t) => t.id === task.id);
     // A Simple task opens all its conversations as tabs, as before (`isTeam`).
     const lead = full && isTeam(full) ? taskLead(full, getAgents(), getAgentOrder()[task.id]) : undefined;
-    await this.taskDock.show(task.id, lead && present.length > 1 ? [lead.name] : present);
+    // A conversation an agent placed here (`shifu move`, `shifu new --task`) before this task had a saved layout opens
+    // as a tab too: the placement asked for one, and it is acknowledged only once this layout is saved.
+    const placed = present.filter((n) => getPendingCliTabs()[n] === task.id && n !== lead?.name);
+    await this.taskDock.show(task.id, lead && present.length > 1 ? [lead.name, ...placed] : present);
     this.reconcile();
     // The task now on screen may already have its lead in front, so no layout event says it changed.
     this.screenChanged?.();
   }
 
   /** Save the move in affected layouts too, so restarting cannot bring an old copy back. */
-  moved(name: string, toId: string, taskIds: readonly string[]): Promise<void> {
+  moved(name: string, toId: string, taskIds: readonly string[], behind = false): Promise<boolean> {
     this.closed = this.closed.filter((tab) => tab.options.id !== name);
-    return this.taskDock.moveAgent(name, toId, taskIds);
+    return this.taskDock.moveAgent(name, toId, taskIds, behind);
   }
 
   /** The task whose layout is on screen; null while switching and when none is. */

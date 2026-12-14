@@ -23,7 +23,7 @@ class FakeDock implements DockPort {
     this.panels = [...new Set([...this.panels, ...names])];
     this.touch();
   }
-  closeAgents(names: readonly string[]) {
+  closeAgents(names: readonly string[], _quiet?: boolean) {
     this.panels = this.panels.filter((n) => !names.includes(n));
     this.touch();
   }
@@ -83,6 +83,58 @@ function pause(store: FakeStore, what: "load" | "save", id: string): () => void 
 const panelsOf = (store: FakeStore, id: string) => Object.keys(JSON.parse(store.files.get(id)!).panels);
 
 describe("TaskDock", () => {
+  it("applies background CLI moves to the open tabs and the next restored layout", async () => {
+    const owners = new Map([["moving", "A"], ["stay", "A"]]);
+    const { dock, td, errors } = setup(owners);
+    await td.show("B", ["b"]);
+    await td.show("A", ["stay", "moving"]);
+    owners.set("moving", "B");
+    await td.moveAgent("moving", "B", ["A", "B"], true);
+    expect(dock.panels).toEqual(["stay"]);
+    await td.show("B", ["b"]);
+    expect(dock.panels).toEqual(["b", "moving"]);
+    owners.set("new", "B");
+    let behind = false;
+    const open = dock.openAgents.bind(dock);
+    dock.openAgents = (names, background = false) => { behind = background; open(names); };
+    await td.moveAgent("new", "B", ["A", "B"], true);
+    expect(behind).toBe(true);
+    expect(dock.panels).toEqual(["b", "moving", "new"]);
+    await td.show("A", ["stay"]);
+    expect(dock.panels).toEqual(["stay"]);
+    expect(errors).toEqual([]);
+  });
+
+  it("a CLI move closes the tab quietly; a person's drag does not; a failed save leaves the placement unapplied", async () => {
+    const owners = new Map([["moving", "A"], ["dragged", "A"]]);
+    const { dock, store, td, errors } = setup(owners);
+    await td.show("B", ["b"]);
+    await td.show("A", ["moving", "dragged"]);
+    const quiet: (boolean | undefined)[] = [];
+    const close = dock.closeAgents.bind(dock);
+    dock.closeAgents = (names: readonly string[], q?: boolean) => { quiet.push(q); close(names); };
+    owners.set("moving", "B");
+    expect(await td.moveAgent("moving", "B", ["A", "B"], true)).toBe(true);
+    owners.set("dragged", "B");
+    expect(await td.moveAgent("dragged", "B", ["A", "B"])).toBe(true);
+    expect(quiet).toEqual([true, false]);
+    // B's saved layout cannot be written: the move reports it, so the CLI's request is not acknowledged.
+    store.save = async () => { throw new Error("disk full"); };
+    owners.set("b", "A");
+    expect(await td.moveAgent("b", "A", ["A", "B"], true)).toBe(false);
+    expect(errors.length).toBeGreaterThan(0);
+  });
+
+  it("a CLI move into a task that has no saved layout yet stays unacknowledged", async () => {
+    const owners = new Map([["moving", "A"]]);
+    const { td, errors } = setup(owners);
+    await td.show("A", ["moving"]);
+    owners.set("moving", "B");
+    // B was never opened: nothing holds the tab yet, so the request must stay pending for B's first show.
+    expect(await td.moveAgent("moving", "B", ["A", "B"], true)).toBe(false);
+    expect(errors).toEqual([]);
+  });
+
   it("keeps both tasks' layouts through several switches, even with edits right before a switch", async () => {
     const { dock, store, td, errors } = setup();
     await td.show("A", ["a1"]);

@@ -66,6 +66,7 @@ import {
   taskGoalsGet,
   taskSetCurrent,
   tasksLoad,
+  cliTabsApplied,
   type CliReport,
   setBeforeAgentStart,
   setBeforeRelaunch,
@@ -105,6 +106,7 @@ import { handleRemoteControlMenu, leaveRemoteController } from "./remotecontrol"
 import {
   getActiveAgent,
   getAgentOrder,
+  getPendingCliTabs,
   getWaitingList,
   dismissWaitingFor,
   dropPickedFolder,
@@ -227,9 +229,20 @@ async function main() {
   setTaskFile(file);
   /** The task list, read again after every change and applied one read at a time (nav.ts): a command's own reply
    *  is never applied, since a change made after it may already be on screen (#317). */
-  const syncTasks = coalescingSync(tasksLoad, (latest) => {
+  const syncTasks = coalescingSync(tasksLoad, async (latest) => {
     savedCurrent = latest.current;
     setTaskFile(latest);
+    // CLI writes can arrive before the agent watcher, or while the app is closed. Use the same
+    // serialized layout updates as dragging a tab, without taking focus from the current tab.
+    const pending = Object.entries(latest.pending_cli_tabs ?? {});
+    if (!pending.length) return;
+    if (pending.some(([name]) => !findAgent(name))) await syncAgents();
+    const ids = latest.tasks.map(t => t.id);
+    const ready = pending.filter(([name, id]) => findAgent(name) && taskOfAgent(latest.tasks, name)?.id === id);
+    // A placement whose layout could not be saved stays pending, to be applied again on the next read.
+    const applied: [string, string][] = [];
+    for (const [name, id] of ready) if (await workspace.moved(name, id, ids, true)) applied.push([name, id]);
+    if (applied.length) await cliTabsApplied(Object.fromEntries(applied));
   }, reportError);
   /** The current task as the backend had it at the last read: where to go when the selected task is deleted. */
   let savedCurrent = file.current;
@@ -266,6 +279,8 @@ async function main() {
     void persistCurrent(id);
     showingTask = workspace.show(task);
     await showingTask;
+    // A placement into this task that waited for its first layout is in it now: let the next read acknowledge it.
+    if (Object.values(getPendingCliTabs()).includes(id)) void syncTasks();
     // Since you looked (#373): a later switch looks again itself.
     if (getCurrentId() === id) since?.look();
   };
@@ -563,7 +578,7 @@ async function main() {
     else showAddAgentPopover(anchor, (picked) => start(picked, beginNav()), { agentsOnly: true });
   };
 
-  const deleteTask = async (id: string) => {
+  const deleteTask = async (id: string, expected: readonly string[]) => {
     // Asked again while it is being deleted (its row stays until the backend answers): the delete under way is
     // the one. A second one would fail with "no task" once the first went through, and its recovery would put the
     // deleted task back on screen and let its layout be saved again.
@@ -582,7 +597,7 @@ async function main() {
       await showingTask;
     }
     try {
-      await taskDelete(id);
+      await taskDelete(id, expected);
     } catch (e) {
       reportError(e);
       deleting.delete(id);
@@ -675,7 +690,7 @@ async function main() {
     reorderAgents: (task, names) => void agentReorder(task, names).then(syncTasks).catch(reportError),
     renameTask: (id, name) => void taskRename(id, name).then(syncTasks).catch(reportError),
     revealPath: (path) => void pathReveal(path).catch(reportError),
-    deleteTask: (id) => void deleteTask(id),
+    deleteTask: (id, expected) => void deleteTask(id, expected),
     // The panel is about the whole Mac, not this task: it opens where the user is, and the task (and its lead,
     // waiting or exited) is left exactly as it was.
     openComputer: () => {

@@ -22,6 +22,7 @@ export interface Task {
 
 export interface TaskFile {
   current: string | null;
+  pending_cli_tabs?: Record<string, string>;
   tasks: Task[];
   /** The dragged order of project folders, by path. Absent in files written before dragging existed. */
   project_order?: string[];

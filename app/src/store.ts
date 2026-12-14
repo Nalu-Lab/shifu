@@ -47,12 +47,15 @@ const emit = () => {
   listeners.forEach((l) => l());
 };
 
+let pendingCliTabs: Record<string, string> = {};
 export const getAgents = () => agents;
 export const getTasks = () => tasks;
 export const getWaitingList = () => waitingList(tasks, agents, waitingOpened);
 export const getProjectOrder = () => projectOrder;
 export const getTaskOrder = () => taskOrder;
 export const getAgentOrder = () => agentOrder;
+/** Conversations an agent placed with `shifu new --task` / `shifu move` whose tab the window has not applied yet. */
+export const getPendingCliTabs = () => pendingCliTabs;
 export const getCurrentId = () => currentId;
 export const getActiveAgent = () => activeAgent;
 export const getCurrentTask = () => tasks.find((t) => t.id === currentId);
@@ -191,6 +194,7 @@ export function setTaskFile(file: TaskFile): void {
   projectOrder = file.project_order ?? [];
   taskOrder = file.task_order ?? {};
   agentOrder = file.agent_order ?? {};
+  pendingCliTabs = file.pending_cli_tabs ?? {};
   if (currentId !== null && !tasks.some((t) => t.id === currentId)) currentId = null;
   emit();
 }

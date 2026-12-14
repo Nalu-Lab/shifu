@@ -335,6 +335,11 @@ fn limits_refresh(slow: State<limits::SlowLimits>) {
 }
 
 #[tauri::command]
+async fn cli_tabs_applied(app: AppHandle, applied: std::collections::BTreeMap<String, String>) -> Result<(), String> {
+    with_state(app, move |cfg, tasks, _| tasks.tabs_applied(cfg, applied)).await
+}
+
+#[tauri::command]
 async fn tasks_load(app: AppHandle) -> Result<TaskFile, String> {
     with_state(app, |cfg, tasks, _| tasks.load(cfg)).await
 }
@@ -554,8 +559,8 @@ async fn task_new_with_agent(app: AppHandle, project: String, name: String) -> R
 }
 
 #[tauri::command]
-async fn task_delete(app: AppHandle, id: String) -> Result<TaskFile, String> {
-    off_main(move || app.state::<Tasks>().delete(&app.state::<Config>(), &id)).await?
+async fn task_delete(app: AppHandle, id: String, expected: Option<Vec<String>>) -> Result<TaskFile, String> {
+    off_main(move || app.state::<Tasks>().delete(&app.state::<Config>(), &id, expected.as_deref())).await?
 }
 
 #[tauri::command]
@@ -1005,6 +1010,7 @@ fn main() {
     // a fresh one is marked so the window asks before its first agent (`shifu::launch::settle_permissions_in`).
     shifu::launch::settle_permissions();
     std::fs::create_dir_all(&cfg.home).unwrap_or_else(|e| panic!("cannot create {}: {e}", cfg.home.display()));
+    if let Err(e) = tasks::mark_shared(&cfg) { eprintln!("shifu: marking the task list failed: {e}"); }
     // Recorded for the CLI and the agents' hooks, which follow the Mac when no language is chosen (`shifu::lang`).
     if let Some(tag) = preferred_language()
         && let Err(e) = shifu::lang::save_system_language(&cfg.home, &tag)
@@ -1170,6 +1176,7 @@ fn main() {
             limits_get,
             limits_refresh,
             tasks_load,
+            cli_tabs_applied,
             task_new,
             task_add_agent,
             task_rename,

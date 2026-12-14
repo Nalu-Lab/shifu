@@ -5,9 +5,11 @@ const USAGE: &str = "shifu — 多 agent 终端工作台
 
 用法:
   shifu                        打开工作台（没有会话就建一个）
-  shifu new <agent> [目录] [-- 额外参数...]
+  shifu new <agent> [目录] [--task <ID>] [-- 额外参数...]
                                开一个 agent：claude、codex 或任意命令名
                                --focus 建好后切到它
+  shifu tree / where           查看侧栏分组和当前对话位置
+  shifu task create / move     在指定目录下创建任务或移动对话，见 shifu task --help
   shifu ls                     列出所有 agent
   shifu agents [--json]        这台 Mac 上找到哪些 Agent CLI、是否登录、怎么回报状态（含 agents.json 里自己加的）
   shifu added [--context] [--json]  查看 Shifu 加入的配置、启动参数和会话说明
@@ -45,9 +47,11 @@ const USAGE_EN: &str = "shifu — a terminal workbench for many agents
 
 usage:
   shifu                        open the workbench (creates a session if there is none)
-  shifu new <agent> [dir] [-- extra args...]
+  shifu new <agent> [dir] [--task <ID>] [-- extra args...]
                                start an agent: claude, codex or any command name
                                --focus switch to it once it is up
+  shifu tree / where           list sidebar groups or locate this conversation
+  shifu task create / move     create a task or move a conversation, see shifu task --help
   shifu ls                     list all agents
   shifu agents [--json]        which agent CLIs this Mac has, whether they are logged in, how they report status (including your own in agents.json)
   shifu added [--context] [--json]  show what Shifu adds to agent launches and conversations
@@ -92,6 +96,7 @@ fn cmd_resume(args: &[String]) -> Result<(), String> {
 /// 会建、改或发东西的子命令：第一个参数是 -h/--help 时只打印用法，不能把它当成对话名或 agent 名。
 fn subcommand_usage(cmd: &str) -> Option<&'static str> {
     Some(match cmd {
+        "tree" | "where" | "task" | "move" => shifu::placement::usage(),
         "new" => shifu::lang::tr(commands::NEW_USAGE, commands::NEW_USAGE_EN),
         "tell" => shifu::lang::tr(
             "用法: shifu tell <对话名或话题里的几个字> [--from 谁] <要说的话>\n  加 --queue --id <ID> [--expires-at 秒] [--stop-file 路径] 可向原会话排队追加",
@@ -118,7 +123,7 @@ fn wants_help(args: &[String]) -> bool {
 /// Commands that work on the desktop app's conversations and settings. They choose its home before anything else,
 /// in particular before any text is put into a language: `shifu::lang` decides once, from the home in effect, so
 /// the app's own language choice counts.
-const APP_COMMANDS: [&str; 11] = ["added", "agents", "status", "tell", "resume", "inbox", "ask", "reply", "read", "record", "remote"];
+const APP_COMMANDS: [&str; 15] = ["tree", "where", "task", "move", "added", "agents", "status", "tell", "resume", "inbox", "ask", "reply", "read", "record", "remote"];
 
 /// Picks the home for this run, once, at the real entry point (it sets environment variables, which is only safe
 /// while the process is single-threaded; `dispatch` itself never does, so tests can call it). App commands use the
@@ -144,7 +149,8 @@ fn choose_home(args: &[String]) {
             return;
         }
     }
-    if matches!(cmd, "sign" | "signs") || APP_COMMANDS.contains(&cmd) || (cmd == "computer" && app_installed()) {
+    let placed = cmd == "new" && args.iter().take_while(|a| *a != "--").any(|a| a == "--task");
+    if placed || matches!(cmd, "sign" | "signs") || APP_COMMANDS.contains(&cmd) || (cmd == "computer" && app_installed()) {
         bridge::default_to_app();
     }
 }
@@ -156,6 +162,7 @@ fn dispatch(args: &[String]) -> Result<(), String> {
     }
     match args.first().map(String::as_str) {
         None => commands::cmd_open(),
+        Some("tree" | "where" | "task" | "move") => shifu::placement::run(args),
         Some("new") => commands::cmd_new(&args[1..]),
         Some("added") => shifu::added::run(&args[1..]),
         Some("ls") => commands::cmd_ls(),

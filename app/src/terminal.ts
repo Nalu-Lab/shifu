@@ -64,6 +64,15 @@ function mouseMoved(data: string): boolean {
 }
 
 /** A dockview panel holding one xterm.js bound to `tmux attach` for one agent. */
+/** Until then, a terminal that becomes the active one does not take the keyboard (`holdTerminalFocus`). */
+let focusHeldUntil = 0;
+
+/** A tab closed by an agent's `shifu move`, not by the person: the tab dockview brings forward in its place must not
+ *  take the keyboard, or keys typed meanwhile would go to another conversation. Covers the activation that follows. */
+export function holdTerminalFocus(ms = 500): void {
+  focusHeldUntil = performance.now() + ms;
+}
+
 export class TerminalPanel implements IContentRenderer {
   readonly element = document.createElement("div");
   private readonly banner = document.createElement("div");
@@ -159,6 +168,7 @@ export class TerminalPanel implements IContentRenderer {
    *  a still-hidden xterm does nothing. A newer selection, or a text field being typed in, keeps its focus. */
   private focusWhenShown(api: GroupPanelPartInitParameters["api"]): void {
     queueMicrotask(() => requestAnimationFrame(() => {
+      if (performance.now() < focusHeldUntil) return;
       if (api.isActive && this.element.isConnected && !(document.activeElement instanceof HTMLInputElement))
         this.term.focus();
     }));
