@@ -13,7 +13,11 @@ things that happened while he was away one glance.
    Marks of deleted tasks are dropped.
 2. **New in the sidebar.** A task row (the task's line, or its one conversation's row when that stands for it) shows
    how many record events came after its mark. The count is read every 20 s while the window is shown, in one call
-   for every task (`task_record_new`); files last written before a task's mark are not read at all.
+   for every task (`task_record_new`); files last written before the earliest of the tasks' marks are not read at all, and a task does not count files written before its own mark. That call reads
+   the inbox and the answers once for all the tasks, from the earliest of their marks, and then counts each task from
+   its own mark (#425): nothing is kept between calls, so a file that arrived, changed or went is seen by the next
+   one. A new count does not start while the last one is still under way (the marks still move); the next 20 s tick
+   counts again.
 3. **Since you looked.** Opening a task with news, or coming back to the window with a task on screen, shows a line
    under the team bar: how many are new, the newest three with send-backs, reports and sign-offs first, a Record
    button (with how many more) and ×. It goes when closed or when another task opens; the task then counts as seen.
@@ -32,8 +36,11 @@ things that happened while he was away one glance.
 ## Checks
 
 - Rust: counts per task from each task's own mark; a task not asked, or no longer listed, is left out; old files are
-  not read, while the whole record still is.
-- Unit: ordering and filtering, reading marks back, dropping marks of deleted tasks.
+  not read, while the whole record still is. One count of eight tasks reads each inbox file newer than the earliest
+  mark exactly once, gives each task the count its own record gives, and sees a file that arrives, changes or goes.
+- Unit: ordering and filtering, reading marks back, dropping marks of deleted tasks; a count asked for while the last
+  one is under way does not start (a new task still gets its mark), the one under way still shows its answer, and one
+  that failed lets the next start.
 - Browser (real main.ts, small backend): a count on another task and none on the one on screen; opening it shows the
   line in the right order, the Record button opens the record, × marks it seen and it does not come back; a first
   look flags nothing; a task of one conversation shows its count on its row; leaving the window and coming back

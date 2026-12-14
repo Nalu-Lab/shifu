@@ -39,7 +39,7 @@ pub struct Event {
 /// How much of a message's first line the record keeps.
 const SHOWN: usize = 160;
 
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 struct Message {
     id: String,
     agent: String,
@@ -115,15 +115,59 @@ pub fn events(home: &Path, task_id: &str, names: &[String]) -> Res<Vec<Event>> {
 /// event is dated at or before its file's last write.
 fn events_after(home: &Path, task_id: &str, names: &[String], after: u64) -> Res<Vec<Event>> {
     let members = Members::read(home, names);
-    let mut out = messages(home, &members, after)?;
-    out.extend(answers(home, after)?.into_iter().filter(|e| members.was(e.from.as_deref(), e.at) || members.was(e.to.as_deref(), e.at)));
+    task_events_in(home, task_id, &members, after, &Shared::read(home, after, Some(&members))?)
+}
+
+/// What every task's record is drawn from in the inbox and the answers, read once for any number of tasks (#425).
+/// Only files last written after `after` are read, so it serves every task whose mark is `after` or later. Read for
+/// one task (`only`), it keeps just that task's messages.
+struct Shared {
+    sent: Vec<Sent>,
+    answers: Vec<Event>,
+}
+
+/// One message file, read and parsed once; which tasks it belongs to is decided per task from these fields.
+struct Sent {
+    /// When its file was last written; none when that could not be read (it is then read for every task).
+    written: Option<u64>,
+    message: Message,
+    sender: Option<String>,
+    /// Its record event, made the first time a task claims it (a long message's whole text is read only then).
+    event: std::cell::OnceCell<Option<Event>>,
+}
+
+#[cfg(test)]
+thread_local! {
+    /// How many inbox message files have been read on this thread: a count reads each once, whatever the tasks.
+    static INBOX_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+impl Sent {
+    /// It went to one of the task's conversations, or was sent by one.
+    fn belongs(&self, members: &Members) -> bool {
+        let m = &self.message;
+        members.got(&m.agent, m.agent_created_at) || members.was(self.sender.as_deref(), m.created_at)
+    }
+}
+
+impl Shared {
+    fn read(home: &Path, after: u64, only: Option<&Members>) -> Res<Self> {
+        Ok(Shared { sent: sent(home, after, only), answers: answers(home, after)? })
+    }
+}
+
+/// The events of task `task_id`, whose conversations are `members`, later than `after`, from `shared` (read with a
+/// time no later than `after`), oldest first.
+fn task_events_in(home: &Path, task_id: &str, members: &Members, after: u64, shared: &Shared) -> Res<Vec<Event>> {
+    let mut out = messages(members, after, &shared.sent);
+    out.extend(shared.answers.iter().filter(|e| e.at > after && (members.was(e.from.as_deref(), e.at) || members.was(e.to.as_deref(), e.at))).cloned());
     // Sign-offs too: a history last written by then has nothing later (and is not read, nor checked, here).
     let signoffs = home.join("signoffs").join(format!("{task_id}.jsonl"));
     // Missing, or last written by then; any other failure to look is an error, so nothing unread is passed over.
     let stale = after > 0 && match std::fs::metadata(&signoffs) {
         Ok(meta) => written(&meta) <= after,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => true,
-        Err(e) => return Err(e.to_string().into()),
+        Err(e) => return Err(e.to_string()),
     };
     for row in if stale { Vec::new() } else { crate::sign::signed(home, task_id)? } {
         out.push(Event {
@@ -164,11 +208,15 @@ pub fn task_events(home: &Path, task_id: &str, limit: usize) -> Res<Vec<Event>> 
 /// How many events each task in `since` has had after the time given for it (Unix seconds): what is new in it since
 /// it was last looked at (#373). A task no longer in the list is left out.
 pub fn new_counts(home: &Path, since: &BTreeMap<String, u64>) -> Res<BTreeMap<String, usize>> {
+    let tasks: Vec<_> = task_list(home)?.into_iter().filter_map(|(id, agents)| since.get(&id).map(|&after| (id, agents, after))).collect();
     let mut out = BTreeMap::new();
-    for (id, agents) in task_list(home)? {
-        let Some(&after) = since.get(&id) else { continue };
+    let Some(earliest) = tasks.iter().map(|(_, _, after)| *after).min() else { return Ok(out) };
+    // The inbox and the answers are read once for all the tasks, from the earliest mark (#425): every file a task's
+    // own count would read is in it, and each task then takes what is later than its own mark.
+    let Ok(shared) = Shared::read(home, earliest, None) else { return Ok(out) };
+    for (id, agents, after) in tasks {
         // One task whose record cannot be read is left out; the others are still counted.
-        let Ok(events) = events_after(home, &id, &agents, after) else { continue };
+        let Ok(events) = task_events_in(home, &id, &Members::read(home, &agents), after, &shared) else { continue };
         out.insert(id, events.len());
     }
     Ok(out)
@@ -211,31 +259,44 @@ fn written(meta: &std::fs::Metadata) -> u64 {
     meta.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map_or(0, |d| d.as_secs())
 }
 
-/// The messages conversations sent each other. Shifu's own notes (a task's goal, its lead) and late answers (they
-/// are in the record from their reply file) are left out, and so is a message cancelled before it went in.
-fn messages(home: &Path, members: &Members, after: u64) -> Res<Vec<Event>> {
+/// The inbox's message files last written after `after` (all of them for 0), each read and parsed once; with
+/// `only`, just those of that task.
+fn sent(home: &Path, after: u64, only: Option<&Members>) -> Vec<Sent> {
     let mut out = Vec::new();
-    let Ok(dirs) = std::fs::read_dir(home.join("inbox")) else { return Ok(out) };
+    let Ok(dirs) = std::fs::read_dir(home.join("inbox")) else { return out };
     for dir in dirs.flatten() {
         let Ok(files) = std::fs::read_dir(dir.path()) else { continue };
         for file in files.flatten() {
             let path = file.path();
             if path.extension().is_none_or(|x| x != "json") { continue; }
-            if after > 0 && file.metadata().is_ok_and(|m| written(&m) <= after) { continue; }
+            let written = file.metadata().ok().map(|m| written(&m));
+            if after > 0 && written.is_some_and(|w| w <= after) { continue; }
+            #[cfg(test)]
+            INBOX_READS.with(|n| n.set(n.get() + 1));
             let Ok(text) = std::fs::read_to_string(&path) else { continue };
             let Ok(message) = serde_json::from_str::<Message>(&text) else { continue };
-            // Whether it is the task's is told from what was typed; only then is a long one's whole text read.
-            // An older long message keeps only a short start of its text; its sender is then read from the whole.
+            // Whether it is a task's is told from what was typed; an older long message keeps only a short start of
+            // its text, and its sender is then read from the whole.
             let sender = message.from.clone()
                 .or_else(|| said(&message.text).and_then(|s| s.from))
                 .or_else(|| message.full_text.as_deref().and_then(read_start).and_then(|t| said(&t).and_then(|s| s.from)));
-            if !(members.got(&message.agent, message.agent_created_at) || members.was(sender.as_deref(), message.created_at)) {
-                continue;
-            }
-            if let Some(event) = message_event(message) { out.push(event); }
+            let sent = Sent { written, message, sender, event: std::cell::OnceCell::new() };
+            if only.is_none_or(|members| sent.belongs(members)) { out.push(sent); }
         }
     }
-    Ok(out)
+    out
+}
+
+/// The messages conversations sent each other. Shifu's own notes (a task's goal, its lead) and late answers (they
+/// are in the record from their reply file) are left out, and so is a message cancelled before it went in.
+fn messages(members: &Members, after: u64, sent: &[Sent]) -> Vec<Event> {
+    let mut out = Vec::new();
+    for s in sent {
+        if after > 0 && s.written.is_some_and(|w| w <= after) { continue; }
+        if !s.belongs(members) { continue; }
+        if let Some(event) = s.event.get_or_init(|| message_event(s.message.clone())) { out.push(event.clone()); }
+    }
+    out
 }
 
 fn message_event(m: Message) -> Option<Event> {
@@ -417,6 +478,20 @@ pub fn cmd_record(args: &[String]) -> Res<()> {
 mod tests {
     use super::*;
 
+
+    /// A folder this test makes itself: `create_dir` refuses one already there, so a test's cleanup can only remove
+    /// what it created, never a folder someone else left under the same name.
+    fn fresh_home(tag: &str) -> std::path::PathBuf {
+        let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        (0..1000)
+            .map(|n| std::env::temp_dir().join(format!("shifu-record-{tag}-{}-{nanos}-{n}", std::process::id())))
+            .find(|dir| match std::fs::create_dir(dir) {
+                Ok(()) => true,
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => false,
+                Err(e) => panic!("cannot make {}: {e}", dir.display()),
+            })
+            .expect("a free folder name")
+    }
     #[test]
     fn a_message_says_who_sent_it_in_either_language_or_in_its_from_field() {
         let said = |t: &str| said(t).map(|s| (s.from, s.asked, s.text.to_string()));
@@ -450,8 +525,7 @@ mod tests {
 
     #[test]
     fn a_task_s_record_has_its_messages_answers_and_sign_offs_in_time_order_and_nothing_else() {
-        let home = std::env::temp_dir().join(format!("shifu-record-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&home);
+        let home = fresh_home("record");
         let write = |rel: &str, text: &str| {
             let p = home.join(rel);
             std::fs::create_dir_all(p.parent().unwrap()).unwrap();
@@ -534,8 +608,7 @@ mod tests {
     }
     #[test]
     fn what_is_new_in_each_task_is_counted_from_its_own_time_and_old_files_are_not_read() {
-        let home = std::env::temp_dir().join(format!("shifu-record-new-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&home);
+        let home = fresh_home("new");
         let write = |rel: &str, text: &str| {
             let p = home.join(rel);
             std::fs::create_dir_all(p.parent().unwrap()).unwrap();
@@ -581,9 +654,66 @@ mod tests {
     }
 
     #[test]
-    fn the_catch_up_line_counts_everything_unread_and_names_where_work_ended_first() {
-        let home = std::env::temp_dir().join(format!("shifu-record-unread-{}", std::process::id()));
+    fn one_count_reads_the_inbox_once_for_every_task_and_counts_as_each_task_alone_would() {
+        let home = fresh_home("once");
+        let write = |rel: &str, text: &str, at: u64| {
+            let p = home.join(rel);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(&p, text).unwrap();
+            std::fs::File::options().write(true).open(&p).unwrap().set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(at)).unwrap();
+        };
+        // Eight tasks of two conversations each; every message goes from one task's conversation to the next task's,
+        // so it belongs to two tasks. Files are last written at 100..=339, each a second after it was sent.
+        let tasks = 8u64;
+        let list: Vec<_> = (0..tasks).map(|t| serde_json::json!({"id": format!("t-{t}"), "agents": [format!("a{t}"), format!("b{t}")]})).collect();
+        write("tasks.json", &serde_json::json!({"tasks": list}).to_string(), 1);
+        let files = 240u64;
+        for i in 0..files {
+            let (t, u) = (i % tasks, (i + 1) % tasks);
+            let (to, from) = (format!("a{u}"), format!("b{t}"));
+            let kind = ["tell", "report", "ask"][(i % 3) as usize];
+            let phase = if i % 17 == 0 { "cancelled" } else { "received" };
+            write(&format!("inbox/{to}/m-{i}.json"), &serde_json::json!({"id": format!("m-{i}"), "agent": to, "session_id": null,
+                "pane": "%1", "cwd": "/w", "agent_created_at": 0, "created_at": 99 + i, "text": format!("(from {from}) note {i}"),
+                "phase": phase, "reason": null, "from": from, "sent_as": kind}).to_string(), 100 + i);
+        }
+        // Answers, between two tasks' conversations, saved at 150 and 300.
+        for (n, at) in [(1u64, 150u64), (2, 300)] {
+            write(&format!("asks/ask-{n}.json"), &format!(r#"{{"id":"ask-{n}","asker":"a{n}","asker_title":"a{n}","target":"b{}","target_title":"T","question":"q","pid":1}}"#, n + 3), 1);
+            write(&format!("asks/ask-{n}.reply"), "an answer", at);
+        }
+        write("signoffs/t-2.jsonl", "{\"at\":250,\"by\":\"a2\",\"task_id\":\"t-2\",\"task\":\"T\",\"verdict\":\"approved\",\"checked\":\"ok\"}\n", 250);
+        // Each task its own mark, the earliest at 160: 61 files were last written by then (100..=160) and are not read at all.
+        let since: BTreeMap<String, u64> = (0..tasks).map(|t| (format!("t-{t}"), 160 + 20 * t)).collect();
+        INBOX_READS.with(|n| n.set(0));
+        let counts = new_counts(&home, &since).unwrap();
+        assert_eq!(INBOX_READS.with(|n| n.get()), (files - 61) as usize, "each inbox file newer than the earliest mark is read once, not once per task");
+        // The same counts as each task's own record gives from its own mark.
+        for t in 0..tasks {
+            let id = format!("t-{t}");
+            let alone = events_after(&home, &id, &[format!("a{t}"), format!("b{t}")], since[&id]).unwrap().len();
+            assert_eq!(counts[&id], alone, "{id}");
+        }
+        // And the counts the per-task walk before #425 gave on this home, so the shared read changes no number.
+        let expect = |n: [usize; 8]| n.iter().enumerate().map(|(t, &n)| (format!("t-{t}"), n)).collect::<BTreeMap<_, _>>();
+        assert_eq!(counts, expect([43, 36, 34, 28, 22, 19, 13, 9]));
+        // A file that arrives, one that changes and one that is removed are seen by the next count.
+        let before = counts["t-0"];
+        write("inbox/a0/late.json", &serde_json::json!({"id": "late", "agent": "a0", "session_id": null, "pane": "%1", "cwd": "/w",
+            "agent_created_at": 0, "created_at": 400, "text": "(from b7) late", "phase": "received", "reason": null, "from": "b7"}).to_string(), 400);
+        assert_eq!(new_counts(&home, &since).unwrap()["t-0"], before + 1);
+        write("inbox/a0/late.json", &serde_json::json!({"id": "late", "agent": "a0", "session_id": null, "pane": "%1", "cwd": "/w",
+            "agent_created_at": 0, "created_at": 400, "text": "(from b7) late", "phase": "cancelled", "reason": null, "from": "b7"}).to_string(), 401);
+        assert_eq!(new_counts(&home, &since).unwrap()["t-0"], before);
+        std::fs::remove_file(home.join("inbox/a1/m-232.json")).unwrap();
+        let after = new_counts(&home, &since).unwrap();
+        assert_eq!(after, expect([42, 35, 34, 28, 22, 19, 13, 9]));
         let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn the_catch_up_line_counts_everything_unread_and_names_where_work_ended_first() {
+        let home = fresh_home("unread");
         let write = |rel: &str, text: &str| {
             let p = home.join(rel);
             std::fs::create_dir_all(p.parent().unwrap()).unwrap();
