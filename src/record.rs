@@ -114,11 +114,13 @@ pub fn events(home: &Path, task_id: &str, names: &[String]) -> Res<Vec<Event>> {
 /// The task's events later than `after` (Unix seconds), oldest first. Files last written by then are not read: an
 /// event is dated at or before its file's last write.
 fn events_after(home: &Path, task_id: &str, names: &[String], after: u64) -> Res<Vec<Event>> {
-    task_events_in(home, task_id, &Members::read(home, names), after, &Shared::read(home, after)?)
+    let members = Members::read(home, names);
+    task_events_in(home, task_id, &members, after, &Shared::read(home, after, Some(&members))?)
 }
 
 /// What every task's record is drawn from in the inbox and the answers, read once for any number of tasks (#425).
-/// Only files last written after `after` are read, so it serves every task whose mark is `after` or later.
+/// Only files last written after `after` are read, so it serves every task whose mark is `after` or later. Read for
+/// one task (`only`), it keeps just that task's messages.
 struct Shared {
     sent: Vec<Sent>,
     answers: Vec<Event>,
@@ -140,9 +142,17 @@ thread_local! {
     static INBOX_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
+impl Sent {
+    /// It went to one of the task's conversations, or was sent by one.
+    fn belongs(&self, members: &Members) -> bool {
+        let m = &self.message;
+        members.got(&m.agent, m.agent_created_at) || members.was(self.sender.as_deref(), m.created_at)
+    }
+}
+
 impl Shared {
-    fn read(home: &Path, after: u64) -> Res<Self> {
-        Ok(Shared { sent: sent(home, after), answers: answers(home, after)? })
+    fn read(home: &Path, after: u64, only: Option<&Members>) -> Res<Self> {
+        Ok(Shared { sent: sent(home, after, only), answers: answers(home, after)? })
     }
 }
 
@@ -203,7 +213,7 @@ pub fn new_counts(home: &Path, since: &BTreeMap<String, u64>) -> Res<BTreeMap<St
     let Some(earliest) = tasks.iter().map(|(_, _, after)| *after).min() else { return Ok(out) };
     // The inbox and the answers are read once for all the tasks, from the earliest mark (#425): every file a task's
     // own count would read is in it, and each task then takes what is later than its own mark.
-    let Ok(shared) = Shared::read(home, earliest) else { return Ok(out) };
+    let Ok(shared) = Shared::read(home, earliest, None) else { return Ok(out) };
     for (id, agents, after) in tasks {
         // One task whose record cannot be read is left out; the others are still counted.
         let Ok(events) = task_events_in(home, &id, &Members::read(home, &agents), after, &shared) else { continue };
@@ -249,8 +259,9 @@ fn written(meta: &std::fs::Metadata) -> u64 {
     meta.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map_or(0, |d| d.as_secs())
 }
 
-/// The inbox's message files last written after `after` (all of them for 0), each read and parsed once.
-fn sent(home: &Path, after: u64) -> Vec<Sent> {
+/// The inbox's message files last written after `after` (all of them for 0), each read and parsed once; with
+/// `only`, just those of that task.
+fn sent(home: &Path, after: u64, only: Option<&Members>) -> Vec<Sent> {
     let mut out = Vec::new();
     let Ok(dirs) = std::fs::read_dir(home.join("inbox")) else { return out };
     for dir in dirs.flatten() {
@@ -269,7 +280,8 @@ fn sent(home: &Path, after: u64) -> Vec<Sent> {
             let sender = message.from.clone()
                 .or_else(|| said(&message.text).and_then(|s| s.from))
                 .or_else(|| message.full_text.as_deref().and_then(read_start).and_then(|t| said(&t).and_then(|s| s.from)));
-            out.push(Sent { written, message, sender, event: std::cell::OnceCell::new() });
+            let sent = Sent { written, message, sender, event: std::cell::OnceCell::new() };
+            if only.is_none_or(|members| sent.belongs(members)) { out.push(sent); }
         }
     }
     out
@@ -281,11 +293,8 @@ fn messages(members: &Members, after: u64, sent: &[Sent]) -> Vec<Event> {
     let mut out = Vec::new();
     for s in sent {
         if after > 0 && s.written.is_some_and(|w| w <= after) { continue; }
-        let m = &s.message;
-        if !(members.got(&m.agent, m.agent_created_at) || members.was(s.sender.as_deref(), m.created_at)) {
-            continue;
-        }
-        if let Some(event) = s.event.get_or_init(|| message_event(m.clone())) { out.push(event.clone()); }
+        if !s.belongs(members) { continue; }
+        if let Some(event) = s.event.get_or_init(|| message_event(s.message.clone())) { out.push(event.clone()); }
     }
     out
 }

@@ -180,10 +180,9 @@ export class SinceLooked {
   }
 
   /** Counts for the tasks not on screen. Tasks never looked at start now, so old history is not flagged. Call it on
-   *  a timer while the window is shown. While the last count is still under way it does nothing: that count's answer
-   *  is still taken (less any task whose mark moved meanwhile), and the timer's next call counts again. */
+   *  a timer while the window is shown. While the last count is still under way it only moves the marks: that
+   *  count's answer is still taken (less any task whose mark moved meanwhile), and the timer's next call counts again. */
   async refresh(): Promise<void> {
-    if (this.counting) return;
     const ids = this.hooks.tasks();
     if (!ids.length) return;
     const now = this.now();
@@ -202,6 +201,7 @@ export class SinceLooked {
     }
     this.seen = seen;
     if (changed) saveSeen(this.seen, this.storage);
+    if (this.counting) return;
     const asked = { ...this.seen };
     if (watched) delete asked[watched.id];
     this.counting = true;

@@ -41,9 +41,10 @@ describe("since you looked", () => {
       const store = new Map<string, string>([["shifu.seenTasks", JSON.stringify({ "t-1": 5, "t-2": 5 })]]);
       const storage = { getItem: (k: string) => store.get(k) ?? null, setItem: (k: string, v: string) => void store.set(k, v) } as unknown as Storage;
       const shown: Map<string, number>[] = [];
+      const ids = ["t-1", "t-2"];
       const since = new SinceLooked({
         current: () => null,
-        tasks: () => ["t-1", "t-2"],
+        tasks: () => ids,
         looking: () => false,
         unread: () => Promise.reject(new Error("not asked")),
         counts,
@@ -52,7 +53,7 @@ describe("since you looked", () => {
         report,
         now: () => 100,
       }, storage);
-      return { since, shown };
+      return { since, shown, ids, store };
     };
 
     it("do not start while the last one is still under way, and its answer is still shown (#425)", async () => {
@@ -74,6 +75,20 @@ describe("since you looked", () => {
       calls[1].answer({ "t-1": 3, "t-2": 1 });
       await second;
       expect(shown.at(-1)).toEqual(new Map([["t-1", 3], ["t-2", 1]]));
+    });
+
+    it("still give a new task its mark while one is under way, so what comes for it next is counted", async () => {
+      const calls: { since: Seen; answer: (c: Record<string, number>) => void }[] = [];
+      const { since, ids, store } = made((asked) => new Promise((answer) => calls.push({ since: asked, answer })));
+      const first = since.refresh();
+      ids.push("t-3");
+      void since.refresh();
+      expect(calls).toHaveLength(1);
+      expect(JSON.parse(store.get("shifu.seenTasks")!)).toEqual({ "t-1": 5, "t-2": 5, "t-3": 100 });
+      calls[0].answer({});
+      await first;
+      void since.refresh();
+      expect(calls[1].since).toEqual({ "t-1": 5, "t-2": 5, "t-3": 100 });
     });
 
     it("start again after one that failed", async () => {
