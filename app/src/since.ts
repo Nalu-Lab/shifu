@@ -79,7 +79,8 @@ export class SinceLooked {
   private pending = false;
   /** Tells a read's answer from a later one's. */
   private asking = 0;
-  private counting = 0;
+  /** A count is under way: the timer's next one waits for it, so counts never pile up behind a slow inbox (#425). */
+  private counting = false;
 
   constructor(private readonly hooks: SinceHooks, storage?: Storage) {
     this.storage = storage ?? localStorage;
@@ -179,8 +180,10 @@ export class SinceLooked {
   }
 
   /** Counts for the tasks not on screen. Tasks never looked at start now, so old history is not flagged. Call it on
-   *  a timer while the window is shown. */
+   *  a timer while the window is shown. While the last count is still under way it does nothing: that count's answer
+   *  is still taken (less any task whose mark moved meanwhile), and the timer's next call counts again. */
   async refresh(): Promise<void> {
+    if (this.counting) return;
     const ids = this.hooks.tasks();
     if (!ids.length) return;
     const now = this.now();
@@ -201,15 +204,16 @@ export class SinceLooked {
     if (changed) saveSeen(this.seen, this.storage);
     const asked = { ...this.seen };
     if (watched) delete asked[watched.id];
-    const counted = ++this.counting;
+    this.counting = true;
     try {
       const counts = await this.hooks.counts(asked);
-      if (counted !== this.counting) return;
       // A mark that moved meanwhile (the task was opened or closed) makes its count out of date.
       this.latest = new Map(Object.entries(counts).filter(([id, n]) => n > 0 && this.seen[id] === asked[id]));
       this.hooks.setCounts(this.others());
     } catch (error) {
       this.hooks.report(error);
+    } finally {
+      this.counting = false;
     }
   }
 
