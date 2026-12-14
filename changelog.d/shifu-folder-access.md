@@ -1,2 +1,0 @@
-- 在 Shifu 菜单中选「检查文件夹权限」，可分别测试应用和后台终端能否读写桌面、文稿或下载文件夹，不会中断对话。（还没装）
-- Choose Check Folder Access in the Shifu menu to test Desktop, Documents or Downloads from the app and terminal server without interrupting chats. (Not installed yet.)
