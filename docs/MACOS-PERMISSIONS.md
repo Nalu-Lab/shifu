@@ -26,7 +26,18 @@ macOS remembers folder and privacy permissions (Desktop, Documents, Full Disk Ac
 
 **Who is affected:** anyone upgrading from 0.4.6 or earlier to 0.4.7 while chats or the remote server are running. A fresh install, or a later update signed with the same Developer ID, is not affected.
 
-## How to recover (for users)
+## Check a folder before restarting anything
+
+Choose **Shifu → Check Folder Access** and the affected folder. Confirm to run two checks, one from the app and another through the running local tmux server. Each lists the folder without reporting names, writes and reads a small temporary file, then removes it. macOS may ask for access. No check runs at startup.
+
+- If both pass, check the original file and the agent’s own restrictions. A new test file does not exercise an existing file’s permissions.
+- If only the terminal fails, save work and let tasks finish before closing all local sessions. Open one local chat and check again. A different startup version is a clue, not proof of a permission problem.
+- If the server does not answer, check that a local chat is running. No response does not establish denial.
+- If the app cannot list the folder, verify the path and System Settings → Privacy & Security → Files and Folders. A failed write leaves content reading untested.
+
+The session count includes retained sessions. No chat is closed by the check. Older servers may lack a version marker. The installation timestamp is only an estimate in that case.
+
+## How to recover from the signing change (for users)
 
 1. Quit Shifu, then **restart the Mac** once. This stops every program the old version started.
 2. Open Shifu. Allow each prompt once; each protected area asks only once.
