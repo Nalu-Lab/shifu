@@ -14,7 +14,7 @@ const MAX_READ: u64 = 30 * 1024 * 1024;
 const MAX_EDIT: usize = 2 * 1024 * 1024;
 const MAX_DOCX_PREVIEW: usize = 8 * 1024 * 1024;
 /// A dropped file is copied into Shifu's home, so a stray drag of a disk image does not fill the disk.
-const MAX_DROP: usize = 100 * 1024 * 1024;
+pub(crate) const MAX_DROP: usize = 100 * 1024 * 1024;
 /// How many names to try before giving up on a temp file or a dropped copy.
 const NAME_TRIES: u64 = 1000;
 

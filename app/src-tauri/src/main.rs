@@ -21,6 +21,7 @@ mod jev;
 mod language;
 mod notify;
 mod daily;
+mod dragpaths;
 mod pm;
 mod power;
 mod preview;
@@ -740,6 +741,13 @@ fn drop_save(cfg: State<Config>, request: tauri::ipc::Request) -> Result<String,
     files::save_drop(&cfg.home.join("drops"), &name, bytes, stamp)
 }
 
+/// For dropped files over the copy cap: each one's real path, read from the drag pasteboard and given only when its
+/// name and size match (dragpaths.rs), else `null`. Nothing is read from the files themselves.
+#[tauri::command]
+fn drop_paths(files: Vec<dragpaths::Dropped>) -> Vec<Option<String>> {
+    dragpaths::match_dropped(&files, &dragpaths::SystemDragPasteboard)
+}
+
 fn percent_decode(s: &str) -> String {
     let b = s.as_bytes();
     let mut out = Vec::with_capacity(b.len());
@@ -1212,6 +1220,7 @@ fn main() {
             preview::preview_release,
             file_save,
             drop_save,
+            drop_paths,
             app_name,
             agent_resume,
             agent_retry,
