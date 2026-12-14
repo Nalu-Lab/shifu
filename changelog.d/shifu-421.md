@@ -1,2 +1,0 @@
-- 侧栏收起时，左侧工具栏的侧栏按钮右上角会显示一个小数字：有几个对话在等你，和 Dock 图标上的数字一样；没有在等的就不显示。按钮的提示也会说「显示侧栏 — 3 个在等你」。
-- With the sidebar hidden, the sidebar button on the left rail shows a small count of the conversations waiting for you, the same number as the Dock badge; nothing waiting shows nothing. The button's tooltip says it too, e.g. "Show Sidebar — 3 waiting for you".
