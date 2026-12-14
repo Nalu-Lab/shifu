@@ -97,6 +97,19 @@ it.skipIf(!connector)("text being composed wraps inside the terminal from the cu
     expect(m.view.bottom).toBeLessThanOrEqual(m.screen.bottom + 0.5);
     expect(m.endInSight).toBe(true);
 
+    // From the last column it starts further left, so wide characters are not cut off.
+    await open(12, 40);
+    await page.evaluate(() => new Promise(resolve => window.term.write("\x1b[40G", resolve)));
+    await compose("ＷＷＷＷ" + SPOKEN);
+    m = await measure();
+    expect(m.cursor.x).toBe(39);
+    expect(m.view.right).toBeLessThanOrEqual(m.screen.right + 0.5);
+    expect(m.view.right - m.view.left).toBeGreaterThanOrEqual(8 * m.cell.width - 0.5);
+    expect(await page.evaluate(() => {
+      const view = document.querySelector(".composition-view");
+      return view.scrollWidth <= view.clientWidth;
+    })).toBe(true);
+
     // A short input-method composition (pinyin) stays on one line at the cursor, as xterm.js puts it, so the
     // candidate window still opens there.
     await open(12, 40);
