@@ -68,6 +68,16 @@ it.skipIf(!connector)("text being composed wraps inside the terminal from the cu
     expect(m.textarea.top).toBeCloseTo(m.view.bottom - m.cell.height, 0);
     expect(m.textarea.height).toBeCloseTo(m.cell.height, 0);
 
+    // Emptied while still composing (the input method cleared its text), it keeps one cell's height, and so does
+    // the textarea xterm.js sizes from it.
+    await page.evaluate(async () => {
+      window.term.textarea.dispatchEvent(new CompositionEvent("compositionupdate", { data: "" }));
+      await new Promise(resolve => setTimeout(resolve, 20));
+    });
+    m = await measure();
+    expect(m.view.height).toBeCloseTo(m.cell.height, 0);
+    expect(m.textarea.height).toBeCloseTo(m.cell.height, 0);
+
     // Committed, it is typed as it was composed, and the view goes away.
     await page.evaluate((text) => {
       const textarea = window.term.textarea;
