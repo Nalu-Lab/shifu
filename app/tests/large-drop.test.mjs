@@ -64,11 +64,16 @@ function scene(name, located, body) {
   }, 30000);
 }
 
-const after = (page, withSmall) => page.evaluate(async (small) => {
-  window.drop(small);
-  await window.settle();
-  return { shown: window.__shown, typed: window.__typed, calls: window.__calls };
-}, withSmall);
+/** Drops, waits until the footer has said something and, when `typedEnd` is given, until the terminal input ends
+ *  with it; then a moment more, so anything that should not happen has had the chance to. */
+async function after(page, withSmall, typedEnd) {
+  await page.evaluate((small) => window.drop(small), withSmall);
+  await page.waitForFunction((end) => window.__shown.length > 0 && (!end || window.__typed.endsWith(end)), typedEnd, { timeout: 10000 });
+  return page.evaluate(async () => {
+    await window.settle();
+    return { shown: window.__shown, typed: window.__typed, calls: window.__calls };
+  });
+}
 
 scene("a big file whose path cannot be found says how to paste it, and nothing goes in", [null], async (page) => {
   const { shown, typed, calls } = await after(page, true);
@@ -80,7 +85,7 @@ scene("a big file whose path cannot be found says how to paste it, and nothing g
 });
 
 scene("a big file found on the drag pasteboard goes in as its own path, the small one as a copy", ["/Users/me/Movies/会议 录像.mp4"], async (page) => {
-  const { shown, typed, calls } = await after(page, true);
+  const { shown, typed, calls } = await after(page, true, ".mp4 ");
   // Escaped as every pasted path is (links.ts shellEscape).
   expect(typed).toBe("/h/drops/1-small.png /Users/me/Movies/会议\\ 录像.mp4 ");
   expect(calls.drop_save).toEqual(["bytes"]);
