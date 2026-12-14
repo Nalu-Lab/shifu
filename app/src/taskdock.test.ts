@@ -83,6 +83,28 @@ function pause(store: FakeStore, what: "load" | "save", id: string): () => void 
 const panelsOf = (store: FakeStore, id: string) => Object.keys(JSON.parse(store.files.get(id)!).panels);
 
 describe("TaskDock", () => {
+  it("applies background CLI moves to the open tabs and the next restored layout", async () => {
+    const owners = new Map([["moving", "A"], ["stay", "A"]]);
+    const { dock, td, errors } = setup(owners);
+    await td.show("B", ["b"]);
+    await td.show("A", ["stay", "moving"]);
+    owners.set("moving", "B");
+    await td.moveAgent("moving", "B", ["A", "B"], true);
+    expect(dock.panels).toEqual(["stay"]);
+    await td.show("B", ["b"]);
+    expect(dock.panels).toEqual(["b", "moving"]);
+    owners.set("new", "B");
+    let behind = false;
+    const open = dock.openAgents.bind(dock);
+    dock.openAgents = (names, background = false) => { behind = background; open(names); };
+    await td.moveAgent("new", "B", ["A", "B"], true);
+    expect(behind).toBe(true);
+    expect(dock.panels).toEqual(["b", "moving", "new"]);
+    await td.show("A", ["stay"]);
+    expect(dock.panels).toEqual(["stay"]);
+    expect(errors).toEqual([]);
+  });
+
   it("keeps both tasks' layouts through several switches, even with edits right before a switch", async () => {
     const { dock, store, td, errors } = setup();
     await td.show("A", ["a1"]);

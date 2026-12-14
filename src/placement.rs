@@ -66,14 +66,22 @@ impl Destination {
     }
 
     pub fn assign(self, cfg: &Config, name: &str) -> Res<()> {
-        taskfile::write(cfg, &taskfile::move_agent_file(self.file, name, &self.id))
+        place(cfg, self.file, name, &self.id)
     }
+}
+
+// Store membership and its tab request in one atomic write. The desktop may be closed.
+fn place(cfg: &Config, file: TaskFile, name: &str, id: &str) -> Res<()> {
+    let mut file = taskfile::move_agent_file(file, name, id);
+    file.pending_cli_tabs.insert(name.into(), id.into());
+    taskfile::write(cfg, &file)
 }
 
 pub(crate) fn rollback(cfg: &Config, name: &str) -> Res<()> {
     let _lock = taskfile::lock(cfg)?;
     if agent::load(name)?.is_some() { return Ok(()); }
     let mut file = taskfile::read(cfg)?.unwrap_or_default();
+    file.pending_cli_tabs.remove(name);
     for task in &mut file.tasks {
         task.agents.retain(|a| a != name);
     }
@@ -159,8 +167,7 @@ pub fn run(args: &[String]) -> Res<()> {
                 let dest = target(&file, key, folder)?;
                 ensure_user_task(&cfg, &dest.project, dest.setup)?;
                 if owner.id != dest.id {
-                    let moved = taskfile::move_agent_file(file.clone(), &name, &dest.id);
-                    taskfile::write(&cfg, &moved)?;
+                    place(&cfg, file.clone(), &name, &dest.id)?;
                 }
                 show(dest, Some((&name, &record.cwd)), json);
             } else { show(owner, Some((&name, &record.cwd)), json); }

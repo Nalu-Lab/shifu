@@ -66,6 +66,7 @@ import {
   taskGoalsGet,
   taskSetCurrent,
   tasksLoad,
+  cliTabsApplied,
   type CliReport,
   setBeforeAgentStart,
   setBeforeRelaunch,
@@ -227,9 +228,18 @@ async function main() {
   setTaskFile(file);
   /** The task list, read again after every change and applied one read at a time (nav.ts): a command's own reply
    *  is never applied, since a change made after it may already be on screen (#317). */
-  const syncTasks = coalescingSync(tasksLoad, (latest) => {
+  const syncTasks = coalescingSync(tasksLoad, async (latest) => {
     savedCurrent = latest.current;
     setTaskFile(latest);
+    // CLI writes can arrive before the agent watcher, or while the app is closed. Use the same
+    // serialized layout updates as dragging a tab, without taking focus from the current tab.
+    const pending = Object.entries(latest.pending_cli_tabs ?? {});
+    if (!pending.length) return;
+    if (pending.some(([name]) => !findAgent(name))) await syncAgents();
+    const ids = latest.tasks.map(t => t.id);
+    const ready = pending.filter(([name, id]) => findAgent(name) && taskOfAgent(latest.tasks, name)?.id === id);
+    for (const [name, id] of ready) await workspace.moved(name, id, ids, true);
+    if (ready.length) await cliTabsApplied(Object.fromEntries(ready));
   }, reportError);
   /** The current task as the backend had it at the last read: where to go when the selected task is deleted. */
   let savedCurrent = file.current;

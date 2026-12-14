@@ -14,7 +14,7 @@ export interface DockPort {
   clear(): void;
   /** Throws on a layout it cannot read. */
   fromJSON(json: string): void;
-  openAgents(names: readonly string[]): void;
+  openAgents(names: readonly string[], behind?: boolean): void;
   closeAgents(names: readonly string[]): void;
   /** Resolves once the layout-change events caused by the calls above have been delivered. */
   settled(): Promise<void>;
@@ -125,10 +125,10 @@ export class TaskDock {
   /** Persist a tab move even for layouts not opened before the app quits. Dockview applies the pending changes
    *  on load, so empty groups, splits and file tabs stay under its own layout rules. Once applied the marker is
    *  gone: deliberately sharing the agent in another task later still works. */
-  moveAgent(name: string, toId: string, taskIds: readonly string[]): Promise<void> {
+  moveAgent(name: string, toId: string, taskIds: readonly string[], behind = false): Promise<void> {
     return this.run(async () => {
       if (this.owner !== null) {
-        if (this.owner === toId) this.dock.openAgents([name]);
+        if (this.owner === toId) this.dock.openAgents([name], behind);
         else this.dock.closeAgents([name]);
         await this.dock.settled();
         clearTimeout(this.timer);

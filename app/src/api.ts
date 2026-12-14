@@ -109,6 +109,7 @@ export const dailyOpen = (kind: string, pick: { model: string | null; effort: st
   starting<Changed>(kind, "daily_open", { kind, ...pick });
 export const searchConversations = (query: string) => invoke<Hit[]>("search_conversations", { query });
 export const modelsList = () => invoke<AgentModels[]>("models_list");
+export const cliTabsApplied = (applied: Record<string, string>) => invoke<void>("cli_tabs_applied", { applied });
 export const tasksLoad = () => invoke<TaskFile>("tasks_load");
 /** An empty `name` makes the backend call the task "任务 N". */
 /** `model`/`effort` null = the CLI's own default. */

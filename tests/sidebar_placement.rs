@@ -65,11 +65,13 @@ fn placement_survives_a_different_cwd_and_a_live_move() {
     }
     assert_eq!(serde_json::from_slice::<Value>(&fs::read(first).unwrap()).unwrap(), here);
     assert_eq!(receipt, here);
+    assert_eq!(tree["pending_cli_tabs"][name], games["task_id"]);
     assert_eq!(here["task_id"], games["task_id"]);
     assert_eq!(here["project"], d.home.join("Workspace").to_str().unwrap());
     assert_eq!(here["cwd"], d.home.join("Workspace/game").to_str().unwrap());
     let moved = d.json(&["move", name, "--task", other["task_id"].as_str().unwrap()]);
     assert_eq!(moved["task"], "Research");
+    assert_eq!(d.json(&["tree"])["pending_cli_tabs"][name], other["task_id"]);
     assert_eq!(moved["cwd"], here["cwd"]);
     assert_eq!(moved, d.json(&["where", name]));
     assert_eq!(d.json(&["tree"])["tasks"][0]["agents"], serde_json::json!([]));
@@ -110,5 +112,6 @@ fn a_failed_launch_releases_both_the_record_and_membership() {
     assert!(!out.status.success());
     assert!(String::from_utf8_lossy(&out.stderr).contains("tmux.conf"));
     assert_eq!(d.json(&["tree"])["tasks"][0]["agents"], serde_json::json!([]));
+    assert!(d.json(&["tree"])["pending_cli_tabs"].is_null());
     assert!(!fs::read_dir(d.home.join("agents")).unwrap().flatten().any(|e| e.path().extension().is_some_and(|x| x == "json")));
 }

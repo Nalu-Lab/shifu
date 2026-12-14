@@ -101,6 +101,7 @@ pub fn repair_names(mut file: TaskFile, agents: &[AgentRef], gone: impl Fn(&str)
             }
         }
     }
+    file.pending_cli_tabs.retain(|name, id| file.tasks.iter().any(|t| t.id == *id && t.agents.contains(name)));
     for (task_id, order) in file.agent_order.iter_mut() {
         if let Some(task) = file.tasks.iter().find(|t| &t.id == task_id) {
             order.retain(|name| task.agents.contains(name));
@@ -244,6 +245,16 @@ impl Drop for Launching<'_> {
 impl Tasks {
     fn current_file(cfg: &Config) -> Res<TaskFile> {
         Ok(read(cfg)?.unwrap_or_default())
+    }
+
+    /// A newer CLI move can land while the dock is saving the previous layout.
+    pub fn tabs_applied(&self, cfg: &Config, applied: std::collections::BTreeMap<String, String>) -> Res<()> {
+        let _held = lock(cfg)?;
+        let mut file = Self::current_file(cfg)?;
+        let before = file.pending_cli_tabs.len();
+        file.pending_cli_tabs.retain(|name, id| applied.get(name) != Some(id));
+        if file.pending_cli_tabs.len() != before { write(cfg, &file)?; }
+        Ok(())
     }
 
     /// Startup: read the file (or migrate from the existing agents) and adopt agents that belong to no task.
@@ -770,6 +781,17 @@ mod tests {
         // A second, unrelated drag on the repaired file still works.
         let got = move_agent_file(got, "stray", "t-3");
         assert_eq!(got.tasks[2].agents, ["r", "stray"]);
+    }
+
+    #[test]
+    fn acknowledging_a_cli_tab_never_consumes_a_later_move() {
+        let (cfg, _) = scratch("cli-tabs");
+        let mut file = three();
+        file.pending_cli_tabs = [("p".into(), "t-1".into()), ("q".into(), "t-2".into())].into();
+        write(&cfg, &file).unwrap();
+        Tasks::default().tabs_applied(&cfg, [("p".into(), "t-3".into()), ("q".into(), "t-2".into())].into()).unwrap();
+        assert_eq!(read(&cfg).unwrap().unwrap().pending_cli_tabs, [("p".into(), "t-1".into())].into());
+        std::fs::remove_dir_all(cfg.home).unwrap();
     }
 
     fn scratch(tag: &str) -> (Config, String) {

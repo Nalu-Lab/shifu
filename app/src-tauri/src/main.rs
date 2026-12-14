@@ -335,6 +335,11 @@ fn limits_refresh(slow: State<limits::SlowLimits>) {
 }
 
 #[tauri::command]
+async fn cli_tabs_applied(app: AppHandle, applied: std::collections::BTreeMap<String, String>) -> Result<(), String> {
+    with_state(app, move |cfg, tasks, _| tasks.tabs_applied(cfg, applied)).await
+}
+
+#[tauri::command]
 async fn tasks_load(app: AppHandle) -> Result<TaskFile, String> {
     with_state(app, |cfg, tasks, _| tasks.load(cfg)).await
 }
@@ -1170,6 +1175,7 @@ fn main() {
             limits_get,
             limits_refresh,
             tasks_load,
+            cli_tabs_applied,
             task_new,
             task_add_agent,
             task_rename,

@@ -78,6 +78,9 @@ pub struct TaskFile {
     /// status-first default.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub agent_order: BTreeMap<String, Vec<String>>,
+    /// CLI placements awaiting the desktop dock, by conversation. The latest destination wins.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub pending_cli_tabs: BTreeMap<String, String>,
 }
 
 /// `t-<ms>`, bumped until it is not taken.
@@ -102,6 +105,7 @@ pub fn move_agent_file(mut file: TaskFile, name: &str, to_id: &str) -> TaskFile 
     if owner.as_deref() == Some(to_id) {
         return file;
     }
+    file.pending_cli_tabs.remove(name);
     for t in &mut file.tasks {
         t.agents.retain(|a| a != name);
     }

@@ -245,7 +245,7 @@ export class Workspace {
       toJSON: () => JSON.stringify(this.api.toJSON()),
       clear: () => this.api.clear(),
       fromJSON: (json) => this.api.fromJSON(JSON.parse(json)),
-      openAgents: (names) => names.filter((n) => findAgent(n)).forEach((n) => this.open(n)),
+      openAgents: (names, behind) => names.filter((n) => findAgent(n)).forEach((n) => this.open(n, undefined, behind)),
       closeAgents: (names) => names.forEach((n) => this.closePanel(n)),
       // dockview delivers layout-change events in a microtask; one macrotask later they are all in.
       settled: () => new Promise((resolve) => setTimeout(resolve, 0)),
@@ -286,9 +286,9 @@ export class Workspace {
   }
 
   /** Save the move in affected layouts too, so restarting cannot bring an old copy back. */
-  moved(name: string, toId: string, taskIds: readonly string[]): Promise<void> {
+  moved(name: string, toId: string, taskIds: readonly string[], behind = false): Promise<void> {
     this.closed = this.closed.filter((tab) => tab.options.id !== name);
-    return this.taskDock.moveAgent(name, toId, taskIds);
+    return this.taskDock.moveAgent(name, toId, taskIds, behind);
   }
 
   /** The task whose layout is on screen; null while switching and when none is. */
