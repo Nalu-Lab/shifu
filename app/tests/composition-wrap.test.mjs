@@ -110,6 +110,23 @@ it.skipIf(!connector)("text being composed wraps inside the terminal from the cu
       return view.scrollWidth <= view.clientWidth;
     })).toBe(true);
 
+    // A short one there stays at the cursor, which it fits at, with the textarea.
+    await open(12, 40);
+    await page.evaluate(() => new Promise(resolve => window.term.write("\x1b[40G", resolve)));
+    await compose("n");
+    m = await measure();
+    expect(m.view.left).toBeCloseTo(m.screen.left + 39 * m.cell.width, 0);
+    expect(m.textarea.left).toBeCloseTo(m.view.left, 0);
+    // Wide, it moves left only as far as it needs, and the textarea goes with it.
+    await open(12, 40);
+    await page.evaluate(() => new Promise(resolve => window.term.write("\x1b[40G", resolve)));
+    await compose("你");
+    m = await measure();
+    expect(m.view.right).toBeLessThanOrEqual(m.screen.right + 0.5);
+    expect(m.view.left).toBeLessThan(m.screen.left + 39 * m.cell.width);
+    expect(m.view.left).toBeGreaterThan(m.screen.left + 36 * m.cell.width);
+    expect(m.textarea.left).toBeCloseTo(m.view.left, 0);
+
     // A short input-method composition (pinyin) stays on one line at the cursor, as xterm.js puts it, so the
     // candidate window still opens there.
     await open(12, 40);
