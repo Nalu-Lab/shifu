@@ -1,0 +1,2 @@
+- Agent 可以查看自己所在的侧栏任务、在指定目录下建任务、启动或移动对话，工作目录可以单独选择。
+- Agents can find their sidebar task, create a task under a chosen folder, and start or move conversations independently of the working directory.

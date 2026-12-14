@@ -402,7 +402,7 @@ fn guide_context(kind: &str, event: &str, name: &str, registered: &Agent, input:
     let task = task_note(&home, name).unwrap_or_else(|e| {
         log_error(event, &e);
         None
-    });
+    }).map(|note| format!("cwd={:?}\n{note}", registered.cwd));
     if fresh && event == "SessionStart" && let Err(e) = tell_lead_joined(&home, name) {
         log_error(event, &e);
     }
@@ -484,6 +484,12 @@ fn task_note(home: &std::path::Path, name: &str) -> Res<Option<String>> {
     if project == home.join("pm") || project == home.join("daily") || project.parent() == Some(home.join("bots").as_path()) {
         return Ok(None);
     }
+    let location = crate::trf!("侧栏目录 {:?}，任务 ID {}。", "Sidebar folder {:?}, task ID {}.", task.project, task.id);
+    let tools = crate::lang::tr(
+        "用 shifu where 核对位置，shifu tree 查分组，shifu new <agent> [目录] --task <ID> 指定分组。建组和移动见 shifu task --help。",
+        "Use shifu where, shifu tree and shifu new <agent> [cwd] --task <ID>. See shifu task --help for create/move.",
+    );
+    let lead = [location, tools.into(), lead].into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join(" ");
     let file = home.join("goals").join(format!("{}.md", task.id));
     let (task_name, path) = (task.name, file.display());
     let goal = match crate::app_session::read_optional_text(&file) {

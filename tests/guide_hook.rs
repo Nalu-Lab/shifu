@@ -119,6 +119,9 @@ fn a_conversation_in_a_task_without_a_goal_is_asked_to_draft_it() {
     assert!(text.contains("computer guide"), "{text}");
     assert!(text.contains("「求职」") && text.contains(&file.display().to_string()), "{text}");
     assert!(text.contains("起草"), "{text}");
+    assert!(text.contains("shifu where") && text.contains("shifu tree") && text.contains("--task <ID>"));
+    assert!(text.contains("cwd=\"/tmp\""));
+    assert!(text.contains("任务 ID t-1") && text.contains("侧栏目录 \"/tmp\""));
 }
 
 #[test]

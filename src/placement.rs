@@ -1,0 +1,171 @@
+//! Local desktop sidebar commands. Folder paths, task IDs and conversation names are distinct.
+use crate::agent::{self, Res};
+use crate::app_session::Config;
+use crate::taskfile::{self, Task, TaskFile};
+use std::path::Path;
+
+pub fn usage() -> &'static str {
+    crate::lang::tr(
+        "用法: shifu tree [--json] | where [对话名] [--json]\n  shifu task create <任务名> --project <目录> [--json]\n  shifu move <对话名> --task <任务名或ID> [--project <目录>] [--json]\n  shifu new <agent> [工作目录] --task <任务名或ID> [--project <目录>] [--json]",
+        "usage: shifu tree [--json] | where [conversation] [--json]\n  shifu task create <name> --project <folder> [--json]\n  shifu move <conversation> --task <name-or-id> [--project <folder>] [--json]\n  shifu new <agent> [cwd] --task <name-or-id> [--project <folder>] [--json]",
+    )
+}
+
+fn project(file: &TaskFile, folder: &str) -> Res<String> {
+    // A bare sidebar label must not silently resolve to an unrelated child of the caller's cwd.
+    if !folder.contains('/') && !matches!(folder, "." | "..") {
+        let mut paths = file.tasks.iter().map(|t| &t.project)
+            .filter(|p| Path::new(p).file_name().is_some_and(|n| n == folder));
+        if let Some(first) = paths.next() {
+            if paths.any(|other| other != first) {
+                return Err(crate::trf!("项目目录 {folder:?} 重名，请用绝对路径。", "Ambiguous project {folder:?}. Use an absolute path."));
+            }
+            return Ok(first.clone());
+        }
+    }
+    taskfile::canonical_dir(folder)
+}
+
+fn target<'a>(file: &'a TaskFile, key: &str, folder: Option<&str>) -> Res<&'a Task> {
+    let path = folder.map(|p| project(file, p)).transpose()?;
+    let mut matches = file.tasks.iter().filter(|t| {
+        (t.id == key || t.name == key) && path.as_ref().is_none_or(|p| p == &t.project)
+    });
+    let task = matches.next().ok_or_else(|| crate::trf!("没有任务 {key:?}，请用 shifu tree 查看。", "No task {key:?}. Check shifu tree."))?;
+    if matches.next().is_some() {
+        return Err(crate::trf!("任务 {key:?} 重名，请用 --project 或 shifu tree 中的任务 ID。", "Ambiguous task {key:?}. Use --project or a task ID from shifu tree."));
+    }
+    Ok(task)
+}
+
+fn ensure_user_task(cfg: &Config, path: &str, setup: bool) -> Res<()> {
+    if setup || crate::taskmode::is_own_dir(&cfg.home, path) {
+        return Err(crate::lang::tr("不能移动安装任务或常驻角色。", "Setup and resident roles cannot be regrouped.").into());
+    }
+    Ok(())
+}
+
+/// Held from before name reservation until membership is visible to the first startup hook.
+pub(crate) struct Destination {
+    _lock: std::fs::File,
+    file: TaskFile,
+    id: String,
+}
+
+impl Destination {
+    pub fn resolve(cfg: &Config, key: &str, folder: Option<&str>) -> Res<Self> {
+        let lock = taskfile::lock(cfg)?;
+        let file = taskfile::read(cfg)?.unwrap_or_default();
+        let task = target(&file, key, folder)?;
+        ensure_user_task(cfg, &task.project, task.setup)?;
+        Ok(Self { _lock: lock, id: task.id.clone(), file })
+    }
+
+    pub fn task(&self) -> &Task {
+        self.file.tasks.iter().find(|t| t.id == self.id).expect("resolved while locked")
+    }
+
+    pub fn assign(self, cfg: &Config, name: &str) -> Res<()> {
+        taskfile::write(cfg, &taskfile::move_agent_file(self.file, name, &self.id))
+    }
+}
+
+pub(crate) fn rollback(cfg: &Config, name: &str) -> Res<()> {
+    let _lock = taskfile::lock(cfg)?;
+    if agent::load(name)?.is_some() { return Ok(()); }
+    let mut file = taskfile::read(cfg)?.unwrap_or_default();
+    for task in &mut file.tasks {
+        task.agents.retain(|a| a != name);
+    }
+    taskfile::write(cfg, &file)
+}
+
+fn create(cfg: &Config, file: &mut TaskFile, folder: &str, name: &str) -> Res<String> {
+    let path = taskfile::canonical_dir(&project(file, folder)?)?;
+    ensure_user_task(cfg, &path, false)?;
+    let name = name.trim();
+    if name.is_empty() || name.chars().any(char::is_control) { return Err(usage().into()); }
+    if file.tasks.iter().any(|t| t.project == path && t.name == name) {
+        let task = target(file, name, Some(&path))?;
+        ensure_user_task(cfg, &path, task.setup)?;
+        return Ok(task.id.clone());
+    }
+    let id = taskfile::unique_id(&file.tasks, taskfile::now_ms());
+    file.tasks.push(Task {
+        id: id.clone(), mode: taskfile::new_task_mode(cfg, &path), project: path,
+        name: name.into(), auto_name: false, created_at: agent::now_secs(), agents: vec![],
+        quiet_reports: false, setup: false,
+    });
+    taskfile::write(cfg, file)?;
+    Ok(id)
+}
+
+pub(crate) fn show(task: &Task, conversation: Option<(&str, &str)>, json: bool) {
+    if json {
+        let mut data = serde_json::json!({"project":task.project, "task":task.name, "task_id":task.id});
+        if let Some((name, cwd)) = conversation {
+            data["name"] = name.into();
+            data["cwd"] = cwd.into();
+        }
+        println!("{data}");
+    } else {
+        println!("{} → {} [{}]", task.project, task.name, task.id);
+        if let Some((name, cwd)) = conversation { println!("  {name}  cwd={cwd}"); }
+    }
+}
+
+pub fn run(args: &[String]) -> Res<()> {
+    let cfg = crate::app_session::cli_config();
+    let mut words = vec![];
+    let (mut folder, mut key, mut json) = (None, None, false);
+    let mut iter = args.iter().map(String::as_str);
+    while let Some(arg) = iter.next() {
+        match arg {
+            "--json" if !json => json = true,
+            "--project" if folder.is_none() => folder = Some(iter.next().filter(|s| !s.is_empty() && !s.starts_with('-')).ok_or(usage())?),
+            "--task" if key.is_none() => key = Some(iter.next().filter(|s| !s.is_empty() && !s.starts_with('-')).ok_or(usage())?),
+            _ if arg.starts_with('-') => return Err(usage().into()),
+            _ => words.push(arg),
+        }
+    }
+    let change = matches!(words.first(), Some(&"task" | &"move"));
+    let _lock = change.then(|| taskfile::lock(&cfg)).transpose()?;
+    let mut file = taskfile::read(&cfg)?.unwrap_or_default();
+    match (words.as_slice(), folder, key) {
+        (["tree"], None, None) => {
+            if json { println!("{}", serde_json::to_string(&file).map_err(|e| e.to_string())?); }
+            else {
+                let mut groups = std::collections::BTreeMap::new();
+                for task in &file.tasks { groups.entry(&task.project).or_insert_with(Vec::new).push(task); }
+                for (path, tasks) in groups {
+                    println!("{path}");
+                    for task in tasks { println!("  {} [{}]  {}", task.name, task.id, task.agents.join(", ")); }
+                }
+            }
+        }
+        (["task", "create", name], Some(path), None) => {
+            let id = create(&cfg, &mut file, path, name)?;
+            show(file.tasks.iter().find(|t| t.id == id).unwrap(), None, json);
+        }
+        (["where"] | ["where", _], None, None) | (["move", _], _, Some(_)) => {
+            let name = words.get(1).map(|s| s.to_string()).or_else(|| std::env::var("SHIFU_ID").ok())
+                .ok_or(crate::lang::tr("在 Shifu 外请指定对话名。", "Pass a conversation name outside Shifu."))?;
+            agent::check_name(&name)?;
+            let record = agent::load(&name)?.ok_or_else(|| crate::trf!("找不到对话 {name}", "No conversation {name}"))?;
+            let owner = file.tasks.iter().find(|t| t.agents.contains(&name))
+                .ok_or_else(|| crate::trf!("对话 {name} 尚无侧栏任务", "No sidebar task for {name}"))?;
+            if let Some(key) = key {
+                ensure_user_task(&cfg, &owner.project, owner.setup)?;
+                let dest = target(&file, key, folder)?;
+                ensure_user_task(&cfg, &dest.project, dest.setup)?;
+                if owner.id != dest.id {
+                    let moved = taskfile::move_agent_file(file.clone(), &name, &dest.id);
+                    taskfile::write(&cfg, &moved)?;
+                }
+                show(dest, Some((&name, &record.cwd)), json);
+            } else { show(owner, Some((&name, &record.cwd)), json); }
+        }
+        _ => return Err(usage().into()),
+    }
+    Ok(())
+}

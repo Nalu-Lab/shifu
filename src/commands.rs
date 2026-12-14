@@ -15,18 +15,23 @@ pub struct NewArgs {
     pub agent: String,
     pub dir: Option<String>,
     pub focus: bool,
+    pub json: bool,
+    pub task: Option<String>,
+    pub project: Option<String>,
     pub extra: Vec<String>,
 }
 
 pub const NEW_USAGE: &str = "用法: shifu new <agent> [目录] [--focus] [-- 额外参数...]
   <agent>   claude、codex 或任意命令名
   [目录]    默认当前目录
+  --task <任务名或ID> [--project <目录>] [--json]  指定桌面侧栏任务，工作目录可另选（--cwd 或位置参数）
   --focus   建好后切到它
   --        之后的参数原样交给 agent";
 
 pub const NEW_USAGE_EN: &str = "usage: shifu new <agent> [dir] [--focus] [-- extra args...]
   <agent>   claude, codex or any command name
   [dir]     defaults to the current directory
+  --task <name-or-id> [--project <folder>] [--json]  choose a desktop task independently of [dir] or --cwd
   --focus   switch to it once it is up
   --        arguments after it go to the agent as they are";
 
@@ -38,6 +43,8 @@ fn new_usage() -> &'static str {
 pub fn parse_new(args: &[String]) -> Res<Option<NewArgs>> {
     let mut positional: Vec<String> = Vec::new();
     let mut focus = false;
+    let mut json = false;
+    let (mut task, mut project, mut cwd) = (None, None, None);
     let mut extra = Vec::new();
     let mut iter = args.iter();
     while let Some(arg) = iter.next() {
@@ -46,6 +53,12 @@ pub fn parse_new(args: &[String]) -> Res<Option<NewArgs>> {
                 extra.extend(iter.by_ref().cloned());
             }
             "--focus" => focus = true,
+            "--json" if !json => json = true,
+            "--task" | "--project" | "--cwd" => {
+                let slot = match arg.as_str() { "--task" => &mut task, "--project" => &mut project, _ => &mut cwd };
+                let value = iter.next().filter(|v| !v.trim().is_empty() && !v.starts_with('-')).ok_or(new_usage())?;
+                if slot.replace(value.clone()).is_some() { return Err(new_usage().into()); }
+            }
             "-h" | "--help" => return Ok(None),
             // 不认识的选项不能当成 agent 名或目录，否则会开出 help-<目录> 这样的会话
             a if a.starts_with('-') && a.len() > 1 => {
@@ -60,7 +73,8 @@ pub fn parse_new(args: &[String]) -> Res<Option<NewArgs>> {
     if let Some(extra_arg) = positional.next() {
         return Err(crate::trf!("多余的参数 {extra_arg:?}；额外参数请放在 -- 后面", "Extra argument {extra_arg:?}; put extra arguments after --"));
     }
-    Ok(Some(NewArgs { agent, dir, focus, extra }))
+    if (dir.is_some() && cwd.is_some()) || ((project.is_some() || json) && task.is_none()) { return Err(new_usage().into()); }
+    Ok(Some(NewArgs { agent, dir: dir.or(cwd), focus, json, task, project, extra }))
 }
 
 /// 相对路径按当前目录解析，`~/` 展开；不存在就报错。
@@ -215,6 +229,7 @@ pub fn cmd_new(args: &[String]) -> Res<()> {
     let dir = resolve_dir(parsed.dir.as_deref())?;
     let tmux = Tmux::from_env();
     let in_app = crate::app_session::is_app_server(&tmux);
+    if parsed.task.is_some() && !in_app { return Err(new_usage().into()); }
     // An agent that is not installed would exit at once and leave an exited entry behind: say how to install it
     // instead, before anything is written (even the permissions settled below). The pane is given this shell's PATH
     // (`PaneEnv`), whatever the running server's is, so the check and the launch agree. Inside the app, the app's
@@ -233,7 +248,13 @@ pub fn cmd_new(args: &[String]) -> Res<()> {
         // Run from inside the desktop app (an agent starting another): the conversation gets its own session, as
         // the app makes them, so the app can open it. The workbench layout here left it unopenable.
         let cfg = crate::app_session::cli_config();
-        let name = crate::app_session::create_agent_with(&cfg, &parsed.agent, &dir.to_string_lossy(), None, None, &parsed.extra)?;
+        let dest = parsed.task.as_deref().map(|key| crate::placement::Destination::resolve(&cfg, key, parsed.project.as_deref())).transpose()?;
+        let receipt = dest.as_ref().filter(|_| parsed.json).map(|d| d.task().clone());
+        let name = crate::app_session::create_agent_in(&cfg, &parsed.agent, &dir.to_string_lossy(), None, None, &parsed.extra, None, dest)?;
+        if let Some(task) = receipt {
+            crate::placement::show(&task, Some((&name, &dir.to_string_lossy())), true);
+            return Ok(());
+        }
         println!("{}", crate::trf!("已开 {name}，在 Shifu 窗口里打开它。", "Started {name}; open it in the Shifu window."));
         return Ok(());
     }
@@ -547,7 +568,7 @@ mod tests {
     #[test]
     fn parse_new_basic() {
         let p = parse_new(&s(&["claude"])).unwrap().unwrap();
-        assert_eq!(p, NewArgs { agent: "claude".into(), dir: None, focus: false, extra: vec![] });
+        assert_eq!(p, NewArgs { agent: "claude".into(), dir: None, focus: false, json: false, task: None, project: None, extra: vec![] });
     }
 
     #[test]

@@ -108,6 +108,15 @@ From 0.4.4 on, Shifu updates itself: Shifu → Check for Updates…, plus a quie
 | Click a file path in a terminal | Opens it in Shifu, the default app or Finder; URI-encoded names, Markdown and terminal file labels, quoted names with spaces or brackets and wrapped paths all work |
 | Quit Shifu and reopen it | Finds the agents still running and restores tasks and split layouts |
 
+**Desktop sidebar from the CLI.** Each folder (arrow) contains tasks (six dots). Run `shifu tree` for their paths, IDs and conversation names. Inside a conversation, `shifu where --json` reports its task and working directory. To work in a subfolder while keeping a task under its parent, use two existing directories:
+
+```sh
+shifu task create Games --project ~/Workspace
+shifu new codex ~/Workspace/game --task Games --project ~/Workspace
+```
+
+Creating the same named task again returns its ID. Use that ID with `--task` if names repeat. `shifu move <conversation> --task <ID>` changes membership without restarting the conversation or changing its directory. Verify with `shifu where <conversation>`. Without `--task`, desktop launches keep their usual folder-based grouping.
+
 The CLI works on its own too: `shifu` opens the workbench, `shifu new claude ~/proj` starts an agent, `shifu ls` lists sessions and `shifu jump` goes to the one that is waiting. Design notes in [Architecture](docs/ARCHITECTURE.md) (Chinese).
 
 <details>

@@ -514,15 +514,15 @@ pub fn create_agent(cfg: &Config, command: &str, cwd: &str, model: Option<&str>,
 /// same read of agents.json it was checked against, so it runs the chosen entry or reports that the entry is gone.
 pub fn create_offered_agent(cfg: &Config, kind: &str, cwd: &str, model: Option<&str>, effort: Option<&str>) -> Res<String> {
     let users = crate::agents_spec::offered_snapshot(kind)?;
-    create_agent_in(cfg, kind, cwd, model, effort, &[], Some(&users))
+    create_agent_in(cfg, kind, cwd, model, effort, &[], Some(&users), None)
 }
 
 /// `create_agent`, with `extra` words passed on to the agent after the model flags (`shifu new … -- <extra>`).
 pub fn create_agent_with(cfg: &Config, command: &str, cwd: &str, model: Option<&str>, effort: Option<&str>, extra: &[String]) -> Res<String> {
-    create_agent_in(cfg, command, cwd, model, effort, extra, None)
+    create_agent_in(cfg, command, cwd, model, effort, extra, None, None)
 }
 
-fn create_agent_in(
+pub(crate) fn create_agent_in(
     cfg: &Config,
     command: &str,
     cwd: &str,
@@ -530,6 +530,7 @@ fn create_agent_in(
     effort: Option<&str>,
     extra: &[String],
     users: Option<&[crate::user_agents::UserAgent]>,
+    destination: Option<crate::placement::Destination>,
 ) -> Res<String> {
     check_pick("model", model)?;
     check_pick("effort", effort)?;
@@ -557,6 +558,12 @@ fn create_agent_in(
         label: (command == "terminal").then(|| "终端".to_string()), turn_done: false, prompted: Some(false), asleep: false, rev: 0,
     })?;
     let name = record.name.clone();
+    // Publish membership before the child can run its startup hook. Release the task lock before tmux.
+    let placed = destination.is_some();
+    if let Some(dest) = destination && let Err(e) = dest.assign(cfg, &name) {
+        agent::release(&record)?;
+        return Err(e);
+    }
     let started = write_settings(cfg, kind).and_then(|settings| {
         let mut flags = model_flags(kind, model, effort);
         flags.extend(extra.iter().cloned());
@@ -565,6 +572,11 @@ fn create_agent_in(
     });
     if let Err(e) = started {
         agent::release(&record)?;
+        // Desktop close takes the task lock before the launch lock. Never wait in reverse order.
+        drop(_launch);
+        if placed {
+            crate::placement::rollback(cfg, &name).map_err(|why| format!("{e}; removing {name} from task failed: {why}"))?;
+        }
         return Err(e);
     }
     if let Err(e) = record_recent(&record.cwd) {

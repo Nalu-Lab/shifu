@@ -1,85 +1,19 @@
-//! Projects and tasks (APP-SPEC-B1). A task is a named set of agents started in one project folder; a project is
-//! just a folder that has tasks. Stored in `<home>/tasks.json`, written only by the app (hooks never touch it).
-
-use crate::config::{Config, write_atomic};
+//! Desktop task operations. Membership is shared with the CLI, independently of agent working directories.
+pub use shifu::taskfile::{Task, TaskFile, read, write, file_path};
+use shifu::taskfile::{canonical_dir, move_agent_file, new_task_mode, now_ms, unique_id, lock};
+use crate::config::Config;
 use crate::{layout, session};
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use shifu::agent::{self, Res};
-use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
-
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct Task {
-    pub id: String,
-    /// Absolute project folder; every agent of the task starts there.
-    pub project: String,
-    pub name: String,
-    /// The name was made by the app (empty name at creation, or a folder name from the migration), so the
-    /// frontend shows the first agent's topic instead. Renaming it by hand turns this off.
-    /// Old files have no such field; serde's default for a bool would be false, so it says `true` itself.
-    #[serde(default = "yes")]
-    pub auto_name: bool,
-    pub created_at: u64,
-    #[serde(default)]
-    pub agents: Vec<String>,
-    /// Made by the setup checklist for an install or sign-in terminal (`Tasks::create_setup`), in the home folder,
-    /// not by the user for their work: the first-run guide does not count it and New Task does not start there
-    /// (#313). A task the user makes in the same folder is theirs as usual.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub setup: bool,
-    /// Its conversations do not report back by themselves when they finish work another one handed them with
-    /// `shifu tell` (#366, `shifu::report`). Off unless the person turns reports off on the team bar.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub quiet_reports: bool,
-    /// `"team"` turns on the team features (`shifu::taskmode`); none, or anything else, is Simple. A string, not an
-    /// enum, so a mode a later version adds cannot make this file unreadable to an earlier one.
-    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "shifu::taskmode::loose")]
-    pub mode: Option<String>,
-}
-
-impl Task {
-    /// Whether the task works as a team (`shifu::taskmode`).
-    pub fn is_team(&self) -> bool {
-        shifu::taskmode::is_team_mode(self.mode.as_deref())
-    }
-}
-
-/// The mode a new task in `project` starts in: Team when the person chose that as the default (`task_mode` in the
-/// settings.json of the home the task list is in), except in a pinned role's or resident bot's folder.
-fn new_task_mode(cfg: &Config, project: &str) -> Option<String> {
-    if shifu::taskmode::is_own_dir(&cfg.home, project) { return None; }
-    shifu::launch::team_by_default_in(&cfg.home.join("settings.json")).then(|| shifu::taskmode::TEAM.to_string())
-}
 
 /// `file` with the tasks that are not in `before` (just made) given `mode()`, read only when there are any.
 fn with_mode(mut file: TaskFile, before: &[String], cfg: &Config) -> TaskFile {
     let made = file.tasks.iter_mut().filter(|t| !before.contains(&t.id) && !t.setup);
     for task in made { task.mode = new_task_mode(cfg, &task.project); }
     file
-}
-
-fn yes() -> bool {
-    true
-}
-
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
-pub struct TaskFile {
-    #[serde(default)]
-    pub current: Option<String>,
-    #[serde(default)]
-    pub tasks: Vec<Task>,
-    /// The sidebar's dragged order of project folders, by path. The display sorts by it first; folders it does not
-    /// name keep the newest-first default, so an old file without it looks exactly as before.
-    #[serde(default)]
-    pub project_order: Vec<String>,
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub task_order: BTreeMap<String, Vec<String>>,
-    /// The sidebar's dragged order of a task's conversations, by task id. Tasks it does not name keep the
-    /// status-first default.
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub agent_order: BTreeMap<String, Vec<String>>,
 }
 
 /// Model and effort picked for a new agent; `None` leaves each to the CLI's default.
@@ -109,17 +43,6 @@ fn dir_name(path: &str) -> String {
 
 fn newest<'a>(tasks: impl Iterator<Item = &'a Task>) -> Option<&'a Task> {
     tasks.max_by(|a, b| (a.created_at, &a.id).cmp(&(b.created_at, &b.id)))
-}
-
-/// `t-<ms>`, bumped until it is not taken.
-fn unique_id(tasks: &[Task], mut now_ms: u64) -> String {
-    loop {
-        let id = format!("t-{now_ms}");
-        if !tasks.iter().any(|t| t.id == id) {
-            return id;
-        }
-        now_ms += 1;
-    }
 }
 
 /// Puts every agent that is in no task into one: the project's newest task, or a new task named after the folder.
@@ -217,24 +140,6 @@ pub fn forget_agent(mut file: TaskFile, name: &str) -> TaskFile {
     file
 }
 
-/// Moves an agent (by its session name) into `to_id`: it belongs to exactly one task afterwards, and an agent
-/// that belonged to no task is adopted too. `current` stays put — which task's layout is on screen is a view,
-/// not ownership (APP-SPEC-B1). Dragging onto its own task is a no-op.
-pub fn move_agent_file(mut file: TaskFile, name: &str, to_id: &str) -> TaskFile {
-    if name.is_empty() || !file.tasks.iter().any(|t| t.id == to_id) {
-        return file;
-    }
-    let owner = file.tasks.iter().find(|t| t.agents.iter().any(|a| a == name)).map(|t| t.id.clone());
-    if owner.as_deref() == Some(to_id) {
-        return file;
-    }
-    for t in &mut file.tasks {
-        t.agents.retain(|a| a != name);
-    }
-    file.tasks.iter_mut().find(|t| t.id == to_id).expect("target was checked").agents.push(name.to_string());
-    file
-}
-
 /// A task in `project` named after its folder, holding `agent`, which leaves every other task.
 pub fn new_task_with_agent(mut file: TaskFile, project: &str, agent: &str, now_ms: u64, now_secs: u64) -> TaskFile {
     for t in &mut file.tasks {
@@ -295,10 +200,6 @@ fn agent_order_file(mut file: TaskFile, task_id: &str, names: &[String]) -> Task
     file
 }
 
-pub(super) fn file_path(cfg: &Config) -> std::path::PathBuf {
-    cfg.home.join("tasks.json")
-}
-
 /// Notices when the task list on disk changes, whoever wrote it (#415): the page reads the list at start and after
 /// its own commands, so a change made outside the app (another Shifu command, a conversation editing the file)
 /// would otherwise not show until a restart. Compares the file's modification time and length at each look.
@@ -314,42 +215,11 @@ impl FileWatch {
     }
 }
 
-pub fn read(cfg: &Config) -> Res<Option<TaskFile>> {
-    let path = file_path(cfg);
-    let Some(text) = shifu::app_session::read_optional_text(&path)
-        .map_err(|e| format!("read {} failed: {e}", path.display()))? else { return Ok(None) };
-    let mut file: TaskFile = serde_json::from_str(&text).map_err(|e| format!("{} is not valid: {e}", path.display()))?;
-    // A pinned role's or resident bot's task is Simple (`shifu::taskmode`): a "team" stored there reads as no mode,
-    // so the window and every command here treat it as Simple too.
-    for task in &mut file.tasks {
-        if shifu::taskmode::is_own_dir(&cfg.home, &task.project) { task.mode = None; }
-    }
-    Ok(Some(file))
-}
-
-pub fn write(cfg: &Config, file: &TaskFile) -> Res<()> {
-    let text = serde_json::to_string_pretty(file).map_err(|e| format!("encode tasks failed: {e}"))?;
-    write_atomic(&file_path(cfg), &text)
-}
-
-fn now_ms() -> u64 {
-    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0)
-}
-
-fn canonical_dir(path: &str) -> Res<String> {
-    let dir = Path::new(path).canonicalize().map_err(|e| format!("directory {path} unusable: {e}"))?;
-    if !dir.is_dir() {
-        return Err(format!("{} is not a directory", dir.display()));
-    }
-    Ok(dir.to_string_lossy().to_string())
-}
-
 /// Every change reads, edits and writes `tasks.json` while holding the lock; commands may arrive in parallel.
 /// Starting an agent (tmux, the CLI: up to seconds) happens outside it, so loading and editing the task list never
 /// waits on a launch; `launching` counts those in flight.
 #[derive(Default)]
 pub struct Tasks {
-    lock: Mutex<()>,
     launching: AtomicUsize,
     /// Opening a pinned role (项目经理, 每日分析, a bot): its lookup and its creation are one step.
     pinned: Mutex<()>,
@@ -372,18 +242,13 @@ impl Drop for Launching<'_> {
 }
 
 impl Tasks {
-    fn guard(&self) -> std::sync::MutexGuard<'_, ()> {
-        // Nothing inside the lock leaves the file half-written, so a poisoned lock is safe to reuse.
-        self.lock.lock().unwrap_or_else(|e| e.into_inner())
-    }
-
     fn current_file(cfg: &Config) -> Res<TaskFile> {
         Ok(read(cfg)?.unwrap_or_default())
     }
 
     /// Startup: read the file (or migrate from the existing agents) and adopt agents that belong to no task.
     pub fn load(&self, cfg: &Config) -> Res<TaskFile> {
-        let _held = self.guard();
+        let _held = lock(cfg)?;
         let file = Self::current_file(cfg)?;
         let (agents, _) = agent::list();
         let refs: Vec<AgentRef> =
@@ -422,7 +287,7 @@ impl Tasks {
         let (agent, _held) = {
             let _launching = Launching::start(&self.launching);
             let agent = launch(&project)?;
-            (agent, self.guard())
+            (agent, lock(cfg)?)
         };
         let mut file = Self::current_file(cfg)?;
         let (name, auto_name) = match name.trim() {
@@ -441,7 +306,7 @@ impl Tasks {
     /// over from its old task. No new session starts.
     pub fn create_with_agent(&self, cfg: &Config, project: &str, agent: &str) -> Res<TaskFile> {
         agent::check_name(agent)?;
-        let _held = self.guard();
+        let _held = lock(cfg)?;
         let project = canonical_dir(project)?;
         let file = Self::current_file(cfg)?;
         if !file.tasks.iter().any(|t| t.agents.iter().any(|a| a == agent)) {
@@ -461,14 +326,14 @@ impl Tasks {
     /// into a task of its folder, as any orphan.
     fn add_agent_via(&self, cfg: &Config, task_id: &str, launch: impl FnOnce(&str) -> Res<String>) -> Res<Changed> {
         let project = {
-            let _held = self.guard();
+            let _held = lock(cfg)?;
             let file = Self::current_file(cfg)?;
             file.tasks.iter().find(|t| t.id == task_id).ok_or_else(|| format!("no task {task_id}"))?.project.clone()
         };
         let (agent, _held) = {
             let _launching = Launching::start(&self.launching);
             let agent = launch(&project)?;
-            (agent, self.guard())
+            (agent, lock(cfg)?)
         };
         let mut file = Self::current_file(cfg)?;
         let task = file.tasks.iter_mut().find(|t| t.id == task_id).ok_or_else(|| format!("no task {task_id}"))?;
@@ -498,7 +363,7 @@ impl Tasks {
     }
 
     pub fn rename(&self, cfg: &Config, task_id: &str, name: &str) -> Res<TaskFile> {
-        let _held = self.guard();
+        let _held = lock(cfg)?;
         let mut file = Self::current_file(cfg)?;
         let name = name.trim();
         if name.is_empty() {
@@ -512,7 +377,7 @@ impl Tasks {
     }
 
     pub fn set_current(&self, cfg: &Config, task_id: &str) -> Res<TaskFile> {
-        let _held = self.guard();
+        let _held = lock(cfg)?;
         let mut file = Self::current_file(cfg)?;
         if !file.tasks.iter().any(|t| t.id == task_id) {
             return Err(format!("no task {task_id}"));
@@ -525,7 +390,7 @@ impl Tasks {
     /// Ends the task's agents, deletes its layout and the task. If an agent cannot be ended the task stays (the
     /// agents already ended are gone from it on the next try, since a missing record counts as ended).
     pub fn delete(&self, cfg: &Config, task_id: &str) -> Res<TaskFile> {
-        let _held = self.guard();
+        let _held = lock(cfg)?;
         let file = Self::current_file(cfg)?;
         let task = file.tasks.iter().find(|t| t.id == task_id).ok_or_else(|| format!("no task {task_id}"))?;
         for name in &task.agents {
@@ -543,7 +408,7 @@ impl Tasks {
     /// Ends one agent and takes its name off its task.
     pub fn kill_agent(&self, cfg: &Config, name: &str) -> Res<TaskFile> {
         agent::check_name(name)?;
-        let _held = self.guard();
+        let _held = lock(cfg)?;
         session::kill_agent(name)?;
         let file = forget_agent(Self::current_file(cfg)?, name);
         write(cfg, &file)?;
@@ -554,7 +419,7 @@ impl Tasks {
     /// layout file is touched. `current` stays put, so the dock keeps showing whatever it was showing.
     pub fn move_agent(&self, cfg: &Config, name: &str, to_id: &str) -> Res<TaskFile> {
         agent::check_name(name)?;
-        let _held = self.guard();
+        let _held = lock(cfg)?;
         let file = Self::current_file(cfg)?;
         if !file.tasks.iter().any(|t| t.id == to_id) {
             return Err(format!("no task {to_id}"));
@@ -567,21 +432,21 @@ impl Tasks {
     /// Dragging a project folder onto another changes only the sidebar order. `current` stays put: which layout is
     /// on screen is a view, not a place in the list.
     pub fn reorder_projects(&self, cfg: &Config, paths: &[String]) -> Res<TaskFile> {
-        let _held = self.guard();
+        let _held = lock(cfg)?;
         let file = project_order_file(Self::current_file(cfg)?, paths);
         write(cfg, &file)?;
         Ok(file)
     }
 
     pub fn reorder_tasks(&self, cfg: &Config, project: &str, ids: &[String]) -> Res<TaskFile> {
-        let _held = self.guard();
+        let _held = lock(cfg)?;
         let file = task_order_file(Self::current_file(cfg)?, project, ids);
         write(cfg, &file)?;
         Ok(file)
     }
 
     pub fn reorder_agents(&self, cfg: &Config, task_id: &str, names: &[String]) -> Res<TaskFile> {
-        let _held = self.guard();
+        let _held = lock(cfg)?;
         let file = agent_order_file(Self::current_file(cfg)?, task_id, names);
         write(cfg, &file)?;
         Ok(file)
@@ -590,7 +455,7 @@ impl Tasks {
     /// The task's Team mode switch: on, its stored order names the lead again; off, the order stays stored. Also
     /// says whether the task was Simple and is Team now, the one change the conversations are told about.
     pub fn set_team(&self, cfg: &Config, task_id: &str, team: bool) -> Res<(TaskFile, bool)> {
-        let _held = self.guard();
+        let _held = lock(cfg)?;
         let mut file = Self::current_file(cfg)?;
         let task = file.tasks.iter_mut().find(|t| t.id == task_id).ok_or("no such task")?;
         // A pinned role or resident bot stays Simple: its row has no switch to turn Team off again.
@@ -605,7 +470,7 @@ impl Tasks {
 
     /// The team bar's "Reports back" switch (#366): `quiet` stops the task's conversations reporting back.
     pub fn set_quiet_reports(&self, cfg: &Config, task_id: &str, quiet: bool) -> Res<TaskFile> {
-        let _held = self.guard();
+        let _held = lock(cfg)?;
         let mut file = Self::current_file(cfg)?;
         let task = file.tasks.iter_mut().find(|t| t.id == task_id).ok_or("no such task")?;
         task.quiet_reports = quiet;
@@ -726,6 +591,8 @@ mod tests {
     fn nothing_changes_when_every_agent_already_has_a_task() {
         let file = TaskFile { current: Some("t-1".into()), tasks: vec![task("t-1", "/w/a", 10, &["x"])], ..Default::default() };
         assert_eq!(adopt_orphans(file.clone(), &[aref("x", "/w/a", 1)], 9), file);
+        // Explicit CLI placement wins even when the conversation runs in a subfolder.
+        assert_eq!(adopt_orphans(file.clone(), &[aref("x", "/w/a/game", 1)], 9), file);
     }
 
     #[test]
