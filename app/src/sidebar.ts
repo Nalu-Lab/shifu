@@ -11,7 +11,7 @@ import { type MenuItem, showMenu } from "./menu";
 import { editInPlace } from "./inlineedit";
 import { type Notice, withNotice } from "./attacherror";
 import { getAgentOrder, getAgents, getCurrentId, getPickedFolders, getPinnedTasks, getProjectOrder, getTaskOrder, getTasks, getWaitingList, onError, reportError, subscribe } from "./store";
-import { agentMenuItems, renameAgent, restartItem } from "./tab";
+import { agentMenuItems, readFolderItems, renameAgent, restartItem } from "./tab";
 import { pinItem, unreadItem } from "./marks";
 import { bindSidebarReorder } from "./sidebarreorder";
 import { agentMemory } from "./memory";
@@ -595,6 +595,7 @@ class TaskView {
       ...(mine.length === 1 ? unreadItem(mine[0]) : []),
       // The row stands for its one conversation, so its Restart is here too, as on the conversation's tab.
       ...(mine.length === 1 ? restartItem(mine[0]) : []),
+      ...(mine.length === 1 ? readFolderItems(mine[0]) : []),
       ...pinItem(id),
       ...(this.actions.setTeam ? [isTeam(this.task) ? {
         label: tr("关闭团队模式", "Turn Off Team Mode"),

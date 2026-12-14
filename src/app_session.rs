@@ -467,13 +467,19 @@ fn start_session_locked(tmux: &Tmux, shifu: &str, record: &Agent, launch: &str) 
 /// The shared library writes the agent's hooks file. Claude's gets the app's `statusLine` too (APP-SPEC-B3), in the
 /// same single write: a Claude starting meanwhile reads the file with both or with the previous version, never the
 /// hooks without the status line.
-fn write_settings(cfg: &Config, kind: Kind) -> Res<String> {
+fn write_settings(cfg: &Config, kind: Kind, cwd: &str) -> Res<String> {
     if kind != Kind::Claude {
         return write_claude_hooks(kind, &cfg.shifu_bin);
     }
     let path = crate::commands::agent_hook_path(kind);
     let mut settings = crate::launch::claude_hooks_json(&cfg.shifu_bin);
     statusline::install(cfg, &mut settings)?;
+    let rules = crate::read_grants::rules(&cfg.home, Path::new(cwd));
+    if !rules.is_empty() {
+        // Claude accepts inline JSON. The shared hook file stays permission-free.
+        settings["permissions"] = serde_json::json!({"allow": rules});
+        return Ok(settings.to_string());
+    }
     let text = serde_json::to_string_pretty(&settings).map_err(|e| e.to_string())?;
     write_atomic(&path, &text)?;
     Ok(path.to_string_lossy().to_string())
@@ -565,7 +571,7 @@ pub(crate) fn create_agent_in(
         agent::release(&record)?;
         return Err(e);
     }
-    let started = write_settings(cfg, kind).and_then(|settings| {
+    let started = write_settings(cfg, kind, &record.cwd).and_then(|settings| {
         let mut flags = model_flags(kind, model, effort);
         flags.extend(extra.iter().cloned());
         let launch = agent_command_with(kind, command, &cfg.shifu_bin, &settings, &flags, crate::launch::permissions(), users);
@@ -634,7 +640,7 @@ fn relaunch_locked(cfg: &Config, tmux: &Tmux, name: &str, retry: bool, exact: bo
     if !abandoned && record.effective_status(&panes) != Status::Exited {
         return Err(format!("{name} is still running"));
     }
-    let settings = write_settings(cfg, record.kind)?;
+    let settings = write_settings(cfg, record.kind, &record.cwd)?;
     // Decided and written on the record as it is now, under the lock every hook takes: a hook that finished while
     // tmux was asked (a prompt, the id of its conversation) is part of the decision and is kept, never overwritten
     // by the copy read before.
@@ -1248,6 +1254,26 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn remembered_read_is_inline_with_the_hooks_and_statusline() {
+        use crate::read_grants::{self, Grant};
+        let home = std::env::temp_dir().canonicalize().unwrap().join(format!("shifu-read-settings-{}", std::process::id()));
+        let project = home.join("project");
+        let shared = home.join("Joe's notes");
+        std::fs::create_dir_all(&project).unwrap();
+        std::fs::create_dir(&shared).unwrap();
+        let cfg = Config { home: home.clone(), socket: "test".into(), shifu_bin: "/test/shifu".into(), user_statusline: None };
+        let grant = Grant::new(&project, &shared).unwrap();
+        read_grants::set(&home, &grant, true).unwrap();
+        let settings = write_settings(&cfg, Kind::Claude, project.to_str().unwrap()).unwrap();
+        let json: serde_json::Value = serde_json::from_str(&settings).unwrap();
+        assert_eq!(json["permissions"], serde_json::json!({"allow": [format!("Read(/{}/**)", shared.display())]}));
+        assert!(json["hooks"]["PermissionRequest"].is_array());
+        assert!(json["statusLine"]["command"].is_string());
+        assert!(!home.join("claude-hooks.json").exists());
+        std::fs::remove_dir_all(&home).unwrap();
+    }
 
     #[test]
     fn a_close_target_is_one_exact_process() {
