@@ -2,6 +2,17 @@
 
 [Back to Shifu](../README.md)　[中文](#中文)
 
+## 0.4.24 preview · December 13, 2026
+
+- Waiting for you: a conversation waiting for your approval or asking you a question no longer disappears once you open it. It stays in its group, dimmed and after the ones you have not opened, until you approve or answer; a finished reply that asks nothing still leaves when opened. ⌘J goes to the next row after the one in front, unopened ones first, wrapping at the end, and the Dock badge always counts the same rows as the list, dimmed ones included. The menu item is now called Jump to Next Waiting Agent. A question already waiting the first time Shifu starts counts as not yet seen, so it is not dimmed. Needs only the app updated.
+- With the sidebar hidden, the sidebar button on the left rail shows a small count of the conversations waiting for you, the same number as the Dock badge; nothing waiting shows nothing. The button's tooltip says it too, e.g. "Show Sidebar — 3 waiting for you".
+- The sidebar brings the current task into view. When you switch tasks from the sidebar, ⌘J, a notification, the `shifu` CLI or search, its row glides in if it was out of sight; it stays put when the row is already visible, on ordinary refreshes, and for two seconds after you scroll the sidebar yourself. Task names are no longer cut first: the right side of the first line keeps only the age ("7m"), and the state moves to the start of the second line ("Running · Login bug"), so even the narrowest sidebar shows a few words instead of "U…". The second line leaves out the conversation's title when it nearly repeats the task name. Needs only the app updated.
+- The × on a conversation's tab now collapses the tab in one click: the conversation keeps running, and Undo in the corner brings the tab back. It no longer opens a menu holding a red End. To end a conversation, right-click its tab or its sidebar row and choose End. The hint on an exited conversation now says what works: click it to resume, or use Resume or Retry on the bar above its terminal (the right-click "Resume Conversation" it named does not exist). Needs only the app updated.
+- Agents can find their sidebar task, create a task under a chosen folder, and start or move conversations independently of the working directory.
+- 0.4.4 and later can update to this version from inside the app. From 0.4.7 on the signature is the same and every permission is kept; coming from 0.4.4–0.4.6, turn Accessibility and Screen Recording back on for the Computer Use helper in System Settings → Privacy & Security, and macOS may ask again for folders such as Desktop. If the prompts keep coming, see [macOS permissions across updates](MACOS-PERMISSIONS.md).
+
+Built by GitHub from the public source, signed with Apple's Developer ID and notarized by Apple; see BUILD-INFO.json in the package.
+
 ## 0.4.23 preview · December 12, 2026
 
 - A conversation's right-click menu (on its tab and its sidebar row) has Restart: one click ends the conversation's agent process and brings back the same conversation in the same tab, with its name, task, place and lead unchanged. After updating Claude, Codex or Shifu, it gets the conversation running the newly installed version without ending and resuming it by hand. Offered only for a conversation its saved session id brings back exactly (Claude, Codex and others); one that is still working takes a second click to confirm. Unsent text in its input box is lost. An exited or asleep conversation still resumes when you open it. Needs the app updated.
@@ -404,6 +415,17 @@ Finder standalone rename editors can now be observed, edited and committed; veri
 ## 中文
 
 [回到 Shifu](../README.zh-CN.md)
+
+### 0.4.24 预发布 · 2026-12-13
+
+- 「在等你」：等批准或在问你的对话，打开看过后不再从列表里消失，而是变淡留在原来的分组里（排在没看过的后面），直到你批准或回答；只答完、没问问题的回复，打开后照旧离开列表。⌘J 跳到当前这个之后的下一条，没看过的优先，到底再从头；Dock 上的数字和列表的条数始终一致，变淡的也算。菜单项改名为「跳到下一个在等你的 agent」。第一次启动时已经在问你的对话不算看过，不会变淡。只需更新 App。
+- 侧栏收起时，左侧工具栏的侧栏按钮右上角会显示一个小数字：有几个对话在等你，和 Dock 图标上的数字一样；没有在等的就不显示。按钮的提示也会说「显示侧栏 — 3 个在等你」。
+- 侧栏会把当前任务滚到看得见的地方：从侧栏、⌘J、通知、`shifu` 命令行或搜索换到另一个任务时，它那一行如果在视野外会滑进来；已经看得见就不动，平常的刷新不动，你自己刚滚过侧栏的两秒内也不动。任务名不再先被切掉：第一行右边只留时间（「7 分钟」），状态挪到第二行开头（「运行中 · 登录 bug」），侧栏最窄时也能看到几个字，而不是「U…」；第二行的对话标题跟任务名差不多时就不再重复。只需更新 App。
+- 对话标签上的 × 现在一点就收起标签，对话继续运行，右下角「撤销」可以放回；不再弹出带红色「结束」的菜单。要结束对话，右键标签或侧栏里那一行，选「结束」。已退出对话的提示改为：点开会自动恢复，没接回的话点终端上方横条里的「恢复会话」或「重试」（原来提到的右键「恢复会话」并不存在）。只需更新 App。
+- Agent 可以查看自己所在的侧栏任务、在指定目录下建任务、启动或移动对话，工作目录可以单独选择。
+- 0.4.4 及之后的版本可以在 App 里直接更新到这一版。从 0.4.7 起签名相同，授权全部保留；从 0.4.4–0.4.6 更新过来时，Computer Use 助手要在「系统设置 → 隐私与安全性」里重新打开「辅助功能」和「屏幕录制」，macOS 也可能再问一次桌面等文件夹的访问；反复弹出时见 [macOS 权限说明](MACOS-PERMISSIONS.md)。
+
+本包由 GitHub 云端从公开源码构建，用 Apple 开发者证书签名并经 Apple 公证；构建来源见包内 BUILD-INFO.json。
 
 ### 0.4.23 预发布 · 2026-12-12
 
