@@ -13,7 +13,7 @@ things that happened while he was away one glance.
    Marks of deleted tasks are dropped.
 2. **New in the sidebar.** A task row (the task's line, or its one conversation's row when that stands for it) shows
    how many record events came after its mark. The count is read every 20 s while the window is shown, in one call
-   for every task (`task_record_new`); files last written before a task's mark are not read at all. That call reads
+   for every task (`task_record_new`); files last written before the earliest of the tasks' marks are not read at all, and a task does not count files written before its own mark. That call reads
    the inbox and the answers once for all the tasks, from the earliest of their marks, and then counts each task from
    its own mark (#425): nothing is kept between calls, so a file that arrived, changed or went is seen by the next
    one. A new count does not start while the last one is still under way (the marks still move); the next 20 s tick
