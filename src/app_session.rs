@@ -377,9 +377,11 @@ fn workbench_sidebar(command: &str) -> bool {
 
 /// Config the app writes before it starts a tmux server (APP-SPEC-A1 §1).
 pub fn conf_text() -> String {
-    "\
+    // tmux reads this only when it starts. Later clients must not relabel a surviving server.
+    format!("\
 set -g mouse on
 set -g @shifu_app 1
+set -g @shifu_start_version {}
 set -g status off
 set -s escape-time 10
 set -g history-limit 50000
@@ -396,8 +398,7 @@ setw -g aggressive-resize on
 # A dead pane must stay so the app can show \"exited\" and resume it; set globally so there is no window
 # between creating the pane and flagging it.
 setw -g remain-on-exit on
-"
-    .to_string()
+", env!("CARGO_PKG_VERSION"))
 }
 
 /// Lets OSC 8 links (Claude shows a Markdown link as its label only, the path rides in the link) reach the app's
@@ -1435,6 +1436,7 @@ mod tests {
     #[test]
     fn conf_has_the_required_options_and_no_status_bar_or_sidebar() {
         let conf = conf_text();
+        assert!(conf.contains(concat!("set -g @shifu_start_version ", env!("CARGO_PKG_VERSION"), "\n")));
         for line in [
             "set -g mouse on",
             "set -g status off",
