@@ -115,7 +115,7 @@ shifu task create Games --project ~/Workspace
 shifu new codex ~/Workspace/game --task Games --project ~/Workspace
 ```
 
-Creating the same named task again returns its ID. Use that ID with `--task` if names repeat. `shifu move <conversation> --task <ID>` changes membership without restarting the conversation or changing its directory. Verify with `shifu where <conversation>`. Without `--task`, desktop launches keep their usual folder-based grouping. These commands need the Shifu app to have been opened at least once, and refuse while an older version of the app is still running.
+Creating the same named task again returns its ID. Use that ID with `--task` if names repeat. `shifu move <conversation> --task <ID>` changes membership without restarting the conversation or changing its directory. Verify with `shifu where <conversation>`. Without `--task`, desktop launches keep their usual folder-based grouping. These commands need the Shifu app to have been opened at least once, and refuse after an older version of the app has rewritten the task list (restart Shifu to fix that).
 
 The CLI works on its own too: `shifu` opens the workbench, `shifu new claude ~/proj` starts an agent, `shifu ls` lists sessions and `shifu jump` goes to the one that is waiting. Design notes in [Architecture](docs/ARCHITECTURE.md) (Chinese).
 
