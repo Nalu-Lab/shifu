@@ -258,6 +258,19 @@ pub fn settle_permissions() -> Option<Permissions> {
 ///
 /// The terminal edition's `~/.shifu` holds the app's home `app/`; that alone does not count as use. Hidden files
 /// (`.DS_Store`) do not count either.
+/// `settle_permissions_in` for a writer that is about to put something visible into `home` (`shifu task create`):
+/// fails when a choice that needed saving could not be saved, since the write would then make the app's first start
+/// take the home for an earlier version's and save Bypass.
+pub(crate) fn settle_permissions_before_write(home: &std::path::Path) -> Result<(), String> {
+    let (choice, needs_save) = read_permission_choice(home);
+    if !needs_save { return Ok(()); }
+    let path = home.join("settings.json");
+    match choice {
+        Some(perms) => save_permissions_in(&path, perms),
+        None => save_setting_in(&path, ASK_KEY, json!(true)),
+    }
+}
+
 pub(crate) fn settle_permissions_in(home: &std::path::Path) -> Option<Permissions> {
     let (choice, needs_save) = read_permission_choice(home);
     if needs_save {

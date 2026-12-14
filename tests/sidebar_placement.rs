@@ -136,3 +136,21 @@ fn creating_a_task_in_a_home_the_app_never_opened_keeps_the_permission_question(
     assert_eq!(settings["permissions_ask"], Value::Bool(true), "{settings}");
     assert!(settings.get("agent_permissions").is_none(), "{settings}");
 }
+
+#[test]
+fn a_task_is_not_written_when_the_permission_question_cannot_be_saved() {
+    let root = std::env::temp_dir().join(format!("shifu-placement-nosettle-{}", std::process::id()));
+    let (home, project) = (root.join("home"), root.join("project"));
+    fs::create_dir_all(&project).unwrap();
+    // A folder where the settings lock file goes: saving settings fails, writing the task list would not.
+    fs::create_dir_all(home.join(".settings.lock")).unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_shifu"))
+        .current_dir(&root).args(["task", "create", "Games", "--project"]).arg(&project)
+        .env("SHIFU_HOME", &home).env("SHIFU_SOCKET", format!("shifu-app-placement-nosettle-{}", std::process::id()))
+        .env_remove("SHIFU_ID").env_remove("TMUX").env_remove("TMUX_PANE").env_remove("SHIFU_COMPUTER_TEST_FIXED_HOME")
+        .output().unwrap();
+    let wrote = home.join("tasks.json").exists();
+    fs::remove_dir_all(&root).unwrap();
+    assert!(!out.status.success(), "task create should fail");
+    assert!(!wrote, "no task list may be written into a home whose permission choice is unsettled");
+}

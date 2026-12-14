@@ -723,3 +723,11 @@ scene("the Remote Mac popover opens whole above the status bar, and stays whole 
   const after = await pop.boundingBox();
   expect(after.height).toBeCloseTo(box.height, 0);
 });
+
+scene("a conversation an agent moved into a Team task never opened before gets its tab there, next to the lead", async (open) => {
+  const placed = state();
+  placed.file = { ...placed.file, current: "t-solo", pending_cli_tabs: { "kimi-r": "t-release" } };
+  const page = await open(placed);
+  await taskEl(page, "t-release").locator(".task-row").click();
+  await expect.poll(() => tabTitles(page), { timeout: 8000 }).toEqual(["Release plan", "Changelog"]);
+});

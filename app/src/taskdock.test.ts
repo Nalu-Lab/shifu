@@ -125,6 +125,16 @@ describe("TaskDock", () => {
     expect(errors.length).toBeGreaterThan(0);
   });
 
+  it("a CLI move into a task that has no saved layout yet stays unacknowledged", async () => {
+    const owners = new Map([["moving", "A"]]);
+    const { td, errors } = setup(owners);
+    await td.show("A", ["moving"]);
+    owners.set("moving", "B");
+    // B was never opened: nothing holds the tab yet, so the request must stay pending for B's first show.
+    expect(await td.moveAgent("moving", "B", ["A", "B"], true)).toBe(false);
+    expect(errors).toEqual([]);
+  });
+
   it("keeps both tasks' layouts through several switches, even with edits right before a switch", async () => {
     const { dock, store, td, errors } = setup();
     await td.show("A", ["a1"]);

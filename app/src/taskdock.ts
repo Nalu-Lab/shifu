@@ -129,7 +129,8 @@ export class TaskDock {
   /** Persist a tab move even for layouts not opened before the app quits. Dockview applies the pending changes
    *  on load, so empty groups, splits and file tabs stay under its own layout rules. Once applied the marker is
    *  gone: deliberately sharing the agent in another task later still works. Resolves false when a layout could not
-   *  be saved, so a placement from the CLI stays pending and is tried again. */
+   *  be saved, or the destination has no saved layout yet, so a placement from the CLI stays pending until it is
+   *  really in a layout. */
   moveAgent(name: string, toId: string, taskIds: readonly string[], behind = false): Promise<boolean> {
     let ok = true;
     const failed = (e: unknown) => {
@@ -154,7 +155,12 @@ export class TaskDock {
         // One task's layout that cannot be read or written must not keep the move out of the others (#317).
         try {
           const json = await this.store.load(id);
-          if (json === null) continue; // no saved layout: show() already opens the task's own agents
+          if (json === null) {
+            // No saved layout: show() opens the task's own agents. A Team task opens only its lead, so the request
+            // stays pending and show() opens the placed tab too (`Workspace.show`); it is acknowledged after that.
+            if (id === toId) ok = false;
+            continue;
+          }
           const saved = JSON.parse(json);
           if (id !== toId && !(name in (saved.panels ?? {})) && !(name in (saved.shifuPendingMoves ?? {}))) continue;
           saved.shifuPendingMoves = { ...saved.shifuPendingMoves, [name]: id === toId };

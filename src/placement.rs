@@ -140,7 +140,7 @@ pub fn run(args: &[String]) -> Res<()> {
     // A task written into a home the app has not opened yet would look like an earlier version's use there, and the
     // app's first start would then save Bypass instead of asking (`launch::settle_permissions_in`). Settle it first,
     // as the app does before anything writes into its home.
-    if change { crate::launch::settle_permissions_in(&cfg.home); }
+    if change { crate::launch::settle_permissions_before_write(&cfg.home)?; }
     let _lock = change.then(|| taskfile::lock(&cfg)).transpose()?;
     let mut file = taskfile::read(&cfg)?.unwrap_or_default();
     match (words.as_slice(), folder, key) {

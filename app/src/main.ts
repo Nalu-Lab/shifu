@@ -106,6 +106,7 @@ import { handleRemoteControlMenu, leaveRemoteController } from "./remotecontrol"
 import {
   getActiveAgent,
   getAgentOrder,
+  getPendingCliTabs,
   getWaitingList,
   dismissWaitingFor,
   dropPickedFolder,
@@ -278,6 +279,8 @@ async function main() {
     void persistCurrent(id);
     showingTask = workspace.show(task);
     await showingTask;
+    // A placement into this task that waited for its first layout is in it now: let the next read acknowledge it.
+    if (Object.values(getPendingCliTabs()).includes(id)) void syncTasks();
     // Since you looked (#373): a later switch looks again itself.
     if (getCurrentId() === id) since?.look();
   };
