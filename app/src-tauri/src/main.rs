@@ -27,6 +27,7 @@ mod preview;
 mod projectscan;
 mod lid;
 mod pty;
+mod read_grants;
 mod resources;
 mod remote;
 mod remotecontrol;
@@ -1147,6 +1148,7 @@ fn main() {
             daily_dir,
             daily_open,
             models_list,
+            read_grants::claude_read_folders,
             permissions_get,
             permissions_set,
             permissions_chosen,

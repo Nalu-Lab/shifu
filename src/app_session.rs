@@ -284,7 +284,7 @@ fn reclaim_locked(tmux: &Tmux, record: &Agent) -> Res<bool> {
     // The session needs a window to exist; a placeholder holds it while the pane moves in, then goes.
     let placeholder = tmux.run([
         "new-session", "-d", "-P", "-F", "#{window_id}", "-s", &session_name(name), "-x", NEW_COLS, "-y", NEW_ROWS,
-        "-c", &record.cwd, "sleep 30",
+        "-c", &crate::tmux::literal_dir(&record.cwd), "sleep 30",
     ])?;
     let in_workbench = format!("#{{==:#{{session_name}},{}}}", crate::tmux::SESSION);
     let moved = tmux.run(["if-shell", "-F", "-t", &pane, &in_workbench, &format!("break-pane -d -s {pane} -t '{own}:'"), ""]);
@@ -413,6 +413,7 @@ pub fn ensure_links(tmux: &Tmux) -> Res<()> {
 
 /// `new-session` arguments; prints `<pane_id> <window_id>`.
 pub fn new_session_args(agent_name: &str, cwd: &str, launch: &str) -> Vec<String> {
+    let cwd = &crate::tmux::literal_dir(cwd);
     let mut args: Vec<String> = [
         "new-session", "-d", "-P", "-F", "#{pane_id} #{window_id}", "-s", &session_name(agent_name), "-c", cwd, "-e",
         &format!("SHIFU_ID={agent_name}"), "-x", NEW_COLS, "-y", NEW_ROWS,
@@ -468,13 +469,19 @@ fn start_session_locked(tmux: &Tmux, shifu: &str, record: &Agent, launch: &str) 
 /// The shared library writes the agent's hooks file. Claude's gets the app's `statusLine` too (APP-SPEC-B3), in the
 /// same single write: a Claude starting meanwhile reads the file with both or with the previous version, never the
 /// hooks without the status line.
-fn write_settings(cfg: &Config, kind: Kind) -> Res<String> {
+fn write_settings(cfg: &Config, kind: Kind, cwd: &str) -> Res<String> {
     if kind != Kind::Claude {
         return write_claude_hooks(kind, &cfg.shifu_bin);
     }
     let path = crate::commands::agent_hook_path(kind);
     let mut settings = crate::launch::claude_hooks_json(&cfg.shifu_bin);
     statusline::install(cfg, &mut settings)?;
+    let rules = crate::read_grants::rules(&cfg.home, Path::new(cwd));
+    if !rules.is_empty() {
+        // Claude accepts inline JSON. The shared hook file stays permission-free.
+        settings["permissions"] = serde_json::json!({"allow": rules});
+        return Ok(settings.to_string());
+    }
     let text = serde_json::to_string_pretty(&settings).map_err(|e| e.to_string())?;
     write_atomic(&path, &text)?;
     Ok(path.to_string_lossy().to_string())
@@ -566,7 +573,7 @@ pub(crate) fn create_agent_in(
         agent::release(&record)?;
         return Err(e);
     }
-    let started = write_settings(cfg, kind).and_then(|settings| {
+    let started = write_settings(cfg, kind, &record.cwd).and_then(|settings| {
         let mut flags = model_flags(kind, model, effort);
         flags.extend(extra.iter().cloned());
         let launch = agent_command_with(kind, command, &cfg.shifu_bin, &settings, &flags, crate::launch::permissions(), users);
@@ -635,7 +642,7 @@ fn relaunch_locked(cfg: &Config, tmux: &Tmux, name: &str, retry: bool, exact: bo
     if !abandoned && record.effective_status(&panes) != Status::Exited {
         return Err(format!("{name} is still running"));
     }
-    let settings = write_settings(cfg, record.kind)?;
+    let settings = write_settings(cfg, record.kind, &record.cwd)?;
     // Decided and written on the record as it is now, under the lock every hook takes: a hook that finished while
     // tmux was asked (a prompt, the id of its conversation) is part of the decision and is kept, never overwritten
     // by the copy read before.
@@ -671,7 +678,8 @@ fn relaunch_locked(cfg: &Config, tmux: &Tmux, name: &str, retry: bool, exact: bo
             // Restart (`exact`) has seen its own agent end: without -k, tmux refuses to replace a process the pane
             // may have been given since, which nothing here has checked.
             let kill: &[&str] = if exact { &[] } else { &["-k"] };
-            let mut args: Vec<String> = ["respawn-pane"].iter().chain(kill).chain(&["-t", pane.as_str(), "-c", restarted.cwd.as_str(), "-e", id.as_str()])
+            let dir = crate::tmux::literal_dir(&restarted.cwd);
+            let mut args: Vec<String> = ["respawn-pane"].iter().chain(kill).chain(&["-t", pane.as_str(), "-c", dir.as_str(), "-e", id.as_str()])
                 .map(|s| s.to_string()).collect();
             args.extend(path_env());
             let (launch, token_file) = crate::computer::with_launch_token(&cfg.shifu_bin, &launch, name, restarted.label.as_deref());
@@ -1251,6 +1259,26 @@ mod tests {
     use super::*;
 
     #[test]
+    fn remembered_read_is_inline_with_the_hooks_and_statusline() {
+        use crate::read_grants::{self, Grant};
+        let home = std::env::temp_dir().canonicalize().unwrap().join(format!("shifu-read-settings-{}", std::process::id()));
+        let project = home.join("project");
+        let shared = home.join("Joe's notes");
+        std::fs::create_dir_all(&project).unwrap();
+        std::fs::create_dir(&shared).unwrap();
+        let cfg = Config { home: home.clone(), socket: "test".into(), shifu_bin: "/test/shifu".into(), user_statusline: None };
+        let grant = Grant::new(&project, &shared).unwrap();
+        read_grants::set(&home, &grant, true).unwrap();
+        let settings = write_settings(&cfg, Kind::Claude, project.to_str().unwrap()).unwrap();
+        let json: serde_json::Value = serde_json::from_str(&settings).unwrap();
+        assert_eq!(json["permissions"], serde_json::json!({"allow": [format!("Read(/{}/**)", shared.display())]}));
+        assert!(json["hooks"]["PermissionRequest"].is_array());
+        assert!(json["statusLine"]["command"].is_string());
+        assert!(!home.join("claude-hooks.json").exists());
+        std::fs::remove_dir_all(&home).unwrap();
+    }
+
+    #[test]
     fn a_close_target_is_one_exact_process() {
         let me = std::process::id() as i32;
         let target = Target::of(me).expect("this process has an identity");
@@ -1398,6 +1426,7 @@ mod tests {
     #[test]
     fn new_session_args_pass_cwd_id_and_launch_verbatim() {
         let got = new_session_args("codex-a.b", "/tmp/中文 目录", "'codex' -c 'x'");
+        assert!(new_session_args("a", "/p/#{session_name}", "x").contains(&"/p/##{session_name}".to_string()));
         // No launch secret through tmux (the caller wraps the launch: `computer::with_launch_token`).
         assert!(!got.iter().any(|a| a.contains("SHIFU_COMPUTER_TOKEN")));
         let want = [

@@ -251,7 +251,11 @@ impl Tmux {
         fs::write(&self.conf, &conf).map_err(|e| crate::trf!("写 {} 失败: {e}", "Could not write {}: {e}", self.conf.display()))?;
 
         let mut cmd = self.server_command();
-        cmd.args(["new-session", "-d", "-P", "-F", "#{pane_id}", "-s", SESSION, "-n", "home", "-c"]).arg(cwd);
+        cmd.args(["new-session", "-d", "-P", "-F", "#{pane_id}", "-s", SESSION, "-n", "home", "-c"]);
+        match cwd.to_str() {
+            Some(dir) => cmd.arg(literal_dir(dir)),
+            None => cmd.arg(cwd),
+        };
         // 用当前终端大小建，之后 attach 时侧栏宽度不会被按比例拉伸
         if let Ok((w, h)) = crossterm_size() {
             cmd.args(["-x", &w.to_string(), "-y", &h.to_string()]);
@@ -290,6 +294,12 @@ fn server_env_changes(vars: &[(String, String)]) -> (Vec<String>, Option<String>
 
 /// `path` without Orca's tmux stand-in folder, as the server's PATH is started (`server_env_changes`). `shifu new`
 /// gives a new pane this of its own PATH, so what it checked is what the pane runs.
+/// A start directory for tmux `-c`, which expands `#{…}` formats in it: `#` doubled stays a literal `#`, so a folder
+/// named with `#{` starts where it says, not in a directory tmux worked out.
+pub fn literal_dir(dir: &str) -> String {
+    dir.replace('#', "##")
+}
+
 pub fn without_orca_bin(path: &str) -> String {
     path.split(':').filter(|d| !d.trim_end_matches('/').ends_with("/.orca/claude-agent-teams-bin")).collect::<Vec<_>>().join(":")
 }
@@ -421,6 +431,12 @@ pub fn page_panes(panes: &HashMap<String, PaneInfo>, window: &str) -> Vec<(u32, 
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_start_directory_with_a_format_stays_literal() {
+        assert_eq!(super::literal_dir("/p/#{session_name}/a#b"), "/p/##{session_name}/a##b");
+        assert_eq!(super::literal_dir("/tmp/中文 目录"), "/tmp/中文 目录");
+    }
+
     use super::*;
 
     fn vars(pairs: &[(&str, &str)]) -> Vec<(String, String)> {

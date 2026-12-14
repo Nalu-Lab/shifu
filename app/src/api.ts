@@ -381,3 +381,5 @@ export const computerControlSet = (change: { stopped?: boolean; overlay?: boolea
 export const computerShot = (name: string) => invoke<ArrayBuffer>("computer_shot", { name });
 /** The person's answer to an agent's request for apps (PR D): approve writes its grant, deny drops it. */
 export const computerGrantAnswer = (id: string, approve: boolean) => invoke<WatchSnapshot>("computer_grant_answer", { id, approve });
+
+export const claudeReadFolders = (name: string, review: boolean) => invoke<void>("claude_read_folders", { name, review });

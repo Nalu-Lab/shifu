@@ -7,6 +7,7 @@ const calls: string[] = [];
 let agents: AgentView[] = [];
 vi.mock("dockview", () => ({ createCloseButton: () => null, DefaultTab: class {} }));
 vi.mock("./api", () => ({
+  claudeReadFolders: async (name: string, review: boolean) => void calls.push("folders " + name + " " + review),
   agentRename: async () => undefined,
   agentsList: async () => [],
   agentRestart: async (name: string, confirmed: boolean) => void calls.push(`restart ${name}${confirmed ? " confirmed" : ""}`),
@@ -140,4 +141,14 @@ describe("the start guard Restart shares with Resume and Retry", () => {
     for (let i = 0; i < 3; i++) restartConversation("codex-a", false);
     expect(asked).toEqual(["restart codex-a"]);
   });
+});
+
+it("offers folder decisions only for the selected Claude chat", async () => {
+  agents = [view("first", { kind: "claude" }), view("second")];
+  const menu = agentMenuItems("first", hooks);
+  for (const title of ["记住读取目录…", "管理只读目录…"]) {
+    expect(labels("second")).not.toContain(title);
+    await menu.find(item => item.label === title)!.run();
+  }
+  expect(calls).toEqual(["folders first false", "folders first true"]);
 });

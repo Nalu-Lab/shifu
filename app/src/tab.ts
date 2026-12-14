@@ -1,7 +1,7 @@
 import { createCloseButton, DefaultTab } from "dockview";
 import { tr } from "./i18n";
 import type { ITabRenderer, TabPartInitParameters } from "dockview";
-import { agentRename, agentsList } from "./api";
+import { agentRename, agentsList, claudeReadFolders } from "./api";
 import { type AgentView, agentLabel, displayKey, needsYou, STARTUP_CHECK_SECS, statusHint, statusLabel, statusLine } from "./format";
 import { type MenuItem, showMenu } from "./menu";
 import { editInPlace } from "./inlineedit";
@@ -89,6 +89,15 @@ export function restartItem(agent: AgentView | undefined): MenuItem[] {
   }];
 }
 
+export function readFolderItems(agent: AgentView | undefined): MenuItem[] {
+  if (agent?.kind !== "claude") return [];
+  const name = agent.name;
+  return [
+    { label: tr("记住读取目录…", "Remember Read Folder…"), run: () => claudeReadFolders(name, false).catch(reportError) },
+    { label: tr("管理只读目录…", "Manage Read Folders…"), run: () => claudeReadFolders(name, true).catch(reportError) },
+  ];
+}
+
 function putAwayItem(run: () => void): MenuItem {
   return { label: tr("收起，继续运行", "Collapse, Keep Running"), hint: tr("会话留在原任务中，可以撤销收起", "The conversation stays in its task; you can undo"), run };
 }
@@ -99,6 +108,7 @@ export function agentMenuItems(name: string, hooks: AgentMenuHooks): MenuItem[] 
   const agent = findAgent(name);
   const items: MenuItem[] = [{ label: tr("重命名", "Rename"), run: hooks.rename }];
   items.push(...leadItem(name, hooks.makeLead), ...unreadItem(agent), ...pinItem(taskOfAgent(getTasks(), name)?.id), ...restartItem(agent));
+  items.push(...readFolderItems(agent));
   if (agent) items.push(...endItems(agent, hooks.putAway, hooks.end));
   else if (hooks.putAway) items.push(putAwayItem(hooks.putAway));
   return items;

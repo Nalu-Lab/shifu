@@ -422,7 +422,7 @@ fn install_kimi_hooks(shifu: &str) -> Res<String> {
 /// `env` is set in the pane on top of the server's environment (`shifu new` passes the PATH it checked).
 pub fn open_agent_window(tmux: &Tmux, shifu: &str, record: &Agent, launch: &str, env: &[(&str, String)]) -> Res<(String, String)> {
     let name = &record.name;
-    let mut args: Vec<String> = ["new-window", "-d", "-P", "-F", "#{window_id} #{pane_id}", "-t", &format!("={SESSION}:"), "-n", name, "-c", &record.cwd]
+    let mut args: Vec<String> = ["new-window", "-d", "-P", "-F", "#{window_id} #{pane_id}", "-t", &format!("={SESSION}:"), "-n", name, "-c", &crate::tmux::literal_dir(&record.cwd)]
         .iter().map(|a| a.to_string()).collect();
     for (key, value) in std::iter::once(("SHIFU_ID", name.clone())).chain(env.iter().map(|(k, v)| (*k, v.clone()))) {
         args.push("-e".into());
