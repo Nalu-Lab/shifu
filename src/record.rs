@@ -643,8 +643,17 @@ mod tests {
 
     #[test]
     fn one_count_reads_the_inbox_once_for_every_task_and_counts_as_each_task_alone_would() {
-        let home = std::env::temp_dir().join(format!("shifu-record-once-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&home);
+        // A folder this test makes itself (`create_dir` refuses one already there), so the cleanup below can only
+        // remove what the test created.
+        let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let home = (0..1000)
+            .map(|n| std::env::temp_dir().join(format!("shifu-record-once-{}-{nanos}-{n}", std::process::id())))
+            .find(|dir| match std::fs::create_dir(dir) {
+                Ok(()) => true,
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => false,
+                Err(e) => panic!("cannot make {}: {e}", dir.display()),
+            })
+            .expect("a free folder name");
         let write = |rel: &str, text: &str, at: u64| {
             let p = home.join(rel);
             std::fs::create_dir_all(p.parent().unwrap()).unwrap();
