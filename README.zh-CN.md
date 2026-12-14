@@ -115,7 +115,7 @@ shifu task create 游戏 --project ~/Workspace
 shifu new codex ~/Workspace/game --task 游戏 --project ~/Workspace
 ```
 
-同一目录下重复创建同名任务会返回已有 ID。遇到重名时，给 `--task` 传任务 ID。用 `shifu move <对话名> --task <ID>` 移动已有对话，进程和工作目录保持不变，再用 `shifu where <对话名>` 核对。桌面会话启动时未指定 `--task`，仍按工作目录自动分组。
+同一目录下重复创建同名任务会返回已有 ID。遇到重名时，给 `--task` 传任务 ID。用 `shifu move <对话名> --task <ID>` 移动已有对话，进程和工作目录保持不变，再用 `shifu where <对话名>` 核对。桌面会话启动时未指定 `--task`，仍按工作目录自动分组。这些命令需要先打开过一次 Shifu 桌面版；旧版桌面版还在运行时会拒绝执行。
 
 命令行也能单独使用：`shifu` 打开工作台，`shifu new claude ~/proj` 开一个 Agent，`shifu ls` 列出会话，`shifu jump` 跳到等待处理的会话。设计见[架构说明](docs/ARCHITECTURE.md)。
 

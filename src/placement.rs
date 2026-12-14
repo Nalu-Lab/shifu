@@ -70,8 +70,18 @@ impl Destination {
     }
 }
 
+/// Placement writes need the task list of a desktop app that shares the lock (`TaskFile::desktop_shares_lock`).
+fn require_desktop(file: &TaskFile) -> Res<()> {
+    if file.desktop_shares_lock { return Ok(()); }
+    Err(crate::lang::tr(
+        "Shifu 桌面版还没打开过，或正在运行旧版本：请打开或重启 Shifu 后再试。",
+        "The Shifu app has not been opened yet, or an older version of it is running: open or restart Shifu, then try again.",
+    ).into())
+}
+
 // Store membership and its tab request in one atomic write. The desktop may be closed.
 fn place(cfg: &Config, file: TaskFile, name: &str, id: &str) -> Res<()> {
+    require_desktop(&file)?;
     let mut file = taskfile::move_agent_file(file, name, id);
     file.pending_cli_tabs.insert(name.into(), id.into());
     taskfile::write(cfg, &file)
@@ -89,6 +99,7 @@ pub(crate) fn rollback(cfg: &Config, name: &str) -> Res<()> {
 }
 
 fn create(cfg: &Config, file: &mut TaskFile, folder: &str, name: &str) -> Res<String> {
+    require_desktop(file)?;
     let path = taskfile::canonical_dir(&project(file, folder)?)?;
     ensure_user_task(cfg, &path, false)?;
     let name = name.trim();
@@ -140,8 +151,10 @@ pub fn run(args: &[String]) -> Res<()> {
     // A task written into a home the app has not opened yet would look like an earlier version's use there, and the
     // app's first start would then save Bypass instead of asking (`launch::settle_permissions_in`). Settle it first,
     // as the app does before anything writes into its home.
-    if change { crate::launch::settle_permissions_before_write(&cfg.home)?; }
     let _lock = change.then(|| taskfile::lock(&cfg)).transpose()?;
+    // Under the task lock, so two first commands cannot both find the home unsettled and one take the other's write
+    // for an earlier version's use.
+    if change { crate::launch::settle_permissions_before_write(&cfg.home)?; }
     let mut file = taskfile::read(&cfg)?.unwrap_or_default();
     match (words.as_slice(), folder, key) {
         (["tree"], None, None) => {

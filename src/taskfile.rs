@@ -82,6 +82,12 @@ pub struct TaskFile {
     /// CLI placements awaiting the desktop dock, by conversation. The latest destination wins.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub pending_cli_tabs: BTreeMap<String, String>,
+    /// Set by every write of a desktop app that takes `lock` and ends on Delete Task only what the person confirmed.
+    /// An older app rewrites the file without it (and without that lock), so the CLI places or creates tasks only
+    /// while it is there (`placement::require_desktop`): a running older app can neither overwrite such a change nor
+    /// end a conversation the CLI moved into a task it is deleting.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub desktop_shares_lock: bool,
 }
 
 /// `t-<ms>`, bumped until it is not taken.

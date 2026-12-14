@@ -14,6 +14,8 @@ impl Desktop {
         let socket = format!("shifu-app-placement-{}-{tag}", std::process::id());
         let home = std::env::temp_dir().join(&socket);
         fs::create_dir_all(home.join("Workspace/game")).unwrap();
+        // As the desktop app leaves it (`TaskFile::desktop_shares_lock`): placements need it.
+        fs::write(home.join("tasks.json"), r#"{"desktop_shares_lock": true}"#).unwrap();
         Self { home: home.canonicalize().unwrap(), socket }
     }
 
@@ -129,9 +131,11 @@ fn creating_a_task_in_a_home_the_app_never_opened_keeps_the_permission_question(
         .env_remove("SHIFU_ID").env_remove("TMUX").env_remove("TMUX_PANE").env_remove("SHIFU_COMPUTER_TEST_FIXED_HOME")
         .output().unwrap();
     let settings = fs::read_to_string(home.join("settings.json")).unwrap_or_default();
+    let wrote = home.join("tasks.json").exists();
     fs::remove_dir_all(&root).unwrap();
-    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
-    // Settled as a fresh install (asks on first launch), not as an earlier version's home (Bypass).
+    // The app never wrote this home's task list, so nothing is placed there (`placement::require_desktop`)...
+    assert!(!out.status.success() && !wrote, "{}", String::from_utf8_lossy(&out.stdout));
+    // ...and the attempt still left it settled as a fresh install (asks on first launch), not as an earlier version's home (Bypass).
     let settings: Value = serde_json::from_str(&settings).unwrap();
     assert_eq!(settings["permissions_ask"], Value::Bool(true), "{settings}");
     assert!(settings.get("agent_permissions").is_none(), "{settings}");
@@ -153,4 +157,19 @@ fn a_task_is_not_written_when_the_permission_question_cannot_be_saved() {
     fs::remove_dir_all(&root).unwrap();
     assert!(!out.status.success(), "task create should fail");
     assert!(!wrote, "no task list may be written into a home whose permission choice is unsettled");
+}
+
+#[test]
+fn placement_waits_for_a_task_list_an_older_app_rewrote() {
+    let d = Desktop::new("older");
+    let made = d.json(&["task", "create", "Games", "--project", "./Workspace"]);
+    // An older app rewrites the whole file without the mark (and without the shared lock).
+    let mut file: Value = serde_json::from_str(&fs::read_to_string(d.home.join("tasks.json")).unwrap()).unwrap();
+    file.as_object_mut().unwrap().remove("desktop_shares_lock");
+    fs::write(d.home.join("tasks.json"), file.to_string()).unwrap();
+    let out = d.cli(&["task", "create", "Other", "--project", "./Workspace"]).output().unwrap();
+    assert!(!out.status.success(), "placing beside an older app must be refused");
+    let tree = d.json(&["tree"]);
+    assert_eq!(tree["tasks"].as_array().unwrap().len(), 1, "{tree}");
+    assert_eq!(tree["tasks"][0]["id"], made["task_id"]);
 }

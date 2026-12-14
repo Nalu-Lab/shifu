@@ -1,5 +1,21 @@
 //! Desktop task operations. Membership is shared with the CLI, independently of agent working directories.
-pub use shifu::taskfile::{Task, TaskFile, read, write, file_path};
+pub use shifu::taskfile::{Task, TaskFile, read, file_path};
+
+/// Every desktop write marks the file as this app's (`TaskFile::desktop_shares_lock`), so the CLI places
+/// conversations only while no older app has rewritten it since.
+pub fn write(cfg: &Config, file: &TaskFile) -> Res<()> {
+    let mut file = file.clone();
+    file.desktop_shares_lock = true;
+    shifu::taskfile::write(cfg, &file)
+}
+
+/// At start: mark the task list as this app's at once, not only at its first change (`write`).
+pub fn mark_shared(cfg: &Config) -> Res<()> {
+    let _held = lock(cfg)?;
+    let file = read(cfg)?.unwrap_or_default();
+    if !file.desktop_shares_lock { write(cfg, &file)?; }
+    Ok(())
+}
 use shifu::taskfile::{canonical_dir, move_agent_file, new_task_mode, now_ms, unique_id, lock};
 use crate::config::Config;
 use crate::{layout, session};
@@ -684,7 +700,8 @@ mod tests {
         assert_eq!(read(&cfg).unwrap(), None);
         let file = TaskFile { current: Some("t-1".into()), tasks: vec![task("t-1", "/w/中文", 7, &["claude-a"])], ..Default::default() };
         write(&cfg, &file).unwrap();
-        assert_eq!(read(&cfg).unwrap(), Some(file));
+        // The desktop marks what it writes as its own (`write`), for the CLI.
+        assert_eq!(read(&cfg).unwrap(), Some(TaskFile { desktop_shares_lock: true, ..file }));
         let spec = r#"{ "current": "t-1762430000000",
             "tasks": [{ "id": "t-1762430000000", "project": "/abs/p", "name": "修登录", "created_at": 1, "agents": ["claude-xxx"] }] }"#;
         std::fs::write(dir.join("tasks.json"), spec).unwrap();
@@ -794,6 +811,17 @@ mod tests {
         // A second, unrelated drag on the repaired file still works.
         let got = move_agent_file(got, "stray", "t-3");
         assert_eq!(got.tasks[2].agents, ["r", "stray"]);
+    }
+
+    #[test]
+    fn starting_marks_a_task_list_an_older_app_left_unmarked() {
+        let (cfg, _) = scratch("mark-shared");
+        shifu::taskfile::write(&cfg, &three()).unwrap();
+        assert!(!read(&cfg).unwrap().unwrap().desktop_shares_lock);
+        super::mark_shared(&cfg).unwrap();
+        let got = read(&cfg).unwrap().unwrap();
+        assert!(got.desktop_shares_lock);
+        assert_eq!(TaskFile { desktop_shares_lock: false, ..got }, three());
     }
 
     #[test]

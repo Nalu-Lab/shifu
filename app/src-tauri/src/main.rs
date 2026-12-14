@@ -1010,6 +1010,7 @@ fn main() {
     // a fresh one is marked so the window asks before its first agent (`shifu::launch::settle_permissions_in`).
     shifu::launch::settle_permissions();
     std::fs::create_dir_all(&cfg.home).unwrap_or_else(|e| panic!("cannot create {}: {e}", cfg.home.display()));
+    if let Err(e) = tasks::mark_shared(&cfg) { eprintln!("shifu: marking the task list failed: {e}"); }
     // Recorded for the CLI and the agents' hooks, which follow the Mac when no language is chosen (`shifu::lang`).
     if let Some(tag) = preferred_language()
         && let Err(e) = shifu::lang::save_system_language(&cfg.home, &tag)
