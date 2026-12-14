@@ -70,6 +70,6 @@ When Claude Code asks to read a file outside the project, right-click the conver
 
 For the current request, choose Claude’s option to allow reading the folder for this session. New or resumed Claude Code conversations opened from the same working directory receive a read rule. Other working directories do not inherit it. The rule does not grant shell, edit or macOS privacy permissions. Claude’s own restrictions still apply. Use **Agent’s own settings** for scoped access. **No confirmation (full access)** is a separate, broader setting.
 
-To revoke the rule, right-click a Claude Code conversation in that directory and choose **Manage Read Folders… → Forget Folder**. Save work and restart already-running conversations to drop their launch-time rule. A missing or replaced folder must be selected again.
+To revoke the rule, right-click a Claude Code conversation in that directory and choose **Manage Read Folders… → Forget Folder**. Save work and restart already-running conversations to drop their launch-time rule. A missing or replaced folder must be selected again before new or resumed conversations get the rule. A conversation that is already running keeps its rule for the folder's path until it restarts, even if the folder is replaced meanwhile.
 
 Codex handles hook trust separately. If **Hooks need review** appears, inspect the commands before deciding whether to trust them. Shifu does not answer for you. Changing the hook command or the path of the Shifu executable may require another review.

@@ -266,7 +266,7 @@ fn resume(tmux: &Tmux, shifu: &str, agent: &Agent) -> Res<()> {
             .run(["set-option", "-p", "-t", pane, "@shifu_status", agent::initial_tab_status(agent.kind).name()])
             .and_then(|_| {
                 let id = format!("SHIFU_ID={}", agent.name);
-                let mut args: Vec<String> = ["respawn-pane", "-k", "-t", pane, "-c", &agent.cwd, "-e", &id].map(String::from).to_vec();
+                let mut args: Vec<String> = ["respawn-pane", "-k", "-t", pane, "-c", &crate::tmux::literal_dir(&agent.cwd), "-e", &id].map(String::from).to_vec();
                 // A fresh computer-use launch secret for this start (the old process's dies with it).
                 let (launch, token_file) = crate::computer::with_launch_token(shifu, &launch, &agent.name, agent.label.as_deref());
                 args.push(launch);

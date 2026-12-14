@@ -284,7 +284,7 @@ fn reclaim_locked(tmux: &Tmux, record: &Agent) -> Res<bool> {
     // The session needs a window to exist; a placeholder holds it while the pane moves in, then goes.
     let placeholder = tmux.run([
         "new-session", "-d", "-P", "-F", "#{window_id}", "-s", &session_name(name), "-x", NEW_COLS, "-y", NEW_ROWS,
-        "-c", &record.cwd, "sleep 30",
+        "-c", &crate::tmux::literal_dir(&record.cwd), "sleep 30",
     ])?;
     let in_workbench = format!("#{{==:#{{session_name}},{}}}", crate::tmux::SESSION);
     let moved = tmux.run(["if-shell", "-F", "-t", &pane, &in_workbench, &format!("break-pane -d -s {pane} -t '{own}:'"), ""]);
@@ -413,6 +413,7 @@ pub fn ensure_links(tmux: &Tmux) -> Res<()> {
 
 /// `new-session` arguments; prints `<pane_id> <window_id>`.
 pub fn new_session_args(agent_name: &str, cwd: &str, launch: &str) -> Vec<String> {
+    let cwd = &crate::tmux::literal_dir(cwd);
     let mut args: Vec<String> = [
         "new-session", "-d", "-P", "-F", "#{pane_id} #{window_id}", "-s", &session_name(agent_name), "-c", cwd, "-e",
         &format!("SHIFU_ID={agent_name}"), "-x", NEW_COLS, "-y", NEW_ROWS,
@@ -677,7 +678,8 @@ fn relaunch_locked(cfg: &Config, tmux: &Tmux, name: &str, retry: bool, exact: bo
             // Restart (`exact`) has seen its own agent end: without -k, tmux refuses to replace a process the pane
             // may have been given since, which nothing here has checked.
             let kill: &[&str] = if exact { &[] } else { &["-k"] };
-            let mut args: Vec<String> = ["respawn-pane"].iter().chain(kill).chain(&["-t", pane.as_str(), "-c", restarted.cwd.as_str(), "-e", id.as_str()])
+            let dir = crate::tmux::literal_dir(&restarted.cwd);
+            let mut args: Vec<String> = ["respawn-pane"].iter().chain(kill).chain(&["-t", pane.as_str(), "-c", dir.as_str(), "-e", id.as_str()])
                 .map(|s| s.to_string()).collect();
             args.extend(path_env());
             let (launch, token_file) = crate::computer::with_launch_token(&cfg.shifu_bin, &launch, name, restarted.label.as_deref());
@@ -1424,6 +1426,7 @@ mod tests {
     #[test]
     fn new_session_args_pass_cwd_id_and_launch_verbatim() {
         let got = new_session_args("codex-a.b", "/tmp/中文 目录", "'codex' -c 'x'");
+        assert!(new_session_args("a", "/p/#{session_name}", "x").contains(&"/p/##{session_name}".to_string()));
         // No launch secret through tmux (the caller wraps the launch: `computer::with_launch_token`).
         assert!(!got.iter().any(|a| a.contains("SHIFU_COMPUTER_TOKEN")));
         let want = [
