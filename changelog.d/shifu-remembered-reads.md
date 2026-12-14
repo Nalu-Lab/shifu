@@ -1,2 +1,0 @@
-- 右键点击 Claude Code 对话，即可记住或忘记允许读取的目录。新建和恢复的对话按工作目录使用这些规则，写入和命令确认不变。（还没装）
-- Right-click a Claude Code chat to remember or forget folders it may read. New and resumed chats in that working directory use the rules without changing write or command approvals. (Not installed yet.)

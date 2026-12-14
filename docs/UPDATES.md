@@ -2,6 +2,14 @@
 
 [Back to Shifu](../README.md)　[中文](#中文)
 
+## 0.4.25 preview · December 14, 2026
+
+- Choose Check Folder Access in the Shifu menu to test Desktop, Documents or Downloads from the app and terminal server without interrupting chats.
+- Right-click a Claude Code chat to remember or forget folders it may read. New and resumed chats in that working directory use the rules without changing write or command approvals.
+- 0.4.4 and later can update to this version from inside the app. From 0.4.7 on the signature is the same and every permission is kept; coming from 0.4.4–0.4.6, turn Accessibility and Screen Recording back on for the Computer Use helper in System Settings → Privacy & Security, and macOS may ask again for folders such as Desktop. If the prompts keep coming, see [macOS permissions across updates](MACOS-PERMISSIONS.md).
+
+Built by GitHub from the public source, signed with Apple's Developer ID and notarized by Apple; see BUILD-INFO.json in the package.
+
 ## 0.4.24 preview · December 13, 2026
 
 - Waiting for you: a conversation waiting for your approval or asking you a question no longer disappears once you open it. It stays in its group, dimmed and after the ones you have not opened, until you approve or answer; a finished reply that asks nothing still leaves when opened. ⌘J goes to the next row after the one in front, unopened ones first, wrapping at the end, and the Dock badge always counts the same rows as the list, dimmed ones included. The menu item is now called Jump to Next Waiting Agent. A question already waiting the first time Shifu starts counts as not yet seen, so it is not dimmed. Needs only the app updated.
@@ -415,6 +423,14 @@ Finder standalone rename editors can now be observed, edited and committed; veri
 ## 中文
 
 [回到 Shifu](../README.zh-CN.md)
+
+### 0.4.25 预发布 · 2026-12-14
+
+- 在 Shifu 菜单中选「检查文件夹权限」，可分别测试应用和后台终端能否读写桌面、文稿或下载文件夹，不会中断对话。
+- 右键点击 Claude Code 对话，即可记住或忘记允许读取的目录。新建和恢复的对话按工作目录使用这些规则，写入和命令确认不变。
+- 0.4.4 及之后的版本可以在 App 里直接更新到这一版。从 0.4.7 起签名相同，授权全部保留；从 0.4.4–0.4.6 更新过来时，Computer Use 助手要在「系统设置 → 隐私与安全性」里重新打开「辅助功能」和「屏幕录制」，macOS 也可能再问一次桌面等文件夹的访问；反复弹出时见 [macOS 权限说明](MACOS-PERMISSIONS.md)。
+
+本包由 GitHub 云端从公开源码构建，用 Apple 开发者证书签名并经 Apple 公证；构建来源见包内 BUILD-INFO.json。
 
 ### 0.4.24 预发布 · 2026-12-13
 
