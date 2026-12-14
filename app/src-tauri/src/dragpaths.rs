@@ -22,6 +22,13 @@ pub trait DragPasteboard {
     fn file_paths(&self) -> Vec<PathBuf>;
 }
 
+/// Paths already read off a pasteboard (on the main thread), matched elsewhere.
+impl DragPasteboard for Vec<PathBuf> {
+    fn file_paths(&self) -> Vec<PathBuf> {
+        self.clone()
+    }
+}
+
 /// For each of `wanted`, the one path on `pasteboard` whose file has the same name and size, or `None`. Only a file
 /// over the copy cap is looked for; a path is used for at most one file, and a name and size that two paths share
 /// gives `None` rather than a guess.
@@ -117,12 +124,7 @@ mod tests {
     #[cfg(target_os = "macos")]
     use objc2::rc::Retained;
 
-    struct Fake(Vec<PathBuf>);
-    impl DragPasteboard for Fake {
-        fn file_paths(&self) -> Vec<PathBuf> {
-            self.0.clone()
-        }
-    }
+    // A fake pasteboard is the list of paths it holds (`Vec<PathBuf>` is a `DragPasteboard`).
 
     /// A folder of this test's own, removed when the test ends.
     struct Dir(PathBuf);
@@ -159,7 +161,7 @@ mod tests {
         let dir = Dir::new("match");
         let other = dir.file("notes.txt", 12);
         let video = dir.file("会议 录像.mp4", BIG + 5);
-        let got = match_dropped(&[dropped("会议 录像.mp4", BIG + 5)], &Fake(vec![other, video.clone()]));
+        let got = match_dropped(&[dropped("会议 录像.mp4", BIG + 5)], &vec![other, video.clone()]);
         assert_eq!(got, vec![s(&video)]);
     }
 
@@ -167,7 +169,7 @@ mod tests {
     fn a_path_that_differs_in_name_or_size_is_never_given() {
         let dir = Dir::new("mismatch");
         let video = dir.file("a.mp4", BIG + 1);
-        let pasteboard = Fake(vec![video, dir.0.join("gone.mp4"), dir.0.clone()]);
+        let pasteboard = vec![video, dir.0.join("gone.mp4"), dir.0.clone()];
         // Same name, other size; same size, other name; a missing file; a folder.
         assert_eq!(match_dropped(&[dropped("a.mp4", BIG)], &pasteboard), vec![None]);
         assert_eq!(match_dropped(&[dropped("b.mp4", BIG + 1)], &pasteboard), vec![None]);
@@ -175,7 +177,7 @@ mod tests {
         let folder = dir.0.file_name().unwrap().to_str().unwrap().to_string();
         assert_eq!(match_dropped(&[dropped(&folder, BIG)], &pasteboard), vec![None]);
         // An empty pasteboard: nothing to give.
-        assert_eq!(match_dropped(&[dropped("a.mp4", BIG + 1)], &Fake(vec![])), vec![None]);
+        assert_eq!(match_dropped(&[dropped("a.mp4", BIG + 1)], &vec![]), vec![None]);
     }
 
     #[test]
@@ -183,7 +185,7 @@ mod tests {
         let dir = Dir::new("small");
         let small = dir.file("small.png", 10);
         let cap = dir.file("cap.mov", MAX_DROP as u64);
-        assert_eq!(match_dropped(&[dropped("small.png", 10), dropped("cap.mov", MAX_DROP as u64)], &Fake(vec![small, cap])), vec![None, None]);
+        assert_eq!(match_dropped(&[dropped("small.png", 10), dropped("cap.mov", MAX_DROP as u64)], &vec![small, cap]), vec![None, None]);
     }
 
     #[test]
@@ -191,7 +193,7 @@ mod tests {
         let dir = Dir::new("twins");
         let one = dir.file("x/clip.mov", BIG);
         let two = dir.file("y/clip.mov", BIG);
-        assert_eq!(match_dropped(&[dropped("clip.mov", BIG)], &Fake(vec![one, two])), vec![None]);
+        assert_eq!(match_dropped(&[dropped("clip.mov", BIG)], &vec![one, two]), vec![None]);
     }
 
     #[test]
@@ -201,7 +203,7 @@ mod tests {
         let two = dir.file("y/clip.mov", BIG + 2);
         let wanted = [dropped("clip.mov", BIG + 2), dropped("clip.mov", BIG), dropped("clip.mov", BIG)];
         // The third asks for a path the second already took.
-        assert_eq!(match_dropped(&wanted, &Fake(vec![one.clone(), two.clone()])), vec![s(&two), s(&one), None]);
+        assert_eq!(match_dropped(&wanted, &vec![one.clone(), two.clone()]), vec![s(&two), s(&one), None]);
     }
 
     #[cfg(target_os = "macos")]
@@ -209,7 +211,7 @@ mod tests {
     fn names_compare_in_composed_form() {
         let dir = Dir::new("nfc");
         let decomposed = dir.file("cafe\u{301}.mov", BIG);
-        assert_eq!(match_dropped(&[dropped("caf\u{e9}.mov", BIG)], &Fake(vec![decomposed.clone()])), vec![s(&decomposed)]);
+        assert_eq!(match_dropped(&[dropped("caf\u{e9}.mov", BIG)], &vec![decomposed.clone()]), vec![s(&decomposed)]);
     }
     /// The real reading code against a private pasteboard of the test's own (never the drag or the general one):
     /// a plain file URL, a file reference URL as Finder writes them, and an item with no file URL.

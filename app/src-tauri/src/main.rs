@@ -742,10 +742,22 @@ fn drop_save(cfg: State<Config>, request: tauri::ipc::Request) -> Result<String,
 }
 
 /// For dropped files over the copy cap: each one's real path, read from the drag pasteboard and given only when its
-/// name and size match (dragpaths.rs), else `null`. Nothing is read from the files themselves.
+/// name and size match (dragpaths.rs), else `null`. Nothing is read from the files themselves. The pasteboard is read
+/// on the main thread, as AppKit wants; the files are looked at on a worker, so a slow volume cannot hold the window.
 #[tauri::command]
-fn drop_paths(files: Vec<dragpaths::Dropped>) -> Vec<Option<String>> {
-    dragpaths::match_dropped(&files, &dragpaths::SystemDragPasteboard)
+async fn drop_paths(app: tauri::AppHandle, files: Vec<dragpaths::Dropped>) -> Result<Vec<Option<String>>, String> {
+    use dragpaths::DragPasteboard;
+    let (tx, rx) = std::sync::mpsc::channel();
+    app.run_on_main_thread(move || {
+        let _ = tx.send(dragpaths::SystemDragPasteboard.file_paths());
+    })
+    .map_err(|e| e.to_string())?;
+    tauri::async_runtime::spawn_blocking(move || {
+        let paths = rx.recv().map_err(|e| e.to_string())?;
+        Ok(dragpaths::match_dropped(&files, &paths))
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 fn percent_decode(s: &str) -> String {
