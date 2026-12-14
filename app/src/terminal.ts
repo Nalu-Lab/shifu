@@ -8,6 +8,7 @@ import { agentLaunchFailure, clipboardWrite, codexFileLinkLabels, dropPaths, dro
 import { TerminalInput } from "./terminalinput";
 import { decodeOsc52, osc52Allowed } from "./clipboard";
 import { catchDroppedInput } from "./imeinput";
+import { wrapComposition } from "./composition";
 import { inPlaceText, saveDroppedFiles } from "./drops";
 import { mouseReport } from "./mousereport";
 import { pageNotches, ScrollStrip, wheelNotches, wheelReport } from "./scrollstrip";
@@ -179,6 +180,7 @@ export class TerminalPanel implements IContentRenderer {
     this.opened = true;
     this.term.loadAddon(this.fit);
     this.term.open(this.host);
+    wrapComposition(this.term);
     // Let xterm's screen linkifier see the click, but keep it from reaching the root's PTY mouse reporter:
     // Codex also opens links on mouse input, so forwarding the same click opens a second browser tab.
     const screen = this.host.querySelector<HTMLElement>(".xterm-screen")!;
