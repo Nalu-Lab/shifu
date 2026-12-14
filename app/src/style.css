@@ -2580,6 +2580,16 @@ body.fullscreen.side-hidden .team-bar {
   font-feature-settings: "cv35";
 }
 
+/* Text being composed (dictation, an input method) wraps instead of running past the terminal's edge (#374):
+   composition.ts sets how far it may go. Its height follows the text, though xterm.js sets it to one cell. */
+.term-host .xterm .composition-view {
+  width: max-content;
+  height: auto !important;
+  overflow: hidden;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
 /* The scroll bar sits in the right padding of .xterm, so it never covers a cell. It shows while the pointer is
    over the terminal, and stays while the view is scrolled back. */
 .term-scroll {
