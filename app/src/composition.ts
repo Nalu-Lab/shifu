@@ -24,16 +24,19 @@ export function wrapComposition(term: Terminal): void {
   const view = term.element?.querySelector<HTMLElement>(".composition-view");
   const textarea = term.textarea;
   if (!screen || !view || !textarea) return;
-  // Where xterm.js put the view (at the cursor), and where it was last moved to here.
-  let cursorLeft = 0;
-  let cursorTop = 0;
-  let placedLeft = NaN;
-  let placedTop = NaN;
-  // The textarea was moved here, off the cursor.
+  // The textarea was moved off the cursor here.
   let moved = false;
   const fit = () => {
     const cell = parseFloat(view.style.lineHeight);
     if (!cell) return;
+    const room = screen.getBoundingClientRect();
+    // The cursor's cell, worked out as xterm.js does (the screen is `cols` cells wide and `rows` cells high).
+    const cursor = term.buffer.active;
+    // Scrolled back past it, xterm.js leaves the view and the textarea where they are, and so does this.
+    const row = cursor.baseY + cursor.cursorY - cursor.viewportY;
+    if (row < 0 || row >= term.rows) return;
+    const cursorLeft = Math.min(cursor.cursorX, term.cols - 1) * (room.width / Math.max(term.cols, 1));
+    const cursorTop = cursor.cursorY * cell;
     if (!view.classList.contains("active")) {
       // Ended (committed or cancelled): the textarea goes back to the cursor, for the next composition to start at.
       if (!moved) return;
@@ -45,24 +48,17 @@ export function wrapComposition(term: Terminal): void {
       watch.takeRecords();
       return;
     }
-    const at = parseFloat(view.style.left) || 0;
-    if (!(Math.abs(at - placedLeft) <= 0.5)) cursorLeft = at;
-    const atTop = parseFloat(view.style.top) || 0;
-    if (!(Math.abs(atTop - placedTop) <= 0.5)) cursorTop = atTop;
-    const room = screen.getBoundingClientRect();
     // At the cursor if the text fits there; near the right edge it starts further left, as far as the text needs,
     // up to `LEAST_CELLS` (a wide character is two cells, and the view cannot break one).
     view.style.maxWidth = "none";
     const natural = view.getBoundingClientRect().width;
     const least = Math.min(room.width, (room.width / Math.max(term.cols, 1)) * LEAST_CELLS);
     const left = Math.max(Math.min(cursorLeft, room.width - Math.min(natural, least)), 0);
-    placedLeft = left;
     view.style.left = `${left}px`;
     view.style.maxWidth = `${Math.max(room.width - left, 1)}px`;
     view.style.maxHeight = `${room.height}px`;
     const height = view.getBoundingClientRect().height;
     const top = cursorTop + height > room.height + 0.5 ? Math.max(room.height - height, 0) : cursorTop;
-    placedTop = top;
     view.style.top = `${top}px`;
     // Taller than the terminal: the end, where the text is being added, stays in sight.
     view.scrollTop = view.scrollHeight;
@@ -78,7 +74,7 @@ export function wrapComposition(term: Terminal): void {
       setPx(textarea.style, "height", cell);
       setPx(textarea.style, "lineHeight", cell);
     }
-    // What was written here is not a new placement by xterm.js.
+    // The records of what was written here would only call this again.
     watch.takeRecords();
   };
   const watch = new MutationObserver(fit);

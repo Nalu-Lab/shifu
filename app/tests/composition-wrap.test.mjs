@@ -106,6 +106,19 @@ it.skipIf(!connector)("text being composed wraps inside the terminal from the cu
     expect(m.view.top).toBeGreaterThanOrEqual(m.screen.top - 0.5);
     expect(m.view.right).toBeLessThanOrEqual(m.screen.right + 0.5);
     expect(m.textarea.bottom).toBeLessThanOrEqual(m.screen.bottom + 0.5);
+    // Output moves the cursor up into the rows the view covers, and the composition is cancelled: the textarea
+    // goes back to the cursor where it is now.
+    await page.evaluate(async () => {
+      await new Promise(resolve => window.term.write("\x1b[10;5H", resolve));
+      await new Promise(resolve => setTimeout(resolve, 20));
+      window.term.textarea.dispatchEvent(new CompositionEvent("compositionend", { data: "" }));
+      await new Promise(resolve => setTimeout(resolve, 20));
+    });
+    m = await measure();
+    expect(m.active).toBe(false);
+    expect(m.cursor).toEqual({ x: 4, y: 9 });
+    expect(m.textarea.top).toBeCloseTo(m.screen.top + 9 * m.cell.height, 0);
+    expect(m.textarea.left).toBeCloseTo(m.screen.left + 4 * m.cell.width, 0);
 
     // Taller than the whole terminal: it fills it and shows its end.
     await open(3, 30);
