@@ -4,11 +4,11 @@ import { Terminal } from "@xterm/xterm";
 import type { IBufferCellPosition, ILink } from "@xterm/xterm";
 import type { GroupPanelPartInitParameters, IContentRenderer } from "dockview";
 import { attachErrorText } from "./attacherror";
-import { agentLaunchFailure, clipboardWrite, codexFileLinkLabels, dropSave, pathOpen, pathReveal, pathsResolve, ptyKill, ptyResize, ptyWrite, termAttach, termLeaveScroll, termShiftEnter } from "./api";
+import { agentLaunchFailure, clipboardWrite, codexFileLinkLabels, dropPaths, dropSave, pathOpen, pathReveal, pathsResolve, ptyKill, ptyResize, ptyWrite, termAttach, termLeaveScroll, termShiftEnter } from "./api";
 import { TerminalInput } from "./terminalinput";
 import { decodeOsc52, osc52Allowed } from "./clipboard";
 import { catchDroppedInput } from "./imeinput";
-import { saveDroppedFiles } from "./drops";
+import { inPlaceText, saveDroppedFiles } from "./drops";
 import { mouseReport } from "./mousereport";
 import { pageNotches, ScrollStrip, wheelNotches, wheelReport } from "./scrollstrip";
 import { type Cell, CodexFileLinkLabelCache, fileUris, glueRows, linkColumns, linkChoices, needsCodexFileLinkLabels, opensOutsideShifu, parseLinkTarget, pathCandidates, shellEscape, underlinedFileLinks } from "./links";
@@ -19,7 +19,7 @@ import { getTheme, isDark, onThemeChange, terminalTheme, type Theme } from "./th
 import { getFontSizes, onFontSizesChange } from "./fontsize";
 import { refitAfterSidebarDrag } from "./sidebarresize";
 import { beginPtyAttach, ensurePtyClaim, register, unregister } from "./ptybus";
-import { findAgent, reportError, subscribe } from "./store";
+import { findAgent, reportError, reportNotice, subscribe } from "./store";
 import { paintBanner } from "./launchfailure";
 import { tr } from "./i18n";
 
@@ -508,12 +508,14 @@ export class TerminalPanel implements IContentRenderer {
     this.pathMenu(e, hit.path, hit.is_dir, line);
   }
 
-  /** Real paths when the drop names them; otherwise WebKit only hands over bytes, so save a copy and use its path. */
+  /** Real paths when the drop names them; otherwise WebKit only hands over bytes, so save a copy and use its path, or,
+   *  for a file over the copy cap, its own path from the drag pasteboard (drops.ts). */
   private async dropFiles(paths: string[], files: File[]): Promise<void> {
-    const all = paths.length ? paths : await saveDroppedFiles(files, dropSave);
-    if (all.length === 0) return;
-    this.term.paste(all.map(shellEscape).join(" ") + " ");
+    const dropped = paths.length ? { paths, inPlace: [] } : await saveDroppedFiles(files, dropSave, dropPaths);
+    if (dropped.paths.length === 0) return;
+    this.term.paste(dropped.paths.map(shellEscape).join(" ") + " ");
     this.term.focus();
+    if (dropped.inPlace.length) reportNotice(inPlaceText(dropped.inPlace));
   }
 
   /** Session id: what `claude --resume` / `codex resume` take. Terminal id: the agent's name, as in SHIFU_ID and

@@ -193,6 +193,8 @@ export const fileSave = (path: string, expected: string, text: string) => invoke
 /** Raw bytes in the body; the name in a header, percent-encoded because headers are ASCII. */
 export const dropSave = (name: string, bytes: ArrayBuffer) =>
   invoke<string>("drop_save", bytes, { headers: { "x-name": encodeURIComponent(name) } });
+/** Real paths of dropped files over the copy cap, from the drag pasteboard, matched by name and size (dragpaths.rs). */
+export const dropPaths = (files: { name: string; size: number }[]) => invoke<(string | null)[]>("drop_paths", { files });
 export const agentResume = (name: string) => relaunching(name, "agent_resume");
 /** Starts an agent that ended at its launch again, fresh (see `retry_agent`). */
 export const agentRetry = (name: string) => relaunching(name, "agent_retry");

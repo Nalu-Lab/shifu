@@ -226,3 +226,7 @@ export function reportError(e: unknown): void {
   const message = workbenchOnlyText(raw) ?? raw;
   for (const l of errorListeners) l(message);
 }
+/** Something the person should know that is not a failure, shown where errors are (the sidebar footer). */
+export function reportNotice(message: string): void {
+  for (const l of errorListeners) l(message);
+}
