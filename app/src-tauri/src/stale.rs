@@ -225,6 +225,12 @@ pub fn forget_old_terminal_server(home: &Path) {
     }
 }
 
+/// Compare with the terminal server's own start time even after a same-signer update.
+pub(crate) fn install_epoch() -> Option<u64> {
+    let bundle = bundle_of(&std::env::current_exe().ok()?)?;
+    Some(installed_at(&bundle)?.duration_since(SystemTime::UNIX_EPOCH).ok()?.as_secs())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -6,6 +6,7 @@ mod clis;
 mod computerwatch;
 mod config;
 mod files;
+mod folder_access;
 mod fullscreen;
 mod githead;
 mod goals;
@@ -935,6 +936,7 @@ fn build_menu(app: &AppHandle) -> tauri::Result<Menu<tauri::Wry>> {
         .item(&item("appearance", tr("外观…", "Appearance…"), "CmdOrCtrl+,")?)
         .item(&language::submenu(app, chinese)?)
         .item(&MenuItemBuilder::with_id("setup-check", tr("准备情况…", "Setup Checklist…")).build(app)?)
+        .item(&folder_access::submenu(app, chinese)?)
         // What Team mode adds, and turning it on: the pop-up shown once after updating (teamintro.ts).
         .item(&MenuItemBuilder::with_id("team-mode", tr("团队模式…", "Team Mode…")).build(app)?)
         // Always there, whether or not an agent acted lately; it says so while Stop is on (computerwatch.rs).
@@ -1049,6 +1051,7 @@ fn main() {
         })
         .menu(build_menu)
         .on_menu_event(|app, event| {
+            if folder_access::handle(app, event.id().as_ref()) { return; }
             if let Err(e) = app.emit("menu", event.id().as_ref()) {
                 eprintln!("shifu-app: emit menu failed: {e}");
             }
