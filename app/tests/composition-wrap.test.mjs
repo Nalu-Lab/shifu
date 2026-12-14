@@ -79,6 +79,8 @@ it.skipIf(!connector)("text being composed wraps inside the terminal from the cu
     expect(m.textarea.height).toBeCloseTo(m.cell.height, 0);
 
     // Committed, it is typed as it was composed, and the view goes away.
+    await compose(SPOKEN);
+    expect((await measure()).textarea.top).toBeGreaterThan(m.screen.top + m.cell.height);
     await page.evaluate((text) => {
       const textarea = window.term.textarea;
       textarea.value += text;
@@ -86,6 +88,12 @@ it.skipIf(!connector)("text being composed wraps inside the terminal from the cu
     }, SPOKEN);
     await expect.poll(() => page.evaluate(() => window.sent.join(""))).toBe(SPOKEN);
     expect((await measure()).active).toBe(false);
+    // The textarea is back at the cursor for the next composition, though the cursor has not moved (as when
+    // dictation is cancelled; here nothing echoes the typed text).
+    m = await measure();
+    expect(m.textarea.top).toBeCloseTo(m.screen.top + m.cursor.y * m.cell.height, 0);
+    expect(m.textarea.left).toBeCloseTo(m.screen.left + m.cursor.x * m.cell.width, 0);
+    expect(m.textarea.height).toBeCloseTo(m.cell.height, 0);
 
     // On the bottom row it moves up so that all of it, and its last line, stay inside the terminal.
     await open(12, 40);
