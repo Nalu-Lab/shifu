@@ -1,0 +1,2 @@
+- 「你不在时」的新消息计数随任务数变慢得少多了：每 20 秒一次的计数现在只把收件箱读一遍，不再每个任务各读一遍；上一次还没算完时不会再开一次。显示的数字和以前完全一样。80 个任务、24,000 个收件箱文件时，一次计数从约 35 秒降到约 0.7 秒。
+- The "since you looked" counts slow down far less as tasks are added. The count that runs every 20 seconds while the window is shown now reads the inbox once, not once per task, and a new count does not start while the last one is still running. The numbers shown are the same as before. With 80 tasks and 24,000 inbox files, one count went from about 35 s to about 0.7 s.
