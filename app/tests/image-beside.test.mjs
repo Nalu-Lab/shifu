@@ -104,9 +104,18 @@ scene("a narrow conversation gets the image below it, and a small one as a tab",
   expect((await sizes(page)).map((g) => g.ids)).toEqual([["a", "file:/tmp/shot.png"]]);
 });
 
-scene("other files from a conversation, and a document the person placed, are left as they were", 1000, 600, async (page) => {
+scene("file previews share one group and restore the conversation when closed", 1000, 600, async (page) => {
   await page.evaluate(() => window.setup(["a"]));
-  await page.evaluate(() => window.openFrom("a", "/tmp/notes.md"));
+  const files = ["clip.mp4", "clip.mov", "clip.webm", "report.pdf", "page.html", "notes.md", "report.docx", "chart.png"];
+  await page.evaluate(names => names.forEach(name => window.openFrom("a", "/tmp/" + name)), files);
+  expect((await sizes(page)).map(g => g.ids)).toEqual([["a"], files.map(name => "file:/tmp/" + name)]);
+  await page.evaluate(names => names.forEach(name => window.closeFile("/tmp/" + name)), files);
+  expect((await sizes(page)).map(g => g.width)).toEqual([1000]);
+});
+
+scene("a document placed manually stays separate from new previews", 1000, 600, async (page) => {
+  await page.evaluate(() => window.setup(["a"]));
+  await page.evaluate(() => window.ws.openFile("/tmp/notes.md"));
   expect((await sizes(page)).map((g) => g.ids)).toEqual([["a", "file:/tmp/notes.md"]]);
   // The person drags the document beside the conversation: an image does not join it.
   await page.evaluate(() => window.ws.api.getPanel("file:/tmp/notes.md").api.moveTo({ group: window.ws.api.getPanel("a").group, position: "right" }));

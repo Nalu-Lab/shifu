@@ -4,7 +4,7 @@ import { Terminal } from "@xterm/xterm";
 import type { IBufferCellPosition, ILink } from "@xterm/xterm";
 import type { GroupPanelPartInitParameters, IContentRenderer } from "dockview";
 import { attachErrorText } from "./attacherror";
-import { agentLaunchFailure, clipboardWrite, codexFileLinkLabels, dropPaths, dropSave, pathOpen, pathReveal, pathsResolve, ptyKill, ptyResize, ptyWrite, termAttach, termLeaveScroll, termShiftEnter } from "./api";
+import { agentLaunchFailure, clipboardWrite, codexFileLinkLabels, dropPaths, dropSave, pathOpen, pathOpenWith, pathReveal, pathsResolve, ptyKill, ptyResize, ptyWrite, termAttach, termLeaveScroll, termShiftEnter } from "./api";
 import { TerminalInput } from "./terminalinput";
 import { decodeOsc52, osc52Allowed } from "./clipboard";
 import { catchDroppedInput } from "./imeinput";
@@ -14,7 +14,7 @@ import { mouseReport } from "./mousereport";
 import { pageNotches, ScrollStrip, wheelNotches, wheelReport } from "./scrollstrip";
 import { type Cell, CodexFileLinkLabelCache, fileUris, glueRows, linkColumns, linkChoices, needsCodexFileLinkLabels, opensOutsideShifu, parseLinkTarget, pathCandidates, shellEscape, underlinedFileLinks } from "./links";
 import { type MenuItem, showMenu } from "./menu";
-import { wordFormat } from "./filekind";
+import { cannotShow, wordFormat } from "./filekind";
 import { openFile } from "./preview";
 import { getTheme, isDark, onThemeChange, terminalTheme, type Theme } from "./theme";
 import { getFontSizes, onFontSizesChange } from "./fontsize";
@@ -540,7 +540,7 @@ export class TerminalPanel implements IContentRenderer {
     showMenu(e.clientX, e.clientY, items);
   }
 
-  /** One title naming several files: list them by name; a pick opens it in a Shifu tab where Shifu can show it. */
+  /** Resolve ambiguous titles before offering the same actions as a direct link. */
   private async filesMenu(e: MouseEvent, files: readonly string[][], cwd: string): Promise<void> {
     const resolved = await pathsResolve(files.flat(), cwd);
     let at = 0;
@@ -550,22 +550,20 @@ export class TerminalPanel implements IContentRenderer {
       return hit ? [hit] : [];
     });
     if (!found.length) throw new Error(tr("找不到链接指向的文件", "No linked file found"));
-    showMenu(e.clientX, e.clientY, found.map(({ path }) => {
-      const inShifu = !opensOutsideShifu(path) || wordFormat(path) !== null;
-      return {
-        label: path.split("/").pop() ?? path,
-        hint: inShifu ? tr("在 Shifu 里打开", "Open in Shifu") : tr("用默认程序打开", "Open with Default App"),
-        run: () => inShifu ? openFile(path, undefined, this.group) : pathOpen(path).catch(reportError),
-      };
-    }));
+    showMenu(e.clientX, e.clientY, found.map(({ path }) => ({
+      label: path.split("/").pop() ?? path,
+      hint: path,
+      run: () => this.pathMenu(e, path, false),
+    })));
   }
 
   private pathMenu(e: MouseEvent, path: string, isDir: boolean, line?: number): void {
     const view = () => openFile(path, line, this.group);
     showMenu(e.clientX, e.clientY, [
-      ...(isDir || opensOutsideShifu(path) ? [] : [{ label: tr("在 Shifu 里查看", "View in Shifu"), run: view }]),
+      ...(isDir || cannotShow(path) || opensOutsideShifu(path) ? [] : [{ label: tr("在 Shifu 里查看", "View in Shifu"), run: view }]),
       { label: isDir ? tr("在 Finder 中打开", "Open in Finder") : tr("用默认程序打开", "Open with Default App"), run: () => pathOpen(path).catch(reportError) },
-      ...(!isDir && wordFormat(path) !== null ? [{ label: tr("在 Shifu 中预览", "Preview in Shifu"), run: view }] : []),
+      ...(isDir ? [] : [{ label: tr("选择其他应用…", "Open With…"), run: () => pathOpenWith(path).catch(reportError) }]),
+      ...(!isDir && opensOutsideShifu(path) && wordFormat(path) !== null ? [{ label: tr("在 Shifu 中预览", "Preview in Shifu"), run: view }] : []),
       { label: tr("在 Finder 中显示", "Show in Finder"), run: () => pathReveal(path).catch(reportError) },
     ]);
   }

@@ -536,80 +536,57 @@ fn local_file_target(target: &str) -> bool {
     !target.is_empty() && !target.starts_with('#') && !scheme
 }
 
-/// A terminal hyperlink displays the contents of a Markdown code span without its matching backtick runs.
+/// Parse only the bounded title, leaving the original destination and its encoding alone.
+/// Keep it in link context so e.g. a leading star cannot start a list.
 fn displayed_link_label(label: &str) -> std::borrow::Cow<'_, str> {
-    if !label.contains('`') { return label.into() }
+    use pulldown_cmark::{Event, Parser, Tag, TagEnd};
+
+    if !label.contains(['*', '_', '`', '\\', '&', '\n']) { return label.into() }
+    let link = format!("[{label}](file)");
     let mut out = String::with_capacity(label.len());
-    let mut rest = label;
-    while let Some(open) = rest.find(['`', '\\']) {
-        out.push_str(&rest[..open]);
-        rest = &rest[open..];
-        if let Some(after) = rest.strip_prefix('\\') {
-            // An escaped backtick is visible punctuation, never a code-span delimiter.
-            if let Some(escaped) = after.chars().next().filter(char::is_ascii_punctuation) {
-                out.push(escaped);
-                rest = &after[1..];
-            } else {
-                out.push('\\');
-                rest = after;
-            }
-            continue;
-        }
-        let content = rest.trim_start_matches('`');
-        let delimiter = &rest[..rest.len() - content.len()];
-        let mut search = content;
-        let mut closing = None;
-        while let Some(index) = search.find('`') {
-            let run = &search[index..];
-            search = run.trim_start_matches('`');
-            if run.len() - search.len() == delimiter.len() {
-                closing = Some(&content[..content.len() - run.len()]);
-                break;
-            }
-        }
-        if let Some(code) = closing {
-            let padded = code.starts_with(' ') && code.ends_with(' ') && !code.trim_matches(' ').is_empty();
-            out.push_str(if padded { &code[1..code.len() - 1] } else { code });
-            rest = search;
-        } else {
-            out.push_str(delimiter);
-            rest = content;
+    for event in Parser::new(&link) {
+        match event {
+            Event::Start(Tag::Paragraph | Tag::Link { .. } | Tag::Emphasis | Tag::Strong)
+            | Event::End(TagEnd::Paragraph | TagEnd::Emphasis | TagEnd::Strong) => {}
+            Event::Text(text) | Event::Code(text) => out.push_str(&text),
+            Event::SoftBreak | Event::HardBreak => out.push(' '),
+            Event::End(TagEnd::Link) => return out.into(),
+            _ => break,
         }
     }
-    out.push_str(rest);
-    out.into()
+    label.into()
 }
 
 fn markdown_links(text: &str, mut visit: impl FnMut(&str, &str)) {
-    for line in text.lines() {
-        for (at, _) in line.match_indices("](") {
-            let Some(open) = line[..at].rfind('[') else { continue };
-            if open > 0 && line.as_bytes()[open - 1] == b'!' {
-                continue;
-            }
-            let label = &line[open + 1..at];
-            if label.trim().is_empty() || label.chars().count() > 256 || label.contains(']') {
-                continue;
-            }
-            let destination = &line[at + 2..];
-            let target = if let Some(angle) = destination.strip_prefix('<') {
-                let Some(end) = angle.find('>') else { continue };
-                if !angle[end + 1..].starts_with(')') { continue }
-                &angle[..end]
-            } else {
-                let mut depth = 0;
-                let Some(end) = destination.char_indices().find_map(|(i, c)| {
-                    if c == '(' { depth += 1; }
-                    if c == ')' {
-                        if depth == 0 { return Some(i) }
-                        depth -= 1;
-                    }
-                    None
-                }) else { continue };
-                &destination[..end]
-            };
-            visit(&displayed_link_label(label), target);
+    for (at, _) in text.match_indices("](") {
+        // A title may span lines. Bound the lookback even for malformed transcripts.
+        let start = text.ceil_char_boundary(at.saturating_sub(256 * 4 + 1));
+        let Some(offset) = text[start..at].rfind('[') else { continue };
+        let open = start + offset;
+        if open > 0 && text.as_bytes()[open - 1] == b'!' { continue }
+        let label = &text[open + 1..at];
+        if label.trim().is_empty() || label.chars().count() > 256 || label.contains(']') {
+            continue;
         }
+        let Some(destination) = text[at + 2..].lines().next() else { continue };
+        let target = if let Some(angle) = destination.strip_prefix('<') {
+            let Some(end) = angle.find('>') else { continue };
+            if !angle[end + 1..].starts_with(')') { continue }
+            &angle[..end]
+        } else {
+            let mut depth = 0;
+            let Some(end) = destination.char_indices().find_map(|(i, c)| {
+                if c == '(' { depth += 1; }
+                if c == ')' {
+                    if depth == 0 { return Some(i) }
+                    depth -= 1;
+                }
+                None
+            }) else { continue };
+            &destination[..end]
+        };
+        let displayed = displayed_link_label(label);
+        if !displayed.contains('\n') { visit(&displayed, target); }
     }
 }
 
@@ -1449,6 +1426,38 @@ mod tests {
             CodexFileLink { label: "普通标题".into(), target: "reports/a(1).md".into() },
             CodexFileLink { label: "另一个".into(), target: "plain.docx".into() },
         ]);
+    }
+
+    #[test]
+    fn styled_titles_keep_paths_across_preview_formats() {
+        for ext in ["png", "mp4", "mov", "webm", "pdf", "html", "md", "docx"] {
+            let path = format!("/tmp/中文 目录/演示.{ext}");
+            for title in ["**查看 文件**", "*查看 文件*", "`查看 文件`", "**查看\n文件**", "查看 _文件_"] {
+                let mut labels = Vec::new();
+                file_link_labels(&format!("[{title}](<{path}>)"), &mut labels);
+                assert_eq!(labels, [CodexFileLink { label: "查看 文件".into(), target: path.clone() }]);
+            }
+        }
+    }
+
+    #[test]
+    fn styled_file_titles_match_terminal_text_and_share_conflict_checks() {
+        let mut labels = Vec::new();
+        file_link_labels("[**Video recording**](</tmp/a%20b.mp4>) [Video recording](/tmp/c.mp4) [**查看 `x`**](a.png)", &mut labels);
+        assert_eq!(labels.iter().map(|l| (l.label.as_str(), l.target.as_str())).collect::<Vec<_>>(), [
+            ("Video recording", "/tmp/a%20b.mp4"),
+            ("Video recording", "/tmp/c.mp4"),
+            ("查看 x", "a.png"),
+        ]);
+        reject_conflicting_file_labels("[Video recording](https://example.org) [**查看 x**](#here)", &mut labels);
+        assert!(labels.iter().all(|l| l.target.is_empty()));
+        for literal in ["**unfinished", "** spaced **", "****", "a**b", "my_file_name"] {
+            assert_eq!(displayed_link_label(literal), literal);
+        }
+        assert_eq!(displayed_link_label("**a** and *b*"), "a and b");
+        assert_eq!(displayed_link_label("__查看__ _文件_"), "查看 文件");
+        assert_eq!(displayed_link_label(r"\*literal\*"), "*literal*");
+        assert_eq!(displayed_link_label("`**literal**`"), "**literal**");
     }
 
     #[test]

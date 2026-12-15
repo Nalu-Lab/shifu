@@ -12,6 +12,7 @@ vi.mock("../src/preview", () => ({ openFile: vi.fn() }));
 
 afterEach(() => {
   vi.unstubAllGlobals();
+  vi.clearAllMocks();
   setAgents([]);
   setChinese(true);
 });
@@ -37,6 +38,7 @@ it("keeps an unavailable Codex Word link clickable and opens the file in the con
   let exists = false;
   vi.mocked(invoke).mockImplementation(async (command, args) => {
     if (command === "codex_file_link_labels") return [{ label: title, target: encodeURI(path) }];
+    if (command === "path_open_with") return;
     if (command === "paths_resolve") {
       const paths = (args as { paths: string[] }).paths;
       return paths.map(candidate => exists && candidate === path ? { path, is_dir: false } : null);
@@ -66,6 +68,10 @@ it("keeps an unavailable Codex Word link clickable and opens the file in the con
     link.activate(click, link.text);
     await vi.waitFor(() => expect(showMenu).toHaveBeenCalledOnce());
     const [, , menu] = vi.mocked(showMenu).mock.calls[0];
+    expect(menu.map(item => item.label)).toEqual(["Open with Default App", "Open With…", "Preview in Shifu", "Show in Finder"]);
+    await menu[1].run();
+    expect(invoke).toHaveBeenCalledWith("path_open_with", { path });
+    expect(openFile).not.toHaveBeenCalled();
     const preview = menu.find(item => item.label === "Preview in Shifu");
     expect(preview).toBeDefined();
     preview!.run();
@@ -73,4 +79,25 @@ it("keeps an unavailable Codex Word link clickable and opens the file in the con
   } finally {
     term.dispose();
   }
+});
+
+it("offers the same file actions after choosing between repeated titles", async () => {
+  setChinese(false);
+  const paths = ["/tmp/甲/同名.mp4", "/tmp/乙/同名.mp4"];
+  vi.mocked(invoke).mockImplementation(async (cmd) => {
+    if (cmd === "paths_resolve") return paths.map(path => ({ path, is_dir: false }));
+    if (cmd === "path_open_with") return;
+    throw new Error(String(cmd));
+  });
+  const panel = Object.create(TerminalPanel.prototype) as TerminalPanel;
+  const click = { clientX: 5, clientY: 10 } as MouseEvent;
+  await panel["filesMenu"](click, paths.map(path => [path]), "/tmp");
+  const choices = vi.mocked(showMenu).mock.calls[0][2];
+  expect(choices.map(item => item.hint)).toEqual(paths);
+  choices[1].run();
+  const menu = vi.mocked(showMenu).mock.calls[1][2];
+  expect(menu.map(item => item.label)).toEqual(["View in Shifu", "Open with Default App", "Open With…", "Show in Finder"]);
+  await menu[2].run();
+  expect(invoke).toHaveBeenCalledWith("path_open_with", { path: paths[1] });
+  expect(openFile).not.toHaveBeenCalled();
 });
