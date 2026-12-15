@@ -49,11 +49,16 @@ _SIGNOFF_HEADING = ("Task sign-offs", "任务签字")
 AWAITING_MASTER = ("awaiting master sign-off", "等待师傅签字")
 # src/bridge.rs status_sections: the terminal workbench's conversations and sign-offs follow this header. The census
 # counts the app's conversations (`shifu status --json`), so sign-offs are split at it and reported apart.
-_TERMINAL_HEADER = ("In the terminal workbench", "终端工作台里的对话")
+_TERMINAL_HEADER = (
+    "In the terminal workbench (started with shifu new; run shifu to open it):",
+    "终端工作台里的对话（shifu new 开的；运行 shifu 打开它）：",
+)
 
 
 # src/sign.rs and src/bridge.rs: a history that could not be read, or a terminal workbench that could not be listed.
-_UNREADABLE = ("Sign-offs unavailable", "签字不可读", "could not be listed this time", "这次没列出来")
+# Matched at the start of a line only, so a title or summary holding the same words does not count.
+_UNREADABLE = ("Sign-offs unavailable", "签字不可读", "任务 ", "The terminal workbench's conversations could not be listed",
+               "终端工作台的对话这次没列出来")
 
 
 def signoffs(text: str) -> dict:
@@ -72,7 +77,10 @@ def signoffs(text: str) -> dict:
                 ambiguous += 1
             elif states and states[0] in AWAITING_MASTER:
                 count += 1
-    return {"awaiting": count, "ambiguous_rows": ambiguous, "complete": not any(u in text for u in _UNREADABLE)}
+    unreadable = any(
+        line.strip().startswith(u) and (u != "任务 " or "的签字不可读：" in line) for line in text.splitlines() for u in _UNREADABLE
+    )
+    return {"awaiting": count, "ambiguous_rows": ambiguous, "complete": not unreadable}
 
 
 def awaiting_master(text: str) -> int:
@@ -82,7 +90,7 @@ def awaiting_master(text: str) -> int:
 def split_sections(text: str) -> tuple[str, str]:
     lines = text.splitlines(keepends=True)
     for i, line in enumerate(lines):
-        if line.startswith(_TERMINAL_HEADER):
+        if line.rstrip("\n") in _TERMINAL_HEADER:
             return "".join(lines[:i]), "".join(lines[i:])
     return text, ""
 
@@ -111,7 +119,7 @@ def age_bucket(days: float) -> str:
     return "7d_or_more"
 
 
-def census(rows: list[dict], text: str, now: float) -> dict:
+def census(rows: list[dict], text: str, now: float, terminal_queried: bool = True) -> dict:
     waiting = [r for r in rows if r.get("status") in WAITING]
     ages = sorted((now - r["since"]) / DAY for r in waiting if r.get("since"))
     kinds: Counter = Counter()
@@ -128,6 +136,10 @@ def census(rows: list[dict], text: str, now: float) -> dict:
             kind = "reply_finished_turn"
         kinds[kind] += 1
     app_text, terminal_text = split_sections(text)
+    terminal = signoffs(terminal_text)
+    if not terminal_queried:
+        # src/bridge.rs terminal_part: with SHIFU_HOME set, the terminal workbench is not read at all.
+        terminal = {"awaiting": None, "ambiguous_rows": None, "complete": None}
     return {
         "conversations": len(rows),
         "waiting": len(waiting),
@@ -143,8 +155,8 @@ def census(rows: list[dict], text: str, now: float) -> dict:
         },
         "asleep": sum(1 for r in rows if r.get("asleep")),
         "tasks_awaiting_master_signoff": awaiting_master(app_text),
-        "signoff_read": {"app": signoffs(app_text), "terminal_workbench": signoffs(terminal_text)},
-        "terminal_workbench_tasks_awaiting_master_signoff": awaiting_master(terminal_text),
+        "signoff_read": {"app": signoffs(app_text), "terminal_workbench": terminal},
+        "terminal_workbench_tasks_awaiting_master_signoff": terminal["awaiting"],
     }
 
 
@@ -162,7 +174,9 @@ def main(argv: list[str] | None = None) -> int:
     a = p.parse_args(argv)
     raw = open(a.status_json, encoding="utf-8").read() if a.status_json else run_shifu(["status", "--json"])
     text = open(a.status_text, encoding="utf-8").read() if a.status_text else run_shifu(["status"])
-    result = census(json.loads(raw), text, a.now if a.now is not None else time.time())
+    # A live read with SHIFU_HOME set does not query the terminal workbench; a saved text says what it says.
+    queried = bool(a.status_text) or not os.environ.get("SHIFU_HOME")
+    result = census(json.loads(raw), text, a.now if a.now is not None else time.time(), queried)
     if a.json:
         print(json.dumps(result, indent=2, sort_keys=True))
     else:

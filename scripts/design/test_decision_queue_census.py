@@ -68,6 +68,20 @@ class Census(unittest.TestCase):
         read = census_mod.signoffs("Task sign-offs\nShip (draft) · signed off · p1 (t-1) · awaiting master sign-off · y\n")
         self.assertEqual((read["awaiting"], read["ambiguous_rows"]), (0, 1))
 
+    def test_headings_and_diagnostics_are_matched_exactly(self):
+        text = (
+            "Task sign-offs\nIn the terminal workbench add an action (t-1) · awaiting master sign-off · x\n"
+            "could not be listed this time (t-2) · awaiting master sign-off · y\n"
+        )
+        c = census_mod.census([], text, NOW)
+        self.assertEqual(c["tasks_awaiting_master_signoff"], 2)
+        self.assertTrue(c["signoff_read"]["app"]["complete"])
+        self.assertFalse(census_mod.signoffs("Task sign-offs\n任务 t-2 的签字不可读：坏了\n")["complete"])
+
+    def test_an_unqueried_workbench_is_unknown(self):
+        c = census_mod.census([], "", NOW, terminal_queried=False)
+        self.assertIsNone(c["terminal_workbench_tasks_awaiting_master_signoff"])
+
     def test_unreadable_signoffs_are_not_complete(self):
         read = census_mod.signoffs("Task sign-offs\nA (t-1) · awaiting master sign-off · x\nSign-offs unavailable for task t-2: bad\n")
         self.assertEqual((read["awaiting"], read["complete"]), (1, False))
