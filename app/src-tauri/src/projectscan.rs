@@ -294,6 +294,9 @@ pub fn claude_known(home: &Path, deadline: Instant) -> Vec<Known> {
             let mut used = 0;
             let mut newest: Option<(u64, PathBuf)> = None;
             for file in fs::read_dir(look(&entry.path())).into_iter().flatten().flatten() {
+                if Instant::now() >= deadline {
+                    break;
+                }
                 let fp = file.path();
                 // Regular files only (not a link or a pipe, which could block the read).
                 if file.file_type().is_ok_and(|t| t.is_file()) && fp.extension().is_some_and(|e| e == "jsonl") {
@@ -374,6 +377,11 @@ fn guarded(home: &Path, path: &Path) -> bool {
         return first.is_some_and(|f| PROTECTED_ROOTS.iter().any(|r| r.to_lowercase() == f));
     }
     path.starts_with("/volumes")
+}
+
+/// On another volume (any letter case): the Desktop tap does not name those.
+fn on_volume(path: &Path) -> bool {
+    PathBuf::from(path.to_string_lossy().to_lowercase()).starts_with("/volumes")
 }
 
 /// Records that are not a place to work: the home folder and above, temporary folders, hidden folders under the
@@ -488,7 +496,7 @@ pub fn known_folders(home: &Path, protected: bool, deadline: Instant) -> (Vec<Fo
         let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
         // Only Desktop, Documents and Downloads named as such are looked at after the tap; not another volume, and not
         // a place reached through a link, which the tap did not name.
-        let tapped = protected && guarded(home, path) && !path.starts_with("/Volumes");
+        let tapped = protected && guarded(home, path) && !on_volume(path);
         let place = if guarded(home, path) { Lead::Guarded } else { lead(home, path) };
         let (unverified, real) = match place {
             Lead::Gone => continue,
@@ -515,7 +523,7 @@ pub fn known_folders(home: &Path, protected: bool, deadline: Instant) -> (Vec<Fo
                     (false, real)
                 }
                 Ok(_) => continue,
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(e) if matches!(e.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory) => continue,
                 Err(_) => (true, None),
             },
         };
@@ -908,6 +916,7 @@ mod tests {
         assert!(guarded(&home, &home.join("DESKTOP/x")));
         assert!(guarded(Path::new("/Users/Me"), Path::new("/users/me/Desktop/x")));
         assert!(guarded(&home, Path::new("/volumes/USB/x")));
+        assert!(on_volume(Path::new("/volumes/USB/x")) && on_volume(Path::new("/Volumes/x")) && !on_volume(&home));
         // A recorded project whose `.git` is a link into Desktop: the marker counts, its target is not looked at.
         fs::create_dir_all(home.join("Desktop/hidden-repo")).unwrap();
         fs::create_dir_all(home.join("w/linked")).unwrap();
@@ -942,12 +951,17 @@ mod tests {
         // After the tap, a Desktop link to the home folder is still not a workspace.
         fs::create_dir_all(home.join("Desktop")).unwrap();
         std::os::unix::fs::symlink(&home, home.join("Desktop/alias")).unwrap();
-        write(&home.join(".claude.json"), &serde_json::json!({ "projects": { format!("{h}/Desktop/alias"): {} } }).to_string());
+        // A recorded folder under what is now a file is gone too.
+        write(&home.join("Desktop/prev"), "");
+        let gone = format!("{h}/Desktop/prev/repo");
+        write(&home.join(".claude.json"), &serde_json::json!({ "projects": { format!("{h}/Desktop/alias"): {}, &gone: {} } }).to_string());
         let _ = looked_since_reset();
         let (found, _) = known_folders(&home, false, Instant::now() + Duration::from_secs(5));
         let inside: Vec<_> = looked_since_reset().into_iter().filter(|p| p.starts_with(home.join("Documents")) && *p != home.join("Documents")).collect();
         assert!(inside.is_empty(), "looked inside Documents: {inside:?}");
-        assert_eq!(known_paths(&found), [(format!("{h}/Desktop/alias").as_str(), Some("claude"), true)]);
+        let mut got = known_paths(&found);
+        got.sort();
+        assert_eq!(got, [(format!("{h}/Desktop/alias").as_str(), Some("claude"), true), (gone.as_str(), Some("claude"), true)]);
         let (found, _) = known_folders(&home, true, Instant::now() + Duration::from_secs(5));
         assert!(found.is_empty(), "{found:?}");
         fs::remove_dir_all(&home).unwrap();
