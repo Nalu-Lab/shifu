@@ -57,7 +57,7 @@ Install Shifu (https://github.com/Nalu-Lab/shifu) for me. Read README.md and doc
 4. The first screen finds the agents and projects on this Mac: tick your projects and press Start to get one task per project, with the first conversation open. If an agent is missing, press Install on that screen to run its installer in a Shifu terminal tab (on a Mac without Node.js, Shifu first downloads its own copy from nodejs.org into `~/.shifu/runtime` for agents installed with npm, with no admin password; a few only have an install link); Claude and Codex can sign in from the first screen with Sign In; other agents follow their own setup (StepFun and Qwen need an API key first, see the [StepFun](docs/STEPFUN.md#english) and [Qwen](docs/QWEN.md#english) guides). Or press Skip and use Add Project on the empty page later.
 
 - Why your own `~/Applications` rather than `/Applications`: the app updates itself in place, and in `/Applications` an update may ask for an administrator password; a separately installed terminal `shifu` also looks in `~/Applications/Shifu.app` for the remote gateway.
-- Codex asks you to review its hooks on first launch; read them before deciding whether to trust them.
+- With Agent's own settings, Codex asks you to review its hooks on first launch; read them before deciding whether to trust them. With No confirmation, Codex does not ask about Shifu's own hooks.
 - Shifu → Setup Checklist… shows what is missing at any time. [Remote setup and pairing](docs/REMOTE-RELAY.md) is only for connecting another Mac.
 
 <details>
