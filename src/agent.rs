@@ -132,6 +132,9 @@ pub struct Wait {
     /// A fingerprint of what the prompt is (the approval's call, the question, the reply that ended the turn): a
     /// repeated event for the same prompt keeps the id, a different one gets a new id.
     pub key: String,
+    /// The tool call's own id, when its hook gave one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub call: Option<String>,
 }
 
 impl WaitRecord {
@@ -140,11 +143,11 @@ impl WaitRecord {
     }
 
     /// A new wait, with the next id.
-    pub fn begin(&self, kind: WaitKind, event: &str, key: String) -> WaitRecord {
+    pub fn begin(&self, kind: WaitKind, event: &str, key: String, call: Option<String>) -> WaitRecord {
         let epoch = if self.epoch.is_empty() { new_epoch() } else { self.epoch.clone() };
         let seq = self.seq + 1;
         let id = format!("w-{epoch}-{seq}");
-        WaitRecord { epoch, seq, current: Some(Wait { id, kind, event: event.to_string(), key }) }
+        WaitRecord { epoch, seq, current: Some(Wait { id, kind, event: event.to_string(), key, call }) }
     }
 
     /// No wait on now; the epoch and the count stay.

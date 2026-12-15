@@ -973,9 +973,22 @@ pub struct TaskSignoff {
 /// Puts each task's sign-off (`TaskSignoff`) on the rows of its conversations; each history is read once. A task
 /// with no history gets none; one that cannot be read gets its error, as the text section words it.
 pub(crate) fn apply_task_signoffs(home: &Path, rows: &mut [crate::bridge::Row]) {
+    let unreadable = |e: String| Some(TaskSignoff {
+        state: None, at: None, by: None, approved: None, checked: None, commit: None,
+        error: Some(crate::trf!("签字不可读：{e}", "Sign-offs unavailable: {e}")),
+    });
+    // The task list as the text section checks it (valid, unique ids): a history is joined to a row only through it.
+    let known = match tasks(home) {
+        Ok(list) => list.into_iter().map(|t| t.id).collect::<std::collections::HashSet<_>>(),
+        Err(e) => {
+            let error = unreadable(e);
+            for row in rows.iter_mut().filter(|r| r.task_id.is_some()) { row.task_signoff = error.clone(); }
+            return;
+        }
+    };
     let mut found: std::collections::HashMap<String, Option<TaskSignoff>> = std::collections::HashMap::new();
     for row in rows.iter_mut() {
-        let Some(id) = row.task_id.clone() else { continue };
+        let Some(id) = row.task_id.clone().filter(|id| known.contains(id)) else { continue };
         let signoff = found.entry(id.clone()).or_insert_with(|| match read(home, &id) {
             Ok(history) => history.last().map(|record| TaskSignoff {
                 state: Some(SignState::of(record)),
@@ -986,10 +999,7 @@ pub(crate) fn apply_task_signoffs(home: &Path, rows: &mut [crate::bridge::Row]) 
                 commit: record.commit.clone(),
                 error: None,
             }),
-            Err(e) => Some(TaskSignoff {
-                state: None, at: None, by: None, approved: None, checked: None, commit: None,
-                error: Some(crate::trf!("签字不可读：{e}", "Sign-offs unavailable: {e}")),
-            }),
+            Err(e) => unreadable(e),
         });
         row.task_signoff = signoff.clone();
     }
@@ -1239,6 +1249,12 @@ mod tests {
         apply_task_signoffs(&h, &mut rows);
         let broken = rows[2].task_signoff.as_ref().unwrap();
         assert!(broken.state.is_none() && broken.error.as_deref().is_some_and(|e| !e.is_empty()), "{broken:?}");
+        // Two tasks claiming one id: the text section refuses the list, and so does the JSON, on every task row.
+        fs::write(h.join("tasks.json"), r#"{"tasks":[{"id":"t-1","name":"Game","agents":["a"]},{"id":"t-1","name":"Copy","agents":["b"]}]}"#).unwrap();
+        apply_task_signoffs(&h, &mut rows);
+        assert!(rows[..3].iter().all(|r| r.task_signoff.as_ref().is_some_and(|s| s.state.is_none() && s.error.is_some())), "{rows:?}");
+        assert!(rows[3].task_signoff.is_none());
+        assert!(status_section(&h, &[]).is_err());
         fs::remove_dir_all(h).unwrap();
     }
 

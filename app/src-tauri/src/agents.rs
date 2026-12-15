@@ -699,7 +699,7 @@ mod tests {
     #[test]
     fn the_view_carries_the_recorded_wait_only_while_it_waits() {
         let mut record = agent("a", Status::NeedsReply, Some("%1"));
-        record.wait = shifu::agent::WaitRecord::default().begin(shifu::status::WaitKind::TurnQuestion, "Stop", "k".into());
+        record.wait = shifu::agent::WaitRecord::default().begin(shifu::status::WaitKind::TurnQuestion, "Stop", "k".into(), None);
         let id = record.wait.current.as_ref().unwrap().id.clone();
         let json = serde_json::to_value(build_view(&record, &panes(&[("%1", false)]), None, None)).unwrap();
         assert_eq!((json["wait_kind"].as_str(), json["wait_id"].as_str()), (Some("turn_question"), Some(id.as_str())));

@@ -36,6 +36,8 @@ pub struct HookInput {
     pub cwd: Option<String>,
     /// The tool call's whole input, as JSON with its keys in order: tells two prompts of one tool on one file apart.
     pub tool_input: Option<String>,
+    /// The tool call's own id (`tool_use_id`), when the hook gives one: two calls with the same input differ by it.
+    pub call_id: Option<String>,
 }
 
 pub fn parse_input(raw: &str) -> HookInput {
@@ -55,7 +57,9 @@ pub fn parse_input(raw: &str) -> HookInput {
         call: call_detail(&v["tool_input"]),
         background_work: v.get("fullyIdle").and_then(Value::as_bool) == Some(false),
         cwd: field("cwd"),
-        tool_input: v.get("tool_input").filter(|input| !input.is_null()).map(Value::to_string),
+        // Antigravity sends the call as `toolCall`, its arguments inside.
+        tool_input: v.get("tool_input").or_else(|| v.get("toolCall")).filter(|input| !input.is_null()).map(Value::to_string),
+        call_id: field("tool_use_id").filter(|id| !id.is_empty()),
     }
 }
 
@@ -298,7 +302,7 @@ fn call_key(input: &HookInput) -> String {
 /// What this event puts in front of the person (decision queue step 1).
 enum Prompt {
     /// A new prompt, unless it is the one already on (same kind, same fingerprint).
-    New(WaitKind, String),
+    New(WaitKind, String, Option<String>),
     /// The end of a turn reported without its reply (Interrupt, StopFailure): the same wait when a turn's wait is
     /// already on, else a new finished turn.
     TurnEndAgain,
@@ -311,16 +315,16 @@ fn prompt(next: &Agent, event: &str, input: &HookInput) -> Prompt {
     match next.status {
         // A sub-agent's permission prompt blocks the conversation all the same; its other tool calls say nothing.
         Status::NeedsApproval if event == "PermissionRequest" || (event == "PreToolUse" && own && tool == Some("ask_permission")) => {
-            Prompt::New(WaitKind::Approval, fingerprint(&call_key(input)))
+            Prompt::New(WaitKind::Approval, fingerprint(&call_key(input)), input.call_id.clone())
         }
         Status::NeedsReply if asks_user(tool) && (event == "PermissionRequest" || (event == "PreToolUse" && own)) => {
-            Prompt::New(WaitKind::QuestionTool, fingerprint(&call_key(input)))
+            Prompt::New(WaitKind::QuestionTool, fingerprint(&call_key(input)), input.call_id.clone())
         }
         // The reply in full: the record keeps only its first 300 characters, and two replies can share those.
         Status::NeedsReply if event == "Stop" && own => {
             let asks = next.waiting_for.as_deref().is_some_and(ends_on_question);
             let kind = if asks { WaitKind::TurnQuestion } else { WaitKind::TurnDone };
-            Prompt::New(kind, fingerprint(input.last_message.as_deref().unwrap_or_default()))
+            Prompt::New(kind, fingerprint(input.last_message.as_deref().unwrap_or_default()), None)
         }
         Status::NeedsReply if matches!(event, "StopFailure" | "Interrupt") && own => Prompt::TurnEndAgain,
         _ => Prompt::Nothing,
@@ -342,23 +346,29 @@ fn wait_after(before: &Agent, next: &Agent, event: &str, input: &HookInput) -> c
     if !next.status.is_waiting() {
         return record.ended();
     }
+    // Another conversation in the pane: another session id, or a start that says it is new even without one.
     let new_session = !input.from_sub_agent
-        && matches!((&before.session_id, &input.session_id), (Some(was), Some(now)) if was != now);
+        && (matches!((&before.session_id, &input.session_id), (Some(was), Some(now)) if was != now)
+            || (event == "SessionStart" && matches!(input.source.as_deref(), Some("new" | "clear"))));
     let still = before.status.is_waiting() && !new_session;
     let current = record.current.as_ref().filter(|_| still);
     // Waiting since before ids were recorded: it has none, and the same prompt reported again gets none either.
-    let legacy = still && record.current.is_none();
+    // Only a record that never had an id: one whose wait ended (a new session) gets ids as usual.
+    let legacy = still && record.current.is_none() && record.seq == 0;
     match prompt(next, event, input) {
-        Prompt::New(kind, key) => match current {
-            Some(wait) if wait.kind == kind && wait.key == key => record.clone(),
+        // The same prompt: same kind and content, and the same call where both events name theirs (Claude's
+        // PermissionRequest may not repeat the id its PreToolUse had).
+        Prompt::New(kind, key, call) => match current {
+            Some(wait) if wait.kind == kind && wait.key == key && (wait.call.is_none() || call.is_none() || wait.call == call) => record.clone(),
             None if legacy && legacy_repeat(before, next, kind, input) => record.clone(),
-            _ => record.begin(kind, event, key),
+            _ => record.begin(kind, event, key, call),
         },
         Prompt::TurnEndAgain => match current {
             Some(wait) if is_turn(wait.kind) => record.clone(),
-            None if legacy && before.status == Status::NeedsReply && before.turn_done => record.clone(),
+            // Repeated on a wait from before ids, however often: still none.
+            None if legacy && before.status == Status::NeedsReply => record.clone(),
             // A question menu cancelled, or a turn ended with nothing before it: a finished turn, asking nothing.
-            _ => record.begin(WaitKind::TurnDone, event, fingerprint("")),
+            _ => record.begin(WaitKind::TurnDone, event, fingerprint(""), None),
         },
         Prompt::Nothing if before.status == next.status => if new_session { record.ended() } else { record.clone() },
         // Into a waiting status by a way not listed in `prompt`: a wait all the same, of the kind its status says.
@@ -368,7 +378,7 @@ fn wait_after(before: &Agent, next: &Agent, event: &str, input: &HookInput) -> c
                 _ if next.waiting_for.as_deref().is_some_and(ends_on_question) => WaitKind::TurnQuestion,
                 _ => WaitKind::TurnDone,
             };
-            record.begin(kind, event, fingerprint(""))
+            record.begin(kind, event, fingerprint(""), None)
         }
     }
 }
@@ -1373,5 +1383,56 @@ mod tests {
         // Its permission prompt still blocks the conversation: that is a new wait.
         let blocked = apply_event(&done, "PermissionRequest", &parse_input(r#"{"session_id":"s","tool_name":"Bash","tool_input":{"command":"rm x"},"agent_id":"sub"}"#), 301);
         assert_eq!(wait_of(&blocked).0, WaitKind::Approval);
+    }
+
+    /// One test per finding of the Codex review of the second head (f05d8f9).
+    #[test]
+    fn two_calls_with_the_same_input_differ_by_their_call_ids() {
+        let push = |id: &str| parse_input(&format!(r#"{{"session_id":"s","tool_name":"Bash","tool_input":{{"command":"git push"}},"tool_use_id":"{id}"}}"#));
+        let first = apply_event(&agent(Status::Running), "PermissionRequest", &push("call_1"), 300);
+        assert_eq!(wait_of(&apply_event(&first, "PermissionRequest", &push("call_1"), 301)), wait_of(&first));
+        assert_ne!(wait_of(&apply_event(&first, "PermissionRequest", &push("call_2"), 301)).1, wait_of(&first).1);
+        // An event without a call id is the same prompt as one with it, when the content matches.
+        let bare = parse_input(r#"{"session_id":"s","tool_name":"Bash","tool_input":{"command":"git push"}}"#);
+        assert_eq!(wait_of(&apply_event(&first, "PermissionRequest", &bare, 301)), wait_of(&first));
+    }
+
+    #[test]
+    fn antigravity_s_questions_differ_by_their_nested_arguments() {
+        let ask = |q: &str| parse_input(&format!(r#"{{"conversationId":"c","toolCall":{{"name":"ask_question","args":{{"question":"{q}"}}}}}}"#));
+        let ag = Agent { kind: Kind::Antigravity, ..agent(Status::Running) };
+        let first = apply_event(&ag, "PreToolUse", &ask("Which?"), 300);
+        let second = apply_event(&first, "PreToolUse", &ask("Where?"), 301);
+        assert_eq!(wait_of(&first).0, WaitKind::QuestionTool);
+        assert_ne!(wait_of(&first).1, wait_of(&second).1);
+    }
+
+    #[test]
+    fn a_start_that_says_it_is_new_ends_the_wait_even_without_session_ids() {
+        let done = apply_event(&agent(Status::Running), "Stop", &parse_input(r#"{"last_assistant_message":"Merge?"}"#), 300);
+        let fresh = apply_event(&done, "SessionStart", &parse_input(r#"{"source":"new"}"#), 301);
+        assert_eq!(wait_of(&fresh), (WaitKind::None, None));
+        // A resume is the same conversation: its wait stays.
+        let resumed = apply_event(&done, "SessionStart", &parse_input(r#"{"source":"resume"}"#), 301);
+        assert_eq!(wait_of(&resumed), wait_of(&done));
+    }
+
+    #[test]
+    fn a_wait_ended_by_a_new_session_is_not_taken_for_a_pre_upgrade_one() {
+        let push = parse_input(r#"{"session_id":"s1","tool_name":"Bash","tool_input":{"command":"git push"}}"#);
+        let asked = apply_event(&agent(Status::Running), "PermissionRequest", &push, 300);
+        let moved = apply_event(&asked, "SessionStart", &parse_input(r#"{"session_id":"s2","source":"new"}"#), 301);
+        assert_eq!(wait_of(&moved), (WaitKind::None, None));
+        let again = apply_event(&moved, "PermissionRequest", &parse_input(r#"{"session_id":"s2","tool_name":"Bash","tool_input":{"command":"git push"}}"#), 302);
+        assert!(wait_of(&again).1.is_some_and(|id| id.ends_with("-2")), "{:?}", wait_of(&again));
+    }
+
+    #[test]
+    fn repeated_interrupts_on_a_pre_upgrade_turn_never_give_it_an_id() {
+        let mut old = Agent { turn_done: true, last_message: Some("Done.".into()), session_id: Some("s".into()), ..agent(Status::NeedsReply) };
+        for _ in 0..3 {
+            old = apply_event(&old, "Interrupt", &parse_input(r#"{"session_id":"s"}"#), 300);
+            assert_eq!(wait_of(&old), (WaitKind::None, None));
+        }
     }
 }
