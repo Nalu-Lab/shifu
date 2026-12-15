@@ -151,3 +151,32 @@ it.skipIf(!connector)("unticks a recorded folder the search found gone, so Start
     } finally { await page.close(); }
   } finally { await browser.close(); await server.close(); }
 }, 30000);
+
+it.skipIf(!connector)("keeps the ticked row in sight below many recorded ones, and keeps a tick a search that ran out of time did not list", async () => {
+  const browser = await createRequire(import.meta.url)(connector).connect();
+  const server = await appServer();
+  const many = Array.from({ length: 15 }, (_, n) => ({ ...desk, path: `/Users/me/Desktop/w/p${n}`, name: `p${n}`, modified: 3000 - n }));
+  try {
+    await server.listen();
+    const page = await start(browser, server, {
+      open: { projects: [...many, code], protected_left: ["Desktop"], partial: false },
+      guarded: { projects: [code], protected_left: [], partial: true },
+    });
+    try {
+      const guide = page.locator(".welcome-guide");
+      await guide.waitFor({ timeout: 5000 });
+      await expect.poll(() => rows(guide), { timeout: 5000 }).toHaveLength(16);
+      const inSight = () => page.evaluate(`(() => {
+        const list = document.querySelector(".guide-projects").getBoundingClientRect();
+        const row = document.querySelector(".guide-project:has(input:checked)").getBoundingClientRect();
+        return row.top >= list.top - 1 && row.bottom <= list.bottom + 1;
+      })()`);
+      await expect.poll(inSight, { timeout: 5000 }).toBe(true);
+      // The person ticks a recorded one too; the search stops early without listing it: it stays, ticked.
+      await guide.locator(".guide-project", { hasText: "p0" }).first().locator("input").check();
+      await guide.getByRole("button", { name: "Search Desktop" }).click();
+      await expect.poll(() => page.evaluate("window.__calls.projects_scan.length"), { timeout: 5000 }).toBe(2);
+      await expect.poll(async () => (await rows(guide)).find((r) => r.name === "p0"), { timeout: 5000 }).toEqual({ name: "p0", ticked: true, mark: "used in Claude Code" });
+    } finally { await page.close(); }
+  } finally { await browser.close(); await server.close(); }
+}, 30000);

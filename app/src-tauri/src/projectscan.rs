@@ -285,7 +285,8 @@ pub fn claude_known(home: &Path, deadline: Instant) -> Vec<Known> {
             let mut newest: Option<(u64, PathBuf)> = None;
             for file in fs::read_dir(look(&entry.path())).into_iter().flatten().flatten() {
                 let fp = file.path();
-                if fp.extension().is_some_and(|e| e == "jsonl") {
+                // Regular files only (not a link or a pipe, which could block the read).
+                if file.file_type().is_ok_and(|t| t.is_file()) && fp.extension().is_some_and(|e| e == "jsonl") {
                     let t = mtime(&fp);
                     used = used.max(t);
                     if newest.as_ref().is_none_or(|(n, _)| t > *n) {
@@ -354,11 +355,14 @@ pub fn codex_known(home: &Path, deadline: Instant) -> Vec<Known> {
 /// Whether listing or looking at `path` can make macOS ask: inside Desktop, Documents or Downloads, or on another
 /// volume (removable and network volumes are guarded too).
 fn guarded(home: &Path, path: &Path) -> bool {
-    if let Ok(rest) = path.strip_prefix(home) {
-        let first = rest.components().next().map(|c| c.as_os_str().to_string_lossy().to_lowercase());
+    // macOS disks ignore case by default, so `/users/me/desktop` is Desktop too.
+    let lower = |p: &Path| PathBuf::from(p.to_string_lossy().to_lowercase());
+    let (home, path) = (lower(home), lower(path));
+    if let Ok(rest) = path.strip_prefix(&home) {
+        let first = rest.components().next().map(|c| c.as_os_str().to_string_lossy().into_owned());
         return first.is_some_and(|f| PROTECTED_ROOTS.iter().any(|r| r.to_lowercase() == f));
     }
-    path.starts_with("/Volumes")
+    path.starts_with("/volumes")
 }
 
 /// Records that are not a place to work: the home folder and above, temporary folders, hidden folders under the
@@ -474,8 +478,15 @@ pub fn known_folders(home: &Path, protected: bool, deadline: Instant) -> (Vec<Fo
         let place = if guarded(home, path) { Lead::Guarded } else { lead(home, path) };
         let (unverified, real) = match place {
             Lead::Gone => continue,
+            // The folder's own spelling (case), and the same exclusions for where a link led as for the record.
             Lead::Real(real) => match fs::symlink_metadata(look(&real)) {
-                Ok(m) if m.is_dir() => (false, Some(real)),
+                Ok(m) if m.is_dir() => {
+                    let real = fs::canonicalize(&real).unwrap_or(real);
+                    if not_a_workspace(home, &real) {
+                        continue;
+                    }
+                    (false, Some(real))
+                }
                 _ => continue,
             },
             // Never looked at without the tap; with it, a gone folder is dropped and a refused one stays as recorded.
@@ -489,7 +500,8 @@ pub fn known_folders(home: &Path, protected: bool, deadline: Instant) -> (Vec<Fo
         };
         let (git, modified) = match &real {
             Some(real) if !unverified => {
-                let git = look(&real.join(".git")).exists();
+                // The marker itself, not what a `.git` link points at.
+                let git = fs::symlink_metadata(look(&real.join(".git"))).is_ok();
                 (git, if k.used > 0 { k.used } else { mtime(real) })
             }
             _ => (false, k.used),
@@ -864,6 +876,37 @@ mod tests {
         assert_eq!(found.len(), MAX_KNOWN);
         assert_eq!(found[0].name, format!("p{MAX_KNOWN:02}"));
         assert!(!found.iter().any(|p| p.name == "p00"));
+        fs::remove_dir_all(&home).unwrap();
+    }
+
+    #[test]
+    fn odd_records_neither_reach_guarded_places_nor_block() {
+        let home = fresh("odd");
+        let h = home.to_string_lossy().into_owned();
+        // Desktop spelled in another case is still Desktop.
+        assert!(guarded(&home, &home.join("DESKTOP/x")));
+        assert!(guarded(Path::new("/Users/Me"), Path::new("/users/me/Desktop/x")));
+        assert!(guarded(&home, Path::new("/volumes/USB/x")));
+        // A recorded project whose `.git` is a link into Desktop: the marker counts, its target is not looked at.
+        fs::create_dir_all(home.join("Desktop/hidden-repo")).unwrap();
+        fs::create_dir_all(home.join("w/linked")).unwrap();
+        std::os::unix::fs::symlink(home.join("Desktop/hidden-repo"), home.join("w/linked/.git")).unwrap();
+        // A link to the home folder is not a workspace, wherever it is recorded from.
+        std::os::unix::fs::symlink(&home, home.join("w/home-link")).unwrap();
+        // A pipe named like a session file in an unresolved Claude folder is never opened (it would block).
+        let pipe_dir = home.join(".claude/projects/-not-recorded");
+        fs::create_dir_all(&pipe_dir).unwrap();
+        let fifo = std::ffi::CString::new(pipe_dir.join("s.jsonl").to_string_lossy().into_owned()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o600) }, 0);
+        write(&home.join(".codex/config.toml"), &format!("[projects.\"{h}/w/linked\"]\n[projects.\"{h}/w/home-link\"]\n"));
+        let _ = looked_since_reset();
+        let started = Instant::now();
+        let r = scan(&home, false, Duration::from_secs(5));
+        assert!(started.elapsed() < Duration::from_secs(2));
+        let inside: Vec<_> = looked_since_reset().into_iter().filter(|p| p.starts_with(home.join("Desktop")) && *p != home.join("Desktop")).collect();
+        assert!(inside.is_empty(), "looked inside Desktop: {inside:?}");
+        assert_eq!(known_paths(&r.projects), [(format!("{h}/w/linked").as_str(), Some("codex"), false)]);
+        assert!(r.projects[0].git);
         fs::remove_dir_all(&home).unwrap();
     }
 
