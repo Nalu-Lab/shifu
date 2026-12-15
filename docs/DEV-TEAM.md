@@ -37,6 +37,29 @@ agent can be given the same file to read.
    update run, and tells Eddie what went out and what the Tester could not verify. When one fails, the Tester's
    report goes to Eddie first; the tag and the update each wait for his yes.
 
+## The standing loop
+
+Eddie confirmed this on December 14, 2026 ("yes to all"), after a day in which he was asked about ten one-word
+questions for steps the rules already allowed. The Lead keeps work moving without him, and asks only what is his.
+
+1. **Pick the next piece of work** without asking, in this order: P0 and P1 issues; P2 bugs a user saw; the next step
+   of the roadmap Eddie chose (on December 14: the decision queue, then a "while you were away" view, then input
+   fixes, then triggers); other P2s. P3 only when the change already touches that code.
+2. **Build, review, merge** as in "How a piece of work moves": no question to Eddie.
+3. **Release by default** under AGENTS.md rule 3 once changes a user will notice have merged and the Tester's report
+   has no P0 or P1: tag, publish and approve the update without asking, then tell him what went out.
+4. **Repeat** until nothing is left in step 1 that does not need Eddie. When he has started the Lead with `/loop`,
+   it paces itself and carries on between his messages; otherwise it carries on while it has work in hand.
+
+The Lead stops for Eddie only for: a product choice (anything a design lists as an open question, such as what a
+feature does or how it looks); rules, money, credentials, and messages sent outside under his name; anything
+unexpected in a release, or a P0 or P1 found after one; and something only a person can check on screen when the
+next step depends on it.
+
+When it asks, it asks once: the questions wait until the current batch of work is merged, then go in one message
+with a recommendation for each, so that one reply answers them all. Work that does not depend on the answer keeps
+going. When a batch ships, the report says what went out, what is not verified, and what needs his eyes on screen.
+
 ## What every role keeps to
 
 - **Eddie's screen is his.** No window opens or comes to the front, nothing takes keyboard focus, no app he may be
