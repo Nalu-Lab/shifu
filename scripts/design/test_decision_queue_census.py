@@ -60,7 +60,13 @@ class Census(unittest.TestCase):
         self.assertEqual(census_mod.awaiting_master(text), 2)
 
     def test_summary_with_its_own_brackets_and_dots(self):
-        self.assertEqual(census_mod.awaiting_master("A (t-1) · awaiting master sign-off · Verified API (v2) · works · d\n"), 1)
+        rows = "Task sign-offs\nA (t-1) · awaiting master sign-off · Verified API (v2) · works · d\n"
+        self.assertEqual(census_mod.awaiting_master(rows), 1)
+        self.assertEqual(census_mod.awaiting_master("Task sign-offs\nShip (v2) · review · x (t-1) · awaiting master sign-off · y\n"), 1)
+
+    def test_only_rows_under_the_signoff_heading(self):
+        text = "Needs reply (1)\n  Waiting on: Note (draft) · awaiting master sign-off · x\n\n任务签字\n甲 (t-3) · 等待师傅签字 · z\n"
+        self.assertEqual(census_mod.awaiting_master(text), 1)
 
     def test_terminal_workbench_signoffs_are_counted_apart(self):
         text = (

@@ -40,10 +40,12 @@ _OPEN = re.compile(r"(\b(what|which|where|who|whom|how|when|why)\b|什么|哪|�
 _CHOICE = re.compile(r"(还是|或者|\bor\b|(^|\s)[1-9][.)、]|\b[A-C][.)]\s)", re.IGNORECASE)
 
 
-# A sign-off row of `shifu status` (src/sign.rs): "<task> (<task id>) · <state> · <what was checked>". The state is
-# the second field, in English or Chinese; the summary after it is free text and may hold "(x) · y · " itself, so the
-# first task-id-and-state boundary wins. Nothing else on the page is counted.
-_SIGNOFF_ROW = re.compile(r"^.*? \([^()\s]+\) · (?P<state>[^·]+?) · ")
+# A sign-off row of `shifu status` (src/sign.rs): "<task> (<task id>) · <state> · <what was checked>", under the
+# heading "Task sign-offs" / "任务签字". Titles and summaries are free text and may hold "(x) · y · " themselves, so a
+# row is the first task id followed by one of the states sign.rs writes, and only rows under that heading count.
+_STATES = ("awaiting master sign-off", "等待师傅签字", "signed off", "已签字", "changes requested", "需要修改")
+_SIGNOFF_ROW = re.compile(r" \([^()\s]+\) · (?P<state>" + "|".join(map(re.escape, _STATES)) + r") · ")
+_SIGNOFF_HEADING = ("Task sign-offs", "任务签字")
 AWAITING_MASTER = ("awaiting master sign-off", "等待师傅签字")
 # src/bridge.rs status_sections: the terminal workbench's conversations and sign-offs follow this header. The census
 # counts the app's conversations (`shifu status --json`), so sign-offs are split at it and reported apart.
@@ -51,7 +53,15 @@ _TERMINAL_HEADER = ("In the terminal workbench", "终端工作台里的对话")
 
 
 def awaiting_master(text: str) -> int:
-    return sum(1 for line in text.splitlines() if (m := _SIGNOFF_ROW.match(line)) and m["state"] in AWAITING_MASTER)
+    count, inside = 0, False
+    for line in text.splitlines():
+        if line.strip() in _SIGNOFF_HEADING:
+            inside = True
+        elif not line.strip():
+            inside = False
+        elif inside and (m := _SIGNOFF_ROW.search(line)) and m["state"] in AWAITING_MASTER:
+            count += 1
+    return count
 
 
 def split_sections(text: str) -> tuple[str, str]:
