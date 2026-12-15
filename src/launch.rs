@@ -1142,8 +1142,10 @@ mod tests {
         assert_eq!(hash("interrupt"), "sha256:0267fc0ecad6fa57268e998933ed50ee5d4a31d19bb730027dc4f395037730e1");
         // The trust follows the executable: a moved Shifu gets other hashes, so nothing old is reused.
         assert_ne!(codex_trust_override("/Applications/Shifu.app/shifu"), trust);
-        // A path that needs quoting is hashed as Codex reads the command: quoted.
-        assert!(codex_trust_override("/my apps/shifu") != codex_trust_override("/my_apps/shifu"));
+        // A path that needs quoting is hashed as Codex reads the command, quoted (Codex 0.177.4's own value).
+        let spaced: toml::Table = toml::from_str(&codex_trust_override("/my apps/shifu")).unwrap();
+        assert_eq!(spaced["hooks"]["state"]["/<session-flags>/config.toml:stop:0:0"]["trusted_hash"].as_str(),
+            Some("sha256:590165c50636828573c2a9faa70d43e15232d9a64c657f8b4d495cd0aea896c4"));
         // Resume carries the same overrides in the documented place: `resume <overrides> <bypass> <model> <id>`.
         let fresh = agent_command(Kind::Codex, "codex", "/opt/shifu", "", &[], Permissions::Bypass);
         let resumed = resume_command(Kind::Codex, "codex", "/opt/shifu", "", Some("019a"), &["-m".into(), "gpt-6".into()], Permissions::Bypass);
