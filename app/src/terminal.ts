@@ -114,6 +114,9 @@ export class TerminalPanel implements IContentRenderer {
   private destroyed = false;
   /** When the user last clicked or typed in this terminal (see `osc52Allowed`). */
   private lastInput = -Infinity;
+  /** When the person last sent the program something from here (`key`): a key, text, a paste or a click it takes,
+   *  not a wheel turn or the mouse merely moving. A message Shifu delivers goes in through tmux, not here. */
+  private personSentAt = -Infinity;
   /** Dockview's view of whether this panel is on screen (an inactive tab is not), read by the OSC 52 gate. */
   private dockVisible: () => boolean = () => true;
   /** The one reconnect check after the client exited; cancelled when the panel goes. */
@@ -577,6 +580,7 @@ export class TerminalPanel implements IContentRenderer {
     if (!mouseMoved(data)) this.flushHeld();
     this.typed?.sent(); // now, not when it goes out: the input-method check runs before a queued key leaves
     const mouse = mouseReport(data);
+    if (mouse !== "wheel" && !mouseMoved(data)) this.personSentAt = Date.now();
     if (mouse) {
       if (mouse === "wheel") {
         this.scrolled = true;
@@ -715,6 +719,11 @@ export class TerminalPanel implements IContentRenderer {
       finish();
       this.attaching = false;
     }
+  }
+
+  /** When the person last sent the program something from this terminal (`Date.now()`), `-Infinity` if never. */
+  get lastSentByPerson(): number {
+    return this.personSentAt;
   }
 
   focus(): void {

@@ -1,7 +1,8 @@
 /** One window per task (#369): another conversation of the task on screen opens in this drawer over the lead's
  *  window, not in a tab of its own. It holds the conversation's real terminal (the same panel a tab holds, so an
  *  approval or a question is answered on the agent's own screen), with "Open as tab" and "Close". One at a time.
- *  Opened to answer something, it closes by itself once that conversation goes back to work. */
+ *  Opened to answer something, it closes by itself once the person's answer from here sends that conversation back
+ *  to work; a message Shifu delivers to it meanwhile (a report, a `shifu tell`) moves nothing (#393). */
 import type { GroupPanelPartInitParameters } from "dockview";
 import { type AgentView, agentLabel, displayKey, needsYou, statusLine } from "./format";
 import { tr } from "./i18n";
@@ -45,7 +46,14 @@ export class AgentDrawer {
    *  it was opened on. A reply that only became seen keeps its status, so the drawer stays for the answer (#412). */
   private answering = false;
   private answeringFrom: string | null = null;
+  /** When it last came to need the person (opened to answer, or asking again): only what the person sends from the
+   *  drawer after that answers it. Going back to work without that was a message Shifu delivered (a report or a
+   *  `shifu tell` pasted into its empty input box), and the drawer, the conversation looked at and the keyboard stay
+   *  where the person left them (#393). */
+  private askedAt = -Infinity;
   private closeTimer: number | undefined;
+  /** The `status_since` of the ask `askedAt` belongs to. */
+  private askedSince: number | null = null;
 
   constructor(private readonly hooks: DrawerHooks) {
     this.element.hidden = true;
@@ -76,7 +84,10 @@ export class AgentDrawer {
   show(name: string, answer = false): void {
     if (this.agent === name) {
       // Chosen again: a close already on its way after an answer stays on its way.
-      if (answer && !this.answering) this.answeringFrom = this.hooks.find(name)?.status ?? null;
+      if (answer && !this.answering) {
+        this.answeringFrom = this.hooks.find(name)?.status ?? null;
+        this.askedAt = Date.now();
+      }
       this.answering ||= answer;
       this.panel?.focus();
       this.render();
@@ -86,6 +97,7 @@ export class AgentDrawer {
     this.agent = name;
     this.answering = answer;
     this.answeringFrom = answer ? this.hooks.find(name)?.status ?? null : null;
+    this.askedAt = Date.now();
     const panel = TerminalPanel.create(name);
     this.panel = panel;
     this.body.append(panel.element);
@@ -122,8 +134,13 @@ export class AgentDrawer {
     // Whatever it waits for now is what is being answered: a reply that came in after an approval, or after an
     // Answer line that was already out of date, keeps the drawer until it too is answered.
     // A reply that arrives while the drawer is on screen is seen at once, so this goes by the status, not needsYou.
-    if (this.answering && (agent.status === "needs_approval" || agent.status === "needs_reply")) this.answeringFrom = agent.status;
-    const answered = (a: typeof agent) => !needsYou(a) && a.status !== this.answeringFrom;
+    if (this.answering && (agent.status === "needs_approval" || agent.status === "needs_reply")) {
+      // Asking anew (another status, or the same one again later): the answer to it is still to come.
+      if (agent.status !== this.answeringFrom || agent.status_since !== this.askedSince) this.askedAt = Date.now();
+      this.answeringFrom = agent.status;
+      this.askedSince = agent.status_since;
+    }
+    const answered = (a: typeof agent) => !needsYou(a) && a.status !== this.answeringFrom && this.sentSinceAsked();
     if (this.answering && answered(agent) && this.closeTimer === undefined) {
       this.closeTimer = window.setTimeout(() => {
         this.closeTimer = undefined;
@@ -135,6 +152,11 @@ export class AgentDrawer {
       window.clearTimeout(this.closeTimer);
       this.closeTimer = undefined;
     }
+  }
+
+  /** The person sent the conversation something from the drawer since it last asked. */
+  private sentSinceAsked(): boolean {
+    return (this.panel?.lastSentByPerson ?? -Infinity) >= this.askedAt;
   }
 
   /** `restore`: when the keyboard was in the drawer, it goes back to the window under it. */
@@ -150,6 +172,8 @@ export class AgentDrawer {
     this.agent = null;
     this.answering = false;
     this.answeringFrom = null;
+    this.askedAt = -Infinity;
+    this.askedSince = null;
     this.element.hidden = true;
     this.hooks.changed();
     if (restore && hadFocus) this.hooks.restoreFocus();

@@ -62,8 +62,8 @@ export const leadExplanation = (): string =>
 
 /** What Team mode adds, in the pop-up and the welcome guide. */
 export const teamExplanation = (): string =>
-  tr("团队模式下，任务里有一个组长，其他对话向它汇报；组长的标签页标着「组长」，上方一条团队栏列出没开成标签页的对话；交出去的事做完会自动汇报回来；其他对话在组长旁边的抽屉里打开。",
-    "In Team mode a task has a lead the others report to, whose tab is marked Lead, a team bar listing the conversations that have no tab, results that come back to whoever handed the work out, and teammates that open in a drawer beside the lead.");
+  tr("团队模式下，任务里有一个组长，其他对话向它汇报；组长的标签页标着「组长」，上方一条团队栏列出没开成标签页的对话；在团队栏打开「自动汇报」后，交出去的事做完会自动汇报回来；其他对话在组长旁边的抽屉里打开。",
+    "In Team mode a task has a lead the others report to, whose tab is marked Lead, a team bar listing the conversations that have no tab, results that come back to whoever handed the work out once Reports back is turned on there, and teammates that open in a drawer beside the lead.");
 
 /** What "Turn On Team Mode" does: Team on for `tasks` (with `leads[task]` made lead first where the person picked
  *  another one than stored), and, with `all`, for every task and as the default for new ones. */

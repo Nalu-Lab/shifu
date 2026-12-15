@@ -539,8 +539,11 @@ fn other_lead(home: &std::path::Path, name: &str) -> Option<String> {
 }
 
 /// A brand-new conversation joined a task someone else leads (#355): the lead is told who now reports to it, so
-/// reports from it do not arrive out of nowhere. Only a Claude or Codex lead takes a queued note.
+/// reports from it do not arrive out of nowhere. Only a Claude or Codex lead takes a queued note, and only while the
+/// task's reports back are on: the note is typed into the lead as a prompt and starts a turn, and with reports off
+/// that turn handed the newcomer work nobody asked for (#393). The team bar shows who joined either way.
 fn tell_lead_joined(home: &std::path::Path, name: &str) -> Res<()> {
+    if crate::report::quiet(home, name) != Some(false) { return Ok(()) }
     let Some(lead) = other_lead(home, name) else { return Ok(()) };
     let Some(record) = agent::load(&lead)? else { return Ok(()) };
     queue_joined(home, name, &record)
@@ -574,11 +577,24 @@ fn lead_note(home: &std::path::Path, name: &str, agents: &[String], order: &[Str
     }
     let order: Vec<&str> = order.iter().map(String::as_str).collect();
     let Some(lead) = crate::bridge::task_lead(&order, &agents, exists) else { return String::new() };
+    // What comes back by itself depends on the task's Reports back switch (#393): off unless the person turned it on.
+    let reports = crate::report::quiet(home, name) == Some(false);
     if lead == name {
         let others = agents.iter().filter(|m| **m != name).map(|m| format!("`{m}`")).collect::<Vec<_>>().join(", ");
+        if !reports {
+            return crate::trf!(
+                "你是这个任务的组长，同任务的有 {others}：要交代事用 shifu tell；这个任务没开自动汇报，它们做完不会自动发回给你，用 shifu read 看进展；只把需要我决定的事带给我。",
+                "You lead this task, with {others} in it. Hand work out with shifu tell; this task's Reports back is off, so results do not come back by themselves: check on them with shifu read, and bring me only what needs my decision.",
+            );
+        }
         crate::trf!(
             "你是这个任务的组长，同任务的 {others} 向你汇报：用 shifu tell 交代事，它们做完会自动把结果发回给你；用 shifu read 看进展；只把需要我决定的事带给我。",
             "You lead this task; {others} in it report to you. Hand work out with shifu tell, and each one's result comes back to you by itself when it finishes; check on them with shifu read, and bring me only what needs my decision.",
+        )
+    } else if !reports {
+        crate::trf!(
+            "这个任务的组长是 `{lead}`：它用 shifu tell 交给你的事，做完后用 shifu tell 把结果告诉它（这个任务没开自动汇报）；拿不准的先 shifu ask 它；我直接跟你说的事照我说的做。",
+            "This task's lead is `{lead}`: when you finish work it handed you with shifu tell, tell it the result with shifu tell (this task's Reports back is off); ask it with shifu ask when unsure; what I tell you directly still comes first.",
         )
     } else {
         crate::trf!(
@@ -700,6 +716,38 @@ mod tests {
         assert!(!simple.contains("组长") && simple.ends_with("检查过的工作。"), "{simple}");
         assert_eq!(other_lead(&home, "codex-b"), None);
         let _ = std::fs::remove_dir_all(&home);
+    }
+
+    /// Reports back off (#393, the default for a new task): the start notes do not promise results that come back by
+    /// themselves, and a conversation that joins is not announced to the lead, whose turn that note would start.
+    #[test]
+    fn with_reports_off_the_lead_is_not_told_who_joined_and_no_note_promises_reports() {
+        let home = std::env::temp_dir().join(format!("shifu-quiet-join-{}-{}", std::process::id(), now_secs()));
+        std::fs::create_dir(&home).unwrap();
+        std::fs::create_dir(home.join("agents")).unwrap();
+        for member in ["claude-a", "codex-b"] {
+            std::fs::write(home.join("agents").join(format!("{member}.json")), "{}").unwrap();
+        }
+        let tasks = |quiet: &str| format!(r#"{{"tasks":[{{"id":"t-1","name":"t","project":"/w","mode":"team","agents":["claude-a","codex-b"]{quiet}}}]}}"#);
+        // A task made before #393 has no switch stored and keeps reporting back: the notes say so.
+        std::fs::write(home.join("tasks.json"), tasks("")).unwrap();
+        assert!(task_note(&home, "claude-a").unwrap().unwrap().contains("它们做完会自动把结果发回给你"));
+        assert!(task_note(&home, "codex-b").unwrap().unwrap().contains("最后一段话会自动发回给它"));
+        // A new task, quiet: neither note promises it.
+        std::fs::write(home.join("tasks.json"), tasks(r#","quiet_reports":true"#)).unwrap();
+        let lead = task_note(&home, "claude-a").unwrap().unwrap();
+        assert!(lead.contains("你是这个任务的组长") && lead.contains("没开自动汇报") && !lead.contains("自动把结果发回给你"), "{lead}");
+        let helper = task_note(&home, "codex-b").unwrap().unwrap();
+        assert!(helper.contains("组长是 `claude-a`") && helper.contains("没开自动汇报") && !helper.contains("自动发回给它"), "{helper}");
+        // The join: nothing is queued for the lead, whatever its state. `tell_lead_joined` returns before it would
+        // load the lead's record, which in a test is not under this home.
+        tell_lead_joined(&home, "codex-b").unwrap();
+        assert!(!home.join("inbox").join("claude-a").exists());
+        // An unreadable switch counts as off too, as for the reports themselves.
+        std::fs::write(home.join("tasks.json"), tasks(r#","quiet_reports":"yes""#)).unwrap();
+        tell_lead_joined(&home, "codex-b").unwrap();
+        assert!(!home.join("inbox").join("claude-a").exists());
+        std::fs::remove_dir_all(&home).unwrap();
     }
 
     #[test]
