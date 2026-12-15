@@ -3960,6 +3960,13 @@ body.fullscreen.side-hidden .team-bar {
   margin: 0;
 }
 
+/* A folder an agent CLI recorded and Shifu has not looked at (onboarding.ts recordedTag): kept whole, after the path. */
+.guide-recorded {
+  flex: none;
+  margin-left: auto;
+  font-style: italic;
+}
+
 .guide-project-name {
   flex: none;
   max-width: 60%;
