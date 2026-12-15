@@ -44,10 +44,13 @@ questions for steps the rules already allowed. The Lead keeps work moving withou
 
 1. **Pick the next piece of work** without asking, in this order: P0 and P1 issues; P2 bugs a user saw; the next step
    of the roadmap Eddie chose (on December 14: the decision queue, then a "while you were away" view, then input
-   fixes, then triggers); other P2s. P3 only when the change already touches that code.
+   fixes, then triggers); other P2s. P2 work goes in batches, as CONTRIBUTING.md section 6 says. P3 only when the
+   change already touches that code.
 2. **Build, review, merge** as in "How a piece of work moves": no question to Eddie.
-3. **Release by default** under AGENTS.md rule 3 once changes a user will notice have merged and the Tester's report
-   has no P0 or P1: tag, publish and approve the update without asking, then tell him what went out.
+3. **Release by default** under AGENTS.md rule 3, with everything that rule requires (the release claim, the
+   Tester's report without P0 or P1, no open P0 or P1, and the checks again just before approving the update): tag,
+   publish and approve the update without asking, then tell him what went out. A release that comes to need his yes
+   stays on that path, and its update waits for his separate yes.
 4. **Repeat** until nothing is left in step 1 that does not need Eddie. When he has started the Lead with `/loop`,
    it paces itself and carries on between his messages; otherwise it carries on while it has work in hand.
 
@@ -56,8 +59,8 @@ feature does or how it looks); rules, money, credentials, and messages sent outs
 unexpected in a release, or a P0 or P1 found after one; and something only a person can check on screen when the
 next step depends on it.
 
-When it asks, it asks once: the questions wait until the current batch of work is merged, then go in one message
-with a recommendation for each, so that one reply answers them all. Work that does not depend on the answer keeps
+When it asks, it asks once: the questions wait until the work that does not need him is done or blocked, then go in
+one message with a recommendation for each, so that one reply answers them all. Work that does not depend on the answer keeps
 going. When a batch ships, the report says what went out, what is not verified, and what needs his eyes on screen.
 
 ## What every role keeps to
