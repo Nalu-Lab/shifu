@@ -51,6 +51,18 @@ class Census(unittest.TestCase):
         self.assertEqual(c["asleep"], 1)
         self.assertEqual(c["tasks_awaiting_master_signoff"], 2)
 
+    def test_signoff_rows_in_both_languages_and_nothing_else(self):
+        text = (
+            "Task sign-offs\nA (t-1) · awaiting master sign-off · x\nB (t-2) · signed off · y\n"
+            "甲 (t-3) · 等待师傅签字 · z\n乙 (t-4) · 已签字 · w\n"
+            "  Last said: Nothing awaiting master sign-off · here\n"
+        )
+        self.assertEqual(census_mod.awaiting_master(text), 2)
+
+    def test_median_of_an_even_sample(self):
+        rows = [row("needs_reply", days=1), row("needs_reply", days=3)]
+        self.assertEqual(census_mod.census(rows, "", NOW)["waiting_age_days"]["median"], 2.0)
+
     def test_question_rule_matches_the_app(self):
         # src/agent.rs asks_question: trailing markdown and closing brackets do not hide the question mark.
         self.assertTrue(census_mod.is_question("**Merge now?**"))

@@ -14,6 +14,7 @@ import argparse
 import json
 import os
 import re
+import statistics
 import subprocess
 import sys
 import time
@@ -37,6 +38,16 @@ _YES_NO = re.compile(
 _OPEN = re.compile(r"(\b(what|which|where|who|whom|how|when|why)\b|什么|哪|怎么|为什么|多少|几)", re.IGNORECASE)
 # A question that names alternatives ("A or B", "还是", numbered choices). Also an estimate.
 _CHOICE = re.compile(r"(还是|或者|\bor\b|(^|\s)[1-9][.)、]|\b[A-C][.)]\s)", re.IGNORECASE)
+
+
+# A sign-off row of `shifu status` (src/sign.rs): "<task> (<task id>) · <state> · <what was checked>". The state is
+# the second field, in English or Chinese; nothing else on the page is counted.
+_SIGNOFF_ROW = re.compile(r"^.* \([^()\s]+\) · (?P<state>[^·]+?) · ")
+AWAITING_MASTER = ("awaiting master sign-off", "等待师傅签字")
+
+
+def awaiting_master(text: str) -> int:
+    return sum(1 for line in text.splitlines() if (m := _SIGNOFF_ROW.match(line)) and m["state"] in AWAITING_MASTER)
 
 
 def is_question(text: str | None) -> bool:
@@ -88,12 +99,12 @@ def census(rows: list[dict], text: str, now: float) -> dict:
         "question_shape_estimate": dict(shapes),
         "waiting_age_days": {
             "buckets": dict(Counter(age_bucket(a) for a in ages)),
-            "median": round(ages[len(ages) // 2], 1) if ages else None,
+            "median": round(statistics.median(ages), 1) if ages else None,
             "oldest": round(ages[-1], 1) if ages else None,
             "over_1d": sum(a >= 1 for a in ages),
         },
         "asleep": sum(1 for r in rows if r.get("asleep")),
-        "tasks_awaiting_master_signoff": sum(1 for line in text.splitlines() if "awaiting master sign-off" in line),
+        "tasks_awaiting_master_signoff": awaiting_master(text),
     }
 
 
