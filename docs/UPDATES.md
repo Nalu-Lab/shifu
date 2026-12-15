@@ -2,6 +2,15 @@
 
 [Back to Shifu](../README.md)　[中文](#中文)
 
+## 0.4.26 preview · December 14, 2026
+
+- Dropping a file over 100 MB (a 224 MB recording, say) into a chat now pastes its real path instead of just reporting the limit; the file is not copied or uploaded, and the sidebar footer says so. If the path cannot be found, the message tells you to select the file in Finder, press Option-Command-C to copy its path, and paste it. Files up to 100 MB are still copied as before.
+- While dictation or an input method is still composing, the interim text wraps inside the terminal from the cursor's column instead of running past the right edge, and stays in sight on the bottom row. Committed text and ordinary typing are unchanged.
+- The "since you looked" counts slow down far less as tasks are added: with 80 tasks and 24,000 inbox files, one count went from about 35 s to about 0.7 s, and the numbers shown are the same as before.
+- 0.4.4 and later can update to this version from inside the app. From 0.4.7 on the signature is the same and every permission is kept; coming from 0.4.4–0.4.6, turn Accessibility and Screen Recording back on for the Computer Use helper in System Settings → Privacy & Security, and macOS may ask again for folders such as Desktop. If the prompts keep coming, see [macOS permissions across updates](MACOS-PERMISSIONS.md).
+
+Built by GitHub from the public source, signed with Apple's Developer ID and notarized by Apple; see BUILD-INFO.json in the package.
+
 ## 0.4.25 preview · December 14, 2026
 
 - Choose Check Folder Access in the Shifu menu to test Desktop, Documents or Downloads from the app and terminal server without interrupting chats.
@@ -423,6 +432,15 @@ Finder standalone rename editors can now be observed, edited and committed; veri
 ## 中文
 
 [回到 Shifu](../README.zh-CN.md)
+
+### 0.4.26 预发布 · 2026-12-14
+
+- 把超过 100 MB 的文件（比如 224 MB 的录像）拖进对话，现在会粘贴它在本机的真实路径，不再只报「超过上限」；文件不复制、不上传，侧边栏底部会说明。找不到路径时，提示会告诉你在 Finder 里选中文件，按 Option-Command-C 拷贝路径再粘贴。100 MB 以内的文件照旧复制。
+- 语音输入或输入法还在输入时，临时文字会在终端宽度内从光标所在列起折行，不再伸出终端右边；在最后一行输入时也一直看得见。确认后的文字和平时打字不变。
+- 「你不在时」的新消息计数随任务数变慢得少多了：80 个任务、24,000 个收件箱文件时，一次计数从约 35 秒降到约 0.7 秒，显示的数字和以前一样。
+- 0.4.4 及之后的版本可以在 App 里直接更新到这一版。从 0.4.7 起签名相同，授权全部保留；从 0.4.4–0.4.6 更新过来时，Computer Use 助手要在「系统设置 → 隐私与安全性」里重新打开「辅助功能」和「屏幕录制」，macOS 也可能再问一次桌面等文件夹的访问；反复弹出时见 [macOS 权限说明](MACOS-PERMISSIONS.md)。
+
+本包由 GitHub 云端从公开源码构建，用 Apple 开发者证书签名并经 Apple 公证；构建来源见包内 BUILD-INFO.json。
 
 ### 0.4.25 预发布 · 2026-12-14
 
