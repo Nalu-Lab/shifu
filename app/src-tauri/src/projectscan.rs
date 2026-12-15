@@ -218,6 +218,15 @@ pub fn claude_dir_name(path: &str) -> String {
     path.chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '-' }).collect()
 }
 
+/// Where a CLI's record under the home folder really is, or none when it is missing or a link leads it into a
+/// guarded place (reading it there would make macOS ask). Links inside the record folders are not followed at all.
+fn record(home: &Path, rel: &str) -> Option<PathBuf> {
+    match lead(home, &home.join(rel)) {
+        Lead::Real(p) => Some(p),
+        _ => None,
+    }
+}
+
 /// Reads a small file whole, or nothing when it is missing, unreadable or larger than `MAX_RECORD`.
 fn read_small(path: &Path) -> Option<String> {
     let meta = fs::metadata(look(path)).ok()?;
@@ -262,7 +271,8 @@ pub fn claude_known(home: &Path, deadline: Instant) -> Vec<Known> {
         #[serde(default)]
         projects: HashMap<String, serde::de::IgnoredAny>,
     }
-    let paths: Vec<String> = read_small(&home.join(".claude.json"))
+    let paths: Vec<String> = record(home, ".claude.json")
+        .and_then(|f| read_small(&f))
         .and_then(|text| serde_json::from_str::<ClaudeJson>(&text).ok())
         .map(|j| j.projects.into_keys().collect())
         .unwrap_or_default();
@@ -271,7 +281,7 @@ pub fn claude_known(home: &Path, deadline: Instant) -> Vec<Known> {
         by_name.entry(claude_dir_name(p)).or_default().push(p);
     }
     let mut found: HashMap<String, u64> = paths.iter().map(|p| (p.clone(), 0)).collect();
-    if let Ok(entries) = fs::read_dir(look(&home.join(".claude/projects"))) {
+    if let Some(Ok(entries)) = record(home, ".claude/projects").map(|d| fs::read_dir(look(&d))) {
         for entry in entries.flatten() {
             if Instant::now() >= deadline {
                 break;
@@ -311,7 +321,7 @@ pub fn claude_known(home: &Path, deadline: Instant) -> Vec<Known> {
 /// newest `CODEX_SESSIONS` session files under `~/.codex/sessions/<year>/<month>/<day>/`, timed by the file.
 pub fn codex_known(home: &Path, deadline: Instant) -> Vec<Known> {
     let mut found: HashMap<String, u64> = HashMap::new();
-    let config = read_small(&home.join(".codex/config.toml")).and_then(|t| t.parse::<toml::Table>().ok());
+    let config = record(home, ".codex/config.toml").and_then(|f| read_small(&f)).and_then(|t| t.parse::<toml::Table>().ok());
     if let Some(projects) = config.as_ref().and_then(|t| t.get("projects")).and_then(|p| p.as_table()) {
         for path in projects.keys() {
             found.insert(path.clone(), 0);
@@ -330,7 +340,8 @@ pub fn codex_known(home: &Path, deadline: Instant) -> Vec<Known> {
         v
     };
     let mut files = Vec::new();
-    'walk: for year in sorted_desc(&home.join(".codex/sessions"), false) {
+    let sessions = record(home, ".codex/sessions").unwrap_or_default();
+    'walk: for year in sorted_desc(&sessions, false) {
         for month in sorted_desc(&year, false) {
             for day in sorted_desc(&month, false) {
                 files.extend(sorted_desc(&day, true).into_iter().filter(|f| f.extension().is_some_and(|e| e == "jsonl")));
@@ -447,7 +458,10 @@ fn lead(home: &Path, path: &Path) -> Lead {
 /// listed as recorded when macOS said no.
 pub fn known_folders(home: &Path, protected: bool, deadline: Instant) -> (Vec<FoundProject>, bool) {
     let mut all: HashMap<String, Known> = HashMap::new();
-    for k in claude_known(home, deadline).into_iter().chain(codex_known(home, deadline)) {
+    // Each reader starts only with time left.
+    let claude = if Instant::now() < deadline { claude_known(home, deadline) } else { Vec::new() };
+    let codex = if Instant::now() < deadline { codex_known(home, deadline) } else { Vec::new() };
+    for k in claude.into_iter().chain(codex) {
         let path = k.path.trim_end_matches('/').to_string();
         if path.is_empty() || not_a_workspace(home, Path::new(&path)) {
             continue;
@@ -492,7 +506,14 @@ pub fn known_folders(home: &Path, protected: bool, deadline: Instant) -> (Vec<Fo
             // Never looked at without the tap; with it, a gone folder is dropped and a refused one stays as recorded.
             Lead::Guarded if !tapped => (true, None),
             Lead::Guarded => match fs::metadata(look(path)) {
-                Ok(m) if m.is_dir() => (false, fs::canonicalize(path).ok()),
+                Ok(m) if m.is_dir() => {
+                    // Where a link inside led: the same exclusions as for any record (a link to the home folder).
+                    let real = fs::canonicalize(path).ok();
+                    if real.as_deref().is_some_and(|r| not_a_workspace(home, r)) {
+                        continue;
+                    }
+                    (false, real)
+                }
                 Ok(_) => continue,
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
                 Err(_) => (true, None),
@@ -907,6 +928,28 @@ mod tests {
         assert!(inside.is_empty(), "looked inside Desktop: {inside:?}");
         assert_eq!(known_paths(&r.projects), [(format!("{h}/w/linked").as_str(), Some("codex"), false)]);
         assert!(r.projects[0].git);
+        fs::remove_dir_all(&home).unwrap();
+    }
+
+    #[test]
+    fn records_linked_into_a_guarded_place_are_not_read() {
+        let home = fresh("reclink");
+        let h = home.to_string_lossy().into_owned();
+        fs::create_dir_all(home.join("w/p")).unwrap();
+        write(&home.join("Documents/config.toml"), &format!("[projects.\"{h}/w/p\"]\n"));
+        fs::create_dir_all(home.join(".codex")).unwrap();
+        std::os::unix::fs::symlink(home.join("Documents/config.toml"), home.join(".codex/config.toml")).unwrap();
+        // After the tap, a Desktop link to the home folder is still not a workspace.
+        fs::create_dir_all(home.join("Desktop")).unwrap();
+        std::os::unix::fs::symlink(&home, home.join("Desktop/alias")).unwrap();
+        write(&home.join(".claude.json"), &serde_json::json!({ "projects": { format!("{h}/Desktop/alias"): {} } }).to_string());
+        let _ = looked_since_reset();
+        let (found, _) = known_folders(&home, false, Instant::now() + Duration::from_secs(5));
+        let inside: Vec<_> = looked_since_reset().into_iter().filter(|p| p.starts_with(home.join("Documents")) && *p != home.join("Documents")).collect();
+        assert!(inside.is_empty(), "looked inside Documents: {inside:?}");
+        assert_eq!(known_paths(&found), [(format!("{h}/Desktop/alias").as_str(), Some("claude"), true)]);
+        let (found, _) = known_folders(&home, true, Instant::now() + Duration::from_secs(5));
+        assert!(found.is_empty(), "{found:?}");
         fs::remove_dir_all(&home).unwrap();
     }
 

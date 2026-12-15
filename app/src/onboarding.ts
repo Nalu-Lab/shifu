@@ -291,7 +291,8 @@ export function showGuide(createTasks: CreateTasks, saveMode: SaveMode): void {
       projectList.append(row);
     }
     // The ticked row can sit below newer recorded ones: keep it in sight, so a second tick is not made by mistake.
-    projectList.querySelector<HTMLElement>(".guide-project:has(input:checked)")?.scrollIntoView?.({ block: "nearest" });
+    // (No `:has()`: the window's WebKit may be older than Safari 15.4.)
+    projectList.querySelector("input:checked")?.closest<HTMLElement>(".guide-project")?.scrollIntoView?.({ block: "nearest" });
     if (!scanning && partial && found.length > 0) projectList.append(el("div", "guide-note guide-partial", partialNote()));
     // With nothing listed the button is the way in, not an alternative, and the empty line says "choose a folder".
     other.textContent = found.length > 0 ? tr("其他文件夹…", "Other Folder…") : tr("选择文件夹…", "Choose Folder…");
