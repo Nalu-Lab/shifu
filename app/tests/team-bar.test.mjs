@@ -469,6 +469,12 @@ scene("a message Shifu delivers to the conversation being answered (a report or 
   await page.locator(".team-ask-answer").click();
   await inDrawer(page, "Review release PR");
   await page.waitForTimeout(300);
+  // tmux and the program ask the drawer's terminal about itself as it attaches; xterm.js answers by itself (device
+  // attributes, cursor position, a colour). Those answers go out to the program but are not the person answering.
+  const writes = () => page.evaluate("(window.__calls.pty_write ?? []).filter((w) => w.id === 2).length");
+  const before = await writes();
+  await page.evaluate(`import("/node_modules/@tauri-apps/api/event.js").then(({ emit }) => emit("pty-data", { id: 2, seq: 900, data: "\x1b[c\x1b[>c\x1b[6n\x1b]11;?\x07" }))`);
+  await expect.poll(writes).toBeGreaterThan(before);
   // The person has not typed yet when the lead's shifu tell is pasted into the empty input box and starts a turn.
   await emitAgents(page, `(a) => a.name === "codex-r" ? { ...a, status: "running", status_since: Math.floor(Date.now() / 1000), last_message: null } : a`);
   // Well past ANSWERED_CLOSE_MS: nothing moved.
@@ -476,6 +482,12 @@ scene("a message Shifu delivers to the conversation being answered (a report or 
   expect(await drawerShows(page)).toBe("Review release PR");
   expect(await page.evaluate(`import("/src/store.ts").then((m) => m.getActiveAgent())`)).toBe("codex-r");
   await page.keyboard.type("y");
+  await expect.poll(() => lastKeyTo(page)).toBe(2);
+  // Typing into it once it is already working does not answer it after the fact, whatever changes next.
+  await emitAgents(page, `(a) => a.name === "qwen-r" ? { ...a, status_since: 3000 } : a`);
+  await page.waitForTimeout(2500);
+  expect(await drawerShows(page)).toBe("Review release PR");
+  await page.keyboard.type("z");
   await expect.poll(() => lastKeyTo(page)).toBe(2);
   // The person's own answer, once it asks again, still closes it by itself.
   await emitAgents(page, `(a) => a.name === "codex-r" ? { ...a, status: "needs_reply", status_since: Math.floor(Date.now() / 1000) + 1, last_message: "Publish?" } : a`);

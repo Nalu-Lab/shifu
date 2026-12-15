@@ -10,6 +10,7 @@ import { decodeOsc52, osc52Allowed } from "./clipboard";
 import { catchDroppedInput } from "./imeinput";
 import { wrapComposition } from "./composition";
 import { inPlaceText, saveDroppedFiles } from "./drops";
+import { sentByPerson } from "./personinput";
 import { mouseReport } from "./mousereport";
 import { pageNotches, ScrollStrip, wheelNotches, wheelReport } from "./scrollstrip";
 import { type Cell, CodexFileLinkLabelCache, fileUris, glueRows, linkColumns, linkChoices, needsCodexFileLinkLabels, opensOutsideShifu, parseLinkTarget, pathCandidates, shellEscape, underlinedFileLinks } from "./links";
@@ -114,9 +115,12 @@ export class TerminalPanel implements IContentRenderer {
   private destroyed = false;
   /** When the user last clicked or typed in this terminal (see `osc52Allowed`). */
   private lastInput = -Infinity;
-  /** When the person last sent the program something from here (`key`): a key, text, a paste or a click it takes,
-   *  not a wheel turn or the mouse merely moving. A message Shifu delivers goes in through tmux, not here. */
+  /** When the person last sent the program something from here (`key`, `sentByPerson`): a key, text, a paste or a
+   *  click it takes; not a wheel turn, the mouse merely moving, or what the terminal answers by itself. A message
+   *  Shifu delivers goes in through tmux, not here. */
   private personSentAt = -Infinity;
+  /** When the person last pressed a key, clicked, pasted or committed input-method text in this terminal. */
+  private domInputAt = -Infinity;
   /** Dockview's view of whether this panel is on screen (an inactive tab is not), read by the OSC 52 gate. */
   private dockVisible: () => boolean = () => true;
   /** The one reconnect check after the client exited; cancelled when the panel goes. */
@@ -208,6 +212,10 @@ export class TerminalPanel implements IContentRenderer {
     // Only the terminal the user is working in may write the clipboard (see `osc52Allowed`).
     for (const type of ["pointerdown", "pointerup", "keydown"])
       this.host.addEventListener(type, () => (this.lastInput = Date.now()), true);
+    for (const type of ["pointerdown", "pointerup", "keydown", "paste", "drop", "compositionend", "input"])
+      this.host.addEventListener(type, (e) => {
+        if (e.isTrusted) this.domInputAt = Date.now();
+      }, true);
     this.term.parser.registerOscHandler(52, (data) => {
       const text = decodeOsc52(data);
       const visibility = this.dockVisible() ? getComputedStyle(this.host).visibility : "hidden";
@@ -580,7 +588,7 @@ export class TerminalPanel implements IContentRenderer {
     if (!mouseMoved(data)) this.flushHeld();
     this.typed?.sent(); // now, not when it goes out: the input-method check runs before a queued key leaves
     const mouse = mouseReport(data);
-    if (mouse !== "wheel" && !mouseMoved(data)) this.personSentAt = Date.now();
+    if (sentByPerson(data, Date.now() - this.domInputAt)) this.personSentAt = Date.now();
     if (mouse) {
       if (mouse === "wheel") {
         this.scrolled = true;

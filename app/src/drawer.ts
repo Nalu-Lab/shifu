@@ -54,6 +54,9 @@ export class AgentDrawer {
   private closeTimer: number | undefined;
   /** The `status_since` of the ask `askedAt` belongs to. */
   private askedSince: number | null = null;
+  /** Decided once, when the conversation stopped asking: whether the person's input from here sent it back to work.
+   *  Null while it asks (or before it was seen to stop). Input typed afterwards does not answer it after the fact. */
+  private resumedByPerson: boolean | null = null;
 
   constructor(private readonly hooks: DrawerHooks) {
     this.element.hidden = true;
@@ -98,6 +101,7 @@ export class AgentDrawer {
     this.answering = answer;
     this.answeringFrom = answer ? this.hooks.find(name)?.status ?? null : null;
     this.askedAt = Date.now();
+    this.resumedByPerson = null;
     const panel = TerminalPanel.create(name);
     this.panel = panel;
     this.body.append(panel.element);
@@ -139,8 +143,11 @@ export class AgentDrawer {
       if (agent.status !== this.answeringFrom || agent.status_since !== this.askedSince) this.askedAt = Date.now();
       this.answeringFrom = agent.status;
       this.askedSince = agent.status_since;
+      this.resumedByPerson = null;
+    } else if (this.answering && this.resumedByPerson === null) {
+      this.resumedByPerson = this.sentSinceAsked();
     }
-    const answered = (a: typeof agent) => !needsYou(a) && a.status !== this.answeringFrom && this.sentSinceAsked();
+    const answered = (a: typeof agent) => !needsYou(a) && a.status !== this.answeringFrom && this.resumedByPerson === true;
     if (this.answering && answered(agent) && this.closeTimer === undefined) {
       this.closeTimer = window.setTimeout(() => {
         this.closeTimer = undefined;
@@ -174,6 +181,7 @@ export class AgentDrawer {
     this.answeringFrom = null;
     this.askedAt = -Infinity;
     this.askedSince = null;
+    this.resumedByPerson = null;
     this.element.hidden = true;
     this.hooks.changed();
     if (restore && hadFocus) this.hooks.restoreFocus();
