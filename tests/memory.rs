@@ -480,8 +480,7 @@ fn restart_ends_its_own_agent_and_resumes_the_same_conversation() {
     let restart = |name: &str| app_session::restart_conversation(&cfg, name, true);
     let fake = |name: &str, path: std::path::PathBuf| {
         common::write_script(&path, format!(
-            // Like a real CLI, `--help` only prints: a Codex launch in no-confirmation mode reads it first.
-            "#!/bin/sh\n[ \"$1\" = --help ] && exit 0\nprintf '%s\\n' \"$*\" >> '{log}'\nexport SHIFU_TEST_SLEEPER=1 SHIFU_TEST_ALONE=1 SHIFU_TEST_SLEEPER_READY='{ready}'\nexec '{exe}' --exact sleeper --nocapture\n",
+            "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{log}'\nexport SHIFU_TEST_SLEEPER=1 SHIFU_TEST_ALONE=1 SHIFU_TEST_SLEEPER_READY='{ready}'\nexec '{exe}' --exact sleeper --nocapture\n",
             log = home.join(format!("started-{name}")).display(),
             ready = home.join(format!("restarted-{name}")).display(),
             exe = std::env::current_exe().unwrap().display(),

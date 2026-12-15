@@ -194,34 +194,67 @@ pub fn codex_overrides(shifu: &str) -> Vec<String> {
 
 /// 每条覆盖一对 `-c '<值>'`，已做 shell 转义；最后是不问批准、不进沙箱（用户 11-09：和 Orca 一样默认 bypass）。
 /// 只加在 hook 覆盖后面，覆盖本身的顺序和文本不变，Codex 已记下的 hooks 信任不受影响。
-/// `program` is the quoted program this launch runs: in Bypass mode its `--help` is read first, and
-/// `--dangerously-bypass-hook-trust` follows the no-approval flag only when that help lists it (`codex_hook_trust_probe`).
-fn codex_flags(shifu: &str, perms: Permissions, program: &str) -> Vec<String> {
-    let mut flags: Vec<String> = codex_overrides(shifu).iter().flat_map(|o| ["-c".to_string(), sh_quote(o)]).collect();
+/// Bypass also trusts Shifu's seven hooks for this launch (`codex_trust_override`), before the no-approval flag.
+fn codex_flags(shifu: &str, perms: Permissions) -> Vec<String> {
+    let mut overrides = codex_overrides(shifu);
+    if perms == Permissions::Bypass {
+        overrides.push(codex_trust_override(shifu));
+    }
+    let mut flags: Vec<String> = overrides.iter().flat_map(|o| ["-c".to_string(), sh_quote(o)]).collect();
     if perms == Permissions::Bypass {
         flags.push(CODEX_BYPASS.to_string());
-        flags.push(codex_hook_trust_probe(program));
     }
     flags
 }
 
 /// In Bypass mode the person has already given every conversation full access, and the seven hooks are Shifu's own
-/// `shifu hook codex <event>` commands, so Codex's "Hooks need review" (asked again whenever the hook command or the
-/// Shifu executable path changes) is one more approval Bypass should not ask for (Eddie, 2026-12-15). Codex 0.177
-/// has `--dangerously-bypass-hook-trust` for one invocation; an older Codex rejects an unknown flag and would not
-/// start, so the pane's shell asks the Codex it is about to run whether its `--help` lists the flag, and the
-/// substitution expands to the flag or to nothing. Unquoted and empty, it adds no word (sh, bash, zsh, fish 3.4+);
-/// a Codex that is not there fails the same way as before, on the real start. Own mode keeps Codex's review.
-/// The top-level help is read for `resume` too: the flag is one of Codex's shared options, listed by both.
-fn codex_hook_trust_probe(program: &str) -> String {
-    format!("$({program} --help </dev/null 2>/dev/null | grep -qF -e {CODEX_HOOK_TRUST} && echo {CODEX_HOOK_TRUST})")
+/// `shifu hook codex <event>` commands, so Codex's "Hooks need review" for them (asked again whenever the hook
+/// command or the Shifu executable path changes) is one more approval Bypass should not ask for (Eddie, 2026-12-15).
+///
+/// Codex keeps a hook's trust as `hooks.state."<key>".trusted_hash` and reads it from the user's config and from
+/// `-c` overrides alike, so each launch says, for these seven hooks only, the hash Codex would record if the person
+/// approved them. Hooks of the user's own or of a project still ask for review; that is why this is not
+/// `--dangerously-bypass-hook-trust`, which skips the review for every hook. The user's own `hooks.state` is a
+/// separate layer and is kept (Codex merges the two record by record). A Codex that keeps trust differently does not
+/// match these records and asks as before. Own mode adds none of this.
+///
+/// One override holding the whole table: Codex splits a `-c` key on every dot, quotes or not, so the keys (which
+/// hold `config.toml`) go inside the value. The key is the hook's place (`/<session-flags>/config.toml:<event>:0:0`,
+/// one group with one handler per event); the hash is SHA-256 over the hook as Codex normalizes it
+/// (`codex-rs/hooks/src/engine/discovery.rs`, `hook_hash`): compact JSON with sorted keys of the event label and the
+/// group, whose one handler carries the timeout Codex fills in (one second for SessionEnd and Interrupt, ten
+/// minutes for the rest).
+pub fn codex_trust_override(shifu: &str) -> String {
+    use sha2::Digest;
+    let records: Vec<String> = CODEX_EVENTS
+        .iter()
+        .map(|event| {
+            let label = codex_event_label(event);
+            let timeout = if matches!(*event, "SessionEnd" | "Interrupt") { 1 } else { 600 };
+            let identity = format!(
+                r#"{{"event_name":{},"hooks":[{{"async":false,"command":{},"timeout":{timeout},"type":"command"}}]}}"#,
+                Value::from(label.as_str()), Value::from(hook_command(shifu, "codex", event)),
+            );
+            let hash: String = sha2::Sha256::digest(identity.as_bytes()).iter().map(|b| format!("{b:02x}")).collect();
+            format!("\"/<session-flags>/config.toml:{label}:0:0\"={{trusted_hash=\"sha256:{hash}\"}}")
+        })
+        .collect();
+    format!("hooks.state={{{}}}", records.join(","))
+}
+
+/// `SessionStart` -> `session_start`: the event's name in Codex's hook keys.
+fn codex_event_label(event: &str) -> String {
+    let mut label = String::new();
+    for (i, c) in event.chars().enumerate() {
+        if c.is_ascii_uppercase() && i > 0 { label.push('_'); }
+        label.push(c.to_ascii_lowercase());
+    }
+    label
 }
 
 /// 免确认时各家的参数在 `agents_spec::AGENTS`（11-09 起老用户默认 bypass；11-27 起新装先问，见 `Permissions`）。
 /// CodeBuddy 用和 Claude 一样的参数；它的 --help 写明高风险、极高风险的操作仍会问。
 const CODEX_BYPASS: &str = "--dangerously-bypass-approvals-and-sandbox";
-/// Codex's switch to run enabled hooks without its persisted hook trust, for one invocation (Codex 0.177+).
-const CODEX_HOOK_TRUST: &str = "--dangerously-bypass-hook-trust";
 
 /// Set (to `1`) only on an Antigravity that Shifu starts in no-confirmation mode; its PreToolUse hook answers `allow`
 /// only when it sees this. Antigravity has no no-approval flag, so this is its `bypass_env` in `agents_spec`.
@@ -508,7 +541,7 @@ pub fn opencode_config_content(plugin: &str) -> String {
 fn hook_words(spec: &AgentSpec, shifu: &str, hook_file: &str, perms: Permissions) -> Vec<String> {
     match spec.hooks {
         Hooks::ClaudeSettings => vec!["--settings".to_string(), sh_quote(hook_file)],
-        Hooks::Codex => codex_flags(shifu, perms, &sh_quote(spec.commands[0])),
+        Hooks::Codex => codex_flags(shifu, perms),
         Hooks::PiExtension => vec!["--extension".to_string(), sh_quote(hook_file)],
         Hooks::KimiConfig | Hooks::AntigravityHooksJson | Hooks::OpencodePlugin | Hooks::None => Vec::new(),
     }
@@ -635,7 +668,7 @@ pub fn resume_command(
     };
     if kind == Kind::Codex {
         let mut words = vec![sh_quote(command), sh_quote("resume")];
-        words.extend(codex_flags(shifu, perms, &sh_quote(command)));
+        words.extend(codex_flags(shifu, perms));
         words.extend(pick.iter().map(|w| sh_quote(w)));
         words.push(sh_quote(session_id.unwrap_or("--last")));
         return words.join(" ");
@@ -1074,58 +1107,47 @@ mod tests {
 
     #[test]
     fn codex_command_has_seven_c_flags_in_order() {
-        let c = agent_command(Kind::Codex, "codex", "/opt/shifu", "", &[], Permissions::Bypass);
+        let c = agent_command(Kind::Codex, "codex", "/opt/shifu", "", &[], Permissions::Own);
         assert!(c.starts_with("'codex' -c 'hooks.SessionStart="));
         assert_eq!(c.matches(" -c ").count(), 7);
-        // Bypass: no approvals, and no "Hooks need review" when this Codex has the switch for it (Eddie, 2026-12-15).
-        assert!(c.ends_with("hook codex SessionEnd\"}]}]' --dangerously-bypass-approvals-and-sandbox \
-            $('codex' --help </dev/null 2>/dev/null | grep -qF -e --dangerously-bypass-hook-trust && echo --dangerously-bypass-hook-trust)"), "{c}");
+        assert!(c.ends_with("hook codex SessionEnd\"}]}]'"), "{c}");
         // Own: Codex's own settings decide, and its hook review stays.
-        let own = agent_command(Kind::Codex, "codex", "/opt/shifu", "", &[], Permissions::Own);
-        assert!(!own.contains("bypass-hook-trust") && !own.contains("$("), "{own}");
-        assert!(!resume_command(Kind::Codex, "codex", "/opt/shifu", "", Some("019a"), &[], Permissions::Own).contains("bypass-hook-trust"));
-    }
-
-    /// Runs `launch` the way a pane does (`$SHELL -c`, here each shell that is installed) with a fake `codex` first on
-    /// PATH that prints its arguments, one per line. `help` is what its `--help` prints.
-    fn run_with_fake_codex(launch: &str, help: &str, tag: &str) -> Vec<(String, Vec<String>)> {
-        use std::os::unix::fs::PermissionsExt;
-        let dir = std::env::temp_dir().join(format!("shifu-fake-codex-{tag}-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let fake = dir.join("codex");
-        std::fs::write(&fake, format!("#!/bin/sh\nif [ \"$1\" = --help ]; then printf '%s\\n' '{help}'; exit 0; fi\nprintf '%s\\n' \"$@\"\n")).unwrap();
-        std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
-        let path = format!("{}:/usr/bin:/bin", dir.display());
-        let mut runs = Vec::new();
-        for shell in ["/bin/sh", "/bin/bash", "/bin/zsh"].into_iter().filter(|s| std::path::Path::new(s).exists()) {
-            let out = std::process::Command::new(shell).arg("-c").arg(launch).env("PATH", &path).output().unwrap();
-            assert!(out.status.success(), "{shell}: {}", String::from_utf8_lossy(&out.stderr));
-            runs.push((shell.to_string(), String::from_utf8_lossy(&out.stdout).lines().map(str::to_string).collect()));
-        }
-        std::fs::remove_dir_all(&dir).unwrap();
-        runs
+        assert!(!c.contains("hooks.state") && !c.contains("--dangerously"), "{c}");
+        assert!(!resume_command(Kind::Codex, "codex", "/opt/shifu", "", Some("019a"), &[], Permissions::Own).contains("hooks.state"));
+        // Bypass: the same seven, one trust record for them, then no approvals.
+        let bypass = agent_command(Kind::Codex, "codex", "/opt/shifu", "", &[], Permissions::Bypass);
+        assert_eq!(bypass, format!("{c} -c {} --dangerously-bypass-approvals-and-sandbox", sh_quote(&codex_trust_override("/opt/shifu"))));
+        assert!(!bypass.contains("bypass-hook-trust"), "that would skip the review of every hook, not only Shifu's: {bypass}");
     }
 
     #[test]
-    fn bypass_skips_codex_hook_review_only_when_the_installed_codex_has_the_switch() {
-        let new = agent_command(Kind::Codex, "codex", "/opt/shifu", "", &[], Permissions::Bypass);
+    fn bypass_trusts_exactly_shifus_seven_codex_hooks() {
+        let trust = codex_trust_override("/opt/shifu");
+        let table: toml::Table = toml::from_str(&trust).unwrap();
+        let state = table["hooks"]["state"].as_table().unwrap();
+        // One record per hook Shifu adds, keyed as Codex keys a hook from `-c` (one group, one handler), and no other.
+        let keys: Vec<String> = ["session_start", "user_prompt_submit", "permission_request", "post_tool_use", "stop", "interrupt", "session_end"]
+            .iter().map(|label| format!("/<session-flags>/config.toml:{label}:0:0")).collect();
+        let mut found: Vec<&String> = state.keys().collect();
+        found.sort();
+        let mut want: Vec<&String> = keys.iter().collect();
+        want.sort();
+        assert_eq!(found, want);
+        let hash = |label: &str| state[&format!("/<session-flags>/config.toml:{label}:0:0")]["trusted_hash"].as_str().unwrap().to_string();
+        // What Codex 0.177.4's own `hooks/list` (app-server, run with these seven `-c` hooks) gave as each hook's
+        // current hash: a ten-minute hook, and SessionEnd with its one second. A change to the command text, the
+        // timeouts or the hashing shows here.
+        assert_eq!(hash("stop"), "sha256:8e84ad0d629de933b12be73a3eb0f52ebbcfa6ea1d1e6e311ad2805711ade91e");
+        assert_eq!(hash("session_end"), "sha256:09fcb37fb7aed91cc097dacde9bee3f9f30e4d82d0cc90028f2e945b71c4724e");
+        assert_eq!(hash("interrupt"), "sha256:0267fc0ecad6fa57268e998933ed50ee5d4a31d19bb730027dc4f395037730e1");
+        // The trust follows the executable: a moved Shifu gets other hashes, so nothing old is reused.
+        assert_ne!(codex_trust_override("/Applications/Shifu.app/shifu"), trust);
+        // A path that needs quoting is hashed as Codex reads the command: quoted.
+        assert!(codex_trust_override("/my apps/shifu") != codex_trust_override("/my_apps/shifu"));
+        // Resume carries the same overrides in the documented place: `resume <overrides> <bypass> <model> <id>`.
+        let fresh = agent_command(Kind::Codex, "codex", "/opt/shifu", "", &[], Permissions::Bypass);
         let resumed = resume_command(Kind::Codex, "codex", "/opt/shifu", "", Some("019a"), &["-m".into(), "gpt-6".into()], Permissions::Bypass);
-        let current = "  --dangerously-bypass-hook-trust\n      Run enabled hooks without requiring persisted hook trust";
-        for (help, has) in [(current, true), ("  --dangerously-bypass-approvals-and-sandbox", false)] {
-            for (shell, args) in run_with_fake_codex(&new, help, "new") {
-                assert_eq!(args.len(), 14 + 1 + usize::from(has), "{shell}: {args:?}");
-                assert_eq!(args[14], CODEX_BYPASS, "{shell}");
-                assert_eq!(args.get(15).map(String::as_str), has.then_some(CODEX_HOOK_TRUST), "{shell}");
-            }
-            for (shell, args) in run_with_fake_codex(&resumed, help, "resume") {
-                // `codex resume <overrides> <bypass> <model> <id>`: the hook-trust switch sits with the bypass flag.
-                let tail: Vec<&str> = args[15..].iter().map(String::as_str).collect();
-                let want: &[&str] = if has { &[CODEX_BYPASS, CODEX_HOOK_TRUST, "-m", "gpt-6", "019a"] } else { &[CODEX_BYPASS, "-m", "gpt-6", "019a"] };
-                assert_eq!(args[0], "resume", "{shell}");
-                assert_eq!(tail, want, "{shell}");
-            }
-        }
+        assert_eq!(resumed, format!("'codex' 'resume' {} '-m' 'gpt-6' '019a'", fresh.strip_prefix("'codex' ").unwrap()));
     }
 
     #[test]
@@ -1247,8 +1269,7 @@ model = "k3"
         assert_eq!(with, format!("'codex' 'resume' {overrides} '019a-xyz'"));
         let without = resume_command(Kind::Codex, "codex", "/opt/shifu", "", None, &[], Permissions::Bypass);
         assert_eq!(without, format!("'codex' 'resume' {overrides} '--last'"));
-        assert!(with.contains(" --dangerously-bypass-approvals-and-sandbox $("), "{with}");
-        assert!(with.ends_with("echo --dangerously-bypass-hook-trust) '019a-xyz'"), "{with}");
+        assert!(with.ends_with("' --dangerously-bypass-approvals-and-sandbox '019a-xyz'"), "{with}");
     }
 
     #[test]
