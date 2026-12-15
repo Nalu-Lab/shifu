@@ -34,7 +34,7 @@ Unit tests compare the exact launch and resume commands for existing agents. Mov
 
 ## Code outside the table
 
-- **Codex resume.** `launch.rs` builds `codex resume <overrides> <bypass> <model> <id|--last>`. The order matters for hook trust records. Tests check the Codex row against the command builder.
+- **Codex resume.** `launch.rs` builds `codex resume <overrides> <bypass> <model> <id|--last>`. The order matters for hook trust records. In Bypass mode `<bypass>` is `--dangerously-bypass-approvals-and-sandbox` followed by `--dangerously-bypass-hook-trust` when the Codex being started lists that switch in its `--help` (Codex 0.177 and later; the pane's shell checks, so an older Codex starts without it). Tests check the Codex row against the command builder and run the built commands against a fake `codex` with and without the switch.
 - **Writing hook configuration.** `commands::write_claude_hooks` branches on kind. Claude and CodeBuddy use settings files. Kimi and Antigravity update the user's configuration. Shifu writes the opencode plugin and Pi extension under `SHIFU_HOME`. This dispatch could use the `hooks` field.
 - **Hook ownership.** `hook::foreign_caller` restricts antigravity, stepfun, qwen, opencode, and pi to their own records. This list could become a table field.
 - **Status display.** `Agent::effective_status` and `initial_tab_status` handle agent-specific status behavior, including Antigravity and Codex.

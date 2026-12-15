@@ -1,0 +1,2 @@
+- 权限选「免确认（全权）」时，Codex 0.177 及以后启动和恢复都会加 `--dangerously-bypass-hook-trust`，不再因为 Shifu 的状态 hooks 弹「Hooks need review」（Shifu 换了位置或 hook 命令变了之后也不再问）。旧版 Codex 照常启动、照常询问；选「用 Agent 自己的设置」时 Codex 仍让你检查 hooks。
+- With No confirmation (full access), Codex 0.177 and later start and resume with `--dangerously-bypass-hook-trust`, so Codex no longer shows "Hooks need review" for Shifu's status hooks, including after Shifu moves or its hook command changes. An older Codex starts as before and still asks; with Agent's own settings Codex still asks you to review the hooks.

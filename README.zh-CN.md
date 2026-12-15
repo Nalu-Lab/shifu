@@ -57,7 +57,7 @@
 4. 第一屏会找出这台 Mac 上的 Agent 和项目：勾选项目，点「开始」，每个项目建一个任务并打开第一条对话。缺 Agent 时点这一屏的「安装」，在 Shifu 的终端标签里运行（用 npm 装的 Agent 在没有 Node.js 的 Mac 上，Shifu 先从 nodejs.org 下载一份自己用的，放在 `~/.shifu/runtime`，不用管理员密码；少数 Agent 只给安装说明链接）；Claude 和 Codex 没登录时可以点「登录」；其他 Agent 按各自的设置来（StepFun 和 Qwen 要先有 API 密钥，见 [StepFun](docs/STEPFUN.md) 和 [Qwen](docs/QWEN.md) 的说明）。也可以「跳过」，之后在空白页点「添加项目」。
 
 - 为什么是个人的 `~/Applications` 而不是 `/Applications`：App 在原地自我更新，放在 `/Applications` 时更新可能要输管理员密码；另装的终端 `shifu` 也到 `~/Applications/Shifu.app` 里找远程网关。
-- 第一次启动 Codex 会提示检查 hooks，请阅读后决定是否信任。
+- 选「按 Agent 自己的设置」时，第一次启动 Codex 会提示检查 hooks，请阅读后决定是否信任；选「免确认」时，Codex 0.177 及以后不再提示。
 - 缺什么以后可在 Shifu 菜单「准备情况…」里再看。连接另一台 Mac 时才需要[远程安装与配对](docs/REMOTE-RELAY.zh-CN.md)。
 
 <details>
