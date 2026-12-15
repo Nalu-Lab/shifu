@@ -1,2 +1,0 @@
-- 语音输入或输入法还在输入时，临时文字会在终端宽度内从光标所在列起折行，不再沿一行伸出终端右边；在最后一行输入时整段文字上移留在终端里，正在输入的那一行一直看得见。确认后的文字和平时打字不变，拼音候选框仍在光标处。
-- While dictation or an input method is still composing, the interim text now wraps inside the terminal from the cursor's column instead of running on one line past the right edge. On the bottom row it moves up to stay inside the terminal, so the line being added stays in sight. Committed text and ordinary typing are unchanged, and input-method candidates still open at the cursor.
