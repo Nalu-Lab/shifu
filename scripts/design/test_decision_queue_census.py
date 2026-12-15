@@ -1,0 +1,78 @@
+"""Tests for decision_queue_census.py: python3 -m unittest scripts/design/test_decision_queue_census.py"""
+import io
+import json
+import os
+import sys
+import tempfile
+import unittest
+from contextlib import redirect_stdout
+
+sys.path.insert(0, os.path.dirname(__file__))
+import decision_queue_census as census_mod  # noqa: E402
+
+NOW = 1_800_000_000
+DAY = 86400
+
+
+def row(status, kind="claude", waiting_for=None, days=0.5, **extra):
+    r = {"name": "x", "kind": kind, "status": status, "since": NOW - days * DAY, "last_message": "SECRET TEXT"}
+    if waiting_for is not None:
+        r["waiting_for"] = waiting_for
+    r.update(extra)
+    return r
+
+
+ROWS = [
+    row("needs_approval", waiting_for="Bash：npm publish", days=0.2),
+    row("needs_reply", waiting_for="**要我现在合并吗？**", days=2),
+    row("needs_reply", waiting_for="Use Postgres or SQLite?", days=8),
+    row("needs_reply", waiting_for="Which file should I open?", days=4),
+    row("needs_reply", waiting_for="改好了。", kind="codex", days=1.5),
+    row("needs_reply", kind="antigravity", days=0.1),
+    row("running"),
+    row("exited", asleep=True),
+]
+TEXT = "Task sign-offs\nA (t-1) · awaiting master sign-off · x\nB (t-2) · awaiting master sign-off · y\n"
+
+
+class Census(unittest.TestCase):
+    def test_counts(self):
+        c = census_mod.census(ROWS, TEXT, NOW)
+        self.assertEqual(c["conversations"], 8)
+        self.assertEqual(c["waiting"], 6)
+        self.assertEqual(c["waiting_by_agent"], {"claude": 4, "codex": 1, "antigravity": 1})
+        self.assertEqual(
+            c["waiting_by_kind"],
+            {"approval": 1, "reply_question": 3, "reply_finished_turn": 1, "reply_without_detail": 1},
+        )
+        self.assertEqual(c["question_shape_estimate"], {"yes_no": 1, "names_alternatives": 1, "open": 1})
+        self.assertEqual(c["waiting_age_days"]["over_1d"], 4)
+        self.assertEqual(c["waiting_age_days"]["oldest"], 8.0)
+        self.assertEqual(c["asleep"], 1)
+        self.assertEqual(c["tasks_awaiting_master_signoff"], 2)
+
+    def test_question_rule_matches_the_app(self):
+        # src/agent.rs asks_question: trailing markdown and closing brackets do not hide the question mark.
+        self.assertTrue(census_mod.is_question("**Merge now?**"))
+        self.assertTrue(census_mod.is_question("（可以吗？）"))
+        self.assertFalse(census_mod.is_question("Done."))
+        self.assertFalse(census_mod.is_question(None))
+
+    def test_output_has_no_conversation_text(self):
+        with tempfile.TemporaryDirectory() as d:
+            sj, st = os.path.join(d, "s.json"), os.path.join(d, "s.txt")
+            with open(sj, "w") as f:
+                json.dump(ROWS, f)
+            with open(st, "w") as f:
+                f.write(TEXT)
+            out = io.StringIO()
+            with redirect_stdout(out):
+                census_mod.main(["--status-json", sj, "--status-text", st, "--now", str(NOW), "--json"])
+        printed = out.getvalue()
+        for secret in ("SECRET", "Postgres", "npm publish", "合并", "改好了"):
+            self.assertNotIn(secret, printed)
+        self.assertEqual(json.loads(printed)["waiting"], 6)
+
+
+if __name__ == "__main__":
+    unittest.main()

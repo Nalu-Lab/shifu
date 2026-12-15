@@ -1,0 +1,154 @@
+# Decision queue: answer waiting agents in one tap
+
+Eddie asked for this directly on 2026-12-14. The problem, in his words and his `shifu status`: most live
+conversations are waiting on him, some for days; several tasks await his sign-off; most of his answers are one word
+("yes", "continue", "go ahead"). What he agreed to explore: an agent that needs him asks a structured question with
+options, Shifu shows it as buttons answered in one tap on the Mac and on the phone without opening the terminal, "Not
+now" snoozes it until a time, and anything older than a day gets a gentle nudge. It must clear the backlog, not add a
+second inbox.
+
+This is a plan, not a decision. Every choice that is Eddie's is in [Open questions](#open-questions); the steps say
+which question they wait on.
+
+## What was measured
+
+One snapshot of the running Shifu, read through its CLI only (`shifu status --json` and `shifu status`, both read-only).
+No conversation content was read beyond what `shifu status` prints, and only counts are written here.
+
+```sh
+SHIFU_BIN=/Users/rico/Applications/Shifu.app/Contents/Resources/bin/shifu \
+  python3 scripts/design/decision_queue_census.py --json      # 2026-12-15 06:49 UTC
+```
+
+| Figure | Value |
+|---|---|
+| Conversations in the app | 22 (3 asleep) |
+| Waiting on Eddie (`needs_approval` or `needs_reply`) | **15**: Claude 9, Codex 3, Antigravity 3 |
+| ...of them `needs_approval` (a permission prompt on screen) | **0** |
+| ...`needs_reply` whose detail ends on a question mark (the app's own "asked" rule, `src/agent.rs` `asks_question`) | **5** |
+| ...`needs_reply`, a finished turn whose closing line is not a question | **7** |
+| ...`needs_reply` with no detail at all (all Antigravity) | **3** |
+| Shape of the 5 questions (estimate: a regex in the script, not a parser) | yes/no 3, names alternatives 1, open 1 |
+| Waits older than a day | **10 of 15**; median 1.2 days, oldest 14.1 days |
+| Age buckets | under 1 d: 5; 1-3 d: 7; 3-7 d: 1; 7 d or more: 2 |
+| Tasks "awaiting master sign-off" (the `shifu status` text) | **8** |
+
+What the snapshot says about where the cost is:
+
+1. **The backlog is prose, not menus.** Not one of the 15 waits was a permission prompt. AskUserQuestion waits cannot
+   be told apart from finished turns in `shifu status --json` (both are `needs_reply`; only `waiting_for` differs, and
+   the status does not say which hook produced it), but at most 5 could be one. The bulk is an agent that ended its
+   turn with a closing line or a yes/no question in prose. Buttons on native menus alone would answer almost none of
+   today's backlog.
+2. **Half the waits are not questions.** 7 finished turns plus 3 Antigravity waits with no detail: these need "seen,
+   carry on" or "done, let it rest", not an answer. They count as waiting in `shifu status` even after the app has
+   marked them opened, because the opened mark lives in the window's local storage (`app/src/waitingseen.ts`).
+3. **Age is the pain.** Two thirds of the waits are over a day old, and nothing reminds: the app notifies once per
+   `name|status_since` and never again (`app/src/notify.ts`).
+
+Not measured, and why:
+
+- **How often Eddie answers in one word.** That would mean reading conversation transcripts; the brief allows only
+  `shifu status`. It stays his report, not a figure.
+- **How many waits over time are AskUserQuestion, permission prompts or Codex `request_user_input`.** One snapshot
+  shows 0 approvals; a count over days needs step 1 below (a `wait_kind` in the status), after which the same script
+  gives it.
+- **Whether a key sent to Claude Code's or Codex's menus picks the intended option.** Checking it needs a real agent
+  TUI, which uses Eddie's subscription (spending), so it waits for his OK (see [How to run](#how-the-app-may-be-run)).
+
+## What exists, and what to build on
+
+| Piece | What it does today | Use in the queue |
+|---|---|---|
+| Status hooks (`src/hook.rs`, `src/launch.rs`, `src/status.rs`) | Claude: PreToolUse/PermissionRequest/Stop and others set `needs_approval` / `needs_reply`, with `waiting_for` (question text, `tool：detail`, or the closing line, 200 chars) and an `approval` key. Codex: PermissionRequest/Stop/Interrupt (no PreToolUse). Antigravity: no permission event, so never `needs_approval`. Kimi, opencode: like Claude. | The source of every queue item. **Option labels of AskUserQuestion are not captured anywhere**; Codex `request_user_input` questions are read by the app from the transcript (`app/src-tauri/src/search.rs`) and are not in `shifu status`. |
+| `shifu status --json` (`src/bridge.rs` `Row`) | name, kind, task, status, since, waiting_for, last_message, queued... | Gains `wait_kind` and a wait id (step 1). |
+| Inbox, `shifu tell --queue` (`src/inbox.rs` `InboxPump`) | The guarded way text reaches an agent: cancels if the session id or pane changed or past `expires_at`; holds on approval, exit or start; holds while scrolled back or the composer is not empty; re-checks the target and the composer before pressing Enter; confirms receipt from the transcript or the UserPromptSubmit hook. Claude and Codex with a session go through it. | **The delivery path for every button answer.** It lacks one guard: "the wait I answered is still the wait on screen" (step 2). Other kinds (Antigravity included) are pasted directly by `send()` with only the `can_tell` status check. |
+| `shifu ask` / `shifu reply` (`src/bridge.rs`, `$SHIFU_HOME/asks/`) | Ids, a question record, first answer wins (hard-linked `.reply`), and a late answer is re-queued into the asker's inbox. Agent to agent only. | **The structured question.** An agent asks the person with options through the same ids and files (step 3). |
+| Waiting for you (#422; `app/src/tasks.ts` `waitingList`, `sidebar.ts`, ⌘J) | Approvals, then questions, then finished replies; unseen first, oldest first; opened approvals and questions stay dimmed, finished replies leave once opened. Age shown per row. | **The queue itself.** Buttons go on these rows; no second list. |
+| Answer drawer, Team mode (#412; `app/src/drawer.ts`, `teambar.ts`) | Opens the conversation's real terminal; the person types. No answer command; `pty_write` checks only the PTY id. | Shows the same buttons above the terminal; typing stays the fallback. |
+| Notifications (`app/src/notify.ts`, `app/src-tauri/src/notify.rs`) | Mac only, window unfocused, once per `name|status_since`, withdrawn when handled; Dock badge counts the Waiting rows. | The nudge (step 6). |
+| Reports back (#366, #393), task record (#359), since you looked (#373) | A worker's closing message goes to whoever told it; the record reads inbox, asks and sign-offs; a per-task "new since you looked" line. | A button answer is an inbox message and a reply in `asks/`, so it shows in the record with no new store. |
+| Sign-off (`src/sign.rs`) | Conversations sign; `--master` needs macOS owner authentication and is refused from any Shifu pane ("typed by you in a terminal of your own"). Shown only in `shifu status` text. | Listed in the queue read-only at most; signing from a button contradicts the documented design (question 5). |
+| Remote (`app/remote/main.ts`, `remote/src/network.rs`, `server.rs`) | Noise end-to-end encrypted; the phone lists conversations with status every 3 s and sends `paste` (bracketed paste + Enter) or raw `input` keys into a tmux attach. It ignores `waiting_for`. No push (docs/REMOTE.md: first version has no push). | A new `answer` operation behind a capability flag, handled by the same backend call as the Mac button (step 7). |
+
+### What can be answered by button safely, per agent
+
+| Wait | Claude Code | Codex | Antigravity | How the answer would reach the agent |
+|---|---|---|---|---|
+| Finished turn, question in prose (`needs_reply` after Stop) | Yes | Yes | Not through the inbox today: `send()` pastes with only a status check | A new prompt through the inbox, with the wait-id guard of step 2. This is the bulk of the backlog. |
+| Structured question asked through Shifu (step 3) | Yes | Yes | After Antigravity goes through the inbox, or with the guard added to `send()` | The answer is a reply to the ask id; the inbox delivers it as a prompt once the agent has ended its turn. |
+| AskUserQuestion menu | **No, today.** Shifu does not store the options, and no local path presses menu keys. | (Codex `request_user_input`: same) | No such tool | Two possible ways, both open (step 9): a guarded key into the menu, unverified; or a PreToolUse hook answering through `updatedInput.answers`, which only works while the hook is still running, i.e. not hours later, and blocks the terminal while it waits. |
+| Permission prompt (`needs_approval`) | **No, today.** Same reasons. A PermissionRequest hook can return allow/deny, but only while it runs (600 s default hook timeout). | Codex approvals: same | No permission event | As above. The phone can already press keys into it (`input`, documented in docs/REMOTE.md), with only an "is it exited" guard: that path is not the one to copy. |
+| Awaiting master sign-off | No: needs owner authentication outside Shifu panes by design | | | Question 5. |
+
+The one rule all paths keep: **an answer is delivered only if the wait it answers is still the wait on screen**
+(same agent, session id, pane, status and `status_since`, and for a structured question the same ask id). Anything
+else is cancelled and the item comes back to the queue, never typed into whatever is there now.
+
+## The plan, ranked
+
+Smallest useful first. Each step is one pull request, built and tested headless under `scripts/dev/isolated-test.sh`;
+each later step builds on the earlier ones unless it says otherwise. Gains are estimates from the snapshot above,
+not measurements of the change.
+
+| # | Change | Gain (estimate unless stated) | What could break | How the Builder proves it | Waits on |
+|---|---|---|---|---|---|
+| 1 | **Wait identity in the status.** `shifu status --json` rows and the app's agent view carry `wait_kind` (`approval`, `question_tool`, `turn_question`, `turn_done`, `none`) and `wait_id` (a hash of agent, session id, status and `status_since`, as `waitingseen.ts` keys already do). The hook records which event set the wait. Census script reports `wait_kind` counts. | Makes every later step safe and measurable; turns "at most 5 AskUserQuestion" into a count. No visible change. | JSON consumers that reject unknown fields (the phone's `Agent` type ignores extras). | Rust: `hook.rs` tests per event and agent set the kind; `bridge.rs` JSON test. Census test reads the new field. | Nothing |
+| 2 | **A guarded one-tap reply on Waiting rows (Mac).** Finished-turn and prose-question rows get a short row of reply buttons and "Open"; a tap queues the text through the inbox with a new `expect_wait` field, and `InboxPump` cancels (item back on the list, unseen) if the agent's `wait_id` is no longer that one. Antigravity and other directly pasted kinds get the same check in `send()`, or no buttons (question 2). | Answers the 7 finished turns and 5 prose questions of the snapshot without opening a terminal, if the button texts fit. | Answering the wrong wait if the guard is wrong; a button pressed by accident (one tap is the point). | Rust: inbox test that a queued answer is cancelled when `status_since` or the session changes, delivered when not; vitest for which rows get buttons; Playwright scene in `app/tests` (team-bar or a new file added to CI's list) that a tap calls the backend with the wait id. | Q1 (which texts) and Q2 |
+| 3 | **Structured questions to the person.** `shifu ask --you [--option TEXT]... QUESTION` (or a separate verb, question 3): records the question with options in `asks/` like any ask, prints the id, does not block, and the agent ends its turn. The status row carries `ask: {id, question, options}`. The SessionStart note (`talk_note`) tells agents to ask closed questions this way. Answer: `shifu reply <id> <option or text>`; first answer wins; delivered through the inbox as `Answer to <id>: <text>` with the step-2 guard. | Turns prose yes/no questions (3 of 5 in the snapshot) into real options, for Claude, Codex and Kimi alike, through the existing ask files, record and late-answer path. | Agents asking through Shifu where a terminal menu would have been clearer; notes in `talk_note` cost context tokens in every conversation. | Rust: ask/reply tests for `--you` (record, first answer wins, late answer re-queued, guard on a changed wait); `shifu record` shows asked and answered. | Q3 |
+| 4 | **Buttons for structured questions** on Waiting rows and above the Answer drawer: one per option, a free-text field, "Open". Uses step 3's reply; nothing new is stored. | One tap for every structured question on the Mac. | Long option labels; many options (cap at the AskUserQuestion limit of 4 plus "Other"). | vitest for rendering and the call; Playwright scene answering from the row and from the drawer; a stale answer comes back to the list. | Step 3 |
+| 5 | **"Not now" until a time.** A snooze per `wait_id` kept in the Shifu home (not local storage, so the phone and the CLI see it); a snoozed item leaves the Waiting list, the badge and `shifu jump` until its time, then returns unseen. `shifu status` shows it as snoozed. A new wait on the same agent ends the snooze. | The list shows only what Eddie can act on now; that matters most for the 10 waits over a day old. | A snoozed item forgotten for good; two snooze stores drifting (local storage vs home). | Rust: snooze record, expiry, cleared by a new wait; vitest: list and badge omit snoozed rows until the fake clock passes; Playwright: "Not now" then time passes. | Q4 (which times) |
+| 6 | **A gentle nudge.** One notification for waits older than a threshold, per wait at most once per period, or a single daily summary ("4 waits over a day"), with a click to the oldest. Respects snoozes. | Brings back the 10 waits over a day old without a new inbox. | Noise; it changes the tested "once per `name|status_since`" rule in `notify.test.ts`. | `notify.test.ts` with a fake clock: one nudge per period, none for snoozed or answered waits, the existing first notice unchanged. | Q6 (timing, form) |
+| 7 | **The queue on the phone.** The phone list shows `waiting_for`, the reply buttons of step 2 and the options of step 4, and "Not now". A new `answer {wait_id, text \| ask_id, option}` operation behind a capability flag (as `session_create` is) calls the same backend function as the Mac; no keys are sent. | Answers from the phone without opening the terminal, which is where Eddie often is. | Protocol compatibility with older hosts (the capability flag covers it); relay frame size (the list is already split). | `remote/src/network.rs` tests for the operation and the guard; `app/src/remotecontrol.test.ts`. The remote Rust tests are not in CI today: the Builder runs `cargo test --manifest-path remote/Cargo.toml` and says so. | Steps 2-5 |
+| 8 | **Push to the phone.** Service worker, a push subscription per paired device, sent by the host or the relay with no content in the payload (to keep end-to-end encryption). iPhone needs the page on the Home Screen, Safari 16.4+, untested today. | Nudges reach Eddie away from the Mac. | Keys for push, a new relay duty, iOS behaviour untested. | Headless: subscription and payload tests; on a real phone only with Eddie. | Q7; touches credentials (push keys), so Eddie's word each time |
+| 9 | **Native menus by button** (AskUserQuestion, permission prompts, Codex approvals). First, read-only: store AskUserQuestion options from the hook's `tool_input` and show them with "Open to answer". Answering them waits for a choice between (a) a guarded menu key (same wait id, and the pane's text shows the expected menu at the expected number) and (b) a PreToolUse/PermissionRequest hook that waits a short while for a button answer before the terminal shows the menu. | Small in today's snapshot (0 approvals, at most 5 tool questions); larger if agents ask more through menus. | (a) a key landing in the wrong place, the riskiest kind of failure here; (b) the terminal menu hidden while the hook waits (not documented). | (a) and (b) both need a real agent TUI to verify, which needs Eddie's OK (spending); read-only display is tested with hook fixtures. | Q8, and Eddie's OK to run real agents |
+
+Rows that touch documented behaviour, and who decides:
+
+- Step 6 changes the notification rule `notify.test.ts` pins (one notice per wait). Eddie decides the timing (Q6).
+- Step 7 adds a second way to answer from the phone beside the documented "press keys" (docs/REMOTE.md); the old
+  way stays.
+- Step 8 contradicts docs/REMOTE.md ("first version has no push"). Eddie decides (Q7).
+- Signing from the queue contradicts `src/sign.rs` (master sign-off is typed by Eddie in his own terminal, refused from
+  Shifu panes, owner-authenticated). No step does it; Q5 asks whether sign-off joins the queue at all.
+
+## How the app may be run
+
+- Builders and the census use CLIs, unit tests and headless pages only: `scripts/dev/isolated-test.sh` for every
+  test, Playwright scenes against the mocked backend in `app/tests`, never the running Shifu, its relay or `~/.shifu`.
+  The census reads the live `shifu status` and nothing else; it writes nothing.
+- Anything that opens a window, runs the packaged app, pairs a phone, or starts a real Claude Code or Codex TUI
+  (which spends Eddie's subscription) needs Eddie's OK through the Lead. Step 9 (a) and (b) and step 8 on a real
+  phone cannot be verified without that.
+
+## Found on the way (not part of this plan)
+
+- `shifu sign help` records a sign-off with the summary "help" instead of printing usage: only `-h` and `--help` are
+  treated as help (`src/main.rs`, `src/sign.rs`). Seen happening while writing this plan; the history is append-only
+  with no undo. Easy workaround, so P2 by CONTRIBUTING.md section 6; to be filed by the Lead.
+- The remote gateway's `remote_keys` sends keys into a pane with only an "is it exited" check (`remote/src/server.rs`).
+  From reading code: P3.
+- The remote Rust crates' tests are not run in CI (`.github/workflows/checks.yml` runs only the root `cargo test`), and
+  docs/REMOTE.md names `remote/tests/acceptance.cjs`, which does not exist. P3.
+
+## Open questions
+
+Each is Eddie's. The steps that wait on one are named.
+
+1. **Which answers may be one tap**, without a second confirmation: "Yes, go ahead", "Continue", "Not now"? Is a
+   "No" or "Stop" one tap too? (Step 2.)
+2. **Agents outside the inbox** (Antigravity and other kinds that are pasted directly): add the wait guard to their
+   path so they get buttons, or leave them without buttons? (Step 2.)
+3. **How agents ask:** should agents be told to ask the person closed questions through Shifu (`shifu ask --you`)
+   rather than in prose or the terminal menu, and for every agent or only Claude Code at first? (Step 3.)
+4. **Snooze times** offered by "Not now" (for example 1 hour, this evening, tomorrow morning), and whether a snooze
+   ends when the agent changes state. (Step 5.)
+5. **Does sign-off join the queue?** Read-only (listed, signing stays in his own terminal), or not at all. Signing
+   from a button would change the master sign-off design. (Step 5, list only.)
+6. **The nudge:** after how long (a day?), how often, one per wait or a single daily summary, and at what hour.
+   (Step 6.)
+7. **Phone push:** wanted at all? It needs push keys (credentials) and a new relay duty. (Step 8.)
+8. **Native menus:** should Shifu ever answer AskUserQuestion and permission prompts by button, and if so by a menu
+   key or by a hook that waits? Either way it needs his OK to test against real agents. (Step 9.)
+9. **"Done, let it rest"** for finished turns that ask nothing (7 + 3 in the snapshot): should it end the wait for
+   `shifu status` too (the agent goes idle in Shifu's eyes), or only hide it in the app as today?
