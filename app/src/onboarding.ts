@@ -307,6 +307,9 @@ export function showGuide(createTasks: CreateTasks, saveMode: SaveMode): void {
       const result = await projectsScan(protectedToo);
       // A search of the guarded places checks the folders the CLIs recorded there.
       found = mergeProjects(found, result.projects, protectedToo);
+      // A ticked folder the check found gone is no longer listed, so it is no longer ticked either.
+      const listed = new Set(found.map((p) => p.path));
+      for (const path of [...ticked]) if (!listed.has(path)) ticked.delete(path);
       protectedLeft = result.protected_left;
       // The latest scan's: a search of the guarded folders looks through the usual ones again, as a whole.
       partial = result.partial;

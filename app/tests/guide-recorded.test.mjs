@@ -127,3 +127,27 @@ it.skipIf(!connector)("ticks a Desktop workspace when the CLIs' record is all th
     } finally { await page.close(); }
   } finally { await browser.close(); await server.close(); }
 }, 30000);
+
+it.skipIf(!connector)("unticks a recorded folder the search found gone, so Start does not count it", async () => {
+  const browser = await createRequire(import.meta.url)(connector).connect();
+  const server = await appServer();
+  try {
+    await server.listen();
+    const page = await start(browser, server, {
+      open: { projects: [docs, code], protected_left: ["Documents"], partial: false },
+      guarded: { projects: [code], protected_left: [], partial: false },
+    });
+    try {
+      const guide = page.locator(".welcome-guide");
+      await guide.waitFor({ timeout: 5000 });
+      await expect.poll(() => rows(guide), { timeout: 5000 }).toHaveLength(2);
+      // The person ticks only the recorded Documents folder.
+      await guide.locator(".guide-project", { hasText: "tool" }).locator("input").uncheck();
+      await guide.locator(".guide-project", { hasText: "old-site" }).locator("input").check();
+      await guide.getByRole("button", { name: "Search Documents" }).click();
+      await expect.poll(() => rows(guide), { timeout: 5000 }).toEqual([{ name: "tool", ticked: false, mark: null }]);
+      expect(await guide.getByRole("button", { name: "Start" }).isEnabled()).toBe(false);
+      expect(await guide.locator(".guide-why").textContent()).toBe("Tick a project first");
+    } finally { await page.close(); }
+  } finally { await browser.close(); await server.close(); }
+}, 30000);

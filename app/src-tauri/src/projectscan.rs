@@ -70,6 +70,10 @@ pub struct FoundProject {
     /// Listed as the CLI recorded it, not looked at: it is in a place macOS guards and the guide has no tap for it.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub unverified: bool,
+    /// The folder's real path (symlinks followed, the file system's own case), for telling two listings of one
+    /// folder apart; none for an `unverified` one, which is not looked at.
+    #[serde(skip)]
+    pub real: Option<PathBuf>,
 }
 
 #[derive(Serialize, Debug, Default)]
@@ -149,6 +153,7 @@ pub fn scan_roots(roots: &[PathBuf], deadline: Instant) -> (Vec<FoundProject>, b
                 modified,
                 from: None,
                 unverified: false,
+                real: None,
             });
             continue;
         }
@@ -193,10 +198,10 @@ pub fn scan(home: &Path, protected: bool, budget: Duration) -> ScanResult {
     let deadline = Instant::now() + budget;
     // The CLIs' records first: a few small files, and the likeliest answer. They get at most half the time box, so
     // a huge record leaves the usual places their turn.
-    let known = known_folders(home, protected, Instant::now() + budget / 2);
+    let (known, records_cut) = known_folders(home, protected, Instant::now() + budget / 2);
     let (roots, protected_left) = roots_in(home, protected);
     let (scanned, partial) = scan_roots(&roots, deadline);
-    ScanResult { projects: merge_known(scanned, known), protected_left, partial }
+    ScanResult { projects: merge_known(scanned, known), protected_left, partial: partial || records_cut }
 }
 
 /// A folder a CLI's record names, and when that CLI last used it (0 when the record has no time).
@@ -375,11 +380,68 @@ fn not_a_workspace(home: &Path, path: &Path) -> bool {
     })
 }
 
-/// The folders the CLIs' records name, each once, the most recently used first, at most `MAX_KNOWN`. A folder outside
-/// the guarded places is listed only if it is still a folder; one inside them is listed as recorded (`unverified`)
-/// without being looked at, unless `protected` (the person tapped to have those places looked through): then it is
-/// checked, left out when it is gone, and still listed as recorded when macOS said no.
-pub fn known_folders(home: &Path, protected: bool, deadline: Instant) -> Vec<FoundProject> {
+/// Where a recorded path outside the guarded places really leads.
+#[derive(Debug, PartialEq)]
+enum Lead {
+    /// Its real path, every symlink on the way followed.
+    Real(PathBuf),
+    /// Into a guarded place (through a symlink): it is not looked at further.
+    Guarded,
+    /// Nowhere: a part of it is gone, or the links loop.
+    Gone,
+}
+
+/// Follows `path` one part at a time from the root, reading each symlink on the way (`symlink_metadata` and
+/// `read_link` never enter the folder a link names), and stops before looking at anything inside a guarded place,
+/// so a link such as `~/Alias -> ~/Desktop` cannot make macOS ask.
+fn lead(home: &Path, path: &Path) -> Lead {
+    let mut pending: Vec<std::ffi::OsString> = Vec::new();
+    let push = |pending: &mut Vec<std::ffi::OsString>, p: &Path| {
+        for c in p.components().rev() {
+            match c {
+                Component::Normal(n) => pending.push(n.to_os_string()),
+                Component::ParentDir => pending.push("..".into()),
+                _ => {}
+            }
+        }
+    };
+    push(&mut pending, path);
+    let mut at = PathBuf::from("/");
+    let mut hops = 0;
+    while let Some(name) = pending.pop() {
+        if name == ".." {
+            at.pop();
+            continue;
+        }
+        let next = at.join(&name);
+        if guarded(home, &next) {
+            return Lead::Guarded;
+        }
+        match fs::symlink_metadata(look(&next)) {
+            Ok(m) if m.file_type().is_symlink() => {
+                hops += 1;
+                let Ok(target) = fs::read_link(&next) else { return Lead::Gone };
+                if hops > 40 {
+                    return Lead::Gone;
+                }
+                if target.is_absolute() {
+                    at = PathBuf::from("/");
+                }
+                push(&mut pending, &target);
+            }
+            Ok(_) => at = next,
+            Err(_) => return Lead::Gone,
+        }
+    }
+    Lead::Real(at)
+}
+
+/// The folders the CLIs' records name, each once, the most recently used first, at most `MAX_KNOWN`, and whether the
+/// time ran out first. A folder outside the guarded places is listed only if it is still a folder; one inside them
+/// (also through a symlink) is listed as recorded (`unverified`) without being looked at, unless `protected` (the
+/// person tapped to have those places looked through): then it is checked, left out when it is gone, and still
+/// listed as recorded when macOS said no.
+pub fn known_folders(home: &Path, protected: bool, deadline: Instant) -> (Vec<FoundProject>, bool) {
     let mut all: HashMap<String, Known> = HashMap::new();
     for k in claude_known(home, deadline).into_iter().chain(codex_known(home, deadline)) {
         let path = k.path.trim_end_matches('/').to_string();
@@ -394,60 +456,75 @@ pub fn known_folders(home: &Path, protected: bool, deadline: Instant) -> Vec<Fou
             }
         }
     }
+    let mut cut = Instant::now() >= deadline;
+    // The recently used first, so a time-out leaves the likeliest ones looked at.
     let mut known: Vec<Known> = all.into_values().collect();
     known.sort_by(|a, b| b.used.cmp(&a.used).then_with(|| a.path.cmp(&b.path)));
     let mut out = Vec::new();
     for k in known {
-        if out.len() >= MAX_KNOWN {
+        if Instant::now() >= deadline {
+            cut = true;
             break;
         }
         let path = Path::new(&k.path);
         let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-        let unverified = if guarded(home, path) {
+        // Only Desktop, Documents and Downloads named as such are looked at after the tap; not another volume, and not
+        // a place reached through a link, which the tap did not name.
+        let tapped = protected && guarded(home, path) && !path.starts_with("/Volumes");
+        let place = if guarded(home, path) { Lead::Guarded } else { lead(home, path) };
+        let (unverified, real) = match place {
+            Lead::Gone => continue,
+            Lead::Real(real) => match fs::symlink_metadata(look(&real)) {
+                Ok(m) if m.is_dir() => (false, Some(real)),
+                _ => continue,
+            },
             // Never looked at without the tap; with it, a gone folder is dropped and a refused one stays as recorded.
-            if !protected || path.starts_with("/Volumes") {
-                true
-            } else {
-                match fs::metadata(look(path)) {
-                    Ok(m) if m.is_dir() => false,
-                    Ok(_) => continue,
-                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
-                    Err(_) => true,
-                }
+            Lead::Guarded if !tapped => (true, None),
+            Lead::Guarded => match fs::metadata(look(path)) {
+                Ok(m) if m.is_dir() => (false, fs::canonicalize(path).ok()),
+                Ok(_) => continue,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(_) => (true, None),
+            },
+        };
+        let (git, modified) = match &real {
+            Some(real) if !unverified => {
+                let git = look(&real.join(".git")).exists();
+                (git, if k.used > 0 { k.used } else { mtime(real) })
             }
-        } else if look(path).is_dir() {
-            false
-        } else {
-            continue;
+            _ => (false, k.used),
         };
-        let (git, modified) = if unverified {
-            (false, k.used)
-        } else {
-            let git = look(&path.join(".git")).exists();
-            (git, if k.used > 0 { k.used } else { mtime(path) })
-        };
-        out.push(FoundProject { path: k.path.clone(), name, git, modified, from: Some(k.from), unverified });
+        out.push(FoundProject { path: k.path.clone(), name, git, modified, from: Some(k.from), unverified, real });
     }
-    out
+    // The limit goes by the times shown, the folder's own for a record with none.
+    out.sort_by(|a, b| b.modified.cmp(&a.modified).then_with(|| a.path.cmp(&b.path)));
+    out.truncate(MAX_KNOWN);
+    (out, cut)
 }
 
-/// The scan's projects joined with the CLIs' folders: a folder found by both is listed once (the scan's, with the
-/// later of the two times); a recorded folder inside a listed project is left out, as the scan does not look inside
-/// one either. Newest first.
+/// The scan's projects joined with the CLIs' folders: a folder found by both (by its real path, so `~/code/x` and
+/// `~/Code/x` on a case-insensitive disk are one) is listed once, the scan's, with the later of the two times; a
+/// recorded folder inside a listed project is left out, as the scan does not look inside one either. Newest first.
 pub fn merge_known(mut scanned: Vec<FoundProject>, known: Vec<FoundProject>) -> Vec<FoundProject> {
+    // The scan has looked at these already, so finding their real paths asks nothing new.
+    for p in &mut scanned {
+        p.real = fs::canonicalize(look(Path::new(&p.path))).ok();
+    }
+    let key = |p: &FoundProject| p.real.clone().unwrap_or_else(|| PathBuf::from(&p.path));
     let mut extra: Vec<FoundProject> = Vec::new();
     for k in known {
-        if let Some(same) = scanned.iter_mut().find(|p| p.path == k.path) {
+        let kk = key(&k);
+        if let Some(same) = scanned.iter_mut().chain(extra.iter_mut()).find(|p| p.path == k.path || key(p) == kk) {
             same.modified = same.modified.max(k.modified);
-            same.from = k.from;
+            same.from = same.from.or(k.from);
             continue;
         }
         extra.push(k);
     }
-    let listed: Vec<PathBuf> = scanned.iter().chain(&extra).map(|p| PathBuf::from(&p.path)).collect();
+    let listed: Vec<PathBuf> = scanned.iter().chain(&extra).map(key).collect();
     extra.retain(|k| {
-        let kp = Path::new(&k.path);
-        !listed.iter().any(|l| l.as_path() != kp && kp.starts_with(l))
+        let kp = key(k);
+        !listed.iter().any(|l| *l != kp && kp.starts_with(l))
     });
     scanned.extend(extra);
     scanned.sort_by(|a, b| b.modified.cmp(&a.modified).then_with(|| a.path.cmp(&b.path)));
@@ -725,9 +802,68 @@ mod tests {
         let h = home.to_string_lossy().into_owned();
         fs::create_dir_all(home.join("w")).unwrap();
         write(&home.join(".codex/sessions/2026/12/15/r.jsonl"), &format!("{{\"payload\":{{\"cwd\":\"{h}/w\"}}}}\n"));
-        assert!(known_folders(&home, false, Instant::now()).is_empty());
+        assert_eq!(known_folders(&home, false, Instant::now()), (Vec::new(), true));
         let r = scan(&home, false, Duration::ZERO);
-        assert!(r.projects.is_empty());
+        assert!(r.projects.is_empty() && r.partial);
+        fs::remove_dir_all(&home).unwrap();
+    }
+
+    #[test]
+    fn a_link_into_a_guarded_place_is_not_followed_into_it() {
+        let home = fresh("alias");
+        let h = home.to_string_lossy().into_owned();
+        fs::create_dir_all(home.join("Desktop/Repo/.git")).unwrap();
+        std::os::unix::fs::symlink(home.join("Desktop"), home.join("Alias")).unwrap();
+        // A link that stays outside is followed: listed as found.
+        fs::create_dir_all(home.join("real/tool")).unwrap();
+        std::os::unix::fs::symlink("real", home.join("short")).unwrap();
+        let text = format!("[projects.\"{h}/Alias/Repo\"]\n[projects.\"{h}/short/tool\"]\n");
+        write(&home.join(".codex/config.toml"), &text);
+        let _ = looked_since_reset();
+        let (found, _) = known_folders(&home, false, Instant::now() + Duration::from_secs(5));
+        let inside: Vec<_> = looked_since_reset().into_iter().filter(|p| p.starts_with(home.join("Desktop"))).collect();
+        assert!(inside.is_empty(), "looked inside Desktop: {inside:?}");
+        let mut got = known_paths(&found);
+        got.sort();
+        let (alias, short) = (format!("{h}/Alias/Repo"), format!("{h}/short/tool"));
+        assert_eq!(got, [(alias.as_str(), Some("codex"), true), (short.as_str(), Some("codex"), false)]);
+        // The tap names Desktop, not the link: it stays as recorded.
+        let (found, _) = known_folders(&home, true, Instant::now() + Duration::from_secs(5));
+        assert!(found.iter().any(|p| p.path == alias && p.unverified));
+        fs::remove_dir_all(&home).unwrap();
+    }
+
+    #[test]
+    fn one_folder_named_two_ways_is_listed_once() {
+        let home = fresh("case");
+        let h = home.to_string_lossy().into_owned();
+        fs::create_dir_all(home.join("Code/Proj/.git")).unwrap();
+        // A link to a scanned project is the same project too.
+        std::os::unix::fs::symlink(home.join("Code/Proj"), home.join("ProjLink")).unwrap();
+        write(&home.join(".claude.json"), &serde_json::json!({ "projects": { format!("{h}/Code/Proj"): {}, format!("{h}/ProjLink"): {} } }).to_string());
+        let r = scan(&home, false, Duration::from_secs(5));
+        assert_eq!(r.projects.len(), 1, "{:?}", r.projects);
+        assert_eq!(r.projects[0].from, Some("claude"));
+        fs::remove_dir_all(&home).unwrap();
+    }
+
+    #[test]
+    fn the_limit_keeps_the_newest_by_the_time_shown() {
+        let home = fresh("limit");
+        let h = home.to_string_lossy().into_owned();
+        let mut text = String::new();
+        for n in 0..=MAX_KNOWN {
+            let dir = home.join(format!("w/p{n:02}"));
+            fs::create_dir_all(&dir).unwrap();
+            set_time(&dir, 1_000 + n as u64);
+            text += &format!("[projects.\"{h}/w/p{n:02}\"]\n");
+        }
+        write(&home.join(".codex/config.toml"), &text);
+        let (found, cut) = known_folders(&home, false, Instant::now() + Duration::from_secs(5));
+        assert!(!cut);
+        assert_eq!(found.len(), MAX_KNOWN);
+        assert_eq!(found[0].name, format!("p{MAX_KNOWN:02}"));
+        assert!(!found.iter().any(|p| p.name == "p00"));
         fs::remove_dir_all(&home).unwrap();
     }
 
