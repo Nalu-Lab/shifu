@@ -64,6 +64,15 @@ class Census(unittest.TestCase):
         self.assertEqual(census_mod.awaiting_master(rows), 1)
         self.assertEqual(census_mod.awaiting_master("Task sign-offs\nShip (v2) · review · x (t-1) · awaiting master sign-off · y\n"), 1)
 
+    def test_a_row_that_could_be_read_two_ways_is_not_guessed(self):
+        read = census_mod.signoffs("Task sign-offs\nShip (draft) · signed off · p1 (t-1) · awaiting master sign-off · y\n")
+        self.assertEqual((read["awaiting"], read["ambiguous_rows"]), (0, 1))
+
+    def test_unreadable_signoffs_are_not_complete(self):
+        read = census_mod.signoffs("Task sign-offs\nA (t-1) · awaiting master sign-off · x\nSign-offs unavailable for task t-2: bad\n")
+        self.assertEqual((read["awaiting"], read["complete"]), (1, False))
+        self.assertFalse(census_mod.signoffs("Sign-offs unavailable: denied\n")["complete"])
+
     def test_only_rows_under_the_signoff_heading(self):
         text = "Needs reply (1)\n  Waiting on: Note (draft) · awaiting master sign-off · x\n\n任务签字\n甲 (t-3) · 等待师傅签字 · z\n"
         self.assertEqual(census_mod.awaiting_master(text), 1)

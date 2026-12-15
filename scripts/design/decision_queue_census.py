@@ -52,16 +52,31 @@ AWAITING_MASTER = ("awaiting master sign-off", "等待师傅签字")
 _TERMINAL_HEADER = ("In the terminal workbench", "终端工作台里的对话")
 
 
-def awaiting_master(text: str) -> int:
-    count, inside = 0, False
+# src/sign.rs and src/bridge.rs: a history that could not be read, or a terminal workbench that could not be listed.
+_UNREADABLE = ("Sign-offs unavailable", "签字不可读", "could not be listed this time", "这次没列出来")
+
+
+def signoffs(text: str) -> dict:
+    """Pending master sign-offs in one section of the text. A row with more than one id-and-state match (a title or
+    summary that looks like a row) is reported as ambiguous instead of guessed; an unreadable history makes the count
+    a lower bound."""
+    count, ambiguous, inside = 0, 0, False
     for line in text.splitlines():
         if line.strip() in _SIGNOFF_HEADING:
             inside = True
         elif not line.strip():
             inside = False
-        elif inside and (m := _SIGNOFF_ROW.search(line)) and m["state"] in AWAITING_MASTER:
-            count += 1
-    return count
+        elif inside:
+            states = [m["state"] for m in _SIGNOFF_ROW.finditer(line)]
+            if len(states) > 1:
+                ambiguous += 1
+            elif states and states[0] in AWAITING_MASTER:
+                count += 1
+    return {"awaiting": count, "ambiguous_rows": ambiguous, "complete": not any(u in text for u in _UNREADABLE)}
+
+
+def awaiting_master(text: str) -> int:
+    return signoffs(text)["awaiting"]
 
 
 def split_sections(text: str) -> tuple[str, str]:
@@ -128,6 +143,7 @@ def census(rows: list[dict], text: str, now: float) -> dict:
         },
         "asleep": sum(1 for r in rows if r.get("asleep")),
         "tasks_awaiting_master_signoff": awaiting_master(app_text),
+        "signoff_read": {"app": signoffs(app_text), "terminal_workbench": signoffs(terminal_text)},
         "terminal_workbench_tasks_awaiting_master_signoff": awaiting_master(terminal_text),
     }
 
