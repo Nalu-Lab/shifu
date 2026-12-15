@@ -41,13 +41,25 @@ _CHOICE = re.compile(r"(还是|或者|\bor\b|(^|\s)[1-9][.)、]|\b[A-C][.)]\s)",
 
 
 # A sign-off row of `shifu status` (src/sign.rs): "<task> (<task id>) · <state> · <what was checked>". The state is
-# the second field, in English or Chinese; nothing else on the page is counted.
-_SIGNOFF_ROW = re.compile(r"^.* \([^()\s]+\) · (?P<state>[^·]+?) · ")
+# the second field, in English or Chinese; the summary after it is free text and may hold "(x) · y · " itself, so the
+# first task-id-and-state boundary wins. Nothing else on the page is counted.
+_SIGNOFF_ROW = re.compile(r"^.*? \([^()\s]+\) · (?P<state>[^·]+?) · ")
 AWAITING_MASTER = ("awaiting master sign-off", "等待师傅签字")
+# src/bridge.rs status_sections: the terminal workbench's conversations and sign-offs follow this header. The census
+# counts the app's conversations (`shifu status --json`), so sign-offs are split at it and reported apart.
+_TERMINAL_HEADER = ("In the terminal workbench", "终端工作台里的对话")
 
 
 def awaiting_master(text: str) -> int:
     return sum(1 for line in text.splitlines() if (m := _SIGNOFF_ROW.match(line)) and m["state"] in AWAITING_MASTER)
+
+
+def split_sections(text: str) -> tuple[str, str]:
+    lines = text.splitlines(keepends=True)
+    for i, line in enumerate(lines):
+        if line.startswith(_TERMINAL_HEADER):
+            return "".join(lines[:i]), "".join(lines[i:])
+    return text, ""
 
 
 def is_question(text: str | None) -> bool:
@@ -90,6 +102,7 @@ def census(rows: list[dict], text: str, now: float) -> dict:
         else:
             kind = "reply_finished_turn"
         kinds[kind] += 1
+    app_text, terminal_text = split_sections(text)
     return {
         "conversations": len(rows),
         "waiting": len(waiting),
@@ -104,7 +117,8 @@ def census(rows: list[dict], text: str, now: float) -> dict:
             "over_1d": sum(a >= 1 for a in ages),
         },
         "asleep": sum(1 for r in rows if r.get("asleep")),
-        "tasks_awaiting_master_signoff": awaiting_master(text),
+        "tasks_awaiting_master_signoff": awaiting_master(app_text),
+        "terminal_workbench_tasks_awaiting_master_signoff": awaiting_master(terminal_text),
     }
 
 

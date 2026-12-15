@@ -59,6 +59,19 @@ class Census(unittest.TestCase):
         )
         self.assertEqual(census_mod.awaiting_master(text), 2)
 
+    def test_summary_with_its_own_brackets_and_dots(self):
+        self.assertEqual(census_mod.awaiting_master("A (t-1) · awaiting master sign-off · Verified API (v2) · works · d\n"), 1)
+
+    def test_terminal_workbench_signoffs_are_counted_apart(self):
+        text = (
+            "Task sign-offs\nA (t-1) · awaiting master sign-off · x\n\n"
+            "In the terminal workbench (started with shifu new; run shifu to open it):\n"
+            "Task sign-offs\nB (t-2) · awaiting master sign-off · y\nC (t-3) · 等待师傅签字 · z\n"
+        )
+        c = census_mod.census([], text, NOW)
+        self.assertEqual(c["tasks_awaiting_master_signoff"], 1)
+        self.assertEqual(c["terminal_workbench_tasks_awaiting_master_signoff"], 2)
+
     def test_median_of_an_even_sample(self):
         rows = [row("needs_reply", days=1), row("needs_reply", days=3)]
         self.assertEqual(census_mod.census(rows, "", NOW)["waiting_age_days"]["median"], 2.0)
