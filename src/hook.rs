@@ -38,6 +38,8 @@ pub struct HookInput {
     pub tool_input: Option<String>,
     /// The tool call's own id (`tool_use_id`), when the hook gives one: two calls with the same input differ by it.
     pub call_id: Option<String>,
+    /// The turn's own id (Codex's `turn_id`): two turns that end on the same words differ by it.
+    pub turn_id: Option<String>,
 }
 
 pub fn parse_input(raw: &str) -> HookInput {
@@ -60,6 +62,7 @@ pub fn parse_input(raw: &str) -> HookInput {
         // Antigravity sends the call as `toolCall`, its arguments inside.
         tool_input: v.get("tool_input").or_else(|| v.get("toolCall")).filter(|input| !input.is_null()).map(Value::to_string),
         call_id: field("tool_use_id").filter(|id| !id.is_empty()),
+        turn_id: field("turn_id").filter(|id| !id.is_empty()),
     }
 }
 
@@ -324,7 +327,8 @@ fn prompt(next: &Agent, event: &str, input: &HookInput) -> Prompt {
         Status::NeedsReply if event == "Stop" && own => {
             let asks = next.waiting_for.as_deref().is_some_and(ends_on_question);
             let kind = if asks { WaitKind::TurnQuestion } else { WaitKind::TurnDone };
-            Prompt::New(kind, fingerprint(input.last_message.as_deref().unwrap_or_default()), None)
+            let turn = input.turn_id.as_deref().unwrap_or_default().replace('\u{1f}', " ");
+            Prompt::New(kind, fingerprint(&format!("{turn}\u{1f}{}", input.last_message.as_deref().unwrap_or_default())), None)
         }
         Status::NeedsReply if matches!(event, "StopFailure" | "Interrupt") && own => Prompt::TurnEndAgain,
         _ => Prompt::Nothing,
@@ -349,7 +353,7 @@ fn wait_after(before: &Agent, next: &Agent, event: &str, input: &HookInput) -> c
     // Another conversation in the pane: another session id, or a start that says it is new even without one.
     let new_session = !input.from_sub_agent
         && (matches!((&before.session_id, &input.session_id), (Some(was), Some(now)) if was != now)
-            || (event == "SessionStart" && matches!(input.source.as_deref(), Some("new" | "clear"))));
+            || (event == "SessionStart" && matches!(input.source.as_deref(), Some("new" | "clear" | "fork"))));
     let still = before.status.is_waiting() && !new_session;
     let current = record.current.as_ref().filter(|_| still);
     // Waiting since before ids were recorded: it has none, and the same prompt reported again gets none either.
@@ -359,7 +363,12 @@ fn wait_after(before: &Agent, next: &Agent, event: &str, input: &HookInput) -> c
         // The same prompt: same kind and content, and the same call where both events name theirs (Claude's
         // PermissionRequest may not repeat the id its PreToolUse had).
         Prompt::New(kind, key, call) => match current {
-            Some(wait) if wait.kind == kind && wait.key == key && (wait.call.is_none() || call.is_none() || wait.call == call) => record.clone(),
+            Some(wait) if wait.kind == kind && wait.key == key && (wait.call.is_none() || call.is_none() || wait.call == call) => {
+                // The same prompt; a call id learned only now is kept, so a later call with another id is new.
+                let mut same = record.clone();
+                if let Some(kept) = same.current.as_mut().filter(|w| w.call.is_none()) { kept.call = call; }
+                same
+            }
             None if legacy && legacy_repeat(before, next, kind, input) => record.clone(),
             _ => record.begin(kind, event, key, call),
         },
@@ -388,7 +397,9 @@ fn wait_after(before: &Agent, next: &Agent, event: &str, input: &HookInput) -> c
 fn legacy_repeat(before: &Agent, next: &Agent, kind: WaitKind, input: &HookInput) -> bool {
     match kind {
         WaitKind::Approval => before.status == Status::NeedsApproval && before.approval.as_deref() == Some(approval_key(input).as_str()),
-        WaitKind::TurnQuestion | WaitKind::TurnDone => before.turn_done && before.last_message.is_some() && before.last_message == next.last_message,
+        // The record keeps only the reply's first 300 characters: its closing line must match too.
+        WaitKind::TurnQuestion | WaitKind::TurnDone => before.turn_done && before.last_message.is_some()
+            && before.last_message == next.last_message && before.waiting_for == next.waiting_for,
         _ => false,
     }
 }
@@ -1434,5 +1445,30 @@ mod tests {
             old = apply_event(&old, "Interrupt", &parse_input(r#"{"session_id":"s"}"#), 300);
             assert_eq!(wait_of(&old), (WaitKind::None, None));
         }
+    }
+
+    /// One test per finding of the Codex review of the third head (3dce979) that this pull request fixes.
+    #[test]
+    fn identities_learned_later_still_tell_prompts_apart() {
+        let push = |id: Option<&str>| parse_input(&format!(r#"{{"session_id":"s","tool_name":"Bash","tool_input":{{"command":"git push"}}{}}}"#,
+            id.map(|id| format!(r#","tool_use_id":"{id}""#)).unwrap_or_default()));
+        let bare = apply_event(&agent(Status::Running), "PermissionRequest", &push(None), 300);
+        let named = apply_event(&bare, "PermissionRequest", &push(Some("a")), 301);
+        assert_eq!(wait_of(&named), wait_of(&bare));
+        assert_ne!(wait_of(&apply_event(&named, "PermissionRequest", &push(Some("b")), 302)).1, wait_of(&bare).1);
+        // Codex turns that end on the same words.
+        let stop = |turn: &str| parse_input(&format!(r#"{{"session_id":"s","turn_id":"{turn}","last_assistant_message":"Done."}}"#));
+        let first = apply_event(&agent(Status::Running), "Stop", &stop("t1"), 300);
+        assert_eq!(wait_of(&apply_event(&first, "Stop", &stop("t1"), 301)), wait_of(&first));
+        assert_ne!(wait_of(&apply_event(&first, "Stop", &stop("t2"), 301)).1, wait_of(&first).1);
+        // Pi's /fork is another conversation.
+        let done = apply_event(&agent(Status::Running), "Stop", &parse_input(r#"{"last_assistant_message":"Merge?"}"#), 300);
+        assert_eq!(wait_of(&apply_event(&done, "SessionStart", &parse_input(r#"{"source":"fork"}"#), 301)), (WaitKind::None, None));
+        // A pre-upgrade reply and a new one that share their first 300 characters but not their closing line.
+        let long = |end: &str| parse_input(&format!(r#"{{"session_id":"s","last_assistant_message":"{}{end}"}}"#, "x".repeat(400)));
+        let seen = apply_event(&agent(Status::Running), "Stop", &long("Merge?"), 300);
+        let old = Agent { wait: Default::default(), ..seen };
+        assert!(wait_of(&apply_event(&old, "Stop", &long("Deploy?"), 301)).1.is_some());
+        assert_eq!(wait_of(&apply_event(&old, "Stop", &long("Merge?"), 301)), (WaitKind::None, None));
     }
 }
