@@ -154,7 +154,7 @@ mod tests {
             name: name.to_string(), kind, command: kind.as_str().to_string(), cwd: "/w".to_string(), created_at,
             status, status_since: 1, window_id: None, pane_id: Some("%1".to_string()), session_id: Some(format!("s-{name}")),
             last_message: None, waiting_for: None, approval: None, model: None, effort: None,
-            label: None, turn_done: false, prompted: None, asleep: false, rev: 0,
+            label: None, turn_done: false, prompted: None, asleep: false, rev: 0, wait: Default::default(),
         }
     }
 

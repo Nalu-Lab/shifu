@@ -926,6 +926,75 @@ pub fn cmd_signs(args: &[String]) -> Res<()> {
     })
 }
 
+/// Where a task's sign-off stands, by its latest record: the rule `status_section` words.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SignState {
+    /// A conversation signed last: the master's sign-off is what is left.
+    AwaitingMasterSignoff,
+    /// The master approved it.
+    SignedOff,
+    /// The master asked for changes.
+    ChangesRequested,
+}
+
+impl SignState {
+    fn of(record: &SignOff) -> SignState {
+        match (&record.by, &record.verdict) {
+            (Some(_), _) => SignState::AwaitingMasterSignoff,
+            (None, Verdict::Approved) => SignState::SignedOff,
+            (None, Verdict::Changes) => SignState::ChangesRequested,
+        }
+    }
+}
+
+/// A task's sign-off as `shifu status --json` gives it on each of the task's rows: the state and the latest record,
+/// or why its history could not be read.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct TaskSignoff {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub state: Option<SignState>,
+    /// When the latest sign-off was recorded (Unix seconds).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub at: Option<u64>,
+    /// The conversation that signed last; absent when it was the master.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub by: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub approved: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub checked: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub commit: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+/// Puts each task's sign-off (`TaskSignoff`) on the rows of its conversations; each history is read once. A task
+/// with no history gets none; one that cannot be read gets its error, as the text section words it.
+pub(crate) fn apply_task_signoffs(home: &Path, rows: &mut [crate::bridge::Row]) {
+    let mut found: std::collections::HashMap<String, Option<TaskSignoff>> = std::collections::HashMap::new();
+    for row in rows.iter_mut() {
+        let Some(id) = row.task_id.clone() else { continue };
+        let signoff = found.entry(id.clone()).or_insert_with(|| match read(home, &id) {
+            Ok(history) => history.last().map(|record| TaskSignoff {
+                state: Some(SignState::of(record)),
+                at: Some(record.at),
+                by: record.by.clone(),
+                approved: Some(record.verdict == Verdict::Approved),
+                checked: Some(record.checked.clone()),
+                commit: record.commit.clone(),
+                error: None,
+            }),
+            Err(e) => Some(TaskSignoff {
+                state: None, at: None, by: None, approved: None, checked: None, commit: None,
+                error: Some(crate::trf!("签字不可读：{e}", "Sign-offs unavailable: {e}")),
+            }),
+        });
+        row.task_signoff = signoff.clone();
+    }
+}
+
 pub(crate) fn status_section(home: &Path, rows: &[crate::bridge::Row]) -> Res<String> {
     // Not `try_exists`: it follows links, so a link to nowhere would read as "no sign-offs yet".
     match home.join("signoffs").symlink_metadata() {
@@ -948,12 +1017,10 @@ pub(crate) fn status_section(home: &Path, rows: &[crate::bridge::Row]) -> Res<St
             }
         };
         if let Some(record) = history.last() {
-            let state = if record.by.is_some() {
-                tr("等待师傅签字", "awaiting master sign-off")
-            } else if record.verdict == Verdict::Approved {
-                tr("已签字", "signed off")
-            } else {
-                tr("需要修改", "changes requested")
+            let state = match SignState::of(record) {
+                SignState::AwaitingMasterSignoff => tr("等待师傅签字", "awaiting master sign-off"),
+                SignState::SignedOff => tr("已签字", "signed off"),
+                SignState::ChangesRequested => tr("需要修改", "changes requested"),
             };
             lines.push(format!(
                 "{} ({}) · {state} · {}",
@@ -1131,6 +1198,47 @@ mod tests {
         assert_eq!(status_section(&h, &[]).unwrap_err(), dangling);
         assert!(append(&h, &record(Some("a"), Verdict::Approved), None).is_err());
         assert!(fs::read_dir(h.join("missing")).unwrap().next().is_none());
+        fs::remove_dir_all(h).unwrap();
+    }
+
+    #[test]
+    fn status_json_carries_each_task_s_sign_off_state_on_its_rows() {
+        let h = fixture("json-state");
+        let row = |name: &str, task: Option<&str>| -> crate::bridge::Row {
+            serde_json::from_value(serde_json::json!({
+                "name": name, "kind": "claude", "title": name, "status": "idle", "since": 1, "cwd": "/w", "task_id": task,
+            })).unwrap()
+        };
+        let mut rows = vec![row("a", Some("t-1")), row("a2", Some("t-1")), row("b", Some("t-2")), row("loose", None)];
+        // No history anywhere: nothing added, and the JSON keeps its keys as before.
+        apply_task_signoffs(&h, &mut rows);
+        assert!(rows.iter().all(|r| r.task_signoff.is_none()));
+        assert!(serde_json::to_value(&rows[0]).unwrap().get("task_signoff").is_none());
+        // A conversation signed: the master's sign-off is awaited, on every row of that task.
+        append(&h, &record(Some("a"), Verdict::Approved), None).unwrap();
+        apply_task_signoffs(&h, &mut rows);
+        let json = serde_json::to_value(&rows[1]).unwrap();
+        assert_eq!(json["task_signoff"], serde_json::json!({
+            "state": "awaiting_master_signoff", "at": 100, "by": "a", "approved": true, "checked": "Played a round", "commit": "1234567",
+        }));
+        assert_eq!(rows[0].task_signoff, rows[1].task_signoff);
+        assert!(rows[2].task_signoff.is_none() && rows[3].task_signoff.is_none());
+        // The text section and the JSON say the same.
+        assert!(status_section(&h, &[]).unwrap().contains(tr("等待师傅签字", "awaiting master sign-off")));
+        let history = read(&h, "t-1").unwrap();
+        append(&h, &record(None, Verdict::Changes), Some(&history)).unwrap();
+        apply_task_signoffs(&h, &mut rows);
+        assert_eq!(rows[0].task_signoff.as_ref().unwrap().state, Some(SignState::ChangesRequested));
+        assert_eq!(rows[0].task_signoff.as_ref().unwrap().by, None, "the master signed");
+        let history = read(&h, "t-1").unwrap();
+        append(&h, &record(None, Verdict::Approved), Some(&history)).unwrap();
+        apply_task_signoffs(&h, &mut rows);
+        assert_eq!(rows[0].task_signoff.as_ref().unwrap().state, Some(SignState::SignedOff));
+        // A history that cannot be read says so, as the text does, instead of pretending there is none.
+        fs::write(history_path(&h, "t-2"), "not json\n").unwrap();
+        apply_task_signoffs(&h, &mut rows);
+        let broken = rows[2].task_signoff.as_ref().unwrap();
+        assert!(broken.state.is_none() && broken.error.as_deref().is_some_and(|e| !e.is_empty()), "{broken:?}");
         fs::remove_dir_all(h).unwrap();
     }
 

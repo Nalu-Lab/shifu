@@ -1,6 +1,6 @@
 //! agent 文件：`<SHIFU_HOME>/agents/<name>.json`，原子写入；命名规则。
 
-use crate::status::Status;
+use crate::status::{Status, WaitKind};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::fs;
@@ -99,6 +99,69 @@ pub struct Agent {
     /// within the same second. Records from before it start at 0.
     #[serde(default)]
     pub rev: u64,
+    /// The wait it is in now, with an id of its own, and the last id handed out (decision queue step 1). Set by the
+    /// hooks (`hook::apply_event`); absent in records from before it, whose wait then has no id until its next prompt.
+    #[serde(default, skip_serializing_if = "WaitRecord::is_empty")]
+    pub wait: WaitRecord,
+}
+
+/// Which wait a conversation is in, so an answer can be matched to exactly that wait later and refused once it is
+/// stale (docs/design/decision-queue.md, step 1).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WaitRecord {
+    /// Random, drawn for this record at its first wait: a conversation started later under the same name (names are
+    /// reused once a record is gone, `make_name`) gets another, so its wait ids never repeat this one's.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub epoch: String,
+    /// The last number handed out in this record. Numbers count up from 1 and are never reused, even within a second.
+    #[serde(default)]
+    pub seq: u64,
+    /// The wait on now; `None` while it waits on nobody (any wait that ends clears it, an answer typed in the
+    /// terminal included).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub current: Option<Wait>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Wait {
+    /// `w-<epoch>-<seq>`: unique to this wait of this conversation record.
+    pub id: String,
+    pub kind: WaitKind,
+    /// The hook event that set it (`PermissionRequest`, `PreToolUse`, `Stop`, ...).
+    pub event: String,
+    /// A fingerprint of what the prompt is (the approval's call, the question, the reply that ended the turn): a
+    /// repeated event for the same prompt keeps the id, a different one gets a new id.
+    pub key: String,
+}
+
+impl WaitRecord {
+    pub fn is_empty(&self) -> bool {
+        self.epoch.is_empty() && self.seq == 0 && self.current.is_none()
+    }
+
+    /// A new wait, with the next id.
+    pub fn begin(&self, kind: WaitKind, event: &str, key: String) -> WaitRecord {
+        let epoch = if self.epoch.is_empty() { new_epoch() } else { self.epoch.clone() };
+        let seq = self.seq + 1;
+        let id = format!("w-{epoch}-{seq}");
+        WaitRecord { epoch, seq, current: Some(Wait { id, kind, event: event.to_string(), key }) }
+    }
+
+    /// No wait on now; the epoch and the count stay.
+    pub fn ended(&self) -> WaitRecord {
+        WaitRecord { current: None, ..self.clone() }
+    }
+}
+
+/// 64 random bits in hex, from the system's generator; should it fail, the process id and the time in nanoseconds.
+fn new_epoch() -> String {
+    use std::io::Read;
+    let mut random = [0u8; 8];
+    if fs::File::open("/dev/urandom").and_then(|mut f| f.read_exact(&mut random)).is_ok() {
+        return random.iter().map(|b| format!("{b:02x}")).collect();
+    }
+    let nanos = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
+    format!("{:x}{nanos:x}", std::process::id())
 }
 
 /// What a relaunch of an existing record opens (#315): decided by `Agent::launch_intent` for every relaunch (the app's
@@ -171,7 +234,7 @@ impl Agent {
     /// into `prompted` first. An untouched one stays without the flag, as before.
     pub fn restarting(&self, status: Status) -> Agent {
         let prompted = if self.prompted.is_none() && self.shows_earlier_work() { Some(true) } else { self.prompted };
-        Agent { status, status_since: now_secs(), turn_done: false, prompted, ..self.clone() }
+        Agent { status, status_since: now_secs(), turn_done: false, prompted, wait: self.wait.ended(), ..self.clone() }
     }
 
     /// This record as a relaunch writes it: `restarting`, and for a `fresh` start (a new conversation, not a resume)
@@ -180,6 +243,15 @@ impl Agent {
     pub fn relaunching(&self, status: Status, fresh: bool) -> Agent {
         let next = self.restarting(status);
         if fresh { Agent { session_id: None, prompted: Some(false), ..next } } else { next }
+    }
+
+    /// The wait it is in, given the status it shows (`effective_status`): its kind and id, or `WaitKind::None` and no
+    /// id when it waits on nobody, or on a wait from before ids were recorded.
+    pub fn wait_shown(&self, status: Status) -> (WaitKind, Option<String>) {
+        match &self.wait.current {
+            Some(wait) if status.is_waiting() && status == self.status => (wait.kind, Some(wait.id.clone())),
+            _ => (WaitKind::None, None),
+        }
     }
 
     /// 显示用状态：用 tmux 窗格校正（窗格没了或已死 → 已退出）。
@@ -560,8 +632,7 @@ pub struct Entry {
 /// Within 等你回复, a question to the user comes before a finished turn, as in the app's 在等你: the hook's
 /// `waiting_for` (the question asked, or the reply's closing line) ends on a question mark.
 fn asks_question(agent: &Agent, status: Status) -> bool {
-    let end = |text: &str| text.trim_end_matches(|c: char| c.is_whitespace() || matches!(c, '*' | '_' | '`' | '~' | ')' | '）')).ends_with(['?', '？']);
-    status == Status::NeedsReply && agent.waiting_for.as_deref().is_some_and(end)
+    status == Status::NeedsReply && agent.waiting_for.as_deref().is_some_and(crate::status::ends_on_question)
 }
 
 /// 等你批准 → 等你回复（先问题、后做完的）→ 运行中 → 启动中/空闲 → 已退出；同组内等得最久的在上。
@@ -694,7 +765,7 @@ mod tests {
             last_message: None, waiting_for: None, approval: None,
             model: None,
             effort: None,
-            label: None, turn_done: false, prompted: None, asleep: false, rev: 0,
+            label: None, turn_done: false, prompted: None, asleep: false, rev: 0, wait: Default::default(),
         }
     }
 
