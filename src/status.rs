@@ -53,6 +53,43 @@ impl Status {
     }
 }
 
+/// What the person is waited on for (decision queue step 1, docs/design/decision-queue.md): the hook that set the
+/// wait decides it. `None` is what `shifu status` says of a conversation that waits on nobody, and of a wait that
+/// began before Shifu recorded kinds (it has no id either).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WaitKind {
+    #[default]
+    None,
+    /// A permission prompt (`needs_approval`).
+    Approval,
+    /// A question tool's menu (AskUserQuestion and the like).
+    QuestionTool,
+    /// A finished turn whose closing line ends on a question mark (`ends_on_question`).
+    TurnQuestion,
+    /// A finished or stopped turn that asks nothing, by that same punctuation rule.
+    TurnDone,
+}
+
+impl WaitKind {
+    /// The name in JSON, also printed in `shifu status`'s text so agents can match the two.
+    pub fn name(self) -> &'static str {
+        match self {
+            WaitKind::None => "none",
+            WaitKind::Approval => "approval",
+            WaitKind::QuestionTool => "question_tool",
+            WaitKind::TurnQuestion => "turn_question",
+            WaitKind::TurnDone => "turn_done",
+        }
+    }
+}
+
+/// The line ends on a question mark, past closing Markdown marks and brackets: the rule `shifu status` sorts
+/// questions before finished turns by, and `WaitKind::TurnQuestion` is told by.
+pub fn ends_on_question(text: &str) -> bool {
+    text.trim_end_matches(|c: char| c.is_whitespace() || matches!(c, '*' | '_' | '`' | '~' | ')' | '）')).ends_with(['?', '？'])
+}
+
 /// The tool is the agent putting a question to the user.
 pub fn asks_user(tool_name: Option<&str>) -> bool {
     matches!(tool_name, Some("AskUserQuestion" | "ask_question" | "ask_user_question"))
@@ -265,6 +302,15 @@ mod tests {
         for s in [Starting, Idle, Running, NeedsApproval, NeedsReply, Exited] {
             assert_eq!(serde_json::to_string(&s).unwrap(), format!("\"{}\"", s.name()));
         }
+    }
+
+    #[test]
+    fn wait_kind_names_match_serde() {
+        use WaitKind as W;
+        for kind in [W::None, W::Approval, W::QuestionTool, W::TurnQuestion, W::TurnDone] {
+            assert_eq!(serde_json::to_string(&kind).unwrap(), format!("\"{}\"", kind.name()));
+        }
+        assert!(ends_on_question("Merge it?**") && ends_on_question("要合并吗？）") && !ends_on_question("Done."));
     }
 
     #[test]

@@ -40,6 +40,13 @@ pub struct AgentView {
     /// Stable identities in the same order as pending_questions; scoped by session_id.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub pending_question_ids: Vec<String>,
+    /// What it waits on the person for, as `shifu status --json` says it (`Agent::wait_shown`). A Codex question tool
+    /// read from the transcript (`pending_questions`) counts as `question_tool` when the hooks recorded no wait; its
+    /// ids are `pending_question_ids`.
+    pub wait_kind: shifu::status::WaitKind,
+    /// The id of the wait the hooks recorded (`Agent::wait`); absent when there is none.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub wait_id: Option<String>,
     /// Claude's session id as the hooks recorded it; Jev's log names turns by it. `None` before the first hook.
     pub session_id: Option<String>,
     /// Its last report was a finished turn (`Agent::turn_done`); only such a conversation is offered for closing.
@@ -107,6 +114,7 @@ pub fn build_view(
 ) -> AgentView {
     // The file says what the last hook reported; tmux knows if the pane is gone or dead.
     let status = agent.effective_status(panes);
+    let (wait_kind, wait_id) = agent.wait_shown(status);
     let dir_name = Path::new(&agent.cwd).file_name().and_then(|n| n.to_str()).unwrap_or(&agent.cwd).to_string();
     let (progress, progress_error) = match shifu::supervision::read(&agent::shifu_home(), agent) {
         Ok(value) => (value, None), Err(error) => (None, Some(error)),
@@ -127,6 +135,8 @@ pub fn build_view(
         waiting_for: agent.waiting_for.clone(),
         pending_questions: Vec::new(),
         pending_question_ids: Vec::new(),
+        wait_kind,
+        wait_id,
         session_id: agent.session_id.clone(),
         turn_done: agent.turn_done,
         rev: agent.rev,
@@ -181,6 +191,7 @@ impl PendingQuestions {
         for view in views {
             view.pending_questions.clear();
             view.pending_question_ids.clear();
+            if view.wait_id.is_none() { view.wait_kind = shifu::status::WaitKind::None; }
             if view.kind != "codex" || view.exited { continue; }
             if let Some((session, questions)) = pending.get(&view.name)
                 && view.session_id.as_ref() == Some(session)
@@ -188,6 +199,9 @@ impl PendingQuestions {
                 for question in questions {
                     view.pending_questions.push(question.title.clone());
                     view.pending_question_ids.push(question.id.clone());
+                }
+                if !view.pending_questions.is_empty() && view.wait_id.is_none() {
+                    view.wait_kind = shifu::status::WaitKind::QuestionTool;
                 }
             }
         }
@@ -569,7 +583,7 @@ mod tests {
             model: None,
             effort: None,
             label: None,
-            turn_done: false, prompted: None, asleep: false, rev: 0,
+            turn_done: false, prompted: None, asleep: false, rev: 0, wait: Default::default(),
         }
     }
 
@@ -656,6 +670,8 @@ mod tests {
         assert_eq!(views[0].pending_question_ids, vec!["call-a:0", "call-a:1"]);
         let json = serde_json::to_value(&views[0]).unwrap();
         assert_eq!(json["pending_question_ids"], serde_json::json!(["call-a:0", "call-a:1"]));
+        // A Codex question from the transcript is a question tool wait; its ids are the questions' own.
+        assert_eq!((json["wait_kind"].as_str(), json.get("wait_id")), (Some("question_tool"), None));
 
         let mut changed = view.clone();
         changed.session_id = Some("session-b".into());
@@ -673,9 +689,23 @@ mod tests {
         let mut answered = vec![view];
         answered[0].pending_questions.push("旧问题".into());
         answered[0].pending_question_ids.push("old-call:0".into());
+        answered[0].wait_kind = shifu::status::WaitKind::QuestionTool;
         pending.apply(&mut answered);
         assert!(answered[0].pending_questions.is_empty());
         assert!(answered[0].pending_question_ids.is_empty());
+        assert_eq!(answered[0].wait_kind, shifu::status::WaitKind::None, "answered: no wait left");
+    }
+
+    #[test]
+    fn the_view_carries_the_recorded_wait_only_while_it_waits() {
+        let mut record = agent("a", Status::NeedsReply, Some("%1"));
+        record.wait = shifu::agent::WaitRecord::default().begin(shifu::status::WaitKind::TurnQuestion, "Stop", "k".into(), None);
+        let id = record.wait.current.as_ref().unwrap().id.clone();
+        let json = serde_json::to_value(build_view(&record, &panes(&[("%1", false)]), None, None)).unwrap();
+        assert_eq!((json["wait_kind"].as_str(), json["wait_id"].as_str()), (Some("turn_question"), Some(id.as_str())));
+        // Its pane is gone: it waits on nobody now, whatever the record still says.
+        let json = serde_json::to_value(build_view(&record, &panes(&[]), None, None)).unwrap();
+        assert_eq!((json["wait_kind"].as_str(), json.get("wait_id")), (Some("none"), None));
     }
 
     #[test]
