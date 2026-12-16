@@ -18,7 +18,7 @@ function textKey(text: string): string {
 
 export function waitingKeys(agent: AgentView): { state: string | null; questions: string[] } {
   const state = agent.status === "needs_reply" || agent.status === "needs_approval"
-    ? `${agent.status}:${agent.status_since}:${textKey(`${agent.waiting_for ?? ""}\n${agent.last_message ?? ""}`)}`
+    ? agent.wait_id ? `${agent.status}:wait:${agent.wait_id}` : `${agent.status}:${agent.status_since}:${textKey(`${agent.waiting_for ?? ""}\n${agent.last_message ?? ""}`)}`
     : null;
   const questions = agent.kind === "codex" && !agent.exited && agent.status !== "exited"
     ? (agent.pending_questions ?? []).map((text, index) => `question:${agent.pending_question_ids?.[index] ?? textKey(text)}`)

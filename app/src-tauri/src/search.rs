@@ -696,6 +696,13 @@ impl SearchCache {
         strict_questions(&path)
     }
 
+    /// The inbox rechecks this exact file before it pastes and again before it submits.
+    pub fn reply_log(session_id: &str) -> Option<(PathBuf, shifu::app_session::FileStamp)> {
+        let path = transcript("codex", session_id)?;
+        let stamp = shifu::app_session::FileStamp::read(&path).ok()?;
+        (strict_questions(&path) == Ok(0)).then_some((path, stamp))
+    }
+
     #[cfg(test)]
     fn questions_at(&self, path: &Path) -> usize {
         let slot = self.slot(path);

@@ -1,5 +1,6 @@
 import { botPortraits, residentPortrait } from "./botportraits";
 import { tr } from "./i18n";
+import { WaitReply } from "./waitreply";
 import { botNameError, type PickerRole, showBotPicker } from "./botpicker";
 import { progressSummary } from "./supervision";
 import { getPanelData } from "dockview";
@@ -389,6 +390,7 @@ class Row {
 
 /** "在等你": one agent that needs the user, in whatever task it is. */
 class WaitingRow {
+  private readonly reply = new WaitReply();
   readonly element = el("div", "wait-row");
   private readonly dot = el("span", "dot");
   private readonly task = el("span", "wait-task");
@@ -399,12 +401,13 @@ class WaitingRow {
   constructor(actions: SidebarActions, private waiting: Waiting) {
     const head = el("div", "wait-head");
     head.append(this.dot, this.task, this.kind, this.age);
-    this.element.append(head, this.what);
+    this.element.append(head, this.what, this.reply.element);
     this.element.addEventListener("click", () => actions.focusAgent(this.waiting.task.id, this.waiting.agent.name));
   }
 
   update(waiting: Waiting, now: number): void {
     this.waiting = waiting;
+    this.reply.update(waiting.agent);
     const { status, line, full } = waitingSummary(waiting.agent, now);
     this.dot.className = `dot s-${status}`;
     // Opened but not answered yet (#422): still listed, drawn quieter than the ones not looked at.

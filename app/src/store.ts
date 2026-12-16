@@ -64,6 +64,15 @@ export const findAgent = (name: string) => agents.find((a) => a.name === name);
 /** Marks the agents, first recording the one in front of the user as seen, then tells whoever listens. */
 function refresh(): void {
   const viewed = viewSettled && activeAgent !== unreadHold ? activeAgent : null;
+  const waiting = windowFocused && viewed ? rawAgents.find((agent) => agent.name === viewed) : undefined;
+  // A timestamp alone cannot tell two consecutive questions in the same second apart.
+  if (waiting?.status === "needs_reply" && waiting.wait_id && !waiting.pending_questions?.length) {
+    const opened = recordWaitingOpened(waitingOpened, waiting);
+    if (opened !== waitingOpened) {
+      waitingOpened = opened;
+      waitingOpenedListeners.forEach((listener) => listener(waitingOpened));
+    }
+  }
   const next = recordViewed(seen, rawAgents, viewed, windowFocused);
   if (next !== seen) {
     seen = next;

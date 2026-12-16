@@ -140,6 +140,7 @@ The CLI works on its own too: `shifu` opens the workbench, `shifu new claude ~/p
 |---|---|
 | Open two agents in one task, then drag one tab to the right edge | The two agents' terminals side by side |
 | Click another conversation under “Waiting for you” | Its task opens and its terminal becomes active |
+| Choose **Reply…** on a Claude or Codex turn in “Waiting for you” | Type a single line of up to 200 characters. If the turn changes, Shifu stops the reply. Open the conversation for permissions, multiple-choice questions or an unconfirmed delivery. |
 | Click “+” at the top left, then switch agents | One form for the project, agent, model and thinking level; the choices come from what is installed on this Mac |
 
 <p align="center"><img src="docs/images/shifu-workflow.gif" width="960" alt="UI demo: split Claude Code and Codex, switch to a waiting conversation, then choose an agent for a new task."></p>
