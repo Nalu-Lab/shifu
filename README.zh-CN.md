@@ -247,7 +247,7 @@ npm run build:desktop -- --debug
 <summary><strong>开发</strong></summary>
 
 ```bash
-cargo test && cargo clippy -- -D warnings           # 命令行和 hooks
+cargo test && scripts/dev/clippy.sh                 # 命令行和 hooks
 cargo build --release && bash scripts/smoke.sh       # 冒烟：专用 socket、临时目录、假 agent
 python3 tests/test_autopilot.py                     # 后台托管：临时数据与隔离 CLI，不派发真实任务
 cd app && npm test && npm run build                  # 前端单测和类型检查

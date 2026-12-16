@@ -1,0 +1,2 @@
+- 开发者：CI 的「CLI (cargo test)」检查现在用固定的 Rust 版本（1.100.0）跑 clippy，本机用 `scripts/dev/clippy.sh` 得到同样的结果；顺带修掉这个版本报出的提示，行为不变。
+- Developers: the "CLI (cargo test)" check in CI now runs clippy with a pinned Rust release (1.100.0), and `scripts/dev/clippy.sh` gives the same answer locally; the lints that release reports are fixed, with no change in behaviour.

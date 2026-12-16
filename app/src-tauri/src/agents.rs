@@ -419,17 +419,17 @@ pub fn spawn_watcher(app: AppHandle) {
         let mut task_list = crate::tasks::FileWatch::default();
         loop {
             // The task list changed on disk, by the app or from outside it (#415): the page reads it again.
-            if task_list.changed(&crate::tasks::file_path(&app.state::<crate::config::Config>())) {
-                if let Err(e) = app.emit("tasks-changed", ()) {
-                    eprintln!("shifu-app: emit tasks-changed failed: {e}");
-                }
+            if task_list.changed(&crate::tasks::file_path(&app.state::<crate::config::Config>()))
+                && let Err(e) = app.emit("tasks-changed", ())
+            {
+                eprintln!("shifu-app: emit tasks-changed failed: {e}");
             }
             let tmux = Tmux::from_env();
             let (records, changed) = clock.read_changed(|| collect(&branches, &pending, &held, &tmux));
-            if let Some(stamped) = changed {
-                if let Err(e) = app.emit("agents", &stamped) {
-                    eprintln!("shifu-app: emit agents failed: {e}");
-                }
+            if let Some(stamped) = changed
+                && let Err(e) = app.emit("agents", &stamped)
+            {
+                eprintln!("shifu-app: emit agents failed: {e}");
             }
             let result = inbox.tick(&agent::shifu_home(), &records, &tmux, |pane, send| {
                 // A pane whose gate is held (a keystroke still being written) keeps its message queued for a later

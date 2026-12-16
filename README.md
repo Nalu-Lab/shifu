@@ -247,7 +247,7 @@ npm run build:desktop -- --debug
 <summary><strong>Development</strong></summary>
 
 ```bash
-cargo test && cargo clippy -- -D warnings           # CLI and hooks
+cargo test && scripts/dev/clippy.sh                 # CLI and hooks
 cargo build --release && bash scripts/smoke.sh       # smoke test: own socket, temp folder, fake agents
 python3 tests/test_autopilot.py                     # isolated controller fixtures; no live dispatch
 cd app && npm test && npm run build                  # frontend tests and type check
