@@ -477,6 +477,21 @@ fn only_the_turn_that_asked_and_an_open_question_give_a_silent_stop_its_wait() {
     assert_eq!(later.waiting_for, None);
     assert!(!inbox::active_reply(&later, &later.wait.current.clone().unwrap().id));
     assert!(answer(&home, &id, "blue", &later, false, codex_log(&home), no_wake).is_err());
+    // A question that later turn asked is the one it waits on; the older one is neither shown nor answerable.
+    let home2 = fresh_home("codex-silent-resumed-two");
+    let a = codex_running();
+    store(&home2, &a);
+    inbox::turn_started(&home2, &a).unwrap();
+    let old = record(&home2, &a, "Demo", vec![], "Which color?").unwrap();
+    inbox::turn_started(&home2, &a).unwrap();
+    let new = record(&home2, &a, "Demo", vec![], "Which shape?").unwrap();
+    let waits = stop_hook(&home2, &a, CODEX_STOP_AFTER_ASK);
+    assert_eq!(waits.waiting_for.as_deref(), Some("Which shape?"));
+    assert_eq!(current(&home2, &open_asks(&home2), &waits, Status::NeedsReply).map(|p| p.id), Some(new.clone()));
+    assert!(answer(&home2, &old, "blue", &waits, false, codex_log(&home2), no_wake).is_err());
+    assert!(!answered(&home2, &home2.join("asks"), &old));
+    assert_eq!(answer(&home2, &new, "round", &waits, false, codex_log(&home2), no_wake).unwrap().phase, Phase::Queued);
+    std::fs::remove_dir_all(&home2).unwrap();
     std::fs::remove_dir_all(&home).unwrap();
 
     // A question recorded before turn starts were counted is never taken for the ending turn's.

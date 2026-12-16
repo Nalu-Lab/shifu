@@ -201,13 +201,20 @@ pub(crate) fn asked_this_turn(home: &Path, name: &str, session: Option<&str>) ->
 /// question asked before its current wait began.
 fn still_open(home: &Path, ask: &Ask, agent: &Agent) -> bool {
     let session = agent.session_id.clone().filter(|s| !s.is_empty());
-    if ask.asker.as_deref() != Some(agent.name.as_str()) || ask.session != session {
+    if ask.asker.as_deref() != Some(agent.name.as_str()) || ask.session != session || started_since(home, ask) {
         return false;
     }
     match (ask.turns, inbox::turns_ended(home, &agent.name, session.as_deref())) {
         (Some(asked), Some(now)) => now == asked + 1,
         _ => ask.at <= agent.status_since,
     }
+}
+
+/// Whether a turn of the asking session has started since `ask` was asked: then the turn that asked is over, even if
+/// it never reported its end. False for a record from before turn starts were counted.
+fn started_since(home: &Path, ask: &Ask) -> bool {
+    let Some(name) = ask.asker.as_deref() else { return false };
+    matches!((ask.started, inbox::turns_started(home, name, ask.session.as_deref())), (Some(asked), Some(now)) if now != asked)
 }
 
 /// The question `agent` waits on the person for, when it waits (its turn ended, or it was put to sleep since): the
@@ -300,7 +307,7 @@ pub(crate) fn answer(home: &Path, id: &str, answer: &str, asker: &Agent, asleep:
         if now <= asked {
             return Err(crate::trf!("「{who}」还没结束提问的那一轮；等它停下来再回答", "\"{who}\" has not ended the turn it asked in; answer once it has stopped"));
         }
-        if now > asked + 1 {
+        if now > asked + 1 || started_since(home, &ask) {
             return Err(crate::trf!("「{who}」问完之后已经又做了别的，这个问题不再等你回答", "\"{who}\" has moved on since it asked; the question no longer waits for you"));
         }
     }
