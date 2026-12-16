@@ -387,7 +387,7 @@ export function signoffRows(tasks: readonly Task[], awaiting: readonly AwaitingS
 
 /** What a sign-off row says: who signed and what it checked, and where the master signs. */
 export function signoffText(row: SignoffRow): { line: string; how: string } {
-  const how = tr(`在你自己的终端里签字：shifu sign --master --task ${row.task.id}`,
-    `Sign in your own terminal: shifu sign --master --task ${row.task.id}`);
+  const how = tr(`在你自己的终端里签字：shifu sign --master --task ${row.task.id} 你检查了什么`,
+    `Sign in your own terminal: shifu sign --master --task ${row.task.id} WHAT-YOU-CHECKED`);
   return { line: tr(`${row.signoff.by} 已签：${row.signoff.checked}`, `${row.signoff.by} signed: ${row.signoff.checked}`), how };
 }

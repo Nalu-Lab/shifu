@@ -1238,7 +1238,8 @@ async function main() {
   // A change written between the first read and the listener being in place would wait for the next one.
   void syncTasks();
   // Tasks awaiting the master's sign-off (read-only rows of Waiting for you): read again when a sign-off is recorded.
-  const syncSignoffs = () => signoffsAwaiting().then(setAwaitingSignoffs, reportError);
+  // One read at a time, so an older answer never lands after a newer one.
+  const syncSignoffs = coalescingSync(signoffsAwaiting, setAwaitingSignoffs, reportError);
   await listen("signoffs-changed", () => void syncSignoffs());
   void syncSignoffs();
   await prepareLaunchDir(taskDir(file.current));

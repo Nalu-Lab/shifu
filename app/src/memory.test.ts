@@ -129,6 +129,16 @@ describe("memory line", () => {
     expect(names(4, new Map([["old", 6]]))).toEqual(["old"]);
   });
 
+  it("does not put a snoozed wait to sleep: asleep it would show no wait, and Not now would never bring it back", () => {
+    const r = res({ agents: [mem("old", 3 * GB)] });
+    const now = 1000 + 5 * 3600;
+    const names = (until?: number) => toSleep(r, lookup([seen("old", "needs_reply", null, { snoozed_until: until })]), new Set(), now, 4).map((a) => a.name);
+    expect(names(now + 3600)).toEqual([]);
+    // Its time has come: it sleeps by the usual rule.
+    expect(names(now)).toEqual(["old"]);
+    expect(names()).toEqual(["old"]);
+  });
+
   it("reads the sleep setting, four hours unless one of the choices was saved", () => {
     const store = (v: string | null) => ({ getItem: () => v });
     expect([null, "0", "1", "24", "3", "x"].map((v) => loadSleepAfter(store(v)))).toEqual([4, 0, 1, 24, 4, 4]);

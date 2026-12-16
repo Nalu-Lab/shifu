@@ -117,7 +117,7 @@ describe("tasks awaiting the master's sign-off", () => {
     expect(rows.map((r) => r.task.id)).toEqual(["t", "u"]);
     expect(signoffText(rows[0])).toEqual({
       line: "claude-a 已签：Ran the suite",
-      how: "在你自己的终端里签字：shifu sign --master --task t",
+      how: "在你自己的终端里签字：shifu sign --master --task t 你检查了什么",
     });
   });
 

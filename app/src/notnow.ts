@@ -5,7 +5,7 @@
 import { agentsList, snoozeWait } from "./api";
 import type { AgentView } from "./format";
 import { tr } from "./i18n";
-import { MOVED, bindPress, movedText, takePress } from "./onetap";
+import { MOVED, bindPress, movedText, noteMovedAround, takePress } from "./onetap";
 import { snoozeChoices, snoozeIdentity } from "./snooze";
 import { getAgents, receiveAgents, reportError } from "./store";
 
@@ -89,7 +89,10 @@ export class NotNow {
         const pressed = takePress(b, e);
         if (pressed === MOVED) { this.say(movedText()); return; }
         if (!this.sameWait(pressed)) return;
-        void this.snooze(choice.until);
+        // The time as of the press, not as of opening the menu; one no longer offered (evening passed) snoozes nothing.
+        const now = snoozeChoices(new Date()).find((c) => c.key === choice.key);
+        if (!now) { this.close(); this.say(tr("这个时间已经过了，没有推迟", "That time has passed. Nothing was snoozed.")); return; }
+        void this.snooze(now.until);
       });
       this.menu.append(b);
     }
@@ -99,6 +102,8 @@ export class NotNow {
   }
 
   private close(): void {
+    // Closing shows the rows the menu covered: a click aimed at the menu must not land on an answer under it (#457).
+    if (!this.menu.hidden) noteMovedAround(this.element);
     this.menu.hidden = true;
     this.open.setAttribute("aria-expanded", "false");
     document.removeEventListener("pointerdown", this.outside, true);

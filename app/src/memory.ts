@@ -3,6 +3,7 @@ import { tr } from "./i18n";
 import { type AgentView, agentLabel } from "./format";
 import { findAgent, getTasks, reportError } from "./store";
 import { whileShown } from "./visibility";
+import { isSnoozed } from "./snooze";
 
 /** One live conversation's process tree (the agent plus what it started). */
 export interface AgentMem {
@@ -129,13 +130,16 @@ export function sleepChoiceLabel(hours: number): string {
 }
 
 /** The conversations to put to sleep now: those `idleToClose` offers whose finished turn is at least `afterHours`
- *  old, leaving out each one already refused at its present revision (`refused`). */
+ *  old, leaving out each one already refused at its present revision (`refused`), and each whose wait is snoozed
+ *  ("Not now"): asleep, it would show no wait, and the snooze would never bring it back. Once its time has come, it
+ *  sleeps by the same rule as the others. */
 export function toSleep(r: Resources, find: Named, visible: ReadonlySet<string>, nowSecs: number, afterHours: number,
   refused: ReadonlyMap<string, number> = new Map()): AgentMem[] {
   if (afterHours <= 0) return [];
   return idleToClose(r, find, visible).filter((a) => {
     const agent = find(a.name);
-    return !!agent && nowSecs - agent.status_since >= afterHours * 3600 && refused.get(a.name) !== (agent.rev ?? 0);
+    return !!agent && nowSecs - agent.status_since >= afterHours * 3600 && refused.get(a.name) !== (agent.rev ?? 0)
+      && !isSnoozed(agent, nowSecs);
   });
 }
 

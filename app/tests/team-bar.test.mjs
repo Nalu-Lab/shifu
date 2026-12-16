@@ -1552,6 +1552,29 @@ scene("a Not now press goes through the one-tap binding: a list change under it,
   expect(await listed(page)).toEqual(["Login bug"]);
 });
 
+scene("a times menu that closes because the wait changed lets no click through to the answer buttons it covered", async (open) => {
+  const page = await open(twoFinished());
+  await expect.poll(() => listed(page)).toEqual(["Review release PR", "Login bug"]);
+  await settle(page);
+  const upper = waitRow(page, "Review release PR");
+  await upper.getByRole("button", { name: "Not now", exact: true }).click();
+  await settle(page);
+  // Aimed at a time that lies over the rows' answer buttons; the wait is replaced just before the click, which closes
+  // the menu and shows what was under it.
+  // The point is on the row's Continue, under the menu.
+  const menu = await upper.locator(".wait-snooze-menu").boundingBox();
+  const [x, y] = centre(await upper.getByRole("button", { name: "Continue", exact: true }).boundingBox());
+  expect(x > menu.x && x < menu.x + menu.width && y > menu.y && y < menu.y + menu.height).toBe(true);
+  expect(await page.evaluate(`document.elementFromPoint(${x}, ${y})?.getAttribute("role")`)).toBe("menuitem");
+  await emitAgents(page, `(a) => a.name === "codex-r" ? { ...a, wait_id: "wait-A2", status_since: 11 } : a`);
+  await expect.poll(() => upper.locator(".wait-snooze-menu").isVisible()).toBe(false);
+  expect(await page.evaluate(`document.elementFromPoint(${x}, ${y})?.textContent`)).toBe("Continue");
+  await page.mouse.click(x, y);
+  await page.waitForTimeout(300);
+  expect(await replyCalls(page)).toHaveLength(0);
+  expect(await snoozeCalls(page)).toHaveLength(0);
+});
+
 scene("a task awaiting the master's sign-off is listed read-only: Open shows the task, signing is in one's own terminal", async (open) => {
   const sample = twoFinished();
   sample.signoffs = [{ task_id: "t-solo", task: "Fix the login bug", at: nowSecs() - 7200, by: "claude-s", checked: "Logged in and out twice", commit: "abc1234" }];
@@ -1561,7 +1584,7 @@ scene("a task awaiting the master's sign-off is listed read-only: Open shows the
   await expect.poll(() => signoff.count()).toBe(1);
   expect(await signoff.locator(".wait-task").textContent()).toBe("Fix the login bug");
   expect(await signoff.locator(".wait-what").textContent()).toBe("claude-s signed: Logged in and out twice");
-  expect(await signoff.locator(".signoff-how").textContent()).toBe("Sign in your own terminal: shifu sign --master --task t-solo");
+  expect(await signoff.locator(".signoff-how").textContent()).toBe("Sign in your own terminal: shifu sign --master --task t-solo WHAT-YOU-CHECKED");
   // Read-only: Open is its one button, and nothing signs from the window.
   expect(await signoff.getByRole("button").allTextContents()).toEqual(["Open"]);
   expect(await page.evaluate("Object.keys(window.__calls).filter((c) => /sign/.test(c) && c !== 'signoffs_awaiting')")).toEqual([]);
