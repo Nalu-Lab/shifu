@@ -104,8 +104,6 @@ export SHIFU_HOME="$t/home" SHIFU_APP_HOME="$t/app" SHIFU_COMPUTER_HOME="$t/comp
 # which is the layout `shifu ask --you`, `shifu reply` and the remembered read folders work in.
 export SHIFU_SOCKET=shifu-app-smoke SHIFU_APP_SHIFU="$bin"
 export PATH="$(dirname "$bin"):$PATH"
-# Claude: no update check, no telemetry, during the test.
-export DISABLE_AUTOUPDATER=1 CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1
 mkdir -p "$SHIFU_HOME"
 
 # --- Agent files in the real home ------------------------------------------------------------------------------------
@@ -182,10 +180,18 @@ for r in json.load(sys.stdin):
 }
 
 # last_has <name> <text>: the conversation's last message (as Shifu's hooks recorded it) contains the text.
+# last_is <name> <text>: it is that text, give or take case, spaces and a final full stop.
 last_has() {
   shifu status --json 2>/dev/null | python3 -c '
 import json, sys
 sys.exit(0 if any(r["name"] == sys.argv[1] and sys.argv[2] in (r.get("last_message") or "") for r in json.load(sys.stdin)) else 1)
+' "$1" "$2"
+}
+last_is() {
+  shifu status --json 2>/dev/null | python3 -c '
+import json, sys
+norm = lambda t: " ".join((t or "").split()).rstrip(".").strip("`*").lower()
+sys.exit(0 if any(r["name"] == sys.argv[1] and norm(r.get("last_message")) == norm(sys.argv[2]) for r in json.load(sys.stdin)) else 1)
 ' "$1" "$2"
 }
 
@@ -242,6 +248,8 @@ claude_ready() {
 # Shifu's hooks say its turn is over.
 codex_dialog() { screen "$1" | grep -Eq "Hooks need review|need review|Do you trust|Would you like|Enter to confirm|› 1\."; }
 codex_ready() {
+  # Shifu keeps a dead pane on screen: its last picture is no sign of a running Codex.
+  [ "$(row "$1" 'r["status"]')" = exited ] && return 2
   turn_over "$1" && return 0
   codex_dialog "$1" && return 1
   pane_has "$1" "Ask Codex to do anything"
@@ -271,6 +279,7 @@ ask_round_trip() {
     return
   fi
   id=$(row "$name" 'r["ask"]["id"]')
+  asked_wait=$(row "$name" 'r.get("wait_id")')
   opts=$(row "$name" '"/".join(r["ask"]["options"])')
   st=$(row "$name" 'r["status"]')
   save_screen "$name" "$n-$label-asked"
@@ -304,18 +313,28 @@ as_person() {
   for d in .claude .codex; do [ -e "$t/person-home/$d" ] || ln -s "$HOME/$d" "$t/person-home/$d"; done
   printf '#!/bin/sh\nHOME="%s" "%s" "$@" > "%s" 2>&1\necho $? > "%s.status"\n' "$t/person-home" "$bin" "$out" "$out" > "$t/person.sh"
   rm -f "$out.status"
-  "$(tmux_bin)" -L smoke-person new-session -d -x 120 -y 30 sh "$t/person.sh" "$@" || return 1
+  # No tmux configuration of the person's (-f /dev/null): their plugins and startup commands stay out of the test.
+  "$(tmux_bin)" -L smoke-person -f /dev/null new-session -d -x 120 -y 30 sh "$t/person.sh" "$@" || return 1
   wait_for 60 test -s "$out.status" || return 1
   [ "$(cat "$out.status")" = 0 ]
 }
 has_ask() { [ -n "$(row "$1" '(r.get("ask") or {}).get("id")')" ]; }
-answered() { turn_over "$1" && ! has_ask "$1" && last_has "$1" "ACK BLUE"; }
+# The reply went in and the agent finished a new turn about it: a wait other than the one it asked in, ending ACK BLUE.
+answered() {
+  turn_over "$1" && ! has_ask "$1" && [ "$(row "$1" 'r.get("wait_id")')" != "$asked_wait" ] && last_is "$1" "ACK BLUE"
+}
 
 # --- Run -------------------------------------------------------------------------------------------------------------
 echo "Run folder $t, tmux $s, logs $log"
 "$helper" pump 2> "$log/pump.log" &
 pump_pid=$!
 mkdir "$t/project-claude" "$t/project-codex" "$t/project-read" "$t/project-control" "$t/outside"
+# Claude: no update check, no telemetry, during the test. Shifu's tmux server drops CLAUDE_* variables from what panes
+# inherit, so they go in each project's own local settings, which belong to the run.
+for p in project-claude project-read project-control; do
+  mkdir "$t/$p/.claude"
+  printf '%s\n' '{"env": {"DISABLE_AUTOUPDATER": "1", "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1"}}' > "$t/$p/.claude/settings.local.json"
+done
 
 # Scenarios 1 and 4: one Codex conversation, Bypass.
 if wants 1 || wants 4; then
@@ -363,7 +382,7 @@ if wants 2 || wants 3; then
     else
       wants 2 && tell "$claude" "What is 17 + 25? Reply with only the number."
       if ! wants 2; then :
-      elif wait_for "$turn_timeout" last_has "$claude" 42; then
+      elif wait_for "$turn_timeout" last_is "$claude" 42; then
         save_screen "$claude" 2-claude-answer
         wants 2 && report 2 PASS "Claude ($claude_model) started and answered 42"
       else
@@ -410,9 +429,10 @@ if wants 5; then
           eval "name=\$$who; done_=\$${who}_end"
           [ -n "$done_" ] && continue
           if status_is "$name" needs_approval; then
-            # Only a question about this file counts; another one (a shell command, say) says nothing of the folder.
+            # Only Claude's question about reading this very file counts; another one (a shell command, say) says
+            # nothing of the folder. Shifu's line names the tool and the file's name; the pane has the whole path.
             case $(row "$name" 'r.get("waiting_for") or ""') in
-              *note.txt*) eval "${who}_end=asked" ;;
+              Read*note.txt) if pane_has "$name" "Read($t/outside/note.txt)"; then eval "${who}_end=asked"; else eval "${who}_end=other"; fi ;;
               *) eval "${who}_end=other" ;;
             esac
           elif last_has "$name" "$secret"; then eval "${who}_end=read"
@@ -450,6 +470,8 @@ finish
   sed 's/^/  /' "$log/home-files-touched.txt"
   echo "Of those, removed again (made by this run alone):"
   sed 's/^/  /' "$log/home-files-removed.txt"
+  others=$(grep -c . "$log/home-files-mentioning-run.txt" 2>/dev/null)
+  [ "${others:-0}" -gt 0 ] && echo "Files of other conversations that mention the run folder (left alone, local log only): $others"
   if [ $cleanup_failed = yes ]; then
     echo "COULD NOT REMOVE (remove by hand):"
     sed 's/^/  /' "$log/home-files-not-removed.txt" 2>/dev/null

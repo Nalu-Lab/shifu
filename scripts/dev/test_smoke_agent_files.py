@@ -119,6 +119,10 @@ class SmokeAgentFiles(unittest.TestCase):
         self.assertNotIn(str(self.before["auth"]), touched, "a credential file is never opened")
         self.assertNotIn(str(self.before["caller"]), touched, "another project's transcript is not the run's")
         self.assertNotIn(str(self.before["untouched"]), touched)
+        mentioning = self.listed("home-files-mentioning-run.txt")
+        for key, path in self.other.items():
+            self.assertNotIn(str(path), touched, f"another conversation's {key} is not named in the summary")
+        self.assertIn(str(self.other["rollout"]), mentioning, "it is kept in the local log")
 
     def test_removes_only_the_run_s_own_conversations(self):
         out = self.run_script()
@@ -140,6 +144,27 @@ class SmokeAgentFiles(unittest.TestCase):
         self.assertIn(str(self.made["file history"].parent), removed)
         self.assertTrue((self.home / ".codex/sessions/2026/12/16").is_dir(), "the dated folder holding it stays")
         self.assertTrue((self.home / ".claude/projects").is_dir())
+
+    def test_a_transcript_that_ran_elsewhere_outweighs_its_snapshot(self):
+        # The other conversation's shell snapshot even exports this run's SHIFU_HOME; its transcript says it ran in
+        # /Users/me/work, so nothing of it is the run's.
+        self.other["snapshot"].write_text(f"export SHIFU_HOME={self.shifu}\n")
+        out = self.run_script()
+        self.assertEqual(out.returncode, 0, out.stderr)
+        for key, path in self.other.items():
+            self.assertTrue(path.exists(), key)
+
+    def test_only_the_agents_own_names_and_never_through_a_link(self):
+        elsewhere = self.root / "elsewhere"
+        elsewhere.mkdir()
+        notes = elsewhere / f"{CLAUDE}.txt"
+        notes.write_text("the person's own notes")
+        os.symlink(elsewhere, self.home / ".claude/debug")
+        named = self.write(f".claude/todos/notes-{CLAUDE}.md", "a file that only contains the id in its name")
+        out = self.run_script()
+        self.assertEqual(out.returncode, 0, out.stderr)
+        self.assertTrue(notes.exists(), "nothing is removed through a linked folder")
+        self.assertTrue(named.exists(), "only the exact name the agent gives a conversation's file")
 
     def test_a_fifo_does_not_stop_it(self):
         os.mkfifo(self.home / ".codex/new.fifo")
