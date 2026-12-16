@@ -192,6 +192,7 @@ scene("a task of several shows its team over the tabs, the lead first; a task of
   // Collapsed, the lead's tab goes, and its chip comes first in the bar with the mark.
   await page.locator(".agent-drawer-close").click();
   await tab(page, "Release plan").locator(".dv-default-tab-action").click();
+  await page.getByRole("menuitem", { name: /Collapse, Keep Running/ }).click();
   await expect.poll(() => page.locator(".team-chip .team-chip-name").allTextContents()).toEqual(everyTitle);
   expect(await chip(page, "Release plan").locator(".row-lead").isVisible()).toBe(true);
   // The task of one conversation is its own door: no bar.
@@ -246,14 +247,33 @@ scene("Only the lead closes the task's other tabs; the conversations keep runnin
   await expect.poll(() => page.locator(".team-only-lead").isDisabled()).toBe(false);
 });
 
-scene("× on a conversation's tab collapses it with Undo and ends nothing; End is on its right-click menu", async (open) => {
+scene("× on a working conversation requires confirmation and ends only that agent", async (open) => {
+  const page = await open(state());
+  await tab(page, "Release plan").locator(".dv-default-tab-action").click();
+  await page.getByRole("menuitem", { name: /^End / }).click();
+  expect(await page.locator(".end-notices .undo-close").count()).toBe(0);
+  await page.getByRole("menuitem", { name: /Confirm End/ }).click();
+  expect(await page.evaluate("window.__calls.agent_kill ?? []")).toEqual([]);
+  await expect.poll(() => page.evaluate("window.__calls.agent_kill ?? []"), { timeout: 9000 }).toEqual([{ name: "claude-r" }]);
+});
+
+scene("× offers End with a grace period and Collapse with Undo on the chosen tab", async (open) => {
   const page = await open(state());
   await asTab(page, "Smoke tests");
   await expect.poll(async () => (await tabTitles(page)).sort()).toEqual(["Release plan", "Smoke tests"]);
   const close = tab(page, "Smoke tests").locator(".dv-default-tab-action");
-  expect(await close.getAttribute("title")).toBe("Collapse (keeps running)");
-  // One click, no menu: the tab goes, the Undo card says so, and the conversation runs on (#424).
+  expect(await close.getAttribute("title")).toBe("Close Conversation…");
   await close.click();
+  await page.keyboard.press("Escape");
+  expect(await tabTitles(page)).toContain("Smoke tests");
+  await close.click();
+  await page.getByRole("menuitem", { name: /^End / }).click();
+  const ending = page.locator(".end-notices .undo-close");
+  expect(await ending.textContent()).toContain("Ending Smoke tests");
+  await ending.getByRole("button", { name: "Undo" }).click();
+  expect(await tabTitles(page)).toContain("Smoke tests");
+  await close.click();
+  await page.getByRole("menuitem", { name: /Collapse, Keep Running/ }).click();
   await expect.poll(() => tabTitles(page)).toEqual(["Release plan"]);
   expect(await page.locator(".ctx-menu").count()).toBe(0);
   const undo = page.locator(".undo-notices > .undo-close");
