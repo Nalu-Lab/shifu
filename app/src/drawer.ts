@@ -52,8 +52,9 @@ export class AgentDrawer {
    *  where the person left them (#393). */
   private askedAt = -Infinity;
   private closeTimer: number | undefined;
-  /** The `status_since` of the ask `askedAt` belongs to. */
-  private askedSince: number | null = null;
+  /** Which ask `askedAt` belongs to: its `wait_id` when the record has one (two asks can share a status and a
+   *  second), else its `status_since`, as older records give. */
+  private askedKey: string | null = null;
   /** Decided once, when the conversation stopped asking: whether the person's input from here sent it back to work.
    *  Null while it asks (or before it was seen to stop). Input typed afterwards does not answer it after the fact. */
   private resumedByPerson: boolean | null = null;
@@ -140,9 +141,10 @@ export class AgentDrawer {
     // A reply that arrives while the drawer is on screen is seen at once, so this goes by the status, not needsYou.
     if (this.answering && (agent.status === "needs_approval" || agent.status === "needs_reply")) {
       // Asking anew (another status, or the same one again later): the answer to it is still to come.
-      if (agent.status !== this.answeringFrom || agent.status_since !== this.askedSince) this.askedAt = Date.now();
+      const key = agent.wait_id ? `wait:${agent.wait_id}` : `since:${agent.status_since}`;
+      if (agent.status !== this.answeringFrom || key !== this.askedKey) this.askedAt = Date.now();
       this.answeringFrom = agent.status;
-      this.askedSince = agent.status_since;
+      this.askedKey = key;
       this.resumedByPerson = null;
     } else if (this.answering && this.resumedByPerson === null) {
       this.resumedByPerson = this.sentSinceAsked();
@@ -161,9 +163,11 @@ export class AgentDrawer {
     }
   }
 
-  /** The person sent the conversation something from the drawer since it last asked. */
+  /** The person answered from the drawer since it last asked: a message sent (Enter) for a question asked in text,
+   *  a key or click that is no mere navigation for an approval. */
   private sentSinceAsked(): boolean {
-    return (this.panel?.lastSentByPerson ?? -Infinity) >= this.askedAt;
+    const at = this.answeringFrom === "needs_reply" ? this.panel?.lastSubmittedByPerson : this.panel?.lastSentByPerson;
+    return (at ?? -Infinity) >= this.askedAt;
   }
 
   /** `restore`: when the keyboard was in the drawer, it goes back to the window under it. */
@@ -180,7 +184,7 @@ export class AgentDrawer {
     this.answering = false;
     this.answeringFrom = null;
     this.askedAt = -Infinity;
-    this.askedSince = null;
+    this.askedKey = null;
     this.resumedByPerson = null;
     this.element.hidden = true;
     this.hooks.changed();

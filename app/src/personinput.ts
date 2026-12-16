@@ -12,6 +12,19 @@ export const PERSON_INPUT_MS = 1500;
  *  and out, CSI ... t (window reports), and OSC / DCS answers. */
 const AUTOMATIC = /^(?:\x1b\[[?>=]?[\d;]*[cRnt]|\x1b\[\??[\d;]*\$y|\x1b\[[IO]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1bP[^\x1b]*\x1b\\)+$/;
 
+/** Moving through the screen, not answering: arrows, Home/End (with modifiers, as Ctrl+End "back to latest"),
+ *  Page Up/Down. */
+const NAVIGATION = /^(?:\x1b\[(?:1;\d+)?[ABCDHF]|\x1bO[ABCDHF]|\x1b\[[1-6](?:;\d+)?~)+$/;
+
+/** What the person's input does to a question it waits on (#393):
+ *  - "submit": it sends a message (Enter), which is the only answer to a question asked in text;
+ *  - "act": a key or click that is no mere navigation, which answers an approval directly ("y", "1", Esc, a click);
+ *  - "none": not the person's, or only navigation, typing without Enter is also no submission. */
+export function answerKind(data: string, msSinceDomInput: number): "none" | "act" | "submit" {
+  if (!sentByPerson(data, msSinceDomInput) || NAVIGATION.test(data)) return "none";
+  return data.includes("\r") ? "submit" : "act";
+}
+
 export function sentByPerson(data: string, msSinceDomInput: number): boolean {
   if (!data || msSinceDomInput > PERSON_INPUT_MS || msSinceDomInput < 0) return false;
   if (AUTOMATIC.test(data)) return false;

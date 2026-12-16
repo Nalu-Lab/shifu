@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { PERSON_INPUT_MS, sentByPerson } from "./personinput";
+import { PERSON_INPUT_MS, answerKind, sentByPerson } from "./personinput";
 
 describe("sentByPerson (#393)", () => {
   it("counts keys, text, Enter and a click the program takes, right after the person's own input", () => {
@@ -21,5 +21,22 @@ describe("sentByPerson (#393)", () => {
   it("does not count anything with no key, click, paste or input-method text from the person just before", () => {
     expect(sentByPerson("y", PERSON_INPUT_MS + 1)).toBe(false);
     expect(sentByPerson("y", Infinity)).toBe(false);
+  });
+});
+
+describe("answerKind (#393)", () => {
+  it("a message sent with Enter submits; a key or click that is no navigation acts", () => {
+    expect(answerKind("yes\r", 5)).toBe("submit");
+    expect(answerKind("\r", 5)).toBe("submit");
+    for (const data of ["y", "1", "\x1b", "\x7f", "\x1b[<0;10;5M"]) expect(answerKind(data, 5), JSON.stringify(data)).toBe("act");
+  });
+  it("moving through the screen answers nothing: arrows, Home/End, Ctrl+End (back to latest), Page Up/Down", () => {
+    for (const data of ["\x1b[A", "\x1b[B", "\x1bOA", "\x1b[H", "\x1b[F", "\x1b[1;5F", "\x1b[1;5H", "\x1b[5~", "\x1b[6~", "\x1b[A\x1b[A"]) {
+      expect(answerKind(data, 5), JSON.stringify(data)).toBe("none");
+    }
+  });
+  it("what the terminal sends by itself, or input with no key or click just before, answers nothing", () => {
+    expect(answerKind("\x1b[?1;2c", 5)).toBe("none");
+    expect(answerKind("yes\r", PERSON_INPUT_MS + 1)).toBe("none");
   });
 });

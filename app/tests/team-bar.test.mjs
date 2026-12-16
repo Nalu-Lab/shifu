@@ -538,6 +538,53 @@ scene("a message Shifu delivers to the conversation being answered (a report or 
   await expect.poll(() => drawerShows(page), { timeout: 8000 }).toBe(null);
 });
 
+scene("going back to the latest output, or typing a draft and erasing it, does not answer a question: a delivered message leaves the drawer and the keyboard (#393)", async (open) => {
+  for (const step of ["latest", "draft"]) {
+    const asking = state();
+    asking.agents = asking.agents.map((a) => a.name === "codex-r" ? { ...a, status: "needs_reply", mark: "new", wait_id: "q-1", waiting_for: null, last_message: "Which branch?" }
+      : a.name === "kimi-r" ? { ...a, mark: "parked" } : a);
+    const page = await open(asking);
+    await chip(page, "Smoke tests").waitFor();
+    await page.locator(".team-ask-answer").click();
+    await inDrawer(page, "Review release PR");
+    if (step === "latest") {
+      // Codex's "Back to latest" sends it Ctrl+End.
+      const sent = () => page.evaluate("(window.__calls.pty_write ?? []).filter((w) => w.id === 2).length");
+      const before = await sent();
+      await page.locator(".agent-drawer .term-scroll-latest").click();
+      await expect.poll(sent).toBeGreaterThan(before);
+    } else {
+      await typeInDrawer(page, "main");
+      for (let i = 0; i < 4; i++) await page.keyboard.press("Backspace");
+    }
+    await emitAgents(page, `(a) => a.name === "codex-r" ? { ...a, status: "running", status_since: Math.floor(Date.now() / 1000), wait_id: undefined, last_message: null } : a`);
+    await page.waitForTimeout(3000);
+    expect(await drawerShows(page), step).toBe("Review release PR");
+    await typeInDrawer(page, "k");
+    expect(await lastKeyTo(page), step).toBe(2);
+    await page.close();
+  }
+});
+
+scene("a new question in place of the answered one (another wait id, the same second) waits for its own answer (#393)", async (open) => {
+  const asking = state();
+  asking.agents = asking.agents.map((a) => a.name === "codex-r" ? { ...a, status: "needs_reply", status_since: 1500, mark: "new", wait_id: "q-1", waiting_for: null, last_message: "Which branch?" }
+    : a.name === "kimi-r" ? { ...a, mark: "parked" } : a);
+  const page = await open(asking);
+  await chip(page, "Smoke tests").waitFor();
+  await page.locator(".team-ask-answer").click();
+  await inDrawer(page, "Review release PR");
+  await typeInDrawer(page, "main\r");
+  // Before it went to work on that answer, another question took its place within the same second.
+  await emitAgents(page, `(a) => a.name === "codex-r" ? { ...a, wait_id: "q-2", last_message: "Push it too?" } : a`);
+  await page.waitForTimeout(300);
+  await emitAgents(page, `(a) => a.name === "codex-r" ? { ...a, status: "running", status_since: 1600, wait_id: undefined, last_message: null } : a`);
+  await page.waitForTimeout(3000);
+  expect(await drawerShows(page)).toBe("Review release PR");
+  await typeInDrawer(page, "k");
+  expect(await lastKeyTo(page)).toBe(2);
+});
+
 scene("a report reaching the lead runs in the background: the task, the conversation looked at and the keyboard stay (#393)", async (open) => {
   const page = await open(state());
   await chip(page, "Smoke tests").waitFor();

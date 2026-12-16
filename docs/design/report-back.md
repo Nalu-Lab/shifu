@@ -38,5 +38,8 @@ it or the worker remembered to tell. The lead's start note already promised "rep
 - Delivered in the background (#393): a report, like any queued message, goes in through tmux and moves nothing on
   screen. The one place that did was the drawer opened with "Answer", which closed itself once its conversation went
   back to work, also when what sent it back was a delivered message and not the person: the view went back to the
-  lead and took the keyboard. It now closes by itself only after the person has sent that conversation something
-  from the drawer since it last asked.
+  lead and took the keyboard. It now closes by itself only after the person answered from the drawer what it last
+  asked (its `wait_id`, or for an older record its status and `status_since`): a question asked in text by a message
+  sent with Enter, an approval by a key or click that is no mere navigation. Typing a draft and erasing it, the
+  arrows, "Back to latest" and what the terminal answers by itself are not answers, and whether the person
+  answered is decided once, when it stops asking.

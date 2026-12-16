@@ -10,7 +10,7 @@ import { decodeOsc52, osc52Allowed } from "./clipboard";
 import { catchDroppedInput } from "./imeinput";
 import { wrapComposition } from "./composition";
 import { inPlaceText, saveDroppedFiles } from "./drops";
-import { sentByPerson } from "./personinput";
+import { answerKind } from "./personinput";
 import { mouseReport } from "./mousereport";
 import { pageNotches, ScrollStrip, wheelNotches, wheelReport } from "./scrollstrip";
 import { type Cell, CodexFileLinkLabelCache, fileUris, glueRows, linkColumns, linkChoices, needsCodexFileLinkLabels, opensOutsideShifu, parseLinkTarget, pathCandidates, shellEscape, underlinedFileLinks } from "./links";
@@ -119,6 +119,8 @@ export class TerminalPanel implements IContentRenderer {
    *  click it takes; not a wheel turn, the mouse merely moving, or what the terminal answers by itself. A message
    *  Shifu delivers goes in through tmux, not here. */
   private personSentAt = -Infinity;
+  /** When the person last sent a message from here (Enter): what answers a question asked in text. */
+  private personSubmittedAt = -Infinity;
   /** When the person last pressed a key, clicked, pasted or committed input-method text in this terminal. */
   private domInputAt = -Infinity;
   /** Dockview's view of whether this panel is on screen (an inactive tab is not), read by the OSC 52 gate. */
@@ -138,7 +140,7 @@ export class TerminalPanel implements IContentRenderer {
   });
   // Codex handles Ctrl+End in the transcript, including while a mouse selection holds it in place.
   private readonly followCodex = () => {
-    if (this.ptyId !== null) this.key("\x1b[1;5F");
+    if (this.ptyId !== null) this.key("\x1b[1;5F", false);
   };
   private readonly unsubscribeTheme = onThemeChange((t) => {
     this.term.options = terminalAppearance(t);
@@ -583,12 +585,15 @@ export class TerminalPanel implements IContentRenderer {
 
   /** Typed or mouse input from xterm.js. The first key after a wheel turn takes tmux out of scroll mode first, so
    *  it reaches the program: CodeBuddy does not take the mouse, and its pickers ignored Enter after a scroll. */
-  private key(data: string): void {
+  private key(data: string, fromPerson = true): void {
     // Keys, wheel turns and other presses do not overtake a press still waiting; the mouse merely moving may.
     if (!mouseMoved(data)) this.flushHeld();
     this.typed?.sent(); // now, not when it goes out: the input-method check runs before a queued key leaves
     const mouse = mouseReport(data);
-    if (sentByPerson(data, Date.now() - this.domInputAt)) this.personSentAt = Date.now();
+    // Shifu's own buttons ("back to latest") send keys too; those are no answer to anything.
+    const kind = fromPerson ? answerKind(data, Date.now() - this.domInputAt) : "none";
+    if (kind !== "none") this.personSentAt = Date.now();
+    if (kind === "submit") this.personSubmittedAt = Date.now();
     if (mouse) {
       if (mouse === "wheel") {
         this.scrolled = true;
@@ -615,7 +620,7 @@ export class TerminalPanel implements IContentRenderer {
    *  gets its own jump key (Ctrl+End), which a Mac keyboard cannot send. */
   private toLatest(back: number): void {
     this.wheel(false, back + 20);
-    if (findAgent(this.name)?.kind === "claude") this.key("\x1b[1;5F");
+    if (findAgent(this.name)?.kind === "claude") this.key("\x1b[1;5F", false);
     else this.afterScroll(() => undefined);
   }
 
@@ -729,9 +734,16 @@ export class TerminalPanel implements IContentRenderer {
     }
   }
 
-  /** When the person last sent the program something from this terminal (`Date.now()`), `-Infinity` if never. */
+  /** When the person last sent the program a key or click that is no mere navigation (`Date.now()`), `-Infinity`
+   *  if never: what answers an approval. */
   get lastSentByPerson(): number {
     return this.personSentAt;
+  }
+
+  /** When the person last sent a message (Enter) from this terminal, `-Infinity` if never: what answers a question
+   *  asked in text. Typing a draft and erasing it, or going back to the latest output, is not that. */
+  get lastSubmittedByPerson(): number {
+    return this.personSubmittedAt;
   }
 
   focus(): void {
