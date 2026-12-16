@@ -98,6 +98,7 @@ export class AgentDrawer {
       if (answer && !this.answering) {
         this.answeringFrom = this.hooks.find(name)?.status ?? null;
         this.askedAt = Date.now();
+        this.panel?.forgetDraft();
       }
       this.answering ||= answer;
       this.panel?.focus();
@@ -149,7 +150,10 @@ export class AgentDrawer {
     if (this.answering && (agent.status === "needs_approval" || agent.status === "needs_reply")) {
       // Asking anew (another status, or the same one again later): the answer to it is still to come.
       const key = agent.wait_id ? `wait:${agent.wait_id}` : `since:${agent.status_since}`;
-      if (agent.status !== this.answeringFrom || key !== this.askedKey) this.askedAt = Date.now();
+      if (agent.status !== this.answeringFrom || key !== this.askedKey) {
+        this.askedAt = Date.now();
+        this.panel?.forgetDraft();
+      }
       this.answeringFrom = agent.status;
       this.askedKey = key;
       this.askedWait = agent.wait_id ?? null;

@@ -225,7 +225,7 @@ describe("the panel", () => {
     yes.fire("keydown", { key: " " });
     live.agents = [{ ...agent, wait_id: "B", ask: { ...ask, id: "ask-you-2" } }];
     panel.update(live.agents[0]);
-    yes.fire("keyup");
+    yes.fire("keyup", { key: " " });
     // The keyboard's click has no click count.
     yes.fire("click", { detail: 0 });
     expect(invoke).not.toHaveBeenCalled();

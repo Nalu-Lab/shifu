@@ -28,7 +28,9 @@ interface Press {
   at: number;
   /** The wait the button's owner showed then; undefined when it began on no one-tap button. */
   identity?: string | null;
-  /** When a key press's key came up: Space's click follows at once; a click long after is not this press's. */
+  /** The key of a key press, and when it came up: Space's click follows at once; a click long after is not this
+   *  press's. */
+  key?: string;
   up?: number;
 }
 
@@ -93,9 +95,10 @@ export function bindPress(button: HTMLElement, identity: () => string | null): v
   button.addEventListener("pointerdown", () => { pointer = { target: button, at: now(), identity: identity() }; });
   // Space or Enter on a focused button counts too: released on a new question, it sends nothing.
   button.addEventListener("keydown", (e) => {
-    if ((e.key === " " || e.key === "Enter") && !e.repeat) key = { target: button, at: now(), identity: identity() };
+    if ((e.key === " " || e.key === "Enter") && !e.repeat) key = { target: button, at: now(), identity: identity(), key: e.key };
   });
-  button.addEventListener("keyup", () => { if (key?.target === button) key.up ??= now(); });
+  // Only that key coming up, not a modifier let go while it is held.
+  button.addEventListener("keyup", (e) => { if (key?.target === button && key.key === e.key) key.up ??= now(); });
 }
 
 /** At `button`'s `click`: the wait the press showed when it began, null when there was no press, or `MOVED` when the

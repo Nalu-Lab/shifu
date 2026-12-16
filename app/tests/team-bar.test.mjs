@@ -1437,8 +1437,8 @@ scene("a row that slides under the pointer gets nothing from a press aimed at th
   expect((await replyCalls(page))[0]).toMatchObject({ name: "claude-s", waitId: "wait-S", text: "Yes, go ahead" });
 });
 
-scene("a question tool's picker answered with a number or Space closes the Answer drawer; arrows and an erased draft do not (#457)", async (open) => {
-  for (const step of ["1", " ", "arrows", "draft"]) {
+scene("a question tool's picker answered with a number or Space closes the Answer drawer; arrows and an erased draft, even with a number in it, do not (#457)", async (open) => {
+  for (const step of ["1", " ", "arrows", "draft", "numbered draft"]) {
     const asking = state();
     // Claude's AskUserQuestion (or Codex's question tool): a picker, answered with an option's number or Space.
     asking.agents = asking.agents.map((a) => a.name === "codex-r" ? { ...a, status: "needs_reply", mark: "new", wait_id: "q-1", wait_kind: "question_tool", waiting_for: null, last_message: "Which branch?" }
@@ -1456,6 +1456,10 @@ scene("a question tool's picker answered with a number or Space closes the Answe
     } else if (step === "draft") {
       await typeInDrawer(page, "main");
       for (let i = 0; i < 4; i++) await page.keyboard.press("Backspace");
+    } else if (step === "numbered draft") {
+      // Typed into the picker's free-text field: its space and number are text, not a choice.
+      await typeInDrawer(page, "release 2");
+      for (let i = 0; i < 9; i++) await page.keyboard.press("Backspace");
     } else {
       await typeInDrawer(page, step);
     }

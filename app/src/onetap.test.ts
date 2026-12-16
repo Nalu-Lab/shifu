@@ -80,7 +80,7 @@ describe("a one-tap press is bound to the button and the wait it began on (#457)
     // The focused button stays itself however the rows move.
     noteMoved(box);
     upper.fire("keydown", { key: " " });
-    upper.fire("keyup");
+    upper.fire("keyup", { key: " " });
     expect(takePress(asEl(upper), keyed)).toBe("wait-B");
     upper.fire("keydown", { key: "a" });
     expect(takePress(asEl(upper), keyed)).toBeNull();
@@ -89,7 +89,12 @@ describe("a one-tap press is bound to the button and the wait it began on (#457)
   it("a keyboard click long after its key came up, or with a pointer press pending elsewhere, is no press's", () => {
     const { upper, lower } = rows();
     upper.fire("keydown", { key: " " });
-    upper.fire("keyup");
+    // A modifier let go while Space is held does not end the press.
+    upper.fire("keyup", { key: "Shift" });
+    clock += 500;
+    expect(takePress(asEl(upper), keyed)).toBe("wait-A");
+    upper.fire("keydown", { key: " " });
+    upper.fire("keyup", { key: " " });
     clock += 500;
     expect(takePress(asEl(upper), keyed)).toBeNull();
     // Enter in a form right after a click somewhere: the pointer's press is not the keyboard's.
