@@ -1281,3 +1281,61 @@ scene("a question from a kind Shifu cannot answer shows the question and Open on
   await inDrawer(page, "Review release PR");
   expect(await answerCalls(page)).toHaveLength(0);
 });
+
+// Answers by button count for the Answer drawer as an answer typed in its terminal (#393): once the conversation goes
+// to work on one, the drawer closes by itself; a report delivered meanwhile does not wipe a draft in Other.
+const working = `(a) => a.name === "codex-r" ? { ...a, status: "running", status_since: Math.floor(Date.now() / 1000), wait_id: undefined, ask: null, turn_done: false } : a`;
+
+scene("an ask's option or Other above the drawer answers it: the drawer closes once it goes to work (#393)", async (open) => {
+  for (const how of ["option", "other"]) {
+    const page = await open(askState({ waiting_for: "Which release should I build?" }));
+    await page.locator(".team-ask-answer").click();
+    await inDrawer(page, "Review release PR");
+    const top = page.locator(".agent-drawer-top .ask-reply");
+    await expect.poll(() => top.isVisible()).toBe(true);
+    if (how === "option") await top.getByRole("button", { name: "Stable", exact: true }).click();
+    else {
+      const other = top.getByRole("textbox", { name: "Other answer" });
+      await other.fill("Neither yet");
+      await other.press("Enter");
+    }
+    await expect.poll(() => answerCalls(page)).toHaveLength(1);
+    await emitAgents(page, working);
+    await expect.poll(() => drawerShows(page), { timeout: 8000 }).toBe(null);
+    await page.close();
+  }
+});
+
+scene("Continue on the same wait in Waiting for you answers the drawer's question: it closes once it goes to work (#393)", async (open) => {
+  const page = await open(guardedState({ turn_done: true, wait_kind: "turn_done" }));
+  await page.locator(".team-ask-answer").click();
+  await inDrawer(page, "Review release PR");
+  const row = waitRow(page, "Review release PR");
+  await row.getByRole("button", { name: "Continue", exact: true }).click();
+  await expect.poll(() => replyCalls(page)).toHaveLength(1);
+  expect(await drawerShows(page)).toBe("Review release PR");
+  await emitAgents(page, working);
+  await expect.poll(() => drawerShows(page), { timeout: 8000 }).toBe(null);
+});
+
+scene("a report delivered while someone types in Other above the drawer keeps the drawer, the draft and the keyboard (#393)", async (open) => {
+  const page = await open(askState({ waiting_for: "Which release should I build?" }));
+  await page.locator(".team-ask-answer").click();
+  await inDrawer(page, "Review release PR");
+  const top = page.locator(".agent-drawer-top .ask-reply");
+  const other = top.getByRole("textbox", { name: "Other answer" });
+  await other.click();
+  await page.keyboard.type("Neither yet: wait");
+  // The terminal's input box is empty, so the inbox delivers a report: it goes to work, with no question.
+  await emitAgents(page, working);
+  await page.waitForTimeout(3000);
+  expect(await drawerShows(page)).toBe("Review release PR");
+  expect(await other.inputValue()).toBe("Neither yet: wait");
+  expect(await page.evaluate("document.activeElement?.getAttribute('aria-label')")).toBe("Other answer");
+  await page.keyboard.type(" for the fix");
+  expect(await other.inputValue()).toBe("Neither yet: wait for the fix");
+  // It is not sent to a wait that is gone.
+  await other.press("Enter");
+  await page.waitForTimeout(300);
+  expect(await answerCalls(page)).toHaveLength(0);
+});

@@ -592,19 +592,23 @@ export class TerminalPanel implements IContentRenderer {
     const mouse = mouseReport(data);
     // Shifu's own buttons ("back to latest") send keys too; those are no answer to anything.
     const kind = fromPerson ? answerKind(data, Date.now() - this.domInputAt) : "none";
-    if (kind !== "none") this.personSentAt = Date.now();
-    if (kind === "submit") this.personSubmittedAt = Date.now();
+    // Counted once it reached the program: a key dropped with an attachment that went away answered nothing.
+    const send = () => this.send(data).then((wrote) => {
+      if (!wrote || kind === "none") return;
+      this.personSentAt = Date.now();
+      if (kind === "submit") this.personSubmittedAt = this.personSentAt;
+    });
     if (mouse) {
       if (mouse === "wheel") {
         this.scrolled = true;
         this.strip.noteWheel(wheelNotches(data));
       }
-      this.afterScroll(() => this.send(data), false);
+      this.afterScroll(send, false);
       return;
     }
     // Sending a message takes the program back to its latest output.
     if (data.includes("\r")) this.strip.reset();
-    this.afterScroll(() => this.send(data));
+    this.afterScroll(send);
   }
 
   /** Wheel turns from the scroll bar: the same reports a mouse over the middle of the terminal sends. */
@@ -634,10 +638,11 @@ export class TerminalPanel implements IContentRenderer {
     }).catch(reportError);
   }
 
-  private async send(data: string): Promise<void> {
-    if (this.ptyId !== null) {
-      if (data) await ptyWrite(this.ptyId, data);
-    }
+  /** Writes `data` to the attached client; true once it was written. */
+  private async send(data: string): Promise<boolean> {
+    if (this.ptyId === null || !data) return false;
+    await ptyWrite(this.ptyId, data);
+    return true;
   }
 
   private readonly refit = () => {

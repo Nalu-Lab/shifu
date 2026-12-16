@@ -7,6 +7,7 @@ import type { GroupPanelPartInitParameters } from "dockview";
 import { type AgentView, agentLabel, displayKey, needsYou, statusLine } from "./format";
 import { tr } from "./i18n";
 import { TerminalPanel } from "./terminal";
+import { buttonAnswerAt } from "./answered";
 
 export interface DrawerHooks {
   find(name: string): AgentView | undefined;
@@ -57,6 +58,8 @@ export class AgentDrawer {
   /** Which ask `askedAt` belongs to: its `wait_id` when the record has one (two asks can share a status and a
    *  second), else its `status_since`, as older records give. */
   private askedKey: string | null = null;
+  /** The `wait_id` of what it last asked, when the record has one: a button answer (answered.ts) names it. */
+  private askedWait: string | null = null;
   /** Decided once, when the conversation stopped asking: whether the person's input from here sent it back to work.
    *  Null while it asks (or before it was seen to stop). Input typed afterwards does not answer it after the fact. */
   private resumedByPerson: boolean | null = null;
@@ -147,6 +150,7 @@ export class AgentDrawer {
       if (agent.status !== this.answeringFrom || key !== this.askedKey) this.askedAt = Date.now();
       this.answeringFrom = agent.status;
       this.askedKey = key;
+      this.askedWait = agent.wait_id ?? null;
       this.resumedByPerson = null;
     } else if (this.answering && this.resumedByPerson === null) {
       this.resumedByPerson = this.sentSinceAsked();
@@ -169,7 +173,9 @@ export class AgentDrawer {
    *  a key or click that is no mere navigation for an approval. */
   private sentSinceAsked(): boolean {
     const at = this.answeringFrom === "needs_reply" ? this.panel?.lastSubmittedByPerson : this.panel?.lastSentByPerson;
-    return (at ?? -Infinity) >= this.askedAt;
+    // Or with a button for that same wait: an ask's option or Other above the drawer, a one-tap reply elsewhere.
+    const tapped = this.agent ? buttonAnswerAt(this.agent, this.askedWait) : -Infinity;
+    return Math.max(at ?? -Infinity, tapped) >= this.askedAt;
   }
 
   /** `restore`: when the keyboard was in the drawer, it goes back to the window under it. */
@@ -187,6 +193,7 @@ export class AgentDrawer {
     this.answeringFrom = null;
     this.askedAt = -Infinity;
     this.askedKey = null;
+    this.askedWait = null;
     this.resumedByPerson = null;
     this.element.hidden = true;
     this.hooks.changed();

@@ -8,6 +8,7 @@ import type { AgentView } from "./format";
 import { setChinese } from "./i18n";
 import { waitingList, waitingSummary, type Task } from "./tasks";
 import { recordWaitingOpened } from "./waitingseen";
+import { buttonAnswerAt } from "./answered";
 
 setChinese(false);
 const ask = { id: "ask-you-1", question: "Merge PR 12?", options: ["Yes, merge", "Not yet"] };
@@ -280,6 +281,46 @@ describe("the panel", () => {
     panel.update(live.agents[0]);
     expect(input.value).toBe("");
     expect((document as unknown as { activeElement: unknown }).activeElement).toBeNull();
+  });
+
+  it("a draft in Other keeps its text and the keyboard when the conversation goes to work, and is not sent (#393)", () => {
+    const panel = new AskReply(() => {});
+    panel.update(agent);
+    const form = part(panel, "ask-other");
+    const [input, send] = form.children;
+    (document as unknown as { activeElement: unknown }).activeElement = input;
+    input.value = "Merge after";
+    input.fire("input");
+    // A report delivered to it: it works on, with no question shown.
+    live.agents = [{ ...agent, status: "running", wait_id: undefined, ask: null }];
+    panel.update(live.agents[0]);
+    expect(input.value).toBe("Merge after");
+    expect((document as unknown as { activeElement: unknown }).activeElement).toBe(input);
+    expect(panel.element.hidden).toBe(false);
+    expect(form.hidden).toBe(false);
+    expect(input.disabled).toBe(false);
+    expect(send.disabled).toBe(true);
+    expect(status(panel)).toMatch(/draft is kept/i);
+    form.fire("submit");
+    expect(invoke).not.toHaveBeenCalled();
+  });
+
+  it("an answer by button counts for the Answer drawer, and one that did not go in is taken back (#393)", async () => {
+    const panel = new AskReply(() => {});
+    panel.update(agent);
+    vi.mocked(invoke).mockResolvedValueOnce({ phase: "queued", input: "answer-1" } as never);
+    option(panel, "Yes, merge").click();
+    expect(buttonAnswerAt("a", "A")).toBeGreaterThan(-Infinity);
+    expect(buttonAnswerAt("a", "B")).toBe(-Infinity);
+    await flush();
+    expect(buttonAnswerAt("a", "A")).toBeGreaterThan(-Infinity);
+    const refused = new AskReply(() => {});
+    live.agents = [{ ...agent, wait_id: "R" }];
+    refused.update(live.agents[0]);
+    vi.mocked(invoke).mockRejectedValueOnce("stale_wait");
+    option(refused, "Yes, merge").click();
+    await flush();
+    expect(buttonAnswerAt("a", "R")).toBe(-Infinity);
   });
 
   it("an older answer's outcome does not undo a newer answer from the same panel", async () => {

@@ -3,6 +3,7 @@ import { PAGE_OWNER } from "./api";
 import type { AgentView } from "./format";
 import { tr } from "./i18n";
 import { getAgents, reportError } from "./store";
+import { dropButtonAnswer, noteButtonAnswer } from "./answered";
 
 let nextReply = 0;
 const warnedRequests = new Set<string>();
@@ -251,6 +252,8 @@ export class WaitReply {
     this.busy(true);
     setControls(true);
     this.feedback.textContent = tr("正在提交回复", "Submitting reply");
+    // The person answered this wait (the Answer drawer counts it, #393), unless it turns out not to go in.
+    noteButtonAnswer(agent.name, agent.wait_id);
     void invoke<Phase>("reply_to_wait", { name: agent.name, sessionId: agent.session_id, paneId: agent.pane_id,
       waitId: agent.wait_id, requestId, text }).then((phase) => {
       close();
@@ -258,6 +261,7 @@ export class WaitReply {
       if (pending(phase)) void this.poll(agent.name, requestId, epoch, identity);
     }).catch((error: unknown) => {
       const reason = String(error);
+      dropButtonAnswer(agent.name, agent.wait_id);
       const rejected = reason.includes("stale_wait") || reason.includes("invalid_reply");
       if (rejected) {
         this.release(agent.name, requestId, identity);
@@ -322,6 +326,8 @@ export class WaitReply {
     const visible = epoch === this.epoch && identity === this.identity && this.current();
     if (visible) this.feedback.textContent = message(phase);
     if (phase === "cancelled") {
+      // Given back: it answered nothing (the identity is name, session, pane, wait id).
+      dropButtonAnswer(name, JSON.parse(identity)[3]);
       this.release(name, requestId, identity);
       if (visible) this.busy(false);
     }
