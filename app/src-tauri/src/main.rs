@@ -112,6 +112,27 @@ async fn agents_list(app: AppHandle) -> Result<agents::Stamped, String> {
     }).await
 }
 
+#[tauri::command]
+async fn reply_to_wait(name: String, session_id: String, pane_id: String, wait_id: String,
+                       request_id: String, text: String) -> Result<shifu::inbox::Phase, String> {
+    off_main(move || {
+        let record = shifu::agent::load(&name)?.filter(|a| a.name == name).ok_or("stale_wait")?;
+        agents::queue_reply(&shifu::agent::shifu_home(), &record, &session_id, &pane_id, &wait_id, &request_id, &text)
+    }).await?
+}
+
+#[tauri::command]
+async fn wait_reply_status(name: String, request_id: String) -> Result<shifu::inbox::Phase, String> {
+    off_main(move || {
+        let id = format!("reply-{request_id}");
+        let receipt = shifu::inbox::receipt(&shifu::agent::shifu_home(), &name, &id)?;
+        if receipt.wait_id.is_none() || receipt.agent != name || receipt.id != id {
+            return Err("invalid_reply".into());
+        }
+        Ok(receipt.phase)
+    }).await?
+}
+
 /// Progress page (GOALS.md files and where each agent works). Reads transcripts, so it runs off the main thread.
 #[tauri::command]
 async fn goals_get() -> Result<goals::Goals, String> {
@@ -1142,6 +1163,8 @@ fn main() {
             pty_resize,
             pty_kill,
             agents_list,
+            reply_to_wait,
+            wait_reply_status,
             goals_get,
             search_conversations,
             codex_file_link_labels,

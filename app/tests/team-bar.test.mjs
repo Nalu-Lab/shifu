@@ -63,6 +63,14 @@ async function start(browser, server, state) {
           Object.assign(agent, { exited: false, status: "running", status_since: agent.status_since + 1 });
           return null;
         }
+        case "reply_to_wait": {
+          const agent = state.agents.find((a) => a.name === args.name);
+          if (!agent || agent.wait_id !== args.waitId || agent.session_id !== args.sessionId || agent.pane_id !== args.paneId) throw "stale_wait";
+          if (state.replies?.[args.waitId]) throw "already_answered";
+          (state.replies ??= {})[args.waitId] = args;
+          return state.replyStatus ?? "queued";
+        }
+        case "wait_reply_status": return state.replyStatus ?? "queued";
         case "agent_launch_failure": return state.launchFailure ?? null;
         case "task_delete": {
           const gone = state.file.tasks.find((t) => t.id === args.id);
@@ -750,4 +758,75 @@ scene("a conversation an agent moved into a Team task never opened before gets i
   const page = await open(placed);
   await taskEl(page, "t-release").locator(".task-row").click();
   await expect.poll(() => tabTitles(page), { timeout: 8000 }).toEqual(["Release plan", "Changelog"]);
+});
+
+const guardedState = (overrides = {}) => {
+  const sample = state();
+  sample.agents = sample.agents.filter((a) => ["claude-r", "codex-r"].includes(a.name)).map((a) => a.name !== "codex-r" ? a : {
+    ...a, status: "needs_reply", wait_kind: "turn_question", wait_id: "wait-A", session_id: "session-A", pane_id: "%2",
+    last_message: "Which release should I build?", ...overrides,
+  });
+  sample.file.tasks = [{ ...release, agents: ["claude-r", "codex-r"] }];
+  return sample;
+};
+const replyCalls = (page) => page.evaluate("window.__calls.reply_to_wait ?? []");
+
+scene("guarded reply sends the typed answer to the exact live wait once, even while delivery is pending", async (open) => {
+  const page = await open(guardedState());
+  const row = waitRow(page, "Review release PR");
+  await row.locator(".wait-reply-open").click();
+  await row.getByRole("textbox", { name: "Reply text" }).fill("Cancelled draft");
+  await page.evaluate("window.__cancelledReplyForm = document.querySelector('.wait-reply-form')");
+  await row.getByRole("button", { name: "Cancel", exact: true }).click();
+  await row.locator(".wait-reply-open").click();
+  await row.getByRole("textbox", { name: "Reply text" }).fill("Build the stable release.");
+  await page.evaluate("window.__cancelledReplyForm.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }))");
+  expect(await replyCalls(page)).toHaveLength(0);
+  await page.evaluate("window.__hold('reply_to_wait'); window.__replyForm = document.querySelector('.wait-reply-form')");
+  await row.getByRole("button", { name: "Send", exact: true }).click();
+  await expect.poll(() => replyCalls(page)).toHaveLength(1);
+  const [sent] = await replyCalls(page);
+  expect(sent).toMatchObject({ name: "codex-r", sessionId: "session-A", paneId: "%2", waitId: "wait-A", text: "Build the stable release." });
+  expect(sent.requestId).toEqual(expect.any(String));
+  // A second form submission cannot race the first invoke.
+  await page.evaluate("window.__replyForm.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }))");
+  expect(await replyCalls(page)).toHaveLength(1);
+  await page.evaluate("window.__unhold('reply_to_wait')");
+  await expect.poll(() => row.locator(".wait-reply-status").textContent()).toMatch(/queued|sending/i);
+  await shot(page, "guarded-reply-queued");
+});
+
+scene("a replacement wait with the same timestamp cannot receive the old draft", async (open) => {
+  const page = await open(guardedState());
+  const row = waitRow(page, "Review release PR");
+  await row.locator(".wait-reply-open").click();
+  await row.getByRole("textbox", { name: "Reply text" }).fill("Answer for wait A");
+  await page.evaluate("window.__oldReplyForm = document.querySelector('.wait-reply-form')");
+  await emitAgents(page, `(a) => a.name === "codex-r" ? { ...a, wait_id: "wait-B", last_message: "A different question?" } : a`);
+  await expect.poll(() => row.locator(".wait-reply-form").count()).toBe(0);
+  await page.evaluate("window.__oldReplyForm.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }))");
+  expect(await replyCalls(page)).toHaveLength(0);
+  await row.locator(".wait-reply-open").click();
+  expect(await row.getByRole("textbox", { name: "Reply text" }).inputValue()).toBe("");
+  await row.getByRole("textbox", { name: "Reply text" }).fill("Answer for wait B");
+  await row.getByRole("button", { name: "Send", exact: true }).click();
+  await expect.poll(() => replyCalls(page)).toHaveLength(1);
+  expect((await replyCalls(page))[0]).toMatchObject({ waitId: "wait-B", text: "Answer for wait B" });
+});
+
+scene("Reply is limited to identified Claude and Codex turn waits, excluding native tools and old waits", async (open) => {
+  for (const overrides of [
+    { status: "needs_approval", wait_kind: "approval" },
+    { wait_kind: "question_tool", pending_questions: ["Which option?"], pending_question_ids: ["tool-1"] },
+    { wait_kind: undefined, wait_id: undefined }, { session_id: null }, { pane_id: undefined },
+    { kind: "kimi" }, { exited: true },
+  ]) {
+    const page = await open(guardedState(overrides));
+    await chip(page, "Review release PR").waitFor();
+    expect(await page.locator(".wait-reply:not([hidden]) .wait-reply-open").count()).toBe(0);
+  }
+  for (const kind of ["claude", "codex"]) {
+    const page = await open(guardedState({ kind, wait_kind: "turn_done", turn_done: true }));
+    await expect.poll(() => page.locator(".wait-reply:not([hidden]) .wait-reply-open").count()).toBe(1);
+  }
 });

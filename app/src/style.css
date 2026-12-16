@@ -5128,3 +5128,13 @@ body.fullscreen.side-hidden .team-bar {
   line-height: 16px;
   vertical-align: 1px;
 }
+
+.wait-reply { margin: 4px 0 0 16px; font-size: 12px; }
+.wait-reply[hidden] { display: none; }
+.wait-reply button { color: var(--text-2); padding: 3px 6px; border-radius: var(--radius); }
+.wait-reply button:hover { background: var(--bg-hover); }
+.wait-reply button:disabled { opacity: 0.55; }
+.wait-reply-form { display: flex; flex-wrap: wrap; gap: 4px; margin-top: 4px; }
+.wait-reply-form input { flex: 1 1 100%; min-width: 0; font: inherit; color: var(--text); background: var(--bg); border: 1px solid var(--line); border-radius: var(--radius); padding: 5px; }
+.wait-reply-status { color: var(--text-2); overflow-wrap: anywhere; }
+.wait-reply-status:empty { display: none; }

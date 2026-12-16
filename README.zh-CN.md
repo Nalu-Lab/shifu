@@ -140,6 +140,7 @@ shifu new codex ~/Workspace/game --task 游戏 --project ~/Workspace
 |---|---|
 | 同一任务开两个 Agent，把其中一个标签拖到右边 | 两个 Agent 各自的终端界面左右并排 |
 | 点击顶部「在等你」里的另一条会话 | 切到它所在的任务，并激活对应终端 |
+| 在「在等你」里点 Claude 或 Codex 的「回复…」 | 输入一行最多 200 个字符的回复。对话换到下一轮时，Shifu 会停止发送旧回复。遇到权限请求、选项题或无法确认是否送达时，请打开原对话查看。 |
 | 点左上角「+」，再切换 Agent | 在同一张表单选择项目、Agent、模型与思考档位；选项以本机实际可用内容为准 |
 
 <p align="center"><img src="docs/images/shifu-workflow.gif" width="960" alt="操作演示：将 Claude Code 与 Codex 分屏，切换到等待中的会话，再选择新任务的 Agent。"></p>

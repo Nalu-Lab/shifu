@@ -49,6 +49,9 @@ pub struct AgentView {
     pub wait_id: Option<String>,
     /// Claude's session id as the hooks recorded it; Jev's log names turns by it. `None` before the first hook.
     pub session_id: Option<String>,
+    /// The pane shown when a reply was composed. A resume may reuse the session on a different pane.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pane_id: Option<String>,
     /// Its last report was a finished turn (`Agent::turn_done`); only such a conversation is offered for closing.
     pub turn_done: bool,
     /// The record's revision (`Agent::rev`): a close goes ahead only while it is still this one.
@@ -138,6 +141,7 @@ pub fn build_view(
         wait_kind,
         wait_id,
         session_id: agent.session_id.clone(),
+        pane_id: agent.pane_id.clone(),
         turn_done: agent.turn_done,
         rev: agent.rev,
         exited: status == Status::Exited,
@@ -145,6 +149,26 @@ pub fn build_view(
         restartable: shifu::app_session::restartable(agent),
         held: None,
     }
+}
+
+/// A desktop reply is a short, literal line. Never turn it into a file pointer or a terminal key sequence.
+pub fn queue_reply(home: &Path, record: &Agent, session_id: &str, pane_id: &str, wait_id: &str,
+                   request_id: &str, text: &str) -> Result<shifu::inbox::Phase, String> {
+    if request_id.is_empty() || text.chars().count() > 200
+        || text.chars().any(|c| c.is_control() || matches!(c, '\u{2028}' | '\u{2029}'))
+    {
+        return Err("invalid_reply".into());
+    }
+    // A Codex question tool may only be visible in the transcript. Do not rely on the sidebar's cached copy.
+    // A retry for an earlier wait can only get its existing receipt, even if a new question is pending.
+    if record.kind == agent::Kind::Codex && record.session_id.as_deref() == Some(session_id)
+        && record.wait_shown(record.status).1.as_deref() == Some(wait_id)
+        && crate::search::SearchCache::open_questions_now(session_id) != Ok(0)
+    {
+        return Err("stale_wait".into());
+    }
+    let id = format!("reply-{request_id}");
+    shifu::inbox::enqueue_reply(home, record, &id, text, session_id, pane_id, wait_id).map(|input| input.phase)
 }
 
 #[derive(Default)]
@@ -702,10 +726,39 @@ mod tests {
         record.wait = shifu::agent::WaitRecord::default().begin(shifu::status::WaitKind::TurnQuestion, "Stop", "k".into(), None);
         let id = record.wait.current.as_ref().unwrap().id.clone();
         let json = serde_json::to_value(build_view(&record, &panes(&[("%1", false)]), None, None)).unwrap();
+        assert_eq!(json["pane_id"], "%1");
         assert_eq!((json["wait_kind"].as_str(), json["wait_id"].as_str()), (Some("turn_question"), Some(id.as_str())));
         // Its pane is gone: it waits on nobody now, whatever the record still says.
         let json = serde_json::to_value(build_view(&record, &panes(&[]), None, None)).unwrap();
         assert_eq!((json["wait_kind"].as_str(), json.get("wait_id")), (Some("none"), None));
+    }
+
+    #[test]
+    fn desktop_reply_keeps_the_viewed_target_and_reuses_its_receipt() {
+        let home = std::env::temp_dir().join(format!("shifu-view-reply-{}", std::process::id()));
+        let mut record = agent("waiting", Status::NeedsReply, Some("%1"));
+        record.session_id = Some("session-a".into());
+        record.wait = record.wait.begin(shifu::status::WaitKind::TurnQuestion, "Stop", "a".into(), None);
+        let view = build_view(&record, &panes(&[("%1", false)]), None, None);
+        let wait_id = view.wait_id.unwrap();
+        let session = view.session_id.unwrap();
+        let pane = view.pane_id.unwrap();
+        let reply = |record: &Agent, id: &str, text: &str| queue_reply(&home, record, &session, &pane, &wait_id, id, text);
+        std::fs::create_dir_all(home.join("agents")).unwrap();
+        let save = |a: &Agent| std::fs::write(home.join("agents/waiting.json"), serde_json::to_vec(a).unwrap()).unwrap();
+        save(&record);
+        for invalid in ["a\nb", "a\tb", &"好".repeat(201)] {
+            assert_eq!(reply(&record, "r1", invalid).unwrap_err(), "invalid_reply");
+        }
+        assert_eq!(reply(&record, "r1", "继续"), Ok(shifu::inbox::Phase::Queued));
+        let receipt = shifu::inbox::receipt(&home, &record.name, "reply-r1").unwrap();
+        assert_eq!(receipt.text, "继续");
+        assert_eq!(receipt.wait_id.as_deref(), Some(wait_id.as_str()));
+        record.wait = record.wait.begin(shifu::status::WaitKind::TurnQuestion, "Stop", "b".into(), None);
+        save(&record);
+        assert_eq!(reply(&record, "r2", "继续").unwrap_err(), "stale_wait");
+        assert_eq!(reply(&record, "r1", "继续"), Ok(receipt.phase));
+        std::fs::remove_dir_all(home).unwrap();
     }
 
     #[test]

@@ -75,6 +75,9 @@ pub struct Input {
     pub id: String,
     pub agent: String,
     pub session_id: Option<String>,
+    /// Only explicit replies are bound to a particular wait.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wait_id: Option<String>,
     /// The Codex process at the welcome prompt, before it has a native session ID. A respawn can reuse the pane.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub startup_pane_pid: Option<u32>,
@@ -239,20 +242,20 @@ pub fn enqueue(
     expires_at: Option<u64>,
     stop_file: Option<&Path>,
 ) -> Res<Input> {
-    enqueue_input(home, agent, id, text, expires_at, stop_file, None, None, None)
+    enqueue_input(home, agent, id, text, expires_at, stop_file, None, None, None, None)
 }
 
 /// `enqueue`, recording the conversation that sends it (#359).
 pub fn enqueue_from(home: &Path, agent: &Agent, id: &str, text: &str, from: Option<&str>, expires_at: Option<u64>,
                     stop_file: Option<&Path>) -> Res<Input> {
-    enqueue_input(home, agent, id, text, expires_at, stop_file, None, from, None)
+    enqueue_input(home, agent, id, text, expires_at, stop_file, None, from, None, None)
 }
 
 /// `enqueue_from`, saying what kind of message it is (#366).
 #[allow(clippy::too_many_arguments)]
 pub fn enqueue_sent(home: &Path, agent: &Agent, id: &str, text: &str, from: Option<&str>, sent_as: SentAs,
                     expires_at: Option<u64>, stop_file: Option<&Path>) -> Res<Input> {
-    enqueue_input(home, agent, id, text, expires_at, stop_file, None, from, Some(sent_as))
+    enqueue_input(home, agent, id, text, expires_at, stop_file, None, from, Some(sent_as), None)
 }
 
 /// A task introduction may already have a receipt even when the membership index was not saved.
@@ -261,7 +264,7 @@ pub fn enqueue_introduction(home: &Path, agent: &Agent, task_id: &str, text: &st
     let prefix = format!("goal-{task_id}-");
     let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
     let id = format!("{prefix}{}", stamp.as_nanos());
-    enqueue_input(home, agent, &id, text, None, None, Some(&prefix), None, None)
+    enqueue_input(home, agent, &id, text, None, None, Some(&prefix), None, None, None)
 }
 
 fn previous_introduction(dir: &Path, prefix: &str, agent: &Agent, startup_pane_pid: Option<u32>, text: &str) -> Res<Option<Input>> {
@@ -271,7 +274,7 @@ fn previous_introduction(dir: &Path, prefix: &str, agent: &Agent, startup_pane_p
         let Some(id) = p.file_name().and_then(|n| n.to_str()).and_then(|n| n.strip_suffix(".json")) else { continue };
         if !id.starts_with(prefix) { continue; }
         let old = read(&p)?;
-        if old.id == id && same_conversation(&old, agent) && old.startup_pane_pid == startup_pane_pid
+        if old.wait_id.is_none() && old.id == id && same_conversation(&old, agent) && old.startup_pane_pid == startup_pane_pid
             && original_text(&old).is_ok_and(|t| t == text) && old.expires_at.is_none() && old.stop_file.is_none()
         {
             return Ok(Some(old));
@@ -280,14 +283,35 @@ fn previous_introduction(dir: &Path, prefix: &str, agent: &Agent, startup_pane_p
     Ok(None)
 }
 
+fn active_reply(agent: &Agent, wait_id: &str) -> bool {
+    use crate::status::WaitKind;
+    matches!(agent.kind, Kind::Codex | Kind::Claude)
+        && agent.status == Status::NeedsReply
+        && agent.wait.current.as_ref().is_some_and(|wait| {
+            matches!(wait.kind, WaitKind::TurnQuestion | WaitKind::TurnDone) && wait.id == wait_id
+        })
+}
+
+/// The request id identifies a retry. A different request cannot claim the same wait.
+pub fn enqueue_reply(home: &Path, agent: &Agent, id: &str, text: &str, session_id: &str,
+                     pane: &str, wait_id: &str) -> Res<Input> {
+    if session_id.trim().is_empty() || pane.trim().is_empty() || wait_id.trim().is_empty()
+        || agent.session_id.as_deref() != Some(session_id) || agent.pane_id.as_deref() != Some(pane)
+        || !matches!(agent.kind, Kind::Claude | Kind::Codex)
+    {
+        return Err("stale_wait".into());
+    }
+    enqueue_input(home, agent, id, text, None, None, None, None, None, Some(wait_id))
+}
+
 #[allow(clippy::too_many_arguments)]
 fn enqueue_input(home: &Path, agent: &Agent, id: &str, text: &str, expires_at: Option<u64>,
                  stop_file: Option<&Path>, introduction_prefix: Option<&str>, from: Option<&str>,
-                 sent_as: Option<SentAs>) -> Res<Input> {
+                 sent_as: Option<SentAs>, wait_id: Option<&str>) -> Res<Input> {
     if !matches!(agent.kind, Kind::Codex | Kind::Claude) {
         return Err("queued input currently supports Codex and Claude conversations".into());
     }
-    if !matches!(
+    if wait_id.is_none() && !matches!(
         agent.status,
         Status::Running | Status::Idle | Status::NeedsReply
     ) {
@@ -321,6 +345,36 @@ fn enqueue_input(home: &Path, agent: &Agent, id: &str, text: &str, expires_at: O
     let dest = path(home, &agent.name, id)?;
     let dir = dest.parent().unwrap();
     let _lock = lock(dir)?;
+    if let Some(wait) = wait_id {
+        let current = current_conversation(home, &agent.name).map_err(|_| "stale_wait")?;
+        if current.name != agent.name || current.created_at != agent.created_at || current.cwd != agent.cwd
+            || current.kind != agent.kind || current.session_id != agent.session_id || current.pane_id != agent.pane_id
+        {
+            return Err("stale_wait".into());
+        }
+        // Acknowledgement can be lost after the agent has already moved on.
+        if dest.try_exists().map_err(|e| e.to_string())? {
+            let old = read(&dest)?;
+            return if old.id == id && matches(&old, &current) && old.wait_id.as_deref() == Some(wait)
+                && original_text(&old)? == text
+            {
+                Ok(old)
+            } else {
+                Err("message id already belongs to different input".into())
+            };
+        }
+        if !active_reply(&current, wait) {
+            return Err("stale_wait".into());
+        }
+        let mut claimed = false;
+        scan_inputs(home, &agent.name, |_, row| {
+            claimed |= same_conversation(&row, &current) && row.wait_id.as_deref() == Some(wait)
+                && row.phase != Phase::Cancelled;
+        })?;
+        if claimed {
+            return Err("already_answered".into());
+        }
+    }
     if let Some(prefix) = introduction_prefix
         && let Some(old) = previous_introduction(dir, prefix, agent, startup_pane_pid, text)?
     {
@@ -328,7 +382,7 @@ fn enqueue_input(home: &Path, agent: &Agent, id: &str, text: &str, expires_at: O
     }
     if dest.exists() {
         let old = read(&dest)?;
-        return if matches(&old, agent)
+        return if old.wait_id.is_none() && matches(&old, agent)
             && old.startup_pane_pid == startup_pane_pid
             && original_text(&old)? == text
             && old.expires_at == expires_at
@@ -364,6 +418,7 @@ fn enqueue_input(home: &Path, agent: &Agent, id: &str, text: &str, expires_at: O
         id: id.into(),
         agent: agent.name.clone(),
         session_id,
+        wait_id: wait_id.map(str::to_owned),
         startup_pane_pid,
         pane,
         cwd: agent.cwd.clone(),
@@ -706,6 +761,19 @@ pub fn composer_contains(kind: Kind, screen: &str, expected: &str) -> bool {
     }
     rest.is_empty()
 }
+fn reply_changed(home: &Path, input: &Input) -> bool {
+    input.wait_id.as_deref().is_some_and(|id| {
+        !current_conversation(home, &input.agent).is_ok_and(|a| matches(input, &a) && active_reply(&a, id))
+    })
+}
+
+fn cancel_stale(dest: &Path, input: &mut Input) -> Res<()> {
+    input.phase = Phase::Cancelled;
+    input.queue_wait = None;
+    input.reason = Some("stale_wait".into());
+    save(dest, input)
+}
+
 fn current_target(input: &Input, tmux: &Tmux) -> Res<bool> {
     let Some(agent) = crate::agent::load(&input.agent)? else {
         return Ok(false);
@@ -957,6 +1025,10 @@ impl InboxPump {
                 save(&dest, &input)?;
                 continue;
             }
+            if reply_changed(home, &input) {
+                cancel_stale(&dest, &mut input)?;
+                continue;
+            }
             let startup = input.session_id.is_none();
             let same_startup = input.startup_pane_pid.is_some() && input.startup_pane_pid == startup_pid;
             let same_target = matches(&input, agent);
@@ -1006,6 +1078,9 @@ impl InboxPump {
                     return note_wait(&dest, &mut input, QueueWait::Welcome);
                 }
                 if !current_target(&input, tmux)? {
+                    if input.wait_id.is_some() {
+                        return cancel_stale(&dest, &mut input);
+                    }
                     return note_wait(&dest, &mut input, QueueWait::Target);
                 }
                 // Persist before any bytes: a crash/ambiguous send can never cause an automatic retry.
@@ -1021,6 +1096,10 @@ impl InboxPump {
                 let buffer = format!("shifu-input-{}", input.id);
                 let result = (|| {
                     tmux.run(["set-buffer", "-b", &buffer, "--", &input.text])?;
+                    if reply_changed(home, &input) {
+                        let _ = tmux.run(["delete-buffer", "-b", &buffer]);
+                        return Ok(Phase::Cancelled);
+                    }
                     tmux.run(["paste-buffer", "-p", "-d", "-b", &buffer, "-t", &input.pane])?;
                     std::thread::sleep(std::time::Duration::from_millis(300));
                     let screen = tmux.run(["capture-pane", "-J", "-p", "-t", &input.pane])?;
@@ -1049,15 +1128,23 @@ impl InboxPump {
                     }
                     // Still under the inbox lock that `turn_ended` takes: no turn can end between this and Enter.
                     input.turns_ended = turns_ended(home, &input.agent, input.session_id.as_deref());
+                    if reply_changed(home, &input) {
+                        return Err("stale_wait".into());
+                    }
                     tmux.run(["send-keys", "-t", &input.pane, "Enter"])?;
-                    Ok::<_, String>(())
+                    Ok::<_, String>(Phase::Written)
                 })();
-                input.phase = if result.is_ok() {
-                    Phase::Written
-                } else {
-                    Phase::Unknown
-                };
-                input.reason = result.err();
+                match result {
+                    Ok(Phase::Cancelled) => return cancel_stale(&dest, &mut input),
+                    Ok(phase) => {
+                        input.phase = phase;
+                        input.reason = None;
+                    }
+                    Err(reason) => {
+                        input.phase = Phase::Unknown;
+                        input.reason = Some(reason);
+                    }
+                }
                 save(&dest, &input)?;
                 Ok(())
             });
@@ -1940,3 +2027,6 @@ mod tests {
         assert!(!same("first    secondword", "first\tsecond word"));
     }
 }
+
+#[cfg(test)]
+mod reply_tests;

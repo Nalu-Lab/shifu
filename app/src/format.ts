@@ -38,6 +38,7 @@ export interface AgentView {
   wait_kind?: "none" | "approval" | "question_tool" | "turn_question" | "turn_done";
   /** The id of the wait the hooks recorded; absent when there is none (a wait from before ids were recorded). */
   wait_id?: string;
+  pane_id?: string;
   /** Claude's session id from the hooks; null before the first one. */
   session_id?: string | null;
   /** Its last report was a finished turn (`Agent::turn_done`); absent in records from before the marker. */
