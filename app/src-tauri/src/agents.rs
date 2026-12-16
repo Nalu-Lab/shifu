@@ -48,7 +48,8 @@ pub struct AgentView {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub wait_id: Option<String>,
     /// "Not now": that wait is put aside until then (Unix seconds; `shifu::snooze`), and is left out of Waiting for you,
-    /// the Dock badge and ⌘J. Absent once its time has come, so the list changes then and the page is told.
+    /// the Dock badge and ⌘J while it is ahead (the page compares it with its clock). Once passed it stays for a while
+    /// (`snooze::KEEP_SECS`): the wait came back then, and its idle time for sleep counts from it.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub snoozed_until: Option<u64>,
     /// Claude's session id as the hooks recorded it; Jev's log names turns by it. `None` before the first hook.
@@ -170,7 +171,7 @@ fn apply_snoozes(views: &mut [AgentView], agents: &[Agent], complete: bool, home
     if snoozes.is_empty() { return; }
     for view in views.iter_mut() {
         let Some(agent) = agents.iter().find(|a| a.name == view.name) else { continue };
-        view.snoozed_until = snoozes.of(agent, agent.status, now);
+        view.snoozed_until = snoozes.time_of(agent, agent.status);
     }
     if complete && !agents.is_empty() {
         shifu::snooze::prune(home, &snoozes, agents, now);
@@ -417,7 +418,10 @@ struct SignoffsWatch(Option<Vec<(std::ffi::OsString, u64, std::time::SystemTime)
 
 impl SignoffsWatch {
     fn changed(&mut self, home: &Path) -> bool {
-        let mut now: Vec<_> = std::fs::read_dir(home.join("signoffs")).into_iter().flatten().flatten()
+        // Not followed through a link, as `shifu::sign` refuses one.
+        let dir = home.join("signoffs");
+        let real = dir.symlink_metadata().is_ok_and(|m| m.is_dir());
+        let mut now: Vec<_> = std::fs::read_dir(&dir).into_iter().filter(|_| real).flatten().flatten()
             .filter_map(|e| e.metadata().ok().map(|m| (e.file_name(), m.len(), m.modified().unwrap_or(std::time::UNIX_EPOCH))))
             .collect();
         now.sort();
@@ -909,8 +913,10 @@ mod tests {
         apply_snoozes(&mut views_c, std::slice::from_ref(&a), false, &home, 1000);
         assert_eq!(std::fs::read_dir(home.join("snoozes")).unwrap().count(), 2);
         std::fs::remove_file(home.join("snoozes").join(format!("{}.json", id(&c)))).unwrap();
-        // a's time comes: shown again, and its snooze is gone too.
-        assert_eq!(views(&[a.clone(), b.clone()], 5000), [None, None]);
+        // a's time comes: the page still learns when it came back; the snooze goes once that is long past.
+        assert_eq!(views(&[a.clone(), b.clone()], 5000), [Some(5000), None]);
+        assert_eq!(std::fs::read_dir(home.join("snoozes")).unwrap().count(), 1);
+        assert_eq!(views(&[a.clone(), b.clone()], 5000 + shifu::snooze::KEEP_SECS), [Some(5000), None], "read before the prune");
         assert_eq!(std::fs::read_dir(home.join("snoozes")).unwrap().count(), 0);
         std::fs::remove_dir_all(home).unwrap();
     }

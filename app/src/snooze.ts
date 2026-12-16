@@ -30,14 +30,16 @@ export function snoozeChoices(now: Date): { key: SnoozeChoice; label: string; un
   ];
 }
 
-/** Whether the wait `agent` shows is snoozed at `nowSecs`. The backend drops `snoozed_until` once its time comes; the
- *  clock is checked here too, so the row comes back on time even between two reads. */
+/** Whether the wait `agent` shows is snoozed at `nowSecs`. The backend keeps `snoozed_until` for a while after its time
+ *  (when the wait came back, for sleep: memory.ts `toSleep`), so the clock decides; the store wakes at that time. */
 export const isSnoozed = (agent: Pick<AgentView, "snoozed_until">, nowSecs: number): boolean =>
   typeof agent.snoozed_until === "number" && agent.snoozed_until > nowSecs;
 
 /** What a "Not now" press is bound to (onetap.ts): the conversation and the wait it shows. A row without a recorded
  *  wait (one from before wait ids, or a Codex question read from the transcript) cannot be snoozed. */
-export function snoozeIdentity(agent: Pick<AgentView, "name" | "wait_id" | "status" | "exited">): string | null {
+export function snoozeIdentity(agent: Pick<AgentView, "name" | "wait_id" | "status" | "exited" | "pending_questions">): string | null {
   if (agent.exited || !agent.wait_id?.trim() || (agent.status !== "needs_reply" && agent.status !== "needs_approval")) return null;
+  // A row that shows Codex questions read from the transcript would hide them too: they have no wait id of their own.
+  if (agent.pending_questions?.length) return null;
   return JSON.stringify([agent.name, agent.wait_id]);
 }

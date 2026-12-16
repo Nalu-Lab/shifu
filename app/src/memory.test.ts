@@ -135,8 +135,10 @@ describe("memory line", () => {
     const now = 1000 + 5 * 3600;
     const names = (until?: number) => toSleep(r, lookup([seen("old", "needs_reply", null, { snoozed_until: until })]), new Set(), now, 4).map((a) => a.name);
     expect(names(now + 3600)).toEqual([]);
-    // Its time has come: it sleeps by the usual rule.
-    expect(names(now)).toEqual(["old"]);
+    // Its time has come: it has been waiting since then, so it sleeps once that is the set hours ago.
+    expect(names(now)).toEqual([]);
+    expect(names(now - 4 * 3600 + 1)).toEqual([]);
+    expect(names(now - 4 * 3600)).toEqual(["old"]);
     expect(names()).toEqual(["old"]);
     // Nor offered when the person frees memory by hand.
     expect(idleToClose(r, lookup([seen("old", "needs_reply", null, { snoozed_until: now + 60 })]), new Set(), now)).toEqual([]);

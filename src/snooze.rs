@@ -22,6 +22,11 @@ use std::path::{Path, PathBuf};
 /// leaves room for a clock change and refuses an end time that is plainly wrong.
 pub const MAX_SECS: u64 = 48 * 3600;
 
+/// How long a snooze is kept after its time has come, while its wait is still on: the window counts a returned wait's
+/// idle time from its return, not from when the wait began, so an overnight snooze is not put to sleep the moment it
+/// comes back (app/src/memory.ts `toSleep`; the longest sleep setting is a day).
+pub const KEEP_SECS: u64 = 48 * 3600;
+
 /// One snooze, as stored in `snoozes/<wait id>.json`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Snooze {
@@ -87,12 +92,20 @@ impl Snoozes {
         self.0.get(&id).map(|s| s.until).filter(|&until| until > now)
     }
 
+    /// The time of the snooze set on the wait `agent` shows now, whether or not it has come yet (`None` when it shows
+    /// no wait or its wait was not snoozed). The window hides the wait while it is ahead, and counts its idle time from
+    /// it once passed.
+    pub fn time_of(&self, agent: &Agent, status: Status) -> Option<u64> {
+        let id = agent.wait_shown(status).1?;
+        self.0.get(&id).map(|s| s.until)
+    }
+
     /// The wait ids whose snooze is stale: no conversation in `agents` is in that wait any more (it ended, or a new
-    /// one replaced it), or its time has come.
+    /// one replaced it), or its time came over `KEEP_SECS` ago.
     pub fn stale(&self, agents: &[Agent], now: u64) -> Vec<String> {
         let live: std::collections::HashSet<&str> = agents.iter().filter_map(current_wait).collect();
         let mut out: Vec<String> = self.0.values()
-            .filter(|s| s.until <= now || !live.contains(s.wait_id.as_str()))
+            .filter(|s| s.until.saturating_add(KEEP_SECS) <= now || !live.contains(s.wait_id.as_str()))
             .map(|s| s.wait_id.clone())
             .collect();
         out.sort();
@@ -130,12 +143,12 @@ pub fn set(home: &Path, agent: &Agent, wait_id: &str, until: u64, now: u64) -> R
     Ok(snooze)
 }
 
-/// Removes only the snoozes of `snoozes` whose time has come: for when the list of conversations may be incomplete
+/// Removes only the snoozes of `snoozes` whose time came over `KEEP_SECS` ago: for when the list of conversations may be incomplete
 /// (a record could not be read), so a wait that is not seen may still be on.
 pub fn prune_expired(home: &Path, snoozes: &Snoozes, now: u64) -> usize {
     let dir = dir(home);
     if !dir.symlink_metadata().is_ok_and(|m| m.is_dir()) { return 0; }
-    snoozes.0.values().filter(|s| s.until <= now).map(|s| s.wait_id.clone()).collect::<Vec<_>>().into_iter()
+    snoozes.0.values().filter(|s| s.until.saturating_add(KEEP_SECS) <= now).map(|s| s.wait_id.clone()).collect::<Vec<_>>().into_iter()
         .filter(|id| valid_wait_id(id) && std::fs::remove_file(dir.join(format!("{id}.json"))).is_ok())
         .count()
 }
@@ -196,8 +209,9 @@ mod tests {
         assert_eq!(snoozes.of(&agent, Status::NeedsReply, 4599), Some(4600));
         // Its time has come: shown again, and the record is stale.
         assert_eq!(snoozes.of(&agent, Status::NeedsReply, 4600), None);
-        assert_eq!(snoozes.stale(std::slice::from_ref(&agent), 4599), Vec::<String>::new());
-        assert_eq!(snoozes.stale(std::slice::from_ref(&agent), 4600), vec![wait.clone()]);
+        assert_eq!(snoozes.time_of(&agent, Status::NeedsReply), Some(4600), "its time stays known once passed");
+        assert_eq!(snoozes.stale(std::slice::from_ref(&agent), 4600 + KEEP_SECS - 1), Vec::<String>::new());
+        assert_eq!(snoozes.stale(std::slice::from_ref(&agent), 4600 + KEEP_SECS), vec![wait.clone()]);
         // A wait the pane no longer shows (it exited) is not snoozed either.
         assert_eq!(snoozes.of(&agent, Status::Exited, 1000), None);
     }
@@ -263,18 +277,19 @@ mod tests {
         b.wait = b.wait.begin(WaitKind::TurnDone, "Stop", "k2".into(), None);
         let agents = [a.clone(), b.clone(), expiring.clone()];
         let snoozes = Snoozes::load(&home.0);
-        assert_eq!(prune(&home.0, &snoozes, &agents, 2000), 3, "b's old wait, the gone conversation's, the expired one");
+        assert_eq!(prune(&home.0, &snoozes, &agents, 2000), 2, "b's old wait and the gone conversation's");
+        assert_eq!(prune(&home.0, &Snoozes::load(&home.0), &agents, 1500 + KEEP_SECS), 1, "the one whose time came long ago");
+        let later = 1500 + KEEP_SECS;
         let mut left: Vec<String> = std::fs::read_dir(&folder).unwrap().map(|e| e.unwrap().file_name().into_string().unwrap()).collect();
         left.sort();
         let mut expected = vec![format!("{}.json", id(&a)), "notes.txt".to_string(), "w-ab-9.json".to_string()];
         expected.sort();
         assert_eq!(left, expected);
-        assert_eq!(Snoozes::load(&home.0).of(&a, Status::NeedsReply, 2000), Some(5000));
-        // With the list maybe incomplete, only an expired snooze goes.
-        set(&home.0, &b, &id(&b), 2500, 2000).unwrap();
-        assert_eq!(prune_expired(&home.0, &Snoozes::load(&home.0), 2400), 0);
-        assert_eq!(prune_expired(&home.0, &Snoozes::load(&home.0), 2500), 1);
-        assert_eq!(Snoozes::load(&home.0).of(&a, Status::NeedsReply, 2500), Some(5000));
+        assert_eq!(Snoozes::load(&home.0).time_of(&a, Status::NeedsReply), Some(5000));
+        // With the list maybe incomplete, only a snooze whose time came long ago goes.
+        set(&home.0, &b, &id(&b), later + 500, later).unwrap();
+        assert_eq!(prune_expired(&home.0, &Snoozes::load(&home.0), later + 500 + KEEP_SECS - 1), 1, "a's, set at 1000 for 5000");
+        assert_eq!(prune_expired(&home.0, &Snoozes::load(&home.0), later + 500 + KEEP_SECS), 1);
     }
 
     #[test]

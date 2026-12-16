@@ -99,6 +99,34 @@ describe("a snoozed wait leaves Waiting for you and the badge until its time", (
     expect(getWaitingList().map((w) => [w.agent.name, !!w.seen])).toEqual([["a", false]]);
   });
 
+  it("comes back at its time by itself: the backend's list does not change then, and it keeps its time", () => {
+    const snoozed = [agent("a", { snoozed_until: at(11) }), agent("b", { status_since: 200 })];
+    setAgents(snoozed);
+    expect(attentionCount()).toBe(1);
+    vi.advanceTimersByTime(3600 * 1000 + 100);
+    expect(getWaitingList().map((w) => w.agent.name)).toEqual(["a", "b"]);
+    expect(attentionCount()).toBe(2);
+  });
+
+  it("left in front through its time, it shows that it is back before it counts as seen", () => {
+    setAgents([agent("a", { snoozed_until: at(11) })]);
+    setActiveAgent("a");
+    vi.advanceTimersByTime(5000);
+    expect(getWaitingList()).toEqual([]);
+    vi.advanceTimersByTime(3600 * 1000 - 5000 + 100);
+    expect(getWaitingList().map((w) => [w.agent.name, !!w.seen])).toEqual([["a", false]]);
+  });
+
+  it("puts aside only the snoozed wait: Codex questions read from the transcript are still listed, as questions", () => {
+    const codex = agent("c", { kind: "codex", status: "needs_approval", wait_kind: "approval", waiting_for: "Bash：git push",
+      snoozed_until: at(11), pending_questions: ["Which branch?"], pending_question_ids: ["q-1"] });
+    const rows = waitingList([task], [codex], {}, at(10));
+    expect(rows.map((w) => [w.agent.name, w.agent.waiting_state_seen, w.agent.pending_questions])).toEqual([["c", true, ["Which branch?"]]]);
+    expect(snoozeIdentity(rows[0].agent)).toBeNull();
+    // With no question, the snoozed approval is not listed.
+    expect(waitingList([task], [{ ...codex, pending_questions: [], pending_question_ids: [] }], {}, at(10))).toEqual([]);
+  });
+
   it("a new wait on the same conversation is listed at once, whatever the old wait's snooze said", () => {
     // The backend matches a snooze to its wait id; a new wait arrives without `snoozed_until`.
     setAgents([agent("a", { snoozed_until: at(18) })]);

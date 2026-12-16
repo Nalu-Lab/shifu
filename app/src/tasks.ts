@@ -324,8 +324,17 @@ export function waitingList(tasks: readonly Task[], agents: readonly AgentView[]
   for (const agent of agents) {
     const task = taskOfAgent(tasks, agent.name);
     if (!task || (!needsYou(agent) && waitingPresentation(agent).status !== "asked")) continue;
-    if (isSnoozed(agent, nowSecs)) continue;
     const unseen = unseenWaitingAgent(agent, opened);
+    if (isSnoozed(agent, nowSecs)) {
+      // Only the snoozed wait is put aside: Codex questions read from the transcript, which have ids of their own,
+      // are still listed, as questions.
+      const shown = unseen ?? agent;
+      const questions = agent.kind === "codex" && !agent.exited ? shown.pending_questions ?? [] : [];
+      if (!questions.length) continue;
+      const only: WaitingAgent = { ...shown, waiting_state_seen: true };
+      out.push(unseen ? { agent: only, task } : { agent: only, task, seen: true });
+      continue;
+    }
     const unanswered = waitingGroup(agent) !== "new";
     if (!unseen) {
       if (unanswered) out.push({ agent, task, seen: true });

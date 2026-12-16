@@ -92,6 +92,24 @@ function refresh(): void {
   }
   agents = markAgents(rawAgents, seen);
   emit();
+  wakeAtSnoozeEnd(now);
+}
+
+let snoozeTimer: ReturnType<typeof setTimeout> | undefined;
+let snoozeTimerAt = Infinity;
+/** Wakes the list when the next snooze's time comes: the backend's list does not change then. The conversation in
+ *  front at that moment gets the usual moment to settle before it counts as seen, so the wait shows that it is back. */
+function wakeAtSnoozeEnd(now: number): void {
+  const next = Math.min(...rawAgents.map((a) => a.snoozed_until ?? Infinity).filter((t) => t > now));
+  if (next === snoozeTimerAt) return;
+  clearTimeout(snoozeTimer);
+  snoozeTimerAt = next;
+  if (next === Infinity) return;
+  snoozeTimer = setTimeout(() => {
+    snoozeTimerAt = Infinity;
+    settle();
+    refresh();
+  }, Math.max(0, (next - now) * 1000) + 50);
 }
 
 /** Must come before the first `setAgents`: what the user had seen when the app last ran. */
