@@ -7,7 +7,7 @@
 import { invoke } from "@tauri-apps/api/core";
 import type { AgentView } from "./format";
 import { tr } from "./i18n";
-import { getAgents } from "./store";
+import { getAgents, reportError } from "./store";
 import { replyIdentity, validReply } from "./waitreply";
 
 /** Option buttons shown; a question with more is answered in the free-text field or in its terminal. Claude's own
@@ -75,6 +75,9 @@ export class AskReply {
   private settled: string | null = null;
   /** A press found its wait gone: said on the row even after it shows the next wait. */
   private stale = "";
+  /** The question left the list while its answer was settled: if it comes back on the same wait, that answer was
+   *  given back (cancelled), and the buttons are offered again. */
+  private sawGone = false;
 
   /** `withQuestion`: show the question's text (a Waiting row already shows it as its line). `onOpen`: open the
    *  conversation's terminal. */
@@ -104,6 +107,7 @@ export class AskReply {
     this.input.addEventListener("input", () => {
       if (this.input.value.trim()) this.draftFor ??= this.identity;
       else this.draftFor = null;
+      this.markDraft();
       this.send.disabled = !!this.settled || !validReply(this.input.value);
       this.feedback.textContent = !this.input.value.trim() || validReply(this.input.value) ? this.stale
         : tr("请输入一行，不超过 200 字", "Enter one line of up to 200 characters.");
@@ -138,11 +142,19 @@ export class AskReply {
     if (this.settled && (!agent || replyIdentity(agent) !== this.settled)) {
       this.settled = null;
       if (!identity) this.feedback.textContent = "";
+    } else if (this.settled && !ask) {
+      this.sawGone = true;
+    } else if (this.settled && ask && this.sawGone) {
+      this.settled = null;
+      this.sawGone = false;
+      this.stale = "";
+      this.feedback.textContent = "";
     }
     if (identity !== this.identity) {
       this.identity = identity;
       this.input.value = "";
       this.draftFor = null;
+      this.markDraft();
       if (!this.settled) this.feedback.textContent = this.stale;
     }
     this.element.hidden = !ask && !this.settled;
@@ -199,6 +211,10 @@ export class AskReply {
 
   /** The question and wait shown when a press began: a new one that replaces them before the click gets nothing. */
   private bindPress(b: HTMLButtonElement): void {
+    // Space or Enter held on a focused button counts too: released on a new question, it sends nothing.
+    b.addEventListener("keydown", (e) => {
+      if ((e.key === " " || e.key === "Enter") && !e.repeat) this.pressed = this.identity;
+    });
     b.addEventListener("pointerdown", () => {
       this.pressed = this.identity;
       document.addEventListener("pointerup", () => setTimeout(() => { this.pressed = null; }), { once: true });
@@ -224,15 +240,19 @@ export class AskReply {
     this.stale = "";
     this.feedback.textContent = tr("正在提交答复", "Submitting answer");
     this.paintControls(true);
+    this.sawGone = false;
     void invoke<{ phase: Phase; input: string }>("answer_ask", {
       name: agent.name, askId: agent.ask.id, sessionId: agent.session_id, paneId: agent.pane_id, waitId: agent.wait_id, text,
     }).then(({ phase, input }) => {
-      if (typed && identity === this.identity) { this.input.value = ""; this.draftFor = null; }
-      this.settle(wait, phase);
+      if (typed && identity === this.identity) { this.input.value = ""; this.draftFor = null; this.markDraft(); }
+      this.settle(agent.name, wait, phase);
       if (pending(phase)) void this.poll(agent.name, input, wait);
     }).catch((error: unknown) => {
       const reason = String(error);
-      if (reason.includes("already_answered")) {
+      if (identity !== this.identity) {
+        // The panel shows another question now: what happened to this one is not said under that one.
+        if (this.settled === wait) this.settled = null;
+      } else if (reason.includes("already_answered")) {
         this.stale = taken();
         this.feedback.textContent = this.stale;
       } else {
@@ -248,11 +268,24 @@ export class AskReply {
 
   /** What became of an answer the backend took. The panel stays on its wait with it; a cancelled one frees the
    *  question to be answered again. */
-  private settle(wait: string | null, phase: Phase): void {
-    const here = wait !== null && (wait === this.settled || wait === waitOf(this.identity));
+  private settle(name: string, wait: string | null, phase: Phase): void {
+    const here = this.element.isConnected && wait !== null && (wait === this.settled || wait === waitOf(this.identity));
     if (phase === "cancelled" && this.settled === wait) this.settled = null;
     if (here) this.feedback.textContent = message(phase);
+    else if (phase === "cancelled" || phase === "unknown") {
+      // Its row moved on (or is gone): the outcome is still told, against the conversation it was for.
+      reportError(phase === "cancelled"
+        ? tr(`给「${name}」的答复没送进去，请打开原对话查看。`, `Your answer to “${name}” did not go in. Open the conversation to check.`)
+        : tr(`无法确认给「${name}」的答复是否送达，请打开原对话查看。`, `Delivery of your answer to “${name}” is unconfirmed. Open the conversation to check.`));
+    }
     this.update(this.agent);
+  }
+
+  /** A non-empty free-text answer keeps its conversation from being put to sleep (main.ts `withReplyEditors`). */
+  private markDraft(): void {
+    const name = this.input.value.trim() && this.identity ? this.agent?.name : undefined;
+    if (name) this.form.dataset.agent = name;
+    else delete this.form.dataset.agent;
   }
 
   private async poll(name: string, input: string, wait: string | null): Promise<void> {
@@ -263,8 +296,8 @@ export class AskReply {
       } catch {
         phase = "unknown";
       }
-      this.settle(wait, phase);
-      if (!pending(phase) || !this.element.isConnected) return;
+      this.settle(name, wait, phase);
+      if (!pending(phase)) return;
       await new Promise((resolve) => setTimeout(resolve, phase === "queued" ? 10000 : 2000));
     }
   }

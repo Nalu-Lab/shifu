@@ -19,6 +19,7 @@ const agent: AgentView = { name: "a", kind: "codex", cwd: "/w", dir_name: "w", b
 class FakeElement {
   className = ""; textContent = ""; title = ""; type = ""; placeholder = ""; value = "";
   hidden = false; disabled = false; isConnected = true;
+  dataset: Record<string, string> = {};
   readonly children: FakeElement[] = [];
   readonly attrs = new Map<string, string>();
   private readonly listeners = new Map<string, ((e: unknown) => void)[]>();
@@ -87,6 +88,9 @@ describe("which questions get buttons", () => {
     const done = { ...agent, ask: null, last_message: "Done." };
     expect(waitingList([t], [done], recordWaitingOpened({}, done))).toEqual([]);
     expect(waitingList([t], [agent], recordWaitingOpened({}, agent)).map((w) => [w.agent.name, w.seen])).toEqual([["a", true]]);
+    // Put to sleep while it waits on the question: still listed, as a question.
+    const asleep = { ...agent, status: "exited", exited: true, asleep: true } as AgentView;
+    expect(waitingList([t], [asleep]).map((w) => w.agent.name)).toEqual(["a"]);
   });
 });
 
@@ -208,6 +212,60 @@ describe("the panel", () => {
     expect(status(panel)).toMatch(/already answered\. nothing was sent/i);
     expect(option(panel, "Yes, merge").disabled).toBe(true);
     expect(vi.mocked(invoke).mock.calls).toHaveLength(2);
+  });
+
+  it("Space held on a button and released on a new question sends nothing", () => {
+    const panel = new AskReply(() => {});
+    panel.update(agent);
+    const yes = option(panel, "Yes, merge");
+    yes.fire("keydown", { key: " " });
+    live.agents = [{ ...agent, wait_id: "B", ask: { ...ask, id: "ask-you-2" } }];
+    panel.update(live.agents[0]);
+    yes.click();
+    expect(invoke).not.toHaveBeenCalled();
+    expect(status(panel)).toMatch(/nothing was sent/i);
+  });
+
+  it("an answer given elsewhere and then given back offers the buttons again", async () => {
+    vi.mocked(invoke).mockRejectedValueOnce("already_answered");
+    const panel = new AskReply(() => {});
+    panel.update(agent);
+    option(panel, "Yes, merge").click();
+    await flush();
+    expect(option(panel, "Not yet").disabled).toBe(true);
+    live.agents = [{ ...agent, ask: null }];
+    panel.update(live.agents[0]);
+    live.agents = [agent];
+    panel.update(agent);
+    expect(option(panel, "Not yet").disabled).toBe(false);
+    expect(status(panel)).toBe("");
+  });
+
+  it("what became of an answer is not said under the next question", async () => {
+    let fail: (e: string) => void = () => {};
+    vi.mocked(invoke).mockImplementationOnce(() => new Promise((_, reject) => { fail = reject; }) as never);
+    const panel = new AskReply(() => {});
+    panel.update(agent);
+    option(panel, "Yes, merge").click();
+    live.agents = [{ ...agent, wait_id: "B", ask: { ...ask, id: "ask-you-2" } }];
+    panel.update(live.agents[0]);
+    fail("already_answered");
+    await flush();
+    expect(status(panel)).not.toMatch(/already answered/i);
+    expect(option(panel, "Yes, merge").disabled).toBe(false);
+  });
+
+  it("a non-empty Other answer marks its conversation so it is not put to sleep", () => {
+    const panel = new AskReply(() => {});
+    panel.update(agent);
+    const form = part(panel, "ask-other");
+    const [input] = form.children;
+    input.value = "Later";
+    input.fire("input");
+    expect(form.dataset.agent).toBe("a");
+    input.value = "";
+    input.fire("input");
+    expect(form.dataset.agent).toBeUndefined();
   });
 
   it("a delivery the guard cancels gives the buttons back", async () => {
