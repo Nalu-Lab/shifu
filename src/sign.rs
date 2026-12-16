@@ -681,6 +681,29 @@ fn authenticate(_: &str) -> Res<()> {
     .into())
 }
 
+/// Refuses a caller that runs inside a Shifu conversation, judged as a master sign-off judges it (`master_refusal`:
+/// `SHIFU_ID` in its own or its ancestors' starting environment, or a Shifu pane among its ancestors or terminals).
+/// No dialog: used by `shifu reply` to a question asked of the person (`shifu ask --you`), which only the person
+/// answers. A caller that cannot be examined is refused too.
+pub(crate) fn refuse_conversation() -> Res<()> {
+    refuse_conversation_with(master_caller(&shifu_home()))
+}
+
+fn refuse_conversation_with(caller: Res<Caller>) -> Res<()> {
+    match caller.map(|caller| master_refusal(&caller)) {
+        Ok(Some(Refusal::Conversation)) => Err(tr(
+            "这个问题是问你本人的，只能由你在自己的终端或 Shifu 里回答，不能从 Shifu 对话里回答",
+            "This question was asked of the person: only you answer it, from a terminal of your own or Shifu, not from a Shifu conversation",
+        )
+        .into()),
+        Ok(_) => Ok(()),
+        Err(e) => Err(crate::trf!(
+            "无法确认回答的是你本人，没有记录答复：{e}",
+            "Could not confirm that you are the one answering, so no answer was recorded: {e}"
+        )),
+    }
+}
+
 /// The person, typing in a terminal of their own (not a Shifu conversation, the same check as a master sign-off),
 /// confirmed by macOS with Touch ID or their password. `reason` is what the dialog says is being approved. Used by
 /// `shifu computer resume`, which only the person may run.
@@ -1136,6 +1159,21 @@ mod tests {
         assert!(confirm_person_with(Ok(person()), "resume", dialog).is_ok());
         assert_eq!(*asked.borrow(), ["resume"]);
         assert!(confirm_person_with(Ok(person()), "resume", |_| Err("declined".into())).is_err());
+    }
+
+    #[test]
+    fn only_a_conversation_is_refused_an_answer_to_a_question_asked_of_the_person() {
+        // Inside a conversation, by its mark, a pane among its ancestors, or a pane's terminal: refused.
+        for caller in [Caller { marked: true, ..person() }, Caller { lineage: vec![900, 4000], ..person() },
+            Caller { terminal: Some("/dev/ttys040".into()), stdin: None, ..person() },
+            Caller { terminal: Some("/dev/ttys050".into()), stdin: Some("/dev/ttys050".into()), lineage: vec![900], ..person() }] {
+            assert!(refuse_conversation_with(Ok(caller)).is_err());
+        }
+        // A caller that cannot be examined is refused too.
+        assert!(refuse_conversation_with(Err("no process list".into())).is_err());
+        // The person: at a terminal of their own, or a program of theirs with no terminal (the app), may answer.
+        assert!(refuse_conversation_with(Ok(person())).is_ok());
+        assert!(refuse_conversation_with(Ok(Caller { terminal: None, stdin: None, ..person() })).is_ok());
     }
 
     #[test]

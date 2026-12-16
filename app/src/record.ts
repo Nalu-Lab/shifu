@@ -22,10 +22,12 @@ function who(name: string | null): string {
 /** What happened, in words, before its text: "Codex → Claude", "Claude asked Codex", "✓ Claude signed". */
 export function recordHead(e: RecordEvent): string {
   const [from, to] = [who(e.from), who(e.to)];
+  // A question asked of the person (`shifu ask --you`) has no one it went to, and its answer no one it came from.
+  const you = tr("你", "you");
   switch (e.kind) {
     case "told": return `${from} → ${to}`;
-    case "asked": return tr(`${from} 问 ${to}`, `${from} asked ${to}`);
-    case "answered": return tr(`${from} 回答 ${to}`, `${from} answered ${to}`);
+    case "asked": return tr(`${from} 问 ${e.to ? to : you}`, `${from} asked ${e.to ? to : you}`);
+    case "answered": return tr(`${e.from ? from : you} 回答 ${to}`, `${e.from ? from : you} answered ${to}`);
     case "reported": return tr(`${from} 向 ${to} 汇报`, `${from} reported to ${to}`);
     case "signed": return tr(`✓ ${from} 签字`, `✓ ${from} signed`);
     case "sent_back": return tr(`✗ ${from} 打回`, `✗ ${from} sent back`);

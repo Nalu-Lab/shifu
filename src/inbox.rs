@@ -569,6 +569,11 @@ pub fn cancel_current(home: &Path, name: &str, id: &str) -> Res<ReceiptSummary> 
     }).map(ReceiptSummary::from)
 }
 
+/// Whether a message with this id was ever queued to `agent` (its receipt is on disk).
+pub fn has_receipt(home: &Path, agent: &str, id: &str) -> bool {
+    path(home, agent, id).is_ok_and(|p| p.exists())
+}
+
 pub fn receipt(home: &Path, agent: &str, id: &str) -> Res<Input> {
     read(&path(home, agent, id)?)
 }
@@ -1249,6 +1254,14 @@ fn find_transcript(dir: &Path, suffix: &str, depth: usize) -> Option<PathBuf> {
     }
     None
 }
+/// A Codex session's transcript and how it stands now, for `ReplyTarget::codex_log`: the guard cancels the reply if
+/// the file changes before it is typed in.
+pub fn codex_reply_log(session: &str) -> Option<(PathBuf, FileStamp)> {
+    let path = transcript_path(Kind::Codex, session)?;
+    let stamp = FileStamp::read(&path).ok()?;
+    Some((path, stamp))
+}
+
 fn transcript_path(kind: Kind, session: &str) -> Option<PathBuf> {
     let home = PathBuf::from(std::env::var_os("HOME")?);
     match kind {
@@ -1429,7 +1442,7 @@ struct Ended {
 
 /// How many turns of `session` have ended, read under the inbox lock as a message is delivered (#366): a turn that
 /// ends after that makes the message an earlier turn's, even when the transcript did not grow. None: unreadable.
-fn turns_ended(home: &Path, name: &str, session: Option<&str>) -> Option<u64> {
+pub fn turns_ended(home: &Path, name: &str, session: Option<&str>) -> Option<u64> {
     let session = session.filter(|s| !s.is_empty())?;
     let stopped = read_stopped(&stopped_file(home, name).ok()?).ok()?;
     Some(stopped.get(session).map_or(0, |ended| ended.turns))
