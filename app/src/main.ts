@@ -151,6 +151,7 @@ import { TeamBar } from "./teambar";
 import { ComputerWatch, STOP_NOTICE } from "./computerwatch";
 import { AgentDrawer } from "./drawer";
 import { AskReply } from "./askreply";
+import { watchRows } from "./onetap";
 import { pauseAnimationsWhileAway, whileShown } from "./visibility";
 import { reportHidden } from "./backendhidden";
 import { SinceLooked } from "./since";
@@ -1100,6 +1101,8 @@ async function main() {
   // Above the drawer's terminal: the `shifu ask --you` question it waits on, with its buttons (decision queue step 4).
   const drawerAsk = new AskReply(() => { if (drawer.showing) drawer.show(drawer.showing); });
   drawer.top.append(drawerAsk.element);
+  // The drawer fills the area under the team bar: a line appearing there moves its buttons too.
+  watchRows(drawer.top, [drawer.element]);
   const renderDrawerAsk = () => drawerAsk.update(drawer.showing ? findAgent(drawer.showing) : null);
   /** The keyboard to `name`'s tab once it is laid out in front, unless something newer took the front meanwhile. */
   function focusSoon(name: string): void {

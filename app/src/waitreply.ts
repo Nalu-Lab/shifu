@@ -4,6 +4,7 @@ import type { AgentView } from "./format";
 import { tr } from "./i18n";
 import { getAgents, reportError } from "./store";
 import { dropButtonAnswer, noteButtonAnswer } from "./answered";
+import { MOVED, bindPress, movedText, takePress } from "./onetap";
 
 let nextReply = 0;
 const warnedRequests = new Set<string>();
@@ -69,8 +70,6 @@ export class WaitReply {
   private readonly quickButtons: HTMLButtonElement[] = [];
   /** A tap found its wait gone: said on the row even after it shows the next wait. */
   private staleTap = false;
-  /** The wait shown when a pointer went down on an answer button; null for a click without one (the keyboard). */
-  private pressed: string | null = null;
   private identity: string | null = null;
   private agent: AgentView | null = null;
   private form: HTMLFormElement | null = null;
@@ -90,14 +89,15 @@ export class WaitReply {
       const b = document.createElement("button");
       b.type = "button";
       b.textContent = answer.label;
-      // The wait the press began on: a new wait that replaces it before the click must not take the answer.
-      b.addEventListener("pointerdown", () => {
-        this.pressed = this.identity;
-        document.addEventListener("pointerup", () => setTimeout(() => { this.pressed = null; }), { once: true });
-      });
-      b.addEventListener("click", () => {
-        const pressed = this.pressed;
-        this.pressed = null;
+      // The row and the wait the press began on (#457): a new wait that replaces it, or another row that slides
+      // under the pointer, does not take the answer.
+      bindPress(b, () => this.identity);
+      b.addEventListener("click", (e) => {
+        const pressed = takePress(b, e);
+        if (pressed === MOVED) {
+          this.feedback.textContent = movedText();
+          return;
+        }
         if (answer.send) this.tap(answer.send, pressed);
         else if (this.sameWait(pressed)) this.edit(answer.prefill);
       });
@@ -155,7 +155,7 @@ export class WaitReply {
   }
 
   /** One tap: the text goes at once to the wait this row shows, through the same guarded path as a typed reply.
-   *  `pressed` is the wait shown when the press began (null from the keyboard). */
+   *  `pressed` is the wait shown when the press began (null for a click with no press, onetap.ts). */
   private tap(text: string, pressed: string | null = null): void {
     if (this.form || this.button.disabled || !this.identity || !this.agent) return;
     if (!this.sameWait(pressed)) return;

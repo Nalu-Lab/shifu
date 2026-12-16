@@ -10,6 +10,7 @@ import { tr } from "./i18n";
 import { getAgents, reportError } from "./store";
 import { replyIdentity, validReply } from "./waitreply";
 import { dropButtonAnswer, noteButtonAnswer } from "./answered";
+import { MOVED, bindPress, movedText, takePress } from "./onetap";
 
 /** Option buttons shown; a question with more is answered in the free-text field or in its terminal. Claude's own
  *  question tool allows four. */
@@ -67,7 +68,7 @@ export class AskReply {
   private identity: string | null = null;
   /** The options drawn now, so a poll that changes nothing rebuilds nothing (and a press is never cut short). */
   private drawn = "";
-  /** The identity shown when a pointer went down on a button; null for a click without one (the keyboard). */
+  /** The identity shown when the free-text answer's Enter or Send press began; null for one without a press. */
   private pressed: string | null = null;
   /** The identity the free-text answer was typed for. */
   private draftFor: string | null = null;
@@ -125,6 +126,14 @@ export class AskReply {
       if (!this.input.value.trim()) setTimeout(() => this.update(this.agent));
     });
     this.bindPress(this.send);
+    this.send.addEventListener("click", (e) => {
+      const pressed = takePress(this.send, e);
+      if (pressed === MOVED) {
+        // The submit this click would make is not made.
+        e.preventDefault();
+        this.feedback.textContent = movedText();
+      } else if (pressed !== null) this.pressed = pressed;
+    });
     this.input.addEventListener("keydown", (e) => {
       if (e.key === "Enter" && e.isComposing) e.preventDefault();
       else if (e.key === "Enter") this.pressed = this.identity;
@@ -234,24 +243,22 @@ export class AskReply {
     // Long labels are cut on screen; the whole of it is a hover away.
     b.title = label;
     this.bindPress(b);
-    b.addEventListener("click", () => {
-      const pressed = this.pressed;
-      this.pressed = null;
+    b.addEventListener("click", (e) => {
+      const pressed = takePress(b, e);
+      // Said here only: unlike a wait that changed, it is not carried to the next question.
+      if (pressed === MOVED) {
+        this.feedback.textContent = movedText();
+        return;
+      }
       this.answer(label, pressed, false);
     });
     return b;
   }
 
-  /** The question and wait shown when a press began: a new one that replaces them before the click gets nothing. */
+  /** The question and wait shown when a press began (onetap.ts): a new one that replaces them before the click, or
+   *  another row that slides under the pointer, gets nothing (#457). */
   private bindPress(b: HTMLButtonElement): void {
-    // Space or Enter held on a focused button counts too: released on a new question, it sends nothing.
-    b.addEventListener("keydown", (e) => {
-      if ((e.key === " " || e.key === "Enter") && !e.repeat) this.pressed = this.identity;
-    });
-    b.addEventListener("pointerdown", () => {
-      this.pressed = this.identity;
-      document.addEventListener("pointerup", () => setTimeout(() => { this.pressed = null; }), { once: true });
-    });
+    bindPress(b, () => this.identity);
   }
 
   private refuse(text = changed()): void {
@@ -259,7 +266,8 @@ export class AskReply {
     this.feedback.textContent = text;
   }
 
-  /** Sends `text` as the answer to the question shown when the press began (`pressed`; null from the keyboard). */
+  /** Sends `text` as the answer to the question shown when the press began (`pressed`; null for a click with no
+   *  press, onetap.ts). */
   private answer(text: string, pressed: string | null, typed: boolean): void {
     const identity = this.identity;
     const agent = this.agent;

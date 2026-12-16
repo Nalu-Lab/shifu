@@ -60,6 +60,8 @@ export class AgentDrawer {
   private askedKey: string | null = null;
   /** The `wait_id` of what it last asked, when the record has one: a button answer (answered.ts) names it. */
   private askedWait: string | null = null;
+  /** The `wait_kind` of what it last asked: a question tool's picker is answered with a number or Space too. */
+  private askedKind: AgentView["wait_kind"] | null = null;
   /** Decided once, when the conversation stopped asking: whether the person's input from here sent it back to work.
    *  Null while it asks (or before it was seen to stop). Input typed afterwards does not answer it after the fact. */
   private resumedByPerson: "terminal" | "button" | false | null = null;
@@ -96,6 +98,7 @@ export class AgentDrawer {
       if (answer && !this.answering) {
         this.answeringFrom = this.hooks.find(name)?.status ?? null;
         this.askedAt = Date.now();
+        this.panel?.forgetDraft();
       }
       this.answering ||= answer;
       this.panel?.focus();
@@ -147,10 +150,14 @@ export class AgentDrawer {
     if (this.answering && (agent.status === "needs_approval" || agent.status === "needs_reply")) {
       // Asking anew (another status, or the same one again later): the answer to it is still to come.
       const key = agent.wait_id ? `wait:${agent.wait_id}` : `since:${agent.status_since}`;
-      if (agent.status !== this.answeringFrom || key !== this.askedKey) this.askedAt = Date.now();
+      if (agent.status !== this.answeringFrom || key !== this.askedKey) {
+        this.askedAt = Date.now();
+        this.panel?.forgetDraft();
+      }
       this.answeringFrom = agent.status;
       this.askedKey = key;
       this.askedWait = agent.wait_id ?? null;
+      this.askedKind = agent.wait_kind ?? null;
       this.resumedByPerson = null;
     } else if (this.answering && this.resumedByPerson === null) {
       this.resumedByPerson = this.sentSinceAsked();
@@ -173,9 +180,11 @@ export class AgentDrawer {
   }
 
   /** The person answered from the drawer since it last asked: a message sent (Enter) for a question asked in text,
-   *  a key or click that is no mere navigation for an approval. */
+   *  an option chosen (a number, Space or Enter) in a question tool's picker, a key or click that is no mere
+   *  navigation for an approval. */
   private sentSinceAsked(): "terminal" | "button" | false {
-    const at = this.answeringFrom === "needs_reply" ? this.panel?.lastSubmittedByPerson : this.panel?.lastSentByPerson;
+    const at = this.answeringFrom !== "needs_reply" ? this.panel?.lastSentByPerson
+      : this.askedKind === "question_tool" ? this.panel?.lastPickedByPerson : this.panel?.lastSubmittedByPerson;
     if ((at ?? -Infinity) >= this.askedAt) return "terminal";
     // Or with a button for that same wait: an ask's option or Other above the drawer, a one-tap reply elsewhere.
     return this.buttonAnswered() ? "button" : false;
@@ -202,6 +211,7 @@ export class AgentDrawer {
     this.askedAt = -Infinity;
     this.askedKey = null;
     this.askedWait = null;
+    this.askedKind = null;
     this.resumedByPerson = null;
     this.element.hidden = true;
     this.hooks.changed();
