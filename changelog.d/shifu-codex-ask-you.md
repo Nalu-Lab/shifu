@@ -1,2 +1,0 @@
-- Codex 用 `shifu ask --you` 问你、问完不再说话就结束这一轮时，`shifu reply` 和 App 里的答复按钮以前都会以 `stale_wait` 拒绝，问题答不了；现在这一轮等的就是这个问题，可以照常回答。
-- A Codex question asked with `shifu ask --you` can be answered again when Codex ends its turn right after asking, without a closing message. `shifu reply` and the app's answer buttons used to refuse it with `stale_wait`; the turn now waits on that question.
