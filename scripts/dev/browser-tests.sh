@@ -62,6 +62,13 @@ install_packages() { # <folder> <package that must be there> [npm ci options...]
 }
 install_packages "$root/web" playwright-core --ignore-scripts
 install_packages "$root/app" vitest
+# Vite keeps its dependency cache in app/node_modules/.vite and empties parts of it when they are stale: if that
+# folder is a link, or holds one, the emptying could reach files of someone else's.
+vite_cache=$root/app/node_modules/.vite
+if [ -L "$vite_cache" ] || { [ -d "$vite_cache" ] && [ -n "$(find "$vite_cache" -type l -print | head -n 1)" ]; }; then
+  echo "$vite_cache is or holds a symbolic link; not running Vite over it (nothing was changed)" >&2
+  exit 1
+fi
 # Playwright looks for its browsers under the real home (isolated-test.sh keeps PLAYWRIGHT_BROWSERS_PATH pointing
 # there); a missing one is downloaded once, headless only. That cache is shared with every other project on the Mac:
 # PLAYWRIGHT_SKIP_BROWSER_GC keeps the install from deleting the browsers it does not know.

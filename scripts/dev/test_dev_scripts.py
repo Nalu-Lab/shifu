@@ -95,7 +95,7 @@ class RemoteCrypto(unittest.TestCase):
         (pkg / "shifu_channel.js").symlink_to(theirs)
         r = subprocess.run(["sh", str(self.tmp / "scripts" / "dev" / "remote-crypto.sh")], capture_output=True, text=True)
         self.assertNotEqual(r.returncode, 0)
-        self.assertIn("symbolic link", r.stderr)
+        self.assertIn("is or holds a link", r.stderr)
         self.assertFalse((self.tmp / "builds").exists())
         self.assertEqual(theirs.read_text(), "their file\n")
         shutil.rmtree(pkg)
@@ -106,6 +106,18 @@ class RemoteCrypto(unittest.TestCase):
         self.assertNotEqual(r.returncode, 0)
         self.assertFalse((self.tmp / "builds").exists())
         self.assertEqual(list(elsewhere.iterdir()), [])
+
+    def test_never_builds_over_a_hard_linked_output(self):
+        pkg = self.tmp / "remote" / "crypto" / "pkg"
+        pkg.mkdir()
+        theirs = self.tmp / "theirs.js"
+        theirs.write_text("their file\n")
+        os.link(theirs, pkg / "shifu_channel.js")
+        r = subprocess.run(["sh", str(self.tmp / "scripts" / "dev" / "remote-crypto.sh")], capture_output=True, text=True)
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("link", r.stderr)
+        self.assertFalse((self.tmp / "builds").exists())
+        self.assertEqual(theirs.read_text(), "their file\n")
 
     def test_builds_when_one_of_the_files_is_gone(self):
         self.assertEqual(self.run_script(), 1)
@@ -226,6 +238,41 @@ class BrowserRunner(unittest.TestCase):
             self.assertNotIn(name, names)
         self.assertEqual(names.get("PWDEBUG"), "0")
         self.assertEqual(sentinel.read_text(), "keep me\n")
+
+    def test_a_linked_vite_cache_is_refused_before_anything_runs(self):
+        # app/node_modules/.vite is a link to a folder of someone else's: the runner stops before any npx or Vite
+        # (a stand-in npx records calls) and the folder is unchanged. The same for a link inside the cache.
+        for inside in (False, True):
+            scratch = Path(tempfile.mkdtemp(prefix="setup-browser-test."))
+            self.addCleanup(shutil.rmtree, scratch)
+            (scratch / "scripts" / "dev").mkdir(parents=True)
+            runner = scratch / "scripts" / "dev" / "browser-tests.sh"
+            shutil.copy(DEV / "browser-tests.sh", runner)
+            (scratch / "web" / "node_modules" / "playwright-core").mkdir(parents=True)
+            (scratch / "app" / "node_modules" / "vitest").mkdir(parents=True)
+            theirs = scratch / "theirs"
+            theirs.mkdir()
+            (theirs / "keep").write_text("mine")
+            cache = scratch / "app" / "node_modules" / ".vite"
+            if inside:
+                cache.mkdir()
+                (cache / "deps").symlink_to(theirs)
+            else:
+                cache.symlink_to(theirs)
+            bin_dir = scratch / "bin"
+            bin_dir.mkdir()
+            calls = scratch / "npx-calls"
+            (bin_dir / "npx").write_text(f'#!/bin/sh\necho "$@" >> "{calls}"\nexit 1\n')
+            (bin_dir / "npx").chmod(0o755)
+            iso = scratch / "shifu-iso.fake"
+            (iso / "user").mkdir(parents=True)
+            env = dict(os.environ, HOME=str(iso / "user"), SHIFU_HOME=str(iso / "home"),
+                       TMUX_TMPDIR="/tmp/shifu-tmux.fake", PATH=f"{bin_dir}:{os.environ['PATH']}")
+            r = subprocess.run([str(runner)], capture_output=True, text=True, env=env)
+            self.assertEqual(r.returncode, 1, (inside, r.stderr))
+            self.assertIn("symbolic link", r.stderr)
+            self.assertFalse(calls.exists(), inside)
+            self.assertEqual([p.name for p in theirs.iterdir()], ["keep"])
 
     def test_it_runs_itself_through_isolated_test_whatever_it_is_given(self):
         # A copy of the runner beside a stand-in isolated-test.sh that only records that it ran, and with what. A HOME
