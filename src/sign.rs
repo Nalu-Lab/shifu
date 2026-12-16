@@ -1036,6 +1036,50 @@ pub(crate) fn apply_task_signoffs(home: &Path, rows: &mut [crate::bridge::Row]) 
     }
 }
 
+/// A task whose latest sign-off is a conversation's, so the master's is what is left: the app lists it read-only in
+/// Waiting for you (decision queue step 5). Signing stays a `shifu sign --master` typed by the person in a terminal
+/// of their own (`master_refusal`): nothing here signs, and the window offers no way to.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct AwaitingSignoff {
+    pub task_id: String,
+    /// The task's name when the conversation signed (the app names the task from its own list).
+    pub task: String,
+    /// When the conversation signed (Unix seconds).
+    pub at: u64,
+    /// The conversation that signed.
+    pub by: String,
+    /// What it says it checked.
+    pub checked: String,
+    /// Whether it approved; false when it signed with `--changes`.
+    pub approved: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub commit: Option<String>,
+}
+
+/// Every task in the task list awaiting the master's sign-off (`SignState::AwaitingMasterSignoff`), oldest first. A
+/// history that cannot be read is skipped, as the app has nowhere to word its error; `shifu status` still does.
+pub fn awaiting_master(home: &Path) -> Res<Vec<AwaitingSignoff>> {
+    match home.join("signoffs").symlink_metadata() {
+        Ok(found) if found.file_type().is_symlink() => {
+            return Err(tr("签字路径不能是符号链接", "Sign-off storage cannot be a symlink").into());
+        }
+        Ok(_) => {}
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(e.to_string()),
+    }
+    let mut out: Vec<AwaitingSignoff> = tasks(home)?
+        .into_iter()
+        .filter_map(|task| {
+            let record = read(home, &task.id).ok()?.pop()?;
+            let by = record.by.clone().filter(|_| SignState::of(&record) == SignState::AwaitingMasterSignoff)?;
+            let approved = record.verdict == Verdict::Approved;
+            Some(AwaitingSignoff { task_id: task.id, task: record.task, at: record.at, by, checked: record.checked, approved, commit: record.commit })
+        })
+        .collect();
+    out.sort_by(|a, b| a.at.cmp(&b.at).then_with(|| a.task_id.cmp(&b.task_id)));
+    Ok(out)
+}
+
 pub(crate) fn status_section(home: &Path, rows: &[crate::bridge::Row]) -> Res<String> {
     // Not `try_exists`: it follows links, so a link to nowhere would read as "no sign-offs yet".
     match home.join("signoffs").symlink_metadata() {
@@ -1254,6 +1298,26 @@ mod tests {
         assert_eq!(status_section(&h, &[]).unwrap_err(), dangling);
         assert!(append(&h, &record(Some("a"), Verdict::Approved), None).is_err());
         assert!(fs::read_dir(h.join("missing")).unwrap().next().is_none());
+        fs::remove_dir_all(h).unwrap();
+    }
+
+    #[test]
+    fn the_app_lists_only_tasks_awaiting_the_master_read_only() {
+        let h = fixture("awaiting");
+        assert_eq!(awaiting_master(&h).unwrap(), vec![], "no sign-offs yet");
+        append(&h, &record(Some("a"), Verdict::Approved), None).unwrap();
+        let mut other = record(Some("b"), Verdict::Changes);
+        (other.task_id, other.task, other.at) = ("t-2".into(), "Other".into(), 50);
+        append(&h, &other, None).unwrap();
+        let listed = awaiting_master(&h).unwrap();
+        assert_eq!(listed.iter().map(|s| (s.task_id.as_str(), s.by.as_str(), s.at)).collect::<Vec<_>>(), [("t-2", "b", 50), ("t-1", "a", 100)]);
+        assert_eq!((listed[1].checked.as_str(), listed[1].commit.as_deref()), ("Played a round", Some("1234567")));
+        assert_eq!((listed[0].approved, listed[1].approved), (false, true), "a conversation's --changes is told apart");
+        // The master signed t-2 (in a terminal of their own): it leaves the list.
+        let mut master = record(None, Verdict::Approved);
+        (master.task_id, master.task, master.at) = ("t-2".into(), "Other".into(), 60);
+        append(&h, &master, None).unwrap();
+        assert_eq!(awaiting_master(&h).unwrap().iter().map(|s| s.task_id.as_str()).collect::<Vec<_>>(), ["t-1"]);
         fs::remove_dir_all(h).unwrap();
     }
 

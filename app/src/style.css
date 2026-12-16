@@ -5165,3 +5165,25 @@ body.fullscreen.side-hidden .team-bar {
 .ask-status { flex: 1 1 100%; color: var(--text-2); overflow-wrap: anywhere; }
 .ask-status:empty { display: none; }
 .agent-drawer-top > .ask-reply { margin: 0; padding: 6px 8px; border-bottom: 1px solid var(--line); }
+
+/* "Not now" (decision queue step 5): a quiet button on the row's first line; its times open over the rows below, so
+   the row keeps its height and nothing moves under the pointer (onetap.ts). */
+.wait-snooze { position: relative; flex: none; font-size: 11px; }
+.wait-snooze[hidden] { display: none; }
+.wait-snooze-open { border: none; background: transparent; color: var(--text-3); padding: 0 2px; font: inherit; }
+.wait-row:hover .wait-snooze-open, .wait-snooze-open:focus-visible, .wait-snooze-open[aria-expanded="true"] { color: var(--blue); }
+.wait-snooze-menu { position: absolute; right: 0; top: calc(100% + 2px); z-index: 20; display: flex; flex-direction: column; gap: 2px;
+  min-width: 140px; padding: 4px; border: 0.5px solid var(--line-strong); border-radius: var(--radius); background: var(--bg-pop);
+  box-shadow: 0 4px 14px var(--shadow); }
+.wait-snooze-menu[hidden] { display: none; }
+/* A dimmed row is its own stacking context: while its times are open it is lifted over the rows below, whole. */
+.wait-row:has(.wait-snooze-open[aria-expanded="true"]) { position: relative; z-index: 21; opacity: 1; }
+.wait-snooze-choice { text-align: left; border: none; background: transparent; color: var(--text); padding: 4px 8px; border-radius: var(--radius); font: inherit; font-size: 12px; }
+.wait-snooze-choice:hover, .wait-snooze-choice:focus-visible { background: var(--bg-active); }
+.wait-snooze-status { padding-left: 16px; font-size: 12px; color: var(--text-2); overflow-wrap: anywhere; }
+.wait-snooze-status:empty { display: none; }
+
+/* A task awaiting the master's sign-off: read-only, signed in the person's own terminal (src/sign.rs). */
+.dot.s-signoff { background: transparent; box-shadow: inset 0 0 0 1.5px var(--text-3); border-radius: 2px; }
+.signoff-open { flex: none; border: none; background: transparent; color: var(--blue); padding: 0 2px; font: inherit; font-size: 11px; }
+.signoff-how { padding-left: 16px; margin-top: 2px; font-size: 11px; color: var(--text-3); overflow-wrap: break-word; font-family: ui-monospace, Menlo, monospace; }

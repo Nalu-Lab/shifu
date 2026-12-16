@@ -3,6 +3,7 @@ import { tr } from "./i18n";
 import { type AgentView, agentLabel } from "./format";
 import { findAgent, getTasks, reportError } from "./store";
 import { whileShown } from "./visibility";
+import { isSnoozed } from "./snooze";
 
 /** One live conversation's process tree (the agent plus what it started). */
 export interface AgentMem {
@@ -81,7 +82,7 @@ export function hostHint(r: Resources): string {
 }
 
 type Named = (name: string) =>
-  | Pick<AgentView, "name" | "label" | "title" | "status" | "status_since" | "exited" | "rev" | "session_id" | "turn_done" | "pending_questions">
+  | Pick<AgentView, "name" | "label" | "title" | "status" | "status_since" | "exited" | "rev" | "session_id" | "turn_done" | "pending_questions" | "snoozed_until">
   | undefined;
 
 const nameOf = (find: Named, name: string): string => {
@@ -107,8 +108,13 @@ const finished = (agent: ReturnType<Named>): boolean =>
 
 /** Conversations that may be closed to free memory: finished (see above), resumable by their saved session id so
  *  reopening picks up exactly that conversation, and not on screen in any pane. Biggest first. */
-export function idleToClose(r: Resources, find: Named, visible: ReadonlySet<string>): AgentMem[] {
-  return r.agents.filter((a) => a.resumable && !visible.has(a.name) && finished(find(a.name)));
+export function idleToClose(r: Resources, find: Named, visible: ReadonlySet<string>, nowSecs = Date.now() / 1000): AgentMem[] {
+  // A snoozed wait ("Not now") is neither offered nor put to sleep: asleep it would show no wait, and the snooze could
+  // never bring it back. Once its time has come, it is like the others.
+  return r.agents.filter((a) => {
+    const agent = find(a.name);
+    return a.resumable && !visible.has(a.name) && finished(agent) && !(agent && isSnoozed(agent, nowSecs));
+  });
 }
 
 /** How long a finished conversation waits before Shifu puts it to sleep (#361), in hours; 0 is never. */
@@ -129,13 +135,19 @@ export function sleepChoiceLabel(hours: number): string {
 }
 
 /** The conversations to put to sleep now: those `idleToClose` offers whose finished turn is at least `afterHours`
- *  old, leaving out each one already refused at its present revision (`refused`). */
+ *  old, leaving out each one already refused at its present revision (`refused`), and each whose wait is snoozed
+ *  ("Not now"): asleep, it would show no wait, and the snooze would never bring it back. Once its time has come, it
+ *  sleeps by the same rule as the others. */
 export function toSleep(r: Resources, find: Named, visible: ReadonlySet<string>, nowSecs: number, afterHours: number,
   refused: ReadonlyMap<string, number> = new Map()): AgentMem[] {
   if (afterHours <= 0) return [];
-  return idleToClose(r, find, visible).filter((a) => {
+  return idleToClose(r, find, visible, nowSecs).filter((a) => {
     const agent = find(a.name);
-    return !!agent && nowSecs - agent.status_since >= afterHours * 3600 && refused.get(a.name) !== (agent.rev ?? 0);
+    // A wait that came back from "Not now" has been waiting since it came back.
+    if (!agent) return false;
+    // A record with no time of its own (NaN here) is never taken, as before.
+    const since = Math.max(agent.status_since, agent.snoozed_until ?? -Infinity);
+    return nowSecs - since >= afterHours * 3600 && refused.get(a.name) !== (agent.rev ?? 0);
   });
 }
 
@@ -173,7 +185,9 @@ export function recheck(frozen: readonly Frozen[], find: Named, visible: Readonl
   const skipped: string[] = [];
   for (const f of frozen) {
     const agent = find(f.name);
-    const same = !!agent && agent.session_id === f.session_id && agent.rev === f.rev && finished(agent) && !visible.has(f.name);
+    // Snoozing does not change the record's revision: a wait snoozed since it was offered is left open too.
+    const same = !!agent && agent.session_id === f.session_id && agent.rev === f.rev && finished(agent) && !visible.has(f.name)
+      && !isSnoozed(agent, Date.now() / 1000);
     if (same) keep.push({ name: f.name, session_id: f.session_id, rev: f.rev });
     else skipped.push(f.name);
   }

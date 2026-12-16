@@ -6,12 +6,17 @@ import type { Seen } from "./attention";
 import type { Limits } from "./limits";
 import type { Goals, TaskGoal } from "./progress";
 import type { AgentModels } from "./models";
-import type { Changed, TaskFile } from "./tasks";
+import type { AwaitingSignoff, Changed, TaskFile } from "./tasks";
 import type { CatAppearance } from "./cattraits";
 import type { WatchSnapshot } from "./computerfeed";
 import { previewRefusal, type Grant, type PreviewKind } from "./untrusted";
 
 /** The numbered list; apply it with the store's `receiveAgents`, never `setAgents` (an older list is dropped). */
+/** "Not now" (decision queue step 5): snoozes wait `waitId` of `name` until `until` (Unix seconds); refused with
+ *  "stale_wait" when that is no longer its wait. */
+export const snoozeWait = (name: string, waitId: string, until: number) => invoke<void>("snooze_wait", { name, waitId, until });
+/** Tasks awaiting the master's sign-off, listed read-only in Waiting for you. */
+export const signoffsAwaiting = () => invoke<AwaitingSignoff[]>("signoffs_awaiting");
 export const agentsList = async () => asAgentsSnapshot(await invoke<AgentsSnapshot | AgentView[]>("agents_list"));
 /** Runs before every command that starts an agent's process: on a fresh install it asks the permission question
  *  first (permissions.ts). `kind` is left out where only the agent's name is known. */

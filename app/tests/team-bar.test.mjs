@@ -80,6 +80,14 @@ async function start(browser, server, state) {
           return { phase: "queued", input: "answer-" + args.askId + "-1" };
         }
         case "ask_answer_status": return "queued";
+        // "Not now" (step 5): kept per wait, refused once the wait the row showed is gone, as src/snooze.rs does.
+        case "snooze_wait": {
+          const agent = state.agents.find((a) => a.name === args.name);
+          if (!agent || agent.wait_id !== args.waitId) throw "stale_wait";
+          agent.snoozed_until = args.until;
+          return null;
+        }
+        case "signoffs_awaiting": return copy(state.signoffs ?? []);
         case "wait_reply_status": {
           if (state.replyStatus === "cancelled") state.replies = {};
           return state.replyStatus ?? "queued";
@@ -1473,6 +1481,144 @@ scene("a question tool's picker answered with a number or Space closes the Answe
     }
     await page.close();
   }
+});
+
+// Decision queue step 5 (Eddie, 2026-12-16): "Not now" puts a wait aside until 1 hour, this evening or tomorrow morning;
+// it leaves Waiting for you and the Dock badge, and comes back unseen when its time comes. Tasks awaiting the master's
+// sign-off are listed read-only: Open shows the task, and the row says to sign in a terminal of one's own.
+const snoozeCalls = (page) => page.evaluate("window.__calls.snooze_wait ?? []");
+const nowSecs = () => Math.floor(Date.now() / 1000);
+
+scene("Not now snoozes a wait for an hour: it leaves the list and the badge, and comes back unseen when the time passes", async (open) => {
+  const page = await open(twoFinished());
+  await expect.poll(() => listed(page)).toEqual(["Review release PR", "Login bug"]);
+  await expect.poll(() => badge(page)).toBe(2);
+  await settle(page);
+  const row = waitRow(page, "Review release PR");
+  await row.getByRole("button", { name: "Not now", exact: true }).click();
+  const choices = row.locator(".wait-snooze-menu [role=menuitem]");
+  await shot(page, "snooze-menu");
+  // Before 17:00 "This evening" is offered too; the hour and the morning always are.
+  expect(await choices.allTextContents()).toEqual(expect.arrayContaining(["In an hour", "Tomorrow morning"]));
+  // Opening the times does not move the rows (the menu lies over them), so the press on a time is not refused.
+  await settle(page);
+  const before = nowSecs();
+  await row.getByRole("menuitem", { name: "In an hour" }).click();
+  await expect.poll(() => snoozeCalls(page)).toHaveLength(1);
+  const [call] = await snoozeCalls(page);
+  expect(call).toMatchObject({ name: "codex-r", waitId: "wait-A" });
+  expect(call.until).toBeGreaterThanOrEqual(before + 3600 - 2);
+  expect(call.until).toBeLessThanOrEqual(nowSecs() + 3600 + 2);
+  // The list is read again at once: the row leaves, and the badge counts one.
+  await expect.poll(() => listed(page)).toEqual(["Login bug"]);
+  await expect.poll(() => badge(page)).toBe(1);
+  // ⌘J does not take it either: the next wait it would go to, from anywhere, is the other one.
+  const nextJump = () => page.evaluate(`Promise.all([import("/src/store.ts"), import("/src/tasks.ts")]).then(([s, t]) => t.nextWaiting(s.getWaitingList(), "codex-r")?.agent.name ?? null)`);
+  expect(await nextJump()).toBe("claude-s");
+  await shot(page, "snoozed");
+
+  // Time passes: the snooze's time is behind the clock (the backend has not dropped it yet), and the list is sent again.
+  await emitAgents(page, `(a) => a.name === "codex-r" ? { ...a, snoozed_until: ${nowSecs()} - 1 } : a`);
+  await expect.poll(() => listed(page)).toEqual(["Review release PR", "Login bug"]);
+  await expect.poll(() => badge(page)).toBe(2);
+  expect(await nextJump()).toBe("claude-s");
+  // It comes back unseen, with its buttons; nothing was sent to it.
+  expect((await waitRows(page))[0]).toEqual(["Review release PR", false]);
+  await expect.poll(() => row.getByRole("button", { name: "Yes, go ahead", exact: true }).isVisible()).toBe(true);
+  expect(await replyCalls(page)).toHaveLength(0);
+});
+
+scene("a Not now press goes through the one-tap binding: a list change under it, or a wait that changed, snoozes nothing", async (open) => {
+  const page = await open(twoFinished());
+  await expect.poll(() => listed(page)).toEqual(["Review release PR", "Login bug"]);
+  await settle(page);
+  // The upper row leaves just before the press: the lower one's Not now slid under the pointer.
+  const [x, y] = centre(await waitRow(page, "Review release PR").getByRole("button", { name: "Not now", exact: true }).boundingBox());
+  await emitAgents(page, leaves("codex-r"));
+  await expect.poll(() => listed(page)).toEqual(["Login bug"]);
+  const lower = waitRow(page, "Login bug");
+  await page.mouse.click(x, y);
+  await expect.poll(() => lower.locator(".wait-snooze-status").textContent()).toMatch(/list just changed\. nothing was sent/i);
+  expect(await lower.locator(".wait-snooze-menu").isVisible()).toBe(false);
+
+  // The times open; a new wait replaces the one shown before a time is pressed: the backend refuses, and the row says so.
+  await settle(page);
+  await lower.getByRole("button", { name: "Not now", exact: true }).click();
+  await settle(page);
+  await page.evaluate(`window.__state.agents = window.__state.agents.map((a) => a.name === "claude-s" ? { ...a, wait_id: "wait-S2" } : a)`);
+  await lower.getByRole("menuitem", { name: "Tomorrow morning" }).click();
+  await expect.poll(() => lower.locator(".wait-snooze-status").textContent()).toMatch(/the wait changed\. nothing was snoozed/i);
+  expect(await page.evaluate("window.__state.agents.find((a) => a.name === 'claude-s').snoozed_until")).toBe(undefined);
+  expect(await listed(page)).toEqual(["Login bug"]);
+});
+
+scene("a times menu that closes because the wait changed lets no click through to the answer buttons it covered", async (open) => {
+  const page = await open(twoFinished());
+  await expect.poll(() => listed(page)).toEqual(["Review release PR", "Login bug"]);
+  await settle(page);
+  const upper = waitRow(page, "Review release PR");
+  await upper.getByRole("button", { name: "Not now", exact: true }).click();
+  await settle(page);
+  // Aimed at a time that lies over the rows' answer buttons; the wait is replaced just before the click, which closes
+  // the menu and shows what was under it.
+  // The point is on the row's Continue, under the menu.
+  const menu = await upper.locator(".wait-snooze-menu").boundingBox();
+  const [x, y] = centre(await upper.getByRole("button", { name: "Continue", exact: true }).boundingBox());
+  expect(x > menu.x && x < menu.x + menu.width && y > menu.y && y < menu.y + menu.height).toBe(true);
+  expect(await page.evaluate(`document.elementFromPoint(${x}, ${y})?.getAttribute("role")`)).toBe("menuitem");
+  await emitAgents(page, `(a) => a.name === "codex-r" ? { ...a, wait_id: "wait-A2", status_since: 11 } : a`);
+  await expect.poll(() => upper.locator(".wait-snooze-menu").isVisible()).toBe(false);
+  expect(await page.evaluate(`document.elementFromPoint(${x}, ${y})?.textContent`)).toBe("Continue");
+  await page.mouse.click(x, y);
+  await page.waitForTimeout(300);
+  expect(await replyCalls(page)).toHaveLength(0);
+  expect(await snoozeCalls(page)).toHaveLength(0);
+});
+
+scene("Not now keeps a reply typed and not sent: the row is not snoozed until it is sent or cancelled", async (open) => {
+  const page = await open(twoFinished());
+  await expect.poll(() => listed(page)).toEqual(["Review release PR", "Login bug"]);
+  const row = waitRow(page, "Review release PR");
+  await row.getByRole("button", { name: "Reply…", exact: true }).click();
+  await row.getByRole("textbox", { name: "Reply text" }).fill("Build the beta first");
+  await settle(page);
+  await row.getByRole("button", { name: "Not now", exact: true }).click();
+  await expect.poll(() => row.locator(".wait-snooze-status").textContent()).toMatch(/send or cancel the reply you started first/i);
+  expect(await row.locator(".wait-snooze-menu").isVisible()).toBe(false);
+  expect(await snoozeCalls(page)).toHaveLength(0);
+  expect(await row.getByRole("textbox", { name: "Reply text" }).inputValue()).toBe("Build the beta first");
+  // Cancelled: Not now works again.
+  await row.getByRole("button", { name: "Cancel", exact: true }).click();
+  await settle(page);
+  await row.getByRole("button", { name: "Not now", exact: true }).click();
+  await settle(page);
+  await row.getByRole("menuitem", { name: "Tomorrow morning" }).click();
+  await expect.poll(() => snoozeCalls(page)).toHaveLength(1);
+});
+
+scene("a task awaiting the master's sign-off is listed read-only: Open shows the task, signing is in one's own terminal", async (open) => {
+  const sample = twoFinished();
+  sample.signoffs = [{ task_id: "t-solo", task: "Fix the login bug", at: nowSecs() - 7200, by: "claude-s", checked: "Logged in and out twice", commit: "abc1234" }];
+  sample.file.current = "t-release";
+  const page = await open(sample);
+  const signoff = page.locator(".signoff-row");
+  await expect.poll(() => signoff.count()).toBe(1);
+  expect(await signoff.locator(".wait-task").textContent()).toBe("Fix the login bug");
+  expect(await signoff.locator(".wait-what").textContent()).toBe("claude-s signed: Logged in and out twice");
+  expect(await signoff.locator(".signoff-how").textContent()).toBe("Sign in your own terminal: shifu sign --master --task t-solo WHAT-YOU-CHECKED");
+  // Read-only: Open is its one button, and nothing signs from the window.
+  expect(await signoff.getByRole("button").allTextContents()).toEqual(["Open"]);
+  expect(await page.evaluate("Object.keys(window.__calls).filter((c) => /sign/.test(c) && c !== 'signoffs_awaiting')")).toEqual([]);
+  // After the waits that can be answered here, and not counted in the badge.
+  const order = await page.evaluate("[...document.querySelectorAll('.waiting > *')].map((e) => e.classList.contains('signoff-row') ? 'signoff' : e.classList.contains('wait-row') ? 'wait' : 'label')");
+  expect(order.lastIndexOf("wait")).toBeLessThan(order.indexOf("signoff"));
+  await expect.poll(() => badge(page)).toBe(2);
+  await shot(page, "signoff");
+  await signoff.getByRole("button", { name: "Open task Fix the login bug" }).click();
+  await expect.poll(() => page.evaluate(`import("/src/store.ts").then((m) => m.getCurrentId())`)).toBe("t-solo");
+  // The master signed in their own terminal: the row leaves when the backend says the sign-offs changed.
+  await page.evaluate(`window.__state.signoffs = []; import("/node_modules/@tauri-apps/api/event.js").then(({ emit }) => emit("signoffs-changed", null))`);
+  await expect.poll(() => signoff.count()).toBe(0);
 });
 
 // THE DECISION-QUEUE SCENE (#457). Future pull requests that touch Waiting for you, the one-tap answers (waitreply.ts,

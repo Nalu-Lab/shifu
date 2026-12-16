@@ -139,6 +139,23 @@ async fn answer_ask(name: String, ask_id: String, session_id: String, pane_id: S
     }).await?
 }
 
+/// "Not now" on a Waiting row (decision queue step 5): puts the wait the row showed aside until `until` (Unix seconds,
+/// worked out by the page in local time, app/src/snooze.ts). Kept in the Shifu home, so the CLI and the phone see it.
+#[tauri::command]
+async fn snooze_wait(name: String, wait_id: String, until: u64) -> Result<(), String> {
+    off_main(move || {
+        let record = shifu::agent::load(&name)?.filter(|a| a.name == name).ok_or("stale_wait")?;
+        shifu::snooze::set(&shifu::agent::shifu_home(), &record, &wait_id, until, shifu::agent::now_secs()).map(|_| ())
+    }).await?
+}
+
+/// Tasks awaiting the master's sign-off, listed read-only in Waiting for you: signing is `shifu sign --master`, typed
+/// by the person in a terminal of their own, never from the window.
+#[tauri::command]
+async fn signoffs_awaiting() -> Result<Vec<shifu::sign::AwaitingSignoff>, String> {
+    off_main(|| shifu::sign::awaiting_master(&shifu::agent::shifu_home())).await?
+}
+
 #[tauri::command]
 async fn ask_answer_status(name: String, input: String) -> Result<shifu::inbox::Phase, String> {
     off_main(move || agents::ask_answer_status(&shifu::agent::shifu_home(), &name, &input)).await?
@@ -1177,6 +1194,8 @@ fn main() {
             reply_to_wait,
             wait_reply_status,
             answer_ask,
+            snooze_wait,
+            signoffs_awaiting,
             ask_answer_status,
             goals_get,
             search_conversations,

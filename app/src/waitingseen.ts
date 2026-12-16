@@ -37,6 +37,15 @@ export function recordWaitingOpened(seen: WaitingSeen, agent: AgentView): Waitin
   return { ...seen, [agent.name]: { session, keys } };
 }
 
+/** Forgets that the wait `agent` shows now was opened, so it comes back unseen when its snooze ends (decision queue
+ *  step 5). Its Codex questions keep their own marks. */
+export function forgetWaitingOpened(seen: WaitingSeen, agent: AgentView): WaitingSeen {
+  const entry = seen[agent.name];
+  const { state } = waitingKeys(agent);
+  if (!entry || !state || !entry.keys.includes(state)) return seen;
+  return { ...seen, [agent.name]: { ...entry, keys: entry.keys.filter((key) => key !== state) } };
+}
+
 /** A waiting row can contain only the newly arrived questions from the same conversation. */
 export function unseenWaitingAgent(agent: AgentView, seen: WaitingSeen): WaitingAgent | null {
   const entry = seen[agent.name];

@@ -1,4 +1,5 @@
 import { type WaitingSeen, type WaitingAgent, unseenWaitingAgent } from "./waitingseen";
+import { isSnoozed } from "./snooze";
 import { tr } from "./i18n";
 import { type AgentView, approvalSummary, clip, displayKey, needsYou, sortAgents, statusLabel, waitingFor, type ViewKey } from "./format";
 
@@ -315,13 +316,25 @@ export function waitingSummary(agent: WaitingAgent, nowSecs?: number): { status:
  *  then the longest wait first. The order depends only on each record (state, `status_since`, name) and on what
  *  was opened, so rows do not jump about between polls. An approval or a question that was opened, or a question
  *  that stayed in front long enough to count as read (`mark` "parked"), stays as a seen row until it is answered;
- *  a finished reply that asks nothing leaves once opened. The Dock badge counts this list (store.ts). */
-export function waitingList(tasks: readonly Task[], agents: readonly AgentView[], opened: WaitingSeen = {}): Waiting[] {
+ *  a finished reply that asks nothing leaves once opened. A wait put aside with "Not now" is left out until its time
+ *  (`nowSecs`; snooze.ts). The Dock badge counts this list (store.ts). */
+export function waitingList(tasks: readonly Task[], agents: readonly AgentView[], opened: WaitingSeen = {},
+  nowSecs = Date.now() / 1000): Waiting[] {
   const out: Waiting[] = [];
   for (const agent of agents) {
     const task = taskOfAgent(tasks, agent.name);
     if (!task || (!needsYou(agent) && waitingPresentation(agent).status !== "asked")) continue;
     const unseen = unseenWaitingAgent(agent, opened);
+    if (isSnoozed(agent, nowSecs)) {
+      // Only the snoozed wait is put aside: Codex questions read from the transcript, which have ids of their own,
+      // are still listed, as questions.
+      const shown = unseen ?? agent;
+      const questions = agent.kind === "codex" && !agent.exited ? shown.pending_questions ?? [] : [];
+      if (!questions.length) continue;
+      const only: WaitingAgent = { ...shown, waiting_state_seen: true };
+      out.push(unseen ? { agent: only, task } : { agent: only, task, seen: true });
+      continue;
+    }
     const unanswered = waitingGroup(agent) !== "new";
     if (!unseen) {
       if (unanswered) out.push({ agent, task, seen: true });
@@ -347,4 +360,49 @@ export function nextWaiting(list: readonly Waiting[], current: string | null): W
   if (!pool.length) return null;
   if (at < 0) return pool[0];
   return pool.find((w) => list.indexOf(w) > at) ?? pool[0];
+}
+
+/** A task awaiting the master's sign-off (`AwaitingSignoff` in src/sign.rs), as `signoffs_awaiting` gives it. */
+export interface AwaitingSignoff {
+  task_id: string;
+  task: string;
+  /** When the conversation signed (Unix seconds). */
+  at: number;
+  /** The conversation that signed. */
+  by: string;
+  checked: string;
+  /** False when the conversation signed with `--changes`. Absent from an older backend. */
+  approved?: boolean;
+  commit?: string;
+}
+
+/** One read-only row of Waiting for you (decision queue step 5, Eddie 2026-12-16): a task whose conversation signed
+ *  and that awaits the master's own sign-off. It has no sign button: a master sign-off is `shifu sign --master`, typed
+ *  by the person in a terminal of their own, and refused from any Shifu pane (src/sign.rs). */
+export interface SignoffRow {
+  signoff: AwaitingSignoff;
+  task: Task;
+}
+
+/** The sign-off rows, oldest first, for the tasks in the list (a task the window does not have is left out). They come
+ *  after the waits of conversations and are not counted in the Dock badge or taken by ⌘J: nothing in Shifu answers
+ *  them. */
+export function signoffRows(tasks: readonly Task[], awaiting: readonly AwaitingSignoff[]): SignoffRow[] {
+  return awaiting
+    .flatMap((signoff) => {
+      const task = tasks.find((t) => t.id === signoff.task_id);
+      return task ? [{ signoff, task }] : [];
+    })
+    .sort((a, b) => a.signoff.at - b.signoff.at || a.task.id.localeCompare(b.task.id));
+}
+
+/** What a sign-off row says: who signed and what it checked, and where the master signs. */
+export function signoffText(row: SignoffRow): { line: string; how: string } {
+  const how = tr(`在你自己的终端里签字：shifu sign --master --task ${row.task.id} 你检查了什么`,
+    `Sign in your own terminal: shifu sign --master --task ${row.task.id} WHAT-YOU-CHECKED`);
+  const { by, checked } = row.signoff;
+  const line = row.signoff.approved === false
+    ? tr(`${by} 签了需要修改：${checked}`, `${by} signed with changes requested: ${checked}`)
+    : tr(`${by} 已签：${checked}`, `${by} signed: ${checked}`);
+  return { line, how };
 }

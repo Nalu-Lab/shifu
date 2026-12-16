@@ -67,6 +67,13 @@ export function noteMoved(list: Element, at = now()): void {
   lists.set(list, at);
 }
 
+/** Notes that what lies over the rows of the watched list holding `inside` changed now (a menu opened over them or
+ *  closed and showed what was under it): a press that began just before is not taken. */
+export function noteMovedAround(inside: Element, at = now()): void {
+  const list = listOf(inside);
+  if (list) noteMoved(list, at);
+}
+
 /** Watches `list`, whose children are rows with one-tap buttons: a row added, removed or reordered, or one that
  *  changes height (which moves the rows under it), counts as the rows moving. So does any of `around` changing size
  *  or scrolling: what sits over the list, and the box it scrolls in (which shrinks when something over it grows). */

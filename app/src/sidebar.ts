@@ -2,6 +2,7 @@ import { botPortraits, residentPortrait } from "./botportraits";
 import { tr } from "./i18n";
 import { AskReply } from "./askreply";
 import { WaitReply } from "./waitreply";
+import { NotNow } from "./notnow";
 import { botNameError, type PickerRole, showBotPicker } from "./botpicker";
 import { progressSummary } from "./supervision";
 import { getPanelData } from "dockview";
@@ -12,7 +13,7 @@ import { type Mark, vendorIcon } from "./vendoricons";
 import { type MenuItem, showMenu } from "./menu";
 import { editInPlace } from "./inlineedit";
 import { type Notice, withNotice } from "./attacherror";
-import { getAgentOrder, getAgents, getCurrentId, getPickedFolders, getPinnedTasks, getProjectOrder, getTaskOrder, getTasks, getWaitingList, onError, reportError, subscribe } from "./store";
+import { getAgentOrder, getAgents, getCurrentId, getPickedFolders, getPinnedTasks, getProjectOrder, getTaskOrder, getTasks, getSignoffRows, getWaitingList, onError, reportError, subscribe } from "./store";
 import { agentMenuItems, readFolderItems, renameAgent, restartItem } from "./tab";
 import { pinItem, unreadItem } from "./marks";
 import { bindSidebarReorder } from "./sidebarreorder";
@@ -40,6 +41,8 @@ import {
   leadFirst,
   WAITING_GROUPS,
   type Waiting,
+  type SignoffRow,
+  signoffText,
   type WaitingGroup,
   waitingGroup,
   waitingSummary,
@@ -402,12 +405,15 @@ class WaitingRow {
 
   /** A `shifu ask --you` question's buttons (decision queue step 4); the row's line already says the question. */
   private readonly ask: AskReply;
+  /** "Not now" (decision queue step 5), on the first line so that opening its times does not move the rows. */
+  private readonly notNow = new NotNow(() =>
+    Array.from(this.element.querySelectorAll<HTMLInputElement>(".wait-reply-form input, .ask-reply input")).some((i) => i.value.trim() !== ""));
 
   constructor(actions: SidebarActions, private waiting: Waiting) {
     const head = el("div", "wait-head");
-    head.append(this.dot, this.task, this.kind, this.age);
+    head.append(this.dot, this.task, this.kind, this.age, this.notNow.element);
     this.ask = new AskReply(() => actions.focusAgent(this.waiting.task.id, this.waiting.agent.name), false);
-    this.element.append(head, this.what, this.ask.element, this.reply.element);
+    this.element.append(head, this.notNow.status, this.what, this.ask.element, this.reply.element);
     this.element.addEventListener("click", () => actions.focusAgent(this.waiting.task.id, this.waiting.agent.name));
   }
 
@@ -415,6 +421,7 @@ class WaitingRow {
     this.waiting = waiting;
     this.ask.update(waiting.agent);
     this.reply.update(waiting.agent);
+    this.notNow.update(waiting.agent);
     // A question asked with options is answered by its own buttons, not by a plain Reply that would not answer it.
     this.reply.element.classList.toggle("covered", this.ask.answering);
     const { status, line, full } = waitingSummary(waiting.agent, now);
@@ -429,6 +436,38 @@ class WaitingRow {
     this.what.textContent = line;
     this.what.hidden = !line;
     this.element.title = [`${statusLabel(status)}  ${waiting.agent.name}`, full].filter(Boolean).join("\n");
+  }
+}
+
+/** A task awaiting the master's sign-off (decision queue step 5): read-only. "Open" shows the task; the row says where
+ *  the master signs, in a terminal of their own, as src/sign.rs requires. There is no sign button. */
+class SignoffRowView {
+  readonly element = el("div", "wait-row signoff-row");
+  private readonly task = el("span", "wait-task");
+  private readonly age = el("span", "wait-age");
+  private readonly open = el("button", "signoff-open", tr("打开", "Open"));
+  private readonly what = el("div", "wait-what");
+  private readonly how = el("div", "signoff-how");
+
+  constructor(actions: SidebarActions, private row: SignoffRow) {
+    const head = el("div", "wait-head");
+    head.append(el("span", "dot s-signoff"), this.task, this.age, this.open);
+    this.open.type = "button";
+    this.element.append(head, this.what, this.how);
+    const show = () => actions.selectTask(this.row.task.id);
+    this.open.addEventListener("click", (e) => { e.stopPropagation(); show(); });
+    this.element.addEventListener("click", show);
+  }
+
+  update(row: SignoffRow, now: number): void {
+    this.row = row;
+    const { line, how } = signoffText(row);
+    this.task.textContent = taskLabel(row.task, getAgents());
+    this.age.textContent = ageText(now - row.signoff.at);
+    this.what.textContent = line;
+    this.how.textContent = how;
+    this.element.title = [line, how].join("\n");
+    this.open.setAttribute("aria-label", tr(`打开任务 ${this.task.textContent}`, `Open task ${this.task.textContent}`));
   }
 }
 
@@ -882,6 +921,8 @@ export class Sidebar {
   private nextErrorId = 0;
   private readonly noticeBox = el("div", "sidebar-error");
   private readonly waitingRows = new Map<string, WaitingRow>();
+  private readonly signoffViews = new Map<string, SignoffRowView>();
+  private readonly signoffLabel = el("div", "wait-group", tr("等你签字（在你自己的终端里签）", "Awaiting your sign-off (sign in your own terminal)"));
   /** One quiet heading per urgency group in 在等你 (等你批准, 待回复, 做完了), shown when the group has rows. */
   private readonly waitingGroupLabels = new Map<WaitingGroup, HTMLElement>(
     WAITING_GROUPS.map(({ key, label }) => [key, el("div", "wait-group", label)]),
@@ -1297,7 +1338,10 @@ export class Sidebar {
     this.renderPinned(ctx.currentId);
     const rows = cached(this.waitingRows, waiting.map((w) => w.agent.name), (name) => new WaitingRow(this.actions, waiting.find((w) => w.agent.name === name)!));
     waiting.forEach((w, i) => rows[i].update(w, ctx.now));
-    this.waitingBox.hidden = waiting.length === 0;
+    const signoffs = getSignoffRows();
+    const signoffViews = cached(this.signoffViews, signoffs.map((s) => s.task.id), (id) => new SignoffRowView(this.actions, signoffs.find((s) => s.task.id === id)!));
+    signoffs.forEach((s, i) => signoffViews[i].update(s, ctx.now));
+    this.waitingBox.hidden = waiting.length === 0 && signoffs.length === 0;
     // The label stays first; each group's heading comes before its rows, which are already in group order.
     const children: HTMLElement[] = [this.waitingLabel];
     let group: WaitingGroup | null = null;
@@ -1306,6 +1350,8 @@ export class Sidebar {
       if (next !== group) children.push(this.waitingGroupLabels.get((group = next))!);
       children.push(rows[i].element);
     });
+    // Read-only, after everything that can be answered here.
+    if (signoffs.length) children.push(this.signoffLabel, ...signoffViews.map((v) => v.element));
     syncChildren(this.waitingBox, children);
 
     const projects = this.shownProjects();
