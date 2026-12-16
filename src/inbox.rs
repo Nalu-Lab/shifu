@@ -78,6 +78,9 @@ pub struct Input {
     /// Only explicit replies are bound to a particular wait.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub wait_id: Option<String>,
+    /// The Codex transcript whose question tools were checked before queuing this reply.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub checked_log: Option<FileStamp>,
     /// The Codex process at the welcome prompt, before it has a native session ID. A respawn can reuse the pane.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub startup_pane_pid: Option<u32>,
@@ -288,30 +291,36 @@ fn active_reply(agent: &Agent, wait_id: &str) -> bool {
     matches!(agent.kind, Kind::Codex | Kind::Claude)
         && agent.status == Status::NeedsReply
         && agent.wait.current.as_ref().is_some_and(|wait| {
-            matches!(wait.kind, WaitKind::TurnQuestion | WaitKind::TurnDone) && wait.id == wait_id
+            wait.event == "Stop" && matches!(wait.kind, WaitKind::TurnQuestion | WaitKind::TurnDone) && wait.id == wait_id
         })
 }
 
+pub struct ReplyTarget<'a> {
+    pub session_id: &'a str,
+    pub pane: &'a str,
+    pub wait_id: &'a str,
+    pub codex_log: Option<(PathBuf, FileStamp)>,
+}
+
 /// The request id identifies a retry. A different request cannot claim the same wait.
-pub fn enqueue_reply(home: &Path, agent: &Agent, id: &str, text: &str, session_id: &str,
-                     pane: &str, wait_id: &str) -> Res<Input> {
-    if session_id.trim().is_empty() || pane.trim().is_empty() || wait_id.trim().is_empty()
-        || agent.session_id.as_deref() != Some(session_id) || agent.pane_id.as_deref() != Some(pane)
+pub fn enqueue_reply(home: &Path, agent: &Agent, id: &str, text: &str, target: ReplyTarget<'_>) -> Res<Input> {
+    if target.session_id.trim().is_empty() || target.pane.trim().is_empty() || target.wait_id.trim().is_empty()
+        || agent.session_id.as_deref() != Some(target.session_id) || agent.pane_id.as_deref() != Some(target.pane)
         || !matches!(agent.kind, Kind::Claude | Kind::Codex)
     {
         return Err("stale_wait".into());
     }
-    enqueue_input(home, agent, id, text, None, None, None, None, None, Some(wait_id))
+    enqueue_input(home, agent, id, text, None, None, None, None, None, Some(target))
 }
 
 #[allow(clippy::too_many_arguments)]
 fn enqueue_input(home: &Path, agent: &Agent, id: &str, text: &str, expires_at: Option<u64>,
                  stop_file: Option<&Path>, introduction_prefix: Option<&str>, from: Option<&str>,
-                 sent_as: Option<SentAs>, wait_id: Option<&str>) -> Res<Input> {
+                 sent_as: Option<SentAs>, reply: Option<ReplyTarget<'_>>) -> Res<Input> {
     if !matches!(agent.kind, Kind::Codex | Kind::Claude) {
         return Err("queued input currently supports Codex and Claude conversations".into());
     }
-    if wait_id.is_none() && !matches!(
+    if reply.is_none() && !matches!(
         agent.status,
         Status::Running | Status::Idle | Status::NeedsReply
     ) {
@@ -345,7 +354,8 @@ fn enqueue_input(home: &Path, agent: &Agent, id: &str, text: &str, expires_at: O
     let dest = path(home, &agent.name, id)?;
     let dir = dest.parent().unwrap();
     let _lock = lock(dir)?;
-    if let Some(wait) = wait_id {
+    if let Some(target) = &reply {
+        let wait = target.wait_id;
         let current = current_conversation(home, &agent.name).map_err(|_| "stale_wait")?;
         if current.name != agent.name || current.created_at != agent.created_at || current.cwd != agent.cwd
             || current.kind != agent.kind || current.session_id != agent.session_id || current.pane_id != agent.pane_id
@@ -363,7 +373,8 @@ fn enqueue_input(home: &Path, agent: &Agent, id: &str, text: &str, expires_at: O
                 Err("message id already belongs to different input".into())
             };
         }
-        if !active_reply(&current, wait) {
+        if !active_reply(&current, wait) || (current.kind == Kind::Codex && !target.codex_log.as_ref()
+            .is_some_and(|(path, stamp)| FileStamp::read(path).is_ok_and(|now| now == *stamp))) {
             return Err("stale_wait".into());
         }
         let mut claimed = false;
@@ -409,7 +420,11 @@ fn enqueue_input(home: &Path, agent: &Agent, id: &str, text: &str, expires_at: O
     } else {
         (text.to_string(), None)
     };
-    let transcript = session_id.as_deref().and_then(|id| transcript_path(agent.kind, id));
+    let wait_id = reply.as_ref().map(|target| target.wait_id.to_owned());
+    let (transcript, checked_log) = match reply.and_then(|target| target.codex_log) {
+        Some((path, stamp)) => (Some(path), Some(stamp)),
+        None => (session_id.as_deref().and_then(|id| transcript_path(agent.kind, id)), None),
+    };
     let transcript_offset = transcript
         .as_ref()
         .and_then(|p| p.metadata().ok())
@@ -418,7 +433,8 @@ fn enqueue_input(home: &Path, agent: &Agent, id: &str, text: &str, expires_at: O
         id: id.into(),
         agent: agent.name.clone(),
         session_id,
-        wait_id: wait_id.map(str::to_owned),
+        wait_id,
+        checked_log,
         startup_pane_pid,
         pane,
         cwd: agent.cwd.clone(),
@@ -763,7 +779,13 @@ pub fn composer_contains(kind: Kind, screen: &str, expected: &str) -> bool {
 }
 fn reply_changed(home: &Path, input: &Input) -> bool {
     input.wait_id.as_deref().is_some_and(|id| {
-        !current_conversation(home, &input.agent).is_ok_and(|a| matches(input, &a) && active_reply(&a, id))
+        !current_conversation(home, &input.agent).is_ok_and(|a| {
+            // A transcript-only question need not change the hook record. A different or unavailable
+            // transcript invalidates the earlier check, without rereading a full log on every pump tick.
+            matches(input, &a) && active_reply(&a, id) && (a.kind != Kind::Codex ||
+                input.transcript.as_deref().zip(input.checked_log.as_ref())
+                    .is_some_and(|(path, stamp)| FileStamp::read(path).is_ok_and(|now| now == *stamp)))
+        })
     })
 }
 
@@ -1096,11 +1118,13 @@ impl InboxPump {
                 let buffer = format!("shifu-input-{}", input.id);
                 let result = (|| {
                     tmux.run(["set-buffer", "-b", &buffer, "--", &input.text])?;
+                    let guard = input.wait_id.as_ref().map(|_| crate::agent::lock()).transpose()?;
                     if reply_changed(home, &input) {
                         let _ = tmux.run(["delete-buffer", "-b", &buffer]);
                         return Ok(Phase::Cancelled);
                     }
                     tmux.run(["paste-buffer", "-p", "-d", "-b", &buffer, "-t", &input.pane])?;
+                    drop(guard);
                     std::thread::sleep(std::time::Duration::from_millis(300));
                     let screen = tmux.run(["capture-pane", "-J", "-p", "-t", &input.pane])?;
                     if input.expires_at.is_some_and(|end| now_secs() >= end)
@@ -1128,6 +1152,9 @@ impl InboxPump {
                     }
                     // Still under the inbox lock that `turn_ended` takes: no turn can end between this and Enter.
                     input.turns_ended = turns_ended(home, &input.agent, input.session_id.as_deref());
+                    // Hooks write under the record lock and release it before taking the inbox lock.
+                    // Hold it only for the last check and key, never for the wait after paste.
+                    let _guard = input.wait_id.as_ref().map(|_| crate::agent::lock()).transpose()?;
                     if reply_changed(home, &input) {
                         return Err("stale_wait".into());
                     }

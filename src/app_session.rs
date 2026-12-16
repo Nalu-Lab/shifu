@@ -35,7 +35,7 @@ pub fn read_optional_text(path: &Path) -> std::io::Result<Option<String>> {
 }
 
 /// Metadata used by desktop watchers to notice replacements and in-place changes.
-#[derive(Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct FileStamp {
     device: u64,
     inode: u64,

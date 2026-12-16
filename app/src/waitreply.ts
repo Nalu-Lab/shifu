@@ -1,7 +1,11 @@
 import { invoke } from "@tauri-apps/api/core";
+import { PAGE_OWNER } from "./api";
 import type { AgentView } from "./format";
 import { tr } from "./i18n";
-import { getAgents } from "./store";
+import { getAgents, reportError } from "./store";
+
+let nextReply = 0;
+const warnedRequests = new Set<string>();
 
 export function replyIdentity(agent: AgentView): string | null {
   if (agent.exited || agent.asleep || agent.status !== "needs_reply"
@@ -19,7 +23,7 @@ type Phase = "queued" | "delivering" | "written" | "received" | "unknown" | "can
 const pending = (phase: string) => ["queued", "delivering", "written"].includes(phase);
 const message = (phase: string) => ({
   queued: tr("回复已排队", "Reply queued"), delivering: tr("正在发送回复", "Sending reply"),
-  written: tr("回复已写入，等待确认", "Reply written; awaiting confirmation"),
+  written: tr("已提交，等待确认", "Submitted. Waiting for confirmation."),
   received: tr("回复已收到", "Reply received"),
   unknown: tr("无法确认是否送达，请打开对话查看", "Delivery unconfirmed. Open the conversation to check."),
   cancelled: tr("回复已取消，请打开对话查看", "Reply cancelled. Open the conversation to check."),
@@ -68,7 +72,7 @@ export class WaitReply {
       if (requestId) {
         this.button.disabled = true;
         this.feedback.textContent = message("unknown");
-        void this.poll(agent.name, requestId, this.epoch);
+        void this.poll(agent.name, requestId, this.epoch, identity);
       }
     } catch {
       this.button.disabled = true;
@@ -91,13 +95,17 @@ export class WaitReply {
     form.className = "wait-reply-form";
     const input = document.createElement("input");
     input.type = "text";
-    input.maxLength = 400;
+    input.placeholder = tr("回复（最多 200 字）", "Reply (up to 200 characters)");
     input.setAttribute("aria-label", tr("回复内容", "Reply text"));
     const send = document.createElement("button");
     send.type = "submit";
     send.textContent = tr("发送", "Send");
     send.disabled = true;
-    input.addEventListener("input", () => { send.disabled = !validReply(input.value); });
+    input.addEventListener("input", () => {
+      send.disabled = !validReply(input.value);
+      this.feedback.textContent = input.value.trim() && send.disabled
+        ? tr("请输入一行，不超过 200 字", "Enter one line of up to 200 characters.") : "";
+    });
     const cancel = document.createElement("button");
     cancel.type = "button";
     cancel.textContent = tr("取消", "Cancel");
@@ -105,6 +113,7 @@ export class WaitReply {
       if (this.form !== form) return;
       form.remove();
       this.form = null;
+      this.feedback.textContent = "";
       this.button.focus();
     };
     cancel.addEventListener("click", close);
@@ -115,9 +124,14 @@ export class WaitReply {
     form.addEventListener("submit", (e) => {
       e.preventDefault();
       if (this.form !== form || !form.isConnected || epoch !== this.epoch || identity !== this.identity
-        || send.disabled || !validReply(input.value) || !this.current()) return;
+        || send.disabled || !validReply(input.value)) return;
+      if (!this.current()) {
+        close();
+        this.element.hidden = true;
+        return;
+      }
       const text = input.value.trim();
-      const requestId = crypto.randomUUID();
+      const requestId = `${PAGE_OWNER}-${++nextReply}`;
       // A synchronous reservation also stops a second submit while invoke is unresolved.
       try {
         const saved = JSON.parse(localStorage.getItem(`shifu.wait-reply:${agent.name}`) ?? "null");
@@ -129,18 +143,38 @@ export class WaitReply {
       }
       this.button.disabled = true;
       close();
-      this.feedback.textContent = message("queued");
+      this.feedback.textContent = tr("正在提交回复", "Submitting reply");
       void invoke<Phase>("reply_to_wait", { name: agent.name, sessionId: agent.session_id, paneId: agent.pane_id,
         waitId: agent.wait_id, requestId, text }).then((phase) => {
-        if (epoch !== this.epoch) return;
-        this.feedback.textContent = message(phase);
-        if (pending(phase)) void this.poll(agent.name, requestId, epoch);
+        this.showPhase(phase, agent.name, requestId, epoch, identity);
+        if (pending(phase)) void this.poll(agent.name, requestId, epoch, identity);
       }).catch((error: unknown) => {
-        if (epoch !== this.epoch) return;
         const reason = String(error);
-        this.feedback.textContent = reason.includes("stale_wait")
-          ? tr("等待内容已变化，请重新查看对话", "The waiting turn changed. Open the conversation to review.")
-          : reason.includes("already_answered") ? tr("这一轮已回复，请打开对话查看", "This turn was already answered. Open the conversation to check.") : message("unknown");
+        const rejected = reason.includes("stale_wait") || reason.includes("invalid_reply");
+        if (rejected) {
+          try {
+            const key = `shifu.wait-reply:${agent.name}`;
+            const saved = JSON.parse(localStorage.getItem(key) ?? "null");
+            if (saved?.identity === identity && saved.requestId === requestId) localStorage.removeItem(key);
+          } catch { /* Keep the reservation when its ownership cannot be established. */ }
+          if (epoch !== this.epoch || identity !== this.identity) return;
+          if (!this.current()) {
+            this.form?.remove();
+            this.form = null;
+            this.element.hidden = true;
+            return;
+          }
+          this.button.disabled = false;
+          this.feedback.textContent = reason.includes("stale_wait")
+            ? tr("等待内容已变化，请重新查看后回复", "The waiting turn changed. Review it before replying.")
+            : tr("回复未提交，请输入一行，不超过 200 字", "Reply not submitted. Enter one line of up to 200 characters.");
+          return;
+        }
+        if (reason.includes("already_answered")) {
+          if (epoch === this.epoch) this.feedback.textContent = tr("这一轮已回复，请打开对话查看", "This turn was already answered. Open the conversation to check.");
+        } else {
+          this.showPhase("unknown", agent.name, requestId, epoch, identity);
+        }
       });
     });
     form.append(input, send, cancel);
@@ -149,19 +183,29 @@ export class WaitReply {
     input.focus();
   }
 
-  private async poll(name: string, requestId: string, epoch: number): Promise<void> {
-    for (let attempt = 0; attempt < 30 && epoch === this.epoch; attempt++) {
+  private showPhase(phase: Phase, name: string, requestId: string, epoch: number, identity: string): void {
+    const visible = epoch === this.epoch && identity === this.identity && this.current();
+    if (visible) this.feedback.textContent = message(phase);
+    if (phase === "unknown" && !visible && !warnedRequests.has(requestId)) {
+      warnedRequests.add(requestId);
+      reportError(tr(`无法确认给「${name}」的回复是否送达，请打开原对话查看。`,
+        `Delivery of your reply to “${name}” is unconfirmed. Open the original conversation to check.`));
+    }
+  }
+
+  private async poll(name: string, requestId: string, epoch: number, identity: string): Promise<void> {
+    // A disappearing row must not hide a later delivery warning for its original request.
+    for (let attempt = 0; attempt < 30; attempt++) {
       try {
         const phase = await invoke<Phase>("wait_reply_status", { name, requestId });
-        if (epoch !== this.epoch) return;
-        this.feedback.textContent = message(phase);
+        this.showPhase(phase, name, requestId, epoch, identity);
         if (!pending(phase)) return;
       } catch {
-        if (epoch === this.epoch) this.feedback.textContent = message("unknown");
+        this.showPhase("unknown", name, requestId, epoch, identity);
         return;
       }
       await new Promise((resolve) => setTimeout(resolve, 1000));
     }
-    if (epoch === this.epoch) this.feedback.textContent = message("unknown");
+    this.showPhase("unknown", name, requestId, epoch, identity);
   }
 }

@@ -5,6 +5,7 @@ use std::os::unix::fs::PermissionsExt;
 fn fixture(label: &str) -> (PathBuf, Agent) {
     let home = std::env::temp_dir().join(format!("shifu-reply-{label}-{}", std::process::id()));
     fs::create_dir_all(home.join("agents")).unwrap();
+    fs::write(home.join("log.jsonl"), "").unwrap();
     let mut agent: Agent = serde_json::from_value(serde_json::json!({
         "name":"demo", "kind":"codex", "command":"codex", "status":"needs_reply", "status_since":1,
         "cwd":"/work", "created_at":1, "session_id":"s", "pane_id":"%1"
@@ -29,8 +30,14 @@ fn store(home: &Path, a: &Agent) {
     .unwrap();
 }
 
+fn target<'a>(home: &Path, wait: &'a str) -> ReplyTarget<'a> {
+    let path = home.join("log.jsonl");
+    let stamp = FileStamp::read(&path).unwrap();
+    ReplyTarget { session_id: "s", pane: "%1", wait_id: wait, codex_log: Some((path, stamp)) }
+}
+
 fn reply(home: &Path, a: &Agent, id: &str, wait: &str) -> Res<Input> {
-    enqueue_reply(home, a, id, "Yes", "s", "%1", wait)
+    enqueue_reply(home, a, id, "Yes", target(home, wait))
 }
 
 #[test]
@@ -38,7 +45,7 @@ fn only_one_claim_and_retries_survive_the_end_of_the_wait() {
     let (home, mut a) = fixture("claim");
     let (x, y) = std::thread::scope(|scope| {
         let first = scope.spawn(|| reply(&home, &a, "one", "A"));
-        let second = scope.spawn(|| enqueue_reply(&home, &a, "two", "No", "s", "%1", "A"));
+        let second = scope.spawn(|| enqueue_reply(&home, &a, "two", "No", target(&home, "A")));
         (first.join().unwrap(), second.join().unwrap())
     });
     let row = match (x, y) {
@@ -48,14 +55,32 @@ fn only_one_claim_and_retries_survive_the_end_of_the_wait() {
     a.status = Status::Running;
     a.wait.current = None;
     store(&home, &a);
-    let retry = || enqueue_reply(&home, &a, &row.id, &row.text, "s", "%1", "A");
+    let retry = || enqueue_reply(&home, &a, &row.id, &row.text, target(&home, "A"));
     assert_eq!(retry().unwrap().phase, Phase::Queued);
-    assert!(enqueue_reply(&home, &a, &row.id, "different", "s", "%1", "A").is_err());
+    assert!(enqueue_reply(&home, &a, &row.id, "different", target(&home, "A")).is_err());
     assert!(enqueue(&home, &a, &row.id, &row.text, None, None).is_err());
     assert!(reply(&home, &a, &row.id, "B").is_err());
     a.created_at += 1;
     store(&home, &a);
-    assert!(enqueue_reply(&home, &a, &row.id, &row.text, "s", "%1", "A").is_err());
+    assert!(enqueue_reply(&home, &a, &row.id, &row.text, target(&home, "A")).is_err());
+    fs::remove_dir_all(home).unwrap();
+}
+
+#[test]
+fn transcript_changes_and_interrupted_turns_do_not_accept_replies() {
+    let (home, mut a) = fixture("native");
+    let mut missing = target(&home, "A");
+    missing.codex_log = None;
+    assert_eq!(enqueue_reply(&home, &a, "missing", "Yes", missing).unwrap_err(), "stale_wait");
+    reply(&home, &a, "one", "A").unwrap();
+    fs::write(home.join("log.jsonl"), "{\"name\":\"request_user_input\"}\n").unwrap();
+    pump_one(&home, &[a.clone()], &Tmux::from_env()).unwrap();
+    assert_eq!(receipt(&home, "demo", "one").unwrap().phase, Phase::Cancelled);
+    for event in ["Interrupt", "StopFailure"] {
+        a.wait.current.as_mut().unwrap().event = event.into();
+        store(&home, &a);
+        assert_eq!(reply(&home, &a, "two", "A").unwrap_err(), "stale_wait");
+    }
     fs::remove_dir_all(home).unwrap();
 }
 

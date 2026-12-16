@@ -141,7 +141,8 @@ pub fn build_view(
         wait_kind,
         wait_id,
         session_id: agent.session_id.clone(),
-        pane_id: agent.pane_id.clone(),
+        // Interrupt and StopFailure can still display the preceding turn's text.
+        pane_id: agent.pane_id.clone().filter(|_| agent.wait.current.as_ref().is_some_and(|w| w.event == "Stop")),
         turn_done: agent.turn_done,
         rev: agent.rev,
         exited: status == Status::Exited,
@@ -161,14 +162,13 @@ pub fn queue_reply(home: &Path, record: &Agent, session_id: &str, pane_id: &str,
     }
     // A Codex question tool may only be visible in the transcript. Do not rely on the sidebar's cached copy.
     // A retry for an earlier wait can only get its existing receipt, even if a new question is pending.
-    if record.kind == agent::Kind::Codex && record.session_id.as_deref() == Some(session_id)
-        && record.wait_shown(record.status).1.as_deref() == Some(wait_id)
-        && crate::search::SearchCache::open_questions_now(session_id) != Ok(0)
-    {
-        return Err("stale_wait".into());
-    }
+    let codex_log = if record.kind == agent::Kind::Codex && record.session_id.as_deref() == Some(session_id)
+        && record.wait_shown(record.status).1.as_deref() == Some(wait_id) {
+        crate::search::SearchCache::reply_log(session_id)
+    } else { None };
     let id = format!("reply-{request_id}");
-    shifu::inbox::enqueue_reply(home, record, &id, text, session_id, pane_id, wait_id).map(|input| input.phase)
+    let target = shifu::inbox::ReplyTarget { session_id, pane: pane_id, wait_id, codex_log };
+    shifu::inbox::enqueue_reply(home, record, &id, text, target).map(|input| input.phase)
 }
 
 #[derive(Default)]
@@ -728,6 +728,8 @@ mod tests {
         let json = serde_json::to_value(build_view(&record, &panes(&[("%1", false)]), None, None)).unwrap();
         assert_eq!(json["pane_id"], "%1");
         assert_eq!((json["wait_kind"].as_str(), json["wait_id"].as_str()), (Some("turn_question"), Some(id.as_str())));
+        record.wait.current.as_mut().unwrap().event = "Interrupt".into();
+        assert!(build_view(&record, &panes(&[("%1", false)]), None, None).pane_id.is_none());
         // Its pane is gone: it waits on nobody now, whatever the record still says.
         let json = serde_json::to_value(build_view(&record, &panes(&[]), None, None)).unwrap();
         assert_eq!((json["wait_kind"].as_str(), json.get("wait_id")), (Some("none"), None));
