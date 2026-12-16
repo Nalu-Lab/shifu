@@ -3,7 +3,8 @@
 # own files:
 # - no SHIFU_* variable is inherited: not the live session's (SHIFU_SOCKET, SHIFU_ID, ...), and not an override
 #   left in the shell that could point at a real folder. Nor are TMUX and TMUX_PANE, the variables that move an
-#   agent CLI's own folder (CODEX_HOME, KIMI_CODE_HOME, CLAUDE_CONFIG_DIR, XDG_*), or the API keys the code reads;
+#   agent CLI's own folder (CODEX_HOME, KIMI_CODE_HOME, CLAUDE_CONFIG_DIR, XDG_*), the API keys the code reads, or
+#   DEBUG and DEBUG_FILE (Playwright opens DEBUG_FILE for writing, emptying it, as soon as it is loaded);
 # - HOME is a temporary folder, because parts of Shifu and every agent CLI find their place from HOME alone (the
 #   Node runtime is `~/.shifu/runtime` whatever SHIFU_HOME says). The toolchains that live in the real home are
 #   named explicitly so that they keep working: CARGO_HOME, RUSTUP_HOME, npm's cache and Playwright's browsers;
@@ -45,7 +46,7 @@ for v in $names; do
   unset "$v"
 done
 unset TMUX TMUX_PANE CODEX_HOME KIMI_CODE_HOME KIMI_CODE_BASE_URL CLAUDE_CONFIG_DIR \
-  XDG_CONFIG_HOME XDG_DATA_HOME XDG_STATE_HOME XDG_CACHE_HOME DASHSCOPE_API_KEY STEP_API_KEY
+  XDG_CONFIG_HOME XDG_DATA_HOME XDG_STATE_HOME XDG_CACHE_HOME DASHSCOPE_API_KEY STEP_API_KEY DEBUG DEBUG_FILE
 mkdir "$t/user" || exit 1
 env HOME="$t/user" SHIFU_HOME="$t/home" SHIFU_APP_HOME="$t/app" SHIFU_COMPUTER_HOME="$t/computer" \
   SHIFU_COMPUTER_TEST_FIXED_HOME="$t/home/computer-fixed" SHIFU_BROWSER_HOME="$t/browser" \

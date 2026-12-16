@@ -40,6 +40,13 @@ case $jobs in
     exit 2
     ;;
 esac
+# Nothing from the caller's shell may turn the headless browser into a visible or remote one, or make Playwright write
+# a log over a file of the caller's (it empties DEBUG_FILE as soon as it is loaded). This comes before any npm or
+# Playwright command. PWDEBUG=0 also overrides npm's pwdebug settings, which Playwright reads when PWDEBUG is unset.
+unset DEBUG DEBUG_FILE SELENIUM_REMOTE_URL SELENIUM_REMOTE_CAPABILITIES SELENIUM_REMOTE_HEADERS \
+  npm_config_pwdebug npm_package_config_pwdebug
+PWDEBUG=0
+export PWDEBUG
 npm_ci=
 # npm ci empties node_modules first, following it if it is a link: it runs only where there is no node_modules at all.
 # One that is there but incomplete is left alone, for the person to look at.
@@ -55,8 +62,6 @@ install_packages() { # <folder> <package that must be there> [npm ci options...]
 }
 install_packages "$root/web" playwright-core --ignore-scripts
 install_packages "$root/app" vitest
-# Nothing from the caller's shell may turn the headless browser into a visible or remote one.
-unset PWDEBUG SELENIUM_REMOTE_URL SELENIUM_REMOTE_CAPABILITIES SELENIUM_REMOTE_HEADERS
 # Playwright looks for its browsers under the real home (isolated-test.sh keeps PLAYWRIGHT_BROWSERS_PATH pointing
 # there); a missing one is downloaded once, headless only. That cache is shared with every other project on the Mac:
 # PLAYWRIGHT_SKIP_BROWSER_GC keeps the install from deleting the browsers it does not know.

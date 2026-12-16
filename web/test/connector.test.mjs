@@ -6,8 +6,14 @@ import { execFileSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 
 const connector = fileURLToPath(new URL('./ci-connector.cjs', import.meta.url));
+// The children load Playwright: nothing inherited may make it write a log over a file or show a browser.
+const baseEnv = () => {
+  const env = { ...process.env, PWDEBUG: '0' };
+  for (const name of ['DEBUG', 'DEBUG_FILE', 'npm_config_pwdebug', 'npm_package_config_pwdebug', 'SELENIUM_REMOTE_URL']) delete env[name];
+  return env;
+};
 const endpointWith = port => {
-  const env = { ...process.env };
+  const env = { ...baseEnv() };
   delete env.SHIFU_TEST_BROWSER_PORT;
   if (port !== undefined) env.SHIFU_TEST_BROWSER_PORT = port;
   return execFileSync(process.execPath, ['-p', `require(${JSON.stringify(connector)}).endpoint`], { env, encoding: 'utf8' }).trim();
@@ -23,7 +29,7 @@ test('SHIFU_TEST_BROWSER_PORT moves the connector to another port', () => {
 
 test('a port that is not one is refused', () => {
   assert.throws(() => execFileSync(process.execPath, ['-e', `require(${JSON.stringify(connector)})`],
-    { env: { ...process.env, SHIFU_TEST_BROWSER_PORT: 'nine' }, stdio: 'pipe' }));
+    { env: { ...baseEnv(), SHIFU_TEST_BROWSER_PORT: 'nine' }, stdio: 'pipe' }));
 });
 
 // This one starts a real headless browser, so like the other browser tests it runs only with a connector set up.
@@ -38,7 +44,7 @@ test('a refused connection is tried again until the server is there', browserTes
   await new Promise(resolve => probe.close(resolve));
   const { spawn } = await import('node:child_process');
   // A client that connects while nothing listens on the port, and a server started on it 2 s later.
-  const env = { ...process.env, SHIFU_TEST_BROWSER_PORT: String(port) };
+  const env = { ...baseEnv(), SHIFU_TEST_BROWSER_PORT: String(port) };
   const client = spawn(process.execPath, ['-e', `require(${JSON.stringify(connector)}).connect().then(b => b.close()).then(() => console.log('connected'), e => { console.error(e.message); process.exit(1); })`],
     { env, stdio: ['ignore', 'pipe', 'pipe'] });
   const clientExit = exited(client);

@@ -103,7 +103,8 @@ It runs, and stops at the first failure (`npm ci` runs only where `node_modules`
 4. `npm test` in `app/`, then its build (`tsc --noEmit` and `vite build`, into a temporary folder rather than
    `app/dist`).
 5. CI's Python suites (`tests/test_autopilot.py`, `scripts/release/test_update_manifest.py`,
-   `scripts/release/test_relink_docs.py`, `scripts/test_encode_portraits.py`, `scripts/dev/test_dev_scripts.py`).
+   `scripts/release/test_relink_docs.py`, `scripts/test_encode_portraits.py`, `scripts/dev/test_dev_scripts.py`,
+   `scripts/dev/test_smoke_agent_files.py`; not the real-agent smoke test itself).
 6. `scripts/dev/browser-tests.sh`: every real-browser test (`web/test` and the browser files of `app/tests`) against
    a headless Chromium server of its own on a free port, never 9339, where another session's may be listening; the
    web tests at most two files at a time and the app's one at a time, as CI runs them, because Vite servers started

@@ -39,14 +39,13 @@ step 'cargo test'
 step 'remote crypto module'
 "$iso" "$root/scripts/dev/remote-crypto.sh"
 step 'frontend unit tests and build (app/)'
-npm_ci=$iso
 # npm ci empties node_modules first, following it if it is a link: it runs only where there is no node_modules at all.
 # One that is there but incomplete is left alone, for the person to look at.
 install_packages() { # <folder> <package that must be there> [npm ci options...]
   dir=$1 need=$2
   shift 2
   if [ ! -e "$dir/node_modules" ] && [ ! -L "$dir/node_modules" ]; then
-    (cd "$dir" && $npm_ci npm ci --no-audit --no-fund "$@")
+    (cd "$dir" && "$iso" npm ci --no-audit --no-fund "$@")
   elif [ ! -d "$dir/node_modules/$need" ]; then
     echo "$dir/node_modules has no $need: run npm ci there yourself (nothing was installed or removed)" >&2
     exit 1
@@ -57,7 +56,7 @@ install_packages "$root/app" vitest
 (cd "$root/app" && "$iso" sh -c 'npx --no-install tsc --noEmit && npx --no-install vite build --outDir "$HOME/dist" --emptyOutDir')
 step 'Python suites'
 for suite in tests/test_autopilot.py scripts/release/test_update_manifest.py scripts/release/test_relink_docs.py \
-  scripts/test_encode_portraits.py scripts/dev/test_dev_scripts.py; do
+  scripts/test_encode_portraits.py scripts/dev/test_dev_scripts.py scripts/dev/test_smoke_agent_files.py; do
   (cd "$root" && "$iso" python3 "$suite")
 done
 if [ -n "$browser" ]; then

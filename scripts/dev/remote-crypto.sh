@@ -23,4 +23,10 @@ if [ -f "$module" ] && [ -f "$glue" ] && [ -f "$types" ]; then
 else
   echo "remote crypto module is missing: building it"
 fi
+# The build writes through whatever is at its output paths: a link there could point at a file of someone else's.
+pkg=$root/remote/crypto/pkg
+if [ -L "$pkg" ] || { [ -d "$pkg" ] && [ -n "$(find "$pkg" -type l -print | head -n 1)" ]; }; then
+  echo "remote-crypto.sh: $pkg is or holds a symbolic link; not building through it (nothing was changed)" >&2
+  exit 1
+fi
 bash "$root/scripts/build-remote-crypto.sh"

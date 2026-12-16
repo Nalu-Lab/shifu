@@ -84,6 +84,29 @@ class RemoteCrypto(unittest.TestCase):
         os.utime(self.tmp / "remote" / "crypto" / "src" / "lib.rs", (old, old))
         self.assertEqual(self.run_script(), 2)
 
+    def test_never_builds_through_a_link_in_pkg(self):
+        # The build writes its outputs with plain writes: a link at an output path would have it overwrite the file
+        # the link points at. With one output linked to a file of someone else's and another missing, nothing is
+        # built and that file is unchanged; the same when pkg itself is a link.
+        pkg = self.tmp / "remote" / "crypto" / "pkg"
+        pkg.mkdir()
+        theirs = self.tmp / "theirs.js"
+        theirs.write_text("their file\n")
+        (pkg / "shifu_channel.js").symlink_to(theirs)
+        r = subprocess.run(["sh", str(self.tmp / "scripts" / "dev" / "remote-crypto.sh")], capture_output=True, text=True)
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("symbolic link", r.stderr)
+        self.assertFalse((self.tmp / "builds").exists())
+        self.assertEqual(theirs.read_text(), "their file\n")
+        shutil.rmtree(pkg)
+        elsewhere = self.tmp / "elsewhere"
+        elsewhere.mkdir()
+        pkg.symlink_to(elsewhere)
+        r = subprocess.run(["sh", str(self.tmp / "scripts" / "dev" / "remote-crypto.sh")], capture_output=True, text=True)
+        self.assertNotEqual(r.returncode, 0)
+        self.assertFalse((self.tmp / "builds").exists())
+        self.assertEqual(list(elsewhere.iterdir()), [])
+
     def test_builds_when_one_of_the_files_is_gone(self):
         self.assertEqual(self.run_script(), 1)
         (self.tmp / "remote" / "crypto" / "pkg" / "shifu_channel.js").unlink()
@@ -97,6 +120,31 @@ class CheckAll(unittest.TestCase):
         text = (DEV / "check-all.sh").read_text()
         self.assertNotIn("npm run build", text)
         self.assertIn('vite build --outDir "$HOME/dist"', text)
+
+
+class DebugFile(unittest.TestCase):
+    """Playwright opens DEBUG_FILE for writing, emptying it, as soon as it is loaded."""
+
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp(prefix="setup-debug-file."))
+        self.addCleanup(shutil.rmtree, self.tmp)
+        self.sentinel = self.tmp / "someone-elses.log"
+        self.sentinel.write_text("keep me\n")
+
+    def test_isolated_test_does_not_pass_debug_or_debug_file_on(self):
+        env = dict(os.environ, DEBUG="pw:*", DEBUG_FILE=str(self.sentinel))
+        out = subprocess.run([str(DEV / "isolated-test.sh"), "env"], capture_output=True, text=True, env=env,
+                             check=True).stdout
+        names = {line.split("=", 1)[0] for line in out.splitlines() if "=" in line}
+        self.assertNotIn("DEBUG_FILE", names)
+        self.assertNotIn("DEBUG", names)
+
+    @unittest.skipUnless((ROOT / "web" / "node_modules" / "playwright-core").is_dir(), "needs npm ci in web/")
+    def test_loading_playwright_under_isolated_test_leaves_the_file_alone(self):
+        env = dict(os.environ, DEBUG_FILE=str(self.sentinel))
+        subprocess.run([str(DEV / "isolated-test.sh"), "node", "-e", "require('playwright-core')"],
+                       cwd=ROOT / "web", env=env, check=True, capture_output=True)
+        self.assertEqual(self.sentinel.read_text(), "keep me\n")
 
 
 class Entrypoints(unittest.TestCase):
@@ -147,6 +195,37 @@ class BrowserRunner(unittest.TestCase):
         self.assertIn("run npm ci there yourself", r.stderr)
         self.assertFalse(calls.exists())
         self.assertEqual([p.name for p in shared.iterdir()], ["keep"])
+
+    def test_playwright_runs_with_no_debug_file_and_no_inspector(self):
+        # Inside a real-looking isolated environment with both packages in place, the first Playwright command (a
+        # stand-in npx that records what it was given, then fails to end the run) must see no DEBUG, no DEBUG_FILE,
+        # no npm pwdebug setting, and PWDEBUG=0. The file named in DEBUG_FILE is left as it was.
+        scratch = Path(tempfile.mkdtemp(prefix="setup-browser-test."))
+        self.addCleanup(shutil.rmtree, scratch)
+        (scratch / "scripts" / "dev").mkdir(parents=True)
+        runner = scratch / "scripts" / "dev" / "browser-tests.sh"
+        shutil.copy(DEV / "browser-tests.sh", runner)
+        (scratch / "web" / "node_modules" / "playwright-core").mkdir(parents=True)
+        (scratch / "app" / "node_modules" / "vitest").mkdir(parents=True)
+        bin_dir = scratch / "bin"
+        bin_dir.mkdir()
+        seen = scratch / "npx-env"
+        (bin_dir / "npx").write_text(f'#!/bin/sh\nenv > "{seen}"\nexit 1\n')
+        (bin_dir / "npx").chmod(0o755)
+        sentinel = scratch / "someone-elses.log"
+        sentinel.write_text("keep me\n")
+        iso = scratch / "shifu-iso.fake"
+        (iso / "user").mkdir(parents=True)
+        env = dict(os.environ, HOME=str(iso / "user"), SHIFU_HOME=str(iso / "home"), TMUX_TMPDIR="/tmp/shifu-tmux.fake",
+                   PATH=f"{bin_dir}:{os.environ['PATH']}", DEBUG="pw:*", DEBUG_FILE=str(sentinel), PWDEBUG="1",
+                   npm_config_pwdebug="1", npm_package_config_pwdebug="1")
+        r = subprocess.run([str(runner)], capture_output=True, text=True, env=env)
+        self.assertNotEqual(r.returncode, 0)
+        names = dict(line.split("=", 1) for line in seen.read_text().splitlines() if "=" in line)
+        for name in ("DEBUG", "DEBUG_FILE", "npm_config_pwdebug", "npm_package_config_pwdebug"):
+            self.assertNotIn(name, names)
+        self.assertEqual(names.get("PWDEBUG"), "0")
+        self.assertEqual(sentinel.read_text(), "keep me\n")
 
     def test_it_runs_itself_through_isolated_test_whatever_it_is_given(self):
         # A copy of the runner beside a stand-in isolated-test.sh that only records that it ran, and with what. A HOME
