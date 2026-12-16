@@ -3,6 +3,9 @@ Run: python3 scripts/dev/test_dev_scripts.py"""
 
 import os
 import re
+import shutil
+import subprocess
+import tempfile
 import unittest
 from pathlib import Path
 
@@ -28,6 +31,41 @@ class ClippyPin(unittest.TestCase):
 
     def test_clippy_script_is_executable(self):
         self.assertTrue(os.access(DEV / "clippy.sh", os.X_OK))
+
+
+FAKE_TOOL = """#!/bin/sh
+echo "$(basename "$0") $1 RUSTUP_TOOLCHAIN=${RUSTUP_TOOLCHAIN:-} $*" >> "$CALLS"
+"""
+
+
+class ClippyRunsThePinnedToolchain(unittest.TestCase):
+    """clippy.sh with stand-ins: a rustup that answers `which` with a toolchain folder of fakes, and in CARGO_HOME/bin a
+    competing cargo, cargo-clippy and clippy-driver, as rustup installs its proxies. Only the pinned one may run."""
+
+    def test_the_pinned_cargo_clippy_runs_and_not_the_proxy(self):
+        tmp = Path(tempfile.mkdtemp(prefix="clippy-pin-test."))
+        self.addCleanup(shutil.rmtree, tmp)
+        pinned, proxies, path = tmp / "toolchain" / "bin", tmp / "cargo-home" / "bin", tmp / "path"
+        for d in (pinned, proxies, path):
+            d.mkdir(parents=True)
+        for d in (pinned, proxies):
+            for name in ("cargo", "cargo-clippy", "clippy-driver"):
+                (d / name).write_text(FAKE_TOOL.replace("$(basename", f"{d.parent.name}:$(basename"))
+                (d / name).chmod(0o755)
+        (path / "rustup").write_text(f"""#!/bin/sh
+case $1 in which) echo "{pinned}/$4" ;; *) echo "rustup $*" >> "$CALLS"; exit 1 ;; esac
+""")
+        (path / "rustup").chmod(0o755)
+        calls = tmp / "calls"
+        env = {"PATH": f"{proxies}:{path}:/usr/bin:/bin", "CARGO_HOME": str(tmp / "cargo-home"), "CALLS": str(calls),
+               "HOME": str(tmp), "CDPATH": "."}
+        r = subprocess.run([str(DEV / "clippy.sh")], capture_output=True, text=True, env=env)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        lines = calls.read_text().splitlines()
+        self.assertEqual(len(lines), 1, lines)
+        toolchain = re.search(r"(?m)^toolchain=(\S+)$", (DEV / "clippy.sh").read_text()).group(1)
+        self.assertTrue(lines[0].startswith(f"toolchain:cargo-clippy clippy RUSTUP_TOOLCHAIN={toolchain} "), lines)
+        self.assertIn(f"--manifest-path {ROOT}/Cargo.toml", lines[0])
 
 
 if __name__ == "__main__":

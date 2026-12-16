@@ -14,7 +14,10 @@ fi
 if ! rustup which --toolchain "$toolchain" cargo-clippy > /dev/null 2>&1; then
   rustup toolchain install "$toolchain" --profile minimal --component clippy
 fi
-# The pinned toolchain's own folder goes first on PATH, so a cargo or cargo-clippy installed elsewhere cannot answer.
+# The pinned toolchain's own cargo-clippy, run directly: Cargo would look in $CARGO_HOME/bin before PATH, where
+# rustup's proxy picks the default toolchain. RUSTUP_TOOLCHAIN and the toolchain's folder first on PATH make any
+# cargo or rustc it starts in turn the pinned one too.
 bin=$(dirname "$(rustup which --toolchain "$toolchain" cargo-clippy)")
 echo "clippy (Rust $toolchain): $root/Cargo.toml"
-PATH="$bin:$PATH" "$bin/cargo" clippy --locked --manifest-path "$root/Cargo.toml" -- -D warnings
+RUSTUP_TOOLCHAIN=$toolchain PATH="$bin:$PATH" "$bin/cargo-clippy" clippy --locked --manifest-path "$root/Cargo.toml" \
+  -- -D warnings
