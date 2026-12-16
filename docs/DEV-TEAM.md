@@ -63,6 +63,23 @@ When it asks, it asks once: the questions wait until the work that does not need
 one message with a recommendation for each, so that one reply answers them all. Work that does not depend on the answer keeps
 going. When a batch ships, the report says what went out, what is not verified, and what needs his eyes on screen.
 
+### Checks Eddie added on December 16, 2026
+
+After an evaluation of how the team builds and tests (issue #454), Eddie said yes to these:
+
+- **One builder at a time on the same screen.** Two builders changing the same view in parallel cost four extra
+  review rounds on #441. Work on one screen goes to one builder, in order.
+- **A real-agent smoke test before each release.** `scripts/dev/smoke-real-agents.sh` runs real Claude Code and Codex
+  in a temporary `SHIFU_HOME` on a private tmux, on the release commit, before the tag. Its full summary goes on the
+  release pull request (docs/RELEASING.md). It spends a little API usage, which Eddie approved for this purpose.
+- **Eddie's five-minute check after each release.** The report that a release went out ends with a short list of
+  that release's new things to try on screen; what he finds goes on the tracker issue.
+- **An eval every two days.** The Lead posts the next "Eval N" comment on issue #454, measuring the same eight things
+  each time for the pull requests merged since the last one, says what improved and what did not, and picks at most
+  two changes for the next period.
+- **No "still waiting" messages.** The Lead writes to Eddie when something changed, not to say that agents are still
+  running.
+
 ## What every role keeps to
 
 - **Eddie's screen is his.** No window opens or comes to the front, nothing takes keyboard focus, no app he may be
