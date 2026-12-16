@@ -6,13 +6,15 @@
 # Usage: scripts/dev/clippy.sh          the CLI crate (what CI checks)
 set -eu
 toolchain=1.100.0
-root=$(cd "$(dirname "$0")/../.." && pwd)
+root=$(CDPATH= cd "$(dirname "$0")/../.." && pwd)
 if [ $# -ne 0 ]; then
   echo 'usage: scripts/dev/clippy.sh' >&2
   exit 2
 fi
-if ! rustup run "$toolchain" cargo clippy --version > /dev/null 2>&1; then
+if ! rustup which --toolchain "$toolchain" cargo-clippy > /dev/null 2>&1; then
   rustup toolchain install "$toolchain" --profile minimal --component clippy
 fi
+# The pinned toolchain's own folder goes first on PATH, so a cargo or cargo-clippy installed elsewhere cannot answer.
+bin=$(dirname "$(rustup which --toolchain "$toolchain" cargo-clippy)")
 echo "clippy (Rust $toolchain): $root/Cargo.toml"
-rustup run "$toolchain" cargo clippy --locked --manifest-path "$root/Cargo.toml" -- -D warnings
+PATH="$bin:$PATH" "$bin/cargo" clippy --locked --manifest-path "$root/Cargo.toml" -- -D warnings
