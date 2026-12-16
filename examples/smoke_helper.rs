@@ -31,10 +31,12 @@ fn checked_home() -> Result<PathBuf, String> {
         .canonicalize()
         .map_err(|e| format!("SHIFU_HOME={home} cannot be used ({e}); the smoke test makes it before starting this"))?;
     if let Some(user) = std::env::var_os("HOME").filter(|h| !h.is_empty()).map(PathBuf::from) {
-        let own = user.join(".shifu");
-        let own = own.canonicalize().unwrap_or(own);
-        if home.starts_with(&own) {
-            return Err(format!("SHIFU_HOME={} is inside the person's own {}", home.display(), own.display()));
+        // The desktop app's home may itself be a link out of ~/.shifu: each is resolved on its own.
+        for own in [user.join(".shifu"), user.join(".shifu/app")] {
+            let own = own.canonicalize().unwrap_or(own);
+            if home.starts_with(&own) {
+                return Err(format!("SHIFU_HOME={} is inside the person's own {}", home.display(), own.display()));
+            }
         }
     }
     Ok(home)

@@ -9,7 +9,7 @@ Usage: smoke_agent_files.py <home> <stamp file> <run folder> <log folder> <shifu
 
 Listed in <log folder>/home-files-touched.txt (and in the run's summary): the files under <home>/.claude and
 <home>/.codex, and <home>/.claude.json, changed since the run began that belong to the run's conversations or are shared
-files the run wrote into (`SHARED`). Any other file that mentions the run folder (another conversation quoting it) goes
+files the run wrote into (`SHARED`); a file is the run's by a conversation id, not by the folder it is in. Any other file that mentions the run folder (another conversation quoting it) goes
 to <log folder>/home-files-mentioning-run.txt only, so that a published summary names no one else's conversation. Files
 that may hold credentials (auth.json, *credential*, .env*) are never opened, nor is anything but a regular file (a FIFO
 would block), and no link is followed. Transcripts of other projects in ~/.claude/projects are not looked at.
@@ -21,9 +21,9 @@ to one of the run's own conversations, proven by Shifu's records or the agent's 
   only if nothing else is left in it;
 - a Codex transcript (rollout-<time>-<id>.jsonl) or a file of the exact name an agent gives one conversation's file
   in its own folders (`OWN`), for a conversation of the run. A conversation is the run's when Shifu recorded its
-  session id in <shifu home>, when its Codex transcript says it ran in a folder inside the run folder (`session_meta`),
-  or, for a Codex never prompted (no transcript, no id in Shifu yet), when its shell snapshot exports this run's
-  SHIFU_HOME and no transcript of that thread says otherwise.
+  session id in <shifu home>, or, for a Codex never prompted (no id in Shifu yet), when its shell snapshot exports this
+  run's SHIFU_HOME and no transcript of that thread says it ran outside the run folder. Having run in a folder inside
+  the run folder is not enough by itself.
 Nothing is removed through a link, nor when ~/.claude or ~/.codex is a link, nor where the file system does not say
 when a file was created. A shared file (a history or index others append to, a backup, ~/.claude.json) is never
 edited: rewriting it while others write could lose their lines. What could not be removed is listed in
@@ -137,7 +137,8 @@ def run_conversations(home, run, shifu_home, since):
     ids = shifu_sessions(shifu_home)
     prefix = run.rstrip("/") + "/"
     inside = lambda cwd: isinstance(cwd, str) and (cwd + "/").startswith(prefix)
-    # Every Codex transcript's folder, by thread: the transcript is the agent's own word on where it ran.
+    # Every Codex transcript's folder, by thread: the transcript is the agent's own word on where it ran. A folder inside
+    # the run folder proves nothing by itself (anyone can start a Codex there); one outside it disproves.
     ran_in = {}
     sessions = os.path.join(home, ".codex/sessions")
     for path in walk_files(sessions) if real_dir(sessions) else ():
@@ -151,16 +152,17 @@ def run_conversations(home, run, shifu_home, since):
         payload = meta.get("payload") if isinstance(meta, dict) and meta.get("type") == "session_meta" else None
         cwd = payload.get("cwd") if isinstance(payload, dict) and payload.get("id") == m.group(1) else None
         ran_in[m.group(1)] = cwd
-    ids |= {thread for thread, cwd in ran_in.items() if inside(cwd)}
-    # A Codex never prompted has no transcript yet: its shell snapshot exporting this run's SHIFU_HOME says it is the
-    # run's. A transcript of the same thread that says otherwise (or cannot be read) wins.
+    # A Codex never prompted has no id in Shifu's records yet: its shell snapshot exporting this run's SHIFU_HOME (only
+    # the run's tmux server gives its panes that) says it is the run's, unless a transcript of the same thread says it
+    # ran elsewhere (or cannot be read).
     exported = re.compile(rb"^(?:export |declare -x )?SHIFU_HOME=['\"]?" + re.escape(os.path.join(run, "home").encode())
                           + rb"['\"]?$", re.M)
     snapshots = os.path.join(home, ".codex/shell_snapshots")
     for name in os.listdir(snapshots) if real_dir(snapshots) else ():
         path = os.path.join(snapshots, name)
         m = re.fullmatch(r"(" + UUID.pattern + r")\.[0-9]+\.sh", name)
-        if not m or m.group(1) in ran_in or not regular(path) or os.lstat(path).st_mtime < since:
+        if not m or (m.group(1) in ran_in and not inside(ran_in[m.group(1)])) or not regular(path) \
+                or os.lstat(path).st_mtime < since:
             continue
         if exported.search(read(path)):
             ids.add(m.group(1))
@@ -234,8 +236,8 @@ def survey(home, stamp, run, shifu_home):
                 removable.append(path)
     # What the summary names: the run's own files and the shared files the run wrote into. Any other file that only
     # mentions the run folder (another conversation quoting it) stays in the local log, not in a published summary.
-    own_marks = [os.sep + e + os.sep for e in exact] + list(ids) if born_since is not None and agent_roots_real \
-        else [mine] + list(ids)
+    # A file is the run's by the id of one of its conversations, not by the folder it is in.
+    own_marks = list(ids)
     shared = [os.path.join(home, p) for p in SHARED]
     def attributable(path):
         return any(m in path for m in own_marks) or any(path == p or (p.endswith("/") and path.startswith(p)) for p in shared)
@@ -258,10 +260,13 @@ def remove(paths):
             try:
                 os.rmdir(folder)
                 removed.append(folder)
-            except OSError:
-                if os.listdir(folder) if real_dir(folder) else False:
-                    left = ", ".join(sorted(os.listdir(folder))[:5])
-                    print(f"kept {folder}: it holds more than the run's conversations ({left})", file=sys.stderr)
+            except OSError as e:
+                left = sorted(os.listdir(folder)) if real_dir(folder) else []
+                if left:
+                    print(f"kept {folder}: it holds more than the run's conversations ({', '.join(left[:5])})",
+                          file=sys.stderr)
+                elif os.path.lexists(folder):
+                    failed.append(f"{folder} ({e.strerror or e})")
             continue
         try:
             if os.path.isdir(path) and not os.path.islink(path):

@@ -123,6 +123,18 @@ tmux_bin() { cat "$SHIFU_HOME/tmux-bin" 2>/dev/null || command -v tmux; }
 finished=no
 cleanup_failed=no
 server_left=no
+# server_gone <socket>: nothing listens on it any more (connecting is refused, or the socket is gone).
+server_gone() {
+  python3 -c '
+import errno, socket, sys
+s = socket.socket(socket.AF_UNIX)
+try:
+    s.connect(sys.argv[1])
+except OSError as e:
+    sys.exit(0 if e.errno in (errno.ECONNREFUSED, errno.ENOENT) else 1)
+sys.exit(1)
+' "$1"
+}
 finish() {
   [ $finished = yes ] && return 0
   finished=yes
@@ -132,7 +144,9 @@ finish() {
     "$(tmux_bin)" -L "$server" kill-server 2>/dev/null
     # The agents get SIGHUP with their panes; give them a moment to write their last lines before their files go.
     sleep 3
-    if "$(tmux_bin)" -L "$server" list-sessions >/dev/null 2>&1; then
+    # Gone only when its socket refuses a connection (tmux leaves the socket file behind; a tmux client that failed
+    # to reach the server says nothing about it).
+    if ! server_gone "$s/tmux-$(id -u)/$server"; then
       # Still running: its agents would keep running and writing. Nothing is deleted, so it can still be reached.
       server_left=yes
       echo "smoke-real-agents: the private tmux server $server did not stop. Stop it with:" >&2
@@ -260,12 +274,11 @@ claude_ready() {
 # Codex is ready when its composer shows with no dialog over it, as `bridge::codex_startup_prompt` judges it, or once
 # Shifu's hooks say its turn is over.
 codex_dialog() { screen "$1" | grep -Eq "Hooks need review|need review|Do you trust|Would you like|Enter to confirm|› 1\."; }
+# Ready is Shifu's word for it (idle once Codex's composer takes input, see bridge::codex_startup_prompt), with no
+# question of Codex's own on screen. A dead pane stays on screen; its last picture is no sign of a running Codex.
 codex_ready() {
-  # Shifu keeps a dead pane on screen: its last picture is no sign of a running Codex.
   [ "$(row "$1" 'r["status"]')" = exited ] && return 2
-  turn_over "$1" && return 0
-  codex_dialog "$1" && return 1
-  pane_has "$1" "Ask Codex to do anything"
+  turn_over "$1" && ! codex_dialog "$1"
 }
 pane_of() { python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["pane_id"])' "$SHIFU_HOME/agents/$1.json"; }
 

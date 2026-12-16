@@ -82,7 +82,8 @@ class SmokeAgentFiles(unittest.TestCase):
             "lock": self.write(f".codex/thread-writer-locks/{OTHER}.lock", ""),
         }
         (self.shifu / "agents/claude-project-claude.json").write_text(json.dumps({"session_id": CLAUDE}))
-        (self.shifu / "agents/codex-project-codex.json").write_text(json.dumps({"session_id": None}))
+        (self.shifu / "agents/codex-project-codex.json").write_text(json.dumps({"session_id": CODEX}))
+        (self.shifu / "agents/codex-unprompted.json").write_text(json.dumps({"session_id": None}))
 
     def tearDown(self):
         for dirpath, dirnames, _ in os.walk(self.root):
@@ -161,6 +162,31 @@ class SmokeAgentFiles(unittest.TestCase):
         for key, path in self.other.items():
             self.assertTrue(path.exists(), key)
 
+    def test_running_in_a_run_folder_does_not_make_a_codex_the_run_s(self):
+        # Someone looking into a running test starts a Codex in one of its project folders: Shifu has no record of it
+        # and its shell never had the run's SHIFU_HOME.
+        visitor = "01a27fff-0000-7000-8000-000000000001"
+        rollout = self.write(f".codex/sessions/2026/12/16/rollout-2026-12-16T06-40-00-{visitor}.jsonl",
+                             json.dumps({"type": "session_meta", "payload": {"id": visitor,
+                                         "cwd": str(self.run_folder / "project-control")}}) + "\n")
+        snapshot = self.write(f".codex/shell_snapshots/{visitor}.1799.sh", f"cd {self.run_folder}/project-control\n")
+        out = self.run_script()
+        self.assertEqual(out.returncode, 0, out.stderr)
+        self.assertTrue(rollout.exists())
+        self.assertTrue(snapshot.exists())
+        self.assertNotIn(str(rollout), self.listed("home-files-touched.txt"))
+
+    @unittest.skipUnless(BIRTH, "removal needs creation times")
+    def test_a_project_folder_that_cannot_be_removed_is_reported(self):
+        projects = self.home / ".claude/projects"
+        os.chmod(projects, 0o500)
+        try:
+            out = self.run_script()
+        finally:
+            os.chmod(projects, 0o700)
+        self.assertEqual(out.returncode, 1, out.stderr)
+        self.assertIn(str(self.made["transcripts"].parent), {l.split(" (")[0] for l in self.listed("home-files-not-removed.txt")})
+
     def test_only_the_agents_own_names_and_never_through_a_link(self):
         elsewhere = self.root / "elsewhere"
         elsewhere.mkdir()
@@ -183,6 +209,7 @@ class SmokeAgentFiles(unittest.TestCase):
         self.assertEqual(out.returncode, 0, out.stderr)
         self.assertTrue(twin.exists(), "a folder that only starts like the run's is not the run's")
         self.assertTrue(stranger.exists(), "a transcript of no conversation of the run stays")
+        self.assertNotIn(str(stranger), self.listed("home-files-touched.txt"), "nor is it named in the summary")
         if BIRTH:
             self.assertFalse(memory.exists(), "the empty memory folder Claude made during the run goes")
         if BIRTH:
@@ -246,6 +273,22 @@ class SmokeHelperRefusesThePersonsShifu(unittest.TestCase):
                                      capture_output=True, text=True, timeout=30)
                 self.assertEqual(out.returncode, 2, (home, socket, out.stderr))
             self.assertEqual(list(live.iterdir()), [], "nothing was written into the person's Shifu home")
+
+    def test_a_desktop_home_linked_out_of_shifu_is_refused(self):
+        with tempfile.TemporaryDirectory(prefix="shifu-smoke-helper-") as temp:
+            root = Path(temp)
+            user, desk = root / "user", root / "desk"
+            (user / ".shifu").mkdir(parents=True)
+            desk.mkdir()
+            (user / ".shifu/app").symlink_to(desk)
+            project, folder = root / "p", root / "f"
+            project.mkdir(); folder.mkdir()
+            env = {k: v for k, v in os.environ.items() if not k.startswith("SHIFU_")}
+            env.update(HOME=str(user), TMUX_TMPDIR=str(root), SHIFU_SOCKET="shifu-app-test", SHIFU_HOME=str(desk))
+            out = subprocess.run([str(HELPER), "grant", str(project), str(folder)], env=env,
+                                 capture_output=True, text=True, timeout=30)
+            self.assertEqual(out.returncode, 2, out.stderr)
+            self.assertEqual(list(desk.iterdir()), [])
 
 
 class SmokeScriptArguments(unittest.TestCase):
