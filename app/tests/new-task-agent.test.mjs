@@ -8,7 +8,7 @@ const connector = process.env.SHIFU_TEST_CONNECTOR;
 it.skipIf(!connector)("keeps the clicked agent through task creation and the next opening", async () => {
   const browser = await createRequire(import.meta.url)(connector).connect();
   const server = await createServer({
-    configFile: false,
+    configFile: false, cacheDir: process.env.SHIFU_TEST_VITE_CACHE_DIR,
     server: { host: "127.0.0.1", port: 0, hmr: false },
     logLevel: "error",
   });

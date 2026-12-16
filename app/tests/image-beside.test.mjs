@@ -14,7 +14,7 @@ function scene(name, width, height, body) {
   it.skipIf(!connector)(name, async () => {
     const browser = await createRequire(import.meta.url)(connector).connect();
     const server = await createServer({
-      configFile: false, optimizeDeps: { entries: ["src/workspace.ts"] },
+      configFile: false, cacheDir: process.env.SHIFU_TEST_VITE_CACHE_DIR, optimizeDeps: { entries: ["src/workspace.ts"] },
       server: { host: "127.0.0.1", port: 0, hmr: false }, logLevel: "error",
     });
     try {

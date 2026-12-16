@@ -1,6 +1,8 @@
 //! When an agent may take the person's foreground: only while they are away from the keyboard and mouse,
 //! or never. Foreground means bringing a window forward (`--restore-window`, `--foreground-fallback`) or the
 //! system clipboard (`paste-text`). The helper hands back the frontmost app, window and pointer afterwards.
+// Computer use runs on macOS only: elsewhere this module is compiled but not called.
+#![cfg_attr(not(target_os = "macos"), allow(dead_code))]
 use serde_json::{Value, json};
 use std::path::PathBuf;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};

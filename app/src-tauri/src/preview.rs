@@ -317,12 +317,13 @@ fn percent_decode(s: &str) -> Vec<u8> {
     let mut out = Vec::with_capacity(b.len());
     let mut i = 0;
     while i < b.len() {
-        if b[i] == b'%' && i + 3 <= b.len() {
-            if let Some(v) = std::str::from_utf8(&b[i + 1..i + 3]).ok().and_then(|h| u8::from_str_radix(h, 16).ok()) {
-                out.push(v);
-                i += 3;
-                continue;
-            }
+        if b[i] == b'%'
+            && i + 3 <= b.len()
+            && let Some(v) = std::str::from_utf8(&b[i + 1..i + 3]).ok().and_then(|h| u8::from_str_radix(h, 16).ok())
+        {
+            out.push(v);
+            i += 3;
+            continue;
         }
         out.push(b[i]);
         i += 1;
@@ -365,7 +366,7 @@ pub fn respond(grants: &Grants, request: &Request<Vec<u8>>) -> Response<Vec<u8>>
     let Ok(len) = file.metadata().map(|m| m.len()) else { return status(StatusCode::NOT_FOUND) };
     let real = Path::new(&rest);
     let mut response = Response::builder()
-        .header(header::CONTENT_TYPE, mime(&real))
+        .header(header::CONTENT_TYPE, mime(real))
         .header("X-Content-Type-Options", "nosniff")
         .header(header::CONTENT_SECURITY_POLICY, PAGE_POLICY)
         .header(header::ACCEPT_RANGES, "bytes");
@@ -373,7 +374,7 @@ pub fn respond(grants: &Grants, request: &Request<Vec<u8>>) -> Response<Vec<u8>>
     // without this. Not for fetch(), where the browser tells the two apart; where it does not (WebKit), the page's
     // policy refuses the fetch itself (`connect-src`), so the answer is only ever used to run the script.
     let dest = request.headers().get("sec-fetch-dest").and_then(|v| v.to_str().ok());
-    if in_folder && MODULE.contains(&ext(&real).as_str()) && dest.is_none_or(|d| d == "script") {
+    if in_folder && MODULE.contains(&ext(real).as_str()) && dest.is_none_or(|d| d == "script") {
         response = response.header(header::ACCESS_CONTROL_ALLOW_ORIGIN, "null");
     }
     let range = request.headers().get(header::RANGE).and_then(|v| v.to_str().ok());

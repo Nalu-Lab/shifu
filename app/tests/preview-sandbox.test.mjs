@@ -88,7 +88,7 @@ function answer(url, headers) {
 it.skipIf(!connector)("a previewed web page runs its scripts, module charts, CSS and images, but reads no other file, sends nothing to a server and cannot reach the app; closing it gives the folder back", async () => {
   const browser = await createRequire(import.meta.url)(connector).connect();
   const server = await createServer({
-    configFile: false,
+    configFile: false, cacheDir: process.env.SHIFU_TEST_VITE_CACHE_DIR,
     optimizeDeps: { entries: ["src/preview.ts"] },
     server: { host: "127.0.0.1", port: 0, hmr: false },
     logLevel: "error",
@@ -215,7 +215,7 @@ it.skipIf(!connector)("a previewed web page runs its scripts, module charts, CSS
 it.skipIf(!connector)("a Markdown preview asks for nothing before it knows where an image leads, shows files named with a percent sign, takes no other host's address for a local file, and reloads once however fast Reload is clicked", async () => {
   const browser = await createRequire(import.meta.url)(connector).connect();
   const server = await createServer({
-    configFile: false,
+    configFile: false, cacheDir: process.env.SHIFU_TEST_VITE_CACHE_DIR,
     optimizeDeps: { entries: ["src/preview.ts"] },
     server: { host: "127.0.0.1", port: 0, hmr: false },
     logLevel: "error",
@@ -327,7 +327,7 @@ it.skipIf(!connector)("a Markdown preview asks for nothing before it knows where
 it.skipIf(!connector)("a Markdown preview says how many local images the limit on open previews left out, and nothing about images refused for another reason", async () => {
   const browser = await createRequire(import.meta.url)(connector).connect();
   const server = await createServer({
-    configFile: false,
+    configFile: false, cacheDir: process.env.SHIFU_TEST_VITE_CACHE_DIR,
     optimizeDeps: { entries: ["src/preview.ts"] },
     server: { host: "127.0.0.1", port: 0, hmr: false },
     logLevel: "error",
@@ -416,7 +416,7 @@ it.skipIf(!connector)("a Markdown preview says how many local images the limit o
 it.skipIf(!connector)("the pairing QR code is shown as an image, so markup in it never runs in the app", async () => {
   const browser = await createRequire(import.meta.url)(connector).connect();
   const server = await createServer({
-    configFile: false,
+    configFile: false, cacheDir: process.env.SHIFU_TEST_VITE_CACHE_DIR,
     optimizeDeps: { entries: ["src/remote.ts"] },
     // The remote controller (terminal, WASM crypto) plays no part in the host settings; this job has no WASM build.
     plugins: [{
@@ -467,7 +467,7 @@ it.skipIf(!connector)("the pairing QR code is shown as an image, so markup in it
 it.skipIf(!connector)("opens a playable Codex link in the conversation's dock group", async () => {
   const browser = await createRequire(import.meta.url)(connector).connect();
   const server = await createServer({
-    configFile: false,
+    configFile: false, cacheDir: process.env.SHIFU_TEST_VITE_CACHE_DIR,
     optimizeDeps: { entries: ["src/workspace.ts"] },
     server: { host: "127.0.0.1", port: 0, hmr: false },
     logLevel: "error",
@@ -563,7 +563,7 @@ it.skipIf(!connector)("opens a playable Codex link in the conversation's dock gr
 async function codexScene(run) {
   const browser = await createRequire(import.meta.url)(connector).connect();
   const server = await createServer({
-    configFile: false,
+    configFile: false, cacheDir: process.env.SHIFU_TEST_VITE_CACHE_DIR,
     optimizeDeps: { entries: ["src/workspace.ts"] },
     server: { host: "127.0.0.1", port: 0, hmr: false },
     logLevel: "error",

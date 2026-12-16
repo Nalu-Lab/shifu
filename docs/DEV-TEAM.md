@@ -82,6 +82,53 @@ going. When a batch ships, the report says what went out, what is not verified, 
 - **A report is short and honest**: what changed, what was verified and how, what was not, and any decision the brief
   did not settle. A figure is measured, with its command, or it is called an estimate.
 
+## Running the checks locally
+
+One command runs everything a pull request is checked with, each step through `scripts/dev/isolated-test.sh`:
+
+```sh
+scripts/dev/check-all.sh            # add --no-browser to skip the browser tests, --jobs N to change their cap
+```
+
+Before anything else, `scripts/dev/check-links.sh` refuses to start if a folder that these tools write in the
+repository is a link, or holds a symbolic link or a file with other names:
+- `app/node_modules/.vite`, `.vite-temp` and `.vitest-cache`
+- `app/dist` and `app/src-tauri/gen`
+- `remote/crypto/pkg` and `target/remote-tools`
+
+The runs also keep Vite's and Vitest's caches in the temporary HOME rather than in `app/node_modules`. Plain `npm test` still uses those caches.
+
+Each step also runs with `isolated-test.sh --allowlist`. The tools get only:
+- PATH, the locale, TERM, TMPDIR and the user's names;
+- the toolchains' homes, `CARGO_TARGET_DIR` and `npm_config_cache`;
+- the wrapper's own temporary folders.
+
+No other inherited variable (`DEBUG_FILE`, `PWDEBUG`, `TAURI_*`, `npm_config_*`, ...) reaches them. Without the flag, `isolated-test.sh` passes the caller's other variables on as before.
+
+It runs, and stops at the first failure (`npm ci` runs only where `node_modules` is missing altogether):
+
+1. `scripts/dev/clippy.sh --app`: clippy on the CLI crate and the app's crate, with the Rust release pinned in that
+   script (1.100.0). CI runs the same script on the CLI crate in the "CLI (cargo test)" job, so a newer Rust on the
+   Mac cannot pass or fail differently from CI. To move to a newer Rust, change the pin and fix what it finds, in one
+   pull request.
+2. `cargo test --locked`.
+3. `scripts/dev/remote-crypto.sh`: builds the remote channel's WASM module (`remote/crypto/pkg`, not committed) when
+   it is missing or older than its sources. Without it, the frontend tests that import `app/remote/channel.ts`
+   cannot load.
+4. `npm test` in `app/`, then its build (`tsc --noEmit` and `vite build`, into a temporary folder rather than
+   `app/dist`).
+5. CI's Python suites (`tests/test_autopilot.py`, `scripts/release/test_update_manifest.py`,
+   `scripts/release/test_relink_docs.py`, `scripts/test_encode_portraits.py`, `scripts/dev/test_dev_scripts.py`,
+   `scripts/dev/test_smoke_agent_files.py`; not the real-agent smoke test itself).
+6. `scripts/dev/browser-tests.sh`: every real-browser test (`web/test` and the browser files of `app/tests`) against
+   a headless Chromium server of its own on a free port, never 9339, where another session's may be listening; the
+   web tests at most two files at a time and the app's one at a time, as CI runs them, because Vite servers started
+   together in `app/` share a dependency cache and fail to load modules. A failed app browser test is tried once
+   more: even one at a time, a Vite server configured differently from the one before rebuilds that cache while its
+   page loads, and on a busy Mac the page's import fails. A real failure fails both tries; CI does not retry.
+
+Each script also runs on its own. On a busy Mac lower the cap with `--jobs 1` rather than raising it.
+
 ## Which model a role runs on
 
 A subagent may run on Sonnet, and the role decides when (Eddie, December 9, 2026). Each brief's `model:` line is the

@@ -215,12 +215,12 @@ pub fn restart_terminal_server(home: &Path, socket: &str) -> Result<(), String> 
 
 /// "Not now": the notice is not shown again for this terminal server.
 pub fn forget_old_terminal_server(home: &Path) {
-    if let Ok(bytes) = std::fs::read(record_file(home)) {
-        if let Ok(mut r) = serde_json::from_slice::<Record>(&bytes) {
-            r.old_terminal_server = None;
-            if let Ok(bytes) = serde_json::to_string(&r) {
-                let _ = crate::config::write_atomic(&record_file(home), &bytes);
-            }
+    if let Ok(bytes) = std::fs::read(record_file(home))
+        && let Ok(mut r) = serde_json::from_slice::<Record>(&bytes)
+    {
+        r.old_terminal_server = None;
+        if let Ok(bytes) = serde_json::to_string(&r) {
+            let _ = crate::config::write_atomic(&record_file(home), &bytes);
         }
     }
 }

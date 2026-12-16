@@ -10,7 +10,7 @@ const connector = process.env.SHIFU_TEST_CONNECTOR;
 async function appServer() {
   const unusedCrypto = "\0fresh-start-unused-crypto";
   return createServer({
-    configFile: false, server: { host: "127.0.0.1", port: 0, hmr: false }, logLevel: "error",
+    configFile: false, cacheDir: process.env.SHIFU_TEST_VITE_CACHE_DIR, server: { host: "127.0.0.1", port: 0, hmr: false }, logLevel: "error",
     plugins: [{
       name: "fresh-start-unused-crypto",
       resolveId(id) { if (id.endsWith("/crypto/pkg/shifu_channel.js")) return unusedCrypto; },
