@@ -9,8 +9,11 @@ root=$(cd "$(dirname "$0")/../.." && pwd)
 module=$root/remote/crypto/pkg/shifu_channel_bg.wasm
 glue=$root/remote/crypto/pkg/shifu_channel.js
 if [ -f "$module" ] && [ -f "$glue" ]; then
-  newer=$(find "$root/remote/crypto/src" "$root/remote/crypto/Cargo.toml" "$root/remote/crypto/Cargo.lock" \
-    "$root/scripts/build-remote-crypto.sh" -newer "$module" -print 2> /dev/null | head -n 1)
+  newer=
+  for built in "$module" "$glue"; do
+    [ -n "$newer" ] || newer=$(find "$root/remote/crypto/src" "$root/remote/crypto/Cargo.toml" \
+      "$root/remote/crypto/Cargo.lock" "$root/scripts/build-remote-crypto.sh" -newer "$built" -print 2> /dev/null | head -n 1)
+  done
   if [ -z "$newer" ]; then
     echo "remote crypto module is up to date: $root/remote/crypto/pkg"
     exit 0

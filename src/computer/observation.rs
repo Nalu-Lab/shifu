@@ -1,4 +1,6 @@
 //! Bounded observation and explicit postconditions. Actions are never replayed.
+// Computer use runs on macOS only: elsewhere this module is compiled but not called.
+#![cfg_attr(not(target_os = "macos"), allow(dead_code))]
 use serde_json::{Value, json};
 use std::collections::HashSet;
 use std::path::Path;

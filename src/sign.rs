@@ -647,8 +647,10 @@ fn master_caller(home: &Path) -> Res<Caller> {
 
 /// Set (to anything) to make every master sign-off fail where the dialog would have appeared. It can only refuse:
 /// tests use it so that no run of theirs can put a dialog on screen.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))] // only the macOS commands use it
 const NO_PROMPT: &str = "SHIFU_SIGN_NO_PROMPT";
 
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))] // only the macOS commands use it
 fn unconfirmed() -> String {
     tr(
         "未获得本人认证；没有记录签字",
@@ -708,12 +710,14 @@ fn refuse_conversation_with(caller: Res<Caller>) -> Res<()> {
 /// The person, typing in a terminal of their own (not a Shifu conversation, the same check as a master sign-off),
 /// confirmed by macOS with Touch ID or their password. `reason` is what the dialog says is being approved. Used by
 /// `shifu computer resume`, which only the person may run.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))] // only the macOS commands use it
 pub(crate) fn confirm_person(reason: &str) -> Res<()> {
     confirm_person_with(master_caller(&shifu_home()), reason, authenticate)
 }
 
 /// `confirm_person` with the caller and the dialog given: a conversation (or its children) is refused before any
 /// dialog could open.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))] // only the macOS commands use it
 fn confirm_person_with(caller: Res<Caller>, reason: &str, authenticate: impl FnOnce(&str) -> Res<()>) -> Res<()> {
     match caller.map(|caller| master_refusal(&caller)) {
         Ok(None) => authenticate(reason),
@@ -737,10 +741,12 @@ fn confirm_person_with(caller: Res<Caller>, reason: &str, authenticate: impl FnO
 /// As `confirm_person`, for a step the desktop app also runs when the person clicks its button (`shifu computer
 /// permissions` from the readiness panel, which has no terminal of its own): a conversation and its children are still
 /// refused before any dialog, and every other caller gets the macOS dialog, whose answer decides.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))] // only the macOS commands use it
 pub(crate) fn confirm_owner(reason: &str) -> Res<()> {
     confirm_owner_with(master_caller(&shifu_home()), reason, authenticate)
 }
 
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))] // only the macOS commands use it
 fn confirm_owner_with(caller: Res<Caller>, reason: &str, authenticate: impl FnOnce(&str) -> Res<()>) -> Res<()> {
     match caller.as_ref().map(master_refusal) {
         Ok(None | Some(Refusal::NoTerminal)) => authenticate(reason),
@@ -751,6 +757,7 @@ fn confirm_owner_with(caller: Res<Caller>, reason: &str, authenticate: impl FnOn
 
 /// The ID of the one task `agent` belongs to, from the task list alone: `Ok(None)` when it is in none, an error when
 /// that cannot be told (the list unreadable, or the conversation in more than one task).
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))] // only the macOS commands use it
 pub(crate) fn task_membership(home: &Path, agent: &str) -> Res<Option<String>> {
     let list = tasks(home)?;
     let found: Vec<&Task> = list.iter().filter(|t| t.agents.iter().any(|a| a == agent)).collect();

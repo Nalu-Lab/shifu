@@ -5,16 +5,27 @@
 #   never 9339, where another session's server may already be listening; stopped when the run ends;
 # - the web tests run at most --jobs files at a time (default 2), not one per core;
 # - the app's browser files run one at a time, as in CI: each starts Vite in app/, and Vite servers started together
-#   there share one dependency cache and fail to load modules.
-# It runs under scripts/dev/isolated-test.sh (AGENTS.md rule 5) and installs the npm packages of web/ and app/ if
-# they are missing. Both suites run even if the first fails; the exit status is non-zero if either did.
+#   there share one dependency cache and fail to load modules;
+# - a failed app browser test is tried once more (--retry=1). Even one at a time, the fixtures configure Vite
+#   differently, so the next server finds the shared dependency cache stale and builds it again while the page is
+#   loading; on a busy Mac the page's import of /src/main.ts then fails ("Failed to fetch dynamically imported
+#   module"). The second try meets a warm cache. A real failure fails both tries. CI does not retry.
+# It always runs under scripts/dev/isolated-test.sh (AGENTS.md rule 5): started any other way, it starts itself again
+# through it. It installs the npm packages of web/ and app/ there if they are missing. Both suites run even if the first fails; the exit status is non-zero if either did.
 # Usage: scripts/dev/browser-tests.sh [--jobs N]
 set -eu
 root=$(cd "$(dirname "$0")/../.." && pwd)
-if [ "${1:-}" != --isolated ]; then
-  exec "$root/scripts/dev/isolated-test.sh" "$root/scripts/dev/browser-tests.sh" --isolated "$@"
+# Inside isolated-test.sh, HOME is the `user` folder of a shifu-iso.* folder whose `home` folder is SHIFU_HOME, and
+# tmux's folder is a /tmp/shifu-tmux.* one. Anything else, a flag included, is not trusted: the run starts again
+# through the wrapper.
+isolated=
+case ${HOME:-}:${TMUX_TMPDIR:-} in
+  */shifu-iso.*/user:/tmp/shifu-tmux.*)
+    if [ "${SHIFU_HOME:-}" = "${HOME%/user}/home" ]; then isolated=1; fi ;;
+esac
+if [ -z "$isolated" ]; then
+  exec "$root/scripts/dev/isolated-test.sh" "$root/scripts/dev/browser-tests.sh" "$@"
 fi
-shift
 jobs=2
 while [ $# -gt 0 ]; do
   case $1 in
@@ -36,7 +47,7 @@ esac
 (cd "$root/web" && npx --no-install playwright-core install chromium-headless-shell > /dev/null)
 
 connector=$root/web/test/ci-connector.cjs
-log=$HOME/browser-server.log
+log=$(mktemp "$HOME/browser-server.XXXXXX")
 server=
 stop_server() {
   if [ -n "$server" ]; then
@@ -81,5 +92,5 @@ status=0
 echo "== web/test (at most $jobs files at a time)"
 (cd "$root/web" && env -u SHIFU_UI_LANG node --test --test-concurrency="$jobs" test/*.test.mjs) || status=1
 echo "== app/tests (one file at a time)"
-(cd "$root/app" && npx --no-install vitest run --no-file-parallelism tests/) || status=1
+(cd "$root/app" && npx --no-install vitest run --no-file-parallelism --retry=1 tests/) || status=1
 exit $status

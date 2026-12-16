@@ -104,7 +104,9 @@ It runs, and stops at the first failure:
 5. `scripts/dev/browser-tests.sh`: every real-browser test (`web/test` and the browser files of `app/tests`) against
    a headless Chromium server of its own on a free port, never 9339, where another session's may be listening; the
    web tests at most two files at a time and the app's one at a time, as CI runs them, because Vite servers started
-   together in `app/` share a dependency cache and fail to load modules.
+   together in `app/` share a dependency cache and fail to load modules. A failed app browser test is tried once
+   more: even one at a time, a Vite server configured differently from the one before rebuilds that cache while its
+   page loads, and on a busy Mac the page's import fails. A real failure fails both tries; CI does not retry.
 
 Each script also runs on its own. On a busy Mac lower the cap with `--jobs 1` rather than raising it.
 

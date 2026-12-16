@@ -26,7 +26,7 @@ class ClippyPin(unittest.TestCase):
         # job (AGENTS.md counts the four required checks).
         job = re.search(r"(?ms)^  cli:\n(.*?)(?=^  \S)", workflow)
         self.assertIsNotNone(job, "no cli job in checks.yml")
-        self.assertIn("scripts/dev/clippy.sh", job.group(1))
+        self.assertRegex(job.group(1), r"(?m)^      - run: scripts/dev/clippy\.sh$")
         jobs = re.findall(r"(?m)^  ([a-z][a-z0-9-]*):$", workflow.split("\njobs:\n", 1)[1])
         self.assertEqual(jobs, ["supervision", "cli", "cli-macos", "app", "web"])
 
@@ -76,18 +76,50 @@ class RemoteCrypto(unittest.TestCase):
         (self.tmp / "remote" / "crypto" / "src" / "lib.rs").write_text("// changed\n")
         self.assertEqual(self.run_script(), 2)
 
+    def test_builds_again_when_only_the_glue_file_is_stale(self):
+        self.assertEqual(self.run_script(), 1)
+        self.age(self.tmp / "remote" / "crypto" / "pkg" / "shifu_channel.js")
+        old = time.time() - 1800
+        os.utime(self.tmp / "remote" / "crypto" / "src" / "lib.rs", (old, old))
+        self.assertEqual(self.run_script(), 2)
+
     def test_builds_when_one_of_the_two_files_is_gone(self):
         self.assertEqual(self.run_script(), 1)
         (self.tmp / "remote" / "crypto" / "pkg" / "shifu_channel.js").unlink()
         self.assertEqual(self.run_script(), 2)
 
 
-class BrowserRunnerArguments(unittest.TestCase):
+class Entrypoints(unittest.TestCase):
+    def test_the_documented_scripts_are_executable(self):
+        for name in ("check-all.sh", "browser-tests.sh", "clippy.sh", "remote-crypto.sh", "isolated-test.sh"):
+            self.assertTrue(os.access(DEV / name, os.X_OK), name)
+
+
+class BrowserRunner(unittest.TestCase):
+    def run_runner(self, *args, home=None, tmux=None):
+        env = dict(os.environ)
+        if home is not None:
+            env["HOME"] = home
+        if tmux is not None:
+            env["TMUX_TMPDIR"] = tmux
+        return subprocess.run([str(DEV / "browser-tests.sh"), *args], capture_output=True, text=True, env=env)
+
     def test_a_job_count_that_is_not_a_positive_number_is_refused(self):
         for bad in (["--jobs", "0"], ["--jobs", "x"], ["--jobs"], ["--other"]):
-            # --isolated skips the hop through isolated-test.sh: the arguments are refused before anything runs.
-            r = subprocess.run(["sh", str(DEV / "browser-tests.sh"), "--isolated", *bad], capture_output=True)
-            self.assertEqual(r.returncode, 2, bad)
+            # Refused inside the isolated run, before any server or test starts.
+            self.assertEqual(self.run_runner(*bad).returncode, 2, bad)
+
+    def test_it_runs_itself_through_isolated_test_whatever_it_is_given(self):
+        # A HOME that only looks like the isolated one, and the old --isolated flag, are not trusted: the arguments
+        # still reach the copy started by isolated-test.sh, which refuses the bad count. Nothing is written to the
+        # HOME given here.
+        scratch = Path(tempfile.mkdtemp(prefix="setup-browser-test."))
+        self.addCleanup(shutil.rmtree, scratch)
+        fake = scratch / "shifu-iso.fake" / "user"
+        fake.mkdir(parents=True)
+        r = self.run_runner("--isolated", home=str(fake), tmux="/tmp/shifu-tmux.fake")
+        self.assertEqual(r.returncode, 2)
+        self.assertEqual(list(fake.iterdir()), [])
 
 
 if __name__ == "__main__":
