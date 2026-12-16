@@ -359,7 +359,7 @@ The upstream AX, screenshot, background input, window and element identity verif
 
 ```bash
 cargo test
-cargo clippy -- -D warnings
+scripts/dev/clippy.sh
 swift test --package-path native/computer-use-macos
 ```
 

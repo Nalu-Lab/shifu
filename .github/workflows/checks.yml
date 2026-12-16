@@ -32,6 +32,8 @@ jobs:
       - run: python3 scripts/release/test_relink_docs.py
       # The portrait encoder never writes over its lossless masters (encode-portraits.py).
       - run: python3 scripts/test_encode_portraits.py
+      # clippy.sh pins an exact Rust release, and this job runs it.
+      - run: python3 scripts/dev/test_dev_scripts.py
       # The real-agent smoke test removes from the person's ~/.claude and ~/.codex only what its own run created.
       - run: python3 scripts/dev/test_smoke_agent_files.py
 
@@ -48,6 +50,10 @@ jobs:
       # The terminal session tests drive a real, isolated tmux server.
       - run: sudo apt-get update && sudo apt-get install -y tmux
       - run: cargo test --locked
+      # Clippy with the Rust release pinned in scripts/dev/clippy.sh, which builders run locally too, so that a newer
+      # toolchain on either side cannot change the answer. A step of this job, not a job of its own: the four
+      # required checks stay four.
+      - run: scripts/dev/clippy.sh
 
   # The same suite on macOS, the platform Shifu ships on, including the macOS-only tests. Not run for pull requests
   # and not a required check: it runs after each merge to main, weekly, and on demand (Actions > checks > Run workflow).
