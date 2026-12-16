@@ -22,7 +22,10 @@ const NAVIGATION = /^(?:\x1b\[(?:1;\d+)?[ABCDHF]|\x1bO[ABCDHF]|\x1b\[[1-6](?:;\d
  *  - "none": not the person's, or only navigation, typing without Enter is also no submission. */
 export function answerKind(data: string, msSinceDomInput: number): "none" | "act" | "submit" {
   if (!sentByPerson(data, msSinceDomInput) || NAVIGATION.test(data)) return "none";
-  return data.includes("\r") ? "submit" : "act";
+  // A paste goes in bracketed when the program asks for that, its new lines turned into CRs by xterm.js: those are
+  // the draft's lines, not Enter. Only a CR outside the brackets sends the message.
+  const outside = data.replace(/\x1b\[200~[\s\S]*?(?:\x1b\[201~|$)/g, "");
+  return outside.includes("\r") ? "submit" : "act";
 }
 
 export function sentByPerson(data: string, msSinceDomInput: number): boolean {

@@ -28,6 +28,10 @@ describe("answerKind (#393)", () => {
   it("a message sent with Enter submits; a key or click that is no navigation acts", () => {
     expect(answerKind("yes\r", 5)).toBe("submit");
     expect(answerKind("\r", 5)).toBe("submit");
+    // A bracketed paste of several lines is a draft; Enter after it (in the same write or later) sends it.
+    expect(answerKind("\x1b[200~one\rtwo\x1b[201~", 5)).toBe("act");
+    expect(answerKind("\x1b[200~one\rtwo", 5)).toBe("act");
+    expect(answerKind("\x1b[200~one\rtwo\x1b[201~\r", 5)).toBe("submit");
     for (const data of ["y", "1", "\x1b", "\x7f", "\x1b[<0;10;5M"]) expect(answerKind(data, 5), JSON.stringify(data)).toBe("act");
   });
   it("moving through the screen answers nothing: arrows, Home/End, Ctrl+End (back to latest), Page Up/Down", () => {

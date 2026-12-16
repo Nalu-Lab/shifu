@@ -538,8 +538,8 @@ scene("a message Shifu delivers to the conversation being answered (a report or 
   await expect.poll(() => drawerShows(page), { timeout: 8000 }).toBe(null);
 });
 
-scene("going back to the latest output, or typing a draft and erasing it, does not answer a question: a delivered message leaves the drawer and the keyboard (#393)", async (open) => {
-  for (const step of ["latest", "draft"]) {
+scene("going back to the latest output, or typing or pasting a draft and erasing it, does not answer a question: a delivered message leaves the drawer and the keyboard (#393)", async (open) => {
+  for (const step of ["latest", "draft", "paste"]) {
     const asking = state();
     asking.agents = asking.agents.map((a) => a.name === "codex-r" ? { ...a, status: "needs_reply", mark: "new", wait_id: "q-1", waiting_for: null, last_message: "Which branch?" }
       : a.name === "kimi-r" ? { ...a, mark: "parked" } : a);
@@ -553,9 +553,24 @@ scene("going back to the latest output, or typing a draft and erasing it, does n
       const before = await sent();
       await page.locator(".agent-drawer .term-scroll-latest").click();
       await expect.poll(sent).toBeGreaterThan(before);
-    } else {
+    } else if (step === "draft") {
       await typeInDrawer(page, "main");
       for (let i = 0; i < 4; i++) await page.keyboard.press("Backspace");
+    } else {
+      // The program asked for bracketed paste; two lines pasted (xterm.js sends their new line as CR inside the
+      // brackets), then erased.
+      await page.evaluate(`import("/node_modules/@tauri-apps/api/event.js").then(({ emit }) => emit("pty-data", { id: 2, seq: 901, data: "\\x1b[?2004h" }))`);
+      await typeInDrawer(page, "x");
+      await page.keyboard.press("Backspace");
+      const sent = () => page.evaluate("(window.__calls.pty_write ?? []).filter((w) => w.id === 2).map((w) => w.data).join('')");
+      await page.keyboard.press("Shift");
+      await page.evaluate(`(() => {
+        const data = new DataTransfer();
+        data.setData("text/plain", "one\\ntwo");
+        document.activeElement.dispatchEvent(new ClipboardEvent("paste", { clipboardData: data, bubbles: true, cancelable: true }));
+      })()`);
+      await expect.poll(sent).toContain("\x1b[200~one\rtwo\x1b[201~");
+      for (let i = 0; i < 7; i++) await page.keyboard.press("Backspace");
     }
     await emitAgents(page, `(a) => a.name === "codex-r" ? { ...a, status: "running", status_since: Math.floor(Date.now() / 1000), wait_id: undefined, last_message: null } : a`);
     await page.waitForTimeout(3000);

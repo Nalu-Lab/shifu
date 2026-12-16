@@ -25,8 +25,9 @@ it or the worker remembered to tell. The lead's start note already promised "rep
 - The task record reads a message's kind and sender from these fields; only older messages are read from their id
   and text.
 - The record shows `reported`; the team bar has "Reports back: on/off" per task (`quiet_reports` in tasks.json).
-- Off for a new task (#393): every place that makes a task (the app, `shifu task`, a placement, a conversation in
-  no task) stores `quiet_reports: true` (`taskfile::NEW_TASK_QUIET`), and the person turns reports on from the team
+- Off for a new task (#393): every place that makes a task (the app, `shifu task create`, a conversation in no
+  task) stores `quiet_reports: true` (`taskfile::NEW_TASK_QUIET`); `shifu new --task` places a conversation in a
+  task that exists, whose setting it keeps, and the person turns reports on from the team
   bar, which stores nothing (the field is written only when true). A task made before that stores no field and
   keeps reporting, as it did; no migration rewrites it.
 - Start notes follow the switch: with reports on, the lead learns results come back by themselves and a helper
