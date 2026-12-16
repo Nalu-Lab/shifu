@@ -163,14 +163,20 @@ pub fn build_view(
 
 /// Fills `snoozed_until` on the views of `agents` (whose `status` is already the effective one) and removes the snoozes
 /// that are stale: their wait ended or was replaced, or their time came (`shifu::snooze::prune`).
-fn apply_snoozes(views: &mut [AgentView], agents: &[Agent], home: &Path, now: u64) {
+/// `complete` says every record could be read: only then is a snooze whose wait no record is in stale, as a record that
+/// could not be read this time may still be in it.
+fn apply_snoozes(views: &mut [AgentView], agents: &[Agent], complete: bool, home: &Path, now: u64) {
     let snoozes = shifu::snooze::Snoozes::load(home);
     if snoozes.is_empty() { return; }
     for view in views.iter_mut() {
         let Some(agent) = agents.iter().find(|a| a.name == view.name) else { continue };
         view.snoozed_until = snoozes.of(agent, agent.status, now);
     }
-    shifu::snooze::prune(home, &snoozes, agents, now);
+    if complete && !agents.is_empty() {
+        shifu::snooze::prune(home, &snoozes, agents, now);
+    } else {
+        shifu::snooze::prune_expired(home, &snoozes, now);
+    }
 }
 
 /// Fills `ask` on the views of conversations that wait on the person (a finished turn, or asleep since); `open`
@@ -386,7 +392,7 @@ pub fn snapshot(clock: &SnapshotClock, branches: &Branches, pending: &PendingQue
 }
 
 fn collect(branches: &Branches, pending: &PendingQuestions, held: &HeldMessages, tmux: &Tmux) -> (Vec<Agent>, Vec<AgentView>) {
-    let (mut agents, _) = agent::list();
+    let (mut agents, problems) = agent::list();
     let table = tmux.pane_snapshot(&agents);
     let mut views = Vec::with_capacity(agents.len());
     for agent in &mut agents {
@@ -397,7 +403,7 @@ fn collect(branches: &Branches, pending: &PendingQuestions, held: &HeldMessages,
         agent.status = status;
     }
     views.sort_by(|a, b| a.name.cmp(&b.name));
-    apply_snoozes(&mut views, &agents, &agent::shifu_home(), agent::now_secs());
+    apply_snoozes(&mut views, &agents, problems.is_empty(), &agent::shifu_home(), agent::now_secs());
     attach_asks(&mut views, &agents, || shifu::ask_you::OpenAsks::load(&agent::shifu_home()));
     pending.apply(&mut views);
     held.apply(&mut views, agent::now_secs(), !crate::ui_chinese());
@@ -887,7 +893,7 @@ mod tests {
         let live = panes(&[("%1", false), ("%2", false)]);
         let views = |agents: &[Agent], now: u64| {
             let mut views: Vec<AgentView> = agents.iter().map(|x| build_view(x, &live, None, None)).collect();
-            apply_snoozes(&mut views, agents, &home, now);
+            apply_snoozes(&mut views, agents, true, &home, now);
             views.iter().map(|v| v.snoozed_until).collect::<Vec<_>>()
         };
         assert_eq!(views(&[a.clone(), b.clone()], 1000), [Some(5000), Some(5000)]);
@@ -895,6 +901,14 @@ mod tests {
         b.wait = b.wait.ended().begin(shifu::status::WaitKind::TurnDone, "Stop", "k2".into(), None);
         assert_eq!(views(&[a.clone(), b.clone()], 1000), [Some(5000), None]);
         assert_eq!(std::fs::read_dir(home.join("snoozes")).unwrap().count(), 1);
+        // A record that could not be read this time (b's is missing from the list): its snooze stays.
+        let mut c = agent("c", Status::NeedsReply, Some("%1"));
+        c.wait = c.wait.begin(shifu::status::WaitKind::TurnDone, "Stop", "k".into(), None);
+        shifu::snooze::set(&home, &c, &id(&c), 5000, 1000).unwrap();
+        let mut views_c: Vec<AgentView> = vec![build_view(&a, &live, None, None)];
+        apply_snoozes(&mut views_c, std::slice::from_ref(&a), false, &home, 1000);
+        assert_eq!(std::fs::read_dir(home.join("snoozes")).unwrap().count(), 2);
+        std::fs::remove_file(home.join("snoozes").join(format!("{}.json", id(&c)))).unwrap();
         // a's time comes: shown again, and its snooze is gone too.
         assert_eq!(views(&[a.clone(), b.clone()], 5000), [None, None]);
         assert_eq!(std::fs::read_dir(home.join("snoozes")).unwrap().count(), 0);

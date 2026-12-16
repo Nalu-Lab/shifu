@@ -1050,6 +1050,8 @@ pub struct AwaitingSignoff {
     pub by: String,
     /// What it says it checked.
     pub checked: String,
+    /// Whether it approved; false when it signed with `--changes`.
+    pub approved: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub commit: Option<String>,
 }
@@ -1070,7 +1072,8 @@ pub fn awaiting_master(home: &Path) -> Res<Vec<AwaitingSignoff>> {
         .filter_map(|task| {
             let record = read(home, &task.id).ok()?.pop()?;
             let by = record.by.clone().filter(|_| SignState::of(&record) == SignState::AwaitingMasterSignoff)?;
-            Some(AwaitingSignoff { task_id: task.id, task: record.task, at: record.at, by, checked: record.checked, commit: record.commit })
+            let approved = record.verdict == Verdict::Approved;
+            Some(AwaitingSignoff { task_id: task.id, task: record.task, at: record.at, by, checked: record.checked, approved, commit: record.commit })
         })
         .collect();
     out.sort_by(|a, b| a.at.cmp(&b.at).then_with(|| a.task_id.cmp(&b.task_id)));
@@ -1303,12 +1306,13 @@ mod tests {
         let h = fixture("awaiting");
         assert_eq!(awaiting_master(&h).unwrap(), vec![], "no sign-offs yet");
         append(&h, &record(Some("a"), Verdict::Approved), None).unwrap();
-        let mut other = record(Some("b"), Verdict::Approved);
+        let mut other = record(Some("b"), Verdict::Changes);
         (other.task_id, other.task, other.at) = ("t-2".into(), "Other".into(), 50);
         append(&h, &other, None).unwrap();
         let listed = awaiting_master(&h).unwrap();
         assert_eq!(listed.iter().map(|s| (s.task_id.as_str(), s.by.as_str(), s.at)).collect::<Vec<_>>(), [("t-2", "b", 50), ("t-1", "a", 100)]);
         assert_eq!((listed[1].checked.as_str(), listed[1].commit.as_deref()), ("Played a round", Some("1234567")));
+        assert_eq!((listed[0].approved, listed[1].approved), (false, true), "a conversation's --changes is told apart");
         // The master signed t-2 (in a terminal of their own): it leaves the list.
         let mut master = record(None, Verdict::Approved);
         (master.task_id, master.task, master.at) = ("t-2".into(), "Other".into(), 60);

@@ -20,6 +20,7 @@ const res = (over: Partial<Resources> = {}): Resources => ({
 type Seen = {
   name: string; label: string | null; title: string | null; status: Status; status_since: number; exited: boolean;
   rev: number; session_id: string | null; turn_done?: boolean; pending_questions?: string[];
+  snoozed_until?: number;
 };
 const lookup = (agents: Seen[]) => (name: string) => agents.find((a) => a.name === name);
 /** As the new hook writes it: waiting on a reply after a finished turn. */
@@ -137,6 +138,11 @@ describe("memory line", () => {
     // Its time has come: it sleeps by the usual rule.
     expect(names(now)).toEqual(["old"]);
     expect(names()).toEqual(["old"]);
+    // Snoozed after it was offered (the revision stays the same): left open when its turn to close comes.
+    const before = lookup([seen("old", "needs_reply")]);
+    const frozen = freeze(toSleep(r, before, new Set(), now, 4), before);
+    const snoozed = lookup([seen("old", "needs_reply", null, { snoozed_until: Date.now() / 1000 + 3600 })]);
+    expect(recheck(frozen, snoozed, new Set())).toEqual({ keep: [], skipped: ["old"] });
   });
 
   it("reads the sleep setting, four hours unless one of the choices was saved", () => {

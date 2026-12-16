@@ -82,7 +82,7 @@ export function hostHint(r: Resources): string {
 }
 
 type Named = (name: string) =>
-  | Pick<AgentView, "name" | "label" | "title" | "status" | "status_since" | "exited" | "rev" | "session_id" | "turn_done" | "pending_questions">
+  | Pick<AgentView, "name" | "label" | "title" | "status" | "status_since" | "exited" | "rev" | "session_id" | "turn_done" | "pending_questions" | "snoozed_until">
   | undefined;
 
 const nameOf = (find: Named, name: string): string => {
@@ -177,7 +177,9 @@ export function recheck(frozen: readonly Frozen[], find: Named, visible: Readonl
   const skipped: string[] = [];
   for (const f of frozen) {
     const agent = find(f.name);
-    const same = !!agent && agent.session_id === f.session_id && agent.rev === f.rev && finished(agent) && !visible.has(f.name);
+    // Snoozing does not change the record's revision: a wait snoozed since it was offered is left open too.
+    const same = !!agent && agent.session_id === f.session_id && agent.rev === f.rev && finished(agent) && !visible.has(f.name)
+      && !isSnoozed(agent, Date.now() / 1000);
     if (same) keep.push({ name: f.name, session_id: f.session_id, rev: f.rev });
     else skipped.push(f.name);
   }

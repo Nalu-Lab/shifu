@@ -362,6 +362,8 @@ export interface AwaitingSignoff {
   /** The conversation that signed. */
   by: string;
   checked: string;
+  /** False when the conversation signed with `--changes`. Absent from an older backend. */
+  approved?: boolean;
   commit?: string;
 }
 
@@ -389,5 +391,9 @@ export function signoffRows(tasks: readonly Task[], awaiting: readonly AwaitingS
 export function signoffText(row: SignoffRow): { line: string; how: string } {
   const how = tr(`在你自己的终端里签字：shifu sign --master --task ${row.task.id} 你检查了什么`,
     `Sign in your own terminal: shifu sign --master --task ${row.task.id} WHAT-YOU-CHECKED`);
-  return { line: tr(`${row.signoff.by} 已签：${row.signoff.checked}`, `${row.signoff.by} signed: ${row.signoff.checked}`), how };
+  const { by, checked } = row.signoff;
+  const line = row.signoff.approved === false
+    ? tr(`${by} 签了需要修改：${checked}`, `${by} signed with changes requested: ${checked}`)
+    : tr(`${by} 已签：${checked}`, `${by} signed: ${checked}`);
+  return { line, how };
 }

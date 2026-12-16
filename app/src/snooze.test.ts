@@ -121,6 +121,11 @@ describe("tasks awaiting the master's sign-off", () => {
     });
   });
 
+  it("tell a conversation's request for changes from its approval", () => {
+    const [row] = signoffRows(tasks, [{ ...signed("t", 20), approved: false }]);
+    expect(signoffText(row).line).toBe("claude-a 签了需要修改：Ran the suite");
+  });
+
   it("are not counted in the Dock badge or the waits ⌘J steps through", () => {
     vi.useFakeTimers();
     vi.setSystemTime(at(10) * 1000);

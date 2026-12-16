@@ -253,7 +253,8 @@ export function reportNotice(message: string): void {
 }
 
 /** The tasks awaiting the master's sign-off, as the backend read them (`signoffs_awaiting`). */
-export function setAwaitingSignoffs(next: readonly AwaitingSignoff[]): void {
-  awaitingSignoffs = next;
+export function setAwaitingSignoffs(next: readonly AwaitingSignoff[] | null | undefined): void {
+  // An older backend has no such command and answers nothing.
+  awaitingSignoffs = Array.isArray(next) ? next : [];
   emit();
 }

@@ -130,6 +130,16 @@ pub fn set(home: &Path, agent: &Agent, wait_id: &str, until: u64, now: u64) -> R
     Ok(snooze)
 }
 
+/// Removes only the snoozes of `snoozes` whose time has come: for when the list of conversations may be incomplete
+/// (a record could not be read), so a wait that is not seen may still be on.
+pub fn prune_expired(home: &Path, snoozes: &Snoozes, now: u64) -> usize {
+    let dir = dir(home);
+    if !dir.symlink_metadata().is_ok_and(|m| m.is_dir()) { return 0; }
+    snoozes.0.values().filter(|s| s.until <= now).map(|s| s.wait_id.clone()).collect::<Vec<_>>().into_iter()
+        .filter(|id| valid_wait_id(id) && std::fs::remove_file(dir.join(format!("{id}.json"))).is_ok())
+        .count()
+}
+
 /// Removes the stale snoozes of `snoozes` (`Snoozes::stale`), by wait id; returns how many went. Only files named
 /// after a wait id in `snoozes/` are ever removed.
 pub fn prune(home: &Path, snoozes: &Snoozes, agents: &[Agent], now: u64) -> usize {
@@ -260,6 +270,11 @@ mod tests {
         expected.sort();
         assert_eq!(left, expected);
         assert_eq!(Snoozes::load(&home.0).of(&a, Status::NeedsReply, 2000), Some(5000));
+        // With the list maybe incomplete, only an expired snooze goes.
+        set(&home.0, &b, &id(&b), 2500, 2000).unwrap();
+        assert_eq!(prune_expired(&home.0, &Snoozes::load(&home.0), 2400), 0);
+        assert_eq!(prune_expired(&home.0, &Snoozes::load(&home.0), 2500), 1);
+        assert_eq!(Snoozes::load(&home.0).of(&a, Status::NeedsReply, 2500), Some(5000));
     }
 
     #[test]
