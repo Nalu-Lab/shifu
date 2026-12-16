@@ -74,6 +74,9 @@ fn a_question_is_recorded_with_its_options_and_shown_only_while_its_turn_waits()
     assert_eq!(serde_json::to_value(&shown).unwrap(),
         serde_json::json!({"id": id, "question": "Merge PR 12?", "options": ["Yes, merge", "Not yet"]}));
     assert!(status_lines(&shown).contains("Yes, merge / Not yet") && status_lines(&shown).contains(&id));
+    // The app's list reads the same question through `OpenAsks`.
+    assert_eq!(OpenAsks::load(&home).of(&a, Status::NeedsReply), Some(shown.clone()));
+    assert_eq!(OpenAsks::load(&home).of(&a, Status::Running), None);
     // Put to sleep (#361), it still waits on the question.
     let mut asleep = a.clone();
     asleep.asleep = true;
@@ -293,4 +296,76 @@ fn only_the_reply_path_sends_the_person_s_answer_form() {
     assert!(looks_like_answer(&answer_text("ask-you-1-2", "Yes")));
     assert!(looks_like_answer("  Answer to ask-you-1-2: Yes"));
     assert!(!looks_like_answer("(from codex-a) Answer to ask-you-1-2: Yes"));
+}
+
+fn shown<'a>(wait: &'a str) -> ShownWait<'a> {
+    ShownWait { session_id: "s", pane: "%1", wait_id: wait }
+}
+
+#[test]
+fn a_button_answers_only_the_question_and_wait_its_press_began_on() {
+    let home = fresh_home("button");
+    let mut a = running();
+    store(&home, &a);
+    let id = asked(&home, &a);
+    // Pressed before the asking turn ended: no wait to answer.
+    assert_eq!(answer_shown(&home, &id, "Yes, merge", &a, shown("A"), None).unwrap_err(), "stale_wait");
+    ends_turn(&home, &mut a, "A");
+    // Pressed on wait A, but the conversation now shows wait B (same session, pane and question): nothing claimed.
+    let mut b = a.clone();
+    b.wait.current.as_mut().unwrap().id = "B".into();
+    store(&home, &b);
+    assert_eq!(answer_shown(&home, &id, "Yes, merge", &b, shown("A"), None).unwrap_err(), "stale_wait");
+    // Another pane or session than the row showed: nothing claimed.
+    assert_eq!(answer_shown(&home, &id, "Yes, merge", &b, ShownWait { pane: "%9", ..shown("B") }, None).unwrap_err(), "stale_wait");
+    assert_eq!(answer_shown(&home, &id, "Yes, merge", &b, ShownWait { session_id: "s2", ..shown("B") }, None).unwrap_err(), "stale_wait");
+    // A question id the row did not show for this wait.
+    assert_eq!(answer_shown(&home, "ask-you-other", "Yes", &b, shown("B"), None).unwrap_err(), "stale_wait");
+    assert!(!answered(&home, &home.join("asks"), &id) && queued(&home).is_empty());
+    // Pressed on the wait on screen: the answer goes through `shifu reply`'s path, bound to that wait.
+    let input = answer_shown(&home, &id, "Yes, merge", &b, shown("B"), None).unwrap();
+    assert_eq!((input.phase, input.wait_id.as_deref()), (Phase::Queued, Some("B")));
+    assert_eq!(input.text, format!("Answer to {id}: Yes, merge"));
+    assert!(answered(&home, &home.join("asks"), &id));
+    // A second press (the drawer, after the row) finds it answered: nothing more is queued.
+    assert_eq!(answer_shown(&home, &id, "Not yet", &b, shown("B"), None).unwrap_err(), "already_answered");
+    assert_eq!(queued(&home).len(), 1);
+    std::fs::remove_dir_all(&home).unwrap();
+}
+
+#[test]
+fn a_button_answer_the_guard_cancels_gives_the_question_back_to_the_buttons() {
+    let home = fresh_home("button-cancel");
+    let mut a = running();
+    store(&home, &a);
+    let id = asked(&home, &a);
+    ends_turn(&home, &mut a, "A");
+    let first = answer_shown(&home, &id, "Yes, merge", &a, shown("A"), None).unwrap();
+    let mut changed = a.clone();
+    changed.wait.current.as_mut().unwrap().id = "A2".into();
+    store(&home, &changed);
+    inbox::pump_one(&home, std::slice::from_ref(&a), &crate::tmux::Tmux::from_env()).unwrap();
+    assert_eq!(inbox::reply_status(&home, "demo", &first.id).unwrap(), Phase::Cancelled);
+    // Open again, and answerable from the wait now on screen.
+    assert_eq!(current(&home, &open_asks(&home), &changed, Status::NeedsReply).map(|p| p.id), Some(id.clone()));
+    assert_eq!(answer_shown(&home, &id, "Not yet", &changed, shown("A2"), None).unwrap().wait_id.as_deref(), Some("A2"));
+    std::fs::remove_dir_all(&home).unwrap();
+}
+
+#[test]
+fn a_button_cannot_answer_a_kind_shifu_does_not_deliver_to_or_an_asleep_conversation() {
+    let home = fresh_home("button-kinds");
+    let mut a = running();
+    a.kind = agent::Kind::Kimi;
+    store(&home, &a);
+    let id = asked(&home, &a);
+    ends_turn(&home, &mut a, "A");
+    assert_eq!(answer_shown(&home, &id, "Yes", &a, shown("A"), None).unwrap_err(), "stale_wait");
+    a.kind = agent::Kind::Claude;
+    a.status = Status::Exited;
+    a.asleep = true;
+    store(&home, &a);
+    assert_eq!(answer_shown(&home, &id, "Yes", &a, shown("A"), None).unwrap_err(), "stale_wait");
+    assert!(!answered(&home, &home.join("asks"), &id));
+    std::fs::remove_dir_all(&home).unwrap();
 }

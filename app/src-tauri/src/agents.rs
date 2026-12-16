@@ -68,6 +68,10 @@ pub struct AgentView {
     /// Messages from other conversations queued for it for over a minute (`HeldMessages`).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub held: Option<HeldView>,
+    /// The question it asked the person with `shifu ask --you` and waits on, as `shifu status` shows it. A plain
+    /// one-tap answer would not answer it, so the page offers none.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ask: Option<shifu::ask_you::Pending>,
 }
 
 /// A queue that has waited: how many messages, when the oldest was queued (Unix seconds; the page words the age),
@@ -148,6 +152,19 @@ pub fn build_view(
         asleep: agent.asleep && status == Status::Exited,
         restartable: shifu::app_session::restartable(agent),
         held: None,
+        ask: None,
+    }
+}
+
+/// Fills `ask` on the views of conversations that wait on the person (a finished turn, or asleep since); `open`
+/// reads the asks folder, and only when one of them does.
+fn attach_asks(views: &mut [AgentView], agents: &[Agent], open: impl FnOnce() -> shifu::ask_you::OpenAsks) {
+    let mut open = Some(open);
+    let mut asks = None;
+    for view in views.iter_mut().filter(|v| v.status == Status::NeedsReply || v.asleep) {
+        let Some(agent) = agents.iter().find(|a| a.name == view.name) else { continue };
+        let asks = asks.get_or_insert_with(|| (open.take().expect("read once"))());
+        view.ask = asks.of(agent, view.status);
     }
 }
 
@@ -168,6 +185,41 @@ pub fn queue_reply(home: &Path, record: &Agent, session_id: &str, pane_id: &str,
     let id = format!("reply-{request_id}");
     let target = shifu::inbox::ReplyTarget { session_id, pane: pane_id, wait_id, codex_log };
     shifu::inbox::enqueue_reply(home, record, &id, text, target).map(|input| input.phase)
+}
+
+/// What a button answer to a `shifu ask --you` question came to: its phase, and the inbox message that carries it
+/// (`ask_answer_status` follows it).
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct AskAnswer {
+    pub phase: shifu::inbox::Phase,
+    pub input: String,
+}
+
+/// Answers question `ask_id` from a button or the free-text field (decision queue step 4), through `shifu reply`'s
+/// path, bound to the wait the row showed when the press began. One literal line, as a typed reply.
+pub fn answer_ask(home: &Path, record: &Agent, ask_id: &str, session_id: &str, pane_id: &str, wait_id: &str,
+                  text: &str) -> Result<AskAnswer, String> {
+    if !ask_id.starts_with(shifu::ask_you::PREFIX) || text.trim().is_empty() || text.chars().count() > 200
+        || text.chars().any(|c| c.is_control() || matches!(c, '\u{2028}' | '\u{2029}'))
+    {
+        return Err("invalid_reply".into());
+    }
+    // As for a typed reply: a Codex question tool may only be visible in the transcript.
+    let codex_log = if record.kind == agent::Kind::Codex && record.session_id.as_deref() == Some(session_id)
+        && record.wait_shown(record.status).1.as_deref() == Some(wait_id) {
+        crate::search::SearchCache::reply_log(session_id)
+    } else { None };
+    let shown = shifu::ask_you::ShownWait { session_id, pane: pane_id, wait_id };
+    shifu::ask_you::answer_shown(home, ask_id, text.trim(), record, shown, codex_log)
+        .map(|input| AskAnswer { phase: input.phase, input: input.id })
+}
+
+/// Where a button answer's message stands; only an answer's own message (`answer-<ask id>-...`) is read.
+pub fn ask_answer_status(home: &Path, name: &str, input: &str) -> Result<shifu::inbox::Phase, String> {
+    if !input.strip_prefix("answer-").is_some_and(|rest| rest.starts_with(shifu::ask_you::PREFIX)) {
+        return Err("invalid_reply".into());
+    }
+    shifu::inbox::reply_status(home, name, input)
 }
 
 #[derive(Default)]
@@ -328,6 +380,7 @@ fn collect(branches: &Branches, pending: &PendingQuestions, held: &HeldMessages,
         agent.status = status;
     }
     views.sort_by(|a, b| a.name.cmp(&b.name));
+    attach_asks(&mut views, &agents, || shifu::ask_you::OpenAsks::load(&agent::shifu_home()));
     pending.apply(&mut views);
     held.apply(&mut views, agent::now_secs(), !crate::ui_chinese());
     (agents, views)
@@ -717,6 +770,48 @@ mod tests {
         assert!(answered[0].pending_questions.is_empty());
         assert!(answered[0].pending_question_ids.is_empty());
         assert_eq!(answered[0].wait_kind, shifu::status::WaitKind::None, "answered: no wait left");
+    }
+
+    #[test]
+    fn a_shifu_ask_you_question_reaches_the_page_and_the_asks_folder_is_read_only_when_someone_waits() {
+        let records = [agent("a", Status::NeedsReply, Some("%1")), agent("b", Status::Running, Some("%2"))];
+        let table = panes(&[("%1", false), ("%2", false)]);
+        let mut views: Vec<AgentView> = records.iter().map(|r| build_view(r, &table, None, None)).collect();
+        // Nobody waits: the folder is not read.
+        let mut running = vec![views[1].clone()];
+        attach_asks(&mut running, &records, || panic!("read with nobody waiting"));
+        // Someone waits: read once for the whole list. This empty folder holds no question, so none is shown.
+        let home = std::env::temp_dir().join(format!("dq2-view-ask-{}-{}", std::process::id(), agent::now_secs()));
+        std::fs::create_dir(&home).unwrap();
+        let mut reads = 0;
+        attach_asks(&mut views, &records, || { reads += 1; shifu::ask_you::OpenAsks::load(&home) });
+        std::fs::remove_dir(&home).unwrap();
+        assert_eq!((reads, views[0].ask.is_none()), (1, true));
+        assert!(serde_json::to_value(&views[0]).unwrap().get("ask").is_none());
+        // A question it waits on is sent to the page as `shifu status --json` shows it.
+        views[0].ask = Some(shifu::ask_you::Pending { id: "ask-you-1".into(), question: "Merge?".into(), options: vec!["Yes".into()] });
+        assert_eq!(serde_json::to_value(&views[0]).unwrap()["ask"],
+            serde_json::json!({"id": "ask-you-1", "question": "Merge?", "options": ["Yes"]}));
+    }
+
+    #[test]
+    fn a_button_answer_is_one_line_to_a_question_id_and_only_its_own_message_is_read() {
+        let home = std::env::temp_dir().join(format!("dq4-view-answer-{}-{}", std::process::id(), agent::now_secs()));
+        std::fs::create_dir(&home).unwrap();
+        let mut record = agent("waiting", Status::NeedsReply, Some("%1"));
+        record.session_id = Some("s".into());
+        record.wait = record.wait.begin(shifu::status::WaitKind::TurnQuestion, "Stop", "a".into(), None);
+        let wait = record.wait.current.as_ref().unwrap().id.clone();
+        let answer = |ask: &str, text: &str| answer_ask(&home, &record, ask, "s", "%1", &wait, text);
+        for (ask, text) in [("ask-you-1", "a\nb"), ("ask-you-1", " "), ("ask-you-1", &*"好".repeat(201)), ("ask-1", "Yes"), ("reply-1", "Yes")] {
+            assert_eq!(answer(ask, text).unwrap_err(), "invalid_reply", "{ask} {text:?}");
+        }
+        // A question this conversation does not wait on: nothing is claimed, nothing queued.
+        assert_eq!(answer("ask-you-1", "Yes").unwrap_err(), "stale_wait");
+        assert!(shifu::inbox::recent(&home, "waiting").unwrap_or_default().is_empty());
+        assert_eq!(ask_answer_status(&home, "waiting", "reply-r1").unwrap_err(), "invalid_reply");
+        assert_eq!(ask_answer_status(&home, "waiting", "answer-ask-1-2").unwrap_err(), "invalid_reply");
+        std::fs::remove_dir_all(&home).unwrap();
     }
 
     #[test]

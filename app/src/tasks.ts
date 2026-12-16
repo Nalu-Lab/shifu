@@ -266,6 +266,10 @@ export interface Waiting {
 export function waitingPresentation(agent: WaitingAgent, nowSecs?: number): { status: ViewKey; text: string } {
   const questions = agent.kind === "codex" && !agent.exited && agent.status !== "exited" ? agent.pending_questions ?? [] : [];
   const approval = agent.status === "needs_approval" && !agent.waiting_state_seen;
+  // A turn that ended on a `shifu ask --you` question (step 4) is a question to the person: listed as one, with the
+  // question itself as its line, and kept on the list once opened until it is answered; asleep too (Open wakes it).
+  const ask = (agent.status === "needs_reply" || agent.asleep) && agent.ask?.id && typeof agent.ask.question === "string" ? agent.ask : null;
+  if (ask && !questions.length) return { status: "asked", text: ask.question.replace(/\s+/g, " ").trim() };
   const status = questions.length > 0 && !approval ? "asked" : displayKey(agent, nowSecs);
   const what = waitingFor(agent);
   const text = questions.length > 0

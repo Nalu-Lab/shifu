@@ -2,6 +2,15 @@
 
 [Back to Shifu](../README.md)　[中文](#中文)
 
+## 0.4.28 preview · December 16, 2026
+
+- Agents can record a closed question for you with `shifu ask --you --option Yes --option No <question>`, then end their turn; `shifu status` shows the question and options. Answer Claude or Codex with `shifu reply <id> <answer>`: the first answer wins, with the current wait checked before delivery. A changed wait cancels delivery; you can answer again only while the original question is still pending. Sleeping conversations are woken first. Answer other agent kinds in their original terminal. An agent in a Shifu conversation cannot answer for you; `shifu record` shows "asked you" and "you answered". Claude, Codex and Kimi startup notes explain how to ask.
+- Type a short reply to Claude or Codex in Waiting for you. Shifu stops if the turn or conversation changes and avoids sending the same reply twice. Open the conversation for permissions and multiple-choice questions.
+- Click × on a conversation tab to end the conversation or hide its tab and keep it running. You have five seconds to undo an end request.
+- 0.4.4 and later can update to this version from inside the app. From 0.4.7 on the signature is the same and every permission is kept; coming from 0.4.4–0.4.6, turn Accessibility and Screen Recording back on for the Computer Use helper in System Settings → Privacy & Security, and macOS may ask again for folders such as Desktop. If the prompts keep coming, see [macOS permissions across updates](MACOS-PERMISSIONS.md).
+
+Built by GitHub from the public source, signed with Apple's Developer ID and notarized by Apple; see BUILD-INFO.json in the package.
+
 ## 0.4.27 preview · December 15, 2026
 
 - With No confirmation (full access), new and resumed Codex conversations no longer show "Hooks need review" for Shifu's status hooks, including after Shifu moves or its hook command changes: Shifu tells Codex, for that conversation only, that those seven hooks are trusted, and writes nothing to Codex's config. Your own and a project's hooks still ask for review; with Agent's own settings nothing changes.
@@ -441,6 +450,15 @@ Finder standalone rename editors can now be observed, edited and committed; veri
 ## 中文
 
 [回到 Shifu](../README.zh-CN.md)
+
+### 0.4.28 预发布 · 2026-12-16
+
+- Agent 可以用 `shifu ask --you --option 是 --option 否 <问题>` 记下一个问你的封闭问题，然后结束这一轮；`shifu status` 显示问题和选项。你用 `shifu reply <编号> <答复>` 回答 Claude 或 Codex，先到的答复生效，发送前检查当前等待；等待变了就取消；只有原问题还在等你回答时，才能重新回答。睡着的对话会先被叫醒。其他 Agent 请在原对话终端里回答。Shifu 对话里的 Agent 不能替你答，`shifu record` 会记录「问你」和「你回答」。Claude、Codex 和 Kimi 的开工提示会介绍这个用法。
+- 可以在侧栏「在等你」里直接给 Claude 和 Codex 的普通对话输入简短回复。问题或会话变化时会停止发送，重复提交同一条回复不会再发一次。权限请求和选项题仍需打开对话处理。
+- 点对话标签的 × 可以选择结束并移除对话，或只收起标签页让对话继续运行。结束前有 5 秒可以撤销。
+- 0.4.4 及之后的版本可以在 App 里直接更新到这一版。从 0.4.7 起签名相同，授权全部保留；从 0.4.4–0.4.6 更新过来时，Computer Use 助手要在「系统设置 → 隐私与安全性」里重新打开「辅助功能」和「屏幕录制」，macOS 也可能再问一次桌面等文件夹的访问；反复弹出时见 [macOS 权限说明](MACOS-PERMISSIONS.md)。
+
+本包由 GitHub 云端从公开源码构建，用 Apple 开发者证书签名并经 Apple 公证；构建来源见包内 BUILD-INFO.json。
 
 ### 0.4.27 预发布 · 2026-12-15
 

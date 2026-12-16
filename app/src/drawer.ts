@@ -40,6 +40,8 @@ export class AgentDrawer {
   private readonly name = el("span", "agent-drawer-name");
   private readonly state = el("span", "agent-drawer-state");
   private readonly body = el("div", "agent-drawer-body");
+  /** Above the terminal: what its conversation asked the person, with buttons to answer it (askreply.ts). */
+  readonly top = el("div", "agent-drawer-top");
   private panel: TerminalPanel | null = null;
   private agent: string | null = null;
   /** Opened by "Answer": it closes by itself once the conversation's status moves on from `answeringFrom`, the one
@@ -76,7 +78,7 @@ export class AgentDrawer {
     close.setAttribute("aria-label", tr("关上", "Close"));
     close.addEventListener("click", () => this.close());
     this.head.append(this.dot, this.name, this.state, asTab, close);
-    this.element.append(this.head, this.body);
+    this.element.append(this.head, this.top, this.body);
   }
 
   /** The conversation in the drawer, if it is open. */

@@ -201,6 +201,24 @@ pub(crate) fn current(home: &Path, open: &[Ask], agent: &Agent, status: Status) 
         .map(|a| Pending { id: a.id.clone(), question: a.question.clone(), options: a.options.clone() })
 }
 
+/// The open questions to the person, read once for a whole list, for readers outside this crate (the app's sidebar
+/// list, which must not offer a plain one-tap answer to a conversation waiting on one).
+pub struct OpenAsks {
+    home: PathBuf,
+    open: Vec<Ask>,
+}
+
+impl OpenAsks {
+    pub fn load(home: &Path) -> Self {
+        Self { home: home.to_path_buf(), open: open_asks(home) }
+    }
+
+    /// The question `agent` waits on, as `shifu status` shows it (`current`).
+    pub fn of(&self, agent: &Agent, status: Status) -> Option<Pending> {
+        current(&self.home, &self.open, agent, status)
+    }
+}
+
 /// The lines `shifu status` shows under a conversation that waits on a question to the person.
 pub(crate) fn status_lines(ask: &Pending) -> String {
     let question = printable(&ask.question).split_whitespace().collect::<Vec<_>>().join(" ");
@@ -301,6 +319,37 @@ pub(crate) fn answer(home: &Path, id: &str, answer: &str, asker: &Agent, asleep:
             })
         }
     }
+}
+
+/// The wait a button in the app was pressed on (decision queue step 4): the asking conversation's session, pane and
+/// wait id as the row showed them when the press began.
+pub struct ShownWait<'a> {
+    pub session_id: &'a str,
+    pub pane: &'a str,
+    pub wait_id: &'a str,
+}
+
+/// Answer question `id` from a button or the free-text field in the app, for the wait `shown` the row showed when
+/// the press began. The same path as `shifu reply` (`answer`), with the press bound first: `already_answered` when
+/// the question has an answer that counts, `stale_wait` when `asker` (read just now) no longer waits on this question
+/// with that wait. Either way nothing is claimed or sent. An asleep conversation is not answered from a button: its
+/// row offers Open, which wakes it. `codex_log` as for `answer`.
+pub fn answer_shown(home: &Path, id: &str, text: &str, asker: &Agent, shown: ShownWait<'_>,
+                    codex_log: Option<(PathBuf, FileStamp)>) -> Res<Input> {
+    let dir = asks_dir_in(home)?;
+    if answered(home, &dir, id) {
+        return Err("already_answered".into());
+    }
+    let same_wait = asker.session_id.as_deref() == Some(shown.session_id) && asker.pane_id.as_deref() == Some(shown.pane)
+        && inbox::active_reply(asker, shown.wait_id);
+    let open = open_asks(home);
+    if !same_wait || current(home, &open, asker, Status::NeedsReply).is_none_or(|ask| ask.id != id) {
+        return Err("stale_wait".into());
+    }
+    answer(home, id, text, asker, false, codex_log, || Err("stale_wait".into())).map_err(|e| {
+        // Another answer took it meanwhile (the drawer and the row, or the CLI): said as such.
+        if answered(home, &dir, id) { "already_answered".to_string() } else { e }
+    })
 }
 
 /// `shifu reply <id> <answer>` to a question asked of the person.
