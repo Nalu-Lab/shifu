@@ -201,6 +201,24 @@ pub(crate) fn current(home: &Path, open: &[Ask], agent: &Agent, status: Status) 
         .map(|a| Pending { id: a.id.clone(), question: a.question.clone(), options: a.options.clone() })
 }
 
+/// The open questions to the person, read once for a whole list, for readers outside this crate (the app's sidebar
+/// list, which must not offer a plain one-tap answer to a conversation waiting on one).
+pub struct OpenAsks {
+    home: PathBuf,
+    open: Vec<Ask>,
+}
+
+impl OpenAsks {
+    pub fn load(home: &Path) -> Self {
+        Self { home: home.to_path_buf(), open: open_asks(home) }
+    }
+
+    /// The question `agent` waits on, as `shifu status` shows it (`current`).
+    pub fn of(&self, agent: &Agent, status: Status) -> Option<Pending> {
+        current(&self.home, &self.open, agent, status)
+    }
+}
+
 /// The lines `shifu status` shows under a conversation that waits on a question to the person.
 pub(crate) fn status_lines(ask: &Pending) -> String {
     let question = printable(&ask.question).split_whitespace().collect::<Vec<_>>().join(" ");

@@ -103,6 +103,9 @@ describe("one-tap answers (decision queue step 2)", () => {
       expect(readyToSend(`${start}x`, start)).toBe(true);
     }
     expect(readyToSend("不，测试先失败了", "不，")).toBe(true);
+    expect(readyToSend("no", "No, ")).toBe(false);
+    expect(readyToSend("STOP!", "Stop, ")).toBe(false);
+    expect(readyToSend("no, wrong branch", "No, ")).toBe(true);
     expect(readyToSend("Stop, \nnow", "Stop, ")).toBe(false);
   });
 

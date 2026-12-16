@@ -36,8 +36,9 @@ export const QUICK = () => [
 export function readyToSend(text: string, prefill?: string): boolean {
   if (!validReply(text)) return false;
   if (!prefill) return true;
-  const word = prefill.trim().replace(/[\p{P}\s]+$/u, "");
-  const rest = text.trim().startsWith(word) ? text.trim().slice(word.length) : text.trim();
+  const word = prefill.trim().replace(/[\p{P}\s]+$/u, "").toLowerCase();
+  const typed = text.trim();
+  const rest = typed.toLowerCase().startsWith(word) ? typed.slice(word.length) : typed;
   return /[\p{L}\p{N}]/u.test(rest);
 }
 

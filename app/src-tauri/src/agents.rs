@@ -68,6 +68,10 @@ pub struct AgentView {
     /// Messages from other conversations queued for it for over a minute (`HeldMessages`).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub held: Option<HeldView>,
+    /// The question it asked the person with `shifu ask --you` and waits on, as `shifu status` shows it. A plain
+    /// one-tap answer would not answer it, so the page offers none.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ask: Option<shifu::ask_you::Pending>,
 }
 
 /// A queue that has waited: how many messages, when the oldest was queued (Unix seconds; the page words the age),
@@ -148,6 +152,19 @@ pub fn build_view(
         asleep: agent.asleep && status == Status::Exited,
         restartable: shifu::app_session::restartable(agent),
         held: None,
+        ask: None,
+    }
+}
+
+/// Fills `ask` on the views of conversations that wait on the person (a finished turn, or asleep since); `open`
+/// reads the asks folder, and only when one of them does.
+fn attach_asks(views: &mut [AgentView], agents: &[Agent], open: impl FnOnce() -> shifu::ask_you::OpenAsks) {
+    let mut open = Some(open);
+    let mut asks = None;
+    for view in views.iter_mut().filter(|v| v.status == Status::NeedsReply || v.asleep) {
+        let Some(agent) = agents.iter().find(|a| a.name == view.name) else { continue };
+        let asks = asks.get_or_insert_with(|| (open.take().expect("read once"))());
+        view.ask = asks.of(agent, view.status);
     }
 }
 
@@ -328,6 +345,7 @@ fn collect(branches: &Branches, pending: &PendingQuestions, held: &HeldMessages,
         agent.status = status;
     }
     views.sort_by(|a, b| a.name.cmp(&b.name));
+    attach_asks(&mut views, &agents, || shifu::ask_you::OpenAsks::load(&agent::shifu_home()));
     pending.apply(&mut views);
     held.apply(&mut views, agent::now_secs(), !crate::ui_chinese());
     (agents, views)
@@ -717,6 +735,28 @@ mod tests {
         assert!(answered[0].pending_questions.is_empty());
         assert!(answered[0].pending_question_ids.is_empty());
         assert_eq!(answered[0].wait_kind, shifu::status::WaitKind::None, "answered: no wait left");
+    }
+
+    #[test]
+    fn a_shifu_ask_you_question_reaches_the_page_and_the_asks_folder_is_read_only_when_someone_waits() {
+        let records = [agent("a", Status::NeedsReply, Some("%1")), agent("b", Status::Running, Some("%2"))];
+        let table = panes(&[("%1", false), ("%2", false)]);
+        let mut views: Vec<AgentView> = records.iter().map(|r| build_view(r, &table, None, None)).collect();
+        // Nobody waits: the folder is not read.
+        let mut running = vec![views[1].clone()];
+        attach_asks(&mut running, &records, || panic!("read with nobody waiting"));
+        // Someone waits: read once for the whole list. This empty folder holds no question, so none is shown.
+        let home = std::env::temp_dir().join(format!("dq2-view-ask-{}-{}", std::process::id(), agent::now_secs()));
+        std::fs::create_dir(&home).unwrap();
+        let mut reads = 0;
+        attach_asks(&mut views, &records, || { reads += 1; shifu::ask_you::OpenAsks::load(&home) });
+        std::fs::remove_dir(&home).unwrap();
+        assert_eq!((reads, views[0].ask.is_none()), (1, true));
+        assert!(serde_json::to_value(&views[0]).unwrap().get("ask").is_none());
+        // A question it waits on is sent to the page as `shifu status --json` shows it.
+        views[0].ask = Some(shifu::ask_you::Pending { id: "ask-you-1".into(), question: "Merge?".into(), options: vec!["Yes".into()] });
+        assert_eq!(serde_json::to_value(&views[0]).unwrap()["ask"],
+            serde_json::json!({"id": "ask-you-1", "question": "Merge?", "options": ["Yes"]}));
     }
 
     #[test]
