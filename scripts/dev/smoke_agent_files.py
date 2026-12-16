@@ -248,7 +248,7 @@ def survey(home, stamp, run):
                     path = os.path.join(folder, entry)
                     stem = entry[:-len(".jsonl")] if entry.endswith(".jsonl") else entry
                     if stem in ids and (regular(path) if entry.endswith(".jsonl") else real_dir(path)) and born(path):
-                        removable.append(path)
+                        removable.append(identity(path))
                     elif entry == "memory" and real_dir(path) and born(path):
                         removable.append(path + os.sep)  # Claude makes it empty at start; it goes only if still empty
                 removable.append(folder + os.sep)
@@ -262,7 +262,7 @@ def survey(home, stamp, run):
                 if not any(n.fullmatch(name) for n in names):
                     continue
                 if (real_dir(path) if kind == "dir" else regular(path)) and born(path):
-                    removable.append(path)
+                    removable.append(identity(path))
         # Only the transcripts checked above, and only if each is still the very file that was checked.
         for path, dev, ino in transcripts if usable(".codex") else ():
             try:
@@ -270,7 +270,7 @@ def survey(home, stamp, run):
             except OSError:
                 continue
             if stat.S_ISREG(st.st_mode) and (st.st_dev, st.st_ino) == (dev, ino) and born(path):
-                removable.append(path)
+                removable.append(identity(path))
     # What the summary names: the run's own files and the shared files the run wrote into. Any other file that only
     # mentions the run folder (another conversation quoting it) stays in the local log, not in a published summary.
     # A file is the run's by the id of one of its conversations, not by the folder it is in.
@@ -281,16 +281,27 @@ def survey(home, stamp, run):
     run_files = sorted({p for p in touched if attributable(p)})
     mentions = sorted({p for p in touched if not attributable(p)})
     # Files first, then the project folders they leave empty.
-    files = sorted({p for p in removable if not p.endswith(os.sep)})
-    folders = sorted({p for p in removable if p.endswith(os.sep)}, key=lambda p: (-p.count(os.sep), p))
+    files = sorted({e for e in removable if e is not None and not isinstance(e, str)})
+    folders = sorted({e for e in removable if isinstance(e, str)}, key=lambda p: (-p.count(os.sep), p))
     return run_files, mentions, files + folders
 
 
-def remove(paths):
-    """(removed, failed)."""
+def identity(path):
+    """What a file or folder was when it was checked: removed later only if it is still exactly that."""
+    try:
+        st = os.lstat(path)
+    except OSError:
+        return None  # gone since it was looked at: nothing to remove
+    return path, st.st_dev, st.st_ino, stat.S_IFMT(st.st_mode)
+
+
+def remove(entries):
+    """(removed, failed). An entry is a folder path ending in a separator (removed only when empty), or the identity of
+    a checked file or folder (removed only if the same file or folder is still there)."""
     removed, failed = [], []
-    for path in paths:
-        if path.endswith(os.sep):
+    for entry in entries:
+        if isinstance(entry, str):
+            path = entry
             # A run project's transcript folder (or its memory folder): removed only once nothing but the run's own
             # files was in it.
             folder = path.rstrip(os.sep)
@@ -305,8 +316,16 @@ def remove(paths):
                 elif os.path.lexists(folder):
                     failed.append(f"{folder} ({e.strerror or e})")
             continue
+        path, dev, ino, kind = entry
         try:
-            if os.path.isdir(path) and not os.path.islink(path):
+            st = os.lstat(path)
+        except OSError:
+            continue  # gone already
+        if (st.st_dev, st.st_ino, stat.S_IFMT(st.st_mode)) != (dev, ino, kind):
+            failed.append(f"{path} (changed after it was checked; left alone)")
+            continue
+        try:
+            if stat.S_ISDIR(kind):
                 shutil.rmtree(path)
             else:
                 os.remove(path)

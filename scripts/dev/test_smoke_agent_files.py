@@ -1,6 +1,7 @@
 """scripts/dev/smoke_agent_files.py runs at the end of the real-agent smoke test, on the person's own ~/.claude and
 ~/.codex. It may remove only what belongs to that run's own conversations; everything else it may at most list, and
 files that may hold credentials it never opens."""
+import importlib.util
 import json
 import shutil
 import os
@@ -284,6 +285,20 @@ class SmokeAgentFiles(unittest.TestCase):
         listed = self.listed("home-files-touched.txt") | self.listed("home-files-mentioning-run.txt")
         self.assertFalse(any("/.codex/" in p for p in listed), listed)
         self.assertTrue((elsewhere / f"thread-writer-locks/{CODEX}.lock").exists())
+
+    def test_a_file_replaced_after_the_check_is_left_alone(self):
+        spec = importlib.util.spec_from_file_location("smoke_agent_files", SCRIPT)
+        files = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(files)
+        checked = self.made["rollout"]
+        entry = files.identity(str(checked))
+        checked.unlink()
+        checked.mkdir()  # someone else's folder now has that name
+        (checked / "theirs.txt").write_text("keep")
+        removed, failed = files.remove([entry])
+        self.assertEqual(removed, [])
+        self.assertTrue((checked / "theirs.txt").exists())
+        self.assertTrue(failed and "changed after it was checked" in failed[0])
 
     def test_a_fifo_does_not_stop_it(self):
         os.mkfifo(self.home / ".codex/new.fifo")

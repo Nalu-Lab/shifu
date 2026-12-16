@@ -70,6 +70,10 @@ for tool in claude codex python3 cargo; do
 done
 
 # --- The build under test --------------------------------------------------------------------------------------------
+# The commit under test, as it is when the build starts; the summary refuses to name it if the checkout changes.
+tested=$(cd "$repo" && git rev-parse --short HEAD 2>/dev/null)
+tree_state() { (cd "$repo" && git rev-parse HEAD && git status --porcelain --untracked-files=no) 2>/dev/null | shasum; }
+tested_state=$(tree_state)
 echo "Building shifu and the smoke helper in $repo ..."
 # The executables are the ones this build reports (wherever the target folder or a --target puts them), never an
 # older build lying around.
@@ -137,12 +141,14 @@ tmux_bin() { cat "$SHIFU_HOME/tmux-bin" 2>/dev/null || command -v tmux; }
 # Stops the pump and the private tmux server (the agents end with their panes), then deals with the agents' files.
 # Runs once: at the end of the run, or on any earlier exit.
 finished=no
+checkout_moved=no
 cleanup_failed=no
 server_left=no
 # process_tree <pid>...: those processes and all their descendants, now.
 process_tree() {
   [ $# -eq 0 ] && return 0
-  ps -axo pid=,ppid= | python3 -c '
+  table=$(ps -axo pid=,ppid=) && [ -n "$table" ] || return 1
+  printf '%s\n' "$table" | python3 -c '
 import sys
 children = {}
 for line in sys.stdin:
@@ -184,7 +190,7 @@ finish() {
     if ! panes=$("$(tmux_bin)" -L "$server" list-panes -a -F '#{pane_pid}' 2>/dev/null); then
       server_gone "$s/tmux-$(id -u)/$server" || server_left=yes
     fi
-    pane_pids=$(process_tree $panes)
+    pane_pids=$(process_tree $panes) || server_left=yes
     "$(tmux_bin)" -L "$server" kill-server 2>/dev/null
     # The agents get SIGHUP with their panes; give them a moment to write their last lines before their files go.
     sleep 3
@@ -230,6 +236,7 @@ trap 'exit 130' INT TERM HUP
 # --- Shifu and agent helpers -----------------------------------------------------------------------------------------
 shifu() { "$bin" "$@"; }
 
+die() { echo "smoke-real-agents: $1; stopping" >&2; exit 2; }
 set_permissions() { # bypass | own
   python3 - "$SHIFU_HOME/settings.json" "$1" <<'EOF'
 import json, os, sys
@@ -326,11 +333,11 @@ claude_ready() {
 # Codex is ready when its composer shows with no dialog over it, as `bridge::codex_startup_prompt` judges it, or once
 # Shifu's hooks say its turn is over.
 codex_dialog() { screen "$1" | grep -Eq "Hooks need review|need review|Do you trust|Would you like|Enter to confirm|› 1\."; }
-# Ready is Shifu's word for it (idle once Codex's composer takes input, see bridge::codex_startup_prompt), with no
-# question of Codex's own on screen. A dead pane stays on screen; its last picture is no sign of a running Codex.
+# Ready is Shifu's word for it (idle once Codex's composer takes input, see bridge::codex_startup_prompt), with
+# Codex's empty composer on screen and no question of its own. A dead pane stays on screen; its last picture is no sign of a running Codex.
 codex_ready() {
   [ "$(row "$1" 'r["status"]')" = exited ] && return 2
-  turn_over "$1" && ! codex_dialog "$1"
+  turn_over "$1" && ! codex_dialog "$1" && pane_has "$1" "Ask Codex to do anything"
 }
 # used_read <name> <file>: the conversation's Claude transcript has a Read of exactly that file, and no other tool use.
 used_read() {
@@ -442,7 +449,7 @@ done
 
 # Scenarios 1 and 4: one Codex conversation, Bypass.
 if wants 1 || wants 4; then
-  set_permissions bypass
+  set_permissions bypass || die "could not save Shifu's permission setting"
   codex=$(start codex "$t/project-codex" -m "$codex_model" -c 'model_reasoning_effort="low"' -c 'history.persistence="none"' \
     -c "sqlite_home=\"$t/codex-sqlite\"" -c "log_dir=\"$t/codex-log\"")
   if [ -z "$codex" ]; then
@@ -475,7 +482,7 @@ fi
 
 # Scenarios 2 and 3: one Claude conversation, Bypass.
 if wants 2 || wants 3; then
-  set_permissions bypass
+  set_permissions bypass || die "could not save Shifu's permission setting"
   # The person's own Claude settings apply, as in a real launch (they hold the person's answer to Claude's Bypass
   # warning); their MCP servers are not started, and Claude in Chrome stays off (it would drive the person's browser).
   claude=$(start claude "$t/project-claude" --model "$claude_model" --strict-mcp-config --no-chrome)
@@ -511,7 +518,7 @@ fi
 # Without the person's own Claude settings either: a Read rule of theirs (a bare "Read" allows every file) would let
 # the file through whether or not Shifu passed the remembered folder.
 if wants 5; then
-  set_permissions own
+  set_permissions own || die "could not save Shifu's permission setting"
   secret="SMOKE-$(od -An -N4 -tx1 /dev/urandom | tr -d ' \n')"
   printf '%s\n' "$secret" > "$t/outside/note.txt"
   strict="--model $claude_model --setting-sources project,local --strict-mcp-config --no-chrome --permission-mode default"
@@ -574,10 +581,17 @@ fi
 # From here on an interrupt waits: stopping the servers is not left half-done (see cleanup).
 trap '' INT TERM HUP
 finish
+if [ "$(tree_state)" = "$tested_state" ]; then
+  dirty=$(cd "$repo" && git status --porcelain --untracked-files=no)
+  shifu_line="shifu: $("$bin" version 2>/dev/null) ($tested${dirty:+, with uncommitted changes})"
+else
+  checkout_moved=yes
+  shifu_line="shifu: $("$bin" version 2>/dev/null) (built from $tested; THE CHECKOUT CHANGED DURING THE RUN, so no commit is named)"
+fi
 {
   echo
   echo "Shifu real-agent smoke test, $(date '+%Y-%m-%d %H:%M %Z')"
-  echo "shifu: $("$bin" version 2>/dev/null) ($(cd "$repo" && git rev-parse --short HEAD 2>/dev/null))"
+  echo "$shifu_line"
   echo "claude: $(claude --version 2>/dev/null | head -n 1), model $claude_model"
   echo "codex: $(codex --version 2>/dev/null | head -n 1), model $codex_model, effort low"
   echo "Prompts sent: $prompts (one line each)"
@@ -599,4 +613,4 @@ finish
     sed 's/^/  /' "$log/home-files-not-removed.txt" 2>/dev/null
   fi
 } | tee "$log/summary.txt"
-[ "$total_fail" -eq 0 ] && [ $cleanup_failed = no ] && [ $server_left = no ]
+[ "$total_fail" -eq 0 ] && [ $cleanup_failed = no ] && [ $server_left = no ] && [ $checkout_moved = no ]
