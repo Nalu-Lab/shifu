@@ -124,7 +124,7 @@ describe("the daily nudge", () => {
     expect(w.sent).toEqual([]);
     w.clock.now = local(16, 9);
     await w.check();
-    expect(w.sent).toEqual([{ agent: NUDGE_NOTICE, title: "等你的事", body: "2 件等了超过一天" }]);
+    expect(w.sent).toEqual([{ agent: NUDGE_NOTICE, title: "等你的事 · 12月16日", body: "2 件等了超过一天" }]);
     // Checked every minute for the rest of the day: nothing more.
     for (const [h, m] of [[9, 1], [12, 0], [23, 59]]) { w.clock.now = local(16, h, m); await w.check(); }
     expect(w.sent).toHaveLength(1);
@@ -134,7 +134,7 @@ describe("the daily nudge", () => {
     expect(w.sent).toHaveLength(1);
     w.clock.now = local(17, 9, 1);
     await w.check();
-    expect(w.sent.map((n) => n.body)).toEqual(["2 件等了超过一天", "3 件等了超过一天"]);
+    expect(w.sent.map((n) => [n.title, n.body])).toEqual([["等你的事 · 12月16日", "2 件等了超过一天"], ["等你的事 · 12月17日", "3 件等了超过一天"]]);
   });
 
   it("an app started after 09:00 sends the day's summary at once, and a restart or a second window does not repeat it", async () => {
@@ -190,6 +190,23 @@ describe("the daily nudge", () => {
     release(true);
     await pending;
     expect(sent.map((n) => n.body)).toEqual(["1 件等了超过一天"]);
+  });
+
+  it("a claim answered after midnight sends nothing: that day is over", async () => {
+    let now = local(16, 23, 59);
+    let release: (yes: boolean) => void = () => {};
+    const sent: Notice[] = [];
+    const check = dailyNudger({
+      now: () => now,
+      waits: () => waitingList(tasks, someWaits(), {}, secs(now)),
+      claim: () => new Promise((resolve) => { release = resolve; }),
+      send: async (n) => { sent.push(n); },
+    });
+    const pending = check();
+    now = local(17, 0, 1);
+    release(true);
+    await pending;
+    expect(sent).toEqual([]);
   });
 
   it("does not count the tasks awaiting the master's sign-off", () => {

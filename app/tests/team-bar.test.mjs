@@ -1648,7 +1648,7 @@ scene("the daily nudge: a start after 09:00 sends the day's summary, and its cli
   const page = await open(nudged(""));
   expect(await nudgeSends(page)).toEqual([]);
   await aMinuteOn(page);
-  await expect.poll(() => nudgeSends(page)).toEqual([{ agent: "@nudge", title: "Waiting for you", body: "2 waits over a day old" }]);
+  await expect.poll(() => nudgeSends(page)).toEqual([{ agent: "@nudge", title: "Waiting for you · Dec 16", body: "2 waits over a day old" }]);
   expect(await page.evaluate("window.__state.nudgeHome.day")).toBe("2026-12-16");
   // The oldest is answered before the click: the click goes to the oldest still waiting, in another task.
   await emitAgents(page, leaves("codex-r"));

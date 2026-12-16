@@ -91,13 +91,18 @@ export function oldWaits(list: readonly Waiting[], nowSecs: number): Waiting[] {
     .sort((a, b) => a.agent.status_since - b.agent.status_since || a.agent.name.localeCompare(b.agent.name));
 }
 
-/** The summary for `list` at `nowSecs`, or null when no wait is over a day old. */
+const MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+
+/** The summary for `list` at `nowSecs`, or null when no wait is over a day old. The title names the day: notify.rs
+ *  finds a notification by its words, and keeps any that a live one shares, so yesterday's summary left in
+ *  Notification Center must not read like today's. */
 export function nudgeNotice(list: readonly Waiting[], nowSecs: number): Notice | null {
   const n = oldWaits(list, nowSecs).length;
   if (n === 0) return null;
+  const date = new Date(nowSecs * 1000);
   return {
     agent: NUDGE_NOTICE,
-    title: tr("等你的事", "Waiting for you"),
+    title: tr(`等你的事 · ${date.getMonth() + 1}月${date.getDate()}日`, `Waiting for you · ${MONTHS[date.getMonth()]} ${date.getDate()}`),
     body: tr(`${n} 件等了超过一天`, n === 1 ? "1 wait over a day old" : `${n} waits over a day old`),
   };
 }
@@ -131,6 +136,8 @@ export function dailyNudger(deps: NudgeDeps): () => Promise<void> {
     // home that cannot be written reports once a day, not every minute).
     done = day;
     if (!(await deps.claim(day))) return;
+    // The answer came on another day (past midnight, or the Mac slept on it): that day's summary is not sent late.
+    if (localDay(deps.now()) !== day) return;
     // The list as it is once the day is taken: a wait answered or snoozed meanwhile is not counted.
     const notice = nudgeNotice(deps.waits(), Math.floor(deps.now().getTime() / 1000));
     if (notice) await deps.send(notice);

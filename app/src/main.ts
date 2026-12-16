@@ -1309,6 +1309,8 @@ async function main() {
   // (if no window has) from a full list: the Codex questions read from transcripts come in a moment after the agents.
   // It is taken out of Notification Center whenever no wait over a day old is left, whichever page sent it (one
   // reloaded since, too): nothing in it is left to open.
+  /** Whether a wait over a day old was listed at the last look; null before the first. */
+  let oldWaitsLeft: boolean | null = null;
   const noOldWaits = () => oldWaits(getWaitingList(), Date.now() / 1000).length === 0;
   const withdrawNudge = () => void notifyRemove([NUDGE_NOTICE]).catch(reportError);
   const nudge = dailyNudger({
@@ -1317,12 +1319,13 @@ async function main() {
     claim: nudgeClaim,
     send: async (n) => {
       await notifySend(n.agent, n.title, n.body);
-      // Answered while it was on its way: the list has already moved on without it.
-      if (noOldWaits()) withdrawNudge();
+      // Out now: it is withdrawn once no old wait is left, also when the list has moved on while it was on its way,
+      // or the waits it counts turned a day old with no change to the list.
+      oldWaitsLeft = true;
+      reconcileNudge();
     },
   });
   setInterval(() => void nudge().catch(reportError), 60_000);
-  let oldWaitsLeft: boolean | null = null;
   const reconcileNudge = () => {
     const left = !noOldWaits();
     if (!left && oldWaitsLeft !== false) withdrawNudge();
