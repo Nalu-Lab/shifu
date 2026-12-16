@@ -9,6 +9,7 @@ import { setChinese } from "./i18n";
 import { waitingList, waitingSummary, type Task } from "./tasks";
 import { recordWaitingOpened } from "./waitingseen";
 import { buttonAnswerAt } from "./answered";
+import { resetPresses } from "./onetap";
 
 setChinese(false);
 const ask = { id: "ask-you-1", question: "Merge PR 12?", options: ["Yes, merge", "Not yet"] };
@@ -100,6 +101,7 @@ describe("the panel", () => {
   beforeEach(() => {
     vi.stubGlobal("document", { createElement: (tag: string) => new FakeElement(tag.toUpperCase()), addEventListener() {} });
     live.agents = [agent];
+    resetPresses();
   });
   afterEach(() => {
     vi.unstubAllGlobals();
@@ -223,7 +225,9 @@ describe("the panel", () => {
     yes.fire("keydown", { key: " " });
     live.agents = [{ ...agent, wait_id: "B", ask: { ...ask, id: "ask-you-2" } }];
     panel.update(live.agents[0]);
-    yes.click();
+    yes.fire("keyup");
+    // The keyboard's click has no click count.
+    yes.fire("click", { detail: 0 });
     expect(invoke).not.toHaveBeenCalled();
     expect(status(panel)).toMatch(/nothing was sent/i);
   });

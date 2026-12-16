@@ -944,6 +944,11 @@ const guardedState = (overrides = {}) => {
   return sample;
 };
 const replyCalls = (page) => page.evaluate("window.__calls.reply_to_wait ?? []");
+const listed = (page) => waitRows(page).then((rows) => rows.map(([title]) => title));
+/** One-tap buttons take no press that begins within onetap.ts SETTLE_MS of their rows moving (#457): a scene that has
+ *  just drawn or changed them waits past it before pressing. */
+const settle = (page) => page.waitForTimeout(700);
+const centre = (box) => [box.x + box.width / 2, box.y + box.height / 2];
 
 scene("guarded reply sends the typed answer to the exact live wait once, even while delivery is pending", async (open) => {
   const page = await open(guardedState());
@@ -1072,6 +1077,7 @@ scene("one tap sends Yes or Continue at once to the wait the row shows", async (
   const page = await open(guardedState({ turn_done: true }));
   const row = waitRow(page, "Review release PR");
   await expect.poll(() => quickShown(page)).toBe(4);
+  await settle(page);
   await shot(page, "one-tap-row");
   await row.getByRole("button", { name: "Continue", exact: true }).click();
   await expect.poll(() => replyCalls(page)).toHaveLength(1);
@@ -1087,6 +1093,7 @@ scene("a tap whose wait changed only by its id sends nothing, and the row says s
   const page = await open(guardedState({ turn_done: true }));
   const row = waitRow(page, "Review release PR");
   await expect.poll(() => quickShown(page)).toBe(4);
+  await settle(page);
   // The backend already has the next wait (same session, pane, timestamp and text); the window has not heard yet.
   await page.evaluate(`window.__state.agents = window.__state.agents.map((a) => a.name === "codex-r" ? { ...a, wait_id: "wait-B" } : a)`);
   await row.getByRole("button", { name: "Yes, go ahead", exact: true }).click();
@@ -1095,6 +1102,7 @@ scene("a tap whose wait changed only by its id sends nothing, and the row says s
   // Once the window hears of wait B, its buttons answer B, and the row still says the earlier tap was not sent.
   await emitAgents(page, "(a) => a");
   await expect.poll(() => row.locator(".wait-reply-status").textContent()).toMatch(/nothing was sent/i);
+  await settle(page);
   await row.getByRole("button", { name: "Continue", exact: true }).click();
   await expect.poll(() => page.evaluate("Object.keys(window.__state.replies ?? {})")).toEqual(["wait-B"]);
   expect((await replyCalls(page)).map((c) => c.waitId)).toEqual(["wait-A", "wait-B"]);
@@ -1104,6 +1112,7 @@ scene("a new wait that replaces the old one between pressing and releasing a but
   const page = await open(guardedState({ turn_done: true }));
   const row = waitRow(page, "Review release PR");
   await expect.poll(() => quickShown(page)).toBe(4);
+  await settle(page);
   for (const label of ["Yes, go ahead", "No…"]) {
     const box = await row.getByRole("button", { name: label, exact: true }).boundingBox();
     await page.mouse.move(box.x + box.width / 2, box.y + box.height / 2);
@@ -1118,6 +1127,7 @@ scene("a new wait that replaces the old one between pressing and releasing a but
   }
   expect(await replyCalls(page)).toHaveLength(0);
   // A press and release on the same wait answers it.
+  await settle(page);
   await row.getByRole("button", { name: "Continue", exact: true }).click();
   await expect.poll(() => replyCalls(page)).toHaveLength(1);
   expect((await replyCalls(page))[0]).toMatchObject({ waitId: "wait-C", text: "Continue" });
@@ -1126,6 +1136,8 @@ scene("a new wait that replaces the old one between pressing and releasing a but
 scene("Stop or «No» typed over the No start is still no reason", async (open) => {
   const page = await open(guardedState({ turn_done: true }));
   const row = waitRow(page, "Review release PR");
+  await expect.poll(() => quickShown(page)).toBe(4);
+  await settle(page);
   await row.getByRole("button", { name: "No…", exact: true }).click();
   const box = row.getByRole("textbox", { name: "Reply text" });
   const send = row.getByRole("button", { name: "Send", exact: true });
@@ -1144,7 +1156,9 @@ scene("Stop or «No» typed over the No start is still no reason", async (open) 
 scene("No and Stop open the Reply box with their start filled in, and send only with a reason", async (open) => {
   const page = await open(guardedState({ turn_done: true }));
   const row = waitRow(page, "Review release PR");
+  await expect.poll(() => quickShown(page)).toBe(4);
   for (const [label, start] of [["No…", "No, "], ["Stop…", "Stop, "]]) {
+    await settle(page);
     await row.getByRole("button", { name: label, exact: true }).click();
     const box = row.getByRole("textbox", { name: "Reply text" });
     expect(await box.inputValue()).toBe(start);
@@ -1180,6 +1194,7 @@ scene("no one-tap answers for Antigravity, approvals, question tools, interrupte
   // Esc on a finished turn keeps its wait id but leaves the turn unfinished: the buttons go at once.
   const page = await open(guardedState({ turn_done: true }));
   await expect.poll(() => quickShown(page)).toBe(4);
+  await settle(page);
   await emitAgents(page, `(a) => a.name === "codex-r" ? { ...a, turn_done: false } : a`);
   await expect.poll(() => quickShown(page)).toBe(0);
   expect(await replyCalls(page)).toHaveLength(0);
@@ -1197,6 +1212,7 @@ scene("a shifu ask --you question is answered in one tap from its Waiting row", 
   const row = waitRow(page, "Review release PR");
   const panel = row.locator(".ask-reply");
   await expect.poll(() => panel.isVisible()).toBe(true);
+  await settle(page);
   // The row's line is the question; the plain Reply and the step-2 answers give way to its own buttons.
   expect(await row.locator(".wait-what").textContent()).toBe("Which release should I build?");
   expect(await row.locator(".wait-reply").isVisible()).toBe(false);
@@ -1243,6 +1259,7 @@ scene("a stale or already answered question sends nothing, says so, and stays on
   const row = waitRow(page, "Review release PR");
   const panel = row.locator(".ask-reply");
   await expect.poll(() => panel.isVisible()).toBe(true);
+  await settle(page);
   // The backend already has the next wait; the window has not heard yet.
   await page.evaluate(`window.__state.agents = window.__state.agents.map((a) => a.name === "codex-r" ? { ...a, wait_id: "wait-B" } : a)`);
   await panel.getByRole("button", { name: "Stable", exact: true }).click();
@@ -1263,6 +1280,7 @@ scene("a stale or already answered question sends nothing, says so, and stays on
   expect(await answers(page)).toEqual([]);
   // Answered meanwhile somewhere else (shifu reply, or the drawer): nothing sent, said, and the row stays.
   await page.evaluate(`window.__state.answers = { "ask-you-7": { text: "from the terminal" } }`);
+  await settle(page);
   await panel.getByRole("button", { name: "Beta", exact: true }).click();
   await expect.poll(() => panel.locator(".ask-status").textContent()).toMatch(/already answered\. nothing was sent/i);
   expect(await page.evaluate(`window.__state.answers["ask-you-7"].text`)).toBe("from the terminal");
@@ -1275,6 +1293,7 @@ scene("a question from a kind Shifu cannot answer shows the question and Open on
   const row = waitRow(page, "Review release PR");
   const panel = row.locator(".ask-reply");
   await expect.poll(() => panel.isVisible()).toBe(true);
+  await settle(page);
   expect(await panel.locator(".ask-option:visible").count()).toBe(0);
   expect(await panel.getByRole("textbox", { name: "Other answer" }).isVisible()).toBe(false);
   await panel.getByRole("button", { name: "Open", exact: true }).click();
@@ -1293,6 +1312,7 @@ scene("an ask's option or Other above the drawer answers it: the drawer closes o
     await inDrawer(page, "Review release PR");
     const top = page.locator(".agent-drawer-top .ask-reply");
     await expect.poll(() => top.isVisible()).toBe(true);
+    await settle(page);
     if (how === "option") await top.getByRole("button", { name: "Stable", exact: true }).click();
     else {
       const other = top.getByRole("textbox", { name: "Other answer" });
@@ -1311,6 +1331,7 @@ scene("Continue on the same wait in Waiting for you answers the drawer's questio
   await page.locator(".team-ask-answer").click();
   await inDrawer(page, "Review release PR");
   const row = waitRow(page, "Review release PR");
+  await settle(page);
   await row.getByRole("button", { name: "Continue", exact: true }).click();
   await expect.poll(() => replyCalls(page)).toHaveLength(1);
   expect(await drawerShows(page)).toBe("Review release PR");
@@ -1363,4 +1384,161 @@ scene("an unsent Other draft does not follow the drawer to another conversation 
   expect(await top.isVisible()).toBe(false);
   // The field (hidden now, so found by its tag) holds nothing of the other conversation's draft.
   expect(await top.locator("input").inputValue()).toBe("");
+});
+
+// #457: a one-tap answer goes only to the conversation and the wait that were under the pointer when the press began.
+/** Two finished turns in two tasks: codex-r (older, so listed first) and claude-s right under it. */
+const twoFinished = (overrides = {}) => {
+  const { lower, ...upper } = overrides;
+  const sample = guardedState({ turn_done: true, wait_kind: "turn_done", status_since: 10, ...upper });
+  sample.agents.push({
+    ...agentView("claude-s", "Login bug", "needs_reply"), status_since: 20, turn_done: true, wait_kind: "turn_done",
+    wait_id: "wait-S", session_id: "session-S", pane_id: "%5", last_message: "Should I also fix the logout?", ...lower,
+  });
+  sample.file.tasks.push(solo);
+  return sample;
+};
+const leaves = (name) => `(a) => a.name === "${name}" ? { ...a, status: "running", status_since: Math.floor(Date.now() / 1000), wait_id: undefined, ask: null, turn_done: false } : a`;
+
+
+scene("a row that slides under the pointer gets nothing from a press aimed at the row before it (#457)", async (open) => {
+  // The regression hunt's scene: the upper row leaves the list, the lower one slides into its place, and a click at the
+  // same point went to the lower one, in another task.
+  const page = await open(twoFinished());
+  await expect.poll(() => listed(page)).toEqual(["Review release PR", "Login bug"]);
+  await settle(page);
+  const [x, y] = centre(await waitRow(page, "Review release PR").getByRole("button", { name: "Yes, go ahead", exact: true }).boundingBox());
+  await emitAgents(page, leaves("codex-r"));
+  await expect.poll(() => listed(page)).toEqual(["Login bug"]);
+  const lower = waitRow(page, "Login bug");
+  await page.mouse.click(x, y);
+  await expect.poll(() => lower.locator(".wait-reply-status").textContent()).toMatch(/list just changed\. nothing was sent/i);
+  expect(await replyCalls(page)).toHaveLength(0);
+
+  // Pressed on the upper row; it left and the lower one slid in before the release. A browser that sends that click to
+  // the button now under the pointer (the press began on a row that is gone) still sends nothing.
+  await emitAgents(page, `(a) => a.name === "codex-r" ? { ...a, status: "needs_reply", status_since: 10, wait_id: "wait-A2", turn_done: true } : a`);
+  await expect.poll(() => listed(page)).toEqual(["Review release PR", "Login bug"]);
+  await settle(page);
+  await page.mouse.move(x, y);
+  await page.mouse.down();
+  await emitAgents(page, leaves("codex-r"));
+  await expect.poll(() => listed(page)).toEqual(["Login bug"]);
+  await lower.locator(".wait-reply-status").evaluate((s) => { s.textContent = ""; });
+  await page.evaluate(`document.elementFromPoint(${x}, ${y}).dispatchEvent(new MouseEvent("click", { bubbles: true, cancelable: true, detail: 1, clientX: ${x}, clientY: ${y} }))`);
+  await page.mouse.up();
+  await expect.poll(() => lower.locator(".wait-reply-status").textContent()).toMatch(/list just changed\. nothing was sent/i);
+  expect(await replyCalls(page)).toHaveLength(0);
+
+  // Once the list has been still for a moment, a press on the row there answers that row.
+  await settle(page);
+  await page.mouse.click(x, y);
+  await expect.poll(() => replyCalls(page)).toHaveLength(1);
+  expect((await replyCalls(page))[0]).toMatchObject({ name: "claude-s", waitId: "wait-S", text: "Yes, go ahead" });
+});
+
+scene("a question tool's picker answered with a number or Space closes the Answer drawer; arrows and an erased draft do not (#457)", async (open) => {
+  for (const step of ["1", " ", "arrows", "draft"]) {
+    const asking = state();
+    // Claude's AskUserQuestion (or Codex's question tool): a picker, answered with an option's number or Space.
+    asking.agents = asking.agents.map((a) => a.name === "codex-r" ? { ...a, status: "needs_reply", mark: "new", wait_id: "q-1", wait_kind: "question_tool", waiting_for: null, last_message: "Which branch?" }
+      : a.name === "kimi-r" ? { ...a, mark: "parked" } : a);
+    const page = await open(asking);
+    await chip(page, "Smoke tests").waitFor();
+    await page.locator(".team-ask-answer").click();
+    await inDrawer(page, "Review release PR");
+    if (step === "arrows") {
+      await expect.poll(() => page.evaluate("!!document.activeElement?.closest('.agent-drawer .xterm')"), { timeout: 5000 }).toBe(true);
+      const writes = () => page.evaluate("(window.__calls.pty_write ?? []).filter((w) => w.id === 2).map((w) => w.data).join('')");
+      await page.keyboard.press("ArrowDown");
+      await page.keyboard.press("ArrowUp");
+      await expect.poll(writes).toMatch(/\x1b(\[|O)B.*\x1b(\[|O)A/s);
+    } else if (step === "draft") {
+      await typeInDrawer(page, "main");
+      for (let i = 0; i < 4; i++) await page.keyboard.press("Backspace");
+    } else {
+      await typeInDrawer(page, step);
+    }
+    await page.waitForTimeout(200);
+    await emitAgents(page, `(a) => a.name === "codex-r" ? { ...a, status: "running", status_since: Math.floor(Date.now() / 1000), wait_id: undefined, wait_kind: "none", last_message: null } : a`);
+    if (step === "1" || step === " ") {
+      await expect.poll(() => drawerShows(page), { timeout: 8000, message: JSON.stringify(step) }).toBe(null);
+    } else {
+      await page.waitForTimeout(3000);
+      expect(await drawerShows(page), step).toBe("Review release PR");
+    }
+    await page.close();
+  }
+});
+
+// THE DECISION-QUEUE SCENE (#457). Future pull requests that touch Waiting for you, the one-tap answers (waitreply.ts,
+// askreply.ts, onetap.ts) or the Answer drawer (drawer.ts) must keep this scene green: it runs the whole flow with fake
+// agents. A question with buttons is open in the Answer drawer; reports arrive, one to the lead (it works in the
+// background) and one to the conversation whose finished turn the pointer rests on, which leaves the list and lets
+// the next row, in another task, slide under the pointer; a click there sends nothing; nothing on screen moves; an
+// option button answers the drawer's question, and the drawer closes once it goes to work; the task and the window
+// under the drawer stay.
+scene("decision queue end to end: reports, a list change under the pointer and a button answer in the Answer drawer (#457)", async (open) => {
+  const sample = askState({ status_since: 10, waiting_for: "Which release should I build?" });
+  // Another task with two finished turns that end on a question, listed under the drawer's: the older first, the other
+  // right under it.
+  const finished = (name, title, since, wait, said) => ({ ...agentView(name, title, "needs_reply"), status_since: since, turn_done: true,
+    wait_kind: "turn_done", wait_id: wait, session_id: "session-" + wait, pane_id: "%" + since, last_message: said });
+  sample.agents.push(finished("codex-s", "Session refactor", 15, "wait-T", "Merge the refactor?"), finished("claude-s", "Login bug", 20, "wait-S", "Fix the logout too?"));
+  sample.file.tasks.push({ ...solo, agents: ["claude-s", "codex-s"] });
+  const page = await open(sample);
+  // Tall enough that the sidebar does not scroll: the row under the pointer is the one that slid into its place.
+  await page.setViewportSize({ width: 1200, height: 1000 });
+  const active = () => page.evaluate(`import("/src/store.ts").then((m) => m.getActiveAgent())`);
+  const current = () => page.evaluate(`import("/src/store.ts").then((m) => m.getCurrentId())`);
+  const inDrawerTerminal = () => page.evaluate("!!document.activeElement?.closest('.agent-drawer .xterm')");
+  await expect.poll(() => listed(page)).toEqual(["Review release PR", "Session refactor", "Login bug"]);
+
+  // The question with buttons, open in the Answer drawer; the keyboard is in its terminal.
+  await page.locator(".team-ask-answer").click();
+  await inDrawer(page, "Review release PR");
+  const top = page.locator(".agent-drawer-top .ask-reply");
+  await expect.poll(() => top.locator(".ask-option").allTextContents()).toEqual(asked.options);
+  await expect.poll(inDrawerTerminal).toBe(true);
+  // Opened, its question is seen: listed after the ones not looked at yet (#422).
+  await expect.poll(() => listed(page)).toEqual(["Session refactor", "Login bug", "Review release PR"]);
+  const task = await current();
+  const looked = await active();
+
+  // A report reaches the lead: it works in the background.
+  await emitAgents(page, `(a) => a.name === "claude-r" ? { ...a, status: "running", status_since: 2000, last_message: null } : a`);
+  // The pointer rests on Yes, go ahead in the next row when a report reaches that conversation: its turn starts and its
+  // row leaves the list; the one under it slides into its place.
+  await settle(page);
+  const [x, y] = centre(await waitRow(page, "Session refactor").getByRole("button", { name: "Yes, go ahead", exact: true }).boundingBox());
+  await page.mouse.move(x, y);
+  await emitAgents(page, `(a) => a.name === "codex-s" ? { ...a, status: "running", status_since: 2001, wait_id: undefined, turn_done: false } : a`);
+  await expect.poll(() => listed(page)).toEqual(["Login bug", "Review release PR"]);
+  // Nothing moved: the drawer, its question, the task, the conversation looked at, the keyboard.
+  expect(await drawerShows(page)).toBe("Review release PR");
+  expect(await top.locator(".ask-option").allTextContents()).toEqual(asked.options);
+  expect(await current()).toBe(task);
+  expect(await active()).toBe(looked);
+  expect(await inDrawerTerminal()).toBe(true);
+  // The click meant for the row that left lands on the one that slid in: nothing is sent, and that row says so.
+  expect(await page.evaluate(`document.elementFromPoint(${x}, ${y})?.closest(".wait-row")?.querySelector(".wait-task")?.textContent`)).toBe("Login bug");
+  expect(await page.evaluate(`document.elementFromPoint(${x}, ${y})?.textContent`)).toBe("Yes, go ahead");
+  await page.mouse.click(x, y);
+  await expect.poll(() => waitRow(page, "Login bug").locator(".wait-reply-status").textContent()).toMatch(/list just changed\. nothing was sent/i);
+  expect(await replyCalls(page)).toHaveLength(0);
+  expect(await drawerShows(page)).toBe("Review release PR");
+  expect(await current()).toBe(task);
+
+  // An option button answers the drawer's question, exactly that question and wait.
+  await top.getByRole("button", { name: "Stable", exact: true }).click();
+  await expect.poll(() => answerCalls(page)).toHaveLength(1);
+  expect((await answerCalls(page))[0]).toEqual({ name: "codex-r", askId: "ask-you-7", sessionId: "session-A", paneId: "%2", waitId: "wait-A", text: "Stable" });
+  await emitAgents(page, working);
+  await expect.poll(() => drawerShows(page), { timeout: 8000 }).toBe(null);
+  // The task and the lead's window stay; the other task's turn is still waiting, unanswered.
+  expect(await current()).toBe(task);
+  expect(await active()).toBe("claude-r");
+  await frontIs(page, "Release plan");
+  expect(await listed(page)).toEqual(["Login bug"]);
+  expect(await replyCalls(page)).toHaveLength(0);
 });

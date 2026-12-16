@@ -10,7 +10,7 @@ import { decodeOsc52, osc52Allowed } from "./clipboard";
 import { catchDroppedInput } from "./imeinput";
 import { wrapComposition } from "./composition";
 import { inPlaceText, saveDroppedFiles } from "./drops";
-import { answerKind } from "./personinput";
+import { answerKind, picksOption } from "./personinput";
 import { mouseReport } from "./mousereport";
 import { pageNotches, ScrollStrip, wheelNotches, wheelReport } from "./scrollstrip";
 import { type Cell, CodexFileLinkLabelCache, fileUris, glueRows, linkColumns, linkChoices, needsCodexFileLinkLabels, opensOutsideShifu, parseLinkTarget, pathCandidates, shellEscape, underlinedFileLinks } from "./links";
@@ -121,6 +121,8 @@ export class TerminalPanel implements IContentRenderer {
   private personSentAt = -Infinity;
   /** When the person last sent a message from here (Enter): what answers a question asked in text. */
   private personSubmittedAt = -Infinity;
+  /** When the person last chose an option in a question tool's picker from here: a number, Space or Enter. */
+  private personPickedAt = -Infinity;
   /** When the person last pressed a key, clicked, pasted or committed input-method text in this terminal. */
   private domInputAt = -Infinity;
   /** Dockview's view of whether this panel is on screen (an inactive tab is not), read by the OSC 52 gate. */
@@ -597,6 +599,7 @@ export class TerminalPanel implements IContentRenderer {
       if (!wrote || kind === "none") return;
       this.personSentAt = Date.now();
       if (kind === "submit") this.personSubmittedAt = this.personSentAt;
+      if (kind === "submit" || picksOption(data)) this.personPickedAt = this.personSentAt;
     });
     if (mouse) {
       if (mouse === "wheel") {
@@ -749,6 +752,12 @@ export class TerminalPanel implements IContentRenderer {
    *  asked in text. Typing a draft and erasing it, or going back to the latest output, is not that. */
   get lastSubmittedByPerson(): number {
     return this.personSubmittedAt;
+  }
+
+  /** When the person last chose an option from here (a number, Space or Enter), `-Infinity` if never: what answers a
+   *  question asked with a question tool's picker (#457). */
+  get lastPickedByPerson(): number {
+    return this.personPickedAt;
   }
 
   focus(): void {

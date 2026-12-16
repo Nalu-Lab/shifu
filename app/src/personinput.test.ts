@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { PERSON_INPUT_MS, answerKind, sentByPerson } from "./personinput";
+import { PERSON_INPUT_MS, answerKind, picksOption, sentByPerson } from "./personinput";
 
 describe("sentByPerson (#393)", () => {
   it("counts keys, text, Enter and a click the program takes, right after the person's own input", () => {
@@ -42,5 +42,16 @@ describe("answerKind (#393)", () => {
   it("what the terminal sends by itself, or input with no key or click just before, answers nothing", () => {
     expect(answerKind("\x1b[?1;2c", 5)).toBe("none");
     expect(answerKind("yes\r", PERSON_INPUT_MS + 1)).toBe("none");
+  });
+});
+
+describe("picksOption (#457)", () => {
+  it("an option's number or Space chooses in a question tool's picker", () => {
+    for (const data of ["1", "4", "9", " "]) expect(picksOption(data), JSON.stringify(data)).toBe(true);
+  });
+  it("arrows, letters typed into its free-text field, Backspace, Esc and longer text choose nothing", () => {
+    for (const data of ["\x1b[A", "\x1b[B", "0", "a", "12", "\x7f", "\x1b", "main", "1 ", ""]) {
+      expect(picksOption(data), JSON.stringify(data)).toBe(false);
+    }
   });
 });

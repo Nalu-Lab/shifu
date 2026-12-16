@@ -28,6 +28,13 @@ export function answerKind(data: string, msSinceDomInput: number): "none" | "act
   return outside.includes("\r") ? "submit" : "act";
 }
 
+/** A key a question tool's picker (Claude's AskUserQuestion, Codex's question tool) takes as the choice (#457): an
+ *  option's number, or Space. Enter, which takes the highlighted option, is a "submit". Arrows only move through the
+ *  options, and other keys go to its free-text field, a draft until Enter. */
+export function picksOption(data: string): boolean {
+  return /^[1-9 ]$/.test(data);
+}
+
 export function sentByPerson(data: string, msSinceDomInput: number): boolean {
   if (!data || msSinceDomInput > PERSON_INPUT_MS || msSinceDomInput < 0) return false;
   if (AUTOMATIC.test(data)) return false;
