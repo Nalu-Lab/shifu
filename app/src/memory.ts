@@ -144,8 +144,10 @@ export function toSleep(r: Resources, find: Named, visible: ReadonlySet<string>,
   return idleToClose(r, find, visible, nowSecs).filter((a) => {
     const agent = find(a.name);
     // A wait that came back from "Not now" has been waiting since it came back.
-    const since = Math.max(agent?.status_since ?? 0, agent?.snoozed_until ?? 0);
-    return !!agent && nowSecs - since >= afterHours * 3600 && refused.get(a.name) !== (agent.rev ?? 0);
+    if (!agent) return false;
+    // A record with no time of its own (NaN here) is never taken, as before.
+    const since = Math.max(agent.status_since, agent.snoozed_until ?? -Infinity);
+    return nowSecs - since >= afterHours * 3600 && refused.get(a.name) !== (agent.rev ?? 0);
   });
 }
 
