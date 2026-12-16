@@ -9,7 +9,7 @@ describe("sentByPerson (#393)", () => {
   });
   it("does not count what the terminal answers by itself, even right after a key", () => {
     for (const data of ["\x1b[?1;2c", "\x1b[>0;276;0c", "\x1b[12;40R", "\x1b[0n", "\x1b[I", "\x1b[O", "\x1b]11;rgb:0000/0000/0000\x07",
-      "\x1b]10;rgb:ffff/ffff/ffff\x1b\\", "\x1bP1+r544e\x1b\\", "\x1b[?1;2c\x1b[>0;276;0c"]) {
+      "\x1b]10;rgb:ffff/ffff/ffff\x1b\\", "\x1bP1+r544e\x1b\\", "\x1b[?2026;2$y", "\x1b[4;2$y", "\x1b[?1;2c\x1b[>0;276;0c"]) {
       expect(sentByPerson(data, 5), JSON.stringify(data)).toBe(false);
     }
   });

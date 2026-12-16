@@ -391,7 +391,7 @@ scene("what another conversation waits for shows in the lead's window; Answer op
   await expect.poll(() => asks.isHidden()).toBe(true);
   await shot(page, "8-answering");
   // Approved from the drawer: it goes back to work, and the drawer closes by itself.
-  await page.keyboard.type("y");
+  await typeInDrawer(page, "y");
   await page.evaluate(`window.__state.agents = window.__state.agents.map((a) => a.name === "codex-r" ? { ...a, status: "running", waiting_for: null } : a); import("/node_modules/@tauri-apps/api/event.js").then(({ emit }) => emit("agents", { seq: 1000, agents: window.__state.agents }))`);
   await expect.poll(() => drawerShows(page), { timeout: 8000 }).toBe(null);
   // A conversation with a tab of its own opens there; another task closes the drawer.
@@ -408,6 +408,15 @@ scene("what another conversation waits for shows in the lead's window; Answer op
 });
 
 const lastKeyTo = (page) => page.evaluate("(window.__calls.pty_write ?? []).at(-1)?.id ?? null");
+/** Types into the drawer's terminal once it has the keyboard (it takes it on the next animation frame after opening),
+ *  and waits for the keys to reach the program. */
+const typeInDrawer = async (page, text) => {
+  await expect.poll(() => page.evaluate("!!document.activeElement?.closest('.agent-drawer .term-panel, .agent-drawer .xterm')"), { timeout: 5000 }).toBe(true);
+  const sent = () => page.evaluate("(window.__calls.pty_write ?? []).length");
+  const before = await sent();
+  await page.keyboard.type(text);
+  await expect.poll(sent, { timeout: 5000 }).toBeGreaterThan(before);
+};
 const emitAgents = (page, change) => page.evaluate(`window.__state.agents = window.__state.agents.map(${change}); import("/node_modules/@tauri-apps/api/event.js").then(({ emit }) => emit("agents", { seq: Date.now(), agents: window.__state.agents }))`);
 
 scene("choosing a tab over an open drawer closes it and types into that tab; closing the drawer gives the keyboard back", async (open) => {
@@ -487,7 +496,7 @@ scene("Answer on a question keeps the drawer open until the conversation goes ba
   await page.waitForTimeout(4000);
   expect(await drawerShows(page)).toBe("Review release PR");
   // Answered from the drawer: it goes back to work, and the drawer closes by itself.
-  await page.keyboard.type("yes\r");
+  await typeInDrawer(page, "yes\r");
   await emitAgents(page, `(a) => a.name === "codex-r" ? { ...a, status: "running", status_since: Math.floor(Date.now() / 1000), last_message: null } : a`);
   await expect.poll(() => drawerShows(page), { timeout: 8000 }).toBe(null);
 });
@@ -513,18 +522,18 @@ scene("a message Shifu delivers to the conversation being answered (a report or 
   await page.waitForTimeout(3000);
   expect(await drawerShows(page)).toBe("Review release PR");
   expect(await page.evaluate(`import("/src/store.ts").then((m) => m.getActiveAgent())`)).toBe("codex-r");
-  await page.keyboard.type("y");
+  await typeInDrawer(page, "y");
   await expect.poll(() => lastKeyTo(page)).toBe(2);
   // Typing into it once it is already working does not answer it after the fact, whatever changes next.
   await emitAgents(page, `(a) => a.name === "qwen-r" ? { ...a, status_since: 3000 } : a`);
   await page.waitForTimeout(2500);
   expect(await drawerShows(page)).toBe("Review release PR");
-  await page.keyboard.type("z");
+  await typeInDrawer(page, "z");
   await expect.poll(() => lastKeyTo(page)).toBe(2);
   // The person's own answer, once it asks again, still closes it by itself.
   await emitAgents(page, `(a) => a.name === "codex-r" ? { ...a, status: "needs_reply", status_since: Math.floor(Date.now() / 1000) + 1, last_message: "Publish?" } : a`);
   await page.waitForTimeout(300);
-  await page.keyboard.type("yes\r");
+  await typeInDrawer(page, "yes\r");
   await emitAgents(page, `(a) => a.name === "codex-r" ? { ...a, status: "running", status_since: Math.floor(Date.now() / 1000) + 2, last_message: null } : a`);
   await expect.poll(() => drawerShows(page), { timeout: 8000 }).toBe(null);
 });
@@ -545,7 +554,7 @@ scene("a report reaching the lead runs in the background: the task, the conversa
   await page.waitForTimeout(1500);
   expect(await drawerShows(page)).toBe("Changelog");
   expect(await active()).toBe("kimi-r");
-  await page.keyboard.type("k");
+  await typeInDrawer(page, "k");
   await expect.poll(() => lastKeyTo(page)).toBe(3);
   // In another task when it comes: that task stays on screen.
   await taskEl(page, "t-solo").locator(".row-task").click();
@@ -573,14 +582,14 @@ scene("an approval answered and then a reply within moments: the drawer stays fo
   // On screen past VIEW_SETTLE_MS, so the reply below counts as seen the moment it arrives.
   await page.waitForTimeout(2500);
   // Approved, and before the drawer's close is due a reply comes in.
-  await page.keyboard.type("y");
+  await typeInDrawer(page, "y");
   await emitAgents(page, `(a) => a.name === "codex-r" ? { ...a, status: "running", status_since: Math.floor(Date.now() / 1000), waiting_for: null } : a`);
   await page.waitForTimeout(300);
   await emitAgents(page, `(a) => a.name === "codex-r" ? { ...a, status: "needs_reply", status_since: Math.floor(Date.now() / 1000) + 1, last_message: "Published the dry run. Tag it now?" } : a`);
   // Read, and well past the close delay: still open for the answer.
   await page.waitForTimeout(4500);
   expect(await drawerShows(page)).toBe("Review release PR");
-  await page.keyboard.type("tag it\r");
+  await typeInDrawer(page, "tag it\r");
   await emitAgents(page, `(a) => a.name === "codex-r" ? { ...a, status: "running", status_since: Math.floor(Date.now() / 1000) + 2, last_message: null } : a`);
   await expect.poll(() => drawerShows(page), { timeout: 8000 }).toBe(null);
 });
@@ -607,7 +616,7 @@ scene("choosing the conversation again while its answered drawer is about to clo
   await page.locator(".team-ask-answer").click();
   await inDrawer(page, "Review release PR");
   await page.waitForTimeout(300);
-  await page.keyboard.type("y");
+  await typeInDrawer(page, "y");
   await emitAgents(page, `(a) => a.name === "codex-r" ? { ...a, status: "running", waiting_for: null } : a`);
   await page.waitForTimeout(300);
   await chip(page, "Review release PR").click();
