@@ -1,0 +1,271 @@
+/** Buttons for a `shifu ask --you` question (decision queue step 4, Eddie 2026-12-16): on a Waiting row and above the
+ *  Answer drawer, the question, one button per option (at most four), a free-text "Other" answer, and "Open". A tap
+ *  answers through `shifu reply`'s own path (`answer_ask`, src/ask_you.rs `answer_shown`); nothing new is stored.
+ *  Each press is bound to the question and the wait the row showed when it began: if either changed, or the question
+ *  was answered meanwhile, nothing is sent, the row says so, and the item stays on the list. Only Claude and Codex
+ *  get answers this way (the kinds step 3 delivers to); any other shows the question and "Open". */
+import { invoke } from "@tauri-apps/api/core";
+import type { AgentView } from "./format";
+import { tr } from "./i18n";
+import { getAgents } from "./store";
+import { replyIdentity, validReply } from "./waitreply";
+
+/** Option buttons shown; a question with more is answered in the free-text field or in its terminal. Claude's own
+ *  question tool allows four. */
+export const MAX_OPTIONS = 4;
+
+type Ask = NonNullable<AgentView["ask"]>;
+type Phase = "queued" | "delivering" | "written" | "received" | "unknown" | "cancelled";
+const pending = (phase: string) => ["queued", "delivering", "written"].includes(phase);
+
+/** The question `agent` waits on the person for, when the app should show it: a finished turn, or asleep since. */
+export function shownAsk(agent: AgentView | null | undefined): Ask | null {
+  if (!agent?.ask?.id || typeof agent.ask.question !== "string") return null;
+  return agent.status === "needs_reply" || agent.asleep ? agent.ask : null;
+}
+
+/** The exact question and wait a button answers, or null when this conversation cannot be answered by button: not a
+ *  Claude or Codex turn that finished with an identified wait (the same conditions as a typed Reply), or no question. */
+export function askIdentity(agent: AgentView | null | undefined): string | null {
+  const ask = shownAsk(agent);
+  const wait = agent && replyIdentity(agent);
+  if (!ask || !wait || agent.turn_done !== true) return null;
+  return JSON.stringify([...JSON.parse(wait), ask.id]);
+}
+
+/** The options drawn as buttons, and how many more there are. */
+export function visibleOptions(ask: Ask): { shown: string[]; more: number } {
+  const options = Array.isArray(ask.options) ? ask.options.filter((o) => typeof o === "string" && o.trim()) : [];
+  return { shown: options.slice(0, MAX_OPTIONS), more: Math.max(0, options.length - MAX_OPTIONS) };
+}
+
+/** The wait an answer went to: name, session, pane, wait id, without the question (which leaves once answered); the
+ *  same string `replyIdentity` gives for that wait. */
+const waitOf = (identity: string | null) => identity ? JSON.stringify(JSON.parse(identity).slice(0, 4)) : null;
+
+const changed = () => tr("等待内容已变化，没有发送", "The wait changed. Nothing was sent.");
+const taken = () => tr("这个问题已经回答过了，没有发送", "This question was already answered. Nothing was sent.");
+const message = (phase: Phase) => ({
+  queued: tr("答复已排队", "Answer queued"), delivering: tr("正在发送答复", "Sending answer"),
+  written: tr("已提交，等待确认", "Submitted. Waiting for confirmation."),
+  received: tr("答复已收到", "Answer received"),
+  unknown: tr("无法确认是否送达，请打开对话查看", "Delivery unconfirmed. Open the conversation to check."),
+  cancelled: tr("答复没送进去，可以再答一次", "The answer did not go in. It can be answered again."),
+}[phase] ?? tr("无法确认是否送达，请打开对话查看", "Delivery unconfirmed. Open the conversation to check."));
+
+export class AskReply {
+  readonly element = document.createElement("div");
+  private readonly question = document.createElement("div");
+  private readonly options = document.createElement("div");
+  private readonly form = document.createElement("form");
+  private readonly input = document.createElement("input");
+  private readonly send = document.createElement("button");
+  private readonly open = document.createElement("button");
+  private readonly feedback = document.createElement("div");
+  private agent: AgentView | null = null;
+  private identity: string | null = null;
+  /** The options drawn now, so a poll that changes nothing rebuilds nothing (and a press is never cut short). */
+  private drawn = "";
+  /** The identity shown when a pointer went down on a button; null for a click without one (the keyboard). */
+  private pressed: string | null = null;
+  /** The identity the free-text answer was typed for. */
+  private draftFor: string | null = null;
+  /** The wait an answer went to (or was found already answered on): the panel stays, with what happened, until that
+   *  wait ends, though the question leaves the list once answered. */
+  private settled: string | null = null;
+  /** A press found its wait gone: said on the row even after it shows the next wait. */
+  private stale = "";
+
+  /** `withQuestion`: show the question's text (a Waiting row already shows it as its line). `onOpen`: open the
+   *  conversation's terminal. */
+  constructor(private readonly onOpen: () => void, withQuestion = true) {
+    this.element.className = "ask-reply";
+    this.element.hidden = true;
+    this.question.className = "ask-question";
+    this.options.className = "ask-options";
+    this.form.className = "ask-other";
+    this.input.type = "text";
+    this.input.placeholder = tr("其他答复…", "Other…");
+    this.input.setAttribute("aria-label", tr("其他答复", "Other answer"));
+    this.send.type = "submit";
+    this.send.textContent = tr("发送", "Send");
+    this.send.disabled = true;
+    this.form.append(this.input, this.send);
+    this.open.type = "button";
+    this.open.className = "ask-open";
+    this.open.textContent = tr("打开", "Open");
+    this.feedback.className = "ask-status";
+    this.feedback.setAttribute("role", "status");
+    this.question.hidden = !withQuestion;
+    this.element.append(this.question, this.options, this.form, this.open, this.feedback);
+    this.element.addEventListener("click", (e) => e.stopPropagation());
+    this.element.addEventListener("keydown", (e) => e.stopPropagation());
+    this.open.addEventListener("click", () => this.onOpen());
+    this.input.addEventListener("input", () => {
+      if (this.input.value.trim()) this.draftFor ??= this.identity;
+      else this.draftFor = null;
+      this.send.disabled = !!this.settled || !validReply(this.input.value);
+      this.feedback.textContent = !this.input.value.trim() || validReply(this.input.value) ? this.stale
+        : tr("请输入一行，不超过 200 字", "Enter one line of up to 200 characters.");
+    });
+    this.bindPress(this.send);
+    this.input.addEventListener("keydown", (e) => {
+      if (e.key === "Enter" && e.isComposing) e.preventDefault();
+      else if (e.key === "Enter") this.pressed = this.identity;
+    });
+    this.form.addEventListener("submit", (e) => {
+      e.preventDefault();
+      const pressed = this.pressed ?? this.draftFor;
+      this.pressed = null;
+      if (this.send.disabled || !validReply(this.input.value)) return;
+      // Typed for one question and wait, sent on another: nothing goes.
+      if (this.draftFor !== null && this.draftFor !== this.identity) return this.refuse();
+      this.answer(this.input.value.trim(), pressed, true);
+    });
+  }
+
+  /** Whether the panel stands in for the plain Reply on this row (the question can be answered here). */
+  get answering(): boolean {
+    return !this.element.hidden && (this.identity !== null || this.settled !== null);
+  }
+
+  update(agent: AgentView | null | undefined): void {
+    agent = agent ? getAgents().find((a) => a.name === agent!.name) ?? agent : null;
+    this.agent = agent ?? null;
+    const ask = shownAsk(agent);
+    const identity = askIdentity(agent);
+    // After an answer the question leaves; its wait keeps the panel until it ends.
+    if (this.settled && (!agent || replyIdentity(agent) !== this.settled)) {
+      this.settled = null;
+      if (!identity) this.feedback.textContent = "";
+    }
+    if (identity !== this.identity) {
+      this.identity = identity;
+      this.input.value = "";
+      this.draftFor = null;
+      if (!this.settled) this.feedback.textContent = this.stale;
+    }
+    this.element.hidden = !ask && !this.settled;
+    if (!ask) {
+      // Nothing asked any more: a refusal said earlier is not carried to the next question.
+      if (!this.settled) this.stale = "";
+      this.paintControls(false);
+      return;
+    }
+    const { shown, more } = visibleOptions(ask);
+    const all = Array.isArray(ask.options) ? ask.options : [];
+    this.question.textContent = ask.question;
+    this.question.title = [ask.question, ...(all.length ? [all.join(" / ")] : [])].join("\n");
+    const key = JSON.stringify([identity !== null, shown, more]);
+    if (key !== this.drawn) {
+      this.drawn = key;
+      this.options.replaceChildren(...shown.map((label) => this.optionButton(label)));
+      if (more) {
+        const rest = document.createElement("span");
+        rest.className = "ask-more";
+        rest.textContent = tr(`另 ${more} 项`, `+${more} more`);
+        rest.title = all.slice(MAX_OPTIONS).join("\n");
+        this.options.append(rest);
+      }
+    }
+    this.paintControls(identity !== null);
+  }
+
+  private paintControls(answerable: boolean): void {
+    this.element.classList.toggle("ask-reply-readonly", !answerable && !this.settled);
+    this.options.hidden = !answerable && !this.settled;
+    this.form.hidden = !answerable && !this.settled;
+    const off = !!this.settled || !answerable;
+    this.options.querySelectorAll("button").forEach((b) => { b.disabled = off; });
+    this.input.disabled = off;
+    this.send.disabled = off || !validReply(this.input.value);
+  }
+
+  private optionButton(label: string): HTMLButtonElement {
+    const b = document.createElement("button");
+    b.type = "button";
+    b.className = "ask-option";
+    b.textContent = label;
+    // Long labels are cut on screen; the whole of it is a hover away.
+    b.title = label;
+    this.bindPress(b);
+    b.addEventListener("click", () => {
+      const pressed = this.pressed;
+      this.pressed = null;
+      this.answer(label, pressed, false);
+    });
+    return b;
+  }
+
+  /** The question and wait shown when a press began: a new one that replaces them before the click gets nothing. */
+  private bindPress(b: HTMLButtonElement): void {
+    b.addEventListener("pointerdown", () => {
+      this.pressed = this.identity;
+      document.addEventListener("pointerup", () => setTimeout(() => { this.pressed = null; }), { once: true });
+    });
+  }
+
+  private refuse(text = changed()): void {
+    this.stale = text;
+    this.feedback.textContent = text;
+  }
+
+  /** Sends `text` as the answer to the question shown when the press began (`pressed`; null from the keyboard). */
+  private answer(text: string, pressed: string | null, typed: boolean): void {
+    const identity = this.identity;
+    const agent = this.agent;
+    if (this.settled || !identity || !agent?.ask || !validReply(text)) return;
+    if (pressed !== null && pressed !== identity) return this.refuse();
+    // The list may have heard of a newer wait since this panel was drawn.
+    if (!this.element.isConnected || !getAgents().some((a) => askIdentity(a) === identity)) return this.refuse();
+    const wait = waitOf(identity);
+    // Taken at once: a second press (or the question leaving the list once claimed) cannot send another.
+    this.settled = wait;
+    this.stale = "";
+    this.feedback.textContent = tr("正在提交答复", "Submitting answer");
+    this.paintControls(true);
+    void invoke<{ phase: Phase; input: string }>("answer_ask", {
+      name: agent.name, askId: agent.ask.id, sessionId: agent.session_id, paneId: agent.pane_id, waitId: agent.wait_id, text,
+    }).then(({ phase, input }) => {
+      if (typed && identity === this.identity) { this.input.value = ""; this.draftFor = null; }
+      this.settle(wait, phase);
+      if (pending(phase)) void this.poll(agent.name, input, wait);
+    }).catch((error: unknown) => {
+      const reason = String(error);
+      if (reason.includes("already_answered")) {
+        this.stale = taken();
+        this.feedback.textContent = this.stale;
+      } else {
+        if (this.settled === wait) this.settled = null;
+        if (reason.includes("stale_wait")) this.refuse();
+        else this.feedback.textContent = reason.includes("invalid_reply")
+          ? tr("答复未提交，请输入一行，不超过 200 字", "Answer not submitted. Enter one line of up to 200 characters.")
+          : tr(`答复没有送出：${reason}`, `The answer was not sent: ${reason}`);
+      }
+      this.update(this.agent);
+    });
+  }
+
+  /** What became of an answer the backend took. The panel stays on its wait with it; a cancelled one frees the
+   *  question to be answered again. */
+  private settle(wait: string | null, phase: Phase): void {
+    const here = wait !== null && (wait === this.settled || wait === waitOf(this.identity));
+    if (phase === "cancelled" && this.settled === wait) this.settled = null;
+    if (here) this.feedback.textContent = message(phase);
+    this.update(this.agent);
+  }
+
+  private async poll(name: string, input: string, wait: string | null): Promise<void> {
+    for (;;) {
+      let phase: Phase;
+      try {
+        phase = await invoke<Phase>("ask_answer_status", { name, input });
+      } catch {
+        phase = "unknown";
+      }
+      this.settle(wait, phase);
+      if (!pending(phase) || !this.element.isConnected) return;
+      await new Promise((resolve) => setTimeout(resolve, phase === "queued" ? 10000 : 2000));
+    }
+  }
+}

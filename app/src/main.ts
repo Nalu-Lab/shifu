@@ -150,6 +150,7 @@ import type { DockviewGroupPanel } from "dockview";
 import { TeamBar } from "./teambar";
 import { ComputerWatch, STOP_NOTICE } from "./computerwatch";
 import { AgentDrawer } from "./drawer";
+import { AskReply } from "./askreply";
 import { pauseAnimationsWhileAway, whileShown } from "./visibility";
 import { reportHidden } from "./backendhidden";
 import { SinceLooked } from "./since";
@@ -1084,6 +1085,7 @@ async function main() {
     openAsTab: (name) => workspace.open(name),
     opened: openedByUser,
     changed: () => {
+      renderDrawerAsk();
       inDrawerNow = drawer.showing;
       looking(drawer.showing ?? workspace.activeAgent());
       reportSleepProtection();
@@ -1095,6 +1097,10 @@ async function main() {
       if (!drawer.showing && (at === null || at === document.body || drawer.element.contains(at))) workspace.focusActive();
     }),
   });
+  // Above the drawer's terminal: the `shifu ask --you` question it waits on, with its buttons (decision queue step 4).
+  const drawerAsk = new AskReply(() => { if (drawer.showing) drawer.show(drawer.showing); });
+  drawer.top.append(drawerAsk.element);
+  const renderDrawerAsk = () => drawerAsk.update(drawer.showing ? findAgent(drawer.showing) : null);
   /** The keyboard to `name`'s tab once it is laid out in front, unless something newer took the front meanwhile. */
   function focusSoon(name: string): void {
     requestAnimationFrame(() => {
@@ -1138,6 +1144,7 @@ async function main() {
   }
   subscribe(() => teamBar.render());
   subscribe(() => drawer.render());
+  subscribe(renderDrawerAsk);
   subscribe(() => watch.render());
   void watch.start().catch(reportError);
   workspace.watchOnScreen(() => {

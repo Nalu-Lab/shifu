@@ -187,6 +187,41 @@ pub fn queue_reply(home: &Path, record: &Agent, session_id: &str, pane_id: &str,
     shifu::inbox::enqueue_reply(home, record, &id, text, target).map(|input| input.phase)
 }
 
+/// What a button answer to a `shifu ask --you` question came to: its phase, and the inbox message that carries it
+/// (`ask_answer_status` follows it).
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct AskAnswer {
+    pub phase: shifu::inbox::Phase,
+    pub input: String,
+}
+
+/// Answers question `ask_id` from a button or the free-text field (decision queue step 4), through `shifu reply`'s
+/// path, bound to the wait the row showed when the press began. One literal line, as a typed reply.
+pub fn answer_ask(home: &Path, record: &Agent, ask_id: &str, session_id: &str, pane_id: &str, wait_id: &str,
+                  text: &str) -> Result<AskAnswer, String> {
+    if !ask_id.starts_with(shifu::ask_you::PREFIX) || text.trim().is_empty() || text.chars().count() > 200
+        || text.chars().any(|c| c.is_control() || matches!(c, '\u{2028}' | '\u{2029}'))
+    {
+        return Err("invalid_reply".into());
+    }
+    // As for a typed reply: a Codex question tool may only be visible in the transcript.
+    let codex_log = if record.kind == agent::Kind::Codex && record.session_id.as_deref() == Some(session_id)
+        && record.wait_shown(record.status).1.as_deref() == Some(wait_id) {
+        crate::search::SearchCache::reply_log(session_id)
+    } else { None };
+    let shown = shifu::ask_you::ShownWait { session_id, pane: pane_id, wait_id };
+    shifu::ask_you::answer_shown(home, ask_id, text.trim(), record, shown, codex_log)
+        .map(|input| AskAnswer { phase: input.phase, input: input.id })
+}
+
+/// Where a button answer's message stands; only an answer's own message (`answer-<ask id>-...`) is read.
+pub fn ask_answer_status(home: &Path, name: &str, input: &str) -> Result<shifu::inbox::Phase, String> {
+    if !input.strip_prefix("answer-").is_some_and(|rest| rest.starts_with(shifu::ask_you::PREFIX)) {
+        return Err("invalid_reply".into());
+    }
+    shifu::inbox::reply_status(home, name, input)
+}
+
 #[derive(Default)]
 struct Lookup {
     at: Option<Instant>,
@@ -757,6 +792,26 @@ mod tests {
         views[0].ask = Some(shifu::ask_you::Pending { id: "ask-you-1".into(), question: "Merge?".into(), options: vec!["Yes".into()] });
         assert_eq!(serde_json::to_value(&views[0]).unwrap()["ask"],
             serde_json::json!({"id": "ask-you-1", "question": "Merge?", "options": ["Yes"]}));
+    }
+
+    #[test]
+    fn a_button_answer_is_one_line_to_a_question_id_and_only_its_own_message_is_read() {
+        let home = std::env::temp_dir().join(format!("dq4-view-answer-{}-{}", std::process::id(), agent::now_secs()));
+        std::fs::create_dir(&home).unwrap();
+        let mut record = agent("waiting", Status::NeedsReply, Some("%1"));
+        record.session_id = Some("s".into());
+        record.wait = record.wait.begin(shifu::status::WaitKind::TurnQuestion, "Stop", "a".into(), None);
+        let wait = record.wait.current.as_ref().unwrap().id.clone();
+        let answer = |ask: &str, text: &str| answer_ask(&home, &record, ask, "s", "%1", &wait, text);
+        for (ask, text) in [("ask-you-1", "a\nb"), ("ask-you-1", " "), ("ask-you-1", &*"好".repeat(201)), ("ask-1", "Yes"), ("reply-1", "Yes")] {
+            assert_eq!(answer(ask, text).unwrap_err(), "invalid_reply", "{ask} {text:?}");
+        }
+        // A question this conversation does not wait on: nothing is claimed, nothing queued.
+        assert_eq!(answer("ask-you-1", "Yes").unwrap_err(), "stale_wait");
+        assert!(shifu::inbox::recent(&home, "waiting").unwrap_or_default().is_empty());
+        assert_eq!(ask_answer_status(&home, "waiting", "reply-r1").unwrap_err(), "invalid_reply");
+        assert_eq!(ask_answer_status(&home, "waiting", "answer-ask-1-2").unwrap_err(), "invalid_reply");
+        std::fs::remove_dir_all(&home).unwrap();
     }
 
     #[test]

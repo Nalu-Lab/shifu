@@ -71,6 +71,15 @@ async function start(browser, server, state) {
           if (state.replyStatus !== "cancelled") (state.replies ??= {})[args.waitId] = args;
           return state.replyStatus ?? "queued";
         }
+        // A shifu ask --you answer (step 4): bound to the question and the wait the press began on; first answer wins.
+        case "answer_ask": {
+          const agent = state.agents.find((a) => a.name === args.name);
+          if ((state.answers ??= {})[args.askId]) throw "already_answered";
+          if (!agent || agent.ask?.id !== args.askId || agent.wait_id !== args.waitId || agent.session_id !== args.sessionId || agent.pane_id !== args.paneId) throw "stale_wait";
+          state.answers[args.askId] = args;
+          return { phase: "queued", input: "answer-" + args.askId + "-1" };
+        }
+        case "ask_answer_status": return "queued";
         case "wait_reply_status": {
           if (state.replyStatus === "cancelled") state.replies = {};
           return state.replyStatus ?? "queued";
@@ -1013,4 +1022,101 @@ scene("no one-tap answers for Antigravity, approvals, question tools, interrupte
   await emitAgents(page, `(a) => a.name === "codex-r" ? { ...a, turn_done: false } : a`);
   await expect.poll(() => quickShown(page)).toBe(0);
   expect(await replyCalls(page)).toHaveLength(0);
+});
+
+// Decision queue step 4 (Eddie, 2026-12-16): a turn that ended on a `shifu ask --you` question shows it with one button
+// per option, a free-text answer and Open, on its Waiting row and above the Answer drawer.
+const asked = { id: "ask-you-7", question: "Which release should I build?", options: ["Stable", "Beta", "Both, stable first and the beta a day after it for the testers who asked"] };
+const askState = (overrides = {}) => guardedState({ turn_done: true, wait_kind: "turn_done", ask: asked, ...overrides });
+const answerCalls = (page) => page.evaluate("window.__calls.answer_ask ?? []");
+const answers = (page) => page.evaluate("Object.keys(window.__state.answers ?? {})");
+
+scene("a shifu ask --you question is answered in one tap from its Waiting row", async (open) => {
+  const page = await open(askState());
+  const row = waitRow(page, "Review release PR");
+  const panel = row.locator(".ask-reply");
+  await expect.poll(() => panel.isVisible()).toBe(true);
+  // The row's line is the question; the plain Reply and the step-2 answers give way to its own buttons.
+  expect(await row.locator(".wait-what").textContent()).toBe("Which release should I build?");
+  expect(await row.locator(".wait-reply").isVisible()).toBe(false);
+  expect(await panel.locator(".ask-option").allTextContents()).toEqual(asked.options);
+  // A long label is cut on screen, whole in its tooltip.
+  const long = panel.locator(".ask-option").nth(2);
+  expect(await long.getAttribute("title")).toBe(asked.options[2]);
+  expect(await long.evaluate((b) => b.scrollWidth > b.clientWidth)).toBe(true);
+  expect(await panel.getByRole("textbox", { name: "Other answer" }).isVisible()).toBe(true);
+  expect(await panel.getByRole("button", { name: "Open", exact: true }).isVisible()).toBe(true);
+  await shot(page, "ask-row");
+  await panel.getByRole("button", { name: "Stable", exact: true }).click();
+  await expect.poll(() => answerCalls(page)).toHaveLength(1);
+  expect((await answerCalls(page))[0]).toEqual({ name: "codex-r", askId: "ask-you-7", sessionId: "session-A", paneId: "%2", waitId: "wait-A", text: "Stable" });
+  await expect.poll(() => panel.locator(".ask-status").textContent()).toMatch(/answer queued/i);
+  // Taken: a second tap sends nothing more; nothing went the plain reply way.
+  await panel.getByRole("button", { name: "Beta", exact: true }).click({ force: true });
+  expect(await answerCalls(page)).toHaveLength(1);
+  expect(await replyCalls(page)).toHaveLength(0);
+});
+
+scene("a shifu ask --you question is answered in free text above the Answer drawer", async (open) => {
+  const page = await open(askState({ waiting_for: "Which release should I build?" }));
+  await page.locator(".team-ask-answer").click();
+  await inDrawer(page, "Review release PR");
+  const top = page.locator(".agent-drawer-top .ask-reply");
+  await expect.poll(() => top.isVisible()).toBe(true);
+  expect(await top.locator(".ask-question").textContent()).toBe("Which release should I build?");
+  expect(await top.locator(".ask-option").count()).toBe(3);
+  await shot(page, "ask-drawer");
+  const other = top.getByRole("textbox", { name: "Other answer" });
+  await other.fill("Neither yet: wait for the fix in #12");
+  await other.press("Enter");
+  await expect.poll(() => answerCalls(page)).toHaveLength(1);
+  expect((await answerCalls(page))[0]).toMatchObject({ askId: "ask-you-7", waitId: "wait-A", text: "Neither yet: wait for the fix in #12" });
+  await expect.poll(() => top.locator(".ask-status").textContent()).toMatch(/answer queued/i);
+  // Open, from the drawer, gives the keyboard to its terminal.
+  await top.getByRole("button", { name: "Open", exact: true }).click();
+  expect(await drawerShows(page)).toBe("Review release PR");
+});
+
+scene("a stale or already answered question sends nothing, says so, and stays on the list", async (open) => {
+  const page = await open(askState());
+  const row = waitRow(page, "Review release PR");
+  const panel = row.locator(".ask-reply");
+  await expect.poll(() => panel.isVisible()).toBe(true);
+  // The backend already has the next wait; the window has not heard yet.
+  await page.evaluate(`window.__state.agents = window.__state.agents.map((a) => a.name === "codex-r" ? { ...a, wait_id: "wait-B" } : a)`);
+  await panel.getByRole("button", { name: "Stable", exact: true }).click();
+  await expect.poll(() => panel.locator(".ask-status").textContent()).toMatch(/wait changed\. nothing was sent/i);
+  expect(await answers(page)).toEqual([]);
+  // Once the window hears of wait B the row is still listed, still says the tap was not sent, and answers B.
+  await emitAgents(page, "(a) => a");
+  await expect.poll(() => panel.locator(".ask-status").textContent()).toMatch(/nothing was sent/i);
+  expect((await waitRows(page)).map(([title]) => title)).toContain("Review release PR");
+  // A press that a new wait replaced before its release gets nothing either.
+  const box = await panel.getByRole("button", { name: "Beta", exact: true }).boundingBox();
+  await page.mouse.move(box.x + box.width / 2, box.y + box.height / 2);
+  await page.mouse.down();
+  await emitAgents(page, `(a) => a.name === "codex-r" ? { ...a, wait_id: "wait-C" } : a`);
+  await page.waitForTimeout(300);
+  await page.mouse.up();
+  await expect.poll(() => panel.locator(".ask-status").textContent()).toMatch(/wait changed\. nothing was sent/i);
+  expect(await answers(page)).toEqual([]);
+  // Answered meanwhile somewhere else (shifu reply, or the drawer): nothing sent, said, and the row stays.
+  await page.evaluate(`window.__state.answers = { "ask-you-7": { text: "from the terminal" } }`);
+  await panel.getByRole("button", { name: "Beta", exact: true }).click();
+  await expect.poll(() => panel.locator(".ask-status").textContent()).toMatch(/already answered\. nothing was sent/i);
+  expect(await page.evaluate(`window.__state.answers["ask-you-7"].text`)).toBe("from the terminal");
+  expect((await waitRows(page)).map(([title]) => title)).toContain("Review release PR");
+  await shot(page, "ask-stale");
+});
+
+scene("a question from a kind Shifu cannot answer shows the question and Open only", async (open) => {
+  const page = await open(askState({ kind: "kimi" }));
+  const row = waitRow(page, "Review release PR");
+  const panel = row.locator(".ask-reply");
+  await expect.poll(() => panel.isVisible()).toBe(true);
+  expect(await panel.locator(".ask-option:visible").count()).toBe(0);
+  expect(await panel.getByRole("textbox", { name: "Other answer" }).isVisible()).toBe(false);
+  await panel.getByRole("button", { name: "Open", exact: true }).click();
+  await inDrawer(page, "Review release PR");
+  expect(await answerCalls(page)).toHaveLength(0);
 });

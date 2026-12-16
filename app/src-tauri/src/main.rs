@@ -126,6 +126,21 @@ async fn wait_reply_status(name: String, request_id: String) -> Result<shifu::in
     off_main(move || shifu::inbox::reply_status(&shifu::agent::shifu_home(), &name, &format!("reply-{request_id}"))).await?
 }
 
+/// One tap on an option of a `shifu ask --you` question, or its free-text answer (decision queue step 4).
+#[tauri::command]
+async fn answer_ask(name: String, ask_id: String, session_id: String, pane_id: String, wait_id: String,
+                    text: String) -> Result<agents::AskAnswer, String> {
+    off_main(move || {
+        let record = shifu::agent::load(&name)?.filter(|a| a.name == name).ok_or("stale_wait")?;
+        agents::answer_ask(&shifu::agent::shifu_home(), &record, &ask_id, &session_id, &pane_id, &wait_id, &text)
+    }).await?
+}
+
+#[tauri::command]
+async fn ask_answer_status(name: String, input: String) -> Result<shifu::inbox::Phase, String> {
+    off_main(move || agents::ask_answer_status(&shifu::agent::shifu_home(), &name, &input)).await?
+}
+
 /// Progress page (GOALS.md files and where each agent works). Reads transcripts, so it runs off the main thread.
 #[tauri::command]
 async fn goals_get() -> Result<goals::Goals, String> {
@@ -1158,6 +1173,8 @@ fn main() {
             agents_list,
             reply_to_wait,
             wait_reply_status,
+            answer_ask,
+            ask_answer_status,
             goals_get,
             search_conversations,
             codex_file_link_labels,

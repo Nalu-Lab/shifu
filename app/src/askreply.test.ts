@@ -1,0 +1,228 @@
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+vi.mock("@tauri-apps/api/core", () => ({ invoke: vi.fn() }));
+const live = vi.hoisted(() => ({ agents: [] as import("./format").AgentView[] }));
+vi.mock("./store", async (original) => ({ ...await original<typeof import("./store")>(), getAgents: () => live.agents }));
+import { invoke } from "@tauri-apps/api/core";
+import { AskReply, MAX_OPTIONS, askIdentity, shownAsk, visibleOptions } from "./askreply";
+import type { AgentView } from "./format";
+import { setChinese } from "./i18n";
+import { waitingList, waitingSummary, type Task } from "./tasks";
+import { recordWaitingOpened } from "./waitingseen";
+
+setChinese(false);
+const ask = { id: "ask-you-1", question: "Merge PR 12?", options: ["Yes, merge", "Not yet"] };
+const agent: AgentView = { name: "a", kind: "codex", cwd: "/w", dir_name: "w", branch: null, title: null,
+  status: "needs_reply", status_since: 1, last_message: "I asked you about the merge.", exited: false,
+  session_id: "s", pane_id: "%1", wait_id: "A", wait_kind: "turn_done", turn_done: true, ask };
+
+/** Just enough of the DOM for the panel: elements with children, attributes, listeners and a click. */
+class FakeElement {
+  className = ""; textContent = ""; title = ""; type = ""; placeholder = ""; value = "";
+  hidden = false; disabled = false; isConnected = true;
+  readonly children: FakeElement[] = [];
+  readonly attrs = new Map<string, string>();
+  private readonly listeners = new Map<string, ((e: unknown) => void)[]>();
+  readonly classList = {
+    set: new Set<string>(),
+    toggle(name: string, on: boolean) { if (on) this.set.add(name); else this.set.delete(name); },
+    contains(name: string) { return this.set.has(name); },
+  };
+  constructor(readonly tagName: string) {}
+  append(...nodes: FakeElement[]): void { this.children.push(...nodes); }
+  replaceChildren(...nodes: FakeElement[]): void { this.children.splice(0, this.children.length, ...nodes); }
+  setAttribute(k: string, v: string): void { this.attrs.set(k, v); }
+  addEventListener(type: string, fn: (e: unknown) => void): void { this.listeners.set(type, [...this.listeners.get(type) ?? [], fn]); }
+  fire(type: string, event: Record<string, unknown> = {}): void {
+    for (const fn of this.listeners.get(type) ?? []) fn({ preventDefault() {}, stopPropagation() {}, ...event });
+  }
+  /** Only what the panel asks for: its buttons. */
+  querySelectorAll(selector: string): FakeElement[] {
+    const all = this.children.flatMap((c) => [c, ...c.querySelectorAll(selector)]);
+    return all.filter((c) => c.tagName === selector.toUpperCase());
+  }
+  click(): void { if (!this.disabled) this.fire("click"); }
+  press(): void { this.fire("pointerdown"); }
+}
+
+const buttons = (panel: AskReply) => (panel.element as unknown as FakeElement).querySelectorAll("button");
+const option = (panel: AskReply, label: string) => buttons(panel).find((b) => b.textContent === label)!;
+const part = (panel: AskReply, cls: string) => (panel.element as unknown as FakeElement).children.find((c) => c.className === cls)!;
+const status = (panel: AskReply) => part(panel, "ask-status").textContent;
+const flush = () => new Promise((resolve) => setTimeout(resolve, 0));
+
+describe("which questions get buttons", () => {
+  it("a finished Claude or Codex turn on an ask, with its exact wait", () => {
+    expect(JSON.parse(askIdentity(agent)!)).toEqual(["a", "s", "%1", "A", "ask-you-1"]);
+    expect(askIdentity({ ...agent, kind: "claude", wait_kind: "turn_question" })).not.toBeNull();
+    expect(askIdentity({ ...agent, ask: { ...ask, id: "ask-you-2" } })).not.toBe(askIdentity(agent));
+    expect(askIdentity({ ...agent, wait_id: "B" })).not.toBe(askIdentity(agent));
+  });
+
+  it("no buttons for other kinds, an asleep or interrupted conversation, native questions or old waits; the question still shows", () => {
+    for (const extra of [{ kind: "kimi" }, { kind: "antigravity" }, { asleep: true, status: "exited", exited: true },
+      { turn_done: false }, { wait_kind: "question_tool" }, { pending_questions: ["Q"] }, { wait_id: undefined },
+      { session_id: null }, { pane_id: undefined }] as Partial<AgentView>[]) {
+      const other = { ...agent, ...extra };
+      expect(askIdentity(other), JSON.stringify(extra)).toBeNull();
+      if (!extra.status) expect(shownAsk(other)).toEqual(ask);
+    }
+    expect(shownAsk({ ...agent, asleep: true, status: "exited", exited: true })).toEqual(ask);
+    expect(shownAsk({ ...agent, status: "running" })).toBeNull();
+    expect(shownAsk({ ...agent, ask: null })).toBeNull();
+    expect(askIdentity({ ...agent, ask: null })).toBeNull();
+  });
+
+  it("shows at most four options and counts the rest", () => {
+    const many = { ...ask, options: ["1", "2", "3", "4", "5", "6"] };
+    expect(visibleOptions(many)).toEqual({ shown: ["1", "2", "3", "4"], more: 2 });
+    expect(MAX_OPTIONS).toBe(4);
+    expect(visibleOptions({ ...ask, options: [] })).toEqual({ shown: [], more: 0 });
+  });
+
+  it("a row on an ask is a question on the Waiting list: its line is the question, and it stays once opened", () => {
+    const t: Task = { id: "t", project: "/w", name: "T", auto_name: false, created_at: 1, agents: ["a"] };
+    expect(waitingSummary(agent).status).toBe("asked");
+    expect(waitingSummary({ ...agent, ask: { ...ask, question: "Merge\n  PR 12?" } }).line).toBe("Merge PR 12?");
+    // Opened: a finished turn that asks nothing leaves; one waiting on a question to the person stays, seen.
+    const done = { ...agent, ask: null, last_message: "Done." };
+    expect(waitingList([t], [done], recordWaitingOpened({}, done))).toEqual([]);
+    expect(waitingList([t], [agent], recordWaitingOpened({}, agent)).map((w) => [w.agent.name, w.seen])).toEqual([["a", true]]);
+  });
+});
+
+describe("the panel", () => {
+  beforeEach(() => {
+    vi.stubGlobal("document", { createElement: (tag: string) => new FakeElement(tag.toUpperCase()), addEventListener() {} });
+    live.agents = [agent];
+  });
+  afterEach(() => {
+    vi.unstubAllGlobals();
+    vi.mocked(invoke).mockReset();
+  });
+
+  it("draws one button per option with the label as its tooltip, the free-text field and Open", () => {
+    const opened = vi.fn();
+    const panel = new AskReply(opened);
+    const long = "Merge it now, then tag the release and write the notes for everyone who reads them";
+    live.agents = [{ ...agent, ask: { ...ask, options: [long, "2", "3", "4", "5"] } }];
+    panel.update(live.agents[0]);
+    expect(panel.element.hidden).toBe(false);
+    expect(part(panel, "ask-question").textContent).toBe("Merge PR 12?");
+    const opts = part(panel, "ask-options").children;
+    expect(opts.filter((c) => c.tagName === "BUTTON").map((b) => b.textContent)).toEqual([long, "2", "3", "4"]);
+    expect(opts[0].title).toBe(long);
+    expect(opts.at(-1)!.textContent).toBe("+1 more");
+    expect(part(panel, "ask-other").hidden).toBe(false);
+    expect(panel.answering).toBe(true);
+    option(panel, "Open").click();
+    expect(opened).toHaveBeenCalledOnce();
+    expect(invoke).not.toHaveBeenCalled();
+  });
+
+  it("a kind Shifu cannot answer shows the question and Open only", () => {
+    const panel = new AskReply(() => {});
+    live.agents = [{ ...agent, kind: "kimi" }];
+    panel.update(live.agents[0]);
+    expect(panel.element.hidden).toBe(false);
+    expect(part(panel, "ask-options").hidden).toBe(true);
+    expect(part(panel, "ask-other").hidden).toBe(true);
+    expect(panel.answering).toBe(false);
+    expect(option(panel, "Open").hidden).toBe(false);
+  });
+
+  it("a tap answers through answer_ask with the question and the wait it was pressed on, once", async () => {
+    vi.mocked(invoke).mockImplementation(async (cmd) => (cmd === "answer_ask" ? { phase: "queued", input: "answer-ask-you-1-1" } : "queued") as never);
+    const panel = new AskReply(() => {});
+    panel.update(agent);
+    const yes = option(panel, "Yes, merge");
+    yes.press();
+    yes.click();
+    expect(invoke).toHaveBeenCalledWith("answer_ask", { name: "a", askId: "ask-you-1", sessionId: "s", paneId: "%1", waitId: "A", text: "Yes, merge" });
+    // Taken at once: a second tap sends nothing.
+    option(panel, "Not yet").click();
+    await flush();
+    expect(vi.mocked(invoke).mock.calls.filter(([cmd]) => cmd === "answer_ask")).toHaveLength(1);
+    expect(status(panel)).toBe("Answer queued");
+    // Claimed, the question leaves the list; its wait keeps the panel, with what happened, and no plain Reply.
+    live.agents = [{ ...agent, ask: null }];
+    panel.update(live.agents[0]);
+    expect(panel.element.hidden).toBe(false);
+    expect(panel.answering).toBe(true);
+    expect(status(panel)).toBe("Answer queued");
+    // The conversation went back to work: the panel goes.
+    live.agents = [{ ...agent, ask: null, status: "running", wait_id: undefined }];
+    panel.update(live.agents[0]);
+    expect(panel.element.hidden).toBe(true);
+  });
+
+  it("the free-text answer is sent trimmed, as one line", async () => {
+    vi.mocked(invoke).mockImplementation(async () => ({ phase: "queued", input: "answer-ask-you-1-1" }) as never);
+    const panel = new AskReply(() => {});
+    panel.update(agent);
+    const form = part(panel, "ask-other");
+    const [input] = form.children;
+    input.value = "line\nbreak";
+    input.fire("input");
+    form.fire("submit");
+    expect(invoke).not.toHaveBeenCalled();
+    input.value = "  Merge after the release  ";
+    input.fire("input");
+    form.fire("submit");
+    expect(vi.mocked(invoke).mock.calls[0][1]).toMatchObject({ askId: "ask-you-1", waitId: "A", text: "Merge after the release" });
+  });
+
+  it("a press whose wait or question changed before the click sends nothing, and the row says so", () => {
+    const panel = new AskReply(() => {});
+    panel.update(agent);
+    for (const next of [{ wait_id: "B" }, { ask: { ...ask, id: "ask-you-2" } }]) {
+      const yes = option(panel, "Yes, merge");
+      yes.press();
+      live.agents = [{ ...live.agents[0], ...next }];
+      panel.update(live.agents[0]);
+      yes.click();
+      expect(invoke).not.toHaveBeenCalled();
+      expect(status(panel)).toMatch(/wait changed\. nothing was sent/i);
+    }
+    // Typed for one question, sent on the next: nothing goes either.
+    const form = part(panel, "ask-other");
+    const [input] = form.children;
+    input.value = "Later";
+    input.fire("input");
+    live.agents = [{ ...live.agents[0], wait_id: "C" }];
+    panel.update(live.agents[0]);
+    expect(input.value).toBe("");
+  });
+
+  it("already answered, or stale at the backend: nothing sent, said on the row, and the question stays", async () => {
+    vi.mocked(invoke).mockRejectedValueOnce("stale_wait");
+    const panel = new AskReply(() => {});
+    panel.update(agent);
+    option(panel, "Yes, merge").click();
+    await flush();
+    expect(status(panel)).toMatch(/nothing was sent/i);
+    expect(panel.element.hidden).toBe(false);
+    expect(option(panel, "Yes, merge").disabled).toBe(false);
+    vi.mocked(invoke).mockRejectedValueOnce("already_answered");
+    option(panel, "Not yet").click();
+    await flush();
+    expect(status(panel)).toMatch(/already answered\. nothing was sent/i);
+    expect(option(panel, "Yes, merge").disabled).toBe(true);
+    expect(vi.mocked(invoke).mock.calls).toHaveLength(2);
+  });
+
+  it("a delivery the guard cancels gives the buttons back", async () => {
+    vi.useFakeTimers();
+    try {
+      vi.mocked(invoke).mockImplementation(async (cmd) => (cmd === "answer_ask" ? { phase: "queued", input: "answer-ask-you-1-1" } : "cancelled") as never);
+      const panel = new AskReply(() => {});
+      panel.update(agent);
+      option(panel, "Yes, merge").click();
+      await vi.advanceTimersByTimeAsync(10001);
+      expect(invoke).toHaveBeenCalledWith("ask_answer_status", { name: "a", input: "answer-ask-you-1-1" });
+      expect(status(panel)).toMatch(/can be answered again/i);
+      expect(option(panel, "Yes, merge").disabled).toBe(false);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+});
