@@ -106,10 +106,17 @@ describe("one-tap answers (decision queue step 2)", () => {
     expect(readyToSend("no", "No, ")).toBe(false);
     expect(readyToSend("STOP!", "Stop, ")).toBe(false);
     expect(readyToSend("no, wrong branch", "No, ")).toBe(true);
+    // Any refusal word or quote in place of the start is still no reason.
+    for (const bare of ["Stop", "«No»", "“No.”", "No, stop!", "nope", "Stop, no", "不要", "停下！", "『不』"]) {
+      expect(readyToSend(bare, "No, ")).toBe(false);
+      expect(readyToSend(bare, "Stop, ")).toBe(false);
+    }
+    expect(readyToSend("«No» the notes are wrong", "No, ")).toBe(true);
+    expect(readyToSend("Stop: wait for CI", "No, ")).toBe(true);
     expect(readyToSend("Stop, \nnow", "Stop, ")).toBe(false);
   });
 
-  type Tapper = { tap(text: string): void; feedback: { textContent: string }; staleTap: boolean };
+  type Tapper = { tap(text: string, pressed?: string | null): void; feedback: { textContent: string }; staleTap: boolean; identity: string | null; agent: AgentView };
   function row(shown: AgentView): Tapper {
     const view = Object.create(WaitReply.prototype) as Record<string, unknown>;
     Object.assign(view, { form: null, button: { disabled: false }, quickButtons: [], identity: replyIdentity(shown),
@@ -132,6 +139,17 @@ describe("one-tap answers (decision queue step 2)", () => {
     expect(invoke).not.toHaveBeenCalled();
   });
 
+  it("sends nothing when the row moved to a new wait between the press and the click", () => {
+    vi.mocked(invoke).mockReset();
+    const next = { ...finished, wait_id: "B" };
+    // Pressed on A; before the click the row was redrawn for B, which is live and could take an answer.
+    live.agents = [next];
+    const view = row(next);
+    view.tap("Yes, go ahead", replyIdentity(finished));
+    expect(invoke).not.toHaveBeenCalled();
+    expect(view.feedback.textContent).toBe(tr("等待内容已变化，没有发送", "The wait changed. Nothing was sent."));
+  });
+
   it("sends the tapped text to the exact wait the row shows", () => {
     vi.mocked(invoke).mockReset();
     vi.mocked(invoke).mockResolvedValue("queued" as never);
@@ -141,7 +159,7 @@ describe("one-tap answers (decision queue step 2)", () => {
       live.agents = [finished];
       const view = row(finished);
       (view as unknown as { poll(): Promise<void> }).poll = async () => {};
-      view.tap("Continue");
+      view.tap("Continue", replyIdentity(finished)); // pressed and clicked on the same wait
       expect(invoke).toHaveBeenCalledTimes(1);
       expect(vi.mocked(invoke).mock.calls[0]).toEqual(["reply_to_wait", expect.objectContaining({
         name: "a", sessionId: "s", paneId: "%1", waitId: "A", text: "Continue" })]);

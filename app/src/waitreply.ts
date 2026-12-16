@@ -32,14 +32,15 @@ export const QUICK = () => [
   { label: tr("停下…", "Stop…"), prefill: tr("停下，", "Stop, ") },
 ] as { label: string; send?: string; prefill?: string }[];
 
-/** A prefilled refusal is sent only with a reason: a letter or digit beyond its first word ("No", "Stop"). */
+/** Refusal words, quotes, punctuation and spaces a refusal may start with; whatever follows them is its reason. */
+const REFUSAL_START = /^(?:[\p{P}\p{S}\s]|no(?:pe)?|stop|不要|不行|不|停下|停止|停|别)+/iu;
+
+/** A prefilled refusal is sent only with a reason: a letter or digit after any leading refusal words and
+ *  punctuation, whichever of them was typed ("Stop" in the "No" box, «No», "no!"). */
 export function readyToSend(text: string, prefill?: string): boolean {
   if (!validReply(text)) return false;
   if (!prefill) return true;
-  const word = prefill.trim().replace(/[\p{P}\s]+$/u, "").toLowerCase();
-  const typed = text.trim();
-  const rest = typed.toLowerCase().startsWith(word) ? typed.slice(word.length) : typed;
-  return /[\p{L}\p{N}]/u.test(rest);
+  return /[\p{L}\p{N}]/u.test(text.trim().replace(REFUSAL_START, ""));
 }
 
 const changed = () => tr("等待内容已变化，没有发送", "The wait changed. Nothing was sent.");
@@ -67,6 +68,8 @@ export class WaitReply {
   private readonly quickButtons: HTMLButtonElement[] = [];
   /** A tap found its wait gone: said on the row even after it shows the next wait. */
   private staleTap = false;
+  /** The wait shown when a pointer went down on an answer button; null for a click without one (the keyboard). */
+  private pressed: string | null = null;
   private identity: string | null = null;
   private agent: AgentView | null = null;
   private form: HTMLFormElement | null = null;
@@ -86,7 +89,17 @@ export class WaitReply {
       const b = document.createElement("button");
       b.type = "button";
       b.textContent = answer.label;
-      b.addEventListener("click", () => (answer.send ? this.tap(answer.send) : this.edit(answer.prefill)));
+      // The wait the press began on: a new wait that replaces it before the click must not take the answer.
+      b.addEventListener("pointerdown", () => {
+        this.pressed = this.identity;
+        document.addEventListener("pointerup", () => setTimeout(() => { this.pressed = null; }), { once: true });
+      });
+      b.addEventListener("click", () => {
+        const pressed = this.pressed;
+        this.pressed = null;
+        if (answer.send) this.tap(answer.send, pressed);
+        else if (this.sameWait(pressed)) this.edit(answer.prefill);
+      });
       this.quickButtons.push(b);
       this.quick.append(b);
     }
@@ -132,9 +145,19 @@ export class WaitReply {
     for (const b of this.quickButtons) b.disabled = on;
   }
 
-  /** One tap: the text goes at once to the wait this row shows, through the same guarded path as a typed reply. */
-  private tap(text: string): void {
+  /** Whether the row still shows the wait a press began on; if not, says so and nothing happens. */
+  private sameWait(pressed: string | null): boolean {
+    if (pressed === null || pressed === this.identity) return true;
+    this.staleTap = true;
+    this.feedback.textContent = changed();
+    return false;
+  }
+
+  /** One tap: the text goes at once to the wait this row shows, through the same guarded path as a typed reply.
+   *  `pressed` is the wait shown when the press began (null from the keyboard). */
+  private tap(text: string, pressed: string | null = null): void {
     if (this.form || this.button.disabled || !this.identity || !this.agent) return;
+    if (!this.sameWait(pressed)) return;
     const agent = { ...this.agent };
     const identity = this.identity;
     const live = getAgents().find((a) => replyIdentity(a) === identity);

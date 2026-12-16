@@ -930,6 +930,47 @@ scene("a tap whose wait changed only by its id sends nothing, and the row says s
   expect((await replyCalls(page)).map((c) => c.waitId)).toEqual(["wait-A", "wait-B"]);
 });
 
+scene("a new wait that replaces the old one between pressing and releasing a button gets nothing", async (open) => {
+  const page = await open(guardedState({ turn_done: true }));
+  const row = waitRow(page, "Review release PR");
+  await expect.poll(() => quickShown(page)).toBe(4);
+  for (const label of ["Yes, go ahead", "No…"]) {
+    const box = await row.getByRole("button", { name: label, exact: true }).boundingBox();
+    await page.mouse.move(box.x + box.width / 2, box.y + box.height / 2);
+    await page.mouse.down();
+    const next = label === "No…" ? "wait-C" : "wait-B";
+    await emitAgents(page, `(a) => a.name === "codex-r" ? { ...a, wait_id: "${next}", last_message: "Question ${next}?" } : a`);
+    await expect.poll(() => row.textContent()).toContain(`Question ${next}?`);
+    // The same button, now drawn for the new wait, is released: the click lands on it.
+    await page.mouse.up();
+    await expect.poll(() => row.locator(".wait-reply-status").textContent()).toMatch(/wait changed\. nothing was sent/i);
+    expect(await row.locator(".wait-reply-form").count()).toBe(0);
+  }
+  expect(await replyCalls(page)).toHaveLength(0);
+  // A press and release on the same wait answers it.
+  await row.getByRole("button", { name: "Continue", exact: true }).click();
+  await expect.poll(() => replyCalls(page)).toHaveLength(1);
+  expect((await replyCalls(page))[0]).toMatchObject({ waitId: "wait-C", text: "Continue" });
+});
+
+scene("Stop or «No» typed over the No start is still no reason", async (open) => {
+  const page = await open(guardedState({ turn_done: true }));
+  const row = waitRow(page, "Review release PR");
+  await row.getByRole("button", { name: "No…", exact: true }).click();
+  const box = row.getByRole("textbox", { name: "Reply text" });
+  const send = row.getByRole("button", { name: "Send", exact: true });
+  for (const bare of ["Stop", "«No»", "no!"]) {
+    await box.fill("");
+    await box.pressSequentially(bare);
+    expect(await send.isDisabled()).toBe(true);
+  }
+  await box.pressSequentially(" the notes are wrong");
+  expect(await send.isDisabled()).toBe(false);
+  await send.click();
+  await expect.poll(() => replyCalls(page)).toHaveLength(1);
+  expect((await replyCalls(page))[0]).toMatchObject({ waitId: "wait-A", text: "no! the notes are wrong" });
+});
+
 scene("No and Stop open the Reply box with their start filled in, and send only with a reason", async (open) => {
   const page = await open(guardedState({ turn_done: true }));
   const row = waitRow(page, "Review release PR");
