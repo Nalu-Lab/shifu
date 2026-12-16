@@ -7,7 +7,7 @@ options, Shifu shows it as buttons answered in one tap on the Mac and on the pho
 now" snoozes it until a time, and anything older than a day gets a gentle nudge. It must clear the backlog, not add a
 second inbox.
 
-This is a plan, not a decision. Every choice that is Eddie's is in [Open questions](#open-questions); the steps say
+This is a plan. Eddie's choices are in [Decided](#decided-eddie-2026-12-16); the steps say
 which question they wait on.
 
 ## What was measured
@@ -139,7 +139,26 @@ Rows that touch documented behaviour, and who decides:
 - The remote Rust crates' tests are not run in CI (`.github/workflows/checks.yml` runs only the root `cargo test`), and
   docs/REMOTE.md names `remote/tests/acceptance.cjs`, which does not exist. P3.
 
-## Open questions
+## Decided (Eddie, 2026-12-16)
+
+Eddie took all ten recommendations as they stood ("take all ten recommendations for the decision queue"):
+
+1. **One tap:** "Yes, go ahead" and "Continue" send at once. "No" and "Stop" open a text box first, so a refusal
+   always carries a reason. (Step 2.)
+2. **Antigravity and other directly pasted kinds:** no buttons yet; they keep "Open". (Step 2.)
+3. **How agents ask:** `shifu ask --you` for every agent, told in the SessionStart note. (Step 3.)
+4. **Snooze times:** 1 hour, this evening, tomorrow morning; a new wait on the same agent ends the snooze. (Step 5.)
+5. **Sign-off:** listed read-only; signing stays in his own terminal. (Step 5.)
+6. **Nudge:** one daily summary at 9:00 of waits over a day old, with a click to the oldest. (Step 6.)
+7. **Phone push:** later, not now. Step 8 stays unbuilt until he asks again. (Step 8.)
+8. **Native menus:** shown read-only only; Shifu does not answer them by button. (Step 9, first part only.)
+9. **"Done, let it rest"** ends the wait for `shifu status` too.
+10. **Sleep** still applies to a conversation waiting on a question to him; his answer wakes it and is then
+    delivered. (Step 3.)
+
+The questions as they were asked follow, for the record.
+
+## Open questions (as asked)
 
 Each is Eddie's. The steps that wait on one are named.
 
