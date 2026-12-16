@@ -67,6 +67,20 @@ fn only_one_claim_and_retries_survive_the_end_of_the_wait() {
 }
 
 #[test]
+fn orphaned_replies_stop_waiting_without_claiming_delivery() {
+    let (home, a) = fixture("orphan");
+    let row = reply(&home, &a, "one", "A").unwrap();
+    assert_eq!(reply_status(&home, "demo", "one"), Ok(Phase::Queued));
+    fs::remove_file(home.join("agents/demo.json")).unwrap();
+    assert_eq!(reply_status(&home, "demo", "one"), Ok(Phase::Cancelled));
+    let mut written = row;
+    written.phase = Phase::Written;
+    save(&path(&home, "demo", "one").unwrap(), &written).unwrap();
+    assert_eq!(reply_status(&home, "demo", "one"), Ok(Phase::Unknown));
+    fs::remove_dir_all(home).unwrap();
+}
+
+#[test]
 fn transcript_changes_and_interrupted_turns_do_not_accept_replies() {
     let (home, mut a) = fixture("native");
     let mut missing = target(&home, "A");

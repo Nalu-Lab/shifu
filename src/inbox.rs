@@ -573,6 +573,26 @@ pub fn receipt(home: &Path, agent: &str, id: &str) -> Res<Input> {
     read(&path(home, agent, id)?)
 }
 
+/// A deleted conversation leaves receipts behind, but the pump will never visit it again.
+/// Settle only the original guarded reply, under the same lock as a concurrent delivery.
+pub fn reply_status(home: &Path, name: &str, id: &str) -> Res<Phase> {
+    let dest = path(home, name, id)?;
+    let _lock = lock(dest.parent().unwrap())?;
+    let mut input = read(&dest)?;
+    if input.wait_id.is_none() || input.agent != name || input.id != id {
+        return Err("invalid_reply".into());
+    }
+    if matches!(input.phase, Phase::Queued | Phase::Delivering | Phase::Written)
+        && !current_conversation(home, name).is_ok_and(|agent| matches(&input, &agent))
+    {
+        input.phase = if input.phase == Phase::Queued { Phase::Cancelled } else { Phase::Unknown };
+        input.reason = Some("conversation identity changed".into());
+        input.queue_wait = None;
+        save(&dest, &input)?;
+    }
+    Ok(input.phase)
+}
+
 pub fn cancel(home: &Path, agent: &str, id: &str) -> Res<Input> {
     cancel_checked(home, agent, id, |_| Ok(()))
 }
@@ -1168,6 +1188,11 @@ impl InboxPump {
                     // Hooks write under the record lock and release it before taking the inbox lock.
                     // Hold it only for the last check and key, never for the wait after paste.
                     let _guard = reply_guard(home, &input, tmux)?;
+                    if input.wait_id.is_some() && (scrolled_back(tmux, &input.pane)
+                        || !composer_contains(agent.kind, &tmux.run(["capture-pane", "-J", "-p", "-t", &input.pane])?, &input.text))
+                    {
+                        return Err("composer changed before Enter; inspect original pane".into());
+                    }
                     tmux.run(["send-keys", "-t", &input.pane, "Enter"])?;
                     Ok::<_, String>(Phase::Written)
                 })();

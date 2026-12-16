@@ -123,14 +123,7 @@ async fn reply_to_wait(name: String, session_id: String, pane_id: String, wait_i
 
 #[tauri::command]
 async fn wait_reply_status(name: String, request_id: String) -> Result<shifu::inbox::Phase, String> {
-    off_main(move || {
-        let id = format!("reply-{request_id}");
-        let receipt = shifu::inbox::receipt(&shifu::agent::shifu_home(), &name, &id)?;
-        if receipt.wait_id.is_none() || receipt.agent != name || receipt.id != id {
-            return Err("invalid_reply".into());
-        }
-        Ok(receipt.phase)
-    }).await?
+    off_main(move || shifu::inbox::reply_status(&shifu::agent::shifu_home(), &name, &format!("reply-{request_id}"))).await?
 }
 
 /// Progress page (GOALS.md files and where each agent works). Reads transcripts, so it runs off the main thread.

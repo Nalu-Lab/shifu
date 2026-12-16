@@ -1109,16 +1109,16 @@ async function main() {
   function withReplyEditors(visible: readonly string[]): string[] {
     const names = new Set(visible);
     sidebar.element.querySelectorAll<HTMLElement>(".wait-reply-form[data-agent]").forEach((form) => {
-      if (form.getClientRects().length && form.dataset.agent) names.add(form.dataset.agent);
+      if (form.dataset.agent) names.add(form.dataset.agent);
     });
     return [...names];
   }
   function reportSleepProtection(): void {
     reportOnScreen(withReplyEditors(onScreenNow()));
   }
-  // Inline reply drafts protect their original conversation only while the editor is on screen.
+  // Search and hiding the sidebar leave drafts intact. Only removing the editor ends its protection.
   const replyEditors = new MutationObserver(reportSleepProtection);
-  replyEditors.observe(sidebar.element, { childList: true, subtree: true, attributes: true, attributeFilter: ["hidden"] });
+  replyEditors.observe(sidebar.element, { childList: true, subtree: true });
   dockArea.append(drawer.element);
   dockArea.append(watch.panel);
   // A click or the keyboard landing anywhere in the dock outside the drawer (a tab header, the visible part of the
@@ -1163,7 +1163,6 @@ async function main() {
   const setSidebarHidden = (hidden: boolean) => {
     if (hidden) limitsBar.close();
     document.body.classList.toggle("side-hidden", hidden);
-    reportSleepProtection();
     sideToggle.setAttribute("aria-expanded", String(!hidden));
     labelSideToggle();
     localStorage.setItem(SIDEBAR_KEY, hidden ? "1" : "0");

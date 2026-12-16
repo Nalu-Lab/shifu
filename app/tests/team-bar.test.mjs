@@ -849,9 +849,11 @@ scene("confirmed cancellation and stale rejection permit retry; unknown stays re
   await page.evaluate("window.__state.replyError = 'stale_wait'");
   await send("Explicit retry");
   await expect.poll(() => row.locator(".wait-reply-status").textContent()).toMatch(/waiting turn changed/i);
-  expect(await row.locator(".wait-reply-open").isDisabled()).toBe(false);
+  const draft = row.getByRole("textbox", { name: "Reply text" });
+  expect(await draft.inputValue()).toBe("Explicit retry");
+  expect(await draft.isDisabled()).toBe(false);
   await page.evaluate("window.__state.replyError = null; window.__state.replyStatus = 'unknown'");
-  await send("Last explicit retry");
+  await row.getByRole("button", { name: "Send", exact: true }).click();
   await expect.poll(() => row.locator(".wait-reply-status").textContent()).toMatch(/unconfirmed/i);
   expect(await row.locator(".wait-reply-open").isDisabled()).toBe(true);
   expect(await replyCalls(page)).toHaveLength(3);
@@ -878,6 +880,12 @@ scene("an inline reply editor keeps its conversation on screen until cancelled o
   await expect.poll(names).not.toContain("codex-r");
   await row.locator(".wait-reply-open").click();
   await expect.poll(names).toContain("codex-r");
+  await row.getByRole("textbox", { name: "Reply text" }).fill("Keep this draft");
+  await page.evaluate("document.body.classList.add('side-hidden')");
+  await emitAgents(page, "(a) => a");
+  expect(await names()).toContain("codex-r");
+  await page.evaluate("document.body.classList.remove('side-hidden')");
+  expect(await row.getByRole("textbox", { name: "Reply text" }).inputValue()).toBe("Keep this draft");
   await row.getByRole("button", { name: "Cancel", exact: true }).click();
   await expect.poll(names).not.toContain("codex-r");
   await row.locator(".wait-reply-open").click();

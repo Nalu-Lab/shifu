@@ -144,10 +144,11 @@ export class WaitReply {
         return;
       }
       this.button.disabled = true;
-      close();
+      input.disabled = send.disabled = cancel.disabled = true;
       this.feedback.textContent = tr("正在提交回复", "Submitting reply");
       void invoke<Phase>("reply_to_wait", { name: agent.name, sessionId: agent.session_id, paneId: agent.pane_id,
         waitId: agent.wait_id, requestId, text }).then((phase) => {
+        close();
         this.showPhase(phase, agent.name, requestId, epoch, identity);
         if (pending(phase)) void this.poll(agent.name, requestId, epoch, identity);
       }).catch((error: unknown) => {
@@ -166,11 +167,13 @@ export class WaitReply {
             return;
           }
           this.button.disabled = false;
+          input.disabled = send.disabled = cancel.disabled = false;
           this.feedback.textContent = reason.includes("stale_wait")
             ? tr("等待内容已变化，请重新查看后回复", "The waiting turn changed. Review it before replying.")
             : tr("回复未提交，请输入一行，不超过 200 字", "Reply not submitted. Enter one line of up to 200 characters.");
           return;
         }
+        close();
         if (reason.includes("already_answered")) {
           if (epoch === this.epoch) this.feedback.textContent = tr("这一轮已回复，请打开对话查看", "This turn was already answered. Open the conversation to check.");
         } else {
