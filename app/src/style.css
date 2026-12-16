@@ -5136,6 +5136,11 @@ body.fullscreen.side-hidden .team-bar {
 .wait-reply button:hover:enabled { background: var(--bg-active); }
 .wait-reply .wait-reply-open { color: var(--blue); border: none; padding-left: 0; }
 .wait-reply:has(form) .wait-reply-open { display: none; }
+/* One-tap answers (decision queue step 2): small and quiet beside "Reply…", gone while the Reply box is open. */
+.wait-reply-quick { display: inline-flex; flex-wrap: wrap; gap: 4px; margin-right: 6px; vertical-align: middle; }
+.wait-reply-quick[hidden], .wait-reply:has(form) .wait-reply-quick { display: none; }
+.wait-reply-quick button { padding: 1px 6px; font-size: 11px; color: var(--text-2); border-color: var(--line); }
+.wait-reply-quick button:hover:enabled { color: var(--text); }
 .wait-reply button[type="submit"]:enabled { color: var(--blue); }
 .wait-reply button:disabled { opacity: 0.55; }
 .wait-reply-form { display: flex; flex-wrap: wrap; gap: 4px; margin-top: 4px; }

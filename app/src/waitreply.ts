@@ -16,6 +16,35 @@ export function replyIdentity(agent: AgentView): string | null {
   return JSON.stringify([agent.name, agent.session_id, agent.pane_id, agent.wait_id]);
 }
 
+/** One-tap answers (decision queue step 2, Eddie 2026-12-16): only on a turn that finished, never on an interrupted
+ *  one (`turn_done` false), and only where the typed Reply is offered. A turn that ended on a `shifu ask --you`
+ *  question gets none: a "Yes" sent as a new prompt would not answer that question (its options are step 4). */
+export function quickReplies(agent: AgentView): boolean {
+  return !!replyIdentity(agent) && agent.turn_done === true && !agent.ask;
+}
+
+/** What each answer button does: the first two send their text at once; "No" and "Stop" open the Reply box with
+ *  their start filled in, so a refusal always carries a reason. */
+export const QUICK = () => [
+  { label: tr("好，就这么做", "Yes, go ahead"), send: tr("好，就这么做", "Yes, go ahead") },
+  { label: tr("继续", "Continue"), send: tr("继续", "Continue") },
+  { label: tr("不…", "No…"), prefill: tr("不，", "No, ") },
+  { label: tr("停下…", "Stop…"), prefill: tr("停下，", "Stop, ") },
+] as { label: string; send?: string; prefill?: string }[];
+
+/** Refusal words, quotes, punctuation and spaces a refusal may start with; whatever follows them is its reason. */
+const REFUSAL_START = /^(?:[\p{P}\p{S}\s]|no(?:pe)?|stop|不要|不行|不|停下|停止|停|别)+/iu;
+
+/** A prefilled refusal is sent only with a reason: a letter or digit after any leading refusal words and
+ *  punctuation, whichever of them was typed ("Stop" in the "No" box, «No», "no!"). */
+export function readyToSend(text: string, prefill?: string): boolean {
+  if (!validReply(text)) return false;
+  if (!prefill) return true;
+  return /[\p{L}\p{N}]/u.test(text.trim().replace(REFUSAL_START, ""));
+}
+
+const changed = () => tr("等待内容已变化，没有发送", "The wait changed. Nothing was sent.");
+
 export function validReply(text: string): boolean {
   return !!text.trim() && Array.from(text).length <= 200 && !/[\u0000-\u001f\u007f-\u009f\u2028\u2029]/.test(text);
 }
@@ -35,6 +64,12 @@ export class WaitReply {
   readonly element = document.createElement("div");
   private readonly button = document.createElement("button");
   private readonly feedback = document.createElement("div");
+  private readonly quick = document.createElement("div");
+  private readonly quickButtons: HTMLButtonElement[] = [];
+  /** A tap found its wait gone: said on the row even after it shows the next wait. */
+  private staleTap = false;
+  /** The wait shown when a pointer went down on an answer button; null for a click without one (the keyboard). */
+  private pressed: string | null = null;
   private identity: string | null = null;
   private agent: AgentView | null = null;
   private form: HTMLFormElement | null = null;
@@ -48,7 +83,27 @@ export class WaitReply {
     this.button.textContent = tr("回复…", "Reply…");
     this.feedback.className = "wait-reply-status";
     this.feedback.setAttribute("role", "status");
-    this.element.append(this.button, this.feedback);
+    this.quick.className = "wait-reply-quick";
+    this.quick.hidden = true;
+    for (const answer of QUICK()) {
+      const b = document.createElement("button");
+      b.type = "button";
+      b.textContent = answer.label;
+      // The wait the press began on: a new wait that replaces it before the click must not take the answer.
+      b.addEventListener("pointerdown", () => {
+        this.pressed = this.identity;
+        document.addEventListener("pointerup", () => setTimeout(() => { this.pressed = null; }), { once: true });
+      });
+      b.addEventListener("click", () => {
+        const pressed = this.pressed;
+        this.pressed = null;
+        if (answer.send) this.tap(answer.send, pressed);
+        else if (this.sameWait(pressed)) this.edit(answer.prefill);
+      });
+      this.quickButtons.push(b);
+      this.quick.append(b);
+    }
+    this.element.append(this.quick, this.button, this.feedback);
     this.element.addEventListener("click", (e) => e.stopPropagation());
     this.element.addEventListener("keydown", (e) => e.stopPropagation());
     this.button.addEventListener("click", () => this.edit());
@@ -58,27 +113,60 @@ export class WaitReply {
     agent = getAgents().find((current) => current.name === agent.name) ?? agent;
     this.agent = agent;
     const identity = replyIdentity(agent);
+    // An Esc keeps the wait id but ends the finished turn: its buttons go at once.
+    this.quick.hidden = !quickReplies(agent);
     if (identity === this.identity) return;
     this.epoch++;
     this.identity = identity;
     this.form?.remove();
     this.form = null;
     this.feedback.textContent = "";
+    if (this.staleTap && identity) this.feedback.textContent = changed();
+    this.staleTap = false;
     this.element.hidden = !identity;
-    this.button.disabled = false;
+    this.busy(false);
     if (!identity) return;
     try {
       const saved = JSON.parse(localStorage.getItem(`shifu.wait-reply:${agent.name}`) ?? "null");
       const requestId = saved?.identity === identity && typeof saved.requestId === "string" ? saved.requestId : null;
       if (requestId) {
-        this.button.disabled = true;
+        this.busy(true);
         this.feedback.textContent = tr("正在查询回复状态", "Checking reply status");
         void this.poll(agent.name, requestId, this.epoch, identity);
       }
     } catch {
-      this.button.disabled = true;
+      this.busy(true);
       this.feedback.textContent = tr("无法保存发送状态，请打开对话回复", "Cannot save send status. Open the conversation to reply.");
     }
+  }
+
+  private busy(on: boolean): void {
+    this.button.disabled = on;
+    for (const b of this.quickButtons) b.disabled = on;
+  }
+
+  /** Whether the row still shows the wait a press began on; if not, says so and nothing happens. */
+  private sameWait(pressed: string | null): boolean {
+    if (pressed === null || pressed === this.identity) return true;
+    this.staleTap = true;
+    this.feedback.textContent = changed();
+    return false;
+  }
+
+  /** One tap: the text goes at once to the wait this row shows, through the same guarded path as a typed reply.
+   *  `pressed` is the wait shown when the press began (null from the keyboard). */
+  private tap(text: string, pressed: string | null = null): void {
+    if (this.form || this.button.disabled || !this.identity || !this.agent) return;
+    if (!this.sameWait(pressed)) return;
+    const agent = { ...this.agent };
+    const identity = this.identity;
+    const live = getAgents().find((a) => replyIdentity(a) === identity);
+    if (!this.element.isConnected || !live || !quickReplies(live)) {
+      this.staleTap = true;
+      this.feedback.textContent = changed();
+      return;
+    }
+    this.deliver(agent, identity, this.epoch, text, null);
   }
 
   private current(): boolean {
@@ -86,7 +174,7 @@ export class WaitReply {
       && getAgents().some((a) => replyIdentity(a) === this.identity);
   }
 
-  private edit(): void {
+  private edit(prefill?: string): void {
     if (this.form || this.button.disabled || !this.current()) return;
     // Bind the editor to the original destination, even if a queued event outlives its form.
     const agent = { ...this.agent! };
@@ -98,15 +186,17 @@ export class WaitReply {
     const input = document.createElement("input");
     input.type = "text";
     input.placeholder = tr("回复（最多 200 字）", "Reply (up to 200 characters)");
+    if (prefill) input.value = prefill;
     input.setAttribute("aria-label", tr("回复内容", "Reply text"));
     const send = document.createElement("button");
     send.type = "submit";
     send.textContent = tr("发送", "Send");
     send.disabled = true;
     input.addEventListener("input", () => {
-      send.disabled = !validReply(input.value);
-      this.feedback.textContent = input.value.trim() && send.disabled
-        ? tr("请输入一行，不超过 200 字", "Enter one line of up to 200 characters.") : "";
+      send.disabled = !readyToSend(input.value, prefill);
+      this.feedback.textContent = !input.value.trim() || !send.disabled ? ""
+        : validReply(input.value) ? tr("请补上原因", "Add a reason.")
+        : tr("请输入一行，不超过 200 字", "Enter one line of up to 200 characters.");
     });
     const cancel = document.createElement("button");
     cancel.type = "button";
@@ -126,65 +216,88 @@ export class WaitReply {
     form.addEventListener("submit", (e) => {
       e.preventDefault();
       if (this.form !== form || !form.isConnected || epoch !== this.epoch || identity !== this.identity
-        || send.disabled || !validReply(input.value)) return;
+        || send.disabled || !readyToSend(input.value, prefill)) return;
       if (!this.current()) {
         close();
         this.element.hidden = true;
         return;
       }
-      const text = input.value.trim();
-      const requestId = `${PAGE_OWNER}-${++nextReply}`;
-      // A synchronous reservation also stops a second submit while invoke is unresolved.
-      try {
-        const saved = JSON.parse(localStorage.getItem(`shifu.wait-reply:${agent.name}`) ?? "null");
-        if (saved?.identity === identity) return;
-        localStorage.setItem(`shifu.wait-reply:${agent.name}`, JSON.stringify({ identity, requestId }));
-      } catch {
-        this.feedback.textContent = tr("无法保存发送状态，请打开对话回复", "Cannot save send status. Open the conversation to reply.");
-        return;
-      }
-      this.button.disabled = true;
-      input.disabled = send.disabled = cancel.disabled = true;
-      this.feedback.textContent = tr("正在提交回复", "Submitting reply");
-      void invoke<Phase>("reply_to_wait", { name: agent.name, sessionId: agent.session_id, paneId: agent.pane_id,
-        waitId: agent.wait_id, requestId, text }).then((phase) => {
-        close();
-        this.showPhase(phase, agent.name, requestId, epoch, identity);
-        if (pending(phase)) void this.poll(agent.name, requestId, epoch, identity);
-      }).catch((error: unknown) => {
-        const reason = String(error);
-        const rejected = reason.includes("stale_wait") || reason.includes("invalid_reply");
-        if (rejected) {
-          this.release(agent.name, requestId, identity);
-          if (reason.includes("stale_wait") && (epoch !== this.epoch || identity !== this.identity || !this.current())) {
-            this.warn(agent.name, requestId, "cancelled");
-          }
-          if (epoch !== this.epoch || identity !== this.identity) return;
-          if (!this.current()) {
-            this.form?.remove();
-            this.form = null;
-            this.element.hidden = true;
-            return;
-          }
-          this.button.disabled = false;
-          input.disabled = send.disabled = cancel.disabled = false;
-          this.feedback.textContent = reason.includes("stale_wait")
-            ? tr("等待内容已变化，请重新查看后回复", "The waiting turn changed. Review it before replying.")
-            : tr("回复未提交，请输入一行，不超过 200 字", "Reply not submitted. Enter one line of up to 200 characters.");
-          return;
-        }
-        close();
-        if (reason.includes("already_answered")) {
-          if (epoch === this.epoch) this.feedback.textContent = tr("这一轮已回复，请打开对话查看", "This turn was already answered. Open the conversation to check.");
-        } else {
-          this.showPhase("unknown", agent.name, requestId, epoch, identity);
-        }
-      });
+      this.deliver(agent, identity, epoch, input.value.trim(), { input, send, cancel, close });
     });
     form.append(input, send, cancel);
     this.form = form;
     this.element.append(form);
     input.focus();
+    if (prefill) input.setSelectionRange(input.value.length, input.value.length);
+  }
+
+  /** Reserves the wait, then hands the text to the backend's guarded reply, which checks the wait again. */
+  private deliver(agent: AgentView, identity: string, epoch: number, text: string,
+    typed: { input: HTMLInputElement; send: HTMLButtonElement; cancel: HTMLButtonElement; close: () => void } | null): void {
+    const close = () => typed?.close();
+    const setControls = (disabled: boolean) => {
+      if (typed) typed.input.disabled = typed.send.disabled = typed.cancel.disabled = disabled;
+    };
+    const requestId = `${PAGE_OWNER}-${++nextReply}`;
+    // A synchronous reservation also stops a second submit while invoke is unresolved.
+    try {
+      const saved = JSON.parse(localStorage.getItem(`shifu.wait-reply:${agent.name}`) ?? "null");
+      if (saved?.identity === identity) return;
+      localStorage.setItem(`shifu.wait-reply:${agent.name}`, JSON.stringify({ identity, requestId }));
+    } catch {
+      this.feedback.textContent = tr("无法保存发送状态，请打开对话回复", "Cannot save send status. Open the conversation to reply.");
+      return;
+    }
+    this.busy(true);
+    setControls(true);
+    this.feedback.textContent = tr("正在提交回复", "Submitting reply");
+    void invoke<Phase>("reply_to_wait", { name: agent.name, sessionId: agent.session_id, paneId: agent.pane_id,
+      waitId: agent.wait_id, requestId, text }).then((phase) => {
+      close();
+      this.showPhase(phase, agent.name, requestId, epoch, identity);
+      if (pending(phase)) void this.poll(agent.name, requestId, epoch, identity);
+    }).catch((error: unknown) => {
+      const reason = String(error);
+      const rejected = reason.includes("stale_wait") || reason.includes("invalid_reply");
+      if (rejected) {
+        this.release(agent.name, requestId, identity);
+        if (reason.includes("stale_wait") && (epoch !== this.epoch || identity !== this.identity || !this.current())) {
+          this.warn(agent.name, requestId, "cancelled");
+        }
+        if (epoch !== this.epoch || identity !== this.identity) return;
+        if (!this.current()) {
+          if (!typed) {
+            // A tap whose wait is gone: the row says so, also once it shows the next wait.
+            this.staleTap = true;
+            this.feedback.textContent = changed();
+            this.busy(false);
+            return;
+          }
+          this.form?.remove();
+          this.form = null;
+          this.element.hidden = true;
+          return;
+        }
+        this.busy(false);
+        setControls(false);
+        if (!typed && reason.includes("stale_wait")) {
+          // The backend saw a newer wait than this row: said here, and kept once the row shows that wait.
+          this.staleTap = true;
+          this.feedback.textContent = changed();
+          return;
+        }
+        this.feedback.textContent = reason.includes("stale_wait")
+          ? tr("等待内容已变化，请重新查看后回复", "The waiting turn changed. Review it before replying.")
+          : tr("回复未提交，请输入一行，不超过 200 字", "Reply not submitted. Enter one line of up to 200 characters.");
+        return;
+      }
+      close();
+      if (reason.includes("already_answered")) {
+        if (epoch === this.epoch) this.feedback.textContent = tr("这一轮已回复，请打开对话查看", "This turn was already answered. Open the conversation to check.");
+      } else {
+        this.showPhase("unknown", agent.name, requestId, epoch, identity);
+      }
+    });
   }
 
   private release(name: string, requestId: string, identity: string): void {
@@ -210,7 +323,7 @@ export class WaitReply {
     if (visible) this.feedback.textContent = message(phase);
     if (phase === "cancelled") {
       this.release(name, requestId, identity);
-      if (visible) this.button.disabled = false;
+      if (visible) this.busy(false);
     }
     if ((phase === "unknown" || phase === "cancelled") && !visible) this.warn(name, requestId, phase);
   }

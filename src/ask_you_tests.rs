@@ -74,6 +74,9 @@ fn a_question_is_recorded_with_its_options_and_shown_only_while_its_turn_waits()
     assert_eq!(serde_json::to_value(&shown).unwrap(),
         serde_json::json!({"id": id, "question": "Merge PR 12?", "options": ["Yes, merge", "Not yet"]}));
     assert!(status_lines(&shown).contains("Yes, merge / Not yet") && status_lines(&shown).contains(&id));
+    // The app's list reads the same question through `OpenAsks`.
+    assert_eq!(OpenAsks::load(&home).of(&a, Status::NeedsReply), Some(shown.clone()));
+    assert_eq!(OpenAsks::load(&home).of(&a, Status::Running), None);
     // Put to sleep (#361), it still waits on the question.
     let mut asleep = a.clone();
     asleep.asleep = true;

@@ -39,6 +39,8 @@ export interface AgentView {
   /** The id of the wait the hooks recorded; absent when there is none (a wait from before ids were recorded). */
   wait_id?: string;
   pane_id?: string;
+  /** A question it asked the person with `shifu ask --you` (step 3); `shifu status` carries it, the app's list not yet. */
+  ask?: { id: string; question: string; options: string[] } | null;
   /** Claude's session id from the hooks; null before the first one. */
   session_id?: string | null;
   /** Its last report was a finished turn (`Agent::turn_done`); absent in records from before the marker. */
