@@ -38,6 +38,9 @@ export interface AgentView {
   wait_kind?: "none" | "approval" | "question_tool" | "turn_question" | "turn_done";
   /** The id of the wait the hooks recorded; absent when there is none (a wait from before ids were recorded). */
   wait_id?: string;
+  /** "Not now": that wait is put aside until then (Unix seconds; src/snooze.rs), and left out of Waiting for you, the
+   *  Dock badge and ⌘J (snooze.ts). Absent when it is not snoozed or its time has come. */
+  snoozed_until?: number;
   pane_id?: string;
   /** A question it asked the person with `shifu ask --you` (step 3), as `shifu status` shows it; answered by button
    *  from the Waiting list and the Answer drawer (askreply.ts). */

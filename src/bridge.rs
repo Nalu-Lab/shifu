@@ -44,6 +44,10 @@ pub struct Row {
     /// refused.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub wait_id: Option<String>,
+    /// "Not now": the person put this wait aside until then (Unix seconds; `snooze`). Absent when it is not snoozed or
+    /// its time has come. `status` still says what it waits on; the text lists it under Snoozed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub snoozed_until: Option<u64>,
     /// The question it asked the person and waits on (`shifu ask --you`), filled by `shifu status` only.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ask: Option<crate::ask_you::Pending>,
@@ -263,6 +267,8 @@ fn rows_of(agents: Vec<agent::Agent>, include_queue: bool) -> Vec<Row> {
     let snapshot = tmux.pane_snapshot(&agents);
     let home = shifu_home();
     let open = if include_queue { crate::ask_you::open_asks(&home) } else { Vec::new() };
+    let snoozes = crate::snooze::Snoozes::load(&home);
+    let now = now_secs();
     let mut rows: Vec<Row> = agents
         .into_iter()
         .map(|a| {
@@ -283,6 +289,7 @@ fn rows_of(agents: Vec<agent::Agent>, include_queue: bool) -> Vec<Row> {
             };
             let pane_pid = a.pane_id.as_ref().and_then(|p| snapshot.pids.get(p)).copied();
             let (wait_kind, wait_id) = a.wait_shown(status);
+            let snoozed_until = snoozes.of(&a, status, now);
             let queue = if include_queue { crate::inbox::queued(&home, &a, pane_pid) } else { Ok(None) };
             let ask = crate::ask_you::current(&home, &open, &a, status);
             Row {
@@ -303,6 +310,7 @@ fn rows_of(agents: Vec<agent::Agent>, include_queue: bool) -> Vec<Row> {
                 waiting_for: a.waiting_for.clone().filter(|_| status.is_waiting()),
                 wait_kind,
                 wait_id,
+                snoozed_until,
                 ask,
                 task_signoff: None,
                 cwd: a.cwd.clone(),
@@ -356,14 +364,24 @@ pub fn status_text(rows: &[Row], now: u64) -> String {
     if rows.is_empty() {
         return crate::lang::tr("Shifu 里没有对话。", "No conversations in Shifu.").to_string();
     }
-    let mut out = String::new();
+    // A snoozed wait ("Not now", `snooze`) is listed on its own after the waits on the person, soonest back first.
+    let snoozed = |r: &&Row| r.snoozed_until.is_some_and(|until| until > now);
+    let mut groups: Vec<(&str, Vec<&Row>)> = Vec::new();
     for (status, zh, en) in GROUPS {
-        let heading = crate::lang::tr(zh, en);
-        let mut group: Vec<&Row> = rows.iter().filter(|r| r.status == status).collect();
+        let mut group: Vec<&Row> = rows.iter().filter(|r| r.status == status && !snoozed(r)).collect();
+        group.sort_by_key(|r| r.since);
+        groups.push((crate::lang::tr(zh, en), group));
+        if status == Status::NeedsReply {
+            let mut group: Vec<&Row> = rows.iter().filter(snoozed).collect();
+            group.sort_by_key(|r| (r.snoozed_until, r.since));
+            groups.push((crate::lang::tr("稍后再说", "Snoozed"), group));
+        }
+    }
+    let mut out = String::new();
+    for (heading, group) in groups {
         if group.is_empty() {
             continue;
         }
-        group.sort_by_key(|r| r.since);
         out.push_str(&crate::trf!("{heading}（{}）\n", "{heading} ({})\n", group.len()));
         for r in group {
             let task = r.task.as_deref().map(|t| crate::trf!("  任务「{t}」", "  task \"{t}\"")).unwrap_or_default();
@@ -384,6 +402,10 @@ pub fn status_text(rows: &[Row], now: u64) -> String {
                 let why = q.reason.description();
                 out.push_str(&crate::trf!("    消息排队 {} 条，最早一条已等 {age}（{why}）。\n",
                     "    Messages queued: {}. Oldest has waited {age} ({why}).\n", q.count));
+            }
+            if let Some(until) = r.snoozed_until.filter(|&until| until > now) {
+                let back = format_age((until - now).max(60));
+                out.push_str(&crate::trf!("    稍后再说：{back}后回到「在等你」\n", "    Snoozed: back in Waiting for you in {back}\n"));
             }
             if let Some(what) = r.waiting_for.as_deref() {
                 out.push_str(&crate::trf!("    在等：{}\n", "    Waiting on: {}\n", one_line(what, 140)));
@@ -1023,6 +1045,7 @@ mod tests {
             waiting_for: None,
             wait_kind: Default::default(),
             wait_id: None,
+            snoozed_until: None,
             ask: None,
             task_signoff: None,
             cwd: "/w".into(),
@@ -1102,6 +1125,31 @@ mod tests {
         assert!(text.contains("消息排队 2 条"));
         assert!(text.contains("对话正在等待批准"));
         assert!(!status_text_with_terminal(&[], &terminal, 99).contains("排队"));
+    }
+
+    #[test]
+    fn a_snoozed_wait_is_listed_as_snoozed_in_text_and_json_until_its_time() {
+        let snoozed = Row {
+            waiting_for: Some("Merge it?".into()),
+            wait_id: Some("w-00aa-2".into()),
+            snoozed_until: Some(1000 + 2 * 3600),
+            ..row("c-1", "Login", None, Status::NeedsReply, 900, None)
+        };
+        let other = row("c-2", "Docs", None, Status::NeedsReply, 950, None);
+        let text = status_text(&[snoozed.clone(), other.clone()], 1000);
+        let heading = |zh: &'static str, en: &'static str, n: usize| crate::trf!("{}（{n}）", "{} ({n})", crate::lang::tr(zh, en));
+        let lines: Vec<&str> = text.lines().collect();
+        let reply = lines.iter().position(|l| *l == heading("等你回复", "Needs reply", 1)).unwrap_or_else(|| panic!("{text}"));
+        let asleep = lines.iter().position(|l| *l == heading("稍后再说", "Snoozed", 1)).unwrap_or_else(|| panic!("{text}"));
+        assert!(lines[reply + 1].ends_with("[c-2]") && lines[asleep + 1].ends_with("[c-1]") && reply < asleep, "{text}");
+        let back = crate::trf!("    稍后再说：{}后回到「在等你」", "    Snoozed: back in Waiting for you in {}", format_age(2 * 3600));
+        assert_eq!(lines[asleep + 2], back, "{text}");
+        let json = serde_json::to_value([&snoozed, &other]).unwrap();
+        assert_eq!((json[0]["status"].as_str(), json[0]["snoozed_until"].as_u64()), (Some("needs_reply"), Some(8200)));
+        assert_eq!(json[1].get("snoozed_until"), None);
+        // Its time has come: back under Needs reply, with no Snoozed group.
+        let later = status_text(&[snoozed, other], 8200);
+        assert!(later.contains(&heading("等你回复", "Needs reply", 2)) && !later.contains(crate::lang::tr("稍后再说", "Snoozed")), "{later}");
     }
 
     #[test]

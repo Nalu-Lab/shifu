@@ -76,6 +76,7 @@ import {
   languageSet,
   taskRecordNew,
   taskRecordUnread,
+  signoffsAwaiting,
 } from "./api";
 import { handleLanguageMenu, initLanguage } from "./language";
 import { routeMenu } from "./menuroute";
@@ -127,6 +128,7 @@ import {
   reportError,
   receiveAgents,
   setActiveAgent,
+  setAwaitingSignoffs,
   setCurrent,
   setTaskFile,
   setWindowFocused,
@@ -1235,6 +1237,10 @@ async function main() {
   await listen("tasks-changed", () => void syncTasks());
   // A change written between the first read and the listener being in place would wait for the next one.
   void syncTasks();
+  // Tasks awaiting the master's sign-off (read-only rows of Waiting for you): read again when a sign-off is recorded.
+  const syncSignoffs = () => signoffsAwaiting().then(setAwaitingSignoffs, reportError);
+  await listen("signoffs-changed", () => void syncSignoffs());
+  void syncSignoffs();
   await prepareLaunchDir(taskDir(file.current));
   // First open: the one-screen guide (docs/ONBOARDING.md, 第 3 阶段). A failed read shows nothing. Only the
   // user's own tasks count: having opened the 项目经理 or a bot does not make it a returning start (#313).

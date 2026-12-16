@@ -47,6 +47,10 @@ pub struct AgentView {
     /// The id of the wait the hooks recorded (`Agent::wait`); absent when there is none.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub wait_id: Option<String>,
+    /// "Not now": that wait is put aside until then (Unix seconds; `shifu::snooze`), and is left out of Waiting for you,
+    /// the Dock badge and ⌘J. Absent once its time has come, so the list changes then and the page is told.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub snoozed_until: Option<u64>,
     /// Claude's session id as the hooks recorded it; Jev's log names turns by it. `None` before the first hook.
     pub session_id: Option<String>,
     /// The pane shown when a reply was composed. A resume may reuse the session on a different pane.
@@ -145,6 +149,7 @@ pub fn build_view(
         pane_id: agent.pane_id.clone().filter(|_| wait_id.as_deref().is_some_and(|id| shifu::inbox::active_reply(agent, id))),
         wait_kind,
         wait_id,
+        snoozed_until: None,
         session_id: agent.session_id.clone(),
         turn_done: agent.turn_done,
         rev: agent.rev,
@@ -154,6 +159,18 @@ pub fn build_view(
         held: None,
         ask: None,
     }
+}
+
+/// Fills `snoozed_until` on the views of `agents` (whose `status` is already the effective one) and removes the snoozes
+/// that are stale: their wait ended or was replaced, or their time came (`shifu::snooze::prune`).
+fn apply_snoozes(views: &mut [AgentView], agents: &[Agent], home: &Path, now: u64) {
+    let snoozes = shifu::snooze::Snoozes::load(home);
+    if snoozes.is_empty() { return; }
+    for view in views.iter_mut() {
+        let Some(agent) = agents.iter().find(|a| a.name == view.name) else { continue };
+        view.snoozed_until = snoozes.of(agent, agent.status, now);
+    }
+    shifu::snooze::prune(home, &snoozes, agents, now);
 }
 
 /// Fills `ask` on the views of conversations that wait on the person (a finished turn, or asleep since); `open`
@@ -380,10 +397,26 @@ fn collect(branches: &Branches, pending: &PendingQuestions, held: &HeldMessages,
         agent.status = status;
     }
     views.sort_by(|a, b| a.name.cmp(&b.name));
+    apply_snoozes(&mut views, &agents, &agent::shifu_home(), agent::now_secs());
     attach_asks(&mut views, &agents, || shifu::ask_you::OpenAsks::load(&agent::shifu_home()));
     pending.apply(&mut views);
     held.apply(&mut views, agent::now_secs(), !crate::ui_chinese());
     (agents, views)
+}
+
+/// Whether any task's sign-off history changed since the last look, by the name, size and time of each file in
+/// `signoffs/` (each sign-off appends a line to its task's file). The first look only takes note.
+#[derive(Default)]
+struct SignoffsWatch(Option<Vec<(std::ffi::OsString, u64, std::time::SystemTime)>>);
+
+impl SignoffsWatch {
+    fn changed(&mut self, home: &Path) -> bool {
+        let mut now: Vec<_> = std::fs::read_dir(home.join("signoffs")).into_iter().flatten().flatten()
+            .filter_map(|e| e.metadata().ok().map(|m| (e.file_name(), m.len(), m.modified().unwrap_or(std::time::UNIX_EPOCH))))
+            .collect();
+        now.sort();
+        matches!(self.0.replace(now.clone()), Some(before) if before != now)
+    }
 }
 
 pub fn window_title(waiting: usize) -> String {
@@ -417,7 +450,14 @@ pub fn spawn_watcher(app: AppHandle) {
         let mut inbox = shifu::inbox::InboxPump::default();
         let mut newcomers = crate::taskgoals::NewcomerWatcher::default();
         let mut task_list = crate::tasks::FileWatch::default();
+        let mut signoffs = SignoffsWatch::default();
         loop {
+            // A sign-off was recorded (`shifu sign`): the page reads the tasks awaiting the master's again.
+            if signoffs.changed(&agent::shifu_home())
+                && let Err(e) = app.emit("signoffs-changed", ())
+            {
+                eprintln!("shifu-app: emit signoffs-changed failed: {e}");
+            }
             // The task list changed on disk, by the app or from outside it (#415): the page reads it again.
             if task_list.changed(&crate::tasks::file_path(&app.state::<crate::config::Config>()))
                 && let Err(e) = app.emit("tasks-changed", ())
@@ -830,6 +870,51 @@ mod tests {
         // Its pane is gone: it waits on nobody now, whatever the record still says.
         let json = serde_json::to_value(build_view(&record, &panes(&[]), None, None)).unwrap();
         assert_eq!((json["wait_kind"].as_str(), json.get("wait_id")), (Some("none"), None));
+    }
+
+    #[test]
+    fn a_snoozed_wait_carries_its_time_to_the_page_until_it_comes_and_stale_snoozes_are_pruned() {
+        let home = std::env::temp_dir().join(format!("dq5-view-snooze-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&home);
+        std::fs::create_dir_all(&home).unwrap();
+        let mut a = agent("a", Status::NeedsReply, Some("%1"));
+        a.wait = a.wait.begin(shifu::status::WaitKind::TurnQuestion, "Stop", "k".into(), None);
+        let mut b = agent("b", Status::NeedsReply, Some("%2"));
+        b.wait = b.wait.begin(shifu::status::WaitKind::TurnDone, "Stop", "k".into(), None);
+        let id = |x: &Agent| x.wait.current.as_ref().unwrap().id.clone();
+        shifu::snooze::set(&home, &a, &id(&a), 5000, 1000).unwrap();
+        shifu::snooze::set(&home, &b, &id(&b), 5000, 1000).unwrap();
+        let live = panes(&[("%1", false), ("%2", false)]);
+        let views = |agents: &[Agent], now: u64| {
+            let mut views: Vec<AgentView> = agents.iter().map(|x| build_view(x, &live, None, None)).collect();
+            apply_snoozes(&mut views, agents, &home, now);
+            views.iter().map(|v| v.snoozed_until).collect::<Vec<_>>()
+        };
+        assert_eq!(views(&[a.clone(), b.clone()], 1000), [Some(5000), Some(5000)]);
+        // b's agent answered in its terminal and asked again: a new wait, shown at once; its old snooze goes.
+        b.wait = b.wait.ended().begin(shifu::status::WaitKind::TurnDone, "Stop", "k2".into(), None);
+        assert_eq!(views(&[a.clone(), b.clone()], 1000), [Some(5000), None]);
+        assert_eq!(std::fs::read_dir(home.join("snoozes")).unwrap().count(), 1);
+        // a's time comes: shown again, and its snooze is gone too.
+        assert_eq!(views(&[a.clone(), b.clone()], 5000), [None, None]);
+        assert_eq!(std::fs::read_dir(home.join("snoozes")).unwrap().count(), 0);
+        std::fs::remove_dir_all(home).unwrap();
+    }
+
+    #[test]
+    fn the_watcher_notices_a_new_sign_off_line() {
+        let home = std::env::temp_dir().join(format!("dq5-signoffs-watch-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&home);
+        std::fs::create_dir_all(&home).unwrap();
+        let mut watch = SignoffsWatch::default();
+        assert!(!watch.changed(&home), "the first look only takes note");
+        std::fs::create_dir(home.join("signoffs")).unwrap();
+        std::fs::write(home.join("signoffs/t-1.jsonl"), "one\n").unwrap();
+        assert!(watch.changed(&home));
+        assert!(!watch.changed(&home));
+        std::fs::write(home.join("signoffs/t-1.jsonl"), "one\ntwo\n").unwrap();
+        assert!(watch.changed(&home));
+        std::fs::remove_dir_all(home).unwrap();
     }
 
     #[test]

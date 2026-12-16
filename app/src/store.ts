@@ -1,8 +1,9 @@
 import { workbenchOnlyText } from "./attacherror";
 import { markAgents, recordViewed, type Seen } from "./attention";
 import type { AgentView, AgentsSnapshot } from "./format";
-import { type Task, type TaskFile, waitingList } from "./tasks";
-import { type WaitingSeen, recordWaitingOpened } from "./waitingseen";
+import { type AwaitingSignoff, type Task, type TaskFile, signoffRows, waitingList } from "./tasks";
+import { type WaitingSeen, forgetWaitingOpened, recordWaitingOpened } from "./waitingseen";
+import { isSnoozed } from "./snooze";
 
 type Listener = () => void;
 
@@ -16,6 +17,8 @@ let agentOrder: Readonly<Record<string, readonly string[]>> = {};
 let currentId: string | null = null;
 let seen: Seen = {};
 let waitingOpened: WaitingSeen = {};
+/** Tasks awaiting the master's sign-off (`signoffs_awaiting`), listed read-only under Waiting for you. */
+let awaitingSignoffs: readonly AwaitingSignoff[] = [];
 let activeAgent: string | null = null;
 let windowFocused = true;
 /** The front panel counts as seen only once it has stayed there this long: opening a conversation first restores
@@ -51,6 +54,8 @@ let pendingCliTabs: Record<string, string> = {};
 export const getAgents = () => agents;
 export const getTasks = () => tasks;
 export const getWaitingList = () => waitingList(tasks, agents, waitingOpened);
+/** The read-only sign-off rows of Waiting for you; not counted in the Dock badge (tasks.ts `signoffRows`). */
+export const getSignoffRows = () => signoffRows(tasks, awaitingSignoffs);
 export const getProjectOrder = () => projectOrder;
 export const getTaskOrder = () => taskOrder;
 export const getAgentOrder = () => agentOrder;
@@ -65,15 +70,22 @@ export const findAgent = (name: string) => agents.find((a) => a.name === name);
 function refresh(): void {
   const viewed = viewSettled && activeAgent !== unreadHold ? activeAgent : null;
   const waiting = windowFocused && viewed ? rawAgents.find((agent) => agent.name === viewed) : undefined;
-  // A timestamp alone cannot tell two consecutive questions in the same second apart.
-  if (waiting?.status === "needs_reply" && waiting.wait_id && !waiting.pending_questions?.length) {
-    const opened = recordWaitingOpened(waitingOpened, waiting);
-    if (opened !== waitingOpened) {
-      waitingOpened = opened;
-      waitingOpenedListeners.forEach((listener) => listener(waitingOpened));
-    }
+  const now = Date.now() / 1000;
+  let opened = waitingOpened;
+  // A timestamp alone cannot tell two consecutive questions in the same second apart. A snoozed wait is not marked
+  // opened by being looked at: it comes back unseen when its time comes.
+  if (waiting?.status === "needs_reply" && waiting.wait_id && !waiting.pending_questions?.length && !isSnoozed(waiting, now)) {
+    opened = recordWaitingOpened(opened, waiting);
   }
-  const next = recordViewed(seen, rawAgents, viewed, windowFocused);
+  // Snoozed here, from the CLI or from the phone: whatever said it was opened before is forgotten (step 5).
+  for (const agent of rawAgents) if (isSnoozed(agent, now)) opened = forgetWaitingOpened(opened, agent);
+  if (opened !== waitingOpened) {
+    waitingOpened = opened;
+    waitingOpenedListeners.forEach((listener) => listener(waitingOpened));
+  }
+  // Nor is it read by being in front: it comes back as new.
+  const snoozedInFront = !!waiting && isSnoozed(waiting, now);
+  const next = recordViewed(seen, rawAgents, snoozedInFront ? null : viewed, windowFocused);
   if (next !== seen) {
     seen = next;
     seenListeners.forEach((l) => l(seen));
@@ -113,7 +125,7 @@ export function initWaitingOpened(initial: WaitingSeen): void {
 /** Called only after a user-requested opening succeeded. Polling and active-panel restoration do not dismiss. */
 export function dismissWaitingFor(name: string): void {
   const agent = agents.find((a) => a.name === name);
-  if (!agent) return;
+  if (!agent || isSnoozed(agent, Date.now() / 1000)) return;
   const next = recordWaitingOpened(waitingOpened, agent);
   if (next === waitingOpened) return;
   waitingOpened = next;
@@ -238,4 +250,10 @@ export function reportError(e: unknown): void {
 /** Something the person should know that is not a failure, shown where errors are (the sidebar footer). */
 export function reportNotice(message: string): void {
   for (const l of errorListeners) l(message);
+}
+
+/** The tasks awaiting the master's sign-off, as the backend read them (`signoffs_awaiting`). */
+export function setAwaitingSignoffs(next: readonly AwaitingSignoff[]): void {
+  awaitingSignoffs = next;
+  emit();
 }
