@@ -61,6 +61,8 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - run: brew install tmux
       - run: cargo test --locked
+      # Here the file system records creation times, so the smoke test's removal is exercised too.
+      - run: python3 scripts/dev/test_smoke_agent_files.py
 
   app:
     name: Desktop frontend (test + build)

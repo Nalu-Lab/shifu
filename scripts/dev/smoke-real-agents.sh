@@ -40,13 +40,23 @@ logs_parent=${TMPDIR:-/tmp}
 only=1,2,3,4,5
 while [ $# -gt 0 ]; do
   case $1 in
-    --logs) logs_parent=${2:?--logs needs a folder}; shift 2 ;;
-    --only) only=${2:?--only needs scenario numbers}; shift 2 ;;
+    --logs|--only)
+      [ $# -ge 2 ] && [ -n "$2" ] || { echo "smoke-real-agents: $1 needs a value (--only takes scenario numbers 1 to 5)" >&2; exit 2; }
+      if [ "$1" = --logs ]; then logs_parent=$2; else only=$2; fi
+      shift 2 ;;
     -h|--help) sed -n '2,/^set -u/p' "$0" | sed '$d; s/^# \{0,1\}//'; exit 0 ;;
     *) echo "smoke-real-agents: unknown argument $1" >&2; exit 2 ;;
   esac
 done
+case ",$only," in
+  *,,*|*[!0-9,]*|*[06-9]*|*[0-9][0-9]*) echo "smoke-real-agents: --only takes scenario numbers 1 to 5, like 1,4" >&2; exit 2 ;;
+esac
 wants() { case ",$only," in *",$1,"*) return 0 ;; *) return 1 ;; esac; }
+# The agents' own folders must be the default ones: the cleanup looks there, and so does Shifu for their transcripts.
+for v in CODEX_HOME CLAUDE_CONFIG_DIR; do
+  eval "val=\${$v-}"
+  [ -n "$val" ] && { echo "smoke-real-agents: $v is set; run it with the agents' default folders" >&2; exit 2; }
+done
 
 claude_model=${SMOKE_CLAUDE_MODEL:-haiku}
 codex_model=${SMOKE_CODEX_MODEL:-gpt-6-luna}
@@ -105,7 +115,7 @@ mkdir -p "$SHIFU_HOME"
 # run's lines: other conversations write them at the same moment, and rewriting them could lose theirs.
 clean_agent_files() {
   [ -f "$stamp" ] || return 0
-  python3 "$repo/scripts/dev/smoke_agent_files.py" "$HOME" "$stamp" "$token" "$log" "$SHIFU_HOME"
+  python3 "$repo/scripts/dev/smoke_agent_files.py" "$HOME" "$stamp" "$t" "$log" "$SHIFU_HOME" || cleanup_failed=yes
 }
 
 tmux_bin() { cat "$SHIFU_HOME/tmux-bin" 2>/dev/null || command -v tmux; }
@@ -113,6 +123,7 @@ tmux_bin() { cat "$SHIFU_HOME/tmux-bin" 2>/dev/null || command -v tmux; }
 # Stops the pump and the private tmux server (the agents end with their panes), then deals with the agents' files.
 # Runs once: at the end of the run, or on any earlier exit.
 finished=no
+cleanup_failed=no
 finish() {
   [ $finished = yes ] && return 0
   finished=yes
@@ -227,7 +238,14 @@ claude_ready() {
   [ "$(row "$name" 'r["status"]')" = exited ] && return 2
   turn_over "$name"
 }
-codex_ready() { turn_over "$1" || pane_has "$1" "Ask Codex to do anything"; }
+# Codex is ready when its composer shows with no dialog over it, as `bridge::codex_startup_prompt` judges it, or once
+# Shifu's hooks say its turn is over.
+codex_dialog() { screen "$1" | grep -Eq "Hooks need review|need review|Do you trust|Would you like|Enter to confirm|› 1\."; }
+codex_ready() {
+  turn_over "$1" && return 0
+  codex_dialog "$1" && return 1
+  pane_has "$1" "Ask Codex to do anything"
+}
 pane_of() { python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["pane_id"])' "$SHIFU_HOME/agents/$1.json"; }
 
 results=
@@ -277,10 +295,14 @@ ask_round_trip() {
 # (`sign::refuse_conversation`), and whoever runs this script before a release usually is one. So the command runs in
 # a pane of a second private tmux server ("smoke-person", in this run's own socket folder), which no Shifu home
 # records: outside every conversation, with a terminal of its own, as a person's terminal window is. It can only
-# answer questions of this run's temporary Shifu home.
+# answer questions of this run's temporary Shifu home. Its HOME is a folder of the run holding only links to the
+# agents' folders (where Shifu finds their transcripts): that check also asks the Shifu servers of the standard homes
+# under HOME (~/.shifu, ~/.shifu/app) for their panes, and the running Shifu is not to be asked anything.
 as_person() {
   out=$1; shift
-  printf '#!/bin/sh\n"%s" "$@" > "%s" 2>&1\necho $? > "%s.status"\n' "$bin" "$out" "$out" > "$t/person.sh"
+  mkdir -p "$t/person-home"
+  for d in .claude .codex; do [ -e "$t/person-home/$d" ] || ln -s "$HOME/$d" "$t/person-home/$d"; done
+  printf '#!/bin/sh\nHOME="%s" "%s" "$@" > "%s" 2>&1\necho $? > "%s.status"\n' "$t/person-home" "$bin" "$out" "$out" > "$t/person.sh"
   rm -f "$out.status"
   "$(tmux_bin)" -L smoke-person new-session -d -x 120 -y 30 sh "$t/person.sh" "$@" || return 1
   wait_for 60 test -s "$out.status" || return 1
@@ -309,6 +331,8 @@ if wants 1 || wants 4; then
     save_screen "$codex" 1-codex-start
     if pane_has "$codex" "Hooks need review" || pane_has "$codex" "need review"; then
       wants 1 && report 1 FAIL "Codex asks to review hooks (see 1-codex-start.pane.txt)"
+    elif codex_dialog "$codex"; then
+      wants 1 && report 1 FAIL "Codex shows a question at start (see 1-codex-start.pane.txt)"
     elif [ $ready = no ]; then
       wants 1 && report 1 FAIL "Codex was not ready within ${start_timeout}s (see 1-codex-start.pane.txt)"
     else
@@ -335,9 +359,11 @@ if wants 2 || wants 3; then
     save_screen "$claude" 2-claude-start
     if [ $ready = no ]; then
       wants 2 && report 2 FAIL "Claude was not ready within ${start_timeout}s (see 2-claude-start.pane.txt)"
+      wants 3 && report 3 FAIL "Claude was not ready within ${start_timeout}s (see 2-claude-start.pane.txt)"
     else
-      tell "$claude" "What is 17 + 25? Reply with only the number."
-      if wait_for "$turn_timeout" last_has "$claude" 42; then
+      wants 2 && tell "$claude" "What is 17 + 25? Reply with only the number."
+      if ! wants 2; then :
+      elif wait_for "$turn_timeout" last_has "$claude" 42; then
         save_screen "$claude" 2-claude-answer
         wants 2 && report 2 PASS "Claude ($claude_model) started and answered 42"
       else
@@ -383,7 +409,12 @@ if wants 5; then
         for who in reader control; do
           eval "name=\$$who; done_=\$${who}_end"
           [ -n "$done_" ] && continue
-          if status_is "$name" needs_approval; then eval "${who}_end=asked"
+          if status_is "$name" needs_approval; then
+            # Only a question about this file counts; another one (a shell command, say) says nothing of the folder.
+            case $(row "$name" 'r.get("waiting_for") or ""') in
+              *note.txt*) eval "${who}_end=asked" ;;
+              *) eval "${who}_end=other" ;;
+            esac
           elif last_has "$name" "$secret"; then eval "${who}_end=read"
           fi
         done
@@ -395,6 +426,8 @@ if wants 5; then
         read/asked) report 5 PASS "Claude read the remembered folder's file without asking; without the folder remembered it asked" ;;
         asked/*) report 5 FAIL "Claude asked for permission to read the remembered folder (see 5-claude-read.pane.txt)" ;;
         read/read) report 5 FAIL "the control conversation read the file without asking too, so the check proves nothing (see 5-control-read.pane.txt)" ;;
+        read/other) report 5 FAIL "the control conversation asked about something else than the file (see 5-control-read.pane.txt)" ;;
+        other/*) report 5 FAIL "Claude asked about something else than the file (see 5-claude-read.pane.txt)" ;;
         read/) report 5 FAIL "the control conversation neither asked nor read within ${turn_timeout}s (see 5-control-read.pane.txt)" ;;
         *) report 5 FAIL "Claude did not reply with the file's contents within ${turn_timeout}s (see 5-claude-read.pane.txt)" ;;
       esac
@@ -417,5 +450,9 @@ finish
   sed 's/^/  /' "$log/home-files-touched.txt"
   echo "Of those, removed again (made by this run alone):"
   sed 's/^/  /' "$log/home-files-removed.txt"
+  if [ $cleanup_failed = yes ]; then
+    echo "COULD NOT REMOVE (remove by hand):"
+    sed 's/^/  /' "$log/home-files-not-removed.txt" 2>/dev/null
+  fi
 } | tee "$log/summary.txt"
-[ "$total_fail" -eq 0 ]
+[ "$total_fail" -eq 0 ] && [ $cleanup_failed = no ]

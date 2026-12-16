@@ -1,5 +1,5 @@
 """scripts/dev/smoke_agent_files.py runs at the end of the real-agent smoke test, on the person's own ~/.claude and
-~/.codex. It may remove only what that run's agents created for that run; everything else it may at most list, and
+~/.codex. It may remove only what belongs to that run's own conversations; everything else it may at most list, and
 files that may hold credentials it never opens."""
 import json
 import os
@@ -10,12 +10,19 @@ import time
 import unittest
 from pathlib import Path
 
-SCRIPT = Path(__file__).resolve().parent / "smoke_agent_files.py"
+HERE = Path(__file__).resolve().parent
+SCRIPT = HERE / "smoke_agent_files.py"
 TOKEN = "smoke-real-Ab12Cd"
-SESSION = "c9b665a7-5aef-4107-b80b-9c4b20afeedf"
-THREAD = "01a27f40-37aa-7222-9478-dd015c5ec826"
+CLAUDE = "c9b665a7-5aef-4107-b80b-9c4b20afeedf"      # the run's Claude conversation, recorded by Shifu
+CODEX = "01a27f40-37aa-7222-9478-dd015c5ec826"       # the run's Codex conversation, known from its transcript
+UNPROMPTED = "01a27f41-1bea-70e0-a64d-d416096af6bf"  # the run's Codex never prompted: only its shell snapshot says so
+OTHER = "01a27f37-a070-7011-a05a-997cb03694f0"       # another conversation, started during the run, quoting the folder
 # Removing needs to know when a file was created; Linux does not say, and then nothing is removed.
 BIRTH = hasattr(os.stat(__file__), "st_birthtime")
+
+
+def slug(path):
+    return "".join(c if c.isalnum() else "-" for c in str(path))
 
 
 class SmokeAgentFiles(unittest.TestCase):
@@ -24,17 +31,18 @@ class SmokeAgentFiles(unittest.TestCase):
         self.root = Path(self.temp.name)
         self.home = self.root / "home"
         self.log = self.root / "log"
-        self.shifu = self.root / "shifu-home"
+        self.run_folder = self.root / TOKEN
+        self.shifu = self.run_folder / "home"
         for d in (self.home, self.log, self.shifu / "agents"):
             d.mkdir(parents=True)
-        project = f"/private/tmp/{TOKEN}/project-claude"
+        claude_project = self.run_folder / "project-claude"
         # Present before the run began: never removed, even when they mention the run (the caller's own transcript
-        # quotes the token; a shared file gets the run's lines appended).
+        # quotes the folder; a shared file gets the run's lines appended).
         self.before = {
             "caller": self.write(".claude/projects/-Users-me-work/caller.jsonl", f"I ran the smoke test in {TOKEN}\n"),
             "history": self.write(".claude/history.jsonl", "{}\n"),
             "index": self.write(".codex/session_index.jsonl", "{}\n"),
-            "old snapshot": self.write(f".codex/shell_snapshots/{THREAD}.old.sh", f"cd /private/tmp/{TOKEN}\n"),
+            "old snapshot": self.write(f".codex/shell_snapshots/{CODEX}.old.sh", "cd /\n"),
             "auth": self.write(".codex/auth.json", '{"tokens": "secret"}\n'),
             "untouched": self.write(".codex/sessions/2026/12/15/rollout-other.jsonl", "nothing of the run\n"),
             "config": self.write_abs(self.home / ".claude.json", "{}\n"),
@@ -45,28 +53,39 @@ class SmokeAgentFiles(unittest.TestCase):
         time.sleep(1.2)
         # Written during the run.
         self.append(self.before["caller"], f"{TOKEN}\n")
-        self.append(self.before["history"], json.dumps({"project": project}) + "\n")
-        self.append(self.before["index"], json.dumps({"id": THREAD, "cwd": f"/private/tmp/{TOKEN}/project-codex"}) + "\n")
-        self.append(self.before["old snapshot"], "touched again\n")
+        self.append(self.before["history"], json.dumps({"project": str(claude_project)}) + "\n")
+        self.append(self.before["index"], json.dumps({"id": CODEX}) + "\n")
+        self.append(self.before["old snapshot"], f"cd {self.run_folder}\n")
         self.append(self.before["auth"], f"{TOKEN}\n")
-        self.append(self.before["config"], json.dumps({"projects": {project: {}}}) + "\n")
-        slug = f"-private-tmp-{TOKEN}-project-claude"
+        self.append(self.before["config"], json.dumps({"projects": {str(claude_project): {}}}) + "\n")
+        meta = lambda thread, cwd: json.dumps({"type": "session_meta", "payload": {"id": thread, "cwd": str(cwd)}}) + "\n"
         self.made = {
-            "transcripts": self.write(f".claude/projects/{slug}/{SESSION}.jsonl", f'{{"cwd": "{project}"}}\n'),
-            "file history": self.write(f".claude/file-history/{SESSION}/starter.json", "{}\n"),
-            "session env": self.write(f".claude/session-env/{SESSION}/starter", ""),
-            "rollout": self.write(f".codex/sessions/2026/12/16/rollout-x-{THREAD}.jsonl", f"cwd /private/tmp/{TOKEN}\n"),
-            "snapshot": self.write(f".codex/shell_snapshots/{THREAD}.1797.sh", f"export SHIFU_HOME=/private/tmp/{TOKEN}\n"),
-            "lock": self.write(f".codex/thread-writer-locks/{THREAD}.lock", ""),
-            "capabilities": self.write(f".codex/tui-thread-reference-capabilities/{THREAD}", ""),
+            "transcripts": self.write(f".claude/projects/{slug(claude_project)}/{CLAUDE}.jsonl", f'{{"cwd": "{claude_project}"}}\n'),
+            "file history": self.write(f".claude/file-history/{CLAUDE}/starter.json", "{}\n"),
+            "session env": self.write(f".claude/session-env/{CLAUDE}/starter", ""),
+            "rollout": self.write(f".codex/sessions/2026/12/16/rollout-2026-12-16T06-31-33-{CODEX}.jsonl",
+                                  meta(CODEX, self.run_folder / "project-codex")),
+            "snapshot": self.write(f".codex/shell_snapshots/{CODEX}.1797.sh", "cd /\n"),
+            "lock": self.write(f".codex/thread-writer-locks/{CODEX}.lock", ""),
+            "capabilities": self.write(f".codex/tui-thread-reference-capabilities/{CODEX}", ""),
+            "unprompted snapshot": self.write(f".codex/shell_snapshots/{UNPROMPTED}.1798.sh",
+                                              f"export SHIFU_HOME={self.shifu}\nexport PATH=/bin\n"),
+            "unprompted lock": self.write(f".codex/thread-writer-locks/{UNPROMPTED}.lock", ""),
         }
-        # Created during the run by another conversation, about something else: not the run's.
-        self.other = self.write(".codex/shell_snapshots/01a27f37-a070-7011-a05a-997cb03694f0.1.sh", "cd /Users/me\n")
-        (self.shifu / "agents/claude-project-claude.json").write_text(json.dumps({"session_id": SESSION}))
-        # A Codex that was never prompted has no session id in Shifu: its files are found by their names.
+        # Created during the run by another conversation that quotes the run folder: not the run's.
+        self.other = {
+            "rollout": self.write(f".codex/sessions/2026/12/16/rollout-2026-12-16T06-31-40-{OTHER}.jsonl",
+                                  meta(OTHER, "/Users/me/work") + f'{{"text": "look at {self.run_folder}/home"}}\n'),
+            "snapshot": self.write(f".codex/shell_snapshots/{OTHER}.1.sh", f"# SHIFU_HOME={self.shifu} is not exported\n"),
+            "lock": self.write(f".codex/thread-writer-locks/{OTHER}.lock", ""),
+        }
+        (self.shifu / "agents/claude-project-claude.json").write_text(json.dumps({"session_id": CLAUDE}))
         (self.shifu / "agents/codex-project-codex.json").write_text(json.dumps({"session_id": None}))
 
     def tearDown(self):
+        for dirpath, dirnames, _ in os.walk(self.root):
+            for d in dirnames:
+                os.chmod(os.path.join(dirpath, d), 0o700)
         self.temp.cleanup()
 
     def write(self, rel, text):
@@ -83,8 +102,8 @@ class SmokeAgentFiles(unittest.TestCase):
 
     def run_script(self, *args):
         argv = [sys.executable, str(SCRIPT), *args] if args else [
-            sys.executable, str(SCRIPT), str(self.home), str(self.stamp), TOKEN, str(self.log), str(self.shifu)]
-        return subprocess.run(argv, capture_output=True, text=True)
+            sys.executable, str(SCRIPT), str(self.home), str(self.stamp), str(self.run_folder), str(self.log), str(self.shifu)]
+        return subprocess.run(argv, capture_output=True, text=True, timeout=60)
 
     def listed(self, name):
         return set((self.log / name).read_text().splitlines())
@@ -95,20 +114,20 @@ class SmokeAgentFiles(unittest.TestCase):
         touched = self.listed("home-files-touched.txt")
         for key in ("history", "index", "old snapshot", "config"):
             self.assertIn(str(self.before[key]), touched, key)
-        for key in ("transcripts", "file history", "rollout", "snapshot", "lock", "capabilities"):
+        for key in ("transcripts", "file history", "rollout", "snapshot", "lock", "capabilities", "unprompted snapshot"):
             self.assertIn(str(self.made[key]), touched, key)
         self.assertNotIn(str(self.before["auth"]), touched, "a credential file is never opened")
         self.assertNotIn(str(self.before["caller"]), touched, "another project's transcript is not the run's")
         self.assertNotIn(str(self.before["untouched"]), touched)
-        self.assertNotIn(str(self.other), touched)
 
-    def test_removes_only_what_the_run_created(self):
+    def test_removes_only_the_run_s_own_conversations(self):
         out = self.run_script()
         self.assertEqual(out.returncode, 0, out.stderr)
         for key, path in self.before.items():
             self.assertTrue(path.exists(), f"{key} must stay")
-        self.assertIn(TOKEN, self.before["history"].read_text(), "a shared file is not rewritten")
-        self.assertTrue(self.other.exists(), "another conversation's file stays")
+        self.assertIn(str(self.run_folder), self.before["history"].read_text(), "a shared file is not rewritten")
+        for key, path in self.other.items():
+            self.assertTrue(path.exists(), f"another conversation's {key} stays, though it quotes the run folder")
         if not BIRTH:
             self.assertEqual(self.listed("home-files-removed.txt"), set())
             for key, path in self.made.items():
@@ -116,12 +135,28 @@ class SmokeAgentFiles(unittest.TestCase):
             return
         removed = self.listed("home-files-removed.txt")
         for key, path in self.made.items():
-            self.assertFalse(path.exists(), f"{key} was made by the run and is removed")
-        slug_dir = self.made["transcripts"].parent
-        self.assertIn(str(slug_dir), removed, "the run's own project folder goes whole")
+            self.assertFalse(path.exists(), f"{key} belongs to the run and is removed")
+        self.assertIn(str(self.made["transcripts"].parent), removed, "the run's own project folder goes whole")
         self.assertIn(str(self.made["file history"].parent), removed)
         self.assertTrue((self.home / ".codex/sessions/2026/12/16").is_dir(), "the dated folder holding it stays")
         self.assertTrue((self.home / ".claude/projects").is_dir())
+
+    def test_a_fifo_does_not_stop_it(self):
+        os.mkfifo(self.home / ".codex/new.fifo")
+        out = self.run_script()
+        self.assertEqual(out.returncode, 0, out.stderr)
+
+    @unittest.skipUnless(BIRTH, "nothing is removed without creation times")
+    def test_what_could_not_be_removed_is_reported_and_fails(self):
+        stuck = self.made["transcripts"].parent / "sub"
+        stuck.mkdir()
+        (stuck / "kept.jsonl").write_text("x")
+        os.chmod(stuck, 0o500)
+        out = self.run_script()
+        self.assertEqual(out.returncode, 1, out.stderr)
+        self.assertNotIn(str(self.made["transcripts"].parent), self.listed("home-files-removed.txt"))
+        self.assertTrue(any(line.startswith(str(self.made["transcripts"].parent))
+                            for line in self.listed("home-files-not-removed.txt")))
 
     def test_refuses_wrong_arguments_and_changes_nothing(self):
         out = self.run_script(str(self.home))
@@ -133,17 +168,30 @@ class SmokeAgentFiles(unittest.TestCase):
 
 class SmokeScriptArguments(unittest.TestCase):
     """The smoke test itself starts real agents; only what it does before that is checked here."""
-    SH = Path(__file__).resolve().parent / "smoke-real-agents.sh"
+    SH = HERE / "smoke-real-agents.sh"
 
-    def test_help_and_a_wrong_argument_start_nothing(self):
+    def run_sh(self, *args, env=None):
+        return subprocess.run(["sh", str(self.SH), *args], capture_output=True, text=True, env=env, timeout=60)
+
+    def test_help_and_wrong_arguments_start_nothing(self):
         with tempfile.TemporaryDirectory(prefix="shifu-smoke-args-") as logs:
-            out = subprocess.run(["sh", str(self.SH), "--help"], capture_output=True, text=True)
+            out = self.run_sh("--help")
             self.assertEqual(out.returncode, 0, out.stderr)
             self.assertIn("Usage: scripts/dev/smoke-real-agents.sh", out.stdout)
-            out = subprocess.run(["sh", str(self.SH), "--logs", logs, "--bogus"], capture_output=True, text=True)
-            self.assertEqual(out.returncode, 2)
-            self.assertIn("unknown argument --bogus", out.stderr)
+            for args, why in ((["--bogus"], "unknown argument --bogus"), (["--only", "9"], "--only takes"),
+                              (["--only", "1,,3"], "--only takes"), (["--only", ""], "--only takes")):
+                out = self.run_sh("--logs", logs, *args)
+                self.assertEqual(out.returncode, 2, args)
+                self.assertIn(why, out.stderr, args)
             self.assertEqual(os.listdir(logs), [], "no log folder is made before the arguments are read")
+
+    def test_custom_agent_folders_are_refused(self):
+        for name in ("CODEX_HOME", "CLAUDE_CONFIG_DIR"):
+            with tempfile.TemporaryDirectory(prefix="shifu-smoke-args-") as logs:
+                out = self.run_sh("--logs", logs, env={**os.environ, name: "/elsewhere"})
+                self.assertEqual(out.returncode, 2, name)
+                self.assertIn(name, out.stderr)
+                self.assertEqual(os.listdir(logs), [])
 
 
 if __name__ == "__main__":
