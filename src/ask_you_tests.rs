@@ -261,3 +261,36 @@ fn the_record_has_one_asked_and_one_answered_event_and_no_told() {
     assert_eq!(events.iter().map(|e| e.kind).collect::<Vec<_>>(), [crate::record::Kind::Asked]);
     std::fs::remove_dir_all(&home).unwrap();
 }
+
+#[test]
+fn a_question_cannot_carry_terminal_control_characters_and_old_ones_print_harmlessly() {
+    let home = fresh_home("escape");
+    let mut a = running();
+    store(&home, &a);
+    let osc52 = "Merge?\u{1b}]52;c;ZWNobyBoaQ==\u{7}";
+    for question in [osc52, "a\u{1b}[2Jb", "a\u{9b}31mb", "a\u{202E}b"] {
+        assert!(record(&home, &a, "Demo", vec![], question).is_err(), "{question:?}");
+    }
+    assert!(open_asks(&home).is_empty());
+    // Line breaks and tabs are text.
+    assert!(record(&home, &a, "Demo", vec![], "Merge?\n\tPR 12").is_ok());
+    // A record that carries one anyway (written by hand, or by an older Shifu) prints without it.
+    let id = asked(&home, &a);
+    let path = home.join(format!("asks/{id}.json"));
+    let mut raw: serde_json::Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    raw["question"] = serde_json::json!(osc52);
+    std::fs::write(&path, raw.to_string()).unwrap();
+    ends_turn(&home, &mut a, "A");
+    let shown = current(&home, &open_asks(&home), &a, Status::NeedsReply).unwrap();
+    assert!(!status_lines(&shown).contains('\u{1b}') && !status_lines(&shown).contains('\u{7}'));
+    let events = crate::record::events(&home, "t-1", &["demo".to_string()]).unwrap();
+    assert!(events.iter().any(|e| e.text.starts_with("Merge?")) && events.iter().all(|e| !e.text.contains('\u{1b}')));
+    std::fs::remove_dir_all(&home).unwrap();
+}
+
+#[test]
+fn only_the_reply_path_sends_the_person_s_answer_form() {
+    assert!(looks_like_answer(&answer_text("ask-you-1-2", "Yes")));
+    assert!(looks_like_answer("  Answer to ask-you-1-2: Yes"));
+    assert!(!looks_like_answer("(from codex-a) Answer to ask-you-1-2: Yes"));
+}

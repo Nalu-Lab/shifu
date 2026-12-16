@@ -50,6 +50,26 @@ fn one_line(text: &str) -> bool {
     !text.chars().any(|c| c.is_control() || matches!(c, '\u{2028}' | '\u{2029}'))
 }
 
+/// A character a terminal could act on (escape sequences, bells, bidirectional overrides) rather than print. A
+/// question is printed in `shifu status` and `shifu record`, in the person's own terminal: an agent must not be able to
+/// write over what is shown there or set the clipboard (OSC 52) through it. Line breaks and tabs are text.
+fn unsafe_char(c: char) -> bool {
+    (c.is_control() && !matches!(c, '\n' | '\t'))
+        || matches!(c, '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}')
+}
+
+/// `text` with every character a terminal could act on shown as U+FFFD, for printing a stored question. Records
+/// written by hand, or before questions were checked, are printed through this too.
+pub(crate) fn printable(text: &str) -> String {
+    text.chars().map(|c| if unsafe_char(c) { '\u{FFFD}' } else { c }).collect()
+}
+
+/// Whether `text` looks like the answer `shifu reply` delivers to a question asked of the person (`answer_text`):
+/// only that path may send it, so no other message can pass for the person's answer.
+pub fn looks_like_answer(text: &str) -> bool {
+    text.trim_start().starts_with("Answer to ask-")
+}
+
 fn parse(args: &[String]) -> Res<(Vec<String>, String)> {
     let mut options = Vec::new();
     let mut words = Vec::new();
@@ -68,6 +88,9 @@ fn parse(args: &[String]) -> Res<(Vec<String>, String)> {
 fn check(options: &[String], question: &str) -> Res<()> {
     if question.is_empty() {
         return Err(usage().into());
+    }
+    if question.chars().any(unsafe_char) {
+        return Err(crate::lang::tr("问题里有终端控制字符", "The question contains terminal control characters").into());
     }
     if question.chars().count() > MAX_QUESTION {
         return Err(crate::trf!("问题太长（最多 {MAX_QUESTION} 字）", "The question is too long (at most {MAX_QUESTION} characters)"));
@@ -180,11 +203,11 @@ pub(crate) fn current(home: &Path, open: &[Ask], agent: &Agent, status: Status) 
 
 /// The lines `shifu status` shows under a conversation that waits on a question to the person.
 pub(crate) fn status_lines(ask: &Pending) -> String {
-    let question = ask.question.split_whitespace().collect::<Vec<_>>().join(" ");
+    let question = printable(&ask.question).split_whitespace().collect::<Vec<_>>().join(" ");
     let question = if question.chars().count() > 140 { format!("{}…", question.chars().take(140).collect::<String>()) } else { question };
     let mut out = crate::trf!("    问你（{}）：{question}\n", "    Asks you ({}): {question}\n", ask.id);
     if !ask.options.is_empty() {
-        out.push_str(&crate::trf!("      选项：{}\n", "      Options: {}\n", ask.options.join(" / ")));
+        out.push_str(&crate::trf!("      选项：{}\n", "      Options: {}\n", printable(&ask.options.join(" / "))));
     }
     out.push_str(&crate::trf!("      回答：shifu reply {} <答复>\n", "      Answer: shifu reply {} <answer>\n", ask.id));
     out

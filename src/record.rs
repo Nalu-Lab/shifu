@@ -406,7 +406,7 @@ fn answers(home: &Path, after: u64) -> Res<Vec<Event>> {
             let Ok(ask) = std::fs::read_to_string(&path) else { continue };
             let Ok(ask) = serde_json::from_str::<AskFile>(&ask) else { continue };
             if !ask.you { continue; }
-            out.push(Event { at: ask.at, kind: Kind::Asked, from: ask.asker, to: None, text: shorten(&ask.question), commit: None });
+            out.push(Event { at: ask.at, kind: Kind::Asked, from: ask.asker, to: None, text: crate::ask_you::printable(&shorten(&ask.question)), commit: None });
             continue;
         }
         if ext != Some("reply") { continue; }

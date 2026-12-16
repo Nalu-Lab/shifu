@@ -526,6 +526,11 @@ pub fn cmd_tell(args: &[String]) -> Res<()> {
         return Err(crate::lang::tr("用法: shifu tell <对话名或话题里的几个字> [--from 谁] <要说的话>", "usage: shifu tell <conversation name or words from its topic> [--from who] <message>").to_string());
     };
     let text = rest[1..].join(" ");
+    // Only `shifu reply`, checked to come from the person, sends the answer to a question asked of the person.
+    if crate::ask_you::looks_like_answer(&text) {
+        return Err(crate::lang::tr("「Answer to ask-…」是你本人答复用的格式，只能用 shifu reply 送出",
+            "\"Answer to ask-…\" is the form of the person's answer; only shifu reply sends it").into());
+    }
     let rows = woken(rows(), target)?;
     let row = resolve(&rows, target)?;
     // Who sends it (#359): the calling conversation, else what --from says. The text names the sender too, so a
