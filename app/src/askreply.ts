@@ -81,6 +81,8 @@ export class AskReply {
   private sawGone = false;
   /** The inbox message of the latest answer sent from here: an older one's outcome does not touch the panel. */
   private attempt = "";
+  /** The conversation whose draft in Other is kept after its question went away (see `update`). */
+  private keptFor: string | null = null;
 
   /** `withQuestion`: show the question's text (a Waiting row already shows it as its line). `onOpen`: open the
    *  conversation's terminal. */
@@ -111,8 +113,11 @@ export class AskReply {
       if (this.input.value.trim()) this.draftFor ??= this.identity;
       else this.draftFor = null;
       this.markDraft();
-      this.send.disabled = !!this.settled || !validReply(this.input.value);
-      this.feedback.textContent = !this.input.value.trim() || validReply(this.input.value) ? this.stale
+      // A draft kept for a wait that is gone (see `update`) stays unsendable, and says so.
+      const elsewhere = this.draftFor !== null && this.draftFor !== this.identity;
+      this.send.disabled = !!this.settled || !validReply(this.input.value) || elsewhere || this.identity === null;
+      this.feedback.textContent = elsewhere ? this.kept()
+        : !this.input.value.trim() || validReply(this.input.value) ? this.stale
         : tr("请输入一行，不超过 200 字", "Enter one line of up to 200 characters.");
     });
     // A field kept for a draft (see `update`) goes once it is left empty.
@@ -161,8 +166,14 @@ export class AskReply {
     // them because the conversation went to work (a report or a shifu tell delivered to it, #393). The draft stays
     // bound to the wait it was typed for, so it is never sent to another one: Send refuses and says so. Another
     // question in its place still takes the field back, so typing on cannot answer that one.
-    const keep = identity === null && (document.activeElement === this.input || !!this.input.value.trim());
-    if (identity !== this.identity) {
+    // Only for the conversation (and so the question) the draft was typed for: the drawer showing another
+    // conversation, or none, does not carry it there.
+    const draftOf = this.identity ? JSON.parse(this.identity)[0] as string : this.keptFor;
+    const keep = identity === null && !!agent && agent.name === draftOf
+      && (document.activeElement === this.input || !!this.input.value.trim());
+    const dropKept = this.keptFor !== null && !keep;
+    this.keptFor = keep ? agent!.name : null;
+    if (identity !== this.identity || dropKept) {
       this.identity = identity;
       if (!keep) {
         // Typing on cannot carry a half-written answer over to the next question.

@@ -303,6 +303,33 @@ describe("the panel", () => {
     expect(status(panel)).toMatch(/draft is kept/i);
     form.fire("submit");
     expect(invoke).not.toHaveBeenCalled();
+    // Typing on: still not sendable, still said.
+    input.value = "Merge after the fix";
+    input.fire("input");
+    expect(send.disabled).toBe(true);
+    expect(status(panel)).toMatch(/draft is kept/i);
+    form.fire("submit");
+    expect(invoke).not.toHaveBeenCalled();
+  });
+
+  it("a kept draft stays with its own conversation: another one shown, or none, does not get it (#393)", () => {
+    const panel = new AskReply(() => {});
+    panel.update(agent);
+    const [input] = part(panel, "ask-other").children;
+    (document as unknown as { activeElement: unknown }).activeElement = input;
+    input.value = "Merge after";
+    input.fire("input");
+    live.agents = [{ ...agent, status: "running", wait_id: undefined, ask: null }, { ...agent, name: "b", status: "running", wait_id: undefined, ask: null }];
+    panel.update(live.agents[0]);
+    expect(input.value).toBe("Merge after");
+    // The drawer now shows conversation b, which asks nothing.
+    panel.update(live.agents[1]);
+    expect(input.value).toBe("");
+    expect(panel.element.hidden).toBe(true);
+    // And a drawer that closed shows nothing either.
+    panel.update(live.agents[0]);
+    panel.update(null);
+    expect(panel.element.hidden).toBe(true);
   });
 
   it("an answer by button counts for the Answer drawer, and one that did not go in is taken back (#393)", async () => {

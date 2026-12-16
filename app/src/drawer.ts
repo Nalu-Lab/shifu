@@ -62,7 +62,7 @@ export class AgentDrawer {
   private askedWait: string | null = null;
   /** Decided once, when the conversation stopped asking: whether the person's input from here sent it back to work.
    *  Null while it asks (or before it was seen to stop). Input typed afterwards does not answer it after the fact. */
-  private resumedByPerson: boolean | null = null;
+  private resumedByPerson: "terminal" | "button" | false | null = null;
 
   constructor(private readonly hooks: DrawerHooks) {
     this.element.hidden = true;
@@ -155,7 +155,10 @@ export class AgentDrawer {
     } else if (this.answering && this.resumedByPerson === null) {
       this.resumedByPerson = this.sentSinceAsked();
     }
-    const answered = (a: typeof agent) => !needsYou(a) && a.status !== this.answeringFrom && this.resumedByPerson === true;
+    // A button answer can still turn out not to have gone in (cancelled as stale): looked at again until it closes.
+    const byPerson = () => this.resumedByPerson === "terminal"
+      || (this.resumedByPerson === "button" && this.buttonAnswered());
+    const answered = (a: typeof agent) => !needsYou(a) && a.status !== this.answeringFrom && byPerson();
     if (this.answering && answered(agent) && this.closeTimer === undefined) {
       this.closeTimer = window.setTimeout(() => {
         this.closeTimer = undefined;
@@ -171,11 +174,16 @@ export class AgentDrawer {
 
   /** The person answered from the drawer since it last asked: a message sent (Enter) for a question asked in text,
    *  a key or click that is no mere navigation for an approval. */
-  private sentSinceAsked(): boolean {
+  private sentSinceAsked(): "terminal" | "button" | false {
     const at = this.answeringFrom === "needs_reply" ? this.panel?.lastSubmittedByPerson : this.panel?.lastSentByPerson;
+    if ((at ?? -Infinity) >= this.askedAt) return "terminal";
     // Or with a button for that same wait: an ask's option or Other above the drawer, a one-tap reply elsewhere.
-    const tapped = this.agent ? buttonAnswerAt(this.agent, this.askedWait) : -Infinity;
-    return Math.max(at ?? -Infinity, tapped) >= this.askedAt;
+    return this.buttonAnswered() ? "button" : false;
+  }
+
+  /** A button answer to the wait it last asked, given since, and not taken back. */
+  private buttonAnswered(): boolean {
+    return (this.agent ? buttonAnswerAt(this.agent, this.askedWait) : -Infinity) >= this.askedAt;
   }
 
   /** `restore`: when the keyboard was in the drawer, it goes back to the window under it. */

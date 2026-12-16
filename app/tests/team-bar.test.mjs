@@ -1334,8 +1334,33 @@ scene("a report delivered while someone types in Other above the drawer keeps th
   expect(await page.evaluate("document.activeElement?.getAttribute('aria-label')")).toBe("Other answer");
   await page.keyboard.type(" for the fix");
   expect(await other.inputValue()).toBe("Neither yet: wait for the fix");
+  expect(await top.getByRole("button", { name: "Send", exact: true }).isDisabled()).toBe(true);
+  expect(await top.locator(".ask-status").textContent()).toMatch(/draft is kept/i);
   // It is not sent to a wait that is gone.
   await other.press("Enter");
   await page.waitForTimeout(300);
   expect(await answerCalls(page)).toHaveLength(0);
+});
+
+scene("an unsent Other draft does not follow the drawer to another conversation (#393)", async (open) => {
+  const sample = askState({ waiting_for: "Which release should I build?" });
+  // A third member with nothing asked, to open in the drawer next.
+  sample.agents.push(agentView("qwen-r", "Smoke tests", "idle", "qwen"));
+  sample.file.tasks = [{ ...release, agents: ["claude-r", "codex-r", "qwen-r"] }];
+  const page = await open(sample);
+  await page.locator(".team-ask-answer").click();
+  await inDrawer(page, "Review release PR");
+  const top = page.locator(".agent-drawer-top .ask-reply");
+  const other = top.getByRole("textbox", { name: "Other answer" });
+  await other.click();
+  await page.keyboard.type("Half an answer");
+  await emitAgents(page, working);
+  await page.waitForTimeout(500);
+  expect(await other.inputValue()).toBe("Half an answer");
+  await chip(page, "Smoke tests").click();
+  await inDrawer(page, "Smoke tests");
+  await page.waitForTimeout(300);
+  expect(await top.isVisible()).toBe(false);
+  // The field (hidden now, so found by its tag) holds nothing of the other conversation's draft.
+  expect(await top.locator("input").inputValue()).toBe("");
 });

@@ -47,5 +47,6 @@ it or the worker remembered to tell. The lead's start note already promised "rep
   "Other" of a `shifu ask --you` question above the drawer, or a one-tap reply in Waiting for you
   (`app/src/answered.ts`); one refused, cancelled or never sent is taken back. A key counts once it was written to
   the program. When the question goes away under someone typing in "Other" (the conversation went to work on a
-  delivered message), the field keeps its text and the keyboard and sends nothing; another question in its place
-  still takes the field back.
+  delivered message), the field keeps its text and the keyboard and sends nothing, for that conversation only (the
+  drawer showing another one, or closing, clears it); another question in its place still takes the field back. A
+  button answer is looked at again until the drawer closes, so one cancelled meanwhile closes nothing.
