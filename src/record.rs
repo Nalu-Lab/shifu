@@ -65,6 +65,14 @@ struct AskFile {
     #[serde(default)]
     target: Option<String>,
     target_title: String,
+    #[serde(default)]
+    question: String,
+    /// Asked of the person (`shifu ask --you`): its question is in the record from this file, and its answer comes
+    /// from the person (`from` none).
+    #[serde(default)]
+    you: bool,
+    #[serde(default)]
+    at: u64,
 }
 
 /// A task's conversations and when each was made. A conversation's name goes to the next new one in its folder once
@@ -304,6 +312,8 @@ fn message_event(m: Message) -> Option<Event> {
     if m.phase == crate::inbox::Phase::Cancelled { return None; }
     // A message that says what it is (#366) is read from that; only an older one is told from its id and text.
     if m.sent_as.is_none() && (m.id.starts_with("goal-") || m.id.starts_with("lead-")) { return None; }
+    // The answer to a question asked of the person is in the record once, as answered, from its reply file.
+    if m.sent_as.is_none() && m.id.starts_with(&format!("answer-{}", crate::ask_you::PREFIX)) { return None; }
     // A long message's typed text is cut short; its first line is read from the saved whole text when it is there.
     let whole = m.full_text.as_deref().and_then(read_start);
     let raw = whole.as_deref().unwrap_or(&m.text);
@@ -378,28 +388,45 @@ fn name_of(asker: &str) -> String {
     asker.split('（').next().unwrap_or(asker).trim().to_string()
 }
 
-/// Answers given with `shifu reply`, dated when the answer was saved.
+/// Answers given with `shifu reply`, dated when the answer was saved, and the questions asked of the person
+/// (`shifu ask --you`), dated when asked. The person is neither a conversation nor named: `to` of such a question and
+/// `from` of its answer are none. An answer to the person's question whose delivery was cancelled does not count
+/// (`ask_you::answered`).
 fn answers(home: &Path, after: u64) -> Res<Vec<Event>> {
-    let mut out = Vec::new();
-    let Ok(files) = std::fs::read_dir(home.join("asks")) else { return Ok(out) };
+    // Questions first: a question and its answer in the same second keep that order (the sort is stable).
+    let (mut out, mut answers) = (Vec::new(), Vec::new());
+    let dir = home.join("asks");
+    let Ok(files) = std::fs::read_dir(&dir) else { return Ok(out) };
     for file in files.flatten() {
         let path = file.path();
-        if path.extension().is_none_or(|x| x != "reply") { continue; }
+        let Some(id) = path.file_stem().and_then(|s| s.to_str()) else { continue };
+        let ext = path.extension().and_then(|x| x.to_str());
+        if ext == Some("json") && id.starts_with(crate::ask_you::PREFIX) {
+            if file.metadata().is_ok_and(|m| written(&m) <= after) { continue; }
+            let Ok(ask) = std::fs::read_to_string(&path) else { continue };
+            let Ok(ask) = serde_json::from_str::<AskFile>(&ask) else { continue };
+            if !ask.you { continue; }
+            out.push(Event { at: ask.at, kind: Kind::Asked, from: ask.asker, to: None, text: shorten(&ask.question), commit: None });
+            continue;
+        }
+        if ext != Some("reply") { continue; }
         let Ok(meta) = file.metadata() else { continue };
         let at = written(&meta);
         if at <= after { continue; }
         let Some(answer) = read_start(&path) else { continue };
         let Ok(ask) = std::fs::read_to_string(path.with_extension("json")) else { continue };
         let Ok(ask) = serde_json::from_str::<AskFile>(&ask) else { continue };
-        out.push(Event {
+        if ask.you && !crate::ask_you::answered(home, &dir, id) { continue; }
+        answers.push(Event {
             at,
             kind: Kind::Answered,
-            from: Some(ask.target.unwrap_or(ask.target_title)),
+            from: if ask.you { None } else { Some(ask.target.unwrap_or(ask.target_title)) },
             to: ask.asker,
             text: shorten(&answer),
             commit: None,
         });
     }
+    out.append(&mut answers);
     Ok(out)
 }
 
@@ -415,7 +442,14 @@ fn shorten(text: &str) -> String {
 fn line(e: &Event) -> String {
     let who = |n: &Option<String>| n.clone().unwrap_or_else(|| crate::lang::tr("（未注明）", "(unnamed)").to_string());
     let when = crate::find::local_time(e.at as i64);
-    let (from, to) = (who(&e.from), who(&e.to));
+    let (mut from, mut to) = (who(&e.from), who(&e.to));
+    // Only a question to the person has no one it went to, and only its answer has no one it came from.
+    let you = || crate::lang::tr("你", "you").to_string();
+    match e.kind {
+        Kind::Asked if e.to.is_none() => to = you(),
+        Kind::Answered if e.from.is_none() => from = you(),
+        _ => {}
+    }
     match e.kind {
         Kind::Told => crate::trf!("{when}  {from} → {to}：{}", "{when}  {from} → {to}: {}", e.text),
         Kind::Asked => crate::trf!("{when}  {from} 问 {to}：{}", "{when}  {from} asked {to}: {}", e.text),

@@ -89,6 +89,8 @@ PermissionRequest 的工具是 AskUserQuestion 时（Claude 的提问也要走�
 
 `shifu ask <对话> <问题>` 在 `asks/<编号>.json` 记下谁问的、等待的进程号，再把问题送过去：Claude、Codex 对话经排队消息；其他 Agent（Antigravity、Kimi 等）排队消息不支持，等它停下后直接贴进它的窗格，和 `shifu tell` 一样。问题里带着 `shifu reply <编号> <答复>` 的用法。`shifu reply` 写 `asks/<编号>.reply`（只能写一次）：提问进程还在等，就由它把答复作为命令结果交回；已经不等了，就把答复连同原问题排队送进提问的对话。提问的对话不是 Claude、Codex 时不能排队：它已经停下就直接贴进它的窗格，还在干活就把答复留在 `.reply` 文件里，并告诉回答的一方文件在哪（`shifu ask` 超时时也已把这个路径告诉提问的一方）。`shifu read <对话>` 读对方窗格最近的若干行。每个 Claude、Codex 对话开工时的提示里都有这几条命令（`src/hook.rs` 的 `talk_note`），免得 Agent 用截图点击去找别的对话。逻辑在 `src/bridge.rs`。
 
+`shifu ask --you [--option 答案]... <问题>` 是 Agent 问本人的封闭问题（决策队列第 3 步，`src/ask_you.rs`）：在 `asks/ask-you-<编号>.json` 记下问题、选项、提问对话的会话和当时已结束的轮数，打印编号，不等答复，Agent 随即结束这一轮。任何种类的 Agent 都可以这样问；每个对话开工时的提示（`talk_note`）告诉它们这样问。只要提问那一轮之后没有别的轮次结束、会话没换，`shifu status` 就在它那一行显示这个问题（JSON 里是 `ask: {id, question, options}`），睡着的对话也显示。本人用 `shifu reply <编号> <答复>` 回答：在 Shifu 对话里运行会被拒绝（判断方法和 `shifu sign --master` 一样）；先到先得（`<编号>.reply` 只建一次，旁边的 `<编号>.delivery` 记下送答复的那条排队消息）。答复以 `Answer to <编号>: <答复>` 经排队消息送进去，绑定问题留在屏幕上的那个等待（`inbox::enqueue_reply`，和「在等你」里直接回复用的是同一道检查）；送之前等待变了，就被取消，这时答复不算数，问题可以再答。只有 Claude、Codex 能这样安全送达，其他种类请到它自己的终端里回答。对话已被 Shifu 放去睡（#361）时，回答会先叫醒它再送。`shifu record` 里这个问题算一条「问你」，答复算一条「你回答」，送答复的那条消息不再算「告知」。
+
 ## 任务的终点、重点和清单
 
 每个任务一份 Markdown：`goals/<任务 id>.md`，四个标题「终点」「重点」「清单」「记录」。「记录」是这个任务里几个对话共用的地方：别的对话需要知道的发现、决定和踩过的坑，一行一条，只追加。人在进度页看和改，Agent 直接读写同一个文件，做完一步把那一行的 `- [ ]` 改成 `- [x]`。逻辑在 `app/src-tauri/src/taskgoals.rs`，页面在 `app/src/progress.ts`。
