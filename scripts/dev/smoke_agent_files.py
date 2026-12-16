@@ -65,6 +65,15 @@ def regular(path):
         return False
 
 
+def fresh(path, since):
+    """A regular file changed since `since`, from one stat (another agent may remove it at any moment)."""
+    try:
+        st = os.lstat(path)
+    except OSError:
+        return False
+    return stat.S_ISREG(st.st_mode) and st.st_mtime >= since
+
+
 def real_dir(path):
     """A folder that is not a link, under parents that are not links either (up to the agent's own folder)."""
     try:
@@ -106,7 +115,10 @@ def contains_any(path, marks):
 
 def birth(path):
     """When the file was created, or None where the file system does not say."""
-    return getattr(os.lstat(path), "st_birthtime", None)
+    try:
+        return getattr(os.lstat(path), "st_birthtime", None)
+    except OSError:
+        return None
 
 
 def claude_slug(path):
@@ -143,7 +155,7 @@ def run_conversations(home, run, shifu_home, since):
     sessions = os.path.join(home, ".codex/sessions")
     for path in walk_files(sessions) if real_dir(sessions) else ():
         m = ROLLOUT.match(os.path.basename(path))
-        if not m or not regular(path) or os.lstat(path).st_mtime < since:
+        if not m or not fresh(path, since):
             continue
         try:
             meta = json.loads(read(path, 1 << 20).split(b"\n", 1)[0])
@@ -161,8 +173,7 @@ def run_conversations(home, run, shifu_home, since):
     for name in os.listdir(snapshots) if real_dir(snapshots) else ():
         path = os.path.join(snapshots, name)
         m = re.fullmatch(r"(" + UUID.pattern + r")\.[0-9]+\.sh", name)
-        if not m or (m.group(1) in ran_in and not inside(ran_in[m.group(1)])) or not regular(path) \
-                or os.lstat(path).st_mtime < since:
+        if not m or (m.group(1) in ran_in and not inside(ran_in[m.group(1)])) or not fresh(path, since):
             continue
         if exported.search(read(path)):
             ids.add(m.group(1))
@@ -188,24 +199,25 @@ def survey(home, stamp, run, shifu_home):
     for root in (r for r in (os.path.join(home, ".claude"), os.path.join(home, ".codex")) if real_dir(r)):
         other_project = lambda d: os.path.dirname(d) == projects and not os.path.basename(d).startswith(mine)
         for path in walk_files(root, other_project):
-            if secret(os.path.basename(path)) or not regular(path) or os.lstat(path).st_mtime < since:
+            if secret(os.path.basename(path)) or not fresh(path, since):
                 continue
             if any(m.decode() in path for m in marks) or contains_any(path, marks):
                 touched.append(path)
     config = os.path.join(home, ".claude.json")
-    if regular(config) and os.lstat(config).st_mtime >= since and contains_any(config, marks):
+    if fresh(config, since) and contains_any(config, marks):
         touched.append(config)
 
-    agent_roots_real = all(real_dir(os.path.join(home, d)) for d in (".claude", ".codex"))
+    # Each agent's folder on its own: a missing or linked ~/.codex stops nothing in ~/.claude, and the other way round.
+    usable = lambda rel: real_dir(os.path.join(home, rel.split("/")[0]))
     removable = []
-    if born_since is not None and agent_roots_real:
-        born = lambda p: birth(p) >= born_since
+    if born_since is not None:
+        born = lambda p: (birth(p) or 0) >= born_since
         # Claude's transcript folder of each of the run's project folders, by its exact name (the dashed name loses
         # folder boundaries, so a prefix would also take "<run>-copy/..."). Only the run's conversations' transcripts
         # in it go; the folder itself only when nothing else is left in it (see `remove`).
         exact = {claude_slug(os.path.join(run, d)) for d in os.listdir(run) if real_dir(os.path.join(run, d))} \
             if real_dir(run) else set()
-        if real_dir(projects):
+        if usable(".claude") and real_dir(projects):
             for name in sorted(exact & set(os.listdir(projects))):
                 folder = os.path.join(projects, name)
                 if not real_dir(folder) or not born(folder):
@@ -220,7 +232,7 @@ def survey(home, stamp, run, shifu_home):
                 removable.append(folder + os.sep)
         for folder, form, kind in OWN:
             top = os.path.join(home, folder)
-            if not real_dir(top):
+            if not usable(folder) or not real_dir(top):
                 continue
             names = [re.compile(form.replace("{id}", re.escape(i))) for i in ids]
             for name in sorted(os.listdir(top)):
@@ -230,7 +242,7 @@ def survey(home, stamp, run, shifu_home):
                 if (real_dir(path) if kind == "dir" else regular(path)) and born(path):
                     removable.append(path)
         sessions = os.path.join(home, ".codex/sessions")
-        for path in walk_files(sessions) if real_dir(sessions) else ():
+        for path in walk_files(sessions) if usable(".codex") and real_dir(sessions) else ():
             m = ROLLOUT.match(os.path.basename(path))
             if m and m.group(1) in ids and regular(path) and born(path):
                 removable.append(path)

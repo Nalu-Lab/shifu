@@ -162,7 +162,9 @@ finish() {
 }
 cleanup() {
   status=$?
-  trap - EXIT INT TERM
+  # Shutting down is not interrupted half-way: a second Ctrl-C must not leave agents running with their sockets gone.
+  trap - EXIT
+  trap '' INT TERM HUP
   finish
   if [ $server_left = yes ]; then
     echo "Logs: $log"
@@ -173,7 +175,7 @@ cleanup() {
   exit "$status"
 }
 trap cleanup EXIT
-trap 'exit 130' INT TERM
+trap 'exit 130' INT TERM HUP
 
 # --- Shifu and agent helpers -----------------------------------------------------------------------------------------
 shifu() { "$bin" "$@"; }
@@ -465,7 +467,8 @@ if wants 5; then
             # Only Claude's question about reading this very file counts; another one (a shell command, say) says
             # nothing of the folder. Shifu's line names the tool and the file's name; the pane has the whole path.
             case $(row "$name" 'r.get("waiting_for") or ""') in
-              Read*note.txt) if pane_has "$name" "Read($t/outside/note.txt)"; then eval "${who}_end=asked"; else eval "${who}_end=other"; fi ;;
+              # Claude may draw its prompt a moment after the hook: keep looking until the deadline.
+              Read*note.txt) pane_has "$name" "Read($t/outside/note.txt)" && eval "${who}_end=asked" ;;
               *) eval "${who}_end=other" ;;
             esac
           elif last_has "$name" "$secret"; then eval "${who}_end=read"

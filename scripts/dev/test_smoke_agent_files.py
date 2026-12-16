@@ -2,6 +2,7 @@
 ~/.codex. It may remove only what belongs to that run's own conversations; everything else it may at most list, and
 files that may hold credentials it never opens."""
 import json
+import shutil
 import os
 import subprocess
 import sys
@@ -177,6 +178,15 @@ class SmokeAgentFiles(unittest.TestCase):
         self.assertNotIn(str(rollout), self.listed("home-files-touched.txt"))
 
     @unittest.skipUnless(BIRTH, "removal needs creation times")
+    def test_without_codex_the_claude_files_still_go(self):
+        # A Claude-only run (--only 5) on a machine where ~/.codex is missing.
+        shutil.rmtree(self.home / ".codex")
+        out = self.run_script()
+        self.assertEqual(out.returncode, 0, out.stderr)
+        self.assertFalse(self.made["transcripts"].exists())
+        self.assertFalse(self.made["session env"].exists())
+
+    @unittest.skipUnless(BIRTH, "removal needs creation times")
     def test_a_project_folder_that_cannot_be_removed_is_reported(self):
         projects = self.home / ".claude/projects"
         os.chmod(projects, 0o500)
@@ -288,6 +298,11 @@ class SmokeHelperRefusesThePersonsShifu(unittest.TestCase):
             out = subprocess.run([str(HELPER), "grant", str(project), str(folder)], env=env,
                                  capture_output=True, text=True, timeout=30)
             self.assertEqual(out.returncode, 2, out.stderr)
+            self.assertEqual(list(desk.iterdir()), [])
+            del env["HOME"]
+            out = subprocess.run([str(HELPER), "grant", str(project), str(folder)], env=env,
+                                 capture_output=True, text=True, timeout=30)
+            self.assertEqual(out.returncode, 2, "without HOME it cannot tell, so it refuses")
             self.assertEqual(list(desk.iterdir()), [])
 
 
