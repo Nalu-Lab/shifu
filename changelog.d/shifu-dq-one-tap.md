@@ -1,2 +1,0 @@
-- 「在等你」里 Claude 和 Codex 已结束的一轮多了「好，就这么做」和「继续」，一点即发，只发给这一轮；如果已经换到新的一轮，什么都不发并在这一行说明。「不…」和「停下…」会打开回复框并填好开头，补上原因才能发送。
-- Waiting for you now has "Yes, go ahead" and "Continue" on finished Claude and Codex turns: one tap answers that turn only, and if a new turn has started nothing is sent and the row says so. "No…" and "Stop…" open the reply box with the start filled in, and send once you add a reason.
