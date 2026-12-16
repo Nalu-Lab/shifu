@@ -5147,3 +5147,21 @@ body.fullscreen.side-hidden .team-bar {
 .wait-reply-form input { flex: 1 1 100%; min-width: 0; font: inherit; color: var(--text); background: var(--bg); border: 1px solid var(--line); border-radius: var(--radius); padding: 5px; }
 .wait-reply-status { color: var(--text-2); overflow-wrap: anywhere; }
 .wait-reply-status:empty { display: none; }
+.wait-reply.covered { display: none; }
+/* A shifu ask --you question (decision queue step 4): its options as buttons, a free-text answer, Open. */
+.ask-reply { margin: 4px 0 0 16px; font-size: 12px; display: flex; flex-wrap: wrap; align-items: center; gap: 4px; min-width: 0; }
+.ask-reply[hidden], .ask-reply [hidden] { display: none; }
+.ask-question { flex: 1 1 100%; min-width: 0; color: var(--text); overflow: hidden; text-overflow: ellipsis; display: -webkit-box; -webkit-line-clamp: 3; -webkit-box-orient: vertical; overflow-wrap: anywhere; }
+.ask-options { display: flex; flex-wrap: wrap; gap: 4px; min-width: 0; max-width: 100%; }
+.ask-reply button { border: 1px solid var(--line-strong); color: var(--text); background: transparent; padding: 2px 7px; border-radius: var(--radius); font: inherit; }
+.ask-reply button:hover:enabled { background: var(--bg-active); }
+.ask-reply button:disabled { opacity: 0.55; }
+.ask-option { max-width: 16em; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.ask-more { color: var(--text-2); font-size: 11px; align-self: center; }
+.ask-other { display: flex; gap: 4px; flex: 1 1 12em; min-width: 0; }
+.ask-other input { flex: 1; min-width: 0; font: inherit; color: var(--text); background: var(--bg); border: 1px solid var(--line); border-radius: var(--radius); padding: 2px 5px; }
+.ask-reply button[type="submit"]:enabled { color: var(--blue); }
+.ask-reply .ask-open { color: var(--blue); border: none; padding-left: 2px; }
+.ask-status { flex: 1 1 100%; color: var(--text-2); overflow-wrap: anywhere; }
+.ask-status:empty { display: none; }
+.agent-drawer-top > .ask-reply { margin: 0; padding: 6px 8px; border-bottom: 1px solid var(--line); }

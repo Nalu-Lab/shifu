@@ -321,6 +321,37 @@ pub(crate) fn answer(home: &Path, id: &str, answer: &str, asker: &Agent, asleep:
     }
 }
 
+/// The wait a button in the app was pressed on (decision queue step 4): the asking conversation's session, pane and
+/// wait id as the row showed them when the press began.
+pub struct ShownWait<'a> {
+    pub session_id: &'a str,
+    pub pane: &'a str,
+    pub wait_id: &'a str,
+}
+
+/// Answer question `id` from a button or the free-text field in the app, for the wait `shown` the row showed when
+/// the press began. The same path as `shifu reply` (`answer`), with the press bound first: `already_answered` when
+/// the question has an answer that counts, `stale_wait` when `asker` (read just now) no longer waits on this question
+/// with that wait. Either way nothing is claimed or sent. An asleep conversation is not answered from a button: its
+/// row offers Open, which wakes it. `codex_log` as for `answer`.
+pub fn answer_shown(home: &Path, id: &str, text: &str, asker: &Agent, shown: ShownWait<'_>,
+                    codex_log: Option<(PathBuf, FileStamp)>) -> Res<Input> {
+    let dir = asks_dir_in(home)?;
+    if answered(home, &dir, id) {
+        return Err("already_answered".into());
+    }
+    let same_wait = asker.session_id.as_deref() == Some(shown.session_id) && asker.pane_id.as_deref() == Some(shown.pane)
+        && inbox::active_reply(asker, shown.wait_id);
+    let open = open_asks(home);
+    if !same_wait || current(home, &open, asker, Status::NeedsReply).is_none_or(|ask| ask.id != id) {
+        return Err("stale_wait".into());
+    }
+    answer(home, id, text, asker, false, codex_log, || Err("stale_wait".into())).map_err(|e| {
+        // Another answer took it meanwhile (the drawer and the row, or the CLI): said as such.
+        if answered(home, &dir, id) { "already_answered".to_string() } else { e }
+    })
+}
+
 /// `shifu reply <id> <answer>` to a question asked of the person.
 pub(crate) fn cmd_reply(ask: &Ask, text: &str) -> Res<()> {
     // Only the person answers: never an agent in a Shifu conversation, judged as a master sign-off is.

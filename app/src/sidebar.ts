@@ -1,5 +1,6 @@
 import { botPortraits, residentPortrait } from "./botportraits";
 import { tr } from "./i18n";
+import { AskReply } from "./askreply";
 import { WaitReply } from "./waitreply";
 import { botNameError, type PickerRole, showBotPicker } from "./botpicker";
 import { progressSummary } from "./supervision";
@@ -398,16 +399,23 @@ class WaitingRow {
   private readonly age = el("span", "wait-age");
   private readonly what = el("div", "wait-what");
 
+  /** A `shifu ask --you` question's buttons (decision queue step 4); the row's line already says the question. */
+  private readonly ask: AskReply;
+
   constructor(actions: SidebarActions, private waiting: Waiting) {
     const head = el("div", "wait-head");
     head.append(this.dot, this.task, this.kind, this.age);
-    this.element.append(head, this.what, this.reply.element);
+    this.ask = new AskReply(() => actions.focusAgent(this.waiting.task.id, this.waiting.agent.name), false);
+    this.element.append(head, this.what, this.ask.element, this.reply.element);
     this.element.addEventListener("click", () => actions.focusAgent(this.waiting.task.id, this.waiting.agent.name));
   }
 
   update(waiting: Waiting, now: number): void {
     this.waiting = waiting;
+    this.ask.update(waiting.agent);
     this.reply.update(waiting.agent);
+    // A question asked with options is answered by its own buttons, not by a plain Reply that would not answer it.
+    this.reply.element.classList.toggle("covered", this.ask.answering);
     const { status, line, full } = waitingSummary(waiting.agent, now);
     this.dot.className = `dot s-${status}`;
     // Opened but not answered yet (#422): still listed, drawn quieter than the ones not looked at.
