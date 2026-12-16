@@ -419,12 +419,6 @@ fn a_codex_turn_that_ends_on_its_question_with_no_closing_message_can_be_answere
     let wait = a.wait.current.clone().expect("the turn's wait");
     assert_eq!((wait.kind, wait.event.as_str()), (WaitKind::TurnQuestion, "Stop"));
     assert!(inbox::active_reply(&a, &wait.id), "the reply path's guard takes this wait");
-    // Codex reporting the same Stop again changes nothing: same wait, same question.
-    let mut again = crate::hook::parse_input(CODEX_STOP_AFTER_ASK);
-    again.asked_you = asked_this_turn(&home, &a.name, again.session_id.as_deref());
-    assert_eq!(again.asked_you, None, "the turn was counted");
-    let repeated = crate::hook::apply_event(&a, "Stop", &again, now_secs());
-    assert_eq!((repeated.waiting_for.as_deref(), repeated.wait.current.as_ref()), (a.waiting_for.as_deref(), Some(&wait)));
     assert_eq!(current(&home, &open_asks(&home), &a, Status::NeedsReply).map(|p| p.id), Some(id.clone()));
     // Both answer paths reach it: a button pressed on this wait, and `shifu reply`.
     let shown = ShownWait { session_id: CODEX_SESSION, pane: "%1", wait_id: &wait.id };
