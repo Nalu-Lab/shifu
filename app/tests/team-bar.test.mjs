@@ -36,8 +36,9 @@ const clis = { agents: ["claude", "codex", "kimi", "qwen"].map((kind) => ({ kind
 async function start(browser, server, state) {
   const page = await browser.newPage();
   await page.setViewportSize({ width: 1200, height: 700 });
-  // A scene can fix the page's clock (timers still run): the daily nudge goes by the time of day.
-  if (state.clock) await page.clock.setFixedTime(state.clock);
+  // A scene can set the page's clock (it runs on from there, and can be moved on): the daily nudge goes by the time
+  // of day, and is first checked a minute after start.
+  if (state.clock) await page.clock.install({ time: state.clock });
   await page.route("**/team-bar-fixture", route => route.fulfill({ contentType: "text/html", body: '<div id="app"></div>' }));
   await page.goto(server.resolvedUrls.local[0] + "team-bar-fixture");
   await page.evaluate(`(async () => {
@@ -1633,6 +1634,8 @@ scene("a task awaiting the master's sign-off is listed read-only: Open shows the
 // oldest. The fixtures' waits began in 1970, so both are over a day old at the fixed clock (10:00, a start after 09:00).
 const nudgeSends = (page) => page.evaluate("(window.__calls.notify_send ?? []).filter((c) => c.agent === '@nudge')");
 const nudgeRemoves = (page) => page.evaluate("(window.__calls.notify_remove ?? []).filter((c) => c.agents.includes('@nudge'))");
+/** The first check comes a minute after start. */
+const aMinuteOn = (page) => page.clock.fastForward(61_000);
 const nudged = (day) => {
   const sample = twoFinished();
   sample.clock = new Date(2026, 11, 16, 10, 0).getTime();
@@ -1643,6 +1646,8 @@ const nudged = (day) => {
 
 scene("the daily nudge: a start after 09:00 sends the day's summary, and its click opens the oldest wait listed then", async (open) => {
   const page = await open(nudged(""));
+  expect(await nudgeSends(page)).toEqual([]);
+  await aMinuteOn(page);
   await expect.poll(() => nudgeSends(page)).toEqual([{ agent: "@nudge", title: "Waiting for you", body: "2 waits over a day old" }]);
   expect(await page.evaluate("window.__state.nudgeHome.day")).toBe("2026-12-16");
   // The oldest is answered before the click: the click goes to the oldest still waiting, in another task.
@@ -1656,17 +1661,21 @@ scene("the daily nudge: a start after 09:00 sends the day's summary, and its cli
 
 scene("the daily nudge leaves Notification Center once no wait over a day old is left, and is sent once a day", async (open) => {
   const page = await open(nudged(""));
+  expect(await nudgeSends(page)).toEqual([]);
+  await aMinuteOn(page);
   await expect.poll(() => nudgeSends(page)).toHaveLength(1);
   await page.evaluate(`import("/node_modules/@tauri-apps/api/event.js").then(({ emit }) => emit("notify-jump", { agent: "@nudge" }))`);
-  // The oldest is in a team task: it opens in the Answer drawer over the task, as ⌘J opens it.
+  // The oldest is in a team task: its task comes up and the Answer drawer is given that conversation, as ⌘J does.
   await expect.poll(() => page.evaluate(`import("/src/store.ts").then((m) => m.getCurrentId())`)).toBe("t-release");
-  await inDrawer(page, "Review release PR");
+  await expect.poll(() => page.locator(".agent-drawer .agent-drawer-name").textContent()).toBe("Review release PR");
   // Sent again by a second window, or after a restart, the same day: nothing.
   const again = await open(nudged("2026-12-16"));
+  await aMinuteOn(again);
   await expect.poll(() => again.evaluate("(window.__calls.nudge_claim ?? []).length")).toBe(1);
   expect(await nudgeSends(again)).toEqual([]);
   // A window that sent it: both waits are answered, and it is taken out.
   const third = await open(nudged("2026-12-15"));
+  await aMinuteOn(third);
   await expect.poll(() => nudgeSends(third)).toHaveLength(1);
   await emitAgents(third, leaves("codex-r"));
   await expect.poll(() => listed(third)).toEqual(["Login bug"]);

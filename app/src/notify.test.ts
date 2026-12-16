@@ -175,6 +175,23 @@ describe("the daily nudge", () => {
     expect(later.sent).toEqual([]);
   });
 
+  it("counts the list as it is once the day is taken: a wait answered or snoozed meanwhile is left out", async () => {
+    let agents = someWaits();
+    let release: (yes: boolean) => void = () => {};
+    const sent: Notice[] = [];
+    const check = dailyNudger({
+      now: () => local(16, 9),
+      waits: () => waitingList(tasks, agents, {}, secs(local(16, 9))),
+      claim: () => new Promise((resolve) => { release = resolve; }),
+      send: async (n) => { sent.push(n); },
+    });
+    const pending = check();
+    agents = [waitAged("old", 30, { snoozed_until: secs(local(16, 18)) }), waitAged("older", 50), waitAged("young", 2)];
+    release(true);
+    await pending;
+    expect(sent.map((n) => n.body)).toEqual(["1 件等了超过一天"]);
+  });
+
   it("does not count the tasks awaiting the master's sign-off", () => {
     vi.useFakeTimers();
     vi.setSystemTime(local(16, 9));

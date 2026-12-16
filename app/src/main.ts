@@ -1295,7 +1295,6 @@ async function main() {
     if (payload.agent === STOP_NOTICE) { hideProgress(); return watch.open(); }
     // The daily nudge: the oldest wait listed now, opened as ⌘J opens a row.
     if (payload.agent === NUDGE_NOTICE) {
-      nudgeShown = false;
       const oldest = nudgeTarget(getWaitingList());
       if (oldest) void focusAgent(oldest.task.id, oldest.agent.name).catch(reportError);
       return;
@@ -1306,23 +1305,31 @@ async function main() {
   await listen<string>("notify-error", ({ payload }) => reportError(payload));
 
   // The daily nudge (decision queue step 6): from 09:00, once a day across windows and restarts, "N waits over a day
-  // old". Checked now (a start after 09:00 sends the day's if no window has) and every minute; it is taken out of
-  // Notification Center once no wait over a day old is left.
-  let nudgeShown = false;
+  // old". Checked every minute, the first time a minute after start, so that a start after 09:00 sends the day's
+  // (if no window has) from a full list: the Codex questions read from transcripts come in a moment after the agents.
+  // It is taken out of Notification Center whenever no wait over a day old is left, whichever page sent it (one
+  // reloaded since, too): nothing in it is left to open.
+  const noOldWaits = () => oldWaits(getWaitingList(), Date.now() / 1000).length === 0;
+  const withdrawNudge = () => void notifyRemove([NUDGE_NOTICE]).catch(reportError);
   const nudge = dailyNudger({
     now: () => new Date(),
     waits: () => getWaitingList(),
     claim: nudgeClaim,
-    send: async (n) => { await notifySend(n.agent, n.title, n.body); nudgeShown = true; },
+    send: async (n) => {
+      await notifySend(n.agent, n.title, n.body);
+      // Answered while it was on its way: the list has already moved on without it.
+      if (noOldWaits()) withdrawNudge();
+    },
   });
-  const checkNudge = () => void nudge().catch(reportError);
-  checkNudge();
-  setInterval(checkNudge, 60_000);
-  subscribe(() => {
-    if (!nudgeShown || oldWaits(getWaitingList(), Date.now() / 1000).length) return;
-    nudgeShown = false;
-    void notifyRemove([NUDGE_NOTICE]).catch(reportError);
-  });
+  setInterval(() => void nudge().catch(reportError), 60_000);
+  let oldWaitsLeft: boolean | null = null;
+  const reconcileNudge = () => {
+    const left = !noOldWaits();
+    if (!left && oldWaitsLeft !== false) withdrawNudge();
+    oldWaitsLeft = left;
+  };
+  reconcileNudge();
+  subscribe(reconcileNudge);
 
   // Cmd+N / Cmd+T / Cmd+W / Cmd+J / Cmd+O come from the native menu (the default Cmd+W would close the window).
   // Shifu → Language is saved whatever is in front, even the remote controller (menuroute.ts); when the window needs a

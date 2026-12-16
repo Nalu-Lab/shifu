@@ -117,7 +117,7 @@ export interface NudgeDeps {
   send: (notice: Notice) => Promise<void>;
 }
 
-/** The daily nudge: a check, called at start and then every minute. The first check at or after 09:00 on a day (at
+/** The daily nudge: a check, called every minute. The first check at or after 09:00 on a day (at
  *  09:00 itself, or the first time the app is running after it) takes the day, and sends the summary when a wait is
  *  over a day old; with none, the day passes without one. Nothing is sent before 09:00, and nothing a second time on
  *  the same day. The notification is sent like any other (notify.rs): it does not bring the window forward. */
@@ -127,12 +127,12 @@ export function dailyNudger(deps: NudgeDeps): () => Promise<void> {
     const now = deps.now();
     const day = localDay(now);
     if (done === day || now.getHours() < NUDGE_HOUR) return;
-    const list = deps.waits();
     // Taken before the answer comes: a check while it is on its way, or after a failed claim, does not ask again (a
     // home that cannot be written reports once a day, not every minute).
     done = day;
     if (!(await deps.claim(day))) return;
-    const notice = nudgeNotice(list, Math.floor(now.getTime() / 1000));
+    // The list as it is once the day is taken: a wait answered or snoozed meanwhile is not counted.
+    const notice = nudgeNotice(deps.waits(), Math.floor(deps.now().getTime() / 1000));
     if (notice) await deps.send(notice);
   };
 }
