@@ -40,6 +40,10 @@ pub struct HookInput {
     pub call_id: Option<String>,
     /// The turn's own id (Codex's `turn_id`): two turns that end on the same words differ by it.
     pub turn_id: Option<String>,
+    /// Not in the hook's JSON: the question to the person (`shifu ask --you`) this conversation asked in the turn a
+    /// Stop ends, still unanswered (`ask_you::asked_this_turn`). What the turn waits on when it ends with no closing
+    /// message: Codex then sends `last_assistant_message: null` (#459).
+    pub asked_you: Option<String>,
 }
 
 pub fn parse_input(raw: &str) -> HookInput {
@@ -63,6 +67,7 @@ pub fn parse_input(raw: &str) -> HookInput {
         tool_input: v.get("tool_input").or_else(|| v.get("toolCall")).filter(|input| !input.is_null()).map(Value::to_string),
         call_id: field("tool_use_id").filter(|id| !id.is_empty()),
         turn_id: field("turn_id").filter(|id| !id.is_empty()),
+        asked_you: None,
     }
 }
 
@@ -196,6 +201,15 @@ fn closing_line(message: &str) -> Option<String> {
     })
 }
 
+/// What a turn that ended on a question to the person waits for: the question's closing line, else the question on
+/// one line (its end, where the question is).
+fn asked_line(question: &str) -> Option<String> {
+    closing_line(question).or_else(|| {
+        let flat: Vec<char> = question.split_whitespace().collect::<Vec<_>>().join(" ").chars().collect();
+        (!flat.is_empty()).then(|| flat[flat.len().saturating_sub(WAITING_FOR_CHARS)..].iter().collect())
+    })
+}
+
 /// The events that come only from a turn the user started: a prompt, a tool call, an approval, a turn that ended
 /// or was stopped. They mark the agent `prompted`.
 pub const TURN_EVENTS: [&str; 9] =
@@ -262,6 +276,13 @@ pub fn apply_event(agent: &Agent, event: &str, input: &HookInput, now: u64) -> A
         && let Some(msg) = &input.last_message
     {
         next.last_message = Some(msg.chars().take(LAST_MESSAGE_CHARS).collect());
+    } else if event == "Stop"
+        && !input.from_sub_agent
+        && let Some(question) = &input.asked_you
+    {
+        // A turn that ended on its question to the person, saying nothing after it: the question is its last word,
+        // not the previous turn's message.
+        next.last_message = Some(question.chars().take(LAST_MESSAGE_CHARS).collect());
     }
     next.waiting_for = if !status.is_waiting() {
         None
@@ -283,7 +304,7 @@ pub fn apply_event(agent: &Agent, event: &str, input: &HookInput, now: u64) -> A
             (tool, detail) => tool.map(str::to_string).or_else(|| detail.clone()),
         }
     } else if event == "Stop" && !input.from_sub_agent {
-        input.last_message.as_deref().and_then(closing_line)
+        input.last_message.as_deref().and_then(closing_line).or_else(|| input.asked_you.as_deref().and_then(asked_line))
     } else if status != agent.status {
         None
     } else {
@@ -433,7 +454,12 @@ fn handle(kind: &str, event: &str) -> Res<()> {
     if let Err(e) = std::io::stdin().read_to_string(&mut raw) {
         log_error(event, &crate::trf!("读 stdin 失败: {e}", "Reading stdin failed: {e}"));
     }
-    let input = parse_input(&raw);
+    let mut input = parse_input(&raw);
+    // Read before the record lock: the asks and the inbox's turn count are not under it, and this hook alone counts
+    // the turn it ends, after saving.
+    if event == "Stop" && !input.from_sub_agent {
+        input.asked_you = crate::ask_you::asked_this_turn(&agent::shifu_home(), &name, input.session_id.as_deref());
+    }
     let lock = agent::lock()?;
     let Some(agent) = agent::load(&name)? else {
         return Ok(());
@@ -1089,6 +1115,30 @@ mod tests {
         let busy = HookInput { last_message: Some("还在跑".into()), background_work: true, ..Default::default() };
         assert_eq!(apply_event(&agent(Status::Running), "Stop", &busy, 5).waiting_for, None);
         assert_eq!(apply_event(&agent(Status::Running), "Stop", &HookInput::default(), 5).waiting_for, None);
+    }
+
+    #[test]
+    fn a_turn_that_ends_on_its_question_to_the_person_waits_on_that_question() {
+        // #459: Codex's Stop sends `last_assistant_message: null` when the turn ends on `shifu ask --you` itself.
+        let mut before = agent(Status::Running);
+        before.last_message = Some("The previous turn's reply.".into());
+        let silent = r#"{"session_id":"s","turn_id":"t1","last_assistant_message":null}"#;
+        let asked = HookInput { asked_you: Some("Smoke test:\nwhich color?".into()), ..parse_input(silent) };
+        let stopped = apply_event(&before, "Stop", &asked, 5);
+        assert_eq!((stopped.waiting_for.as_deref(), stopped.last_message.as_deref()), (Some("which color?"), Some("Smoke test:\nwhich color?")));
+        assert_eq!(wait_of(&stopped).0, WaitKind::TurnQuestion);
+        // Without a question asked this turn, a silent Stop still waits on nothing it can name.
+        let plain = apply_event(&before, "Stop", &parse_input(silent), 5);
+        assert_eq!((plain.waiting_for, plain.last_message.as_deref()), (None, Some("The previous turn's reply.")));
+        // A closing message of its own is still what the turn waits on.
+        let said = HookInput { last_message: Some("Asked you which color.".into()), asked_you: Some("which color?".into()), ..parse_input(silent) };
+        assert_eq!(apply_event(&before, "Stop", &said, 5).waiting_for.as_deref(), Some("Asked you which color."));
+        // A question with no line that says something is shown on one line.
+        let odd = HookInput { asked_you: Some("Pick one:".into()), ..parse_input(silent) };
+        assert_eq!(apply_event(&before, "Stop", &odd, 5).waiting_for.as_deref(), Some("Pick one:"));
+        // A sub-agent's Stop is not the conversation's turn.
+        let sub = HookInput { from_sub_agent: true, sub_agent: Some("sub-1".into()), ..asked };
+        assert_eq!(apply_event(&before, "Stop", &sub, 5).waiting_for, None);
     }
 
     #[test]

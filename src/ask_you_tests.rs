@@ -369,3 +369,105 @@ fn a_button_cannot_answer_a_kind_shifu_does_not_deliver_to_or_an_asleep_conversa
     assert!(!answered(&home, &home.join("asks"), &id));
     std::fs::remove_dir_all(&home).unwrap();
 }
+
+/// Codex's Stop hook as Codex 0.178.0-alpha.5 (gpt-6-luna, low effort) sent it in the real-agent smoke test (#456,
+/// scenario 4) when the turn ended right after `shifu ask --you`, with no closing message; only the folder names are
+/// made generic.
+const CODEX_STOP_AFTER_ASK: &str = r#"{"session_id":"01a27fa7-a8cc-79f3-b1da-d3b35e14c7ea","turn_id":"01a27fa7-b31c-74e2-8913-ee487387162b","transcript_path":"/home/someone/.codex/sessions/2026/12/16/rollout-2026-12-16T08-20-23-01a27fa7-a8cc-79f3-b1da-d3b35e14c7ea.jsonl","cwd":"/work","hook_event_name":"Stop","model":"gpt-6-luna","permission_mode":"bypassPermissions","stop_hook_active":false,"last_assistant_message":null}"#;
+const CODEX_SESSION: &str = "01a27fa7-a8cc-79f3-b1da-d3b35e14c7ea";
+
+/// A Codex conversation `demo` in a turn of session `CODEX_SESSION`, pane `%1`.
+fn codex_running() -> Agent {
+    let mut a = running();
+    a.kind = agent::Kind::Codex;
+    a.session_id = Some(CODEX_SESSION.into());
+    a
+}
+
+/// The Stop hook on `a` as `hook::handle` runs it: what was asked this turn is read first, the turn is counted after.
+fn stop_hook(home: &Path, a: &Agent, payload: &str) -> Agent {
+    let mut input = crate::hook::parse_input(payload);
+    input.asked_you = asked_this_turn(home, &a.name, input.session_id.as_deref());
+    let next = crate::hook::apply_event(a, "Stop", &input, now_secs());
+    store(home, &next);
+    inbox::turn_ended(home, &next).unwrap();
+    next
+}
+
+/// A Codex transcript as it stands, for the Codex guard.
+fn codex_log(home: &Path) -> Option<(PathBuf, FileStamp)> {
+    let log = home.join("codex.jsonl");
+    if !log.exists() { std::fs::write(&log, "").unwrap(); }
+    let stamp = FileStamp::read(&log).unwrap();
+    Some((log, stamp))
+}
+
+#[test]
+fn a_codex_turn_that_ends_on_its_question_with_no_closing_message_can_be_answered() {
+    // #459: Codex ran `shifu ask --you` and ended its turn saying nothing; its Stop has `last_assistant_message: null`.
+    let home = fresh_home("codex-silent");
+    let mut a = codex_running();
+    a.last_message = Some("The previous turn's reply.".into());
+    store(&home, &a);
+    let id = record(&home, &a, "Demo", vec!["red".into(), "blue".into()], "Smoke test: which color?").unwrap();
+    let a = stop_hook(&home, &a, CODEX_STOP_AFTER_ASK);
+    // The turn waits on the question: it is what the row says, not the previous turn's reply.
+    assert_eq!(a.status, Status::NeedsReply);
+    assert_eq!(a.waiting_for.as_deref(), Some("Smoke test: which color?"));
+    assert_eq!(a.last_message.as_deref(), Some("Smoke test: which color?"));
+    let wait = a.wait.current.clone().expect("the turn's wait");
+    assert_eq!((wait.kind, wait.event.as_str()), (WaitKind::TurnQuestion, "Stop"));
+    assert!(inbox::active_reply(&a, &wait.id), "the reply path's guard takes this wait");
+    assert_eq!(current(&home, &open_asks(&home), &a, Status::NeedsReply).map(|p| p.id), Some(id.clone()));
+    // Both answer paths reach it: a button pressed on this wait, and `shifu reply`.
+    let shown = ShownWait { session_id: CODEX_SESSION, pane: "%1", wait_id: &wait.id };
+    let input = answer_shown(&home, &id, "blue", &a, shown, codex_log(&home)).unwrap();
+    assert_eq!((input.phase, input.wait_id.as_deref()), (Phase::Queued, Some(wait.id.as_str())));
+    assert_eq!(input.text, format!("Answer to {id}: blue"));
+    std::fs::remove_dir_all(&home).unwrap();
+
+    let home = fresh_home("codex-silent-cli");
+    let a = codex_running();
+    store(&home, &a);
+    let id = record(&home, &a, "Demo", vec!["red".into(), "blue".into()], "Smoke test: which color?").unwrap();
+    let a = stop_hook(&home, &a, CODEX_STOP_AFTER_ASK);
+    assert_eq!(answer(&home, &id, "blue", &a, false, codex_log(&home), no_wake).unwrap().phase, Phase::Queued);
+    std::fs::remove_dir_all(&home).unwrap();
+}
+
+#[test]
+fn only_the_turn_that_asked_and_an_open_question_give_a_silent_stop_its_wait() {
+    let home = fresh_home("codex-silent-guard");
+    let a = codex_running();
+    store(&home, &a);
+    let id = record(&home, &a, "Demo", vec![], "Which color?").unwrap();
+    assert_eq!(asked_this_turn(&home, "demo", Some(CODEX_SESSION)).as_deref(), Some("Which color?"));
+    // Another conversation, another session, or none: nothing.
+    assert_eq!(asked_this_turn(&home, "other", Some(CODEX_SESSION)), None);
+    assert_eq!(asked_this_turn(&home, "demo", Some("s2")), None);
+    assert_eq!(asked_this_turn(&home, "demo", None), None);
+    // The asking turn ends; the next turn (the person typed something else) ends silently too: it does not wait on
+    // the question, and the reply path still refuses it.
+    let ended = stop_hook(&home, &a, CODEX_STOP_AFTER_ASK);
+    let mut next_turn = crate::hook::apply_event(&ended, "UserPromptSubmit", &crate::hook::parse_input("{}"), now_secs());
+    next_turn.status = Status::Running;
+    store(&home, &next_turn);
+    assert_eq!(asked_this_turn(&home, "demo", Some(CODEX_SESSION)), None);
+    let silent = CODEX_STOP_AFTER_ASK.replace("01a27fa7-b31c", "01a27fa8-0000");
+    let later = stop_hook(&home, &next_turn, &silent);
+    assert_eq!(later.waiting_for, None);
+    assert!(!inbox::active_reply(&later, &later.wait.current.clone().unwrap().id));
+    assert!(answer(&home, &id, "blue", &later, false, codex_log(&home), no_wake).is_err());
+    assert!(!answered(&home, &home.join("asks"), &id));
+    std::fs::remove_dir_all(&home).unwrap();
+
+    // A question already answered is not waited on again.
+    let home = fresh_home("codex-silent-answered");
+    let a = codex_running();
+    store(&home, &a);
+    let id = record(&home, &a, "Demo", vec![], "Which color?").unwrap();
+    std::fs::write(home.join(format!("asks/{id}.reply")), "blue").unwrap();
+    assert_eq!(asked_this_turn(&home, "demo", Some(CODEX_SESSION)), None);
+    assert_eq!(stop_hook(&home, &a, CODEX_STOP_AFTER_ASK).waiting_for, None);
+    std::fs::remove_dir_all(&home).unwrap();
+}

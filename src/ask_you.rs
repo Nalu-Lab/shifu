@@ -176,6 +176,20 @@ pub(crate) fn open_asks(home: &Path) -> Vec<Ask> {
     }).collect()
 }
 
+/// The question `name` asked the person in the turn of `session` that is ending now (no turn of that session has
+/// ended since it asked), still unanswered; the newest when there are several. Read by the Stop hook before it counts
+/// the turn: when the turn ends on the question with no closing message, as Codex's often do (its Stop then sends
+/// `last_assistant_message: null`), this is what the turn waits on, so the wait has what the reply path checks
+/// (`inbox::active_reply`) (#459). A later turn, another session or an answered question gives nothing.
+pub(crate) fn asked_this_turn(home: &Path, name: &str, session: Option<&str>) -> Option<String> {
+    let session = session.filter(|s| !s.is_empty())?;
+    let now = inbox::turns_ended(home, name, Some(session))?;
+    open_asks(home).into_iter()
+        .filter(|a| a.asker.as_deref() == Some(name) && a.session.as_deref() == Some(session) && a.turns == Some(now))
+        .max_by_key(|a| (a.at, a.id.clone()))
+        .map(|a| a.question)
+}
+
 /// Whether `ask` is still the question `agent` waits on: same session, and no turn but the one that asked has ended
 /// since (another turn means the person answered some other way, or the agent moved on). Without turn counts, a
 /// question asked before its current wait began.
