@@ -16,7 +16,9 @@ would block), and no link is followed. Transcripts of other projects in ~/.claud
 
 Removed, and listed in <log folder>/home-files-removed.txt: only files and folders created during the run that belong
 to one of the run's own conversations, proven by Shifu's records or the agent's own, never by a mention:
-- Claude's transcript folder of a project inside the run folder (~/.claude/projects/<the project's path, dashed>);
+- in Claude's transcript folder of each project folder of the run (~/.claude/projects/<its path, dashed>, by that exact
+  name), the run's conversations' transcripts, then the empty memory folder Claude makes and the folder itself, each
+  only if nothing else is left in it;
 - a Codex transcript (rollout-<time>-<id>.jsonl) or a file of the exact name an agent gives one conversation's file
   in its own folders (`OWN`), for a conversation of the run. A conversation is the run's when Shifu recorded its
   session id in <shifu home>, when its Codex transcript says it ran in a folder inside the run folder (`session_meta`),
@@ -80,6 +82,26 @@ def read(path, limit=None):
             return f.read() if limit is None else f.read(limit)
     except OSError:
         return b""
+
+
+def contains_any(path, marks):
+    """Whether a regular file (never a credential file) holds one of `marks`, read once in bounded chunks."""
+    if not marks or secret(os.path.basename(path)) or not regular(path):
+        return False
+    keep = max(len(m) for m in marks) - 1
+    tail = b""
+    try:
+        with open(path, "rb") as f:
+            while True:
+                chunk = f.read(1 << 20)
+                if not chunk:
+                    return False
+                window = tail + chunk
+                if any(m in window for m in marks):
+                    return True
+                tail = window[-keep:] if keep else b""
+    except OSError:
+        return False
 
 
 def birth(path):
@@ -153,32 +175,47 @@ def survey(home, stamp, run, shifu_home):
     born_since = getattr(started, "st_birthtime", None)
     born_since = None if born_since is None else born_since - 1
     token = os.path.basename(run.rstrip("/"))
-    ids = run_conversations(home, run, shifu_home, since)
+    ids = run_conversations(home, run, shifu_home, since) if real_dir(os.path.join(home, ".codex")) \
+        else shifu_sessions(shifu_home)
     marks = [token.encode()] + [i.encode() for i in ids]
     projects = os.path.join(home, ".claude/projects")
     mine = claude_slug(run.rstrip("/")) + "-"
 
     touched = []
-    for root in (os.path.join(home, ".claude"), os.path.join(home, ".codex")):
+    # A linked agent folder is not scanned at all (os.walk would follow it): nothing there is listed or removed.
+    for root in (r for r in (os.path.join(home, ".claude"), os.path.join(home, ".codex")) if real_dir(r)):
         other_project = lambda d: os.path.dirname(d) == projects and not os.path.basename(d).startswith(mine)
         for path in walk_files(root, other_project):
             if secret(os.path.basename(path)) or not regular(path) or os.lstat(path).st_mtime < since:
                 continue
-            if any(m.decode() in path for m in marks) or any(m in read(path) for m in marks):
+            if any(m.decode() in path for m in marks) or contains_any(path, marks):
                 touched.append(path)
     config = os.path.join(home, ".claude.json")
-    if regular(config) and os.lstat(config).st_mtime >= since and any(m in read(config) for m in marks):
+    if regular(config) and os.lstat(config).st_mtime >= since and contains_any(config, marks):
         touched.append(config)
 
     agent_roots_real = all(real_dir(os.path.join(home, d)) for d in (".claude", ".codex"))
     removable = []
     if born_since is not None and agent_roots_real:
         born = lambda p: birth(p) >= born_since
+        # Claude's transcript folder of each of the run's project folders, by its exact name (the dashed name loses
+        # folder boundaries, so a prefix would also take "<run>-copy/..."). Only the run's conversations' transcripts
+        # in it go; the folder itself only when nothing else is left in it (see `remove`).
+        exact = {claude_slug(os.path.join(run, d)) for d in os.listdir(run) if real_dir(os.path.join(run, d))} \
+            if real_dir(run) else set()
         if real_dir(projects):
-            for name in sorted(os.listdir(projects)):
-                path = os.path.join(projects, name)
-                if name.startswith(mine) and real_dir(path) and born(path):
-                    removable.append(path)
+            for name in sorted(exact & set(os.listdir(projects))):
+                folder = os.path.join(projects, name)
+                if not real_dir(folder) or not born(folder):
+                    continue
+                for entry in sorted(os.listdir(folder)):
+                    path = os.path.join(folder, entry)
+                    stem = entry[:-len(".jsonl")] if entry.endswith(".jsonl") else entry
+                    if stem in ids and (regular(path) if entry.endswith(".jsonl") else real_dir(path)) and born(path):
+                        removable.append(path)
+                    elif entry == "memory" and real_dir(path) and born(path):
+                        removable.append(path + os.sep)  # Claude makes it empty at start; it goes only if still empty
+                removable.append(folder + os.sep)
         for folder, form, kind in OWN:
             top = os.path.join(home, folder)
             if not real_dir(top):
@@ -197,19 +234,35 @@ def survey(home, stamp, run, shifu_home):
                 removable.append(path)
     # What the summary names: the run's own files and the shared files the run wrote into. Any other file that only
     # mentions the run folder (another conversation quoting it) stays in the local log, not in a published summary.
-    own_marks = [mine] + list(ids)
+    own_marks = [os.sep + e + os.sep for e in exact] + list(ids) if born_since is not None and agent_roots_real \
+        else [mine] + list(ids)
     shared = [os.path.join(home, p) for p in SHARED]
     def attributable(path):
         return any(m in path for m in own_marks) or any(path == p or (p.endswith("/") and path.startswith(p)) for p in shared)
     run_files = sorted({p for p in touched if attributable(p)})
     mentions = sorted({p for p in touched if not attributable(p)})
-    return run_files, mentions, sorted(set(removable))
+    # Files first, then the project folders they leave empty.
+    files = sorted({p for p in removable if not p.endswith(os.sep)})
+    folders = sorted({p for p in removable if p.endswith(os.sep)}, key=lambda p: (-p.count(os.sep), p))
+    return run_files, mentions, files + folders
 
 
 def remove(paths):
     """(removed, failed)."""
     removed, failed = [], []
     for path in paths:
+        if path.endswith(os.sep):
+            # A run project's transcript folder (or its memory folder): removed only once nothing but the run's own
+            # files was in it.
+            folder = path.rstrip(os.sep)
+            try:
+                os.rmdir(folder)
+                removed.append(folder)
+            except OSError:
+                if os.listdir(folder) if real_dir(folder) else False:
+                    left = ", ".join(sorted(os.listdir(folder))[:5])
+                    print(f"kept {folder}: it holds more than the run's conversations ({left})", file=sys.stderr)
+            continue
         try:
             if os.path.isdir(path) and not os.path.islink(path):
                 shutil.rmtree(path)

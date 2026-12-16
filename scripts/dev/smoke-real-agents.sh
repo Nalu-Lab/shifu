@@ -122,16 +122,25 @@ tmux_bin() { cat "$SHIFU_HOME/tmux-bin" 2>/dev/null || command -v tmux; }
 # Runs once: at the end of the run, or on any earlier exit.
 finished=no
 cleanup_failed=no
+server_left=no
 finish() {
   [ $finished = yes ] && return 0
   finished=yes
   [ -n "$pump_pid" ] && kill "$pump_pid" 2>/dev/null
-  [ -S "$s/tmux-$(id -u)/smoke-person" ] && "$(tmux_bin)" -L smoke-person kill-server 2>/dev/null
-  if [ -S "$s/tmux-$(id -u)/$SHIFU_SOCKET" ]; then
-    "$(tmux_bin)" -L "$SHIFU_SOCKET" kill-server 2>/dev/null
+  for server in smoke-person "$SHIFU_SOCKET"; do
+    [ -S "$s/tmux-$(id -u)/$server" ] || continue
+    "$(tmux_bin)" -L "$server" kill-server 2>/dev/null
     # The agents get SIGHUP with their panes; give them a moment to write their last lines before their files go.
     sleep 3
-  fi
+    if "$(tmux_bin)" -L "$server" list-sessions >/dev/null 2>&1; then
+      # Still running: its agents would keep running and writing. Nothing is deleted, so it can still be reached.
+      server_left=yes
+      echo "smoke-real-agents: the private tmux server $server did not stop. Stop it with:" >&2
+      echo "  TMUX_TMPDIR=$s $(tmux_bin) -L $server kill-server" >&2
+      echo "then delete $t and $s; nothing was deleted." >&2
+    fi
+  done
+  [ $server_left = yes ] && return 0
   # Shifu's own records of the run (conversations, questions, queued messages), for reading a failure afterwards.
   mkdir -p "$log/shifu-home"
   for d in agents asks inbox; do [ -d "$SHIFU_HOME/$d" ] && cp -R "$SHIFU_HOME/$d" "$log/shifu-home/"; done
@@ -141,6 +150,10 @@ cleanup() {
   status=$?
   trap - EXIT INT TERM
   finish
+  if [ $server_left = yes ]; then
+    echo "Logs: $log"
+    exit 1
+  fi
   rm -rf "$t" "$s"
   echo "Logs: $log"
   exit "$status"
@@ -311,10 +324,13 @@ as_person() {
   out=$1; shift
   mkdir -p "$t/person-home"
   for d in .claude .codex; do [ -e "$t/person-home/$d" ] || ln -s "$HOME/$d" "$t/person-home/$d"; done
-  printf '#!/bin/sh\nHOME="%s" "%s" "$@" > "%s" 2>&1\necho $? > "%s.status"\n' "$t/person-home" "$bin" "$out" "$out" > "$t/person.sh"
+  # A fixed script: the paths go in as arguments, never into its source.
+  printf '%s\n' '#!/bin/sh' 'home=$1 bin=$2 out=$3; shift 3' 'HOME=$home "$bin" "$@" > "$out" 2>&1' 'echo $? > "$out.status"' \
+    > "$t/person.sh"
   rm -f "$out.status"
   # No tmux configuration of the person's (-f /dev/null): their plugins and startup commands stay out of the test.
-  "$(tmux_bin)" -L smoke-person -f /dev/null new-session -d -x 120 -y 30 sh "$t/person.sh" "$@" || return 1
+  "$(tmux_bin)" -L smoke-person -f /dev/null new-session -d -x 120 -y 30 \
+    sh "$t/person.sh" "$t/person-home" "$bin" "$out" "$@" || return 1
   wait_for 60 test -s "$out.status" || return 1
   [ "$(cat "$out.status")" = 0 ]
 }
@@ -348,7 +364,11 @@ if wants 1 || wants 4; then
     ready=no
     wait_for "$start_timeout" codex_ready "$codex" && ready=yes
     save_screen "$codex" 1-codex-start
-    if pane_has "$codex" "Hooks need review" || pane_has "$codex" "need review"; then
+    # Judged on a screen read now from a live Codex: a failed read is not an empty screen.
+    if [ ! -s "$log/1-codex-start.pane.txt" ] || [ "$(row "$codex" 'r["status"]')" = exited ]; then
+      ready=no
+      wants 1 && report 1 FAIL "Codex is not running, or its screen could not be read (see 1-codex-start.pane.txt)"
+    elif pane_has "$codex" "Hooks need review" || pane_has "$codex" "need review"; then
       wants 1 && report 1 FAIL "Codex asks to review hooks (see 1-codex-start.pane.txt)"
     elif codex_dialog "$codex"; then
       wants 1 && report 1 FAIL "Codex shows a question at start (see 1-codex-start.pane.txt)"

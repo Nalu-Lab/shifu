@@ -26,9 +26,13 @@ fn checked_home() -> Result<PathBuf, String> {
     if matches!(socket.as_str(), "shifu" | "shifu-app") {
         return Err(format!("SHIFU_SOCKET={socket} is the running Shifu's server"));
     }
-    let home = PathBuf::from(home);
+    // Compared as the file system resolves them, so a link to the person's own Shifu home does not pass for another.
+    let home = PathBuf::from(&home)
+        .canonicalize()
+        .map_err(|e| format!("SHIFU_HOME={home} cannot be used ({e}); the smoke test makes it before starting this"))?;
     if let Some(user) = std::env::var_os("HOME").filter(|h| !h.is_empty()).map(PathBuf::from) {
         let own = user.join(".shifu");
+        let own = own.canonicalize().unwrap_or(own);
         if home.starts_with(&own) {
             return Err(format!("SHIFU_HOME={} is inside the person's own {}", home.display(), own.display()));
         }
