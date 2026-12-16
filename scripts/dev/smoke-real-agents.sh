@@ -139,6 +139,24 @@ tmux_bin() { cat "$SHIFU_HOME/tmux-bin" 2>/dev/null || command -v tmux; }
 finished=no
 cleanup_failed=no
 server_left=no
+# process_tree <pid>...: those processes and all their descendants, now.
+process_tree() {
+  [ $# -eq 0 ] && return 0
+  ps -axo pid=,ppid= | python3 -c '
+import sys
+children = {}
+for line in sys.stdin:
+    pid, ppid = line.split()
+    children.setdefault(ppid, []).append(pid)
+seen, todo = set(), list(sys.argv[1:])
+while todo:
+    p = todo.pop()
+    if p not in seen:
+        seen.add(p)
+        todo.extend(children.get(p, []))
+print(" ".join(sorted(seen, key=int)))
+' "$@"
+}
 # still_running <pid>...: those of them that are still running, on one line.
 still_running() {
   for p in "$@"; do kill -0 "$p" 2>/dev/null && printf ' %s' "$p"; done
@@ -161,8 +179,12 @@ finish() {
   [ -n "$pump_pid" ] && kill "$pump_pid" 2>/dev/null
   for server in smoke-person "$SHIFU_SOCKET"; do
     [ -S "$s/tmux-$(id -u)/$server" ] || continue
-    # The processes in its panes (the agents), to wait for after the server is gone.
-    pane_pids=$("$(tmux_bin)" -L "$server" list-panes -a -F '#{pane_pid}' 2>/dev/null)
+    # The processes in its panes and everything they started (the agents and their tools), to wait for after the server
+    # is gone. If the server cannot be asked, nothing is known about them: cleanup is not confirmed.
+    if ! panes=$("$(tmux_bin)" -L "$server" list-panes -a -F '#{pane_pid}' 2>/dev/null); then
+      server_gone "$s/tmux-$(id -u)/$server" || server_left=yes
+    fi
+    pane_pids=$(process_tree $panes)
     "$(tmux_bin)" -L "$server" kill-server 2>/dev/null
     # The agents get SIGHUP with their panes; give them a moment to write their last lines before their files go.
     sleep 3
@@ -174,7 +196,7 @@ finish() {
       sleep 1; waited=$((waited + 1))
     done
     alive=$(still_running $pane_pids)
-    if ! server_gone "$s/tmux-$(id -u)/$server" || [ -n "$alive" ]; then
+    if [ $server_left = yes ] || ! server_gone "$s/tmux-$(id -u)/$server" || [ -n "$alive" ]; then
       # Still running: its agents would keep running and writing. Nothing is deleted, so it can still be reached.
       server_left=yes
       echo "smoke-real-agents: the private tmux server $server or its agents (${alive# }) did not stop. Stop them with:" >&2
@@ -309,6 +331,29 @@ codex_dialog() { screen "$1" | grep -Eq "Hooks need review|need review|Do you tr
 codex_ready() {
   [ "$(row "$1" 'r["status"]')" = exited ] && return 2
   turn_over "$1" && ! codex_dialog "$1"
+}
+# used_read <name> <file>: the conversation's Claude transcript has a Read of exactly that file, and no other tool use.
+used_read() {
+  sid=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get("session_id") or "")' \
+    "$SHIFU_HOME/agents/$1.json" 2>/dev/null)
+  cwd=$(row "$1" 'r["cwd"]')
+  [ -n "$sid" ] || return 1
+  python3 -c '
+import json, os, re, sys
+home, cwd, sid, want = sys.argv[1:]
+path = os.path.join(home, ".claude/projects", re.sub(r"[^A-Za-z0-9]", "-", cwd), sid + ".jsonl")
+tools = []
+for line in open(path, encoding="utf-8", errors="replace"):
+    try:
+        entry = json.loads(line)
+    except ValueError:
+        continue
+    content = (entry.get("message") or {}).get("content") if isinstance(entry, dict) else None
+    for part in content if isinstance(content, list) else []:
+        if isinstance(part, dict) and part.get("type") == "tool_use":
+            tools.append((part.get("name"), (part.get("input") or {}).get("file_path")))
+sys.exit(0 if tools and all(t == ("Read", want) for t in tools) else 1)
+' "$HOME" "$cwd" "$sid" "$2" 2>/dev/null
 }
 pane_of() { python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["pane_id"])' "$SHIFU_HOME/agents/$1.json"; }
 
@@ -508,7 +553,11 @@ if wants 5; then
       done
       save_screen "$reader" 5-claude-read
       save_screen "$control" 5-control-read
+      # The reader's answer counts only if it came from Claude's Read tool on that file (its transcript says so),
+      # not from a shell command that happened to be allowed.
+      if [ "$reader_end" = read ] && ! used_read "$reader" "$t/outside/note.txt"; then reader_end=not-read-tool; fi
       case $reader_end/$control_end in
+        not-read-tool/*) report 5 FAIL "Claude answered without reading the file with its Read tool (see 5-claude-read.pane.txt)" ;;
         read/asked) report 5 PASS "Claude read the remembered folder's file without asking; without the folder remembered it asked" ;;
         asked/*) report 5 FAIL "Claude asked for permission to read the remembered folder (see 5-claude-read.pane.txt)" ;;
         read/read) report 5 FAIL "the control conversation read the file without asking too, so the check proves nothing (see 5-control-read.pane.txt)" ;;

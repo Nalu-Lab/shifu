@@ -154,41 +154,52 @@ def walk_files(root, skip_dir=lambda d: False):
             yield os.path.join(dirpath, name)
 
 
+def first_line(path, limit=1 << 20):
+    try:
+        with open(path, "rb") as f:
+            return f.readline(limit)
+    except OSError:
+        return b""
+
+
 def run_conversations(home, run, since):
-    """The session ids of the run's own conversations (see the module's description)."""
-    ids = shifu_sessions(run)
+    """(ids, transcripts): the session ids of the run's own conversations (see the module's description), and the Codex
+    transcripts that were checked for them, as (path, device, inode), the only ones that may be removed."""
     prefix = run.rstrip("/") + "/"
     inside = lambda cwd: isinstance(cwd, str) and (cwd + "/").startswith(prefix)
-    # Every Codex transcript's folder, by thread: the transcript is the agent's own word on where it ran. A folder inside
-    # the run folder proves nothing by itself (anyone can start a Codex there); one outside it disproves.
-    ran_in = {}
-    sessions = os.path.join(home, ".codex/sessions")
-    for path in walk_files(sessions) if real_dir(sessions) else ():
-        m = ROLLOUT.match(os.path.basename(path))
-        if not m or not fresh(path, since):
-            continue
-        try:
-            meta = json.loads(read(path, 1 << 20).split(b"\n", 1)[0])
-        except ValueError:
-            meta = None
-        payload = meta.get("payload") if isinstance(meta, dict) and meta.get("type") == "session_meta" else None
-        cwd = payload.get("cwd") if isinstance(payload, dict) and payload.get("id") == m.group(1) else None
-        ran_in.setdefault(m.group(1), []).append(cwd)  # a thread may have more than one transcript: all must agree
+    candidates = shifu_sessions(run)
     # A Codex never prompted has no id in Shifu's records yet: its shell snapshot exporting this run's SHIFU_HOME (only
-    # the run's tmux server gives its panes that) says it is the run's, unless a transcript of the same thread says it
-    # ran elsewhere (or cannot be read).
+    # the run's tmux server gives its panes that) makes it a candidate too.
     exported = re.compile(rb"^(?:export |declare -x )?SHIFU_HOME=['\"]?" + re.escape(os.path.join(run, "home").encode())
                           + rb"['\"]?$", re.M)
     snapshots = os.path.join(home, ".codex/shell_snapshots")
     for name in os.listdir(snapshots) if real_dir(snapshots) else ():
         path = os.path.join(snapshots, name)
         m = re.fullmatch(r"(" + UUID.pattern + r")\.[0-9]+\.sh", name)
-        if not m or not all(inside(c) for c in ran_in.get(m.group(1), [])) or not fresh(path, since):
+        if m and fresh(path, since) and exported.search(read(path)):
+            candidates.add(m.group(1))
+    # Every Codex transcript of a candidate, old ones included: the transcript is the agent's own word on where it ran.
+    # A folder inside the run folder proves nothing by itself (anyone can start a Codex there); one transcript that
+    # does not say it ran inside the run folder rules the thread out, whatever else says otherwise.
+    found, doubtful = [], set()
+    sessions = os.path.join(home, ".codex/sessions")
+    for path in walk_files(sessions) if real_dir(sessions) else ():
+        m = ROLLOUT.match(os.path.basename(path))
+        if not m or m.group(1) not in candidates:
             continue
-        if exported.search(read(path)):
-            ids.add(m.group(1))
-    # A Codex transcript that does not say it ran inside the run folder outweighs any other evidence.
-    return ids - {thread for thread, cwds in ran_in.items() if not all(inside(c) for c in cwds)}
+        try:
+            st = os.lstat(path)
+            meta = json.loads(first_line(path)) if stat.S_ISREG(st.st_mode) else None
+        except (OSError, ValueError):
+            meta = None
+        payload = meta.get("payload") if isinstance(meta, dict) and meta.get("type") == "session_meta" else None
+        cwd = payload.get("cwd") if isinstance(payload, dict) and payload.get("id") == m.group(1) else None
+        if inside(cwd):
+            found.append((m.group(1), path, st.st_dev, st.st_ino))
+        else:
+            doubtful.add(m.group(1))
+    ids = candidates - doubtful
+    return ids, [(path, dev, ino) for thread, path, dev, ino in found if thread in ids]
 
 
 def survey(home, stamp, run):
@@ -199,7 +210,8 @@ def survey(home, stamp, run):
     born_since = getattr(started, "st_birthtime", None)
     born_since = None if born_since is None else born_since - 1
     token = os.path.basename(run.rstrip("/"))
-    ids = run_conversations(home, run, since) if real_dir(os.path.join(home, ".codex")) else shifu_sessions(run)
+    ids, transcripts = run_conversations(home, run, since) if real_dir(os.path.join(home, ".codex")) \
+        else (shifu_sessions(run), [])
     marks = [token.encode()] + [i.encode() for i in ids]
     projects = os.path.join(home, ".claude/projects")
     mine = claude_slug(run.rstrip("/")) + "-"
@@ -251,10 +263,13 @@ def survey(home, stamp, run):
                     continue
                 if (real_dir(path) if kind == "dir" else regular(path)) and born(path):
                     removable.append(path)
-        sessions = os.path.join(home, ".codex/sessions")
-        for path in walk_files(sessions) if usable(".codex") and real_dir(sessions) else ():
-            m = ROLLOUT.match(os.path.basename(path))
-            if m and m.group(1) in ids and regular(path) and born(path):
+        # Only the transcripts checked above, and only if each is still the very file that was checked.
+        for path, dev, ino in transcripts if usable(".codex") else ():
+            try:
+                st = os.lstat(path)
+            except OSError:
+                continue
+            if stat.S_ISREG(st.st_mode) and (st.st_dev, st.st_ino) == (dev, ino) and born(path):
                 removable.append(path)
     # What the summary names: the run's own files and the shared files the run wrote into. Any other file that only
     # mentions the run folder (another conversation quoting it) stays in the local log, not in a published summary.

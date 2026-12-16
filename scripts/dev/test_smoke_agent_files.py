@@ -198,6 +198,20 @@ class SmokeAgentFiles(unittest.TestCase):
             self.assertTrue(self.made["rollout"].exists(), "nothing of a thread in doubt is removed")
             elsewhere.unlink()
 
+    def test_an_old_transcript_elsewhere_still_counts(self):
+        # A record names a thread whose only transcript is from before the run and says it ran elsewhere; the thread
+        # wrote a lock during the run.
+        old_thread = "01a27e00-0000-7000-8000-000000000003"
+        (self.shifu / "agents/stray.json").write_text(json.dumps({"session_id": old_thread}))
+        rollout = self.write(f".codex/sessions/2026/12/15/rollout-2026-12-15T10-00-00-{old_thread}.jsonl",
+                             json.dumps({"type": "session_meta", "payload": {"id": old_thread, "cwd": "/Users/me/work"}}) + "\n")
+        os.utime(rollout, (1, 1))
+        lock = self.write(f".codex/thread-writer-locks/{old_thread}.lock", "")
+        out = self.run_script()
+        self.assertEqual(out.returncode, 0, out.stderr)
+        self.assertTrue(lock.exists())
+        self.assertTrue(rollout.exists())
+
     def test_running_in_a_run_folder_does_not_make_a_codex_the_run_s(self):
         # Someone looking into a running test starts a Codex in one of its project folders: Shifu has no record of it
         # and its shell never had the run's SHIFU_HOME.
