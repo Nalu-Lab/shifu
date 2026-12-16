@@ -27,6 +27,7 @@ import {
   jevLogTail,
   notifyRemove,
   notifySend,
+  nudgeClaim,
   onScreenSet,
   windowHiddenSet,
   pathReveal,
@@ -86,7 +87,7 @@ import { baselineSeen } from "./attention";
 import { agentLabel, asAgentsSnapshot, type AgentView, type AgentsSnapshot } from "./format";
 import { closeMenu } from "./menu";
 import { waitForVerdict } from "./jev";
-import { currentlyNeeding, nextNotices, type Notice, type Notified, staleNotices } from "./notify";
+import { currentlyNeeding, dailyNudger, nextNotices, type Notice, type Notified, NUDGE_NOTICE, nudgeTarget, oldWaits, staleNotices } from "./notify";
 import { closeNewPopover, currentDefaultKind, setDefaultKind, showAddAgentPopover, showNewTaskPopover } from "./newpopover";
 import { WELCOME_GUIDE, shouldShowGuide, showGuide } from "./onboarding";
 import { type TeamPlan, showLeadCard, showTeamIntro, teamIntroAtStart } from "./teamintro";
@@ -1292,10 +1293,46 @@ async function main() {
     if (payload.agent === MEMORY_NOTICE) return memoryBar.unfold();
     // As from the menu: out of Progress, then the panel over the task.
     if (payload.agent === STOP_NOTICE) { hideProgress(); return watch.open(); }
+    // The daily nudge: the oldest wait listed now, opened as ⌘J opens a row.
+    if (payload.agent === NUDGE_NOTICE) {
+      const oldest = nudgeTarget(getWaitingList());
+      if (oldest) void focusAgent(oldest.task.id, oldest.agent.name).catch(reportError);
+      return;
+    }
     const task = taskOfAgent(getTasks(), payload.agent);
     if (task) void focusAgent(task.id, payload.agent).catch(reportError);
   });
   await listen<string>("notify-error", ({ payload }) => reportError(payload));
+
+  // The daily nudge (decision queue step 6): from 09:00, once a day across windows and restarts, "N waits over a day
+  // old". Checked every minute, the first time a minute after start, so that a start after 09:00 sends the day's
+  // (if no window has) from a full list: the Codex questions read from transcripts come in a moment after the agents.
+  // It is taken out of Notification Center whenever no wait over a day old is left, whichever page sent it (one
+  // reloaded since, too): nothing in it is left to open.
+  /** Whether a wait over a day old was listed at the last look; null before the first. */
+  let oldWaitsLeft: boolean | null = null;
+  const noOldWaits = () => oldWaits(getWaitingList(), Date.now() / 1000).length === 0;
+  const withdrawNudge = () => void notifyRemove([NUDGE_NOTICE]).catch(reportError);
+  const nudge = dailyNudger({
+    now: () => new Date(),
+    waits: () => getWaitingList(),
+    claim: nudgeClaim,
+    send: async (n) => {
+      await notifySend(n.agent, n.title, n.body);
+      // Out now: it is withdrawn once no old wait is left, also when the list has moved on while it was on its way,
+      // or the waits it counts turned a day old with no change to the list.
+      oldWaitsLeft = true;
+      reconcileNudge();
+    },
+  });
+  setInterval(() => void nudge().catch(reportError), 60_000);
+  const reconcileNudge = () => {
+    const left = !noOldWaits();
+    if (!left && oldWaitsLeft !== false) withdrawNudge();
+    oldWaitsLeft = left;
+  };
+  reconcileNudge();
+  subscribe(reconcileNudge);
 
   // Cmd+N / Cmd+T / Cmd+W / Cmd+J / Cmd+O come from the native menu (the default Cmd+W would close the window).
   // Shifu → Language is saved whatever is in front, even the remote controller (menuroute.ts); when the window needs a

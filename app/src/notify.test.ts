@@ -1,6 +1,11 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import type { AgentView, Mark, Status } from "./format";
-import { bodyOf, currentlyNeeding, nextNotices, staleNotices } from "./notify";
+import {
+  bodyOf, currentlyNeeding, dailyNudger, localDay, NUDGE_HOUR, NUDGE_NOTICE, type Notice, nextNotices, nudgeNotice,
+  nudgeTarget, staleNotices,
+} from "./notify";
+import { getSignoffRows, getWaitingList, setAgents, setAwaitingSignoffs, setTaskFile } from "./store";
+import { type Task, waitingList } from "./tasks";
 
 function agent(name: string, status: Status, since: number, extra: Partial<AgentView> = {}): AgentView {
   return { name, kind: "claude", cwd: "/w", dir_name: "w", branch: null, title: null, status, status_since: since, last_message: null, exited: false, ...extra };
@@ -73,5 +78,165 @@ describe("staleNotices", () => {
   it("an agent that no longer needs the user, or is gone, loses its notification", () => {
     const later = [agent("a", "running", 9)];
     expect(staleNotices(new Set(["a", "b"]), later, null, false)).toEqual(["a", "b"]);
+  });
+});
+
+// Decision queue step 6 (Eddie, 2026-12-16): one daily summary at 09:00 of the waits over a day old, a click to the
+// oldest. The first notice per wait above is left as it was.
+describe("the daily nudge", () => {
+  /** 2026-12-<day> <hour>:<minute> local time. */
+  const local = (day: number, hour: number, minute = 0) => new Date(2026, 11, day, hour, minute);
+  const secs = (d: Date) => Math.floor(d.getTime() / 1000);
+  const HOUR = 3600;
+  /** A finished turn that began `ageHours` before 2026-12-16 09:00. */
+  const waitAged = (name: string, ageHours: number, extra: Partial<AgentView> = {}) =>
+    agent(name, "needs_reply", secs(local(16, 9)) - ageHours * HOUR, { mark: "new", wait_id: `w-${name}`, session_id: `s-${name}`, ...extra });
+  const tasks: Task[] = [
+    { id: "t", project: "/w", name: "T", auto_name: false, created_at: 1, agents: ["old", "older", "young", "snoozed", "answered"] },
+    { id: "u", project: "/w", name: "U", auto_name: false, created_at: 2, agents: [] },
+  ];
+
+  /** The home's `nudge-day` (nudge.rs `claim`): shared by every window and run that uses it. */
+  function home() {
+    let last: string | null = null;
+    return { claim: async (day: string) => (last !== null && last >= day ? false : ((last = day), true)) };
+  }
+  /** One window: a fake clock the test moves, the list it would show at that time, and what it sent. */
+  function aWindow(shared: ReturnType<typeof home>, agents: () => AgentView[]) {
+    const clock = { now: local(16, 8) };
+    const sent: Notice[] = [];
+    const check = dailyNudger({
+      now: () => clock.now,
+      waits: () => waitingList(tasks, agents(), {}, secs(clock.now)),
+      claim: shared.claim,
+      send: async (n) => { sent.push(n); },
+    });
+    return { clock, sent, check };
+  }
+  const someWaits = () => [waitAged("old", 30), waitAged("older", 50), waitAged("young", 2)];
+
+  it("sends one summary a day, from 09:00, counting only the waits over a day old", async () => {
+    expect(NUDGE_HOUR).toBe(9);
+    const w = aWindow(home(), someWaits);
+    await w.check();
+    w.clock.now = local(16, 8, 59);
+    await w.check();
+    expect(w.sent).toEqual([]);
+    w.clock.now = local(16, 9);
+    await w.check();
+    expect(w.sent).toEqual([{ agent: NUDGE_NOTICE, title: "等你的事 · 12月16日", body: "2 件等了超过一天" }]);
+    // Checked every minute for the rest of the day: nothing more.
+    for (const [h, m] of [[9, 1], [12, 0], [23, 59]]) { w.clock.now = local(16, h, m); await w.check(); }
+    expect(w.sent).toHaveLength(1);
+    // The next morning: one again, and the young wait is now over a day old as well.
+    w.clock.now = local(17, 8);
+    await w.check();
+    expect(w.sent).toHaveLength(1);
+    w.clock.now = local(17, 9, 1);
+    await w.check();
+    expect(w.sent.map((n) => [n.title, n.body])).toEqual([["等你的事 · 12月16日", "2 件等了超过一天"], ["等你的事 · 12月17日", "3 件等了超过一天"]]);
+  });
+
+  it("an app started after 09:00 sends the day's summary at once, and a restart or a second window does not repeat it", async () => {
+    const shared = home();
+    const first = aWindow(shared, someWaits);
+    first.clock.now = local(16, 14, 30);
+    await first.check();
+    expect(first.sent).toHaveLength(1);
+    // Restarted, and a second window running too: both read the same home.
+    const again = aWindow(shared, someWaits);
+    const other = aWindow(shared, someWaits);
+    again.clock.now = other.clock.now = local(16, 15);
+    await Promise.all([again.check(), other.check()]);
+    expect([...again.sent, ...other.sent]).toEqual([]);
+    // Two windows that start together the next day: one summary between them.
+    again.clock.now = other.clock.now = local(17, 10);
+    await Promise.all([again.check(), other.check()]);
+    expect(again.sent.length + other.sent.length).toBe(1);
+  });
+
+  it("leaves out snoozed, answered and young waits, and sends nothing when none is left", async () => {
+    const agents = () => [
+      waitAged("young", 23),
+      waitAged("snoozed", 40, { snoozed_until: secs(local(16, 18)) }),
+      // Answered: the conversation went back to work long ago, and stays at it.
+      agent("answered", "running", secs(local(16, 9)) - 40 * HOUR),
+    ];
+    const shared = home();
+    const w = aWindow(shared, agents);
+    w.clock.now = local(16, 9);
+    await w.check();
+    expect(w.sent).toEqual([]);
+    expect(nudgeNotice(waitingList(tasks, agents(), {}, secs(local(16, 9))), secs(local(16, 9)))).toBe(null);
+    // The day was taken all the same: a wait that turns a day old at 10:00 waits for tomorrow's summary.
+    const later = aWindow(shared, () => [waitAged("young", 25)]);
+    later.clock.now = local(16, 10);
+    await later.check();
+    expect(later.sent).toEqual([]);
+  });
+
+  it("counts the list as it is once the day is taken: a wait answered or snoozed meanwhile is left out", async () => {
+    let agents = someWaits();
+    let release: (yes: boolean) => void = () => {};
+    const sent: Notice[] = [];
+    const check = dailyNudger({
+      now: () => local(16, 9),
+      waits: () => waitingList(tasks, agents, {}, secs(local(16, 9))),
+      claim: () => new Promise((resolve) => { release = resolve; }),
+      send: async (n) => { sent.push(n); },
+    });
+    const pending = check();
+    agents = [waitAged("old", 30, { snoozed_until: secs(local(16, 18)) }), waitAged("older", 50), waitAged("young", 2)];
+    release(true);
+    await pending;
+    expect(sent.map((n) => n.body)).toEqual(["1 件等了超过一天"]);
+  });
+
+  it("a claim answered after midnight sends nothing: that day is over", async () => {
+    let now = local(16, 23, 59);
+    let release: (yes: boolean) => void = () => {};
+    const sent: Notice[] = [];
+    const check = dailyNudger({
+      now: () => now,
+      waits: () => waitingList(tasks, someWaits(), {}, secs(now)),
+      claim: () => new Promise((resolve) => { release = resolve; }),
+      send: async (n) => { sent.push(n); },
+    });
+    const pending = check();
+    now = local(17, 0, 1);
+    release(true);
+    await pending;
+    expect(sent).toEqual([]);
+  });
+
+  it("does not count the tasks awaiting the master's sign-off", () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(local(16, 9));
+    try {
+      setTaskFile({ current: null, tasks });
+      setAgents([waitAged("old", 30)]);
+      const longAgo = secs(local(16, 9)) - 72 * HOUR;
+      setAwaitingSignoffs([{ task_id: "u", task: "U", at: longAgo, by: "old", checked: "Ran it" }]);
+      expect(getSignoffRows()).toHaveLength(1);
+      expect(nudgeNotice(getWaitingList(), secs(local(16, 9)))?.body).toBe("1 件等了超过一天");
+    } finally {
+      vi.useRealTimers();
+      setAwaitingSignoffs([]);
+      setAgents([]);
+    }
+  });
+
+  it("a click opens the oldest wait listed at the click, as ⌘J opens a row", () => {
+    const now = secs(local(16, 9));
+    const list = waitingList(tasks, someWaits(), {}, now);
+    expect(nudgeTarget(list)).toMatchObject({ agent: { name: "older" }, task: { id: "t" } });
+    // Answered since the summary went out: the next oldest.
+    expect(nudgeTarget(waitingList(tasks, [waitAged("old", 30), waitAged("young", 2)], {}, now))?.agent.name).toBe("old");
+    expect(nudgeTarget([])).toBe(null);
+  });
+
+  it("names the local day, padded", () => {
+    expect(localDay(new Date(2027, 0, 5, 9))).toBe("2027-01-05");
+    expect(localDay(local(16, 23, 59))).toBe("2026-12-16");
   });
 });
