@@ -421,7 +421,8 @@ impl SignoffsWatch {
         // Not followed through a link, as `shifu::sign` refuses one.
         let dir = home.join("signoffs");
         let real = dir.symlink_metadata().is_ok_and(|m| m.is_dir());
-        let mut now: Vec<_> = std::fs::read_dir(&dir).into_iter().filter(|_| real).flatten().flatten()
+        let listed = if real { std::fs::read_dir(&dir).ok() } else { None };
+        let mut now: Vec<_> = listed.into_iter().flatten().flatten()
             .filter_map(|e| e.metadata().ok().map(|m| (e.file_name(), m.len(), m.modified().unwrap_or(std::time::UNIX_EPOCH))))
             .collect();
         now.sort();
@@ -882,11 +883,18 @@ mod tests {
         assert_eq!((json["wait_kind"].as_str(), json.get("wait_id")), (Some("none"), None));
     }
 
+    /// A new, empty folder made here (`create_dir` refuses one already there), so the test removes only what it made.
+    fn own_temp_dir(tag: &str) -> std::path::PathBuf {
+        let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        (0..1000)
+            .map(|n| std::env::temp_dir().join(format!("{tag}-{}-{nanos}-{n}", std::process::id())))
+            .find(|dir| std::fs::create_dir(dir).is_ok())
+            .expect("a free folder name")
+    }
+
     #[test]
     fn a_snoozed_wait_carries_its_time_to_the_page_until_it_comes_and_stale_snoozes_are_pruned() {
-        let home = std::env::temp_dir().join(format!("dq5-view-snooze-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&home);
-        std::fs::create_dir_all(&home).unwrap();
+        let home = own_temp_dir("dq5-view-snooze");
         let mut a = agent("a", Status::NeedsReply, Some("%1"));
         a.wait = a.wait.begin(shifu::status::WaitKind::TurnQuestion, "Stop", "k".into(), None);
         let mut b = agent("b", Status::NeedsReply, Some("%2"));
@@ -923,9 +931,7 @@ mod tests {
 
     #[test]
     fn the_watcher_notices_a_new_sign_off_line() {
-        let home = std::env::temp_dir().join(format!("dq5-signoffs-watch-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&home);
-        std::fs::create_dir_all(&home).unwrap();
+        let home = own_temp_dir("dq5-signoffs-watch");
         let mut watch = SignoffsWatch::default();
         assert!(!watch.changed(&home), "the first look only takes note");
         std::fs::create_dir(home.join("signoffs")).unwrap();
