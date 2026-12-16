@@ -130,7 +130,7 @@ The CLI works on its own too: `shifu` opens the workbench, `shifu new claude ~/p
 | Cmd+J | Jump to a waiting conversation, approvals first |
 | Cmd+, | Appearance |
 | Double-click a tab | Rename the agent; leave it empty to go back to the topic name |
-| × on a tab | Collapse the tab while the agent keeps running (Undo brings it back); to end the agent, right-click the tab and choose End, which asks again while it is running |
+| × on a conversation tab | Open the End or Collapse menu. Collapse keeps the agent running; Undo brings the tab back. End asks for confirmation while work is active, then gives you five seconds to undo |
 
 </details>
 
