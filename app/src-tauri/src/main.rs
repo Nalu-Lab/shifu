@@ -131,7 +131,10 @@ async fn wait_reply_status(name: String, request_id: String) -> Result<shifu::in
 async fn answer_ask(name: String, ask_id: String, session_id: String, pane_id: String, wait_id: String,
                     text: String) -> Result<agents::AskAnswer, String> {
     off_main(move || {
-        let record = shifu::agent::load(&name)?.filter(|a| a.name == name).ok_or("stale_wait")?;
+        let mut record = shifu::agent::load(&name)?.filter(|a| a.name == name).ok_or("stale_wait")?;
+        // As `shifu reply` does: the status corrected against the live panes, so a conversation whose pane is gone
+        // cannot have its question claimed by a button.
+        record.status = record.effective_status(&shifu::tmux::Tmux::from_env().panes());
         agents::answer_ask(&shifu::agent::shifu_home(), &record, &ask_id, &session_id, &pane_id, &wait_id, &text)
     }).await?
 }

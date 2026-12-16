@@ -42,6 +42,7 @@ class FakeElement {
     return all.filter((c) => c.tagName === selector.toUpperCase());
   }
   click(): void { if (!this.disabled) this.fire("click"); }
+  blur(): void { (globalThis.document as unknown as { activeElement: unknown }).activeElement = null; }
   press(): void { this.fire("pointerdown"); }
 }
 
@@ -266,6 +267,44 @@ describe("the panel", () => {
     input.value = "";
     input.fire("input");
     expect(form.dataset.agent).toBeUndefined();
+  });
+
+  it("the Other field loses the keyboard when the question changes, so typing on cannot answer the next one", () => {
+    const panel = new AskReply(() => {});
+    panel.update(agent);
+    const [input] = part(panel, "ask-other").children;
+    (document as unknown as { activeElement: unknown }).activeElement = input;
+    input.value = "Do NOT ";
+    input.fire("input");
+    live.agents = [{ ...agent, wait_id: "B", ask: { ...ask, id: "ask-you-2" } }];
+    panel.update(live.agents[0]);
+    expect(input.value).toBe("");
+    expect((document as unknown as { activeElement: unknown }).activeElement).toBeNull();
+  });
+
+  it("an older answer's outcome does not undo a newer answer from the same panel", async () => {
+    vi.useFakeTimers();
+    try {
+      let n = 0;
+      vi.mocked(invoke).mockImplementation(async (cmd, args) => {
+        if (cmd === "answer_ask") return { phase: "queued", input: `answer-ask-you-1-${++n}` } as never;
+        return ((args as { input: string }).input.endsWith("-1") ? "cancelled" : "queued") as never;
+      });
+      const panel = new AskReply(() => {});
+      panel.update(agent);
+      option(panel, "Yes, merge").click();
+      await vi.advanceTimersByTimeAsync(10001);
+      // The first was cancelled: answered again, the second is queued.
+      option(panel, "Not yet").click();
+      await vi.advanceTimersByTimeAsync(0);
+      expect(status(panel)).toBe("Answer queued");
+      // The first one's poll has stopped; a stray result for it changes nothing.
+      await vi.advanceTimersByTimeAsync(20001);
+      expect(option(panel, "Yes, merge").disabled).toBe(true);
+      expect(status(panel)).toBe("Answer queued");
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it("a delivery the guard cancels gives the buttons back", async () => {

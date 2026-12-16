@@ -78,6 +78,8 @@ export class AskReply {
   /** The question left the list while its answer was settled: if it comes back on the same wait, that answer was
    *  given back (cancelled), and the buttons are offered again. */
   private sawGone = false;
+  /** The inbox message of the latest answer sent from here: an older one's outcome does not touch the panel. */
+  private attempt = "";
 
   /** `withQuestion`: show the question's text (a Waiting row already shows it as its line). `onOpen`: open the
    *  conversation's terminal. */
@@ -152,6 +154,8 @@ export class AskReply {
     }
     if (identity !== this.identity) {
       this.identity = identity;
+      // Typing on cannot carry a half-written answer over to the next question.
+      if (document.activeElement === this.input) this.input.blur();
       this.input.value = "";
       this.draftFor = null;
       this.markDraft();
@@ -245,13 +249,16 @@ export class AskReply {
       name: agent.name, askId: agent.ask.id, sessionId: agent.session_id, paneId: agent.pane_id, waitId: agent.wait_id, text,
     }).then(({ phase, input }) => {
       if (typed && identity === this.identity) { this.input.value = ""; this.draftFor = null; this.markDraft(); }
+      this.attempt = input;
       this.settle(agent.name, wait, phase);
       if (pending(phase)) void this.poll(agent.name, input, wait);
     }).catch((error: unknown) => {
       const reason = String(error);
       if (identity !== this.identity) {
-        // The panel shows another question now: what happened to this one is not said under that one.
+        // The panel shows another question now: what happened to this one is not said under that one, but told.
         if (this.settled === wait) this.settled = null;
+        reportError(tr(`给「${agent.name}」的答复没有送出（${reason}），请打开原对话查看。`,
+          `Your answer to “${agent.name}” was not sent (${reason}). Open the conversation to check.`));
       } else if (reason.includes("already_answered")) {
         this.stale = taken();
         this.feedback.textContent = this.stale;
@@ -296,6 +303,8 @@ export class AskReply {
       } catch {
         phase = "unknown";
       }
+      // A later answer from here replaced this one: its outcome is that one's to show.
+      if (input !== this.attempt) return;
       this.settle(name, wait, phase);
       if (!pending(phase)) return;
       await new Promise((resolve) => setTimeout(resolve, phase === "queued" ? 10000 : 2000));
