@@ -3960,6 +3960,13 @@ body.fullscreen.side-hidden .team-bar {
   margin: 0;
 }
 
+/* A folder an agent CLI recorded and Shifu has not looked at (onboarding.ts recordedTag): kept whole, after the path. */
+.guide-recorded {
+  flex: none;
+  margin-left: auto;
+  font-style: italic;
+}
+
 .guide-project-name {
   flex: none;
   max-width: 60%;
@@ -5121,3 +5128,17 @@ body.fullscreen.side-hidden .team-bar {
   line-height: 16px;
   vertical-align: 1px;
 }
+
+.wait-reply { margin: 4px 0 0 16px; font-size: 12px; }
+.wait-reply[hidden] { display: none; }
+.wait-row.seen:focus-within { opacity: 1; }
+.wait-reply button { border: 1px solid var(--line-strong); color: var(--text); background: transparent; padding: 3px 6px; border-radius: var(--radius); }
+.wait-reply button:hover:enabled { background: var(--bg-active); }
+.wait-reply .wait-reply-open { color: var(--blue); border: none; padding-left: 0; }
+.wait-reply:has(form) .wait-reply-open { display: none; }
+.wait-reply button[type="submit"]:enabled { color: var(--blue); }
+.wait-reply button:disabled { opacity: 0.55; }
+.wait-reply-form { display: flex; flex-wrap: wrap; gap: 4px; margin-top: 4px; }
+.wait-reply-form input { flex: 1 1 100%; min-width: 0; font: inherit; color: var(--text); background: var(--bg); border: 1px solid var(--line); border-radius: var(--radius); padding: 5px; }
+.wait-reply-status { color: var(--text-2); overflow-wrap: anywhere; }
+.wait-reply-status:empty { display: none; }

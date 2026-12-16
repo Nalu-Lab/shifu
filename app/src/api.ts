@@ -363,6 +363,11 @@ export interface FoundProject {
   name: string;
   git: boolean;
   modified: number;
+  /** The agent CLI whose own record named it (Claude Code's or Codex's), when it came from one. */
+  from?: "claude" | "codex";
+  /** Listed as that record has it, not looked at: it is in Desktop, Documents or Downloads (or on another volume),
+   *  where macOS asks first, and the person has not tapped to have those looked through. */
+  unverified?: boolean;
 }
 export interface ProjectScan {
   projects: FoundProject[];

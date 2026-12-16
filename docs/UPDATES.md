@@ -2,6 +2,15 @@
 
 [Back to Shifu](../README.md)　[中文](#中文)
 
+## 0.4.27 preview · December 15, 2026
+
+- With No confirmation (full access), new and resumed Codex conversations no longer show "Hooks need review" for Shifu's status hooks, including after Shifu moves or its hook command changes: Shifu tells Codex, for that conversation only, that those seven hooks are trusted, and writes nothing to Codex's config. Your own and a project's hooks still ask for review; with Agent's own settings nothing changes.
+- The first-run guide's project list now also offers the folders Claude Code and Codex recorded working in (such as projects under ~/Desktop/Workspace), most recently used first; only paths and times are read from those records. Ones in Desktop, Documents or Downloads are listed as recorded and marked "used in Claude Code", without looking inside, so macOS does not ask; they are checked after the Search Desktop tap.
+- `shifu status` now gives each conversation waiting on you the kind of wait (approval, question tool, a reply that asks, a finished reply) and an id: a new wait always gets a new id, even within the same second, and a reused conversation name never repeats an old one's. `shifu status --json` also carries the latest sign-off state of each conversation's task. This is the first step of the one-tap decision queue: later buttons use the id to answer only the wait that is still on screen. Nothing changes in the window.
+- 0.4.4 and later can update to this version from inside the app. From 0.4.7 on the signature is the same and every permission is kept; coming from 0.4.4–0.4.6, turn Accessibility and Screen Recording back on for the Computer Use helper in System Settings → Privacy & Security, and macOS may ask again for folders such as Desktop. If the prompts keep coming, see [macOS permissions across updates](MACOS-PERMISSIONS.md).
+
+Built by GitHub from the public source, signed with Apple's Developer ID and notarized by Apple; see BUILD-INFO.json in the package.
+
 ## 0.4.26 preview · December 14, 2026
 
 - Dropping a file over 100 MB (a 224 MB recording, say) into a chat now pastes its real path instead of just reporting the limit; the file is not copied or uploaded, and the sidebar footer says so. If the path cannot be found, the message tells you to select the file in Finder, press Option-Command-C to copy its path, and paste it. Files up to 100 MB are still copied as before.
@@ -432,6 +441,15 @@ Finder standalone rename editors can now be observed, edited and committed; veri
 ## 中文
 
 [回到 Shifu](../README.zh-CN.md)
+
+### 0.4.27 预发布 · 2026-12-15
+
+- 权限选「免确认（全权）」时，新开和恢复的 Codex 不再为 Shifu 的状态 hooks 弹「Hooks need review」（Shifu 换了位置或 hook 命令变了之后也不再问）：Shifu 只为这次对话告诉 Codex 这七个 hook 已信任，不写进 Codex 的配置。你自己的和项目里的 hooks 仍会让你检查；选「用 Agent 自己的设置」时一切照旧。
+- 首次引导的「项目」也列出 Claude Code 和 Codex 自己记录过的工作文件夹（如 ~/Desktop/Workspace 下的项目），按最近使用排序；只读这些记录里的路径和时间。桌面、文稿、下载里的照记录列出并标明「Claude Code 用过」，不去打开看，所以不会让 macOS 弹窗；点「查找桌面…」后才核对。
+- `shifu status` 给每个在等你的对话标上这次等待的种类（批准、提问工具、问了问题的回复、做完的回复）和一个编号：编号每次新等待都换，同一秒里的两次也不一样，对话名被重用也不会撞上旧的；`shifu status --json` 还带上所在任务最新的签字状态。这是「一键回答」决策队列的第一步，以后的按钮靠这个编号只回答还在屏幕上的那次等待。界面没有变化。
+- 0.4.4 及之后的版本可以在 App 里直接更新到这一版。从 0.4.7 起签名相同，授权全部保留；从 0.4.4–0.4.6 更新过来时，Computer Use 助手要在「系统设置 → 隐私与安全性」里重新打开「辅助功能」和「屏幕录制」，macOS 也可能再问一次桌面等文件夹的访问；反复弹出时见 [macOS 权限说明](MACOS-PERMISSIONS.md)。
+
+本包由 GitHub 云端从公开源码构建，用 Apple 开发者证书签名并经 Apple 公证；构建来源见包内 BUILD-INFO.json。
 
 ### 0.4.26 预发布 · 2026-12-14
 

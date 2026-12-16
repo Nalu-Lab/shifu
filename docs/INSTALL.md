@@ -2,7 +2,7 @@
 
 [Back to Shifu](../README.md)　[中文](INSTALL.zh-CN.md)
 
-Shifu provides an [Apple Silicon preview package](https://github.com/Nalu-Lab/shifu/releases/tag/remote-v0.4.26-preview.1) containing the app, matching CLI and setup instructions. Ordinary sessions need neither Rust nor tmux (the app carries its own tmux), and most agents install from the first-run screen; Claude and Codex can sign in from the first screen; other agents follow their own setup (StepFun and Qwen need an API key first, see the [StepFun](STEPFUN.md#english) and [Qwen](QWEN.md#english) guides). [Remote setup and pairing](REMOTE-RELAY.md) is only for connecting another Mac; a first install does not need it.
+Shifu provides an [Apple Silicon preview package](https://github.com/Nalu-Lab/shifu/releases/tag/remote-v0.4.27-preview.1) containing the app, matching CLI and setup instructions. Ordinary sessions need neither Rust nor tmux (the app carries its own tmux), and most agents install from the first-run screen; Claude and Codex can sign in from the first screen; other agents follow their own setup (StepFun and Qwen need an API key first, see the [StepFun](STEPFUN.md#english) and [Qwen](QWEN.md#english) guides). [Remote setup and pairing](REMOTE-RELAY.md) is only for connecting another Mac; a first install does not need it.
 
 Use the download for ordinary sessions; source-build instructions are in the developer section below.
 
@@ -10,7 +10,7 @@ Use the download for ordinary sessions; source-build instructions are in the dev
 **Permission mode:** Before your first conversation, Shifu asks once how agents may act, with Agent's own settings preselected; change it any time under Permissions in the new-task form. On the first-run screen this is the No confirmation switch, off by default (Agent's own settings) and saved when you press Start; if you skip that screen, Shifu asks before the first agent starts. With Agent's own settings, Shifu adds no approval-bypass flags and your agent's own configuration decides when it asks. Upgrades are not asked and keep their setting (0.4.3 and earlier default to no confirmation if it was never changed).
 <!-- /permission-mode -->
 
-With no confirmation, Claude, Codex, CodeBuddy, Kimi, Qwen Code and opencode start with flags such as `--dangerously-skip-permissions`, `--dangerously-bypass-approvals-and-sandbox` and `--yolo` (opencode with `--auto`, which still honours rules you explicitly deny). After a change, conversations started or resumed use the new setting. Pi has no approval prompts, so the setting does not affect it.
+With no confirmation, Claude, Codex, CodeBuddy, Kimi, Qwen Code and opencode start with flags such as `--dangerously-skip-permissions`, `--dangerously-bypass-approvals-and-sandbox` and `--yolo` (opencode with `--auto`, which still honours rules you explicitly deny). After a change, conversations started or resumed use the new setting. Pi has no approval prompts, so the setting does not affect it. Codex is also told, for that conversation only, that Shifu's own status hooks are trusted, so it does not ask you to review them; your own and a project's hooks still ask.
 
 The app is signed with Apple's Developer ID and notarized by Apple, so macOS asks only once whether to open it. For upgrades from older versions, see [Upgrading](#upgrading).
 
@@ -27,21 +27,21 @@ Paste this into Claude Code or Codex:
 ```text
 Install Shifu (https://github.com/Nalu-Lab/shifu) for me. Read README.md and docs/INSTALL.md first.
 1. Confirm this is an Apple Silicon Mac and check which agents I have installed. Do not install tmux (the app carries its own); a missing or signed-out agent needs nothing up front: most agents install from Shifu's first screen; Claude and Codex can sign in from the first screen; other agents follow their own setup (StepFun and Qwen need an API key first, see their guides).
-2. Download the ZIP and SHA256SUMS from release remote-v0.4.26-preview.1 (https://github.com/Nalu-Lab/shifu/releases/tag/remote-v0.4.26-preview.1), not any other release. Verify the download and extracted-file checksums. Use the packaged app and CLI by default; do not install Rust or build from source.
+2. Download the ZIP and SHA256SUMS from release remote-v0.4.27-preview.1 (https://github.com/Nalu-Lab/shifu/releases/tag/remote-v0.4.27-preview.1), not any other release. Verify the download and extracted-file checksums. Use the packaged app and CLI by default; do not install Rust or build from source.
 3. Follow the package instructions: copy (do not move) Shifu.app into ~/Applications (create the folder if it does not exist) and keep the extracted folder. The app carries its matching CLI for conversation status, notifications and the project manager, so nothing else is needed. Ask me whether I want shifu in a terminal; if so, install the package's bin/shifu to ~/.cargo/bin/shifu, add ~/.cargo/bin to the current shell PATH, verify shifu --help, and explain the full-path option for new terminals. For an existing installation, explain the brief quit needed for the upgrade and preserve the old app, CLI and sessions. Do not overwrite a running app.
 4. Tell me that the package is notarized by Apple, so macOS only asks once whether to open it, and that: Before your first conversation, Shifu asks once how agents may act, with Agent's own settings preselected; change it any time under Permissions in the new-task form. Leave system security prompts to me. Configure StepFun, computer use, a remote relay or background follow-up only if I request them.
-5. When it opens, the first screen finds agents and projects: let me tick the projects and decide on the No confirmation switch (off by default, which is Agent's own settings) before pressing Start. On the first Codex launch, let me review its hooks before deciding whether to trust them.
+5. When it opens, the first screen finds agents and projects: let me tick the projects and decide on the No confirmation switch (off by default, which is Agent's own settings) before pressing Start. If Codex asks to review hooks on first launch (with Agent's own settings it does; with No confirmation it does not ask about Shifu's own), let me read them before deciding whether to trust them.
 ```
 
 ### Option B: install it yourself
 
-1. Download the ZIP and `SHA256SUMS` from [release remote-v0.4.26-preview.1](https://github.com/Nalu-Lab/shifu/releases/tag/remote-v0.4.26-preview.1). In the download folder, run `shasum -a 256 -c SHA256SUMS` and extract the ZIP once it says `OK`.
+1. Download the ZIP and `SHA256SUMS` from [release remote-v0.4.27-preview.1](https://github.com/Nalu-Lab/shifu/releases/tag/remote-v0.4.27-preview.1). In the download folder, run `shasum -a 256 -c SHA256SUMS` and extract the ZIP once it says `OK`.
 2. **Copy** (do not move) `Shifu.app` to `~/Applications`: select it in Finder and press ⌘C, then ⌘V in `~/Applications`; or run `ditto Shifu.app ~/Applications/Shifu.app` in the extracted folder. If that folder does not exist yet, create it: `mkdir -p ~/Applications`, or press ⇧⌘H in Finder to open your home folder and make a new folder named `Applications`. Keep the extracted folder: installing the optional terminal `shifu` verifies all of it.
 3. Open Shifu. The package is notarized by Apple, so macOS asks only once whether to open it.
 4. The first screen finds the agents and projects on this Mac: tick your projects and press Start to get one task per project, with the first conversation open. If an agent is missing, press Install on that screen to run its installer in a Shifu terminal tab (on a Mac without Node.js, Shifu first downloads its own copy from nodejs.org into `~/.shifu/runtime` for agents installed with npm, with no admin password; a few only have an install link); Claude and Codex can sign in from the first screen with Sign In; other agents follow their own setup (StepFun and Qwen need an API key first, see the [StepFun](STEPFUN.md#english) and [Qwen](QWEN.md#english) guides). Or press Skip and use Add Project on the empty page later.
 
 - Why your own `~/Applications` rather than `/Applications`: the app updates itself in place, and in `/Applications` an update may ask for an administrator password; a separately installed terminal `shifu` also looks in `~/Applications/Shifu.app` for the remote gateway.
-- Codex asks you to review its hooks on first launch; read them before deciding whether to trust them.
+- With Agent's own settings, Codex asks you to review its hooks on first launch; read them before deciding whether to trust them. With No confirmation, Codex does not ask about Shifu's own hooks.
 - Shifu → Setup Checklist… shows what is missing at any time. [Remote setup and pairing](REMOTE-RELAY.md) is only for connecting another Mac.
 
 <details>

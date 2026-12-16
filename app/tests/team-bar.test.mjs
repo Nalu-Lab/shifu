@@ -63,6 +63,18 @@ async function start(browser, server, state) {
           Object.assign(agent, { exited: false, status: "running", status_since: agent.status_since + 1 });
           return null;
         }
+        case "reply_to_wait": {
+          if (state.replyError) throw state.replyError;
+          const agent = state.agents.find((a) => a.name === args.name);
+          if (!agent || agent.wait_id !== args.waitId || agent.session_id !== args.sessionId || agent.pane_id !== args.paneId) throw "stale_wait";
+          if (state.replies?.[args.waitId]) throw "already_answered";
+          if (state.replyStatus !== "cancelled") (state.replies ??= {})[args.waitId] = args;
+          return state.replyStatus ?? "queued";
+        }
+        case "wait_reply_status": {
+          if (state.replyStatus === "cancelled") state.replies = {};
+          return state.replyStatus ?? "queued";
+        }
         case "agent_launch_failure": return state.launchFailure ?? null;
         case "task_delete": {
           const gone = state.file.tasks.find((t) => t.id === args.id);
@@ -100,7 +112,7 @@ async function start(browser, server, state) {
         case "fullscreen_inset": return { fullscreen: false, top: 0 };
         case "limits_get": return { antigravity: { groups: [], updated_at: 0, error: null } };
         case "goals_get": return { files: [], agents: {} };
-        case "task_goals_get": return {};
+        case "task_goals_get": case "task_record_new": return {};
         case "search_conversations": case "bot_list": case "models_list": case "remote_macs_load": return [];
         // The memory meter reads warn from this every few seconds: an answer with nothing to warn about.
         case "resources_get": return { agents: [], shifu: { app: 0, web: 0, tmux: 0, cpu: 0 }, strays: [], host_total: 16e9, host_used_percent: 40, pressure: 1, swap_used: 0, swap_total: 0, warn: false };
@@ -192,6 +204,7 @@ scene("a task of several shows its team over the tabs, the lead first; a task of
   // Collapsed, the lead's tab goes, and its chip comes first in the bar with the mark.
   await page.locator(".agent-drawer-close").click();
   await tab(page, "Release plan").locator(".dv-default-tab-action").click();
+  await page.getByRole("menuitem", { name: /Collapse, Keep Running/ }).click();
   await expect.poll(() => page.locator(".team-chip .team-chip-name").allTextContents()).toEqual(everyTitle);
   expect(await chip(page, "Release plan").locator(".row-lead").isVisible()).toBe(true);
   // The task of one conversation is its own door: no bar.
@@ -246,14 +259,33 @@ scene("Only the lead closes the task's other tabs; the conversations keep runnin
   await expect.poll(() => page.locator(".team-only-lead").isDisabled()).toBe(false);
 });
 
-scene("× on a conversation's tab collapses it with Undo and ends nothing; End is on its right-click menu", async (open) => {
+scene("× on a working conversation requires confirmation and ends only that agent", async (open) => {
+  const page = await open(state());
+  await tab(page, "Release plan").locator(".dv-default-tab-action").click();
+  await page.getByRole("menuitem", { name: /^End / }).click();
+  expect(await page.locator(".end-notices .undo-close").count()).toBe(0);
+  await page.getByRole("menuitem", { name: /Confirm End/ }).click();
+  expect(await page.evaluate("window.__calls.agent_kill ?? []")).toEqual([]);
+  await expect.poll(() => page.evaluate("window.__calls.agent_kill ?? []"), { timeout: 9000 }).toEqual([{ name: "claude-r" }]);
+});
+
+scene("× offers End with a grace period and Collapse with Undo on the chosen tab", async (open) => {
   const page = await open(state());
   await asTab(page, "Smoke tests");
   await expect.poll(async () => (await tabTitles(page)).sort()).toEqual(["Release plan", "Smoke tests"]);
   const close = tab(page, "Smoke tests").locator(".dv-default-tab-action");
-  expect(await close.getAttribute("title")).toBe("Collapse (keeps running)");
-  // One click, no menu: the tab goes, the Undo card says so, and the conversation runs on (#424).
+  expect(await close.getAttribute("title")).toBe("Close Conversation…");
   await close.click();
+  await page.keyboard.press("Escape");
+  expect(await tabTitles(page)).toContain("Smoke tests");
+  await close.click();
+  await page.getByRole("menuitem", { name: /^End / }).click();
+  const ending = page.locator(".end-notices .undo-close");
+  expect(await ending.textContent()).toContain("Ending Smoke tests");
+  await ending.getByRole("button", { name: "Undo" }).click();
+  expect(await tabTitles(page)).toContain("Smoke tests");
+  await close.click();
+  await page.getByRole("menuitem", { name: /Collapse, Keep Running/ }).click();
   await expect.poll(() => tabTitles(page)).toEqual(["Release plan"]);
   expect(await page.locator(".ctx-menu").count()).toBe(0);
   const undo = page.locator(".undo-notices > .undo-close");
@@ -820,4 +852,134 @@ scene("a conversation an agent moved into a Team task never opened before gets i
   const page = await open(placed);
   await taskEl(page, "t-release").locator(".task-row").click();
   await expect.poll(() => tabTitles(page), { timeout: 8000 }).toEqual(["Release plan", "Changelog"]);
+});
+
+const guardedState = (overrides = {}) => {
+  const sample = state();
+  sample.agents = sample.agents.filter((a) => ["claude-r", "codex-r"].includes(a.name)).map((a) => a.name !== "codex-r" ? a : {
+    ...a, status: "needs_reply", wait_kind: "turn_question", wait_id: "wait-A", session_id: "session-A", pane_id: "%2",
+    last_message: "Which release should I build?", ...overrides,
+  });
+  sample.file.tasks = [{ ...release, agents: ["claude-r", "codex-r"] }];
+  return sample;
+};
+const replyCalls = (page) => page.evaluate("window.__calls.reply_to_wait ?? []");
+
+scene("guarded reply sends the typed answer to the exact live wait once, even while delivery is pending", async (open) => {
+  const page = await open(guardedState());
+  const row = waitRow(page, "Review release PR");
+  await row.locator(".wait-reply-open").click();
+  await row.getByRole("textbox", { name: "Reply text" }).fill("Cancelled draft");
+  await page.evaluate("window.__cancelledReplyForm = document.querySelector('.wait-reply-form')");
+  await row.getByRole("button", { name: "Cancel", exact: true }).click();
+  await row.locator(".wait-reply-open").click();
+  await row.getByRole("textbox", { name: "Reply text" }).fill("Build the stable release.");
+  await page.evaluate("window.__cancelledReplyForm.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }))");
+  expect(await replyCalls(page)).toHaveLength(0);
+  await page.evaluate("window.__hold('reply_to_wait'); window.__replyForm = document.querySelector('.wait-reply-form')");
+  await row.getByRole("button", { name: "Send", exact: true }).click();
+  await expect.poll(() => replyCalls(page)).toHaveLength(1);
+  const [sent] = await replyCalls(page);
+  expect(sent).toMatchObject({ name: "codex-r", sessionId: "session-A", paneId: "%2", waitId: "wait-A", text: "Build the stable release." });
+  expect(sent.requestId).toEqual(expect.any(String));
+  // A second form submission cannot race the first invoke.
+  await page.evaluate("window.__replyForm.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }))");
+  expect(await replyCalls(page)).toHaveLength(1);
+  await page.evaluate("window.__unhold('reply_to_wait')");
+  await expect.poll(() => row.locator(".wait-reply-status").textContent()).toMatch(/queued|sending/i);
+  await shot(page, "guarded-reply-queued");
+});
+
+scene("a replacement wait with the same timestamp cannot receive the old draft", async (open) => {
+  const page = await open(guardedState());
+  const row = waitRow(page, "Review release PR");
+  await row.locator(".wait-reply-open").click();
+  await row.getByRole("textbox", { name: "Reply text" }).fill("Answer for wait A");
+  await page.evaluate("window.__oldReplyForm = document.querySelector('.wait-reply-form')");
+  await emitAgents(page, `(a) => a.name === "codex-r" ? { ...a, wait_id: "wait-B", last_message: "A different question?" } : a`);
+  await expect.poll(() => row.locator(".wait-reply-form").count()).toBe(0);
+  await page.evaluate("window.__oldReplyForm.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }))");
+  expect(await replyCalls(page)).toHaveLength(0);
+  await row.locator(".wait-reply-open").click();
+  expect(await row.getByRole("textbox", { name: "Reply text" }).inputValue()).toBe("");
+  await row.getByRole("textbox", { name: "Reply text" }).fill("Answer for wait B");
+  await row.getByRole("button", { name: "Send", exact: true }).click();
+  await expect.poll(() => replyCalls(page)).toHaveLength(1);
+  expect((await replyCalls(page))[0]).toMatchObject({ waitId: "wait-B", text: "Answer for wait B" });
+});
+
+scene("Reply is limited to identified Claude and Codex turn waits, excluding native tools and old waits", async (open) => {
+  for (const overrides of [
+    { status: "needs_approval", wait_kind: "approval" },
+    { wait_kind: "question_tool", pending_questions: ["Which option?"], pending_question_ids: ["tool-1"] },
+    { wait_kind: undefined, wait_id: undefined }, { session_id: null }, { pane_id: undefined },
+    { kind: "kimi" }, { exited: true },
+  ]) {
+    const page = await open(guardedState(overrides));
+    await chip(page, "Review release PR").waitFor();
+    expect(await page.locator(".wait-reply:not([hidden]) .wait-reply-open").count()).toBe(0);
+  }
+  for (const kind of ["claude", "codex"]) {
+    const page = await open(guardedState({ kind, wait_kind: "turn_done", turn_done: true }));
+    await expect.poll(() => page.locator(".wait-reply:not([hidden]) .wait-reply-open").count()).toBe(1);
+  }
+});
+
+scene("confirmed cancellation and stale rejection permit retry; unknown stays reserved", async (open) => {
+  const page = await open({ ...guardedState(), replyStatus: "cancelled" });
+  const row = waitRow(page, "Review release PR");
+  const send = async (text) => {
+    await row.locator(".wait-reply-open").click();
+    await row.getByRole("textbox", { name: "Reply text" }).fill(text);
+    await row.getByRole("button", { name: "Send", exact: true }).click();
+  };
+  await send("First attempt");
+  await expect.poll(() => row.locator(".wait-reply-status").textContent()).toMatch(/cancelled/i);
+  await expect.poll(() => row.locator(".wait-reply-open").isDisabled()).toBe(false);
+  await page.evaluate("window.__state.replyError = 'stale_wait'");
+  await send("Explicit retry");
+  await expect.poll(() => row.locator(".wait-reply-status").textContent()).toMatch(/waiting turn changed/i);
+  const draft = row.getByRole("textbox", { name: "Reply text" });
+  expect(await draft.inputValue()).toBe("Explicit retry");
+  expect(await draft.isDisabled()).toBe(false);
+  await page.evaluate("window.__state.replyError = null; window.__state.replyStatus = 'unknown'");
+  await row.getByRole("button", { name: "Send", exact: true }).click();
+  await expect.poll(() => row.locator(".wait-reply-status").textContent()).toMatch(/unconfirmed/i);
+  expect(await row.locator(".wait-reply-open").isDisabled()).toBe(true);
+  expect(await replyCalls(page)).toHaveLength(3);
+});
+
+scene("a cancelled queued reply still warns for its original conversation after the wait changes", async (open) => {
+  const page = await open(guardedState());
+  const row = waitRow(page, "Review release PR");
+  await page.evaluate("window.__hold('wait_reply_status')");
+  await row.locator(".wait-reply-open").click();
+  await row.getByRole("textbox", { name: "Reply text" }).fill("Reply to A");
+  await row.getByRole("button", { name: "Send", exact: true }).click();
+  await expect.poll(() => page.evaluate("window.__parked('wait_reply_status')")).toBe(1);
+  await emitAgents(page, `(a) => a.name === "codex-r" ? { ...a, wait_id: "wait-B" } : a`);
+  await page.evaluate("window.__state.replyStatus = 'cancelled'; window.__unhold('wait_reply_status')");
+  await expect.poll(() => page.locator("body").textContent()).toMatch(/codex-r.*cancelled|cancelled.*codex-r/is);
+  expect(await replyCalls(page)).toHaveLength(1);
+});
+
+scene("an inline reply editor keeps its conversation on screen until cancelled or its wait is replaced", async (open) => {
+  const page = await open(guardedState());
+  const row = waitRow(page, "Review release PR");
+  const names = () => page.evaluate("(window.__calls.on_screen_set ?? []).at(-1)?.names ?? []");
+  await expect.poll(names).not.toContain("codex-r");
+  await row.locator(".wait-reply-open").click();
+  await expect.poll(names).toContain("codex-r");
+  await row.getByRole("textbox", { name: "Reply text" }).fill("Keep this draft");
+  await page.evaluate("document.body.classList.add('side-hidden')");
+  await emitAgents(page, "(a) => a");
+  expect(await names()).toContain("codex-r");
+  await page.evaluate("document.body.classList.remove('side-hidden')");
+  expect(await row.getByRole("textbox", { name: "Reply text" }).inputValue()).toBe("Keep this draft");
+  await row.getByRole("button", { name: "Cancel", exact: true }).click();
+  await expect.poll(names).not.toContain("codex-r");
+  await row.locator(".wait-reply-open").click();
+  await expect.poll(names).toContain("codex-r");
+  await emitAgents(page, `(a) => a.name === "codex-r" ? { ...a, wait_id: "wait-B" } : a`);
+  await expect.poll(names).not.toContain("codex-r");
 });

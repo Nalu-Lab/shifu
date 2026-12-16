@@ -206,7 +206,7 @@ fn a_waiting_conversation_is_still_waiting_after_a_restart() {
     let result = std::panic::catch_unwind(|| {
         write_agent(&home, "c", "claude", "running", &pane);
         hook(&home, "claude", "c", "PermissionRequest", &claude("PermissionRequest", BASH_PUSH));
-        let status = || {
+        let rows = || {
             let out = Command::new(env!("CARGO_BIN_EXE_shifu"))
                 .args(["status", "--json"])
                 .env("SHIFU_HOME", &home)
@@ -215,17 +215,32 @@ fn a_waiting_conversation_is_still_waiting_after_a_restart() {
                 .output()
                 .unwrap();
             assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
-            let rows: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+            serde_json::from_slice::<serde_json::Value>(&out.stdout).unwrap()
+        };
+        let status = || {
+            let rows = rows();
             (rows[0]["status"].as_str().unwrap().to_string(), rows[0]["waiting_for"].as_str().map(str::to_string))
         };
+        // Which wait it is, as a later answer would name it (decision queue step 1).
+        let wait = || {
+            let rows = rows();
+            (rows[0]["wait_kind"].as_str().unwrap().to_string(), rows[0]["wait_id"].as_str().map(str::to_string))
+        };
         assert_eq!(status(), waiting("needs_approval", "Bash：git push origin main"));
+        let (kind, approval) = wait();
+        assert_eq!((kind.as_str(), approval.is_some()), ("approval", true));
         hook(&home, "claude", "c", "PostToolUse", &claude("PostToolUse", BASH_PUSH));
         assert_eq!(status(), working());
+        assert_eq!(wait(), ("none".to_string(), None));
         hook(&home, "claude", "c", "Stop", &claude("Stop", r#","last_assistant_message":"推好了。""#));
         assert_eq!(status(), waiting("needs_reply", "推好了。"));
+        let (kind, reply) = wait();
+        assert_eq!(kind, "turn_done");
+        assert!(reply.is_some() && reply != approval, "{reply:?} after {approval:?}");
         // The pane gone (agent quit while the app was closed): no longer waiting, offered for resume instead.
         Command::new(&tmux).args(["-L", &socket, "kill-pane", "-t", &pane]).output().unwrap();
         assert_eq!(status(), ("exited".to_string(), None));
+        assert_eq!(wait(), ("none".to_string(), None));
     });
     let _ = Command::new(&tmux).args(["-L", &socket, "kill-server"]).output();
     let _ = fs::remove_dir_all(&home);

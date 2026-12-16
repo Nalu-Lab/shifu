@@ -35,7 +35,7 @@ pub fn read_optional_text(path: &Path) -> std::io::Result<Option<String>> {
 }
 
 /// Metadata used by desktop watchers to notice replacements and in-place changes.
-#[derive(Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct FileStamp {
     device: u64,
     inode: u64,
@@ -346,7 +346,7 @@ fn owns(tmux: &Tmux, pane: &str, record: &Agent) -> Owner {
 
 /// The conversation a pane was started for: `SHIFU_ID` in the environment of the pane's process (`new_session_args`,
 /// `open_agent_window` and Resume all set it). `None` when it has none or it cannot be read.
-fn pane_owner(tmux: &Tmux, pane: &str) -> Option<String> {
+pub(crate) fn pane_owner(tmux: &Tmux, pane: &str) -> Option<String> {
     let pid = tmux.run(["display-message", "-p", "-t", pane, "#{pane_pid}"]).ok()?;
     let pid: u32 = pid.trim().parse().ok()?;
     let environ = std::fs::read(format!("/proc/{pid}/environ")).map(|bytes| {
@@ -564,7 +564,7 @@ pub(crate) fn create_agent_in(
         last_message: None, waiting_for: None, approval: None,
         model: model.map(str::to_string),
         effort: effort.map(str::to_string),
-        label: (command == "terminal").then(|| "终端".to_string()), turn_done: false, prompted: Some(false), asleep: false, rev: 0,
+        label: (command == "terminal").then(|| "终端".to_string()), turn_done: false, prompted: Some(false), asleep: false, rev: 0, wait: Default::default(),
     })?;
     let name = record.name.clone();
     // Publish membership before the child can run its startup hook. Release the task lock before tmux.

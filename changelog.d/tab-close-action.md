@@ -1,0 +1,2 @@
+- 点对话标签的 × 可以选择结束并移除对话，或只收起标签页让对话继续运行。结束前有 5 秒可以撤销。
+- Click × on a conversation tab to end the conversation or hide its tab and keep it running. You have five seconds to undo an end request.

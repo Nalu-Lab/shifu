@@ -37,6 +37,16 @@ pub struct Row {
     /// 它在等什么（问的问题、要批准的命令、回复的收尾那句）；不在等人时没有。
     #[serde(skip_serializing_if = "Option::is_none")]
     pub waiting_for: Option<String>,
+    /// What it waits on the person for (`none` when it waits on nobody, or on a wait from before kinds were recorded).
+    #[serde(default)]
+    pub wait_kind: crate::status::WaitKind,
+    /// The id of that wait (`Agent::wait`); absent when there is none. A later answer names it, so a stale one can be
+    /// refused.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wait_id: Option<String>,
+    /// Its task's latest sign-off (`shifu sign`), filled by `shifu status --json` only; absent when the task has none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub task_signoff: Option<crate::sign::TaskSignoff>,
     pub cwd: String,
     pub progress: Option<crate::supervision::Progress>,
     pub progress_error: Option<String>,
@@ -267,6 +277,7 @@ fn rows_of(agents: Vec<agent::Agent>, include_queue: bool) -> Vec<Row> {
                 Ok(value) => (value, None), Err(error) => (None, Some(error)),
             };
             let pane_pid = a.pane_id.as_ref().and_then(|p| snapshot.pids.get(p)).copied();
+            let (wait_kind, wait_id) = a.wait_shown(status);
             let queue = if include_queue { crate::inbox::queued(&shifu_home(), &a, pane_pid) } else { Ok(None) };
             Row {
                 queue_unreadable: queue.is_err(),
@@ -284,6 +295,9 @@ fn rows_of(agents: Vec<agent::Agent>, include_queue: bool) -> Vec<Row> {
                 kind: a.kind.as_str().to_string(),
                 last_message: a.last_message.clone(),
                 waiting_for: a.waiting_for.clone().filter(|_| status.is_waiting()),
+                wait_kind,
+                wait_id,
+                task_signoff: None,
                 cwd: a.cwd.clone(),
                 memory: None,
                 pane_pid,
@@ -367,6 +381,10 @@ pub fn status_text(rows: &[Row], now: u64) -> String {
             if let Some(what) = r.waiting_for.as_deref() {
                 out.push_str(&crate::trf!("    在等：{}\n", "    Waiting on: {}\n", one_line(what, 140)));
             }
+            if let Some(id) = r.wait_id.as_deref() {
+                let kind = r.wait_kind.name();
+                out.push_str(&crate::trf!("    等待编号：{id}（{kind}）\n", "    Wait id: {id} ({kind})\n"));
+            }
             if let Some(last) = r.last_message.as_deref().filter(|l| !l.trim().is_empty()) {
                 out.push_str(&crate::trf!("    最后一句：{}\n", "    Last said: {}\n", one_line(last, 140)));
             }
@@ -449,7 +467,11 @@ fn signoff_report(rows: &[Row]) -> Option<String> {
 pub fn cmd_status(args: &[String]) -> Res<()> {
     let measured = || status_rows(agent::list().0);
     let report = match args.first().map(String::as_str) {
-        Some("--json") => serde_json::to_string_pretty(&measured()).map_err(|e| e.to_string())?,
+        Some("--json") => {
+            let mut rows = measured();
+            crate::sign::apply_task_signoffs(&shifu_home(), &mut rows);
+            serde_json::to_string_pretty(&rows).map_err(|e| e.to_string())?
+        }
         Some(TERMINAL_PART_ARG) => {
             let conversations = terminal_report();
             let signoffs = signoff_report(&conversations.rows);
@@ -951,6 +973,9 @@ mod tests {
             since,
             last_message: last.map(Into::into),
             waiting_for: None,
+            wait_kind: Default::default(),
+            wait_id: None,
+            task_signoff: None,
             cwd: "/w".into(),
             queued: None,
             queue_unreadable: false,
@@ -1028,6 +1053,31 @@ mod tests {
         assert!(text.contains("消息排队 2 条"));
         assert!(text.contains("对话正在等待批准"));
         assert!(!status_text_with_terminal(&[], &terminal, 99).contains("排队"));
+    }
+
+    #[test]
+    fn status_shows_the_wait_id_and_kind_in_text_and_json() {
+        let waiting = Row {
+            waiting_for: Some("Merge it?".into()),
+            wait_kind: crate::status::WaitKind::TurnQuestion,
+            wait_id: Some("w-0011223344556677-3".into()),
+            ..row("c-1", "修登录", None, Status::NeedsReply, 900, None)
+        };
+        let working = row("c-2", "在干活的", None, Status::Running, 900, None);
+        let text = status_text(&[waiting.clone(), working.clone()], 1000);
+        let wait_line = crate::trf!("    等待编号：{}（turn_question）", "    Wait id: {} (turn_question)", "w-0011223344556677-3");
+        let lines: Vec<&str> = text.lines().collect();
+        let at = lines.iter().position(|l| *l == wait_line).unwrap_or_else(|| panic!("{text}"));
+        // Under the line it adds to: the existing lines stay as they were.
+        assert!(lines[at - 1].ends_with("Merge it?") && lines[at - 2].ends_with("[c-1]"), "{text}");
+        assert_eq!(text.lines().filter(|l| l.contains("w-")).count(), 1, "{text}");
+        let json = serde_json::to_value([&waiting, &working]).unwrap();
+        assert_eq!((json[0]["wait_kind"].as_str(), json[0]["wait_id"].as_str()), (Some("turn_question"), Some("w-0011223344556677-3")));
+        assert_eq!((json[1]["wait_kind"].as_str(), json[1].get("wait_id")), (Some("none"), None));
+        // An older Shifu's JSON (no wait fields) still reads.
+        let mut old = json[1].clone();
+        old.as_object_mut().unwrap().remove("wait_kind");
+        assert_eq!(serde_json::from_value::<Row>(old).unwrap().wait_kind, crate::status::WaitKind::None);
     }
 
     #[test]
