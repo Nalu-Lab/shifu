@@ -11,7 +11,8 @@ if [ $# -ne 0 ]; then
   echo 'usage: scripts/dev/clippy.sh' >&2
   exit 2
 fi
-if ! rustup which --toolchain "$toolchain" cargo-clippy > /dev/null 2>&1; then
+# The probe must not install the toolchain itself (a full profile): the line below installs it minimal.
+if ! RUSTUP_AUTO_INSTALL=0 rustup which --toolchain "$toolchain" cargo-clippy > /dev/null 2>&1; then
   rustup toolchain install "$toolchain" --profile minimal --component clippy
 fi
 # The pinned toolchain's own cargo-clippy, run directly: Cargo would look in $CARGO_HOME/bin before PATH, where

@@ -52,8 +52,11 @@ class ClippyRunsThePinnedToolchain(unittest.TestCase):
             for name in ("cargo", "cargo-clippy", "clippy-driver"):
                 (d / name).write_text(FAKE_TOOL.replace("$(basename", f"{d.parent.name}:$(basename"))
                 (d / name).chmod(0o755)
+        toolchain = re.search(r"(?m)^toolchain=(\S+)$", (DEV / "clippy.sh").read_text()).group(1)
+        # Only `which` for the pinned release answers; anything else is recorded and fails the run.
         (path / "rustup").write_text(f"""#!/bin/sh
-case $1 in which) echo "{pinned}/$4" ;; *) echo "rustup $*" >> "$CALLS"; exit 1 ;; esac
+if [ "$1 $2 $3" = "which --toolchain {toolchain}" ]; then echo "{pinned}/$4"; exit 0; fi
+echo "rustup $*" >> "$CALLS"; exit 1
 """)
         (path / "rustup").chmod(0o755)
         calls = tmp / "calls"
@@ -63,7 +66,6 @@ case $1 in which) echo "{pinned}/$4" ;; *) echo "rustup $*" >> "$CALLS"; exit 1 
         self.assertEqual(r.returncode, 0, r.stderr)
         lines = calls.read_text().splitlines()
         self.assertEqual(len(lines), 1, lines)
-        toolchain = re.search(r"(?m)^toolchain=(\S+)$", (DEV / "clippy.sh").read_text()).group(1)
         self.assertTrue(lines[0].startswith(f"toolchain:cargo-clippy clippy RUSTUP_TOOLCHAIN={toolchain} "), lines)
         self.assertIn(f"--manifest-path {ROOT}/Cargo.toml", lines[0])
 
