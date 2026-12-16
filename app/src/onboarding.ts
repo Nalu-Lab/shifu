@@ -143,7 +143,7 @@ export const guideLead = (): string =>
 export type GuideMode = "simple" | "team";
 export const guideModes = (): { mode: GuideMode; name: string; line: string }[] => [
   { mode: "simple", name: tr("简单", "Simple"), line: tr("每个对话各管各的，开成标签页，和以前一样。", "Each conversation on its own, in its own tab, as before.") },
-  { mode: "team", name: tr("团队", "Team"), line: tr("一个组长，其他对话向它汇报，做完的事自动汇报回来。", "One lead; the others report to it, and finished work comes back by itself.") },
+  { mode: "team", name: tr("团队", "Team"), line: tr("一个组长，其他对话向它汇报；在团队栏打开「自动汇报」，做完的事就会自动汇报回来。", "One lead; the others report to it, and with Reports back on in the team bar, finished work comes back by itself.") },
 ];
 
 /** The agent step's title: in Team mode the agent picked here leads every task 开始 makes (it is each task's first

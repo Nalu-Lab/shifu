@@ -16,7 +16,8 @@ is one window, the lead's, and the others run behind it.
    has a tab still opens in its tab.
 3. **What needs you comes to the lead's window.** When another conversation of the task on screen needs you (an
    approval or a question), a line under the team bar says who and what, with "Answer". Answer opens the drawer;
-   once that conversation no longer needs you, the drawer closes by itself. Opening a task lands on the lead, and
+   once you answered it there and it went back to work, the drawer closes by itself (#393: a message Shifu delivers
+   to it, such as a report, is no answer and closes nothing; see report-back.md). Opening a task lands on the lead, and
    the line shows what waits, instead of jumping to the conversation that needs you.
 
 ## Not in this round
@@ -29,4 +30,4 @@ is one window, the lead's, and the others run behind it.
 
 - Browser (real main.ts, small backend): a task with no saved layout opens one tab; a chip and a sidebar row open
   the drawer (no new tab), "Open as tab" moves it to a tab, a conversation with a tab opens there; the needs-you
-  line appears and Answer opens the drawer, which closes once it stops needing you; switching task closes it.
+  line appears and Answer opens the drawer, which closes once answered from it and back at work; switching task closes it.

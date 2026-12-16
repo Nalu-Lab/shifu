@@ -447,7 +447,7 @@ scene("New Task's Mode sets whether new tasks start in Team mode", async (open) 
   expect(await mode.inputValue()).toBe("simple");
   await mode.selectOption("team");
   await expect.poll(() => page.evaluate("window.__state.teamDefault")).toBe(true);
-  expect(await page.locator(".mode-picker .perm-hint").textContent()).toBe("One lead; the others report to it, and finished work comes back by itself");
+  expect(await page.locator(".mode-picker .perm-hint").textContent()).toBe("One lead; the others report to it, and with Reports back on in the team bar, finished work comes back by itself");
   await shot(page, "7-new-task-mode");
   await page.keyboard.press("Escape");
 });

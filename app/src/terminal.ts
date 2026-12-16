@@ -10,6 +10,7 @@ import { decodeOsc52, osc52Allowed } from "./clipboard";
 import { catchDroppedInput } from "./imeinput";
 import { wrapComposition } from "./composition";
 import { inPlaceText, saveDroppedFiles } from "./drops";
+import { answerKind } from "./personinput";
 import { mouseReport } from "./mousereport";
 import { pageNotches, ScrollStrip, wheelNotches, wheelReport } from "./scrollstrip";
 import { type Cell, CodexFileLinkLabelCache, fileUris, glueRows, linkColumns, linkChoices, needsCodexFileLinkLabels, opensOutsideShifu, parseLinkTarget, pathCandidates, shellEscape, underlinedFileLinks } from "./links";
@@ -114,6 +115,14 @@ export class TerminalPanel implements IContentRenderer {
   private destroyed = false;
   /** When the user last clicked or typed in this terminal (see `osc52Allowed`). */
   private lastInput = -Infinity;
+  /** When the person last sent the program something from here (`key`, `sentByPerson`): a key, text, a paste or a
+   *  click it takes; not a wheel turn, the mouse merely moving, or what the terminal answers by itself. A message
+   *  Shifu delivers goes in through tmux, not here. */
+  private personSentAt = -Infinity;
+  /** When the person last sent a message from here (Enter): what answers a question asked in text. */
+  private personSubmittedAt = -Infinity;
+  /** When the person last pressed a key, clicked, pasted or committed input-method text in this terminal. */
+  private domInputAt = -Infinity;
   /** Dockview's view of whether this panel is on screen (an inactive tab is not), read by the OSC 52 gate. */
   private dockVisible: () => boolean = () => true;
   /** The one reconnect check after the client exited; cancelled when the panel goes. */
@@ -131,7 +140,7 @@ export class TerminalPanel implements IContentRenderer {
   });
   // Codex handles Ctrl+End in the transcript, including while a mouse selection holds it in place.
   private readonly followCodex = () => {
-    if (this.ptyId !== null) this.key("\x1b[1;5F");
+    if (this.ptyId !== null) this.key("\x1b[1;5F", false);
   };
   private readonly unsubscribeTheme = onThemeChange((t) => {
     this.term.options = terminalAppearance(t);
@@ -205,6 +214,10 @@ export class TerminalPanel implements IContentRenderer {
     // Only the terminal the user is working in may write the clipboard (see `osc52Allowed`).
     for (const type of ["pointerdown", "pointerup", "keydown"])
       this.host.addEventListener(type, () => (this.lastInput = Date.now()), true);
+    for (const type of ["pointerdown", "pointerup", "keydown", "paste", "drop", "compositionend", "input"])
+      this.host.addEventListener(type, (e) => {
+        if (e.isTrusted) this.domInputAt = Date.now();
+      }, true);
     this.term.parser.registerOscHandler(52, (data) => {
       const text = decodeOsc52(data);
       const visibility = this.dockVisible() ? getComputedStyle(this.host).visibility : "hidden";
@@ -572,22 +585,30 @@ export class TerminalPanel implements IContentRenderer {
 
   /** Typed or mouse input from xterm.js. The first key after a wheel turn takes tmux out of scroll mode first, so
    *  it reaches the program: CodeBuddy does not take the mouse, and its pickers ignored Enter after a scroll. */
-  private key(data: string): void {
+  private key(data: string, fromPerson = true): void {
     // Keys, wheel turns and other presses do not overtake a press still waiting; the mouse merely moving may.
     if (!mouseMoved(data)) this.flushHeld();
     this.typed?.sent(); // now, not when it goes out: the input-method check runs before a queued key leaves
     const mouse = mouseReport(data);
+    // Shifu's own buttons ("back to latest") send keys too; those are no answer to anything.
+    const kind = fromPerson ? answerKind(data, Date.now() - this.domInputAt) : "none";
+    // Counted once it reached the program: a key dropped with an attachment that went away answered nothing.
+    const send = () => this.send(data).then((wrote) => {
+      if (!wrote || kind === "none") return;
+      this.personSentAt = Date.now();
+      if (kind === "submit") this.personSubmittedAt = this.personSentAt;
+    });
     if (mouse) {
       if (mouse === "wheel") {
         this.scrolled = true;
         this.strip.noteWheel(wheelNotches(data));
       }
-      this.afterScroll(() => this.send(data), false);
+      this.afterScroll(send, false);
       return;
     }
     // Sending a message takes the program back to its latest output.
     if (data.includes("\r")) this.strip.reset();
-    this.afterScroll(() => this.send(data));
+    this.afterScroll(send);
   }
 
   /** Wheel turns from the scroll bar: the same reports a mouse over the middle of the terminal sends. */
@@ -603,7 +624,7 @@ export class TerminalPanel implements IContentRenderer {
    *  gets its own jump key (Ctrl+End), which a Mac keyboard cannot send. */
   private toLatest(back: number): void {
     this.wheel(false, back + 20);
-    if (findAgent(this.name)?.kind === "claude") this.key("\x1b[1;5F");
+    if (findAgent(this.name)?.kind === "claude") this.key("\x1b[1;5F", false);
     else this.afterScroll(() => undefined);
   }
 
@@ -617,10 +638,11 @@ export class TerminalPanel implements IContentRenderer {
     }).catch(reportError);
   }
 
-  private async send(data: string): Promise<void> {
-    if (this.ptyId !== null) {
-      if (data) await ptyWrite(this.ptyId, data);
-    }
+  /** Writes `data` to the attached client; true once it was written. */
+  private async send(data: string): Promise<boolean> {
+    if (this.ptyId === null || !data) return false;
+    await ptyWrite(this.ptyId, data);
+    return true;
   }
 
   private readonly refit = () => {
@@ -715,6 +737,18 @@ export class TerminalPanel implements IContentRenderer {
       finish();
       this.attaching = false;
     }
+  }
+
+  /** When the person last sent the program a key or click that is no mere navigation (`Date.now()`), `-Infinity`
+   *  if never: what answers an approval. */
+  get lastSentByPerson(): number {
+    return this.personSentAt;
+  }
+
+  /** When the person last sent a message (Enter) from this terminal, `-Infinity` if never: what answers a question
+   *  asked in text. Typing a draft and erasing it, or going back to the latest output, is not that. */
+  get lastSubmittedByPerson(): number {
+    return this.personSubmittedAt;
   }
 
   focus(): void {

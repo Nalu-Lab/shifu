@@ -614,7 +614,7 @@ class TaskView {
         run: () => this.actions.setTeam?.(id, false),
       } : {
         label: tr("打开团队模式", "Turn On Team Mode"),
-        hint: tr("一个组长，其他对话向它汇报；团队栏；做完自动汇报", "A lead the others report to, a team bar, and reports back by themselves"),
+        hint: tr("一个组长，其他对话向它汇报；团队栏，可在那里打开自动汇报", "A lead the others report to, and a team bar where reports back can be turned on"),
         run: () => this.actions.setTeam?.(id, true),
       }] : []),
       ...(count > 1 && isTeam(this.task) && this.actions.chooseLead ? [{

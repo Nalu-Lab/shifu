@@ -351,3 +351,35 @@ fn a_told_turn_reports_back_to_its_sender_when_it_finishes() {
     assert_eq!(reports(), expected);
     fs::remove_dir_all(&home).unwrap();
 }
+
+/// A conversation opened in a Team task whose lead is idle (#393). With Reports back on (a task made before #393,
+/// which stores no switch) the lead is told who joined, as before; with it off, the default for a new task, nothing
+/// is queued for the lead: that note was typed into the lead as a prompt, and the lead's turn then handed the newcomer
+/// work nobody asked for.
+#[test]
+fn a_new_conversation_in_a_quiet_task_queues_nothing_for_the_lead() {
+    let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+    let home = std::env::temp_dir().join(format!("shifu-test-quiet-join-{}-{stamp}", std::process::id()));
+    fs::create_dir(&home).unwrap();
+    fs::create_dir(home.join("agents")).unwrap();
+    let notes = |home: &Path| fs::read_dir(home.join("inbox/claude-lead")).map(|d| d.flatten()
+        .filter(|e| e.file_name().to_string_lossy().starts_with("lead-")).count()).unwrap_or(0);
+    for (quiet, expected) in [("", 1), (r#","quiet_reports":true"#, 0)] {
+        let _ = fs::remove_dir_all(home.join("inbox"));
+        write_agent(&home, "claude-lead", "idle");
+        let mut lead = read_agent(&home, "claude-lead");
+        lead["session_id"] = "s-lead".into();
+        fs::write(home.join("agents/claude-lead.json"), lead.to_string()).unwrap();
+        // Brand new: no session yet.
+        write_agent(&home, "claude-new", "starting");
+        fs::write(home.join("tasks.json"), format!(
+            r#"{{"tasks":[{{"id":"t","name":"t","project":"/w","mode":"team","agents":["claude-lead","claude-new"]{quiet}}}]}}"#,
+        )).unwrap();
+        let (code, out, err) = run_hook(&home, Some("claude-new"), "SessionStart", r#"{"session_id":"s-new","source":"startup"}"#);
+        assert_eq!(code, 0, "{}", String::from_utf8_lossy(&err));
+        assert_eq!(notes(&home), expected, "quiet_reports{quiet}");
+        // The newcomer is still told whom it works with.
+        assert!(String::from_utf8_lossy(&out).contains("claude-lead"), "{}", String::from_utf8_lossy(&out));
+    }
+    fs::remove_dir_all(&home).unwrap();
+}

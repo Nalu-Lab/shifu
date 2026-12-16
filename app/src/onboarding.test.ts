@@ -140,7 +140,7 @@ describe("first-run guide", () => {
   it("offers Simple and Team, Simple first, and calls the agent step the lead only in Team", () => {
     setChinese(false);
     expect(guideModes().map((m) => [m.mode, m.name])).toEqual([["simple", "Simple"], ["team", "Team"]]);
-    expect(guideModes()[1].line).toBe("One lead; the others report to it, and finished work comes back by itself.");
+    expect(guideModes()[1].line).toBe("One lead; the others report to it, and with Reports back on in the team bar, finished work comes back by itself.");
     expect(agentStepTitle("simple")).toBe("Agent");
     expect(agentStepTitle("team")).toBe("Lead");
     expect(leadStepNote()).toBe("Each task starts with it: the other conversations report to it, and the task opens on it.");

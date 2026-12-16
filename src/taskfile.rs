@@ -36,7 +36,10 @@ pub struct Task {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub setup: bool,
     /// Its conversations do not report back by themselves when they finish work another one handed them with
-    /// `shifu tell` (#366, `crate::report`). Off unless the person turns reports off on the team bar.
+    /// `shifu tell` (#366, `crate::report`), and its lead is not told when a conversation joins. A task made from
+    /// now on starts quiet (`NEW_TASK_QUIET`, #393), written out as `true`; the person turns reports on from the
+    /// team bar. A task with no such field was made before that and keeps reporting, as it did (`false` is not
+    /// written, so turning reports on for a new task reads the same as an old task).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub quiet_reports: bool,
     /// `"team"` turns on the team features (`crate::taskmode`); none, or anything else, is Simple. A string, not an
@@ -58,6 +61,10 @@ pub fn new_task_mode(cfg: &Config, project: &str) -> Option<String> {
     if crate::taskmode::is_own_dir(&cfg.home, project) { return None; }
     crate::launch::team_by_default_in(&cfg.home.join("settings.json")).then(|| crate::taskmode::TEAM.to_string())
 }
+
+/// What `quiet_reports` a task starts with: reports back are off until the person turns them on (#393). Every place
+/// that makes a task uses this, so a task made by the app, the CLI or a placement starts the same way.
+pub const NEW_TASK_QUIET: bool = true;
 
 fn yes() -> bool {
     true
