@@ -40,8 +40,23 @@ case $jobs in
     exit 2
     ;;
 esac
-[ -d "$root/web/node_modules/playwright-core" ] || (cd "$root/web" && npm ci --ignore-scripts --no-audit --no-fund)
-[ -d "$root/app/node_modules/vitest" ] || (cd "$root/app" && npm ci --no-audit --no-fund)
+npm_ci=
+# npm ci empties node_modules first, following it if it is a link: it runs only where there is no node_modules at all.
+# One that is there but incomplete is left alone, for the person to look at.
+install_packages() { # <folder> <package that must be there> [npm ci options...]
+  dir=$1 need=$2
+  shift 2
+  if [ ! -e "$dir/node_modules" ] && [ ! -L "$dir/node_modules" ]; then
+    (cd "$dir" && $npm_ci npm ci --no-audit --no-fund "$@")
+  elif [ ! -d "$dir/node_modules/$need" ]; then
+    echo "$dir/node_modules has no $need: run npm ci there yourself (nothing was installed or removed)" >&2
+    exit 1
+  fi
+}
+install_packages "$root/web" playwright-core --ignore-scripts
+install_packages "$root/app" vitest
+# Nothing from the caller's shell may turn the headless browser into a visible or remote one.
+unset PWDEBUG SELENIUM_REMOTE_URL SELENIUM_REMOTE_CAPABILITIES SELENIUM_REMOTE_HEADERS
 # Playwright looks for its browsers under the real home (isolated-test.sh keeps PLAYWRIGHT_BROWSERS_PATH pointing
 # there); a missing one is downloaded once, headless only. That cache is shared with every other project on the Mac:
 # PLAYWRIGHT_SKIP_BROWSER_GC keeps the install from deleting the browsers it does not know.

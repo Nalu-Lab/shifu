@@ -4,7 +4,8 @@
 #   1. clippy, with the toolchain CI pins, on the CLI crate and the desktop app's crate (scripts/dev/clippy.sh --app);
 #   2. cargo test;
 #   3. the remote crypto module the frontend tests import, built if missing or stale (scripts/dev/remote-crypto.sh);
-#   4. the frontend unit tests and build (npm test and npm run build in app/);
+#   4. the frontend unit tests and build (npm test in app/, then its build: `tsc --noEmit` and `vite build` into a new
+#      folder of the isolated HOME, never app/dist, which vite would empty first);
 #   5. the Python suites of CI's supervision job;
 #   6. every real-browser test (scripts/dev/browser-tests.sh: a private headless browser, capped parallelism).
 # It stops at the first step that fails. Options: --jobs N is passed to step 6; --no-browser skips step 6.
@@ -38,8 +39,22 @@ step 'cargo test'
 step 'remote crypto module'
 "$iso" "$root/scripts/dev/remote-crypto.sh"
 step 'frontend unit tests and build (app/)'
-[ -d "$root/app/node_modules/vitest" ] || (cd "$root/app" && "$iso" npm ci --no-audit --no-fund)
-(cd "$root/app" && "$iso" npm test && "$iso" npm run build)
+npm_ci=$iso
+# npm ci empties node_modules first, following it if it is a link: it runs only where there is no node_modules at all.
+# One that is there but incomplete is left alone, for the person to look at.
+install_packages() { # <folder> <package that must be there> [npm ci options...]
+  dir=$1 need=$2
+  shift 2
+  if [ ! -e "$dir/node_modules" ] && [ ! -L "$dir/node_modules" ]; then
+    (cd "$dir" && $npm_ci npm ci --no-audit --no-fund "$@")
+  elif [ ! -d "$dir/node_modules/$need" ]; then
+    echo "$dir/node_modules has no $need: run npm ci there yourself (nothing was installed or removed)" >&2
+    exit 1
+  fi
+}
+install_packages "$root/app" vitest
+(cd "$root/app" && "$iso" npm test)
+(cd "$root/app" && "$iso" sh -c 'npx --no-install tsc --noEmit && npx --no-install vite build --outDir "$HOME/dist" --emptyOutDir')
 step 'Python suites'
 for suite in tests/test_autopilot.py scripts/release/test_update_manifest.py scripts/release/test_relink_docs.py \
   scripts/test_encode_portraits.py scripts/dev/test_dev_scripts.py; do

@@ -92,6 +92,13 @@ class RemoteCrypto(unittest.TestCase):
         self.assertEqual(self.run_script(), 3)
 
 
+class CheckAll(unittest.TestCase):
+    def test_the_build_never_writes_into_app_dist(self):
+        text = (DEV / "check-all.sh").read_text()
+        self.assertNotIn("npm run build", text)
+        self.assertIn('vite build --outDir "$HOME/dist"', text)
+
+
 class Entrypoints(unittest.TestCase):
     def test_the_documented_scripts_are_executable(self):
         for name in ("check-all.sh", "browser-tests.sh", "clippy.sh", "remote-crypto.sh", "isolated-test.sh"):
@@ -111,6 +118,35 @@ class BrowserRunner(unittest.TestCase):
         for bad in (["--jobs", "0"], ["--jobs", "x"], ["--jobs"], ["--other"]):
             # Refused inside the isolated run, before any server or test starts.
             self.assertEqual(self.run_runner(*bad).returncode, 2, bad)
+
+    def test_an_incomplete_node_modules_is_left_alone(self):
+        # Inside a real-looking isolated environment, web/node_modules is a link to a folder of someone else's
+        # without playwright-core. The runner must stop without calling npm (a stand-in that records calls) and
+        # without touching that folder.
+        scratch = Path(tempfile.mkdtemp(prefix="setup-browser-test."))
+        self.addCleanup(shutil.rmtree, scratch)
+        (scratch / "scripts" / "dev").mkdir(parents=True)
+        runner = scratch / "scripts" / "dev" / "browser-tests.sh"
+        shutil.copy(DEV / "browser-tests.sh", runner)
+        shared = scratch / "shared"
+        shared.mkdir()
+        (shared / "keep").write_text("mine")
+        (scratch / "web").mkdir()
+        (scratch / "web" / "node_modules").symlink_to(shared)
+        bin_dir = scratch / "bin"
+        bin_dir.mkdir()
+        calls = scratch / "npm-calls"
+        (bin_dir / "npm").write_text(f'#!/bin/sh\necho "$@" >> "{calls}"\n')
+        (bin_dir / "npm").chmod(0o755)
+        iso = scratch / "shifu-iso.fake"
+        (iso / "user").mkdir(parents=True)
+        env = dict(os.environ, HOME=str(iso / "user"), SHIFU_HOME=str(iso / "home"), TMUX_TMPDIR="/tmp/shifu-tmux.fake",
+                   PATH=f"{bin_dir}:{os.environ['PATH']}")
+        r = subprocess.run([str(runner)], capture_output=True, text=True, env=env)
+        self.assertEqual(r.returncode, 1, r.stderr)
+        self.assertIn("run npm ci there yourself", r.stderr)
+        self.assertFalse(calls.exists())
+        self.assertEqual([p.name for p in shared.iterdir()], ["keep"])
 
     def test_it_runs_itself_through_isolated_test_whatever_it_is_given(self):
         # A copy of the runner beside a stand-in isolated-test.sh that only records that it ran, and with what. A HOME
