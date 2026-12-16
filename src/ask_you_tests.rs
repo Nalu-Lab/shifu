@@ -419,6 +419,12 @@ fn a_codex_turn_that_ends_on_its_question_with_no_closing_message_can_be_answere
     let wait = a.wait.current.clone().expect("the turn's wait");
     assert_eq!((wait.kind, wait.event.as_str()), (WaitKind::TurnQuestion, "Stop"));
     assert!(inbox::active_reply(&a, &wait.id), "the reply path's guard takes this wait");
+    // Codex reporting the same Stop again changes nothing: same wait, same question.
+    let mut again = crate::hook::parse_input(CODEX_STOP_AFTER_ASK);
+    again.asked_you = asked_this_turn(&home, &a.name, again.session_id.as_deref());
+    assert_eq!(again.asked_you, None, "the turn was counted");
+    let repeated = crate::hook::apply_event(&a, "Stop", &again, now_secs());
+    assert_eq!((repeated.waiting_for.as_deref(), repeated.wait.current.as_ref()), (a.waiting_for.as_deref(), Some(&wait)));
     assert_eq!(current(&home, &open_asks(&home), &a, Status::NeedsReply).map(|p| p.id), Some(id.clone()));
     // Both answer paths reach it: a button pressed on this wait, and `shifu reply`.
     let shown = ShownWait { session_id: CODEX_SESSION, pane: "%1", wait_id: &wait.id };
@@ -470,5 +476,16 @@ fn only_the_turn_that_asked_and_an_open_question_give_a_silent_stop_its_wait() {
     std::fs::write(home.join(format!("asks/{id}.reply")), "blue").unwrap();
     assert_eq!(asked_this_turn(&home, "demo", Some(CODEX_SESSION)), None);
     assert_eq!(stop_hook(&home, &a, CODEX_STOP_AFTER_ASK).waiting_for, None);
+    std::fs::remove_dir_all(&home).unwrap();
+
+    // A record written before questions were checked is shown the way `shifu status` shows it.
+    let home = fresh_home("codex-silent-legacy");
+    let a = codex_running();
+    store(&home, &a);
+    let id = record(&home, &a, "Demo", vec![], "Which color?").unwrap();
+    let path = home.join(format!("asks/{id}.json"));
+    let raw = std::fs::read_to_string(&path).unwrap().replace("Which color?", "Which\\u001b]52;c;x\\u0007 color?");
+    std::fs::write(&path, raw).unwrap();
+    assert_eq!(asked_this_turn(&home, "demo", Some(CODEX_SESSION)).as_deref(), Some("Which\u{FFFD}]52;c;x\u{FFFD} color?"));
     std::fs::remove_dir_all(&home).unwrap();
 }

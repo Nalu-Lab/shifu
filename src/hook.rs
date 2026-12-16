@@ -210,6 +210,20 @@ fn asked_line(question: &str) -> Option<String> {
     })
 }
 
+/// Whether this Stop reports again the turn end `agent` already waits on: same turn and reply (the key `prompt`
+/// gives a Stop's wait).
+fn same_turn_end(agent: &Agent, input: &HookInput) -> bool {
+    agent.status == Status::NeedsReply && agent.turn_done
+        && agent.wait.current.as_ref().is_some_and(|wait| wait.event == "Stop" && is_turn(wait.kind) && wait.key == turn_key(input))
+}
+
+/// What a finished turn is, in full: its id and its whole reply (the record keeps only the reply's first 300
+/// characters, and two replies can share those).
+fn turn_key(input: &HookInput) -> String {
+    let turn = input.turn_id.as_deref().unwrap_or_default().replace('\u{1f}', " ");
+    fingerprint(&format!("{turn}\u{1f}{}", input.last_message.as_deref().unwrap_or_default()))
+}
+
 /// The events that come only from a turn the user started: a prompt, a tool call, an approval, a turn that ended
 /// or was stopped. They mark the agent `prompted`.
 pub const TURN_EVENTS: [&str; 9] =
@@ -298,6 +312,9 @@ pub fn apply_event(agent: &Agent, event: &str, input: &HookInput, now: u64) -> A
         }
     } else if event == "Stop" && !input.from_sub_agent {
         input.last_message.as_deref().and_then(closing_line).or_else(|| input.asked_you.as_deref().and_then(asked_line))
+            // The same silent Stop reported again: the question it waited on was found the first time, before the
+            // turn was counted, and still stands.
+            .or_else(|| same_turn_end(agent, input).then(|| agent.waiting_for.clone()).flatten())
     } else if status != agent.status {
         None
     } else {
@@ -341,8 +358,7 @@ fn prompt(next: &Agent, event: &str, input: &HookInput) -> Prompt {
         Status::NeedsReply if event == "Stop" && own => {
             let asks = next.waiting_for.as_deref().is_some_and(ends_on_question);
             let kind = if asks { WaitKind::TurnQuestion } else { WaitKind::TurnDone };
-            let turn = input.turn_id.as_deref().unwrap_or_default().replace('\u{1f}', " ");
-            Prompt::New(kind, fingerprint(&format!("{turn}\u{1f}{}", input.last_message.as_deref().unwrap_or_default())), None)
+            Prompt::New(kind, turn_key(input), None)
         }
         Status::NeedsReply if matches!(event, "StopFailure" | "Interrupt") && own => Prompt::TurnEndAgain,
         _ => Prompt::Nothing,

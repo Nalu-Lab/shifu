@@ -187,7 +187,9 @@ pub(crate) fn asked_this_turn(home: &Path, name: &str, session: Option<&str>) ->
     open_asks(home).into_iter()
         .filter(|a| a.asker.as_deref() == Some(name) && a.session.as_deref() == Some(session) && a.turns == Some(now))
         .max_by_key(|a| (a.at, a.id.clone()))
-        .map(|a| a.question)
+        // Shown as `shifu status` shows the question (`status_lines`): a record from before questions were checked
+        // may hold characters a terminal acts on.
+        .map(|a| printable(&a.question))
 }
 
 /// Whether `ask` is still the question `agent` waits on: same session, and no turn but the one that asked has ended
