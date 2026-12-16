@@ -2,6 +2,18 @@
 
 [Back to Shifu](../README.md)　[中文](#中文)
 
+## 0.4.29 preview · December 16, 2026
+
+- Waiting for you shows "Yes, go ahead" and "Continue" on a finished Claude or Codex turn: one tap answers that turn only, and if a new turn has started nothing is sent and the row says so. "No…" and "Stop…" open the reply box with the start filled in and send once you add a reason.
+- Waiting for you and the Answer drawer show a question an agent asked you with `shifu ask --you`: one button per option (up to four; long labels are cut, whole on hover), an "Other…" field and "Open". A tap answers that question only; if it was already answered or the turn changed, nothing is sent, the row says so, and it stays on the list. Only Claude and Codex questions get buttons (Codex: see the known issue below); others show the question and "Open".
+- A one-tap answer only goes to the conversation that was under the pointer when you pressed. If the Waiting for you list moved under the pointer as you pressed, or just before, nothing is sent and the row says "The list just changed. Nothing was sent."; once the list is still, tap again. Space or Enter on a focused button still answers the question that button showed when the key went down. The Answer drawer now also closes by itself after you answer a multiple-choice question with a number key or Space, as it already did after Enter; numbers and spaces typed into the question's own answer field do not count.
+- New tasks start with Reports back off; turn it on per task from the team bar. Tasks made before keep their setting. While it is off, a conversation that joins a task is no longer announced to the lead, so the lead does not hand it work nobody asked for, and the notes the lead and its teammates get at start follow the switch.
+- A conversation opened with Answer in the drawer closes the drawer by itself only after you answered it there: a question by sending your answer with Enter, an approval by its key or a click. A draft typed and erased, or Back to latest, is no answer; an option or Other above the drawer, or a one-tap reply in Waiting for you on the same wait, is one. A report arriving while you type in Other leaves the drawer, the draft and the keyboard where they are. A message Shifu delivered to the conversation (a lead's `shifu tell`, another conversation's report) used to close the drawer too, sending the view and the keyboard back to the lead.
+- Known issue (#459): a question a Codex conversation asks with `shifu ask --you` can currently not be answered through Shifu (`shifu reply` and the buttons refuse it as out of date). Type the answer into the Codex conversation. Claude questions are not affected.
+- 0.4.4 and later can update to this version from inside the app. From 0.4.7 on the signature is the same and every permission is kept; coming from 0.4.4–0.4.6, turn Accessibility and Screen Recording back on for the Computer Use helper in System Settings → Privacy & Security, and macOS may ask again for folders such as Desktop. If the prompts keep coming, see [macOS permissions across updates](MACOS-PERMISSIONS.md).
+
+Built by GitHub from the public source, signed with Apple's Developer ID and notarized by Apple; see BUILD-INFO.json in the package.
+
 ## 0.4.28 preview · December 16, 2026
 
 - Agents can record a closed question for you with `shifu ask --you --option Yes --option No <question>`, then end their turn; `shifu status` shows the question and options. Answer Claude or Codex with `shifu reply <id> <answer>`: the first answer wins, with the current wait checked before delivery. A changed wait cancels delivery; you can answer again only while the original question is still pending. Sleeping conversations are woken first. Answer other agent kinds in their original terminal. An agent in a Shifu conversation cannot answer for you; `shifu record` shows "asked you" and "you answered". Claude, Codex and Kimi startup notes explain how to ask.
@@ -450,6 +462,18 @@ Finder standalone rename editors can now be observed, edited and committed; veri
 ## 中文
 
 [回到 Shifu](../README.zh-CN.md)
+
+### 0.4.29 预发布 · 2026-12-16
+
+- 「在等你」里 Claude 和 Codex 已结束的一轮多了「好，就这么做」和「继续」，一点即发，只发给这一轮；如果已经换到新的一轮，什么都不发并在这一行说明。「不…」和「停下…」会打开回复框并填好开头，补上原因才能发送。
+- 「在等你」和「去回答」打开的抽屉上方会显示 Agent 用 `shifu ask --you` 问你的问题：每个选项一个按钮（最多四个，太长的截断、悬停看全文）、「其他答复…」输入框和「打开」。一点只回答这个问题；如果已经答过或这一轮已经变了，什么都不发，这一行会说明，并且仍留在列表里。只有 Claude 和 Codex 的问题有按钮（Codex 见下面的已知问题），其他只显示问题和「打开」。
+- 一点即发的回答只会发给按下时指针下的那个对话：按下的那一刻或刚按下之前，「在等你」列表在指针下变了，这一下什么都不发，那一行会说明「列表刚刚变了，没有发送」，等列表停稳再点即可。用 Space、Enter 按焦点所在的按钮时，回答的是按下那一刻这个按钮所在的问题。「去回答」抽屉里用数字键或空格回答选择题后，抽屉会像按 Enter 回答时一样自动关上；在选择题的输入框里打字时打出的数字和空格不算。
+- 新建的任务默认关掉「自动汇报」，要时在团队栏上按任务打开；以前建的任务保持原来的设置。关着时，新对话加入任务不再提醒组长，组长也就不会主动给它派活；组长和组员开工时被告知的话也跟着这个开关走。
+- 用「回答」在抽屉里打开的对话，只有你在抽屉里答了之后（文字提问要按回车发出，审批按键或点选即可）抽屉才自动关上；打了草稿又删掉、点「回到最新」都不算回答；用抽屉上方的选项或「其他」、或「在等你」里的一键回复答了同一个等待，也算答过。正在「其他」里打字时有汇报送进来，抽屉、草稿和键盘都不动。以前组长用 `shifu tell` 发来的消息或别的对话的汇报送进它时，抽屉也会关上，画面跳回组长，键盘也跟着走。
+- 已知问题（#459）：Codex 对话用 `shifu ask --you` 提的问题，目前无法通过 Shifu 回答（`shifu reply` 和按钮都会当作已过期而拒绝）。请直接在 Codex 对话里输入答案。Claude 的问题不受影响。
+- 0.4.4 及之后的版本可以在 App 里直接更新到这一版。从 0.4.7 起签名相同，授权全部保留；从 0.4.4–0.4.6 更新过来时，Computer Use 助手要在「系统设置 → 隐私与安全性」里重新打开「辅助功能」和「屏幕录制」，macOS 也可能再问一次桌面等文件夹的访问；反复弹出时见 [macOS 权限说明](MACOS-PERMISSIONS.md)。
+
+本包由 GitHub 云端从公开源码构建，用 Apple 开发者证书签名并经 Apple 公证；构建来源见包内 BUILD-INFO.json。
 
 ### 0.4.28 预发布 · 2026-12-16
 
