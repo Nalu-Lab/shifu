@@ -2,6 +2,15 @@
 
 [Back to Shifu](../README.md)　[中文](#中文)
 
+## 0.4.30 preview · December 16, 2026
+
+- "Waiting for you" rows have **Not now**: put a wait aside for an hour, until this evening (18:00) or until tomorrow morning (09:00). It leaves the list, the Dock badge and ⌘J until then and comes back as not opened; a new wait from the same conversation shows at once. The snooze is kept in Shifu's home, so `shifu status` lists it under "Snoozed" and `shifu jump` skips it. Tasks awaiting your sign-off are listed read-only at the end of "Waiting for you": **Open** shows the task, and you still sign in your own terminal with `shifu sign --master`.
+- Once a day at 09:00 (or the first time Shifu is running after 09:00 that day), one notification: "N waits over a day old", counting the waits in "Waiting for you" that began more than 24 hours ago; snoozed waits and tasks awaiting your sign-off are not counted, and with none there is no notification. Clicking it opens the oldest wait, as ⌘J would. The day it went out is kept in Shifu's home, so a restart or a second window does not send it again that day. The first notification for each wait is unchanged.
+- A Codex question asked with `shifu ask --you` can be answered again when Codex ends its turn right after asking, without a closing message. `shifu reply` and the app's answer buttons used to refuse it with `stale_wait`; the turn now waits on that question. This fixes the known issue listed in 0.4.29.
+- 0.4.4 and later can update to this version from inside the app. From 0.4.7 on the signature is the same and every permission is kept; coming from 0.4.4–0.4.6, turn Accessibility and Screen Recording back on for the Computer Use helper in System Settings → Privacy & Security, and macOS may ask again for folders such as Desktop. If the prompts keep coming, see [macOS permissions across updates](MACOS-PERMISSIONS.md).
+
+Built by GitHub from the public source, signed with Apple's Developer ID and notarized by Apple; see BUILD-INFO.json in the package.
+
 ## 0.4.29 preview · December 16, 2026
 
 - Waiting for you shows "Yes, go ahead" and "Continue" on a finished Claude or Codex turn: one tap answers that turn only, and if a new turn has started nothing is sent and the row says so. "No…" and "Stop…" open the reply box with the start filled in and send once you add a reason.
@@ -462,6 +471,15 @@ Finder standalone rename editors can now be observed, edited and committed; veri
 ## 中文
 
 [回到 Shifu](../README.zh-CN.md)
+
+### 0.4.30 预发布 · 2026-12-16
+
+- 「在等你」的每一行有了「稍后」：可推迟到 1 小时后、今晚（18:00）或明早（09:00）。推迟的等待在那之前离开列表、Dock 角标和 ⌘J，到时间回来、算没看过；同一个对话有了新的等待会马上显示。推迟记在 Shifu 的目录里，`shifu status` 把它列在「稍后再说」下，`shifu jump` 跳过它。等你签字的任务也只读地列在「在等你」末尾，「打开」切到任务，签字仍在你自己的终端里用 `shifu sign --master`。
+- 每天 09:00（那时 Shifu 没开，就是当天 09:00 后它第一次运行时）一条通知：「N 件等了超过一天」，只算「在等你」里等了超过 24 小时的；推迟的等待和等你签字的任务不算，一件都没有就不发。点它打开最老的那件，和 ⌘J 一样。发过的日子记在 Shifu 的目录里，重启或开第二个窗口当天不会再发。每件等待的第一条通知照旧。
+- Codex 用 `shifu ask --you` 问你、问完不再说话就结束这一轮时，`shifu reply` 和 App 里的答复按钮以前都会以 `stale_wait` 拒绝，问题答不了；现在这一轮等的就是这个问题，可以照常回答。0.4.29 里列出的已知问题就此解决。
+- 0.4.4 及之后的版本可以在 App 里直接更新到这一版。从 0.4.7 起签名相同，授权全部保留；从 0.4.4–0.4.6 更新过来时，Computer Use 助手要在「系统设置 → 隐私与安全性」里重新打开「辅助功能」和「屏幕录制」，macOS 也可能再问一次桌面等文件夹的访问；反复弹出时见 [macOS 权限说明](MACOS-PERMISSIONS.md)。
+
+本包由 GitHub 云端从公开源码构建，用 Apple 开发者证书签名并经 Apple 公证；构建来源见包内 BUILD-INFO.json。
 
 ### 0.4.29 预发布 · 2026-12-16
 
