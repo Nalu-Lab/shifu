@@ -186,6 +186,18 @@ class SmokeAgentFiles(unittest.TestCase):
         for key, path in self.other.items():
             self.assertTrue(path.exists(), key)
 
+    def test_one_transcript_elsewhere_keeps_every_transcript_of_that_thread(self):
+        # The run's own Codex thread also has a transcript saying it ran outside the run folder (written before or
+        # after the run's own, in whichever order the folders are walked).
+        for stamp in ("06-00-00", "23-59-59"):
+            elsewhere = self.write(f".codex/sessions/2026/12/16/rollout-2026-12-16T{stamp}-{CODEX}.jsonl",
+                                   json.dumps({"type": "session_meta", "payload": {"id": CODEX, "cwd": "/Users/me/work"}}) + "\n")
+            out = self.run_script()
+            self.assertEqual(out.returncode, 0, out.stderr)
+            self.assertTrue(elsewhere.exists())
+            self.assertTrue(self.made["rollout"].exists(), "nothing of a thread in doubt is removed")
+            elsewhere.unlink()
+
     def test_running_in_a_run_folder_does_not_make_a_codex_the_run_s(self):
         # Someone looking into a running test starts a Codex in one of its project folders: Shifu has no record of it
         # and its shell never had the run's SHIFU_HOME.

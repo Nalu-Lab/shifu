@@ -173,7 +173,7 @@ def run_conversations(home, run, since):
             meta = None
         payload = meta.get("payload") if isinstance(meta, dict) and meta.get("type") == "session_meta" else None
         cwd = payload.get("cwd") if isinstance(payload, dict) and payload.get("id") == m.group(1) else None
-        ran_in[m.group(1)] = cwd
+        ran_in.setdefault(m.group(1), []).append(cwd)  # a thread may have more than one transcript: all must agree
     # A Codex never prompted has no id in Shifu's records yet: its shell snapshot exporting this run's SHIFU_HOME (only
     # the run's tmux server gives its panes that) says it is the run's, unless a transcript of the same thread says it
     # ran elsewhere (or cannot be read).
@@ -183,12 +183,12 @@ def run_conversations(home, run, since):
     for name in os.listdir(snapshots) if real_dir(snapshots) else ():
         path = os.path.join(snapshots, name)
         m = re.fullmatch(r"(" + UUID.pattern + r")\.[0-9]+\.sh", name)
-        if not m or (m.group(1) in ran_in and not inside(ran_in[m.group(1)])) or not fresh(path, since):
+        if not m or not all(inside(c) for c in ran_in.get(m.group(1), [])) or not fresh(path, since):
             continue
         if exported.search(read(path)):
             ids.add(m.group(1))
     # A Codex transcript that does not say it ran inside the run folder outweighs any other evidence.
-    return ids - {thread for thread, cwd in ran_in.items() if not inside(cwd)}
+    return ids - {thread for thread, cwds in ran_in.items() if not all(inside(c) for c in cwds)}
 
 
 def survey(home, stamp, run):

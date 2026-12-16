@@ -71,12 +71,26 @@ done
 
 # --- The build under test --------------------------------------------------------------------------------------------
 echo "Building shifu and the smoke helper in $repo ..."
-(cd "$repo" && cargo build --quiet --bin shifu --example smoke_helper) || { echo "smoke-real-agents: build failed" >&2; exit 2; }
-target=$(cd "$repo" && cargo metadata --format-version 1 --no-deps 2>/dev/null \
-  | python3 -c 'import json,sys; print(json.load(sys.stdin)["target_directory"])') || target=$repo/target
-bin=$target/debug/shifu
-helper=$target/debug/examples/smoke_helper
-[ -x "$bin" ] && [ -x "$helper" ] || { echo "smoke-real-agents: no build at $bin" >&2; exit 2; }
+# The executables are the ones this build reports (wherever the target folder or a --target puts them), never an
+# older build lying around.
+built=$(cd "$repo" && cargo build --quiet --message-format=json-render-diagnostics --bin shifu --example smoke_helper \
+  | python3 -c '
+import json, sys
+exe = {}
+for line in sys.stdin:
+    try:
+        m = json.loads(line)
+    except ValueError:
+        continue
+    if m.get("reason") == "compiler-artifact" and m.get("executable"):
+        exe[m["target"]["name"]] = m["executable"]
+print(exe.get("shifu", ""))
+print(exe.get("smoke_helper", ""))
+') || { echo "smoke-real-agents: build failed" >&2; exit 2; }
+bin=$(printf '%s\n' "$built" | sed -n 1p)
+helper=$(printf '%s\n' "$built" | sed -n 2p)
+[ -n "$bin" ] && [ -x "$bin" ] && [ -n "$helper" ] && [ -x "$helper" ] \
+  || { echo "smoke-real-agents: the build did not report its executables" >&2; exit 2; }
 
 # --- Isolation -------------------------------------------------------------------------------------------------------
 # Everything this run makes lives in three folders mktemp creates now; only those (and, in clean_agent_files, what the
@@ -125,6 +139,10 @@ tmux_bin() { cat "$SHIFU_HOME/tmux-bin" 2>/dev/null || command -v tmux; }
 finished=no
 cleanup_failed=no
 server_left=no
+# still_running <pid>...: those of them that are still running, on one line.
+still_running() {
+  for p in "$@"; do kill -0 "$p" 2>/dev/null && printf ' %s' "$p"; done
+}
 # server_gone <socket>: nothing listens on it any more (connecting is refused, or the socket is gone).
 server_gone() {
   python3 -c '
@@ -143,16 +161,24 @@ finish() {
   [ -n "$pump_pid" ] && kill "$pump_pid" 2>/dev/null
   for server in smoke-person "$SHIFU_SOCKET"; do
     [ -S "$s/tmux-$(id -u)/$server" ] || continue
+    # The processes in its panes (the agents), to wait for after the server is gone.
+    pane_pids=$("$(tmux_bin)" -L "$server" list-panes -a -F '#{pane_pid}' 2>/dev/null)
     "$(tmux_bin)" -L "$server" kill-server 2>/dev/null
     # The agents get SIGHUP with their panes; give them a moment to write their last lines before their files go.
     sleep 3
     # Gone only when its socket refuses a connection (tmux leaves the socket file behind; a tmux client that failed
     # to reach the server says nothing about it).
-    if ! server_gone "$s/tmux-$(id -u)/$server"; then
+    # Up to 20 seconds more for its agents to finish after SIGHUP.
+    waited=0
+    while [ $waited -lt 20 ] && [ -n "$(still_running $pane_pids)" ]; do
+      sleep 1; waited=$((waited + 1))
+    done
+    alive=$(still_running $pane_pids)
+    if ! server_gone "$s/tmux-$(id -u)/$server" || [ -n "$alive" ]; then
       # Still running: its agents would keep running and writing. Nothing is deleted, so it can still be reached.
       server_left=yes
-      echo "smoke-real-agents: the private tmux server $server did not stop. Stop it with:" >&2
-      echo "  TMUX_TMPDIR=$s $(tmux_bin) -L $server kill-server" >&2
+      echo "smoke-real-agents: the private tmux server $server or its agents (${alive# }) did not stop. Stop them with:" >&2
+      echo "  TMUX_TMPDIR=$s $(tmux_bin) -L $server kill-server; kill${alive:- <none>}" >&2
       echo "then delete $t and $s; nothing was deleted." >&2
     fi
   done
@@ -386,8 +412,10 @@ if wants 1 || wants 4; then
       ready=no
       wants 1 && report 1 FAIL "Codex is not running, or its screen could not be read (see 1-codex-start.pane.txt)"
     elif pane_has "$codex" "Hooks need review" || pane_has "$codex" "need review"; then
+      ready=no  # nothing is typed into a pane that shows a question
       wants 1 && report 1 FAIL "Codex asks to review hooks (see 1-codex-start.pane.txt)"
     elif codex_dialog "$codex"; then
+      ready=no
       wants 1 && report 1 FAIL "Codex shows a question at start (see 1-codex-start.pane.txt)"
     elif [ $ready = no ]; then
       wants 1 && report 1 FAIL "Codex was not ready within ${start_timeout}s (see 1-codex-start.pane.txt)"
