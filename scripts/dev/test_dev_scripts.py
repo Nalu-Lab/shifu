@@ -1,0 +1,94 @@
+"""Tests for the local test setup in scripts/dev: clippy is pinned and run by CI, and the remote crypto module is
+built only when it is missing or stale. Run: python3 scripts/dev/test_dev_scripts.py"""
+
+import os
+import re
+import shutil
+import subprocess
+import tempfile
+import time
+import unittest
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[2]
+DEV = ROOT / "scripts" / "dev"
+
+
+class ClippyPin(unittest.TestCase):
+    def test_clippy_script_pins_an_exact_toolchain(self):
+        text = (DEV / "clippy.sh").read_text()
+        self.assertRegex(text, r"(?m)^toolchain=\d+\.\d+\.\d+$", "clippy.sh must name an exact Rust release")
+        self.assertIn("-D warnings", text)
+
+    def test_ci_runs_the_pinned_clippy_inside_the_cli_job(self):
+        workflow = (ROOT / ".github" / "workflows" / "checks.yml").read_text()
+        # The job "CLI (cargo test)" runs from `cli:` to the next job; clippy must be one of its steps, not a new
+        # job (AGENTS.md counts the four required checks).
+        job = re.search(r"(?ms)^  cli:\n(.*?)(?=^  \S)", workflow)
+        self.assertIsNotNone(job, "no cli job in checks.yml")
+        self.assertIn("scripts/dev/clippy.sh", job.group(1))
+        jobs = re.findall(r"(?m)^  ([a-z][a-z0-9-]*):$", workflow.split("\njobs:\n", 1)[1])
+        self.assertEqual(jobs, ["supervision", "cli", "cli-macos", "app", "web"])
+
+
+class RemoteCrypto(unittest.TestCase):
+    """remote-crypto.sh in a copy of the repository's layout, with a stand-in for build-remote-crypto.sh that only
+    writes the two files and counts its runs."""
+
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp(prefix="setup-crypto-test."))
+        self.addCleanup(shutil.rmtree, self.tmp)
+        (self.tmp / "scripts" / "dev").mkdir(parents=True)
+        shutil.copy(DEV / "remote-crypto.sh", self.tmp / "scripts" / "dev" / "remote-crypto.sh")
+        crypto = self.tmp / "remote" / "crypto"
+        (crypto / "src").mkdir(parents=True)
+        (crypto / "src" / "lib.rs").write_text("// source\n")
+        (crypto / "Cargo.toml").write_text("")
+        (crypto / "Cargo.lock").write_text("")
+        (self.tmp / "scripts" / "build-remote-crypto.sh").write_text(
+            "set -e\n"
+            'root=$(cd "$(dirname "$0")/.." && pwd)\n'
+            'mkdir -p "$root/remote/crypto/pkg"\n'
+            'touch "$root/remote/crypto/pkg/shifu_channel.js" "$root/remote/crypto/pkg/shifu_channel_bg.wasm"\n'
+            'echo run >> "$root/builds"\n'
+        )
+        self.age(crypto / "src" / "lib.rs", crypto / "Cargo.toml", crypto / "Cargo.lock",
+                 self.tmp / "scripts" / "build-remote-crypto.sh")
+
+    def age(self, *paths):
+        old = time.time() - 3600
+        for p in paths:
+            os.utime(p, (old, old))
+
+    def run_script(self):
+        subprocess.run(["sh", str(self.tmp / "scripts" / "dev" / "remote-crypto.sh")], check=True,
+                       capture_output=True)
+        builds = self.tmp / "builds"
+        return len(builds.read_text().splitlines()) if builds.exists() else 0
+
+    def test_builds_when_missing_and_not_again_when_up_to_date(self):
+        self.assertEqual(self.run_script(), 1)
+        self.assertEqual(self.run_script(), 1)
+
+    def test_builds_again_when_a_source_is_newer(self):
+        self.assertEqual(self.run_script(), 1)
+        self.age(self.tmp / "remote" / "crypto" / "pkg" / "shifu_channel_bg.wasm")
+        (self.tmp / "remote" / "crypto" / "src" / "lib.rs").write_text("// changed\n")
+        self.assertEqual(self.run_script(), 2)
+
+    def test_builds_when_one_of_the_two_files_is_gone(self):
+        self.assertEqual(self.run_script(), 1)
+        (self.tmp / "remote" / "crypto" / "pkg" / "shifu_channel.js").unlink()
+        self.assertEqual(self.run_script(), 2)
+
+
+class BrowserRunnerArguments(unittest.TestCase):
+    def test_a_job_count_that_is_not_a_positive_number_is_refused(self):
+        for bad in (["--jobs", "0"], ["--jobs", "x"], ["--jobs"], ["--other"]):
+            # --isolated skips the hop through isolated-test.sh: the arguments are refused before anything runs.
+            r = subprocess.run(["sh", str(DEV / "browser-tests.sh"), "--isolated", *bad], capture_output=True)
+            self.assertEqual(r.returncode, 2, bad)
+
+
+if __name__ == "__main__":
+    unittest.main()

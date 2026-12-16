@@ -1366,11 +1366,11 @@ fn native_received(input: &mut Input, history: &[(PathBuf, Input)]) -> Res<bool>
         }
     }
     let rank = attempts.iter().position(|row| row.id == input.id);
-    if let Some(end) = rank.and_then(|rank| events.get(rank)).copied() {
-        if input.phase == Phase::Received || events.len() == attempts.len() {
-            input.native_receipt_end = Some(end);
-            return Ok(true);
-        }
+    if let Some(end) = rank.and_then(|rank| events.get(rank)).copied()
+        && (input.phase == Phase::Received || events.len() == attempts.len())
+    {
+        input.native_receipt_end = Some(end);
+        return Ok(true);
     }
     Ok(false)
 }

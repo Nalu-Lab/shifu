@@ -438,26 +438,29 @@ pub fn collect(cfg: &Config, cache: &mut CodexCache, slow: &SlowLimits) -> Limit
     }
 }
 
+/// Charged turns (time, credit) and the newest free-model quota with the time it was written.
+pub type CodeBuddyUsage = (Vec<(u64, f64)>, Option<(u64, FreeQuota)>);
+
 /// One CodeBuddy session file: its charged turns since `since_ms`, and its newest free-model quota with the time it
 /// was written. Lines it cannot read are skipped (a file being written ends mid-line).
-pub fn parse_codebuddy(text: &str, since_ms: u64) -> (Vec<(u64, f64)>, Option<(u64, FreeQuota)>) {
+pub fn parse_codebuddy(text: &str, since_ms: u64) -> CodeBuddyUsage {
     let mut spends = Vec::new();
     let mut quota: Option<(u64, FreeQuota)> = None;
     for line in text.lines() {
         let Ok(v) = serde_json::from_str::<Value>(line) else { continue };
         let at = v["timestamp"].as_u64().unwrap_or(0);
         let usage = &v["providerData"]["rawUsage"];
-        if let Some(credit) = usage["credit"].as_f64().filter(|c| *c > 0.0) {
-            if at >= since_ms {
-                spends.push((at, credit));
-            }
+        if let Some(credit) = usage["credit"].as_f64().filter(|c| *c > 0.0)
+            && at >= since_ms
+        {
+            spends.push((at, credit));
         }
         let q = &usage["quota"];
         let reset = q["reset_at"].as_u64().or_else(|| q["reset_at"].as_str().and_then(|s| s.parse().ok()));
-        if let (Some(used_percent), Some(resets_at)) = (q["percent"].as_f64(), reset) {
-            if quota.as_ref().is_none_or(|(t, _)| at >= *t) {
-                quota = Some((at, FreeQuota { used_percent, resets_at }));
-            }
+        if let (Some(used_percent), Some(resets_at)) = (q["percent"].as_f64(), reset)
+            && quota.as_ref().is_none_or(|(t, _)| at >= *t)
+        {
+            quota = Some((at, FreeQuota { used_percent, resets_at }));
         }
     }
     (spends, quota)

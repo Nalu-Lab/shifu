@@ -1,0 +1,22 @@
+#!/bin/sh
+# Builds the remote channel's WASM crypto module (remote/crypto/pkg, not committed) when it is missing or older than
+# its sources, so that the frontend tests that import it (app/remote/channel.ts) can load. The build itself is
+# scripts/build-remote-crypto.sh, the one CI and the packaging scripts run (wasm-bindgen-cli, pinned there, is
+# installed into target/remote-tools the first time; the wasm32 target is added with rustup).
+# Usage: scripts/dev/remote-crypto.sh
+set -eu
+root=$(cd "$(dirname "$0")/../.." && pwd)
+module=$root/remote/crypto/pkg/shifu_channel_bg.wasm
+glue=$root/remote/crypto/pkg/shifu_channel.js
+if [ -f "$module" ] && [ -f "$glue" ]; then
+  newer=$(find "$root/remote/crypto/src" "$root/remote/crypto/Cargo.toml" "$root/remote/crypto/Cargo.lock" \
+    "$root/scripts/build-remote-crypto.sh" -newer "$module" -print 2> /dev/null | head -n 1)
+  if [ -z "$newer" ]; then
+    echo "remote crypto module is up to date: $root/remote/crypto/pkg"
+    exit 0
+  fi
+  echo "remote crypto module is older than $newer: building it again"
+else
+  echo "remote crypto module is missing: building it"
+fi
+bash "$root/scripts/build-remote-crypto.sh"

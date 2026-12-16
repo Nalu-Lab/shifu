@@ -82,6 +82,32 @@ going. When a batch ships, the report says what went out, what is not verified, 
 - **A report is short and honest**: what changed, what was verified and how, what was not, and any decision the brief
   did not settle. A figure is measured, with its command, or it is called an estimate.
 
+## Running the checks locally
+
+One command runs everything a pull request is checked with, each step through `scripts/dev/isolated-test.sh`:
+
+```sh
+scripts/dev/check-all.sh            # add --no-browser to skip the browser tests, --jobs N to change their cap
+```
+
+It runs, and stops at the first failure:
+
+1. `scripts/dev/clippy.sh --app`: clippy on the CLI crate and the app's crate, with the Rust release pinned in that
+   script (1.100.0). CI runs the same script on the CLI crate in the "CLI (cargo test)" job, so a newer Rust on the
+   Mac cannot pass or fail differently from CI. To move to a newer Rust, change the pin and fix what it finds, in one
+   pull request.
+2. `cargo test --locked`.
+3. `scripts/dev/remote-crypto.sh`: builds the remote channel's WASM module (`remote/crypto/pkg`, not committed) when
+   it is missing or older than its sources. Without it, the frontend tests that import `app/remote/channel.ts`
+   cannot load.
+4. `npm test` in `app/`.
+5. `scripts/dev/browser-tests.sh`: every real-browser test (`web/test` and the browser files of `app/tests`) against
+   a headless Chromium server of its own on a free port, never 9339, where another session's may be listening; the
+   web tests at most two files at a time and the app's one at a time, as CI runs them, because Vite servers started
+   together in `app/` share a dependency cache and fail to load modules.
+
+Each script also runs on its own. On a busy Mac lower the cap with `--jobs 1` rather than raising it.
+
 ## Which model a role runs on
 
 A subagent may run on Sonnet, and the role decides when (Eddie, December 9, 2026). Each brief's `model:` line is the

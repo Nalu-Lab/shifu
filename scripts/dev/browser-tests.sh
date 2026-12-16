@@ -1,0 +1,85 @@
+#!/bin/sh
+# Every real-browser test (web/test and the browser files of app/tests), run so that a full local run passes on a
+# busy Mac where other sessions are testing too:
+# - its own headless Chromium server (web/test/ci-connector.cjs, no window) on a port the system says is free,
+#   never 9339, where another session's server may already be listening; stopped when the run ends;
+# - the web tests run at most --jobs files at a time (default 2), not one per core;
+# - the app's browser files run one at a time, as in CI: each starts Vite in app/, and Vite servers started together
+#   there share one dependency cache and fail to load modules.
+# It runs under scripts/dev/isolated-test.sh (AGENTS.md rule 5) and installs the npm packages of web/ and app/ if
+# they are missing. Both suites run even if the first fails; the exit status is non-zero if either did.
+# Usage: scripts/dev/browser-tests.sh [--jobs N]
+set -eu
+root=$(cd "$(dirname "$0")/../.." && pwd)
+if [ "${1:-}" != --isolated ]; then
+  exec "$root/scripts/dev/isolated-test.sh" "$root/scripts/dev/browser-tests.sh" --isolated "$@"
+fi
+shift
+jobs=2
+while [ $# -gt 0 ]; do
+  case $1 in
+    --jobs) jobs=${2:-}; shift 2 || shift ;;
+    --jobs=*) jobs=${1#--jobs=}; shift ;;
+    *) jobs= ; break ;;
+  esac
+done
+case $jobs in
+  '' | *[!0-9]* | 0)
+    echo 'usage: scripts/dev/browser-tests.sh [--jobs N]   (N >= 1)' >&2
+    exit 2
+    ;;
+esac
+[ -d "$root/web/node_modules/playwright-core" ] || (cd "$root/web" && npm ci --ignore-scripts --no-audit --no-fund)
+[ -d "$root/app/node_modules/vitest" ] || (cd "$root/app" && npm ci --no-audit --no-fund)
+# Playwright looks for its browsers under the real home (isolated-test.sh keeps PLAYWRIGHT_BROWSERS_PATH pointing
+# there); a missing one is downloaded once, headless only.
+(cd "$root/web" && npx --no-install playwright-core install chromium-headless-shell > /dev/null)
+
+connector=$root/web/test/ci-connector.cjs
+log=$HOME/browser-server.log
+server=
+stop_server() {
+  if [ -n "$server" ]; then
+    kill "$server" 2> /dev/null || true
+    wait "$server" 2> /dev/null || true
+    server=
+  fi
+}
+trap stop_server EXIT
+trap 'exit 130' INT TERM
+free_port() {
+  node -e 'const s = require("net").createServer(); s.listen(0, "127.0.0.1", () => { console.log(s.address().port); s.close(); });'
+}
+# The port is free when asked, but another process could take it before the server binds it: then the server exits,
+# and the next attempt asks for a new port.
+attempt=0
+while [ -z "$server" ]; do
+  attempt=$((attempt + 1))
+  if [ "$attempt" -gt 5 ]; then
+    echo "browser-tests.sh: the headless browser server did not start; its last log:" >&2
+    cat "$log" >&2
+    exit 1
+  fi
+  SHIFU_TEST_BROWSER_PORT=$(free_port)
+  export SHIFU_TEST_BROWSER_PORT
+  node "$connector" serve > "$log" 2>&1 &
+  server=$!
+  i=0
+  while ! grep -q '^browser server ' "$log"; do
+    i=$((i + 1))
+    if ! kill -0 "$server" 2> /dev/null || [ "$i" -gt 300 ]; then
+      stop_server
+      break
+    fi
+    sleep 0.1
+  done
+done
+export SHIFU_TEST_CONNECTOR="$connector"
+echo "headless browser server on 127.0.0.1:$SHIFU_TEST_BROWSER_PORT"
+
+status=0
+echo "== web/test (at most $jobs files at a time)"
+(cd "$root/web" && env -u SHIFU_UI_LANG node --test --test-concurrency="$jobs" test/*.test.mjs) || status=1
+echo "== app/tests (one file at a time)"
+(cd "$root/app" && npx --no-install vitest run --no-file-parallelism tests/) || status=1
+exit $status

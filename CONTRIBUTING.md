@@ -17,7 +17,7 @@ what is written down, not read from the account.
 - Open the pull request early, as a **draft**, with `Closes #<issue>` in its description, so others see the work at once.
 - Keep it to one thing. Found something else on the way? Open a new issue for it.
 - Tests never touch the Shifu that is running on the machine: a temporary `SHIFU_HOME`, a private tmux socket, and `SHIFU_SOCKET`, `TMUX`, `TMUX_PANE` and `SHIFU_ID` unset. Never stop, restart or pair the relay.
-- Before marking it ready: the tests for what changed, a test that fails without the change, the full suites (`cargo test`, `cd app && npm test`), and a `changelog.d/<name>.md` in Chinese and English.
+- Before marking it ready: the tests for what changed, a test that fails without the change, the full suites (`cargo test`, `cd app && npm test`; `scripts/dev/check-all.sh` runs them, clippy and the browser tests in one command, see [docs/DEV-TEAM.md](docs/DEV-TEAM.md#running-the-checks-locally)), and a `changelog.d/<name>.md` in Chinese and English.
 
 ## 3. Review happens on the pull request
 

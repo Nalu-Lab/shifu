@@ -528,6 +528,7 @@ enum Refusal {
 ///     pid 1, out of the pane's process tree) is still recognised by the terminal it kept;
 ///   - reads its standard input from that same terminal, which a command run by an agent's tool does not, and
 ///     which stops a detached process from borrowing a terminal by redirecting from it.
+///
 /// It does not defend against a program that runs as the user and sets out to defeat it (one that allocates its
 /// own terminal in a new session and hides `HOME`, or calls macOS authentication itself, or edits the history
 /// file): the same account can already do all of that, as `usage` says. Against those, the person reading the
