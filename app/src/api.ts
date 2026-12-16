@@ -47,6 +47,9 @@ export const setAttention = (count: number) => invoke<void>("set_attention", { c
 /** Shows a macOS notification; clicking it brings the window forward and answers with the `notify-jump` event. */
 export const notifySend = (agent: string, title: string, body: string) =>
   invoke<void>("notify_send", { agent, title, body });
+/** The daily nudge (notify.ts `dailyNudger`): true only for the first window, run or restart to take `day` (local
+ *  `YYYY-MM-DD`), kept in the Shifu home. */
+export const nudgeClaim = (day: string) => invoke<boolean>("nudge_claim", { day });
 /** Takes these agents' notifications out of Notification Center; the others stay. */
 export const notifyRemove = (agents: string[]) => invoke<void>("notify_remove", { agents });
 /** The end of Jev's waiting log (see jev.ts); null when the file does not exist. */

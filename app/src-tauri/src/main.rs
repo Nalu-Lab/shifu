@@ -20,6 +20,7 @@ mod qwen;
 mod jev;
 mod language;
 mod notify;
+mod nudge;
 mod daily;
 mod dragpaths;
 mod pm;
@@ -358,6 +359,14 @@ fn set_attention(app: AppHandle, count: usize) {
 #[tauri::command]
 fn notify_send(app: AppHandle, agent: String, title: String, body: String) -> Result<(), String> {
     notify::send(app, agent, title, body)
+}
+
+/// The daily nudge (decision queue step 6): true when this window is the first to take `day` (`YYYY-MM-DD`, local),
+/// so the summary goes out once a day however many windows run or restart.
+#[tauri::command]
+async fn nudge_claim(cfg: State<'_, Config>, day: String) -> Result<bool, String> {
+    let home = cfg.home.clone();
+    off_main(move || nudge::claim(&home, &day)).await?
 }
 
 /// Takes these agents' notifications out of Notification Center; the others stay.
@@ -1252,6 +1261,7 @@ fn main() {
             set_attention,
             notify_send,
             notify_remove,
+            nudge_claim,
             jev_log_tail,
             limits_get,
             limits_refresh,

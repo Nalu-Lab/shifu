@@ -27,6 +27,7 @@ import {
   jevLogTail,
   notifyRemove,
   notifySend,
+  nudgeClaim,
   onScreenSet,
   windowHiddenSet,
   pathReveal,
@@ -86,7 +87,7 @@ import { baselineSeen } from "./attention";
 import { agentLabel, asAgentsSnapshot, type AgentView, type AgentsSnapshot } from "./format";
 import { closeMenu } from "./menu";
 import { waitForVerdict } from "./jev";
-import { currentlyNeeding, nextNotices, type Notice, type Notified, staleNotices } from "./notify";
+import { currentlyNeeding, dailyNudger, nextNotices, type Notice, type Notified, NUDGE_NOTICE, nudgeTarget, oldWaits, staleNotices } from "./notify";
 import { closeNewPopover, currentDefaultKind, setDefaultKind, showAddAgentPopover, showNewTaskPopover } from "./newpopover";
 import { WELCOME_GUIDE, shouldShowGuide, showGuide } from "./onboarding";
 import { type TeamPlan, showLeadCard, showTeamIntro, teamIntroAtStart } from "./teamintro";
@@ -1292,10 +1293,36 @@ async function main() {
     if (payload.agent === MEMORY_NOTICE) return memoryBar.unfold();
     // As from the menu: out of Progress, then the panel over the task.
     if (payload.agent === STOP_NOTICE) { hideProgress(); return watch.open(); }
+    // The daily nudge: the oldest wait listed now, opened as ⌘J opens a row.
+    if (payload.agent === NUDGE_NOTICE) {
+      nudgeShown = false;
+      const oldest = nudgeTarget(getWaitingList());
+      if (oldest) void focusAgent(oldest.task.id, oldest.agent.name).catch(reportError);
+      return;
+    }
     const task = taskOfAgent(getTasks(), payload.agent);
     if (task) void focusAgent(task.id, payload.agent).catch(reportError);
   });
   await listen<string>("notify-error", ({ payload }) => reportError(payload));
+
+  // The daily nudge (decision queue step 6): from 09:00, once a day across windows and restarts, "N waits over a day
+  // old". Checked now (a start after 09:00 sends the day's if no window has) and every minute; it is taken out of
+  // Notification Center once no wait over a day old is left.
+  let nudgeShown = false;
+  const nudge = dailyNudger({
+    now: () => new Date(),
+    waits: () => getWaitingList(),
+    claim: nudgeClaim,
+    send: async (n) => { await notifySend(n.agent, n.title, n.body); nudgeShown = true; },
+  });
+  const checkNudge = () => void nudge().catch(reportError);
+  checkNudge();
+  setInterval(checkNudge, 60_000);
+  subscribe(() => {
+    if (!nudgeShown || oldWaits(getWaitingList(), Date.now() / 1000).length) return;
+    nudgeShown = false;
+    void notifyRemove([NUDGE_NOTICE]).catch(reportError);
+  });
 
   // Cmd+N / Cmd+T / Cmd+W / Cmd+J / Cmd+O come from the native menu (the default Cmd+W would close the window).
   // Shifu → Language is saved whatever is in front, even the remote controller (menuroute.ts); when the window needs a
