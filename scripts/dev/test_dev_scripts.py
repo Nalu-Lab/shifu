@@ -40,6 +40,7 @@ class RemoteCrypto(unittest.TestCase):
         self.addCleanup(shutil.rmtree, self.tmp)
         (self.tmp / "scripts" / "dev").mkdir(parents=True)
         shutil.copy(DEV / "remote-crypto.sh", self.tmp / "scripts" / "dev" / "remote-crypto.sh")
+        shutil.copy(DEV / "check-links.sh", self.tmp / "scripts" / "dev" / "check-links.sh")
         crypto = self.tmp / "remote" / "crypto"
         (crypto / "src").mkdir(parents=True)
         (crypto / "src" / "lib.rs").write_text("// source\n")
@@ -95,7 +96,7 @@ class RemoteCrypto(unittest.TestCase):
         (pkg / "shifu_channel.js").symlink_to(theirs)
         r = subprocess.run(["sh", str(self.tmp / "scripts" / "dev" / "remote-crypto.sh")], capture_output=True, text=True)
         self.assertNotEqual(r.returncode, 0)
-        self.assertIn("is or holds a link", r.stderr)
+        self.assertIn("check-links.sh", r.stderr)
         self.assertFalse((self.tmp / "builds").exists())
         self.assertEqual(theirs.read_text(), "their file\n")
         shutil.rmtree(pkg)
@@ -131,7 +132,7 @@ class CheckAll(unittest.TestCase):
     def test_the_build_never_writes_into_app_dist(self):
         text = (DEV / "check-all.sh").read_text()
         self.assertNotIn("npm run build", text)
-        self.assertIn('vite build --outDir "$HOME/dist"', text)
+        self.assertIn('--outDir "$HOME/dist"', text)
 
 
 class DebugFile(unittest.TestCase):
@@ -159,9 +160,91 @@ class DebugFile(unittest.TestCase):
         self.assertEqual(self.sentinel.read_text(), "keep me\n")
 
 
+LINK_CHECKED = ["app/node_modules/.vite", "app/node_modules/.vite-temp", "app/node_modules/.vitest-cache", "app/dist",
+                "app/src-tauri/gen", "remote/crypto/pkg", "target/remote-tools"]
+
+
+class CheckLinks(unittest.TestCase):
+    """scripts/dev/check-links.sh, in a copy of the repository's layout: every folder the local checks or their tools
+    write is refused when it is a link, holds a symbolic link, or holds a file with other names; nothing is changed."""
+
+    def layout(self):
+        root = Path(tempfile.mkdtemp(prefix="setup-links-test."))
+        self.addCleanup(shutil.rmtree, root)
+        (root / "scripts" / "dev").mkdir(parents=True)
+        for name in ("check-links.sh", "check-all.sh", "browser-tests.sh"):
+            shutil.copy(DEV / name, root / "scripts" / "dev" / name)
+        theirs = root / "theirs"
+        theirs.mkdir()
+        (theirs / "keep").write_text("mine\n")
+        return root, theirs
+
+    def check(self, root, *args):
+        return subprocess.run([str(root / "scripts" / "dev" / "check-links.sh"), *args], capture_output=True, text=True)
+
+    def test_the_script_lists_exactly_these_folders(self):
+        text = (DEV / "check-links.sh").read_text()
+        listed = re.search(r'set -- (.*?)\nfi', text, re.S).group(1).replace("\\\n", " ").split()
+        self.assertEqual(listed, LINK_CHECKED)
+
+    def test_a_clean_layout_passes(self):
+        root, _ = self.layout()
+        for rel in LINK_CHECKED:
+            (root / rel).mkdir(parents=True)
+            (root / rel / "plain").write_text("x")
+        self.assertEqual(self.check(root).returncode, 0)
+
+    def test_each_kind_of_link_in_each_folder_is_refused(self):
+        for rel in LINK_CHECKED:
+            for kind in ("folder is a link", "symbolic link inside", "hard link inside"):
+                root, theirs = self.layout()
+                path = root / rel
+                if kind == "folder is a link":
+                    path.parent.mkdir(parents=True, exist_ok=True)
+                    path.symlink_to(theirs)
+                elif kind == "symbolic link inside":
+                    path.mkdir(parents=True)
+                    (path / "deps").symlink_to(theirs)
+                else:
+                    path.mkdir(parents=True)
+                    os.link(theirs / "keep", path / "_metadata.json")
+                r = self.check(root)
+                self.assertEqual(r.returncode, 1, (rel, kind, r.stderr))
+                self.assertIn(rel, r.stderr, (rel, kind))
+                self.assertEqual((theirs / "keep").read_text(), "mine\n")
+                self.assertEqual([p.name for p in theirs.iterdir()], ["keep"])
+
+    def test_both_entry_points_refuse_before_doing_anything(self):
+        for entry in ("check-all.sh", "browser-tests.sh"):
+            root, theirs = self.layout()
+            (root / "app" / "node_modules" / "vitest").mkdir(parents=True)
+            (root / "web" / "node_modules" / "playwright-core").mkdir(parents=True)
+            (root / "app" / "node_modules" / ".vitest-cache").symlink_to(theirs)
+            # A stand-in wrapper and npx/npm that record any call: none may happen.
+            calls = root / "calls"
+            for name in ("npx", "npm", "cargo", "rustup"):
+                stub = root / "bin" / name
+                stub.parent.mkdir(exist_ok=True)
+                stub.write_text(f'#!/bin/sh\necho {name} >> "{calls}"\n')
+                stub.chmod(0o755)
+            wrapper = root / "scripts" / "dev" / "isolated-test.sh"
+            wrapper.write_text(f'#!/bin/sh\necho wrapper >> "{calls}"\nexec "$@"\n')
+            wrapper.chmod(0o755)
+            iso = root / "shifu-iso.fake"
+            (iso / "user").mkdir(parents=True)
+            env = dict(os.environ, HOME=str(iso / "user"), SHIFU_HOME=str(iso / "home"),
+                       TMUX_TMPDIR="/tmp/shifu-tmux.fake", PATH=f"{root / 'bin'}:{os.environ['PATH']}")
+            r = subprocess.run([str(root / "scripts" / "dev" / entry)], capture_output=True, text=True, env=env)
+            self.assertEqual(r.returncode, 1, (entry, r.stderr))
+            self.assertIn("app/node_modules/.vitest-cache is a symbolic link", r.stderr)
+            self.assertFalse(calls.exists(), (entry, calls.read_text() if calls.exists() else ""))
+            self.assertEqual([p.name for p in theirs.iterdir()], ["keep"])
+
+
 class Entrypoints(unittest.TestCase):
     def test_the_documented_scripts_are_executable(self):
-        for name in ("check-all.sh", "browser-tests.sh", "clippy.sh", "remote-crypto.sh", "isolated-test.sh"):
+        for name in ("check-all.sh", "browser-tests.sh", "clippy.sh", "remote-crypto.sh", "isolated-test.sh",
+                     "check-links.sh"):
             self.assertTrue(os.access(DEV / name, os.X_OK), name)
 
 
@@ -188,6 +271,7 @@ class BrowserRunner(unittest.TestCase):
         (scratch / "scripts" / "dev").mkdir(parents=True)
         runner = scratch / "scripts" / "dev" / "browser-tests.sh"
         shutil.copy(DEV / "browser-tests.sh", runner)
+        shutil.copy(DEV / "check-links.sh", runner.parent / "check-links.sh")
         shared = scratch / "shared"
         shared.mkdir()
         (shared / "keep").write_text("mine")
@@ -217,6 +301,7 @@ class BrowserRunner(unittest.TestCase):
         (scratch / "scripts" / "dev").mkdir(parents=True)
         runner = scratch / "scripts" / "dev" / "browser-tests.sh"
         shutil.copy(DEV / "browser-tests.sh", runner)
+        shutil.copy(DEV / "check-links.sh", runner.parent / "check-links.sh")
         (scratch / "web" / "node_modules" / "playwright-core").mkdir(parents=True)
         (scratch / "app" / "node_modules" / "vitest").mkdir(parents=True)
         bin_dir = scratch / "bin"
@@ -239,41 +324,6 @@ class BrowserRunner(unittest.TestCase):
         self.assertEqual(names.get("PWDEBUG"), "0")
         self.assertEqual(sentinel.read_text(), "keep me\n")
 
-    def test_a_linked_vite_cache_is_refused_before_anything_runs(self):
-        # app/node_modules/.vite is a link to a folder of someone else's: the runner stops before any npx or Vite
-        # (a stand-in npx records calls) and the folder is unchanged. The same for a link inside the cache.
-        for inside in (False, True):
-            scratch = Path(tempfile.mkdtemp(prefix="setup-browser-test."))
-            self.addCleanup(shutil.rmtree, scratch)
-            (scratch / "scripts" / "dev").mkdir(parents=True)
-            runner = scratch / "scripts" / "dev" / "browser-tests.sh"
-            shutil.copy(DEV / "browser-tests.sh", runner)
-            (scratch / "web" / "node_modules" / "playwright-core").mkdir(parents=True)
-            (scratch / "app" / "node_modules" / "vitest").mkdir(parents=True)
-            theirs = scratch / "theirs"
-            theirs.mkdir()
-            (theirs / "keep").write_text("mine")
-            cache = scratch / "app" / "node_modules" / ".vite"
-            if inside:
-                cache.mkdir()
-                (cache / "deps").symlink_to(theirs)
-            else:
-                cache.symlink_to(theirs)
-            bin_dir = scratch / "bin"
-            bin_dir.mkdir()
-            calls = scratch / "npx-calls"
-            (bin_dir / "npx").write_text(f'#!/bin/sh\necho "$@" >> "{calls}"\nexit 1\n')
-            (bin_dir / "npx").chmod(0o755)
-            iso = scratch / "shifu-iso.fake"
-            (iso / "user").mkdir(parents=True)
-            env = dict(os.environ, HOME=str(iso / "user"), SHIFU_HOME=str(iso / "home"),
-                       TMUX_TMPDIR="/tmp/shifu-tmux.fake", PATH=f"{bin_dir}:{os.environ['PATH']}")
-            r = subprocess.run([str(runner)], capture_output=True, text=True, env=env)
-            self.assertEqual(r.returncode, 1, (inside, r.stderr))
-            self.assertIn("symbolic link", r.stderr)
-            self.assertFalse(calls.exists(), inside)
-            self.assertEqual([p.name for p in theirs.iterdir()], ["keep"])
-
     def test_it_runs_itself_through_isolated_test_whatever_it_is_given(self):
         # A copy of the runner beside a stand-in isolated-test.sh that only records that it ran, and with what. A HOME
         # that only looks like the isolated one (SHIFU_HOME not beside it), and the old --isolated flag, are not
@@ -283,6 +333,7 @@ class BrowserRunner(unittest.TestCase):
         (scratch / "scripts" / "dev").mkdir(parents=True)
         runner = scratch / "scripts" / "dev" / "browser-tests.sh"
         shutil.copy(DEV / "browser-tests.sh", runner)
+        shutil.copy(DEV / "check-links.sh", runner.parent / "check-links.sh")
         record = scratch / "wrapper-ran"
         wrapper = scratch / "scripts" / "dev" / "isolated-test.sh"
         wrapper.write_text(f'#!/bin/sh\nprintf "%s\\n" "$@" > "{record}"\n')

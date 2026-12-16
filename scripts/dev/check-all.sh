@@ -1,6 +1,7 @@
 #!/bin/sh
 # Everything a pull request is checked with, run locally in one command, each step away from the running Shifu
-# (scripts/dev/isolated-test.sh):
+# (scripts/dev/isolated-test.sh). First, scripts/dev/check-links.sh: nothing starts while a folder these tools write
+# in the repository is or holds a link. Then:
 #   1. clippy, with the toolchain CI pins, on the CLI crate and the desktop app's crate (scripts/dev/clippy.sh --app);
 #   2. cargo test;
 #   3. the remote crypto module the frontend tests import, built if missing or stale (scripts/dev/remote-crypto.sh);
@@ -28,6 +29,8 @@ while [ $# -gt 0 ]; do
       ;;
   esac
 done
+# Nothing starts while a folder these tools write in the repository is or holds a link (scripts/dev/check-links.sh).
+"$root/scripts/dev/check-links.sh"
 step() {
   echo
   echo "== $1"
@@ -52,8 +55,10 @@ install_packages() { # <folder> <package that must be there> [npm ci options...]
   fi
 }
 install_packages "$root/app" vitest
-(cd "$root/app" && "$iso" npm test)
-(cd "$root/app" && "$iso" sh -c 'npx --no-install tsc --noEmit && npx --no-install vite build --outDir "$HOME/dist" --emptyOutDir')
+# Vitest keeps no cache (results, transformed modules) and loads vite.config.ts without writing a bundled copy into
+# app/node_modules/.vite-temp; the build loads it the same way and writes into the isolated HOME.
+(cd "$root/app" && "$iso" npm test -- --no-cache --no-fsModuleCache --configLoader native)
+(cd "$root/app" && "$iso" sh -c 'npx --no-install tsc --noEmit && npx --no-install vite build --configLoader native --outDir "$HOME/dist" --emptyOutDir')
 step 'Python suites'
 for suite in tests/test_autopilot.py scripts/release/test_update_manifest.py scripts/release/test_relink_docs.py \
   scripts/test_encode_portraits.py scripts/dev/test_dev_scripts.py scripts/dev/test_smoke_agent_files.py; do

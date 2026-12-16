@@ -8,7 +8,7 @@ it.skipIf(!connector)("opens the working member of a pinned role from its saved 
   const browser = await createRequire(import.meta.url)(connector).connect();
   const unusedCrypto = "\0running-role-unused-crypto";
   const server = await createServer({
-    configFile: false, server: { host: "127.0.0.1", port: 0, hmr: false }, logLevel: "error",
+    configFile: false, cacheDir: process.env.SHIFU_TEST_VITE_CACHE_DIR, server: { host: "127.0.0.1", port: 0, hmr: false }, logLevel: "error",
     plugins: [{
       name: "running-role-unused-crypto",
       resolveId(id) { if (id.endsWith("/crypto/pkg/shifu_channel.js")) return unusedCrypto; },

@@ -10,7 +10,7 @@ const SPOKEN = "今天我们先把发布流程过一遍，然后再看一下 the
 it.skipIf(!connector)("text being composed wraps inside the terminal from the cursor's column and stays in sight", async () => {
   const browser = await createRequire(import.meta.url)(connector).connect();
   const server = await createServer({
-    configFile: false,
+    configFile: false, cacheDir: process.env.SHIFU_TEST_VITE_CACHE_DIR,
     optimizeDeps: { entries: ["tests/fixtures/composition-page.ts"] },
     server: { host: "127.0.0.1", port: 0, hmr: false },
     logLevel: "error",

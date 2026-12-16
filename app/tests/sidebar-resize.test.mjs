@@ -12,7 +12,7 @@ const connector = process.env.SHIFU_TEST_CONNECTOR;
 it.skipIf(!connector)("drags the sidebar's edge to a remembered width; double-click restores the default", async () => {
   const browser = await createRequire(import.meta.url)(connector).connect();
   const server = await createServer({
-    configFile: false,
+    configFile: false, cacheDir: process.env.SHIFU_TEST_VITE_CACHE_DIR,
     optimizeDeps: { entries: ["src/sidebarresize.ts"] },
     server: { host: "127.0.0.1", port: 0, hmr: false },
     logLevel: "error",
@@ -130,7 +130,7 @@ it.skipIf(!connector)("drags the sidebar's edge to a remembered width; double-cl
 async function appServer() {
   const unusedCrypto = "\0sidebar-resize-unused-crypto";
   return createServer({
-    configFile: false, server: { host: "127.0.0.1", port: 0, hmr: false }, logLevel: "error",
+    configFile: false, cacheDir: process.env.SHIFU_TEST_VITE_CACHE_DIR, server: { host: "127.0.0.1", port: 0, hmr: false }, logLevel: "error",
     plugins: [{
       name: "sidebar-resize-unused-crypto",
       resolveId(id) { if (id.endsWith("/crypto/pkg/shifu_channel.js")) return unusedCrypto; },

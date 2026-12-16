@@ -25,9 +25,5 @@ else
 fi
 # The build writes through whatever is at its output paths: a link there, symbolic or hard, could be a file of
 # someone else's.
-pkg=$root/remote/crypto/pkg
-if [ -L "$pkg" ] || { [ -d "$pkg" ] && [ -n "$(find "$pkg" \( -type l -o \( -type f -links +1 \) \) -print | head -n 1)" ]; }; then
-  echo "remote-crypto.sh: $pkg is or holds a link (symbolic, or a file with other names); not building through it (nothing was changed)" >&2
-  exit 1
-fi
+"$root/scripts/dev/check-links.sh" remote/crypto/pkg target/remote-tools
 bash "$root/scripts/build-remote-crypto.sh"

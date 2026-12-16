@@ -90,6 +90,14 @@ One command runs everything a pull request is checked with, each step through `s
 scripts/dev/check-all.sh            # add --no-browser to skip the browser tests, --jobs N to change their cap
 ```
 
+Before anything else, `scripts/dev/check-links.sh` refuses to start if a folder that these tools write in the
+repository is a link, or holds a symbolic link or a file with other names:
+- `app/node_modules/.vite`, `.vite-temp` and `.vitest-cache`
+- `app/dist` and `app/src-tauri/gen`
+- `remote/crypto/pkg` and `target/remote-tools`
+
+The runs also keep Vite's and Vitest's caches in the temporary HOME rather than in `app/node_modules`. Plain `npm test` still uses those caches.
+
 It runs, and stops at the first failure (`npm ci` runs only where `node_modules` is missing altogether):
 
 1. `scripts/dev/clippy.sh --app`: clippy on the CLI crate and the app's crate, with the Rust release pinned in that

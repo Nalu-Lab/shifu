@@ -62,13 +62,12 @@ install_packages() { # <folder> <package that must be there> [npm ci options...]
 }
 install_packages "$root/web" playwright-core --ignore-scripts
 install_packages "$root/app" vitest
-# Vite keeps its dependency cache in app/node_modules/.vite and empties parts of it when they are stale: if that
-# folder is a link, or holds one, the emptying could reach files of someone else's.
-vite_cache=$root/app/node_modules/.vite
-if [ -L "$vite_cache" ] || { [ -d "$vite_cache" ] && [ -n "$(find "$vite_cache" -type l -print | head -n 1)" ]; }; then
-  echo "$vite_cache is or holds a symbolic link; not running Vite over it (nothing was changed)" >&2
-  exit 1
-fi
+# Nothing starts while a folder these tools write in the repository is or holds a link (scripts/dev/check-links.sh).
+"$root/scripts/dev/check-links.sh"
+# Every cache goes to the isolated HOME, not to app/node_modules: the test servers' Vite cache (the fixtures read
+# SHIFU_TEST_VITE_CACHE_DIR; unset, as in CI, Vite keeps its default) and Vitest's own (see the vitest flags below).
+SHIFU_TEST_VITE_CACHE_DIR=$HOME/vite-cache
+export SHIFU_TEST_VITE_CACHE_DIR
 # Playwright looks for its browsers under the real home (isolated-test.sh keeps PLAYWRIGHT_BROWSERS_PATH pointing
 # there); a missing one is downloaded once, headless only. That cache is shared with every other project on the Mac:
 # PLAYWRIGHT_SKIP_BROWSER_GC keeps the install from deleting the browsers it does not know.
@@ -137,7 +136,7 @@ status=0
 echo "== web/test (at most $jobs files at a time)"
 (cd "$root/web" && env -u SHIFU_UI_LANG node --test --test-concurrency="$jobs" test/*.test.mjs) || status=1
 echo "== app/tests (one file at a time)"
-(cd "$root/app" && npx --no-install vitest run --no-file-parallelism --retry=1 tests/) || status=1
+(cd "$root/app" && npx --no-install vitest run --no-cache --no-fsModuleCache --configLoader native --no-file-parallelism --retry=1 tests/) || status=1
 restarts=$(grep -c "^$exited" "$log" || true)
 if [ "$restarts" -gt 0 ]; then
   echo "browser-tests.sh: the browser server stopped $restarts time(s) during the run and was started again" >&2
