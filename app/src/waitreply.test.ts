@@ -95,6 +95,12 @@ describe("one-tap answers (decision queue step 2)", () => {
     expect(readyToSend("No, ", "No, ")).toBe(false);
     expect(readyToSend("  No,  ", "No, ")).toBe(false);
     expect(readyToSend("No, the tests fail first", "No, ")).toBe(true);
+    for (const [start, bare] of [["No, ", "No"], ["Stop, ", "Stop"], ["不，", "不"], ["停下，", "停下"]]) {
+      expect(readyToSend(bare, start)).toBe(false); // the comma deleted is no reason
+      expect(readyToSend(`${bare}!?`, start)).toBe(false);
+      expect(readyToSend(`${start}x`, start)).toBe(true);
+    }
+    expect(readyToSend("不，测试先失败了", "不，")).toBe(true);
     expect(readyToSend("Stop, \nnow", "Stop, ")).toBe(false);
   });
 

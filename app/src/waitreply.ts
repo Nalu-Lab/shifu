@@ -31,9 +31,13 @@ export const QUICK = () => [
   { label: tr("停下…", "Stop…"), prefill: tr("停下，", "Stop, ") },
 ] as { label: string; send?: string; prefill?: string }[];
 
-/** A prefilled refusal is sent only with something added to its start. */
+/** A prefilled refusal is sent only with a reason: a letter or digit beyond its first word ("No", "Stop"). */
 export function readyToSend(text: string, prefill?: string): boolean {
-  return validReply(text) && (!prefill || text.trim() !== prefill.trim());
+  if (!validReply(text)) return false;
+  if (!prefill) return true;
+  const word = prefill.trim().replace(/[\p{P}\s]+$/u, "");
+  const rest = text.trim().startsWith(word) ? text.trim().slice(word.length) : text.trim();
+  return /[\p{L}\p{N}]/u.test(rest);
 }
 
 const changed = () => tr("等待内容已变化，没有发送", "The wait changed. Nothing was sent.");
