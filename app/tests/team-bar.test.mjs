@@ -1634,18 +1634,22 @@ scene("a task awaiting the master's sign-off is listed read-only: Open shows the
 // oldest. The fixtures' waits began in 1970, so both are over a day old at the fixed clock (10:00, a start after 09:00).
 const nudgeSends = (page) => page.evaluate("(window.__calls.notify_send ?? []).filter((c) => c.agent === '@nudge')");
 const nudgeRemoves = (page) => page.evaluate("(window.__calls.notify_remove ?? []).filter((c) => c.agents.includes('@nudge'))");
-/** The first check comes a minute after start. */
-const aMinuteOn = (page) => page.clock.fastForward(61_000);
-const nudged = (day) => {
+/** The first check comes a minute after start: the clock is moved on a minute at a time until it has run (the page
+ *  may still be setting up when it is first moved). */
+const aMinuteOn = (page) => expect.poll(async () => {
+  await page.clock.fastForward(61_000);
+  return page.evaluate("(window.__calls.nudge_claim ?? []).length");
+}).toBeGreaterThan(0);
+const nudged = (day, current = "t-solo") => {
   const sample = twoFinished();
   sample.clock = new Date(2026, 11, 16, 10, 0).getTime();
   sample.nudgeHome = { day };
-  sample.file.current = "t-solo";
+  sample.file.current = current;
   return sample;
 };
 
 scene("the daily nudge: a start after 09:00 sends the day's summary, and its click opens the oldest wait listed then", async (open) => {
-  const page = await open(nudged(""));
+  const page = await open(nudged("", "t-release"));
   expect(await nudgeSends(page)).toEqual([]);
   await aMinuteOn(page);
   await expect.poll(() => nudgeSends(page)).toEqual([{ agent: "@nudge", title: "Waiting for you · Dec 16", body: "2 waits over a day old" }]);
@@ -1654,6 +1658,7 @@ scene("the daily nudge: a start after 09:00 sends the day's summary, and its cli
   await emitAgents(page, leaves("codex-r"));
   await expect.poll(() => listed(page)).toEqual(["Login bug"]);
   expect(await nudgeRemoves(page)).toEqual([]);
+  expect(await page.evaluate(`import("/src/store.ts").then((m) => m.getCurrentId())`)).toBe("t-release");
   await page.evaluate(`import("/node_modules/@tauri-apps/api/event.js").then(({ emit }) => emit("notify-jump", { agent: "@nudge" }))`);
   await expect.poll(() => page.evaluate(`import("/src/store.ts").then((m) => [m.getCurrentId(), m.getActiveAgent()])`)).toEqual(["t-solo", "claude-s"]);
   expect(await nudgeSends(page)).toHaveLength(1);
