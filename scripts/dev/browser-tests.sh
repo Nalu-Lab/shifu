@@ -43,8 +43,9 @@ esac
 [ -d "$root/web/node_modules/playwright-core" ] || (cd "$root/web" && npm ci --ignore-scripts --no-audit --no-fund)
 [ -d "$root/app/node_modules/vitest" ] || (cd "$root/app" && npm ci --no-audit --no-fund)
 # Playwright looks for its browsers under the real home (isolated-test.sh keeps PLAYWRIGHT_BROWSERS_PATH pointing
-# there); a missing one is downloaded once, headless only.
-(cd "$root/web" && npx --no-install playwright-core install chromium-headless-shell > /dev/null)
+# there); a missing one is downloaded once, headless only. That cache is shared with every other project on the Mac:
+# PLAYWRIGHT_SKIP_BROWSER_GC keeps the install from deleting the browsers it does not know.
+(cd "$root/web" && PLAYWRIGHT_SKIP_BROWSER_GC=1 npx --no-install playwright-core install chromium-headless-shell > /dev/null)
 
 connector=$root/web/test/ci-connector.cjs
 log=$(mktemp "$HOME/browser-server.XXXXXX")

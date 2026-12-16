@@ -49,7 +49,8 @@ class RemoteCrypto(unittest.TestCase):
             "set -e\n"
             'root=$(cd "$(dirname "$0")/.." && pwd)\n'
             'mkdir -p "$root/remote/crypto/pkg"\n'
-            'touch "$root/remote/crypto/pkg/shifu_channel.js" "$root/remote/crypto/pkg/shifu_channel_bg.wasm"\n'
+            'touch "$root/remote/crypto/pkg/shifu_channel.js" "$root/remote/crypto/pkg/shifu_channel_bg.wasm" '
+            '"$root/remote/crypto/pkg/shifu_channel.d.ts"\n'
             'echo run >> "$root/builds"\n'
         )
         self.age(crypto / "src" / "lib.rs", crypto / "Cargo.toml", crypto / "Cargo.lock",
@@ -83,10 +84,12 @@ class RemoteCrypto(unittest.TestCase):
         os.utime(self.tmp / "remote" / "crypto" / "src" / "lib.rs", (old, old))
         self.assertEqual(self.run_script(), 2)
 
-    def test_builds_when_one_of_the_two_files_is_gone(self):
+    def test_builds_when_one_of_the_files_is_gone(self):
         self.assertEqual(self.run_script(), 1)
         (self.tmp / "remote" / "crypto" / "pkg" / "shifu_channel.js").unlink()
         self.assertEqual(self.run_script(), 2)
+        (self.tmp / "remote" / "crypto" / "pkg" / "shifu_channel.d.ts").unlink()
+        self.assertEqual(self.run_script(), 3)
 
 
 class Entrypoints(unittest.TestCase):
@@ -110,15 +113,25 @@ class BrowserRunner(unittest.TestCase):
             self.assertEqual(self.run_runner(*bad).returncode, 2, bad)
 
     def test_it_runs_itself_through_isolated_test_whatever_it_is_given(self):
-        # A HOME that only looks like the isolated one, and the old --isolated flag, are not trusted: the arguments
-        # still reach the copy started by isolated-test.sh, which refuses the bad count. Nothing is written to the
-        # HOME given here.
+        # A copy of the runner beside a stand-in isolated-test.sh that only records that it ran, and with what. A HOME
+        # that only looks like the isolated one (SHIFU_HOME not beside it), and the old --isolated flag, are not
+        # trusted: the runner hands itself to the wrapper. Nothing is written to the HOME given here.
         scratch = Path(tempfile.mkdtemp(prefix="setup-browser-test."))
         self.addCleanup(shutil.rmtree, scratch)
+        (scratch / "scripts" / "dev").mkdir(parents=True)
+        runner = scratch / "scripts" / "dev" / "browser-tests.sh"
+        shutil.copy(DEV / "browser-tests.sh", runner)
+        record = scratch / "wrapper-ran"
+        wrapper = scratch / "scripts" / "dev" / "isolated-test.sh"
+        wrapper.write_text(f'#!/bin/sh\nprintf "%s\\n" "$@" > "{record}"\n')
+        for script in (runner, wrapper):
+            script.chmod(0o755)
         fake = scratch / "shifu-iso.fake" / "user"
         fake.mkdir(parents=True)
-        r = self.run_runner("--isolated", home=str(fake), tmux="/tmp/shifu-tmux.fake")
-        self.assertEqual(r.returncode, 2)
+        env = dict(os.environ, HOME=str(fake), TMUX_TMPDIR="/tmp/shifu-tmux.fake", SHIFU_HOME=str(scratch / "elsewhere"))
+        r = subprocess.run([str(runner), "--isolated", "--jobs", "3"], capture_output=True, text=True, env=env)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(record.read_text().splitlines(), [str(runner), "--isolated", "--jobs", "3"])
         self.assertEqual(list(fake.iterdir()), [])
 
 
