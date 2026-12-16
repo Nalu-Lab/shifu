@@ -1,2 +1,0 @@
-- 可以在侧栏「在等你」里直接给 Claude 和 Codex 的普通对话输入简短回复。问题或会话变化时会停止发送，重复提交同一条回复不会再发一次。权限请求和选项题仍需打开对话处理。
-- Type a short reply to Claude or Codex in Waiting for you. Shifu stops if the turn or conversation changes and avoids sending the same reply twice. Open the conversation for permissions and multiple-choice questions.
