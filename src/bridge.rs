@@ -700,6 +700,11 @@ pub(crate) struct Ask {
     /// only the turn that asked has ended since.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) turns: Option<u64>,
+    /// How many turns of that session had started when it asked (`inbox::turns_started`): with `turns`, tells the
+    /// turn that asked from a later one even when the asking turn never reported its end (#459). Absent in records
+    /// written before it was kept.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) started: Option<u64>,
     /// When it was asked (Unix seconds); 0 in records written before it was kept.
     #[serde(default)]
     pub(crate) at: u64,
@@ -775,7 +780,7 @@ pub fn cmd_ask(args: &[String]) -> Res<()> {
     waiting.lock().map_err(|e| e.to_string())?;
     let ask = Ask { id: id.clone(), asker, asker_title: asker_title.clone(), target: Some(row.name.clone()), target_title: row.title.clone(),
         question: question.chars().take(80).collect(), pid: std::process::id(), you: false, options: Vec::new(),
-        session: None, turns: None, at: now_secs() };
+        session: None, turns: None, started: None, at: now_secs() };
     crate::app_session::write_atomic(&record, &serde_json::to_string(&ask).map_err(|e| e.to_string())?)?;
     let text = question_text(&asker_title, &id, &question);
     if let Some(pane) = direct {

@@ -388,7 +388,7 @@ fn codex_running() -> Agent {
 /// first, the turn is counted after.
 fn stop_hook(home: &Path, a: &Agent, payload: &str) -> Agent {
     let mut input = crate::hook::parse_input(payload);
-    input.asked_you = asked_this_turn(home, &a.name, input.session_id.as_deref());
+    input.asked_you = asked_this_turn(home, &a.name, input.session_id.as_deref()).filter(|_| a.status == Status::Running);
     let next = crate::hook::apply_event(a, "Stop", &input, now_secs());
     store(home, &next);
     inbox::turn_ended(home, &next).unwrap();
@@ -453,6 +453,7 @@ fn only_the_turn_that_asked_and_an_open_question_give_a_silent_stop_its_wait() {
     let mut next_turn = crate::hook::apply_event(&ended, "UserPromptSubmit", &crate::hook::parse_input("{}"), now_secs());
     next_turn.status = Status::Running;
     store(&home, &next_turn);
+    inbox::turn_started(&home, &next_turn).unwrap();
     assert_eq!(asked_this_turn(&home, "demo", Some(CODEX_SESSION)), None);
     let silent = CODEX_STOP_AFTER_ASK.replace("01a27fa7-b31c", "01a27fa8-0000");
     let later = stop_hook(&home, &next_turn, &silent);
@@ -460,6 +461,34 @@ fn only_the_turn_that_asked_and_an_open_question_give_a_silent_stop_its_wait() {
     assert!(!inbox::active_reply(&later, &later.wait.current.clone().unwrap().id));
     assert!(answer(&home, &id, "blue", &later, false, codex_log(&home), no_wake).is_err());
     assert!(!answered(&home, &home.join("asks"), &id));
+    std::fs::remove_dir_all(&home).unwrap();
+
+    // The asking turn never reported its end (the session ended, then was resumed) and the person started another
+    // turn: that turn's silent Stop does not get the old question, and the reply path still refuses.
+    let home = fresh_home("codex-silent-resumed");
+    let a = codex_running();
+    store(&home, &a);
+    inbox::turn_started(&home, &a).unwrap();
+    let id = record(&home, &a, "Demo", vec![], "Which color?").unwrap();
+    assert_eq!(asked_this_turn(&home, "demo", Some(CODEX_SESSION)).as_deref(), Some("Which color?"));
+    inbox::turn_started(&home, &a).unwrap();
+    assert_eq!(asked_this_turn(&home, "demo", Some(CODEX_SESSION)), None);
+    let later = stop_hook(&home, &a, CODEX_STOP_AFTER_ASK);
+    assert_eq!(later.waiting_for, None);
+    assert!(!inbox::active_reply(&later, &later.wait.current.clone().unwrap().id));
+    assert!(answer(&home, &id, "blue", &later, false, codex_log(&home), no_wake).is_err());
+    std::fs::remove_dir_all(&home).unwrap();
+
+    // A question recorded before turn starts were counted is never taken for the ending turn's.
+    let home = fresh_home("codex-silent-old-record");
+    let a = codex_running();
+    store(&home, &a);
+    let id = record(&home, &a, "Demo", vec![], "Which color?").unwrap();
+    let path = home.join(format!("asks/{id}.json"));
+    let mut old: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    old.as_object_mut().unwrap().remove("started");
+    std::fs::write(&path, old.to_string()).unwrap();
+    assert_eq!(asked_this_turn(&home, "demo", Some(CODEX_SESSION)), None);
     std::fs::remove_dir_all(&home).unwrap();
 
     // A question already answered is not waited on again.

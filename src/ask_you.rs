@@ -119,7 +119,8 @@ pub(crate) fn record(home: &Path, asker: &Agent, asker_title: &str, options: Vec
     let ask = Ask {
         id: id.clone(), asker: Some(asker.name.clone()), asker_title: asker_title.to_string(), target: None,
         target_title: crate::lang::tr("你", "you").into(), question: question.to_string(), pid: std::process::id(),
-        you: true, options, turns: inbox::turns_ended(home, &asker.name, session.as_deref()), session, at: now_secs(),
+        you: true, options, turns: inbox::turns_ended(home, &asker.name, session.as_deref()),
+        started: inbox::turns_started(home, &asker.name, session.as_deref()), session, at: now_secs(),
     };
     crate::app_session::write_atomic(&dir.join(format!("{id}.json")), &serde_json::to_string(&ask).map_err(|e| e.to_string())?)?;
     Ok(id)
@@ -177,15 +178,18 @@ pub(crate) fn open_asks(home: &Path) -> Vec<Ask> {
 }
 
 /// The question `name` asked the person in the turn of `session` that is ending now (no turn of that session has
-/// ended since it asked), still unanswered; the newest when there are several. Read by the Stop hook before it counts
+/// started or ended since it asked), still unanswered; the newest when there are several. Read by the Stop hook before it counts
 /// the turn: when the turn ends on the question with no closing message, as Codex's often do (its Stop then sends
 /// `last_assistant_message: null`), this is what the turn waits on, so the wait has what the reply path checks
-/// (`inbox::active_reply`) (#459). A later turn, another session or an answered question gives nothing.
+/// (`inbox::active_reply`) (#459). A later turn, another session, an answered question, or a question recorded
+/// before turn starts were counted gives nothing.
 pub(crate) fn asked_this_turn(home: &Path, name: &str, session: Option<&str>) -> Option<String> {
     let session = session.filter(|s| !s.is_empty())?;
-    let now = inbox::turns_ended(home, name, Some(session))?;
+    let ended = inbox::turns_ended(home, name, Some(session))?;
+    let started = inbox::turns_started(home, name, Some(session))?;
     open_asks(home).into_iter()
-        .filter(|a| a.asker.as_deref() == Some(name) && a.session.as_deref() == Some(session) && a.turns == Some(now))
+        .filter(|a| a.asker.as_deref() == Some(name) && a.session.as_deref() == Some(session)
+            && a.turns == Some(ended) && a.started == Some(started))
         .max_by_key(|a| (a.at, a.id.clone()))
         // Shown as `shifu status` shows the question (`status_lines`): a record from before questions were checked
         // may hold characters a terminal acts on.
