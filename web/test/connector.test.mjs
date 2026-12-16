@@ -26,7 +26,11 @@ test('a port that is not one is refused', () => {
     { env: { ...process.env, SHIFU_TEST_BROWSER_PORT: 'nine' }, stdio: 'pipe' }));
 });
 
-test('a refused connection is tried again until the server is there', async () => {
+// This one starts a real headless browser, so like the other browser tests it runs only with a connector set up.
+const browserTest = { skip: !process.env.SHIFU_TEST_CONNECTOR && 'needs SHIFU_TEST_CONNECTOR (a headless browser)', timeout: 30000 };
+const exited = child => new Promise(resolve => child.on('exit', code => resolve(code)));
+
+test('a refused connection is tried again until the server is there', browserTest, async () => {
   const { createServer } = await import('node:net');
   const probe = createServer();
   await new Promise(resolve => probe.listen(0, '127.0.0.1', resolve));
@@ -37,17 +41,19 @@ test('a refused connection is tried again until the server is there', async () =
   const env = { ...process.env, SHIFU_TEST_BROWSER_PORT: String(port) };
   const client = spawn(process.execPath, ['-e', `require(${JSON.stringify(connector)}).connect().then(b => b.close()).then(() => console.log('connected'), e => { console.error(e.message); process.exit(1); })`],
     { env, stdio: ['ignore', 'pipe', 'pipe'] });
+  const clientExit = exited(client);
   let out = '';
   client.stdout.on('data', d => { out += d; });
   client.stderr.on('data', d => { out += d; });
   await new Promise(resolve => setTimeout(resolve, 2000));
   const server = spawn(process.execPath, [connector, 'serve'], { env, stdio: 'ignore' });
+  const serverExit = exited(server);
   try {
-    const code = await new Promise(resolve => client.on('exit', resolve));
+    const code = await clientExit;
     assert.equal(code, 0, out);
     assert.match(out, /connected/);
   } finally {
     server.kill();
-    await new Promise(resolve => server.on('exit', resolve));
+    await serverExit;
   }
 });
