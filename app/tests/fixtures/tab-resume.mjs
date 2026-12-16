@@ -327,9 +327,10 @@ scene("the menu and the close button of an exited conversation's tab ask for no 
   await page.locator(".ctx-menu").waitFor({ timeout: 5000 });
   await page.keyboard.press("Escape");
   await page.locator(".ctx-menu").waitFor({ state: "detached", timeout: 5000 });
-  // The × collapses the tab at once (#424), with no menu.
+  // Closing only the tab keeps the exited conversation available.
   await tab(page, "Gone work").hover();
   await tab(page, "Gone work").locator(".dv-default-tab-action").click({ force: true });
+  await page.getByRole("menuitem", { name: /Close Tab Only/ }).click();
   await expect.poll(() => tab(page, "Gone work").count(), { timeout: 5000 }).toBe(0);
   expect(await page.locator(".ctx-menu").count()).toBe(0);
   await settle(page);
@@ -447,13 +448,14 @@ scene("a middle click or a Control-click on an exited conversation's tab or its 
     el.dispatchEvent(new MouseEvent("click", { bubbles: true, cancelable: true, button: 1 }));
     el.dispatchEvent(new MouseEvent("click", { bubbles: true, cancelable: true, button: 0, ctrlKey: true }));
   });
-  // On its × neither collapses the tab (#424): a Control-click there is a right-click attempt.
+  // Neither modified click opens the close menu.
   await tab(page, "Gone work").locator(".dv-default-tab-action").evaluate((el) => {
     el.dispatchEvent(new MouseEvent("click", { bubbles: true, cancelable: true, button: 1 }));
     el.dispatchEvent(new MouseEvent("click", { bubbles: true, cancelable: true, button: 0, ctrlKey: true }));
   });
   await settle(page);
   expect(await tab(page, "Gone work").count()).toBe(1);
+  expect(await page.locator(".ctx-menu").count()).toBe(0);
   expect(await page.locator(".undo-notices > .undo-close").isVisible()).toBe(false);
   expect(await resumes(page)).toEqual([]);
   // A plain click on the same spot still does.

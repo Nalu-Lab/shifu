@@ -55,14 +55,25 @@ function leadItem(name: string, makeLead: (() => void) | undefined): MenuItem[] 
   return [{ label: tr("设为组长", "Make Lead"), hint: tr("其他对话向它汇报；能收消息的 Claude、Codex 对话会收到通知", "The others report to it; Claude and Codex conversations that can take a message are told"), run: makeLead! }];
 }
 
+/** Ending or restarting would interrupt an open turn, including one waiting for a tool answer. */
+function working(agent: AgentView): boolean {
+  return agent.status === "running" || agent.status === "needs_approval"
+    || (agent.status === "needs_reply" && agent.turn_done === false) || (agent.pending_questions?.length ?? 0) > 0;
+}
+
 /** A working agent takes two clicks to end; putting a panel away never ends it. */
 function endItems(agent: AgentView, putAway: (() => void) | undefined, end: () => void): MenuItem[] {
   const who = specOf(agent.kind)?.name ?? tr("它", "it");
-  const working = agent.status === "running" || agent.status === "needs_approval";
-  const endIt: MenuItem = working
-    ? { label: tr(`结束 ${who}`, `End ${who}`), hint: tr("它还在干活", "Still working"), confirmLabel: tr("确认结束", "Confirm End"), confirmHint: ENDS(), danger: true, run: end }
-    : { label: tr(`结束 ${who}`, `End ${who}`), hint: ENDS(), danger: true, run: end };
-  return putAway ? [putAwayItem(putAway), endIt] : [endIt];
+  const endIt: MenuItem = {
+    label: tr(`结束 ${who}`, `End ${who}`),
+    hint: working(agent) ? tr("还在工作，确认后将结束并移除", "Still working. Confirm to end and remove.") : ENDS(),
+    confirmNow: () => working(findAgent(agent.name) ?? agent),
+    confirmLabel: tr("确认结束", "Confirm End"),
+    confirmHint: ENDS(),
+    danger: true,
+    run: end,
+  };
+  return putAway ? [putAwayItem(putAway, agent.exited), endIt] : [endIt];
 }
 
 /** Restart: ends the agent's process and starts it again on the same conversation, so it runs what an update
@@ -73,10 +84,6 @@ export function restartItem(agent: AgentView | undefined): MenuItem[] {
   const name = agent.name;
   let confirmed = false;
   const hint = tr("结束进程后接回同一个对话；输入框里没发出的字会丢失", "Brings back the same conversation; unsent text in its input box is lost");
-  // Working, or in a turn that is not over: an open question (Claude's waits without a finished turn on record,
-  // Codex lists its open question tools), which a restart would cut off.
-  const working = (a: AgentView | undefined) => a?.status === "running" || a?.status === "needs_approval"
-    || (a?.status === "needs_reply" && a.turn_done === false) || (a?.pending_questions?.length ?? 0) > 0;
   return [{
     label: tr("重启", "Restart"),
     hint: working(agent) ? tr("它还在干活", "Still working") : hint,
@@ -98,7 +105,8 @@ export function readFolderItems(agent: AgentView | undefined): MenuItem[] {
   ];
 }
 
-function putAwayItem(run: () => void): MenuItem {
+function putAwayItem(run: () => void, exited = false): MenuItem {
+  if (exited) return { label: tr("只关闭标签页", "Close Tab Only"), hint: tr("保留任务中的对话", "Keep the conversation in its task"), run };
   return { label: tr("收起，继续运行", "Collapse, Keep Running"), hint: tr("会话留在原任务中，可以撤销收起", "The conversation stays in its task; you can undo"), run };
 }
 
@@ -114,9 +122,7 @@ export function agentMenuItems(name: string, hooks: AgentMenuHooks): MenuItem[] 
   return items;
 }
 
-/** The × collapses the tab at once: the conversation keeps running and the Undo card brings the tab back (#424).
- *  Ending it is on the right-click menu (End), as on its sidebar row. Cmd+W only drops the panel.
- *  Right-click or double-click renames it; the name is kept on the agent, so the sidebar shows it too. */
+/** The × offers the same two actions as the context menu. Cmd+W only hides the tab. */
 export class AgentTab implements ITabRenderer {
   readonly element = document.createElement("div");
   private readonly dot = document.createElement("span");
@@ -138,8 +144,9 @@ export class AgentTab implements ITabRenderer {
     close.className = "dv-default-tab-action";
     close.setAttribute("role", "button");
     close.setAttribute("tabindex", "-1");
-    close.setAttribute("aria-label", tr("收起（继续运行）", "Collapse (keeps running)"));
-    close.setAttribute("title", tr("收起（继续运行）", "Collapse (keeps running)"));
+    close.setAttribute("aria-haspopup", "menu");
+    close.setAttribute("aria-label", tr("关闭对话…", "Close Conversation…"));
+    close.setAttribute("title", tr("关闭对话…", "Close Conversation…"));
     close.append(createCloseButton());
     this.element.append(this.dot, this.title, close);
   }
@@ -152,15 +159,16 @@ export class AgentTab implements ITabRenderer {
     close.addEventListener("pointerdown", (e) => e.preventDefault());
     const end = () => this.endAgent(name);
     const putAway = () => this.closePanel(name);
-    // Collapse, as "Collapse, Keep Running" does: the tab goes into the Undo history (`closeTab`), the conversation
-    // is not ended. Only on a plain primary click: a Control-click is the Mac's right click, and WebKit may deliver
-    // it, or another button, as a click (as the workspace's own tab click checks).
+    // WebKit may also deliver a Control-click (the Mac's right click) as a click.
     close.addEventListener("click", (event) => {
       const e = event as MouseEvent;
       e.preventDefault();
       if (e.button !== 0 || e.ctrlKey) return;
-      putAway();
+      const agent = findAgent(name);
+      if (!agent) return putAway();
+      showMenu(e.clientX, e.clientY, endItems(agent, putAway, end));
     });
+    close.addEventListener("dblclick", (e) => e.stopPropagation());
     this.element.addEventListener("dblclick", () => this.startEdit(name));
     this.element.addEventListener("contextmenu", (e) => {
       e.preventDefault();
