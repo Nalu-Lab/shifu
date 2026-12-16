@@ -952,13 +952,14 @@ scene("No and Stop open the Reply box with their start filled in, and send only 
   expect((await replyCalls(page))[0]).toMatchObject({ waitId: "wait-A", text: "Stop, the release notes are wrong" });
 });
 
-scene("no one-tap answers for Antigravity, approvals, question tools, interrupted turns or waits without an id", async (open) => {
+scene("no one-tap answers for Antigravity, approvals, question tools, interrupted turns, shifu ask --you questions or waits without an id", async (open) => {
   for (const overrides of [
     { kind: "antigravity", turn_done: true },
     { status: "needs_approval", wait_kind: "approval", turn_done: true },
     { wait_kind: "question_tool", pending_questions: ["Which option?"], pending_question_ids: ["tool-1"], turn_done: true },
     { turn_done: false },
     { wait_kind: undefined, wait_id: undefined, turn_done: true },
+    { turn_done: true, ask: { id: "ask-1", question: "Merge it?", options: ["Yes", "No"] } },
   ]) {
     const page = await open(guardedState(overrides));
     await chip(page, "Review release PR").waitFor();

@@ -17,9 +17,10 @@ export function replyIdentity(agent: AgentView): string | null {
 }
 
 /** One-tap answers (decision queue step 2, Eddie 2026-12-16): only on a turn that finished, never on an interrupted
- *  one (`turn_done` false), and only where the typed Reply is offered. */
+ *  one (`turn_done` false), and only where the typed Reply is offered. A turn that ended on a `shifu ask --you`
+ *  question gets none: a "Yes" sent as a new prompt would not answer that question (its options are step 4). */
 export function quickReplies(agent: AgentView): boolean {
-  return !!replyIdentity(agent) && agent.turn_done === true;
+  return !!replyIdentity(agent) && agent.turn_done === true && !agent.ask;
 }
 
 /** What each answer button does: the first two send their text at once; "No" and "Stop" open the Reply box with

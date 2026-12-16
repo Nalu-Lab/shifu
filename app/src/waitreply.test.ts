@@ -74,6 +74,7 @@ describe("one-tap answers (decision queue step 2)", () => {
     for (const kind of ["claude", "codex"]) {
       for (const wait_kind of ["turn_question", "turn_done"] as const) {
         expect(quickReplies({ ...finished, kind, wait_kind })).toBe(true);
+        expect(quickReplies({ ...finished, kind, wait_kind, ask: null })).toBe(true);
       }
     }
     for (const extra of [
@@ -82,6 +83,7 @@ describe("one-tap answers (decision queue step 2)", () => {
       { status: "needs_approval", wait_kind: "approval" }, { wait_kind: "question_tool" },
       { pending_questions: ["Which one?"] }, { wait_id: undefined }, { wait_kind: undefined },
       { session_id: null }, { pane_id: undefined }, { exited: true }, { asleep: true },
+      { ask: { id: "ask-1", question: "Merge it?", options: ["Yes", "No"] } }, // `shifu ask --you`: step 4's buttons
     ] as Partial<AgentView>[]) {
       expect(quickReplies({ ...finished, ...extra })).toBe(false);
     }
