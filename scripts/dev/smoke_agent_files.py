@@ -2,10 +2,11 @@
 """What the agents of one run of scripts/dev/smoke-real-agents.sh wrote under the person's ~/.claude, ~/.claude.json
 and ~/.codex, and removing again what belongs to that run's own conversations.
 
-Usage: smoke_agent_files.py <home> <stamp file> <run folder> <log folder> <shifu home>
+Usage: smoke_agent_files.py <home> <stamp file> <run folder> <log folder>
 
 - <stamp file> was created when the run began. <run folder> is the run's own temporary folder (its name is unique);
-  every project folder of the run is inside it, and <shifu home> is <run folder>/home.
+  every project folder of the run is inside it, and its Shifu home is <run folder>/home (taken from there, never
+  given separately, and not used if any part of it is a link).
 
 Listed in <log folder>/home-files-touched.txt (and in the run's summary): the files under <home>/.claude and
 <home>/.codex, and <home>/.claude.json, changed since the run began that belong to the run's conversations or are shared
@@ -21,9 +22,10 @@ to one of the run's own conversations, proven by Shifu's records or the agent's 
   only if nothing else is left in it;
 - a Codex transcript (rollout-<time>-<id>.jsonl) or a file of the exact name an agent gives one conversation's file
   in its own folders (`OWN`), for a conversation of the run. A conversation is the run's when Shifu recorded its
-  session id in <shifu home>, or, for a Codex never prompted (no id in Shifu yet), when its shell snapshot exports this
+  session id in the run's Shifu home, or, for a Codex never prompted (no id in Shifu yet), when its shell snapshot exports this
   run's SHIFU_HOME and no transcript of that thread says it ran outside the run folder. Having run in a folder inside
-  the run folder is not enough by itself.
+  the run folder is not enough by itself, and a Codex transcript that does not say it ran inside the run folder
+  outweighs any other evidence.
 Nothing is removed through a link, nor when ~/.claude or ~/.codex is a link, nor where the file system does not say
 when a file was created. A shared file (a history or index others append to, a backup, ~/.claude.json) is never
 edited: rewriting it while others write could lose their lines. What could not be removed is listed in
@@ -125,11 +127,19 @@ def claude_slug(path):
     return re.sub(r"[^A-Za-z0-9]", "-", path)
 
 
-def shifu_sessions(shifu_home):
+def shifu_sessions(run):
+    """The session ids in Shifu's records of the run: <run folder>/home/agents, and only if no part of that is a link
+    (records linked in from another Shifu home would name other people's conversations)."""
+    agents = os.path.join(run, "home", "agents")
+    if not all(real_dir(p) for p in (run, os.path.join(run, "home"), agents)):
+        return set()
     ids = set()
-    for record in sorted(Path(shifu_home, "agents").glob("*.json")):
+    for name in sorted(os.listdir(agents)):
+        record = os.path.join(agents, name)
+        if not name.endswith(".json") or not regular(record):
+            continue
         try:
-            session = json.loads(read(str(record)) or b"{}").get("session_id")
+            session = json.loads(read(record) or b"{}").get("session_id")
         except ValueError:
             continue
         if isinstance(session, str) and UUID.fullmatch(session):
@@ -144,9 +154,9 @@ def walk_files(root, skip_dir=lambda d: False):
             yield os.path.join(dirpath, name)
 
 
-def run_conversations(home, run, shifu_home, since):
+def run_conversations(home, run, since):
     """The session ids of the run's own conversations (see the module's description)."""
-    ids = shifu_sessions(shifu_home)
+    ids = shifu_sessions(run)
     prefix = run.rstrip("/") + "/"
     inside = lambda cwd: isinstance(cwd, str) and (cwd + "/").startswith(prefix)
     # Every Codex transcript's folder, by thread: the transcript is the agent's own word on where it ran. A folder inside
@@ -177,10 +187,11 @@ def run_conversations(home, run, shifu_home, since):
             continue
         if exported.search(read(path)):
             ids.add(m.group(1))
-    return ids
+    # A Codex transcript that does not say it ran inside the run folder outweighs any other evidence.
+    return ids - {thread for thread, cwd in ran_in.items() if not inside(cwd)}
 
 
-def survey(home, stamp, run, shifu_home):
+def survey(home, stamp, run):
     """(run files, other mentions, removable): the files the run's agents changed, files of others that mention the run
     folder, and the files that belong to the run's conversations."""
     started = os.stat(stamp)
@@ -188,8 +199,7 @@ def survey(home, stamp, run, shifu_home):
     born_since = getattr(started, "st_birthtime", None)
     born_since = None if born_since is None else born_since - 1
     token = os.path.basename(run.rstrip("/"))
-    ids = run_conversations(home, run, shifu_home, since) if real_dir(os.path.join(home, ".codex")) \
-        else shifu_sessions(shifu_home)
+    ids = run_conversations(home, run, since) if real_dir(os.path.join(home, ".codex")) else shifu_sessions(run)
     marks = [token.encode()] + [i.encode() for i in ids]
     projects = os.path.join(home, ".claude/projects")
     mine = claude_slug(run.rstrip("/")) + "-"
@@ -293,11 +303,11 @@ def remove(paths):
 
 
 def main(argv):
-    if len(argv) != 6:
-        print("usage: smoke_agent_files.py <home> <stamp file> <run folder> <log folder> <shifu home>", file=sys.stderr)
+    if len(argv) != 5:
+        print("usage: smoke_agent_files.py <home> <stamp file> <run folder> <log folder>", file=sys.stderr)
         return 2
-    home, stamp, run, log, shifu_home = argv[1:]
-    touched, mentions, removable = survey(home, stamp, run, shifu_home)
+    home, stamp, run, log = argv[1:]
+    touched, mentions, removable = survey(home, stamp, run)
     removed, failed = remove(removable)
     Path(log, "home-files-touched.txt").write_text("".join(p + "\n" for p in touched))
     Path(log, "home-files-mentioning-run.txt").write_text("".join(p + "\n" for p in mentions))

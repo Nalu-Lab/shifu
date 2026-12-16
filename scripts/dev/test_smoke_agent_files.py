@@ -111,7 +111,7 @@ class SmokeAgentFiles(unittest.TestCase):
 
     def run_script(self, *args):
         argv = [sys.executable, str(SCRIPT), *args] if args else [
-            sys.executable, str(SCRIPT), str(self.home), str(self.stamp), str(self.run_folder), str(self.log), str(self.shifu)]
+            sys.executable, str(SCRIPT), str(self.home), str(self.stamp), str(self.run_folder), str(self.log)]
         return subprocess.run(argv, capture_output=True, text=True, timeout=60)
 
     def listed(self, name):
@@ -158,6 +158,29 @@ class SmokeAgentFiles(unittest.TestCase):
         # The other conversation's shell snapshot even exports this run's SHIFU_HOME; its transcript says it ran in
         # /Users/me/work, so nothing of it is the run's.
         self.other["snapshot"].write_text(f"export SHIFU_HOME={self.shifu}\n")
+        out = self.run_script()
+        self.assertEqual(out.returncode, 0, out.stderr)
+        for key, path in self.other.items():
+            self.assertTrue(path.exists(), key)
+
+    def test_records_linked_in_from_another_shifu_home_count_for_nothing(self):
+        # Another Shifu home whose record names a conversation that ran elsewhere, linked in as the run's records.
+        other_home = self.root / "other-shifu"
+        (other_home / "agents").mkdir(parents=True)
+        stranger = "5e1f0000-0000-4000-8000-000000000002"  # someone's Claude conversation of today
+        (other_home / "agents/x.json").write_text(json.dumps({"session_id": OTHER}))
+        (other_home / "agents/y.json").write_text(json.dumps({"session_id": stranger}))
+        theirs = self.write(f".claude/session-env/{stranger}/starter", "")
+        shutil.rmtree(self.shifu / "agents")
+        os.symlink(other_home / "agents", self.shifu / "agents")
+        out = self.run_script()
+        self.assertEqual(out.returncode, 0, out.stderr)
+        self.assertTrue(theirs.exists())
+        for key, path in self.other.items():
+            self.assertTrue(path.exists(), key)
+
+    def test_a_record_naming_a_codex_that_ran_elsewhere_is_not_believed(self):
+        (self.shifu / "agents/stray.json").write_text(json.dumps({"session_id": OTHER}))
         out = self.run_script()
         self.assertEqual(out.returncode, 0, out.stderr)
         for key, path in self.other.items():

@@ -52,6 +52,8 @@ case ",$only," in
   *,,*|*[!0-9,]*|*[06-9]*|*[0-9][0-9]*) echo "smoke-real-agents: --only takes scenario numbers 1 to 5, like 1,4" >&2; exit 2 ;;
 esac
 wants() { case ",$only," in *",$1,"*) return 0 ;; *) return 1 ;; esac; }
+# The person's home is where the agents' files are looked for and cleaned up afterwards.
+case ${HOME-} in /*) ;; *) echo "smoke-real-agents: HOME is not set to a folder" >&2; exit 2 ;; esac
 # The agents' own folders must be the default ones: the cleanup looks there, and so does Shifu for their transcripts.
 for v in CODEX_HOME CLAUDE_CONFIG_DIR; do
   eval "val=\${$v-}"
@@ -113,7 +115,7 @@ mkdir -p "$SHIFU_HOME"
 # run's lines: other conversations write them at the same moment, and rewriting them could lose theirs.
 clean_agent_files() {
   [ -f "$stamp" ] || return 0
-  python3 "$repo/scripts/dev/smoke_agent_files.py" "$HOME" "$stamp" "$t" "$log" "$SHIFU_HOME" || cleanup_failed=yes
+  python3 "$repo/scripts/dev/smoke_agent_files.py" "$HOME" "$stamp" "$t" "$log" || cleanup_failed=yes
 }
 
 tmux_bin() { cat "$SHIFU_HOME/tmux-bin" 2>/dev/null || command -v tmux; }
@@ -492,6 +494,8 @@ if wants 5; then
 fi
 
 # --- Summary ---------------------------------------------------------------------------------------------------------
+# From here on an interrupt waits: stopping the servers is not left half-done (see cleanup).
+trap '' INT TERM HUP
 finish
 {
   echo
@@ -502,10 +506,15 @@ finish
   echo "Prompts sent: $prompts (one line each)"
   printf '%s' "$results" | sort -n
   [ -f "$log/notes.txt" ] && cat "$log/notes.txt"
+  if [ $server_left = yes ]; then
+    echo "NOT CLEANED UP: a private tmux server did not stop, so its agents may still run; nothing under the home"
+    echo "folder was looked at or removed. See the message above for how to stop it."
+  else
   echo "Files under ~/.claude, ~/.claude.json and ~/.codex the agents changed for this run:"
   sed 's/^/  /' "$log/home-files-touched.txt"
   echo "Of those, removed again (made by this run alone):"
   sed 's/^/  /' "$log/home-files-removed.txt"
+  fi
   others=$(grep -c . "$log/home-files-mentioning-run.txt" 2>/dev/null)
   [ "${others:-0}" -gt 0 ] && echo "Files of other conversations that mention the run folder (left alone, local log only): $others"
   if [ $cleanup_failed = yes ]; then
@@ -513,4 +522,4 @@ finish
     sed 's/^/  /' "$log/home-files-not-removed.txt" 2>/dev/null
   fi
 } | tee "$log/summary.txt"
-[ "$total_fail" -eq 0 ] && [ $cleanup_failed = no ]
+[ "$total_fail" -eq 0 ] && [ $cleanup_failed = no ] && [ $server_left = no ]
