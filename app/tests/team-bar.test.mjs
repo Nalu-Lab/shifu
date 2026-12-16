@@ -893,3 +893,82 @@ scene("an inline reply editor keeps its conversation on screen until cancelled o
   await emitAgents(page, `(a) => a.name === "codex-r" ? { ...a, wait_id: "wait-B" } : a`);
   await expect.poll(names).not.toContain("codex-r");
 });
+
+// Decision queue step 2 (Eddie, 2026-12-16): one tap for "Yes, go ahead" and "Continue" on a finished turn; "No" and
+// "Stop" open the Reply box so a refusal carries a reason.
+const quickShown = (page) => page.locator(".wait-reply-quick button:visible").count();
+
+scene("one tap sends Yes or Continue at once to the wait the row shows", async (open) => {
+  const page = await open(guardedState({ turn_done: true }));
+  const row = waitRow(page, "Review release PR");
+  await expect.poll(() => quickShown(page)).toBe(4);
+  await shot(page, "one-tap-row");
+  await row.getByRole("button", { name: "Continue", exact: true }).click();
+  await expect.poll(() => replyCalls(page)).toHaveLength(1);
+  expect((await replyCalls(page))[0]).toMatchObject({ name: "codex-r", sessionId: "session-A", paneId: "%2", waitId: "wait-A", text: "Continue" });
+  await expect.poll(() => row.locator(".wait-reply-status").textContent()).toMatch(/queued|sending/i);
+  // Taken: the other answers wait for the outcome, so a second tap cannot answer the same wait twice.
+  expect(await row.getByRole("button", { name: "Yes, go ahead", exact: true }).isDisabled()).toBe(true);
+  await row.getByRole("button", { name: "Yes, go ahead", exact: true }).click({ force: true });
+  expect(await replyCalls(page)).toHaveLength(1);
+});
+
+scene("a tap whose wait changed only by its id sends nothing, and the row says so", async (open) => {
+  const page = await open(guardedState({ turn_done: true }));
+  const row = waitRow(page, "Review release PR");
+  await expect.poll(() => quickShown(page)).toBe(4);
+  // The backend already has the next wait (same session, pane, timestamp and text); the window has not heard yet.
+  await page.evaluate(`window.__state.agents = window.__state.agents.map((a) => a.name === "codex-r" ? { ...a, wait_id: "wait-B" } : a)`);
+  await row.getByRole("button", { name: "Yes, go ahead", exact: true }).click();
+  await expect.poll(() => row.locator(".wait-reply-status").textContent()).toMatch(/changed/i);
+  expect(await page.evaluate("Object.keys(window.__state.replies ?? {})")).toEqual([]);
+  // Once the window hears of wait B, its buttons answer B, and the row still says the earlier tap was not sent.
+  await emitAgents(page, "(a) => a");
+  await expect.poll(() => row.locator(".wait-reply-status").textContent()).toMatch(/nothing was sent/i);
+  await row.getByRole("button", { name: "Continue", exact: true }).click();
+  await expect.poll(() => page.evaluate("Object.keys(window.__state.replies ?? {})")).toEqual(["wait-B"]);
+  expect((await replyCalls(page)).map((c) => c.waitId)).toEqual(["wait-A", "wait-B"]);
+});
+
+scene("No and Stop open the Reply box with their start filled in, and send only with a reason", async (open) => {
+  const page = await open(guardedState({ turn_done: true }));
+  const row = waitRow(page, "Review release PR");
+  for (const [label, start] of [["No…", "No, "], ["Stop…", "Stop, "]]) {
+    await row.getByRole("button", { name: label, exact: true }).click();
+    const box = row.getByRole("textbox", { name: "Reply text" });
+    expect(await box.inputValue()).toBe(start);
+    expect(await quickShown(page)).toBe(0);
+    expect(await row.getByRole("button", { name: "Send", exact: true }).isDisabled()).toBe(true);
+    expect(await replyCalls(page)).toHaveLength(0);
+    if (label === "No…") {
+      await row.getByRole("button", { name: "Cancel", exact: true }).click();
+      continue;
+    }
+    await box.pressSequentially("the release notes are wrong");
+    await shot(page, "one-tap-stop-reason");
+    await row.getByRole("button", { name: "Send", exact: true }).click();
+  }
+  await expect.poll(() => replyCalls(page)).toHaveLength(1);
+  expect((await replyCalls(page))[0]).toMatchObject({ waitId: "wait-A", text: "Stop, the release notes are wrong" });
+});
+
+scene("no one-tap answers for Antigravity, approvals, question tools, interrupted turns or waits without an id", async (open) => {
+  for (const overrides of [
+    { kind: "antigravity", turn_done: true },
+    { status: "needs_approval", wait_kind: "approval", turn_done: true },
+    { wait_kind: "question_tool", pending_questions: ["Which option?"], pending_question_ids: ["tool-1"], turn_done: true },
+    { turn_done: false },
+    { wait_kind: undefined, wait_id: undefined, turn_done: true },
+  ]) {
+    const page = await open(guardedState(overrides));
+    await chip(page, "Review release PR").waitFor();
+    expect(await quickShown(page)).toBe(0);
+    await page.close();
+  }
+  // Esc on a finished turn keeps its wait id but leaves the turn unfinished: the buttons go at once.
+  const page = await open(guardedState({ turn_done: true }));
+  await expect.poll(() => quickShown(page)).toBe(4);
+  await emitAgents(page, `(a) => a.name === "codex-r" ? { ...a, turn_done: false } : a`);
+  await expect.poll(() => quickShown(page)).toBe(0);
+  expect(await replyCalls(page)).toHaveLength(0);
+});

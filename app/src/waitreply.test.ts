@@ -1,8 +1,11 @@
 import { describe, expect, it, vi } from "vitest";
 vi.mock("@tauri-apps/api/core", () => ({ invoke: vi.fn() }));
+const live = vi.hoisted(() => ({ agents: [] as import("./format").AgentView[] }));
+vi.mock("./store", async (original) => ({ ...await original<typeof import("./store")>(), getAgents: () => live.agents }));
 import { invoke } from "@tauri-apps/api/core";
-import { WaitReply, replyIdentity, validReply } from "./waitreply";
+import { QUICK, WaitReply, quickReplies, readyToSend, replyIdentity, validReply } from "./waitreply";
 import type { AgentView } from "./format";
+import { tr } from "./i18n";
 import { recordWaitingOpened } from "./waitingseen";
 import { waitingList, type Task } from "./tasks";
 const agent: AgentView = { name: "a", kind: "codex", cwd: "/w", dir_name: "w", branch: null,
@@ -61,5 +64,82 @@ describe("guarded typed reply", () => {
     const opened = recordWaitingOpened({}, agent);
     expect(waitingList([task], [agent], opened)[0].seen).toBe(true);
     expect(waitingList([task], [{ ...agent, wait_id: "B" }], opened)[0].seen).not.toBe(true);
+  });
+});
+
+describe("one-tap answers (decision queue step 2)", () => {
+  const finished: AgentView = { ...agent, turn_done: true };
+
+  it("go only on finished Claude and Codex turns that the typed Reply already accepts", () => {
+    for (const kind of ["claude", "codex"]) {
+      for (const wait_kind of ["turn_question", "turn_done"] as const) {
+        expect(quickReplies({ ...finished, kind, wait_kind })).toBe(true);
+      }
+    }
+    for (const extra of [
+      { turn_done: false }, { turn_done: undefined }, // interrupted (Esc keeps the wait id), or a record from before
+      { kind: "antigravity" }, { kind: "kimi" }, { kind: "opencode" },
+      { status: "needs_approval", wait_kind: "approval" }, { wait_kind: "question_tool" },
+      { pending_questions: ["Which one?"] }, { wait_id: undefined }, { wait_kind: undefined },
+      { session_id: null }, { pane_id: undefined }, { exited: true }, { asleep: true },
+    ] as Partial<AgentView>[]) {
+      expect(quickReplies({ ...finished, ...extra })).toBe(false);
+    }
+  });
+
+  it("sends Yes and Continue at once, and opens No and Stop for a reason", () => {
+    const answers = QUICK();
+    expect(answers.filter((a) => a.send).map((a) => a.send)).toEqual([tr("好，就这么做", "Yes, go ahead"), tr("继续", "Continue")]);
+    expect(answers.filter((a) => a.prefill).map((a) => a.prefill)).toEqual([tr("不，", "No, "), tr("停下，", "Stop, ")]);
+    expect(answers.every((a) => !!a.send !== !!a.prefill)).toBe(true);
+    expect(readyToSend("No, ", "No, ")).toBe(false);
+    expect(readyToSend("  No,  ", "No, ")).toBe(false);
+    expect(readyToSend("No, the tests fail first", "No, ")).toBe(true);
+    expect(readyToSend("Stop, \nnow", "Stop, ")).toBe(false);
+  });
+
+  type Tapper = { tap(text: string): void; feedback: { textContent: string }; staleTap: boolean };
+  function row(shown: AgentView): Tapper {
+    const view = Object.create(WaitReply.prototype) as Record<string, unknown>;
+    Object.assign(view, { form: null, button: { disabled: false }, quickButtons: [], identity: replyIdentity(shown),
+      agent: shown, element: { isConnected: true }, feedback: { textContent: "" }, epoch: 1, staleTap: false });
+    return view as unknown as Tapper;
+  }
+
+  it("sends nothing when only the wait id changed since the row was drawn, and the row says so", () => {
+    vi.mocked(invoke).mockReset();
+    // Same conversation, session, pane, timestamp and text: only the wait is another one.
+    live.agents = [{ ...finished, wait_id: "B" }];
+    const view = row(finished);
+    view.tap("Continue");
+    expect(invoke).not.toHaveBeenCalled();
+    expect(view.feedback.textContent).toBe(tr("等待内容已变化，没有发送", "The wait changed. Nothing was sent."));
+    expect(view.staleTap).toBe(true);
+    // Interrupted after it was drawn: the same wait id, but the turn no longer finished.
+    live.agents = [{ ...finished, turn_done: false }];
+    row(finished).tap("Continue");
+    expect(invoke).not.toHaveBeenCalled();
+  });
+
+  it("sends the tapped text to the exact wait the row shows", () => {
+    vi.mocked(invoke).mockReset();
+    vi.mocked(invoke).mockResolvedValue("queued" as never);
+    const kept = new Map<string, string>();
+    vi.stubGlobal("localStorage", { getItem: (k: string) => kept.get(k) ?? null, setItem: (k: string, v: string) => kept.set(k, v), removeItem: (k: string) => kept.delete(k) });
+    try {
+      live.agents = [finished];
+      const view = row(finished);
+      (view as unknown as { poll(): Promise<void> }).poll = async () => {};
+      view.tap("Continue");
+      expect(invoke).toHaveBeenCalledTimes(1);
+      expect(vi.mocked(invoke).mock.calls[0]).toEqual(["reply_to_wait", expect.objectContaining({
+        name: "a", sessionId: "s", paneId: "%1", waitId: "A", text: "Continue" })]);
+      // A second tap on the same wait is refused by the reservation.
+      view.tap("Continue");
+      expect(invoke).toHaveBeenCalledTimes(1);
+    } finally {
+      vi.unstubAllGlobals();
+      vi.mocked(invoke).mockReset();
+    }
   });
 });

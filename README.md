@@ -140,6 +140,7 @@ The CLI works on its own too: `shifu` opens the workbench, `shifu new claude ~/p
 |---|---|
 | Open two agents in one task, then drag one tab to the right edge | The two agents' terminals side by side |
 | Click another conversation under “Waiting for you” | Its task opens and its terminal becomes active |
+| Tap **Yes, go ahead** or **Continue** on a finished Claude or Codex turn in “Waiting for you” | The answer goes at once, to that turn only: if a new turn has started, nothing is sent and the row says so. **No…** and **Stop…** open the reply box with the start filled in, so you add a reason before sending. Antigravity, permissions, multiple-choice questions and interrupted turns keep only Open. |
 | Choose **Reply…** on a Claude or Codex turn in “Waiting for you” | Type a single line of up to 200 characters. If the turn changes, Shifu stops the reply. Open the conversation for permissions, multiple-choice questions or an unconfirmed delivery. |
 | Click “+” at the top left, then switch agents | One form for the project, agent, model and thinking level; the choices come from what is installed on this Mac |
 
