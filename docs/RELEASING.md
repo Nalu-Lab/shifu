@@ -11,6 +11,8 @@ when something fails. The scripts are the source of truth: `.github/workflows/re
    rebuild the site (`python3 site/tools/build.py`), fold `changelog.d/*.md` into `docs/UPDATES.md` (each note's
    English line in the English half at the top, its Chinese line under `## 中文`).
    `python3 scripts/release/check-docs.py --tag <tag>` must print `ok`.
+   Then run the [real-agent smoke test](#real-agent-smoke-test) on the release commit and put its summary on the
+   release pull request.
 2. Push a tag `remote-v<version>-preview.<n>`. The `release` workflow (macOS runner) then:
    - imports the signing certificate into a temporary keychain (see [Signing modes](#signing-modes)); the decoded
      `.p12` is written owner-only and removed whatever fails, and the keychain and API key are removed by an
@@ -58,6 +60,22 @@ A refused release fails the run with the reason and leaves the feed as it is. To
 withdrawn release), run the workflow by hand with that tag and **force**. If the feed's `latest.json` cannot be listed
 or downloaded the run fails rather than skip the check. Tests: `python3 scripts/release/test_update_manifest.py`
 (also run by `checks.yml`).
+
+### Real-agent smoke test
+
+Before the tag is pushed, run `scripts/dev/smoke-real-agents.sh` in a checkout of the release commit, on a Mac where
+Claude Code and Codex are signed in. A freshly built `shifu` starts a real Claude Code and a real Codex, with the
+person's own logins (Eddie approved the API cost on 2026-12-16, #454), and checks what unit tests cannot: Codex in
+Bypass starts with no "Hooks need review"; Claude answers a prompt; `shifu ask --you` and `shifu reply` make the round
+trip with Claude and with Codex; a remembered read folder (#433) lets Claude read without asking, while a conversation
+without it is asked. It takes a few minutes and a handful of one-line prompts on the cheapest models
+(`SMOKE_CLAUDE_MODEL`, default `haiku`; `SMOKE_CODEX_MODEL`, default `gpt-6-luna`).
+
+It runs in a temporary Shifu home and private tmux servers (never the running Shifu, the relay or a window), and it
+can be run from inside a Shifu conversation. Its header says what the agents write under `~/.claude`,
+`~/.claude.json` and `~/.codex`, which of that it removes again, and what stays. Paste the summary it prints (also
+`summary.txt` in the log folder it names) into a comment on the release pull request. A FAIL is a finding like any
+other: rank it (AGENTS.md rule 4); a P0 or P1 holds the release, a P2 or P3 is filed and does not.
 
 ## Release profile
 
