@@ -1438,6 +1438,9 @@ type Stopped = std::collections::BTreeMap<String, Ended>;
 #[derive(Clone, Copy, Default, Serialize, Deserialize)]
 struct Ended {
     turns: u64,
+    /// How many of its turns have started (`turn_started`); 0 in records written before it was kept.
+    #[serde(default)]
+    started: u64,
 }
 
 /// How many turns of `session` have ended, read under the inbox lock as a message is delivered (#366): a turn that
@@ -1446,6 +1449,13 @@ pub fn turns_ended(home: &Path, name: &str, session: Option<&str>) -> Option<u64
     let session = session.filter(|s| !s.is_empty())?;
     let stopped = read_stopped(&stopped_file(home, name).ok()?).ok()?;
     Some(stopped.get(session).map_or(0, |ended| ended.turns))
+}
+
+/// How many turns of `session` have started (`turn_started`), as `turns_ended` reads the ended ones. None: unreadable.
+pub fn turns_started(home: &Path, name: &str, session: Option<&str>) -> Option<u64> {
+    let session = session.filter(|s| !s.is_empty())?;
+    let stopped = read_stopped(&stopped_file(home, name).ok()?).ok()?;
+    Some(stopped.get(session).map_or(0, |ended| ended.started))
 }
 
 fn stopped_file(home: &Path, name: &str) -> Res<PathBuf> {
@@ -1463,6 +1473,16 @@ fn read_stopped(path: &Path) -> Res<Stopped> {
 /// A turn of `agent` ended: count it for its session, so a message delivered before it is never taken for a later
 /// prompt (`written_this_turn`).
 pub fn turn_ended(home: &Path, agent: &Agent) -> Res<()> {
+    count_turn(home, agent, |ended| ended.turns += 1)
+}
+
+/// A turn of `agent` started (its own prompt): count it for its session, so a question to the person asked in an
+/// earlier turn is never taken for this one's, even when that turn never reported its end (`ask_you::asked_this_turn`).
+pub fn turn_started(home: &Path, agent: &Agent) -> Res<()> {
+    count_turn(home, agent, |ended| ended.started += 1)
+}
+
+fn count_turn(home: &Path, agent: &Agent, count: impl FnOnce(&mut Ended)) -> Res<()> {
     let Some(session) = agent.session_id.as_deref().filter(|s| !s.is_empty()) else { return Ok(()) };
     let path = stopped_file(home, &agent.name)?;
     let dir = directory(home, &agent.name)?;
@@ -1470,7 +1490,7 @@ pub fn turn_ended(home: &Path, agent: &Agent) -> Res<()> {
     let _lock = lock(&dir)?;
     // An unreadable record is not overwritten: no message is then given to a turn until it is fixed or removed.
     let mut stopped = read_stopped(&path)?;
-    stopped.entry(session.to_string()).or_default().turns += 1;
+    count(stopped.entry(session.to_string()).or_default());
     write_atomic(&path, &serde_json::to_string(&stopped).map_err(|e| e.to_string())?)
 }
 

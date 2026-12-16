@@ -20,6 +20,7 @@ import { agentMemory } from "./memory";
 import { RoleSaves } from "./roles";
 import { showRecord } from "./record";
 import { CurrentRowReveal } from "./sidebarreveal";
+import { watchRows } from "./onetap";
 import { whileShown } from "./visibility";
 import {
   isOwnedDir,
@@ -614,7 +615,7 @@ class TaskView {
         run: () => this.actions.setTeam?.(id, false),
       } : {
         label: tr("打开团队模式", "Turn On Team Mode"),
-        hint: tr("一个组长，其他对话向它汇报；团队栏；做完自动汇报", "A lead the others report to, a team bar, and reports back by themselves"),
+        hint: tr("一个组长，其他对话向它汇报；团队栏，可在那里打开自动汇报", "A lead the others report to, and a team bar where reports back can be turned on"),
         run: () => this.actions.setTeam?.(id, true),
       }] : []),
       ...(count > 1 && isTeam(this.task) && this.actions.chooseLead ? [{
@@ -946,6 +947,8 @@ export class Sidebar {
     botLabel.append(el("span", "", tr("我的 Bot", "My Bots")), this.addBot);
     this.botSection.append(botLabel, this.pinned.pm.element, this.pinned.daily.element, this.botRows);
     scroll.append(this.results, this.botSection, this.progressRow, this.waitingBox, this.projectBox);
+    // Its rows answer in one tap: a press right after they moved under the pointer sends nothing (#457).
+    watchRows(this.waitingBox, [this.results, this.botSection, this.progressRow, scroll]);
     this.reveal = new CurrentRowReveal(scroll, (id) => {
       const task = this.projectBox.querySelector(`.task[data-task-id="${CSS.escape(id)}"]`);
       // A role's or a resident bot's task has its row up in 我的 Bot.

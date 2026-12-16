@@ -40,6 +40,10 @@ pub struct HookInput {
     pub call_id: Option<String>,
     /// The turn's own id (Codex's `turn_id`): two turns that end on the same words differ by it.
     pub turn_id: Option<String>,
+    /// Not in the hook's JSON: the question to the person (`shifu ask --you`) this conversation asked in the turn a
+    /// Stop ends, still unanswered (`ask_you::asked_this_turn`), read only when the Stop has no closing line. What the
+    /// turn waits on then: Codex sends `last_assistant_message: null` when its turn ends on the question (#459).
+    pub asked_you: Option<String>,
 }
 
 pub fn parse_input(raw: &str) -> HookInput {
@@ -63,6 +67,7 @@ pub fn parse_input(raw: &str) -> HookInput {
         tool_input: v.get("tool_input").or_else(|| v.get("toolCall")).filter(|input| !input.is_null()).map(Value::to_string),
         call_id: field("tool_use_id").filter(|id| !id.is_empty()),
         turn_id: field("turn_id").filter(|id| !id.is_empty()),
+        asked_you: None,
     }
 }
 
@@ -196,6 +201,22 @@ fn closing_line(message: &str) -> Option<String> {
     })
 }
 
+/// What a turn that ended on a question to the person waits for: the question's closing line, else the question on
+/// one line (its end, where the question is).
+fn asked_line(question: &str) -> Option<String> {
+    closing_line(question).or_else(|| {
+        let flat: Vec<char> = question.split_whitespace().collect::<Vec<_>>().join(" ").chars().collect();
+        (!flat.is_empty()).then(|| flat[flat.len().saturating_sub(WAITING_FOR_CHARS)..].iter().collect())
+    })
+}
+
+/// The question asked in the turn this Stop ends (`ask_you::asked_this_turn`, read before the record lock), kept only
+/// when the Stop is of the session the record is in and the record shows that turn at work: a late Stop of a session
+/// the conversation has left, or one repeated after the turn already ended, does not get it.
+fn turn_question(agent: &Agent, input: &HookInput, asked: Option<String>) -> Option<String> {
+    asked.filter(|_| input.session_id.is_some() && input.session_id == agent.session_id && agent.status == Status::Running)
+}
+
 /// The events that come only from a turn the user started: a prompt, a tool call, an approval, a turn that ended
 /// or was stopped. They mark the agent `prompted`.
 pub const TURN_EVENTS: [&str; 9] =
@@ -283,7 +304,7 @@ pub fn apply_event(agent: &Agent, event: &str, input: &HookInput, now: u64) -> A
             (tool, detail) => tool.map(str::to_string).or_else(|| detail.clone()),
         }
     } else if event == "Stop" && !input.from_sub_agent {
-        input.last_message.as_deref().and_then(closing_line)
+        input.last_message.as_deref().and_then(closing_line).or_else(|| input.asked_you.as_deref().and_then(asked_line))
     } else if status != agent.status {
         None
     } else {
@@ -433,18 +454,31 @@ fn handle(kind: &str, event: &str) -> Res<()> {
     if let Err(e) = std::io::stdin().read_to_string(&mut raw) {
         log_error(event, &crate::trf!("读 stdin 失败: {e}", "Reading stdin failed: {e}"));
     }
-    let input = parse_input(&raw);
+    let mut input = parse_input(&raw);
+    // Read before the record lock: the asks and the inbox's turn count are not under it, and this hook alone counts
+    // the turn it ends, after saving.
+    // Only a Stop with no closing line of its own needs it: the others skip reading the asks.
+    let asked = if event == "Stop" && !input.from_sub_agent && input.last_message.as_deref().and_then(closing_line).is_none() {
+        crate::ask_you::asked_this_turn(&agent::shifu_home(), &name, input.session_id.as_deref())
+    } else {
+        None
+    };
     let lock = agent::lock()?;
     let Some(agent) = agent::load(&name)? else {
         return Ok(());
     };
     if foreign_caller(kind, &agent, &input) { return Ok(()); }
     if foreign_thread(kind, &agent.cwd, &input) { return Ok(()); }
+    input.asked_you = turn_question(&agent, &input, asked);
     let updated = apply_event(&agent, event, &input, now_secs());
     agent::save(&updated)?;
     drop(lock);
     if event == "UserPromptSubmit" && !input.from_sub_agent {
-        // A new turn: who handed the last one over is forgotten before anything here can fail (#366).
+        // A new turn, counted before anything else here can fail: a question an earlier turn asked is not its own.
+        if let Err(e) = crate::inbox::turn_started(&agent::shifu_home(), &updated) {
+            log_error(event, &e);
+        }
+        // Who handed the last one over is forgotten before anything here can fail (#366).
         if let Err(e) = crate::report::forget(&agent::shifu_home(), &name) {
             log_error(event, &e);
         }
@@ -665,8 +699,11 @@ fn other_lead(home: &std::path::Path, name: &str) -> Option<String> {
 }
 
 /// A brand-new conversation joined a task someone else leads (#355): the lead is told who now reports to it, so
-/// reports from it do not arrive out of nowhere. Only a Claude or Codex lead takes a queued note.
+/// reports from it do not arrive out of nowhere. Only a Claude or Codex lead takes a queued note, and only while the
+/// task's reports back are on: the note is typed into the lead as a prompt and starts a turn, and with reports off
+/// that turn handed the newcomer work nobody asked for (#393). The team bar shows who joined either way.
 fn tell_lead_joined(home: &std::path::Path, name: &str) -> Res<()> {
+    if crate::report::quiet(home, name) != Some(false) { return Ok(()) }
     let Some(lead) = other_lead(home, name) else { return Ok(()) };
     let Some(record) = agent::load(&lead)? else { return Ok(()) };
     queue_joined(home, name, &record)
@@ -700,11 +737,24 @@ fn lead_note(home: &std::path::Path, name: &str, agents: &[String], order: &[Str
     }
     let order: Vec<&str> = order.iter().map(String::as_str).collect();
     let Some(lead) = crate::bridge::task_lead(&order, &agents, exists) else { return String::new() };
+    // What comes back by itself depends on the task's Reports back switch (#393): off unless the person turned it on.
+    let reports = crate::report::quiet(home, name) == Some(false);
     if lead == name {
         let others = agents.iter().filter(|m| **m != name).map(|m| format!("`{m}`")).collect::<Vec<_>>().join(", ");
+        if !reports {
+            return crate::trf!(
+                "你是这个任务的组长，同任务的有 {others}：要交代事用 shifu tell；这个任务没开自动汇报，它们做完不会自动发回给你，用 shifu read 看进展；只把需要我决定的事带给我。",
+                "You lead this task, with {others} in it. Hand work out with shifu tell; this task's Reports back is off, so results do not come back by themselves: check on them with shifu read, and bring me only what needs my decision.",
+            );
+        }
         crate::trf!(
             "你是这个任务的组长，同任务的 {others} 向你汇报：用 shifu tell 交代事，它们做完会自动把结果发回给你；用 shifu read 看进展；只把需要我决定的事带给我。",
             "You lead this task; {others} in it report to you. Hand work out with shifu tell, and each one's result comes back to you by itself when it finishes; check on them with shifu read, and bring me only what needs my decision.",
+        )
+    } else if !reports {
+        crate::trf!(
+            "这个任务的组长是 `{lead}`：它用 shifu tell 交给你的事，做完后用 shifu tell 把结果告诉它（这个任务没开自动汇报）；拿不准的先 shifu ask 它；我直接跟你说的事照我说的做。",
+            "This task's lead is `{lead}`: when you finish work it handed you with shifu tell, tell it the result with shifu tell (this task's Reports back is off); ask it with shifu ask when unsure; what I tell you directly still comes first.",
         )
     } else {
         crate::trf!(
@@ -826,6 +876,38 @@ mod tests {
         assert!(!simple.contains("组长") && simple.ends_with("检查过的工作。"), "{simple}");
         assert_eq!(other_lead(&home, "codex-b"), None);
         let _ = std::fs::remove_dir_all(&home);
+    }
+
+    /// Reports back off (#393, the default for a new task): the start notes do not promise results that come back by
+    /// themselves, and a conversation that joins is not announced to the lead, whose turn that note would start.
+    #[test]
+    fn with_reports_off_the_lead_is_not_told_who_joined_and_no_note_promises_reports() {
+        let home = std::env::temp_dir().join(format!("shifu-quiet-join-{}-{}", std::process::id(), now_secs()));
+        std::fs::create_dir(&home).unwrap();
+        std::fs::create_dir(home.join("agents")).unwrap();
+        for member in ["claude-a", "codex-b"] {
+            std::fs::write(home.join("agents").join(format!("{member}.json")), "{}").unwrap();
+        }
+        let tasks = |quiet: &str| format!(r#"{{"tasks":[{{"id":"t-1","name":"t","project":"/w","mode":"team","agents":["claude-a","codex-b"]{quiet}}}]}}"#);
+        // A task made before #393 has no switch stored and keeps reporting back: the notes say so.
+        std::fs::write(home.join("tasks.json"), tasks("")).unwrap();
+        assert!(task_note(&home, "claude-a").unwrap().unwrap().contains("它们做完会自动把结果发回给你"));
+        assert!(task_note(&home, "codex-b").unwrap().unwrap().contains("最后一段话会自动发回给它"));
+        // A new task, quiet: neither note promises it.
+        std::fs::write(home.join("tasks.json"), tasks(r#","quiet_reports":true"#)).unwrap();
+        let lead = task_note(&home, "claude-a").unwrap().unwrap();
+        assert!(lead.contains("你是这个任务的组长") && lead.contains("没开自动汇报") && !lead.contains("自动把结果发回给你"), "{lead}");
+        let helper = task_note(&home, "codex-b").unwrap().unwrap();
+        assert!(helper.contains("组长是 `claude-a`") && helper.contains("没开自动汇报") && !helper.contains("自动发回给它"), "{helper}");
+        // The join: nothing is queued for the lead, whatever its state. `tell_lead_joined` returns before it would
+        // load the lead's record, which in a test is not under this home.
+        tell_lead_joined(&home, "codex-b").unwrap();
+        assert!(!home.join("inbox").join("claude-a").exists());
+        // An unreadable switch counts as off too, as for the reports themselves.
+        std::fs::write(home.join("tasks.json"), tasks(r#","quiet_reports":"yes""#)).unwrap();
+        tell_lead_joined(&home, "codex-b").unwrap();
+        assert!(!home.join("inbox").join("claude-a").exists());
+        std::fs::remove_dir_all(&home).unwrap();
     }
 
     #[test]
@@ -1041,6 +1123,41 @@ mod tests {
         let busy = HookInput { last_message: Some("还在跑".into()), background_work: true, ..Default::default() };
         assert_eq!(apply_event(&agent(Status::Running), "Stop", &busy, 5).waiting_for, None);
         assert_eq!(apply_event(&agent(Status::Running), "Stop", &HookInput::default(), 5).waiting_for, None);
+    }
+
+    #[test]
+    fn a_turn_that_ends_on_its_question_to_the_person_waits_on_that_question() {
+        // #459: Codex's Stop sends `last_assistant_message: null` when the turn ends on `shifu ask --you` itself.
+        let mut before = agent(Status::Running);
+        before.session_id = Some("s".into());
+        before.last_message = Some("The previous turn's reply.".into());
+        let silent = r#"{"session_id":"s","turn_id":"t1","last_assistant_message":null}"#;
+        let asked = HookInput { asked_you: Some("Smoke test:\nwhich color?".into()), ..parse_input(silent) };
+        let stopped = apply_event(&before, "Stop", &asked, 5);
+        assert_eq!((stopped.waiting_for.as_deref(), stopped.last_message.as_deref()), (Some("which color?"), Some("The previous turn's reply.")));
+        assert_eq!(wait_of(&stopped).0, WaitKind::TurnQuestion);
+        // Without a question asked this turn, a silent Stop still waits on nothing it can name.
+        let plain = apply_event(&before, "Stop", &parse_input(silent), 5);
+        assert_eq!((plain.waiting_for, plain.last_message.as_deref()), (None, Some("The previous turn's reply.")));
+        // A closing message of its own is still what the turn waits on.
+        let said = HookInput { last_message: Some("Asked you which color.".into()), asked_you: Some("which color?".into()), ..parse_input(silent) };
+        assert_eq!(apply_event(&before, "Stop", &said, 5).waiting_for.as_deref(), Some("Asked you which color."));
+        // A question with no line that says something is shown on one line.
+        let odd = HookInput { asked_you: Some("Pick one:".into()), ..parse_input(silent) };
+        assert_eq!(apply_event(&before, "Stop", &odd, 5).waiting_for.as_deref(), Some("Pick one:"));
+        // Only for a Stop of the session the record is in, while that turn works.
+        let question = || Some("Which color?".to_string());
+        let stop = parse_input(silent);
+        assert_eq!(turn_question(&before, &stop, question()).as_deref(), Some("Which color?"));
+        let mut moved_on = agent(Status::Running);
+        moved_on.session_id = Some("s-new".into());
+        assert_eq!(turn_question(&moved_on, &stop, question()), None, "a late Stop of a session it has left");
+        let ended = Agent { status: Status::NeedsReply, ..before.clone() };
+        assert_eq!(turn_question(&ended, &stop, question()), None, "the turn already ended");
+        assert_eq!(turn_question(&before, &parse_input(r#"{"last_assistant_message":null}"#), question()), None);
+        // A sub-agent's Stop is not the conversation's turn.
+        let sub = HookInput { from_sub_agent: true, sub_agent: Some("sub-1".into()), ..asked };
+        assert_eq!(apply_event(&before, "Stop", &sub, 5).waiting_for, None);
     }
 
     #[test]

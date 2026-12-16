@@ -173,3 +173,28 @@ fn placement_waits_for_a_task_list_an_older_app_rewrote() {
     assert_eq!(tree["tasks"].as_array().unwrap().len(), 1, "{tree}");
     assert_eq!(tree["tasks"][0]["id"], made["task_id"]);
 }
+
+/// Reports back (#393): `shifu task create` makes a task with them off, stored as `quiet_reports: true`; creating the
+/// same task again returns it and keeps the choice the person made since (turned on: no field stored).
+#[test]
+fn a_task_made_from_the_cli_starts_with_reports_off_and_a_repeat_keeps_the_choice() {
+    let d = Desktop::new("quiet");
+    let create = ["task", "create", "Reports", "--project", "./Workspace"];
+    let made = d.json(&create);
+    let id = made["task_id"].as_str().unwrap().to_string();
+    let stored = || -> Value { serde_json::from_slice(&fs::read(d.home.join("tasks.json")).unwrap()).unwrap() };
+    let task = |file: &Value| file["tasks"].as_array().unwrap().iter().find(|t| t["id"] == id.as_str()).unwrap().clone();
+    assert_eq!(task(&stored())["quiet_reports"], Value::Bool(true));
+    // Turned on from the team bar, as the app stores it: no field.
+    let mut file = stored();
+    let entry = file["tasks"].as_array_mut().unwrap().iter_mut().find(|t| t["id"] == id.as_str()).unwrap();
+    entry.as_object_mut().unwrap().remove("quiet_reports");
+    fs::write(d.home.join("tasks.json"), file.to_string()).unwrap();
+    assert_eq!(d.json(&create)["task_id"], made["task_id"]);
+    assert_eq!(task(&stored()).get("quiet_reports"), None);
+    // And one the person left off stays off.
+    let other = d.json(&["task", "create", "Quiet", "--project", "./Workspace"]);
+    assert_eq!(d.json(&["task", "create", "Quiet", "--project", "./Workspace"])["task_id"], other["task_id"]);
+    let quiet = stored()["tasks"].as_array().unwrap().iter().find(|t| t["id"] == other["task_id"]).unwrap().clone();
+    assert_eq!(quiet["quiet_reports"], Value::Bool(true));
+}

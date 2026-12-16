@@ -119,7 +119,8 @@ pub(crate) fn record(home: &Path, asker: &Agent, asker_title: &str, options: Vec
     let ask = Ask {
         id: id.clone(), asker: Some(asker.name.clone()), asker_title: asker_title.to_string(), target: None,
         target_title: crate::lang::tr("你", "you").into(), question: question.to_string(), pid: std::process::id(),
-        you: true, options, turns: inbox::turns_ended(home, &asker.name, session.as_deref()), session, at: now_secs(),
+        you: true, options, turns: inbox::turns_ended(home, &asker.name, session.as_deref()),
+        started: inbox::turns_started(home, &asker.name, session.as_deref()), session, at: now_secs(),
     };
     crate::app_session::write_atomic(&dir.join(format!("{id}.json")), &serde_json::to_string(&ask).map_err(|e| e.to_string())?)?;
     Ok(id)
@@ -176,18 +177,44 @@ pub(crate) fn open_asks(home: &Path) -> Vec<Ask> {
     }).collect()
 }
 
+/// The question `name` asked the person in the turn of `session` that is ending now (no turn of that session has
+/// started or ended since it asked), still unanswered; the newest when there are several. Read by the Stop hook before it counts
+/// the turn: when the turn ends on the question with no closing message, as Codex's often do (its Stop then sends
+/// `last_assistant_message: null`), this is what the turn waits on, so the wait has what the reply path checks
+/// (`inbox::active_reply`) (#459). A later turn, another session, an answered question, or a question recorded
+/// before turn starts were counted gives nothing.
+pub(crate) fn asked_this_turn(home: &Path, name: &str, session: Option<&str>) -> Option<String> {
+    let session = session.filter(|s| !s.is_empty())?;
+    let ended = inbox::turns_ended(home, name, Some(session))?;
+    let started = inbox::turns_started(home, name, Some(session))?;
+    open_asks(home).into_iter()
+        .filter(|a| a.asker.as_deref() == Some(name) && a.session.as_deref() == Some(session)
+            && a.turns == Some(ended) && a.started == Some(started))
+        .max_by_key(|a| (a.at, a.id.clone()))
+        // Shown as `shifu status` shows the question (`status_lines`): a record from before questions were checked
+        // may hold characters a terminal acts on.
+        .map(|a| printable(&a.question))
+}
+
 /// Whether `ask` is still the question `agent` waits on: same session, and no turn but the one that asked has ended
 /// since (another turn means the person answered some other way, or the agent moved on). Without turn counts, a
 /// question asked before its current wait began.
 fn still_open(home: &Path, ask: &Ask, agent: &Agent) -> bool {
     let session = agent.session_id.clone().filter(|s| !s.is_empty());
-    if ask.asker.as_deref() != Some(agent.name.as_str()) || ask.session != session {
+    if ask.asker.as_deref() != Some(agent.name.as_str()) || ask.session != session || started_since(home, ask) {
         return false;
     }
     match (ask.turns, inbox::turns_ended(home, &agent.name, session.as_deref())) {
         (Some(asked), Some(now)) => now == asked + 1,
         _ => ask.at <= agent.status_since,
     }
+}
+
+/// Whether a turn of the asking session has started since `ask` was asked: then the turn that asked is over, even if
+/// it never reported its end. False for a record from before turn starts were counted.
+fn started_since(home: &Path, ask: &Ask) -> bool {
+    let Some(name) = ask.asker.as_deref() else { return false };
+    matches!((ask.started, inbox::turns_started(home, name, ask.session.as_deref())), (Some(asked), Some(now)) if now != asked)
 }
 
 /// The question `agent` waits on the person for, when it waits (its turn ended, or it was put to sleep since): the
@@ -280,7 +307,7 @@ pub(crate) fn answer(home: &Path, id: &str, answer: &str, asker: &Agent, asleep:
         if now <= asked {
             return Err(crate::trf!("「{who}」还没结束提问的那一轮；等它停下来再回答", "\"{who}\" has not ended the turn it asked in; answer once it has stopped"));
         }
-        if now > asked + 1 {
+        if now > asked + 1 || started_since(home, &ask) {
             return Err(crate::trf!("「{who}」问完之后已经又做了别的，这个问题不再等你回答", "\"{who}\" has moved on since it asked; the question no longer waits for you"));
         }
     }
