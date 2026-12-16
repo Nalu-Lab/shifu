@@ -24,7 +24,7 @@ case ${HOME:-}:${TMUX_TMPDIR:-} in
     if [ "${SHIFU_HOME:-}" = "${HOME%/user}/home" ]; then isolated=1; fi ;;
 esac
 if [ -z "$isolated" ]; then
-  exec "$root/scripts/dev/isolated-test.sh" "$root/scripts/dev/browser-tests.sh" "$@"
+  exec "$root/scripts/dev/isolated-test.sh" --allowlist "$root/scripts/dev/browser-tests.sh" "$@"
 fi
 jobs=2
 while [ $# -gt 0 ]; do
@@ -47,6 +47,8 @@ unset DEBUG DEBUG_FILE SELENIUM_REMOTE_URL SELENIUM_REMOTE_CAPABILITIES SELENIUM
   npm_config_pwdebug npm_package_config_pwdebug
 PWDEBUG=0
 export PWDEBUG
+# Nothing starts while a folder these tools write in the repository is or holds a link (scripts/dev/check-links.sh).
+"$root/scripts/dev/check-links.sh"
 npm_ci=
 # npm ci empties node_modules first, following it if it is a link: it runs only where there is no node_modules at all.
 # One that is there but incomplete is left alone, for the person to look at.
@@ -62,8 +64,6 @@ install_packages() { # <folder> <package that must be there> [npm ci options...]
 }
 install_packages "$root/web" playwright-core --ignore-scripts
 install_packages "$root/app" vitest
-# Nothing starts while a folder these tools write in the repository is or holds a link (scripts/dev/check-links.sh).
-"$root/scripts/dev/check-links.sh"
 # Every cache goes to the isolated HOME, not to app/node_modules: the test servers' Vite cache (the fixtures read
 # SHIFU_TEST_VITE_CACHE_DIR; unset, as in CI, Vite keeps its default) and Vitest's own (see the vitest flags below).
 SHIFU_TEST_VITE_CACHE_DIR=$HOME/vite-cache

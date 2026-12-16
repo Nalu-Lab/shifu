@@ -26,5 +26,10 @@ clippy() {
 }
 clippy "$root/Cargo.toml"
 if [ -n "$app" ]; then
-  clippy "$root/app/src-tauri/Cargo.toml"
+  # The app crate's build script (tauri-build) writes into app/src-tauri/gen and reads TAURI_* variables that can
+  # point it at other folders: the links there are refused first, and it runs with only the allowed variables.
+  "$root/scripts/dev/check-links.sh" app/src-tauri/gen
+  echo "clippy (Rust $toolchain): $root/app/src-tauri/Cargo.toml"
+  "$root/scripts/dev/isolated-test.sh" --allowlist rustup run "$toolchain" cargo clippy --locked \
+    --manifest-path "$root/app/src-tauri/Cargo.toml" -- -D warnings
 fi

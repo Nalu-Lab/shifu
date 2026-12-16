@@ -98,6 +98,13 @@ repository is a link, or holds a symbolic link or a file with other names:
 
 The runs also keep Vite's and Vitest's caches in the temporary HOME rather than in `app/node_modules`. Plain `npm test` still uses those caches.
 
+Each step also runs with `isolated-test.sh --allowlist`. The tools get only:
+- PATH, the locale, TERM, TMPDIR and the user's names;
+- the toolchains' homes, `CARGO_TARGET_DIR` and `npm_config_cache`;
+- the wrapper's own temporary folders.
+
+No other inherited variable (`DEBUG_FILE`, `PWDEBUG`, `TAURI_*`, `npm_config_*`, ...) reaches them. Without the flag, `isolated-test.sh` passes the caller's other variables on as before.
+
 It runs, and stops at the first failure (`npm ci` runs only where `node_modules` is missing altogether):
 
 1. `scripts/dev/clippy.sh --app`: clippy on the CLI crate and the app's crate, with the Rust release pinned in that

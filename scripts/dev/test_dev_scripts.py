@@ -160,6 +160,47 @@ class DebugFile(unittest.TestCase):
         self.assertEqual(self.sentinel.read_text(), "keep me\n")
 
 
+class Allowlist(unittest.TestCase):
+    PLANTED = {"TAURI_ANDROID_PROJECT_PATH": "/somewhere/else", "DEBUG_FILE": "/somewhere/else.log", "DEBUG": "pw:*",
+               "PWDEBUG": "1", "npm_config_pwdebug": "1", "NODE_OPTIONS": "--require /somewhere/else.js",
+               "SELENIUM_REMOTE_URL": "http://example.invalid", "SHIFU_SOCKET": "/somewhere/else.sock"}
+
+    def child_env(self, *flag):
+        env = dict(os.environ, **self.PLANTED, CARGO_TARGET_DIR="/tmp/setup-target-x")
+        out = subprocess.run([str(DEV / "isolated-test.sh"), *flag, "env"], capture_output=True, text=True, env=env,
+                             check=True).stdout
+        return dict(line.split("=", 1) for line in out.splitlines() if "=" in line)
+
+    def test_no_planted_variable_reaches_a_child_with_allowlist(self):
+        seen = self.child_env("--allowlist")
+        for name in self.PLANTED:
+            self.assertNotIn(name, seen)
+        allowed = {"PATH", "LANG", "TERM", "TMPDIR", "USER", "LOGNAME", "SHELL", "CARGO_HOME", "RUSTUP_HOME",
+                   "RUSTUP_TOOLCHAIN", "CARGO_TARGET_DIR", "npm_config_cache", "PLAYWRIGHT_BROWSERS_PATH", "HOME",
+                   "TMUX_TMPDIR", "PWD", "SHLVL", "_", "OLDPWD"}
+        extra = {k for k in seen if k not in allowed and not k.startswith(("LC_", "SHIFU_"))}
+        self.assertEqual(extra, set())
+        self.assertIn("/shifu-iso.", seen["HOME"])
+        self.assertEqual(seen["CARGO_TARGET_DIR"], "/tmp/setup-target-x")
+        self.assertIn("CARGO_HOME", seen)
+
+    def test_without_the_flag_the_caller_keeps_its_own_variables(self):
+        seen = self.child_env()
+        self.assertEqual(seen.get("TAURI_ANDROID_PROJECT_PATH"), "/somewhere/else")
+        self.assertNotIn("DEBUG_FILE", seen)
+        self.assertNotIn("SHIFU_SOCKET", seen)
+
+    def test_every_runner_call_to_the_wrapper_uses_the_allowlist(self):
+        text = (DEV / "check-all.sh").read_text()
+        calls = re.findall(r'"\$iso"( --allowlist)?', text)
+        self.assertTrue(calls)
+        self.assertTrue(all(calls), "a check-all.sh step runs without --allowlist")
+        for name in ("browser-tests.sh", "clippy.sh"):
+            for line in (DEV / name).read_text().splitlines():
+                if "isolated-test.sh" in line and not line.lstrip().startswith("#"):
+                    self.assertIn("isolated-test.sh\" --allowlist", line, (name, line))
+
+
 LINK_CHECKED = ["app/node_modules/.vite", "app/node_modules/.vite-temp", "app/node_modules/.vitest-cache", "app/dist",
                 "app/src-tauri/gen", "remote/crypto/pkg", "target/remote-tools"]
 
@@ -213,6 +254,38 @@ class CheckLinks(unittest.TestCase):
                 self.assertIn(rel, r.stderr, (rel, kind))
                 self.assertEqual((theirs / "keep").read_text(), "mine\n")
                 self.assertEqual([p.name for p in theirs.iterdir()], ["keep"])
+
+    def test_clippy_app_refuses_a_link_in_gen_before_building(self):
+        root, theirs = self.layout()
+        shutil.copy(DEV / "clippy.sh", root / "scripts" / "dev" / "clippy.sh")
+        gen = root / "app" / "src-tauri" / "gen" / "schemas"
+        gen.mkdir(parents=True)
+        os.link(theirs / "keep", gen / "acl-manifests.json")
+        calls = root / "calls"
+        bin_dir = root / "bin"
+        bin_dir.mkdir()
+        # rustup answers the version check (so no install is tried) and records the clippy runs.
+        (bin_dir / "rustup").write_text(f'#!/bin/sh\ncase "$*" in *--version*) exit 0;; esac\necho "rustup $*" >> "{calls}"\n')
+        (bin_dir / "rustup").chmod(0o755)
+        wrapper = root / "scripts" / "dev" / "isolated-test.sh"
+        wrapper.write_text(f'#!/bin/sh\necho "wrapper $*" >> "{calls}"\n')
+        wrapper.chmod(0o755)
+        env = dict(os.environ, PATH=f"{bin_dir}:{os.environ['PATH']}")
+        r = subprocess.run([str(root / "scripts" / "dev" / "clippy.sh"), "--app"], capture_output=True, text=True, env=env)
+        self.assertEqual(r.returncode, 1, r.stderr)
+        self.assertIn("app/src-tauri/gen holds a link", r.stderr)
+        # The CLI crate's clippy ran; the app crate's never started.
+        lines = calls.read_text().splitlines()
+        self.assertEqual(len(lines), 1, lines)
+        self.assertNotIn("src-tauri", lines[0])
+        self.assertEqual((theirs / "keep").read_text(), "mine\n")
+        # Without the link, the app crate's clippy goes through the wrapper with --allowlist.
+        (gen / "acl-manifests.json").unlink()
+        calls.unlink()
+        r = subprocess.run([str(root / "scripts" / "dev" / "clippy.sh"), "--app"], capture_output=True, text=True, env=env)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertTrue(any(l.startswith("wrapper --allowlist rustup run") and "src-tauri" in l
+                            for l in calls.read_text().splitlines()), calls.read_text())
 
     def test_both_entry_points_refuse_before_doing_anything(self):
         for entry in ("check-all.sh", "browser-tests.sh"):
@@ -344,7 +417,7 @@ class BrowserRunner(unittest.TestCase):
         env = dict(os.environ, HOME=str(fake), TMUX_TMPDIR="/tmp/shifu-tmux.fake", SHIFU_HOME=str(scratch / "elsewhere"))
         r = subprocess.run([str(runner), "--isolated", "--jobs", "3"], capture_output=True, text=True, env=env)
         self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertEqual(record.read_text().splitlines(), [str(runner), "--isolated", "--jobs", "3"])
+        self.assertEqual(record.read_text().splitlines(), ["--allowlist", str(runner), "--isolated", "--jobs", "3"])
         self.assertEqual(list(fake.iterdir()), [])
 
 
