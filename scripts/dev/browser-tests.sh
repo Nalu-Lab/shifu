@@ -48,6 +48,22 @@ esac
 
 connector=$root/web/test/ci-connector.cjs
 log=$(mktemp "$HOME/browser-server.XXXXXX")
+exited='browser-tests.sh: the browser server exited; starting it again'
+# The server is kept running for the whole run: if it stops (a crash, or a process that kills headless browsers it
+# did not start), it is started again on the same port, so that only the tests in flight fail and their retry
+# passes, and the end of the run says how often it happened.
+supervise() {
+  child=
+  trap 'if [ -n "$child" ]; then kill "$child" 2> /dev/null || true; wait "$child" 2> /dev/null || true; fi; exit 0' TERM
+  while :; do
+    node "$connector" serve >> "$log" 2>&1 &
+    child=$!
+    wait "$child" || true
+    child=
+    echo "$exited" >> "$log"
+    sleep 1
+  done
+}
 server=
 stop_server() {
   if [ -n "$server" ]; then
@@ -61,8 +77,8 @@ trap 'exit 130' INT TERM
 free_port() {
   node -e 'const s = require("net").createServer(); s.listen(0, "127.0.0.1", () => { console.log(s.address().port); s.close(); });'
 }
-# The port is free when asked, but another process could take it before the server binds it: then the server exits,
-# and the next attempt asks for a new port.
+# The port is free when asked, but another process could take it before the server binds it: then the server keeps
+# exiting, and the next attempt asks for a new port.
 attempt=0
 while [ -z "$server" ]; do
   attempt=$((attempt + 1))
@@ -71,14 +87,15 @@ while [ -z "$server" ]; do
     cat "$log" >&2
     exit 1
   fi
+  : > "$log"
   SHIFU_TEST_BROWSER_PORT=$(free_port)
   export SHIFU_TEST_BROWSER_PORT
-  node "$connector" serve > "$log" 2>&1 &
+  supervise &
   server=$!
   i=0
   while ! grep -q '^browser server ' "$log"; do
     i=$((i + 1))
-    if ! kill -0 "$server" 2> /dev/null || [ "$i" -gt 300 ]; then
+    if [ "$(grep -c "^$exited" "$log" || true)" -ge 2 ] || [ "$i" -gt 300 ]; then
       stop_server
       break
     fi
@@ -93,4 +110,12 @@ echo "== web/test (at most $jobs files at a time)"
 (cd "$root/web" && env -u SHIFU_UI_LANG node --test --test-concurrency="$jobs" test/*.test.mjs) || status=1
 echo "== app/tests (one file at a time)"
 (cd "$root/app" && npx --no-install vitest run --no-file-parallelism --retry=1 tests/) || status=1
+restarts=$(grep -c "^$exited" "$log" || true)
+if [ "$restarts" -gt 0 ]; then
+  echo "browser-tests.sh: the browser server stopped $restarts time(s) during the run and was started again" >&2
+fi
+if [ "$status" -ne 0 ] || [ "$restarts" -gt 0 ]; then
+  echo '--- the browser server log (last 40 lines)' >&2
+  tail -n 40 "$log" >&2
+fi
 exit $status
