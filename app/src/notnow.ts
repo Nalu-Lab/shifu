@@ -24,7 +24,9 @@ export class NotNow {
     if (!this.element.contains(e.target as Node)) this.close();
   };
 
-  constructor() {
+  /** `hasDraft` says whether the row holds an answer typed and not sent: the row leaves the list when snoozed, and its
+   *  editors with it, so it is not snoozed until the draft is sent or cancelled. */
+  constructor(private readonly hasDraft: () => boolean = () => false) {
     this.element.className = "wait-snooze";
     this.element.hidden = true;
     this.status.className = "wait-snooze-status";
@@ -42,6 +44,7 @@ export class NotNow {
       const pressed = takePress(this.open, e);
       if (pressed === MOVED) { this.say(movedText()); return; }
       if (!this.sameWait(pressed)) return;
+      if (this.menu.hidden && this.draftHeld()) return;
       if (this.menu.hidden) this.show(); else this.close();
     });
     this.element.append(this.open, this.menu);
@@ -62,6 +65,13 @@ export class NotNow {
     this.close();
     this.say("");
     this.element.hidden = !identity;
+  }
+
+  private draftHeld(): boolean {
+    if (!this.hasDraft()) return false;
+    this.close();
+    this.say(tr("先发送或取消写了一半的回复", "Send or cancel the reply you started first."));
+    return true;
   }
 
   private say(text: string): void {
@@ -88,7 +98,7 @@ export class NotNow {
       b.addEventListener("click", (e) => {
         const pressed = takePress(b, e);
         if (pressed === MOVED) { this.say(movedText()); return; }
-        if (!this.sameWait(pressed)) return;
+        if (!this.sameWait(pressed) || this.draftHeld()) return;
         // The time as of the press, not as of opening the menu; one no longer offered (evening passed) snoozes nothing.
         const now = snoozeChoices(new Date()).find((c) => c.key === choice.key);
         if (!now) { this.close(); this.say(tr("这个时间已经过了，没有推迟", "That time has passed. Nothing was snoozed.")); return; }

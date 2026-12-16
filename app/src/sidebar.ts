@@ -406,7 +406,8 @@ class WaitingRow {
   /** A `shifu ask --you` question's buttons (decision queue step 4); the row's line already says the question. */
   private readonly ask: AskReply;
   /** "Not now" (decision queue step 5), on the first line so that opening its times does not move the rows. */
-  private readonly notNow = new NotNow();
+  private readonly notNow = new NotNow(() =>
+    Array.from(this.element.querySelectorAll<HTMLInputElement>(".wait-reply-form input, .ask-reply input")).some((i) => i.value.trim() !== ""));
 
   constructor(actions: SidebarActions, private waiting: Waiting) {
     const head = el("div", "wait-head");

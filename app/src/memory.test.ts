@@ -138,6 +138,8 @@ describe("memory line", () => {
     // Its time has come: it sleeps by the usual rule.
     expect(names(now)).toEqual(["old"]);
     expect(names()).toEqual(["old"]);
+    // Nor offered when the person frees memory by hand.
+    expect(idleToClose(r, lookup([seen("old", "needs_reply", null, { snoozed_until: now + 60 })]), new Set(), now)).toEqual([]);
     // Snoozed after it was offered (the revision stays the same): left open when its turn to close comes.
     const before = lookup([seen("old", "needs_reply")]);
     const frozen = freeze(toSleep(r, before, new Set(), now, 4), before);

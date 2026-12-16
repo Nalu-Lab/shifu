@@ -1575,6 +1575,27 @@ scene("a times menu that closes because the wait changed lets no click through t
   expect(await snoozeCalls(page)).toHaveLength(0);
 });
 
+scene("Not now keeps a reply typed and not sent: the row is not snoozed until it is sent or cancelled", async (open) => {
+  const page = await open(twoFinished());
+  await expect.poll(() => listed(page)).toEqual(["Review release PR", "Login bug"]);
+  const row = waitRow(page, "Review release PR");
+  await row.getByRole("button", { name: "Reply…", exact: true }).click();
+  await row.getByRole("textbox", { name: "Reply text" }).fill("Build the beta first");
+  await settle(page);
+  await row.getByRole("button", { name: "Not now", exact: true }).click();
+  await expect.poll(() => row.locator(".wait-snooze-status").textContent()).toMatch(/send or cancel the reply you started first/i);
+  expect(await row.locator(".wait-snooze-menu").isVisible()).toBe(false);
+  expect(await snoozeCalls(page)).toHaveLength(0);
+  expect(await row.getByRole("textbox", { name: "Reply text" }).inputValue()).toBe("Build the beta first");
+  // Cancelled: Not now works again.
+  await row.getByRole("button", { name: "Cancel", exact: true }).click();
+  await settle(page);
+  await row.getByRole("button", { name: "Not now", exact: true }).click();
+  await settle(page);
+  await row.getByRole("menuitem", { name: "Tomorrow morning" }).click();
+  await expect.poll(() => snoozeCalls(page)).toHaveLength(1);
+});
+
 scene("a task awaiting the master's sign-off is listed read-only: Open shows the task, signing is in one's own terminal", async (open) => {
   const sample = twoFinished();
   sample.signoffs = [{ task_id: "t-solo", task: "Fix the login bug", at: nowSecs() - 7200, by: "claude-s", checked: "Logged in and out twice", commit: "abc1234" }];

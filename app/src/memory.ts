@@ -108,8 +108,13 @@ const finished = (agent: ReturnType<Named>): boolean =>
 
 /** Conversations that may be closed to free memory: finished (see above), resumable by their saved session id so
  *  reopening picks up exactly that conversation, and not on screen in any pane. Biggest first. */
-export function idleToClose(r: Resources, find: Named, visible: ReadonlySet<string>): AgentMem[] {
-  return r.agents.filter((a) => a.resumable && !visible.has(a.name) && finished(find(a.name)));
+export function idleToClose(r: Resources, find: Named, visible: ReadonlySet<string>, nowSecs = Date.now() / 1000): AgentMem[] {
+  // A snoozed wait ("Not now") is neither offered nor put to sleep: asleep it would show no wait, and the snooze could
+  // never bring it back. Once its time has come, it is like the others.
+  return r.agents.filter((a) => {
+    const agent = find(a.name);
+    return a.resumable && !visible.has(a.name) && finished(agent) && !(agent && isSnoozed(agent, nowSecs));
+  });
 }
 
 /** How long a finished conversation waits before Shifu puts it to sleep (#361), in hours; 0 is never. */
@@ -136,10 +141,9 @@ export function sleepChoiceLabel(hours: number): string {
 export function toSleep(r: Resources, find: Named, visible: ReadonlySet<string>, nowSecs: number, afterHours: number,
   refused: ReadonlyMap<string, number> = new Map()): AgentMem[] {
   if (afterHours <= 0) return [];
-  return idleToClose(r, find, visible).filter((a) => {
+  return idleToClose(r, find, visible, nowSecs).filter((a) => {
     const agent = find(a.name);
-    return !!agent && nowSecs - agent.status_since >= afterHours * 3600 && refused.get(a.name) !== (agent.rev ?? 0)
-      && !isSnoozed(agent, nowSecs);
+    return !!agent && nowSecs - agent.status_since >= afterHours * 3600 && refused.get(a.name) !== (agent.rev ?? 0);
   });
 }
 
