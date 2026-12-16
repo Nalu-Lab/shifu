@@ -820,7 +820,7 @@ async function main() {
     focusAgent: (id, name) => void focusAgent(id, name).catch(reportError),
     openAgent: (name) => { hideProgress(); workspace.open(name); },
     notify: (title, body) => void notifySend(MEMORY_NOTICE, title, body).catch(reportError),
-    visibleAgents: () => workspace.visibleAgents(),
+    visibleAgents: () => withReplyEditors(workspace.visibleAgents()),
     // Nothing sleeps before the saved task is back on screen: its tabs are what "on screen" means (#361).
     ready: () => startupShown,
   });
@@ -1086,7 +1086,7 @@ async function main() {
     changed: () => {
       inDrawerNow = drawer.showing;
       looking(drawer.showing ?? workspace.activeAgent());
-      reportOnScreen(onScreenNow());
+      reportSleepProtection();
       teamBar.render();
     },
     restoreFocus: () => requestAnimationFrame(() => {
@@ -1106,6 +1106,19 @@ async function main() {
     const names = workspace.visibleAgents();
     return drawer.showing && !names.includes(drawer.showing) ? [...names, drawer.showing] : names;
   }
+  function withReplyEditors(visible: readonly string[]): string[] {
+    const names = new Set(visible);
+    sidebar.element.querySelectorAll<HTMLElement>(".wait-reply-form[data-agent]").forEach((form) => {
+      if (form.getClientRects().length && form.dataset.agent) names.add(form.dataset.agent);
+    });
+    return [...names];
+  }
+  function reportSleepProtection(): void {
+    reportOnScreen(withReplyEditors(onScreenNow()));
+  }
+  // Inline reply drafts protect their original conversation only while the editor is on screen.
+  const replyEditors = new MutationObserver(reportSleepProtection);
+  replyEditors.observe(sidebar.element, { childList: true, subtree: true, attributes: true, attributeFilter: ["hidden"] });
   dockArea.append(drawer.element);
   dockArea.append(watch.panel);
   // A click or the keyboard landing anywhere in the dock outside the drawer (a tab header, the visible part of the
@@ -1128,7 +1141,7 @@ async function main() {
   subscribe(() => watch.render());
   void watch.start().catch(reportError);
   workspace.watchOnScreen(() => {
-    reportOnScreen(onScreenNow());
+    reportSleepProtection();
     // The task on screen may be another one now: its chip says who of it acts.
     watch.render();
     teamBar.render();
@@ -1150,6 +1163,7 @@ async function main() {
   const setSidebarHidden = (hidden: boolean) => {
     if (hidden) limitsBar.close();
     document.body.classList.toggle("side-hidden", hidden);
+    reportSleepProtection();
     sideToggle.setAttribute("aria-expanded", String(!hidden));
     labelSideToggle();
     localStorage.setItem(SIDEBAR_KEY, hidden ? "1" : "0");

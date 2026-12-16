@@ -6,6 +6,7 @@ import { getAgents, reportError } from "./store";
 
 let nextReply = 0;
 const warnedRequests = new Set<string>();
+const pollingRequests = new Map<string, symbol>();
 
 export function replyIdentity(agent: AgentView): string | null {
   if (agent.exited || agent.asleep || agent.status !== "needs_reply"
@@ -71,7 +72,7 @@ export class WaitReply {
       const requestId = saved?.identity === identity && typeof saved.requestId === "string" ? saved.requestId : null;
       if (requestId) {
         this.button.disabled = true;
-        this.feedback.textContent = message("unknown");
+        this.feedback.textContent = tr("正在查询回复状态", "Checking reply status");
         void this.poll(agent.name, requestId, this.epoch, identity);
       }
     } catch {
@@ -93,6 +94,7 @@ export class WaitReply {
     const epoch = this.epoch;
     const form = document.createElement("form");
     form.className = "wait-reply-form";
+    form.dataset.agent = agent.name;
     const input = document.createElement("input");
     input.type = "text";
     input.placeholder = tr("回复（最多 200 字）", "Reply (up to 200 characters)");
@@ -152,11 +154,10 @@ export class WaitReply {
         const reason = String(error);
         const rejected = reason.includes("stale_wait") || reason.includes("invalid_reply");
         if (rejected) {
-          try {
-            const key = `shifu.wait-reply:${agent.name}`;
-            const saved = JSON.parse(localStorage.getItem(key) ?? "null");
-            if (saved?.identity === identity && saved.requestId === requestId) localStorage.removeItem(key);
-          } catch { /* Keep the reservation when its ownership cannot be established. */ }
+          this.release(agent.name, requestId, identity);
+          if (reason.includes("stale_wait") && (epoch !== this.epoch || identity !== this.identity || !this.current())) {
+            this.warn(agent.name, requestId, "cancelled");
+          }
           if (epoch !== this.epoch || identity !== this.identity) return;
           if (!this.current()) {
             this.form?.remove();
@@ -183,29 +184,53 @@ export class WaitReply {
     input.focus();
   }
 
+  private release(name: string, requestId: string, identity: string): void {
+    try {
+      const key = `shifu.wait-reply:${name}`;
+      const saved = JSON.parse(localStorage.getItem(key) ?? "null");
+      if (saved?.identity === identity && saved.requestId === requestId) localStorage.removeItem(key);
+    } catch { /* Keep the reservation when its ownership cannot be established. */ }
+  }
+
+  private warn(name: string, requestId: string, phase: "unknown" | "cancelled"): void {
+    if (warnedRequests.has(requestId)) return;
+    warnedRequests.add(requestId);
+    reportError(phase === "unknown"
+      ? tr(`无法确认给「${name}」的回复是否送达，请打开原对话查看。`,
+        `Delivery of your reply to “${name}” is unconfirmed. Open the original conversation to check.`)
+      : tr(`给「${name}」的回复已取消，请打开原对话查看。`,
+        `Your reply to “${name}” was cancelled. Open the original conversation to check.`));
+  }
+
   private showPhase(phase: Phase, name: string, requestId: string, epoch: number, identity: string): void {
     const visible = epoch === this.epoch && identity === this.identity && this.current();
     if (visible) this.feedback.textContent = message(phase);
-    if (phase === "unknown" && !visible && !warnedRequests.has(requestId)) {
-      warnedRequests.add(requestId);
-      reportError(tr(`无法确认给「${name}」的回复是否送达，请打开原对话查看。`,
-        `Delivery of your reply to “${name}” is unconfirmed. Open the original conversation to check.`));
+    if (phase === "cancelled") {
+      this.release(name, requestId, identity);
+      if (visible) this.button.disabled = false;
     }
+    if ((phase === "unknown" || phase === "cancelled") && !visible) this.warn(name, requestId, phase);
   }
 
   private async poll(name: string, requestId: string, epoch: number, identity: string): Promise<void> {
-    // A disappearing row must not hide a later delivery warning for its original request.
-    for (let attempt = 0; attempt < 30; attempt++) {
-      try {
-        const phase = await invoke<Phase>("wait_reply_status", { name, requestId });
+    const watch = Symbol(requestId);
+    pollingRequests.set(requestId, watch);
+    try {
+      // Queued items may legitimately wait a long time. Only a backend outcome ends their watch.
+      while (pollingRequests.get(requestId) === watch) {
+        let phase: Phase;
+        try {
+          phase = await invoke<Phase>("wait_reply_status", { name, requestId });
+        } catch {
+          this.showPhase("unknown", name, requestId, epoch, identity);
+          return;
+        }
         this.showPhase(phase, name, requestId, epoch, identity);
         if (!pending(phase)) return;
-      } catch {
-        this.showPhase("unknown", name, requestId, epoch, identity);
-        return;
+        await new Promise((resolve) => setTimeout(resolve, phase === "queued" ? 10000 : 2000));
       }
-      await new Promise((resolve) => setTimeout(resolve, 1000));
+    } finally {
+      if (pollingRequests.get(requestId) === watch) pollingRequests.delete(requestId);
     }
-    this.showPhase("unknown", name, requestId, epoch, identity);
   }
 }

@@ -1,6 +1,7 @@
 import { describe, expect, it, vi } from "vitest";
 vi.mock("@tauri-apps/api/core", () => ({ invoke: vi.fn() }));
-import { replyIdentity, validReply } from "./waitreply";
+import { invoke } from "@tauri-apps/api/core";
+import { WaitReply, replyIdentity, validReply } from "./waitreply";
 import type { AgentView } from "./format";
 import { recordWaitingOpened } from "./waitingseen";
 import { waitingList, type Task } from "./tasks";
@@ -9,6 +10,31 @@ const agent: AgentView = { name: "a", kind: "codex", cwd: "/w", dir_name: "w", b
   session_id: "s", pane_id: "%1", wait_id: "A", wait_kind: "turn_question", mark: "parked" };
 
 describe("guarded typed reply", () => {
+  it("keeps a long known queue pending and stops after its terminal outcome", async () => {
+    vi.useFakeTimers();
+    try {
+      const phases: string[] = [];
+      const view = Object.create(WaitReply.prototype) as {
+        showPhase(phase: string): void;
+        poll(name: string, requestId: string, epoch: number, identity: string): Promise<void>;
+      };
+      view.showPhase = (phase) => { phases.push(phase); };
+      let reads = 0;
+      vi.mocked(invoke).mockImplementation(async () => (++reads <= 35 ? "queued" : "cancelled") as never);
+      const finished = view.poll("a", "long-queue", 1, "original-wait");
+      await vi.advanceTimersByTimeAsync(350000);
+      await finished;
+      expect(phases).toHaveLength(36);
+      expect(phases.at(-1)).toBe("cancelled");
+      expect(phases).not.toContain("unknown");
+      await vi.advanceTimersByTimeAsync(60000);
+      expect(reads).toBe(36);
+    } finally {
+      vi.useRealTimers();
+      vi.mocked(invoke).mockReset();
+    }
+  });
+
   it("requires every exact destination and excludes native waits", () => {
     expect(replyIdentity(agent)).not.toBeNull();
     expect(replyIdentity({ ...agent, kind: "claude", wait_kind: "turn_done" })).not.toBeNull();

@@ -286,10 +286,12 @@ fn previous_introduction(dir: &Path, prefix: &str, agent: &Agent, startup_pane_p
     Ok(None)
 }
 
-fn active_reply(agent: &Agent, wait_id: &str) -> bool {
+pub fn active_reply(agent: &Agent, wait_id: &str) -> bool {
     use crate::status::WaitKind;
     matches!(agent.kind, Kind::Codex | Kind::Claude)
         && agent.status == Status::NeedsReply
+        // A Stop without a current closing line can leave the previous turn's last_message on screen.
+        && agent.waiting_for.as_deref().is_some_and(|line| !line.trim().is_empty())
         && agent.wait.current.as_ref().is_some_and(|wait| {
             wait.event == "Stop" && matches!(wait.kind, WaitKind::TurnQuestion | WaitKind::TurnDone) && wait.id == wait_id
         })
@@ -789,6 +791,18 @@ fn reply_changed(home: &Path, input: &Input) -> bool {
     })
 }
 
+/// A live pane number can be reused after a tmux restart. Check its owner before taking the
+/// hook record lock, then keep that lock only through the actual paste or Enter.
+fn reply_guard(home: &Path, input: &Input, tmux: &Tmux) -> Res<Option<crate::agent::RecordLock>> {
+    if input.wait_id.is_none() { return Ok(None); }
+    if crate::app_session::pane_owner(tmux, &input.pane).as_deref() != Some(input.agent.as_str()) {
+        return Err("stale_wait".into());
+    }
+    let guard = crate::agent::lock()?;
+    if reply_changed(home, input) { return Err("stale_wait".into()); }
+    Ok(Some(guard))
+}
+
 fn cancel_stale(dest: &Path, input: &mut Input) -> Res<()> {
     input.phase = Phase::Cancelled;
     input.queue_wait = None;
@@ -1118,11 +1132,10 @@ impl InboxPump {
                 let buffer = format!("shifu-input-{}", input.id);
                 let result = (|| {
                     tmux.run(["set-buffer", "-b", &buffer, "--", &input.text])?;
-                    let guard = input.wait_id.as_ref().map(|_| crate::agent::lock()).transpose()?;
-                    if reply_changed(home, &input) {
+                    let Ok(guard) = reply_guard(home, &input, tmux) else {
                         let _ = tmux.run(["delete-buffer", "-b", &buffer]);
                         return Ok(Phase::Cancelled);
-                    }
+                    };
                     tmux.run(["paste-buffer", "-p", "-d", "-b", &buffer, "-t", &input.pane])?;
                     drop(guard);
                     std::thread::sleep(std::time::Duration::from_millis(300));
@@ -1154,10 +1167,7 @@ impl InboxPump {
                     input.turns_ended = turns_ended(home, &input.agent, input.session_id.as_deref());
                     // Hooks write under the record lock and release it before taking the inbox lock.
                     // Hold it only for the last check and key, never for the wait after paste.
-                    let _guard = input.wait_id.as_ref().map(|_| crate::agent::lock()).transpose()?;
-                    if reply_changed(home, &input) {
-                        return Err("stale_wait".into());
-                    }
+                    let _guard = reply_guard(home, &input, tmux)?;
                     tmux.run(["send-keys", "-t", &input.pane, "Enter"])?;
                     Ok::<_, String>(Phase::Written)
                 })();

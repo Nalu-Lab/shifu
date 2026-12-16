@@ -8,7 +8,7 @@ fn fixture(label: &str) -> (PathBuf, Agent) {
     fs::write(home.join("log.jsonl"), "").unwrap();
     let mut agent: Agent = serde_json::from_value(serde_json::json!({
         "name":"demo", "kind":"codex", "command":"codex", "status":"needs_reply", "status_since":1,
-        "cwd":"/work", "created_at":1, "session_id":"s", "pane_id":"%1"
+        "cwd":"/work", "created_at":1, "session_id":"s", "pane_id":"%1", "waiting_for":"Continue?"
     }))
     .unwrap();
     agent.wait.current = Some(crate::agent::Wait {
@@ -114,6 +114,13 @@ fn replacement_during_paste_never_gets_enter() {
     if let Some(dir) = std::env::var_os("SHIFU_REPLY_TEST_CHILD") {
         let home = PathBuf::from(dir);
         let a = current_conversation(&home, "demo").unwrap();
+        // The pane is live and looks like Codex, but its owner cannot be verified.
+        fs::write(home.join("unowned"), "").unwrap();
+        reply(&home, &a, "unowned", "A").unwrap();
+        pump_one(&home, std::slice::from_ref(&a), &Tmux::from_env()).unwrap();
+        assert_eq!(receipt(&home, "demo", "unowned").unwrap().phase, Phase::Cancelled);
+        assert!(!home.join("entered").exists() && !home.join("pasted").exists());
+        fs::remove_file(home.join("unowned")).unwrap();
         reply(&home, &a, "one", "A").unwrap();
         pump_one(&home, &[a], &Tmux::from_env()).unwrap();
         let old = receipt(&home, "demo", "one").unwrap();
@@ -138,7 +145,8 @@ cd "$SHIFU_HOME" || exit 1
 case "$5" in
     list-panes) echo '%1 0 @1 0';;
     capture-pane) if [ "$6" = -J ]; then echo '› Yes'; else echo '› '; fi;;
-    paste-buffer) cp next agents/demo.json;;
+    display-message) if [ "$9" = '#{pane_pid}' ] && [ ! -e unowned ]; then echo "$PPID"; fi;;
+    paste-buffer) touch pasted; cp next agents/demo.json;;
     send-keys) echo Enter >> entered;;
 esac
 "#,
@@ -147,6 +155,7 @@ esac
     fs::set_permissions(&bin, fs::Permissions::from_mode(0o700)).unwrap();
     let status = std::process::Command::new(std::env::current_exe().unwrap())
         .env("SHIFU_REPLY_TEST_CHILD", &home)
+        .env("SHIFU_ID", "demo")
         .env("SHIFU_HOME", &home)
         .env("SHIFU_TMUX", bin)
         .args([

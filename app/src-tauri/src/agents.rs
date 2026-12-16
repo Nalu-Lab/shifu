@@ -138,11 +138,10 @@ pub fn build_view(
         waiting_for: agent.waiting_for.clone(),
         pending_questions: Vec::new(),
         pending_question_ids: Vec::new(),
+        pane_id: agent.pane_id.clone().filter(|_| wait_id.as_deref().is_some_and(|id| shifu::inbox::active_reply(agent, id))),
         wait_kind,
         wait_id,
         session_id: agent.session_id.clone(),
-        // Interrupt and StopFailure can still display the preceding turn's text.
-        pane_id: agent.pane_id.clone().filter(|_| agent.wait.current.as_ref().is_some_and(|w| w.event == "Stop")),
         turn_done: agent.turn_done,
         rev: agent.rev,
         exited: status == Status::Exited,
@@ -729,6 +728,9 @@ mod tests {
         assert_eq!(json["pane_id"], "%1");
         assert_eq!((json["wait_kind"].as_str(), json["wait_id"].as_str()), (Some("turn_question"), Some(id.as_str())));
         record.wait.current.as_mut().unwrap().event = "Interrupt".into();
+        assert!(build_view(&record, &panes(&[("%1", false)]), None, None).pane_id.is_none());
+        record.wait.current.as_mut().unwrap().event = "Stop".into();
+        record.waiting_for = None;
         assert!(build_view(&record, &panes(&[("%1", false)]), None, None).pane_id.is_none());
         // Its pane is gone: it waits on nobody now, whatever the record still says.
         let json = serde_json::to_value(build_view(&record, &panes(&[]), None, None)).unwrap();

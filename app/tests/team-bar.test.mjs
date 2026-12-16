@@ -64,13 +64,17 @@ async function start(browser, server, state) {
           return null;
         }
         case "reply_to_wait": {
+          if (state.replyError) throw state.replyError;
           const agent = state.agents.find((a) => a.name === args.name);
           if (!agent || agent.wait_id !== args.waitId || agent.session_id !== args.sessionId || agent.pane_id !== args.paneId) throw "stale_wait";
           if (state.replies?.[args.waitId]) throw "already_answered";
-          (state.replies ??= {})[args.waitId] = args;
+          if (state.replyStatus !== "cancelled") (state.replies ??= {})[args.waitId] = args;
           return state.replyStatus ?? "queued";
         }
-        case "wait_reply_status": return state.replyStatus ?? "queued";
+        case "wait_reply_status": {
+          if (state.replyStatus === "cancelled") state.replies = {};
+          return state.replyStatus ?? "queued";
+        }
         case "agent_launch_failure": return state.launchFailure ?? null;
         case "task_delete": {
           const gone = state.file.tasks.find((t) => t.id === args.id);
@@ -829,4 +833,55 @@ scene("Reply is limited to identified Claude and Codex turn waits, excluding nat
     const page = await open(guardedState({ kind, wait_kind: "turn_done", turn_done: true }));
     await expect.poll(() => page.locator(".wait-reply:not([hidden]) .wait-reply-open").count()).toBe(1);
   }
+});
+
+scene("confirmed cancellation and stale rejection permit retry; unknown stays reserved", async (open) => {
+  const page = await open({ ...guardedState(), replyStatus: "cancelled" });
+  const row = waitRow(page, "Review release PR");
+  const send = async (text) => {
+    await row.locator(".wait-reply-open").click();
+    await row.getByRole("textbox", { name: "Reply text" }).fill(text);
+    await row.getByRole("button", { name: "Send", exact: true }).click();
+  };
+  await send("First attempt");
+  await expect.poll(() => row.locator(".wait-reply-status").textContent()).toMatch(/cancelled/i);
+  await expect.poll(() => row.locator(".wait-reply-open").isDisabled()).toBe(false);
+  await page.evaluate("window.__state.replyError = 'stale_wait'");
+  await send("Explicit retry");
+  await expect.poll(() => row.locator(".wait-reply-status").textContent()).toMatch(/waiting turn changed/i);
+  expect(await row.locator(".wait-reply-open").isDisabled()).toBe(false);
+  await page.evaluate("window.__state.replyError = null; window.__state.replyStatus = 'unknown'");
+  await send("Last explicit retry");
+  await expect.poll(() => row.locator(".wait-reply-status").textContent()).toMatch(/unconfirmed/i);
+  expect(await row.locator(".wait-reply-open").isDisabled()).toBe(true);
+  expect(await replyCalls(page)).toHaveLength(3);
+});
+
+scene("a cancelled queued reply still warns for its original conversation after the wait changes", async (open) => {
+  const page = await open(guardedState());
+  const row = waitRow(page, "Review release PR");
+  await page.evaluate("window.__hold('wait_reply_status')");
+  await row.locator(".wait-reply-open").click();
+  await row.getByRole("textbox", { name: "Reply text" }).fill("Reply to A");
+  await row.getByRole("button", { name: "Send", exact: true }).click();
+  await expect.poll(() => page.evaluate("window.__parked('wait_reply_status')")).toBe(1);
+  await emitAgents(page, `(a) => a.name === "codex-r" ? { ...a, wait_id: "wait-B" } : a`);
+  await page.evaluate("window.__state.replyStatus = 'cancelled'; window.__unhold('wait_reply_status')");
+  await expect.poll(() => page.locator("body").textContent()).toMatch(/codex-r.*cancelled|cancelled.*codex-r/is);
+  expect(await replyCalls(page)).toHaveLength(1);
+});
+
+scene("an inline reply editor keeps its conversation on screen until cancelled or its wait is replaced", async (open) => {
+  const page = await open(guardedState());
+  const row = waitRow(page, "Review release PR");
+  const names = () => page.evaluate("(window.__calls.on_screen_set ?? []).at(-1)?.names ?? []");
+  await expect.poll(names).not.toContain("codex-r");
+  await row.locator(".wait-reply-open").click();
+  await expect.poll(names).toContain("codex-r");
+  await row.getByRole("button", { name: "Cancel", exact: true }).click();
+  await expect.poll(names).not.toContain("codex-r");
+  await row.locator(".wait-reply-open").click();
+  await expect.poll(names).toContain("codex-r");
+  await emitAgents(page, `(a) => a.name === "codex-r" ? { ...a, wait_id: "wait-B" } : a`);
+  await expect.poll(names).not.toContain("codex-r");
 });

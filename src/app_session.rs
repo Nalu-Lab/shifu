@@ -346,7 +346,7 @@ fn owns(tmux: &Tmux, pane: &str, record: &Agent) -> Owner {
 
 /// The conversation a pane was started for: `SHIFU_ID` in the environment of the pane's process (`new_session_args`,
 /// `open_agent_window` and Resume all set it). `None` when it has none or it cannot be read.
-fn pane_owner(tmux: &Tmux, pane: &str) -> Option<String> {
+pub(crate) fn pane_owner(tmux: &Tmux, pane: &str) -> Option<String> {
     let pid = tmux.run(["display-message", "-p", "-t", pane, "#{pane_pid}"]).ok()?;
     let pid: u32 = pid.trim().parse().ok()?;
     let environ = std::fs::read(format!("/proc/{pid}/environ")).map(|bytes| {
