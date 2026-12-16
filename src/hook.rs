@@ -41,8 +41,8 @@ pub struct HookInput {
     /// The turn's own id (Codex's `turn_id`): two turns that end on the same words differ by it.
     pub turn_id: Option<String>,
     /// Not in the hook's JSON: the question to the person (`shifu ask --you`) this conversation asked in the turn a
-    /// Stop ends, still unanswered (`ask_you::asked_this_turn`). What the turn waits on when it ends with no closing
-    /// message: Codex then sends `last_assistant_message: null` (#459).
+    /// Stop ends, still unanswered (`ask_you::asked_this_turn`), read only when the Stop has no closing line. What the
+    /// turn waits on then: Codex sends `last_assistant_message: null` when its turn ends on the question (#459).
     pub asked_you: Option<String>,
 }
 
@@ -276,13 +276,6 @@ pub fn apply_event(agent: &Agent, event: &str, input: &HookInput, now: u64) -> A
         && let Some(msg) = &input.last_message
     {
         next.last_message = Some(msg.chars().take(LAST_MESSAGE_CHARS).collect());
-    } else if event == "Stop"
-        && !input.from_sub_agent
-        && let Some(question) = &input.asked_you
-    {
-        // A turn that ended on its question to the person, saying nothing after it: the question is its last word,
-        // not the previous turn's message.
-        next.last_message = Some(question.chars().take(LAST_MESSAGE_CHARS).collect());
     }
     next.waiting_for = if !status.is_waiting() {
         None
@@ -457,7 +450,8 @@ fn handle(kind: &str, event: &str) -> Res<()> {
     let mut input = parse_input(&raw);
     // Read before the record lock: the asks and the inbox's turn count are not under it, and this hook alone counts
     // the turn it ends, after saving.
-    if event == "Stop" && !input.from_sub_agent {
+    // Only a Stop with no closing line of its own needs it: the others skip reading the asks.
+    if event == "Stop" && !input.from_sub_agent && input.last_message.as_deref().and_then(closing_line).is_none() {
         input.asked_you = crate::ask_you::asked_this_turn(&agent::shifu_home(), &name, input.session_id.as_deref());
     }
     let lock = agent::lock()?;
@@ -1125,7 +1119,7 @@ mod tests {
         let silent = r#"{"session_id":"s","turn_id":"t1","last_assistant_message":null}"#;
         let asked = HookInput { asked_you: Some("Smoke test:\nwhich color?".into()), ..parse_input(silent) };
         let stopped = apply_event(&before, "Stop", &asked, 5);
-        assert_eq!((stopped.waiting_for.as_deref(), stopped.last_message.as_deref()), (Some("which color?"), Some("Smoke test:\nwhich color?")));
+        assert_eq!((stopped.waiting_for.as_deref(), stopped.last_message.as_deref()), (Some("which color?"), Some("The previous turn's reply.")));
         assert_eq!(wait_of(&stopped).0, WaitKind::TurnQuestion);
         // Without a question asked this turn, a silent Stop still waits on nothing it can name.
         let plain = apply_event(&before, "Stop", &parse_input(silent), 5);

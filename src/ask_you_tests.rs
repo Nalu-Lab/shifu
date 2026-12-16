@@ -384,7 +384,8 @@ fn codex_running() -> Agent {
     a
 }
 
-/// The Stop hook on `a` as `hook::handle` runs it: what was asked this turn is read first, the turn is counted after.
+/// The Stop hook on `a` as `hook::handle` runs it for a Stop with no closing line: what was asked this turn is read
+/// first, the turn is counted after.
 fn stop_hook(home: &Path, a: &Agent, payload: &str) -> Agent {
     let mut input = crate::hook::parse_input(payload);
     input.asked_you = asked_this_turn(home, &a.name, input.session_id.as_deref());
@@ -411,10 +412,10 @@ fn a_codex_turn_that_ends_on_its_question_with_no_closing_message_can_be_answere
     store(&home, &a);
     let id = record(&home, &a, "Demo", vec!["red".into(), "blue".into()], "Smoke test: which color?").unwrap();
     let a = stop_hook(&home, &a, CODEX_STOP_AFTER_ASK);
-    // The turn waits on the question: it is what the row says, not the previous turn's reply.
+    // The turn waits on the question. Its last message stays what the agent last said: nothing is made up for it.
     assert_eq!(a.status, Status::NeedsReply);
     assert_eq!(a.waiting_for.as_deref(), Some("Smoke test: which color?"));
-    assert_eq!(a.last_message.as_deref(), Some("Smoke test: which color?"));
+    assert_eq!(a.last_message.as_deref(), Some("The previous turn's reply."));
     let wait = a.wait.current.clone().expect("the turn's wait");
     assert_eq!((wait.kind, wait.event.as_str()), (WaitKind::TurnQuestion, "Stop"));
     assert!(inbox::active_reply(&a, &wait.id), "the reply path's guard takes this wait");
