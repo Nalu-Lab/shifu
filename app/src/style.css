@@ -5180,10 +5180,10 @@ body.fullscreen.side-hidden .team-bar {
 .wait-actions > .ask-reply:not([hidden]), .wait-actions > .wait-reply:not([hidden]):not(.covered) { display: contents; }
 .wait-actions .wait-reply-quick { margin-right: 2px; }
 .wait-actions .wait-reply-form { flex: 1 1 100%; margin-top: 0; }
-/* Narrow enough that Open and Not now fit beside Other… in the sidebar's usual width; the whole line while it is
-   being typed in or holds a draft. */
+/* Narrow enough that Open and Not now fit beside Other… in the sidebar's usual width; the whole line once it holds a
+   draft. Not on focus alone: leaving the empty field for Not now would move Not now from under the pointer. */
 .wait-actions .ask-other { flex-basis: 6em; }
-.wait-actions .ask-other:is(:focus-within, :has(input:not(:placeholder-shown))) { flex-basis: 100%; }
+.wait-actions .ask-other:has(input:not(:placeholder-shown)) { flex-basis: 100%; }
 .wait-actions :is(.wait-reply-status, .ask-status, .wait-snooze-status) { order: 1; flex: 1 1 100%; padding-left: 0; }
 
 /* "Not now" (decision queue step 5): a quiet button at the end of the row's action line; its times open over the rows

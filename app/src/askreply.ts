@@ -312,6 +312,8 @@ export class AskReply {
         reportError(tr(`给「${agent.name}」的答复没有送出（${reason}），请打开原对话查看。`,
           `Your answer to “${agent.name}” was not sent (${reason}). Open the conversation to check.`));
       } else if (reason.includes("already_answered")) {
+        // Another answer won: the buttons stay out of use, and this one is not marked as the answer.
+        this.chosen = null;
         this.stale = taken();
         this.feedback.textContent = this.stale;
       } else {

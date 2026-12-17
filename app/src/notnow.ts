@@ -127,6 +127,8 @@ export class NotNow {
     this.close();
     if (focused) this.open.focus();
     this.say(text);
+    // Under the button, it may be below the bottom of the sidebar (the times opened upwards there).
+    this.status.scrollIntoView?.({ block: "nearest" });
   }
 
   private close(): void {

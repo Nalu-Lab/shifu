@@ -93,8 +93,8 @@ function scrolled(list: Element): void {
   if (!aim || typeof document.elementFromPoint !== "function") return noteMoved(list);
   const before = aimed.get(list);
   const after = targetAt(list, document.elementFromPoint(aim.x, aim.y));
-  aimed.set(list, after);
   if (before === undefined || before !== after) noteMoved(list);
+  else aimed.set(list, after);
 }
 
 /** The watched list `button` sits in, if any. */
@@ -103,9 +103,13 @@ function listOf(button: Element): Element | null {
   return null;
 }
 
-/** Notes that the rows of `list` moved now. */
+/** Notes that the rows of `list` moved now. What is under the pointer is looked at again: a row that came, went or
+ *  changed height may have put another one there, and a scroll after it is judged from that one. */
 export function noteMoved(list: Element, at = now()): void {
   lists.set(list, at);
+  if (aim && typeof document !== "undefined" && typeof document.elementFromPoint === "function") {
+    aimed.set(list, targetAt(list, document.elementFromPoint(aim.x, aim.y)));
+  }
 }
 
 /** Notes that what lies over the rows of the watched list holding `inside` changed now (a menu opened over them or

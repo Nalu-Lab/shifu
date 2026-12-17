@@ -1720,6 +1720,29 @@ scene("a scroll that leaves the same button under the pointer does not refuse th
   await again.mouse.click(ux, uy);
   await expect.poll(() => replyCalls(again)).toHaveLength(1);
   expect((await replyCalls(again))[0]).toMatchObject({ name: "claude-s", waitId: "wait-S", text: "Yes, go ahead" });
+
+  // The pointer rests on Login bug's Yes; a snoozed row comes back above it, so another row's button is under the
+  // pointer; once that has settled, a scroll brings Login bug's Yes back under it: that scroll is the rows moving too.
+  const third = await open(twoFinished({ snoozed_until: nowSecs() + 3600 }));
+  await third.setViewportSize({ width: 1200, height: 300 });
+  await expect.poll(() => listed(third)).toEqual(["Login bug"]);
+  // As in WebKit, the list does not hold the row in place when one comes back above it.
+  await third.evaluate(`document.querySelector(".side-scroll").style.overflowAnchor = "none"`);
+  const loginYes = waitRow(third, "Login bug").getByRole("button", { name: "Yes, go ahead", exact: true });
+  await scrollTo(third, await loginYes.evaluate((b) => b.getBoundingClientRect().top - document.querySelector(".side-scroll").getBoundingClientRect().top - 20));
+  await settle(third);
+  const [lx, ly] = centre(await loginYes.boundingBox());
+  await third.mouse.move(lx, ly);
+  await emitAgents(third, `(a) => a.name === "codex-r" ? { ...a, snoozed_until: ${nowSecs()} - 1 } : a`);
+  await expect.poll(() => listed(third)).toEqual(["Review release PR", "Login bug"]);
+  await settle(third);
+  const shift = (await loginYes.boundingBox()).y + (await loginYes.boundingBox()).height / 2 - ly;
+  expect(shift).toBeGreaterThan(20);
+  await scrollBy(third, Math.round(shift));
+  expect(await third.evaluate(`document.elementFromPoint(${lx}, ${ly})?.closest(".wait-row")?.querySelector(".wait-task")?.textContent`)).toBe("Login bug");
+  await third.mouse.click(lx, ly);
+  await expect.poll(() => waitRow(third, "Login bug").locator(".wait-reply-status").textContent()).toMatch(/list just changed\. nothing was sent/i);
+  expect(await replyCalls(third)).toHaveLength(0);
 });
 
 scene("a Not now pick refused because the rows moved closes the times, so the row's message is in sight", async (open) => {
@@ -1740,6 +1763,27 @@ scene("a Not now pick refused because the rows moved closes the times, so the ro
   const [sx, sy] = centre(await status.boundingBox());
   expect(await page.evaluate(`!!document.elementFromPoint(${sx}, ${sy})?.closest(".wait-snooze-status")`)).toBe(true);
   expect(await snoozeCalls(page)).toHaveLength(0);
+
+  // At the foot of a short sidebar the times open upwards; the message, under the button, is brought into view.
+  const low = await open(twoFinished());
+  await low.setViewportSize({ width: 1200, height: 480 });
+  await expect.poll(() => listed(low)).toEqual(["Review release PR", "Login bug"]);
+  const lowRow = waitRow(low, "Review release PR");
+  const lowNotNow = lowRow.getByRole("button", { name: "Not now", exact: true });
+  // The window just tall enough to show the button at the sidebar's foot.
+  const room = await lowNotNow.evaluate((b) => document.querySelector(".side-scroll").getBoundingClientRect().bottom - b.getBoundingClientRect().bottom);
+  await low.setViewportSize({ width: 1200, height: Math.round(480 - room + 4) });
+  await settle(low);
+  await lowNotNow.click();
+  await expect.poll(() => lowRow.locator(".wait-snooze-menu").getAttribute("class")).toContain("up");
+  await settle(low);
+  await emitAgents(low, leaves("claude-s"));
+  await expect.poll(() => listed(low)).toEqual(["Review release PR"]);
+  await lowRow.getByRole("menuitem", { name: "In an hour" }).click();
+  const lowStatus = lowRow.locator(".wait-snooze-status");
+  await expect.poll(() => lowStatus.textContent()).toMatch(/list just changed\. nothing was sent/i);
+  const side = await low.locator(".side-scroll").boundingBox();
+  await expect.poll(async () => { const b = await lowStatus.boundingBox(); return b.y >= side.y && b.y + b.height <= side.y + side.height + 1; }).toBe(true);
 });
 
 scene("a Waiting row's title has its first line; Not now ends the action line, after the answers, also from the keyboard", async (open) => {
@@ -1803,6 +1847,12 @@ scene("a question's buttons and Other… are out of use while its answer is on i
   const page = await open(askState());
   const panel = waitRow(page, "Review release PR").locator(".ask-reply");
   await expect.poll(() => panel.isVisible()).toBe(true);
+  // Focusing the empty Other… field moves nothing: leaving it for Not now must not move Not now from the pointer.
+  const notNow = waitRow(page, "Review release PR").getByRole("button", { name: "Not now", exact: true });
+  const still = await notNow.boundingBox();
+  await panel.getByRole("textbox", { name: "Other answer" }).focus();
+  expect(await notNow.boundingBox()).toEqual(still);
+  await panel.getByRole("textbox", { name: "Other answer" }).blur();
   await settle(page);
   await panel.getByRole("button", { name: "Stable", exact: true }).click();
   await expect.poll(() => panel.locator(".ask-status").textContent()).toMatch(/answer queued/i);
@@ -1810,6 +1860,16 @@ scene("a question's buttons and Other… are out of use while its answer is on i
     [e.textContent || e.placeholder, e.disabled, e.classList.contains("ask-chosen"), Number(getComputedStyle(e).opacity) < 0.5]));
   expect(await looks()).toEqual([["Stable", true, true, false], ["Beta", true, false, true], [asked.options[2], true, false, true], ["Other…", true, false, true]]);
   await shot(page, "ask-queued");
+
+  // Another answer already won: nothing is sent, the buttons stay out of use, and this one is not ticked.
+  const won = await open({ ...askState(), answers: { "ask-you-7": { text: "Beta" } } });
+  const lost = waitRow(won, "Review release PR").locator(".ask-reply");
+  await expect.poll(() => lost.isVisible()).toBe(true);
+  await settle(won);
+  await lost.getByRole("button", { name: "Stable", exact: true }).click();
+  await expect.poll(() => lost.locator(".ask-status").textContent()).toMatch(/already answered/i);
+  expect(await lost.locator(".ask-chosen").count()).toBe(0);
+  expect(await lost.locator(".ask-option").evaluateAll((all) => all.every((b) => b.disabled))).toBe(true);
 
   const failing = await open({ ...askState(), answerError: "no route to the pane" });
   const again = waitRow(failing, "Review release PR").locator(".ask-reply");
@@ -1875,6 +1935,8 @@ scene("the daily nudge leaves Notification Center once no wait over a day old is
   await expect.poll(() => nudgeSends(third)).toHaveLength(1);
   await emitAgents(third, leaves("codex-r"));
   await expect.poll(() => listed(third)).toEqual(["Login bug"]);
+  // As in WebKit, the list does not hold the row in place when one comes back above it.
+  await third.evaluate(`document.querySelector(".side-scroll").style.overflowAnchor = "none"`);
   expect(await nudgeRemoves(third)).toEqual([]);
   await emitAgents(third, leaves("claude-s"));
   await expect.poll(() => nudgeRemoves(third)).toEqual([{ agents: ["@nudge"] }]);
