@@ -627,7 +627,7 @@ mod tests {
     #[test]
     fn an_agent_that_is_not_installed_is_named_with_how_to_install_it() {
         use std::os::unix::fs::PermissionsExt;
-        let root = std::env::temp_dir().join(format!("shifu-missing-agent-{}", std::process::id()));
+        let root = crate::test_common::test_dir::root().join(format!("shifu-missing-agent-{}", std::process::id()));
         let bin = root.join("bin");
         std::fs::create_dir_all(&bin).unwrap();
         let empty = root.join("empty");

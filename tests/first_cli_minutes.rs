@@ -11,7 +11,7 @@ use std::process::Command;
 /// records any call, so nothing reaches a real tmux server.
 #[test]
 fn new_with_an_uninstalled_agent_says_how_to_install_it_and_creates_nothing() {
-    let root = std::env::temp_dir().join(format!("shifu-missing-agent-cli-{}", std::process::id()));
+    let root = common::test_dir::root().join(format!("shifu-missing-agent-cli-{}", std::process::id()));
     let _ = fs::remove_dir_all(&root);
     let (home, bin, project) = (root.join("home"), root.join("bin"), root.join("project"));
     for dir in [&home, &bin, &project] {
@@ -51,7 +51,7 @@ fn new_with_an_uninstalled_agent_says_how_to_install_it_and_creates_nothing() {
 /// Shifu"; now the terminal's conversations follow under their own heading. HOME is a temporary folder.
 #[test]
 fn status_right_after_new_shows_the_terminal_workbench_s_conversation() {
-    let root = std::env::temp_dir().join(format!("shifu-status-terminal-{}", std::process::id()));
+    let root = common::test_dir::root().join(format!("shifu-status-terminal-{}", std::process::id()));
     let _ = fs::remove_dir_all(&root);
     let (terminal, app) = (root.join(".shifu"), root.join(".shifu/app"));
     fs::create_dir_all(terminal.join("agents")).unwrap();
@@ -92,7 +92,7 @@ fn executable(path: &std::path::Path, body: &str) {
 /// launch that went ahead ends in a tmux error, not in "not found".
 #[test]
 fn the_preflight_follows_what_the_launch_would_run() {
-    let root = std::env::temp_dir().join(format!("shifu-preflight-{}", std::process::id()));
+    let root = common::test_dir::root().join(format!("shifu-preflight-{}", std::process::id()));
     let _ = fs::remove_dir_all(&root);
     let (home, bin, project) = (root.join("home"), root.join("bin"), root.join("project"));
     fs::create_dir_all(&home).unwrap();
@@ -147,7 +147,7 @@ fn the_preflight_follows_what_the_launch_would_run() {
 /// said so (exit 0, as when the app part works), never shown as "No conversations in Shifu" alone.
 #[test]
 fn status_bounds_and_names_an_unavailable_terminal_list() {
-    let root = std::env::temp_dir().join(format!("shifu-status-bounded-{}", std::process::id()));
+    let root = common::test_dir::root().join(format!("shifu-status-bounded-{}", std::process::id()));
     let _ = fs::remove_dir_all(&root);
     let (terminal, app) = (root.join(".shifu"), root.join(".shifu/app"));
     fs::create_dir_all(terminal.join("agents")).unwrap();
@@ -199,7 +199,7 @@ fn status_bounds_and_names_an_unavailable_terminal_list() {
 /// only on the server's PATH is refused, and a new pane gets the caller's PATH. Real tmux on a private socket.
 #[test]
 fn the_pane_gets_the_path_that_was_checked() {
-    let root = std::env::temp_dir().join(format!("shifu-pane-path-{}", std::process::id()));
+    let root = common::test_dir::root().join(format!("shifu-pane-path-{}", std::process::id()));
     let _ = fs::remove_dir_all(&root);
     let (home, project, old_bin, new_bin) = (root.join("home"), root.join("project"), root.join("old-bin"), root.join("new-bin"));
     fs::create_dir_all(&home).unwrap();
@@ -210,6 +210,8 @@ fn the_pane_gets_the_path_that_was_checked() {
     executable(&old_bin.join("old-agent"), &agent);
     executable(&new_bin.join("new-agent"), &agent);
     let socket = format!("shifu-pane-path-{}", std::process::id());
+    // Stopped, and its socket removed, when the test ends, passed or not.
+    let _socket_server = common::test_dir::TmuxServer::new(shifu::tmux::find_tmux_bin(), socket.clone());
     let new = |name: &str, bin: &std::path::Path| {
         Command::new(env!("CARGO_BIN_EXE_shifu")).args(["new", name, project.to_str().unwrap()])
             .env("SHIFU_HOME", &home).env("SHIFU_SOCKET", &socket).env("HOME", &root)
@@ -257,7 +259,7 @@ fn the_pane_gets_the_path_that_was_checked() {
 /// Real tmux on a private socket; `node` is a stand-in that records what it was given.
 #[test]
 fn a_relative_runtime_override_is_the_project_s() {
-    let root = std::env::temp_dir().join(format!("shifu-relative-runtime-{}", std::process::id()));
+    let root = common::test_dir::root().join(format!("shifu-relative-runtime-{}", std::process::id()));
     let _ = fs::remove_dir_all(&root);
     let (home, project, caller, bin) = (root.join("home"), root.join("project"), root.join("caller"), root.join("bin"));
     for dir in [&home, &project, &caller] {
@@ -267,6 +269,8 @@ fn a_relative_runtime_override_is_the_project_s() {
     executable(&bin.join("node"), &format!("#!/bin/sh\nprintf '%s\\n' \"$1\" > '{}'\nexec sleep 30\n", given.display()));
     fs::write(project.join("runtime.js"), "").unwrap();
     let socket = format!("shifu-relative-runtime-{}", std::process::id());
+    // Stopped, and its socket removed, when the test ends, passed or not.
+    let _socket_server = common::test_dir::TmuxServer::new(shifu::tmux::find_tmux_bin(), socket.clone());
     let new = |target: &std::path::Path| {
         Command::new(env!("CARGO_BIN_EXE_shifu")).args(["new", "stepfun", target.to_str().unwrap()]).current_dir(&caller)
             .env("SHIFU_HOME", &home).env("SHIFU_SOCKET", &socket).env("HOME", &root).env("SHELL", "/bin/sh")
@@ -305,7 +309,7 @@ fn a_relative_runtime_override_is_the_project_s() {
 /// losing that entry (review of #293). Real tmux on a private socket.
 #[test]
 fn an_empty_path_entry_still_finds_the_projects_own_agent() {
-    let root = std::env::temp_dir().join(format!("shifu-empty-path-{}", std::process::id()));
+    let root = common::test_dir::root().join(format!("shifu-empty-path-{}", std::process::id()));
     let _ = fs::remove_dir_all(&root);
     let home = root.join("home");
     fs::create_dir_all(&home).unwrap();
@@ -316,6 +320,8 @@ fn an_empty_path_entry_still_finds_the_projects_own_agent() {
         executable(&root.join(case).join("local-agent"), &format!("#!/bin/sh\n: > '{}/'\"${{PWD##*/}}\"\nexec /bin/sleep 30\n", ran.display()));
     }
     let socket = format!("shifu-empty-path-{}", std::process::id());
+    // Stopped, and its socket removed, when the test ends, passed or not.
+    let _socket_server = common::test_dir::TmuxServer::new(shifu::tmux::find_tmux_bin(), socket.clone());
     let new = |path: &str, case: &str| {
         Command::new(env!("CARGO_BIN_EXE_shifu")).args(["new", "local-agent", root.join(case).to_str().unwrap()])
             .env("SHIFU_HOME", &home).env("SHIFU_SOCKET", &socket).env("HOME", &root).env("SHELL", "/bin/sh")

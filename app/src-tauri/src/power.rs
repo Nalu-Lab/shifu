@@ -365,7 +365,7 @@ mod tests {
 
     fn fixture(preferences: Option<Preferences>, ready: bool) -> (PathBuf, std::sync::Arc<FakeLid>, Power) {
         let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
-        let home = std::env::temp_dir().join(format!("shifu-power-{}-{stamp}", std::process::id()));
+        let home = crate::test_dir::root().join(format!("shifu-power-{}-{stamp}", std::process::id()));
         std::fs::create_dir_all(&home).unwrap();
         if let Some(preferences) = preferences {
             std::fs::write(home.join("power-preferences.json"), serde_json::to_string(&preferences).unwrap()).unwrap();

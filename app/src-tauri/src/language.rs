@@ -136,7 +136,7 @@ mod tests {
 
     #[test]
     fn the_app_s_choice_is_read_from_its_home() {
-        let home = std::env::temp_dir().join(format!("shifu-app-language-{}", std::process::id()));
+        let home = crate::test_dir::root().join(format!("shifu-app-language-{}", std::process::id()));
         std::fs::create_dir_all(&home).unwrap();
         assert_eq!(shifu::lang::choice_in(&home), Choice::Mac);
         shifu::lang::save_choice(&home, Choice::English).unwrap();

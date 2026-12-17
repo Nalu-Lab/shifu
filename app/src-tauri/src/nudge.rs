@@ -68,7 +68,7 @@ mod tests {
     fn own_temp_dir(tag: &str) -> std::path::PathBuf {
         let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
         (0..1000)
-            .map(|n| std::env::temp_dir().join(format!("{tag}-{}-{nanos}-{n}", std::process::id())))
+            .map(|n| crate::test_dir::root().join(format!("{tag}-{}-{nanos}-{n}", std::process::id())))
             .find(|dir| std::fs::create_dir(dir).is_ok())
             .expect("a free folder name")
     }

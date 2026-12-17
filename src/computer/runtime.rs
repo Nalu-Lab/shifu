@@ -549,14 +549,14 @@ mod tests {
             "a relay that sends control.json's path with a few actions only");
         assert!(!relay_is_current(&json!({"ok":false,"error":{"code":"unknown_method"}})), "one from before relayInfo");
         // This relay's own answer is kept.
-        let dir = std::env::temp_dir().join(format!("shifu-relayinfo-{}", std::process::id()));
+        let dir = crate::test_common::test_dir::root().join(format!("shifu-relayinfo-{}", std::process::id()));
         let info = super::super::record::Relay::new(dir.clone()).handle(json!({"id":1,"method":"relayInfo","params":{}}), |_| panic!("forwarded")).unwrap();
         assert!(relay_is_current(&info), "{info}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
     fn screenshot_home(name: &str) -> PathBuf {
-        let home = std::env::temp_dir().join(format!("shifu-shots-{}-{name}", std::process::id()));
+        let home = crate::test_common::test_dir::root().join(format!("shifu-shots-{}-{name}", std::process::id()));
         let _ = fs::remove_dir_all(&home);
         home
     }

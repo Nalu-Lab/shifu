@@ -80,7 +80,7 @@ mod tests {
     #[test]
     fn the_bundled_bin_folder_goes_last_on_the_path_only_when_the_cli_is_there() {
         use std::os::unix::fs::PermissionsExt;
-        let root = std::env::temp_dir().join(format!("shifu-app-bundled-{}", std::process::id()));
+        let root = crate::test_dir::root().join(format!("shifu-app-bundled-{}", std::process::id()));
         let cli = root.join("Contents/Resources/bin/shifu");
         assert_eq!(with_bundled_bin("/a:/b", Some(&cli)), "/a:/b");
         std::fs::create_dir_all(cli.parent().unwrap()).unwrap();

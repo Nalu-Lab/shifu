@@ -1316,7 +1316,7 @@ mod tests {
     #[test]
     fn a_message_queued_behind_a_held_one_reports_the_reason_noted_on_the_first() {
         use crate::inbox::{Input, Phase, QueueWait};
-        let home = std::env::temp_dir().join(format!("shifu-tell-behind-{}", std::process::id()));
+        let home = crate::test_common::test_dir::root().join(format!("shifu-tell-behind-{}", std::process::id()));
         let dir = home.join("inbox/claude-a");
         std::fs::create_dir_all(&dir).unwrap();
         let agent: agent::Agent = serde_json::from_value(serde_json::json!({

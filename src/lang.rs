@@ -217,7 +217,7 @@ mod tests {
         assert_eq!(english_in(r#"{"language":""}"#), None);
         assert_eq!(english_in(r#"{"agent_permissions":"bypass"}"#), None);
         assert_eq!(english_in("not json"), None);
-        let home = std::env::temp_dir().join(format!("shifu-lang-{}", std::process::id()));
+        let home = crate::test_common::test_dir::root().join(format!("shifu-lang-{}", std::process::id()));
         std::fs::create_dir_all(&home).unwrap();
         assert!(!decide(&home, None, || None));
         save_system_language(&home, "en-US").unwrap();
@@ -233,7 +233,7 @@ mod tests {
 
     #[test]
     fn a_home_without_a_recorded_language_follows_the_app_s_record() {
-        let base = std::env::temp_dir().join(format!("shifu-lang-app-{}", std::process::id()));
+        let base = crate::test_common::test_dir::root().join(format!("shifu-lang-app-{}", std::process::id()));
         let (terminal, app) = (base.join("terminal"), base.join("app"));
         std::fs::create_dir_all(&terminal).unwrap();
         std::fs::create_dir_all(&app).unwrap();
@@ -247,7 +247,7 @@ mod tests {
 
     #[test]
     fn the_mac_s_language_comes_before_the_chinese_default() {
-        let base = std::env::temp_dir().join(format!("shifu-lang-mac-{}", std::process::id()));
+        let base = crate::test_common::test_dir::root().join(format!("shifu-lang-mac-{}", std::process::id()));
         let (terminal, app) = (base.join("terminal"), base.join("app"));
         std::fs::create_dir_all(&terminal).unwrap();
         std::fs::create_dir_all(&app).unwrap();
@@ -278,7 +278,7 @@ mod tests {
 
     #[test]
     fn the_app_s_choice_reaches_the_terminal_workbench_unless_it_chose_for_itself() {
-        let base = std::env::temp_dir().join(format!("shifu-lang-cross-{}", std::process::id()));
+        let base = crate::test_common::test_dir::root().join(format!("shifu-lang-cross-{}", std::process::id()));
         let (terminal, app) = (base.join("terminal"), base.join("app"));
         std::fs::create_dir_all(&terminal).unwrap();
         std::fs::create_dir_all(&app).unwrap();
@@ -298,7 +298,7 @@ mod tests {
 
     #[test]
     fn the_choice_is_saved_beside_the_other_settings_and_following_the_mac_removes_it() {
-        let home = std::env::temp_dir().join(format!("shifu-lang-save-{}", std::process::id()));
+        let home = crate::test_common::test_dir::root().join(format!("shifu-lang-save-{}", std::process::id()));
         std::fs::create_dir_all(&home).unwrap();
         assert_eq!(choice_in(&home), Choice::Mac);
         std::fs::write(home.join("settings.json"), r#"{"agent_permissions":"own"}"#).unwrap();

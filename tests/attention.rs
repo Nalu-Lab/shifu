@@ -1,15 +1,16 @@
 //! 「在等你」靠的就是这些：Claude Code 和 Codex 的每个该让对话进列表的事件（要批准、提问、做完了）都把它放进去，
 //! 人回应或 Agent 接着干活后又把它拿出来。`shifu hook` 作为子进程跑，喂各家真实的 hook JSON。
 //! 需要 tmux 的那一条用独立 socket 和临时 SHIFU_HOME，不碰用户的 tmux。
+mod common;
 
 use std::fs;
 use std::io::Write;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::{Command, Stdio};
 
-fn temp_home(tag: &str) -> PathBuf {
-    let dir = std::env::temp_dir().join(format!("shifu-attention-{}-{tag}", std::process::id()));
-    let _ = fs::remove_dir_all(&dir);
+/// Removed when the test drops it.
+fn temp_home(tag: &str) -> common::test_dir::TestDir {
+    let dir = common::test_dir::TestDir::new(&format!("shifu-attention-{tag}"));
     fs::create_dir_all(dir.join("agents")).unwrap();
     dir
 }
@@ -193,6 +194,8 @@ fn simultaneous_hooks_never_lose_the_approval() {
 #[test]
 fn a_waiting_conversation_is_still_waiting_after_a_restart() {
     let socket = format!("shifu-attention-test-{}", std::process::id());
+    // Stopped, and its socket removed, when the test ends, passed or not.
+    let _socket_server = common::test_dir::TmuxServer::new(shifu::tmux::find_tmux_bin(), socket.clone());
     let tmux = shifu::tmux::find_tmux_bin();
     let started = Command::new(&tmux)
         .args(["-L", &socket, "-f", "/dev/null", "new-session", "-d", "-P", "-F", "#{pane_id}", "sleep 120"])

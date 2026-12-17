@@ -22,9 +22,9 @@ impl Drop for Home {
 impl Home {
     fn new(case: &str) -> Home {
         // A fresh folder made here (`create_dir` refuses one already there), so `drop` removes only what it made.
-        let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        // Short: it is in this process's own test folder already, and a saved message's path has a length limit.
         let root = (0..1000)
-            .map(|n| std::env::temp_dir().join(format!("shifu-ask-reply-{case}-{}-{nanos}-{n}", std::process::id())))
+            .map(|n| common::test_dir::root().join(format!("ask-{case}-{n}")))
             .find(|dir| match fs::create_dir(dir) {
                 Ok(()) => true,
                 Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => false,

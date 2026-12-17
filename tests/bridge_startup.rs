@@ -9,7 +9,7 @@ const WELCOME: &str = "  >_ OpenAI Codex (v0.169.0)\n  To get started, describe 
 
 #[test]
 fn only_a_fresh_codex_at_its_empty_welcome_prompt_accepts_the_first_message() {
-    let root = std::env::temp_dir().join(format!("shifu-bridge-startup-{}", std::process::id()));
+    let root = common::test_dir::root().join(format!("shifu-bridge-startup-{}", std::process::id()));
     fs::create_dir_all(&root).unwrap();
     let tmux = root.join("tmux");
     common::write_script(&tmux, r#"#!/bin/sh
@@ -71,7 +71,7 @@ esac
 
 #[test]
 fn an_empty_status_report_does_not_launch_tmux() {
-    let root = std::env::temp_dir().join(format!("shifu-empty-status-{}", std::process::id()));
+    let root = common::test_dir::root().join(format!("shifu-empty-status-{}", std::process::id()));
     fs::create_dir(&root).unwrap();
     let tmux = root.join("tmux");
     common::write_script_mode(&tmux, "#!/bin/sh\ntouch \"$SHIFU_HOME/called\"\nexit 1\n", 0o700);
@@ -88,7 +88,7 @@ fn reports_finish_quietly_when_the_pipe_reader_leaves() {
     use std::os::fd::OwnedFd;
     use std::os::unix::net::UnixStream;
 
-    let root = std::env::temp_dir().join(format!("shifu-closed-report-{}", std::process::id()));
+    let root = common::test_dir::root().join(format!("shifu-closed-report-{}", std::process::id()));
     std::fs::create_dir(&root).unwrap();
     for args in [&["ls"][..], &["status"], &["status", "--json"], &["added"], &["added", "--json"], &["added", "--help"]] {
         let (reader, writer) = UnixStream::pair().unwrap();

@@ -162,7 +162,7 @@ mod tests {
 
     #[test]
     fn both_protocols_use_account_usage_without_starting_a_turn() {
-        let root = std::env::temp_dir().join(format!("shifu-quota-protocol-{}", std::process::id()));
+        let root = crate::test_dir::root().join(format!("shifu-quota-protocol-{}", std::process::id()));
         std::fs::create_dir_all(&root).unwrap();
         let fixture = root.join("client");
         std::fs::write(&fixture, r#"#!/usr/bin/env python3
@@ -216,7 +216,7 @@ for line in sys.stdin:
     #[test]
     #[ignore = "read-only quota requests through the user's installed clients; never sends a prompt"]
     fn live_installed_clients() {
-        let root = std::env::temp_dir().join(format!("shifu-quota-live-{}", std::process::id()));
+        let root = crate::test_dir::root().join(format!("shifu-quota-live-{}", std::process::id()));
         for client in [Client::Codex, Client::Claude] {
             let started = Instant::now();
             let data = read(client, &root.join(client.name())).unwrap();

@@ -24,12 +24,14 @@ fn has_session(socket: &str, name: &str) -> bool {
 #[test]
 fn folders_differing_only_by_dot_and_underscore_get_separate_sessions() {
     if std::env::var_os("SHIFU_COLLISION_TEST_CHILD").is_none() {
-        let dir = std::env::temp_dir().join(format!("shifu-collision-{}", std::process::id()));
+        let dir = common::test_dir::root().join(format!("shifu-collision-{}", std::process::id()));
         fs::create_dir_all(dir.join("bin")).unwrap();
         // The "terminal" conversations run this instead of a login shell: it echoes what is typed into it.
         let shell = dir.join("bin/echo-shell");
         common::write_script(&shell, "#!/bin/sh\nexec cat\n");
         let socket = format!("shifu-app-collision-{}", std::process::id());
+        // Stopped, and its socket removed, when the test ends, passed or not.
+        let _socket_server = common::test_dir::TmuxServer::new(shifu::tmux::find_tmux_bin(), socket.clone());
         let output = Command::new(std::env::current_exe().unwrap())
             .args(["--exact", "folders_differing_only_by_dot_and_underscore_get_separate_sessions", "--nocapture"])
             .env("SHIFU_COLLISION_TEST_CHILD", "1")

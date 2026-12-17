@@ -1,9 +1,10 @@
+mod common;
 use std::process::Command;
 
 /// A home of its own for the CLI: the shell running the tests may point SHIFU_HOME at a real one, whose recorded
 /// language would change the text these tests read.
 fn own_home() -> std::path::PathBuf {
-    let home = std::env::temp_dir().join(format!("shifu-test-home-{}", std::process::id()));
+    let home = common::test_dir::root().join(format!("shifu-test-home-{}", std::process::id()));
     std::fs::create_dir_all(&home).unwrap();
     home
 }
@@ -62,6 +63,8 @@ fn background_only_stops_after_the_real_cli_sees_an_old_helper() {
     let nonce = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
     let home = std::path::PathBuf::from(format!("/tmp/shifu-bg-{}-{nonce}", std::process::id()));
     std::fs::create_dir(&home).unwrap();
+    // In /tmp for a short socket path, and removed when the test ends, passed or not.
+    let _home = common::test_dir::TestDir::adopt(home.clone());
     let socket = home.join("bridge.sock");
     let listener = UnixListener::bind(&socket).unwrap();
     listener.set_nonblocking(true).unwrap();
@@ -130,6 +133,8 @@ fn a_relay_from_before_preparing_is_kept_and_a_refusal_is_recorded_once() {
     let nonce = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
     let home = std::path::PathBuf::from(format!("/tmp/shifu-old-relay-{}-{nonce}", std::process::id()));
     std::fs::create_dir(&home).unwrap();
+    // In /tmp for a short socket path, and removed when the test ends, passed or not.
+    let _home = common::test_dir::TestDir::adopt(home.clone());
     let socket = home.join("bridge.sock");
     let listener = UnixListener::bind(&socket).unwrap();
     listener.set_nonblocking(true).unwrap();
@@ -210,6 +215,8 @@ fn a_cold_stop_starts_no_relay_and_sets_up_no_helper() {
     let nonce = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
     let home = std::path::PathBuf::from(format!("/tmp/shifu-cold-stop-{}-{nonce}", std::process::id()));
     std::fs::create_dir(&home).unwrap();
+    // In /tmp for a short socket path, and removed when the test ends, passed or not.
+    let _home = common::test_dir::TestDir::adopt(home.clone());
     // A stand-in helper that is present (so nothing would be installed) but does nothing, and a HOME with no
     // Shifu.app to install one from: anything that starts a relay leaves its log here.
     let helper = home.join("stand-in-helper");

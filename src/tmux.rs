@@ -519,7 +519,7 @@ mod tests {
 
     #[test]
     fn a_running_server_keeps_its_tmux_then_the_persons_own_then_the_bundled_one() {
-        let dir = std::env::temp_dir().join(format!("shifu-tmux-choice-{}", std::process::id()));
+        let dir = crate::test_common::test_dir::root().join(format!("shifu-tmux-choice-{}", std::process::id()));
         let (mine, bundled) = (dir.join("mine"), dir.join("bundled"));
         fs::create_dir_all(&mine).unwrap();
         fs::create_dir_all(&bundled).unwrap();

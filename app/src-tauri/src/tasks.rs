@@ -523,7 +523,7 @@ fn unconfirmed<'a>(live: &[&'a String], expected: Option<&[String]>) -> Option<&
 mod tests {
     #[test]
     fn a_task_list_written_outside_the_app_is_noticed_once_and_its_first_look_is_not_a_change() {
-        let dir = std::env::temp_dir().join(format!("shifu-tasks-watch-{}", std::process::id()));
+        let dir = crate::test_dir::root().join(format!("shifu-tasks-watch-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("tasks.json");
@@ -694,7 +694,7 @@ mod tests {
 
     #[test]
     fn file_round_trips_and_matches_the_spec_shape() {
-        let dir = std::env::temp_dir().join(format!("shifu-tasks-test-{}", std::process::id()));
+        let dir = crate::test_dir::root().join(format!("shifu-tasks-test-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let cfg = Config { home: dir.clone(), socket: "s".into(), shifu_bin: "shifu".into(), user_statusline: None };
         assert_eq!(read(&cfg).unwrap(), None);
@@ -847,7 +847,7 @@ mod tests {
     }
 
     fn scratch(tag: &str) -> (Config, String) {
-        let home = std::env::temp_dir().join(format!("shifu-tasks-{tag}-{}", std::process::id()));
+        let home = crate::test_dir::root().join(format!("shifu-tasks-{tag}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&home);
         let project = home.join("project");
         std::fs::create_dir_all(&project).unwrap();

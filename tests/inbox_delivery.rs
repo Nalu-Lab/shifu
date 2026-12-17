@@ -25,7 +25,7 @@ struct Fixture {
 /// A fake tmux with one Codex conversation in pane `%1`, and the environment pointing at them.
 fn fixture(name: &str) -> Fixture {
     let _turn = TURN.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-    let root = std::env::temp_dir().join(format!("shifu-inbox-{name}-{}", std::process::id()));
+    let root = common::test_dir::root().join(format!("shifu-inbox-{name}-{}", std::process::id()));
     fs::create_dir_all(root.join("home/agents")).unwrap();
     fs::create_dir_all(root.join("codex/sessions")).unwrap();
     let native_log = root.join("codex/sessions/rollout-native-demo.jsonl");

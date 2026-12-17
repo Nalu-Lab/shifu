@@ -83,7 +83,7 @@ mod tests {
     use super::*;
     #[test]
     fn stale_session_is_hidden_and_malformed_progress_is_reported() {
-        let home = std::env::temp_dir().join(format!("shifu-supervision-{}", std::process::id()));
+        let home = crate::test_common::test_dir::root().join(format!("shifu-supervision-{}", std::process::id()));
         std::fs::create_dir_all(home.join("supervision")).unwrap();
         let agent: Agent = serde_json::from_value(serde_json::json!({
             "name":"codex-demo", "kind":"codex", "command":"codex", "cwd":"/work/demo",

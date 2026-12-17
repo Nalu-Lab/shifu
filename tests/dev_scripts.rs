@@ -114,3 +114,50 @@ fn the_wrapper_refuses_to_run_without_a_command() {
     let out = wrapper().output().expect("run the wrapper");
     assert_eq!(out.status.code(), Some(2));
 }
+
+/// A folder the command left without write permission is still removed (rm alone cannot empty it).
+#[test]
+fn the_wrapper_removes_a_folder_left_read_only() {
+    let out = wrapper()
+        .args(["sh", "-c", r#"mkdir "$SHIFU_HOME" "$SHIFU_HOME/locked" && touch "$SHIFU_HOME/locked/f" && chmod 500 "$SHIFU_HOME/locked" && printf '%s' "$SHIFU_HOME""#])
+        .output()
+        .expect("run the wrapper");
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let home = Path::new(OsStr::from_bytes(&out.stdout));
+    let temp = home.parent().expect("the home sits in the wrapper's folder");
+    assert!(!temp.exists(), "the temporary home is deleted when the command ends: {}", temp.display());
+}
+
+/// A tmux server the command started and left running is stopped: once its socket folder is gone, nothing else
+/// would ever reach it, and it would run until the Mac restarts.
+#[test]
+fn the_wrapper_stops_a_tmux_server_the_command_left_running() {
+    let tmux = shifu::tmux::find_tmux_bin();
+    if Command::new(&tmux).arg("-V").output().map(|o| !o.status.success()).unwrap_or(true) {
+        eprintln!("tmux is not available; skipping");
+        return;
+    }
+    let script = format!(
+        r#"'{0}' -L left -f /dev/null new-session -d -s keep 'sleep 600' && '{0}' -L left display-message -p -t keep '#{{pid}}'"#,
+        tmux.display()
+    );
+    let out = wrapper().env("PATH", path_with(&tmux)).args(["sh", "-c", &script]).output().expect("run the wrapper");
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let pid: i32 = String::from_utf8_lossy(&out.stdout).trim().parse().expect("the server's pid");
+    // SAFETY: signal 0 only checks that the process exists.
+    let running = || unsafe { libc::kill(pid, 0) == 0 };
+    let stopped = (0..100).any(|_| !running() || { std::thread::sleep(std::time::Duration::from_millis(20)); false });
+    if !stopped {
+        // SAFETY: this test started that server, through the wrapper, a moment ago.
+        unsafe { libc::kill(pid, libc::SIGKILL) };
+    }
+    assert!(stopped, "the tmux server {pid} was left running");
+}
+
+/// PATH with the folder of the tmux the tests use first, as the wrapper looks tmux up by name.
+fn path_with(tmux: &Path) -> std::ffi::OsString {
+    let mut path = tmux.parent().map(|d| d.as_os_str().to_os_string()).unwrap_or_default();
+    path.push(":");
+    path.push(std::env::var_os("PATH").unwrap_or_default());
+    path
+}

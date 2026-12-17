@@ -13,7 +13,8 @@ fn has_cjk(text: &str) -> bool {
 
 #[test]
 fn an_english_mac_gets_english_from_the_cli_and_the_session_note() {
-    let home = std::env::temp_dir().join(format!("shifu-english-{}", std::process::id()));
+    // Short: the note names files in it, and its length is checked below.
+    let home = common::test_dir::root().join("english");
     let _ = fs::remove_dir_all(&home);
     fs::create_dir_all(home.join("agents")).unwrap();
     fs::write(home.join("settings.json"), r#"{"agent_permissions":"bypass"}"#).unwrap();
@@ -93,7 +94,7 @@ fn an_english_mac_gets_english_from_the_cli_and_the_session_note() {
 /// and decides the language before switching to the app's home. It now follows what the app recorded.
 #[test]
 fn an_unset_shifu_home_still_follows_the_mac_s_language() {
-    let home = std::env::temp_dir().join(format!("shifu-english-unset-{}", std::process::id()));
+    let home = common::test_dir::root().join(format!("shifu-english-unset-{}", std::process::id()));
     let _ = fs::remove_dir_all(&home);
     fs::create_dir_all(home.join(".shifu/app")).unwrap();
     shifu::lang::save_system_language(&home.join(".shifu/app"), "en-US").unwrap();
@@ -111,7 +112,7 @@ fn an_unset_shifu_home_still_follows_the_mac_s_language() {
 /// lives in its settings.json; its language shows which home it chose).
 #[test]
 fn app_commands_follow_the_app_s_own_choice_with_shifu_home_unset() {
-    let home = std::env::temp_dir().join(format!("shifu-english-choice-{}", std::process::id()));
+    let home = common::test_dir::root().join(format!("shifu-english-choice-{}", std::process::id()));
     let _ = fs::remove_dir_all(&home);
     let app = home.join(".shifu/app");
     fs::create_dir_all(&app).unwrap();
@@ -130,7 +131,7 @@ fn app_commands_follow_the_app_s_own_choice_with_shifu_home_unset() {
 /// as docs/COMPUTER-USE.md says: its `~/.shifu/settings.json` choice of language shows that home was used.
 #[test]
 fn a_cli_only_install_keeps_its_own_computer_settings() {
-    let home = std::env::temp_dir().join(format!("shifu-english-cli-only-{}", std::process::id()));
+    let home = common::test_dir::root().join(format!("shifu-english-cli-only-{}", std::process::id()));
     let _ = fs::remove_dir_all(&home);
     fs::create_dir_all(home.join(".shifu")).unwrap();
     fs::write(home.join(".shifu/settings.json"), r#"{"language":"en"}"#).unwrap();

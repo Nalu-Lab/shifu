@@ -17,6 +17,7 @@ what is written down, not read from the account.
 - Open the pull request early, as a **draft**, with `Closes #<issue>` in its description, so others see the work at once.
 - Keep it to one thing. Found something else on the way? Open a new issue for it.
 - Tests never touch the Shifu that is running on the machine: a temporary `SHIFU_HOME`, a private tmux socket, and `SHIFU_SOCKET`, `TMUX`, `TMUX_PANE` and `SHIFU_ID` unset. Never stop, restart or pair the relay.
+- Tests leave nothing behind. A test's files go in `common::test_dir::root()` or a `TestDir` (`tests/common/test_dir.rs`; the unit tests reach it as `crate::test_common::test_dir` and `crate::test_dir`): that is `<temp>/shifu-tests/<pid>/`, removed when the test process exits, and a folder a killed process left there is removed by a later run once it is a day old. A tmux server a test starts is held by a `TmuxServer`, which stops it and removes its socket. `tests/test_dirs.rs` fails on a test that uses `std::env::temp_dir()` directly.
 - Before marking it ready: the tests for what changed, a test that fails without the change, the full suites (`cargo test`, `cd app && npm test`), and a `changelog.d/<name>.md` in Chinese and English.
 
 ## 3. Review happens on the pull request

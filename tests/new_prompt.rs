@@ -24,7 +24,7 @@ fn wait_for(what: &str, mut ready: impl FnMut() -> bool) {
 
 #[test]
 fn new_prompt_passes_awkward_folder_unchanged() {
-    let dir = std::env::temp_dir().join(format!("shifu-new-prompt-{}", std::process::id()));
+    let dir = common::test_dir::root().join(format!("shifu-new-prompt-{}", std::process::id()));
     let _ = fs::remove_dir_all(&dir);
     let folder = dir.join("it's \"x\" $HOME; `touch pwned1` #(touch pwned2) #{pane_id} 中文 %1 \\ end");
     fs::create_dir_all(&folder).unwrap();
@@ -41,6 +41,8 @@ fn new_prompt_passes_awkward_folder_unchanged() {
     fs::write(&conf_file, format!("{bind}\n")).unwrap();
 
     let socket = format!("shifu-new-prompt-{}", std::process::id());
+    // Stopped, and its socket removed, when the test ends, passed or not.
+    let _socket_server = common::test_dir::TmuxServer::new(shifu::tmux::find_tmux_bin(), socket.clone());
     // The pane says when it is in the folder: tmux's own report of the folder may spell it differently (Ubuntu's
     // tmux 3.4 shows `$` as `\$`), while the binding still passes it exactly.
     let entered = dir.join("entered");

@@ -100,7 +100,7 @@ mod tests {
 
     #[test]
     fn saves_private_credentials_and_forgets_only_the_selected_host() {
-        let folder = std::env::temp_dir().join(format!("shifu-control-store-{}", std::process::id()));
+        let folder = crate::test_dir::root().join(format!("shifu-control-store-{}", std::process::id()));
         fs::create_dir_all(&folder).unwrap();
         let path = folder.join("remote-macs.json");
         assert!(load(&path).unwrap().is_empty());
@@ -120,7 +120,7 @@ mod tests {
         let mut bad = mac(); bad.relay = "http://public.example".into(); assert!(validate(&bad).is_err());
         bad = mac(); bad.credential.key = "bad-key".into(); assert!(validate(&bad).is_err());
         bad = mac(); bad.relay = "https://relay.example/path#secret".into(); assert!(validate(&bad).is_err());
-        let path = std::env::temp_dir().join(format!("shifu-control-corrupt-{}.json", std::process::id()));
+        let path = crate::test_dir::root().join(format!("shifu-control-corrupt-{}.json", std::process::id()));
         fs::write(&path, b"broken").unwrap(); assert!(save(&path, mac()).is_err());
         assert_eq!(fs::read(&path).unwrap(), b"broken"); fs::remove_file(path).unwrap();
     }

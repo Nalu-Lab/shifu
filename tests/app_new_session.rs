@@ -35,9 +35,11 @@ fn sleeper() {
 #[test]
 fn app_conversations_get_their_own_session() {
     if std::env::var_os("SHIFU_APP_NEW_TEST_CHILD").is_none() {
-        let dir = std::env::temp_dir().join(format!("shifu-app-new-{}", std::process::id()));
+        let dir = common::test_dir::root().join(format!("shifu-app-new-{}", std::process::id()));
         fs::create_dir_all(dir.join("project")).unwrap();
         let socket = format!("shifu-app-test-{}", std::process::id());
+        // Stopped, and its socket removed, when the test ends, passed or not.
+        let _socket_server = common::test_dir::TmuxServer::new(shifu::tmux::find_tmux_bin(), socket.clone());
         let output = Command::new(std::env::current_exe().unwrap())
             .args(["--exact", "app_conversations_get_their_own_session", "--nocapture"])
             .env("SHIFU_APP_NEW_TEST_CHILD", "1")
@@ -275,6 +277,8 @@ fn app_conversations_get_their_own_session() {
 
     // 8. The app's server under a name of its own (`SHIFU_APP_SOCKET`): its mark says it is the app's.
     let custom = format!("review-custom-desktop-{}", std::process::id());
+    // Stopped, and its socket removed, when the test ends, passed or not.
+    let _custom_server = common::test_dir::TmuxServer::new(shifu::tmux::find_tmux_bin(), custom.clone());
     tmux(&custom, &["-f", "/dev/null", "new-session", "-d", "-s", "shifu", "-n", "home", "sleep 600"]);
     tmux(&custom, &["set-option", "-g", "@shifu_app", "1"]);
     let out = Command::new(env!("CARGO_BIN_EXE_shifu")).args(["new", "terminal", project]).env("SHIFU_SOCKET", &custom).output().unwrap();

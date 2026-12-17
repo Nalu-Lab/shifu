@@ -761,7 +761,7 @@ mod tests {
     }
 
     fn temp_home(tag: &str) -> std::path::PathBuf {
-        let dir = std::env::temp_dir().join(format!("shifu-perms-{tag}-{}", std::process::id()));
+        let dir = crate::test_common::test_dir::root().join(format!("shifu-perms-{tag}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         dir
     }
@@ -912,7 +912,7 @@ mod tests {
 
     #[test]
     fn guide_done_is_kept_beside_the_permission_choice() {
-        let dir = std::env::temp_dir().join(format!("shifu-guide-{}", std::process::id()));
+        let dir = crate::test_common::test_dir::root().join(format!("shifu-guide-{}", std::process::id()));
         let path = dir.join("settings.json");
         assert!(!guide_done_in(&path));
         save_permissions_in(&path, Permissions::Own).unwrap();
@@ -927,7 +927,7 @@ mod tests {
 
     #[test]
     fn team_intro_seen_and_the_default_mode_are_their_own_settings() {
-        let dir = std::env::temp_dir().join(format!("shifu-team-mode-{}", std::process::id()));
+        let dir = crate::test_common::test_dir::root().join(format!("shifu-team-mode-{}", std::process::id()));
         let path = dir.join("settings.json");
         assert!(!flag_in(&path, TEAM_INTRO_SEEN), "no file");
         assert!(!team_by_default_in(&path), "no file: Simple");
@@ -953,7 +953,7 @@ mod tests {
 
     #[test]
     fn shown_roles_are_undecided_until_saved_and_an_empty_choice_stays_empty() {
-        let dir = std::env::temp_dir().join(format!("shifu-roles-{}", std::process::id()));
+        let dir = crate::test_common::test_dir::root().join(format!("shifu-roles-{}", std::process::id()));
         let path = dir.join("settings.json");
         assert_eq!(shown_roles_in(&path), Ok(None), "no file");
         save_setting_in(&path, "guide_done", json!(true)).unwrap();
@@ -973,7 +973,7 @@ mod tests {
     #[test]
     fn a_settings_file_that_cannot_be_read_is_an_error_not_an_undecided_choice() {
         use std::os::unix::fs::PermissionsExt;
-        let dir = std::env::temp_dir().join(format!("shifu-roles-unreadable-{}", std::process::id()));
+        let dir = crate::test_common::test_dir::root().join(format!("shifu-roles-unreadable-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("settings.json");
         for text in ["not json", "[]", r#"{"shown_roles": []"#] {

@@ -287,7 +287,7 @@ mod tests {
         // The cuts have to be on the same clock as the records, or every 2026 record lands in "today".
         let week_from = utc_seconds("2026-11-10T00:00:00Z").unwrap();
         let today_from = utc_seconds("2026-11-17T00:00:00Z").unwrap();
-        let root = std::env::temp_dir().join(format!("shifu-qwen-{}", std::process::id()));
+        let root = crate::test_dir::root().join(format!("shifu-qwen-{}", std::process::id()));
         let _ = fs::remove_dir_all(&root);
         let chats = root.join("projects").join("-w").join("chats");
         fs::create_dir_all(&chats).unwrap();
@@ -356,7 +356,7 @@ mod tests {
 
     #[test]
     fn asks_the_installed_client_for_the_report_only() {
-        let root = std::env::temp_dir().join(format!("shifu-qwen-bl-{}", std::process::id()));
+        let root = crate::test_dir::root().join(format!("shifu-qwen-bl-{}", std::process::id()));
         let _ = fs::remove_dir_all(&root);
         fs::create_dir_all(&root).unwrap();
         let script = root.join("bl");
@@ -377,7 +377,7 @@ mod tests {
     /// A client that answers with an error rather than a report must not pass as a plan without limits.
     #[test]
     fn a_failed_call_is_reported_as_the_reason_it_failed() {
-        let root = std::env::temp_dir().join(format!("shifu-qwen-bl-fail-{}", std::process::id()));
+        let root = crate::test_dir::root().join(format!("shifu-qwen-bl-fail-{}", std::process::id()));
         let _ = fs::remove_dir_all(&root);
         fs::create_dir_all(&root).unwrap();
         let script = root.join("bl");
@@ -394,7 +394,7 @@ mod tests {
 
     #[test]
     fn a_report_printed_just_before_exit_is_read_in_full() {
-        let root = std::env::temp_dir().join(format!("shifu-qwen-bl-big-{}", std::process::id()));
+        let root = crate::test_dir::root().join(format!("shifu-qwen-bl-big-{}", std::process::id()));
         let _ = fs::remove_dir_all(&root);
         fs::create_dir_all(&root).unwrap();
         let script = root.join("bl");
@@ -410,7 +410,7 @@ mod tests {
 
     #[test]
     fn a_stalled_client_is_killed_and_reaped_with_its_children() {
-        let root = std::env::temp_dir().join(format!("shifu-qwen-bl-stall-{}", std::process::id()));
+        let root = crate::test_dir::root().join(format!("shifu-qwen-bl-stall-{}", std::process::id()));
         let _ = fs::remove_dir_all(&root);
         fs::create_dir_all(&root).unwrap();
         let script = root.join("bl");

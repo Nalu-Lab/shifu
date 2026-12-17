@@ -5,7 +5,7 @@ use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
 fn temp(name: &str) -> PathBuf {
-    let dir = std::env::temp_dir().join(format!("shifu-record-{}-{name}", std::process::id()));
+    let dir = crate::test_common::test_dir::root().join(format!("shifu-record-{}-{name}", std::process::id()));
     let _ = fs::remove_dir_all(&dir);
     dir
 }

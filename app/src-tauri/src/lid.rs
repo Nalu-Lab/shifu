@@ -392,7 +392,7 @@ mod tests {
         fn authorize(&self) -> Result<(), String> { panic!("tests must never request admin permission") }
     }
     fn fixture(name: &str) -> (Lid, Arc<Mutex<FakeState>>) {
-        let home = std::env::temp_dir().join(format!("shifu-lid-{}-{name}", std::process::id()));
+        let home = crate::test_dir::root().join(format!("shifu-lid-{}-{name}", std::process::id()));
         std::fs::create_dir_all(&home).unwrap();
         let state = Arc::new(Mutex::new(FakeState { disabled: false, health: SAFE, switches: vec![], fail_restore: false, read_failures: 0 }));
         (Lid::new(home.join("lid.json"), Arc::new(Fake { state: state.clone() })), state)
@@ -565,7 +565,7 @@ mod tests {
 
     #[test]
     fn recovery_keeps_the_record_of_an_app_that_took_over_meanwhile() {
-        let home = std::env::temp_dir().join(format!("shifu-lid-{}-takeover", std::process::id()));
+        let home = crate::test_dir::root().join(format!("shifu-lid-{}-takeover", std::process::id()));
         std::fs::create_dir_all(&home).unwrap();
         let file = home.join("lid.json");
         // pid 0x7ffffffe is not a running process.
@@ -662,7 +662,7 @@ mod tests {
     #[cfg(target_os = "macos")]
     #[test]
     fn native_status_reads_real_thermal_battery_and_sleep_without_changing_them() {
-        let system = System::new(&std::env::temp_dir());
+        let system = System::new(&crate::test_dir::root());
         let before = System::disabled().unwrap();
         let o = system.observe().unwrap();
         eprintln!("native power observation: {}", serde_json::json!({"disabled": o.disabled, "thermal": o.health.thermal, "on_battery": o.health.on_battery, "percent": o.health.percent}));

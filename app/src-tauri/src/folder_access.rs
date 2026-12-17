@@ -289,6 +289,8 @@ mod tests {
     #[test]
     fn missing_directory_and_unavailable_server_are_distinct() {
         let socket = format!("shifu-check-missing-{}", std::process::id());
+        // Stopped, and its socket removed, when the test ends, passed or not.
+        let _socket_server = crate::test_dir::TmuxServer::new(shifu::tmux::find_tmux_bin(), socket.clone());
         assert_eq!(probe("/dev/null/missing", None).0, Access::List);
         assert_eq!(
             probe("/dev/null/missing", Some(&socket)),
@@ -307,7 +309,7 @@ mod tests {
     #[cfg(target_os = "macos")]
     #[test]
     fn directory_listing_write_and_read_fail_independently() {
-        let dir = std::env::temp_dir()
+        let dir = crate::test_dir::root()
             .canonicalize()
             .unwrap()
             .join(format!("shifu-denied-{}", std::process::id()));
@@ -353,9 +355,11 @@ mod tests {
     #[test]
     fn isolated_server_preserves_both_panes_and_files() {
         let socket = format!("shifu-check-{}", std::process::id());
+        // Stopped, and its socket removed, when the test ends, passed or not.
+        let _socket_server = crate::test_dir::TmuxServer::new(shifu::tmux::find_tmux_bin(), socket.clone());
         let tmux = shifu::tmux::tmux_bin_for(&socket);
 
-        let dir = std::env::temp_dir().join(format!("{} '#{{pid}} $(false)", socket));
+        let dir = crate::test_dir::root().join(format!("{} '#{{pid}} $(false)", socket));
         fs::create_dir(&dir).unwrap();
         let conf = dir.join("tmux.conf");
         fs::write(&conf, "set -g @shifu_start_version 0.0.1\n").unwrap();

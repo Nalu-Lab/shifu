@@ -407,7 +407,7 @@ fn restored_sessions_and_activity_without_startup_callbacks() {
         else { fixture(&scenario) }
         return;
     }
-    let root = std::env::temp_dir().join(format!("shifu-restore-status-{}", std::process::id()));
+    let root = common::test_dir::root().join(format!("shifu-restore-status-{}", std::process::id()));
     fs::create_dir_all(&root).unwrap();
     let tmux = root.join("tmux");
     common::write_script(&tmux, r#"#!/bin/sh

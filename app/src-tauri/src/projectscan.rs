@@ -387,7 +387,7 @@ fn on_volume(path: &Path) -> bool {
 /// Records that are not a place to work: the home folder and above, temporary folders, hidden folders under the
 /// home folder (Shifu's own bot folders, `~/.claude`), and the folders the scan skips.
 fn not_a_workspace(home: &Path, path: &Path) -> bool {
-    let temp = std::env::temp_dir();
+    let temp = crate::test_dir::root();
     let tmp_roots = [Path::new("/tmp"), Path::new("/private/tmp"), Path::new("/var/folders"), Path::new("/private/var/folders"), temp.as_path()];
     let in_temp = !path.starts_with(home) && tmp_roots.iter().any(|t| path.starts_with(t));
     if !path.is_absolute() || home.starts_with(path) || in_temp {
@@ -586,7 +586,7 @@ mod tests {
     use super::*;
 
     fn tmp(name: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!("shifu-projectscan-{name}-{}", std::process::id()));
+        let dir = crate::test_dir::root().join(format!("shifu-projectscan-{name}-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         dir
@@ -645,7 +645,7 @@ mod tests {
     /// A new folder for one test, under a name nobody else has; it fails rather than reuse one that exists.
     fn fresh(name: &str) -> PathBuf {
         let nanos = std::time::SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
-        let dir = std::env::temp_dir().join(format!("shifu-known-{name}-{}-{nanos}", std::process::id()));
+        let dir = crate::test_dir::root().join(format!("shifu-known-{name}-{}-{nanos}", std::process::id()));
         fs::create_dir(&dir).unwrap();
         // macOS hands out /var/folders/... through a symlink; the real path is what the records would hold.
         fs::canonicalize(&dir).unwrap()
@@ -747,7 +747,7 @@ mod tests {
     }
 
     fn fresh_missing() -> PathBuf {
-        let p = std::env::temp_dir().join(format!("shifu-known-never-made-{}", std::process::id()));
+        let p = crate::test_dir::root().join(format!("shifu-known-never-made-{}", std::process::id()));
         assert!(!p.exists());
         p
     }

@@ -456,7 +456,7 @@ mod tests {
         }
     }
     fn fixture(name: &str) -> Dir {
-        let dir = std::env::temp_dir().join(format!("shifu-preview-{name}-{}", std::process::id()));
+        let dir = crate::test_dir::root().join(format!("shifu-preview-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         for (file, body) in [
             ("site/index.html", "<p>hi</p>"),

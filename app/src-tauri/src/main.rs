@@ -1,3 +1,7 @@
+/// Test folders and tmux servers that clean up after themselves, shared with the CLI's tests.
+#[cfg(test)]
+#[path = "../../../tests/common/test_dir.rs"]
+mod test_dir;
 mod agents;
 mod bots;
 mod antigravity;

@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 fn temp_home(tag: &str) -> PathBuf {
-    let dir = std::env::temp_dir().join(format!("shifu-test-{}-{}", std::process::id(), tag));
+    let dir = common::test_dir::root().join(format!("shifu-test-{}-{}", std::process::id(), tag));
     let _ = fs::remove_dir_all(&dir);
     fs::create_dir_all(dir.join("agents")).unwrap();
     dir
@@ -359,7 +359,7 @@ fn a_told_turn_reports_back_to_its_sender_when_it_finishes() {
 #[test]
 fn a_new_conversation_in_a_quiet_task_queues_nothing_for_the_lead() {
     let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
-    let home = std::env::temp_dir().join(format!("shifu-test-quiet-join-{}-{stamp}", std::process::id()));
+    let home = common::test_dir::root().join(format!("shifu-test-quiet-join-{}-{stamp}", std::process::id()));
     fs::create_dir(&home).unwrap();
     fs::create_dir(home.join("agents")).unwrap();
     let notes = |home: &Path| fs::read_dir(home.join("inbox/claude-lead")).map(|d| d.flatten()

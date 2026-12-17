@@ -1,13 +1,14 @@
 //! Guide discovery is delivered through real hook subprocesses, without starting an agent CLI.
+mod common;
 use serde_json::{Value, json};
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
-fn home(tag: &str, kind: &str, session: Option<&str>) -> PathBuf {
-    let path = std::env::temp_dir().join(format!("shifu-guide-hook-{}-{tag}", std::process::id()));
-    let _ = fs::remove_dir_all(&path);
+/// Removed when the test drops it.
+fn home(tag: &str, kind: &str, session: Option<&str>) -> common::test_dir::TestDir {
+    let path = common::test_dir::TestDir::new(&format!("shifu-guide-hook-{tag}"));
     fs::create_dir_all(path.join("agents")).unwrap();
     fs::write(path.join("agents/agent.json"), json!({
         "name":"agent", "kind":kind, "command":kind, "cwd":"/tmp", "created_at":100,

@@ -1130,7 +1130,7 @@ mod tests {
     use super::*;
     use std::sync::Arc;
     fn fixture(tag: &str) -> PathBuf {
-        let home = std::env::temp_dir().join(format!("shifu-sign-{tag}-{}", std::process::id()));
+        let home = crate::test_common::test_dir::root().join(format!("shifu-sign-{tag}-{}", std::process::id()));
         fs::create_dir(&home).unwrap();
         fs::write(home.join("tasks.json"), r#"{"tasks":[{"id":"t-1","name":"Game","agents":["a"]},{"id":"t-2","name":"Other","agents":["b"]}]}"#).unwrap();
         home
@@ -1170,7 +1170,7 @@ mod tests {
 
     #[test]
     fn task_membership_tells_no_task_from_an_unknown_one() {
-        let home = std::env::temp_dir().join(format!("shifu-membership-{}", std::process::id()));
+        let home = crate::test_common::test_dir::root().join(format!("shifu-membership-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&home);
         std::fs::create_dir_all(&home).unwrap();
         assert_eq!(task_membership(&home, "a"), Ok(None), "no task list: in no task");

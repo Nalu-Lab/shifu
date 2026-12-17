@@ -1,3 +1,4 @@
+mod common;
 use shifu::agent::{Agent, Kind};
 use shifu::hook::{apply_event, parse_input};
 use shifu::launch::{Permissions, agent_command, model_flags, resume_command};
@@ -45,7 +46,7 @@ fn antigravity_hooks_capture_conversation_and_follow_the_execution_loop() {
 #[test]
 fn antigravity_neutral_hooks_update_only_their_own_shifu_agent() {
     use std::{fs, io::Write, process::{Command, Stdio}};
-    let root = std::env::temp_dir().join(format!("shifu-agy-hook-{}", std::process::id()));
+    let root = common::test_dir::root().join(format!("shifu-agy-hook-{}", std::process::id()));
     fs::create_dir_all(root.join("agents")).unwrap();
     let path = root.join("agents/agy-test.json");
     let config = shifu::launch::antigravity_config("{}", env!("CARGO_BIN_EXE_shifu")).unwrap().unwrap();

@@ -23,3 +23,6 @@ pub fn write_script_mode(path: &Path, text: impl AsRef<str>, mode: u32) {
         .arg(path).arg(text.as_ref()).arg(format!("{mode:o}")).status().unwrap();
     assert!(status.success(), "could not write {}: {status}", path.display());
 }
+
+/// Test folders and tmux servers that clean up after themselves.
+pub mod test_dir;

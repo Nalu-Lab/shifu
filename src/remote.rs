@@ -85,7 +85,7 @@ mod tests {
 
     #[test]
     fn the_gateway_s_own_web_pages_are_used_unless_given() {
-        let dir = std::env::temp_dir().join(format!("shifu-remote-web-{}", std::process::id()));
+        let dir = crate::test_common::test_dir::root().join(format!("shifu-remote-web-{}", std::process::id()));
         std::fs::create_dir_all(dir.join("web")).unwrap();
         std::fs::write(dir.join("web/index.html"), "").unwrap();
         let gateway = dir.join("shifu-remote");

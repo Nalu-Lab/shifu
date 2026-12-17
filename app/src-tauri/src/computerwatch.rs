@@ -636,7 +636,7 @@ mod tests {
     struct Home(PathBuf);
     impl Home {
         fn new(tag: &str) -> Home {
-            let path = std::env::temp_dir().join(format!("shifu-watch-{tag}-{}-{:?}", std::process::id(), SystemTime::now()
+            let path = crate::test_dir::root().join(format!("shifu-watch-{tag}-{}-{:?}", std::process::id(), SystemTime::now()
                 .duration_since(UNIX_EPOCH).unwrap().as_nanos()));
             fs::create_dir_all(path.join("actions/shots")).unwrap();
             Home(path)
@@ -695,7 +695,7 @@ mod tests {
 
     #[test]
     fn a_missing_home_has_no_actions_and_a_default_switch() {
-        let missing = std::env::temp_dir().join("shifu-watch-no-such-home");
+        let missing = crate::test_dir::root().join("shifu-watch-no-such-home");
         assert_eq!(read_actions(&missing, 10), (Vec::new(), 0));
         let (control, error) = read_control(&missing);
         assert_eq!(Value::Object(control), json!({"v":1,"stopped":false,"stoppedAt":null,"stopGeneration":0,"overlay":false}));
@@ -1073,7 +1073,7 @@ mod tests {
         // The relay's place: HOME and SHIFU_COMPUTER_HOME do not move it (only the relay's debug-build test
         // overrides would: SHIFU_COMPUTER_TEST_FIXED_HOME, or a temporary SHIFU_HOME, which keeps it beside itself).
         let temporary = std::env::var_os("SHIFU_HOME").map(PathBuf::from).is_some_and(|h| {
-            let temp = std::env::temp_dir();
+            let temp = crate::test_dir::root();
             [temp.canonicalize().unwrap_or(temp.clone()), temp, PathBuf::from("/tmp"), PathBuf::from("/private/tmp")].iter().any(|t| h.starts_with(t))
         });
         if std::env::var_os("SHIFU_COMPUTER_TEST_FIXED_HOME").is_none() && !temporary {

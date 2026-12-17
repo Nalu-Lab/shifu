@@ -1,4 +1,5 @@
 //! Sign from a process launched inside a real isolated tmux pane. Its child's environment is not proof of authorship.
+mod common;
 use std::{
     fs,
     path::{Path, PathBuf},
@@ -58,7 +59,7 @@ fn sign_from_pane() {
 
 #[test]
 fn only_the_verified_pane_can_sign_its_task_and_display_the_result() {
-    let fake_user = std::env::temp_dir().join(format!("shifu-sign-live-{}", std::process::id()));
+    let fake_user = common::test_dir::root().join(format!("shifu-sign-live-{}", std::process::id()));
     let root = fake_user.join(".shifu");
     fs::create_dir_all(root.join("agents")).unwrap();
     let bin = env!("CARGO_BIN_EXE_shifu");
@@ -302,7 +303,7 @@ fn sign_when_asked() {
 
 #[test]
 fn a_conversation_still_signs_after_its_pane_moves_to_another_page_and_nobody_else_can() {
-    let user = std::env::temp_dir().join(format!("shifu-sign-moved-{}", std::process::id()));
+    let user = common::test_dir::root().join(format!("shifu-sign-moved-{}", std::process::id()));
     let root = user.join(".shifu");
     let (mine, theirs) = (root.join("mine"), root.join("theirs"));
     for dir in [&root.join("agents"), &mine, &theirs] {
@@ -377,7 +378,7 @@ fn a_master_sign_off_from_a_shifu_pane_is_refused_whichever_home_the_caller_name
         said.starts_with("false ")
             && (said.contains("Use your own terminal for a master sign-off") || said.contains("请从自己的终端进行师傅签字"))
     };
-    let user = std::env::temp_dir().join(format!("shifu-sign-master-{}", std::process::id()));
+    let user = common::test_dir::root().join(format!("shifu-sign-master-{}", std::process::id()));
     let workbench = user.join(".shifu");
     let app = workbench.join("app");
     let elsewhere = user.join("elsewhere");
@@ -435,7 +436,7 @@ fn a_master_sign_off_from_a_shifu_pane_is_refused_whichever_home_the_caller_name
 
 #[test]
 fn default_status_includes_signatures_from_both_homes_without_live_conversations() {
-    let root = std::env::temp_dir().join(format!("shifu-sign-both-{}", std::process::id()));
+    let root = common::test_dir::root().join(format!("shifu-sign-both-{}", std::process::id()));
     let terminal = root.join(".shifu");
     let app = terminal.join("app");
     for (home, name) in [(&terminal, "Terminal game"), (&app, "App game")] {
@@ -481,7 +482,7 @@ fn default_status_includes_signatures_from_both_homes_without_live_conversations
 
 #[test]
 fn automatic_task_names_use_the_first_display_title_or_the_saved_task_name() {
-    let root = std::env::temp_dir().join(format!("shifu-sign-titles-{}", std::process::id()));
+    let root = common::test_dir::root().join(format!("shifu-sign-titles-{}", std::process::id()));
     fs::create_dir_all(root.join("agents")).unwrap();
     for (name, label) in [("plain", None), ("titled", Some("Design review"))] {
         let row = serde_json::json!({"name":name,"label":label,"kind":"other","command":"echo","cwd":"/tmp","created_at":1,"status":"idle","status_since":1});
