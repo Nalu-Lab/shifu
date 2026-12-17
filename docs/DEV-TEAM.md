@@ -65,15 +65,19 @@ going. When a batch ships, the report says what went out, what is not verified, 
 
 ### Checks Eddie added on December 16, 2026
 
-After an evaluation of how the team builds and tests (issue #454), Eddie said yes to these:
+After an evaluation of how the team builds and tests (issue #454), Eddie said yes to these, and changed one the same day:
 
 - **One builder at a time on the same screen.** Two builders changing the same view in parallel cost four extra
   review rounds on #441. Work on one screen goes to one builder, in order.
 - **A real-agent smoke test before each release.** `scripts/dev/smoke-real-agents.sh` runs real Claude Code and Codex
   in a temporary `SHIFU_HOME` on a private tmux, on the release commit, before the tag. Its full summary goes on the
   release pull request (docs/RELEASING.md). It spends a little API usage, which Eddie approved for this purpose.
-- **Eddie's five-minute check after each release.** The report that a release went out ends with a short list of
-  that release's new things to try on screen; what he finds goes on the tracker issue.
+- **The team checks, Eddie gives feedback** (Eddie, later the same day: "i need u to check everything for me not let
+  me do the work or simply verify, but feedback and based on my feedback to finish"). He is not handed a list of
+  things to try. After each release the Tester checks the release's new things the way a person would on screen, in
+  a headless browser against a temporary `SHIFU_HOME` with real agents where needed, and the report shows him what
+  it saw, with screenshots. What only a real macOS screen can show (native notifications, focus, Finder drags) is
+  listed as not verified, never handed to him. He answers with feedback, and the team finishes from it.
 - **An eval every two days.** The Lead posts the next "Eval N" comment on issue #454, measuring the same eight things
   each time for the pull requests merged since the last one, says what improved and what did not, and picks at most
   two changes for the next period.
