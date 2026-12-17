@@ -558,6 +558,8 @@ fn displayed_link_label(label: &str) -> std::borrow::Cow<'_, str> {
 }
 
 fn markdown_links(text: &str, mut visit: impl FnMut(&str, &str)) {
+    // Many short links can share a long line. Find its end only once.
+    let mut line_end = 0;
     for (at, _) in text.match_indices("](") {
         // A title may span lines. Bound the lookback even for malformed transcripts.
         let start = text.ceil_char_boundary(at.saturating_sub(256 * 4 + 1));
@@ -568,7 +570,11 @@ fn markdown_links(text: &str, mut visit: impl FnMut(&str, &str)) {
         if label.trim().is_empty() || label.chars().count() > 256 || label.contains(']') {
             continue;
         }
-        let Some(destination) = text[at + 2..].lines().next() else { continue };
+        let dest_start = at + 2;
+        if dest_start > line_end {
+            line_end = text[dest_start..].find('\n').map_or(text.len(), |offset| dest_start + offset);
+        }
+        let destination = &text[dest_start..line_end];
         let target = if let Some(angle) = destination.strip_prefix('<') {
             let Some(end) = angle.find('>') else { continue };
             if !angle[end + 1..].starts_with(')') { continue }

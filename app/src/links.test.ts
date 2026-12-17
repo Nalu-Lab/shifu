@@ -554,6 +554,15 @@ describe("Codex underlined file titles", () => {
     expect(cells[links[0][0].start]).toEqual({ x: 3, y: 1, w: 2, underlined: true });
   });
 
+  it("keeps each line when a single title names two places in the same file", () => {
+    const { text, cells } = glueRows(styled("Source", ["Source"]), 0);
+    const [hits] = underlinedFileLinks(text, cells, [45, 145].map(line => ({
+      label: "Source", target: "/tmp/page.html#L" + line,
+    })));
+    expect(hits.map(hit => hit.line)).toEqual([45, 145]);
+    expect(hits[0].files).toEqual([45, 145].map(line => ({ paths: ["/tmp/page.html"], line })));
+  });
+
   it("binds a title repeated for several files to all of them", () => {
     const { text, cells } = glueRows(styled("• PDF 审阅 · Word 编辑", ["PDF 审阅"]), 0);
     const repeated = [
@@ -566,7 +575,7 @@ describe("Codex underlined file titles", () => {
     // The terminal registers the first existing candidate before opening its menu.
     for (const existing of ["/cv/简历-agent.pdf", "/cv/data.pdf"]) {
       const hit = links[0].find((candidate) => candidate.target === existing);
-      expect(hit?.files).toEqual([["/cv/%E7%AE%80%E5%8E%86-agent.pdf", "/cv/简历-agent.pdf"], ["/cv/data.pdf"]]);
+      expect(hit?.files).toEqual([{ paths: ["/cv/%E7%AE%80%E5%8E%86-agent.pdf", "/cv/简历-agent.pdf"] }, { paths: ["/cv/data.pdf"] }]);
     }
   });
 

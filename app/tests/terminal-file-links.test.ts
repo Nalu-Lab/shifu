@@ -91,7 +91,7 @@ it("offers the same file actions after choosing between repeated titles", async 
   });
   const panel = Object.create(TerminalPanel.prototype) as TerminalPanel;
   const click = { clientX: 5, clientY: 10 } as MouseEvent;
-  await panel["filesMenu"](click, paths.map(path => [path]), "/tmp");
+  await panel["filesMenu"](click, paths.map(path => ({ paths: [path] })), "/tmp");
   const choices = vi.mocked(showMenu).mock.calls[0][2];
   expect(choices.map(item => item.hint)).toEqual(paths);
   choices[1].run();
@@ -100,4 +100,21 @@ it("offers the same file actions after choosing between repeated titles", async 
   await menu[2].run();
   expect(invoke).toHaveBeenCalledWith("path_open_with", { path: paths[1] });
   expect(openFile).not.toHaveBeenCalled();
+});
+
+it("shows the requested lines and opens the chosen line after disambiguation", async () => {
+  setChinese(false);
+  const path = "/tmp/page.html";
+  vi.mocked(invoke).mockImplementation(async (cmd) => {
+    if (cmd === "paths_resolve") return [null, { path, is_dir: false }, { path, is_dir: false }];
+    throw new Error(String(cmd));
+  });
+  const panel = Object.create(TerminalPanel.prototype) as TerminalPanel;
+  const click = { clientX: 5, clientY: 10 } as MouseEvent;
+  await panel["filesMenu"](click, [{ paths: ["/tmp/%70age.html", path], line: 45 }, { paths: [path], line: 145 }], "/tmp");
+  const choices = vi.mocked(showMenu).mock.calls[0][2];
+  expect(choices.map(item => item.hint)).toEqual([path + "#L45", path + "#L145"]);
+  choices[1].run();
+  vi.mocked(showMenu).mock.calls[1][2][0].run();
+  expect(openFile).toHaveBeenCalledWith(path, 145, undefined);
 });

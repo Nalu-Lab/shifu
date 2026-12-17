@@ -13,7 +13,7 @@ import { inPlaceText, saveDroppedFiles } from "./drops";
 import { answerKind, picksOption } from "./personinput";
 import { mouseReport } from "./mousereport";
 import { pageNotches, ScrollStrip, wheelNotches, wheelReport } from "./scrollstrip";
-import { type Cell, CodexFileLinkLabelCache, fileUris, glueRows, linkColumns, linkChoices, needsCodexFileLinkLabels, opensOutsideShifu, parseLinkTarget, pathCandidates, shellEscape, underlinedFileLinks } from "./links";
+import { type Cell, type FileChoice, CodexFileLinkLabelCache, fileUris, glueRows, linkColumns, linkChoices, needsCodexFileLinkLabels, opensOutsideShifu, parseLinkTarget, pathCandidates, shellEscape, underlinedFileLinks } from "./links";
 import { type MenuItem, showMenu } from "./menu";
 import { cannotShow, wordFormat } from "./filekind";
 import { openFile } from "./preview";
@@ -559,19 +559,19 @@ export class TerminalPanel implements IContentRenderer {
   }
 
   /** Resolve ambiguous titles before offering the same actions as a direct link. */
-  private async filesMenu(e: MouseEvent, files: readonly string[][], cwd: string): Promise<void> {
-    const resolved = await pathsResolve(files.flat(), cwd);
+  private async filesMenu(e: MouseEvent, files: readonly FileChoice[], cwd: string): Promise<void> {
+    const resolved = await pathsResolve(files.flatMap((file) => file.paths), cwd);
     let at = 0;
-    const found = files.flatMap((alternatives) => {
-      const hits = resolved.slice(at, at += alternatives.length);
+    const found = files.flatMap(({ paths, line }) => {
+      const hits = resolved.slice(at, at += paths.length);
       const hit = hits.find((h) => h !== null && !h.is_dir);
-      return hit ? [hit] : [];
+      return hit ? [{ path: hit.path, line }] : [];
     });
     if (!found.length) throw new Error(tr("找不到链接指向的文件", "No linked file found"));
-    showMenu(e.clientX, e.clientY, found.map(({ path }) => ({
+    showMenu(e.clientX, e.clientY, found.map(({ path, line }) => ({
       label: path.split("/").pop() ?? path,
-      hint: path,
-      run: () => this.pathMenu(e, path, false),
+      hint: line === undefined ? path : path + "#L" + line,
+      run: () => this.pathMenu(e, path, false, line),
     })));
   }
 
