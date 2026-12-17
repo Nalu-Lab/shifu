@@ -1594,22 +1594,30 @@ scene("a Not now press goes through the one-tap binding: a list change under it,
 });
 
 scene("a times menu that closes because the wait changed lets no click through to the answer buttons it covered", async (open) => {
-  const page = await open(twoFinished());
+  // At 10:00 three times are offered (This evening too): the menu reaches down over the next row's answers.
+  const page = await open({ ...twoFinished(), clock: new Date(2026, 11, 16, 10, 0).getTime() });
   await expect.poll(() => listed(page)).toEqual(["Review release PR", "Login bug"]);
   await settle(page);
   const upper = waitRow(page, "Review release PR");
   await upper.getByRole("button", { name: "Not now", exact: true }).click();
   await settle(page);
   // Aimed at a time that lies over the rows' answer buttons; the wait is replaced just before the click, which closes
-  // the menu and shows what was under it.
-  // The point is on the row's Continue, under the menu.
+  // the menu and shows what was under it. Not now ends its row, so its times lie over the next row's answers: the
+  // point is on one of them, under the menu.
   const menu = await upper.locator(".wait-snooze-menu").boundingBox();
-  const [x, y] = centre(await upper.getByRole("button", { name: "Continue", exact: true }).boundingBox());
-  expect(x > menu.x && x < menu.x + menu.width && y > menu.y && y < menu.y + menu.height).toBe(true);
+  const inside = ([x, y]) => x > menu.x && x < menu.x + menu.width && y > menu.y && y < menu.y + menu.height;
+  const lower = waitRow(page, "Login bug");
+  const covered = [];
+  for (const name of ["Yes, go ahead", "Continue", "No…", "Stop…"]) {
+    const at = centre(await lower.getByRole("button", { name, exact: true }).boundingBox());
+    if (inside(at)) covered.push([name, at]);
+  }
+  expect(covered.length).toBeGreaterThan(0);
+  const [label, [x, y]] = covered[0];
   expect(await page.evaluate(`document.elementFromPoint(${x}, ${y})?.getAttribute("role")`)).toBe("menuitem");
   await emitAgents(page, `(a) => a.name === "codex-r" ? { ...a, wait_id: "wait-A2", status_since: 11 } : a`);
   await expect.poll(() => upper.locator(".wait-snooze-menu").isVisible()).toBe(false);
-  expect(await page.evaluate(`document.elementFromPoint(${x}, ${y})?.textContent`)).toBe("Continue");
+  expect(await page.evaluate(`document.elementFromPoint(${x}, ${y})?.textContent`)).toBe(label);
   await page.mouse.click(x, y);
   await page.waitForTimeout(300);
   expect(await replyCalls(page)).toHaveLength(0);
