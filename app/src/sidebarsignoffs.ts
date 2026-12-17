@@ -8,11 +8,16 @@ const KEY = "shifu.showSignoffs";
 export function sidebarSignoffs(load: () => Promise<AwaitingSignoff[]>, apply: (rows: AwaitingSignoff[]) => void, failed: (error: unknown) => void) {
   let visible = storedItem(KEY) === "1";
   let revision = 0;
-  // A queued read may start after hiding. A read already in flight may finish after hiding and showing again.
+  // coalescingSync runs one read at a time. Hiding invalidates its rows and errors, even if the list reopens.
+  let readRevision = 0;
+  const current = () => visible && readRevision === revision;
   const sync = coalescingSync(
-    async () => visible ? { revision, rows: await load() } : null,
-    (result) => { if (result?.revision === revision) apply(result.rows); },
-    (error) => { if (visible) failed(error); },
+    () => {
+      readRevision = revision;
+      return visible ? load() : Promise.resolve([]); // A queued refresh may start after hiding.
+    },
+    (rows) => { if (current()) apply(rows); },
+    (error) => { if (current()) failed(error); },
   );
   const refresh = () => visible ? sync() : Promise.resolve();
   return {

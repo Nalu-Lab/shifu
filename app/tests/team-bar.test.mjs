@@ -1428,9 +1428,14 @@ scene("pending sign-offs stay hidden until enabled in Appearance without hiding 
   const rows = page.locator(".signoff-row");
   const changed = () => page.evaluate(`import("/node_modules/@tauri-apps/api/event.js").then(({ emit }) => emit("signoffs-changed", null))`);
   await expect.poll(() => listed(page)).toEqual(["Review release PR", "Login bug"]);
+  await page.setViewportSize({ width: 720, height: 480 }); // The smallest desktop window.
   await page.evaluate(`import("/node_modules/@tauri-apps/api/event.js").then(({ emit }) => emit("menu", "appearance"))`);
   const toggle = page.getByRole("checkbox", { name: "Show sign-offs in the sidebar" });
   expect(await toggle.isChecked()).toBe(false);
+  const pop = page.locator(".theme-pop");
+  expect(await pop.evaluate((el) => el.getBoundingClientRect().bottom <= innerHeight)).toBe(true);
+  await pop.locator(".pop-foot button").scrollIntoViewIfNeeded();
+  expect(await pop.locator(".pop-foot button").evaluate((el) => el.getBoundingClientRect().bottom <= innerHeight)).toBe(true);
   await changed();
   expect(await page.evaluate("window.__calls.signoffs_awaiting ?? []")).toHaveLength(0);
   expect(await rows.count()).toBe(0);

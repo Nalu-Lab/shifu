@@ -56,3 +56,18 @@ it("never flashes results from before the user hid and reopened the list", async
   await Promise.all([pending, reopened]);
   expect(apply.mock.calls).toEqual([[[]], [[fresh]]]);
 });
+
+it("reports only errors from the current selection", async () => {
+  vi.stubGlobal("localStorage", { getItem: () => "1", setItem: vi.fn() });
+  const load = vi.fn(async () => [row]).mockRejectedValueOnce("old read");
+  const failed = vi.fn();
+  const view = sidebarSignoffs(load, vi.fn(), failed);
+  const pending = view.refresh();
+  view.setVisible(false);
+  await view.setVisible(true);
+  await pending;
+  expect(failed).not.toHaveBeenCalled();
+  load.mockRejectedValueOnce("current read");
+  await view.refresh();
+  expect(failed).toHaveBeenCalledWith("current read");
+});

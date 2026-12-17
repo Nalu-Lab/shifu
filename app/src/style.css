@@ -2711,6 +2711,8 @@ body.fullscreen.side-hidden .team-bar {
 
 .theme-pop {
   width: 260px;
+  max-height: calc(100vh - 8px);
+  overflow-y: auto;
 }
 
 .language-seg {
