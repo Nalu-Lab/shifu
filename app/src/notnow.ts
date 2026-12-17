@@ -1,7 +1,9 @@
-/** "Not now" on a Waiting row (decision queue step 5): a small button on the row's first line opens the times of
- *  snooze.ts over the rows (it does not change the row's height, so the list does not move under the pointer); a time
- *  puts the wait the row showed aside until then. Every press, the button's and each time's, is bound to the wait under
- *  the pointer when it began (onetap.ts), like the row's other buttons. */
+/** "Not now" on a Waiting row (decision queue step 5): a small button at the end of the row's action line (after its
+ *  answer buttons and Reply…, so the title has the first line) opens the times of snooze.ts over the rows (it does not
+ *  change the row's height, so the list does not move under the pointer); a time puts the wait the row showed aside
+ *  until then. Every press, the button's and each time's, is bound to the wait under the pointer when it began
+ *  (onetap.ts), like the row's other buttons. A press refused closes the times, so what the row says is not under
+ *  them. */
 import { agentsList, snoozeWait } from "./api";
 import type { AgentView } from "./format";
 import { tr } from "./i18n";
@@ -13,7 +15,7 @@ const changed = () => tr("等待内容已变化，没有推迟", "The wait chang
 
 export class NotNow {
   readonly element = document.createElement("span");
-  /** What a press said; under the row's first line, empty most of the time. */
+  /** What a press said; under the row's action line, empty most of the time. */
   readonly status = document.createElement("div");
   private readonly open = document.createElement("button");
   private readonly menu = document.createElement("div");
@@ -97,8 +99,9 @@ export class NotNow {
       bindPress(b, () => this.identity);
       b.addEventListener("click", (e) => {
         const pressed = takePress(b, e);
-        if (pressed === MOVED) { this.say(movedText()); return; }
-        if (!this.sameWait(pressed) || this.draftHeld()) return;
+        if (pressed === MOVED) { this.refuse(movedText()); return; }
+        if (!this.sameWait(pressed)) { this.refuse(); return; }
+        if (this.draftHeld()) return;
         // The time as of the press, not as of opening the menu; one no longer offered (evening passed) snoozes nothing.
         const now = snoozeChoices(new Date()).find((c) => c.key === choice.key);
         if (!now) { this.close(); this.say(tr("这个时间已经过了，没有推迟", "That time has passed. Nothing was snoozed.")); return; }
@@ -106,9 +109,24 @@ export class NotNow {
       });
       this.menu.append(b);
     }
+    this.menu.classList.remove("up");
     this.menu.hidden = false;
+    // At the foot of the list the times open upwards, so they are not cut off by the bottom of the sidebar.
+    const box = this.element.closest(".side-scroll")?.getBoundingClientRect();
+    if (box && this.menu.getBoundingClientRect().bottom > box.bottom && this.element.getBoundingClientRect().top - box.top > this.menu.offsetHeight) {
+      this.menu.classList.add("up");
+    }
     this.open.setAttribute("aria-expanded", "true");
     document.addEventListener("pointerdown", this.outside, true);
+  }
+
+  /** A time's press sent nothing: the times close, so what the row says is seen, and the keyboard goes back to the
+   *  button that opened them. */
+  private refuse(text = changed()): void {
+    const focused = this.menu.contains(document.activeElement);
+    this.close();
+    if (focused) this.open.focus();
+    this.say(text);
   }
 
   private close(): void {

@@ -78,6 +78,7 @@ async function start(browser, server, state) {
         }
         // A shifu ask --you answer (step 4): bound to the question and the wait the press began on; first answer wins.
         case "answer_ask": {
+          if (state.answerError) throw state.answerError;
           const agent = state.agents.find((a) => a.name === args.name);
           if ((state.answers ??= {})[args.askId]) throw "already_answered";
           if (!agent || agent.ask?.id !== args.askId || agent.wait_id !== args.waitId || agent.session_id !== args.sessionId || agent.pane_id !== args.paneId) throw "stale_wait";
@@ -1644,8 +1645,10 @@ scene("a task awaiting the master's sign-off is listed read-only: Open shows the
   const signoff = page.locator(".signoff-row");
   await expect.poll(() => signoff.count()).toBe(1);
   expect(await signoff.locator(".wait-task").textContent()).toBe("Fix the login bug");
-  expect(await signoff.locator(".wait-what").textContent()).toBe("claude-s signed: Logged in and out twice");
-  expect(await signoff.locator(".signoff-how").textContent()).toBe("Sign in your own terminal: shifu sign --master --task t-solo WHAT-YOU-CHECKED");
+  expect(await signoff.locator(".signoff-what").textContent()).toBe("claude-s signed: Logged in and out twice");
+  // Where to sign is said once over the rows; the row's tooltip has its own command.
+  expect(await page.locator(".waiting .signoff-how").allTextContents()).toEqual(["Sign in your own terminal: shifu sign --master --task TASK-ID WHAT-YOU-CHECKED"]);
+  expect(await signoff.getAttribute("title")).toContain("shifu sign --master --task t-solo WHAT-YOU-CHECKED");
   // Read-only: Open is its one button, and nothing signs from the window.
   expect(await signoff.getByRole("button").allTextContents()).toEqual(["Open"]);
   expect(await page.evaluate("Object.keys(window.__calls).filter((c) => /sign/.test(c) && c !== 'signoffs_awaiting')")).toEqual([]);
@@ -1659,6 +1662,155 @@ scene("a task awaiting the master's sign-off is listed read-only: Open shows the
   // The master signed in their own terminal: the row leaves when the backend says the sign-offs changed.
   await page.evaluate(`window.__state.signoffs = []; import("/node_modules/@tauri-apps/api/event.js").then(({ emit }) => emit("signoffs-changed", null))`);
   await expect.poll(() => signoff.count()).toBe(0);
+});
+
+// Found by the headless check of 0.4.30 (Eddie asked for these fixes directly, 2026-12-16).
+const scrollBy = (page, dy) => page.evaluate(`new Promise((done) => { const s = document.querySelector(".side-scroll"); s.addEventListener("scroll", () => requestAnimationFrame(() => done(s.scrollTop)), { once: true }); s.scrollTop += ${dy}; })`);
+const scrollTo = (page, top) => page.evaluate(`document.querySelector(".side-scroll").scrollTop = ${top}`);
+
+scene("a scroll that leaves the same button under the pointer does not refuse the next Not now pick; one that brings another row under it does", async (open) => {
+  const page = await open(twoFinished());
+  await page.setViewportSize({ width: 1200, height: 420 });
+  await expect.poll(() => listed(page)).toEqual(["Review release PR", "Login bug"]);
+  const row = waitRow(page, "Review release PR");
+  const notNow = row.getByRole("button", { name: "Not now", exact: true });
+  // The row high in the list, with room to scroll back: its times open below it, in view.
+  const lift = await notNow.evaluate((b) => b.getBoundingClientRect().top - document.querySelector(".side-scroll").getBoundingClientRect().top - 60);
+  await scrollTo(page, lift);
+  await settle(page);
+  const [x, y] = centre(await notNow.boundingBox());
+  await page.mouse.click(x, y);
+  await expect.poll(() => row.locator(".wait-snooze-menu").isVisible()).toBe(true);
+  // The list scrolls a few pixels under the still pointer, as WebKit does to bring a focused button into view: the
+  // pointer is still on Not now, so the pick right after it is not refused.
+  const before = await page.evaluate(`document.querySelector(".side-scroll").scrollTop`);
+  expect(await scrollBy(page, -4)).toBe(before - 4);
+  expect(await page.evaluate(`document.elementFromPoint(${x}, ${y})?.textContent`)).toBe("Not now");
+  await row.getByRole("menuitem", { name: "In an hour" }).click();
+  await expect.poll(() => snoozeCalls(page)).toHaveLength(1);
+  expect((await snoozeCalls(page))[0]).toMatchObject({ name: "codex-r", waitId: "wait-A" });
+
+  // A scroll that brings another row's button under the pointer is the rows moving: a click right after it sends
+  // nothing, and one after a moment answers the row now there.
+  const again = await open(twoFinished());
+  await again.setViewportSize({ width: 1200, height: 300 });
+  await expect.poll(() => listed(again)).toEqual(["Review release PR", "Login bug"]);
+  const upperYes = waitRow(again, "Review release PR").getByRole("button", { name: "Yes, go ahead", exact: true });
+  const lowerYes = waitRow(again, "Login bug").getByRole("button", { name: "Yes, go ahead", exact: true });
+  await scrollTo(again, await upperYes.evaluate((b) => b.getBoundingClientRect().top - document.querySelector(".side-scroll").getBoundingClientRect().top - 20));
+  await settle(again);
+  const [ux, uy] = centre(await upperYes.boundingBox());
+  const gap = (await lowerYes.boundingBox()).y - (await upperYes.boundingBox()).y;
+  await again.mouse.move(ux, uy);
+  const from = await again.evaluate(`document.querySelector(".side-scroll").scrollTop`);
+  expect(await scrollBy(again, gap)).toBeCloseTo(from + gap, 0);
+  expect(await again.evaluate(`document.elementFromPoint(${ux}, ${uy})?.closest(".wait-row")?.querySelector(".wait-task")?.textContent`)).toBe("Login bug");
+  await again.mouse.click(ux, uy);
+  await expect.poll(() => waitRow(again, "Login bug").locator(".wait-reply-status").textContent()).toMatch(/list just changed\. nothing was sent/i);
+  expect(await replyCalls(again)).toHaveLength(0);
+  await settle(again);
+  await again.mouse.click(ux, uy);
+  await expect.poll(() => replyCalls(again)).toHaveLength(1);
+  expect((await replyCalls(again))[0]).toMatchObject({ name: "claude-s", waitId: "wait-S", text: "Yes, go ahead" });
+});
+
+scene("a Not now pick refused because the rows moved closes the times, so the row's message is in sight", async (open) => {
+  const page = await open(twoFinished());
+  await expect.poll(() => listed(page)).toEqual(["Review release PR", "Login bug"]);
+  await settle(page);
+  const row = waitRow(page, "Review release PR");
+  await row.getByRole("button", { name: "Not now", exact: true }).click();
+  await settle(page);
+  // The other row leaves while the times are open: a pick right after it sends nothing.
+  await emitAgents(page, leaves("claude-s"));
+  await expect.poll(() => listed(page)).toEqual(["Review release PR"]);
+  await row.getByRole("menuitem", { name: "In an hour" }).click();
+  const status = row.locator(".wait-snooze-status");
+  await expect.poll(() => status.textContent()).toMatch(/list just changed\. nothing was sent/i);
+  expect(await row.locator(".wait-snooze-menu").isVisible()).toBe(false);
+  // Nothing lies over it.
+  const [sx, sy] = centre(await status.boundingBox());
+  expect(await page.evaluate(`!!document.elementFromPoint(${sx}, ${sy})?.closest(".wait-snooze-status")`)).toBe(true);
+  expect(await snoozeCalls(page)).toHaveLength(0);
+});
+
+scene("a Waiting row's title has its first line; Not now ends the action line, after the answers, also from the keyboard", async (open) => {
+  const page = await open(twoFinished());
+  await expect.poll(() => listed(page)).toEqual(["Review release PR", "Login bug"]);
+  const row = waitRow(page, "Review release PR");
+  expect(await row.locator(".wait-head").getByRole("button").count()).toBe(0);
+  // Reading and Tab order: the answers, Reply…, then Not now.
+  expect(await row.getByRole("button").allTextContents()).toEqual(["Yes, go ahead", "Continue", "No…", "Stop…", "Reply…", "Not now"]);
+  const title = await row.locator(".wait-task").boundingBox();
+  const head = await row.locator(".wait-head").boundingBox();
+  const notNow = await row.getByRole("button", { name: "Not now", exact: true }).boundingBox();
+  expect(notNow.y).toBeGreaterThanOrEqual(title.y + title.height);
+  // Only the dot, the mark and the age share the title's line (before, Not now did too, and cut it to ten letters).
+  expect(title.width).toBeGreaterThan(head.width - 100);
+  expect(await row.locator(".wait-task").evaluate((t) => t.scrollWidth <= t.clientWidth)).toBe(true);
+  await shot(page, "waiting-title-line");
+  await row.getByRole("button", { name: "Reply…", exact: true }).focus();
+  await page.keyboard.press("Tab");
+  expect(await page.evaluate("document.activeElement?.textContent")).toBe("Not now");
+  await settle(page);
+  await page.keyboard.press("Enter");
+  await expect.poll(() => row.locator(".wait-snooze-menu").isVisible()).toBe(true);
+  // An approval has no answers here: its action line is Not now alone.
+  const approving = state();
+  approving.agents = approving.agents.map((a) => a.name === "codex-r" ? { ...a, wait_id: "wait-P" } : a);
+  const approval = await open(approving);
+  const asks = waitRow(approval, "Review release PR");
+  await expect.poll(() => asks.getByRole("button").allTextContents()).toEqual(["Not now"]);
+});
+
+scene("tasks awaiting a sign-off take one line each, newest first, three until Show all, with where to sign said once", async (open) => {
+  const sample = twoFinished();
+  const old = [1, 2, 3, 4, 5].map((n) => task(`t-old-${n}`, `Old task number ${n} with a long name`, 10 + n, []));
+  sample.file.tasks.push(...old);
+  sample.signoffs = old.map((t, i) => ({ task_id: t.id, task: t.name, at: nowSecs() - 86400 * (9 - i), by: `claude-${i}`,
+    checked: "Built the iOS target, ran the login flow on two simulators and checked the crash log stayed empty" }));
+  const page = await open(sample);
+  const rows = page.locator(".signoff-row");
+  await expect.poll(() => rows.count()).toBe(3);
+  expect(await rows.locator(".wait-task").allTextContents()).toEqual(["Old task number 5 with a long name", "Old task number 4 with a long name", "Old task number 3 with a long name"]);
+  for (const box of await rows.evaluateAll((all) => all.map((r) => r.getBoundingClientRect().height))) expect(box).toBeLessThan(30);
+  expect(await page.locator(".waiting .signoff-how").count()).toBe(1);
+  expect(await rows.first().getAttribute("title")).toContain("shifu sign --master --task t-old-5 WHAT-YOU-CHECKED");
+  // Still read-only: Open is each row's one button.
+  expect(await rows.first().getByRole("button").allTextContents()).toEqual(["Open"]);
+  const more = page.locator(".signoff-more");
+  expect(await more.textContent()).toBe("Show all 5");
+  await shot(page, "signoffs-three");
+  await more.click();
+  await expect.poll(() => rows.count()).toBe(5);
+  expect(await rows.locator(".wait-task").last().textContent()).toBe("Old task number 1 with a long name");
+  expect(await more.textContent()).toBe("Show fewer");
+  expect(await more.getAttribute("aria-expanded")).toBe("true");
+  await more.click();
+  await expect.poll(() => rows.count()).toBe(3);
+  expect(await page.evaluate("Object.keys(window.__calls).filter((c) => /sign/.test(c) && c !== 'signoffs_awaiting')")).toEqual([]);
+});
+
+scene("a question's buttons and Other… are out of use while its answer is on its way, and offered again if it fails", async (open) => {
+  const page = await open(askState());
+  const panel = waitRow(page, "Review release PR").locator(".ask-reply");
+  await expect.poll(() => panel.isVisible()).toBe(true);
+  await settle(page);
+  await panel.getByRole("button", { name: "Stable", exact: true }).click();
+  await expect.poll(() => panel.locator(".ask-status").textContent()).toMatch(/answer queued/i);
+  const looks = () => panel.evaluate((p) => [...p.querySelectorAll(".ask-option, .ask-other input")].map((e) =>
+    [e.textContent || e.placeholder, e.disabled, e.classList.contains("ask-chosen"), Number(getComputedStyle(e).opacity) < 0.5]));
+  expect(await looks()).toEqual([["Stable", true, true, false], ["Beta", true, false, true], [asked.options[2], true, false, true], ["Other…", true, false, true]]);
+  await shot(page, "ask-queued");
+
+  const failing = await open({ ...askState(), answerError: "no route to the pane" });
+  const again = waitRow(failing, "Review release PR").locator(".ask-reply");
+  await expect.poll(() => again.isVisible()).toBe(true);
+  await settle(failing);
+  await again.getByRole("button", { name: "Stable", exact: true }).click();
+  await expect.poll(() => again.locator(".ask-status").textContent()).toMatch(/the answer was not sent: no route to the pane/i);
+  expect(await again.evaluate((p) => [p.classList.contains("ask-answered"), ...[...p.querySelectorAll(".ask-option, .ask-other input")].map((e) => e.disabled || e.classList.contains("ask-chosen"))]))
+    .toEqual([false, false, false, false, false]);
 });
 
 // Decision queue step 6 (Eddie, 2026-12-16): one daily summary at 09:00 of the waits over a day old; its click opens the

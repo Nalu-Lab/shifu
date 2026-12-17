@@ -4,7 +4,8 @@
  *  A pointer's click sends nothing when:
  *  - the press began somewhere else (on a row that has left the list since, or anything else), and the click reached
  *    this button anyway;
- *  - the rows moved after the press began (a row came, went, was reordered or changed height);
+ *  - the rows moved after the press began (a row came, went, was reordered or changed height, or a scroll put
+ *    another row or button under the pointer);
  *  - the press began within `SETTLE_MS` of such a move: the person aimed at what was there a moment before.
  *  A click from the keyboard is bound to the focused button's own Space or Enter; a click with no press at all
  *  (assistive technology) is left to the owner's own check of its wait. */
@@ -45,6 +46,10 @@ let key: Press | null = null;
 const lists = new Map<Element, number>();
 const owners = new WeakMap<Element, () => string | null>();
 let listening = false;
+/** Where the pointer was last seen, and the one-tap target (`targetAt`) it was over then in each watched list:
+ *  a scroll counts as the rows moving only when it changes that target. */
+let aim: { x: number; y: number } | null = null;
+const aimed = new Map<Element, Element | null>();
 
 const now = () => (typeof performance !== "undefined" ? performance.now() : Date.now());
 
@@ -53,7 +58,43 @@ const now = () => (typeof performance !== "undefined" ? performance.now() : Date
 function listen(): void {
   if (listening || typeof document === "undefined") return;
   listening = true;
-  document.addEventListener("pointerdown", (e) => { pointer = { target: e.target, at: now() }; }, true);
+  document.addEventListener("pointerdown", (e) => {
+    pointer = { target: e.target, at: now() };
+    aimAt(e.clientX, e.clientY, e.target);
+  }, true);
+  // Only a pointer that really moved: the browser's own move after a scroll, at the same point, would otherwise
+  // take the row the scroll brought under it for the one aimed at.
+  document.addEventListener("pointermove", (e) => {
+    if (!aim || aim.x !== e.clientX || aim.y !== e.clientY) aimAt(e.clientX, e.clientY, e.target);
+  }, { capture: true, passive: true });
+}
+
+function aimAt(x: number, y: number, hit: EventTarget | null): void {
+  aim = { x, y };
+  for (const list of lists.keys()) aimed.set(list, targetAt(list, hit));
+}
+
+/** What a press at `hit` would be aimed at in `list`: the one-tap button there, else the row, else nothing. */
+function targetAt(list: Element, hit: EventTarget | null): Element | null {
+  let node = hit instanceof Element ? hit : null;
+  if (!node || !list.contains(node)) return null;
+  for (; node && node !== list; node = node.parentElement) {
+    if (owners.has(node)) return node;
+    if (node.parentElement === list) return node;
+  }
+  return null;
+}
+
+/** A scroll of what the rows lie in: the rows moved for a press only if it put another row or button under the
+ *  pointer. Opening a menu can scroll the list a few pixels (the browser brings the focused button into view); the
+ *  pointer stays on the same button, and the next pick in the menu is not refused for it. With no pointer seen yet,
+ *  any scroll counts. */
+function scrolled(list: Element): void {
+  if (!aim || typeof document.elementFromPoint !== "function") return noteMoved(list);
+  const before = aimed.get(list);
+  const after = targetAt(list, document.elementFromPoint(aim.x, aim.y));
+  aimed.set(list, after);
+  if (before === undefined || before !== after) noteMoved(list);
 }
 
 /** The watched list `button` sits in, if any. */
@@ -76,14 +117,16 @@ export function noteMovedAround(inside: Element, at = now()): void {
 
 /** Watches `list`, whose children are rows with one-tap buttons: a row added, removed or reordered, or one that
  *  changes height (which moves the rows under it), counts as the rows moving. So does any of `around` changing size
- *  or scrolling: what sits over the list, and the box it scrolls in (which shrinks when something over it grows). */
+ *  (what sits over the list, and the box it scrolls in, which shrinks when something over it grows), and a scroll of
+ *  one of them that puts another row or button under the pointer (`scrolled`). */
 export function watchRows(list: HTMLElement, around: readonly HTMLElement[] = []): void {
+  listen();
   lists.set(list, now());
   if (typeof MutationObserver === "undefined" || typeof ResizeObserver === "undefined") return;
   const sizes = new ResizeObserver(() => noteMoved(list));
   for (const other of around) {
     sizes.observe(other);
-    other.addEventListener("scroll", () => noteMoved(list), { passive: true });
+    other.addEventListener("scroll", () => scrolled(list), { passive: true });
   }
   const watched = new Set<Element>();
   const look = () => {
@@ -138,5 +181,7 @@ export function takePress(button: HTMLElement, click: { detail?: number }): Pres
 export function resetPresses(): void {
   pointer = null;
   key = null;
+  aim = null;
   lists.clear();
+  aimed.clear();
 }

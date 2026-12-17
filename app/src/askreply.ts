@@ -82,6 +82,8 @@ export class AskReply {
   private sawGone = false;
   /** The inbox message of the latest answer sent from here: an older one's outcome does not touch the panel. */
   private attempt = "";
+  /** The option an answer in progress (or given) was its button's: marked while the others are out of use. */
+  private chosen: string | null = null;
   /** The conversation whose draft in Other is kept after its question went away (see `update`). */
   private keptFor: string | null = null;
 
@@ -225,7 +227,14 @@ export class AskReply {
     this.options.hidden = !answerable && !this.settled;
     this.form.hidden = !answerable && !this.settled && !keep;
     const off = !!this.settled || !answerable;
-    this.options.querySelectorAll("button").forEach((b) => { b.disabled = off; });
+    // While an answer is on its way, and until its wait ends, nothing here can be pressed and it looks it; if it
+    // fails, `settled` is cleared and everything is offered again.
+    const chosen = this.settled ? this.chosen : null;
+    this.element.classList.toggle("ask-answered", !!this.settled);
+    this.options.querySelectorAll("button").forEach((b) => {
+      b.disabled = off;
+      b.classList.toggle("ask-chosen", chosen !== null && b.title === chosen);
+    });
     this.input.disabled = off && !keep;
     // A draft typed for another wait than the one shown is not sent.
     this.send.disabled = off || !validReply(this.input.value) || (this.draftFor !== null && this.draftFor !== this.identity);
@@ -278,6 +287,7 @@ export class AskReply {
     const wait = waitOf(identity);
     // Taken at once: a second press (or the question leaving the list once claimed) cannot send another.
     this.settled = wait;
+    this.chosen = typed ? null : text;
     this.stale = "";
     this.feedback.textContent = tr("正在提交答复", "Submitting answer");
     this.paintControls(true);

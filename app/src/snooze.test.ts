@@ -140,10 +140,10 @@ describe("tasks awaiting the master's sign-off", () => {
   const signed = (task_id: string, at: number, by = "claude-a"): AwaitingSignoff => ({ task_id, task: task_id, at, by, checked: "Ran the suite" });
   const tasks: Task[] = [task, { ...task, id: "u", name: "U", agents: [] }];
 
-  it("are listed oldest first, only for tasks the window has, with where to sign and no way to sign here", () => {
-    const rows = signoffRows(tasks, [signed("u", 50), signed("gone", 10), signed("t", 20)]);
-    expect(rows.map((r) => r.task.id)).toEqual(["t", "u"]);
-    expect(signoffText(rows[0])).toEqual({
+  it("are listed newest first, only for tasks the window has, with where to sign and no way to sign here", () => {
+    const rows = signoffRows(tasks, [signed("t", 20), signed("gone", 10), signed("u", 50)]);
+    expect(rows.map((r) => r.task.id)).toEqual(["u", "t"]);
+    expect(signoffText(rows[1])).toEqual({
       line: "claude-a 已签：Ran the suite",
       how: "在你自己的终端里签字：shifu sign --master --task t 你检查了什么",
     });
@@ -161,7 +161,7 @@ describe("tasks awaiting the master's sign-off", () => {
       setTaskFile({ current: null, tasks });
       setAgents([agent("a", { status_since: 200 })]);
       setAwaitingSignoffs([signed("t", 20), signed("u", 30)]);
-      expect(getSignoffRows().map((r) => r.task.id)).toEqual(["t", "u"]);
+      expect(getSignoffRows().map((r) => r.task.id)).toEqual(["u", "t"]);
       expect(getWaitingList().map((w) => w.agent.name)).toEqual(["a"]);
       expect(attentionCount()).toBe(1);
     } finally {
