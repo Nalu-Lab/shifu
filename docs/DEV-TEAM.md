@@ -37,6 +37,53 @@ agent can be given the same file to read.
    update run, and tells Eddie what went out and what the Tester could not verify. When one fails, the Tester's
    report goes to Eddie first; the tag and the update each wait for his yes.
 
+## The standing loop
+
+Eddie confirmed this on December 14, 2026 ("yes to all"), after a day in which he was asked about ten one-word
+questions for steps the rules already allowed. The Lead keeps work moving without him, and asks only what is his.
+
+1. **Pick the next piece of work** without asking, in this order: P0 and P1 issues; P2 bugs a user saw; the next step
+   of the roadmap Eddie chose (on December 14: the decision queue, then a "while you were away" view, then input
+   fixes, then triggers); other P2s. P2 work goes in batches, as CONTRIBUTING.md section 6 says. P3 only when the
+   change already touches that code.
+2. **Build, review, merge** as in "How a piece of work moves": no question to Eddie.
+3. **Release by default** under AGENTS.md rule 3, with everything that rule requires (the release claim, the
+   Tester's report without P0 or P1, no open P0 or P1, and the checks again just before approving the update): tag,
+   publish and approve the update without asking, then tell him what went out. A release that comes to need his yes
+   stays on that path, and its update waits for his separate yes.
+4. **Repeat** until nothing is left in step 1 that does not need Eddie. When he has started the Lead with `/loop`,
+   it paces itself and carries on between his messages; otherwise it carries on while it has work in hand.
+
+The Lead stops for Eddie only for: a product choice (anything a design lists as an open question, such as what a
+feature does or how it looks); rules, money, credentials, and messages sent outside under his name; anything
+unexpected in a release, or a P0 or P1 found after one; and something only a person can check on screen when the
+next step depends on it.
+
+When it asks, it asks once: the questions wait until the work that does not need him is done or blocked, then go in
+one message with a recommendation for each, so that one reply answers them all. Work that does not depend on the answer keeps
+going. When a batch ships, the report says what went out, what is not verified, and what needs his eyes on screen.
+
+### Checks Eddie added on December 16, 2026
+
+After an evaluation of how the team builds and tests (issue #454), Eddie said yes to these, and changed one the same day:
+
+- **One builder at a time on the same screen.** Two builders changing the same view in parallel cost four extra
+  review rounds on #441. Work on one screen goes to one builder, in order.
+- **A real-agent smoke test before each release.** `scripts/dev/smoke-real-agents.sh` runs real Claude Code and Codex
+  in a temporary `SHIFU_HOME` on a private tmux, on the release commit, before the tag. Its full summary goes on the
+  release pull request (docs/RELEASING.md). It spends a little API usage, which Eddie approved for this purpose.
+- **The team checks, Eddie gives feedback** (Eddie, later the same day: "i need u to check everything for me not let
+  me do the work or simply verify, but feedback and based on my feedback to finish"). He is not handed a list of
+  things to try. After each release the Tester checks the release's new things the way a person would on screen, in
+  a headless browser against a temporary `SHIFU_HOME` with real agents where needed, and the report shows him what
+  it saw, with screenshots. What only a real macOS screen can show (native notifications, focus, Finder drags) is
+  listed as not verified, never handed to him. He answers with feedback, and the team finishes from it.
+- **An eval every two days.** The Lead posts the next "Eval N" comment on issue #454, measuring the same eight things
+  each time for the pull requests merged since the last one, says what improved and what did not, and picks at most
+  two changes for the next period.
+- **No "still waiting" messages.** The Lead writes to Eddie when something changed, not to say that agents are still
+  running.
+
 ## What every role keeps to
 
 - **Eddie's screen is his.** No window opens or comes to the front, nothing takes keyboard focus, no app he may be

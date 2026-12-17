@@ -32,6 +32,10 @@ jobs:
       - run: python3 scripts/release/test_relink_docs.py
       # The portrait encoder never writes over its lossless masters (encode-portraits.py).
       - run: python3 scripts/test_encode_portraits.py
+      # clippy.sh pins an exact Rust release, and this job runs it.
+      - run: python3 scripts/dev/test_dev_scripts.py
+      # The real-agent smoke test removes from the person's ~/.claude and ~/.codex only what its own run created.
+      - run: python3 scripts/dev/test_smoke_agent_files.py
 
   # Pull requests test the CLI on Linux: GitHub's macOS runners are often unavailable for 15 minutes and the run is
   # cancelled before a step runs. The few tests that need macOS say why they are ignored elsewhere (`ignore = "..."`).
@@ -46,6 +50,10 @@ jobs:
       # The terminal session tests drive a real, isolated tmux server.
       - run: sudo apt-get update && sudo apt-get install -y tmux
       - run: cargo test --locked
+      # Clippy with the Rust release pinned in scripts/dev/clippy.sh, which builders run locally too, so that a newer
+      # toolchain on either side cannot change the answer. A step of this job, not a job of its own: the four
+      # required checks stay four.
+      - run: scripts/dev/clippy.sh
 
   # The same suite on macOS, the platform Shifu ships on, including the macOS-only tests. Not run for pull requests
   # and not a required check: it runs after each merge to main, weekly, and on demand (Actions > checks > Run workflow).
@@ -59,6 +67,8 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - run: brew install tmux
       - run: cargo test --locked
+      # Here the file system records creation times, so the smoke test's removal is exercised too.
+      - run: python3 scripts/dev/test_smoke_agent_files.py
 
   app:
     name: Desktop frontend (test + build)
@@ -116,6 +126,6 @@ jobs:
         run: |
           npm ci
           # One file at a time: both start Vite in app/ and share its dependency cache.
-          npm test -- --no-file-parallelism tests/update-card.test.mjs tests/sidebar-resize.test.mjs tests/preview-sandbox.test.mjs tests/task-lead.test.mjs tests/task-record.test.mjs tests/sleep-idle.test.mjs tests/team-bar.test.mjs tests/computer-watch.test.mjs tests/idle-animations.test.mjs tests/image-beside.test.mjs tests/since-looked.test.mjs tests/sidebar-count.test.mjs tests/sidebar-current-row.test.mjs tests/large-drop.test.mjs tests/composition-wrap.test.mjs
+          npm test -- --no-file-parallelism tests/update-card.test.mjs tests/sidebar-resize.test.mjs tests/preview-sandbox.test.mjs tests/task-lead.test.mjs tests/task-record.test.mjs tests/sleep-idle.test.mjs tests/team-bar.test.mjs tests/computer-watch.test.mjs tests/idle-animations.test.mjs tests/image-beside.test.mjs tests/since-looked.test.mjs tests/sidebar-count.test.mjs tests/sidebar-current-row.test.mjs tests/large-drop.test.mjs tests/composition-wrap.test.mjs tests/guide-recorded.test.mjs
         env:
           SHIFU_TEST_CONNECTOR: ${{ github.workspace }}/web/test/ci-connector.cjs

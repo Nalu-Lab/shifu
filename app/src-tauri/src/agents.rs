@@ -40,8 +40,23 @@ pub struct AgentView {
     /// Stable identities in the same order as pending_questions; scoped by session_id.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub pending_question_ids: Vec<String>,
+    /// What it waits on the person for, as `shifu status --json` says it (`Agent::wait_shown`). A Codex question tool
+    /// read from the transcript (`pending_questions`) counts as `question_tool` when the hooks recorded no wait; its
+    /// ids are `pending_question_ids`.
+    pub wait_kind: shifu::status::WaitKind,
+    /// The id of the wait the hooks recorded (`Agent::wait`); absent when there is none.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub wait_id: Option<String>,
+    /// "Not now": that wait is put aside until then (Unix seconds; `shifu::snooze`), and is left out of Waiting for you,
+    /// the Dock badge and ⌘J while it is ahead (the page compares it with its clock). Once passed it stays for a while
+    /// (`snooze::KEEP_SECS`): the wait came back then, and its idle time for sleep counts from it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub snoozed_until: Option<u64>,
     /// Claude's session id as the hooks recorded it; Jev's log names turns by it. `None` before the first hook.
     pub session_id: Option<String>,
+    /// The pane shown when a reply was composed. A resume may reuse the session on a different pane.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pane_id: Option<String>,
     /// Its last report was a finished turn (`Agent::turn_done`); only such a conversation is offered for closing.
     pub turn_done: bool,
     /// The record's revision (`Agent::rev`): a close goes ahead only while it is still this one.
@@ -58,6 +73,10 @@ pub struct AgentView {
     /// Messages from other conversations queued for it for over a minute (`HeldMessages`).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub held: Option<HeldView>,
+    /// The question it asked the person with `shifu ask --you` and waits on, as `shifu status` shows it. A plain
+    /// one-tap answer would not answer it, so the page offers none.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ask: Option<shifu::ask_you::Pending>,
 }
 
 /// A queue that has waited: how many messages, when the oldest was queued (Unix seconds; the page words the age),
@@ -107,6 +126,7 @@ pub fn build_view(
 ) -> AgentView {
     // The file says what the last hook reported; tmux knows if the pane is gone or dead.
     let status = agent.effective_status(panes);
+    let (wait_kind, wait_id) = agent.wait_shown(status);
     let dir_name = Path::new(&agent.cwd).file_name().and_then(|n| n.to_str()).unwrap_or(&agent.cwd).to_string();
     let (progress, progress_error) = match shifu::supervision::read(&agent::shifu_home(), agent) {
         Ok(value) => (value, None), Err(error) => (None, Some(error)),
@@ -127,6 +147,10 @@ pub fn build_view(
         waiting_for: agent.waiting_for.clone(),
         pending_questions: Vec::new(),
         pending_question_ids: Vec::new(),
+        pane_id: agent.pane_id.clone().filter(|_| wait_id.as_deref().is_some_and(|id| shifu::inbox::active_reply(agent, id))),
+        wait_kind,
+        wait_id,
+        snoozed_until: None,
         session_id: agent.session_id.clone(),
         turn_done: agent.turn_done,
         rev: agent.rev,
@@ -134,7 +158,92 @@ pub fn build_view(
         asleep: agent.asleep && status == Status::Exited,
         restartable: shifu::app_session::restartable(agent),
         held: None,
+        ask: None,
     }
+}
+
+/// Fills `snoozed_until` on the views of `agents` (whose `status` is already the effective one) and removes the snoozes
+/// that are stale: their wait ended or was replaced, or their time came (`shifu::snooze::prune`).
+/// `complete` says every record could be read: only then is a snooze whose wait no record is in stale, as a record that
+/// could not be read this time may still be in it.
+fn apply_snoozes(views: &mut [AgentView], agents: &[Agent], complete: bool, home: &Path, now: u64) {
+    let snoozes = shifu::snooze::Snoozes::load(home);
+    if snoozes.is_empty() { return; }
+    for view in views.iter_mut() {
+        let Some(agent) = agents.iter().find(|a| a.name == view.name) else { continue };
+        view.snoozed_until = snoozes.time_of(agent, agent.status);
+    }
+    if complete && !agents.is_empty() {
+        shifu::snooze::prune(home, &snoozes, agents, now);
+    } else {
+        shifu::snooze::prune_expired(home, &snoozes, now);
+    }
+}
+
+/// Fills `ask` on the views of conversations that wait on the person (a finished turn, or asleep since); `open`
+/// reads the asks folder, and only when one of them does.
+fn attach_asks(views: &mut [AgentView], agents: &[Agent], open: impl FnOnce() -> shifu::ask_you::OpenAsks) {
+    let mut open = Some(open);
+    let mut asks = None;
+    for view in views.iter_mut().filter(|v| v.status == Status::NeedsReply || v.asleep) {
+        let Some(agent) = agents.iter().find(|a| a.name == view.name) else { continue };
+        let asks = asks.get_or_insert_with(|| (open.take().expect("read once"))());
+        view.ask = asks.of(agent, view.status);
+    }
+}
+
+/// A desktop reply is a short, literal line. Never turn it into a file pointer or a terminal key sequence.
+pub fn queue_reply(home: &Path, record: &Agent, session_id: &str, pane_id: &str, wait_id: &str,
+                   request_id: &str, text: &str) -> Result<shifu::inbox::Phase, String> {
+    if request_id.is_empty() || text.chars().count() > 200
+        || text.chars().any(|c| c.is_control() || matches!(c, '\u{2028}' | '\u{2029}'))
+    {
+        return Err("invalid_reply".into());
+    }
+    // A Codex question tool may only be visible in the transcript. Do not rely on the sidebar's cached copy.
+    // A retry for an earlier wait can only get its existing receipt, even if a new question is pending.
+    let codex_log = if record.kind == agent::Kind::Codex && record.session_id.as_deref() == Some(session_id)
+        && record.wait_shown(record.status).1.as_deref() == Some(wait_id) {
+        crate::search::SearchCache::reply_log(session_id)
+    } else { None };
+    let id = format!("reply-{request_id}");
+    let target = shifu::inbox::ReplyTarget { session_id, pane: pane_id, wait_id, codex_log };
+    shifu::inbox::enqueue_reply(home, record, &id, text, target).map(|input| input.phase)
+}
+
+/// What a button answer to a `shifu ask --you` question came to: its phase, and the inbox message that carries it
+/// (`ask_answer_status` follows it).
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct AskAnswer {
+    pub phase: shifu::inbox::Phase,
+    pub input: String,
+}
+
+/// Answers question `ask_id` from a button or the free-text field (decision queue step 4), through `shifu reply`'s
+/// path, bound to the wait the row showed when the press began. One literal line, as a typed reply.
+pub fn answer_ask(home: &Path, record: &Agent, ask_id: &str, session_id: &str, pane_id: &str, wait_id: &str,
+                  text: &str) -> Result<AskAnswer, String> {
+    if !ask_id.starts_with(shifu::ask_you::PREFIX) || text.trim().is_empty() || text.chars().count() > 200
+        || text.chars().any(|c| c.is_control() || matches!(c, '\u{2028}' | '\u{2029}'))
+    {
+        return Err("invalid_reply".into());
+    }
+    // As for a typed reply: a Codex question tool may only be visible in the transcript.
+    let codex_log = if record.kind == agent::Kind::Codex && record.session_id.as_deref() == Some(session_id)
+        && record.wait_shown(record.status).1.as_deref() == Some(wait_id) {
+        crate::search::SearchCache::reply_log(session_id)
+    } else { None };
+    let shown = shifu::ask_you::ShownWait { session_id, pane: pane_id, wait_id };
+    shifu::ask_you::answer_shown(home, ask_id, text.trim(), record, shown, codex_log)
+        .map(|input| AskAnswer { phase: input.phase, input: input.id })
+}
+
+/// Where a button answer's message stands; only an answer's own message (`answer-<ask id>-...`) is read.
+pub fn ask_answer_status(home: &Path, name: &str, input: &str) -> Result<shifu::inbox::Phase, String> {
+    if !input.strip_prefix("answer-").is_some_and(|rest| rest.starts_with(shifu::ask_you::PREFIX)) {
+        return Err("invalid_reply".into());
+    }
+    shifu::inbox::reply_status(home, name, input)
 }
 
 #[derive(Default)]
@@ -181,6 +290,7 @@ impl PendingQuestions {
         for view in views {
             view.pending_questions.clear();
             view.pending_question_ids.clear();
+            if view.wait_id.is_none() { view.wait_kind = shifu::status::WaitKind::None; }
             if view.kind != "codex" || view.exited { continue; }
             if let Some((session, questions)) = pending.get(&view.name)
                 && view.session_id.as_ref() == Some(session)
@@ -188,6 +298,9 @@ impl PendingQuestions {
                 for question in questions {
                     view.pending_questions.push(question.title.clone());
                     view.pending_question_ids.push(question.id.clone());
+                }
+                if !view.pending_questions.is_empty() && view.wait_id.is_none() {
+                    view.wait_kind = shifu::status::WaitKind::QuestionTool;
                 }
             }
         }
@@ -280,7 +393,7 @@ pub fn snapshot(clock: &SnapshotClock, branches: &Branches, pending: &PendingQue
 }
 
 fn collect(branches: &Branches, pending: &PendingQuestions, held: &HeldMessages, tmux: &Tmux) -> (Vec<Agent>, Vec<AgentView>) {
-    let (mut agents, _) = agent::list();
+    let (mut agents, problems) = agent::list();
     let table = tmux.pane_snapshot(&agents);
     let mut views = Vec::with_capacity(agents.len());
     for agent in &mut agents {
@@ -291,9 +404,30 @@ fn collect(branches: &Branches, pending: &PendingQuestions, held: &HeldMessages,
         agent.status = status;
     }
     views.sort_by(|a, b| a.name.cmp(&b.name));
+    apply_snoozes(&mut views, &agents, problems.is_empty(), &agent::shifu_home(), agent::now_secs());
+    attach_asks(&mut views, &agents, || shifu::ask_you::OpenAsks::load(&agent::shifu_home()));
     pending.apply(&mut views);
     held.apply(&mut views, agent::now_secs(), !crate::ui_chinese());
     (agents, views)
+}
+
+/// Whether any task's sign-off history changed since the last look, by the name, size and time of each file in
+/// `signoffs/` (each sign-off appends a line to its task's file). The first look only takes note.
+#[derive(Default)]
+struct SignoffsWatch(Option<Vec<(std::ffi::OsString, u64, std::time::SystemTime)>>);
+
+impl SignoffsWatch {
+    fn changed(&mut self, home: &Path) -> bool {
+        // Not followed through a link, as `shifu::sign` refuses one.
+        let dir = home.join("signoffs");
+        let real = dir.symlink_metadata().is_ok_and(|m| m.is_dir());
+        let listed = if real { std::fs::read_dir(&dir).ok() } else { None };
+        let mut now: Vec<_> = listed.into_iter().flatten().flatten()
+            .filter_map(|e| e.metadata().ok().map(|m| (e.file_name(), m.len(), m.modified().unwrap_or(std::time::UNIX_EPOCH))))
+            .collect();
+        now.sort();
+        matches!(self.0.replace(now.clone()), Some(before) if before != now)
+    }
 }
 
 pub fn window_title(waiting: usize) -> String {
@@ -327,19 +461,26 @@ pub fn spawn_watcher(app: AppHandle) {
         let mut inbox = shifu::inbox::InboxPump::default();
         let mut newcomers = crate::taskgoals::NewcomerWatcher::default();
         let mut task_list = crate::tasks::FileWatch::default();
+        let mut signoffs = SignoffsWatch::default();
         loop {
+            // A sign-off was recorded (`shifu sign`): the page reads the tasks awaiting the master's again.
+            if signoffs.changed(&agent::shifu_home())
+                && let Err(e) = app.emit("signoffs-changed", ())
+            {
+                eprintln!("shifu-app: emit signoffs-changed failed: {e}");
+            }
             // The task list changed on disk, by the app or from outside it (#415): the page reads it again.
-            if task_list.changed(&crate::tasks::file_path(&app.state::<crate::config::Config>())) {
-                if let Err(e) = app.emit("tasks-changed", ()) {
-                    eprintln!("shifu-app: emit tasks-changed failed: {e}");
-                }
+            if task_list.changed(&crate::tasks::file_path(&app.state::<crate::config::Config>()))
+                && let Err(e) = app.emit("tasks-changed", ())
+            {
+                eprintln!("shifu-app: emit tasks-changed failed: {e}");
             }
             let tmux = Tmux::from_env();
             let (records, changed) = clock.read_changed(|| collect(&branches, &pending, &held, &tmux));
-            if let Some(stamped) = changed {
-                if let Err(e) = app.emit("agents", &stamped) {
-                    eprintln!("shifu-app: emit agents failed: {e}");
-                }
+            if let Some(stamped) = changed
+                && let Err(e) = app.emit("agents", &stamped)
+            {
+                eprintln!("shifu-app: emit agents failed: {e}");
             }
             let result = inbox.tick(&agent::shifu_home(), &records, &tmux, |pane, send| {
                 // A pane whose gate is held (a keystroke still being written) keeps its message queued for a later
@@ -569,7 +710,7 @@ mod tests {
             model: None,
             effort: None,
             label: None,
-            turn_done: false, prompted: None, asleep: false, rev: 0,
+            turn_done: false, prompted: None, asleep: false, rev: 0, wait: Default::default(),
         }
     }
 
@@ -656,6 +797,8 @@ mod tests {
         assert_eq!(views[0].pending_question_ids, vec!["call-a:0", "call-a:1"]);
         let json = serde_json::to_value(&views[0]).unwrap();
         assert_eq!(json["pending_question_ids"], serde_json::json!(["call-a:0", "call-a:1"]));
+        // A Codex question from the transcript is a question tool wait; its ids are the questions' own.
+        assert_eq!((json["wait_kind"].as_str(), json.get("wait_id")), (Some("question_tool"), None));
 
         let mut changed = view.clone();
         changed.session_id = Some("session-b".into());
@@ -673,9 +816,159 @@ mod tests {
         let mut answered = vec![view];
         answered[0].pending_questions.push("旧问题".into());
         answered[0].pending_question_ids.push("old-call:0".into());
+        answered[0].wait_kind = shifu::status::WaitKind::QuestionTool;
         pending.apply(&mut answered);
         assert!(answered[0].pending_questions.is_empty());
         assert!(answered[0].pending_question_ids.is_empty());
+        assert_eq!(answered[0].wait_kind, shifu::status::WaitKind::None, "answered: no wait left");
+    }
+
+    #[test]
+    fn a_shifu_ask_you_question_reaches_the_page_and_the_asks_folder_is_read_only_when_someone_waits() {
+        let records = [agent("a", Status::NeedsReply, Some("%1")), agent("b", Status::Running, Some("%2"))];
+        let table = panes(&[("%1", false), ("%2", false)]);
+        let mut views: Vec<AgentView> = records.iter().map(|r| build_view(r, &table, None, None)).collect();
+        // Nobody waits: the folder is not read.
+        let mut running = vec![views[1].clone()];
+        attach_asks(&mut running, &records, || panic!("read with nobody waiting"));
+        // Someone waits: read once for the whole list. This empty folder holds no question, so none is shown.
+        let home = std::env::temp_dir().join(format!("dq2-view-ask-{}-{}", std::process::id(), agent::now_secs()));
+        std::fs::create_dir(&home).unwrap();
+        let mut reads = 0;
+        attach_asks(&mut views, &records, || { reads += 1; shifu::ask_you::OpenAsks::load(&home) });
+        std::fs::remove_dir(&home).unwrap();
+        assert_eq!((reads, views[0].ask.is_none()), (1, true));
+        assert!(serde_json::to_value(&views[0]).unwrap().get("ask").is_none());
+        // A question it waits on is sent to the page as `shifu status --json` shows it.
+        views[0].ask = Some(shifu::ask_you::Pending { id: "ask-you-1".into(), question: "Merge?".into(), options: vec!["Yes".into()] });
+        assert_eq!(serde_json::to_value(&views[0]).unwrap()["ask"],
+            serde_json::json!({"id": "ask-you-1", "question": "Merge?", "options": ["Yes"]}));
+    }
+
+    #[test]
+    fn a_button_answer_is_one_line_to_a_question_id_and_only_its_own_message_is_read() {
+        let home = std::env::temp_dir().join(format!("dq4-view-answer-{}-{}", std::process::id(), agent::now_secs()));
+        std::fs::create_dir(&home).unwrap();
+        let mut record = agent("waiting", Status::NeedsReply, Some("%1"));
+        record.session_id = Some("s".into());
+        record.wait = record.wait.begin(shifu::status::WaitKind::TurnQuestion, "Stop", "a".into(), None);
+        let wait = record.wait.current.as_ref().unwrap().id.clone();
+        let answer = |ask: &str, text: &str| answer_ask(&home, &record, ask, "s", "%1", &wait, text);
+        for (ask, text) in [("ask-you-1", "a\nb"), ("ask-you-1", " "), ("ask-you-1", &*"好".repeat(201)), ("ask-1", "Yes"), ("reply-1", "Yes")] {
+            assert_eq!(answer(ask, text).unwrap_err(), "invalid_reply", "{ask} {text:?}");
+        }
+        // A question this conversation does not wait on: nothing is claimed, nothing queued.
+        assert_eq!(answer("ask-you-1", "Yes").unwrap_err(), "stale_wait");
+        assert!(shifu::inbox::recent(&home, "waiting").unwrap_or_default().is_empty());
+        assert_eq!(ask_answer_status(&home, "waiting", "reply-r1").unwrap_err(), "invalid_reply");
+        assert_eq!(ask_answer_status(&home, "waiting", "answer-ask-1-2").unwrap_err(), "invalid_reply");
+        std::fs::remove_dir_all(&home).unwrap();
+    }
+
+    #[test]
+    fn the_view_carries_the_recorded_wait_only_while_it_waits() {
+        let mut record = agent("a", Status::NeedsReply, Some("%1"));
+        record.wait = shifu::agent::WaitRecord::default().begin(shifu::status::WaitKind::TurnQuestion, "Stop", "k".into(), None);
+        let id = record.wait.current.as_ref().unwrap().id.clone();
+        let json = serde_json::to_value(build_view(&record, &panes(&[("%1", false)]), None, None)).unwrap();
+        assert_eq!(json["pane_id"], "%1");
+        assert_eq!((json["wait_kind"].as_str(), json["wait_id"].as_str()), (Some("turn_question"), Some(id.as_str())));
+        record.wait.current.as_mut().unwrap().event = "Interrupt".into();
+        assert!(build_view(&record, &panes(&[("%1", false)]), None, None).pane_id.is_none());
+        record.wait.current.as_mut().unwrap().event = "Stop".into();
+        record.waiting_for = None;
+        assert!(build_view(&record, &panes(&[("%1", false)]), None, None).pane_id.is_none());
+        // Its pane is gone: it waits on nobody now, whatever the record still says.
+        let json = serde_json::to_value(build_view(&record, &panes(&[]), None, None)).unwrap();
+        assert_eq!((json["wait_kind"].as_str(), json.get("wait_id")), (Some("none"), None));
+    }
+
+    /// A new, empty folder made here (`create_dir` refuses one already there), so the test removes only what it made.
+    fn own_temp_dir(tag: &str) -> std::path::PathBuf {
+        let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        (0..1000)
+            .map(|n| std::env::temp_dir().join(format!("{tag}-{}-{nanos}-{n}", std::process::id())))
+            .find(|dir| std::fs::create_dir(dir).is_ok())
+            .expect("a free folder name")
+    }
+
+    #[test]
+    fn a_snoozed_wait_carries_its_time_to_the_page_until_it_comes_and_stale_snoozes_are_pruned() {
+        let home = own_temp_dir("dq5-view-snooze");
+        let mut a = agent("a", Status::NeedsReply, Some("%1"));
+        a.wait = a.wait.begin(shifu::status::WaitKind::TurnQuestion, "Stop", "k".into(), None);
+        let mut b = agent("b", Status::NeedsReply, Some("%2"));
+        b.wait = b.wait.begin(shifu::status::WaitKind::TurnDone, "Stop", "k".into(), None);
+        let id = |x: &Agent| x.wait.current.as_ref().unwrap().id.clone();
+        shifu::snooze::set(&home, &a, &id(&a), 5000, 1000).unwrap();
+        shifu::snooze::set(&home, &b, &id(&b), 5000, 1000).unwrap();
+        let live = panes(&[("%1", false), ("%2", false)]);
+        let views = |agents: &[Agent], now: u64| {
+            let mut views: Vec<AgentView> = agents.iter().map(|x| build_view(x, &live, None, None)).collect();
+            apply_snoozes(&mut views, agents, true, &home, now);
+            views.iter().map(|v| v.snoozed_until).collect::<Vec<_>>()
+        };
+        assert_eq!(views(&[a.clone(), b.clone()], 1000), [Some(5000), Some(5000)]);
+        // b's agent answered in its terminal and asked again: a new wait, shown at once; its old snooze goes.
+        b.wait = b.wait.ended().begin(shifu::status::WaitKind::TurnDone, "Stop", "k2".into(), None);
+        assert_eq!(views(&[a.clone(), b.clone()], 1000), [Some(5000), None]);
+        assert_eq!(std::fs::read_dir(home.join("snoozes")).unwrap().count(), 1);
+        // A record that could not be read this time (b's is missing from the list): its snooze stays.
+        let mut c = agent("c", Status::NeedsReply, Some("%1"));
+        c.wait = c.wait.begin(shifu::status::WaitKind::TurnDone, "Stop", "k".into(), None);
+        shifu::snooze::set(&home, &c, &id(&c), 5000, 1000).unwrap();
+        let mut views_c: Vec<AgentView> = vec![build_view(&a, &live, None, None)];
+        apply_snoozes(&mut views_c, std::slice::from_ref(&a), false, &home, 1000);
+        assert_eq!(std::fs::read_dir(home.join("snoozes")).unwrap().count(), 2);
+        std::fs::remove_file(home.join("snoozes").join(format!("{}.json", id(&c)))).unwrap();
+        // a's time comes: the page still learns when it came back; the snooze goes once that is long past.
+        assert_eq!(views(&[a.clone(), b.clone()], 5000), [Some(5000), None]);
+        assert_eq!(std::fs::read_dir(home.join("snoozes")).unwrap().count(), 1);
+        assert_eq!(views(&[a.clone(), b.clone()], 5000 + shifu::snooze::KEEP_SECS), [Some(5000), None], "read before the prune");
+        assert_eq!(std::fs::read_dir(home.join("snoozes")).unwrap().count(), 0);
+        std::fs::remove_dir_all(home).unwrap();
+    }
+
+    #[test]
+    fn the_watcher_notices_a_new_sign_off_line() {
+        let home = own_temp_dir("dq5-signoffs-watch");
+        let mut watch = SignoffsWatch::default();
+        assert!(!watch.changed(&home), "the first look only takes note");
+        std::fs::create_dir(home.join("signoffs")).unwrap();
+        std::fs::write(home.join("signoffs/t-1.jsonl"), "one\n").unwrap();
+        assert!(watch.changed(&home));
+        assert!(!watch.changed(&home));
+        std::fs::write(home.join("signoffs/t-1.jsonl"), "one\ntwo\n").unwrap();
+        assert!(watch.changed(&home));
+        std::fs::remove_dir_all(home).unwrap();
+    }
+
+    #[test]
+    fn desktop_reply_keeps_the_viewed_target_and_reuses_its_receipt() {
+        let home = std::env::temp_dir().join(format!("shifu-view-reply-{}", std::process::id()));
+        let mut record = agent("waiting", Status::NeedsReply, Some("%1"));
+        record.session_id = Some("session-a".into());
+        record.wait = record.wait.begin(shifu::status::WaitKind::TurnQuestion, "Stop", "a".into(), None);
+        let view = build_view(&record, &panes(&[("%1", false)]), None, None);
+        let wait_id = view.wait_id.unwrap();
+        let session = view.session_id.unwrap();
+        let pane = view.pane_id.unwrap();
+        let reply = |record: &Agent, id: &str, text: &str| queue_reply(&home, record, &session, &pane, &wait_id, id, text);
+        std::fs::create_dir_all(home.join("agents")).unwrap();
+        let save = |a: &Agent| std::fs::write(home.join("agents/waiting.json"), serde_json::to_vec(a).unwrap()).unwrap();
+        save(&record);
+        for invalid in ["a\nb", "a\tb", &"好".repeat(201)] {
+            assert_eq!(reply(&record, "r1", invalid).unwrap_err(), "invalid_reply");
+        }
+        assert_eq!(reply(&record, "r1", "继续"), Ok(shifu::inbox::Phase::Queued));
+        let receipt = shifu::inbox::receipt(&home, &record.name, "reply-r1").unwrap();
+        assert_eq!(receipt.text, "继续");
+        assert_eq!(receipt.wait_id.as_deref(), Some(wait_id.as_str()));
+        record.wait = record.wait.begin(shifu::status::WaitKind::TurnQuestion, "Stop", "b".into(), None);
+        save(&record);
+        assert_eq!(reply(&record, "r2", "继续").unwrap_err(), "stale_wait");
+        assert_eq!(reply(&record, "r1", "继续"), Ok(receipt.phase));
+        std::fs::remove_dir_all(home).unwrap();
     }
 
     #[test]

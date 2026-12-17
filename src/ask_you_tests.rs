@@ -1,0 +1,529 @@
+use super::*;
+use crate::status::WaitKind;
+
+/// A home this test makes itself: `create_dir` refuses one already there, so cleanup removes only what it created.
+fn fresh_home(tag: &str) -> PathBuf {
+    let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+    let dir = (0..1000)
+        .map(|n| std::env::temp_dir().join(format!("dq3-ask-you-{tag}-{}-{nanos}-{n}", std::process::id())))
+        .find(|dir| match std::fs::create_dir(dir) {
+            Ok(()) => true,
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => false,
+            Err(e) => panic!("cannot make {}: {e}", dir.display()),
+        })
+        .expect("a free folder name");
+    std::fs::create_dir(dir.join("agents")).unwrap();
+    dir
+}
+
+/// A Claude conversation `demo` in the middle of a turn, session `s`, pane `%1`.
+fn running() -> Agent {
+    serde_json::from_value(serde_json::json!({
+        "name": "demo", "kind": "claude", "command": "claude", "status": "running", "status_since": 1,
+        "cwd": "/work", "created_at": 1, "session_id": "s", "pane_id": "%1"
+    })).unwrap()
+}
+
+fn store(home: &Path, a: &Agent) {
+    std::fs::write(home.join("agents/demo.json"), serde_json::to_vec(a).unwrap()).unwrap();
+}
+
+/// `a`'s turn ends (as the Stop hook records it): it waits on the person with wait `wait`.
+fn ends_turn(home: &Path, a: &mut Agent, wait: &str) {
+    a.status = Status::NeedsReply;
+    a.status_since = now_secs();
+    a.waiting_for = Some("Merge it?".into());
+    a.wait.current = Some(crate::agent::Wait { id: wait.into(), kind: WaitKind::TurnQuestion, event: "Stop".into(), key: wait.into(), call: None });
+    store(home, a);
+    inbox::turn_ended(home, a).unwrap();
+}
+
+fn asked(home: &Path, a: &Agent) -> String {
+    record(home, a, "Demo", vec!["Yes, merge".into(), "Not yet".into()], "Merge PR 12?").unwrap()
+}
+
+fn no_wake() -> Res<Agent> {
+    panic!("an awake conversation is not woken")
+}
+
+fn reply(home: &Path, id: &str, text: &str, a: &Agent) -> Res<Input> {
+    answer(home, id, text, a, false, None, no_wake)
+}
+
+/// The queued messages to `demo`, as the inbox keeps them.
+fn queued(home: &Path) -> Vec<inbox::ReceiptSummary> {
+    inbox::recent(home, "demo").unwrap_or_default()
+}
+
+#[test]
+fn a_question_is_recorded_with_its_options_and_shown_only_while_its_turn_waits() {
+    let home = fresh_home("record");
+    let mut a = running();
+    store(&home, &a);
+    let id = asked(&home, &a);
+    assert!(id.starts_with(PREFIX), "{id}");
+    let open = open_asks(&home);
+    assert_eq!(open.len(), 1);
+    assert_eq!((open[0].options.as_slice(), open[0].question.as_str()), (&["Yes, merge".to_string(), "Not yet".into()][..], "Merge PR 12?"));
+    // Still in the turn that asked: nothing waits on the person yet, and nothing is sent anywhere.
+    assert_eq!(current(&home, &open, &a, Status::Running), None);
+    assert!(queued(&home).is_empty());
+    ends_turn(&home, &mut a, "A");
+    let shown = current(&home, &open_asks(&home), &a, Status::NeedsReply).unwrap();
+    assert_eq!(shown, Pending { id: id.clone(), question: "Merge PR 12?".into(), options: vec!["Yes, merge".into(), "Not yet".into()] });
+    assert_eq!(serde_json::to_value(&shown).unwrap(),
+        serde_json::json!({"id": id, "question": "Merge PR 12?", "options": ["Yes, merge", "Not yet"]}));
+    assert!(status_lines(&shown).contains("Yes, merge / Not yet") && status_lines(&shown).contains(&id));
+    // The app's list reads the same question through `OpenAsks`.
+    assert_eq!(OpenAsks::load(&home).of(&a, Status::NeedsReply), Some(shown.clone()));
+    assert_eq!(OpenAsks::load(&home).of(&a, Status::Running), None);
+    // Put to sleep (#361), it still waits on the question.
+    let mut asleep = a.clone();
+    asleep.asleep = true;
+    assert!(current(&home, &open_asks(&home), &asleep, Status::Exited).is_some());
+    // Another conversation's row does not show it, nor does a new session of this one.
+    let mut other = a.clone();
+    other.name = "other".into();
+    assert_eq!(current(&home, &open_asks(&home), &other, Status::NeedsReply), None);
+    let mut restarted = a.clone();
+    restarted.session_id = Some("s2".into());
+    assert_eq!(current(&home, &open_asks(&home), &restarted, Status::NeedsReply), None);
+    // The person typed something else in its terminal and that turn ended too: it no longer waits on the question.
+    ends_turn(&home, &mut a, "B");
+    assert_eq!(current(&home, &open_asks(&home), &a, Status::NeedsReply), None);
+    assert!(reply(&home, &id, "Yes, merge", &a).is_err());
+    assert!(!home.join(format!("asks/{id}.reply")).exists());
+    std::fs::remove_dir_all(&home).unwrap();
+}
+
+#[test]
+fn bad_questions_are_refused_before_anything_is_recorded() {
+    let home = fresh_home("check");
+    let a = running();
+    for (options, question) in [
+        (vec![], ""),
+        (vec!["two\nlines".to_string()], "Q?"),
+        (vec!["".to_string()], "Q?"),
+        (vec!["Yes".to_string(), "Yes".into()], "Q?"),
+        ((0..10).map(|n| n.to_string()).collect(), "Q?"),
+    ] {
+        assert!(record(&home, &a, "Demo", options, question).is_err());
+    }
+    assert!(record(&home, &a, "Demo", vec![], &"x".repeat(MAX_QUESTION + 1)).is_err());
+    assert!(open_asks(&home).is_empty());
+    assert_eq!(parse(&["--you".into(), "--option".into(), " Yes ".into(), "Go".into(), "on?".into()]).unwrap(), (vec!["Yes".into()], "Go on?".into()));
+    assert!(parse(&["--you".into(), "--wait".into(), "5".into(), "Q".into()]).is_err());
+    std::fs::remove_dir_all(&home).unwrap();
+}
+
+#[test]
+fn the_first_answer_wins_and_goes_through_the_guard_to_the_wait_it_answers() {
+    let home = fresh_home("first");
+    let mut a = running();
+    store(&home, &a);
+    let id = asked(&home, &a);
+    // Before the asking turn ends there is no wait to answer: refused, and nothing is claimed.
+    assert!(reply(&home, &id, "Yes, merge", &a).is_err());
+    assert!(!home.join(format!("asks/{id}.reply")).exists());
+    ends_turn(&home, &mut a, "A");
+    let (x, y) = std::thread::scope(|s| {
+        let one = s.spawn(|| reply(&home, &id, "Yes, merge", &a));
+        let two = s.spawn(|| reply(&home, &id, "Not yet", &a));
+        (one.join().unwrap(), two.join().unwrap())
+    });
+    let input = match (x, y) {
+        (Ok(input), Err(_)) | (Err(_), Ok(input)) => input,
+        other => panic!("{other:?}"),
+    };
+    assert_eq!(input.phase, Phase::Queued);
+    assert_eq!(input.wait_id.as_deref(), Some("A"), "bound to the wait the question left on screen");
+    assert!(input.text == "Answer to ".to_string() + &id + ": Yes, merge" || input.text == "Answer to ".to_string() + &id + ": Not yet");
+    assert_eq!(queued(&home).len(), 1);
+    assert!(open_asks(&home).is_empty());
+    assert!(answered(&home, &home.join("asks"), &id));
+    assert_eq!(current(&home, &open_asks(&home), &a, Status::NeedsReply), None);
+    assert!(reply(&home, &id, "again", &a).is_err());
+    std::fs::remove_dir_all(&home).unwrap();
+}
+
+#[test]
+fn a_delivery_the_guard_cancels_gives_the_question_back() {
+    let home = fresh_home("guard");
+    let mut a = running();
+    store(&home, &a);
+    let id = asked(&home, &a);
+    ends_turn(&home, &mut a, "A");
+    // The wait on screen changed after the person read the row (same turn count): refused, not claimed.
+    let mut changed = a.clone();
+    changed.wait.current.as_mut().unwrap().id = "A2".into();
+    store(&home, &changed);
+    assert!(reply(&home, &id, "Yes, merge", &a).is_err());
+    assert!(!answered(&home, &home.join("asks"), &id));
+    // Queued while the wait was the same, then the wait changed before it went in: the inbox cancels it ...
+    store(&home, &a);
+    let first = reply(&home, &id, "Yes, merge", &a).unwrap();
+    store(&home, &changed);
+    inbox::pump_one(&home, std::slice::from_ref(&a), &crate::tmux::Tmux::from_env()).unwrap();
+    let cancelled = inbox::receipt(&home, "demo", &first.id).unwrap();
+    assert_eq!((cancelled.phase, cancelled.reason.as_deref()), (Phase::Cancelled, Some("stale_wait")));
+    // ... and the question is open again: shown on the row, and answerable once more.
+    assert!(!answered(&home, &home.join("asks"), &id));
+    assert_eq!(current(&home, &open_asks(&home), &changed, Status::NeedsReply).map(|p| p.id), Some(id.clone()));
+    let second = reply(&home, &id, "Not yet", &changed).unwrap();
+    assert_ne!(second.id, first.id);
+    assert_eq!((second.wait_id.as_deref(), second.phase), (Some("A2"), Phase::Queued));
+    assert_eq!(std::fs::read_to_string(home.join(format!("asks/{id}.reply"))).unwrap(), "Not yet");
+    std::fs::remove_dir_all(&home).unwrap();
+}
+
+#[test]
+fn an_answer_after_sleep_wakes_the_conversation_and_is_then_delivered() {
+    let home = fresh_home("sleep");
+    let mut a = running();
+    store(&home, &a);
+    let id = asked(&home, &a);
+    ends_turn(&home, &mut a, "A");
+    // Put to sleep: its process ended and its wait with it.
+    let mut asleep = a.clone();
+    asleep.status = Status::Exited;
+    asleep.asleep = true;
+    asleep.wait.current = None;
+    store(&home, &asleep);
+    let woken = std::cell::Cell::new(false);
+    let wake = || {
+        woken.set(true);
+        let mut back = asleep.clone();
+        back.asleep = false;
+        back.status = Status::Idle;
+        back.pane_id = Some("%7".into());
+        store(&home, &back);
+        Ok(back)
+    };
+    let input = answer(&home, &id, "Yes, merge", &asleep, true, None, wake).unwrap();
+    assert!(woken.get());
+    assert_eq!((input.phase, input.pane.as_str(), input.text.as_str()), (Phase::Queued, "%7", &*format!("Answer to {id}: Yes, merge")));
+    assert!(answered(&home, &home.join("asks"), &id));
+    // A wake that fails gives the question back.
+    let home2 = fresh_home("sleep-fail");
+    let mut b = running();
+    store(&home2, &b);
+    let id2 = asked(&home2, &b);
+    ends_turn(&home2, &mut b, "A");
+    assert!(answer(&home2, &id2, "Yes", &b, true, None, || Err("could not wake".into())).is_err());
+    assert!(!answered(&home2, &home2.join("asks"), &id2));
+    std::fs::remove_dir_all(&home).unwrap();
+    std::fs::remove_dir_all(&home2).unwrap();
+}
+
+#[test]
+fn only_claude_and_codex_get_answers_and_a_codex_answer_checks_its_transcript() {
+    let home = fresh_home("kinds");
+    let mut a = running();
+    a.kind = agent::Kind::Kimi;
+    store(&home, &a);
+    let id = asked(&home, &a);
+    ends_turn(&home, &mut a, "A");
+    assert!(current(&home, &open_asks(&home), &a, Status::NeedsReply).is_some(), "every kind may ask");
+    assert!(reply(&home, &id, "Yes", &a).is_err());
+    assert!(!answered(&home, &home.join("asks"), &id));
+    // Codex: without its transcript checked, the guard refuses; with it, the answer is queued.
+    a.kind = agent::Kind::Codex;
+    store(&home, &a);
+    assert!(reply(&home, &id, "Yes", &a).is_err());
+    let log = home.join("codex.jsonl");
+    std::fs::write(&log, "").unwrap();
+    let stamp = FileStamp::read(&log).unwrap();
+    let input = answer(&home, &id, "Yes", &a, false, Some((log, stamp)), no_wake).unwrap();
+    assert_eq!(input.phase, Phase::Queued);
+    std::fs::remove_dir_all(&home).unwrap();
+}
+
+#[test]
+fn the_record_has_one_asked_and_one_answered_event_and_no_told() {
+    let home = fresh_home("events");
+    let mut a = running();
+    store(&home, &a);
+    let id = asked(&home, &a);
+    ends_turn(&home, &mut a, "A");
+    let first = reply(&home, &id, "Yes, merge", &a).unwrap();
+    // The delivery went in (as the app's pump would mark it).
+    let mut written = inbox::receipt(&home, "demo", &first.id).unwrap();
+    written.phase = Phase::Received;
+    std::fs::write(home.join(format!("inbox/demo/{}.json", first.id)), serde_json::to_vec(&written).unwrap()).unwrap();
+    let names = vec!["demo".to_string()];
+    let events = crate::record::events(&home, "t-1", &names).unwrap();
+    let kinds: Vec<_> = events.iter().map(|e| (e.kind, e.from.as_deref(), e.to.as_deref(), e.text.as_str())).collect();
+    assert_eq!(kinds, [
+        (crate::record::Kind::Asked, Some("demo"), None, "Merge PR 12?"),
+        (crate::record::Kind::Answered, None, Some("demo"), "Yes, merge"),
+    ]);
+    // A cancelled delivery is no answer in the record either.
+    written.phase = Phase::Cancelled;
+    std::fs::write(home.join(format!("inbox/demo/{}.json", first.id)), serde_json::to_vec(&written).unwrap()).unwrap();
+    let events = crate::record::events(&home, "t-1", &names).unwrap();
+    assert_eq!(events.iter().map(|e| e.kind).collect::<Vec<_>>(), [crate::record::Kind::Asked]);
+    std::fs::remove_dir_all(&home).unwrap();
+}
+
+#[test]
+fn a_question_cannot_carry_terminal_control_characters_and_old_ones_print_harmlessly() {
+    let home = fresh_home("escape");
+    let mut a = running();
+    store(&home, &a);
+    let osc52 = "Merge?\u{1b}]52;c;ZWNobyBoaQ==\u{7}";
+    for question in [osc52, "a\u{1b}[2Jb", "a\u{9b}31mb", "a\u{202E}b"] {
+        assert!(record(&home, &a, "Demo", vec![], question).is_err(), "{question:?}");
+    }
+    assert!(open_asks(&home).is_empty());
+    // Line breaks and tabs are text.
+    assert!(record(&home, &a, "Demo", vec![], "Merge?\n\tPR 12").is_ok());
+    // A record that carries one anyway (written by hand, or by an older Shifu) prints without it.
+    let id = asked(&home, &a);
+    let path = home.join(format!("asks/{id}.json"));
+    let mut raw: serde_json::Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    raw["question"] = serde_json::json!(osc52);
+    std::fs::write(&path, raw.to_string()).unwrap();
+    ends_turn(&home, &mut a, "A");
+    let shown = current(&home, &open_asks(&home), &a, Status::NeedsReply).unwrap();
+    assert!(!status_lines(&shown).contains('\u{1b}') && !status_lines(&shown).contains('\u{7}'));
+    let events = crate::record::events(&home, "t-1", &["demo".to_string()]).unwrap();
+    assert!(events.iter().any(|e| e.text.starts_with("Merge?")) && events.iter().all(|e| !e.text.contains('\u{1b}')));
+    std::fs::remove_dir_all(&home).unwrap();
+}
+
+#[test]
+fn only_the_reply_path_sends_the_person_s_answer_form() {
+    assert!(looks_like_answer(&answer_text("ask-you-1-2", "Yes")));
+    assert!(looks_like_answer("  Answer to ask-you-1-2: Yes"));
+    assert!(!looks_like_answer("(from codex-a) Answer to ask-you-1-2: Yes"));
+}
+
+fn shown<'a>(wait: &'a str) -> ShownWait<'a> {
+    ShownWait { session_id: "s", pane: "%1", wait_id: wait }
+}
+
+#[test]
+fn a_button_answers_only_the_question_and_wait_its_press_began_on() {
+    let home = fresh_home("button");
+    let mut a = running();
+    store(&home, &a);
+    let id = asked(&home, &a);
+    // Pressed before the asking turn ended: no wait to answer.
+    assert_eq!(answer_shown(&home, &id, "Yes, merge", &a, shown("A"), None).unwrap_err(), "stale_wait");
+    ends_turn(&home, &mut a, "A");
+    // Pressed on wait A, but the conversation now shows wait B (same session, pane and question): nothing claimed.
+    let mut b = a.clone();
+    b.wait.current.as_mut().unwrap().id = "B".into();
+    store(&home, &b);
+    assert_eq!(answer_shown(&home, &id, "Yes, merge", &b, shown("A"), None).unwrap_err(), "stale_wait");
+    // Another pane or session than the row showed: nothing claimed.
+    assert_eq!(answer_shown(&home, &id, "Yes, merge", &b, ShownWait { pane: "%9", ..shown("B") }, None).unwrap_err(), "stale_wait");
+    assert_eq!(answer_shown(&home, &id, "Yes, merge", &b, ShownWait { session_id: "s2", ..shown("B") }, None).unwrap_err(), "stale_wait");
+    // A question id the row did not show for this wait.
+    assert_eq!(answer_shown(&home, "ask-you-other", "Yes", &b, shown("B"), None).unwrap_err(), "stale_wait");
+    assert!(!answered(&home, &home.join("asks"), &id) && queued(&home).is_empty());
+    // Pressed on the wait on screen: the answer goes through `shifu reply`'s path, bound to that wait.
+    let input = answer_shown(&home, &id, "Yes, merge", &b, shown("B"), None).unwrap();
+    assert_eq!((input.phase, input.wait_id.as_deref()), (Phase::Queued, Some("B")));
+    assert_eq!(input.text, format!("Answer to {id}: Yes, merge"));
+    assert!(answered(&home, &home.join("asks"), &id));
+    // A second press (the drawer, after the row) finds it answered: nothing more is queued.
+    assert_eq!(answer_shown(&home, &id, "Not yet", &b, shown("B"), None).unwrap_err(), "already_answered");
+    assert_eq!(queued(&home).len(), 1);
+    std::fs::remove_dir_all(&home).unwrap();
+}
+
+#[test]
+fn a_button_answer_the_guard_cancels_gives_the_question_back_to_the_buttons() {
+    let home = fresh_home("button-cancel");
+    let mut a = running();
+    store(&home, &a);
+    let id = asked(&home, &a);
+    ends_turn(&home, &mut a, "A");
+    let first = answer_shown(&home, &id, "Yes, merge", &a, shown("A"), None).unwrap();
+    let mut changed = a.clone();
+    changed.wait.current.as_mut().unwrap().id = "A2".into();
+    store(&home, &changed);
+    inbox::pump_one(&home, std::slice::from_ref(&a), &crate::tmux::Tmux::from_env()).unwrap();
+    assert_eq!(inbox::reply_status(&home, "demo", &first.id).unwrap(), Phase::Cancelled);
+    // Open again, and answerable from the wait now on screen.
+    assert_eq!(current(&home, &open_asks(&home), &changed, Status::NeedsReply).map(|p| p.id), Some(id.clone()));
+    assert_eq!(answer_shown(&home, &id, "Not yet", &changed, shown("A2"), None).unwrap().wait_id.as_deref(), Some("A2"));
+    std::fs::remove_dir_all(&home).unwrap();
+}
+
+#[test]
+fn a_button_cannot_answer_a_kind_shifu_does_not_deliver_to_or_an_asleep_conversation() {
+    let home = fresh_home("button-kinds");
+    let mut a = running();
+    a.kind = agent::Kind::Kimi;
+    store(&home, &a);
+    let id = asked(&home, &a);
+    ends_turn(&home, &mut a, "A");
+    assert_eq!(answer_shown(&home, &id, "Yes", &a, shown("A"), None).unwrap_err(), "stale_wait");
+    a.kind = agent::Kind::Claude;
+    a.status = Status::Exited;
+    a.asleep = true;
+    store(&home, &a);
+    assert_eq!(answer_shown(&home, &id, "Yes", &a, shown("A"), None).unwrap_err(), "stale_wait");
+    assert!(!answered(&home, &home.join("asks"), &id));
+    std::fs::remove_dir_all(&home).unwrap();
+}
+
+/// Codex's Stop hook as Codex 0.178.0-alpha.5 (gpt-6-luna, low effort) sent it in the real-agent smoke test (#456,
+/// scenario 4) when the turn ended right after `shifu ask --you`, with no closing message; only the folder names are
+/// made generic.
+const CODEX_STOP_AFTER_ASK: &str = r#"{"session_id":"01a27fa7-a8cc-79f3-b1da-d3b35e14c7ea","turn_id":"01a27fa7-b31c-74e2-8913-ee487387162b","transcript_path":"/home/someone/.codex/sessions/2026/12/16/rollout-2026-12-16T08-20-23-01a27fa7-a8cc-79f3-b1da-d3b35e14c7ea.jsonl","cwd":"/work","hook_event_name":"Stop","model":"gpt-6-luna","permission_mode":"bypassPermissions","stop_hook_active":false,"last_assistant_message":null}"#;
+const CODEX_SESSION: &str = "01a27fa7-a8cc-79f3-b1da-d3b35e14c7ea";
+
+/// A Codex conversation `demo` in a turn of session `CODEX_SESSION`, pane `%1`.
+fn codex_running() -> Agent {
+    let mut a = running();
+    a.kind = agent::Kind::Codex;
+    a.session_id = Some(CODEX_SESSION.into());
+    a
+}
+
+/// The Stop hook on `a` as `hook::handle` runs it for a Stop with no closing line: what was asked this turn is read
+/// first, the turn is counted after.
+fn stop_hook(home: &Path, a: &Agent, payload: &str) -> Agent {
+    let mut input = crate::hook::parse_input(payload);
+    input.asked_you = asked_this_turn(home, &a.name, input.session_id.as_deref()).filter(|_| a.status == Status::Running);
+    let next = crate::hook::apply_event(a, "Stop", &input, now_secs());
+    store(home, &next);
+    inbox::turn_ended(home, &next).unwrap();
+    next
+}
+
+/// A Codex transcript as it stands, for the Codex guard.
+fn codex_log(home: &Path) -> Option<(PathBuf, FileStamp)> {
+    let log = home.join("codex.jsonl");
+    if !log.exists() { std::fs::write(&log, "").unwrap(); }
+    let stamp = FileStamp::read(&log).unwrap();
+    Some((log, stamp))
+}
+
+#[test]
+fn a_codex_turn_that_ends_on_its_question_with_no_closing_message_can_be_answered() {
+    // #459: Codex ran `shifu ask --you` and ended its turn saying nothing; its Stop has `last_assistant_message: null`.
+    let home = fresh_home("codex-silent");
+    let mut a = codex_running();
+    a.last_message = Some("The previous turn's reply.".into());
+    store(&home, &a);
+    let id = record(&home, &a, "Demo", vec!["red".into(), "blue".into()], "Smoke test: which color?").unwrap();
+    let a = stop_hook(&home, &a, CODEX_STOP_AFTER_ASK);
+    // The turn waits on the question. Its last message stays what the agent last said: nothing is made up for it.
+    assert_eq!(a.status, Status::NeedsReply);
+    assert_eq!(a.waiting_for.as_deref(), Some("Smoke test: which color?"));
+    assert_eq!(a.last_message.as_deref(), Some("The previous turn's reply."));
+    let wait = a.wait.current.clone().expect("the turn's wait");
+    assert_eq!((wait.kind, wait.event.as_str()), (WaitKind::TurnQuestion, "Stop"));
+    assert!(inbox::active_reply(&a, &wait.id), "the reply path's guard takes this wait");
+    assert_eq!(current(&home, &open_asks(&home), &a, Status::NeedsReply).map(|p| p.id), Some(id.clone()));
+    // Both answer paths reach it: a button pressed on this wait, and `shifu reply`.
+    let shown = ShownWait { session_id: CODEX_SESSION, pane: "%1", wait_id: &wait.id };
+    let input = answer_shown(&home, &id, "blue", &a, shown, codex_log(&home)).unwrap();
+    assert_eq!((input.phase, input.wait_id.as_deref()), (Phase::Queued, Some(wait.id.as_str())));
+    assert_eq!(input.text, format!("Answer to {id}: blue"));
+    std::fs::remove_dir_all(&home).unwrap();
+
+    let home = fresh_home("codex-silent-cli");
+    let a = codex_running();
+    store(&home, &a);
+    let id = record(&home, &a, "Demo", vec!["red".into(), "blue".into()], "Smoke test: which color?").unwrap();
+    let a = stop_hook(&home, &a, CODEX_STOP_AFTER_ASK);
+    assert_eq!(answer(&home, &id, "blue", &a, false, codex_log(&home), no_wake).unwrap().phase, Phase::Queued);
+    std::fs::remove_dir_all(&home).unwrap();
+}
+
+#[test]
+fn only_the_turn_that_asked_and_an_open_question_give_a_silent_stop_its_wait() {
+    let home = fresh_home("codex-silent-guard");
+    let a = codex_running();
+    store(&home, &a);
+    let id = record(&home, &a, "Demo", vec![], "Which color?").unwrap();
+    assert_eq!(asked_this_turn(&home, "demo", Some(CODEX_SESSION)).as_deref(), Some("Which color?"));
+    // Another conversation, another session, or none: nothing.
+    assert_eq!(asked_this_turn(&home, "other", Some(CODEX_SESSION)), None);
+    assert_eq!(asked_this_turn(&home, "demo", Some("s2")), None);
+    assert_eq!(asked_this_turn(&home, "demo", None), None);
+    // The asking turn ends; the next turn (the person typed something else) ends silently too: it does not wait on
+    // the question, and the reply path still refuses it.
+    let ended = stop_hook(&home, &a, CODEX_STOP_AFTER_ASK);
+    let mut next_turn = crate::hook::apply_event(&ended, "UserPromptSubmit", &crate::hook::parse_input("{}"), now_secs());
+    next_turn.status = Status::Running;
+    store(&home, &next_turn);
+    inbox::turn_started(&home, &next_turn).unwrap();
+    assert_eq!(asked_this_turn(&home, "demo", Some(CODEX_SESSION)), None);
+    let silent = CODEX_STOP_AFTER_ASK.replace("01a27fa7-b31c", "01a27fa8-0000");
+    let later = stop_hook(&home, &next_turn, &silent);
+    assert_eq!(later.waiting_for, None);
+    assert!(!inbox::active_reply(&later, &later.wait.current.clone().unwrap().id));
+    assert!(answer(&home, &id, "blue", &later, false, codex_log(&home), no_wake).is_err());
+    assert!(!answered(&home, &home.join("asks"), &id));
+    std::fs::remove_dir_all(&home).unwrap();
+
+    // The asking turn never reported its end (the session ended, then was resumed) and the person started another
+    // turn: that turn's silent Stop does not get the old question, and the reply path still refuses.
+    let home = fresh_home("codex-silent-resumed");
+    let a = codex_running();
+    store(&home, &a);
+    inbox::turn_started(&home, &a).unwrap();
+    let id = record(&home, &a, "Demo", vec![], "Which color?").unwrap();
+    assert_eq!(asked_this_turn(&home, "demo", Some(CODEX_SESSION)).as_deref(), Some("Which color?"));
+    inbox::turn_started(&home, &a).unwrap();
+    assert_eq!(asked_this_turn(&home, "demo", Some(CODEX_SESSION)), None);
+    let later = stop_hook(&home, &a, CODEX_STOP_AFTER_ASK);
+    assert_eq!(later.waiting_for, None);
+    assert!(!inbox::active_reply(&later, &later.wait.current.clone().unwrap().id));
+    assert!(answer(&home, &id, "blue", &later, false, codex_log(&home), no_wake).is_err());
+    // A question that later turn asked is the one it waits on; the older one is neither shown nor answerable.
+    let home2 = fresh_home("codex-silent-resumed-two");
+    let a = codex_running();
+    store(&home2, &a);
+    inbox::turn_started(&home2, &a).unwrap();
+    let old = record(&home2, &a, "Demo", vec![], "Which color?").unwrap();
+    inbox::turn_started(&home2, &a).unwrap();
+    let new = record(&home2, &a, "Demo", vec![], "Which shape?").unwrap();
+    let waits = stop_hook(&home2, &a, CODEX_STOP_AFTER_ASK);
+    assert_eq!(waits.waiting_for.as_deref(), Some("Which shape?"));
+    assert_eq!(current(&home2, &open_asks(&home2), &waits, Status::NeedsReply).map(|p| p.id), Some(new.clone()));
+    assert!(answer(&home2, &old, "blue", &waits, false, codex_log(&home2), no_wake).is_err());
+    assert!(!answered(&home2, &home2.join("asks"), &old));
+    assert_eq!(answer(&home2, &new, "round", &waits, false, codex_log(&home2), no_wake).unwrap().phase, Phase::Queued);
+    std::fs::remove_dir_all(&home2).unwrap();
+    std::fs::remove_dir_all(&home).unwrap();
+
+    // A question recorded before turn starts were counted is never taken for the ending turn's.
+    let home = fresh_home("codex-silent-old-record");
+    let a = codex_running();
+    store(&home, &a);
+    let id = record(&home, &a, "Demo", vec![], "Which color?").unwrap();
+    let path = home.join(format!("asks/{id}.json"));
+    let mut old: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    old.as_object_mut().unwrap().remove("started");
+    std::fs::write(&path, old.to_string()).unwrap();
+    assert_eq!(asked_this_turn(&home, "demo", Some(CODEX_SESSION)), None);
+    std::fs::remove_dir_all(&home).unwrap();
+
+    // A question already answered is not waited on again.
+    let home = fresh_home("codex-silent-answered");
+    let a = codex_running();
+    store(&home, &a);
+    let id = record(&home, &a, "Demo", vec![], "Which color?").unwrap();
+    std::fs::write(home.join(format!("asks/{id}.reply")), "blue").unwrap();
+    assert_eq!(asked_this_turn(&home, "demo", Some(CODEX_SESSION)), None);
+    assert_eq!(stop_hook(&home, &a, CODEX_STOP_AFTER_ASK).waiting_for, None);
+    std::fs::remove_dir_all(&home).unwrap();
+
+    // A record written before questions were checked is shown the way `shifu status` shows it.
+    let home = fresh_home("codex-silent-legacy");
+    let a = codex_running();
+    store(&home, &a);
+    let id = record(&home, &a, "Demo", vec![], "Which color?").unwrap();
+    let path = home.join(format!("asks/{id}.json"));
+    let raw = std::fs::read_to_string(&path).unwrap().replace("Which color?", "Which\\u001b]52;c;x\\u0007 color?");
+    std::fs::write(&path, raw).unwrap();
+    assert_eq!(asked_this_turn(&home, "demo", Some(CODEX_SESSION)).as_deref(), Some("Which\u{FFFD}]52;c;x\u{FFFD} color?"));
+    std::fs::remove_dir_all(&home).unwrap();
+}

@@ -1,0 +1,414 @@
+//! `shifu ask --you`: a closed question an agent asks the person (decision queue step 3,
+//! docs/design/decision-queue.md). It is kept in `asks/` like any `shifu ask`, under an id that starts `ask-you-`, and
+//! nothing waits for it: the agent ends its turn, `shifu status` shows the question on its row, and the person answers
+//! with `shifu reply <id> <answer>`. The answer reaches the agent through the inbox as `Answer to <id>: <answer>`,
+//! bound to the wait the question left on screen (`inbox::enqueue_reply`, the guard of #448), or, when Shifu put the
+//! conversation to sleep meanwhile (#361), once it has been woken.
+//!
+//! First answer wins: `<id>.reply` is made once. Next to it `<id>.delivery` names the queued message that carries it;
+//! when that message is cancelled (the guard found the wait gone) or was never queued, the answer counts as not given
+//! and the question can be answered again.
+
+use crate::agent::{self, Agent, Res, now_secs, shifu_home};
+use crate::app_session::FileStamp;
+use crate::bridge::{Ask, asks_dir_in};
+use crate::inbox::{self, Input, Phase};
+use crate::status::Status;
+use serde::{Deserialize, Serialize};
+use std::path::{Path, PathBuf};
+
+/// The start of every id of a question to the person, so `shifu status` reads only those records.
+pub const PREFIX: &str = "ask-you-";
+const MAX_QUESTION: usize = 2000;
+const MAX_OPTIONS: usize = 9;
+const MAX_OPTION: usize = 200;
+
+/// The question a conversation waits on the person for, as `shifu status` shows it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Pending {
+    pub id: String,
+    pub question: String,
+    pub options: Vec<String>,
+}
+
+/// Which queued message carries the answer (`<id>.delivery`).
+#[derive(Serialize, Deserialize)]
+struct Delivery {
+    agent: String,
+    input: String,
+}
+
+fn usage() -> &'static str {
+    crate::lang::tr(
+        "用法: shifu ask --you [--option 答案]... <问题>",
+        "usage: shifu ask --you [--option ANSWER]... <question>",
+    )
+}
+
+/// One line of plain text: no line break or other control character.
+fn one_line(text: &str) -> bool {
+    !text.chars().any(|c| c.is_control() || matches!(c, '\u{2028}' | '\u{2029}'))
+}
+
+/// A character a terminal could act on (escape sequences, bells, bidirectional overrides) rather than print. A
+/// question is printed in `shifu status` and `shifu record`, in the person's own terminal: an agent must not be able to
+/// write over what is shown there or set the clipboard (OSC 52) through it. Line breaks and tabs are text.
+fn unsafe_char(c: char) -> bool {
+    (c.is_control() && !matches!(c, '\n' | '\t'))
+        || matches!(c, '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}')
+}
+
+/// `text` with every character a terminal could act on shown as U+FFFD, for printing a stored question. Records
+/// written by hand, or before questions were checked, are printed through this too.
+pub(crate) fn printable(text: &str) -> String {
+    text.chars().map(|c| if unsafe_char(c) { '\u{FFFD}' } else { c }).collect()
+}
+
+/// Whether `text` looks like the answer `shifu reply` delivers to a question asked of the person (`answer_text`):
+/// only that path may send it, so no other message can pass for the person's answer.
+pub fn looks_like_answer(text: &str) -> bool {
+    text.trim_start().starts_with("Answer to ask-")
+}
+
+fn parse(args: &[String]) -> Res<(Vec<String>, String)> {
+    let mut options = Vec::new();
+    let mut words = Vec::new();
+    let mut iter = args.iter();
+    while let Some(a) = iter.next() {
+        match a.as_str() {
+            "--you" => {}
+            "--option" => options.push(iter.next().ok_or_else(usage)?.trim().to_string()),
+            "--wait" => return Err(crate::lang::tr("--you 不等答复，不能加 --wait", "--you does not wait for the answer; it takes no --wait").into()),
+            _ => words.push(a.as_str()),
+        }
+    }
+    Ok((options, words.join(" ").trim().to_string()))
+}
+
+fn check(options: &[String], question: &str) -> Res<()> {
+    if question.is_empty() {
+        return Err(usage().into());
+    }
+    if question.chars().any(unsafe_char) {
+        return Err(crate::lang::tr("问题里有终端控制字符", "The question contains terminal control characters").into());
+    }
+    if question.chars().count() > MAX_QUESTION {
+        return Err(crate::trf!("问题太长（最多 {MAX_QUESTION} 字）", "The question is too long (at most {MAX_QUESTION} characters)"));
+    }
+    if options.len() > MAX_OPTIONS {
+        return Err(crate::trf!("最多 {MAX_OPTIONS} 个 --option", "At most {MAX_OPTIONS} --option"));
+    }
+    for (i, option) in options.iter().enumerate() {
+        if option.is_empty() || option.chars().count() > MAX_OPTION || !one_line(option) {
+            return Err(crate::trf!("--option 要是一行、不空、最多 {MAX_OPTION} 字：{option:?}",
+                "Each --option is one line, not empty, at most {MAX_OPTION} characters: {option:?}"));
+        }
+        if options[..i].contains(option) {
+            return Err(crate::trf!("--option 重复了：{option}", "--option given twice: {option}"));
+        }
+    }
+    Ok(())
+}
+
+/// Records `asker`'s question to the person and returns its id. Nothing is sent anywhere.
+pub(crate) fn record(home: &Path, asker: &Agent, asker_title: &str, options: Vec<String>, question: &str) -> Res<String> {
+    check(&options, question)?;
+    let id = crate::bridge::new_id(PREFIX.trim_end_matches('-'));
+    let dir = asks_dir_in(home)?;
+    let session = asker.session_id.clone().filter(|s| !s.is_empty());
+    let ask = Ask {
+        id: id.clone(), asker: Some(asker.name.clone()), asker_title: asker_title.to_string(), target: None,
+        target_title: crate::lang::tr("你", "you").into(), question: question.to_string(), pid: std::process::id(),
+        you: true, options, turns: inbox::turns_ended(home, &asker.name, session.as_deref()),
+        started: inbox::turns_started(home, &asker.name, session.as_deref()), session, at: now_secs(),
+    };
+    crate::app_session::write_atomic(&dir.join(format!("{id}.json")), &serde_json::to_string(&ask).map_err(|e| e.to_string())?)?;
+    Ok(id)
+}
+
+/// `shifu ask --you [--option TEXT]... QUESTION`, run by an agent inside a Shifu conversation.
+pub(crate) fn cmd_ask(args: &[String]) -> Res<()> {
+    let (options, question) = parse(args)?;
+    check(&options, &question)?;
+    let rows = crate::bridge::rows();
+    // As in `shifu ask`: only a conversation of this Shifu is an asker.
+    let asker = std::env::var("SHIFU_ID").ok().and_then(|n| rows.iter().find(|r| r.name == n)).ok_or_else(|| {
+        crate::lang::tr("shifu ask --you 是 Shifu 对话里的 Agent 问你本人用的；这里不是 Shifu 对话",
+            "shifu ask --you is for an agent in a Shifu conversation to ask the person; this is not a Shifu conversation")
+    })?;
+    let agent = agent::load(&asker.name)?.ok_or("conversation disappeared")?;
+    let id = record(&shifu_home(), &agent, &asker.title, options, &question)?;
+    println!("{}", crate::trf!(
+        "已问本人（编号 {id}）。现在结束这一轮，别等；答复会作为新消息进来：Answer to {id}: <答复>",
+        "Asked the person (id {id}). End your turn now, without waiting; the answer comes in as a new message: Answer to {id}: <answer>"
+    ));
+    Ok(())
+}
+
+fn files(dir: &Path, id: &str) -> (PathBuf, PathBuf, PathBuf) {
+    (dir.join(format!("{id}.json")), dir.join(format!("{id}.reply")), dir.join(format!("{id}.delivery")))
+}
+
+/// The answer to question `id` no longer counts: the message that carried it was cancelled, or was never queued.
+/// An answer with no `.delivery` beside it counts.
+fn released(home: &Path, dir: &Path, id: &str) -> bool {
+    let Ok(text) = std::fs::read_to_string(files(dir, id).2) else { return false };
+    let Ok(d) = serde_json::from_str::<Delivery>(&text) else { return false };
+    match inbox::receipt(home, &d.agent, &d.input) {
+        Ok(input) => input.phase == Phase::Cancelled,
+        Err(_) => !inbox::has_receipt(home, &d.agent, &d.input),
+    }
+}
+
+/// Whether question `id` (in `dir`, the home's `asks/`) has an answer that counts.
+pub(crate) fn answered(home: &Path, dir: &Path, id: &str) -> bool {
+    files(dir, id).1.exists() && !released(home, dir, id)
+}
+
+/// Every question to the person in `home` that has no answer yet.
+pub(crate) fn open_asks(home: &Path) -> Vec<Ask> {
+    let dir = home.join("asks");
+    let Ok(entries) = std::fs::read_dir(&dir) else { return Vec::new() };
+    entries.flatten().filter_map(|e| {
+        let name = e.file_name();
+        let id = name.to_str()?.strip_suffix(".json")?;
+        if !id.starts_with(PREFIX) || answered(home, &dir, id) { return None; }
+        serde_json::from_str::<Ask>(&std::fs::read_to_string(e.path()).ok()?).ok().filter(|a| a.you && a.id == id)
+    }).collect()
+}
+
+/// The question `name` asked the person in the turn of `session` that is ending now (no turn of that session has
+/// started or ended since it asked), still unanswered; the newest when there are several. Read by the Stop hook before it counts
+/// the turn: when the turn ends on the question with no closing message, as Codex's often do (its Stop then sends
+/// `last_assistant_message: null`), this is what the turn waits on, so the wait has what the reply path checks
+/// (`inbox::active_reply`) (#459). A later turn, another session, an answered question, or a question recorded
+/// before turn starts were counted gives nothing.
+pub(crate) fn asked_this_turn(home: &Path, name: &str, session: Option<&str>) -> Option<String> {
+    let session = session.filter(|s| !s.is_empty())?;
+    let ended = inbox::turns_ended(home, name, Some(session))?;
+    let started = inbox::turns_started(home, name, Some(session))?;
+    open_asks(home).into_iter()
+        .filter(|a| a.asker.as_deref() == Some(name) && a.session.as_deref() == Some(session)
+            && a.turns == Some(ended) && a.started == Some(started))
+        .max_by_key(|a| (a.at, a.id.clone()))
+        // Shown as `shifu status` shows the question (`status_lines`): a record from before questions were checked
+        // may hold characters a terminal acts on.
+        .map(|a| printable(&a.question))
+}
+
+/// Whether `ask` is still the question `agent` waits on: same session, and no turn but the one that asked has ended
+/// since (another turn means the person answered some other way, or the agent moved on). Without turn counts, a
+/// question asked before its current wait began.
+fn still_open(home: &Path, ask: &Ask, agent: &Agent) -> bool {
+    let session = agent.session_id.clone().filter(|s| !s.is_empty());
+    if ask.asker.as_deref() != Some(agent.name.as_str()) || ask.session != session || started_since(home, ask) {
+        return false;
+    }
+    match (ask.turns, inbox::turns_ended(home, &agent.name, session.as_deref())) {
+        (Some(asked), Some(now)) => now == asked + 1,
+        _ => ask.at <= agent.status_since,
+    }
+}
+
+/// Whether a turn of the asking session has started since `ask` was asked: then the turn that asked is over, even if
+/// it never reported its end. False for a record from before turn starts were counted.
+fn started_since(home: &Path, ask: &Ask) -> bool {
+    let Some(name) = ask.asker.as_deref() else { return false };
+    matches!((ask.started, inbox::turns_started(home, name, ask.session.as_deref())), (Some(asked), Some(now)) if now != asked)
+}
+
+/// The question `agent` waits on the person for, when it waits (its turn ended, or it was put to sleep since): the
+/// newest of `open` that is still open.
+pub(crate) fn current(home: &Path, open: &[Ask], agent: &Agent, status: Status) -> Option<Pending> {
+    let asleep = agent.asleep && status == Status::Exited;
+    if status != Status::NeedsReply && !asleep {
+        return None;
+    }
+    open.iter().filter(|a| still_open(home, a, agent)).max_by_key(|a| (a.at, a.id.clone()))
+        .map(|a| Pending { id: a.id.clone(), question: a.question.clone(), options: a.options.clone() })
+}
+
+/// The open questions to the person, read once for a whole list, for readers outside this crate (the app's sidebar
+/// list, which must not offer a plain one-tap answer to a conversation waiting on one).
+pub struct OpenAsks {
+    home: PathBuf,
+    open: Vec<Ask>,
+}
+
+impl OpenAsks {
+    pub fn load(home: &Path) -> Self {
+        Self { home: home.to_path_buf(), open: open_asks(home) }
+    }
+
+    /// The question `agent` waits on, as `shifu status` shows it (`current`).
+    pub fn of(&self, agent: &Agent, status: Status) -> Option<Pending> {
+        current(&self.home, &self.open, agent, status)
+    }
+}
+
+/// The lines `shifu status` shows under a conversation that waits on a question to the person.
+pub(crate) fn status_lines(ask: &Pending) -> String {
+    let question = printable(&ask.question).split_whitespace().collect::<Vec<_>>().join(" ");
+    let question = if question.chars().count() > 140 { format!("{}…", question.chars().take(140).collect::<String>()) } else { question };
+    let mut out = crate::trf!("    问你（{}）：{question}\n", "    Asks you ({}): {question}\n", ask.id);
+    if !ask.options.is_empty() {
+        out.push_str(&crate::trf!("      选项：{}\n", "      Options: {}\n", printable(&ask.options.join(" / "))));
+    }
+    out.push_str(&crate::trf!("      回答：shifu reply {} <答复>\n", "      Answer: shifu reply {} <answer>\n", ask.id));
+    out
+}
+
+/// What the asking conversation is sent.
+pub fn answer_text(id: &str, answer: &str) -> String {
+    format!("Answer to {id}: {answer}")
+}
+
+/// Answer question `id` of `home` with `answer`, for `asker`, the conversation that asked, read just now with its
+/// status as shown (`asleep` when Shifu put it to sleep). The answer is claimed first (first answer wins), then
+/// queued: to the wait now on screen, through the inbox's guard, or, asleep, once `wake` has woken it. If it cannot
+/// be queued, the claim is given up, so the question can be answered again. `codex_log` is a Codex asker's transcript
+/// as it stands (`inbox::codex_reply_log`).
+pub(crate) fn answer(home: &Path, id: &str, answer: &str, asker: &Agent, asleep: bool, codex_log: Option<(PathBuf, FileStamp)>,
+                     wake: impl FnOnce() -> Res<Agent>) -> Res<Input> {
+    if answer.trim().is_empty() {
+        return Err(crate::lang::tr("答复是空的", "the answer is empty").into());
+    }
+    let dir = asks_dir_in(home)?;
+    let (record, reply, delivery) = files(&dir, id);
+    // One answer at a time: a second waits here, then finds the first's claim, or finds it given up.
+    let lock = std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(dir.join(format!("{id}.lock")))
+        .map_err(|e| e.to_string())?;
+    lock.lock().map_err(|e| e.to_string())?;
+    let ask: Ask = serde_json::from_str(&std::fs::read_to_string(&record).map_err(|_| crate::trf!("没有编号 {id} 的提问", "No question with id {id}"))?)
+        .map_err(|e| e.to_string())?;
+    if !ask.you || ask.id != id {
+        return Err(crate::trf!("编号 {id} 不是问你本人的问题", "Question {id} was not asked of the person"));
+    }
+    if reply.exists() {
+        if !released(home, &dir, id) {
+            return Err(crate::trf!("编号 {id} 已经回复过了", "Question {id} was already answered"));
+        }
+        // Its answer never reached the asker: given up, so this one can be.
+        std::fs::remove_file(&reply).map_err(|e| e.to_string())?;
+        let _ = std::fs::remove_file(&delivery);
+    }
+    let who = &ask.asker_title;
+    if ask.asker.as_deref() != Some(asker.name.as_str()) {
+        return Err(crate::trf!("提问的对话已经不在了", "The conversation that asked is gone"));
+    }
+    if asker.session_id.clone().filter(|s| !s.is_empty()) != ask.session {
+        return Err(crate::trf!("「{who}」已经换了新会话，这个问题作废了", "\"{who}\" has started a new session; the question no longer stands"));
+    }
+    if !crate::bridge::queue_takes(asker.kind.as_str()) {
+        return Err(crate::trf!("Shifu 只能把答复安全送进 Claude、Codex 对话；请到「{who}」自己的终端里回答",
+            "Shifu delivers answers safely only to Claude and Codex conversations; answer \"{who}\" in its own terminal"));
+    }
+    if let (Some(asked), Some(now)) = (ask.turns, inbox::turns_ended(home, &asker.name, ask.session.as_deref())) {
+        if now <= asked {
+            return Err(crate::trf!("「{who}」还没结束提问的那一轮；等它停下来再回答", "\"{who}\" has not ended the turn it asked in; answer once it has stopped"));
+        }
+        if now > asked + 1 || started_since(home, &ask) {
+            return Err(crate::trf!("「{who}」问完之后已经又做了别的，这个问题不再等你回答", "\"{who}\" has moved on since it asked; the question no longer waits for you"));
+        }
+    }
+    // The answer's message id: new for each claim, so a cancelled one is never taken for a later one.
+    let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_nanos();
+    let input_id = format!("answer-{id}-{}", stamp % 1_000_000_000_000);
+    let claim = Delivery { agent: asker.name.clone(), input: input_id.clone() };
+    crate::app_session::write_atomic(&delivery, &serde_json::to_string(&claim).map_err(|e| e.to_string())?)?;
+    if let Err(e) = crate::bridge::write_reply(id, &reply, answer) {
+        let _ = std::fs::remove_file(&delivery);
+        return Err(e);
+    }
+    let text = answer_text(id, answer);
+    let queued = if asleep {
+        wake().and_then(|woke| inbox::enqueue_from(home, &woke, &input_id, &text, None, None, None))
+    } else {
+        match asker.wait.current.as_ref().filter(|wait| inbox::active_reply(asker, &wait.id)) {
+            Some(wait) => match (asker.session_id.as_deref(), asker.pane_id.as_deref()) {
+                (Some(session_id), Some(pane)) => inbox::enqueue_reply(home, asker, &input_id, &text,
+                    inbox::ReplyTarget { session_id, pane, wait_id: &wait.id, codex_log }),
+                _ => Err("stale_wait".into()),
+            },
+            None => Err("stale_wait".into()),
+        }
+    };
+    match queued {
+        Ok(input) if input.phase != Phase::Cancelled => Ok(input),
+        other => {
+            let _ = std::fs::remove_file(&reply);
+            let _ = std::fs::remove_file(&delivery);
+            Err(match other {
+                Err(e) if e == "stale_wait" || e == "already_answered" => crate::trf!(
+                    "「{who}」现在没在等这个问题（{e}），答复没有记下；它再等你时再回答", "\"{who}\" is not waiting on this question now ({e}); the answer was not recorded. Answer once it waits on it"),
+                Err(e) => crate::trf!("答复没送出去，没有记下：{e}", "The answer could not be queued and was not recorded: {e}"),
+                Ok(input) => crate::trf!("答复没送出去，没有记下：{}", "The answer could not be queued and was not recorded: {}", input.reason.unwrap_or_default()),
+            })
+        }
+    }
+}
+
+/// The wait a button in the app was pressed on (decision queue step 4): the asking conversation's session, pane and
+/// wait id as the row showed them when the press began.
+pub struct ShownWait<'a> {
+    pub session_id: &'a str,
+    pub pane: &'a str,
+    pub wait_id: &'a str,
+}
+
+/// Answer question `id` from a button or the free-text field in the app, for the wait `shown` the row showed when
+/// the press began. The same path as `shifu reply` (`answer`), with the press bound first: `already_answered` when
+/// the question has an answer that counts, `stale_wait` when `asker` (read just now) no longer waits on this question
+/// with that wait. Either way nothing is claimed or sent. An asleep conversation is not answered from a button: its
+/// row offers Open, which wakes it. `codex_log` as for `answer`.
+pub fn answer_shown(home: &Path, id: &str, text: &str, asker: &Agent, shown: ShownWait<'_>,
+                    codex_log: Option<(PathBuf, FileStamp)>) -> Res<Input> {
+    let dir = asks_dir_in(home)?;
+    if answered(home, &dir, id) {
+        return Err("already_answered".into());
+    }
+    let same_wait = asker.session_id.as_deref() == Some(shown.session_id) && asker.pane_id.as_deref() == Some(shown.pane)
+        && inbox::active_reply(asker, shown.wait_id);
+    let open = open_asks(home);
+    if !same_wait || current(home, &open, asker, Status::NeedsReply).is_none_or(|ask| ask.id != id) {
+        return Err("stale_wait".into());
+    }
+    answer(home, id, text, asker, false, codex_log, || Err("stale_wait".into())).map_err(|e| {
+        // Another answer took it meanwhile (the drawer and the row, or the CLI): said as such.
+        if answered(home, &dir, id) { "already_answered".to_string() } else { e }
+    })
+}
+
+/// `shifu reply <id> <answer>` to a question asked of the person.
+pub(crate) fn cmd_reply(ask: &Ask, text: &str) -> Res<()> {
+    // Only the person answers: never an agent in a Shifu conversation, judged as a master sign-off is.
+    crate::sign::refuse_conversation()?;
+    let home = shifu_home();
+    let name = ask.asker.clone().ok_or("the question has no asker")?;
+    let rows = crate::bridge::rows();
+    let row = rows.iter().find(|r| r.name == name)
+        .ok_or_else(|| crate::trf!("提问的对话 {name} 已经不在了", "The conversation that asked, {name}, is gone"))?;
+    let mut asker = agent::load(&name)?.ok_or_else(|| crate::trf!("提问的对话 {name} 已经不在了", "The conversation that asked, {name}, is gone"))?;
+    asker.status = row.status;
+    let codex_log = (asker.kind == agent::Kind::Codex).then(|| asker.session_id.as_deref().and_then(inbox::codex_reply_log)).flatten();
+    let wake = || {
+        let rows = crate::bridge::woken(crate::bridge::rows(), &name)?;
+        let row = rows.iter().find(|r| r.name == name).ok_or("conversation disappeared")?;
+        let mut woke = agent::load(&name)?.ok_or("conversation disappeared")?;
+        woke.status = row.status;
+        Ok(woke)
+    };
+    let input = answer(&home, &ask.id, text, &asker, row.asleep, codex_log, wake)?;
+    let rows = crate::bridge::rows();
+    let row = rows.iter().find(|r| r.name == name).unwrap_or(row);
+    let sent = crate::bridge::awaited(row, &input, 20);
+    println!("{}", crate::bridge::delivery_report(row, &sent));
+    if sent.phase == Phase::Cancelled {
+        println!("{}", crate::trf!("答复没送进去，问题可以再答一次：shifu reply {} <答复>", "The answer did not go in; the question can be answered again: shifu reply {} <answer>", ask.id));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+#[path = "ask_you_tests.rs"]
+mod tests;

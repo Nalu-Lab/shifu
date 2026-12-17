@@ -33,6 +33,19 @@ export interface AgentView {
   pending_questions?: string[];
   /** Stable call/question identities, in the same order as pending_questions. */
   pending_question_ids?: string[];
+  /** What it waits on the person for (`WaitKind` in src/status.rs); "none" when it waits on nobody. Absent from an
+   *  older backend. */
+  wait_kind?: "none" | "approval" | "question_tool" | "turn_question" | "turn_done";
+  /** The id of the wait the hooks recorded; absent when there is none (a wait from before ids were recorded). */
+  wait_id?: string;
+  /** "Not now": that wait is put aside until then (Unix seconds; src/snooze.rs), and left out of Waiting for you, the
+   *  Dock badge and ⌘J while it is ahead of the clock (snooze.ts `isSnoozed`). It stays for two days after its time,
+   *  as when the wait came back (sleep counts from it, memory.ts), so always compare it with the clock. */
+  snoozed_until?: number;
+  pane_id?: string;
+  /** A question it asked the person with `shifu ask --you` (step 3), as `shifu status` shows it; answered by button
+   *  from the Waiting list and the Answer drawer (askreply.ts). */
+  ask?: { id: string; question: string; options: string[] } | null;
   /** Claude's session id from the hooks; null before the first one. */
   session_id?: string | null;
   /** Its last report was a finished turn (`Agent::turn_done`); absent in records from before the marker. */

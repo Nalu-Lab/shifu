@@ -20,6 +20,7 @@ const res = (over: Partial<Resources> = {}): Resources => ({
 type Seen = {
   name: string; label: string | null; title: string | null; status: Status; status_since: number; exited: boolean;
   rev: number; session_id: string | null; turn_done?: boolean; pending_questions?: string[];
+  snoozed_until?: number;
 };
 const lookup = (agents: Seen[]) => (name: string) => agents.find((a) => a.name === name);
 /** As the new hook writes it: waiting on a reply after a finished turn. */
@@ -127,6 +128,25 @@ describe("memory line", () => {
     // Refused at revision 7 (a dev server, say): left alone until its record changes.
     expect(names(4, new Map([["old", 7]]))).toEqual([]);
     expect(names(4, new Map([["old", 6]]))).toEqual(["old"]);
+  });
+
+  it("does not put a snoozed wait to sleep: asleep it would show no wait, and Not now would never bring it back", () => {
+    const r = res({ agents: [mem("old", 3 * GB)] });
+    const now = 1000 + 5 * 3600;
+    const names = (until?: number) => toSleep(r, lookup([seen("old", "needs_reply", null, { snoozed_until: until })]), new Set(), now, 4).map((a) => a.name);
+    expect(names(now + 3600)).toEqual([]);
+    // Its time has come: it has been waiting since then, so it sleeps once that is the set hours ago.
+    expect(names(now)).toEqual([]);
+    expect(names(now - 4 * 3600 + 1)).toEqual([]);
+    expect(names(now - 4 * 3600)).toEqual(["old"]);
+    expect(names()).toEqual(["old"]);
+    // Nor offered when the person frees memory by hand.
+    expect(idleToClose(r, lookup([seen("old", "needs_reply", null, { snoozed_until: now + 60 })]), new Set(), now)).toEqual([]);
+    // Snoozed after it was offered (the revision stays the same): left open when its turn to close comes.
+    const before = lookup([seen("old", "needs_reply")]);
+    const frozen = freeze(toSleep(r, before, new Set(), now, 4), before);
+    const snoozed = lookup([seen("old", "needs_reply", null, { snoozed_until: Date.now() / 1000 + 3600 })]);
+    expect(recheck(frozen, snoozed, new Set())).toEqual({ keep: [], skipped: ["old"] });
   });
 
   it("reads the sleep setting, four hours unless one of the choices was saved", () => {

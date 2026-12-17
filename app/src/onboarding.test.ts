@@ -15,6 +15,7 @@ import {
   mergeProjects,
   partialNote,
   preselected,
+  recordedTag,
   searchLabel,
   shouldShowGuide,
   startBlocker,
@@ -139,7 +140,7 @@ describe("first-run guide", () => {
   it("offers Simple and Team, Simple first, and calls the agent step the lead only in Team", () => {
     setChinese(false);
     expect(guideModes().map((m) => [m.mode, m.name])).toEqual([["simple", "Simple"], ["team", "Team"]]);
-    expect(guideModes()[1].line).toBe("One lead; the others report to it, and finished work comes back by itself.");
+    expect(guideModes()[1].line).toBe("One lead; the others report to it, and with Reports back on in the team bar, finished work comes back by itself.");
     expect(agentStepTitle("simple")).toBe("Agent");
     expect(agentStepTitle("team")).toBe("Lead");
     expect(leadStepNote()).toBe("Each task starts with it: the other conversations report to it, and the task opens on it.");
@@ -151,5 +152,35 @@ describe("first-run guide", () => {
     const a = { path: "/a", name: "a", git: true, modified: 1 };
     const b = { path: "/b", name: "b", git: false, modified: 2 };
     expect(mergeProjects([a], [{ ...a, modified: 9 }, b])).toEqual([a, b]);
+  });
+
+  it("lets a checked listing replace a recorded one, and drops a recorded one a check did not find", () => {
+    const desk = { path: "/u/Desktop/Workspace/app", name: "app", git: false, modified: 9, from: "claude" as const, unverified: true };
+    const gone = { path: "/u/Documents/old", name: "old", git: false, modified: 8, from: "codex" as const, unverified: true };
+    const code = { path: "/u/code/x", name: "x", git: true, modified: 1 };
+    const picked = { path: "/u/picked", name: "picked", git: false, modified: 5 };
+    // The first scan, then the same again: nothing changes.
+    expect(mergeProjects([picked], [desk, gone, code])).toEqual([picked, desk, gone, code]);
+    expect(mergeProjects([picked, desk, gone, code], [desk, gone, code])).toEqual([picked, desk, gone, code]);
+    // The tap's scan checked them: Desktop's is found (in place), Documents' is gone; what was picked stays.
+    const found = { ...desk, unverified: undefined, git: true, modified: 10 };
+    expect(mergeProjects([picked, desk, gone, code], [found, code], true)).toEqual([picked, found, code]);
+  });
+
+  it("ticks a checked folder before a recorded one, and a recorded one when it is all there is", () => {
+    const desk = { path: "/u/Desktop/w", name: "w", git: false, modified: 9, from: "claude" as const, unverified: true };
+    const code = { path: "/u/code/x", name: "x", git: true, modified: 1 };
+    expect(preselected([desk, code])).toEqual(["/u/code/x"]);
+    expect(preselected([desk])).toEqual(["/u/Desktop/w"]);
+  });
+
+  it("marks a recorded folder with the CLI that used it", () => {
+    setChinese(false);
+    const desk = { path: "/u/Desktop/w", name: "w", git: false, modified: 9, from: "codex" as const, unverified: true };
+    expect(recordedTag(desk)?.text).toBe("used in Codex");
+    expect(recordedTag({ ...desk, from: "claude" })?.text).toBe("used in Claude Code");
+    expect(recordedTag({ ...desk, unverified: false })).toBeNull();
+    setChinese(true);
+    expect(recordedTag(desk)?.text).toBe("Codex 用过");
   });
 });

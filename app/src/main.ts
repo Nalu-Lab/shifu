@@ -27,6 +27,7 @@ import {
   jevLogTail,
   notifyRemove,
   notifySend,
+  nudgeClaim,
   onScreenSet,
   windowHiddenSet,
   pathReveal,
@@ -76,6 +77,7 @@ import {
   languageSet,
   taskRecordNew,
   taskRecordUnread,
+  signoffsAwaiting,
 } from "./api";
 import { handleLanguageMenu, initLanguage } from "./language";
 import { routeMenu } from "./menuroute";
@@ -85,7 +87,7 @@ import { baselineSeen } from "./attention";
 import { agentLabel, asAgentsSnapshot, type AgentView, type AgentsSnapshot } from "./format";
 import { closeMenu } from "./menu";
 import { waitForVerdict } from "./jev";
-import { currentlyNeeding, nextNotices, type Notice, type Notified, staleNotices } from "./notify";
+import { currentlyNeeding, dailyNudger, nextNotices, type Notice, type Notified, NUDGE_NOTICE, nudgeTarget, oldWaits, staleNotices } from "./notify";
 import { closeNewPopover, currentDefaultKind, setDefaultKind, showAddAgentPopover, showNewTaskPopover } from "./newpopover";
 import { WELCOME_GUIDE, shouldShowGuide, showGuide } from "./onboarding";
 import { type TeamPlan, showLeadCard, showTeamIntro, teamIntroAtStart } from "./teamintro";
@@ -127,6 +129,7 @@ import {
   reportError,
   receiveAgents,
   setActiveAgent,
+  setAwaitingSignoffs,
   setCurrent,
   setTaskFile,
   setWindowFocused,
@@ -150,6 +153,8 @@ import type { DockviewGroupPanel } from "dockview";
 import { TeamBar } from "./teambar";
 import { ComputerWatch, STOP_NOTICE } from "./computerwatch";
 import { AgentDrawer } from "./drawer";
+import { AskReply } from "./askreply";
+import { watchRows } from "./onetap";
 import { pauseAnimationsWhileAway, whileShown } from "./visibility";
 import { reportHidden } from "./backendhidden";
 import { SinceLooked } from "./since";
@@ -820,7 +825,7 @@ async function main() {
     focusAgent: (id, name) => void focusAgent(id, name).catch(reportError),
     openAgent: (name) => { hideProgress(); workspace.open(name); },
     notify: (title, body) => void notifySend(MEMORY_NOTICE, title, body).catch(reportError),
-    visibleAgents: () => workspace.visibleAgents(),
+    visibleAgents: () => withReplyEditors(workspace.visibleAgents()),
     // Nothing sleeps before the saved task is back on screen: its tabs are what "on screen" means (#361).
     ready: () => startupShown,
   });
@@ -1084,9 +1089,10 @@ async function main() {
     openAsTab: (name) => workspace.open(name),
     opened: openedByUser,
     changed: () => {
+      renderDrawerAsk();
       inDrawerNow = drawer.showing;
       looking(drawer.showing ?? workspace.activeAgent());
-      reportOnScreen(onScreenNow());
+      reportSleepProtection();
       teamBar.render();
     },
     restoreFocus: () => requestAnimationFrame(() => {
@@ -1095,6 +1101,12 @@ async function main() {
       if (!drawer.showing && (at === null || at === document.body || drawer.element.contains(at))) workspace.focusActive();
     }),
   });
+  // Above the drawer's terminal: the `shifu ask --you` question it waits on, with its buttons (decision queue step 4).
+  const drawerAsk = new AskReply(() => { if (drawer.showing) drawer.show(drawer.showing); });
+  drawer.top.append(drawerAsk.element);
+  // The drawer fills the area under the team bar: a line appearing there moves its buttons too.
+  watchRows(drawer.top, [drawer.element]);
+  const renderDrawerAsk = () => drawerAsk.update(drawer.showing ? findAgent(drawer.showing) : null);
   /** The keyboard to `name`'s tab once it is laid out in front, unless something newer took the front meanwhile. */
   function focusSoon(name: string): void {
     requestAnimationFrame(() => {
@@ -1106,6 +1118,19 @@ async function main() {
     const names = workspace.visibleAgents();
     return drawer.showing && !names.includes(drawer.showing) ? [...names, drawer.showing] : names;
   }
+  function withReplyEditors(visible: readonly string[]): string[] {
+    const names = new Set(visible);
+    sidebar.element.querySelectorAll<HTMLElement>(".wait-reply-form[data-agent], .ask-other[data-agent]").forEach((form) => {
+      if (form.dataset.agent) names.add(form.dataset.agent);
+    });
+    return [...names];
+  }
+  function reportSleepProtection(): void {
+    reportOnScreen(withReplyEditors(onScreenNow()));
+  }
+  // Search and hiding the sidebar leave drafts intact. Only removing the editor ends its protection.
+  const replyEditors = new MutationObserver(reportSleepProtection);
+  replyEditors.observe(sidebar.element, { childList: true, subtree: true, attributes: true, attributeFilter: ["data-agent"] });
   dockArea.append(drawer.element);
   dockArea.append(watch.panel);
   // A click or the keyboard landing anywhere in the dock outside the drawer (a tab header, the visible part of the
@@ -1125,10 +1150,11 @@ async function main() {
   }
   subscribe(() => teamBar.render());
   subscribe(() => drawer.render());
+  subscribe(renderDrawerAsk);
   subscribe(() => watch.render());
   void watch.start().catch(reportError);
   workspace.watchOnScreen(() => {
-    reportOnScreen(onScreenNow());
+    reportSleepProtection();
     // The task on screen may be another one now: its chip says who of it acts.
     watch.render();
     teamBar.render();
@@ -1212,6 +1238,11 @@ async function main() {
   await listen("tasks-changed", () => void syncTasks());
   // A change written between the first read and the listener being in place would wait for the next one.
   void syncTasks();
+  // Tasks awaiting the master's sign-off (read-only rows of Waiting for you): read again when a sign-off is recorded.
+  // One read at a time, so an older answer never lands after a newer one.
+  const syncSignoffs = coalescingSync(signoffsAwaiting, setAwaitingSignoffs, reportError);
+  await listen("signoffs-changed", () => void syncSignoffs());
+  void syncSignoffs();
   await prepareLaunchDir(taskDir(file.current));
   // First open: the one-screen guide (docs/ONBOARDING.md, 第 3 阶段). A failed read shows nothing. Only the
   // user's own tasks count: having opened the 项目经理 or a bot does not make it a returning start (#313).
@@ -1262,10 +1293,46 @@ async function main() {
     if (payload.agent === MEMORY_NOTICE) return memoryBar.unfold();
     // As from the menu: out of Progress, then the panel over the task.
     if (payload.agent === STOP_NOTICE) { hideProgress(); return watch.open(); }
+    // The daily nudge: the oldest wait listed now, opened as ⌘J opens a row.
+    if (payload.agent === NUDGE_NOTICE) {
+      const oldest = nudgeTarget(getWaitingList());
+      if (oldest) void focusAgent(oldest.task.id, oldest.agent.name).catch(reportError);
+      return;
+    }
     const task = taskOfAgent(getTasks(), payload.agent);
     if (task) void focusAgent(task.id, payload.agent).catch(reportError);
   });
   await listen<string>("notify-error", ({ payload }) => reportError(payload));
+
+  // The daily nudge (decision queue step 6): from 09:00, once a day across windows and restarts, "N waits over a day
+  // old". Checked every minute, the first time a minute after start, so that a start after 09:00 sends the day's
+  // (if no window has) from a full list: the Codex questions read from transcripts come in a moment after the agents.
+  // It is taken out of Notification Center whenever no wait over a day old is left, whichever page sent it (one
+  // reloaded since, too): nothing in it is left to open.
+  /** Whether a wait over a day old was listed at the last look; null before the first. */
+  let oldWaitsLeft: boolean | null = null;
+  const noOldWaits = () => oldWaits(getWaitingList(), Date.now() / 1000).length === 0;
+  const withdrawNudge = () => void notifyRemove([NUDGE_NOTICE]).catch(reportError);
+  const nudge = dailyNudger({
+    now: () => new Date(),
+    waits: () => getWaitingList(),
+    claim: nudgeClaim,
+    send: async (n) => {
+      await notifySend(n.agent, n.title, n.body);
+      // Out now: it is withdrawn once no old wait is left, also when the list has moved on while it was on its way,
+      // or the waits it counts turned a day old with no change to the list.
+      oldWaitsLeft = true;
+      reconcileNudge();
+    },
+  });
+  setInterval(() => void nudge().catch(reportError), 60_000);
+  const reconcileNudge = () => {
+    const left = !noOldWaits();
+    if (!left && oldWaitsLeft !== false) withdrawNudge();
+    oldWaitsLeft = left;
+  };
+  reconcileNudge();
+  subscribe(reconcileNudge);
 
   // Cmd+N / Cmd+T / Cmd+W / Cmd+J / Cmd+O come from the native menu (the default Cmd+W would close the window).
   // Shifu → Language is saved whatever is in front, even the remote controller (menuroute.ts); when the window needs a

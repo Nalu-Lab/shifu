@@ -72,6 +72,7 @@ pub struct Ptys {
 }
 
 impl Ptys {
+    #[allow(clippy::too_many_arguments)]
     pub fn spawn(
         &self,
         app: AppHandle,

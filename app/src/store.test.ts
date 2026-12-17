@@ -19,6 +19,17 @@ describe("which conversation counts as seen", () => {
   });
   afterEach(() => vi.useRealTimers());
 
+  it("records the exact wait read in place without reading its same-second replacement", () => {
+    const turn = { ...agent("a"), wait_id: "A", wait_kind: "turn_question" as const, session_id: "s", last_message: "Which branch?" };
+    setAgents([turn]);
+    setActiveAgent("a");
+    vi.advanceTimersByTime(5000);
+    expect(getWaitingList()[0].seen).toBe(true);
+    setActiveAgent(null);
+    setAgents([{ ...turn, wait_id: "B" }]);
+    expect(getWaitingList()[0].seen).not.toBe(true);
+  });
+
   it("a panel passed through while another opens keeps its 在等你 row", () => {
     // Opening 'a' restores the task's layout, whose front panel was 'b', then brings 'a' forward (Eddie 11-22).
     setActiveAgent("b");

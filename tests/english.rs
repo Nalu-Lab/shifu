@@ -78,7 +78,7 @@ fn an_english_mac_gets_english_from_the_cli_and_the_session_note() {
     let out = child.wait_with_output().unwrap();
     let value: Value = serde_json::from_slice(&out.stdout).expect("SessionStart context");
     let context = value["hookSpecificOutput"]["additionalContext"].as_str().unwrap();
-    assert!(context.contains("Below, shifu means") && context.contains("shifu reply <id>"), "{context}");
+    assert!(context.contains("Below, shifu means") && context.contains("shifu reply <id>") && context.contains("shifu ask --you --option"), "{context}");
     assert!(context.contains("you belong to the task \"Demo\""), "{context}");
     // Kept short: agents read it at every start. With the task note about 1,900 characters, roughly the tokens of
     // the Chinese note (English runs about four characters a token).

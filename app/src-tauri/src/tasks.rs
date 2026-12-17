@@ -16,7 +16,7 @@ pub fn mark_shared(cfg: &Config) -> Res<()> {
     if !file.desktop_shares_lock { write(cfg, &file)?; }
     Ok(())
 }
-use shifu::taskfile::{canonical_dir, move_agent_file, new_task_mode, now_ms, unique_id, lock};
+use shifu::taskfile::{canonical_dir, move_agent_file, new_task_mode, now_ms, unique_id, lock, NEW_TASK_QUIET};
 use crate::config::Config;
 use crate::{layout, session};
 use serde::Serialize;
@@ -83,7 +83,7 @@ pub fn adopt_orphans(mut file: TaskFile, agents: &[AgentRef], now_ms: u64) -> Ta
                     auto_name: true,
                     created_at: a.created_at,
                     agents: vec![a.name.clone()],
-                    setup: false, quiet_reports: false, mode: None,
+                    setup: false, quiet_reports: NEW_TASK_QUIET, mode: None,
                 });
             }
         }
@@ -168,7 +168,7 @@ pub fn new_task_with_agent(mut file: TaskFile, project: &str, agent: &str, now_m
         None => (default_name(&file, project), true),
     };
     let id = unique_id(&file.tasks, now_ms);
-    file.tasks.push(Task { id, project: project.to_string(), name, auto_name, created_at: now_secs, agents: vec![agent.to_string()], setup: false, quiet_reports: false, mode: None });
+    file.tasks.push(Task { id, project: project.to_string(), name, auto_name, created_at: now_secs, agents: vec![agent.to_string()], setup: false, quiet_reports: NEW_TASK_QUIET, mode: None });
     file
 }
 
@@ -323,7 +323,7 @@ impl Tasks {
         };
         let id = unique_id(&file.tasks, now_ms());
         let mode = if setup { None } else { new_task_mode(cfg, &project) };
-        file.tasks.push(Task { id: id.clone(), project, name, auto_name, created_at: agent::now_secs(), agents: vec![agent.clone()], setup, quiet_reports: false, mode });
+        file.tasks.push(Task { id: id.clone(), project, name, auto_name, created_at: agent::now_secs(), agents: vec![agent.clone()], setup, quiet_reports: NEW_TASK_QUIET, mode });
         file.current = Some(id);
         write(cfg, &file)?;
         Ok(Changed { file, agent: Some(agent) })
@@ -898,6 +898,34 @@ mod tests {
         assert_eq!(on(false), (false, false));
         assert_eq!(on(true), (true, true));
         assert!(tasks.set_team(&cfg, "nope", true).is_err());
+        let _ = std::fs::remove_dir_all(&cfg.home);
+    }
+
+    /// Reports back (#393): a task made now starts with them off, stored as `quiet_reports: true`, and the team bar
+    /// turns them on; a task stored before that has no such field and keeps reporting, through every load and save.
+    #[test]
+    fn a_new_task_starts_with_reports_off_and_an_older_one_keeps_them_on() {
+        let (cfg, project) = scratch("quiet-default");
+        let tasks = Tasks::default();
+        let old = r#"{"current":"t-old","tasks":[{"id":"t-old","project":"/w/old","name":"old","created_at":1,"agents":[],"mode":"team"}]}"#;
+        std::fs::write(cfg.home.join("tasks.json"), old).unwrap();
+        let made = tasks.create_via(&cfg, &project, "t", |_| Ok("shifu-test-quiet-default".to_string())).unwrap();
+        let id = made.file.current.clone().unwrap();
+        let stored = || -> serde_json::Value { serde_json::from_str(&std::fs::read_to_string(cfg.home.join("tasks.json")).unwrap()).unwrap() };
+        let quiet_of = |file: &serde_json::Value, id: &str| file["tasks"].as_array().unwrap().iter().find(|t| t["id"] == id).unwrap().get("quiet_reports").cloned();
+        assert_eq!(quiet_of(&stored(), &id), Some(serde_json::Value::Bool(true)), "a new task is stored quiet");
+        assert_eq!(quiet_of(&stored(), "t-old"), None, "the older task is written back as it was: reports on");
+        // Turned on from the team bar: stored as an older task is, and read as on.
+        let on = tasks.set_quiet_reports(&cfg, &id, false).unwrap();
+        assert!(!on.tasks.iter().find(|t| t.id == id).unwrap().quiet_reports);
+        assert_eq!(quiet_of(&stored(), &id), None);
+        // A task made for a dropped conversation or a conversation in no task starts quiet too; tasks already there
+        // keep their setting.
+        let file = TaskFile { current: Some("t-1".into()), tasks: vec![task("t-1", "/w/a", 1, &["p", "q"])], ..Default::default() };
+        let dropped = new_task_with_agent(file.clone(), "/w/LLM", "q", 5, 6);
+        assert_eq!(dropped.tasks.iter().map(|t| t.quiet_reports).collect::<Vec<_>>(), [false, true]);
+        let adopted = adopt_orphans(file, &[aref("p", "/w/a", 1), aref("q", "/w/a", 1), aref("n", "/w/new", 2)], 9);
+        assert_eq!(adopted.tasks.iter().map(|t| t.quiet_reports).collect::<Vec<_>>(), [false, true]);
         let _ = std::fs::remove_dir_all(&cfg.home);
     }
 

@@ -113,7 +113,7 @@ fn create(cfg: &Config, file: &mut TaskFile, folder: &str, name: &str) -> Res<St
     file.tasks.push(Task {
         id: id.clone(), mode: taskfile::new_task_mode(cfg, &path), project: path,
         name: name.into(), auto_name: false, created_at: agent::now_secs(), agents: vec![],
-        quiet_reports: false, setup: false,
+        quiet_reports: taskfile::NEW_TASK_QUIET, setup: false,
     });
     taskfile::write(cfg, file)?;
     Ok(id)

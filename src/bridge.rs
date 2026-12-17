@@ -37,6 +37,23 @@ pub struct Row {
     /// 它在等什么（问的问题、要批准的命令、回复的收尾那句）；不在等人时没有。
     #[serde(skip_serializing_if = "Option::is_none")]
     pub waiting_for: Option<String>,
+    /// What it waits on the person for (`none` when it waits on nobody, or on a wait from before kinds were recorded).
+    #[serde(default)]
+    pub wait_kind: crate::status::WaitKind,
+    /// The id of that wait (`Agent::wait`); absent when there is none. A later answer names it, so a stale one can be
+    /// refused.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wait_id: Option<String>,
+    /// "Not now": the person put this wait aside until then (Unix seconds; `snooze`). Absent when it is not snoozed or
+    /// its time has come. `status` still says what it waits on; the text lists it under Snoozed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub snoozed_until: Option<u64>,
+    /// The question it asked the person and waits on (`shifu ask --you`), filled by `shifu status` only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ask: Option<crate::ask_you::Pending>,
+    /// Its task's latest sign-off (`shifu sign`), filled by `shifu status --json` only; absent when the task has none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub task_signoff: Option<crate::sign::TaskSignoff>,
     pub cwd: String,
     pub progress: Option<crate::supervision::Progress>,
     pub progress_error: Option<String>,
@@ -248,6 +265,10 @@ fn rows_of(agents: Vec<agent::Agent>, include_queue: bool) -> Vec<Row> {
     }
     let tmux = Tmux::from_env();
     let snapshot = tmux.pane_snapshot(&agents);
+    let home = shifu_home();
+    let open = if include_queue { crate::ask_you::open_asks(&home) } else { Vec::new() };
+    let snoozes = crate::snooze::Snoozes::load(&home);
+    let now = now_secs();
     let mut rows: Vec<Row> = agents
         .into_iter()
         .map(|a| {
@@ -267,7 +288,10 @@ fn rows_of(agents: Vec<agent::Agent>, include_queue: bool) -> Vec<Row> {
                 Ok(value) => (value, None), Err(error) => (None, Some(error)),
             };
             let pane_pid = a.pane_id.as_ref().and_then(|p| snapshot.pids.get(p)).copied();
-            let queue = if include_queue { crate::inbox::queued(&shifu_home(), &a, pane_pid) } else { Ok(None) };
+            let (wait_kind, wait_id) = a.wait_shown(status);
+            let snoozed_until = snoozes.of(&a, status, now);
+            let queue = if include_queue { crate::inbox::queued(&home, &a, pane_pid) } else { Ok(None) };
+            let ask = crate::ask_you::current(&home, &open, &a, status);
             Row {
                 queue_unreadable: queue.is_err(),
                 queued: queue.unwrap_or_default(),
@@ -284,6 +308,11 @@ fn rows_of(agents: Vec<agent::Agent>, include_queue: bool) -> Vec<Row> {
                 kind: a.kind.as_str().to_string(),
                 last_message: a.last_message.clone(),
                 waiting_for: a.waiting_for.clone().filter(|_| status.is_waiting()),
+                wait_kind,
+                wait_id,
+                snoozed_until,
+                ask,
+                task_signoff: None,
                 cwd: a.cwd.clone(),
                 memory: None,
                 pane_pid,
@@ -335,14 +364,24 @@ pub fn status_text(rows: &[Row], now: u64) -> String {
     if rows.is_empty() {
         return crate::lang::tr("Shifu 里没有对话。", "No conversations in Shifu.").to_string();
     }
-    let mut out = String::new();
+    // A snoozed wait ("Not now", `snooze`) is listed on its own after the waits on the person, soonest back first.
+    let snoozed = |r: &&Row| r.snoozed_until.is_some_and(|until| until > now);
+    let mut groups: Vec<(&str, Vec<&Row>)> = Vec::new();
     for (status, zh, en) in GROUPS {
-        let heading = crate::lang::tr(zh, en);
-        let mut group: Vec<&Row> = rows.iter().filter(|r| r.status == status).collect();
+        let mut group: Vec<&Row> = rows.iter().filter(|r| r.status == status && !snoozed(r)).collect();
+        group.sort_by_key(|r| r.since);
+        groups.push((crate::lang::tr(zh, en), group));
+        if status == Status::NeedsReply {
+            let mut group: Vec<&Row> = rows.iter().filter(snoozed).collect();
+            group.sort_by_key(|r| (r.snoozed_until, r.since));
+            groups.push((crate::lang::tr("稍后再说", "Snoozed"), group));
+        }
+    }
+    let mut out = String::new();
+    for (heading, group) in groups {
         if group.is_empty() {
             continue;
         }
-        group.sort_by_key(|r| r.since);
         out.push_str(&crate::trf!("{heading}（{}）\n", "{heading} ({})\n", group.len()));
         for r in group {
             let task = r.task.as_deref().map(|t| crate::trf!("  任务「{t}」", "  task \"{t}\"")).unwrap_or_default();
@@ -364,8 +403,19 @@ pub fn status_text(rows: &[Row], now: u64) -> String {
                 out.push_str(&crate::trf!("    消息排队 {} 条，最早一条已等 {age}（{why}）。\n",
                     "    Messages queued: {}. Oldest has waited {age} ({why}).\n", q.count));
             }
+            if let Some(until) = r.snoozed_until.filter(|&until| until > now) {
+                let back = format_age((until - now).max(60));
+                out.push_str(&crate::trf!("    稍后再说：{back}后回到「在等你」\n", "    Snoozed: back in Waiting for you in {back}\n"));
+            }
             if let Some(what) = r.waiting_for.as_deref() {
                 out.push_str(&crate::trf!("    在等：{}\n", "    Waiting on: {}\n", one_line(what, 140)));
+            }
+            if let Some(ask) = &r.ask {
+                out.push_str(&crate::ask_you::status_lines(ask));
+            }
+            if let Some(id) = r.wait_id.as_deref() {
+                let kind = r.wait_kind.name();
+                out.push_str(&crate::trf!("    等待编号：{id}（{kind}）\n", "    Wait id: {id} ({kind})\n"));
             }
             if let Some(last) = r.last_message.as_deref().filter(|l| !l.trim().is_empty()) {
                 out.push_str(&crate::trf!("    最后一句：{}\n", "    Last said: {}\n", one_line(last, 140)));
@@ -449,7 +499,11 @@ fn signoff_report(rows: &[Row]) -> Option<String> {
 pub fn cmd_status(args: &[String]) -> Res<()> {
     let measured = || status_rows(agent::list().0);
     let report = match args.first().map(String::as_str) {
-        Some("--json") => serde_json::to_string_pretty(&measured()).map_err(|e| e.to_string())?,
+        Some("--json") => {
+            let mut rows = measured();
+            crate::sign::apply_task_signoffs(&shifu_home(), &mut rows);
+            serde_json::to_string_pretty(&rows).map_err(|e| e.to_string())?
+        }
         Some(TERMINAL_PART_ARG) => {
             let conversations = terminal_report();
             let signoffs = signoff_report(&conversations.rows);
@@ -494,6 +548,11 @@ pub fn cmd_tell(args: &[String]) -> Res<()> {
         return Err(crate::lang::tr("用法: shifu tell <对话名或话题里的几个字> [--from 谁] <要说的话>", "usage: shifu tell <conversation name or words from its topic> [--from who] <message>").to_string());
     };
     let text = rest[1..].join(" ");
+    // Only `shifu reply`, checked to come from the person, sends the answer to a question asked of the person.
+    if crate::ask_you::looks_like_answer(&text) {
+        return Err(crate::lang::tr("「Answer to ask-…」是你本人答复用的格式，只能用 shifu reply 送出",
+            "\"Answer to ask-…\" is the form of the person's answer; only shifu reply sends it").into());
+    }
     let rows = woken(rows(), target)?;
     let row = resolve(&rows, target)?;
     // Who sends it (#359): the calling conversation, else what --from says. The text names the sender too, so a
@@ -529,7 +588,7 @@ pub fn cmd_tell(args: &[String]) -> Res<()> {
 
 /// The rows again after waking the conversation `target` names when it is asleep (#361): it is resumed into the
 /// same conversation, so a message to it is queued and arrives once it is ready, instead of failing as ended.
-fn woken(rows: Vec<Row>, target: &str) -> Res<Vec<Row>> {
+pub(crate) fn woken(rows: Vec<Row>, target: &str) -> Res<Vec<Row>> {
     let Ok(row) = resolve(&rows, target) else { return Ok(rows) };
     if !row.asleep || !queue_takes(&row.kind) {
         return Ok(rows);
@@ -563,11 +622,11 @@ const WAKE_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
 
 /// The agents whose input box the queue can check (`inbox::enqueue`). Every other kind gets a message pasted
 /// straight into its pane, once it has stopped (`can_tell`).
-fn queue_takes(kind: &str) -> bool {
+pub(crate) fn queue_takes(kind: &str) -> bool {
     matches!(kind, "claude" | "codex")
 }
 
-fn new_id(prefix: &str) -> String {
+pub(crate) fn new_id(prefix: &str) -> String {
     let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_nanos();
     format!("{prefix}-{}-{nanos}", std::process::id())
 }
@@ -598,7 +657,7 @@ fn await_delivery(input: &crate::inbox::Input, seconds: u64) -> crate::inbox::In
 }
 
 /// `await_delivery` for a report to the sender, with the reason a message still queued is held (`with_head_reason`).
-fn awaited(row: &Row, input: &crate::inbox::Input, seconds: u64) -> crate::inbox::Input {
+pub(crate) fn awaited(row: &Row, input: &crate::inbox::Input, seconds: u64) -> crate::inbox::Input {
     let last = await_delivery(input, seconds);
     match agent::load(&row.name) {
         Ok(Some(agent)) => with_head_reason(&shifu_home(), &agent, row.pane_pid, last),
@@ -617,7 +676,7 @@ fn with_head_reason(home: &Path, agent: &agent::Agent, pane_pid: Option<i32>, mu
     input
 }
 
-fn delivery_report(row: &Row, input: &crate::inbox::Input) -> String {
+pub(crate) fn delivery_report(row: &Row, input: &crate::inbox::Input) -> String {
     use crate::inbox::Phase;
     let who = format!("「{}」[{}]", row.title, row.name);
     match input.phase {
@@ -633,26 +692,52 @@ fn delivery_report(row: &Row, input: &crate::inbox::Input) -> String {
     }
 }
 
-#[derive(Serialize, serde::Deserialize)]
-struct Ask {
-    id: String,
+#[derive(Clone, Debug, Serialize, serde::Deserialize)]
+pub(crate) struct Ask {
+    pub(crate) id: String,
     /// The asking conversation, when the question came from inside Shifu.
-    asker: Option<String>,
-    asker_title: String,
+    pub(crate) asker: Option<String>,
+    pub(crate) asker_title: String,
     /// The asked conversation's name (#359); older records have only its title.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    target: Option<String>,
-    target_title: String,
-    /// The start of the question, so a late answer says what it answers.
+    pub(crate) target: Option<String>,
+    pub(crate) target_title: String,
+    /// The start of the question, so a late answer says what it answers; the whole question for one asked of the
+    /// person (`you`).
     #[serde(default)]
-    question: String,
+    pub(crate) question: String,
     /// The `shifu ask` process that asked. Kept for reading by hand; whether it still waits is told by its lock
     /// on `<id>.wait`, not by this PID, which the system can give to another process.
-    pid: u32,
+    pub(crate) pid: u32,
+    /// Asked of the person (`shifu ask --you`, `ask_you`), not of another conversation.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) you: bool,
+    /// The answers it offers (`--option`), in order.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) options: Vec<String>,
+    /// The asker's session when it asked: an answer goes only to that conversation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) session: Option<String>,
+    /// How many turns of that session had ended when it asked (`inbox::turns_ended`): the question is open while
+    /// only the turn that asked has ended since.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) turns: Option<u64>,
+    /// How many turns of that session had started when it asked (`inbox::turns_started`): with `turns`, tells the
+    /// turn that asked from a later one even when the asking turn never reported its end (#459). Absent in records
+    /// written before it was kept.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) started: Option<u64>,
+    /// When it was asked (Unix seconds); 0 in records written before it was kept.
+    #[serde(default)]
+    pub(crate) at: u64,
 }
 
 fn asks_dir() -> Res<std::path::PathBuf> {
-    let dir = shifu_home().join("asks");
+    asks_dir_in(&shifu_home())
+}
+
+pub(crate) fn asks_dir_in(home: &Path) -> Res<std::path::PathBuf> {
+    let dir = home.join("asks");
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     use std::os::unix::fs::PermissionsExt;
     std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).map_err(|e| e.to_string())?;
@@ -677,6 +762,9 @@ fn question_text(asker_title: &str, id: &str, question: &str) -> String {
 
 /// `shifu ask`: put a question to another conversation and wait for its `shifu reply`.
 pub fn cmd_ask(args: &[String]) -> Res<()> {
+    if args.iter().any(|a| a == "--you") {
+        return crate::ask_you::cmd_ask(args);
+    }
     let mut wait = 100u64;
     let mut rest = Vec::new();
     let mut iter = args.iter();
@@ -713,7 +801,8 @@ pub fn cmd_ask(args: &[String]) -> Res<()> {
         .map_err(|e| e.to_string())?;
     waiting.lock().map_err(|e| e.to_string())?;
     let ask = Ask { id: id.clone(), asker, asker_title: asker_title.clone(), target: Some(row.name.clone()), target_title: row.title.clone(),
-        question: question.chars().take(80).collect(), pid: std::process::id() };
+        question: question.chars().take(80).collect(), pid: std::process::id(), you: false, options: Vec::new(),
+        session: None, turns: None, started: None, at: now_secs() };
     crate::app_session::write_atomic(&record, &serde_json::to_string(&ask).map_err(|e| e.to_string())?)?;
     let text = question_text(&asker_title, &id, &question);
     if let Some(pane) = direct {
@@ -814,7 +903,7 @@ fn late_answer_direct(row: &Row, text: &str, reply: &Path) -> Res<String> {
 
 /// Put the answer in place whole: written to a temp file, then linked in, so a reader never sees half of it and
 /// only the first answer wins.
-fn write_reply(id: &str, reply: &Path, answer: &str) -> Res<()> {
+pub(crate) fn write_reply(id: &str, reply: &Path, answer: &str) -> Res<()> {
     static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let tmp = reply.with_file_name(format!(".{id}.{}.{seq}.reply.tmp", std::process::id()));
@@ -852,6 +941,9 @@ pub fn cmd_reply(args: &[String]) -> Res<()> {
     let (record, reply) = ask_files(id)?;
     let ask: Ask = serde_json::from_str(&std::fs::read_to_string(&record).map_err(|_| crate::trf!("没有编号 {id} 的提问", "No question with id {id}"))?)
         .map_err(|e| e.to_string())?;
+    if ask.you {
+        return crate::ask_you::cmd_reply(&ask, &answer);
+    }
     write_reply(id, &reply, &answer)?;
     if asker_took(&reply)? {
         println!("{}", crate::trf!("已回给{}（它正在等）", "Answered {} (it is waiting)", ask.asker_title));
@@ -951,6 +1043,11 @@ mod tests {
             since,
             last_message: last.map(Into::into),
             waiting_for: None,
+            wait_kind: Default::default(),
+            wait_id: None,
+            snoozed_until: None,
+            ask: None,
+            task_signoff: None,
             cwd: "/w".into(),
             queued: None,
             queue_unreadable: false,
@@ -1028,6 +1125,56 @@ mod tests {
         assert!(text.contains("消息排队 2 条"));
         assert!(text.contains("对话正在等待批准"));
         assert!(!status_text_with_terminal(&[], &terminal, 99).contains("排队"));
+    }
+
+    #[test]
+    fn a_snoozed_wait_is_listed_as_snoozed_in_text_and_json_until_its_time() {
+        let snoozed = Row {
+            waiting_for: Some("Merge it?".into()),
+            wait_id: Some("w-00aa-2".into()),
+            snoozed_until: Some(1000 + 2 * 3600),
+            ..row("c-1", "Login", None, Status::NeedsReply, 900, None)
+        };
+        let other = row("c-2", "Docs", None, Status::NeedsReply, 950, None);
+        let text = status_text(&[snoozed.clone(), other.clone()], 1000);
+        let heading = |zh: &'static str, en: &'static str, n: usize| crate::trf!("{}（{n}）", "{} ({n})", crate::lang::tr(zh, en));
+        let lines: Vec<&str> = text.lines().collect();
+        let reply = lines.iter().position(|l| *l == heading("等你回复", "Needs reply", 1)).unwrap_or_else(|| panic!("{text}"));
+        let asleep = lines.iter().position(|l| *l == heading("稍后再说", "Snoozed", 1)).unwrap_or_else(|| panic!("{text}"));
+        assert!(lines[reply + 1].ends_with("[c-2]") && lines[asleep + 1].ends_with("[c-1]") && reply < asleep, "{text}");
+        let back = crate::trf!("    稍后再说：{}后回到「在等你」", "    Snoozed: back in Waiting for you in {}", format_age(2 * 3600));
+        assert_eq!(lines[asleep + 2], back, "{text}");
+        let json = serde_json::to_value([&snoozed, &other]).unwrap();
+        assert_eq!((json[0]["status"].as_str(), json[0]["snoozed_until"].as_u64()), (Some("needs_reply"), Some(8200)));
+        assert_eq!(json[1].get("snoozed_until"), None);
+        // Its time has come: back under Needs reply, with no Snoozed group.
+        let later = status_text(&[snoozed, other], 8200);
+        assert!(later.contains(&heading("等你回复", "Needs reply", 2)) && !later.contains(crate::lang::tr("稍后再说", "Snoozed")), "{later}");
+    }
+
+    #[test]
+    fn status_shows_the_wait_id_and_kind_in_text_and_json() {
+        let waiting = Row {
+            waiting_for: Some("Merge it?".into()),
+            wait_kind: crate::status::WaitKind::TurnQuestion,
+            wait_id: Some("w-0011223344556677-3".into()),
+            ..row("c-1", "修登录", None, Status::NeedsReply, 900, None)
+        };
+        let working = row("c-2", "在干活的", None, Status::Running, 900, None);
+        let text = status_text(&[waiting.clone(), working.clone()], 1000);
+        let wait_line = crate::trf!("    等待编号：{}（turn_question）", "    Wait id: {} (turn_question)", "w-0011223344556677-3");
+        let lines: Vec<&str> = text.lines().collect();
+        let at = lines.iter().position(|l| *l == wait_line).unwrap_or_else(|| panic!("{text}"));
+        // Under the line it adds to: the existing lines stay as they were.
+        assert!(lines[at - 1].ends_with("Merge it?") && lines[at - 2].ends_with("[c-1]"), "{text}");
+        assert_eq!(text.lines().filter(|l| l.contains("w-")).count(), 1, "{text}");
+        let json = serde_json::to_value([&waiting, &working]).unwrap();
+        assert_eq!((json[0]["wait_kind"].as_str(), json[0]["wait_id"].as_str()), (Some("turn_question"), Some("w-0011223344556677-3")));
+        assert_eq!((json[1]["wait_kind"].as_str(), json[1].get("wait_id")), (Some("none"), None));
+        // An older Shifu's JSON (no wait fields) still reads.
+        let mut old = json[1].clone();
+        old.as_object_mut().unwrap().remove("wait_kind");
+        assert_eq!(serde_json::from_value::<Row>(old).unwrap().wait_kind, crate::status::WaitKind::None);
     }
 
     #[test]

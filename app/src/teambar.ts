@@ -162,7 +162,8 @@ export class TeamBar {
     this.onlyLeadButton.hidden = !chips;
     this.shown = chips ?? [];
     this.taskId = current?.task.id ?? null;
-    // On unless the task turned it off: work handed over with shifu tell comes back by itself (#366).
+    // Off for a task made since #393 (stored `quiet_reports: true`) until the person turns it on here; on for an older
+    // task, which stores no switch. When on, work handed over with shifu tell comes back by itself (#366).
     const reports = !current?.task.quiet_reports;
     this.reportsButton.textContent = reports ? tr("自动汇报：开", "Reports back: on") : tr("自动汇报：关", "Reports back: off");
     this.reportsButton.setAttribute("aria-pressed", String(reports));

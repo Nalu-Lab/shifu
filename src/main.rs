@@ -17,11 +17,14 @@ const USAGE: &str = "shifu — 多 agent 终端工作台
   shifu status [--json]        Shifu 应用里每个对话在干什么、等了多久、在等什么、最后一句
   shifu tell <对话> [--from 谁] <话>
                                往停着的对话发消息；加 --queue --id <ID> 可向原会话排队追加
-                               从另一个对话发出时，那件事做完会自动把结果发回给你
+                               团队任务开了「自动汇报」时，从另一个对话发出的事做完会自动把结果发回给你
   shifu sign … / shifu signs   记录、查看任务签字
   shifu ask <对话> [--wait 秒] <问题>
                                问另一个对话并等它用 shifu reply 回答；等不到时答复自动送回你的对话
-  shifu reply <提问编号> <答复>   回答别的对话用 shifu ask 问你的问题
+  shifu ask --you [--option 答案]... <问题>
+                               Agent 问你本人一个封闭问题：记下问题和选项、打印编号，不等答复（问完结束这一轮）
+  shifu reply <提问编号> <答复>   回答别的对话用 shifu ask 问你的问题；问你本人的（ask-you-…）只能由你回答，
+                               答复经排队消息送回，它已不在等这个问题时不收
   shifu read <对话> [行数]       看另一个对话最近显示的内容，不用去屏幕上打开它
   shifu record [任务]           一个任务里各对话互相交代、提问、回答和签字的记录，按时间排
   shifu inbox <对话> [消息ID] [--cancel]
@@ -59,12 +62,15 @@ usage:
   shifu status [--json]        what each conversation in the Shifu app is doing, how long it has waited, what for, its last line
   shifu tell <conversation> [--from who] <message>
                                send a message to a conversation that has stopped; add --queue --id <ID> to queue it for that session
-                               sent from another conversation, the work comes back to you when it is done
+                               in a Team task with Reports back on, work sent from another conversation comes back to you when done
   shifu sign … / shifu signs   record and list task sign-offs
   shifu ask <conversation> [--wait seconds] <question>
                                ask another conversation and wait for its shifu reply; if it comes late, the answer is sent to your conversation
+  shifu ask --you [--option ANSWER]... <question>
+                               for an agent to ask the person a closed question: records it with its options, prints the id, does not wait (end your turn after)
   shifu reply <question id> <answer>
-                               answer a question another conversation asked you with shifu ask
+                               answer a question another conversation asked you with shifu ask; one asked of the person (ask-you-…)
+                               is answered only by the person, and goes back through the checked queue only while it still waits on it
   shifu read <conversation> [lines]
                                see what another conversation showed lately, without opening it on screen
   shifu record [task]          what a task's conversations told, asked, answered and signed, in time order
@@ -107,7 +113,7 @@ fn subcommand_usage(cmd: &str) -> Option<&'static str> {
         "act" => shifu::lang::tr("用法: shifu act jump|right|below|own|even|finder|resume|close <名字> [页]", "usage: shifu act jump|right|below|own|even|finder|resume|close <name> [page]"),
         "sign" | "signs" => shifu::sign::usage(),
         "status" => shifu::lang::tr("用法: shifu status [--json]", "usage: shifu status [--json]"),
-        "ask" => shifu::lang::tr("用法: shifu ask <对话> [--wait 秒] <问题>", "usage: shifu ask <conversation> [--wait seconds] <question>"),
+        "ask" => shifu::lang::tr("用法: shifu ask <对话> [--wait 秒] <问题>\n      shifu ask --you [--option 答案]... <问题>", "usage: shifu ask <conversation> [--wait seconds] <question>\n       shifu ask --you [--option ANSWER]... <question>"),
         "reply" => shifu::lang::tr("用法: shifu reply <提问编号> <答复>", "usage: shifu reply <question id> <answer>"),
         "read" => shifu::lang::tr("用法: shifu read <对话> [行数]", "usage: shifu read <conversation> [lines]"),
         "record" => shifu::record::usage(),

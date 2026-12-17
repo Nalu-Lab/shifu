@@ -20,6 +20,7 @@ mod qwen;
 mod jev;
 mod language;
 mod notify;
+mod nudge;
 mod daily;
 mod dragpaths;
 mod pm;
@@ -110,6 +111,55 @@ async fn agents_list(app: AppHandle) -> Result<agents::Stamped, String> {
     off_main(move || {
         agents::snapshot(&app.state::<agents::SnapshotClock>(), &app.state::<Branches>(), &app.state::<PendingQuestions>(), &app.state::<HeldMessages>())
     }).await
+}
+
+#[tauri::command]
+async fn reply_to_wait(name: String, session_id: String, pane_id: String, wait_id: String,
+                       request_id: String, text: String) -> Result<shifu::inbox::Phase, String> {
+    off_main(move || {
+        let record = shifu::agent::load(&name)?.filter(|a| a.name == name).ok_or("stale_wait")?;
+        agents::queue_reply(&shifu::agent::shifu_home(), &record, &session_id, &pane_id, &wait_id, &request_id, &text)
+    }).await?
+}
+
+#[tauri::command]
+async fn wait_reply_status(name: String, request_id: String) -> Result<shifu::inbox::Phase, String> {
+    off_main(move || shifu::inbox::reply_status(&shifu::agent::shifu_home(), &name, &format!("reply-{request_id}"))).await?
+}
+
+/// One tap on an option of a `shifu ask --you` question, or its free-text answer (decision queue step 4).
+#[tauri::command]
+async fn answer_ask(name: String, ask_id: String, session_id: String, pane_id: String, wait_id: String,
+                    text: String) -> Result<agents::AskAnswer, String> {
+    off_main(move || {
+        let mut record = shifu::agent::load(&name)?.filter(|a| a.name == name).ok_or("stale_wait")?;
+        // As `shifu reply` does: the status corrected against the live panes, so a conversation whose pane is gone
+        // cannot have its question claimed by a button.
+        record.status = record.effective_status(&shifu::tmux::Tmux::from_env().panes());
+        agents::answer_ask(&shifu::agent::shifu_home(), &record, &ask_id, &session_id, &pane_id, &wait_id, &text)
+    }).await?
+}
+
+/// "Not now" on a Waiting row (decision queue step 5): puts the wait the row showed aside until `until` (Unix seconds,
+/// worked out by the page in local time, app/src/snooze.ts). Kept in the Shifu home, so the CLI and the phone see it.
+#[tauri::command]
+async fn snooze_wait(name: String, wait_id: String, until: u64) -> Result<(), String> {
+    off_main(move || {
+        let record = shifu::agent::load(&name)?.filter(|a| a.name == name).ok_or("stale_wait")?;
+        shifu::snooze::set(&shifu::agent::shifu_home(), &record, &wait_id, until, shifu::agent::now_secs()).map(|_| ())
+    }).await?
+}
+
+/// Tasks awaiting the master's sign-off, listed read-only in Waiting for you: signing is `shifu sign --master`, typed
+/// by the person in a terminal of their own, never from the window.
+#[tauri::command]
+async fn signoffs_awaiting() -> Result<Vec<shifu::sign::AwaitingSignoff>, String> {
+    off_main(|| shifu::sign::awaiting_master(&shifu::agent::shifu_home())).await?
+}
+
+#[tauri::command]
+async fn ask_answer_status(name: String, input: String) -> Result<shifu::inbox::Phase, String> {
+    off_main(move || agents::ask_answer_status(&shifu::agent::shifu_home(), &name, &input)).await?
 }
 
 /// Progress page (GOALS.md files and where each agent works). Reads transcripts, so it runs off the main thread.
@@ -309,6 +359,14 @@ fn set_attention(app: AppHandle, count: usize) {
 #[tauri::command]
 fn notify_send(app: AppHandle, agent: String, title: String, body: String) -> Result<(), String> {
     notify::send(app, agent, title, body)
+}
+
+/// The daily nudge (decision queue step 6): true when this window is the first to take `day` (`YYYY-MM-DD`, local),
+/// so the summary goes out once a day however many windows run or restart.
+#[tauri::command]
+async fn nudge_claim(cfg: State<'_, Config>, day: String) -> Result<bool, String> {
+    let home = cfg.home.clone();
+    off_main(move || nudge::claim(&home, &day)).await?
 }
 
 /// Takes these agents' notifications out of Notification Center; the others stay.
@@ -1160,6 +1218,12 @@ fn main() {
             pty_resize,
             pty_kill,
             agents_list,
+            reply_to_wait,
+            wait_reply_status,
+            answer_ask,
+            snooze_wait,
+            signoffs_awaiting,
+            ask_answer_status,
             goals_get,
             search_conversations,
             codex_file_link_labels,
@@ -1215,6 +1279,7 @@ fn main() {
             set_attention,
             notify_send,
             notify_remove,
+            nudge_claim,
             jev_log_tail,
             limits_get,
             limits_refresh,

@@ -279,7 +279,7 @@ pub fn cmd_new(args: &[String]) -> Res<()> {
         last_message: None, waiting_for: None, approval: None,
         model: None,
         effort: None,
-        label: None, turn_done: false, prompted: Some(false), asleep: false, rev: 0,
+        label: None, turn_done: false, prompted: Some(false), asleep: false, rev: 0, wait: Default::default(),
     })?;
     let name = record.name.clone();
     let launch = agent_command_with(kind, &parsed.agent, &shifu_str, &settings_path, &parsed.extra, perms, Some(&users));
@@ -506,7 +506,10 @@ pub fn cmd_jump() -> Res<()> {
     let tmux = Tmux::from_env();
     let (agents, _) = agent::list();
     let entries = agent::sorted_entries(agents, &tmux.panes());
-    match entries.iter().find(|e| e.status.is_waiting()) {
+    // A wait put aside with "Not now" (`snooze`) is skipped until its time.
+    let snoozes = crate::snooze::Snoozes::load(&agent::shifu_home());
+    let now = agent::now_secs();
+    match entries.iter().find(|e| e.status.is_waiting() && snoozes.of(&e.agent, e.status, now).is_none()) {
         Some(entry) => actions::jump(&tmux, entry.window.as_deref(), &entry.agent),
         None => {
             let message = crate::lang::tr("没有在等你的 agent", "No agent is waiting for you");

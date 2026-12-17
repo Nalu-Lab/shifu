@@ -1,6 +1,6 @@
 /** The first-run guide (docs/ONBOARDING.md): one screen shown on first open, while there are no tasks and it was
  *  neither finished nor skipped. Scan, show what was found, tick, go: the agents found on this Mac (the one picked
- *  is the lead: each task starts with it, so it is first in the task and the others report to it), the projects found in the usual code folders (the newest one ticked), one 权限 toggle, and 开始, which
+ *  is the lead: each task starts with it, so it is first in the task and the others report to it), the projects found in the usual code folders and the folders the person's agent CLIs recorded (the newest one ticked), one 权限 toggle, and 开始, which
  *  creates a task per ticked project with the default agent and opens the first. Nothing is saved on 跳过 except
  *  that the guide was seen; 权限 and the default agent are saved on 开始 only. Words are kept to a minimum: one lead
  *  line says what 开始 does, an empty project list says what to do next, and a greyed 开始 says why. */
@@ -41,14 +41,44 @@ export function guideKind(agents: readonly AgentSpec[], current: string): string
  *  others stay listed to tick (#283). */
 export const PRESELECT = 1;
 
-/** The projects ticked before the person touches anything: the newest `PRESELECT` (the scan sorts newest first). */
+/** The projects ticked before the person touches anything: the newest `PRESELECT` (the scan sorts newest first).
+ *  A folder only recorded by a CLI in a guarded place (`unverified`) is ticked only when nothing checked is listed:
+ *  it may be gone, and opening it is what makes macOS ask. */
 export const preselected = (found: readonly FoundProject[]): string[] =>
-  [...found].sort((a, b) => b.modified - a.modified).slice(0, PRESELECT).map((p) => p.path);
+  [...found]
+    .sort((a, b) => Number(!!a.unverified) - Number(!!b.unverified) || b.modified - a.modified)
+    .slice(0, PRESELECT)
+    .map((p) => p.path);
 
-/** Found projects joined with the ones seen before; a path is listed once, the earlier listing wins. */
-export function mergeProjects(have: readonly FoundProject[], more: readonly FoundProject[]): FoundProject[] {
-  const seen = new Set(have.map((p) => p.path));
-  return [...have, ...more.filter((p) => !seen.has(p.path))];
+/** Found projects joined with the ones seen before; a path is listed once, the earlier listing wins, except that a
+ *  folder listed only as recorded (`unverified`) takes the checked listing in its place. After a scan that `checked`
+ *  the guarded places, a recorded folder it did not list again is gone and is dropped. */
+export function mergeProjects(have: readonly FoundProject[], more: readonly FoundProject[], checked = false): FoundProject[] {
+  const later = new Map(more.map((p) => [p.path, p]));
+  const kept = have.flatMap((p) => {
+    if (!p.unverified) return [p];
+    const again = later.get(p.path);
+    if (again) return [again];
+    return checked ? [] : [p];
+  });
+  const seen = new Set(kept.map((p) => p.path));
+  return [...kept, ...more.filter((p) => !seen.has(p.path))];
+}
+
+/** A CLI's name as the person knows it. */
+const cliName = (from: FoundProject["from"]): string => (from === "codex" ? "Codex" : "Claude Code");
+
+/** The mark on a folder listed as a CLI recorded it, not looked at (`unverified`), and what it means on hover. */
+export function recordedTag(p: FoundProject): { text: string; title: string } | null {
+  if (!p.unverified) return null;
+  const cli = cliName(p.from);
+  return {
+    text: tr(`${cli} 用过`, `used in ${cli}`),
+    title: tr(
+      `${cli} 的记录里有这个文件夹。它在 macOS 保护的位置，Shifu 还没打开看过。`,
+      `${cli}'s records name this folder. It is in a place macOS protects, so Shifu has not looked inside yet.`,
+    ),
+  };
 }
 
 /** 开始 needs a ticked project, an installed agent and tmux (every conversation runs in it). Before detection
@@ -113,7 +143,7 @@ export const guideLead = (): string =>
 export type GuideMode = "simple" | "team";
 export const guideModes = (): { mode: GuideMode; name: string; line: string }[] => [
   { mode: "simple", name: tr("简单", "Simple"), line: tr("每个对话各管各的，开成标签页，和以前一样。", "Each conversation on its own, in its own tab, as before.") },
-  { mode: "team", name: tr("团队", "Team"), line: tr("一个组长，其他对话向它汇报，做完的事自动汇报回来。", "One lead; the others report to it, and finished work comes back by itself.") },
+  { mode: "team", name: tr("团队", "Team"), line: tr("一个组长，其他对话向它汇报；在团队栏打开「自动汇报」，做完的事就会自动汇报回来。", "One lead; the others report to it, and with Reports back on in the team bar, finished work comes back by itself.") },
 ];
 
 /** The agent step's title: in Team mode the agent picked here leads every task 开始 makes (it is each task's first
@@ -250,8 +280,19 @@ export function showGuide(createTasks: CreateTasks, saveMode: SaveMode): void {
       const where = el("span", "guide-tag", shortPath(p.path.replace(/\/[^/]+\/?$/, ""), 2));
       row.title = p.path;
       row.append(box, el("span", "guide-project-name", p.name || projectName(p.path)), where);
+      // Found in an agent CLI's own record and not looked at (macOS guards the place): marked as such.
+      const recorded = recordedTag(p);
+      if (recorded) {
+        const tag = el("span", "guide-tag guide-recorded", recorded.text);
+        tag.title = recorded.title;
+        row.title = `${p.path}\n${recorded.title}`;
+        row.append(tag);
+      }
       projectList.append(row);
     }
+    // The ticked row can sit below newer recorded ones: keep it in sight, so a second tick is not made by mistake.
+    // (No `:has()`: the window's WebKit may be older than Safari 15.4.)
+    projectList.querySelector("input:checked")?.closest<HTMLElement>(".guide-project")?.scrollIntoView?.({ block: "nearest" });
     if (!scanning && partial && found.length > 0) projectList.append(el("div", "guide-note guide-partial", partialNote()));
     // With nothing listed the button is the way in, not an alternative, and the empty line says "choose a folder".
     other.textContent = found.length > 0 ? tr("其他文件夹…", "Other Folder…") : tr("选择文件夹…", "Choose Folder…");
@@ -267,7 +308,12 @@ export function showGuide(createTasks: CreateTasks, saveMode: SaveMode): void {
     paintProjects();
     try {
       const result = await projectsScan(protectedToo);
-      found = mergeProjects(found, result.projects);
+      // A search of the guarded places checks the folders the CLIs recorded there. One that ran out of time proves
+      // nothing about the ones it did not list, so they stay.
+      found = mergeProjects(found, result.projects, protectedToo && !result.partial);
+      // A ticked folder the check found gone is no longer listed, so it is no longer ticked either.
+      const listed = new Set(found.map((p) => p.path));
+      for (const path of [...ticked]) if (!listed.has(path)) ticked.delete(path);
       protectedLeft = result.protected_left;
       // The latest scan's: a search of the guarded folders looks through the usual ones again, as a whole.
       partial = result.partial;

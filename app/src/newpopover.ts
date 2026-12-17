@@ -313,7 +313,7 @@ export function modePicker(): HTMLElement {
   hint.className = "perm-hint";
   const paint = () => {
     hint.textContent = sel.value === "team"
-      ? tr("一个组长，其他对话向它汇报，做完的事自动汇报回来", "One lead; the others report to it, and finished work comes back by itself")
+      ? tr("一个组长，其他对话向它汇报；在团队栏打开「自动汇报」，做完的事就会自动汇报回来", "One lead; the others report to it, and with Reports back on in the team bar, finished work comes back by itself")
       : tr("每个对话各管各的，和以前一样", "Each conversation on its own, as before");
   };
   sel.addEventListener("change", () => {

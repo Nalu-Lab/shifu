@@ -12,7 +12,7 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/Nalu-Lab/shifu/releases/tag/remote-v0.4.26-preview.1"><strong>Download preview</strong></a> ·
+  <a href="https://github.com/Nalu-Lab/shifu/releases/tag/remote-v0.4.30-preview.1"><strong>Download preview</strong></a> ·
   <a href="#quick-start">Quick start</a> ·
   <a href="#docs">Docs</a> ·
   <a href="README.zh-CN.md">中文</a>
@@ -43,21 +43,21 @@ Paste this into Claude Code or Codex:
 ```text
 Install Shifu (https://github.com/Nalu-Lab/shifu) for me. Read README.md and docs/INSTALL.md first.
 1. Confirm this is an Apple Silicon Mac and check which agents I have installed. Do not install tmux (the app carries its own); a missing or signed-out agent needs nothing up front: most agents install from Shifu's first screen; Claude and Codex can sign in from the first screen; other agents follow their own setup (StepFun and Qwen need an API key first, see their guides).
-2. Download the ZIP and SHA256SUMS from release remote-v0.4.26-preview.1 (https://github.com/Nalu-Lab/shifu/releases/tag/remote-v0.4.26-preview.1), not any other release. Verify the download and extracted-file checksums. Use the packaged app and CLI by default; do not install Rust or build from source.
+2. Download the ZIP and SHA256SUMS from release remote-v0.4.30-preview.1 (https://github.com/Nalu-Lab/shifu/releases/tag/remote-v0.4.30-preview.1), not any other release. Verify the download and extracted-file checksums. Use the packaged app and CLI by default; do not install Rust or build from source.
 3. Follow the package instructions: copy (do not move) Shifu.app into ~/Applications (create the folder if it does not exist) and keep the extracted folder. The app carries its matching CLI for conversation status, notifications and the project manager, so nothing else is needed. Ask me whether I want shifu in a terminal; if so, install the package's bin/shifu to ~/.cargo/bin/shifu, add ~/.cargo/bin to the current shell PATH, verify shifu --help, and explain the full-path option for new terminals. For an existing installation, explain the brief quit needed for the upgrade and preserve the old app, CLI and sessions. Do not overwrite a running app.
 4. Tell me that the package is notarized by Apple, so macOS only asks once whether to open it, and that: Before your first conversation, Shifu asks once how agents may act, with Agent's own settings preselected; change it any time under Permissions in the new-task form. Leave system security prompts to me. Configure StepFun, computer use, a remote relay or background follow-up only if I request them.
-5. When it opens, the first screen finds agents and projects: let me tick the projects and decide on the No confirmation switch (off by default, which is Agent's own settings) before pressing Start. On the first Codex launch, let me review its hooks before deciding whether to trust them.
+5. When it opens, the first screen finds agents and projects: let me tick the projects and decide on the No confirmation switch (off by default, which is Agent's own settings) before pressing Start. If Codex asks to review hooks on first launch (with Agent's own settings it does; with No confirmation it does not ask about Shifu's own), let me read them before deciding whether to trust them.
 ```
 
 ### Option B: install it yourself
 
-1. Download the ZIP and `SHA256SUMS` from [release remote-v0.4.26-preview.1](https://github.com/Nalu-Lab/shifu/releases/tag/remote-v0.4.26-preview.1). In the download folder, run `shasum -a 256 -c SHA256SUMS` and extract the ZIP once it says `OK`.
+1. Download the ZIP and `SHA256SUMS` from [release remote-v0.4.30-preview.1](https://github.com/Nalu-Lab/shifu/releases/tag/remote-v0.4.30-preview.1). In the download folder, run `shasum -a 256 -c SHA256SUMS` and extract the ZIP once it says `OK`.
 2. **Copy** (do not move) `Shifu.app` to `~/Applications`: select it in Finder and press ⌘C, then ⌘V in `~/Applications`; or run `ditto Shifu.app ~/Applications/Shifu.app` in the extracted folder. If that folder does not exist yet, create it: `mkdir -p ~/Applications`, or press ⇧⌘H in Finder to open your home folder and make a new folder named `Applications`. Keep the extracted folder: installing the optional terminal `shifu` verifies all of it.
 3. Open Shifu. The package is notarized by Apple, so macOS asks only once whether to open it.
 4. The first screen finds the agents and projects on this Mac: tick your projects and press Start to get one task per project, with the first conversation open. If an agent is missing, press Install on that screen to run its installer in a Shifu terminal tab (on a Mac without Node.js, Shifu first downloads its own copy from nodejs.org into `~/.shifu/runtime` for agents installed with npm, with no admin password; a few only have an install link); Claude and Codex can sign in from the first screen with Sign In; other agents follow their own setup (StepFun and Qwen need an API key first, see the [StepFun](docs/STEPFUN.md#english) and [Qwen](docs/QWEN.md#english) guides). Or press Skip and use Add Project on the empty page later.
 
 - Why your own `~/Applications` rather than `/Applications`: the app updates itself in place, and in `/Applications` an update may ask for an administrator password; a separately installed terminal `shifu` also looks in `~/Applications/Shifu.app` for the remote gateway.
-- Codex asks you to review its hooks on first launch; read them before deciding whether to trust them.
+- With Agent's own settings, Codex asks you to review its hooks on first launch; read them before deciding whether to trust them. With No confirmation, Codex does not ask about Shifu's own hooks.
 - Shifu → Setup Checklist… shows what is missing at any time. [Remote setup and pairing](docs/REMOTE-RELAY.md) is only for connecting another Mac.
 
 <details>
@@ -130,7 +130,7 @@ The CLI works on its own too: `shifu` opens the workbench, `shifu new claude ~/p
 | Cmd+J | Jump to a waiting conversation, approvals first |
 | Cmd+, | Appearance |
 | Double-click a tab | Rename the agent; leave it empty to go back to the topic name |
-| × on a tab | Collapse the tab while the agent keeps running (Undo brings it back); to end the agent, right-click the tab and choose End, which asks again while it is running |
+| × on a conversation tab | Open the End or Collapse menu. Collapse keeps the agent running; Undo brings the tab back. End asks for confirmation while work is active, then gives you five seconds to undo |
 
 </details>
 
@@ -140,6 +140,12 @@ The CLI works on its own too: `shifu` opens the workbench, `shifu new claude ~/p
 |---|---|
 | Open two agents in one task, then drag one tab to the right edge | The two agents' terminals side by side |
 | Click another conversation under “Waiting for you” | Its task opens and its terminal becomes active |
+| Tap **Yes, go ahead** or **Continue** on a finished Claude or Codex turn in “Waiting for you” | The answer goes at once, to that turn only: if a new turn has started, or the list moved under the pointer as you pressed (a row left and the next slid into its place), nothing is sent and the row says so. **No…** and **Stop…** open the reply box with the start filled in, so you add a reason before sending. Antigravity, permissions, multiple-choice questions and interrupted turns get no one-tap answers. |
+| Answer a question an agent asked you with `shifu ask --you`, from its row in “Waiting for you” or above the Answer drawer | Its question shows with one button per option (up to four; a long one is cut, whole on hover), an **Other…** field and **Open**. A tap answers that question only, as `shifu reply` would: if it was already answered, the turn changed or the list moved under the pointer as you pressed, nothing is sent, the row says so, and it stays on the list. A question from an agent other than Claude or Codex, or one that is asleep, shows **Open** only. |
+| Choose **Not now** on a row in “Waiting for you”, then **In an hour**, **This evening** (18:00, offered until 17:00) or **Tomorrow morning** (09:00 the next day; before 05:00, this morning) | The row leaves the list, the Dock badge and ⌘J until then, and comes back as not opened. A new wait from the same conversation shows at once. The snooze is kept in Shifu's home, so `shifu status` lists it under “Snoozed” and `shifu jump` skips it. The press is bound to the row under the pointer like the answer buttons. |
+| See a task that awaits your sign-off in “Waiting for you” | Listed read-only after the waits, with who signed and what they checked. **Open** shows the task; there is no sign button: sign in a terminal of your own with `shifu sign --master --task <task>`, as Shifu refuses a master sign-off from its own panes. These rows are not counted in the Dock badge. |
+| Leave waits unanswered for over a day | Once a day, at 09:00 (or when Shifu is first running after 09:00 that day), one notification: “N waits over a day old”. Snoozed waits and sign-offs are not counted, and with none there is no notification. Clicking it opens the oldest wait, as ⌘J would; the notification itself brings no window forward. The day it went out is kept in Shifu's home, so a restart or a second window does not send it again. |
+| Choose **Reply…** on a Claude or Codex turn in “Waiting for you” | Type a single line of up to 200 characters. If the turn changes, Shifu stops the reply. Open the conversation for permissions, multiple-choice questions or an unconfirmed delivery. |
 | Click “+” at the top left, then switch agents | One form for the project, agent, model and thinking level; the choices come from what is installed on this Mac |
 
 <p align="center"><img src="docs/images/shifu-workflow.gif" width="960" alt="UI demo: split Claude Code and Codex, switch to a waiting conversation, then choose an agent for a new task."></p>
@@ -244,7 +250,7 @@ npm run build:desktop -- --debug
 <summary><strong>Development</strong></summary>
 
 ```bash
-cargo test && cargo clippy -- -D warnings           # CLI and hooks
+cargo test && scripts/dev/clippy.sh                 # CLI and hooks
 cargo build --release && bash scripts/smoke.sh       # smoke test: own socket, temp folder, fake agents
 python3 tests/test_autopilot.py                     # isolated controller fixtures; no live dispatch
 cd app && npm test && npm run build                  # frontend tests and type check

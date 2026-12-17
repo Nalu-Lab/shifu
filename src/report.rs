@@ -119,7 +119,8 @@ pub(crate) fn load(home: &Path, name: &str) -> Option<Agent> {
 /// Whether `name` reports nothing back: `Some(false)` only when it is in a Team task that did not turn reports
 /// off; `Some(true)` in a Simple task, outside any task, or with no task file at all; `None` when the file or the
 /// task's switch cannot be read. Read loosely, so another task's entry cannot make this one's unreadable.
-fn quiet(home: &Path, name: &str) -> Option<bool> {
+/// The hook asks the same before telling a lead that a conversation joined, and for what the start notes promise.
+pub(crate) fn quiet(home: &Path, name: &str) -> Option<bool> {
     let text = match crate::app_session::read_optional_text(&home.join("tasks.json")) {
         Ok(None) => return Some(true),
         Ok(Some(text)) => text,
@@ -154,7 +155,7 @@ mod tests {
             name: name.to_string(), kind, command: kind.as_str().to_string(), cwd: "/w".to_string(), created_at,
             status, status_since: 1, window_id: None, pane_id: Some("%1".to_string()), session_id: Some(format!("s-{name}")),
             last_message: None, waiting_for: None, approval: None, model: None, effort: None,
-            label: None, turn_done: false, prompted: None, asleep: false, rev: 0,
+            label: None, turn_done: false, prompted: None, asleep: false, rev: 0, wait: Default::default(),
         }
     }
 

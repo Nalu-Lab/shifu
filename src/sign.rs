@@ -528,6 +528,7 @@ enum Refusal {
 ///     pid 1, out of the pane's process tree) is still recognised by the terminal it kept;
 ///   - reads its standard input from that same terminal, which a command run by an agent's tool does not, and
 ///     which stops a detached process from borrowing a terminal by redirecting from it.
+///
 /// It does not defend against a program that runs as the user and sets out to defeat it (one that allocates its
 /// own terminal in a new session and hides `HOME`, or calls macOS authentication itself, or edits the history
 /// file): the same account can already do all of that, as `usage` says. Against those, the person reading the
@@ -646,8 +647,10 @@ fn master_caller(home: &Path) -> Res<Caller> {
 
 /// Set (to anything) to make every master sign-off fail where the dialog would have appeared. It can only refuse:
 /// tests use it so that no run of theirs can put a dialog on screen.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))] // only the macOS commands use it
 const NO_PROMPT: &str = "SHIFU_SIGN_NO_PROMPT";
 
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))] // only the macOS commands use it
 fn unconfirmed() -> String {
     tr(
         "未获得本人认证；没有记录签字",
@@ -681,15 +684,40 @@ fn authenticate(_: &str) -> Res<()> {
     .into())
 }
 
+/// Refuses a caller that runs inside a Shifu conversation, judged as a master sign-off judges it (`master_refusal`:
+/// `SHIFU_ID` in its own or its ancestors' starting environment, or a Shifu pane among its ancestors or terminals).
+/// No dialog: used by `shifu reply` to a question asked of the person (`shifu ask --you`), which only the person
+/// answers. A caller that cannot be examined is refused too.
+pub(crate) fn refuse_conversation() -> Res<()> {
+    refuse_conversation_with(master_caller(&shifu_home()))
+}
+
+fn refuse_conversation_with(caller: Res<Caller>) -> Res<()> {
+    match caller.map(|caller| master_refusal(&caller)) {
+        Ok(Some(Refusal::Conversation)) => Err(tr(
+            "这个问题是问你本人的，只能由你在自己的终端或 Shifu 里回答，不能从 Shifu 对话里回答",
+            "This question was asked of the person: only you answer it, from a terminal of your own or Shifu, not from a Shifu conversation",
+        )
+        .into()),
+        Ok(_) => Ok(()),
+        Err(e) => Err(crate::trf!(
+            "无法确认回答的是你本人，没有记录答复：{e}",
+            "Could not confirm that you are the one answering, so no answer was recorded: {e}"
+        )),
+    }
+}
+
 /// The person, typing in a terminal of their own (not a Shifu conversation, the same check as a master sign-off),
 /// confirmed by macOS with Touch ID or their password. `reason` is what the dialog says is being approved. Used by
 /// `shifu computer resume`, which only the person may run.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))] // only the macOS commands use it
 pub(crate) fn confirm_person(reason: &str) -> Res<()> {
     confirm_person_with(master_caller(&shifu_home()), reason, authenticate)
 }
 
 /// `confirm_person` with the caller and the dialog given: a conversation (or its children) is refused before any
 /// dialog could open.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))] // only the macOS commands use it
 fn confirm_person_with(caller: Res<Caller>, reason: &str, authenticate: impl FnOnce(&str) -> Res<()>) -> Res<()> {
     match caller.map(|caller| master_refusal(&caller)) {
         Ok(None) => authenticate(reason),
@@ -713,10 +741,12 @@ fn confirm_person_with(caller: Res<Caller>, reason: &str, authenticate: impl FnO
 /// As `confirm_person`, for a step the desktop app also runs when the person clicks its button (`shifu computer
 /// permissions` from the readiness panel, which has no terminal of its own): a conversation and its children are still
 /// refused before any dialog, and every other caller gets the macOS dialog, whose answer decides.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))] // only the macOS commands use it
 pub(crate) fn confirm_owner(reason: &str) -> Res<()> {
     confirm_owner_with(master_caller(&shifu_home()), reason, authenticate)
 }
 
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))] // only the macOS commands use it
 fn confirm_owner_with(caller: Res<Caller>, reason: &str, authenticate: impl FnOnce(&str) -> Res<()>) -> Res<()> {
     match caller.as_ref().map(master_refusal) {
         Ok(None | Some(Refusal::NoTerminal)) => authenticate(reason),
@@ -727,6 +757,7 @@ fn confirm_owner_with(caller: Res<Caller>, reason: &str, authenticate: impl FnOn
 
 /// The ID of the one task `agent` belongs to, from the task list alone: `Ok(None)` when it is in none, an error when
 /// that cannot be told (the list unreadable, or the conversation in more than one task).
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))] // only the macOS commands use it
 pub(crate) fn task_membership(home: &Path, agent: &str) -> Res<Option<String>> {
     let list = tasks(home)?;
     let found: Vec<&Task> = list.iter().filter(|t| t.agents.iter().any(|a| a == agent)).collect();
@@ -926,6 +957,129 @@ pub fn cmd_signs(args: &[String]) -> Res<()> {
     })
 }
 
+/// Where a task's sign-off stands, by its latest record: the rule `status_section` words.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SignState {
+    /// A conversation signed last: the master's sign-off is what is left.
+    AwaitingMasterSignoff,
+    /// The master approved it.
+    SignedOff,
+    /// The master asked for changes.
+    ChangesRequested,
+}
+
+impl SignState {
+    fn of(record: &SignOff) -> SignState {
+        match (&record.by, &record.verdict) {
+            (Some(_), _) => SignState::AwaitingMasterSignoff,
+            (None, Verdict::Approved) => SignState::SignedOff,
+            (None, Verdict::Changes) => SignState::ChangesRequested,
+        }
+    }
+}
+
+/// A task's sign-off as `shifu status --json` gives it on each of the task's rows: the state and the latest record,
+/// or why its history could not be read.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct TaskSignoff {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub state: Option<SignState>,
+    /// When the latest sign-off was recorded (Unix seconds).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub at: Option<u64>,
+    /// The conversation that signed last; absent when it was the master.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub by: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub approved: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub checked: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub commit: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+/// Puts each task's sign-off (`TaskSignoff`) on the rows of its conversations; each history is read once. A task
+/// with no history gets none; one that cannot be read gets its error, as the text section words it.
+pub(crate) fn apply_task_signoffs(home: &Path, rows: &mut [crate::bridge::Row]) {
+    let unreadable = |e: String| Some(TaskSignoff {
+        state: None, at: None, by: None, approved: None, checked: None, commit: None,
+        error: Some(crate::trf!("签字不可读：{e}", "Sign-offs unavailable: {e}")),
+    });
+    // The task list as the text section checks it (valid, unique ids): a history is joined to a row only through it.
+    let known = match tasks(home) {
+        Ok(list) => list.into_iter().map(|t| t.id).collect::<std::collections::HashSet<_>>(),
+        Err(e) => {
+            let error = unreadable(e);
+            for row in rows.iter_mut().filter(|r| r.task_id.is_some()) { row.task_signoff = error.clone(); }
+            return;
+        }
+    };
+    let mut found: std::collections::HashMap<String, Option<TaskSignoff>> = std::collections::HashMap::new();
+    for row in rows.iter_mut() {
+        let Some(id) = row.task_id.clone().filter(|id| known.contains(id)) else { continue };
+        let signoff = found.entry(id.clone()).or_insert_with(|| match read(home, &id) {
+            Ok(history) => history.last().map(|record| TaskSignoff {
+                state: Some(SignState::of(record)),
+                at: Some(record.at),
+                by: record.by.clone(),
+                approved: Some(record.verdict == Verdict::Approved),
+                checked: Some(record.checked.clone()),
+                commit: record.commit.clone(),
+                error: None,
+            }),
+            Err(e) => unreadable(e),
+        });
+        row.task_signoff = signoff.clone();
+    }
+}
+
+/// A task whose latest sign-off is a conversation's, so the master's is what is left: the app lists it read-only in
+/// Waiting for you (decision queue step 5). Signing stays a `shifu sign --master` typed by the person in a terminal
+/// of their own (`master_refusal`): nothing here signs, and the window offers no way to.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct AwaitingSignoff {
+    pub task_id: String,
+    /// The task's name when the conversation signed (the app names the task from its own list).
+    pub task: String,
+    /// When the conversation signed (Unix seconds).
+    pub at: u64,
+    /// The conversation that signed.
+    pub by: String,
+    /// What it says it checked.
+    pub checked: String,
+    /// Whether it approved; false when it signed with `--changes`.
+    pub approved: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub commit: Option<String>,
+}
+
+/// Every task in the task list awaiting the master's sign-off (`SignState::AwaitingMasterSignoff`), oldest first. A
+/// history that cannot be read is skipped, as the app has nowhere to word its error; `shifu status` still does.
+pub fn awaiting_master(home: &Path) -> Res<Vec<AwaitingSignoff>> {
+    match home.join("signoffs").symlink_metadata() {
+        Ok(found) if found.file_type().is_symlink() => {
+            return Err(tr("签字路径不能是符号链接", "Sign-off storage cannot be a symlink").into());
+        }
+        Ok(_) => {}
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(e.to_string()),
+    }
+    let mut out: Vec<AwaitingSignoff> = tasks(home)?
+        .into_iter()
+        .filter_map(|task| {
+            let record = read(home, &task.id).ok()?.pop()?;
+            let by = record.by.clone().filter(|_| SignState::of(&record) == SignState::AwaitingMasterSignoff)?;
+            let approved = record.verdict == Verdict::Approved;
+            Some(AwaitingSignoff { task_id: task.id, task: record.task, at: record.at, by, checked: record.checked, approved, commit: record.commit })
+        })
+        .collect();
+    out.sort_by(|a, b| a.at.cmp(&b.at).then_with(|| a.task_id.cmp(&b.task_id)));
+    Ok(out)
+}
+
 pub(crate) fn status_section(home: &Path, rows: &[crate::bridge::Row]) -> Res<String> {
     // Not `try_exists`: it follows links, so a link to nowhere would read as "no sign-offs yet".
     match home.join("signoffs").symlink_metadata() {
@@ -948,12 +1102,10 @@ pub(crate) fn status_section(home: &Path, rows: &[crate::bridge::Row]) -> Res<St
             }
         };
         if let Some(record) = history.last() {
-            let state = if record.by.is_some() {
-                tr("等待师傅签字", "awaiting master sign-off")
-            } else if record.verdict == Verdict::Approved {
-                tr("已签字", "signed off")
-            } else {
-                tr("需要修改", "changes requested")
+            let state = match SignState::of(record) {
+                SignState::AwaitingMasterSignoff => tr("等待师傅签字", "awaiting master sign-off"),
+                SignState::SignedOff => tr("已签字", "signed off"),
+                SignState::ChangesRequested => tr("需要修改", "changes requested"),
             };
             lines.push(format!(
                 "{} ({}) · {state} · {}",
@@ -1062,6 +1214,21 @@ mod tests {
     }
 
     #[test]
+    fn only_a_conversation_is_refused_an_answer_to_a_question_asked_of_the_person() {
+        // Inside a conversation, by its mark, a pane among its ancestors, or a pane's terminal: refused.
+        for caller in [Caller { marked: true, ..person() }, Caller { lineage: vec![900, 4000], ..person() },
+            Caller { terminal: Some("/dev/ttys040".into()), stdin: None, ..person() },
+            Caller { terminal: Some("/dev/ttys050".into()), stdin: Some("/dev/ttys050".into()), lineage: vec![900], ..person() }] {
+            assert!(refuse_conversation_with(Ok(caller)).is_err());
+        }
+        // A caller that cannot be examined is refused too.
+        assert!(refuse_conversation_with(Err("no process list".into())).is_err());
+        // The person: at a terminal of their own, or a program of theirs with no terminal (the app), may answer.
+        assert!(refuse_conversation_with(Ok(person())).is_ok());
+        assert!(refuse_conversation_with(Ok(Caller { terminal: None, stdin: None, ..person() })).is_ok());
+    }
+
+    #[test]
     fn a_master_sign_off_prompts_a_person_at_their_own_terminal() {
         assert_eq!(master_refusal(&person()), None);
         // No Shifu server running at all changes nothing for them.
@@ -1131,6 +1298,73 @@ mod tests {
         assert_eq!(status_section(&h, &[]).unwrap_err(), dangling);
         assert!(append(&h, &record(Some("a"), Verdict::Approved), None).is_err());
         assert!(fs::read_dir(h.join("missing")).unwrap().next().is_none());
+        fs::remove_dir_all(h).unwrap();
+    }
+
+    #[test]
+    fn the_app_lists_only_tasks_awaiting_the_master_read_only() {
+        let h = fixture("awaiting");
+        assert_eq!(awaiting_master(&h).unwrap(), vec![], "no sign-offs yet");
+        append(&h, &record(Some("a"), Verdict::Approved), None).unwrap();
+        let mut other = record(Some("b"), Verdict::Changes);
+        (other.task_id, other.task, other.at) = ("t-2".into(), "Other".into(), 50);
+        append(&h, &other, None).unwrap();
+        let listed = awaiting_master(&h).unwrap();
+        assert_eq!(listed.iter().map(|s| (s.task_id.as_str(), s.by.as_str(), s.at)).collect::<Vec<_>>(), [("t-2", "b", 50), ("t-1", "a", 100)]);
+        assert_eq!((listed[1].checked.as_str(), listed[1].commit.as_deref()), ("Played a round", Some("1234567")));
+        assert_eq!((listed[0].approved, listed[1].approved), (false, true), "a conversation's --changes is told apart");
+        // The master signed t-2 (in a terminal of their own): it leaves the list.
+        let mut master = record(None, Verdict::Approved);
+        (master.task_id, master.task, master.at) = ("t-2".into(), "Other".into(), 60);
+        append(&h, &master, None).unwrap();
+        assert_eq!(awaiting_master(&h).unwrap().iter().map(|s| s.task_id.as_str()).collect::<Vec<_>>(), ["t-1"]);
+        fs::remove_dir_all(h).unwrap();
+    }
+
+    #[test]
+    fn status_json_carries_each_task_s_sign_off_state_on_its_rows() {
+        let h = fixture("json-state");
+        let row = |name: &str, task: Option<&str>| -> crate::bridge::Row {
+            serde_json::from_value(serde_json::json!({
+                "name": name, "kind": "claude", "title": name, "status": "idle", "since": 1, "cwd": "/w", "task_id": task,
+            })).unwrap()
+        };
+        let mut rows = vec![row("a", Some("t-1")), row("a2", Some("t-1")), row("b", Some("t-2")), row("loose", None)];
+        // No history anywhere: nothing added, and the JSON keeps its keys as before.
+        apply_task_signoffs(&h, &mut rows);
+        assert!(rows.iter().all(|r| r.task_signoff.is_none()));
+        assert!(serde_json::to_value(&rows[0]).unwrap().get("task_signoff").is_none());
+        // A conversation signed: the master's sign-off is awaited, on every row of that task.
+        append(&h, &record(Some("a"), Verdict::Approved), None).unwrap();
+        apply_task_signoffs(&h, &mut rows);
+        let json = serde_json::to_value(&rows[1]).unwrap();
+        assert_eq!(json["task_signoff"], serde_json::json!({
+            "state": "awaiting_master_signoff", "at": 100, "by": "a", "approved": true, "checked": "Played a round", "commit": "1234567",
+        }));
+        assert_eq!(rows[0].task_signoff, rows[1].task_signoff);
+        assert!(rows[2].task_signoff.is_none() && rows[3].task_signoff.is_none());
+        // The text section and the JSON say the same.
+        assert!(status_section(&h, &[]).unwrap().contains(tr("等待师傅签字", "awaiting master sign-off")));
+        let history = read(&h, "t-1").unwrap();
+        append(&h, &record(None, Verdict::Changes), Some(&history)).unwrap();
+        apply_task_signoffs(&h, &mut rows);
+        assert_eq!(rows[0].task_signoff.as_ref().unwrap().state, Some(SignState::ChangesRequested));
+        assert_eq!(rows[0].task_signoff.as_ref().unwrap().by, None, "the master signed");
+        let history = read(&h, "t-1").unwrap();
+        append(&h, &record(None, Verdict::Approved), Some(&history)).unwrap();
+        apply_task_signoffs(&h, &mut rows);
+        assert_eq!(rows[0].task_signoff.as_ref().unwrap().state, Some(SignState::SignedOff));
+        // A history that cannot be read says so, as the text does, instead of pretending there is none.
+        fs::write(history_path(&h, "t-2"), "not json\n").unwrap();
+        apply_task_signoffs(&h, &mut rows);
+        let broken = rows[2].task_signoff.as_ref().unwrap();
+        assert!(broken.state.is_none() && broken.error.as_deref().is_some_and(|e| !e.is_empty()), "{broken:?}");
+        // Two tasks claiming one id: the text section refuses the list, and so does the JSON, on every task row.
+        fs::write(h.join("tasks.json"), r#"{"tasks":[{"id":"t-1","name":"Game","agents":["a"]},{"id":"t-1","name":"Copy","agents":["b"]}]}"#).unwrap();
+        apply_task_signoffs(&h, &mut rows);
+        assert!(rows[..3].iter().all(|r| r.task_signoff.as_ref().is_some_and(|s| s.state.is_none() && s.error.is_some())), "{rows:?}");
+        assert!(rows[3].task_signoff.is_none());
+        assert!(status_section(&h, &[]).is_err());
         fs::remove_dir_all(h).unwrap();
     }
 

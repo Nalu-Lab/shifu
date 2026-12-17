@@ -18,7 +18,7 @@ function textKey(text: string): string {
 
 export function waitingKeys(agent: AgentView): { state: string | null; questions: string[] } {
   const state = agent.status === "needs_reply" || agent.status === "needs_approval"
-    ? `${agent.status}:${agent.status_since}:${textKey(`${agent.waiting_for ?? ""}\n${agent.last_message ?? ""}`)}`
+    ? agent.wait_id ? `${agent.status}:wait:${agent.wait_id}` : `${agent.status}:${agent.status_since}:${textKey(`${agent.waiting_for ?? ""}\n${agent.last_message ?? ""}`)}`
     : null;
   const questions = agent.kind === "codex" && !agent.exited && agent.status !== "exited"
     ? (agent.pending_questions ?? []).map((text, index) => `question:${agent.pending_question_ids?.[index] ?? textKey(text)}`)
@@ -35,6 +35,15 @@ export function recordWaitingOpened(seen: WaitingSeen, agent: AgentView): Waitin
   const known = previous?.session === session ? previous.keys : [];
   if (keys.length === known.length && keys.every((key) => known.includes(key))) return seen;
   return { ...seen, [agent.name]: { session, keys } };
+}
+
+/** Forgets that the wait `agent` shows now was opened, so it comes back unseen when its snooze ends (decision queue
+ *  step 5). Its Codex questions keep their own marks. */
+export function forgetWaitingOpened(seen: WaitingSeen, agent: AgentView): WaitingSeen {
+  const entry = seen[agent.name];
+  const { state } = waitingKeys(agent);
+  if (!entry || !state || !entry.keys.includes(state)) return seen;
+  return { ...seen, [agent.name]: { ...entry, keys: entry.keys.filter((key) => key !== state) } };
 }
 
 /** A waiting row can contain only the newly arrived questions from the same conversation. */

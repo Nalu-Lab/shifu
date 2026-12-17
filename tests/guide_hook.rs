@@ -43,7 +43,9 @@ fn new_claude_and_codex_receive_a_short_session_context() {
         assert!(context.contains("shifu ask") && context.contains("shifu reply"), "{context}");
         assert!(context.contains("browser guide"), "{context}");
         assert!(context.contains("API/CLI") && context.contains("截图"));
-        assert!(context.chars().count() < 500);
+        // Kept short: every conversation reads it at start. The program's path is part of it; the line on asking the
+        // person (`shifu ask --you`, decision queue step 3) added about 50 characters.
+        assert!(context.chars().count() < 560, "{} characters: {context}", context.chars().count());
         let record: Value = serde_json::from_str(&fs::read_to_string(path.join("agents/agent.json")).unwrap()).unwrap();
         assert_eq!(record["session_id"], "s-1");
         assert_eq!(record["status"], "idle");

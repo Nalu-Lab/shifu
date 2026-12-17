@@ -44,6 +44,25 @@ beforeEach(() => {
   agents = [];
 });
 
+describe("Ending a conversation", () => {
+  it("checks for work again when End is clicked and keeps collapse separate", () => {
+    const end = vi.fn();
+    const putAway = vi.fn();
+    agents = [view("a", { status: "idle" })];
+    const items = agentMenuItems("a", { ...hooks, end, putAway });
+    const ending = items.find(item => item.danger)!;
+    expect(ending.confirmNow!()).toBe(false);
+    for (const change of [{ status: "running" }, { status: "needs_approval" },
+      { status: "needs_reply", turn_done: false }, { pending_questions: ["Which branch?"] }] as Partial<AgentView>[]) {
+      agents = [view("a", change)];
+      expect(ending.confirmNow!()).toBe(true);
+    }
+    items.find(item => item.run === putAway)!.run();
+    expect(putAway).toHaveBeenCalledOnce();
+    expect(end).not.toHaveBeenCalled();
+  });
+});
+
 describe("Restart on a conversation's menu", () => {
   it("is offered for a running conversation its saved id brings back, Codex as much as Claude", () => {
     agents = [view("codex-a"), view("claude-b", { kind: "claude" })];

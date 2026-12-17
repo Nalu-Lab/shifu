@@ -2,6 +2,45 @@
 
 [Back to Shifu](../README.md)　[中文](#中文)
 
+## 0.4.30 preview · December 16, 2026
+
+- "Waiting for you" rows have **Not now**: put a wait aside for an hour, until this evening (18:00) or until tomorrow morning (09:00). It leaves the list, the Dock badge and ⌘J until then and comes back as not opened; a new wait from the same conversation shows at once. The snooze is kept in Shifu's home, so `shifu status` lists it under "Snoozed" and `shifu jump` skips it. Tasks awaiting your sign-off are listed read-only at the end of "Waiting for you": **Open** shows the task, and you still sign in your own terminal with `shifu sign --master`.
+- Once a day at 09:00 (or the first time Shifu is running after 09:00 that day), one notification: "N waits over a day old", counting the waits in "Waiting for you" that began more than 24 hours ago; snoozed waits and tasks awaiting your sign-off are not counted, and with none there is no notification. Clicking it opens the oldest wait, as ⌘J would. The day it went out is kept in Shifu's home, so a restart or a second window does not send it again that day. The first notification for each wait is unchanged.
+- A Codex question asked with `shifu ask --you` can be answered again when Codex ends its turn right after asking, without a closing message. `shifu reply` and the app's answer buttons used to refuse it with `stale_wait`; the turn now waits on that question. This fixes the known issue listed in 0.4.29.
+- 0.4.4 and later can update to this version from inside the app. From 0.4.7 on the signature is the same and every permission is kept; coming from 0.4.4–0.4.6, turn Accessibility and Screen Recording back on for the Computer Use helper in System Settings → Privacy & Security, and macOS may ask again for folders such as Desktop. If the prompts keep coming, see [macOS permissions across updates](MACOS-PERMISSIONS.md).
+
+Built by GitHub from the public source, signed with Apple's Developer ID and notarized by Apple; see BUILD-INFO.json in the package.
+
+## 0.4.29 preview · December 16, 2026
+
+- Waiting for you shows "Yes, go ahead" and "Continue" on a finished Claude or Codex turn: one tap answers that turn only, and if a new turn has started nothing is sent and the row says so. "No…" and "Stop…" open the reply box with the start filled in and send once you add a reason.
+- Waiting for you and the Answer drawer show a question an agent asked you with `shifu ask --you`: one button per option (up to four; long labels are cut, whole on hover), an "Other…" field and "Open". A tap answers that question only; if it was already answered or the turn changed, nothing is sent, the row says so, and it stays on the list. Only Claude and Codex questions get buttons (Codex: see the known issue below); others show the question and "Open".
+- A one-tap answer only goes to the conversation that was under the pointer when you pressed. If the Waiting for you list moved under the pointer as you pressed, or just before, nothing is sent and the row says "The list just changed. Nothing was sent."; once the list is still, tap again. Space or Enter on a focused button still answers the question that button showed when the key went down. The Answer drawer now also closes by itself after you answer a multiple-choice question with a number key or Space, as it already did after Enter; numbers and spaces typed into the question's own answer field do not count.
+- New tasks start with Reports back off; turn it on per task from the team bar. Tasks made before keep their setting. While it is off, a conversation that joins a task is no longer announced to the lead, so the lead does not hand it work nobody asked for, and the notes the lead and its teammates get at start follow the switch.
+- A conversation opened with Answer in the drawer closes the drawer by itself only after you answered it there: a question by sending your answer with Enter, an approval by its key or a click. A draft typed and erased, or Back to latest, is no answer; an option or Other above the drawer, or a one-tap reply in Waiting for you on the same wait, is one. A report arriving while you type in Other leaves the drawer, the draft and the keyboard where they are. A message Shifu delivered to the conversation (a lead's `shifu tell`, another conversation's report) used to close the drawer too, sending the view and the keyboard back to the lead.
+- Known issue (#459): a question a Codex conversation asks with `shifu ask --you` can currently not be answered through Shifu (`shifu reply` and the buttons refuse it as out of date). Type the answer into the Codex conversation. Claude questions are not affected.
+- 0.4.4 and later can update to this version from inside the app. From 0.4.7 on the signature is the same and every permission is kept; coming from 0.4.4–0.4.6, turn Accessibility and Screen Recording back on for the Computer Use helper in System Settings → Privacy & Security, and macOS may ask again for folders such as Desktop. If the prompts keep coming, see [macOS permissions across updates](MACOS-PERMISSIONS.md).
+
+Built by GitHub from the public source, signed with Apple's Developer ID and notarized by Apple; see BUILD-INFO.json in the package.
+
+## 0.4.28 preview · December 16, 2026
+
+- Agents can record a closed question for you with `shifu ask --you --option Yes --option No <question>`, then end their turn; `shifu status` shows the question and options. Answer Claude or Codex with `shifu reply <id> <answer>`: the first answer wins, with the current wait checked before delivery. A changed wait cancels delivery; you can answer again only while the original question is still pending. Sleeping conversations are woken first. Answer other agent kinds in their original terminal. An agent in a Shifu conversation cannot answer for you; `shifu record` shows "asked you" and "you answered". Claude, Codex and Kimi startup notes explain how to ask.
+- Type a short reply to Claude or Codex in Waiting for you. Shifu stops if the turn or conversation changes and avoids sending the same reply twice. Open the conversation for permissions and multiple-choice questions.
+- Click × on a conversation tab to end the conversation or hide its tab and keep it running. You have five seconds to undo an end request.
+- 0.4.4 and later can update to this version from inside the app. From 0.4.7 on the signature is the same and every permission is kept; coming from 0.4.4–0.4.6, turn Accessibility and Screen Recording back on for the Computer Use helper in System Settings → Privacy & Security, and macOS may ask again for folders such as Desktop. If the prompts keep coming, see [macOS permissions across updates](MACOS-PERMISSIONS.md).
+
+Built by GitHub from the public source, signed with Apple's Developer ID and notarized by Apple; see BUILD-INFO.json in the package.
+
+## 0.4.27 preview · December 15, 2026
+
+- With No confirmation (full access), new and resumed Codex conversations no longer show "Hooks need review" for Shifu's status hooks, including after Shifu moves or its hook command changes: Shifu tells Codex, for that conversation only, that those seven hooks are trusted, and writes nothing to Codex's config. Your own and a project's hooks still ask for review; with Agent's own settings nothing changes.
+- The first-run guide's project list now also offers the folders Claude Code and Codex recorded working in (such as projects under ~/Desktop/Workspace), most recently used first; only paths and times are read from those records. Ones in Desktop, Documents or Downloads are listed as recorded and marked "used in Claude Code", without looking inside, so macOS does not ask; they are checked after the Search Desktop tap.
+- `shifu status` now gives each conversation waiting on you the kind of wait (approval, question tool, a reply that asks, a finished reply) and an id: a new wait always gets a new id, even within the same second, and a reused conversation name never repeats an old one's. `shifu status --json` also carries the latest sign-off state of each conversation's task. This is the first step of the one-tap decision queue: later buttons use the id to answer only the wait that is still on screen. Nothing changes in the window.
+- 0.4.4 and later can update to this version from inside the app. From 0.4.7 on the signature is the same and every permission is kept; coming from 0.4.4–0.4.6, turn Accessibility and Screen Recording back on for the Computer Use helper in System Settings → Privacy & Security, and macOS may ask again for folders such as Desktop. If the prompts keep coming, see [macOS permissions across updates](MACOS-PERMISSIONS.md).
+
+Built by GitHub from the public source, signed with Apple's Developer ID and notarized by Apple; see BUILD-INFO.json in the package.
+
 ## 0.4.26 preview · December 14, 2026
 
 - Dropping a file over 100 MB (a 224 MB recording, say) into a chat now pastes its real path instead of just reporting the limit; the file is not copied or uploaded, and the sidebar footer says so. If the path cannot be found, the message tells you to select the file in Finder, press Option-Command-C to copy its path, and paste it. Files up to 100 MB are still copied as before.
@@ -432,6 +471,45 @@ Finder standalone rename editors can now be observed, edited and committed; veri
 ## 中文
 
 [回到 Shifu](../README.zh-CN.md)
+
+### 0.4.30 预发布 · 2026-12-16
+
+- 「在等你」的每一行有了「稍后」：可推迟到 1 小时后、今晚（18:00）或明早（09:00）。推迟的等待在那之前离开列表、Dock 角标和 ⌘J，到时间回来、算没看过；同一个对话有了新的等待会马上显示。推迟记在 Shifu 的目录里，`shifu status` 把它列在「稍后再说」下，`shifu jump` 跳过它。等你签字的任务也只读地列在「在等你」末尾，「打开」切到任务，签字仍在你自己的终端里用 `shifu sign --master`。
+- 每天 09:00（那时 Shifu 没开，就是当天 09:00 后它第一次运行时）一条通知：「N 件等了超过一天」，只算「在等你」里等了超过 24 小时的；推迟的等待和等你签字的任务不算，一件都没有就不发。点它打开最老的那件，和 ⌘J 一样。发过的日子记在 Shifu 的目录里，重启或开第二个窗口当天不会再发。每件等待的第一条通知照旧。
+- Codex 用 `shifu ask --you` 问你、问完不再说话就结束这一轮时，`shifu reply` 和 App 里的答复按钮以前都会以 `stale_wait` 拒绝，问题答不了；现在这一轮等的就是这个问题，可以照常回答。0.4.29 里列出的已知问题就此解决。
+- 0.4.4 及之后的版本可以在 App 里直接更新到这一版。从 0.4.7 起签名相同，授权全部保留；从 0.4.4–0.4.6 更新过来时，Computer Use 助手要在「系统设置 → 隐私与安全性」里重新打开「辅助功能」和「屏幕录制」，macOS 也可能再问一次桌面等文件夹的访问；反复弹出时见 [macOS 权限说明](MACOS-PERMISSIONS.md)。
+
+本包由 GitHub 云端从公开源码构建，用 Apple 开发者证书签名并经 Apple 公证；构建来源见包内 BUILD-INFO.json。
+
+### 0.4.29 预发布 · 2026-12-16
+
+- 「在等你」里 Claude 和 Codex 已结束的一轮多了「好，就这么做」和「继续」，一点即发，只发给这一轮；如果已经换到新的一轮，什么都不发并在这一行说明。「不…」和「停下…」会打开回复框并填好开头，补上原因才能发送。
+- 「在等你」和「去回答」打开的抽屉上方会显示 Agent 用 `shifu ask --you` 问你的问题：每个选项一个按钮（最多四个，太长的截断、悬停看全文）、「其他答复…」输入框和「打开」。一点只回答这个问题；如果已经答过或这一轮已经变了，什么都不发，这一行会说明，并且仍留在列表里。只有 Claude 和 Codex 的问题有按钮（Codex 见下面的已知问题），其他只显示问题和「打开」。
+- 一点即发的回答只会发给按下时指针下的那个对话：按下的那一刻或刚按下之前，「在等你」列表在指针下变了，这一下什么都不发，那一行会说明「列表刚刚变了，没有发送」，等列表停稳再点即可。用 Space、Enter 按焦点所在的按钮时，回答的是按下那一刻这个按钮所在的问题。「去回答」抽屉里用数字键或空格回答选择题后，抽屉会像按 Enter 回答时一样自动关上；在选择题的输入框里打字时打出的数字和空格不算。
+- 新建的任务默认关掉「自动汇报」，要时在团队栏上按任务打开；以前建的任务保持原来的设置。关着时，新对话加入任务不再提醒组长，组长也就不会主动给它派活；组长和组员开工时被告知的话也跟着这个开关走。
+- 用「回答」在抽屉里打开的对话，只有你在抽屉里答了之后（文字提问要按回车发出，审批按键或点选即可）抽屉才自动关上；打了草稿又删掉、点「回到最新」都不算回答；用抽屉上方的选项或「其他」、或「在等你」里的一键回复答了同一个等待，也算答过。正在「其他」里打字时有汇报送进来，抽屉、草稿和键盘都不动。以前组长用 `shifu tell` 发来的消息或别的对话的汇报送进它时，抽屉也会关上，画面跳回组长，键盘也跟着走。
+- 已知问题（#459）：Codex 对话用 `shifu ask --you` 提的问题，目前无法通过 Shifu 回答（`shifu reply` 和按钮都会当作已过期而拒绝）。请直接在 Codex 对话里输入答案。Claude 的问题不受影响。
+- 0.4.4 及之后的版本可以在 App 里直接更新到这一版。从 0.4.7 起签名相同，授权全部保留；从 0.4.4–0.4.6 更新过来时，Computer Use 助手要在「系统设置 → 隐私与安全性」里重新打开「辅助功能」和「屏幕录制」，macOS 也可能再问一次桌面等文件夹的访问；反复弹出时见 [macOS 权限说明](MACOS-PERMISSIONS.md)。
+
+本包由 GitHub 云端从公开源码构建，用 Apple 开发者证书签名并经 Apple 公证；构建来源见包内 BUILD-INFO.json。
+
+### 0.4.28 预发布 · 2026-12-16
+
+- Agent 可以用 `shifu ask --you --option 是 --option 否 <问题>` 记下一个问你的封闭问题，然后结束这一轮；`shifu status` 显示问题和选项。你用 `shifu reply <编号> <答复>` 回答 Claude 或 Codex，先到的答复生效，发送前检查当前等待；等待变了就取消；只有原问题还在等你回答时，才能重新回答。睡着的对话会先被叫醒。其他 Agent 请在原对话终端里回答。Shifu 对话里的 Agent 不能替你答，`shifu record` 会记录「问你」和「你回答」。Claude、Codex 和 Kimi 的开工提示会介绍这个用法。
+- 可以在侧栏「在等你」里直接给 Claude 和 Codex 的普通对话输入简短回复。问题或会话变化时会停止发送，重复提交同一条回复不会再发一次。权限请求和选项题仍需打开对话处理。
+- 点对话标签的 × 可以选择结束并移除对话，或只收起标签页让对话继续运行。结束前有 5 秒可以撤销。
+- 0.4.4 及之后的版本可以在 App 里直接更新到这一版。从 0.4.7 起签名相同，授权全部保留；从 0.4.4–0.4.6 更新过来时，Computer Use 助手要在「系统设置 → 隐私与安全性」里重新打开「辅助功能」和「屏幕录制」，macOS 也可能再问一次桌面等文件夹的访问；反复弹出时见 [macOS 权限说明](MACOS-PERMISSIONS.md)。
+
+本包由 GitHub 云端从公开源码构建，用 Apple 开发者证书签名并经 Apple 公证；构建来源见包内 BUILD-INFO.json。
+
+### 0.4.27 预发布 · 2026-12-15
+
+- 权限选「免确认（全权）」时，新开和恢复的 Codex 不再为 Shifu 的状态 hooks 弹「Hooks need review」（Shifu 换了位置或 hook 命令变了之后也不再问）：Shifu 只为这次对话告诉 Codex 这七个 hook 已信任，不写进 Codex 的配置。你自己的和项目里的 hooks 仍会让你检查；选「用 Agent 自己的设置」时一切照旧。
+- 首次引导的「项目」也列出 Claude Code 和 Codex 自己记录过的工作文件夹（如 ~/Desktop/Workspace 下的项目），按最近使用排序；只读这些记录里的路径和时间。桌面、文稿、下载里的照记录列出并标明「Claude Code 用过」，不去打开看，所以不会让 macOS 弹窗；点「查找桌面…」后才核对。
+- `shifu status` 给每个在等你的对话标上这次等待的种类（批准、提问工具、问了问题的回复、做完的回复）和一个编号：编号每次新等待都换，同一秒里的两次也不一样，对话名被重用也不会撞上旧的；`shifu status --json` 还带上所在任务最新的签字状态。这是「一键回答」决策队列的第一步，以后的按钮靠这个编号只回答还在屏幕上的那次等待。界面没有变化。
+- 0.4.4 及之后的版本可以在 App 里直接更新到这一版。从 0.4.7 起签名相同，授权全部保留；从 0.4.4–0.4.6 更新过来时，Computer Use 助手要在「系统设置 → 隐私与安全性」里重新打开「辅助功能」和「屏幕录制」，macOS 也可能再问一次桌面等文件夹的访问；反复弹出时见 [macOS 权限说明](MACOS-PERMISSIONS.md)。
+
+本包由 GitHub 云端从公开源码构建，用 Apple 开发者证书签名并经 Apple 公证；构建来源见包内 BUILD-INFO.json。
 
 ### 0.4.26 预发布 · 2026-12-14
 
