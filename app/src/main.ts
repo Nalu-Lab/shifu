@@ -6,6 +6,7 @@ import "@xterm/xterm/css/xterm.css";
 import "dockview/dist/styles/dockview.css";
 import "./style.css";
 import { showAppearancePopover } from "./appearance";
+import { sidebarSignoffs } from "./sidebarsignoffs";
 import { bindSidebarResize } from "./sidebarresize";
 import { checkForUpdates, startUpdateChecks, updateButton } from "./update";
 import { applyStoredTheme } from "./theme";
@@ -1238,11 +1239,9 @@ async function main() {
   await listen("tasks-changed", () => void syncTasks());
   // A change written between the first read and the listener being in place would wait for the next one.
   void syncTasks();
-  // Tasks awaiting the master's sign-off (read-only rows of Waiting for you): read again when a sign-off is recorded.
-  // One read at a time, so an older answer never lands after a newer one.
-  const syncSignoffs = coalescingSync(signoffsAwaiting, setAwaitingSignoffs, reportError);
-  await listen("signoffs-changed", () => void syncSignoffs());
-  void syncSignoffs();
+  const signoffs = sidebarSignoffs(signoffsAwaiting, setAwaitingSignoffs, reportError);
+  await listen("signoffs-changed", () => void signoffs.refresh());
+  void signoffs.refresh();
   await prepareLaunchDir(taskDir(file.current));
   // First open: the one-screen guide (docs/ONBOARDING.md, 第 3 阶段). A failed read shows nothing. Only the
   // user's own tasks count: having opened the 项目经理 or a bot does not make it a returning start (#313).
@@ -1338,7 +1337,7 @@ async function main() {
   // Shifu → Language is saved whatever is in front, even the remote controller (menuroute.ts); when the window needs a
   // restart to show it, the Appearance panel says so and offers the restart.
   const languageMenu = (payload: string) => handleLanguageMenu(payload, languageSet, () => {
-    if (!document.querySelector(".theme-pop")) showAppearancePopover(sidebar.newButton);
+    if (!document.querySelector(".theme-pop")) showAppearancePopover(sidebar.newButton, signoffs);
   }, reportError);
   await listen<string>("menu", ({ payload }) => routeMenu(payload, { app: languageMenu, remote: handleRemoteControlMenu, leaveRemote: leaveRemoteController, workspace: workspaceMenu }));
   function workspaceMenu(payload: string): void {
@@ -1363,7 +1362,7 @@ async function main() {
     else if (payload === "sidebar-font-smaller") stepSidebar(-1);
     else if (payload === "sidebar-font-default") stepSidebar(0);
     else if (payload === "search") focusSearch();
-    else if (payload === "appearance") showAppearancePopover(sidebar.newButton);
+    else if (payload === "appearance") showAppearancePopover(sidebar.newButton, signoffs);
     else if (payload === "check-update") checkForUpdates();
     // Help → Welcome Guide: the first-run guide again, at any time, over the Setup Checklist too (#313). One at a
     // time. The remote controller steps aside for it (menuroute.ts). A guide (or checklist) waiting behind "Back to
