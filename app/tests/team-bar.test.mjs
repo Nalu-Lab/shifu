@@ -43,7 +43,8 @@ async function start(browser, server, state) {
   await page.goto(server.resolvedUrls.local[0] + "team-bar-fixture");
   await page.evaluate(`(async () => {
     const state = ${JSON.stringify({ layouts: {}, resumeFails: false, ...state })};
-    if (state.showSignoffs) localStorage.setItem("shifu.showSignoffs", "1");
+    // Scenes that exercise the sign-off rows start opted in. The startup regression uses an empty profile.
+    if (state.signoffs && !state.freshProfile) localStorage.setItem("shifu.showSignoffs", "1");
     window.__state = state;
     window.__calls = {};
     const copy = (v) => JSON.parse(JSON.stringify(v));
@@ -1421,6 +1422,7 @@ const leaves = (name) => `(a) => a.name === "${name}" ? { ...a, status: "running
 
 scene("pending sign-offs stay hidden until enabled in Appearance without hiding replies or approvals", async (open) => {
   const sample = twoFinished({ turn_done: false, status: "needs_approval", wait_kind: "approval", lower: { turn_done: false, wait_kind: "turn_question" } });
+  sample.freshProfile = true;
   sample.signoffs = [{ task_id: "t-solo", task: "Fix the login bug", at: nowSecs() - 7200, by: "claude-s", checked: "Logged in" }];
   const page = await open(sample);
   const rows = page.locator(".signoff-row");
@@ -1631,7 +1633,6 @@ scene("Not now keeps a reply typed and not sent: the row is not snoozed until it
 
 scene("a task awaiting the master's sign-off is listed read-only: Open shows the task, signing is in one's own terminal", async (open) => {
   const sample = twoFinished();
-  sample.showSignoffs = true;
   sample.signoffs = [{ task_id: "t-solo", task: "Fix the login bug", at: nowSecs() - 7200, by: "claude-s", checked: "Logged in and out twice", commit: "abc1234" }];
   sample.file.current = "t-release";
   const page = await open(sample);
