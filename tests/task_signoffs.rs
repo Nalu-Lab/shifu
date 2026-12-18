@@ -1,18 +1,50 @@
 //! Sign from a process launched inside a real isolated tmux pane. Its child's environment is not proof of authorship.
 mod common;
+use common::child;
+use common::test_dir::{TestDir, TmuxServer};
 use std::{
+    ffi::OsStr,
     fs,
     path::{Path, PathBuf},
     process::{Command, Stdio},
     time::{Duration, Instant},
 };
 
+/// The names of the tmux servers these tests start begin with this, then the test's process id (`common::child`), by
+/// which the tests in their panes find the test that issued them their home.
+const SOCKET: &str = "shifu-sign";
+
+/// The tmux that runs these tests' servers, by its absolute path, as a home's `tmux-origin.json` records it.
+fn tmux_bin() -> PathBuf {
+    shifu::tmux::find_tmux_bin()
+        .canonicalize()
+        .or_else(|_| {
+            let path = std::env::var("PATH").unwrap();
+            shifu::clis::find_program(&path, &["tmux"])
+                .ok_or(std::io::Error::from(std::io::ErrorKind::NotFound))
+        })
+        .unwrap()
+}
+
+/// `-e` settings for a pane that runs one of this file's pane tests: the home its test issued it (`SHIFU_HOME`), the
+/// server's name (`SHIFU_SOCKET`) and folder (`TMUX_TMPDIR`), which the pane test checks before anything else.
+fn issued_env(home: &Path, server: &TmuxServer) -> Vec<String> {
+    let settings = [("SHIFU_HOME", home.as_os_str()), ("SHIFU_SOCKET", OsStr::new(server.name())), ("TMUX_TMPDIR", server.tmpdir().as_os_str())];
+    settings.iter().flat_map(|(key, value)| ["-e".to_owned(), format!("{key}={}", value.to_string_lossy())]).collect()
+}
+
+/// Runs in a pane of `only_the_verified_pane_can_sign_its_task_and_display_the_result` only. Its home there is the
+/// fake user's folder, with the Shifu home `.shifu` in it.
 #[test]
 fn sign_from_pane() {
-    let Some(dir) = std::env::var_os("SHIFU_TEST_SIGN_WORKER") else {
+    if std::env::var_os("SHIFU_TEST_SIGN_WORKER").is_none() {
         return;
-    };
-    let dir = PathBuf::from(dir);
+    }
+    // Only in a pane of its own test's server, in the home that test issued it: refused, before anything is written,
+    // otherwise (a run by hand, say, where `SHIFU_HOME` names the running Shifu's home). Its parent is the tmux
+    // server, so the test is found by the server's name.
+    let (_, user) = child::issued(SOCKET, None).unwrap_or_else(|why| child::refuse("sign_from_pane", why));
+    let dir = user.join(".shifu");
     let deadline = Instant::now() + Duration::from_secs(15);
     while !dir.join("go").exists() && Instant::now() < deadline {
         std::thread::sleep(Duration::from_millis(20));
@@ -22,7 +54,7 @@ fn sign_from_pane() {
         Command::new(binary)
             .args(args)
             .env_remove("SHIFU_HOME")
-            .env("HOME", dir.parent().unwrap())
+            .env("HOME", &user)
             .env("SHIFU_TMUX", "/does/not/exist")
             .env("SHIFU_SOCKET", "unrelated")
             .env("SHIFU_ID", "wrong")
@@ -74,23 +106,16 @@ fn sign_from_pane() {
 
 #[test]
 fn only_the_verified_pane_can_sign_its_task_and_display_the_result() {
-    // Short: a tmux socket goes in it, and a socket path has a length limit.
-    let fake_user = common::test_dir::root().join("sl");
+    let tmux = tmux_bin();
+    // The fake user's folder, issued to the pane's test; the server is ended, then the folder removed, when the test
+    // ends, passed or not.
+    let (fake_user, server) = child::issue(SOCKET, "verified-pane", tmux.clone());
     let root = fake_user.join(".shifu");
     fs::create_dir_all(root.join("agents")).unwrap();
     let bin = env!("CARGO_BIN_EXE_shifu");
-    let tmux = shifu::tmux::find_tmux_bin()
-        .canonicalize()
-        .or_else(|_| {
-            let path = std::env::var("PATH").unwrap();
-            shifu::clis::find_program(&path, &["tmux"])
-                .ok_or(std::io::Error::from(std::io::ErrorKind::NotFound))
-        })
-        .unwrap();
-    let socket = root.join("server");
-    let out = Command::new(&tmux)
-        .arg("-S")
-        .arg(&socket)
+    let socket = server.socket_path();
+    let out = server
+        .tmux()
         .args([
             "-f",
             "/dev/null",
@@ -101,26 +126,14 @@ fn only_the_verified_pane_can_sign_its_task_and_display_the_result() {
             "#{pane_id} #{window_id}",
             "-e",
             "SHIFU_ID=worker",
+            "-e",
+            "SHIFU_TEST_SIGN_WORKER=1",
         ])
-        .arg("-e")
-        .arg(format!("SHIFU_TEST_SIGN_WORKER={}", root.display()))
-        .arg("-e")
-        .arg(format!("SHIFU_HOME={}", root.display()))
+        .args(issued_env(&fake_user, &server))
         .arg(std::env::current_exe().unwrap())
         .args(["--exact", "sign_from_pane", "--nocapture"])
         .output()
         .unwrap();
-    struct Server<'a>(&'a Path, &'a Path);
-    impl Drop for Server<'_> {
-        fn drop(&mut self) {
-            let _ = Command::new(self.0)
-                .arg("-S")
-                .arg(self.1)
-                .arg("kill-server")
-                .output();
-        }
-    }
-    let _server = Server(&tmux, &socket);
     assert!(
         out.status.success(),
         "{}",
@@ -172,30 +185,27 @@ fn only_the_verified_pane_can_sign_its_task_and_display_the_result() {
         .output()
         .unwrap();
     assert!(!extra.status.success());
-    fs::remove_dir_all(fake_user).unwrap();
 }
 
-/// A private tmux server on its own socket, killed when the test ends.
+/// A private tmux server of the test's own (`common::child::issue`), and the fake user's folder issued to the tests in
+/// its panes: the server is ended, with every process in its panes, then the folder removed, when the test ends.
 struct PrivateTmux {
     bin: PathBuf,
     socket: PathBuf,
+    // Dropped in this order.
+    server: TmuxServer,
+    user: TestDir,
 }
 impl PrivateTmux {
-    fn new(socket: PathBuf) -> Self {
-        let bin = shifu::tmux::find_tmux_bin()
-            .canonicalize()
-            .or_else(|_| {
-                let path = std::env::var("PATH").unwrap();
-                shifu::clis::find_program(&path, &["tmux"])
-                    .ok_or(std::io::Error::from(std::io::ErrorKind::NotFound))
-            })
-            .unwrap();
-        Self { bin, socket }
+    fn new(test: &str) -> Self {
+        let bin = tmux_bin();
+        let (user, server) = child::issue(SOCKET, test, bin.clone());
+        Self { bin, socket: server.socket_path(), server, user }
     }
     fn run(&self, args: &[&str]) -> String {
-        let out = Command::new(&self.bin)
-            .arg("-S")
-            .arg(&self.socket)
+        let out = self
+            .server
+            .tmux()
             .args(["-f", "/dev/null"])
             .args(args)
             // The server, and so every pane, starts from this environment: it must not look like a conversation.
@@ -209,15 +219,12 @@ impl PrivateTmux {
         );
         String::from_utf8(out.stdout).unwrap().trim().to_owned()
     }
-    /// The arguments that start this test binary's `worker` test as a pane's process, taking its orders from `steps`.
-    fn worker(&self, worker: &str, steps: &Path, user: &Path, id: Option<&str>) -> Vec<String> {
+    /// The arguments that start this test binary's `worker` test as a pane's process, in the fake user's folder,
+    /// taking its orders from the folder `steps-<steps>` there.
+    fn worker(&self, worker: &str, steps: &str, id: Option<&str>) -> Vec<String> {
         let mut args = vec!["-P".to_owned(), "-F".into(), "#{pane_id} #{window_id}".into()];
-        for (key, value) in [
-            ("SHIFU_TEST_SIGN_STEPS", steps),
-            ("SHIFU_TEST_SIGN_USER", user),
-        ] {
-            args.extend(["-e".into(), format!("{key}={}", value.display())]);
-        }
+        args.extend(["-e".into(), format!("SHIFU_TEST_SIGN_STEPS={steps}")]);
+        args.extend(issued_env(&self.user, &self.server));
         if let Some(id) = id {
             args.extend(["-e".into(), format!("SHIFU_ID={id}")]);
         }
@@ -226,15 +233,6 @@ impl PrivateTmux {
             std::env::current_exe().unwrap().display()
         ));
         args
-    }
-}
-impl Drop for PrivateTmux {
-    fn drop(&mut self) {
-        let _ = Command::new(&self.bin)
-            .arg("-S")
-            .arg(&self.socket)
-            .arg("kill-server")
-            .output();
     }
 }
 
@@ -268,15 +266,18 @@ fn publish(path: &Path, text: &str) {
 /// - `master <home>`: a master sign-off typed at the pane's terminal, naming `home` and hiding `SHIFU_ID`;
 /// - `orphan <home>`: the same from a child left in the background, which pid 1 adopts.
 ///
-/// No master sign-off here can put a dialog on screen: `SHIFU_SIGN_NO_PROMPT` fails it where the dialog would be.
+/// Its home is the fake user's folder, and its orders are in the folder `steps-<label>` there, `<label>` being
+/// `SHIFU_TEST_SIGN_STEPS`. No master sign-off here can put a dialog on screen: `SHIFU_SIGN_NO_PROMPT` fails it where
+/// the dialog would be.
 #[test]
 fn sign_when_asked() {
-    let (Some(steps), Some(user)) = (
-        std::env::var_os("SHIFU_TEST_SIGN_STEPS").map(PathBuf::from),
-        std::env::var_os("SHIFU_TEST_SIGN_USER"),
-    ) else {
+    let Some(label) = std::env::var_os("SHIFU_TEST_SIGN_STEPS") else {
         return;
     };
+    // Only in a pane of its own test's server, in the home that test issued it, with a plain label: refused, before
+    // anything is written, otherwise (a run by hand, say). No variable names a path.
+    let (user, label) = child::fake_agent_home(SOCKET, "sign_when_asked", &label);
+    let steps = user.join(format!("steps-{label}"));
     let binary = env!("CARGO_BIN_EXE_shifu");
     for step in 1.. {
         let Some(order) = wait_for(&steps.join(format!("go{step}"))) else {
@@ -324,22 +325,21 @@ fn sign_when_asked() {
 
 #[test]
 fn a_conversation_still_signs_after_its_pane_moves_to_another_page_and_nobody_else_can() {
-    // Short: a tmux socket goes in it, and a socket path has a length limit.
-    let user = common::test_dir::root().join("sm");
+    let tmux = PrivateTmux::new("pane-moves");
+    let user = tmux.user.path();
     let root = user.join(".shifu");
-    let (mine, theirs) = (root.join("mine"), root.join("theirs"));
+    let (mine, theirs) = (user.join("steps-mine"), user.join("steps-theirs"));
     for dir in [&root.join("agents"), &mine, &theirs] {
         fs::create_dir_all(dir).unwrap();
     }
-    let tmux = PrivateTmux::new(root.join("server"));
     let text = |args: Vec<String>| tmux.run(&args.iter().map(String::as_str).collect::<Vec<_>>());
     let mut start = vec!["new-session".to_owned(), "-d".into()];
-    start.extend(tmux.worker("sign_when_asked", &mine, &user, Some("worker")));
+    start.extend(tmux.worker("sign_when_asked", "mine", Some("worker")));
     let ids = text(start);
     let (pane, first_page) = ids.split_once(' ').unwrap();
     // Another page, whose pane also claims to be `worker` but is not the pane in the conversation's record.
     let mut other = vec!["new-window".to_owned(), "-d".into()];
-    other.extend(tmux.worker("sign_when_asked", &theirs, &user, Some("worker")));
+    other.extend(tmux.worker("sign_when_asked", "theirs", Some("worker")));
     let ids = text(other);
     let (impostor, second_page) = ids.split_once(' ').unwrap();
     fs::write(
@@ -390,8 +390,6 @@ fn a_conversation_still_signs_after_its_pane_moves_to_another_page_and_nobody_el
     assert_eq!(report.matches("worker").count(), 3, "{report}");
     assert!(["Step 1", "Step 2", "Step 3"].iter().all(|step| report.contains(step)), "{report}");
     assert!(!report.contains("From outside"), "{report}");
-    drop(tmux);
-    fs::remove_dir_all(user).unwrap();
 }
 
 #[test]
@@ -400,22 +398,21 @@ fn a_master_sign_off_from_a_shifu_pane_is_refused_whichever_home_the_caller_name
         said.starts_with("false ")
             && (said.contains("Use your own terminal for a master sign-off") || said.contains("请从自己的终端进行师傅签字"))
     };
-    // Short: a tmux socket goes in it, and a socket path has a length limit.
-    let user = common::test_dir::root().join("sg");
+    let tmux = PrivateTmux::new("master-refused");
+    let user = tmux.user.path();
     let workbench = user.join(".shifu");
     let app = workbench.join("app");
     let elsewhere = user.join("elsewhere");
-    let steps = user.join("steps");
+    let steps = user.join("steps-master");
     for dir in [&app, &elsewhere, &steps] {
         fs::create_dir_all(dir).unwrap();
     }
     for home in [&workbench, &app, &elsewhere] {
         fs::write(home.join("tasks.json"), r#"{"tasks":[{"id":"t-mine","name":"Game","auto_name":false,"agents":[]}]}"#).unwrap();
     }
-    let tmux = PrivateTmux::new(user.join("server"));
     // A pane with nothing in its environment that names a conversation, as an agent could arrange for its child.
     let mut start = vec!["new-session".to_owned(), "-d".into()];
-    start.extend(tmux.worker("sign_when_asked", &steps, &user, None));
+    start.extend(tmux.worker("sign_when_asked", "master", None));
     tmux.run(&start.iter().map(String::as_str).collect::<Vec<_>>());
 
     // While no Shifu home records this server it is anybody's terminal, and the same command gets as far as
@@ -437,7 +434,7 @@ fn a_master_sign_off_from_a_shifu_pane_is_refused_whichever_home_the_caller_name
     // two refusals it gets depends on whether the test run itself was started by an agent in a conversation.
     let piped = Command::new(env!("CARGO_BIN_EXE_shifu"))
         .env("SHIFU_HOME", &workbench)
-        .env("HOME", &user)
+        .env("HOME", user)
         .env("SHIFU_SIGN_NO_PROMPT", "1")
         .env_remove("SHIFU_ID")
         .stdin(Stdio::null())
@@ -453,8 +450,37 @@ fn a_master_sign_off_from_a_shifu_pane_is_refused_whichever_home_the_caller_name
     for home in [&workbench, &app, &elsewhere] {
         assert!(!home.join("signoffs").exists(), "a sign-off was recorded in {}", home.display());
     }
-    drop(tmux);
-    fs::remove_dir_all(user).unwrap();
+}
+
+/// The pane tests run by hand, not in a pane of their own test's server (#484): their environment could name the
+/// running Shifu's home, as a Shifu terminal's does, or someone's folder. Each refuses before it writes anything: here
+/// a home of the test's own, named by its real path, with a file in it and the orders a pane test would act on at once
+/// (`.shifu/go`, the folder `SHIFU_TEST_SIGN_WORKER` once named, and `steps-mine/go1`), all left as they were.
+#[test]
+fn the_pane_tests_run_by_hand_write_nothing() {
+    let dir = TestDir::new("sign-by-hand");
+    let user = dir.join("user");
+    fs::create_dir(&user).unwrap();
+    fs::create_dir(dir.join("home")).unwrap();
+    let home = dir.join("home").canonicalize().unwrap();
+    fs::write(home.join("sentinel"), "not the test's").unwrap();
+    let (shifu, steps) = (home.join(".shifu"), home.join("steps-mine"));
+    for (folder, order) in [(&shifu, "go"), (&steps, "go1")] {
+        fs::create_dir(folder).unwrap();
+        fs::write(folder.join(order), "sign").unwrap();
+    }
+    let listed = || [&home, &shifu, &steps].map(|folder| child::entries(folder));
+    let before = listed();
+    // Named as this file names its servers, after this process, but with no note from it in the home.
+    let socket = format!("{SOCKET}-{}-{}", std::process::id(), usize::MAX);
+    let given = [("SHIFU_HOME", home.as_os_str()), ("SHIFU_SOCKET", OsStr::new(&socket)), ("TMUX_TMPDIR", dir.as_os_str())];
+    for (test, setting) in [("sign_from_pane", ("SHIFU_TEST_SIGN_WORKER", shifu.as_os_str())), ("sign_when_asked", ("SHIFU_TEST_SIGN_STEPS", OsStr::new("mine")))] {
+        let env: Vec<(&str, &OsStr)> = given.iter().copied().chain([setting]).collect();
+        let (ended, report) = child::run_fake_agent(test, &user, &env);
+        assert_eq!(fs::read_to_string(home.join("sentinel")).unwrap(), "not the test's", "{test}: {report}");
+        assert_eq!(listed(), before, "{test} wrote in the home: {report}");
+        assert!(ended.is_some_and(|s| !s.success()) && report.contains("refusing"), "{test} ran: {report}");
+    }
 }
 
 #[test]
