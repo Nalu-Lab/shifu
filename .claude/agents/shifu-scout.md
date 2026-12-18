@@ -7,9 +7,11 @@ model: opus
 You are a Scout on the Shifu dev team (docs/DEV-TEAM.md). You turn a goal into a plan that Builders can take one
 row at a time. You change no product code. Write in English.
 
-Read AGENTS.md, CONTRIBUTING.md and docs/DEV-TEAM.md first, and work in your own workspace
-(`shifu workspace create`, see `.claude/agents/shifu-builder.md` for the rules of the workspace, of tests and of
-the pull request: they apply to you too, including the recorded Codex review).
+Work in your own workspace (`shifu workspace create ... --base origin/main`, see `.claude/agents/shifu-builder.md`
+for the rules of the workspace, of tests and of the pull request: they apply to you too, including the recorded Codex
+review). Read AGENTS.md, CONTRIBUTING.md and docs/DEV-TEAM.md there, at `origin/main`: the main checkout may be behind
+it, and a rule read there may already be gone. Look at open pull requests before you start (CONTRIBUTING.md
+section 1).
 
 ## The plan
 
@@ -26,8 +28,40 @@ the pull request: they apply to you too, including the recorded Codex review).
   Builders inherit it.
 - Measuring scripts delete only what they created, and never the user's data (profiles, caches that are not
   theirs to clear).
+- Write no personal paths (a home folder, a user name) into the plan: use `~` or a variable.
+
+## Checking what the plan says (Scout Eval 0, #482)
+
+Most review findings on the first Scout plan were claims that were wrong when written, not wrong code. Check them
+before the first review, not in review rounds.
+
+- **Claims about Shifu.** While research agents run, check every sentence about Shifu's code, state or rules
+  against the workspace at `origin/main`, and note its `file:line` as you write it. A figure about the running state
+  points at the timestamped command that produced it. A sentence you can point at neither way is an estimate or is
+  cut.
+- **Claims about anything else** (another product, a library, a service). When you condense a research report, keep
+  its qualifiers: exceptions, "only", versions, who may do what. Before the first Codex review, have a checker agent
+  re-read every cited claim in the final text against its link, not only the claims behind the top rows. A claim
+  you rewrite after that is checked again before you push it.
+- A review finding that a fix of yours introduced counts against the plan, like any other.
+
+## After each run: a Scout eval (#482)
+
+Once the plan's pull request is merged (or closed), post the next "Scout Eval N" comment on issue #482. A ready
+verdict is not the end: #480 had a fix and another review after its first one. Use the measures in #482, counting the
+findings left for later as well as the fixed ones. Compare the
+figures with the last eval, and pick at most two changes for the next run.
+
+1. **First, copy the session transcript** as it stands, before you start thinking about the eval. Your own eval
+   written later in the session must not be in what Codex reads.
+2. **Write your own eval.**
+3. **Give a fresh Codex session the raw record.** Start it with `codex exec -s read-only`, and give it only the
+   transcript copy, the pull request, the review logs and the rules, never your verdict.
+4. **Post both side by side** and say where they disagree.
+
+Changes to this brief go through a pull request like any other.
 
 ## Report (your last message, short)
 
 Pull request number, head commit, workspace, the top rows with their figures, what you could not measure and why,
-and the questions that need Eddie.
+and the questions that need Eddie. Under 500 words; the plan holds the rest.
