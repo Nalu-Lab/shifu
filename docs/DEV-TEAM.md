@@ -25,8 +25,8 @@ agent can be given the same file to read.
    merged like any other pull request.
 3. One Builder per change, each in its own workspace (`shifu workspace create`). At most three or four agents run at
    once.
-4. The Builder runs `codex review --base origin/main`, records the findings and what it did about each in the
-   description, and marks the pull request ready.
+4. The Builder runs `codex review --base origin/main` once, while its full suites run, records the findings and
+   what it did about each in the description, and marks the pull request ready.
 5. The Reviewer reads that head commit and posts a verdict. The preferred Reviewer is a model the Builder is not:
    `scripts/dev/review-pr.sh <pr> <worktree>` runs a fresh Codex session. Findings go back to the same Builder; a new
    head needs a new verdict.
@@ -124,6 +124,22 @@ kept here.
     Eddie once, then.
   - A pull request description never contains "close", "fix" or "resolve" followed by an issue number unless it
     means it: GitHub closes the issue even when the sentence says it does not.
+- **Eval 3 (December 18, 2026): fewer hours from issue to merge.** Eddie: "really need to improve efficiency".
+  #478 took 4 h 15 min and ten independent reviews, #496 3 h 49 min and four; each round was a fix, the full local
+  suites, a fresh review and a 12–15 minute CI browser job, one after another. #496's first design held and replayed
+  every mouse gesture; the one that passed changes only a plain click. The 0.4.32 package check took 83 minutes,
+  about half of it rebuilding 0.4.31 to compare. Changes:
+  - Smallest design first. For a change to mouse, keyboard or timing handling, or to cleanup of files and processes,
+    the brief says that only the case the issue names changes and every other path stays on main's code; the Builder
+    puts that design in three lines in the draft's description before writing the code, and the Lead checks it.
+  - The cut comes at the first blocking review, not the second, when its finding is a new case of a mechanism the
+    pull request itself added: the Builder removes the mechanism or narrows it to the issue's case, instead of
+    patching the case.
+  - A Builder runs `codex review` once (Eval 2 allowed two), at the same time as its full suites. After an
+    independent review, a fix round reruns the unit suites and the scene files the fix touches; CI runs the full
+    browser list.
+  - The package check measures the last release from its published zip and never builds it.
+  - CI runs the desktop browser scenes in parallel jobs (#501).
 
 ## What every role keeps to
 
