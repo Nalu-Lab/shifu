@@ -1,4 +1,4 @@
-import { createDockview, getGridLocation, themeDark } from "dockview";
+import { createDockview, themeDark } from "dockview";
 import type {
   DockviewApi,
   AddPanelOptions,
@@ -181,13 +181,11 @@ class EmptyState implements IWatermarkRenderer {
 const MIN_BESIDE_WIDTH = 420;
 const MIN_BESIDE_HEIGHT = 240;
 
-/** A group `openFile` makes beside a conversation for previews has an id that says so, and names the group whose
- *  room it took: `preview-<n>:<that group's id>`. Dockview saves group ids with the layout and gives them back when
- *  a task is switched to or the app starts, so the layout itself tells which groups are preview groups and where
- *  their room came from, and nothing is forgotten on the way (#488). */
+/** A group `openFile` makes beside a conversation for previews has an id that says so. Dockview saves group ids
+ *  with the layout and gives them back when a task is switched to or the app starts, so the layout itself tells
+ *  which groups are preview groups, and a preview opened after a switch or a restart still joins one (#488). */
 const PREVIEW_GROUP = "preview-";
 const isPreviewGroup = (group: { id: string }) => group.id.startsWith(PREVIEW_GROUP);
-const sourceOf = (group: { id: string }) => group.id.slice(group.id.indexOf(":") + 1);
 
 /** Where a preview opened from the conversation in `group` goes: right while both halves stay wide enough, else
  *  below while both stay tall enough, else nowhere (a tab in its group). */
@@ -231,10 +229,9 @@ export class Workspace {
       this.open(name, { group: e.group, direction: POSITION_TO_DIRECTION[e.position], index: e.index });
     });
     this.api.onDidActivePanelChange((e) => hooks.activeChanged(e.panel && !isFilePanel(e.panel.id) ? e.panel.id : null));
-    // The sizes and places before a change, for a preview group's room to go back where it came from (`openFile`).
+    // The sizes before a change, for a preview group's room to go back where it came from (`openFile`).
     this.api.onDidLayoutChange(() => {
       this.sizes = new Map(this.api.groups.map((g) => [g.id, { width: g.width, height: g.height }]));
-      this.besides = this.previewNeighbours();
     });
     this.api.onDidRemoveGroup((group) => this.previewGroupGone(group));
     // Told from the user's own click or key, not from the panel becoming active: that also happens when a layout
@@ -567,42 +564,16 @@ export class Workspace {
     else add(reuse ?? fromGroup ?? this.api.activeGroup);
   }
 
+  /** Preview groups made by `openFile` since this dock was last cleared, and the conversation group each took its
+   *  room from, for that room to go back when the preview group closes. */
+  private readonly previewGroups = new Map<string, string>();
   /** Every group's size at the last layout change: what the groups had before one was removed. */
   private sizes = new Map<string, { width: number; height: number }>();
-  /** At the last layout change, each preview group, the group its room goes back to, and along which side
-   *  (`previewNeighbours`). */
-  private besides = new Map<string, { to: string; side: "width" | "height" }>();
 
-  /** A preview group that holds previews only (a conversation dragged into one makes it an ordinary group). */
+  /** A preview group that holds previews only (a conversation dragged into one makes it an ordinary group). Found
+   *  by its id, so one a task switch or a restart brought back from the saved layout counts too (#488). */
   private previewGroup(): DockviewGroupPanel | undefined {
     return this.api.groups.find((g) => isPreviewGroup(g) && g.panels.length > 0 && g.panels.every((p) => isFilePanel(p.id)));
-  }
-
-  /** Each preview group and where its room goes back to: the group it was made beside (its id says which) while
-   *  that is still in the same row or column, else the group just before it there, else the one just after; none
-   *  when that place holds a split of its own. Read from the groups' places in the grid, so it holds for a layout
-   *  that was saved and restored too. */
-  private previewNeighbours(): Map<string, { to: string; side: "width" | "height" }> {
-    const pairs = new Map<string, { to: string; side: "width" | "height" }>();
-    if (!this.api.groups.some(isPreviewGroup)) return pairs;
-    // getGridLocation throws for an element outside the grid, and the layout's save listens to the same event: a
-    // group that is not in the grid (none is, today) is left out instead.
-    const placed = this.api.groups.flatMap((g) => (g.element.parentElement ? [{ g, place: getGridLocation(g.element) }] : []));
-    for (const { g, place } of placed) {
-      if (!isPreviewGroup(g)) continue;
-      const depth = place.length;
-      const parent = place.slice(0, -1).join();
-      // The groups in its row or column: the same split holds them.
-      const row = placed.filter((o) => o.g !== g && o.place.length === depth && o.place.slice(0, -1).join() === parent);
-      const at = (j: number) => row.find((o) => o.place[depth - 1] === j)?.g;
-      const i = place[depth - 1];
-      const to = row.find((o) => o.g.id === sourceOf(g))?.g ?? at(i - 1) ?? at(i + 1);
-      if (!to) continue;
-      // Side by side in a row, one above the other in a column: sizes alone cannot tell when both are equal.
-      const across = Math.round(to.element.getBoundingClientRect().left) !== Math.round(g.element.getBoundingClientRect().left);
-      pairs.set(g.id, { to: to.id, side: across ? "width" : "height" });
-    }
-    return pairs;
   }
 
   /** Makes a preview group beside `from` on side `split`, has `fill` put the preview in it, then gives every group
@@ -612,10 +583,10 @@ export class Workspace {
     const own = before.get(from.id)!;
     // A new id: not one a group has now, nor one a closed tab would reopen into (`reopenOne`).
     let n = 1;
-    const id = () => `${PREVIEW_GROUP}${n}:${from.id}`;
-    while (this.api.getGroup(id()) || this.closed.some((tab) => tab.groupId === id())) n++;
-    const made = this.api.addGroup({ id: id(), referenceGroup: from, direction: split });
+    while (this.api.getGroup(PREVIEW_GROUP + n) || this.closed.some((tab) => tab.groupId === PREVIEW_GROUP + n)) n++;
+    const made = this.api.addGroup({ id: PREVIEW_GROUP + n, referenceGroup: from, direction: split });
     fill(made);
+    this.previewGroups.set(made.id, from.id);
     const half = split === "right" ? { width: Math.floor(own.width / 2) } : { height: Math.floor(own.height / 2) };
     const want = new Map(before);
     want.set(from.id, split === "right" ? { ...own, width: own.width - half.width! } : { ...own, height: own.height - half.height! });
@@ -633,16 +604,18 @@ export class Workspace {
     }
   }
 
-  /** A preview group made by `openFile` closed: its room goes back to the conversation it came from
-   *  (`previewNeighbours`), and the other groups keep the sizes they had. */
+  /** A preview group made by `openFile` closed: its room goes back to the conversation it came from, and the other
+   *  groups keep the sizes they had. */
   private previewGroupGone(group: DockviewGroupPanel): void {
-    const beside = isPreviewGroup(group) ? this.besides.get(group.id) : undefined;
-    if (!beside) return;
+    const from = this.previewGroups.get(group.id);
+    if (from === undefined) return;
+    this.previewGroups.delete(group.id);
     const gone = this.sizes.get(group.id);
-    const own = this.sizes.get(beside.to);
-    if (!gone || !own || !this.api.getGroup(beside.to)) return;
+    const own = this.sizes.get(from);
+    if (!gone || !own || !this.api.getGroup(from)) return;
     const want = new Map([...this.sizes].filter(([id]) => id !== group.id && this.api.getGroup(id)));
-    want.set(beside.to, beside.side === "width" ? { ...own, width: own.width + gone.width } : { ...own, height: own.height + gone.height });
+    // Beside it (same height) it gets the width back; below it (same width), the height.
+    want.set(from, gone.height === own.height ? { ...own, width: own.width + gone.width } : { ...own, height: own.height + gone.height });
     this.resizeTo(want);
   }
 

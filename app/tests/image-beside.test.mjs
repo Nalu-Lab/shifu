@@ -74,7 +74,6 @@ function scene(name, width, height, body) {
           .map(({ g }) => ({ ids: g.panels.map((p) => p.id), width: Math.round(g.width), height: Math.round(g.height) }));
         window.widthOf = (id) => Math.round(ws.api.getPanel(id).group.width);
         window.setWidth = (id, width) => ws.api.getPanel(id).group.api.setSize({ width });
-        window.setHeight = (id, height) => ws.api.getPanel(id).group.api.setSize({ height });
         window.openFrom = (name, path) => openFile(path, undefined, ws.api.getPanel(name).group);
         window.closeFile = (path) => ws.api.removePanel(ws.api.getPanel("file:" + path));
         window.settle = () => new Promise((resolve) => setTimeout(resolve, 50));
@@ -186,56 +185,6 @@ scene("after a restart, a preview joins the preview group the saved layout broug
   ]);
 });
 
-scene("after a task switch, closing the preview gives its room back to the conversation only", 1400, 600, async (page) => {
-  await page.evaluate(() => window.showTask("t1", ["a", "b"]));
-  await page.evaluate(() => window.setup(["a", "b"]));
-  await page.evaluate(() => window.setWidth("a", 1000));
-  await page.evaluate(() => window.openFrom("a", "/tmp/shot.png"));
-  expect((await sizes(page)).map((g) => g.ids)).toEqual([["a"], ["file:/tmp/shot.png"], ["b"]]);
-  await page.evaluate(async () => { await window.showTask("t2", []); await window.showTask("t1", ["a", "b"]); });
-  expect((await sizes(page)).map((g) => g.ids)).toEqual([["a"], ["file:/tmp/shot.png"], ["b"]]);
-  await page.evaluate(() => window.closeFile("/tmp/shot.png"));
-  const after = await sizes(page);
-  expect(after.map((g) => g.ids)).toEqual([["a"], ["b"]]);
-  expect(near(after[0].width, 1000) && near(after[1].width, 400), JSON.stringify(after)).toBe(true);
-});
-
-scene("after a task switch, a preview below a conversation gives back its height, not its width", 760, 1200, async (page) => {
-  await page.evaluate(() => window.agents(["a", "b"]));
-  await page.evaluate(() => window.showTask("t1", ["a", "b"]));
-  await page.evaluate(() => window.ws.open("b", { group: window.ws.api.getPanel("a").group, direction: "below" }));
-  await page.evaluate(() => window.setHeight("a", 700));
-  // Too narrow to split across: the preview goes below, and the two halves are as wide and as tall as each other.
-  await page.evaluate(() => window.openFrom("b", "/tmp/shot.png"));
-  const below = await sizes(page);
-  expect(below).toEqual([
-    { ids: ["a"], width: 760, height: 700 },
-    { ids: ["b"], width: 760, height: 250 },
-    { ids: ["file:/tmp/shot.png"], width: 760, height: 250 },
-  ]);
-  await page.evaluate(async () => { await window.showTask("t2", []); await window.showTask("t1", ["a", "b"]); });
-  expect(await sizes(page)).toEqual(below);
-  await page.evaluate(() => window.closeFile("/tmp/shot.png"));
-  expect(await sizes(page)).toEqual([{ ids: ["a"], width: 760, height: 700 }, { ids: ["b"], width: 760, height: 500 }]);
-});
-
-scene("a preview's room goes back to the conversation it came from, also with another pane between them", 1600, 600, async (page) => {
-  await page.evaluate(() => window.agents(["a", "b"]));
-  await page.evaluate(() => window.showTask("t1", ["a"]));
-  await page.evaluate(() => window.openFrom("a", "/tmp/shot.png"));
-  // Another conversation opens to the right of the first, between it and the preview.
-  await page.evaluate(() => window.ws.open("b", { group: window.ws.api.getPanel("a").group, direction: "right" }));
-  const three = await sizes(page);
-  expect(three.map((g) => g.ids)).toEqual([["a"], ["b"], ["file:/tmp/shot.png"]]);
-  await page.evaluate(async () => { await window.showTask("t2", []); await window.showTask("t1", ["a"]); });
-  expect(await sizes(page)).toEqual(three);
-  await page.evaluate(() => window.closeFile("/tmp/shot.png"));
-  const after = await sizes(page);
-  expect(after.map((g) => g.ids)).toEqual([["a"], ["b"]]);
-  const [a, b, shot] = three.map((g) => g.width);
-  expect(near(after[0].width, a + shot) && near(after[1].width, b), JSON.stringify({ three, after })).toBe(true);
-});
-
 scene("a tab reopened with Undo does not land in a later preview group", 1600, 600, async (page) => {
   await page.evaluate(() => { window.agents(["a", "b"]); window.tasks([["t1", ["a", "b"]]], "t1"); });
   await page.evaluate(() => window.showTask("t1", ["a"]));
@@ -244,8 +193,8 @@ scene("a tab reopened with Undo does not land in a later preview group", 1600, 6
   await page.evaluate(() => window.ws.open("b", { group: window.ws.api.getPanel("file:/tmp/notes.md").group, direction: "within" }));
   await page.evaluate(() => { window.ws.closeTab("file:/tmp/notes.md"); window.ws.closeTab("b"); });
   expect((await sizes(page)).map((g) => g.ids)).toEqual([["a"]]);
-  // A new preview group, then Undo with the conversation in front: the tab comes back there, where its group was
-  // not, and the next preview joins the preview group.
+  // A new preview group, then Undo with the conversation in front. Its own group is gone, so the tab comes back
+  // beside the conversation, not in the new preview group, and the next preview still joins that one.
   await page.evaluate(() => window.openFrom("a", "/tmp/plan.md"));
   await page.evaluate(() => window.ws.open("a"));
   await page.evaluate(() => window.ws.reopenClosed());
