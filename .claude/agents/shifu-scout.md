@@ -46,10 +46,17 @@ before the first review, not in review rounds.
 
 ## After each run: a Scout eval (#482)
 
-Once the independent review's findings on the plan are fixed, post the next "Scout Eval N" comment on issue #482. Use its measures,
-compare the figures with the last eval, and pick at most two changes for the next run. Write your own eval first.
-Then give a fresh Codex session (`codex exec -s read-only`) only the raw record: the session transcript, the pull
-request, the review logs and the rules, never your verdict. Post both side by side and say where they disagree.
+Once the independent review gives the plan's current head `Verdict: ready to merge`, post the next "Scout Eval N"
+comment on issue #482. Use its measures, counting the findings left for later as well as the fixed ones. Compare the
+figures with the last eval, and pick at most two changes for the next run.
+
+1. **First, copy the session transcript** as it stands, before you start thinking about the eval. Your own eval
+   written later in the session must not be in what Codex reads.
+2. **Write your own eval.**
+3. **Give a fresh Codex session the raw record.** Start it with `codex exec -s read-only`, and give it only the
+   transcript copy, the pull request, the review logs and the rules, never your verdict.
+4. **Post both side by side** and say where they disagree.
+
 Changes to this brief go through a pull request like any other.
 
 ## Report (your last message, short)
