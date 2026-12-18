@@ -775,7 +775,15 @@ struct Options {
     verdict: Verdict,
     checked: String,
 }
-fn parse(args: &[String]) -> Res<Options> {
+
+/// What-was-checked that is only a word someone types to see how the command is used: `shifu sign help` once
+/// recorded a sign-off whose whole text was "help" (#442), and the history only appends.
+fn asks_for_usage(checked: &str) -> bool {
+    matches!(checked.trim().to_ascii_lowercase().as_str(), "help" | "usage")
+}
+
+/// The options of `shifu sign`, or `None` when the words ask for its usage instead of naming what was checked.
+fn parse(args: &[String]) -> Res<Option<Options>> {
     let mut opt = Options {
         task: None,
         commit: None,
@@ -812,14 +820,20 @@ fn parse(args: &[String]) -> Res<Options> {
         .map(String::as_str)
         .collect::<Vec<_>>()
         .join(" ");
+    if asks_for_usage(&opt.checked) {
+        return Ok(None);
+    }
     if !visible(&opt.checked, 2048) || (opt.master && opt.task.is_none()) {
         return Err(usage().into());
     }
-    Ok(opt)
+    Ok(Some(opt))
 }
 
 pub fn cmd_sign(args: &[String]) -> Res<()> {
-    let opt = parse(args)?;
+    // Asked for usage: print it and record nothing, before any caller or task is looked at.
+    let Some(opt) = parse(args)? else {
+        return crate::commands::write_report(|out| writeln!(out, "{}", usage()));
+    };
     let home = shifu_home();
     let by = if opt.master {
         // Never prompt the user for a master signature on behalf of an agent; see `master_refusal`. When the
@@ -1383,6 +1397,30 @@ mod tests {
             verdict: Verdict::Approved,
             checked: checked.into(),
         }
+    }
+
+    #[test]
+    fn a_lone_help_or_usage_asks_for_usage_and_anything_more_is_what_was_checked() {
+        let args = |words: &[&str]| words.iter().map(|w| w.to_string()).collect::<Vec<_>>();
+        for words in [
+            &["help"][..],
+            &["usage"],
+            &["Help"],
+            &[" USAGE "],
+            &["--task", "t-1", "help"],
+            &["--changes", "--commit", "1234567", "usage"],
+            // Before the check that a master sign-off names its task, so no caller is examined.
+            &["--master", "help"],
+            &["--", "help"],
+        ] {
+            assert!(parse(&args(words)).unwrap().is_none(), "{words:?}");
+        }
+        let checked = |words: &[&str]| parse(&args(words)).unwrap().unwrap().checked;
+        assert_eq!(checked(&["help", "text", "reviewed"]), "help text reviewed");
+        assert_eq!(checked(&["Read", "the", "usage"]), "Read the usage");
+        assert_eq!(checked(&["helped"]), "helped");
+        assert!(parse(&args(&[])).is_err());
+        assert!(parse(&args(&["--master", "checked"])).is_err());
     }
 
     #[test]
