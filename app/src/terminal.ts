@@ -343,7 +343,7 @@ export class TerminalPanel implements IContentRenderer {
     // keydown must be swallowed too, or xterm.js sends its own CR for it and the message is submitted.
     if (e.key === "Enter" && e.shiftKey) {
       if (e.type === "keydown") {
-        this.flushHeld(true);
+        this.flushHeld();
         const kind = findAgent(this.name)?.kind;
         if (kind === "claude" || kind === "codex" || kind === "codebuddy") this.afterScroll(() => termShiftEnter(this.name, this.ptyId ?? undefined).catch(reportError));
         // Kimi and Antigravity take Ctrl-J as a new line.
@@ -556,12 +556,6 @@ export class TerminalPanel implements IContentRenderer {
       const inside = !!target && (this.element.contains(target) || (e.type === "focusin" && target.contains(this.element)));
       if (e.type === "contextmenu" || !inside) held.end();
     };
-    // A new press in the terminal while a click waits for its reply (`waitForReply`) sends that click on first, as
-    // `HOLD_LIMIT_MS` would have: then the press is taken as it would be with nothing held. On the window, before the
-    // waiting menu, which closes on any press outside it, sees it.
-    const pressed = (e: PointerEvent) => {
-      if (held.waiting && e.target instanceof Node && this.element.contains(e.target)) this.releaseHeld();
-    };
     const timer = window.setTimeout(() => {
       if (this.held !== held || held.link) return;
       if (this.plainClick(held) && this.writing(held)) this.waitForReply(held);
@@ -574,7 +568,6 @@ export class TerminalPanel implements IContentRenderer {
         document.removeEventListener("mouseup", onUp, true);
         document.removeEventListener("mousemove", lost, true);
         for (const type of MOVED_ON) document.removeEventListener(type, elsewhere, true);
-        window.removeEventListener("pointerdown", pressed, true);
         window.removeEventListener("blur", lost);
         if (this.held === held) this.held = null;
         if (held.menu) {
@@ -587,7 +580,6 @@ export class TerminalPanel implements IContentRenderer {
     document.addEventListener("mouseup", onUp, true);
     document.addEventListener("mousemove", lost, true);
     for (const type of MOVED_ON) document.addEventListener(type, elsewhere, true);
-    window.addEventListener("pointerdown", pressed, true);
     window.addEventListener("blur", lost);
     this.linkAt(held).then((link) => {
       if (this.held !== held) return;
@@ -624,10 +616,11 @@ export class TerminalPanel implements IContentRenderer {
    * `HOLD_LIMIT_MS`. Codex writes a reply to its transcript only once it has finished it (#494), and would open a file
    * title in its own reader. So the click stays in Shifu, whose menu says that it waits for the reply, and the
    * transcript is read on (`linkAt`) until it has it: then the file menu opens in its place (`activateHeld`), or the
-   * menu says what else the title is (`notOpened`). Escape, typing, a press outside the terminal, the window losing
-   * focus or a task switch end the wait with nothing sent. A new press in the terminal, or a wheel turn, sends the
-   * click on first, as the end of `HOLD_LIMIT_MS` would have (`pressed` in `holdPress`, `flushHeld`). Anything else
-   * held (a press still down, a drag, a double click) went to the program at `HOLD_LIMIT_MS`, as it always did.
+   * menu says what else the title is (`notOpened`). It is never handed to the program afterwards. Any new input but
+   * the mouse merely moving and what the terminal answers by itself ends the wait with nothing sent for it, as Escape
+   * does: a press anywhere (the menu closes on it), a wheel turn, a key, the window losing focus, a task switch. The
+   * new input is then taken as it would be with nothing held. Anything else held (a press still down, a drag, a
+   * double click) went to the program at `HOLD_LIMIT_MS`, as it always did.
    */
   private waitForReply(held: HeldPress): void {
     held.waiting = true;
@@ -720,7 +713,12 @@ export class TerminalPanel implements IContentRenderer {
    *  other press sends the held one on first, so the program sees them in the order they were made. */
   private joinsHeld(e: MouseEvent, screen: HTMLElement): boolean {
     const held = this.held!;
-    const at = e.button === 0 && !held.link && !held.waiting ? this.cellAt(e, screen) : undefined;
+    // A press while a click waits for its reply ends the wait, with nothing sent for it (`waitForReply`).
+    if (held.waiting) {
+      held.end();
+      return false;
+    }
+    const at = e.button === 0 && !held.link ? this.cellAt(e, screen) : undefined;
     // Another click on the same cell joins it (a double click), unless what was clicked there is gone.
     if (at?.x === held.at.x && at.y === held.at.y && this.titleInPlace(held.title)) {
       held.events.push(e);
@@ -741,11 +739,11 @@ export class TerminalPanel implements IContentRenderer {
     if (held.link && (held.waiting || inLink(held.link, this.cellAt(release, held.screen)))) held.link.activate(release, held.link.text);
   }
 
-  /** Later input goes after a press still waiting to be sent on. Typing ends a click waiting for its reply instead,
-   *  with nothing sent, and its menu closes (`waitForReply`). */
-  private flushHeld(typed = false): void {
+  /** Later input goes after a press still waiting to be sent on. It ends a click waiting for its reply instead, with
+   *  nothing sent for it, and its menu closes (`waitForReply`). */
+  private flushHeld(): void {
     if (!this.held || this.held.link || this.replayingPress) return;
-    if (typed && this.held.waiting) return this.held.end();
+    if (this.held.waiting) return this.held.end();
     this.releaseHeld();
   }
 
@@ -755,6 +753,8 @@ export class TerminalPanel implements IContentRenderer {
     const held = this.held;
     if (!held) return;
     held.end();
+    // Never a click that waited for its reply (`waitForReply`): it ends in Shifu's menu, or with nothing sent.
+    if (held.waiting) return;
     // Never from a screen that is off the page or has no size (a parked panel): xterm would measure nothing and
     // write NaN coordinates to the pane, which the program reads as typed text starting with Esc.
     const box = held.screen.getBoundingClientRect();
@@ -855,14 +855,11 @@ export class TerminalPanel implements IContentRenderer {
    *  it reaches the program: CodeBuddy does not take the mouse, and its pickers ignored Enter after a scroll. */
   private key(data: string, fromPerson = true): void {
     // Keys, wheel turns and other presses do not overtake a press still waiting; the mouse merely moving may, and so
-    // may a focus report: the keyboard leaving is no reason to give Codex a click on a file title (#410). A click
-    // waiting for its reply (`waitForReply`) ends with nothing sent when the person types, and not for what the
-    // terminal answers by itself (a focus or cursor position report).
-    const mouse = mouseReport(data);
-    if (this.held?.waiting && !mouse) {
-      if (!automaticReport(data)) this.flushHeld(true);
-    } else if (!mouseMoved(data) && !focusReport(data)) this.flushHeld();
+    // may a focus report: the keyboard leaving is no reason to give Codex a click on a file title (#410). Nor does
+    // anything else the terminal answers by itself (a cursor position report) end a click waiting for its reply.
+    if (!mouseMoved(data) && !(this.held?.waiting ? automaticReport(data) : focusReport(data))) this.flushHeld();
     this.typed?.sent(); // now, not when it goes out: the input-method check runs before a queued key leaves
+    const mouse = mouseReport(data);
     // Shifu's own buttons ("back to latest") send keys too; those are no answer to anything.
     const kind = fromPerson ? answerKind(data, Date.now() - this.domInputAt) : "none";
     // Counted once it reached the program: a key dropped with an attachment that went away answered nothing.

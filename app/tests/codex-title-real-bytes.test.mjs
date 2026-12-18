@@ -72,7 +72,8 @@ async function realScene({ bytes, labels, delay = 150, status = "idle" }, run) {
       // moving is left out, and drags and focus reports are kept apart. What the transcript holds when it is read,
       // and how long reading it takes. What Shifu opened outside itself.
       // Which attachment each press and release went to, and how many attachments there were.
-      window.reports = []; window.focusReports = []; window.drags = []; window.opened = []; window.sentTo = []; window.attached = 0;
+      // Everything written to the pane, as it was written, too.
+      window.reports = []; window.focusReports = []; window.drags = []; window.opened = []; window.sentTo = []; window.attached = 0; window.written = [];
       window.lookup = { delay: window.T.delay, labels: window.T.labels, asked: 0 };
       mockIPC(async (cmd, args) => {
         if (cmd === "codex_file_link_labels") {
@@ -86,6 +87,7 @@ async function realScene({ bytes, labels, delay = 150, status = "idle" }, run) {
         if (cmd === "term_attach") return ++window.attached;
         if (cmd === "path_open") window.opened.push(args.target);
         if (cmd === "pty_write") {
+          window.written.push(args.data);
           const m = /^\x1b\[<(\d+);(\d+);(\d+)([Mm])$/.exec(args.data);
           if (args.data === "\x1b[I" || args.data === "\x1b[O") window.focusReports.push(args.data);
           else if (!m) window.reports.push(args.data);
@@ -164,7 +166,7 @@ async function realScene({ bytes, labels, delay = 150, status = "idle" }, run) {
     // Focus reporting is on, as Codex left it.
     expect(await page.evaluate(() => window.term.modes.sendFocusMode)).toBe(true);
     await page.waitForTimeout(200);
-    await page.evaluate(() => { window.reports.length = 0; window.focusReports.length = 0; });
+    await page.evaluate(() => { window.reports.length = 0; window.focusReports.length = 0; window.written.length = 0; });
     const move = async (column, row) => {
       const point = await page.evaluate(([column, row]) => window.cell(column, row), [column, row]);
       await page.mouse.move(point.x, point.y);
@@ -928,21 +930,63 @@ scene("in a turn, a long press on a title, Codex redrawing the screen as the tur
   expect(await menus(page)).toBe(0);
 });
 
-scene("a press elsewhere in the terminal while a click on a title waits for its reply sends that click to Codex first, then the press, as the end of the short wait would have", { bytes: BEFORE_TRANSCRIPT, labels: [], delay: 20, status: "running" }, async ({ page, locate, arrive, click, move, waiting, view, reports }) => {
+scene("a press elsewhere in the terminal while a click on a title waits for its reply ends the wait with nothing sent for that click; the press goes to Codex as with nothing held", { bytes: BEFORE_TRANSCRIPT, labels: [], delay: 20, status: "running" }, async ({ page, locate, arrive, click, move, waiting, view, reports }) => {
   const at = await locate(TITLE);
   await arrive(at.column + 4, at.row);
   await click();
   await waiting.waitFor();
-  expect(await reports()).toEqual([]);
   // Plain text two rows up.
   await move(2, at.row - 2);
   await click();
-  const title = `${at.row + 1},${at.column + 5}`;
   const plain = `${at.row - 1},3`;
-  await expect.poll(reports, { timeout: 2000 }).toEqual([`M${title}`, `m${title}`, `M${plain}`, `m${plain}`]);
+  await expect.poll(reports, { timeout: 2000 }).toEqual([`M${plain}`, `m${plain}`]);
   expect(await waiting.count()).toBe(0);
   await page.evaluate((labels) => { window.lookup.labels = labels; }, LABELS1);
   await page.waitForTimeout(600);
   expect(await view.count()).toBe(0);
-  expect(await reports()).toHaveLength(4);
+  expect(await reports()).toEqual([`M${plain}`, `m${plain}`]);
+  expect(await menus(page)).toBe(1);
+});
+
+scene("a second click on a title a second after the first, while the first waits for its reply, ends that wait and waits on its own; Codex gets nothing from either", { bytes: BEFORE_TRANSCRIPT, labels: [], delay: 20, status: "running" }, async ({ page, locate, arrive, click, waiting, view, shown, reports }) => {
+  const at = await locate(TITLE);
+  await arrive(at.column + 4, at.row);
+  await click();
+  await waiting.waitFor();
+  await page.waitForTimeout(1000);
+  await click();
+  // The first menu closes on the press; the second click's own comes after the short wait.
+  await expect.poll(() => menus(page), { timeout: 2000 }).toBe(2);
+  await waiting.waitFor();
+  expect(await reports()).toEqual([]);
+  await page.evaluate((labels) => { window.lookup.labels = labels; }, LABELS1);
+  await view.waitFor();
+  expect(await reports()).toEqual([]);
+  await shown();
+  expect(await reports()).toEqual([]);
+  expect(await menus(page)).toBe(3);
+});
+
+scene("a wheel turn over the terminal while a click on a title waits for its reply, after Codex moved the title: the wheel goes to Codex as with nothing held, the click is dropped, and no menu opens later", { bytes: BEFORE_TRANSCRIPT, labels: [], delay: 20, status: "running" }, async ({ page, locate, arrive, click, draw, waiting, view, reports }) => {
+  const at = await locate(TITLE);
+  await arrive(at.column + 4, at.row);
+  await click();
+  await waiting.waitFor();
+  // More of the reply arrives below the title, and the screen moves up under it.
+  await draw(`\x1b[1;${at.row + 3}r\x1b[${at.row + 3};1H\r\n  more of the reply\r\n  and more\x1b[r`);
+  expect((await page.evaluate(t => window.locate(t), TITLE))?.row).not.toBe(at.row);
+  // Codex is told where the mouse goes (button 35, no button down); leave that out.
+  const written = async () => (await page.evaluate(() => window.written)).filter((data) => !/^\x1b\[<35;\d+;\d+M$/.test(data));
+  expect(await written()).toEqual([]);
+  await page.mouse.wheel(0, -120);
+  await expect.poll(async () => (await written()).length, { timeout: 2000 }).toBeGreaterThan(0);
+  await page.waitForTimeout(300);
+  // Wheel reports only (buttons 64 and 65), as the wheel sends with nothing held.
+  expect((await written()).every((data) => /^(\x1b\[<6[45];\d+;\d+M)+$/.test(data)), JSON.stringify(await written())).toBe(true);
+  expect(await waiting.count()).toBe(0);
+  await page.evaluate((labels) => { window.lookup.labels = labels; }, LABELS1);
+  await page.waitForTimeout(600);
+  expect(await view.count()).toBe(0);
+  expect(await menus(page)).toBe(1);
+  expect((await reports()).filter((report) => report.startsWith("m"))).toEqual([]);
 });
