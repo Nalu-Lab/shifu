@@ -355,6 +355,26 @@ describe("Codex file link label lookups", () => {
     await empty.get(scope, true, noIndex);
     expect(emptyRequests).toBe(1);
   });
+
+  it("reads the transcript again for the same reply when asked fresh, and shares what that read found", async () => {
+    // Codex draws a reply before it writes it to the transcript (#410): the first read finds nothing.
+    const cache = new CodexFileLinkLabelCache();
+    let transcript: CodexFileLink[] = [];
+    let requests = 0;
+    const load = async () => { requests++; return transcript; };
+    expect(await cache.get(scope, true, load)).toEqual([]);
+    transcript = [{ label: "直接读全文", target: "/tmp/主稿-v4.md" }];
+    expect(await cache.get(scope, true, load)).toEqual([]);
+    expect(requests).toBe(1);
+    expect(await cache.get(scope, true, load, true)).toEqual(transcript);
+    expect(requests).toBe(2);
+    expect(await cache.get(scope, true, load)).toEqual(transcript);
+    expect(requests).toBe(2);
+    // Only a Codex conversation with a rendered link is ever read, fresh or not.
+    expect(await cache.get({...scope, kind: "claude"}, true, load, true)).toEqual([]);
+    expect(await cache.get(scope, false, load, true)).toEqual([]);
+    expect(requests).toBe(2);
+  });
 });
 
 describe("paths a TUI broke before the edge", () => {

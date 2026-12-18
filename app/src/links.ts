@@ -332,16 +332,18 @@ export function needsCodexFileLinkLabels(text: string, choices: readonly FoundLi
     && !choices.some((alts) => alts.some((a) => a.start < l.start && a.end === l.end)));
 }
 
-/** One lookup for the current reply. Hovers share its result, including an empty result or a read failure. */
+/** One lookup for the current reply. Hovers share its result, including an empty result or a read failure. `fresh`
+ *  reads the transcript again for the same reply, which Codex may have written only after drawing it (#410); later
+ *  questions share that answer. */
 export class CodexFileLinkLabelCache {
   private key = "";
   private pending: Promise<readonly CodexFileLink[]> | null = null;
 
-  get(agent: LinkLabelScope | undefined, hasRenderedFileLink: boolean, load: (name: string, sessionId: string) => Promise<CodexFileLink[]>): Promise<readonly CodexFileLink[]> {
+  get(agent: LinkLabelScope | undefined, hasRenderedFileLink: boolean, load: (name: string, sessionId: string) => Promise<CodexFileLink[]>, fresh = false): Promise<readonly CodexFileLink[]> {
     if (agent?.kind !== "codex" || !agent.session_id || !hasRenderedFileLink) return Promise.resolve([]);
     const sessionId = agent.session_id;
     const key = JSON.stringify([agent.name, agent.session_id, agent.status_since, agent.last_message]);
-    if (this.pending && this.key === key) return this.pending;
+    if (this.pending && this.key === key && !fresh) return this.pending;
     this.key = key;
     this.pending = Promise.resolve().then(() => load(agent.name, sessionId)).then(
       (labels) => this.key === key ? labels : [],

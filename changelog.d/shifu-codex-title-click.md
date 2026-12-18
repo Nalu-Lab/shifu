@@ -1,0 +1,2 @@
+- 在 Codex 回复里点文件标题后马上点了别处（侧栏、另一个标签），或者回复刚出现、Codex 还没把它记进记录时就点，这一下不再交给 Codex 用它自己的阅读器打开，照常弹出 Shifu 的文件菜单。点的是其他带下划线的文字、随即点了别处时，键盘也不会再被拉回对话。
+- A click on a file title in a Codex reply no longer goes to Codex, which opened the file in its own reader, when you click elsewhere right after it (the sidebar, another tab) or click as the reply appears, before Codex has recorded it. Shifu's file menu opens as usual. A click on other underlined text followed at once by a click elsewhere no longer pulls the keyboard back into the conversation.

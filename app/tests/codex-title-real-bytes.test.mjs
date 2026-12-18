@@ -1,0 +1,315 @@
+// #335 and #410. A press on an underlined title in a Codex conversation is held while Shifu looks the link up, so
+// that Codex does not open the file in its own reader. These scenes feed the conversation's terminal the bytes a
+// tmux client attached to a real Codex (codex-cli 0.174.0-alpha.17) received at 72 × 27, in tests/fixtures/codex-title/
+// (the temporary folder the recording was made in is renamed there, with a name of the same length), and answer the
+// lookup with the labels the real transcript gave. Unlike the scene in preview-sandbox.test.mjs, Codex has focus
+// reporting (mode 1004) on here, as it always has.
+import { readFileSync } from "node:fs";
+import { createRequire } from "node:module";
+import { expect, it } from "vitest";
+import { createServer } from "vite";
+
+const connector = process.env.SHIFU_TEST_CONNECTOR;
+const fixture = (name) => readFileSync(new URL(`./fixtures/codex-title/${name}`, import.meta.url)).toString("base64");
+// The reply links this file, by the path the recording shows.
+const PATH = "/private/tmp/tester-000/s/000000000000/scratchpad/issue-335/codexrun/中文目录/主稿-v4.md";
+const MD = "# 主稿 v4：测试文章\n\n## 第一节 背景\n\n正文";
+const TITLE = "直接读全文";
+const LONG_ZH = "第四版主稿完整全文包括背景方法结论以及全部附录和参考资料的详细说明请点这里打开阅读";
+const LONG_EN = "Read the complete fourth draft of the article with every section and appendix included here";
+// What the transcript yields after each reply.
+const LABELS1 = [{ label: TITLE, target: PATH }];
+const LABELS2 = [{ label: LONG_ZH, target: PATH }, { label: LONG_EN, target: PATH }, { label: TITLE, target: PATH }];
+// The bytes up to the first reply drawn, then the second; and the first reply as drawn before Codex had written it
+// to its transcript.
+const REPLY1 = "codex-reply1-72x27.bin";
+const REPLY2 = "codex-reply2-72x27.bin";
+const BEFORE_TRANSCRIPT = "codex-reply1-before-transcript-72x27.bin";
+
+async function realScene({ bytes, labels, delay = 150, status = "idle" }, run) {
+  const browser = await createRequire(import.meta.url)(connector).connect();
+  const server = await createServer({
+    configFile: false,
+    optimizeDeps: { entries: ["src/workspace.ts"] },
+    server: { host: "127.0.0.1", port: 0, hmr: false },
+    logLevel: "error",
+  });
+  try {
+    await server.listen();
+    const page = await browser.newPage();
+    page.setDefaultTimeout(4500);
+    await page.route("**/codex-title-test", route => route.fulfill({
+      contentType: "text/html",
+      // A text field outside the terminal, as the sidebar's search is.
+      body: '<div id="dock" style="width:900px;height:500px"></div><input id="outside" style="position:fixed;right:0;bottom:0;width:80px;height:30px">',
+    }));
+    await page.goto(server.resolvedUrls.local[0] + "codex-title-test");
+    await page.evaluate(([path, md, labels, delay, status]) => { window.T = { path, md, labels, delay, status }; }, [PATH, MD, labels, delay, status]);
+    await page.evaluate(String.raw`(async () => {
+      await import("/node_modules/dockview/dist/styles/dockview.css");
+      await import("/node_modules/@xterm/xterm/css/xterm.css");
+      await import("/src/style.css");
+      const { mockIPC, mockConvertFileSrc } = await import("/node_modules/@tauri-apps/api/mocks.js");
+      const { setChinese } = await import("/src/i18n.ts");
+      setChinese(false);
+      const { path, md } = window.T;
+      // What the program is told: presses (M) and releases (m) with their row and column, and keys; the mouse merely
+      // moving is left out, and focus reports are kept apart. What the transcript holds when it is read, and how
+      // long reading it takes.
+      window.reports = []; window.focusReports = [];
+      window.lookup = { delay: window.T.delay, labels: window.T.labels, asked: 0 };
+      mockIPC(async (cmd, args) => {
+        if (cmd === "codex_file_link_labels") {
+          window.lookup.asked++;
+          await new Promise(resolve => setTimeout(resolve, window.lookup.delay));
+          return window.lookup.labels;
+        }
+        if (cmd === "paths_resolve") return args.paths.map(p => p === path ? { path, is_dir: false } : null);
+        if (cmd === "file_read") return new TextEncoder().encode(md).buffer;
+        if (cmd === "preview_allow") return { id: "0".repeat(32), name: "主稿-v4.md" };
+        if (cmd === "term_attach") return 1;
+        if (cmd === "pty_write") {
+          const m = /^\x1b\[<(\d+);(\d+);(\d+)([Mm])$/.exec(args.data);
+          if (args.data === "\x1b[I" || args.data === "\x1b[O") window.focusReports.push(args.data);
+          else if (!m) window.reports.push(args.data);
+          else if (!(m[1] & 32)) window.reports.push(m[4] + m[3] + "," + m[2]);
+        }
+        return null;
+      }, { shouldMockEvents: true });
+      mockConvertFileSrc("windows");
+      const { setAgents } = await import("/src/store.ts");
+      const { Workspace } = await import("/src/workspace.ts");
+      window.setAgent = (more) => setAgents([{ name: "demo", kind: "codex", session_id: "01a25a78-3560-7e50-95ff-ecc984ab43a5", cwd: "/tmp", status: window.T.status, ...more }]);
+      window.setAgent({});
+      const ws = new Workspace(document.querySelector("#dock"), { activeChanged() {} });
+      ws.open("demo");
+      window.selectChat = () => ws.open("demo");
+      // What a task switch does to the conversation's panel: off the page, its terminal kept for the way back.
+      window.park = () => ws.api.removePanel(ws.api.getPanel("demo"));
+      const term = window.term = ws.api.getPanel("demo").view.content.term;
+      window.cell = (column, row) => {
+        const screen = document.querySelector(".xterm-screen").getBoundingClientRect();
+        return { x: screen.left + (column + 0.5) * screen.width / term.cols, y: screen.top + (row + 0.5) * screen.height / term.rows };
+      };
+      // Where a text starts on the screen: its cell column and viewport row.
+      window.locate = (text, underlinedOnly = true) => {
+        const buf = term.buffer.active;
+        for (let y = 0; y < term.rows; y++) {
+          const line = buf.getLine(buf.viewportY + y);
+          let s = "";
+          const cols = [];
+          for (let x = 0; x < term.cols; x++) {
+            const c = line.getCell(x);
+            if (c.getWidth() === 0) continue;
+            const ch = c.getChars() || " ";
+            for (const _ of ch) cols.push(x);
+            s += ch;
+          }
+          let i = s.indexOf(text);
+          while (i >= 0 && underlinedOnly && !line.getCell(cols[i]).isUnderline()) i = s.indexOf(text, i + 1);
+          if (i >= 0) return { column: cols[i], row: y, underlined: !!line.getCell(cols[i]).isUnderline() };
+        }
+        return null;
+      };
+      // Every menu Shifu puts up.
+      window.menus = 0;
+      new MutationObserver(changes => {
+        for (const change of changes) for (const node of change.addedNodes) if (node.getAttribute?.("role") === "menu") window.menus++;
+      }).observe(document.body, { childList: true });
+    })()`);
+    // The stylesheets and the terminal's fit arrive after the first paint; cells are measured once they have.
+    const settled = () => page.evaluate(async () => {
+      const box = () => JSON.stringify([document.querySelector(".xterm-screen").getBoundingClientRect(), window.term.cols, window.term.rows]);
+      for (let last = "", same = 0; same < 3; same = box() === last ? same + 1 : 0) {
+        last = box();
+        await new Promise(resolve => setTimeout(resolve, 100));
+      }
+    });
+    await settled();
+    // Size the dock so that the fitted terminal is 72 × 27, the size the bytes were drawn for.
+    for (let i = 0; i < 8; i++) {
+      const size = await page.evaluate(() => {
+        const screen = document.querySelector(".xterm-screen").getBoundingClientRect();
+        const dock = document.querySelector("#dock");
+        return { cols: term.cols, rows: term.rows, w: screen.width / term.cols, h: screen.height / term.rows, dw: dock.offsetWidth, dh: dock.offsetHeight };
+      });
+      if (size.cols === 72 && size.rows === 27) break;
+      await page.evaluate(([w, h]) => { const d = document.querySelector("#dock"); d.style.width = w + "px"; d.style.height = h + "px"; },
+        [size.dw + (72 - size.cols) * size.w + (size.cols > 72 ? -1 : 1), size.dh + (27 - size.rows) * size.h + (size.rows > 27 ? -1 : 1)]);
+      await settled();
+    }
+    expect(await page.evaluate(() => [term.cols, term.rows])).toEqual([72, 27]);
+    await page.evaluate(async (b64) => {
+      const bytes = Uint8Array.from(atob(b64), c => c.charCodeAt(0));
+      await new Promise(resolve => window.term.write(bytes, resolve));
+    }, fixture(bytes));
+    // Focus reporting is on, as Codex left it.
+    expect(await page.evaluate(() => window.term.modes.sendFocusMode)).toBe(true);
+    await page.waitForTimeout(200);
+    await page.evaluate(() => { window.reports.length = 0; window.focusReports.length = 0; });
+    const move = async (column, row) => {
+      const point = await page.evaluate(([column, row]) => window.cell(column, row), [column, row]);
+      await page.mouse.move(point.x, point.y);
+    };
+    const click = async () => { await page.mouse.down(); await page.mouse.up(); };
+    const view = page.getByRole("menuitem", { name: "View in Shifu" });
+    const locate = async (text) => {
+      const at = await page.evaluate(t => window.locate(t), text);
+      expect(at).toMatchObject({ underlined: true });
+      return at;
+    };
+    await run({
+      page, move, click, view, settled, locate,
+      reports: () => page.evaluate(() => window.reports),
+      focusReports: () => page.evaluate(() => window.focusReports),
+      // The pointer comes from the top row onto a cell with no pause, as a tap or a scripted click does.
+      arrive: async (column, row) => { await move(40, 0); await move(column, row); },
+      // A click on the text field outside the terminal: the keyboard goes there.
+      clickOutside: async () => {
+        const box = await page.locator("#outside").boundingBox();
+        await page.mouse.click(box.x + box.width / 2, box.y + box.height / 2);
+      },
+      outsideHasKeyboard: () => page.evaluate(() => document.activeElement?.id === "outside"),
+      shown: async () => {
+        await view.click();
+        await page.locator(".file-markdown:visible h1").waitFor();
+        expect(await page.locator(".file-markdown:visible h1").textContent()).toBe("主稿 v4：测试文章");
+        expect(await page.locator(".file-path:visible").textContent()).toBe(PATH);
+      },
+    });
+  } finally {
+    await browser.close();
+    await server.close();
+  }
+}
+
+const scene = (name, options, fn) => it.skipIf(!connector)(name, () => realScene(options, fn), 30000);
+
+scene("a click on the title opens Shifu's menu, and View in Shifu opens the file; Codex is told nothing", { bytes: REPLY1, labels: LABELS1 }, async ({ locate, arrive, click, shown, reports }) => {
+  const at = await locate(TITLE);
+  await arrive(at.column + 4, at.row);
+  await click();
+  await shown();
+  expect(await reports()).toEqual([]);
+});
+
+scene("a title wrapped at the pane's edge opens Shifu's menu from either row", { bytes: REPLY2, labels: LABELS2 }, async ({ page, locate, arrive, click, view, shown, reports }) => {
+  const first = await locate("第四版主稿");
+  const second = await locate("这里打开阅读");
+  expect(second.row).toBe(first.row + 1);
+  await arrive(first.column + 10, first.row);
+  await click();
+  // Closed without opening the file, which would narrow the terminal these bytes were drawn for.
+  await view.waitFor();
+  await page.keyboard.press("Escape");
+  await expect.poll(() => view.count()).toBe(0);
+  // The Escape went on to Codex, as any key typed in the terminal does.
+  expect(await reports()).toEqual(["\x1b"]);
+  await page.evaluate(() => { window.reports.length = 0; });
+  await arrive(second.column + 3, second.row);
+  await click();
+  await shown();
+  expect(await reports()).toEqual([]);
+});
+
+scene("plain text gets its click at once, exactly once", { bytes: REPLY1, labels: LABELS1 }, async ({ page, arrive, click, view, reports }) => {
+  const at = await page.evaluate(() => window.locate("Worked for", false));
+  await arrive(at.column + 2, at.row);
+  await click();
+  await expect.poll(reports, { timeout: 2000 }).toEqual([`M${at.row + 1},${at.column + 3}`, `m${at.row + 1},${at.column + 3}`]);
+  await page.waitForTimeout(500);
+  expect(await reports()).toHaveLength(2);
+  expect(await view.count()).toBe(0);
+});
+
+for (const wait of [0, 50, 400]) {
+  scene(`a click on the title and a task switch ${wait} ms later tell Codex nothing; back, the title opens Shifu's menu`, { bytes: REPLY1, labels: LABELS1 }, async ({ page, locate, arrive, click, settled, shown, reports }) => {
+    const at = await locate(TITLE);
+    await arrive(at.column + 4, at.row);
+    await click();
+    if (wait) await page.waitForTimeout(wait);
+    await page.evaluate(() => window.park());
+    await page.waitForTimeout(700);
+    expect(await reports()).toEqual([]);
+    await page.evaluate(() => { window.setAgent({ status_since: 5 }); window.selectChat(); });
+    await settled();
+    await arrive(at.column + 4, at.row);
+    await click();
+    await shown();
+    expect(await reports()).toEqual([]);
+  });
+}
+
+// #410, first case: the focus report Codex asked for is no input of the person's, and does not send the waiting
+// press on ahead of it.
+for (const delay of [150, 20]) {
+  scene(`the keyboard leaving the terminal before the lookup answers (${delay} ms) does not hand the click on the title to Codex`, { bytes: REPLY1, labels: LABELS1, delay }, async ({ page, locate, arrive, click, clickOutside, outsideHasKeyboard, reports, focusReports }) => {
+    const at = await locate(TITLE);
+    await arrive(at.column + 4, at.row);
+    await click();
+    await clickOutside();
+    await page.waitForTimeout(500);
+    expect(await reports()).toEqual([]);
+    // Codex was told that the keyboard left.
+    expect((await focusReports()).at(-1)).toBe("\x1b[O");
+    // The click was on a file title: Shifu's menu, as when the keyboard stays (closed again by the click outside
+    // when the answer came first).
+    expect(await page.evaluate(() => window.menus)).toBe(1);
+    expect(await outsideHasKeyboard()).toBe(true);
+  });
+
+  scene(`the keyboard leaving the terminal, then a task switch, before the lookup answers (${delay} ms): Codex is told nothing`, { bytes: REPLY1, labels: LABELS1, delay }, async ({ page, locate, arrive, click, clickOutside, reports }) => {
+    const at = await locate(TITLE);
+    await arrive(at.column + 4, at.row);
+    await click();
+    await clickOutside();
+    await page.evaluate(() => window.park());
+    await page.waitForTimeout(700);
+    expect(await reports()).toEqual([]);
+  });
+}
+
+scene("a click on underlined text that is no file link, then the keyboard leaving the terminal: Codex is not handed the click late, and the keyboard stays where it went", { bytes: BEFORE_TRANSCRIPT, labels: [], delay: 20, status: "running" }, async ({ page, locate, arrive, click, clickOutside, outsideHasKeyboard, view, reports }) => {
+  const at = await locate(TITLE);
+  await arrive(at.column + 4, at.row);
+  await click();
+  await clickOutside();
+  await page.waitForTimeout(700);
+  expect(await outsideHasKeyboard()).toBe(true);
+  expect(await reports()).toEqual([]);
+  expect(await view.count()).toBe(0);
+});
+
+// #410, second case: Codex draws the reply 150 to 450 ms before it writes it to its transcript, and the
+// conversation's recorded state changes only after that.
+for (const late of [50, 150]) {
+  scene(`a click on the title before Codex has written the reply to its transcript opens Shifu's menu once the transcript has it (${late} ms later)`, { bytes: BEFORE_TRANSCRIPT, labels: [], delay: 20, status: "running" }, async ({ page, locate, arrive, click, view, reports }) => {
+    const at = await locate(TITLE);
+    await arrive(at.column + 4, at.row);
+    await click();
+    await page.waitForTimeout(late);
+    await page.evaluate((labels) => { window.lookup.labels = labels; }, LABELS1);
+    await view.waitFor();
+    await page.waitForTimeout(500);
+    expect(await reports()).toEqual([]);
+    expect(await page.evaluate(() => window.menus)).toBe(1);
+  });
+}
+
+scene("a click on the title that the transcript does not come to name reaches Codex once, after the short wait", { bytes: BEFORE_TRANSCRIPT, labels: [], delay: 20, status: "running" }, async ({ page, locate, arrive, click, view, reports }) => {
+  const at = await locate(TITLE);
+  await arrive(at.column + 4, at.row);
+  await click();
+  await page.waitForTimeout(100);
+  expect(await reports()).toEqual([]);
+  const report = `${at.row + 1},${at.column + 5}`;
+  await expect.poll(reports, { timeout: 2000 }).toEqual([`M${report}`, `m${report}`]);
+  await page.waitForTimeout(500);
+  expect(await reports()).toEqual([`M${report}`, `m${report}`]);
+  expect(await view.count()).toBe(0);
+  // Asked more than once, and not after the press was handed on.
+  const asked = await page.evaluate(() => window.lookup.asked);
+  expect(asked).toBeGreaterThan(1);
+  await page.waitForTimeout(300);
+  expect(await page.evaluate(() => window.lookup.asked)).toBe(asked);
+});

@@ -45,6 +45,10 @@ function terminalAppearance(theme: Theme) {
  */
 const HOLD_LIMIT_MS = 300;
 
+/** While a press waits and the transcript names no link under it, the transcript is read again this often: Codex
+ *  draws a reply 150–450 ms before it writes it there (#410). Each read takes in only what was added. */
+const RELOOK_MS = 50;
+
 interface HeldPress {
   at: IBufferCellPosition;
   screen: HTMLElement;
@@ -64,6 +68,9 @@ function mouseMoved(data: string): boolean {
   const m = /^\x1b\[<(\d+);\d+;\d+M$/.exec(data);
   return !!m && (Number(m[1]) & 35) === 35;
 }
+
+/** A focus report (mode 1004, which Codex turns on): xterm saying the keyboard came or went, no input of the person's. */
+const focusReport = (data: string) => data === "\x1b[I" || data === "\x1b[O";
 
 /** A dockview panel holding one xterm.js bound to `tmux attach` for one agent. */
 /** Until then, a terminal that becomes the active one does not take the keyboard (`holdTerminalFocus`). */
@@ -306,9 +313,10 @@ export class TerminalPanel implements IContentRenderer {
 
   /**
    * Links on buffer line `y` (1-based). A path a TUI wrapped continues on the next rows, so those are read together
-   * (see `glueRows`); each character keeps the cell it came from.
+   * (see `glueRows`); each character keeps the cell it came from. `fresh` reads a Codex transcript again rather
+   * than take the answer shared for this reply (`CodexFileLinkLabelCache`).
    */
-  private async provideLinks(y: number): Promise<ILink[] | undefined> {
+  private async provideLinks(y: number, fresh = false): Promise<ILink[] | undefined> {
     const buffer = this.term.buffer.active;
     const cols = this.term.cols;
     const rowAt = (i: number) => {
@@ -329,7 +337,7 @@ export class TerminalPanel implements IContentRenderer {
       return { ...block, split: columns.length > 1, directChoices: linkChoices(block.text, block.breaks, block.soft, sourceMessage) };
     });
     const renderedFileLink = blocks.some((block) => needsCodexFileLinkLabels(block.text, block.directChoices) || block.cells.some((cell) => cell.underlined));
-    const labels = await this.fileLinkLabels.get(agent, renderedFileLink, codexFileLinkLabels);
+    const labels = await this.fileLinkLabels.get(agent, renderedFileLink, codexFileLinkLabels, fresh);
     const current = findAgent(this.name);
     if (agent && (this.name !== agent.name || current?.session_id !== agent.session_id || current?.status_since !== agent.status_since || current?.last_message !== agent.last_message)) return undefined;
     const labelNames = labels.map((entry) => entry.label);
@@ -413,8 +421,9 @@ export class TerminalPanel implements IContentRenderer {
    * after the pointer moves), and a title drawn on the row the pointer was already in is not asked about again.
    * Codex opens such a title in its own reader inside the terminal (#335), so the press waits here for a fresh
    * answer, at most `HOLD_LIMIT_MS`: a file link opens Shifu's menu on release, and anything else gets the press,
-   * and what followed it, in order (`releaseHeld`). One press is held at a time. Until the answer, its release and
-   * further clicks on the same cell (a double click) wait with it; any other input sends it on first.
+   * and what followed it, in order (`releaseHeld`), once the wait is over: the reply may reach the transcript only
+   * meanwhile (`linkAt`). One press is held at a time. Until the answer, its release and further clicks on the same
+   * cell (a double click) wait with it; any other input sends it on first, but not a focus report (#410).
    */
   private holdPress(down: MouseEvent, at: IBufferCellPosition, screen: HTMLElement): void {
     const onUp = (e: MouseEvent) => {
@@ -446,7 +455,7 @@ export class TerminalPanel implements IContentRenderer {
     document.addEventListener("mouseup", onUp, true);
     document.addEventListener("mousemove", lost, true);
     window.addEventListener("blur", lost);
-    this.linkAt(at).then((link) => {
+    this.linkAt(at, () => this.held === held).then((link) => {
       if (this.held !== held) return;
       if (!link) return this.releaseHeld();
       held.link = link;
@@ -457,16 +466,19 @@ export class TerminalPanel implements IContentRenderer {
     });
   }
 
-  /** The link under a cell, asked afresh. Asked once more when the conversation moved on meanwhile (a reply ending
-   *  as its title is clicked), since `provideLinks` gives no answer about a screen that may have changed. */
-  private async linkAt(at: IBufferCellPosition): Promise<ILink | undefined> {
-    for (let attempt = 0; ; attempt++) {
+  /** The link under a cell, asked afresh, and asked again for as long as `waiting` says the press waits: Codex draws
+   *  a reply before it writes it to the transcript the labels come from (#410), and `provideLinks` gives no answer
+   *  about a screen that may have changed (a reply ending as its title is clicked), in which case it asks at once. */
+  private async linkAt(at: IBufferCellPosition, waiting: () => boolean): Promise<ILink | undefined> {
+    for (let fresh = false; waiting(); fresh = true) {
       const before = findAgent(this.name);
-      const link = (await this.provideLinks(at.y))?.find((candidate) => inLink(candidate, at));
+      const link = (await this.provideLinks(at.y, fresh))?.find((candidate) => inLink(candidate, at));
+      if (link) return link;
       const now = findAgent(this.name);
       const moved = now?.session_id !== before?.session_id || now?.status_since !== before?.status_since || now?.last_message !== before?.last_message;
-      if (link || !moved || attempt === 1) return link;
+      if (!moved) await new Promise((resolve) => window.setTimeout(resolve, RELOOK_MS));
     }
+    return undefined;
   }
 
   /** Whether a press while another is held belongs with it: a left press on the same cell, before the answer. Any
@@ -505,6 +517,10 @@ export class TerminalPanel implements IContentRenderer {
     // write NaN coordinates to the pane, which the program reads as typed text starting with Esc.
     const box = held.screen.getBoundingClientRect();
     if (held.link || !held.screen.isConnected || box.width <= 0 || box.height <= 0) return;
+    // Nor once the keyboard has gone elsewhere in the window (a click on the sidebar's search, #410): xterm takes
+    // the keyboard on a press, and the person has moved on. A window in the background keeps its focused element.
+    const keyboard = document.activeElement;
+    if (!keyboard || !this.element.contains(keyboard)) return;
     this.replayingPress = true;
     try {
       for (const e of held.events) (e.type === "mousedown" ? held.screen : document).dispatchEvent(new MouseEvent(e.type, e));
@@ -589,8 +605,9 @@ export class TerminalPanel implements IContentRenderer {
   /** Typed or mouse input from xterm.js. The first key after a wheel turn takes tmux out of scroll mode first, so
    *  it reaches the program: CodeBuddy does not take the mouse, and its pickers ignored Enter after a scroll. */
   private key(data: string, fromPerson = true): void {
-    // Keys, wheel turns and other presses do not overtake a press still waiting; the mouse merely moving may.
-    if (!mouseMoved(data)) this.flushHeld();
+    // Keys, wheel turns and other presses do not overtake a press still waiting; the mouse merely moving may, and so
+    // may a focus report: the keyboard leaving is no reason to give Codex a click on a file title (#410).
+    if (!mouseMoved(data) && !focusReport(data)) this.flushHeld();
     this.typed?.sent(); // now, not when it goes out: the input-method check runs before a queued key leaves
     const mouse = mouseReport(data);
     // Shifu's own buttons ("back to latest") send keys too; those are no answer to anything.

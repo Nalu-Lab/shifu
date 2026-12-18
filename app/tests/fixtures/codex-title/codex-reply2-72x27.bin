@@ -1,0 +1,157 @@
+[?1049h[22;0;0t[H[2J[?1h=[?12l[?25h[?1000l[?1002l[?1003l[?1006l[?1005l[?2004h[?2031h[?996n(B[m[?12l[?25h[?1006l[?1000l[?1002l[?1003l[1;1H[1;27r[c[>c[>q[?2026$p]10;?\]11;?\[23;3H[?1006l[?1000l[?1002l[?1003l[?1006h[?1000h[?1002h[?1003h[?25l[H[K
+  >_ [1mOpenAI Codex(B[m[2m (v0.174.0-alpha.17)(B[m[K
+     [2m/private/tmp/tester-000/s/000000000000/…/issue-335/codexrun(B[m        [4;1H[K[2m
+  To get started, describe a task or try one of these commands:(B[m         [6;1H[K
+  /init[2m - create an AGENTS.md file with instructions for Codex(B[m[K
+  /status[2m - show current session configuration(B[m[K
+  /permissions[2m - choose what Codex is allowed to do(B[m[K
+  /model[2m - choose what model and reasoning effort to use(B[m[K
+  /review[2m - review any changes and find issues(B[m[K
+[K
+[K
+[K
+[K
+[K
+[K
+[K
+[K
+[K
+[K
+[K[1m
+›(B[m [2mAsk Codex to do anything(B[m[K
+[K
+  GPT-6.2-Astra medium · /private/tmp/tester-000/s/000000000000/        [26;1H  scratchpad/issue-335/codexrun[K
+  [1m←(B[m for agents · [1m?(B[m for shortcuts[15X[15C⚠ 1 warning · [1mf2(B[m to view [?12l[?25h[23;3H[18t[14t(B[m[?12l[?25h[?1006l[?1000l[?1002l[?1003l[1;1H[1;27r[?25l[1;1H[K
+  >_ [1mOpenAI Codex(B[m[2m (v0.174.0-alpha.17)(B[m[K
+     [2m/private/tmp/tester-000/s/000000000000/…/issue-335/codexrun(B[m        [4;1H[K[2m
+  To get started, describe a task or try one of these commands:(B[m         [6;1H[K
+  /init[2m - create an AGENTS.md file with instructions for Codex(B[m[K
+  /status[2m - show current session configuration(B[m[K
+  /permissions[2m - choose what Codex is allowed to do(B[m[K
+  /model[2m - choose what model and reasoning effort to use(B[m[K
+  /review[2m - review any changes and find issues(B[m[K
+[K
+[K
+[K
+[K
+[K
+[K
+[K
+[K
+[K
+[K
+[K[1m
+›(B[m [2mAsk Codex to do anything(B[m[K
+[K
+  GPT-6.2-Astra medium · /private/tmp/tester-000/s/000000000000/        [26;1H  scratchpad/issue-335/codexrun[K
+  [1m←(B[m for agents · [1m?(B[m for shortcuts[15X[15C⚠ 1 warning · [1mf2(B[m to view [?12l[?25h[23;3H[?1006l[?1000l[?1002l[?1003l[?1006h[?1000h[?1002h[?1003h[>4;2m[?1004h(B[m[?12l[?25h[?1006l[?1000l[?1002l[?1003l[1;1H[1;27r[23;3H[?1006l[?1000l[?1002l[?1003l[?1006h[?1000h[?1002h[?1003h[?25l[H[K
+  >_ [1mOpenAI Codex(B[m[2m (v0.174.0-alpha.17)(B[m[K
+     [2m/private/tmp/tester-000/s/000000000000/…/issue-335/codexrun(B[m        [4;1H[K[2m
+  To get started, describe a task or try one of these commands:(B[m         [6;1H[K
+  /init[2m - create an AGENTS.md file with instructions for Codex(B[m[K
+  /status[2m - show current session configuration(B[m[K
+  /permissions[2m - choose what Codex is allowed to do(B[m[K
+  /model[2m - choose what model and reasoning effort to use(B[m[K
+  /review[2m - review any changes and find issues(B[m[K
+[K
+[K
+[K
+[K
+[K
+[K
+[K
+[K
+[K
+[K
+[K[1m
+›(B[m [2mAsk Codex to do anything(B[m[K
+[K
+  GPT-6.2-Astra medium · /private/tmp/tester-000/s/000000000000/        [26;1H  scratchpad/issue-335/codexrun[K
+  [1m←(B[m for agents · [1m?(B[m for shortcuts[15X[15C⚠ 1 warning · [1mf2(B[m to view [?12l[?25h[23;3H[?25l[1m[20;1H›(B[m Do not run any command or tool and do not edit anything. Reply with   [21;1H  exactly this one Markdown line and nothing else: [直接读全文](</      [22;1H  private/tmp/tester-000/s/000000000000/scratchpad/issue-335/codexrun/  [23;1H  中文目录/主稿-v4.md>)[K[27;47H[1K[C⚠ 1 warning · [1mf2(B[m to view [23;24H[?12l[?25h[?25l[1m[2m[14;1H› (B[mDo not run any command or tool and do not edit anything. Reply with   [15;1H  exactly this one Markdown line and nothing else: 直接读全文 (/        [16;1H  private/tmp/tester-000/s/000000000000/scratchpad/issue-335/codexrun/  [17;1H  中文目录/主稿-v4.md)[K[20;1H[K
+[K
+[K[1m
+›(B[m [2mAsk Codex to do anything(B[m[K[27;1H  [1m←(B[m for agents · [1m?(B[m for shortcuts[15X[15C⚠ 1 warning · [1mf2(B[m to view [23;3H[?12l[?25h[?25l[?12l[?25h[?25l[20;1H• [2mWorking(B[m [2m(0s • (B[m[1mesc(B[m[2m to interrupt)(B[m[K[23;3H[?12l[?25h[?25l[?12l[?25h[?25l[?12l[?25h[?25l[?12l[?25h[?25l[?12l[?25h[?25l[?12l[?25h[?25l[?12l[?25h[?25l[H  >_ [1mOpenAI Codex(B[m[2m (v0.174.0-alpha.17)(B[m[K
+     [2m/private/tmp/tester-000/s/000000000000/…/issue-335/codexrun(B[m        [3;1H[K[2m
+  To get started, describe a task or try one of these commands:(B[m         [5;1H[K
+  /init[2m - create an AGENTS.md file with instructions for Codex(B[m[K
+  /status[2m - show current session configuration(B[m[K
+  /permissions[2m - choose what Codex is allowed to do(B[m[K
+  /model[2m - choose what model and reasoning effort to use(B[m[K
+  /review[2m - review any changes and find issues(B[m[K
+[K[1m[2m[2B› (B[mDo not run any command or tool and do not edit anything. Reply with   [14;1H  exactly this one Markdown line and nothing else: 直接读全文 (/        [15;1H  private/tmp/tester-000/s/000000000000/scratchpad/issue-335/codexrun/  [16;1H  中文目录/主稿-v4.md)[K
+[K[2B• [2mWorking(B[m [2m(0s • (B[m[1mesc(B[m[2m to interrupt)(B[m[K
+[K[1m[2B›(B[m [2mAsk Codex to do anything(B[m[K
+[K
+  GPT-6.2-Astra medium · /private/tmp/tester-000/s/000000000000/        [25;1H  scratchpad/issue-335/codexrun · Do not run any command or tool and do [26;1H  not edit anything. Re…[K[22;3H[?12l[?25h[?25l[?12l[?25h[?25l[2m[19;1H◦(B[m [2mWorking(B[m [2m(0s • (B[m[1mesc(B[m[2m to interrupt)(B[m[K[22;3H[?12l[?25h[?25l[?12l[?25h[?25l[?12l[?25h[?25l[?12l[?25h[?25l[?12l[?25h[?25l[2m[19;1H◦(B[m [2mWorking(B[m [2m(1s • (B[m[1mesc(B[m[2m to interrupt)(B[m[K[22;3H[?12l[?25h[?25l[?12l[?25h[?25l[?12l[?25h[?25l[19;1H• [2mWorking(B[m [2m(1s • (B[m[1mesc(B[m[2m to interrupt)(B[m[K[22;3H[?12l[?25h[?25l[?12l[?25h[?25l[?12l[?25h[?25l[?12l[?25h[?25l[?12l[?25h[?25l[?12l[?25h[?25l[?12l[?25h[?25l[2m[19;1H◦(B[m [2mWorking(B[m [2m(1s • (B[m[1mesc(B[m[2m to interrupt)(B[m[K[22;3H[?12l[?25h[?25l[?12l[?25h[?25l[?12l[?25h[?25l[2m[19;1H◦(B[m [2mWorking(B[m [2m(2s • (B[m[1mesc(B[m[2m to interrupt)(B[m[K[22;3H[?12l[?25h[?25l[?12l[?25h[?25l[?12l[?25h[?25l[?12l[?25h[?25l[2m[19;1H• (B[m[[K[27;1H  [1m←(B[m for agents · [1mesc(B[m to interrupt[14X[14C⚠ 1 warning · [1mf2(B[m to view [22;3H[?12l[?25h[?25l[2m[19;1H• (B[m[直接读全文][K[22;3H[?12l[?25h[?25l[?12l[?25h[?25l[?12l[?25h[?25l[?12l[?25h[?25l[?12l[?25h[?25l[?12l[?25h[?25l[2m[19;1H• (B[m[4m直接读全文(B[m[K[22;3H[?12l[?25h[?25l[?12l[?25h[?25l[?12l[?25h[?25l[27;1H  [1m←(B[m for agents · [1m?(B[m for shortcuts[15X[15C⚠ 1 warning · [1mf2(B[m to view [22;3H[?12l[?25h[?25l[?12l[?25h[?25l[H[K
+  >_ [1mOpenAI Codex(B[m[2m (v0.174.0-alpha.17)(B[m[K
+     [2m/private/tmp/tester-000/s/000000000000/…/issue-335/codexrun(B[m        [4;1H[K[2m
+  To get started, describe a task or try one of these commands:(B[m         [6;1H[K
+  /init[2m - create an AGENTS.md file with instructions for Codex(B[m[K
+  /status[2m - show current session configuration(B[m[K
+  /permissions[2m - choose what Codex is allowed to do(B[m[K
+  /model[2m - choose what model and reasoning effort to use(B[m[K
+  /review[2m - review any changes and find issues(B[m[K[13;1H[K[1m[2m
+› (B[mDo not run any command or tool and do not edit anything. Reply with   [15;1H  exactly this one Markdown line and nothing else: 直接读全文 (/        [16;1H  private/tmp/tester-000/s/000000000000/scratchpad/issue-335/codexrun/  [17;1H  中文目录/主稿-v4.md)[K[19;1H[K[2m
+• (B[m[4m直接读全文(B[m[K[22;1H[K[1m
+›(B[m [2mAsk Codex to do anything(B[m[K
+[K
+  GPT-6.2-Astra medium · /private/tmp/tester-000/s/000000000000/        [26;1H  scratchpad/issue-335/codexrun · 直接阅读全文[K[23;3H[?12l[?25h[?25l[?12l[?25h[?25l[H     [2m/private/tmp/tester-000/s/000000000000/…/issue-335/codexrun(B[m        [2;1H[K[2m
+  To get started, describe a task or try one of these commands:(B[m         [5;1H  /init[2m - create an AGENTS.md file with instructions for Codex(B[m[K
+  /status[2m - show current session configuration(B[m[K
+  /permissions[2m - choose what Codex is allowed to do(B[m[K
+  /model[2m - choose what model and reasoning effort to use(B[m[K
+  /review[2m - review any changes and find issues(B[m[K
+[K
+[K[1m[2m
+› (B[mDo not run any command or tool and do not edit anything. Reply with   [13;1H  exactly this one Markdown line and nothing else: 直接读全文 (/        [14;1H  private/tmp/tester-000/s/000000000000/scratchpad/issue-335/codexrun/  [15;1H  中文目录/主稿-v4.md)[K
+[K
+[K[2m
+• (B[m[4m直接读全文(B[m[K[2m[20;1H  Worked for 3s • 3:02 AM                                               [23;3H[?12l[?25h(B[m[?25l[H  /model[2m - choose what model and reasoning effort to use(B[m[K
+  /review[2m - review any changes and find issues(B[m[K
+[K[1m[2m[2B› (B[mDo not run any command or tool and do not edit anything. Reply with   [6;1H  exactly this one Markdown line and nothing else: 直接读全文 (/        [7;1H  private/tmp/tester-000/s/000000000000/scratchpad/issue-335/codexrun/  [8;1H  中文目录/主稿-v4.md)[K
+[K[2m[2B• (B[m[4m直接读全文(B[m[K
+[K[2m
+  Worked for 3s • 3:02 AM                                               (B[m[14;1H[K
+[K[1m
+›(B[m Again run nothing. Reply with exactly these two Markdown lines and    [17;1H  nothing else: [第四版主稿完整全文包括背景方法结论以及全部附录和参考资 [18;1H  料的详细说明请点这里打开阅读](</private/tmp/tester-000/[K
+  s/000000000000/scratchpad/issue-335/codexrun/中文目录/主稿-v4.md>)    [20;1H  and on the next line [Read the complete fourth draft of the article   [21;1H  with every section and appendix included here](</private/tmp/tester-  [22;1H  000/s/000000000000/scratchpad/issue-335/codexrun/中文目录/主稿-       [23;1H  v4.md>)[K[27;47H[1K[C⚠ 1 warning · [1mf2(B[m to view [23;10H[?12l[?25h[?25l[H[K[1m[2m
+› (B[mDo not run any command or tool and do not edit anything. Reply with   [3;1H  exactly this one Markdown line and nothing else: 直接读全文 (/        [4;1H  private/tmp/tester-000/s/000000000000/scratchpad/issue-335/codexrun/  [5;1H  中文目录/主稿-v4.md)[K
+[K
+[K[2m
+• (B[m[4m直接读全文(B[m[K[2m[10;1H  Worked for 3s • 3:02 AM                                               (B[m[11;1H[K[1m[2m[2B› (B[mAgain run nothing. Reply with exactly these two Markdown lines and    [14;1H  nothing else: 第四版主稿完整全文包括背景方法结论以及全部附录和参考资  [15;1H  料的详细说明请点这里打开阅读 (/private/tmp/tester-000/s/000000000000/ [16;1H  scratchpad/issue-335/codexrun/中文目录/主稿-v4.md) and on the next    [17;1H  line Read the complete fourth draft of the article with every section [18;1H  and appendix included here (/private/tmp/tester-000/s/000000000000/   [19;1H  scratchpad/issue-335/codexrun/中文目录/主稿-v4.md)[K
+[K
+[K
+[K[1m
+›(B[m [2mAsk Codex to do anything(B[m[K[27;1H  [1m←(B[m for agents · [1m?(B[m for shortcuts[15X[15C⚠ 1 warning · [1mf2(B[m to view [23;3H[?12l[?25h[?25l[?12l[?25h[?25l[H  exactly this one Markdown line and nothing else: 直接读全文 (/        [2;1H  private/tmp/tester-000/s/000000000000/scratchpad/issue-335/codexrun/  [3;1H  中文目录/主稿-v4.md)[K
+[K
+[K[2m
+• (B[m[4m直接读全文(B[m[K[2m[8;1H  Worked for 3s • 3:02 AM                                               (B[m[10;1H[K[1m[2m
+› (B[mAgain run nothing. Reply with exactly these two Markdown lines and    [12;1H  nothing else: 第四版主稿完整全文包括背景方法结论以及全部附录和参考资  [13;1H  料的详细说明请点这里打开阅读 (/private/tmp/tester-000/s/000000000000/ [14;1H  scratchpad/issue-335/codexrun/中文目录/主稿-v4.md) and on the next    [15;1H  line Read the complete fourth draft of the article with every section [16;1H  and appendix included here (/private/tmp/tester-000/s/000000000000/   [17;1H  scratchpad/issue-335/codexrun/中文目录/主稿-v4.md)[K
+[K
+[K
+• [2mWorking(B[m [2m(0s • (B[m[1mesc(B[m[2m to interrupt)(B[m[K[23;3H[?12l[?25h[?25l[?12l[?25h[?25l[?12l[?25h[?25l[?12l[?25h[?25l[?12l[?25h[?25l[?12l[?25h[?25l[?12l[?25h[?25l[2m[20;1H◦(B[m [2mWorking(B[m [2m(0s • (B[m[1mesc(B[m[2m to interrupt)(B[m[K[23;3H[?12l[?25h[?25l[?12l[?25h[?25l[?12l[?25h[?25l[?12l[?25h[?25l[?12l[?25h[?25l[?12l[?25h[?25l[2m[20;1H◦(B[m [2mWorking(B[m [2m(1s • (B[m[1mesc(B[m[2m to interrupt)(B[m[K[23;3H[?12l[?25h[?25l[?12l[?25h[?25l[?12l[?25h[?25l[20;1H• [2mWorking(B[m [2m(1s • (B[m[1mesc(B[m[2m to interrupt)(B[m[K[23;3H[?12l[?25h[?25l[?12l[?25h[?25l[?12l[?25h[?25l[?12l[?25h[?25l[?12l[?25h[?25l[?12l[?25h[?25l[2m[20;1H◦(B[m [2mWorking(B[m [2m(1s • (B[m[1mesc(B[m[2m to interrupt)(B[m[K[23;3H[?12l[?25h[?25l[?12l[?25h[?25l[?12l[?25h[?25l[2m[20;1H◦(B[m [2mWorking(B[m [2m(2s • (B[m[1mesc(B[m[2m to interrupt)(B[m[K[23;3H[?12l[?25h[?25l[?12l[?25h[?25l[?12l[?25h[?25l[?12l[?25h[?25l[?12l[?25h[?25l[?12l[?25h[?25l[20;1H• [2mWorking(B[m [2m(2s • (B[m[1mesc(B[m[2m to interrupt)(B[m[K[23;3H[?12l[?25h[?25l[?12l[?25h[?25l[?12l[?25h[?25l[?12l[?25h[?25l[?12l[?25h[?25l[?12l[?25h[?25l[?12l[?25h[?25l[2m[20;1H◦(B[m [2mWorking(B[m [2m(3s • (B[m[1mesc(B[m[2m to interrupt)(B[m[K[23;3H[?12l[?25h[?25l[?12l[?25h[?25l[?12l[?25h[?25l[?12l[?25h[?25l[?12l[?25h[?25l[?12l[?25h[?25l[20;1H• [2mWorking(B[m [2m(3s • (B[m[1mesc(B[m[2m to interrupt)(B[m[K[23;3H[?12l[?25h[?25l[?12l[?25h[?25l[2m[20;1H• (B[m[第四版[K[27;1H  [1m←(B[m for agents · [1mesc(B[m to interrupt[14X[14C⚠ 1 warning · [1mf2(B[m to view [23;3H[?12l[?25h[?25l[2m[20;1H• (B[m[第四版主稿完整全文包括背景方法结论以及全部[K[23;3H[?12l[?25h[?25l[?12l[?25h[?25l[?12l[?25h[?25l[?12l[?25h[?25l[H  private/tmp/tester-000/s/000000000000/scratchpad/issue-335/codexrun/  [2;1H  中文目录/主稿-v4.md)[K
+[K[2m[2B• (B[m[4m直接读全文(B[m[K
+[K[2m
+  Worked for 3s • 3:02 AM                                               (B[m[8;1H[K[1m[2m[2B› (B[mAgain run nothing. Reply with exactly these two Markdown lines and    [11;1H  nothing else: 第四版主稿完整全文包括背景方法结论以及全部附录和参考资  [12;1H  料的详细说明请点这里打开阅读 (/private/tmp/tester-000/s/000000000000/ [13;1H  scratchpad/issue-335/codexrun/中文目录/主稿-v4.md) and on the next    [14;1H  line Read the complete fourth draft of the article with every section [15;1H  and appendix included here (/private/tmp/tester-000/s/000000000000/   [16;1H  scratchpad/issue-335/codexrun/中文目录/主稿-v4.md)[K
+[K[2m[2B• (B[m[第四版主稿完整全文包括背景方法结论以及全部附录和参考资料的详细说明请 [20;1H  点这里打开阅读][K[23;3H[?12l[?25h[?25l[?12l[?25h[?25l[?12l[?25h[?25l[?12l[?25h[?25l[?12l[?25h[?25l[?12l[?25h[?25l[?12l[?25h[?25l[?12l[?25h[?25l[?12l[?25h[?25l[?12l[?25h[?25l[1m[2m[H› (B[mDo not run any command or tool and do not edit anything. Reply with   [2;1H  exactly this one Markdown line and nothing else: 直接读全文 (/        [3;1H  private/tmp/tester-000/s/000000000000/scratchpad/issue-335/codexrun/  [4;1H  中文目录/主稿-v4.md)[K
+[K[2m[2B• (B[m[4m直接读全文(B[m[K[2m[9;1H  Worked for 3s • 3:02 AM                                               (B[m[10;1H[K
+[K[1m[2m
+› (B[mAgain run nothing. Reply with exactly these two Markdown lines and    [13;1H  nothing else: 第四版主稿完整全文包括背景方法结论以及全部附录和参考资  [14;1H  料的详细说明请点这里打开阅读 (/private/tmp/tester-000/s/000000000000/ [15;1H  scratchpad/issue-335/codexrun/中文目录/主稿-v4.md) and on the next    [16;1H  line Read the complete fourth draft of the article with every section [17;1H  and appendix included here (/private/tmp/tester-000/s/000000000000/   [18;1H  scratchpad/issue-335/codexrun/中文目录/主稿-v4.md)[K
+[K
+  [Read[K[23;3H[?12l[?25h[?25l[H  中文目录/主稿-v4.md)[K
+[K
+[K[2m
+• (B[m[4m直接读全文(B[m[K[2m[6;1H  Worked for 3s • 3:02 AM                                               (B[m[7;1H[K[1m[2m[2B› (B[mAgain run nothing. Reply with exactly these two Markdown lines and    [10;1H  nothing else: 第四版主稿完整全文包括背景方法结论以及全部附录和参考资  [11;1H  料的详细说明请点这里打开阅读 (/private/tmp/tester-000/s/000000000000/ [12;1H  scratchpad/issue-335/codexrun/中文目录/主稿-v4.md) and on the next    [13;1H  line Read the complete fourth draft of the article with every section [14;1H  and appendix included here (/private/tmp/tester-000/s/000000000000/   [15;1H  scratchpad/issue-335/codexrun/中文目录/主稿-v4.md)[K
+[K
+[K[2m
+• (B[m[4m第四版主稿完整全文包括背景方法结论以及全部附录和参考资料的详细说明请点(B[m[19;1H  [Read the complete fourth draft of the article with every section and [20;1H  appendix included[K[23;3H[?12l[?25h[?25l[?12l[?25h[?25l[H[K[2m[2B• (B[m[4m直接读全文(B[m[K
+[K[2m
+  Worked for 3s • 3:02 AM                                               (B[m[6;1H[K[1m[2m[2B› (B[mAgain run nothing. Reply with exactly these two Markdown lines and    [9;1H  nothing else: 第四版主稿完整全文包括背景方法结论以及全部附录和参考资  [10;1H  料的详细说明请点这里打开阅读 (/private/tmp/tester-000/s/000000000000/ [11;1H  scratchpad/issue-335/codexrun/中文目录/主稿-v4.md) and on the next    [12;1H  line Read the complete fourth draft of the article with every section [13;1H  and appendix included here (/private/tmp/tester-000/s/000000000000/   [14;1H  scratchpad/issue-335/codexrun/中文目录/主稿-v4.md)[K
+[K[2m[2B• (B[m[4m第四版主稿完整全文包括背景方法结论以及全部附录和参考资料的详细说明请点(B[m[18;1H  [4m这里打开阅读(B[m[K[23;3H[?12l[?25h[?25l[?12l[?25h[?25l[?12l[?25h[?25l[?12l[?25h[?25l[20;1H  appendix included here][K[23;3H[?12l[?25h[?25l[?12l[?25h[?25l[?12l[?25h[?25l[?12l[?25h[?25l[?12l[?25h[?25l[19;1H  [4mRead the complete fourth draft of the article with every section and(B[m  [20;1H  [4mappendix included here(B[m[K[23;3H[?12l[?25h[?25l[?12l[?25h[?25l[?12l[?25h[?25l[27;1H  [1m←(B[m for agents · [1m?(B[m for shortcuts[15X[15C⚠ 1 warning · [1mf2(B[m to view [23;3H[?12l[?25h[?25l[?12l[?25h[?25l[1m[2m[H› (B[mDo not run any command or tool and do not edit anything. Reply with … [2m[3;1H  Worked for 3s • 3:02 AM                                               (B[m[5;1H[K[1m[2m
+› (B[mAgain run nothing. Reply with exactly these two Markdown lines and    [7;1H  nothing else: 第四版主稿完整全文包括背景方法结论以及全部附录和参考资  [8;1H  料的详细说明请点这里打开阅读 (/private/tmp/tester-000/s/000000000000/ [9;1H  scratchpad/issue-335/codexrun/中文目录/主稿-v4.md) and on the next    [10;1H  line Read the complete fourth draft of the article with every section [11;1H  and appendix included here (/private/tmp/tester-000/s/000000000000/   [12;1H  scratchpad/issue-335/codexrun/中文目录/主稿-v4.md)[K
+[K
+[K[2m
+• (B[m[4m第四版主稿完整全文包括背景方法结论以及全部附录和参考资料的详细说明请点(B[m[16;1H  [4m这里打开阅读(B[m[K
+  [4mRead the complete fourth draft of the article with every section and(B[m  [18;1H  [4mappendix included here(B[m[K
+[K[2m
+  Worked for 5s • 3:03 AM                                               [23;3H[?12l[?25h(B[m
