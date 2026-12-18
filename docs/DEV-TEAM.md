@@ -34,7 +34,8 @@ agent can be given the same file to read.
 7. Before a release, a Tester checks the candidate while a `shifu-release` agent prepares the pull request for the
    Release manager. The release pull request is reviewed and merged as in steps 5 and 6. When the conditions of
    AGENTS.md rule 3 hold, the Release manager then tags, publishes and, after checking them again, approves the
-   update run, and tells Eddie what went out and what the Tester could not verify. When one fails, the Tester's
+   update run, has the Tester run the post-release on-screen check, and then tells Eddie once what went out, what
+   the check showed and what could not be verified. When one fails, the Tester's
    report goes to Eddie first; the tag and the update each wait for his yes.
 
 ## The standing loop
@@ -105,6 +106,20 @@ kept here.
     left, and its workspace's name (not a full path: the repository is public). Step 1 of the standing loop starts by reading the open drafts, and a draft whose owner
     has ended is picked up like any other work. A release pull request is the exception: its claim passes only as
     CONTRIBUTING.md section 5 says.
+- **Eval 2 (December 18, 2026): stop review spirals early, and finish a release before calling it done.** #478, a P2,
+  grew to 19 files and nine independent reviews, each blocking on a new case of one family (cleanup armed on a path
+  the test did not create); builders ran nine and six Codex self-review rounds on #468 and #475. 0.4.31 was announced
+  before the post-release on-screen check, and the Lead sent Eddie dozens of replies that only said work was still
+  running.
+  - A Builder runs `codex review` at most twice. A P0 or P1 it still reports after that goes into the description
+    for the Reviewer, and is fixed in that pull request only when a failing test reproduces it.
+  - After two independent reviews that block on the same family of finding, the Lead does not send the pull request
+    round again unchanged: it has the Builder remove the family by design (for cleanup: create, then arm; act only
+    in what this process created), or cuts the change back to its issue. If neither ends it, the Lead asks Eddie.
+  - A release is done when the feed offers it, the site serves it, and the Tester's post-release on-screen check
+    with screenshots is in. The smoke test runs on the commit its claim names. The Lead tells Eddie once, then.
+  - A pull request description never contains "close", "fix" or "resolve" followed by an issue number unless it
+    means it: GitHub closes the issue even when the sentence says it does not.
 
 ## What every role keeps to
 
