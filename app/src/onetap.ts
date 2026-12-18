@@ -45,6 +45,8 @@ let pointer: Press | null = null;
 let key: Press | null = null;
 /** Each watched list (see `watchRows`) and when its rows last moved. */
 const lists = new Map<Element, number>();
+/** When something over each watched list last went and showed the rows under it (`noteMovedAround`). */
+const uncovered = new Map<Element, number>();
 const owners = new WeakMap<Element, () => string | null>();
 /** The buttons that may spare a scroll, and the control each one spares it for (`bindPress`'s `spares`): Not now,
  *  for itself and its times. Answer buttons have none. */
@@ -154,7 +156,9 @@ export function noteMoved(list: Element, at = now()): void {
  *  closed and showed what was under it): a press that began just before is not taken. */
 export function noteMovedAround(inside: Element, at = now()): void {
   const list = listOf(inside);
-  if (list) noteMoved(list, at);
+  if (!list) return;
+  noteMoved(list, at);
+  uncovered.set(list, at);
 }
 
 /** Watches `list`, whose children are rows with one-tap buttons: a row added, removed or reordered, or one that
@@ -207,8 +211,10 @@ export function bindPress(button: HTMLElement, identity: () => string | null, sp
 }
 
 /** At `button`'s `click`: the wait the press showed when it began, null when there was no press, or `MOVED` when the
- *  press began elsewhere or the rows moved under it. The owner compares the wait with the one it shows now. */
-export function takePress(button: HTMLElement, click: { detail?: number }): Pressed {
+ *  press began elsewhere or the rows moved under it. The owner compares the wait with the one it shows now.
+ *  `uncoveredOnly`: of the rows' moves, only what lay over them going counts (`noteMovedAround`), for a button whose
+ *  own row changes height as one types in it (a reply draft's Send and Cancel). */
+export function takePress(button: HTMLElement, click: { detail?: number }, uncoveredOnly = false): Pressed {
   // A click from the keyboard (Space or Enter on a focused button, Enter in a form) or from assistive technology
   // has no click count; a pointer's has.
   if (click.detail === 0) {
@@ -227,7 +233,7 @@ export function takePress(button: HTMLElement, click: { detail?: number }): Pres
   // A wait that changed under the press is the owner's to tell: it says so in its own words.
   if (identity !== (owners.get(button)?.() ?? null)) return identity;
   const list = listOf(button);
-  const moved = list ? movedFor(list, button) : -Infinity;
+  const moved = !list ? -Infinity : uncoveredOnly ? uncovered.get(list) ?? -Infinity : movedFor(list, button);
   if (moved >= p.at || p.at - moved < SETTLE_MS) return MOVED;
   return identity;
 }
@@ -238,6 +244,7 @@ export function resetPresses(): void {
   key = null;
   aim = null;
   lists.clear();
+  uncovered.clear();
   aimed.clear();
   aimedWait.clear();
   scrollers.clear();

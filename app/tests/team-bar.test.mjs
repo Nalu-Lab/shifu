@@ -1930,6 +1930,42 @@ scene("Not now pressed again just after a scroll that moved the rows says so and
   expect(await snoozeCalls(page)).toHaveLength(0);
 });
 
+for (const [press, kept] of [["Send", "sends nothing"], ["Cancel", "keeps the draft"]]) {
+  scene(`a press on the next row's draft ${press} just as a menu above closes (its wait replaced) ${kept}`, async (open) => {
+    const page = await open(twoFinished());
+    await page.setViewportSize({ width: 1200, height: 600 });
+    await expect.poll(() => listed(page)).toEqual(["Review release PR", "Login bug"]);
+    const [upper, lower] = [waitRow(page, "Review release PR"), waitRow(page, "Login bug")];
+    await scrollTo(page, await upper.evaluate((r) => r.getBoundingClientRect().top - document.querySelector(".side-scroll").getBoundingClientRect().top - 10));
+    await lower.getByRole("button", { name: "Reply…", exact: true }).click();
+    await lower.getByRole("textbox").fill("half a thought");
+    const target = lower.getByRole("button", { name: press, exact: true });
+    const notNow = upper.getByRole("button", { name: "Not now", exact: true });
+    await notNow.scrollIntoViewIfNeeded();
+    await settle(page);
+    await notNow.click();
+    await expect.poll(() => upper.locator(".wait-snooze-menu").isVisible()).toBe(true);
+    // The upper row's times open over the rows below; in a narrow sidebar, at some hours, over this button. A click
+    // aimed at one of them as they close lands here: the menu closing counts as the rows moving, for Send and Cancel
+    // too, wherever the times lay.
+    const [x, y] = centre(await target.boundingBox());
+    await page.mouse.move(x, y);
+    await settle(page);
+    await emitAgents(page, `(a) => a.name === "codex-r" ? { ...a, wait_id: "wait-A2" } : a`);
+    await expect.poll(() => upper.locator(".wait-snooze-menu").isVisible()).toBe(false);
+    await page.mouse.click(x, y);
+    await expect.poll(() => lower.locator(".wait-reply-status").allTextContents()).toContainEqual(expect.stringMatching(/list just changed\. nothing was sent/i));
+    expect(await replyCalls(page)).toHaveLength(0);
+    expect(await lower.getByRole("textbox").inputValue()).toBe("half a thought");
+    if (press !== "Send") return;
+    // Kept, the draft is sent by a press once the rows have settled.
+    await settle(page);
+    await page.mouse.click(...centre(await target.boundingBox()));
+    await expect.poll(() => replyCalls(page)).toHaveLength(1);
+    expect((await replyCalls(page))[0]).toMatchObject({ name: "claude-s", text: "half a thought" });
+  });
+}
+
 scene("Show all from the keyboard takes it to the first sign-off it shows; Show fewer stays in view", async (open) => {
   const sample = twoFinished();
   const many = Array.from({ length: 30 }, (_, n) => task(`t-many-${n}`, `Signed task ${n}`, 10 + n, []));

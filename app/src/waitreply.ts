@@ -209,7 +209,21 @@ export class WaitReply {
       this.feedback.textContent = "";
       this.button.focus();
     };
-    cancel.addEventListener("click", close);
+    // A menu over the form (another row's times) that closes as a press begins, because its wait was replaced, shows
+    // Send or Cancel under a click aimed at the menu: that press sends nothing and keeps the draft (#457). Only that
+    // counts, not the row's own height changing as one types.
+    bindPress(send, () => this.identity);
+    bindPress(cancel, () => this.identity);
+    send.addEventListener("click", (e) => {
+      if (takePress(send, e, true) !== MOVED) return;
+      // The submit this click would make is not made.
+      e.preventDefault();
+      this.feedback.textContent = movedText();
+    });
+    cancel.addEventListener("click", (e) => {
+      if (takePress(cancel, e, true) === MOVED) this.feedback.textContent = movedText();
+      else close();
+    });
     form.addEventListener("keydown", (e) => {
       if (e.key === "Escape" && !e.isComposing) { e.preventDefault(); close(); }
       if (e.key === "Enter" && e.isComposing) e.preventDefault();
