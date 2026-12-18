@@ -1,4 +1,4 @@
-import { createDockview, themeDark } from "dockview";
+import { createDockview, getGridLocation, themeDark } from "dockview";
 import type {
   DockviewApi,
   AddPanelOptions,
@@ -181,6 +181,12 @@ class EmptyState implements IWatermarkRenderer {
 const MIN_BESIDE_WIDTH = 420;
 const MIN_BESIDE_HEIGHT = 240;
 
+/** A group `openFile` makes beside a conversation for previews has an id that says so. Dockview saves group ids
+ *  with the layout and gives them back when a task is switched to or the app starts, so the layout itself tells
+ *  which groups are preview groups and none is forgotten on the way (#488). */
+const PREVIEW_GROUP = "preview-";
+const isPreviewGroup = (group: { id: string }) => group.id.startsWith(PREVIEW_GROUP);
+
 /** Where a preview opened from the conversation in `group` goes: right while both halves stay wide enough, else
  *  below while both stay tall enough, else nowhere (a tab in its group). */
 function splitFor(group: { width: number; height: number }): "right" | "below" | null {
@@ -223,9 +229,10 @@ export class Workspace {
       this.open(name, { group: e.group, direction: POSITION_TO_DIRECTION[e.position], index: e.index });
     });
     this.api.onDidActivePanelChange((e) => hooks.activeChanged(e.panel && !isFilePanel(e.panel.id) ? e.panel.id : null));
-    // The sizes before a change, for a preview group's room to go back where it came from (`openFile`).
+    // The sizes and places before a change, for a preview group's room to go back where it came from (`openFile`).
     this.api.onDidLayoutChange(() => {
       this.sizes = new Map(this.api.groups.map((g) => [g.id, { width: g.width, height: g.height }]));
+      this.besides = this.previewNeighbours();
     });
     this.api.onDidRemoveGroup((group) => this.previewGroupGone(group));
     // Told from the user's own click or key, not from the panel becoming active: that also happens when a layout
@@ -541,48 +548,67 @@ export class Workspace {
     if (existing) {
       if (fromGroup && existing.group === fromGroup && fromGroup.panels.some((p) => !isFilePanel(p.id))) {
         if (reuse) existing.api.moveTo({ group: reuse, position: "center" });
-        else if (split) this.besideKeepingSizes(fromGroup, split, () => {
-          existing.api.moveTo({ group: fromGroup, position: DIRECTION_TO_POSITION[split] });
-          return existing.group;
-        });
+        else if (split) this.besideKeepingSizes(fromGroup, split, (made) => existing.api.moveTo({ group: made, position: "center" }));
       }
       existing.api.setActive();
       existing.api.updateParameters({ path, line });
       return;
     }
-    const group = reuse ?? fromGroup ?? this.api.activeGroup;
-    const add = (direction: Direction) => this.api.addPanel({
+    const add = (group: DockviewGroupPanel | undefined) => this.api.addPanel({
       id,
       title: path.split("/").pop() ?? path,
       component: "file",
       params: { path, line },
-      ...(group ? { position: { referenceGroup: group, direction } } : {}),
+      ...(group ? { position: { referenceGroup: group, direction: "within" } } : {}),
     });
-    if (split && fromGroup) this.besideKeepingSizes(fromGroup, split, () => add(split).group);
-    else add("within");
+    if (split && fromGroup) this.besideKeepingSizes(fromGroup, split, add);
+    else add(reuse ?? fromGroup ?? this.api.activeGroup);
   }
 
-  /** Preview groups made by `openFile`, and the conversation group each took its room from. */
-  private readonly previewGroups = new Map<string, string>();
   /** Every group's size at the last layout change: what the groups had before one was removed. */
   private sizes = new Map<string, { width: number; height: number }>();
+  /** At the last layout change, each preview group and the group beside it (`previewNeighbours`). */
+  private besides = new Map<string, string>();
 
-  /** A preview group made beside a conversation that is still open, if any. */
+  /** A preview group that holds previews only (a conversation dragged into one makes it an ordinary group). */
   private previewGroup(): DockviewGroupPanel | undefined {
-    for (const id of this.previewGroups.keys()) {
-      const group = this.api.getGroup(id);
-      if (group && group.panels.length > 0 && group.panels.every((p) => isFilePanel(p.id))) return group as DockviewGroupPanel;
-    }
-    return undefined;
+    return this.api.groups.find((g) => isPreviewGroup(g) && g.panels.length > 0 && g.panels.every((p) => isFilePanel(p.id)));
   }
 
-  /** Runs `make`, which adds a group beside `from` on side `split`, then gives every group but those two its old
-   *  size back: dockview shares a row out evenly when a group joins it. */
-  private besideKeepingSizes(from: DockviewGroupPanel, split: "right" | "below", make: () => { id: string }): void {
+  /** Each preview group and the group whose room it has: the one before it in its row or column, where `openFile`
+   *  puts it, else the one after it; none when that place holds a split of its own. Read from where the groups are
+   *  in the grid, so it holds for a layout that was saved and restored too. */
+  private previewNeighbours(): Map<string, string> {
+    const pairs = new Map<string, string>();
+    const previews = this.api.groups.filter(isPreviewGroup);
+    if (!previews.length) return pairs;
+    // getGridLocation throws for an element outside the grid, and the layout's save listens to the same event: a
+    // group that is not in the grid (none is, today) is left out instead.
+    const where = (g: DockviewGroupPanel) => (g.element.parentElement ? getGridLocation(g.element) : null);
+    const at = new Map(this.api.groups.flatMap((g) => {
+      const place = where(g);
+      return place ? [[place.join(), g.id] as const] : [];
+    }));
+    for (const g of previews) {
+      const place = where(g);
+      if (!place) continue;
+      const i = place[place.length - 1];
+      const sibling = (j: number) => at.get([...place.slice(0, -1), j].join());
+      const beside = sibling(i - 1) ?? sibling(i + 1);
+      if (beside) pairs.set(g.id, beside);
+    }
+    return pairs;
+  }
+
+  /** Makes a preview group beside `from` on side `split`, has `fill` put the preview in it, then gives every group
+   *  but those two its old size back: dockview shares a row out evenly when a group joins it. */
+  private besideKeepingSizes(from: DockviewGroupPanel, split: "right" | "below", fill: (made: DockviewGroupPanel) => void): void {
     const before = new Map(this.api.groups.map((g) => [g.id, { width: g.width, height: g.height }]));
     const own = before.get(from.id)!;
-    const made = make();
-    this.previewGroups.set(made.id, from.id);
+    let n = 1;
+    while (this.api.getGroup(PREVIEW_GROUP + n)) n++;
+    const made = this.api.addGroup({ id: PREVIEW_GROUP + n, referenceGroup: from, direction: split });
+    fill(made);
     const half = split === "right" ? { width: Math.floor(own.width / 2) } : { height: Math.floor(own.height / 2) };
     const want = new Map(before);
     want.set(from.id, split === "right" ? { ...own, width: own.width - half.width! } : { ...own, height: own.height - half.height! });
@@ -600,12 +626,11 @@ export class Workspace {
     }
   }
 
-  /** A preview group made by `openFile` closed: its room goes back to the conversation it came from, and the other
-   *  groups keep the sizes they had. */
+  /** A preview group made by `openFile` closed: its room goes back to the group beside it (the conversation it came
+   *  from), and the other groups keep the sizes they had. */
   private previewGroupGone(group: DockviewGroupPanel): void {
-    const from = this.previewGroups.get(group.id);
+    const from = isPreviewGroup(group) ? this.besides.get(group.id) : undefined;
     if (from === undefined) return;
-    this.previewGroups.delete(group.id);
     const gone = this.sizes.get(group.id);
     const own = this.sizes.get(from);
     if (!gone || !own || !this.api.getGroup(from)) return;
