@@ -108,10 +108,26 @@ jobs:
       - run: sudo apt-get update && sudo apt-get install -y libwebkit2gtk-4.1-dev
       - run: cargo check --locked --all-targets --manifest-path src-tauri/Cargo.toml
 
+  # The shifu web runtime's own tests, and the desktop scene files: each scene starts Vite in app/ and drives a headless
+  # Chromium. One after another they took 12-15 minutes, so they run in parts, each on a runner of its own (no Vite
+  # cache shared), balanced by the seconds each file took on CI. app/tests/scene-parts.mjs lists the parts, and fails
+  # the part when a scene file is in no part or in two, or when it lists another number of parts than this matrix.
   web:
-    name: shifu web runtime (real headless Chromium)
+    name: shifu web runtime, part ${{ matrix.part }} of ${{ strategy.job-total }}
     if: github.event_name != 'schedule'
     runs-on: ubuntu-latest
+    strategy:
+      # Every part runs to the end, so one failure does not hide another.
+      fail-fast: false
+      matrix:
+        part: [1, 2, 3]
+    # One output per part, set by that part alone and only once its tests have passed (the last step). The gate below
+    # needs all of them: GitHub can report the matrix as a whole as `success` when a part was cancelled before it got
+    # a runner (https://github.com/orgs/community/discussions/211624).
+    outputs:
+      part1: ${{ steps.passed.outputs.part1 }}
+      part2: ${{ steps.passed.outputs.part2 }}
+      part3: ${{ steps.passed.outputs.part3 }}
     defaults:
       run:
         working-directory: web
@@ -127,14 +143,41 @@ jobs:
       - run: |
           node test/ci-connector.cjs serve &
           for i in $(seq 1 30); do nc -z 127.0.0.1 9339 && break; sleep 1; done
-      - run: npm test
+      # web/'s own tests run once, in the part with the fewest seconds of scenes.
+      - if: matrix.part == 1
+        run: npm test
         env:
           SHIFU_TEST_CONNECTOR: ${{ github.workspace }}/web/test/ci-connector.cjs
-      - name: Exercise the desktop update card in the shared browser
+      - name: Exercise this part's desktop scenes in the shared browser
         working-directory: app
         run: |
           npm ci
-          # One file at a time: both start Vite in app/ and share its dependency cache.
-          npm test -- --no-file-parallelism tests/update-card.test.mjs tests/sidebar-resize.test.mjs tests/preview-sandbox.test.mjs tests/codex-title-real-bytes.test.mjs tests/task-lead.test.mjs tests/task-record.test.mjs tests/sleep-idle.test.mjs tests/team-bar.test.mjs tests/computer-watch.test.mjs tests/idle-animations.test.mjs tests/image-beside.test.mjs tests/since-looked.test.mjs tests/sidebar-count.test.mjs tests/sidebar-current-row.test.mjs tests/large-drop.test.mjs tests/composition-wrap.test.mjs tests/guide-recorded.test.mjs
+          files=$(node tests/scene-parts.mjs "$PART" "$PARTS")
+          # One file at a time: they all start Vite in app/ and share its dependency cache.
+          npm test -- --no-file-parallelism $files
         env:
+          PART: ${{ matrix.part }}
+          PARTS: ${{ strategy.job-total }}
           SHIFU_TEST_CONNECTOR: ${{ github.workspace }}/web/test/ci-connector.cjs
+      - id: passed
+        run: echo "part$PART=passed" >> "$GITHUB_OUTPUT"
+        env:
+          PART: ${{ matrix.part }}
+
+  # The check the ruleset "main moves only through pull requests" requires, under the name it has always had: green
+  # only when every part above passed, by the matrix's result and by each part's own output. It runs even when a part
+  # failed or was cancelled (a check that is skipped counts as passed), and fails then.
+  web-gate:
+    name: shifu web runtime (real headless Chromium)
+    needs: web
+    if: always() && github.event_name != 'schedule'
+    runs-on: ubuntu-latest
+    steps:
+      - run: |
+          if [ "$RESULT" != success ] || [ "$PASSED" != "1=passed 2=passed 3=passed" ]; then
+            echo "::error::Not every part of the shifu web runtime passed (result: $RESULT; parts: $PASSED)"
+            exit 1
+          fi
+        env:
+          RESULT: ${{ needs.web.result }}
+          PASSED: 1=${{ needs.web.outputs.part1 }} 2=${{ needs.web.outputs.part2 }} 3=${{ needs.web.outputs.part3 }}
