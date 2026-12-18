@@ -178,7 +178,7 @@ fn in_private_tmux(test: &str) -> Option<Ending> {
         });
         return Some(Ending { _server: TmuxServer::new(shifu::tmux::find_tmux_bin(), socket) });
     }
-    let output = run_in_private_tmux(test, &[], || {});
+    let output = run_in_private_tmux(test, &[], |_| {});
     assert!(output.status.success(), "{}\n{}", String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
     None
 }
@@ -207,14 +207,16 @@ fn issued_socket() -> Result<String, String> {
     Ok(socket)
 }
 
-/// Runs `test` in a child with its own home and tmux socket, and `env` added, and returns how it went. `then` runs
-/// once the child has ended, before this process ends what the child may have left.
-fn run_in_private_tmux(test: &str, env: &[(&str, &OsStr)], then: impl FnOnce()) -> std::process::Output {
+/// Runs `test` in a child with its own home and tmux socket, and `env` added, and returns how it went. `then` is
+/// given the child's home once the child has ended, before this process ends what the child may have left and
+/// removes that home.
+fn run_in_private_tmux(test: &str, env: &[(&str, &OsStr)], then: impl FnOnce(&Path)) -> std::process::Output {
     static NEXT: AtomicUsize = AtomicUsize::new(0);
-    let dir = common::test_dir::root().join(format!("shifu-memory-{}-{test}", std::process::id()));
-    fs::create_dir_all(&dir).unwrap();
-    // One socket per child, though tests run side by side.
-    let socket = format!("shifu-memory-test-{}-{}", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed));
+    // One home and one socket per child, though tests run side by side; the home is new (made here, never found).
+    let n = NEXT.fetch_add(1, Ordering::Relaxed);
+    let dir = common::test_dir::root().join(format!("shifu-memory-{}-{n}-{test}", std::process::id()));
+    fs::create_dir(&dir).unwrap_or_else(|e| panic!("could not make {}: {e}", dir.display()));
+    let socket = format!("shifu-memory-test-{}-{n}", std::process::id());
     fs::write(dir.join(ISSUED), &socket).unwrap();
     // The child's own `Ending` stops it; this one, and the groups the child wrote down, do what a child that could
     // not is left with (killed, say).
@@ -229,7 +231,7 @@ fn run_in_private_tmux(test: &str, env: &[(&str, &OsStr)], then: impl FnOnce()) 
         .env_remove("TMUX_PANE")
         .output()
         .unwrap();
-    then();
+    then(&dir);
     let left = ProcessGroups::new();
     left.add_lines(&fs::read_to_string(dir.join(PANE_GROUPS)).unwrap_or_default());
     drop(left);
@@ -238,12 +240,17 @@ fn run_in_private_tmux(test: &str, env: &[(&str, &OsStr)], then: impl FnOnce()) 
     output
 }
 
-/// Run as a child of `no_process_a_test_starts_outlives_it` only: starts conversations the way the tests above do,
-/// ones whose processes a hangup does not end, writes the ids of all their processes to the file named, and then
-/// passes, panics, or is killed, as `SHIFU_MEMORY_END` says.
+/// The file in its home that a child of `no_process_a_test_starts_outlives_it` writes the ids of its processes to.
+const RECORDED: &str = "recorded-pids";
+
+/// Run as a child of `no_process_a_test_starts_outlives_it` only (anywhere else it does nothing): starts
+/// conversations the way the tests above do, ones whose processes a hangup does not end, writes the ids of all their
+/// processes to [`RECORDED`] in its home, and then passes, panics, or is killed, as `SHIFU_MEMORY_END` says.
 #[test]
 fn child_starts_agents_a_hangup_does_not_end() {
-    let Some(file) = std::env::var_os("SHIFU_MEMORY_PIDS") else { return };
+    if std::env::var_os("SHIFU_MEMORY_TEST_CHILD").is_none() {
+        return;
+    }
     let Some(_ending) = in_private_tmux("child_starts_agents_a_hangup_does_not_end") else { return };
     let home = agent::shifu_home();
     let socket = std::env::var("SHIFU_SOCKET").unwrap();
@@ -271,7 +278,10 @@ fn child_starts_agents_a_hangup_does_not_end() {
     pids.extend(pane_pids.split_whitespace().map(|p| p.parse::<i32>().unwrap()));
     pids.sort();
     pids.dedup();
-    fs::write(&file, pids.iter().map(|p| p.to_string()).collect::<Vec<_>>().join(" ")).unwrap();
+    // Only into the home its parent made, and only as a new file: one already there is not this child's.
+    let recorded = home.join(RECORDED);
+    let mut file = fs::OpenOptions::new().write(true).create_new(true).open(&recorded).unwrap_or_else(|e| panic!("refusing to write {}: {e}", recorded.display()));
+    std::io::Write::write_all(&mut file, pids.iter().map(|p| p.to_string()).collect::<Vec<_>>().join(" ").as_bytes()).unwrap();
     match std::env::var("SHIFU_MEMORY_END").as_deref() {
         Ok("panic") => panic!("this child fails on purpose"),
         // As an interrupted run is: no guard runs.
@@ -289,20 +299,18 @@ fn child_starts_agents_a_hangup_does_not_end() {
 #[test]
 fn no_process_a_test_starts_outlives_it() {
     for end in ["pass", "panic", "kill"] {
-        let dir = common::test_dir::TestDir::new("memory-pids");
-        let file = dir.join("pids");
-        let env = [("SHIFU_MEMORY_PIDS", file.as_os_str()), ("SHIFU_MEMORY_END", OsStr::new(end))];
-        let recorded = || -> Vec<i32> { fs::read_to_string(&file).unwrap_or_default().split_whitespace().map(|p| p.parse().unwrap()).collect() };
-        // A child that passed or panicked ended everything itself, before its parent's step: that is checked first.
-        let mut left_by_child = Vec::new();
-        let out = run_in_private_tmux("child_starts_agents_a_hangup_does_not_end", &env, || {
+        let env = [("SHIFU_MEMORY_END", OsStr::new(end))];
+        let (mut pids, mut left_by_child) = (Vec::<i32>::new(), Vec::new());
+        let out = run_in_private_tmux("child_starts_agents_a_hangup_does_not_end", &env, |home| {
+            let recorded = fs::read_to_string(home.join(RECORDED)).unwrap_or_default();
+            pids = recorded.split_whitespace().map(|p| p.parse().unwrap()).collect();
+            // A child that passed or panicked ended everything itself, before its parent's step: that is checked first.
             if end != "kill" {
-                left_by_child = recorded().into_iter().filter(|pid| still_running(*pid)).collect();
+                left_by_child = pids.iter().copied().filter(|pid| still_running(*pid)).collect();
             }
         });
         let report = format!("{}\n{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
         assert_eq!(out.status.success(), end == "pass", "{end}: {report}");
-        let pids = recorded();
         // The three agents with their children, and the other processes in the server's panes (the first pane's,
         // and the one the moved agent's pane was given).
         assert_eq!(pids.len(), 11, "{pids:?}");
@@ -327,14 +335,15 @@ fn a_child_started_by_hand_leaves_the_server_it_was_given_alone() {
     let pane_pid: i32 = tmux(&socket, &["-f", "/dev/null", "new-session", "-d", "-P", "-F", "#{pane_pid}", "-s", "keep", "sleep 600"]).parse().unwrap();
     let server_pid: i32 = tmux(&socket, &["display-message", "-p", "#{pid}"]).parse().unwrap();
     let home = common::test_dir::TestDir::new("memory-by-hand");
-    let pids = home.join("pids");
+    // A file of someone else's where the child would write its own.
+    let sentinel = home.join(RECORDED);
+    fs::write(&sentinel, "not the test's").unwrap();
     for test in ["child_starts_agents_a_hangup_does_not_end", "conversations_are_measured_and_idle_ones_close_resumably"] {
         let out = Command::new(std::env::current_exe().unwrap())
             .args(["--exact", test, "--nocapture"])
             .env("SHIFU_MEMORY_TEST_CHILD", "1")
             .env("SHIFU_SOCKET", &socket)
             .env("SHIFU_HOME", home.path())
-            .env("SHIFU_MEMORY_PIDS", &pids)
             .env("SHIFU_MEMORY_END", "panic")
             .env_remove("TMUX")
             .env_remove("TMUX_PANE")
@@ -343,10 +352,33 @@ fn a_child_started_by_hand_leaves_the_server_it_was_given_alone() {
         let report = format!("{}\n{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
         assert!(alive(server_pid) && alive(pane_pid), "{test}: the server or its pane was ended: {report}");
         assert_eq!(tmux(&socket, &["list-sessions", "-F", "#{session_name}"]), "keep", "{test}: it ran on the server: {report}");
-        assert!(!pids.exists() && !home.join(PANE_GROUPS).exists(), "{test}: it ran: {report}");
+        assert_eq!(fs::read_to_string(&sentinel).unwrap(), "not the test's", "{test}: it wrote over a file: {report}");
+        assert!(!home.join(PANE_GROUPS).exists(), "{test}: it ran: {report}");
         assert!(!out.status.success() && report.contains("refusing"), "{test}: {report}");
     }
     drop(bystander);
+}
+
+/// The child test run directly, as anyone may run one test (review of #478), with a path in its environment that names
+/// a file already there (`SHIFU_MEMORY_PIDS`, which it once wrote to): it writes nothing outside the folders the test
+/// makes itself, and the file is left as it was.
+#[test]
+fn a_child_test_run_directly_leaves_a_file_named_in_its_environment_alone() {
+    let dir = common::test_dir::TestDir::new("memory-sentinel");
+    let sentinel = dir.join("sentinel");
+    fs::write(&sentinel, "not the test's").unwrap();
+    let out = Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "child_starts_agents_a_hangup_does_not_end", "--nocapture"])
+        .env("SHIFU_MEMORY_PIDS", &sentinel)
+        .env("SHIFU_MEMORY_END", "pass")
+        .env_remove("SHIFU_MEMORY_TEST_CHILD")
+        .env_remove("TMUX")
+        .env_remove("TMUX_PANE")
+        .output()
+        .unwrap();
+    let report = format!("{}\n{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+    assert!(out.status.success(), "{report}");
+    assert_eq!(fs::read_to_string(&sentinel).unwrap(), "not the test's", "{report}");
 }
 
 /// Whether the process runs, waiting up to two seconds for it to end (and to be reaped: a zombie still has its pid).
