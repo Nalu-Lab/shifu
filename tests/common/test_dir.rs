@@ -48,7 +48,7 @@ pub fn root() -> PathBuf {
         // is not the tests': they stop rather than use or remove it.
         if is_real_dir(&root) {
             assert!(is_marked(&root), "{} was not made by the tests: they will not use or remove it", root.display());
-            let _ = remove_tree(&root);
+            let _ = remove_marked(&root);
         }
         std::fs::DirBuilder::new().mode(0o700).create(&root).unwrap_or_else(|e| panic!("could not create {}: {e}", root.display()));
         std::fs::write(root.join(MARK), "").unwrap_or_else(|e| panic!("could not mark {}: {e}", root.display()));
@@ -68,8 +68,32 @@ extern "C" fn remove_root_at_exit() {
     if let Some((pid, root)) = OWNER.get()
         && *pid == std::process::id()
     {
-        let _ = remove_tree(root);
+        let _ = remove_marked(root);
     }
+}
+
+/// Removes a process's folder: everything in it first, and the mark with the folder only once nothing else is left,
+/// so that a removal cut short (the process killed while it cleans up, or a file that will not go) still leaves a
+/// marked folder, which a later sweep removes.
+fn remove_marked(dir: &Path) -> std::io::Result<()> {
+    let entries = match std::fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e),
+    };
+    let mut stuck = 0;
+    for entry in entries.flatten() {
+        if entry.file_name() != MARK {
+            let path = entry.path();
+            // A directory entry's type is the link's own: a link is removed, not followed.
+            let gone = if entry.file_type().is_ok_and(|t| t.is_dir()) { remove_tree(&path) } else { std::fs::remove_file(&path) };
+            stuck += gone.is_err() as usize;
+        }
+    }
+    if stuck > 0 {
+        return Err(std::io::Error::other(format!("{stuck} entries of {} could not be removed", dir.display())));
+    }
+    remove_tree(dir)
 }
 
 /// Removes a folder of the tests' own with everything in it, links included and never followed. A folder in it that
@@ -151,7 +175,7 @@ pub fn sweep(parent: &Path, now: SystemTime) -> Vec<PathBuf> {
         }
         let old = meta.modified().ok().and_then(|m| now.duration_since(m).ok()).is_some_and(|age| age > STALE_AFTER);
         // Links inside the folder are removed, not followed.
-        if old && remove_tree(&path).is_ok() {
+        if old && remove_marked(&path).is_ok() {
             removed.push(path);
         }
     }

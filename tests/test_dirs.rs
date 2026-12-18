@@ -152,6 +152,29 @@ fn a_folder_left_without_access_is_removed_too() {
     assert!(fs::symlink_metadata(&dead).is_err(), "{} was left behind", dead.display());
 }
 
+/// A removal cut short keeps the folder's mark until the rest is gone, so that a later sweep still knows the folder is
+/// the tests' own. Here a file the removal cannot delete (made immutable with `chflags uchg`) cuts it short; on APFS
+/// the mark is listed before it, so a removal in listing order would take the mark first.
+#[cfg(target_os = "macos")]
+#[test]
+fn a_removal_cut_short_keeps_the_mark() {
+    let parent = TestDir::new("sweep-cut-short");
+    let dead = parent.join(gone_pid().to_string());
+    fs::create_dir(&dead).unwrap();
+    fs::write(dead.join(test_dir::MARK), "").unwrap();
+    let stuck = dead.join("stuck");
+    fs::write(&stuck, "x").unwrap();
+    let flags = |flag: &str| Command::new("/usr/bin/chflags").arg(flag).arg(&stuck).status().is_ok_and(|s| s.success());
+    assert!(flags("uchg"));
+    let later = SystemTime::now() + test_dir::STALE_AFTER + Duration::from_secs(60);
+    let removed = test_dir::sweep(&parent, later);
+    let marked = dead.join(test_dir::MARK).exists();
+    assert!(flags("nouchg"));
+    assert!(removed.is_empty(), "{removed:?}");
+    assert!(marked, "the mark went before the rest of the folder");
+    assert_eq!(test_dir::sweep(&parent, later), vec![dead.clone()], "the next sweep removes it");
+}
+
 /// The id of a process that has exited (and been reaped), so no process has it for now.
 fn gone_pid() -> u32 {
     let mut child = Command::new("true").spawn().unwrap();
