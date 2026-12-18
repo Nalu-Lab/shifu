@@ -1,2 +1,0 @@
-- 切换到别的任务再回来，或者重开 Shifu 之后，从同一个对话再打开文件预览，会放进旁边已经开着的预览组，不再把对话又切成上下两半、只剩一半高度。0.4.31 及更早版本留下的预览组认不出来，更新后关掉一次即可。
-- After switching to another task and back, or restarting Shifu, a file you open from a conversation joins the preview group already open beside it, instead of splitting the conversation again and halving its height. A preview group left open by 0.4.31 or earlier is not recognized; close it once after updating.
