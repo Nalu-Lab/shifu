@@ -1841,6 +1841,29 @@ scene("tasks awaiting a sign-off take one line each, newest first, three until S
   await more.click();
   await expect.poll(() => rows.count()).toBe(3);
   expect(await page.evaluate("Object.keys(window.__calls).filter((c) => /sign/.test(c) && c !== 'signoffs_awaiting')")).toEqual([]);
+
+  // Hidden again in Appearance (#471, the default) while all five show: the heading, the sign line and Show all go
+  // with the rows, and a change of the sign-offs reads nothing. Shown again, the newest three come back, folded.
+  await more.click();
+  await expect.poll(() => rows.count()).toBe(5);
+  // The heading, the sign line, five rows and Show fewer.
+  const signoffParts = () => page.evaluate(`[...document.querySelectorAll(".waiting > *")]
+    .filter((e) => e.matches(".signoff-row, .signoff-how, .signoff-more") || (e.matches(".wait-group") && /sign-off/.test(e.textContent))).length`);
+  expect(await signoffParts()).toBe(8);
+  await page.evaluate(`import("/node_modules/@tauri-apps/api/event.js").then(({ emit }) => emit("menu", "appearance"))`);
+  const toggle = page.getByRole("checkbox", { name: "Show sign-offs in the sidebar" });
+  await toggle.uncheck();
+  await expect.poll(signoffParts).toBe(0);
+  expect(await listed(page)).toEqual(["Review release PR", "Login bug"]);
+  const reads = await page.evaluate("window.__calls.signoffs_awaiting.length");
+  await page.evaluate(`import("/node_modules/@tauri-apps/api/event.js").then(({ emit }) => emit("signoffs-changed", null))`);
+  await settle(page);
+  expect(await page.evaluate("window.__calls.signoffs_awaiting.length")).toBe(reads);
+  expect(await signoffParts()).toBe(0);
+  await toggle.check();
+  await expect.poll(() => rows.count()).toBe(3);
+  expect(await more.textContent()).toBe("Show all 5");
+  expect(await page.locator(".waiting .signoff-how").count()).toBe(1);
 });
 
 scene("a question's buttons and Other… are out of use while its answer is on its way, and offered again if it fails", async (open) => {
