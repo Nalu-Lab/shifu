@@ -634,12 +634,15 @@ fn other_link_labels(text: &str, labels: &mut Vec<CodexFileLink>) {
 
 /// A link's destination as written between the parentheses (`markdown_links`), as Markdown reads it: without a title
 /// after it (`"News"`), with escapes and character references undone. As written when Markdown reads no link there.
+/// `markdown_links` gives one written between angle brackets without them; read bare, such a one may end early (at a
+/// `)` in it), so a reading counts only when the link takes in all that was written.
 fn link_destination(written: &str) -> String {
     use pulldown_cmark::{Event, Parser, Tag};
 
     for link in [format!("[x]({written})"), format!("[x](<{written}>)")] {
-        if let Some(Event::Start(Tag::Link { dest_url, .. })) = Parser::new(&link).nth(1) {
-            return dest_url.into_string();
+        // A paragraph, then the link.
+        if let Some((Event::Start(Tag::Link { dest_url, .. }), range)) = Parser::new(&link).into_offset_iter().nth(1) {
+            if range == (0..link.len()) { return dest_url.into_string(); }
         }
     }
     written.to_string()
@@ -1619,7 +1622,8 @@ mod tests {
         // A web page, a bookmark, a file, the same web page again, a title used for a file and a web page, and web
         // pages written with a title, with escapes and with a character reference.
         let reply = "[文档](https://example.com/doc) [上面](#top) [报告](/r/a.docx) [文档](https://example.com/doc) [两用](/r/b.md) [两用](https://example.com/b) \
-            [带标题](https://example.com/file \"News\") [转义](https://example.com/a\\(b\\)) [实体](https://example.com/?a=1&amp;b=2) [空格](<https://example.com/a b>)";
+            [带标题](https://example.com/file \"News\") [转义](https://example.com/a\\(b\\)) [实体](https://example.com/?a=1&amp;b=2) [空格](<https://example.com/a b>) \
+            [括号](<https://example.com/foo)bar>)";
         std::fs::write(&a, message(reply)).unwrap();
         let cache = SearchCache::default();
         cache.paths.lock().unwrap().insert(("codex".into(), "a".into()), Lookup::Found(a.clone()));
@@ -1637,6 +1641,7 @@ mod tests {
             link("转义", "https://example.com/a(b)", true),
             link("实体", "https://example.com/?a=1&b=2", true),
             link("空格", "https://example.com/a b", true),
+            link("括号", "https://example.com/foo)bar", true),
         ]);
         // What the app reads: `other` only on the other links.
         assert_eq!(serde_json::to_value(&labels[..3]).unwrap(), serde_json::json!([

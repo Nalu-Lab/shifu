@@ -101,6 +101,16 @@ interface HeldPress {
   end: () => void;
 }
 
+/** A link target that is a web page, as the address to open (a space in it written as `%20`). */
+const webPage = (target: string): string | undefined => {
+  try {
+    const url = new URL(target);
+    return url.protocol === "http:" || url.protocol === "https:" ? url.href : undefined;
+  } catch {
+    return undefined;
+  }
+};
+
 /** The press of a held press whose button is still down, if any. */
 const pressDown = (held: HeldPress): MouseEvent | undefined => {
   for (let i = held.events.length - 1; i >= 0; i--) {
@@ -518,7 +528,14 @@ export class TerminalPanel implements IContentRenderer {
       // Only the release of the press waiting last; `releaseHeld` has ended the hold before its copies go out.
       if (e.button !== 0 || !pressDown(held)) return;
       held.events.push(e);
-      held.ups.push(this.cellAt(e, held.screen));
+      const up = this.cellAt(e, held.screen);
+      held.ups.push(up);
+      // Held past `HOLD_LIMIT_MS` and released in another cell, it is a short drag, even if the transcript named a file
+      // link meanwhile: the program gets it, with its motion, as it did at the limit before (#475).
+      if (held.overdue && (up?.x !== held.at.x || up.y !== held.at.y)) {
+        held.link = undefined;
+        return this.releaseHeld();
+      }
       if (held.link) this.activateHeld(held);
       else if (held.overdue) this.afterLimit(held);
     };
@@ -656,9 +673,12 @@ export class TerminalPanel implements IContentRenderer {
       run: nothing,
     };
     showMenu(release.clientX, release.clientY, others.length
-      ? others.map((target) => /^https?:\/\/\S+$/.test(target)
-        ? { label: tr("打开链接", "Open Link"), hint: target, run: () => pathOpen(target).catch(reportError) }
-        : { label: tr("不是文件链接", "Not a file link"), hint: target, run: nothing })
+      ? others.map((target) => {
+        const page = webPage(target);
+        return page
+          ? { label: tr("打开链接", "Open Link"), hint: target, run: () => pathOpen(page).catch(reportError) }
+          : { label: tr("不是文件链接", "Not a file link"), hint: target, run: nothing };
+      })
       : [cannotTell], { ownEscape: true });
   }
 
@@ -713,7 +733,8 @@ export class TerminalPanel implements IContentRenderer {
   private activateHeld(held: HeldPress): void {
     const release = held.events.find((e) => e.type === "mouseup")!;
     held.end();
-    if (held.waiting) waitedClicks.add(release);
+    // Past the limit it was held in a turn (`overLimit`), where Codex takes Escape as "stop".
+    if (held.overdue) waitedClicks.add(release);
     if (held.link && inLink(held.link, held.ups[0])) held.link.activate(release, held.link.text);
   }
 

@@ -805,3 +805,53 @@ scene("what the terminal answers by itself while a click on a title waits for it
   await view.waitFor();
   expect(await reports()).toHaveLength(1);
 });
+
+scene("a press on a title Codex is still writing, held past the short wait, whose file link comes before its release: Escape on the file menu goes no further, nor to Codex", { bytes: BEFORE_TRANSCRIPT, labels: [], delay: 20, status: "running" }, async ({ page, locate, arrive, view, reports }) => {
+  const at = await locate(TITLE);
+  await arrive(at.column + 4, at.row);
+  await page.mouse.down();
+  await page.waitForTimeout(420);
+  await page.evaluate((labels) => { window.lookup.labels = labels; }, LABELS1);
+  await page.waitForTimeout(450);
+  await page.mouse.up();
+  await view.waitFor();
+  await page.keyboard.press("Escape");
+  await expect.poll(() => view.count()).toBe(0);
+  await page.waitForTimeout(300);
+  expect(await reports()).toEqual([]);
+});
+
+scene("a short drag on a title Codex is still writing, held past the short wait, reaches Codex with its motion, even when the transcript names the file before its release", { bytes: BEFORE_TRANSCRIPT, labels: [], delay: 20, status: "running" }, async ({ page, locate, arrive, view, waiting, reports, drags }) => {
+  const at = await locate(TITLE);
+  const [p, next] = await page.evaluate(([c, r]) => [window.cell(c, r), window.cell(c + 1, r)], [at.column + 2, at.row]);
+  const border = Math.ceil((p.x + next.x) / 2);
+  await arrive(at.column + 2, at.row);
+  await page.mouse.move(border - 3, Math.round(p.y));
+  await page.mouse.down();
+  await page.waitForTimeout(60);
+  await page.mouse.move(border + 2, Math.round(p.y));
+  await page.waitForTimeout(360);
+  await page.evaluate((labels) => { window.lookup.labels = labels; }, LABELS1);
+  await page.waitForTimeout(450);
+  await page.mouse.up();
+  const row = at.row + 1;
+  await expect.poll(reports, { timeout: 2000 }).toEqual([`M${row},${at.column + 3}`, `m${row},${at.column + 4}`]);
+  expect(await drags()).toEqual([`${row},${at.column + 4}`]);
+  await page.waitForTimeout(300);
+  expect(await view.count()).toBe(0);
+  expect(await waiting.count()).toBe(0);
+});
+
+scene("a click on a title Codex is still writing that turns out to be a web address with a space in it offers to open it", { bytes: BEFORE_TRANSCRIPT, labels: [], delay: 20, status: "running" }, async ({ page, locate, arrive, click, waiting, reports, opened }) => {
+  const at = await locate(TITLE);
+  await arrive(at.column + 4, at.row);
+  await click();
+  await waiting.waitFor();
+  // As the transcript lookup reads `[title](<https://example.com/full text>)`.
+  await page.evaluate((title) => { window.lookup.labels = [{ label: title, target: "https://example.com/full text", other: true }]; }, TITLE);
+  const open = page.getByRole("menuitem", { name: /Open Link/ });
+  await open.waitFor();
+  await open.click();
+  expect(await opened()).toEqual(["https://example.com/full%20text"]);
+  expect(await reports()).toEqual([]);
+});
