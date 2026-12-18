@@ -30,7 +30,9 @@ fn child_writes_test_folders_and_fails() {
 }
 
 fn run_child(mode: &str) -> (std::process::Output, PathBuf, PathBuf) {
-    let out = Command::new(std::env::current_exe().unwrap())
+    let home = TestDir::new("child-home");
+    let mut child = Command::new(std::env::current_exe().unwrap());
+    let out = common::clean_env(&mut child, &home)
         .args(["--exact", "child_writes_test_folders_and_fails", "--nocapture", "--test-threads=1"])
         .env(CHILD, mode)
         .output()
@@ -190,10 +192,8 @@ fn a_tmux_server_is_stopped_and_its_socket_removed() {
     let tmux = shifu::tmux::find_tmux_bin();
     let name = format!("shifu-test-dirs-{}", std::process::id());
     let server = TmuxServer::new(tmux.clone(), name.clone());
-    let started = Command::new(&tmux)
-        .args(["-L", &name, "-f", "/dev/null", "new-session", "-d", "-s", "keep", "sleep 600"])
-        .env_remove("TMUX")
-        .output();
+    let home = TestDir::new("stopped-server");
+    let started = start_server(&tmux, &name, &home);
     if !started.is_ok_and(|o| o.status.success()) {
         eprintln!("tmux is not available; skipping");
         return;
@@ -216,19 +216,63 @@ fn a_tmux_server_that_did_not_stop_keeps_its_socket() {
     let tmux = shifu::tmux::find_tmux_bin();
     let name = format!("shifu-test-dirs-kept-{}", std::process::id());
     let server = TmuxServer::new(tmux.clone(), name.clone());
-    let started = Command::new(&tmux)
-        .args(["-L", &name, "-f", "/dev/null", "new-session", "-d", "-s", "keep", "sleep 600"])
-        .env_remove("TMUX")
-        .output();
+    // Made, as every guard is, before the server starts.
+    let failing = TmuxServer::new("false", name.clone());
+    let home = TestDir::new("kept-server");
+    let started = start_server(&tmux, &name, &home);
     if !started.is_ok_and(|o| o.status.success()) {
         eprintln!("tmux is not available; skipping");
         return;
     }
     let pid = server_pid(&tmux, &name);
-    drop(TmuxServer::new("false", name.clone()));
+    drop(failing);
     assert!(running(pid), "the server stopped without being asked to");
     assert!(server.socket_path().exists(), "the socket of a running server was removed");
     drop(server);
+    assert!(!running(pid), "the server still runs");
+}
+
+/// A server's guard is never made for a name that is taken (review of #478): one a server of someone else's already
+/// answers on (here a disposable server of this test's own stands in for it), or one whose socket's place holds a
+/// link (here to that server) or a file. Making it fails, and the server, its session and the process in its pane are
+/// left as they were; the link and the file too.
+#[test]
+fn a_tmux_server_guard_is_refused_for_a_name_that_is_taken() {
+    let tmux = shifu::tmux::find_tmux_bin();
+    let name = format!("shifu-test-dirs-taken-{}", std::process::id());
+    let bystander = TmuxServer::new(tmux.clone(), name.clone());
+    let home = TestDir::new("taken-server");
+    let started = start_server(&tmux, &name, &home);
+    let Some(pane_pid) = started.ok().filter(|o| o.status.success()).and_then(|o| String::from_utf8_lossy(&o.stdout).trim().parse::<i32>().ok()) else {
+        eprintln!("tmux is not available; skipping");
+        return;
+    };
+    let pid = server_pid(&tmux, &name);
+    let socket = bystander.socket_path();
+    let link = socket.with_file_name(format!("shifu-test-dirs-link-{}", std::process::id()));
+    std::os::unix::fs::symlink(&socket, &link).unwrap();
+    let file = socket.with_file_name(format!("shifu-test-dirs-file-{}", std::process::id()));
+    fs::write(&file, "not a socket").unwrap();
+    let mut made = Vec::new();
+    for taken in [&socket, &link, &file] {
+        let taken = taken.file_name().unwrap().to_string_lossy().into_owned();
+        let (tmux, name) = (tmux.clone(), taken.clone());
+        // Dropped at once: a guard that was made would act on what is there now.
+        if std::panic::catch_unwind(move || drop(TmuxServer::new(tmux, name))).is_ok() {
+            made.push(taken);
+        }
+    }
+    let (link_kept, file_kept) = (fs::read_link(&link).ok(), fs::read_to_string(&file).ok());
+    // Removed here, the test's own, before anything can fail.
+    let _ = (fs::remove_file(&link), fs::remove_file(&file));
+    // SAFETY: signal 0 only checks that the process exists.
+    let alive = |pid: i32| unsafe { libc::kill(pid, 0) == 0 };
+    assert!(alive(pid) && alive(pane_pid), "the server or the process in its pane was ended");
+    let sessions = Command::new(&tmux).args(["-L", &name, "list-sessions", "-F", "#{session_name}"]).env_remove("TMUX").output().unwrap();
+    assert_eq!(String::from_utf8_lossy(&sessions.stdout).trim(), "keep");
+    assert_eq!((link_kept.as_deref(), file_kept.as_deref()), (Some(socket.as_path()), Some("not a socket")));
+    assert!(made.is_empty(), "a guard was made for {made:?}");
+    drop(bystander);
     assert!(!running(pid), "the server still runs");
 }
 
@@ -327,6 +371,13 @@ fn recorded_process_groups_end_with_their_guard() {
     assert!(reaped, "the group's leader still runs");
     assert!(!orphan_left, "the child of an ended leader still runs");
     assert!(other_left, "a group whose id was given out again was ended");
+}
+
+/// Starts a server of the test's own on `-L <name>`, from a cleared environment with `home` as its home, with one
+/// session, `keep`, whose pane runs `sleep 600`; on success, its output is that process's id.
+fn start_server(tmux: &Path, name: &str, home: &Path) -> std::io::Result<std::process::Output> {
+    let mut start = Command::new(tmux);
+    common::clean_env(&mut start, home).args(["-L", name, "-f", "/dev/null", "new-session", "-d", "-P", "-F", "#{pane_pid}", "-s", "keep", "sleep 600"]).output()
 }
 
 fn server_pid(tmux: &Path, name: &str) -> i32 {

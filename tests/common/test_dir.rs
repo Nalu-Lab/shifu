@@ -8,7 +8,8 @@
 //! and whose process is gone.
 //!
 //! Tmux servers a test starts are stopped, and their sockets removed, by a [`TmuxServer`] guard, which first ends the
-//! processes in their panes. Process groups a test records in a [`ProcessGroups`] guard are ended when it is dropped.
+//! processes in their panes; it is made before the test starts the server, and only for a name nothing is on yet.
+//! Process groups a test records in a [`ProcessGroups`] guard are ended when it is dropped.
 //!
 //! Shared by the unit tests of both crates and the integration tests (`tests/common/mod.rs`); each includes this
 //! file, so it uses nothing but `std` and `libc`.
@@ -248,6 +249,10 @@ impl AsRef<OsStr> for TestDir {
 /// process has ended, its id may have gone to another process (and some tmux versions name none for a dead pane). A
 /// test that ends a pane's process while its children may run on records the pane's group in [`ProcessGroups`] when
 /// the pane starts.
+///
+/// The guard acts on whatever server answers on its name by the time it is dropped, so it is made before the test
+/// starts its server, and only for a name nothing is on yet ([`TmuxServer::new`]): it never ends a server that was
+/// there before it, or the processes in that server's panes.
 #[derive(Debug)]
 pub struct TmuxServer {
     tmux: PathBuf,
@@ -255,9 +260,18 @@ pub struct TmuxServer {
 }
 
 impl TmuxServer {
-    /// `name` must be unique to the test (it usually holds the process id): the socket of that name is removed.
+    /// The guard of the server the test is about to start with `tmux -L <name>`. `name` must be unique to the test (it
+    /// usually holds the process id). Panics, so that the test fails with no guard made, when the name is taken: a
+    /// server answers on its socket, or what is at the socket's place is not a socket of this user's (a link, which
+    /// could lead to another server, a file, or another user's socket), or it cannot be checked. A socket that nothing
+    /// answers on is one a server left as it ended, which tmux replaces.
     pub fn new(tmux: impl Into<PathBuf>, name: impl Into<String>) -> TmuxServer {
-        TmuxServer { tmux: tmux.into(), name: name.into() }
+        let name = name.into();
+        let socket = socket_path(&name);
+        if let Some(why) = taken(&socket) {
+            panic!("the tmux socket {} is not free ({why}): the test will not start a server there, nor stop one", socket.display());
+        }
+        TmuxServer { tmux: tmux.into(), name }
     }
 
     pub fn name(&self) -> &str {
@@ -266,9 +280,34 @@ impl TmuxServer {
 
     /// Where tmux puts the socket of `-L <name>`: `$TMUX_TMPDIR` (or `/tmp`), then `tmux-<uid>/<name>`.
     pub fn socket_path(&self) -> PathBuf {
-        let base = std::env::var_os("TMUX_TMPDIR").filter(|d| !d.is_empty()).map(PathBuf::from).unwrap_or_else(|| PathBuf::from("/tmp"));
-        // SAFETY: getuid cannot fail.
-        base.join(format!("tmux-{}", unsafe { libc::getuid() })).join(&self.name)
+        socket_path(&self.name)
+    }
+}
+
+fn socket_path(name: &str) -> PathBuf {
+    let base = std::env::var_os("TMUX_TMPDIR").filter(|d| !d.is_empty()).map(PathBuf::from).unwrap_or_else(|| PathBuf::from("/tmp"));
+    // SAFETY: getuid cannot fail.
+    base.join(format!("tmux-{}", unsafe { libc::getuid() })).join(name)
+}
+
+/// Why a test may not start a server on `socket`, if it may not: see [`TmuxServer::new`].
+fn taken(socket: &Path) -> Option<String> {
+    let meta = match std::fs::symlink_metadata(socket) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return None,
+        Err(e) => return Some(format!("it cannot be checked: {e}")),
+        Ok(meta) => meta,
+    };
+    if !meta.file_type().is_socket() {
+        return Some("something that is not a socket is there: a link, or a file".into());
+    }
+    // SAFETY: getuid cannot fail.
+    if meta.uid() != unsafe { libc::getuid() } {
+        return Some("the socket there is another user's".into());
+    }
+    match UnixStream::connect(socket) {
+        Ok(_) => Some("a server answers on it".into()),
+        Err(e) if matches!(e.kind(), std::io::ErrorKind::ConnectionRefused | std::io::ErrorKind::NotFound) => None,
+        Err(e) => Some(format!("it cannot be checked: {e}")),
     }
 }
 
