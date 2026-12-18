@@ -27,12 +27,13 @@ pub fn write_script_mode(path: &Path, text: impl AsRef<str>, mode: u32) {
 /// `command` with an empty environment but for what any process needs to run, for a process a test starts that reads
 /// the tests' settings or starts panes: a child test process, or a tmux server (whose panes get its environment).
 /// Passed on: `PATH`; the temporary folder (`TMPDIR`, which `test_dir` builds on); and the locale (`LANG`, `LC_ALL`,
-/// `LC_CTYPE`). `HOME` is `home`, a folder of the test's own, and `SHELL` is `/bin/sh`: a terminal Shifu opens runs
-/// `$SHELL -l`, and without `SHELL` it would run `/bin/zsh`, which Linux runners do not have. Not `TMUX_TMPDIR`: a
-/// process that is to reach a tmux server is given that server's own folder by its `TmuxServer` guard
-/// (`TmuxServer::env`). The test sets every Shifu setting (`SHIFU_*`) itself, with paths in its own folders: nothing
-/// inherited from whoever ran the tests (a `SHIFU_TEST_JOB` naming one of their files, say) reaches the child or a
-/// pane, which would act on it.
+/// `LC_CTYPE`). `HOME` is `home`, a folder of the test's own. Not `SHELL`: tmux then runs pane commands with the
+/// account's own shell, which the process counts in `tests/memory.rs` rely on (Ubuntu's `/bin/sh`, dash, would add a
+/// process to each pane); a test whose child has Shifu open a terminal (`$SHELL -l`, else `/bin/zsh`, which Linux
+/// runners lack) sets `SHELL` itself. Not `TMUX_TMPDIR`: a process that is to reach a tmux server is given that
+/// server's own folder by its `TmuxServer` guard (`TmuxServer::env`). The test sets every Shifu setting (`SHIFU_*`)
+/// itself, with paths in its own folders: nothing inherited from whoever ran the tests (a `SHIFU_TEST_JOB` naming one
+/// of their files, say) reaches the child or a pane, which would act on it.
 pub fn clean_env<'a>(command: &'a mut Command, home: &Path) -> &'a mut Command {
     command.env_clear();
     for name in ["PATH", "TMPDIR", "LANG", "LC_ALL", "LC_CTYPE"] {
@@ -40,7 +41,7 @@ pub fn clean_env<'a>(command: &'a mut Command, home: &Path) -> &'a mut Command {
             command.env(name, value);
         }
     }
-    command.env("HOME", home).env("SHELL", "/bin/sh")
+    command.env("HOME", home)
 }
 
 /// Test folders and tmux servers that clean up after themselves.

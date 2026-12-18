@@ -65,6 +65,9 @@ fn app_conversations_get_their_own_session() {
             .env("SHIFU_HOME", &dir)
             .env("SHIFU_SOCKET", socket_server.name())
             .env("SHIFU_APP_SHIFU", env!("CARGO_BIN_EXE_shifu"))
+            // The shell of the terminal `shifu new terminal` opens: without one it would be `/bin/zsh`, which Linux
+            // runners lack, and the terminal's session would end at once.
+            .env("SHELL", "/bin/sh")
             .output()
             .unwrap();
         drop(socket_server);
