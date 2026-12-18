@@ -33,15 +33,20 @@ s=$(mktemp -d /tmp/shifu-tmux.XXXXXX) || { rmdir "$t"; exit 1; }
 # modes (one could be a second name, a hard link, of a file outside).
 # Only a socket file that is itself in the private folder, at any depth, is used: find does not follow links, and a
 # socket with a second name (a hard link) is skipped, so that no link can lead the clean-up to another tmux server,
-# the running Shifu's included. A server answers only a tmux of its own version, so each tmux that Shifu itself
-# would pick (Homebrew's, /usr/local's, then the one on PATH) is tried in turn.
+# the running Shifu's included; find hands each path over whole. A server answers only a tmux of its own version, so
+# each tmux that Shifu itself would pick (Homebrew's, /usr/local's, then the one on PATH) is tried in turn. The
+# private folder's own folders are opened first, so that a socket in one left without access is found too.
 tmux_bins="/opt/homebrew/bin/tmux /usr/local/bin/tmux $(command -v tmux 2>/dev/null)"
 cleanup() {
-  find "$s" -mindepth 1 -type s -links 1 2>/dev/null | while IFS= read -r sock; do
-    for bin in $tmux_bins; do
-      [ -x "$bin" ] && env -u TMUX -u TMUX_PANE "$bin" -S "$sock" kill-server >/dev/null 2>&1 && break
-    done
-  done
+  find "$s" -type d -exec chmod u+rwx {} \; 2>/dev/null
+  find "$s" -mindepth 1 -type s -links 1 -exec sh -c '
+    bins=$1
+    shift
+    for sock do
+      for bin in $bins; do
+        [ -x "$bin" ] && env -u TMUX -u TMUX_PANE "$bin" -S "$sock" kill-server >/dev/null 2>&1 && break
+      done
+    done' sh "$tmux_bins" {} + 2>/dev/null
   rm -rf "$t" "$s" 2>/dev/null || {
     find "$t" "$s" -type d -exec chmod u+rwx {} \; 2>/dev/null
     rm -rf "$t" "$s"

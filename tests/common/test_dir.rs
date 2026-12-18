@@ -244,9 +244,14 @@ impl Drop for TmuxServer {
     fn drop(&mut self) {
         let _ = Command::new(&self.tmux).args(["-L", &self.name, "kill-server"]).env_remove("TMUX").env_remove("TMUX_PANE").output();
         let socket = self.socket_path();
-        // The socket goes only once nothing answers on it. A server that did not stop (the tmux given could not talk
-        // to it) keeps its socket, by which it can still be reached and stopped (as isolated-test.sh does).
-        let stopped = (0..50).any(|_| UnixStream::connect(&socket).is_err() || {
+        // The socket goes only once nothing listens on it (the connection is refused, or the socket is gone). A server
+        // that did not stop (the tmux given could not talk to it) keeps its socket, by which it can still be reached
+        // and stopped (as isolated-test.sh does); so does one that cannot be checked (no access to the socket).
+        let gone = || match UnixStream::connect(&socket) {
+            Ok(_) => false,
+            Err(e) => matches!(e.kind(), std::io::ErrorKind::ConnectionRefused | std::io::ErrorKind::NotFound),
+        };
+        let stopped = (0..50).any(|_| gone() || {
             std::thread::sleep(Duration::from_millis(20));
             false
         });

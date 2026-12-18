@@ -89,7 +89,14 @@ fn the_sweep_removes_only_old_folders_of_gone_test_processes() {
     let parent = TestDir::new("sweep-parent");
     let outside = TestDir::new("sweep-outside");
     fs::write(outside.join("keep"), "x").unwrap();
-    let gone = gone_pid();
+    // Distinct ids of processes that are gone (ids are handed out in order, so they are asked for, not guessed).
+    let mut taken = std::collections::HashSet::new();
+    let mut gone = || loop {
+        let pid = gone_pid();
+        if taken.insert(pid) {
+            break pid.to_string();
+        }
+    };
     let make = |name: &str| {
         let p = parent.join(name);
         fs::create_dir_all(p.join("inner")).unwrap();
@@ -97,15 +104,15 @@ fn the_sweep_removes_only_old_folders_of_gone_test_processes() {
         fs::write(p.join(test_dir::MARK), "").unwrap();
         p
     };
-    let dead = make(&gone.to_string());
+    let dead = make(&gone());
     let running = make(&std::process::id().to_string());
     let other = make("shifu-guide-hook-1");
     // Named like a gone process's folder, but not made by the tests.
-    let unmarked = make(&gone_pid().to_string());
+    let unmarked = make(&gone());
     fs::remove_file(unmarked.join(test_dir::MARK)).unwrap();
-    let link = parent.join((gone + 1).to_string());
+    let link = parent.join(gone());
     std::os::unix::fs::symlink(outside.path(), &link).unwrap();
-    let file = parent.join((gone + 2).to_string());
+    let file = parent.join(gone());
     fs::write(&file, "x").unwrap();
     // A link inside a removed folder is removed, never followed.
     std::os::unix::fs::symlink(outside.path(), dead.join("inner/out")).unwrap();
