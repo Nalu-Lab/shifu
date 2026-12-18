@@ -284,13 +284,41 @@ pub fn handle(app: &AppHandle, id: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_dir::TmuxServer;
     use std::fs;
+
+    const CHILD: &str = "SHIFU_FOLDER_ACCESS_TEST_CHILD";
+
+    /// Runs `test` (its name as the test binary lists it) again, in a child test process whose `TMUX_TMPDIR` is the
+    /// folder of a server guard made here: `probe` reaches tmux with its process's own environment. Here, `None` once
+    /// the child has passed. In that child, the name of the server and a guard handed that folder, once the child has
+    /// checked that its parent issued them, and that no server of that name is there yet.
+    fn on_own_server(prefix: &str, test: &str) -> Option<(String, TmuxServer)> {
+        let tmux = shifu::tmux::find_tmux_bin();
+        let Some(name) = std::env::var_os(CHILD) else {
+            // Stopped, and its folder removed, when the test ends, passed or not.
+            let server = TmuxServer::new(tmux, format!("{prefix}-{}", std::process::id()));
+            let mut child = Command::new(std::env::current_exe().unwrap());
+            let out = server.env(&mut child).args(["--exact", test, "--nocapture"]).env(CHILD, server.name()).output().unwrap();
+            let report = format!("{}\n{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+            assert!(out.status.success() && report.contains("1 passed"), "{report}");
+            return None;
+        };
+        let name = name.to_string_lossy().into_owned();
+        // SAFETY: getppid has no preconditions.
+        let parent = unsafe { libc::getppid() };
+        assert_eq!(name, format!("{prefix}-{parent}"), "refusing to run {test}: it runs only as a child its own test starts");
+        let dir = crate::test_dir::handed_folder().unwrap_or_else(|why| panic!("refusing to run {test}: {why}"));
+        let server = TmuxServer::handed(tmux, name.clone(), dir);
+        assert!(!server.socket_path().exists(), "refusing to run {test}: a server named {name} is already there");
+        Some((name, server))
+    }
 
     #[test]
     fn missing_directory_and_unavailable_server_are_distinct() {
-        let socket = format!("shifu-check-missing-{}", std::process::id());
-        // Stopped, and its socket removed, when the test ends, passed or not.
-        let _socket_server = crate::test_dir::TmuxServer::new(shifu::tmux::find_tmux_bin(), socket.clone());
+        let Some((socket, _server)) = on_own_server("shifu-check-missing", "folder_access::tests::missing_directory_and_unavailable_server_are_distinct") else {
+            return;
+        };
         assert_eq!(probe("/dev/null/missing", None).0, Access::List);
         assert_eq!(
             probe("/dev/null/missing", Some(&socket)),
@@ -354,9 +382,9 @@ mod tests {
     #[cfg(target_os = "macos")]
     #[test]
     fn isolated_server_preserves_both_panes_and_files() {
-        let socket = format!("shifu-check-{}", std::process::id());
-        // Stopped, and its socket removed, when the test ends, passed or not.
-        let _socket_server = crate::test_dir::TmuxServer::new(shifu::tmux::find_tmux_bin(), socket.clone());
+        let Some((socket, _server)) = on_own_server("shifu-check", "folder_access::tests::isolated_server_preserves_both_panes_and_files") else {
+            return;
+        };
         let tmux = shifu::tmux::tmux_bin_for(&socket);
 
         let dir = crate::test_dir::root().join(format!("{} '#{{pid}} $(false)", socket));

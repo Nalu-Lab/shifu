@@ -22,9 +22,12 @@ fn terminal_opens_in_project_accepts_input_and_restarts() {
         let shell = dir.join("login shell's wrapper");
         common::write_script_mode(&shell, "#!/bin/sh\nif [ \"$1\" = -l ]; then printf '%s\\n' \"$@\" >> \"$SHIFU_HOME/shell-args\"; fi\nexec /bin/sh \"$@\"\n", 0o700);
         let socket = format!("shifu-terminal-test-{}", std::process::id());
-        // Stopped, and its socket removed, when the test ends, passed or not.
-        let _socket_server = common::test_dir::TmuxServer::new(shifu::tmux::find_tmux_bin(), socket.clone());
-        let output = Command::new(std::env::current_exe().unwrap())
+        // Stopped, and its folder removed, when the test ends, passed or not.
+        let socket_server = common::test_dir::TmuxServer::new(shifu::tmux::find_tmux_bin(), socket.clone());
+        let mut child = Command::new(std::env::current_exe().unwrap());
+        // The server's own folder, `TMUX_TMPDIR`, with the variables of an enclosing tmux gone.
+        let output = socket_server
+            .env(&mut child)
             .args([
                 "--exact",
                 "terminal_opens_in_project_accepts_input_and_restarts",
@@ -34,13 +37,9 @@ fn terminal_opens_in_project_accepts_input_and_restarts() {
             .env("SHIFU_HOME", &dir)
             .env("SHIFU_SOCKET", &socket)
             .env("SHELL", &shell)
-            .env_remove("TMUX")
-            .env_remove("TMUX_PANE")
             .output()
             .unwrap();
-        let _ = Command::new(shifu::tmux::find_tmux_bin())
-            .args(["-L", &socket, "kill-server"])
-            .output();
+        let _ = socket_server.tmux().arg("kill-server").output();
         fs::remove_dir_all(&dir).unwrap();
         assert!(
             output.status.success(),

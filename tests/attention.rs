@@ -194,12 +194,10 @@ fn simultaneous_hooks_never_lose_the_approval() {
 #[test]
 fn a_waiting_conversation_is_still_waiting_after_a_restart() {
     let socket = format!("shifu-attention-test-{}", std::process::id());
-    // Stopped, and its socket removed, when the test ends, passed or not.
-    let _socket_server = common::test_dir::TmuxServer::new(shifu::tmux::find_tmux_bin(), socket.clone());
-    let tmux = shifu::tmux::find_tmux_bin();
-    let started = Command::new(&tmux)
-        .args(["-L", &socket, "-f", "/dev/null", "new-session", "-d", "-P", "-F", "#{pane_id}", "sleep 120"])
-        .output();
+    // Stopped, and its folder removed, when the test ends, passed or not. Everything that reaches the server is given
+    // that folder (`TMUX_TMPDIR`).
+    let server = common::test_dir::TmuxServer::new(shifu::tmux::find_tmux_bin(), socket.clone());
+    let started = server.tmux().args(["-f", "/dev/null", "new-session", "-d", "-P", "-F", "#{pane_id}", "sleep 120"]).output();
     let Some(started) = started.ok().filter(|o| o.status.success()) else {
         eprintln!("tmux is not available; skipping");
         return;
@@ -210,13 +208,8 @@ fn a_waiting_conversation_is_still_waiting_after_a_restart() {
         write_agent(&home, "c", "claude", "running", &pane);
         hook(&home, "claude", "c", "PermissionRequest", &claude("PermissionRequest", BASH_PUSH));
         let rows = || {
-            let out = Command::new(env!("CARGO_BIN_EXE_shifu"))
-                .args(["status", "--json"])
-                .env("SHIFU_HOME", &home)
-                .env("SHIFU_SOCKET", &socket)
-                .env_remove("TMUX")
-                .output()
-                .unwrap();
+            let mut status = Command::new(env!("CARGO_BIN_EXE_shifu"));
+            let out = server.env(&mut status).args(["status", "--json"]).env("SHIFU_HOME", &home).env("SHIFU_SOCKET", &socket).output().unwrap();
             assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
             serde_json::from_slice::<serde_json::Value>(&out.stdout).unwrap()
         };
@@ -241,11 +234,11 @@ fn a_waiting_conversation_is_still_waiting_after_a_restart() {
         assert_eq!(kind, "turn_done");
         assert!(reply.is_some() && reply != approval, "{reply:?} after {approval:?}");
         // The pane gone (agent quit while the app was closed): no longer waiting, offered for resume instead.
-        Command::new(&tmux).args(["-L", &socket, "kill-pane", "-t", &pane]).output().unwrap();
+        server.tmux().args(["kill-pane", "-t", &pane]).output().unwrap();
         assert_eq!(status(), ("exited".to_string(), None));
         assert_eq!(wait(), ("none".to_string(), None));
     });
-    let _ = Command::new(&tmux).args(["-L", &socket, "kill-server"]).output();
+    let _ = server.tmux().arg("kill-server").output();
     let _ = fs::remove_dir_all(&home);
     if let Err(panic) = result {
         std::panic::resume_unwind(panic);

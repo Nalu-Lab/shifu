@@ -9,8 +9,9 @@ use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-fn tmux(socket: &str, args: &[&str]) -> String {
-    let out = Command::new(shifu::tmux::find_tmux_bin()).args(["-L", socket, "-f", "/dev/null"]).args(args).output().unwrap();
+/// A tmux command on the test's server, in its own folder.
+fn tmux(server: &common::test_dir::TmuxServer, args: &[&str]) -> String {
+    let out = server.tmux().args(["-f", "/dev/null"]).args(args).output().unwrap();
     String::from_utf8_lossy(&out.stdout).trim().to_string()
 }
 
@@ -41,13 +42,14 @@ fn new_prompt_passes_awkward_folder_unchanged() {
     fs::write(&conf_file, format!("{bind}\n")).unwrap();
 
     let socket = format!("shifu-new-prompt-{}", std::process::id());
-    // Stopped, and its socket removed, when the test ends, passed or not.
-    let _socket_server = common::test_dir::TmuxServer::new(shifu::tmux::find_tmux_bin(), socket.clone());
+    // Stopped, and its folder removed, when the test ends, passed or not. Everything that reaches the server is given
+    // that folder (`TMUX_TMPDIR`).
+    let server = common::test_dir::TmuxServer::new(shifu::tmux::find_tmux_bin(), socket.clone());
     // The pane says when it is in the folder: tmux's own report of the folder may spell it differently (Ubuntu's
     // tmux 3.4 shows `$` as `\$`), while the binding still passes it exactly.
     let entered = dir.join("entered");
-    tmux(&socket, &["new-session", "-d", "-s", "main", "-x", "120", "-y", "30", "-e", &format!("WD={}", folder.display()), "-e", &format!("ENTERED={}", entered.display()), "cd \"$WD\" && : > \"$ENTERED\" && exec sleep 600"]);
-    tmux(&socket, &["source-file", conf_file.to_str().unwrap()]);
+    tmux(&server, &["new-session", "-d", "-s", "main", "-x", "120", "-y", "30", "-e", &format!("WD={}", folder.display()), "-e", &format!("ENTERED={}", entered.display()), "cd \"$WD\" && : > \"$ENTERED\" && exec sleep 600"]);
+    tmux(&server, &["source-file", conf_file.to_str().unwrap()]);
     // An attached client is needed for the prompt; `script` gives it a terminal.
     let mut script = Command::new("script");
     if cfg!(target_os = "macos") {
@@ -56,7 +58,7 @@ fn new_prompt_passes_awkward_folder_unchanged() {
         script.args(["-qfc", &format!("'{}' -L '{socket}' -f /dev/null attach -t main", tmux_bin.display()), "/dev/null"]);
     }
     // tmux refuses to attach without a usable terminal type, and CI runs with TERM unset.
-    script.env("TERM", "xterm-256color");
+    server.env(&mut script).env("TERM", "xterm-256color");
     let mut client = script.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
     let seen = Arc::new(Mutex::new(Vec::new()));
     for mut stream in [Box::new(client.stdout.take().unwrap()) as Box<dyn Read + Send>, Box::new(client.stderr.take().unwrap())] {
@@ -74,12 +76,12 @@ fn new_prompt_passes_awkward_folder_unchanged() {
 
     let deadline = Instant::now() + Duration::from_secs(10);
     let name = loop {
-        let name = tmux(&socket, &["list-clients", "-F", "#{client_name}"]);
+        let name = tmux(&server, &["list-clients", "-F", "#{client_name}"]);
         if !name.is_empty() {
             break name;
         }
         if Instant::now() > deadline || client.try_wait().unwrap().is_some() {
-            tmux(&socket, &["kill-server"]);
+            tmux(&server, &["kill-server"]);
             let _ = client.kill();
             let _ = client.wait();
             let _ = fs::remove_dir_all(&dir);
@@ -91,8 +93,8 @@ fn new_prompt_passes_awkward_folder_unchanged() {
     // Not waited on: the key that opens the prompt returns only once the prompt is answered.
     let mut senders = Vec::new();
     for key in ["C-b", "n", "Enter", "Enter"] {
-        let mut sender = Command::new(&tmux_bin);
-        sender.args(["-L", &socket, "-f", "/dev/null", "send-keys", "-K", "-c", &name, key]);
+        let mut sender = server.tmux();
+        sender.args(["-f", "/dev/null", "send-keys", "-K", "-c", &name, key]);
         senders.push(sender.stdout(Stdio::null()).stderr(Stdio::null()).spawn().unwrap());
         std::thread::sleep(Duration::from_millis(300));
     }
@@ -107,7 +109,7 @@ fn new_prompt_passes_awkward_folder_unchanged() {
         None
     })();
 
-    tmux(&socket, &["kill-server"]);
+    tmux(&server, &["kill-server"]);
     for mut sender in senders {
         let _ = sender.kill();
         let _ = sender.wait();

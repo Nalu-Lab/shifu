@@ -7,9 +7,9 @@
 //! name is a process id, that are real folders (not links) holding the mark this file leaves in each folder it makes,
 //! and whose process is gone.
 //!
-//! Tmux servers a test starts are stopped, and their sockets removed, by a [`TmuxServer`] guard, which first ends the
-//! processes in their panes; it is made before the test starts the server, and only for a name nothing is on yet.
-//! Process groups a test records in a [`ProcessGroups`] guard are ended when it is dropped.
+//! Tmux servers a test starts are stopped, and their folders removed, by a [`TmuxServer`] guard, which first ends the
+//! processes in their panes; each server's socket is in a folder its guard made. Process groups a test records in a
+//! [`ProcessGroups`] guard are ended when it is dropped.
 //!
 //! Shared by the unit tests of both crates and the integration tests (`tests/common/mod.rs`); each includes this
 //! file, so it uses nothing but `std` and `libc`.
@@ -240,8 +240,14 @@ impl AsRef<OsStr> for TestDir {
     }
 }
 
-/// A tmux server a test starts with `tmux -L <name>`: when dropped, the processes in its panes are ended, then the
-/// server is stopped and its socket removed (tmux leaves the socket file behind when its server exits).
+/// A tmux server a test starts with `tmux -L <name>`, in a folder of its own: when dropped, the processes in its panes
+/// are ended, then the server is stopped and its folder removed.
+///
+/// The folder is made by [`TmuxServer::new`], new and empty (`mkdtemp`, mode 700). The test gives it as `TMUX_TMPDIR`
+/// to every tmux command for this server and to every process it hands the server to ([`TmuxServer::env`]): tmux
+/// puts the socket of `-L <name>` in `$TMUX_TMPDIR/tmux-<uid>/`, so the code under test, which names the server by
+/// `-L <name>`, finds it there. Nothing the guard does is resolved from an inherited `TMUX_TMPDIR`, or from
+/// `/tmp/tmux-<uid>`: it acts only on the server whose socket is in its own folder, and removes nothing outside it.
 ///
 /// Stopping the server only sends its panes' processes SIGHUP, which one that ignores it (as an agent busy shutting
 /// down may) outlives, with what it started (#477). So each pane's process group is sent SIGKILL first: the process
@@ -249,75 +255,90 @@ impl AsRef<OsStr> for TestDir {
 /// process has ended, its id may have gone to another process (and some tmux versions name none for a dead pane). A
 /// test that ends a pane's process while its children may run on records the pane's group in [`ProcessGroups`] when
 /// the pane starts.
-///
-/// The guard acts on whatever server answers on its name by the time it is dropped, so it is made before the test
-/// starts its server, and only for a name nothing is on yet ([`TmuxServer::new`]): it never ends a server that was
-/// there before it, or the processes in that server's panes.
 #[derive(Debug)]
 pub struct TmuxServer {
     tmux: PathBuf,
     name: String,
+    /// The server's `TMUX_TMPDIR`.
+    dir: PathBuf,
+    /// Whether this guard made `dir`, and removes it.
+    owns_dir: bool,
 }
 
 impl TmuxServer {
-    /// The guard of the server the test is about to start with `tmux -L <name>`. `name` must be unique to the test (it
-    /// usually holds the process id). Panics, so that the test fails with no guard made, when the name is taken: a
-    /// server answers on its socket, or what is at the socket's place is not a socket of this user's (a link, which
-    /// could lead to another server, a file, or another user's socket), or it cannot be checked. A socket that nothing
-    /// answers on is one a server left as it ended, which tmux replaces.
+    /// The guard of the server the test is about to start with `tmux -L <name>`, in a new folder of its own, in
+    /// `/tmp` so that the socket's path stays well within the about 104 bytes macOS allows.
     pub fn new(tmux: impl Into<PathBuf>, name: impl Into<String>) -> TmuxServer {
-        let name = name.into();
-        let socket = socket_path(&name);
-        if let Some(why) = taken(&socket) {
-            panic!("the tmux socket {} is not free ({why}): the test will not start a server there, nor stop one", socket.display());
-        }
-        TmuxServer { tmux: tmux.into(), name }
+        TmuxServer { tmux: tmux.into(), name: name.into(), dir: private_dir(), owns_dir: true }
+    }
+
+    /// The guard, in a child test process, of the server its parent's guard made `dir` for and handed it in
+    /// `TMUX_TMPDIR`, once the child has checked that its parent issued that folder: it ends the server and removes
+    /// the socket, and leaves the folder to the parent's guard.
+    pub fn handed(tmux: impl Into<PathBuf>, name: impl Into<String>, dir: impl Into<PathBuf>) -> TmuxServer {
+        TmuxServer { tmux: tmux.into(), name: name.into(), dir: dir.into(), owns_dir: false }
     }
 
     pub fn name(&self) -> &str {
         &self.name
     }
 
-    /// Where tmux puts the socket of `-L <name>`: `$TMUX_TMPDIR` (or `/tmp`), then `tmux-<uid>/<name>`.
+    /// The server's folder, its `TMUX_TMPDIR`.
+    pub fn tmpdir(&self) -> &Path {
+        &self.dir
+    }
+
+    /// `command`, for this server: `TMUX_TMPDIR` is its folder, and the variables of an enclosing tmux are gone.
+    pub fn env<'a>(&self, command: &'a mut Command) -> &'a mut Command {
+        command.env("TMUX_TMPDIR", &self.dir).env_remove("TMUX").env_remove("TMUX_PANE")
+    }
+
+    /// `tmux -L <name>`, for this server ([`TmuxServer::env`]).
+    pub fn tmux(&self) -> Command {
+        let mut command = Command::new(&self.tmux);
+        self.env(&mut command).arg("-L").arg(&self.name);
+        command
+    }
+
+    /// Where tmux puts the socket: `tmux-<uid>/<name>` in the server's folder.
     pub fn socket_path(&self) -> PathBuf {
-        socket_path(&self.name)
+        // SAFETY: getuid cannot fail.
+        self.dir.join(format!("tmux-{}", unsafe { libc::getuid() })).join(&self.name)
     }
 }
 
-fn socket_path(name: &str) -> PathBuf {
-    let base = std::env::var_os("TMUX_TMPDIR").filter(|d| !d.is_empty()).map(PathBuf::from).unwrap_or_else(|| PathBuf::from("/tmp"));
-    // SAFETY: getuid cannot fail.
-    base.join(format!("tmux-{}", unsafe { libc::getuid() })).join(name)
+/// A new, empty folder of this process's own in `/tmp` (`mkdtemp`, mode 700), named by its real path (`/tmp` is a
+/// link on macOS), as tmux resolves `TMUX_TMPDIR`.
+fn private_dir() -> PathBuf {
+    use std::os::unix::ffi::OsStringExt;
+    let mut template = b"/tmp/shifu-t.XXXXXX\0".to_vec();
+    // SAFETY: a NUL-terminated template, which mkdtemp fills in place.
+    let made = unsafe { libc::mkdtemp(template.as_mut_ptr().cast()) };
+    assert!(!made.is_null(), "could not make a folder for a tmux server in /tmp: {}", std::io::Error::last_os_error());
+    template.pop();
+    let dir = PathBuf::from(std::ffi::OsString::from_vec(template));
+    dir.canonicalize().unwrap_or(dir)
 }
 
-/// Why a test may not start a server on `socket`, if it may not: see [`TmuxServer::new`].
-fn taken(socket: &Path) -> Option<String> {
-    let meta = match std::fs::symlink_metadata(socket) {
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return None,
-        Err(e) => return Some(format!("it cannot be checked: {e}")),
-        Ok(meta) => meta,
-    };
-    if !meta.file_type().is_socket() {
-        return Some("something that is not a socket is there: a link, or a file".into());
-    }
+/// The folder named by `TMUX_TMPDIR`, once it is shown to be one a [`TmuxServer`] guard made: a real folder (not a
+/// link) named `shifu-t.*` in `/tmp`, this user's, that no one else can open. A child test process checks this before
+/// it uses the server its parent's guard handed it there ([`TmuxServer::handed`]).
+pub fn handed_folder() -> Result<PathBuf, String> {
+    let dir = PathBuf::from(std::env::var_os("TMUX_TMPDIR").filter(|d| !d.is_empty()).ok_or("TMUX_TMPDIR is not set")?);
+    let tmp = Path::new("/tmp").canonicalize().map_err(|e| format!("/tmp: {e}"))?;
+    let named = dir.parent() == Some(tmp.as_path()) && dir.file_name().and_then(OsStr::to_str).is_some_and(|n| n.starts_with("shifu-t."));
     // SAFETY: getuid cannot fail.
-    if meta.uid() != unsafe { libc::getuid() } {
-        return Some("the socket there is another user's".into());
-    }
-    match UnixStream::connect(socket) {
-        Ok(_) => Some("a server answers on it".into()),
-        Err(e) if matches!(e.kind(), std::io::ErrorKind::ConnectionRefused | std::io::ErrorKind::NotFound) => None,
-        Err(e) => Some(format!("it cannot be checked: {e}")),
+    let own = std::fs::symlink_metadata(&dir).is_ok_and(|m| m.file_type().is_dir() && m.uid() == unsafe { libc::getuid() } && m.mode() & 0o777 == 0o700);
+    if named && own {
+        Ok(dir)
+    } else {
+        Err(format!("TMUX_TMPDIR={} is not a folder a test's tmux server guard made", dir.display()))
     }
 }
 
 impl Drop for TmuxServer {
     fn drop(&mut self) {
-        let panes = Command::new(&self.tmux)
-            .args(["-L", &self.name, "list-panes", "-a", "-F", "#{pane_dead} #{pane_pid}"])
-            .env_remove("TMUX")
-            .env_remove("TMUX_PANE")
-            .output();
+        let panes = self.tmux().args(["list-panes", "-a", "-F", "#{pane_dead} #{pane_pid}"]).output();
         if let Ok(panes) = panes
             && panes.status.success()
         {
@@ -326,11 +347,11 @@ impl Drop for TmuxServer {
                 .filter_map(|line| line.strip_prefix("0 ")?.trim().parse().ok())
                 .for_each(end_group);
         }
-        let _ = Command::new(&self.tmux).args(["-L", &self.name, "kill-server"]).env_remove("TMUX").env_remove("TMUX_PANE").output();
+        let _ = self.tmux().arg("kill-server").output();
         let socket = self.socket_path();
         // The socket goes only once nothing listens on it (the connection is refused, or the socket is gone). A server
-        // that did not stop (the tmux given could not talk to it) keeps its socket, by which it can still be reached
-        // and stopped (as isolated-test.sh does); so does one that cannot be checked (no access to the socket).
+        // that did not stop (the tmux given could not talk to it) keeps its socket, and its folder, by which it can
+        // still be reached and stopped; so does one that cannot be checked (no access to the socket).
         let gone = || match UnixStream::connect(&socket) {
             Ok(_) => false,
             Err(e) => matches!(e.kind(), std::io::ErrorKind::ConnectionRefused | std::io::ErrorKind::NotFound),
@@ -346,6 +367,10 @@ impl Drop for TmuxServer {
         let lock = socket.with_file_name(format!("{}.shifu-start.lock", self.name));
         if std::fs::symlink_metadata(&lock).is_ok_and(|m| m.file_type().is_file()) {
             let _ = std::fs::remove_file(&lock);
+        }
+        // Then the folder this guard made, with what is left in it.
+        if stopped && self.owns_dir {
+            let _ = remove_tree(&self.dir);
         }
     }
 }

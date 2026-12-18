@@ -1038,8 +1038,13 @@ mod owners {
     }
 
     fn start(ptys: &Ptys, owner: &str, program: &str, args: &[&str]) -> Started {
+        start_with(ptys, owner, program, args, &[])
+    }
+
+    /// `start`, with `env` added to the program's environment.
+    fn start_with(ptys: &Ptys, owner: &str, program: &str, args: &[&str], env: &[(String, String)]) -> Started {
         let args: Vec<String> = args.iter().map(|a| a.to_string()).collect();
-        ptys.start(program, &args, PtySize { rows: 24, cols: 80, pixel_width: 0, pixel_height: 0 }, None, &[], "%1", owner).unwrap()
+        ptys.start(program, &args, PtySize { rows: 24, cols: 80, pixel_width: 0, pixel_height: 0 }, None, env, "%1", owner).unwrap()
     }
 
     #[test]
@@ -1096,25 +1101,27 @@ mod owners {
     fn a_reload_leaves_one_tmux_client_and_keeps_the_session() {
         let Some(tmux) = find_tmux() else { eprintln!("tmux not installed; skipped"); return };
         let socket = format!("shifu-owner-test-{}", std::process::id());
-        // Stopped, and its socket removed, when the test ends, passed or not.
-        let _socket_server = crate::test_dir::TmuxServer::new(tmux.clone(), socket.clone());
-        let run = |args: &[&str]| std::process::Command::new(&tmux).arg("-L").arg(&socket).args(args).output().unwrap();
+        // Stopped, and its folder removed, when the test ends, passed or not. Every tmux command and client for the
+        // server is given that folder (`TMUX_TMPDIR`).
+        let server = crate::test_dir::TmuxServer::new(tmux.clone(), socket.clone());
+        let run = |args: &[&str]| server.tmux().args(args).output().unwrap();
+        let folder = [("TMUX_TMPDIR".to_string(), server.tmpdir().to_string_lossy().into_owned())];
         assert!(run(&["new-session", "-d", "-s", "conv", "-x", "200", "-y", "60", "yes shifu-output-that-keeps-coming"]).status.success());
         let clients = || String::from_utf8_lossy(&run(&["list-clients"]).stdout).lines().count();
         let settles = |n: usize| (0..300).any(|_| clients() == n || { std::thread::sleep(Duration::from_millis(10)); false });
         let attach_args = ["-L", socket.as_str(), "attach", "-t", "conv"];
         let ptys = Ptys::default();
         ptys.claim("page-1", 1.0).unwrap();
-        let (_, Pumped { child: mut old, .. }) = ptys.register("page-1", start(&ptys, "page-1", &tmux, &attach_args)).unwrap();
+        let (_, Pumped { child: mut old, .. }) = ptys.register("page-1", start_with(&ptys, "page-1", &tmux, &attach_args, &folder)).unwrap();
         assert!(settles(1));
         // The old page has a second attach under way, its client already running, when the page reloads.
-        let pending = start(&ptys, "page-1", &tmux, &attach_args);
+        let pending = start_with(&ptys, "page-1", &tmux, &attach_args, &folder);
         assert!(settles(2));
         ptys.claim("page-2", 2.0).unwrap();
         let refused_at = Instant::now();
         assert!(ptys.register("page-1", pending).is_err());
         assert!(refused_at.elapsed() < Duration::from_millis(500), "refusing waited {:?} on the client", refused_at.elapsed());
-        let (_, Pumped { child: mut fresh, .. }) = ptys.register("page-2", start(&ptys, "page-2", &tmux, &attach_args)).unwrap();
+        let (_, Pumped { child: mut fresh, .. }) = ptys.register("page-2", start_with(&ptys, "page-2", &tmux, &attach_args, &folder)).unwrap();
         assert!(settles(1), "{} clients after the reload", clients());
         assert!((0..200).any(|_| old.try_wait().unwrap().is_some() || { std::thread::sleep(Duration::from_millis(10)); false }));
         assert!(run(&["has-session", "-t", "conv"]).status.success(), "the conversation's session ended");
