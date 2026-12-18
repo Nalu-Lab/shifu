@@ -3,6 +3,11 @@
 import type { CodexFileLink } from "./api";
 import type { AgentView } from "./format";
 
+export interface FileChoice {
+  paths: string[];
+  line?: number;
+}
+
 export interface FoundLink {
   kind: "url" | "path";
   /** The URL, or the path as written (may be relative or start with `~`). */
@@ -14,7 +19,7 @@ export interface FoundLink {
   end: number;
   /** Every file this title names, when one Codex title is used for several (each résumé's "PDF"); each file's
    *  alternatives as pathCandidates gives them. */
-  files?: string[][];
+  files?: FileChoice[];
 }
 
 // Token boundaries locate bare paths; quoted/Markdown destinations and balanced filename brackets are read below.
@@ -310,9 +315,9 @@ export function underlinedFileLinks(text: string, cells: readonly Placed[], sour
     if (targets.length === 1) {
       links.push(pathCandidates(targets[0].target).map((path) => ({ ...targets[0], target: path, start, end })));
     } else if (targets.length > 1) {
-      const files = targets.map((target) => pathCandidates(target.target));
+      const files = targets.map(({ target, line }) => ({ paths: pathCandidates(target), line }));
       // The file menu resolves these spellings when the title is clicked.
-      links.push(files.flat().map((target) => ({ kind: "path", target, start, end, files })));
+      links.push(files.flatMap(({ paths, line }) => paths.map((target): FoundLink => ({ kind: "path", target, line, start, end, files }))));
     }
     start = end - 1;
   }

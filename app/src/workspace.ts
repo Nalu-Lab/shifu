@@ -17,7 +17,7 @@ import { setupNotes } from "./setupcheck";
 import { tr } from "./i18n";
 import { markFor, vendorIcon } from "./vendoricons";
 import { TerminalPanel, holdTerminalFocus } from "./terminal";
-import { FILE_PREFIX, FilePanel, isFilePanel, isImagePath, setFileOpener } from "./preview";
+import { FILE_PREFIX, FilePanel, isFilePanel, setFileOpener } from "./preview";
 import { findAgent, getAgentOrder, getAgents, getCurrentId, getCurrentTask, getPendingCliTabs, getTasks, reportError, subscribe } from "./store";
 import { isTeam, taskLead } from "./tasks";
 import { agentLabel } from "./format";
@@ -177,11 +177,11 @@ class EmptyState implements IWatermarkRenderer {
   }
 }
 
-/** A conversation beside an image keeps at least this many pixels across (about 50 columns), or this many down. */
+/** A conversation beside a preview keeps at least this many pixels across (about 50 columns), or this many down. */
 const MIN_BESIDE_WIDTH = 420;
 const MIN_BESIDE_HEIGHT = 240;
 
-/** Where an image opened from the conversation in `group` goes: right while both halves stay wide enough, else
+/** Where a preview opened from the conversation in `group` goes: right while both halves stay wide enough, else
  *  below while both stay tall enough, else nowhere (a tab in its group). */
 function splitFor(group: { width: number; height: number }): "right" | "below" | null {
   if (group.width / 2 >= MIN_BESIDE_WIDTH) return "right";
@@ -223,11 +223,11 @@ export class Workspace {
       this.open(name, { group: e.group, direction: POSITION_TO_DIRECTION[e.position], index: e.index });
     });
     this.api.onDidActivePanelChange((e) => hooks.activeChanged(e.panel && !isFilePanel(e.panel.id) ? e.panel.id : null));
-    // The sizes before a change, for an image group's room to go back where it came from (`openFile`).
+    // The sizes before a change, for a preview group's room to go back where it came from (`openFile`).
     this.api.onDidLayoutChange(() => {
       this.sizes = new Map(this.api.groups.map((g) => [g.id, { width: g.width, height: g.height }]));
     });
-    this.api.onDidRemoveGroup((group) => this.imageGroupGone(group));
+    this.api.onDidRemoveGroup((group) => this.previewGroupGone(group));
     // Told from the user's own click or key, not from the panel becoming active: that also happens when a layout
     // is restored, a task is switched to, a launch places its tab or the tab in front is closed (#348).
     root.addEventListener("click", (e) => {
@@ -530,23 +530,16 @@ export class Workspace {
     }
   }
 
-  /**
-   * A file clicked in a terminal opens as a tab in that terminal's group, next to it (用户 11-09: same row as the
-   * conversations, one shown at a time). An image goes beside the conversation instead, so the conversation stays in
-   * view: to its right while both keep a usable width, else below it, else as a tab after all. Only the
-   * conversation's own group gives up room; every other group keeps its size, and gets it back when the image group
-   * closes. Images opened later from any conversation join an image group already made this way. The same file
-   * again just comes forward.
-   */
+  /** Keep the source conversation visible when there is room. Reuse only groups
+   *  created for previews, leaving manually placed documents where they are. */
   openFile(path: string, line: number | undefined, fromGroup?: DockviewGroupPanel): void {
     const id = FILE_PREFIX + path;
     const existing = this.api.getPanel(id);
-    const image = !!fromGroup && isImagePath(path);
-    const reuse = image ? this.imageGroup() : undefined;
-    // Where it goes: an existing image group, beside or below the conversation, or the conversation's group.
-    const split = image && !reuse && fromGroup ? splitFor(fromGroup) : null;
+    const reuse = fromGroup ? this.previewGroup() : undefined;
+    // Where it goes: an existing preview group, beside or below the conversation, or the conversation's group.
+    const split = !reuse && fromGroup ? splitFor(fromGroup) : null;
     if (existing) {
-      if (image && fromGroup && existing.group === fromGroup && fromGroup.panels.some((p) => !isFilePanel(p.id))) {
+      if (fromGroup && existing.group === fromGroup && fromGroup.panels.some((p) => !isFilePanel(p.id))) {
         if (reuse) existing.api.moveTo({ group: reuse, position: "center" });
         else if (split) this.besideKeepingSizes(fromGroup, split, () => {
           existing.api.moveTo({ group: fromGroup, position: DIRECTION_TO_POSITION[split] });
@@ -569,14 +562,14 @@ export class Workspace {
     else add("within");
   }
 
-  /** Image groups made by `openFile`, and the conversation group each took its room from. */
-  private readonly imageGroups = new Map<string, string>();
+  /** Preview groups made by `openFile`, and the conversation group each took its room from. */
+  private readonly previewGroups = new Map<string, string>();
   /** Every group's size at the last layout change: what the groups had before one was removed. */
   private sizes = new Map<string, { width: number; height: number }>();
 
-  /** An image group made beside a conversation that is still open, if any. */
-  private imageGroup(): DockviewGroupPanel | undefined {
-    for (const id of this.imageGroups.keys()) {
+  /** A preview group made beside a conversation that is still open, if any. */
+  private previewGroup(): DockviewGroupPanel | undefined {
+    for (const id of this.previewGroups.keys()) {
       const group = this.api.getGroup(id);
       if (group && group.panels.length > 0 && group.panels.every((p) => isFilePanel(p.id))) return group as DockviewGroupPanel;
     }
@@ -589,7 +582,7 @@ export class Workspace {
     const before = new Map(this.api.groups.map((g) => [g.id, { width: g.width, height: g.height }]));
     const own = before.get(from.id)!;
     const made = make();
-    this.imageGroups.set(made.id, from.id);
+    this.previewGroups.set(made.id, from.id);
     const half = split === "right" ? { width: Math.floor(own.width / 2) } : { height: Math.floor(own.height / 2) };
     const want = new Map(before);
     want.set(from.id, split === "right" ? { ...own, width: own.width - half.width! } : { ...own, height: own.height - half.height! });
@@ -607,12 +600,12 @@ export class Workspace {
     }
   }
 
-  /** An image group made by `openFile` closed: its room goes back to the conversation it came from, and the other
+  /** A preview group made by `openFile` closed: its room goes back to the conversation it came from, and the other
    *  groups keep the sizes they had. */
-  private imageGroupGone(group: DockviewGroupPanel): void {
-    const from = this.imageGroups.get(group.id);
+  private previewGroupGone(group: DockviewGroupPanel): void {
+    const from = this.previewGroups.get(group.id);
     if (from === undefined) return;
-    this.imageGroups.delete(group.id);
+    this.previewGroups.delete(group.id);
     const gone = this.sizes.get(group.id);
     const own = this.sizes.get(from);
     if (!gone || !own || !this.api.getGroup(from)) return;

@@ -415,8 +415,11 @@ mod tests {
         fs::create_dir_all(&root).unwrap();
         let script = root.join("bl");
         let (pid, child) = (root.join("pid"), root.join("child"));
-        fs::write(&script, format!("#!/bin/sh\necho $$ > '{}'\nsleep 30 &\necho $! > '{}'\nwait\n", pid.display(), child.display())).unwrap();
+        fs::write(&script, format!("#!/bin/sh\nif [ \"$1\" = --probe ]; then exit 0; fi\necho $$ > '{}'\nsleep 30 &\necho $! > '{}'\nwait\n", pid.display(), child.display())).unwrap();
         fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+        // A new executable can spend the entire deadline in macOS startup checks.
+        // Probe it before timing the stalled invocation. Only the latter writes the two PIDs.
+        assert!(Command::new(&script).arg("--probe").status().unwrap().success());
         let started = std::time::Instant::now();
         let err = ask(&script, Duration::from_millis(500)).unwrap_err();
         assert!(err.contains("超时") || err.contains("timed out"), "{err}");

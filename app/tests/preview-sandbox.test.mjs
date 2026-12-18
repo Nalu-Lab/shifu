@@ -541,7 +541,8 @@ it.skipIf(!connector)("opens a playable Codex link in the conversation's dock gr
       expect(await page.frameLocator("iframe.file-page:visible").getByRole("button").textContent()).toBe("Played");
       expect(await page.locator(".file-path:visible").textContent()).toBe(path);
       const layout = await page.evaluate(() => window.chatLayout());
-      expect(layout).toMatchObject({ width: before.width, groups: 1, sameGroup: true });
+      expect(layout).toMatchObject({ groups: 2, sameGroup: false });
+      expect(layout.width).toBeGreaterThanOrEqual(420);
       await page.getByRole("button", { name: "View Source" }).click();
       expect(await page.locator(".file-text:visible").textContent()).toContain("<button>");
       await page.evaluate(() => window.selectChat());
@@ -666,14 +667,16 @@ async function codexScene(run) {
       reports: () => page.evaluate(() => window.reports),
       // The pointer comes from the prose onto a cell with no pause, as a tap or a scripted click does.
       arrive: async (column, row) => { await move(30, 2); await move(column, row); },
-      // "View in Shifu" gives the same rendered article as File → Open File…, beside the conversation, which keeps
-      // its width.
+      // The conversation remains visible beside the article.
       shown: async () => {
         await view.click();
         await page.locator(".file-markdown:visible h1").waitFor();
         expect(await page.locator(".file-markdown:visible h2").textContent()).toBe("第一节");
         expect(await page.locator(".file-path:visible").textContent()).toBe("/tmp/中文目录/主稿-v4.md");
-        expect(await page.evaluate(() => window.chatLayout())).toMatchObject({ width: before.width, groups: 1, panels: 2, sameGroup: true });
+        const layout = await page.evaluate(() => window.chatLayout());
+        expect(layout).toMatchObject({ groups: 2, panels: 2, sameGroup: false });
+        expect(layout.width).toBeGreaterThanOrEqual(420);
+        expect(layout.width).toBeLessThan(before.width);
       },
     });
   } finally {

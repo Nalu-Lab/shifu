@@ -72,6 +72,15 @@ pub fn open(target: &str) -> Result<(), String> {
     run_command(fallback).map(|_| ()).map_err(|_| first)
 }
 
+pub fn open_with(target: &Path, app: &Path) -> Result<(), String> {
+    if !app.is_absolute() || !app.is_dir() || app.extension().is_none_or(|ext| !ext.eq_ignore_ascii_case("app")) {
+        return Err(crate::tr("请选择应用程序", "Choose an application").into());
+    }
+    let mut cmd = Command::new("/usr/bin/open");
+    cmd.arg("-a").arg(app).arg(target);
+    run_command(cmd).map(|_| ())
+}
+
 /// Whether the start of `path` reads as text: valid UTF-8 (a character cut at the end is fine) with no NUL bytes.
 fn looks_like_text(path: &Path) -> bool {
     let Ok(file) = std::fs::File::open(path) else { return false };
@@ -523,6 +532,14 @@ mod tests {
         assert_eq!(resolve("sub", &base, "/nowhere").map(|r| r.is_dir), Some(true));
         assert_eq!(resolve("sub/missing.md", &base, "/nowhere"), None);
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn open_with_rejects_non_applications() {
+        let file = std::env::current_exe().unwrap();
+        for app in [Path::new("Relative.app"), Path::new("/"), &file] {
+            assert!(open_with(&file, app).is_err());
+        }
     }
 
     #[test]

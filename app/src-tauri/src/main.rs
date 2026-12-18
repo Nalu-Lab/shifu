@@ -773,6 +773,24 @@ async fn path_open(target: String) -> Result<(), String> {
     off_main(move || files::open(&target)).await?
 }
 
+/// Only the native picker supplies the application. A cancelled choice does nothing.
+#[tauri::command]
+async fn path_open_with(window: tauri::WebviewWindow, path: String) -> Result<(), String> {
+    use tauri_plugin_dialog::DialogExt;
+    off_main(move || {
+        let target = Path::new(&path);
+        if !target.is_absolute() || !target.is_file() {
+            return Err(crate::trf!("打不开：{path}", "Cannot open: {path}"));
+        }
+        let Some(choice) = window.dialog().file().set_parent(&window)
+            .set_title(tr("选择其他应用", "Open With"))
+            .set_directory("/Applications").add_filter(tr("应用程序", "Applications"), &["app"])
+            .blocking_pick_file() else { return Ok(()) };
+        let app = choice.into_path().map_err(|e| e.to_string())?;
+        files::open_with(target, &app)
+    }).await?
+}
+
 /// Raw bytes, so a screenshot is not inflated into a JSON number array. Up to 30 MB: off the main thread.
 #[tauri::command]
 async fn file_read(path: String) -> Result<tauri::ipc::Response, String> {
@@ -1291,6 +1309,7 @@ fn main() {
             path_reveal,
             paths_resolve,
             path_open,
+            path_open_with,
             file_read,
             docx_preview,
             preview::preview_allow,

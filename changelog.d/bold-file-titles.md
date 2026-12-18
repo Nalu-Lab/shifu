@@ -1,0 +1,2 @@
+- 在 Codex 回复里点击加粗、斜体或带代码的文件标题，可以在菜单中选择其他应用。空间足够时，视频、PDF、网页和其他预览会在对话旁边打开。
+- Shifu recognizes bold, italic and inline-code file titles in Codex replies. The file menu lets you choose another app, and previews open beside the conversation when space allows.

@@ -190,6 +190,7 @@ export const pathsResolve = (paths: string[], cwd: string) =>
 export type CodexFileLink = { label: string; target: string };
 export const codexFileLinkLabels = (name: string, sessionId: string) =>
   invoke<CodexFileLink[]>("codex_file_link_labels", { name, sessionId });
+export const pathOpenWith = (path: string) => invoke<void>("path_open_with", { path });
 export const pathOpen = (target: string) => invoke<void>("path_open", { target });
 export const fileRead = (path: string) => invoke<ArrayBuffer>("file_read", { path });
 export const docxPreview = (path: string) => invoke<string>("docx_preview", { path });
