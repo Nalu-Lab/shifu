@@ -1715,7 +1715,7 @@ scene("a task awaiting the master's sign-off is listed read-only: Open shows the
 const scrollBy = (page, dy) => page.evaluate(`new Promise((done) => { const s = document.querySelector(".side-scroll"); s.addEventListener("scroll", () => requestAnimationFrame(() => done(s.scrollTop)), { once: true }); s.scrollTop += ${dy}; })`);
 const scrollTo = (page, top) => page.evaluate(`document.querySelector(".side-scroll").scrollTop = ${top}`);
 
-scene("a scroll that leaves the same button under the pointer does not refuse the next Not now pick; one that brings another row under it does", async (open) => {
+scene("a scroll that leaves Not now under the pointer does not refuse the next pick in its times; one that brings another row under it does", async (open) => {
   const page = await open(twoFinished());
   await page.setViewportSize({ width: 1200, height: 420 });
   await expect.poll(() => listed(page)).toEqual(["Review release PR", "Login bug"]);
@@ -1848,7 +1848,7 @@ scene("a scroll under a pointer resting beside a row's buttons is the rows movin
   expect(await replyCalls(page)).toHaveLength(0);
 });
 
-scene("a scroll that leaves Stop… under the pointer spares only Stop…: Yes, go ahead, pressed just after beside it, sends nothing", async (open) => {
+scene("a scroll that leaves Stop… under the pointer is the rows moving: Yes, go ahead, pressed just after beside it, sends nothing", async (open) => {
   const page = await open(twoFinished());
   await page.setViewportSize({ width: 1200, height: 300 });
   await expect.poll(() => listed(page)).toEqual(["Review release PR", "Login bug"]);
@@ -1908,6 +1908,53 @@ scene("a scroll spared for Not now is not spared once its row shows another wait
   await page.mouse.click(x, y);
   await expect.poll(() => row.locator(".wait-snooze-status").textContent()).toMatch(/list just changed\. nothing was sent/i);
   expect(await row.locator(".wait-snooze-menu").isVisible()).toBe(false);
+});
+
+scene("Not now pressed again just after a scroll that moved the rows says so and closes its times, as a second press would", async (open) => {
+  const page = await open(twoFinished());
+  await page.setViewportSize({ width: 1200, height: 300 });
+  await expect.poll(() => listed(page)).toEqual(["Review release PR", "Login bug"]);
+  const row = waitRow(page, "Login bug");
+  const notNow = row.getByRole("button", { name: "Not now", exact: true });
+  await scrollTo(page, await notNow.evaluate((b) => b.getBoundingClientRect().top - document.querySelector(".side-scroll").getBoundingClientRect().top - 60));
+  await settle(page);
+  await page.mouse.click(...centre(await notNow.boundingBox()));
+  await expect.poll(() => row.locator(".wait-snooze-menu").isVisible()).toBe(true);
+  // The pointer leaves Not now and the list scrolls a little under it: the rows moved, for Not now too.
+  await page.mouse.move(...centre(await row.locator(".wait-task").boundingBox()));
+  await settle(page);
+  await scrollBy(page, -4);
+  await page.mouse.click(...centre(await notNow.boundingBox()));
+  await expect.poll(() => row.locator(".wait-snooze-status").textContent()).toMatch(/list just changed\. nothing was sent/i);
+  expect(await row.locator(".wait-snooze-menu").isVisible()).toBe(false);
+  expect(await snoozeCalls(page)).toHaveLength(0);
+});
+
+scene("Show all from the keyboard takes it to the first sign-off it shows; Show fewer stays in view", async (open) => {
+  const sample = twoFinished();
+  const many = Array.from({ length: 30 }, (_, n) => task(`t-many-${n}`, `Signed task ${n}`, 10 + n, []));
+  sample.file.tasks.push(...many);
+  sample.signoffs = many.map((t, i) => ({ task_id: t.id, task: t.name, at: nowSecs() - 3600 * (40 - i), by: `claude-${i}`, checked: "Ran the tests" }));
+  const page = await open(sample);
+  await page.setViewportSize({ width: 1200, height: 400 });
+  const rows = page.locator(".signoff-row");
+  await expect.poll(() => rows.count()).toBe(3);
+  const more = page.locator(".signoff-more");
+  await more.focus();
+  await page.keyboard.press("Enter");
+  await expect.poll(() => rows.count()).toBe(30);
+  expect(await page.evaluate(`document.activeElement?.closest(".signoff-row")?.querySelector(".wait-task")?.textContent`)).toBe("Signed task 26");
+  // At the foot of all thirty, folded from the keyboard: the toggle, now under the newest three, is in view. As in
+  // WebKit, the list does not hold the toggle in place when the rows above it go.
+  await page.evaluate(`document.querySelector(".side-scroll").style.overflowAnchor = "none"`);
+  await more.focus();
+  expect(await more.textContent()).toBe("Show fewer");
+  await page.keyboard.press("Enter");
+  await expect.poll(() => rows.count()).toBe(3);
+  await settle(page);
+  const [side, toggle] = [await page.locator(".side-scroll").boundingBox(), await more.boundingBox()];
+  expect(toggle.y).toBeGreaterThanOrEqual(side.y - 1);
+  expect(toggle.y + toggle.height).toBeLessThanOrEqual(side.y + side.height + 1);
 });
 
 scene("in the narrowest sidebar at the largest text the times stay inside the sidebar, their labels whole", async (open) => {

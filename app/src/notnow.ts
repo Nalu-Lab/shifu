@@ -46,7 +46,8 @@ export class NotNow {
     bindPress(this.open, () => this.identity, this.element);
     this.open.addEventListener("click", (e) => {
       const pressed = takePress(this.open, e);
-      if (pressed === MOVED) { this.reveal(movedText()); return; }
+      // Refused, it closes its times as a second press would, so they do not cover what the row says.
+      if (pressed === MOVED) { this.refuse(movedText()); return; }
       if (!this.sameWait(pressed)) return;
       if (this.menu.hidden && this.draftHeld()) return;
       if (this.menu.hidden) this.show(); else this.close();

@@ -993,7 +993,16 @@ export class Sidebar {
     const scroll = el("div", "side-scroll");
     this.waitingBox.append(this.waitingLabel);
     this.signoffMore.type = "button";
-    this.signoffMore.addEventListener("click", () => { this.signoffsAll = !this.signoffsAll; this.render(); });
+    this.signoffMore.addEventListener("click", () => {
+      const held = document.activeElement === this.signoffMore;
+      this.signoffsAll = !this.signoffsAll;
+      this.render();
+      // The rows it shows come before it: with the keyboard here, it goes to the first of them, so Tab does not skip
+      // them. Folding takes rows from above it: it is brought back into view.
+      const first = this.signoffsAll && held ? this.waitingBox.querySelectorAll<HTMLElement>(".signoff-open")[SIGNOFFS_SHOWN] : undefined;
+      if (first) first.focus();
+      else if (!this.signoffsAll) this.signoffMore.scrollIntoView?.({ block: "nearest" });
+    });
     this.progressRow.addEventListener("click", () => actions.showProgress());
     this.pinned = {
       pm: new PinnedRow(actions, "pm", tr("项目经理", "Project Manager"), tr("常驻的助理：问它哪些在等你、某件事做到哪了，也能替你给某个对话传话", "Your resident assistant: ask what's waiting for you or how something is going; it can also pass a message to a conversation"),
