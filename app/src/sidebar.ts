@@ -411,6 +411,10 @@ class WaitingRow {
   private readonly task = el("span", "wait-task");
   private readonly kind = el("span", "row-mark-box");
   private readonly age = el("span", "wait-age");
+  private readonly ageNow = el("span", "wait-age-now");
+  /** The widest age, unseen: on the action line the age keeps its width as it counts up, so nothing beside it moves
+   *  under the pointer (Send or Open a minute after "just now"). */
+  private readonly ageRoom = el("span", "wait-age-room");
   /** The mark and the age (#495): before Not now at the end of the action line, so the title has the first line to
    *  itself; beside the title when Not now is not shown, or when they do not fit beside it without a new line. */
   private readonly meta = el("span", "wait-meta");
@@ -418,7 +422,8 @@ class WaitingRow {
   private readonly actionLine = el("div", "wait-actions");
   /** Not now, and the mark and the age when they are on the action line: kept together at its end. */
   private readonly end = el("span", "wait-end");
-  private notNowShown = false;
+  /** What decided the mark and the age's width and whether they can go before Not now, when they were last placed. */
+  private placedFor = "";
   private readonly what = el("div", "wait-what");
 
   /** A `shifu ask --you` question's buttons (decision queue step 4); the row's line already says the question. */
@@ -429,6 +434,8 @@ class WaitingRow {
     Array.from(this.element.querySelectorAll<HTMLInputElement>(".wait-reply-form input, .ask-reply input")).some((i) => i.value.trim() !== ""));
 
   constructor(actions: SidebarActions, private waiting: Waiting) {
+    this.ageRoom.setAttribute("aria-hidden", "true");
+    this.age.append(this.ageNow, this.ageRoom);
     this.meta.append(this.kind, this.age);
     this.head.append(this.dot, this.task, this.meta);
     this.ask = new AskReply(() => actions.focusAgent(this.waiting.task.id, this.waiting.agent.name), false);
@@ -471,12 +478,6 @@ class WaitingRow {
     this.ask.update(waiting.agent);
     this.reply.update(waiting.agent);
     this.notNow.update(waiting.agent);
-    // Not now shown or gone: the mark and the age are placed again now, as the sizes `metaRoom` watches may end up
-    // as they were (Not now gone and back before the next frame).
-    if (this.notNowShown !== !this.notNow.element.hidden) {
-      this.notNowShown = !this.notNow.element.hidden;
-      this.placeMeta();
-    }
     // A question asked with options is answered by its own buttons, not by a plain Reply that would not answer it.
     this.reply.element.classList.toggle("covered", this.ask.answering);
     const { status, line, full } = waitingSummary(waiting.agent, now);
@@ -487,7 +488,16 @@ class WaitingRow {
     paintMark(this.kind, waiting.agent);
     // A background question can arrive long after the agent entered its current state.
     this.age.hidden = status === "asked" && !!waiting.agent.pending_questions?.length;
-    this.age.textContent = ageText(now - waiting.agent.status_since);
+    this.ageNow.textContent = ageText(now - waiting.agent.status_since);
+    const room = tr("00 分钟", "just now");
+    if (this.ageRoom.textContent !== room) this.ageRoom.textContent = room;
+    // Not now shown or gone, the age shown or hidden, another mark: placed again now, as the sizes `metaRoom` watches
+    // may not change (Not now gone and back before the next frame, or the action line as wide as before).
+    const placedFor = [this.notNow.element.hidden, this.age.hidden, this.kind.dataset.kind, room].join("|");
+    if (placedFor !== this.placedFor) {
+      this.placedFor = placedFor;
+      this.placeMeta();
+    }
     this.what.textContent = line;
     this.what.hidden = !line;
     this.element.title = [`${statusLabel(status)}  ${waiting.agent.name}`, full].filter(Boolean).join("\n");

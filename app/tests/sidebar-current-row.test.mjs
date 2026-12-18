@@ -515,7 +515,7 @@ scene("a Waiting row's title has the first line to itself, its mark and age go b
       expect(box.gap).toBeLessThan(1);
       expect(box.whole).toBe(true);
       expect((await meta(row)).place).toBe("end");
-      expect(await row.locator(".wait-end .wait-age").textContent()).toBe(chinese ? "7 分钟" : "7m");
+      expect(await row.locator(".wait-end .wait-age-now").textContent()).toBe(chinese ? "7 分钟" : "7m");
     }
     // A row with nothing to press keeps its mark and age beside the title: there is no line below to take them.
     const plain = waitRow(page, "Login bug");
@@ -552,6 +552,30 @@ scene("a Waiting row's title has the first line to itself, its mark and age go b
         expect(at.next, JSON.stringify(at)).toBeLessThan(12);
         expect(at.middle, JSON.stringify(at)).toBeLessThan(2);
       }
+    }
+    await page.close();
+  }
+  // An age counting up moves nothing beside it: Other…'s Send, Open and Not now stay put under a pointer that rests
+  // there, also where they share the line with the mark and the age ("just now" to "1m" once moved Send under it, and
+  // a press sent a draft).
+  for (const [width, chinese] of [[380, false], [440, false], [380, true], [520, true]]) {
+    const page = await open({ current: "t20", state: titleBackend(), chinese, width, height: 1000 });
+    const row = waitRow(page, "Onboarding guide draft");
+    await row.waitFor();
+    const ago = async (secs, seq) => emit(page, "agents", { seq, agents: (await page.evaluate("window.__state.agents"))
+      .map((a) => a.name === "a2" ? { ...a, status_since: Math.floor(Date.now() / 1000) - secs } : a) });
+    // In the row (other rows may sort above it as it ages).
+    const spots = () => row.evaluate((r) => [".ask-other button", ".ask-open", ".wait-snooze"].map((sel) => {
+      const [b, at] = [r.querySelector(sel).getBoundingClientRect(), r.getBoundingClientRect()];
+      return [sel, Math.round(b.left - at.left), Math.round(b.top - at.top)];
+    }));
+    await ago(20, 6000);
+    await expect.poll(() => row.locator(".wait-age-now").textContent()).toBe(chinese ? "刚刚" : "just now");
+    const before = await spots();
+    for (const [secs, shown] of [[90, chinese ? "1 分钟" : "1m"], [600, chinese ? "10 分钟" : "10m"], [7200, chinese ? "2 小时" : "2h"]]) {
+      await ago(secs, 6000 + secs);
+      await expect.poll(() => row.locator(".wait-age-now").textContent()).toBe(shown);
+      expect(await spots(), `${width} ${shown}`).toEqual(before);
     }
     await page.close();
   }

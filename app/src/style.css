@@ -5192,7 +5192,12 @@ body.fullscreen.side-hidden .team-bar {
 .wait-end { flex: none; display: inline-flex; align-items: center; gap: 4px; margin-left: auto; }
 .wait-end:not(:has(> :not([hidden]))) { display: none; }
 .wait-end > .wait-meta { gap: 4px; margin: -2px 0; }
+/* There the age is as wide as its widest form ("just now"), so counting up moves nothing beside it. */
 .wait-end .wait-age { min-width: 0; }
+.wait-end .wait-age:not([hidden]) { display: inline-grid; justify-items: end; }
+.wait-end .wait-age > * { grid-area: 1 / 1; }
+.wait-age-room { visibility: hidden; }
+.wait-head .wait-age-room { display: none; }
 .wait-actions .wait-reply-form { flex: 1 1 100%; min-width: 0; margin-top: 0; }
 /* Other… keeps one size (.ask-other), empty, focused or holding a draft: a row that changed size as one typed would
    refuse the Send pressed right after (onetap.ts). Open and Not now follow it, on the next line when they do not fit. */
