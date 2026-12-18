@@ -4,6 +4,7 @@ mod common;
 
 use common::test_dir::{self, TestDir, TmuxServer};
 use std::fs;
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, SystemTime};
@@ -17,6 +18,8 @@ fn child_writes_test_folders_and_fails() {
     let kept = test_dir::root().join("a-home-nobody-removes");
     fs::create_dir_all(kept.join("agents")).unwrap();
     fs::write(kept.join("agents/a.json"), "{}").unwrap();
+    // As a test stopped halfway can leave one: a folder nobody can look into.
+    lock(&kept.join("agents"));
     let guarded = TestDir::new("guarded");
     fs::write(guarded.join("f"), "x").unwrap();
     println!("ROOT={}", test_dir::root().display());
@@ -38,8 +41,14 @@ fn run_child(mode: &str) -> (std::process::Output, PathBuf, PathBuf) {
     (out, root, guarded)
 }
 
-/// A test process removes its whole folder when it exits, whether its tests passed or one panicked; and that
-/// folder is in `<temp>/shifu-tests`, not loose in the temporary folder.
+/// Takes away all access to a folder, as `first_cli_minutes.rs` does to an agents folder while it runs.
+fn lock(dir: &Path) {
+    fs::set_permissions(dir, fs::Permissions::from_mode(0o000)).unwrap();
+}
+
+/// A test process removes its whole folder when it exits, whether its tests passed or one panicked, and also a
+/// folder in it that was left without access; and that folder is in `<temp>/shifu-tests`, not loose in the
+/// temporary folder.
 #[test]
 fn a_test_process_removes_its_folder_when_it_exits() {
     for mode in ["pass", "panic"] {
@@ -106,6 +115,30 @@ fn the_sweep_removes_only_old_folders_of_gone_test_processes() {
     assert!(outside.join("keep").exists(), "the sweep followed a link");
 }
 
+/// A folder that a test left without access, deep in its own, is removed all the same: when its guard is dropped,
+/// and by the sweep.
+#[test]
+fn a_folder_left_without_access_is_removed_too() {
+    let fill = |dir: &Path| {
+        let agents = dir.join("agents");
+        fs::create_dir_all(agents.join("deep")).unwrap();
+        fs::write(agents.join("deep/f"), "x").unwrap();
+        lock(&agents);
+    };
+    let dir = TestDir::new("locked");
+    fill(&dir);
+    let path = dir.to_path_buf();
+    drop(dir);
+    assert!(fs::symlink_metadata(&path).is_err(), "{} was left behind", path.display());
+
+    let parent = TestDir::new("sweep-locked");
+    let dead = parent.join(gone_pid().to_string());
+    fill(&dead);
+    let later = SystemTime::now() + test_dir::STALE_AFTER + Duration::from_secs(60);
+    assert_eq!(test_dir::sweep(&parent, later), vec![dead.clone()]);
+    assert!(fs::symlink_metadata(&dead).is_err(), "{} was left behind", dead.display());
+}
+
 /// The id of a process that has exited (and been reaped), so no process has it for now.
 fn gone_pid() -> u32 {
     let mut child = Command::new("true").spawn().unwrap();
@@ -144,12 +177,14 @@ fn a_tmux_server_is_stopped_and_its_socket_removed() {
 #[test]
 fn no_test_writes_straight_to_the_temporary_folder() {
     let repo = Path::new(env!("CARGO_MANIFEST_DIR"));
-    // The production code that names the temporary folder, and the one check that a test folder is in it.
-    let allowed: [(&str, &str); 4] = [
+    // The production code that names the temporary folder, and the checks that only ask whether a path is in it.
+    let allowed: [(&str, &str); 6] = [
         ("tests/common/test_dir.rs", "std::env::temp_dir().join(PARENT)"),
         ("src/computer/record.rs", "let temp = std::env::temp_dir();"),
         ("src/computer/record/tests.rs", "assert!(dir.starts_with(std::env::temp_dir())"),
         ("app/src-tauri/src/antigravity.rs", "let directory = std::env::temp_dir().join(format!(\"shifu-agy-{}-{stamp}\""),
+        ("app/src-tauri/src/projectscan.rs", "let temp = std::env::temp_dir();"),
+        ("app/src-tauri/src/computerwatch.rs", "let temp = std::env::temp_dir();"),
     ];
     let mut found = Vec::new();
     for top in ["src", "tests", "app/src-tauri/src"] {

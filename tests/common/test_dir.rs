@@ -13,7 +13,7 @@
 #![allow(dead_code)] // each test binary uses only part of this
 
 use std::ffi::OsStr;
-use std::os::unix::fs::{DirBuilderExt, FileTypeExt};
+use std::os::unix::fs::{DirBuilderExt, FileTypeExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::OnceLock;
@@ -42,7 +42,7 @@ pub fn root() -> PathBuf {
         // A folder with this process's id can only be a leftover of an earlier process that had the same id and was
         // killed before it could remove it: it is the tests' own, and starts this run empty.
         if is_real_dir(&root) {
-            let _ = std::fs::remove_dir_all(&root);
+            let _ = remove_tree(&root);
         }
         std::fs::DirBuilder::new().mode(0o700).create(&root).unwrap_or_else(|e| panic!("could not create {}: {e}", root.display()));
         let _ = OWNER.set((std::process::id(), root.clone()));
@@ -61,7 +61,38 @@ extern "C" fn remove_root_at_exit() {
     if let Some((pid, root)) = OWNER.get()
         && *pid == std::process::id()
     {
-        let _ = std::fs::remove_dir_all(root);
+        let _ = remove_tree(root);
+    }
+}
+
+/// Removes a folder of the tests' own with everything in it, links included and never followed. A folder in it that
+/// a test left without owner access (mode 000, say, if the test was stopped halfway) cannot be looked into, so
+/// `remove_dir_all` fails on it: such folders get their owner's access back, and the removal is tried again.
+pub fn remove_tree(path: &Path) -> std::io::Result<()> {
+    match std::fs::remove_dir_all(path) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+            open_up(path);
+            std::fs::remove_dir_all(path)
+        }
+        _ => Ok(()),
+    }
+}
+
+/// Gives the owner full access to `dir` and to every folder in it; a link is neither changed nor followed.
+fn open_up(dir: &Path) {
+    let Ok(meta) = std::fs::symlink_metadata(dir) else { return };
+    if !meta.file_type().is_dir() {
+        return;
+    }
+    let mode = meta.permissions().mode();
+    if mode & 0o700 != 0o700 {
+        let _ = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(mode | 0o700));
+    }
+    for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+        // A directory entry's type is the link's own, not its target's.
+        if entry.file_type().is_ok_and(|t| t.is_dir()) {
+            open_up(&entry.path());
+        }
     }
 }
 
@@ -99,8 +130,8 @@ pub fn sweep(parent: &Path, now: SystemTime) -> Vec<PathBuf> {
             continue;
         }
         let old = meta.modified().ok().and_then(|m| now.duration_since(m).ok()).is_some_and(|age| age > STALE_AFTER);
-        // remove_dir_all does not follow links inside the folder: it removes the link itself.
-        if old && std::fs::remove_dir_all(&path).is_ok() {
+        // Links inside the folder are removed, not followed.
+        if old && remove_tree(&path).is_ok() {
             removed.push(path);
         }
     }
@@ -122,7 +153,7 @@ impl TestDir {
     pub fn new(name: &str) -> TestDir {
         static NEXT: AtomicU64 = AtomicU64::new(0);
         let path = root().join(format!("{name}-{}", NEXT.fetch_add(1, Ordering::Relaxed)));
-        let _ = std::fs::remove_dir_all(&path);
+        let _ = remove_tree(&path);
         std::fs::create_dir_all(&path).unwrap_or_else(|e| panic!("could not create {}: {e}", path.display()));
         TestDir(path)
     }
@@ -140,7 +171,7 @@ impl TestDir {
 
 impl Drop for TestDir {
     fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
+        let _ = remove_tree(&self.0);
     }
 }
 

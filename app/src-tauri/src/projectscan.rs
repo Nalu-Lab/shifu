@@ -387,7 +387,7 @@ fn on_volume(path: &Path) -> bool {
 /// Records that are not a place to work: the home folder and above, temporary folders, hidden folders under the
 /// home folder (Shifu's own bot folders, `~/.claude`), and the folders the scan skips.
 fn not_a_workspace(home: &Path, path: &Path) -> bool {
-    let temp = crate::test_dir::root();
+    let temp = std::env::temp_dir();
     let tmp_roots = [Path::new("/tmp"), Path::new("/private/tmp"), Path::new("/var/folders"), Path::new("/private/var/folders"), temp.as_path()];
     let in_temp = !path.starts_with(home) && tmp_roots.iter().any(|t| path.starts_with(t));
     if !path.is_absolute() || home.starts_with(path) || in_temp {

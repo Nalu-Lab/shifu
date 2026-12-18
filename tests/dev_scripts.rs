@@ -3,6 +3,8 @@
 //! kept the person's home, a test run from inside a Shifu conversation could reach the real app, its sessions or
 //! the person's own files; if it stopped deleting its temporary folders, every run would leave two behind.
 
+mod common;
+
 use std::ffi::OsStr;
 use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
@@ -129,11 +131,12 @@ fn the_wrapper_removes_a_folder_left_read_only() {
 }
 
 /// A tmux server the command started and left running is stopped: once its socket folder is gone, nothing else
-/// would ever reach it, and it would run until the Mac restarts.
+/// would ever reach it, and it would run until the Mac restarts. The wrapper finds tmux without PATH where Shifu
+/// does (Homebrew's, /usr/local's), so a tmux that is not on PATH is stopped too.
 #[test]
 fn the_wrapper_stops_a_tmux_server_the_command_left_running() {
     let tmux = shifu::tmux::find_tmux_bin();
-    if Command::new(&tmux).arg("-V").output().map(|o| !o.status.success()).unwrap_or(true) {
+    if !tmux_runs(&tmux) {
         eprintln!("tmux is not available; skipping");
         return;
     }
@@ -141,7 +144,7 @@ fn the_wrapper_stops_a_tmux_server_the_command_left_running() {
         r#"'{0}' -L left -f /dev/null new-session -d -s keep 'sleep 600' && '{0}' -L left display-message -p -t keep '#{{pid}}'"#,
         tmux.display()
     );
-    let out = wrapper().env("PATH", path_with(&tmux)).args(["sh", "-c", &script]).output().expect("run the wrapper");
+    let out = wrapper().env("PATH", wrapper_path(&tmux)).args(["sh", "-c", &script]).output().expect("run the wrapper");
     assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
     let pid: i32 = String::from_utf8_lossy(&out.stdout).trim().parse().expect("the server's pid");
     // SAFETY: signal 0 only checks that the process exists.
@@ -154,7 +157,66 @@ fn the_wrapper_stops_a_tmux_server_the_command_left_running() {
     assert!(stopped, "the tmux server {pid} was left running");
 }
 
-/// PATH with the folder of the tmux the tests use first, as the wrapper looks tmux up by name.
+/// The clean-up stops only servers whose socket is in its own private folder. A link the command left there to
+/// another server's folder or socket, or a second name (hard link) of that socket, does not lead it to that server:
+/// it could be the running Shifu's.
+#[test]
+fn the_wrapper_stops_no_tmux_server_outside_its_own_folder() {
+    let tmux = shifu::tmux::find_tmux_bin();
+    if !tmux_runs(&tmux) {
+        eprintln!("tmux is not available; skipping");
+        return;
+    }
+    let outer = common::test_dir::TestDir::new("outer-tmux");
+    let socket = outer.join("s");
+    struct Stop<'a>(&'a Path, &'a Path);
+    impl Drop for Stop<'_> {
+        fn drop(&mut self) {
+            let _ = Command::new(self.0).arg("-S").arg(self.1).arg("kill-server").env_remove("TMUX").output();
+        }
+    }
+    let started = Command::new(&tmux)
+        .arg("-S")
+        .arg(&socket)
+        .args(["-f", "/dev/null", "new-session", "-d", "-s", "outer", "sleep 600"])
+        .env_remove("TMUX")
+        .env_remove("TMUX_PANE")
+        .status()
+        .expect("start tmux");
+    let _stop = Stop(&tmux, &socket);
+    assert!(started.success());
+    let script = r#"set -e
+mkdir "$TMUX_TMPDIR/tmux-sym" "$TMUX_TMPDIR/tmux-hard"
+ln -s "$1" "$TMUX_TMPDIR/tmux-dir"
+ln -s "$1/s" "$TMUX_TMPDIR/tmux-sym/s"
+ln "$1/s" "$TMUX_TMPDIR/tmux-hard/s" 2>/dev/null || echo "no hard link across these folders" >&2"#;
+    // tmux on PATH, so that the clean-up finds a tmux to stop servers with whichever way it looks.
+    let out = wrapper()
+        .env("PATH", path_with(&tmux))
+        .args(["sh", "-c", script, "sh"])
+        .arg(outer.path())
+        .output()
+        .expect("run the wrapper");
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let alive = Command::new(&tmux).arg("-S").arg(&socket).args(["has-session", "-t", "outer"]).env_remove("TMUX").output().unwrap();
+    assert!(alive.status.success(), "the clean-up stopped a tmux server outside its own folder");
+}
+
+fn tmux_runs(tmux: &Path) -> bool {
+    Command::new(tmux).arg("-V").output().is_ok_and(|o| o.status.success())
+}
+
+/// The PATH the wrapper runs with: only the system's folders when tmux is in a place the wrapper knows without PATH
+/// (Shifu finds a Homebrew tmux that is not on PATH), else tmux's own folder first.
+fn wrapper_path(tmux: &Path) -> std::ffi::OsString {
+    let known = ["/opt/homebrew/bin", "/usr/local/bin", "/usr/bin", "/bin"];
+    if tmux.parent().is_some_and(|dir| known.iter().any(|k| dir == Path::new(k))) {
+        return "/usr/bin:/bin".into();
+    }
+    path_with(tmux)
+}
+
+/// PATH with the folder of the tmux the tests use first.
 fn path_with(tmux: &Path) -> std::ffi::OsString {
     let mut path = tmux.parent().map(|d| d.as_os_str().to_os_string()).unwrap_or_default();
     path.push(":");

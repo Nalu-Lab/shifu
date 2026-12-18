@@ -1073,7 +1073,7 @@ mod tests {
         // The relay's place: HOME and SHIFU_COMPUTER_HOME do not move it (only the relay's debug-build test
         // overrides would: SHIFU_COMPUTER_TEST_FIXED_HOME, or a temporary SHIFU_HOME, which keeps it beside itself).
         let temporary = std::env::var_os("SHIFU_HOME").map(PathBuf::from).is_some_and(|h| {
-            let temp = crate::test_dir::root();
+            let temp = std::env::temp_dir();
             [temp.canonicalize().unwrap_or(temp.clone()), temp, PathBuf::from("/tmp"), PathBuf::from("/private/tmp")].iter().any(|t| h.starts_with(t))
         });
         if std::env::var_os("SHIFU_COMPUTER_TEST_FIXED_HOME").is_none() && !temporary {
