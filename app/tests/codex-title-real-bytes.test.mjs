@@ -257,7 +257,7 @@ for (const wait of [0, 50, 400]) {
 // #410, first case: the focus report Codex asked for is no input of the person's, and does not send the waiting
 // press on ahead of it.
 for (const delay of [150, 20]) {
-  scene(`the keyboard leaving the terminal before the lookup answers (${delay} ms) does not hand the click on the title to Codex`, { bytes: REPLY1, labels: LABELS1, delay }, async ({ page, locate, arrive, click, clickOutside, outsideHasKeyboard, reports, focusReports }) => {
+  scene(`the keyboard leaving the terminal before the lookup answers (${delay} ms) does not hand the click on the title to Codex`, { bytes: REPLY1, labels: LABELS1, delay }, async ({ page, locate, arrive, click, clickOutside, outsideHasKeyboard, view, reports, focusReports }) => {
     const at = await locate(TITLE);
     await arrive(at.column + 4, at.row);
     await click();
@@ -266,9 +266,10 @@ for (const delay of [150, 20]) {
     expect(await reports()).toEqual([]);
     // Codex was told that the keyboard left.
     expect((await focusReports()).at(-1)).toBe("\x1b[O");
-    // The click was on a file title: Shifu's menu, as when the keyboard stays (closed again by the click outside
-    // when the answer came first).
-    expect(await page.evaluate(() => window.menus)).toBe(1);
+    // No menu is left over where the person went: the click outside drops a press still waiting (150 ms), and
+    // closes a menu that came before it (20 ms, when the answer is that quick).
+    expect(await view.count()).toBe(0);
+    expect(await page.evaluate(() => window.menus)).toBeLessThanOrEqual(delay === 150 ? 0 : 1);
     expect(await outsideHasKeyboard()).toBe(true);
   });
 
@@ -429,4 +430,54 @@ scene("a drag along underlined text that is no file link reaches Codex with its 
   await expect.poll(reports, { timeout: 2000 }).toEqual([`M${at.row + 1},${at.column + 3}`, `m${at.row + 1},${at.column + 10}`]);
   expect((await drags()).length).toBeGreaterThan(1);
   expect((await drags()).at(-1)).toBe(`${at.row + 1},${at.column + 10}`);
+});
+
+scene("while a press waits, a read of the transcript starts every 50 ms, however long each read takes", { bytes: BEFORE_TRANSCRIPT, labels: [], delay: 40, status: "running" }, async ({ page, locate, arrive, click, reports }) => {
+  const at = await locate(TITLE);
+  await arrive(at.column + 4, at.row);
+  await page.waitForTimeout(100);
+  const before = await page.evaluate(() => window.lookup.asked);
+  await click();
+  await expect.poll(reports, { timeout: 2000 }).toHaveLength(2);
+  // At about 50, 100, 150, 200 and 250 ms; one every 90 ms (each read, then a pause) would make three.
+  expect(await page.evaluate(() => window.lookup.asked) - before).toBeGreaterThanOrEqual(4);
+});
+
+scene("a click on the title is never looked up in another conversation that took the pane meanwhile", { bytes: BEFORE_TRANSCRIPT, labels: [], delay: 20, status: "running" }, async ({ page, locate, arrive, click, view, reports }) => {
+  const at = await locate(TITLE);
+  await arrive(at.column + 4, at.row);
+  await click();
+  await page.waitForTimeout(40);
+  await page.evaluate((labels) => { window.lookup.labels = labels; window.setAgent({ session_id: "another-conversation" }); }, LABELS1);
+  await page.waitForTimeout(600);
+  expect(await view.count()).toBe(0);
+  expect(await page.evaluate(() => window.menus)).toBe(0);
+  expect(await reports()).toHaveLength(2);
+});
+
+scene("a drag that starts with the second press of a double click on underlined text that is no file link reaches Codex with its motion", { bytes: BEFORE_TRANSCRIPT, labels: [], delay: 20, status: "running" }, async ({ page, locate, arrive, click, reports, drags }) => {
+  const at = await locate(TITLE);
+  await arrive(at.column + 2, at.row);
+  await click();
+  await page.waitForTimeout(80);
+  const to = await page.evaluate(([c, r]) => window.cell(c, r), [at.column + 9, at.row]);
+  await page.mouse.down({ clickCount: 2 });
+  await page.mouse.move(to.x, to.y, { steps: 8 });
+  await page.mouse.up({ clickCount: 2 });
+  const press = `${at.row + 1},${at.column + 3}`;
+  await expect.poll(reports, { timeout: 2000 }).toEqual([`M${press}`, `m${press}`, `M${press}`, `m${at.row + 1},${at.column + 10}`]);
+  expect((await drags()).length).toBeGreaterThan(1);
+});
+
+scene("a press on the title whose window loses focus before the answer is dropped: a later release opens no menu", { bytes: REPLY1, labels: LABELS1, delay: 150 }, async ({ page, locate, arrive, view, reports }) => {
+  const at = await locate(TITLE);
+  await arrive(at.column + 4, at.row);
+  await page.mouse.down();
+  await page.evaluate(() => window.dispatchEvent(new Event("blur")));
+  await page.waitForTimeout(400);
+  await page.mouse.up();
+  await page.waitForTimeout(300);
+  expect(await view.count()).toBe(0);
+  expect(await page.evaluate(() => window.menus)).toBe(0);
+  expect(await reports()).toEqual([]);
 });

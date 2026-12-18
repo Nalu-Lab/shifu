@@ -66,8 +66,8 @@ interface HeldPress {
   /** The lines on screen when it was pressed: its link is looked up in what the person clicked, also once the
    *  program has redrawn it (Codex moves a reply up a row as its turn ends). */
   rows: Rows;
-  /** Where the press was, in pixels: moved further than a cell, it is a drag. */
-  from: { x: number; y: number };
+  /** The conversation those lines are from; another one in the pane ends the lookup. */
+  session: string | null | undefined;
   screen: HTMLElement;
   /** The press, then its release and any further clicks on the same cell, as they came. */
   events: MouseEvent[];
@@ -474,7 +474,8 @@ export class TerminalPanel implements IContentRenderer {
    * answer, at most `HOLD_LIMIT_MS`: a file link opens Shifu's menu on release, and anything else gets the press,
    * and what followed it, in order (`releaseHeld`), once the wait is over: the reply may reach the transcript only
    * meanwhile (`linkAt`). One press is held at a time. Until the answer, its release and further clicks on the same
-   * cell (a double click) wait with it; any other input sends it on first, but not a focus report (#410).
+   * cell (a double click) wait with it; any other input sends it on first, but not a focus report (#410), and a
+   * press elsewhere in the window drops it.
    */
   private holdPress(down: MouseEvent, at: IBufferCellPosition, title: Underlined, screen: HTMLElement): void {
     const onUp = (e: MouseEvent) => {
@@ -483,29 +484,35 @@ export class TerminalPanel implements IContentRenderer {
       held.events.push(e);
       if (held.link) this.activateHeld(held);
     };
-    // A link's release that never arrives (the window lost the mouse meanwhile): the hold ends when the window
-    // loses focus, or the mouse next moves with no button down.
+    // While a button is down: a release that never arrives (the window lost the mouse meanwhile) ends the hold when
+    // the window loses focus, or the mouse next moves with no button down, and nothing is sent. Moved further than a
+    // cell from the press before the answer, it is a drag, such as a selection, which is no click on a title: the
+    // program gets the press now, so that it sees the motion that follows (xterm reports a drag only once it has seen
+    // the press). A hand's tremor stays a click.
     const lost = (e: Event) => {
+      const press = held.events[held.events.length - 1];
+      if (press.type !== "mousedown") return;
       const move = e as MouseEvent;
-      const pressed = held.events.length === 1;
-      if (held.link && pressed && (e.type === "blur" || move.buttons === 0)) return held.end();
-      // Moved further than a cell before the answer: a drag, such as a selection, which is no click on a title. The
-      // program gets the press now, so that it sees the motion that follows (xterm reports a drag only once it has
-      // seen the press). A hand's tremor stays a click.
-      if (!held.link && pressed && e.type === "mousemove" && move.buttons & 1) {
-        const cell = held.screen.getBoundingClientRect().width / this.term.cols;
-        if (Math.hypot(move.clientX - held.from.x, move.clientY - held.from.y) > cell) this.releaseHeld();
-      }
+      if (e.type === "blur" || move.buttons === 0) return held.end();
+      if (held.link || !(move.buttons & 1)) return;
+      const cell = held.screen.getBoundingClientRect().width / this.term.cols;
+      if (Math.hypot(move.clientX - press.clientX, move.clientY - press.clientY) > cell) this.releaseHeld();
+    };
+    // A press anywhere else in the window before the answer: the person has moved on. Nothing is sent and no menu
+    // opens, least of all over one they opened there.
+    const elsewhere = (e: Event) => {
+      if (!(e.target instanceof Node && this.element.contains(e.target))) held.end();
     };
     const timer = window.setTimeout(() => {
       if (this.held === held && !held.link) this.releaseHeld();
     }, HOLD_LIMIT_MS);
     const held: HeldPress = {
-      at, title, rows: this.screenRows(), from: { x: down.clientX, y: down.clientY }, screen, events: [down],
+      at, title, rows: this.screenRows(), session: findAgent(this.name)?.session_id, screen, events: [down],
       end: () => {
         window.clearTimeout(timer);
         document.removeEventListener("mouseup", onUp, true);
         document.removeEventListener("mousemove", lost, true);
+        document.removeEventListener("pointerdown", elsewhere, true);
         window.removeEventListener("blur", lost);
         if (this.held === held) this.held = null;
       },
@@ -513,6 +520,7 @@ export class TerminalPanel implements IContentRenderer {
     this.held = held;
     document.addEventListener("mouseup", onUp, true);
     document.addEventListener("mousemove", lost, true);
+    document.addEventListener("pointerdown", elsewhere, true);
     window.addEventListener("blur", lost);
     this.linkAt(held).then((link) => {
       if (this.held !== held) return;
@@ -525,17 +533,21 @@ export class TerminalPanel implements IContentRenderer {
     });
   }
 
-  /** The link under the held press, in the lines it was made on, asked afresh, and asked again for as long as the
-   *  press waits: Codex draws a reply before it writes it to the transcript the labels come from (#410). When the
-   *  conversation moved on during an answer, `provideLinks` gives none, and it is asked again at once. */
+  /** The link under the held press, in the lines it was made on, asked afresh, and asked again every `RELOOK_MS` for
+   *  as long as the press waits: Codex draws a reply before it writes it to the transcript the labels come from
+   *  (#410). When the conversation moved on during an answer, `provideLinks` gives none, and it is asked again at
+   *  once; when another conversation took the pane, not at all. */
   private async linkAt(held: HeldPress): Promise<ILink | undefined> {
     for (let fresh = false; this.held === held; fresh = true) {
       const before = findAgent(this.name);
+      if (before?.session_id !== held.session) return undefined;
+      const asked = performance.now();
       const link = (await this.provideLinks(held.at.y, fresh, held.rows))?.find((candidate) => inLink(candidate, held.at));
-      if (link) return link;
       const now = findAgent(this.name);
-      const changed = now?.session_id !== before?.session_id || now?.status_since !== before?.status_since || now?.last_message !== before?.last_message;
-      if (!changed) await new Promise((resolve) => window.setTimeout(resolve, RELOOK_MS));
+      if (now?.session_id !== held.session) return undefined;
+      if (link) return link;
+      const changed = now?.status_since !== before?.status_since || now?.last_message !== before?.last_message;
+      if (!changed) await new Promise((resolve) => window.setTimeout(resolve, RELOOK_MS - (performance.now() - asked)));
     }
     return undefined;
   }
