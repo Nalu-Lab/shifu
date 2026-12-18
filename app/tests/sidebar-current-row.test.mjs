@@ -480,16 +480,32 @@ function titleBackend() {
   return state;
 }
 
-/** Where each of the row's ages and marks shows: "head" (beside the title) or "actions" (the action line). */
-const placed = (row) => row.evaluate((r) => [".wait-age", ".row-mark-box"].map((sel) => [...r.querySelectorAll(sel)]
-  .filter((e) => e.getClientRects().length > 0).map((e) => e.closest(".wait-head") ? "head" : "actions")));
+/** A Waiting row's mark and age: where they are ("head", beside the title, or "end", before Not now), and the row's
+ *  height as it is and with them beside the title, where they were before (#495). The second is read at once, before
+ *  the row can put them back. */
+const meta = (row) => row.evaluate((r) => {
+  const meta = r.querySelector(".wait-meta");
+  const visible = [...r.querySelectorAll(".wait-age, .row-mark-box")].filter((e) => e.getClientRects().length > 0).length;
+  const place = meta.closest(".wait-head") ? "head" : "end";
+  const height = r.getBoundingClientRect().height;
+  const back = meta.parentElement;
+  r.querySelector(".wait-head").append(meta);
+  const before = r.getBoundingClientRect().height;
+  if (back !== meta.parentElement) back.prepend(meta);
+  const m = meta.getBoundingClientRect(), n = r.querySelector(".wait-snooze").getBoundingClientRect();
+  const line = r.querySelector(".wait-actions").getBoundingClientRect();
+  return { visible, place, height, before, next: n.left - m.right, middle: Math.abs((m.top + m.bottom) / 2 - (n.top + n.bottom) / 2),
+    notNowEnd: line.right - n.right };
+});
 
-scene("a Waiting row's title has the first line to itself, its mark and age end the action line, no row grows (#495)", async (open) => {
+const ACTING = ["Deploy the site to prod", "Sidebar search ranking", "Onboarding guide draft"];
+
+scene("a Waiting row's title has the first line to itself, its mark and age go before Not now, no row grows (#495)", async (open) => {
   for (const chinese of [false, true]) {
     const page = await open({ current: "t20", state: titleBackend(), chinese, height: 1000 });
     await waitRow(page, "Login bug").waitFor();
     await shot(page, `wait-title-${chinese ? "zh" : "en"}`);
-    for (const title of ["Deploy the site to prod", "Sidebar search ranking", "Onboarding guide draft"]) {
+    for (const title of ACTING) {
       const row = waitRow(page, title);
       // The title reaches the end of its line, all of it shown (before, the mark and the age cut it to 18 letters).
       const box = await row.locator(".wait-head").evaluate((head) => {
@@ -498,32 +514,45 @@ scene("a Waiting row's title has the first line to itself, its mark and age end 
       });
       expect(box.gap).toBeLessThan(1);
       expect(box.whole).toBe(true);
-      // One mark and one age, on Not now's line, just before it.
-      expect(await placed(row)).toEqual([["actions"], ["actions"]]);
-      expect(await row.locator(".wait-actions .wait-age").textContent()).toBe(chinese ? "7 分钟" : "7m");
-      const line = await row.evaluate((r) => {
-        const meta = r.querySelector(".wait-meta").getBoundingClientRect();
-        const notNow = r.querySelector(".wait-snooze").getBoundingClientRect();
-        return { next: notNow.left - meta.right, middle: Math.abs((meta.top + meta.bottom) / 2 - (notNow.top + notNow.bottom) / 2) };
-      });
-      expect(line.next).toBeGreaterThan(0);
-      expect(line.next).toBeLessThan(12);
-      expect(line.middle).toBeLessThan(2);
-      // They fit on that line without making the row taller: it is as tall without them.
-      const height = () => row.evaluate((r) => r.getBoundingClientRect().height);
-      const withMeta = await height();
-      await row.locator(".wait-meta").evaluate((m) => { m.style.setProperty("display", "none", "important"); });
-      expect(Math.abs(await height() - withMeta)).toBeLessThan(0.5);
+      expect((await meta(row)).place).toBe("end");
+      expect(await row.locator(".wait-end .wait-age").textContent()).toBe(chinese ? "7 分钟" : "7m");
     }
     // A row with nothing to press keeps its mark and age beside the title: there is no line below to take them.
     const plain = waitRow(page, "Login bug");
     expect(await plain.locator(".wait-actions").isVisible()).toBe(false);
-    expect(await placed(plain)).toEqual([["head"], ["head"]]);
-    // At the narrowest sidebar Reply…, the mark, the age and Not now do not fit on one line: they stay beside the title.
-    const narrow = await open({ current: "t20", state: titleBackend(), chinese, width: 180, height: 1000 });
-    await waitRow(narrow, "Login bug").waitFor();
-    for (const title of ["Deploy the site to prod", "Sidebar search ranking", "Onboarding guide draft", "Login bug"]) {
-      expect(await placed(waitRow(narrow, title))).toEqual([["head"], ["head"]]);
+    expect((await meta(plain)).place).toBe("head");
+    // The approval loses its wait, and with it Not now: they go back beside the title; and down again when it returns.
+    const deploy = waitRow(page, "Deploy the site to prod");
+    const waitOf = async (id, seq) => emit(page, "agents",
+      { seq, agents: (await page.evaluate("window.__state.agents")).map((a) => a.name === "a0" ? { ...a, wait_id: id } : a) });
+    await waitOf(null, 5000);
+    await expect.poll(() => deploy.locator(".wait-snooze").isVisible()).toBe(false);
+    expect(await deploy.locator(".wait-actions").isVisible()).toBe(false);
+    expect((await meta(deploy)).place).toBe("head");
+    await waitOf("w-a0", 5001);
+    await expect.poll(async () => (await meta(deploy)).place).toBe("end");
+  }
+  // At any width and text size, in either language: one mark and one age; before Not now, on its line, only where the
+  // row is no taller for it; Not now at the end of its line, inside it.
+  const sizes = [180, 214, 248, 268, 300, 420].map((width) => [width, 100]).concat([[180, 150], [248, 150]]);
+  for (const [width, text] of sizes) for (const chinese of [false, true]) {
+    const page = await open({ current: "t20", state: titleBackend(), chinese, width, height: 1000 });
+    await waitRow(page, "Login bug").waitFor();
+    if (text !== 100) {
+      await page.evaluate(`import("/src/fontsize.ts").then((m) => m.setFontSizes({ sidebarWidth: ${width}, sidebar: ${text} }))`);
+      await page.waitForTimeout(100);
     }
+    for (const title of ACTING) {
+      const at = { width, text, chinese, title, ...await meta(waitRow(page, title)) };
+      expect(at.visible, JSON.stringify(at)).toBe(2);
+      expect(at.height, JSON.stringify(at)).toBeLessThanOrEqual(at.before + 0.5);
+      expect(Math.abs(at.notNowEnd), JSON.stringify(at)).toBeLessThan(1);
+      if (at.place === "end") {
+        expect(at.next, JSON.stringify(at)).toBeGreaterThan(0);
+        expect(at.next, JSON.stringify(at)).toBeLessThan(12);
+        expect(at.middle, JSON.stringify(at)).toBeLessThan(2);
+      }
+    }
+    await page.close();
   }
 });
