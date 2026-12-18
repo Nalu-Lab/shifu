@@ -4,8 +4,9 @@
  *  A pointer's click sends nothing when:
  *  - the press began somewhere else (on a row that has left the list since, or anything else), and the click reached
  *    this button anyway;
- *  - the rows moved after the press began (a row came, went, was reordered or changed height, or the list scrolled,
- *    unless the pointer was on a one-tap button that the scroll left under it);
+ *  - the rows moved after the press began (a row came, went, was reordered or changed height, or the list scrolled;
+ *    a scroll that left a one-tap button under the pointer does not count for that button and those grouped with it,
+ *    and counts for every other);
  *  - the press began within `SETTLE_MS` of such a move: the person aimed at what was there a moment before.
  *  A click from the keyboard is bound to the focused button's own Space or Enter; a click with no press at all
  *  (assistive technology) is left to the owner's own check of its wait. */
@@ -45,6 +46,12 @@ let key: Press | null = null;
 /** Each watched list (see `watchRows`) and when its rows last moved. */
 const lists = new Map<Element, number>();
 const owners = new WeakMap<Element, () => string | null>();
+/** The control a one-tap button is part of (`bindPress`): Not now and its times are one. */
+const groups = new WeakMap<Element, Element>();
+/** Scrolls of each watched list that left a one-tap button under the pointer, and when: each counts as the rows
+ *  moving for every button but those in `except` (`movedFor`). Kept a minute, longer than any press is held. */
+const spared = new Map<Element, { at: number; except: Element }[]>();
+const SPARED_KEEP_MS = 60_000;
 let listening = false;
 /** Where the pointer was last seen, and the one-tap target (`targetAt`) it was over then in each watched list:
  *  a scroll that leaves the same one-tap button under it does not count as the rows moving (`scrolled`). */
@@ -93,10 +100,10 @@ function targetAt(list: Element, hit: EventTarget | null): Element | null {
   return null;
 }
 
-/** A scroll of what the rows lie in counts as the rows moving unless the pointer was on a one-tap button and that
- *  same button is still under it. Opening a menu can scroll the list a few pixels (the browser brings the focused
- *  button into view); the pointer stays on the same button, and the next pick in the menu is not refused for it.
- *  Anywhere else (a row's background, between buttons, nothing seen yet) every scroll counts: a button the scroll
+/** A scroll of what the rows lie in counts as the rows moving. Only when the pointer was on a one-tap button and
+ *  that same button is still under it, the scroll is spared for that button and those grouped with it: opening a
+ *  menu can scroll the list a few pixels (the browser brings the focused button into view), the pointer stays on Not
+ *  now, and the next pick in its times is not refused for it. For every other button it counts: a button the scroll
  *  brought next to the pointer may be the one pressed next. Each scroll is judged once: at its event, or at a
  *  pointer event that comes before it (`aimAt`). */
 function scrolled(list: Element): void {
@@ -109,8 +116,12 @@ function scrolled(list: Element): void {
   if (!aim || typeof document.elementFromPoint !== "function") return noteMoved(list);
   const before = aimed.get(list);
   const after = targetAt(list, document.elementFromPoint(aim.x, aim.y));
-  if (before && before === after && owners.has(before)) aimed.set(list, after);
-  else noteMoved(list);
+  if (before && before === after && owners.has(before)) {
+    const at = now();
+    const kept = (spared.get(list) ?? []).filter((s) => at - s.at < SPARED_KEEP_MS);
+    kept.push({ at, except: groups.get(before) ?? before });
+    spared.set(list, kept);
+  } else noteMoved(list);
 }
 
 /** The watched list `button` sits in, if any. */
@@ -158,10 +169,19 @@ export function watchRows(list: HTMLElement, around: readonly HTMLElement[] = []
   look();
 }
 
-/** Binds each press of `button` to the wait `identity()` gives when it begins. */
-export function bindPress(button: HTMLElement, identity: () => string | null): void {
+/** When the rows of `list` last moved for a press on `button`: a scroll spared for it does not count. */
+function movedFor(list: Element, button: Element): number {
+  let at = lists.get(list) ?? -Infinity;
+  for (const s of spared.get(list) ?? []) if (s.at > at && !s.except.contains(button)) at = s.at;
+  return at;
+}
+
+/** Binds each press of `button` to the wait `identity()` gives when it begins. `group`: the control it is part of,
+ *  holding it (a scroll spared for one of its buttons is spared for all of them, `scrolled`). */
+export function bindPress(button: HTMLElement, identity: () => string | null, group?: Element): void {
   listen();
   owners.set(button, identity);
+  if (group) groups.set(button, group);
   // The document's own listener saw this press first (capture); this one says it began on the button.
   button.addEventListener("pointerdown", () => { pointer = { target: button, at: now(), identity: identity() }; });
   // Space or Enter on a focused button counts too: released on a new question, it sends nothing.
@@ -193,7 +213,7 @@ export function takePress(button: HTMLElement, click: { detail?: number }): Pres
   // A wait that changed under the press is the owner's to tell: it says so in its own words.
   if (identity !== (owners.get(button)?.() ?? null)) return identity;
   const list = listOf(button);
-  const moved = list ? lists.get(list) ?? -Infinity : -Infinity;
+  const moved = list ? movedFor(list, button) : -Infinity;
   if (moved >= p.at || p.at - moved < SETTLE_MS) return MOVED;
   return identity;
 }
@@ -206,4 +226,5 @@ export function resetPresses(): void {
   lists.clear();
   aimed.clear();
   scrollers.clear();
+  spared.clear();
 }

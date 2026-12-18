@@ -42,10 +42,10 @@ export class NotNow {
     this.menu.className = "wait-snooze-menu";
     this.menu.setAttribute("role", "menu");
     this.menu.hidden = true;
-    bindPress(this.open, () => this.identity);
+    bindPress(this.open, () => this.identity, this.element);
     this.open.addEventListener("click", (e) => {
       const pressed = takePress(this.open, e);
-      if (pressed === MOVED) { this.say(movedText()); return; }
+      if (pressed === MOVED) { this.reveal(movedText()); return; }
       if (!this.sameWait(pressed)) return;
       if (this.menu.hidden && this.draftHeld()) return;
       if (this.menu.hidden) this.show(); else this.close();
@@ -84,7 +84,7 @@ export class NotNow {
   /** Whether the row still shows the wait a press began on (null: a click with no press, onetap.ts). */
   private sameWait(pressed: string | null): boolean {
     if (pressed === null || pressed === this.identity) return true;
-    this.say(changed());
+    this.reveal(changed());
     return false;
   }
 
@@ -97,7 +97,7 @@ export class NotNow {
       b.setAttribute("role", "menuitem");
       b.dataset.choice = choice.key;
       b.textContent = choice.label;
-      bindPress(b, () => this.identity);
+      bindPress(b, () => this.identity, this.element);
       b.addEventListener("click", (e) => {
         const pressed = takePress(b, e);
         if (pressed === MOVED) { this.refuse(movedText()); return; }
@@ -112,10 +112,18 @@ export class NotNow {
     }
     this.menu.classList.remove("up");
     this.menu.hidden = false;
-    // At the foot of the list the times open upwards, so they are not cut off by the bottom of the sidebar.
+    // At the foot of the list the times open upwards, so they are not cut off by the bottom of the sidebar. Sizes as
+    // drawn on screen (the sidebar's text size zooms them). With room on neither side, they open downwards, where the
+    // list can scroll to them, and are brought into view.
     const box = this.element.closest(".side-scroll")?.getBoundingClientRect();
-    if (box && this.menu.getBoundingClientRect().bottom > box.bottom && this.element.getBoundingClientRect().top - box.top > this.menu.offsetHeight) {
-      this.menu.classList.add("up");
+    if (box) {
+      const menu = this.menu.getBoundingClientRect();
+      if (menu.bottom > box.bottom) {
+        // Upwards it would end as far above the button as it now starts below it.
+        const top = this.element.getBoundingClientRect().top - (menu.top - this.element.getBoundingClientRect().bottom) - menu.height;
+        if (top >= box.top) this.menu.classList.add("up");
+        else this.menu.scrollIntoView?.({ block: "nearest" });
+      }
     }
     this.open.setAttribute("aria-expanded", "true");
     document.addEventListener("pointerdown", this.outside, true);
