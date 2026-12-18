@@ -375,6 +375,30 @@ describe("Codex file link label lookups", () => {
     expect(await cache.get(scope, false, load, true)).toEqual([]);
     expect(requests).toBe(2);
   });
+
+  it("keeps the answer there was for everyone else while a fresh read is out, and when it fails", async () => {
+    const cache = new CodexFileLinkLabelCache();
+    const known = [{ label: "直接读全文", target: "/tmp/主稿-v4.md" }];
+    expect(await cache.get(scope, true, async () => known)).toEqual(known);
+    let finish!: (labels: CodexFileLink[]) => void;
+    const slow = cache.get(scope, true, () => new Promise<CodexFileLink[]>((resolve) => { finish = resolve; }), true);
+    // A hover or another click meanwhile is answered at once, from what was known.
+    const never = async () => { throw new Error("not asked"); };
+    expect(await cache.get(scope, true, never)).toEqual(known);
+    const more = [...known, { label: "第二个", target: "/tmp/b.md" }];
+    finish(more);
+    expect(await slow).toEqual(more);
+    expect(await cache.get(scope, true, never)).toEqual(more);
+    expect(await cache.get(scope, true, never, true)).toEqual(more);
+    expect(await cache.get(scope, true, never)).toEqual(more);
+    // A fresh read that outlives its reply answers nothing.
+    let late!: (labels: CodexFileLink[]) => void;
+    const stale = cache.get(scope, true, () => new Promise<CodexFileLink[]>((resolve) => { late = resolve; }), true);
+    expect(await cache.get({...scope, status_since: 2}, true, async () => [])).toEqual([]);
+    late(more);
+    expect(await stale).toEqual([]);
+    expect(await cache.get({...scope, status_since: 2}, true, never)).toEqual([]);
+  });
 });
 
 describe("paths a TUI broke before the edge", () => {

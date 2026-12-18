@@ -10,7 +10,8 @@ import { expect, it } from "vitest";
 import { createServer } from "vite";
 
 const connector = process.env.SHIFU_TEST_CONNECTOR;
-const fixture = (name) => readFileSync(new URL(`./fixtures/codex-title/${name}`, import.meta.url)).toString("base64");
+const bytesOf = (name) => readFileSync(new URL(`./fixtures/codex-title/${name}`, import.meta.url));
+const fixture = (name) => bytesOf(name).toString("base64");
 // The reply links this file, by the path the recording shows.
 const PATH = "/private/tmp/tester-000/s/000000000000/scratchpad/issue-335/codexrun/中文目录/主稿-v4.md";
 const MD = "# 主稿 v4：测试文章\n\n## 第一节 背景\n\n正文";
@@ -25,6 +26,13 @@ const LABELS2 = [{ label: LONG_ZH, target: PATH }, { label: LONG_EN, target: PAT
 const REPLY1 = "codex-reply1-72x27.bin";
 const REPLY2 = "codex-reply2-72x27.bin";
 const BEFORE_TRANSCRIPT = "codex-reply1-before-transcript-72x27.bin";
+// What Codex drew after that, as the turn ended: the same reply, its title one row higher, and "Worked for 3s".
+const TURN_END = (() => {
+  const before = bytesOf(BEFORE_TRANSCRIPT);
+  const after = bytesOf(REPLY1);
+  expect(after.subarray(0, before.length).equals(before)).toBe(true);
+  return { b64: after.subarray(before.length).toString("base64") };
+})();
 
 async function realScene({ bytes, labels, delay = 150, status = "idle" }, run) {
   const browser = await createRequire(import.meta.url)(connector).connect();
@@ -54,9 +62,9 @@ async function realScene({ bytes, labels, delay = 150, status = "idle" }, run) {
       setChinese(false);
       const { path, md } = window.T;
       // What the program is told: presses (M) and releases (m) with their row and column, and keys; the mouse merely
-      // moving is left out, and focus reports are kept apart. What the transcript holds when it is read, and how
-      // long reading it takes.
-      window.reports = []; window.focusReports = [];
+      // moving is left out, and drags and focus reports are kept apart. What the transcript holds when it is read,
+      // and how long reading it takes. What Shifu opened outside itself.
+      window.reports = []; window.focusReports = []; window.drags = []; window.opened = [];
       window.lookup = { delay: window.T.delay, labels: window.T.labels, asked: 0 };
       mockIPC(async (cmd, args) => {
         if (cmd === "codex_file_link_labels") {
@@ -68,11 +76,13 @@ async function realScene({ bytes, labels, delay = 150, status = "idle" }, run) {
         if (cmd === "file_read") return new TextEncoder().encode(md).buffer;
         if (cmd === "preview_allow") return { id: "0".repeat(32), name: "主稿-v4.md" };
         if (cmd === "term_attach") return 1;
+        if (cmd === "path_open") window.opened.push(args.target);
         if (cmd === "pty_write") {
           const m = /^\x1b\[<(\d+);(\d+);(\d+)([Mm])$/.exec(args.data);
           if (args.data === "\x1b[I" || args.data === "\x1b[O") window.focusReports.push(args.data);
           else if (!m) window.reports.push(args.data);
           else if (!(m[1] & 32)) window.reports.push(m[4] + m[3] + "," + m[2]);
+          else if ((m[1] & 35) !== 35) window.drags.push(m[3] + "," + m[2]);
         }
         return null;
       }, { shouldMockEvents: true });
@@ -161,6 +171,10 @@ async function realScene({ bytes, labels, delay = 150, status = "idle" }, run) {
     await run({
       page, move, click, view, settled, locate,
       reports: () => page.evaluate(() => window.reports),
+      drags: () => page.evaluate(() => window.drags),
+      opened: () => page.evaluate(() => window.opened),
+      // More of what Codex drew, as it came.
+      draw: (bytes) => page.evaluate((data) => new Promise(resolve => window.term.write(typeof data === "string" ? data : Uint8Array.from(atob(data.b64), c => c.charCodeAt(0)), resolve)), bytes),
       focusReports: () => page.evaluate(() => window.focusReports),
       // The pointer comes from the top row onto a cell with no pause, as a tap or a scripted click does.
       arrive: async (column, row) => { await move(40, 0); await move(column, row); },
@@ -312,4 +326,65 @@ scene("a click on the title that the transcript does not come to name reaches Co
   expect(asked).toBeGreaterThan(1);
   await page.waitForTimeout(300);
   expect(await page.evaluate(() => window.lookup.asked)).toBe(asked);
+});
+
+for (const transcriptFirst of [false, true]) {
+  scene(`a click on the title before the transcript has the reply, as Codex ${transcriptFirst ? "writes it there and then" : "first"} moves the title up a row, opens Shifu's menu`, { bytes: BEFORE_TRANSCRIPT, labels: [], delay: 20, status: "running" }, async ({ page, locate, arrive, click, draw, view, reports }) => {
+    const at = await locate(TITLE);
+    await arrive(at.column + 4, at.row);
+    await click();
+    const transcript = () => page.evaluate((labels) => { window.lookup.labels = labels; }, LABELS1);
+    await page.waitForTimeout(40);
+    if (transcriptFirst) await transcript();
+    await draw(TURN_END);
+    expect((await locate(TITLE)).row).toBe(at.row - 1);
+    if (!transcriptFirst) {
+      await page.waitForTimeout(40);
+      await transcript();
+    }
+    await view.waitFor();
+    await page.waitForTimeout(500);
+    expect(await reports()).toEqual([]);
+    expect(await page.evaluate(() => window.menus)).toBe(1);
+  });
+}
+
+scene("a click on underlined text that is replaced before the lookup finds a link is handed to nothing", { bytes: BEFORE_TRANSCRIPT, labels: [], delay: 20, status: "running" }, async ({ page, locate, arrive, click, draw, view, reports, opened }) => {
+  const at = await locate(TITLE);
+  await arrive(at.column + 4, at.row);
+  await click();
+  await page.waitForTimeout(60);
+  // A web link drawn where the title was, with the transcript naming the title by then.
+  await draw(`\x1b[${at.row + 1};${at.column + 1}H\x1b[4mhttps://example.com/elsewhere\x1b[0m\x1b[K`);
+  await page.evaluate((labels) => { window.lookup.labels = labels; }, LABELS1);
+  await page.waitForTimeout(700);
+  expect(await reports()).toEqual([]);
+  expect(await opened()).toEqual([]);
+  expect(await view.count()).toBe(0);
+});
+
+scene("a press on the title moved a few pixels before its release still opens Shifu's menu", { bytes: REPLY1, labels: LABELS1 }, async ({ page, locate, arrive, shown, reports, drags }) => {
+  const at = await locate(TITLE);
+  await arrive(at.column + 3, at.row);
+  const p = await page.evaluate(([c, r]) => window.cell(c, r), [at.column + 3, at.row]);
+  await page.mouse.down();
+  await page.mouse.move(p.x + 4, p.y + 2, { steps: 4 });
+  await page.mouse.up();
+  await shown();
+  expect(await reports()).toEqual([]);
+  expect(await drags()).toEqual([]);
+});
+
+scene("a drag that starts on underlined text that is no file link reaches Codex with its motion", { bytes: BEFORE_TRANSCRIPT, labels: [], delay: 20, status: "running" }, async ({ page, locate, arrive, reports, drags }) => {
+  const at = await locate(TITLE);
+  await arrive(at.column + 2, at.row);
+  const from = await page.evaluate(([c, r]) => window.cell(c, r), [at.column + 2, at.row]);
+  const to = await page.evaluate(([c, r]) => window.cell(c, r), [at.column + 24, at.row]);
+  await page.mouse.down();
+  await page.mouse.move(to.x, to.y, { steps: 8 });
+  await page.mouse.up();
+  await expect.poll(reports, { timeout: 2000 }).toEqual([`M${at.row + 1},${at.column + 3}`, `m${at.row + 1},${at.column + 25}`]);
+  expect((await drags()).length).toBeGreaterThan(1);
+  expect((await drags()).at(-1)).toBe(`${at.row + 1},${at.column + 25}`);
+  expect(from.y).toBe(to.y);
 });

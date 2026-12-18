@@ -49,8 +49,21 @@ const HOLD_LIMIT_MS = 300;
  *  draws a reply 150–450 ms before it writes it there (#410). Each read takes in only what was added. */
 const RELOOK_MS = 50;
 
+/** A run of underlined cells on one buffer line, 1-based as link ranges are: the text a press on Codex text hit. */
+interface Underlined {
+  y: number;
+  start: number;
+  end: number;
+  text: string;
+}
+
 interface HeldPress {
   at: IBufferCellPosition;
+  /** The underlined text pressed. The lookup follows it when the program redraws it elsewhere meanwhile (Codex moves
+   *  a reply up a row as its turn ends), and a press whose text is no longer there is never handed on. */
+  title: Underlined;
+  /** How far that text had moved when its link was found; the release is read the same distance away. */
+  moved: { x: number; y: number };
   screen: HTMLElement;
   /** The press, then its release and any further clicks on the same cell, as they came. */
   events: MouseEvent[];
@@ -215,10 +228,10 @@ export class TerminalPanel implements IContentRenderer {
       if (this.held && this.joinsHeld(e, screen)) return claim();
       if (e.button !== 0 || this.term.modes.mouseTrackingMode === "none") return;
       const known = screen.classList.contains("xterm-cursor-pointer");
-      const at = known ? undefined : this.codexTitleAt(e, screen);
-      if (!known && !at) return;
+      const press = known ? undefined : this.codexTitleAt(e, screen);
+      if (!known && !press) return;
       claim();
-      if (at) this.holdPress(e, at, screen);
+      if (press) this.holdPress(e, press.at, press.title, screen);
     });
     this.term.attachCustomKeyEventHandler((e) => this.onKey(e));
     // The OSC 52 arrives after the mouse button is up, outside any click or key, so the page may not be allowed
@@ -409,10 +422,46 @@ export class TerminalPanel implements IContentRenderer {
   }
 
   /** Where a press lands on underlined text in a Codex conversation, which may be a file title (see `holdPress`). */
-  private codexTitleAt(e: MouseEvent, screen: HTMLElement): IBufferCellPosition | undefined {
+  private codexTitleAt(e: MouseEvent, screen: HTMLElement): { at: IBufferCellPosition; title: Underlined } | undefined {
     if (findAgent(this.name)?.kind !== "codex") return undefined;
     const at = this.cellAt(e, screen);
-    return at && this.term.buffer.active.getLine(at.y - 1)?.getCell(at.x - 1)?.isUnderline() ? at : undefined;
+    const title = at && this.underlinedAt(at.y, at.x);
+    return at && title ? { at, title } : undefined;
+  }
+
+  /** The run of underlined cells on buffer line `y` through column `x` (both 1-based), if that cell is underlined. */
+  private underlinedAt(y: number, x: number): Underlined | undefined {
+    const line = this.term.buffer.active.getLine(y - 1);
+    if (!line?.getCell(x - 1)?.isUnderline()) return undefined;
+    let start = x - 1;
+    let end = x - 1;
+    while (start > 0 && line.getCell(start - 1)?.isUnderline()) start--;
+    while (end + 1 < this.term.cols && line.getCell(end + 1)?.isUnderline()) end++;
+    let text = "";
+    for (let i = start; i <= end; i++) text += line.getCell(i)?.getChars() ?? "";
+    return { y, start: start + 1, end: end + 1, text };
+  }
+
+  /** Whether the pressed text is still where it was pressed. */
+  private titleInPlace(title: Underlined): boolean {
+    const now = this.underlinedAt(title.y, title.start);
+    return now?.start === title.start && now.text === title.text;
+  }
+
+  /** How far the pressed text has moved: none while it is in place, otherwise to the nearest row on screen that
+   *  holds the same underlined text; undefined once it is gone. */
+  private titleMoved(title: Underlined): { x: number; y: number } | undefined {
+    if (this.titleInPlace(title)) return { x: 0, y: 0 };
+    const top = this.term.buffer.active.viewportY + 1;
+    let moved: { x: number; y: number } | undefined;
+    for (let y = top; y < top + this.term.rows; y++)
+      for (let x = 1; x <= this.term.cols; x++) {
+        const run = this.underlinedAt(y, x);
+        if (!run) continue;
+        if (run.text === title.text && (!moved || Math.abs(y - title.y) < Math.abs(moved.y))) moved = { x: run.start - title.start, y: y - title.y };
+        x = run.end;
+      }
+    return moved;
   }
 
   /**
@@ -425,7 +474,7 @@ export class TerminalPanel implements IContentRenderer {
    * meanwhile (`linkAt`). One press is held at a time. Until the answer, its release and further clicks on the same
    * cell (a double click) wait with it; any other input sends it on first, but not a focus report (#410).
    */
-  private holdPress(down: MouseEvent, at: IBufferCellPosition, screen: HTMLElement): void {
+  private holdPress(down: MouseEvent, at: IBufferCellPosition, title: Underlined, screen: HTMLElement): void {
     const onUp = (e: MouseEvent) => {
       // Only the release of the press waiting last; `releaseHeld` has ended the hold before its copies go out.
       if (e.button !== 0 || held.events[held.events.length - 1].type !== "mousedown") return;
@@ -435,14 +484,21 @@ export class TerminalPanel implements IContentRenderer {
     // A link's release that never arrives (the window lost the mouse meanwhile): the hold ends when the window
     // loses focus, or the mouse next moves with no button down.
     const lost = (e: Event) => {
-      const waiting = !!held.link && held.events.length === 1;
-      if (waiting && (e.type === "blur" || (e as MouseEvent).buttons === 0)) held.end();
+      const move = e as MouseEvent;
+      const pressed = held.events.length === 1;
+      if (held.link && pressed && (e.type === "blur" || move.buttons === 0)) return held.end();
+      // Dragged off the pressed text before the answer: a drag, which is no click on a title. The program gets the
+      // press now, so that it sees the motion that follows (xterm reports a drag only once it has seen the press).
+      if (!held.link && pressed && e.type === "mousemove" && move.buttons & 1) {
+        const cell = this.cellAt(move, held.screen);
+        if (!cell || cell.y !== title.y || cell.x < title.start || cell.x > title.end) this.releaseHeld();
+      }
     };
     const timer = window.setTimeout(() => {
       if (this.held === held && !held.link) this.releaseHeld();
     }, HOLD_LIMIT_MS);
     const held: HeldPress = {
-      at, screen, events: [down],
+      at, title, moved: { x: 0, y: 0 }, screen, events: [down],
       end: () => {
         window.clearTimeout(timer);
         document.removeEventListener("mouseup", onUp, true);
@@ -455,7 +511,7 @@ export class TerminalPanel implements IContentRenderer {
     document.addEventListener("mouseup", onUp, true);
     document.addEventListener("mousemove", lost, true);
     window.addEventListener("blur", lost);
-    this.linkAt(at, () => this.held === held).then((link) => {
+    this.linkAt(held).then((link) => {
       if (this.held !== held) return;
       if (!link) return this.releaseHeld();
       held.link = link;
@@ -466,17 +522,27 @@ export class TerminalPanel implements IContentRenderer {
     });
   }
 
-  /** The link under a cell, asked afresh, and asked again for as long as `waiting` says the press waits: Codex draws
-   *  a reply before it writes it to the transcript the labels come from (#410), and `provideLinks` gives no answer
-   *  about a screen that may have changed (a reply ending as its title is clicked), in which case it asks at once. */
-  private async linkAt(at: IBufferCellPosition, waiting: () => boolean): Promise<ILink | undefined> {
-    for (let fresh = false; waiting(); fresh = true) {
+  /** The link under the held press's text, asked afresh, and asked again for as long as the press waits: Codex draws
+   *  a reply before it writes it to the transcript the labels come from (#410), and moves it as its turn ends. When
+   *  the conversation moved on during an answer, `provideLinks` gives none (the screen may have changed), and it is
+   *  asked again at once. */
+  private async linkAt(held: HeldPress): Promise<ILink | undefined> {
+    for (let fresh = false; this.held === held; fresh = true) {
       const before = findAgent(this.name);
-      const link = (await this.provideLinks(at.y, fresh))?.find((candidate) => inLink(candidate, at));
-      if (link) return link;
+      const moved = this.titleMoved(held.title);
+      if (moved) {
+        const at = { x: held.at.x + moved.x, y: held.at.y + moved.y };
+        const link = (await this.provideLinks(at.y, fresh))?.find((candidate) => inLink(candidate, at));
+        // Only if the text is still where the answer is about.
+        const still = this.titleMoved(held.title);
+        if (link && still?.x === moved.x && still.y === moved.y) {
+          held.moved = moved;
+          return link;
+        }
+      }
       const now = findAgent(this.name);
-      const moved = now?.session_id !== before?.session_id || now?.status_since !== before?.status_since || now?.last_message !== before?.last_message;
-      if (!moved) await new Promise((resolve) => window.setTimeout(resolve, RELOOK_MS));
+      const changed = now?.session_id !== before?.session_id || now?.status_since !== before?.status_since || now?.last_message !== before?.last_message;
+      if (!changed) await new Promise((resolve) => window.setTimeout(resolve, RELOOK_MS));
     }
     return undefined;
   }
@@ -499,7 +565,9 @@ export class TerminalPanel implements IContentRenderer {
   private activateHeld(held: HeldPress): void {
     const release = held.events[1];
     held.end();
-    if (held.link && inLink(held.link, this.cellAt(release, held.screen))) held.link.activate(release, held.link.text);
+    const cell = this.cellAt(release, held.screen);
+    const onText = cell && { x: cell.x + held.moved.x, y: cell.y + held.moved.y };
+    if (held.link && inLink(held.link, onText)) held.link.activate(release, held.link.text);
   }
 
   /** Later input goes after a press still waiting to be sent on. */
@@ -521,6 +589,8 @@ export class TerminalPanel implements IContentRenderer {
     // the keyboard on a press, and the person has moved on. A window in the background keeps its focused element.
     const keyboard = document.activeElement;
     if (!keyboard || !this.element.contains(keyboard)) return;
+    // Nor when the text pressed is no longer there: the press would land on whatever replaced it.
+    if (!this.titleInPlace(held.title)) return;
     this.replayingPress = true;
     try {
       for (const e of held.events) (e.type === "mousedown" ? held.screen : document).dispatchEvent(new MouseEvent(e.type, e));

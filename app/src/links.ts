@@ -333,8 +333,8 @@ export function needsCodexFileLinkLabels(text: string, choices: readonly FoundLi
 }
 
 /** One lookup for the current reply. Hovers share its result, including an empty result or a read failure. `fresh`
- *  reads the transcript again for the same reply, which Codex may have written only after drawing it (#410); later
- *  questions share that answer. */
+ *  reads the transcript again for the same reply, which Codex may have written only after drawing it (#410): the
+ *  others keep the answer there was until that read is in, and keep it if the read fails. */
 export class CodexFileLinkLabelCache {
   private key = "";
   private pending: Promise<readonly CodexFileLink[]> | null = null;
@@ -343,12 +343,16 @@ export class CodexFileLinkLabelCache {
     if (agent?.kind !== "codex" || !agent.session_id || !hasRenderedFileLink) return Promise.resolve([]);
     const sessionId = agent.session_id;
     const key = JSON.stringify([agent.name, agent.session_id, agent.status_since, agent.last_message]);
-    if (this.pending && this.key === key && !fresh) return this.pending;
+    const kept = this.key === key ? this.pending : null;
+    if (kept && !fresh) return kept;
+    const read = Promise.resolve().then(() => load(agent.name, sessionId));
+    if (kept) return read.then((labels) => {
+      if (this.key !== key) return [];
+      this.pending = Promise.resolve(labels);
+      return labels;
+    }, () => this.key === key ? kept : []);
     this.key = key;
-    this.pending = Promise.resolve().then(() => load(agent.name, sessionId)).then(
-      (labels) => this.key === key ? labels : [],
-      () => [],
-    );
+    this.pending = read.then((labels) => this.key === key ? labels : [], () => []);
     return this.pending;
   }
 }
