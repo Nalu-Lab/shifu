@@ -46,28 +46,33 @@ export const parts = [
 export const BUDGET = 300;
 
 const APP = fileURLToPath(new URL("..", import.meta.url));
-// The files Vitest runs (its default `include`), found anywhere in app/ but in these folders.
+// The files Vitest runs: its default `include`, anywhere in app/ but in its default `exclude` (hidden folders too).
 const TEST_FILE = /\.(test|spec)\.[cm]?[jt]sx?$/;
-const NOT_SEARCHED = new Set(["node_modules", "dist", "src-tauri"]);
+const NOT_SEARCHED = new Set(["node_modules", ".git"]);
 
-/** Every test file under app/ that names SHIFU_TEST_CONNECTOR, as a path from app/ ("tests/x.test.mjs"). */
-export function sceneFiles(app = APP) {
+/** Every file Vitest would run in `app`, as a path from it ("tests/x.test.mjs"). */
+export function testFiles(app = APP) {
   const found = [];
   const walk = (dir) => {
     for (const entry of readdirSync(app + dir, { withFileTypes: true })) {
-      if (entry.name.startsWith(".") || NOT_SEARCHED.has(entry.name)) continue;
+      if (NOT_SEARCHED.has(entry.name)) continue;
       const path = dir + entry.name;
       if (entry.isDirectory()) walk(path + "/");
-      else if (entry.isFile() && TEST_FILE.test(entry.name)
-        && readFileSync(app + path, "utf8").includes("SHIFU_TEST_CONNECTOR")) found.push(path);
+      else if (entry.isFile() && TEST_FILE.test(entry.name)) found.push(path);
     }
   };
   walk("");
   return found.sort();
 }
 
-/** What is wrong with `list` as the parts of `scenes`, run as `count` parts: one line each, none when it is right. */
-export function problems(list, scenes, count) {
+/** The scene files among `tests`: those that name SHIFU_TEST_CONNECTOR. */
+export function sceneFiles(app = APP, tests = testFiles(app)) {
+  return tests.filter((path) => readFileSync(app + path, "utf8").includes("SHIFU_TEST_CONNECTOR"));
+}
+
+/** What is wrong with `list` as the parts of `scenes`, run as `count` parts, when Vitest would run `tests`: one line
+ *  each, none when it is right. */
+export function problems(list, scenes, count, tests = scenes) {
   const out = [];
   if (list.length !== count) {
     out.push(`app/tests/scene-parts.mjs lists ${list.length} parts and CI runs ${count}: make them the same`);
@@ -81,6 +86,12 @@ export function problems(list, scenes, count) {
   for (const [file, in_] of where) {
     if (!scenes.includes(file)) out.push(`${file} is listed but is not a scene file (a test that reads SHIFU_TEST_CONNECTOR)`);
     if (in_.length > 1) out.push(`${file} is in parts ${in_.join(" and ")}: it belongs in one`);
+    // Vitest runs every test file whose path contains a file argument, so a listed path must be part of no other.
+    for (const other of tests) {
+      if (other !== file && other.toLowerCase().includes(file.toLowerCase())) {
+        out.push(`${file} also makes Vitest run ${other}, whose path contains it: rename one`);
+      }
+    }
   }
   for (const file of scenes) {
     if (!where.has(file)) out.push(`${file} is a scene file that no part runs: add it to the part with the fewest seconds`);
@@ -94,7 +105,8 @@ if (process.argv[1] && fileURLToPath(import.meta.url) === process.argv[1]) {
     console.error("usage: node tests/scene-parts.mjs <part> <parts>");
     process.exit(2);
   }
-  const found = problems(parts, sceneFiles(), count);
+  const tests = testFiles();
+  const found = problems(parts, sceneFiles(APP, tests), count, tests);
   if (!(Number.isInteger(part) && part >= 1 && part <= parts.length)) found.push(`there is no part ${process.argv[2]} of ${parts.length}`);
   if (found.length) {
     for (const line of found) console.error(`::error file=app/tests/scene-parts.mjs::${line}`);

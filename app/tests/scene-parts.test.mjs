@@ -1,16 +1,19 @@
 // The parts CI runs the desktop scene files in (#501): every scene file is in exactly one part, CI runs as many parts
 // as are listed, and no part is so long that the "shifu web runtime" check goes back to taking 12-15 minutes.
 import { execFileSync, spawnSync } from "node:child_process";
-import { readFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { expect, it } from "vitest";
-import { BUDGET, parts, problems, sceneFiles } from "./scene-parts.mjs";
+import { BUDGET, parts, problems, sceneFiles, testFiles } from "./scene-parts.mjs";
 
 const app = fileURLToPath(new URL("..", import.meta.url));
 const workflow = readFileSync(new URL("../../.github/workflows/checks.yml", import.meta.url), "utf8");
 
 it("puts every scene file in exactly one part", () => {
-  expect(problems(parts, sceneFiles(), parts.length)).toEqual([]);
+  const tests = testFiles();
+  expect(problems(parts, sceneFiles(undefined, tests), parts.length, tests)).toEqual([]);
 });
 
 // This file must not name the connector's variable: a test file that does is a scene file.
@@ -23,6 +26,29 @@ it("finds the scene files by the variable they read, wherever Vitest would run t
   expect(found.every((file) => !file.startsWith("node_modules/"))).toBe(true);
 });
 
+it("looks where Vitest looks: hidden folders too, but not node_modules or .git", () => {
+  const app = mkdtempSync(join(tmpdir(), "scene-parts-")) + "/";
+  try {
+    const scene = `const connector = process.env.${["SHIFU", "TEST", "CONNECTOR"].join("_")};\n`;
+    const files = {
+      "tests/.browser/hidden.test.mjs": scene,
+      "src/deep/inline.spec.ts": scene,
+      "tests/plain.test.mjs": "it('adds', () => {});\n",
+      "tests/helper.mjs": scene,
+      "node_modules/pkg/dep.test.mjs": scene,
+      ".git/hooks/hook.test.mjs": scene,
+    };
+    for (const [path, text] of Object.entries(files)) {
+      mkdirSync(join(app, path, ".."), { recursive: true });
+      writeFileSync(join(app, path), text);
+    }
+    expect(testFiles(app)).toEqual(["src/deep/inline.spec.ts", "tests/.browser/hidden.test.mjs", "tests/plain.test.mjs"]);
+    expect(sceneFiles(app)).toEqual(["src/deep/inline.spec.ts", "tests/.browser/hidden.test.mjs"]);
+  } finally {
+    rmSync(app, { recursive: true });
+  }
+});
+
 it("names each way the list can be wrong", () => {
   const scenes = ["tests/a.test.mjs", "tests/b.test.mjs", "tests/c.test.mjs"];
   expect(problems([{ "tests/a.test.mjs": 1 }, { "tests/b.test.mjs": 1, "tests/c.test.mjs": 1 }], scenes, 2)).toEqual([]);
@@ -33,6 +59,9 @@ it("names each way the list can be wrong", () => {
     .toEqual(["tests/c.test.mjs is in parts 1 and 2: it belongs in one"]);
   expect(problems([{ "tests/a.test.mjs": 1, "tests/gone.test.mjs": 1 }, { "tests/b.test.mjs": 1, "tests/c.test.mjs": 1 }], scenes, 2))
     .toEqual([expect.stringMatching(/^tests\/gone\.test\.mjs is listed but is not a scene file \(/)]);
+  expect(problems([{ "tests/a.test.mjs": 1 }, { "tests/b.test.mjs": 1, "tests/c.test.mjs": 1 }], scenes, 2,
+    [...scenes, "remote/tests/a.test.mjs"]))
+    .toEqual(["tests/a.test.mjs also makes Vitest run remote/tests/a.test.mjs, whose path contains it: rename one"]);
   expect(problems([{ "tests/a.test.mjs": 1, "tests/b.test.mjs": 1, "tests/c.test.mjs": 1 }, {}], scenes, 2))
     .toEqual(["part 2 has no files"]);
   expect(problems([{ "tests/a.test.mjs": 1, "tests/b.test.mjs": 1, "tests/c.test.mjs": 1 }], scenes, 3))
