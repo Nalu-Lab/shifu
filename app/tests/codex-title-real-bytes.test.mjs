@@ -842,6 +842,46 @@ scene("a short drag on a title Codex is still writing, held past the short wait,
   expect(await waiting.count()).toBe(0);
 });
 
+scene("a short drag on a title Codex is still writing, begun after the short wait and after the transcript named the file, reaches Codex with its motion", { bytes: BEFORE_TRANSCRIPT, labels: [], delay: 20, status: "running" }, async ({ page, locate, arrive, view, waiting, reports, drags }) => {
+  const at = await locate(TITLE);
+  const [p, next] = await page.evaluate(([c, r]) => [window.cell(c, r), window.cell(c + 1, r)], [at.column + 2, at.row]);
+  const border = Math.ceil((p.x + next.x) / 2);
+  await arrive(at.column + 2, at.row);
+  await page.mouse.move(border - 3, Math.round(p.y));
+  await page.mouse.down();
+  await page.waitForTimeout(420);
+  await page.evaluate((labels) => { window.lookup.labels = labels; }, LABELS1);
+  await page.waitForTimeout(450);
+  await page.mouse.move(border + 2, Math.round(p.y));
+  await page.waitForTimeout(60);
+  await page.mouse.up();
+  const row = at.row + 1;
+  await expect.poll(reports, { timeout: 2000 }).toEqual([`M${row},${at.column + 3}`, `m${row},${at.column + 4}`]);
+  expect(await drags()).toEqual([`${row},${at.column + 4}`]);
+  await page.waitForTimeout(300);
+  expect(await view.count()).toBe(0);
+  expect(await waiting.count()).toBe(0);
+});
+
+scene("a longer drag on a title Codex is still writing, begun after the transcript named the file, reaches Codex as it goes", { bytes: BEFORE_TRANSCRIPT, labels: [], delay: 20, status: "running" }, async ({ page, locate, arrive, view, reports, drags }) => {
+  const at = await locate(TITLE);
+  const [p, far] = await page.evaluate(([c, r]) => [window.cell(c, r), window.cell(c + 3, r)], [at.column + 2, at.row]);
+  await arrive(at.column + 2, at.row);
+  await page.mouse.down();
+  await page.waitForTimeout(420);
+  await page.evaluate((labels) => { window.lookup.labels = labels; }, LABELS1);
+  await page.waitForTimeout(450);
+  await page.mouse.move(far.x, far.y, { steps: 6 });
+  const row = at.row + 1;
+  // The button is still down: Codex has the press and the motion now, as on main.
+  await expect.poll(reports, { timeout: 2000 }).toEqual([`M${row},${at.column + 3}`]);
+  await expect.poll(drags, { timeout: 2000 }).toContain(`${row},${at.column + 6}`);
+  await page.mouse.up();
+  await expect.poll(reports, { timeout: 2000 }).toEqual([`M${row},${at.column + 3}`, `m${row},${at.column + 6}`]);
+  await page.waitForTimeout(300);
+  expect(await view.count()).toBe(0);
+});
+
 scene("a click on a title Codex is still writing that turns out to be a web address with a space in it offers to open it", { bytes: BEFORE_TRANSCRIPT, labels: [], delay: 20, status: "running" }, async ({ page, locate, arrive, click, waiting, reports, opened }) => {
   const at = await locate(TITLE);
   await arrive(at.column + 4, at.row);

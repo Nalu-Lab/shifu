@@ -544,19 +544,24 @@ export class TerminalPanel implements IContentRenderer {
     // cell pressed and further than a cell from the press before the answer, it is a drag, such as a selection, which
     // is no click on a title: the program gets the press now, so that it sees the motion that follows (xterm reports
     // a drag only once it has seen the press). A hand's tremor stays a click on a title; on anything else, the
-    // program gets that motion too, after the press, when the hold ends.
+    // program gets that motion too, after the press, when the hold ends. A press held past `HOLD_LIMIT_MS` keeps its
+    // motion, and is a drag the same way, also once the transcript has named a file link for it: it may yet be a short
+    // drag (`onUp`), which the program gets whole.
     const lost = (e: Event) => {
       if (e.type === "blur") return held.end();
       const press = pressDown(held);
       if (!press) return;
       const move = e as MouseEvent;
       if (move.buttons === 0) return held.end();
-      if (held.link || !(move.buttons & 1)) return;
+      if ((held.link && !held.overdue) || !(move.buttons & 1)) return;
       const cell = this.cellAt(move, held.screen);
       const box = held.screen.getBoundingClientRect();
       const across = ((move.clientX - press.clientX) * this.term.cols) / box.width;
       const down = ((move.clientY - press.clientY) * this.term.rows) / box.height;
-      if ((cell?.x !== held.at.x || cell.y !== held.at.y) && Math.hypot(across, down) > 1) return this.releaseHeld();
+      if ((cell?.x !== held.at.x || cell.y !== held.at.y) && Math.hypot(across, down) > 1) {
+        held.link = undefined;
+        return this.releaseHeld();
+      }
       held.events.push(move);
     };
     // The person moved on before the answer: a press anywhere else in the window, the right button (Shifu's own
