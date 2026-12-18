@@ -759,3 +759,49 @@ for (const how of ["Escape", "a key typed", "a click on a field outside the term
     if (how.startsWith("a click")) expect(await outsideHasKeyboard()).toBe(true);
   });
 }
+
+scene("Escape on the file menu that came in place of the waiting one closes it and goes no further, nor does it reach Codex", { bytes: BEFORE_TRANSCRIPT, labels: [], delay: 20, status: "running" }, async ({ page, locate, arrive, click, view, waiting, reports }) => {
+  const at = await locate(TITLE);
+  await arrive(at.column + 4, at.row);
+  await click();
+  await waiting.waitFor();
+  await page.evaluate((labels) => { window.lookup.labels = labels; }, LABELS1);
+  await view.waitFor();
+  await page.keyboard.press("Escape");
+  await expect.poll(() => view.count()).toBe(0);
+  await page.waitForTimeout(300);
+  expect(await reports()).toEqual([]);
+});
+
+scene("a click on a title Codex is still writing that its reply uses for a file and for a web page: Shifu's menu says it can't tell which, and offers neither", { bytes: BEFORE_TRANSCRIPT, labels: [], delay: 20, status: "running" }, async ({ page, locate, arrive, click, view, waiting, reports, opened }) => {
+  const at = await locate(TITLE);
+  await arrive(at.column + 4, at.row);
+  await click();
+  await waiting.waitFor();
+  // As the transcript lookup gives a title used both ways: once with no target, and with its web page.
+  await page.evaluate((title) => {
+    window.lookup.labels = [{ label: title, target: "", other: true }, { label: title, target: "https://example.com/full-text", other: true }];
+  }, TITLE);
+  const cannot = page.getByRole("menuitem", { name: /Shifu can't tell which file this is/ });
+  await cannot.waitFor();
+  expect(await cannot.textContent()).toContain("for a file and for something else");
+  expect(await page.getByRole("menuitem", { name: /Open Link/ }).count()).toBe(0);
+  expect(await view.count()).toBe(0);
+  expect(await opened()).toEqual([]);
+  expect(await reports()).toEqual([]);
+});
+
+scene("what the terminal answers by itself while a click on a title waits for its reply (a cursor position report) does not end the wait", { bytes: BEFORE_TRANSCRIPT, labels: [], delay: 20, status: "running" }, async ({ page, locate, arrive, click, draw, view, waiting, reports }) => {
+  const at = await locate(TITLE);
+  await arrive(at.column + 4, at.row);
+  await click();
+  await waiting.waitFor();
+  // Asked where the cursor is, xterm answers at once.
+  await draw("\x1b[6n");
+  await expect.poll(reports).toHaveLength(1);
+  expect((await reports())[0]).toMatch(/^\x1b\[\d+;\d+R$/);
+  expect(await waiting.count()).toBe(1);
+  await page.evaluate((labels) => { window.lookup.labels = labels; }, LABELS1);
+  await view.waitFor();
+  expect(await reports()).toHaveLength(1);
+});

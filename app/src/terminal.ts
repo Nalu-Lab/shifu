@@ -10,7 +10,7 @@ import { decodeOsc52, osc52Allowed } from "./clipboard";
 import { catchDroppedInput } from "./imeinput";
 import { wrapComposition } from "./composition";
 import { inPlaceText, saveDroppedFiles } from "./drops";
-import { answerKind, picksOption } from "./personinput";
+import { answerKind, automaticReport, picksOption } from "./personinput";
 import { mouseReport } from "./mousereport";
 import { pageNotches, ScrollStrip, wheelNotches, wheelReport } from "./scrollstrip";
 import { type Cell, type FileChoice, CodexFileLinkLabelCache, fileUris, glueRows, linkColumns, linkChoices, needsCodexFileLinkLabels, opensOutsideShifu, parseLinkTarget, pathCandidates, shellEscape, titleLinksAt, underlinedFileLinks } from "./links";
@@ -118,8 +118,6 @@ function mouseMoved(data: string): boolean {
   return !!m && (Number(m[1]) & 35) === 35;
 }
 
-/** A focus report (mode 1004, which Codex turns on): xterm saying the keyboard came or went, no input of the person's. */
-const focusReport = (data: string) => data === "\x1b[I" || data === "\x1b[O";
 
 /** A dockview panel holding one xterm.js bound to `tmux attach` for one agent. */
 /** Until then, a terminal that becomes the active one does not take the keyboard (`holdTerminalFocus`). */
@@ -155,6 +153,8 @@ export class TerminalPanel implements IContentRenderer {
   /** A held press is being handed to the program (see `holdPress`). */
   private replayingPress = false;
   private held: HeldPress | null = null;
+  /** The releases of clicks that waited for their reply (`afterLimit`): the menus they open keep their Escape. */
+  private readonly waitedClicks = new WeakSet<MouseEvent>();
   /** The dock group this terminal sits in; file tabs open beside it. */
   private group: unknown = undefined;
   private ptyId: number | null = null;
@@ -550,13 +550,6 @@ export class TerminalPanel implements IContentRenderer {
       const inside = !!target && (this.element.contains(target) || (e.type === "focusin" && target.contains(this.element)));
       if (e.type === "contextmenu" || !inside) held.end();
     };
-    // Escape closes the menu that says the click waits, and goes no further: in a turn, Codex takes it as "stop".
-    const escape = (e: KeyboardEvent) => {
-      if (e.key !== "Escape" || !held.waiting) return;
-      e.preventDefault();
-      e.stopPropagation();
-      held.end();
-    };
     const timer = window.setTimeout(() => {
       if (this.held === held && !held.link) this.overLimit(held);
     }, HOLD_LIMIT_MS);
@@ -568,7 +561,6 @@ export class TerminalPanel implements IContentRenderer {
         document.removeEventListener("mousemove", lost, true);
         for (const type of MOVED_ON) document.removeEventListener(type, elsewhere, true);
         window.removeEventListener("blur", lost);
-        window.removeEventListener("keydown", escape, true);
         if (this.held === held) this.held = null;
         if (held.menu) {
           held.menu = false;
@@ -581,7 +573,6 @@ export class TerminalPanel implements IContentRenderer {
     document.addEventListener("mousemove", lost, true);
     for (const type of MOVED_ON) document.addEventListener(type, elsewhere, true);
     window.addEventListener("blur", lost);
-    window.addEventListener("keydown", escape, true);
     this.linkAt(held).then((link) => {
       if (this.held !== held) return;
       if (!link) return this.releaseHeld();
@@ -593,10 +584,18 @@ export class TerminalPanel implements IContentRenderer {
     });
   }
 
-  /** `HOLD_LIMIT_MS` passed with no file link found for the held press: decided now, or on its release. */
+  /** `HOLD_LIMIT_MS` passed with no file link found for the held press. It goes to the program now, as it always did,
+   *  unless it may be on a title Codex is still writing (`writing`): that is decided on its release (`afterLimit`). */
   private overLimit(held: HeldPress): void {
     held.overdue = true;
+    if (!this.writing(held)) return this.releaseHeld();
     if (!pressDown(held)) this.afterLimit(held);
+  }
+
+  /** Whether the held press may be on a title Codex is still writing: the conversation is in a turn, and the
+   *  transcript, as last read, has no link of any kind with that title. */
+  private writing(held: HeldPress): boolean {
+    return !held.named && findAgent(this.name)?.status === "running";
   }
 
   /**
@@ -610,19 +609,22 @@ export class TerminalPanel implements IContentRenderer {
    */
   private afterLimit(held: HeldPress): void {
     const up = held.ups.at(-1);
-    const writing = !held.named && findAgent(this.name)?.status === "running";
-    if (!writing || up?.x !== held.at.x || up.y !== held.at.y) return this.releaseHeld();
+    if (!this.writing(held) || up?.x !== held.at.x || up.y !== held.at.y) return this.releaseHeld();
     held.waiting = true;
     held.menu = true;
     const release = held.events.find((e) => e.type === "mouseup")!;
+    // Its Escape goes no further, nor that of the menu that comes in its place: in a turn, Codex takes it as "stop".
     showMenu(release.clientX, release.clientY, [{
       label: tr("Codex 还在写这段回复", "Codex is still writing this reply"),
       hint: tr("写完后这里会打开文件菜单", "The file menu opens here once it has finished"),
       run: () => {},
-    }], () => {
-      if (!held.menu) return;
-      held.menu = false;
-      held.end();
+    }], {
+      ownEscape: true,
+      onClose: () => {
+        if (!held.menu) return;
+        held.menu = false;
+        held.end();
+      },
     });
   }
 
@@ -636,22 +638,28 @@ export class TerminalPanel implements IContentRenderer {
   }
 
   /** A click that waited for its reply (`afterLimit`) and is no file link Shifu can open: the transcript links its
-   *  title to something else, or has no such title a while after the turn ended. Shifu's menu says so, and offers a
-   *  web page it links to; nothing goes to the program. */
+   *  title to something else, to a file and to something else (an `other` link with no target), or has no such
+   *  title a while after the turn ended. Shifu's menu says so, and offers a web page it links to; nothing goes to the
+   *  program. */
   private notOpened(held: HeldPress): void {
     const release = held.events.find((e) => e.type === "mouseup")!;
-    const others = [...new Set((held.named ?? []).filter((link) => link.other).map((link) => link.target))];
+    const named = (held.named ?? []).filter((link) => link.other);
+    const both = named.some((link) => !link.target);
+    const others = both ? [] : [...new Set(named.map((link) => link.target))];
     held.end();
     const nothing = () => {};
+    const cannotTell = {
+      label: tr("认不出这是哪个文件", "Shifu can't tell which file this is"),
+      hint: both
+        ? tr("Codex 的回复里，这个标题既链接到文件，也链接到别处", "Codex's reply uses this title for a file and for something else")
+        : tr("Codex 的回复里，这个标题没有链接到文件", "Codex's reply does not link this title to a file"),
+      run: nothing,
+    };
     showMenu(release.clientX, release.clientY, others.length
-      ? others.map((target) => /^https?:\/\/\S/.test(target)
+      ? others.map((target) => /^https?:\/\/\S+$/.test(target)
         ? { label: tr("打开链接", "Open Link"), hint: target, run: () => pathOpen(target).catch(reportError) }
         : { label: tr("不是文件链接", "Not a file link"), hint: target, run: nothing })
-      : [{
-        label: tr("认不出这是哪个文件", "Shifu can't tell which file this is"),
-        hint: tr("Codex 的回复里，这个标题没有链接到文件", "Codex's reply does not link this title to a file"),
-        run: nothing,
-      }]);
+      : [cannotTell], { ownEscape: true });
   }
 
   /** The link under the held press, in the lines it was made on, asked afresh, and asked again (see `RELOOK_MS`) for
@@ -705,6 +713,7 @@ export class TerminalPanel implements IContentRenderer {
   private activateHeld(held: HeldPress): void {
     const release = held.events.find((e) => e.type === "mouseup")!;
     held.end();
+    if (held.waiting) this.waitedClicks.add(release);
     if (held.link && inLink(held.link, held.ups[0])) held.link.activate(release, held.link.text);
   }
 
@@ -804,7 +813,7 @@ export class TerminalPanel implements IContentRenderer {
       label: path.split("/").pop() ?? path,
       hint: line === undefined ? path : path + "#L" + line,
       run: () => this.pathMenu(e, path, false, line),
-    })));
+    })), { ownEscape: this.waitedClicks.has(e) });
   }
 
   private pathMenu(e: MouseEvent, path: string, isDir: boolean, line?: number): void {
@@ -815,15 +824,16 @@ export class TerminalPanel implements IContentRenderer {
       ...(isDir ? [] : [{ label: tr("选择其他应用…", "Open With…"), run: () => pathOpenWith(path).catch(reportError) }]),
       ...(!isDir && opensOutsideShifu(path) && wordFormat(path) !== null ? [{ label: tr("在 Shifu 中预览", "Preview in Shifu"), run: view }] : []),
       { label: tr("在 Finder 中显示", "Show in Finder"), run: () => pathReveal(path).catch(reportError) },
-    ]);
+    ], { ownEscape: this.waitedClicks.has(e) });
   }
 
   /** Typed or mouse input from xterm.js. The first key after a wheel turn takes tmux out of scroll mode first, so
    *  it reaches the program: CodeBuddy does not take the mouse, and its pickers ignored Enter after a scroll. */
   private key(data: string, fromPerson = true): void {
     // Keys, wheel turns and other presses do not overtake a press still waiting; the mouse merely moving may, and so
-    // may a focus report: the keyboard leaving is no reason to give Codex a click on a file title (#410).
-    if (!mouseMoved(data) && !focusReport(data)) this.flushHeld();
+    // may what the terminal answers by itself (a cursor position report, or a focus report: the keyboard leaving is
+    // no reason to give Codex a click on a file title, #410). Neither ends a click waiting for its reply.
+    if (!mouseMoved(data) && !automaticReport(data)) this.flushHeld();
     this.typed?.sent(); // now, not when it goes out: the input-method check runs before a queued key leaves
     const mouse = mouseReport(data);
     // Shifu's own buttons ("back to latest") send keys too; those are no answer to anything.

@@ -23,9 +23,16 @@ export function closeMenu(): void {
   close?.();
 }
 
-/** `onClose` is told when the menu goes, whatever closes it: a choice, Escape, a press elsewhere, the window losing
- *  focus, or another menu in its place. */
-export function showMenu(x: number, y: number, items: MenuItem[], onClose?: () => void): void {
+export interface MenuOptions {
+  /** Told when the menu goes, whatever closes it: a choice, Escape, a press elsewhere, the window losing focus, or
+   *  another menu in its place. */
+  onClose?: () => void;
+  /** The Escape that closes the menu goes no further: not to the terminal under it, whose program may take it as
+   *  "stop" (Codex in a turn). */
+  ownEscape?: boolean;
+}
+
+export function showMenu(x: number, y: number, items: MenuItem[], { onClose, ownEscape = false }: MenuOptions = {}): void {
   closeMenu();
   const menu = document.createElement("div");
   menu.className = "popup ctx-menu";
@@ -81,7 +88,12 @@ export function showMenu(x: number, y: number, items: MenuItem[], onClose?: () =
     if (!menu.contains(e.target as Node)) closeMenu();
   };
   const onKey = (e: KeyboardEvent) => {
-    if (e.key === "Escape") closeMenu();
+    if (e.key !== "Escape") return;
+    if (ownEscape) {
+      e.preventDefault();
+      e.stopPropagation();
+    }
+    closeMenu();
   };
   window.addEventListener("pointerdown", onPointer, true);
   window.addEventListener("keydown", onKey, true);

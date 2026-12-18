@@ -514,7 +514,9 @@ pub struct CodexFileLink {
 /// A title of a link in a recent Codex reply, as the app matches it to underlined text: a local file's
 /// (`codex_file_link_labels`), or, with `other`, any other link's (a web page, a bookmark), which Codex opens itself.
 /// The other ones tell the app that the transcript already has the reply a title is in: Codex writes a reply there
-/// only once it has finished it, and a title it is still writing may be a file's (#494).
+/// only once it has finished it, and a title it is still writing may be a file's (#494). An `other` with no target
+/// is a title used for a file and for something else (`reject_conflicting_file_labels`): which one a click meant
+/// cannot be told.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct CodexLinkLabel {
     #[serde(flatten)]
@@ -619,14 +621,28 @@ fn file_link_labels(text: &str, labels: &mut Vec<CodexFileLink>) {
     });
 }
 
-/// The titles of the links that are not to local files, at most 256 different ones (web citations can be many).
+/// The titles of the links that are not to local files, at most 256 different ones (web citations can be many), each
+/// with its destination as Markdown reads it (`link_destination`).
 fn other_link_labels(text: &str, labels: &mut Vec<CodexFileLink>) {
     markdown_links(text, |label, target| {
-        if local_file_target(target) || labels.iter().any(|link| link.label == label && link.target == target) { return }
-        if labels.len() < 256 {
-            labels.push(CodexFileLink { label: label.to_string(), target: target.to_string() });
-        }
+        if local_file_target(target) { return }
+        let target = link_destination(target);
+        if labels.len() >= 256 || labels.iter().any(|link| link.label == label && link.target == target) { return }
+        labels.push(CodexFileLink { label: label.to_string(), target });
     });
+}
+
+/// A link's destination as written between the parentheses (`markdown_links`), as Markdown reads it: without a title
+/// after it (`"News"`), with escapes and character references undone. As written when Markdown reads no link there.
+fn link_destination(written: &str) -> String {
+    use pulldown_cmark::{Event, Parser, Tag};
+
+    for link in [format!("[x]({written})"), format!("[x](<{written}>)")] {
+        if let Some(Event::Start(Tag::Link { dest_url, .. })) = Parser::new(&link).nth(1) {
+            return dest_url.into_string();
+        }
+    }
+    written.to_string()
 }
 
 /// Scan all recent links after collection: a label also used for a web page or bookmark could be either, so the
@@ -683,9 +699,14 @@ impl SearchCache {
                 reject_conflicting_file_labels(&message.text, &mut labels);
             }
         });
-        labels.retain(|link| local_file_target(&link.target));
-        let files = labels.into_iter().map(|link| CodexLinkLabel { link, other: false });
-        files.chain(others.into_iter().map(|link| CodexLinkLabel { link, other: true })).collect()
+        // A title also used for something else has lost its file (`reject_conflicting_file_labels`): it comes once,
+        // as an other link with no target.
+        let (files, both): (Vec<_>, Vec<_>) = labels.into_iter().partition(|link| local_file_target(&link.target));
+        let mut seen = std::collections::HashSet::new();
+        let both = both.into_iter().filter(|link| seen.insert(link.label.clone()))
+            .map(|link| CodexFileLink { label: link.label, target: String::new() });
+        let files = files.into_iter().map(|link| CodexLinkLabel { link, other: false });
+        files.chain(both.chain(others).map(|link| CodexLinkLabel { link, other: true })).collect()
     }
 
     /// Questions in these Codex sessions still waiting for an explicit answer, even while work continues.
@@ -1595,8 +1616,10 @@ mod tests {
         let dir = crate::test_dir::TestDir::new("shifu-other-labels");
         let a = dir.path().join("a.jsonl");
         let message = |text: &str| format!("{}\n", serde_json::json!({"type":"response_item","payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":text}]}}));
-        // A web page, a bookmark, a file, the same web page again, and a title used for a file and a web page.
-        let reply = "[文档](https://example.com/doc) [上面](#top) [报告](/r/a.docx) [文档](https://example.com/doc) [两用](/r/b.md) [两用](https://example.com/b)";
+        // A web page, a bookmark, a file, the same web page again, a title used for a file and a web page, and web
+        // pages written with a title, with escapes and with a character reference.
+        let reply = "[文档](https://example.com/doc) [上面](#top) [报告](/r/a.docx) [文档](https://example.com/doc) [两用](/r/b.md) [两用](https://example.com/b) \
+            [带标题](https://example.com/file \"News\") [转义](https://example.com/a\\(b\\)) [实体](https://example.com/?a=1&amp;b=2) [空格](<https://example.com/a b>)";
         std::fs::write(&a, message(reply)).unwrap();
         let cache = SearchCache::default();
         cache.paths.lock().unwrap().insert(("codex".into(), "a".into()), Lookup::Found(a.clone()));
@@ -1605,13 +1628,20 @@ mod tests {
         let labels = cache.codex_link_labels(&session);
         assert_eq!(labels, vec![
             link("报告", "/r/a.docx", false),
+            // Which of the two a click on it meant cannot be told.
+            link("两用", "", true),
             link("文档", "https://example.com/doc", true),
             link("上面", "#top", true),
             link("两用", "https://example.com/b", true),
+            link("带标题", "https://example.com/file", true),
+            link("转义", "https://example.com/a(b)", true),
+            link("实体", "https://example.com/?a=1&b=2", true),
+            link("空格", "https://example.com/a b", true),
         ]);
         // What the app reads: `other` only on the other links.
-        assert_eq!(serde_json::to_value(&labels[..2]).unwrap(), serde_json::json!([
+        assert_eq!(serde_json::to_value(&labels[..3]).unwrap(), serde_json::json!([
             {"label": "报告", "target": "/r/a.docx"},
+            {"label": "两用", "target": "", "other": true},
             {"label": "文档", "target": "https://example.com/doc", "other": true},
         ]));
         assert_eq!(cache.codex_file_link_labels(&session), vec![CodexFileLink { label: "报告".into(), target: "/r/a.docx".into() }]);
