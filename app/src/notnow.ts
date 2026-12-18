@@ -42,7 +42,7 @@ export class NotNow {
     this.menu.className = "wait-snooze-menu";
     this.menu.setAttribute("role", "menu");
     this.menu.hidden = true;
-    // With its times: a scroll that leaves Not now under the pointer (as opening them can) spares them too.
+    // A scroll that leaves Not now under the pointer (as opening its times can) is spared for it and its times.
     bindPress(this.open, () => this.identity, this.element);
     this.open.addEventListener("click", (e) => {
       const pressed = takePress(this.open, e);
@@ -98,7 +98,7 @@ export class NotNow {
       b.setAttribute("role", "menuitem");
       b.dataset.choice = choice.key;
       b.textContent = choice.label;
-      // On its own: a scroll that leaves one time under the pointer spares that time only, not the one beside it.
+      // A time spares no scroll of its own: one that leaves it under the pointer may have put another time there.
       bindPress(b, () => this.identity);
       b.addEventListener("click", (e) => {
         const pressed = takePress(b, e);
@@ -114,6 +114,18 @@ export class NotNow {
     }
     this.menu.classList.remove("up");
     this.menu.hidden = false;
+    // Anchored at Not now's right edge, the times would run past the row's left edge in a narrow sidebar with large
+    // text: there they are as wide as the room the row leaves them, and their labels wrap. Set in the row's own
+    // (unzoomed) pixels; the sidebar's text size zooms what is drawn.
+    for (const k of ["boxSizing", "minWidth", "maxWidth"] as const) this.menu.style[k] = "";
+    const row = this.element.closest<HTMLElement>(".wait-row");
+    if (row) {
+      const [r, m] = [row.getBoundingClientRect(), this.menu.getBoundingClientRect()];
+      if (m.left < r.left && r.width > 0) {
+        const room = `${(m.right - r.left) * (row.offsetWidth / r.width)}px`;
+        Object.assign(this.menu.style, { boxSizing: "border-box", minWidth: room, maxWidth: room });
+      }
+    }
     // At the foot of the list the times open upwards, so they are not cut off by the bottom of the sidebar. Sizes as
     // drawn on screen (the sidebar's text size zooms them). With room on neither side, they open downwards, where the
     // list can scroll to them, and are brought into view.

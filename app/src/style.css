@@ -5185,7 +5185,8 @@ body.fullscreen.side-hidden .team-bar {
 .wait-actions :is(.wait-reply-status, .ask-status, .wait-snooze-status) { order: 1; flex: 1 1 100%; padding-left: 0; }
 
 /* "Not now" (decision queue step 5): a quiet button at the end of the row's action line; its times open over the rows
-   below (above, at the foot of the list), so the row keeps its height and nothing moves under the pointer (onetap.ts). */
+   below (above, at the foot of the list), so the row keeps its height and nothing moves under the pointer (onetap.ts).
+   In a narrow sidebar with large text they are made no wider than the row allows (notnow.ts). */
 .wait-snooze { position: relative; flex: none; margin-left: auto; font-size: 11px; }
 .wait-snooze[hidden] { display: none; }
 .wait-snooze-open { border: none; background: transparent; color: var(--text-3); padding: 0 2px; font: inherit; }
@@ -5215,7 +5216,7 @@ body.fullscreen.side-hidden .team-bar {
   .signoff-row .wait-head { flex-wrap: wrap; row-gap: 0; }
   .signoff-row .wait-head::after { content: ""; order: 1; flex-basis: 100%; }
   .signoff-row .wait-task { flex: 1 1 0; max-width: none; min-width: 0; }
-  .signoff-what { order: 2; padding-left: 16px; }
+  .signoff-what { order: 2; padding-left: 16px; min-width: 0; }
   .signoff-row .wait-age { order: 3; }
 }
 .signoff-open { flex: none; border: none; background: transparent; color: var(--blue); padding: 0 2px; font: inherit; font-size: 11px; }

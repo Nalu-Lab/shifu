@@ -1669,7 +1669,12 @@ scene("a task awaiting the master's sign-off is listed read-only: Open shows the
   // first line: one line where they fit, two where they do not.
   const detail = () => signoff.evaluate((r) => {
     const box = (sel) => r.querySelector(sel).getBoundingClientRect();
-    return { task: box(".wait-task").width, what: box(".signoff-what").width, open: box(".signoff-open").top - r.getBoundingClientRect().top, height: r.getBoundingClientRect().height };
+    const mid = (sel) => box(sel).top + box(sel).height / 2;
+    // Which line each part is on: the parts whose middles lie within a few pixels share one.
+    const rows = [];
+    const line = (sel) => { const y = mid(sel); let i = rows.findIndex((m) => Math.abs(m - y) < 4); if (i < 0) i = rows.push(y) - 1; return i; };
+    const on = [".wait-task", ".signoff-open", ".signoff-what", ".wait-age"].map(line);
+    return { task: box(".wait-task").width, what: box(".signoff-what").width, open: box(".signoff-open").top - r.getBoundingClientRect().top, height: r.getBoundingClientRect().height, on };
   });
   const line = (await detail()).height;
   for (const [sidebarWidth, sidebar, lines] of [[248, 100, 1], [220, 100, 1], [180, 100, 2], [200, 130, 2], [248, 150, 2], [180, 150, 2]]) {
@@ -1680,7 +1685,8 @@ scene("a task awaiting the master's sign-off is listed read-only: Open shows the
     expect(got.task, at).toBeGreaterThanOrEqual(30);
     expect(got.what, at).toBeGreaterThanOrEqual(30);
     expect(got.open, at).toBeLessThan(line * zoom * 0.6);
-    expect(Math.round(got.height / (line * zoom) + 0.2), at).toBe(lines);
+    // Task, Open, who signed, age: all on one line, or the first two on the first and the others on the second.
+    expect(got.on, at).toEqual(lines === 1 ? [0, 0, 0, 0] : [0, 0, 1, 1]);
     // The sign line above: nothing past the sidebar's edge, and no option broken across lines.
     const hint = await page.locator(".waiting .signoff-how").evaluate((h) => ({
       right: Math.max(...[...h.querySelectorAll("span")].map((w) => w.getBoundingClientRect().right)) - document.querySelector(".side-scroll").getBoundingClientRect().right,
@@ -1689,6 +1695,13 @@ scene("a task awaiting the master's sign-off is listed read-only: Open shows the
     expect(hint.right, at).toBeLessThanOrEqual(1);
     expect(hint.flags, at).toEqual([1, 1]);
   }
+  // A fresh one says "just now", the longest age: still two lines at the narrowest size with the largest text.
+  await page.evaluate(`import("/src/fontsize.ts").then((m) => m.setFontSizes({ sidebarWidth: 180, sidebar: 150 }))`);
+  await page.evaluate(`window.__state.signoffs[0].at = Math.floor(Date.now() / 1000); import("/node_modules/@tauri-apps/api/event.js").then(({ emit }) => emit("signoffs-changed", null))`);
+  await expect.poll(() => signoff.locator(".wait-age").textContent()).toBe("just now");
+  expect((await detail()).on).toEqual([0, 0, 1, 1]);
+  await page.evaluate(`window.__state.signoffs[0].at = Math.floor(Date.now() / 1000) - 7200; import("/node_modules/@tauri-apps/api/event.js").then(({ emit }) => emit("signoffs-changed", null))`);
+  await expect.poll(() => signoff.locator(".wait-age").textContent()).toBe("2h");
   await page.evaluate(`import("/src/fontsize.ts").then((m) => m.setFontSizes({ sidebarWidth: 248, sidebar: 100 }))`);
   await shot(page, "signoff");
   await signoff.getByRole("button", { name: "Open task Fix the login bug" }).click();
@@ -1859,6 +1872,66 @@ scene("a scroll that leaves Stop… under the pointer spares only Stop…: Yes, 
   expect(await replyCalls(page)).toHaveLength(0);
 });
 
+scene("an answer button spares no scroll: Yes, kept under the pointer by a small scroll and pressed at once, sends nothing", async (open) => {
+  const page = await open(twoFinished());
+  await page.setViewportSize({ width: 1200, height: 300 });
+  await expect.poll(() => listed(page)).toEqual(["Review release PR", "Login bug"]);
+  const row = waitRow(page, "Login bug");
+  const yes = row.getByRole("button", { name: "Yes, go ahead", exact: true });
+  await scrollTo(page, await yes.evaluate((b) => b.getBoundingClientRect().top - document.querySelector(".side-scroll").getBoundingClientRect().top - 60));
+  await settle(page);
+  const [x, y] = centre(await yes.boundingBox());
+  await page.mouse.move(x, y);
+  await settle(page);
+  await scrollBy(page, -4);
+  expect(await page.evaluate(`document.elementFromPoint(${x}, ${y})?.textContent`)).toBe("Yes, go ahead");
+  await page.mouse.click(x, y);
+  await expect.poll(() => row.locator(".wait-reply-status").textContent()).toMatch(/list just changed\. nothing was sent/i);
+  expect(await replyCalls(page)).toHaveLength(0);
+});
+
+scene("a scroll spared for Not now is not spared once its row shows another wait: Not now pressed just after says the list changed", async (open) => {
+  const page = await open(twoFinished());
+  await page.setViewportSize({ width: 1200, height: 300 });
+  await expect.poll(() => listed(page)).toEqual(["Review release PR", "Login bug"]);
+  const row = waitRow(page, "Login bug");
+  const notNow = row.getByRole("button", { name: "Not now", exact: true });
+  await scrollTo(page, await notNow.evaluate((b) => b.getBoundingClientRect().top - document.querySelector(".side-scroll").getBoundingClientRect().top - 60));
+  await settle(page);
+  const [x, y] = centre(await notNow.boundingBox());
+  await page.mouse.move(x, y);
+  await settle(page);
+  await scrollBy(page, -4);
+  // Another wait in the same row, drawn the same, before the press.
+  await emitAgents(page, `(a) => a.name === "claude-s" ? { ...a, wait_id: "wait-S2" } : a`);
+  await page.waitForTimeout(100);
+  await page.mouse.click(x, y);
+  await expect.poll(() => row.locator(".wait-snooze-status").textContent()).toMatch(/list just changed\. nothing was sent/i);
+  expect(await row.locator(".wait-snooze-menu").isVisible()).toBe(false);
+});
+
+scene("in the narrowest sidebar at the largest text the times stay inside the sidebar, their labels whole", async (open) => {
+  const page = await open(twoFinished());
+  await expect.poll(() => listed(page)).toEqual(["Review release PR", "Login bug"]);
+  await page.evaluate(`import("/src/fontsize.ts").then((m) => m.setFontSizes({ sidebarWidth: 180, sidebar: 150 }))`);
+  const row = waitRow(page, "Review release PR");
+  const notNow = row.getByRole("button", { name: "Not now", exact: true });
+  await notNow.scrollIntoViewIfNeeded();
+  await settle(page);
+  await notNow.click();
+  const items = row.getByRole("menuitem");
+  await expect.poll(() => items.count()).toBeGreaterThan(1);
+  const side = await page.locator(".side-scroll").boundingBox();
+  for (const item of await items.all()) {
+    const [box, whole] = [await item.boundingBox(), await item.evaluate((i) => i.scrollWidth <= i.clientWidth)];
+    expect(box.x, await item.textContent()).toBeGreaterThanOrEqual(side.x - 1);
+    expect(box.x + box.width, await item.textContent()).toBeLessThanOrEqual(side.x + side.width + 1);
+    expect(whole, await item.textContent()).toBe(true);
+    // On top: the row below does not cover it.
+    expect(await item.evaluate((i) => { const b = i.getBoundingClientRect(); return i.contains(document.elementFromPoint(b.left + b.width / 2, b.top + b.height / 2)); }), await item.textContent()).toBe(true);
+  }
+});
+
 scene("a scroll that leaves Yes under the pointer after its row's wait was replaced spares nothing: the press right after sends nothing", async (open) => {
   const page = await open(twoFinished());
   await page.setViewportSize({ width: 1200, height: 300 });
@@ -1882,7 +1955,7 @@ scene("a scroll that leaves Yes under the pointer after its row's wait was repla
   expect(await replyCalls(page)).toHaveLength(0);
 });
 
-scene("a scroll that leaves one of the times under the pointer spares that time only: the one beside it, picked just after, snoozes nothing", async (open) => {
+scene("a scroll that leaves one of the times under the pointer spares nothing: the one beside it, picked just after, snoozes nothing", async (open) => {
   const page = await open(twoFinished());
   await page.setViewportSize({ width: 1200, height: 300 });
   await expect.poll(() => listed(page)).toEqual(["Review release PR", "Login bug"]);
