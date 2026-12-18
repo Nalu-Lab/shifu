@@ -1,4 +1,5 @@
-"""Tests for scripts/dev/clippy.sh: it pins an exact Rust release, and CI runs it inside the CLI job.
+"""Tests for scripts/dev/clippy.sh: it pins an exact Rust release, and CI runs it inside the CLI job. And the desktop
+app's Rust (app/src-tauri) is compiled by a job that runs on pull requests.
 Run: python3 scripts/dev/test_dev_scripts.py"""
 
 import os
@@ -31,6 +32,24 @@ class ClippyPin(unittest.TestCase):
 
     def test_clippy_script_is_executable(self):
         self.assertTrue(os.access(DEV / "clippy.sh", os.X_OK))
+
+
+class AppCrateCheck(unittest.TestCase):
+    """The desktop app's Rust (app/src-tauri) is compiled by a job that runs on pull requests (#476)."""
+
+    def test_the_desktop_job_compiles_the_app_crate_on_pull_requests(self):
+        workflow = (ROOT / ".github" / "workflows" / "checks.yml").read_text()
+        job = re.search(r"(?ms)^  app:\n(.*?)(?=^  \S)", workflow)
+        self.assertIsNotNone(job, "no app job in checks.yml")
+        job = job.group(1)
+        # The job runs for pull requests, and its steps run in app/.
+        self.assertRegex(job, r"(?m)^    if: github\.event_name != 'schedule'$")
+        self.assertRegex(job, r"(?m)^        working-directory: app$")
+        # Built as the app, not only as its tests: a test-only helper that production code calls compiles under
+        # cfg(test) (#470). --all-targets checks both.
+        self.assertRegex(job, r"(?m)^      - run: cargo check --locked --all-targets --manifest-path src-tauri/Cargo\.toml$")
+        self.assertRegex(job, r"(?m)^      - run: cargo test --locked --no-run --manifest-path src-tauri/Cargo\.toml$")
+        self.assertRegex(job, r"(?m)^            app/src-tauri$", "the app crate's build is not cached")
 
 
 FAKE_TOOL = """#!/bin/sh

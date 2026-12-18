@@ -994,8 +994,15 @@ fn layout_load(cfg: State<Config>, task_id: String) -> Result<Option<String>, St
 }
 
 /// The first language in System Settings → Language & Region, e.g. "en-US" or "zh-Hans-CN".
+#[cfg(target_os = "macos")]
 fn preferred_language() -> Option<String> {
     objc2_foundation::NSLocale::preferredLanguages().firstObject().map(|l| l.to_string())
+}
+
+/// Elsewhere (CI's Linux check of this crate) there is no Mac language to follow.
+#[cfg(not(target_os = "macos"))]
+fn preferred_language() -> Option<String> {
+    None
 }
 
 /// Chinese for a Chinese system, English for anything else, as macOS's own menu items (About, Hide, Quit) do: what

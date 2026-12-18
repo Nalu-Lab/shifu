@@ -1,0 +1,2 @@
+- 开发者：CI 的「Desktop frontend (test + build)」检查现在也在 Linux 上编译桌面版的 Rust（`app/src-tauri`），包括它的测试；改坏桌面版构建的 pull request 会在合并前失败，不再等到发布时才发现。必需的检查仍是四项。
+- Developers: the "Desktop frontend (test + build)" check in CI now also compiles the desktop app's Rust (`app/src-tauri`) on Linux, tests included, so a pull request that breaks the app's build fails before it merges instead of at the next release. The required checks stay four.
