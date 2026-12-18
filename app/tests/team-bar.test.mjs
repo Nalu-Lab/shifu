@@ -88,6 +88,7 @@ async function start(browser, server, state) {
         case "ask_answer_status": return "queued";
         // "Not now" (step 5): kept per wait, refused once the wait the row showed is gone, as src/snooze.rs does.
         case "snooze_wait": {
+          if (state.snoozeError) throw state.snoozeError;
           const agent = state.agents.find((a) => a.name === args.name);
           if (!agent || agent.wait_id !== args.waitId) throw "stale_wait";
           agent.snoozed_until = args.until;
@@ -1745,6 +1746,42 @@ scene("a scroll that leaves the same button under the pointer does not refuse th
   expect(await replyCalls(third)).toHaveLength(0);
 });
 
+scene("a press after a scroll and before the scroll's event, on the row the scroll brought under the pointer, sends nothing", async (open) => {
+  const page = await open(twoFinished());
+  await page.setViewportSize({ width: 1200, height: 300 });
+  await expect.poll(() => listed(page)).toEqual(["Review release PR", "Login bug"]);
+  const upperYes = waitRow(page, "Review release PR").getByRole("button", { name: "Yes, go ahead", exact: true });
+  const lowerYes = waitRow(page, "Login bug").getByRole("button", { name: "Yes, go ahead", exact: true });
+  await scrollTo(page, await upperYes.evaluate((b) => b.getBoundingClientRect().top - document.querySelector(".side-scroll").getBoundingClientRect().top - 20));
+  await settle(page);
+  const [ux, uy] = centre(await upperYes.boundingBox());
+  const gap = (await lowerYes.boundingBox()).y - (await upperYes.boundingBox()).y;
+  await page.mouse.move(ux, uy);
+  await settle(page);
+  // The scroll and the press in one go: the browser sends the scroll's event at its next frame, after the press (Codex
+  // saw this in WebKit, where the reply went to Login bug).
+  const pressed = await page.evaluate(`(() => {
+    const s = document.querySelector(".side-scroll");
+    let scrolledFirst = false;
+    s.addEventListener("scroll", () => { scrolledFirst = true; }, { once: true });
+    s.scrollTop += ${gap};
+    const b = document.elementFromPoint(${ux}, ${uy});
+    const init = { bubbles: true, cancelable: true, composed: true, clientX: ${ux}, clientY: ${uy}, button: 0, detail: 1, pointerId: 1, pointerType: "mouse", isPrimary: true };
+    b.dispatchEvent(new PointerEvent("pointerdown", { ...init, buttons: 1 }));
+    b.dispatchEvent(new PointerEvent("pointerup", init));
+    b.dispatchEvent(new MouseEvent("click", init));
+    return [b.closest(".wait-row")?.querySelector(".wait-task")?.textContent, b.textContent, scrolledFirst];
+  })()`);
+  expect(pressed).toEqual(["Login bug", "Yes, go ahead", false]);
+  await expect.poll(() => waitRow(page, "Login bug").locator(".wait-reply-status").textContent()).toMatch(/list just changed\. nothing was sent/i);
+  expect(await replyCalls(page)).toHaveLength(0);
+  // Its event, when it comes, changes nothing: once settled, a press there answers Login bug.
+  await settle(page);
+  await page.mouse.click(ux, uy);
+  await expect.poll(() => replyCalls(page)).toHaveLength(1);
+  expect((await replyCalls(page))[0]).toMatchObject({ name: "claude-s", waitId: "wait-S", text: "Yes, go ahead" });
+});
+
 scene("a Not now pick refused because the rows moved closes the times, so the row's message is in sight", async (open) => {
   const page = await open(twoFinished());
   await expect.poll(() => listed(page)).toEqual(["Review release PR", "Login bug"]);
@@ -1784,6 +1821,25 @@ scene("a Not now pick refused because the rows moved closes the times, so the ro
   await expect.poll(() => lowStatus.textContent()).toMatch(/list just changed\. nothing was sent/i);
   const side = await low.locator(".side-scroll").boundingBox();
   await expect.poll(async () => { const b = await lowStatus.boundingBox(); return b.y >= side.y && b.y + b.height <= side.y + side.height + 1; }).toBe(true);
+
+  // So is the backend's own refusal, when the wait changed before the list heard of it.
+  const late = await open({ ...twoFinished(), snoozeError: "stale_wait" });
+  await late.setViewportSize({ width: 1200, height: 480 });
+  await expect.poll(() => listed(late)).toEqual(["Review release PR", "Login bug"]);
+  const lateRow = waitRow(late, "Review release PR");
+  const lateNotNow = lateRow.getByRole("button", { name: "Not now", exact: true });
+  const lateRoom = await lateNotNow.evaluate((b) => document.querySelector(".side-scroll").getBoundingClientRect().bottom - b.getBoundingClientRect().bottom);
+  await late.setViewportSize({ width: 1200, height: Math.round(480 - lateRoom + 4) });
+  await settle(late);
+  await lateNotNow.click();
+  await expect.poll(() => lateRow.locator(".wait-snooze-menu").getAttribute("class")).toContain("up");
+  await settle(late);
+  await lateRow.getByRole("menuitem", { name: "In an hour" }).click();
+  const lateStatus = lateRow.locator(".wait-snooze-status");
+  await expect.poll(() => lateStatus.textContent()).toMatch(/the wait changed\. nothing was snoozed/i);
+  expect(await snoozeCalls(late)).toHaveLength(1);
+  const lateSide = await late.locator(".side-scroll").boundingBox();
+  await expect.poll(async () => { const b = await lateStatus.boundingBox(); return b.y >= lateSide.y && b.y + b.height <= lateSide.y + lateSide.height + 1; }).toBe(true);
 });
 
 scene("a Waiting row's title has its first line; Not now ends the action line, after the answers, also from the keyboard", async (open) => {
@@ -1864,6 +1920,18 @@ scene("tasks awaiting a sign-off take one line each, newest first, three until S
   await expect.poll(() => rows.count()).toBe(3);
   expect(await more.textContent()).toBe("Show all 5");
   expect(await page.locator(".waiting .signoff-how").count()).toBe(1);
+  // The same while a search hides the list: once it is cleared, the newest three, folded.
+  await more.evaluate((b) => b.click());
+  await expect.poll(() => rows.count()).toBe(5);
+  const search = page.locator(".side-search-input");
+  await search.fill("Login");
+  await expect.poll(() => page.locator(".waiting").isVisible()).toBe(false);
+  await toggle.uncheck();
+  await toggle.check();
+  await expect.poll(() => page.evaluate("window.__calls.signoffs_awaiting.length")).toBe(reads + 2);
+  await search.fill("");
+  await expect.poll(() => rows.count()).toBe(3);
+  expect(await more.textContent()).toBe("Show all 5");
 });
 
 scene("a question's buttons and Other… are out of use while its answer is on its way, and offered again if it fails", async (open) => {
@@ -1877,6 +1945,20 @@ scene("a question's buttons and Other… are out of use while its answer is on i
   expect(await notNow.boundingBox()).toEqual(still);
   await panel.getByRole("textbox", { name: "Other answer" }).blur();
   await settle(page);
+  // Typing moves nothing either: the row keeps its size, so Send pressed right after is not refused.
+  const typed = await open(askState());
+  const typedRow = waitRow(typed, "Review release PR");
+  await expect.poll(() => typedRow.locator(".ask-reply").isVisible()).toBe(true);
+  await settle(typed);
+  const send = typedRow.getByRole("button", { name: "Send", exact: true });
+  const [rowBefore, sendBefore] = [await typedRow.boundingBox(), await send.boundingBox()];
+  await typedRow.getByRole("textbox", { name: "Other answer" }).fill("OK");
+  expect([await typedRow.boundingBox(), await send.boundingBox()]).toEqual([rowBefore, sendBefore]);
+  await typed.waitForTimeout(200);
+  await send.click();
+  await expect.poll(() => answerCalls(typed)).toHaveLength(1);
+  expect((await answerCalls(typed))[0]).toMatchObject({ askId: "ask-you-7", text: "OK" });
+
   await panel.getByRole("button", { name: "Stable", exact: true }).click();
   await expect.poll(() => panel.locator(".ask-status").textContent()).toMatch(/answer queued/i);
   const looks = () => panel.evaluate((p) => [...p.querySelectorAll(".ask-option, .ask-other input")].map((e) =>

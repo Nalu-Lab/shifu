@@ -163,6 +163,21 @@ describe("the panel", () => {
     expect(panel.element.hidden).toBe(true);
   });
 
+  it("ticks the option answered on its own question only: the turn's next question on the same wait is not ticked", async () => {
+    vi.mocked(invoke).mockImplementation(async (cmd) => (cmd === "answer_ask" ? { phase: "queued", input: "answer-ask-you-1-1" } : "queued") as never);
+    const panel = new AskReply(() => {});
+    panel.update(agent);
+    const ticked = () => buttons(panel).filter((b) => b.classList.contains("ask-chosen")).map((b) => b.textContent);
+    option(panel, "Yes, merge").click();
+    expect(ticked()).toEqual(["Yes, merge"]);
+    await flush();
+    // Claimed, the first question leaves; the same turn asks another on the same wait, with the same words offered.
+    live.agents = [{ ...agent, ask: { ...ask, id: "ask-you-2", question: "Tag it too?" } }];
+    panel.update(live.agents[0]);
+    expect(ticked()).toEqual([]);
+    expect(option(panel, "Yes, merge").disabled).toBe(true);
+  });
+
   it("the free-text answer is sent trimmed, as one line", async () => {
     vi.mocked(invoke).mockImplementation(async () => ({ phase: "queued", input: "answer-ask-you-1-1" }) as never);
     const panel = new AskReply(() => {});

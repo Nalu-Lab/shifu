@@ -12,6 +12,7 @@ import { snoozeChoices, snoozeIdentity } from "./snooze";
 import { getAgents, receiveAgents, reportError } from "./store";
 
 const changed = () => tr("等待内容已变化，没有推迟", "The wait changed. Nothing was snoozed.");
+const draftFirst = () => tr("先发送或取消写了一半的回复", "Send or cancel the reply you started first.");
 
 export class NotNow {
   readonly element = document.createElement("span");
@@ -72,7 +73,7 @@ export class NotNow {
   private draftHeld(): boolean {
     if (!this.hasDraft()) return false;
     this.close();
-    this.say(tr("先发送或取消写了一半的回复", "Send or cancel the reply you started first."));
+    this.say(draftFirst());
     return true;
   }
 
@@ -101,10 +102,10 @@ export class NotNow {
         const pressed = takePress(b, e);
         if (pressed === MOVED) { this.refuse(movedText()); return; }
         if (!this.sameWait(pressed)) { this.refuse(); return; }
-        if (this.draftHeld()) return;
+        if (this.hasDraft()) { this.refuse(draftFirst()); return; }
         // The time as of the press, not as of opening the menu; one no longer offered (evening passed) snoozes nothing.
         const now = snoozeChoices(new Date()).find((c) => c.key === choice.key);
-        if (!now) { this.close(); this.say(tr("这个时间已经过了，没有推迟", "That time has passed. Nothing was snoozed.")); return; }
+        if (!now) { this.refuse(tr("这个时间已经过了，没有推迟", "That time has passed. Nothing was snoozed.")); return; }
         void this.snooze(now.until);
       });
       this.menu.append(b);
@@ -126,8 +127,13 @@ export class NotNow {
     const focused = this.menu.contains(document.activeElement);
     this.close();
     if (focused) this.open.focus();
+    this.reveal(text);
+  }
+
+  /** Says what became of a time picked. Under the button, it may be below the bottom of the sidebar (the times opened
+   *  upwards there), so it is brought into view. */
+  private reveal(text: string): void {
     this.say(text);
-    // Under the button, it may be below the bottom of the sidebar (the times opened upwards there).
     this.status.scrollIntoView?.({ block: "nearest" });
   }
 
@@ -151,7 +157,7 @@ export class NotNow {
       await snoozeWait(agent.name, agent.wait_id, until);
       receiveAgents(await agentsList());
     } catch (e) {
-      if (identity === this.identity) this.say(String(e) === "stale_wait" ? changed() : tr("没能推迟", "Could not snooze it."));
+      if (identity === this.identity) this.reveal(String(e) === "stale_wait" ? changed() : tr("没能推迟", "Could not snooze it."));
       if (String(e) !== "stale_wait") reportError(e);
     } finally {
       this.busy = false;

@@ -1353,6 +1353,10 @@ export class Sidebar {
       row.title = [shown.purpose, held.text].filter(Boolean).join("\n");
     });
     this.projectBox.hidden = searching;
+    // Folded again once no more than SIGNOFFS_SHOWN are left (none while they are hidden in Appearance), also while a
+    // search hides the list.
+    const allSignoffs = getSignoffRows();
+    if (allSignoffs.length <= SIGNOFFS_SHOWN) this.signoffsAll = false;
     if (searching) {
       this.waitingBox.hidden = true;
       this.renderResults(findAgents(this.query, getTasks(), getAgents(), this.hits));
@@ -1362,7 +1366,6 @@ export class Sidebar {
     this.renderPinned(ctx.currentId);
     const rows = cached(this.waitingRows, waiting.map((w) => w.agent.name), (name) => new WaitingRow(this.actions, waiting.find((w) => w.agent.name === name)!));
     waiting.forEach((w, i) => rows[i].update(w, ctx.now));
-    const allSignoffs = getSignoffRows();
     const signoffs = this.signoffsAll ? allSignoffs : allSignoffs.slice(0, SIGNOFFS_SHOWN);
     const signoffViews = cached(this.signoffViews, signoffs.map((s) => s.task.id), (id) => new SignoffRowView(this.actions, signoffs.find((s) => s.task.id === id)!));
     signoffs.forEach((s, i) => signoffViews[i].update(s, ctx.now));
@@ -1382,7 +1385,7 @@ export class Sidebar {
       if (this.signoffMore.textContent !== more) this.signoffMore.textContent = more;
       this.signoffMore.setAttribute("aria-expanded", String(this.signoffsAll));
       children.push(this.signoffMore);
-    } else this.signoffsAll = false;
+    }
     syncChildren(this.waitingBox, children);
 
     const projects = this.shownProjects();

@@ -50,6 +50,10 @@ let listening = false;
  *  a scroll counts as the rows moving only when it changes that target. */
 let aim: { x: number; y: number } | null = null;
 const aimed = new Map<Element, Element | null>();
+/** Each watched list's boxes that scroll (`around` in `watchRows`), and their scroll offsets when a scroll of them was
+ *  last judged: a scroll is judged once, at its event or at the next pointer event, whichever comes first. */
+const scrollers = new Map<Element, { boxes: readonly HTMLElement[]; seen: string }>();
+const offsets = (boxes: readonly HTMLElement[]) => boxes.map((b) => `${b.scrollLeft},${b.scrollTop}`).join(" ");
 
 const now = () => (typeof performance !== "undefined" ? performance.now() : Date.now());
 
@@ -70,6 +74,10 @@ function listen(): void {
 }
 
 function aimAt(x: number, y: number, hit: EventTarget | null): void {
+  // The browser sends a scroll's event at its next frame, after the rows have moved: a press made in between, on the
+  // row the scroll just brought under the pointer, must not be taken as aimed at that row. Such a scroll is judged
+  // first, from where the pointer was before it.
+  for (const list of scrollers.keys()) scrolled(list);
   aim = { x, y };
   for (const list of lists.keys()) aimed.set(list, targetAt(list, hit));
 }
@@ -88,8 +96,14 @@ function targetAt(list: Element, hit: EventTarget | null): Element | null {
 /** A scroll of what the rows lie in: the rows moved for a press only if it put another row or button under the
  *  pointer. Opening a menu can scroll the list a few pixels (the browser brings the focused button into view); the
  *  pointer stays on the same button, and the next pick in the menu is not refused for it. With no pointer seen yet,
- *  any scroll counts. */
+ *  any scroll counts. Each scroll is judged once: at its event, or at a pointer event that comes before it (`aimAt`). */
 function scrolled(list: Element): void {
+  const watch = scrollers.get(list);
+  if (watch) {
+    const seen = offsets(watch.boxes);
+    if (seen === watch.seen) return;
+    watch.seen = seen;
+  }
   if (!aim || typeof document.elementFromPoint !== "function") return noteMoved(list);
   const before = aimed.get(list);
   const after = targetAt(list, document.elementFromPoint(aim.x, aim.y));
@@ -128,6 +142,7 @@ export function watchRows(list: HTMLElement, around: readonly HTMLElement[] = []
   lists.set(list, now());
   if (typeof MutationObserver === "undefined" || typeof ResizeObserver === "undefined") return;
   const sizes = new ResizeObserver(() => noteMoved(list));
+  scrollers.set(list, { boxes: around, seen: offsets(around) });
   for (const other of around) {
     sizes.observe(other);
     other.addEventListener("scroll", () => scrolled(list), { passive: true });
@@ -188,4 +203,5 @@ export function resetPresses(): void {
   aim = null;
   lists.clear();
   aimed.clear();
+  scrollers.clear();
 }
