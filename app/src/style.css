@@ -778,6 +778,14 @@ body.fullscreen.side-hidden .team-bar {
   white-space: nowrap;
 }
 
+/* The mark and the age, beside a Waiting row's title or before its Not now. */
+.wait-meta {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+}
+
 /* The agent's mark beside its name: which program does the work, at a glance. */
 .row-mark-box {
   flex: none;
@@ -5176,9 +5184,20 @@ body.fullscreen.side-hidden .team-bar {
    "Not now" at the end, then what a press said. The two answer panels lend it their parts, so everything flows on
    as few lines as fit; it takes no room when nothing in it shows. */
 .wait-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 4px; margin: 4px 0 0 16px; min-width: 0; font-size: 12px; }
-.wait-actions:not(:has(> :not([hidden], .covered, :empty))) { display: none; }
+.wait-actions:not(:has(> :not([hidden], .covered, :empty, .wait-end), > .wait-end > :not([hidden]))) { display: none; }
 .wait-actions > .ask-reply:not([hidden]), .wait-actions > .wait-reply:not([hidden]):not(.covered) { display: contents; }
 .wait-actions .wait-reply-quick { margin-right: 2px; }
+/* Not now, and before it the agent's mark and the age when they fit there (#495, sidebar.ts placeMeta): together at
+   the line's end. The negative margins keep the 14 px mark from making the line taller than Not now. */
+.wait-end { flex: none; display: inline-flex; align-items: center; gap: 4px; margin-left: auto; }
+.wait-end:not(:has(> :not([hidden]))) { display: none; }
+.wait-end > .wait-meta { gap: 4px; margin: -2px 0; }
+/* There the age is as wide as its widest form ("just now"), so counting up moves nothing beside it. */
+.wait-end .wait-age { min-width: 0; }
+.wait-end .wait-age:not([hidden]) { display: inline-grid; justify-items: end; }
+.wait-end .wait-age > * { grid-area: 1 / 1; }
+.wait-age-room { visibility: hidden; }
+.wait-head .wait-age-room { display: none; }
 .wait-actions .wait-reply-form { flex: 1 1 100%; min-width: 0; margin-top: 0; }
 /* Other… keeps one size (.ask-other), empty, focused or holding a draft: a row that changed size as one typed would
    refuse the Send pressed right after (onetap.ts). Open and Not now follow it, on the next line when they do not fit. */

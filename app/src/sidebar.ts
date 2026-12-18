@@ -395,6 +395,14 @@ class Row {
   }
 }
 
+/** The Waiting rows by their element, for `metaRoom`. */
+const waitingRowOf = new WeakMap<Element, WaitingRow>();
+/** Looks again where each Waiting row puts its mark and age when the row or its action line changes size: the sidebar
+ *  resized, the answers or Not now shown or gone, an age a digit longer. Before the frame is drawn. */
+const metaRoom = typeof ResizeObserver === "undefined" ? null : new ResizeObserver((entries) => {
+  for (const row of new Set(entries.map((e) => waitingRowOf.get(e.target)))) row?.placeMeta();
+});
+
 /** "在等你": one agent that needs the user, in whatever task it is. */
 class WaitingRow {
   private readonly reply = new WaitReply();
@@ -403,24 +411,66 @@ class WaitingRow {
   private readonly task = el("span", "wait-task");
   private readonly kind = el("span", "row-mark-box");
   private readonly age = el("span", "wait-age");
+  private readonly ageNow = el("span", "wait-age-now");
+  /** The widest age, unseen: on the action line the age keeps its width as it counts up, so nothing beside it moves
+   *  under the pointer (Send or Open a minute after "just now"). */
+  private readonly ageRoom = el("span", "wait-age-room");
+  /** The mark and the age (#495): before Not now at the end of the action line, so the title has the first line to
+   *  itself; beside the title when Not now is not shown, or when they do not fit beside it without a new line. */
+  private readonly meta = el("span", "wait-meta");
+  private readonly head = el("div", "wait-head");
+  private readonly actionLine = el("div", "wait-actions");
+  /** Not now, and the mark and the age when they are on the action line: kept together at its end. */
+  private readonly end = el("span", "wait-end");
+  /** What decided the mark and the age's width and whether they can go before Not now, when they were last placed. */
+  private placedFor = "";
   private readonly what = el("div", "wait-what");
 
   /** A `shifu ask --you` question's buttons (decision queue step 4); the row's line already says the question. */
   private readonly ask: AskReply;
   /** "Not now" (decision queue step 5): last on the row's action line, after the answer buttons and Reply…, so the
-   *  title has the first line to itself but for the mark and the age. Opening its times does not move the rows. */
+   *  title does not share its line with it. Opening its times does not move the rows. */
   private readonly notNow = new NotNow(() =>
     Array.from(this.element.querySelectorAll<HTMLInputElement>(".wait-reply-form input, .ask-reply input")).some((i) => i.value.trim() !== ""));
 
   constructor(actions: SidebarActions, private waiting: Waiting) {
-    const head = el("div", "wait-head");
-    head.append(this.dot, this.task, this.kind, this.age);
+    this.ageRoom.setAttribute("aria-hidden", "true");
+    this.age.append(this.ageNow, this.ageRoom);
+    this.meta.append(this.kind, this.age);
+    this.head.append(this.dot, this.task, this.meta);
     this.ask = new AskReply(() => actions.focusAgent(this.waiting.task.id, this.waiting.agent.name), false);
     // One line of actions, in reading and Tab order: the answers, then Not now, then what a press said.
-    const actionLine = el("div", "wait-actions");
-    actionLine.append(this.ask.element, this.reply.element, this.notNow.element, this.notNow.status);
-    this.element.append(head, this.what, actionLine);
+    this.end.append(this.notNow.element);
+    this.actionLine.append(this.ask.element, this.reply.element, this.end, this.notNow.status);
+    this.element.append(this.head, this.what, this.actionLine);
     this.element.addEventListener("click", () => actions.focusAgent(this.waiting.task.id, this.waiting.agent.name));
+    waitingRowOf.set(this.element, this);
+    waitingRowOf.set(this.actionLine, this);
+    metaRoom?.observe(this.element);
+    metaRoom?.observe(this.actionLine);
+  }
+
+  /** The mark and the age go before Not now when that gives the action line no new line (they then wrap with Not now,
+   *  onto a line it has to itself) and they and Not now fit in its width, else beside the title: no row is taller or
+   *  wider for them. */
+  placeMeta(): void {
+    let down = false;
+    if (!this.notNow.element.hidden && this.element.isConnected) {
+      if (this.meta.parentElement !== this.end) this.end.prepend(this.meta);
+      const there = this.actionLine.getBoundingClientRect();
+      const [from, to] = [this.meta.getBoundingClientRect().left, this.notNow.element.getBoundingClientRect().right];
+      this.meta.style.display = "none";
+      const without = this.actionLine.getBoundingClientRect().height;
+      this.meta.style.display = "";
+      down = without > 0 && there.height <= without + 0.5 && from >= there.left - 0.5 && to <= there.right + 0.5;
+    }
+    if (!down && this.meta.parentElement !== this.head) this.head.append(this.meta);
+  }
+
+  /** The row left the list for good. */
+  dispose(): void {
+    metaRoom?.unobserve(this.element);
+    metaRoom?.unobserve(this.actionLine);
   }
 
   update(waiting: Waiting, now: number): void {
@@ -438,7 +488,16 @@ class WaitingRow {
     paintMark(this.kind, waiting.agent);
     // A background question can arrive long after the agent entered its current state.
     this.age.hidden = status === "asked" && !!waiting.agent.pending_questions?.length;
-    this.age.textContent = ageText(now - waiting.agent.status_since);
+    this.ageNow.textContent = ageText(now - waiting.agent.status_since);
+    const room = tr("00 分钟", "just now");
+    if (this.ageRoom.textContent !== room) this.ageRoom.textContent = room;
+    // Not now shown or gone, the age shown or hidden, another mark: placed again now, as the sizes `metaRoom` watches
+    // may not change (Not now gone and back before the next frame, or the action line as wide as before).
+    const placedFor = [this.notNow.element.hidden, this.age.hidden, this.kind.dataset.kind, room].join("|");
+    if (placedFor !== this.placedFor) {
+      this.placedFor = placedFor;
+      this.placeMeta();
+    }
     this.what.textContent = line;
     this.what.hidden = !line;
     this.element.title = [`${statusLabel(status)}  ${waiting.agent.name}`, full].filter(Boolean).join("\n");
@@ -1392,7 +1451,9 @@ export class Sidebar {
     }
     const ctx: Ctx = { now: nowSecs(), currentId: getCurrentId(), activeAgent: this.activeName, fresh: this.fresh };
     this.renderPinned(ctx.currentId);
+    const gone = [...this.waitingRows.values()];
     const rows = cached(this.waitingRows, waiting.map((w) => w.agent.name), (name) => new WaitingRow(this.listActions, waiting.find((w) => w.agent.name === name)!));
+    for (const row of gone) if (!rows.includes(row)) row.dispose();
     waiting.forEach((w, i) => rows[i].update(w, ctx.now));
     const signoffs = this.signoffsAll ? allSignoffs : allSignoffs.slice(0, SIGNOFFS_SHOWN);
     const signoffViews = cached(this.signoffViews, signoffs.map((s) => s.task.id), (id) => new SignoffRowView(this.listActions, signoffs.find((s) => s.task.id === id)!));
