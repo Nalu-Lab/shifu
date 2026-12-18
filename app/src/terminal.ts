@@ -53,17 +53,21 @@ const RELOOK_MS = 50;
 interface Underlined {
   y: number;
   start: number;
-  end: number;
   text: string;
 }
 
+/** Buffer lines (0-based) as `provideLinks` reads them. */
+type Rows = (i: number) => { cells: Cell[]; wrapped: boolean } | undefined;
+
 interface HeldPress {
   at: IBufferCellPosition;
-  /** The underlined text pressed. The lookup follows it when the program redraws it elsewhere meanwhile (Codex moves
-   *  a reply up a row as its turn ends), and a press whose text is no longer there is never handed on. */
+  /** The underlined text pressed. A press whose text is no longer there is never handed on. */
   title: Underlined;
-  /** How far that text had moved when its link was found; the release is read the same distance away. */
-  moved: { x: number; y: number };
+  /** The lines on screen when it was pressed: its link is looked up in what the person clicked, also once the
+   *  program has redrawn it (Codex moves a reply up a row as its turn ends). */
+  rows: Rows;
+  /** Where the press was, in pixels: moved further than a cell, it is a drag. */
+  from: { x: number; y: number };
   screen: HTMLElement;
   /** The press, then its release and any further clicks on the same cell, as they came. */
   events: MouseEvent[];
@@ -327,21 +331,10 @@ export class TerminalPanel implements IContentRenderer {
   /**
    * Links on buffer line `y` (1-based). A path a TUI wrapped continues on the next rows, so those are read together
    * (see `glueRows`); each character keeps the cell it came from. `fresh` reads a Codex transcript again rather
-   * than take the answer shared for this reply (`CodexFileLinkLabelCache`).
+   * than take the answer shared for this reply (`CodexFileLinkLabelCache`); `rowAt` is where the lines come from,
+   * the screen as it is unless a held press brings the one it was made on.
    */
-  private async provideLinks(y: number, fresh = false): Promise<ILink[] | undefined> {
-    const buffer = this.term.buffer.active;
-    const cols = this.term.cols;
-    const rowAt = (i: number) => {
-      const line = i >= 0 ? buffer.getLine(i) : undefined;
-      if (!line) return undefined;
-      const cells: Cell[] = [];
-      for (let x = 0; x < cols; x++) {
-        const cell = line.getCell(x);
-        cells.push({ chars: cell?.getChars() ?? "", width: cell?.getWidth() ?? 1, underlined: !!cell?.isUnderline() });
-      }
-      return { cells, wrapped: line.isWrapped };
-    };
+  private async provideLinks(y: number, fresh = false, rowAt: Rows = this.liveRows()): Promise<ILink[] | undefined> {
     const agent = findAgent(this.name);
     const sourceMessage = agent?.kind === "codex" ? agent.last_message : undefined;
     const columns = agent?.kind === "codex" ? linkColumns(rowAt, y - 1) : [undefined];
@@ -412,6 +405,31 @@ export class TerminalPanel implements IContentRenderer {
     return links;
   }
 
+  /** The buffer's lines as they are when read. */
+  private liveRows(): Rows {
+    const buffer = this.term.buffer.active;
+    const cols = this.term.cols;
+    return (i) => {
+      const line = i >= 0 ? buffer.getLine(i) : undefined;
+      if (!line) return undefined;
+      const cells: Cell[] = [];
+      for (let x = 0; x < cols; x++) {
+        const cell = line.getCell(x);
+        cells.push({ chars: cell?.getChars() ?? "", width: cell?.getWidth() ?? 1, underlined: !!cell?.isUnderline() });
+      }
+      return { cells, wrapped: line.isWrapped };
+    };
+  }
+
+  /** The lines on screen now, kept as they are. */
+  private screenRows(): Rows {
+    const live = this.liveRows();
+    const top = this.term.buffer.active.viewportY;
+    const kept = new Map<number, ReturnType<Rows>>();
+    for (let i = top; i < top + this.term.rows; i++) kept.set(i, live(i));
+    return (i) => kept.get(i);
+  }
+
   /** The cell under the mouse (1-based, as link ranges are). */
   private cellAt(e: MouseEvent, screen: HTMLElement): IBufferCellPosition | undefined {
     const box = screen.getBoundingClientRect();
@@ -439,29 +457,13 @@ export class TerminalPanel implements IContentRenderer {
     while (end + 1 < this.term.cols && line.getCell(end + 1)?.isUnderline()) end++;
     let text = "";
     for (let i = start; i <= end; i++) text += line.getCell(i)?.getChars() ?? "";
-    return { y, start: start + 1, end: end + 1, text };
+    return { y, start: start + 1, text };
   }
 
   /** Whether the pressed text is still where it was pressed. */
   private titleInPlace(title: Underlined): boolean {
     const now = this.underlinedAt(title.y, title.start);
     return now?.start === title.start && now.text === title.text;
-  }
-
-  /** How far the pressed text has moved: none while it is in place, otherwise to the nearest row on screen that
-   *  holds the same underlined text; undefined once it is gone. */
-  private titleMoved(title: Underlined): { x: number; y: number } | undefined {
-    if (this.titleInPlace(title)) return { x: 0, y: 0 };
-    const top = this.term.buffer.active.viewportY + 1;
-    let moved: { x: number; y: number } | undefined;
-    for (let y = top; y < top + this.term.rows; y++)
-      for (let x = 1; x <= this.term.cols; x++) {
-        const run = this.underlinedAt(y, x);
-        if (!run) continue;
-        if (run.text === title.text && (!moved || Math.abs(y - title.y) < Math.abs(moved.y))) moved = { x: run.start - title.start, y: y - title.y };
-        x = run.end;
-      }
-    return moved;
   }
 
   /**
@@ -487,18 +489,19 @@ export class TerminalPanel implements IContentRenderer {
       const move = e as MouseEvent;
       const pressed = held.events.length === 1;
       if (held.link && pressed && (e.type === "blur" || move.buttons === 0)) return held.end();
-      // Dragged off the pressed text before the answer: a drag, which is no click on a title. The program gets the
-      // press now, so that it sees the motion that follows (xterm reports a drag only once it has seen the press).
+      // Moved further than a cell before the answer: a drag, such as a selection, which is no click on a title. The
+      // program gets the press now, so that it sees the motion that follows (xterm reports a drag only once it has
+      // seen the press). A hand's tremor stays a click.
       if (!held.link && pressed && e.type === "mousemove" && move.buttons & 1) {
-        const cell = this.cellAt(move, held.screen);
-        if (!cell || cell.y !== title.y || cell.x < title.start || cell.x > title.end) this.releaseHeld();
+        const cell = held.screen.getBoundingClientRect().width / this.term.cols;
+        if (Math.hypot(move.clientX - held.from.x, move.clientY - held.from.y) > cell) this.releaseHeld();
       }
     };
     const timer = window.setTimeout(() => {
       if (this.held === held && !held.link) this.releaseHeld();
     }, HOLD_LIMIT_MS);
     const held: HeldPress = {
-      at, title, moved: { x: 0, y: 0 }, screen, events: [down],
+      at, title, rows: this.screenRows(), from: { x: down.clientX, y: down.clientY }, screen, events: [down],
       end: () => {
         window.clearTimeout(timer);
         document.removeEventListener("mouseup", onUp, true);
@@ -522,24 +525,14 @@ export class TerminalPanel implements IContentRenderer {
     });
   }
 
-  /** The link under the held press's text, asked afresh, and asked again for as long as the press waits: Codex draws
-   *  a reply before it writes it to the transcript the labels come from (#410), and moves it as its turn ends. When
-   *  the conversation moved on during an answer, `provideLinks` gives none (the screen may have changed), and it is
-   *  asked again at once. */
+  /** The link under the held press, in the lines it was made on, asked afresh, and asked again for as long as the
+   *  press waits: Codex draws a reply before it writes it to the transcript the labels come from (#410). When the
+   *  conversation moved on during an answer, `provideLinks` gives none, and it is asked again at once. */
   private async linkAt(held: HeldPress): Promise<ILink | undefined> {
     for (let fresh = false; this.held === held; fresh = true) {
       const before = findAgent(this.name);
-      const moved = this.titleMoved(held.title);
-      if (moved) {
-        const at = { x: held.at.x + moved.x, y: held.at.y + moved.y };
-        const link = (await this.provideLinks(at.y, fresh))?.find((candidate) => inLink(candidate, at));
-        // Only if the text is still where the answer is about.
-        const still = this.titleMoved(held.title);
-        if (link && still?.x === moved.x && still.y === moved.y) {
-          held.moved = moved;
-          return link;
-        }
-      }
+      const link = (await this.provideLinks(held.at.y, fresh, held.rows))?.find((candidate) => inLink(candidate, held.at));
+      if (link) return link;
       const now = findAgent(this.name);
       const changed = now?.session_id !== before?.session_id || now?.status_since !== before?.status_since || now?.last_message !== before?.last_message;
       if (!changed) await new Promise((resolve) => window.setTimeout(resolve, RELOOK_MS));
@@ -565,9 +558,7 @@ export class TerminalPanel implements IContentRenderer {
   private activateHeld(held: HeldPress): void {
     const release = held.events[1];
     held.end();
-    const cell = this.cellAt(release, held.screen);
-    const onText = cell && { x: cell.x + held.moved.x, y: cell.y + held.moved.y };
-    if (held.link && inLink(held.link, onText)) held.link.activate(release, held.link.text);
+    if (held.link && inLink(held.link, this.cellAt(release, held.screen))) held.link.activate(release, held.link.text);
   }
 
   /** Later input goes after a press still waiting to be sent on. */
@@ -589,8 +580,10 @@ export class TerminalPanel implements IContentRenderer {
     // the keyboard on a press, and the person has moved on. A window in the background keeps its focused element.
     const keyboard = document.activeElement;
     if (!keyboard || !this.element.contains(keyboard)) return;
-    // Nor when the text pressed is no longer there: the press would land on whatever replaced it.
-    if (!this.titleInPlace(held.title)) return;
+    // Nor when the text pressed is no longer there, or no longer under the place pressed (the terminal moved):
+    // the press would land on something else.
+    const cell = this.cellAt(held.events[0], held.screen);
+    if (!this.titleInPlace(held.title) || cell?.x !== held.at.x || cell.y !== held.at.y) return;
     this.replayingPress = true;
     try {
       for (const e of held.events) (e.type === "mousedown" ? held.screen : document).dispatchEvent(new MouseEvent(e.type, e));

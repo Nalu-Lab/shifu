@@ -338,6 +338,9 @@ export function needsCodexFileLinkLabels(text: string, choices: readonly FoundLi
 export class CodexFileLinkLabelCache {
   private key = "";
   private pending: Promise<readonly CodexFileLink[]> | null = null;
+  /** Reads are numbered as they start; an answer replaces only that of an earlier read. */
+  private started = 0;
+  private shown = 0;
 
   get(agent: LinkLabelScope | undefined, hasRenderedFileLink: boolean, load: (name: string, sessionId: string) => Promise<CodexFileLink[]>, fresh = false): Promise<readonly CodexFileLink[]> {
     if (agent?.kind !== "codex" || !agent.session_id || !hasRenderedFileLink) return Promise.resolve([]);
@@ -346,12 +349,17 @@ export class CodexFileLinkLabelCache {
     const kept = this.key === key ? this.pending : null;
     if (kept && !fresh) return kept;
     const read = Promise.resolve().then(() => load(agent.name, sessionId));
+    const number = ++this.started;
     if (kept) return read.then((labels) => {
       if (this.key !== key) return [];
-      this.pending = Promise.resolve(labels);
+      if (number > this.shown) {
+        this.shown = number;
+        this.pending = Promise.resolve(labels);
+      }
       return labels;
     }, () => this.key === key ? kept : []);
     this.key = key;
+    this.shown = number;
     this.pending = read.then((labels) => this.key === key ? labels : [], () => []);
     return this.pending;
   }

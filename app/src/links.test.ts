@@ -391,6 +391,18 @@ describe("Codex file link label lookups", () => {
     expect(await cache.get(scope, true, never)).toEqual(more);
     expect(await cache.get(scope, true, never, true)).toEqual(more);
     expect(await cache.get(scope, true, never)).toEqual(more);
+    // Of two fresh reads, the later one's answer stays, whichever comes in last.
+    let first!: (labels: CodexFileLink[]) => void;
+    let second!: (labels: CodexFileLink[]) => void;
+    const older = cache.get(scope, true, () => new Promise<CodexFileLink[]>((resolve) => { first = resolve; }), true);
+    const newer = cache.get(scope, true, () => new Promise<CodexFileLink[]>((resolve) => { second = resolve; }), true);
+    await Promise.resolve();
+    const most = [...more, { label: "第三个", target: "/tmp/c.md" }];
+    second(most);
+    expect(await newer).toEqual(most);
+    first(known);
+    expect(await older).toEqual(known);
+    expect(await cache.get(scope, true, never)).toEqual(most);
     // A fresh read that outlives its reply answers nothing.
     let late!: (labels: CodexFileLink[]) => void;
     const stale = cache.get(scope, true, () => new Promise<CodexFileLink[]>((resolve) => { late = resolve; }), true);

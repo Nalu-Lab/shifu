@@ -349,18 +349,61 @@ for (const transcriptFirst of [false, true]) {
   });
 }
 
-scene("a click on underlined text that is replaced before the lookup finds a link is handed to nothing", { bytes: BEFORE_TRANSCRIPT, labels: [], delay: 20, status: "running" }, async ({ page, locate, arrive, click, draw, view, reports, opened }) => {
+// The press is looked up in the screen it was made on, so what Codex draws there meanwhile changes nothing about it.
+for (const named of [true, false]) {
+  scene(`a click on the title that Codex replaces with a web link during the lookup ${named ? "opens Shifu's menu for the title's file" : "is handed to nothing"}, and the web link is not opened`, { bytes: BEFORE_TRANSCRIPT, labels: [], delay: 20, status: "running" }, async ({ page, locate, arrive, click, draw, view, shown, reports, opened }) => {
+    const at = await locate(TITLE);
+    await arrive(at.column + 4, at.row);
+    await click();
+    await page.waitForTimeout(60);
+    await draw(`\x1b[${at.row + 1};${at.column + 1}H\x1b[4mhttps://example.com/elsewhere\x1b[0m\x1b[K`);
+    if (named) {
+      await page.evaluate((labels) => { window.lookup.labels = labels; }, LABELS1);
+      await shown();
+    } else {
+      await page.waitForTimeout(700);
+      expect(await view.count()).toBe(0);
+    }
+    expect(await reports()).toEqual([]);
+    expect(await opened()).toEqual([]);
+  });
+}
+
+scene("a slow lookup that answers after Codex moved the title up a row still opens Shifu's menu", { bytes: BEFORE_TRANSCRIPT, labels: LABELS1, delay: 150, status: "running" }, async ({ page, locate, arrive, click, draw, view, reports }) => {
+  const at = await locate(TITLE);
+  await arrive(at.column + 4, at.row);
+  await click();
+  await page.waitForTimeout(50);
+  await draw(TURN_END);
+  await view.waitFor();
+  await page.waitForTimeout(400);
+  expect(await reports()).toEqual([]);
+  expect(await page.evaluate(() => window.menus)).toBe(1);
+});
+
+scene("a press on the title moved a few pixels off its first cell and back before its release still opens Shifu's menu", { bytes: REPLY1, labels: LABELS1, delay: 150 }, async ({ page, locate, arrive, shown, reports, drags }) => {
+  const at = await locate(TITLE);
+  await arrive(at.column, at.row);
+  const p = await page.evaluate(([c, r]) => window.cell(c, r), [at.column, at.row]);
+  await page.mouse.down();
+  await page.mouse.move(p.x - 5, p.y, { steps: 3 });
+  await page.mouse.move(p.x, p.y, { steps: 3 });
+  await page.mouse.up();
+  await shown();
+  expect(await reports()).toEqual([]);
+  expect(await drags()).toEqual([]);
+});
+
+scene("a click on underlined text that is no file link is dropped, not sent to another cell, when the terminal moves while it waits", { bytes: BEFORE_TRANSCRIPT, labels: [], delay: 20, status: "running" }, async ({ page, locate, arrive, click, reports }) => {
   const at = await locate(TITLE);
   await arrive(at.column + 4, at.row);
   await click();
   await page.waitForTimeout(60);
-  // A web link drawn where the title was, with the transcript naming the title by then.
-  await draw(`\x1b[${at.row + 1};${at.column + 1}H\x1b[4mhttps://example.com/elsewhere\x1b[0m\x1b[K`);
-  await page.evaluate((labels) => { window.lookup.labels = labels; }, LABELS1);
+  // As when the sidebar is dragged 56 pixels wider.
+  await page.evaluate(() => { const dock = document.querySelector("#dock"); dock.style.marginLeft = "56px"; dock.style.width = dock.offsetWidth - 56 + "px"; });
   await page.waitForTimeout(700);
+  expect(await page.evaluate(() => window.term.cols)).toBeLessThan(72);
   expect(await reports()).toEqual([]);
-  expect(await opened()).toEqual([]);
-  expect(await view.count()).toBe(0);
 });
 
 scene("a press on the title moved a few pixels before its release still opens Shifu's menu", { bytes: REPLY1, labels: LABELS1 }, async ({ page, locate, arrive, shown, reports, drags }) => {
@@ -375,16 +418,15 @@ scene("a press on the title moved a few pixels before its release still opens Sh
   expect(await drags()).toEqual([]);
 });
 
-scene("a drag that starts on underlined text that is no file link reaches Codex with its motion", { bytes: BEFORE_TRANSCRIPT, labels: [], delay: 20, status: "running" }, async ({ page, locate, arrive, reports, drags }) => {
+scene("a drag along underlined text that is no file link reaches Codex with its motion", { bytes: BEFORE_TRANSCRIPT, labels: [], delay: 20, status: "running" }, async ({ page, locate, arrive, reports, drags }) => {
   const at = await locate(TITLE);
   await arrive(at.column + 2, at.row);
-  const from = await page.evaluate(([c, r]) => window.cell(c, r), [at.column + 2, at.row]);
-  const to = await page.evaluate(([c, r]) => window.cell(c, r), [at.column + 24, at.row]);
+  // Along the underlined text, which is ten cells wide.
+  const to = await page.evaluate(([c, r]) => window.cell(c, r), [at.column + 9, at.row]);
   await page.mouse.down();
   await page.mouse.move(to.x, to.y, { steps: 8 });
   await page.mouse.up();
-  await expect.poll(reports, { timeout: 2000 }).toEqual([`M${at.row + 1},${at.column + 3}`, `m${at.row + 1},${at.column + 25}`]);
+  await expect.poll(reports, { timeout: 2000 }).toEqual([`M${at.row + 1},${at.column + 3}`, `m${at.row + 1},${at.column + 10}`]);
   expect((await drags()).length).toBeGreaterThan(1);
-  expect((await drags()).at(-1)).toBe(`${at.row + 1},${at.column + 25}`);
-  expect(from.y).toBe(to.y);
+  expect((await drags()).at(-1)).toBe(`${at.row + 1},${at.column + 10}`);
 });
