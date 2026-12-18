@@ -16,7 +16,7 @@ One snapshot of the running Shifu, read through its CLI only (`shifu status --js
 No conversation content was read beyond what `shifu status` prints, and only counts are written here.
 
 ```sh
-SHIFU_BIN=/Users/rico/Applications/Shifu.app/Contents/Resources/bin/shifu \
+SHIFU_BIN=$HOME/Applications/Shifu.app/Contents/Resources/bin/shifu \
   python3 scripts/design/decision_queue_census.py --json      # 2026-12-15 06:49 UTC, same counts again at 06:52
 ```
 

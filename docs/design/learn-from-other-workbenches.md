@@ -16,9 +16,9 @@ One read-only snapshot of the running Shifu was taken with the decision queue's 
 `shifu status`, and only counts are written here.
 
 ```sh
-SHIFU_BIN=/Users/rico/Applications/Shifu.app/Contents/Resources/bin/shifu \
+SHIFU_BIN=$HOME/Applications/Shifu.app/Contents/Resources/bin/shifu \
   python3 -I scripts/design/decision_queue_census.py --json        # 2026-12-18 08:32 UTC
-/Users/rico/Applications/Shifu.app/Contents/Resources/bin/shifu status --json | python3 -c \
+$HOME/Applications/Shifu.app/Contents/Resources/bin/shifu status --json | python3 -c \
   'import json,sys,collections; d=json.load(sys.stdin); print(collections.Counter((r["status"], r.get("wait_kind")) for r in d), sum(1 for r in d if r.get("ask")))'
 ```
 
