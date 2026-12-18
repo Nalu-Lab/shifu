@@ -1,0 +1,85 @@
+[?1049h[22;0;0t[H[2J[?1h=[?12l[?25h[?1000l[?1002l[?1003l[?1006l[?1005l[?2004h[?2031h[?996n(B[m[?12l[?25h[?1006l[?1000l[?1002l[?1003l[1;1H[1;27r[c[>c[>q[?2026$p]10;?\]11;?\[23;3H[?1006l[?1000l[?1002l[?1003l[?1006h[?1000h[?1002h[?1003h[?25l[H[K
+  >_ [1mOpenAI Codex(B[m[2m (v0.174.0-alpha.17)(B[m[K
+     [2m/private/tmp/tester-000/s/000000000000/…/issue-335/codexrun(B[m        [4;1H[K[2m
+  To get started, describe a task or try one of these commands:(B[m         [6;1H[K
+  /init[2m - create an AGENTS.md file with instructions for Codex(B[m[K
+  /status[2m - show current session configuration(B[m[K
+  /permissions[2m - choose what Codex is allowed to do(B[m[K
+  /model[2m - choose what model and reasoning effort to use(B[m[K
+  /review[2m - review any changes and find issues(B[m[K
+[K
+[K
+[K
+[K
+[K
+[K
+[K
+[K
+[K
+[K
+[K[1m
+›(B[m [2mAsk Codex to do anything(B[m[K
+[K
+  GPT-6.2-Astra medium · /private/tmp/tester-000/s/000000000000/        [26;1H  scratchpad/issue-335/codexrun[K
+  [1m←(B[m for agents · [1m?(B[m for shortcuts[15X[15C⚠ 1 warning · [1mf2(B[m to view [?12l[?25h[23;3H[18t[14t(B[m[?12l[?25h[?1006l[?1000l[?1002l[?1003l[1;1H[1;27r[?25l[1;1H[K
+  >_ [1mOpenAI Codex(B[m[2m (v0.174.0-alpha.17)(B[m[K
+     [2m/private/tmp/tester-000/s/000000000000/…/issue-335/codexrun(B[m        [4;1H[K[2m
+  To get started, describe a task or try one of these commands:(B[m         [6;1H[K
+  /init[2m - create an AGENTS.md file with instructions for Codex(B[m[K
+  /status[2m - show current session configuration(B[m[K
+  /permissions[2m - choose what Codex is allowed to do(B[m[K
+  /model[2m - choose what model and reasoning effort to use(B[m[K
+  /review[2m - review any changes and find issues(B[m[K
+[K
+[K
+[K
+[K
+[K
+[K
+[K
+[K
+[K
+[K
+[K[1m
+›(B[m [2mAsk Codex to do anything(B[m[K
+[K
+  GPT-6.2-Astra medium · /private/tmp/tester-000/s/000000000000/        [26;1H  scratchpad/issue-335/codexrun[K
+  [1m←(B[m for agents · [1m?(B[m for shortcuts[15X[15C⚠ 1 warning · [1mf2(B[m to view [?12l[?25h[23;3H[?1006l[?1000l[?1002l[?1003l[?1006h[?1000h[?1002h[?1003h[>4;2m[?1004h(B[m[?12l[?25h[?1006l[?1000l[?1002l[?1003l[1;1H[1;27r[23;3H[?1006l[?1000l[?1002l[?1003l[?1006h[?1000h[?1002h[?1003h[?25l[H[K
+  >_ [1mOpenAI Codex(B[m[2m (v0.174.0-alpha.17)(B[m[K
+     [2m/private/tmp/tester-000/s/000000000000/…/issue-335/codexrun(B[m        [4;1H[K[2m
+  To get started, describe a task or try one of these commands:(B[m         [6;1H[K
+  /init[2m - create an AGENTS.md file with instructions for Codex(B[m[K
+  /status[2m - show current session configuration(B[m[K
+  /permissions[2m - choose what Codex is allowed to do(B[m[K
+  /model[2m - choose what model and reasoning effort to use(B[m[K
+  /review[2m - review any changes and find issues(B[m[K
+[K
+[K
+[K
+[K
+[K
+[K
+[K
+[K
+[K
+[K
+[K[1m
+›(B[m [2mAsk Codex to do anything(B[m[K
+[K
+  GPT-6.2-Astra medium · /private/tmp/tester-000/s/000000000000/        [26;1H  scratchpad/issue-335/codexrun[K
+  [1m←(B[m for agents · [1m?(B[m for shortcuts[15X[15C⚠ 1 warning · [1mf2(B[m to view [?12l[?25h[23;3H[?25l[1m[20;1H›(B[m Do not run any command or tool and do not edit anything. Reply with   [21;1H  exactly this one Markdown line and nothing else: [直接读全文](</      [22;1H  private/tmp/tester-000/s/000000000000/scratchpad/issue-335/codexrun/  [23;1H  中文目录/主稿-v4.md>)[K[27;47H[1K[C⚠ 1 warning · [1mf2(B[m to view [23;24H[?12l[?25h[?25l[1m[2m[14;1H› (B[mDo not run any command or tool and do not edit anything. Reply with   [15;1H  exactly this one Markdown line and nothing else: 直接读全文 (/        [16;1H  private/tmp/tester-000/s/000000000000/scratchpad/issue-335/codexrun/  [17;1H  中文目录/主稿-v4.md)[K[20;1H[K
+[K
+[K[1m
+›(B[m [2mAsk Codex to do anything(B[m[K[27;1H  [1m←(B[m for agents · [1m?(B[m for shortcuts[15X[15C⚠ 1 warning · [1mf2(B[m to view [23;3H[?12l[?25h[?25l[?12l[?25h[?25l[20;1H• [2mWorking(B[m [2m(0s • (B[m[1mesc(B[m[2m to interrupt)(B[m[K[23;3H[?12l[?25h[?25l[?12l[?25h[?25l[?12l[?25h[?25l[?12l[?25h[?25l[?12l[?25h[?25l[?12l[?25h[?25l[?12l[?25h[?25l[H  >_ [1mOpenAI Codex(B[m[2m (v0.174.0-alpha.17)(B[m[K
+     [2m/private/tmp/tester-000/s/000000000000/…/issue-335/codexrun(B[m        [3;1H[K[2m
+  To get started, describe a task or try one of these commands:(B[m         [5;1H[K
+  /init[2m - create an AGENTS.md file with instructions for Codex(B[m[K
+  /status[2m - show current session configuration(B[m[K
+  /permissions[2m - choose what Codex is allowed to do(B[m[K
+  /model[2m - choose what model and reasoning effort to use(B[m[K
+  /review[2m - review any changes and find issues(B[m[K
+[K[1m[2m[2B› (B[mDo not run any command or tool and do not edit anything. Reply with   [14;1H  exactly this one Markdown line and nothing else: 直接读全文 (/        [15;1H  private/tmp/tester-000/s/000000000000/scratchpad/issue-335/codexrun/  [16;1H  中文目录/主稿-v4.md)[K
+[K[2B• [2mWorking(B[m [2m(0s • (B[m[1mesc(B[m[2m to interrupt)(B[m[K
+[K[1m[2B›(B[m [2mAsk Codex to do anything(B[m[K
+[K
+  GPT-6.2-Astra medium · /private/tmp/tester-000/s/000000000000/        [25;1H  scratchpad/issue-335/codexrun · Do not run any command or tool and do [26;1H  not edit anything. Re…[K[22;3H[?12l[?25h[?25l[?12l[?25h[?25l[2m[19;1H◦(B[m [2mWorking(B[m [2m(0s • (B[m[1mesc(B[m[2m to interrupt)(B[m[K[22;3H[?12l[?25h[?25l[?12l[?25h[?25l[?12l[?25h[?25l[?12l[?25h[?25l[?12l[?25h[?25l[2m[19;1H◦(B[m [2mWorking(B[m [2m(1s • (B[m[1mesc(B[m[2m to interrupt)(B[m[K[22;3H[?12l[?25h[?25l[?12l[?25h[?25l[?12l[?25h[?25l[19;1H• [2mWorking(B[m [2m(1s • (B[m[1mesc(B[m[2m to interrupt)(B[m[K[22;3H[?12l[?25h[?25l[?12l[?25h[?25l[?12l[?25h[?25l[?12l[?25h[?25l[?12l[?25h[?25l[?12l[?25h[?25l[?12l[?25h[?25l[2m[19;1H◦(B[m [2mWorking(B[m [2m(1s • (B[m[1mesc(B[m[2m to interrupt)(B[m[K[22;3H[?12l[?25h[?25l[?12l[?25h[?25l[?12l[?25h[?25l[2m[19;1H◦(B[m [2mWorking(B[m [2m(2s • (B[m[1mesc(B[m[2m to interrupt)(B[m[K[22;3H[?12l[?25h[?25l[?12l[?25h[?25l[?12l[?25h[?25l[?12l[?25h[?25l[2m[19;1H• (B[m[[K[27;1H  [1m←(B[m for agents · [1mesc(B[m to interrupt[14X[14C⚠ 1 warning · [1mf2(B[m to view [22;3H[?12l[?25h[?25l[2m[19;1H• (B[m[直接读全文][K[22;3H[?12l[?25h[?25l[?12l[?25h[?25l[?12l[?25h[?25l[?12l[?25h[?25l[?12l[?25h[?25l[?12l[?25h[?25l[2m[19;1H• (B[m[4m直接读全文(B[m[K[22;3H[?12l[?25h

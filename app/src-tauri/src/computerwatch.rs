@@ -24,6 +24,34 @@ use std::sync::Mutex;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tauri::{AppHandle, Emitter, Manager};
 
+// The relay's switch and record, and its grants: the CLI's own code, which it builds only on macOS, where computer use
+// runs. Elsewhere (CI compiles this crate on Linux, #476) these stand-ins answer as a Mac with no relay would: no
+// computer home of its own, a switch that is not stopped, no requests, and no answer to give.
+#[cfg(target_os = "macos")]
+use shifu::computer::{grants, record};
+
+#[cfg(not(target_os = "macos"))]
+mod record {
+    use std::path::{Path, PathBuf};
+    pub struct Control { pub stopped: bool, pub generation: u64 }
+    pub fn fixed_dir() -> Result<PathBuf, String> { Err(super::NO_RELAY.into()) }
+    pub fn read_control(_dir: &Path) -> Result<Control, String> { Ok(Control { stopped: false, generation: 0 }) }
+}
+
+#[cfg(not(target_os = "macos"))]
+mod grants {
+    use serde_json::Value;
+    use std::path::Path;
+    use std::time::SystemTime;
+    pub const REQUESTS: &str = "grant-requests";
+    pub fn list_requests(_dir: &Path, _now: SystemTime) -> Vec<Value> { Vec::new() }
+    pub fn approve(_dir: &Path, _id: &str, _now: SystemTime) -> Result<Value, String> { Err(super::NO_RELAY.into()) }
+    pub fn deny(_dir: &Path, _id: &str) -> Result<(), String> { Err(super::NO_RELAY.into()) }
+}
+
+#[cfg(not(target_os = "macos"))]
+const NO_RELAY: &str = "computer use runs only on macOS";
+
 const POLL: Duration = Duration::from_millis(500);
 /// While the window is hidden: what the watcher pushes is drawn only by the page (and the app menu's count of
 /// waiting requests). Stop is not on this path: the panel's button and ⌃⌥⌘. write the switch directly.
@@ -41,11 +69,11 @@ const MAX_SHOT: u64 = 24 * 1024 * 1024;
 pub fn home() -> PathBuf {
     // The relay's own answer (src/computer/record.rs), so the panel and every relay always agree on the place. Only
     // a debug build honours its test override, as the CLI's does.
-    shifu::computer::record::fixed_dir().unwrap_or_else(|_| PathBuf::from("/var/empty/.shifu/computer"))
+    record::fixed_dir().unwrap_or_else(|_| PathBuf::from("/var/empty/.shifu/computer"))
 }
 
 /// The user's home folder from the user database (`getpwuid_r`).
-#[cfg(test)]
+#[cfg(all(test, target_os = "macos"))]
 fn system_home() -> Option<PathBuf> {
     use std::ffi::CStr;
     use std::os::unix::ffi::OsStrExt;
@@ -171,7 +199,7 @@ pub fn read_control(home: &Path) -> (Map<String, Value>, Option<String>) {
     // Something other than a file there (a pipe would block the relay's open) counts as unreadable unopened.
     let verdict = match fs::metadata(&path) {
         Ok(meta) if !meta.is_file() => Err("not a regular file".to_string()),
-        _ => shifu::computer::record::read_control(home),
+        _ => record::read_control(home),
     };
     // What is stored, leniently, as the relay keeps it when rewriting: whatever object is there, read no further
     // than the relay would (one that is too large is left behind whole, and Stop writes a fresh switch).
@@ -401,7 +429,7 @@ pub fn rfc3339(at: SystemTime) -> String {
 pub fn snapshot(home: &Path, hotkey: Hotkey) -> Snapshot {
     let (actions, skipped) = read_actions(home, MAX_ACTIONS);
     let (control, control_error) = read_control(home);
-    let mut requests = shifu::computer::grants::list_requests(home, SystemTime::now());
+    let mut requests = grants::list_requests(home, SystemTime::now());
     label_homes(&mut requests, &shifu::agent::shifu_home());
     Snapshot { actions, skipped, control: Value::Object(control), control_error, hotkey, revoke_error: None, requests }
 }
@@ -429,8 +457,8 @@ fn signature(home: &Path) -> Vec<(PathBuf, u64, Option<SystemTime>)> {
     let mut files = day_files(home);
     files.push(home.join("control.json"));
     // A request arriving, answered, replaced or expiring (no file changes then: the count of waiting ones does).
-    files.push(home.join(shifu::computer::grants::REQUESTS));
-    if let Ok(entries) = fs::read_dir(home.join(shifu::computer::grants::REQUESTS)) {
+    files.push(home.join(grants::REQUESTS));
+    if let Ok(entries) = fs::read_dir(home.join(grants::REQUESTS)) {
         let mut requests: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
         requests.sort();
         files.extend(requests);
@@ -439,8 +467,8 @@ fn signature(home: &Path) -> Vec<(PathBuf, u64, Option<SystemTime>)> {
         let meta = fs::symlink_metadata(&p).ok()?;
         Some((p, meta.len(), meta.modified().ok()))
     }).collect();
-    let waiting = shifu::computer::grants::list_requests(home, SystemTime::now()).len();
-    seen.push((home.join(shifu::computer::grants::REQUESTS), waiting as u64, None));
+    let waiting = grants::list_requests(home, SystemTime::now()).len();
+    seen.push((home.join(grants::REQUESTS), waiting as u64, None));
     seen
 }
 
@@ -607,7 +635,7 @@ pub async fn computer_control_set(app: AppHandle, stopped: Option<bool>, overlay
 /// to the request's token hash and the current stop generation; refused while stopped), deny drops the request. This
 /// is the only way a grant is given: there is no command for it, and agents cannot reach Shifu's windows.
 pub fn answer(home: &Path, id: &str, approve: bool, now: SystemTime) -> Result<(), String> {
-    if approve { shifu::computer::grants::approve(home, id, now).map(|_| ()) } else { shifu::computer::grants::deny(home, id) }
+    if approve { grants::approve(home, id, now).map(|_| ()) } else { grants::deny(home, id) }
 }
 
 #[tauri::command]
@@ -628,7 +656,7 @@ pub async fn computer_shot(name: String) -> Result<tauri::ipc::Response, String>
         .await.map_err(|e| e.to_string())?
 }
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "macos"))]
 mod tests {
     use super::*;
     use std::io::Write;

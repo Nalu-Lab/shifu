@@ -384,16 +384,28 @@ export interface SignoffRow {
   task: Task;
 }
 
-/** The sign-off rows, oldest first, for the tasks in the list (a task the window does not have is left out). They come
+/** The sign-off rows, newest first, for the tasks in the list (a task the window does not have is left out). They come
  *  after the waits of conversations and are not counted in the Dock badge or taken by ⌘J: nothing in Shifu answers
- *  them. */
+ *  them. Only the newest `SIGNOFFS_SHOWN` are listed until the person asks for all of them. */
 export function signoffRows(tasks: readonly Task[], awaiting: readonly AwaitingSignoff[]): SignoffRow[] {
   return awaiting
     .flatMap((signoff) => {
       const task = tasks.find((t) => t.id === signoff.task_id);
       return task ? [{ signoff, task }] : [];
     })
-    .sort((a, b) => a.signoff.at - b.signoff.at || a.task.id.localeCompare(b.task.id));
+    .sort((a, b) => b.signoff.at - a.signoff.at || a.task.id.localeCompare(b.task.id));
+}
+
+/** How many sign-off rows Waiting for you lists before "Show all": old tasks awaiting a sign-off must not push the
+ *  conversations' own lists out of sight. */
+export const SIGNOFFS_SHOWN = 3;
+
+/** Said once over the sign-off rows: where the master signs, and the command. Each row's tooltip has its own. */
+export function signoffHint(): { where: string; command: string } {
+  return {
+    where: tr("在你自己的终端里签字：", "Sign in your own terminal: "),
+    command: tr("shifu sign --master --task 任务ID 你检查了什么", "shifu sign --master --task TASK-ID WHAT-YOU-CHECKED"),
+  };
 }
 
 /** What a sign-off row says: who signed and what it checked, and where the master signs. */

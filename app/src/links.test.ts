@@ -355,6 +355,62 @@ describe("Codex file link label lookups", () => {
     await empty.get(scope, true, noIndex);
     expect(emptyRequests).toBe(1);
   });
+
+  it("reads the transcript again for the same reply when asked fresh, and shares what that read found", async () => {
+    // Codex draws a reply before it writes it to the transcript (#410): the first read finds nothing.
+    const cache = new CodexFileLinkLabelCache();
+    let transcript: CodexFileLink[] = [];
+    let requests = 0;
+    const load = async () => { requests++; return transcript; };
+    expect(await cache.get(scope, true, load)).toEqual([]);
+    transcript = [{ label: "直接读全文", target: "/tmp/主稿-v4.md" }];
+    expect(await cache.get(scope, true, load)).toEqual([]);
+    expect(requests).toBe(1);
+    expect(await cache.get(scope, true, load, true)).toEqual(transcript);
+    expect(requests).toBe(2);
+    expect(await cache.get(scope, true, load)).toEqual(transcript);
+    expect(requests).toBe(2);
+    // Only a Codex conversation with a rendered link is ever read, fresh or not.
+    expect(await cache.get({...scope, kind: "claude"}, true, load, true)).toEqual([]);
+    expect(await cache.get(scope, false, load, true)).toEqual([]);
+    expect(requests).toBe(2);
+  });
+
+  it("keeps the answer there was for everyone else while a fresh read is out, and when it fails", async () => {
+    const cache = new CodexFileLinkLabelCache();
+    const known = [{ label: "直接读全文", target: "/tmp/主稿-v4.md" }];
+    expect(await cache.get(scope, true, async () => known)).toEqual(known);
+    let finish!: (labels: CodexFileLink[]) => void;
+    const slow = cache.get(scope, true, () => new Promise<CodexFileLink[]>((resolve) => { finish = resolve; }), true);
+    // A hover or another click meanwhile is answered at once, from what was known.
+    const never = async () => { throw new Error("not asked"); };
+    expect(await cache.get(scope, true, never)).toEqual(known);
+    const more = [...known, { label: "第二个", target: "/tmp/b.md" }];
+    finish(more);
+    expect(await slow).toEqual(more);
+    expect(await cache.get(scope, true, never)).toEqual(more);
+    expect(await cache.get(scope, true, never, true)).toEqual(more);
+    expect(await cache.get(scope, true, never)).toEqual(more);
+    // Of two fresh reads, the later one's answer stays, whichever comes in last.
+    let first!: (labels: CodexFileLink[]) => void;
+    let second!: (labels: CodexFileLink[]) => void;
+    const older = cache.get(scope, true, () => new Promise<CodexFileLink[]>((resolve) => { first = resolve; }), true);
+    const newer = cache.get(scope, true, () => new Promise<CodexFileLink[]>((resolve) => { second = resolve; }), true);
+    await Promise.resolve();
+    const most = [...more, { label: "第三个", target: "/tmp/c.md" }];
+    second(most);
+    expect(await newer).toEqual(most);
+    first(known);
+    expect(await older).toEqual(known);
+    expect(await cache.get(scope, true, never)).toEqual(most);
+    // A fresh read that outlives its reply answers nothing.
+    let late!: (labels: CodexFileLink[]) => void;
+    const stale = cache.get(scope, true, () => new Promise<CodexFileLink[]>((resolve) => { late = resolve; }), true);
+    expect(await cache.get({...scope, status_since: 2}, true, async () => [])).toEqual([]);
+    late(more);
+    expect(await stale).toEqual([]);
+    expect(await cache.get({...scope, status_since: 2}, true, never)).toEqual([]);
+  });
 });
 
 describe("paths a TUI broke before the edge", () => {
