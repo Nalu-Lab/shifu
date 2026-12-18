@@ -1,6 +1,7 @@
-/** The current task's row comes into view when the current task changes (#423): a click in the sidebar, ⌘J, a
- *  notification, the `shifu` CLI, a conversation opened from search. Not on the refreshes in between, and not
- *  while the person is scrolling the sidebar themselves. */
+/** The current task's row comes into view when the current task changes (#423): ⌘J, a notification, a conversation
+ *  opened from search, the progress page or the team bar. Not on the refreshes in between, not while the person is
+ *  scrolling the sidebar themselves, and not when they picked the task with a click in the sidebar (#491): they can
+ *  see what they clicked, and the list stays where they were working. */
 
 /** How long after the person's own scrolling the sidebar is left where they put it. */
 export const USER_SCROLL_QUIET_MS = 2000;
@@ -37,6 +38,9 @@ export class CurrentRowReveal {
   private userScrolledAt = -Infinity;
   private ownScrollUntil = -Infinity;
   private settle: number | undefined;
+  /** A click in the list is being handled: a change of the current task it makes is the person's own pick. */
+  private picking = false;
+  private pickEnd: number | undefined;
 
   /** `find`: the visible lines that stand for a task, or none while it is not drawn. */
   constructor(private readonly scroller: HTMLElement, private readonly find: (id: string) => HTMLElement[]) {
@@ -50,11 +54,7 @@ export class CurrentRowReveal {
       if (holding) return;
       holding = true;
       // A glide of ours still running stops where it is, so the list does not move under the pointer.
-      clearTimeout(this.settle);
-      if (performance.now() < this.ownScrollUntil) {
-        this.ownScrollUntil = -Infinity;
-        scroller.scrollTo({ top: scroller.scrollTop, behavior: "auto" });
-      }
+      this.stopGlide();
       const release = () => {
         holding = false;
         mine();
@@ -81,6 +81,18 @@ export class CurrentRowReveal {
     scroller.addEventListener("keydown", (e) => {
       if (SCROLL_KEYS.has(e.key) && !e.defaultPrevented && !editable(e.target)) mine();
     });
+    // A click in the list (#491): a task it makes current, while the click is handled, is where the person sees it.
+    // A click from the keyboard (Enter or Space on a focused button: no pointer, `detail` 0) still brings it into
+    // view, as before. A conversation opened from search is shown when the search closes, so it is never this.
+    scroller.addEventListener("click", (e) => {
+      if (!e.detail) return;
+      this.picking = true;
+      clearTimeout(this.pickEnd);
+      this.pickEnd = window.setTimeout(() => { this.picking = false; });
+    }, { capture: true });
+    // The click is over by the next press or key anywhere, also when that comes before the timer above (a browser
+    // may run input first).
+    for (const type of ["pointerdown", "keydown"] as const) window.addEventListener(type, () => { this.picking = false; }, { capture: true });
     // Shown again after ⌘B: a change made meanwhile comes into view now; the wait for its row starts now too.
     new ResizeObserver(() => {
       if (!scroller.clientHeight) return;
@@ -100,9 +112,21 @@ export class CurrentRowReveal {
       const first = !this.started && id !== null;
       if (first) this.started = true;
       this.shown = id;
-      this.pending = id === null ? null : { id, until: now + PENDING_MS, ...(first ? { behavior: "auto" as const } : {}) };
+      // Picked in the list: nothing is brought into view, and a glide of ours toward an earlier change stops.
+      if (this.picking) this.stopGlide();
+      this.pending = id === null || this.picking ? null
+        : { id, until: now + PENDING_MS, ...(first ? { behavior: "auto" as const } : {}) };
     }
     this.reveal(now);
+  }
+
+  /** A glide of ours still running stops where it is, and its row is not checked again. */
+  private stopGlide(): void {
+    clearTimeout(this.settle);
+    if (performance.now() < this.ownScrollUntil) {
+      this.ownScrollUntil = -Infinity;
+      this.scroller.scrollTo({ top: this.scroller.scrollTop, behavior: "auto" });
+    }
   }
 
   private reveal(now: number): void {
