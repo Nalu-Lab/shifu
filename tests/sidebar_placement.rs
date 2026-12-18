@@ -8,8 +8,8 @@ use std::process::{Command, Output};
 struct Desktop {
     home: PathBuf,
     socket: String,
-    /// Stops the server again after `drop` and removes its socket.
-    _server: common::test_dir::TmuxServer,
+    /// Stops the server again after `drop` and removes its folder, which everything that reaches it is given.
+    server: common::test_dir::TmuxServer,
 }
 
 impl Desktop {
@@ -19,8 +19,8 @@ impl Desktop {
         fs::create_dir_all(home.join("Workspace/game")).unwrap();
         // As the desktop app leaves it (`TaskFile::desktop_shares_lock`): placements need it.
         fs::write(home.join("tasks.json"), r#"{"desktop_shares_lock": true}"#).unwrap();
-        let _server = common::test_dir::TmuxServer::new(shifu::tmux::find_tmux_bin(), socket.clone());
-        Self { home: home.canonicalize().unwrap(), socket, _server }
+        let server = common::test_dir::TmuxServer::new(shifu::tmux::find_tmux_bin(), socket.clone());
+        Self { home: home.canonicalize().unwrap(), socket, server }
     }
 
     fn cli(&self, args: &[&str]) -> Command {
@@ -28,9 +28,10 @@ impl Desktop {
         cmd.current_dir(&self.home).args(args)
             .env("SHIFU_HOME", &self.home).env("SHIFU_SOCKET", &self.socket)
             .env("SHIFU_APP_SHIFU", env!("CARGO_BIN_EXE_shifu"))
-            .env_remove("SHIFU_ID").env_remove("TMUX").env_remove("TMUX_PANE")
+            .env_remove("SHIFU_ID")
             // A debug build would otherwise keep computer-use launch records there, outside this fixture.
             .env_remove("SHIFU_COMPUTER_TEST_FIXED_HOME");
+        self.server.env(&mut cmd);
         cmd
     }
 
@@ -46,7 +47,7 @@ fn json(out: Output) -> Value {
 
 impl Drop for Desktop {
     fn drop(&mut self) {
-        let _ = Command::new(shifu::tmux::find_tmux_bin()).args(["-L", &self.socket, "kill-server"]).output();
+        let _ = self.server.tmux().arg("kill-server").output();
         let _ = fs::remove_dir_all(&self.home);
     }
 }
@@ -84,7 +85,7 @@ fn placement_survives_a_different_cwd_and_a_live_move() {
     assert_eq!(moved, d.json(&["where", name]));
     assert_eq!(d.json(&["tree"])["tasks"][0]["agents"], serde_json::json!([]));
     let session = shifu::app_session::session_name(name);
-    assert!(Command::new(shifu::tmux::find_tmux_bin()).args(["-L", &d.socket, "has-session", "-t", &session]).status().unwrap().success());
+    assert!(d.server.tmux().args(["has-session", "-t", &session]).status().unwrap().success());
 }
 
 #[test]

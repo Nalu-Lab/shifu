@@ -243,11 +243,10 @@ mod tests {
     fn a_pane_shell_is_idle_only_between_commands() {
         let tmux = shifu::tmux::find_tmux_bin();
         let socket = format!("shifu-idle-{}", std::process::id());
-        // Stopped, and its socket removed, when the test ends, passed or not.
-        let _socket_server = crate::test_dir::TmuxServer::new(shifu::tmux::find_tmux_bin(), socket.clone());
-        let t = |args: &[&str]| {
-            Command::new(&tmux).arg("-L").arg(&socket).args(args).output().map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
-        };
+        // Stopped, and its folder removed, when the test ends, passed or not. Every tmux command for the server is given
+        // that folder (`TMUX_TMPDIR`).
+        let server = crate::test_dir::TmuxServer::new(tmux, socket);
+        let t = |args: &[&str]| server.tmux().args(args).output().map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string());
         if !t(&["new-session", "-d", "-s", "p", "/bin/sh"]).is_ok_and(|_| t(&["has-session", "-t", "p"]).is_ok()) {
             return; // no tmux here
         }

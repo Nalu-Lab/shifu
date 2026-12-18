@@ -210,13 +210,14 @@ fn the_pane_gets_the_path_that_was_checked() {
     executable(&old_bin.join("old-agent"), &agent);
     executable(&new_bin.join("new-agent"), &agent);
     let socket = format!("shifu-pane-path-{}", std::process::id());
-    // Stopped, and its socket removed, when the test ends, passed or not.
-    let _socket_server = common::test_dir::TmuxServer::new(shifu::tmux::find_tmux_bin(), socket.clone());
+    // Stopped, and its folder removed, when the test ends, passed or not. Everything that reaches the server is given
+    // that folder (`TMUX_TMPDIR`).
+    let server = common::test_dir::TmuxServer::new(shifu::tmux::find_tmux_bin(), socket.clone());
     let new = |name: &str, bin: &std::path::Path| {
-        Command::new(env!("CARGO_BIN_EXE_shifu")).args(["new", name, project.to_str().unwrap()])
+        server.env(&mut Command::new(env!("CARGO_BIN_EXE_shifu"))).args(["new", name, project.to_str().unwrap()])
             .env("SHIFU_HOME", &home).env("SHIFU_SOCKET", &socket).env("HOME", &root)
             .env("PATH", format!("{}:/usr/bin:/bin", bin.display())).env("SHELL", "/bin/sh")
-            .env_remove("TMUX").env_remove("TMUX_PANE").env_remove("SHIFU_TMUX").output().unwrap()
+            .env_remove("SHIFU_TMUX").output().unwrap()
     };
     let wait_for = |file: &std::path::Path| {
         let end = std::time::Instant::now() + std::time::Duration::from_secs(10);
@@ -248,7 +249,7 @@ fn the_pane_gets_the_path_that_was_checked() {
     };
     let result = run();
     let records = fs::read_dir(home.join("agents")).map(|d| d.filter_map(|e| e.ok()).filter(|e| e.file_name().to_string_lossy().starts_with("old-agent")).count()).unwrap_or(0);
-    let _ = Command::new(shifu::tmux::find_tmux_bin()).args(["-L", &socket, "kill-server"]).output();
+    let _ = server.tmux().arg("kill-server").output();
     fs::remove_dir_all(&root).unwrap();
     result.unwrap();
     assert_eq!(records, 1, "only the first old-agent has a record");
@@ -269,13 +270,14 @@ fn a_relative_runtime_override_is_the_project_s() {
     executable(&bin.join("node"), &format!("#!/bin/sh\nprintf '%s\\n' \"$1\" > '{}'\nexec sleep 30\n", given.display()));
     fs::write(project.join("runtime.js"), "").unwrap();
     let socket = format!("shifu-relative-runtime-{}", std::process::id());
-    // Stopped, and its socket removed, when the test ends, passed or not.
-    let _socket_server = common::test_dir::TmuxServer::new(shifu::tmux::find_tmux_bin(), socket.clone());
+    // Stopped, and its folder removed, when the test ends, passed or not. Everything that reaches the server is given
+    // that folder (`TMUX_TMPDIR`).
+    let server = common::test_dir::TmuxServer::new(shifu::tmux::find_tmux_bin(), socket.clone());
     let new = |target: &std::path::Path| {
-        Command::new(env!("CARGO_BIN_EXE_shifu")).args(["new", "stepfun", target.to_str().unwrap()]).current_dir(&caller)
+        server.env(&mut Command::new(env!("CARGO_BIN_EXE_shifu"))).args(["new", "stepfun", target.to_str().unwrap()]).current_dir(&caller)
             .env("SHIFU_HOME", &home).env("SHIFU_SOCKET", &socket).env("HOME", &root).env("SHELL", "/bin/sh")
             .env("PATH", format!("{}:/usr/bin:/bin", bin.display())).env("SHIFU_STEPFUN_RUNTIME", "runtime.js").env("STEP_API_KEY", "test-only")
-            .env_remove("TMUX").env_remove("TMUX_PANE").env_remove("SHIFU_TMUX").output().unwrap()
+            .env_remove("SHIFU_TMUX").output().unwrap()
     };
     let run = || -> Result<(), String> {
         let out = new(&project);
@@ -298,7 +300,7 @@ fn a_relative_runtime_override_is_the_project_s() {
     };
     let result = run();
     let records = fs::read_dir(home.join("agents")).map(|d| d.filter_map(|e| e.ok()).filter(|e| !e.file_name().to_string_lossy().starts_with('.')).count()).unwrap_or(0);
-    let _ = Command::new(shifu::tmux::find_tmux_bin()).args(["-L", &socket, "kill-server"]).output();
+    let _ = server.tmux().arg("kill-server").output();
     fs::remove_dir_all(&root).unwrap();
     result.unwrap();
     assert_eq!(records, 1, "only the launched StepFun has a record");
@@ -320,13 +322,14 @@ fn an_empty_path_entry_still_finds_the_projects_own_agent() {
         executable(&root.join(case).join("local-agent"), &format!("#!/bin/sh\n: > '{}/'\"${{PWD##*/}}\"\nexec /bin/sleep 30\n", ran.display()));
     }
     let socket = format!("shifu-empty-path-{}", std::process::id());
-    // Stopped, and its socket removed, when the test ends, passed or not.
-    let _socket_server = common::test_dir::TmuxServer::new(shifu::tmux::find_tmux_bin(), socket.clone());
+    // Stopped, and its folder removed, when the test ends, passed or not. Everything that reaches the server is given
+    // that folder (`TMUX_TMPDIR`).
+    let server = common::test_dir::TmuxServer::new(shifu::tmux::find_tmux_bin(), socket.clone());
     let new = |path: &str, case: &str| {
-        Command::new(env!("CARGO_BIN_EXE_shifu")).args(["new", "local-agent", root.join(case).to_str().unwrap()])
+        server.env(&mut Command::new(env!("CARGO_BIN_EXE_shifu"))).args(["new", "local-agent", root.join(case).to_str().unwrap()])
             .env("SHIFU_HOME", &home).env("SHIFU_SOCKET", &socket).env("HOME", &root).env("SHELL", "/bin/sh")
             .env("PATH", path)
-            .env_remove("TMUX").env_remove("TMUX_PANE").env_remove("SHIFU_TMUX").output().unwrap()
+            .env_remove("SHIFU_TMUX").output().unwrap()
     };
     let run = || -> Result<(), String> {
         for (path, case) in [(":/usr/bin:/bin", "leading"), ("", "empty")] {
@@ -343,7 +346,7 @@ fn an_empty_path_entry_still_finds_the_projects_own_agent() {
         Ok(())
     };
     let result = run();
-    let _ = Command::new(shifu::tmux::find_tmux_bin()).args(["-L", &socket, "kill-server"]).output();
+    let _ = server.tmux().arg("kill-server").output();
     fs::remove_dir_all(&root).unwrap();
     result.unwrap();
 }

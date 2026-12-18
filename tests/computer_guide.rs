@@ -62,9 +62,8 @@ fn background_only_stops_after_the_real_cli_sees_an_old_helper() {
     use std::time::{Duration, SystemTime, UNIX_EPOCH};
     let nonce = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
     let home = std::path::PathBuf::from(format!("/tmp/shifu-bg-{}-{nonce}", std::process::id()));
-    std::fs::create_dir(&home).unwrap();
     // In /tmp for a short socket path, and removed when the test ends, passed or not.
-    let _home = common::test_dir::TestDir::adopt(home.clone());
+    let _home = common::test_dir::TestDir::create(home.clone()).unwrap();
     let socket = home.join("bridge.sock");
     let listener = UnixListener::bind(&socket).unwrap();
     listener.set_nonblocking(true).unwrap();
@@ -132,9 +131,8 @@ fn a_relay_from_before_preparing_is_kept_and_a_refusal_is_recorded_once() {
     use std::time::{Duration, SystemTime, UNIX_EPOCH};
     let nonce = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
     let home = std::path::PathBuf::from(format!("/tmp/shifu-old-relay-{}-{nonce}", std::process::id()));
-    std::fs::create_dir(&home).unwrap();
     // In /tmp for a short socket path, and removed when the test ends, passed or not.
-    let _home = common::test_dir::TestDir::adopt(home.clone());
+    let _home = common::test_dir::TestDir::create(home.clone()).unwrap();
     let socket = home.join("bridge.sock");
     let listener = UnixListener::bind(&socket).unwrap();
     listener.set_nonblocking(true).unwrap();
@@ -214,9 +212,8 @@ fn a_cold_stop_starts_no_relay_and_sets_up_no_helper() {
     use std::time::{SystemTime, UNIX_EPOCH};
     let nonce = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
     let home = std::path::PathBuf::from(format!("/tmp/shifu-cold-stop-{}-{nonce}", std::process::id()));
-    std::fs::create_dir(&home).unwrap();
     // In /tmp for a short socket path, and removed when the test ends, passed or not.
-    let _home = common::test_dir::TestDir::adopt(home.clone());
+    let _home = common::test_dir::TestDir::create(home.clone()).unwrap();
     // A stand-in helper that is present (so nothing would be installed) but does nothing, and a HOME with no
     // Shifu.app to install one from: anything that starts a relay leaves its log here.
     let helper = home.join("stand-in-helper");

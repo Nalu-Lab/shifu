@@ -62,28 +62,28 @@ fn no_token_files(home: &Path) {
     assert!(left.is_empty(), "{left:?}");
 }
 
-/// Runs this test again as a child in a granted conversation's environment, against the private `socket`.
+/// Runs `test` again as a child in a granted conversation's environment, against a private server named `socket`,
+/// which the child starts in the folder of this process's guard, in a home issued for it.
 fn as_child(test: &str, socket: &str, app: bool) {
-    let dir = common::test_dir::root().join(format!("shifu-launch-token-{test}-{}", std::process::id()));
-    let _ = fs::remove_dir_all(&dir);
+    // Stopped, its folder removed and the home with it, when the test ends, passed or not.
+    let server = common::test_dir::TmuxServer::new(shifu::tmux::find_tmux_bin(), socket);
+    let dir = common::test_dir::issue(&format!("shifu-launch-token-{test}-{}", std::process::id()), &server).unwrap();
     fs::create_dir_all(dir.join("project")).unwrap();
     let mut child = Command::new(std::env::current_exe().unwrap());
     child.args(["--exact", test, "--nocapture"])
         .env("SHIFU_LAUNCH_TOKEN_TEST_CHILD", "1")
-        .env("SHIFU_HOME", &dir)
+        .env("SHIFU_HOME", dir.path())
         .env("SHIFU_COMPUTER_TEST_FIXED_HOME", dir.join("fixed"))
-        .env("SHIFU_SOCKET", socket)
+        .env("SHIFU_SOCKET", server.name())
         // As inside a granted conversation.
         .env("SHIFU_ID", "claude-parent")
         .env("SHIFU_COMPUTER_TOKEN", PARENT_TOKEN)
         // A plain shell in every pane: no person's shell startup files.
-        .env("SHELL", "/bin/sh")
-        .env_remove("TMUX")
-        .env_remove("TMUX_PANE");
+        .env("SHELL", "/bin/sh");
+    server.env(&mut child);
     if app { child.env("SHIFU_APP_SHIFU", env!("CARGO_BIN_EXE_shifu")); }
     let output = child.output().unwrap();
-    let _ = Command::new(shifu::tmux::find_tmux_bin()).args(["-L", socket, "kill-server"]).output();
-    let _ = fs::remove_dir_all(&dir);
+    drop(server);
     let stdout = String::from_utf8_lossy(&output.stdout);
     assert!(output.status.success(), "{stdout}\n{}", String::from_utf8_lossy(&output.stderr));
     assert!(stdout.contains("1 passed"), "the child ran nothing: {stdout}");
@@ -104,12 +104,13 @@ fn started_terminal() -> shifu::agent::Agent {
 
 #[test]
 fn the_workbench_and_its_other_panes_never_get_a_conversations_token() {
-    let socket = format!("shifu-token-test-{}", std::process::id());
-    // Stopped, and its socket removed, when the test ends, passed or not.
-    let _socket_server = common::test_dir::TmuxServer::new(shifu::tmux::find_tmux_bin(), socket.clone());
     if std::env::var_os("SHIFU_LAUNCH_TOKEN_TEST_CHILD").is_none() {
-        return as_child("the_workbench_and_its_other_panes_never_get_a_conversations_token", &socket, false);
+        return as_child("the_workbench_and_its_other_panes_never_get_a_conversations_token", &format!("shifu-token-test-{}", std::process::id()), false);
     }
+    // Only with the server and home its parent issued it: refused, before anything is done, otherwise (a run by hand,
+    // say). The server, started here in the parent guard's folder, is ended by that guard once this child has ended.
+    // SAFETY: getppid cannot fail.
+    common::test_dir::issued(unsafe { libc::getppid() }).unwrap_or_else(|why| panic!("refusing to run: {why}"));
     let home = shifu::agent::shifu_home();
     let socket = std::env::var("SHIFU_SOCKET").unwrap();
     let project = home.join("project").canonicalize().unwrap();
@@ -162,12 +163,13 @@ fn the_workbench_and_its_other_panes_never_get_a_conversations_token() {
 
 #[test]
 fn an_app_conversations_session_gives_its_token_to_the_agent_alone() {
-    let socket = format!("shifu-app-token-test-{}", std::process::id());
-    // Stopped, and its socket removed, when the test ends, passed or not.
-    let _socket_server = common::test_dir::TmuxServer::new(shifu::tmux::find_tmux_bin(), socket.clone());
     if std::env::var_os("SHIFU_LAUNCH_TOKEN_TEST_CHILD").is_none() {
-        return as_child("an_app_conversations_session_gives_its_token_to_the_agent_alone", &socket, true);
+        return as_child("an_app_conversations_session_gives_its_token_to_the_agent_alone", &format!("shifu-app-token-test-{}", std::process::id()), true);
     }
+    // Only with the server and home its parent issued it: refused, before anything is done, otherwise (a run by hand,
+    // say). The server, started here in the parent guard's folder, is ended by that guard once this child has ended.
+    // SAFETY: getppid cannot fail.
+    common::test_dir::issued(unsafe { libc::getppid() }).unwrap_or_else(|why| panic!("refusing to run: {why}"));
     let home = shifu::agent::shifu_home();
     let socket = std::env::var("SHIFU_SOCKET").unwrap();
     let project = home.join("project").canonicalize().unwrap();
