@@ -36,8 +36,9 @@ Most review findings on the first Scout plan were claims that were wrong when wr
 before the first review, not in review rounds.
 
 - **Claims about Shifu.** While research agents run, check every sentence about Shifu's code, state or rules
-  against the workspace at `origin/main`, and note its `file:line` as you write it. A sentence you cannot point at
-  is an estimate or is cut.
+  against the workspace at `origin/main`, and note its `file:line` as you write it. A figure about the running state
+  points at the timestamped command that produced it. A sentence you can point at neither way is an estimate or is
+  cut.
 - **Claims about anything else** (another product, a library, a service). When you condense a research report, keep
   its qualifiers: exceptions, "only", versions, who may do what. Before the first Codex review, have a checker agent
   re-read every cited claim in the final text against its link, not only the claims behind the top rows. A claim
@@ -46,8 +47,9 @@ before the first review, not in review rounds.
 
 ## After each run: a Scout eval (#482)
 
-Once the independent review gives the plan's current head `Verdict: ready to merge`, post the next "Scout Eval N"
-comment on issue #482. Use its measures, counting the findings left for later as well as the fixed ones. Compare the
+Once the plan's pull request is merged (or closed), post the next "Scout Eval N" comment on issue #482. A ready
+verdict is not the end: #480 had a fix and another review after its first one. Use the measures in #482, counting the
+findings left for later as well as the fixed ones. Compare the
 figures with the last eval, and pick at most two changes for the next run.
 
 1. **First, copy the session transcript** as it stands, before you start thinking about the eval. Your own eval
