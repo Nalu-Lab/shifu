@@ -1665,6 +1665,16 @@ scene("a task awaiting the master's sign-off is listed read-only: Open shows the
   const order = await page.evaluate("[...document.querySelectorAll('.waiting > *')].map((e) => e.classList.contains('signoff-row') ? 'signoff' : e.classList.contains('wait-row') ? 'wait' : 'label')");
   expect(order.lastIndexOf("wait")).toBeLessThan(order.indexOf("signoff"));
   await expect.poll(() => badge(page)).toBe(2);
+  // Who signed keeps some room at the narrowest sidebar, and with the largest sidebar text; still one line.
+  const detail = () => signoff.evaluate((r) => [r.querySelector(".signoff-what").getBoundingClientRect().width, r.getBoundingClientRect().height]);
+  const [, lineHeight] = await detail();
+  for (const sizes of [{ sidebarWidth: 180, sidebar: 100 }, { sidebarWidth: 248, sidebar: 150 }]) {
+    await page.evaluate(`import("/src/fontsize.ts").then((m) => m.setFontSizes(${JSON.stringify(sizes)}))`);
+    const [width, height] = await detail();
+    expect(width, JSON.stringify(sizes)).toBeGreaterThanOrEqual(30);
+    expect(height, JSON.stringify(sizes)).toBeLessThan(lineHeight * 1.5 * 1.2);
+  }
+  await page.evaluate(`import("/src/fontsize.ts").then((m) => m.setFontSizes({ sidebarWidth: 248, sidebar: 100 }))`);
   await shot(page, "signoff");
   await signoff.getByRole("button", { name: "Open task Fix the login bug" }).click();
   await expect.poll(() => page.evaluate(`import("/src/store.ts").then((m) => m.getCurrentId())`)).toBe("t-solo");
@@ -1782,6 +1792,34 @@ scene("a press after a scroll and before the scroll's event, on the row the scro
   expect((await replyCalls(page))[0]).toMatchObject({ name: "claude-s", waitId: "wait-S", text: "Yes, go ahead" });
 });
 
+scene("a scroll under a pointer resting beside a row's buttons is the rows moving: a press just after, on the button it brought there, sends nothing", async (open) => {
+  const page = await open(twoFinished());
+  await page.setViewportSize({ width: 1200, height: 300 });
+  await expect.poll(() => listed(page)).toEqual(["Review release PR", "Login bug"]);
+  const row = waitRow(page, "Login bug");
+  const yes = row.getByRole("button", { name: "Yes, go ahead", exact: true });
+  const stop = row.getByRole("button", { name: "Stop…", exact: true });
+  await scrollTo(page, await stop.evaluate((b) => b.getBoundingClientRect().top - document.querySelector(".side-scroll").getBoundingClientRect().top - 60));
+  await settle(page);
+  // Stop… starts the line under Yes, go ahead.
+  const [s, y] = [await stop.boundingBox(), await yes.boundingBox()];
+  expect(Math.abs(s.x - y.x)).toBeLessThan(2);
+  const gap = Math.round(s.y - y.y);
+  expect(gap).toBeGreaterThan(10);
+  expect(await page.evaluate(`document.querySelector(".side-scroll").scrollTop`)).toBeGreaterThanOrEqual(gap);
+  // The pointer rests just left of Stop…, on the row and on no button.
+  const sy = s.y + s.height / 2;
+  await page.mouse.move(s.x - 1, sy);
+  expect(await page.evaluate(`!!document.elementFromPoint(${s.x - 1}, ${sy})?.closest("button")`)).toBe(false);
+  await settle(page);
+  // The list scrolls back a line: Yes, go ahead comes where Stop… was, a few pixels right of the pointer.
+  await scrollBy(page, -gap);
+  expect(await page.evaluate(`document.elementFromPoint(${s.x + 3}, ${sy})?.textContent`)).toBe("Yes, go ahead");
+  await page.mouse.click(s.x + 3, sy);
+  await expect.poll(() => row.locator(".wait-reply-status").textContent()).toMatch(/list just changed\. nothing was sent/i);
+  expect(await replyCalls(page)).toHaveLength(0);
+});
+
 scene("a Not now pick refused because the rows moved closes the times, so the row's message is in sight", async (open) => {
   const page = await open(twoFinished());
   await expect.poll(() => listed(page)).toEqual(["Review release PR", "Login bug"]);
@@ -1840,6 +1878,24 @@ scene("a Not now pick refused because the rows moved closes the times, so the ro
   expect(await snoozeCalls(late)).toHaveLength(1);
   const lateSide = await late.locator(".side-scroll").boundingBox();
   await expect.poll(async () => { const b = await lateStatus.boundingBox(); return b.y >= lateSide.y && b.y + b.height <= lateSide.y + lateSide.height + 1; }).toBe(true);
+
+  // So is Not now's own refusal, for a reply typed and not sent.
+  const drafted = await open(twoFinished());
+  await drafted.setViewportSize({ width: 1200, height: 480 });
+  await expect.poll(() => listed(drafted)).toEqual(["Review release PR", "Login bug"]);
+  const draftRow = waitRow(drafted, "Review release PR");
+  await draftRow.getByRole("button", { name: "Reply…", exact: true }).click();
+  await draftRow.getByRole("textbox", { name: "Reply text" }).fill("Build the beta first");
+  const draftNotNow = draftRow.getByRole("button", { name: "Not now", exact: true });
+  const draftRoom = await draftNotNow.evaluate((b) => document.querySelector(".side-scroll").getBoundingClientRect().bottom - b.getBoundingClientRect().bottom);
+  await drafted.setViewportSize({ width: 1200, height: Math.round(480 - draftRoom + 4) });
+  await settle(drafted);
+  await draftNotNow.click();
+  const draftStatus = draftRow.locator(".wait-snooze-status");
+  await expect.poll(() => draftStatus.textContent()).toMatch(/send or cancel the reply you started first/i);
+  const draftSide = await drafted.locator(".side-scroll").boundingBox();
+  await expect.poll(async () => { const b = await draftStatus.boundingBox(); return b.y >= draftSide.y && b.y + b.height <= draftSide.y + draftSide.height + 1; }).toBe(true);
+  expect(await snoozeCalls(drafted)).toHaveLength(0);
 });
 
 scene("a Waiting row's title has its first line; Not now ends the action line, after the answers, also from the keyboard", async (open) => {

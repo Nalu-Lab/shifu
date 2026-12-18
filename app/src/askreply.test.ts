@@ -176,6 +176,16 @@ describe("the panel", () => {
     panel.update(live.agents[0]);
     expect(ticked()).toEqual([]);
     expect(option(panel, "Yes, merge").disabled).toBe(true);
+
+    // Claimed, the question leaves the list while its answer is on its way: its options stay, ticked.
+    live.agents = [agent];
+    const claimed = new AskReply(() => {});
+    claimed.update(agent);
+    option(claimed, "Not yet").click();
+    await flush();
+    live.agents = [{ ...agent, ask: null }];
+    claimed.update(live.agents[0]);
+    expect(buttons(claimed).filter((b) => b.classList.contains("ask-chosen")).map((b) => b.textContent)).toEqual(["Not yet"]);
   });
 
   it("the free-text answer is sent trimmed, as one line", async () => {

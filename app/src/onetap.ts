@@ -4,8 +4,8 @@
  *  A pointer's click sends nothing when:
  *  - the press began somewhere else (on a row that has left the list since, or anything else), and the click reached
  *    this button anyway;
- *  - the rows moved after the press began (a row came, went, was reordered or changed height, or a scroll put
- *    another row or button under the pointer);
+ *  - the rows moved after the press began (a row came, went, was reordered or changed height, or the list scrolled,
+ *    unless the pointer was on a one-tap button that the scroll left under it);
  *  - the press began within `SETTLE_MS` of such a move: the person aimed at what was there a moment before.
  *  A click from the keyboard is bound to the focused button's own Space or Enter; a click with no press at all
  *  (assistive technology) is left to the owner's own check of its wait. */
@@ -47,7 +47,7 @@ const lists = new Map<Element, number>();
 const owners = new WeakMap<Element, () => string | null>();
 let listening = false;
 /** Where the pointer was last seen, and the one-tap target (`targetAt`) it was over then in each watched list:
- *  a scroll counts as the rows moving only when it changes that target. */
+ *  a scroll that leaves the same one-tap button under it does not count as the rows moving (`scrolled`). */
 let aim: { x: number; y: number } | null = null;
 const aimed = new Map<Element, Element | null>();
 /** Each watched list's boxes that scroll (`around` in `watchRows`), and their scroll offsets when a scroll of them was
@@ -93,10 +93,12 @@ function targetAt(list: Element, hit: EventTarget | null): Element | null {
   return null;
 }
 
-/** A scroll of what the rows lie in: the rows moved for a press only if it put another row or button under the
- *  pointer. Opening a menu can scroll the list a few pixels (the browser brings the focused button into view); the
- *  pointer stays on the same button, and the next pick in the menu is not refused for it. With no pointer seen yet,
- *  any scroll counts. Each scroll is judged once: at its event, or at a pointer event that comes before it (`aimAt`). */
+/** A scroll of what the rows lie in counts as the rows moving unless the pointer was on a one-tap button and that
+ *  same button is still under it. Opening a menu can scroll the list a few pixels (the browser brings the focused
+ *  button into view); the pointer stays on the same button, and the next pick in the menu is not refused for it.
+ *  Anywhere else (a row's background, between buttons, nothing seen yet) every scroll counts: a button the scroll
+ *  brought next to the pointer may be the one pressed next. Each scroll is judged once: at its event, or at a
+ *  pointer event that comes before it (`aimAt`). */
 function scrolled(list: Element): void {
   const watch = scrollers.get(list);
   if (watch) {
@@ -107,8 +109,8 @@ function scrolled(list: Element): void {
   if (!aim || typeof document.elementFromPoint !== "function") return noteMoved(list);
   const before = aimed.get(list);
   const after = targetAt(list, document.elementFromPoint(aim.x, aim.y));
-  if (before === undefined || before !== after) noteMoved(list);
-  else aimed.set(list, after);
+  if (before && before === after && owners.has(before)) aimed.set(list, after);
+  else noteMoved(list);
 }
 
 /** The watched list `button` sits in, if any. */

@@ -73,7 +73,7 @@ export class NotNow {
   private draftHeld(): boolean {
     if (!this.hasDraft()) return false;
     this.close();
-    this.say(draftFirst());
+    this.reveal(draftFirst());
     return true;
   }
 

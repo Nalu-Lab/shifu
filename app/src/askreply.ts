@@ -83,8 +83,11 @@ export class AskReply {
   /** The inbox message of the latest answer sent from here: an older one's outcome does not touch the panel. */
   private attempt = "";
   /** The question an answer in progress (or given) went to, and the option it was, when a button gave it: marked
-   *  while the others are out of use. Only on that question: the same turn may ask another on the same wait. */
-  private chosen: { identity: string; text: string } | null = null;
+   *  while the others are out of use, as long as that question's options are the ones drawn (they stay once it is
+   *  claimed and leaves the list; the same turn may ask another on the same wait, whose options are not ticked). */
+  private chosen: { ask: string; text: string } | null = null;
+  /** The question whose options are drawn now. */
+  private drawnAsk: string | null = null;
   /** The conversation whose draft in Other is kept after its question went away (see `update`). */
   private keptFor: string | null = null;
 
@@ -207,6 +210,7 @@ export class AskReply {
     const all = Array.isArray(ask.options) ? ask.options : [];
     this.question.textContent = ask.question;
     this.question.title = [ask.question, ...(all.length ? [all.join(" / ")] : [])].join("\n");
+    this.drawnAsk = ask.id;
     const key = JSON.stringify([identity !== null, shown, more]);
     if (key !== this.drawn) {
       this.drawn = key;
@@ -230,7 +234,7 @@ export class AskReply {
     const off = !!this.settled || !answerable;
     // While an answer is on its way, and until its wait ends, nothing here can be pressed and it looks it; if it
     // fails, `settled` is cleared and everything is offered again.
-    const chosen = this.settled && this.chosen?.identity === this.identity ? this.chosen.text : null;
+    const chosen = this.settled && this.chosen && this.chosen.ask === this.drawnAsk ? this.chosen.text : null;
     this.element.classList.toggle("ask-answered", !!this.settled);
     this.options.querySelectorAll("button").forEach((b) => {
       b.disabled = off;
@@ -288,7 +292,7 @@ export class AskReply {
     const wait = waitOf(identity);
     // Taken at once: a second press (or the question leaving the list once claimed) cannot send another.
     this.settled = wait;
-    this.chosen = typed ? null : { identity, text };
+    this.chosen = typed ? null : { ask: agent.ask.id, text };
     this.stale = "";
     this.feedback.textContent = tr("正在提交答复", "Submitting answer");
     this.paintControls(true);
