@@ -56,6 +56,8 @@ const WAIT_RELOOK_MS = 200;
 /** A title the transcript still does not have this long after Codex's turn ended is no link it wrote: what Codex
  *  wrote last may reach the transcript just after the turn is reported over. */
 const SETTLE_MS = 1000;
+/** The releases of clicks that waited for their reply (`afterLimit`): the menus they open keep their Escape. */
+const waitedClicks = new WeakSet<MouseEvent>();
 /** What ends a held press as the person moving on (see `holdPress`). */
 const MOVED_ON = ["pointerdown", "contextmenu", "focusin"] as const;
 
@@ -153,8 +155,6 @@ export class TerminalPanel implements IContentRenderer {
   /** A held press is being handed to the program (see `holdPress`). */
   private replayingPress = false;
   private held: HeldPress | null = null;
-  /** The releases of clicks that waited for their reply (`afterLimit`): the menus they open keep their Escape. */
-  private readonly waitedClicks = new WeakSet<MouseEvent>();
   /** The dock group this terminal sits in; file tabs open beside it. */
   private group: unknown = undefined;
   private ptyId: number | null = null;
@@ -713,7 +713,7 @@ export class TerminalPanel implements IContentRenderer {
   private activateHeld(held: HeldPress): void {
     const release = held.events.find((e) => e.type === "mouseup")!;
     held.end();
-    if (held.waiting) this.waitedClicks.add(release);
+    if (held.waiting) waitedClicks.add(release);
     if (held.link && inLink(held.link, held.ups[0])) held.link.activate(release, held.link.text);
   }
 
@@ -813,7 +813,7 @@ export class TerminalPanel implements IContentRenderer {
       label: path.split("/").pop() ?? path,
       hint: line === undefined ? path : path + "#L" + line,
       run: () => this.pathMenu(e, path, false, line),
-    })), { ownEscape: this.waitedClicks.has(e) });
+    })), { ownEscape: waitedClicks.has(e) });
   }
 
   private pathMenu(e: MouseEvent, path: string, isDir: boolean, line?: number): void {
@@ -824,7 +824,7 @@ export class TerminalPanel implements IContentRenderer {
       ...(isDir ? [] : [{ label: tr("选择其他应用…", "Open With…"), run: () => pathOpenWith(path).catch(reportError) }]),
       ...(!isDir && opensOutsideShifu(path) && wordFormat(path) !== null ? [{ label: tr("在 Shifu 中预览", "Preview in Shifu"), run: view }] : []),
       { label: tr("在 Finder 中显示", "Show in Finder"), run: () => pathReveal(path).catch(reportError) },
-    ], { ownEscape: this.waitedClicks.has(e) });
+    ], { ownEscape: waitedClicks.has(e) });
   }
 
   /** Typed or mouse input from xterm.js. The first key after a wheel turn takes tmux out of scroll mode first, so
