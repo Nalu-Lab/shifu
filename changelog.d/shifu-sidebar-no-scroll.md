@@ -1,0 +1,2 @@
+- 在侧栏里点东西，侧栏不再自己滚走：点「在等你」里的一行或它的「打开」、点任务或对话那一行，对话照样在右边打开、它的任务照样标成当前，但侧栏停在你原来看的地方，不再滑到那个任务的行。从侧栏以外换任务时（⌘J、点通知、搜索里打开对话）还是会把那一行滑进视野。只需更新 App。
+- Clicking in the sidebar no longer scrolls it away. Click a row in Waiting for you or its Open, or a task or conversation row: the conversation still opens on the right and its task is still marked current, but the sidebar stays where you were instead of gliding to that task's row. A switch from outside the sidebar (⌘J, a notification, a conversation opened from search) still brings the row into view. Needs only the app updated.

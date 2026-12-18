@@ -966,8 +966,25 @@ export class Sidebar {
   private searchTimer: number | undefined;
   /** Brings the current task's row into view when the current task changes (#423). */
   private readonly reveal: CurrentRowReveal;
+  /** `actions` for the rows of the list: what a row opens is first told to `reveal` as the task it asked for, so a
+   *  click there does not scroll the list (#491). Search results keep `actions`: they are shown when search closes. */
+  private readonly listActions: SidebarActions;
 
   constructor(private readonly actions: SidebarActions) {
+    // The task a role's or a bot's row opens, found as main.ts finds it: the one with a conversation, else the one its
+    // conversation starts again in. None when a new task has to be made.
+    const roleTask = (role: Role) => {
+      const own = getTasks().filter((t) => t.project === this.pinned[role].dir);
+      return (own.find((t) => t.agents.length > 0) ?? own[0])?.id;
+    };
+    const botTask = (bot: ResidentBot) => getTasks().find((t) => t.project === bot.dir)?.id;
+    this.listActions = {
+      ...actions,
+      selectTask: (id) => { this.reveal.picked(id); actions.selectTask(id); },
+      focusAgent: (taskId, name) => { this.reveal.picked(taskId); actions.focusAgent(taskId, name); },
+      openRole: (role, anchor) => { this.reveal.picked(roleTask(role)); actions.openRole(role, anchor); },
+      openBot: (bot, anchor) => { this.reveal.picked(botTask(bot)); actions.openBot(bot, anchor); },
+    };
     const header = el("div", "sidebar-head");
     // "deep": a press anywhere in the row moves the window, gaps between the buttons included; the buttons still
     // click, because Tauri's drag script never drags from a button.
@@ -1005,9 +1022,9 @@ export class Sidebar {
     });
     this.progressRow.addEventListener("click", () => actions.showProgress());
     this.pinned = {
-      pm: new PinnedRow(actions, "pm", tr("项目经理", "Project Manager"), tr("常驻的助理：问它哪些在等你、某件事做到哪了，也能替你给某个对话传话", "Your resident assistant: ask what's waiting for you or how something is going; it can also pass a message to a conversation"),
+      pm: new PinnedRow(this.listActions, "pm", tr("项目经理", "Project Manager"), tr("常驻的助理：问它哪些在等你、某件事做到哪了，也能替你给某个对话传话", "Your resident assistant: ask what's waiting for you or how something is going; it can also pass a message to a conversation"),
         () => void this.setRoleShown("pm", false)),
-      daily: new PinnedRow(actions, "daily", tr("每日分析", "Daily Analysis"), tr("汇总各项目推进与阻碍；安全、云机和用量报告需自行配置来源", "Sums up each project's progress and blockers; security, cloud machine and usage reports need their sources set up"),
+      daily: new PinnedRow(this.listActions, "daily", tr("每日分析", "Daily Analysis"), tr("汇总各项目推进与阻碍；安全、云机和用量报告需自行配置来源", "Sums up each project's progress and blockers; security, cloud machine and usage reports need their sources set up"),
         () => void this.setRoleShown("daily", false)),
     };
     // Hidden until its folder is known (an older backend without the role leaves it hidden).
@@ -1310,7 +1327,8 @@ export class Sidebar {
   private chatWithBot(bot: ResidentBot, anchor: HTMLElement): void {
     this.catImage.src = residentPortrait(bot);
     localStorage.setItem(HEADER_CAT_KEY, bot.id);
-    this.actions.openBot(bot, anchor);
+    // Its row in the list, or its card in the bots dialog (not a click in the list, so `picked` ignores it).
+    this.listActions.openBot(bot, anchor);
   }
 
   setRoleDir(role: Role, dir: string): void {
@@ -1374,10 +1392,10 @@ export class Sidebar {
     }
     const ctx: Ctx = { now: nowSecs(), currentId: getCurrentId(), activeAgent: this.activeName, fresh: this.fresh };
     this.renderPinned(ctx.currentId);
-    const rows = cached(this.waitingRows, waiting.map((w) => w.agent.name), (name) => new WaitingRow(this.actions, waiting.find((w) => w.agent.name === name)!));
+    const rows = cached(this.waitingRows, waiting.map((w) => w.agent.name), (name) => new WaitingRow(this.listActions, waiting.find((w) => w.agent.name === name)!));
     waiting.forEach((w, i) => rows[i].update(w, ctx.now));
     const signoffs = this.signoffsAll ? allSignoffs : allSignoffs.slice(0, SIGNOFFS_SHOWN);
-    const signoffViews = cached(this.signoffViews, signoffs.map((s) => s.task.id), (id) => new SignoffRowView(this.actions, signoffs.find((s) => s.task.id === id)!));
+    const signoffViews = cached(this.signoffViews, signoffs.map((s) => s.task.id), (id) => new SignoffRowView(this.listActions, signoffs.find((s) => s.task.id === id)!));
     signoffs.forEach((s, i) => signoffViews[i].update(s, ctx.now));
     this.waitingBox.hidden = waiting.length === 0 && allSignoffs.length === 0;
     // The label stays first; each group's heading comes before its rows, which are already in group order.
@@ -1400,7 +1418,7 @@ export class Sidebar {
 
     const projects = this.shownProjects();
     const views = cached(this.projectViews, projects.map((p) => p.path), (path) =>
-      new ProjectView(this.actions, path, () => this.toggle(path), () => this.render()),
+      new ProjectView(this.listActions, path, () => this.toggle(path), () => this.render()),
     );
     projects.forEach((p, i) => views[i].update(p, this.collapsed.has(p.path), ctx));
     syncChildren(this.projectBox, views.map((v) => v.element));
