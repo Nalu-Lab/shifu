@@ -42,7 +42,9 @@ import {
   WAITING_GROUPS,
   type Waiting,
   type SignoffRow,
+  signoffHint,
   signoffText,
+  SIGNOFFS_SHOWN,
   type WaitingGroup,
   waitingGroup,
   waitingSummary,
@@ -405,15 +407,19 @@ class WaitingRow {
 
   /** A `shifu ask --you` question's buttons (decision queue step 4); the row's line already says the question. */
   private readonly ask: AskReply;
-  /** "Not now" (decision queue step 5), on the first line so that opening its times does not move the rows. */
+  /** "Not now" (decision queue step 5): last on the row's action line, after the answer buttons and Reply…, so the
+   *  title has the first line to itself but for the mark and the age. Opening its times does not move the rows. */
   private readonly notNow = new NotNow(() =>
     Array.from(this.element.querySelectorAll<HTMLInputElement>(".wait-reply-form input, .ask-reply input")).some((i) => i.value.trim() !== ""));
 
   constructor(actions: SidebarActions, private waiting: Waiting) {
     const head = el("div", "wait-head");
-    head.append(this.dot, this.task, this.kind, this.age, this.notNow.element);
+    head.append(this.dot, this.task, this.kind, this.age);
     this.ask = new AskReply(() => actions.focusAgent(this.waiting.task.id, this.waiting.agent.name), false);
-    this.element.append(head, this.notNow.status, this.what, this.ask.element, this.reply.element);
+    // One line of actions, in reading and Tab order: the answers, then Not now, then what a press said.
+    const actionLine = el("div", "wait-actions");
+    actionLine.append(this.ask.element, this.reply.element, this.notNow.element, this.notNow.status);
+    this.element.append(head, this.what, actionLine);
     this.element.addEventListener("click", () => actions.focusAgent(this.waiting.task.id, this.waiting.agent.name));
   }
 
@@ -439,21 +445,22 @@ class WaitingRow {
   }
 }
 
-/** A task awaiting the master's sign-off (decision queue step 5): read-only. "Open" shows the task; the row says where
- *  the master signs, in a terminal of their own, as src/sign.rs requires. There is no sign button. */
+/** A task awaiting the master's sign-off (decision queue step 5): read-only, one line: the task, who signed and what
+ *  they checked (cut short; whole in the tooltip, with this task's own sign command), the age and "Open", which shows
+ *  the task. Where the master signs, in a terminal of their own as src/sign.rs requires, is said once over the rows.
+ *  There is no sign button. */
 class SignoffRowView {
   readonly element = el("div", "wait-row signoff-row");
   private readonly task = el("span", "wait-task");
+  private readonly what = el("span", "signoff-what");
   private readonly age = el("span", "wait-age");
   private readonly open = el("button", "signoff-open", tr("打开", "Open"));
-  private readonly what = el("div", "wait-what");
-  private readonly how = el("div", "signoff-how");
 
   constructor(actions: SidebarActions, private row: SignoffRow) {
     const head = el("div", "wait-head");
-    head.append(el("span", "dot s-signoff"), this.task, this.age, this.open);
+    head.append(el("span", "dot s-signoff"), this.task, this.what, this.age, this.open);
     this.open.type = "button";
-    this.element.append(head, this.what, this.how);
+    this.element.append(head);
     const show = () => actions.selectTask(this.row.task.id);
     this.open.addEventListener("click", (e) => { e.stopPropagation(); show(); });
     this.element.addEventListener("click", show);
@@ -465,10 +472,21 @@ class SignoffRowView {
     this.task.textContent = taskLabel(row.task, getAgents());
     this.age.textContent = ageText(now - row.signoff.at);
     this.what.textContent = line;
-    this.how.textContent = how;
-    this.element.title = [line, how].join("\n");
+    this.element.title = [this.task.textContent, line, how].join("\n");
     this.open.setAttribute("aria-label", tr(`打开任务 ${this.task.textContent}`, `Open task ${this.task.textContent}`));
   }
+}
+
+/** "Sign in your own terminal: shifu sign --master …", once over the sign-off rows. The command wraps between its
+ *  words, never inside an option such as --master (copied, it is the command as typed); a placeholder too long for
+ *  a narrow sidebar may break. */
+function signoffHowLine(): HTMLElement {
+  const { where, command } = signoffHint();
+  const line = el("div", "signoff-how", where);
+  const code = el("code", "signoff-command");
+  command.split(" ").forEach((word, i) => code.append(...(i ? [" "] : []), el("span", word.startsWith("-") ? "signoff-flag" : "", word)));
+  line.append(code);
+  return line;
 }
 
 interface Ctx {
@@ -922,7 +940,12 @@ export class Sidebar {
   private readonly noticeBox = el("div", "sidebar-error");
   private readonly waitingRows = new Map<string, WaitingRow>();
   private readonly signoffViews = new Map<string, SignoffRowView>();
-  private readonly signoffLabel = el("div", "wait-group", tr("等你签字（在你自己的终端里签）", "Awaiting your sign-off (sign in your own terminal)"));
+  private readonly signoffLabel = el("div", "wait-group", tr("等你签字", "Awaiting your sign-off"));
+  /** Where and how the master signs, said once for all the sign-off rows. */
+  private readonly signoffHow = signoffHowLine();
+  /** "Show all N" / "Show fewer" under the sign-off rows, when there are more than `SIGNOFFS_SHOWN`. */
+  private readonly signoffMore = el("button", "signoff-more");
+  private signoffsAll = false;
   /** One quiet heading per urgency group in 在等你 (等你批准, 待回复, 做完了), shown when the group has rows. */
   private readonly waitingGroupLabels = new Map<WaitingGroup, HTMLElement>(
     WAITING_GROUPS.map(({ key, label }) => [key, el("div", "wait-group", label)]),
@@ -969,6 +992,17 @@ export class Sidebar {
     this.newButton.addEventListener("click", () => actions.requestNewTask(this.newButton));
     const scroll = el("div", "side-scroll");
     this.waitingBox.append(this.waitingLabel);
+    this.signoffMore.type = "button";
+    this.signoffMore.addEventListener("click", () => {
+      const held = document.activeElement === this.signoffMore;
+      this.signoffsAll = !this.signoffsAll;
+      this.render();
+      // The rows it shows come before it: with the keyboard here, it goes to the first of them, so Tab does not skip
+      // them. Folding takes rows from above it: it is brought back into view.
+      const first = this.signoffsAll && held ? this.waitingBox.querySelectorAll<HTMLElement>(".signoff-open")[SIGNOFFS_SHOWN] : undefined;
+      if (first) first.focus();
+      else if (!this.signoffsAll) this.signoffMore.scrollIntoView?.({ block: "nearest" });
+    });
     this.progressRow.addEventListener("click", () => actions.showProgress());
     this.pinned = {
       pm: new PinnedRow(actions, "pm", tr("项目经理", "Project Manager"), tr("常驻的助理：问它哪些在等你、某件事做到哪了，也能替你给某个对话传话", "Your resident assistant: ask what's waiting for you or how something is going; it can also pass a message to a conversation"),
@@ -1329,6 +1363,10 @@ export class Sidebar {
       row.title = [shown.purpose, held.text].filter(Boolean).join("\n");
     });
     this.projectBox.hidden = searching;
+    // Folded again once no more than SIGNOFFS_SHOWN are left (none while they are hidden in Appearance), also while a
+    // search hides the list.
+    const allSignoffs = getSignoffRows();
+    if (allSignoffs.length <= SIGNOFFS_SHOWN) this.signoffsAll = false;
     if (searching) {
       this.waitingBox.hidden = true;
       this.renderResults(findAgents(this.query, getTasks(), getAgents(), this.hits));
@@ -1338,10 +1376,10 @@ export class Sidebar {
     this.renderPinned(ctx.currentId);
     const rows = cached(this.waitingRows, waiting.map((w) => w.agent.name), (name) => new WaitingRow(this.actions, waiting.find((w) => w.agent.name === name)!));
     waiting.forEach((w, i) => rows[i].update(w, ctx.now));
-    const signoffs = getSignoffRows();
+    const signoffs = this.signoffsAll ? allSignoffs : allSignoffs.slice(0, SIGNOFFS_SHOWN);
     const signoffViews = cached(this.signoffViews, signoffs.map((s) => s.task.id), (id) => new SignoffRowView(this.actions, signoffs.find((s) => s.task.id === id)!));
     signoffs.forEach((s, i) => signoffViews[i].update(s, ctx.now));
-    this.waitingBox.hidden = waiting.length === 0 && signoffs.length === 0;
+    this.waitingBox.hidden = waiting.length === 0 && allSignoffs.length === 0;
     // The label stays first; each group's heading comes before its rows, which are already in group order.
     const children: HTMLElement[] = [this.waitingLabel];
     let group: WaitingGroup | null = null;
@@ -1351,7 +1389,13 @@ export class Sidebar {
       children.push(rows[i].element);
     });
     // Read-only, after everything that can be answered here.
-    if (signoffs.length) children.push(this.signoffLabel, ...signoffViews.map((v) => v.element));
+    if (signoffs.length) children.push(this.signoffLabel, this.signoffHow, ...signoffViews.map((v) => v.element));
+    if (allSignoffs.length > SIGNOFFS_SHOWN) {
+      const more = this.signoffsAll ? tr("收起", "Show fewer") : tr(`显示全部 ${allSignoffs.length} 个`, `Show all ${allSignoffs.length}`);
+      if (this.signoffMore.textContent !== more) this.signoffMore.textContent = more;
+      this.signoffMore.setAttribute("aria-expanded", String(this.signoffsAll));
+      children.push(this.signoffMore);
+    }
     syncChildren(this.waitingBox, children);
 
     const projects = this.shownProjects();

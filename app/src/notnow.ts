@@ -1,19 +1,22 @@
-/** "Not now" on a Waiting row (decision queue step 5): a small button on the row's first line opens the times of
- *  snooze.ts over the rows (it does not change the row's height, so the list does not move under the pointer); a time
- *  puts the wait the row showed aside until then. Every press, the button's and each time's, is bound to the wait under
- *  the pointer when it began (onetap.ts), like the row's other buttons. */
+/** "Not now" on a Waiting row (decision queue step 5): a small button at the end of the row's action line (after its
+ *  answer buttons and Reply…, so the title has the first line) opens the times of snooze.ts over the rows (it does not
+ *  change the row's height, so the list does not move under the pointer); a time puts the wait the row showed aside
+ *  until then. Every press, the button's and each time's, is bound to the wait under the pointer when it began
+ *  (onetap.ts), like the row's other buttons. A press refused closes the times, so what the row says is not under
+ *  them. */
 import { agentsList, snoozeWait } from "./api";
 import type { AgentView } from "./format";
 import { tr } from "./i18n";
-import { MOVED, bindPress, movedText, noteMovedAround, takePress } from "./onetap";
+import { MOVED, bindPress, movedText, noteMovedAround, overRows, takePress } from "./onetap";
 import { snoozeChoices, snoozeIdentity } from "./snooze";
 import { getAgents, receiveAgents, reportError } from "./store";
 
 const changed = () => tr("等待内容已变化，没有推迟", "The wait changed. Nothing was snoozed.");
+const draftFirst = () => tr("先发送或取消写了一半的回复", "Send or cancel the reply you started first.");
 
 export class NotNow {
   readonly element = document.createElement("span");
-  /** What a press said; under the row's first line, empty most of the time. */
+  /** What a press said; under the row's action line, empty most of the time. */
   readonly status = document.createElement("div");
   private readonly open = document.createElement("button");
   private readonly menu = document.createElement("div");
@@ -39,15 +42,24 @@ export class NotNow {
     this.menu.className = "wait-snooze-menu";
     this.menu.setAttribute("role", "menu");
     this.menu.hidden = true;
-    bindPress(this.open, () => this.identity);
+    // A scroll that leaves Not now under the pointer (as opening its times can) is spared for it and its times.
+    bindPress(this.open, () => this.identity, this.element);
     this.open.addEventListener("click", (e) => {
       const pressed = takePress(this.open, e);
-      if (pressed === MOVED) { this.say(movedText()); return; }
+      // Refused, it closes its times as a second press would, so they do not cover what the row says.
+      if (pressed === MOVED) { this.refuse(movedText()); return; }
       if (!this.sameWait(pressed)) return;
       if (this.menu.hidden && this.draftHeld()) return;
       if (this.menu.hidden) this.show(); else this.close();
     });
     this.element.append(this.open, this.menu);
+    // Keyboard focus that moves on past the times closes them, so it never rests on a button they cover (the next
+    // row's answers lie under them). Focus that goes nowhere (a press on something that takes no focus) leaves them
+    // open: the outside press closes them, and a press on a time is a pick.
+    this.element.addEventListener("focusout", (e) => {
+      const to = e.relatedTarget;
+      if (!this.menu.hidden && to instanceof Node && !this.element.contains(to)) this.close();
+    });
     // The row opens its conversation on a click; a press here is this control's own.
     this.element.addEventListener("click", (e) => e.stopPropagation());
     this.element.addEventListener("keydown", (e) => {
@@ -70,7 +82,7 @@ export class NotNow {
   private draftHeld(): boolean {
     if (!this.hasDraft()) return false;
     this.close();
-    this.say(tr("先发送或取消写了一半的回复", "Send or cancel the reply you started first."));
+    this.reveal(draftFirst());
     return true;
   }
 
@@ -81,7 +93,7 @@ export class NotNow {
   /** Whether the row still shows the wait a press began on (null: a click with no press, onetap.ts). */
   private sameWait(pressed: string | null): boolean {
     if (pressed === null || pressed === this.identity) return true;
-    this.say(changed());
+    this.reveal(changed());
     return false;
   }
 
@@ -94,26 +106,72 @@ export class NotNow {
       b.setAttribute("role", "menuitem");
       b.dataset.choice = choice.key;
       b.textContent = choice.label;
+      // A time spares no scroll of its own: one that leaves it under the pointer may have put another time there.
       bindPress(b, () => this.identity);
       b.addEventListener("click", (e) => {
         const pressed = takePress(b, e);
-        if (pressed === MOVED) { this.say(movedText()); return; }
-        if (!this.sameWait(pressed) || this.draftHeld()) return;
+        if (pressed === MOVED) { this.refuse(movedText()); return; }
+        if (!this.sameWait(pressed)) { this.refuse(); return; }
+        if (this.hasDraft()) { this.refuse(draftFirst()); return; }
         // The time as of the press, not as of opening the menu; one no longer offered (evening passed) snoozes nothing.
         const now = snoozeChoices(new Date()).find((c) => c.key === choice.key);
-        if (!now) { this.close(); this.say(tr("这个时间已经过了，没有推迟", "That time has passed. Nothing was snoozed.")); return; }
+        if (!now) { this.refuse(tr("这个时间已经过了，没有推迟", "That time has passed. Nothing was snoozed.")); return; }
         void this.snooze(now.until);
       });
       this.menu.append(b);
     }
+    this.menu.classList.remove("up");
     this.menu.hidden = false;
+    overRows(this.menu, true);
+    // Anchored at Not now's right edge, the times would run past the row's left edge in a narrow sidebar with large
+    // text: there they are as wide as the room the row leaves them, and their labels wrap. Set in the row's own
+    // (unzoomed) pixels; the sidebar's text size zooms what is drawn.
+    for (const k of ["boxSizing", "minWidth", "maxWidth"] as const) this.menu.style[k] = "";
+    const row = this.element.closest<HTMLElement>(".wait-row");
+    if (row) {
+      const [r, m] = [row.getBoundingClientRect(), this.menu.getBoundingClientRect()];
+      if (m.left < r.left && r.width > 0) {
+        const room = `${(m.right - r.left) * (row.offsetWidth / r.width)}px`;
+        Object.assign(this.menu.style, { boxSizing: "border-box", minWidth: room, maxWidth: room });
+      }
+    }
+    // At the foot of the list the times open upwards, so they are not cut off by the bottom of the sidebar. Sizes as
+    // drawn on screen (the sidebar's text size zooms them). With room on neither side, they open downwards, where the
+    // list can scroll to them, and are brought into view.
+    const box = this.element.closest(".side-scroll")?.getBoundingClientRect();
+    if (box) {
+      const menu = this.menu.getBoundingClientRect();
+      if (menu.bottom > box.bottom) {
+        // Upwards it would end as far above the button as it now starts below it.
+        const top = this.element.getBoundingClientRect().top - (menu.top - this.element.getBoundingClientRect().bottom) - menu.height;
+        if (top >= box.top) this.menu.classList.add("up");
+        else this.menu.scrollIntoView?.({ block: "nearest" });
+      }
+    }
     this.open.setAttribute("aria-expanded", "true");
     document.addEventListener("pointerdown", this.outside, true);
+  }
+
+  /** A time's press sent nothing: the times close, so what the row says is seen, and the keyboard goes back to the
+   *  button that opened them. */
+  private refuse(text = changed()): void {
+    const focused = this.menu.contains(document.activeElement);
+    this.close();
+    if (focused) this.open.focus();
+    this.reveal(text);
+  }
+
+  /** Says what became of a time picked. Under the button, it may be below the bottom of the sidebar (the times opened
+   *  upwards there), so it is brought into view. */
+  private reveal(text: string): void {
+    this.say(text);
+    this.status.scrollIntoView?.({ block: "nearest" });
   }
 
   private close(): void {
     // Closing shows the rows the menu covered: a click aimed at the menu must not land on an answer under it (#457).
     if (!this.menu.hidden) noteMovedAround(this.element);
+    overRows(this.menu, false);
     this.menu.hidden = true;
     this.open.setAttribute("aria-expanded", "false");
     document.removeEventListener("pointerdown", this.outside, true);
@@ -131,8 +189,9 @@ export class NotNow {
       await snoozeWait(agent.name, agent.wait_id, until);
       receiveAgents(await agentsList());
     } catch (e) {
-      if (identity === this.identity) this.say(String(e) === "stale_wait" ? changed() : tr("没能推迟", "Could not snooze it."));
+      // The error's footer first: it takes room from the list, and the row's message is brought into view after it.
       if (String(e) !== "stale_wait") reportError(e);
+      if (identity === this.identity) this.reveal(String(e) === "stale_wait" ? changed() : tr("没能推迟", "Could not snooze it."));
     } finally {
       this.busy = false;
     }
