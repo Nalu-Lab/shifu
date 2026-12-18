@@ -94,13 +94,16 @@ kept here.
   with no note when the session that owned them ended.
   - Before a Builder starts, the Lead lists the open pull requests that touch the same paths, other sessions'
     included, for example
-    `gh pr list --state open --json number,headRefName,files --jq '.[] | select(any(.files[]; .path | startswith("app/src/"))) | "#\(.number) \(.headRefName)"'`
-    with the paths of the planned change. If one is open, the work goes to its owner, or waits until it merges.
-  - A session Eddie asks directly for a change where a pull request is already open builds on that pull request
-    (after telling its owner), instead of opening a second one.
+    `gh pr list --state open --limit 200 --json number,headRefName,files --jq '.[] | select(any(.files[]; .path | startswith("app/src/"))) | "#\(.number) \(.headRefName)"'`
+    with the paths of the planned change. GitHub returns at most 100 files of each pull request; for one that lists
+    100, read `gh pr diff <n> --name-only`. If one is open, the work goes to its owner, or waits until it merges.
+  - A session Eddie asks directly for a change where a pull request is already open does not open a second one: it
+    asks the owner to take the change, or builds on that pull request once the owner has handed it over in a comment
+    there. Until then the change waits.
   - A session that ends or hands work off first comments on each open pull request it owns: its state, what is
     left, and its workspace. Step 1 of the standing loop starts by reading the open drafts, and a draft whose owner
-    has ended is picked up like any other work.
+    has ended is picked up like any other work. A release pull request is the exception: its claim passes only as
+    CONTRIBUTING.md section 5 says.
 
 ## What every role keeps to
 
