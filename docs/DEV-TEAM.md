@@ -84,6 +84,24 @@ After an evaluation of how the team builds and tests (issue #454), Eddie said ye
 - **No "still waiting" messages.** The Lead writes to Eddie when something changed, not to say that agents are still
   running.
 
+### Changes picked in the evals
+
+Each eval on issue #454 picks at most two changes for the next period. The ones that change how the team works are
+kept here.
+
+- **Eval 1 (December 17, 2026): one owner per screen across sessions, and no orphaned pull requests.** #468 and #471
+  changed the same sidebar section from two sessions at once, and two pull requests (#470, #468) were left as drafts
+  with no note when the session that owned them ended.
+  - Before a Builder starts, the Lead lists the open pull requests that touch the same paths, other sessions'
+    included, for example
+    `gh pr list --state open --json number,headRefName,files --jq '.[] | select(any(.files[]; .path | startswith("app/src/"))) | "#\(.number) \(.headRefName)"'`
+    with the paths of the planned change. If one is open, the work goes to its owner, or waits until it merges.
+  - A session Eddie asks directly for a change where a pull request is already open builds on that pull request
+    (after telling its owner), instead of opening a second one.
+  - A session that ends or hands work off first comments on each open pull request it owns: its state, what is
+    left, and its workspace. Step 1 of the standing loop starts by reading the open drafts, and a draft whose owner
+    has ended is picked up like any other work.
+
 ## What every role keeps to
 
 - **Eddie's screen is his.** No window opens or comes to the front, nothing takes keyboard focus, no app he may be
