@@ -770,6 +770,8 @@ export class TerminalPanel implements IContentRenderer {
 
   private onAgents(): void {
     const agent = findAgent(this.name);
+    // A press held on the conversation before this one is dropped at once: no menu for its file, no click joining it.
+    if (this.held && agent?.session_id !== this.held.session) this.held.end();
     this.element.classList.toggle("codex-terminal", agent?.kind === "codex");
     this.syncScrollStrip(agent);
     this.banner.hidden = !agent?.exited;

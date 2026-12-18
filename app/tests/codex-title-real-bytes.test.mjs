@@ -569,3 +569,16 @@ scene("a click on underlined text that is no file link is not handed to another 
   await page.waitForTimeout(900);
   expect(await reports()).toEqual([]);
 });
+
+scene("a click on the title whose answer came before another conversation took the pane, released after, opens no menu", { bytes: REPLY1, labels: LABELS1, delay: 20 }, async ({ page, locate, arrive, view, reports }) => {
+  const at = await locate(TITLE);
+  await arrive(at.column + 4, at.row);
+  await page.mouse.down();
+  await page.waitForTimeout(120);
+  await page.evaluate(() => window.setAgent({ session_id: "another-conversation" }));
+  await page.mouse.up();
+  await page.waitForTimeout(300);
+  expect(await view.count()).toBe(0);
+  expect(await page.evaluate(() => window.menus)).toBe(0);
+  expect(await reports()).toEqual([]);
+});
