@@ -108,7 +108,14 @@ export class CurrentRowReveal {
    *  the task becomes current with the next change (at once, or after a lookup within `PICK_MS`), it is not scrolled
    *  to. A row clicked from the keyboard is still brought into view, as before. */
   picked(id: string | undefined): void {
-    if (id !== undefined && this.clicking) this.pick = { id, until: performance.now() + PICK_MS };
+    if (id === undefined || !this.clicking) return;
+    // Already current: a glide of ours toward it, or its reveal still waiting for its row, ends here.
+    if (id === this.shown) {
+      this.stopGlide();
+      this.pending = null;
+      return;
+    }
+    this.pick = { id, until: performance.now() + PICK_MS };
   }
 
   /** After each render: `id` is the current task as the sidebar shows it now. */

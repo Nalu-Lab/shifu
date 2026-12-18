@@ -56,6 +56,7 @@ async function start(browser, server, { current, chinese = false, width = 248, h
     localStorage.setItem("shifu.fontSizes", JSON.stringify({ terminal: 14, sidebar: 100, sidebarWidth: ${width} }));
     const state = ${JSON.stringify(state)};
     if (state.signoffs) localStorage.setItem("shifu.showSignoffs", "1");
+    if (state.pmKind) localStorage.setItem("shifu.pmKind", state.pmKind);
     const now = Math.floor(Date.now() / 1000);
     state.agents.forEach((a) => { a.status_since += now; });
     window.__state = state;
@@ -79,6 +80,14 @@ async function start(browser, server, { current, chinese = false, width = 248, h
         case "bots_dir": return "/h/bots";
         case "roles_get": return { shown: state.roles ?? [], present: [] };
         case "role_refresh": await new Promise((done) => setTimeout(done, 20)); return null;
+        // The Project Manager started again in its own task, as tasks.rs open_pinned_via does.
+        case "pm_open": {
+          const task = state.file.tasks.find((t) => t.project === "/h/pm");
+          if (!state.agents.some((a) => a.name === "pm-a")) state.agents.push({ ...state.pmAgent, status_since: Math.floor(Date.now() / 1000) });
+          if (!task.agents.includes("pm-a")) task.agents.push("pm-a");
+          state.file.current = task.id;
+          return { file: copy(state.file), agent: "pm-a" };
+        }
         case "recent_dirs": return [];
         case "projects_scan": return { projects: [], protected_left: [], partial: false };
         case "permissions_get": return "own";
@@ -406,24 +415,51 @@ scene("after clicks in the sidebar, ⌘J, a notification and a search still brin
 });
 
 scene("a click on a pinned role's row cut by the top edge, whose task opens after a lookup, does not scroll either (#491)", async (open) => {
-  const state = backend("t20");
-  state.roles = ["pm"];
-  state.agents.push({ name: "pm-a", kind: "claude", cwd: "/h/pm", dir_name: "pm", branch: null, title: "Assistant", status: "idle",
-    status_since: -60, last_message: null, exited: false });
-  state.file.tasks.push({ id: "pm", project: "/h/pm", name: "Project Manager", auto_name: false, created_at: 100, agents: ["pm-a"] });
-  const page = await open({ current: "t20", state });
-  const row = page.locator(".sidebar .pm-row:not(.resident-row)").first();
-  await row.waitFor();
-  // The list moved down so that the row's top 10 px are above its top edge.
-  await row.evaluate((el) => {
-    const list = el.closest(".side-scroll");
-    list.scrollTop += el.getBoundingClientRect().top - list.getBoundingClientRect().top + 10;
-  });
+  // Its conversation running, then ended (started again in the same task).
+  for (const ended of [false, true]) {
+    const state = backend("t20");
+    state.roles = ["pm"];
+    state.pmKind = "claude";
+    state.pmAgent = { name: "pm-a", kind: "claude", cwd: "/h/pm", dir_name: "pm", branch: null, title: "Assistant", status: "idle",
+      status_since: -60, last_message: null, exited: false };
+    if (!ended) state.agents.push(state.pmAgent);
+    state.file.tasks.push({ id: "pm", project: "/h/pm", name: "Project Manager", auto_name: false, created_at: 100, agents: ended ? [] : ["pm-a"] });
+    const page = await open({ current: "t20", state });
+    const row = page.locator(".sidebar .pm-row:not(.resident-row)").first();
+    await row.waitFor();
+    // The list moved down so that the row's top 10 px are above its top edge.
+    await row.evaluate((el) => {
+      const list = el.closest(".side-scroll");
+      list.scrollTop += el.getBoundingClientRect().top - list.getBoundingClientRect().top + 10;
+    });
+    await page.waitForTimeout(1200);
+    const before = await scrollTop(page);
+    expect(before).toBeGreaterThan(0);
+    await press(page, row);
+    await expect.poll(() => row.getAttribute("class")).toContain("active");
+    if (ended) expect(await page.evaluate("window.__state.agents.some((a) => a.name === 'pm-a')")).toBe(true);
+    await page.waitForTimeout(1200);
+    expect(await scrollTop(page)).toBe(before);
+  }
+});
+
+scene("a click on the task a glide of ours is heading for stops the glide where it is (#491)", async (open) => {
+  const page = await open({ current: "t20", state: waitingBackend() });
+  await waitRow(page, "Beta question").waitFor();
+  const side = await page.locator(".sidebar .side-scroll").boundingBox();
+  await page.mouse.move(side.x + 60, side.y + 200);
+  await page.mouse.wheel(0, -3000);
+  await expect.poll(() => scrollTop(page)).toBe(0);
+  await page.waitForTimeout(2200);
+  // A notification for the bottom task: the list starts gliding down to it.
+  await emit(page, "notify-jump", { agent: "a0" });
+  await expect.poll(() => scrollTop(page), { intervals: [5] }).toBeGreaterThan(0);
+  // A click on that task's row in Waiting for you, still in view, as soon as the glide has started (dispatched on
+  // the row, as the list moves under a pointer).
+  await waitRow(page, "Beta question").locator(".wait-task")
+    .evaluate((el) => el.dispatchEvent(new MouseEvent("click", { bubbles: true, cancelable: true, detail: 1 })));
+  const stopped = await scrollTop(page);
   await page.waitForTimeout(1200);
-  const before = await scrollTop(page);
-  expect(before).toBeGreaterThan(0);
-  await press(page, row);
-  await expect.poll(() => row.getAttribute("class")).toContain("active");
-  await page.waitForTimeout(1200);
-  expect(await scrollTop(page)).toBe(before);
+  expect(await inView(page, "t0")).toBe(false);
+  expect(Math.abs(await scrollTop(page) - stopped)).toBeLessThan(40);
 });

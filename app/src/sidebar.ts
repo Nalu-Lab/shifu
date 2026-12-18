@@ -971,12 +971,13 @@ export class Sidebar {
   private readonly listActions: SidebarActions;
 
   constructor(private readonly actions: SidebarActions) {
-    // The task a role's or a bot's row opens, found as main.ts finds it; none when a new one has to start.
-    const roleTask = (role: Role) => getTasks().find((t) => t.project === this.pinned[role].dir && t.agents.length > 0)?.id;
-    const botTask = (bot: ResidentBot) => {
-      const task = getTasks().find((t) => t.project === bot.dir);
-      return task?.agents.length ? task.id : undefined;
+    // The task a role's or a bot's row opens, found as main.ts finds it: the one with a conversation, else the one its
+    // conversation starts again in. None when a new task has to be made.
+    const roleTask = (role: Role) => {
+      const own = getTasks().filter((t) => t.project === this.pinned[role].dir);
+      return (own.find((t) => t.agents.length > 0) ?? own[0])?.id;
     };
+    const botTask = (bot: ResidentBot) => getTasks().find((t) => t.project === bot.dir)?.id;
     this.listActions = {
       ...actions,
       selectTask: (id) => { this.reveal.picked(id); actions.selectTask(id); },
