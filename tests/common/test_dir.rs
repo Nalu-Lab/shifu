@@ -283,8 +283,8 @@ impl TmuxServer {
     }
 
     /// [`TmuxServer::new`], refused, with nothing made and no guard to drop, when `name` is not one plain name
-    /// ([`check_name`]): a name with `/` or `..` in it, or an absolute path, would lead tmux, and this guard, to a
-    /// socket outside the new folder.
+    /// ([`check_name`]): a name with `/` in it (an absolute path, or one through `..`) would lead tmux, and this guard,
+    /// to a socket outside the new folder.
     pub fn try_new(tmux: impl Into<PathBuf>, name: impl Into<String>) -> Result<TmuxServer, String> {
         let name = name.into();
         check_name(&name)?;
@@ -296,27 +296,14 @@ impl TmuxServer {
     /// every guard is, before that server starts.
     ///
     /// Refused, with no guard to drop, unless `name` is one plain name ([`check_name`]), `dir` is a folder a guard made
-    /// ([`guard_folder`]), and nothing is yet where the server's socket and Shifu's start lock beside it go: a
-    /// server, socket or lock already there is someone else's, which this guard would end or remove.
+    /// ([`guard_folder`]), and nothing of that name is there yet ([`check_unused`]): a server, socket, lock or anything
+    /// else already there is someone else's, which this guard, or tmux itself, would end or remove.
     pub fn handed(tmux: impl Into<PathBuf>, name: impl Into<String>, dir: impl AsRef<Path>) -> Result<TmuxServer, String> {
         let name = name.into();
         check_name(&name)?;
         let dir = guard_folder(dir.as_ref())?;
         // Checked before the guard exists, so that a refusal leaves nothing to drop.
-        let socket = socket_in(&dir, &name);
-        // tmux's own folder in it, if there is one yet: a real folder of this user's, never a link that leads elsewhere.
-        let sockets = socket.parent().expect("a socket path has a folder");
-        match std::fs::symlink_metadata(sockets) {
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            // SAFETY: getuid cannot fail.
-            Ok(m) if m.file_type().is_dir() && m.uid() == unsafe { libc::getuid() } => {}
-            _ => return Err(format!("{} is not tmux's folder of this user's", sockets.display())),
-        }
-        for taken in [lock_beside(&socket, &name), socket] {
-            if !std::fs::symlink_metadata(&taken).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound) {
-                return Err(format!("{} is already there: that server is not this guard's to start or stop", taken.display()));
-            }
-        }
+        check_unused(&dir, &name)?;
         Ok(TmuxServer { tmux: tmux.into(), name, dir, owns_dir: false })
     }
 
@@ -363,12 +350,41 @@ fn lock_beside(socket: &Path, name: &str) -> PathBuf {
     socket.with_file_name(format!("{name}.shifu-start.lock"))
 }
 
+/// Whether a server named `name` (one plain name, [`check_name`]) may be started in the guard's folder `dir` by a
+/// test that did not make the folder: tmux's folder in it (`tmux-<uid>`), if there is one yet, is a real folder of
+/// this user's, never a link that leads elsewhere, and holds nothing named `name` or starting with `<name>.`. Those are
+/// the server's: its socket, tmux's own `<name>.lock` (which a starting server removes), Shifu's
+/// `<name>.shifu-start.lock`, and whatever else may come to be named after it. Anything of the kind there already, a
+/// link included, is someone else's.
+pub fn check_unused(dir: &Path, name: &str) -> Result<(), String> {
+    let sockets = socket_in(dir, name).parent().expect("a socket path has a folder").to_path_buf();
+    match std::fs::symlink_metadata(&sockets) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        // SAFETY: getuid cannot fail.
+        Ok(m) if m.file_type().is_dir() && m.uid() == unsafe { libc::getuid() } => {}
+        _ => return Err(format!("{} is not tmux's folder of this user's", sockets.display())),
+    }
+    let entries = std::fs::read_dir(&sockets).map_err(|e| format!("{} cannot be read: {e}", sockets.display()))?;
+    let prefix = format!("{name}.");
+    for entry in entries {
+        let entry = entry.map_err(|e| format!("{} cannot be read: {e}", sockets.display()))?;
+        let found = entry.file_name();
+        let found = found.to_string_lossy();
+        if found == name || found.starts_with(&prefix) {
+            return Err(format!("{} is already there: that server is not this guard's to start or stop", entry.path().display()));
+        }
+    }
+    Ok(())
+}
+
 /// The longest server name a guard takes.
 pub const NAME_MAX: usize = 64;
 
-/// Whether `name` is one plain name for `tmux -L`: letters, digits, `.`, `_` and `-` only, at most [`NAME_MAX`]
-/// long, and not `.` or `..`. tmux puts the socket at `<folder>/tmux-<uid>/<name>` as given, so a `/` or `..` in it,
-/// or an absolute path, would name a socket outside the guard's folder.
+/// Whether `name` is one plain name for `tmux -L`: made only of letters, digits, `.`, `_` and `-` (so it holds no
+/// `/`), not empty, at most [`NAME_MAX`] long, and not `.` or `..`. tmux puts the socket at
+/// `<folder>/tmux-<uid>/<name>` as given, so a name with a `/` (an absolute path, or one through `..`), or `.` or `..`
+/// itself, would name something outside the guard's folder or the folder itself. A name like `a..b` is one plain
+/// name.
 pub fn check_name(name: &str) -> Result<(), String> {
     let plain = name.bytes().all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b));
     if plain && !name.is_empty() && name.len() <= NAME_MAX && name != "." && name != ".." {
@@ -430,6 +446,15 @@ fn make_dir_in(base: &Path) -> Option<PathBuf> {
 pub fn handed_folder() -> Result<PathBuf, String> {
     let dir = PathBuf::from(std::env::var_os("TMUX_TMPDIR").filter(|d| !d.is_empty()).ok_or("TMUX_TMPDIR is not set")?);
     guard_folder(&dir).map_err(|why| format!("TMUX_TMPDIR: {why}"))
+}
+
+/// The guard, in a child test process, of the server its parent handed it in its environment: `SHIFU_SOCKET` names
+/// it and `TMUX_TMPDIR` is its folder ([`handed_folder`]), checked as [`TmuxServer::handed`] checks them. Made before
+/// the child starts that server or does anything else, so that one run any other way (by hand in a Shifu terminal,
+/// where `SHIFU_SOCKET` names the running Shifu's server) is refused first.
+pub fn handed_from_env(tmux: impl Into<PathBuf>) -> Result<TmuxServer, String> {
+    let name = std::env::var("SHIFU_SOCKET").map_err(|_| "SHIFU_SOCKET is not set".to_string())?;
+    TmuxServer::handed(tmux, name, handed_folder()?)
 }
 
 /// `dir`, once it is shown to be a folder a [`TmuxServer`] guard made: a real folder (not a link), by its real path,

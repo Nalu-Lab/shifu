@@ -50,6 +50,9 @@ fn terminal_opens_in_project_accepts_input_and_restarts() {
         return;
     }
 
+    // The server its parent handed it, which it starts: refused, before anything is done, unless the folder is a
+    // guard's and holds nothing of that name yet (a run by hand, say). Ended when the test ends, passed or not.
+    let _server = common::test_dir::handed_from_env(shifu::tmux::find_tmux_bin()).unwrap_or_else(|why| panic!("refusing to run: {why}"));
     let home = agent::shifu_home();
     let cwd = home.join("project folder").canonicalize().unwrap();
     let cfg = app_session::Config {

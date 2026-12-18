@@ -50,8 +50,11 @@ fn sleeper() {
 #[test]
 fn app_conversations_get_their_own_session() {
     if std::env::var_os("SHIFU_APP_NEW_TEST_CHILD").is_none() {
+        // One tmux for the parent's guard and everything in the child (`SHIFU_TMUX`): another version could not stop
+        // the child's server.
+        let tmux = shifu::tmux::find_tmux_bin();
         // The server is stopped, and its folder removed, when the test ends, passed or not.
-        let (dir, socket_server) = issue(SOCKET, "app_conversations_get_their_own_session", shifu::tmux::find_tmux_bin());
+        let (dir, socket_server) = issue(SOCKET, "app_conversations_get_their_own_session", tmux.clone());
         fs::create_dir_all(dir.join("project")).unwrap();
         // Nothing inherited reaches the child, its tmux server or the panes: only the settings given here.
         let user = dir.join("user");
@@ -65,6 +68,7 @@ fn app_conversations_get_their_own_session() {
             .env("SHIFU_HOME", &dir)
             .env("SHIFU_SOCKET", socket_server.name())
             .env("SHIFU_APP_SHIFU", env!("CARGO_BIN_EXE_shifu"))
+            .env("SHIFU_TMUX", &tmux)
             // The shell of the terminal `shifu new terminal` opens: without one it would be `/bin/zsh`, which Linux
             // runners lack, and the terminal's session would end at once.
             .env("SHELL", "/bin/sh")
@@ -77,9 +81,13 @@ fn app_conversations_get_their_own_session() {
     }
 
     // SAFETY: getppid cannot fail.
-    let (socket, home, _) = issued(SOCKET, Some(unsafe { libc::getppid() })).unwrap_or_else(|why| {
+    let (socket, home, tmpdir) = issued(SOCKET, Some(unsafe { libc::getppid() })).unwrap_or_else(|why| {
         panic!("refusing to run app_conversations_get_their_own_session: {why}. It runs only as a child its own test starts; run the test without SHIFU_APP_NEW_TEST_CHILD")
     });
+    // Its server is started here, in the folder the parent handed it, where nothing of that name may be yet; it is
+    // ended when the test ends, passed or not.
+    let _server = TmuxServer::handed(shifu::tmux::find_tmux_bin(), socket.clone(), &tmpdir)
+        .unwrap_or_else(|why| panic!("refusing to run app_conversations_get_their_own_session: {why}"));
     let project = home.join("project").canonicalize().unwrap();
     let project = project.to_str().unwrap();
     // The workbench's session is already on this server, as it was on the Mac where this went wrong.

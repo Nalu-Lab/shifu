@@ -223,7 +223,9 @@ fn in_private_tmux(test: &str) -> Option<Ending> {
 fn run_in_private_tmux(test: &str, env: &[(&str, &OsStr)], then: impl FnOnce(&Path)) -> Output {
     // The child's own `Ending` stops its server; this guard, and the groups the child wrote down, do what a child
     // that could not is left with (killed, say), and remove the server's folder.
-    let (dir, socket_server) = issue(SOCKET, test, shifu::tmux::find_tmux_bin());
+    // One tmux for this guard and everything in the child (`SHIFU_TMUX`): another version could not stop its server.
+    let tmux = shifu::tmux::find_tmux_bin();
+    let (dir, socket_server) = issue(SOCKET, test, tmux.clone());
     // Nothing inherited reaches the child, its tmux server or the panes: only the settings given here.
     let user = dir.join("user");
     fs::create_dir(&user).unwrap();
@@ -235,6 +237,7 @@ fn run_in_private_tmux(test: &str, env: &[(&str, &OsStr)], then: impl FnOnce(&Pa
         .env("SHIFU_MEMORY_TEST_CHILD", "1")
         .env("SHIFU_HOME", &dir)
         .env("SHIFU_SOCKET", socket_server.name())
+        .env("SHIFU_TMUX", &tmux)
         .envs(env.iter().copied())
         .output()
         .unwrap();

@@ -109,6 +109,9 @@ fn the_workbench_and_its_other_panes_never_get_a_conversations_token() {
         let server = common::test_dir::TmuxServer::new(shifu::tmux::find_tmux_bin(), format!("shifu-token-test-{}", std::process::id()));
         return as_child("the_workbench_and_its_other_panes_never_get_a_conversations_token", &server, false);
     }
+    // The server its parent handed it, which it starts: refused, before anything is done, unless the folder is a
+    // guard's and holds nothing of that name yet (a run by hand, say). Ended when the test ends, passed or not.
+    let _server = common::test_dir::handed_from_env(shifu::tmux::find_tmux_bin()).unwrap_or_else(|why| panic!("refusing to run: {why}"));
     let home = shifu::agent::shifu_home();
     let socket = std::env::var("SHIFU_SOCKET").unwrap();
     let project = home.join("project").canonicalize().unwrap();
@@ -166,6 +169,9 @@ fn an_app_conversations_session_gives_its_token_to_the_agent_alone() {
         let server = common::test_dir::TmuxServer::new(shifu::tmux::find_tmux_bin(), format!("shifu-app-token-test-{}", std::process::id()));
         return as_child("an_app_conversations_session_gives_its_token_to_the_agent_alone", &server, true);
     }
+    // The server its parent handed it, which it starts: refused, before anything is done, unless the folder is a
+    // guard's and holds nothing of that name yet (a run by hand, say). Ended when the test ends, passed or not.
+    let _server = common::test_dir::handed_from_env(shifu::tmux::find_tmux_bin()).unwrap_or_else(|why| panic!("refusing to run: {why}"));
     let home = shifu::agent::shifu_home();
     let socket = std::env::var("SHIFU_SOCKET").unwrap();
     let project = home.join("project").canonicalize().unwrap();

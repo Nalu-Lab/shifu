@@ -278,15 +278,18 @@ fn a_tmux_server_guard_acts_only_in_its_own_folder() {
     drop(other);
     untouched("a guard of the same name");
     let tmp = Path::new("/tmp").canonicalize().unwrap();
-    // A plain folder of this test's own, short enough for a socket below it.
+    // A plain folder of this test's own: the guard's folder is made in it when a socket below it is short enough.
     let plain = bystander.tmpdir().join("b");
     fs::create_dir(&plain).unwrap();
+    // SAFETY: getuid cannot fail.
+    let below = format!("/shifu-t.XXXXXX/tmux-{}/{name}", unsafe { libc::getuid() }).len();
+    let plain_base = if plain.as_os_str().len() + below <= test_dir::SOCKET_PATH_MAX { plain.clone() } else { tmp.clone() };
     // Too long for a socket below it, whatever the temporary folder.
     let long = home.join("l".repeat(110));
     fs::create_dir(&long).unwrap();
     let cases = [
         (bystander.tmpdir().to_path_buf(), bystander.tmpdir().parent().unwrap().to_path_buf()),
-        (plain.clone(), plain.clone()),
+        (plain.clone(), plain_base),
         (home.join("missing"), tmp.clone()),
         (long, tmp),
     ];
@@ -308,12 +311,13 @@ fn a_tmux_server_guard_acts_only_in_its_own_folder() {
     assert!(!running(pid) && !dir.exists(), "the test's own server was not ended");
 }
 
-/// A guard is refused, with nothing armed to clean up, for a server that is not its own (sixth independent review of
-/// #478): a name that is not one plain name (a traversal or an absolute path, which would lead tmux and the guard to
-/// another folder's server and start lock), and, handed a folder, one that already holds a server, a socket or a
-/// start lock of that name, or a folder no guard made. A disposable server of this test's own, with a sentinel start
-/// lock beside its socket and another for a name no server is on, stands in for someone else's: the server, the
-/// process in its pane, its session and both locks are left as they were.
+/// A guard is refused, with nothing armed to clean up, for a server that is not its own (sixth and seventh independent
+/// reviews of #478): a name that is not one plain name (a traversal or an absolute path, which would lead tmux and the
+/// guard to another folder's server and start lock), and, handed a folder, one that already holds anything named after
+/// the server (its socket, Shifu's start lock, tmux's own `<name>.lock`, which a starting server removes, anything
+/// else named `<name>.*`, or a link with its name), or a folder no guard made. A disposable server of this test's own,
+/// with a sentinel start lock beside its socket, and sentinels for names no server is on, stands in for someone
+/// else's: the server, the process in its pane, its session, the sentinels and the link are left as they were.
 #[test]
 fn a_tmux_server_guard_is_refused_a_server_that_is_not_its_own() {
     use std::io::Write;
@@ -326,11 +330,20 @@ fn a_tmux_server_guard_is_refused_a_server_that_is_not_its_own() {
         return;
     };
     let pid = server_pid(&bystander);
-    let lone = format!("{name}-lock");
-    let locks = [bystander.lock_path(), bystander.socket_path().with_file_name(format!("{lone}.shifu-start.lock"))];
+    let tmux_folder = bystander.socket_path().parent().unwrap().to_path_buf();
+    // Each for a name no server is on, but for the first.
+    let mut lone = Vec::new();
+    let mut locks = vec![bystander.lock_path()];
+    for (n, suffix) in [".shifu-start.lock", ".lock", ".other"].into_iter().enumerate() {
+        lone.push(format!("{name}-{n}"));
+        locks.push(tmux_folder.join(format!("{name}-{n}{suffix}")));
+    }
     for lock in &locks {
         fs::OpenOptions::new().write(true).create_new(true).open(lock).unwrap().write_all(b"not the guard's").unwrap();
     }
+    let link = tmux_folder.join(format!("{name}-link"));
+    std::os::unix::fs::symlink(&locks[0], &link).unwrap();
+    lone.push(format!("{name}-link"));
     // A guard's folder beside the bystander's, from which these names lead to the bystander's socket and lock.
     let other = TmuxServer::new(tmux.clone(), "shifu-td-other");
     let bystander_folder = bystander.tmpdir().file_name().unwrap().to_string_lossy().into_owned();
@@ -342,9 +355,11 @@ fn a_tmux_server_guard_is_refused_a_server_that_is_not_its_own() {
         assert!(TmuxServer::try_new(tmux.clone(), bad).is_err(), "a guard was made for {bad:?}");
         assert!(TmuxServer::handed(tmux.clone(), bad, other.tmpdir()).is_err(), "a guard was handed {bad:?}");
     }
-    // Handed the bystander's own folder, as a child would be: its server, then a lock alone, are already there.
+    // Handed the bystander's own folder, as a child would be: its server, then each sentinel alone, are already there.
     assert!(TmuxServer::handed(tmux.clone(), name.clone(), bystander.tmpdir()).is_err(), "handed a live server");
-    assert!(TmuxServer::handed(tmux.clone(), lone, bystander.tmpdir()).is_err(), "handed a start lock");
+    for taken in &lone {
+        assert!(TmuxServer::handed(tmux.clone(), taken.clone(), bystander.tmpdir()).is_err(), "handed {taken}, whose name is taken");
+    }
     // Handed a folder no guard made.
     assert!(TmuxServer::handed(tmux.clone(), "shifu-td-fresh", home.path()).is_err(), "handed a folder no guard made");
     drop(other);
@@ -356,6 +371,7 @@ fn a_tmux_server_guard_is_refused_a_server_that_is_not_its_own() {
     for lock in &locks {
         assert_eq!(fs::read_to_string(lock).ok().as_deref(), Some("not the guard's"), "{} was changed or removed", lock.display());
     }
+    assert_eq!(fs::read_link(&link).ok().as_ref(), Some(&locks[0]), "the link was changed or removed");
     let dir = bystander.tmpdir().to_path_buf();
     drop(bystander);
     assert!(!running(pid) && !dir.exists(), "the test's own server was not ended");
