@@ -41,6 +41,21 @@ fn sign_from_pane() {
         String::from_utf8_lossy(&explicit.stderr)
     );
     let invalid = run(&["sign", "--task", "t-other", "checked"]);
+    // Asking for usage, in any of these forms, prints it and records nothing, though this pane may sign (#442).
+    let usage: Vec<String> = [
+        &["sign", "help"][..],
+        &["sign", "-h"],
+        &["sign", "--help"],
+        &["sign", "--task", "t-mine", "Usage"],
+    ]
+    .iter()
+    .map(|args| {
+        let out = run(args);
+        let printed = String::from_utf8_lossy(&out.stdout);
+        format!("{} {}", out.status.success(), printed.contains("shifu sign [--task"))
+    })
+    .collect();
+    fs::write(dir.join("usage"), usage.join("\n")).unwrap();
     let valid = run(&[
         "sign", "--task", "t-mine", "--commit", "12abcde", "Checked", "the", "game",
     ]);
@@ -144,6 +159,11 @@ fn only_the_verified_pane_can_sign_its_task_and_display_the_result() {
     assert!(
         text.contains("worker") && text.contains("Checked the game") && text.contains("@12abcde")
     );
+    let usage = fs::read_to_string(root.join("usage")).unwrap();
+    assert_eq!(usage, ["true true"; 4].join("\n"), "help printed usage and succeeded");
+    // Only "Private home" and "Checked the game": nothing from asking for help.
+    assert_eq!(text.matches("worker").count(), 2, "{text}");
+    assert!(!text.contains("help") && !text.contains("Usage"), "{text}");
     let extra = Command::new(bin)
         .env("SHIFU_HOME", &root)
         .args(["signs", "Game", "extra"])

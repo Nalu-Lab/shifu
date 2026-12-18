@@ -1,0 +1,2 @@
+- `shifu sign help`（以及检查内容只有 help 或 usage 一个词时）现在打印用法，不再记下一条内容为「help」的签字；`shifu sign -h`、`--help` 照旧打印用法。只需要更新 `shifu` 命令行。
+- `shifu sign help` (and a sign-off whose whole text is the one word help or usage) now prints usage instead of recording a sign-off that says "help"; `shifu sign -h` and `--help` print usage as before. Only the `shifu` CLI needs updating.
