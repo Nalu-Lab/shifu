@@ -1,7 +1,7 @@
 // Run with SHIFU_TEST_CONNECTOR. An image linked in a conversation opens beside it (#349): only that conversation's
 // group gives up room, the others keep their sizes and get them back when the image closes, a narrow conversation
-// gets it below or as a tab, and later images join the image group already open. The real Workspace in the
-// browser, with a stub backend.
+// gets it below or as a tab, and later images join the image group already open, also once a task switch or a
+// restart has rebuilt the dock from the saved layout (#488). The real Workspace in the browser, with a stub backend.
 import { createRequire } from "node:module";
 import { expect, it } from "vitest";
 import { createServer } from "vite";
@@ -28,18 +28,45 @@ function scene(name, width, height, body) {
         await import("/node_modules/dockview/dist/styles/dockview.css");
         await import("/src/style.css");
         const { mockIPC } = await import("/node_modules/@tauri-apps/api/mocks.js");
-        mockIPC(async (cmd) => {
+        // Each task's saved layout, kept the way the backend keeps it: across task switches and a restart.
+        const layouts = new Map();
+        mockIPC(async (cmd, args) => {
           if (cmd === "term_attach") return 1;
           if (cmd === "file_read") return new Uint8Array([137, 80, 78, 71]).buffer;
+          if (cmd === "layout_save") return void layouts.set(args.taskId, args.json);
+          if (cmd === "layout_load") return layouts.get(args.taskId) ?? null;
           return null;
         }, { shouldMockEvents: true });
-        const { setAgents } = await import("/src/store.ts");
+        const { setAgents, setCurrent, setTaskFile } = await import("/src/store.ts");
         const { Workspace } = await import("/src/workspace.ts");
         const { openFile } = await import("/src/preview.ts");
-        const ws = window.ws = new Workspace(document.querySelector("#dock"), { activeChanged() {} });
+        // Undo (\`reopenClosed\`) switches to the closed tab's task first; here that task is already on screen.
+        const hooks = { activeChanged() {}, tabClosed() {}, async selectTask() {} };
+        window.ws = new Workspace(document.querySelector("#dock"), hooks);
+        window.agents = (names) => setAgents(names.map((name) => ({ name, kind: "claude", session_id: "s-" + name, cwd: "/tmp", status: "idle" })));
         window.setup = (names) => {
-          setAgents(names.map((name) => ({ name, kind: "claude", session_id: "s-" + name, cwd: "/tmp", status: "idle" })));
+          window.agents(names);
           names.forEach((name, i) => ws.open(name, i ? { group: ws.api.getPanel(names[i - 1]).group, direction: "right" } : undefined));
+        };
+        // The task list, with \`id\` the current task.
+        window.tasks = (list, id) => {
+          setTaskFile({ current: id, tasks: list.map(([tid, agents]) => ({ id: tid, project: "/tmp", name: tid, auto_name: false, created_at: 0, agents })) });
+          setCurrent(id);
+        };
+        // Shows the task's saved layout, as a task switch and the app's start do.
+        window.showTask = (id, agents) => ws.show({ id, agents });
+        // Waits until the task's saved layout holds the panel (the dock saves half a second after a change).
+        window.savedWith = async (id, panel) => {
+          for (let i = 0; i < 60 && !JSON.parse(layouts.get(id) ?? "{}").panels?.[panel]; i++) await new Promise((r) => setTimeout(r, 50));
+          if (!JSON.parse(layouts.get(id) ?? "{}").panels?.[panel]) throw new Error(id + "'s saved layout has no " + panel);
+        };
+        // The app quits (its dock goes, unsaved changes with it) and starts again: a new Workspace, the same layouts.
+        window.restart = async () => {
+          await ws.detach();
+          const dock = document.querySelector("#dock");
+          const fresh = dock.cloneNode(false);
+          dock.replaceWith(fresh);
+          window.ws = new Workspace(fresh, hooks);
         };
         // Left to right, then top to bottom, as they are on screen.
         window.sizes = () => ws.api.groups.map((g) => ({ g, at: g.element.getBoundingClientRect() }))
@@ -124,4 +151,55 @@ scene("a document placed manually stays separate from new previews", 1000, 600, 
   const groups = (await sizes(page)).map((g) => g.ids);
   expect(groups).toContainEqual(["file:/tmp/notes.md"]);
   expect(groups).toContainEqual(["file:/tmp/shot.png"]);
+});
+
+// #488: the dock is cleared and rebuilt from the saved layout on a task switch and when the app starts. A preview
+// opened after that joins the preview group the layout brought back, and the conversation keeps its room.
+scene("after a task switch, a preview joins the preview group beside the conversation", 1600, 800, async (page) => {
+  await page.evaluate(() => window.agents(["a", "b"]));
+  await page.evaluate(() => window.showTask("t1", ["a"]));
+  await page.evaluate(() => window.openFrom("a", "/tmp/notes.md"));
+  const beside = await sizes(page);
+  expect(beside).toEqual([{ ids: ["a"], width: 800, height: 800 }, { ids: ["file:/tmp/notes.md"], width: 800, height: 800 }]);
+  await page.evaluate(async () => { await window.showTask("t2", ["b"]); await window.showTask("t1", ["a"]); });
+  expect(await sizes(page)).toEqual(beside);
+  await page.evaluate(() => window.openFrom("a", "/tmp/plan.md"));
+  expect(await sizes(page)).toEqual([
+    { ids: ["a"], width: 800, height: 800 },
+    { ids: ["file:/tmp/notes.md", "file:/tmp/plan.md"], width: 800, height: 800 },
+  ]);
+});
+
+scene("after a restart, a preview joins the preview group the saved layout brought back", 1600, 800, async (page) => {
+  await page.evaluate(() => window.agents(["a"]));
+  await page.evaluate(() => window.showTask("t1", ["a"]));
+  await page.evaluate(() => window.openFrom("a", "/tmp/notes.md"));
+  await page.evaluate(() => window.savedWith("t1", "file:/tmp/notes.md"));
+  await page.evaluate(() => window.restart());
+  await page.evaluate(() => window.showTask("t1", ["a"]));
+  expect((await sizes(page)).map((g) => g.ids)).toEqual([["a"], ["file:/tmp/notes.md"]]);
+  await page.evaluate(() => window.openFrom("a", "/tmp/plan.md"));
+  expect(await sizes(page)).toEqual([
+    { ids: ["a"], width: 800, height: 800 },
+    { ids: ["file:/tmp/notes.md", "file:/tmp/plan.md"], width: 800, height: 800 },
+  ]);
+});
+
+scene("a tab reopened with Undo does not land in a later preview group", 1600, 600, async (page) => {
+  await page.evaluate(() => { window.agents(["a", "b"]); window.tasks([["t1", ["a", "b"]]], "t1"); });
+  await page.evaluate(() => window.showTask("t1", ["a"]));
+  await page.evaluate(() => window.openFrom("a", "/tmp/notes.md"));
+  // The person puts a conversation in the preview group, then closes both tabs there: the group goes.
+  await page.evaluate(() => window.ws.open("b", { group: window.ws.api.getPanel("file:/tmp/notes.md").group, direction: "within" }));
+  await page.evaluate(() => { window.ws.closeTab("file:/tmp/notes.md"); window.ws.closeTab("b"); });
+  expect((await sizes(page)).map((g) => g.ids)).toEqual([["a"]]);
+  // A new preview group, then Undo with the conversation in front. Its own group is gone, so the tab comes back
+  // beside the conversation, not in the new preview group, and the next preview still joins that one.
+  await page.evaluate(() => window.openFrom("a", "/tmp/plan.md"));
+  await page.evaluate(() => window.ws.open("a"));
+  await page.evaluate(() => window.ws.reopenClosed());
+  // At its old place in the tab row: first.
+  expect((await sizes(page)).map((g) => g.ids)).toEqual([["b", "a"], ["file:/tmp/plan.md"]]);
+  await page.evaluate(() => window.openFrom("a", "/tmp/notes.md"));
+  expect((await sizes(page)).map((g) => g.ids)).toEqual([["b", "a"], ["file:/tmp/plan.md", "file:/tmp/notes.md"]]);
 });
