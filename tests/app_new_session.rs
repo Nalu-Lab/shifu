@@ -3,8 +3,8 @@
 //! where the app failed with "can't find session". Runs against an isolated `shifu-app-…` server.
 mod common;
 
-use common::child::{self, entries, issue, issue_server, issued, run_fake_agent};
-use common::test_dir::{self, TestDir, TmuxServer};
+use common::child::{self, entries, issue, issued, run_fake_agent};
+use common::test_dir::{TestDir, TmuxServer};
 use shifu::{agent, app_session, tmux::Tmux};
 use std::ffi::OsStr;
 use std::fs;
@@ -50,21 +50,24 @@ fn sleeper() {
 #[test]
 fn app_conversations_get_their_own_session() {
     if std::env::var_os("SHIFU_APP_NEW_TEST_CHILD").is_none() {
-        // One tmux for the child and its parent (`SHIFU_TMUX`): another version could not stop the child's server.
+        // One tmux for the parent's guard and everything in the child (`SHIFU_TMUX`): another version could not stop
+        // the child's server.
         let tmux = shifu::tmux::find_tmux_bin();
-        let (dir, socket, _) = issue(SOCKET, "app_conversations_get_their_own_session");
+        // The server is stopped, its folder removed and the home with it, when the test ends, passed or not, and
+        // whether the child passed, panicked or was killed.
+        let (dir, socket_server) = issue(SOCKET, "app_conversations_get_their_own_session", tmux.clone());
         fs::create_dir_all(dir.join("project")).unwrap();
         // Nothing inherited reaches the child, its tmux server or the panes: only the settings given here.
         let user = dir.join("user");
         fs::create_dir(&user).unwrap();
         let mut child = Command::new(std::env::current_exe().unwrap());
         common::clean_env(&mut child, &user);
-        let base = test_dir::base_env(&mut child, &socket);
-        let output = child
+        let output = socket_server
+            .env(&mut child)
             .args(["--exact", "app_conversations_get_their_own_session", "--nocapture"])
             .env("SHIFU_APP_NEW_TEST_CHILD", "1")
-            .env("SHIFU_HOME", &dir)
-            .env("SHIFU_SOCKET", &socket)
+            .env("SHIFU_HOME", dir.path())
+            .env("SHIFU_SOCKET", socket_server.name())
             .env("SHIFU_APP_SHIFU", env!("CARGO_BIN_EXE_shifu"))
             .env("SHIFU_TMUX", &tmux)
             // The shell of the terminal `shifu new terminal` opens: without one it would be `/bin/zsh`, which Linux
@@ -72,10 +75,7 @@ fn app_conversations_get_their_own_session() {
             .env("SHELL", "/bin/sh")
             .output()
             .unwrap();
-        // What a child that was killed left: the server it reported in its home.
-        let refused = test_dir::end_reported(&tmux, &base, &dir);
-        fs::remove_dir_all(&dir).unwrap();
-        assert!(refused.is_empty(), "{refused:?}");
+        drop(socket_server);
         assert!(output.status.success(), "{}\n{}", String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
         return;
     }
@@ -84,10 +84,7 @@ fn app_conversations_get_their_own_session() {
     let (socket, home) = issued(SOCKET, Some(unsafe { libc::getppid() })).unwrap_or_else(|why| {
         panic!("refusing to run app_conversations_get_their_own_session: {why}. It runs only as a child its own test starts; run the test without SHIFU_APP_NEW_TEST_CHILD")
     });
-    // Its server's guard, in a folder of its own, which it reports in its home and makes its `TMUX_TMPDIR`; the
-    // server is ended when the test ends, passed or not.
-    let _server = TmuxServer::for_child(shifu::tmux::find_tmux_bin(), socket.clone(), &home)
-        .unwrap_or_else(|why| panic!("refusing to run app_conversations_get_their_own_session: {why}"));
+    // Its server is started here, in the folder its parent's guard made, which ends it once this child has ended.
     let project = home.join("project").canonicalize().unwrap();
     let project = project.to_str().unwrap();
     // The workbench's session is already on this server, as it was on the Mac where this went wrong.
@@ -389,8 +386,7 @@ fn a_sleeper_writes_to_no_path_from_its_environment_nor_over_a_file() {
     assert_eq!(entries(&dir), before, "it wrote beside it: {report}");
     assert!(ended.is_some_and(|s| !s.success()) && report.contains("refusing"), "it ran: {report}");
 
-    let (home, server) = issue_server(SOCKET, "sleeper", shifu::tmux::find_tmux_bin());
-    let home = TestDir::adopt(home);
+    let (home, server) = issue(SOCKET, "sleeper", shifu::tmux::find_tmux_bin());
     let user = home.join("user");
     fs::create_dir(&user).unwrap();
     let taken = home.join("ready-taken");

@@ -2,8 +2,8 @@
 //! process starts children, measured the way `shifu status` and the app measure it, then closed and left resumable.
 mod common;
 
-use common::child::{self, entries, issue, issue_server, issued, report, run_fake_agent, write_new};
-use common::test_dir::{self, ProcessGroups, TestDir, TmuxServer};
+use common::child::{self, entries, issue, issued, report, run_fake_agent, write_new};
+use common::test_dir::{ProcessGroups, TestDir, TmuxServer};
 use shifu::{agent::{self, Agent, Kind}, app_session, memory, status::Status, tmux::Tmux};
 use std::ffi::OsStr;
 use std::fs;
@@ -183,35 +183,30 @@ const PANE_GROUPS: &str = "pane-groups";
 const SOCKET: &str = "shifu-memory-test";
 
 /// Held by a test running in its child: when the test ends, passed or panicked, the panes it started end with all
-/// they started (even ones whose own process has ended, which no pane names any more), then the processes still in
-/// its server's panes (ones the code under test started there), and the server (#477).
-struct Ending {
-    _server: TmuxServer,
-}
+/// they started, even ones whose own process has ended, which no pane names any more (#477). The server, and the
+/// processes still in its panes, are its parent's guard's to end, once the child has ended.
+struct Ending;
 
 impl Drop for Ending {
     fn drop(&mut self) {
         PANES.end_all();
-        // Then its field: the `TmuxServer` ends what is in its panes now, and stops the server.
     }
 }
 
 /// Runs `test` again in a child with its own home and tmux socket: `None` in the parent, which then has nothing left
 /// to do; in the child, the guard to hold until the test ends. The child's processes, tmux server, socket file and
-/// home are removed afterwards.
+/// home are removed afterwards, by the parent, whether the child passed, panicked or was killed.
 ///
-/// The child runs only on the socket and home its parent made for it (`common::child::issued`), and otherwise stops
+/// The child runs only on the socket and home its parent issued it (`common::child::issued`), and otherwise stops
 /// before it does anything: one started by hand in a Shifu terminal finds the running Shifu's server and home in its
-/// environment. Its server's guard makes a folder of its own (`TmuxServer::for_child`), so nothing it ends or removes
-/// is anyone else's.
+/// environment.
 fn in_private_tmux(test: &str) -> Option<Ending> {
     if std::env::var_os("SHIFU_MEMORY_TEST_CHILD").is_some() {
         // SAFETY: getppid cannot fail.
-        let (socket, home) = issued(SOCKET, Some(unsafe { libc::getppid() })).unwrap_or_else(|why| {
+        issued(SOCKET, Some(unsafe { libc::getppid() })).unwrap_or_else(|why| {
             panic!("refusing to run {test}: {why}. It runs only as a child its own test starts; run the test without SHIFU_MEMORY_TEST_CHILD")
         });
-        let server = TmuxServer::for_child(shifu::tmux::find_tmux_bin(), socket, &home).unwrap_or_else(|why| panic!("refusing to run {test}: {why}"));
-        return Some(Ending { _server: server });
+        return Some(Ending);
     }
     let output = run_in_private_tmux(test, &[], |_| {});
     assert!(output.status.success(), "{}\n{}", String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
@@ -219,33 +214,31 @@ fn in_private_tmux(test: &str) -> Option<Ending> {
 }
 
 fn run_in_private_tmux(test: &str, env: &[(&str, &OsStr)], then: impl FnOnce(&Path)) -> Output {
-    // The child's own `Ending` stops its server; what a child that could not left (killed, say), the groups it wrote
-    // down and the server it reported, are ended here, and its home removed.
-    // One tmux for the child and its parent (`SHIFU_TMUX`): another version could not stop its server.
+    // What the child leaves (all of it, when it was killed): the groups it wrote down, then its server and the
+    // processes in its panes, which this guard ends; then its home.
+    // One tmux for this guard and everything in the child (`SHIFU_TMUX`): another version could not stop its server.
     let tmux = shifu::tmux::find_tmux_bin();
-    let (dir, socket, _) = issue(SOCKET, test);
+    let (home, socket_server) = issue(SOCKET, test, tmux.clone());
     // Nothing inherited reaches the child, its tmux server or the panes: only the settings given here.
-    let user = dir.join("user");
+    let user = home.join("user");
     fs::create_dir(&user).unwrap();
     let mut child = Command::new(std::env::current_exe().unwrap());
     common::clean_env(&mut child, &user);
-    let base = test_dir::base_env(&mut child, &socket);
-    let output = child
+    let output = socket_server
+        .env(&mut child)
         .args(["--exact", test, "--nocapture"])
         .env("SHIFU_MEMORY_TEST_CHILD", "1")
-        .env("SHIFU_HOME", &dir)
-        .env("SHIFU_SOCKET", &socket)
+        .env("SHIFU_HOME", home.path())
+        .env("SHIFU_SOCKET", socket_server.name())
         .env("SHIFU_TMUX", &tmux)
         .envs(env.iter().copied())
         .output()
         .unwrap();
-    then(&dir);
+    then(&home);
     let left = ProcessGroups::new();
-    left.add_lines(&fs::read_to_string(dir.join(PANE_GROUPS)).unwrap_or_default());
+    left.add_lines(&fs::read_to_string(home.join(PANE_GROUPS)).unwrap_or_default());
     drop(left);
-    let refused = test_dir::end_reported(&tmux, &base, &dir);
-    fs::remove_dir_all(&dir).unwrap();
-    assert!(refused.is_empty(), "{refused:?}");
+    drop(socket_server);
     output
 }
 
@@ -305,18 +298,14 @@ fn child_starts_agents_a_hangup_does_not_end() {
 fn no_process_a_test_starts_outlives_it() {
     for end in ["pass", "panic", "kill"] {
         let env = [("SHIFU_MEMORY_END", OsStr::new(end))];
-        let (mut pids, mut left_by_child) = (Vec::<i32>::new(), Vec::new());
+        let mut pids = Vec::<i32>::new();
         let out = run_in_private_tmux("child_starts_agents_a_hangup_does_not_end", &env, |home| {
             let recorded = fs::read_to_string(home.join(RECORDED)).unwrap_or_default();
             pids = recorded.split_whitespace().map(|p| p.parse().unwrap()).collect();
-            // A child that passed or panicked ended everything itself, before its parent's step: that is checked first.
-            if end != "kill" {
-                left_by_child = pids.iter().copied().filter(|pid| still_running(*pid)).collect();
-            }
         });
         let report = format!("{}\n{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
         assert_eq!(out.status.success(), end == "pass", "{end}: {report}");
-        // Killed, not panicked: a panic would run the child's guard, and leave the parent nothing to end.
+        // Killed, not panicked: a panic would run the child's own guard, which ends the groups it recorded.
         if end == "kill" {
             assert_eq!(out.status.signal(), Some(libc::SIGKILL), "{report}");
         }
@@ -330,7 +319,6 @@ fn no_process_a_test_starts_outlives_it() {
             unsafe { libc::kill(*pid, libc::SIGKILL) };
         }
         assert!(left.is_empty(), "{end}: still running after the test: {left:?}");
-        assert!(left_by_child.is_empty(), "{end}: still running after the child's own guard: {left_by_child:?}");
     }
 }
 
@@ -421,8 +409,7 @@ fn a_test_run_with_paths_in_its_environment_writes_to_none_of_them() {
 /// would write that is already there stops it before it starts anything, and is left as it was.
 #[test]
 fn a_fake_agent_writes_over_no_file() {
-    let (home, server) = issue_server(SOCKET, "fake-agents", shifu::tmux::find_tmux_bin());
-    let home = TestDir::adopt(home);
+    let (home, server) = issue(SOCKET, "fake-agents", shifu::tmux::find_tmux_bin());
     let user = home.join("user");
     fs::create_dir(&user).unwrap();
     let one = OsStr::new("1");

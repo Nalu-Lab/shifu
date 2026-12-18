@@ -212,12 +212,12 @@ fn a_tmux_server_is_stopped_and_its_socket_removed() {
 fn a_tmux_server_that_did_not_stop_keeps_its_socket() {
     let tmux = shifu::tmux::find_tmux_bin();
     let failing = TmuxServer::new("false", format!("shifu-test-dirs-kept-{}", std::process::id()));
-    // What the test stops itself afterwards, however it ends: the server in the folder the failing guard made.
+    // What the test stops itself afterwards, however it ends: the server in the folder the failing guard made, taken
+    // down as a guard with a working tmux takes it down.
     struct Stop(PathBuf, String, PathBuf);
     impl Drop for Stop {
         fn drop(&mut self) {
-            let _ = Command::new(&self.0).env("TMUX_TMPDIR", &self.2).args(["-L", &self.1, "kill-server"]).output();
-            let _ = test_dir::remove_tree(&self.2);
+            let _ = test_dir::take_down(&self.0, &self.1, &self.2);
         }
     }
     let stop = Stop(tmux.clone(), failing.name().to_string(), failing.tmpdir().to_path_buf());
@@ -294,9 +294,10 @@ fn a_tmux_server_guard_acts_only_in_its_own_folder() {
     drop(other);
     untouched("a guard of the same name");
     let tmp = Path::new("/tmp").canonicalize().unwrap();
-    // A plain folder of this test's own: the guard's folder is made in it when a socket below it is short enough.
-    let plain = bystander.tmpdir().join("b");
-    fs::create_dir(&plain).unwrap();
+    // A plain folder of this test's own, beside the bystander's: the guard's folder is made in it when a socket below
+    // it is short enough.
+    let plain_dir = TestDir::create(bystander.tmpdir().with_file_name(format!("shifu-td-plain-{}", std::process::id()))).unwrap();
+    let plain = plain_dir.path().to_path_buf();
     // SAFETY: getuid cannot fail.
     let below = format!("/shifu-t.XXXXXX/tmux-{}/{name}", unsafe { libc::getuid() }).len();
     let plain_base = if plain.as_os_str().len() + below <= test_dir::SOCKET_PATH_MAX { plain.clone() } else { tmp.clone() };
@@ -351,9 +352,7 @@ fn a_tmux_server_guard_is_refused_a_name_that_is_not_one_plain_name() {
     let long = "x".repeat(test_dir::NAME_MAX + 1);
     for bad in [traversal.as_str(), absolute.as_str(), "..", ".", "", "a/b", "a b", long.as_str()] {
         assert!(TmuxServer::try_new(tmux.clone(), bad).is_err(), "a guard was made for {bad:?}");
-        assert!(TmuxServer::for_child(tmux.clone(), bad, &home).is_err(), "a child's guard was made for {bad:?}");
     }
-    assert_eq!(fs::read_dir(&home).unwrap().count(), 0, "a refused guard reported a folder");
     // SAFETY: signal 0 only checks that the process exists.
     let alive = |pid: i32| unsafe { libc::kill(pid, 0) == 0 };
     assert!(alive(pid) && alive(pane), "the server or the process in its pane was ended");
@@ -365,124 +364,154 @@ fn a_tmux_server_guard_is_refused_a_name_that_is_not_one_plain_name() {
     assert!(!running(pid) && !dir.exists(), "the test's own server was not ended");
 }
 
-/// Run as a child of `a_child_pointed_at_another_servers_folder_leaves_it_alone` only: pointed (`TMUX_TMPDIR`) at
-/// another server's folder, it guards and starts the server its parent names, in a folder of its own beside that one,
-/// which it reports in the home its parent made, then passes or is killed, as its parent says.
+/// Nothing takes a folder it did not just make here (ninth independent review of #478): a `TestDir` and a home issued
+/// to a child are made with `create_dir`, and a path that is there already, here a folder of someone else's with a
+/// file in it, is refused and left as it was.
 #[test]
-fn child_reports_a_server_of_its_own() {
-    let Some(end) = std::env::var_os(POINTED_CHILD) else { return };
-    let tmux = shifu::tmux::find_tmux_bin();
-    let server = TmuxServer::for_child(tmux, std::env::var("SHIFU_SOCKET").unwrap(), &test_dir::child_home().unwrap()).unwrap();
-    let base = PathBuf::from(std::env::var_os(GUARD_BASE).unwrap());
-    assert_eq!(server.tmpdir().parent(), Some(base.as_path()), "the guard's folder was made somewhere else");
-    assert_eq!(std::env::var_os("TMUX_TMPDIR").as_deref(), Some(server.tmpdir().as_os_str()), "TMUX_TMPDIR is not the guard's folder");
-    let home = test_dir::child_home().unwrap();
-    assert_eq!(test_dir::reported(&home, server.name(), &base).as_deref(), Ok(server.tmpdir()), "the folder was not reported");
-    let pane = start_server(&server, Path::new(&std::env::var_os("HOME").unwrap())).expect("the server did not start");
-    let socket = String::from_utf8_lossy(&server.tmux().args(["display-message", "-p", "#{socket_path}"]).output().unwrap().stdout).trim().to_string();
-    assert_eq!(Path::new(&socket), server.socket_path());
-    println!("LEFT {} {pane}", server_pid(&server));
-    if end == "kill" {
-        // SAFETY: ends this process, as a test run killed outright ends; its guard never runs.
-        unsafe { libc::kill(std::process::id() as i32, libc::SIGKILL) };
-    }
+fn a_folder_already_there_is_taken_by_nothing() {
+    let server = TmuxServer::new(shifu::tmux::find_tmux_bin(), format!("shifu-td-taken-{}", std::process::id()));
+    let real_root = test_dir::root().canonicalize().unwrap();
+    let name = format!("someone-elses-{}", std::process::id());
+    let theirs = real_root.join(&name);
+    fs::create_dir(&theirs).unwrap();
+    fs::write(theirs.join("sentinel"), "not the test's").unwrap();
+    assert!(TestDir::create(&theirs).is_err(), "a TestDir took a folder that was there already");
+    assert!(test_dir::issue(&name, &server).is_err(), "a home was issued in a folder that was there already");
+    assert_eq!(fs::read_to_string(theirs.join("sentinel")).ok().as_deref(), Some("not the test's"));
+    assert_eq!(fs::read_dir(&theirs).unwrap().count(), 1, "something was written beside the sentinel");
+    // Removed by the test that made them.
+    fs::remove_file(theirs.join("sentinel")).unwrap();
+    fs::remove_dir(&theirs).unwrap();
 }
 
-const POINTED_CHILD: &str = "SHIFU_TEST_DIRS_POINTED_CHILD";
-
-/// A child test process makes its server's guard in a folder of its own, and acts nowhere else (eighth independent
-/// review of #478): pointed at another server's folder, with a server name that differs from that server's only in
-/// case (which a filesystem that ignores case resolves to the same socket and locks), it leaves that server, its
-/// pane, its session, and the files and link beside its socket (named after it in other cases) as they were, whether
-/// it passes (its own guard ends its server) or is killed (its parent ends the server it reported). And the parent
-/// acts only on a report that names a guard's folder in the folder it expects, holding nothing but the reported
-/// server's own socket and locks: a report naming the other server's folder, a folder elsewhere or one others can
-/// open, or one that is a link or names no plain server, is refused and left alone.
+/// A guard ends and removes only what it can show is its own server's (ninth independent review of #478): in its
+/// folder, a link or a hard link named exactly as its server, leading to another server's socket, or a folder where
+/// its server's lock goes, holding a file, is someone else's. The guard then does nothing: dropping it fails the test,
+/// and the other server, the process in its pane, its session, and the folder and the file are left as they were.
 #[test]
-fn a_child_pointed_at_another_servers_folder_leaves_it_alone() {
-    use std::io::Write;
-    use std::os::unix::process::ExitStatusExt;
+fn a_tmux_server_guard_takes_down_nothing_it_cannot_show_is_its_own() {
     let tmux = shifu::tmux::find_tmux_bin();
     let pid = std::process::id();
-    let bystander = TmuxServer::new(tmux.clone(), format!("Work-{pid}"));
-    let home = TestDir::new("pointed");
+    let bystander = TmuxServer::new(tmux.clone(), format!("shifu-td-other-{pid}"));
+    let home = TestDir::new("not-its-own");
     let Some(pane) = start_server(&bystander, &home) else {
         eprintln!("tmux is not available; skipping");
         return;
     };
     let server = server_pid(&bystander);
-    let sockets = bystander.socket_path().parent().unwrap().to_path_buf();
-    let sentinels = [bystander.lock_path(), sockets.join(format!("WORK-{pid}.lock"))];
-    for sentinel in &sentinels {
-        fs::OpenOptions::new().write(true).create_new(true).open(sentinel).unwrap().write_all(b"not the child's").unwrap();
-    }
-    let link = sockets.join(format!("wOrK-{pid}.other"));
-    std::os::unix::fs::symlink(&sentinels[0], &link).unwrap();
-    // SAFETY: signal 0 only checks that the process exists.
-    let alive = |pid: i32| unsafe { libc::kill(pid, 0) == 0 };
     let untouched = |when: &str| {
-        assert!(alive(server) && alive(pane), "{when}: the server or the process in its pane was ended");
+        // SAFETY: signal 0 only checks that the process exists.
+        let alive = |pid: i32| unsafe { libc::kill(pid, 0) == 0 };
+        assert!(alive(server) && alive(pane), "{when}: the other server or the process in its pane was ended");
         let sessions = bystander.tmux().args(["list-sessions", "-F", "#{session_name}"]).output().unwrap();
         assert_eq!(String::from_utf8_lossy(&sessions.stdout).trim(), "keep", "{when}");
-        for sentinel in &sentinels {
-            assert_eq!(fs::read_to_string(sentinel).ok().as_deref(), Some("not the child's"), "{when}: {} was changed", sentinel.display());
-        }
-        assert_eq!(fs::read_link(&link).ok().as_ref(), Some(&sentinels[0]), "{when}: the link was changed or removed");
     };
-    let base = bystander.tmpdir().parent().unwrap().to_path_buf();
-    let name = format!("work-{pid}");
-    for end in ["pass", "kill"] {
-        let reports = TestDir::new("pointed-reports");
-        let mut child = Command::new(std::env::current_exe().unwrap());
-        let out = common::clean_env(&mut child, &home)
-            .args(["--exact", "child_reports_a_server_of_its_own", "--nocapture"])
-            .env("TMUX_TMPDIR", bystander.tmpdir())
-            .env("SHIFU_SOCKET", &name)
-            .env("SHIFU_HOME", reports.path())
-            .env(POINTED_CHILD, end)
-            .env(GUARD_BASE, &base)
-            .output()
-            .unwrap();
-        let report = format!("{}\n{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
-        let left: Vec<i32> = report.lines().find_map(|l| l.split("LEFT ").nth(1)).map(|l| l.split_whitespace().map(|p| p.parse().unwrap()).collect()).unwrap_or_default();
-        let folder = fs::read_to_string(reports.join(format!("tmux-server-{name}"))).map(PathBuf::from);
-        let refused = test_dir::end_reported(&tmux, &base, &reports);
-        untouched(&format!("{end}: {report}"));
-        assert!(refused.is_empty(), "{end}: {refused:?}");
-        if end == "kill" {
-            assert_eq!(out.status.signal(), Some(libc::SIGKILL), "{report}");
+    let what = ["a link named as its server", "a hard link named as its server", "a folder where its lock goes"];
+    for (n, what) in what.into_iter().enumerate() {
+        let guard = TmuxServer::new(tmux.clone(), format!("shifu-td-guard-{pid}-{n}"));
+        let (name, dir) = (guard.name().to_string(), guard.tmpdir().to_path_buf());
+        let sockets = guard.socket_path().parent().unwrap().to_path_buf();
+        fs::create_dir(&sockets).unwrap();
+        fs::set_permissions(&sockets, fs::Permissions::from_mode(0o700)).unwrap();
+        let planted = match n {
+            0 => {
+                let link = sockets.join(&name);
+                std::os::unix::fs::symlink(bystander.socket_path(), &link).unwrap();
+                link
+            }
+            1 => {
+                let link = sockets.join(&name);
+                fs::hard_link(bystander.socket_path(), &link).unwrap();
+                link
+            }
+            _ => {
+                let folder = sockets.join(format!("{name}.lock"));
+                fs::create_dir(&folder).unwrap();
+                fs::write(folder.join("sentinel"), "not the guard's").unwrap();
+                folder
+            }
+        };
+        let dropped = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(guard)));
+        assert!(dropped.is_err(), "{what}: the guard took it as its own");
+        untouched(what);
+        assert!(planted.symlink_metadata().is_ok(), "{what}: it was removed");
+        if planted.is_dir() {
+            assert_eq!(fs::read_to_string(planted.join("sentinel")).ok().as_deref(), Some("not the guard's"), "{what}");
+            fs::remove_file(planted.join("sentinel")).unwrap();
+            fs::remove_dir(&planted).unwrap();
         } else {
-            assert!(out.status.success() && report.contains("1 passed"), "{report}");
+            // The test's own link: removing it leaves what it leads to as it is.
+            fs::remove_file(&planted).unwrap();
         }
-        assert_eq!(left.len(), 2, "{end}: the child did not start its server: {report}");
-        assert!(left.iter().all(|pid| !running(*pid)), "{end}: the child's server or pane ran on: {report}");
-        let folder = folder.unwrap_or_else(|e| panic!("{end}: no report: {e}: {report}"));
-        assert_eq!(folder.parent(), Some(base.as_path()), "{end}: {report}");
-        assert!(!folder.exists(), "{end}: the child's folder {} was left: {report}", folder.display());
+        assert_eq!(test_dir::take_down(&tmux, &name, &dir), Ok(true), "{what}: the guard's emptied folder");
     }
-    // Reports the parent refuses, each left alone with what it names.
-    let reports = TestDir::new("pointed-refused");
-    let open = test_dir::TestDir::adopt(base.join(format!("shifu-t.open{pid}")));
-    fs::create_dir(&open).unwrap();
-    fs::set_permissions(&open, fs::Permissions::from_mode(0o755)).unwrap();
-    let elsewhere = home.join("shifu-t.elsewhere");
-    fs::create_dir(&elsewhere).unwrap();
-    fs::set_permissions(&elsewhere, fs::Permissions::from_mode(0o700)).unwrap();
-    let write = |file: &str, folder: &Path| fs::write(reports.join(file), folder.as_os_str().as_encoded_bytes()).unwrap();
-    // The bystander's own folder, under a name that differs from its server's only in case.
-    write(&format!("tmux-server-{name}"), bystander.tmpdir());
-    write("tmux-server-open", &open);
-    write("tmux-server-elsewhere", &elsewhere);
-    write("tmux-server-a b", bystander.tmpdir());
-    std::os::unix::fs::symlink(reports.join(format!("tmux-server-{name}")), reports.join("tmux-server-linked")).unwrap();
-    let refused = test_dir::end_reported(&tmux, &base, &reports);
-    assert_eq!(refused.len(), 5, "{refused:?}");
-    untouched(&format!("refused reports: {refused:?}"));
-    assert!(open.exists() && elsewhere.exists(), "a refused report's folder was removed");
-    drop(open);
+    untouched("after the test removed what it planted");
     let dir = bystander.tmpdir().to_path_buf();
     drop(bystander);
     assert!(!running(server) && !dir.exists(), "the test's own server was not ended");
+}
+
+/// Run as a child of `a_child_writes_only_in_a_home_issued_to_it` only: writes a file in its home once its parent is
+/// shown to have issued it ([`test_dir::issued`]), and refuses otherwise.
+#[test]
+fn child_writes_in_its_issued_home() {
+    if std::env::var_os(ISSUED_CHILD).is_none() {
+        return;
+    }
+    // SAFETY: getppid cannot fail.
+    let (_, home) = test_dir::issued(unsafe { libc::getppid() }).unwrap_or_else(|why| panic!("refusing to run: {why}"));
+    fs::OpenOptions::new().write(true).create_new(true).open(home.join("written")).unwrap();
+}
+
+const ISSUED_CHILD: &str = "SHIFU_TEST_DIRS_ISSUED_CHILD";
+
+/// A child test process writes only in a home its parent issued it, named by its real path (ninth independent review
+/// of #478): a home with no note from its parent, and an issued home reached through a link (here a link to the
+/// folder it is in), are both refused before anything is written there, and the file in each is left as it was. An
+/// issued home, named by its real path, is written in.
+#[test]
+fn a_child_writes_only_in_a_home_issued_to_it() {
+    let pid = std::process::id();
+    let server = TmuxServer::new(shifu::tmux::find_tmux_bin(), format!("shifu-td-issued-{pid}"));
+    let real_root = test_dir::root().canonicalize().unwrap();
+    let user = TestDir::new("issued-user");
+    let run = |home: &Path| {
+        let mut child = Command::new(std::env::current_exe().unwrap());
+        common::clean_env(&mut child, &user);
+        let out = server
+            .env(&mut child)
+            .args(["--exact", "child_writes_in_its_issued_home", "--nocapture"])
+            .env(ISSUED_CHILD, "1")
+            .env("SHIFU_HOME", home)
+            .env("SHIFU_SOCKET", server.name())
+            .output()
+            .unwrap();
+        (out.status.success(), format!("{}\n{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr)))
+    };
+    let issued = test_dir::issue(&format!("issued-{pid}"), &server).unwrap();
+    let (passed, report) = run(issued.path());
+    assert!(passed && issued.join("written").exists(), "an issued home was not written in: {report}");
+
+    let unissued = TestDir::create(real_root.join(format!("unissued-{pid}"))).unwrap();
+    let linked = test_dir::issue(&format!("linked-{pid}"), &server).unwrap();
+    let link = real_root.join(format!("link-{pid}"));
+    std::os::unix::fs::symlink(&real_root, &link).unwrap();
+    let through_link = link.join(format!("linked-{pid}"));
+    for (what, home, folder) in [("a home with no note", unissued.path().to_path_buf(), unissued.path()), ("a home through a link", through_link, linked.path())] {
+        fs::write(folder.join("sentinel"), "not the child's").unwrap();
+        let listed = || {
+            let mut names: Vec<_> = fs::read_dir(folder).unwrap().map(|e| e.unwrap().file_name()).collect();
+            names.sort();
+            names
+        };
+        let before = listed();
+        let (passed, report) = run(&home);
+        let after = listed();
+        assert!(!passed && report.contains("refusing"), "{what}: {report}");
+        assert_eq!(fs::read_to_string(folder.join("sentinel")).ok().as_deref(), Some("not the child's"), "{what}");
+        assert_eq!(after, before, "{what}: something was written: {report}");
+    }
+    fs::remove_file(&link).unwrap();
 }
 
 /// The processes in a tmux server's panes end with its guard, with everything they started, even when they ignore

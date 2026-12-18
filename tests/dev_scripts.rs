@@ -7,7 +7,7 @@ mod common;
 
 use std::ffi::OsStr;
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::{MetadataExt, PermissionsExt};
+use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::process::Command;
 
@@ -199,8 +199,7 @@ fn the_wrapper_stops_no_tmux_server_outside_its_own_folder() {
     // In /tmp for a short socket path, and removed when the test ends, passed or not.
     let nonce = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
     let outer = std::path::PathBuf::from(format!("/tmp/shifu-outer-{}-{nonce}", std::process::id()));
-    std::fs::create_dir(&outer).expect("a fresh folder");
-    let outer = common::test_dir::TestDir::adopt(outer);
+    let outer = common::test_dir::TestDir::create(outer).expect("a fresh folder");
     let socket = outer.join("s");
     struct Stop<'a>(&'a Path, &'a Path);
     impl Drop for Stop<'_> {
@@ -271,7 +270,7 @@ fn child_leaves_a_guarded_server_and_is_killed() {
     let out = server.tmux().args(["-f", "/dev/null", "new-session", "-d", "-P", "-F", "#{pane_pid}", "-s", "keep", "sleep 600"]).output().unwrap();
     let pane = String::from_utf8_lossy(&out.stdout).trim().to_string();
     let pid = String::from_utf8_lossy(&server.tmux().args(["display-message", "-p", "#{pid}"]).output().unwrap().stdout).trim().to_string();
-    println!("{pid} {pane} {}", server.tmpdir().display());
+    println!("{pid} {pane} {} {}", server.name(), server.tmpdir().display());
     // SAFETY: ends this process, as a test run killed outright ends; its guard never runs.
     unsafe { libc::kill(std::process::id() as i32, libc::SIGKILL) };
 }
@@ -289,7 +288,7 @@ fn a_server_a_killed_test_left_is_stopped_by_the_wrapper() {
     // The child's temporary files go in the wrapper's own folder, which the wrapper removes.
     let script = r#""$1" --exact child_leaves_a_guarded_server_and_is_killed --nocapture --test-threads 1 > "$HOME/out" 2>&1
 (cd "$TMUX_TMPDIR" && pwd -P)
-grep -oE '[0-9]+ [0-9]+ /[^ ]+$' "$HOME/out" || cat "$HOME/out" >&2"#;
+grep -oE '[0-9]+ [0-9]+ killed-[0-9]+ /[^ ]+$' "$HOME/out" || cat "$HOME/out" >&2"#;
     let out = wrapper()
         .env("PATH", wrapper_path(&tmux))
         .env(KILLED_CHILD, "1")
@@ -302,10 +301,10 @@ grep -oE '[0-9]+ [0-9]+ /[^ ]+$' "$HOME/out" || cat "$HOME/out" >&2"#;
     let mut lines = stdout.lines();
     // By its real path, as the guard names its own folder.
     let wrapper_folder = lines.next().map(|l| std::path::PathBuf::from(l.trim()));
-    let left: Vec<&str> = lines.next().map(|l| l.splitn(3, ' ').collect()).unwrap_or_default();
-    assert_eq!(left.len(), 3, "the child did not start its server: {report}");
+    let left: Vec<&str> = lines.next().map(|l| l.splitn(4, ' ').collect()).unwrap_or_default();
+    assert_eq!(left.len(), 4, "the child did not start its server: {report}");
     let pids: Vec<i32> = left[..2].iter().map(|p| p.parse().expect("a pid")).collect();
-    let folder = Path::new(left[2]);
+    let (name, folder) = (left[2], Path::new(left[3]));
     // Every process left running is ended here before the test fails, and a folder left behind is removed: they are
     // the child's, started through the wrapper a moment ago.
     let running: Vec<i32> = pids
@@ -323,17 +322,13 @@ grep -oE '[0-9]+ [0-9]+ /[^ ]+$' "$HOME/out" || cat "$HOME/out" >&2"#;
         })
         .collect();
     let wrapper_folder = wrapper_folder.expect("the wrapper's folder");
-    // Removed only when it is what the child said it made: a guard's folder (`shifu-t.*`) directly in the wrapper's,
-    // a real folder of this user's, not a link.
     let folder_left = folder.symlink_metadata().is_ok();
-    // SAFETY: getuid cannot fail.
-    let own = folder.symlink_metadata().is_ok_and(|m| m.file_type().is_dir() && m.uid() == unsafe { libc::getuid() });
-    let placed = folder.parent() == Some(wrapper_folder.as_path()) && folder.file_name().is_some_and(|n| n.to_string_lossy().starts_with("shifu-t."));
-    if folder_left && own && placed {
-        let _ = common::test_dir::remove_tree(folder);
-    }
+    let placed = folder.parent() == Some(wrapper_folder.as_path());
+    // A folder left behind is taken down as its guard would have, only when it is a guard's folder holding nothing but
+    // that server's own socket and locks (`take_down` checks them, and refuses anything else).
+    let taken_down = folder_left.then(|| common::test_dir::take_down(&tmux, name, folder));
     assert!(running.is_empty(), "the killed test's server or pane ran on: {running:?}: {report}");
-    assert!(!folder_left, "the guard's folder {} was left behind: {report}", folder.display());
+    assert!(!folder_left, "the guard's folder {} was left behind ({taken_down:?}): {report}", folder.display());
     assert!(placed, "the guard's folder was not made in the wrapper's: {report}");
 }
 
