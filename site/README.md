@@ -131,7 +131,7 @@ cd site && python3 -m http.server 62200 --bind 127.0.0.1
 
 现在的部署（2026-11-25）：https://shifu.yutailin.com ，DNS 在 Vercel（`vercel dns`，A 记录指向 shifu-relay 136.109.124.132），文件在那台机器的 `/opt/shifu-site/current`（`releases/<提交>` 的链接），由已有的 Caddy 直接当静态文件发出。`tools/build.py` 里的 `SITE_URL` 让 canonical、hreflang、`og:url`、`og:image` 都是绝对地址。
 
-新版本发布时只改 `tools/build.py` 顶部的 `RELEASE`，重新生成，再把 `site/` 传到新的 `releases/<提交>` 并切换 `current`。
+新版本发布时只改 `tools/build.py` 顶部的 `RELEASE`，重新生成，再把 `site/` 传到新的 `releases/<提交>` 并切换 `current`。那台机器的 22 端口自 2026-11-23 起不对外开放，上传和登录都走 IAP（`gcloud compute scp <文件> shifu-relay:<路径> --tunnel-through-iap`，`gcloud compute ssh shifu-relay --tunnel-through-iap`）；打包时排除 macOS 的 `._*` 文件（`COPYFILE_DISABLE=1 tar --no-xattrs --exclude '._*'`）。
 
 ## 还没做的
 
