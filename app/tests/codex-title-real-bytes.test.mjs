@@ -654,8 +654,9 @@ for (const [catchUp, streams] of [[650, false], [8500, true]]) {
     await page.waitForTimeout(Math.max(0, 100 - since()));
     await click();
     // Past the short wait, Codex has not been handed the click, and Shifu's menu says why nothing opened yet.
-    await waiting.waitFor();
+    await page.waitForTimeout(450);
     expect(await reports()).toEqual([]);
+    await waiting.waitFor();
     if (streams) {
       // More of the reply arrives below the title, and the screen moves up under it.
       await page.waitForTimeout(1000);
