@@ -221,14 +221,16 @@ fn run_in_private_tmux(test: &str, env: &[(&str, &OsStr)], then: impl FnOnce(&Pa
     // The child's own `Ending` stops it; this one, and the groups the child wrote down, do what a child that could
     // not is left with (killed, say).
     let socket_server = TmuxServer::new(shifu::tmux::find_tmux_bin(), socket.clone());
-    let output = Command::new(std::env::current_exe().unwrap())
+    // Nothing inherited reaches the child, its tmux server or the panes: only the settings given here.
+    let user = dir.join("user");
+    fs::create_dir(&user).unwrap();
+    let mut child = Command::new(std::env::current_exe().unwrap());
+    let output = common::clean_env(&mut child, &user)
         .args(["--exact", test, "--nocapture"])
         .env("SHIFU_MEMORY_TEST_CHILD", "1")
         .env("SHIFU_HOME", &dir)
         .env("SHIFU_SOCKET", &socket)
         .envs(env.iter().copied())
-        .env_remove("TMUX")
-        .env_remove("TMUX_PANE")
         .output()
         .unwrap();
     then(&dir);
@@ -332,21 +334,25 @@ fn no_process_a_test_starts_outlives_it() {
 fn a_child_started_by_hand_leaves_the_server_it_was_given_alone() {
     let socket = format!("shifu-memory-bystander-{}", std::process::id());
     let bystander = TmuxServer::new(shifu::tmux::find_tmux_bin(), socket.clone());
-    let pane_pid: i32 = tmux(&socket, &["-f", "/dev/null", "new-session", "-d", "-P", "-F", "#{pane_pid}", "-s", "keep", "sleep 600"]).parse().unwrap();
-    let server_pid: i32 = tmux(&socket, &["display-message", "-p", "#{pid}"]).parse().unwrap();
     let home = common::test_dir::TestDir::new("memory-by-hand");
+    let mut start = Command::new(shifu::tmux::find_tmux_bin());
+    let started = common::clean_env(&mut start, home.path())
+        .args(["-L", &socket, "-f", "/dev/null", "new-session", "-d", "-P", "-F", "#{pane_pid}", "-s", "keep", "sleep 600"])
+        .output()
+        .unwrap();
+    let pane_pid: i32 = String::from_utf8_lossy(&started.stdout).trim().parse().unwrap();
+    let server_pid: i32 = tmux(&socket, &["display-message", "-p", "#{pid}"]).parse().unwrap();
     // A file of someone else's where the child would write its own.
     let sentinel = home.join(RECORDED);
     fs::write(&sentinel, "not the test's").unwrap();
     for test in ["child_starts_agents_a_hangup_does_not_end", "conversations_are_measured_and_idle_ones_close_resumably"] {
-        let out = Command::new(std::env::current_exe().unwrap())
+        let mut child = Command::new(std::env::current_exe().unwrap());
+        let out = common::clean_env(&mut child, home.path())
             .args(["--exact", test, "--nocapture"])
             .env("SHIFU_MEMORY_TEST_CHILD", "1")
             .env("SHIFU_SOCKET", &socket)
             .env("SHIFU_HOME", home.path())
             .env("SHIFU_MEMORY_END", "panic")
-            .env_remove("TMUX")
-            .env_remove("TMUX_PANE")
             .output()
             .unwrap();
         let report = format!("{}\n{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
@@ -359,26 +365,35 @@ fn a_child_started_by_hand_leaves_the_server_it_was_given_alone() {
     drop(bystander);
 }
 
-/// The child test run directly, as anyone may run one test (review of #478), with a path in its environment that names
-/// a file already there (`SHIFU_MEMORY_PIDS`, which it once wrote to): it writes nothing outside the folders the test
-/// makes itself, and the file is left as it was.
+/// A test run with paths to someone else's files in its environment (reviews of #478): the variables that name a file
+/// for the tests or their fake agents to write, as one person's shell may hold them. Run directly, as anyone may run
+/// one test, and through a parent that starts a child, its tmux server and real fake agents in panes, it writes to
+/// none of them: each file is left as it was, and nothing is written beside it.
 #[test]
-fn a_child_test_run_directly_leaves_a_file_named_in_its_environment_alone() {
-    let dir = common::test_dir::TestDir::new("memory-sentinel");
-    let sentinel = dir.join("sentinel");
-    fs::write(&sentinel, "not the test's").unwrap();
-    let out = Command::new(std::env::current_exe().unwrap())
-        .args(["--exact", "child_starts_agents_a_hangup_does_not_end", "--nocapture"])
-        .env("SHIFU_MEMORY_PIDS", &sentinel)
-        .env("SHIFU_MEMORY_END", "pass")
-        .env_remove("SHIFU_MEMORY_TEST_CHILD")
-        .env_remove("TMUX")
-        .env_remove("TMUX_PANE")
-        .output()
-        .unwrap();
-    let report = format!("{}\n{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
-    assert!(out.status.success(), "{report}");
-    assert_eq!(fs::read_to_string(&sentinel).unwrap(), "not the test's", "{report}");
+fn a_test_run_with_paths_in_its_environment_writes_to_none_of_them() {
+    let dir = common::test_dir::TestDir::new("memory-sentinels");
+    let user = dir.join("user");
+    fs::create_dir(&user).unwrap();
+    let names = ["SHIFU_MEMORY_PIDS", "SHIFU_TEST_JOB", "SHIFU_TEST_HELPER_JOB", "SHIFU_TEST_SLEEPER_READY", "SHIFU_TEST_LISTENER_READY"];
+    let sentinels: Vec<std::path::PathBuf> = names.iter().map(|name| dir.join(name)).collect();
+    for sentinel in &sentinels {
+        fs::write(sentinel, "not the test's").unwrap();
+    }
+    for test in ["child_starts_agents_a_hangup_does_not_end", "conversations_are_measured_and_idle_ones_close_resumably"] {
+        let mut run = Command::new(std::env::current_exe().unwrap());
+        common::clean_env(&mut run, &user).args(["--exact", test, "--nocapture"]).env("SHIFU_MEMORY_END", "pass");
+        for (name, sentinel) in names.iter().zip(&sentinels) {
+            run.env(name, sentinel);
+        }
+        let out = run.output().unwrap();
+        let report = format!("{}\n{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+        for sentinel in &sentinels {
+            assert_eq!(fs::read_to_string(sentinel).unwrap(), "not the test's", "{test} wrote to {}: {report}", sentinel.display());
+        }
+        let beside: Vec<_> = fs::read_dir(&dir).unwrap().flatten().map(|e| e.file_name()).filter(|n| n.to_string_lossy().ends_with(".done")).collect();
+        assert!(beside.is_empty(), "{test} wrote {beside:?}: {report}");
+        assert!(out.status.success(), "{test}: {report}");
+    }
 }
 
 /// Whether the process runs, waiting up to two seconds for it to end (and to be reaped: a zombie still has its pid).

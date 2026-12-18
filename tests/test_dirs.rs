@@ -244,10 +244,11 @@ fn a_tmux_server_ends_the_processes_in_its_panes() {
     let script = dir.join("stubborn");
     common::write_script(&script, "#!/bin/sh\ntrap '' HUP\n/bin/sleep 600 &\necho $$ $! > \"$1.new\" && mv \"$1.new\" \"$1\"\nwait\n");
     let pids = dir.join("pids");
-    let started = Command::new(&tmux)
+    // Its panes get only what the test gives them.
+    let mut start = Command::new(&tmux);
+    let started = common::clean_env(&mut start, &dir)
         .args(["-L", &name, "-f", "/dev/null", "new-session", "-d", "-s", "keep"])
         .arg(format!("{} {}", shifu::launch::sh_quote(&script.to_string_lossy()), shifu::launch::sh_quote(&pids.to_string_lossy())))
-        .env_remove("TMUX")
         .output();
     if !started.is_ok_and(|o| o.status.success()) {
         eprintln!("tmux is not available; skipping");
@@ -282,10 +283,16 @@ fn recorded_process_groups_end_with_their_guard() {
     for refused in [-1, 0, 1] {
         assert!(std::panic::catch_unwind(|| ProcessGroups::new().add(refused)).is_err(), "{refused} was taken");
     }
+    let dir = TestDir::new("process-groups");
+    let clean = |program: &str| {
+        let mut command = Command::new(program);
+        common::clean_env(&mut command, &dir);
+        command
+    };
     let guard = ProcessGroups::new();
     // A leader that starts a child ignoring SIGHUP, says its id, and ends once its input closes: the child runs on in
     // its group.
-    let mut leader = Command::new("/bin/sh")
+    let mut leader = clean("/bin/sh")
         .args(["-c", "trap '' HUP; /bin/sleep 600 >/dev/null 2>&1 & echo $!; read _"])
         .process_group(0)
         .stdin(Stdio::piped())
@@ -299,10 +306,10 @@ fn recorded_process_groups_end_with_their_guard() {
     leader.wait().unwrap();
     let orphan: i32 = line.trim().parse().unwrap();
     // A leader that runs on, recorded from the line written for it.
-    let mut leading = Command::new("/bin/sleep").arg("600").process_group(0).spawn().unwrap();
+    let mut leading = clean("/bin/sleep").arg("600").process_group(0).spawn().unwrap();
     guard.add_lines(&format!("{}\n", Group::led_by(leading.id() as i32)));
     // One whose id the guard holds with another start time, as if the id had been given to it since.
-    let mut other = Command::new("/bin/sleep").arg("600").process_group(0).spawn().unwrap();
+    let mut other = clean("/bin/sleep").arg("600").process_group(0).spawn().unwrap();
     guard.add_lines(&format!("{} 1\n", other.id()));
     drop(guard);
     let reaped = (0..100).any(|_| leading.try_wait().unwrap().is_some() || {
