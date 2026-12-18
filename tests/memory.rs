@@ -113,8 +113,11 @@ fn conversation_env(socket: &str, home: &Path, name: &str, status: Status, sessi
     let created = tmux(socket, &args);
     let mut words = created.split(' ');
     let (window, pane, pid) = (words.next().unwrap(), words.next().unwrap(), words.next().unwrap().parse().unwrap());
-    // It leads the pane's process group, which what it starts stays in.
-    PANES.add(pid);
+    // It leads the pane's process group, which what it starts stays in. Written down too, for the parent to end
+    // should this child be killed before its `Ending` can.
+    let group = PANES.add(pid);
+    let mut groups = fs::OpenOptions::new().create(true).append(true).open(home.join(PANE_GROUPS)).unwrap();
+    std::io::Write::write_all(&mut groups, format!("{group}\n").as_bytes()).unwrap();
     wait_for(&format!("the sleeper in {name} did not start"), || ready.exists());
     let record = Agent {
         name: name.into(), kind: Kind::Claude, command: "claude".into(), cwd: home.to_string_lossy().into(), created_at: 1,
@@ -143,6 +146,9 @@ fn alive(pid: i32) -> bool {
 /// The process group of every pane `conversation_env` started in this child, ended by its `Ending`. Statics are never
 /// dropped; each child runs one test, so the list is that test's alone.
 static PANES: ProcessGroups = ProcessGroups::new();
+
+/// The same groups, one a line in the child's home, where its parent finds them if the child was killed.
+const PANE_GROUPS: &str = "pane-groups";
 
 /// Held by a test running in its child: when the test ends, passed or panicked, the panes it started end with all
 /// they started (even ones whose own process has ended, which no pane names any more), then the processes still in
@@ -177,7 +183,8 @@ fn run_in_private_tmux(test: &str, env: &[(&str, &OsStr)]) -> std::process::Outp
     fs::create_dir_all(&dir).unwrap();
     // One socket per child, though tests run side by side.
     let socket = format!("shifu-memory-test-{}-{}", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed));
-    // The child's own `Ending` stops it; this one does what a child that could not is left with (killed, say).
+    // The child's own `Ending` stops it; this one, and the groups the child wrote down, do what a child that could
+    // not is left with (killed, say).
     let socket_server = TmuxServer::new(shifu::tmux::find_tmux_bin(), socket.clone());
     let output = Command::new(std::env::current_exe().unwrap())
         .args(["--exact", test, "--nocapture"])
@@ -189,6 +196,9 @@ fn run_in_private_tmux(test: &str, env: &[(&str, &OsStr)]) -> std::process::Outp
         .env_remove("TMUX_PANE")
         .output()
         .unwrap();
+    let left = ProcessGroups::new();
+    left.add_lines(&fs::read_to_string(dir.join(PANE_GROUPS)).unwrap_or_default());
+    drop(left);
     drop(socket_server);
     fs::remove_dir_all(&dir).unwrap();
     output
@@ -196,7 +206,7 @@ fn run_in_private_tmux(test: &str, env: &[(&str, &OsStr)]) -> std::process::Outp
 
 /// Run as a child of `no_process_a_test_starts_outlives_it` only: starts conversations the way the tests above do,
 /// ones whose processes a hangup does not end, writes the ids of all their processes to the file named, and then
-/// passes or panics, as `SHIFU_MEMORY_PANIC` says.
+/// passes, panics, or is killed, as `SHIFU_MEMORY_END` says.
 #[test]
 fn child_starts_agents_a_hangup_does_not_end() {
     let Some(file) = std::env::var_os("SHIFU_MEMORY_PIDS") else { return };
@@ -219,7 +229,7 @@ fn child_starts_agents_a_hangup_does_not_end() {
     let pane = moved.pane_id.unwrap();
     let ready = home.join("ready-replacement");
     let ready_env = format!("SHIFU_TEST_SLEEPER_READY={}", ready.display());
-    let sleeper = format!("'{}' --exact sleeper --nocapture", std::env::current_exe().unwrap().display());
+    let sleeper = format!("{} --exact sleeper --nocapture", shifu::launch::sh_quote(&std::env::current_exe().unwrap().to_string_lossy()));
     tmux(&socket, &["respawn-pane", "-k", "-t", &pane, "-e", "SHIFU_ID=claude-moved", "-e", "SHIFU_TEST_SLEEPER=1", "-e", "SHIFU_TEST_IGNORE_HUP=1",
         "-e", "SHIFU_TEST_ALONE=1", "-e", &ready_env, &sleeper]);
     wait_for("the replacement did not start", || ready.exists());
@@ -228,28 +238,29 @@ fn child_starts_agents_a_hangup_does_not_end() {
     pids.sort();
     pids.dedup();
     fs::write(&file, pids.iter().map(|p| p.to_string()).collect::<Vec<_>>().join(" ")).unwrap();
-    if std::env::var_os("SHIFU_MEMORY_PANIC").is_some() {
-        panic!("this child fails on purpose");
+    match std::env::var("SHIFU_MEMORY_END").as_deref() {
+        Ok("panic") => panic!("this child fails on purpose"),
+        // As an interrupted run is: no guard runs.
+        // SAFETY: ends this process, a child of the test run for this.
+        Ok("kill") => unsafe { libc::kill(libc::getpid(), libc::SIGKILL); },
+        _ => {}
     }
 }
 
-/// No process a test starts outlives it, whether it passed or panicked (#477): not an agent that ignores SIGHUP,
-/// the signal its tmux server's end sends; not what that agent started, which ignores it too; not the children of
-/// one whose own process was ended alone; not those of one whose pane was given another process; and not that new
+/// No process a test starts outlives it, whether it passed, panicked or was killed (#477): not an agent that ignores
+/// SIGHUP, the signal its tmux server's end sends; not what that agent started, which ignores it too; not the children
+/// of one whose own process was ended alone; not those of one whose pane was given another process; and not that new
 /// process either, started in a pane of the test's server by something else than `conversation_env` (as a Restart
 /// starts one).
 #[test]
 fn no_process_a_test_starts_outlives_it() {
-    for panic in [false, true] {
+    for end in ["pass", "panic", "kill"] {
         let dir = common::test_dir::TestDir::new("memory-pids");
         let file = dir.join("pids");
-        let mut env = vec![("SHIFU_MEMORY_PIDS", file.as_os_str())];
-        if panic {
-            env.push(("SHIFU_MEMORY_PANIC", OsStr::new("1")));
-        }
+        let env = [("SHIFU_MEMORY_PIDS", file.as_os_str()), ("SHIFU_MEMORY_END", OsStr::new(end))];
         let out = run_in_private_tmux("child_starts_agents_a_hangup_does_not_end", &env);
         let report = format!("{}\n{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
-        assert_eq!(out.status.success(), !panic, "{report}");
+        assert_eq!(out.status.success(), end == "pass", "{end}: {report}");
         let pids: Vec<i32> = fs::read_to_string(&file).unwrap_or_else(|e| panic!("{e}: {report}")).split_whitespace().map(|p| p.parse().unwrap()).collect();
         // The three agents with their children, and the other processes in the server's panes (the first pane's,
         // and the one the moved agent's pane was given).
@@ -260,7 +271,7 @@ fn no_process_a_test_starts_outlives_it() {
             // SAFETY: a pid this test started.
             unsafe { libc::kill(*pid, libc::SIGKILL) };
         }
-        assert!(left.is_empty(), "panicked: {panic}: still running after the test: {left:?}");
+        assert!(left.is_empty(), "{end}: still running after the test: {left:?}");
     }
 }
 

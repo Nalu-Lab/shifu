@@ -311,26 +311,37 @@ impl Drop for TmuxServer {
 /// Process groups a test started, each ended when the guard is dropped, as the test ends, passed or panicked: every
 /// process still in one is sent SIGKILL. The process tmux starts in a pane leads a group of its own, and what it
 /// starts stays in that group: a child that ignores SIGHUP, as children of a process that ignores it do, outlives a
-/// hangup, its parent's end and its tmux server's (#477). Only the groups recorded here are signalled, by their id.
+/// hangup, its parent's end and its tmux server's (#477). Only the groups recorded here are signalled, by their id,
+/// and not one whose id has since been given to another process ([`Group`]).
 #[derive(Debug, Default)]
-pub struct ProcessGroups(Mutex<Vec<i32>>);
+pub struct ProcessGroups(Mutex<Vec<Group>>);
 
 impl ProcessGroups {
     pub const fn new() -> ProcessGroups {
         ProcessGroups(Mutex::new(Vec::new()))
     }
 
-    /// Records the group `pgid`, led by a process the test started: a tmux pane's process (its `#{pane_pid}`), or a
-    /// child started with `process_group(0)`.
-    pub fn add(&self, pgid: i32) {
-        // Signalled as -pgid: 1 or less would be every process, or the test's own group.
-        assert!(pgid > 1, "{pgid} is not a process group a test started");
-        self.0.lock().unwrap_or_else(|e| e.into_inner()).push(pgid);
+    /// Records the group led by `pid` ([`Group::led_by`]), and returns it: a test whose process may be killed before
+    /// its guard can run writes it where its parent reads it back ([`ProcessGroups::add_lines`]).
+    pub fn add(&self, pid: i32) -> Group {
+        let group = Group::led_by(pid);
+        self.push(group);
+        group
+    }
+
+    /// Records the groups written one a line (each a [`Group`] as it prints), by a process that may have been killed
+    /// before it could end them; a line that is not one is skipped.
+    pub fn add_lines(&self, text: &str) {
+        text.lines().filter_map(|line| line.parse().ok()).for_each(|group| self.push(group));
+    }
+
+    fn push(&self, group: Group) {
+        self.0.lock().unwrap_or_else(|e| e.into_inner()).push(group);
     }
 
     /// Ends every group recorded so far, and forgets them.
     pub fn end_all(&self) {
-        std::mem::take(&mut *self.0.lock().unwrap_or_else(|e| e.into_inner())).into_iter().for_each(end_group);
+        std::mem::take(&mut *self.0.lock().unwrap_or_else(|e| e.into_inner())).into_iter().for_each(Group::end);
     }
 }
 
@@ -338,6 +349,75 @@ impl Drop for ProcessGroups {
     fn drop(&mut self) {
         self.end_all();
     }
+}
+
+/// A process group a test started, as it was when recorded: its id, which is its leader's process id, and when that
+/// leader started (none if it had already ended), so that an id given since to another process is told apart.
+/// Prints as `<id> <start>` (`-` for none).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Group {
+    id: i32,
+    started: Option<u64>,
+}
+
+impl Group {
+    /// The group led by `pid`, a process the test started that leads its own group: a tmux pane's process (its
+    /// `#{pane_pid}`), or a child started with `process_group(0)`.
+    pub fn led_by(pid: i32) -> Group {
+        // Signalled as -id: 1 or less would be every process, or the caller's own group.
+        assert!(pid > 1, "{pid} is not a process group a test started");
+        Group { id: pid, started: started(pid) }
+    }
+
+    /// Sends SIGKILL to every process in the group, unless a process started at another time holds its id now: the
+    /// id was given out again, and that process and its group are not the test's. While a process group lives, its
+    /// id is not given to a new process; so with the leader gone, what is left in the group (children that outlived
+    /// it) is the test's own.
+    fn end(self) {
+        let now = started(self.id);
+        if now.is_none() || now == self.started {
+            end_group(self.id);
+        }
+    }
+}
+
+impl std::fmt::Display for Group {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self.started {
+            Some(started) => write!(f, "{} {started}", self.id),
+            None => write!(f, "{} -", self.id),
+        }
+    }
+}
+
+impl std::str::FromStr for Group {
+    type Err = ();
+
+    fn from_str(line: &str) -> Result<Group, ()> {
+        let (id, started) = line.trim().split_once(' ').ok_or(())?;
+        let id: i32 = id.parse().map_err(|_| ())?;
+        let started = if started == "-" { None } else { Some(started.parse().map_err(|_| ())?) };
+        (id > 1).then_some(Group { id, started }).ok_or(())
+    }
+}
+
+/// When the process `pid` started, as the system keeps it (in microseconds on macOS, clock ticks since boot on
+/// Linux); none once it is gone.
+#[cfg(target_os = "macos")]
+fn started(pid: i32) -> Option<u64> {
+    // SAFETY: an all-zero proc_bsdinfo is a valid value of this plain C struct.
+    let mut info: libc::proc_bsdinfo = unsafe { std::mem::zeroed() };
+    let size = std::mem::size_of::<libc::proc_bsdinfo>() as libc::c_int;
+    // SAFETY: `info` is a proc_bsdinfo of `size` bytes, what PROC_PIDTBSDINFO fills.
+    let n = unsafe { libc::proc_pidinfo(pid, libc::PROC_PIDTBSDINFO, 0, &mut info as *mut _ as *mut libc::c_void, size) };
+    (n == size).then(|| info.pbi_start_tvsec * 1_000_000 + info.pbi_start_tvusec)
+}
+
+/// From `/proc/<pid>/stat`, field 22.
+#[cfg(not(target_os = "macos"))]
+fn started(pid: i32) -> Option<u64> {
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    stat.rsplit_once(')')?.1.split_whitespace().nth(19)?.parse().ok()
 }
 
 /// Sends SIGKILL to every process in the group `pgid`; a group already gone is no error.

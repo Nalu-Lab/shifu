@@ -2,7 +2,7 @@
 //! piled up in the Mac's temporary folder, and thousands of tmux sockets in `/tmp/tmux-<uid>`.
 mod common;
 
-use common::test_dir::{self, ProcessGroups, TestDir, TmuxServer};
+use common::test_dir::{self, Group, ProcessGroups, TestDir, TmuxServer};
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
@@ -246,7 +246,7 @@ fn a_tmux_server_ends_the_processes_in_its_panes() {
     let pids = dir.join("pids");
     let started = Command::new(&tmux)
         .args(["-L", &name, "-f", "/dev/null", "new-session", "-d", "-s", "keep"])
-        .arg(format!("'{}' '{}'", script.display(), pids.display()))
+        .arg(format!("{} {}", shifu::launch::sh_quote(&script.to_string_lossy()), shifu::launch::sh_quote(&pids.to_string_lossy())))
         .env_remove("TMUX")
         .output();
     if !started.is_ok_and(|o| o.status.success()) {
@@ -271,31 +271,39 @@ fn a_tmux_server_ends_the_processes_in_its_panes() {
 }
 
 /// The groups recorded in a `ProcessGroups` end when it is dropped: every process in them, one that ignores SIGHUP
-/// and one whose group leader has already ended included. A group it was not given is left alone, and it refuses an
-/// id that would signal every process or the test's own group.
+/// and one whose group leader has already ended included, and a group read back from the line written for it, as a
+/// parent reads its child's. A group whose id a process started at another time holds now (the id was given out
+/// again) is left alone, and an id that would signal every process or the test's own group is refused.
 #[test]
 fn recorded_process_groups_end_with_their_guard() {
+    use std::io::BufRead;
     use std::os::unix::process::CommandExt;
     use std::process::Stdio;
+    for refused in [-1, 0, 1] {
+        assert!(std::panic::catch_unwind(|| ProcessGroups::new().add(refused)).is_err(), "{refused} was taken");
+    }
     let guard = ProcessGroups::new();
-    // A leader that starts a child ignoring SIGHUP, says its id, and ends: the child runs on in its group.
+    // A leader that starts a child ignoring SIGHUP, says its id, and ends once its input closes: the child runs on in
+    // its group.
     let mut leader = Command::new("/bin/sh")
-        .args(["-c", "trap '' HUP; /bin/sleep 600 >/dev/null 2>&1 & echo $!"])
+        .args(["-c", "trap '' HUP; /bin/sleep 600 >/dev/null 2>&1 & echo $!; read _"])
         .process_group(0)
+        .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .spawn()
         .unwrap();
     guard.add(leader.id() as i32);
-    let out = std::io::read_to_string(leader.stdout.take().unwrap()).unwrap();
+    let mut line = String::new();
+    std::io::BufReader::new(leader.stdout.take().unwrap()).read_line(&mut line).unwrap();
+    drop(leader.stdin.take());
     leader.wait().unwrap();
-    let orphan: i32 = out.trim().parse().unwrap();
-    // A leader that runs on.
+    let orphan: i32 = line.trim().parse().unwrap();
+    // A leader that runs on, recorded from the line written for it.
     let mut leading = Command::new("/bin/sleep").arg("600").process_group(0).spawn().unwrap();
-    guard.add(leading.id() as i32);
+    guard.add_lines(&format!("{}\n", Group::led_by(leading.id() as i32)));
+    // One whose id the guard holds with another start time, as if the id had been given to it since.
     let mut other = Command::new("/bin/sleep").arg("600").process_group(0).spawn().unwrap();
-    for refused in [-1, 0, 1] {
-        assert!(std::panic::catch_unwind(|| ProcessGroups::new().add(refused)).is_err(), "{refused} was taken");
-    }
+    guard.add_lines(&format!("{} 1\n", other.id()));
     drop(guard);
     let reaped = (0..100).any(|_| leading.try_wait().unwrap().is_some() || {
         std::thread::sleep(Duration::from_millis(20));
@@ -311,7 +319,7 @@ fn recorded_process_groups_end_with_their_guard() {
     }
     assert!(reaped, "the group's leader still runs");
     assert!(!orphan_left, "the child of an ended leader still runs");
-    assert!(other_left, "a group the guard was not given was ended");
+    assert!(other_left, "a group whose id was given out again was ended");
 }
 
 fn server_pid(tmux: &Path, name: &str) -> i32 {
