@@ -45,8 +45,9 @@ Before you change anything, read AGENTS.md, CONTRIBUTING.md and docs/DEV-TEAM.md
 3. Codex review: in your workspace run `codex review --base origin/main < /dev/null > <file> 2>&1` (it takes a few
    minutes). Fix each finding or answer it with a reason. Add a "Codex review" section to the description: the
    commit it read, one row per finding (priority, short title) and what you did. If you pushed fixes, run it once
-   more and record that too. Two runs in all, never more: a P0 or P1 the second run still reports goes into the
-   description for the Reviewer, and you fix it here only when a failing test reproduces it.
+   more and record that too. Two runs in all, never more. Rank what the second run reports under AGENTS.md rule 4
+   (a finding from reading code is P3 unless someone has seen it happen, or it is a security hole or a way to lose
+   data), fix the P0s and P1s that are left without running it again, and name them in your report.
 4. `gh pr ready`. Do not merge, do not post a verdict on your own work, do not use `--auto` or
    `gh pr update-branch`. Leave the workspace in place: the reviewer's findings come back to you.
 
