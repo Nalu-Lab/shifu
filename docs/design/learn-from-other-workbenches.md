@@ -33,8 +33,11 @@ SHIFU_BIN=/Users/rico/Applications/Shifu.app/Contents/Resources/bin/shifu \
 
 What the snapshot says, from one sample only:
 
-- **No question is open.** In this sample, the old backlog of questions is gone.
-- **What remains is catching up and accepting.** Seven conversations finished, and ten tasks wait for his sign-off.
+- **No question shows in the CLI.** `shifu status` lists no approval and no open `shifu ask --you` question. It does
+  not show Codex questions the app reads from transcripts, so those were not counted.
+- **What remains is catching up and accepting.** Seven conversations are `turn_done`, and ten tasks wait for his
+  sign-off. `turn_done` is the CLI's classification: it also covers interrupted and some failed turns, so it does not
+  mean each of the seven succeeded.
   How many of the seven he has already opened in the window is unknown: those marks live in the window
   (`app/src/waitingseen.ts`), which the CLI cannot see.
 - **This is roadmap item 2, the "while you were away" view.** It is where the ranked ideas start.
@@ -176,8 +179,9 @@ real app goes under "Not verified".
 read). The idea has four parts:
 1. **Separate the finished turns.** They become their own "unread" group, in Waiting or in the per-task catch-up line.
    Each row says what came out: the agent's own closing line, which Shifu keeps today. It could add how long the
-   turn ran and which files changed. Shifu records neither today: the turn's start time would have to be kept, and
-   the files read from the worktree (`git diff --stat`, an estimate of what that agent changed).
+   turn ran and which files the turn changed. Shifu records neither today. Both need something kept at the turn's
+   start: the time, and a baseline of the worktree to compare against, counting committed, staged and untracked
+   files. That is to be designed; a plain `git diff` shows only unstaged edits, including ones the turn did not make.
 2. **Mark all read.** One "Mark all read" exists, and reading never counts as answering.
 3. **One read state.** The read state moves from the window's local storage into the Shifu home, as the snooze already
    did. Then the Mac, the phone, `shifu status` and ⌘J agree.
@@ -215,9 +219,14 @@ The idea turns each one into a card with four parts:
 3. **The linked pull requests.** Merged or not, the review verdict, and CI.
 4. **The task's goal checklist.**
 
-On the card, **Send back with a note** reopens the task: the note goes to the lead through the guarded inbox, and the
-sign-off goes back to "claimed". Accepting stays as he decided on 2026-12-16: typed in his own terminal. Whether accept
-may become a button behind macOS owner authentication is his question.
+On the card, **Send back with a note** is a message only. The note goes to the lead through the guarded inbox, and
+the card shows "sent back" until a conversation signs again. The sign-off state itself still changes only through
+`shifu sign`: a master "changes requested" needs his authentication (`src/sign.rs`). A rework state of its own is part
+of Q3. The guarded inbox delivers only to Claude and Codex (`enqueue_input` in `src/inbox.rs`), so a task led by
+another agent gets Open instead of Send back.
+
+Accepting stays as he decided on 2026-12-16: typed in his own terminal. Whether accept may become a button behind
+macOS owner authentication is his question.
 
 **From.**
 - Tutti's acceptance ladder, "agent_claimed -> auto_checked -> user_accepted". The agent's claim "is only the
@@ -265,7 +274,9 @@ per wait).
 real behind it:
 - Dictation, Chinese input methods, and file and image drops work in it as in any Mac text field.
 - A dropped file becomes a path, as it does today.
-- The text goes to the agent through the guarded inbox, as the Reply line already does.
+- The text goes to the agent through the guarded inbox, as the Reply line already does. The inbox delivers only to
+  Claude and Codex (`enqueue_input` in `src/inbox.rs`), so the box starts with those two. Other agents keep typing in
+  the terminal until they get guarded delivery.
 
 Two existing pieces are its small versions: the phone's reply box and the single-line Reply in Waiting.
 
