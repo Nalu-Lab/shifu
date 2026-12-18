@@ -82,7 +82,8 @@ fn a_test_folder_is_removed_when_dropped_or_unwound() {
 }
 
 /// The start-up sweep removes, in its own parent only, the folder of a test process that is gone and a day old;
-/// nothing that is recent, belongs to a running process, is not named like a process's folder, or is a link.
+/// nothing that is recent, belongs to a running process, is not named like a process's folder, is a link, or was not
+/// made by the tests (it has no mark).
 #[test]
 fn the_sweep_removes_only_old_folders_of_gone_test_processes() {
     let parent = TestDir::new("sweep-parent");
@@ -93,11 +94,15 @@ fn the_sweep_removes_only_old_folders_of_gone_test_processes() {
         let p = parent.join(name);
         fs::create_dir_all(p.join("inner")).unwrap();
         fs::write(p.join("inner/f"), "x").unwrap();
+        fs::write(p.join(test_dir::MARK), "").unwrap();
         p
     };
     let dead = make(&gone.to_string());
     let running = make(&std::process::id().to_string());
     let other = make("shifu-guide-hook-1");
+    // Named like a gone process's folder, but not made by the tests.
+    let unmarked = make(&gone_pid().to_string());
+    fs::remove_file(unmarked.join(test_dir::MARK)).unwrap();
     let link = parent.join((gone + 1).to_string());
     std::os::unix::fs::symlink(outside.path(), &link).unwrap();
     let file = parent.join((gone + 2).to_string());
@@ -109,7 +114,7 @@ fn the_sweep_removes_only_old_folders_of_gone_test_processes() {
     let later = SystemTime::now() + test_dir::STALE_AFTER + Duration::from_secs(60);
     assert_eq!(test_dir::sweep(&parent, later), vec![dead.clone()]);
     assert!(!dead.exists());
-    for kept in [&running, &other, &link, &file] {
+    for kept in [&running, &other, &link, &file, &unmarked] {
         assert!(fs::symlink_metadata(kept).is_ok(), "{} was removed", kept.display());
     }
     assert!(outside.join("keep").exists(), "the sweep followed a link");
@@ -134,6 +139,7 @@ fn a_folder_left_without_access_is_removed_too() {
     let parent = TestDir::new("sweep-locked");
     let dead = parent.join(gone_pid().to_string());
     fill(&dead);
+    fs::write(dead.join(test_dir::MARK), "").unwrap();
     let later = SystemTime::now() + test_dir::STALE_AFTER + Duration::from_secs(60);
     assert_eq!(test_dir::sweep(&parent, later), vec![dead.clone()]);
     assert!(fs::symlink_metadata(&dead).is_err(), "{} was left behind", dead.display());
@@ -166,10 +172,49 @@ fn a_tmux_server_is_stopped_and_its_socket_removed() {
     assert!(socket.exists(), "{}", socket.display());
     let lock = socket.with_file_name(format!("{name}.shifu-start.lock"));
     fs::write(&lock, "").unwrap();
+    let pid = server_pid(&tmux, &name);
     drop(server);
-    let alive = Command::new(&tmux).args(["-L", &name, "has-session"]).env_remove("TMUX").output().unwrap();
-    assert!(!alive.status.success(), "the server still runs");
+    // By its process, not by asking tmux: once the socket is gone, tmux cannot tell a stopped server from a lost one.
+    assert!(!running(pid), "the server still runs");
     assert!(!socket.exists() && !lock.exists(), "{} was left behind", socket.display());
+}
+
+/// A guard whose tmux cannot stop the server (here a tmux that always fails) leaves the socket in place, so that the
+/// running server can still be reached and stopped.
+#[test]
+fn a_tmux_server_that_did_not_stop_keeps_its_socket() {
+    let tmux = shifu::tmux::find_tmux_bin();
+    let name = format!("shifu-test-dirs-kept-{}", std::process::id());
+    let server = TmuxServer::new(tmux.clone(), name.clone());
+    let started = Command::new(&tmux)
+        .args(["-L", &name, "-f", "/dev/null", "new-session", "-d", "-s", "keep", "sleep 600"])
+        .env_remove("TMUX")
+        .output();
+    if !started.is_ok_and(|o| o.status.success()) {
+        eprintln!("tmux is not available; skipping");
+        return;
+    }
+    let pid = server_pid(&tmux, &name);
+    drop(TmuxServer::new("false", name.clone()));
+    assert!(running(pid), "the server stopped without being asked to");
+    assert!(server.socket_path().exists(), "the socket of a running server was removed");
+    drop(server);
+    assert!(!running(pid), "the server still runs");
+}
+
+fn server_pid(tmux: &Path, name: &str) -> i32 {
+    let out = Command::new(tmux).args(["-L", name, "display-message", "-p", "#{pid}"]).env_remove("TMUX").output().unwrap();
+    String::from_utf8_lossy(&out.stdout).trim().parse().expect("the server's pid")
+}
+
+/// Whether the process runs, waiting up to a second for it to end.
+fn running(pid: i32) -> bool {
+    // SAFETY: signal 0 only checks that the process exists.
+    let alive = || unsafe { libc::kill(pid, 0) == 0 };
+    !(0..50).any(|_| !alive() || {
+        std::thread::sleep(Duration::from_millis(20));
+        false
+    })
 }
 
 /// No test writes straight into the temporary folder: every one goes through `common::test_dir` (or the unit tests'

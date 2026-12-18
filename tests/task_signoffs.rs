@@ -60,7 +60,7 @@ fn sign_from_pane() {
 #[test]
 fn only_the_verified_pane_can_sign_its_task_and_display_the_result() {
     // Short: a tmux socket goes in it, and a socket path has a length limit.
-    let fake_user = common::test_dir::root().join("sign-live");
+    let fake_user = common::test_dir::root().join("sl");
     let root = fake_user.join(".shifu");
     fs::create_dir_all(root.join("agents")).unwrap();
     let bin = env!("CARGO_BIN_EXE_shifu");
@@ -305,7 +305,7 @@ fn sign_when_asked() {
 #[test]
 fn a_conversation_still_signs_after_its_pane_moves_to_another_page_and_nobody_else_can() {
     // Short: a tmux socket goes in it, and a socket path has a length limit.
-    let user = common::test_dir::root().join("sign-moved");
+    let user = common::test_dir::root().join("sm");
     let root = user.join(".shifu");
     let (mine, theirs) = (root.join("mine"), root.join("theirs"));
     for dir in [&root.join("agents"), &mine, &theirs] {

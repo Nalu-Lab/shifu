@@ -4,7 +4,8 @@
 //! the test process exits, whether its tests passed or panicked. A test can also hold a [`TestDir`], removed as soon
 //! as it is dropped. A process killed before it could clean up leaves its folder behind: the next test process to
 //! start removes such folders once they are a day old. It removes nothing else: only entries of `shifu-tests/` whose
-//! name is a process id, that are real folders (not links), and whose process is gone.
+//! name is a process id, that are real folders (not links) holding the mark this file leaves in each folder it makes,
+//! and whose process is gone.
 //!
 //! Tmux servers a test starts are stopped, and their sockets removed, by a [`TmuxServer`] guard.
 //!
@@ -13,7 +14,8 @@
 #![allow(dead_code)] // each test binary uses only part of this
 
 use std::ffi::OsStr;
-use std::os::unix::fs::{DirBuilderExt, FileTypeExt, PermissionsExt};
+use std::os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt, PermissionsExt};
+use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::OnceLock;
@@ -24,6 +26,8 @@ use std::time::{Duration, SystemTime};
 pub const PARENT: &str = "shifu-tests";
 /// A folder left in [`PARENT`] by a process that is gone is removed once it is this old.
 pub const STALE_AFTER: Duration = Duration::from_secs(24 * 3600);
+/// The file in each process's folder that says this file made it: no other folder is ever removed.
+pub const MARK: &str = ".shifu-test-dir";
 
 /// `<temp>/shifu-tests`.
 pub fn parent() -> PathBuf {
@@ -39,12 +43,15 @@ pub fn root() -> PathBuf {
         make_parent(&parent);
         sweep(&parent, SystemTime::now());
         let root = parent.join(std::process::id().to_string());
-        // A folder with this process's id can only be a leftover of an earlier process that had the same id and was
-        // killed before it could remove it: it is the tests' own, and starts this run empty.
+        // A folder with this process's id and the mark is a leftover of an earlier process that had the same id and
+        // was killed before it could remove it: it is the tests' own, and starts this run empty. One without the mark
+        // is not the tests': they stop rather than use or remove it.
         if is_real_dir(&root) {
+            assert!(is_marked(&root), "{} was not made by the tests: they will not use or remove it", root.display());
             let _ = remove_tree(&root);
         }
         std::fs::DirBuilder::new().mode(0o700).create(&root).unwrap_or_else(|e| panic!("could not create {}: {e}", root.display()));
+        std::fs::write(root.join(MARK), "").unwrap_or_else(|e| panic!("could not mark {}: {e}", root.display()));
         let _ = OWNER.set((std::process::id(), root.clone()));
         // SAFETY: registers a plain `extern "C" fn` with no arguments, as atexit expects.
         unsafe { libc::atexit(remove_root_at_exit) };
@@ -96,8 +103,8 @@ fn open_up(dir: &Path) {
     }
 }
 
-/// Creates `<temp>/shifu-tests` (mode 700) if it is missing. A link in its place is refused, so that nothing is
-/// written, or later removed, through it.
+/// Creates `<temp>/shifu-tests` (mode 700) if it is missing. A link in its place, or a folder of another user (in a
+/// temporary folder that users share), is refused, so that nothing is written, or later removed, through it.
 fn make_parent(parent: &Path) {
     match std::fs::DirBuilder::new().mode(0o700).create(parent) {
         Ok(()) => {}
@@ -105,6 +112,18 @@ fn make_parent(parent: &Path) {
         Err(e) => panic!("could not create {}: {e}", parent.display()),
     }
     assert!(is_real_dir(parent), "{} is not a folder (a link?): the tests will not use it", parent.display());
+    // SAFETY: getuid cannot fail.
+    let me = unsafe { libc::getuid() };
+    assert!(
+        std::fs::symlink_metadata(parent).is_ok_and(|m| m.uid() == me),
+        "{} belongs to another user: give the tests a temporary folder of your own (TMPDIR)",
+        parent.display()
+    );
+}
+
+/// Whether this file made the folder: it holds the mark, a plain file.
+fn is_marked(dir: &Path) -> bool {
+    std::fs::symlink_metadata(dir.join(MARK)).is_ok_and(|m| m.file_type().is_file())
 }
 
 fn is_real_dir(path: &Path) -> bool {
@@ -112,7 +131,8 @@ fn is_real_dir(path: &Path) -> bool {
 }
 
 /// Removes the folders in `parent` that a test process left behind: named by a process id that is no longer running,
-/// a real folder and not a link, and last changed more than [`STALE_AFTER`] before `now`. Returns what it removed.
+/// a real folder and not a link, holding the [`MARK`], and last changed more than [`STALE_AFTER`] before `now`.
+/// Returns what it removed.
 pub fn sweep(parent: &Path, now: SystemTime) -> Vec<PathBuf> {
     let mut removed = Vec::new();
     let Ok(entries) = std::fs::read_dir(parent) else { return removed };
@@ -126,7 +146,7 @@ pub fn sweep(parent: &Path, now: SystemTime) -> Vec<PathBuf> {
         }
         let path = entry.path();
         let Ok(meta) = std::fs::symlink_metadata(&path) else { continue };
-        if !meta.file_type().is_dir() {
+        if !meta.file_type().is_dir() || !is_marked(&path) {
             continue;
         }
         let old = meta.modified().ok().and_then(|m| now.duration_since(m).ok()).is_some_and(|age| age > STALE_AFTER);
@@ -224,7 +244,13 @@ impl Drop for TmuxServer {
     fn drop(&mut self) {
         let _ = Command::new(&self.tmux).args(["-L", &self.name, "kill-server"]).env_remove("TMUX").env_remove("TMUX_PANE").output();
         let socket = self.socket_path();
-        if std::fs::symlink_metadata(&socket).is_ok_and(|m| m.file_type().is_socket()) {
+        // The socket goes only once nothing answers on it. A server that did not stop (the tmux given could not talk
+        // to it) keeps its socket, by which it can still be reached and stopped (as isolated-test.sh does).
+        let stopped = (0..50).any(|_| UnixStream::connect(&socket).is_err() || {
+            std::thread::sleep(Duration::from_millis(20));
+            false
+        });
+        if stopped && std::fs::symlink_metadata(&socket).is_ok_and(|m| m.file_type().is_socket()) {
             let _ = std::fs::remove_file(&socket);
         }
         // Shifu's start lock for this server (`Tmux::start_lock`), beside the socket.

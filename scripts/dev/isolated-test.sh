@@ -29,19 +29,23 @@ t=$(mktemp -d "${TMPDIR:-/tmp}/shifu-iso.XXXXXX") || exit 1
 s=$(mktemp -d /tmp/shifu-tmux.XXXXXX) || { rmdir "$t"; exit 1; }
 # On the way out: tmux servers the command left running on a socket in the private tmux folder are stopped (a
 # server outlives its deleted socket), then the two folders mktemp just made are removed, and nothing else. A folder
-# a test left without write permission is made writable first, or rm would leave it behind.
-# Only a socket file that is itself in a real folder of the private one is used: find does not follow links, and a
+# a test left without access is given its owner's access back first, or rm would leave it behind; files keep their
+# modes (one could be a second name, a hard link, of a file outside).
+# Only a socket file that is itself in the private folder, at any depth, is used: find does not follow links, and a
 # socket with a second name (a hard link) is skipped, so that no link can lead the clean-up to another tmux server,
 # the running Shifu's included. A server answers only a tmux of its own version, so each tmux that Shifu itself
 # would pick (Homebrew's, /usr/local's, then the one on PATH) is tried in turn.
 tmux_bins="/opt/homebrew/bin/tmux /usr/local/bin/tmux $(command -v tmux 2>/dev/null)"
 cleanup() {
-  find "$s" -mindepth 2 -maxdepth 2 -path "$s/tmux-*/*" -type s -links 1 2>/dev/null | while IFS= read -r sock; do
+  find "$s" -mindepth 1 -type s -links 1 2>/dev/null | while IFS= read -r sock; do
     for bin in $tmux_bins; do
       [ -x "$bin" ] && env -u TMUX -u TMUX_PANE "$bin" -S "$sock" kill-server >/dev/null 2>&1 && break
     done
   done
-  rm -rf "$t" "$s" 2>/dev/null || { chmod -R u+rwx "$t" "$s" 2>/dev/null; rm -rf "$t" "$s"; }
+  rm -rf "$t" "$s" 2>/dev/null || {
+    find "$t" "$s" -type d -exec chmod u+rwx {} \; 2>/dev/null
+    rm -rf "$t" "$s"
+  }
 }
 trap cleanup EXIT
 trap 'exit 130' INT TERM
