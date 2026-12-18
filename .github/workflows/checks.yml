@@ -121,6 +121,13 @@ jobs:
       fail-fast: false
       matrix:
         part: [1, 2, 3]
+    # One output per part, set by that part alone and only once its tests have passed (the last step). The gate below
+    # needs all of them: GitHub can report the matrix as a whole as `success` when a part was cancelled before it got
+    # a runner (https://github.com/orgs/community/discussions/211624).
+    outputs:
+      part1: ${{ steps.passed.outputs.part1 }}
+      part2: ${{ steps.passed.outputs.part2 }}
+      part3: ${{ steps.passed.outputs.part3 }}
     defaults:
       run:
         working-directory: web
@@ -152,10 +159,14 @@ jobs:
           PART: ${{ matrix.part }}
           PARTS: ${{ strategy.job-total }}
           SHIFU_TEST_CONNECTOR: ${{ github.workspace }}/web/test/ci-connector.cjs
+      - id: passed
+        run: echo "part$PART=passed" >> "$GITHUB_OUTPUT"
+        env:
+          PART: ${{ matrix.part }}
 
   # The check the ruleset "main moves only through pull requests" requires, under the name it has always had: green
-  # only when every part above passed. It runs even when a part failed or was cancelled (a check that is skipped
-  # counts as passed), and fails then.
+  # only when every part above passed, by the matrix's result and by each part's own output. It runs even when a part
+  # failed or was cancelled (a check that is skipped counts as passed), and fails then.
   web-gate:
     name: shifu web runtime (real headless Chromium)
     needs: web
@@ -163,9 +174,10 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - run: |
-          if [ "$PARTS" != success ]; then
-            echo "::error::Not every part of the shifu web runtime passed (their result: $PARTS)"
+          if [ "$RESULT" != success ] || [ "$PASSED" != "1=passed 2=passed 3=passed" ]; then
+            echo "::error::Not every part of the shifu web runtime passed (result: $RESULT; parts: $PASSED)"
             exit 1
           fi
         env:
-          PARTS: ${{ needs.web.result }}
+          RESULT: ${{ needs.web.result }}
+          PASSED: 1=${{ needs.web.outputs.part1 }} 2=${{ needs.web.outputs.part2 }} 3=${{ needs.web.outputs.part3 }}

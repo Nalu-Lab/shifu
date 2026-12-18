@@ -84,6 +84,11 @@ export function problems(list, scenes, count, tests = scenes) {
     for (const file of Object.keys(part)) where.set(file, [...(where.get(file) ?? []), i + 1]);
   });
   for (const [file, in_] of where) {
+    // CI hands the files to Vitest as words of one unquoted line: a space would split one, a `*` could expand, and
+    // Vitest reads `name:12` as a line number.
+    if (!/^[A-Za-z0-9._\/-]+$/.test(file)) {
+      out.push(`${file}: a listed path may hold only letters, digits, ".", "_", "-" and "/": rename the file`);
+    }
     if (!scenes.includes(file)) out.push(`${file} is listed but is not a scene file (a test that reads SHIFU_TEST_CONNECTOR)`);
     if (in_.length > 1) out.push(`${file} is in parts ${in_.join(" and ")}: it belongs in one`);
     // Vitest runs every test file whose path contains a file argument, so a listed path must be part of no other.

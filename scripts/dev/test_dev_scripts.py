@@ -62,6 +62,11 @@ class WebRuntimeParts(unittest.TestCase):
         self.assertIsNotNone(job, f"no {name} job in checks.yml")
         return job.group(1)
 
+    def matrix_parts(self):
+        parts = re.search(r"(?m)^        part: \[([\d, ]+)\]$", self.job("web"))
+        self.assertIsNotNone(parts, "no `part: [...]` matrix in the web job")
+        return [int(p) for p in parts.group(1).split(",")]
+
     def test_the_scenes_run_in_parts_on_runners_of_their_own(self):
         job = self.job("web")
         self.assertRegex(job, r"(?m)^    strategy:\n      # .*\n      fail-fast: false\n      matrix:\n        part: \[1, 2, 3\]$")
@@ -74,14 +79,48 @@ class WebRuntimeParts(unittest.TestCase):
         self.assertNotRegex(job, r"tests/[a-z-]+\.test\.mjs")
         self.assertRegex(job, r"(?m)^      - if: matrix\.part == 1\n        run: npm test$")
 
+    def test_each_part_reports_its_own_pass_after_its_tests(self):
+        job = self.job("web")
+        for part in self.matrix_parts():
+            self.assertRegex(job, rf"(?m)^      part{part}: \$\{{\{{ steps\.passed\.outputs\.part{part} \}}\}}$")
+        # The last step, so that it runs only when every step before it passed; each part sets only its own output.
+        last = re.split(r"(?m)^      - ", job)[-1]
+        self.assertEqual(last, 'id: passed\n        run: echo "part$PART=passed" >> "$GITHUB_OUTPUT"\n'
+                               "        env:\n          PART: ${{ matrix.part }}\n\n")
+
     def test_the_required_check_passes_only_when_every_part_did(self):
         job = self.job("web-gate")
         self.assertRegex(job, r"(?m)^    name: shifu web runtime \(real headless Chromium\)$")
         self.assertRegex(job, r"(?m)^    needs: web$")
         # Skipped would count as passed: the gate runs whatever the parts did, and fails unless they all passed.
         self.assertRegex(job, r"(?m)^    if: always\(\) && github\.event_name != 'schedule'$")
-        self.assertRegex(job, r'(?m)^      - run: \|\n          if \[ "\$PARTS" != success \]; then\n.*\n            exit 1$')
-        self.assertRegex(job, r"(?m)^          PARTS: \$\{\{ needs\.web\.result \}\}$")
+        self.assertRegex(job, r"(?m)^          RESULT: \$\{\{ needs\.web\.result \}\}$")
+
+        # The gate's own script, run as GitHub runs it, with its PASSED line filled in as GitHub would from the parts'
+        # outputs (an output a part never set is empty).
+        script = re.search(r"(?m)^      - run: \|\n((?:          .*\n)+)", job)
+        self.assertIsNotNone(script, "no script in the gate")
+        script = "".join(line[10:] for line in script.group(1).splitlines(keepends=True))
+        template = re.search(r"(?m)^          PASSED: (.*)$", job).group(1)
+        parts = self.matrix_parts()
+        self.assertEqual(re.findall(r"needs\.web\.outputs\.part(\d+)", template), [str(p) for p in parts])
+
+        def gate(result, outputs):
+            passed = re.sub(r"\$\{\{ needs\.web\.outputs\.(part\d+) \}\}", lambda m: outputs.get(m.group(1), ""), template)
+            return subprocess.run(["bash", "--noprofile", "--norc", "-eo", "pipefail", "-c", script], capture_output=True,
+                                  text=True, env={"PATH": os.environ["PATH"], "RESULT": result, "PASSED": passed})
+
+        every = {f"part{p}": "passed" for p in parts}
+        self.assertEqual(gate("success", every).returncode, 0)
+        # A part cancelled before it got a runner: the matrix can still read `success`, but its output is missing.
+        for p in parts:
+            r = gate("success", {k: v for k, v in every.items() if k != f"part{p}"})
+            self.assertEqual(r.returncode, 1, f"the gate passed without part {p}'s output")
+            self.assertIn("::error::", r.stdout)
+            self.assertNotIn(f"{p}=passed", r.stdout)
+        self.assertEqual(gate("success", {}).returncode, 1)
+        for result in ("failure", "cancelled", "skipped", ""):
+            self.assertEqual(gate(result, every).returncode, 1, f"the gate passed on {result!r}")
 
 
 FAKE_TOOL = """#!/bin/sh

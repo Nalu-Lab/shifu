@@ -62,6 +62,10 @@ it("names each way the list can be wrong", () => {
   expect(problems([{ "tests/a.test.mjs": 1 }, { "tests/b.test.mjs": 1, "tests/c.test.mjs": 1 }], scenes, 2,
     [...scenes, "remote/tests/a.test.mjs"]))
     .toEqual(["tests/a.test.mjs also makes Vitest run remote/tests/a.test.mjs, whose path contains it: rename one"]);
+  for (const name of ["tests/team draft.test.mjs", "tests/a*.test.mjs", "tests/a:12.test.mjs"]) {
+    expect(problems([{ [name]: 1, "tests/a.test.mjs": 1 }, { "tests/b.test.mjs": 1, "tests/c.test.mjs": 1 }], [...scenes, name], 2))
+      .toEqual([`${name}: a listed path may hold only letters, digits, ".", "_", "-" and "/": rename the file`]);
+  }
   expect(problems([{ "tests/a.test.mjs": 1, "tests/b.test.mjs": 1, "tests/c.test.mjs": 1 }, {}], scenes, 2))
     .toEqual(["part 2 has no files"]);
   expect(problems([{ "tests/a.test.mjs": 1, "tests/b.test.mjs": 1, "tests/c.test.mjs": 1 }], scenes, 3))
