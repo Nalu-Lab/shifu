@@ -1,5 +1,6 @@
 """Tests for scripts/dev/clippy.sh: it pins an exact Rust release, and CI runs it inside the CLI job. And the desktop
-app's Rust (app/src-tauri) is compiled by a job that runs on pull requests.
+app's Rust (app/src-tauri) is compiled by a job that runs on pull requests, and the browser check runs in parallel
+parts behind the one check name the ruleset requires.
 Run: python3 scripts/dev/test_dev_scripts.py"""
 
 import os
@@ -23,12 +24,12 @@ class ClippyPin(unittest.TestCase):
     def test_ci_runs_the_pinned_clippy_inside_the_cli_job(self):
         workflow = (ROOT / ".github" / "workflows" / "checks.yml").read_text()
         # The job "CLI (cargo test)" runs from `cli:` to the next job; clippy must be one of its steps, not a new
-        # job (AGENTS.md counts the four required checks).
+        # job (the ruleset requires four checks by name).
         job = re.search(r"(?ms)^  cli:\n(.*?)(?=^  \S)", workflow)
         self.assertIsNotNone(job, "no cli job in checks.yml")
         self.assertRegex(job.group(1), r"(?m)^      - run: scripts/dev/clippy\.sh$")
         jobs = re.findall(r"(?m)^  ([a-z][a-z0-9-]*):$", workflow.split("\njobs:\n", 1)[1])
-        self.assertEqual(jobs, ["supervision", "cli", "cli-macos", "app", "web"])
+        self.assertEqual(jobs, ["supervision", "cli", "cli-macos", "app", "web", "web-gate"])
 
     def test_clippy_script_is_executable(self):
         self.assertTrue(os.access(DEV / "clippy.sh", os.X_OK))
@@ -49,6 +50,38 @@ class AppCrateCheck(unittest.TestCase):
         # cfg(test) (#470). --all-targets checks both.
         self.assertRegex(job, r"(?m)^      - run: cargo check --locked --all-targets --manifest-path src-tauri/Cargo\.toml$")
         self.assertRegex(job, r"(?m)^            app/src-tauri$", "the app crate's build is not cached")
+
+
+class WebRuntimeParts(unittest.TestCase):
+    """The desktop scene files run in parallel parts, one runner each (#501), and the check the ruleset requires by name,
+    "shifu web runtime (real headless Chromium)", is green only when every part is."""
+
+    def job(self, name):
+        workflow = (ROOT / ".github" / "workflows" / "checks.yml").read_text()
+        job = re.search(rf"(?ms)^  {name}:\n(.*?)(?=^  \S|\Z)", workflow)
+        self.assertIsNotNone(job, f"no {name} job in checks.yml")
+        return job.group(1)
+
+    def test_the_scenes_run_in_parts_on_runners_of_their_own(self):
+        job = self.job("web")
+        self.assertRegex(job, r"(?m)^    strategy:\n      # .*\n      fail-fast: false\n      matrix:\n        part: \[1, 2, 3\]$")
+        # Each part asks app/tests/scene-parts.mjs for its files, which fails when the list and the matrix differ.
+        self.assertIn('files=$(node tests/scene-parts.mjs "$PART" "$PARTS")', job)
+        self.assertIn("npm test -- --no-file-parallelism $files", job)
+        self.assertRegex(job, r"(?m)^          PART: \$\{\{ matrix\.part \}\}$")
+        self.assertRegex(job, r"(?m)^          PARTS: \$\{\{ strategy\.job-total \}\}$")
+        # No part runs the scene files of another, and web/'s own tests run in one part only.
+        self.assertNotRegex(job, r"tests/[a-z-]+\.test\.mjs")
+        self.assertRegex(job, r"(?m)^      - if: matrix\.part == 1\n        run: npm test$")
+
+    def test_the_required_check_passes_only_when_every_part_did(self):
+        job = self.job("web-gate")
+        self.assertRegex(job, r"(?m)^    name: shifu web runtime \(real headless Chromium\)$")
+        self.assertRegex(job, r"(?m)^    needs: web$")
+        # Skipped would count as passed: the gate runs whatever the parts did, and fails unless they all passed.
+        self.assertRegex(job, r"(?m)^    if: always\(\) && github\.event_name != 'schedule'$")
+        self.assertRegex(job, r'(?m)^      - run: \|\n          if \[ "\$PARTS" != success \]; then\n.*\n            exit 1$')
+        self.assertRegex(job, r"(?m)^          PARTS: \$\{\{ needs\.web\.result \}\}$")
 
 
 FAKE_TOOL = """#!/bin/sh

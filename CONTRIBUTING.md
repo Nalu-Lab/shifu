@@ -31,7 +31,7 @@ what is written down, not read from the account.
 
 ## 4. Merging
 
-- `main` takes changes only through pull requests whose four CI checks pass (ruleset "main moves only through pull requests"). The ruleset does not ask for approvals: the reviewer's verdict is the gate, and the author checks it.
+- `main` takes changes only through pull requests whose four required CI checks pass (ruleset "main moves only through pull requests"). The fourth, "shifu web runtime (real headless Chromium)", passes only when each of the parts it runs in has, and `gh pr checks` lists those parts too: every check it lists is green before a merge. The ruleset does not ask for approvals: the reviewer's verdict is the gate, and the author checks it.
 - Once the reviewer's latest review says `Verdict: ready to merge` **for the current head commit** and CI is green, the author merges exactly that commit:
 
   ```sh

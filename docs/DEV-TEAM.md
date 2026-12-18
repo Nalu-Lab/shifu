@@ -30,7 +30,7 @@ agent can be given the same file to read.
 5. The Reviewer reads that head commit and posts a verdict. The preferred Reviewer is a model the Builder is not:
    `scripts/dev/review-pr.sh <pr> <worktree>` runs a fresh Codex session. Findings go back to the same Builder; a new
    head needs a new verdict.
-6. With `Verdict: ready to merge` on the current head and the four checks green, the Lead merges exactly that commit.
+6. With `Verdict: ready to merge` on the current head and every check green, the Lead merges exactly that commit.
 7. Before a release, a Tester checks the candidate while a `shifu-release` agent prepares the pull request for the
    Release manager. The release pull request is reviewed and merged as in steps 5 and 6. When the conditions of
    AGENTS.md rule 3 hold, the Release manager then tags, publishes and, after checking them again, approves the

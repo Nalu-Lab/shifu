@@ -1,0 +1,104 @@
+// The desktop scene files: tests that start Vite in app/ and drive the shared headless Chromium named by
+// SHIFU_TEST_CONNECTOR. Without it they are skipped, so the "Desktop frontend" check does not run them: CI runs them
+// in the parts of the "shifu web runtime" job (.github/workflows/checks.yml), each part on a runner of its own, the
+// files of a part one at a time (they share app/'s Vite dependency cache).
+//
+// Each file is listed with the seconds it took on CI, the mean of six runs of 2026-12-18 (job "shifu web runtime",
+// runs 50335310083, 50334983722, 50332468520, 50325576838, 50318196281, 50317901818). The parts are balanced by those
+// seconds; team-bar alone is about as long as each of the others. Part 1 also runs web/'s own tests (about 25 s). A
+// new scene file goes in the part with the fewest seconds, with its time from the CI log ("✓ tests/<file> (n tests)
+// <ms>ms"); a part over BUDGET is split, and the matrix in checks.yml given one more part.
+//
+//   node tests/scene-parts.mjs <part> <parts>   prints the files of part <part> (from 1), after checking that every
+//                                               scene file is in exactly one part and that there are <parts> parts.
+import { readdirSync, readFileSync } from "node:fs";
+import { fileURLToPath } from "node:url";
+
+export const parts = [
+  {
+    "tests/sidebar-current-row.test.mjs": 76,
+    "tests/computer-watch.test.mjs": 48,
+    "tests/preview-sandbox.test.mjs": 31,
+    "tests/task-lead.test.mjs": 20,
+    "tests/sleep-idle.test.mjs": 15,
+    "tests/idle-animations.test.mjs": 11,
+    "tests/since-looked.test.mjs": 9,
+    "tests/image-beside.test.mjs": 5,
+    "tests/guide-recorded.test.mjs": 5,
+    "tests/sidebar-count.test.mjs": 4,
+    "tests/task-record.test.mjs": 3,
+    "tests/large-drop.test.mjs": 2,
+    "tests/composition-wrap.test.mjs": 2,
+    "tests/update-card.test.mjs": 1,
+    // Not in CI's list before #501, so not measured there; about a second on a Mac.
+    "tests/new-task-agent.test.mjs": 1,
+  },
+  {
+    "tests/sidebar-resize.test.mjs": 137,
+    "tests/codex-title-real-bytes.test.mjs": 130,
+  },
+  {
+    "tests/team-bar.test.mjs": 281,
+  },
+];
+
+/** Seconds of scene files one part may hold: with about a minute of setup, a part takes about six minutes. */
+export const BUDGET = 300;
+
+const APP = fileURLToPath(new URL("..", import.meta.url));
+// The files Vitest runs (its default `include`), found anywhere in app/ but in these folders.
+const TEST_FILE = /\.(test|spec)\.[cm]?[jt]sx?$/;
+const NOT_SEARCHED = new Set(["node_modules", "dist", "src-tauri"]);
+
+/** Every test file under app/ that names SHIFU_TEST_CONNECTOR, as a path from app/ ("tests/x.test.mjs"). */
+export function sceneFiles(app = APP) {
+  const found = [];
+  const walk = (dir) => {
+    for (const entry of readdirSync(app + dir, { withFileTypes: true })) {
+      if (entry.name.startsWith(".") || NOT_SEARCHED.has(entry.name)) continue;
+      const path = dir + entry.name;
+      if (entry.isDirectory()) walk(path + "/");
+      else if (entry.isFile() && TEST_FILE.test(entry.name)
+        && readFileSync(app + path, "utf8").includes("SHIFU_TEST_CONNECTOR")) found.push(path);
+    }
+  };
+  walk("");
+  return found.sort();
+}
+
+/** What is wrong with `list` as the parts of `scenes`, run as `count` parts: one line each, none when it is right. */
+export function problems(list, scenes, count) {
+  const out = [];
+  if (list.length !== count) {
+    out.push(`app/tests/scene-parts.mjs lists ${list.length} parts and CI runs ${count}: make them the same`);
+  }
+  const where = new Map();
+  list.forEach((part, i) => {
+    // An empty part would run `npm test` with no files: every test in app/, scenes included, in one part.
+    if (Object.keys(part).length === 0) out.push(`part ${i + 1} has no files`);
+    for (const file of Object.keys(part)) where.set(file, [...(where.get(file) ?? []), i + 1]);
+  });
+  for (const [file, in_] of where) {
+    if (!scenes.includes(file)) out.push(`${file} is listed but is not a scene file (a test that reads SHIFU_TEST_CONNECTOR)`);
+    if (in_.length > 1) out.push(`${file} is in parts ${in_.join(" and ")}: it belongs in one`);
+  }
+  for (const file of scenes) {
+    if (!where.has(file)) out.push(`${file} is a scene file that no part runs: add it to the part with the fewest seconds`);
+  }
+  return out;
+}
+
+if (process.argv[1] && fileURLToPath(import.meta.url) === process.argv[1]) {
+  const [part, count] = process.argv.slice(2).map(Number);
+  if (process.argv.length !== 4 || !Number.isInteger(count)) {
+    console.error("usage: node tests/scene-parts.mjs <part> <parts>");
+    process.exit(2);
+  }
+  const found = problems(parts, sceneFiles(), count);
+  if (!(Number.isInteger(part) && part >= 1 && part <= parts.length)) found.push(`there is no part ${process.argv[2]} of ${parts.length}`);
+  if (found.length) {
+    for (const line of found) console.error(`::error file=app/tests/scene-parts.mjs::${line}`);
+    process.exit(1);
+  }
+  console.log(Object.keys(parts[part - 1]).join(" "));
+}

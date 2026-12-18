@@ -9,7 +9,7 @@
    change: it is a reviewer session Eddie has named, or a fresh agent that is given the pull request and its diff and
    not the author's conclusions (a fork of the author, or an agent briefed with the author's verdict, does not count).
    The review is posted on the pull request, says which head commit it read and who reviewed, and ends with
-   `Verdict: ready to merge`. Then, with the four CI checks green, merge exactly that commit:
+   `Verdict: ready to merge`. Then, with every CI check green (`gh pr checks`), merge exactly that commit:
    `gh pr merge <n> --squash --match-head-commit <sha>`. Never `--auto`, never `gh pr update-branch`, and never an
    unreviewed pull request, yours or anyone else's.
 3. **A release goes out by default once a version's work is merged, and for no other reason.** Eddie's standing word
