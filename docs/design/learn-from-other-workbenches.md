@@ -93,7 +93,7 @@ Left out:
 | **Sculptor** | It runs agents side by side, but documents no attention list, notifications or phone app ([settings][sculptor-settings]). |
 | **Claude Squad** | No release since August, and users ask whether it is abandoned ([issues][squad-issues]). No attention or phone features. |
 | **Small terminal managers** (tumuxi, tmai, Conduit, agent-manager, Agent Deck, the Rust tutti) | They add nothing beyond Agent of Empires. The Rust tutti's one useful idea, a failed login as a state, is credited in idea 3. |
-| **Cursor's agents window and GitHub Agent HQ** | They turn issues into pull requests in the cloud, not local conversations attended by one person ([Cursor][cursor-3], [GitHub][agent-hq]). |
+| **Cursor's agents window and GitHub Agent HQ** | Only skimmed, a paragraph each: a gap in this note. Cursor 3 runs its agents locally, in worktrees, in the cloud or over SSH ([Cursor][cursor-3]). Agent HQ assigns an issue to Copilot, Claude or Codex, delivers draft pull requests and also has local sessions in VS Code ([GitHub][agent-hq]). Each is built around its own editor or GitHub, not around agent CLIs in terminals, which is why they were not read in full. |
 | **T3 Code, Herdr, Superset** | Named on Hacker News as alternatives ([HN][cond-hn]). Not researched: a gap in this note. |
 
 ## Platforms by area
@@ -106,7 +106,8 @@ Short labels used in the tables:
 - **Record** is the task record.
 - **Daily nudge** is the 09:00 notification about waits over a day old.
 - **Not now** is the snooze button on a waiting row.
-- **Ready for review** is Claude Code's group for sessions whose work waits to be looked at.
+- **Ready for review** is Claude Code's group for sessions with an open pull request that needs review or has failing
+  checks; ordinary finished sessions go under Completed.
 
 ### Shifu, Orca, Tutti, Agent of Empires
 
@@ -129,7 +130,7 @@ Short labels used in the tables:
 | Answering, desktop and phone | iOS app paired by a single-use QR code, end-to-end encrypted: read, send, stop. No approvals or push documented ([remote][cond-remote]). | One prompt with several fields, the same on desktop and iOS ([prompts][nim-prompts]). Push only when away; a Lock Screen list ranked by how long each waited ([mobile][nim-mobile]). | ChatGPT phone app through a relay: approve commands, see diffs ([announcement][codex-anywhere]). Users ask for push on approvals ([forum][codex-push-req]). | Remote Control. Pushes are skipped while you type, and a presence file stops question and permission pushes while you are at the machine. Transcripts are stored on Anthropic's servers ([remote control][cc-remote]). | `/remote-control` gives a link a phone browser opens; viewers can approve commands ([remote][warp-remote]). |
 | Seeing what happened while away | A checkpoint before each reply in a private git ref ([checkpoints][cond-checkpoints]). | Each turn ends with a line of duration, files and lines changed ([agent window][nim-window]). | The scheduled-runs view acts as an inbox with unread marks ([automations][codex-auto]). | A model rewrites each session's one-line summary at the end of every turn ([agent view][cc-agentview]). "Waiting on you" and "Ready for review" ([projects][cc-projects]). | A panel of Working, Blocked, Failed and Success, filtered by source; unattended runs end as Blocked ([management][warp-manage]). |
 | Several agents on one task | Agents create workspaces, message each other and set statuses ([0.95.0][cond-095]). | A lead starts teammates and waits for them ([teams][nim-teams]). | A thread runs locally or in its own worktree. Cloud best-of-N: not verified. | A coordinator splits work into threads. Telling it to proceed does not answer a thread's permission prompt ([projects][cc-projects]). | A tab and worktree per agent; `/orchestrate` for parent and child agents ([multiple agents][warp-multi]). |
-| Review and merge | A Checks tab where CI, review comments and open todos block the merge; "Ship it" ([review][cond-review], [checks][cond-checks]). | Keep or revert each file, a merge button; a PR mode with checks ([worktrees][nim-worktrees]). | A review pane; line comments go back as a message ([review][codex-review]). | Desktop diff with "+" comments sent together; a PR card with CI and "merge when ready" ([desktop][cc-desktop]). | Several inline comments fixed in one pass ([blog][warp-agents3]). |
+| Review and merge | A Checks tab gathering CI, review comments and open todos, outstanding work that may block or discourage a merge; "Ship it" ([review][cond-review], [checks][cond-checks]). | Keep or revert each file, a merge button; a PR mode with checks ([worktrees][nim-worktrees]). | A review pane; line comments go back as a message ([review][codex-review]). | Desktop diff with "+" comments sent together; a PR card with CI and "merge when ready" ([desktop][cc-desktop]). | Several inline comments fixed in one pass ([blog][warp-agents3]). |
 | Onboarding | A setup script per repository and a port per workspace ([first workspace][cond-first]). | Built-in sign-in and a guided quickstart ([quickstart][nim-quickstart]). | Imports setup from Claude Code and Cursor ([import][codex-import]). | `/mobile` shows a QR code to the app ([mobile][cc-mobile]). | The agent toolbar appears when it detects an agent ([notifications][warp-notif]). |
 | Input | Attachments, @-files, on-device voice ([0.106.0][cond-0106]). | Dictation; Enter does not send while a CJK input method is composing ([releases][nim-releases]). | An input-method scrolling fix on Dec 17 ([changelog][codex-changelog]). | Files dropped on the desktop app, voice in beta ([desktop][cc-desktop]). A terminal input-method bug, since fixed ([#22853][cc-ime]). | Voice you review before it is sent, images, and a rich input editor on Ctrl+G, for Claude Code and Codex too ([voice][warp-voice]). |
 | Triggers | From a GitHub or Linear issue; scheduled routines in its Cloud, whose status is unclear ([0.85.0][cond-085]). | Markdown automations on a schedule, only while the app is open ([automations][nim-auto]). | RRULE schedules; a thread automation comes back to the same chat ([automations][codex-auto]). | Cloud routines: schedule, an API call with text, GitHub events ([routines][cc-routines]). Desktop tasks: one catch-up run, skipped runs show why ([scheduled][cc-sched]). | Cron, Slack, Linear, GitHub and API starts for cloud agents ([triggers][warp-triggers]). |
@@ -182,9 +183,13 @@ read). The idea has four parts:
    turn ran and which files the turn changed. Shifu records neither today. Both need something kept at the turn's
    start: the time, and a baseline of the worktree to compare against, counting committed, staged and untracked
    files. That is to be designed; a plain `git diff` shows only unstaged edits, including ones the turn did not make.
+   Teammates in one task share a folder (`Tasks::add_agent_via`), so a comparison shows the changes seen during the
+   turn, theirs included. Crediting one agent needs its own worktree.
 2. **Mark all read.** One "Mark all read" exists, and reading never counts as answering.
-3. **One read state.** The read state moves from the window's local storage into the Shifu home, as the snooze already
-   did. Then the Mac, the phone, `shifu status` and ⌘J agree.
+3. **One read state.** Read state lives in two places today: per-wait marks in the window's local storage
+   (`app/src/waitingseen.ts`), and per-agent times in `seen.json` in the Shifu home (`app/src-tauri/src/seen.rs`). They
+   become one store in the Shifu home, as the snooze already did. Then the Mac, the phone, `shifu status` and ⌘J
+   agree, and a read on the phone cannot leave the Mac showing the conversation as new.
 4. **"Done, let it rest."** Eddie's decision 9 of 2026-12-16 becomes the per-row form of "mark read". It is decided
    but not yet built.
 
@@ -193,8 +198,8 @@ read). The idea has four parts:
   cleared". It is experimental ([activity][orca-activity]).
 - Nimbalyst keeps Awaiting input, Running and Unread apart; "Mark all read" "does not approve requests or answer
   sessions that are awaiting input"; each turn ends with its duration and files changed ([agent window][nim-window]).
-- Claude Code's agent view and Projects have "Ready for review" and a summary per row ([agent view][cc-agentview],
-  [projects][cc-projects]).
+- Claude Code's agent view keeps Needs input apart from Completed, with a summary per row ([agent view][cc-agentview]).
+  Its Projects overview keeps "Waiting on you" apart from "Ready for review" ([projects][cc-projects]).
 - Warp has a mailbox with "Mark all as read" ([notifications][warp-notif]).
 
 **Why first.** All 7 of today's waits are finished turns. Five products converged on keeping "to read" apart from
@@ -231,7 +236,8 @@ macOS owner authentication is his question.
 **From.**
 - Tutti's acceptance ladder, "agent_claimed -> auto_checked -> user_accepted". The agent's claim "is only the
   executor's completion claim", and rework resets it ([issues][tutti-issues]).
-- Conductor's Checks tab, where CI, comments and open todos block the merge ([checks][cond-checks]).
+- Conductor's Checks tab, which gathers CI, comments and open todos as outstanding work before a merge
+  ([checks][cond-checks]).
 - Claude Code's PR card with CI ([desktop][cc-desktop]).
 - Orca's links from a workspace to its issues and PRs, with a red chip when checks fail ([GitHub][orca-github]).
 
@@ -277,6 +283,9 @@ real behind it:
 - The text goes to the agent through the guarded inbox, as the Reply line already does. The inbox delivers only to
   Claude and Codex (`enqueue_input` in `src/inbox.rs`), so the box starts with those two. Other agents keep typing in
   the terminal until they get guarded delivery.
+- The inbox saves a multi-line message, or one over 200 characters, to a file and types a one-line pointer to it
+  (`src/inbox.rs`). So a long message reaches the agent only if it reads that file. Typing multi-line text literally
+  is to be designed.
 
 Two existing pieces are its small versions: the phone's reply box and the single-line Reply in Waiting.
 
@@ -374,7 +383,9 @@ every run is a model turn, as each daily analysis is.
    - an "answer the oldest" bar above the reply box;
    - a hold, not a tap, for a destructive answer.
 2. **Push, only when step 8 is reopened.** Eddie said "later, not now" on 2026-12-16. When it is reopened, these rules:
-   - push only when he is away (not while he types at the Mac, and not while his presence is known);
+   - push only when he is away (not while he types at the Mac, and not while his presence is known). For approvals
+     and questions this goes further than Agent of Empires, which still pushes them; it follows Claude Code and
+     Nimbalyst;
    - only after a wait has lasted a little;
    - a cool-down per conversation;
    - withdraw the push once answered elsewhere;
@@ -383,7 +394,8 @@ every run is a model turn, as each daily analysis is.
 **From.**
 - Agent of Empires:
   - a 5-second hold before pushing, and a default 10-second delay for questions and approvals that can be set;
-  - typing "suppresses pushes for 30 seconds across every device", and a 60-second cooldown per session;
+  - typing "suppresses pushes for 30 seconds across every device", but approval and question pushes are exempt once
+    their delay has passed; and a 60-second cooldown per session;
   - pushes withdrawn once answered elsewhere, except on iPhone and in Safari, where they stay;
   - an 800 ms hold for destructive approvals, and a bar opening the oldest request ([push][aoe-push],
     [controls][aoe-controls]).
@@ -424,7 +436,8 @@ the largest change here and the furthest from his roadmap.
 ### 9. An archive with search, in place of delete
 
 **What.** End and Delete Task archive instead of removing the conversation's record. Search can include the archive,
-and an archived conversation can be resumed.
+and an archived record can be restored. Resuming the same native session works only for agents that have a session id:
+a plain agent's Resume reruns its command with none (docs/AGENTS.md, "Plain agents").
 
 **From.**
 - Orca's session history searches and resumes the transcripts of about 22 agent CLIs ([session history][orca-history]).
@@ -457,9 +470,14 @@ Each question is his to answer. The recommendation is the Scout's and is not dec
    anything. (Idea 1.)
 2. **Outcome line.** On each finished row, use the agent's own closing line with its duration and files changed, which
    is free, or a model-written summary, which spends usage? *Recommendation:* the closing line. (Idea 1.)
-3. **Sign-off.** Keep accepting in his own terminal (as decided on 2026-12-16) and add only the card and "Send back", or
-   also an Accept button behind macOS owner authentication? *Recommendation:* card and Send back first; accept stays
-   in his terminal. (Idea 2.)
+3. **Sign-off.** Three parts:
+   - Keep accepting in his own terminal (as decided on 2026-12-16), or also add an Accept button behind macOS owner
+     authentication?
+   - Does the card keep the switch that hides sign-offs from Waiting (off by default), or always show them?
+   - Is "Send back" only a message with a "sent back" mark, or a rework state of its own in `shifu sign`?
+
+   *Recommendation:* card and Send back first, as a message only; the card shown only when the switch is on; accept
+   stays in his terminal. (Idea 2.)
 4. **Compose box.** Opened on a shortcut or always shown? Does ⌘Enter send and Enter make a new line, as in the
    phone's reply box (`app/remote/main.ts`), or the other way round? *Recommendation:* on a shortcut, with the
    phone's keys. (Idea 4.)
