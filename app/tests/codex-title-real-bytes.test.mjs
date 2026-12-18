@@ -538,3 +538,34 @@ for (const how of ["the window losing focus", "the keyboard going to a field out
     if (!how.startsWith("the window")) expect(await outsideHasKeyboard()).toBe(true);
   });
 }
+
+scene("a press on the title moved from one corner of its cell to the other before its release still opens Shifu's menu", { bytes: REPLY1, labels: LABELS1, delay: 150 }, async ({ page, locate, arrive, shown, reports, drags }) => {
+  const at = await locate(TITLE);
+  const [p, next] = await page.evaluate(([c, r]) => [window.cell(c, r), window.cell(c + 1, r + 1)], [at.column + 3, at.row]);
+  const [w, h] = [next.x - p.x, next.y - p.y];
+  // Whole pixels, as the browser gives them, inside the cell: further than a cell's width and height together.
+  const [left, top] = [p.x - w / 2, p.y - h / 2];
+  const from = { x: Math.ceil(left + 0.01), y: Math.ceil(top + 0.01) };
+  const to = { x: Math.ceil(left + w) - 1, y: Math.ceil(top + h) - 1 };
+  expect(Math.hypot((to.x - from.x) / w, (to.y - from.y) / h)).toBeGreaterThan(1);
+  await arrive(at.column + 3, at.row);
+  await page.mouse.move(from.x, from.y);
+  await page.mouse.down();
+  await page.mouse.move(to.x, to.y, { steps: 4 });
+  await page.mouse.up();
+  await shown();
+  expect(await reports()).toEqual([]);
+  expect(await drags()).toEqual([]);
+});
+
+scene("a click on underlined text that is no file link is not handed to another conversation that took the pane while a read was out", { bytes: BEFORE_TRANSCRIPT, labels: [], delay: 20, status: "running" }, async ({ page, locate, arrive, click, reports }) => {
+  const at = await locate(TITLE);
+  await arrive(at.column + 4, at.row);
+  await click();
+  await page.waitForTimeout(40);
+  await page.evaluate(() => { window.lookup.delay = 600; });
+  await page.waitForTimeout(70);
+  await page.evaluate(() => window.setAgent({ session_id: "another-conversation" }));
+  await page.waitForTimeout(900);
+  expect(await reports()).toEqual([]);
+});

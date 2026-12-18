@@ -487,10 +487,10 @@ export class TerminalPanel implements IContentRenderer {
       if (held.link) this.activateHeld(held);
     };
     // The window losing focus ends the hold: nothing is sent and no menu opens over where the person went. While a
-    // button is down, so does the mouse moving with no button down (the release went elsewhere). Moved further than
-    // a cell from the press before the answer, it is a drag, such as a selection, which is no click on a title: the
-    // program gets the press now, so that it sees the motion that follows (xterm reports a drag only once it has seen
-    // the press). A hand's tremor stays a click.
+    // button is down, so does the mouse moving with no button down (the release went elsewhere). Moved out of the
+    // cell pressed and further than a cell from the press before the answer, it is a drag, such as a selection, which
+    // is no click on a title: the program gets the press now, so that it sees the motion that follows (xterm reports
+    // a drag only once it has seen the press). A hand's tremor stays a click.
     const lost = (e: Event) => {
       if (e.type === "blur") return held.end();
       const press = held.events[held.events.length - 1];
@@ -498,6 +498,8 @@ export class TerminalPanel implements IContentRenderer {
       const move = e as MouseEvent;
       if (move.buttons === 0) return held.end();
       if (held.link || !(move.buttons & 1)) return;
+      const cell = this.cellAt(move, held.screen);
+      if (cell?.x === held.at.x && cell.y === held.at.y) return;
       const box = held.screen.getBoundingClientRect();
       const across = ((move.clientX - press.clientX) * this.term.cols) / box.width;
       const down = ((move.clientY - press.clientY) * this.term.rows) / box.height;
@@ -601,10 +603,11 @@ export class TerminalPanel implements IContentRenderer {
     // the keyboard on a press, and the person has moved on. A window in the background keeps its focused element.
     const keyboard = document.activeElement;
     if (!keyboard || !this.element.contains(keyboard)) return;
-    // Nor when the text pressed is no longer there, or no longer under the place pressed (the terminal moved):
-    // the press would land on something else.
+    // Nor when the text pressed is no longer there, or no longer under the place pressed (the terminal moved), or
+    // another conversation has the pane: the press would land on something else.
     const cell = this.cellAt(held.events[0], held.screen);
     if (!this.titleInPlace(held.title) || cell?.x !== held.at.x || cell.y !== held.at.y) return;
+    if (findAgent(this.name)?.session_id !== held.session) return;
     this.replayingPress = true;
     try {
       for (const e of held.events) (e.type === "mousedown" ? held.screen : document).dispatchEvent(new MouseEvent(e.type, e));
