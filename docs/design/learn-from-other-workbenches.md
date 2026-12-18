@@ -27,7 +27,7 @@ SHIFU_BIN=/Users/rico/Applications/Shifu.app/Contents/Resources/bin/shifu \
 | Conversations | 22 | 21 (4 running, 4 idle, 6 exited) |
 | Waiting on Eddie, as `shifu status` counts it | 15 | 7 |
 | ...finished turns that ask nothing (`wait_kind: turn_done`) | not measurable then | **7 of 7** |
-| ...approvals, questions, or open `shifu ask --you` questions | at least 5 | 0 |
+| ...approvals, questions, or open `shifu ask --you` questions | 0 approvals; 5 replies ended on a question mark, which bounds nothing | 0 |
 | Waits over a day old | 10 | 1 (the oldest 1.1 days) |
 | Tasks awaiting his master sign-off | 8 | **10** |
 
@@ -41,7 +41,8 @@ What the snapshot says, from one sample only:
   How many of the seven he has already opened in the window is unknown: those marks live in the window
   (`app/src/waitingseen.ts`), which the CLI cannot see.
 - **This is roadmap item 2, the "while you were away" view.** It is where the ranked ideas start.
-- **The six exited conversations give no reason.** Whether each was ended on purpose or crashed is unknown
+- **The six exited conversations give no reason.** None of them was put to sleep by Shifu (the census's `asleep`
+  count is 0). Whether each was ended on purpose or crashed is unknown
   ([#414](https://github.com/Nalu-Lab/shifu/issues/414) item 4).
 
 ### How the platforms were read
@@ -81,7 +82,7 @@ Each platform below was kept because it shows several agents side by side to one
 | **Orca** (1.4.258 here; docs read for later versions) | Named by Eddie. The broadest workbench, and the one Shifu already borrows from. |
 | **Tutti** (tutti-os) | The likely "tuttui". Its strength is coordination and acceptance of agents' work. |
 | **Agent of Empires** | The most active terminal-based manager (v1.29.0, [releases][aoe-releases]). It is tmux-based like Shifu, has a phone web client, and has the most worked-out push rules. |
-| **Conductor** | A Mac app for parallel agents in worktrees. It nearly shut down in November 2026, then reversed ([announcement][cond-back]). It has the strongest review-and-merge flow. |
+| **Conductor** | A Mac app for parallel agents in worktrees. In November 2026 it announced it was joining Meta and closing its Cloud service, then said it would keep developing Conductor ([announcement][cond-back]). It has the strongest review-and-merge flow. |
 | **Nimbalyst** | It replaced Crystal in February 2026 ([repo][crystal]). Its attention model is closest to "Waiting for you". |
 | **Codex app**, **Claude Code**, **Warp** | The agent makers' and a terminal maker's own answers to "many agents, one person". |
 
@@ -126,13 +127,13 @@ Short labels used in the tables:
 
 | Area | Conductor | Nimbalyst | Codex app | Claude Code | Warp |
 |---|---|---|---|---|---|
-| Knowing what needs you | "Needs input" in the sidebar, unread marks, sounds, status groups ([status][cond-status]). No system notifications found. | Separate groups: Awaiting input, Running, Unread. "Mark all read" never answers anything. Notifies when you have stepped away ([agent window][nim-window]). | An Activity view of unread, running and waiting chats; alerts set per type ([notifications][codex-notif]). | Agent view puts sessions that need input at the top and notifies while it is open ([agent view][cc-agentview]). | Complete, Request and Error notifications; a mailbox with Unread and Errors filters and "Mark all as read"; only the parent agent notifies ([notifications][warp-notif]). |
-| Answering, desktop and phone | iOS app paired by a single-use QR code, end-to-end encrypted: read, send, stop. No approvals or push documented ([remote][cond-remote]). | One prompt with several fields, the same on desktop and iOS ([prompts][nim-prompts]). Push only when away; a Lock Screen list ranked by how long each waited ([mobile][nim-mobile]). | ChatGPT phone app through a relay: approve commands, see diffs ([announcement][codex-anywhere]). Users ask for push on approvals ([forum][codex-push-req]). | Remote Control. Pushes are skipped while you type, and a presence file stops question and permission pushes while you are at the machine. Transcripts are stored on Anthropic's servers ([remote control][cc-remote]). | `/remote-control` gives a link a phone browser opens; viewers can approve commands ([remote][warp-remote]). |
+| Knowing what needs you | "Needs input" in the sidebar ([docs][cond-llms]), unread marks ([0.25.11][cond-unread]), completion sounds ([0.52.0][cond-sounds]), status groups ([0.35.0][cond-status]). No system notifications found. | Separate groups: Awaiting input, Running, Unread. "Mark all read" never answers anything. Notifies when you have stepped away ([agent window][nim-window]). | An Activity view of unread, running and waiting chats; alerts set per type ([notifications][codex-notif]). | Agent view puts sessions that need input at the top and notifies while it is open ([agent view][cc-agentview]). | Complete, Request and Error notifications; a mailbox with Unread and Errors filters and "Mark all as read"; only the parent agent notifies ([notifications][warp-notif]). |
+| Answering, desktop and phone | iOS app paired by a single-use QR code, end-to-end encrypted: read, send, stop. No approvals or push documented ([remote][cond-remote]). | One prompt with several fields, the same on desktop and iOS ([prompts][nim-prompts]). Push only when away; a Lock Screen list ranked by how long each waited ([mobile][nim-mobile]). | ChatGPT phone app through a relay: approve commands, see diffs ([announcement][codex-anywhere]). Users ask for push on approvals ([forum][codex-push-req]). | Remote Control. Pushes are skipped while you type, and a presence file stops question and permission pushes while you are at the machine. Transcripts are stored on Anthropic's servers ([remote control][cc-remote]). | `/remote-control` gives a link a phone browser opens; viewers given edit access can approve commands, others only watch ([remote][warp-remote]). |
 | Seeing what happened while away | A checkpoint before each reply in a private git ref ([checkpoints][cond-checkpoints]). | Each turn ends with a line of duration, files and lines changed ([agent window][nim-window]). | The scheduled-runs view acts as an inbox with unread marks ([automations][codex-auto]). | A model rewrites each session's one-line summary at the end of every turn ([agent view][cc-agentview]). "Waiting on you" and "Ready for review" ([projects][cc-projects]). | A panel of Working, Blocked, Failed and Success, filtered by source; unattended runs end as Blocked ([management][warp-manage]). |
 | Several agents on one task | Agents create workspaces, message each other and set statuses ([0.95.0][cond-095]). | A lead starts teammates and waits for them ([teams][nim-teams]). | A thread runs locally or in its own worktree. Cloud best-of-N: not verified. | A coordinator splits work into threads. Telling it to proceed does not answer a thread's permission prompt ([projects][cc-projects]). | A tab and worktree per agent; `/orchestrate` for parent and child agents ([multiple agents][warp-multi]). |
 | Review and merge | A Checks tab gathering CI, review comments and open todos, outstanding work that may block or discourage a merge; "Ship it" ([review][cond-review], [checks][cond-checks]). | Keep or revert each file, a merge button; a PR mode with checks ([worktrees][nim-worktrees]). | A review pane; line comments go back as a message ([review][codex-review]). | Desktop diff with "+" comments sent together; a PR card with CI and "merge when ready" ([desktop][cc-desktop]). | Several inline comments fixed in one pass ([blog][warp-agents3]). |
 | Onboarding | A setup script per repository and a port per workspace ([first workspace][cond-first]). | Built-in sign-in and a guided quickstart ([quickstart][nim-quickstart]). | Imports setup from Claude Code and Cursor ([import][codex-import]). | `/mobile` shows a QR code to the app ([mobile][cc-mobile]). | The agent toolbar appears when it detects an agent ([notifications][warp-notif]). |
-| Input | Attachments, @-files, on-device voice ([0.106.0][cond-0106]). | Dictation; Enter does not send while a CJK input method is composing ([releases][nim-releases]). | An input-method scrolling fix on Dec 17 ([changelog][codex-changelog]). | Files dropped on the desktop app, voice in beta ([desktop][cc-desktop]). A terminal input-method bug, since fixed ([#22853][cc-ime]). | Voice you review before it is sent, images, and a rich input editor on Ctrl+G, for Claude Code and Codex too ([voice][warp-voice]). |
+| Input | Attachments, @-files, on-device voice ([0.106.0][cond-0106]). | Dictation; Enter does not send while a CJK input method is composing ([releases][nim-releases]). | An input-method scrolling fix on Dec 17, in Codex CLI 0.179.0, not the desktop app ([changelog][codex-changelog]). | Files dropped on the desktop app, voice in beta ([desktop][cc-desktop]). A terminal input-method bug, since fixed ([#22853][cc-ime]). | Voice you review before it is sent, images, and a rich input editor on Ctrl+G, for Claude Code and Codex too ([voice][warp-voice]). |
 | Triggers | From a GitHub or Linear issue; scheduled routines in its Cloud, whose status is unclear ([0.85.0][cond-085]). | Markdown automations on a schedule, only while the app is open ([automations][nim-auto]). | RRULE schedules; a thread automation comes back to the same chat ([automations][codex-auto]). | Cloud routines: schedule, an API call with text, GitHub events ([routines][cc-routines]). Desktop tasks: one catch-up run, skipped runs show why ([scheduled][cc-sched]). | Cron, Slack, Linear, GitHub and API starts for cloud agents ([triggers][warp-triggers]). |
 
 ### Where Shifu is already ahead
@@ -143,8 +144,8 @@ Short labels used in the tables:
   cancelled if the screen changed. Agent of Empires' keys answer "the first pending approval"
   ([controls][aoe-controls]). The phone does not have this yet: it still sends raw keys and text, which decision
   queue step 7 is to fix.
-- **"Not now" has no counterpart in the docs read.** Agent of Empires says it has no snooze or quiet hours
-  ([push][aoe-push]).
+- **"Not now" has no counterpart in the docs read.** The research found no snooze or quiet hours in Agent of
+  Empires' push guide ([push][aoe-push]), which does not rule them out either.
 - **There is no account and no telemetry.** Vibe Kanban's users objected to both ([HN][vk-hn], [issue][vk-login]).
 - **Agents keep their real terminals.** Tutti drives Claude Code through its SDK instead
   ([architecture][tutti-sdk]).
@@ -179,7 +180,9 @@ real app goes under "Not verified".
 **What.** Waiting today mixes approvals and questions (things only Eddie can unblock) with finished turns (things to
 read). The idea has four parts:
 1. **Separate the finished turns.** They become their own "unread" group, in Waiting or in the per-task catch-up line.
-   Each row says what came out: the agent's own closing line, which Shifu keeps today. It could add how long the
+   Each row says what came out: the agent's own closing line, which Shifu keeps today. A turn that stopped without
+   one says "no closing line": `last_message` can still hold the previous turn's (`src/inbox.rs`), and must not be
+   shown as this turn's result. It could add how long the
    turn ran and which files the turn changed. Shifu records neither today. Both need something kept at the turn's
    start: the time, and a baseline of the worktree to compare against, counting committed, staged and untracked
    files. That is to be designed; a plain `git diff` shows only unstaged edits, including ones the turn did not make.
@@ -543,6 +546,9 @@ Each question is his to answer. The recommendation is the Scout's and is not dec
 [aoe-suggested]: https://www.agent-of-empires.com/guides/suggested-sessions/
 [cond-back]: https://www.conductor.build/announcement
 [cond-status]: https://www.conductor.build/changelog/0.35.0-workspace-status
+[cond-llms]: https://www.conductor.build/llms-full.txt
+[cond-unread]: https://www.conductor.build/changelog/0.25.11-fetch-comments-from-github-mark-workspaces-as-unread
+[cond-sounds]: https://www.conductor.build/changelog/0.52.0-sounds-colors
 [cond-remote]: https://www.conductor.build/docs/reference/remote-control
 [cond-checkpoints]: https://www.conductor.build/docs/reference/checkpoints
 [cond-095]: https://www.conductor.build/changelog/0.95.0-agents-that-manage-your-local-workspaces
