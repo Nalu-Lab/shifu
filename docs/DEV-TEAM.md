@@ -140,6 +140,17 @@ kept here.
     browser list.
   - The package check measures the last release from its published zip and never builds it.
   - CI runs the desktop browser scenes in parallel jobs (#501).
+  - Goals, measured at every eval on #454 from GitHub's own times (today's figure in brackets):
+    1. A P1 or P2 fix started the day it is filed merges within 1.5 hours, as a median [3.2 h over 7 issues], and
+       none takes over 3 hours without the Lead cutting it back or asking Eddie [4 of 7 did].
+    2. Blocked independent reviews average at most 0.5 per merged pull request [15 over 12], and none needs more than
+       three reviews [#478 needed ten, #496 four].
+    3. The slowest CI check of a push takes at most 6 minutes [12.4–15.4 min].
+    4. A Builder marks a P2 fix ready within an hour of starting [80–116 min].
+    5. A release is offered in the app within 90 minutes of its pull request opening, and the package check takes
+       at most 30 minutes [83 min].
+    6. Speed does not cost quality: no P0 or P1 reaches a release, and the P2s that Eddie or the post-release check
+       find after a release do not rise [0.4.31: three, #491, #494 and #495].
 
 ## What every role keeps to
 
