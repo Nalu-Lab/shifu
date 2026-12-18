@@ -2,6 +2,17 @@
 
 [Back to Shifu](../README.md)　[中文](#中文)
 
+## 0.4.31 preview · December 18, 2026
+
+- Pending sign-offs are hidden by default, including after a restart. Turn on “Show sign-offs in the sidebar” in Appearance to see them. Approvals and questions stay visible.
+- "Waiting for you" is easier to read and use. Each row's title has the first line to itself instead of being cut to about ten letters, and **Not now** moves to the end of the line with the answer buttons and Reply…. Picking "In an hour" right after opening Not now in a scrolled sidebar is no longer refused as "The list just changed"; when a pick is refused, the menu closes so the message can be seen. When shown (Appearance → Show sign-offs in the sidebar), tasks awaiting your sign-off take one line each (two in a narrow sidebar; task, who signed and what they checked, age, Open), newest first, with only the newest three shown until **Show all**; the sign command is shown once above them, and hovering a row shows that task's own command. After you answer a question with a button, the other options and the Other… field are plainly greyed out and your choice is ticked; if sending fails they are offered again.
+- Shifu recognizes bold, italic and inline-code file titles in Codex replies. The file menu lets you choose another app, and previews open beside the conversation when space allows.
+- A click on a file title in a Codex reply, made as the reply appears and before Codex has recorded it, no longer goes to Codex, which opened the file in its own reader: Shifu's file menu opens as usual. A click on a title followed at once by a click elsewhere (the sidebar, another tab) no longer goes to Codex either, and no menu opens over where you went; after a click on other underlined text, the keyboard is no longer pulled back into the conversation.
+- `shifu sign help` (and a sign-off whose whole text is the one word help or usage) now prints usage instead of recording a sign-off that says "help"; `shifu sign -h` and `--help` print usage as before. Only the `shifu` CLI needs updating.
+- 0.4.4 and later can update to this version from inside the app. From 0.4.7 on the signature is the same and every permission is kept; coming from 0.4.4–0.4.6, turn Accessibility and Screen Recording back on for the Computer Use helper in System Settings → Privacy & Security, and macOS may ask again for folders such as Desktop. If the prompts keep coming, see [macOS permissions across updates](MACOS-PERMISSIONS.md).
+
+Built by GitHub from the public source, signed with Apple's Developer ID and notarized by Apple; see BUILD-INFO.json in the package.
+
 ## 0.4.30 preview · December 16, 2026
 
 - "Waiting for you" rows have **Not now**: put a wait aside for an hour, until this evening (18:00) or until tomorrow morning (09:00). It leaves the list, the Dock badge and ⌘J until then and comes back as not opened; a new wait from the same conversation shows at once. The snooze is kept in Shifu's home, so `shifu status` lists it under "Snoozed" and `shifu jump` skips it. Tasks awaiting your sign-off are listed read-only at the end of "Waiting for you": **Open** shows the task, and you still sign in your own terminal with `shifu sign --master`.
@@ -471,6 +482,17 @@ Finder standalone rename editors can now be observed, edited and committed; veri
 ## 中文
 
 [回到 Shifu](../README.zh-CN.md)
+
+### 0.4.31 预发布 · 2026-12-18
+
+- 侧栏默认隐藏待签收任务，重启后也不会再列出历史签收。需要时可在「外观」勾选「在侧栏显示待签收任务」。审批和提问照常显示。
+- 「在等你」更好用了：每行的标题独占第一行，不再被截成十来个字，「稍后」移到答复按钮和「回复…」那一行的末尾；侧栏滚动时，刚打开「稍后」就选「1 小时后」不会再被误拒成「列表刚刚变了」，真被拒时菜单收起，说明看得见。在「外观」打开「在侧栏显示待签收任务」后，等你签字的任务每个只占一行（侧栏很窄时两行；任务、谁签的和检查了什么、多久以前、「打开」），最新的在前，超过 3 个时只列 3 个并给「显示全部」；签字命令在这组上面只说一次，悬停一行可看这个任务自己的命令。按选项答复后，其他选项和「其他答复…」明显变灰、选中的那个打勾，发送失败时恢复。
+- 在 Codex 回复里点击加粗、斜体或带代码的文件标题，可以在菜单中选择其他应用。空间足够时，视频、PDF、网页和其他预览会在对话旁边打开。
+- 在 Codex 回复里点文件标题，回复刚出现、Codex 还没把它记进记录时就点，这一下不再交给 Codex 用它自己的阅读器打开，照常弹出 Shifu 的文件菜单。点了标题又马上点别处（侧栏、另一个标签）时，这一下也不再交给 Codex，也不会在你去的地方弹出菜单；点的是其他带下划线的文字时，键盘不会再被拉回对话。
+- `shifu sign help`（以及检查内容只有 help 或 usage 一个词时）现在打印用法，不再记下一条内容为「help」的签字；`shifu sign -h`、`--help` 照旧打印用法。只需要更新 `shifu` 命令行。
+- 0.4.4 及之后的版本可以在 App 里直接更新到这一版。从 0.4.7 起签名相同，授权全部保留；从 0.4.4–0.4.6 更新过来时，Computer Use 助手要在「系统设置 → 隐私与安全性」里重新打开「辅助功能」和「屏幕录制」，macOS 也可能再问一次桌面等文件夹的访问；反复弹出时见 [macOS 权限说明](MACOS-PERMISSIONS.md)。
+
+本包由 GitHub 云端从公开源码构建，用 Apple 开发者证书签名并经 Apple 公证；构建来源见包内 BUILD-INFO.json。
 
 ### 0.4.30 预发布 · 2026-12-16
 
