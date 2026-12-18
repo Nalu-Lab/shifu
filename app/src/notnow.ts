@@ -53,6 +53,13 @@ export class NotNow {
       if (this.menu.hidden) this.show(); else this.close();
     });
     this.element.append(this.open, this.menu);
+    // Keyboard focus that moves on past the times closes them, so it never rests on a button they cover (the next
+    // row's answers lie under them). Focus that goes nowhere (a press on something that takes no focus) leaves them
+    // open: the outside press closes them, and a press on a time is a pick.
+    this.element.addEventListener("focusout", (e) => {
+      const to = e.relatedTarget;
+      if (!this.menu.hidden && to instanceof Node && !this.element.contains(to)) this.close();
+    });
     // The row opens its conversation on a click; a press here is this control's own.
     this.element.addEventListener("click", (e) => e.stopPropagation());
     this.element.addEventListener("keydown", (e) => {

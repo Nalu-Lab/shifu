@@ -2013,6 +2013,65 @@ scene("a menu whose row was reordered and then leaves the list is still a menu g
   expect(await lower.getByRole("textbox").inputValue()).toBe("half a thought");
 });
 
+for (const width of [248, 180]) {
+  scene(`at ${width} px, Tab out of the times opened from the keyboard closes them: focus never rests on the next row's answer under them`, async (open) => {
+    const page = await open(twoFinished());
+    await page.setViewportSize({ width: 1200, height: 700 });
+    await page.evaluate(`import("/src/fontsize.ts").then((m) => m.setFontSizes({ sidebarWidth: ${width}, sidebar: 100 }))`);
+    await expect.poll(() => listed(page)).toEqual(["Review release PR", "Login bug"]);
+    const upper = waitRow(page, "Review release PR");
+    await upper.getByRole("button", { name: "Not now", exact: true }).focus();
+    await settle(page);
+    await page.keyboard.press("Enter");
+    await expect.poll(() => upper.locator(".wait-snooze-menu").isVisible()).toBe(true);
+    // Through the times and on: once focus is past them they are closed, and what has it is in sight.
+    const where = () => page.evaluate(() => {
+      const a = document.activeElement;
+      const b = a.getBoundingClientRect();
+      const top = document.elementFromPoint(b.left + b.width / 2, b.top + b.height / 2);
+      return { row: a.closest(".wait-row")?.querySelector(".wait-task")?.textContent ?? null, inNotNow: !!a.closest(".wait-snooze"),
+        button: a.tagName === "BUTTON", text: a.textContent, covered: !a.contains(top),
+        open: !!document.querySelector(".wait-snooze-menu:not([hidden])") };
+    });
+    let at = await where();
+    for (let i = 0; i < 12 && !(at.row === "Login bug" && at.button); i++) {
+      await page.keyboard.press("Tab");
+      at = await where();
+      if (!at.inNotNow) {
+        expect(at.open, `focus on ${at.text}`).toBe(false);
+        expect(at.covered, `focus on ${at.text}`).toBe(false);
+      }
+    }
+    expect(at.row).toBe("Login bug");
+    // Return answers the row whose button is in sight and has the focus.
+    await page.keyboard.press("Enter");
+    await expect.poll(() => replyCalls(page)).toHaveLength(1);
+    expect((await replyCalls(page))[0]).toMatchObject({ name: "claude-s", waitId: "wait-S", text: at.text });
+  });
+}
+
+for (const [width, size] of [[180, 100], [180, 150], [248, 150]]) {
+  scene(`at ${width} px and ${size} % text the reply editor fits the sidebar: opening it makes nothing scroll sideways`, async (open) => {
+    const page = await open(twoFinished());
+    await page.setViewportSize({ width: 1200, height: 700 });
+    await page.evaluate(`import("/src/fontsize.ts").then((m) => m.setFontSizes({ sidebarWidth: ${width}, sidebar: ${size} }))`);
+    await expect.poll(() => listed(page)).toEqual(["Review release PR", "Login bug"]);
+    const lower = waitRow(page, "Login bug");
+    const reply = lower.getByRole("button", { name: "Reply…", exact: true });
+    const side = page.locator(".side-scroll");
+    const sideways = () => side.evaluate((s) => s.scrollWidth - s.clientWidth);
+    // At 180 px and 150 % a task row's state already reaches 2 px past the edge, before any editor opens.
+    const before = await sideways();
+    if (size === 100) expect(before).toBe(0);
+    await reply.scrollIntoViewIfNeeded();
+    await reply.click();
+    await expect.poll(() => lower.locator(".wait-reply-form").isVisible()).toBe(true);
+    expect(await sideways()).toBeLessThanOrEqual(before);
+    const [box, form] = [await side.boundingBox(), await lower.locator(".wait-reply-form").boundingBox()];
+    expect(form.x + form.width).toBeLessThanOrEqual(box.x + box.width + 1);
+  });
+}
+
 scene("Show all from the keyboard takes it to the first sign-off it shows; Show fewer stays in view", async (open) => {
   const sample = twoFinished();
   const many = Array.from({ length: 30 }, (_, n) => task(`t-many-${n}`, `Signed task ${n}`, 10 + n, []));

@@ -5179,7 +5179,7 @@ body.fullscreen.side-hidden .team-bar {
 .wait-actions:not(:has(> :not([hidden], .covered, :empty))) { display: none; }
 .wait-actions > .ask-reply:not([hidden]), .wait-actions > .wait-reply:not([hidden]):not(.covered) { display: contents; }
 .wait-actions .wait-reply-quick { margin-right: 2px; }
-.wait-actions .wait-reply-form { flex: 1 1 100%; margin-top: 0; }
+.wait-actions .wait-reply-form { flex: 1 1 100%; min-width: 0; margin-top: 0; }
 /* Other… keeps one size (.ask-other), empty, focused or holding a draft: a row that changed size as one typed would
    refuse the Send pressed right after (onetap.ts). Open and Not now follow it, on the next line when they do not fit. */
 .wait-actions :is(.wait-reply-status, .ask-status, .wait-snooze-status) { order: 1; flex: 1 1 100%; padding-left: 0; }
