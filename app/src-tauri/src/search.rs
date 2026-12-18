@@ -511,6 +511,18 @@ pub struct CodexFileLink {
     pub target: String,
 }
 
+/// A title of a link in a recent Codex reply, as the app matches it to underlined text: a local file's
+/// (`codex_file_link_labels`), or, with `other`, any other link's (a web page, a bookmark), which Codex opens itself.
+/// The other ones tell the app that the transcript already has the reply a title is in: Codex writes a reply there
+/// only once it has finished it, and a title it is still writing may be a file's (#494).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct CodexLinkLabel {
+    #[serde(flatten)]
+    pub link: CodexFileLink,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub other: bool,
+}
+
 /// `main.rs` of `main.rs:42` or `main.rs:42:7`: what is left when a line number (and column) is taken off the end
 /// of a bare file name with an extension, as `parseLinkTarget` in `app/src/links.ts` reads it. `None` for anything
 /// else, so `localhost:3000` and `mailto:42` stay what they are.
@@ -607,6 +619,16 @@ fn file_link_labels(text: &str, labels: &mut Vec<CodexFileLink>) {
     });
 }
 
+/// The titles of the links that are not to local files, at most 256 different ones (web citations can be many).
+fn other_link_labels(text: &str, labels: &mut Vec<CodexFileLink>) {
+    markdown_links(text, |label, target| {
+        if local_file_target(target) || labels.iter().any(|link| link.label == label && link.target == target) { return }
+        if labels.len() < 256 {
+            labels.push(CodexFileLink { label: label.to_string(), target: target.to_string() });
+        }
+    });
+}
+
 /// Scan all recent links after collection: a label also used for a web page or bookmark could be either, so the
 /// click stays with Codex.
 fn reject_conflicting_file_labels(text: &str, labels: &mut [CodexFileLink]) {
@@ -642,20 +664,28 @@ impl SearchCache {
 
     /// File labels from this Codex session's recent complete replies, including labels beyond the sidebar excerpt.
     pub fn codex_file_link_labels(&self, session: &Session<'_>) -> Vec<CodexFileLink> {
+        self.codex_link_labels(session).into_iter().filter(|l| !l.other).map(|l| l.link).collect()
+    }
+
+    /// `codex_file_link_labels`, then the titles of the other links in the same replies (`CodexLinkLabel`).
+    pub fn codex_link_labels(&self, session: &Session<'_>) -> Vec<CodexLinkLabel> {
         if session.kind != "codex" {
             return Vec::new();
         }
         let mut labels = Vec::new();
+        let mut others = Vec::new();
         self.each(std::slice::from_ref(session), |_, idx| {
             for message in idx.msgs.iter().rev().filter(|m| !m.user).take(32) {
                 file_link_labels(&message.text, &mut labels);
+                other_link_labels(&message.text, &mut others);
             }
             for message in idx.msgs.iter().rev().filter(|m| !m.user).take(32) {
                 reject_conflicting_file_labels(&message.text, &mut labels);
             }
         });
         labels.retain(|link| local_file_target(&link.target));
-        labels
+        let files = labels.into_iter().map(|link| CodexLinkLabel { link, other: false });
+        files.chain(others.into_iter().map(|link| CodexLinkLabel { link, other: true })).collect()
     }
 
     /// Questions in these Codex sessions still waiting for an explicit answer, even while work continues.
@@ -1558,6 +1588,39 @@ mod tests {
             CodexFileLink { label: "PDF 审阅".into(), target: "/cv/agent.pdf".into() },
             CodexFileLink { label: "PDF 审阅".into(), target: "/cv/data.pdf".into() },
         ]);
+    }
+
+    #[test]
+    fn other_link_titles_come_after_the_file_titles_flagged_and_bounded() {
+        let dir = crate::test_dir::TestDir::new("shifu-other-labels");
+        let a = dir.path().join("a.jsonl");
+        let message = |text: &str| format!("{}\n", serde_json::json!({"type":"response_item","payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":text}]}}));
+        // A web page, a bookmark, a file, the same web page again, and a title used for a file and a web page.
+        let reply = "[文档](https://example.com/doc) [上面](#top) [报告](/r/a.docx) [文档](https://example.com/doc) [两用](/r/b.md) [两用](https://example.com/b)";
+        std::fs::write(&a, message(reply)).unwrap();
+        let cache = SearchCache::default();
+        cache.paths.lock().unwrap().insert(("codex".into(), "a".into()), Lookup::Found(a.clone()));
+        let session = Session { agent: "one", kind: "codex", session_id: "a" };
+        let link = |label: &str, target: &str, other| CodexLinkLabel { link: CodexFileLink { label: label.into(), target: target.into() }, other };
+        let labels = cache.codex_link_labels(&session);
+        assert_eq!(labels, vec![
+            link("报告", "/r/a.docx", false),
+            link("文档", "https://example.com/doc", true),
+            link("上面", "#top", true),
+            link("两用", "https://example.com/b", true),
+        ]);
+        // What the app reads: `other` only on the other links.
+        assert_eq!(serde_json::to_value(&labels[..2]).unwrap(), serde_json::json!([
+            {"label": "报告", "target": "/r/a.docx"},
+            {"label": "文档", "target": "https://example.com/doc", "other": true},
+        ]));
+        assert_eq!(cache.codex_file_link_labels(&session), vec![CodexFileLink { label: "报告".into(), target: "/r/a.docx".into() }]);
+        assert!(cache.codex_link_labels(&Session { kind: "claude", ..session }).is_empty());
+
+        let mut others = Vec::new();
+        for i in 0..300 { other_link_labels(&format!("[ref{i}](https://example.com/{i}) [file{i}](a{i}.md)"), &mut others); }
+        assert_eq!(others.len(), 256);
+        assert!(others.iter().all(|l| l.target.starts_with("https://")));
     }
 
     #[test]

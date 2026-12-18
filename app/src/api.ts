@@ -187,7 +187,9 @@ export const fullscreenInset = () => invoke<FullscreenInset>("fullscreen_inset")
 export const pathReveal = (path: string) => invoke<void>("path_reveal", { path });
 export const pathsResolve = (paths: string[], cwd: string) =>
   invoke<({ path: string; is_dir: boolean } | null)[]>("paths_resolve", { paths, cwd });
-export type CodexFileLink = { label: string; target: string };
+/** A title of a link in a recent Codex reply: a local file's, or, with `other`, any other link's (a web page, a
+ *  bookmark), which only tells that the transcript has the reply it is in (`CodexLinkLabel` in search.rs, #494). */
+export type CodexFileLink = { label: string; target: string; other?: boolean };
 export const codexFileLinkLabels = (name: string, sessionId: string) =>
   invoke<CodexFileLink[]>("codex_file_link_labels", { name, sessionId });
 export const pathOpenWith = (path: string) => invoke<void>("path_open_with", { path });

@@ -23,7 +23,9 @@ export function closeMenu(): void {
   close?.();
 }
 
-export function showMenu(x: number, y: number, items: MenuItem[]): void {
+/** `onClose` is told when the menu goes, whatever closes it: a choice, Escape, a press elsewhere, the window losing
+ *  focus, or another menu in its place. */
+export function showMenu(x: number, y: number, items: MenuItem[], onClose?: () => void): void {
   closeMenu();
   const menu = document.createElement("div");
   menu.className = "popup ctx-menu";
@@ -90,5 +92,6 @@ export function showMenu(x: number, y: number, items: MenuItem[]): void {
     window.removeEventListener("blur", closeMenu);
     menu.remove();
     close = null;
+    onClose?.();
   };
 }

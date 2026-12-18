@@ -291,10 +291,11 @@ function renderedLabelStart(text: string, link: FoundLink, breaks: readonly numb
   return action ? rowStart + prefix.indexOf(action[1]) : link.start;
 }
 
-/** Full underlined Codex titles use the source session's unambiguous file destination. A title that ran into the
- *  pane's edge carries on in the rows glued below it; a row that is a title by itself is never joined to the next. */
-export function underlinedFileLinks(text: string, cells: readonly Placed[], source: readonly CodexFileLink[]): FoundLink[][] {
-  const links: FoundLink[][] = [];
+/** The underlined titles in glued text, as string indices, end exclusive. A title that ran into the pane's edge
+ *  carries on in the rows glued below it when that makes a title of `source`; a row that is a title by itself is
+ *  never joined to the next. */
+function underlinedTitles(text: string, cells: readonly Placed[], source: readonly CodexFileLink[]): { start: number; end: number }[] {
+  const titles: { start: number; end: number }[] = [];
   for (let start = 0; start < text.length; start++) {
     if (!cells[start]?.underlined) continue;
     let end = start + 1;
@@ -308,6 +309,16 @@ export function underlinedFileLinks(text: string, cells: readonly Placed[], sour
       while (more < text.length && cells[more]?.underlined && cells[more].y === y) more++;
       if (known(more)) end = more;
     }
+    titles.push({ start, end });
+    start = end - 1;
+  }
+  return titles;
+}
+
+/** Full underlined Codex titles use the source session's unambiguous file destination (see `underlinedTitles`). */
+export function underlinedFileLinks(text: string, cells: readonly Placed[], source: readonly CodexFileLink[]): FoundLink[][] {
+  const links: FoundLink[][] = [];
+  for (const { start, end } of underlinedTitles(text, cells, source)) {
     const label = text.slice(start, end);
     const targets = source.filter((item) => item.label === label)
       .map((item) => parseLinkTarget(item.target, true))
@@ -319,9 +330,18 @@ export function underlinedFileLinks(text: string, cells: readonly Placed[], sour
       // The file menu resolves these spellings when the title is clicked.
       links.push(files.flatMap(({ paths, line }) => paths.map((target): FoundLink => ({ kind: "path", target, line, start, end, files }))));
     }
-    start = end - 1;
   }
   return links;
+}
+
+/** The links of `source`, of any kind, whose title is the underlined text at cell `at` (1-based) of glued text, read
+ *  as `underlinedFileLinks` reads titles: none when the transcript `source` came from does not have that title. */
+export function titleLinksAt(text: string, cells: readonly Placed[], source: readonly CodexFileLink[], at: { x: number; y: number }): CodexFileLink[] {
+  const title = underlinedTitles(text, cells, source).find(({ start, end }) =>
+    cells.slice(start, end).some((cell) => cell.y === at.y && cell.x <= at.x && at.x < cell.x + cell.w));
+  if (!title) return [];
+  const label = text.slice(title.start, title.end);
+  return source.filter((item) => item.label === label);
 }
 
 type LinkLabelScope = Pick<AgentView, "name" | "kind" | "session_id" | "status_since" | "last_message">;

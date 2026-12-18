@@ -11,7 +11,7 @@ import { createServer } from "vite";
 
 const connector = process.env.SHIFU_TEST_CONNECTOR;
 const bytesOf = (name) => readFileSync(new URL(`./fixtures/codex-title/${name}`, import.meta.url));
-const fixture = (name) => bytesOf(name).toString("base64");
+const fixture = (bytes) => (Buffer.isBuffer(bytes) ? bytes : bytesOf(bytes)).toString("base64");
 // The reply links this file, by the path the recording shows.
 const PATH = "/private/tmp/tester-000/s/000000000000/scratchpad/issue-335/codexrun/中文目录/主稿-v4.md";
 const MD = "# 主稿 v4：测试文章\n\n## 第一节 背景\n\n正文";
@@ -26,6 +26,13 @@ const LABELS2 = [{ label: LONG_ZH, target: PATH }, { label: LONG_EN, target: PAT
 const REPLY1 = "codex-reply1-72x27.bin";
 const REPLY2 = "codex-reply2-72x27.bin";
 const BEFORE_TRANSCRIPT = "codex-reply1-before-transcript-72x27.bin";
+// That first reply up to its title, and the title being drawn: a click can come just after it appears (#494).
+const [BEFORE_TITLE, TITLE_APPEARS] = (() => {
+  const bytes = bytesOf(BEFORE_TRANSCRIPT);
+  const at = bytes.lastIndexOf(Buffer.from(`\x1b[4m${TITLE}`));
+  expect(at).toBeGreaterThan(0);
+  return [bytes.subarray(0, at), { b64: bytes.subarray(at).toString("base64") }];
+})();
 // What Codex drew after that, as the turn ended: the same reply, its title one row higher, and "Worked for 3s".
 const TURN_END = (() => {
   const before = bytesOf(BEFORE_TRANSCRIPT);
@@ -164,13 +171,15 @@ async function realScene({ bytes, labels, delay = 150, status = "idle" }, run) {
     };
     const click = async () => { await page.mouse.down(); await page.mouse.up(); };
     const view = page.getByRole("menuitem", { name: "View in Shifu" });
+    // What Shifu's menu says while a click waits for a reply Codex is still writing (#494).
+    const waiting = page.getByRole("menuitem", { name: /Codex is still writing this reply/ });
     const locate = async (text) => {
       const at = await page.evaluate(t => window.locate(t), text);
       expect(at).toMatchObject({ underlined: true });
       return at;
     };
     await run({
-      page, move, click, view, settled, locate,
+      page, move, click, view, waiting, settled, locate,
       reports: () => page.evaluate(() => window.reports),
       drags: () => page.evaluate(() => window.drags),
       opened: () => page.evaluate(() => window.opened),
@@ -312,7 +321,7 @@ for (const late of [50, 150]) {
   });
 }
 
-scene("a click on the title that the transcript does not come to name reaches Codex once, after the short wait", { bytes: BEFORE_TRANSCRIPT, labels: [], delay: 20, status: "running" }, async ({ page, locate, arrive, click, view, reports }) => {
+scene("after Codex's turn, a click on underlined text the transcript does not name reaches Codex once, after the short wait", { bytes: BEFORE_TRANSCRIPT, labels: [], delay: 20, status: "needs_reply" }, async ({ page, locate, arrive, click, view, reports }) => {
   const at = await locate(TITLE);
   await arrive(at.column + 4, at.row);
   await click();
@@ -353,7 +362,7 @@ for (const transcriptFirst of [false, true]) {
 
 // The press is looked up in the screen it was made on, so what Codex draws there meanwhile changes nothing about it.
 for (const named of [true, false]) {
-  scene(`a click on the title that Codex replaces with a web link during the lookup ${named ? "opens Shifu's menu for the title's file" : "is handed to nothing"}, and the web link is not opened`, { bytes: BEFORE_TRANSCRIPT, labels: [], delay: 20, status: "running" }, async ({ page, locate, arrive, click, draw, view, shown, reports, opened }) => {
+  scene(`a click on the title that Codex replaces with a web link during the lookup ${named ? "opens Shifu's menu for the title's file" : "is handed to nothing, and Shifu's menu says it waits for the reply"}, and the web link is not opened`, { bytes: BEFORE_TRANSCRIPT, labels: [], delay: 20, status: "running" }, async ({ page, locate, arrive, click, draw, view, waiting, shown, reports, opened }) => {
     const at = await locate(TITLE);
     await arrive(at.column + 4, at.row);
     await click();
@@ -365,6 +374,7 @@ for (const named of [true, false]) {
     } else {
       await page.waitForTimeout(700);
       expect(await view.count()).toBe(0);
+      expect(await waiting.count()).toBe(1);
     }
     expect(await reports()).toEqual([]);
     expect(await opened()).toEqual([]);
@@ -396,7 +406,7 @@ scene("a press on the title moved a few pixels off its first cell and back befor
   expect(await drags()).toEqual([]);
 });
 
-scene("a click on underlined text that is no file link is dropped, not sent to another cell, when the terminal moves while it waits", { bytes: BEFORE_TRANSCRIPT, labels: [], delay: 20, status: "running" }, async ({ page, locate, arrive, click, reports }) => {
+scene("a click on underlined text that is no file link is dropped, not sent to another cell, when the terminal moves while it waits", { bytes: BEFORE_TRANSCRIPT, labels: [], delay: 20, status: "needs_reply" }, async ({ page, locate, arrive, click, reports }) => {
   const at = await locate(TITLE);
   await arrive(at.column + 4, at.row);
   await click();
@@ -436,7 +446,7 @@ scene("a drag along underlined text that is no file link reaches Codex with its 
 // Reads go one at a time: every 50 ms when they take less, and each as soon as the one before returns when they take
 // more. One every 50 ms after each read returns would make three and two.
 for (const [delay, least] of [[40, 4], [120, 3]]) {
-  scene(`while a press waits, the transcript is read again 50 ms after the read before started, or as it returns when slower (${delay} ms reads)`, { bytes: BEFORE_TRANSCRIPT, labels: [], delay, status: "running" }, async ({ page, locate, arrive, click, reports }) => {
+  scene(`while a press waits, the transcript is read again 50 ms after the read before started, or as it returns when slower (${delay} ms reads)`, { bytes: BEFORE_TRANSCRIPT, labels: [], delay, status: "needs_reply" }, async ({ page, locate, arrive, click, reports }) => {
     const at = await locate(TITLE);
     await arrive(at.column + 4, at.row);
     await page.waitForTimeout(300);
@@ -625,3 +635,126 @@ scene("a short drag on underlined text that is no file link reaches Codex with i
   await expect.poll(reports, { timeout: 2000 }).toEqual([`M${row},${at.column + 3}`, `m${row},${at.column + 4}`]);
   expect(await drags()).toEqual([`${row},${at.column + 4}`]);
 });
+
+// #494. Codex writes a reply to its transcript only once it has finished it: 0.6 s after drawing its title for a
+// short reply, 8.4 to 8.6 s for a title at the start of a long one (measured with a real Codex). A click on the title
+// meanwhile stays in Shifu, whose menu says that it waits, and the file menu opens once the transcript has the reply.
+const titleAppears = async ({ page, draw, locate, arrive }) => {
+  await draw(TITLE_APPEARS);
+  const drawn = Date.now();
+  const at = await locate(TITLE);
+  await arrive(at.column + 4, at.row);
+  return { at, since: () => Date.now() - drawn };
+};
+
+for (const [catchUp, streams] of [[650, false], [8500, true]]) {
+  scene(`a click 100 ms after the title appears, with the transcript catching up ${catchUp} ms after it${streams ? " while Codex keeps drawing the reply" : ""}, opens Shifu's file menu and tells Codex nothing`, { bytes: BEFORE_TITLE, labels: [], delay: 20, status: "running" }, async (t) => {
+    const { page, click, draw, view, waiting, shown, reports } = t;
+    const { at, since } = await titleAppears(t);
+    await page.waitForTimeout(Math.max(0, 100 - since()));
+    await click();
+    // Past the short wait, Codex has not been handed the click, and Shifu's menu says why nothing opened yet.
+    await waiting.waitFor();
+    expect(await reports()).toEqual([]);
+    if (streams) {
+      // More of the reply arrives below the title, and the screen moves up under it.
+      await page.waitForTimeout(1000);
+      await draw(`\x1b[1;${at.row + 3}r\x1b[${at.row + 3};1H\r\n  more of the reply\r\n  and more\x1b[r`);
+      expect((await page.evaluate(t => window.locate(t), TITLE))?.row).not.toBe(at.row);
+      await page.waitForTimeout(catchUp - 200 - since());
+      expect(await waiting.count()).toBe(1);
+      expect(await reports()).toEqual([]);
+    }
+    await page.waitForTimeout(Math.max(0, catchUp - since()));
+    await page.evaluate((labels) => { window.lookup.labels = labels; }, LABELS1);
+    // The turn ends after the reply is written.
+    await page.waitForTimeout(100);
+    await page.evaluate(() => window.setAgent({ status: "needs_reply", status_since: 9, last_message: "done" }));
+    await view.waitFor();
+    expect(await waiting.count()).toBe(0);
+    expect(await reports()).toEqual([]);
+    await shown();
+    expect(await reports()).toEqual([]);
+    // The menu that waited, and the file menu.
+    expect(await page.evaluate(() => window.menus)).toBe(2);
+  });
+}
+
+scene("a click on a title Codex is still writing that the transcript never names: once the turn is over, Shifu's menu says it can't tell which file it is, and Codex is told nothing", { bytes: BEFORE_TRANSCRIPT, labels: [], delay: 20, status: "running" }, async ({ page, locate, arrive, click, view, waiting, reports }) => {
+  const at = await locate(TITLE);
+  await arrive(at.column + 4, at.row);
+  await click();
+  await waiting.waitFor();
+  // Still waiting while the turn goes on.
+  await page.waitForTimeout(1500);
+  expect(await waiting.count()).toBe(1);
+  await page.evaluate(() => window.setAgent({ status: "needs_reply", status_since: 9 }));
+  const cannot = page.getByRole("menuitem", { name: /Shifu can't tell which file this is/ });
+  await cannot.waitFor();
+  expect(await waiting.count()).toBe(0);
+  expect(await view.count()).toBe(0);
+  await page.waitForTimeout(500);
+  expect(await reports()).toEqual([]);
+});
+
+scene("a click on a title Codex is still writing that turns out to be a web link offers to open it, and Codex is told nothing", { bytes: BEFORE_TRANSCRIPT, labels: [], delay: 20, status: "running" }, async ({ page, locate, arrive, click, view, waiting, reports, opened }) => {
+  const at = await locate(TITLE);
+  await arrive(at.column + 4, at.row);
+  await click();
+  await waiting.waitFor();
+  await page.evaluate((title) => { window.lookup.labels = [{ label: title, target: "https://example.com/full-text", other: true }]; }, TITLE);
+  const open = page.getByRole("menuitem", { name: /Open Link/ });
+  await open.waitFor();
+  expect(await open.textContent()).toContain("https://example.com/full-text");
+  expect(await view.count()).toBe(0);
+  await open.click();
+  expect(await opened()).toEqual(["https://example.com/full-text"]);
+  expect(await reports()).toEqual([]);
+});
+
+scene("in a turn, a click on a web link title the transcript already has reaches Codex after the short wait, as before", { bytes: BEFORE_TRANSCRIPT, labels: [{ label: TITLE, target: "https://example.com/full-text", other: true }], delay: 20, status: "running" }, async ({ page, locate, arrive, click, waiting, reports }) => {
+  const at = await locate(TITLE);
+  await arrive(at.column + 4, at.row);
+  await click();
+  const report = `${at.row + 1},${at.column + 5}`;
+  await expect.poll(reports, { timeout: 2000 }).toEqual([`M${report}`, `m${report}`]);
+  await page.waitForTimeout(400);
+  expect(await reports()).toEqual([`M${report}`, `m${report}`]);
+  expect(await waiting.count()).toBe(0);
+  expect(await page.evaluate(() => window.menus)).toBe(0);
+});
+
+scene("a press on a title Codex is still writing, held past the short wait and released in place, waits in Shifu too", { bytes: BEFORE_TRANSCRIPT, labels: [], delay: 20, status: "running" }, async ({ page, locate, arrive, waiting, view, reports }) => {
+  const at = await locate(TITLE);
+  await arrive(at.column + 4, at.row);
+  await page.mouse.down();
+  await page.waitForTimeout(600);
+  expect(await reports()).toEqual([]);
+  expect(await waiting.count()).toBe(0);
+  await page.mouse.up();
+  await waiting.waitFor();
+  await page.evaluate((labels) => { window.lookup.labels = labels; }, LABELS1);
+  await view.waitFor();
+  expect(await reports()).toEqual([]);
+});
+
+// What ends the wait: the person moving on. No file menu opens later, and Codex gets no click.
+for (const how of ["Escape", "a key typed", "a click on a field outside the terminal"]) {
+  scene(`${how} while a click on a title waits for its reply closes Shifu's menu; no menu opens when the reply is in, and Codex gets no click`, { bytes: BEFORE_TRANSCRIPT, labels: [], delay: 20, status: "running" }, async ({ page, locate, arrive, click, clickOutside, outsideHasKeyboard, waiting, view, reports }) => {
+    const at = await locate(TITLE);
+    await arrive(at.column + 4, at.row);
+    await click();
+    await waiting.waitFor();
+    if (how === "Escape") await page.keyboard.press("Escape");
+    else if (how === "a key typed") await page.keyboard.type("a");
+    else await clickOutside();
+    await expect.poll(() => waiting.count()).toBe(0);
+    await page.evaluate((labels) => { window.lookup.labels = labels; }, LABELS1);
+    await page.waitForTimeout(800);
+    expect(await view.count()).toBe(0);
+    expect(await page.evaluate(() => window.menus)).toBe(1);
+    // Escape goes no further: in a turn, Codex takes it as "stop". A key typed goes to Codex, as ever.
+    expect(await reports()).toEqual(how === "a key typed" ? ["a"] : []);
+    if (how.startsWith("a click")) expect(await outsideHasKeyboard()).toBe(true);
+  });
+}
