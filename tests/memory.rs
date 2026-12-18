@@ -209,7 +209,8 @@ fn in_private_tmux(test: &str) -> Option<Ending> {
         let (socket, _, tmpdir) = issued(SOCKET, Some(unsafe { libc::getppid() })).unwrap_or_else(|why| {
             panic!("refusing to run {test}: {why}. It runs only as a child its own test starts; run the test without SHIFU_MEMORY_TEST_CHILD")
         });
-        return Some(Ending { _server: TmuxServer::handed(shifu::tmux::find_tmux_bin(), socket, tmpdir) });
+        let server = TmuxServer::handed(shifu::tmux::find_tmux_bin(), socket, tmpdir).unwrap_or_else(|why| panic!("refusing to run {test}: {why}"));
+        return Some(Ending { _server: server });
     }
     let output = run_in_private_tmux(test, &[], |_| {});
     assert!(output.status.success(), "{}\n{}", String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));

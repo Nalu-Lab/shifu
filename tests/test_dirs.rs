@@ -213,7 +213,7 @@ fn a_tmux_server_is_stopped_and_its_socket_removed() {
 fn a_tmux_server_that_did_not_stop_keeps_its_socket() {
     let server = TmuxServer::new(shifu::tmux::find_tmux_bin(), format!("shifu-test-dirs-kept-{}", std::process::id()));
     // Made, as every guard is, before the server starts.
-    let failing = TmuxServer::handed("false", server.name(), server.tmpdir());
+    let failing = TmuxServer::handed("false", server.name(), server.tmpdir()).expect("a guard for the server about to start");
     let home = TestDir::new("kept-server");
     if start_server(&server, &home).is_none() {
         eprintln!("tmux is not available; skipping");
@@ -302,6 +302,59 @@ fn a_tmux_server_guard_acts_only_in_its_own_folder() {
         let report = format!("{}\n{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
         untouched(&format!("a child given TMUX_TMPDIR={}: {report}", inherited.display()));
         assert!(out.status.success() && report.contains("1 passed"), "{report}");
+    }
+    let dir = bystander.tmpdir().to_path_buf();
+    drop(bystander);
+    assert!(!running(pid) && !dir.exists(), "the test's own server was not ended");
+}
+
+/// A guard is refused, with nothing armed to clean up, for a server that is not its own (sixth independent review of
+/// #478): a name that is not one plain name (a traversal or an absolute path, which would lead tmux and the guard to
+/// another folder's server and start lock), and, handed a folder, one that already holds a server, a socket or a
+/// start lock of that name, or a folder no guard made. A disposable server of this test's own, with a sentinel start
+/// lock beside its socket and another for a name no server is on, stands in for someone else's: the server, the
+/// process in its pane, its session and both locks are left as they were.
+#[test]
+fn a_tmux_server_guard_is_refused_a_server_that_is_not_its_own() {
+    use std::io::Write;
+    let tmux = shifu::tmux::find_tmux_bin();
+    let name = format!("shifu-td-refused-{}", std::process::id());
+    let bystander = TmuxServer::new(tmux.clone(), name.clone());
+    let home = TestDir::new("refused");
+    let Some(pane) = start_server(&bystander, &home) else {
+        eprintln!("tmux is not available; skipping");
+        return;
+    };
+    let pid = server_pid(&bystander);
+    let lone = format!("{name}-lock");
+    let locks = [bystander.lock_path(), bystander.socket_path().with_file_name(format!("{lone}.shifu-start.lock"))];
+    for lock in &locks {
+        fs::OpenOptions::new().write(true).create_new(true).open(lock).unwrap().write_all(b"not the guard's").unwrap();
+    }
+    // A guard's folder beside the bystander's, from which these names lead to the bystander's socket and lock.
+    let other = TmuxServer::new(tmux.clone(), "shifu-td-other");
+    let bystander_folder = bystander.tmpdir().file_name().unwrap().to_string_lossy().into_owned();
+    // SAFETY: getuid cannot fail.
+    let traversal = format!("../../{bystander_folder}/tmux-{}/{name}", unsafe { libc::getuid() });
+    let absolute = bystander.socket_path().to_string_lossy().into_owned();
+    let long = "x".repeat(test_dir::NAME_MAX + 1);
+    for bad in [traversal.as_str(), absolute.as_str(), "..", ".", "", "a/b", "a b", long.as_str()] {
+        assert!(TmuxServer::try_new(tmux.clone(), bad).is_err(), "a guard was made for {bad:?}");
+        assert!(TmuxServer::handed(tmux.clone(), bad, other.tmpdir()).is_err(), "a guard was handed {bad:?}");
+    }
+    // Handed the bystander's own folder, as a child would be: its server, then a lock alone, are already there.
+    assert!(TmuxServer::handed(tmux.clone(), name.clone(), bystander.tmpdir()).is_err(), "handed a live server");
+    assert!(TmuxServer::handed(tmux.clone(), lone, bystander.tmpdir()).is_err(), "handed a start lock");
+    // Handed a folder no guard made.
+    assert!(TmuxServer::handed(tmux.clone(), "shifu-td-fresh", home.path()).is_err(), "handed a folder no guard made");
+    drop(other);
+    // SAFETY: signal 0 only checks that the process exists.
+    let alive = |pid: i32| unsafe { libc::kill(pid, 0) == 0 };
+    assert!(alive(pid) && alive(pane), "the server or the process in its pane was ended");
+    let sessions = bystander.tmux().args(["list-sessions", "-F", "#{session_name}"]).output().unwrap();
+    assert_eq!(String::from_utf8_lossy(&sessions.stdout).trim(), "keep");
+    for lock in &locks {
+        assert_eq!(fs::read_to_string(lock).ok().as_deref(), Some("not the guard's"), "{} was changed or removed", lock.display());
     }
     let dir = bystander.tmpdir().to_path_buf();
     drop(bystander);

@@ -292,7 +292,8 @@ mod tests {
     /// Runs `test` (its name as the test binary lists it) again, in a child test process whose `TMUX_TMPDIR` is the
     /// folder of a server guard made here: `probe` reaches tmux with its process's own environment. Here, `None` once
     /// the child has passed. In that child, the name of the server and a guard handed that folder, once the child has
-    /// checked that its parent issued them, and that no server of that name is there yet.
+    /// checked that the name carries its parent's id, and the guard that the folder is a guard's and holds no server,
+    /// socket or start lock of that name yet (`TmuxServer::handed`).
     fn on_own_server(prefix: &str, test: &str) -> Option<(String, TmuxServer)> {
         let tmux = shifu::tmux::find_tmux_bin();
         let Some(name) = std::env::var_os(CHILD) else {
@@ -309,8 +310,7 @@ mod tests {
         let parent = unsafe { libc::getppid() };
         assert_eq!(name, format!("{prefix}-{parent}"), "refusing to run {test}: it runs only as a child its own test starts");
         let dir = crate::test_dir::handed_folder().unwrap_or_else(|why| panic!("refusing to run {test}: {why}"));
-        let server = TmuxServer::handed(tmux, name.clone(), dir);
-        assert!(!server.socket_path().exists(), "refusing to run {test}: a server named {name} is already there");
+        let server = TmuxServer::handed(tmux, name.clone(), dir).unwrap_or_else(|why| panic!("refusing to run {test}: {why}"));
         Some((name, server))
     }
 

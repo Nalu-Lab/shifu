@@ -276,16 +276,48 @@ impl TmuxServer {
     /// leaves no server running behind the wrapper. An inherited `TMUX_TMPDIR` that is itself a guard's folder (a
     /// child test process handed its parent's server) counts as the folder it is in, so that the new folder is not
     /// inside one that another guard removes. Nothing in the base is used or removed but the new folder.
+    ///
+    /// Panics, before it makes the folder, when `name` is not one plain name ([`TmuxServer::try_new`]).
     pub fn new(tmux: impl Into<PathBuf>, name: impl Into<String>) -> TmuxServer {
+        TmuxServer::try_new(tmux, name).unwrap_or_else(|why| panic!("no tmux server guard made: {why}"))
+    }
+
+    /// [`TmuxServer::new`], refused, with nothing made and no guard to drop, when `name` is not one plain name
+    /// ([`check_name`]): a name with `/` or `..` in it, or an absolute path, would lead tmux, and this guard, to a
+    /// socket outside the new folder.
+    pub fn try_new(tmux: impl Into<PathBuf>, name: impl Into<String>) -> Result<TmuxServer, String> {
         let name = name.into();
-        TmuxServer { tmux: tmux.into(), dir: private_dir(&name), name, owns_dir: true }
+        check_name(&name)?;
+        Ok(TmuxServer { tmux: tmux.into(), dir: private_dir(&name), name, owns_dir: true })
     }
 
     /// The guard, in a child test process, of the server its parent's guard made `dir` for and handed it in
-    /// `TMUX_TMPDIR`, once the child has checked that its parent issued that folder: it ends the server and removes
-    /// the socket, and leaves the folder to the parent's guard.
-    pub fn handed(tmux: impl Into<PathBuf>, name: impl Into<String>, dir: impl Into<PathBuf>) -> TmuxServer {
-        TmuxServer { tmux: tmux.into(), name: name.into(), dir: dir.into(), owns_dir: false }
+    /// `TMUX_TMPDIR`: it ends the server and removes the socket, and leaves the folder to the parent's guard. Made, as
+    /// every guard is, before that server starts.
+    ///
+    /// Refused, with no guard to drop, unless `name` is one plain name ([`check_name`]), `dir` is a folder a guard made
+    /// ([`guard_folder`]), and nothing is yet where the server's socket and Shifu's start lock beside it go: a
+    /// server, socket or lock already there is someone else's, which this guard would end or remove.
+    pub fn handed(tmux: impl Into<PathBuf>, name: impl Into<String>, dir: impl AsRef<Path>) -> Result<TmuxServer, String> {
+        let name = name.into();
+        check_name(&name)?;
+        let dir = guard_folder(dir.as_ref())?;
+        // Checked before the guard exists, so that a refusal leaves nothing to drop.
+        let socket = socket_in(&dir, &name);
+        // tmux's own folder in it, if there is one yet: a real folder of this user's, never a link that leads elsewhere.
+        let sockets = socket.parent().expect("a socket path has a folder");
+        match std::fs::symlink_metadata(sockets) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            // SAFETY: getuid cannot fail.
+            Ok(m) if m.file_type().is_dir() && m.uid() == unsafe { libc::getuid() } => {}
+            _ => return Err(format!("{} is not tmux's folder of this user's", sockets.display())),
+        }
+        for taken in [lock_beside(&socket, &name), socket] {
+            if !std::fs::symlink_metadata(&taken).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound) {
+                return Err(format!("{} is already there: that server is not this guard's to start or stop", taken.display()));
+            }
+        }
+        Ok(TmuxServer { tmux: tmux.into(), name, dir, owns_dir: false })
     }
 
     pub fn name(&self) -> &str {
@@ -311,8 +343,38 @@ impl TmuxServer {
 
     /// Where tmux puts the socket: `tmux-<uid>/<name>` in the server's folder.
     pub fn socket_path(&self) -> PathBuf {
-        // SAFETY: getuid cannot fail.
-        self.dir.join(format!("tmux-{}", unsafe { libc::getuid() })).join(&self.name)
+        socket_in(&self.dir, &self.name)
+    }
+
+    /// Shifu's start lock for this server (`Tmux::start_lock`), beside the socket.
+    pub fn lock_path(&self) -> PathBuf {
+        lock_beside(&self.socket_path(), &self.name)
+    }
+}
+
+/// `<dir>/tmux-<uid>/<name>`, where tmux puts the socket of `-L <name>` when `TMUX_TMPDIR` is `dir`.
+fn socket_in(dir: &Path, name: &str) -> PathBuf {
+    // SAFETY: getuid cannot fail.
+    dir.join(format!("tmux-{}", unsafe { libc::getuid() })).join(name)
+}
+
+/// Shifu's start lock for the server `name`, beside its `socket`.
+fn lock_beside(socket: &Path, name: &str) -> PathBuf {
+    socket.with_file_name(format!("{name}.shifu-start.lock"))
+}
+
+/// The longest server name a guard takes.
+pub const NAME_MAX: usize = 64;
+
+/// Whether `name` is one plain name for `tmux -L`: letters, digits, `.`, `_` and `-` only, at most [`NAME_MAX`]
+/// long, and not `.` or `..`. tmux puts the socket at `<folder>/tmux-<uid>/<name>` as given, so a `/` or `..` in it,
+/// or an absolute path, would name a socket outside the guard's folder.
+pub fn check_name(name: &str) -> Result<(), String> {
+    let plain = name.bytes().all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b));
+    if plain && !name.is_empty() && name.len() <= NAME_MAX && name != "." && name != ".." {
+        Ok(())
+    } else {
+        Err(format!("{name:?} is not one plain name for a tmux server (letters, digits, '.', '_', '-'; at most {NAME_MAX})"))
     }
 }
 
@@ -362,19 +424,25 @@ fn make_dir_in(base: &Path) -> Option<PathBuf> {
     Some(dir.canonicalize().unwrap_or(dir))
 }
 
-/// The folder named by `TMUX_TMPDIR`, once it is shown to be one a [`TmuxServer`] guard made: a real folder (not a
-/// link), by its real path, named `shifu-t.*`, this user's, that no one else can open. A child test process checks
-/// this before it uses the server its parent's guard handed it there ([`TmuxServer::handed`]).
+/// The folder named by `TMUX_TMPDIR`, once it is shown to be one a [`TmuxServer`] guard made ([`guard_folder`]). A
+/// child test process checks this before it uses the server its parent's guard handed it there
+/// ([`TmuxServer::handed`]).
 pub fn handed_folder() -> Result<PathBuf, String> {
     let dir = PathBuf::from(std::env::var_os("TMUX_TMPDIR").filter(|d| !d.is_empty()).ok_or("TMUX_TMPDIR is not set")?);
+    guard_folder(&dir).map_err(|why| format!("TMUX_TMPDIR: {why}"))
+}
+
+/// `dir`, once it is shown to be a folder a [`TmuxServer`] guard made: a real folder (not a link), by its real path,
+/// named `shifu-t.*`, this user's, that no one else can open.
+pub fn guard_folder(dir: &Path) -> Result<PathBuf, String> {
     let real = dir.canonicalize().is_ok_and(|real| real == dir);
     let named = real && dir.file_name().and_then(OsStr::to_str).is_some_and(|n| n.starts_with(FOLDER_PREFIX));
     // SAFETY: getuid cannot fail.
-    let own = std::fs::symlink_metadata(&dir).is_ok_and(|m| m.file_type().is_dir() && m.uid() == unsafe { libc::getuid() } && m.mode() & 0o777 == 0o700);
+    let own = std::fs::symlink_metadata(dir).is_ok_and(|m| m.file_type().is_dir() && m.uid() == unsafe { libc::getuid() } && m.mode() & 0o777 == 0o700);
     if named && own {
-        Ok(dir)
+        Ok(dir.to_path_buf())
     } else {
-        Err(format!("TMUX_TMPDIR={} is not a folder a test's tmux server guard made", dir.display()))
+        Err(format!("{} is not a folder a test's tmux server guard made", dir.display()))
     }
 }
 
@@ -405,8 +473,7 @@ impl Drop for TmuxServer {
         if stopped && std::fs::symlink_metadata(&socket).is_ok_and(|m| m.file_type().is_socket()) {
             let _ = std::fs::remove_file(&socket);
         }
-        // Shifu's start lock for this server (`Tmux::start_lock`), beside the socket.
-        let lock = socket.with_file_name(format!("{}.shifu-start.lock", self.name));
+        let lock = self.lock_path();
         if std::fs::symlink_metadata(&lock).is_ok_and(|m| m.file_type().is_file()) {
             let _ = std::fs::remove_file(&lock);
         }
