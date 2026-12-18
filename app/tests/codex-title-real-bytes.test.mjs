@@ -64,7 +64,8 @@ async function realScene({ bytes, labels, delay = 150, status = "idle" }, run) {
       // What the program is told: presses (M) and releases (m) with their row and column, and keys; the mouse merely
       // moving is left out, and drags and focus reports are kept apart. What the transcript holds when it is read,
       // and how long reading it takes. What Shifu opened outside itself.
-      window.reports = []; window.focusReports = []; window.drags = []; window.opened = [];
+      // Which attachment each press and release went to, and how many attachments there were.
+      window.reports = []; window.focusReports = []; window.drags = []; window.opened = []; window.sentTo = []; window.attached = 0;
       window.lookup = { delay: window.T.delay, labels: window.T.labels, asked: 0 };
       mockIPC(async (cmd, args) => {
         if (cmd === "codex_file_link_labels") {
@@ -75,13 +76,13 @@ async function realScene({ bytes, labels, delay = 150, status = "idle" }, run) {
         if (cmd === "paths_resolve") return args.paths.map(p => p === path ? { path, is_dir: false } : null);
         if (cmd === "file_read") return new TextEncoder().encode(md).buffer;
         if (cmd === "preview_allow") return { id: "0".repeat(32), name: "主稿-v4.md" };
-        if (cmd === "term_attach") return 1;
+        if (cmd === "term_attach") return ++window.attached;
         if (cmd === "path_open") window.opened.push(args.target);
         if (cmd === "pty_write") {
           const m = /^\x1b\[<(\d+);(\d+);(\d+)([Mm])$/.exec(args.data);
           if (args.data === "\x1b[I" || args.data === "\x1b[O") window.focusReports.push(args.data);
           else if (!m) window.reports.push(args.data);
-          else if (!(m[1] & 32)) window.reports.push(m[4] + m[3] + "," + m[2]);
+          else if (!(m[1] & 32)) { window.reports.push(m[4] + m[3] + "," + m[2]); window.sentTo.push(args.id); }
           else if ((m[1] & 35) !== 35) window.drags.push(m[3] + "," + m[2]);
         }
         return null;
@@ -89,7 +90,7 @@ async function realScene({ bytes, labels, delay = 150, status = "idle" }, run) {
       mockConvertFileSrc("windows");
       const { setAgents } = await import("/src/store.ts");
       const { Workspace } = await import("/src/workspace.ts");
-      window.setAgent = (more) => setAgents([{ name: "demo", kind: "codex", session_id: "01a25a78-3560-7e50-95ff-ecc984ab43a5", cwd: "/tmp", status: window.T.status, ...more }]);
+      window.setAgent = (more) => setAgents([{ name: "demo", kind: "codex", session_id: "fixture", cwd: "/tmp", status: window.T.status, ...more }]);
       window.setAgent({});
       const ws = new Workspace(document.querySelector("#dock"), { activeChanged() {} });
       ws.open("demo");
@@ -432,16 +433,19 @@ scene("a drag along underlined text that is no file link reaches Codex with its 
   expect((await drags()).at(-1)).toBe(`${at.row + 1},${at.column + 10}`);
 });
 
-scene("while a press waits, a read of the transcript starts every 50 ms, however long each read takes", { bytes: BEFORE_TRANSCRIPT, labels: [], delay: 40, status: "running" }, async ({ page, locate, arrive, click, reports }) => {
-  const at = await locate(TITLE);
-  await arrive(at.column + 4, at.row);
-  await page.waitForTimeout(100);
-  const before = await page.evaluate(() => window.lookup.asked);
-  await click();
-  await expect.poll(reports, { timeout: 2000 }).toHaveLength(2);
-  // At about 50, 100, 150, 200 and 250 ms; one every 90 ms (each read, then a pause) would make three.
-  expect(await page.evaluate(() => window.lookup.asked) - before).toBeGreaterThanOrEqual(4);
-});
+// Reads go one at a time: every 50 ms when they take less, and each as soon as the one before returns when they take
+// more. One every 50 ms after each read returns would make three and two.
+for (const [delay, least] of [[40, 4], [120, 3]]) {
+  scene(`while a press waits, the transcript is read again 50 ms after the read before started, or as it returns when slower (${delay} ms reads)`, { bytes: BEFORE_TRANSCRIPT, labels: [], delay, status: "running" }, async ({ page, locate, arrive, click, reports }) => {
+    const at = await locate(TITLE);
+    await arrive(at.column + 4, at.row);
+    await page.waitForTimeout(300);
+    const before = await page.evaluate(() => window.lookup.asked);
+    await click();
+    await expect.poll(reports, { timeout: 2000 }).toHaveLength(2);
+    expect(await page.evaluate(() => window.lookup.asked) - before).toBeGreaterThanOrEqual(least);
+  });
+}
 
 scene("a click on the title is never looked up in another conversation that took the pane meanwhile, nor handed to it", { bytes: BEFORE_TRANSCRIPT, labels: [], delay: 20, status: "running" }, async ({ page, locate, arrive, click, view, reports }) => {
   const at = await locate(TITLE);
@@ -581,4 +585,43 @@ scene("a click on the title whose answer came before another conversation took t
   expect(await view.count()).toBe(0);
   expect(await page.evaluate(() => window.menus)).toBe(0);
   expect(await reports()).toEqual([]);
+});
+
+scene("a click on underlined text that is no file link, held when the terminal's connection ends, goes to none made after", { bytes: BEFORE_TRANSCRIPT, labels: [], delay: 10, status: "running" }, async ({ page, locate, arrive, click, reports }) => {
+  // As text, so that the test runner leaves its imports alone.
+  await page.evaluate(String.raw`(async () => {
+    const { startPtyBus } = await import("/src/ptybus.ts");
+    await startPtyBus();
+    const { emit } = await import("/node_modules/@tauri-apps/api/event.js");
+    window.disconnect = (id) => emit("pty-exit", { id, code: 1 });
+  })()`);
+  const at = await locate(TITLE);
+  await arrive(at.column + 4, at.row);
+  await click();
+  await page.waitForTimeout(75);
+  await page.evaluate(() => window.disconnect(1));
+  // Shifu connects again a second later, as it would to whatever then runs in the pane.
+  await expect.poll(() => page.evaluate(() => window.attached), { timeout: 3000 }).toBe(2);
+  await page.waitForTimeout(500);
+  expect(await page.evaluate(() => window.sentTo)).not.toContain(2);
+  // Nor to the one it was pressed on, which is gone.
+  expect(await reports()).toEqual([]);
+});
+
+scene("a short drag on underlined text that is no file link reaches Codex with its motion", { bytes: BEFORE_TRANSCRIPT, labels: [], delay: 20, status: "running" }, async ({ page, locate, arrive, reports, drags }) => {
+  const at = await locate(TITLE);
+  // From column 3 of the text over into column 4, a few pixels across the cells' border (less than a cell), then
+  // released; in whole pixels, as the browser gives them.
+  const [p, next] = await page.evaluate(([c, r]) => [window.cell(c, r), window.cell(c + 1, r)], [at.column + 2, at.row]);
+  const border = Math.ceil((p.x + next.x) / 2);
+  await arrive(at.column + 2, at.row);
+  await page.mouse.move(border - 3, Math.round(p.y));
+  await page.mouse.down();
+  await page.waitForTimeout(60);
+  await page.mouse.move(border + 2, Math.round(p.y));
+  await page.waitForTimeout(60);
+  await page.mouse.up();
+  const row = at.row + 1;
+  await expect.poll(reports, { timeout: 2000 }).toEqual([`M${row},${at.column + 3}`, `m${row},${at.column + 4}`]);
+  expect(await drags()).toEqual([`${row},${at.column + 4}`]);
 });

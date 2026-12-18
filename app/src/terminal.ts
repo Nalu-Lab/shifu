@@ -45,8 +45,9 @@ function terminalAppearance(theme: Theme) {
  */
 const HOLD_LIMIT_MS = 300;
 
-/** While a press waits and the transcript names no link under it, the transcript is read again this often: Codex
- *  draws a reply 150–450 ms before it writes it there (#410). Each read takes in only what was added. */
+/** While a press waits and the transcript names no link under it, the transcript is read again this often, counted
+ *  from the start of the read before; reads go one at a time, so after a slower one the next starts as it returns.
+ *  Codex draws a reply 150–450 ms before it writes it there (#410). Each read takes in only what was added. */
 const RELOOK_MS = 50;
 /** What ends a held press as the person moving on (see `holdPress`). */
 const MOVED_ON = ["pointerdown", "contextmenu", "focusin"] as const;
@@ -70,13 +71,25 @@ interface HeldPress {
   rows: Rows;
   /** The conversation those lines are from; another one in the pane ends the lookup. */
   session: string | null | undefined;
+  /** The attachment it was pressed on: the press is handed on to that one only. */
+  pty: number | null;
   screen: HTMLElement;
-  /** The press, then its release and any further clicks on the same cell, as they came. */
+  /** The press, the motion while its button is down, its release, and any further clicks on the same cell, as they
+   *  came: what the program gets if it is no file link. */
   events: MouseEvent[];
   /** Set once the press is known to be on a file link; it then only waits for its release. */
   link?: ILink;
   end: () => void;
 }
+
+/** The press of a held press whose button is still down, if any. */
+const pressDown = (held: HeldPress): MouseEvent | undefined => {
+  for (let i = held.events.length - 1; i >= 0; i--) {
+    if (held.events[i].type === "mousedown") return held.events[i];
+    if (held.events[i].type === "mouseup") return undefined;
+  }
+  return undefined;
+};
 
 const inLink = (link: ILink, cell: IBufferCellPosition | undefined) => !!cell
   && (cell.y > link.range.start.y || (cell.y === link.range.start.y && cell.x >= link.range.start.x))
@@ -482,7 +495,7 @@ export class TerminalPanel implements IContentRenderer {
   private holdPress(down: MouseEvent, at: IBufferCellPosition, title: Underlined, screen: HTMLElement): void {
     const onUp = (e: MouseEvent) => {
       // Only the release of the press waiting last; `releaseHeld` has ended the hold before its copies go out.
-      if (e.button !== 0 || held.events[held.events.length - 1].type !== "mousedown") return;
+      if (e.button !== 0 || !pressDown(held)) return;
       held.events.push(e);
       if (held.link) this.activateHeld(held);
     };
@@ -490,20 +503,21 @@ export class TerminalPanel implements IContentRenderer {
     // button is down, so does the mouse moving with no button down (the release went elsewhere). Moved out of the
     // cell pressed and further than a cell from the press before the answer, it is a drag, such as a selection, which
     // is no click on a title: the program gets the press now, so that it sees the motion that follows (xterm reports
-    // a drag only once it has seen the press). A hand's tremor stays a click.
+    // a drag only once it has seen the press). A hand's tremor stays a click on a title; on anything else, the
+    // program gets that motion too, after the press, when the hold ends.
     const lost = (e: Event) => {
       if (e.type === "blur") return held.end();
-      const press = held.events[held.events.length - 1];
-      if (press.type !== "mousedown") return;
+      const press = pressDown(held);
+      if (!press) return;
       const move = e as MouseEvent;
       if (move.buttons === 0) return held.end();
       if (held.link || !(move.buttons & 1)) return;
       const cell = this.cellAt(move, held.screen);
-      if (cell?.x === held.at.x && cell.y === held.at.y) return;
       const box = held.screen.getBoundingClientRect();
       const across = ((move.clientX - press.clientX) * this.term.cols) / box.width;
       const down = ((move.clientY - press.clientY) * this.term.rows) / box.height;
-      if (Math.hypot(across, down) > 1) this.releaseHeld();
+      if ((cell?.x !== held.at.x || cell.y !== held.at.y) && Math.hypot(across, down) > 1) return this.releaseHeld();
+      held.events.push(move);
     };
     // The person moved on before the answer: a press anywhere else in the window, the right button (Shifu's own
     // menu), or the keyboard going to a field outside the terminal. Nothing is sent and no menu opens, least of all
@@ -517,7 +531,7 @@ export class TerminalPanel implements IContentRenderer {
       if (this.held === held && !held.link) this.releaseHeld();
     }, HOLD_LIMIT_MS);
     const held: HeldPress = {
-      at, title, rows: this.screenRows(), session: findAgent(this.name)?.session_id, screen, events: [down],
+      at, title, rows: this.screenRows(), session: findAgent(this.name)?.session_id, pty: this.ptyId, screen, events: [down],
       end: () => {
         window.clearTimeout(timer);
         document.removeEventListener("mouseup", onUp, true);
@@ -537,13 +551,13 @@ export class TerminalPanel implements IContentRenderer {
       if (!link) return this.releaseHeld();
       held.link = link;
       window.clearTimeout(timer);
-      if (held.events.length > 1) this.activateHeld(held);
+      if (held.events.some((e) => e.type === "mouseup")) this.activateHeld(held);
     }, () => {
       if (this.held === held) this.releaseHeld();
     });
   }
 
-  /** The link under the held press, in the lines it was made on, asked afresh, and asked again every `RELOOK_MS` for
+  /** The link under the held press, in the lines it was made on, asked afresh, and asked again (see `RELOOK_MS`) for
    *  as long as the press waits: Codex draws a reply before it writes it to the transcript the labels come from
    *  (#410). When the conversation moved on during an answer, `provideLinks` gives none, and it is asked again at
    *  once; when another conversation took the pane, the press is dropped: what it was on belongs to the one before. */
@@ -579,7 +593,7 @@ export class TerminalPanel implements IContentRenderer {
 
   /** The held press was on a file link and has been released: one menu, however many clicks waited with it. */
   private activateHeld(held: HeldPress): void {
-    const release = held.events[1];
+    const release = held.events.find((e) => e.type === "mouseup")!;
     held.end();
     if (held.link && inLink(held.link, this.cellAt(release, held.screen))) held.link.activate(release, held.link.text);
   }
@@ -608,6 +622,8 @@ export class TerminalPanel implements IContentRenderer {
     const cell = this.cellAt(held.events[0], held.screen);
     if (!this.titleInPlace(held.title) || cell?.x !== held.at.x || cell.y !== held.at.y) return;
     if (findAgent(this.name)?.session_id !== held.session) return;
+    // Only into the attachment it was pressed on, still live: never into the next one (#475 review).
+    if (held.pty === null || this.ptyId !== held.pty) return;
     this.replayingPress = true;
     try {
       for (const e of held.events) (e.type === "mousedown" ? held.screen : document).dispatchEvent(new MouseEvent(e.type, e));
@@ -826,6 +842,8 @@ export class TerminalPanel implements IContentRenderer {
         data: (data, done) => this.term.write(data, done),
         exit: (code) => {
           if (this.ptyId !== id) return;
+          // A press held on this attachment goes nowhere: what it was on has gone with it.
+          this.held?.end();
           this.outbox.invalidate();
           this.ptyId = null;
           this.size = null;
