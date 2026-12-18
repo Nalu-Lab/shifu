@@ -7,7 +7,7 @@ mod common;
 
 use std::ffi::OsStr;
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::Path;
 use std::process::Command;
 
@@ -322,14 +322,19 @@ grep -oE '[0-9]+ [0-9]+ /[^ ]+$' "$HOME/out" || cat "$HOME/out" >&2"#;
             !ended
         })
         .collect();
-    let folder_left = folder.exists();
-    if folder_left && folder.file_name().is_some_and(|n| n.to_string_lossy().starts_with("shifu-t.")) {
+    let wrapper_folder = wrapper_folder.expect("the wrapper's folder");
+    // Removed only when it is what the child said it made: a guard's folder (`shifu-t.*`) directly in the wrapper's,
+    // a real folder of this user's, not a link.
+    let folder_left = folder.symlink_metadata().is_ok();
+    // SAFETY: getuid cannot fail.
+    let own = folder.symlink_metadata().is_ok_and(|m| m.file_type().is_dir() && m.uid() == unsafe { libc::getuid() });
+    let placed = folder.parent() == Some(wrapper_folder.as_path()) && folder.file_name().is_some_and(|n| n.to_string_lossy().starts_with("shifu-t."));
+    if folder_left && own && placed {
         let _ = common::test_dir::remove_tree(folder);
     }
     assert!(running.is_empty(), "the killed test's server or pane ran on: {running:?}: {report}");
     assert!(!folder_left, "the guard's folder {} was left behind: {report}", folder.display());
-    let wrapper_folder = wrapper_folder.expect("the wrapper's folder");
-    assert_eq!(folder.parent(), Some(wrapper_folder.as_path()), "the guard's folder was not made in the wrapper's: {report}");
+    assert!(placed, "the guard's folder was not made in the wrapper's: {report}");
 }
 
 fn tmux_runs(tmux: &Path) -> bool {

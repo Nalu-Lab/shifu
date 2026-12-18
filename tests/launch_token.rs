@@ -62,9 +62,9 @@ fn no_token_files(home: &Path) {
     assert!(left.is_empty(), "{left:?}");
 }
 
-/// Runs `test` again as a child in a granted conversation's environment, against the private `server`, which it is
-/// given with the server's own folder (`TMUX_TMPDIR`).
-fn as_child(test: &str, server: &common::test_dir::TmuxServer, app: bool) {
+/// Runs `test` again as a child in a granted conversation's environment, against a private server named `socket`,
+/// which the child guards and starts itself, in a folder of its own (`TmuxServer::for_child_from_env`).
+fn as_child(test: &str, socket: &str, app: bool) {
     let dir = common::test_dir::root().join(format!("shifu-launch-token-{test}-{}", std::process::id()));
     let _ = fs::remove_dir_all(&dir);
     fs::create_dir_all(dir.join("project")).unwrap();
@@ -73,17 +73,19 @@ fn as_child(test: &str, server: &common::test_dir::TmuxServer, app: bool) {
         .env("SHIFU_LAUNCH_TOKEN_TEST_CHILD", "1")
         .env("SHIFU_HOME", &dir)
         .env("SHIFU_COMPUTER_TEST_FIXED_HOME", dir.join("fixed"))
-        .env("SHIFU_SOCKET", server.name())
+        .env("SHIFU_SOCKET", socket)
         // As inside a granted conversation.
         .env("SHIFU_ID", "claude-parent")
         .env("SHIFU_COMPUTER_TOKEN", PARENT_TOKEN)
         // A plain shell in every pane: no person's shell startup files.
         .env("SHELL", "/bin/sh");
-    server.env(&mut child);
+    let base = common::test_dir::base_env(&mut child, socket);
     if app { child.env("SHIFU_APP_SHIFU", env!("CARGO_BIN_EXE_shifu")); }
     let output = child.output().unwrap();
-    let _ = server.tmux().arg("kill-server").output();
+    // What a child that was killed left: the server it reported in its home.
+    let refused = common::test_dir::end_reported(&shifu::tmux::find_tmux_bin(), &base, &dir);
     let _ = fs::remove_dir_all(&dir);
+    assert!(refused.is_empty(), "{refused:?}");
     let stdout = String::from_utf8_lossy(&output.stdout);
     assert!(output.status.success(), "{stdout}\n{}", String::from_utf8_lossy(&output.stderr));
     assert!(stdout.contains("1 passed"), "the child ran nothing: {stdout}");
@@ -105,13 +107,12 @@ fn started_terminal() -> shifu::agent::Agent {
 #[test]
 fn the_workbench_and_its_other_panes_never_get_a_conversations_token() {
     if std::env::var_os("SHIFU_LAUNCH_TOKEN_TEST_CHILD").is_none() {
-        // Stopped, and its folder removed, when the test ends, passed or not.
-        let server = common::test_dir::TmuxServer::new(shifu::tmux::find_tmux_bin(), format!("shifu-token-test-{}", std::process::id()));
-        return as_child("the_workbench_and_its_other_panes_never_get_a_conversations_token", &server, false);
+        return as_child("the_workbench_and_its_other_panes_never_get_a_conversations_token", &format!("shifu-token-test-{}", std::process::id()), false);
     }
-    // The server its parent handed it, which it starts: refused, before anything is done, unless the folder is a
-    // guard's and holds nothing of that name yet (a run by hand, say). Ended when the test ends, passed or not.
-    let _server = common::test_dir::handed_from_env(shifu::tmux::find_tmux_bin()).unwrap_or_else(|why| panic!("refusing to run: {why}"));
+    // The guard of the server it starts, in a folder of its own, which it reports in the home its parent made for it:
+    // refused, before anything is done, in any other home (a run by hand, say). Ended when the test ends, passed or
+    // not.
+    let _server = common::test_dir::TmuxServer::for_child_from_env(shifu::tmux::find_tmux_bin()).unwrap_or_else(|why| panic!("refusing to run: {why}"));
     let home = shifu::agent::shifu_home();
     let socket = std::env::var("SHIFU_SOCKET").unwrap();
     let project = home.join("project").canonicalize().unwrap();
@@ -165,13 +166,12 @@ fn the_workbench_and_its_other_panes_never_get_a_conversations_token() {
 #[test]
 fn an_app_conversations_session_gives_its_token_to_the_agent_alone() {
     if std::env::var_os("SHIFU_LAUNCH_TOKEN_TEST_CHILD").is_none() {
-        // Stopped, and its folder removed, when the test ends, passed or not.
-        let server = common::test_dir::TmuxServer::new(shifu::tmux::find_tmux_bin(), format!("shifu-app-token-test-{}", std::process::id()));
-        return as_child("an_app_conversations_session_gives_its_token_to_the_agent_alone", &server, true);
+        return as_child("an_app_conversations_session_gives_its_token_to_the_agent_alone", &format!("shifu-app-token-test-{}", std::process::id()), true);
     }
-    // The server its parent handed it, which it starts: refused, before anything is done, unless the folder is a
-    // guard's and holds nothing of that name yet (a run by hand, say). Ended when the test ends, passed or not.
-    let _server = common::test_dir::handed_from_env(shifu::tmux::find_tmux_bin()).unwrap_or_else(|why| panic!("refusing to run: {why}"));
+    // The guard of the server it starts, in a folder of its own, which it reports in the home its parent made for it:
+    // refused, before anything is done, in any other home (a run by hand, say). Ended when the test ends, passed or
+    // not.
+    let _server = common::test_dir::TmuxServer::for_child_from_env(shifu::tmux::find_tmux_bin()).unwrap_or_else(|why| panic!("refusing to run: {why}"));
     let home = shifu::agent::shifu_home();
     let socket = std::env::var("SHIFU_SOCKET").unwrap();
     let project = home.join("project").canonicalize().unwrap();

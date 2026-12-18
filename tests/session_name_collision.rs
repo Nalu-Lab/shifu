@@ -30,12 +30,11 @@ fn folders_differing_only_by_dot_and_underscore_get_separate_sessions() {
         let shell = dir.join("bin/echo-shell");
         common::write_script(&shell, "#!/bin/sh\nexec cat\n");
         let socket = format!("shifu-app-collision-{}", std::process::id());
-        // Stopped, and its folder removed, when the test ends, passed or not.
-        let socket_server = common::test_dir::TmuxServer::new(shifu::tmux::find_tmux_bin(), socket.clone());
         let mut child = Command::new(std::env::current_exe().unwrap());
-        // The server's own folder, `TMUX_TMPDIR`, with the variables of an enclosing tmux gone.
-        let output = socket_server
-            .env(&mut child)
+        // The folder the child's guard makes its server's folder in, `TMUX_TMPDIR`, with the variables of an
+        // enclosing tmux gone.
+        let base = common::test_dir::base_env(&mut child, &socket);
+        let output = child
             .args(["--exact", "folders_differing_only_by_dot_and_underscore_get_separate_sessions", "--nocapture"])
             .env("SHIFU_COLLISION_TEST_CHILD", "1")
             .env("SHIFU_HOME", &dir)
@@ -44,15 +43,18 @@ fn folders_differing_only_by_dot_and_underscore_get_separate_sessions() {
             .env("SHELL", &shell)
             .output()
             .unwrap();
-        let _ = socket_server.tmux().arg("kill-server").output();
+        // What a child that was killed left: the server it reported in its home.
+        let refused = common::test_dir::end_reported(&shifu::tmux::find_tmux_bin(), &base, &dir);
         fs::remove_dir_all(&dir).unwrap();
+        assert!(refused.is_empty(), "{refused:?}");
         assert!(output.status.success(), "{}\n{}", String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
         return;
     }
 
-    // The server its parent handed it, which it starts: refused, before anything is done, unless the folder is a
-    // guard's and holds nothing of that name yet (a run by hand, say). Ended when the test ends, passed or not.
-    let _server = common::test_dir::handed_from_env(shifu::tmux::find_tmux_bin()).unwrap_or_else(|why| panic!("refusing to run: {why}"));
+    // The guard of the server it starts, in a folder of its own, which it reports in the home its parent made for it:
+    // refused, before anything is done, in any other home (a run by hand, say). Ended when the test ends, passed or
+    // not.
+    let _server = common::test_dir::TmuxServer::for_child_from_env(shifu::tmux::find_tmux_bin()).unwrap_or_else(|why| panic!("refusing to run: {why}"));
     let home = agent::shifu_home();
     let socket = std::env::var("SHIFU_SOCKET").unwrap();
     let cfg = app_session::cli_config();

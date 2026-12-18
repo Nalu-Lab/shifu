@@ -13,32 +13,48 @@ use std::process::{Command, ExitStatus, Output, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
-/// The file the parent leaves in the home it makes for a child, naming the socket it made for it, then its folder.
+/// The file the parent leaves in the home it makes for a child, naming the socket it chose for it, then the folder in
+/// which that server's guard makes its folder ([`test_dir::base_for`]).
 pub const NOTE: &str = "issued-socket";
 
-/// What a test makes for a child that runs `test`: a new home in this process's test folder, and the guard of a tmux
-/// server named `<prefix>-<pid>-<n>`, run by `tmux`, with its own folder ([`TmuxServer::new`]); one of each per
-/// child, though tests run side by side. The home is made here, never found, and holds the note that names the socket and its folder
-/// ([`issued`]). The child is to be given `SHIFU_HOME`, `SHIFU_SOCKET` (the server's name) and the server's
-/// `TMUX_TMPDIR` ([`TmuxServer::env`]).
-pub fn issue(prefix: &str, test: &str, tmux: PathBuf) -> (PathBuf, TmuxServer) {
+/// What a test makes for a child that runs `test`: a new home in this process's test folder, the name of a tmux server,
+/// `<prefix>-<pid>-<n>` (one of each per child, though tests run side by side), and the folder in which that server's
+/// guard is to make its own folder ([`test_dir::base_for`]). The home is made here, never found, and holds the note
+/// that names the socket and that folder ([`issued`]). The child is to be given `SHIFU_HOME`, `SHIFU_SOCKET` and that
+/// folder as `TMUX_TMPDIR` ([`test_dir::base_env`]); it makes its server's guard itself, and reports the guard's folder
+/// in the home ([`TmuxServer::for_child`]), where its parent then ends what a killed child left
+/// ([`test_dir::end_reported`]).
+pub fn issue(prefix: &str, test: &str) -> (PathBuf, String, PathBuf) {
     static NEXT: AtomicUsize = AtomicUsize::new(0);
     let socket = format!("{prefix}-{}-{}", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed));
     let home = test_dir::root().join(format!("{socket}-{test}"));
     fs::create_dir(&home).unwrap_or_else(|e| panic!("could not make {}: {e}", home.display()));
-    let server = TmuxServer::new(tmux, socket.clone());
-    fs::write(home.join(NOTE), format!("{socket}\n{}", server.tmpdir().display())).unwrap();
+    let base = test_dir::base_for(&socket);
+    fs::write(home.join(NOTE), format!("{socket}\n{}", base.display())).unwrap();
+    (home, socket, base)
+}
+
+/// [`issue`], for a test that starts the server in this process: the home, and the guard of the server, run by
+/// `tmux`, whose folder is reported in the home ([`TmuxServer::report_to`]), as a child reports its own.
+pub fn issue_server(prefix: &str, test: &str, tmux: PathBuf) -> (PathBuf, TmuxServer) {
+    let (home, socket, base) = issue(prefix, test);
+    let server = TmuxServer::new(tmux, socket);
+    assert_eq!(server.tmpdir().parent(), Some(base.as_path()), "the server's folder was made elsewhere");
+    server.report_to(&home).unwrap();
     (home, server)
 }
 
-/// What a test made for its child with [`issue`] (and the same `prefix`): the socket, the home and the socket's
-/// folder, once all of these hold: `SHIFU_SOCKET` is named as the test names them, after its own process id, which
-/// must be `parent` when given (the child's own parent's); `SHIFU_HOME` is a folder, not a link, in that process's
-/// test folder; the test's note there names the same socket; and `TMUX_TMPDIR` is the folder the note names, which a
-/// server guard made ([`test_dir::handed_folder`]). The fake agents in the child's panes find the same settings in
-/// their environment (the child's tmux server passes it on), and check them without `parent`: their own parent is the
-/// tmux server.
-pub fn issued(prefix: &str, parent: Option<i32>) -> Result<(String, PathBuf, PathBuf), String> {
+/// What a test made for its child with [`issue`] (and the same `prefix`): the socket and the home, once all of these
+/// hold: `SHIFU_SOCKET` is named as the test names them, after its own process id, which must be `parent` when given
+/// (the child's own parent's); `SHIFU_HOME` is a folder, not a link, in that process's test folder; and the test's note
+/// there names the same socket, and a folder:
+///
+/// - the child (`parent` given), which has yet to make its server's guard, makes it in that folder
+///   ([`test_dir::base_for`]), as its parent expects;
+/// - a fake agent in a pane (no `parent`: its own parent is the tmux server) has as `TMUX_TMPDIR` the server's folder
+///   reported in the home, a guard's folder in that folder ([`test_dir::reported`]). The server passes its environment
+///   on to its panes.
+pub fn issued(prefix: &str, parent: Option<i32>) -> Result<(String, PathBuf), String> {
     let socket = std::env::var("SHIFU_SOCKET").map_err(|_| "SHIFU_SOCKET is not set".to_string())?;
     let home = PathBuf::from(std::env::var_os("SHIFU_HOME").ok_or("SHIFU_HOME is not set")?);
     let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
@@ -58,14 +74,22 @@ pub fn issued(prefix: &str, parent: Option<i32>) -> Result<(String, PathBuf, Pat
         return Err(format!("SHIFU_HOME={} is not a folder in the test folder of process {maker}", home.display()));
     }
     let note = fs::read_to_string(home.join(NOTE)).unwrap_or_default();
-    let Some(folder) = note.split_once('\n').filter(|(named, _)| *named == socket).map(|(_, folder)| folder) else {
+    let Some(base) = note.split_once('\n').filter(|(named, _)| *named == socket).map(|(_, base)| PathBuf::from(base)) else {
         return Err(format!("SHIFU_HOME={} has no note from its test naming {socket}", home.display()));
     };
-    let tmpdir = test_dir::handed_folder()?;
-    if tmpdir != Path::new(folder) {
-        return Err(format!("TMUX_TMPDIR={} is not the folder its test made for {socket}", tmpdir.display()));
+    if parent.is_some() {
+        let here = test_dir::base_for(&socket);
+        if here != base {
+            return Err(format!("TMUX_TMPDIR leads to {}, not to {}, where its test expects {socket}'s folder", here.display(), base.display()));
+        }
+    } else {
+        let reported = test_dir::reported(&home, &socket, &base)?;
+        let tmpdir = std::env::var_os("TMUX_TMPDIR").map(PathBuf::from).ok_or("TMUX_TMPDIR is not set")?;
+        if tmpdir != reported {
+            return Err(format!("TMUX_TMPDIR={} is not the folder reported for {socket}", tmpdir.display()));
+        }
     }
-    Ok((socket, home, tmpdir))
+    Ok((socket, home))
 }
 
 /// The home of a fake agent `who` and its label, once both are as they must be: the home is one a test made for its
@@ -76,7 +100,7 @@ pub fn fake_agent_home(prefix: &str, who: &str, label: &OsStr) -> (PathBuf, Stri
     let Some(label) = label.to_str().filter(plain).map(str::to_owned) else {
         refuse(who, format!("its label {label:?} is not a plain name"))
     };
-    let (_, home, _) = issued(prefix, None).unwrap_or_else(|why| refuse(who, why));
+    let (_, home) = issued(prefix, None).unwrap_or_else(|why| refuse(who, why));
     (home, label)
 }
 
