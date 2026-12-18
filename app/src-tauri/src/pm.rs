@@ -132,7 +132,7 @@ mod tests {
     }
 
     fn role_home(tag: &str) -> Config {
-        let home = std::env::temp_dir().join(format!("shifu-role-test-{tag}-{}", std::process::id()));
+        let home = crate::test_dir::root().join(format!("shifu-role-test-{tag}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&home);
         Config { home, socket: "s".into(), shifu_bin: "shifu".into(), user_statusline: None }
     }

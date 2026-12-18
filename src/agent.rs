@@ -695,7 +695,7 @@ mod tests {
 
     #[test]
     fn concurrent_saves_get_distinct_increasing_revisions() {
-        let dir = std::env::temp_dir().join(format!("shifu-rev-race-{}", std::process::id()));
+        let dir = crate::test_common::test_dir::root().join(format!("shifu-rev-race-{}", std::process::id()));
         for trial in 0..60 {
             let a = sample("race", Status::NeedsReply, trial, "%1");
             save_in(&dir, &a).unwrap();
@@ -734,7 +734,7 @@ mod tests {
 
     #[test]
     fn every_save_raises_the_revision() {
-        let dir = std::env::temp_dir().join(format!("shifu-rev-{}", std::process::id()));
+        let dir = crate::test_common::test_dir::root().join(format!("shifu-rev-{}", std::process::id()));
         let a = sample("rev-test", Status::NeedsReply, 5, "%1");
         save_in(&dir, &a).unwrap();
         let read = |dir: &Path| -> Agent { serde_json::from_str(&fs::read_to_string(dir.join("rev-test.json")).unwrap()).unwrap() };
@@ -850,7 +850,7 @@ mod tests {
     #[test]
     fn threads_saving_one_record_never_publish_a_partial_file() {
         use std::sync::atomic::{AtomicBool, Ordering};
-        let dir = std::env::temp_dir().join(format!("shifu-agent-saves-{}", std::process::id()));
+        let dir = crate::test_common::test_dir::root().join(format!("shifu-agent-saves-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         let path = dir.join("claude-x.json");
         let done = AtomicBool::new(false);

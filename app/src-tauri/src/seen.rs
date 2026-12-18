@@ -31,7 +31,7 @@ mod tests {
 
     #[test]
     fn missing_file_is_none_and_saved_map_round_trips() {
-        let dir = std::env::temp_dir().join(format!("shifu-seen-test-{}", std::process::id()));
+        let dir = crate::test_dir::root().join(format!("shifu-seen-test-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let cfg = Config { home: dir.clone(), socket: "s".into(), shifu_bin: "shifu".into(), user_statusline: None };
         assert_eq!(load(&cfg).unwrap(), None);

@@ -23,7 +23,7 @@ impl Home {
         // A fresh folder made here (`create_dir` refuses one already there), so `drop` removes only what it made.
         let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
         let root = (0..1000)
-            .map(|n| std::env::temp_dir().join(format!("dq5-snooze-cli-{case}-{}-{nanos}-{n}", std::process::id())))
+            .map(|n| common::test_dir::root().join(format!("dq5-snooze-cli-{case}-{}-{nanos}-{n}", std::process::id())))
             .find(|dir| fs::create_dir(dir).is_ok())
             .expect("a free folder name");
         fs::create_dir_all(root.join("agents")).unwrap();

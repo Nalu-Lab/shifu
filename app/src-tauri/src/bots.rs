@@ -246,7 +246,7 @@ mod tests {
     use std::sync::{Arc, atomic::{AtomicUsize, Ordering}};
 
     fn config(tag: &str) -> Config {
-        let home = std::env::temp_dir().join(format!("shifu-resident-bot-{tag}-{}", std::process::id()));
+        let home = crate::test_dir::root().join(format!("shifu-resident-bot-{tag}-{}", std::process::id()));
         assert!(!home.exists());
         Config { home, socket: "unused-bot-test".into(), shifu_bin: "unused-shifu".into(), user_statusline: None }
     }

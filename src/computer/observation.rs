@@ -841,7 +841,7 @@ mod tests {
     }
     #[test]
     fn verified_element_does_not_hide_a_failed_file_condition() {
-        let missing = std::env::temp_dir().join(format!("shifu-not-created-{}", std::process::id()));
+        let missing = crate::test_common::test_dir::root().join(format!("shifu-not-created-{}", std::process::id()));
         let r = execute(request("setValue", json!({"expectPath":missing,"timeoutMs":0})), |_| {
             let mut s = snapshot("0 text field new.txt");
             s["result"]["action"] = json!({"verification":{"state":"verified"}}); Ok(s)
@@ -950,7 +950,7 @@ mod tests {
     }
     #[test]
     fn a_foreground_request_waits_for_idle_not_typing_and_a_typing_refusal_is_not_the_helpers_input() {
-        let clock = std::env::temp_dir().join(format!("shifu-typing-clock-{}", std::process::id()));
+        let clock = crate::test_common::test_dir::root().join(format!("shifu-typing-clock-{}", std::process::id()));
         let _ = std::fs::remove_file(&clock);
         let gate = foreground::Gate { clock: Some(clock.clone()), ..foreground::test_gate(foreground::Mode::WhenIdle, vec![30.0]) };
         let mut methods = Vec::new();
@@ -1078,7 +1078,7 @@ mod tests {
     }
     #[test]
     fn path_check_failure_preserves_action() {
-        let parent = std::env::temp_dir().join(format!("shifu-observation-file-{}", std::process::id()));
+        let parent = crate::test_common::test_dir::root().join(format!("shifu-observation-file-{}", std::process::id()));
         std::fs::write(&parent, "fixture").unwrap();
         let path = parent.join("child");
         assert_eq!(std::fs::symlink_metadata(&path).unwrap_err().kind(), std::io::ErrorKind::NotADirectory);
@@ -1118,7 +1118,7 @@ mod tests {
     }
     #[test]
     fn window_change_preserves_file_conditions_and_app_scoped_text_wait() {
-        let missing = std::env::temp_dir().join(format!("shifu-not-created-window-condition-{}", std::process::id()));
+        let missing = crate::test_common::test_dir::root().join(format!("shifu-not-created-window-condition-{}", std::process::id()));
         for options in [json!({"windowId":23,"expectMissingPath":missing,"timeoutMs":0}), json!({"waitFor":"Ready","timeoutMs":0})] {
             let r = execute(request("click", options), |_| {
                 let mut s = snapshot("0 window\n8 text Ready");

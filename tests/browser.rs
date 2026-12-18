@@ -9,13 +9,13 @@ use std::time::{SystemTime, UNIX_EPOCH};
 /// A home of its own for the CLI: the shell running the tests may point SHIFU_HOME at a real one, whose recorded
 /// language would change the text these tests read.
 fn own_home() -> std::path::PathBuf {
-    let home = std::env::temp_dir().join(format!("shifu-test-home-{}", std::process::id()));
+    let home = common::test_dir::root().join(format!("shifu-test-home-{}", std::process::id()));
     std::fs::create_dir_all(&home).unwrap();
     home
 }
 
 fn directory(name: &str) -> std::path::PathBuf {
-    let root = std::env::temp_dir().join(format!(
+    let root = common::test_dir::root().join(format!(
         "shifu-browser-{name}-{}-{}",
         std::process::id(),
         SystemTime::now()

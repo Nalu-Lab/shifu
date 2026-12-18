@@ -297,7 +297,7 @@ pub(crate) mod tests {
             static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
             Temp::claim(|| {
                 let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                std::env::temp_dir().join(format!("shifu-githead-{label}-{}-{n}", std::process::id()))
+                crate::test_dir::root().join(format!("shifu-githead-{label}-{}-{n}", std::process::id()))
             })
         }
 

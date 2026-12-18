@@ -115,7 +115,7 @@ mod tests {
     #[test]
     fn control_sends_credentials_on_stdin_and_preserves_process_failure() {
         let directory =
-            std::env::temp_dir().join(format!("shifu-remote-ipc-{}", std::process::id()));
+            crate::test_dir::root().join(format!("shifu-remote-ipc-{}", std::process::id()));
         std::fs::create_dir_all(&directory).unwrap();
         let binary = directory.join("sidecar.py");
         let args = directory.join("arguments.json");

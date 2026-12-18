@@ -659,7 +659,7 @@ mod tests {
     #[test]
     fn a_launch_token_is_taken_only_from_its_own_private_file() {
         use std::os::unix::fs::PermissionsExt;
-        let home = std::env::temp_dir().join(format!("shifu-launch-ids-{}", std::process::id()));
+        let home = crate::test_common::test_dir::root().join(format!("shifu-launch-ids-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&home);
         std::fs::create_dir_all(&home).unwrap();
         // Something of the person's that must never be touched.
@@ -708,7 +708,7 @@ mod tests {
     #[cfg(target_os = "macos")]
     #[test]
     fn a_request_made_while_stopped_is_refused_at_once_and_not_run_after_a_resume() {
-        let control = std::env::temp_dir().join(format!("shifu-dispatch-{}", std::process::id()));
+        let control = crate::test_common::test_dir::root().join(format!("shifu-dispatch-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&control);
         record::stop_all(&control, std::time::SystemTime::now()).unwrap();
         let resume_dir = control.clone();
@@ -739,7 +739,7 @@ mod tests {
     #[cfg(target_os = "macos")]
     #[test]
     fn without_a_usable_grant_the_cli_refuses_before_starting_anything() {
-        let control = std::env::temp_dir().join(format!("shifu-precheck-{}", std::process::id()));
+        let control = crate::test_common::test_dir::root().join(format!("shifu-precheck-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&control);
         let now = std::time::SystemTime::now();
         let read = request(&args(&["list-apps"]), "a").unwrap();
@@ -811,7 +811,7 @@ mod tests {
     #[test]
     fn a_stopped_click_that_reads_windows_first_is_recorded_once_by_either_relay() {
         for current in [true, false] {
-            let control = std::env::temp_dir().join(format!("shifu-prepared-{current}-{}", std::process::id()));
+            let control = crate::test_common::test_dir::root().join(format!("shifu-prepared-{current}-{}", std::process::id()));
             let _ = std::fs::remove_dir_all(&control);
             let mut r = request(&args(&["click", "--app", "x", "--x", "1", "--y", "1", "--wait-for-window", "Done", "--timeout-ms", "100"]), "a").unwrap();
             assert!(!attribute(&mut r, None, None, &control));
@@ -863,7 +863,7 @@ mod tests {
     #[cfg(target_os = "macos")]
     #[test]
     fn a_grant_refusal_of_a_preparing_read_is_recorded_once_as_the_action() {
-        let control = std::env::temp_dir().join(format!("shifu-prepared-grant-{}", std::process::id()));
+        let control = crate::test_common::test_dir::root().join(format!("shifu-prepared-grant-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&control);
         std::fs::create_dir_all(&control).unwrap();
         let mut r = request(&args(&["click", "--app", "com.apple.TextEdit", "--x", "1", "--y", "1", "--wait-for-window", "Done", "--timeout-ms", "100"]), "a").unwrap();
@@ -891,7 +891,7 @@ mod tests {
     #[test]
     fn a_protected_app_refusing_the_window_list_is_recorded_once_as_the_click() {
       for current in [true, false] {
-        let control = std::env::temp_dir().join(format!("shifu-prepared-protected-{current}-{}", std::process::id()));
+        let control = crate::test_common::test_dir::root().join(format!("shifu-prepared-protected-{current}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&control);
         std::fs::create_dir_all(&control).unwrap();
         let mut r = request(&args(&["click", "--app", "com.1password.1password", "--x", "1", "--y", "1", "--restore-window",
@@ -938,7 +938,7 @@ mod tests {
     #[cfg(target_os = "macos")]
     #[test]
     fn a_stop_while_the_text_is_still_arriving_on_stdin_cancels_the_request() {
-        let control = std::env::temp_dir().join(format!("shifu-stdin-{}", std::process::id()));
+        let control = crate::test_common::test_dir::root().join(format!("shifu-stdin-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&control);
         // The switch is read when the command starts; the person stops and resumes while the pipe is still open.
         let start = record::read_control(&control);
@@ -956,7 +956,7 @@ mod tests {
     #[cfg(target_os = "macos")]
     #[test]
     fn permissions_asked_while_stopped_is_refused_even_if_the_person_resumes_right_after() {
-        let control = std::env::temp_dir().join(format!("shifu-permissions-start-{}", std::process::id()));
+        let control = crate::test_common::test_dir::root().join(format!("shifu-permissions-start-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&control);
         record::stop_all(&control, std::time::SystemTime::now()).unwrap();
         let mut attempt = json!({"id":1,"method":"permissions","params":{}});
@@ -974,7 +974,7 @@ mod tests {
     #[cfg(target_os = "macos")]
     #[test]
     fn a_stop_while_the_helper_is_set_up_keeps_the_permissions_window_closed() {
-        let control = std::env::temp_dir().join(format!("shifu-permissions-{}", std::process::id()));
+        let control = crate::test_common::test_dir::root().join(format!("shifu-permissions-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&control);
         let helper = control.join("Shifu Computer Use.app/Contents/MacOS/shifu-computer-use-macos");
         let open_with = |during_setup: &dyn Fn()| {
@@ -1006,7 +1006,7 @@ mod tests {
     #[cfg(target_os = "macos")]
     #[test]
     fn a_foreground_request_refused_by_the_gate_is_recorded_without_being_sent() {
-        let control = std::env::temp_dir().join(format!("shifu-gate-record-{}", std::process::id()));
+        let control = crate::test_common::test_dir::root().join(format!("shifu-gate-record-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&control);
         let gate = foreground::Gate { mode: foreground::Mode::Never, idle_seconds: 10.0, sleep: Box::new(|_| {}), clock: None, stop: Box::new(|| false), typing_wait: false,
             person_idle: Box::new(|| Some(0.0)) };
@@ -1024,7 +1024,7 @@ mod tests {
     #[cfg(target_os = "macos")]
     #[test]
     fn a_request_refused_here_for_a_missing_helper_capability_is_recorded_once() {
-        let control = std::env::temp_dir().join(format!("shifu-capability-record-{}", std::process::id()));
+        let control = crate::test_common::test_dir::root().join(format!("shifu-capability-record-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&control);
         let gate = foreground::test_gate(foreground::Mode::WhenIdle, vec![f64::MAX]);
         let mut relay = record::Relay::new(control.clone());
@@ -1064,7 +1064,7 @@ mod tests {
     #[cfg(target_os = "macos")]
     #[test]
     fn an_action_held_back_while_the_person_types_is_recorded_once_and_never_sent() {
-        let control = std::env::temp_dir().join(format!("shifu-typing-record-{}", std::process::id()));
+        let control = crate::test_common::test_dir::root().join(format!("shifu-typing-record-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&control);
         let gate = foreground::Gate { typing_wait: true, ..foreground::test_gate(foreground::Mode::WhenIdle, vec![f64::MAX]) };
         let mut relay = record::Relay::new(control.clone());
@@ -1095,7 +1095,7 @@ mod tests {
     #[test]
     fn a_stop_during_the_typing_wait_ends_it_as_the_actions_one_refusal() {
         for resume in [false, true] {
-            let control = std::env::temp_dir().join(format!("shifu-typing-stop-{}-{resume}", std::process::id()));
+            let control = crate::test_common::test_dir::root().join(format!("shifu-typing-stop-{}-{resume}", std::process::id()));
             let _ = std::fs::remove_dir_all(&control);
             std::fs::create_dir_all(&control).unwrap();
             let generation = record::read_control(&control).unwrap().generation;
@@ -1129,7 +1129,7 @@ mod tests {
     #[cfg(target_os = "macos")]
     #[test]
     fn a_protected_app_ends_the_typing_question_and_is_recorded_once_as_the_action() {
-        let control = std::env::temp_dir().join(format!("shifu-typing-protected-{}", std::process::id()));
+        let control = crate::test_common::test_dir::root().join(format!("shifu-typing-protected-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&control);
         let gate = foreground::Gate { typing_wait: true, ..foreground::test_gate(foreground::Mode::WhenIdle, vec![f64::MAX]) };
         let mut relay = record::Relay::new(control.clone());
@@ -1164,7 +1164,7 @@ mod tests {
     #[cfg(target_os = "macos")]
     #[test]
     fn typing_that_starts_just_before_dispatch_is_refused_once_and_recorded_once() {
-        let control = std::env::temp_dir().join(format!("shifu-typing-dispatch-{}", std::process::id()));
+        let control = crate::test_common::test_dir::root().join(format!("shifu-typing-dispatch-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&control);
         let gate = foreground::Gate { typing_wait: true, ..foreground::test_gate(foreground::Mode::WhenIdle, vec![f64::MAX]) };
         let mut relay = record::Relay::new(control.clone());
@@ -1189,7 +1189,7 @@ mod tests {
     #[cfg(target_os = "macos")]
     #[test]
     fn requests_say_which_conversation_and_task_asked_and_the_stop_generation_they_started_under() {
-        let root = std::env::temp_dir().join(format!("shifu-attribute-{}", std::process::id()));
+        let root = crate::test_common::test_dir::root().join(format!("shifu-attribute-{}", std::process::id()));
         let (home, control) = (root.join("home"), root.join("computer"));
         std::fs::create_dir_all(&home).unwrap();
         std::fs::write(home.join("tasks.json"), r#"{"tasks":[{"id":"task-1","name":"One","agents":["claude-a"]},{"id":"task-2","name":"Two","agents":["codex-b"]}]}"#).unwrap();

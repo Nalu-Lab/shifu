@@ -47,7 +47,7 @@ mod tests {
 
     #[test]
     fn each_task_keeps_its_own_file_and_removal_touches_only_that_one() {
-        let dir = std::env::temp_dir().join(format!("shifu-layout-test-{}", std::process::id()));
+        let dir = crate::test_dir::root().join(format!("shifu-layout-test-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let cfg = cfg_in(&dir);
         assert_eq!(load(&cfg, "t-1").unwrap(), None);

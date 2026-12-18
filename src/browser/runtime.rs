@@ -531,7 +531,7 @@ mod tests {
 
     #[test]
     fn a_screenshot_is_reported_only_inside_the_workspace_or_where_it_was_asked_for() {
-        let dir = std::env::temp_dir().join(format!("shifu-browser-shot-{}", std::process::id()));
+        let dir = crate::test_common::test_dir::root().join(format!("shifu-browser-shot-{}", std::process::id()));
         let base = dir.join("session");
         fs::create_dir_all(base.join(".playwright-cli")).unwrap();
         fs::write(base.join(".playwright-cli/page.png"), b"png").unwrap();
@@ -558,7 +558,7 @@ mod tests {
     #[test]
     fn concurrent_first_uses_install_the_runtime_once() {
         use std::sync::atomic::{AtomicUsize, Ordering};
-        let home = std::env::temp_dir().join(format!("shifu-browser-install-{}", std::process::id()));
+        let home = crate::test_common::test_dir::root().join(format!("shifu-browser-install-{}", std::process::id()));
         let installed = AtomicUsize::new(0);
         std::thread::scope(|scope| {
             for _ in 0..8 {

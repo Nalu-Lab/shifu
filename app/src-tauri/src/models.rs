@@ -358,7 +358,7 @@ model = "fast"
     #[test]
     #[ignore]
     fn real_machine() {
-        let dir = std::env::temp_dir().join(format!("shifu-model-probe-{}", std::process::id()));
+        let dir = crate::test_dir::root().join(format!("shifu-model-probe-{}", std::process::id()));
         for a in collect(&dir) {
             println!("{} {} {:?} {:?}", a.kind, a.models.len(), a.models.first().map(|m| (&m.label, &m.efforts)), a.error);
         }
@@ -376,7 +376,7 @@ model = "fast"
 
     #[test]
     fn a_listing_reads_both_outputs_and_a_stalled_one_takes_its_children_along() {
-        let root = std::env::temp_dir().join(format!("shifu-models-listing-{}", std::process::id()));
+        let root = crate::test_dir::root().join(format!("shifu-models-listing-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         let mut chatty = Command::new("/bin/sh");
         chatty.arg("-c").arg("head -c 300000 /dev/zero >&2; echo a/b");

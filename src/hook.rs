@@ -820,7 +820,7 @@ mod tests {
 
     #[test]
     fn a_conversation_is_told_who_leads_its_task() {
-        let home = std::env::temp_dir().join(format!("shifu-lead-note-{}", std::process::id()));
+        let home = crate::test_common::test_dir::root().join(format!("shifu-lead-note-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&home);
         std::fs::create_dir_all(home.join("agents")).unwrap();
         std::fs::create_dir_all(home.join("goals")).unwrap();
@@ -882,7 +882,7 @@ mod tests {
     /// themselves, and a conversation that joins is not announced to the lead, whose turn that note would start.
     #[test]
     fn with_reports_off_the_lead_is_not_told_who_joined_and_no_note_promises_reports() {
-        let home = std::env::temp_dir().join(format!("shifu-quiet-join-{}-{}", std::process::id(), now_secs()));
+        let home = crate::test_common::test_dir::root().join(format!("shifu-quiet-join-{}-{}", std::process::id(), now_secs()));
         std::fs::create_dir(&home).unwrap();
         std::fs::create_dir(home.join("agents")).unwrap();
         for member in ["claude-a", "codex-b"] {

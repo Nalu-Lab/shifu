@@ -11,7 +11,8 @@
 #   and the folder the relay's launch entry goes in) is in that temporary folder too;
 # - TMUX_TMPDIR points at a second one, so that tmux's default socket folder (where the running Shifu's `shifu`
 #   socket lives) is out of reach.
-# Both folders are deleted when the command ends.
+# Both folders are deleted when the command ends (or is interrupted), and any tmux server the command left running
+# in the private tmux folder is stopped.
 # To give the command a SHIFU_* variable of your own, put it in the command:
 #   scripts/dev/isolated-test.sh env SHIFU_BROWSER_RUNTIME=/path/to/runtime cargo test
 # This covers what the tests build (debug builds). A packaged release binary ignores the test override of computer
@@ -26,9 +27,34 @@ t=$(mktemp -d "${TMPDIR:-/tmp}/shifu-iso.XXXXXX") || exit 1
 # A socket path has about 100 characters to live in, and macOS's own temporary folder uses half of them: the tmux
 # folder gets a short path of its own.
 s=$(mktemp -d /tmp/shifu-tmux.XXXXXX) || { rmdir "$t"; exit 1; }
-# Only the two folders mktemp just made are ever removed.
-trap 'rm -rf "$t" "$s"' EXIT
+# On the way out: tmux servers the command left running on a socket in the private tmux folder are stopped (a
+# server outlives its deleted socket), then the two folders mktemp just made are removed, and nothing else. A folder
+# a test left without access is given its owner's access back first, or rm would leave it behind; files keep their
+# modes (one could be a second name, a hard link, of a file outside).
+# Only a socket file that is itself in the private folder, at any depth, is used: find does not follow links, and a
+# socket with a second name (a hard link) is skipped, so that no link can lead the clean-up to another tmux server,
+# the running Shifu's included; find hands each path over whole. A server answers only a tmux of its own version, so
+# each tmux that Shifu itself would pick (Homebrew's, /usr/local's, then the one on PATH) is tried in turn. The
+# private folder's own folders are opened first, so that a socket in one left without access is found too.
+tmux_bins="/opt/homebrew/bin/tmux /usr/local/bin/tmux $(command -v tmux 2>/dev/null)"
+cleanup() {
+  find "$s" -type d -exec chmod u+rwx {} \; 2>/dev/null
+  find "$s" -mindepth 1 -type s -links 1 -exec sh -c '
+    bins=$1
+    shift
+    for sock do
+      for bin in $bins; do
+        [ -x "$bin" ] && env -u TMUX -u TMUX_PANE "$bin" -S "$sock" kill-server >/dev/null 2>&1 && break
+      done
+    done' sh "$tmux_bins" {} + 2>/dev/null
+  rm -rf "$t" "$s" 2>/dev/null || {
+    find "$t" "$s" -type d -exec chmod u+rwx {} \; 2>/dev/null
+    rm -rf "$t" "$s"
+  }
+}
+trap cleanup EXIT
 trap 'exit 130' INT TERM
+trap 'exit 129' HUP
 if [ -n "${HOME:-}" ]; then
   : "${CARGO_HOME:=$HOME/.cargo}" "${RUSTUP_HOME:=$HOME/.rustup}" "${npm_config_cache:=$HOME/.npm}"
   : "${PLAYWRIGHT_BROWSERS_PATH:=$HOME/Library/Caches/ms-playwright}"

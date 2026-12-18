@@ -1261,7 +1261,7 @@ mod tests {
     #[test]
     fn remembered_read_is_inline_with_the_hooks_and_statusline() {
         use crate::read_grants::{self, Grant};
-        let home = std::env::temp_dir().canonicalize().unwrap().join(format!("shifu-read-settings-{}", std::process::id()));
+        let home = crate::test_common::test_dir::root().canonicalize().unwrap().join(format!("shifu-read-settings-{}", std::process::id()));
         let project = home.join("project");
         let shared = home.join("Joe's notes");
         std::fs::create_dir_all(&project).unwrap();
@@ -1322,7 +1322,7 @@ mod tests {
 
     #[test]
     fn names_a_task_still_lists_count_as_taken() {
-        let home = std::env::temp_dir().join(format!("shifu-names-{}", std::process::id()));
+        let home = crate::test_common::test_dir::root().join(format!("shifu-names-{}", std::process::id()));
         std::fs::create_dir_all(&home).unwrap();
         assert!(names_in_tasks(&home).is_empty());
         std::fs::write(home.join("tasks.json"), r#"{"tasks":[{"agents":["claude-w-10"]},{"agents":["codex-w","claude-w-10"]},{}]}"#).unwrap();
@@ -1339,7 +1339,7 @@ mod tests {
         use std::os::unix::fs::{FileTypeExt, symlink};
         use std::sync::mpsc;
         use std::time::Duration;
-        let dir = std::env::temp_dir().join(format!("shifu-bounded-record-{}", std::process::id()));
+        let dir = crate::test_common::test_dir::root().join(format!("shifu-bounded-record-{}", std::process::id()));
         fs::create_dir_all(&dir).unwrap();
         let regular = dir.join("regular");
         fs::write(&regular, b"1234").unwrap();
@@ -1363,7 +1363,7 @@ mod tests {
     #[test]
     fn a_private_save_is_owner_only_even_over_a_readable_file() {
         use std::os::unix::fs::PermissionsExt;
-        let dir = std::env::temp_dir().join(format!("shifu-private-write-{}", std::process::id()));
+        let dir = crate::test_common::test_dir::root().join(format!("shifu-private-write-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("keys.json");
         std::fs::write(&path, "old").unwrap();
@@ -1380,7 +1380,7 @@ mod tests {
         use std::{fs, sync::Barrier, thread};
         use std::os::unix::fs::PermissionsExt;
 
-        let dir = std::env::temp_dir().join(format!("shifu-overlapping-writes-{}", std::process::id()));
+        let dir = crate::test_common::test_dir::root().join(format!("shifu-overlapping-writes-{}", std::process::id()));
         fs::create_dir(&dir).unwrap();
         let shared = dir.join("shared.json");
         fs::write(&shared, "before").unwrap();

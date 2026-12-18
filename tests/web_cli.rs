@@ -1,10 +1,11 @@
+mod common;
 use std::process::{Command, Stdio};
 use std::io::Write;
 
 /// The CLI with a home of its own: the shell running the tests may point SHIFU_HOME at a real one, whose recorded
 /// language would change the help these tests read.
 fn shifu() -> Command {
-    let home = std::env::temp_dir().join(format!("shifu-web-cli-test-home-{}", std::process::id()));
+    let home = common::test_dir::root().join(format!("shifu-web-cli-test-home-{}", std::process::id()));
     std::fs::create_dir_all(&home).unwrap();
     let mut command = Command::new(env!("CARGO_BIN_EXE_shifu"));
     command.env("SHIFU_HOME", home);

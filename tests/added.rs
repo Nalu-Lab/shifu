@@ -7,7 +7,7 @@ struct Fixture(PathBuf);
 
 impl Fixture {
     fn new(name: &str) -> Self {
-        let root = std::env::temp_dir().join(format!("shifu-added-{}-{name}", std::process::id()));
+        let root = common::test_dir::root().join(format!("shifu-added-{}-{name}", std::process::id()));
         fs::create_dir(&root).unwrap();
         Self(root)
     }

@@ -5,7 +5,7 @@ use crate::status::WaitKind;
 fn fresh_home(tag: &str) -> PathBuf {
     let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
     let dir = (0..1000)
-        .map(|n| std::env::temp_dir().join(format!("dq3-ask-you-{tag}-{}-{nanos}-{n}", std::process::id())))
+        .map(|n| crate::test_common::test_dir::root().join(format!("dq3-ask-you-{tag}-{}-{nanos}-{n}", std::process::id())))
         .find(|dir| match std::fs::create_dir(dir) {
             Ok(()) => true,
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => false,

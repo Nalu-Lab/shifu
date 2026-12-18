@@ -1,11 +1,12 @@
 //! `shifu node …` as a person runs it, for what depends on the environment it is started in. Nothing here reaches
 //! the network: every command is refused before anything is downloaded.
+mod common;
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
 fn temp(name: &str) -> PathBuf {
-    let dir = std::env::temp_dir().join(format!("shifu-node-cli-{name}-{}", std::process::id()));
+    let dir = common::test_dir::root().join(format!("shifu-node-cli-{name}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     dir

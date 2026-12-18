@@ -1,4 +1,5 @@
 //! Drive the real CLI against a private desktop home and tmux server.
+mod common;
 use serde_json::Value;
 use std::fs;
 use std::path::PathBuf;
@@ -7,16 +8,19 @@ use std::process::{Command, Output};
 struct Desktop {
     home: PathBuf,
     socket: String,
+    /// Stops the server again after `drop` and removes its socket.
+    _server: common::test_dir::TmuxServer,
 }
 
 impl Desktop {
     fn new(tag: &str) -> Self {
         let socket = format!("shifu-app-placement-{}-{tag}", std::process::id());
-        let home = std::env::temp_dir().join(&socket);
+        let home = common::test_dir::root().join(&socket);
         fs::create_dir_all(home.join("Workspace/game")).unwrap();
         // As the desktop app leaves it (`TaskFile::desktop_shares_lock`): placements need it.
         fs::write(home.join("tasks.json"), r#"{"desktop_shares_lock": true}"#).unwrap();
-        Self { home: home.canonicalize().unwrap(), socket }
+        let _server = common::test_dir::TmuxServer::new(shifu::tmux::find_tmux_bin(), socket.clone());
+        Self { home: home.canonicalize().unwrap(), socket, _server }
     }
 
     fn cli(&self, args: &[&str]) -> Command {
@@ -122,7 +126,7 @@ fn a_failed_launch_releases_both_the_record_and_membership() {
 
 #[test]
 fn creating_a_task_in_a_home_the_app_never_opened_keeps_the_permission_question() {
-    let root = std::env::temp_dir().join(format!("shifu-placement-fresh-{}", std::process::id()));
+    let root = common::test_dir::root().join(format!("shifu-placement-fresh-{}", std::process::id()));
     let (home, project) = (root.join("home"), root.join("project"));
     fs::create_dir_all(&project).unwrap();
     let out = Command::new(env!("CARGO_BIN_EXE_shifu"))
@@ -143,7 +147,7 @@ fn creating_a_task_in_a_home_the_app_never_opened_keeps_the_permission_question(
 
 #[test]
 fn a_task_is_not_written_when_the_permission_question_cannot_be_saved() {
-    let root = std::env::temp_dir().join(format!("shifu-placement-nosettle-{}", std::process::id()));
+    let root = common::test_dir::root().join(format!("shifu-placement-nosettle-{}", std::process::id()));
     let (home, project) = (root.join("home"), root.join("project"));
     fs::create_dir_all(&project).unwrap();
     // A folder where the settings lock file goes: saving settings fails, writing the task list would not.

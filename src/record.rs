@@ -518,7 +518,7 @@ mod tests {
     fn fresh_home(tag: &str) -> std::path::PathBuf {
         let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
         (0..1000)
-            .map(|n| std::env::temp_dir().join(format!("shifu-record-{tag}-{}-{nanos}-{n}", std::process::id())))
+            .map(|n| crate::test_common::test_dir::root().join(format!("shifu-record-{tag}-{}-{nanos}-{n}", std::process::id())))
             .find(|dir| match std::fs::create_dir(dir) {
                 Ok(()) => true,
                 Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => false,

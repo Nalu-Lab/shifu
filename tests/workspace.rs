@@ -1,3 +1,4 @@
+mod common;
 use serde_json::Value;
 use std::{
     fs,
@@ -15,7 +16,7 @@ struct Repo {
 
 impl Repo {
     fn new() -> Self {
-        let dir = std::env::temp_dir().join(format!(
+        let dir = common::test_dir::root().join(format!(
             "shifu-workspace-{}-{}",
             std::process::id(),
             NEXT.fetch_add(1, Ordering::Relaxed)
@@ -80,7 +81,7 @@ fn git(cwd: &Path, args: &[&str]) -> String {
 fn run(cwd: &Path, args: &[&str]) -> Output {
     // A home of its own: the shell running the tests may point SHIFU_HOME at a real one, whose recorded language
     // would change what these expectations read.
-    let home = std::env::temp_dir().join(format!("shifu-workspace-test-home-{}", std::process::id()));
+    let home = common::test_dir::root().join(format!("shifu-workspace-test-home-{}", std::process::id()));
     std::fs::create_dir_all(&home).unwrap();
     Command::new(env!("CARGO_BIN_EXE_shifu"))
         .arg("workspace")

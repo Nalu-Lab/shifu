@@ -1,0 +1,291 @@
+//! Where the tests keep their files, so that a run leaves nothing in the temporary folder (issue #469).
+//!
+//! Every test folder is in this process's own folder, `<temp>/shifu-tests/<pid>/`, and that folder is removed when
+//! the test process exits, whether its tests passed or panicked. A test can also hold a [`TestDir`], removed as soon
+//! as it is dropped. A process killed before it could clean up leaves its folder behind: the next test process to
+//! start removes such folders once they are a day old. It removes nothing else: only entries of `shifu-tests/` whose
+//! name is a process id, that are real folders (not links) holding the mark this file leaves in each folder it makes,
+//! and whose process is gone.
+//!
+//! Tmux servers a test starts are stopped, and their sockets removed, by a [`TmuxServer`] guard.
+//!
+//! Shared by the unit tests of both crates and the integration tests (`tests/common/mod.rs`); each includes this
+//! file, so it uses nothing but `std` and `libc`.
+#![allow(dead_code)] // each test binary uses only part of this
+
+use std::ffi::OsStr;
+use std::os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt, PermissionsExt};
+use std::os::unix::net::UnixStream;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, SystemTime};
+
+/// The one folder in the temporary folder that the tests write to.
+pub const PARENT: &str = "shifu-tests";
+/// A folder left in [`PARENT`] by a process that is gone is removed once it is this old.
+pub const STALE_AFTER: Duration = Duration::from_secs(24 * 3600);
+/// The file in each process's folder that says this file made it: no other folder is ever removed.
+pub const MARK: &str = ".shifu-test-dir";
+
+/// `<temp>/shifu-tests`.
+pub fn parent() -> PathBuf {
+    std::env::temp_dir().join(PARENT)
+}
+
+/// This process's folder, `<temp>/shifu-tests/<pid>`: created on first use and removed when the process exits. Use
+/// it where a test used `std::env::temp_dir()`.
+pub fn root() -> PathBuf {
+    static ROOT: OnceLock<PathBuf> = OnceLock::new();
+    ROOT.get_or_init(|| {
+        let parent = parent();
+        make_parent(&parent);
+        sweep(&parent, SystemTime::now());
+        let root = parent.join(std::process::id().to_string());
+        // A folder with this process's id and the mark is a leftover of an earlier process that had the same id and
+        // was killed before it could remove it: it is the tests' own, and starts this run empty. One without the mark
+        // is not the tests': they stop rather than use or remove it.
+        if is_real_dir(&root) {
+            assert!(is_marked(&root), "{} was not made by the tests: they will not use or remove it", root.display());
+            let _ = remove_marked(&root);
+        }
+        std::fs::DirBuilder::new().mode(0o700).create(&root).unwrap_or_else(|e| panic!("could not create {}: {e}", root.display()));
+        std::fs::write(root.join(MARK), "").unwrap_or_else(|e| panic!("could not mark {}: {e}", root.display()));
+        let _ = OWNER.set((std::process::id(), root.clone()));
+        // SAFETY: registers a plain `extern "C" fn` with no arguments, as atexit expects.
+        unsafe { libc::atexit(remove_root_at_exit) };
+        root
+    })
+    .clone()
+}
+
+/// The process that created the folder, and the folder: a child that a test forks and that exits through `exit`
+/// runs the same handler, and must not remove its parent's folder.
+static OWNER: OnceLock<(u32, PathBuf)> = OnceLock::new();
+
+extern "C" fn remove_root_at_exit() {
+    if let Some((pid, root)) = OWNER.get()
+        && *pid == std::process::id()
+    {
+        let _ = remove_marked(root);
+    }
+}
+
+/// Removes a process's folder: everything in it first, and the mark with the folder only once nothing else is left,
+/// so that a removal cut short (the process killed while it cleans up, or a file that will not go) still leaves a
+/// marked folder, which a later sweep removes.
+fn remove_marked(dir: &Path) -> std::io::Result<()> {
+    let entries = match std::fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e),
+    };
+    let mut stuck = 0;
+    for entry in entries.flatten() {
+        if entry.file_name() != MARK {
+            let path = entry.path();
+            // A directory entry's type is the link's own: a link is removed, not followed.
+            let gone = if entry.file_type().is_ok_and(|t| t.is_dir()) { remove_tree(&path) } else { std::fs::remove_file(&path) };
+            stuck += gone.is_err() as usize;
+        }
+    }
+    if stuck > 0 {
+        return Err(std::io::Error::other(format!("{stuck} entries of {} could not be removed", dir.display())));
+    }
+    remove_tree(dir)
+}
+
+/// Removes a folder of the tests' own with everything in it, links included and never followed. A folder in it that
+/// a test left without owner access (mode 000, say, if the test was stopped halfway) cannot be looked into, so
+/// `remove_dir_all` fails on it: such folders get their owner's access back, and the removal is tried again.
+pub fn remove_tree(path: &Path) -> std::io::Result<()> {
+    match std::fs::remove_dir_all(path) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+            open_up(path);
+            std::fs::remove_dir_all(path)
+        }
+        _ => Ok(()),
+    }
+}
+
+/// Gives the owner full access to `dir` and to every folder in it; a link is neither changed nor followed.
+fn open_up(dir: &Path) {
+    let Ok(meta) = std::fs::symlink_metadata(dir) else { return };
+    if !meta.file_type().is_dir() {
+        return;
+    }
+    let mode = meta.permissions().mode();
+    if mode & 0o700 != 0o700 {
+        let _ = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(mode | 0o700));
+    }
+    for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+        // A directory entry's type is the link's own, not its target's.
+        if entry.file_type().is_ok_and(|t| t.is_dir()) {
+            open_up(&entry.path());
+        }
+    }
+}
+
+/// Creates `<temp>/shifu-tests` (mode 700) if it is missing. A link in its place, or a folder of another user (in a
+/// temporary folder that users share), is refused, so that nothing is written, or later removed, through it.
+fn make_parent(parent: &Path) {
+    match std::fs::DirBuilder::new().mode(0o700).create(parent) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+        Err(e) => panic!("could not create {}: {e}", parent.display()),
+    }
+    assert!(is_real_dir(parent), "{} is not a folder (a link?): the tests will not use it", parent.display());
+    // SAFETY: getuid cannot fail.
+    let me = unsafe { libc::getuid() };
+    assert!(
+        std::fs::symlink_metadata(parent).is_ok_and(|m| m.uid() == me),
+        "{} belongs to another user: give the tests a temporary folder of your own (TMPDIR)",
+        parent.display()
+    );
+}
+
+/// Whether this file made the folder: it holds the mark, a plain file.
+fn is_marked(dir: &Path) -> bool {
+    std::fs::symlink_metadata(dir.join(MARK)).is_ok_and(|m| m.file_type().is_file())
+}
+
+fn is_real_dir(path: &Path) -> bool {
+    std::fs::symlink_metadata(path).map(|m| m.file_type().is_dir()).unwrap_or(false)
+}
+
+/// Removes the folders in `parent` that a test process left behind: named by a process id that is no longer running,
+/// a real folder and not a link, holding the [`MARK`], and last changed more than [`STALE_AFTER`] before `now`.
+/// Returns what it removed.
+pub fn sweep(parent: &Path, now: SystemTime) -> Vec<PathBuf> {
+    let mut removed = Vec::new();
+    let Ok(entries) = std::fs::read_dir(parent) else { return removed };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(pid) = name.to_str().filter(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit())).and_then(|n| n.parse::<i32>().ok()) else {
+            continue;
+        };
+        if pid <= 0 || alive(pid) {
+            continue;
+        }
+        let path = entry.path();
+        let Ok(meta) = std::fs::symlink_metadata(&path) else { continue };
+        if !meta.file_type().is_dir() || !is_marked(&path) {
+            continue;
+        }
+        let old = meta.modified().ok().and_then(|m| now.duration_since(m).ok()).is_some_and(|age| age > STALE_AFTER);
+        // Links inside the folder are removed, not followed.
+        if old && remove_marked(&path).is_ok() {
+            removed.push(path);
+        }
+    }
+    removed
+}
+
+/// Whether a process with this id exists (one owned by another user counts).
+fn alive(pid: i32) -> bool {
+    // SAFETY: signal 0 only checks that the process exists.
+    unsafe { libc::kill(pid, 0) == 0 || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM) }
+}
+
+/// A folder of the test's own in [`root`], removed with everything in it when dropped.
+#[derive(Debug)]
+pub struct TestDir(PathBuf);
+
+impl TestDir {
+    /// A new, empty folder named `<name>-<n>`, unique in this process.
+    pub fn new(name: &str) -> TestDir {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let path = root().join(format!("{name}-{}", NEXT.fetch_add(1, Ordering::Relaxed)));
+        let _ = remove_tree(&path);
+        std::fs::create_dir_all(&path).unwrap_or_else(|e| panic!("could not create {}: {e}", path.display()));
+        TestDir(path)
+    }
+
+    /// A folder the test has just created itself somewhere else (in `/tmp`, where a socket path inside it stays
+    /// short enough), to be removed the same way.
+    pub fn adopt(path: PathBuf) -> TestDir {
+        TestDir(path)
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for TestDir {
+    fn drop(&mut self) {
+        let _ = remove_tree(&self.0);
+    }
+}
+
+impl std::ops::Deref for TestDir {
+    type Target = Path;
+    fn deref(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl AsRef<Path> for TestDir {
+    fn as_ref(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl AsRef<OsStr> for TestDir {
+    fn as_ref(&self) -> &OsStr {
+        self.0.as_os_str()
+    }
+}
+
+/// A tmux server a test starts with `tmux -L <name>`: when dropped, the server is stopped and its socket removed
+/// (tmux leaves the socket file behind when its server exits).
+#[derive(Debug)]
+pub struct TmuxServer {
+    tmux: PathBuf,
+    name: String,
+}
+
+impl TmuxServer {
+    /// `name` must be unique to the test (it usually holds the process id): the socket of that name is removed.
+    pub fn new(tmux: impl Into<PathBuf>, name: impl Into<String>) -> TmuxServer {
+        TmuxServer { tmux: tmux.into(), name: name.into() }
+    }
+
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    /// Where tmux puts the socket of `-L <name>`: `$TMUX_TMPDIR` (or `/tmp`), then `tmux-<uid>/<name>`.
+    pub fn socket_path(&self) -> PathBuf {
+        let base = std::env::var_os("TMUX_TMPDIR").filter(|d| !d.is_empty()).map(PathBuf::from).unwrap_or_else(|| PathBuf::from("/tmp"));
+        // SAFETY: getuid cannot fail.
+        base.join(format!("tmux-{}", unsafe { libc::getuid() })).join(&self.name)
+    }
+}
+
+impl Drop for TmuxServer {
+    fn drop(&mut self) {
+        let _ = Command::new(&self.tmux).args(["-L", &self.name, "kill-server"]).env_remove("TMUX").env_remove("TMUX_PANE").output();
+        let socket = self.socket_path();
+        // The socket goes only once nothing listens on it (the connection is refused, or the socket is gone). A server
+        // that did not stop (the tmux given could not talk to it) keeps its socket, by which it can still be reached
+        // and stopped (as isolated-test.sh does); so does one that cannot be checked (no access to the socket).
+        let gone = || match UnixStream::connect(&socket) {
+            Ok(_) => false,
+            Err(e) => matches!(e.kind(), std::io::ErrorKind::ConnectionRefused | std::io::ErrorKind::NotFound),
+        };
+        let stopped = (0..50).any(|_| gone() || {
+            std::thread::sleep(Duration::from_millis(20));
+            false
+        });
+        if stopped && std::fs::symlink_metadata(&socket).is_ok_and(|m| m.file_type().is_socket()) {
+            let _ = std::fs::remove_file(&socket);
+        }
+        // Shifu's start lock for this server (`Tmux::start_lock`), beside the socket.
+        let lock = socket.with_file_name(format!("{}.shifu-start.lock", self.name));
+        if std::fs::symlink_metadata(&lock).is_ok_and(|m| m.file_type().is_file()) {
+            let _ = std::fs::remove_file(&lock);
+        }
+    }
+}

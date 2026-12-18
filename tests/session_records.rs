@@ -256,7 +256,7 @@ struct Fixture { root: PathBuf, tmux: PathBuf }
 
 impl Fixture {
     fn new(tag: &str) -> Fixture {
-        let root = std::env::temp_dir().join(format!("shifu-{tag}-{}", std::process::id()));
+        let root = common::test_dir::root().join(format!("shifu-{tag}-{}", std::process::id()));
         let _ = fs::remove_dir_all(&root);
         fs::create_dir_all(&root).unwrap();
         let tmux = root.join("tmux");

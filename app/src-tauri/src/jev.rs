@@ -43,7 +43,7 @@ mod tests {
     use super::*;
 
     fn temp(name: &str) -> PathBuf {
-        std::env::temp_dir().join(format!("shifu-jev-{}-{name}", std::process::id()))
+        crate::test_dir::root().join(format!("shifu-jev-{}-{name}", std::process::id()))
     }
 
     #[test]

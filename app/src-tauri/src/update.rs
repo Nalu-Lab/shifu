@@ -398,7 +398,7 @@ mod tests {
         assert!(!background_due(Some(now - 3600), now));
         assert!(background_due(Some(now - 25 * 3600), now));
         assert!(background_due(Some(now + 3600), now), "a clock set back does not stop checks");
-        let home = std::env::temp_dir().join(format!("shifu-update-test-{}", std::process::id()));
+        let home = crate::test_dir::root().join(format!("shifu-update-test-{}", std::process::id()));
         std::fs::create_dir_all(&home).unwrap();
         assert!(background_enabled(&home));
         std::fs::write(home.join("settings.json"), r#"{"permissions":"own","update_check":false}"#).unwrap();
@@ -426,14 +426,14 @@ mod tests {
             assert_eq!(developer_id_requirement(bad), None, "{bad}");
         }
         assert!(old_release_requirement().ends_with("certificate leaf = H\"656f84a16146cebd29c641a87c361defa0c45e53\""));
-        let dir = std::env::temp_dir().join(format!("shifu-helper-move-test-{}", std::process::id()));
+        let dir = crate::test_dir::root().join(format!("shifu-helper-move-test-{}", std::process::id()));
         assert!(!moves_to_developer_id(&dir.join("a.app"), &dir.join("b.app"), None), "no team built in: never");
         assert!(!moves_to_developer_id(&dir.join("a.app"), &dir.join("b.app"), Some("AB12CD34EF")), "unsigned: never");
     }
 
     #[test]
     fn nothing_happens_without_an_installed_or_bundled_helper() {
-        let dir = std::env::temp_dir().join(format!("shifu-helper-test-{}", std::process::id()));
+        let dir = crate::test_dir::root().join(format!("shifu-helper-test-{}", std::process::id()));
         let r = sync_helper(&dir.join("bundled.app"), &dir.join("installed.app"), &dir, "/bin/false");
         assert_eq!(r, Ok(None));
     }

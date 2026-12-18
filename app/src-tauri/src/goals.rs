@@ -181,7 +181,7 @@ mod tests {
     use super::*;
 
     fn todo_fixture(name: &str, sql: &str) -> PathBuf {
-        let root = std::env::temp_dir().join(format!("shifu-todos-{name}-{}", std::process::id()));
+        let root = crate::test_dir::root().join(format!("shifu-todos-{name}-{}", std::process::id()));
         std::fs::create_dir_all(root.join(".data")).unwrap();
         let out = std::process::Command::new("/usr/bin/sqlite3")
             .arg(root.join(".data/tasks.db"))
@@ -194,7 +194,7 @@ mod tests {
 
     #[test]
     fn optional_todo_database_can_be_absent() {
-        let root = std::env::temp_dir().join(format!("shifu-todos-absent-{}", std::process::id()));
+        let root = crate::test_dir::root().join(format!("shifu-todos-absent-{}", std::process::id()));
         assert!(read_todos(&root).unwrap().is_empty());
         assert!(!root.exists());
     }
@@ -261,7 +261,7 @@ mod tests {
 
     #[test]
     fn finds_goal_files_two_levels_down_and_skips_archive() {
-        let root = std::env::temp_dir().join(format!("shifu-goals-{}", std::process::id()));
+        let root = crate::test_dir::root().join(format!("shifu-goals-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         for d in ["01/a", "01/a-wt", "01/b/deep", "archive/c"] {
             std::fs::create_dir_all(root.join(d)).unwrap();

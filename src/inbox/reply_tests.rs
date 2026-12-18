@@ -3,7 +3,7 @@ use crate::status::WaitKind;
 use std::os::unix::fs::PermissionsExt;
 
 fn fixture(label: &str) -> (PathBuf, Agent) {
-    let home = std::env::temp_dir().join(format!("shifu-reply-{label}-{}", std::process::id()));
+    let home = crate::test_common::test_dir::root().join(format!("shifu-reply-{label}-{}", std::process::id()));
     fs::create_dir_all(home.join("agents")).unwrap();
     fs::write(home.join("log.jsonl"), "").unwrap();
     let mut agent: Agent = serde_json::from_value(serde_json::json!({

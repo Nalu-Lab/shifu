@@ -1,0 +1,294 @@
+//! The tests' own folders and tmux servers do not outlive them (issue #469): tens of thousands of test homes had
+//! piled up in the Mac's temporary folder, and thousands of tmux sockets in `/tmp/tmux-<uid>`.
+mod common;
+
+use common::test_dir::{self, TestDir, TmuxServer};
+use std::fs;
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::time::{Duration, SystemTime};
+
+const CHILD: &str = "SHIFU_TEST_DIRS_CHILD";
+
+/// Run as a child of `a_test_process_removes_its_folder_when_it_exits` only.
+#[test]
+fn child_writes_test_folders_and_fails() {
+    let Some(mode) = std::env::var_os(CHILD) else { return };
+    let kept = test_dir::root().join("a-home-nobody-removes");
+    fs::create_dir_all(kept.join("agents")).unwrap();
+    fs::write(kept.join("agents/a.json"), "{}").unwrap();
+    // As a test stopped halfway can leave one: a folder nobody can look into.
+    lock(&kept.join("agents"));
+    let guarded = TestDir::new("guarded");
+    fs::write(guarded.join("f"), "x").unwrap();
+    println!("ROOT={}", test_dir::root().display());
+    println!("GUARDED={}", guarded.display());
+    if mode == "panic" {
+        panic!("this child fails on purpose");
+    }
+}
+
+fn run_child(mode: &str) -> (std::process::Output, PathBuf, PathBuf) {
+    let out = Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "child_writes_test_folders_and_fails", "--nocapture", "--test-threads=1"])
+        .env(CHILD, mode)
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
+    let line = |key: &str| PathBuf::from(stdout.lines().find_map(|l| l.split_once(key).map(|(_, rest)| rest)).unwrap_or_else(|| panic!("no {key} in {stdout}")));
+    let (root, guarded) = (line("ROOT="), line("GUARDED="));
+    (out, root, guarded)
+}
+
+/// Takes away all access to a folder, as `first_cli_minutes.rs` does to an agents folder while it runs.
+fn lock(dir: &Path) {
+    fs::set_permissions(dir, fs::Permissions::from_mode(0o000)).unwrap();
+}
+
+/// A test process removes its whole folder when it exits, whether its tests passed or one panicked, and also a
+/// folder in it that was left without access; and that folder is in `<temp>/shifu-tests`, not loose in the
+/// temporary folder.
+#[test]
+fn a_test_process_removes_its_folder_when_it_exits() {
+    for mode in ["pass", "panic"] {
+        let (out, root, guarded) = run_child(mode);
+        assert_eq!(out.status.success(), mode == "pass", "{}", String::from_utf8_lossy(&out.stderr));
+        assert_eq!(root.parent(), Some(test_dir::parent().as_path()), "{}", root.display());
+        assert!(guarded.starts_with(&root), "{}", guarded.display());
+        assert!(!root.exists(), "{mode}: {} was left behind", root.display());
+        assert!(!guarded.exists(), "{mode}: {} was left behind", guarded.display());
+    }
+}
+
+/// A guard removes its folder as soon as it is dropped, also while a test unwinds from a panic.
+#[test]
+fn a_test_folder_is_removed_when_dropped_or_unwound() {
+    let dir = TestDir::new("dropped");
+    fs::create_dir_all(dir.join("a/b")).unwrap();
+    let path = dir.to_path_buf();
+    drop(dir);
+    assert!(!path.exists());
+
+    let seen = std::panic::catch_unwind(|| {
+        let dir = TestDir::new("unwound");
+        fs::write(dir.join("f"), "x").unwrap();
+        std::panic::panic_any(dir.to_path_buf());
+    })
+    .unwrap_err();
+    let path = seen.downcast::<PathBuf>().unwrap();
+    assert!(path.starts_with(test_dir::root()));
+    assert!(!path.exists(), "{} was left behind by a panicking test", path.display());
+}
+
+/// The start-up sweep removes, in its own parent only, the folder of a test process that is gone and a day old;
+/// nothing that is recent, belongs to a running process, is not named like a process's folder, is a link, or was not
+/// made by the tests (it has no mark).
+#[test]
+fn the_sweep_removes_only_old_folders_of_gone_test_processes() {
+    let parent = TestDir::new("sweep-parent");
+    let outside = TestDir::new("sweep-outside");
+    fs::write(outside.join("keep"), "x").unwrap();
+    // Distinct ids of processes that are gone (ids are handed out in order, so they are asked for, not guessed).
+    let mut taken = std::collections::HashSet::new();
+    let mut gone = || loop {
+        let pid = gone_pid();
+        if taken.insert(pid) {
+            break pid.to_string();
+        }
+    };
+    let make = |name: &str| {
+        let p = parent.join(name);
+        fs::create_dir_all(p.join("inner")).unwrap();
+        fs::write(p.join("inner/f"), "x").unwrap();
+        fs::write(p.join(test_dir::MARK), "").unwrap();
+        p
+    };
+    let dead = make(&gone());
+    let running = make(&std::process::id().to_string());
+    let other = make("shifu-guide-hook-1");
+    // Named like a gone process's folder, but not made by the tests.
+    let unmarked = make(&gone());
+    fs::remove_file(unmarked.join(test_dir::MARK)).unwrap();
+    let link = parent.join(gone());
+    std::os::unix::fs::symlink(outside.path(), &link).unwrap();
+    let file = parent.join(gone());
+    fs::write(&file, "x").unwrap();
+    // A link inside a removed folder is removed, never followed.
+    std::os::unix::fs::symlink(outside.path(), dead.join("inner/out")).unwrap();
+
+    assert!(test_dir::sweep(&parent, SystemTime::now()).is_empty(), "nothing is a day old yet");
+    let later = SystemTime::now() + test_dir::STALE_AFTER + Duration::from_secs(60);
+    assert_eq!(test_dir::sweep(&parent, later), vec![dead.clone()]);
+    assert!(!dead.exists());
+    for kept in [&running, &other, &link, &file, &unmarked] {
+        assert!(fs::symlink_metadata(kept).is_ok(), "{} was removed", kept.display());
+    }
+    assert!(outside.join("keep").exists(), "the sweep followed a link");
+}
+
+/// A folder that a test left without access, deep in its own, is removed all the same: when its guard is dropped,
+/// and by the sweep.
+#[test]
+fn a_folder_left_without_access_is_removed_too() {
+    let fill = |dir: &Path| {
+        let agents = dir.join("agents");
+        fs::create_dir_all(agents.join("deep")).unwrap();
+        fs::write(agents.join("deep/f"), "x").unwrap();
+        lock(&agents);
+    };
+    let dir = TestDir::new("locked");
+    fill(&dir);
+    let path = dir.to_path_buf();
+    drop(dir);
+    assert!(fs::symlink_metadata(&path).is_err(), "{} was left behind", path.display());
+
+    let parent = TestDir::new("sweep-locked");
+    let dead = parent.join(gone_pid().to_string());
+    fill(&dead);
+    fs::write(dead.join(test_dir::MARK), "").unwrap();
+    let later = SystemTime::now() + test_dir::STALE_AFTER + Duration::from_secs(60);
+    assert_eq!(test_dir::sweep(&parent, later), vec![dead.clone()]);
+    assert!(fs::symlink_metadata(&dead).is_err(), "{} was left behind", dead.display());
+}
+
+/// A removal cut short keeps the folder's mark until the rest is gone, so that a later sweep still knows the folder is
+/// the tests' own. Here a file the removal cannot delete (made immutable with `chflags uchg`) cuts it short; on APFS
+/// the mark is listed before it, so a removal in listing order would take the mark first.
+#[cfg(target_os = "macos")]
+#[test]
+fn a_removal_cut_short_keeps_the_mark() {
+    let parent = TestDir::new("sweep-cut-short");
+    let dead = parent.join(gone_pid().to_string());
+    fs::create_dir(&dead).unwrap();
+    fs::write(dead.join(test_dir::MARK), "").unwrap();
+    let stuck = dead.join("stuck");
+    fs::write(&stuck, "x").unwrap();
+    let flags = |flag: &str| Command::new("/usr/bin/chflags").arg(flag).arg(&stuck).status().is_ok_and(|s| s.success());
+    assert!(flags("uchg"));
+    let later = SystemTime::now() + test_dir::STALE_AFTER + Duration::from_secs(60);
+    let removed = test_dir::sweep(&parent, later);
+    let marked = dead.join(test_dir::MARK).exists();
+    assert!(flags("nouchg"));
+    assert!(removed.is_empty(), "{removed:?}");
+    assert!(marked, "the mark went before the rest of the folder");
+    assert_eq!(test_dir::sweep(&parent, later), vec![dead.clone()], "the next sweep removes it");
+}
+
+/// The id of a process that has exited (and been reaped), so no process has it for now.
+fn gone_pid() -> u32 {
+    let mut child = Command::new("true").spawn().unwrap();
+    let pid = child.id();
+    child.wait().unwrap();
+    pid
+}
+
+/// A tmux server a test starts is stopped when its guard is dropped, and its socket is removed: tmux itself leaves
+/// the socket file behind.
+#[test]
+fn a_tmux_server_is_stopped_and_its_socket_removed() {
+    let tmux = shifu::tmux::find_tmux_bin();
+    let name = format!("shifu-test-dirs-{}", std::process::id());
+    let server = TmuxServer::new(tmux.clone(), name.clone());
+    let started = Command::new(&tmux)
+        .args(["-L", &name, "-f", "/dev/null", "new-session", "-d", "-s", "keep", "sleep 600"])
+        .env_remove("TMUX")
+        .output();
+    if !started.is_ok_and(|o| o.status.success()) {
+        eprintln!("tmux is not available; skipping");
+        return;
+    }
+    let socket = server.socket_path();
+    assert!(socket.exists(), "{}", socket.display());
+    let lock = socket.with_file_name(format!("{name}.shifu-start.lock"));
+    fs::write(&lock, "").unwrap();
+    let pid = server_pid(&tmux, &name);
+    drop(server);
+    // By its process, not by asking tmux: once the socket is gone, tmux cannot tell a stopped server from a lost one.
+    assert!(!running(pid), "the server still runs");
+    assert!(!socket.exists() && !lock.exists(), "{} was left behind", socket.display());
+}
+
+/// A guard whose tmux cannot stop the server (here a tmux that always fails) leaves the socket in place, so that the
+/// running server can still be reached and stopped.
+#[test]
+fn a_tmux_server_that_did_not_stop_keeps_its_socket() {
+    let tmux = shifu::tmux::find_tmux_bin();
+    let name = format!("shifu-test-dirs-kept-{}", std::process::id());
+    let server = TmuxServer::new(tmux.clone(), name.clone());
+    let started = Command::new(&tmux)
+        .args(["-L", &name, "-f", "/dev/null", "new-session", "-d", "-s", "keep", "sleep 600"])
+        .env_remove("TMUX")
+        .output();
+    if !started.is_ok_and(|o| o.status.success()) {
+        eprintln!("tmux is not available; skipping");
+        return;
+    }
+    let pid = server_pid(&tmux, &name);
+    drop(TmuxServer::new("false", name.clone()));
+    assert!(running(pid), "the server stopped without being asked to");
+    assert!(server.socket_path().exists(), "the socket of a running server was removed");
+    drop(server);
+    assert!(!running(pid), "the server still runs");
+}
+
+fn server_pid(tmux: &Path, name: &str) -> i32 {
+    let out = Command::new(tmux).args(["-L", name, "display-message", "-p", "#{pid}"]).env_remove("TMUX").output().unwrap();
+    String::from_utf8_lossy(&out.stdout).trim().parse().expect("the server's pid")
+}
+
+/// Whether the process runs, waiting up to a second for it to end.
+fn running(pid: i32) -> bool {
+    // SAFETY: signal 0 only checks that the process exists.
+    let alive = || unsafe { libc::kill(pid, 0) == 0 };
+    !(0..50).any(|_| !alive() || {
+        std::thread::sleep(Duration::from_millis(20));
+        false
+    })
+}
+
+/// No test writes straight into the temporary folder: every one goes through `common::test_dir` (or the unit tests'
+/// `test_common::test_dir`), so that its folder is removed and a leak is one folder, not thousands.
+#[test]
+fn no_test_writes_straight_to_the_temporary_folder() {
+    let repo = Path::new(env!("CARGO_MANIFEST_DIR"));
+    // The production code that names the temporary folder, and the checks that only ask whether a path is in it.
+    let allowed: [(&str, &str); 6] = [
+        ("tests/common/test_dir.rs", "std::env::temp_dir().join(PARENT)"),
+        ("src/computer/record.rs", "let temp = std::env::temp_dir();"),
+        ("src/computer/record/tests.rs", "assert!(dir.starts_with(std::env::temp_dir())"),
+        ("app/src-tauri/src/antigravity.rs", "let directory = std::env::temp_dir().join(format!(\"shifu-agy-{}-{stamp}\""),
+        ("app/src-tauri/src/projectscan.rs", "let temp = std::env::temp_dir();"),
+        ("app/src-tauri/src/computerwatch.rs", "let temp = std::env::temp_dir();"),
+    ];
+    let mut found = Vec::new();
+    for top in ["src", "tests", "app/src-tauri/src"] {
+        walk(&repo.join(top), &mut |file| {
+            let text = fs::read_to_string(file).unwrap();
+            let rel = file.strip_prefix(repo).unwrap().to_string_lossy().into_owned();
+            if rel == "tests/test_dirs.rs" {
+                return; // this check names what it looks for
+            }
+            for (n, line) in text.lines().enumerate() {
+                let code = line.split("//").next().unwrap_or("");
+                if code.contains("temp_dir()")
+                    && !allowed.iter().any(|(f, l)| rel == *f && line.contains(l))
+                {
+                    found.push(format!("{rel}:{}: {}", n + 1, line.trim()));
+                }
+            }
+        });
+    }
+    assert!(found.is_empty(), "use common::test_dir::root() or TestDir instead:\n{}", found.join("\n"));
+}
+
+fn walk(dir: &Path, each: &mut dyn FnMut(&Path)) {
+    for entry in fs::read_dir(dir).unwrap().flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            walk(&path, each);
+        } else if path.extension().is_some_and(|e| e == "rs") {
+            each(&path);
+        }
+    }
+}

@@ -537,7 +537,7 @@ mod tests {
 
     #[test]
     fn a_save_begun_before_a_conversation_changed_the_file_is_refused() {
-        let home = std::env::temp_dir().join(format!("shifu-taskgoals-save-{}", std::process::id()));
+        let home = crate::test_dir::root().join(format!("shifu-taskgoals-save-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&home);
         let cfg = Config { home: home.clone(), socket: "s".into(), shifu_bin: "shifu".into(), user_statusline: None };
         let task = crate::tasks::Task { id: "t-1".into(), project: "/w".into(), name: "求职".into(), auto_name: false, created_at: 0, agents: vec![], setup: false, quiet_reports: false, mode: None };
@@ -563,7 +563,7 @@ mod tests {
 
     #[test]
     fn known_agents_accumulate_without_duplicates() {
-        let home = std::env::temp_dir().join(format!("shifu-taskgoals-{}", std::process::id()));
+        let home = crate::test_dir::root().join(format!("shifu-taskgoals-{}", std::process::id()));
         std::fs::create_dir_all(dir(&home)).unwrap();
         add_known(&home, "t-1", &["a".into(), "b".into()]).unwrap();
         add_known(&home, "t-1", &["b".into(), "c".into()]).unwrap();
@@ -596,7 +596,7 @@ mod tests {
         std::fs::remove_dir_all(cfg.home).unwrap();
     }
     fn fixture(label: &str) -> (Config, TaskFile) {
-        let home = std::env::temp_dir().join(format!("shifu-goals-{label}-{}", std::process::id()));
+        let home = crate::test_dir::root().join(format!("shifu-goals-{label}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&home);
         ensure_dir(&home).unwrap();
         let cfg = Config { home, socket: "goals-test".into(), shifu_bin: "shifu".into(), user_statusline: None };

@@ -22,7 +22,7 @@ fn launch_and_resume_pin_the_qwen_conversation_and_chosen_model() {
 
 #[test]
 fn launcher_supplies_only_environment_credentials_and_its_isolated_settings() {
-    let root = std::env::temp_dir().join(format!("shifu-qwen-launch-{}", std::process::id()));
+    let root = common::test_dir::root().join(format!("shifu-qwen-launch-{}", std::process::id()));
     fs::create_dir_all(&root).unwrap();
     let fake = root.join("fake-qwen");
     common::write_script_mode(&fake, "#!/usr/bin/env python3\nimport json,os,sys\nprint(json.dumps({'args':sys.argv[1:],'home':os.environ['QWEN_HOME'],'runtime':os.environ['QWEN_RUNTIME_DIR'],'settings':os.environ['QWEN_CODE_SYSTEM_SETTINGS_PATH'],'base':os.environ['OPENAI_BASE_URL'],'has_key':bool(os.environ.get('DASHSCOPE_API_KEY'))}))\n", 0o700);
@@ -59,7 +59,7 @@ fn launcher_supplies_only_environment_credentials_and_its_isolated_settings() {
 
 #[test]
 fn generated_hooks_track_lifecycle_without_modifying_another_agent_kind() {
-    let root = std::env::temp_dir().join(format!("shifu-qwen-hooks-{}", std::process::id()));
+    let root = common::test_dir::root().join(format!("shifu-qwen-hooks-{}", std::process::id()));
     fs::create_dir_all(root.join("agents")).unwrap();
     let path = root.join("agents/qwen-test.json");
     let record = json!({"name":"qwen-test","kind":"qwen","command":"qwen","cwd":"/tmp","created_at":0,
@@ -105,7 +105,7 @@ fn fake_qwen(root: &std::path::Path) -> std::path::PathBuf {
 
 #[test]
 fn env_file_supplies_the_key_when_the_environment_has_none() {
-    let root = std::env::temp_dir().join(format!("shifu-qwen-envfile-{}", std::process::id()));
+    let root = common::test_dir::root().join(format!("shifu-qwen-envfile-{}", std::process::id()));
     fs::create_dir_all(root.join(".config/secrets")).unwrap();
     fs::write(root.join(".config/secrets/dashscope.env"), "export DASHSCOPE_API_KEY=\"synthetic-credential-do-not-persist\"\n").unwrap();
     let fake = fake_qwen(&root);
@@ -122,7 +122,7 @@ fn env_file_supplies_the_key_when_the_environment_has_none() {
 
 #[test]
 fn without_env_or_file_the_launcher_falls_back_to_hk() {
-    let root = std::env::temp_dir().join(format!("shifu-qwen-hk-{}", std::process::id()));
+    let root = common::test_dir::root().join(format!("shifu-qwen-hk-{}", std::process::id()));
     fs::create_dir_all(root.join(".local/bin")).unwrap();
     let vault = root.join(".local/bin/hk");
     common::write_script_mode(&vault, "#!/bin/sh\necho hk-fallback \"$@\"\n", 0o700);

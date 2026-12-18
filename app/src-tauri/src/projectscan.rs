@@ -586,7 +586,7 @@ mod tests {
     use super::*;
 
     fn tmp(name: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!("shifu-projectscan-{name}-{}", std::process::id()));
+        let dir = crate::test_dir::root().join(format!("shifu-projectscan-{name}-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         dir
@@ -645,7 +645,7 @@ mod tests {
     /// A new folder for one test, under a name nobody else has; it fails rather than reuse one that exists.
     fn fresh(name: &str) -> PathBuf {
         let nanos = std::time::SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
-        let dir = std::env::temp_dir().join(format!("shifu-known-{name}-{}-{nanos}", std::process::id()));
+        let dir = crate::test_dir::root().join(format!("shifu-known-{name}-{}-{nanos}", std::process::id()));
         fs::create_dir(&dir).unwrap();
         // macOS hands out /var/folders/... through a symlink; the real path is what the records would hold.
         fs::canonicalize(&dir).unwrap()
@@ -747,7 +747,7 @@ mod tests {
     }
 
     fn fresh_missing() -> PathBuf {
-        let p = std::env::temp_dir().join(format!("shifu-known-never-made-{}", std::process::id()));
+        let p = crate::test_dir::root().join(format!("shifu-known-never-made-{}", std::process::id()));
         assert!(!p.exists());
         p
     }

@@ -602,7 +602,7 @@ mod tests {
             }
             // tmux puts its socket under TMUX_TMPDIR, Shifu's default name in a folder of its own; kept short, a socket
         // path has a length limit.
-            let sockets = std::env::temp_dir().join(format!("sc{}", std::process::id()));
+            let sockets = crate::test_dir::root().join(format!("sc{}", std::process::id()));
             // Made here or not used: cleanup below only ever kills and removes a folder this run created.
             std::fs::create_dir(&sockets).expect("the tmux folder for the measurement exists already");
             let mut child = Cmd::new(std::env::current_exe().unwrap());
@@ -628,7 +628,7 @@ mod tests {
         // The child. Its home is the measurement folder's, and nothing is written unless the records really go there.
         let seconds: u64 = std::env::var("SPAWN_SECONDS").ok().and_then(|s| s.parse().ok()).unwrap_or(60);
         let (home, log, real_tmux) = (root.join("home"), root.join("spawns.log"), std::env::var("REAL_TMUX").unwrap());
-        assert!(root.starts_with(std::env::temp_dir()) && root.file_name().unwrap().to_string_lossy().starts_with("shifu-githead-spawns-"),
+        assert!(root.starts_with(crate::test_dir::parent()) && root.file_name().unwrap().to_string_lossy().starts_with("shifu-githead-spawns-"),
             "not a measurement folder: {}", root.display());
         // The folder is this parent's: it wrote the token there, and only the child it started was told it. Only
         // then does anything under it get written or removed.
@@ -832,7 +832,7 @@ mod tests {
         let mut running = vec![views[1].clone()];
         attach_asks(&mut running, &records, || panic!("read with nobody waiting"));
         // Someone waits: read once for the whole list. This empty folder holds no question, so none is shown.
-        let home = std::env::temp_dir().join(format!("dq2-view-ask-{}-{}", std::process::id(), agent::now_secs()));
+        let home = crate::test_dir::root().join(format!("dq2-view-ask-{}-{}", std::process::id(), agent::now_secs()));
         std::fs::create_dir(&home).unwrap();
         let mut reads = 0;
         attach_asks(&mut views, &records, || { reads += 1; shifu::ask_you::OpenAsks::load(&home) });
@@ -847,7 +847,7 @@ mod tests {
 
     #[test]
     fn a_button_answer_is_one_line_to_a_question_id_and_only_its_own_message_is_read() {
-        let home = std::env::temp_dir().join(format!("dq4-view-answer-{}-{}", std::process::id(), agent::now_secs()));
+        let home = crate::test_dir::root().join(format!("dq4-view-answer-{}-{}", std::process::id(), agent::now_secs()));
         std::fs::create_dir(&home).unwrap();
         let mut record = agent("waiting", Status::NeedsReply, Some("%1"));
         record.session_id = Some("s".into());
@@ -887,7 +887,7 @@ mod tests {
     fn own_temp_dir(tag: &str) -> std::path::PathBuf {
         let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
         (0..1000)
-            .map(|n| std::env::temp_dir().join(format!("{tag}-{}-{nanos}-{n}", std::process::id())))
+            .map(|n| crate::test_dir::root().join(format!("{tag}-{}-{nanos}-{n}", std::process::id())))
             .find(|dir| std::fs::create_dir(dir).is_ok())
             .expect("a free folder name")
     }
@@ -945,7 +945,7 @@ mod tests {
 
     #[test]
     fn desktop_reply_keeps_the_viewed_target_and_reuses_its_receipt() {
-        let home = std::env::temp_dir().join(format!("shifu-view-reply-{}", std::process::id()));
+        let home = crate::test_dir::root().join(format!("shifu-view-reply-{}", std::process::id()));
         let mut record = agent("waiting", Status::NeedsReply, Some("%1"));
         record.session_id = Some("session-a".into());
         record.wait = record.wait.begin(shifu::status::WaitKind::TurnQuestion, "Stop", "a".into(), None);

@@ -238,7 +238,7 @@ mod tests {
     #[test]
     fn invokes_only_the_usage_report_and_preserves_failed_exit() {
         let stamp = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
-        let dir = ProbeDirectory(std::env::temp_dir().join(format!("shifu-agy-test-{stamp}")));
+        let dir = ProbeDirectory(crate::test_dir::root().join(format!("shifu-agy-test-{stamp}")));
         fs::create_dir(&dir.0).unwrap();
         let cli = dir.0.join("agy");
         let script = format!("#!/bin/sh\n[ \"$AGY_CLI_DISABLE_AUTO_UPDATE\" = true ] || exit 2\n[ \"$1\" = --version ] && {{ echo 1.5.2; exit 0; }}\n[ \"$*\" = '-p /usage --output-format json --print-timeout 30s' ] || exit 3\ncat <<'REPORT'\n{}\nREPORT\n",report());

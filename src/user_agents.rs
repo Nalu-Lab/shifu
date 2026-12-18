@@ -186,7 +186,7 @@ mod tests {
         assert!(parse("{nope").1[0].contains("not valid JSON"));
         assert!(parse(r#"{"id":"x"}"#).1[0].contains("JSON array"));
         assert_eq!(parse("[]"), (Vec::new(), Vec::new()));
-        let missing = std::env::temp_dir().join(format!("shifu-no-agents-{}/agents.json", std::process::id()));
+        let missing = crate::test_common::test_dir::root().join(format!("shifu-no-agents-{}/agents.json", std::process::id()));
         assert_eq!(load_from(&missing), (Vec::new(), Vec::new()));
     }
 

@@ -103,7 +103,7 @@ mod tests {
 
     #[test]
     fn task_files_in_number_order_and_rows_parsed() {
-        let dir = std::env::temp_dir().join(format!("shifu-wb-{}", std::process::id()));
+        let dir = crate::test_dir::root().join(format!("shifu-wb-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         for (n, s) in [(10, "completed"), (2, "in_progress"), (1, "completed")] {

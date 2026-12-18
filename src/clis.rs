@@ -426,7 +426,7 @@ mod tests {
 
     #[test]
     fn sign_in_is_read_only_from_the_files_each_cli_keeps() {
-        let home = std::env::temp_dir().join(format!("shifu-signin-{}", std::process::id()));
+        let home = crate::test_common::test_dir::root().join(format!("shifu-signin-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&home);
         std::fs::create_dir_all(&home).unwrap();
         let none = |_: &str| None;
@@ -472,7 +472,7 @@ mod tests {
 
     #[test]
     fn the_npm_prefix_is_the_variable_then_npmrc_then_the_folder_above_npm() {
-        let home = std::env::temp_dir().join(format!("shifu-npmprefix-{}", std::process::id()));
+        let home = crate::test_common::test_dir::root().join(format!("shifu-npmprefix-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&home);
         std::fs::create_dir_all(&home).unwrap();
         let h = home.to_string_lossy().into_owned();
@@ -529,7 +529,7 @@ mod tests {
         assert!(path.contains('/'), "{path}");
         assert_eq!(login_shell_path("/nonexistent/shell", Duration::from_secs(1)), None);
 
-        let hung = std::env::temp_dir().join(format!("shifu-hung-shell-{}", std::process::id()));
+        let hung = crate::test_common::test_dir::root().join(format!("shifu-hung-shell-{}", std::process::id()));
         crate::test_common::write_script(&hung, "#!/bin/sh\nsleep 30\n");
         let started = Instant::now();
         assert_eq!(login_shell_path(&hung.to_string_lossy(), Duration::from_millis(300)), None);
@@ -539,7 +539,7 @@ mod tests {
 
     #[test]
     fn a_shell_that_prints_more_than_a_pipe_holds_still_answers() {
-        let chatty = std::env::temp_dir().join(format!("shifu-chatty-shell-{}", std::process::id()));
+        let chatty = crate::test_common::test_dir::root().join(format!("shifu-chatty-shell-{}", std::process::id()));
         // 256 KiB of rc-file noise on each stream before the PATH, far past any pipe buffer.
         crate::test_common::write_script(&chatty, format!("#!/bin/sh\nhead -c 262144 /dev/zero | tr '\\0' x >&2\nhead -c 262144 /dev/zero | tr '\\0' x\nprintf '%s' '{START}/chatty/bin{END}'\n"));
         let started = Instant::now();
@@ -551,7 +551,7 @@ mod tests {
     #[test]
     fn programs_are_found_only_as_executable_files_in_order() {
         use std::os::unix::fs::PermissionsExt;
-        let root = std::env::temp_dir().join(format!("shifu-clis-{}", std::process::id()));
+        let root = crate::test_common::test_dir::root().join(format!("shifu-clis-{}", std::process::id()));
         let (first, second) = (root.join("first"), root.join("second"));
         for dir in [&first, &second] {
             std::fs::create_dir_all(dir).unwrap();
@@ -603,7 +603,7 @@ mod tests {
     fn extra_and_user_agents_are_found_the_same_way_and_marked_extra() {
         use crate::user_agents::UserAgent;
         use std::os::unix::fs::PermissionsExt;
-        let root = std::env::temp_dir().join(format!("shifu-clis-extra-{}", std::process::id()));
+        let root = crate::test_common::test_dir::root().join(format!("shifu-clis-extra-{}", std::process::id()));
         let bin = root.join("bin");
         std::fs::create_dir_all(&bin).unwrap();
         for name in ["aider", "mybot", "elsewhere"] {
@@ -639,7 +639,7 @@ mod tests {
     #[test]
     fn the_shifu_cli_is_the_override_then_the_bundled_one_then_cargo_then_path() {
         use std::os::unix::fs::PermissionsExt;
-        let root = std::env::temp_dir().join(format!("shifu-resolve-{}", std::process::id()));
+        let root = crate::test_common::test_dir::root().join(format!("shifu-resolve-{}", std::process::id()));
         let home = root.join("home");
         let (over, bundled, cargo, on_path) = (root.join("over/shifu"), root.join("app/bin/shifu"), home.join(".cargo/bin/shifu"), root.join("path/shifu"));
         let exe = |p: &Path| {
@@ -678,7 +678,7 @@ mod tests {
 
     #[test]
     fn nvm_versions_come_newest_first() {
-        let root = std::env::temp_dir().join(format!("shifu-nvm-{}", std::process::id()));
+        let root = crate::test_common::test_dir::root().join(format!("shifu-nvm-{}", std::process::id()));
         for v in ["v9.0.0", "v22.11.0", "v20.18.1"] {
             std::fs::create_dir_all(root.join(".nvm/versions/node").join(v).join("bin")).unwrap();
         }

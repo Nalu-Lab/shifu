@@ -1096,6 +1096,8 @@ mod owners {
     fn a_reload_leaves_one_tmux_client_and_keeps_the_session() {
         let Some(tmux) = find_tmux() else { eprintln!("tmux not installed; skipped"); return };
         let socket = format!("shifu-owner-test-{}", std::process::id());
+        // Stopped, and its socket removed, when the test ends, passed or not.
+        let _socket_server = crate::test_dir::TmuxServer::new(tmux.clone(), socket.clone());
         let run = |args: &[&str]| std::process::Command::new(&tmux).arg("-L").arg(&socket).args(args).output().unwrap();
         assert!(run(&["new-session", "-d", "-s", "conv", "-x", "200", "-y", "60", "yes shifu-output-that-keeps-coming"]).status.success());
         let clients = || String::from_utf8_lossy(&run(&["list-clients"]).stdout).lines().count();

@@ -133,7 +133,7 @@ mod tests {
         fn new(tag: &str) -> Dir {
             let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
             for n in 0..1000 {
-                let dir = std::env::temp_dir().join(format!("shifu-dragpaths-{tag}-{}-{nanos}-{n}", std::process::id()));
+                let dir = crate::test_dir::root().join(format!("shifu-dragpaths-{tag}-{}-{nanos}-{n}", std::process::id()));
                 match std::fs::create_dir(&dir) {
                     Ok(()) => return Dir(dir),
                     Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,

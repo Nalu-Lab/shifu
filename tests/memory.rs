@@ -141,9 +141,11 @@ fn in_private_tmux(test: &str) -> bool {
     if std::env::var_os("SHIFU_MEMORY_TEST_CHILD").is_some() {
         return false;
     }
-    let dir = std::env::temp_dir().join(format!("shifu-memory-{}-{test}", std::process::id()));
+    let dir = common::test_dir::root().join(format!("shifu-memory-{}-{test}", std::process::id()));
     fs::create_dir_all(&dir).unwrap();
     let socket = format!("shifu-memory-test-{}-{}", std::process::id(), test.len());
+    // Stopped, and its socket removed, when the test ends, passed or not.
+    let _socket_server = common::test_dir::TmuxServer::new(shifu::tmux::find_tmux_bin(), socket.clone());
     let output = Command::new(std::env::current_exe().unwrap())
         .args(["--exact", test, "--nocapture"])
         .env("SHIFU_MEMORY_TEST_CHILD", "1")

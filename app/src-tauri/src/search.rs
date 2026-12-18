@@ -811,7 +811,7 @@ mod tests {
 
     impl Scratch {
         fn new(name: &str) -> Self {
-            let dir = std::env::temp_dir().join(format!("shifu-search-{name}-{}", std::process::id()));
+            let dir = crate::test_dir::root().join(format!("shifu-search-{name}-{}", std::process::id()));
             let _ = std::fs::remove_dir_all(&dir);
             std::fs::create_dir_all(&dir).unwrap();
             Scratch(dir.canonicalize().unwrap())
@@ -1179,7 +1179,7 @@ mod tests {
 
     #[test]
     fn the_close_path_reads_open_questions_strictly() {
-        let dir = std::env::temp_dir().join(format!("shifu-strict-questions-{}", std::process::id()));
+        let dir = crate::test_dir::root().join(format!("shifu-strict-questions-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("rollout-x.jsonl");
         std::fs::write(&path, quiet("q")).unwrap();
@@ -1198,7 +1198,7 @@ mod tests {
 
     #[test]
     fn a_question_appended_while_the_close_path_reads_is_unknown_not_none() {
-        let dir = std::env::temp_dir().join(format!("shifu-growing-transcript-{}", std::process::id()));
+        let dir = crate::test_dir::root().join(format!("shifu-growing-transcript-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("rollout-g.jsonl");
         std::fs::write(&path, format!("{}{}{}", quiet("a"), quiet("b"), quiet("c"))).unwrap();
@@ -1216,7 +1216,7 @@ mod tests {
 
     #[test]
     fn a_damaged_question_event_is_unknown_in_the_close_path() {
-        let dir = std::env::temp_dir().join(format!("shifu-damaged-question-{}", std::process::id()));
+        let dir = crate::test_dir::root().join(format!("shifu-damaged-question-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("rollout-d.jsonl");
         let whole = question_call("request_user_input", "s", serde_json::json!([{"question":"Ship?"}]));
@@ -1238,7 +1238,7 @@ mod tests {
 
     #[test]
     fn an_async_question_blocks_a_close_until_its_outcome_is_known() {
-        let dir = std::env::temp_dir().join(format!("shifu-ack-{}", std::process::id()));
+        let dir = crate::test_dir::root().join(format!("shifu-ack-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("rollout-a.jsonl");
         let call = question_call("request_user_input_async", "q", serde_json::json!([{"title":"Ship?"}]));
@@ -1280,7 +1280,7 @@ mod tests {
 
     #[test]
     fn a_line_too_long_to_hold_is_unknown() {
-        let dir = std::env::temp_dir().join(format!("shifu-long-line-{}", std::process::id()));
+        let dir = crate::test_dir::root().join(format!("shifu-long-line-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("rollout-l.jsonl");
         let long = question_output("work", serde_json::json!({"output":"x".repeat(MAX_LINE as usize)}));
@@ -1291,7 +1291,7 @@ mod tests {
 
     #[test]
     fn a_replaced_transcript_is_read_again_from_the_start() {
-        let dir = std::env::temp_dir().join(format!("shifu-replaced-transcript-{}", std::process::id()));
+        let dir = crate::test_dir::root().join(format!("shifu-replaced-transcript-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("rollout-y.jsonl");
         std::fs::write(&path, quiet("q")).unwrap();
@@ -1361,7 +1361,7 @@ mod tests {
 
     #[test]
     fn question_projection_is_incremental_session_scoped_and_rebuilds_after_truncation() {
-        let dir = std::env::temp_dir().join(format!("shifu-pending-questions-{}", std::process::id()));
+        let dir = crate::test_dir::root().join(format!("shifu-pending-questions-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let a = dir.join("a.jsonl");
         let b = dir.join("b.jsonl");
@@ -1491,7 +1491,7 @@ mod tests {
 
     #[test]
     fn session_file_labels_use_only_recent_assistant_replies_and_incremental_updates() {
-        let dir = std::env::temp_dir().join(format!("shifu-file-labels-{}", std::process::id()));
+        let dir = crate::test_dir::root().join(format!("shifu-file-labels-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let a = dir.join("a.jsonl");
         let b = dir.join("b.jsonl");
@@ -1590,7 +1590,7 @@ mod tests {
 
     #[test]
     fn reads_only_what_was_appended() {
-        let dir = std::env::temp_dir().join(format!("shifu-search-{}", std::process::id()));
+        let dir = crate::test_dir::root().join(format!("shifu-search-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let f = dir.join("t.jsonl");
         std::fs::write(&f, "{\"type\":\"message\",\"role\":\"user\",\"content\":\"one\"}\n{\"type\":\"message\",\"role\"").unwrap();

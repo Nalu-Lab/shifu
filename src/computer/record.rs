@@ -26,7 +26,7 @@ pub fn fixed_dir() -> Result<PathBuf, String> {
     #[cfg(test)]
     {
         // Test builds never see the person's real switch or record.
-        Ok(std::env::temp_dir().join(format!("shifu-test-computer-{}", std::process::id())))
+        Ok(crate::test_common::test_dir::root().join(format!("shifu-test-computer-{}", std::process::id())))
     }
     #[cfg(not(test))]
     {

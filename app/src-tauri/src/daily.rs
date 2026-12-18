@@ -23,7 +23,7 @@ mod tests {
 
     #[test]
     fn daily_accepts_the_english_request_and_the_existing_scheduler_trigger() {
-        let home = std::env::temp_dir().join(format!("shifu-daily-locales-{}", std::process::id()));
+        let home = crate::test_dir::root().join(format!("shifu-daily-locales-{}", std::process::id()));
         let cfg = Config { home: home.clone(), socket: "s".into(), shifu_bin: "shifu".into(), user_statusline: None };
         let dir = std::path::PathBuf::from(ensure_dir_for(&cfg, true).unwrap());
         let agents = dir.join("AGENTS.md");
@@ -44,7 +44,7 @@ mod tests {
 
     #[test]
     fn daily_gets_its_own_folder_with_instructions_next_to_the_project_manager() {
-        let home = std::env::temp_dir().join(format!("shifu-daily-test-{}", std::process::id()));
+        let home = crate::test_dir::root().join(format!("shifu-daily-test-{}", std::process::id()));
         let cfg = Config { home: home.clone(), socket: "s".into(), shifu_bin: "shifu".into(), user_statusline: None };
         let daily = ensure_dir(&cfg).unwrap();
         let pm = crate::pm::ensure_dir(&cfg).unwrap();

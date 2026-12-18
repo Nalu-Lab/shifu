@@ -144,7 +144,7 @@ mod tests {
     use std::os::unix::fs::{PermissionsExt, symlink};
 
     fn fixture(tag: &str) -> PathBuf {
-        let root = std::env::temp_dir()
+        let root = crate::test_common::test_dir::root()
             .canonicalize()
             .unwrap()
             .join(format!("shifu-reads-{tag}-{}", std::process::id()));
