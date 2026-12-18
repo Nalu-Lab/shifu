@@ -7,7 +7,8 @@
 //! name is a process id, that are real folders (not links) holding the mark this file leaves in each folder it makes,
 //! and whose process is gone.
 //!
-//! Tmux servers a test starts are stopped, and their sockets removed, by a [`TmuxServer`] guard.
+//! Tmux servers a test starts are stopped, and their sockets removed, by a [`TmuxServer`] guard, which first ends the
+//! processes in their panes. Process groups a test records in a [`ProcessGroups`] guard are ended when it is dropped.
 //!
 //! Shared by the unit tests of both crates and the integration tests (`tests/common/mod.rs`); each includes this
 //! file, so it uses nothing but `std` and `libc`.
@@ -18,8 +19,8 @@ use std::os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt, PermissionsExt}
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, SystemTime};
 
 /// The one folder in the temporary folder that the tests write to.
@@ -238,8 +239,14 @@ impl AsRef<OsStr> for TestDir {
     }
 }
 
-/// A tmux server a test starts with `tmux -L <name>`: when dropped, the server is stopped and its socket removed
-/// (tmux leaves the socket file behind when its server exits).
+/// A tmux server a test starts with `tmux -L <name>`: when dropped, the processes in its panes are ended, then the
+/// server is stopped and its socket removed (tmux leaves the socket file behind when its server exits).
+///
+/// Stopping the server only sends its panes' processes SIGHUP, which one that ignores it (as an agent busy shutting
+/// down may) outlives, with what it started (#477). So each pane's process group is sent SIGKILL first: the process
+/// tmux starts in a pane leads a group of its own, which what it starts stays in. A pane whose process has already
+/// ended names none: a test that ends a pane's process while its children may run on records the pane's group in
+/// [`ProcessGroups`] when the pane starts.
 #[derive(Debug)]
 pub struct TmuxServer {
     tmux: PathBuf,
@@ -266,6 +273,17 @@ impl TmuxServer {
 
 impl Drop for TmuxServer {
     fn drop(&mut self) {
+        let panes = Command::new(&self.tmux)
+            .args(["-L", &self.name, "list-panes", "-a", "-F", "#{pane_pid}"])
+            .env_remove("TMUX")
+            .env_remove("TMUX_PANE")
+            .output();
+        if let Ok(panes) = panes
+            && panes.status.success()
+        {
+            // A dead pane's line is empty.
+            String::from_utf8_lossy(&panes.stdout).split_whitespace().filter_map(|pid| pid.parse().ok()).for_each(end_group);
+        }
         let _ = Command::new(&self.tmux).args(["-L", &self.name, "kill-server"]).env_remove("TMUX").env_remove("TMUX_PANE").output();
         let socket = self.socket_path();
         // The socket goes only once nothing listens on it (the connection is refused, or the socket is gone). A server
@@ -287,5 +305,46 @@ impl Drop for TmuxServer {
         if std::fs::symlink_metadata(&lock).is_ok_and(|m| m.file_type().is_file()) {
             let _ = std::fs::remove_file(&lock);
         }
+    }
+}
+
+/// Process groups a test started, each ended when the guard is dropped, as the test ends, passed or panicked: every
+/// process still in one is sent SIGKILL. The process tmux starts in a pane leads a group of its own, and what it
+/// starts stays in that group: a child that ignores SIGHUP, as children of a process that ignores it do, outlives a
+/// hangup, its parent's end and its tmux server's (#477). Only the groups recorded here are signalled, by their id.
+#[derive(Debug, Default)]
+pub struct ProcessGroups(Mutex<Vec<i32>>);
+
+impl ProcessGroups {
+    pub const fn new() -> ProcessGroups {
+        ProcessGroups(Mutex::new(Vec::new()))
+    }
+
+    /// Records the group `pgid`, led by a process the test started: a tmux pane's process (its `#{pane_pid}`), or a
+    /// child started with `process_group(0)`.
+    pub fn add(&self, pgid: i32) {
+        // Signalled as -pgid: 1 or less would be every process, or the test's own group.
+        assert!(pgid > 1, "{pgid} is not a process group a test started");
+        self.0.lock().unwrap_or_else(|e| e.into_inner()).push(pgid);
+    }
+
+    /// Ends every group recorded so far, and forgets them.
+    pub fn end_all(&self) {
+        std::mem::take(&mut *self.0.lock().unwrap_or_else(|e| e.into_inner())).into_iter().for_each(end_group);
+    }
+}
+
+impl Drop for ProcessGroups {
+    fn drop(&mut self) {
+        self.end_all();
+    }
+}
+
+/// Sends SIGKILL to every process in the group `pgid`; a group already gone is no error.
+fn end_group(pgid: i32) {
+    // -1 would be every process, 0 the caller's own group.
+    if pgid > 1 {
+        // SAFETY: a plain syscall, to a group of the test's own.
+        unsafe { libc::kill(-pgid, libc::SIGKILL) };
     }
 }

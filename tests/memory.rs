@@ -2,10 +2,13 @@
 //! process starts children, measured the way `shifu status` and the app measure it, then closed and left resumable.
 mod common;
 
+use common::test_dir::{ProcessGroups, TmuxServer};
 use shifu::{agent::{self, Agent, Kind}, app_session, memory, status::Status, tmux::Tmux};
+use std::ffi::OsStr;
 use std::fs;
 use std::path::Path;
 use std::process::Command;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 fn tmux(socket: &str, args: &[&str]) -> String {
@@ -108,9 +111,11 @@ fn conversation_env(socket: &str, home: &Path, name: &str, status: Status, sessi
     for e in env { args.extend(["-e", e]); }
     args.push(&sleeper);
     let created = tmux(socket, &args);
-    wait_for(&format!("the sleeper in {name} did not start"), || ready.exists());
     let mut words = created.split(' ');
     let (window, pane, pid) = (words.next().unwrap(), words.next().unwrap(), words.next().unwrap().parse().unwrap());
+    // It leads the pane's process group, which what it starts stays in.
+    PANES.add(pid);
+    wait_for(&format!("the sleeper in {name} did not start"), || ready.exists());
     let record = Agent {
         name: name.into(), kind: Kind::Claude, command: "claude".into(), cwd: home.to_string_lossy().into(), created_at: 1,
         status, status_since: 1, window_id: Some(window.into()), pane_id: Some(pane.into()), session_id: session.map(Into::into),
@@ -135,34 +140,136 @@ fn alive(pid: i32) -> bool {
     unsafe { libc::kill(pid, 0) == 0 }
 }
 
-/// Runs `test` again in a child with its own home and tmux socket; true in the parent, which then has nothing left
-/// to do. The child's tmux server, socket file and home are removed afterwards.
-fn in_private_tmux(test: &str) -> bool {
-    if std::env::var_os("SHIFU_MEMORY_TEST_CHILD").is_some() {
-        return false;
+/// The process group of every pane `conversation_env` started in this child, ended by its `Ending`. Statics are never
+/// dropped; each child runs one test, so the list is that test's alone.
+static PANES: ProcessGroups = ProcessGroups::new();
+
+/// Held by a test running in its child: when the test ends, passed or panicked, the panes it started end with all
+/// they started (even ones whose own process has ended, which no pane names any more), then the processes still in
+/// its server's panes (ones the code under test started there), and the server (#477).
+struct Ending {
+    _server: TmuxServer,
+}
+
+impl Drop for Ending {
+    fn drop(&mut self) {
+        PANES.end_all();
+        // Then its field: the `TmuxServer` ends what is in its panes now, and stops the server.
     }
+}
+
+/// Runs `test` again in a child with its own home and tmux socket: `None` in the parent, which then has nothing left
+/// to do; in the child, the guard to hold until the test ends. The child's processes, tmux server, socket file and
+/// home are removed afterwards.
+fn in_private_tmux(test: &str) -> Option<Ending> {
+    if std::env::var_os("SHIFU_MEMORY_TEST_CHILD").is_some() {
+        return Some(Ending { _server: TmuxServer::new(shifu::tmux::find_tmux_bin(), std::env::var("SHIFU_SOCKET").unwrap()) });
+    }
+    let output = run_in_private_tmux(test, &[]);
+    assert!(output.status.success(), "{}\n{}", String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
+    None
+}
+
+/// Runs `test` in a child with its own home and tmux socket, and `env` added, and returns how it went.
+fn run_in_private_tmux(test: &str, env: &[(&str, &OsStr)]) -> std::process::Output {
+    static NEXT: AtomicUsize = AtomicUsize::new(0);
     let dir = common::test_dir::root().join(format!("shifu-memory-{}-{test}", std::process::id()));
     fs::create_dir_all(&dir).unwrap();
-    let socket = format!("shifu-memory-test-{}-{}", std::process::id(), test.len());
-    // Stopped, and its socket removed, when the test ends, passed or not.
-    let _socket_server = common::test_dir::TmuxServer::new(shifu::tmux::find_tmux_bin(), socket.clone());
+    // One socket per child, though tests run side by side.
+    let socket = format!("shifu-memory-test-{}-{}", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed));
+    // The child's own `Ending` stops it; this one does what a child that could not is left with (killed, say).
+    let socket_server = TmuxServer::new(shifu::tmux::find_tmux_bin(), socket.clone());
     let output = Command::new(std::env::current_exe().unwrap())
         .args(["--exact", test, "--nocapture"])
         .env("SHIFU_MEMORY_TEST_CHILD", "1")
         .env("SHIFU_HOME", &dir)
         .env("SHIFU_SOCKET", &socket)
+        .envs(env.iter().copied())
         .env_remove("TMUX")
         .env_remove("TMUX_PANE")
         .output()
         .unwrap();
-    let _ = Command::new(shifu::tmux::find_tmux_bin()).args(["-L", &socket, "kill-server"]).output();
-    // SAFETY: getuid only reads this process's user id.
-    let sockets = std::env::var_os("TMUX_TMPDIR").map(std::path::PathBuf::from).unwrap_or_else(|| "/tmp".into()).join(format!("tmux-{}", unsafe { libc::getuid() }));
-    let _ = fs::remove_file(sockets.join(&socket));
-    let _ = fs::remove_file(sockets.join(format!("{socket}.shifu-start.lock")));
+    drop(socket_server);
     fs::remove_dir_all(&dir).unwrap();
-    assert!(output.status.success(), "{}\n{}", String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
-    true
+    output
+}
+
+/// Run as a child of `no_process_a_test_starts_outlives_it` only: starts conversations the way the tests above do,
+/// ones whose processes a hangup does not end, writes the ids of all their processes to the file named, and then
+/// passes or panics, as `SHIFU_MEMORY_PANIC` says.
+#[test]
+fn child_starts_agents_a_hangup_does_not_end() {
+    let Some(file) = std::env::var_os("SHIFU_MEMORY_PIDS") else { return };
+    let Some(_ending) = in_private_tmux("child_starts_agents_a_hangup_does_not_end") else { return };
+    let home = agent::shifu_home();
+    let socket = std::env::var("SHIFU_SOCKET").unwrap();
+    server(&socket);
+    // Each ignores SIGHUP, and so do the two children it starts, which inherit that.
+    let (_, running) = conversation_with(&socket, &home, "claude-running", Status::NeedsReply, Some("saved-r"), true);
+    let (_, ended) = conversation_with(&socket, &home, "claude-ended", Status::NeedsReply, Some("saved-e"), true);
+    let (moved, moved_pid) = conversation_with(&socket, &home, "claude-moved", Status::NeedsReply, Some("saved-m"), true);
+    let procs = memory::Procs::snapshot();
+    let mut pids: Vec<i32> = [running, ended, moved_pid].iter().flat_map(|pid| procs.tree(*pid)).collect();
+    assert_eq!(pids.len(), 9, "three agents with two children each: {pids:?}");
+    // Its own process ended alone, as the tests above end one: its pane is dead, and its children run on.
+    // SAFETY: a pid this test started.
+    unsafe { libc::kill(ended, libc::SIGKILL) };
+    // Its pane given another process, as a Restart gives one: the first one, untouched by that hangup, is in no pane
+    // any more, and the new one, which ignores SIGHUP too, was not started by `conversation_env`.
+    let pane = moved.pane_id.unwrap();
+    let ready = home.join("ready-replacement");
+    let ready_env = format!("SHIFU_TEST_SLEEPER_READY={}", ready.display());
+    let sleeper = format!("'{}' --exact sleeper --nocapture", std::env::current_exe().unwrap().display());
+    tmux(&socket, &["respawn-pane", "-k", "-t", &pane, "-e", "SHIFU_ID=claude-moved", "-e", "SHIFU_TEST_SLEEPER=1", "-e", "SHIFU_TEST_IGNORE_HUP=1",
+        "-e", "SHIFU_TEST_ALONE=1", "-e", &ready_env, &sleeper]);
+    wait_for("the replacement did not start", || ready.exists());
+    let pane_pids = tmux(&socket, &["list-panes", "-a", "-F", "#{pane_pid}"]);
+    pids.extend(pane_pids.split_whitespace().map(|p| p.parse::<i32>().unwrap()));
+    pids.sort();
+    pids.dedup();
+    fs::write(&file, pids.iter().map(|p| p.to_string()).collect::<Vec<_>>().join(" ")).unwrap();
+    if std::env::var_os("SHIFU_MEMORY_PANIC").is_some() {
+        panic!("this child fails on purpose");
+    }
+}
+
+/// No process a test starts outlives it, whether it passed or panicked (#477): not an agent that ignores SIGHUP,
+/// the signal its tmux server's end sends; not what that agent started, which ignores it too; not the children of
+/// one whose own process was ended alone; not those of one whose pane was given another process; and not that new
+/// process either, started in a pane of the test's server by something else than `conversation_env` (as a Restart
+/// starts one).
+#[test]
+fn no_process_a_test_starts_outlives_it() {
+    for panic in [false, true] {
+        let dir = common::test_dir::TestDir::new("memory-pids");
+        let file = dir.join("pids");
+        let mut env = vec![("SHIFU_MEMORY_PIDS", file.as_os_str())];
+        if panic {
+            env.push(("SHIFU_MEMORY_PANIC", OsStr::new("1")));
+        }
+        let out = run_in_private_tmux("child_starts_agents_a_hangup_does_not_end", &env);
+        let report = format!("{}\n{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+        assert_eq!(out.status.success(), !panic, "{report}");
+        let pids: Vec<i32> = fs::read_to_string(&file).unwrap_or_else(|e| panic!("{e}: {report}")).split_whitespace().map(|p| p.parse().unwrap()).collect();
+        // The three agents with their children, and the other processes in the server's panes (the first pane's,
+        // and the one the moved agent's pane was given).
+        assert_eq!(pids.len(), 11, "{pids:?}");
+        let left: Vec<i32> = pids.into_iter().filter(|pid| still_running(*pid)).collect();
+        // Ended here too, so that a failure leaves nothing behind either: they are this test's own.
+        for pid in &left {
+            // SAFETY: a pid this test started.
+            unsafe { libc::kill(*pid, libc::SIGKILL) };
+        }
+        assert!(left.is_empty(), "panicked: {panic}: still running after the test: {left:?}");
+    }
+}
+
+/// Whether the process runs, waiting up to two seconds for it to end (and to be reaped: a zombie still has its pid).
+fn still_running(pid: i32) -> bool {
+    !(0..100).any(|_| !alive(pid) || {
+        std::thread::sleep(Duration::from_millis(20));
+        false
+    })
 }
 
 /// A server like the app's: a pane whose agent ended stays, dead, so it can be resumed in place.
@@ -173,9 +280,7 @@ fn server(socket: &str) {
 
 #[test]
 fn conversations_are_measured_and_idle_ones_close_resumably() {
-    if in_private_tmux("conversations_are_measured_and_idle_ones_close_resumably") {
-        return;
-    }
+    let Some(_ending) = in_private_tmux("conversations_are_measured_and_idle_ones_close_resumably") else { return };
     let home = agent::shifu_home();
     let socket = std::env::var("SHIFU_SOCKET").unwrap();
     server(&socket);
@@ -239,9 +344,7 @@ fn conversations_are_measured_and_idle_ones_close_resumably() {
 /// pane getting another process, or the app's own check (open Codex questions) turning up something.
 #[test]
 fn closing_stops_when_the_conversation_or_its_process_changes() {
-    if in_private_tmux("closing_stops_when_the_conversation_or_its_process_changes") {
-        return;
-    }
+    let Some(_ending) = in_private_tmux("closing_stops_when_the_conversation_or_its_process_changes") else { return };
     let home = agent::shifu_home();
     let socket = std::env::var("SHIFU_SOCKET").unwrap();
     server(&socket);
@@ -371,9 +474,7 @@ fn seen_of(a: &Agent) -> app_session::Seen {
 /// any later status clears; one that started a program listening on a port is left running.
 #[test]
 fn sleep_marks_it_asleep_and_spares_one_serving_a_port() {
-    if in_private_tmux("sleep_marks_it_asleep_and_spares_one_serving_a_port") {
-        return;
-    }
+    let Some(_ending) = in_private_tmux("sleep_marks_it_asleep_and_spares_one_serving_a_port") else { return };
     let home = agent::shifu_home();
     let socket = std::env::var("SHIFU_SOCKET").unwrap();
     server(&socket);
@@ -466,9 +567,7 @@ fn sleep_marks_it_asleep_and_spares_one_serving_a_port() {
 /// that note how they were started and then run the sleeper, so the restarted agent is one a later Restart can end.
 #[test]
 fn restart_ends_its_own_agent_and_resumes_the_same_conversation() {
-    if in_private_tmux("restart_ends_its_own_agent_and_resumes_the_same_conversation") {
-        return;
-    }
+    let Some(_ending) = in_private_tmux("restart_ends_its_own_agent_and_resumes_the_same_conversation") else { return };
     let home = agent::shifu_home();
     let socket = std::env::var("SHIFU_SOCKET").unwrap();
     // Claude starts as `claude` from PATH: only the fake below is found there, never a real CLI. This child process

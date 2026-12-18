@@ -2,7 +2,7 @@
 //! piled up in the Mac's temporary folder, and thousands of tmux sockets in `/tmp/tmux-<uid>`.
 mod common;
 
-use common::test_dir::{self, TestDir, TmuxServer};
+use common::test_dir::{self, ProcessGroups, TestDir, TmuxServer};
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
@@ -230,6 +230,88 @@ fn a_tmux_server_that_did_not_stop_keeps_its_socket() {
     assert!(server.socket_path().exists(), "the socket of a running server was removed");
     drop(server);
     assert!(!running(pid), "the server still runs");
+}
+
+/// The processes in a tmux server's panes end with its guard, with everything they started, even when they ignore
+/// SIGHUP, the hangup tmux sends their terminals as it stops (#477).
+#[test]
+fn a_tmux_server_ends_the_processes_in_its_panes() {
+    let tmux = shifu::tmux::find_tmux_bin();
+    let name = format!("shifu-test-dirs-panes-{}", std::process::id());
+    let server = TmuxServer::new(tmux.clone(), name.clone());
+    let dir = TestDir::new("pane-processes");
+    // Ignores SIGHUP, as an agent busy shutting down does, and starts a child, which inherits that.
+    let script = dir.join("stubborn");
+    common::write_script(&script, "#!/bin/sh\ntrap '' HUP\n/bin/sleep 600 &\necho $$ $! > \"$1.new\" && mv \"$1.new\" \"$1\"\nwait\n");
+    let pids = dir.join("pids");
+    let started = Command::new(&tmux)
+        .args(["-L", &name, "-f", "/dev/null", "new-session", "-d", "-s", "keep"])
+        .arg(format!("'{}' '{}'", script.display(), pids.display()))
+        .env_remove("TMUX")
+        .output();
+    if !started.is_ok_and(|o| o.status.success()) {
+        eprintln!("tmux is not available; skipping");
+        return;
+    }
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while !pids.exists() {
+        assert!(std::time::Instant::now() < deadline, "the pane's process did not start");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let pids: Vec<i32> = fs::read_to_string(&pids).unwrap().split_whitespace().map(|p| p.parse().unwrap()).collect();
+    assert_eq!(pids.len(), 2, "{pids:?}");
+    drop(server);
+    let left: Vec<i32> = pids.into_iter().filter(|pid| running(*pid)).collect();
+    // Ended here too, so that a failure leaves nothing behind either: they are this test's own.
+    for pid in &left {
+        // SAFETY: a pid this test started.
+        unsafe { libc::kill(*pid, libc::SIGKILL) };
+    }
+    assert!(left.is_empty(), "still running after the server's guard: {left:?}");
+}
+
+/// The groups recorded in a `ProcessGroups` end when it is dropped: every process in them, one that ignores SIGHUP
+/// and one whose group leader has already ended included. A group it was not given is left alone, and it refuses an
+/// id that would signal every process or the test's own group.
+#[test]
+fn recorded_process_groups_end_with_their_guard() {
+    use std::os::unix::process::CommandExt;
+    use std::process::Stdio;
+    let guard = ProcessGroups::new();
+    // A leader that starts a child ignoring SIGHUP, says its id, and ends: the child runs on in its group.
+    let mut leader = Command::new("/bin/sh")
+        .args(["-c", "trap '' HUP; /bin/sleep 600 >/dev/null 2>&1 & echo $!"])
+        .process_group(0)
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    guard.add(leader.id() as i32);
+    let out = std::io::read_to_string(leader.stdout.take().unwrap()).unwrap();
+    leader.wait().unwrap();
+    let orphan: i32 = out.trim().parse().unwrap();
+    // A leader that runs on.
+    let mut leading = Command::new("/bin/sleep").arg("600").process_group(0).spawn().unwrap();
+    guard.add(leading.id() as i32);
+    let mut other = Command::new("/bin/sleep").arg("600").process_group(0).spawn().unwrap();
+    for refused in [-1, 0, 1] {
+        assert!(std::panic::catch_unwind(|| ProcessGroups::new().add(refused)).is_err(), "{refused} was taken");
+    }
+    drop(guard);
+    let reaped = (0..100).any(|_| leading.try_wait().unwrap().is_some() || {
+        std::thread::sleep(Duration::from_millis(20));
+        false
+    });
+    let orphan_left = running(orphan);
+    let other_left = other.try_wait().unwrap().is_none();
+    // Ended here too, so that a failure leaves nothing behind either: they are this test's own.
+    let _ = (other.kill(), other.wait(), leading.kill(), leading.wait());
+    if orphan_left {
+        // SAFETY: a pid this test started.
+        unsafe { libc::kill(orphan, libc::SIGKILL) };
+    }
+    assert!(reaped, "the group's leader still runs");
+    assert!(!orphan_left, "the child of an ended leader still runs");
+    assert!(other_left, "a group the guard was not given was ended");
 }
 
 fn server_pid(tmux: &Path, name: &str) -> i32 {
