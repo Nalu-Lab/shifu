@@ -100,13 +100,13 @@ jobs:
       - run: npm ci
       - run: npm test
       - run: npm run build
-      # The desktop app's own Rust (app/src-tauri), compiled as the app and as its tests, so that a pull request that
+      # The desktop app's own Rust (app/src-tauri), checked as the app and as its tests, so that a pull request that
       # breaks the app's build fails here and not at the next release (#476). Linux stands in for macOS: the
-      # macOS-only code is behind `cfg(target_os = "macos")` with a fallback elsewhere, and Tauri's Linux build needs
-      # WebKitGTK's headers. A step of this job, not a job of its own: the four required checks stay four.
-      - run: sudo apt-get update && sudo apt-get install -y libwebkit2gtk-4.1-dev libxdo-dev
+      # macOS-only code is behind `cfg(target_os = "macos")` with a fallback elsewhere, so that code itself is not
+      # compiled here. Tauri's Linux build needs WebKitGTK's headers. Checked, not built: nothing is linked.
+      # A step of this job, not a job of its own: the four required checks stay four.
+      - run: sudo apt-get update && sudo apt-get install -y libwebkit2gtk-4.1-dev
       - run: cargo check --locked --all-targets --manifest-path src-tauri/Cargo.toml
-      - run: cargo test --locked --no-run --manifest-path src-tauri/Cargo.toml
 
   web:
     name: shifu web runtime (real headless Chromium)

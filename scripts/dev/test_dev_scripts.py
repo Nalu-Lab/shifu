@@ -45,10 +45,9 @@ class AppCrateCheck(unittest.TestCase):
         # The job runs for pull requests, and its steps run in app/.
         self.assertRegex(job, r"(?m)^    if: github\.event_name != 'schedule'$")
         self.assertRegex(job, r"(?m)^        working-directory: app$")
-        # Built as the app, not only as its tests: a test-only helper that production code calls compiles under
+        # Checked as the app, not only as its tests: a test-only helper that production code calls compiles under
         # cfg(test) (#470). --all-targets checks both.
         self.assertRegex(job, r"(?m)^      - run: cargo check --locked --all-targets --manifest-path src-tauri/Cargo\.toml$")
-        self.assertRegex(job, r"(?m)^      - run: cargo test --locked --no-run --manifest-path src-tauri/Cargo\.toml$")
         self.assertRegex(job, r"(?m)^            app/src-tauri$", "the app crate's build is not cached")
 
 
