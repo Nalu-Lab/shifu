@@ -49,6 +49,10 @@ Before you change anything, read AGENTS.md, CONTRIBUTING.md and docs/DEV-TEAM.md
 4. `gh pr ready`. Do not merge, do not post a verdict on your own work, do not use `--auto` or
    `gh pr update-branch`. Leave the workspace in place: the reviewer's findings come back to you.
 
+If you stop before the pull request is ready (blocked, out of time, or told to stop), comment on it first: what
+state it is in, what is left, and your workspace's folder name (not the full path: the repository is public), so
+the next session can pick it up.
+
 ## Report (your last message, short)
 
 Pull request number, head commit, workspace path, what you verified and how, what is not verified, before and

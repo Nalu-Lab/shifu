@@ -84,6 +84,28 @@ After an evaluation of how the team builds and tests (issue #454), Eddie said ye
 - **No "still waiting" messages.** The Lead writes to Eddie when something changed, not to say that agents are still
   running.
 
+### Changes picked in the evals
+
+Each eval on issue #454 picks at most two changes for the next period. The ones that change how the team works are
+kept here.
+
+- **Eval 1 (December 17, 2026): one owner per screen across sessions, and no orphaned pull requests.** #468 and #471
+  changed the same sidebar section from two sessions at once, and two pull requests (#470, #468) were left as drafts
+  with no note when the session that owned them ended.
+  - Before a Builder starts, the Lead lists the open pull requests that touch the same paths, other sessions'
+    included, for example
+    `gh pr list --state open --limit 200 --json number,headRefName,files --jq '.[] | select((.files | length) >= 100 or any(.files[]; .path | startswith("app/src/"))) | "#\(.number) \(.headRefName) \(.files | length) files"'`
+    with the paths of the planned change. GitHub returns at most 100 files of each pull request, so the query also
+    lists every pull request at that limit: for those, check `gh pr diff <n> --name-only`. If one is open on the
+    same paths, the work goes to its owner, or waits until it merges.
+  - A session Eddie asks directly for a change where a pull request is already open does not open a second one: it
+    asks the owner to take the change, or builds on that pull request once the owner has handed it over in a comment
+    there. Until then the change waits.
+  - A session that ends or hands work off first comments on each open pull request it owns: its state, what is
+    left, and its workspace's name (not a full path: the repository is public). Step 1 of the standing loop starts by reading the open drafts, and a draft whose owner
+    has ended is picked up like any other work. A release pull request is the exception: its claim passes only as
+    CONTRIBUTING.md section 5 says.
+
 ## What every role keeps to
 
 - **Eddie's screen is his.** No window opens or comes to the front, nothing takes keyboard focus, no app he may be
