@@ -57,6 +57,13 @@ let listening = false;
  *  a scroll that leaves the same one-tap button under it does not count as the rows moving (`scrolled`). */
 let aim: { x: number; y: number } | null = null;
 const aimed = new Map<Element, Element | null>();
+/** The wait the aimed button's owner showed then: a row's buttons are kept when its wait is replaced. */
+const aimedWait = new Map<Element, string | null | undefined>();
+/** Notes what the pointer is over in `list` now. */
+function aimIn(list: Element, target: Element | null): void {
+  aimed.set(list, target);
+  aimedWait.set(list, target ? owners.get(target)?.() : undefined);
+}
 /** Each watched list's boxes that scroll (`around` in `watchRows`), and their scroll offsets when a scroll of them was
  *  last judged: a scroll is judged once, at its event or at the next pointer event, whichever comes first. */
 const scrollers = new Map<Element, { boxes: readonly HTMLElement[]; seen: string }>();
@@ -86,7 +93,7 @@ function aimAt(x: number, y: number, hit: EventTarget | null): void {
   // first, from where the pointer was before it.
   for (const list of scrollers.keys()) scrolled(list);
   aim = { x, y };
-  for (const list of lists.keys()) aimed.set(list, targetAt(list, hit));
+  for (const list of lists.keys()) aimIn(list, targetAt(list, hit));
 }
 
 /** What a press at `hit` would be aimed at in `list`: the one-tap button there, else the row, else nothing. */
@@ -101,7 +108,8 @@ function targetAt(list: Element, hit: EventTarget | null): Element | null {
 }
 
 /** A scroll of what the rows lie in counts as the rows moving. Only when the pointer was on a one-tap button and
- *  that same button is still under it, the scroll is spared for that button and those grouped with it: opening a
+ *  that same button, showing the same wait, is still under it, the scroll is spared for that button and those grouped
+ *  with it (`bindPress`): opening a
  *  menu can scroll the list a few pixels (the browser brings the focused button into view), the pointer stays on Not
  *  now, and the next pick in its times is not refused for it. For every other button it counts: a button the scroll
  *  brought next to the pointer may be the one pressed next. Each scroll is judged once: at its event, or at a
@@ -116,7 +124,8 @@ function scrolled(list: Element): void {
   if (!aim || typeof document.elementFromPoint !== "function") return noteMoved(list);
   const before = aimed.get(list);
   const after = targetAt(list, document.elementFromPoint(aim.x, aim.y));
-  if (before && before === after && owners.has(before)) {
+  // The same button, still showing the same wait.
+  if (before && before === after && owners.has(before) && owners.get(before)!() === aimedWait.get(list)) {
     const at = now();
     const kept = (spared.get(list) ?? []).filter((s) => at - s.at < SPARED_KEEP_MS);
     kept.push({ at, except: groups.get(before) ?? before });
@@ -135,7 +144,7 @@ function listOf(button: Element): Element | null {
 export function noteMoved(list: Element, at = now()): void {
   lists.set(list, at);
   if (aim && typeof document !== "undefined" && typeof document.elementFromPoint === "function") {
-    aimed.set(list, targetAt(list, document.elementFromPoint(aim.x, aim.y)));
+    aimIn(list, targetAt(list, document.elementFromPoint(aim.x, aim.y)));
   }
 }
 
@@ -225,6 +234,7 @@ export function resetPresses(): void {
   aim = null;
   lists.clear();
   aimed.clear();
+  aimedWait.clear();
   scrollers.clear();
   spared.clear();
 }

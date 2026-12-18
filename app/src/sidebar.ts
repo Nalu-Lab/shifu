@@ -477,13 +477,14 @@ class SignoffRowView {
   }
 }
 
-/** "Sign in your own terminal: shifu sign --master …", once over the sign-off rows. The command wraps only between
- *  its words, never at the hyphens of an option (copied, it is the command as typed). */
+/** "Sign in your own terminal: shifu sign --master …", once over the sign-off rows. The command wraps between its
+ *  words, never inside an option such as --master (copied, it is the command as typed); a placeholder too long for
+ *  a narrow sidebar may break. */
 function signoffHowLine(): HTMLElement {
   const { where, command } = signoffHint();
   const line = el("div", "signoff-how", where);
   const code = el("code", "signoff-command");
-  command.split(" ").forEach((word, i) => code.append(...(i ? [" "] : []), el("span", "", word)));
+  command.split(" ").forEach((word, i) => code.append(...(i ? [" "] : []), el("span", word.startsWith("-") ? "signoff-flag" : "", word)));
   line.append(code);
   return line;
 }

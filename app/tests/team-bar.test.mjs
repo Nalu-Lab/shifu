@@ -1681,6 +1681,13 @@ scene("a task awaiting the master's sign-off is listed read-only: Open shows the
     expect(got.what, at).toBeGreaterThanOrEqual(30);
     expect(got.open, at).toBeLessThan(line * zoom * 0.6);
     expect(Math.round(got.height / (line * zoom) + 0.2), at).toBe(lines);
+    // The sign line above: nothing past the sidebar's edge, and no option broken across lines.
+    const hint = await page.locator(".waiting .signoff-how").evaluate((h) => ({
+      right: Math.max(...[...h.querySelectorAll("span")].map((w) => w.getBoundingClientRect().right)) - document.querySelector(".side-scroll").getBoundingClientRect().right,
+      flags: [...h.querySelectorAll(".signoff-flag")].map((f) => f.getClientRects().length),
+    }));
+    expect(hint.right, at).toBeLessThanOrEqual(1);
+    expect(hint.flags, at).toEqual([1, 1]);
   }
   await page.evaluate(`import("/src/fontsize.ts").then((m) => m.setFontSizes({ sidebarWidth: 248, sidebar: 100 }))`);
   await shot(page, "signoff");
@@ -1852,6 +1859,58 @@ scene("a scroll that leaves Stop… under the pointer spares only Stop…: Yes, 
   expect(await replyCalls(page)).toHaveLength(0);
 });
 
+scene("a scroll that leaves Yes under the pointer after its row's wait was replaced spares nothing: the press right after sends nothing", async (open) => {
+  const page = await open(twoFinished());
+  await page.setViewportSize({ width: 1200, height: 300 });
+  await expect.poll(() => listed(page)).toEqual(["Review release PR", "Login bug"]);
+  const row = waitRow(page, "Login bug");
+  const yes = row.getByRole("button", { name: "Yes, go ahead", exact: true });
+  await scrollTo(page, await yes.evaluate((b) => b.getBoundingClientRect().top - document.querySelector(".side-scroll").getBoundingClientRect().top - 60));
+  await settle(page);
+  const [x, y] = centre(await yes.boundingBox());
+  await page.mouse.move(x, y);
+  await settle(page);
+  // Another wait in the same row, drawn the same: the buttons stay, nothing moves.
+  const button = await yes.elementHandle();
+  await emitAgents(page, `(a) => a.name === "claude-s" ? { ...a, wait_id: "wait-S2" } : a`);
+  await settle(page);
+  expect(await button.evaluate((b) => b.isConnected)).toBe(true);
+  await scrollBy(page, -4);
+  expect(await page.evaluate(`document.elementFromPoint(${x}, ${y})?.textContent`)).toBe("Yes, go ahead");
+  await page.mouse.click(x, y);
+  await expect.poll(() => row.locator(".wait-reply-status").textContent()).toMatch(/list just changed\. nothing was sent/i);
+  expect(await replyCalls(page)).toHaveLength(0);
+});
+
+scene("a scroll that leaves one of the times under the pointer spares that time only: the one beside it, picked just after, snoozes nothing", async (open) => {
+  const page = await open(twoFinished());
+  await page.setViewportSize({ width: 1200, height: 300 });
+  await expect.poll(() => listed(page)).toEqual(["Review release PR", "Login bug"]);
+  const row = waitRow(page, "Review release PR");
+  const notNow = row.getByRole("button", { name: "Not now", exact: true });
+  await scrollTo(page, await notNow.evaluate((b) => b.getBoundingClientRect().top - document.querySelector(".side-scroll").getBoundingClientRect().top - 20));
+  await settle(page);
+  await notNow.click();
+  const hour = row.getByRole("menuitem", { name: "In an hour" });
+  await expect.poll(() => hour.isVisible()).toBe(true);
+  const h = await hour.boundingBox();
+  const x = h.x + h.width / 2;
+  await page.mouse.move(x, h.y + 2);
+  await settle(page);
+  // The list scrolls under the pointer, which stays on In an hour; where the rest of it was is now the next time.
+  const d = Math.round(h.height - 4);
+  const from = await page.evaluate(`document.querySelector(".side-scroll").scrollTop`);
+  expect(await scrollBy(page, d)).toBe(from + d);
+  const at = (y) => page.evaluate(`document.elementFromPoint(${x}, ${y})?.textContent`);
+  expect(await at(h.y + 2)).toBe("In an hour");
+  const next = await at(h.y + h.height - 2);
+  expect(next).not.toBe("In an hour");
+  expect(await row.getByRole("menuitem").allTextContents()).toContain(next);
+  await page.mouse.click(x, h.y + h.height - 2);
+  await expect.poll(() => row.locator(".wait-snooze-status").textContent()).toMatch(/list just changed\. nothing was sent/i);
+  expect(await snoozeCalls(page)).toHaveLength(0);
+});
+
 scene("at the largest sidebar text the times open where they fit as drawn, or else downwards, brought into view", async (open) => {
   const page = await open(twoFinished());
   await expect.poll(() => listed(page)).toEqual(["Review release PR", "Login bug"]);
@@ -1947,6 +2006,29 @@ scene("a Not now pick refused because the rows moved closes the times, so the ro
   expect(await snoozeCalls(late)).toHaveLength(1);
   const lateSide = await late.locator(".side-scroll").boundingBox();
   await expect.poll(async () => { const b = await lateStatus.boundingBox(); return b.y >= lateSide.y && b.y + b.height <= lateSide.y + lateSide.height + 1; }).toBe(true);
+
+  // And a failure the sidebar's footer reports: the footer takes room from the list first, the message stays in view.
+  const failed = await open({ ...twoFinished(), snoozeError: "disk full" });
+  await failed.setViewportSize({ width: 1200, height: 480 });
+  await expect.poll(() => listed(failed)).toEqual(["Review release PR", "Login bug"]);
+  const failedRow = waitRow(failed, "Login bug");
+  const failedNotNow = failedRow.getByRole("button", { name: "Not now", exact: true });
+  await failedNotNow.scrollIntoViewIfNeeded();
+  const failedRoom = await failedNotNow.evaluate((b) => document.querySelector(".side-scroll").getBoundingClientRect().bottom - b.getBoundingClientRect().bottom);
+  await failed.setViewportSize({ width: 1200, height: Math.round(480 - failedRoom + 4) });
+  await settle(failed);
+  await failedNotNow.click();
+  await expect.poll(() => failedRow.locator(".wait-snooze-menu").isVisible()).toBe(true);
+  await settle(failed);
+  await failedRow.getByRole("menuitem", { name: "In an hour" }).click();
+  const failedStatus = failedRow.locator(".wait-snooze-status");
+  await expect.poll(() => failedStatus.textContent()).toMatch(/could not snooze it/i);
+  await expect.poll(() => failed.locator(".sidebar-error", { hasText: "disk full" }).count()).toBeGreaterThan(0);
+  await failed.waitForTimeout(100);
+  const failedSide = await failed.locator(".side-scroll").boundingBox();
+  const failedBox = await failedStatus.boundingBox();
+  expect(failedBox.y).toBeGreaterThanOrEqual(failedSide.y);
+  expect(failedBox.y + failedBox.height).toBeLessThanOrEqual(failedSide.y + failedSide.height + 1);
 
   // So is Not now's own refusal, for a reply typed and not sent.
   const drafted = await open(twoFinished());

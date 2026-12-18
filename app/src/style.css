@@ -5222,5 +5222,5 @@ body.fullscreen.side-hidden .team-bar {
 /* Where the master signs, said once over the rows. */
 .signoff-how { padding: 2px 10px 2px 26px; font-size: 11px; color: var(--text-3); overflow-wrap: break-word; }
 .signoff-command { font-family: ui-monospace, Menlo, monospace; font-size: 10.5px; }
-.signoff-command > span { white-space: nowrap; }
+.signoff-command > .signoff-flag { white-space: nowrap; }
 .signoff-more { display: block; margin: 0 0 0 26px; padding: 2px 0; border: none; background: transparent; color: var(--blue); font: inherit; font-size: 11px; }

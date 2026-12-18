@@ -42,6 +42,7 @@ export class NotNow {
     this.menu.className = "wait-snooze-menu";
     this.menu.setAttribute("role", "menu");
     this.menu.hidden = true;
+    // With its times: a scroll that leaves Not now under the pointer (as opening them can) spares them too.
     bindPress(this.open, () => this.identity, this.element);
     this.open.addEventListener("click", (e) => {
       const pressed = takePress(this.open, e);
@@ -97,7 +98,8 @@ export class NotNow {
       b.setAttribute("role", "menuitem");
       b.dataset.choice = choice.key;
       b.textContent = choice.label;
-      bindPress(b, () => this.identity, this.element);
+      // On its own: a scroll that leaves one time under the pointer spares that time only, not the one beside it.
+      bindPress(b, () => this.identity);
       b.addEventListener("click", (e) => {
         const pressed = takePress(b, e);
         if (pressed === MOVED) { this.refuse(movedText()); return; }
@@ -165,8 +167,9 @@ export class NotNow {
       await snoozeWait(agent.name, agent.wait_id, until);
       receiveAgents(await agentsList());
     } catch (e) {
-      if (identity === this.identity) this.reveal(String(e) === "stale_wait" ? changed() : tr("没能推迟", "Could not snooze it."));
+      // The error's footer first: it takes room from the list, and the row's message is brought into view after it.
       if (String(e) !== "stale_wait") reportError(e);
+      if (identity === this.identity) this.reveal(String(e) === "stale_wait" ? changed() : tr("没能推迟", "Could not snooze it."));
     } finally {
       this.busy = false;
     }
