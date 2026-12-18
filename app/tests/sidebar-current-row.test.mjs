@@ -77,7 +77,8 @@ async function start(browser, server, { current, chinese = false, width = 248, h
         case "pm_dir": return "/h/pm";
         case "daily_dir": return "/h/daily";
         case "bots_dir": return "/h/bots";
-        case "roles_get": return { shown: [], present: [] };
+        case "roles_get": return { shown: state.roles ?? [], present: [] };
+        case "role_refresh": await new Promise((done) => setTimeout(done, 20)); return null;
         case "recent_dirs": return [];
         case "projects_scan": return { projects: [], protected_left: [], partial: false };
         case "permissions_get": return "own";
@@ -343,17 +344,20 @@ scene("a click in the sidebar never scrolls it: Waiting for you's rows and butto
   await page.waitForTimeout(1200);
   expect(await scrollTop(page)).toBe(0);
 
-  // A task row cut by the list's bottom edge: current, and not pulled up into full view.
+  // A task row cut by the list's bottom edge (the window made just short enough to cut 15 px off t18's line):
+  // current, and not pulled up into full view.
   const cut = await page.evaluate(() => {
     const box = document.querySelector(".sidebar .side-scroll").getBoundingClientRect();
-    return [...document.querySelectorAll(".sidebar .task .row-task")].map((row) => {
-      const r = row.getBoundingClientRect();
-      return { id: row.closest(".task").dataset.taskId, top: r.top, bottom: r.bottom };
-    }).find((r) => r.top < box.bottom - 6 && r.bottom > box.bottom + 2)?.id ?? null;
+    const line = document.querySelector('.task[data-task-id="t18"] .row-task').getBoundingClientRect();
+    return { below: line.bottom - 15 - box.bottom, height: line.height };
   });
-  expect(cut).not.toBeNull();
-  await press(page, page.locator(`.task[data-task-id="${cut}"] .row-task`));
-  await expect.poll(() => currentTask(page)).toBe(cut);
+  expect(cut.height).toBeGreaterThan(30);
+  await page.setViewportSize({ width: 1200, height: Math.round(700 + cut.below) });
+  await expect.poll(() => page.evaluate(() => document.querySelector('.task[data-task-id="t18"] .row-task').getBoundingClientRect().bottom
+    - document.querySelector(".sidebar .side-scroll").getBoundingClientRect().bottom)).toBeGreaterThan(10);
+  await page.waitForTimeout(300);
+  await press(page, page.locator('.task[data-task-id="t18"] .row-task'));
+  await expect.poll(() => currentTask(page)).toBe("t18");
   await page.waitForTimeout(1200);
   expect(await scrollTop(page)).toBe(0);
   expect(await page.evaluate("window.__scrolls.length")).toBe(scrolls);
@@ -382,11 +386,10 @@ scene("after clicks in the sidebar, ⌘J, a notification and a search still brin
   await expect.poll(() => inView(page, jumped), { timeout: 5000 }).toBe(true);
   expect(await scrollTop(page)).toBeGreaterThan(0);
 
-  // A notification, after the person went back up and clicked a row there.
+  // A notification right after the person went back up and clicked a row there: the click's change does not
+  // carry over to it.
   await toTop();
   await press(page, page.locator(".sidebar .signoff-row .signoff-open"));
-  await expect.poll(() => currentTask(page)).toBe("t2");
-  await page.waitForTimeout(300);
   await emit(page, "notify-jump", { agent: "a1" });
   await expect.poll(() => currentTask(page)).toBe("t1");
   await expect.poll(() => inView(page, "t1"), { timeout: 5000 }).toBe(true);
@@ -400,4 +403,27 @@ scene("after clicks in the sidebar, ⌘J, a notification and a search still brin
   await search.press("Escape");
   await expect.poll(() => currentTask(page)).toBe("t3");
   await expect.poll(() => inView(page, "t3"), { timeout: 5000 }).toBe(true);
+});
+
+scene("a click on a pinned role's row cut by the top edge, whose task opens after a lookup, does not scroll either (#491)", async (open) => {
+  const state = backend("t20");
+  state.roles = ["pm"];
+  state.agents.push({ name: "pm-a", kind: "claude", cwd: "/h/pm", dir_name: "pm", branch: null, title: "Assistant", status: "idle",
+    status_since: -60, last_message: null, exited: false });
+  state.file.tasks.push({ id: "pm", project: "/h/pm", name: "Project Manager", auto_name: false, created_at: 100, agents: ["pm-a"] });
+  const page = await open({ current: "t20", state });
+  const row = page.locator(".sidebar .pm-row:not(.resident-row)").first();
+  await row.waitFor();
+  // The list moved down so that the row's top 10 px are above its top edge.
+  await row.evaluate((el) => {
+    const list = el.closest(".side-scroll");
+    list.scrollTop += el.getBoundingClientRect().top - list.getBoundingClientRect().top + 10;
+  });
+  await page.waitForTimeout(1200);
+  const before = await scrollTop(page);
+  expect(before).toBeGreaterThan(0);
+  await press(page, row);
+  await expect.poll(() => row.getAttribute("class")).toContain("active");
+  await page.waitForTimeout(1200);
+  expect(await scrollTop(page)).toBe(before);
 });

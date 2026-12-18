@@ -1,7 +1,7 @@
 /** The current task's row comes into view when the current task changes (#423): ⌘J, a notification, a conversation
  *  opened from search, the progress page or the team bar. Not on the refreshes in between, not while the person is
- *  scrolling the sidebar themselves, and not when they picked the task with a click in the sidebar (#491): they can
- *  see what they clicked, and the list stays where they were working. */
+ *  scrolling the sidebar themselves, and not when the task is the one they asked for with a click in the sidebar's
+ *  list (#491): they can see what they clicked, and the list stays where they were working. */
 
 /** How long after the person's own scrolling the sidebar is left where they put it. */
 export const USER_SCROLL_QUIET_MS = 2000;
@@ -9,6 +9,8 @@ export const USER_SCROLL_QUIET_MS = 2000;
 const OWN_SCROLL_MS = 1000;
 /** A task made current before its row is drawn (a new task, a list still loading) is looked for this long. */
 const PENDING_MS = 3000;
+/** A task a click asked for that opens only after a lookup (a pinned role's row) is still that click's this long. */
+const PICK_MS = 3000;
 /** How far a pressed pointer moves before it is a drag, as in sidebarreorder.ts. */
 const DRAG_PX = 5;
 const RELEASES = ["pointerup", "pointercancel", "blur"] as const;
@@ -38,9 +40,11 @@ export class CurrentRowReveal {
   private userScrolledAt = -Infinity;
   private ownScrollUntil = -Infinity;
   private settle: number | undefined;
-  /** A click in the list is being handled: a change of the current task it makes is the person's own pick. */
-  private picking = false;
-  private pickEnd: number | undefined;
+  /** A pointer click in the list is being handled. */
+  private clicking = false;
+  private clickEnd: number | undefined;
+  /** The task a click in the list asked for (`picked`), until the next change of the current task settles it. */
+  private pick: { id: string; until: number } | null = null;
 
   /** `find`: the visible lines that stand for a task, or none while it is not drawn. */
   constructor(private readonly scroller: HTMLElement, private readonly find: (id: string) => HTMLElement[]) {
@@ -81,18 +85,15 @@ export class CurrentRowReveal {
     scroller.addEventListener("keydown", (e) => {
       if (SCROLL_KEYS.has(e.key) && !e.defaultPrevented && !editable(e.target)) mine();
     });
-    // A click in the list (#491): a task it makes current, while the click is handled, is where the person sees it.
-    // A click from the keyboard (Enter or Space on a focused button: no pointer, `detail` 0) still brings it into
-    // view, as before. A conversation opened from search is shown when the search closes, so it is never this.
+    // A pointer click in the list, while its handlers run (#491, `picked`). One from the keyboard (Enter or Space on
+    // a focused button: no pointer, `detail` 0) is not one. It is over by the next press or key anywhere too, also
+    // when that comes before the timer (a browser may run input first).
     scroller.addEventListener("click", (e) => {
-      if (!e.detail) return;
-      this.picking = true;
-      clearTimeout(this.pickEnd);
-      this.pickEnd = window.setTimeout(() => { this.picking = false; });
+      this.clicking = e.detail > 0;
+      clearTimeout(this.clickEnd);
+      if (this.clicking) this.clickEnd = window.setTimeout(() => { this.clicking = false; });
     }, { capture: true });
-    // The click is over by the next press or key anywhere, also when that comes before the timer above (a browser
-    // may run input first).
-    for (const type of ["pointerdown", "keydown"] as const) window.addEventListener(type, () => { this.picking = false; }, { capture: true });
+    for (const type of ["pointerdown", "keydown"] as const) window.addEventListener(type, () => { this.clicking = false; }, { capture: true });
     // Shown again after ⌘B: a change made meanwhile comes into view now; the wait for its row starts now too.
     new ResizeObserver(() => {
       if (!scroller.clientHeight) return;
@@ -101,6 +102,13 @@ export class CurrentRowReveal {
       this.reveal(now);
     }).observe(scroller);
     // Scroll events alone are not the person's: the browser also moves the list when rows above change height.
+  }
+
+  /** A row in the list asks for task `id` (#491), from its click handler. When that click came from the pointer and
+   *  the task becomes current with the next change (at once, or after a lookup within `PICK_MS`), it is not scrolled
+   *  to. A row clicked from the keyboard is still brought into view, as before. */
+  picked(id: string | undefined): void {
+    if (id !== undefined && this.clicking) this.pick = { id, until: performance.now() + PICK_MS };
   }
 
   /** After each render: `id` is the current task as the sidebar shows it now. */
@@ -112,9 +120,12 @@ export class CurrentRowReveal {
       const first = !this.started && id !== null;
       if (first) this.started = true;
       this.shown = id;
-      // Picked in the list: nothing is brought into view, and a glide of ours toward an earlier change stops.
-      if (this.picking) this.stopGlide();
-      this.pending = id === null || this.picking ? null
+      // The first change after a click settles it: the task the click asked for is where the person sees it. Nothing
+      // is brought into view, and a glide of ours toward an earlier change stops where it is.
+      const picked = this.pick !== null && this.pick.id === id && now <= this.pick.until;
+      this.pick = null;
+      if (picked) this.stopGlide();
+      this.pending = id === null || picked ? null
         : { id, until: now + PENDING_MS, ...(first ? { behavior: "auto" as const } : {}) };
     }
     this.reveal(now);
