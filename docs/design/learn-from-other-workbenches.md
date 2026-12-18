@@ -19,23 +19,24 @@ One read-only snapshot of the running Shifu was taken with the decision queue's 
 SHIFU_BIN=/Users/rico/Applications/Shifu.app/Contents/Resources/bin/shifu \
   python3 -I scripts/design/decision_queue_census.py --json        # 2026-12-18 08:32 UTC
 /Users/rico/Applications/Shifu.app/Contents/Resources/bin/shifu status --json | python3 -c \
-  'import json,sys,collections; print(collections.Counter((r["status"], r.get("wait_kind")) for r in json.load(sys.stdin)))'
+  'import json,sys,collections; d=json.load(sys.stdin); print(collections.Counter((r["status"], r.get("wait_kind")) for r in d), sum(1 for r in d if r.get("ask")))'
 ```
 
 | Figure | 2026-12-15 ([decision-queue.md](decision-queue.md)) | 2026-12-18 |
 |---|---|---|
 | Conversations | 22 | 21 (4 running, 4 idle, 6 exited) |
-| Waiting on Eddie | 15 | 7 |
+| Waiting on Eddie, as `shifu status` counts it | 15 | 7 |
 | ...finished turns that ask nothing (`wait_kind: turn_done`) | not measurable then | **7 of 7** |
-| ...approvals or questions | at least 5 | 0 |
+| ...approvals, questions, or open `shifu ask --you` questions | at least 5 | 0 |
 | Waits over a day old | 10 | 1 (the oldest 1.1 days) |
 | Tasks awaiting his master sign-off | 8 | **10** |
 
 What the snapshot says, from one sample only:
 
-- **The decision queue did its job.** The old backlog of questions is gone.
-- **What remains is catching up and accepting.** Seven conversations finished and wait to be read, and ten tasks wait
-  for his sign-off.
+- **No question is open.** In this sample, the old backlog of questions is gone.
+- **What remains is catching up and accepting.** Seven conversations finished, and ten tasks wait for his sign-off.
+  How many of the seven he has already opened in the window is unknown: those marks live in the window
+  (`app/src/waitingseen.ts`), which the CLI cannot see.
 - **This is roadmap item 2, the "while you were away" view.** It is where the ranked ideas start.
 - **The six exited conversations give no reason.** Whether each was ended on purpose or crashed is unknown
   ([#414](https://github.com/Nalu-Lab/shifu/issues/414) item 4).
@@ -108,7 +109,7 @@ Short labels used in the tables:
 
 | Area | Shifu today | Orca | Tutti (tutti-os) | Agent of Empires |
 |---|---|---|---|---|
-| Knowing what needs you | Waiting (approvals, questions, finished turns), ⌘J, Dock badge, one notification per wait, daily nudge. A crash or failed turn gives no signal ([#414](https://github.com/Nalu-Lab/shifu/issues/414) item 4). | Status dots and "Needs you" counts, a bell with unread items, Dock badge, mute per workspace ([notifications][orca-notif]). An experimental activity inbox ([activity][orca-activity]). | One "Control Center" listing conversations, approvals and running tasks ([README][tutti-readme]). No notifications documented. | Status from screen rules or agent hooks ([agents][aoe-agents]). Web push sent only after a wait has lasted a while ([push][aoe-push]). |
+| Knowing what needs you | Waiting (approvals, questions, finished turns), ⌘J, Dock badge, one notification per wait, daily nudge. A crash gives no signal, and a failed turn has no state of its own ([#414](https://github.com/Nalu-Lab/shifu/issues/414) item 4). | Status dots and "Needs you" counts, a bell with unread items, Dock badge, mute per workspace ([notifications][orca-notif]). An experimental activity inbox ([activity][orca-activity]). | One "Control Center" listing conversations, approvals and running tasks ([README][tutti-readme]). No notifications documented. | Status from screen rules or agent hooks ([agents][aoe-agents]). Web push sent only after a wait has lasted a while ([push][aoe-push]). |
 | Answering, desktop and phone | One tap for Yes or Continue, a Reply line, `ask --you` buttons, Not now. The phone web client goes over an end-to-end encrypted relay, sends keys or pasted text, and has no push. | Question cards answered with number keys, "Approve once" ([chat][orca-chat]). A beta phone app with approvals, replies and dictation ([mobile][orca-mobile]). Push per host ([notifications][orca-notif]). | Desktop only. The phone client is in progress, Android first ([mobile][tutti-mobile]). | Keys answer the first pending approval. Destructive approvals need an 800 ms hold. On the phone, a bar opens the oldest request ([controls][aoe-controls]). |
 | Seeing what happened while away | A per-task "since you looked" line and the Record. Seen marks live in the window's local storage. | Finished turns in the activity inbox; read state syncs across paired devices; items that still need input cannot be cleared ([activity][orca-activity]). | Past conversations can be @-mentioned as context ([README][tutti-readme]). | Sessions keep running. No summary view found. |
 | Several agents on one task | A lead and a drawer, `shifu tell` and `ask`, reports back, sign-offs. | Coordinator and workers, `ask` returns at once, decision gates. A worker's permission prompt goes to the coordinator, who may approve it only if the user allowed that. Experimental ([orchestration][orca-orch]). | `@Agent` to fork, delegate or hand off, passing a link and a chosen amount of context ([agents][tutti-agents]). Issue, Task and Run with dependencies ([issues][tutti-issues]). | Agents start sessions, send, wait and report to their parent over MCP, within reach levels. `request_access` asks the person to widen them ([MCP][aoe-mcp]). |
@@ -134,8 +135,10 @@ Short labels used in the tables:
 
 - **The phone channel is end-to-end encrypted.** Claude Code's Remote Control stores transcripts on Anthropic's servers
   ([remote control][cc-remote]). Neither OpenAI's pages nor Warp's say their relay is end-to-end encrypted.
-- **Answers are bound to the wait they answer.** In Shifu, an answer is bound to a `wait_id` and cancelled if the
-  screen changed. Agent of Empires' keys answer "the first pending approval" ([controls][aoe-controls]).
+- **Answers on the Mac are bound to the wait they answer.** An answer from Waiting is bound to a `wait_id` and
+  cancelled if the screen changed. Agent of Empires' keys answer "the first pending approval"
+  ([controls][aoe-controls]). The phone does not have this yet: it still sends raw keys and text, which decision
+  queue step 7 is to fix.
 - **"Not now" has no counterpart in the docs read.** Agent of Empires says it has no snooze or quiet hours
   ([push][aoe-push]).
 - **There is no account and no telemetry.** Vibe Kanban's users objected to both ([HN][vk-hn], [issue][vk-login]).
@@ -172,8 +175,9 @@ real app goes under "Not verified".
 **What.** Waiting today mixes approvals and questions (things only Eddie can unblock) with finished turns (things to
 read). The idea has four parts:
 1. **Separate the finished turns.** They become their own "unread" group, in Waiting or in the per-task catch-up line.
-   Each row says what came out: the agent's own closing line, how long the turn ran, and the files and lines it
-   changed.
+   Each row says what came out: the agent's own closing line, which Shifu keeps today. It could add how long the
+   turn ran and which files changed. Shifu records neither today: the turn's start time would have to be kept, and
+   the files read from the worktree (`git diff --stat`, an estimate of what that agent changed).
 2. **Mark all read.** One "Mark all read" exists, and reading never counts as answering.
 3. **One read state.** The read state moves from the window's local storage into the Shifu home, as the snooze already
    did. Then the Mac, the phone, `shifu status` and ⌘J agree.
@@ -193,7 +197,7 @@ read). The idea has four parts:
 "to answer".
 
 **Builds on.** The task record, "since you looked" ([since-looked.md](since-looked.md)), the snooze store and
-`wait_kind`. Nothing new is stored beyond the read marks.
+`wait_kind`. New to store: the read marks, and each turn's start time if durations are shown.
 
 **Risk to Eddie's rules.** Low. No window and no focus. Read marks move from local storage into the Shifu home; the
 migration is tested on a temporary `SHIFU_HOME`. Changing who sits in Waiting changes documented behaviour (README
@@ -203,8 +207,9 @@ migration is tested on a temporary `SHIFU_HOME`. Changing who sits in Waiting ch
 
 ### 2. A sign-off card: "the agent says done" is not "Eddie accepted"
 
-**What.** Ten tasks wait for his master sign-off, and Waiting lists them read-only. The idea turns each one into a card
-with four parts:
+**What.** Ten tasks wait for his master sign-off. Waiting lists them read-only, but only when its sign-off list is
+turned on, which is off by default (`app/src/sidebarsignoffs.ts`). Whether the cards keep that switch is part of Q3.
+The idea turns each one into a card with four parts:
 1. **What was claimed.** The conversations' own signs.
 2. **What was checked.** The checks, and their results.
 3. **The linked pull requests.** Merged or not, the review verdict, and CI.
@@ -280,8 +285,8 @@ both kinds.
 - The box takes keyboard focus only when he opens it.
 - Using the Mac's own dictation in a text field should need no new permission prompt. That is an estimate, not
   verified.
-- A real input method and real dictation cannot be driven headless. They go to his five-minute check after the
-  release.
+- A real input method and real dictation cannot be driven headless. They stay under "Not verified"; the team checks
+  what it can, and Eddie is not handed a list to try (DEV-TEAM.md, "The team checks, Eddie gives feedback").
 
 **Open:** Q4.
 
@@ -345,7 +350,8 @@ held-for-inspection delivery. This would make that a general feature.
 - Text from issues is untrusted.
 - A webhook would need a listening endpoint, which brings credentials and security in.
 
-A local schedule into an existing conversation avoids all three.
+A local schedule into an existing conversation avoids the webhook and the untrusted text, but not the spending:
+every run is a model turn, as each daily analysis is.
 
 **Open:** Q7. He has not yet named a use case.
 
@@ -443,16 +449,18 @@ Each question is his to answer. The recommendation is the Scout's and is not dec
 3. **Sign-off.** Keep accepting in his own terminal (as decided on 2026-12-16) and add only the card and "Send back", or
    also an Accept button behind macOS owner authentication? *Recommendation:* card and Send back first; accept stays
    in his terminal. (Idea 2.)
-4. **Compose box.** Opened on a shortcut or always shown? Does Enter send, with Shift+Enter for a new line, as on the
-   phone? *Recommendation:* on a shortcut, with the phone's keys. (Idea 4.)
+4. **Compose box.** Opened on a shortcut or always shown? Does ⌘Enter send and Enter make a new line, as in the
+   phone's reply box (`app/remote/main.ts`), or the other way round? *Recommendation:* on a shortcut, with the
+   phone's keys. (Idea 4.)
 5. **Stuck.** Should stuck conversations notify at once, or only be listed? *Recommendation:* one notification for a
    failure, none for an End he chose. (Idea 3.)
 6. **Fewer gates.** Is a lead answering its workers' prompts within a scope what "fewer gates for one decision" means
    for the product? If so, may the lead deny only, or also approve when he turns that on? *Recommendation:* deny
    only, first. (Idea 5.)
 7. **Triggers.** What is the first job a trigger should start? Is a local schedule into an existing conversation
-   enough to begin with, or must a trigger also start new conversations, or listen for webhooks? *Recommendation:* a
-   local schedule into an existing conversation. (Idea 6.)
+   enough to begin with, or must a trigger also start new conversations, or listen for webhooks? How many unattended
+   runs a day may it spend? *Recommendation:* a local schedule into an existing conversation, with a daily cap on
+   runs. (Idea 6.)
 8. **Phone push.** It stays "later". Should step 7, answering from the phone, go ahead now? *Recommendation:* yes.
    (Idea 7.)
 9. **Diff review.** Does he want to review diffs in Shifu at all? *Recommendation:* not now; ask again after ideas 1–4.
