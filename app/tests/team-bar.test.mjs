@@ -43,6 +43,8 @@ async function start(browser, server, state) {
   await page.goto(server.resolvedUrls.local[0] + "team-bar-fixture");
   await page.evaluate(`(async () => {
     const state = ${JSON.stringify({ layouts: {}, resumeFails: false, ...state })};
+    // Scenes that exercise the sign-off rows start opted in. The startup regression uses an empty profile.
+    if (state.signoffs && !state.freshProfile) localStorage.setItem("shifu.showSignoffs", "1");
     window.__state = state;
     window.__calls = {};
     const copy = (v) => JSON.parse(JSON.stringify(v));
@@ -1417,6 +1419,35 @@ const twoFinished = (overrides = {}) => {
 };
 const leaves = (name) => `(a) => a.name === "${name}" ? { ...a, status: "running", status_since: Math.floor(Date.now() / 1000), wait_id: undefined, ask: null, turn_done: false } : a`;
 
+
+scene("pending sign-offs stay hidden until enabled in Appearance without hiding replies or approvals", async (open) => {
+  const sample = twoFinished({ turn_done: false, status: "needs_approval", wait_kind: "approval", lower: { turn_done: false, wait_kind: "turn_question" } });
+  sample.freshProfile = true;
+  sample.signoffs = [{ task_id: "t-solo", task: "Fix the login bug", at: nowSecs() - 7200, by: "claude-s", checked: "Logged in" }];
+  const page = await open(sample);
+  const rows = page.locator(".signoff-row");
+  const changed = () => page.evaluate(`import("/node_modules/@tauri-apps/api/event.js").then(({ emit }) => emit("signoffs-changed", null))`);
+  await expect.poll(() => listed(page)).toEqual(["Review release PR", "Login bug"]);
+  await page.setViewportSize({ width: 720, height: 480 }); // The smallest desktop window.
+  await page.evaluate(`import("/node_modules/@tauri-apps/api/event.js").then(({ emit }) => emit("menu", "appearance"))`);
+  const toggle = page.getByRole("checkbox", { name: "Show sign-offs in the sidebar" });
+  expect(await toggle.isChecked()).toBe(false);
+  const pop = page.locator(".theme-pop");
+  expect(await pop.evaluate((el) => el.getBoundingClientRect().bottom <= innerHeight)).toBe(true);
+  await pop.locator(".pop-foot button").scrollIntoViewIfNeeded();
+  expect(await pop.locator(".pop-foot button").evaluate((el) => el.getBoundingClientRect().bottom <= innerHeight)).toBe(true);
+  await changed();
+  expect(await page.evaluate("window.__calls.signoffs_awaiting ?? []")).toHaveLength(0);
+  expect(await rows.count()).toBe(0);
+  await toggle.check();
+  await expect.poll(() => rows.count()).toBe(1);
+  await toggle.uncheck();
+  await changed();
+  await expect.poll(() => rows.count()).toBe(0);
+  expect(await page.evaluate("window.__calls.signoffs_awaiting")).toHaveLength(1);
+  expect(await listed(page)).toEqual(["Review release PR", "Login bug"]);
+  await badgeMatches(page);
+});
 
 scene("a row that slides under the pointer gets nothing from a press aimed at the row before it (#457)", async (open) => {
   // The regression hunt's scene: the upper row leaves the list, the lower one slides into its place, and a click at the

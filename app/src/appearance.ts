@@ -3,6 +3,7 @@ import { tr } from "./i18n";
 import { appRelaunch, languageSet } from "./api";
 import { LANGUAGE_CHOICES, chooseLanguage, getLanguage, languageName, onLanguageChange, restartHint, restartPending } from "./language";
 import { reportError } from "./store";
+import type { sidebarSignoffs } from "./sidebarsignoffs";
 import { SIDEBAR_RANGE, SIDEBAR_WIDTH_RANGE, TERMINAL_RANGE, getFontSizes, onFontSizesChange, setFontSizes, type FontSizes } from "./fontsize";
 import { PRESETS, type Theme, getTheme, resetTheme, sameTheme, setTheme } from "./theme";
 
@@ -12,9 +13,9 @@ const FIELDS = (): { key: keyof Theme; name: string }[] => [
   { key: "accent", name: tr("强调色", "Accent") },
 ];
 
-/** Shifu 菜单「外观…」: four presets, the three colors everything else is mixed from, then text sizes. Changes apply
- *  live. Last the language (language.ts), which applies when Shifu restarts; the panel offers the restart. */
-export function showAppearancePopover(anchor: HTMLElement): void {
+/** Shifu 菜单「外观…」: presets, colors, text sizes and sidebar preferences apply live. A language change
+ *  takes effect when Shifu restarts, and the panel offers the restart. */
+export function showAppearancePopover(anchor: HTMLElement, signoffs: ReturnType<typeof sidebarSignoffs>): void {
   const pop = document.createElement("div");
   pop.className = "popup theme-pop";
 
@@ -83,6 +84,14 @@ export function showAppearancePopover(anchor: HTMLElement): void {
   };
   const sizes = [sizeRow(tr("终端", "Terminal"), "terminal", TERMINAL_RANGE, ""), sizeRow(tr("侧栏", "Sidebar"), "sidebar", SIDEBAR_RANGE, "%"), sizeRow(tr("侧栏宽度", "Sidebar Width"), "sidebarWidth", SIDEBAR_WIDTH_RANGE, "px")];
 
+  const signoffRow = document.createElement("label");
+  signoffRow.className = "theme-color";
+  const showSignoffs = document.createElement("input");
+  showSignoffs.type = "checkbox";
+  showSignoffs.checked = signoffs.visible;
+  showSignoffs.addEventListener("change", () => void signoffs.setVisible(showSignoffs.checked));
+  signoffRow.append(tr("在侧栏显示待签收任务", "Show sign-offs in the sidebar"), showSignoffs);
+
   const foot = document.createElement("div");
   foot.className = "pop-foot";
   const reset = document.createElement("button");
@@ -146,6 +155,7 @@ export function showAppearancePopover(anchor: HTMLElement): void {
     ...inputs.map(([, , row]) => row),
     label(tr("字号（终端 ⌘= ⌘- ⌘0，侧栏 ⌥⌘= ⌥⌘- ⌥⌘0）", "Text Size (terminal ⌘= ⌘- ⌘0, sidebar ⌥⌘= ⌥⌘- ⌥⌘0)")),
     ...sizes.map((size) => size.row),
+    signoffRow,
     label(tr("语言", "Language")),
     languages,
     restart,

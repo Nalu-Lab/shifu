@@ -1,0 +1,2 @@
+- 侧栏默认隐藏待签收任务，重启后也不会再列出历史签收。需要时可在「外观」勾选「在侧栏显示待签收任务」。审批和提问照常显示。
+- Pending sign-offs are hidden by default, including after a restart. Turn on “Show sign-offs in the sidebar” in Appearance to see them. Approvals and questions stay visible.
