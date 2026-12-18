@@ -13,8 +13,9 @@ fn has_cjk(text: &str) -> bool {
 
 #[test]
 fn an_english_mac_gets_english_from_the_cli_and_the_session_note() {
-    // Short: the note names files in it, and its length is checked below.
-    let home = common::test_dir::root().join("en");
+    // Short (no longer than the `shifu-english-<pid>` it replaces): the note names files in it, and its length is
+    // checked below.
+    let home = common::test_dir::root().join("e");
     let _ = fs::remove_dir_all(&home);
     fs::create_dir_all(home.join("agents")).unwrap();
     fs::write(home.join("settings.json"), r#"{"agent_permissions":"bypass"}"#).unwrap();

@@ -381,7 +381,7 @@ fn a_master_sign_off_from_a_shifu_pane_is_refused_whichever_home_the_caller_name
             && (said.contains("Use your own terminal for a master sign-off") || said.contains("请从自己的终端进行师傅签字"))
     };
     // Short: a tmux socket goes in it, and a socket path has a length limit.
-    let user = common::test_dir::root().join("sign-master");
+    let user = common::test_dir::root().join("sg");
     let workbench = user.join(".shifu");
     let app = workbench.join("app");
     let elsewhere = user.join("elsewhere");
