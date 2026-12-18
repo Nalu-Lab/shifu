@@ -229,11 +229,13 @@ fn a_tmux_server_that_did_not_stop_keeps_its_socket() {
 
 /// Run as a child of `a_tmux_server_guard_acts_only_in_its_own_folder` only: with whatever `TMUX_TMPDIR` its parent
 /// gives it, as one inherited from whoever runs the tests, it guards and starts a server of the name its parent gives
-/// it, which must be in the guard's own folder, and ends it.
+/// it, which must be in the guard's own folder, made in the folder its parent expects, and ends it.
 #[test]
 fn child_guards_a_server_of_its_own() {
     let Some(name) = std::env::var_os(GUARD_CHILD) else { return };
     let server = TmuxServer::new(shifu::tmux::find_tmux_bin(), name.to_string_lossy());
+    let expected = std::env::var_os(GUARD_BASE).map(PathBuf::from);
+    assert_eq!(server.tmpdir().parent(), expected.as_deref(), "the guard's folder was made somewhere else");
     let home = TestDir::new("guarded-server");
     let pane = start_server(&server, &home).expect("the server did not start");
     let socket = String::from_utf8_lossy(&server.tmux().args(["display-message", "-p", "#{socket_path}"]).output().unwrap().stdout).trim().to_string();
@@ -245,15 +247,18 @@ fn child_guards_a_server_of_its_own() {
 }
 
 const GUARD_CHILD: &str = "SHIFU_TEST_DIRS_GUARD_CHILD";
+const GUARD_BASE: &str = "SHIFU_TEST_DIRS_GUARD_BASE";
 
 /// A guard acts only on the server in its own folder (reviews of #478): never on a server of the same name elsewhere
 /// (here a disposable server of this test's own, in another guard's folder, stands in for someone else's), whether
-/// the guard is made in this process or in a child whose inherited `TMUX_TMPDIR` names that server's folder, or a
-/// folder that is missing (with which tmux would fall back to `/tmp`). That server, its session and the process in
-/// its pane are left as they were.
+/// the guard is made in this process or in a child whose inherited `TMUX_TMPDIR` names that server's folder, a plain
+/// folder in it, a folder that is missing (with which tmux would fall back to `/tmp`), or one whose path is too long
+/// for a socket. That server, its session and the process in its pane are left as they were. The guard's new folder
+/// is made in the inherited folder when it can be (as under `isolated-test.sh`, whose clean-up then reaches it); in
+/// the folder a guard's folder is in; and otherwise in `/tmp`.
 #[test]
 fn a_tmux_server_guard_acts_only_in_its_own_folder() {
-    let name = format!("shifu-test-dirs-same-{}", std::process::id());
+    let name = format!("shifu-td-same-{}", std::process::id());
     let bystander = TmuxServer::new(shifu::tmux::find_tmux_bin(), name.clone());
     let home = TestDir::new("same-name");
     let Some(pane) = start_server(&bystander, &home) else {
@@ -272,12 +277,26 @@ fn a_tmux_server_guard_acts_only_in_its_own_folder() {
     assert!(other.tmpdir() != bystander.tmpdir() && other.socket_path().starts_with(other.tmpdir()));
     drop(other);
     untouched("a guard of the same name");
-    for inherited in [bystander.tmpdir().to_path_buf(), home.join("missing")] {
+    let tmp = Path::new("/tmp").canonicalize().unwrap();
+    // A plain folder of this test's own, short enough for a socket below it.
+    let plain = bystander.tmpdir().join("b");
+    fs::create_dir(&plain).unwrap();
+    // Too long for a socket below it, whatever the temporary folder.
+    let long = home.join("l".repeat(110));
+    fs::create_dir(&long).unwrap();
+    let cases = [
+        (bystander.tmpdir().to_path_buf(), bystander.tmpdir().parent().unwrap().to_path_buf()),
+        (plain.clone(), plain.clone()),
+        (home.join("missing"), tmp.clone()),
+        (long, tmp),
+    ];
+    for (inherited, base) in cases {
         let mut child = Command::new(std::env::current_exe().unwrap());
         let out = common::clean_env(&mut child, &home)
             .args(["--exact", "child_guards_a_server_of_its_own", "--nocapture"])
             .env("TMUX_TMPDIR", &inherited)
             .env(GUARD_CHILD, &name)
+            .env(GUARD_BASE, &base)
             .output()
             .unwrap();
         let report = format!("{}\n{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));

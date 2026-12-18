@@ -250,6 +250,88 @@ mkdir -p "$odd"
     assert!(stopped, "the server on the odd path in the private folder was left running");
 }
 
+const KILLED_CHILD: &str = "DEV_SCRIPTS_KILLED_CHILD";
+
+/// Run by `a_server_a_killed_test_left_is_stopped_by_the_wrapper` only, under the wrapper: it guards and starts a tmux
+/// server as a test does, prints the server's and its pane's ids and the guard's folder, then is killed before its
+/// guard can run. Only in the wrapper's own tmux folder, which the wrapper clears on its way out: run any other way,
+/// it refuses before it starts anything, as it would leave a server running.
+#[test]
+fn child_leaves_a_guarded_server_and_is_killed() {
+    if std::env::var_os(KILLED_CHILD).is_none() {
+        return;
+    }
+    let tmp = Path::new("/tmp").canonicalize().unwrap();
+    let wrapper_folder = std::env::var_os("TMUX_TMPDIR").and_then(|d| Path::new(&d).canonicalize().ok());
+    let is_wrappers = wrapper_folder
+        .as_deref()
+        .is_some_and(|d| d.parent() == Some(tmp.as_path()) && d.file_name().is_some_and(|n| n.to_string_lossy().starts_with("shifu-tmux.")));
+    assert!(is_wrappers, "refusing to run: only isolated-test.sh's own tmux folder may be left with a server");
+    let server = common::test_dir::TmuxServer::new(shifu::tmux::find_tmux_bin(), format!("killed-{}", std::process::id()));
+    let out = server.tmux().args(["-f", "/dev/null", "new-session", "-d", "-P", "-F", "#{pane_pid}", "-s", "keep", "sleep 600"]).output().unwrap();
+    let pane = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    let pid = String::from_utf8_lossy(&server.tmux().args(["display-message", "-p", "#{pid}"]).output().unwrap().stdout).trim().to_string();
+    println!("{pid} {pane} {}", server.tmpdir().display());
+    // SAFETY: ends this process, as a test run killed outright ends; its guard never runs.
+    unsafe { libc::kill(std::process::id() as i32, libc::SIGKILL) };
+}
+
+/// A test process killed outright runs none of its guards, so a tmux server it started runs on. Its guard made the
+/// server's folder in the wrapper's private tmux folder (`TmuxServer::new`), and the wrapper stops every server whose
+/// socket is in that folder, at any depth, as it exits: the server and its pane end, and the guard's folder is gone.
+#[test]
+fn a_server_a_killed_test_left_is_stopped_by_the_wrapper() {
+    let tmux = shifu::tmux::find_tmux_bin();
+    if !tmux_runs(&tmux) {
+        eprintln!("tmux is not available; skipping");
+        return;
+    }
+    // The child's temporary files go in the wrapper's own folder, which the wrapper removes.
+    let script = r#""$1" --exact child_leaves_a_guarded_server_and_is_killed --nocapture --test-threads 1 > "$HOME/out" 2>&1
+(cd "$TMUX_TMPDIR" && pwd -P)
+grep -oE '[0-9]+ [0-9]+ /[^ ]+$' "$HOME/out" || cat "$HOME/out" >&2"#;
+    let out = wrapper()
+        .env("PATH", wrapper_path(&tmux))
+        .env(KILLED_CHILD, "1")
+        .args(["sh", "-c", script, "sh"])
+        .arg(std::env::current_exe().unwrap())
+        .output()
+        .expect("run the wrapper");
+    let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
+    let report = format!("{stdout}\n{}", String::from_utf8_lossy(&out.stderr));
+    let mut lines = stdout.lines();
+    // By its real path, as the guard names its own folder.
+    let wrapper_folder = lines.next().map(|l| std::path::PathBuf::from(l.trim()));
+    let left: Vec<&str> = lines.next().map(|l| l.splitn(3, ' ').collect()).unwrap_or_default();
+    assert_eq!(left.len(), 3, "the child did not start its server: {report}");
+    let pids: Vec<i32> = left[..2].iter().map(|p| p.parse().expect("a pid")).collect();
+    let folder = Path::new(left[2]);
+    // Every process left running is ended here before the test fails, and a folder left behind is removed: they are
+    // the child's, started through the wrapper a moment ago.
+    let running: Vec<i32> = pids
+        .iter()
+        .copied()
+        .filter(|&pid| {
+            // SAFETY: signal 0 only checks that the process exists.
+            let alive = || unsafe { libc::kill(pid, 0) == 0 };
+            let ended = (0..100).any(|_| !alive() || { std::thread::sleep(std::time::Duration::from_millis(20)); false });
+            if !ended {
+                // SAFETY: a process the child started, through the wrapper, a moment ago.
+                unsafe { libc::kill(pid, libc::SIGKILL) };
+            }
+            !ended
+        })
+        .collect();
+    let folder_left = folder.exists();
+    if folder_left && folder.file_name().is_some_and(|n| n.to_string_lossy().starts_with("shifu-t.")) {
+        let _ = common::test_dir::remove_tree(folder);
+    }
+    assert!(running.is_empty(), "the killed test's server or pane ran on: {running:?}: {report}");
+    assert!(!folder_left, "the guard's folder {} was left behind: {report}", folder.display());
+    let wrapper_folder = wrapper_folder.expect("the wrapper's folder");
+    assert_eq!(folder.parent(), Some(wrapper_folder.as_path()), "the guard's folder was not made in the wrapper's: {report}");
+}
+
 fn tmux_runs(tmux: &Path) -> bool {
     Command::new(tmux).arg("-V").output().is_ok_and(|o| o.status.success())
 }

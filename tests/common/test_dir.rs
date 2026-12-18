@@ -246,8 +246,9 @@ impl AsRef<OsStr> for TestDir {
 /// The folder is made by [`TmuxServer::new`], new and empty (`mkdtemp`, mode 700). The test gives it as `TMUX_TMPDIR`
 /// to every tmux command for this server and to every process it hands the server to ([`TmuxServer::env`]): tmux
 /// puts the socket of `-L <name>` in `$TMUX_TMPDIR/tmux-<uid>/`, so the code under test, which names the server by
-/// `-L <name>`, finds it there. Nothing the guard does is resolved from an inherited `TMUX_TMPDIR`, or from
-/// `/tmp/tmux-<uid>`: it acts only on the server whose socket is in its own folder, and removes nothing outside it.
+/// `-L <name>`, finds it there. The guard acts only on the server whose socket is in its own folder, and removes
+/// nothing outside it: no socket, lock or server is resolved from an inherited `TMUX_TMPDIR`, or in
+/// `/tmp/tmux-<uid>`. An inherited `TMUX_TMPDIR` is only where the new folder is made ([`TmuxServer::new`]).
 ///
 /// Stopping the server only sends its panes' processes SIGHUP, which one that ignores it (as an agent busy shutting
 /// down may) outlives, with what it started (#477). So each pane's process group is sent SIGKILL first: the process
@@ -266,10 +267,18 @@ pub struct TmuxServer {
 }
 
 impl TmuxServer {
-    /// The guard of the server the test is about to start with `tmux -L <name>`, in a new folder of its own, in
-    /// `/tmp` so that the socket's path stays well within the about 104 bytes macOS allows.
+    /// The guard of the server the test is about to start with `tmux -L <name>`, in a new folder of its own.
+    ///
+    /// The folder is made in the inherited `TMUX_TMPDIR` when that is an existing folder of this user's and the
+    /// socket's path stays within what tmux can use ([`SOCKET_PATH_MAX`]), else in `/tmp`. Under
+    /// `scripts/dev/isolated-test.sh`, that is the wrapper's private tmux folder, which it removes on its way out,
+    /// first stopping every server whose socket is in it at any depth: so a test process killed before its guards ran
+    /// leaves no server running behind the wrapper. An inherited `TMUX_TMPDIR` that is itself a guard's folder (a
+    /// child test process handed its parent's server) counts as the folder it is in, so that the new folder is not
+    /// inside one that another guard removes. Nothing in the base is used or removed but the new folder.
     pub fn new(tmux: impl Into<PathBuf>, name: impl Into<String>) -> TmuxServer {
-        TmuxServer { tmux: tmux.into(), name: name.into(), dir: private_dir(), owns_dir: true }
+        let name = name.into();
+        TmuxServer { tmux: tmux.into(), dir: private_dir(&name), name, owns_dir: true }
     }
 
     /// The guard, in a child test process, of the server its parent's guard made `dir` for and handed it in
@@ -307,26 +316,59 @@ impl TmuxServer {
     }
 }
 
-/// A new, empty folder of this process's own in `/tmp` (`mkdtemp`, mode 700), named by its real path (`/tmp` is a
-/// link on macOS), as tmux resolves `TMUX_TMPDIR`.
-fn private_dir() -> PathBuf {
-    use std::os::unix::ffi::OsStringExt;
-    let mut template = b"/tmp/shifu-t.XXXXXX\0".to_vec();
+/// The longest socket path tmux can use: a socket's address holds 104 bytes on macOS (108 on Linux), the last a NUL.
+pub const SOCKET_PATH_MAX: usize = 103;
+
+/// The name of every folder a [`TmuxServer`] guard makes: this, then six characters `mkdtemp` picks.
+const FOLDER_PREFIX: &str = "shifu-t.";
+
+/// A new, empty folder of this process's own for the server `name` (`mkdtemp`, mode 700), named by its real path, as
+/// tmux resolves `TMUX_TMPDIR`: see [`TmuxServer::new`] for where.
+fn private_dir(name: &str) -> PathBuf {
+    // SAFETY: getuid cannot fail.
+    let below = format!("/{FOLDER_PREFIX}XXXXXX/tmux-{}/{name}", unsafe { libc::getuid() }).len();
+    let tmp = Path::new("/tmp").canonicalize().unwrap_or_else(|_| PathBuf::from("/tmp"));
+    inherited_base()
+        .filter(|base| base.as_os_str().len() + below <= SOCKET_PATH_MAX)
+        .and_then(|base| make_dir_in(&base))
+        .or_else(|| make_dir_in(&tmp))
+        .unwrap_or_else(|| panic!("could not make a folder for a tmux server in /tmp: {}", std::io::Error::last_os_error()))
+}
+
+/// The inherited `TMUX_TMPDIR`, by its real path, if it is an existing folder of this user's; for a guard's folder,
+/// the folder it is in.
+fn inherited_base() -> Option<PathBuf> {
+    let dir = PathBuf::from(std::env::var_os("TMUX_TMPDIR").filter(|d| !d.is_empty())?).canonicalize().ok()?;
+    let dir = match dir.file_name().and_then(OsStr::to_str) {
+        Some(name) if name.starts_with(FOLDER_PREFIX) => dir.parent()?.to_path_buf(),
+        _ => dir,
+    };
+    // SAFETY: getuid cannot fail.
+    std::fs::metadata(&dir).is_ok_and(|m| m.is_dir() && m.uid() == unsafe { libc::getuid() }).then_some(dir)
+}
+
+/// `mkdtemp` in `base`.
+fn make_dir_in(base: &Path) -> Option<PathBuf> {
+    use std::os::unix::ffi::{OsStrExt, OsStringExt};
+    let mut template = base.join(format!("{FOLDER_PREFIX}XXXXXX")).as_os_str().as_bytes().to_vec();
+    template.push(0);
     // SAFETY: a NUL-terminated template, which mkdtemp fills in place.
     let made = unsafe { libc::mkdtemp(template.as_mut_ptr().cast()) };
-    assert!(!made.is_null(), "could not make a folder for a tmux server in /tmp: {}", std::io::Error::last_os_error());
+    if made.is_null() {
+        return None;
+    }
     template.pop();
     let dir = PathBuf::from(std::ffi::OsString::from_vec(template));
-    dir.canonicalize().unwrap_or(dir)
+    Some(dir.canonicalize().unwrap_or(dir))
 }
 
 /// The folder named by `TMUX_TMPDIR`, once it is shown to be one a [`TmuxServer`] guard made: a real folder (not a
-/// link) named `shifu-t.*` in `/tmp`, this user's, that no one else can open. A child test process checks this before
-/// it uses the server its parent's guard handed it there ([`TmuxServer::handed`]).
+/// link), by its real path, named `shifu-t.*`, this user's, that no one else can open. A child test process checks
+/// this before it uses the server its parent's guard handed it there ([`TmuxServer::handed`]).
 pub fn handed_folder() -> Result<PathBuf, String> {
     let dir = PathBuf::from(std::env::var_os("TMUX_TMPDIR").filter(|d| !d.is_empty()).ok_or("TMUX_TMPDIR is not set")?);
-    let tmp = Path::new("/tmp").canonicalize().map_err(|e| format!("/tmp: {e}"))?;
-    let named = dir.parent() == Some(tmp.as_path()) && dir.file_name().and_then(OsStr::to_str).is_some_and(|n| n.starts_with("shifu-t."));
+    let real = dir.canonicalize().is_ok_and(|real| real == dir);
+    let named = real && dir.file_name().and_then(OsStr::to_str).is_some_and(|n| n.starts_with(FOLDER_PREFIX));
     // SAFETY: getuid cannot fail.
     let own = std::fs::symlink_metadata(&dir).is_ok_and(|m| m.file_type().is_dir() && m.uid() == unsafe { libc::getuid() } && m.mode() & 0o777 == 0o700);
     if named && own {
