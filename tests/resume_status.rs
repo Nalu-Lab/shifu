@@ -402,12 +402,17 @@ fn identity_fixture(scenario: &str) {
 fn restored_sessions_and_activity_without_startup_callbacks() {
     // Re-exec with isolated environment instead of changing the test runner's environment.
     if let Ok(scenario) = std::env::var("SHIFU_TEST_RESTORE") {
+        // Only in the home its parent issued it: refused, before anything is written, otherwise (a run by hand, say,
+        // where `SHIFU_HOME` names the running Shifu's home).
+        // SAFETY: getppid cannot fail.
+        common::test_dir::issued(unsafe { libc::getppid() }).unwrap_or_else(|why| panic!("refusing to run: {why}"));
         if scenario.starts_with("server-") { lost_server_fixture(&scenario) }
         else if ["race-", "native-", "fresh-forgets", "retry-", "idfail-", "pi-", "late-", "legacy-turn"].iter().any(|p| scenario.starts_with(p)) { identity_fixture(&scenario) }
         else { fixture(&scenario) }
         return;
     }
-    let root = common::test_dir::root().join(format!("shifu-restore-status-{}", std::process::id()));
+    let pid = std::process::id();
+    let root = common::test_dir::root().join(format!("shifu-restore-status-{pid}"));
     fs::create_dir_all(&root).unwrap();
     let tmux = root.join("tmux");
     common::write_script(&tmux, r#"#!/bin/sh
@@ -446,6 +451,9 @@ case " $* " in
     ;;
 esac
 "#);
+    // The children's tmux is the script above, so no server starts. The guard's folder is their `TMUX_TMPDIR`, where
+    // Shifu keeps its start lock, under the name they use; each child is issued a home of its own for it.
+    let server = common::test_dir::TmuxServer::new(shifu::tmux::find_tmux_bin(), "isolated-test");
     for scenario in ["new", "dead", "prompt-new", "prompt-dead", "fresh", "claude", "fail-new", "fail-dead", "active", "server-gone", "server-gone-launch-fails",
         "race-new", "race-fail-new", "race-workbench-dead", "native-resume-new", "fresh-forgets-new",
         "retry-resume-new", "retry-old-new", "idfail-fresh-new", "idfail-retry-new", "idfail-workbench-dead", "idfail-hook-new",
@@ -453,14 +461,41 @@ esac
         "late-prompt-new", "late-prompt-workbench-dead", "late-end-new", "late-end-workbench-dead",
         "late-newid-new", "late-newid-workbench-dead", "late-resume-new", "late-resume-workbench-dead",
         "legacy-turn-new", "legacy-turn-workbench-dead", "asleep-tell", "asleep-tell-fail"] {
-        let out = Command::new(std::env::current_exe().unwrap())
+        let home = common::test_dir::issue(&format!("shifu-restore-status-{pid}-{scenario}"), &server).unwrap();
+        let mut child = Command::new(std::env::current_exe().unwrap());
+        // The guard's folder, `TMUX_TMPDIR`, with the variables of an enclosing tmux gone.
+        let out = server.env(&mut child)
             .args(["--exact", "restored_sessions_and_activity_without_startup_callbacks", "--nocapture"])
             .env("SHIFU_TEST_RESTORE", scenario).env("SHIFU_TEST_CLI", env!("CARGO_BIN_EXE_shifu"))
-            .env("SHIFU_HOME", root.join(scenario)).env("SHIFU_SOCKET", "isolated-test")
+            .env("SHIFU_HOME", home.path()).env("SHIFU_SOCKET", server.name())
             .env("SHIFU_TMUX", &tmux).env("SHIFU_ID", NAME)
-            .env_remove("TMUX").env_remove("TMUX_PANE")
             .output().unwrap();
         assert!(out.status.success(), "{scenario}: {}\n{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
     }
     fs::remove_dir_all(root).unwrap();
+}
+
+/// The child run by hand, not by its parent (#484): its environment could name the running Shifu's home, as a Shifu
+/// terminal's does. It refuses before it writes anything there: here a home of the test's own, named by its real path,
+/// with a file in it, both left as they were.
+#[test]
+fn the_child_run_by_hand_writes_nothing() {
+    let dir = common::test_dir::TestDir::new("restore-by-hand");
+    let user = dir.join("user");
+    fs::create_dir(&user).unwrap();
+    fs::create_dir(dir.join("home")).unwrap();
+    let home = dir.join("home").canonicalize().unwrap();
+    fs::write(home.join("sentinel"), "not the test's").unwrap();
+    let before = common::child::entries(&home);
+    let mut run = Command::new(std::env::current_exe().unwrap());
+    let out = common::clean_env(&mut run, &user)
+        .args(["--exact", "restored_sessions_and_activity_without_startup_callbacks", "--nocapture"])
+        .env("SHIFU_TEST_RESTORE", "new").env("SHIFU_TEST_CLI", env!("CARGO_BIN_EXE_shifu"))
+        .env("SHIFU_HOME", &home).env("SHIFU_SOCKET", "isolated-test").env("TMUX_TMPDIR", dir.path())
+        .env("SHIFU_TMUX", "/does/not/exist").env("SHIFU_ID", NAME)
+        .output().unwrap();
+    let report = common::child::report(&out);
+    assert_eq!(fs::read_to_string(home.join("sentinel")).unwrap(), "not the test's", "{report}");
+    assert_eq!(common::child::entries(&home), before, "it wrote in the home: {report}");
+    assert!(!out.status.success() && report.contains("refusing"), "{report}");
 }

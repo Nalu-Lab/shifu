@@ -767,13 +767,51 @@ mod tests {
         std::fs::remove_dir_all(cfg.home).unwrap();
     }
 
+    /// For a test that runs itself again in a child process: a tmux server guard, whose folder is the child's
+    /// `TMUX_TMPDIR`, and a new home issued to the child for it (`test_dir::issue`), with the folder `fixture` makes.
+    /// Both are removed when dropped, the guard first. The child writes nothing until it has checked them
+    /// (`child_home`).
+    fn issue_home(label: &str) -> (crate::test_dir::TestDir, crate::test_dir::TmuxServer) {
+        let name = format!("shifu-goals-{label}-{}", std::process::id());
+        let server = crate::test_dir::TmuxServer::new(shifu::tmux::find_tmux_bin(), name.clone());
+        let home = crate::test_dir::issue(&name, &server).unwrap();
+        ensure_dir(&home).unwrap();
+        (home, server)
+    }
+
+    /// `test` (its name as the test binary lists it) run again in a child process, in a home issued for it
+    /// (`issue_home`), with `env` added. Here, once it has passed.
+    fn run_child(test: &str, child: &str, home: &Path, server: &crate::test_dir::TmuxServer, env: &[(&str, &std::ffi::OsStr)]) {
+        let mut command = std::process::Command::new(std::env::current_exe().unwrap());
+        // The server's own folder, `TMUX_TMPDIR`, with the variables of an enclosing tmux gone.
+        let result = server
+            .env(&mut command)
+            .args(["--exact", test, "--nocapture"])
+            .env(child, "1")
+            .env("SHIFU_HOME", home)
+            .env("SHIFU_SOCKET", server.name())
+            .envs(env.iter().copied())
+            .output()
+            .unwrap();
+        assert!(result.status.success(), "{}\n{}", String::from_utf8_lossy(&result.stdout), String::from_utf8_lossy(&result.stderr));
+    }
+
+    /// In the child of `run_child`, before it writes anything: its server's name and its home, once it is shown that
+    /// its parent issued it them (`test_dir::issued`). A child run any other way (by hand, say, where `SHIFU_HOME`
+    /// names the running Shifu's home) is refused.
+    fn child_home() -> (String, PathBuf) {
+        // SAFETY: getppid has no preconditions.
+        crate::test_dir::issued(unsafe { libc::getppid() }).unwrap_or_else(|why| panic!("refusing to run: {why}"))
+    }
+
     #[test]
     fn welcome_first_prompt_submits_even_when_codex_folds_the_paste() {
         const CHILD: &str = "SHIFU_GOAL_WELCOME_TEST";
+        const TEST: &str = "taskgoals::tests::welcome_first_prompt_submits_even_when_codex_folds_the_paste";
         if std::env::var_os(CHILD).is_none() {
             // Isolate SHIFU_HOME/TMUX from the rest of this multithreaded test binary.
-            let (cfg, _) = fixture("welcome");
-            let fake = cfg.home.join("tmux");
+            let (home, server) = issue_home("welcome");
+            let fake = home.join("tmux");
             std::fs::write(&fake, r##"#!/usr/bin/env python3
 import os, pathlib, sys
 p=pathlib.Path(os.environ['SHIFU_HOME']); a=sys.argv[5:]
@@ -787,15 +825,11 @@ elif a[0]=='send-keys':
 "##).unwrap();
             use std::os::unix::fs::PermissionsExt;
             std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
-            let result = std::process::Command::new(std::env::current_exe().unwrap())
-                .args(["--exact", "taskgoals::tests::welcome_first_prompt_submits_even_when_codex_folds_the_paste", "--nocapture"])
-                .env(CHILD, "1").env("SHIFU_HOME", &cfg.home).env("SHIFU_TMUX", &fake)
-                .env("SHIFU_SOCKET", "goals-fixture").output().unwrap();
-            assert!(result.status.success(), "{}\n{}", String::from_utf8_lossy(&result.stdout), String::from_utf8_lossy(&result.stderr));
-            std::fs::remove_dir_all(cfg.home).unwrap();
+            run_child(TEST, CHILD, &home, &server, &[("SHIFU_TMUX", fake.as_os_str())]);
             return;
         }
-        let cfg = Config { home: shifu::agent::shifu_home(), socket: "goals-fixture".into(), shifu_bin: "shifu".into(), user_statusline: None };
+        let (socket, home) = child_home();
+        let cfg = Config { home, socket, shifu_bin: "shifu".into(), user_statusline: None };
         let agent = test_agent();
         shifu::agent::save(&agent).unwrap();
         let welcome = ">_ OpenAI Codex (v1)\nTo get started, describe a task\n› Ask Codex to do anything\n? for shortcuts";
@@ -822,16 +856,15 @@ elif a[0]=='send-keys':
     #[test]
     fn concurrent_goal_changes_keep_rows_and_known_members_without_blocking_input() {
         const CHILD: &str = "SHIFU_GOAL_CONCURRENCY_TEST";
+        const TEST: &str = "taskgoals::tests::concurrent_goal_changes_keep_rows_and_known_members_without_blocking_input";
         if std::env::var_os(CHILD).is_none() {
-            let (cfg, _) = fixture("concurrency-env");
-            let result = std::process::Command::new(std::env::current_exe().unwrap())
-                .args(["--exact", "taskgoals::tests::concurrent_goal_changes_keep_rows_and_known_members_without_blocking_input", "--nocapture"])
-                .env(CHILD, "1").env("SHIFU_HOME", &cfg.home).env("CODEX_HOME", cfg.home.join("codex"))
-                .output().unwrap();
-            assert!(result.status.success(), "{}\n{}", String::from_utf8_lossy(&result.stdout), String::from_utf8_lossy(&result.stderr));
-            std::fs::remove_dir_all(cfg.home).unwrap();
+            let (home, server) = issue_home("concurrency-env");
+            run_child(TEST, CHILD, &home, &server, &[("CODEX_HOME", home.join("codex").as_os_str())]);
             return;
         }
+        // Its own goals go in a folder of its own (`fixture`), but what it calls may use `SHIFU_HOME`: only the home
+        // its parent issued it will do.
+        child_home();
         use std::sync::{Barrier, mpsc};
         use std::time::Duration;
         let (cfg, file) = fixture("parallel");
@@ -898,4 +931,44 @@ elif a[0]=='send-keys':
         std::fs::remove_dir_all(cfg.home).unwrap();
     }
 
+    /// The two child tests run by hand, not by their parent (#484): their environment could name the running Shifu's
+    /// home, as a Shifu terminal's does. Each refuses before it writes anything there: here a home of the test's own,
+    /// named by its real path, with a file in it, both left as they were.
+    #[test]
+    fn the_child_tests_run_by_hand_write_nothing() {
+        if std::env::var_os("SHIFU_GOAL_WELCOME_TEST").is_some() || std::env::var_os("SHIFU_GOAL_CONCURRENCY_TEST").is_some() {
+            return;
+        }
+        let dir = crate::test_dir::TestDir::new("goals-by-hand");
+        std::fs::create_dir(dir.join("home")).unwrap();
+        let home = dir.join("home").canonicalize().unwrap();
+        std::fs::write(home.join("sentinel"), "not the test's").unwrap();
+        let listed = || {
+            let mut names: Vec<_> = std::fs::read_dir(&home).unwrap().map(|e| e.unwrap().file_name()).collect();
+            names.sort();
+            names
+        };
+        let before = listed();
+        for (test, child) in [
+            ("welcome_first_prompt_submits_even_when_codex_folds_the_paste", "SHIFU_GOAL_WELCOME_TEST"),
+            ("concurrent_goal_changes_keep_rows_and_known_members_without_blocking_input", "SHIFU_GOAL_CONCURRENCY_TEST"),
+        ] {
+            let out = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", &format!("taskgoals::tests::{test}"), "--nocapture"])
+                .env(child, "1")
+                .env("SHIFU_HOME", &home)
+                .env("SHIFU_SOCKET", "goals-fixture")
+                .env("TMUX_TMPDIR", dir.path())
+                .env("SHIFU_TMUX", "/does/not/exist")
+                .env("CODEX_HOME", home.join("codex"))
+                .env_remove("TMUX")
+                .env_remove("TMUX_PANE")
+                .output()
+                .unwrap();
+            let report = format!("{}\n{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+            assert_eq!(std::fs::read_to_string(home.join("sentinel")).unwrap(), "not the test's", "{test}: {report}");
+            assert_eq!(listed(), before, "{test} wrote in the home: {report}");
+            assert!(!out.status.success() && report.contains("refusing"), "{test} ran: {report}");
+        }
+    }
 }
