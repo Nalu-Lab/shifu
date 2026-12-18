@@ -443,7 +443,7 @@ scene("while a press waits, a read of the transcript starts every 50 ms, however
   expect(await page.evaluate(() => window.lookup.asked) - before).toBeGreaterThanOrEqual(4);
 });
 
-scene("a click on the title is never looked up in another conversation that took the pane meanwhile", { bytes: BEFORE_TRANSCRIPT, labels: [], delay: 20, status: "running" }, async ({ page, locate, arrive, click, view, reports }) => {
+scene("a click on the title is never looked up in another conversation that took the pane meanwhile, nor handed to it", { bytes: BEFORE_TRANSCRIPT, labels: [], delay: 20, status: "running" }, async ({ page, locate, arrive, click, view, reports }) => {
   const at = await locate(TITLE);
   await arrive(at.column + 4, at.row);
   await click();
@@ -452,7 +452,7 @@ scene("a click on the title is never looked up in another conversation that took
   await page.waitForTimeout(600);
   expect(await view.count()).toBe(0);
   expect(await page.evaluate(() => window.menus)).toBe(0);
-  expect(await reports()).toHaveLength(2);
+  expect(await reports()).toEqual([]);
 });
 
 scene("a drag that starts with the second press of a double click on underlined text that is no file link reaches Codex with its motion", { bytes: BEFORE_TRANSCRIPT, labels: [], delay: 20, status: "running" }, async ({ page, locate, arrive, click, reports, drags }) => {
@@ -481,3 +481,60 @@ scene("a press on the title whose window loses focus before the answer is droppe
   expect(await page.evaluate(() => window.menus)).toBe(0);
   expect(await reports()).toEqual([]);
 });
+
+scene("a press on the title moved down within its cell before its release still opens Shifu's menu", { bytes: REPLY1, labels: LABELS1, delay: 150 }, async ({ page, locate, arrive, shown, reports, drags }) => {
+  const at = await locate(TITLE);
+  const [p, below] = await page.evaluate(([c, r]) => [window.cell(c, r), window.cell(c, r + 1)], [at.column + 3, at.row]);
+  // From near the cell's top to near its bottom: further than a cell is wide, not out of the cell.
+  const height = below.y - p.y;
+  expect(height * 0.6).toBeGreaterThan(p.x - (await page.evaluate(([c, r]) => window.cell(c, r), [at.column + 2, at.row])).x);
+  await arrive(at.column + 3, at.row);
+  await page.mouse.move(p.x, p.y - height * 0.3);
+  await page.mouse.down();
+  await page.mouse.move(p.x, p.y + height * 0.3, { steps: 4 });
+  await page.mouse.up();
+  await shown();
+  expect(await reports()).toEqual([]);
+  expect(await drags()).toEqual([]);
+});
+
+scene("a click on a title Codex drew in place of the one clicked during the lookup is a click of its own, and opens Shifu's menu", { bytes: BEFORE_TRANSCRIPT, labels: [], delay: 20, status: "running" }, async ({ page, locate, arrive, click, draw, shown, reports, opened }) => {
+  const at = await locate(TITLE);
+  await arrive(at.column + 4, at.row);
+  await click();
+  await page.waitForTimeout(60);
+  const other = "另一份稿全文";
+  await draw(`\x1b[${at.row + 1};${at.column + 1}H\x1b[4m${other}\x1b[0m\x1b[K`);
+  await page.evaluate((labels) => { window.lookup.labels = labels; }, [{ label: other, target: PATH }]);
+  await click();
+  await shown();
+  expect(await reports()).toEqual([]);
+  expect(await opened()).toEqual([]);
+});
+
+scene("the right button on the terminal while a click on the title waits opens Shifu's terminal menu, and the file menu does not replace it", { bytes: REPLY1, labels: LABELS1, delay: 150 }, async ({ page, locate, arrive, click, view, reports }) => {
+  const at = await locate(TITLE);
+  await arrive(at.column + 4, at.row);
+  await click();
+  await page.mouse.click(...Object.values(await page.evaluate(([c, r]) => window.cell(c, r), [at.column + 4, at.row + 2])), { button: "right" });
+  await page.waitForTimeout(400);
+  expect(await page.getByRole("menu").count()).toBe(1);
+  expect(await view.count()).toBe(0);
+  expect(await page.evaluate(() => window.menus)).toBe(1);
+  expect(await reports()).toEqual([]);
+});
+
+for (const how of ["the window losing focus", "the keyboard going to a field outside the terminal"]) {
+  scene(`a click on the title, then ${how} before the answer: no menu opens later, and nothing goes to Codex`, { bytes: REPLY1, labels: LABELS1, delay: 150 }, async ({ page, locate, arrive, click, view, reports, outsideHasKeyboard }) => {
+    const at = await locate(TITLE);
+    await arrive(at.column + 4, at.row);
+    await click();
+    if (how.startsWith("the window")) await page.evaluate(() => window.dispatchEvent(new Event("blur")));
+    else await page.evaluate(() => document.querySelector("#outside").focus());
+    await page.waitForTimeout(400);
+    expect(await view.count()).toBe(0);
+    expect(await page.evaluate(() => window.menus)).toBe(0);
+    expect(await reports()).toEqual([]);
+    if (!how.startsWith("the window")) expect(await outsideHasKeyboard()).toBe(true);
+  });
+}

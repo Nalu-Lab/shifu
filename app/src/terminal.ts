@@ -48,6 +48,8 @@ const HOLD_LIMIT_MS = 300;
 /** While a press waits and the transcript names no link under it, the transcript is read again this often: Codex
  *  draws a reply 150–450 ms before it writes it there (#410). Each read takes in only what was added. */
 const RELOOK_MS = 50;
+/** What ends a held press as the person moving on (see `holdPress`). */
+const MOVED_ON = ["pointerdown", "contextmenu", "focusin"] as const;
 
 /** A run of underlined cells on one buffer line, 1-based as link ranges are: the text a press on Codex text hit. */
 interface Underlined {
@@ -484,24 +486,30 @@ export class TerminalPanel implements IContentRenderer {
       held.events.push(e);
       if (held.link) this.activateHeld(held);
     };
-    // While a button is down: a release that never arrives (the window lost the mouse meanwhile) ends the hold when
-    // the window loses focus, or the mouse next moves with no button down, and nothing is sent. Moved further than a
-    // cell from the press before the answer, it is a drag, such as a selection, which is no click on a title: the
+    // The window losing focus ends the hold: nothing is sent and no menu opens over where the person went. While a
+    // button is down, so does the mouse moving with no button down (the release went elsewhere). Moved further than
+    // a cell from the press before the answer, it is a drag, such as a selection, which is no click on a title: the
     // program gets the press now, so that it sees the motion that follows (xterm reports a drag only once it has seen
     // the press). A hand's tremor stays a click.
     const lost = (e: Event) => {
+      if (e.type === "blur") return held.end();
       const press = held.events[held.events.length - 1];
       if (press.type !== "mousedown") return;
       const move = e as MouseEvent;
-      if (e.type === "blur" || move.buttons === 0) return held.end();
+      if (move.buttons === 0) return held.end();
       if (held.link || !(move.buttons & 1)) return;
-      const cell = held.screen.getBoundingClientRect().width / this.term.cols;
-      if (Math.hypot(move.clientX - press.clientX, move.clientY - press.clientY) > cell) this.releaseHeld();
+      const box = held.screen.getBoundingClientRect();
+      const across = ((move.clientX - press.clientX) * this.term.cols) / box.width;
+      const down = ((move.clientY - press.clientY) * this.term.rows) / box.height;
+      if (Math.hypot(across, down) > 1) this.releaseHeld();
     };
-    // A press anywhere else in the window before the answer: the person has moved on. Nothing is sent and no menu
-    // opens, least of all over one they opened there.
+    // The person moved on before the answer: a press anywhere else in the window, the right button (Shifu's own
+    // menu), or the keyboard going to a field outside the terminal. Nothing is sent and no menu opens, least of all
+    // over one they opened there. (A panel around the terminal taking the keyboard is not moving on.)
     const elsewhere = (e: Event) => {
-      if (!(e.target instanceof Node && this.element.contains(e.target))) held.end();
+      const target = e.target instanceof Node ? e.target : null;
+      const inside = !!target && (this.element.contains(target) || (e.type === "focusin" && target.contains(this.element)));
+      if (e.type === "contextmenu" || !inside) held.end();
     };
     const timer = window.setTimeout(() => {
       if (this.held === held && !held.link) this.releaseHeld();
@@ -512,7 +520,7 @@ export class TerminalPanel implements IContentRenderer {
         window.clearTimeout(timer);
         document.removeEventListener("mouseup", onUp, true);
         document.removeEventListener("mousemove", lost, true);
-        document.removeEventListener("pointerdown", elsewhere, true);
+        for (const type of MOVED_ON) document.removeEventListener(type, elsewhere, true);
         window.removeEventListener("blur", lost);
         if (this.held === held) this.held = null;
       },
@@ -520,7 +528,7 @@ export class TerminalPanel implements IContentRenderer {
     this.held = held;
     document.addEventListener("mouseup", onUp, true);
     document.addEventListener("mousemove", lost, true);
-    document.addEventListener("pointerdown", elsewhere, true);
+    for (const type of MOVED_ON) document.addEventListener(type, elsewhere, true);
     window.addEventListener("blur", lost);
     this.linkAt(held).then((link) => {
       if (this.held !== held) return;
@@ -536,15 +544,15 @@ export class TerminalPanel implements IContentRenderer {
   /** The link under the held press, in the lines it was made on, asked afresh, and asked again every `RELOOK_MS` for
    *  as long as the press waits: Codex draws a reply before it writes it to the transcript the labels come from
    *  (#410). When the conversation moved on during an answer, `provideLinks` gives none, and it is asked again at
-   *  once; when another conversation took the pane, not at all. */
+   *  once; when another conversation took the pane, the press is dropped: what it was on belongs to the one before. */
   private async linkAt(held: HeldPress): Promise<ILink | undefined> {
     for (let fresh = false; this.held === held; fresh = true) {
       const before = findAgent(this.name);
-      if (before?.session_id !== held.session) return undefined;
+      if (before?.session_id !== held.session) return void held.end();
       const asked = performance.now();
       const link = (await this.provideLinks(held.at.y, fresh, held.rows))?.find((candidate) => inLink(candidate, held.at));
       const now = findAgent(this.name);
-      if (now?.session_id !== held.session) return undefined;
+      if (now?.session_id !== held.session) return void held.end();
       if (link) return link;
       const changed = now?.status_since !== before?.status_since || now?.last_message !== before?.last_message;
       if (!changed) await new Promise((resolve) => window.setTimeout(resolve, RELOOK_MS - (performance.now() - asked)));
@@ -557,7 +565,8 @@ export class TerminalPanel implements IContentRenderer {
   private joinsHeld(e: MouseEvent, screen: HTMLElement): boolean {
     const held = this.held!;
     const at = e.button === 0 && !held.link ? this.cellAt(e, screen) : undefined;
-    if (at?.x === held.at.x && at.y === held.at.y) {
+    // Another click on the same cell joins it (a double click), unless what was clicked there is gone.
+    if (at?.x === held.at.x && at.y === held.at.y && this.titleInPlace(held.title)) {
       held.events.push(e);
       return true;
     }
