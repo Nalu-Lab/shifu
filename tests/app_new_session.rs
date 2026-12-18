@@ -3,9 +3,15 @@
 //! where the app failed with "can't find session". Runs against an isolated `shifu-app-…` server.
 mod common;
 
+use common::child::{self, entries, issue, issued, run_fake_agent};
+use common::test_dir::{TestDir, TmuxServer};
 use shifu::{agent, app_session, tmux::Tmux};
+use std::ffi::OsStr;
 use std::fs;
 use std::process::Command;
+
+/// How this file names the sockets it makes for its child (`common::child::issue`).
+const SOCKET: &str = "shifu-app-test";
 
 fn tmux(socket: &str, args: &[&str]) -> String {
     let out = Command::new(shifu::tmux::find_tmux_bin()).arg("-L").arg(socket).args(args).output().unwrap();
@@ -20,34 +26,39 @@ fn has_session(socket: &str, name: &str) -> bool {
         .success()
 }
 
-/// A pane's process in the test above; does nothing in a normal run.
+/// A pane's process in the test below; does nothing in a normal run. `SHIFU_TEST_SLEEPER` is its label: it writes
+/// `ready-<label>` once it runs, so the pane's process shows this environment (SHIFU_ID), not the one before exec. It
+/// writes it only in the home the test made for its child, which it finds in its environment as the child does
+/// (`common::child::fake_agent_home`), and only as a new file: it refuses, before it writes anything, in any other
+/// home (run by hand, say), or when the file is already there. No variable names a file for it to write.
 #[test]
 fn sleeper() {
-    if std::env::var_os("SHIFU_TEST_SLEEPER").is_some() {
-        // Running now, so the pane's process shows this environment (SHIFU_ID), not the one before exec.
-        if let Some(ready) = std::env::var_os("SHIFU_TEST_SLEEPER_READY") {
-            fs::write(ready, "").unwrap();
-        }
-        std::thread::sleep(std::time::Duration::from_secs(600));
-    }
+    let Some(label) = std::env::var_os("SHIFU_TEST_SLEEPER") else { return };
+    let (home, label) = child::fake_agent_home(SOCKET, "the sleeper", &label);
+    child::write_new(&home.join(format!("ready-{label}")), "");
+    std::thread::sleep(std::time::Duration::from_secs(600));
 }
 
+/// Runs in a child with a home and a tmux socket of its own. The child runs only with the socket and in the home its
+/// parent made for it (`common::child::issued`), and otherwise stops before it does anything: one started by hand in a
+/// Shifu terminal would find the running Shifu's server and home in its environment, and act on them.
 #[test]
 fn app_conversations_get_their_own_session() {
     if std::env::var_os("SHIFU_APP_NEW_TEST_CHILD").is_none() {
-        let dir = common::test_dir::root().join(format!("shifu-app-new-{}", std::process::id()));
+        let (dir, socket) = issue(SOCKET, "app_conversations_get_their_own_session");
         fs::create_dir_all(dir.join("project")).unwrap();
-        let socket = format!("shifu-app-test-{}", std::process::id());
         // Stopped, and its socket removed, when the test ends, passed or not.
-        let _socket_server = common::test_dir::TmuxServer::new(shifu::tmux::find_tmux_bin(), socket.clone());
-        let output = Command::new(std::env::current_exe().unwrap())
+        let _socket_server = TmuxServer::new(shifu::tmux::find_tmux_bin(), socket.clone());
+        // Nothing inherited reaches the child, its tmux server or the panes: only the settings given here.
+        let user = dir.join("user");
+        fs::create_dir(&user).unwrap();
+        let mut child = Command::new(std::env::current_exe().unwrap());
+        let output = common::clean_env(&mut child, &user)
             .args(["--exact", "app_conversations_get_their_own_session", "--nocapture"])
             .env("SHIFU_APP_NEW_TEST_CHILD", "1")
             .env("SHIFU_HOME", &dir)
             .env("SHIFU_SOCKET", &socket)
             .env("SHIFU_APP_SHIFU", env!("CARGO_BIN_EXE_shifu"))
-            .env_remove("TMUX")
-            .env_remove("TMUX_PANE")
             .output()
             .unwrap();
         let _ = Command::new(shifu::tmux::find_tmux_bin()).args(["-L", &socket, "kill-server"]).output();
@@ -56,8 +67,10 @@ fn app_conversations_get_their_own_session() {
         return;
     }
 
-    let home = agent::shifu_home();
-    let socket = std::env::var("SHIFU_SOCKET").unwrap();
+    // SAFETY: getppid cannot fail.
+    let (socket, home) = issued(SOCKET, Some(unsafe { libc::getppid() })).unwrap_or_else(|why| {
+        panic!("refusing to run app_conversations_get_their_own_session: {why}. It runs only as a child its own test starts; run the test without SHIFU_APP_NEW_TEST_CHILD")
+    });
     let project = home.join("project").canonicalize().unwrap();
     let project = project.to_str().unwrap();
     // The workbench's session is already on this server, as it was on the Mac where this went wrong.
@@ -84,9 +97,9 @@ fn app_conversations_get_their_own_session() {
         // The pane runs this test program as a sleeper (`sleeper`): macOS does not show the environment of its own
         // system binaries such as /bin/sleep, while an agent's process (node, codex) shows it like this one.
         let sleeper = format!("'{}' --exact sleeper --nocapture", std::env::current_exe().unwrap().display());
-        let ready = home.join(format!("sleeper-ready-{name}"));
-        let ready_var = format!("SHIFU_TEST_SLEEPER_READY={}", ready.display());
-        let created = tmux(&socket, &["new-window", "-d", "-P", "-F", "#{window_id} #{pane_id}", "-t", "=shifu:", "-n", name, "-e", &id, "-e", "SHIFU_TEST_SLEEPER=1", "-e", &ready_var, &sleeper]);
+        let ready = home.join(format!("ready-{name}"));
+        let label = format!("SHIFU_TEST_SLEEPER={name}");
+        let created = tmux(&socket, &["new-window", "-d", "-P", "-F", "#{window_id} #{pane_id}", "-t", "=shifu:", "-n", name, "-e", &id, "-e", &label, &sleeper]);
         // Until the sleeper runs, the pane's process can still be tmux's fork without SHIFU_ID (seen on Linux).
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
         while !ready.exists() {
@@ -278,7 +291,7 @@ fn app_conversations_get_their_own_session() {
     // 8. The app's server under a name of its own (`SHIFU_APP_SOCKET`): its mark says it is the app's.
     let custom = format!("review-custom-desktop-{}", std::process::id());
     // Stopped, and its socket removed, when the test ends, passed or not.
-    let _custom_server = common::test_dir::TmuxServer::new(shifu::tmux::find_tmux_bin(), custom.clone());
+    let _custom_server = TmuxServer::new(shifu::tmux::find_tmux_bin(), custom.clone());
     tmux(&custom, &["-f", "/dev/null", "new-session", "-d", "-s", "shifu", "-n", "home", "sleep 600"]);
     tmux(&custom, &["set-option", "-g", "@shifu_app", "1"]);
     let out = Command::new(env!("CARGO_BIN_EXE_shifu")).args(["new", "terminal", project]).env("SHIFU_SOCKET", &custom).output().unwrap();
@@ -295,4 +308,76 @@ fn app_conversations_get_their_own_session() {
     assert!(app_session::attachment_target(&tmux_here, &stale).is_err());
     assert!(!has_session(&socket, "stale"));
     assert!(has_session(&socket, &started.name));
+}
+
+/// A child started by hand, not by its parent (reviews of #478): in a Shifu terminal its environment names the running
+/// Shifu's tmux server (`SHIFU_SOCKET`) and could name its home. It refuses to run there and does nothing: the server,
+/// its sessions and the process in its pane are untouched, and nothing is written in the home. Here a disposable
+/// server of this test's own, and a home with a project in it, stand in for those.
+#[test]
+fn a_child_started_by_hand_leaves_the_server_and_home_it_was_given_alone() {
+    let socket = format!("shifu-app-bystander-{}", std::process::id());
+    let bystander = TmuxServer::new(shifu::tmux::find_tmux_bin(), socket.clone());
+    let home = TestDir::new("app-new-by-hand");
+    fs::create_dir(home.join("project")).unwrap();
+    fs::create_dir(home.join("user")).unwrap();
+    let mut start = Command::new(shifu::tmux::find_tmux_bin());
+    let started = common::clean_env(&mut start, &home)
+        .args(["-L", &socket, "-f", "/dev/null", "new-session", "-d", "-P", "-F", "#{pane_pid}", "-s", "keep", "sleep 600"])
+        .output()
+        .unwrap();
+    let pane_pid: i32 = String::from_utf8_lossy(&started.stdout).trim().parse().unwrap();
+    let server_pid: i32 = tmux(&socket, &["display-message", "-p", "#{pid}"]).parse().unwrap();
+    let before = entries(&home);
+    let mut run = Command::new(std::env::current_exe().unwrap());
+    let out = common::clean_env(&mut run, &home.join("user"))
+        .args(["--exact", "app_conversations_get_their_own_session", "--nocapture"])
+        .env("SHIFU_APP_NEW_TEST_CHILD", "1")
+        .env("SHIFU_SOCKET", &socket)
+        .env("SHIFU_HOME", home.path())
+        .env("SHIFU_APP_SHIFU", env!("CARGO_BIN_EXE_shifu"))
+        .output()
+        .unwrap();
+    let report = child::report(&out);
+    let sessions = tmux(&socket, &["list-sessions", "-F", "#{session_name}"]);
+    // SAFETY: signal 0 only checks that the process exists.
+    let alive = |pid: i32| unsafe { libc::kill(pid, 0) == 0 };
+    assert!(alive(server_pid) && alive(pane_pid), "the server or its pane was ended: {report}");
+    assert_eq!(sessions, "keep", "it ran on the server: {report}");
+    assert_eq!(entries(&home), before, "it wrote in the home: {report}");
+    assert!(!out.status.success() && report.contains("refusing"), "{report}");
+    drop(bystander);
+}
+
+/// The sleeper run with a path to someone else's file in its environment (`SHIFU_TEST_SLEEPER_READY`, which it once
+/// wrote to), as anyone may run one test (review of #478): it writes to no path from its environment, and refuses in a
+/// home no test made for a child (here a folder in this process's test folder, with a socket named as this file
+/// names them, but no note from a parent). In a home a test did make, it writes over no file already there.
+#[test]
+fn a_sleeper_writes_to_no_path_from_its_environment_nor_over_a_file() {
+    let dir = TestDir::new("app-new-sentinels");
+    let user = dir.join("user");
+    fs::create_dir(&user).unwrap();
+    let sentinel = dir.join("SHIFU_TEST_SLEEPER_READY");
+    fs::write(&sentinel, "not the test's").unwrap();
+    let before = entries(&dir);
+    let socket = format!("{SOCKET}-{}-{}", std::process::id(), usize::MAX);
+    let env = [("SHIFU_TEST_SLEEPER", OsStr::new("1")), ("SHIFU_TEST_SLEEPER_READY", sentinel.as_os_str()), ("SHIFU_HOME", dir.as_os_str()), ("SHIFU_SOCKET", OsStr::new(&socket))];
+    let (ended, report) = run_fake_agent("sleeper", &user, &env);
+    assert_eq!(fs::read_to_string(&sentinel).unwrap(), "not the test's", "it wrote to the file named: {report}");
+    assert_eq!(entries(&dir), before, "it wrote beside it: {report}");
+    assert!(ended.is_some_and(|s| !s.success()) && report.contains("refusing"), "it ran: {report}");
+
+    let (home, socket) = issue(SOCKET, "sleeper");
+    let home = TestDir::adopt(home);
+    let user = home.join("user");
+    fs::create_dir(&user).unwrap();
+    let taken = home.join("ready-taken");
+    fs::write(&taken, "not the test's").unwrap();
+    let before = entries(&home);
+    let env = [("SHIFU_TEST_SLEEPER", OsStr::new("taken")), ("SHIFU_HOME", home.as_os_str()), ("SHIFU_SOCKET", OsStr::new(&socket))];
+    let (ended, report) = run_fake_agent("sleeper", &user, &env);
+    assert_eq!(fs::read_to_string(&taken).unwrap(), "not the test's", "it wrote over {}: {report}", taken.display());
+    assert_eq!(entries(&home), before, "it wrote beside it: {report}");
+    assert!(ended.is_some_and(|s| !s.success()) && report.contains("refusing"), "it ran: {report}");
 }

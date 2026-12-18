@@ -2,13 +2,13 @@
 //! process starts children, measured the way `shifu status` and the app measure it, then closed and left resumable.
 mod common;
 
+use common::child::{self, entries, issue, issued, report, run_fake_agent, write_new};
 use common::test_dir::{ProcessGroups, TestDir, TmuxServer};
 use shifu::{agent::{self, Agent, Kind}, app_session, memory, status::Status, tmux::Tmux};
 use std::ffi::OsStr;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::{Command, ExitStatus, Output, Stdio};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::process::{Command, Output};
 use std::time::{Duration, Instant};
 
 fn tmux(socket: &str, args: &[&str]) -> String {
@@ -22,18 +22,18 @@ fn tmux(socket: &str, args: &[&str]) -> String {
 ///
 /// `SHIFU_TEST_SLEEPER` is its label, which names the files it writes (`ready-<label>`, and `job-<label>` and so on
 /// for the variables below that start one). It writes them only in the home a test made for its child, which the
-/// pane's process finds in its environment as the child does ([`fake_agent_home`]), and only as new files: it
+/// pane's process finds in its environment as the child does (`common::child::fake_agent_home`), and only as new files: it
 /// refuses, before it starts or writes anything, in any other home (run by hand, say), or when one of them is
 /// already there. No variable names a file for it to write.
 #[test]
 fn sleeper() {
     let Some(label) = std::env::var_os("SHIFU_TEST_SLEEPER") else { return };
-    let (home, label) = fake_agent_home("the sleeper", &label);
+    let (home, label) = child::fake_agent_home(SOCKET, "the sleeper", &label);
     let file = |what: &str| home.join(format!("{what}-{label}"));
     let (ready, job, helper, listening) = (file("ready"), file("job"), file("helper-job"), file("listening"));
     for path in [&ready, &job, &done(&job), &helper, &done(&helper), &listening] {
         if fs::symlink_metadata(path).is_ok() {
-            refuse("the sleeper", format!("{} is already there", path.display()));
+            child::refuse("the sleeper", format!("{} is already there", path.display()));
         }
     }
     if std::env::var_os("SHIFU_TEST_IGNORE_HUP").is_some() {
@@ -86,28 +86,14 @@ fn sleeper() {
 #[test]
 fn listener() {
     let Some(label) = std::env::var_os("SHIFU_TEST_LISTENER") else { return };
-    let (home, label) = fake_agent_home("the listener", &label);
+    let (home, label) = child::fake_agent_home(SOCKET, "the listener", &label);
     let listening = home.join(format!("listening-{label}"));
     if fs::symlink_metadata(&listening).is_ok() {
-        refuse("the listener", format!("{} is already there", listening.display()));
+        child::refuse("the listener", format!("{} is already there", listening.display()));
     }
     let _port = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     write_new(&listening, "");
     std::thread::sleep(Duration::from_secs(600));
-}
-
-/// The home of a fake agent (the [`sleeper`] or the [`listener`]) and its label, once both are as they must be: the
-/// home is one a test made for its child ([`issued`]; a pane's process finds the child's settings in its environment,
-/// passed on by the child's tmux server), and the label a plain name. Refuses otherwise.
-fn fake_agent_home(who: &str, label: &OsStr) -> (PathBuf, String) {
-    let plain = |l: &&str| !l.is_empty() && l.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-');
-    let Some(label) = label.to_str().filter(plain).map(str::to_owned) else { refuse(who, format!("its label {label:?} is not a plain name")) };
-    let (_, home) = issued(None).unwrap_or_else(|why| refuse(who, why));
-    (home, label)
-}
-
-fn refuse(who: &str, why: impl std::fmt::Display) -> ! {
-    panic!("refusing to run {who}: {why}. It runs only in a pane of a test's own")
 }
 
 /// Where a fake agent writes how a job of its ended: beside the file it wrote the job's id to.
@@ -115,12 +101,6 @@ fn done(path: &Path) -> PathBuf {
     let mut done = path.as_os_str().to_owned();
     done.push(".done");
     PathBuf::from(done)
-}
-
-/// Writes `text` to `path` as a new file: one already there is not the test's, and is left as it is.
-fn write_new(path: &Path, text: &str) {
-    let mut file = fs::OpenOptions::new().write(true).create_new(true).open(path).unwrap_or_else(|e| panic!("refusing to write {}: {e}", path.display()));
-    std::io::Write::write_all(&mut file, text.as_bytes()).unwrap();
 }
 
 fn wait_for(what: &str, mut done: impl FnMut() -> bool) {
@@ -193,6 +173,9 @@ static PANES: ProcessGroups = ProcessGroups::new();
 /// The same groups, one a line in the child's home, where its parent finds them if the child was killed.
 const PANE_GROUPS: &str = "pane-groups";
 
+/// How this file names the sockets it makes for its children (`common::child::issue`).
+const SOCKET: &str = "shifu-memory-test";
+
 /// Held by a test running in its child: when the test ends, passed or panicked, the panes it started end with all
 /// they started (even ones whose own process has ended, which no pane names any more), then the processes still in
 /// its server's panes (ones the code under test started there), and the server (#477).
@@ -211,13 +194,14 @@ impl Drop for Ending {
 /// to do; in the child, the guard to hold until the test ends. The child's processes, tmux server, socket file and
 /// home are removed afterwards.
 ///
-/// The child runs only on the socket and home its parent made for it ([`issued`]), and otherwise stops before it does
-/// anything: one started by hand in a Shifu terminal finds the running Shifu's server in `SHIFU_SOCKET`, and its
-/// test, then its guard, would act on that server, ending the processes in its panes and stopping it.
+/// The child runs only on the socket and home its parent made for it (`common::child::issued`), and otherwise stops
+/// before it does anything: one started by hand in a Shifu terminal finds the running Shifu's server in
+/// `SHIFU_SOCKET`, and its test, then its guard, would act on that server, ending the processes in its panes and
+/// stopping it.
 fn in_private_tmux(test: &str) -> Option<Ending> {
     if std::env::var_os("SHIFU_MEMORY_TEST_CHILD").is_some() {
         // SAFETY: getppid cannot fail.
-        let (socket, _) = issued(Some(unsafe { libc::getppid() })).unwrap_or_else(|why| {
+        let (socket, _) = issued(SOCKET, Some(unsafe { libc::getppid() })).unwrap_or_else(|why| {
             panic!("refusing to run {test}: {why}. It runs only as a child its own test starts; run the test without SHIFU_MEMORY_TEST_CHILD")
         });
         return Some(Ending { _server: TmuxServer::new(shifu::tmux::find_tmux_bin(), socket) });
@@ -227,52 +211,11 @@ fn in_private_tmux(test: &str) -> Option<Ending> {
     None
 }
 
-/// The file the parent leaves in the home it makes for a child, naming the socket it made for it.
-const ISSUED: &str = "issued-socket";
-
-/// The socket and home a test made for its child, once all of these hold: `SHIFU_SOCKET` is named as the test names
-/// them, after its own process id, which must be `parent` when given (the child's own parent's); `SHIFU_HOME` is a
-/// folder, not a link, in that process's test folder; and the test's note there names the same socket ([`issue`]).
-/// The fake agents in the child's panes find the same settings in their environment, and check them without
-/// `parent`: their own parent is the tmux server.
-fn issued(parent: Option<i32>) -> Result<(String, PathBuf), String> {
-    let socket = std::env::var("SHIFU_SOCKET").map_err(|_| "SHIFU_SOCKET is not set".to_string())?;
-    let home = PathBuf::from(std::env::var_os("SHIFU_HOME").ok_or("SHIFU_HOME is not set")?);
-    let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
-    let maker = socket.strip_prefix("shifu-memory-test-").and_then(|rest| rest.split_once('-')).filter(|(pid, n)| digits(pid) && digits(n)).map(|(pid, _)| pid);
-    let Some(maker) = maker.filter(|pid| parent.is_none_or(|parent| *pid == parent.to_string())) else {
-        return Err(match parent {
-            Some(parent) => format!("SHIFU_SOCKET={socket} is not a socket its parent (process {parent}) made"),
-            None => format!("SHIFU_SOCKET={socket} is not a socket a test made"),
-        });
-    };
-    let folder = fs::symlink_metadata(&home).is_ok_and(|m| m.file_type().is_dir());
-    if !folder || home.parent() != Some(common::test_dir::parent().join(maker).as_path()) {
-        return Err(format!("SHIFU_HOME={} is not a folder in the test folder of process {maker}", home.display()));
-    }
-    if fs::read_to_string(home.join(ISSUED)).ok().as_deref() != Some(socket.as_str()) {
-        return Err(format!("SHIFU_HOME={} has no note from its test naming {socket}", home.display()));
-    }
-    Ok((socket, home))
-}
-
-/// A new home, in this process's test folder, and a socket name, for a child that runs `test`: one of each per child,
-/// though tests run side by side. The home is made here, never found, and holds the note naming the socket.
-fn issue(test: &str) -> (PathBuf, String) {
-    static NEXT: AtomicUsize = AtomicUsize::new(0);
-    let n = NEXT.fetch_add(1, Ordering::Relaxed);
-    let dir = common::test_dir::root().join(format!("shifu-memory-{}-{n}-{test}", std::process::id()));
-    fs::create_dir(&dir).unwrap_or_else(|e| panic!("could not make {}: {e}", dir.display()));
-    let socket = format!("shifu-memory-test-{}-{n}", std::process::id());
-    fs::write(dir.join(ISSUED), &socket).unwrap();
-    (dir, socket)
-}
-
 /// Runs `test` in a child with its own home and tmux socket, and `env` added, and returns how it went. `then` is
 /// given the child's home once the child has ended, before this process ends what the child may have left and
 /// removes that home.
 fn run_in_private_tmux(test: &str, env: &[(&str, &OsStr)], then: impl FnOnce(&Path)) -> Output {
-    let (dir, socket) = issue(test);
+    let (dir, socket) = issue(SOCKET, test);
     // The child's own `Ending` stops it; this one, and the groups the child wrote down, do what a child that could
     // not is left with (killed, say).
     let socket_server = TmuxServer::new(shifu::tmux::find_tmux_bin(), socket.clone());
@@ -449,7 +392,7 @@ fn a_test_run_with_paths_in_its_environment_writes_to_none_of_them() {
         left_alone(test, &report);
         assert!(out.status.success(), "{test}: {report}");
     }
-    let socket = format!("shifu-memory-test-{}-{}", std::process::id(), usize::MAX);
+    let socket = format!("{SOCKET}-{}-{}", std::process::id(), usize::MAX);
     let not_issued = [("SHIFU_HOME", dir.as_os_str()), ("SHIFU_SOCKET", OsStr::new(&socket))];
     let one = OsStr::new("1");
     let sleeper = [("SHIFU_TEST_SLEEPER", one), ("SHIFU_TEST_LISTEN", one), ("SHIFU_TEST_ALONE", one)];
@@ -465,7 +408,7 @@ fn a_test_run_with_paths_in_its_environment_writes_to_none_of_them() {
 /// would write that is already there stops it before it starts anything, and is left as it was.
 #[test]
 fn a_fake_agent_writes_over_no_file() {
-    let (home, socket) = issue("fake-agents");
+    let (home, socket) = issue(SOCKET, "fake-agents");
     let home = TestDir::adopt(home);
     let user = home.join("user");
     fs::create_dir(&user).unwrap();
@@ -490,47 +433,6 @@ fn a_fake_agent_writes_over_no_file() {
         assert!(ended.is_some_and(|s| !s.success()) && report.contains("refusing"), "{test} ran: {report}");
         fs::remove_file(&taken).unwrap();
     }
-}
-
-/// Runs the fake agent `test` (`sleeper` or `listener`) straight from this program, as anyone may run one test: from
-/// a cleared environment with `env` added, and in `home`, its home. Returns how it ended and what it printed; `None`
-/// when it still ran after ten seconds (a fake agent that runs sleeps for ten minutes), when it is ended. Whatever it
-/// started is ended either way: it runs in a process group led by a process of this test's own, which keeps the
-/// group's id until the group is ended.
-fn run_fake_agent(test: &str, home: &Path, env: &[(&str, &OsStr)]) -> (Option<ExitStatus>, String) {
-    use std::os::unix::process::CommandExt;
-    let mut start = Command::new("/bin/sleep");
-    let mut leader = common::clean_env(&mut start, home).arg("60").process_group(0).spawn().unwrap();
-    let group = ProcessGroups::new();
-    group.add(leader.id() as i32);
-    let mut run = Command::new(std::env::current_exe().unwrap());
-    common::clean_env(&mut run, home).current_dir(home).args(["--exact", test, "--nocapture"]).envs(env.iter().copied());
-    let mut agent = run.process_group(leader.id() as i32).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
-    let deadline = Instant::now() + Duration::from_secs(10);
-    let ended = loop {
-        if let Some(status) = agent.try_wait().unwrap() {
-            break Some(status);
-        }
-        if Instant::now() > deadline {
-            break None;
-        }
-        std::thread::sleep(Duration::from_millis(20));
-    };
-    drop(group);
-    let _ = leader.wait();
-    (ended, report(&agent.wait_with_output().unwrap()))
-}
-
-/// What a test program printed.
-fn report(out: &Output) -> String {
-    format!("{}\n{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr))
-}
-
-/// The names in `dir`, sorted.
-fn entries(dir: &Path) -> Vec<std::ffi::OsString> {
-    let mut names: Vec<_> = fs::read_dir(dir).unwrap().flatten().map(|e| e.file_name()).collect();
-    names.sort();
-    names
 }
 
 /// Whether the process runs, waiting up to two seconds for it to end (and to be reaped: a zombie still has its pid).

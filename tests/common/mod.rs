@@ -43,3 +43,6 @@ pub fn clean_env<'a>(command: &'a mut Command, home: &Path) -> &'a mut Command {
 
 /// Test folders and tmux servers that clean up after themselves.
 pub mod test_dir;
+
+/// A test's child process and fake agents, which act only with the socket and in the home the test made for them.
+pub mod child;
