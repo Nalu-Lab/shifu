@@ -1931,7 +1931,7 @@ scene("Not now pressed again just after a scroll that moved the rows says so and
 });
 
 for (const [press, kept] of [["Send", "sends nothing"], ["Cancel", "keeps the draft"]]) {
-  scene(`a press on the next row's draft ${press} just as a menu above closes (its wait replaced) ${kept}`, async (open) => {
+  scene(`a press on the next row's draft ${press} just as a menu above closes (its wait replaced) or leaves with its row ${kept}`, async (open) => {
     const page = await open(twoFinished());
     await page.setViewportSize({ width: 1200, height: 600 });
     await expect.poll(() => listed(page)).toEqual(["Review release PR", "Login bug"]);
@@ -1955,6 +1955,20 @@ for (const [press, kept] of [["Send", "sends nothing"], ["Cancel", "keeps the dr
     await expect.poll(() => upper.locator(".wait-snooze-menu").isVisible()).toBe(false);
     await page.mouse.click(x, y);
     await expect.poll(() => lower.locator(".wait-reply-status").allTextContents()).toContainEqual(expect.stringMatching(/list just changed\. nothing was sent/i));
+    expect(await replyCalls(page)).toHaveLength(0);
+    expect(await lower.getByRole("textbox").inputValue()).toBe("half a thought");
+    // The menu opened again, then its whole row leaves the list (snoozed elsewhere): what lay under it is uncovered
+    // without the menu closing, and the rows below move up.
+    await settle(page);
+    await notNow.click();
+    await expect.poll(() => upper.locator(".wait-snooze-menu").isVisible()).toBe(true);
+    await page.mouse.move(...centre(await target.boundingBox()));
+    await settle(page);
+    await emitAgents(page, `(a) => a.name === "codex-r" ? { ...a, snoozed_until: ${nowSecs()} + 3600 } : a`);
+    await expect.poll(() => listed(page)).toEqual(["Login bug"]);
+    await page.mouse.click(...centre(await target.boundingBox()));
+    await expect.poll(() => replyCalls(page)).toHaveLength(0);
+    await page.waitForTimeout(200);
     expect(await replyCalls(page)).toHaveLength(0);
     expect(await lower.getByRole("textbox").inputValue()).toBe("half a thought");
     if (press !== "Send") return;

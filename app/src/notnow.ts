@@ -7,7 +7,7 @@
 import { agentsList, snoozeWait } from "./api";
 import type { AgentView } from "./format";
 import { tr } from "./i18n";
-import { MOVED, bindPress, movedText, noteMovedAround, takePress } from "./onetap";
+import { MOVED, bindPress, movedText, noteMovedAround, overRows, takePress } from "./onetap";
 import { snoozeChoices, snoozeIdentity } from "./snooze";
 import { getAgents, receiveAgents, reportError } from "./store";
 
@@ -115,6 +115,7 @@ export class NotNow {
     }
     this.menu.classList.remove("up");
     this.menu.hidden = false;
+    overRows(this.menu, true);
     // Anchored at Not now's right edge, the times would run past the row's left edge in a narrow sidebar with large
     // text: there they are as wide as the room the row leaves them, and their labels wrap. Set in the row's own
     // (unzoomed) pixels; the sidebar's text size zooms what is drawn.
@@ -163,6 +164,7 @@ export class NotNow {
   private close(): void {
     // Closing shows the rows the menu covered: a click aimed at the menu must not land on an answer under it (#457).
     if (!this.menu.hidden) noteMovedAround(this.element);
+    overRows(this.menu, false);
     this.menu.hidden = true;
     this.open.setAttribute("aria-expanded", "false");
     document.removeEventListener("pointerdown", this.outside, true);

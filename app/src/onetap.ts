@@ -45,8 +45,11 @@ let pointer: Press | null = null;
 let key: Press | null = null;
 /** Each watched list (see `watchRows`) and when its rows last moved. */
 const lists = new Map<Element, number>();
-/** When something over each watched list last went and showed the rows under it (`noteMovedAround`). */
+/** When what lay over the rows of each watched list last went and showed them: a menu closing (`noteMovedAround`)
+ *  or leaving the list, open, with its row (`overRows`). */
 const uncovered = new Map<Element, number>();
+/** What lies open over the rows now, held by a row of the list (`overRows`). */
+const over = new Set<Element>();
 const owners = new WeakMap<Element, () => string | null>();
 /** The buttons that may spare a scroll, and the control each one spares it for (`bindPress`'s `spares`): Not now,
  *  for itself and its times. Answer buttons have none. */
@@ -161,6 +164,13 @@ export function noteMovedAround(inside: Element, at = now()): void {
   uncovered.set(list, at);
 }
 
+/** Notes that `menu`, held by a row, lies open over the rows below it, or no longer does. If its row leaves the list
+ *  while it is open, it goes without closing: that counts as it closing (`noteMovedAround`). */
+export function overRows(menu: Element, open: boolean): void {
+  if (open) over.add(menu);
+  else over.delete(menu);
+}
+
 /** Watches `list`, whose children are rows with one-tap buttons: a row added, removed or reordered, or one that
  *  changes height (which moves the rows under it), counts as the rows moving. So does any of `around` changing size
  *  (what sits over the list, and the box it scrolls in, which shrinks when something over it grows), and a scroll of
@@ -180,7 +190,14 @@ export function watchRows(list: HTMLElement, around: readonly HTMLElement[] = []
     for (const row of watched) if (row.parentElement !== list) { sizes.unobserve(row); watched.delete(row); }
     for (const row of Array.from(list.children)) if (!watched.has(row)) { watched.add(row); sizes.observe(row); }
   };
-  new MutationObserver(() => { noteMoved(list); look(); }).observe(list, { childList: true });
+  new MutationObserver((changes) => {
+    noteMoved(list);
+    // A row that left (or moved) with its menu open: what the menu covered is uncovered.
+    for (const change of changes) for (const gone of Array.from(change.removedNodes)) {
+      for (const menu of over) if (gone.contains(menu)) { over.delete(menu); uncovered.set(list, now()); }
+    }
+    look();
+  }).observe(list, { childList: true });
   look();
 }
 
@@ -212,8 +229,9 @@ export function bindPress(button: HTMLElement, identity: () => string | null, sp
 
 /** At `button`'s `click`: the wait the press showed when it began, null when there was no press, or `MOVED` when the
  *  press began elsewhere or the rows moved under it. The owner compares the wait with the one it shows now.
- *  `uncoveredOnly`: of the rows' moves, only what lay over them going counts (`noteMovedAround`), for a button whose
- *  own row changes height as one types in it (a reply draft's Send and Cancel). */
+ *  `uncoveredOnly`: of the rows' moves, only what lay over them going counts (`uncovered`), for a button whose own
+ *  row changes height as one types in it and which the rows' moves did not guard before (a reply draft's Send and
+ *  Cancel). */
 export function takePress(button: HTMLElement, click: { detail?: number }, uncoveredOnly = false): Pressed {
   // A click from the keyboard (Space or Enter on a focused button, Enter in a form) or from assistive technology
   // has no click count; a pointer's has.
@@ -245,6 +263,7 @@ export function resetPresses(): void {
   aim = null;
   lists.clear();
   uncovered.clear();
+  over.clear();
   aimed.clear();
   aimedWait.clear();
   scrollers.clear();

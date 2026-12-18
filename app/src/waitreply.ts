@@ -209,9 +209,9 @@ export class WaitReply {
       this.feedback.textContent = "";
       this.button.focus();
     };
-    // A menu over the form (another row's times) that closes as a press begins, because its wait was replaced, shows
-    // Send or Cancel under a click aimed at the menu: that press sends nothing and keeps the draft (#457). Only that
-    // counts, not the row's own height changing as one types.
+    // A menu over the form (another row's times) that goes as a press begins, because its wait was replaced or its
+    // row left the list, shows Send or Cancel under a click aimed at the menu: that press sends nothing and keeps the
+    // draft (#457). Only that counts, not the row's own height changing as one types.
     bindPress(send, () => this.identity);
     bindPress(cancel, () => this.identity);
     send.addEventListener("click", (e) => {
