@@ -4,17 +4,17 @@ import { Terminal } from "@xterm/xterm";
 import type { IBufferCellPosition, ILink } from "@xterm/xterm";
 import type { GroupPanelPartInitParameters, IContentRenderer } from "dockview";
 import { attachErrorText } from "./attacherror";
-import { agentLaunchFailure, clipboardWrite, codexFileLinkLabels, dropPaths, dropSave, pathOpen, pathOpenWith, pathReveal, pathsResolve, ptyKill, ptyResize, ptyWrite, termAttach, termLeaveScroll, termShiftEnter } from "./api";
+import { type CodexFileLink, agentLaunchFailure, clipboardWrite, codexFileLinkLabels, dropPaths, dropSave, pathOpen, pathOpenWith, pathReveal, pathsResolve, ptyKill, ptyResize, ptyWrite, termAttach, termLeaveScroll, termShiftEnter } from "./api";
 import { TerminalInput } from "./terminalinput";
 import { decodeOsc52, osc52Allowed } from "./clipboard";
 import { catchDroppedInput } from "./imeinput";
 import { wrapComposition } from "./composition";
 import { inPlaceText, saveDroppedFiles } from "./drops";
-import { answerKind, picksOption } from "./personinput";
+import { answerKind, automaticReport, picksOption } from "./personinput";
 import { mouseReport } from "./mousereport";
 import { pageNotches, ScrollStrip, wheelNotches, wheelReport } from "./scrollstrip";
-import { type Cell, type FileChoice, CodexFileLinkLabelCache, fileUris, glueRows, linkColumns, linkChoices, needsCodexFileLinkLabels, opensOutsideShifu, parseLinkTarget, pathCandidates, shellEscape, underlinedFileLinks } from "./links";
-import { type MenuItem, showMenu } from "./menu";
+import { type Cell, type FileChoice, CodexFileLinkLabelCache, fileUris, glueRows, linkColumns, linkChoices, needsCodexFileLinkLabels, opensOutsideShifu, parseLinkTarget, pathCandidates, shellEscape, titleLinksAt, underlinedFileLinks } from "./links";
+import { type MenuItem, closeMenu, showMenu } from "./menu";
 import { cannotShow, wordFormat } from "./filekind";
 import { openFile } from "./preview";
 import { getTheme, isDark, onThemeChange, terminalTheme, type Theme } from "./theme";
@@ -49,6 +49,15 @@ const HOLD_LIMIT_MS = 300;
  *  from the start of the read before; reads go one at a time, so after a slower one the next starts as it returns.
  *  Codex draws a reply 150–450 ms before it writes it there (#410). Each read takes in only what was added. */
 const RELOOK_MS = 50;
+/** Past `HOLD_LIMIT_MS`, while a click waits for a reply Codex is still writing (`waitForReply`), the transcript is read
+ *  this often. Codex writes a reply there only once it has finished it: 0.6 s after drawing its title for a short one,
+ *  8.5 s for a title at the start of a long one (#494). */
+const WAIT_RELOOK_MS = 200;
+/** A title the transcript still does not have this long after Codex's turn ended is no link it wrote: what Codex
+ *  wrote last may reach the transcript just after the turn is reported over. */
+const SETTLE_MS = 1000;
+/** The releases of clicks that waited for their reply (`afterLimit`): the menus they open keep their Escape. */
+const waitedClicks = new WeakSet<MouseEvent>();
 /** What ends a held press as the person moving on (see `holdPress`). */
 const MOVED_ON = ["pointerdown", "contextmenu", "focusin"] as const;
 
@@ -79,8 +88,24 @@ interface HeldPress {
   events: MouseEvent[];
   /** Set once the press is known to be on a file link; it then only waits for its release. */
   link?: ILink;
+  /** The transcript's links, of any kind, whose title is the text pressed, as last read; unset while it has none. */
+  named?: readonly CodexFileLink[];
+  /** A click on a title Codex may still be writing, past `HOLD_LIMIT_MS` (`waitForReply`): Shifu's menu says it waits. */
+  waiting?: boolean;
+  /** The menu that says so is open; it goes with the press (`end`). */
+  menu?: boolean;
   end: () => void;
 }
+
+/** A link target that is a web page, as the address to open (a space in it written as `%20`). */
+const webPage = (target: string): string | undefined => {
+  try {
+    const url = new URL(target);
+    return url.protocol === "http:" || url.protocol === "https:" ? url.href : undefined;
+  } catch {
+    return undefined;
+  }
+};
 
 /** The press of a held press whose button is still down, if any. */
 const pressDown = (held: HeldPress): MouseEvent | undefined => {
@@ -347,9 +372,10 @@ export class TerminalPanel implements IContentRenderer {
    * Links on buffer line `y` (1-based). A path a TUI wrapped continues on the next rows, so those are read together
    * (see `glueRows`); each character keeps the cell it came from. `fresh` reads a Codex transcript again rather
    * than take the answer shared for this reply (`CodexFileLinkLabelCache`); `rowAt` is where the lines come from,
-   * the screen as it is unless a held press brings the one it was made on.
+   * the screen as it is unless a held press brings the one it was made on. `seen` is given what the transcript
+   * named, the titles of other links included, unless the conversation moved on meanwhile.
    */
-  private async provideLinks(y: number, fresh = false, rowAt: Rows = this.liveRows()): Promise<ILink[] | undefined> {
+  private async provideLinks(y: number, fresh = false, rowAt: Rows = this.liveRows(), seen?: (labels: readonly CodexFileLink[]) => void): Promise<ILink[] | undefined> {
     const agent = findAgent(this.name);
     const sourceMessage = agent?.kind === "codex" ? agent.last_message : undefined;
     const columns = agent?.kind === "codex" ? linkColumns(rowAt, y - 1) : [undefined];
@@ -358,9 +384,11 @@ export class TerminalPanel implements IContentRenderer {
       return { ...block, split: columns.length > 1, directChoices: linkChoices(block.text, block.breaks, block.soft, sourceMessage) };
     });
     const renderedFileLink = blocks.some((block) => needsCodexFileLinkLabels(block.text, block.directChoices) || block.cells.some((cell) => cell.underlined));
-    const labels = await this.fileLinkLabels.get(agent, renderedFileLink, codexFileLinkLabels, fresh);
+    const named = await this.fileLinkLabels.get(agent, renderedFileLink, codexFileLinkLabels, fresh);
     const current = findAgent(this.name);
     if (agent && (this.name !== agent.name || current?.session_id !== agent.session_id || current?.status_since !== agent.status_since || current?.last_message !== agent.last_message)) return undefined;
+    seen?.(named);
+    const labels = named.filter((entry) => !entry.other);
     const labelNames = labels.map((entry) => entry.label);
     const choices = blocks.flatMap(({ text, cells, breaks, soft, directChoices, split }) => {
       const explicitPaths = labels.length ? linkChoices(text, breaks, soft, sourceMessage, labelNames) : directChoices;
@@ -488,8 +516,9 @@ export class TerminalPanel implements IContentRenderer {
    * Codex opens such a title in its own reader inside the terminal (#335), so the press waits here for a fresh
    * answer, at most `HOLD_LIMIT_MS`: a file link opens Shifu's menu on release, and anything else gets the press,
    * and what followed it, in order (`releaseHeld`), once the wait is over: the reply may reach the transcript only
-   * meanwhile (`linkAt`). One press is held at a time. Until the answer, its release and further clicks on the same
-   * cell (a double click) wait with it; any other input sends it on first, but not a focus report (#410), and a
+   * meanwhile (`linkAt`). The one exception is a plain click on a title Codex may still be writing, which waits for
+   * the reply (`waitForReply`). One press is held at a time. Until the answer, its release and further clicks on the
+   * same cell (a double click) wait with it; any other input sends it on first, but not a focus report (#410), and a
    * press elsewhere in the window drops it.
    */
   private holdPress(down: MouseEvent, at: IBufferCellPosition, title: Underlined, screen: HTMLElement): void {
@@ -528,7 +557,9 @@ export class TerminalPanel implements IContentRenderer {
       if (e.type === "contextmenu" || !inside) held.end();
     };
     const timer = window.setTimeout(() => {
-      if (this.held === held && !held.link) this.releaseHeld();
+      if (this.held !== held || held.link) return;
+      if (this.plainClick(held) && this.writing(held)) this.waitForReply(held);
+      else this.releaseHeld();
     }, HOLD_LIMIT_MS);
     const held: HeldPress = {
       at, title, rows: this.screenRows(), session: findAgent(this.name)?.session_id, pty: this.ptyId, screen, events: [down],
@@ -539,6 +570,10 @@ export class TerminalPanel implements IContentRenderer {
         for (const type of MOVED_ON) document.removeEventListener(type, elsewhere, true);
         window.removeEventListener("blur", lost);
         if (this.held === held) this.held = null;
+        if (held.menu) {
+          held.menu = false;
+          closeMenu();
+        }
       },
     };
     this.held = held;
@@ -553,25 +588,123 @@ export class TerminalPanel implements IContentRenderer {
       window.clearTimeout(timer);
       if (held.events.some((e) => e.type === "mouseup")) this.activateHeld(held);
     }, () => {
-      if (this.held === held) this.releaseHeld();
+      // A click waiting for its reply is not handed to the program for want of an answer: Shifu's menu says it can't
+      // tell what it is.
+      if (this.held === held) held.waiting ? this.notOpened(held) : this.releaseHeld();
     });
+  }
+
+  /** Whether the held press is one plain click: pressed once and released, every event of it in the cell pressed,
+   *  as on the screen now. What the program would get of it is one press and one release in that cell. */
+  private plainClick(held: HeldPress): boolean {
+    const { events, screen } = held;
+    if (events.filter((e) => e.type === "mousedown").length !== 1 || events.at(-1)?.type !== "mouseup") return false;
+    const box = screen.getBoundingClientRect();
+    const cell = (e: MouseEvent) =>
+      `${Math.floor(((e.clientX - box.left) * this.term.cols) / box.width)},${Math.floor(((e.clientY - box.top) * this.term.rows) / box.height)}`;
+    return events.every((e) => cell(e) === cell(events[0]));
+  }
+
+  /** Whether the held press may be on a title Codex is still writing: the conversation is in a turn, and the
+   *  transcript, as last read, has no link of any kind with that title. */
+  private writing(held: HeldPress): boolean {
+    return !held.named && findAgent(this.name)?.status === "running";
+  }
+
+  /**
+   * A plain click (`plainClick`) on a title Codex may still be writing (`writing`), with no file link found in
+   * `HOLD_LIMIT_MS`. Codex writes a reply to its transcript only once it has finished it (#494), and would open a file
+   * title in its own reader. So the click stays in Shifu, whose menu says that it waits for the reply, and the
+   * transcript is read on (`linkAt`) until it has it: then the file menu opens in its place (`activateHeld`), or the
+   * menu says what else the title is (`notOpened`). It is never handed to the program afterwards. Any new input but
+   * the mouse merely moving and what the terminal answers by itself ends the wait with nothing sent for it, as Escape
+   * does: a press anywhere (the menu closes on it), a wheel turn, a key, the window losing focus, a task switch. The
+   * new input is then taken as it would be with nothing held. Anything else held (a press still down, a drag, a
+   * double click) went to the program at `HOLD_LIMIT_MS`, as it always did.
+   */
+  private waitForReply(held: HeldPress): void {
+    held.waiting = true;
+    held.menu = true;
+    const release = held.events.find((e) => e.type === "mouseup")!;
+    // Its Escape goes no further, nor that of the menu that comes in its place: in a turn, Codex takes it as "stop".
+    showMenu(release.clientX, release.clientY, [{
+      label: tr("Codex 还在写这段回复", "Codex is still writing this reply"),
+      hint: tr("写完后这里会打开文件菜单", "The file menu opens here once it has finished"),
+      run: () => {},
+    }], {
+      ownEscape: true,
+      onClose: () => {
+        if (!held.menu) return;
+        held.menu = false;
+        held.end();
+      },
+    });
+  }
+
+  /** The transcript's links, of any kind, whose title is the text held, in the lines it was pressed on. */
+  private namedAt(held: HeldPress, labels: readonly CodexFileLink[]): readonly CodexFileLink[] | undefined {
+    const named = linkColumns(held.rows, held.at.y - 1).flatMap((column) => {
+      const { text, cells } = glueRows(held.rows, held.at.y - 1, column);
+      return titleLinksAt(text, cells, labels, held.at);
+    });
+    return named.length ? named : undefined;
+  }
+
+  /** A click that waited for its reply (`waitForReply`) and is no file link Shifu can open: the transcript links its
+   *  title to something else, to a file and to something else (an `other` link with no target), or has no such
+   *  title a while after the turn ended. Shifu's menu says so, and offers a web page it links to; nothing goes to the
+   *  program. */
+  private notOpened(held: HeldPress): void {
+    const release = held.events.find((e) => e.type === "mouseup")!;
+    const named = (held.named ?? []).filter((link) => link.other);
+    const both = named.some((link) => !link.target);
+    const others = both ? [] : [...new Set(named.map((link) => link.target))];
+    held.end();
+    const nothing = () => {};
+    const cannotTell = {
+      label: tr("认不出这是哪个文件", "Shifu can't tell which file this is"),
+      hint: both
+        ? tr("Codex 的回复里，这个标题既链接到文件，也链接到别处", "Codex's reply uses this title for a file and for something else")
+        : tr("Codex 的回复里，这个标题没有链接到文件", "Codex's reply does not link this title to a file"),
+      run: nothing,
+    };
+    showMenu(release.clientX, release.clientY, others.length
+      ? others.map((target) => {
+        const page = webPage(target);
+        return page
+          ? { label: tr("打开链接", "Open Link"), hint: target, run: () => pathOpen(page).catch(reportError) }
+          : { label: tr("不是文件链接", "Not a file link"), hint: target, run: nothing };
+      })
+      : [cannotTell], { ownEscape: true });
   }
 
   /** The link under the held press, in the lines it was made on, asked afresh, and asked again (see `RELOOK_MS`) for
    *  as long as the press waits: Codex draws a reply before it writes it to the transcript the labels come from
    *  (#410). When the conversation moved on during an answer, `provideLinks` gives none, and it is asked again at
-   *  once; when another conversation took the pane, the press is dropped: what it was on belongs to the one before. */
+   *  once; when another conversation took the pane, the press is dropped: what it was on belongs to the one before.
+   *  A click that waits for its reply (`waitForReply`) is asked about every `WAIT_RELOOK_MS` until the transcript has
+   *  its title, or until `SETTLE_MS` after Codex's turn ended (`notOpened`). */
   private async linkAt(held: HeldPress): Promise<ILink | undefined> {
+    let idleSince: number | undefined;
     for (let fresh = false; this.held === held; fresh = true) {
       const before = findAgent(this.name);
       if (before?.session_id !== held.session) return void held.end();
       const asked = performance.now();
-      const link = (await this.provideLinks(held.at.y, fresh, held.rows))?.find((candidate) => inLink(candidate, held.at));
+      let labels: readonly CodexFileLink[] | undefined;
+      const links = await this.provideLinks(held.at.y, fresh, held.rows, (seen) => (labels = seen));
+      const link = links?.find((candidate) => inLink(candidate, held.at));
       const now = findAgent(this.name);
       if (now?.session_id !== held.session) return void held.end();
       if (link) return link;
+      if (labels) held.named = this.namedAt(held, labels);
+      if (held.waiting && this.held === held) {
+        if (now?.status === "running") idleSince = undefined;
+        else idleSince ??= asked;
+        if (held.named || (labels && idleSince !== undefined && asked - idleSince >= SETTLE_MS)) return void this.notOpened(held);
+      }
       const changed = now?.status_since !== before?.status_since || now?.last_message !== before?.last_message;
-      if (!changed) await new Promise((resolve) => window.setTimeout(resolve, RELOOK_MS - (performance.now() - asked)));
+      const pause = held.waiting ? WAIT_RELOOK_MS : RELOOK_MS;
+      if (!changed) await new Promise((resolve) => window.setTimeout(resolve, pause - (performance.now() - asked)));
     }
     return undefined;
   }
@@ -580,6 +713,11 @@ export class TerminalPanel implements IContentRenderer {
    *  other press sends the held one on first, so the program sees them in the order they were made. */
   private joinsHeld(e: MouseEvent, screen: HTMLElement): boolean {
     const held = this.held!;
+    // A press while a click waits for its reply ends the wait, with nothing sent for it (`waitForReply`).
+    if (held.waiting) {
+      held.end();
+      return false;
+    }
     const at = e.button === 0 && !held.link ? this.cellAt(e, screen) : undefined;
     // Another click on the same cell joins it (a double click), unless what was clicked there is gone.
     if (at?.x === held.at.x && at.y === held.at.y && this.titleInPlace(held.title)) {
@@ -591,16 +729,22 @@ export class TerminalPanel implements IContentRenderer {
     return false;
   }
 
-  /** The held press was on a file link and has been released: one menu, however many clicks waited with it. */
+  /** The held press was on a file link and has been released: one menu, however many clicks waited with it. A click
+   *  that waited for its reply was a plain click on the cell pressed, wherever the screen has moved since; its menu
+   *  keeps its Escape (`waitForReply`). */
   private activateHeld(held: HeldPress): void {
     const release = held.events.find((e) => e.type === "mouseup")!;
     held.end();
-    if (held.link && inLink(held.link, this.cellAt(release, held.screen))) held.link.activate(release, held.link.text);
+    if (held.waiting) waitedClicks.add(release);
+    if (held.link && (held.waiting || inLink(held.link, this.cellAt(release, held.screen)))) held.link.activate(release, held.link.text);
   }
 
-  /** Later input goes after a press still waiting to be sent on. */
+  /** Later input goes after a press still waiting to be sent on. It ends a click waiting for its reply instead, with
+   *  nothing sent for it, and its menu closes (`waitForReply`). */
   private flushHeld(): void {
-    if (this.held && !this.held.link && !this.replayingPress) this.releaseHeld();
+    if (!this.held || this.held.link || this.replayingPress) return;
+    if (this.held.waiting) return this.held.end();
+    this.releaseHeld();
   }
 
   /** Give the program the held press and what waited with it, through xterm so each report keeps its encoding.
@@ -609,6 +753,8 @@ export class TerminalPanel implements IContentRenderer {
     const held = this.held;
     if (!held) return;
     held.end();
+    // Never a click that waited for its reply (`waitForReply`): it ends in Shifu's menu, or with nothing sent.
+    if (held.waiting) return;
     // Never from a screen that is off the page or has no size (a parked panel): xterm would measure nothing and
     // write NaN coordinates to the pane, which the program reads as typed text starting with Esc.
     const box = held.screen.getBoundingClientRect();
@@ -691,7 +837,7 @@ export class TerminalPanel implements IContentRenderer {
       label: path.split("/").pop() ?? path,
       hint: line === undefined ? path : path + "#L" + line,
       run: () => this.pathMenu(e, path, false, line),
-    })));
+    })), { ownEscape: waitedClicks.has(e) });
   }
 
   private pathMenu(e: MouseEvent, path: string, isDir: boolean, line?: number): void {
@@ -702,15 +848,16 @@ export class TerminalPanel implements IContentRenderer {
       ...(isDir ? [] : [{ label: tr("选择其他应用…", "Open With…"), run: () => pathOpenWith(path).catch(reportError) }]),
       ...(!isDir && opensOutsideShifu(path) && wordFormat(path) !== null ? [{ label: tr("在 Shifu 中预览", "Preview in Shifu"), run: view }] : []),
       { label: tr("在 Finder 中显示", "Show in Finder"), run: () => pathReveal(path).catch(reportError) },
-    ]);
+    ], { ownEscape: waitedClicks.has(e) });
   }
 
   /** Typed or mouse input from xterm.js. The first key after a wheel turn takes tmux out of scroll mode first, so
    *  it reaches the program: CodeBuddy does not take the mouse, and its pickers ignored Enter after a scroll. */
   private key(data: string, fromPerson = true): void {
     // Keys, wheel turns and other presses do not overtake a press still waiting; the mouse merely moving may, and so
-    // may a focus report: the keyboard leaving is no reason to give Codex a click on a file title (#410).
-    if (!mouseMoved(data) && !focusReport(data)) this.flushHeld();
+    // may a focus report: the keyboard leaving is no reason to give Codex a click on a file title (#410). Nor does
+    // anything else the terminal answers by itself (a cursor position report) end a click waiting for its reply.
+    if (!mouseMoved(data) && !(this.held?.waiting ? automaticReport(data) : focusReport(data))) this.flushHeld();
     this.typed?.sent(); // now, not when it goes out: the input-method check runs before a queued key leaves
     const mouse = mouseReport(data);
     // Shifu's own buttons ("back to latest") send keys too; those are no answer to anything.

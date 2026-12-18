@@ -188,9 +188,10 @@ async fn search_conversations(app: AppHandle, query: String) -> Result<Vec<searc
     }).await
 }
 
-/// Fetch only the requested Codex session's file labels, using the existing incremental transcript cache.
+/// Fetch only the requested Codex session's file labels, and the titles of its other links (`CodexLinkLabel`), using
+/// the existing incremental transcript cache.
 #[tauri::command]
-async fn codex_file_link_labels(app: AppHandle, name: String, session_id: String) -> Result<Vec<search::CodexFileLink>, String> {
+async fn codex_file_link_labels(app: AppHandle, name: String, session_id: String) -> Result<Vec<search::CodexLinkLabel>, String> {
     tauri::async_runtime::spawn_blocking(move || {
         shifu::agent::check_name(&name)?;
         let record = shifu::agent::load(&name)?.ok_or("conversation not found")?;
@@ -198,7 +199,7 @@ async fn codex_file_link_labels(app: AppHandle, name: String, session_id: String
             return Err("conversation changed".to_string());
         }
         let session = search::Session { agent: &name, kind: "codex", session_id: &session_id };
-        let labels = app.state::<search::SearchCache>().codex_file_link_labels(&session);
+        let labels = app.state::<search::SearchCache>().codex_link_labels(&session);
         Ok(labels)
     }).await.map_err(|e| e.to_string())?
 }

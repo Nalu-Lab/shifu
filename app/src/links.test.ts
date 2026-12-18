@@ -1,6 +1,6 @@
 import type { CodexFileLink } from "./api";
 import { describe, expect, it } from "vitest";
-import { type Cell, CodexFileLinkLabelCache, fileUris, findLinks, glueRows, linkColumns, linkChoices, needsCodexFileLinkLabels, opensOutsideShifu, parseLinkTarget, pathCandidates, shellEscape, underlinedFileLinks } from "./links";
+import { type Cell, CodexFileLinkLabelCache, fileUris, findLinks, glueRows, linkColumns, linkChoices, needsCodexFileLinkLabels, opensOutsideShifu, parseLinkTarget, pathCandidates, shellEscape, titleLinksAt, underlinedFileLinks } from "./links";
 
 const texts = (line: string) => findLinks(line).map((l) => [l.kind, l.target, l.line ?? null]);
 
@@ -711,6 +711,29 @@ describe("Codex underlined file titles", () => {
       const { text, cells } = glueRows(rows, at);
       const links = underlinedFileLinks(text, cells, two);
       expect(links.map(([link]) => [link.target, cells[link.start].y, cells[link.end - 1].y])).toEqual([["/a/主稿.md", 1, 2], ["/a/附录.md", 3, 3]]);
+    }
+  });
+
+  // #494: whether the transcript has the title pressed, as a link of any kind, tells a reply Codex has finished from
+  // one it is still writing.
+  it("names the transcript's links of any kind whose title is the one at a cell, also from either row of a wrapped title", () => {
+    const web = { label: "直接读全文", target: "https://example.com/full", other: true };
+    const file = { label: "直接读全文", target: "/tmp/主稿.md" };
+    const { text, cells } = glueRows(marked("• _直接读全文_ 和 _另一份_"), 0);
+    // Columns 3 to 12 are the title's five wide characters, the second half of each included.
+    for (const x of [3, 4, 12]) expect(titleLinksAt(text, cells, [web, file], { x, y: 1 })).toEqual([web, file]);
+    // Prose, another title, and a title the transcript does not have.
+    expect(titleLinksAt(text, cells, [web], { x: 14, y: 1 })).toEqual([]);
+    expect(titleLinksAt(text, cells, [web], { x: 18, y: 1 })).toEqual([]);
+    expect(titleLinksAt(text, cells, [], { x: 3, y: 1 })).toEqual([]);
+    // A title the transcript names only in part, or with more around it, is not this one.
+    expect(titleLinksAt(text, cells, [{ label: "直接读", target: "https://example.com" }], { x: 3, y: 1 })).toEqual([]);
+    expect(titleLinksAt(text, cells, [{ label: "直接读全文和", target: "https://example.com" }], { x: 3, y: 1 })).toEqual([]);
+    const long = { label: "主稿第四版：直接读全文", target: "https://example.com/long", other: true };
+    const rows = marked(`${"文".repeat(48)}_主稿第四版：_`, "_直接读全文_。");
+    for (const at of [0, 1]) {
+      const block = glueRows(rows, at);
+      expect(titleLinksAt(block.text, block.cells, [long], { x: at ? 1 : 97, y: at + 1 })).toEqual([long]);
     }
   });
 

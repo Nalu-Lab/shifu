@@ -35,9 +35,14 @@ export function picksOption(data: string): boolean {
   return /^[1-9 ]$/.test(data);
 }
 
+/** What the terminal sends on its own (`AUTOMATIC`), such as a focus report (mode 1004, which Codex turns on). */
+export function automaticReport(data: string): boolean {
+  return AUTOMATIC.test(data);
+}
+
 export function sentByPerson(data: string, msSinceDomInput: number): boolean {
   if (!data || msSinceDomInput > PERSON_INPUT_MS || msSinceDomInput < 0) return false;
-  if (AUTOMATIC.test(data)) return false;
+  if (automaticReport(data)) return false;
   const mouse = mouseReport(data);
   if (mouse === "wheel") return false;
   // Motion with no button held, or with one held (a drag in progress): the pointer moving is not an answer.
