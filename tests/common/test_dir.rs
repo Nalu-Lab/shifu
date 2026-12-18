@@ -244,9 +244,10 @@ impl AsRef<OsStr> for TestDir {
 ///
 /// Stopping the server only sends its panes' processes SIGHUP, which one that ignores it (as an agent busy shutting
 /// down may) outlives, with what it started (#477). So each pane's process group is sent SIGKILL first: the process
-/// tmux starts in a pane leads a group of its own, which what it starts stays in. A pane whose process has already
-/// ended names none: a test that ends a pane's process while its children may run on records the pane's group in
-/// [`ProcessGroups`] when the pane starts.
+/// tmux starts in a pane leads a group of its own, which what it starts stays in. Only live panes count: once a pane's
+/// process has ended, its id may have gone to another process (and some tmux versions name none for a dead pane). A
+/// test that ends a pane's process while its children may run on records the pane's group in [`ProcessGroups`] when
+/// the pane starts.
 #[derive(Debug)]
 pub struct TmuxServer {
     tmux: PathBuf,
@@ -274,15 +275,17 @@ impl TmuxServer {
 impl Drop for TmuxServer {
     fn drop(&mut self) {
         let panes = Command::new(&self.tmux)
-            .args(["-L", &self.name, "list-panes", "-a", "-F", "#{pane_pid}"])
+            .args(["-L", &self.name, "list-panes", "-a", "-F", "#{pane_dead} #{pane_pid}"])
             .env_remove("TMUX")
             .env_remove("TMUX_PANE")
             .output();
         if let Ok(panes) = panes
             && panes.status.success()
         {
-            // A dead pane's line is empty.
-            String::from_utf8_lossy(&panes.stdout).split_whitespace().filter_map(|pid| pid.parse().ok()).for_each(end_group);
+            String::from_utf8_lossy(&panes.stdout)
+                .lines()
+                .filter_map(|line| line.strip_prefix("0 ")?.trim().parse().ok())
+                .for_each(end_group);
         }
         let _ = Command::new(&self.tmux).args(["-L", &self.name, "kill-server"]).env_remove("TMUX").env_remove("TMUX_PANE").output();
         let socket = self.socket_path();
