@@ -192,9 +192,13 @@ export function watchRows(list: HTMLElement, around: readonly HTMLElement[] = []
   };
   new MutationObserver((changes) => {
     noteMoved(list);
-    // A row that left (or moved) with its menu open: what the menu covered is uncovered.
+    // A row that left or moved with its menu open: what the menu covered is uncovered. A row reordered is taken out
+    // and put back, so its menu is still followed while it stays in the list.
     for (const change of changes) for (const gone of Array.from(change.removedNodes)) {
-      for (const menu of over) if (gone.contains(menu)) { over.delete(menu); uncovered.set(list, now()); }
+      for (const menu of over) if (gone.contains(menu)) {
+        uncovered.set(list, now());
+        if (!list.contains(menu)) over.delete(menu);
+      }
     }
     look();
   }).observe(list, { childList: true });

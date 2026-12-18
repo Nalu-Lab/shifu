@@ -1980,6 +1980,39 @@ for (const [press, kept] of [["Send", "sends nothing"], ["Cancel", "keeps the dr
   });
 }
 
+scene("a menu whose row was reordered and then leaves the list is still a menu going: the next row's draft Send pressed at once sends nothing", async (open) => {
+  const sample = twoFinished();
+  sample.agents.push({ ...agentView("codex-m", "Middle", "needs_reply"), status_since: 15, turn_done: true, wait_kind: "turn_done",
+    wait_id: "wait-M", session_id: "session-M", pane_id: "%15", last_message: "Should I keep going?" });
+  sample.file.tasks = sample.file.tasks.map((t) => t.id === "t-solo" ? { ...t, agents: ["claude-s", "codex-m"] } : t);
+  const page = await open(sample);
+  await page.setViewportSize({ width: 1200, height: 700 });
+  await expect.poll(() => listed(page)).toEqual(["Review release PR", "Middle", "Login bug"]);
+  const [middle, lower] = [waitRow(page, "Middle"), waitRow(page, "Login bug")];
+  await lower.getByRole("button", { name: "Reply…", exact: true }).click();
+  await lower.getByRole("textbox").fill("half a thought");
+  const notNow = middle.getByRole("button", { name: "Not now", exact: true });
+  await notNow.scrollIntoViewIfNeeded();
+  await settle(page);
+  await notNow.click();
+  await expect.poll(() => middle.locator(".wait-snooze-menu").isVisible()).toBe(true);
+  // The first wait moves to the end: the rows are reordered with the menu open, and settle.
+  await emitAgents(page, `(a) => a.name === "codex-r" ? { ...a, status_since: 30 } : a`);
+  await expect.poll(() => listed(page)).toEqual(["Middle", "Login bug", "Review release PR"]);
+  expect(await middle.locator(".wait-snooze-menu").isVisible()).toBe(true);
+  await settle(page);
+  const send = lower.getByRole("button", { name: "Send", exact: true });
+  await page.mouse.move(...centre(await send.boundingBox()));
+  await settle(page);
+  // Then the menu's row leaves the list, open, and Send is pressed at once where it now is.
+  await emitAgents(page, leaves("codex-m"));
+  await expect.poll(() => listed(page)).toEqual(["Login bug", "Review release PR"]);
+  await page.mouse.click(...centre(await send.boundingBox()));
+  await page.waitForTimeout(200);
+  expect(await replyCalls(page)).toHaveLength(0);
+  expect(await lower.getByRole("textbox").inputValue()).toBe("half a thought");
+});
+
 scene("Show all from the keyboard takes it to the first sign-off it shows; Show fewer stays in view", async (open) => {
   const sample = twoFinished();
   const many = Array.from({ length: 30 }, (_, n) => task(`t-many-${n}`, `Signed task ${n}`, 10 + n, []));
