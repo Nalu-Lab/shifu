@@ -403,12 +403,17 @@ class WaitingRow {
   private readonly task = el("span", "wait-task");
   private readonly kind = el("span", "row-mark-box");
   private readonly age = el("span", "wait-age");
+  /** The mark and the age again, at the end of the action line before Not now (#495). Where the row has actions and
+   *  room for them there, they show there and the title has the first line to itself; otherwise the ones beside the
+   *  title show (style.css). */
+  private readonly lineKind = el("span", "row-mark-box");
+  private readonly lineAge = el("span", "wait-age");
   private readonly what = el("div", "wait-what");
 
   /** A `shifu ask --you` question's buttons (decision queue step 4); the row's line already says the question. */
   private readonly ask: AskReply;
   /** "Not now" (decision queue step 5): last on the row's action line, after the answer buttons and Reply…, so the
-   *  title has the first line to itself but for the mark and the age. Opening its times does not move the rows. */
+   *  title is not cut short by it. Opening its times does not move the rows. */
   private readonly notNow = new NotNow(() =>
     Array.from(this.element.querySelectorAll<HTMLInputElement>(".wait-reply-form input, .ask-reply input")).some((i) => i.value.trim() !== ""));
 
@@ -418,7 +423,9 @@ class WaitingRow {
     this.ask = new AskReply(() => actions.focusAgent(this.waiting.task.id, this.waiting.agent.name), false);
     // One line of actions, in reading and Tab order: the answers, then Not now, then what a press said.
     const actionLine = el("div", "wait-actions");
-    actionLine.append(this.ask.element, this.reply.element, this.notNow.element, this.notNow.status);
+    const meta = el("span", "wait-meta");
+    meta.append(this.lineKind, this.lineAge);
+    actionLine.append(this.ask.element, this.reply.element, meta, this.notNow.element, this.notNow.status);
     this.element.append(head, this.what, actionLine);
     this.element.addEventListener("click", () => actions.focusAgent(this.waiting.task.id, this.waiting.agent.name));
   }
@@ -436,9 +443,12 @@ class WaitingRow {
     this.element.classList.toggle("seen", !!waiting.seen);
     this.task.textContent = agentLabel(waiting.agent);
     paintMark(this.kind, waiting.agent);
+    paintMark(this.lineKind, waiting.agent);
     // A background question can arrive long after the agent entered its current state.
-    this.age.hidden = status === "asked" && !!waiting.agent.pending_questions?.length;
-    this.age.textContent = ageText(now - waiting.agent.status_since);
+    for (const age of [this.age, this.lineAge]) {
+      age.hidden = status === "asked" && !!waiting.agent.pending_questions?.length;
+      age.textContent = ageText(now - waiting.agent.status_since);
+    }
     this.what.textContent = line;
     this.what.hidden = !line;
     this.element.title = [`${statusLabel(status)}  ${waiting.agent.name}`, full].filter(Boolean).join("\n");

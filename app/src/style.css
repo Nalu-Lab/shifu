@@ -5176,9 +5176,28 @@ body.fullscreen.side-hidden .team-bar {
    "Not now" at the end, then what a press said. The two answer panels lend it their parts, so everything flows on
    as few lines as fit; it takes no room when nothing in it shows. */
 .wait-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 4px; margin: 4px 0 0 16px; min-width: 0; font-size: 12px; }
-.wait-actions:not(:has(> :not([hidden], .covered, :empty))) { display: none; }
+.wait-actions:not(:has(> :not([hidden], .covered, :empty, .wait-meta))) { display: none; }
 .wait-actions > .ask-reply:not([hidden]), .wait-actions > .wait-reply:not([hidden]):not(.covered) { display: contents; }
 .wait-actions .wait-reply-quick { margin-right: 2px; }
+/* The agent's mark and the age (#495): on a row with actions they end its action line, just before Not now, and the
+   title has the first line to itself. A row with no actions, or too narrow to take them there without growing a line
+   (the narrowest sidebars), keeps them beside the title: no row grows, and nothing is left out. */
+.wait-row:not(.signoff-row) { container-type: inline-size; }
+.wait-meta { display: none; }
+@container (width > 15em) {
+  .wait-row:has(> .wait-actions > :not([hidden], .covered, :empty, .wait-meta)) > .wait-head > :is(.row-mark-box, .wait-age) {
+    display: none;
+  }
+  /* The negative margins keep the 14 px mark from making the line taller than Not now. */
+  .wait-row:has(> .wait-actions > :not([hidden], .covered, :empty, .wait-meta)) .wait-meta {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    margin: -2px 0 -2px auto;
+  }
+  .wait-meta + .wait-snooze { margin-left: 4px; }
+}
+.wait-meta .wait-age { min-width: 0; }
 .wait-actions .wait-reply-form { flex: 1 1 100%; min-width: 0; margin-top: 0; }
 /* Other… keeps one size (.ask-other), empty, focused or holding a draft: a row that changed size as one typed would
    refuse the Send pressed right after (onetap.ts). Open and Not now follow it, on the next line when they do not fit. */

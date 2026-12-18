@@ -1,7 +1,8 @@
 // Run with SHIFU_TEST_CONNECTOR. The sidebar's current task (#423): its row comes into view when the current task
 // changes from outside the sidebar, but not on a refresh, while the person scrolls, or when they clicked it in the
 // sidebar (#491); a task's name keeps the first line, with only the age beside it, and the state word starts the
-// second line. The real main.ts in the browser, against a small backend.
+// second line; a Waiting for you row's title has its first line to itself (#495). The real main.ts in the browser,
+// against a small backend.
 // SHIFU_SHOTS=<dir> saves pictures.
 import { createRequire } from "node:module";
 import { expect, it } from "vitest";
@@ -462,4 +463,67 @@ scene("a click on the task a glide of ours is heading for stops the glide where 
   await page.waitForTimeout(1200);
   expect(await inView(page, "t0")).toBe(false);
   expect(Math.abs(await scrollTop(page) - stopped)).toBeLessThan(40);
+});
+
+/** Waiting for you's rows of each kind (#495): an approval (Not now alone), the one-tap answers with Reply…, a
+ *  question with options, and a conversation with nothing to press in the row. Ages of a few minutes. */
+function titleBackend() {
+  const state = backend("t20");
+  for (const agent of state.agents) if (agent.status === "needs_reply") Object.assign(agent, { status: "idle", mark: undefined });
+  const wait = (name, title, extra) => Object.assign(state.agents.find((a) => a.name === name),
+    { title, mark: undefined, exited: false, status: "needs_reply", last_message: `${title}, shall I go on?`, ...extra });
+  const turn = (name) => ({ wait_kind: "turn_question", turn_done: true, wait_id: `w-${name}`, session_id: `s-${name}`, pane_id: `%${name}` });
+  wait("a0", "Deploy the site to prod", { status: "needs_approval", wait_id: "w-a0", waiting_for: "Run: git push origin main" });
+  wait("a1", "Sidebar search ranking", turn("a1"));
+  wait("a2", "Onboarding guide draft", { ...turn("a2"), ask: { id: "ask-a2", question: "Which audience first?", options: ["New users", "Team admins"] } });
+  wait("a3", "Login bug: session expiry", {});
+  return state;
+}
+
+/** Where each of the row's ages and marks shows: "head" (beside the title) or "actions" (the action line). */
+const placed = (row) => row.evaluate((r) => [".wait-age", ".row-mark-box"].map((sel) => [...r.querySelectorAll(sel)]
+  .filter((e) => e.getClientRects().length > 0).map((e) => e.closest(".wait-head") ? "head" : "actions")));
+
+scene("a Waiting row's title has the first line to itself, its mark and age end the action line, no row grows (#495)", async (open) => {
+  for (const chinese of [false, true]) {
+    const page = await open({ current: "t20", state: titleBackend(), chinese, height: 1000 });
+    await waitRow(page, "Login bug").waitFor();
+    await shot(page, `wait-title-${chinese ? "zh" : "en"}`);
+    for (const title of ["Deploy the site to prod", "Sidebar search ranking", "Onboarding guide draft"]) {
+      const row = waitRow(page, title);
+      // The title reaches the end of its line, all of it shown (before, the mark and the age cut it to 18 letters).
+      const box = await row.locator(".wait-head").evaluate((head) => {
+        const task = head.querySelector(".wait-task");
+        return { gap: head.getBoundingClientRect().right - task.getBoundingClientRect().right, whole: task.scrollWidth <= task.clientWidth };
+      });
+      expect(box.gap).toBeLessThan(1);
+      expect(box.whole).toBe(true);
+      // One mark and one age, on Not now's line, just before it.
+      expect(await placed(row)).toEqual([["actions"], ["actions"]]);
+      expect(await row.locator(".wait-actions .wait-age").textContent()).toBe(chinese ? "7 分钟" : "7m");
+      const line = await row.evaluate((r) => {
+        const meta = r.querySelector(".wait-meta").getBoundingClientRect();
+        const notNow = r.querySelector(".wait-snooze").getBoundingClientRect();
+        return { next: notNow.left - meta.right, middle: Math.abs((meta.top + meta.bottom) / 2 - (notNow.top + notNow.bottom) / 2) };
+      });
+      expect(line.next).toBeGreaterThan(0);
+      expect(line.next).toBeLessThan(12);
+      expect(line.middle).toBeLessThan(2);
+      // They fit on that line without making the row taller: it is as tall without them.
+      const height = () => row.evaluate((r) => r.getBoundingClientRect().height);
+      const withMeta = await height();
+      await row.locator(".wait-meta").evaluate((m) => { m.style.setProperty("display", "none", "important"); });
+      expect(Math.abs(await height() - withMeta)).toBeLessThan(0.5);
+    }
+    // A row with nothing to press keeps its mark and age beside the title: there is no line below to take them.
+    const plain = waitRow(page, "Login bug");
+    expect(await plain.locator(".wait-actions").isVisible()).toBe(false);
+    expect(await placed(plain)).toEqual([["head"], ["head"]]);
+    // At the narrowest sidebar Reply…, the mark, the age and Not now do not fit on one line: they stay beside the title.
+    const narrow = await open({ current: "t20", state: titleBackend(), chinese, width: 180, height: 1000 });
+    await waitRow(narrow, "Login bug").waitFor();
+    for (const title of ["Deploy the site to prod", "Sidebar search ranking", "Onboarding guide draft", "Login bug"]) {
+      expect(await placed(waitRow(narrow, title))).toEqual([["head"], ["head"]]);
+    }
+  }
 });
