@@ -9,7 +9,8 @@ const USAGE: &str = "shifu — 多 agent 终端工作台
                                开一个 agent：claude、codex 或任意命令名
                                --focus 建好后切到它
   shifu tree / where           查看侧栏分组和当前对话位置
-  shifu task create / move     在指定目录下创建任务或移动对话，见 shifu task --help
+  shifu task create            在指定目录下创建任务，见 shifu task --help
+  shifu move [对话名] --task <ID>  移动指定对话或当前对话，也可从「我的 Bot」移出
   shifu ls                     列出所有 agent
   shifu agents [--json]        这台 Mac 上找到哪些 Agent CLI、是否登录、怎么回报状态（含 agents.json 里自己加的）
   shifu added [--context] [--json]  查看 Shifu 加入的配置、启动参数和会话说明
@@ -54,7 +55,8 @@ usage:
                                start an agent: claude, codex or any command name
                                --focus switch to it once it is up
   shifu tree / where           list sidebar groups or locate this conversation
-  shifu task create / move     create a task or move a conversation, see shifu task --help
+  shifu task create            create a task, see shifu task --help
+  shifu move [chat] --task <ID>  move a named chat or this one, including from My Bots
   shifu ls                     list all agents
   shifu agents [--json]        which agent CLIs this Mac has, whether they are logged in, how they report status (including your own in agents.json)
   shifu added [--context] [--json]  show what Shifu adds to agent launches and conversations

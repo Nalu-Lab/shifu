@@ -6,8 +6,8 @@ use std::path::Path;
 
 pub fn usage() -> &'static str {
     crate::lang::tr(
-        "用法: shifu tree [--json] | where [对话名] [--json]\n  shifu task create <任务名> --project <目录> [--json]\n  shifu move <对话名> --task <任务名或ID> [--project <目录>] [--json]\n  shifu new <agent> [工作目录] --task <任务名或ID> [--project <目录>] [--json]",
-        "usage: shifu tree [--json] | where [conversation] [--json]\n  shifu task create <name> --project <folder> [--json]\n  shifu move <conversation> --task <name-or-id> [--project <folder>] [--json]\n  shifu new <agent> [cwd] --task <name-or-id> [--project <folder>] [--json]",
+        "用法: shifu tree [--json] | where [对话名] [--json]\n  shifu task create <任务名> --project <目录> [--json]\n  shifu move [对话名] --task <任务名或ID> [--project <目录>] [--json]\n    省略对话名时移动当前对话。可从「我的 Bot」移出，进程和工作目录不变。\n  shifu new <agent> [工作目录] --task <任务名或ID> [--project <目录>] [--json]",
+        "usage: shifu tree [--json] | where [conversation] [--json]\n  shifu task create <name> --project <folder> [--json]\n  shifu move [conversation] --task <name-or-id> [--project <folder>] [--json]\n    Omit the name to move this conversation, including one from My Bots. Its process and directory stay the same.\n  shifu new <agent> [cwd] --task <name-or-id> [--project <folder>] [--json]",
     )
 }
 
@@ -40,7 +40,7 @@ fn target<'a>(file: &'a TaskFile, key: &str, folder: Option<&str>) -> Res<&'a Ta
 
 fn ensure_user_task(cfg: &Config, path: &str, setup: bool) -> Res<()> {
     if setup || crate::taskmode::is_own_dir(&cfg.home, path) {
-        return Err(crate::lang::tr("不能移动安装任务或常驻角色。", "Setup and resident roles cannot be regrouped.").into());
+        return Err(crate::lang::tr("请选择普通任务，不能以安装任务或「我的 Bot」为目标。", "Choose a regular task. Setup and My Bots cannot be destinations.").into());
     }
     Ok(())
 }
@@ -172,7 +172,7 @@ pub fn run(args: &[String]) -> Res<()> {
             let id = create(&cfg, &mut file, path, name)?;
             show(file.tasks.iter().find(|t| t.id == id).unwrap(), None, json);
         }
-        (["where"] | ["where", _], None, None) | (["move", _], _, Some(_)) => {
+        (["where"] | ["where", _], None, None) | (["move"] | ["move", _], _, Some(_)) => {
             let name = words.get(1).map(|s| s.to_string()).or_else(|| std::env::var("SHIFU_ID").ok())
                 .ok_or(crate::lang::tr("在 Shifu 外请指定对话名。", "Pass a conversation name outside Shifu."))?;
             agent::check_name(&name)?;
@@ -180,7 +180,10 @@ pub fn run(args: &[String]) -> Res<()> {
             let owner = file.tasks.iter().find(|t| t.agents.contains(&name))
                 .ok_or_else(|| crate::trf!("对话 {name} 尚无侧栏任务", "No sidebar task for {name}"))?;
             if let Some(key) = key {
-                ensure_user_task(&cfg, &owner.project, owner.setup)?;
+                // Like dragging a tab out of My Bots, leave the pinned task and its folder in place.
+                if owner.setup {
+                    return Err(crate::lang::tr("不能移出安装任务中的对话。", "Cannot move a conversation out of a setup task.").into());
+                }
                 let dest = target(&file, key, folder)?;
                 ensure_user_task(&cfg, &dest.project, dest.setup)?;
                 if owner.id != dest.id {

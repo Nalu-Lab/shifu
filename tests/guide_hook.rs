@@ -44,9 +44,9 @@ fn new_claude_and_codex_receive_a_short_session_context() {
         assert!(context.contains("shifu ask") && context.contains("shifu reply"), "{context}");
         assert!(context.contains("browser guide"), "{context}");
         assert!(context.contains("API/CLI") && context.contains("截图"));
-        // Kept short: every conversation reads it at start. The program's path is part of it; the line on asking the
-        // person (`shifu ask --you`, decision queue step 3) added about 50 characters.
-        assert!(context.chars().count() < 560, "{} characters: {context}", context.chars().count());
+        // Measure the installed context independently of the worktree's build path.
+        let installed = context.replacen(&shifu::launch::sh_quote(env!("CARGO_BIN_EXE_shifu")), "'/Applications/Shifu.app/Contents/Resources/bin/shifu'", 1);
+        assert!(installed.chars().count() < 560, "{} characters", installed.chars().count());
         let record: Value = serde_json::from_str(&fs::read_to_string(path.join("agents/agent.json")).unwrap()).unwrap();
         assert_eq!(record["session_id"], "s-1");
         assert_eq!(record["status"], "idle");
@@ -183,6 +183,7 @@ fn the_pinned_roles_are_not_asked_to_draft_a_goal() {
         ]}).to_string()).unwrap();
         let text = context(&hook(&path, "codex", "SessionStart", json!({"session_id":"s-1","source":"startup"})));
         assert!(text.contains("computer guide"), "{role}: {text}");
+        assert!(text.contains("shifu tree") && text.contains("shifu move --task <ID>"), "{role}: {text}");
         assert!(!text.contains("起草") && !text.contains("goals/"), "{role}: {text}");
         let restarted = home(&format!("role-{role}-clear"), "codex", Some("old"));
         fs::write(restarted.join("tasks.json"), json!({"current":"t-1","tasks":[
