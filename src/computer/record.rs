@@ -585,7 +585,10 @@ impl Relay {
             let helper = response["result"]["supports"]["surfaces"]["menubar"] == true;
             response["result"]["supports"]["surfaces"]["menubar"] = json!(helper && granted);
         }
-        let pending = match (&result, kind) {
+        // What is recorded once the helper answers (or does not): screen changes, and a look at the menu bar, which
+        // changes nothing but shows every app's icons.
+        let recorded = kind.or_else(|| super::grants::wants_menubar(&method, &request["params"]).then_some("zoom"));
+        let pending = match (&result, recorded) {
             (Ok(response), Some(kind)) => Some(Pending::Record { request, caller, kind, response: response.clone() }),
             (Err(e), Some(kind)) => {
                 let response = json!({"ok":false,"error":{"code":"transport_error","message":e}});
@@ -594,10 +597,6 @@ impl Relay {
             // The refusal of the typing question, or of any read marked `preparing`, ends what the CLI was preparing,
             // and the CLI records it once, as the action.
             (Ok(response), None) if PROTECTION_CODES.contains(&response["error"]["code"].as_str().unwrap_or("")) && method != "typingState" && !caller.preparing => {
-                Some(Pending::Record { request, caller, kind: read_kind(&method), response: response.clone() })
-            }
-            // A look at the menu bar is recorded like an action, whatever came of it: it shows every app's icons.
-            (Ok(response), None) if super::grants::wants_menubar(&method, &request["params"]) && !caller.preparing => {
                 Some(Pending::Record { request, caller, kind: read_kind(&method), response: response.clone() })
             }
             // Only an observation the caller receives becomes the window's last seen state: a poll does not.
@@ -700,7 +699,9 @@ impl Relay {
             }
         }
         let ok = response["ok"] == true;
-        let app = snapshot["app"]["name"].as_str().map(str::to_string).or_else(|| params["app"].as_str().map(str::to_string));
+        let app = snapshot["app"]["name"].as_str().map(str::to_string).or_else(|| params["app"].as_str().map(str::to_string))
+            // No app is the target of a look at the menu bar: the panel names the menu bar instead.
+            .or_else(|| (kind == "zoom" && params["menubar"] == true).then(|| "Menu bar".to_string()));
         let mut entry = json!({
             "v": 1,
             "id": id,

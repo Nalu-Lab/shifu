@@ -1196,17 +1196,24 @@ fn the_menu_bar_strip_needs_a_grant_that_includes_it_and_every_look_is_recorded(
     }).unwrap();
     assert_eq!(looked["ok"], true);
     assert_eq!(sent.borrow()["params"]["grantScope"], json!({"bundleIds":[],"menubar":true}));
-    let recorded: Vec<Value> = lines(&dir).iter().map(|l| json!([l["conversation"], l["kind"], l["summary"], l["ok"], l["error"]["code"], l["before"], l["after"]])).collect();
+    // A helper that is lost meanwhile may have captured the strip already: recorded too.
+    let lost = relay.handle_current(with_tokens(json!({"id":1,"method":"zoom","conversation":"claude-m","params":{"menubar":true,"session":"s"}}), &menubar),
+        |_| Err("the helper did not answer".into()));
+    assert!(lost.is_err());
+    let recorded: Vec<Value> = lines(&dir).iter().map(|l| json!([l["conversation"], l["kind"], l["app"], l["summary"], l["ok"], l["error"]["code"], l["before"], l["after"]])).collect();
     assert_eq!(recorded, [
-        json!(["claude-a", "zoom", "look at the menu bar", false, "grant_scope", null, null]),
-        json!(["claude-a", "zoom", "look at the menu bar", false, "grant_required", null, null]),
-        json!(["claude-m", "zoom", "look at the menu bar of display 2", true, null, null, null]),
+        json!(["claude-a", "zoom", "Menu bar", "look at the menu bar", false, "grant_scope", null, null]),
+        json!(["claude-a", "zoom", "Menu bar", "look at the menu bar", false, "grant_required", null, null]),
+        json!(["claude-m", "zoom", "Menu bar", "look at the menu bar of display 2", true, null, null, null]),
+        json!(["claude-m", "zoom", "Menu bar", "look at the menu bar", false, "transport_error", null, null]),
     ]);
     assert!(!dir.join("actions/shots").exists(), "no image of the menu bar is kept");
     // A window or display zoom of the same grant is no look at the menu bar: its scope says no, and it is not recorded.
     relay.handle_current(with_tokens(json!({"id":1,"method":"zoom","params":{"display":1,"x":0,"y":0,"width":5,"height":5,"session":"s"}}), &apps_only),
         |r| { assert_eq!(r["params"]["grantScope"]["menubar"], false); Ok(json!({"id":1,"ok":true,"result":{}})) }).unwrap();
-    assert_eq!(lines(&dir).len(), 3);
+    relay.handle_current(with_tokens(json!({"id":1,"method":"zoom","params":{"display":1,"x":0,"y":0,"width":5,"height":5,"session":"s"}}), &apps_only),
+        |_| Err("the helper did not answer".into())).unwrap_err();
+    assert_eq!(lines(&dir).len(), 4);
     let _ = fs::remove_dir_all(&dir);
 }
 
