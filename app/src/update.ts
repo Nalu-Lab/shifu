@@ -119,6 +119,8 @@ let card: HTMLElement | null = null;
 let installing = false;
 let availableVersion: string | null = null;
 let entry: HTMLButtonElement | null = null;
+/** A manual check is waiting for `update_check`: another click opens its card instead of asking again. */
+let asking = false;
 
 /** Keep the same card and its live progress listener when it is tucked into the toolbar. */
 function setCardOpen(open: boolean, moveFocus = true): void {
@@ -139,53 +141,65 @@ function button(label: string, primary: boolean, run: () => void): HTMLButtonEle
   return b;
 }
 
+/** Fills the card. One that is already up is filled in place: it stays open or minimized, and its head (with the
+ *  focus, if the Minimize button has it) is kept. */
 function showCard(heading: string, fill: (body: HTMLElement) => void): void {
-  card?.remove();
-  card = document.createElement("div");
-  card.className = "update-card";
-  card.id = "update-card";
-  card.setAttribute("role", "dialog");
-  card.setAttribute("aria-labelledby", "update-card-title");
-  card.setAttribute("aria-live", "polite");
-  const head = document.createElement("div");
-  head.className = "update-head";
-  const title = document.createElement("strong");
-  title.className = "update-title";
-  title.id = "update-card-title";
-  title.textContent = heading;
-  const collapse = button(tr("收起", "Minimize"), false, () => setCardOpen(false));
-  collapse.classList.add("update-collapse");
-  collapse.title = tr("收起到左侧工具栏", "Minimize to the left toolbar");
-  head.append(title, collapse);
-  card.append(head);
-  card.addEventListener("keydown", (event) => {
-    if (event.key === "Escape") {
-      event.stopPropagation();
-      setCardOpen(false);
-    }
-  });
+  if (!card) {
+    card = document.createElement("div");
+    card.className = "update-card";
+    card.id = "update-card";
+    card.setAttribute("role", "dialog");
+    card.setAttribute("aria-labelledby", "update-card-title");
+    card.setAttribute("aria-live", "polite");
+    const head = document.createElement("div");
+    head.className = "update-head";
+    const title = document.createElement("strong");
+    title.className = "update-title";
+    title.id = "update-card-title";
+    const collapse = button(tr("收起", "Minimize"), false, () => setCardOpen(false));
+    collapse.classList.add("update-collapse");
+    collapse.title = tr("收起到左侧工具栏", "Minimize to the left toolbar");
+    head.append(title, collapse);
+    card.append(head);
+    card.addEventListener("keydown", (event) => {
+      if (event.key === "Escape") {
+        event.stopPropagation();
+        setCardOpen(false);
+      }
+    });
+    document.body.append(card);
+  }
+  const head = card.firstElementChild!;
+  while (head.nextSibling) head.nextSibling.remove();
+  head.querySelector(".update-title")!.textContent = heading;
   fill(card);
-  document.body.append(card);
   paintEntry();
 }
 
-function showMessage(text: string): void {
+function closeCard(): void {
+  card?.remove();
+  card = null;
+  paintEntry();
+  entry?.focus({ preventScroll: true });
+}
+
+/** A line of text with its buttons, if any (none while checking). */
+function showMessage(text: string, ...actions: HTMLButtonElement[]): void {
   availableVersion = null;
   showCard(tr("Shifu 更新", "Shifu Updates"), (body) => {
     const p = document.createElement("p");
     p.className = "update-message";
     p.textContent = text;
+    body.append(p);
+    if (!actions.length) return;
     const row = document.createElement("div");
     row.className = "update-actions";
-    row.append(button(tr("好", "OK"), true, () => {
-      body.remove();
-      card = null;
-      paintEntry();
-      entry?.focus({ preventScroll: true });
-    }));
-    body.append(p, row);
+    row.append(...actions);
+    body.append(row);
   });
 }
+
+const okButton = (): HTMLButtonElement => button(tr("好", "OK"), true, closeCard);
 
 function showAvailable(check: UpdateCheck): void {
   availableVersion = check.version;
@@ -243,29 +257,38 @@ function showAvailable(check: UpdateCheck): void {
   });
 }
 
+/** A manual check puts up its card at once and fills it in place with the answer, open or minimized as the user
+ *  left it; another manual check while it waits opens that card. The automatic one shows only a new release. */
 async function check(manual: boolean): Promise<void> {
-  if (installing || (!manual && card)) {
+  if (installing || asking || (!manual && card)) {
     if (manual) setCardOpen(true);
     return;
   }
-  const previous = card;
-  const wasOpen = previous && !previous.hidden;
-  // A late check must not replace a card the user has already opened, minimized or started downloading.
-  const superseded = () => card !== previous || installing || (wasOpen && previous.hidden);
+  if (manual) {
+    showMessage(tr("正在检查更新…", "Checking for updates…"));
+    setCardOpen(true);
+  }
+  const shown = card;
+  // A late answer must not replace a card that has changed since, or one that is downloading.
+  const superseded = () => card !== shown || installing;
   let result: UpdateCheck | null;
+  if (manual) asking = true;
   try {
     result = await invoke<UpdateCheck | null>("update_check", { manual });
   } catch (error) {
     if (!manual) console.warn("update check:", error);
-    else if (!superseded()) showMessage(String(error));
+    else if (!superseded())
+      showMessage(String(error), button(tr("好", "OK"), false, closeCard), button(tr("再试一次", "Try Again"), true, checkForUpdates));
     return;
+  } finally {
+    if (manual) asking = false;
   }
-  if (!result || superseded()) return;
-  if (result.status === "available") showAvailable(result);
-  else if (manual && result.status === "latest")
-    showMessage(tr(`Shifu ${result.current} 已是最新版本。`, `Shifu ${result.current} is up to date.`));
-  else if (manual && result.message) showMessage(result.message);
-  if (manual && card !== previous) setCardOpen(true);
+  if (superseded()) return;
+  if (result?.status === "available") showAvailable(result);
+  else if (!manual) return;
+  else if (result?.status === "latest")
+    showMessage(tr(`Shifu ${result.current} 已是最新版本。`, `Shifu ${result.current} is up to date.`), okButton());
+  else showMessage(result?.message ?? tr("没有拿到检查结果。", "The check returned no result."), okButton());
 }
 
 function paintEntry(): void {
@@ -297,7 +320,8 @@ export function updateButton(): HTMLButtonElement {
   return entry;
 }
 
-/** The menu item: always asks, and says so when there is nothing new or the check failed. */
+/** The menu item: asks (or opens the card of the check still waiting), and says so when there is nothing new or the
+ *  check failed. */
 export function checkForUpdates(): void {
   void check(true);
 }
