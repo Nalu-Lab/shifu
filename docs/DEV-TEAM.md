@@ -25,8 +25,8 @@ agent can be given the same file to read.
    merged like any other pull request.
 3. One Builder per change, each in its own workspace (`shifu workspace create`). At most three or four agents run at
    once.
-4. The Builder runs `codex review --base origin/main`, records the findings and what it did about each in the
-   description, and marks the pull request ready.
+4. The Builder runs `codex review --base origin/main` once, while its full suites run, records the findings and
+   what it did about each in the description, and marks the pull request ready.
 5. The Reviewer reads that head commit and posts a verdict. The preferred Reviewer is a model the Builder is not:
    `scripts/dev/review-pr.sh <pr> <worktree>` runs a fresh Codex session. Findings go back to the same Builder; a new
    head needs a new verdict.
@@ -124,6 +124,42 @@ kept here.
     Eddie once, then.
   - A pull request description never contains "close", "fix" or "resolve" followed by an issue number unless it
     means it: GitHub closes the issue even when the sentence says it does not.
+- **Eval 3 (December 18, 2026): fewer hours from issue to merge.** Eddie: "really need to improve efficiency".
+  #478 took 4 h 15 min and ten independent reviews, #496 3 h 49 min and four; each round was a fix, the full local
+  suites, a fresh review and a 12–15 minute CI browser job, one after another. #496's first design held and replayed
+  every mouse gesture; the one that passed changes only a plain click. The 0.4.32 package check took 83 minutes,
+  part of it rebuilding 0.4.31 to compare (the Lead estimated about 40 minutes, Codex about 7; the next release
+  measures it). An independent Codex read of the same raw data agreed that #478 and #496 drew 12 of the 15 blocked
+  reviews and that patching each new case, instead of redesigning, was the waste; it also found that the Builders'
+  own Codex runs caught real problems on #496 and #498, and that #498 sat about 46 minutes waiting for #493. Then the
+  Codex run for this eval sat two days waiting for input that never came, and the Lead waited on it while a P2 was
+  open. Changes:
+  - Smallest design first. For a change to mouse, keyboard or timing handling, or to cleanup of files and processes,
+    the brief says that only the case the issue names changes and every other path stays on main's code; the Builder
+    puts that design in three lines in the draft's description before writing the code, and the Lead checks it.
+  - The cut comes at the first blocking review, not the second, when its finding is a new case of a mechanism the
+    pull request itself added: the Builder removes the mechanism or narrows it to the issue's case, instead of
+    patching the case.
+  - A Builder runs `codex review` once (Eval 2 allowed two), at the same time as its full suites. After an
+    independent review, a fix round reruns the unit suites and the scene files the fix touches; CI runs the full
+    browser list.
+  - The package check measures the last release from its published zip and never builds it.
+  - CI runs the desktop browser scenes in parallel jobs (#501).
+  - A background `codex exec` outside `review-pr.sh` gets `< /dev/null` and a time limit, and the Lead checks within
+    a minute that it is working. Waiting on one background job never holds up other open work.
+  - The next eval checks whether one Builder `codex review` lets more through to the independent review; if blocked
+    reviews rise, the second run comes back.
+  - Goals, measured at every eval on #454 from GitHub's own times (today's figure in brackets):
+    1. A P1 or P2 fix started the day it is filed merges within 1.5 hours, as a median [3.2 h over 7 issues], and
+       none takes over 3 hours without the Lead cutting it back or asking Eddie [4 of 7 did].
+    2. Blocked independent reviews average at most 0.5 per merged pull request [15 over 12], and none needs more than
+       three reviews [#478 needed ten, #496 four].
+    3. The slowest CI check of a push takes at most 6 minutes [12.4–15.4 min].
+    4. A Builder marks a P2 fix ready within an hour of starting [80–116 min].
+    5. A release is offered in the app within 90 minutes of its pull request opening, and the package check takes
+       at most 30 minutes [83 min].
+    6. Speed does not cost quality: no P0 or P1 reaches a release, and the P2s that Eddie or the post-release check
+       find after a release do not rise [0.4.31: three, #491, #494 and #495].
 
 ## What every role keeps to
 

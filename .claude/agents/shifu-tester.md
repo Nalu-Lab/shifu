@@ -22,7 +22,8 @@ Your brief asks for one of two jobs.
   window). Build the `.app` only. Skip any step that needs a secret, and say so.
 - Measure, with the commands: the `.app` on disk and its largest parts; a compressed size comparable to the
   download; the same for the last published release (`gh release download`, read-only: it is the zip that
-  `scripts/release/package.sh` makes; unpack it into an empty folder of your own). Give a before and after table. Note the build
+  `scripts/release/package.sh` makes; unpack it into an empty folder of your own). Measure the last release from
+  that zip only: never build it. Give a before and after table. Note the build
   time, and anything in the workflow (timeouts, steps that expect symbols or particular file names) that the
   changes could break.
 - Check the bundle without launching it: every asset the web files reference exists; the bundled CLI and relay

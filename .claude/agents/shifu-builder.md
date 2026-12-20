@@ -35,6 +35,12 @@ Before you change anything, read AGENTS.md, CONTRIBUTING.md and docs/DEV-TEAM.md
   clippy as CI runs it (`scripts/dev/clippy.sh`, with the Rust release CI pins), and
   `swift test --package-path native/computer-use-macos` if Swift changed; a `changelog.d/<branch name>.md` note,
   Chinese line first then English (CONTRIBUTING.md section 2); the docs that describe the behaviour you changed.
+- After an independent review sends the pull request back, rerun the unit suites and the scene files your fix
+  touches, not the whole browser list: CI runs that.
+- For a change to mouse, keyboard or timing handling, or to cleanup of files and processes: change only the case
+  the issue names and keep every other path on main's code. Write that design in three lines in the draft's
+  description before the code. When a review finds a new case of a mechanism your change added, remove the
+  mechanism or narrow it to the issue's case; do not patch the case.
 - Delete large build output you made (throwaway target folders) before you finish.
 
 ## The pull request
@@ -42,12 +48,11 @@ Before you change anything, read AGENTS.md, CONTRIBUTING.md and docs/DEV-TEAM.md
 1. Commit; the message ends with the `Co-Authored-By` line of the model you run on.
 2. Push and open it as a draft early: `gh pr create --draft --base main`. The description ends with
    `🤖 Generated with [Claude Code](https://claude.com/claude-code)`.
-3. Codex review: in your workspace run `codex review --base origin/main < /dev/null > <file> 2>&1` (it takes a few
-   minutes). Fix each finding or answer it with a reason. Add a "Codex review" section to the description: the
-   commit it read, one row per finding (priority, short title) and what you did. If you pushed fixes, run it once
-   more and record that too. Two runs in all, never more. Rank what the second run reports under AGENTS.md rule 4
-   (a finding from reading code is P3 unless someone has seen it happen, or it is a security hole or a way to lose
-   data), fix the P0s and P1s that are left without running it again, and name them in your report.
+3. Codex review: in your workspace run `codex review --base origin/main < /dev/null > <file> 2>&1` once, started
+   at the same time as your full suites (it takes a few minutes). Rank each finding under AGENTS.md rule 4 (a
+   finding from reading code is P3 unless someone has seen it happen, or it is a security hole or a way to lose
+   data); fix the P0s and P1s without running it again, and answer the rest with a reason. Add a "Codex review"
+   section to the description: the commit it read, one row per finding (priority, short title) and what you did.
 4. `gh pr ready`. Do not merge, do not post a verdict on your own work, do not use `--auto` or
    `gh pr update-branch`. Leave the workspace in place: the reviewer's findings come back to you.
 
