@@ -77,7 +77,7 @@ pub fn validate(method: &str, params: &Value) -> Result<(), String> {
 
 /// The keys each new observation request takes; anything else is refused rather than silently ignored.
 const DESKTOP_KEYS: &[&str] = &["session", "display", "noScreenshot", "screenshotFormat", "screenshotScale", "screenshotMaxEdge", "backgroundOnly"];
-const ZOOM_KEYS: &[&str] = &["session", "app", "windowId", "display", "x", "y", "width", "height", "screenshotFormat", "backgroundOnly"];
+const ZOOM_KEYS: &[&str] = &["session", "app", "windowId", "display", "menubar", "x", "y", "width", "height", "screenshotFormat", "backgroundOnly"];
 /// Methods that act on a window and return its snapshot, so they can carry element frames.
 const WINDOW_SNAPSHOT_METHODS: &[&str] = &["getAppState", "click", "performSecondaryAction", "setValue", "typeText", "pasteText", "pressKey", "hotkey", "scroll", "drag"];
 
@@ -92,6 +92,13 @@ fn validate_observation(method: &str, params: &Value) -> Result<(), String> {
     };
     match method {
         "getDesktopState" => only(DESKTOP_KEYS)?,
+        "zoom" if params["menubar"] == true => {
+            only(ZOOM_KEYS)?;
+            // The menu bar strip of a display (the main one without --display): a fixed region, no window.
+            for key in ["app", "windowId", "x", "y", "width", "height"] {
+                if !params[key].is_null() { return Err(crate::trf!("zoom --menubar 只拍菜单栏这一条，不接受 {key}", "zoom --menubar captures the menu bar strip only; it does not take {key}")); }
+            }
+        }
         "zoom" => {
             only(ZOOM_KEYS)?;
             // A window (--app and --window-id) or a display (--display, answered with needs_grants until grants).
@@ -282,6 +289,8 @@ pub fn execute_gated(mut request: Value, gate: &Gate, mut call: impl FnMut(Value
         (params["restoreWindow"] == true || params["foregroundFallback"] == true, "input", "foregroundRestore", "feature_unsupported", crate::lang::tr("前台操作后还原原应用、窗口和鼠标位置", "restoring the previous app, window and mouse position after foreground actions")),
         (request["method"] == "getDesktopState", "observation", "desktopState", "feature_unsupported", crate::lang::tr("桌面状态与显示器截图", "desktop state and display screenshots")),
         (request["method"] == "zoom", "observation", "zoom", "feature_unsupported", crate::lang::tr("窗口区域放大", "zooming into a window region")),
+        // An older helper would read --menubar as a window or display zoom and refuse it confusingly.
+        (request["method"] == "zoom" && params["menubar"] == true, "surfaces", "menubar", "feature_unsupported", crate::lang::tr("菜单栏截图", "the menu bar strip")),
         (params["elementFrames"] == true, "observation", "screenshotPixelFrames", "feature_unsupported", crate::lang::tr("控件截图像素框", "element frames in screenshot pixels")),
         // An older helper would ignore the ID and click a screen that may have changed.
         (!params["captureId"].is_null(), "actions", "captureId", "feature_unsupported", crate::lang::tr("截图 captureId 核对", "checking a screenshot's captureId")),
@@ -1177,6 +1186,28 @@ mod tests {
         assert_eq!(r["error"]["code"], "needs_grants");
         assert_eq!(r["error"]["recovery"], "window_capture");
         assert_eq!(r["result"]["recovery"]["nextStep"], "window_capture");
+    }
+    #[test]
+    fn a_menu_bar_zoom_goes_only_to_a_helper_that_reports_it() {
+        // A helper from before the strip, or a caller whose grant leaves it out (the relay reports false then): the
+        // zoom is not sent.
+        for surfaces in [json!({}), json!({"menubar":false})] {
+            let mut sent = Vec::new();
+            let r = execute(request("zoom", json!({"menubar":true})), |q| {
+                sent.push(q["method"].as_str().unwrap().to_owned());
+                Ok(json!({"ok":true,"result":{"supports":{"observation":{"zoom":true},"surfaces":surfaces}}}))
+            }).unwrap();
+            assert_eq!((r["error"]["code"].clone(), r["result"]["unsupported"].clone()), (json!("feature_unsupported"), json!("surfaces.menubar")));
+            assert_eq!(sent, ["handshake"]);
+        }
+        let mut sent = Vec::new();
+        let r = execute(request("zoom", json!({"menubar":true})), |q| {
+            sent.push(q["method"].as_str().unwrap().to_owned());
+            if q["method"] == "handshake" { return Ok(json!({"ok":true,"result":{"supports":{"observation":{"zoom":true},"surfaces":{"menubar":true}}}})); }
+            assert_eq!(q["params"]["menubar"], true);
+            Ok(json!({"ok":true,"result":{"screenshot":{"menubar":true}}}))
+        }).unwrap();
+        assert_eq!((r["ok"].clone(), sent), (json!(true), vec!["handshake".to_string(), "zoom".to_string()]));
     }
     #[test]
     fn every_read_inside_a_wait_may_be_discarded() {

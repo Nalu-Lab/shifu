@@ -160,8 +160,8 @@ pub const HELP: &str = "shifu computer — 操作本机窗口，不依赖 Orca
   install                       把 Shifu 自带的辅助程序装到 ~/Applications（首次操作时也会自动装）
   capabilities / list-apps / permissions / stop
   stop-all                      让所有 Agent 停止改变屏幕（任何人可用）；resume 由本人恢复，macOS 确认本人
-  request --app <bundle-id>[,…] [--foreground] [--for 2h] --reason <为什么>
-                                申请操作这些应用，由本人在 Shifu 桌面应用里批准（最长 24h）；
+  request --app <bundle-id>[,…] [--foreground] [--menubar] [--for 2h] --reason <为什么>
+                                申请操作这些应用（--menubar：另外看菜单栏；只看菜单栏时可不给 --app），由本人在 Shifu 桌面应用里批准（最长 24h）；
                                 授权绑定 Shifu 启动 Agent 时给的令牌 SHIFU_COMPUTER_TOKEN
   revoke [--conversation <名字> | --all]   收回授权（任何人可用）；不加选项收回自己令牌的
   list-windows --app <bundle-id|pid:PID|应用名>
@@ -174,6 +174,7 @@ pub const HELP: &str = "shifu computer — 操作本机窗口，不依赖 Orca
   zoom --app <应用> --window-id ID --x X --y Y --width 宽 --height 高 [--screenshot-format png|jpeg]
                                 窗口局部点的区域，按原生分辨率裁图
   zoom --display ID --x X --y Y --width 宽 --height 高   显示器上的区域（只含授权应用的窗口）
+  zoom --menubar [--display ID]  只拍屏幕最上面菜单栏这一条（默认主显示器），这一条里有什么都会拍到：各 App 的菜单栏图标、时钟、通知提示、伸进来的窗口顶边；授权要带 --menubar
   click --app <应用> --element-index N
   click --app <应用> --x X --y Y [--capture-id 截图的 captureId]
   set-value --app <应用> --element-index N --value <文字>
@@ -216,8 +217,9 @@ pub const HELP_EN: &str = "shifu computer — operate windows on this Mac, witho
   install                       install the helper Shifu ships into ~/Applications (also done on first use)
   capabilities / list-apps / permissions / stop
   stop-all                      stop every agent from changing the screen (anyone may); resume is the person's, confirmed by macOS
-  request --app <bundle-id>[,…] [--foreground] [--for 2h] --reason <why>
-                                ask to operate these apps; the person approves in the Shifu desktop app (24h at most);
+  request --app <bundle-id>[,…] [--foreground] [--menubar] [--for 2h] --reason <why>
+                                ask to operate these apps (--menubar: also look at the menu bar; --app may be left out for the menu bar alone);
+                                the person approves in the Shifu desktop app (24h at most);
                                 bound to the token Shifu gave the agent at start, SHIFU_COMPUTER_TOKEN
   revoke [--conversation <name> | --all]   take grants back (anyone may); with neither, your token's own
   list-windows --app <bundle-id|pid:PID|app name>
@@ -230,6 +232,7 @@ pub const HELP_EN: &str = "shifu computer — operate windows on this Mac, witho
   zoom --app <app> --window-id ID --x X --y Y --width W --height H [--screenshot-format png|jpeg]
                                 a region in window points, cropped at native resolution
   zoom --display ID --x X --y Y --width W --height H   a region of a display (the granted apps' windows only)
+  zoom --menubar [--display ID]  the menu bar strip at the top of the screen only (main display by default), whatever is in it: every app's menu bar icons, the clock, notification indicators, the top edge of any window reaching into it; needs a grant asked with --menubar
   click --app <app> --element-index N
   click --app <app> --x X --y Y [--capture-id the screenshot's captureId]
   set-value --app <app> --element-index N --value <text>
@@ -437,7 +440,8 @@ fn grant_precheck(request: &Value, fixed: &std::path::Path, now: std::time::Syst
         Ok(grant) => grant,
     };
     if let Err(refusal) = grants::check_task(fixed, &grant, now) { return Some(refusal); }
-    (record::needs_foreground_grant(method, &request["params"]) && !grant.foreground).then(grants::foreground_refusal)
+    if record::needs_foreground_grant(method, &request["params"]) && !grant.foreground { return Some(grants::foreground_refusal()); }
+    (grants::wants_menubar(method, &request["params"]) && !grant.menubar).then(grants::menubar_refusal)
 }
 
 /// Saves the response's screenshot, writes and flushes the response, and only then tells the relay whether the
@@ -587,6 +591,7 @@ pub fn request(args: &[String], namespace: &str) -> Result<Value, String> {
             "--x" => ("x", "number"), "--y" => ("y", "number"),
             "--width" => ("width", "number"), "--height" => ("height", "number"),
             "--display" => ("display", "integer"), "--capture-id" => ("captureId", "text"),
+            "--menubar" if command == "zoom" => ("menubar", "bool"),
             "--element-frames" => ("elementFrames", "bool"),
             "--from-x" => ("fromX", "number"), "--from-y" => ("fromY", "number"),
             "--to-x" => ("toX", "number"), "--to-y" => ("toY", "number"),
@@ -643,7 +648,7 @@ pub fn request(args: &[String], namespace: &str) -> Result<Value, String> {
         };
         params[key] = value;
     }
-    let display_zoom = command == "zoom" && !params["display"].is_null();
+    let display_zoom = command == "zoom" && (!params["display"].is_null() || params["menubar"] == true);
     if !matches!(command, "capabilities" | "list-apps" | "stop" | "get-desktop-state") && !display_zoom && params["app"].as_str().is_none_or(|s| s.trim().is_empty()) {
         return Err(crate::lang::tr("请用 --app 明确要操作的应用", "Name the app to operate with --app").into());
     }
@@ -747,7 +752,7 @@ mod tests {
         assert!(grant_precheck(&request(&args(&["capabilities"]), "a").unwrap(), &control, now).is_none(), "capabilities needs no grant");
         assert!(grant_precheck(&request(&args(&["stop"]), "a").unwrap(), &control, now).is_none(), "stop needs no grant");
         let me = grants::Caller { name: "a".into(), key: "a".into() };
-        let ask = grants::Ask { apps: vec!["com.apple.TextEdit".into()], foreground: false, duration: grants::DEFAULT_DURATION, reason: "x".into() };
+        let ask = grants::Ask { apps: vec!["com.apple.TextEdit".into()], foreground: false, menubar: false, duration: grants::DEFAULT_DURATION, reason: "x".into() };
         let token = grants::sha256_hex("launch a");
         let home = control.join("shifu-home");
         grants::register_launch(&control, &token, &home, "a", None, now).unwrap();
@@ -1326,6 +1331,57 @@ mod tests {
         // The helper answers needs_grants while display capture is off; the CLI only shapes the request.
         let r = request(&args(&["zoom", "--display", "69733382", "--x", "0", "--y", "0", "--width", "200", "--height", "100"]), "a").unwrap();
         assert_eq!(r["params"], json!({"display":69733382u32, "x":0.0, "y":0.0, "width":200.0, "height":100.0, "session":"a"}));
+    }
+
+    #[test]
+    fn a_menu_bar_zoom_takes_a_display_or_none_and_no_region() {
+        let r = request(&args(&["zoom", "--menubar"]), "a").unwrap();
+        assert_eq!((r["method"].clone(), r["params"].clone()), (json!("zoom"), json!({"menubar":true, "session":"a"})));
+        let r = request(&args(&["zoom", "--menubar", "--display", "5", "--screenshot-format", "jpeg"]), "a").unwrap();
+        assert_eq!(r["params"], json!({"menubar":true, "display":5, "screenshotFormat":"jpeg", "session":"a"}));
+        for words in [
+            vec!["zoom", "--menubar", "--x", "1"],
+            vec!["zoom", "--menubar", "--x", "0", "--y", "0", "--width", "10", "--height", "10"],
+            vec!["zoom", "--menubar", "--app", "com.apple.TextEdit"],
+            vec!["zoom", "--menubar", "--app", "com.apple.TextEdit", "--window-id", "7"],
+            vec!["zoom", "--menubar", "--no-screenshot"],
+            vec!["zoom", "--menubar", "--screenshot-scale", "0.5"],
+            vec!["zoom", "--menubar", "--menubar"],
+            // Only zoom takes it: no other command captures the strip.
+            vec!["get-desktop-state", "--menubar"],
+            vec!["get-app-state", "--app", "x", "--menubar"],
+            vec!["click", "--app", "x", "--x", "1", "--y", "1", "--menubar"],
+            vec!["zoom"],
+        ] { assert!(request(&args(&words), "a").is_err(), "{words:?}"); }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn the_cli_refuses_a_menu_bar_zoom_unless_the_grant_includes_it() {
+        let control = crate::test_common::test_dir::root().join(format!("shifu-precheck-menubar-{}", std::process::id()));
+        std::fs::create_dir_all(crate::test_common::test_dir::root()).unwrap();
+        std::fs::create_dir(&control).unwrap();
+        let now = std::time::SystemTime::now();
+        let granted = |name: &str, apps: &[&str], menubar: bool| -> Value {
+            let token = grants::sha256_hex(&format!("launch {name}"));
+            grants::register_launch(&control, &token, &control.join("shifu-home"), name, None, now).unwrap();
+            let ask = grants::Ask { apps: apps.iter().map(|a| a.to_string()).collect(), foreground: false, menubar,
+                duration: grants::DEFAULT_DURATION, reason: "x".into() };
+            let asked = grants::request(&control, &grants::Caller { name: name.into(), key: name.into() }, &token, None, &ask, now).unwrap();
+            grants::approve(&control, asked["result"]["requestId"].as_str().unwrap(), now).unwrap();
+            json!([token])
+        };
+        let with = |words: &[&str], tokens: &Value| { let mut r = request(&args(words), "a").unwrap(); r["grantTokens"] = tokens.clone(); r };
+        let apps_only = granted("a", &["com.apple.TextEdit"], false);
+        let refused = grant_precheck(&with(&["zoom", "--menubar"], &apps_only), &control, now).expect("refused");
+        assert_eq!((&refused["error"]["code"], &refused["result"]["recovery"]["nextStep"]), (&json!("grant_scope"), &json!("request_grant")));
+        assert!(refused["error"]["message"].as_str().unwrap().contains("--menubar"), "{refused}");
+        // The same grant's display zoom is not the menu bar.
+        assert!(grant_precheck(&with(&["zoom", "--display", "1", "--x", "0", "--y", "0", "--width", "5", "--height", "5"], &apps_only), &control, now).is_none());
+        // A grant that includes it, with apps or alone.
+        assert!(grant_precheck(&with(&["zoom", "--menubar"], &granted("b", &["com.apple.TextEdit"], true)), &control, now).is_none());
+        assert!(grant_precheck(&with(&["zoom", "--menubar", "--display", "3"], &granted("c", &[], true)), &control, now).is_none());
+        let _ = std::fs::remove_dir_all(&control);
     }
 
     #[test]

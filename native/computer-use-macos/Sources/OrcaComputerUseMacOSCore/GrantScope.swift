@@ -4,9 +4,13 @@
 public struct GrantScope: Equatable, Sendable {
     /// Lowercased: bundle IDs compare without case, as `DisclosurePolicy.isBlocked` does.
     public let bundleIds: Set<String>
+    /// Whether the grant includes the menu bar strip (`grantScope.menubar`, from `shifu computer request --menubar`):
+    /// only then does `zoom --menubar` capture it. Missing means no.
+    public let menubar: Bool
 
-    public init(bundleIds: [String]) {
+    public init(bundleIds: [String], menubar: Bool = false) {
         self.bundleIds = Set(bundleIds.map { $0.lowercased() })
+        self.menubar = menubar
     }
 
     /// Whether an app with this bundle ID is inside the grant. An app without one never is.

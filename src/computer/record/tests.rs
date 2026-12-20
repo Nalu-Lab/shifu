@@ -880,7 +880,7 @@ fn launch_token(name: &str) -> String { grants::sha256_hex(&format!("launch {nam
 fn approved(dir: &Path, name: &str, apps: &[&str], foreground: bool, duration: Duration) -> Vec<String> {
     launched(dir, name);
     let me = grants::Caller { name: name.into(), key: name.into() };
-    let ask = grants::Ask { apps: apps.iter().map(|a| a.to_string()).collect(), foreground, duration, reason: "test".into() };
+    let ask = grants::Ask { apps: apps.iter().map(|a| a.to_string()).collect(), foreground, menubar: false, duration, reason: "test".into() };
     let asked = grants::request(dir, &me, &launch_token(name), None, &ask, fixed_time()).unwrap();
     grants::approve(dir, asked["result"]["requestId"].as_str().unwrap(), fixed_time()).unwrap();
     vec![launch_token(name)]
@@ -919,7 +919,7 @@ fn a_caller_without_a_grant_sees_nothing_and_is_recorded() {
     let refused = relay.handle_current(with_tokens(reads[0].clone(), &["0".repeat(64)]), |_| panic!("sent")).unwrap();
     assert_eq!(refused["error"]["code"], "grant_required");
     let me = grants::Caller { name: "a".into(), key: "a".into() };
-    let ask = grants::Ask { apps: vec!["com.apple.TextEdit".into()], foreground: false, duration: grants::DEFAULT_DURATION, reason: "x".into() };
+    let ask = grants::Ask { apps: vec!["com.apple.TextEdit".into()], foreground: false, menubar: false, duration: grants::DEFAULT_DURATION, reason: "x".into() };
     grants::request(&dir, &me, &launch_token("a"), None, &ask, fixed_time()).unwrap();
     let refused = relay.handle_current(with_tokens(reads[0].clone(), &[launch_token("a")]), |_| panic!("sent")).unwrap();
     assert_eq!((&refused["error"]["code"], &refused["result"]["recovery"]["nextStep"]), (&json!("grant_required"), &json!("wait_for_approval")));
@@ -953,7 +953,7 @@ fn a_granted_caller_reaches_the_helper_limited_to_its_apps_and_its_token_goes_no
     assert_eq!(forwarded.borrow().iter().map(|r| r["method"].clone()).collect::<Vec<_>>(),
         [json!("listApps"), json!("click"), json!("getDesktopState"), json!("zoom")]);
     for sent in forwarded.borrow().iter() {
-        assert_eq!(sent["params"]["grantScope"], json!({"bundleIds":["com.apple.TextEdit","com.apple.finder"]}), "{sent}");
+        assert_eq!(sent["params"]["grantScope"], json!({"bundleIds":["com.apple.TextEdit","com.apple.finder"],"menubar":false}), "{sent}");
         assert!(!sent.to_string().contains(&token), "the helper got the token");
     }
     assert_eq!(lines(&dir).len(), 1, "the click is recorded");
@@ -1057,7 +1057,7 @@ fn a_read_that_prepares_an_action_is_checked_against_the_actions_grant_and_left_
         }).unwrap();
         assert_eq!(answered["ok"], true, "{method}: {answered}");
     }
-    assert!(forwarded.borrow().iter().all(|scope| *scope == json!({"bundleIds":["com.apple.TextEdit"]})), "{forwarded:?}");
+    assert!(forwarded.borrow().iter().all(|scope| *scope == json!({"bundleIds":["com.apple.TextEdit"],"menubar":false})), "{forwarded:?}");
     let outside = relay.handle_current(with_tokens(prepared("listWindows"), &tokens), |_| Ok(json!({"id":1,"ok":false,"error":{"code":"grant_scope"}}))).unwrap();
     assert_eq!(outside["preparing"], true);
     assert!(lines(&dir).is_empty(), "{:?}", lines(&dir));
@@ -1071,7 +1071,7 @@ fn two_tokens_with_the_same_names_share_no_snapshot_or_before_image() {
     let dir = temp("same-names");
     let mut relay = checking_relay(&dir);
     let (a, b) = (grants::sha256_hex("launch of the workbench's"), grants::sha256_hex("launch of the desktop's"));
-    let ask = grants::Ask { apps: vec!["com.apple.TextEdit".into()], foreground: false, duration: grants::DEFAULT_DURATION, reason: "x".into() };
+    let ask = grants::Ask { apps: vec!["com.apple.TextEdit".into()], foreground: false, menubar: false, duration: grants::DEFAULT_DURATION, reason: "x".into() };
     for (token, home) in [(&a, "workbench"), (&b, "app")] {
         grants::register_launch(&dir, token, &dir.join(home), "claude-same", None, fixed_time()).unwrap();
         let me = grants::Caller { name: "claude-same".into(), key: "claude-same".into() };
@@ -1111,7 +1111,7 @@ fn the_relay_looks_up_the_task_again_just_before_dispatch() {
     let mut relay = checking_relay(&dir);
     launched(&dir, "a");
     let me = grants::Caller { name: "a".into(), key: "a".into() };
-    let ask = grants::Ask { apps: vec!["com.apple.TextEdit".into()], foreground: false, duration: grants::DEFAULT_DURATION, reason: "x".into() };
+    let ask = grants::Ask { apps: vec!["com.apple.TextEdit".into()], foreground: false, menubar: false, duration: grants::DEFAULT_DURATION, reason: "x".into() };
     let asked = grants::request(&dir, &me, &launch_token("a"), Some("t-1"), &ask, fixed_time()).unwrap();
     grants::approve(&dir, asked["result"]["requestId"].as_str().unwrap(), fixed_time()).unwrap();
     // As the CLI noted it when the command started; the relay reads the task from the launch record instead.
@@ -1161,4 +1161,86 @@ fn clipboard_shortcuts_need_the_foreground_grant() {
     }
     assert!(needs_foreground_grant("pasteText", &json!({})));
     assert!(!needs_foreground_grant("typeText", &json!({"key":"cmd+v"})));
+}
+
+/// As `approved`, for a grant that also includes the menu bar strip (`apps` may be none).
+fn approved_menubar(dir: &Path, name: &str, apps: &[&str]) -> Vec<String> {
+    launched(dir, name);
+    let me = grants::Caller { name: name.into(), key: name.into() };
+    let ask = grants::Ask { apps: apps.iter().map(|a| a.to_string()).collect(), foreground: false, menubar: true,
+        duration: grants::DEFAULT_DURATION, reason: "identify the menu bar icons".into() };
+    let asked = grants::request(dir, &me, &launch_token(name), None, &ask, fixed_time()).unwrap();
+    grants::approve(dir, asked["result"]["requestId"].as_str().unwrap(), fixed_time()).unwrap();
+    vec![launch_token(name)]
+}
+
+#[test]
+fn the_menu_bar_strip_needs_a_grant_that_includes_it_and_every_look_is_recorded() {
+    let dir = temp("menubar");
+    let mut relay = checking_relay(&dir);
+    let strip = json!({"id":1,"method":"zoom","conversation":"claude-a","params":{"menubar":true,"session":"s"}});
+    // A grant for apps does not reach the menu bar: refused before the helper, and recorded.
+    let apps_only = approved(&dir, "claude-a", &["com.apple.TextEdit"], false, grants::DEFAULT_DURATION);
+    let refused = relay.handle_current(with_tokens(strip.clone(), &apps_only), |r| panic!("sent to the helper: {r}")).unwrap();
+    assert_eq!((&refused["error"]["code"], &refused["result"]["recovery"]["nextStep"]), (&json!("grant_scope"), &json!("request_grant")));
+    // Nor does a caller without a grant.
+    let refused = relay.handle_current(strip.clone(), |r| panic!("sent to the helper: {r}")).unwrap();
+    assert_eq!(refused["error"]["code"], "grant_required");
+    // A grant that includes it: the helper gets the menu bar in the scope (and no app), and the look is recorded too,
+    // with no image kept.
+    let menubar = approved_menubar(&dir, "claude-m", &[]);
+    let sent = RefCell::new(Value::Null);
+    let looked = relay.handle_current(with_tokens(json!({"id":1,"method":"zoom","conversation":"claude-m","params":{"menubar":true,"display":2,"session":"s"}}), &menubar), |r| {
+        *sent.borrow_mut() = r.clone();
+        Ok(json!({"id":1,"ok":true,"result":{"display":{"id":2},"screenshot":{"format":"png","data":b64(b"strip"),"displayId":2,"menubar":true}}}))
+    }).unwrap();
+    assert_eq!(looked["ok"], true);
+    assert_eq!(sent.borrow()["params"]["grantScope"], json!({"bundleIds":[],"menubar":true}));
+    // A helper that is lost meanwhile may have captured the strip already: recorded too.
+    let lost = relay.handle_current(with_tokens(json!({"id":1,"method":"zoom","conversation":"claude-m","params":{"menubar":true,"session":"s"}}), &menubar),
+        |_| Err("the helper did not answer".into()));
+    assert!(lost.is_err());
+    let recorded: Vec<Value> = lines(&dir).iter().map(|l| json!([l["conversation"], l["kind"], l["app"], l["summary"], l["ok"], l["error"]["code"], l["before"], l["after"]])).collect();
+    assert_eq!(recorded, [
+        json!(["claude-a", "zoom", "Menu bar", "look at the menu bar", false, "grant_scope", null, null]),
+        json!(["claude-a", "zoom", "Menu bar", "look at the menu bar", false, "grant_required", null, null]),
+        json!(["claude-m", "zoom", "Menu bar", "look at the menu bar of display 2", true, null, null, null]),
+        json!(["claude-m", "zoom", "Menu bar", "look at the menu bar", false, "transport_error", null, null]),
+    ]);
+    // The strip is saved for the agent under screenshots/, like any screenshot; the action log keeps no copy.
+    assert!(!dir.join("actions/shots").exists(), "the action log keeps no image of the menu bar");
+    // A window or display zoom of the same grant is no look at the menu bar: its scope says no, and it is not recorded.
+    relay.handle_current(with_tokens(json!({"id":1,"method":"zoom","params":{"display":1,"x":0,"y":0,"width":5,"height":5,"session":"s"}}), &apps_only),
+        |r| { assert_eq!(r["params"]["grantScope"]["menubar"], false); Ok(json!({"id":1,"ok":true,"result":{}})) }).unwrap();
+    relay.handle_current(with_tokens(json!({"id":1,"method":"zoom","params":{"display":1,"x":0,"y":0,"width":5,"height":5,"session":"s"}}), &apps_only),
+        |_| Err("the helper did not answer".into())).unwrap_err();
+    assert_eq!(lines(&dir).len(), 4);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn capabilities_report_the_menu_bar_only_to_a_caller_whose_grant_includes_it() {
+    let dir = temp("menubar-capabilities");
+    let mut relay = checking_relay(&dir);
+    let helper = |can: bool| move |r: &Value| -> Result<Value, String> {
+        Ok(json!({"id":r["id"],"ok":true,"result":{"supports":{"surfaces":{"menus":false,"menubar":can}}}}))
+    };
+    let shake = json!({"id":1,"method":"handshake","params":{}});
+    let surface = |answer: Value| answer["result"]["supports"]["surfaces"]["menubar"].clone();
+    // No grant, or one for apps only: not there, though the helper could.
+    assert_eq!(surface(relay.handle_current(shake.clone(), helper(true)).unwrap()), json!(false));
+    let apps_only = approved(&dir, "claude-a", &["com.apple.TextEdit"], false, grants::DEFAULT_DURATION);
+    assert_eq!(surface(relay.handle_current(with_tokens(shake.clone(), &apps_only), helper(true)).unwrap()), json!(false));
+    // A grant that includes it: there, when the helper can; also in the handshake the CLI sends to prepare a request.
+    let menubar = approved_menubar(&dir, "claude-m", &["com.apple.TextEdit"]);
+    assert_eq!(surface(relay.handle_current(with_tokens(shake.clone(), &menubar), helper(true)).unwrap()), json!(true));
+    assert_eq!(surface(relay.handle_current(with_tokens(shake.clone(), &menubar), helper(false)).unwrap()), json!(false));
+    let mut prepared = with_tokens(shake.clone(), &menubar);
+    prepared["preparing"] = json!(true);
+    assert_eq!(surface(relay.handle_current(prepared, helper(true)).unwrap()), json!(true));
+    // Revoked (or Stop): gone again.
+    grants::revoke(&dir, grants::Which::Conversation("claude-m"), fixed_time()).unwrap();
+    assert_eq!(surface(relay.handle_current(with_tokens(shake, &menubar), helper(true)).unwrap()), json!(false));
+    assert!(lines(&dir).is_empty(), "capability reads are not recorded");
+    let _ = fs::remove_dir_all(&dir);
 }

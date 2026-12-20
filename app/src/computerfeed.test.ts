@@ -164,6 +164,14 @@ describe("requests for apps (PR D)", () => {
     expect(toRequests([{ ...good, standalone: true }])[0].standalone).toBe(true);
   });
 
+  it("keeps a request for the menu bar, which may name no app", () => {
+    expect(toRequests([good])[0].menubar).toBe(false);
+    expect(toRequests([{ ...good, menubar: true }])[0]).toMatchObject({ menubar: true, apps: ["com.apple.TextEdit"] });
+    expect(toRequests([{ ...good, apps: [], menubar: true }])[0]).toMatchObject({ menubar: true, apps: [] });
+    // Neither apps nor the menu bar: not a request; only a real true counts.
+    expect(toRequests([{ ...good, apps: [] }, { ...good, apps: [], menubar: "yes" }])).toEqual([]);
+  });
+
   it("says how long a grant lasts", () => {
     expect(durationText(7200)).toMatch(/^(2 h|2 小时)$/);
     expect(durationText(1800)).toMatch(/^(30 min|30 分钟)$/);

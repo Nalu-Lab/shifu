@@ -350,7 +350,8 @@ final class Provider {
         return dictionary
     }
 
-    /// `{"bundleIds": [...]}` as the relay writes it; anything else is refused rather than read as no limit.
+    /// `{"bundleIds": [...], "menubar": bool}` as the relay writes it; anything else is refused rather than read as no
+    /// limit. Only `menubar: true` lets a strip capture through (a relay from before it never writes it).
     private func parseGrantScope(_ value: JSONValue?) throws -> GrantScope? {
         guard let value else { return nil }
         guard case let .object(object) = value, case let .array(items)? = object["bundleIds"] else {
@@ -358,7 +359,7 @@ final class Provider {
         }
         let ids = items.compactMap(\.string)
         guard ids.count == items.count else { throw ProviderError.coded("invalid_argument", "grantScope.bundleIds must be strings") }
-        return GrantScope(bundleIds: ids)
+        return GrantScope(bundleIds: ids, menubar: object["menubar"]?.bool == true)
     }
 
     private func dispatch(method: String, params: [String: JSONValue]) throws -> Any {
@@ -927,7 +928,9 @@ final class Provider {
                     "menus": false,
                     "dialogs": false,
                     "dock": false,
-                    "menubar": false,
+                    // The menu bar strip (zoom --menubar): whatever is on screen in the top strip of a display, for a
+                    // grant that includes it; the relay reports this to each caller as its grant allows.
+                    "menubar": true,
                 ],
                 "input": [
                     "background": BackgroundInputTransport.isAvailable,
@@ -2103,8 +2106,111 @@ final class Provider {
         ]
     }
 
+    /// The menu bar strip of one display (the main one by default), for a grant that includes the menu bar
+    /// (`grantScope.menubar`); `grant_scope` otherwise. Geometric: whatever is on screen inside the strip
+    /// (`MenuBarStrip.filter`), and ScreenCaptureKit itself is asked for the strip only (`sourceRect`): nothing below it
+    /// is captured. Like a display zoom, its captureId is for looking, not aiming.
+    private func menuBarZoom(params: [String: JSONValue]) throws -> [String: Any] {
+        for key in ["app", "windowId", "windowIndex", "x", "y", "width", "height"] where params[key] != nil {
+            throw ProviderError.coded("invalid_argument", "zoom --menubar captures the menu bar strip of a display; it takes no \(key)")
+        }
+        let format = try screenshotOptions(params).format
+        guard grantScope?.menubar == true else {
+            throw ProviderError.coded(GrantScope.outsideCode, MenuBarStrip.outsideGrantMessage)
+        }
+        let displays = activeDisplays()
+        let display: DisplayInfo
+        if let requested = try optionalInteger(params, "display") {
+            guard let id = UInt32(exactly: requested), let found = displays.first(where: { $0.id == id }) else {
+                throw ProviderError.coded("invalid_argument", "display \(requested) is not active; use an id from get-desktop-state's displays")
+            }
+            display = found
+        } else {
+            guard let main = displays.first(where: \.isMain) ?? displays.first else {
+                throw ProviderError.coded("accessibility_error", "no active display")
+            }
+            display = main
+        }
+        guard screenCaptureTrustedSettled() else {
+            throw ProviderError.coded("permission_denied", "Screen Recording permission is required for the menu bar strip; the person grants it with shifu computer permissions.")
+        }
+        let height = menuBarHeight(display)
+        let strip = MenuBarStrip.rect(display: display.frame, height: height)
+        let takenAt = Date()
+        let captured = try captureMenuBar(display.id, frame: display.frame, height: height)
+        guard let encoded = ScreenshotEncoding.encodeNative(captured.image, format: format) else {
+            throw ProviderError.coded("screenshot_failed", "the menu bar strip could not be encoded")
+        }
+        guard encoded.data.count <= zoomMaxBytes else {
+            throw ProviderError.coded("screenshot_failed", "the menu bar strip is too large at native resolution (\(encoded.data.count / 1024) KB)")
+        }
+        let scaleX = Double(encoded.width) / max(Double(strip.width), 1)
+        let scaleY = Double(encoded.height) / max(Double(strip.height), 1)
+        return [
+            "display": ["id": Int(display.id), "frame": renderFrame(display.frame)],
+            "screenshot": [
+                "data": encoded.data.base64EncodedString(),
+                "format": encoded.format.rawValue,
+                "width": encoded.width,
+                "height": encoded.height,
+                "scale": scaleX,
+                "scaleX": scaleX,
+                "scaleY": scaleY,
+                // Display-local points: the strip is the top of the display.
+                "region": ["x": 0.0, "y": 0.0, "width": Double(strip.width), "height": Double(strip.height)],
+                "displayId": Int(display.id),
+                "menubar": true,
+                "captureId": registerDisplayCapture(namespace: snapshotNamespace(params), takenAt: takenAt),
+            ] as [String: Any],
+            "screenshotStatus": ["state": "captured", "metadata": [
+                "engine": "screenCaptureKit", "displayId": Int(display.id), "surface": "menubar", "excludedApps": captured.excludedApps,
+            ]],
+        ]
+    }
+
+    /// The strip through ScreenCaptureKit: a filter of the display, minus the applications the disclosure policy
+    /// excludes (`MenuBarStrip.filter`), with `sourceRect` limited to the strip. Refuses, and never falls back to another
+    /// capture method, when ScreenCaptureKit cannot do it or the strip comes back blank (`MenuBarStrip.isBlank`).
+    private func captureMenuBar(_ displayID: CGDirectDisplayID, frame: CGRect, height: CGFloat) throws -> MenuBarCapture {
+        let policy = disclosure
+        let captured = try BlockingAsync.run(timeout: 5) { () async throws -> MenuBarCapture in
+            let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
+            guard let scDisplay = content.displays.first(where: { $0.displayID == displayID }) else {
+                throw ProviderError.coded("capture_unavailable", "ScreenCaptureKit does not list display \(displayID)")
+            }
+            let plan = MenuBarStrip.filter(
+                displayID: displayID,
+                applications: content.applications.map { DisclosurePolicy.AppRef(pid: $0.processID, bundleId: $0.bundleIdentifier) },
+                policy: policy
+            )
+            let excluded = Set(plan.excludedApplications.map(\.pid))
+            let filter = SCContentFilter(
+                display: scDisplay, excludingApplications: content.applications.filter { excluded.contains($0.processID) }, exceptingWindows: []
+            )
+            guard let request = MenuBarStrip.capture(display: frame, height: height, pixelScale: CGFloat(filter.pointPixelScale)) else {
+                throw ProviderError.coded("capture_unavailable", "display \(displayID) has no menu bar strip to capture")
+            }
+            let configuration = SCStreamConfiguration()
+            configuration.sourceRect = request.sourceRect
+            configuration.width = size_t(request.pixelWidth)
+            configuration.height = size_t(request.pixelHeight)
+            configuration.showsCursor = false
+            do {
+                let image = try await SCScreenshotManager.captureImage(contentFilter: filter, configuration: configuration)
+                return MenuBarCapture(image: image, excludedApps: excluded.count)
+            } catch {
+                throw ProviderError.coded("capture_unavailable", "the menu bar strip could not be captured with ScreenCaptureKit (\(error)); nothing is returned and no other capture method is used")
+            }
+        }
+        guard !MenuBarStrip.isBlank(captured.image) else {
+            throw ProviderError.coded("capture_unavailable", "the menu bar strip came back blank (one flat colour), as a capture that did not work does; nothing is returned. Check Screen Recording with shifu computer permissions, then try again")
+        }
+        return captured
+    }
+
     /// A crop of one window at the capture's native resolution. Window-local points in, screenshot pixels out.
     private func zoom(params: [String: JSONValue]) throws -> [String: Any] {
+        if params["menubar"]?.bool == true { return try menuBarZoom(params: params) }
         if params["display"] != nil { return try displayZoom(params: params) }
         let app = try resolveApp(try requiredString(params, "app"))
         guard let windowId = try requestedWindowId(params) else {
@@ -2283,6 +2389,23 @@ private struct DisplayInfo {
 private struct DisplayCapture: @unchecked Sendable {
     let image: CGImage
     let excludedApps: Int
+}
+
+private struct MenuBarCapture: @unchecked Sendable {
+    let image: CGImage
+    /// How many running apps the filter left out (`MenuBarStrip.filter`).
+    let excludedApps: Int
+}
+
+/// The menu bar strip's height on `display`, from the screen AppKit reports for it (`MenuBarStrip.height`).
+private func menuBarHeight(_ display: DisplayInfo) -> CGFloat {
+    let screen = NSScreen.screens.first { ($0.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber)?.uint32Value == display.id }
+    return MenuBarStrip.height(
+        menuBarInset: screen.map { $0.frame.maxY - $0.visibleFrame.maxY } ?? 0,
+        safeAreaTop: screen?.safeAreaInsets.top ?? 0,
+        statusBarThickness: NSStatusBar.system.thickness,
+        displayHeight: display.frame.height
+    )
 }
 
 private func activeDisplays() -> [DisplayInfo] {

@@ -416,11 +416,12 @@ impl Relay {
     }
 
     /// The apps the caller's grant covers, checked now (a grant that expired or was revoked while the request waited
-    /// stops it here), or the refusal. A foreground effect needs `foreground` in the grant.
-    /// With the apps, the namespace of the holder's helper caches: the first 32 hex digits of its token's hash.
-    fn authorize(&self, caller: &Caller, method: &str, params: &Value) -> Result<(Vec<String>, Option<String>), Value> {
+    /// stops it here), or the refusal. A foreground effect needs `foreground` in the grant, the menu bar strip
+    /// `menubar`. With the apps, the namespace of the holder's helper caches (the first 32 hex digits of its token's
+    /// hash) and whether the grant includes the menu bar.
+    fn authorize(&self, caller: &Caller, method: &str, params: &Value) -> Result<(Vec<String>, Option<String>, bool), Value> {
         #[cfg(test)]
-        if let Some(apps) = &self.test_grant { return Ok((apps.clone(), None)); }
+        if let Some(apps) = &self.test_grant { return Ok((apps.clone(), None, false)); }
         let generation = read_control(&self.dir).map_err(|e| stopped_refusal(Some(e)))?.generation;
         let grant = super::grants::find(&self.dir, &caller.tokens, generation, (self.clock)())
             .map_err(|denial| super::grants::denial_refusal(&denial))?;
@@ -428,8 +429,19 @@ impl Relay {
         // launch record: never a name or home the caller names.
         super::grants::check_task(&self.dir, &grant, (self.clock)())?;
         if needs_foreground_grant(method, params) && !grant.foreground { return Err(super::grants::foreground_refusal()); }
+        if super::grants::wants_menubar(method, params) && !grant.menubar { return Err(super::grants::menubar_refusal()); }
         let namespace = grant.token_hash.get(..32).map(str::to_string);
-        Ok((grant.apps, namespace))
+        Ok((grant.apps, namespace, grant.menubar))
+    }
+
+    /// Whether the caller holds a grant that includes the menu bar, now: what `capabilities` reports as
+    /// `surfaces.menubar` (with the helper's own answer). Anything that would refuse the grant means no.
+    fn menubar_granted(&self, caller: &Caller) -> bool {
+        #[cfg(test)]
+        if self.test_grant.is_some() { return false; }
+        let Ok(control) = read_control(&self.dir) else { return false };
+        let Ok(grant) = super::grants::find(&self.dir, &caller.tokens, control.generation, (self.clock)()) else { return false };
+        grant.menubar && super::grants::check_task(&self.dir, &grant, (self.clock)()).is_ok()
     }
 
     fn actions(&self) -> PathBuf { self.dir.join("actions") }
@@ -548,10 +560,12 @@ impl Relay {
         // token whose grant was checked), within the caller's session: another launch naming the same conversation
         // or session never shares them.
         if let Some(params) = request["params"].as_object_mut() { params.remove("grantScope"); params.remove("grantNamespace"); }
+        let mut menubar = None;
         if method != "handshake" || caller.preparing {
             match self.authorize(&caller, &method, &request["params"]) {
-                Ok((apps, namespace)) => {
-                    request["params"]["grantScope"] = json!({"bundleIds": apps});
+                Ok((apps, namespace, granted)) => {
+                    menubar = Some(granted);
+                    request["params"]["grantScope"] = json!({"bundleIds": apps, "menubar": granted});
                     if let Some(namespace) = namespace { request["params"]["grantNamespace"] = json!(namespace); }
                 }
                 Err(refusal) => {
@@ -564,8 +578,17 @@ impl Relay {
         // The helper takes input only from a relay that has done the checks above; whatever a caller wrote here is
         // replaced. An older relay never sets it, so a newer helper refuses what it passes on.
         request["params"]["relayChecked"] = json!(true);
-        let result = forward(&request);
-        let pending = match (&result, kind) {
+        let mut result = forward(&request);
+        // The menu bar strip is there for this caller only when its grant includes it, whatever the helper can do.
+        if method == "handshake" && let Ok(response) = &mut result && response["result"]["supports"]["surfaces"].is_object() {
+            let granted = menubar.unwrap_or_else(|| self.menubar_granted(&caller));
+            let helper = response["result"]["supports"]["surfaces"]["menubar"] == true;
+            response["result"]["supports"]["surfaces"]["menubar"] = json!(helper && granted);
+        }
+        // What is recorded once the helper answers (or does not): screen changes, and a look at the menu bar, which
+        // changes nothing but shows every app's icons.
+        let recorded = kind.or_else(|| super::grants::wants_menubar(&method, &request["params"]).then_some("zoom"));
+        let pending = match (&result, recorded) {
             (Ok(response), Some(kind)) => Some(Pending::Record { request, caller, kind, response: response.clone() }),
             (Err(e), Some(kind)) => {
                 let response = json!({"ok":false,"error":{"code":"transport_error","message":e}});
@@ -676,7 +699,9 @@ impl Relay {
             }
         }
         let ok = response["ok"] == true;
-        let app = snapshot["app"]["name"].as_str().map(str::to_string).or_else(|| params["app"].as_str().map(str::to_string));
+        let app = snapshot["app"]["name"].as_str().map(str::to_string).or_else(|| params["app"].as_str().map(str::to_string))
+            // No app is the target of a look at the menu bar: the panel names the menu bar instead.
+            .or_else(|| (kind == "zoom" && params["menubar"] == true).then(|| "Menu bar".to_string()));
         let mut entry = json!({
             "v": 1,
             "id": id,
@@ -843,6 +868,10 @@ fn summary(kind: &str, params: &Value, target: &Value) -> String {
         "get-app-state" => if params["restoreWindow"] == true || params["briefForeground"] == true || params["keepForeground"] == true
             || params["foregroundFallback"] == true { "read the window in the foreground".to_string() } else { "read the window".to_string() },
         "list-windows" => "list windows".to_string(),
+        "zoom" if params["menubar"] == true => match params["display"].as_u64() {
+            Some(display) => format!("look at the menu bar of display {display}"),
+            None => "look at the menu bar".to_string(),
+        },
         "permissions" => "open the permission window".to_string(),
         other => other.to_string(),
     }
