@@ -3887,6 +3887,7 @@ dependencies = [
  "tauri-plugin-dialog",
  "tauri-plugin-global-shortcut",
  "tauri-plugin-updater",
+ "tokio",
  "toml 1.2.0+spec-1.1.0",
 ]
 

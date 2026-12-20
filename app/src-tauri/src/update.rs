@@ -22,6 +22,10 @@ use tauri_plugin_updater::{Update, UpdaterExt};
 
 /// The quiet check at launch runs at most this often.
 const BACKGROUND_EVERY: Duration = Duration::from_secs(24 * 60 * 60);
+/// A check that has had no answer by then fails, so that a feed that stops answering ends on an error with Try Again
+/// rather than "Checking for updates…" for good (a manual check that is waiting takes further clicks, update.ts).
+/// Only the check: the updater's own `timeout` would bound the download too, which has no limit.
+const CHECK_LIMIT: Duration = Duration::from_secs(30);
 const HELPER: &str = "Shifu Computer Use.app";
 const HELPER_ID: &str = "dev.longado.shifu.computer-use";
 /// Helpers from the releases signed with Shifu's own "Shifu Release Signing" certificate (0.4.1 to the last release
@@ -134,10 +138,7 @@ pub async fn update_check(app: AppHandle, cfg: State<'_, Config>, pending: State
     }
     // Recorded before asking, so a launch without network does not retry on every start.
     let _ = crate::config::write_atomic(&cfg.home.join("update-check.json"), &json!({ "checked_at": now }).to_string());
-    let found = app.updater().map_err(|e| e.to_string())?.check().await.map_err(|e| {
-        let e = e.to_string();
-        if zh { format!("检查更新失败：{e}") } else { format!("Could not check for updates: {e}") }
-    })?;
+    let found = limited(CHECK_LIMIT, zh, app.updater().map_err(|e| e.to_string())?.check()).await?;
     match found {
         Some(update) => {
             check.status = "available";
@@ -149,6 +150,17 @@ pub async fn update_check(app: AppHandle, cfg: State<'_, Config>, pending: State
         None => check.status = "latest",
     }
     Ok(check)
+}
+
+/// `check`'s answer, or the error the card shows: its own, or that it had none within `limit`.
+async fn limited<T, E: std::fmt::Display>(limit: Duration, zh: bool, check: impl Future<Output = Result<T, E>>) -> Result<T, String> {
+    let e = match tokio::time::timeout(limit, check).await {
+        Ok(Ok(found)) => return Ok(found),
+        Ok(Err(e)) => e.to_string(),
+        Err(_) if zh => format!("{} 秒内没有回应", limit.as_secs()),
+        Err(_) => format!("no answer within {} seconds", limit.as_secs()),
+    };
+    Err(if zh { format!("检查更新失败：{e}") } else { format!("Could not check for updates: {e}") })
 }
 
 /// Downloads the pending update with progress (`update-progress`), checks its signature, replaces this Shifu.app
@@ -389,6 +401,21 @@ mod tests {
         assert!(unsupported(exe).is_none());
         assert!(unsupported(Path::new("/repo/target/release/shifu-app")).is_some());
         assert!(unsupported(Path::new("/private/var/folders/x/AppTranslocation/ABC/d/Shifu.app/Contents/MacOS/shifu-app")).is_some());
+    }
+
+    #[test]
+    fn a_check_that_gets_no_answer_fails_in_time() {
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_time().build().unwrap();
+        let limit = Duration::from_millis(50);
+        let started = Instant::now();
+        let stalled = runtime.block_on(limited(limit, false, std::future::pending::<Result<(), String>>()));
+        assert_eq!(stalled, Err("Could not check for updates: no answer within 0 seconds".into()));
+        assert!(started.elapsed() < Duration::from_secs(10), "took {:?}", started.elapsed());
+        let stalled = runtime.block_on(limited(limit, true, std::future::pending::<Result<(), String>>()));
+        assert_eq!(stalled, Err("检查更新失败：0 秒内没有回应".into()));
+        assert_eq!(runtime.block_on(limited(limit, false, async { Ok::<_, String>(7) })), Ok(7));
+        assert_eq!(runtime.block_on(limited(limit, false, async { Err::<(), _>("offline") })),
+            Err("Could not check for updates: offline".into()));
     }
 
     #[test]
