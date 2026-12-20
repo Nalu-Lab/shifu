@@ -1207,7 +1207,8 @@ fn the_menu_bar_strip_needs_a_grant_that_includes_it_and_every_look_is_recorded(
         json!(["claude-m", "zoom", "Menu bar", "look at the menu bar of display 2", true, null, null, null]),
         json!(["claude-m", "zoom", "Menu bar", "look at the menu bar", false, "transport_error", null, null]),
     ]);
-    assert!(!dir.join("actions/shots").exists(), "no image of the menu bar is kept");
+    // The strip is saved for the agent under screenshots/, like any screenshot; the action log keeps no copy.
+    assert!(!dir.join("actions/shots").exists(), "the action log keeps no image of the menu bar");
     // A window or display zoom of the same grant is no look at the menu bar: its scope says no, and it is not recorded.
     relay.handle_current(with_tokens(json!({"id":1,"method":"zoom","params":{"display":1,"x":0,"y":0,"width":5,"height":5,"session":"s"}}), &apps_only),
         |r| { assert_eq!(r["params"]["grantScope"]["menubar"], false); Ok(json!({"id":1,"ok":true,"result":{}})) }).unwrap();

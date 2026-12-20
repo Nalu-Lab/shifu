@@ -74,7 +74,7 @@ const HEIGHT: Param = p("height", "--height", Kind::Positive, "Region height in 
 const ZOOM_APP: Param = p("app", "--app", Kind::Text, "Target app, with window_id (bundle ID, pid:PID or name). Leave out with display.");
 const ZOOM_WINDOW_ID: Param = p("window_id", "--window-id", Kind::Integer, "Window ID from list_windows or get_desktop_state, with app. Leave out with display.");
 const ZOOM_DISPLAY: Param = p("display", "--display", Kind::Integer, "Instead of app and window_id: a display ID from get_desktop_state. The image shows only the windows of the apps your grant covers.");
-const ZOOM_MENUBAR: Param = p("menubar", "--menubar", Kind::Flag, "Instead of a region: the menu bar strip of display (the main display without it): every app's menu bar icons, the clock and notification indicators, nothing below the strip. Needs a grant asked with menubar: true (grant_scope otherwise).");
+const ZOOM_MENUBAR: Param = p("menubar", "--menubar", Kind::Flag, "Instead of a region: the menu bar strip at the top of display (the main display without it), whatever is on screen in it: every app's menu bar icons, the clock, notification indicators and the top edge of any window reaching into it; nothing below the strip. Needs a grant asked with menubar: true (grant_scope otherwise).");
 const SNAPSHOT_ID: Param = p("snapshot_id", "--snapshot-id", Kind::Text, "Required with any element index: result.snapshot.id of the observation the index was read from. The helper refuses (observe_first) unless that is still its latest snapshot of the window.");
 const X: Param = p("x", "--x", Kind::Number, "Window-local x in points (screenshot pixels divided by scaleX).");
 const Y: Param = p("y", "--y", Kind::Number, "Window-local y in points (screenshot pixels divided by scaleY).");
@@ -233,7 +233,7 @@ fn tools() -> Vec<Tool> {
             vec![const { &p("app", "--app", Kind::Text, "Bundle IDs of the apps to operate, comma separated, e.g. com.apple.TextEdit,com.apple.finder. May be left out with menubar.") },
                 const { &p("reason", "--reason", Kind::Text, "Why, in a sentence the person reads on the approval card.") },
                 const { &p("foreground", "--foreground", Kind::Flag, "Also allow foreground steps (restore_window, keep_foreground, paste_text, copy/cut/paste shortcuts).") },
-                const { &p("menubar", "--menubar", Kind::Flag, "Also allow screenshots of the menu bar strip (zoom with menubar: true), which show every app's menu bar icons, the clock and notification indicators; the card says so.") },
+                const { &p("menubar", "--menubar", Kind::Flag, "Also allow screenshots of the menu bar strip (zoom with menubar: true), which show whatever is in the top strip of the screen: every app's menu bar icons, the clock, notification indicators and the top edge of any window reaching into it; the card says so.") },
                 const { &p("for", "--for", Kind::Text, "How long, e.g. 30m or 2h; default 2h, at most 24h.") }],
             &["reason"],
             "Ask the person for access to apps. Until they approve it in the Shifu desktop app every read and action is refused (grant_required); then this connection can read and operate only those apps. Tell the person you are waiting, and do not ask again meanwhile."),

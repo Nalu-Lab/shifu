@@ -174,7 +174,7 @@ pub const HELP: &str = "shifu computer — 操作本机窗口，不依赖 Orca
   zoom --app <应用> --window-id ID --x X --y Y --width 宽 --height 高 [--screenshot-format png|jpeg]
                                 窗口局部点的区域，按原生分辨率裁图
   zoom --display ID --x X --y Y --width 宽 --height 高   显示器上的区域（只含授权应用的窗口）
-  zoom --menubar [--display ID]  只拍菜单栏这一条（默认主显示器）：各 App 的菜单栏图标、时钟和通知提示；授权要带 --menubar
+  zoom --menubar [--display ID]  只拍屏幕最上面菜单栏这一条（默认主显示器），这一条里有什么都会拍到：各 App 的菜单栏图标、时钟、通知提示、伸进来的窗口顶边；授权要带 --menubar
   click --app <应用> --element-index N
   click --app <应用> --x X --y Y [--capture-id 截图的 captureId]
   set-value --app <应用> --element-index N --value <文字>
@@ -232,7 +232,7 @@ pub const HELP_EN: &str = "shifu computer — operate windows on this Mac, witho
   zoom --app <app> --window-id ID --x X --y Y --width W --height H [--screenshot-format png|jpeg]
                                 a region in window points, cropped at native resolution
   zoom --display ID --x X --y Y --width W --height H   a region of a display (the granted apps' windows only)
-  zoom --menubar [--display ID]  the menu bar strip only (main display by default): every app's menu bar icons, the clock and notification indicators; needs a grant asked with --menubar
+  zoom --menubar [--display ID]  the menu bar strip at the top of the screen only (main display by default), whatever is in it: every app's menu bar icons, the clock, notification indicators, the top edge of any window reaching into it; needs a grant asked with --menubar
   click --app <app> --element-index N
   click --app <app> --x X --y Y [--capture-id the screenshot's captureId]
   set-value --app <app> --element-index N --value <text>

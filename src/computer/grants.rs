@@ -238,8 +238,9 @@ pub struct Ask {
     /// Empty only when the ask is for the menu bar alone.
     pub apps: Vec<String>,
     pub foreground: bool,
-    /// The menu bar strip (`zoom --menubar`, issue #504): every app's menu bar icons, the clock and notification
-    /// indicators, so it is a scope of its own that the card names.
+    /// The menu bar strip (`zoom --menubar`, issue #504): whatever is on screen in the top strip of a display, so every
+    /// app's menu bar icons, the clock, notification indicators and the top edge of any window reaching into it. A scope
+    /// of its own that the card names.
     pub menubar: bool,
     pub duration: Duration,
     pub reason: String,

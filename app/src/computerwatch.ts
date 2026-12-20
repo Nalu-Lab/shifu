@@ -450,8 +450,8 @@ export class ComputerWatch {
       if (request.foreground) terms.classList.add("foreground");
       // The menu bar strip shows what is not any one app's: said plainly, so the person knows what approving shows.
       const menubar = request.menubar ? el("div", "watch-request-menubar", tr(
-        "拍菜单栏这一条：能看到所有 App 的菜单栏图标、时钟和通知提示（看不到菜单栏以下的内容）",
-        "Screenshots of the menu bar strip: it shows every app's menu bar icons, the clock and notification indicators (nothing below the menu bar)",
+        "拍屏幕最上面菜单栏这一条：这一条里有什么都会拍到，包括所有 App 的菜单栏图标、时钟、通知提示，以及伸进这一条的任何窗口的顶边（拍不到这一条以下的内容）",
+        "Screenshots of the menu bar strip at the top of the screen: whatever is in it, including every app's menu bar icons, the clock, notification indicators and the top edge of any window that reaches into it (nothing below the strip)",
       )) : null;
       const reason = el("div", "watch-request-reason", request.reason);
       const actions = el("div", "watch-request-actions");

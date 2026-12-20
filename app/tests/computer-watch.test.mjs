@@ -573,8 +573,8 @@ scene("a request for the menu bar says plainly what the strip shows, in English 
   const requests = [waiting(9000, { apps: [], menubar: true, reason: "Identify my menu bar icons" }),
     waiting(5000, { id: "1796637900000-ffffffff", conversation: "codex-r", title: "Merge the PR", apps: ["com.apple.Safari"], menubar: true })];
   for (const [chinese, says, apps] of [
-    [false, "Screenshots of the menu bar strip: it shows every app's menu bar icons, the clock and notification indicators (nothing below the menu bar)", "Lets it do only what is listed above (the apps and menu bar screenshots), until it expires; you can press Stop at any time"],
-    [true, "拍菜单栏这一条：能看到所有 App 的菜单栏图标、时钟和通知提示（看不到菜单栏以下的内容）", "只允许它做上面写的这些（App 和菜单栏截图），到期自动收回；你随时可以按停止"],
+    [false, "Screenshots of the menu bar strip at the top of the screen: whatever is in it, including every app's menu bar icons, the clock, notification indicators and the top edge of any window that reaches into it (nothing below the strip)", "Lets it do only what is listed above (the apps and menu bar screenshots), until it expires; you can press Stop at any time"],
+    [true, "拍屏幕最上面菜单栏这一条：这一条里有什么都会拍到，包括所有 App 的菜单栏图标、时钟、通知提示，以及伸进这一条的任何窗口的顶边（拍不到这一条以下的内容）", "只允许它做上面写的这些（App 和菜单栏截图），到期自动收回；你随时可以按停止"],
   ]) {
     const page = await open({ computer: computer({ actions: record(10 * 60000), requests }), chinese });
     await expect.poll(() => chip(page).isVisible()).toBe(true);

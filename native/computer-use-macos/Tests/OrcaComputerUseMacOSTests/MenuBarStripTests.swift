@@ -4,7 +4,6 @@ import XCTest
 
 final class MenuBarStripTests: XCTestCase {
     private let policy = DisclosurePolicy(ownPid: 50, ownBundleId: "dev.longado.shifu.computer-use")
-    private let levels: Set<Int> = [24, 25]
 
     func testTheStripIsTheMenuBarTheScreenReserves() {
         // A plain display, a display with a notch, a larger menu bar: the reserved height wins.
@@ -54,47 +53,40 @@ final class MenuBarStripTests: XCTestCase {
         XCTAssertNil(MenuBarStrip.capture(display: CGRect(x: 0, y: 0, width: 1440, height: 900), height: 24, pixelScale: 0))
     }
 
-    func testOnlyTheMenuBarsOwnWindowsInTheStripAreIncluded() {
-        let strip = CGRect(x: 0, y: 0, width: 1440, height: 24)
+    func testTheStripIsCapturedThroughTheDisplayWithOnlyTheExcludedAppsLeftOut() {
         let clock = DisclosurePolicy.AppRef(pid: 10, bundleId: "com.apple.controlcenter")
         let editor = DisclosurePolicy.AppRef(pid: 11, bundleId: "com.apple.TextEdit")
         let vault = DisclosurePolicy.AppRef(pid: 12, bundleId: "com.1password.1password")
         let shifu = DisclosurePolicy.AppRef(pid: 13, bundleId: "dev.longado.shifu")
         let helper = DisclosurePolicy.AppRef(pid: 50, bundleId: "dev.longado.shifu.computer-use")
-        let windows: [MenuBarStrip.Window] = [
-            .init(id: 1, owner: clock, layer: 25, frame: CGRect(x: 1300, y: 0, width: 120, height: 24)),
-            // Any app's status item, granted or not: the menu bar shows them all.
-            .init(id: 2, owner: editor, layer: 25, frame: CGRect(x: 1200, y: 0, width: 30, height: 24)),
-            // The menu bar itself, at the main menu level.
-            .init(id: 3, owner: editor, layer: 24, frame: CGRect(x: 0, y: 0, width: 1440, height: 24)),
-            // An ordinary window reaching into the strip (a full-screen app, an auto-hidden menu bar): left out.
-            .init(id: 4, owner: editor, layer: 0, frame: CGRect(x: 0, y: 0, width: 1440, height: 900)),
-            // A menu that opened from the bar (above the menu bar's levels) and a floating panel: left out.
-            .init(id: 5, owner: editor, layer: 101, frame: CGRect(x: 10, y: 20, width: 200, height: 300)),
-            .init(id: 6, owner: editor, layer: 3, frame: CGRect(x: 0, y: 0, width: 400, height: 50)),
-            // Password managers, Shifu and this helper stay out, as in every capture; so does an unknown owner.
-            .init(id: 7, owner: vault, layer: 25, frame: CGRect(x: 1100, y: 0, width: 30, height: 24)),
-            .init(id: 8, owner: shifu, layer: 25, frame: CGRect(x: 1050, y: 0, width: 30, height: 24)),
-            .init(id: 9, owner: helper, layer: 25, frame: CGRect(x: 1000, y: 0, width: 30, height: 24)),
-            .init(id: 10, owner: nil, layer: 25, frame: CGRect(x: 950, y: 0, width: 30, height: 24)),
-            // The same app's status item in another display's menu bar: not this strip.
-            .init(id: 11, owner: clock, layer: 25, frame: CGRect(x: -200, y: 100, width: 120, height: 24)),
-            // Touching the strip's bottom edge is not reaching into it.
-            .init(id: 12, owner: clock, layer: 25, frame: CGRect(x: 0, y: 24, width: 30, height: 24)),
-        ]
-        XCTAssertEqual(MenuBarStrip.includedWindows(windows, strip: strip, levels: levels, policy: policy), [1, 2, 3])
+        let unnamed = DisclosurePolicy.AppRef(pid: 14, bundleId: nil)
+        let filter = MenuBarStrip.filter(displayID: 2, applications: [clock, editor, vault, shifu, helper, unnamed], policy: policy)
+        // The display, not a list of windows: whatever is on screen in the strip, ungranted apps' windows and the
+        // Control Center that hosts other apps' icons included. Only the apps every capture leaves out are left out.
+        XCTAssertEqual(filter, MenuBarStrip.Filter(displayID: 2, excludedApplications: [vault, shifu, helper]))
+        XCTAssertEqual(MenuBarStrip.filter(displayID: 1, applications: [clock, editor], policy: policy).excludedApplications, [])
     }
 
-    func testANonMainDisplaysStripTakesItsOwnMenuBar() {
-        let display = CGRect(x: -1920, y: 100, width: 1920, height: 1080)
-        let strip = MenuBarStrip.rect(display: display, height: 24)
-        let clock = DisclosurePolicy.AppRef(pid: 10, bundleId: "com.apple.controlcenter")
-        let windows: [MenuBarStrip.Window] = [
-            .init(id: 1, owner: clock, layer: 25, frame: CGRect(x: 1300, y: 0, width: 120, height: 24)),
-            .init(id: 2, owner: clock, layer: 25, frame: CGRect(x: -200, y: 100, width: 120, height: 24)),
-            .init(id: 3, owner: clock, layer: 24, frame: CGRect(x: -1920, y: 100, width: 1920, height: 24)),
-        ]
-        XCTAssertEqual(MenuBarStrip.includedWindows(windows, strip: strip, levels: levels, policy: policy), [2, 3])
+    func testABlankStripIsACaptureThatDidNotWork() {
+        func image(width: Int, height: Int, mark: Bool) -> CGImage {
+            let context = CGContext(
+                data: nil, width: width, height: height, bitsPerComponent: 8, bytesPerRow: 0,
+                space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+            )!
+            context.setFillColor(CGColor(red: 0.1, green: 0.1, blue: 0.1, alpha: 1))
+            context.fill(CGRect(x: 0, y: 0, width: width, height: height))
+            if mark {
+                context.setFillColor(CGColor(red: 1, green: 1, blue: 1, alpha: 1))
+                context.fill(CGRect(x: width - 1, y: 0, width: 1, height: 1))
+            }
+            return context.makeImage()!
+        }
+        XCTAssertTrue(MenuBarStrip.isBlank(image(width: 3024, height: 74, mark: false)))
+        XCTAssertFalse(MenuBarStrip.isBlank(image(width: 3024, height: 74, mark: true)), "one clock pixel is a strip")
+        // An image with nothing drawn (transparent) is blank too.
+        let empty = CGContext(data: nil, width: 40, height: 24, bitsPerComponent: 8, bytesPerRow: 0,
+            space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)!.makeImage()!
+        XCTAssertTrue(MenuBarStrip.isBlank(empty))
     }
 
     func testTheGrantScopeIncludesTheMenuBarOnlyWhenSaid() {

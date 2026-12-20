@@ -928,8 +928,8 @@ final class Provider {
                     "menus": false,
                     "dialogs": false,
                     "dock": false,
-                    // The menu bar strip (zoom --menubar), for a grant that includes it: the relay reports this to
-                    // each caller as its grant allows.
+                    // The menu bar strip (zoom --menubar): whatever is on screen in the top strip of a display, for a
+                    // grant that includes it; the relay reports this to each caller as its grant allows.
                     "menubar": true,
                 ],
                 "input": [
@@ -2107,9 +2107,9 @@ final class Provider {
     }
 
     /// The menu bar strip of one display (the main one by default), for a grant that includes the menu bar
-    /// (`grantScope.menubar`); `grant_scope` otherwise. Include-only: the windows at the menu bar's own levels that
-    /// reach into the strip (`MenuBarStrip.includedWindows`), and ScreenCaptureKit itself is asked for the strip only
-    /// (`sourceRect`): nothing below it is captured. Like a display zoom, its captureId is for looking, not aiming.
+    /// (`grantScope.menubar`); `grant_scope` otherwise. Geometric: whatever is on screen inside the strip
+    /// (`MenuBarStrip.filter`), and ScreenCaptureKit itself is asked for the strip only (`sourceRect`): nothing below it
+    /// is captured. Like a display zoom, its captureId is for looking, not aiming.
     private func menuBarZoom(params: [String: JSONValue]) throws -> [String: Any] {
         for key in ["app", "windowId", "windowIndex", "x", "y", "width", "height"] where params[key] != nil {
             throw ProviderError.coded("invalid_argument", "zoom --menubar captures the menu bar strip of a display; it takes no \(key)")
@@ -2163,32 +2163,30 @@ final class Provider {
                 "captureId": registerDisplayCapture(namespace: snapshotNamespace(params), takenAt: takenAt),
             ] as [String: Any],
             "screenshotStatus": ["state": "captured", "metadata": [
-                "engine": "screenCaptureKit", "displayId": Int(display.id), "surface": "menubar", "includedWindows": captured.included,
+                "engine": "screenCaptureKit", "displayId": Int(display.id), "surface": "menubar", "excludedApps": captured.excludedApps,
             ]],
         ]
     }
 
-    /// The strip through ScreenCaptureKit: an include-only filter of the menu bar's windows as the engine lists them at
-    /// one moment (a window that opens later is in no list), and `sourceRect` limited to the strip. Refuses, and never
-    /// falls back to another capture method, when ScreenCaptureKit cannot do it.
+    /// The strip through ScreenCaptureKit: a filter of the display, minus the applications the disclosure policy
+    /// excludes (`MenuBarStrip.filter`), with `sourceRect` limited to the strip. Refuses, and never falls back to another
+    /// capture method, when ScreenCaptureKit cannot do it or the strip comes back blank (`MenuBarStrip.isBlank`).
     private func captureMenuBar(_ displayID: CGDirectDisplayID, frame: CGRect, height: CGFloat) throws -> MenuBarCapture {
         let policy = disclosure
-        let strip = MenuBarStrip.rect(display: frame, height: height)
-        let levels: Set<Int> = [Int(CGWindowLevelForKey(.mainMenuWindow)), Int(CGWindowLevelForKey(.statusWindow))]
-        return try BlockingAsync.run(timeout: 5) { () async throws -> MenuBarCapture in
+        let captured = try BlockingAsync.run(timeout: 5) { () async throws -> MenuBarCapture in
             let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
             guard let scDisplay = content.displays.first(where: { $0.displayID == displayID }) else {
                 throw ProviderError.coded("capture_unavailable", "ScreenCaptureKit does not list display \(displayID)")
             }
-            let windows = content.windows.map { window in
-                MenuBarStrip.Window(
-                    id: window.windowID,
-                    owner: window.owningApplication.map { DisclosurePolicy.AppRef(pid: $0.processID, bundleId: $0.bundleIdentifier) },
-                    layer: window.windowLayer, frame: window.frame
-                )
-            }
-            let included = Set(MenuBarStrip.includedWindows(windows, strip: strip, levels: levels, policy: policy))
-            let filter = SCContentFilter(display: scDisplay, including: content.windows.filter { included.contains($0.windowID) })
+            let plan = MenuBarStrip.filter(
+                displayID: displayID,
+                applications: content.applications.map { DisclosurePolicy.AppRef(pid: $0.processID, bundleId: $0.bundleIdentifier) },
+                policy: policy
+            )
+            let excluded = Set(plan.excludedApplications.map(\.pid))
+            let filter = SCContentFilter(
+                display: scDisplay, excludingApplications: content.applications.filter { excluded.contains($0.processID) }, exceptingWindows: []
+            )
             guard let request = MenuBarStrip.capture(display: frame, height: height, pixelScale: CGFloat(filter.pointPixelScale)) else {
                 throw ProviderError.coded("capture_unavailable", "display \(displayID) has no menu bar strip to capture")
             }
@@ -2197,9 +2195,17 @@ final class Provider {
             configuration.width = size_t(request.pixelWidth)
             configuration.height = size_t(request.pixelHeight)
             configuration.showsCursor = false
-            let image = try await SCScreenshotManager.captureImage(contentFilter: filter, configuration: configuration)
-            return MenuBarCapture(image: image, included: included.count)
+            do {
+                let image = try await SCScreenshotManager.captureImage(contentFilter: filter, configuration: configuration)
+                return MenuBarCapture(image: image, excludedApps: excluded.count)
+            } catch {
+                throw ProviderError.coded("capture_unavailable", "the menu bar strip could not be captured with ScreenCaptureKit (\(error)); nothing is returned and no other capture method is used")
+            }
         }
+        guard !MenuBarStrip.isBlank(captured.image) else {
+            throw ProviderError.coded("capture_unavailable", "the menu bar strip came back blank (one flat colour), as a capture that did not work does; nothing is returned. Check Screen Recording with shifu computer permissions, then try again")
+        }
+        return captured
     }
 
     /// A crop of one window at the capture's native resolution. Window-local points in, screenshot pixels out.
@@ -2387,8 +2393,8 @@ private struct DisplayCapture: @unchecked Sendable {
 
 private struct MenuBarCapture: @unchecked Sendable {
     let image: CGImage
-    /// How many windows the include-only filter listed.
-    let included: Int
+    /// How many running apps the filter left out (`MenuBarStrip.filter`).
+    let excludedApps: Int
 }
 
 /// The menu bar strip's height on `display`, from the screen AppKit reports for it (`MenuBarStrip.height`).

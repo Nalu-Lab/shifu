@@ -1,8 +1,9 @@
 import CoreGraphics
 
-/// The menu bar strip of one display, for `zoom --menubar` (issue #504): where it is, what a capture of it may
-/// include, and its size in pixels. A screenshot of the strip shows every app's menu bar icons, the clock and
-/// notification indicators, so it needs its own grant (`GrantScope.menubar`); it is never more than the strip.
+/// The menu bar strip of one display, for `zoom --menubar` (issue #504): where it is, what it is captured through and
+/// its size in pixels. The capture is geometric: whatever is on screen inside the strip, so every app's menu bar icons,
+/// the clock, notification indicators and the top edge of any window that reaches into the strip. That is why it needs
+/// its own grant (`GrantScope.menubar`); it is never more than the strip.
 public enum MenuBarStrip {
     /// The tallest strip ever captured, in points. A menu bar is 24 points (37 to 38 on a display with a notch);
     /// whatever the screen reports, a capture never reaches further down the display than this.
@@ -42,32 +43,36 @@ public enum MenuBarStrip {
         )
     }
 
-    /// One window as the capture engine lists it, with its level (`windowLayer`) and global frame.
-    public struct Window: Equatable, Sendable {
-        public let id: UInt32
-        public let owner: DisclosurePolicy.AppRef?
-        public let layer: Int
-        public let frame: CGRect
-        public init(id: UInt32, owner: DisclosurePolicy.AppRef?, layer: Int, frame: CGRect) {
-            self.id = id
-            self.owner = owner
-            self.layer = layer
-            self.frame = frame
-        }
+    /// What the strip is captured through: the display itself, so everything on screen inside the strip, with the
+    /// applications the disclosure policy excludes (Shifu, this helper, password managers and the other apps whose window
+    /// reads are refused) left out by application. That leaves out their own windows only: a menu bar icon of theirs that
+    /// another process draws (recent macOS hosts status items in Control Center) still shows.
+    public struct Filter: Equatable, Sendable {
+        public let displayID: UInt32
+        public let excludedApplications: [DisclosurePolicy.AppRef]
     }
 
-    /// The windows a strip capture includes (include-only, listed at one moment): those at the menu bar's own levels
-    /// (`levels`: the main menu and status item levels) that reach into `strip`. Any app's status item counts, granted
-    /// or not, since the menu bar shows them all; an ordinary window that reaches into the strip (a full-screen app, an
-    /// auto-hidden menu bar) does not, and nor does anything the disclosure policy excludes (password managers, Shifu
-    /// and this helper) or a window whose owner the engine does not know.
-    public static func includedWindows(_ windows: [Window], strip: CGRect, levels: Set<Int>, policy: DisclosurePolicy) -> [UInt32] {
-        windows.compactMap { window in
-            guard levels.contains(window.layer), let owner = window.owner, !policy.excludes(owner) else { return nil }
-            let overlap = window.frame.intersection(strip)
-            guard !overlap.isNull, overlap.width > 0, overlap.height > 0 else { return nil }
-            return window.id
+    public static func filter(displayID: UInt32, applications: [DisclosurePolicy.AppRef], policy: DisclosurePolicy) -> Filter {
+        Filter(displayID: displayID, excludedApplications: applications.filter(policy.excludes))
+    }
+
+    /// Whether a captured strip is blank: no pixels, or every pixel the same colour. A menu bar always shows something
+    /// (the clock, Control Center), so a flat strip is a capture that did not work: it is refused, never returned as a
+    /// picture of nothing.
+    public static func isBlank(_ image: CGImage) -> Bool {
+        let (width, height) = (image.width, image.height)
+        guard width > 0, height > 0 else { return true }
+        var pixels = [UInt32](repeating: 0, count: width * height)
+        let drawn = pixels.withUnsafeMutableBytes { buffer -> Bool in
+            guard let context = CGContext(
+                data: buffer.baseAddress, width: width, height: height, bitsPerComponent: 8, bytesPerRow: width * 4,
+                space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+            ) else { return false }
+            context.draw(image, in: CGRect(x: 0, y: 0, width: width, height: height))
+            return true
         }
+        guard drawn, let first = pixels.first else { return true }
+        return !pixels.contains { $0 != first }
     }
 
     /// What the helper refuses a strip capture with when the grant does not include the menu bar.
