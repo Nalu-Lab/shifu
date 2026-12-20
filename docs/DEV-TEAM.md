@@ -128,7 +128,12 @@ kept here.
   #478 took 4 h 15 min and ten independent reviews, #496 3 h 49 min and four; each round was a fix, the full local
   suites, a fresh review and a 12–15 minute CI browser job, one after another. #496's first design held and replayed
   every mouse gesture; the one that passed changes only a plain click. The 0.4.32 package check took 83 minutes,
-  about half of it rebuilding 0.4.31 to compare. Changes:
+  part of it rebuilding 0.4.31 to compare (the Lead estimated about 40 minutes, Codex about 7; the next release
+  measures it). An independent Codex read of the same raw data agreed that #478 and #496 drew 12 of the 15 blocked
+  reviews and that patching each new case, instead of redesigning, was the waste; it also found that the Builders'
+  own Codex runs caught real problems on #496 and #498, and that #498 sat about 46 minutes waiting for #493. Then the
+  Codex run for this eval sat two days waiting for input that never came, and the Lead waited on it while a P2 was
+  open. Changes:
   - Smallest design first. For a change to mouse, keyboard or timing handling, or to cleanup of files and processes,
     the brief says that only the case the issue names changes and every other path stays on main's code; the Builder
     puts that design in three lines in the draft's description before writing the code, and the Lead checks it.
@@ -140,6 +145,10 @@ kept here.
     browser list.
   - The package check measures the last release from its published zip and never builds it.
   - CI runs the desktop browser scenes in parallel jobs (#501).
+  - A background `codex exec` outside `review-pr.sh` gets `< /dev/null` and a time limit, and the Lead checks within
+    a minute that it is working. Waiting on one background job never holds up other open work.
+  - The next eval checks whether one Builder `codex review` lets more through to the independent review; if blocked
+    reviews rise, the second run comes back.
   - Goals, measured at every eval on #454 from GitHub's own times (today's figure in brackets):
     1. A P1 or P2 fix started the day it is filed merges within 1.5 hours, as a median [3.2 h over 7 issues], and
        none takes over 3 hours without the Lead cutting it back or asking Eddie [4 of 7 did].
