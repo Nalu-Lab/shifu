@@ -17,7 +17,7 @@
 //!   Shifu launches an agent; gone when the conversation is relaunched or closed, and after `LAUNCH_LIFETIME`.
 //! - `grant-requests/<id>.json`: what an agent asked for and why, with the SHA-256 of its token.
 //! - `grants/<first 32 hex of the token's hash>.json`: `{"v":1,"caller","conversation","task","tokenSha256","apps",
-//!   "foreground","standalone","expiresAt","approvedAt","revokedAt","generation"}`, written only by the desktop app's
+//!   "foreground","menubar","standalone","expiresAt","approvedAt","revokedAt","generation"}`, written only by the desktop app's
 //!   approval (there is no command that approves). Valid while not revoked, not expired, `generation` is the
 //!   current `stopGeneration` and the launched conversation is still in `task` (`standalone`: no task to be in).
 use super::record;
@@ -235,8 +235,12 @@ pub fn parse_time(text: &str) -> Option<SystemTime> {
 /// What an agent asks for.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Ask {
+    /// Empty only when the ask is for the menu bar alone.
     pub apps: Vec<String>,
     pub foreground: bool,
+    /// The menu bar strip (`zoom --menubar`, issue #504): every app's menu bar icons, the clock and notification
+    /// indicators, so it is a scope of its own that the card names.
+    pub menubar: bool,
     pub duration: Duration,
     pub reason: String,
 }
@@ -282,13 +286,14 @@ fn clean_reason(text: &str) -> String {
 
 /// `shifu computer request`'s options, and an explicit `--session`.
 pub fn parse_ask(args: &[String]) -> Result<(Ask, Option<String>), String> {
-    let (mut apps, mut foreground, mut duration, mut reason, mut session) = (None, false, None, None, None);
+    let (mut apps, mut foreground, mut menubar, mut duration, mut reason, mut session) = (None, false, false, None, None, None);
     let mut words = args.iter();
     while let Some(flag) = words.next() {
         let mut value = || words.next().cloned().ok_or_else(|| crate::trf!("{flag} 缺少值", "{flag} needs a value"));
         match flag.as_str() {
             "--json" => {}
             "--foreground" => foreground = true,
+            "--menubar" => menubar = true,
             "--app" if apps.is_none() => apps = Some(parse_apps(&value()?)?),
             "--for" if duration.is_none() => duration = Some(parse_duration(&value()?)?),
             "--reason" if reason.is_none() => reason = Some(clean_reason(&value()?)),
@@ -297,9 +302,14 @@ pub fn parse_ask(args: &[String]) -> Result<(Ask, Option<String>), String> {
             _ => return Err(crate::trf!("不认识的选项 {flag}", "Unknown option {flag}")),
         }
     }
-    let apps = apps.ok_or(crate::lang::tr("用 --app <bundle-id>[,…] 说明要操作哪些应用", "Name the apps with --app <bundle-id>[,…]"))?;
+    // The menu bar alone names no app.
+    let apps = match apps {
+        Some(apps) => apps,
+        None if menubar => Vec::new(),
+        None => return Err(crate::lang::tr("用 --app <bundle-id>[,…] 说明要操作哪些应用（只看菜单栏时用 --menubar）", "Name the apps with --app <bundle-id>[,…] (or --menubar for the menu bar alone)").into()),
+    };
     let reason = reason.filter(|r| !r.is_empty()).ok_or(crate::lang::tr("用 --reason <文字> 告诉本人为什么要操作这些应用", "Tell the person why with --reason <text>"))?;
-    Ok((Ask { apps, foreground, duration: duration.unwrap_or(DEFAULT_DURATION), reason }, session))
+    Ok((Ask { apps, foreground, menubar, duration: duration.unwrap_or(DEFAULT_DURATION), reason }, session))
 }
 
 fn request_id(now: SystemTime) -> Result<String, String> {
@@ -343,7 +353,7 @@ pub fn request_with(dir: &Path, caller: &Caller, card: &Card, token: &str, task:
     let id = request_id(now)?;
     let task = if card.standalone { None } else { task };
     let entry = json!({"v":1,"id":id,"caller":caller.key,"conversation":caller.name,"task":task,"tokenSha256":hash,
-        "apps":ask.apps,"foreground":ask.foreground,"durationSeconds":ask.duration.as_secs(),"reason":ask.reason,
+        "apps":ask.apps,"foreground":ask.foreground,"menubar":ask.menubar,"durationSeconds":ask.duration.as_secs(),"reason":ask.reason,
         "title":card.launch.and_then(|l| l.title.clone()),"home":card.launch.map(|l| l.home.to_string_lossy()),
         "standalone":card.standalone,"createdAt":record::iso_time(now)});
     let folder = dir.join(REQUESTS);
@@ -351,7 +361,7 @@ pub fn request_with(dir: &Path, caller: &Caller, card: &Card, token: &str, task:
     record::write_atomic(&folder.join(format!("{id}.json")), &serde_json::to_vec_pretty(&entry).map_err(|e| e.to_string())?)?;
     let next = crate::lang::tr("等本人在 Shifu 桌面应用（菜单 电脑操作…）里批准；批准前所有 shifu computer 读取和操作都会被拒绝（grant_required）。不要重复申请，也不要绕过；批准后再运行原来的命令",
         "Wait for the person to approve it in the Shifu desktop app (menu Computer Use…); until then every shifu computer read and action is refused (grant_required). Do not ask again or get around it; once approved, run your command again");
-    Ok(json!({"ok":true,"result":{"requestId":id,"conversation":caller.name,"apps":ask.apps,"foreground":ask.foreground,
+    Ok(json!({"ok":true,"result":{"requestId":id,"conversation":caller.name,"apps":ask.apps,"foreground":ask.foreground,"menubar":ask.menubar,
         "for":human_duration(ask.duration),"state":"waiting","nextStep":next}}))
 }
 
@@ -375,7 +385,8 @@ fn pending(path: &Path, value: &Value, now: SystemTime) -> Option<Value> {
     if now.duration_since(created).is_ok_and(|age| age > REQUEST_LIFETIME) { return None; }
     let caller = value["caller"].as_str().filter(|k| safe_key(k))?;
     let apps: Vec<&str> = value["apps"].as_array()?.iter().map(Value::as_str).collect::<Option<_>>()?;
-    if apps.is_empty() || apps.len() > MAX_APPS || !apps.iter().all(|a| valid_bundle_id(a)) { return None; }
+    let menubar = value["menubar"] == true;
+    if (apps.is_empty() && !menubar) || apps.len() > MAX_APPS || !apps.iter().all(|a| valid_bundle_id(a)) { return None; }
     let duration = value["durationSeconds"].as_u64().filter(|d| (60..=MAX_DURATION.as_secs()).contains(d))?;
     value["tokenSha256"].as_str().filter(|h| is_hex(h, 64))?;
     let standalone = value["standalone"] == true;
@@ -383,7 +394,7 @@ fn pending(path: &Path, value: &Value, now: SystemTime) -> Option<Value> {
         "task":if standalone { None } else { value["task"].as_str() },
         "title":value["title"].as_str().map(clean_reason).filter(|t| !t.is_empty()),
         "home":value["home"].as_str().filter(|h| Path::new(h).is_absolute()),"standalone":standalone,
-        "apps":apps,"foreground":value["foreground"] == true,"durationSeconds":duration,
+        "apps":apps,"foreground":value["foreground"] == true,"menubar":menubar,"durationSeconds":duration,
         "reason":clean_reason(value["reason"].as_str().unwrap_or("")),"createdAt":value["createdAt"]}))
 }
 
@@ -421,7 +432,7 @@ pub fn approve(dir: &Path, id: &str, now: SystemTime) -> Result<Value, String> {
     let duration = Duration::from_secs(request["durationSeconds"].as_u64().unwrap_or(0));
     let hash = stored["tokenSha256"].as_str().unwrap_or_default().to_string();
     let grant = json!({"v":1,"caller":request["caller"],"conversation":request["conversation"],"task":request["task"],"tokenSha256":hash,
-        "apps":request["apps"],"foreground":request["foreground"],"standalone":request["standalone"],"expiresAt":record::iso_time(now + duration),
+        "apps":request["apps"],"foreground":request["foreground"],"menubar":request["menubar"],"standalone":request["standalone"],"expiresAt":record::iso_time(now + duration),
         "approvedAt":record::iso_time(now),"revokedAt":null,"generation":control.generation});
     let folder = dir.join(GRANTS);
     record::private_dir(&folder)?;
@@ -519,8 +530,11 @@ pub struct Grant {
     pub conversation: Value,
     /// The task the conversation was in when the person approved; `None` when it was in none.
     pub task: Option<String>,
+    /// Empty only for a grant of the menu bar alone.
     pub apps: Vec<String>,
     pub foreground: bool,
+    /// The menu bar strip (`zoom --menubar`).
+    pub menubar: bool,
     pub expires_at: SystemTime,
     /// The SHA-256 of the token that holds it: its launch says whose task it is.
     pub token_hash: String,
@@ -554,8 +568,9 @@ impl Denial {
 
 fn parse_grant(value: &Value) -> Option<Grant> {
     let apps: Vec<String> = value["apps"].as_array()?.iter().map(|a| a.as_str().filter(|a| valid_bundle_id(a)).map(str::to_string)).collect::<Option<_>>()?;
-    if apps.is_empty() { return None; }
-    Some(Grant { conversation: value["conversation"].clone(), task: value["task"].as_str().map(str::to_string), apps, foreground: value["foreground"] == true,
+    let menubar = value["menubar"] == true;
+    if apps.is_empty() && !menubar { return None; }
+    Some(Grant { conversation: value["conversation"].clone(), task: value["task"].as_str().map(str::to_string), apps, foreground: value["foreground"] == true, menubar,
         expires_at: parse_time(value["expiresAt"].as_str()?)?, token_hash: value["tokenSha256"].as_str().filter(|h| is_hex(h, 64))?.to_string(),
         standalone: value["standalone"] == true })
 }
@@ -610,6 +625,15 @@ pub fn foreground_refusal() -> Value {
     refusal("grant_scope", crate::lang::tr("授权不含前台（--restore-window、--foreground-fallback、--keep-foreground、paste-text），请求未发送。改走后台路径，或用 --foreground 重新申请",
         "The grant does not cover the foreground (--restore-window, --foreground-fallback, --keep-foreground, paste-text); nothing was sent. Use the background path, or ask again with --foreground").to_string(), "request_grant")
 }
+
+/// The menu bar strip without `menubar` in the grant.
+pub fn menubar_refusal() -> Value {
+    refusal("grant_scope", crate::lang::tr("授权不含菜单栏，什么也没拍。要看菜单栏，用 shifu computer request --menubar 重新申请（本人会看到菜单栏截图能看到什么）",
+        "The grant does not include the menu bar; nothing was captured. To look at the menu bar, ask again with shifu computer request --menubar (the person sees what the strip shows)").to_string(), "request_grant")
+}
+
+/// Whether a request captures the menu bar strip, which only a grant with `menubar` allows.
+pub fn wants_menubar(method: &str, params: &Value) -> bool { method == "zoom" && params["menubar"] == true }
 
 /// Whether the conversation is no longer in the task the grant was approved for (`current`, its task now). A grant
 /// is per task: moved elsewhere, the agent asks again.

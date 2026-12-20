@@ -1133,7 +1133,7 @@ mod tests {
         // Shifu launched it in a fixture Shifu home with no task list: in no task.
         register_launch(home, &launch_token(name), &home.join("shifu-home"), name, None, SystemTime::now()).unwrap();
         let me = caller(Some(name), None, Path::new("/nowhere/.shifu"), Some(Path::new("/nowhere/.shifu"))).unwrap();
-        let ask = Ask { apps: apps.iter().map(|a| a.to_string()).collect(), foreground: false, duration: Duration::from_secs(7200), reason: "check the build".into() };
+        let ask = Ask { apps: apps.iter().map(|a| a.to_string()).collect(), foreground: false, menubar: false, duration: Duration::from_secs(7200), reason: "check the build".into() };
         request(home, &me, &launch_token(name), None, &ask, SystemTime::now() - ago).unwrap()["result"]["requestId"].as_str().unwrap().to_string()
     }
     fn ask(home: &Path, name: &str, apps: &[&str]) -> String { ask_at(home, name, apps, Duration::ZERO) }
@@ -1179,7 +1179,7 @@ mod tests {
         let fixed = Home::new("two-homes");
         let (workbench, app) = (fixed.0.join("user/.shifu"), fixed.0.join("user/.shifu/app"));
         fs::create_dir_all(&app).unwrap();
-        let ask = Ask { apps: vec!["com.apple.TextEdit".into()], foreground: false, duration: Duration::from_secs(7200), reason: "edit".into() };
+        let ask = Ask { apps: vec!["com.apple.TextEdit".into()], foreground: false, menubar: false, duration: Duration::from_secs(7200), reason: "edit".into() };
         for (home, title, ago) in [(&workbench, "Workbench chat", 60), (&app, "Desktop chat", 0)] {
             let token = shifu::computer::grants::new_token().unwrap();
             register_launch(&fixed.0, &token, home, "claude-same", Some(title), SystemTime::now()).unwrap();

@@ -74,6 +74,7 @@ const HEIGHT: Param = p("height", "--height", Kind::Positive, "Region height in 
 const ZOOM_APP: Param = p("app", "--app", Kind::Text, "Target app, with window_id (bundle ID, pid:PID or name). Leave out with display.");
 const ZOOM_WINDOW_ID: Param = p("window_id", "--window-id", Kind::Integer, "Window ID from list_windows or get_desktop_state, with app. Leave out with display.");
 const ZOOM_DISPLAY: Param = p("display", "--display", Kind::Integer, "Instead of app and window_id: a display ID from get_desktop_state. The image shows only the windows of the apps your grant covers.");
+const ZOOM_MENUBAR: Param = p("menubar", "--menubar", Kind::Flag, "Instead of a region: the menu bar strip of display (the main display without it): every app's menu bar icons, the clock and notification indicators, nothing below the strip. Needs a grant asked with menubar: true (grant_scope otherwise).");
 const SNAPSHOT_ID: Param = p("snapshot_id", "--snapshot-id", Kind::Text, "Required with any element index: result.snapshot.id of the observation the index was read from. The helper refuses (observe_first) unless that is still its latest snapshot of the window.");
 const X: Param = p("x", "--x", Kind::Number, "Window-local x in points (screenshot pixels divided by scaleX).");
 const Y: Param = p("y", "--y", Kind::Number, "Window-local y in points (screenshot pixels divided by scaleY).");
@@ -229,11 +230,12 @@ fn tools() -> Vec<Tool> {
         tool("doctor", None, true, false, vec![], &[],
             "Check that the Shifu Computer Use helper is installed and signed and whether Accessibility and Screen Recording are granted. Opens no permission prompt; nextStep says what the person needs to do."),
         tool("request_access", Some("request"), false, false,
-            vec![const { &p("app", "--app", Kind::Text, "Bundle IDs of the apps to operate, comma separated, e.g. com.apple.TextEdit,com.apple.finder.") },
+            vec![const { &p("app", "--app", Kind::Text, "Bundle IDs of the apps to operate, comma separated, e.g. com.apple.TextEdit,com.apple.finder. May be left out with menubar.") },
                 const { &p("reason", "--reason", Kind::Text, "Why, in a sentence the person reads on the approval card.") },
                 const { &p("foreground", "--foreground", Kind::Flag, "Also allow foreground steps (restore_window, keep_foreground, paste_text, copy/cut/paste shortcuts).") },
+                const { &p("menubar", "--menubar", Kind::Flag, "Also allow screenshots of the menu bar strip (zoom with menubar: true), which show every app's menu bar icons, the clock and notification indicators; the card says so.") },
                 const { &p("for", "--for", Kind::Text, "How long, e.g. 30m or 2h; default 2h, at most 24h.") }],
-            &["app", "reason"],
+            &["reason"],
             "Ask the person for access to apps. Until they approve it in the Shifu desktop app every read and action is refused (grant_required); then this connection can read and operate only those apps. Tell the person you are waiting, and do not ask again meanwhile."),
         tool("capabilities", Some("capabilities"), true, false, vec![], &[],
             "What the installed helper supports on this Mac (actions, observation and input features)."),
@@ -249,11 +251,12 @@ fn tools() -> Vec<Tool> {
             vec![&DISPLAY, &NO_SCREENSHOT, &SCREENSHOT_FORMAT, &SCREENSHOT_SCALE, &SCREENSHOT_MAX_EDGE], &[],
             "The whole desktop: displays (IDs, frames), the frontmost app and the on-screen windows of every app with their IDs; password managers and Shifu itself are left out. Only the apps your grant covers are listed and in its screenshot, which comes back as an image; pass no_screenshot: true for the displays and windows alone. If result.screenshotStatus says needs_grants (an older relay or helper), read one window with get_window_state or zoom for pixels."),
         tool("zoom", Some("zoom"), true, false,
-            vec![&ZOOM_APP, &ZOOM_WINDOW_ID, &ZOOM_DISPLAY, &ZOOM_X, &ZOOM_Y, &WIDTH, &HEIGHT, &SCREENSHOT_FORMAT],
-            &["x", "y", "width", "height"],
-            // The target is app and window_id, or display alone. Not in the schema: clients reject a tool whose input
-            // schema has oneOf/anyOf at the top level, so the CLI's check refuses the other combinations.
-            "A region of one window at native resolution, returned as an image, for a detail too small to read. Give app and window_id (or display alone; not both). To turn its pixels back into window points: region.x + pixel_x / scaleX. A window zoom's result.screenshot.captureId can go with a coordinate click; a display region's is for looking only. A display region (display instead of app) shows only the windows of the apps your grant covers."),
+            vec![&ZOOM_APP, &ZOOM_WINDOW_ID, &ZOOM_DISPLAY, &ZOOM_MENUBAR, &ZOOM_X, &ZOOM_Y, &WIDTH, &HEIGHT, &SCREENSHOT_FORMAT],
+            &[],
+            // The target is app and window_id with a region, display with a region, or menubar (with display or not)
+            // alone. Not in the schema: clients reject a tool whose input schema has oneOf/anyOf at the top level, so
+            // the CLI's check refuses the other combinations, a missing region included.
+            "A region of one window at native resolution, returned as an image, for a detail too small to read. Give app and window_id (or display alone; not both) with x, y, width and height. To turn its pixels back into window points: region.x + pixel_x / scaleX. A window zoom's result.screenshot.captureId can go with a coordinate click; a display region's is for looking only. A display region (display instead of app) shows only the windows of the apps your grant covers. menubar: true (no region) returns the menu bar strip instead, if your grant includes the menu bar."),
         tool("click", Some("click"), false, true,
             vec![&APP, &ELEMENT_INDEX, &X, &Y, &CAPTURE_ID,
                 const { &p("mouse_button", "--mouse-button", Kind::OneOf(&["left", "right", "middle"]), "Mouse button; default left. right on an element opens its menu.") },
@@ -1545,7 +1548,7 @@ mod tests {
         let now = std::time::SystemTime::now();
         grants::register_launch(control, &launch(name), &control.join("shifu-home"), name, None, now).unwrap();
         let me = grants::Caller { name: name.into(), key: name.into() };
-        let ask = grants::Ask { apps: vec!["com.apple.TextEdit".into()], foreground, duration: grants::DEFAULT_DURATION, reason: "test".into() };
+        let ask = grants::Ask { apps: vec!["com.apple.TextEdit".into()], foreground, menubar: false, duration: grants::DEFAULT_DURATION, reason: "test".into() };
         let asked = grants::request(control, &me, &launch(name), None, &ask, now).unwrap();
         grants::approve(control, asked["result"]["requestId"].as_str().unwrap(), now).unwrap();
     }
@@ -1628,7 +1631,26 @@ mod tests {
         assert_eq!(sent["grantTokens"], json!([token]));
         // Bad arguments are refused before anything is filed.
         assert_eq!(body(&call(&mut s, 5, "request_access", json!({"app":"com.apple.TextEdit"})))["error"]["code"], "invalid_arguments");
+        // The menu bar strip: asked for with menubar (no app needed), and the card says so.
+        let asked = body(&call(&mut s, 6, "request_access", json!({"menubar":true,"reason":"identify the menu bar icons"})));
+        assert_eq!((&asked["ok"], &asked["result"]["menubar"], &asked["result"]["apps"]), (&json!(true), &json!(true), &json!([])), "{asked}");
+        assert_eq!(grants::list_requests(&control, std::time::SystemTime::now())[0]["menubar"], true);
+        assert_eq!(body(&call(&mut s, 7, "request_access", json!({"reason":"neither apps nor the menu bar"})))["ok"], false);
         let _ = std::fs::remove_dir_all(&control);
+    }
+
+    #[test]
+    fn zoom_takes_the_menu_bar_strip_without_a_region() {
+        let zoom = tools().into_iter().find(|t| t.name == "zoom").unwrap();
+        assert_eq!(zoom.cli_args(&json!({"menubar":true})).unwrap(), ["zoom", "--menubar"]);
+        assert_eq!(zoom.cli_args(&json!({"menubar":true,"display":2})).unwrap().len(), 4);
+        assert_eq!(zoom.schema()["properties"]["menubar"]["type"], "boolean");
+        // The region is still the CLI's to ask for when the menu bar is not.
+        let args = zoom.cli_args(&json!({"display":1})).unwrap();
+        assert!(super::super::request(&args, "s").unwrap_err().contains("x"), "a display zoom without a region is refused");
+        let access = tools().into_iter().find(|t| t.name == "request_access").unwrap();
+        assert_eq!(access.schema()["required"], json!(["reason"]));
+        assert_eq!(access.schema()["properties"]["menubar"]["type"], "boolean");
     }
 
     /// An MCP client Shifu launched (it forwards only `SHIFU_COMPUTER_TOKEN`) asks as the conversation of that launch,
@@ -2088,7 +2110,7 @@ mod tests {
         assert_eq!(sent("pressKey")["params"]["elementFrames"], true);
         // Schemas: zoom's region needs all four numbers and its x may be negative; every window tool takes frames.
         let schema = |name: &str| s.tools.iter().find(|t| t.name == name).unwrap().schema();
-        assert_eq!(schema("zoom")["required"], json!(["x", "y", "width", "height"]));
+        assert_eq!(schema("zoom")["required"], json!([]), "a menu bar zoom takes no region; the CLI's check asks for one otherwise");
         assert!(schema("zoom")["properties"]["x"]["minimum"].is_null());
         assert_eq!((schema("zoom")["properties"]["width"]["exclusiveMinimum"].clone(), schema("zoom")["properties"]["height"]["exclusiveMinimum"].clone()), (json!(0), json!(0)));
         for tool in &s.tools { assert!(tool.schema().get("oneOf").is_none() && tool.schema().get("anyOf").is_none(), "{}", tool.name); }

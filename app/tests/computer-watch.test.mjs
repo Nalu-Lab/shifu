@@ -47,7 +47,7 @@ function record(agoMs, keep = () => true) {
 const LIGHT = { bg: "#f6f5f2", text: "#26272b", accent: "#2f6fd6" };
 
 /** Loads main.ts against a backend whose computer use is `computer` (actions, control, hotkey). */
-async function start(browser, server, { computer, theme, reducedMotion = "no-preference", current = "t-release", agents: people = agents(), tasks = [release, solo] }) {
+async function start(browser, server, { computer, theme, reducedMotion = "no-preference", current = "t-release", agents: people = agents(), tasks = [release, solo], chinese = false }) {
   const context = await browser.newContext({ viewport: { width: 1280, height: 780 }, deviceScaleFactor: 2, reducedMotion });
   const page = await context.newPage();
   page.on("pageerror", (e) => console.error("page error:", e.message));
@@ -131,7 +131,7 @@ async function start(browser, server, { computer, theme, reducedMotion = "no-pre
         case "permissions_chosen": return true;
         case "clis_detect": return ${JSON.stringify(clis)};
         case "language_get": return "en";
-        case "ui_chinese": return false;
+        case "ui_chinese": return ${JSON.stringify(chinese)};
         case "guide_done_get": return true;
         case "fullscreen_inset": return { fullscreen: false, top: 0 };
         case "limits_get": return { antigravity: { groups: [], updated_at: 0, error: null } };
@@ -567,6 +567,36 @@ scene("same-named conversations of two Shifu homes each show their own launch's 
   expect(await cards.locator(".watch-request-who").allTextContents()).toEqual(["Workbench chat", "Desktop chat"]);
   expect(await cards.first().locator(".watch-request-home").textContent()).toBe("Shifu home ~/.shifu");
   expect(await cards.nth(1).locator(".watch-request-home").count()).toBe(0);
+});
+
+scene("a request for the menu bar says plainly what the strip shows, in English and Chinese", async (open) => {
+  const requests = [waiting(9000, { apps: [], menubar: true, reason: "Identify my menu bar icons" }),
+    waiting(5000, { id: "1796637900000-ffffffff", conversation: "codex-r", title: "Merge the PR", apps: ["com.apple.Safari"], menubar: true })];
+  for (const [chinese, says, apps] of [
+    [false, "Screenshots of the menu bar strip: it shows every app's menu bar icons, the clock and notification indicators (nothing below the menu bar)", "Lets it do only what is listed above (the apps and menu bar screenshots), until it expires; you can press Stop at any time"],
+    [true, "拍菜单栏这一条：能看到所有 App 的菜单栏图标、时钟和通知提示（看不到菜单栏以下的内容）", "只允许它做上面写的这些（App 和菜单栏截图），到期自动收回；你随时可以按停止"],
+  ]) {
+    const page = await open({ computer: computer({ actions: record(10 * 60000), requests }), chinese });
+    await expect.poll(() => chip(page).isVisible()).toBe(true);
+    await chip(page).click();
+    const cards = page.locator(".watch-approvals .watch-request");
+    await expect.poll(() => cards.count()).toBe(2);
+    // The menu bar alone: no app chips, the line that says what it shows, and the approve button's terms.
+    expect(await cards.first().locator(".watch-request-app").count()).toBe(0);
+    expect(await cards.first().locator(".watch-request-apps").count()).toBe(0);
+    expect(await cards.first().locator(".watch-request-menubar").textContent()).toBe(says);
+    expect(await cards.first().locator(".watch-approve").getAttribute("title")).toBe(apps);
+    // With an app: both.
+    expect(await cards.nth(1).locator(".watch-request-app").allTextContents()).toEqual(["com.apple.Safari"]);
+    expect(await cards.nth(1).locator(".watch-request-menubar").textContent()).toBe(says);
+    if (!chinese) await shot(page, "watch-dark-menubar-request");
+  }
+  // A request for apps only has no such line.
+  const page = await open({ computer: computer({ actions: record(10 * 60000), requests: [waiting(5000)] }) });
+  await expect.poll(() => chip(page).isVisible()).toBe(true);
+  await chip(page).click();
+  await expect.poll(() => page.locator(".watch-approvals .watch-request").count()).toBe(1);
+  expect(await page.locator(".watch-request-menubar").count()).toBe(0);
 });
 
 scene("a request from an MCP client Shifu did not start says so and names no task", async (open) => {

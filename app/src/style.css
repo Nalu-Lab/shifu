@@ -4733,6 +4733,10 @@ body.fullscreen.side-hidden .team-bar {
   color: var(--text-2);
 }
 
+.watch-request-menubar {
+  color: var(--text-2);
+}
+
 .watch-request-apps {
   display: flex;
   flex-wrap: wrap;

@@ -448,6 +448,11 @@ export class ComputerWatch {
         request.foreground ? tr("可以占用前台（切换 App、剪贴板）", "May take the foreground (switch apps, clipboard)") : tr("只在后台", "Background only"),
       ].join(" · "));
       if (request.foreground) terms.classList.add("foreground");
+      // The menu bar strip shows what is not any one app's: said plainly, so the person knows what approving shows.
+      const menubar = request.menubar ? el("div", "watch-request-menubar", tr(
+        "拍菜单栏这一条：能看到所有 App 的菜单栏图标、时钟和通知提示（看不到菜单栏以下的内容）",
+        "Screenshots of the menu bar strip: it shows every app's menu bar icons, the clock and notification indicators (nothing below the menu bar)",
+      )) : null;
       const reason = el("div", "watch-request-reason", request.reason);
       const actions = el("div", "watch-request-actions");
       const busy = this.answering.has(request.id);
@@ -455,14 +460,19 @@ export class ComputerWatch {
       approve.type = "button";
       approve.disabled = busy || stopped;
       approve.title = stopped ? tr("电脑操作已停止：先恢复，再批准", "Computer use is stopped: resume first, then approve")
-        : tr("只允许它操作上面这些 App，到期自动收回；你随时可以按停止", "Lets it operate only the apps above, until it expires; you can press Stop at any time");
+        : request.menubar
+          ? tr("只允许它做上面写的这些（App 和菜单栏截图），到期自动收回；你随时可以按停止", "Lets it do only what is listed above (the apps and menu bar screenshots), until it expires; you can press Stop at any time")
+          : tr("只允许它操作上面这些 App，到期自动收回；你随时可以按停止", "Lets it operate only the apps above, until it expires; you can press Stop at any time");
       approve.addEventListener("click", () => void this.answer(request.id, true));
       const deny = el("button", "watch-deny", tr("拒绝", "Deny"));
       deny.type = "button";
       deny.disabled = busy;
       deny.addEventListener("click", () => void this.answer(request.id, false));
       actions.append(deny, approve);
-      card.append(head, apps, terms);
+      card.append(head);
+      if (request.apps.length > 0) card.append(apps);
+      if (menubar) card.append(menubar);
+      card.append(terms);
       if (request.reason) card.append(reason);
       card.append(actions);
       return card;

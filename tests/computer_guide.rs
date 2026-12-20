@@ -98,7 +98,7 @@ fn background_only_stops_after_the_real_cli_sees_an_old_helper() {
     use shifu::computer::grants;
     let fixed = own_home().join("computer-fixed");
     let me = grants::caller(None, Some("bg-session"), &own_home(), None).unwrap();
-    let ask = grants::Ask { apps: vec!["dev.example.test".into()], foreground: false, duration: grants::DEFAULT_DURATION, reason: "test".into() };
+    let ask = grants::Ask { apps: vec!["dev.example.test".into()], foreground: false, menubar: false, duration: grants::DEFAULT_DURATION, reason: "test".into() };
     // The process's launch secret, as Shifu puts it in a conversation's environment.
     let token = grants::new_token().unwrap();
     grants::register_launch(&fixed, &token, &own_home(), "bg-session", None, SystemTime::now()).unwrap();
@@ -173,7 +173,7 @@ fn a_relay_from_before_preparing_is_kept_and_a_refusal_is_recorded_once() {
     let token = grants::new_token().unwrap();
     grants::register_launch(&fixed, &token, &own_home(), "old-relay", None, SystemTime::now()).unwrap();
     let me = grants::caller(None, Some("old-relay"), &own_home(), None).unwrap();
-    let ask = grants::Ask { apps: vec!["dev.example.test".into()], foreground: false, duration: grants::DEFAULT_DURATION, reason: "test".into() };
+    let ask = grants::Ask { apps: vec!["dev.example.test".into()], foreground: false, menubar: false, duration: grants::DEFAULT_DURATION, reason: "test".into() };
     let asked = grants::request(&fixed, &me, &token, None, &ask, SystemTime::now()).unwrap();
     grants::approve(&fixed, asked["result"]["requestId"].as_str().unwrap(), SystemTime::now()).unwrap();
     let output = Command::new(env!("CARGO_BIN_EXE_shifu")).env_remove("SHIFU_COMPUTER_TOKEN").env("SHIFU_HOME", own_home()).env("SHIFU_COMPUTER_TEST_FIXED_HOME", &fixed)

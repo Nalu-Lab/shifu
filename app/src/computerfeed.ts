@@ -60,8 +60,12 @@ export interface GrantRequest {
   /** No Shifu launch stands behind it (an MCP client Shifu did not start): its grant holds in no particular task. */
   standalone: boolean;
   task: string | null;
+  /** Empty only when the request is for the menu bar alone. */
   apps: string[];
   foreground: boolean;
+  /** Screenshots of the menu bar strip (`zoom --menubar`): every app's menu bar icons, the clock and notification
+   *  indicators, so the card says so. */
+  menubar: boolean;
   /** How long the grant lasts once approved. */
   durationSeconds: number;
   reason: string;
@@ -76,7 +80,8 @@ export function toRequest(raw: unknown): GrantRequest | null {
   const r = raw as Record<string, unknown>;
   const id = typeof r.id === "string" && REQUEST_ID.test(r.id) ? r.id : null;
   const conversation = typeof r.conversation === "string" && r.conversation ? r.conversation : null;
-  const apps = Array.isArray(r.apps) && r.apps.length > 0 && r.apps.every((a) => typeof a === "string" && a) ? (r.apps as string[]) : null;
+  const menubar = r.menubar === true;
+  const apps = Array.isArray(r.apps) && (r.apps.length > 0 || menubar) && r.apps.every((a) => typeof a === "string" && a) ? (r.apps as string[]) : null;
   const duration = typeof r.durationSeconds === "number" && Number.isSafeInteger(r.durationSeconds) && r.durationSeconds > 0 ? r.durationSeconds : null;
   const createdAt = parseTime(r.createdAt);
   if (!id || !conversation || !apps || !duration || createdAt === null) return null;
@@ -87,6 +92,7 @@ export function toRequest(raw: unknown): GrantRequest | null {
     home: typeof r.otherHome === "string" && r.otherHome ? r.otherHome : null,
     standalone: r.standalone === true,
     foreground: r.foreground === true,
+    menubar,
     reason: typeof r.reason === "string" ? r.reason : "",
   };
 }

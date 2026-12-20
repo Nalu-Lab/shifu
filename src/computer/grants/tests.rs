@@ -15,7 +15,7 @@ fn me(name: &str) -> Caller { Caller { name: name.into(), key: name.into() } }
 fn tk(who: &str) -> String { sha256_hex(&format!("launch secret of {who}")) }
 
 fn ask(apps: &[&str], foreground: bool) -> Ask {
-    Ask { apps: apps.iter().map(|a| a.to_string()).collect(), foreground, duration: DEFAULT_DURATION, reason: "fill in the form".into() }
+    Ask { apps: apps.iter().map(|a| a.to_string()).collect(), foreground, menubar: false, duration: DEFAULT_DURATION, reason: "fill in the form".into() }
 }
 
 fn id_of(response: &Value) -> String { response["result"]["requestId"].as_str().unwrap().to_string() }
@@ -209,7 +209,7 @@ fn a_name_without_the_launch_token_holds_nothing() {
 fn requests_are_checked_before_anything_is_written() {
     let words = |w: &[&str]| w.iter().map(|s| s.to_string()).collect::<Vec<_>>();
     let (asked, session) = parse_ask(&words(&["--app", "com.apple.TextEdit, com.apple.finder,com.apple.TextEdit", "--foreground", "--for", "30m", "--reason", "rename\tfiles", "--session", "s"])).unwrap();
-    assert_eq!(asked, Ask { apps: vec!["com.apple.TextEdit".into(), "com.apple.finder".into()], foreground: true, duration: Duration::from_secs(1800), reason: "rename files".into() });
+    assert_eq!(asked, Ask { apps: vec!["com.apple.TextEdit".into(), "com.apple.finder".into()], foreground: true, menubar: false, duration: Duration::from_secs(1800), reason: "rename files".into() });
     assert_eq!(session.as_deref(), Some("s"));
     assert_eq!(parse_ask(&words(&["--app", "a.b", "--reason", "x"])).unwrap().0.duration, DEFAULT_DURATION);
     for bad in [
@@ -357,5 +357,37 @@ fn a_grant_holds_in_the_task_of_its_tokens_launch_and_a_standalone_one_in_none()
     assert_eq!(check_task(&dir, &grant("a"), noon()).unwrap_err()["error"]["code"], "task_unknown");
     forget_launches(&dir, &home, "claude-a", noon());
     assert_eq!(check_task(&dir, &grant("a"), noon()).unwrap_err()["result"]["recovery"]["nextStep"], "stop");
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn the_menu_bar_is_a_scope_of_its_own_on_the_card_and_in_the_grant() {
+    let words = |w: &[&str]| w.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+    // Asked for alone, it names no app; without it, --app is still needed.
+    let (alone, _) = parse_ask(&words(&["--menubar", "--reason", "identify my menu bar icons"])).unwrap();
+    assert_eq!((alone.apps.len(), alone.menubar, alone.foreground), (0, true, false));
+    let (both, _) = parse_ask(&words(&["--app", "com.apple.TextEdit", "--menubar", "--reason", "x"])).unwrap();
+    assert_eq!((both.apps, both.menubar), (vec!["com.apple.TextEdit".to_string()], true));
+    assert!(parse_ask(&words(&["--reason", "x"])).is_err());
+    assert!(!parse_ask(&words(&["--app", "com.apple.TextEdit", "--reason", "x"])).unwrap().0.menubar);
+
+    let dir = temp("menubar");
+    let asked = request(&dir, &me("a"), &tk("a"), None, &alone, noon()).unwrap();
+    assert_eq!((&asked["result"]["menubar"], &asked["result"]["apps"]), (&json!(true), &json!([])));
+    // The card the person sees says the menu bar is asked for.
+    let listed = list_requests(&dir, noon());
+    assert_eq!((listed.len(), &listed[0]["menubar"], &listed[0]["apps"]), (1, &json!(true), &json!([])));
+    approve(&dir, &id_of(&asked), noon()).unwrap();
+    let grant = find(&dir, &[tk("a")], 0, noon()).unwrap();
+    assert_eq!((grant.menubar, grant.apps.len()), (true, 0));
+
+    // An app grant does not include the menu bar, and a request with no app and no menu bar is not one.
+    let asked = request(&dir, &me("b"), &tk("b"), None, &ask(&["com.apple.TextEdit"], false), noon()).unwrap();
+    assert_eq!(asked["result"]["menubar"], false);
+    approve(&dir, &id_of(&asked), noon()).unwrap();
+    assert!(!find(&dir, &[tk("b")], 0, noon()).unwrap().menubar);
+    let empty = Ask { apps: Vec::new(), ..ask(&["com.apple.TextEdit"], false) };
+    request(&dir, &me("c"), &tk("c"), None, &empty, noon()).unwrap();
+    assert!(list_requests(&dir, noon()).iter().all(|r| r["conversation"] != "c"), "a request for nothing is no request");
     let _ = fs::remove_dir_all(&dir);
 }
