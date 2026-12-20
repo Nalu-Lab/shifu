@@ -39,8 +39,8 @@ Before you change anything, read AGENTS.md, CONTRIBUTING.md and docs/DEV-TEAM.md
   touches, not the whole browser list: CI runs that.
 - For a change to mouse, keyboard or timing handling, or to cleanup of files and processes: change only the case
   the issue names and keep every other path on main's code. Write that design in three lines in the draft's
-  description before the code. When a review finds a new case of a mechanism your change added, remove the
-  mechanism or narrow it to the issue's case; do not patch the case.
+  description before the code. When a blocking independent review finds a new case of a mechanism your change
+  added, remove the mechanism or narrow it to the issue's case; do not patch the case.
 - Delete large build output you made (throwaway target folders) before you finish.
 
 ## The pull request

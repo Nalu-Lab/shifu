@@ -125,8 +125,8 @@ kept here.
   - A pull request description never contains "close", "fix" or "resolve" followed by an issue number unless it
     means it: GitHub closes the issue even when the sentence says it does not.
 - **Eval 3 (December 18, 2026): fewer hours from issue to merge.** Eddie: "really need to improve efficiency".
-  #478 took 4 h 15 min and ten independent reviews, #496 3 h 49 min and four; each round was a fix, the full local
-  suites, a fresh review and a 12–15 minute CI browser job, one after another. #496's first design held and replayed
+  #478 took 4 h 15 min from its pull request opening (4 h 37 min from its issue) and ten independent reviews, #496
+  3 h 49 min from its issue and four; each round was a fix, the full local suites, a fresh review and a 12–15 minute CI browser job, one after another. #496's first design held and replayed
   every mouse gesture; the one that passed changes only a plain click. The 0.4.32 package check took 83 minutes,
   part of it rebuilding 0.4.31 to compare (the Lead estimated about 40 minutes, Codex about 7; the next release
   measures it). An independent Codex read of the same raw data agreed that #478 and #496 drew 12 of the 15 blocked
@@ -149,17 +149,27 @@ kept here.
     a minute that it is working. Waiting on one background job never holds up other open work.
   - The next eval checks whether one Builder `codex review` lets more through to the independent review; if blocked
     reviews rise, the second run comes back.
-  - Goals, measured at every eval on #454 from GitHub's own times (today's figure in brackets):
+  - Goals, measured at every eval on #454 over the pull requests merged since the last eval (the bracketed figure is
+    the baseline, from the 20 pull requests merged on December 18, 2026, UTC):
     1. A P1 or P2 fix started the day it is filed merges within 1.5 hours, as a median [3.2 h over 7 issues], and
        none takes over 3 hours without the Lead cutting it back or asking Eddie [4 of 7 did].
-    2. Blocked independent reviews average at most 0.5 per merged pull request [15 over 12], and none needs more than
-       three reviews [#478 needed ten, #496 four].
+    2. Blocked independent reviews average at most 0.5 per merged pull request [0.75: 15 over 20], and none needs
+       more than three reviews [#478 needed ten, #496 four].
     3. The slowest CI check of a push takes at most 6 minutes [12.4–15.4 min].
     4. A Builder marks a P2 fix ready within an hour of starting [80–116 min].
     5. A release is offered in the app within 90 minutes of its pull request opening, and the package check takes
        at most 30 minutes [83 min].
     6. Speed does not cost quality: no P0 or P1 reaches a release, and the P2s that Eddie or the post-release check
        find after a release do not rise [0.4.31: three, #491, #494 and #495].
+  - How each goal is read, so every eval counts the same way:
+    - Issue to merge: the issue's opening to the merge of the pull request that closes it.
+    - A blocked review: an independent review on the pull request that does not end `Verdict: ready to merge`.
+    - Builder time: the Lead's `Taking this` comment on the issue to the pull request's ready-for-review event.
+    - CI: the slowest check of each push, from `gh run view`.
+    - Release: the release pull request's opening to the approval of its `update-feed` run. The package check's
+      start and finish times are in its report, which the Lead posts on the release pull request.
+    - A cut or an ask: the Lead comments on the pull request, starting `Scope cut:` or `Asked Eddie:`, when it
+      happens, so the three-hour exception can be checked.
 
 ## What every role keeps to
 

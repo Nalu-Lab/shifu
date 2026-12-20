@@ -23,9 +23,9 @@ Your brief asks for one of two jobs.
 - Measure, with the commands: the `.app` on disk and its largest parts; a compressed size comparable to the
   download; the same for the last published release (`gh release download`, read-only: it is the zip that
   `scripts/release/package.sh` makes; unpack it into an empty folder of your own). Measure the last release from
-  that zip only: never build it. Give a before and after table. Note the build
-  time, and anything in the workflow (timeouts, steps that expect symbols or particular file names) that the
-  changes could break.
+  that zip only: never build it. Give a before and after table. Note the build time, the check's own start and
+  finish times (UTC), and anything in the workflow (timeouts, steps that expect symbols or particular file names)
+  that the changes could break.
 - Check the bundle without launching it: every asset the web files reference exists; the bundled CLI and relay
   start (`shifu version`, `shifu-remote help`) under a temporary `HOME`, `SHIFU_HOME` and `SHIFU_REMOTE_HOME`;
   `codesign --verify --deep --strict`; `Info.plist` and entitlements differ from the last release only in the
