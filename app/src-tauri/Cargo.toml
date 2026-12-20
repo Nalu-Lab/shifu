@@ -21,6 +21,8 @@ libc = "0.2"
 toml = "1.2"
 tauri-plugin-dialog = "2"
 tauri-plugin-updater = "2"
+# Already in Tauri's tree with these features (reqwest enables `time`); bounds the update check (update.rs).
+tokio = { version = "1", features = ["rt", "time"] }
 tauri-plugin-global-shortcut = "2"
 
 [target.'cfg(target_os = "macos")'.dependencies]
