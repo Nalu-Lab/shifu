@@ -2,6 +2,14 @@
 
 [Back to Shifu](../README.md)　[中文](#中文)
 
+## 0.4.33 preview · December 20, 2026
+
+- Clicking the update icon in the left toolbar (when there is no update card yet) or Shifu → Check for Updates… now shows the update card at once, reading "Checking for updates…", instead of waiting for the update feed to answer. The card can be minimized and reopened while the check runs, and clicking again does not start another check. The result then fills the same card: the new release, "up to date", or the error with Try Again. A feed that gives no answer within 30 seconds counts as an error, so the card never stays on "Checking for updates…" (only the check has this limit, not a download). A card minimized meanwhile stays minimized, and a download in progress is never replaced. The automatic check after launch stays quiet as before.
+- Agents can now look at the menu bar. `shifu computer zoom --menubar [--display ID]` captures only the menu bar strip at the top of one display (the main one by default): whatever is on screen inside it, including the clock, notification indicators, other apps' menu bar icons, and the top edge of any window that reaches into it; nothing below the strip, and never the whole display. It needs its own permission: the agent asks with `shifu computer request --menubar --reason …`, the approval card in Shifu says plainly what the strip shows, and without it the answer is `grant_scope`. A capture that fails or comes back blank is refused instead of returned as an empty image, and every look is written to the action log. Apps Computer Use leaves out of every capture (password managers, Shifu itself) have their own windows left out, but an icon of theirs that another process draws (recent macOS hosts many in Control Center) can still show, and the strip has not yet been checked on a real screen, so do not count on every icon appearing. Needs both the app and the `shifu` command line updated.
+- 0.4.4 and later can update to this version from inside the app. From 0.4.7 on the signature is the same and every permission is kept; coming from 0.4.4–0.4.6, turn Accessibility and Screen Recording back on for the Computer Use helper in System Settings → Privacy & Security, and macOS may ask again for folders such as Desktop. If the prompts keep coming, see [macOS permissions across updates](MACOS-PERMISSIONS.md).
+
+Built by GitHub from the public source, signed with Apple's Developer ID and notarized by Apple; see BUILD-INFO.json in the package.
+
 ## 0.4.32 preview · December 18, 2026
 
 - After switching to another task and back, or restarting Shifu, a file you open from a conversation joins the preview group already open beside it, instead of splitting the conversation again and halving its height. A preview group left open by 0.4.31 or earlier is not recognized; close it once after updating.
@@ -492,6 +500,14 @@ Finder standalone rename editors can now be observed, edited and committed; veri
 ## 中文
 
 [回到 Shifu](../README.zh-CN.md)
+
+### 0.4.33 预发布 · 2026-12-20
+
+- 点左侧工具栏的更新图标（还没有更新卡时）或 Shifu → 检查更新…，更新卡马上出现，写着「正在检查更新…」，不再等更新源回答才有反应。检查期间可以收起、再打开，再点一次不会重新检查。结果出来后就在同一张卡里换成新版本、「已是最新版本」或出错信息；出错时有「再试一次」。更新源 30 秒内没有回应也算出错，卡不会一直停在「正在检查更新…」（只限检查，下载不受这个限制）。检查期间收起的卡，结果出来后仍是收起的；下载中的进度不会被盖掉。启动后的自动检查照旧不出声。
+- Agent 现在可以看菜单栏了：`shifu computer zoom --menubar [--display ID]` 只拍一块显示器最上面的菜单栏这一条（默认主显示器）：屏幕上这一条里有什么都会拍到，包括时钟、通知提示、各个 App 的菜单栏图标，以及伸进这一条的窗口的顶边；拍不到这一条以下的内容，也不拍整屏。它需要单独的授权：Agent 用 `shifu computer request --menubar --reason …` 申请，Shifu 里的批准卡片会写明这一条能看到什么；没有这项授权就返回 `grant_scope`。拍失败或拍出来是空白时直接报错，不会返回一张空图；每次拍摄都记在操作记录里。Computer Use 对所有截图都排除的 App（密码管理器、Shifu 自己）的窗口不会拍进去，但它们的图标若由别的进程画出来（较新的 macOS 把很多图标放在控制中心里），仍可能出现；这一条还没有在真实屏幕上核对过，不要指望每个图标都拍得到。需要同时更新 App 和 `shifu` 命令行。
+- 0.4.4 及之后的版本可以在 App 里直接更新到这一版。从 0.4.7 起签名相同，授权全部保留；从 0.4.4–0.4.6 更新过来时，Computer Use 助手要在「系统设置 → 隐私与安全性」里重新打开「辅助功能」和「屏幕录制」，macOS 也可能再问一次桌面等文件夹的访问；反复弹出时见 [macOS 权限说明](MACOS-PERMISSIONS.md)。
+
+本包由 GitHub 云端从公开源码构建，用 Apple 开发者证书签名并经 Apple 公证；构建来源见包内 BUILD-INFO.json。
 
 ### 0.4.32 预发布 · 2026-12-18
 
