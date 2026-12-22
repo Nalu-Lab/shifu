@@ -27,6 +27,9 @@ Before you change anything, read AGENTS.md, CONTRIBUTING.md and docs/DEV-TEAM.md
 - Every test command goes through `scripts/dev/isolated-test.sh` (`scripts/dev/isolated-test.sh cargo test`,
   and in `app/`: `../scripts/dev/isolated-test.sh npm test`). Never run a suite bare, never stop, restart or pair
   the relay, never touch `~/.shifu` or the installed app.
+- Scratch files (the Codex review output, test logs, measurements) go in a folder of their own named after your
+  workspace, inside the scratch folder you were given, never at its top level: several Builders often share one
+  scratch folder, and one Builder's logs have overwritten another's.
 - Never launch the app, open a window, bring anything to the front, send keys or clicks to a real app, or cause a
   macOS permission prompt. Use unit tests, fakes and headless pages. What can only be checked in the real app goes
   under "Not verified" in the description.
