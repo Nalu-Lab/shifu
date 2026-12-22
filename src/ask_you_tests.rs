@@ -597,8 +597,12 @@ fn a_shell_pane_withdraws_only_a_question_asked_since_its_shell_started() {
     assert!(withdraw(&home, &a, Some(at - 60), &id, None).is_err());
     assert!(!withdrawn(&dir, &id));
     std::fs::write(&path, kept).unwrap();
-    // Started in the second it asked, or before: the shell it was asked in.
-    withdraw(&home, &a, Some(at), &id, None).unwrap();
+    // Started in the second it asked: the second cannot tell it from a shell started just after, so it is refused.
+    let same = withdraw(&home, &a, Some(at), &id, None).unwrap_err();
+    assert!(same.contains(&id), "{same}");
+    assert!(!withdrawn(&dir, &id));
+    // Started in an earlier second: the shell it was asked in.
+    withdraw(&home, &a, Some(at - 1), &id, None).unwrap();
     assert!(withdrawn(&dir, &id));
     let other = asked(&home, &a);
     withdraw(&home, &a, Some(at - 3600), &other, None).unwrap();

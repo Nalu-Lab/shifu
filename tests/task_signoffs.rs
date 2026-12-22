@@ -513,6 +513,8 @@ fn a_terminal_conversation_withdraws_its_question_from_its_own_shell_pane_and_no
     conversation(&app, "claude-same", desk_pane, desk_page);
     conversation(&workbench, "claude-same", work_pane, work_page);
     conversation(&app, "terminal-b", other_pane, other_page);
+    // The shells above started in this second at the earliest: a question asked in the same second would refuse them.
+    std::thread::sleep(Duration::from_millis(1100));
     let asked = Command::new(env!("CARGO_BIN_EXE_shifu"))
         .args(["ask", "--you", "Merge PR 12?"])
         .env("SHIFU_HOME", &app).env("HOME", user).env("SHIFU_ID", "claude-same").env("SHIFU_TMUX", "/does/not/exist")
