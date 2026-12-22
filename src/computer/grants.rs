@@ -428,13 +428,34 @@ pub fn answer(dir: &Path, id: &str, token: &str, since: SystemTime, now: SystemT
         "The person turned down request {id}; nothing was granted. Do not ask again or get around it; tell the person, and ask again only if they want you to continue"), "stop"))
 }
 
-/// `request --wait`: reads what has become of request `id` (`answer`) every `poll` until it is known, or until
-/// `timeout` has passed by the wall clock (a Mac asleep meanwhile counts), when the request stays open.
+/// `request --wait` while the person has stopped computer use (Stop), or while the switch cannot be read (which
+/// counts as stopped): nothing can be approved until they resume, so there is nothing to wait for (#536). `None`
+/// while it runs. `id` is the request a running wait was for, which stays filed (the person can approve it once they
+/// resume); without one, nothing has been asked.
+pub fn stopped_wait(dir: &Path, id: Option<&str>) -> Option<Value> {
+    let refused = match record::read_control(dir) {
+        Ok(control) if !control.stopped => return None,
+        Ok(_) => refusal("computer_stopped", match id {
+            Some(id) => crate::trf!("等待期间本人停止了电脑操作（Stop），申请 {id} 没有获批；恢复之前什么都批准不了。不要重复申请，也不要绕过；告诉本人，等本人恢复电脑操作并希望你继续时再重新申请",
+                "The person stopped computer use (Stop) while request {id} was waiting; nothing was granted, and nothing can be approved until they resume. Do not ask again or get around it; tell the person, and ask again only once they have resumed computer use and want you to continue"),
+            None => crate::lang::tr("本人已停止电脑操作（Stop），恢复之前什么都批准不了，所以没有申请。不要重复申请，也不要绕过；告诉本人，等本人恢复电脑操作并希望你继续时再重新申请",
+                "The person has stopped computer use (Stop), and nothing can be approved until they resume, so nothing was asked. Do not ask again or get around it; tell the person, and ask again only once they have resumed computer use and want you to continue").to_string(),
+        }, "stop"),
+        Err(e) => record::stopped_refusal(Some(e)),
+    };
+    Some(match id { Some(id) => naming(refused, id), None => refused })
+}
+
+/// `request --wait`: reads what has become of request `id` (`answer`) every `poll` until it is known, until the
+/// person stops computer use while it still waits (`stopped_wait`), or until `timeout` has passed by the wall clock
+/// (a Mac asleep meanwhile counts), when the request stays open.
 pub fn wait_for_answer(dir: &Path, id: &str, token: &str, since: SystemTime, timeout: Duration, poll: Duration) -> Value {
     let deadline = SystemTime::now() + timeout;
     loop {
         let now = SystemTime::now();
         if let Some(answer) = answer(dir, id, token, since, now) { return answer; }
+        // Still waiting, and only then: what `answer` reads (an approval, a denial) is told as it is.
+        if let Some(stopped) = stopped_wait(dir, Some(id)) { return stopped; }
         let Ok(left) = deadline.duration_since(now) else { break };
         if left.is_zero() { break; }
         std::thread::sleep(poll.min(left));
