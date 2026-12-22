@@ -316,6 +316,22 @@ fn environment_hidden(_: i32) -> bool {
     false
 }
 
+/// When `pid` started, in Unix seconds; `None` when it cannot be told. Only needed where `environment_hidden` can
+/// hold.
+#[cfg(target_os = "macos")]
+fn process_started(pid: i32) -> Option<u64> {
+    let mut info: libc::proc_bsdinfo = unsafe { std::mem::zeroed() };
+    let size = std::mem::size_of::<libc::proc_bsdinfo>() as libc::c_int;
+    // SAFETY: `info` is a proc_bsdinfo of `size` bytes, what PROC_PIDTBSDINFO fills.
+    let n = unsafe { libc::proc_pidinfo(pid, libc::PROC_PIDTBSDINFO, 0, (&raw mut info).cast(), size) };
+    (n == size).then_some(info.pbi_start_tvsec)
+}
+
+#[cfg(not(target_os = "macos"))]
+fn process_started(_: i32) -> Option<u64> {
+    None
+}
+
 /// The conversation of `home` whose record names `pane`, by its record's file name; `None` when no record does. Two
 /// that do are refused: a record left from before a tmux restart can hold an id the new server gave another pane.
 /// Files that are not records are left out, as `agent::list` leaves them out.
@@ -477,19 +493,21 @@ fn origin(home: &Path) -> Res<Option<(PathBuf, PathBuf)>> {
 /// tree, the pane's root was started as that conversation, and its record names that pane. What the caller's own
 /// environment says (`SHIFU_ID`) counts for nothing. Used for a conversation's sign-off.
 pub(crate) fn signer(home: &Path) -> Res<String> {
-    caller_conversation(home, false)
+    caller_conversation(home, false).map(|(name, _)| name)
 }
 
 /// `signer` for `shifu ask --you --withdraw`, to tell the conversation that asked (#518), which also tells a pane whose
 /// root macOS shows no environment of (`environment_hidden`: a terminal conversation's shell, #537): that pane is the
-/// conversation of the one record of `home` that names it (`record_naming`). The caller's own `SHIFU_ID`,
-/// `TMUX_PANE` and `TMUX` still count for nothing.
-pub(crate) fn withdrawer(home: &Path) -> Res<String> {
+/// conversation of the one record of `home` that names it (`record_naming`), and then comes with when its root
+/// process started (Unix seconds), for `ask_you::withdraw` to hold against the question: a record can name a pane id
+/// a restarted tmux server gave another pane since. The caller's own `SHIFU_ID`, `TMUX_PANE` and `TMUX` still count
+/// for nothing.
+pub(crate) fn withdrawer(home: &Path) -> Res<(String, Option<u64>)> {
     caller_conversation(home, true)
 }
 
 /// `signer`, and `withdrawer` when `by_record`.
-fn caller_conversation(home: &Path, by_record: bool) -> Res<String> {
+fn caller_conversation(home: &Path, by_record: bool) -> Res<(String, Option<u64>)> {
     let (bin, socket) = origin(home)?.ok_or("No recorded tmux server")?;
     let ps = tool_output(
         Command::new("/bin/ps")
@@ -520,11 +538,11 @@ fn caller_conversation(home: &Path, by_record: bool) -> Res<String> {
         if !procs.tree(pid).contains(&caller) {
             continue;
         }
-        let owner = match pane_owner(pid) {
-            Some(owner) => owner,
-            None if by_record && environment_hidden(pid) => match record_naming(home, pane)? {
-                Some(owner) => owner,
-                None => continue,
+        let (owner, started) = match pane_owner(pid) {
+            Some(owner) => (owner, None),
+            None if by_record && environment_hidden(pid) => match (record_naming(home, pane)?, process_started(pid)) {
+                (Some(owner), Some(started)) => (owner, Some(started)),
+                _ => continue,
             },
             None => continue,
         };
@@ -544,7 +562,7 @@ fn caller_conversation(home: &Path, by_record: bool) -> Res<String> {
         if record.pane_id.as_deref() != Some(pane) {
             continue;
         }
-        if found.replace(owner).is_some() {
+        if found.replace((owner, started)).is_some() {
             return Err("Ambiguous conversation identity".into());
         }
     }
