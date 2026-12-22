@@ -1,0 +1,2 @@
+- 在 Shifu 终端对话里（窗格里跑的是你自己的 shell，比如在里面手动启动的 Agent）用 `shifu ask --you` 问你的问题，现在也能用 `shifu ask --you --withdraw <编号>` 撤回了。以前会被拒绝，还错误地说它不在提问的窗格里。别的对话、另一个 Shifu 家里的同名对话仍然撤回不了。
+- A question asked with `shifu ask --you` from a Shifu terminal conversation (a pane that runs your own shell, such as an agent started there by hand) can now be withdrawn with `shifu ask --you --withdraw <id>`. It was refused, with an error that wrongly said the command was not run in the asking pane. Another conversation, or one of the same name in the other Shifu home, still cannot withdraw it.
