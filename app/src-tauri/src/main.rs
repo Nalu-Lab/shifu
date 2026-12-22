@@ -1164,6 +1164,13 @@ fn main() {
                 hidden::report(webview.app_handle(), false);
             }
         })
+        // Entering full screen resizes the window: the full-screen watcher, which otherwise looks only every two
+        // seconds, looks at once (#524).
+        .on_window_event(|window, event| {
+            if window.label() == "main" && matches!(event, tauri::WindowEvent::Resized(_)) {
+                fullscreen::window_resized();
+            }
+        })
         .menu(build_menu)
         .on_menu_event(|app, event| {
             if folder_access::handle(app, event.id().as_ref()) { return; }
