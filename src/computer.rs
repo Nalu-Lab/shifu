@@ -330,7 +330,7 @@ fn entry_names(entry: &str) -> Vec<&str> {
 /// Whether `flag` takes the next word as its value in `command`, as the subcommand's own parser reads it.
 fn takes_value(command: &str, flag: &str) -> bool {
     match command {
-        "request" => matches!(flag, "--app" | "--for" | "--reason" | "--session"),
+        "request" => matches!(flag, "--app" | "--for" | "--reason" | "--session" | "--timeout"),
         "revoke" => matches!(flag, "--conversation" | "--session"),
         _ if method_of(command).is_some() => option(command, flag).is_some_and(|(_, kind)| !matches!(kind, "bool" | "stdin")),
         // `doctor`, `install`, `permissions` and the rest take no option with a value.
@@ -1571,6 +1571,8 @@ mod tests {
         let read = help(&["get-app-state", "-h"]).unwrap();
         assert!(read.contains("--wait-for-window") && read.contains("--foreground-fallback") && !read.contains("list-windows"), "{read}");
         assert_eq!(help(&["paste-text", "--help"]), help(&["type-text", "--help"]).map(|u| u.replacen("type-text\n", "paste-text\n", 1)));
+        let ask = help(&["request", "--wait", "--help"]).unwrap();
+        assert!(ask.contains("--wait") && ask.contains("SHIFU_COMPUTER_TOKEN") && !ask.contains("revoke"), "{ask}");
         let stop = help(&["stop", "--help"]).unwrap();
         assert!(stop.contains("capabilities / list-apps / permissions / stop") && !stop.contains("stop-all"), "{stop}");
         assert_eq!(help(&["zoom", "--help"]).unwrap().matches("\n  zoom ").count(), 3);
@@ -1579,6 +1581,7 @@ mod tests {
         assert!(help(&["get-app-state", "--no-screenshot", "-h"]).is_some());
         for words in [&["type-text", "--app", "x", "--text", "--help"][..], &["set-value", "--app", "x", "--element-index", "1", "--value", "-h"],
             &["get-app-state", "--app", "x", "--match", "-h"], &["request", "--app", "x", "--reason", "--help"],
+            &["request", "--wait", "--timeout", "-h"],
             &["revoke", "--conversation", "-h"], &["click", "--app", "x"], &["doctor"]] {
             assert_eq!(help(words), None, "{words:?}");
         }
