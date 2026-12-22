@@ -135,6 +135,8 @@ pub(crate) fn secs(t: SystemTime) -> u64 {
 /// The last `size` bytes as text, without the line that the cut may have split.
 fn read_tail(path: &Path, size: u64) -> Result<(String, bool), String> {
     let mut file = std::fs::File::open(path).map_err(|e| format!("open {} failed: {e}", path.display()))?;
+    #[cfg(test)]
+    codex_io::count(0, 0, 1);
     let len = file.metadata().map_err(|e| format!("stat {} failed: {e}", path.display()))?.len();
     let start = len.saturating_sub(size);
     file.seek(SeekFrom::Start(start)).map_err(|e| format!("seek {} failed: {e}", path.display()))?;
@@ -152,8 +154,12 @@ fn rollouts_newest_first(sessions: &Path) -> Vec<(PathBuf, SystemTime, u64)> {
     let mut dirs = vec![sessions.to_path_buf()];
     while let Some(dir) = dirs.pop() {
         let Ok(entries) = std::fs::read_dir(&dir) else { continue };
+        #[cfg(test)]
+        codex_io::count(1, 0, 0);
         for entry in entries.flatten() {
             let path = entry.path();
+            #[cfg(test)]
+            codex_io::count(0, 1, 0);
             let Ok(meta) = entry.metadata() else { continue };
             if meta.is_dir() {
                 dirs.push(path);
@@ -180,6 +186,26 @@ fn codex_from_file(path: &Path) -> Result<Option<VendorLimits>, String> {
         }
     }
     Ok(None)
+}
+
+/// What the Codex reader did on this thread, in test builds: folders listed, entries looked up (a `stat` each) and
+/// files opened. Per thread, so tests running side by side count only their own reads.
+#[cfg(test)]
+pub(crate) mod codex_io {
+    use std::cell::Cell;
+    thread_local! {
+        static IO: Cell<(u64, u64, u64)> = const { Cell::new((0, 0, 0)) };
+    }
+    pub fn count(dirs: u64, stats: u64, opens: u64) {
+        IO.with(|io| {
+            let (d, s, o) = io.get();
+            io.set((d + dirs, s + stats, o + opens));
+        });
+    }
+    /// What was counted since the last call, and starts again from zero.
+    pub fn take() -> (u64, u64, u64) {
+        IO.with(|io| io.replace((0, 0, 0)))
+    }
 }
 
 /// What the last read of the newest rollout file produced; the key says whether it is still current.
@@ -892,6 +918,57 @@ mod tests {
         assert_eq!(got.credits.as_deref(), Some("29855.1005840000"));
         assert!(got.updated_at > 1_700_000_000);
         std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// Measures the Codex reader's file work per minute at the shown pace (#516): one read every `POLL`, as the limits
+    /// watcher makes it, over a sessions folder shaped like a real one (768 rollouts and 800 compressed `.jsonl.zst`
+    /// in 32 day folders), first with nothing written, then with one conversation in an old day folder writing a
+    /// line every second. `CODEX_TICKS` reads per scene (20, a minute):
+    /// `scripts/dev/isolated-test.sh cargo test --locked --manifest-path app/src-tauri/Cargo.toml idle_cpu_codex_reader -- --ignored --nocapture`
+    #[test]
+    #[ignore = "measurement; runs for two minutes"]
+    fn idle_cpu_codex_reader() {
+        let ticks: u64 = std::env::var("CODEX_TICKS").ok().and_then(|t| t.parse().ok()).unwrap_or(20);
+        let root = crate::test_dir::root().join(format!("shifu-limits-measure-{}", std::process::id()));
+        std::fs::create_dir(&root).expect("a folder of this run's own");
+        for day in 0..32u32 {
+            let (month, date) = if day < 10 { (11, 21 + day) } else { (12, day - 9) };
+            let folder = root.join(format!("2026/{month:02}/{date:02}"));
+            std::fs::create_dir_all(&folder).unwrap();
+            for n in 0..25 {
+                std::fs::write(folder.join(format!("rollout-2026-{month:02}-{date:02}T00-00-{n:02}-z.jsonl.zst")), "z").unwrap();
+                if n < 24 { std::fs::write(folder.join(format!("rollout-2026-{month:02}-{date:02}T00-00-{n:02}.jsonl")), format!("{REAL}\n")).unwrap(); }
+            }
+        }
+        let active = root.join("2026/12/19/rollout-2026-12-19T00-00-00.jsonl");
+        let mut report = Vec::new();
+        for writing in [false, true] {
+            let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let writer = writing.then(|| {
+                let (stop, active) = (stop.clone(), active.clone());
+                std::thread::spawn(move || while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                    let mut file = std::fs::OpenOptions::new().append(true).open(&active).unwrap();
+                    writeln!(file, "{REAL}").unwrap();
+                    std::thread::sleep(Duration::from_secs(1));
+                })
+            });
+            let mut cache = CodexCache::default();
+            codex_io::take();
+            let started = Instant::now();
+            for tick in 0..ticks {
+                assert!(read_codex(&root, &mut cache).is_some());
+                if tick + 1 < ticks { std::thread::sleep(POLL); }
+            }
+            let seconds = started.elapsed().as_secs_f64().max(1.0);
+            let (dirs, stats, opens) = codex_io::take();
+            stop.store(true, std::sync::atomic::Ordering::Relaxed);
+            if let Some(writer) = writer { writer.join().unwrap(); }
+            let per_minute = |n: u64| n as f64 * 60.0 / seconds;
+            report.push(format!("{:<28} {ticks} reads in {seconds:.0} s: per minute {:>6.0} folders listed, {:>7.0} entries looked up, {:>4.0} files opened",
+                if writing { "one conversation writing:" } else { "nothing written:" }, per_minute(dirs), per_minute(stats), per_minute(opens)));
+        }
+        std::fs::remove_dir_all(&root).unwrap();
+        println!("\n{}", report.join("\n"));
     }
 
     #[test]

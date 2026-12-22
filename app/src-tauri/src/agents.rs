@@ -692,6 +692,57 @@ mod tests {
         polls
     }
 
+    /// Measures what one turn of tool calls costs (#516): 30 conversations in a home of the test's own, one of them
+    /// running a turn of 20 tool calls (UserPromptSubmit, 20 × PreToolUse and PostToolUse, Stop) through the real
+    /// `shifu hook` (`SHIFU_BIN`, built from the same commit), with no tmux. Counts how often its record is saved (its
+    /// revision) and how often the watcher's comparison sends the list to the page, and the bytes sent:
+    /// `cargo build --locked --bin shifu && scripts/dev/isolated-test.sh env SHIFU_BIN=$PWD/target/debug/shifu cargo test
+    /// --locked --manifest-path app/src-tauri/Cargo.toml idle_cpu_turn_of_tool_calls -- --ignored --nocapture`
+    #[test]
+    #[ignore = "measurement; needs SHIFU_BIN"]
+    fn idle_cpu_turn_of_tool_calls() {
+        use std::io::Write;
+        let bin = std::env::var_os("SHIFU_BIN").expect("SHIFU_BIN: a shifu binary built from this commit");
+        let home = own_temp_dir("idle-cpu-turn");
+        std::fs::create_dir(home.join("agents")).unwrap();
+        let names: Vec<String> = (0..30).map(|i| format!("c{i:02}")).collect();
+        let mut live = HashMap::new();
+        for (i, name) in names.iter().enumerate() {
+            let pane = format!("%{i}");
+            live.insert(pane.clone(), PaneInfo { dead: false, window_id: "@1".to_string(), index: 0 });
+            let record = agent(name, if i == 0 { Status::Idle } else { Status::NeedsReply }, Some(&pane));
+            std::fs::write(home.join("agents").join(format!("{name}.json")), serde_json::to_string_pretty(&record).unwrap()).unwrap();
+        }
+        let read = |name: &str| -> Agent { serde_json::from_str(&std::fs::read_to_string(home.join("agents").join(format!("{name}.json"))).unwrap()).unwrap() };
+        let views = || names.iter().map(|n| build_view(&read(n), &live, None, None)).collect::<Vec<_>>();
+        let clock = SnapshotClock::default();
+        assert!(clock.read_changed(|| ((), views())).1.is_some(), "the page is given the list first");
+        let tool = r#"{"session_id":"s-0","tool_name":"Bash","tool_input":{"command":"ls"}}"#;
+        let mut events = vec![("UserPromptSubmit", r#"{"session_id":"s-0","prompt":"go"}"#)];
+        for _ in 0..20 { events.extend([("PreToolUse", tool), ("PostToolUse", tool)]); }
+        events.push(("Stop", r#"{"session_id":"s-0","last_assistant_message":"Done."}"#));
+        let first = read("c00").rev;
+        let (mut sends, mut bytes) = (0, 0);
+        for (event, input) in &events {
+            let mut child = std::process::Command::new(&bin)
+                .args(["hook", "claude", event])
+                .env("SHIFU_HOME", &home).env("SHIFU_ID", "c00")
+                .env_remove("TMUX").env_remove("TMUX_PANE").env_remove("SHIFU_SOCKET")
+                .stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null())
+                .spawn().unwrap();
+            child.stdin.take().unwrap().write_all(input.as_bytes()).unwrap();
+            assert!(child.wait().unwrap().success(), "{event}");
+            if let Some(sent) = clock.read_changed(|| ((), views())).1 {
+                sends += 1;
+                bytes += serde_json::to_vec(&sent).unwrap().len();
+            }
+        }
+        let last = read("c00");
+        assert_eq!(last.status, Status::NeedsReply, "the turn ended");
+        std::fs::remove_dir_all(&home).unwrap();
+        println!("\n{} hook events: {} record saves, {} lists sent to the page ({} bytes)", events.len(), last.rev - first, sends, bytes);
+    }
+
     fn agent(name: &str, status: Status, pane: Option<&str>) -> Agent {
         Agent {
             name: name.to_string(),
