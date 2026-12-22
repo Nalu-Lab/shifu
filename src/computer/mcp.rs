@@ -305,8 +305,8 @@ const MCP_NOTE_EN: &str = "This is the MCP entry to shifu computer. Each tool is
 /// The CLI guide's screenshot lines and what replaces them here, where the image comes with the result.
 const GUIDE_FOR_MCP: [(&str, &str); 8] = [
     // `request --wait` is the command line's: request_access answers at once.
-    ("要一次等到答复，申请时加 --wait：本人批准后才返回（state: approved，直接运行原来的命令），拒绝时返回 grant_denied（停下，告诉本人）；默认最多等 30m（--timeout 可改，最长 24h；命令工具会更早结束命令时，设得比它的上限短），到时返回 grant_wait_timeout，申请仍然有效。", ""),
-    (" To wait for the answer in one call, add --wait to the request: it returns once the person approves (state: approved; run your command) or denies it (grant_denied: stop and tell the person). It waits 30m at most by default (--timeout changes it, up to 24h; if your command tool ends commands sooner, give a shorter one), then returns grant_wait_timeout with the request still open.", ""),
+    ("要一次等到答复，申请时加 --wait：本人批准后才返回（state: approved，直接运行原来的命令），拒绝时返回 grant_denied（停下，告诉本人）；本人按了停止时立即返回 computer_stopped，停止期间加 --wait 也不会申请（不要重复申请；告诉本人，等本人恢复电脑操作后再申请）；默认最多等 30m（--timeout 可改，最长 24h；命令工具会更早结束命令时，设得比它的上限短），到时返回 grant_wait_timeout，申请仍然有效。", ""),
+    (" To wait for the answer in one call, add --wait to the request: it returns once the person approves (state: approved; run your command) or denies it (grant_denied: stop and tell the person). If the person presses Stop, it returns computer_stopped at once, and while stopped --wait asks nothing (do not ask again; tell the person, and ask again only once they have resumed computer use). It waits 30m at most by default (--timeout changes it, up to 24h; if your command tool ends commands sooner, give a shorter one), then returns grant_wait_timeout with the request still open.", ""),
     ("  shifu computer request --app com.apple.TextEdit[,com.apple.finder] --reason \"<为什么要操作这些应用>\" [--foreground] [--for 2h]",
      "  request_access（app: \"com.apple.TextEdit[,com.apple.finder]\"，reason: \"<为什么要操作这些应用>\"，可选 foreground: true、for: \"2h\"）；授权属于这个 MCP 连接"),
     ("  shifu computer request --app com.apple.TextEdit[,com.apple.finder] --reason \"<why you need these apps>\" [--foreground] [--for 2h]",
