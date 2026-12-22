@@ -256,7 +256,7 @@ describe("memory line", () => {
     expect(shown).toEqual([0, 2]);
   });
 
-  it("puts the Mac's figures alone over the latest full ones, and asks for them only while no full fetch is out", async () => {
+  it("puts the Mac's figures alone over the latest full ones, each part from the newest fetch that brought it", async () => {
     const full: ((r: Resources) => void)[] = [];
     const alone: ((h: HostFigures) => void)[] = [];
     const shown: Resources[] = [];
@@ -269,32 +269,34 @@ describe("memory line", () => {
       () => new Promise<HostFigures>((resolve) => alone.push(resolve)),
     );
     const host = (over: Partial<HostFigures>): HostFigures => ({ host_total: 24 * GB, host_used_percent: 70, pressure: 1, swap_used: 0, swap_total: 0, warn: false, ...over });
+    const seenNow = () => shown.map((r) => [r.agents.length, r.host_used_percent, r.pressure]);
     // Before any full answer there is nothing to put them on; the warning is delivered all the same.
     const early = feed.refreshHost();
     alone[0](host({ pressure: 2, warn: true }));
     await early;
     expect(shown).toEqual([]);
     expect(warned).toEqual(["Mac 内存紧张 点这条通知打开进程监控，看每个对话占多少。"]);
-    // A full fetch out: its answer brings them too, so they are not asked for.
-    const scan = feed.refresh();
-    await feed.refreshHost();
-    expect(alone).toHaveLength(1);
+    const first = feed.refresh();
     full[0](res({ agents: [mem("a", GB)] }));
-    await scan;
-    // Between scans: the Mac's figures change, the conversations stay as last measured, and they name the warning.
+    await first;
+    // A slow scan is out; the Mac's figures read after it started are shown at once, and name the conversations as
+    // last measured in the warning.
+    const slow = feed.refresh();
     const between = feed.refreshHost();
     alone[1](host({ host_used_percent: 93, pressure: 4, warn: true }));
     await between;
-    expect(shown.map((r) => [r.agents.length, r.host_used_percent, r.pressure])).toEqual([[1, 70, 1], [1, 93, 4]]);
     expect(warned[1]).toContain("a 1.0 GB");
-    // A read that a later full answer overtook is not shown over it.
+    // The slow scan's conversations are shown; its Mac's figures, older than the read's, are not.
+    full[1](res({ agents: [], host_used_percent: 60 }));
+    await slow;
+    // A read that a later scan overtook is not shown over it.
     const late = feed.refreshHost();
     const overtaking = feed.refresh();
-    full[1](res({ agents: [], host_used_percent: 60 }));
+    full[2](res({ agents: [], host_used_percent: 50 }));
     await overtaking;
     alone[2](host({ host_used_percent: 99 }));
     await late;
-    expect(feed.latest?.host_used_percent).toBe(60);
-    expect(shown).toHaveLength(3);
+    expect(seenNow()).toEqual([[1, 70, 1], [1, 93, 4], [0, 93, 4], [0, 50, 1]]);
+    expect(feed.latest?.host_used_percent).toBe(50);
   });
 });

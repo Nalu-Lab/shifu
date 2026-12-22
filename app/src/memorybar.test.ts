@@ -7,11 +7,14 @@ import { type HostFigures, MemoryBar, type Resources } from "./memory";
 const known: { name: string; label: null; title: null; status: Status; exited: boolean; rev: number; session_id: string; turn_done: boolean }[] = [];
 
 vi.mock("./api", () => ({ resourcesGet: vi.fn(), resourcesHost: vi.fn(), agentCloseIdle: vi.fn() }));
+/** Errors the bar reported; unless a test collects them, a reported error fails it. */
+let reported: unknown[] | null = null;
 vi.mock("./store", () => ({
   findAgent: (name: string) => known.find((a) => a.name === name),
   getTasks: () => [],
   reportError: (e: unknown) => {
-    throw e;
+    if (!reported) throw e;
+    reported.push(e);
   },
 }));
 
@@ -85,7 +88,7 @@ async function openBar(answers: Resources[]) {
 
 /** A bar under a clock the test moves (#524): the window shown or hidden, the list folded or unfolded. Counts the
  *  backend calls its page makes from the moment the scene is set. */
-function timedBar(notify: (title: string, body: string) => void = () => {}) {
+function timedBar(notify: (title: string, body: string) => void = () => {}, firstScan: () => Promise<Resources> = async () => res()) {
   vi.useFakeTimers();
   const visibility: (() => void)[] = [];
   const dom = {
@@ -96,7 +99,7 @@ function timedBar(notify: (title: string, body: string) => void = () => {}) {
   };
   vi.stubGlobal("document", dom);
   vi.stubGlobal("window", { addEventListener: () => {}, setInterval: (f: () => void, ms: number) => setInterval(f, ms) });
-  vi.mocked(resourcesGet).mockReset().mockImplementation(async () => res());
+  vi.mocked(resourcesGet).mockReset().mockImplementation(async () => res()).mockImplementationOnce(firstScan);
   vi.mocked(resourcesHost).mockReset().mockImplementation(async () => host());
   const bar = new MemoryBar({ focusAgent: () => {}, openAgent: () => {}, notify, visibleAgents: () => [] });
   return {
@@ -120,6 +123,7 @@ describe("memory bar's backend calls a minute", () => {
   afterEach(() => {
     vi.useRealTimers();
     vi.unstubAllGlobals();
+    reported = null;
   });
 
   it("folded, scans once a minute and reads the Mac's figures alone every 5 s in between", async () => {
@@ -154,6 +158,29 @@ describe("memory bar's backend calls a minute", () => {
     expect(bar.root.find("membar-host")[0].textContent).toBe("内存紧张 93%");
     // The count and total on the line are still the last scan's.
     expect(bar.root.find("membar-text")[0].text()).toBe("1 个对话 · 1.0 GB");
+  });
+
+  it("tries a scan that failed again at the next tick, not a minute later", async () => {
+    reported = [];
+    const bar = timedBar(undefined, async () => { throw new Error("ps did not answer"); });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(reported).toHaveLength(1);
+    expect(bar.root.hidden).toBe(true);
+    expect(await bar.calls(5000)).toEqual({ scans: 1, host: 0 });
+    expect(bar.root.hidden).toBe(false);
+  });
+
+  it("a scan that hangs holds up neither the Mac's figures nor the warning", async () => {
+    const warned: string[] = [];
+    const bar = timedBar((title) => warned.push(title));
+    await vi.advanceTimersByTimeAsync(0);
+    vi.mocked(resourcesGet).mockImplementation(() => new Promise(() => {}));
+    // The scan a minute in never answers.
+    await vi.advanceTimersByTimeAsync(60_000);
+    vi.mocked(resourcesHost).mockImplementation(async () => host({ host_used_percent: 95, pressure: 4, warn: true }));
+    await vi.advanceTimersByTimeAsync(5000);
+    expect(warned).toEqual(["Mac 内存告急"]);
+    expect(bar.root.find("membar-host")[0].textContent).toBe("内存告急 95%");
   });
 });
 

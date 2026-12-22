@@ -33,7 +33,6 @@ impl Visibility {
         self.state.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    #[cfg(test)]
     pub fn hidden(&self) -> bool {
         self.lock().hidden
     }

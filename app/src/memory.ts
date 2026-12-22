@@ -35,6 +35,11 @@ export interface Resources {
  *  process. */
 export type HostFigures = Pick<Resources, "host_total" | "host_used_percent" | "pressure" | "swap_used" | "swap_total" | "warn">;
 
+const hostOf = (r: Resources): HostFigures => ({
+  host_total: r.host_total, host_used_percent: r.host_used_percent, pressure: r.pressure, swap_used: r.swap_used,
+  swap_total: r.swap_total, warn: r.warn,
+});
+
 const REFRESH_MS = 5000;
 /** While the window is hidden: still often enough for the low-memory warning and for sleep. */
 const HIDDEN_REFRESH_MS = 60_000;
@@ -245,16 +250,17 @@ export function onScreenReporter(send: (names: string[]) => void): (names: reado
 
 /** Every fetch of the figures goes through here, the poll and the one after closing alike, so the one low-memory
  *  warning the backend hands out (`warn`) is always delivered. Fetches may overlap (a slow poll, then the refresh
- *  after a close): an answer is shown only when no fetch started after it has been shown already, so older figures
- *  never replace newer ones. */
+ *  after a close, or a read of the Mac's figures alone): each part of an answer, the conversations and the Mac's
+ *  figures, is shown only when no fetch started after it has shown that part already, so older figures never
+ *  replace newer ones. */
 export class ResourceFeed {
   latest: Resources | null = null;
   /** Fetches started so far; each takes the next number. */
   private started = 0;
-  /** The number of the fetch whose answer is shown. */
+  /** The number of the full fetch whose conversations are shown. */
   private shown = 0;
-  /** Full fetches not answered yet. */
-  private scanning = 0;
+  /** The number of the fetch, full or not, whose Mac's figures are shown. */
+  private hostShown = 0;
 
   constructor(
     private readonly fetch: () => Promise<Resources>,
@@ -267,31 +273,28 @@ export class ResourceFeed {
   /** The full figures: every conversation's processes, Shifu's own and the Mac's. */
   async refresh(): Promise<void> {
     const mine = ++this.started;
-    this.scanning += 1;
-    let r: Resources;
-    try {
-      r = await this.fetch();
-    } finally {
-      this.scanning -= 1;
-    }
+    const r = await this.fetch();
     this.warn(r);
     if (mine < this.shown) return;
     this.shown = mine;
-    this.latest = r;
-    this.update(r);
+    // A read of the Mac's figures alone that started later has shown newer ones: they stay.
+    if (this.latest && mine < this.hostShown) this.latest = { ...r, ...hostOf(this.latest) };
+    else {
+      this.hostShown = mine;
+      this.latest = r;
+    }
+    this.update(this.latest);
   }
 
-  /** The Mac's figures alone, put over the latest full ones. Not asked for while a full fetch is out: its answer
-   *  brings them too, and a read started after it would keep that answer from being shown. Before the first full
-   *  answer there is nothing to put them on; a warning is delivered all the same. */
+  /** The Mac's figures alone, put over the latest full ones. Before the first full answer there is nothing to put
+   *  them on; a warning is delivered all the same. */
   async refreshHost(): Promise<void> {
-    if (this.scanning > 0) return;
     const mine = ++this.started;
     const host = await this.fetchHost();
     // The biggest conversations as last measured.
     this.warn({ agents: this.latest?.agents ?? [], ...host });
-    if (mine < this.shown || !this.latest) return;
-    this.shown = mine;
+    if (!this.latest || mine < this.hostShown) return;
+    this.hostShown = mine;
     this.latest = { ...this.latest, ...host };
     this.update(this.latest);
   }
@@ -379,10 +382,13 @@ export class MemoryBar {
     whileShown(() => this.tick(), REFRESH_MS, HIDDEN_REFRESH_MS);
   }
 
-  /** The full figures, as the list shows them. */
+  /** The full figures, as the list shows them. One that fails is tried again at the next tick. */
   private scan(): Promise<void> {
     this.lastScan = Date.now();
-    return this.feed.refresh().catch(reportError);
+    return this.feed.refresh().catch((e) => {
+      this.lastScan = 0;
+      reportError(e);
+    });
   }
 
   /** Every REFRESH_MS while the window shows (HIDDEN_REFRESH_MS while it is hidden): the full scan while the list is

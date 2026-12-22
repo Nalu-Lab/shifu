@@ -57,14 +57,15 @@ pub fn spawn_watcher(app: AppHandle) {
 /// The watcher's loop: waits, then looks, until `look` breaks (only a test's does). A look says whether the window is
 /// full screen, or nothing when it could not look (no window yet); then the watcher waits as it did. While the last
 /// look found full screen, and until a look first answers, it polls, every `SHOWN` (`HIDDEN` while the window is
-/// hidden); otherwise it looks after a resize, but not sooner than `SHOWN` after the last look, or else after `SLOW`.
+/// hidden); otherwise it looks after a resize, but not sooner than `SHOWN` after the last look (`HIDDEN` while the
+/// window is hidden), or else after `SLOW`.
 fn watch(window: &Visibility, resized: &Wake, mut look: impl FnMut() -> ControlFlow<(), Option<bool>>) {
     let mut fullscreen = true;
     loop {
         if fullscreen {
             window.pause(SHOWN, HIDDEN);
         } else {
-            resized.wait(SHOWN, SLOW);
+            resized.wait(if window.hidden() { HIDDEN } else { SHOWN }, SLOW);
         }
         match look() {
             ControlFlow::Break(()) => return,
@@ -206,9 +207,8 @@ mod tests {
     const MS: Duration = Duration::from_millis(1);
 
     /// The watcher's loop on flags of the test's own: its `n`th look (from 0) finds full screen when `full(n)`, and it
-    /// stops at the look after which `done` holds. When each look came, from the start.
-    fn looks(window: &Visibility, resized: &Wake, full: impl Fn(usize) -> bool, done: impl Fn(&[Duration]) -> bool) -> Vec<Duration> {
-        let started = Instant::now();
+    /// stops at the look after which `done` holds. When each look came, from `started`.
+    fn looks(started: Instant, window: &Visibility, resized: &Wake, full: impl Fn(usize) -> bool, done: impl Fn(&[Duration]) -> bool) -> Vec<Duration> {
         let mut looks = Vec::new();
         watch(window, resized, || {
             looks.push(started.elapsed());
@@ -223,13 +223,13 @@ mod tests {
     /// On main it looked every 150 ms whatever it found: some 400 hops to the main thread a minute.
     #[test]
     fn outside_full_screen_it_looks_after_a_resize_and_every_two_seconds_not_seven_times_a_second() {
-        let (window, resized) = (Visibility::new(), Wake::new());
+        let (window, resized, started) = (Visibility::new(), Wake::new(), Instant::now());
         let seen = std::thread::scope(|s| {
             s.spawn(|| {
-                std::thread::sleep(500 * MS);
+                std::thread::sleep((500 * MS).saturating_sub(started.elapsed()));
                 resized.set();
             });
-            looks(&window, &resized, |_| false, |looks| looks.len() == 3)
+            looks(started, &window, &resized, |_| false, |looks| looks.len() == 3)
         });
         assert!(seen[0] >= SHOWN && seen[0] < 400 * MS, "the first look, at start: {seen:?}");
         assert!(seen[1] >= 500 * MS && seen[1] < 1500 * MS, "none until the resize, then one at once: {seen:?}");
@@ -238,26 +238,41 @@ mod tests {
 
     #[test]
     fn a_window_being_resized_is_looked_at_no_more_than_every_150_ms() {
-        let (window, resized) = (Visibility::new(), Wake::new());
+        let (window, resized, started) = (Visibility::new(), Wake::new(), Instant::now());
         let seen = std::thread::scope(|s| {
             s.spawn(|| {
-                let started = Instant::now();
                 while started.elapsed() < 1000 * MS {
                     resized.set();
                     std::thread::sleep(5 * MS);
                 }
             });
-            looks(&window, &resized, |_| false, |looks| looks.last().is_some_and(|t| *t >= 1000 * MS))
+            looks(started, &window, &resized, |_| false, |looks| looks.last().is_some_and(|t| *t >= 1000 * MS))
         });
         assert!(seen.len() >= 3 && seen.len() <= 8, "some 200 resizes in a second: {seen:?}");
         assert!(seen.windows(2).all(|w| w[1] - w[0] >= SHOWN), "{seen:?}");
     }
 
     #[test]
+    fn a_hidden_window_being_resized_is_looked_at_no_more_than_every_two_seconds() {
+        let (window, resized, started) = (Visibility::new(), Wake::new(), Instant::now());
+        window.set(true);
+        let seen = std::thread::scope(|s| {
+            s.spawn(|| {
+                while started.elapsed() < 3000 * MS {
+                    resized.set();
+                    std::thread::sleep(5 * MS);
+                }
+            });
+            looks(started, &window, &resized, |_| false, |looks| looks.len() == 2)
+        });
+        assert!(seen[1] - seen[0] >= HIDDEN - 50 * MS, "{seen:?}");
+    }
+
+    #[test]
     fn full_screen_is_polled_every_150_ms_until_a_look_finds_it_left() {
         let (window, resized) = (Visibility::new(), Wake::new());
         // The first six looks find the window full screen, the seventh finds it left.
-        let seen = looks(&window, &resized, |n| n < 6, |looks| looks.len() == 8);
+        let seen = looks(Instant::now(), &window, &resized, |n| n < 6, |looks| looks.len() == 8);
         assert!(seen[0] < 1000 * MS, "the first look, at start: {seen:?}");
         assert!(seen[..7].windows(2).all(|w| w[1] - w[0] >= SHOWN && w[1] - w[0] < 1000 * MS), "every 150 ms in full screen: {seen:?}");
         assert!(seen[7] - seen[6] >= SLOW - 50 * MS, "out of full screen, waiting again: {seen:?}");
