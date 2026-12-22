@@ -386,7 +386,7 @@ pub fn request_with(dir: &Path, caller: &Caller, card: &Card, token: &str, task:
 /// `None` while it waits for the person (`request --wait`). Approved (the request gone, and the token's grant
 /// approved at `since` or later): `request`'s answer with `state: "approved"`, or why that grant no longer holds.
 /// Gone otherwise: replaced by a newer request of the same token, dropped unanswered after `REQUEST_LIFETIME`, or
-/// turned down by the person, each a refusal of its own.
+/// turned down by the person, each a refusal of its own. Every refusal names `id` (`result.requestId`).
 pub fn answer(dir: &Path, id: &str, token: &str, since: SystemTime, now: SystemTime) -> Option<Value> {
     let path = dir.join(REQUESTS).join(format!("{id}.json"));
     let expired = || wait_refusal(id, "grant_request_expired", crate::trf!("申请 {id} 一天内没有人处理，已失效。还需要的话重新申请",
@@ -399,18 +399,24 @@ pub fn answer(dir: &Path, id: &str, token: &str, since: SystemTime, now: SystemT
             return stale.then(expired);
         }
     }
+    // Gone: told under `control.lock`, which a newer request of the same token holds from withdrawing this one to
+    // filing itself, as an approval and a denial hold it. Not to be had now: told at the next look.
+    let Ok(_lock) = record::lock_control(dir) else { return None };
     let hash = sha256_hex(token);
     // `approvedAt` is written to the millisecond.
     let since = UNIX_EPOCH + Duration::from_millis(since.duration_since(UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64));
     let approved = read_small(&grant_path(dir, &hash)).and_then(|t| serde_json::from_str::<Value>(&t).ok())
         .is_some_and(|g| g["tokenSha256"] == hash.as_str() && g["approvedAt"].as_str().and_then(parse_time).is_some_and(|at| at >= since));
     if approved {
-        let generation = match record::read_control(dir) { Ok(control) => control.generation, Err(e) => return Some(record::stopped_refusal(Some(e))) };
-        return Some(match find(dir, &[token.to_string()], generation, now) {
+        // As the next command would find it: live in this stop generation, and in the task it was approved for.
+        let held = record::read_control(dir).map_err(|e| record::stopped_refusal(Some(e)))
+            .and_then(|control| find(dir, &[token.to_string()], control.generation, now).map_err(|denial| denial_refusal(&denial)))
+            .and_then(|grant| check_task(dir, &grant, now).map(|()| grant));
+        return Some(match held {
             Ok(grant) => json!({"ok":true,"result":{"requestId":id,"conversation":grant.conversation,"apps":grant.apps,"foreground":grant.foreground,
                 "menubar":grant.menubar,"expiresAt":record::iso_time(grant.expires_at),"state":"approved",
                 "nextStep":crate::lang::tr("本人已批准；现在运行原来的命令", "The person approved it; run your command now")}}),
-            Err(denial) => denial_refusal(&denial),
+            Err(refused) => naming(refused, id),
         });
     }
     if json_files(&dir.join(REQUESTS)).iter().any(|(_, value)| value["tokenSha256"] == hash.as_str()) {
@@ -438,8 +444,10 @@ pub fn wait_for_answer(dir: &Path, id: &str, token: &str, since: SystemTime, tim
         "Request {id} is still waiting for the person after {waited}; it stays open, and the person can still approve it. Tell the person you are waiting; to keep waiting, run the same request with --wait again (its card replaces this one)"), "wait_for_approval")
 }
 
-fn wait_refusal(id: &str, code: &str, message: String, next_step: &str) -> Value {
-    let mut refused = refusal(code, message, next_step);
+fn wait_refusal(id: &str, code: &str, message: String, next_step: &str) -> Value { naming(refusal(code, message, next_step), id) }
+
+/// `refused`, saying which request it answers.
+fn naming(mut refused: Value, id: &str) -> Value {
     refused["result"]["requestId"] = json!(id);
     refused
 }
