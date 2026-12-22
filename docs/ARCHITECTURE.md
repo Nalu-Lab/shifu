@@ -26,7 +26,7 @@
 
 - **进程归 tmux。** 桌面版崩了、重启了、被关了，agent 都不受影响；再打开时重新 attach。命令行版 `shifu` 和桌面版各用各的 socket（`shifu` / `shifu-app`）和目录（`~/.shifu` / `~/.shifu/app`），互不干扰，也不碰你自己的 tmux。
 - **状态来自 hooks，不来自屏幕。** 各家 agent 的界面经常变，靠识别屏幕文字判断状态很脆。hooks 是它们正式提供的事件，含义稳定。
-- **文件当接口。** hook 进程是 agent 每次事件时临时拉起的，写完一个 JSON 就退出，不需要常驻服务、不需要端口。界面读文件，所以命令行版、桌面版、调试脚本看到的是同一份事实。
+- **文件当接口。** hook 进程是 agent 每次事件时临时拉起的，事件改了记录才写那个 JSON（干活时大多数工具调用什么都不改，就不写，记录的 `rev` 也不变），然后退出，不需要常驻服务、不需要端口。界面读文件，所以命令行版、桌面版、调试脚本看到的是同一份事实。
 - **hooks 只挂在这次启动上。** Claude Code 和 CodeBuddy 通过 `--settings <文件>`、Codex 通过一组 `-c hooks.…=…` 参数接上，不改用户的全局设置。Kimi 只认自己的配置文件，是唯一需要写入用户配置的（会先备份）。
 
 ## 状态怎么变
@@ -110,7 +110,7 @@ PermissionRequest 的工具是 AskUserQuestion 时（Claude 的提问也要走�
 | 来源 | 怎么取 |
 |---|---|
 | Claude | Claude 只在交给 statusLine 命令的 JSON 里给出 5 小时和 7 天用量。Shifu 把 statusLine 指向一个小脚本：先存下这份 JSON，再原样交给用户自己的 statusLine，所以 Claude 状态栏的显示不变 |
-| Codex | 读本机会话记录里最新的 `rate_limits` |
+| Codex | 读本机会话记录里最新的 `rate_limits`，最多每 15 秒看一次。每个日期文件夹都看：接着跑或恢复的对话写在它开始那天的文件里。只查 `rollout-*.jsonl` 的修改时间，旁边压缩存档的 `.jsonl.zst` 不查 |
 | CodeBuddy | 读本机会话记录里每轮的积分和免费额度 |
 | Kimi | 读取 Kimi Code 本机仍有效的登录令牌查询 `/usages`，不另存令牌；登录过期时保留上次用量，等 Kimi 更新登录后再刷新 |
 | Antigravity | 通过当前登录的 `agy` CLI 读取 `/usage` JSON，按模型组显示周额度、5小时额度和重置时间 |

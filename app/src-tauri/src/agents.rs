@@ -59,7 +59,8 @@ pub struct AgentView {
     pub pane_id: Option<String>,
     /// Its last report was a finished turn (`Agent::turn_done`); only such a conversation is offered for closing.
     pub turn_done: bool,
-    /// The record's revision (`Agent::rev`): a close goes ahead only while it is still this one.
+    /// The record's revision (`Agent::rev`): a close goes ahead only while it is still this one. Current on a
+    /// conversation the page may close; elsewhere it can lag until the next list is sent (`same_for_page`).
     pub rev: u64,
     pub exited: bool,
     /// Ended because Shifu put it to sleep to free memory (#361); opening it or a message wakes it.
@@ -346,7 +347,7 @@ impl Branches {
 /// separately, so a reply read before an event can arrive after it; the page keeps the list with the highest `seq`
 /// (store.ts `receiveAgents`, #317). Reading and numbering are one step under the lock, so a higher number is
 /// always a later read. `sent` is the newest list handed to the page by either path: the watcher sends again
-/// whenever what it reads differs from that, so the page ends up on the current list.
+/// whenever what it reads differs from that for the page (`same_for_page`), so the page ends up on the current list.
 #[derive(Default)]
 pub struct SnapshotClock(Mutex<Sent>);
 
@@ -374,17 +375,33 @@ impl SnapshotClock {
     }
 
     /// The watcher's read: numbered like any other, and `Some` only when it differs from the newest list the page
-    /// was given (`extra` is whatever else the read produced).
+    /// was given (`same_for_page`; `extra` is whatever else the read produced).
     fn read_changed<T>(&self, read: impl FnOnce() -> (T, Vec<AgentView>)) -> (T, Option<Stamped>) {
         let mut sent = self.0.lock().unwrap_or_else(|e| e.into_inner());
         let (extra, agents) = read();
         sent.seq += 1;
-        if sent.agents.as_ref() == Some(&agents) {
+        if sent.agents.as_deref().is_some_and(|before| same_for_page(before, &agents)) {
             return (extra, None);
         }
         sent.agents = Some(agents.clone());
         (extra, Some(Stamped { seq: sent.seq, agents }))
     }
+}
+
+/// Whether `next` shows the page nothing new after `sent`: the same views, field for field, but for a revision
+/// (`rev`) that moved on its own. The page reads `rev` only to close, or put to sleep, a conversation that waits on a
+/// reply to a finished turn (memory.ts `finished`): for such a view a new revision is sent as it comes, and any other
+/// view carries its revision as it then is in the next list that is sent (#516).
+fn same_for_page(sent: &[AgentView], next: &[AgentView]) -> bool {
+    let closed_by_rev = |view: &AgentView| view.status == Status::NeedsReply && view.turn_done && !view.exited;
+    sent.len() == next.len()
+        && sent.iter().zip(next).all(|(was, now)| {
+            if was.rev == now.rev || closed_by_rev(was) || closed_by_rev(now) {
+                was == now
+            } else {
+                *was == AgentView { rev: was.rev, ..now.clone() }
+            }
+        })
 }
 
 /// All agents ordered by name, numbered for the page; the frontend decides the display order.
@@ -449,7 +466,7 @@ pub fn show_waiting(app: &AppHandle, waiting: usize) {
 }
 
 /// Reads every `POLL`, emits `agents` with the whole list (numbered, see `SnapshotClock`) only when it differs from
-/// the newest list the page was given. The same pace whether the window shows or not: the page's needs-you
+/// the newest list the page was given (a revision that moved alone does not count, `same_for_page`). The same pace whether the window shows or not: the page's needs-you
 /// notifications come from this list, and the pane table decides when a conversation has exited.
 pub fn spawn_watcher(app: AppHandle) {
     std::thread::spawn(move || {
@@ -1148,6 +1165,33 @@ mod tests {
         let event = read(1100).expect("the held message makes a new list");
         assert_eq!(serde_json::to_value(&event).unwrap()["agents"][0]["held"]["count"], 1);
         assert!(read(1200).is_none());
+    }
+
+    /// #516: a record saved again with nothing the page shows changed sends no list, except where the page closes by
+    /// the revision (a conversation waiting on a reply to a finished turn).
+    #[test]
+    fn a_revision_that_moved_alone_is_sent_only_for_a_conversation_the_page_can_close() {
+        let clock = SnapshotClock::default();
+        let table = panes(&[("%1", false), ("%2", false), ("%3", true)]);
+        let read = |records: &[Agent]| clock.read_changed(|| ((), records.iter().map(|r| build_view(r, &table, None, None)).collect())).1;
+        let running = agent("a", Status::Running, Some("%1"));
+        let finished = Agent { turn_done: true, ..agent("b", Status::NeedsReply, Some("%2")) };
+        // Its pane is dead: it shows as ended, and the page closes no ended conversation.
+        let ended = Agent { turn_done: true, ..agent("c", Status::NeedsReply, Some("%3")) };
+        assert!(read(&[running.clone(), finished.clone(), ended.clone()]).is_some(), "the first list is sent");
+        // Saved again for something the page does not show (its window moved, a new revision): nothing to send.
+        let moved = Agent { rev: running.rev + 1, window_id: Some("@2".into()), ..running.clone() };
+        let ended_again = Agent { rev: ended.rev + 1, ..ended.clone() };
+        assert!(read(&[moved.clone(), finished.clone(), ended_again.clone()]).is_none());
+        // The finished one's revision is what a close or a sleep checks: sent as it comes, with every current revision.
+        let resaved = Agent { rev: finished.rev + 1, ..finished.clone() };
+        let sent = read(&[moved.clone(), resaved.clone(), ended_again.clone()]).expect("the page closes by this revision");
+        assert_eq!(sent.agents.iter().map(|v| v.rev).collect::<Vec<_>>(), [moved.rev, resaved.rev, ended_again.rev]);
+        // Anything the page shows is sent as before, whether the revision moved with it or not.
+        let working = Agent { rev: moved.rev + 1, last_message: Some("halfway".into()), ..moved.clone() };
+        assert!(read(&[working.clone(), resaved.clone(), ended_again.clone()]).is_some());
+        let renamed = Agent { label: Some("Review".into()), ..working.clone() };
+        assert!(read(&[renamed, resaved, ended_again]).is_some());
     }
 
     #[test]

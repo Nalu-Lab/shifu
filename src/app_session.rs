@@ -757,7 +757,7 @@ fn on_screen(name: &str) -> bool {
 }
 
 /// A conversation as the user saw it when they confirmed closing it (#285). It is closed only while its record is
-/// still exactly this revision of this saved conversation: any save since (a hook, a new pane) changes `rev`.
+/// still exactly this revision of this saved conversation: any change saved since (a hook's, a new pane) changes `rev`.
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Seen {
     pub name: String,
