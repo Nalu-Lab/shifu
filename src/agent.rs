@@ -600,8 +600,12 @@ pub fn remove(name: &str) -> Res<()> {
 
 /// 读全部 agent。坏文件不让整个列表失败，单独返回问题描述。
 pub fn list() -> (Vec<Agent>, Vec<String>) {
-    let dir = agents_dir();
-    let Ok(entries) = fs::read_dir(&dir) else {
+    list_with(&agents_dir(), read_record)
+}
+
+/// The records in `dir`, in the folder's order, each read by `read`: the record, or why it is left out.
+fn list_with(dir: &Path, mut read: impl FnMut(&Path) -> Result<Agent, String>) -> (Vec<Agent>, Vec<String>) {
+    let Ok(entries) = fs::read_dir(dir) else {
         return (Vec::new(), Vec::new());
     };
     let mut agents = Vec::new();
@@ -613,22 +617,82 @@ pub fn list() -> (Vec<Agent>, Vec<String>) {
         if !is_agent_file {
             continue;
         }
-        match fs::read_to_string(&path) {
-            Ok(text) => match serde_json::from_str::<Agent>(&text) {
-                // A record whose name is not one Shifu makes would be joined into paths and tmux commands: left out.
-                Ok(agent) if !is_safe_name(&agent.name) => problems.push(crate::trf!(
-                    "{} 里的名字 {:?} 不合法，已跳过",
-                    "{} names the conversation {:?}, which is not a valid name; skipped",
-                    path.display(),
-                    agent.name
-                )),
-                Ok(agent) => agents.push(agent),
-                Err(e) => problems.push(crate::trf!("{} 格式不对: {e}", "{} is malformed: {e}", path.display())),
-            },
-            Err(e) => problems.push(crate::trf!("读 {} 失败: {e}", "Reading {} failed: {e}", path.display())),
+        match read(&path) {
+            Ok(agent) => agents.push(agent),
+            Err(problem) => problems.push(problem),
         }
     }
     (agents, problems)
+}
+
+fn read_record(path: &Path) -> Result<Agent, String> {
+    parse_record(path, &read_text(path)?)
+}
+
+fn read_text(path: &Path) -> Result<String, String> {
+    fs::read_to_string(path).map_err(|e| crate::trf!("读 {} 失败: {e}", "Reading {} failed: {e}", path.display()))
+}
+
+/// The record `text` (read from `path`) holds, or why it is left out.
+fn parse_record(path: &Path, text: &str) -> Result<Agent, String> {
+    match serde_json::from_str::<Agent>(text) {
+        // A record whose name is not one Shifu makes would be joined into paths and tmux commands: left out.
+        Ok(agent) if !is_safe_name(&agent.name) => Err(crate::trf!(
+            "{} 里的名字 {:?} 不合法，已跳过",
+            "{} names the conversation {:?}, which is not a valid name; skipped",
+            path.display(),
+            agent.name
+        )),
+        Ok(agent) => Ok(agent),
+        Err(e) => Err(crate::trf!("{} 格式不对: {e}", "{} is malformed: {e}", path.display())),
+    }
+}
+
+/// `list` for a caller that reads the records again and again (the desktop watcher, every half second, #531): a file
+/// is parsed again only when its stamp (`FileStamp`: inode, size, modification and change times) moved, or while its
+/// last change is too recent for the stamp to show the next one (`FileStamp::may_hide_changes`). Every save replaces
+/// the file (`save`, `save_new`), so a saved record is read on the next call whatever the clock. A file that could not
+/// be read (out of file descriptors, say) is tried again on the next call; one that could, malformed or not, is kept.
+#[derive(Default)]
+pub struct Records {
+    seen: HashMap<PathBuf, (crate::app_session::FileStamp, Result<Agent, String>)>,
+    parsed: u64,
+}
+
+impl Records {
+    /// What `list` returns now, in the same order.
+    pub fn list(&mut self) -> (Vec<Agent>, Vec<String>) {
+        self.list_in(&agents_dir())
+    }
+
+    fn list_in(&mut self, dir: &Path) -> (Vec<Agent>, Vec<String>) {
+        let now = SystemTime::now();
+        let mut before = std::mem::take(&mut self.seen);
+        let (seen, parsed) = (&mut self.seen, &mut self.parsed);
+        list_with(dir, |path| {
+            // Stamped before the read: a write in between leaves a stamp that differs next time.
+            let stamp = crate::app_session::FileStamp::read(path).ok();
+            let kept = before.remove(path)
+                .filter(|(was, _)| stamp.as_ref().is_some_and(|stamp| stamp == was && !stamp.may_hide_changes(now)));
+            let read = match kept {
+                Some((_, read)) => read,
+                None => {
+                    let text = read_text(path)?;
+                    *parsed += 1;
+                    parse_record(path, &text)
+                }
+            };
+            if let Some(stamp) = stamp {
+                seen.insert(path.to_path_buf(), (stamp, read.clone()));
+            }
+            read
+        })
+    }
+
+    /// How many record files have been read and parsed so far.
+    pub fn parsed(&self) -> u64 {
+        self.parsed
+    }
 }
 
 /// 排序用的一行：agent + 校正后的状态 + 它的窗格此刻所在的窗口（窗格没了就是 None）。
@@ -719,6 +783,69 @@ mod tests {
             writers.into_iter().for_each(|w| w.join().unwrap());
             assert_eq!(read_rev(&dir), start + 2, "trial {trial}: two saves, two revisions");
         }
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// #531: the watcher's list parses a record again only when its file changed, and reads every save at once.
+    #[test]
+    fn the_watchers_list_parses_a_record_again_only_when_its_file_changed() {
+        let dir = crate::test_common::test_dir::root().join(format!("shifu-records-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        // Every file gets the same modification time, well in the past, so only what else changed can tell.
+        let past = UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000);
+        let age = |name: &str| fs::File::open(dir.join(name)).unwrap().set_modified(past).unwrap();
+        for name in ["a", "b"] {
+            save_in(&dir, &sample(name, Status::Idle, 5, "%1")).unwrap();
+            age(&format!("{name}.json"));
+        }
+        fs::write(dir.join("bad.json"), "{").unwrap();
+        age("bad.json");
+        let names = |listed: &(Vec<Agent>, Vec<String>)| {
+            let mut names: Vec<String> = listed.0.iter().map(|a| a.name.clone()).collect();
+            names.sort();
+            names
+        };
+        let mut records = Records::default();
+        let first = records.list_in(&dir);
+        assert_eq!(first, list_with(&dir, read_record), "the same list as a plain read");
+        assert_eq!((names(&first), first.1.len(), records.parsed()), (vec!["a".to_string(), "b".to_string()], 1, 3));
+        for _ in 0..5 {
+            assert_eq!(records.list_in(&dir), first);
+        }
+        assert_eq!(records.parsed(), 3, "nothing changed, nothing parsed again");
+
+        // A save replaces the file: read on the next call, with its old modification time put back too.
+        save_in(&dir, &sample("a", Status::NeedsReply, 5, "%1")).unwrap();
+        age("a.json");
+        let status = |listed: &(Vec<Agent>, Vec<String>), name: &str| listed.0.iter().find(|r| r.name == name).unwrap().status;
+        assert_eq!(status(&records.list_in(&dir), "a"), Status::NeedsReply);
+        assert_eq!(records.parsed(), 4);
+        // Rewritten in place to the same size, its modification time put back: its change time still moved (once the
+        // clock that stamps it has: Linux stamps with one that moves every few milliseconds).
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        let text = fs::read_to_string(dir.join("a.json")).unwrap();
+        let edited = text.replace("\"status_since\": 5", "\"status_since\": 7");
+        assert!(edited.len() == text.len() && edited != text);
+        fs::write(dir.join("a.json"), &edited).unwrap();
+        age("a.json");
+        assert_eq!(records.list_in(&dir).0.iter().find(|r| r.name == "a").unwrap().status_since, 7);
+        assert_eq!(records.parsed(), 5);
+        // A file changed moments ago is read again on each call, until the change is older than a clock tick.
+        save_in(&dir, &sample("b", Status::Running, 5, "%1")).unwrap();
+        assert_eq!(status(&records.list_in(&dir), "b"), Status::Running);
+        records.list_in(&dir);
+        assert_eq!(records.parsed(), 7);
+        // A file that could not be read (here a folder, which cannot be read as one) is a problem, as in `list`, but
+        // is not kept: it is read again on the next call, for the error may pass (out of file descriptors, say).
+        fs::create_dir(dir.join("d.json")).unwrap();
+        age("d.json");
+        assert!(records.list_in(&dir).1.iter().any(|problem| problem.contains("d.json")));
+        assert!(!records.seen.contains_key(&dir.join("d.json")) && records.seen.contains_key(&dir.join("bad.json")));
+        fs::remove_dir(dir.join("d.json")).unwrap();
+        // A removed record leaves the list, a new one joins it.
+        fs::remove_file(dir.join("b.json")).unwrap();
+        save_in(&dir, &sample("c", Status::Idle, 5, "%1")).unwrap();
+        assert_eq!(names(&records.list_in(&dir)), ["a", "c"]);
         fs::remove_dir_all(&dir).unwrap();
     }
 

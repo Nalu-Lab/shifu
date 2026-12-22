@@ -932,6 +932,34 @@ pub struct InboxPump {
     last_served: Option<String>,
     /// Per conversation, the queue its last scan left waiting and why. The scan is the one delivery already does.
     held: HashMap<String, Queued>,
+    /// Per conversation, an inbox whose queue its last scan held only because the conversation has ended (#531).
+    parked: HashMap<String, Parked>,
+    /// How many inboxes have been scanned (read in full) so far.
+    scans: u64,
+}
+
+/// An inbox held because its conversation has ended (asleep included), as its last scan read it. Only a change to the
+/// folder or to the record (the status shown included), the held message's deadline or its stop file can end that
+/// hold, so the scan is not repeated before one of them comes, or the periodic recheck.
+struct Parked {
+    dir: PathBuf,
+    /// The folder's stamp before that scan read it.
+    folder: FileStamp,
+    agent: Agent,
+    expires_at: Option<u64>,
+    stop_file: Option<PathBuf>,
+    at: Instant,
+}
+
+impl Parked {
+    /// Whether a scan now would find what the last one did.
+    fn holds(&self, agent: &Agent) -> bool {
+        self.at.elapsed() < QUIET_RECHECK
+            && self.agent == *agent
+            && self.expires_at.is_none_or(|end| now_secs() < end)
+            && !self.stop_file.as_ref().is_some_and(|p| p.exists())
+            && FileStamp::read(&self.dir).is_ok_and(|now| now == self.folder)
+    }
 }
 
 /// The queue from `history[first]` on, held for `reason`: the rows this conversation would still receive. A row
@@ -955,6 +983,7 @@ impl InboxPump {
     ) -> Res<()> {
         self.quiet.retain(|_, (_, checked)| checked.elapsed() < QUIET_RECHECK);
         self.held.retain(|name, _| agents.iter().any(|a| &a.name == name));
+        self.parked.retain(|name, _| agents.iter().any(|a| &a.name == name));
         let start = self.last_served.as_ref()
             .and_then(|name| agents.iter().position(|a| &a.name == name))
             .map_or(0, |index| index + 1);
@@ -980,6 +1009,11 @@ impl InboxPump {
         &self.held
     }
 
+    /// How many inboxes this pump has scanned (read in full) so far; a settled or parked one it only looks at.
+    pub fn scans(&self) -> u64 {
+        self.scans
+    }
+
     fn visit(
         &mut self,
         home: &Path,
@@ -987,18 +1021,27 @@ impl InboxPump {
         tmux: &Tmux,
         serialize: &mut impl FnMut(&str, &mut dyn FnMut() -> Res<()>) -> Res<()>,
     ) -> Res<bool> {
-        let mut held = None;
-        let result = self.scan(home, agent, tmux, serialize, &mut held);
+        if self.parked.get(&agent.name).is_some_and(|parked| parked.holds(agent)) {
+            // Held as the last scan found it.
+            return Ok(false);
+        }
+        self.parked.remove(&agent.name);
+        let (mut held, mut park) = (None, None);
+        let result = self.scan(home, agent, tmux, serialize, &mut held, &mut park);
         match held {
             Some(held) => { self.held.insert(agent.name.clone(), held); }
             // A scan that failed before it reached the queue says nothing about it.
             None if result.is_err() => {}
             None => { self.held.remove(&agent.name); }
         }
+        if let (Ok(false), Some(park)) = (&result, park) {
+            self.parked.insert(agent.name.clone(), park);
+        }
         result
     }
 
-    /// One conversation's inbox. `held` is set when its first queued message stays queued.
+    /// One conversation's inbox. `held` is set when its first queued message stays queued, and `park` when nothing
+    /// but the changes `Parked` looks at can end that.
     fn scan(
         &mut self,
         home: &Path,
@@ -1006,6 +1049,7 @@ impl InboxPump {
         tmux: &Tmux,
         serialize: &mut impl FnMut(&str, &mut dyn FnMut() -> Res<()>) -> Res<()>,
         held: &mut Option<Queued>,
+        park: &mut Option<Parked>,
     ) -> Res<bool> {
         let dir = directory(home, &agent.name)?;
         let current = match FileStamp::read(&dir) {
@@ -1020,6 +1064,7 @@ impl InboxPump {
             return Ok(false);
         }
         self.quiet.remove(&dir);
+        self.scans += 1;
         let _lock = lock(&dir)?;
         let before_scan = FileStamp::read(&dir).map_err(|e| e.to_string())?;
         let mut history = inputs(home, &agent.name)?;
@@ -1120,6 +1165,18 @@ impl InboxPump {
             if let Some(wait) = wait {
                 *held = Some(held_from(&history, index, agent, startup_pid, wait));
                 note_wait(&dest, &mut input, wait)?;
+                // An ended conversation's queue is parked (#531), unless this scan read something outside the folder
+                // and the record: a transcript for a message awaiting its receipt, or for a reply. A folder changed
+                // moments ago may change again without a new stamp: it is scanned again.
+                let reads_outside = input.wait_id.is_some() || history.iter().any(|(_, row)| {
+                    row.phase == Phase::Delivering || (row.phase == Phase::Written && matches(row, agent))
+                });
+                if wait == QueueWait::Exited && !reads_outside && !before_scan.may_hide_changes(std::time::SystemTime::now()) {
+                    *park = Some(Parked {
+                        dir: dir.clone(), folder: before_scan.clone(), agent: agent.clone(),
+                        expires_at: input.expires_at, stop_file: input.stop_file.clone(), at: Instant::now(),
+                    });
+                }
                 break;
             }
             let pane = input.pane.clone();
@@ -1722,6 +1779,132 @@ mod tests {
         tick(&mut pump, std::slice::from_ref(&agent)).unwrap();
         assert!(pump.held().contains_key("demo"));
         tick(&mut pump, &[]).unwrap();
+        assert!(pump.held().is_empty());
+        fs::remove_dir_all(home).unwrap();
+    }
+
+    /// #531: a queue held because its conversation has ended is scanned again only once something can end the hold:
+    /// its record (a sleep, a resume), its folder (a new or changed message) or the periodic recheck. Until then the
+    /// folder is not even opened, and the hold stays shown.
+    #[test]
+    fn an_ended_conversations_queue_is_scanned_again_only_once_something_can_end_its_hold() {
+        use std::os::unix::fs::MetadataExt;
+        let home = crate::test_common::test_dir::root().join(format!("shifu-pump-parked-{}", std::process::id()));
+        let dir = home.join("inbox/demo");
+        fs::create_dir_all(&dir).unwrap();
+        // Ended: the hold comes before the pane is looked at, so no tmux is needed.
+        let ended: Agent = serde_json::from_value(serde_json::json!({
+            "name":"demo", "kind":"claude", "command":"claude", "status":"exited", "status_since":1,
+            "cwd":"/work", "created_at":1, "session_id":"s", "pane_id":"%1"
+        })).unwrap();
+        let mut row: Input = serde_json::from_value(serde_json::json!({
+            "id":"old", "agent":"demo", "session_id":"s", "pane":"%1", "cwd":"/work",
+            "agent_created_at":1, "created_at":100, "text":"fixture", "phase":"received", "native_receipt_end":0
+        })).unwrap();
+        // The history an inbox keeps, every message it was given, then one queued.
+        for n in 0..20 {
+            row.id = format!("old-{n}");
+            save(&dir.join(format!("{}.json", row.id)), &row).unwrap();
+        }
+        row.id = "one".into();
+        (row.phase, row.native_receipt_end, row.created_at, row.queued_at_ns) = (Phase::Queued, None, 200, 1);
+        save(&dir.join("one.json"), &row).unwrap();
+        drop(lock(&dir).unwrap());
+        settle(&dir);
+        let mut pump = InboxPump::default();
+        let tmux = Tmux::from_env();
+        let offered = std::cell::Cell::new(0);
+        let tick = |pump: &mut InboxPump, agent: &Agent| {
+            pump.tick(&home, std::slice::from_ref(agent), &tmux, |_, _| { offered.set(offered.get() + 1); Ok(()) }).unwrap()
+        };
+        let held = |pump: &InboxPump| pump.held().get("demo").map(|q| (q.count, q.reason));
+        let touched = || fs::metadata(&dir).map(|m| (m.ctime(), m.ctime_nsec())).unwrap();
+        tick(&mut pump, &ended);
+        assert_eq!((held(&pump), pump.scans()), (Some((1, QueueWait::Exited)), 1));
+        // Noting why it waits changed the folder moments ago: scanned again until that change is a clock tick old.
+        tick(&mut pump, &ended);
+        assert_eq!(pump.scans(), 2);
+        settle(&dir);
+        tick(&mut pump, &ended);
+        assert_eq!(pump.scans(), 3);
+        let parked = touched();
+        for _ in 0..10 {
+            tick(&mut pump, &ended);
+        }
+        assert_eq!((pump.scans(), touched()), (3, parked), "nothing changed: the folder is not even opened");
+        assert_eq!(held(&pump), Some((1, QueueWait::Exited)), "its hold is still shown");
+
+        // Put to sleep, its record changed: scanned again, then parked again.
+        let asleep = Agent { asleep: true, ..ended.clone() };
+        tick(&mut pump, &asleep);
+        tick(&mut pump, &asleep);
+        assert_eq!(pump.scans(), 4);
+        // A second message, the folder changed: scanned, and shown with it.
+        row.id = "two".into();
+        (row.created_at, row.queued_at_ns) = (150, 2);
+        save(&dir.join("two.json"), &row).unwrap();
+        tick(&mut pump, &asleep);
+        assert_eq!((held(&pump), pump.scans()), (Some((2, QueueWait::Exited)), 5));
+        settle(&dir);
+        tick(&mut pump, &asleep);
+        tick(&mut pump, &asleep);
+        assert_eq!(pump.scans(), 6);
+        // The periodic recheck still comes.
+        pump.parked.get_mut("demo").unwrap().at = Instant::now() - QUIET_RECHECK;
+        tick(&mut pump, &asleep);
+        assert_eq!(pump.scans(), 7);
+        // Resumed with its pane alive: scanned on the next tick, and its first message offered to the pane at once.
+        assert_eq!(offered.get(), 0);
+        tick(&mut pump, &Agent { status: Status::Idle, ..ended.clone() });
+        assert_eq!((pump.scans(), offered.get()), (8, 1));
+        fs::remove_dir_all(home).unwrap();
+    }
+
+    /// #531: a parked message still ends on the tick after its stop file appears, or its deadline comes.
+    #[test]
+    fn a_parked_message_still_ends_at_its_stop_file_or_its_deadline() {
+        let home = crate::test_common::test_dir::root().join(format!("shifu-pump-parked-ends-{}", std::process::id()));
+        let dir = home.join("inbox/demo");
+        fs::create_dir_all(&dir).unwrap();
+        let ended: Agent = serde_json::from_value(serde_json::json!({
+            "name":"demo", "kind":"claude", "command":"claude", "status":"exited", "status_since":1,
+            "cwd":"/work", "created_at":1, "session_id":"s", "pane_id":"%1"
+        })).unwrap();
+        let stop = home.join("stop");
+        let mut row: Input = serde_json::from_value(serde_json::json!({
+            "id":"one", "agent":"demo", "session_id":"s", "pane":"%1", "cwd":"/work", "agent_created_at":1,
+            "created_at":200, "queued_at_ns":1, "text":"first", "phase":"queued", "stop_file":stop
+        })).unwrap();
+        save(&dir.join("one.json"), &row).unwrap();
+        let deadline = now_secs() + 3;
+        (row.id, row.queued_at_ns, row.stop_file, row.expires_at) = ("two".into(), 2, None, Some(deadline));
+        save(&dir.join("two.json"), &row).unwrap();
+        drop(lock(&dir).unwrap());
+        let mut pump = InboxPump::default();
+        let tmux = Tmux::from_env();
+        let tick = |pump: &mut InboxPump| {
+            pump.tick(&home, std::slice::from_ref(&ended), &tmux, |_, _| panic!("a held message reached a pane")).unwrap()
+        };
+        // Held and noted, then parked once that note is a clock tick old.
+        let park = |pump: &mut InboxPump| {
+            tick(pump);
+            settle(&dir);
+            tick(pump);
+            let scans = pump.scans();
+            tick(pump);
+            assert_eq!(pump.scans(), scans, "parked");
+        };
+        park(&mut pump);
+        fs::write(&stop, "").unwrap();
+        tick(&mut pump);
+        assert_eq!(receipt(&home, "demo", "one").unwrap().phase, Phase::Cancelled);
+        assert_eq!(pump.held().get("demo").map(|q| q.count), Some(1), "the next message is held");
+        park(&mut pump);
+        while now_secs() < deadline {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        tick(&mut pump);
+        assert_eq!(receipt(&home, "demo", "two").unwrap().phase, Phase::Cancelled);
         assert!(pump.held().is_empty());
         fs::remove_dir_all(home).unwrap();
     }

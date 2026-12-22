@@ -2,10 +2,11 @@
 //! that pushes the whole list to the frontend whenever it changes.
 
 use serde::Serialize;
-use shifu::agent::{self, Agent, PaneInfo};
+use shifu::agent::{self, Agent, PaneInfo, Res};
+use shifu::app_session::FileStamp;
 use shifu::topic::{clean_title, hostname};
 use shifu::status::Status;
-use shifu::tmux::Tmux;
+use shifu::tmux::{PaneSnapshot, Tmux};
 use std::collections::HashMap;
 use std::path::Path;
 use std::process::Command;
@@ -15,6 +16,8 @@ use tauri::{AppHandle, Emitter, Manager};
 
 const POLL: Duration = Duration::from_millis(500);
 const BRANCH_TTL: Duration = Duration::from_secs(5);
+/// How long the watcher goes on with the pane table it has when nothing says the panes changed (`PaneWatch`).
+const PANES_EVERY: Duration = Duration::from_secs(2);
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct AgentView {
@@ -411,12 +414,115 @@ fn same_for_page(sent: &[AgentView], next: &[AgentView]) -> bool {
 
 /// All agents ordered by name, numbered for the page; the frontend decides the display order.
 pub fn snapshot(clock: &SnapshotClock, branches: &Branches, pending: &PendingQuestions, held: &HeldMessages) -> Stamped {
-    clock.read(|| collect(branches, pending, held, &Tmux::from_env()).1)
+    clock.read(|| {
+        let listed = agent::list();
+        let table = Tmux::from_env().pane_snapshot(&listed.0);
+        collect(branches, pending, held, listed, &table).1
+    })
 }
 
-fn collect(branches: &Branches, pending: &PendingQuestions, held: &HeldMessages, tmux: &Tmux) -> (Vec<Agent>, Vec<AgentView>) {
-    let (mut agents, problems) = agent::list();
-    let table = tmux.pane_snapshot(&agents);
+/// What the watcher keeps from one poll to the next, so that a poll in which nothing changed parses no record and
+/// starts no tmux (#531): the records as last parsed (`agent::Records`) and the pane table (`PaneWatch`).
+#[derive(Default)]
+struct Watch {
+    records: agent::Records,
+    panes: PaneWatch,
+}
+
+impl Watch {
+    /// The records, with the status shown, and their views: what `snapshot` reads, as of now.
+    fn read(&mut self, branches: &Branches, pending: &PendingQuestions, held: &HeldMessages, tmux: &Tmux) -> (Vec<Agent>, Vec<AgentView>) {
+        let listed = self.records.list();
+        let table = self.panes.table(tmux, &listed.0);
+        collect(branches, pending, held, listed, table)
+    }
+}
+
+/// The pane table the watcher shows (#531). tmux is asked again when something may have changed it: the record list
+/// differs from the one it was read for (a launch, a resume, a close, any hook), and on every poll for `PANES_EVERY`
+/// after that, since what a save announces can follow in tmux a moment later (a relaunch saves its record, then
+/// respawns the pane); the server's socket is another; the process in a live conversation pane has ended (its pane
+/// died with it; looking starts no process); or the last query failed. Otherwise every `PANES_EVERY`, for what none of
+/// these shows: a terminal title, or a pane closed while its process lives on.
+#[derive(Default)]
+struct PaneWatch {
+    table: PaneSnapshot,
+    /// `None` until a query worked.
+    read: Option<PanesRead>,
+}
+
+/// What the pane table was read for.
+struct PanesRead {
+    at: Instant,
+    records: Vec<Agent>,
+    socket: Option<FileStamp>,
+    /// When the record list last differed from the one before.
+    changed: Instant,
+}
+
+impl PaneWatch {
+    fn table(&mut self, tmux: &Tmux, agents: &[Agent]) -> &PaneSnapshot {
+        self.table_with(agents, tmux.socket_stamp(), || tmux.known_pane_snapshot(agents))
+    }
+
+    fn table_with(&mut self, agents: &[Agent], socket: Option<FileStamp>, ask: impl FnOnce() -> Res<PaneSnapshot>) -> &PaneSnapshot {
+        let current = self.read.as_ref().is_some_and(|read| {
+            read.at.elapsed() < PANES_EVERY && read.changed.elapsed() >= PANES_EVERY
+                && read.records.as_slice() == agents && read.socket == socket
+        }) && !self.a_pane_ended(agents);
+        if !current {
+            let changed = match &self.read {
+                Some(read) if read.records.as_slice() == agents => read.changed,
+                _ => Instant::now(),
+            };
+            match ask() {
+                Ok(table) => {
+                    self.table = table;
+                    self.read = Some(PanesRead { at: Instant::now(), records: agents.to_vec(), socket, changed });
+                }
+                // Shown as no panes, as before, and asked again on the next poll.
+                Err(_) => {
+                    self.table = PaneSnapshot::default();
+                    self.read = None;
+                }
+            }
+        }
+        &self.table
+    }
+
+    /// As if the record list had last changed `PANES_EVERY` ago.
+    #[cfg(test)]
+    fn settle(&mut self) {
+        if let Some(read) = &mut self.read {
+            read.changed -= PANES_EVERY;
+        }
+    }
+
+    /// As if the table had been read `PANES_EVERY` ago.
+    #[cfg(test)]
+    fn age(&mut self) {
+        if let Some(read) = &mut self.read {
+            read.at -= PANES_EVERY;
+        }
+    }
+
+    /// Whether the process of a conversation's pane that the table has alive is gone.
+    fn a_pane_ended(&self, agents: &[Agent]) -> bool {
+        agents.iter().filter_map(|agent| agent.pane_id.as_ref())
+            .filter(|pane| self.table.panes.get(*pane).is_some_and(|info| !info.dead))
+            .filter_map(|pane| self.table.pids.get(pane))
+            .any(|&pid| process_ended(pid))
+    }
+}
+
+/// No process `pid` runs any more (tmux reaps a pane's process as it ends). Sends no signal.
+fn process_ended(pid: i32) -> bool {
+    // SAFETY: signal 0 only checks that the process exists; a pid of 0 or below would name a group.
+    pid > 0 && unsafe { libc::kill(pid, 0) } != 0 && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
+}
+
+fn collect(branches: &Branches, pending: &PendingQuestions, held: &HeldMessages, (mut agents, problems): (Vec<Agent>, Vec<String>),
+           table: &PaneSnapshot) -> (Vec<Agent>, Vec<AgentView>) {
     let mut views = Vec::with_capacity(agents.len());
     for agent in &mut agents {
         let status = agent.effective_status(&table.panes);
@@ -472,7 +578,9 @@ pub fn show_waiting(app: &AppHandle, waiting: usize) {
 
 /// Reads every `POLL`, emits `agents` with the whole list (numbered, see `SnapshotClock`) only when it differs from
 /// the newest list the page was given (a revision that moved alone does not count, `same_for_page`). The same pace whether the window shows or not: the page's needs-you
-/// notifications come from this list, and the pane table decides when a conversation has exited.
+/// notifications come from this list, and the pane table decides when a conversation has exited. A poll reads only
+/// what may have changed since the last (`Watch`, #531): a record file that changed, tmux when `PaneWatch` says so,
+/// and no inbox the pump has parked (`InboxPump`).
 pub fn spawn_watcher(app: AppHandle) {
     std::thread::spawn(move || {
         let branches = app.state::<Branches>();
@@ -480,6 +588,7 @@ pub fn spawn_watcher(app: AppHandle) {
         let held = app.state::<HeldMessages>();
         let clock = app.state::<SnapshotClock>();
         let mut input_error = None;
+        let mut watch = Watch::default();
         let mut inbox = shifu::inbox::InboxPump::default();
         let mut newcomers = crate::taskgoals::NewcomerWatcher::default();
         let mut task_list = crate::tasks::FileWatch::default();
@@ -498,7 +607,7 @@ pub fn spawn_watcher(app: AppHandle) {
                 eprintln!("shifu-app: emit tasks-changed failed: {e}");
             }
             let tmux = Tmux::from_env();
-            let (records, changed) = clock.read_changed(|| collect(&branches, &pending, &held, &tmux));
+            let (records, changed) = clock.read_changed(|| watch.read(&branches, &pending, &held, &tmux));
             if let Some(stamped) = changed
                 && let Err(e) = app.emit("agents", &stamped)
             {
@@ -701,17 +810,155 @@ mod tests {
         // The watcher does not read the flag; set as the page would, to show it changes nothing.
         crate::hidden::WINDOW.set(hidden);
         let (clock, branches, pending, held) = (SnapshotClock::default(), Branches::default(), PendingQuestions::default(), HeldMessages::default());
+        let mut watch = Watch::default();
         let mut inbox = shifu::inbox::InboxPump::default();
         let started = Instant::now();
         let mut polls = 0;
         while started.elapsed() < length {
             let tmux = Tmux::from_env();
-            let (records, _) = clock.read_changed(|| collect(&branches, &pending, &held, &tmux));
+            let (records, _) = clock.read_changed(|| watch.read(&branches, &pending, &held, &tmux));
             inbox.tick(&agent::shifu_home(), &records, &tmux, |_, send| send()).unwrap();
             polls += 1;
             std::thread::sleep(POLL);
         }
         polls
+    }
+
+    /// Measures what the watcher does in a minute in which nothing changes (#531): 20 conversations, 8 working in
+    /// panes of a real tmux server (each `sleep 900`), 8 ended and 4 asleep, three of those with a message queued for
+    /// them, every inbox with 30 messages of history, all last changed a minute ago. Polls as `spawn_watcher` does for
+    /// `MEASURE_SECONDS` (60) in a child test process with a home and a server issued to it, tmux behind a stand-in
+    /// that counts what is started, and reports per minute the tmux processes started, the record files parsed, the
+    /// inbox folders scanned (the pump's count, and how many folders the scans touched), and the CPU time of the
+    /// watcher and of the processes it started:
+    /// `scripts/dev/isolated-test.sh cargo test --locked --manifest-path app/src-tauri/Cargo.toml
+    /// idle_watcher_costs_per_minute -- --ignored --nocapture`.
+    #[test]
+    #[ignore = "measurement; runs for a minute"]
+    fn idle_watcher_costs_per_minute() {
+        const CHILD: &str = "SHIFU_WATCH_COSTS";
+        const TEST: &str = "agents::tests::idle_watcher_costs_per_minute";
+        if std::env::var_os(CHILD).is_none() {
+            let real = shifu::tmux::find_tmux_bin();
+            assert!(real.is_absolute(), "no installed tmux to measure with");
+            let (home, server) = {
+                let name = format!("shifu-watch-costs-{}", std::process::id());
+                let server = crate::test_dir::TmuxServer::new(real.clone(), name.clone());
+                (crate::test_dir::issue(&name, &server).unwrap(), server)
+            };
+            let shim = home.join("tmux");
+            std::fs::write(&shim, format!("#!/bin/sh\necho \"$5\" >> \"$SHIFU_HOME/started\"\nexec '{}' \"$@\"\n", real.display())).unwrap();
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&shim, std::fs::Permissions::from_mode(0o755)).unwrap();
+            let mut command = std::process::Command::new(std::env::current_exe().unwrap());
+            let status = server.env(&mut command)
+                .args(["--exact", TEST, "--ignored", "--nocapture"])
+                .env(CHILD, "1")
+                .env("SHIFU_HOME", &*home)
+                .env("SHIFU_SOCKET", server.name())
+                .env("SHIFU_TMUX", &shim)
+                .env("REAL_TMUX", &real)
+                .status()
+                .unwrap();
+            assert!(status.success());
+            return;
+        }
+        // SAFETY: getppid has no preconditions.
+        let (socket, home) = crate::test_dir::issued(unsafe { libc::getppid() }).unwrap_or_else(|why| panic!("refusing to run: {why}"));
+        let seconds: u64 = std::env::var("MEASURE_SECONDS").ok().and_then(|s| s.parse().ok()).unwrap_or(60);
+        let real = std::env::var("REAL_TMUX").unwrap();
+        let tmux = |args: &[&str]| {
+            let out = std::process::Command::new(&real).args(["-L", &socket, "-f", "/dev/null"]).args(args).output().unwrap();
+            assert!(out.status.success(), "tmux {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+            String::from_utf8(out.stdout).unwrap().trim().to_string()
+        };
+        let mut panes = vec![tmux(&["new-session", "-d", "-P", "-F", "#{pane_id}", "-s", "s", "-x", "120", "-y", "40", "sleep 900"])];
+        for _ in 1..8 {
+            panes.push(tmux(&["new-window", "-d", "-P", "-F", "#{pane_id}", "-t", "s", "sleep 900"]));
+        }
+        let past = std::time::SystemTime::now() - Duration::from_secs(60);
+        let age = |path: &Path| std::fs::File::open(path).unwrap().set_modified(past).unwrap();
+        let mut names = Vec::new();
+        for i in 0..20 {
+            // An ended or asleep conversation keeps the pane it was in, which is gone.
+            let gone = format!("%{}", 900 + i);
+            let record = match i {
+                0..8 => agent(&format!("w{i}"), if i % 2 == 0 { Status::Running } else { Status::NeedsReply }, Some(&panes[i])),
+                8..16 => agent(&format!("e{i}"), Status::Exited, Some(&gone)),
+                _ => Agent { asleep: true, ..agent(&format!("s{i}"), Status::Exited, Some(&gone)) },
+            };
+            let record = Agent { session_id: Some(format!("session-{i}")), ..record };
+            agent::save(&record).unwrap();
+            age(&home.join("agents").join(format!("{}.json", record.name)));
+            let dir = home.join("inbox").join(&record.name);
+            std::fs::create_dir_all(&dir).unwrap();
+            let queued = matches!(i, 9 | 13 | 17);
+            for n in 0..30 + usize::from(queued) {
+                let phase = if n == 30 { "queued" } else { "received" };
+                let row = serde_json::json!({
+                    "id": format!("m{n}"), "agent": record.name, "session_id": record.session_id, "pane": record.pane_id,
+                    "cwd": record.cwd, "agent_created_at": record.created_at, "created_at": 1000 + n, "queued_at_ns": n,
+                    "text": "A message of an ordinary length, as one conversation tells another.", "phase": phase,
+                    "native_receipt_end": 0
+                });
+                std::fs::write(dir.join(format!("m{n}.json")), row.to_string()).unwrap();
+            }
+            age(&dir);
+            names.push(record.name);
+        }
+        let folders = |names: &[String]| -> Vec<(i64, i64)> {
+            use std::os::unix::fs::MetadataExt;
+            names.iter().map(|n| std::fs::metadata(home.join("inbox").join(n)).map(|m| (m.ctime(), m.ctime_nsec())).unwrap()).collect()
+        };
+        let cpu = || {
+            let used = |who| {
+                // SAFETY: getrusage fills the struct it is given.
+                let mut usage: libc::rusage = unsafe { std::mem::zeroed() };
+                unsafe { libc::getrusage(who, &mut usage) };
+                let ms = |t: libc::timeval| t.tv_sec as f64 * 1000.0 + t.tv_usec as f64 / 1000.0;
+                ms(usage.ru_utime) + ms(usage.ru_stime)
+            };
+            (used(libc::RUSAGE_SELF), used(libc::RUSAGE_CHILDREN))
+        };
+
+        let (branches, pending, held) = (Branches::default(), PendingQuestions::default(), HeldMessages::default());
+        let (clock, mut watch, mut inbox) = (SnapshotClock::default(), Watch::default(), shifu::inbox::InboxPump::default());
+        // The polls of a watcher that has run for a while: its first scans add each inbox's lock file and note why a
+        // message waits, and a folder changed moments ago is scanned again until the change is a clock tick old.
+        let poll = |watch: &mut Watch, inbox: &mut shifu::inbox::InboxPump| {
+            let tmux = Tmux::from_env();
+            let (records, _) = clock.read_changed(|| watch.read(&branches, &pending, &held, &tmux));
+            inbox.tick(&home, &records, &tmux, |_, send| send()).unwrap();
+            held.replace(inbox.held());
+            std::thread::sleep(POLL);
+        };
+        let warm = Instant::now();
+        while warm.elapsed() < Duration::from_secs(3) {
+            poll(&mut watch, &mut inbox);
+        }
+        let _ = std::fs::remove_file(home.join("started"));
+        let (parsed_before, scans_before) = (watch.records.parsed(), inbox.scans());
+        let (mut polls, mut touched, mut seen) = (0, 0, folders(&names));
+        let (self_before, children_before) = cpu();
+        let started = Instant::now();
+        while started.elapsed() < Duration::from_secs(seconds) {
+            poll(&mut watch, &mut inbox);
+            polls += 1;
+            let now = folders(&names);
+            touched += now.iter().zip(&seen).filter(|(a, b)| a != b).count();
+            seen = now;
+        }
+        let (self_after, children_after) = cpu();
+        let per_minute = |n: f64| n * 60.0 / seconds as f64;
+        let started_lines = std::fs::read_to_string(home.join("started")).unwrap_or_default();
+        println!("\n{polls} polls in {seconds} s, 20 conversations (8 in panes, 8 ended, 4 asleep, 3 with a queued message, 30 messages of history each):");
+        println!("  tmux started:      {:>8.1} /min ({})", per_minute(started_lines.lines().count() as f64),
+            started_lines.lines().fold(HashMap::<&str, usize>::new(), |mut n, l| { *n.entry(l).or_default() += 1; n })
+                .into_iter().map(|(c, n)| format!("{c} {n}")).collect::<Vec<_>>().join(", "));
+        println!("  records parsed:    {:>8.1} /min", per_minute((watch.records.parsed() - parsed_before) as f64));
+        println!("  inbox scans:       {:>8.1} /min (folders touched {:.1} /min)", per_minute((inbox.scans() - scans_before) as f64), per_minute(touched as f64));
+        println!("  CPU, watcher:      {:>8.1} ms/min", per_minute(self_after - self_before));
+        println!("  CPU, tmux started: {:>8.1} ms/min", per_minute(children_after - children_before));
     }
 
     /// Measures what one turn of tool calls costs (#516): 30 conversations in a home of the test's own, one of them
@@ -763,6 +1010,218 @@ mod tests {
         assert_eq!(last.status, Status::NeedsReply, "the turn ended");
         std::fs::remove_dir_all(&home).unwrap();
         println!("\n{} hook events: {} record saves, {} lists sent to the page ({} bytes)", events.len(), last.rev - first, sends, bytes);
+    }
+
+    /// A process standing in for an agent in its pane, until `end` or the test's end (a test that fails leaves none).
+    struct Sleeper(std::process::Child);
+
+    impl Sleeper {
+        fn start() -> Sleeper {
+            let null = std::process::Stdio::null;
+            Sleeper(std::process::Command::new("/bin/sleep").arg("60").stdin(null()).stdout(null()).stderr(null()).spawn().unwrap())
+        }
+
+        fn pid(&self) -> i32 {
+            self.0.id() as i32
+        }
+
+        fn end(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    impl Drop for Sleeper {
+        fn drop(&mut self) {
+            self.end();
+        }
+    }
+
+    /// #531: the watcher asks tmux for the panes again only when something may have changed them, and when something
+    /// did, on that poll.
+    #[test]
+    fn the_pane_table_is_asked_again_only_when_something_may_have_changed_it() {
+        let mut process = Sleeper::start();
+        let pid = process.pid();
+        let table = |rows: &[(&str, bool, i32)]| PaneSnapshot {
+            panes: rows.iter().map(|(id, dead, _)| (id.to_string(), PaneInfo { dead: *dead, window_id: "@1".into(), index: 1 })).collect(),
+            titles: HashMap::new(),
+            pids: rows.iter().map(|(id, _, pid)| (id.to_string(), *pid)).collect(),
+        };
+        let poll = |watch: &mut PaneWatch, records: &[Agent], socket: Option<FileStamp>, answer: Res<PaneSnapshot>| {
+            let mut asked = false;
+            let shown = watch.table_with(records, socket, || { asked = true; answer }).clone();
+            (asked, records[0].effective_status(&shown.panes))
+        };
+        // SessionEnd came, and the process in its pane has not ended yet: shown as running.
+        let mut records = vec![agent("a", Status::Exited, Some("%1"))];
+        let live = table(&[("%1", false, pid)]);
+        let mut watch = PaneWatch::default();
+        assert_eq!(poll(&mut watch, &records, None, Ok(live.clone())), (true, Status::Running));
+        // Asked on every poll for a while after the records changed (here: were first read)...
+        assert!(poll(&mut watch, &records, None, Ok(live.clone())).0);
+        // ...and then not, while nothing changes.
+        watch.settle();
+        for _ in 0..10 {
+            assert_eq!(poll(&mut watch, &records, None, Ok(live.clone())), (false, Status::Running), "nothing changed");
+        }
+        // A record saved again (any hook): asked on that poll and for a while after.
+        records[0].rev += 1;
+        assert!(poll(&mut watch, &records, None, Ok(live.clone())).0);
+        assert!(poll(&mut watch, &records, None, Ok(live.clone())).0);
+        watch.settle();
+        assert!(!poll(&mut watch, &records, None, Ok(live.clone())).0);
+        // Another socket (a new server): asked on that poll.
+        let socket = FileStamp::read(&std::env::current_exe().unwrap()).ok();
+        assert!(poll(&mut watch, &records, socket.clone(), Ok(live.clone())).0);
+        assert!(!poll(&mut watch, &records, socket.clone(), Ok(live.clone())).0);
+        // A query that failed shows no panes, as before, and is made again on the next poll.
+        watch.age();
+        assert_eq!(poll(&mut watch, &records, socket.clone(), Err("busy".into())), (true, Status::Exited));
+        assert_eq!(poll(&mut watch, &records, socket.clone(), Ok(live.clone())), (true, Status::Running));
+        watch.settle();
+        // The process in its pane ends (the pane dies with it): asked on the next poll, and shown as ended.
+        process.end();
+        let dead = table(&[("%1", true, pid)]);
+        assert_eq!(poll(&mut watch, &records, socket.clone(), Ok(dead.clone())), (true, Status::Exited));
+        // A dead pane's process stays ended, and a pane no conversation is in is not looked at.
+        let others = table(&[("%1", true, pid), ("%9", false, pid)]);
+        watch.age();
+        assert!(poll(&mut watch, &records, socket.clone(), Ok(others.clone())).0);
+        assert_eq!(poll(&mut watch, &records, socket.clone(), Ok(others.clone())), (false, Status::Exited));
+        // A relaunch saves its record, then respawns the pane: a poll between the two sees the pane still dead, the
+        // next one the pane alive, though no hook writes again (a Codex resume need not).
+        records[0] = Agent { kind: Kind::Codex, status: Status::Idle, rev: records[0].rev + 1, ..records[0].clone() };
+        assert_eq!(poll(&mut watch, &records, socket.clone(), Ok(dead.clone())), (true, Status::Exited));
+        let respawned = Sleeper::start();
+        assert_eq!(poll(&mut watch, &records, socket.clone(), Ok(table(&[("%1", false, respawned.pid())]))), (true, Status::Idle));
+        // And whatever happens, tmux is asked again every PANES_EVERY (a title, a pane closed with its process alive).
+        watch.settle();
+        assert!(!poll(&mut watch, &records, socket.clone(), Ok(table(&[("%1", false, respawned.pid())]))).0);
+        watch.age();
+        assert!(poll(&mut watch, &records, socket, Ok(others)).0);
+    }
+
+    /// #531: polls as `spawn_watcher` makes them (`Watch::read`, then the inbox pump), in a child test process with a
+    /// home issued to it and tmux a script that notes each command and lists the panes from a file. A poll in which
+    /// nothing changed parses no record, starts no tmux and opens no inbox; each change shows on the next poll.
+    #[test]
+    fn an_idle_poll_reads_nothing_again_and_a_change_shows_on_the_next_poll() {
+        const CHILD: &str = "SHIFU_WATCH_POLL_TEST";
+        const TEST: &str = "agents::tests::an_idle_poll_reads_nothing_again_and_a_change_shows_on_the_next_poll";
+        if std::env::var_os(CHILD).is_none() {
+            let (home, server) = {
+                let name = format!("shifu-watch-poll-{}", std::process::id());
+                let server = crate::test_dir::TmuxServer::new(shifu::tmux::find_tmux_bin(), name.clone());
+                (crate::test_dir::issue(&name, &server).unwrap(), server)
+            };
+            let fake = home.join("tmux");
+            std::fs::write(&fake, "#!/bin/sh\necho \"$5\" >> \"$SHIFU_HOME/commands\"\n[ \"$5\" = list-panes ] && cat \"$SHIFU_HOME/panes\"\nexit 0\n").unwrap();
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+            let mut command = std::process::Command::new(std::env::current_exe().unwrap());
+            let out = server.env(&mut command)
+                .args(["--exact", TEST, "--nocapture"])
+                .env(CHILD, "1")
+                .env("SHIFU_HOME", &*home)
+                .env("SHIFU_SOCKET", server.name())
+                .env("SHIFU_TMUX", &fake)
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "{}\n{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+            return;
+        }
+        // SAFETY: getppid has no preconditions.
+        let (_, home) = crate::test_dir::issued(unsafe { libc::getppid() }).unwrap_or_else(|why| panic!("refusing to run: {why}"));
+        assert_eq!(agent::shifu_home(), home);
+        let past = std::time::SystemTime::now() - Duration::from_secs(60);
+        let age = |path: &Path| std::fs::File::open(path).unwrap().set_modified(past).unwrap();
+        let save = |record: &Agent| {
+            agent::save(record).unwrap();
+            age(&home.join("agents").join(format!("{}.json", record.name)));
+        };
+        let own = std::process::id() as i32;
+        let mut ending = Sleeper::start();
+        let list = |rows: &[(&str, bool, i32)]| {
+            let rows: Vec<String> = rows.iter().map(|(id, dead, pid)| format!("{id} {} @1 1 {pid}\tTopic", u8::from(*dead))).collect();
+            std::fs::write(home.join("panes"), rows.join("\n")).unwrap();
+        };
+        list(&[("%1", false, own), ("%2", false, ending.pid()), ("%3", true, own)]);
+        // Working; ended by SessionEnd while its process still runs; ended with a message queued for it.
+        save(&agent("live", Status::Running, Some("%1")));
+        save(&agent("ending", Status::Exited, Some("%2")));
+        let ended = Agent { session_id: Some("s".into()), ..agent("ended", Status::Idle, Some("%3")) };
+        save(&ended);
+        let inbox_dir = home.join("inbox").join("ended");
+        std::fs::create_dir_all(&inbox_dir).unwrap();
+        for (id, phase, at) in [("old-1", "received", 0), ("old-2", "received", 1), ("one", "queued", 2)] {
+            let row = serde_json::json!({
+                "id": id, "agent": "ended", "session_id": "s", "pane": "%3", "cwd": ended.cwd, "agent_created_at": 1,
+                "created_at": 100, "queued_at_ns": at, "text": "fixture", "phase": phase, "native_receipt_end": 0
+            });
+            std::fs::write(inbox_dir.join(format!("{id}.json")), row.to_string()).unwrap();
+        }
+
+        let (branches, pending, held) = (Branches::default(), PendingQuestions::default(), HeldMessages::default());
+        let (mut watch, mut inbox) = (Watch::default(), shifu::inbox::InboxPump::default());
+        let offered = std::cell::RefCell::new(Vec::<String>::new());
+        let poll = |watch: &mut Watch, inbox: &mut shifu::inbox::InboxPump| {
+            let tmux = Tmux::from_env();
+            let (records, views) = watch.read(&branches, &pending, &held, &tmux);
+            inbox.tick(&home, &records, &tmux, |pane, _| { offered.borrow_mut().push(pane.to_string()); Ok(()) }).unwrap();
+            held.replace(inbox.held());
+            let shown: HashMap<String, Status> = views.into_iter().map(|v| (v.name, v.status)).collect();
+            (shown, watch.records.parsed(), inbox.scans())
+        };
+        let commands = || std::fs::read_to_string(home.join("commands")).unwrap_or_default().lines().map(str::to_string).collect::<Vec<_>>();
+        let status = |shown: &HashMap<String, Status>, name: &str| shown[name];
+
+        let (shown, parsed, scans) = poll(&mut watch, &mut inbox);
+        assert_eq!([status(&shown, "live"), status(&shown, "ending"), status(&shown, "ended")], [Status::Running, Status::Running, Status::Exited]);
+        assert_eq!((commands().len(), parsed, scans), (1, 3, 1));
+        // Its hold was noted moments ago: scanned once more after that note is a clock tick old, then parked. And the
+        // records were first read moments ago: tmux is asked on every poll for a while after.
+        age(&inbox_dir);
+        watch.panes.settle();
+        assert_eq!(poll(&mut watch, &mut inbox).2, 2);
+        for _ in 0..20 {
+            let (shown, parsed, scans) = poll(&mut watch, &mut inbox);
+            assert_eq!(status(&shown, "ending"), Status::Running);
+            assert_eq!((parsed, scans), (3, 2), "nothing changed: no record parsed, no inbox opened");
+        }
+        assert_eq!(commands(), ["list-panes"], "nothing changed: tmux not started again");
+        assert_eq!(held.queues.lock().unwrap()["ended"].reason, shifu::inbox::QueueWait::Exited, "the hold is still shown");
+
+        // A hook saves a record: read, and tmux asked, on the next poll.
+        save(&agent("live", Status::NeedsReply, Some("%1")));
+        let (shown, parsed, _) = poll(&mut watch, &mut inbox);
+        assert_eq!((status(&shown, "live"), parsed, commands().len()), (Status::NeedsReply, 4, 2));
+        watch.panes.settle();
+        // The process in a pane ends: tmux asked on the next poll, and the conversation shown as ended.
+        ending.end();
+        list(&[("%1", false, own), ("%2", true, ending.pid()), ("%3", true, own)]);
+        let (shown, parsed, _) = poll(&mut watch, &mut inbox);
+        assert_eq!((status(&shown, "ending"), parsed, commands().len()), (Status::Exited, 4, 3));
+        watch.panes.settle();
+        assert_eq!(poll(&mut watch, &mut inbox).1, 4);
+        assert_eq!(commands().len(), 3);
+        // Resumed in its pane: the relaunch saves its record, then respawns the pane. A poll in between sees the pane
+        // dead; the next one shows the conversation, and offers its queued message to the pane.
+        save(&ended);
+        let (shown, parsed, scans) = poll(&mut watch, &mut inbox);
+        assert_eq!((status(&shown, "ended"), parsed, scans, commands().len()), (Status::Exited, 5, 3, 4));
+        list(&[("%1", false, own), ("%2", true, ending.pid()), ("%3", false, own)]);
+        assert!(offered.borrow().is_empty());
+        let (shown, parsed, scans) = poll(&mut watch, &mut inbox);
+        assert_eq!((status(&shown, "ended"), parsed, scans, commands().len()), (Status::Idle, 5, 4, 5));
+        assert_eq!(*offered.borrow(), ["%3"]);
+        // Whatever happens, tmux is asked every PANES_EVERY.
+        watch.panes.settle();
+        poll(&mut watch, &mut inbox);
+        assert_eq!(commands().len(), 5);
+        watch.panes.age();
+        poll(&mut watch, &mut inbox);
+        assert_eq!(commands().len(), 6);
     }
 
     fn agent(name: &str, status: Status, pane: Option<&str>) -> Agent {
