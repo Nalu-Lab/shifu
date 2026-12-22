@@ -8,7 +8,9 @@
 //! terminals in our tmux that no agent owns, which would otherwise take memory nobody sees.
 //!
 //! The measuring itself (process trees, footprints, the Mac's pressure and swap) is `shifu::memory`, which
-//! `shifu status` shares (#285). Called every few seconds off the main thread (`resources_get`).
+//! `shifu status` shares (#285). Called every few seconds off the main thread (`resources_get`) while Process
+//! Monitor is unfolded, once a minute while it is folded; the Mac's figures alone (`host_now`, no process started)
+//! fill the seconds between (#524).
 
 use serde::Serialize;
 use shifu::agent;
@@ -54,6 +56,13 @@ pub struct Resources {
     pub agents: Vec<AgentMem>,
     pub shifu: ShifuMem,
     pub strays: Vec<Stray>,
+    #[serde(flatten)]
+    pub host: HostNow,
+}
+
+/// The Mac's memory and the low-memory warning: what the page shows and sends between full scans.
+#[derive(Serialize, Debug)]
+pub struct HostNow {
     pub host_total: u64,
     /// Percent of memory in use (100 minus the kernel's free percentage).
     pub host_used_percent: u32,
@@ -153,12 +162,15 @@ pub fn collect() -> Resources {
     let web = procs.sum(&web_helpers(me, &procs), footprint);
     let tmux_use = procs.sum(server.as_slice(), footprint);
     let shifu = ShifuMem { app: app.bytes, web: web.bytes, tmux: tmux_use.bytes, cpu: app.cpu + web.cpu + tmux_use.cpu };
+    Resources { agents, shifu, strays, host: host_now() }
+}
+
+/// The Mac's figures, from sysctls alone (`Host::read`: no subprocess), and whether to warn now. One gate for the full
+/// scan and these reads alike, so the warning still goes out once.
+pub fn host_now() -> HostNow {
     let host = Host::read();
     let warn = WARN.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(WarnGate::default).observe(host.pressure, agent::now_secs());
-    Resources {
-        agents,
-        shifu,
-        strays,
+    HostNow {
         host_total: host.total,
         host_used_percent: host.used_percent,
         pressure: host.pressure_level,
@@ -179,6 +191,19 @@ mod tests {
         let mems = agent_mems(&live, &procs);
         assert_eq!(mems.iter().map(|m| m.name.as_str()).collect::<Vec<_>>(), ["big", "small"], "{mems:?}");
         assert_eq!(mems[1].processes, 2);
+    }
+
+    /// The page reads both answers by the same names (`Resources` and `HostFigures` in app/src/memory.ts).
+    #[test]
+    fn the_full_figures_carry_the_macs_under_the_same_names_as_the_reads_between() {
+        let full = serde_json::to_value(Resources { agents: vec![], shifu: ShifuMem::default(), strays: vec![], host: host_now() }).unwrap();
+        let alone = serde_json::to_value(host_now()).unwrap();
+        let names = |v: &serde_json::Value| v.as_object().unwrap().keys().cloned().collect::<Vec<_>>();
+        assert_eq!(names(&alone), ["host_total", "host_used_percent", "pressure", "swap_total", "swap_used", "warn"]);
+        for name in names(&alone) {
+            assert!(full.get(&name).is_some(), "{name} missing from {full}");
+        }
+        assert_eq!(full["host_total"], alone["host_total"]);
     }
 
     #[test]

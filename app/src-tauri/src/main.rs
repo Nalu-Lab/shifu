@@ -217,6 +217,13 @@ async fn resources_get() -> Result<resources::Resources, String> {
     off_main(resources::collect).await
 }
 
+/// The machine's memory and the low-memory warning alone, which the page reads between full scans while Process
+/// Monitor is folded (#524). A few sysctls, no process; async all the same, so it never runs on the main thread.
+#[tauri::command]
+async fn resources_host() -> resources::HostNow {
+    resources::host_now()
+}
+
 /// The conversations on screen in the window, sent by the page on every tab, split and focus change; a close in
 /// flight stops for one of them (`app_session::set_on_screen`). Cheap: no I/O.
 #[tauri::command]
@@ -1164,6 +1171,13 @@ fn main() {
                 hidden::report(webview.app_handle(), false);
             }
         })
+        // Entering full screen resizes the window: the full-screen watcher, which otherwise looks only every two
+        // seconds, looks at once (#524).
+        .on_window_event(|window, event| {
+            if window.label() == "main" && matches!(event, tauri::WindowEvent::Resized(_)) {
+                fullscreen::window_resized();
+            }
+        })
         .menu(build_menu)
         .on_menu_event(|app, event| {
             if folder_access::handle(app, event.id().as_ref()) { return; }
@@ -1255,6 +1269,7 @@ fn main() {
             bots_dir,
             role_refresh,
             resources_get,
+            resources_host,
             agent_close_idle,
             on_screen_set,
             hidden::window_hidden_set,

@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { type Resources, ResourceFeed, closeEach, onScreenReporter, freeze, hostHint, idleToClose, loadSleepAfter, pressureWord, recheck, summary, toSleep, warningNotice, formatBytes, formatCpu } from "./memory";
+import { type HostFigures, type Resources, ResourceFeed, closeEach, onScreenReporter, freeze, hostHint, idleToClose, loadSleepAfter, pressureWord, recheck, summary, toSleep, warningNotice, formatBytes, formatCpu } from "./memory";
 import { setChinese } from "./i18n";
 import type { Status } from "./format";
 
@@ -216,6 +216,7 @@ describe("memory line", () => {
       (r) => seenFigures.push(r.pressure),
       (title) => warned.push(title),
       lookup([]),
+      async () => res(),
     );
     await feed.refresh();
     expect(warned).toEqual([]);
@@ -235,6 +236,7 @@ describe("memory line", () => {
       (r) => shown.push(r.agents.length),
       (title) => warned.push(title),
       lookup([]),
+      async () => res(),
     );
     // A slow poll from before a close, then the refresh after the close, which answers first.
     const beforeClose = feed.refresh();
@@ -252,5 +254,47 @@ describe("memory line", () => {
     pending[2](res({ agents: [mem("a", GB), mem("b", GB)] }));
     await next;
     expect(shown).toEqual([0, 2]);
+  });
+
+  it("puts the Mac's figures alone over the latest full ones, and asks for them only while no full fetch is out", async () => {
+    const full: ((r: Resources) => void)[] = [];
+    const alone: ((h: HostFigures) => void)[] = [];
+    const shown: Resources[] = [];
+    const warned: string[] = [];
+    const feed = new ResourceFeed(
+      () => new Promise<Resources>((resolve) => full.push(resolve)),
+      (r) => shown.push(r),
+      (title, body) => warned.push(`${title} ${body}`),
+      lookup([]),
+      () => new Promise<HostFigures>((resolve) => alone.push(resolve)),
+    );
+    const host = (over: Partial<HostFigures>): HostFigures => ({ host_total: 24 * GB, host_used_percent: 70, pressure: 1, swap_used: 0, swap_total: 0, warn: false, ...over });
+    // Before any full answer there is nothing to put them on; the warning is delivered all the same.
+    const early = feed.refreshHost();
+    alone[0](host({ pressure: 2, warn: true }));
+    await early;
+    expect(shown).toEqual([]);
+    expect(warned).toEqual(["Mac 内存紧张 点这条通知打开进程监控，看每个对话占多少。"]);
+    // A full fetch out: its answer brings them too, so they are not asked for.
+    const scan = feed.refresh();
+    await feed.refreshHost();
+    expect(alone).toHaveLength(1);
+    full[0](res({ agents: [mem("a", GB)] }));
+    await scan;
+    // Between scans: the Mac's figures change, the conversations stay as last measured, and they name the warning.
+    const between = feed.refreshHost();
+    alone[1](host({ host_used_percent: 93, pressure: 4, warn: true }));
+    await between;
+    expect(shown.map((r) => [r.agents.length, r.host_used_percent, r.pressure])).toEqual([[1, 70, 1], [1, 93, 4]]);
+    expect(warned[1]).toContain("a 1.0 GB");
+    // A read that a later full answer overtook is not shown over it.
+    const late = feed.refreshHost();
+    const overtaking = feed.refresh();
+    full[1](res({ agents: [], host_used_percent: 60 }));
+    await overtaking;
+    alone[2](host({ host_used_percent: 99 }));
+    await late;
+    expect(feed.latest?.host_used_percent).toBe(60);
+    expect(shown).toHaveLength(3);
   });
 });

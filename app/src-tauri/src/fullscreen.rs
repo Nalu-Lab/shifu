@@ -6,12 +6,16 @@
 //! tao re-applies `trafficLightPosition` after every title change by moving the title bar view to
 //! `window height - inset`. In full screen that view sits in the 32pt strip, so the move pushes it (and the close,
 //! minimize and full-screen buttons) out of sight; the watcher puts it back while the window is full screen.
+//!
+//! Each look hops to the main thread, where AppKit's objects live. The watcher looks a few times a second only while
+//! the window is full screen; otherwise when the window is resized (entering full screen resizes it, and tao marks
+//! the window full screen before that, in `windowWillEnterFullScreen`) and every two seconds besides (#524).
 
 use crate::hidden::Visibility;
 use serde::Serialize;
 use std::ops::ControlFlow;
-use std::sync::Mutex;
-use std::time::Duration;
+use std::sync::{Condvar, Mutex};
+use std::time::{Duration, Instant};
 use tauri::{AppHandle, Emitter, Manager};
 
 #[derive(Clone, Copy, Default, PartialEq, Serialize)]
@@ -28,39 +32,86 @@ pub fn fullscreen_inset() -> Inset {
     *LAST.lock().unwrap()
 }
 
-/// How often the watcher looks while the window shows, and while it is hidden.
+/// How often the watcher looks while the window is full screen: while it shows, and while it is hidden.
 const SHOWN: Duration = Duration::from_millis(150);
 const HIDDEN: Duration = Duration::from_secs(2);
+/// Outside full screen: at the latest this long after the last look, in case a window became full screen without
+/// being resized.
+const SLOW: Duration = Duration::from_secs(2);
 
-/// Polls the main window a few times a second (the strip has no notification of its own) and emits
-/// `fullscreen-inset` when the covered height changes. While the window is hidden nothing of it can be seen, so every
-/// `HIDDEN`; shown again (also after moving into or out of a full-screen Space), at once.
-pub fn spawn_watcher(app: AppHandle) {
-    std::thread::spawn(move || {
-        watch(&crate::hidden::WINDOW, || {
-            look(&app);
-            ControlFlow::Continue(())
-        })
-    });
+/// Set by a resize of the main window; the watcher, waiting outside full screen, looks then.
+static RESIZED: Wake = Wake::new();
+
+/// Called on the main thread for every resize of the main window (main.rs `on_window_event`). Cheap: no I/O.
+pub fn window_resized() {
+    RESIZED.set();
 }
 
-/// The watcher's loop: waits as the window's visibility says, then looks, until `look` breaks (only a test's does).
-fn watch(window: &Visibility, mut look: impl FnMut() -> ControlFlow<()>) {
+/// Looks at the main window as `watch` says (the strip has no notification of its own) and emits `fullscreen-inset`
+/// when the covered height changes. In full screen a few times a second; while the window is hidden nothing of it
+/// can be seen, so every `HIDDEN`, and shown again (also after moving into or out of a full-screen Space), at once.
+pub fn spawn_watcher(app: AppHandle) {
+    std::thread::spawn(move || watch(&crate::hidden::WINDOW, &RESIZED, || ControlFlow::Continue(look(&app))));
+}
+
+/// The watcher's loop: waits, then looks, until `look` breaks (only a test's does). A look says whether the window is
+/// full screen, or nothing when it could not look (no window yet); then the watcher waits as it did. While the last
+/// look found full screen, and until a look first answers, it polls, every `SHOWN` (`HIDDEN` while the window is
+/// hidden); otherwise it looks after a resize, but not sooner than `SHOWN` after the last look, or else after `SLOW`.
+fn watch(window: &Visibility, resized: &Wake, mut look: impl FnMut() -> ControlFlow<(), Option<bool>>) {
+    let mut fullscreen = true;
     loop {
-        window.pause(SHOWN, HIDDEN);
-        if look().is_break() {
-            return;
+        if fullscreen {
+            window.pause(SHOWN, HIDDEN);
+        } else {
+            resized.wait(SHOWN, SLOW);
+        }
+        match look() {
+            ControlFlow::Break(()) => return,
+            ControlFlow::Continue(seen) => fullscreen = seen.unwrap_or(fullscreen),
         }
     }
 }
 
+/// A flag one thread sets and another waits on.
+struct Wake {
+    set: Mutex<bool>,
+    changed: Condvar,
+}
+
+impl Wake {
+    const fn new() -> Self {
+        Wake { set: Mutex::new(false), changed: Condvar::new() }
+    }
+
+    fn set(&self) {
+        *self.set.lock().unwrap_or_else(|e| e.into_inner()) = true;
+        self.changed.notify_all();
+    }
+
+    /// Waits until the flag is set, but at least `min` and at most `max` from now, and clears it. A flag set before
+    /// the wait began counts: a resize while the last look ran is not missed.
+    fn wait(&self, min: Duration, max: Duration) {
+        let started = Instant::now();
+        let mut set = self.set.lock().unwrap_or_else(|e| e.into_inner());
+        loop {
+            let until = if *set { min } else { max };
+            let Some(left) = until.checked_sub(started.elapsed()).filter(|left| !left.is_zero()) else { break };
+            set = self.changed.wait_timeout(set, left).unwrap_or_else(|e| e.into_inner()).0;
+        }
+        *set = false;
+    }
+}
+
 /// One look at the main window, on the main thread (AppKit's objects live there): restores the strip's buttons in
-/// full screen, and emits the inset when it changed.
-fn look(app: &AppHandle) {
-    let Some(window) = app.get_webview_window("main") else { return };
+/// full screen, and emits the inset when it changed. Waits for the main thread to have looked and answers whether
+/// the window is full screen; nothing when there is no window yet or the main thread did not run the look.
+fn look(app: &AppHandle) -> Option<bool> {
+    let window = app.get_webview_window("main")?;
     let handle = app.clone();
     let w = window.clone();
-    let _ = window.run_on_main_thread(move || {
+    let (seen, answer) = std::sync::mpsc::sync_channel(1);
+    window.run_on_main_thread(move || {
         let fullscreen = w.is_fullscreen().unwrap_or(false);
         if fullscreen {
             restore_strip_buttons(&w);
@@ -73,7 +124,11 @@ fn look(app: &AppHandle) {
                 eprintln!("shifu-app: emit fullscreen-inset failed: {e}");
             }
         }
-    });
+        let _ = seen.send(fullscreen);
+    })
+    .ok()?;
+    // A look the main thread drops without running drops `seen` with it, which ends this wait.
+    answer.recv().ok()
 }
 
 #[cfg(target_os = "macos")]
@@ -141,12 +196,84 @@ fn restore_strip_buttons(_window: &tauri::WebviewWindow) {}
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::time::Instant;
 
     #[cfg(target_os = "macos")]
     #[test]
     fn a_null_window_pointer_is_no_window_not_a_dereference() {
         assert!(super::retain_window(std::ptr::null_mut()).is_none());
+    }
+
+    const MS: Duration = Duration::from_millis(1);
+
+    /// The watcher's loop on flags of the test's own: its `n`th look (from 0) finds full screen when `full(n)`, and it
+    /// stops at the look after which `done` holds. When each look came, from the start.
+    fn looks(window: &Visibility, resized: &Wake, full: impl Fn(usize) -> bool, done: impl Fn(&[Duration]) -> bool) -> Vec<Duration> {
+        let started = Instant::now();
+        let mut looks = Vec::new();
+        watch(window, resized, || {
+            looks.push(started.elapsed());
+            if done(&looks) {
+                return ControlFlow::Break(());
+            }
+            ControlFlow::Continue(Some(full(looks.len() - 1)))
+        });
+        looks
+    }
+
+    /// On main it looked every 150 ms whatever it found: some 400 hops to the main thread a minute.
+    #[test]
+    fn outside_full_screen_it_looks_after_a_resize_and_every_two_seconds_not_seven_times_a_second() {
+        let (window, resized) = (Visibility::new(), Wake::new());
+        let seen = std::thread::scope(|s| {
+            s.spawn(|| {
+                std::thread::sleep(500 * MS);
+                resized.set();
+            });
+            looks(&window, &resized, |_| false, |looks| looks.len() == 3)
+        });
+        assert!(seen[0] >= SHOWN && seen[0] < 400 * MS, "the first look, at start: {seen:?}");
+        assert!(seen[1] >= 500 * MS && seen[1] < 1500 * MS, "none until the resize, then one at once: {seen:?}");
+        assert!(seen[2] - seen[1] >= SLOW - 50 * MS, "then none for two seconds: {seen:?}");
+    }
+
+    #[test]
+    fn a_window_being_resized_is_looked_at_no_more_than_every_150_ms() {
+        let (window, resized) = (Visibility::new(), Wake::new());
+        let seen = std::thread::scope(|s| {
+            s.spawn(|| {
+                let started = Instant::now();
+                while started.elapsed() < 1000 * MS {
+                    resized.set();
+                    std::thread::sleep(5 * MS);
+                }
+            });
+            looks(&window, &resized, |_| false, |looks| looks.last().is_some_and(|t| *t >= 1000 * MS))
+        });
+        assert!(seen.len() >= 3 && seen.len() <= 8, "some 200 resizes in a second: {seen:?}");
+        assert!(seen.windows(2).all(|w| w[1] - w[0] >= SHOWN), "{seen:?}");
+    }
+
+    #[test]
+    fn full_screen_is_polled_every_150_ms_until_a_look_finds_it_left() {
+        let (window, resized) = (Visibility::new(), Wake::new());
+        // The first six looks find the window full screen, the seventh finds it left.
+        let seen = looks(&window, &resized, |n| n < 6, |looks| looks.len() == 8);
+        assert!(seen[0] < 1000 * MS, "the first look, at start: {seen:?}");
+        assert!(seen[..7].windows(2).all(|w| w[1] - w[0] >= SHOWN && w[1] - w[0] < 1000 * MS), "every 150 ms in full screen: {seen:?}");
+        assert!(seen[7] - seen[6] >= SLOW - 50 * MS, "out of full screen, waiting again: {seen:?}");
+    }
+
+    #[test]
+    fn a_resize_while_the_last_look_ran_is_not_missed() {
+        let wake = Wake::new();
+        wake.set();
+        let started = Instant::now();
+        wake.wait(50 * MS, Duration::from_secs(30));
+        assert!(started.elapsed() >= 50 * MS && started.elapsed() < Duration::from_secs(5), "{:?}", started.elapsed());
+        // The flag is cleared: the next wait runs to its end.
+        let started = Instant::now();
+        wake.wait(10 * MS, 200 * MS);
+        assert!(started.elapsed() >= 200 * MS, "{:?}", started.elapsed());
     }
 
     /// Measures the watcher's looks a minute, each one hop to the main thread (#524): the real loop and pace, with the
@@ -158,19 +285,17 @@ mod tests {
         let seconds: u64 = std::env::var("WATCH_SECONDS").ok().and_then(|t| t.parse().ok()).unwrap_or(10);
         let mut report = Vec::new();
         for (scene, hidden, fullscreen) in [("shown, not full screen", false, false), ("shown, full screen", false, true), ("hidden, not full screen", true, false), ("hidden, full screen", true, true)] {
-            let window = Visibility::new();
+            let (window, resized) = (Visibility::new(), Wake::new());
             window.set(hidden);
             let started = Instant::now();
             let mut looks: Vec<Duration> = Vec::new();
-            watch(&window, || {
+            watch(&window, &resized, || {
                 let now = started.elapsed();
                 if now >= Duration::from_secs(seconds) {
                     return ControlFlow::Break(());
                 }
                 looks.push(now);
-                // Main's loop waits the same whatever a look finds.
-                let _ = fullscreen;
-                ControlFlow::Continue(())
+                ControlFlow::Continue(Some(fullscreen))
             });
             // The steady pace, from the first look to the last: neither the wait before the first nor the one the end of
             // the scene cut short is counted.
