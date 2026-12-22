@@ -107,7 +107,7 @@ fn background_only_stops_after_the_real_cli_sees_an_old_helper() {
     let output = Command::new(env!("CARGO_BIN_EXE_shifu")).env_remove("SHIFU_COMPUTER_TOKEN").env("SHIFU_HOME", own_home()).env("SHIFU_COMPUTER_TEST_FIXED_HOME", &fixed)
         .env_remove("SHIFU_ID").env(grants::ENV_TOKEN, &token)
         .args(["computer", "set-value", "--app", "test", "--element-index", "1", "--value", "hello", "--background-only", "--session", "bg-session"])
-        .env("SHIFU_COMPUTER_HOME", &home)
+        .env("SHIFU_COMPUTER_HOME", &home).env("SHIFU_COMPUTER_TEST_SCREEN_LOCKED", "0")
         .env("SHIFU_COMPUTER_HELPER", "/nonexistent/strict-background-helper")
         .output().unwrap();
     server.join().unwrap();
@@ -179,7 +179,7 @@ fn a_relay_from_before_preparing_is_kept_and_a_refusal_is_recorded_once() {
     let output = Command::new(env!("CARGO_BIN_EXE_shifu")).env_remove("SHIFU_COMPUTER_TOKEN").env("SHIFU_HOME", own_home()).env("SHIFU_COMPUTER_TEST_FIXED_HOME", &fixed)
         .env_remove("SHIFU_ID").env(grants::ENV_TOKEN, &token)
         .args(["computer", "click", "--session", "old-relay", "--app", "test", "--x", "1", "--y", "1", "--wait-for-window", "Done", "--timeout-ms", "100"])
-        .env("SHIFU_COMPUTER_HOME", &home)
+        .env("SHIFU_COMPUTER_HOME", &home).env("SHIFU_COMPUTER_TEST_SCREEN_LOCKED", "0")
         .env("SHIFU_COMPUTER_HELPER", "/nonexistent/old-relay-helper")
         .output().unwrap();
     let seen = server.join().unwrap();
@@ -196,6 +196,49 @@ fn a_relay_from_before_preparing_is_kept_and_a_refusal_is_recorded_once() {
         .filter(|e| e.path().extension().is_some_and(|x| x == "jsonl"))
         .map(|e| std::fs::read_to_string(e.path()).unwrap().lines().count()).sum::<usize>()).unwrap_or(0);
     assert_eq!(rows, 0);
+}
+
+/// On a locked screen the real CLI refuses a granted read and action itself: the relay listening on its socket is
+/// never asked anything (not even `relayInfo`), and the action is recorded once.
+#[test]
+// Debug builds only: a release CLI ignores SHIFU_COMPUTER_TEST_FIXED_HOME and SHIFU_COMPUTER_TEST_SCREEN_LOCKED.
+#[cfg(all(target_os = "macos", debug_assertions))]
+fn a_locked_screen_is_refused_by_the_cli_without_asking_the_relay() {
+    use std::os::unix::net::UnixListener;
+    use std::time::{SystemTime, UNIX_EPOCH};
+    let nonce = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+    let home = std::path::PathBuf::from(format!("/tmp/shifu-locked-{}-{nonce}", std::process::id()));
+    // In /tmp for a short socket path, and removed when the test ends, passed or not.
+    let _home = common::test_dir::TestDir::create(home.clone()).unwrap();
+    let listener = UnixListener::bind(home.join("bridge.sock")).unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let fixed = own_home().join("locked-fixed");
+    let _ = std::fs::remove_dir_all(&fixed);
+    use shifu::computer::grants;
+    let token = grants::new_token().unwrap();
+    grants::register_launch(&fixed, &token, &own_home(), "locked", None, SystemTime::now()).unwrap();
+    let me = grants::caller(None, Some("locked"), &own_home(), None).unwrap();
+    let ask = grants::Ask { apps: vec!["dev.example.test".into()], foreground: false, menubar: false, duration: grants::DEFAULT_DURATION, reason: "test".into() };
+    let asked = grants::request(&fixed, &me, &token, None, &ask, SystemTime::now()).unwrap();
+    grants::approve(&fixed, asked["result"]["requestId"].as_str().unwrap(), SystemTime::now()).unwrap();
+    let run = |args: &[&str]| Command::new(env!("CARGO_BIN_EXE_shifu")).env_remove("SHIFU_COMPUTER_TOKEN").env("SHIFU_HOME", own_home())
+        .env("SHIFU_COMPUTER_TEST_FIXED_HOME", &fixed).env_remove("SHIFU_ID").env(grants::ENV_TOKEN, &token)
+        .env("SHIFU_COMPUTER_HOME", &home).env("SHIFU_COMPUTER_HELPER", "/nonexistent/locked-helper")
+        .env("SHIFU_COMPUTER_TEST_SCREEN_LOCKED", "1").arg("computer").args(args).output().unwrap();
+    for args in [&["get-app-state", "--app", "test", "--session", "locked"][..], &["click", "--app", "test", "--element-index", "1", "--session", "locked"]] {
+        let output = run(args);
+        assert!(!output.status.success(), "{args:?}");
+        let response: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(response["error"]["code"], "screen_locked", "{args:?}: {response}");
+        assert_eq!(response["result"]["recovery"]["nextStep"], "wait");
+    }
+    assert!(listener.accept().is_err_and(|e| e.kind() == std::io::ErrorKind::WouldBlock), "the relay was asked");
+    let rows: Vec<serde_json::Value> = std::fs::read_dir(fixed.join("actions")).unwrap().flatten()
+        .filter(|e| e.path().extension().is_some_and(|x| x == "jsonl"))
+        .flat_map(|e| std::fs::read_to_string(e.path()).unwrap().lines().map(|l| serde_json::from_str(l).unwrap()).collect::<Vec<_>>()).collect();
+    assert_eq!(rows.len(), 1, "only the click is recorded: {rows:?}");
+    assert_eq!((&rows[0]["kind"], &rows[0]["error"]), (&serde_json::json!("click"), &serde_json::json!({"code":"screen_locked"})));
+    let _ = std::fs::remove_dir_all(&fixed);
 }
 
 #[cfg(all(target_os = "macos", debug_assertions))]

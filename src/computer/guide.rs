@@ -15,7 +15,8 @@ Shifu 自带独立的 macOS 后台窗口工具，不依赖 Orca。可读取和�
 授权只覆盖申请的应用：别的应用返回 grant_scope，列表里也看不到；没有 --foreground 时占用前台的请求同样返回 grant_scope。看不出对话在哪个任务里时返回 task_unknown，稍后再试；到期返回 grant_expired，仍需要就重新申请；本人撤销或按停止返回 grant_revoked：停下，告诉本人，只有本人希望继续时才重新申请。再次申请不会扩大已有授权，而是一张新卡片，批准后替换旧授权。做完可用 shifu computer revoke 交还自己的授权。
 
 优先使用应用已有的 API/CLI；必须操作界面时才使用本工具。先运行 capabilities、list-apps，再用 list-windows --app <应用> 列出窗口。
-网页有 DOM 控制入口：先读 shifu browser guide；浏览器内容优先用它处理，系统窗口仍用本指南。辅助程序缺失或权限不明时先运行 shifu computer doctor；诊断不会打开授权框。
+网页有 DOM 控制入口：先读 shifu browser guide；浏览器内容优先用它处理，系统窗口仍用本指南。辅助程序缺失或权限不明时先运行 shifu computer doctor；诊断不会打开授权框。某个子命令怎么用不清楚时，shifu computer <子命令> --help 只打印它的用法。
+屏幕锁着时，除 capabilities 和 stop 外的读取和动作都返回 screen_locked：什么都没读、没发出，不是窗口不见了；等本人解锁后再试，不要反复重试，也不要尝试解锁（doctor 的 screenLocked 也会说明）。
 以下子命令均通过 shifu computer 调用，例如：
   shifu computer capabilities --json
   shifu computer list-windows --app com.apple.TextEdit --json
@@ -80,7 +81,8 @@ After asking, tell the person you are waiting for approval (an approval card app
 A grant covers only the apps asked for: any other app returns grant_scope and is left out of lists; without --foreground, a request that takes the foreground returns grant_scope too. When which task the conversation is in cannot be told you get task_unknown: try again shortly. An expired grant returns grant_expired: ask again if you still need it. When the person revokes it or presses Stop you get grant_revoked: stop, tell the person, and ask again only if they want you to continue. Asking again never widens a grant: it is a new card, and approving it replaces the old grant. When done, shifu computer revoke hands your grant back.
 
 Prefer the app's own API/CLI; use this tool only when the interface must be operated. Run capabilities and list-apps first, then list-windows --app <app> to list windows.
-Web pages have a DOM route: read shifu browser guide first and handle browser content with it; system windows still follow this guide. If the helper is missing or permissions are unclear, run shifu computer doctor first; the check does not open a permission prompt.
+Web pages have a DOM route: read shifu browser guide first and handle browser content with it; system windows still follow this guide. If the helper is missing or permissions are unclear, run shifu computer doctor first; the check does not open a permission prompt. When it is unclear how a subcommand is used, shifu computer <subcommand> --help prints its usage alone.
+While the screen is locked, every read and action but capabilities and stop returns screen_locked: nothing was read or sent, and no window has gone; try again once the person has unlocked it, and do not retry over and over or try to unlock it (doctor's screenLocked says so too).
 Every subcommand below is called through shifu computer, for example:
   shifu computer capabilities --json
   shifu computer list-windows --app com.apple.TextEdit --json

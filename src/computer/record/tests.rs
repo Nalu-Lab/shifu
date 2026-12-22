@@ -103,7 +103,7 @@ fn a_click_is_recorded_in_the_agreed_format_with_the_screenshots_the_caller_alre
     record["id"] = json!("ID");
     let golden: Value = serde_json::from_str(r#"{"v":1,"id":"ID","at":"2026-12-07T09:30:00.123Z","conversation":"claude-a",
         "task":"t-1","app":"Fixture","bundleId":"dev.example.fixture","windowId":7,"kind":"click","summary":"click \"Save\"",
-        "ok":true,"verification":"verified","point":{"x":110.5,"y":220.0,"display":0},"before":"ID-before.png",
+        "ok":true,"verification":"verified","verificationReason":null,"point":{"x":110.5,"y":220.0,"display":0},"before":"ID-before.png",
         "after":"ID-after.png","error":null}"#.replace("ID-", &format!("{id}-")).as_str()).unwrap();
     assert_eq!(record, golden);
     assert!(fs::metadata(dir.join("actions/2026-12-07.jsonl")).unwrap().permissions().mode() & 0o777 == 0o600);
@@ -127,6 +127,34 @@ fn the_after_shot_becomes_the_next_actions_before_and_old_or_other_windows_give_
     assert!(records[2]["before"].is_null(), "another window's image is not this one's before");
     assert_eq!(records[0]["summary"], "click at (5, 6)");
     assert_eq!(records[0]["point"], json!({"x":105.0,"y":206.0,"display":1}));
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn an_unverified_action_keeps_the_helpers_reason_code_and_never_the_values() {
+    let dir = temp("reason");
+    let mut relay = relay(&dir);
+    let secret = "Zebra-Quartz-4417";
+    let set = json!({"id":1,"method":"setValue","params":{"app":"Fixture","session":"s","windowId":7,"elementIndex":3,"value":secret}});
+    let click = json!({"id":1,"method":"click","params":{"app":"Fixture","session":"s","windowId":7,"elementIndex":3}});
+    let target = json!({"elementIndex":3,"role":"AXTextField"});
+    let answers = [
+        (set.clone(), json!({"state":"unverified","reason":"value_mismatch","expected":secret,"actualPreview":"Zebra"})),
+        (click.clone(), json!({"state":"unverified","reason":"suspected_noop","expected":null,"actualPreview":null})),
+        (click.clone(), json!({"state":"unverified","reason":"synthetic_input"})),
+        // Not a code: whatever it says stays out, the state is still kept.
+        (set.clone(), json!({"state":"unverified","reason":format!("typed {secret}"),"expected":secret})),
+        (click.clone(), json!({"state":"unverified","reason":"x".repeat(33)})),
+        (click.clone(), json!({"state":"verified","property":"AXValue"})),
+    ];
+    for (request, verification) in answers {
+        relay.handle_current(request, |_| Ok(action_response(7, verification, target.clone(), b"after"))).unwrap();
+    }
+    let records = lines(&dir);
+    let reasons: Vec<&Value> = records.iter().map(|r| &r["verificationReason"]).collect();
+    assert_eq!(reasons, [&json!("value_mismatch"), &json!("suspected_noop"), &json!("synthetic_input"), &Value::Null, &Value::Null, &Value::Null]);
+    assert!(records.iter().take(5).all(|r| r["verification"] == "unverified") && records[5]["verification"] == "verified");
+    assert!(!everything_written(&dir).contains(secret), "no value reaches the record");
     let _ = fs::remove_dir_all(&dir);
 }
 
@@ -333,6 +361,7 @@ fn waiting_gate(during_wait: impl Fn() + 'static) -> Gate {
         clock: None,
         typing_wait: false,
         stop: Box::new(|| false),
+        screen_locked: Box::new(|| None),
     }
 }
 

@@ -115,8 +115,21 @@ pub fn doctor() -> Result<Value, String> {
     }
     let permissions = permission_status(app)?;
     let ready = permissions["accessibility"] == "granted" && permissions["screenshots"] == "granted";
-    Ok(json!({"ok":ready,"result":{"installed":true,"signatureValid":true,"helper":path,"application":app,"permissions":permissions,
-        "nextStep":if ready { crate::lang::tr("已就绪；先列应用和窗口，再选择目标", "Ready; list apps and windows first, then choose a target") } else { crate::lang::tr("运行 shifu computer permissions；在系统设置中亲自授权 application 指定的 Shifu Computer Use.app，而非 Shifu 主程序或旧副本。若已勾选仍未就绪，可用＋重新添加该路径并启用", "Run shifu computer permissions; in System Settings the person grants access to the Shifu Computer Use.app named by application, not the main Shifu app or an old copy. If it is already checked but still not ready, add that path again with + and turn it on") }}}))
+    let mut response = json!({"ok":ready,"result":{"installed":true,"signatureValid":true,"helper":path,"application":app,"permissions":permissions,
+        "nextStep":if ready { crate::lang::tr("已就绪；先列应用和窗口，再选择目标", "Ready; list apps and windows first, then choose a target") } else { crate::lang::tr("运行 shifu computer permissions；在系统设置中亲自授权 application 指定的 Shifu Computer Use.app，而非 Shifu 主程序或旧副本。若已勾选仍未就绪，可用＋重新添加该路径并启用", "Run shifu computer permissions; in System Settings the person grants access to the Shifu Computer Use.app named by application, not the main Shifu app or an old copy. If it is already checked but still not ready, add that path again with + and turn it on") }}});
+    with_screen_lock(&mut response, super::foreground::screen_locked());
+    Ok(response)
+}
+
+/// The diagnosis says whether the screen is locked (`screenLocked`: null when macOS cannot be asked). Set up and
+/// locked, the next step is the person's: reads and actions are refused (`screen_locked`) until they unlock. The
+/// setup itself (`ok`) is what it is either way.
+fn with_screen_lock(response: &mut Value, locked: Option<bool>) {
+    response["result"]["screenLocked"] = json!(locked);
+    if locked == Some(true) && response["ok"] == true {
+        response["result"]["nextStep"] = json!(crate::lang::tr("已就绪，但屏幕锁着：读取和动作都会返回 screen_locked，什么都不会发出；等本人解锁再试",
+            "Ready, but the screen is locked: reads and actions return screen_locked and nothing is sent; try again once the person has unlocked it"));
+    }
 }
 
 /// macOS attributes a child process's Accessibility and Screen Recording to whoever launched it:
@@ -553,6 +566,32 @@ mod tests {
         let info = super::super::record::Relay::new(dir.clone()).handle(json!({"id":1,"method":"relayInfo","params":{}}), |_| panic!("forwarded")).unwrap();
         assert!(relay_is_current(&info), "{info}");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn doctor_says_whether_the_screen_is_locked_and_then_to_wait_for_the_person() {
+        let ready = || json!({"ok":true,"result":{"installed":true,"nextStep":"ready"}});
+        let mut locked = ready();
+        with_screen_lock(&mut locked, Some(true));
+        assert_eq!((&locked["ok"], &locked["result"]["screenLocked"]), (&json!(true), &json!(true)), "set up is set up, locked or not");
+        assert!(locked["result"]["nextStep"].as_str().unwrap().contains("screen_locked"), "{locked}");
+        for state in [Some(false), None] {
+            let mut response = ready();
+            with_screen_lock(&mut response, state);
+            assert_eq!(response["result"]["screenLocked"], json!(state));
+            assert_eq!(response["result"]["nextStep"], "ready", "unchanged while unlocked or unknown");
+        }
+        // Not set up: that next step comes first.
+        let mut missing = json!({"ok":false,"result":{"installed":true,"nextStep":"permissions"}});
+        with_screen_lock(&mut missing, Some(true));
+        assert_eq!((&missing["result"]["screenLocked"], &missing["result"]["nextStep"]), (&json!(true), &json!("permissions")));
+    }
+
+    #[test]
+    fn the_lock_check_asks_macos_without_failing() {
+        // Locked, unlocked, or no window server session to ask (CI): any answer, no crash, no prompt.
+        let first = super::super::foreground::screen_locked();
+        assert!(matches!(first, Some(_) | None));
     }
 
     fn screenshot_home(name: &str) -> PathBuf {

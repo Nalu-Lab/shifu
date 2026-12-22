@@ -715,11 +715,14 @@ impl Relay {
             "summary": summary(kind, params, &action["target"]),
             "ok": ok,
             "verification": action["verification"]["state"].as_str().map(|state| clip(state, 32)),
+            // Why the helper could not verify it (`suspected_noop`, `synthetic_input`, `value_mismatch`, …): a code,
+            // kept only while it looks like one, so nothing the helper might put there quotes text.
+            "verificationReason": action["verification"]["reason"].as_str().filter(|reason| code_like(reason, 32)),
             "point": point(&action["target"]["point"]),
             "before": before,
             "after": after,
-            // Allowlisted: the verification state and the error code only. Expected and read-back values, previews
-            // and messages can quote the text that was set or typed.
+            // Allowlisted: the verification state and reason and the error code only. Expected and read-back values,
+            // previews and messages can quote the text that was set or typed.
             "error": if ok { Value::Null } else { json!({"code":clip(response["error"]["code"].as_str().unwrap_or("unknown"), 64)}) },
         });
         scrub(&mut entry, params);
@@ -790,6 +793,12 @@ pub fn iso_time(time: SystemTime) -> String {
     let month = if mp < 10 { mp + 3 } else { mp - 9 };
     let year = yoe + era * 400 + i64::from(month <= 2);
     format!("{year:04}-{month:02}-{day:02}T{:02}:{:02}:{:02}.{:03}Z", rest / 3600, rest % 3600 / 60, rest % 60, since.subsec_millis())
+}
+
+/// A machine code of at most `max` bytes: lowercase letters, digits and `_`, starting with a letter.
+fn code_like(text: &str, max: usize) -> bool {
+    text.len() <= max && text.starts_with(|c: char| c.is_ascii_lowercase())
+        && text.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
 }
 
 fn clip(text: &str, max: usize) -> String {

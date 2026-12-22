@@ -202,7 +202,8 @@ pub const HELP: &str = "shifu computer — 操作本机窗口，不依赖 Orca
 
 先申请授权：没有本人批准的授权时，除 guide、capabilities、doctor、stop-all、resume、request、revoke 外一律拒绝（grant_required），
 连应用列表也看不到；授权只覆盖申请的应用，--foreground 才能占用前台。停止（Stop）会收回所有授权，恢复后要重新申请。
-所有操作返回 JSON；截图保存为本地文件。先读窗口再使用返回的控件索引。
+所有操作返回 JSON；截图保存为本地文件。先读窗口再使用返回的控件索引。子命令后加 --help 只看它的用法。
+屏幕锁着时，除 capabilities 和 stop 外一律返回 screen_locked，什么都不读、不发；等本人解锁。
 --snapshot-id 把控件索引绑定到读出它的那次快照（result.snapshot.id）；辅助程序手里的已不是那次快照时拒绝（observe_first）。
 --text-stdin / --value-stdin 从标准输入读文字。--session 指定独立操作上下文。
 --full-tree 要求动作返回完整控件树；默认可返回基于上次完整快照的变化。
@@ -261,7 +262,8 @@ pub const HELP_EN: &str = "shifu computer — operate windows on this Mac, witho
 Ask first: without a grant the person approved, everything but guide, capabilities, doctor, stop-all, resume, request and revoke
 is refused (grant_required), the app list included; a grant covers only the apps asked for, and the foreground only with --foreground.
 Stop takes every grant back; after Resume, ask again.
-Every action returns JSON; screenshots are saved as local files. Read the window first, then use the element indexes it returns.
+Every action returns JSON; screenshots are saved as local files. Read the window first, then use the element indexes it returns. Add --help to a subcommand for its usage alone.
+While the screen is locked, everything but capabilities and stop returns screen_locked, and nothing is read or sent; wait for the person to unlock it.
 --snapshot-id binds element indexes to the snapshot they were read from (result.snapshot.id); the helper refuses (observe_first) once it no longer holds that snapshot.
 --text-stdin / --value-stdin read the text from standard input. --session picks a separate operation context.
 --full-tree makes an action return the full element tree; by default it may return the changes since the last full snapshot.
@@ -285,9 +287,63 @@ Requests that change the screen, and every refusal, are recorded in ~/.shifu/com
 Password managers, system security and consent prompts, System Settings, Shifu's own windows and any password field take no agent input.
 On first use run permissions, and the person grants Shifu Computer Use access in System Settings.";
 
+/// What `shifu computer <subcommand> … --help` prints: `None` unless `--help` or `-h` stands as an option of its own
+/// (not as the value of the option before it, such as `--text -h`). Then the lines of the help that describe the
+/// subcommand, or the whole help when it has none there.
+fn help_for(args: &[String]) -> Option<String> {
+    let (command, rest) = args.split_first()?;
+    let mut words = rest.iter();
+    let mut asked = false;
+    while let Some(word) = words.next() {
+        if matches!(word.as_str(), "--help" | "-h") { asked = true; break; }
+        if takes_value(command, word) { words.next(); }
+    }
+    if !asked { return None; }
+    let help = crate::lang::tr(HELP, HELP_EN);
+    // An entry is a line indented by two spaces that starts with the subcommand's names (`type-text / paste-text`);
+    // the lines indented further under it continue it.
+    let mut lines = Vec::new();
+    let mut taking = false;
+    for line in help.lines() {
+        if let Some(entry) = line.strip_prefix("  ").filter(|entry| !entry.starts_with(' ')) {
+            taking = entry_names(entry).contains(&command.as_str());
+        } else if !line.starts_with("    ") {
+            taking = false;
+        }
+        if taking { lines.push(line); }
+    }
+    if lines.is_empty() { return Some(help.to_string()); }
+    Some(format!("shifu computer {command}\n{}\n\n{}", lines.join("\n"),
+        crate::lang::tr("所有命令都可用的选项，以及要先申请的授权：shifu computer --help", "Options for every command, and the grant to ask for first: shifu computer --help")))
+}
+
+/// The subcommands a help entry names: its first word, and each word after a ` / `.
+fn entry_names(entry: &str) -> Vec<&str> {
+    let mut words = entry.split_whitespace();
+    let mut names: Vec<&str> = words.next().into_iter().collect();
+    while words.next() == Some("/") { names.extend(words.next()); }
+    names
+}
+
+/// Whether `flag` takes the next word as its value in `command`, as the subcommand's own parser reads it.
+fn takes_value(command: &str, flag: &str) -> bool {
+    match command {
+        "request" => matches!(flag, "--app" | "--for" | "--reason" | "--session"),
+        "revoke" => matches!(flag, "--conversation" | "--session"),
+        _ if method_of(command).is_some() => option(command, flag).is_some_and(|(_, kind)| !matches!(kind, "bool" | "stdin")),
+        // `doctor`, `install`, `permissions` and the rest take no option with a value.
+        _ => false,
+    }
+}
+
 pub fn run(args: &[String]) -> Result<(), String> {
     if args.is_empty() || matches!(args[0].as_str(), "help" | "--help" | "-h") {
         println!("{}", crate::lang::tr(HELP, HELP_EN));
+        return Ok(());
+    }
+    // Before anything else: no grant, relay, helper or record is needed to read a subcommand's usage.
+    if let Some(usage) = help_for(args) {
+        println!("{usage}");
         return Ok(());
     }
     if args[0] == "guide" { return guide::run(&args[1..]); }
@@ -356,11 +412,12 @@ pub fn run(args: &[String]) -> Result<(), String> {
             println!("{}", serde_json::to_string_pretty(&refusal).map_err(|e| e.to_string())?);
             return Err(crate::lang::tr("操作未完成，原因见上方 error", "The action did not complete; see error above").into());
         }
-        // A stopped guarded request is refused in this process: no relay is probed or replaced first.
-        if !stopped_refusal {
+        let gate = foreground::Gate::from_environment(runtime::home()?)?;
+        // A stopped guarded request, and any request but `capabilities` and `stop` on a locked screen, is refused in
+        // this process: no relay is probed or replaced first.
+        if !stopped_refusal && !refused_while_locked(&r, &gate) {
             runtime::ensure_current_relay()?;
         }
-        let gate = foreground::Gate::from_environment(runtime::home()?)?;
         let mut response = dispatch(r, &gate, &fixed, stopped_at_start, runtime::call_unless)?;
         hand_over(&mut response, runtime::persist_screenshot, &mut std::io::stdout().lock(), runtime::acknowledge)
             .map_err(|e| crate::trf!("无法输出结果：{e}", "Cannot write the result: {e}"))?;
@@ -512,6 +569,16 @@ fn dispatch(request: Value, gate: &foreground::Gate, fixed: &std::path::Path, st
     if stopped_at_start && guarded {
         return Ok(record::Relay::new(fixed.to_path_buf()).refuse(request, "computer_stopped"));
     }
+    // What a refusal for a locked screen is recorded for: what changes the screen or takes the foreground, and a look
+    // at the menu bar, as when they run.
+    let audited = guarded || grants::wants_menubar(request["method"].as_str().unwrap_or(""), &request["params"]);
+    // A locked screen: nothing on it can be read or acted on, so nothing is sent (the lock screen could even take the
+    // keys). Only `capabilities` and `stop`, which do not touch the screen, go on.
+    if refused_while_locked(&request, gate) {
+        let refusal = foreground::screen_locked_refusal();
+        return Ok(if audited { record::Relay::new(fixed.to_path_buf()).refuse_with(request, refusal) } else { refusal });
+    }
+    let lock_checked = locks_matter(&request);
     let record_request = request.clone();
     let method = request["method"].as_str().unwrap_or("").to_string();
     let generation = request["stopGeneration"].as_u64();
@@ -532,7 +599,13 @@ fn dispatch(request: Value, gate: &foreground::Gate, fixed: &std::path::Path, st
                 Err(e) => return Ok(record::stopped_refusal(Some(e))),
             }
         }
-        let mut response = call(r, before_write);
+        // An action itself is checked again just before it is written (never what is read back after it): the screen
+        // may have locked during an idle or typing wait.
+        let mut response = if lock_checked && !prepares && r["method"] == method.as_str() && record::kind(&method).is_some() {
+            call(r, &|| before_write().or_else(|| ((gate.screen_locked)() == Some(true)).then(foreground::screen_locked_refusal)))
+        } else {
+            call(r, before_write)
+        };
         if prepares && let Ok(reply) = &mut response {
             let echoed = reply.as_object_mut().and_then(|o| o.remove("preparing")).is_some_and(|v| v == true);
             if !echoed && !question && reply["ok"] == false && reply["result"]["notSent"] != true { sent = true; }
@@ -547,6 +620,8 @@ fn dispatch(request: Value, gate: &foreground::Gate, fixed: &std::path::Path, st
         // The typing question's answer that ended the wait (a Stop, a protected app), or a Stop met by a read marked
         // `preparing`: the action was never sent, and is recorded here as itself.
         Some(code) if guarded && !written && foreground::ENDS_TYPING_WAIT.contains(&code) => Some(code),
+        // The screen locked during a wait: the request was not written.
+        Some(code @ "screen_locked") if audited && !written => Some(code),
         // A helper without a capability the request needs: refused before the request is sent, and recorded here.
         Some(code @ ("feature_unsupported" | "background_only_unsupported")) if !sent && method != "handshake" => Some(code),
         // A Stop or a protection met by a read that prepared the request: recorded here as the request, which a
@@ -558,6 +633,15 @@ fn dispatch(request: Value, gate: &foreground::Gate, fixed: &std::path::Path, st
     if let Some(code) = local { record::Relay::new(fixed.to_path_buf()).refuse(record_request, code); }
     Ok(response)
 }
+
+/// Whether the screen being locked refuses this request: every one but `capabilities` and `stop`, which do not touch
+/// the screen.
+#[cfg(target_os = "macos")]
+fn locks_matter(request: &Value) -> bool { !matches!(request["method"].as_str(), Some("handshake" | "stop")) }
+
+/// Whether this request is refused now because the screen is locked (`foreground::screen_locked_refusal`).
+#[cfg(target_os = "macos")]
+fn refused_while_locked(request: &Value, gate: &foreground::Gate) -> bool { locks_matter(request) && (gate.screen_locked)() == Some(true) }
 
 /// A `permissions` that started while stopped is refused at once, even if the person resumed since: Resume keeps
 /// the generation, so the later checks alone would let it through. Otherwise as `permissions_allowed`.
@@ -584,58 +668,13 @@ fn permissions_allowed(fixed: &std::path::Path, attempt: Value) -> Result<(), St
 
 pub fn request(args: &[String], namespace: &str) -> Result<Value, String> {
     let command = args.first().ok_or(crate::lang::tr("缺少 computer 子命令", "Missing computer subcommand"))?.as_str();
-    let method = match command {
-        "capabilities" => "handshake", "list-apps" => "listApps", "list-windows" => "listWindows",
-        "get-app-state" => "getAppState", "click" => "click", "set-value" => "setValue",
-        "type-text" => "typeText", "paste-text" => "pasteText", "press-key" => "pressKey",
-        "hotkey" => "hotkey", "scroll" => "scroll", "drag" => "drag",
-        "perform-secondary-action" => "performSecondaryAction", "stop" => "stop",
-        "get-desktop-state" => "getDesktopState", "zoom" => "zoom",
-        _ => return Err(crate::trf!("不认识的 computer 子命令 {command}", "Unknown computer subcommand {command}")),
-    };
+    let method = method_of(command).ok_or_else(|| crate::trf!("不认识的 computer 子命令 {command}", "Unknown computer subcommand {command}"))?;
     let mut params = json!({"session": namespace});
     let mut seen = HashSet::new();
     let mut words = args[1..].iter();
     while let Some(flag) = words.next() {
-        let (key, kind) = match flag.as_str() {
-            "--json" => continue,
-            "--app" => ("app", "text"), "--session" => ("session", "text"),
-            "--window-id" => ("windowId", "integer"), "--window-index" => ("windowIndex", "integer"),
-            "--element-index" => ("elementIndex", "integer"),
-            "--from-element-index" => ("fromElementIndex", "integer"), "--to-element-index" => ("toElementIndex", "integer"),
-            // A zoom region may start left of or above the window; the helper clips it.
-            "--x" if command == "zoom" => ("x", "signed"), "--y" if command == "zoom" => ("y", "signed"),
-            "--x" => ("x", "number"), "--y" => ("y", "number"),
-            "--width" => ("width", "number"), "--height" => ("height", "number"),
-            "--display" => ("display", "integer"), "--capture-id" => ("captureId", "text"),
-            "--menubar" if command == "zoom" => ("menubar", "bool"),
-            "--element-frames" => ("elementFrames", "bool"),
-            "--from-x" => ("fromX", "number"), "--from-y" => ("fromY", "number"),
-            "--to-x" => ("toX", "number"), "--to-y" => ("toY", "number"),
-            "--direction" => ("direction", "text"), "--pages" => ("pages", "number"),
-            "--text" => ("text", "text"), "--value" => ("value", "text"), "--key" => ("key", "text"),
-            "--action" => ("action", "text"), "--mouse-button" => ("mouseButton", "text"),
-            "--modifiers" => ("modifiers", "text"), "--click-count" => ("clickCount", "integer"),
-            "--no-screenshot" => ("noScreenshot", "bool"), "--restore-window" => ("restoreWindow", "bool"),
-            "--keep-foreground" => ("keepForeground", "bool"),
-            "--screenshot-format" => ("screenshotFormat", "text"),
-            "--screenshot-scale" => ("screenshotScale", "number"),
-            "--screenshot-max-edge" => ("screenshotMaxEdge", "integer"),
-            "--full-tree" => ("fullTree", "bool"),
-            "--background-only" => ("backgroundOnly", "bool"),
-            "--match" => ("match", "text"), "--limit" => ("limit", "integer"),
-            "--role" => ("role", "text"), "--within" => ("within", "integer"), "--ancestors" => ("ancestors", "bool"),
-            "--wait-for" => ("waitFor", "text"), "--timeout-ms" => ("timeoutMs", "integer"),
-            "--idle-wait-ms" => ("idleWaitMs", "integer"),
-            "--wait-for-gone" => ("waitForGone", "text"),
-            "--wait-for-enabled" => ("waitForEnabled", "text"),
-            "--wait-for-window" => ("waitForWindow", "text"),
-            "--expect-path" => ("expectPath", "text"), "--expect-missing-path" => ("expectMissingPath", "text"),
-            "--foreground-fallback" => ("foregroundFallback", "bool"),
-            "--snapshot-id" => ("snapshotId", "text"),
-            "--text-stdin" => ("text", "stdin"), "--value-stdin" => ("value", "stdin"),
-            _ => return Err(crate::trf!("不认识的选项 {flag}", "Unknown option {flag}")),
-        };
+        if flag == "--json" { continue; }
+        let Some((key, kind)) = option(command, flag) else { return Err(crate::trf!("不认识的选项 {flag}", "Unknown option {flag}")) };
         if !seen.insert(key) { return Err(crate::trf!("选项重复：{flag}", "Repeated option: {flag}")); }
         let value = match kind {
             "bool" => json!(true),
@@ -674,6 +713,62 @@ pub fn request(args: &[String], namespace: &str) -> Result<Value, String> {
     }
     observation::validate(method, &params)?;
     Ok(json!({"id": 1, "method": method, "params": params}))
+}
+
+/// The helper method of a request subcommand (`request` reads its options); `None` for the other subcommands.
+fn method_of(command: &str) -> Option<&'static str> {
+    Some(match command {
+        "capabilities" => "handshake", "list-apps" => "listApps", "list-windows" => "listWindows",
+        "get-app-state" => "getAppState", "click" => "click", "set-value" => "setValue",
+        "type-text" => "typeText", "paste-text" => "pasteText", "press-key" => "pressKey",
+        "hotkey" => "hotkey", "scroll" => "scroll", "drag" => "drag",
+        "perform-secondary-action" => "performSecondaryAction", "stop" => "stop",
+        "get-desktop-state" => "getDesktopState", "zoom" => "zoom",
+        _ => return None,
+    })
+}
+
+/// An option of the request subcommands: the parameter it sets and how its value is read (`bool` and `stdin` take
+/// no word after them). `None` for an option they do not have.
+fn option(command: &str, flag: &str) -> Option<(&'static str, &'static str)> {
+    Some(match flag {
+        "--app" => ("app", "text"), "--session" => ("session", "text"),
+        "--window-id" => ("windowId", "integer"), "--window-index" => ("windowIndex", "integer"),
+        "--element-index" => ("elementIndex", "integer"),
+        "--from-element-index" => ("fromElementIndex", "integer"), "--to-element-index" => ("toElementIndex", "integer"),
+        // A zoom region may start left of or above the window; the helper clips it.
+        "--x" if command == "zoom" => ("x", "signed"), "--y" if command == "zoom" => ("y", "signed"),
+        "--x" => ("x", "number"), "--y" => ("y", "number"),
+        "--width" => ("width", "number"), "--height" => ("height", "number"),
+        "--display" => ("display", "integer"), "--capture-id" => ("captureId", "text"),
+        "--menubar" if command == "zoom" => ("menubar", "bool"),
+        "--element-frames" => ("elementFrames", "bool"),
+        "--from-x" => ("fromX", "number"), "--from-y" => ("fromY", "number"),
+        "--to-x" => ("toX", "number"), "--to-y" => ("toY", "number"),
+        "--direction" => ("direction", "text"), "--pages" => ("pages", "number"),
+        "--text" => ("text", "text"), "--value" => ("value", "text"), "--key" => ("key", "text"),
+        "--action" => ("action", "text"), "--mouse-button" => ("mouseButton", "text"),
+        "--modifiers" => ("modifiers", "text"), "--click-count" => ("clickCount", "integer"),
+        "--no-screenshot" => ("noScreenshot", "bool"), "--restore-window" => ("restoreWindow", "bool"),
+        "--keep-foreground" => ("keepForeground", "bool"),
+        "--screenshot-format" => ("screenshotFormat", "text"),
+        "--screenshot-scale" => ("screenshotScale", "number"),
+        "--screenshot-max-edge" => ("screenshotMaxEdge", "integer"),
+        "--full-tree" => ("fullTree", "bool"),
+        "--background-only" => ("backgroundOnly", "bool"),
+        "--match" => ("match", "text"), "--limit" => ("limit", "integer"),
+        "--role" => ("role", "text"), "--within" => ("within", "integer"), "--ancestors" => ("ancestors", "bool"),
+        "--wait-for" => ("waitFor", "text"), "--timeout-ms" => ("timeoutMs", "integer"),
+        "--idle-wait-ms" => ("idleWaitMs", "integer"),
+        "--wait-for-gone" => ("waitForGone", "text"),
+        "--wait-for-enabled" => ("waitForEnabled", "text"),
+        "--wait-for-window" => ("waitForWindow", "text"),
+        "--expect-path" => ("expectPath", "text"), "--expect-missing-path" => ("expectMissingPath", "text"),
+        "--foreground-fallback" => ("foregroundFallback", "bool"),
+        "--snapshot-id" => ("snapshotId", "text"),
+        "--text-stdin" => ("text", "stdin"), "--value-stdin" => ("value", "stdin"),
+        _ => return None,
+    })
 }
 
 #[cfg(test)]
@@ -738,6 +833,7 @@ mod tests {
         let seen = waited.clone();
         let gate = foreground::Gate {
             mode: foreground::Mode::WhenIdle, idle_seconds: 10.0, sleep: Box::new(|_| {}), clock: None, stop: Box::new(|| false), typing_wait: false,
+            screen_locked: Box::new(|| None),
             person_idle: Box::new(move || {
                 // Were the request to wait, the person resumes meanwhile.
                 seen.set(true);
@@ -1031,7 +1127,7 @@ mod tests {
         let control = crate::test_common::test_dir::root().join(format!("shifu-gate-record-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&control);
         let gate = foreground::Gate { mode: foreground::Mode::Never, idle_seconds: 10.0, sleep: Box::new(|_| {}), clock: None, stop: Box::new(|| false), typing_wait: false,
-            person_idle: Box::new(|| Some(0.0)) };
+            person_idle: Box::new(|| Some(0.0)), screen_locked: Box::new(|| None) };
         let r = request(&args(&["paste-text", "--app", "x", "--text", "hello"]), "a").unwrap();
         let mut relay = record::Relay::new(control.clone());
         let response = dispatch(r, &gate, &control, false, |r, _| relay.handle(r, |_| panic!("dispatched"))).unwrap();
@@ -1439,5 +1535,147 @@ mod tests {
         }
         let r = request(&args(&["set-value", "--app", "test", "--element-index", "7", "--value", "hello", "--background-only"]), "a").unwrap();
         assert_eq!(r["params"]["backgroundOnly"], true);
+    }
+
+    #[test]
+    fn help_on_a_subcommand_prints_its_usage_and_not_as_an_options_value() {
+        let help = |words: &[&str]| help_for(&args(words));
+        // Every subcommand answers, whichever language the help is in.
+        for command in ["doctor", "guide", "mcp", "install", "capabilities", "list-apps", "permissions", "stop", "stop-all", "resume",
+            "request", "revoke", "list-windows", "get-app-state", "get-desktop-state", "zoom", "click", "set-value", "type-text",
+            "paste-text", "press-key", "hotkey", "scroll", "drag", "perform-secondary-action", "_serve"] {
+            for flag in ["--help", "-h"] {
+                let usage = help(&[command, flag]).unwrap_or_else(|| panic!("{command} {flag}"));
+                assert!(usage.contains(command) || usage == crate::lang::tr(HELP, HELP_EN), "{command}: {usage}");
+            }
+        }
+        // Its own lines, continuation lines included, and no other subcommand's.
+        let click = help(&["click", "--help"]).unwrap();
+        assert!(click.contains("--element-index N") && click.contains("--capture-id"), "{click}");
+        assert!(!click.contains("drag") && !click.contains("scroll"), "{click}");
+        let read = help(&["get-app-state", "-h"]).unwrap();
+        assert!(read.contains("--wait-for-window") && read.contains("--foreground-fallback") && !read.contains("list-windows"), "{read}");
+        assert_eq!(help(&["paste-text", "--help"]), help(&["type-text", "--help"]).map(|u| u.replacen("type-text\n", "paste-text\n", 1)));
+        let stop = help(&["stop", "--help"]).unwrap();
+        assert!(stop.contains("capabilities / list-apps / permissions / stop") && !stop.contains("stop-all"), "{stop}");
+        assert_eq!(help(&["zoom", "--help"]).unwrap().matches("\n  zoom ").count(), 3);
+        // Anywhere among the options, but never as an option's value: that is text to type, set or match.
+        assert!(help(&["click", "--app", "com.apple.TextEdit", "--element-index", "3", "--help"]).is_some());
+        assert!(help(&["get-app-state", "--no-screenshot", "-h"]).is_some());
+        for words in [&["type-text", "--app", "x", "--text", "--help"][..], &["set-value", "--app", "x", "--element-index", "1", "--value", "-h"],
+            &["get-app-state", "--app", "x", "--match", "-h"], &["request", "--app", "x", "--reason", "--help"],
+            &["revoke", "--conversation", "-h"], &["click", "--app", "x"], &["doctor"]] {
+            assert_eq!(help(words), None, "{words:?}");
+        }
+        // A command whose parser has no such option: the word after it is no value, and help is still help.
+        for words in [&["install", "--app", "--help"][..], &["permissions", "--text", "-h"], &["doctor", "--json", "--help"]] {
+            assert!(help(words).is_some_and(|usage| usage.contains(&format!("  {} ", words[0])) || usage.contains("capabilities / list-apps / permissions")), "{words:?}");
+        }
+        // The text is still the option's value.
+        assert_eq!(request(&args(&["type-text", "--app", "x", "--text", "--help"]), "a").unwrap()["params"]["text"], "--help");
+    }
+
+    #[test]
+    fn help_on_a_subcommand_needs_no_grant_and_starts_nothing() {
+        // Without the check these are refused: an unknown option, and arguments `mcp` does not take.
+        for words in [&["click", "--app", "com.apple.TextEdit", "--help"][..], &["mcp", "-h"], &["list-windows", "--help"]] {
+            assert_eq!(run(&args(words)), Ok(()), "{words:?}");
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_locked_screen_refuses_reads_and_actions_before_anything_is_sent() {
+        let control = crate::test_common::test_dir::TestDir::new("shifu-screen-locked");
+        let locked = foreground::Gate { screen_locked: Box::new(|| Some(true)), ..foreground::test_gate(foreground::Mode::WhenIdle, vec![f64::MAX]) };
+        let mut relay = record::Relay::new(control.to_path_buf());
+        let send = |words: &[&str], gate: &foreground::Gate, relay: &mut record::Relay, sent: &mut Vec<String>| {
+            let mut r = request(&args(words), "a").unwrap();
+            r["stopGeneration"] = json!(0);
+            dispatch(r, gate, &control, false, |r, _| { sent.push(r["method"].as_str().unwrap().to_string()); relay.handle(r, |r| Ok(json!({"id":r["id"],"ok":true,"result":{}}))) }).unwrap()
+        };
+        let mut sent = Vec::new();
+        for words in [&["get-app-state", "--app", "x"][..], &["list-windows", "--app", "x"], &["list-apps"], &["get-desktop-state"],
+            &["zoom", "--menubar"], &["click", "--app", "x", "--element-index", "1"], &["type-text", "--app", "x", "--text", "secret words"],
+            &["get-app-state", "--app", "x", "--foreground-fallback", "--wait-for", "Ready"]] {
+            let response = send(words, &locked, &mut relay, &mut sent);
+            assert_eq!(response["error"]["code"], "screen_locked", "{words:?}: {response}");
+            assert_eq!((response["result"]["notSent"].as_bool(), response["result"]["recovery"]["nextStep"].as_str()), (Some(true), Some("wait")));
+        }
+        assert!(sent.is_empty(), "nothing reached the relay: {sent:?}");
+        // The look at the menu bar, the two actions and the foreground read are recorded once each; plain reads are not,
+        // as when unlocked.
+        let rows = typing_record_rows(&control);
+        let kinds: Vec<&str> = rows.iter().map(|r| r["kind"].as_str().unwrap()).collect();
+        assert_eq!(kinds, ["zoom", "click", "type-text", "get-app-state"], "{rows:?}");
+        assert_eq!(rows[0]["app"], "Menu bar");
+        assert!(rows.iter().all(|r| r["error"] == json!({"code":"screen_locked"}) && r["before"].is_null()));
+        assert!(!serde_json::to_string(&rows).unwrap().contains("secret words"));
+        // `capabilities` and `stop` touch no screen and still go.
+        for words in [&["capabilities"][..], &["stop"]] {
+            assert_eq!(send(words, &locked, &mut relay, &mut sent)["ok"], true, "{words:?}");
+        }
+        assert_eq!(sent, ["handshake", "stop"]);
+        // Unlocked, or when macOS cannot be asked, a read goes as before.
+        for state in [Some(false), None] {
+            let gate = foreground::Gate { screen_locked: Box::new(move || state), ..foreground::test_gate(foreground::Mode::WhenIdle, vec![f64::MAX]) };
+            sent.clear();
+            assert_eq!(send(&["get-app-state", "--app", "x", "--no-screenshot"], &gate, &mut relay, &mut sent)["ok"], true);
+            assert_eq!(sent, ["getAppState"], "{state:?}");
+        }
+        // Stopped wins: the person's Stop is the reason given, not the lock.
+        let mut r = request(&args(&["click", "--app", "x", "--element-index", "1"]), "a").unwrap();
+        r["stopGeneration"] = json!(0);
+        assert_eq!(dispatch(r, &locked, &control, true, |_, _| panic!("sent")).unwrap()["error"]["code"], "computer_stopped");
+    }
+
+    /// The screen locks while an action waits for the person to stop typing: the action is refused just before it is
+    /// written, and recorded once. What is read back after an action that was sent is never refused this way.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_screen_that_locks_during_a_wait_stops_the_action_before_it_is_written() {
+        use std::{cell::Cell, rc::Rc};
+        let control = crate::test_common::test_dir::TestDir::new("shifu-locks-during-wait");
+        let locked = Rc::new(Cell::new(false));
+        let probe = locked.clone();
+        let gate = foreground::Gate { typing_wait: true, screen_locked: Box::new(move || Some(probe.get())),
+            ..foreground::test_gate(foreground::Mode::WhenIdle, vec![f64::MAX]) };
+        let mut relay = record::Relay::new(control.to_path_buf());
+        let mut written = Vec::new();
+        let mut r = request(&args(&["click", "--app", "x", "--element-index", "1", "--wait-for", "Done", "--timeout-ms", "50"]), "a").unwrap();
+        r["stopGeneration"] = json!(0);
+        let response = dispatch(r, &gate, &control, false, |r, before_write| {
+            // A relay connection, as `runtime::call_unless` makes it: the check runs just before the write.
+            if let Some(refusal) = before_write() { return Ok(refusal); }
+            let method = r["method"].as_str().unwrap().to_string();
+            written.push(method.clone());
+            relay.handle(r, |_| Ok(match method.as_str() {
+                // The person stops typing, and the Mac locks before the click goes.
+                "typingState" => { locked.set(true); json!({"ok":true,"result":{"pid":45,"typing":false}}) }
+                other => panic!("{other} was written on a locked screen"),
+            }))
+        }).unwrap();
+        assert_eq!(response["error"]["code"], "screen_locked", "{response}");
+        assert_eq!((response["result"]["notSent"].as_bool(), response["result"]["recovery"]["nextStep"].as_str()), (Some(true), Some("wait")), "{response}");
+        assert_eq!(written, ["typingState"]);
+        let rows = typing_record_rows(&control);
+        assert_eq!(rows.len(), 1, "{rows:?}");
+        assert_eq!((&rows[0]["kind"], &rows[0]["error"]), (&json!("click"), &json!({"code":"screen_locked"})));
+
+        // The click went out before the lock: its read-back is not turned into a refusal that says nothing was sent.
+        locked.set(false);
+        let mut r = request(&args(&["click", "--app", "x", "--element-index", "1", "--wait-for", "Done", "--timeout-ms", "50"]), "a").unwrap();
+        r["stopGeneration"] = json!(0);
+        let response = dispatch(r, &gate, &control, false, |r, before_write| {
+            if let Some(refusal) = before_write() { return Ok(refusal); }
+            Ok(match r["method"].as_str().unwrap() {
+                "typingState" => json!({"ok":true,"result":{"pid":45,"typing":false}}),
+                "click" => { locked.set(true); json!({"ok":true,"result":{"action":{"targetWindowId":7,"verification":{"state":"unverified","reason":"suspected_noop"}},
+                    "snapshot":{"window":{"id":7},"treeText":"1 button Busy"}}}) }
+                _ => json!({"ok":true,"result":{"snapshot":{"window":{"id":7},"treeText":"1 button Busy"}}}),
+            })
+        }).unwrap();
+        assert_ne!(response["result"]["notSent"], true, "{response}");
+        assert_eq!(response["result"]["action"]["targetWindowId"], 7, "the receipt stays: {response}");
     }
 }
