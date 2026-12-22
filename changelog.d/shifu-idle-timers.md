@@ -1,2 +1,0 @@
-- 窗口开着时 Shifu 更省 CPU：窗口不在全屏时，不再每秒七次去看它是不是全屏，而是窗口大小一变就看，另外每 2 秒补看一次；全屏时照旧。只需要更新 App。
-- Shifu uses less CPU while its window is shown. Outside full screen the window is no longer checked seven times a second for full screen: it is checked when the window changes size, and every 2 seconds besides; in full screen as before. Needs only the app updated.
