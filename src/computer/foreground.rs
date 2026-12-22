@@ -289,11 +289,16 @@ pub fn screen_locked() -> Option<bool> {
 #[cfg(not(target_os = "macos"))]
 pub fn screen_locked() -> Option<bool> { None }
 
+/// What to do about `screen_locked`: wait for the person.
+pub fn screen_locked_message() -> &'static str {
+    crate::lang::tr("这台 Mac 的屏幕已锁定，什么都没有读取或发出。等本人解锁后再试；不要反复重试，也不要尝试解锁",
+        "This Mac's screen is locked, so nothing was read or sent. Try again once the person has unlocked it; do not retry over and over or try to unlock it")
+}
+
 /// What a read or an action gets while the screen is locked: nothing was read or sent, and the next step is the
 /// person's (unlocking), so the agent waits instead of reading "window not found" into it.
 pub fn screen_locked_refusal() -> Value {
-    let message = crate::lang::tr("这台 Mac 的屏幕已锁定，什么都没有读取或发出。等本人解锁后再试；不要反复重试，也不要尝试解锁",
-        "This Mac's screen is locked, so nothing was read or sent. Try again once the person has unlocked it; do not retry over and over or try to unlock it");
+    let message = screen_locked_message();
     json!({"ok":false,"error":{"code":"screen_locked","message":message},
         "result":{"notSent":true,"recovery":{"automaticRetry":false,"actionReported":false,"nextStep":"wait","message":message}}})
 }

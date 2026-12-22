@@ -582,9 +582,9 @@ fn dispatch(request: Value, gate: &foreground::Gate, fixed: &std::path::Path, st
                 Err(e) => return Ok(record::stopped_refusal(Some(e))),
             }
         }
-        // The request itself (a read's polls too, never an action's read-back) is checked again just before it is
-        // written: the screen may have locked during an idle or typing wait.
-        let mut response = if lock_checked && !prepares && r["method"] == method.as_str() {
+        // An action itself is checked again just before it is written (never what is read back after it): the screen
+        // may have locked during an idle or typing wait.
+        let mut response = if lock_checked && !prepares && r["method"] == method.as_str() && record::kind(&method).is_some() {
             call(r, &|| before_write().or_else(|| ((gate.screen_locked)() == Some(true)).then(foreground::screen_locked_refusal)))
         } else {
             call(r, before_write)
@@ -1639,6 +1639,7 @@ mod tests {
             }))
         }).unwrap();
         assert_eq!(response["error"]["code"], "screen_locked", "{response}");
+        assert_eq!((response["result"]["notSent"].as_bool(), response["result"]["recovery"]["nextStep"].as_str()), (Some(true), Some("wait")), "{response}");
         assert_eq!(written, ["typingState"]);
         let rows = typing_record_rows(&control);
         assert_eq!(rows.len(), 1, "{rows:?}");
