@@ -815,10 +815,28 @@ pub struct Proc {
 /// doing work, an interpreter or a plugin's server included, however it was started (review of #362, 2026-12-06).
 pub const SAFE_TO_STOP: &[&str] = &["/usr/bin/caffeinate"];
 
+/// Codex as the ChatGPT app installs it, below the app's `Contents/Resources`.
+const CODEX_IN_APP: &str = "/codex-cli/CodexCLI.app/Contents/MacOS/codex";
+
+/// The helpers Codex starts for itself from that same folder (#512): `codex-code-mode-host`, which runs its code mode,
+/// and `node_repl`, the server of its browser tool, which runs JavaScript in a Node process of its own (a stray like any
+/// other). Each is a server Codex talks to over its input and output, so it ends with Codex.
+const CODEX_HELPERS: &[&str] = &["/codex-cli/bin/codex-code-mode-host", "/cua_node/bin/node_repl"];
+
+/// The files an agent that runs the file `agent` starts as its own helpers: Codex's, each in the same app as the Codex
+/// it runs from; nothing for any other agent or install. A bare `node` is not one: Codex runs a plugin's server with
+/// the Node any job the agent starts would run, and neither the file nor the parent tells the two apart.
+pub fn own_helpers(agent: &str) -> Vec<String> {
+    let Some(resources) = agent.strip_suffix(CODEX_IN_APP).filter(|r| r.ends_with(".app/Contents/Resources")) else { return Vec::new() };
+    CODEX_HELPERS.iter().map(|helper| format!("{resources}{helper}")).collect()
+}
+
 /// The processes a sleep's signal to the agent `pid` could end that are not known to be safe to stop (#361):
 /// everything below the agent, at any depth, and everything in its process group, each judged by the file it runs
-/// (`SAFE_TO_STOP`), never by its parent or when it started. A process that has ended and waits to be reaped does
-/// nothing. A list without the agent vouches for nothing.
+/// (`SAFE_TO_STOP`), never by when it started. The one exception is by parent as well: a direct child of the agent
+/// that runs one of the agent's own helpers (`own_helpers`, from the file the agent runs); what such a helper starts
+/// is judged like the rest. A process that has ended and waits to be reaped does nothing. A list without the agent
+/// vouches for nothing.
 pub fn strays(procs: &[Proc], pid: i32) -> Vec<i32> {
     let Some(agent) = procs.iter().find(|p| p.pid == pid) else { return vec![pid] };
     let mut reach = vec![pid];
@@ -831,7 +849,8 @@ pub fn strays(procs: &[Proc], pid: i32) -> Vec<i32> {
     if agent.pgid == pid {
         reach.extend(procs.iter().filter(|p| p.pgid == pid && !reach.contains(&p.pid)).map(|p| p.pid).collect::<Vec<_>>());
     }
-    let safe = |p: &Proc| p.exe.as_deref().is_some_and(|exe| SAFE_TO_STOP.contains(&exe));
+    let helpers = agent.exe.as_deref().map(own_helpers).unwrap_or_default();
+    let safe = |p: &Proc| p.exe.as_deref().is_some_and(|exe| SAFE_TO_STOP.contains(&exe) || (p.ppid == pid && helpers.iter().any(|h| h == exe)));
     procs.iter().filter(|p| p.pid != pid && reach.contains(&p.pid) && !p.zombie && !safe(p)).map(|p| p.pid).collect()
 }
 
@@ -864,9 +883,11 @@ fn stray_work(pid: i32) -> Option<bool> {
     if !procs.iter().any(|p| p.pid == pid) {
         return None;
     }
-    // Only what is reached is looked up; a pid gone by now reads as unknown, which keeps it awake.
+    // Only what is reached is looked up, and the agent itself, whose file names its own helpers; a pid gone by now
+    // reads as unknown, which keeps it awake.
     let reached: Vec<Proc> = strays(&procs, pid).iter().filter_map(|s| procs.iter().find(|p| p.pid == *s)).map(|p| Proc { exe: executable(p.pid), ..p.clone() }).collect();
-    let mut known: Vec<Proc> = procs.iter().filter(|p| !reached.iter().any(|r| r.pid == p.pid)).cloned().collect();
+    let mut known: Vec<Proc> = procs.iter().filter(|p| !reached.iter().any(|r| r.pid == p.pid))
+        .map(|p| if p.pid == pid { Proc { exe: executable(pid), ..p.clone() } } else { p.clone() }).collect();
     known.extend(reached);
     Some(!strays(&known, pid).is_empty())
 }

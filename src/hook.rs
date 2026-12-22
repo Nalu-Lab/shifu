@@ -310,8 +310,13 @@ pub fn apply_event(agent: &Agent, event: &str, input: &HookInput, now: u64) -> A
     } else {
         agent.waiting_for.clone()
     };
+    // Claude compacts a conversation left idle by itself, about an hour after its last turn, and reports it as a start
+    // from a compaction of the same session (#512): the turn that finished is still finished, and stays so.
+    let compacted = event == "SessionStart" && input.source.as_deref() == Some("compact") && !input.from_sub_agent
+        && input.session_id.is_some() && input.session_id == agent.session_id;
     // A finished turn of the conversation itself; any other event, a sub-agent's Stop included, clears it.
-    next.turn_done = status == Status::NeedsReply && matches!(event, "Stop" | "StopFailure") && !input.from_sub_agent && !input.background_work;
+    next.turn_done = (status == Status::NeedsReply && matches!(event, "Stop" | "StopFailure") && !input.from_sub_agent && !input.background_work)
+        || (compacted && agent.turn_done && agent.status == Status::NeedsReply && status == Status::NeedsReply);
     next.wait = wait_after(agent, &next, event, input);
     next
 }
@@ -964,6 +969,46 @@ mod tests {
         assert!(!step(&agent(Status::Running), "Interrupt", "{}").turn_done, "an interrupted turn did not finish");
         // Antigravity's Stop while its background tasks still run is no finished turn either.
         assert!(!step(&agent(Status::Running), "Stop", r#"{"session_id":"s","fullyIdle":false}"#).turn_done);
+    }
+
+    /// The events a Shifu conversation's Claude sent on 2026-12-18 (#512): a turn that ends, and 55 minutes later, with
+    /// nobody there, a compaction while idle ("Compacted while idle, before the prompt cache expired"), reported as a
+    /// SessionStart of the same session from a compaction. Before, it took the finished turn away for good, so the
+    /// conversation was never offered for sleep again.
+    #[test]
+    fn a_compaction_while_idle_keeps_the_finished_turn() {
+        let step = |a: &Agent, event: &str, raw: &str, at: u64| apply_event(a, event, &parse_input(raw), at);
+        let s = r#""session_id":"8226a02b","transcript_path":"/tmp/8226a02b.jsonl","cwd":"/tmp""#;
+        let mut a = agent(Status::NeedsReply);
+        for (event, raw) in [
+            ("UserPromptSubmit", format!(r#"{{{s},"hook_event_name":"UserPromptSubmit","prompt":"Answer them"}}"#)),
+            ("PreToolUse", format!(r#"{{{s},"hook_event_name":"PreToolUse","tool_name":"Bash","tool_input":{{"command":"ls"}},"tool_use_id":"t1"}}"#)),
+            ("PostToolUse", format!(r#"{{{s},"hook_event_name":"PostToolUse","tool_name":"Bash","tool_input":{{"command":"ls"}},"tool_use_id":"t1"}}"#)),
+            ("Stop", format!(r#"{{{s},"hook_event_name":"Stop","stop_hook_active":false,"last_assistant_message":"I answered both.","background_tasks":[]}}"#)),
+        ] {
+            a = step(&a, event, &raw, 1_000);
+        }
+        assert_eq!((a.status, a.turn_done), (Status::NeedsReply, true));
+        let compact = format!(r#"{{{s},"hook_event_name":"SessionStart","source":"compact","model":"claude-opus-5-5"}}"#);
+        let compacted = step(&a, "SessionStart", &compact, 4_300);
+        assert_eq!((compacted.status, compacted.turn_done, compacted.status_since), (Status::NeedsReply, true, 1_000), "still the turn that finished, waiting since then");
+        assert_eq!((compacted.wait.current.as_ref().map(|w| w.kind), compacted.wait.seq), (Some(WaitKind::TurnDone), a.wait.seq), "the same wait");
+        assert_eq!(compacted.last_message.as_deref(), Some("I answered both."));
+        // The next prompt is a new turn, as before.
+        assert!(!step(&compacted, "UserPromptSubmit", &format!(r#"{{{s},"prompt":"Next"}}"#), 4_400).turn_done);
+
+        // Anything else stays as on main: a compaction gives no finished turn to a record that had none (one mid-turn,
+        // or one waiting on a question tool), nor does it to another session, nor a sub-agent's, nor another start.
+        let unfinished = Agent { turn_done: false, ..a.clone() };
+        assert!(!step(&unfinished, "SessionStart", &compact, 4_300).turn_done);
+        let running = Agent { status: Status::Running, ..a.clone() };
+        assert!(!step(&running, "SessionStart", &compact, 4_300).turn_done);
+        assert!(!step(&a, "SessionStart", r#"{"session_id":"another","source":"compact"}"#, 4_300).turn_done);
+        assert!(!step(&a, "SessionStart", r#"{"source":"compact"}"#, 4_300).turn_done, "no session named");
+        assert!(!step(&a, "SessionStart", &format!(r#"{{{s},"source":"compact","agent_id":"sub-1"}}"#), 4_300).turn_done);
+        for source in ["startup", "resume", "clear"] {
+            assert!(!step(&a, "SessionStart", &format!(r#"{{{s},"source":"{source}"}}"#), 4_300).turn_done, "{source}");
+        }
     }
 
     #[test]
