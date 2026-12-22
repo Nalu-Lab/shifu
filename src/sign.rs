@@ -302,6 +302,65 @@ fn pane_owner(pid: i32) -> Option<String> {
     environment_owner(&initial_environment(pid)?)
 }
 
+/// Whether macOS shows `pid`'s arguments and nothing after them: no environment, and none of the strings the kernel
+/// puts after it. So for its own binaries (`/bin/zsh`, `/bin/sh`, the root of a terminal conversation's pane), which
+/// then say nothing of who they were started as (#537).
+#[cfg(target_os = "macos")]
+fn environment_hidden(pid: i32) -> bool {
+    initial_environment(pid).is_some_and(|env| env.iter().all(|b| *b == 0))
+}
+
+/// Elsewhere every process's environment can be read.
+#[cfg(not(target_os = "macos"))]
+fn environment_hidden(_: i32) -> bool {
+    false
+}
+
+/// When `pid` started, in Unix seconds; `None` when it cannot be told. Only needed where `environment_hidden` can
+/// hold.
+#[cfg(target_os = "macos")]
+fn process_started(pid: i32) -> Option<u64> {
+    let mut info: libc::proc_bsdinfo = unsafe { std::mem::zeroed() };
+    let size = std::mem::size_of::<libc::proc_bsdinfo>() as libc::c_int;
+    // SAFETY: `info` is a proc_bsdinfo of `size` bytes, what PROC_PIDTBSDINFO fills.
+    let n = unsafe { libc::proc_pidinfo(pid, libc::PROC_PIDTBSDINFO, 0, (&raw mut info).cast(), size) };
+    (n == size).then_some(info.pbi_start_tvsec)
+}
+
+#[cfg(not(target_os = "macos"))]
+fn process_started(_: i32) -> Option<u64> {
+    None
+}
+
+/// The conversation of `home` whose record names `pane`, by its record's file name; `None` when no record does. Two
+/// that do are refused: a record left from before a tmux restart can hold an id the new server gave another pane.
+/// Files that are not records are left out, as `agent::list` leaves them out.
+fn record_naming(home: &Path, pane: &str) -> Res<Option<String>> {
+    let entries = match fs::read_dir(home.join("agents")) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e.to_string()),
+    };
+    let mut found = None;
+    for entry in entries {
+        let entry = entry.map_err(|e| e.to_string())?;
+        let file = entry.file_name();
+        let Some(name) = file.to_str().and_then(|f| f.strip_suffix(".json")).filter(|n| agent::is_safe_name(n)) else {
+            continue;
+        };
+        let Ok(bytes) = read_bounded_record(&entry.path(), 1024 * 1024, "agent record too large") else {
+            continue;
+        };
+        let Ok(record) = serde_json::from_slice::<agent::Agent>(&bytes) else {
+            continue;
+        };
+        if record.pane_id.as_deref() == Some(pane) && found.replace(name.to_owned()).is_some() {
+            return Err("Ambiguous conversation identity".into());
+        }
+    }
+    Ok(found)
+}
+
 /// Whether a process was started as part of a Shifu conversation (every launch sets `SHIFU_ID`), whatever its
 /// own environment says now.
 fn started_by_shifu(pid: i32) -> bool {
@@ -432,9 +491,23 @@ fn origin(home: &Path) -> Res<Option<(PathBuf, PathBuf)>> {
 
 /// The conversation of `home` this process runs in: a live pane of the home's own tmux server has it in its process
 /// tree, the pane's root was started as that conversation, and its record names that pane. What the caller's own
-/// environment says (`SHIFU_ID`) counts for nothing. Used for a conversation's sign-off, and by `shifu ask --you
-/// --withdraw` to tell the conversation that asked (#518).
+/// environment says (`SHIFU_ID`) counts for nothing. Used for a conversation's sign-off.
 pub(crate) fn signer(home: &Path) -> Res<String> {
+    caller_conversation(home, false).map(|(name, _)| name)
+}
+
+/// `signer` for `shifu ask --you --withdraw`, to tell the conversation that asked (#518), which also tells a pane whose
+/// root macOS shows no environment of (`environment_hidden`: a terminal conversation's shell, #537): that pane is the
+/// conversation of the one record of `home` that names it (`record_naming`), and then comes with when its root
+/// process started (Unix seconds), for `ask_you::withdraw` to hold against the question: a record can name a pane id
+/// a restarted tmux server gave another pane since. The caller's own `SHIFU_ID`, `TMUX_PANE` and `TMUX` still count
+/// for nothing.
+pub(crate) fn withdrawer(home: &Path) -> Res<(String, Option<u64>)> {
+    caller_conversation(home, true)
+}
+
+/// `signer`, and `withdrawer` when `by_record`.
+fn caller_conversation(home: &Path, by_record: bool) -> Res<(String, Option<u64>)> {
     let (bin, socket) = origin(home)?.ok_or("No recorded tmux server")?;
     let ps = tool_output(
         Command::new("/bin/ps")
@@ -465,8 +538,13 @@ pub(crate) fn signer(home: &Path) -> Res<String> {
         if !procs.tree(pid).contains(&caller) {
             continue;
         }
-        let Some(owner) = pane_owner(pid) else {
-            continue;
+        let (owner, started) = match pane_owner(pid) {
+            Some(owner) => (owner, None),
+            None if by_record && environment_hidden(pid) => match (record_naming(home, pane)?, process_started(pid)) {
+                (Some(owner), Some(started)) => (owner, Some(started)),
+                _ => continue,
+            },
+            None => continue,
         };
         let bytes = read_bounded_record(
             &home.join("agents").join(format!("{owner}.json")),
@@ -484,7 +562,7 @@ pub(crate) fn signer(home: &Path) -> Res<String> {
         if record.pane_id.as_deref() != Some(pane) {
             continue;
         }
-        if found.replace(owner).is_some() {
+        if found.replace((owner, started)).is_some() {
             return Err("Ambiguous conversation identity".into());
         }
     }
@@ -1163,6 +1241,35 @@ mod tests {
             commit: Some("1234567".into()),
             verdict,
         }
+    }
+
+    /// A terminal conversation's pane is told by the one record of its home that names it (#537).
+    #[test]
+    fn a_pane_is_the_conversation_of_the_one_record_that_names_it() {
+        let home = crate::test_common::test_dir::TestDir::new("sign-record-naming");
+        assert_eq!(record_naming(home.path(), "%1"), Ok(None), "a home with no records");
+        let agents = home.join("agents");
+        fs::create_dir(&agents).unwrap();
+        let conversation = |file: &str, pane: &str| {
+            let name = file.trim_end_matches(".json");
+            fs::write(agents.join(file), serde_json::json!({
+                "name":name,"kind":"other","command":"terminal","cwd":"/tmp","created_at":1,"status":"idle",
+                "status_since":1,"pane_id":pane,"window_id":"@1"
+            }).to_string()).unwrap();
+        };
+        conversation("terminal-a.json", "%1");
+        conversation("terminal-b.json", "%2");
+        // Not records: left out, whatever they say.
+        conversation(".terminal-c.json", "%1");
+        conversation("terminal-d.json.tmp", "%1");
+        fs::write(agents.join("broken.json"), "{ not json").unwrap();
+        assert_eq!(record_naming(home.path(), "%1"), Ok(Some("terminal-a".into())));
+        assert_eq!(record_naming(home.path(), "%2"), Ok(Some("terminal-b".into())));
+        assert_eq!(record_naming(home.path(), "%3"), Ok(None));
+        // A record left from before a tmux restart names the pane too: nobody is told.
+        conversation("terminal-e.json", "%1");
+        assert!(record_naming(home.path(), "%1").is_err());
+        assert_eq!(record_naming(home.path(), "%2"), Ok(Some("terminal-b".into())));
     }
 
     #[test]

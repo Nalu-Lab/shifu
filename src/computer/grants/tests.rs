@@ -625,3 +625,85 @@ fn waiting_ends_with_the_answer_or_the_timeout_and_leaves_the_request_open() {
     assert!(started.elapsed() < Duration::from_secs(10), "it returned at the approval, not the timeout");
     let _ = fs::remove_dir_all(&dir);
 }
+
+/// #536: a Stop while the person has not answered ends the wait at once, not at the timeout with advice to wait
+/// again; the request stays filed, and is approved as any other once the person resumes.
+#[test]
+fn a_stop_ends_a_wait_at_once_and_leaves_the_request_filed() {
+    let dir = temp("wait-stop");
+    let token = tk("a");
+    let since = SystemTime::now();
+    register_launch(&dir, &token, &dir.join("home"), "a", None, since).unwrap();
+    let id = id_of(&request(&dir, &me("a"), &token, None, &ask(&["com.apple.TextEdit"], false), since).unwrap());
+    let stopper = {
+        let dir = dir.clone();
+        std::thread::spawn(move || { std::thread::sleep(Duration::from_millis(80)); record::stop_all(&dir, SystemTime::now()).unwrap(); })
+    };
+    let started = std::time::Instant::now();
+    let stopped = wait_for_answer(&dir, &id, &token, since, Duration::from_secs(20), Duration::from_millis(10));
+    stopper.join().unwrap();
+    assert!(started.elapsed() < Duration::from_secs(10), "it waited out the timeout: {stopped}");
+    assert_eq!((&stopped["ok"], &stopped["error"]["code"], &stopped["result"]["requestId"], &stopped["result"]["recovery"]["nextStep"]),
+        (&json!(false), &json!("computer_stopped"), &json!(id), &json!("stop")), "{stopped}");
+    assert!(stopped["error"]["message"].as_str().unwrap().contains(id.as_str()), "{stopped}");
+    // Waiting again while stopped returns at the first look.
+    let again = wait_for_answer(&dir, &id, &token, since, Duration::from_secs(20), Duration::from_millis(10));
+    assert_eq!(again["error"]["code"], "computer_stopped", "{again}");
+    // The card stays; once the person resumes, approving it is the answer as ever.
+    assert_eq!(list_requests(&dir, SystemTime::now()).len(), 1, "the request stays filed");
+    record::resume(&dir, SystemTime::now(), |_| Ok(())).unwrap();
+    approve(&dir, &id, SystemTime::now()).unwrap();
+    let approved = wait_for_answer(&dir, &id, &token, since, Duration::from_secs(20), Duration::from_millis(10));
+    assert_eq!(approved["result"]["state"], "approved", "{approved}");
+    // A switch that cannot be read counts as stopped here too.
+    let since = SystemTime::now();
+    let id = id_of(&request(&dir, &me("a"), &token, None, &ask(&["com.apple.Notes"], false), since).unwrap());
+    fs::write(dir.join(record::CONTROL_FILE), "{ broken").unwrap();
+    let broken = wait_for_answer(&dir, &id, &token, since, Duration::from_secs(20), Duration::from_millis(10));
+    assert_eq!((&broken["error"]["code"], &broken["result"]["requestId"], &broken["result"]["recovery"]["nextStep"]),
+        (&json!("computer_stopped"), &json!(id), &json!("stop")), "{broken}");
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// The person's answer, read before the switch, is told as it is even when Stop came after it: Stop takes the
+/// approval back (`grant_revoked`, as the next command would hear), and a denial stays a denial.
+#[test]
+fn an_answer_given_before_a_stop_is_told_as_it_is() {
+    let dir = temp("wait-stop-answered");
+    let token = tk("a");
+    let since = SystemTime::now();
+    register_launch(&dir, &token, &dir.join("home"), "a", None, since).unwrap();
+    let id = id_of(&request(&dir, &me("a"), &token, None, &ask(&["com.apple.TextEdit"], false), since).unwrap());
+    deny(&dir, &id).unwrap();
+    record::stop_all(&dir, SystemTime::now()).unwrap();
+    let denied = wait_for_answer(&dir, &id, &token, since, Duration::from_secs(20), Duration::from_millis(10));
+    assert_eq!((&denied["error"]["code"], &denied["result"]["recovery"]["nextStep"]), (&json!("grant_denied"), &json!("stop")), "{denied}");
+    record::resume(&dir, SystemTime::now(), |_| Ok(())).unwrap();
+    let since = SystemTime::now();
+    let id = id_of(&request(&dir, &me("a"), &token, None, &ask(&["com.apple.TextEdit"], false), since).unwrap());
+    approve(&dir, &id, SystemTime::now()).unwrap();
+    record::stop_all(&dir, SystemTime::now()).unwrap();
+    let revoked = wait_for_answer(&dir, &id, &token, since, Duration::from_secs(20), Duration::from_millis(10));
+    assert_eq!((&revoked["error"]["code"], &revoked["result"]["requestId"]), (&json!("grant_revoked"), &json!(id)), "{revoked}");
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// Before anything is asked with `--wait`: refused while stopped (or while the switch cannot be read), naming no
+/// request, since none was filed; nothing while computer use runs.
+#[test]
+fn a_wait_is_refused_before_asking_while_stopped() {
+    let dir = temp("wait-stop-before");
+    assert_eq!(stopped_wait(&dir, None), None, "no switch yet: running");
+    record::stop_all(&dir, noon()).unwrap();
+    let refused = stopped_wait(&dir, None).unwrap();
+    assert_eq!((&refused["ok"], &refused["error"]["code"], &refused["result"]["recovery"]["nextStep"]),
+        (&json!(false), &json!("computer_stopped"), &json!("stop")), "{refused}");
+    assert!(refused["result"]["requestId"].is_null(), "{refused}");
+    let message = refused["error"]["message"].as_str().unwrap();
+    assert!(message.contains("resume") || message.contains("恢复"), "{message}");
+    record::resume(&dir, noon(), |_| Ok(())).unwrap();
+    assert_eq!(stopped_wait(&dir, None), None, "resumed");
+    fs::write(dir.join(record::CONTROL_FILE), "{ broken").unwrap();
+    assert_eq!(stopped_wait(&dir, None).unwrap()["error"]["code"], "computer_stopped");
+    let _ = fs::remove_dir_all(&dir);
+}

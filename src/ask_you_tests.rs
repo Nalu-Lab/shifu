@@ -539,27 +539,27 @@ fn the_asker_can_withdraw_its_question_and_then_nobody_can_answer_it() {
     // Refused, with nothing recorded: another conversation, an unknown or malformed id, a reason a terminal could act on.
     let mut other = a.clone();
     other.name = "other".into();
-    assert!(withdraw(&home, &other, &id, None).unwrap_err().contains(&id));
+    assert!(withdraw(&home, &other, None, &id, None).unwrap_err().contains(&id));
     // Nor a later conversation that was given the asker's name once the asker was gone; another session of the asker
     // itself may.
     let mut namesake = a.clone();
     namesake.created_at = now_secs() + 1;
-    assert!(withdraw(&home, &namesake, &id, None).is_err());
+    assert!(withdraw(&home, &namesake, None, &id, None).is_err());
     let mut resumed = a.clone();
     resumed.session_id = Some("s2".into());
-    assert!(withdraw(&home, &a, "ask-you-1-2", None).is_err());
+    assert!(withdraw(&home, &a, None, "ask-you-1-2", None).is_err());
     assert!(!dir.join("ask-you-1-2.lock").exists(), "an unknown id leaves nothing behind");
     for bad in ["../ask-you-1", "ask-you-1/../x", "tell-1"] {
-        assert!(withdraw(&home, &a, bad, None).is_err(), "{bad}");
+        assert!(withdraw(&home, &a, None, bad, None).is_err(), "{bad}");
     }
     let long = "x".repeat(MAX_REASON + 1);
     for reason in ["two\nlines", "a\u{1b}[2Jb", "a\u{202E}b", long.as_str()] {
-        assert!(withdraw(&home, &a, &id, Some(reason)).is_err(), "{reason:?}");
+        assert!(withdraw(&home, &a, None, &id, Some(reason)).is_err(), "{reason:?}");
     }
     assert!(!withdrawn(&dir, &id));
     assert_eq!(open_asks(&home).len(), 1);
     // The asker takes it back, here in the turn that asked: the Stop hook no longer takes it for what the turn waits on.
-    withdraw(&home, &resumed, &id, Some("Settled in #510")).unwrap();
+    withdraw(&home, &resumed, None, &id, Some("Settled in #510")).unwrap();
     assert!(open_asks(&home).is_empty());
     assert_eq!(asked_this_turn(&home, "demo", Some("s")), None);
     ends_turn(&home, &mut a, "A");
@@ -573,7 +573,35 @@ fn the_asker_can_withdraw_its_question_and_then_nobody_can_answer_it() {
     assert!(!dir.join(format!("{id}.reply")).exists() && !dir.join(format!("{id}.delivery")).exists());
     assert!(queued(&home).is_empty());
     // Once is enough.
-    assert!(withdraw(&home, &a, &id, None).is_err());
+    assert!(withdraw(&home, &a, None, &id, None).is_err());
+    std::fs::remove_dir_all(&home).unwrap();
+}
+
+/// A terminal conversation's pane is told by its record alone, which a pane a restarted tmux server gave the same id
+/// shares (#537): only a shell that was already running when the question was asked may withdraw it.
+#[test]
+fn a_shell_pane_withdraws_only_a_question_asked_since_its_shell_started() {
+    let home = fresh_home("withdraw-shell");
+    let dir = home.join("asks");
+    let a = running();
+    store(&home, &a);
+    let id = asked(&home, &a);
+    let at = serde_json::from_str::<Ask>(&std::fs::read_to_string(dir.join(format!("{id}.json"))).unwrap()).unwrap().at;
+    let refused = withdraw(&home, &a, Some(at + 1), &id, None).unwrap_err();
+    assert!(refused.contains(&id), "{refused}");
+    assert!(!withdrawn(&dir, &id));
+    // A question recorded before its time was kept says nothing to hold the shell against.
+    let path = dir.join(format!("{id}.json"));
+    let kept = std::fs::read_to_string(&path).unwrap();
+    std::fs::write(&path, kept.replace(&format!("\"at\":{at}"), "\"at\":0")).unwrap();
+    assert!(withdraw(&home, &a, Some(at - 60), &id, None).is_err());
+    assert!(!withdrawn(&dir, &id));
+    std::fs::write(&path, kept).unwrap();
+    // Started in the second it asked, or before: the shell it was asked in.
+    withdraw(&home, &a, Some(at), &id, None).unwrap();
+    assert!(withdrawn(&dir, &id));
+    let other = asked(&home, &a);
+    withdraw(&home, &a, Some(at - 3600), &other, None).unwrap();
     std::fs::remove_dir_all(&home).unwrap();
 }
 
@@ -586,7 +614,7 @@ fn an_answered_question_cannot_be_withdrawn_but_one_whose_answer_never_went_in_c
     let id = asked(&home, &a);
     ends_turn(&home, &mut a, "A");
     let first = reply(&home, &id, "Yes, merge", &a).unwrap();
-    assert!(withdraw(&home, &a, &id, Some("too late")).is_err());
+    assert!(withdraw(&home, &a, None, &id, Some("too late")).is_err());
     assert!(!withdrawn(&dir, &id) && answered(&home, &dir, &id));
     // The guard cancels that answer (the wait changed before it went in): open again, so the asker may take it back.
     let mut changed = a.clone();
@@ -594,7 +622,7 @@ fn an_answered_question_cannot_be_withdrawn_but_one_whose_answer_never_went_in_c
     store(&home, &changed);
     inbox::pump_one(&home, std::slice::from_ref(&a), &crate::tmux::Tmux::from_env()).unwrap();
     assert_eq!(inbox::receipt(&home, "demo", &first.id).unwrap().phase, Phase::Cancelled);
-    withdraw(&home, &a, &id, None).unwrap();
+    withdraw(&home, &a, None, &id, None).unwrap();
     assert!(open_asks(&home).is_empty());
     let refused = reply(&home, &id, "Not yet", &changed).unwrap_err();
     assert!(refused.contains(&id), "{refused}");
@@ -613,7 +641,7 @@ fn an_answer_and_a_withdrawal_at_the_same_time_never_both_win() {
         ends_turn(&home, &mut a, "A");
         let (answer_won, withdrawal_won) = std::thread::scope(|s| {
             let one = s.spawn(|| reply(&home, &id, "Yes, merge", &a).is_ok());
-            let two = s.spawn(|| withdraw(&home, &a, &id, None).is_ok());
+            let two = s.spawn(|| withdraw(&home, &a, None, &id, None).is_ok());
             (one.join().unwrap(), two.join().unwrap())
         });
         assert!(answer_won != withdrawal_won, "answer {answer_won}, withdrawal {withdrawal_won}");
@@ -629,9 +657,9 @@ fn the_record_shows_a_withdrawal_by_its_asker_with_the_reason_or_else_the_questi
     let a = running();
     store(&home, &a);
     let id = asked(&home, &a);
-    withdraw(&home, &a, &id, Some("Settled in #510")).unwrap();
+    withdraw(&home, &a, None, &id, Some("Settled in #510")).unwrap();
     let other = record(&home, &a, "Demo", vec![], "Ship 0.4.33?").unwrap();
-    withdraw(&home, &a, &other, None).unwrap();
+    withdraw(&home, &a, None, &other, None).unwrap();
     let events = crate::record::events(&home, "t-1", &["demo".to_string()]).unwrap();
     let got: Vec<_> = events.iter().map(|e| (e.kind, e.from.as_deref(), e.to.as_deref(), e.text.as_str())).collect();
     assert_eq!(got.len(), 4, "{got:?}");

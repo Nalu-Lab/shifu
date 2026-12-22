@@ -469,3 +469,70 @@ fn request_wait_returns_with_the_persons_answer() {
     assert!(grants::list_requests(&fixed, SystemTime::now()).is_empty());
     let _ = std::fs::remove_dir_all(&fixed);
 }
+
+/// #536: `request --wait` through the real CLI heeds Stop. A Stop while it waits ends the wait at once (well inside
+/// its timeout), and asking with `--wait` while stopped files nothing; without `--wait` a request is filed as ever.
+// Debug builds only: a release CLI ignores SHIFU_COMPUTER_TEST_FIXED_HOME and would use the person's grants.
+#[cfg(all(target_os = "macos", debug_assertions))]
+#[test]
+fn request_wait_ends_at_a_stop_and_asks_nothing_while_stopped() {
+    use shifu::computer::{grants, record};
+    use std::io::Read;
+    use std::time::{Duration, Instant, SystemTime};
+    /// The waiting CLI, ended if the test gives up on it.
+    struct Waiting(std::process::Child);
+    impl Drop for Waiting {
+        fn drop(&mut self) { let _ = self.0.kill(); let _ = self.0.wait(); }
+    }
+    let fixed = own_home().join("computer-fixed-wait-stop");
+    let _ = std::fs::remove_dir_all(&fixed);
+    let token = grants::new_token().unwrap();
+    grants::register_launch(&fixed, &token, &own_home(), "stopped-waiter", None, SystemTime::now()).unwrap();
+    let request = |extra: &[&str]| Command::new(env!("CARGO_BIN_EXE_shifu")).env("SHIFU_HOME", own_home()).env("SHIFU_COMPUTER_TEST_FIXED_HOME", &fixed)
+        .env("SHIFU_COMPUTER_HOME", own_home().join("computer-wait-stop")).env_remove("SHIFU_ID")
+        .env("SHIFU_COMPUTER_HELPER", "/nonexistent/wait-helper").env("SHIFU_COMPUTER_TOKEN", &token)
+        .args(["computer", "request", "--app", "com.apple.TextEdit", "--reason", "fill in the form"]).args(extra)
+        .stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped()).spawn().unwrap();
+    let printed = |stdout: &[u8]| -> serde_json::Value {
+        let out = String::from_utf8_lossy(stdout);
+        serde_json::from_str(&out).unwrap_or_else(|e| panic!("{e}: {out}"))
+    };
+    // Waiting for the person with a minute to go; Stop is pressed meanwhile.
+    let mut child = Waiting(request(&["--wait", "--timeout", "1m"]));
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let id = loop {
+        if let Some(waiting) = grants::list_requests(&fixed, SystemTime::now()).first() { break waiting["id"].as_str().unwrap().to_string(); }
+        assert!(Instant::now() < deadline && child.0.try_wait().unwrap().is_none(), "no request was filed");
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    std::thread::sleep(Duration::from_millis(300));
+    assert!(child.0.try_wait().unwrap().is_none(), "it returned before Stop");
+    record::stop_all(&fixed, SystemTime::now()).unwrap();
+    let status = loop {
+        if let Some(status) = child.0.try_wait().unwrap() { break status; }
+        assert!(Instant::now() < deadline, "it kept waiting after Stop");
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    let mut out = Vec::new();
+    child.0.stdout.take().unwrap().read_to_end(&mut out).unwrap();
+    let value = printed(&out);
+    assert!(!status.success(), "{value}");
+    assert_eq!((&value["error"]["code"], &value["result"]["requestId"], &value["result"]["recovery"]["nextStep"]),
+        (&serde_json::json!("computer_stopped"), &serde_json::json!(id), &serde_json::json!("stop")), "{value}");
+    let waiting = |fixed: &std::path::Path| grants::list_requests(fixed, SystemTime::now()).iter().map(|r| r["id"].as_str().unwrap().to_string()).collect::<Vec<_>>();
+    assert_eq!(waiting(&fixed), [id.clone()], "the card stays");
+    // While stopped, --wait asks nothing: the earlier card is not even replaced.
+    let output = request(&["--wait"]).wait_with_output().unwrap();
+    let value = printed(&output.stdout);
+    assert!(!output.status.success(), "{value}");
+    assert_eq!((&value["error"]["code"], &value["result"]["recovery"]["nextStep"]), (&serde_json::json!("computer_stopped"), &serde_json::json!("stop")), "{value}");
+    assert!(value["result"]["requestId"].is_null(), "{value}");
+    assert_eq!(waiting(&fixed), [id.clone()], "a request was filed while stopped");
+    // Without --wait, as before: filed, replacing that token's earlier card.
+    let output = request(&[]).wait_with_output().unwrap();
+    let value = printed(&output.stdout);
+    assert!(output.status.success(), "{value}");
+    assert_eq!(value["result"]["state"], "waiting", "{value}");
+    assert_eq!(waiting(&fixed), [value["result"]["requestId"].as_str().unwrap().to_string()]);
+    let _ = std::fs::remove_dir_all(&fixed);
+}
