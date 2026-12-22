@@ -264,6 +264,10 @@ pub fn screen_locked() -> Option<bool> {
         fn CFBooleanGetValue(boolean: *const c_void) -> u8;
         fn CFRelease(value: *const c_void);
     }
+    // Debug builds only (integration tests run the real binary against a fake relay, whatever this Mac's own screen
+    // is doing): never honoured by a release build.
+    #[cfg(debug_assertions)]
+    if let Some(state) = std::env::var_os("SHIFU_COMPUTER_TEST_SCREEN_LOCKED").filter(|s| !s.is_empty()) { return Some(state == "1"); }
     const UTF8: u32 = 0x0800_0100;
     const KEY: &[u8] = b"CGSSessionScreenIsLocked";
     // SAFETY: both objects are created here (Copy, Create) and released once; the value is borrowed from the

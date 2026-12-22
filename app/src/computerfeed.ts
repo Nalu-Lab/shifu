@@ -158,7 +158,7 @@ export const REFUSAL_CODES = [
   "computer_stopped", "client_outdated", "app_blocked", "security_prompt_protected", "secure_field_protected",
   "sign_in_protected", "shifu_protected", "window_unchecked", "recipient_unknown", "user_active", "foreground_disabled",
   "feature_unsupported", "background_only_unsupported", "pixel_fallback_needs_background", "permission_denied", "needs_grants",
-  "grant_required", "grant_scope", "grant_expired", "grant_revoked", "task_unknown",
+  "grant_required", "grant_scope", "grant_expired", "grant_revoked", "task_unknown", "screen_locked",
 ] as const;
 const REFUSED = new Set<string>(REFUSAL_CODES);
 /** A newer code of the same families. */
@@ -189,6 +189,7 @@ export function reasonOf(code: string): string | null {
     case "grant_expired": return tr("授权已到期", "The permission had expired");
     case "grant_revoked": return tr("授权已收回", "The permission was withdrawn");
     case "task_unknown": return tr("看不出属于哪个任务", "Which task it belongs to could not be told");
+    case "screen_locked": return tr("屏幕锁着，什么都没发出", "The screen was locked; nothing was sent");
     default: return null;
   }
 }

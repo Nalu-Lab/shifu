@@ -313,7 +313,9 @@ fn takes_value(command: &str, flag: &str) -> bool {
     match command {
         "request" => matches!(flag, "--app" | "--for" | "--reason" | "--session"),
         "revoke" => matches!(flag, "--conversation" | "--session"),
-        _ => option(command, flag).is_some_and(|(_, kind)| !matches!(kind, "bool" | "stdin")),
+        _ if method_of(command).is_some() => option(command, flag).is_some_and(|(_, kind)| !matches!(kind, "bool" | "stdin")),
+        // `doctor`, `install`, `permissions` and the rest take no option with a value.
+        _ => false,
     }
 }
 
@@ -393,11 +395,12 @@ pub fn run(args: &[String]) -> Result<(), String> {
             println!("{}", serde_json::to_string_pretty(&refusal).map_err(|e| e.to_string())?);
             return Err(crate::lang::tr("操作未完成，原因见上方 error", "The action did not complete; see error above").into());
         }
-        // A stopped guarded request is refused in this process: no relay is probed or replaced first.
-        if !stopped_refusal {
+        let gate = foreground::Gate::from_environment(runtime::home()?)?;
+        // A stopped guarded request, and any request but `capabilities` and `stop` on a locked screen, is refused in
+        // this process: no relay is probed or replaced first.
+        if !stopped_refusal && !refused_while_locked(&r, &gate) {
             runtime::ensure_current_relay()?;
         }
-        let gate = foreground::Gate::from_environment(runtime::home()?)?;
         let mut response = dispatch(r, &gate, &fixed, stopped_at_start, runtime::call_unless)?;
         hand_over(&mut response, runtime::persist_screenshot, &mut std::io::stdout().lock(), runtime::acknowledge)
             .map_err(|e| crate::trf!("无法输出结果：{e}", "Cannot write the result: {e}"))?;
@@ -549,12 +552,16 @@ fn dispatch(request: Value, gate: &foreground::Gate, fixed: &std::path::Path, st
     if stopped_at_start && guarded {
         return Ok(record::Relay::new(fixed.to_path_buf()).refuse(request, "computer_stopped"));
     }
+    // What a refusal for a locked screen is recorded for: what changes the screen or takes the foreground, and a look
+    // at the menu bar, as when they run.
+    let audited = guarded || grants::wants_menubar(request["method"].as_str().unwrap_or(""), &request["params"]);
     // A locked screen: nothing on it can be read or acted on, so nothing is sent (the lock screen could even take the
-    // keys). Only `capabilities` and `stop`, which do not touch the screen, go on. An action is recorded once.
-    if !matches!(request["method"].as_str(), Some("handshake" | "stop")) && (gate.screen_locked)() == Some(true) {
+    // keys). Only `capabilities` and `stop`, which do not touch the screen, go on.
+    if refused_while_locked(&request, gate) {
         let refusal = foreground::screen_locked_refusal();
-        return Ok(if guarded { record::Relay::new(fixed.to_path_buf()).refuse_with(request, refusal) } else { refusal });
+        return Ok(if audited { record::Relay::new(fixed.to_path_buf()).refuse_with(request, refusal) } else { refusal });
     }
+    let lock_checked = locks_matter(&request);
     let record_request = request.clone();
     let method = request["method"].as_str().unwrap_or("").to_string();
     let generation = request["stopGeneration"].as_u64();
@@ -575,7 +582,13 @@ fn dispatch(request: Value, gate: &foreground::Gate, fixed: &std::path::Path, st
                 Err(e) => return Ok(record::stopped_refusal(Some(e))),
             }
         }
-        let mut response = call(r, before_write);
+        // The request itself (a read's polls too, never an action's read-back) is checked again just before it is
+        // written: the screen may have locked during an idle or typing wait.
+        let mut response = if lock_checked && !prepares && r["method"] == method.as_str() {
+            call(r, &|| before_write().or_else(|| ((gate.screen_locked)() == Some(true)).then(foreground::screen_locked_refusal)))
+        } else {
+            call(r, before_write)
+        };
         if prepares && let Ok(reply) = &mut response {
             let echoed = reply.as_object_mut().and_then(|o| o.remove("preparing")).is_some_and(|v| v == true);
             if !echoed && !question && reply["ok"] == false && reply["result"]["notSent"] != true { sent = true; }
@@ -590,6 +603,8 @@ fn dispatch(request: Value, gate: &foreground::Gate, fixed: &std::path::Path, st
         // The typing question's answer that ended the wait (a Stop, a protected app), or a Stop met by a read marked
         // `preparing`: the action was never sent, and is recorded here as itself.
         Some(code) if guarded && !written && foreground::ENDS_TYPING_WAIT.contains(&code) => Some(code),
+        // The screen locked during a wait: the request was not written.
+        Some(code @ "screen_locked") if audited && !written => Some(code),
         // A helper without a capability the request needs: refused before the request is sent, and recorded here.
         Some(code @ ("feature_unsupported" | "background_only_unsupported")) if !sent && method != "handshake" => Some(code),
         // A Stop or a protection met by a read that prepared the request: recorded here as the request, which a
@@ -601,6 +616,15 @@ fn dispatch(request: Value, gate: &foreground::Gate, fixed: &std::path::Path, st
     if let Some(code) = local { record::Relay::new(fixed.to_path_buf()).refuse(record_request, code); }
     Ok(response)
 }
+
+/// Whether the screen being locked refuses this request: every one but `capabilities` and `stop`, which do not touch
+/// the screen.
+#[cfg(target_os = "macos")]
+fn locks_matter(request: &Value) -> bool { !matches!(request["method"].as_str(), Some("handshake" | "stop")) }
+
+/// Whether this request is refused now because the screen is locked (`foreground::screen_locked_refusal`).
+#[cfg(target_os = "macos")]
+fn refused_while_locked(request: &Value, gate: &foreground::Gate) -> bool { locks_matter(request) && (gate.screen_locked)() == Some(true) }
 
 /// A `permissions` that started while stopped is refused at once, even if the person resumed since: Resume keeps
 /// the generation, so the later checks alone would let it through. Otherwise as `permissions_allowed`.
@@ -627,15 +651,7 @@ fn permissions_allowed(fixed: &std::path::Path, attempt: Value) -> Result<(), St
 
 pub fn request(args: &[String], namespace: &str) -> Result<Value, String> {
     let command = args.first().ok_or(crate::lang::tr("缺少 computer 子命令", "Missing computer subcommand"))?.as_str();
-    let method = match command {
-        "capabilities" => "handshake", "list-apps" => "listApps", "list-windows" => "listWindows",
-        "get-app-state" => "getAppState", "click" => "click", "set-value" => "setValue",
-        "type-text" => "typeText", "paste-text" => "pasteText", "press-key" => "pressKey",
-        "hotkey" => "hotkey", "scroll" => "scroll", "drag" => "drag",
-        "perform-secondary-action" => "performSecondaryAction", "stop" => "stop",
-        "get-desktop-state" => "getDesktopState", "zoom" => "zoom",
-        _ => return Err(crate::trf!("不认识的 computer 子命令 {command}", "Unknown computer subcommand {command}")),
-    };
+    let method = method_of(command).ok_or_else(|| crate::trf!("不认识的 computer 子命令 {command}", "Unknown computer subcommand {command}"))?;
     let mut params = json!({"session": namespace});
     let mut seen = HashSet::new();
     let mut words = args[1..].iter();
@@ -680,6 +696,19 @@ pub fn request(args: &[String], namespace: &str) -> Result<Value, String> {
     }
     observation::validate(method, &params)?;
     Ok(json!({"id": 1, "method": method, "params": params}))
+}
+
+/// The helper method of a request subcommand (`request` reads its options); `None` for the other subcommands.
+fn method_of(command: &str) -> Option<&'static str> {
+    Some(match command {
+        "capabilities" => "handshake", "list-apps" => "listApps", "list-windows" => "listWindows",
+        "get-app-state" => "getAppState", "click" => "click", "set-value" => "setValue",
+        "type-text" => "typeText", "paste-text" => "pasteText", "press-key" => "pressKey",
+        "hotkey" => "hotkey", "scroll" => "scroll", "drag" => "drag",
+        "perform-secondary-action" => "performSecondaryAction", "stop" => "stop",
+        "get-desktop-state" => "getDesktopState", "zoom" => "zoom",
+        _ => return None,
+    })
 }
 
 /// An option of the request subcommands: the parameter it sets and how its value is read (`bool` and `stdin` take
@@ -1521,6 +1550,10 @@ mod tests {
             &["revoke", "--conversation", "-h"], &["click", "--app", "x"], &["doctor"]] {
             assert_eq!(help(words), None, "{words:?}");
         }
+        // A command whose parser has no such option: the word after it is no value, and help is still help.
+        for words in [&["install", "--app", "--help"][..], &["permissions", "--text", "-h"], &["doctor", "--json", "--help"]] {
+            assert!(help(words).is_some_and(|usage| usage.contains(&format!("  {} ", words[0])) || usage.contains("capabilities / list-apps / permissions")), "{words:?}");
+        }
         // The text is still the option's value.
         assert_eq!(request(&args(&["type-text", "--app", "x", "--text", "--help"]), "a").unwrap()["params"]["text"], "--help");
     }
@@ -1553,10 +1586,12 @@ mod tests {
             assert_eq!((response["result"]["notSent"].as_bool(), response["result"]["recovery"]["nextStep"].as_str()), (Some(true), Some("wait")));
         }
         assert!(sent.is_empty(), "nothing reached the relay: {sent:?}");
-        // The two actions and the foreground read are recorded once each; plain reads are not, as when unlocked.
+        // The look at the menu bar, the two actions and the foreground read are recorded once each; plain reads are not,
+        // as when unlocked.
         let rows = typing_record_rows(&control);
         let kinds: Vec<&str> = rows.iter().map(|r| r["kind"].as_str().unwrap()).collect();
-        assert_eq!(kinds, ["click", "type-text", "get-app-state"], "{rows:?}");
+        assert_eq!(kinds, ["zoom", "click", "type-text", "get-app-state"], "{rows:?}");
+        assert_eq!(rows[0]["app"], "Menu bar");
         assert!(rows.iter().all(|r| r["error"] == json!({"code":"screen_locked"}) && r["before"].is_null()));
         assert!(!serde_json::to_string(&rows).unwrap().contains("secret words"));
         // `capabilities` and `stop` touch no screen and still go.
@@ -1575,5 +1610,54 @@ mod tests {
         let mut r = request(&args(&["click", "--app", "x", "--element-index", "1"]), "a").unwrap();
         r["stopGeneration"] = json!(0);
         assert_eq!(dispatch(r, &locked, &control, true, |_, _| panic!("sent")).unwrap()["error"]["code"], "computer_stopped");
+    }
+
+    /// The screen locks while an action waits for the person to stop typing: the action is refused just before it is
+    /// written, and recorded once. What is read back after an action that was sent is never refused this way.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_screen_that_locks_during_a_wait_stops_the_action_before_it_is_written() {
+        use std::{cell::Cell, rc::Rc};
+        let control = crate::test_common::test_dir::TestDir::new("shifu-locks-during-wait");
+        let locked = Rc::new(Cell::new(false));
+        let probe = locked.clone();
+        let gate = foreground::Gate { typing_wait: true, screen_locked: Box::new(move || Some(probe.get())),
+            ..foreground::test_gate(foreground::Mode::WhenIdle, vec![f64::MAX]) };
+        let mut relay = record::Relay::new(control.to_path_buf());
+        let mut written = Vec::new();
+        let mut r = request(&args(&["click", "--app", "x", "--element-index", "1", "--wait-for", "Done", "--timeout-ms", "50"]), "a").unwrap();
+        r["stopGeneration"] = json!(0);
+        let response = dispatch(r, &gate, &control, false, |r, before_write| {
+            // A relay connection, as `runtime::call_unless` makes it: the check runs just before the write.
+            if let Some(refusal) = before_write() { return Ok(refusal); }
+            let method = r["method"].as_str().unwrap().to_string();
+            written.push(method.clone());
+            relay.handle(r, |_| Ok(match method.as_str() {
+                // The person stops typing, and the Mac locks before the click goes.
+                "typingState" => { locked.set(true); json!({"ok":true,"result":{"pid":45,"typing":false}}) }
+                other => panic!("{other} was written on a locked screen"),
+            }))
+        }).unwrap();
+        assert_eq!(response["error"]["code"], "screen_locked", "{response}");
+        assert_eq!(written, ["typingState"]);
+        let rows = typing_record_rows(&control);
+        assert_eq!(rows.len(), 1, "{rows:?}");
+        assert_eq!((&rows[0]["kind"], &rows[0]["error"]), (&json!("click"), &json!({"code":"screen_locked"})));
+
+        // The click went out before the lock: its read-back is not turned into a refusal that says nothing was sent.
+        locked.set(false);
+        let mut r = request(&args(&["click", "--app", "x", "--element-index", "1", "--wait-for", "Done", "--timeout-ms", "50"]), "a").unwrap();
+        r["stopGeneration"] = json!(0);
+        let response = dispatch(r, &gate, &control, false, |r, before_write| {
+            if let Some(refusal) = before_write() { return Ok(refusal); }
+            Ok(match r["method"].as_str().unwrap() {
+                "typingState" => json!({"ok":true,"result":{"pid":45,"typing":false}}),
+                "click" => { locked.set(true); json!({"ok":true,"result":{"action":{"targetWindowId":7,"verification":{"state":"unverified","reason":"suspected_noop"}},
+                    "snapshot":{"window":{"id":7},"treeText":"1 button Busy"}}}) }
+                _ => json!({"ok":true,"result":{"snapshot":{"window":{"id":7},"treeText":"1 button Busy"}}}),
+            })
+        }).unwrap();
+        assert_ne!(response["result"]["notSent"], true, "{response}");
+        assert_eq!(response["result"]["action"]["targetWindowId"], 7, "the receipt stays: {response}");
     }
 }

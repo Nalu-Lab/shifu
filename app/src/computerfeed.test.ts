@@ -36,7 +36,7 @@ describe("the action record", () => {
     // Every code PR C's relay, CLI and helper record for a request they did not carry out.
     for (const code of ["computer_stopped", "client_outdated", "app_blocked", "security_prompt_protected", "secure_field_protected",
       "sign_in_protected", "shifu_protected", "window_unchecked", "recipient_unknown", "user_active", "foreground_disabled",
-      "feature_unsupported", "permission_denied", "pixel_fallback_needs_background", "needs_grants", "future_protected"]) {
+      "feature_unsupported", "permission_denied", "pixel_fallback_needs_background", "needs_grants", "screen_locked", "future_protected"]) {
       expect(refusal(code), code).toBe("refused");
     }
     for (const code of ["timeout", "verification_failed", "transport_error", "postcondition_timeout", "stale_capture", "window_not_found",
