@@ -19,7 +19,7 @@ const res = (over: Partial<Resources> = {}): Resources => ({
 });
 type Seen = {
   name: string; label: string | null; title: string | null; status: Status; status_since: number; exited: boolean;
-  rev: number; session_id: string | null; turn_done?: boolean; pending_questions?: string[];
+  rev: number; session_id: string | null; turn_done?: boolean; pending_work?: boolean; pending_questions?: string[];
   snoozed_until?: number;
 };
 const lookup = (agents: Seen[]) => (name: string) => agents.find((a) => a.name === name);
@@ -90,6 +90,7 @@ describe("memory line", () => {
     const r = res({ agents: [
       mem("waiting", 3 * GB), mem("working", 2 * GB), mem("approve", GB), mem("front", GB), mem("split", GB),
       mem("question", GB), mem("older", GB), mem("codex-question", GB), mem("no-id", GB, false), mem("idle", 1), mem("gone", 1),
+      mem("scheduled", GB),
     ] });
     const find = lookup([
       seen("waiting", "needs_reply"),
@@ -102,6 +103,8 @@ describe("memory line", () => {
       // From before the marker existed: not offered until its next turn ends.
       seen("older", "needs_reply", null, { turn_done: undefined, rev: 0 }),
       seen("codex-question", "needs_reply", null, { pending_questions: ["Which branch?"] }),
+      // Its last Stop said background tasks or wakeups are still coming (#529): closing it would end them.
+      seen("scheduled", "needs_reply", null, { pending_work: true }),
       seen("no-id", "needs_reply"),
       seen("idle", "idle"),
       seen("gone", "exited"),
@@ -111,13 +114,15 @@ describe("memory line", () => {
   });
 
   it("puts to sleep only what the close offers, once it has waited the set hours, and not one refused as it is", () => {
-    const r = res({ agents: [mem("old", 3 * GB), mem("new", 2 * GB), mem("shown", GB), mem("asking", GB)] });
+    const r = res({ agents: [mem("old", 3 * GB), mem("new", 2 * GB), mem("shown", GB), mem("asking", GB), mem("looping", GB)] });
     const now = 1000 + 5 * 3600;
     const find = lookup([
       seen("old", "needs_reply"),
       seen("new", "needs_reply", null, { status_since: now - 600 }),
       seen("shown", "needs_reply"),
       seen("asking", "needs_reply", null, { turn_done: false }),
+      // A finished turn with a /loop wakeup scheduled (#529): it stays awake however long it waits.
+      seen("looping", "needs_reply", null, { pending_work: true }),
     ]);
     const names = (hours: number, refused = new Map<string, number>()) =>
       toSleep(r, find, new Set(["shown"]), now, hours, refused).map((a) => a.name);

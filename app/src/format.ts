@@ -50,6 +50,9 @@ export interface AgentView {
   session_id?: string | null;
   /** Its last report was a finished turn (`Agent::turn_done`); absent in records from before the marker. */
   turn_done?: boolean;
+  /** Its own last Stop said background tasks or scheduled wakeups are still coming (`Agent::pending_work`, #529);
+   *  absent when nothing is. Such a conversation is not offered for sleep or closing. */
+  pending_work?: boolean;
   /** The record's revision, raised by every save (`Agent::rev`). Current where the page closes by it (a conversation
    *  waiting on a reply to a finished turn); elsewhere it can lag until the next list (agents.rs `same_for_page`). */
   rev?: number;

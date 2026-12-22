@@ -82,7 +82,7 @@ export function hostHint(r: Resources): string {
 }
 
 type Named = (name: string) =>
-  | Pick<AgentView, "name" | "label" | "title" | "status" | "status_since" | "exited" | "rev" | "session_id" | "turn_done" | "pending_questions" | "snoozed_until">
+  | Pick<AgentView, "name" | "label" | "title" | "status" | "status_since" | "exited" | "rev" | "session_id" | "turn_done" | "pending_work" | "pending_questions" | "snoozed_until">
   | undefined;
 
 const nameOf = (find: Named, name: string): string => {
@@ -102,9 +102,11 @@ export function warningNotice(r: Resources, find: Named): { title: string; body:
 }
 
 /** Whether `agent` waits on a reply to a turn the new hook saw finish (`turn_done`; a record from before it, or one
- *  with a question tool open, has none) and no Codex question tool of its is open. */
+ *  with a question tool open, has none), with no background tasks or scheduled wakeups still coming (`pending_work`,
+ *  #529: they would end with it), and no Codex question tool of its is open. */
 const finished = (agent: ReturnType<Named>): boolean =>
-  !!agent && !agent.exited && agent.status === "needs_reply" && agent.turn_done === true && !agent.pending_questions?.length;
+  !!agent && !agent.exited && agent.status === "needs_reply" && agent.turn_done === true && agent.pending_work !== true
+  && !agent.pending_questions?.length;
 
 /** Conversations that may be closed to free memory: finished (see above), resumable by their saved session id so
  *  reopening picks up exactly that conversation, and not on screen in any pane. Biggest first. */
@@ -391,8 +393,8 @@ export class MemoryBar {
     const text = document.createElement("span");
     text.textContent = tr("等你回复的对话，闲置多久后睡着", "Sleep conversations waiting on you after");
     box.title = tr(
-      "答完一轮、在等你回复、存下了会话编号、没开在屏幕上的对话，等到这个时间就会被关掉以省内存，显示「睡着」。点开它，或别的对话给它发消息，就会接回原来的对话。它启动的程序在监听端口（比如开发服务器）时不会睡。",
-      "A conversation that finished a turn, waits on your reply, has a saved session id and is not on screen is closed after this long to save memory, and shows as Asleep. Opening it, or a message from another conversation, brings back the same conversation. One whose programs listen on a port (a dev server, say) stays awake.",
+      "答完一轮、在等你回复、存下了会话编号、没开在屏幕上的对话，等到这个时间就会被关掉以省内存，显示「睡着」。点开它，或别的对话给它发消息，就会接回原来的对话。它启动的程序在监听端口（比如开发服务器），或者 Claude 说还有后台任务在跑、排了定时唤醒时，不会睡。",
+      "A conversation that finished a turn, waits on your reply, has a saved session id and is not on screen is closed after this long to save memory, and shows as Asleep. Opening it, or a message from another conversation, brings back the same conversation. One whose programs listen on a port (a dev server, say), or whose Claude says background tasks are still running or wakeups are scheduled, stays awake.",
     );
     const select = document.createElement("select");
     select.className = "membar-sleep-after";
