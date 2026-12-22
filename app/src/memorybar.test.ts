@@ -1,10 +1,10 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { resourcesGet } from "./api";
+import { agentCloseIdle, resourcesGet } from "./api";
 import type { Status } from "./format";
 import { MemoryBar, type Resources } from "./memory";
 
 /** The conversations the page knows, as `findAgent` answers; a test changes them to stand for a store update. */
-const known: { name: string; label: null; title: null; status: Status; exited: boolean; rev: number; session_id: string; turn_done: boolean }[] = [];
+const known: { name: string; label: null; title: null; status: Status; exited: boolean; rev: number; session_id: string; turn_done: boolean; status_since?: number }[] = [];
 
 vi.mock("./api", () => ({ resourcesGet: vi.fn(), agentCloseIdle: vi.fn() }));
 vi.mock("./store", () => ({
@@ -81,7 +81,31 @@ async function openBar(answers: Resources[]) {
 describe("memory bar", () => {
   afterEach(() => {
     vi.unstubAllGlobals();
+    vi.restoreAllMocks();
+    vi.mocked(agentCloseIdle).mockReset();
     known.length = 0;
+  });
+
+  it("tries a refused sleep again an hour later, its record unchanged (#513)", async () => {
+    // Waiting on a reply for ten hours, well past the four-hour setting.
+    const start = 10 * 3600 * 1000;
+    let clock = start;
+    vi.spyOn(Date, "now").mockImplementation(() => clock);
+    known.push({ ...waiting("a"), status_since: 0 });
+    vi.mocked(agentCloseIdle).mockRejectedValue("a holds a computer-use approval that is still live; it was left running");
+    const { tick } = await openBar([]);
+    expect(vi.mocked(agentCloseIdle).mock.calls).toEqual([[{ name: "a", session_id: "s-a", rev: 7, sleep: true }]]);
+    // The polls go on, each look for sleep a minute or more after the last: within the hour it is left alone.
+    for (const minutes of [2, 30, 59]) {
+      clock = start + minutes * 60_000;
+      await tick();
+    }
+    expect(agentCloseIdle).toHaveBeenCalledTimes(1);
+    // An hour after the refusal, with nothing in its record changed: what kept it awake may have ended.
+    vi.mocked(agentCloseIdle).mockResolvedValue(undefined);
+    clock = start + 61 * 60_000;
+    await tick();
+    expect(agentCloseIdle).toHaveBeenCalledTimes(2);
   });
 
   it("offers no empty confirmation when the candidates are gone by the time of the click", async () => {

@@ -30,6 +30,7 @@ pub mod remote;
 pub mod sidebar;
 pub mod status;
 pub mod sign;
+pub mod sleep_log;
 pub mod snooze;
 pub mod supervision;
 pub mod stepfun;

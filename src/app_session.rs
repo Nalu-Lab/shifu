@@ -688,6 +688,14 @@ fn relaunch_locked(cfg: &Config, tmux: &Tmux, name: &str, retry: bool, exact: bo
         }
         None => start_session_locked(tmux, &cfg.shifu_bin, restarted, &launch),
     };
+    // A wake, whoever asked for it (a click, a waiting message, `shifu tell`), goes in the sleep log (#513).
+    if before.asleep {
+        let (event, why) = match &launched {
+            Ok(()) => (crate::sleep_log::Event::Woke, ""),
+            Err(e) => (crate::sleep_log::Event::WakeFailed, e.as_str()),
+        };
+        crate::sleep_log::record(event, name, why);
+    }
     if launched.is_err() {
         // Nothing was started: say so, and keep only a pane that is really there to restart in. Written on the
         // record as it is now, reconciled field by field (`Agent::after_failed_relaunch`): a hook's newer id and any
@@ -1001,7 +1009,23 @@ pub fn last_lines(screen: &str, n: usize) -> String {
 /// closable (`closable`: same revision, session and pane) and the pane must still hold the very process first found
 /// there; anything else stops the close. Should it end on its own after reporting something (its SessionEnd), the
 /// close stops too: nothing newer than what the user saw is ever acted on.
+///
+/// Each outcome is a line of the sleep log (`sleep_log`, #513): slept or closed, or kept awake or left open with
+/// the reason.
 pub fn close_idle(seen: &Seen, check: &dyn Fn(&Agent) -> Res<()>) -> Res<()> {
+    let result = close_idle_now(seen, check);
+    use crate::sleep_log::Event;
+    let event = match (&result, seen.sleep) {
+        (Ok(()), true) => Event::Slept,
+        (Ok(()), false) => Event::Closed,
+        (Err(_), true) => Event::KeptAwake,
+        (Err(_), false) => Event::LeftOpen,
+    };
+    crate::sleep_log::record(event, &seen.name, result.as_ref().err().map_or("", String::as_str));
+    result
+}
+
+fn close_idle_now(seen: &Seen, check: &dyn Fn(&Agent) -> Res<()>) -> Res<()> {
     let name = seen.name.as_str();
     agent::check_name(name)?;
     let _launch = agent::Launch::begin(name)?;

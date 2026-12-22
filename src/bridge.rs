@@ -64,6 +64,10 @@ pub struct Row {
     pub queued: Option<crate::inbox::Queued>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub queue_unreadable: bool,
+    /// Why Shifu's idle sleep last left it awake during the wait it is in (#513), from the sleep log
+    /// (`sleep_log`); filled by `shifu status` only, absent when it was not refused since that wait began.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kept_awake: Option<crate::sleep_log::KeptAwake>,
     #[serde(skip)]
     pub pane: Option<String>,
     /// Its pane's process, from the same tmux query as its status.
@@ -255,7 +259,24 @@ pub fn rows() -> Vec<Row> {
 fn status_rows(agents: Vec<agent::Agent>) -> Vec<Row> {
     let mut rows = rows_of(agents, true);
     add_memory(&mut rows);
+    add_kept_awake(&mut rows, &shifu_home());
     rows
+}
+
+/// For each conversation waiting on a reply (and awake), the reason idle sleep gave when it last refused it, when
+/// that is the latest thing the sleep log says of it and came after this wait began (`Row::kept_awake`). The log is
+/// read only when such a conversation is there.
+fn add_kept_awake(rows: &mut [Row], home: &Path) {
+    let waiting = |r: &Row| r.status == Status::NeedsReply && !r.asleep;
+    if !rows.iter().any(waiting) {
+        return;
+    }
+    let latest = crate::sleep_log::latest(home);
+    for r in rows.iter_mut().filter(|r| waiting(r)) {
+        r.kept_awake = latest.get(&r.name)
+            .filter(|e| e.event == crate::sleep_log::Event::KeptAwake && e.at >= r.since)
+            .map(|e| crate::sleep_log::KeptAwake { at: e.at, reason: e.reason.clone() });
+    }
 }
 
 /// `rows` for records already read.
@@ -295,6 +316,7 @@ fn rows_of(agents: Vec<agent::Agent>, include_queue: bool) -> Vec<Row> {
             Row {
                 queue_unreadable: queue.is_err(),
                 queued: queue.unwrap_or_default(),
+                kept_awake: None,
                 progress, progress_error,
                 title: member_title.clone().unwrap_or_else(|| a.name.clone()),
                 member_title,
@@ -402,6 +424,11 @@ pub fn status_text(rows: &[Row], now: u64) -> String {
                 let why = q.reason.description();
                 out.push_str(&crate::trf!("    消息排队 {} 条，最早一条已等 {age}（{why}）。\n",
                     "    Messages queued: {}. Oldest has waited {age} ({why}).\n", q.count));
+            }
+            if let Some(kept) = &r.kept_awake {
+                let secs = now.saturating_sub(kept.at);
+                let when = if secs < 60 { crate::lang::tr("刚刚", "just now").to_string() } else { crate::trf!("{}前", "{} ago", format_age(secs)) };
+                out.push_str(&crate::trf!("    没让它睡（{when}）：{}\n", "    Kept awake ({when}): {}\n", one_line(&kept.reason, 200)));
             }
             if let Some(until) = r.snoozed_until.filter(|&until| until > now) {
                 let back = format_age((until - now).max(60));
@@ -1051,10 +1078,42 @@ mod tests {
             cwd: "/w".into(),
             queued: None,
             queue_unreadable: false,
+            kept_awake: None,
             memory: None,
             pane: Some("%1".into()),
             pane_pid: Some(1),
         }
+    }
+
+    /// Why idle sleep left a conversation awake (#513): from the sleep log, under a conversation waiting on a reply
+    /// whose latest entry is a refusal since its wait began; nothing for one that slept or was woken since, for a
+    /// refusal from an earlier wait, or for one that is not waiting on a reply.
+    #[test]
+    fn status_says_why_idle_sleep_kept_a_waiting_conversation_awake() {
+        use crate::sleep_log::{Event, record_in};
+        let home = crate::test_common::test_dir::TestDir::new("status-kept-awake");
+        let grant = "claude-a holds a computer-use approval that is still live, which waking it from sleep would end; it was left running";
+        record_in(home.path(), 1500, Event::KeptAwake, "claude-a", grant).unwrap();
+        record_in(home.path(), 1500, Event::KeptAwake, "claude-b", "claude-b still has background tasks running").unwrap();
+        record_in(home.path(), 1600, Event::Slept, "claude-b", "").unwrap();
+        record_in(home.path(), 1500, Event::KeptAwake, "claude-c", "from an earlier wait").unwrap();
+        record_in(home.path(), 1500, Event::KeptAwake, "claude-d", "a refusal while it waited").unwrap();
+        let mut rows = [
+            row("claude-a", "Grant", None, Status::NeedsReply, 1000, None),
+            row("claude-b", "Slept since", None, Status::NeedsReply, 1000, None),
+            row("claude-c", "New wait", None, Status::NeedsReply, 2000, None),
+            row("claude-d", "Working now", None, Status::Running, 1000, None),
+        ];
+        add_kept_awake(&mut rows, home.path());
+        assert_eq!(rows[0].kept_awake, Some(crate::sleep_log::KeptAwake { at: 1500, reason: grant.into() }));
+        assert!(rows[1..].iter().all(|r| r.kept_awake.is_none()), "{rows:?}");
+        let json = serde_json::to_value(&rows[0]).unwrap();
+        assert_eq!(json["kept_awake"], serde_json::json!({"at": 1500, "reason": grant}));
+        assert!(serde_json::to_value(&rows[1]).unwrap().get("kept_awake").is_none());
+        let text = status_text(&rows, 1500 + 12 * 60);
+        let line = crate::trf!("    没让它睡（{}前）：{grant}", "    Kept awake ({} ago): {grant}", format_age(12 * 60));
+        assert!(text.lines().any(|l| l == line), "{text}");
+        assert_eq!(text.matches(crate::lang::tr("没让它睡", "Kept awake")).count(), 1, "{text}");
     }
 
     #[test]
