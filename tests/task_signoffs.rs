@@ -234,6 +234,14 @@ impl PrivateTmux {
         ));
         args
     }
+    /// `worker`, run by a shell that stays the pane's root, as a Shifu terminal conversation's `'/bin/zsh' -l` does:
+    /// `/bin/sh`, whose environment macOS does not show (#537). `; true` keeps it from replacing itself with the test.
+    fn shell_worker(&self, worker: &str, steps: &str, id: Option<&str>) -> Vec<String> {
+        let mut args = self.worker(worker, steps, id);
+        let test = args.pop().unwrap();
+        args.push(format!("exec /bin/sh -c \"{}; true\"", test.strip_prefix("exec ").unwrap()));
+        args
+    }
 }
 
 fn wait_for(path: &Path) -> Option<String> {
@@ -461,6 +469,108 @@ fn only_the_askers_own_pane_withdraws_its_question_not_a_namesake_of_the_other_h
     let saved: serde_json::Value = serde_json::from_slice(&fs::read(&withdrawn).unwrap()).unwrap();
     assert_eq!(saved["reason"], "Settled in #510");
     assert!(!workbench.join("asks").exists(), "nothing was written in the workbench's home");
+}
+
+/// The same two homes, with every pane's root a shell, as in a Shifu terminal conversation (#537): macOS shows no
+/// environment for its own binaries (`/bin/zsh`, `/bin/sh`), so there the pane's root does not say whose the pane is,
+/// and the one record of the home that names the pane does. The asker withdraws from its own shell pane; the other
+/// home's namesake, from the shell pane its own home records for it, and another conversation of the asker's home,
+/// from a shell pane of its own, cannot. Where the pane's root is hidden, a pane two records name tells nobody. Nor
+/// can a shell a restarted server put in a pane of the id the asker's record still holds withdraw a question asked
+/// before it started (from the Codex review of 4f42105).
+#[test]
+fn a_terminal_conversation_withdraws_its_question_from_its_own_shell_pane_and_nobody_else_does() {
+    let tmux = PrivateTmux::new("withdraw-shell");
+    let user = tmux.user.path();
+    let workbench = user.join(".shifu");
+    let app = workbench.join("app");
+    let (desk, work, other) = (user.join("steps-desk"), user.join("steps-work"), user.join("steps-other"));
+    for dir in [&workbench.join("agents"), &app.join("agents"), &desk, &work, &other] {
+        fs::create_dir_all(dir).unwrap();
+    }
+    let text = |args: Vec<String>| tmux.run(&args.iter().map(String::as_str).collect::<Vec<_>>());
+    let mut start = vec!["new-session".to_owned(), "-d".into()];
+    start.extend(tmux.shell_worker("sign_when_asked", "desk", Some("claude-same")));
+    let ids = text(start);
+    let (desk_pane, desk_page) = ids.split_once(' ').unwrap();
+    let mut namesake = vec!["new-window".to_owned(), "-d".into()];
+    namesake.extend(tmux.shell_worker("sign_when_asked", "work", Some("claude-same")));
+    let ids = text(namesake);
+    let (work_pane, work_page) = ids.split_once(' ').unwrap();
+    let mut neighbour = vec!["new-window".to_owned(), "-d".into()];
+    neighbour.extend(tmux.shell_worker("sign_when_asked", "other", Some("terminal-b")));
+    let ids = text(neighbour);
+    let (other_pane, other_page) = ids.split_once(' ').unwrap();
+    let conversation = |home: &Path, name: &str, pane: &str, page: &str| {
+        fs::write(home.join("agents").join(format!("{name}.json")), serde_json::json!({
+            "name":name,"kind":"other","command":"terminal","cwd":"/tmp","created_at":1,"status":"idle",
+            "status_since":1,"pane_id":pane,"window_id":page
+        }).to_string()).unwrap();
+    };
+    for home in [&app, &workbench] {
+        fs::write(home.join("tmux-origin.json"), serde_json::to_vec(&(&tmux.bin, &tmux.socket)).unwrap()).unwrap();
+    }
+    conversation(&app, "claude-same", desk_pane, desk_page);
+    conversation(&workbench, "claude-same", work_pane, work_page);
+    conversation(&app, "terminal-b", other_pane, other_page);
+    let asked = Command::new(env!("CARGO_BIN_EXE_shifu"))
+        .args(["ask", "--you", "Merge PR 12?"])
+        .env("SHIFU_HOME", &app).env("HOME", user).env("SHIFU_ID", "claude-same").env("SHIFU_TMUX", "/does/not/exist")
+        .env("SHIFU_SOCKET", "unrelated").stdin(Stdio::null()).output().unwrap();
+    assert!(asked.status.success(), "{}", child::report(&asked));
+    let id = fs::read_dir(app.join("asks")).unwrap().flatten()
+        .find_map(|e| e.file_name().to_str()?.strip_suffix(".json").map(str::to_owned)).unwrap();
+    let withdrawn = app.join("asks").join(format!("{id}.withdrawn"));
+
+    let namesake = ask(&work, 1, &format!("withdraw {id}"));
+    assert!(namesake.starts_with("false "), "the other home's namesake withdrew it: {namesake}");
+    // Told apart as `terminal-b`, then refused as not the asker.
+    let neighbour = ask(&other, 1, &format!("withdraw {id}"));
+    assert!(neighbour.starts_with("false ") && (neighbour.contains("asked by another conversation") || neighbour.contains("别的对话问的")),
+        "another conversation of the home: {neighbour}");
+    assert!(!withdrawn.exists());
+    let mut step = 1;
+    if cfg!(target_os = "macos") {
+        // What this test is about: the shell at the root of the pane shows macOS no environment, `SHIFU_ID` included.
+        let root = tmux.run(&["display-message", "-p", "-t", desk_pane, "#{pane_pid}"]);
+        let shown = Command::new("/bin/ps").args(["-E", "-ww", "-o", "command=", "-p", &root]).output().unwrap();
+        let shown = String::from_utf8_lossy(&shown.stdout);
+        // Its arguments only: printing more could put the inherited environment in the test's log.
+        let (shell, hidden) = (shown.starts_with("/bin/sh"), !shown.contains("SHIFU_ID="));
+        assert!(shell && hidden, "the pane's root: /bin/sh {shell}, environment hidden {hidden}");
+        conversation(&app, "terminal-c", desk_pane, desk_page);
+        let shared = ask(&desk, step, &format!("withdraw {id}"));
+        assert!(shared.starts_with("false "), "withdrew from a pane two records name: {shared}");
+        assert!(!withdrawn.exists());
+        fs::remove_file(app.join("agents/terminal-c.json")).unwrap();
+        step += 1;
+    }
+    let own = ask(&desk, step, &format!("withdraw {id}"));
+    assert!(own.starts_with("true "), "the asker could not withdraw it from its own shell pane: {own}");
+    let saved: serde_json::Value = serde_json::from_slice(&fs::read(&withdrawn).unwrap()).unwrap();
+    assert_eq!(saved["reason"], "Settled in #510");
+    assert!(!workbench.join("asks").exists(), "nothing was written in the workbench's home");
+
+    // Another question, then the server starts again (nothing clears the records here) a second later, and its first
+    // pane, a shell of nobody's, gets the id the asker's record still holds.
+    let asked = Command::new(env!("CARGO_BIN_EXE_shifu"))
+        .args(["ask", "--you", "Close issue 7?"])
+        .env("SHIFU_HOME", &app).env("HOME", user).env("SHIFU_ID", "claude-same").env("SHIFU_TMUX", "/does/not/exist")
+        .env("SHIFU_SOCKET", "unrelated").stdin(Stdio::null()).output().unwrap();
+    assert!(asked.status.success(), "{}", child::report(&asked));
+    let later = fs::read_dir(app.join("asks")).unwrap().flatten()
+        .find_map(|e| e.file_name().to_str()?.strip_suffix(".json").filter(|q| *q != id).map(str::to_owned)).unwrap();
+    std::thread::sleep(Duration::from_millis(1100));
+    tmux.run(&["kill-server"]);
+    let stale = user.join("steps-stale");
+    fs::create_dir(&stale).unwrap();
+    let mut again = vec!["new-session".to_owned(), "-d".into()];
+    again.extend(tmux.shell_worker("sign_when_asked", "stale", None));
+    let ids = text(again);
+    assert_eq!(ids.split_once(' ').unwrap().0, desk_pane, "the new server's first pane has the asker's old id");
+    let taken = ask(&stale, 1, &format!("withdraw {later}"));
+    assert!(taken.starts_with("false "), "a shell started after the question withdrew it: {taken}");
+    assert!(!app.join("asks").join(format!("{later}.withdrawn")).exists());
 }
 
 #[test]

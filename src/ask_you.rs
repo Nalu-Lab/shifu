@@ -10,7 +10,8 @@
 //! and the question can be answered again.
 //!
 //! The conversation that asked can take the question back while it has no answer that counts (#518): `shifu ask --you
-//! --withdraw <id> [reason]`, run in its own pane (verified as a conversation's sign-off is), makes `<id>.withdrawn`,
+//! --withdraw <id> [reason]`, run in its own pane (verified as a conversation's sign-off is, and in a terminal
+//! conversation's shell pane by the pane's record, `sign::withdrawer`), makes `<id>.withdrawn`,
 //! under the lock an answer is claimed under. A withdrawn question is
 //! no longer open (`open_asks`), the record shows it as withdrawn, and an answer to it is refused.
 
@@ -189,12 +190,13 @@ fn cmd_withdraw(args: &[String]) -> Res<()> {
     let (id, reason) = parse_withdraw(args)?;
     let home = shifu_home();
     // Who is asking is told by the pane it runs in, as for a conversation's sign-off (`sign::signer`), never by its
-    // `SHIFU_ID`: a conversation of another home (the terminal workbench's) can have the same name.
-    let caller = crate::sign::signer(&home).map_err(|_| crate::lang::tr(
+    // `SHIFU_ID`: a conversation of another home (the terminal workbench's) can have the same name. A terminal
+    // conversation's pane, whose shell macOS shows no environment of, is told by its record (#537).
+    let (caller, shell_started) = crate::sign::withdrawer(&home).map_err(|_| crate::lang::tr(
         "无法核实是哪个对话在撤回；只有提问的对话能在它自己的 Shifu 窗格里撤回问题",
         "Could not verify which conversation is withdrawing; only the conversation that asked can withdraw its question, from its own Shifu pane"))?;
     let caller = agent::load(&caller)?.ok_or("conversation disappeared")?;
-    withdraw(&home, &caller, &id, reason.as_deref())?;
+    withdraw(&home, &caller, shell_started, &id, reason.as_deref())?;
     println!("{}", crate::trf!("已撤回问题 {id}，它不再等本人回答。", "Withdrew question {id}; it no longer waits for the person."));
     Ok(())
 }
@@ -202,9 +204,11 @@ fn cmd_withdraw(args: &[String]) -> Res<()> {
 /// Withdraw question `id` of `home` for `caller`, the conversation running the command as its pane tells
 /// (`cmd_withdraw`): only the conversation that asked it (its name, and made by the time it asked: a name goes to a
 /// new conversation once the old one is gone), in any of its sessions, and only while the question has no answer that
-/// counts. Decided under the question's lock, the one `answer` claims under, so an answer and a withdrawal never both
-/// win.
-pub(crate) fn withdraw(home: &Path, caller: &Agent, id: &str, reason: Option<&str>) -> Res<()> {
+/// counts. A pane told by its record alone (a terminal conversation's shell, `sign::withdrawer`) comes with when its
+/// shell started, `shell_started`: only a shell that was there when the question was asked counts, so not one a
+/// restarted tmux server put in a pane of the same id since (#537). Decided under the question's lock, the one
+/// `answer` claims under, so an answer and a withdrawal never both win.
+pub(crate) fn withdraw(home: &Path, caller: &Agent, shell_started: Option<u64>, id: &str, reason: Option<&str>) -> Res<()> {
     if !id.starts_with("ask-") || !id.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-') {
         return Err(crate::trf!("不是提问编号：{id}", "Not a question id: {id}"));
     }
@@ -228,6 +232,10 @@ pub(crate) fn withdraw(home: &Path, caller: &Agent, id: &str, reason: Option<&st
     // A record from before `at` was kept (0) says only the name.
     if ask.asker.as_deref() != Some(caller.name.as_str()) || ask.at != 0 && caller.created_at > ask.at {
         return Err(crate::trf!("问题 {id} 是别的对话问的；只有提问的对话能撤回", "Question {id} was asked by another conversation; only the one that asked can withdraw it"));
+    }
+    if shell_started.is_some_and(|started| ask.at == 0 || started > ask.at) {
+        return Err(crate::trf!("这个窗格的 shell 是在问题 {id} 问过之后才启动的，无法核实是提问的对话；请在提问时的那个 shell 里撤回",
+            "This pane's shell started after question {id} was asked, so it cannot be verified as the conversation that asked; withdraw it from the shell it was asked in"));
     }
     if withdrawn(&dir, id) {
         return Err(crate::trf!("问题 {id} 已经撤回了", "Question {id} was already withdrawn"));
