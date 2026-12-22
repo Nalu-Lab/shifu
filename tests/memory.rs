@@ -950,48 +950,19 @@ fn only_what_is_safe_to_stop_may_run_under_a_sleep() {
     assert_eq!(app_session::strays(&claude[1..], 100), vec![100], "a list without the agent vouches for nothing");
 }
 
-/// A finished Codex conversation as it ran on 2026-12-21 (#512): Codex from the ChatGPT app with its two `node_repl`
-/// servers and its code-mode host, each a direct child in a group of its own, kept it awake for good. Those are its own
-/// helpers now, told by the exact file, in the same app as the Codex that started them; nothing else changes.
+/// Codex from the ChatGPT app, as a finished conversation ran on 2026-12-21: its two `node_repl` servers and its
+/// code-mode host, each a direct child in a group of its own, keep it awake (#512). Both hold work and state a sleep
+/// would lose and a wake does not bring back: the review of #527 kept a yielded code-mode cell running in the installed
+/// host and lost it, and its stored values, when the host was stopped.
 #[test]
-fn codex_s_own_helpers_do_not_keep_it_awake() {
+fn codex_s_own_helpers_still_keep_it_awake() {
     let res = "/Applications/ChatGPT.app/Contents/Resources";
-    let child = |pid: i32, ppid: i32, exe: &str| app_session::Proc { pid, ppid, pgid: pid, zombie: false, exe: Some(exe.into()) };
-    let mut codex = vec![
+    let child = |pid: i32, exe: &str| app_session::Proc { pid, ppid: 100, pgid: pid, zombie: false, exe: Some(exe.into()) };
+    let codex = [
         app_session::Proc { pid: 100, ppid: 50, pgid: 100, zombie: false, exe: Some(format!("{res}/codex-cli/CodexCLI.app/Contents/MacOS/codex")) },
-        child(101, 100, &format!("{res}/cua_node/bin/node_repl")),
-        child(102, 100, &format!("{res}/cua_node/bin/node_repl")),
-        child(103, 100, &format!("{res}/codex-cli/bin/codex-code-mode-host")),
+        child(101, &format!("{res}/cua_node/bin/node_repl")),
+        child(102, &format!("{res}/cua_node/bin/node_repl")),
+        child(103, &format!("{res}/codex-cli/bin/codex-code-mode-host")),
     ];
-    assert!(app_session::strays(&codex, 100).is_empty());
-    // Still strays: the plugin's server Codex runs with Homebrew's Node (as on that Mac), the app's own general Node,
-    // what a helper starts (node_repl's JavaScript runs in a Node process of its own), a helper's file run by a job the
-    // agent started (not a direct child), one from another app or folder, one whose file is unknown, and the same
-    // files under an agent that is not that Codex.
-    codex.push(child(104, 100, "/opt/homebrew/Cellar/node/26.13.1/bin/node"));
-    codex.push(child(105, 100, &format!("{res}/cua_node/bin/node")));
-    codex.push(child(106, 101, &format!("{res}/cua_node/bin/node")));
-    codex.push(child(107, 103, "/bin/sleep"));
-    codex.push(child(108, 100, "/bin/zsh"));
-    codex.push(child(109, 108, &format!("{res}/cua_node/bin/node_repl")));
-    codex.push(child(110, 100, "/tmp/Other.app/Contents/Resources/cua_node/bin/node_repl"));
-    codex.push(child(111, 100, "/tmp/cua_node/bin/node_repl"));
-    codex.push(app_session::Proc { pid: 112, ppid: 100, pgid: 112, zombie: false, exe: None });
-    let mut found = app_session::strays(&codex, 100);
-    found.sort();
-    assert_eq!(found, (104..=112).collect::<Vec<_>>());
-    // The app installed elsewhere is the same Codex, with its helpers beside it.
-    let elsewhere = "/Users/x/Applications/ChatGPT.app/Contents/Resources";
-    let moved = [
-        app_session::Proc { exe: Some(format!("{elsewhere}/codex-cli/CodexCLI.app/Contents/MacOS/codex")), ..codex[0].clone() },
-        child(101, 100, &format!("{elsewhere}/codex-cli/bin/codex-code-mode-host")),
-        child(102, 100, &format!("{res}/codex-cli/bin/codex-code-mode-host")),
-    ];
-    assert_eq!(app_session::strays(&moved, 100), vec![102], "a helper of another install is not this Codex's");
-    // An agent whose own file is unknown (replaced by an update since it started) or is not that Codex names no helpers.
-    for agent in [None, Some("/Users/x/.local/bin/claude".to_string()), Some("/opt/homebrew/bin/codex".to_string()), Some(format!("{res}/codex-cli/bin/codex"))] {
-        let tree = [app_session::Proc { exe: agent.clone(), ..codex[0].clone() }, codex[1].clone(), codex[3].clone()];
-        assert_eq!(app_session::strays(&tree, 100), vec![101, 103], "{agent:?}");
-    }
-    assert!(app_session::own_helpers("/codex-cli/CodexCLI.app/Contents/MacOS/codex").is_empty(), "not inside an app");
+    assert_eq!(app_session::strays(&codex, 100), vec![101, 102, 103]);
 }

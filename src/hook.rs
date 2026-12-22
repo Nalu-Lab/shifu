@@ -311,9 +311,10 @@ pub fn apply_event(agent: &Agent, event: &str, input: &HookInput, now: u64) -> A
         agent.waiting_for.clone()
     };
     // Claude compacts a conversation left idle by itself, about an hour after its last turn, and reports it as a start
-    // from a compaction of the same session (#512): the turn that finished is still finished, and stays so.
-    let compacted = event == "SessionStart" && input.source.as_deref() == Some("compact") && !input.from_sub_agent
-        && input.session_id.is_some() && input.session_id == agent.session_id;
+    // from a compaction of the same session (#512): the turn that finished is still finished, and stays so. Only for
+    // Claude, and only when the event reports no background work still going.
+    let compacted = agent.kind == agent::Kind::Claude && event == "SessionStart" && input.source.as_deref() == Some("compact")
+        && !input.from_sub_agent && !input.background_work && input.session_id.is_some() && input.session_id == agent.session_id;
     // A finished turn of the conversation itself; any other event, a sub-agent's Stop included, clears it.
     next.turn_done = (status == Status::NeedsReply && matches!(event, "Stop" | "StopFailure") && !input.from_sub_agent && !input.background_work)
         || (compacted && agent.turn_done && agent.status == Status::NeedsReply && status == Status::NeedsReply);
@@ -1006,6 +1007,10 @@ mod tests {
         assert!(!step(&a, "SessionStart", r#"{"session_id":"another","source":"compact"}"#, 4_300).turn_done);
         assert!(!step(&a, "SessionStart", r#"{"source":"compact"}"#, 4_300).turn_done, "no session named");
         assert!(!step(&a, "SessionStart", &format!(r#"{{{s},"source":"compact","agent_id":"sub-1"}}"#), 4_300).turn_done);
+        assert!(!step(&a, "SessionStart", &format!(r#"{{{s},"source":"compact","fullyIdle":false}}"#), 4_300).turn_done, "background work reported");
+        for kind in [Kind::Codex, Kind::CodeBuddy, Kind::Kimi] {
+            assert!(!step(&Agent { kind, ..a.clone() }, "SessionStart", &compact, 4_300).turn_done, "only Claude: {kind:?}");
+        }
         for source in ["startup", "resume", "clear"] {
             assert!(!step(&a, "SessionStart", &format!(r#"{{{s},"source":"{source}"}}"#), 4_300).turn_done, "{source}");
         }
