@@ -41,6 +41,10 @@ pub const DEFAULT_DURATION: Duration = Duration::from_secs(2 * 3600);
 pub const MAX_DURATION: Duration = Duration::from_secs(24 * 3600);
 /// A request nobody answered within this long is dropped; the agent asks again.
 pub const REQUEST_LIFETIME: Duration = Duration::from_secs(24 * 3600);
+/// How long `request --wait` waits for the person's answer when `--timeout` is not given (at most `MAX_DURATION`).
+pub const DEFAULT_WAIT: Duration = Duration::from_secs(30 * 60);
+/// How often `request --wait` reads the request and grant files.
+pub const WAIT_POLL: Duration = Duration::from_secs(1);
 const MAX_APPS: usize = 20;
 const MAX_REASON: usize = 500;
 const FILE_LIMIT: u64 = 64 * 1024;
@@ -266,8 +270,11 @@ pub fn parse_apps(text: &str) -> Result<Vec<String>, String> {
 }
 
 /// `30m`, `2h` or `90m`; from one minute to 24 hours.
-pub fn parse_duration(text: &str) -> Result<Duration, String> {
-    let bad = || crate::trf!("--for 需要像 30m 或 2h 这样的时长（最长 24h），收到 {text}", "--for needs a duration like 30m or 2h (at most 24h), got {text}");
+pub fn parse_duration(text: &str) -> Result<Duration, String> { parse_duration_of("--for", text) }
+
+/// `parse_duration` for option `flag`, which its error names.
+fn parse_duration_of(flag: &str, text: &str) -> Result<Duration, String> {
+    let bad = || crate::trf!("{flag} 需要像 30m 或 2h 这样的时长（最长 24h），收到 {text}", "{flag} needs a duration like 30m or 2h (at most 24h), got {text}");
     let text = text.trim();
     let (digits, unit) = match (text.strip_suffix('m'), text.strip_suffix('h')) {
         (Some(digits), _) => (digits, 60),
@@ -286,8 +293,13 @@ fn clean_reason(text: &str) -> String {
 }
 
 /// `shifu computer request`'s options, and an explicit `--session`.
-pub fn parse_ask(args: &[String]) -> Result<(Ask, Option<String>), String> {
+pub fn parse_ask(args: &[String]) -> Result<(Ask, Option<String>), String> { parse_request(args).map(|(ask, session, _)| (ask, session)) }
+
+/// `parse_ask`, and how long `--wait` waits for the person's answer (`--timeout`, `DEFAULT_WAIT` when not given;
+/// `None` without `--wait`).
+pub fn parse_request(args: &[String]) -> Result<(Ask, Option<String>, Option<Duration>), String> {
     let (mut apps, mut foreground, mut menubar, mut duration, mut reason, mut session) = (None, false, false, None, None, None);
+    let (mut wait, mut timeout) = (false, None);
     let mut words = args.iter();
     while let Some(flag) = words.next() {
         let mut value = || words.next().cloned().ok_or_else(|| crate::trf!("{flag} 缺少值", "{flag} needs a value"));
@@ -295,14 +307,17 @@ pub fn parse_ask(args: &[String]) -> Result<(Ask, Option<String>), String> {
             "--json" => {}
             "--foreground" => foreground = true,
             "--menubar" => menubar = true,
+            "--wait" => wait = true,
             "--app" if apps.is_none() => apps = Some(parse_apps(&value()?)?),
             "--for" if duration.is_none() => duration = Some(parse_duration(&value()?)?),
             "--reason" if reason.is_none() => reason = Some(clean_reason(&value()?)),
             "--session" if session.is_none() => session = Some(value()?),
-            "--app" | "--for" | "--reason" | "--session" => return Err(crate::trf!("选项重复：{flag}", "Repeated option: {flag}")),
+            "--timeout" if timeout.is_none() => timeout = Some(parse_duration_of("--timeout", &value()?)?),
+            "--app" | "--for" | "--reason" | "--session" | "--timeout" => return Err(crate::trf!("选项重复：{flag}", "Repeated option: {flag}")),
             _ => return Err(crate::trf!("不认识的选项 {flag}", "Unknown option {flag}")),
         }
     }
+    if timeout.is_some() && !wait { return Err(crate::lang::tr("--timeout 只和 --wait 一起用", "--timeout goes with --wait").into()); }
     // The menu bar alone names no app.
     let apps = match apps {
         Some(apps) => apps,
@@ -310,7 +325,7 @@ pub fn parse_ask(args: &[String]) -> Result<(Ask, Option<String>), String> {
         None => return Err(crate::lang::tr("用 --app <bundle-id>[,…] 说明要操作哪些应用（只看菜单栏时用 --menubar）", "Name the apps with --app <bundle-id>[,…] (or --menubar for the menu bar alone)").into()),
     };
     let reason = reason.filter(|r| !r.is_empty()).ok_or(crate::lang::tr("用 --reason <文字> 告诉本人为什么要操作这些应用", "Tell the person why with --reason <text>"))?;
-    Ok((Ask { apps, foreground, menubar, duration: duration.unwrap_or(DEFAULT_DURATION), reason }, session))
+    Ok((Ask { apps, foreground, menubar, duration: duration.unwrap_or(DEFAULT_DURATION), reason }, session, wait.then(|| timeout.unwrap_or(DEFAULT_WAIT))))
 }
 
 fn request_id(now: SystemTime) -> Result<String, String> {
@@ -320,7 +335,8 @@ fn request_id(now: SystemTime) -> Result<String, String> {
 
 fn safe_id(id: &str) -> bool { (1..=40).contains(&id.len()) && id.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b) || b == b'-') }
 
-fn human_duration(d: Duration) -> String {
+/// `90m` or `2h`, as `--for` and `--timeout` take it.
+pub fn human_duration(d: Duration) -> String {
     let minutes = d.as_secs() / 60;
     if minutes.is_multiple_of(60) { format!("{}h", minutes / 60) } else { format!("{minutes}m") }
 }
@@ -364,6 +380,68 @@ pub fn request_with(dir: &Path, caller: &Caller, card: &Card, token: &str, task:
         "Wait for the person to approve it in the Shifu desktop app (menu Computer Use…); until then every shifu computer read and action is refused (grant_required). Do not ask again or get around it; once approved, run your command again");
     Ok(json!({"ok":true,"result":{"requestId":id,"conversation":caller.name,"apps":ask.apps,"foreground":ask.foreground,"menubar":ask.menubar,
         "for":human_duration(ask.duration),"state":"waiting","nextStep":next}}))
+}
+
+/// What has become of request `id`, which the holder of `token` filed at `since` or later, by the files alone:
+/// `None` while it waits for the person (`request --wait`). Approved (the request gone, and the token's grant
+/// approved at `since` or later): `request`'s answer with `state: "approved"`, or why that grant no longer holds.
+/// Gone otherwise: replaced by a newer request of the same token, dropped unanswered after `REQUEST_LIFETIME`, or
+/// turned down by the person, each a refusal of its own.
+pub fn answer(dir: &Path, id: &str, token: &str, since: SystemTime, now: SystemTime) -> Option<Value> {
+    let path = dir.join(REQUESTS).join(format!("{id}.json"));
+    let expired = || wait_refusal(id, "grant_request_expired", crate::trf!("申请 {id} 一天内没有人处理，已失效。还需要的话重新申请",
+        "Nobody answered request {id} within a day, so it lapsed. If you still need it, ask again"), "request_grant");
+    match fs::symlink_metadata(&path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        // There (or not to be told): waiting, unless it is too old to be approved.
+        _ => {
+            let stale = read_small(&path).and_then(|t| serde_json::from_str::<Value>(&t).ok()).is_some_and(|v| pending(&path, &v, now).is_none());
+            return stale.then(expired);
+        }
+    }
+    let hash = sha256_hex(token);
+    // `approvedAt` is written to the millisecond.
+    let since = UNIX_EPOCH + Duration::from_millis(since.duration_since(UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64));
+    let approved = read_small(&grant_path(dir, &hash)).and_then(|t| serde_json::from_str::<Value>(&t).ok())
+        .is_some_and(|g| g["tokenSha256"] == hash.as_str() && g["approvedAt"].as_str().and_then(parse_time).is_some_and(|at| at >= since));
+    if approved {
+        let generation = match record::read_control(dir) { Ok(control) => control.generation, Err(e) => return Some(record::stopped_refusal(Some(e))) };
+        return Some(match find(dir, &[token.to_string()], generation, now) {
+            Ok(grant) => json!({"ok":true,"result":{"requestId":id,"conversation":grant.conversation,"apps":grant.apps,"foreground":grant.foreground,
+                "menubar":grant.menubar,"expiresAt":record::iso_time(grant.expires_at),"state":"approved",
+                "nextStep":crate::lang::tr("本人已批准；现在运行原来的命令", "The person approved it; run your command now")}}),
+            Err(denial) => denial_refusal(&denial),
+        });
+    }
+    if json_files(&dir.join(REQUESTS)).iter().any(|(_, value)| value["tokenSha256"] == hash.as_str()) {
+        return Some(wait_refusal(id, "grant_request_replaced", crate::trf!("申请 {id} 已被这个对话后来的一次申请替换；等那一次的答复",
+            "Request {id} was replaced by a newer request from this conversation; wait for the answer to that one"), "wait_for_approval"));
+    }
+    if now.duration_since(since).is_ok_and(|age| age > REQUEST_LIFETIME) { return Some(expired()); }
+    Some(wait_refusal(id, "grant_denied", crate::trf!("本人拒绝了申请 {id}，没有授权。不要重复申请，也不要绕过；告诉本人，只有本人希望继续时才重新申请",
+        "The person turned down request {id}; nothing was granted. Do not ask again or get around it; tell the person, and ask again only if they want you to continue"), "stop"))
+}
+
+/// `request --wait`: reads what has become of request `id` (`answer`) every `poll` until it is known, or until
+/// `timeout` has passed by the wall clock (a Mac asleep meanwhile counts), when the request stays open.
+pub fn wait_for_answer(dir: &Path, id: &str, token: &str, since: SystemTime, timeout: Duration, poll: Duration) -> Value {
+    let deadline = SystemTime::now() + timeout;
+    loop {
+        let now = SystemTime::now();
+        if let Some(answer) = answer(dir, id, token, since, now) { return answer; }
+        let Ok(left) = deadline.duration_since(now) else { break };
+        if left.is_zero() { break; }
+        std::thread::sleep(poll.min(left));
+    }
+    let waited = human_duration(timeout);
+    wait_refusal(id, "grant_wait_timeout", crate::trf!("等了 {waited}，申请 {id} 还在等本人批准；申请仍然有效，本人随时可以批准。告诉本人你在等；要接着等，再运行一次同样的 request --wait（新卡片替换这一张）",
+        "Request {id} is still waiting for the person after {waited}; it stays open, and the person can still approve it. Tell the person you are waiting; to keep waiting, run the same request with --wait again (its card replaces this one)"), "wait_for_approval")
+}
+
+fn wait_refusal(id: &str, code: &str, message: String, next_step: &str) -> Value {
+    let mut refused = refusal(code, message, next_step);
+    refused["result"]["requestId"] = json!(id);
+    refused
 }
 
 /// Every `*.json` in `folder` that is a regular file holding a JSON object, with its path.

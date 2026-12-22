@@ -177,8 +177,9 @@ pub const HELP: &str = "shifu computer — 操作本机窗口，不依赖 Orca
   install                       把 Shifu 自带的辅助程序装到 ~/Applications（首次操作时也会自动装）
   capabilities / list-apps / permissions / stop
   stop-all                      让所有 Agent 停止改变屏幕（任何人可用）；resume 由本人恢复，macOS 确认本人
-  request --app <bundle-id>[,…] [--foreground] [--menubar] [--for 2h] --reason <为什么>
+  request --app <bundle-id>[,…] [--foreground] [--menubar] [--for 2h] [--wait [--timeout 30m]] --reason <为什么>
                                 申请操作这些应用（--menubar：另外看菜单栏；只看菜单栏时可不给 --app），由本人在 Shifu 桌面应用里批准（最长 24h）；
+                                --wait 一直等到本人批准或拒绝再返回（默认最多等 30m，最长 24h）；
                                 授权绑定 Shifu 启动 Agent 时给的令牌 SHIFU_COMPUTER_TOKEN
   revoke [--conversation <名字> | --all]   收回授权（任何人可用）；不加选项收回自己令牌的
   list-windows --app <bundle-id|pid:PID|应用名>
@@ -235,9 +236,10 @@ pub const HELP_EN: &str = "shifu computer — operate windows on this Mac, witho
   install                       install the helper Shifu ships into ~/Applications (also done on first use)
   capabilities / list-apps / permissions / stop
   stop-all                      stop every agent from changing the screen (anyone may); resume is the person's, confirmed by macOS
-  request --app <bundle-id>[,…] [--foreground] [--menubar] [--for 2h] --reason <why>
+  request --app <bundle-id>[,…] [--foreground] [--menubar] [--for 2h] [--wait [--timeout 30m]] --reason <why>
                                 ask to operate these apps (--menubar: also look at the menu bar; --app may be left out for the menu bar alone);
                                 the person approves in the Shifu desktop app (24h at most);
+                                --wait returns only once the person approves or denies it (waits 30m by default, 24h at most);
                                 bound to the token Shifu gave the agent at start, SHIFU_COMPUTER_TOKEN
   revoke [--conversation <name> | --all]   take grants back (anyone may); with neither, your token's own
   list-windows --app <bundle-id|pid:PID|app name>
@@ -372,9 +374,22 @@ pub fn run(args: &[String]) -> Result<(), String> {
             return Ok(());
         }
         if args[0] == "request" {
-            let response = ask_for_grant(&args[1..], grants::env_token())?;
+            let wait = grants::parse_request(&args[1..])?.2;
+            let token = grants::env_token();
+            let since = std::time::SystemTime::now();
+            let mut response = ask_for_grant(&args[1..], token.clone())?;
+            // `--wait`: the person's answer, read from the request and grant files; nothing else is started.
+            let asked = response["result"]["requestId"].as_str().filter(|_| response["ok"] == true).map(str::to_string);
+            if let (Some(timeout), Some(token), Some(id)) = (wait, token.as_deref(), asked.as_deref()) {
+                let most = grants::human_duration(timeout);
+                eprintln!("{}", crate::trf!("正在等本人在 Shifu 桌面应用里答复申请 {id}（最多 {most}）…", "Waiting up to {most} for the person to answer request {id} in the Shifu desktop app…"));
+                response = grants::wait_for_answer(&record::fixed_dir()?, id, token, since, timeout, grants::WAIT_POLL);
+            }
             println!("{}", serde_json::to_string_pretty(&response).map_err(|e| e.to_string())?);
-            if response["ok"] == false { return Err(crate::lang::tr("没有申请，原因见上方 error", "Nothing was asked; see error above").into()); }
+            if response["ok"] == false {
+                if asked.is_some() { return Err(crate::lang::tr("没有拿到授权，原因见上方 error", "No grant; see error above").into()); }
+                return Err(crate::lang::tr("没有申请，原因见上方 error", "Nothing was asked; see error above").into());
+            }
             return Ok(());
         }
         if args[0] == "revoke" {

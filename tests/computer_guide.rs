@@ -26,7 +26,7 @@ fn common_guide_is_available_without_a_native_helper() {
     assert_eq!(value["version"], 1);
     let guide = value["guide"].as_str().unwrap();
     assert_eq!(String::from_utf8(plain.stdout).unwrap().trim(), guide.trim());
-    for command in ["capabilities", "list-windows", "get-app-state", "--window-id", "--session", "--wait-for", "--expect-path", "--restore-window", "observation_failed", "screenshot", "treeDiff", "baselineSnapshotId", "--full-tree", "--background-only"] {
+    for command in ["capabilities", "list-windows", "get-app-state", "--window-id", "--session", "--wait-for", "--expect-path", "--restore-window", "observation_failed", "screenshot", "treeDiff", "baselineSnapshotId", "--full-tree", "--background-only", "grant_wait_timeout"] {
         assert!(guide.contains(command), "guide must explain {command}");
     }
     assert!(!run(&["--app", "unused"]).status.success());
@@ -406,4 +406,66 @@ fn grants_follow_the_launch_of_the_token() {
     std::fs::write(workbench.join("tasks.json"), r#"{"tasks":[{"id":"t-work","name":"Work","agents":[]},{"id":"t-new","name":"New","agents":["claude-same"]}]}"#).unwrap();
     assert_eq!(code(&work_token), "grant_scope");
     let _ = std::fs::remove_dir_all(&root);
+}
+
+/// `request --wait` through the real CLI: it files the request as without it, then returns only once the person has
+/// answered, with the grant or with the denial, having started nothing (no relay, no helper).
+// Debug builds only: a release CLI ignores SHIFU_COMPUTER_TEST_FIXED_HOME and would use the person's grants.
+#[cfg(all(target_os = "macos", debug_assertions))]
+#[test]
+fn request_wait_returns_with_the_persons_answer() {
+    use shifu::computer::grants;
+    use std::io::Read;
+    use std::time::{Duration, Instant, SystemTime};
+    /// The waiting CLI, ended if the test gives up on it.
+    struct Waiting(std::process::Child);
+    impl Drop for Waiting {
+        fn drop(&mut self) { let _ = self.0.kill(); let _ = self.0.wait(); }
+    }
+    let fixed = own_home().join("computer-fixed-wait");
+    let _ = std::fs::remove_dir_all(&fixed);
+    let token = grants::new_token().unwrap();
+    grants::register_launch(&fixed, &token, &own_home(), "waiter", None, SystemTime::now()).unwrap();
+    let request = |extra: &[&str]| Command::new(env!("CARGO_BIN_EXE_shifu")).env("SHIFU_HOME", own_home()).env("SHIFU_COMPUTER_TEST_FIXED_HOME", &fixed)
+        .env("SHIFU_COMPUTER_HOME", own_home().join("computer-wait")).env_remove("SHIFU_ID")
+        .env("SHIFU_COMPUTER_HELPER", "/nonexistent/wait-helper").env("SHIFU_COMPUTER_TOKEN", &token)
+        .args(["computer", "request", "--app", "com.apple.TextEdit", "--reason", "fill in the form"]).args(extra)
+        .stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped()).spawn().unwrap();
+    // Starts `request --wait`, answers the request it files once it is waiting, and reads what it printed.
+    let answered = |answer: &dyn Fn(&str)| -> (bool, serde_json::Value, String, String) {
+        let mut child = Waiting(request(&["--wait", "--timeout", "1m"]));
+        let deadline = Instant::now() + Duration::from_secs(30);
+        let id = loop {
+            if let Some(waiting) = grants::list_requests(&fixed, SystemTime::now()).first() { break waiting["id"].as_str().unwrap().to_string(); }
+            assert!(Instant::now() < deadline && child.0.try_wait().unwrap().is_none(), "no request was filed");
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        std::thread::sleep(Duration::from_millis(300));
+        assert!(child.0.try_wait().unwrap().is_none(), "it returned before the person answered");
+        answer(&id);
+        let status = loop {
+            if let Some(status) = child.0.try_wait().unwrap() { break status; }
+            assert!(Instant::now() < deadline, "it did not return once the person answered");
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        let (mut out, mut err) = (String::new(), String::new());
+        child.0.stdout.take().unwrap().read_to_string(&mut out).unwrap();
+        child.0.stderr.take().unwrap().read_to_string(&mut err).unwrap();
+        (status.success(), serde_json::from_str(&out).unwrap_or_else(|e| panic!("{e}: {out}")), err, id)
+    };
+    let (ok, value, stderr, id) = answered(&|id| { grants::approve(&fixed, id, SystemTime::now()).unwrap(); });
+    assert!(ok, "{value} {stderr}");
+    assert_eq!((&value["result"]["state"], &value["result"]["requestId"], &value["result"]["apps"]),
+        (&serde_json::json!("approved"), &serde_json::json!(id), &serde_json::json!(["com.apple.TextEdit"])), "{value}");
+    assert!(stderr.contains(&id), "it says what it waits for: {stderr}");
+    assert!(!stderr.contains("nonexistent") && !stderr.contains("not installed") && !stderr.contains("还没安装"), "a helper was looked for: {stderr}");
+    // Asking again and being turned down: the grant it already holds is not taken for the answer.
+    let (ok, value, _, id) = answered(&|id| grants::deny(&fixed, id).unwrap());
+    assert!(!ok, "{value}");
+    assert_eq!((&value["error"]["code"], &value["result"]["requestId"]), (&serde_json::json!("grant_denied"), &serde_json::json!(id)), "{value}");
+    // --timeout without --wait asks nothing.
+    let output = request(&["--timeout", "5m"]).wait_with_output().unwrap();
+    assert!(!output.status.success() && String::from_utf8_lossy(&output.stderr).contains("--timeout"), "{}", String::from_utf8_lossy(&output.stderr));
+    assert!(grants::list_requests(&fixed, SystemTime::now()).is_empty());
+    let _ = std::fs::remove_dir_all(&fixed);
 }
