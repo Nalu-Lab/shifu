@@ -120,6 +120,11 @@ fn asleep_fixture(scenario: &str) {
         fs::remove_file(home.join("launch.txt")).unwrap();
         assert!(!tell(NAME).status.success());
         assert!(home.join("launch.txt").exists(), "tried to wake it again");
+        // Each failed wake is in the sleep log (#513), with why; the one that had only ended was never woken.
+        let log = shifu::sleep_log::entries(&home);
+        assert_eq!(log.iter().map(|e| (e.event, e.name.as_str())).collect::<Vec<_>>(),
+            [(shifu::sleep_log::Event::WakeFailed, NAME), (shifu::sleep_log::Event::WakeFailed, NAME)], "{log:?}");
+        assert!(log.iter().all(|e| !e.reason.is_empty()), "{log:?}");
         return;
     }
     let out = tell(NAME);
@@ -128,6 +133,10 @@ fn asleep_fixture(scenario: &str) {
     assert!(launch.contains("saved-conversation"), "{launch}");
     let woken = agent::load(NAME).unwrap().unwrap();
     assert!(!woken.asleep && woken.status != Status::Exited, "{woken:?}");
+    // The wake is in the sleep log (#513); the one that had only ended was never woken.
+    let log = shifu::sleep_log::entries(&home);
+    assert_eq!(log.iter().map(|e| (e.event, e.name.as_str(), e.reason.as_str())).collect::<Vec<_>>(),
+        [(shifu::sleep_log::Event::Woke, NAME, "")], "{log:?}");
     let queued = fs::read_dir(home.join(format!("inbox/{NAME}"))).unwrap().filter_map(|e| e.ok())
         .any(|e| fs::read_to_string(e.path()).is_ok_and(|t| t.contains("are you there?")));
     assert!(queued, "the message is queued for it");

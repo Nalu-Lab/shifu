@@ -725,6 +725,19 @@ fn sleep_marks_it_asleep_and_spares_one_serving_a_port() {
     closing.join().unwrap().unwrap();
     let ended = agent::load(&ending.name).unwrap().unwrap();
     assert_eq!((ended.status, ended.asleep), (Status::Exited, true));
+
+    // Every outcome is a line of the sleep log (#513), each refusal with the reason it gave.
+    use shifu::sleep_log::Event;
+    let log = shifu::sleep_log::entries(&home);
+    let of = |a: &Agent| log.iter().filter(|e| e.name == a.name).map(|e| (e.event, e.reason.clone())).collect::<Vec<_>>();
+    assert_eq!(of(&plain), [(Event::Slept, String::new())]);
+    assert_eq!(of(&by_hand), [(Event::Closed, String::new())]);
+    assert_eq!(of(&serving), [(Event::KeptAwake, refused), (Event::Closed, String::new())]);
+    assert_eq!(of(&ending), [(Event::Slept, String::new())]);
+    for a in [&drafting, &working_on, &helped] {
+        let lines = of(a);
+        assert!(matches!(lines.as_slice(), [(Event::KeptAwake, why)] if why.contains(&a.name)), "{}: {lines:?}", a.name);
+    }
     // SAFETY: pids this test started.
     unsafe { libc::kill(drafting_pid, libc::SIGKILL); libc::kill(unread_pid, libc::SIGKILL) };
 }

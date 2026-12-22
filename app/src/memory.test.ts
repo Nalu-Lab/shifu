@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { type Resources, ResourceFeed, closeEach, onScreenReporter, freeze, hostHint, idleToClose, loadSleepAfter, pressureWord, recheck, summary, toSleep, warningNotice, formatBytes, formatCpu } from "./memory";
+import { type Refusal, type Resources, ResourceFeed, SLEEP_RETRY_SECS, closeEach, onScreenReporter, freeze, hostHint, idleToClose, loadSleepAfter, pressureWord, recheck, summary, toSleep, warningNotice, formatBytes, formatCpu } from "./memory";
 import { setChinese } from "./i18n";
 import type { Status } from "./format";
 
@@ -124,15 +124,19 @@ describe("memory line", () => {
       // A finished turn with a /loop wakeup scheduled (#529): it stays awake however long it waits.
       seen("looping", "needs_reply", null, { pending_work: true }),
     ]);
-    const names = (hours: number, refused = new Map<string, number>()) =>
+    const names = (hours: number, refused = new Map<string, Refusal>()) =>
       toSleep(r, find, new Set(["shown"]), now, hours, refused).map((a) => a.name);
     expect(names(4)).toEqual(["old"]);
     expect(names(1)).toEqual(["old"]);
     expect(names(24)).toEqual([]);
     expect(names(0)).toEqual([]);
-    // Refused at revision 7 (a dev server, say): left alone until its record changes.
-    expect(names(4, new Map([["old", 7]]))).toEqual([]);
-    expect(names(4, new Map([["old", 6]]))).toEqual(["old"]);
+    // Refused at revision 7 (a dev server, say): left alone until its record changes, or for an hour (#513).
+    expect(names(4, new Map([["old", { rev: 7, at: now - 60 }]]))).toEqual([]);
+    expect(names(4, new Map([["old", { rev: 7, at: now - SLEEP_RETRY_SECS + 1 }]]))).toEqual([]);
+    expect(names(4, new Map([["old", { rev: 6, at: now - 60 }]]))).toEqual(["old"]);
+    // An hour on, with its record the same: what refused it (an approval, a job) may have ended, so it is tried again.
+    expect(SLEEP_RETRY_SECS).toBe(3600);
+    expect(names(4, new Map([["old", { rev: 7, at: now - SLEEP_RETRY_SECS }]]))).toEqual(["old"]);
   });
 
   it("does not put a snoozed wait to sleep: asleep it would show no wait, and Not now would never bring it back", () => {

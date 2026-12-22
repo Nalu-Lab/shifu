@@ -136,12 +136,23 @@ export function sleepChoiceLabel(hours: number): string {
   return tr(`${hours} 小时`, `${hours} hour${hours === 1 ? "" : "s"}`);
 }
 
+/** How long a conversation whose sleep was refused waits before it is tried again while its record stays the same
+ *  (#513): what kept it awake (a live computer-use approval, a program it ran, one serving a port) can end without
+ *  the record changing, and a finished conversation's record does not change by itself. */
+export const SLEEP_RETRY_SECS = 3600;
+
+/** A refused sleep: the record's revision then, and when (Unix seconds). */
+export interface Refusal {
+  rev: number;
+  at: number;
+}
+
 /** The conversations to put to sleep now: those `idleToClose` offers whose finished turn is at least `afterHours`
- *  old, leaving out each one already refused at its present revision (`refused`), and each whose wait is snoozed
- *  ("Not now"): asleep, it would show no wait, and the snooze would never bring it back. Once its time has come, it
- *  sleeps by the same rule as the others. */
+ *  old, leaving out each one refused at its present revision less than `SLEEP_RETRY_SECS` ago (`refused`), and each
+ *  whose wait is snoozed ("Not now"): asleep, it would show no wait, and the snooze would never bring it back. Once
+ *  its time has come, it sleeps by the same rule as the others. */
 export function toSleep(r: Resources, find: Named, visible: ReadonlySet<string>, nowSecs: number, afterHours: number,
-  refused: ReadonlyMap<string, number> = new Map()): AgentMem[] {
+  refused: ReadonlyMap<string, Refusal> = new Map()): AgentMem[] {
   if (afterHours <= 0) return [];
   return idleToClose(r, find, visible, nowSecs).filter((a) => {
     const agent = find(a.name);
@@ -149,7 +160,9 @@ export function toSleep(r: Resources, find: Named, visible: ReadonlySet<string>,
     if (!agent) return false;
     // A record with no time of its own (NaN here) is never taken, as before.
     const since = Math.max(agent.status_since, agent.snoozed_until ?? -Infinity);
-    return nowSecs - since >= afterHours * 3600 && refused.get(a.name) !== (agent.rev ?? 0);
+    const no = refused.get(a.name);
+    const held = !!no && no.rev === (agent.rev ?? 0) && nowSecs - no.at < SLEEP_RETRY_SECS;
+    return nowSecs - since >= afterHours * 3600 && !held;
   });
 }
 
@@ -298,8 +311,9 @@ export class MemoryBar {
   /** Hours a finished conversation waits before it sleeps (#361); 0 is never. */
   private sleepAfter = loadSleepAfter();
   private lastSleep = 0;
-  /** Conversations a sleep was refused for, at the revision refused: tried again only once they change. */
-  private readonly refused = new Map<string, number>();
+  /** Conversations a sleep was refused for, at the revision refused and when: tried again once they change, or once
+   *  `SLEEP_RETRY_SECS` have passed (#513). */
+  private readonly refused = new Map<string, Refusal>();
   /** Put to sleep since the window opened, and the memory that freed. */
   private slept = { count: 0, bytes: 0 };
   private readonly feed: ResourceFeed;
@@ -359,7 +373,8 @@ export class MemoryBar {
   /** Puts finished conversations that have waited longer than the setting to sleep (#361), at most once a minute and
    *  never while the person is closing some by hand. Each goes through the same checks as a close the person
    *  confirms, plus the backend's look for programs serving on a port; one refused is not tried again until it
-   *  changes. Opening it, or a message to it, brings it back. */
+   *  changes or an hour has passed (the backend logs why, `src/sleep_log.rs`). Opening it, or a message to it, brings
+   *  it back. */
   private async sleepIdle(r: Resources): Promise<void> {
     const now = Date.now();
     if (this.closing || this.confirming || this.actions.ready?.() === false || now - this.lastSleep < SLEEP_EVERY_MS) return;
@@ -376,7 +391,7 @@ export class MemoryBar {
       }
       for (const l of left) {
         const agent = findAgent(l.name);
-        if (agent) this.refused.set(l.name, agent.rev ?? 0);
+        if (agent) this.refused.set(l.name, { rev: agent.rev ?? 0, at: Math.floor(Date.now() / 1000) });
       }
     } catch (e) {
       reportError(e);
@@ -393,8 +408,8 @@ export class MemoryBar {
     const text = document.createElement("span");
     text.textContent = tr("等你回复的对话，闲置多久后睡着", "Sleep conversations waiting on you after");
     box.title = tr(
-      "答完一轮、在等你回复、存下了会话编号、没开在屏幕上的对话，等到这个时间就会被关掉以省内存，显示「睡着」。点开它，或别的对话给它发消息，就会接回原来的对话。它启动的程序在监听端口（比如开发服务器），或者 Claude 说还有后台任务在跑、排了定时唤醒时，不会睡。",
-      "A conversation that finished a turn, waits on your reply, has a saved session id and is not on screen is closed after this long to save memory, and shows as Asleep. Opening it, or a message from another conversation, brings back the same conversation. One whose programs listen on a port (a dev server, say), or whose Claude says background tasks are still running or wakeups are scheduled, stays awake.",
+      "答完一轮、在等你回复、存下了会话编号、没开在屏幕上的对话，等到这个时间就会被关掉以省内存，显示「睡着」。点开它，或别的对话给它发消息，就会接回原来的对话。它启动的程序在监听端口（比如开发服务器），或者 Claude 说还有后台任务在跑、排了定时唤醒时，不会睡；过一小时再试，`shifu status` 会写出它为什么没睡。",
+      "A conversation that finished a turn, waits on your reply, has a saved session id and is not on screen is closed after this long to save memory, and shows as Asleep. Opening it, or a message from another conversation, brings back the same conversation. One whose programs listen on a port (a dev server, say), or whose Claude says background tasks are still running or wakeups are scheduled, stays awake; Shifu tries again an hour later, and `shifu status` says why it stayed awake.",
     );
     const select = document.createElement("select");
     select.className = "membar-sleep-after";
