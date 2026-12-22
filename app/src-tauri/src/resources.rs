@@ -130,6 +130,7 @@ fn command_line(pid: i32, room: &mut Vec<u8>) -> Option<Vec<u8>> {
 
 /// The arguments in `kern.procargs2`'s layout, joined with spaces: their count (an int), the executable's path,
 /// NULs up to the first argument, the arguments each ending in a NUL, and the environment after them.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 fn joined_args(raw: &[u8]) -> Option<Vec<u8>> {
     let argc = usize::try_from(i32::from_ne_bytes(raw.get(..4)?.try_into().ok()?)).ok()?;
     let rest = &raw[4..];
@@ -140,6 +141,7 @@ fn joined_args(raw: &[u8]) -> Option<Vec<u8>> {
 
 /// Whether `line` matches `com.apple.WebKit` as the regular expression `pgrep` was given: each `.` there is any one
 /// character (`pgrep` ran with `LC_ALL=C`, so any byte).
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 fn names_webkit(line: &[u8]) -> bool {
     const PATTERN: &[u8] = b"com.apple.WebKit";
     line.windows(PATTERN.len()).any(|w| w.iter().zip(PATTERN).all(|(c, p)| *p == b'.' || c == p))
@@ -170,18 +172,19 @@ thread_local! {
 
 pub fn collect() -> Resources {
     let tmux = Tmux::from_env();
-    scan(&|args: &[&str]| tmux.run(args))
+    let (records, _) = agent::list();
+    scan(&|args: &[&str]| tmux.run(args), &records)
 }
 
-/// One refresh, `tmux` running a tmux command: one `list-panes`, and a `display-message` only when that lists no pane.
-fn scan(tmux: &dyn Fn(&[&str]) -> Res<String>) -> Resources {
+/// One refresh for the conversations `records`, `tmux` running a tmux command: one `list-panes`, and a
+/// `display-message` only when that lists no pane.
+fn scan(tmux: &dyn Fn(&[&str]) -> Res<String>, records: &[agent::Agent]) -> Resources {
     let procs = Procs::read();
     let listed = tmux(&["list-panes", "-a", "-F", PANES]).unwrap_or_default();
     let (tmux_panes, server) = parse_panes(&listed);
     let pane_pid = |id: &str| tmux_panes.iter().find(|(p, _, _)| p == id).map(|(_, pid, _)| *pid);
     // Which panes are alive, as `Tmux::panes` reads them, from the same listing.
     let panes = shifu::tmux::parse_panes(&listed);
-    let (records, _) = agent::list();
     let live: Vec<(String, i32, bool)> = records
         .iter()
         .filter(|a| a.effective_status(&panes) != Status::Exited)
@@ -227,13 +230,17 @@ mod tests {
     use std::cell::RefCell;
     use std::process::{Command, Stdio};
 
-    /// A test's child processes, ended and collected when it ends, passed or not.
+    /// A test's child processes, each in a process group of its own, ended with everything it started and
+    /// collected when the test ends, passed or not.
     struct Children(Vec<std::process::Child>);
 
     impl Children {
         /// Starts `program` with nothing on its standard streams; its pid.
         fn start(&mut self, program: &str, args: &[&str]) -> i32 {
-            let child = Command::new(program).args(args).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn().unwrap();
+            use std::os::unix::process::CommandExt;
+            let mut command = Command::new(program);
+            command.args(args).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).process_group(0);
+            let child = command.spawn().unwrap();
             self.0.push(child);
             self.0.last().unwrap().id() as i32
         }
@@ -242,7 +249,9 @@ mod tests {
     impl Drop for Children {
         fn drop(&mut self) {
             for child in &mut self.0 {
-                let _ = child.kill();
+                // SAFETY: a plain syscall. The group is the child's own, and its id cannot go to another process
+                // before the child is collected, just below.
+                unsafe { libc::kill(-(child.id() as i32), libc::SIGKILL) };
                 let _ = child.wait();
             }
         }
@@ -279,11 +288,13 @@ mod tests {
         let r = scan(&|args: &[&str]| {
             asked.borrow_mut().push(args.join(" "));
             Ok(format!("%424242 0 @1 0 {pane} {server} my odd session"))
-        });
+        }, &[]);
         assert_eq!(*asked.borrow(), [format!("list-panes -a -F {PANES}")]);
         assert_eq!(RAN_PS.with(|ran| ran.get()), !cfg!(target_os = "macos"));
-        let stray = r.strays.iter().find(|s| s.session == "my odd session").expect("the pane no agent owns");
-        assert!(stray.bytes > 0, "{stray:?}");
+        // With no conversation records, the pane is one no agent owns, listed under its session's name.
+        assert!(r.agents.is_empty());
+        assert_eq!(r.strays.iter().map(|s| s.session.as_str()).collect::<Vec<_>>(), ["my odd session"]);
+        assert!(r.strays[0].bytes > 0, "{:?}", r.strays);
         assert!(r.shifu.tmux > 0, "the server's share, from its pid on the pane's line");
         assert!(r.shifu.app > 0);
     }
@@ -298,10 +309,10 @@ mod tests {
         let r = scan(&|args: &[&str]| {
             asked.borrow_mut().push(args[0].to_string());
             if args[0] == "list-panes" { Err("no current target".into()) } else { Ok(format!("{server}\n")) }
-        });
+        }, &[]);
         assert_eq!(*asked.borrow(), ["list-panes", "display-message"]);
         assert!(r.shifu.tmux > 0);
-        assert!(!r.strays.iter().any(|s| s.session == "my odd session"));
+        assert!(r.strays.is_empty() && r.agents.is_empty());
     }
 
     #[test]

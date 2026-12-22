@@ -638,11 +638,17 @@ mod tests {
         assert!(!list.iter().any(|(pid, _, _)| *pid == 0));
         assert!(!Procs::read().contains(0) && !Procs::snapshot().contains(0));
         // In `ps`'s order (by terminal, then pid), so that a tree is walked, and its CPU added up, in the same order.
-        let ps = String::from_utf8(Command::new("/bin/ps").args(["-axo", "pid="]).output().unwrap().stdout).unwrap();
-        let printed: Vec<i32> = ps.lines().filter_map(|l| l.trim().parse().ok()).collect();
-        let listed: Vec<i32> = live::list().unwrap().iter().map(|(pid, _, _)| *pid).filter(|p| printed.contains(p)).collect();
-        let printed: Vec<i32> = printed.into_iter().filter(|p| listed.contains(p)).collect();
-        assert_eq!(listed, printed);
+        // Processes start, end and take a terminal between the two looks: those that did not are compared, and
+        // the comparison is tried again when another Mac process changed meanwhile.
+        let same_order = || {
+            let ps = String::from_utf8(Command::new("/bin/ps").args(["-axo", "pid="]).output().unwrap().stdout).unwrap();
+            let printed: Vec<i32> = ps.lines().filter_map(|l| l.trim().parse().ok()).collect();
+            let listed: Vec<i32> = live::list().unwrap().iter().map(|(pid, _, _)| *pid).filter(|p| printed.contains(p)).collect();
+            let printed: Vec<i32> = printed.into_iter().filter(|p| listed.contains(p)).collect();
+            (listed == printed, listed, printed)
+        };
+        let mut last = (false, Vec::new(), Vec::new());
+        assert!((0..10).any(|_| { last = same_order(); last.0 }), "read here: {:?}\nps: {:?}", last.1, last.2);
     }
 
     /// The listing read in this process (`read`) has the processes, parent links and figures `ps` prints (#524), for
@@ -671,13 +677,13 @@ mod tests {
         // An idle process's CPU is a decaying average, and the server has just worked: the two listings, taken one
         // after the other, agree once it has settled.
         let mut last = (Vec::new(), Vec::new());
+        // The server, the pane's shell and its two sleeps (once the shell has started them), and this test's two
+        // children.
         let agreed = (0..100).any(|_| {
             last = (figures(&Procs::read()), figures(&Procs::snapshot()));
-            last.0 == last.1 || { pause(); false }
+            (last.0.len() == 6 && last.0 == last.1) || { pause(); false }
         });
         assert!(agreed, "read here: {:?}\nps: {:?}", last.0, last.1);
-        // The server, the pane's shell and its two sleeps, and this test's two children.
-        assert_eq!(last.0.len(), 6, "{:?}", last.0);
         assert!(last.0.contains(&(ended_pid, Some(0), Some(0.0))), "{:?}", last.0);
         assert!(last.0.iter().filter(|(p, _, _)| *p != ended_pid).all(|(_, rss, _)| rss.is_some_and(|b| b > 0)), "{:?}", last.0);
         let here = Procs::read();
@@ -693,22 +699,31 @@ mod tests {
         assert!(here > 5.0 && ps > 5.0 && here / ps > 0.5 && here / ps < 2.0, "busy: {here}% read here, {ps}% from ps");
     }
 
-    /// A test's child processes, ended and collected when it ends, passed or not.
+    /// A test's child processes, each in a process group of its own, ended with everything it started and
+    /// collected when the test ends, passed or not.
+    #[cfg(target_os = "macos")]
     struct Children(Vec<std::process::Child>);
 
+    #[cfg(target_os = "macos")]
     impl Children {
         /// Starts `program` with nothing on its standard streams; its pid.
         fn start(&mut self, program: &str, args: &[&str]) -> i32 {
-            let child = Command::new(program).args(args).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn().unwrap();
+            use std::os::unix::process::CommandExt;
+            let mut command = Command::new(program);
+            command.args(args).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).process_group(0);
+            let child = command.spawn().unwrap();
             self.0.push(child);
             self.0.last().unwrap().id() as i32
         }
     }
 
+    #[cfg(target_os = "macos")]
     impl Drop for Children {
         fn drop(&mut self) {
             for child in &mut self.0 {
-                let _ = child.kill();
+                // SAFETY: a plain syscall. The group is the child's own, and its id cannot go to another process
+                // before the child is collected, just below.
+                unsafe { libc::kill(-(child.id() as i32), libc::SIGKILL) };
                 let _ = child.wait();
             }
         }
