@@ -47,6 +47,12 @@ pub fn window_resized() {
     RESIZED.set();
 }
 
+/// Called when the window's flag (`hidden::WINDOW`) changed: a resize wait begun while the window was hidden takes
+/// the shown window's shorter wait from now on.
+pub fn visibility_changed() {
+    RESIZED.nudge();
+}
+
 /// Looks at the main window as `watch` says (the strip has no notification of its own) and emits `fullscreen-inset`
 /// when the covered height changes. In full screen a few times a second; while the window is hidden nothing of it
 /// can be seen, so every `HIDDEN`, and shown again (also after moving into or out of a full-screen Space), at once.
@@ -58,14 +64,14 @@ pub fn spawn_watcher(app: AppHandle) {
 /// full screen, or nothing when it could not look (no window yet); then the watcher waits as it did. While the last
 /// look found full screen, and until a look first answers, it polls, every `SHOWN` (`HIDDEN` while the window is
 /// hidden); otherwise it looks after a resize, but not sooner than `SHOWN` after the last look (`HIDDEN` while the
-/// window is hidden), or else after `SLOW`.
+/// window is hidden, asked again when it is shown), or else after `SLOW`.
 fn watch(window: &Visibility, resized: &Wake, mut look: impl FnMut() -> ControlFlow<(), Option<bool>>) {
     let mut fullscreen = true;
     loop {
         if fullscreen {
             window.pause(SHOWN, HIDDEN);
         } else {
-            resized.wait(if window.hidden() { HIDDEN } else { SHOWN }, SLOW);
+            resized.wait(|| if window.hidden() { HIDDEN } else { SHOWN }, SLOW);
         }
         match look() {
             ControlFlow::Break(()) => return,
@@ -90,13 +96,21 @@ impl Wake {
         self.changed.notify_all();
     }
 
-    /// Waits until the flag is set, but at least `min` and at most `max` from now, and clears it. A flag set before
-    /// the wait began counts: a resize while the last look ran is not missed.
-    fn wait(&self, min: Duration, max: Duration) {
+    /// Wakes a wait without setting the flag, so that it asks `min` again. Taken under the lock: a wait between its
+    /// look at `min` and its sleep is not missed.
+    fn nudge(&self) {
+        let _held = self.set.lock().unwrap_or_else(|e| e.into_inner());
+        self.changed.notify_all();
+    }
+
+    /// Waits until the flag is set, but at least `min()` and at most `max` from now, and clears it. `min` is asked
+    /// again whenever the wait is woken (`nudge`). A flag set before the wait began counts: a resize while the last
+    /// look ran is not missed.
+    fn wait(&self, min: impl Fn() -> Duration, max: Duration) {
         let started = Instant::now();
         let mut set = self.set.lock().unwrap_or_else(|e| e.into_inner());
         loop {
-            let until = if *set { min } else { max };
+            let until = if *set { min() } else { max };
             let Some(left) = until.checked_sub(started.elapsed()).filter(|left| !left.is_zero()) else { break };
             set = self.changed.wait_timeout(set, left).unwrap_or_else(|e| e.into_inner()).0;
         }
@@ -269,6 +283,26 @@ mod tests {
     }
 
     #[test]
+    fn a_resize_wait_begun_while_hidden_takes_the_shown_pace_once_the_window_is_shown() {
+        let (window, resized, started) = (Visibility::new(), Wake::new(), Instant::now());
+        window.set(true);
+        let seen = std::thread::scope(|s| {
+            s.spawn(|| {
+                // The first look comes at 2 s, hidden; then a resize, and the window is shown again: what
+                // `hidden::report` does on the page's word.
+                std::thread::sleep((2300 * MS).saturating_sub(started.elapsed()));
+                resized.set();
+                std::thread::sleep((2500 * MS).saturating_sub(started.elapsed()));
+                window.set(false);
+                resized.nudge();
+            });
+            looks(started, &window, &resized, |_| false, |looks| looks.len() == 2)
+        });
+        assert!(seen[0] >= HIDDEN - 50 * MS && seen[0] < 2300 * MS, "the first look, hidden: {seen:?}");
+        assert!(seen[1] >= 2500 * MS && seen[1] < 3300 * MS, "shown again after the resize: a look at once, not at 4 s: {seen:?}");
+    }
+
+    #[test]
     fn full_screen_is_polled_every_150_ms_until_a_look_finds_it_left() {
         let (window, resized) = (Visibility::new(), Wake::new());
         // The first six looks find the window full screen, the seventh finds it left.
@@ -283,11 +317,11 @@ mod tests {
         let wake = Wake::new();
         wake.set();
         let started = Instant::now();
-        wake.wait(50 * MS, Duration::from_secs(30));
+        wake.wait(|| 50 * MS, Duration::from_secs(30));
         assert!(started.elapsed() >= 50 * MS && started.elapsed() < Duration::from_secs(5), "{:?}", started.elapsed());
         // The flag is cleared: the next wait runs to its end.
         let started = Instant::now();
-        wake.wait(10 * MS, 200 * MS);
+        wake.wait(|| 10 * MS, 200 * MS);
         assert!(started.elapsed() >= 200 * MS, "{:?}", started.elapsed());
     }
 

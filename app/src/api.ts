@@ -1,6 +1,6 @@
 import { invoke } from "@tauri-apps/api/core";
 import type { Hit } from "./search";
-import type { HostFigures, Resources } from "./memory";
+import type { Resources } from "./memory";
 import { type AgentView, type AgentsSnapshot, asAgentsSnapshot } from "./format";
 import type { Seen } from "./attention";
 import type { Limits } from "./limits";
@@ -58,8 +58,6 @@ export const limitsGet = () => invoke<Limits>("limits_get");
 export const limitsRefresh = () => invoke<void>("limits_refresh");
 export const goalsGet = () => invoke<Goals>("goals_get");
 export const resourcesGet = () => invoke<Resources>("resources_get");
-/** The Mac's figures and the low-memory warning alone, with no process started (`resources::host_now`). */
-export const resourcesHost = () => invoke<HostFigures>("resources_host");
 /** The conversations on screen now; a close in flight stops for any of them (`app_session::set_on_screen`). */
 export const onScreenSet = (names: string[]) => invoke<void>("on_screen_set", { names });
 /** Whether the window is hidden; the backend polls less while it is (`hidden.rs`). */

@@ -1,4 +1,4 @@
-import { agentCloseIdle, resourcesGet, resourcesHost } from "./api";
+import { agentCloseIdle, resourcesGet } from "./api";
 import { tr } from "./i18n";
 import { type AgentView, agentLabel } from "./format";
 import { findAgent, getTasks, reportError } from "./store";
@@ -31,25 +31,11 @@ export interface Resources {
   warn: boolean;
 }
 
-/** Mirrors `HostNow` in app/src-tauri/src/resources.rs: the Mac's figures and the warning, read without starting a
- *  process. */
-export type HostFigures = Pick<Resources, "host_total" | "host_used_percent" | "pressure" | "swap_used" | "swap_total" | "warn">;
-
-const hostOf = (r: Resources): HostFigures => ({
-  host_total: r.host_total, host_used_percent: r.host_used_percent, pressure: r.pressure, swap_used: r.swap_used,
-  swap_total: r.swap_total, warn: r.warn,
-});
-
 const REFRESH_MS = 5000;
 /** While the window is hidden: still often enough for the low-memory warning and for sleep. */
 const HIDDEN_REFRESH_MS = 60_000;
 /** How often Shifu looks for conversations to put to sleep. */
 const SLEEP_EVERY_MS = 60_000;
-/** While the list is folded, the full scan (a `ps`, a `pgrep` and three `tmux` each time) runs only as often as sleep
- *  looks: what is then shown of it is the line's count and total, and the sidebar's hover. The ticks in between read
- *  the Mac's figures alone, with no process started, so its share, the colour and the low-memory warning keep the
- *  REFRESH_MS pace (#524). */
-const FOLDED_SCAN_MS = SLEEP_EVERY_MS;
 
 /** The low-memory notification's key in the notification path; no conversation can have this name, so a click on
  *  it opens this list instead of a conversation. */
@@ -106,7 +92,7 @@ const nameOf = (find: Named, name: string): string => {
 
 /** The one notification when memory gets tight: the three biggest conversations, and where to look further (a click
  *  opens the process monitor). It promises nothing about closing: not every conversation reopens as it was. */
-export function warningNotice(r: Pick<Resources, "agents" | "pressure">, find: Named): { title: string; body: string } {
+export function warningNotice(r: Resources, find: Named): { title: string; body: string } {
   const top = r.agents.slice(0, 3).map((a) => `${nameOf(find, a.name)} ${formatBytes(a.bytes)}`).join(tr("、", ", "));
   const title = r.pressure >= 4 ? tr("Mac 内存告急", "Mac memory is critical") : tr("Mac 内存紧张", "Mac memory is getting tight");
   const body = top
@@ -250,60 +236,34 @@ export function onScreenReporter(send: (names: string[]) => void): (names: reado
 
 /** Every fetch of the figures goes through here, the poll and the one after closing alike, so the one low-memory
  *  warning the backend hands out (`warn`) is always delivered. Fetches may overlap (a slow poll, then the refresh
- *  after a close, or a read of the Mac's figures alone): each part of an answer, the conversations and the Mac's
- *  figures, is shown only when no fetch started after it has shown that part already, so older figures never
- *  replace newer ones. */
+ *  after a close): an answer is shown only when no fetch started after it has been shown already, so older figures
+ *  never replace newer ones. */
 export class ResourceFeed {
   latest: Resources | null = null;
   /** Fetches started so far; each takes the next number. */
   private started = 0;
-  /** The number of the full fetch whose conversations are shown. */
+  /** The number of the fetch whose answer is shown. */
   private shown = 0;
-  /** The number of the fetch, full or not, whose Mac's figures are shown. */
-  private hostShown = 0;
 
   constructor(
     private readonly fetch: () => Promise<Resources>,
     private readonly update: (r: Resources) => void,
     private readonly notify: (title: string, body: string) => void,
     private readonly find: Named,
-    private readonly fetchHost: () => Promise<HostFigures>,
   ) {}
 
-  /** The full figures: every conversation's processes, Shifu's own and the Mac's. */
   async refresh(): Promise<void> {
     const mine = ++this.started;
     const r = await this.fetch();
-    this.warn(r);
+    // The warning is handed out once, to whichever fetch asked: deliver it even when the figures came too late.
+    if (r.warn) {
+      const n = warningNotice(r, this.find);
+      this.notify(n.title, n.body);
+    }
     if (mine < this.shown) return;
     this.shown = mine;
-    // A read of the Mac's figures alone that started later has shown newer ones: they stay.
-    if (this.latest && mine < this.hostShown) this.latest = { ...r, ...hostOf(this.latest) };
-    else {
-      this.hostShown = mine;
-      this.latest = r;
-    }
-    this.update(this.latest);
-  }
-
-  /** The Mac's figures alone, put over the latest full ones. Before the first full answer there is nothing to put
-   *  them on; a warning is delivered all the same. */
-  async refreshHost(): Promise<void> {
-    const mine = ++this.started;
-    const host = await this.fetchHost();
-    // The biggest conversations as last measured.
-    this.warn({ agents: this.latest?.agents ?? [], ...host });
-    if (!this.latest || mine < this.hostShown) return;
-    this.hostShown = mine;
-    this.latest = { ...this.latest, ...host };
-    this.update(this.latest);
-  }
-
-  /** The warning is handed out once, to whichever fetch asked: delivered even when the figures came too late. */
-  private warn(r: Pick<Resources, "agents" | "pressure" | "warn">): void {
-    if (!r.warn) return;
-    const n = warningNotice(r, this.find);
-    this.notify(n.title, n.body);
+    this.latest = r;
+    this.update(r);
   }
 }
 
@@ -341,8 +301,6 @@ export class MemoryBar {
   /** Put to sleep since the window opened, and the memory that freed. */
   private slept = { count: 0, bytes: 0 };
   private readonly feed: ResourceFeed;
-  /** When the latest full scan was asked for. */
-  private lastScan = 0;
 
   constructor(private readonly actions: MemoryActions) {
     this.element.className = "membar";
@@ -355,8 +313,6 @@ export class MemoryBar {
     this.line.title = tr("每个对话占的内存（和活动监视器的「内存」一列同一个数），点一下看明细", "Memory per conversation (the same number as Activity Monitor's Memory column). Click for details");
     this.line.addEventListener("click", () => {
       this.unfolded = !this.unfolded;
-      // The list names each conversation: measured afresh as it opens.
-      if (this.unfolded) void this.scan();
       this.render();
     });
     window.addEventListener("pointerdown", (e) => {
@@ -377,26 +333,10 @@ export class MemoryBar {
       latest = r;
       this.render(true);
       void this.sleepIdle(r);
-    }, (title, body) => this.actions.notify(title, body), findAgent, resourcesHost);
-    void this.scan();
-    whileShown(() => this.tick(), REFRESH_MS, HIDDEN_REFRESH_MS);
-  }
-
-  /** The full figures, as the list shows them. One that fails is tried again at the next tick. */
-  private scan(): Promise<void> {
-    this.lastScan = Date.now();
-    return this.feed.refresh().catch((e) => {
-      this.lastScan = 0;
-      reportError(e);
-    });
-  }
-
-  /** Every REFRESH_MS while the window shows (HIDDEN_REFRESH_MS while it is hidden): the full scan while the list is
-   *  unfolded, and while it is folded once every FOLDED_SCAN_MS, the Mac's figures alone in between. A tick comes a
-   *  little early or late, so the scan is due at the tick nearest to FOLDED_SCAN_MS after the last one. */
-  private tick(): void {
-    if (this.unfolded || Date.now() - this.lastScan > FOLDED_SCAN_MS - REFRESH_MS / 2) void this.scan();
-    else void this.feed.refreshHost().catch(reportError);
+    }, (title, body) => this.actions.notify(title, body), findAgent);
+    const refresh = () => void this.feed.refresh().catch(reportError);
+    refresh();
+    whileShown(refresh, REFRESH_MS, HIDDEN_REFRESH_MS);
   }
 
   /** The saved task is on screen after startup: the first look for conversations to sleep runs now (#361). */
@@ -406,7 +346,6 @@ export class MemoryBar {
 
   /** Opens the list, as a click on the low-memory notification does. */
   unfold(): void {
-    if (!this.unfolded) void this.scan();
     this.unfolded = true;
     this.render();
   }
@@ -441,7 +380,7 @@ export class MemoryBar {
       reportError(e);
     } finally {
       this.closing = false;
-      await this.scan();
+      await this.feed.refresh().catch(reportError);
     }
   }
 
@@ -497,7 +436,7 @@ export class MemoryBar {
     } finally {
       this.closing = false;
       this.confirming = null;
-      await this.scan();
+      await this.feed.refresh().catch(reportError);
       this.render();
     }
   }

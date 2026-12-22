@@ -217,13 +217,6 @@ async fn resources_get() -> Result<resources::Resources, String> {
     off_main(resources::collect).await
 }
 
-/// The machine's memory and the low-memory warning alone, which the page reads between full scans while Process
-/// Monitor is folded (#524). A few sysctls, no process; async all the same, so it never runs on the main thread.
-#[tauri::command]
-async fn resources_host() -> resources::HostNow {
-    resources::host_now()
-}
-
 /// The conversations on screen in the window, sent by the page on every tab, split and focus change; a close in
 /// flight stops for one of them (`app_session::set_on_screen`). Cheap: no I/O.
 #[tauri::command]
@@ -1269,7 +1262,6 @@ fn main() {
             bots_dir,
             role_refresh,
             resources_get,
-            resources_host,
             agent_close_idle,
             on_screen_set,
             hidden::window_hidden_set,

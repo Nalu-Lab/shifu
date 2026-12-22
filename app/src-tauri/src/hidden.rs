@@ -7,7 +7,8 @@
 //! Nothing that needs-you notifications depend on waits here: the agents watcher (records, pane table, inbox
 //! delivery) and the pending-question scan keep their pace. Nor does the computer-use Stop switch, which is written
 //! directly. Only what the window alone shows slows down: full screen, limits, the usage readers, the computer-use
-//! record. The quota readers (`limits.rs`, each round a CLI or a request) hear the same flag through `report`.
+//! record. The quota readers (`limits.rs`, each round a CLI or a request) hear the same flag through `report`, and so
+//! does the full-screen watcher while it waits for a resize (`fullscreen::visibility_changed`).
 
 use std::sync::{Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
@@ -70,10 +71,12 @@ pub fn window_hidden_set(app: tauri::AppHandle, hidden: bool) {
 
 /// The one way the window's flag changes: the page's report, or a page load (shown until the new page says). The
 /// quota readers (`limits::Refresh`) wait on their own lock, which also holds the page's refresh requests, so they
-/// are told here rather than through `pause`; they mean the same thing by hidden.
+/// are told here rather than through `pause`; they mean the same thing by hidden. So is the full-screen watcher
+/// while it waits for a resize on a flag of its own.
 pub fn report(app: &tauri::AppHandle, hidden: bool) {
     use tauri::Manager;
     WINDOW.set(hidden);
+    crate::fullscreen::visibility_changed();
     if let Some(slow) = app.try_state::<crate::limits::SlowLimits>() {
         slow.refresh.set_shown(!hidden);
     }
