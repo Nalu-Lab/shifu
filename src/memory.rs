@@ -2,9 +2,10 @@
 //! and the desktop app's process monitor, so both show the same numbers.
 //!
 //! A conversation's memory is summed over its pane's whole process tree (the agent plus the node, MCP servers,
-//! shells and browsers it started), from one `ps` listing per refresh. On macOS each process counts its physical
-//! footprint, the "Memory" column of Activity Monitor, which keeps counting what was compressed or swapped out; a
-//! process whose footprint cannot be read (or another system) counts its `ps` RSS instead.
+//! shells and browsers it started), from one `ps` listing per refresh, or the same listing read in this process
+//! (`Procs::read`, the desktop app's monitor). On macOS each process counts its physical footprint, the "Memory"
+//! column of Activity Monitor, which keeps counting what was compressed or swapped out; a process whose footprint
+//! cannot be read (or another system) counts its `ps` RSS instead.
 //!
 //! The Mac's side is three sysctls, no subprocess: the kernel's pressure level (`kern.memorystatus_vm_pressure_level`:
 //! 1 normal, 2 warning, 4 critical; macOS's "out of application memory" dialog comes at critical), swap
@@ -13,15 +14,22 @@
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::process::{Command, Stdio};
+use std::sync::OnceLock;
 use std::time::Duration;
 
-/// One `ps -axo pid=,ppid=,rss=,pcpu=` listing.
+/// One `ps -axo pid=,ppid=,rss=,pcpu=` listing, or the same read in this process (`Procs::read`).
 #[derive(Default, Debug)]
 pub struct Procs {
     kids: HashMap<i32, Vec<i32>>,
     /// RSS in bytes (`ps` reports KiB).
     rss: HashMap<i32, u64>,
     cpu: HashMap<i32, f32>,
+    /// Listed by `read`, but with figures only `ps`, which runs as root, can read: another user's processes.
+    others: HashSet<i32>,
+    /// The `ps` listing their figures come from, taken the first time a sum counts one of them.
+    ps: OnceLock<Box<Procs>>,
+    /// This listing is `ps`'s own.
+    by_ps: bool,
 }
 
 /// What one process tree takes.
@@ -66,7 +74,33 @@ impl Procs {
     /// Lists every process once. Empty when `ps` could not run or did not answer in time.
     pub fn snapshot() -> Procs {
         // A listing is some 30 bytes a process: 4 MiB is far more than any Mac runs.
-        Procs::list(&mut Procs::ps_command(), Duration::from_secs(5), 4 << 20)
+        Procs { by_ps: true, ..Procs::list(&mut Procs::ps_command(), Duration::from_secs(5), 4 << 20) }
+    }
+
+    /// The listing `snapshot` takes, read in this process instead of from a `ps` it starts (#524): the process list
+    /// `ps -ax` reads, and each process's resident size and its threads' CPU, the kernel's figures that `ps` prints
+    /// as `rss` and `pcpu` (`live`). A process of another user, which only `ps` can read, gets its figures from one
+    /// `ps` listing, taken when a sum first counts one (`sum`). `snapshot` itself when the list cannot be read, and
+    /// on other systems.
+    pub fn read() -> Procs {
+        #[cfg(target_os = "macos")]
+        if let Some(procs) = live::read() {
+            return procs;
+        }
+        Procs::snapshot()
+    }
+
+    /// Whether this listing started `ps`: it is a `ps` listing, or a sum took one for another user's process.
+    pub fn ran_ps(&self) -> bool {
+        self.by_ps || self.ps.get().is_some()
+    }
+
+    /// Every process listed, in pid order.
+    pub fn pids(&self) -> Vec<i32> {
+        let mut all: Vec<i32> = self.rss.keys().chain(self.cpu.keys()).chain(self.others.iter()).copied().collect();
+        all.sort_unstable();
+        all.dedup();
+        all
     }
 
     /// Runs `ps` for at most `timeout`, keeping at most `max_bytes` of its listing. One that hangs is killed and
@@ -84,7 +118,7 @@ impl Procs {
     }
 
     pub fn contains(&self, pid: i32) -> bool {
-        self.rss.contains_key(&pid) || self.cpu.contains_key(&pid)
+        self.rss.contains_key(&pid) || self.cpu.contains_key(&pid) || self.others.contains(&pid)
     }
 
     /// `root` and everything under it, each once. `ps` is not one consistent snapshot (a pid can be reused while it
@@ -103,13 +137,17 @@ impl Procs {
     }
 
     /// Adds up `pids`, each counted by `footprint` when it answers and by its RSS otherwise. A pid `ps` did not
-    /// list (gone since) counts nothing.
+    /// list (gone since) counts nothing. Another user's process (`others`) has its RSS and CPU from a `ps` listing.
     pub fn sum(&self, pids: &[i32], footprint: impl Fn(i32) -> Option<u64>) -> Usage {
         let listed: Vec<i32> = pids.iter().copied().filter(|p| self.contains(*p)).collect();
+        let figures = |p: i32| if self.others.contains(&p) { self.ps.get_or_init(|| Box::new(Procs::snapshot())).as_ref() } else { self };
         Usage {
-            bytes: listed.iter().map(|&p| footprint(p).unwrap_or_else(|| self.rss.get(&p).copied().unwrap_or(0))).fold(0, u64::saturating_add),
+            bytes: listed
+                .iter()
+                .map(|&p| footprint(p).unwrap_or_else(|| figures(p).rss.get(&p).copied().unwrap_or(0)))
+                .fold(0, u64::saturating_add),
             processes: listed.len(),
-            cpu: listed.iter().filter_map(|p| self.cpu.get(p)).sum(),
+            cpu: listed.iter().filter_map(|&p| figures(p).cpu.get(&p)).sum(),
         }
     }
 
@@ -122,6 +160,133 @@ impl Procs {
     /// figure rather than 0 MB.
     pub fn measure(&self, root: i32) -> Option<Usage> {
         self.contains(root).then(|| self.usage(root))
+    }
+}
+
+/// `Procs::read`'s reads (#524). `ps` (Apple's adv_cmds) lists `sysctl kern.proc.all`, leaves out pid 0, and asks
+/// each process's task for its `resident_size` and each of its threads for its `cpu_usage`; libproc gives this user
+/// the same two figures for its own processes, with no task port and no `ps` to start.
+#[cfg(target_os = "macos")]
+mod live {
+    use super::Procs;
+
+    /// `struct kinfo_proc` (`<sys/sysctl.h>`), which the libc crate does not define: its size and the offsets of the
+    /// fields read (`kp_proc.p_stat`, `kp_proc.p_pid`, `kp_eproc.e_ppid`, `kp_eproc.e_tdev`), the same on every
+    /// 64-bit macOS. The tests check them against this process's own entry and against `ps`.
+    const KINFO_PROC: usize = 648;
+    const P_STAT: usize = 36;
+    const P_PID: usize = 40;
+    const E_PPID: usize = 560;
+    const E_TDEV: usize = 572;
+    /// `p_stat` of a process that has ended and waits for its parent to collect it (`<sys/proc.h>`).
+    const SZOMB: u8 = 5;
+    /// `<sys/proc_info.h>`: a process's threads, as the handles `PROC_PIDTHREADINFO` takes.
+    const PROC_PIDLISTTHREADS: libc::c_int = 6;
+
+    /// `(pid, ppid, ended)` for every process `ps -ax` lists, in the order it prints them (by terminal, then pid,
+    /// so that sums add up in the same order); `None` when the kernel does not give the list.
+    pub(super) fn list() -> Option<Vec<(i32, i32, bool)>> {
+        let mut mib = [libc::CTL_KERN, libc::KERN_PROC, libc::KERN_PROC_ALL, 0];
+        // The list can grow between asking its size and reading it: room for more, and again if that was short.
+        for _ in 0..8 {
+            let mut len = 0usize;
+            // SAFETY: asks only the size; nothing is written but `len`.
+            if unsafe { libc::sysctl(mib.as_mut_ptr(), 4, std::ptr::null_mut(), &mut len, std::ptr::null_mut(), 0) } != 0 {
+                return None;
+            }
+            len += len / 8 + 16 * KINFO_PROC;
+            let mut buf = vec![0u8; len];
+            // SAFETY: `buf` holds `len` bytes; the kernel writes at most `len` and sets it to what it wrote.
+            let rc = unsafe { libc::sysctl(mib.as_mut_ptr(), 4, buf.as_mut_ptr().cast(), &mut len, std::ptr::null_mut(), 0) };
+            if rc != 0 {
+                if std::io::Error::last_os_error().raw_os_error() == Some(libc::ENOMEM) {
+                    continue;
+                }
+                return None;
+            }
+            if len == 0 || !len.is_multiple_of(KINFO_PROC) {
+                return None;
+            }
+            let int = |entry: &[u8; KINFO_PROC], at: usize| i32::from_ne_bytes([entry[at], entry[at + 1], entry[at + 2], entry[at + 3]]);
+            let mut all: Vec<(i32, i32, i32, bool)> = buf[..len]
+                .as_chunks::<KINFO_PROC>()
+                .0
+                .iter()
+                .map(|e| (int(e, E_TDEV), int(e, P_PID), int(e, E_PPID), e[P_STAT] == SZOMB))
+                .filter(|&(_, pid, _, _)| pid != 0)
+                .collect();
+            all.sort_unstable_by_key(|&(tdev, pid, _, _)| (tdev, pid));
+            return Some(all.into_iter().map(|(_, pid, ppid, ended)| (pid, ppid, ended)).collect());
+        }
+        None
+    }
+
+    /// `pid`'s resident size in bytes and its threads' summed `cpu_usage` (thousandths of a core), what `ps` prints
+    /// as `rss` and `pcpu`; the error number when its task cannot be read (`EPERM` for another user's process).
+    /// `threads` is room for the thread handles, kept between calls.
+    pub(super) fn figures(pid: i32, threads: &mut Vec<u64>) -> Result<(u64, i32), i32> {
+        // SAFETY: plain integers; all zeros is a valid value.
+        let mut task: libc::proc_taskinfo = unsafe { std::mem::zeroed() };
+        let size = std::mem::size_of::<libc::proc_taskinfo>() as libc::c_int;
+        // SAFETY: `task` is the proc_taskinfo that PROC_PIDTASKINFO fills, `size` bytes.
+        if unsafe { libc::proc_pidinfo(pid, libc::PROC_PIDTASKINFO, 0, (&raw mut task).cast(), size) } != size {
+            return Err(std::io::Error::last_os_error().raw_os_error().unwrap_or(0));
+        }
+        // Threads can start meanwhile: a full answer may have left some out, so it is asked again with more room.
+        let mut room = task.pti_threadnum.max(0) as usize + 16;
+        let listed = loop {
+            threads.resize(room, 0);
+            let bytes = (room * 8).min(libc::c_int::MAX as usize) as libc::c_int;
+            // SAFETY: `threads` holds `room` u64s, at least `bytes` bytes.
+            let got = unsafe { libc::proc_pidinfo(pid, PROC_PIDLISTTHREADS, 0, threads.as_mut_ptr().cast(), bytes) };
+            // None (it has just ended): no thread to count, as `ps` counts none when it cannot list them.
+            if got <= 0 {
+                break 0;
+            }
+            if got < bytes || room >= 1 << 20 {
+                break got as usize / 8;
+            }
+            room *= 2;
+        };
+        let mut usage: i32 = 0;
+        for &thread in &threads[..listed] {
+            // SAFETY: plain integers and a byte array; all zeros is a valid value.
+            let mut info: libc::proc_threadinfo = unsafe { std::mem::zeroed() };
+            let size = std::mem::size_of::<libc::proc_threadinfo>() as libc::c_int;
+            // SAFETY: `info` is the proc_threadinfo that PROC_PIDTHREADINFO fills, `size` bytes. A thread that has
+            // ended since is not counted, as `ps` skips a thread it cannot read.
+            if unsafe { libc::proc_pidinfo(pid, libc::PROC_PIDTHREADINFO, thread, (&raw mut info).cast(), size) } == size {
+                usage = usage.saturating_add(info.pth_cpu_usage);
+            }
+        }
+        Ok((task.pti_resident_size, usage))
+    }
+
+    /// Every process with its figures; `None` when the list cannot be read.
+    pub(super) fn read() -> Option<Procs> {
+        let mut procs = Procs::default();
+        let mut threads = Vec::new();
+        for (pid, ppid, ended) in list()? {
+            procs.kids.entry(ppid).or_default().push(pid);
+            // `ps` reads nothing from a process that has ended (one waiting to be collected, or gone since the list
+            // was read) and prints 0 for both.
+            let (resident, usage) = if ended {
+                (0, 0)
+            } else {
+                match figures(pid, &mut threads) {
+                    Ok(figures) => figures,
+                    Err(libc::ESRCH) => (0, 0),
+                    Err(_) => {
+                        procs.others.insert(pid);
+                        continue;
+                    }
+                }
+            };
+            // `ps` prints whole KiB, which `parse` turns back into bytes; CPU with one decimal (`cpu_usage` / 10).
+            procs.rss.insert(pid, resident / 1024 * 1024);
+            procs.cpu.insert(pid, usage as f32 / 10.0);
+        }
+        Some(procs)
     }
 }
 
@@ -443,6 +608,7 @@ mod tests {
         let me = std::process::id() as i32;
         assert!(procs.contains(me), "ps lists this test");
         assert!(procs.usage(me).bytes > 1_000_000);
+        assert!(procs.ran_ps());
         if cfg!(target_os = "macos") {
             assert!(footprint(me).unwrap() > 1_000_000);
             assert_eq!(footprint(-1), None);
@@ -451,5 +617,137 @@ mod tests {
             assert!(h.pressure_level >= 1);
             assert!(h.swap_used <= h.swap_total);
         }
+        // Read in this process: the same, with no `ps` started.
+        let here = Procs::read();
+        assert!(here.contains(me));
+        assert!(here.sum(&[me], footprint).bytes > 1_000_000);
+        assert_eq!(here.ran_ps(), !cfg!(target_os = "macos"));
+    }
+
+    /// The offsets `live` reads `struct kinfo_proc` at, checked on this process's own entry; pid 0 is left out, as
+    /// `ps` leaves it out.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn the_process_list_names_this_process_and_its_parent() {
+        let list = live::list().expect("the kernel's process list");
+        let me = std::process::id() as i32;
+        // SAFETY: a plain syscall.
+        let parent = unsafe { libc::getppid() };
+        assert_eq!(list.iter().filter(|(pid, _, _)| *pid == me).collect::<Vec<_>>(), [&(me, parent, false)]);
+        assert!(list.len() > 50, "{} processes", list.len());
+        assert!(!list.iter().any(|(pid, _, _)| *pid == 0));
+        assert!(!Procs::read().contains(0) && !Procs::snapshot().contains(0));
+        // In `ps`'s order (by terminal, then pid), so that a tree is walked, and its CPU added up, in the same order.
+        let ps = String::from_utf8(Command::new("/bin/ps").args(["-axo", "pid="]).output().unwrap().stdout).unwrap();
+        let printed: Vec<i32> = ps.lines().filter_map(|l| l.trim().parse().ok()).collect();
+        let listed: Vec<i32> = live::list().unwrap().iter().map(|(pid, _, _)| *pid).filter(|p| printed.contains(p)).collect();
+        let printed: Vec<i32> = printed.into_iter().filter(|p| listed.contains(p)).collect();
+        assert_eq!(listed, printed);
+    }
+
+    /// The listing read in this process (`read`) has the processes, parent links and figures `ps` prints (#524), for
+    /// a private tmux server whose pane's shell started two children, and for this test's own children: one
+    /// running, and one that has ended and is not collected yet, which `ps` lists with 0 for both figures.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn reading_processes_here_gives_what_ps_prints() {
+        let pause = || std::thread::sleep(Duration::from_millis(100));
+        let server = crate::test_common::test_dir::TmuxServer::new(crate::tmux::find_tmux_bin(), format!("shifu-procs-{}", std::process::id()));
+        let pane = "sleep 300 & sleep 300 & wait";
+        assert!(server.tmux().args(["-f", "/dev/null", "new-session", "-d", "-s", "procs", pane]).status().unwrap().success());
+        let out = server.tmux().args(["display-message", "-p", "-t", "procs", "#{pid}"]).output().unwrap();
+        let tmux_pid: i32 = String::from_utf8_lossy(&out.stdout).trim().parse().unwrap();
+        let mut children = Children(Vec::new());
+        let running_pid = children.start("/bin/sleep", &["300"]);
+        let ended_pid = children.start("/usr/bin/true", &[]);
+        let has_ended = || live::list().unwrap().contains(&(ended_pid, std::process::id() as i32, true));
+        assert!((0..100).any(|_| has_ended() || { pause(); false }), "true never ended");
+        let figures = |procs: &Procs| {
+            let mut pids = procs.tree(tmux_pid);
+            // Unsorted: the tree is walked in the same order as well.
+            pids.extend([running_pid, ended_pid]);
+            pids.iter().map(|&p| (p, procs.rss.get(&p).copied(), procs.cpu.get(&p).copied())).collect::<Vec<_>>()
+        };
+        // An idle process's CPU is a decaying average, and the server has just worked: the two listings, taken one
+        // after the other, agree once it has settled.
+        let mut last = (Vec::new(), Vec::new());
+        let agreed = (0..100).any(|_| {
+            last = (figures(&Procs::read()), figures(&Procs::snapshot()));
+            last.0 == last.1 || { pause(); false }
+        });
+        assert!(agreed, "read here: {:?}\nps: {:?}", last.0, last.1);
+        // The server, the pane's shell and its two sleeps, and this test's two children.
+        assert_eq!(last.0.len(), 6, "{:?}", last.0);
+        assert!(last.0.contains(&(ended_pid, Some(0), Some(0.0))), "{:?}", last.0);
+        assert!(last.0.iter().filter(|(p, _, _)| *p != ended_pid).all(|(_, rss, _)| rss.is_some_and(|b| b > 0)), "{:?}", last.0);
+        let here = Procs::read();
+        let mine = here.tree(std::process::id() as i32);
+        assert!(mine.contains(&running_pid) && mine.contains(&ended_pid), "{mine:?}");
+        assert_eq!(here.sum(&here.tree(tmux_pid), footprint).processes, 4);
+        assert!(!here.ran_ps());
+        // A busy process's CPU moves from one moment to the next, so it is compared roughly: the same scale.
+        let busy_pid = children.start("/usr/bin/yes", &[]);
+        std::thread::sleep(Duration::from_millis(500));
+        let (here, ps) = (Procs::read().cpu[&busy_pid], Procs::snapshot().cpu[&busy_pid]);
+        drop(children);
+        assert!(here > 5.0 && ps > 5.0 && here / ps > 0.5 && here / ps < 2.0, "busy: {here}% read here, {ps}% from ps");
+    }
+
+    /// A test's child processes, ended and collected when it ends, passed or not.
+    struct Children(Vec<std::process::Child>);
+
+    impl Children {
+        /// Starts `program` with nothing on its standard streams; its pid.
+        fn start(&mut self, program: &str, args: &[&str]) -> i32 {
+            let child = Command::new(program).args(args).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn().unwrap();
+            self.0.push(child);
+            self.0.last().unwrap().id() as i32
+        }
+    }
+
+    impl Drop for Children {
+        fn drop(&mut self) {
+            for child in &mut self.0 {
+                let _ = child.kill();
+                let _ = child.wait();
+            }
+        }
+    }
+
+    /// A process of another user (a `sudo` an agent ran, say) is listed by `read`, but only the setuid `ps` can read
+    /// its figures: a sum that counts one takes them from a `ps` listing, and one that does not starts no `ps`.
+    #[test]
+    fn another_users_process_has_its_figures_from_a_ps_listing() {
+        let mut procs = Procs::parse("10 1 2048 1.5\n");
+        procs.kids.entry(10).or_default().push(11);
+        procs.others.insert(11);
+        assert!(procs.contains(11));
+        assert_eq!(procs.pids(), [10, 11]);
+        assert_eq!(procs.sum(&[10], |_| None).bytes, 2048 * 1024);
+        assert!(!procs.ran_ps(), "nothing of another user's was counted");
+        procs.ps.set(Box::new(Procs::parse("11 10 4096 2.5\n"))).unwrap();
+        let u = procs.sum(&procs.tree(10), |_| None);
+        assert_eq!((u.bytes, u.processes), ((2048 + 4096) * 1024, 2));
+        assert!((u.cpu - 4.0).abs() < 0.01, "{}", u.cpu);
+        // A footprint still comes first.
+        assert_eq!(procs.sum(&[11], |_| Some(7)).bytes, 7);
+        assert!(procs.ran_ps());
+    }
+
+    /// The same with a real one: launchd runs as root.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_root_process_is_counted_from_ps() {
+        // SAFETY: a plain syscall.
+        if unsafe { libc::geteuid() } == 0 {
+            return;
+        }
+        let procs = Procs::read();
+        assert!(procs.others.contains(&1) && procs.contains(1));
+        assert!(!procs.ran_ps());
+        let u = procs.sum(&[1], |_| None);
+        assert_eq!(u.processes, 1);
+        assert!(u.bytes > 0, "launchd's RSS from ps");
+        assert!(procs.ran_ps());
     }
 }

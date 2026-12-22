@@ -400,7 +400,9 @@ fn pane_row(line: &str) -> Option<(String, PaneInfo)> {
     Some((pane.to_string(), PaneInfo { dead, window_id: window_id.to_string(), index }))
 }
 
-fn parse_panes(out: &str) -> HashMap<String, PaneInfo> {
+/// The panes `list-panes -a` printed in a format that starts `#{pane_id} #{pane_dead} #{window_id} #{pane_index}`
+/// (what `Tmux::panes` asks); anything after those four is not read.
+pub fn parse_panes(out: &str) -> HashMap<String, PaneInfo> {
     out.lines().filter_map(pane_row).collect()
 }
 
