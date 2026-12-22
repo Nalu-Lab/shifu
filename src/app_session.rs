@@ -564,7 +564,7 @@ pub(crate) fn create_agent_in(
         last_message: None, waiting_for: None, approval: None,
         model: model.map(str::to_string),
         effort: effort.map(str::to_string),
-        label: (command == "terminal").then(|| "终端".to_string()), turn_done: false, prompted: Some(false), asleep: false, rev: 0, wait: Default::default(),
+        label: (command == "terminal").then(|| "终端".to_string()), turn_done: false, prompted: Some(false), asleep: false, pending_work: false, rev: 0, wait: Default::default(),
     })?;
     let name = record.name.clone();
     // Publish membership before the child can run its startup hook. Release the task lock before tmux.
@@ -771,8 +771,9 @@ pub struct Seen {
 }
 
 /// Why `record` may not be closed now, or `Ok` when it may: still the revision seen, of the same saved conversation
-/// in the same pane, its last report a finished turn (`Agent::turn_done`, which records from before it lack), still
-/// waiting on a reply, resumable by its id, and passing `check` (the app's fresh look for open Codex questions).
+/// in the same pane, its last report a finished turn (`Agent::turn_done`, which records from before it lack) with
+/// nothing still coming (`Agent::pending_work`), still waiting on a reply, resumable by its id, and passing `check`
+/// (the app's fresh look for open Codex questions).
 fn closable(record: &Agent, seen: &Seen, pane: Option<&str>, panes: &std::collections::HashMap<String, agent::PaneInfo>, check: &dyn Fn(&Agent) -> Res<()>) -> Res<()> {
     let name = &record.name;
     if !resumable_later(record) || record.session_id.as_deref() != Some(seen.session_id.as_str()) {
@@ -783,6 +784,10 @@ fn closable(record: &Agent, seen: &Seen, pane: Option<&str>, panes: &std::collec
     }
     if !record.turn_done {
         return Err(crate::trf!("「{name}」上一轮没确认答完（可能在等你回答提问），没有关闭", "{name} has no finished turn on record (it may be waiting on an answer to a question); it was left open"));
+    }
+    // Its background tasks and scheduled wakeups live in its process and are not brought back by a resume (#529).
+    if record.pending_work {
+        return Err(crate::trf!("「{name}」还有后台任务在跑或排了定时唤醒，关掉就没了，没有关闭", "{name} still has background tasks running or wakeups scheduled, which closing it would end; it was left open"));
     }
     if on_screen(name) {
         return Err(crate::trf!("「{name}」正开在屏幕上，没有关闭", "{name} is open on screen; it was left open"));

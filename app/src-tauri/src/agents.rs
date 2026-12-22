@@ -59,6 +59,10 @@ pub struct AgentView {
     pub pane_id: Option<String>,
     /// Its last report was a finished turn (`Agent::turn_done`); only such a conversation is offered for closing.
     pub turn_done: bool,
+    /// Its own last Stop said background tasks or scheduled wakeups are still coming (`Agent::pending_work`, #529):
+    /// not offered for sleep or closing, which would end them.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub pending_work: bool,
     /// The record's revision (`Agent::rev`): a close goes ahead only while it is still this one. Current on a
     /// conversation the page may close; elsewhere it can lag until the next list is sent (`same_for_page`).
     pub rev: u64,
@@ -154,6 +158,7 @@ pub fn build_view(
         snoozed_until: None,
         session_id: agent.session_id.clone(),
         turn_done: agent.turn_done,
+        pending_work: agent.pending_work,
         rev: agent.rev,
         exited: status == Status::Exited,
         asleep: agent.asleep && status == Status::Exited,
@@ -778,7 +783,7 @@ mod tests {
             model: None,
             effort: None,
             label: None,
-            turn_done: false, prompted: None, asleep: false, rev: 0, wait: Default::default(),
+            turn_done: false, prompted: None, asleep: false, pending_work: false, rev: 0, wait: Default::default(),
         }
     }
 

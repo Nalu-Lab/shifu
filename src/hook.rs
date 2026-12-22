@@ -32,6 +32,10 @@ pub struct HookInput {
     pub call: Option<String>,
     /// Antigravity can emit Stop while its background tasks are still running.
     pub background_work: bool,
+    /// Claude's Stop says what will wake it again (#529): background tasks still in flight (`background_tasks`:
+    /// commands, subagents, monitors) or session-scoped wakeups it has scheduled (`session_crons`: `/loop`,
+    /// `ScheduleWakeup`, `CronCreate`). Each ends with the process and is not brought back by a resume.
+    pub pending_work: bool,
     /// The folder the thread works in.
     pub cwd: Option<String>,
     /// The tool call's whole input, as JSON with its keys in order: tells two prompts of one tool on one file apart.
@@ -62,6 +66,9 @@ pub fn parse_input(raw: &str) -> HookInput {
         sub_agent: field("agent_id").filter(|id| id != "main"),
         call: call_detail(&v["tool_input"]),
         background_work: v.get("fullyIdle").and_then(Value::as_bool) == Some(false),
+        // Both arrays are there whenever Claude can read its task registry, empty when nothing is in flight or
+        // scheduled; an older Claude sends neither.
+        pending_work: ["background_tasks", "session_crons"].iter().any(|key| v.get(key).and_then(Value::as_array).is_some_and(|a| !a.is_empty())),
         cwd: field("cwd"),
         // Antigravity sends the call as `toolCall`, its arguments inside.
         tool_input: v.get("tool_input").or_else(|| v.get("toolCall")).filter(|input| !input.is_null()).map(Value::to_string),
@@ -312,6 +319,13 @@ pub fn apply_event(agent: &Agent, event: &str, input: &HookInput, now: u64) -> A
     };
     // A finished turn of the conversation itself; any other event, a sub-agent's Stop included, clears it.
     next.turn_done = status == Status::NeedsReply && matches!(event, "Stop" | "StopFailure") && !input.from_sub_agent && !input.background_work;
+    // What the conversation's own Stop says is still coming (#529), until its next Stop or a new turn; a sub-agent's
+    // events and the others leave it as it was.
+    if !input.from_sub_agent && event == "Stop" {
+        next.pending_work = input.pending_work;
+    } else if !input.from_sub_agent && matches!(event, "UserPromptSubmit" | "PreInvocation") {
+        next.pending_work = false;
+    }
     next.wait = wait_after(agent, &next, event, input);
     next
 }
@@ -818,7 +832,7 @@ mod tests {
             waiting_for: None, approval: None,
             model: None,
             effort: None,
-            label: None, turn_done: false, prompted: None, asleep: false, rev: 0, wait: Default::default(),
+            label: None, turn_done: false, prompted: None, asleep: false, pending_work: false, rev: 0, wait: Default::default(),
         }
     }
 
@@ -964,6 +978,72 @@ mod tests {
         assert!(!step(&agent(Status::Running), "Interrupt", "{}").turn_done, "an interrupted turn did not finish");
         // Antigravity's Stop while its background tasks still run is no finished turn either.
         assert!(!step(&agent(Status::Running), "Stop", r#"{"session_id":"s","fullyIdle":false}"#).turn_done);
+    }
+
+    /// Claude's Stop with work still coming, as Claude's hooks docs give it (Stop input, 2026-12-22): one shell task in
+    /// flight and one recurring cron.
+    const STOP_WITH_PENDING_WORK: &str = r#"{"session_id":"abc123","transcript_path":"~/.claude/projects/.../00893aaf-19fa-41d2-8238-13269b9b3ca0.jsonl","cwd":"/Users/...","permission_mode":"default","hook_event_name":"Stop","stop_hook_active":true,"last_assistant_message":"I've completed the refactoring. Here's a summary...","background_tasks":[{"id":"task-001","type":"shell","status":"running","description":"tail logs","command":"tail -f /var/log/syslog"}],"session_crons":[{"id":"cron-001","schedule":"0 9 * * 1-5","recurring":true,"prompt":"check the build"}]}"#;
+
+    /// `STOP_WITH_PENDING_WORK` with its arrays as given (`null` leaves one out).
+    fn stop_with(tasks: &str, crons: &str) -> String {
+        let mut v: Value = serde_json::from_str(STOP_WITH_PENDING_WORK).unwrap();
+        for (key, value) in [("background_tasks", tasks), ("session_crons", crons)] {
+            match serde_json::from_str::<Value>(value).unwrap() {
+                Value::Null => { v.as_object_mut().unwrap().remove(key); }
+                value => v[key] = value,
+            }
+        }
+        v.to_string()
+    }
+
+    /// Background tasks in flight or wakeups scheduled at a Stop (#529) are recorded as pending work, which idle sleep
+    /// reads; the Stop is still a finished turn for everything else (status, wait, reply, report back, answer buttons).
+    #[test]
+    fn a_stop_with_work_still_coming_records_it_and_still_finishes_the_turn() {
+        let step = |a: &Agent, event: &str, raw: &str| apply_event(a, event, &parse_input(raw), 200);
+        let running = Agent { session_id: Some("abc123".into()), ..agent(Status::Running) };
+        let tasks = r#"[{"id":"task-001","type":"shell","status":"running","description":"tail logs","command":"tail -f /var/log/syslog"}]"#;
+        let crons = r#"[{"id":"cron-001","schedule":"0 9 * * 1-5","recurring":true,"prompt":"check the build"}]"#;
+        for (tasks, crons, pending) in [
+            (tasks, crons, true),
+            (tasks, "[]", true),
+            (r#"[{"id":"a1","type":"subagent","status":"running","description":"review","agent_type":"Explore"}]"#, "[]", true),
+            ("[]", crons, true),
+            ("[]", r#"[{"id":"w1","schedule":"30 14 22 12 *","recurring":false,"prompt":"look again"}]"#, true),
+            ("[]", "[]", false),
+            // An older Claude sends neither; anything that is not an array says nothing either.
+            ("null", "null", false),
+            (r#""running""#, "{}", false),
+        ] {
+            let raw = stop_with(tasks, crons);
+            assert_eq!(parse_input(&raw).pending_work, pending, "{tasks} {crons}");
+            let done = step(&running, "Stop", &raw);
+            assert_eq!((done.status, done.turn_done, done.pending_work), (Status::NeedsReply, true, pending), "{tasks} {crons}");
+            assert_eq!(done.wait.current.as_ref().map(|w| w.kind), Some(WaitKind::TurnDone), "{tasks} {crons}");
+            assert_eq!(done.last_message.as_deref(), Some("I've completed the refactoring. Here's a summary..."));
+        }
+        // Antigravity's `fullyIdle` is read as before, and says nothing about pending work.
+        let busy = parse_input(r#"{"conversationId":"c","fullyIdle":false}"#);
+        assert_eq!((busy.background_work, busy.pending_work), (true, false));
+
+        let waiting = step(&running, "Stop", STOP_WITH_PENDING_WORK);
+        assert!(waiting.pending_work);
+        // A sub-agent's events, its own Stop included, and a turn ending on an error leave it as it was.
+        assert!(step(&waiting, "PostToolUse", r#"{"session_id":"abc123","tool_name":"Bash","agent_id":"sub-1"}"#).pending_work);
+        assert!(step(&waiting, "Stop", &format!(r#"{{"agent_id":"sub-1",{}"#, &stop_with("[]", "[]")[1..])).pending_work);
+        assert!(step(&waiting, "StopFailure", r#"{"session_id":"abc123","error":"rate_limit"}"#).pending_work);
+        assert!(!step(&step(&running, "Stop", &stop_with("[]", "[]")), "StopFailure", r#"{"session_id":"abc123"}"#).pending_work);
+        // Its next Stop that reports nothing pending clears it, and so does the start of a new turn: the background
+        // task's own notification turn, or the person's next prompt.
+        assert!(!step(&waiting, "Stop", &stop_with("[]", "[]")).pending_work);
+        assert!(!step(&waiting, "Stop", &stop_with("null", "null")).pending_work);
+        for event in ["UserPromptSubmit", "PreInvocation"] {
+            assert!(!step(&waiting, event, r#"{"session_id":"abc123","prompt":"go on"}"#).pending_work, "{event}");
+        }
+        // Never written for a record with nothing pending: records stay as they were.
+        let plain = step(&running, "Stop", &stop_with("[]", "[]"));
+        assert!(!serde_json::to_string(&plain).unwrap().contains("pending_work"));
+        assert!(serde_json::to_string(&waiting).unwrap().contains(r#""pending_work":true"#));
     }
 
     #[test]

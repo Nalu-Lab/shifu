@@ -95,6 +95,12 @@ pub struct Agent {
     /// it was, when it is opened or sent a message (`shifu tell`/`ask` wake it). Cleared by any save that is not Exited.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub asleep: bool,
+    /// Its own last Stop said more is coming (#529): background tasks still in flight or wakeups it scheduled
+    /// (`hook::HookInput::pending_work`), all of which would end with its process. Set by the conversation's own Stop,
+    /// cleared by its next Stop that reports none and by the start of a new turn. Read only by idle sleep, which leaves
+    /// such a conversation running (`app_session::closable`, the app's `memory.ts`); `turn_done` is not changed by it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub pending_work: bool,
     /// Raised by every save of the record (`save`), so anyone holding an older copy can tell it changed since, even
     /// within the same second. A hook whose event changes nothing saves nothing and leaves it as it was (#516).
     /// Records from before it start at 0.
@@ -769,7 +775,7 @@ mod tests {
             last_message: None, waiting_for: None, approval: None,
             model: None,
             effort: None,
-            label: None, turn_done: false, prompted: None, asleep: false, rev: 0, wait: Default::default(),
+            label: None, turn_done: false, prompted: None, asleep: false, pending_work: false, rev: 0, wait: Default::default(),
         }
     }
 

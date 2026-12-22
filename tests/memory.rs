@@ -153,7 +153,7 @@ fn conversation_env(socket: &str, home: &Path, name: &str, status: Status, sessi
         status, status_since: 1, window_id: Some(window.into()), pane_id: Some(pane.into()), session_id: session.map(Into::into),
         last_message: Some("done".into()), waiting_for: None, approval: None, model: None, effort: None, label: None,
         // As the new hook writes a finished turn.
-        turn_done: status == Status::NeedsReply, prompted: None, asleep: false, rev: 0, wait: Default::default(),
+        turn_done: status == Status::NeedsReply, prompted: None, asleep: false, pending_work: false, rev: 0, wait: Default::default(),
     };
     agent::save(&record).unwrap();
     (agent::load(name).unwrap().unwrap(), pid)
@@ -804,6 +804,48 @@ fn sleep_spares_a_conversation_holding_a_computer_use_grant() {
     assert!(alive(stubborn_pid));
     // SAFETY: a pid this test started.
     unsafe { libc::kill(stubborn_pid, libc::SIGKILL) };
+}
+
+/// Claude's Stop with work still coming, as Claude's hooks docs give it (Stop input, 2026-12-22): one shell task in
+/// flight and one recurring cron.
+const STOP_WITH_PENDING_WORK: &str = r#"{"session_id":"saved-p","transcript_path":"~/.claude/projects/.../00893aaf-19fa-41d2-8238-13269b9b3ca0.jsonl","cwd":"/Users/...","permission_mode":"default","hook_event_name":"Stop","stop_hook_active":true,"last_assistant_message":"I've completed the refactoring. Here's a summary...","background_tasks":[{"id":"task-001","type":"shell","status":"running","description":"tail logs","command":"tail -f /var/log/syslog"}],"session_crons":[{"id":"cron-001","schedule":"0 9 * * 1-5","recurring":true,"prompt":"check the build"}]}"#;
+
+/// A Claude conversation whose last Stop said background tasks or wakeups are still coming is left running by Shifu's
+/// sleep and by a close (#529): they live in its process, and a resume does not bring them back. Once a Stop reports
+/// nothing pending, it sleeps.
+#[test]
+fn sleep_spares_a_conversation_with_work_still_coming() {
+    let Some(_ending) = in_private_tmux("sleep_spares_a_conversation_with_work_still_coming") else { return };
+    let home = agent::shifu_home();
+    let socket = std::env::var("SHIFU_SOCKET").unwrap();
+    server(&socket);
+    let sleep = |a: &Agent| app_session::close_idle(&app_session::Seen { sleep: true, ..seen_of(a) }, &|_| Ok(()));
+    // The hook's own step and save, as `shifu hook claude Stop` makes them.
+    let stop = |name: &str, raw: &str| {
+        let _lock = agent::lock().unwrap();
+        let before = agent::load(name).unwrap().unwrap();
+        agent::save(&shifu::hook::apply_event(&before, "Stop", &shifu::hook::parse_input(raw), 2)).unwrap();
+    };
+    let quiet = ["SHIFU_TEST_COMPOSER=", "SHIFU_TEST_ALONE=1"];
+
+    let (pending, pending_pid) = conversation_env(&socket, &home, "claude-pending", Status::NeedsReply, Some("saved-p"), &quiet);
+    stop(&pending.name, STOP_WITH_PENDING_WORK);
+    let waiting = agent::load(&pending.name).unwrap().unwrap();
+    assert_eq!((waiting.status, waiting.turn_done, waiting.pending_work), (Status::NeedsReply, true, true));
+    for refused in [sleep(&waiting).unwrap_err(), close(&waiting).unwrap_err()] {
+        assert!(refused.contains("background tasks") || refused.contains("后台任务"), "{refused}");
+    }
+    assert!(alive(pending_pid));
+    assert_eq!(agent::load(&pending.name).unwrap().unwrap(), waiting, "not even rewritten");
+
+    // Its next Stop says nothing is pending (the task ended, the cron was deleted): it sleeps.
+    let none = STOP_WITH_PENDING_WORK.split(r#","background_tasks""#).next().unwrap().to_owned() + r#","background_tasks":[],"session_crons":[]}"#;
+    stop(&pending.name, &none);
+    let finished = agent::load(&pending.name).unwrap().unwrap();
+    assert_eq!((finished.turn_done, finished.pending_work), (true, false));
+    sleep(&finished).unwrap();
+    wait_for("the agent did not end", || !alive(pending_pid));
+    assert!(agent::load(&pending.name).unwrap().unwrap().asleep);
 }
 
 /// Restart from a conversation's menu: its own agent is ended, working or on screen, and started again in the same
