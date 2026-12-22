@@ -10,7 +10,8 @@
 //! and the question can be answered again.
 //!
 //! The conversation that asked can take the question back while it has no answer that counts (#518): `shifu ask --you
-//! --withdraw <id> [reason]`, run in its own pane (verified as a conversation's sign-off is), makes `<id>.withdrawn`,
+//! --withdraw <id> [reason]`, run in its own pane (verified as a conversation's sign-off is, and in a terminal
+//! conversation's shell pane by the pane's record, `sign::withdrawer`), makes `<id>.withdrawn`,
 //! under the lock an answer is claimed under. A withdrawn question is
 //! no longer open (`open_asks`), the record shows it as withdrawn, and an answer to it is refused.
 
@@ -189,8 +190,9 @@ fn cmd_withdraw(args: &[String]) -> Res<()> {
     let (id, reason) = parse_withdraw(args)?;
     let home = shifu_home();
     // Who is asking is told by the pane it runs in, as for a conversation's sign-off (`sign::signer`), never by its
-    // `SHIFU_ID`: a conversation of another home (the terminal workbench's) can have the same name.
-    let caller = crate::sign::signer(&home).map_err(|_| crate::lang::tr(
+    // `SHIFU_ID`: a conversation of another home (the terminal workbench's) can have the same name. A terminal
+    // conversation's pane, whose shell macOS shows no environment of, is told by its record (#537).
+    let caller = crate::sign::withdrawer(&home).map_err(|_| crate::lang::tr(
         "无法核实是哪个对话在撤回；只有提问的对话能在它自己的 Shifu 窗格里撤回问题",
         "Could not verify which conversation is withdrawing; only the conversation that asked can withdraw its question, from its own Shifu pane"))?;
     let caller = agent::load(&caller)?.ok_or("conversation disappeared")?;
