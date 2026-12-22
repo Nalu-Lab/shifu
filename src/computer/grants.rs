@@ -555,12 +555,16 @@ pub enum Denial {
     Expired,
     /// Revoked, or approved before the last Stop.
     Revoked,
+    /// None for this token, but the conversation it was launched as (its name in its Shifu home) still had a live grant
+    /// under a launch Shifu no longer has: relaunched (a restart, a resume or a wake from sleep, #511), or closed and
+    /// started again under the same name. The approval ended with that launch.
+    Relaunched,
 }
 
 impl Denial {
     pub fn code(&self) -> &'static str {
         match self {
-            Denial::NoToken | Denial::Waiting(_) | Denial::Missing => "grant_required",
+            Denial::NoToken | Denial::Waiting(_) | Denial::Missing | Denial::Relaunched => "grant_required",
             Denial::Expired => "grant_expired",
             Denial::Revoked => "grant_revoked",
         }
@@ -599,7 +603,47 @@ pub fn find(dir: &Path, tokens: &[String], generation: u64, now: SystemTime) -> 
             return Err(Denial::Waiting(request["id"].as_str().unwrap_or_default().to_string()));
         }
     }
+    if denial.is_none() && relaunched(dir, &hashes, generation, now) { return Err(Denial::Relaunched); }
     Err(denial.unwrap_or(Denial::Missing))
+}
+
+/// `value` as a grant that holds now, by its file alone: not revoked, not expired, and approved in stop generation
+/// `generation`.
+fn live(value: &Value, generation: u64, now: SystemTime) -> Option<Grant> {
+    let grant = parse_grant(value)?;
+    (value["revokedAt"].is_null() && value["generation"].as_u64() == Some(generation) && grant.expires_at > now).then_some(grant)
+}
+
+/// Whether the conversation one of `hashes` was launched as (its name in its Shifu home) still has a live grant
+/// (`live`) under the token of an earlier launch, one Shifu no longer has: it was relaunched (a restart, a resume, a
+/// wake from sleep), or closed and started again under the same name, and the approval ended with the launch it was
+/// bound to (#511). The two cannot be told apart from these files, so the refusal names both.
+fn relaunched(dir: &Path, hashes: &[String], generation: u64, now: SystemTime) -> bool {
+    let callers: Vec<String> = hashes.iter().filter_map(|h| launch_of(dir, h, now)).map(|l| l.caller().key).collect();
+    if callers.is_empty() { return false; }
+    json_files(&dir.join(GRANTS)).iter().any(|(_, value)| {
+        value["caller"].as_str().is_some_and(|key| callers.iter().any(|c| c == key))
+            && live(value, generation, now).is_some_and(|g| !g.standalone && !hashes.contains(&g.token_hash) && launch_of(dir, &g.token_hash, now).is_none())
+    })
+}
+
+/// Whether conversation `conversation` of Shifu home `home` holds a grant its present launch can use: one approved
+/// for the token of a launch Shifu has for it now, still live (`live`) in the current stop generation. Shifu's idle
+/// sleep leaves such a conversation running (#511): waking it is a new launch, with a new token, and the approval
+/// would end with this one. When the switch cannot be read, a grant live by its file counts: everything is refused
+/// while the switch is broken, but a Resume can mend it and keep the generation.
+pub fn holds_live_grant(dir: &Path, home: &Path, conversation: &str, now: SystemTime) -> bool {
+    let canonical = |p: &Path| fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+    let home = canonical(home);
+    let generation = record::read_control(dir).ok().map(|c| c.generation);
+    json_files(&dir.join(LAUNCHES)).iter().any(|(path, value)| {
+        let hash = stem(path);
+        parse_launch(path, value, now).is_some_and(|l| l.conversation == conversation && canonical(&l.home) == home)
+            && read_small(&grant_path(dir, &hash)).and_then(|t| serde_json::from_str::<Value>(&t).ok()).is_some_and(|grant| {
+                let generation = generation.or_else(|| grant["generation"].as_u64()).unwrap_or(0);
+                grant["tokenSha256"] == hash.as_str() && live(&grant, generation, now).is_some()
+            })
+    })
 }
 
 fn refusal(code: &str, message: String, next_step: &str) -> Value {
@@ -615,6 +659,8 @@ pub fn denial_refusal(denial: &Denial) -> Value {
         Denial::NoToken => (crate::trf!("这个对话没有电脑操作授权，请求未发送。{ask}", "This conversation has no computer-use grant; nothing was sent. {ask}"), "request_grant"),
         Denial::Waiting(id) => (crate::trf!("申请 {id} 还在等本人批准，请求未发送。等待，不要重复申请", "Request {id} is still waiting for the person; nothing was sent. Wait; do not ask again"), "wait_for_approval"),
         Denial::Missing => (crate::trf!("没有有效的授权（申请被拒绝、被替换或已过期），请求未发送。{ask}", "No valid grant (the request was turned down, replaced or expired); nothing was sent. {ask}"), "request_grant"),
+        Denial::Relaunched => (crate::trf!("本人给这个对话名批准的授权已随它上一次启动结束：对话之后被重新启动过（重启、恢复，或睡着后被叫醒），或关掉后又用同一个名字开了新的；授权只属于当时那次启动。请求未发送。请重新申请：{ask}",
+            "The approval the person gave under this conversation's name ended with its earlier launch: the conversation was relaunched since (a restart, a resume, or a wake from sleep), or closed and started again under the same name, and an approval belongs to the launch it was given to. Nothing was sent. Ask again: {ask}"), "request_grant"),
         Denial::Expired => (crate::trf!("授权已到期，请求未发送。还需要的话重新申请：{ask}", "The grant has expired; nothing was sent. If you still need it, ask again: {ask}"), "request_grant"),
         Denial::Revoked => (crate::lang::tr("本人已收回授权（撤销或停止），请求未发送。不要绕过；告诉本人，只有本人希望继续时才重新申请", "The person took the grant back (revoked, or Stop); nothing was sent. Do not get around it; tell the person, and ask again only if they want you to continue").to_string(), "stop"),
     };

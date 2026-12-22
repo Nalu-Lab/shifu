@@ -764,7 +764,8 @@ pub struct Seen {
     pub session_id: String,
     pub rev: u64,
     /// Shifu's own sleep of a long-waiting conversation (#361), not the person's click: it is also left open while
-    /// something it started serves on a port (`serves`), which would end with it.
+    /// something it started serves on a port (`serves`), or while it holds a live computer-use grant
+    /// (`grant_refusal`, #511), which would end with it.
     #[serde(default)]
     pub sleep: bool,
 }
@@ -868,6 +869,15 @@ fn stray_work(pid: i32) -> Option<bool> {
     let mut known: Vec<Proc> = procs.iter().filter(|p| !reached.iter().any(|r| r.pid == p.pid)).cloned().collect();
     known.extend(reached);
     Some(!strays(&known, pid).is_empty())
+}
+
+/// A computer-use approval the conversation's present launch holds would end with a sleep: waking it is a new launch,
+/// with a new token (#511). Such a conversation is left running, as one serving a port is.
+fn grant_refusal(name: &str) -> Res<()> {
+    if crate::computer::holds_live_grant(name) {
+        return Err(crate::trf!("「{name}」有本人批准、还没到期的电脑操作授权，睡着再叫醒授权就没了，没有让它睡", "{name} holds a computer-use approval that is still live, which waking it from sleep would end; it was left running"));
+    }
+    Ok(())
 }
 
 fn stray_refusal(name: &str, pid: i32) -> Res<()> {
@@ -1007,6 +1017,7 @@ pub fn close_idle(seen: &Seen, check: &dyn Fn(&Agent) -> Res<()>) -> Res<()> {
         return Err(crate::trf!("「{name}」这类对话收到消息时叫不醒，没有让它睡", "{name} is a kind a message cannot wake; it was left running"));
     }
     if seen.sleep {
+        grant_refusal(name)?;
         match serves(target.pid) {
             Some(false) => {}
             Some(true) => return Err(crate::trf!("「{name}」启动的程序在监听端口（比如开发服务器），没有让它睡", "{name} started a program that listens on a port (a dev server, say); it was left running")),
@@ -1034,6 +1045,11 @@ pub fn close_idle(seen: &Seen, check: &dyn Fn(&Agent) -> Res<()>) -> Res<()> {
             // Again just before the signal: a job may have started since the first look.
             if seen.sleep && signal == libc::SIGHUP {
                 stray_refusal(name, target.pid)?;
+            }
+            // Before each signal: the person may have approved a grant since the first look, or while an agent that
+            // ignores the hangup was given time to end.
+            if seen.sleep {
+                grant_refusal(name)?;
             }
             // Last, after the transcript scan and the process probe, and held while the signal goes out: a report
             // of what is on screen that arrives meanwhile either lands before this look or waits until after.

@@ -729,6 +729,83 @@ fn sleep_marks_it_asleep_and_spares_one_serving_a_port() {
     unsafe { libc::kill(drafting_pid, libc::SIGKILL); libc::kill(unread_pid, libc::SIGKILL) };
 }
 
+/// Shifu's own sleep leaves running a conversation whose present launch holds a live computer-use grant (#511): waking
+/// it would be a new launch, and the approval would end with this one. Once the grant is taken back, it sleeps; a
+/// close by hand is the person's word and goes ahead either way. Debug builds only: a release build's computer-use
+/// folder is the person's own, whatever the home (`record::fixed_dir`).
+#[cfg(all(target_os = "macos", debug_assertions))]
+#[test]
+fn sleep_spares_a_conversation_holding_a_computer_use_grant() {
+    use shifu::computer::{grants, record};
+    let Some(_ending) = in_private_tmux("sleep_spares_a_conversation_holding_a_computer_use_grant") else { return };
+    let home = agent::shifu_home();
+    let socket = std::env::var("SHIFU_SOCKET").unwrap();
+    // The computer-use folder this child's Shifu reads: in its own temporary home, never the person's.
+    let fixed = record::fixed_dir().unwrap();
+    assert!(fixed.starts_with(&home), "{} is not in {}", fixed.display(), home.display());
+    server(&socket);
+    let sleep = |a: &Agent| app_session::close_idle(&app_session::Seen { sleep: true, ..seen_of(a) }, &|_| Ok(()));
+    let now = std::time::SystemTime::now();
+    // Launched as Shifu launches it (`computer::with_launch_token`), and approved as the app approves a request.
+    let launch = |name: &str| {
+        let token = grants::new_token().unwrap();
+        grants::register_launch(&fixed, &token, &std::path::absolute(&home).unwrap(), name, None, now).unwrap();
+        token
+    };
+    let approved = |name: &str, token: &str| {
+        let held = grants::launch_of(&fixed, &grants::sha256_hex(token), now).unwrap();
+        let ask = grants::Ask { apps: vec!["com.apple.TextEdit".into()], foreground: false, menubar: false, duration: grants::DEFAULT_DURATION, reason: "fill in the form".into() };
+        let card = grants::Card { launch: Some(&held), standalone: false };
+        let asked = grants::request_with(&fixed, &held.caller(), &card, token, None, &ask, now).unwrap();
+        grants::approve(&fixed, asked["result"]["requestId"].as_str().unwrap(), now).unwrap();
+        assert_eq!(held.conversation, name);
+    };
+    let quiet = ["SHIFU_TEST_COMPOSER=", "SHIFU_TEST_ALONE=1"];
+
+    let (granted, granted_pid) = conversation_env(&socket, &home, "claude-granted", Status::NeedsReply, Some("saved-g"), &quiet);
+    let token = launch("claude-granted");
+    approved("claude-granted", &token);
+    let refused = sleep(&granted).unwrap_err();
+    assert!(refused.contains("computer-use") || refused.contains("电脑操作"), "{refused}");
+    assert!(alive(granted_pid));
+    assert_eq!(agent::load(&granted.name).unwrap().unwrap(), granted, "not even rewritten");
+    // Taken back, it holds nothing a sleep would end: it sleeps.
+    grants::revoke(&fixed, grants::Which::Token(&grants::sha256_hex(&token)), now).unwrap();
+    sleep(&granted).unwrap();
+    wait_for("the agent did not end", || !alive(granted_pid));
+    assert!(agent::load(&granted.name).unwrap().unwrap().asleep);
+
+    // A grant of the same name's earlier launch, or of another conversation, is not this launch's: it sleeps.
+    let (relaunched, relaunched_pid) = conversation_env(&socket, &home, "claude-relaunched", Status::NeedsReply, Some("saved-r"), &quiet);
+    approved("claude-relaunched", &launch("claude-relaunched"));
+    launch("claude-relaunched");
+    approved("claude-other", &launch("claude-other"));
+    sleep(&relaunched).unwrap();
+    wait_for("the agent did not end", || !alive(relaunched_pid));
+
+    // A close by hand goes ahead with a live grant.
+    let (by_hand, by_hand_pid) = conversation_env(&socket, &home, "claude-by-hand", Status::NeedsReply, Some("saved-h"), &quiet);
+    approved("claude-by-hand", &launch("claude-by-hand"));
+    assert!(sleep(&by_hand).is_err());
+    close(&by_hand).unwrap();
+    wait_for("the agent did not end", || !alive(by_hand_pid));
+
+    // An agent that ignores the hangup is given time to end: a grant approved meanwhile stops the kill.
+    let (stubborn, stubborn_pid) = conversation_env(&socket, &home, "claude-stubborn", Status::NeedsReply, Some("saved-s"), &["SHIFU_TEST_IGNORE_HUP=1", quiet[0], quiet[1]]);
+    let token = launch("claude-stubborn");
+    let closing = std::thread::spawn({
+        let seen = app_session::Seen { sleep: true, ..seen_of(&stubborn) };
+        move || app_session::close_idle(&seen, &|_| Ok(()))
+    });
+    std::thread::sleep(Duration::from_secs(2));
+    approved("claude-stubborn", &token);
+    let refused = closing.join().unwrap().unwrap_err();
+    assert!(refused.contains("computer-use") || refused.contains("电脑操作"), "{refused}");
+    assert!(alive(stubborn_pid));
+    // SAFETY: a pid this test started.
+    unsafe { libc::kill(stubborn_pid, libc::SIGKILL) };
+}
+
 /// Restart from a conversation's menu: its own agent is ended, working or on screen, and started again in the same
 /// pane on the same saved conversation; the record keeps its id, name and label. Refused, with nothing signalled, for
 /// one its saved id cannot bring back (none saved, or never given a turn) and for a pane that is not positively its
