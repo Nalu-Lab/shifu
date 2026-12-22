@@ -439,10 +439,11 @@ fn a_question_to_the_person_is_shown_in_status_and_cannot_be_answered_from_a_con
     assert!(!queued() && home.typed().is_empty());
 }
 
-/// `shifu ask --you --withdraw` through the real CLI (#518): only the conversation that asked takes its question back,
-/// and `shifu status` then stops showing it. Nothing is sent anywhere.
+/// `shifu ask --you --withdraw` through the real CLI (#518), from outside every Shifu pane: refused whatever `SHIFU_ID`
+/// says, the asker's own name included, and nothing is written. The asker withdrawing from its own pane is in
+/// `tests/task_signoffs.rs`, which runs real panes.
 #[test]
-fn only_the_asker_withdraws_its_question_to_the_person_and_status_stops_showing_it() {
+fn a_withdrawal_from_outside_the_askers_pane_is_refused_whatever_its_shifu_id_says() {
     let home = Home::new("dq3-withdraw");
     output("ask --you", home.cli(&["ask", "--you", "--option", "Yes, merge", "Merge PR 12?"]).env("SHIFU_ID", "claude-asker").spawn().unwrap());
     let id = home.asked_id();
@@ -459,10 +460,10 @@ fn only_the_asker_withdraws_its_question_to_the_person_and_status_stops_showing_
         status.as_array().unwrap().iter().find(|r| r["name"] == "claude-asker").unwrap()["ask"].clone()
     };
     assert_eq!(shown()["id"], json!(id));
-    // Refused: from outside a conversation, from another conversation, with no id, with an id nobody asked.
-    let refused: [(Option<&str>, Vec<&str>); 4] = [
+    let refused: [(Option<&str>, Vec<&str>); 5] = [
         (None, vec!["ask", "--you", "--withdraw", &id]),
         (Some("claude-target"), vec!["ask", "--you", "--withdraw", &id]),
+        (Some("claude-asker"), vec!["ask", "--you", "--withdraw", &id, "Settled"]),
         (Some("claude-asker"), vec!["ask", "--you", "--withdraw"]),
         (Some("claude-asker"), vec!["ask", "--you", "--withdraw", "ask-you-0-0"]),
     ];
@@ -473,14 +474,7 @@ fn only_the_asker_withdraws_its_question_to_the_person_and_status_stops_showing_
         assert!(!out.status.success(), "{caller:?} {args:?}: {}", String::from_utf8_lossy(&out.stdout));
     }
     assert_eq!(shown()["id"], json!(id));
-    let withdrew = output("withdraw", home.cli(&["ask", "--you", "--withdraw", &id, "Settled", "in", "#510"]).env("SHIFU_ID", "claude-asker").spawn().unwrap());
-    assert!(withdrew.contains(&id), "{withdrew}");
-    assert!(shown().is_null());
-    let saved: serde_json::Value = serde_json::from_slice(&fs::read(home.root.join(format!("asks/{id}.withdrawn"))).unwrap()).unwrap();
-    assert_eq!(saved["reason"], json!("Settled in #510"));
-    // Twice is refused; nothing was typed, pasted or queued anywhere.
-    let again = home.cli(&["ask", "--you", "--withdraw", &id]).env("SHIFU_ID", "claude-asker").output().unwrap();
-    assert!(!again.status.success());
+    assert!(!home.root.join(format!("asks/{id}.withdrawn")).exists() && !home.root.join("asks/ask-you-0-0.lock").exists());
     let queued = home.root.join("inbox/claude-asker").read_dir().unwrap().flatten().any(|e| e.path().extension().is_some_and(|x| x == "json"));
     assert!(!queued && home.typed().is_empty() && !home.reply_path(&id).exists());
     // `--withdraw` as an option's value is still a question.

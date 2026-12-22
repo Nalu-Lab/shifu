@@ -10,7 +10,8 @@
 //! and the question can be answered again.
 //!
 //! The conversation that asked can take the question back while it has no answer that counts (#518): `shifu ask --you
-//! --withdraw <id> [reason]` makes `<id>.withdrawn`, under the lock an answer is claimed under. A withdrawn question is
+//! --withdraw <id> [reason]`, run in its own pane (verified as a conversation's sign-off is), makes `<id>.withdrawn`,
+//! under the lock an answer is claimed under. A withdrawn question is
 //! no longer open (`open_asks`), the record shows it as withdrawn, and an answer to it is refused.
 
 use crate::agent::{self, Agent, Res, now_secs, shifu_home};
@@ -186,22 +187,23 @@ fn check_reason(reason: &str) -> Res<()> {
 /// `shifu ask --you --withdraw <id> [reason]`, run by the conversation that asked.
 fn cmd_withdraw(args: &[String]) -> Res<()> {
     let (id, reason) = parse_withdraw(args)?;
-    let rows = crate::bridge::rows();
-    // The caller is told as `cmd_ask` tells the asker it records.
-    let caller = std::env::var("SHIFU_ID").ok().filter(|n| rows.iter().any(|r| r.name == *n)).ok_or_else(|| {
-        crate::lang::tr("shifu ask --you --withdraw 是提问的对话撤回自己的问题用的；这里不是 Shifu 对话",
-            "shifu ask --you --withdraw is for the conversation that asked to take its question back; this is not a Shifu conversation")
-    })?;
+    let home = shifu_home();
+    // Who is asking is told by the pane it runs in, as for a conversation's sign-off (`sign::signer`), never by its
+    // `SHIFU_ID`: a conversation of another home (the terminal workbench's) can have the same name.
+    let caller = crate::sign::signer(&home).map_err(|_| crate::lang::tr(
+        "无法核实是哪个对话在撤回；只有提问的对话能在它自己的 Shifu 窗格里撤回问题",
+        "Could not verify which conversation is withdrawing; only the conversation that asked can withdraw its question, from its own Shifu pane"))?;
     let caller = agent::load(&caller)?.ok_or("conversation disappeared")?;
-    withdraw(&shifu_home(), &caller, &id, reason.as_deref())?;
+    withdraw(&home, &caller, &id, reason.as_deref())?;
     println!("{}", crate::trf!("已撤回问题 {id}，它不再等本人回答。", "Withdrew question {id}; it no longer waits for the person."));
     Ok(())
 }
 
-/// Withdraw question `id` of `home` for `caller`, the conversation running the command: only the conversation that
-/// asked it (its name, and made by the time it asked: a name goes to a new conversation once the old one is gone), in
-/// any of its sessions, and only while the question has no answer that counts. Decided under the question's lock, the
-/// one `answer` claims under, so an answer and a withdrawal never both win.
+/// Withdraw question `id` of `home` for `caller`, the conversation running the command as its pane tells
+/// (`cmd_withdraw`): only the conversation that asked it (its name, and made by the time it asked: a name goes to a
+/// new conversation once the old one is gone), in any of its sessions, and only while the question has no answer that
+/// counts. Decided under the question's lock, the one `answer` claims under, so an answer and a withdrawal never both
+/// win.
 pub(crate) fn withdraw(home: &Path, caller: &Agent, id: &str, reason: Option<&str>) -> Res<()> {
     if !id.starts_with("ask-") || !id.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-') {
         return Err(crate::trf!("不是提问编号：{id}", "Not a question id: {id}"));

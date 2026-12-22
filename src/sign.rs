@@ -430,7 +430,11 @@ fn origin(home: &Path) -> Res<Option<(PathBuf, PathBuf)>> {
     Ok(Some((bin, socket)))
 }
 
-fn signer(home: &Path) -> Res<String> {
+/// The conversation of `home` this process runs in: a live pane of the home's own tmux server has it in its process
+/// tree, the pane's root was started as that conversation, and its record names that pane. What the caller's own
+/// environment says (`SHIFU_ID`) counts for nothing. Used for a conversation's sign-off, and by `shifu ask --you
+/// --withdraw` to tell the conversation that asked (#518).
+pub(crate) fn signer(home: &Path) -> Res<String> {
     let (bin, socket) = origin(home)?.ok_or("No recorded tmux server")?;
     let ps = tool_output(
         Command::new("/bin/ps")
