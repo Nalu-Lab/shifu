@@ -391,3 +391,90 @@ fn the_menu_bar_is_a_scope_of_its_own_on_the_card_and_in_the_grant() {
     assert!(list_requests(&dir, noon()).iter().all(|r| r["conversation"] != "c"), "a request for nothing is no request");
     let _ = fs::remove_dir_all(&dir);
 }
+
+/// Launched as Shifu launches conversation `name` of `home` with token `token`, asked and approved as the app approves.
+fn launched_and_approved(dir: &Path, home: &Path, name: &str, token: &str) {
+    register_launch(dir, token, home, name, None, noon()).unwrap();
+    let launch = launch_of(dir, &sha256_hex(token), noon()).unwrap();
+    let card = Card { launch: Some(&launch), standalone: false };
+    approve(dir, &id_of(&request_with(dir, &launch.caller(), &card, token, None, &ask(&["com.apple.TextEdit"], false), noon()).unwrap()), noon()).unwrap();
+}
+
+#[test]
+fn a_relaunched_conversation_is_told_its_approval_ended_with_the_earlier_launch() {
+    let dir = crate::test_common::test_dir::TestDir::new("grants-relaunched");
+    let (home, other_home) = (dir.join("home"), dir.join("other-home"));
+    launched_and_approved(&dir, &home, "claude-a", &tk("a"));
+    assert!(find(&dir, &[tk("a")], 0, noon()).is_ok());
+    // Relaunched (a restart, a resume, a wake from sleep): the new token holds nothing, and is told why.
+    register_launch(&dir, &tk("a2"), &home, "claude-a", None, noon()).unwrap();
+    assert_eq!(find(&dir, &[tk("a2")], 0, noon()), Err(Denial::Relaunched));
+    let refusal = denial_refusal(&Denial::Relaunched);
+    assert_eq!((&refusal["error"]["code"], &refusal["result"]["recovery"]["nextStep"]), (&json!("grant_required"), &json!("request_grant")));
+    let message = refusal["error"]["message"].as_str().unwrap();
+    assert!(message.contains("relaunched") || message.contains("重新启动"), "{message}");
+    // Asking again: it waits for the person, as any request does.
+    let launch = launch_of(&dir, &sha256_hex(&tk("a2")), noon()).unwrap();
+    let card = Card { launch: Some(&launch), standalone: false };
+    let asked = request_with(&dir, &launch.caller(), &card, &tk("a2"), None, &ask(&["com.apple.TextEdit"], false), noon()).unwrap();
+    assert_eq!(find(&dir, &[tk("a2")], 0, noon()), Err(Denial::Waiting(id_of(&asked))));
+    deny(&dir, &id_of(&asked)).unwrap();
+
+    // Only for a grant that would still hold but for its launch: not one expired, revoked or voided by a Stop.
+    let later = noon() + DEFAULT_DURATION;
+    register_launch(&dir, &tk("a3"), &home, "claude-a", None, later).unwrap();
+    assert_eq!(find(&dir, &[tk("a3")], 0, later), Err(Denial::Missing), "expired");
+    assert_eq!(find(&dir, &[tk("a3")], 1, noon()), Err(Denial::Missing), "approved before the last Stop");
+    revoke(&dir, Which::Conversation("claude-a"), noon()).unwrap();
+    assert_eq!(find(&dir, &[tk("a3")], 0, noon()), Err(Denial::Missing), "revoked");
+    // Never another conversation's, nor its namesake's in another Shifu home, nor a token with no launch.
+    launched_and_approved(&dir, &home, "claude-b", &tk("b"));
+    launched_and_approved(&dir, &other_home, "claude-c", &tk("c"));
+    register_launch(&dir, &tk("c2"), &home, "claude-c", None, noon()).unwrap();
+    register_launch(&dir, &tk("d"), &home, "claude-d", None, noon()).unwrap();
+    for who in ["c2", "d", "no launch"] { assert_eq!(find(&dir, &[tk(who)], 0, noon()), Err(Denial::Missing), "{who}"); }
+    // Nor a grant whose own launch Shifu still has.
+    assert!(find(&dir, &[tk("b")], 0, noon()).is_ok());
+}
+
+#[test]
+fn a_live_grant_is_held_by_the_present_launch_of_its_conversation_only() {
+    let dir = crate::test_common::test_dir::TestDir::new("grants-held");
+    let (home, other_home) = (dir.join("home"), dir.join("other-home"));
+    fs::create_dir_all(&home).unwrap();
+    let holds = |name: &str, now: SystemTime| holds_live_grant(&dir, &home, name, now);
+    assert!(!holds("claude-a", noon()), "nothing launched");
+    register_launch(&dir, &tk("a"), &home, "claude-a", None, noon()).unwrap();
+    assert!(!holds("claude-a", noon()), "launched, never asked");
+    let launch = launch_of(&dir, &sha256_hex(&tk("a")), noon()).unwrap();
+    let card = Card { launch: Some(&launch), standalone: false };
+    let asked = request_with(&dir, &launch.caller(), &card, &tk("a"), None, &ask(&["com.apple.TextEdit"], false), noon()).unwrap();
+    assert!(!holds("claude-a", noon()), "asked, not approved yet");
+    approve(&dir, &id_of(&asked), noon()).unwrap();
+    assert!(holds("claude-a", noon()));
+    // The same home by another spelling of its path.
+    assert!(holds_live_grant(&dir, &home.join("."), "claude-a", noon()));
+    // Not another conversation, nor the namesake in another home, nor once expired.
+    assert!(!holds("claude-b", noon()));
+    register_launch(&dir, &tk("elsewhere"), &other_home, "claude-a", None, noon()).unwrap();
+    assert!(!holds_live_grant(&dir, &other_home, "claude-a", noon()));
+    assert!(holds("claude-a", noon()), "the namesake's launch leaves this one's alone");
+    assert!(!holds("claude-a", noon() + DEFAULT_DURATION));
+    // A switch that cannot be read refuses everything for now, but a Resume may mend it with the grant's generation.
+    fs::write(dir.join(record::CONTROL_FILE), "{ broken").unwrap();
+    assert!(holds("claude-a", noon()));
+    fs::remove_file(dir.join(record::CONTROL_FILE)).unwrap();
+    // Relaunched, the grant is no longer this launch's.
+    register_launch(&dir, &tk("a2"), &home, "claude-a", None, noon()).unwrap();
+    assert!(!holds("claude-a", noon()));
+    launched_and_approved(&dir, &home, "claude-a", &tk("a3"));
+    assert!(holds("claude-a", noon()));
+    // A Stop voids it at once; so does taking it back.
+    record::stop_all(&dir, noon()).unwrap();
+    record::resume(&dir, noon(), |_| Ok(())).unwrap();
+    assert!(!holds("claude-a", noon()), "approved before the last Stop");
+    launched_and_approved(&dir, &home, "claude-a", &tk("a4"));
+    assert!(holds("claude-a", noon()));
+    revoke(&dir, Which::Token(&sha256_hex(&tk("a4"))), noon()).unwrap();
+    assert!(!holds("claude-a", noon()));
+}

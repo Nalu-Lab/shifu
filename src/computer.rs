@@ -65,6 +65,23 @@ pub fn forget_launch(name: &str) {
     let _ = name;
 }
 
+/// Whether conversation `name` of this Shifu home holds a computer-use grant its present launch can use now
+/// (`grants::holds_live_grant`). Shifu's idle sleep leaves it running: waking it would be a new launch, which the
+/// approval does not carry over to (#511).
+pub fn holds_live_grant(name: &str) -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        let home = crate::agent::shifu_home();
+        let home = std::path::absolute(&home).unwrap_or(home);
+        launch_registry(&home).is_some_and(|fixed| grants::holds_live_grant(&fixed, &home, name, std::time::SystemTime::now()))
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = name;
+        false
+    }
+}
+
 /// `with_launch_token` for an agent of Shifu home `home`, its launch registered in computer-use folder `fixed`.
 fn with_launch_token_in(home: &std::path::Path, fixed: Option<&std::path::Path>, shifu: &str, launch: &str, conversation: &str,
     title: Option<&str>) -> (String, Option<std::path::PathBuf>) {
