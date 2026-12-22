@@ -439,15 +439,25 @@ impl Watch {
 }
 
 /// The pane table the watcher shows (#531). tmux is asked again when something may have changed it: the record list
-/// differs from the one it was read for (a launch, a resume, a close, any hook), the server's socket is another, the
-/// process in a live conversation pane has ended (its pane died with it; looking starts no process), or the last query
-/// failed. Otherwise every `PANES_EVERY`, for what none of these shows: a terminal title, or a pane closed while its
-/// process lives on.
+/// differs from the one it was read for (a launch, a resume, a close, any hook), and on every poll for `PANES_EVERY`
+/// after that, since what a save announces can follow in tmux a moment later (a relaunch saves its record, then
+/// respawns the pane); the server's socket is another; the process in a live conversation pane has ended (its pane
+/// died with it; looking starts no process); or the last query failed. Otherwise every `PANES_EVERY`, for what none of
+/// these shows: a terminal title, or a pane closed while its process lives on.
 #[derive(Default)]
 struct PaneWatch {
     table: PaneSnapshot,
-    /// When the table was read, for which records, with which socket; `None` until a query worked.
-    read: Option<(Instant, Vec<Agent>, Option<FileStamp>)>,
+    /// `None` until a query worked.
+    read: Option<PanesRead>,
+}
+
+/// What the pane table was read for.
+struct PanesRead {
+    at: Instant,
+    records: Vec<Agent>,
+    socket: Option<FileStamp>,
+    /// When the record list last differed from the one before.
+    changed: Instant,
 }
 
 impl PaneWatch {
@@ -456,14 +466,19 @@ impl PaneWatch {
     }
 
     fn table_with(&mut self, agents: &[Agent], socket: Option<FileStamp>, ask: impl FnOnce() -> Res<PaneSnapshot>) -> &PaneSnapshot {
-        let current = self.read.as_ref().is_some_and(|(at, records, was)| {
-            at.elapsed() < PANES_EVERY && records.as_slice() == agents && *was == socket
+        let current = self.read.as_ref().is_some_and(|read| {
+            read.at.elapsed() < PANES_EVERY && read.changed.elapsed() >= PANES_EVERY
+                && read.records.as_slice() == agents && read.socket == socket
         }) && !self.a_pane_ended(agents);
         if !current {
+            let changed = match &self.read {
+                Some(read) if read.records.as_slice() == agents => read.changed,
+                _ => Instant::now(),
+            };
             match ask() {
                 Ok(table) => {
                     self.table = table;
-                    self.read = Some((Instant::now(), agents.to_vec(), socket));
+                    self.read = Some(PanesRead { at: Instant::now(), records: agents.to_vec(), socket, changed });
                 }
                 // Shown as no panes, as before, and asked again on the next poll.
                 Err(_) => {
@@ -473,6 +488,22 @@ impl PaneWatch {
             }
         }
         &self.table
+    }
+
+    /// As if the record list had last changed `PANES_EVERY` ago.
+    #[cfg(test)]
+    fn settle(&mut self) {
+        if let Some(read) = &mut self.read {
+            read.changed -= PANES_EVERY;
+        }
+    }
+
+    /// As if the table had been read `PANES_EVERY` ago.
+    #[cfg(test)]
+    fn age(&mut self) {
+        if let Some(read) = &mut self.read {
+            read.at -= PANES_EVERY;
+        }
     }
 
     /// Whether the process of a conversation's pane that the table has alive is gone.
@@ -894,7 +925,7 @@ mod tests {
         let (clock, mut watch, mut inbox) = (SnapshotClock::default(), Watch::default(), shifu::inbox::InboxPump::default());
         // The polls of a watcher that has run for a while: its first scans add each inbox's lock file and note why a
         // message waits, and a folder changed moments ago is scanned again until the change is a clock tick old.
-        let mut poll = |watch: &mut Watch, inbox: &mut shifu::inbox::InboxPump| {
+        let poll = |watch: &mut Watch, inbox: &mut shifu::inbox::InboxPump| {
             let tmux = Tmux::from_env();
             let (records, _) = clock.read_changed(|| watch.read(&branches, &pending, &held, &tmux));
             inbox.tick(&home, &records, &tmux, |_, send| send()).unwrap();
@@ -1027,30 +1058,48 @@ mod tests {
         let live = table(&[("%1", false, pid)]);
         let mut watch = PaneWatch::default();
         assert_eq!(poll(&mut watch, &records, None, Ok(live.clone())), (true, Status::Running));
+        // Asked on every poll for a while after the records changed (here: were first read)...
+        assert!(poll(&mut watch, &records, None, Ok(live.clone())).0);
+        // ...and then not, while nothing changes.
+        watch.settle();
         for _ in 0..10 {
             assert_eq!(poll(&mut watch, &records, None, Ok(live.clone())), (false, Status::Running), "nothing changed");
         }
-        // A record saved again (any hook), another socket (a new server): asked on that poll.
+        // A record saved again (any hook): asked on that poll and for a while after.
         records[0].rev += 1;
         assert!(poll(&mut watch, &records, None, Ok(live.clone())).0);
+        assert!(poll(&mut watch, &records, None, Ok(live.clone())).0);
+        watch.settle();
+        assert!(!poll(&mut watch, &records, None, Ok(live.clone())).0);
+        // Another socket (a new server): asked on that poll.
         let socket = FileStamp::read(&std::env::current_exe().unwrap()).ok();
         assert!(poll(&mut watch, &records, socket.clone(), Ok(live.clone())).0);
         assert!(!poll(&mut watch, &records, socket.clone(), Ok(live.clone())).0);
         // A query that failed shows no panes, as before, and is made again on the next poll.
-        watch.read.as_mut().unwrap().0 -= PANES_EVERY;
+        watch.age();
         assert_eq!(poll(&mut watch, &records, socket.clone(), Err("busy".into())), (true, Status::Exited));
         assert_eq!(poll(&mut watch, &records, socket.clone(), Ok(live.clone())), (true, Status::Running));
+        watch.settle();
         // The process in its pane ends (the pane dies with it): asked on the next poll, and shown as ended.
         process.end();
         let dead = table(&[("%1", true, pid)]);
         assert_eq!(poll(&mut watch, &records, socket.clone(), Ok(dead.clone())), (true, Status::Exited));
         // A dead pane's process stays ended, and a pane no conversation is in is not looked at.
         let others = table(&[("%1", true, pid), ("%9", false, pid)]);
-        assert!(poll(&mut watch, &records, None, Ok(others.clone())).0);
-        assert_eq!(poll(&mut watch, &records, None, Ok(others.clone())), (false, Status::Exited));
+        watch.age();
+        assert!(poll(&mut watch, &records, socket.clone(), Ok(others.clone())).0);
+        assert_eq!(poll(&mut watch, &records, socket.clone(), Ok(others.clone())), (false, Status::Exited));
+        // A relaunch saves its record, then respawns the pane: a poll between the two sees the pane still dead, the
+        // next one the pane alive, though no hook writes again (a Codex resume need not).
+        records[0] = Agent { kind: Kind::Codex, status: Status::Idle, rev: records[0].rev + 1, ..records[0].clone() };
+        assert_eq!(poll(&mut watch, &records, socket.clone(), Ok(dead.clone())), (true, Status::Exited));
+        let respawned = Sleeper::start();
+        assert_eq!(poll(&mut watch, &records, socket.clone(), Ok(table(&[("%1", false, respawned.pid())]))), (true, Status::Idle));
         // And whatever happens, tmux is asked again every PANES_EVERY (a title, a pane closed with its process alive).
-        watch.read.as_mut().unwrap().0 -= PANES_EVERY;
-        assert!(poll(&mut watch, &records, None, Ok(others)).0);
+        watch.settle();
+        assert!(!poll(&mut watch, &records, socket.clone(), Ok(table(&[("%1", false, respawned.pid())]))).0);
+        watch.age();
+        assert!(poll(&mut watch, &records, socket, Ok(others)).0);
     }
 
     /// #531: polls as `spawn_watcher` makes them (`Watch::read`, then the inbox pump), in a child test process with a
@@ -1130,8 +1179,10 @@ mod tests {
         let (shown, parsed, scans) = poll(&mut watch, &mut inbox);
         assert_eq!([status(&shown, "live"), status(&shown, "ending"), status(&shown, "ended")], [Status::Running, Status::Running, Status::Exited]);
         assert_eq!((commands().len(), parsed, scans), (1, 3, 1));
-        // Its hold was noted moments ago: scanned once more after that note is a clock tick old, then parked.
+        // Its hold was noted moments ago: scanned once more after that note is a clock tick old, then parked. And the
+        // records were first read moments ago: tmux is asked on every poll for a while after.
         age(&inbox_dir);
+        watch.panes.settle();
         assert_eq!(poll(&mut watch, &mut inbox).2, 2);
         for _ in 0..20 {
             let (shown, parsed, scans) = poll(&mut watch, &mut inbox);
@@ -1145,24 +1196,32 @@ mod tests {
         save(&agent("live", Status::NeedsReply, Some("%1")));
         let (shown, parsed, _) = poll(&mut watch, &mut inbox);
         assert_eq!((status(&shown, "live"), parsed, commands().len()), (Status::NeedsReply, 4, 2));
+        watch.panes.settle();
         // The process in a pane ends: tmux asked on the next poll, and the conversation shown as ended.
         ending.end();
         list(&[("%1", false, own), ("%2", true, ending.pid()), ("%3", true, own)]);
         let (shown, parsed, _) = poll(&mut watch, &mut inbox);
         assert_eq!((status(&shown, "ending"), parsed, commands().len()), (Status::Exited, 4, 3));
+        watch.panes.settle();
         assert_eq!(poll(&mut watch, &mut inbox).1, 4);
         assert_eq!(commands().len(), 3);
-        // Resumed in its pane: shown, and its queued message offered to the pane, on the next poll.
-        list(&[("%1", false, own), ("%2", true, ending.pid()), ("%3", false, own)]);
+        // Resumed in its pane: the relaunch saves its record, then respawns the pane. A poll in between sees the pane
+        // dead; the next one shows the conversation, and offers its queued message to the pane.
         save(&ended);
+        let (shown, parsed, scans) = poll(&mut watch, &mut inbox);
+        assert_eq!((status(&shown, "ended"), parsed, scans, commands().len()), (Status::Exited, 5, 3, 4));
+        list(&[("%1", false, own), ("%2", true, ending.pid()), ("%3", false, own)]);
         assert!(offered.borrow().is_empty());
         let (shown, parsed, scans) = poll(&mut watch, &mut inbox);
-        assert_eq!((status(&shown, "ended"), parsed, scans, commands().len()), (Status::Idle, 5, 3, 4));
+        assert_eq!((status(&shown, "ended"), parsed, scans, commands().len()), (Status::Idle, 5, 4, 5));
         assert_eq!(*offered.borrow(), ["%3"]);
         // Whatever happens, tmux is asked every PANES_EVERY.
-        watch.panes.read.as_mut().unwrap().0 -= PANES_EVERY;
+        watch.panes.settle();
         poll(&mut watch, &mut inbox);
         assert_eq!(commands().len(), 5);
+        watch.panes.age();
+        poll(&mut watch, &mut inbox);
+        assert_eq!(commands().len(), 6);
     }
 
     fn agent(name: &str, status: Status, pane: Option<&str>) -> Agent {

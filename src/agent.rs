@@ -626,26 +626,33 @@ fn list_with(dir: &Path, mut read: impl FnMut(&Path) -> Result<Agent, String>) -
 }
 
 fn read_record(path: &Path) -> Result<Agent, String> {
-    match fs::read_to_string(path) {
-        Ok(text) => match serde_json::from_str::<Agent>(&text) {
-            // A record whose name is not one Shifu makes would be joined into paths and tmux commands: left out.
-            Ok(agent) if !is_safe_name(&agent.name) => Err(crate::trf!(
-                "{} 里的名字 {:?} 不合法，已跳过",
-                "{} names the conversation {:?}, which is not a valid name; skipped",
-                path.display(),
-                agent.name
-            )),
-            Ok(agent) => Ok(agent),
-            Err(e) => Err(crate::trf!("{} 格式不对: {e}", "{} is malformed: {e}", path.display())),
-        },
-        Err(e) => Err(crate::trf!("读 {} 失败: {e}", "Reading {} failed: {e}", path.display())),
+    parse_record(path, &read_text(path)?)
+}
+
+fn read_text(path: &Path) -> Result<String, String> {
+    fs::read_to_string(path).map_err(|e| crate::trf!("读 {} 失败: {e}", "Reading {} failed: {e}", path.display()))
+}
+
+/// The record `text` (read from `path`) holds, or why it is left out.
+fn parse_record(path: &Path, text: &str) -> Result<Agent, String> {
+    match serde_json::from_str::<Agent>(text) {
+        // A record whose name is not one Shifu makes would be joined into paths and tmux commands: left out.
+        Ok(agent) if !is_safe_name(&agent.name) => Err(crate::trf!(
+            "{} 里的名字 {:?} 不合法，已跳过",
+            "{} names the conversation {:?}, which is not a valid name; skipped",
+            path.display(),
+            agent.name
+        )),
+        Ok(agent) => Ok(agent),
+        Err(e) => Err(crate::trf!("{} 格式不对: {e}", "{} is malformed: {e}", path.display())),
     }
 }
 
 /// `list` for a caller that reads the records again and again (the desktop watcher, every half second, #531): a file
 /// is parsed again only when its stamp (`FileStamp`: inode, size, modification and change times) moved, or while its
 /// last change is too recent for the stamp to show the next one (`FileStamp::may_hide_changes`). Every save replaces
-/// the file (`save`, `save_new`), so a saved record is read on the next call whatever the clock.
+/// the file (`save`, `save_new`), so a saved record is read on the next call whatever the clock. A file that could not
+/// be read (out of file descriptors, say) is tried again on the next call; one that could, malformed or not, is kept.
 #[derive(Default)]
 pub struct Records {
     seen: HashMap<PathBuf, (crate::app_session::FileStamp, Result<Agent, String>)>,
@@ -670,8 +677,9 @@ impl Records {
             let read = match kept {
                 Some((_, read)) => read,
                 None => {
+                    let text = read_text(path)?;
                     *parsed += 1;
-                    read_record(path)
+                    parse_record(path, &text)
                 }
             };
             if let Some(stamp) = stamp {
@@ -785,7 +793,7 @@ mod tests {
         fs::create_dir_all(&dir).unwrap();
         // Every file gets the same modification time, well in the past, so only what else changed can tell.
         let past = UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000);
-        let age = |name: &str| fs::File::options().write(true).open(dir.join(name)).unwrap().set_modified(past).unwrap();
+        let age = |name: &str| fs::File::open(dir.join(name)).unwrap().set_modified(past).unwrap();
         for name in ["a", "b"] {
             save_in(&dir, &sample(name, Status::Idle, 5, "%1")).unwrap();
             age(&format!("{name}.json"));
@@ -827,6 +835,13 @@ mod tests {
         assert_eq!(status(&records.list_in(&dir), "b"), Status::Running);
         records.list_in(&dir);
         assert_eq!(records.parsed(), 7);
+        // A file that could not be read (here a folder, which cannot be read as one) is a problem, as in `list`, but
+        // is not kept: it is read again on the next call, for the error may pass (out of file descriptors, say).
+        fs::create_dir(dir.join("d.json")).unwrap();
+        age("d.json");
+        assert!(records.list_in(&dir).1.iter().any(|problem| problem.contains("d.json")));
+        assert!(!records.seen.contains_key(&dir.join("d.json")) && records.seen.contains_key(&dir.join("bad.json")));
+        fs::remove_dir(dir.join("d.json")).unwrap();
         // A removed record leaves the list, a new one joins it.
         fs::remove_file(dir.join("b.json")).unwrap();
         save_in(&dir, &sample("c", Status::Idle, 5, "%1")).unwrap();
