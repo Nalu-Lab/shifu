@@ -82,11 +82,12 @@ fn an_english_mac_gets_english_from_the_cli_and_the_session_note() {
     let context = value["hookSpecificOutput"]["additionalContext"].as_str().unwrap();
     assert!(context.contains("Below, shifu means") && context.contains("shifu reply <id>") && context.contains("shifu ask --you --option"), "{context}");
     assert!(context.contains("you belong to the task \"Demo\""), "{context}");
-    // Kept short: agents read it at every start. With the task note about 1,900 characters, roughly the tokens of
-    // the Chinese note (English runs about four characters a token).
-    assert!(context.chars().count() < 2200, "{} characters", context.chars().count());
+    assert!(context.contains("shifu move --task <ID>"), "{context}");
+    // The build path can be long or contain Chinese, independently of the installed English text.
+    let installed = context.replacen(&shifu::launch::sh_quote(env!("CARGO_BIN_EXE_shifu")), "'/Applications/Shifu.app/Contents/Resources/bin/shifu'", 1);
+    assert!(installed.chars().count() < 2200, "{} characters", installed.chars().count());
     // Only the task file's own headings stay Chinese: the app reads them from the file.
-    let without_headings = ["# 终点", "# 重点", "# 清单", "# 记录"].iter().fold(context.to_string(), |c, h| c.replace(h, ""));
+    let without_headings = ["# 终点", "# 重点", "# 清单", "# 记录"].iter().fold(installed, |c, h| c.replace(h, ""));
     assert!(!has_cjk(&without_headings), "{context}");
     fs::remove_dir_all(&home).unwrap();
 }

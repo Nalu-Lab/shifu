@@ -203,3 +203,78 @@ fn a_task_made_from_the_cli_starts_with_reports_off_and_a_repeat_keeps_the_choic
     let quiet = stored()["tasks"].as_array().unwrap().iter().find(|t| t["id"] == other["task_id"]).unwrap().clone();
     assert_eq!(quiet["quiet_reports"], Value::Bool(true));
 }
+
+#[test]
+fn a_live_bot_can_move_its_own_tab_out_without_moving_its_siblings() {
+    let d = Desktop::new("bot");
+    let bot = d.home.join("bots/tabby");
+    fs::create_dir_all(&bot).unwrap();
+    let dest = d.json(&["task", "create", "Modeling", "--project", "./Workspace"]);
+    let launched = json(d.cli(&["new", "sh", "--cwd", "bots/tabby", "--task", "Modeling", "--json",
+        "--", "-c", "exec sleep 60"]).output().unwrap());
+    let name = launched["name"].as_str().unwrap();
+    // Reproduce the desktop's resident task. The selected tab is neither first nor in the focused task.
+    let mut file = d.json(&["tree"]);
+    file["current"] = dest["task_id"].clone();
+    file["tasks"][0]["agents"] = serde_json::json!([]);
+    file["tasks"].as_array_mut().unwrap().push(serde_json::json!({
+        "id":"t-bot", "project":bot, "name":"Tabby", "created_at":1, "agents":["first", name]
+    }));
+    file.as_object_mut().unwrap().remove("pending_cli_tabs");
+    fs::write(d.home.join("tasks.json"), file.to_string()).unwrap();
+
+    let run = || json(d.cli(&["move", "--task", "Modeling", "--json"]).env("SHIFU_ID", name).output().unwrap());
+    assert_eq!(run(), launched);
+    let after = d.json(&["tree"]);
+    assert_eq!(after["tasks"][1]["agents"], serde_json::json!(["first"]));
+    assert_eq!(after["tasks"][0]["agents"], serde_json::json!([name]));
+    assert_eq!(after["pending_cli_tabs"][name], dest["task_id"]);
+    assert_eq!(after["current"], file["current"]);
+    assert_eq!(run(), d.json(&["where", name]));
+    assert!(d.server.tmux().args(["has-session", "-t", &shifu::app_session::session_name(name)]).status().unwrap().success());
+    for args in [
+        vec!["move", "--task", "Modeling"],
+        vec!["move", name, "--task", "t-bot"],
+        vec!["new", "terminal", "--task", "t-bot"],
+        vec!["task", "create", "Other", "--project", "bots/tabby"],
+    ] {
+        assert!(!d.cli(&args).output().unwrap().status.success(), "{args:?}");
+    }
+    assert_eq!(after, d.json(&["tree"]));
+}
+
+#[test]
+fn moving_the_last_conversation_keeps_my_bots_and_protects_setup() {
+    let d = Desktop::new("pinned");
+    fs::create_dir_all(d.home.join("agents")).unwrap();
+    let dest = d.json(&["task", "create", "Work", "--project", "./Workspace"]);
+    for role in ["bots/tabby", "pm", "daily"] {
+        let dir = d.home.join(role);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(d.home.join("agents/chat.json"), serde_json::json!({
+            "name":"chat", "kind":"codex", "command":"codex", "cwd":dir, "created_at":1,
+            "status":"idle", "status_since":1, "session_id":"original"
+        }).to_string()).unwrap();
+        let file = serde_json::json!({"desktop_shares_lock":true, "current":"t-role", "tasks":[
+            {"id":"t-role", "name":"Bot", "project":dir, "created_at":1, "agents":["chat"]},
+            {"id":"t-setup", "name":"Setup", "project":d.home, "created_at":2, "setup":true},
+            {"id":dest["task_id"], "name":"Work", "project":dest["project"], "created_at":3}
+        ]});
+        fs::write(d.home.join("tasks.json"), file.to_string()).unwrap();
+        let before = d.json(&["tree"]);
+        assert!(!d.cli(&["move", "chat", "--task", "t-setup"]).output().unwrap().status.success());
+        assert_eq!(before, d.json(&["tree"]));
+        let moved = d.json(&["move", "chat", "--task", "Work"]);
+        assert_eq!(moved["task_id"], dest["task_id"]);
+        assert_eq!(moved["cwd"], dir.to_str().unwrap());
+        let tree = d.json(&["tree"]);
+        assert_eq!(tree["current"], "t-role");
+        assert_eq!(tree["tasks"][0]["agents"], serde_json::json!([]));
+        assert_eq!(tree["tasks"][0]["project"], dir.to_str().unwrap());
+        assert!(!d.cli(&["move", "chat", "--task", "t-role"]).output().unwrap().status.success());
+        let mut setup = file;
+        setup["tasks"][0]["setup"] = true.into();
+        fs::write(d.home.join("tasks.json"), setup.to_string()).unwrap();
+        assert!(!d.cli(&["move", "chat", "--task", "Work"]).output().unwrap().status.success());
+    }
+}
