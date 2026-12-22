@@ -13,6 +13,7 @@
 - An agent that asked you something with `shifu ask --you` can take the question back: `shifu ask --you --withdraw <id> [reason]`. Only the conversation that asked can withdraw it, and not once it is answered. A withdrawn question leaves Waiting for you and `shifu status`; `shifu record` and the task record show it as withdrawn, with the reason; a later `shifu reply` to that id says it was withdrawn and sends nothing. Known issue: if the question is withdrawn outside a turn (after a silent stop), the row can keep showing it with its quick-reply buttons until a new turn starts. Needs both the app and the `shifu` command line updated: with an older command line, `--withdraw` asks a new question instead.
 - Run `shifu move --task <ID>` in a My Bots conversation, with no name, to move its live tab to a regular task. The conversation keeps running, the bot stays pinned and its other conversations stay put.
 - Known issue: after updating from 0.4.32, a Computer Use helper still running from before does not know menu bar permissions until you run `shifu computer stop` or it has been idle for 5 minutes. Nothing is captured in the meantime.
+- Known issue: a Claude conversation that was already waiting when you update is kept awake for its background tasks and scheduled wakeups only from its next turn on; until then idle sleep can still close it as before.
 - 0.4.4 and later can update to this version from inside the app. From 0.4.7 on the signature is the same and every permission is kept; coming from 0.4.4–0.4.6, turn Accessibility and Screen Recording back on for the Computer Use helper in System Settings → Privacy & Security, and macOS may ask again for folders such as Desktop. If the prompts keep coming, see [macOS permissions across updates](MACOS-PERMISSIONS.md).
 
 Built by GitHub from the public source, signed with Apple's Developer ID and notarized by Apple; see BUILD-INFO.json in the package.
@@ -527,6 +528,7 @@ Finder standalone rename editors can now be observed, edited and committed; veri
 - 用 `shifu ask --you` 问过你的 Agent 现在可以把问题撤回：`shifu ask --you --withdraw <编号> [原因]`。只有提问的那个对话能撤回，已经答过的不能撤回。撤回后问题不再出现在「在等你」和 `shifu status` 里，`shifu record` 和任务记录里多一条「撤回」，带上原因；之后再用 `shifu reply` 回答这个编号，会说明它已撤回，答复不会送出。已知问题：如果问题是在一轮之外（静默停下之后）撤回的，那一行可能还显示这个问题和快捷回复按钮，直到新的一轮开始。需要同时更新 App 和 `shifu` 命令行：命令行是旧的，`--withdraw` 会变成提出一个新问题。
 - 在「我的 Bot」的对话里用 `shifu move --task <ID>`（不写名字）就能把当前标签移到普通任务，原对话继续运行，Bot 入口和其他对话保留。
 - 已知问题：从 0.4.32 更新后，更新前就在运行的 Computer Use 辅助程序还不认菜单栏授权，直到你运行 `shifu computer stop`，或它闲置满 5 分钟。这期间不会拍到任何东西。
+- 已知问题：更新时已经停在那里的 Claude 对话，要从它的下一轮起才会因后台任务和定时唤醒保持醒着；在那之前，闲置睡眠仍可能像以前一样把它关掉。
 - 0.4.4 及之后的版本可以在 App 里直接更新到这一版。从 0.4.7 起签名相同，授权全部保留；从 0.4.4–0.4.6 更新过来时，Computer Use 助手要在「系统设置 → 隐私与安全性」里重新打开「辅助功能」和「屏幕录制」，macOS 也可能再问一次桌面等文件夹的访问；反复弹出时见 [macOS 权限说明](MACOS-PERMISSIONS.md)。
 
 本包由 GitHub 云端从公开源码构建，用 Apple 开发者证书签名并经 Apple 公证；构建来源见包内 BUILD-INFO.json。
