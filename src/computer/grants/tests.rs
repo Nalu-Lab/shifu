@@ -435,6 +435,12 @@ fn a_relaunched_conversation_is_told_its_approval_ended_with_the_earlier_launch(
     for who in ["c2", "d", "no launch"] { assert_eq!(find(&dir, &[tk(who)], 0, noon()), Err(Denial::Missing), "{who}"); }
     // Nor a grant whose own launch Shifu still has.
     assert!(find(&dir, &[tk("b")], 0, noon()).is_ok());
+    // Closed, and a new conversation started under the same name: told the same, which the message covers.
+    forget_launches(&dir, &home, "claude-b", noon());
+    register_launch(&dir, &tk("b2"), &home, "claude-b", None, noon()).unwrap();
+    assert_eq!(find(&dir, &[tk("b2")], 0, noon()), Err(Denial::Relaunched));
+    let message = refusal["error"]["message"].as_str().unwrap();
+    assert!(message.contains("same name") || message.contains("同一个名字"), "{message}");
 }
 
 #[test]

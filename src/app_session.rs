@@ -1042,9 +1042,13 @@ pub fn close_idle(seen: &Seen, check: &dyn Fn(&Agent) -> Res<()>) -> Res<()> {
             if seen.sleep && signal == libc::SIGHUP && !composer_blank(&tmux, &pane, now.kind) {
                 return Err(crate::trf!("「{name}」的输入框里有没发出的字（或认不出输入框），没有让它睡", "{name} has unsent text in its input box (or the box could not be read); it was left running"));
             }
-            // Again just before the signal: a job may have started, or the person approved a grant, since the first look.
+            // Again just before the signal: a job may have started since the first look.
             if seen.sleep && signal == libc::SIGHUP {
                 stray_refusal(name, target.pid)?;
+            }
+            // Before each signal: the person may have approved a grant since the first look, or while an agent that
+            // ignores the hangup was given time to end.
+            if seen.sleep {
                 grant_refusal(name)?;
             }
             // Last, after the transcript scan and the process probe, and held while the signal goes out: a report

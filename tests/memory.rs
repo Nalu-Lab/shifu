@@ -731,8 +731,9 @@ fn sleep_marks_it_asleep_and_spares_one_serving_a_port() {
 
 /// Shifu's own sleep leaves running a conversation whose present launch holds a live computer-use grant (#511): waking
 /// it would be a new launch, and the approval would end with this one. Once the grant is taken back, it sleeps; a
-/// close by hand is the person's word and goes ahead either way.
-#[cfg(target_os = "macos")]
+/// close by hand is the person's word and goes ahead either way. Debug builds only: a release build's computer-use
+/// folder is the person's own, whatever the home (`record::fixed_dir`).
+#[cfg(all(target_os = "macos", debug_assertions))]
 #[test]
 fn sleep_spares_a_conversation_holding_a_computer_use_grant() {
     use shifu::computer::{grants, record};
@@ -788,6 +789,21 @@ fn sleep_spares_a_conversation_holding_a_computer_use_grant() {
     assert!(sleep(&by_hand).is_err());
     close(&by_hand).unwrap();
     wait_for("the agent did not end", || !alive(by_hand_pid));
+
+    // An agent that ignores the hangup is given time to end: a grant approved meanwhile stops the kill.
+    let (stubborn, stubborn_pid) = conversation_env(&socket, &home, "claude-stubborn", Status::NeedsReply, Some("saved-s"), &["SHIFU_TEST_IGNORE_HUP=1", quiet[0], quiet[1]]);
+    let token = launch("claude-stubborn");
+    let closing = std::thread::spawn({
+        let seen = app_session::Seen { sleep: true, ..seen_of(&stubborn) };
+        move || app_session::close_idle(&seen, &|_| Ok(()))
+    });
+    std::thread::sleep(Duration::from_secs(2));
+    approved("claude-stubborn", &token);
+    let refused = closing.join().unwrap().unwrap_err();
+    assert!(refused.contains("computer-use") || refused.contains("电脑操作"), "{refused}");
+    assert!(alive(stubborn_pid));
+    // SAFETY: a pid this test started.
+    unsafe { libc::kill(stubborn_pid, libc::SIGKILL) };
 }
 
 /// Restart from a conversation's menu: its own agent is ended, working or on screen, and started again in the same

@@ -555,8 +555,9 @@ pub enum Denial {
     Expired,
     /// Revoked, or approved before the last Stop.
     Revoked,
-    /// None for this token, but the conversation it was launched as still had a live grant under a launch Shifu has
-    /// since replaced (a restart, a resume or a wake from sleep, #511): the approval ended with that launch.
+    /// None for this token, but the conversation it was launched as (its name in its Shifu home) still had a live grant
+    /// under a launch Shifu no longer has: relaunched (a restart, a resume or a wake from sleep, #511), or closed and
+    /// started again under the same name. The approval ended with that launch.
     Relaunched,
 }
 
@@ -613,9 +614,10 @@ fn live(value: &Value, generation: u64, now: SystemTime) -> Option<Grant> {
     (value["revokedAt"].is_null() && value["generation"].as_u64() == Some(generation) && grant.expires_at > now).then_some(grant)
 }
 
-/// Whether the conversation one of `hashes` was launched as still has a live grant (`live`) under the token of an
-/// earlier launch, one Shifu no longer has: it was relaunched (a restart, a resume, a wake from sleep), and its
-/// approval ended with the launch it was bound to (#511).
+/// Whether the conversation one of `hashes` was launched as (its name in its Shifu home) still has a live grant
+/// (`live`) under the token of an earlier launch, one Shifu no longer has: it was relaunched (a restart, a resume, a
+/// wake from sleep), or closed and started again under the same name, and the approval ended with the launch it was
+/// bound to (#511). The two cannot be told apart from these files, so the refusal names both.
 fn relaunched(dir: &Path, hashes: &[String], generation: u64, now: SystemTime) -> bool {
     let callers: Vec<String> = hashes.iter().filter_map(|h| launch_of(dir, h, now)).map(|l| l.caller().key).collect();
     if callers.is_empty() { return false; }
@@ -657,8 +659,8 @@ pub fn denial_refusal(denial: &Denial) -> Value {
         Denial::NoToken => (crate::trf!("这个对话没有电脑操作授权，请求未发送。{ask}", "This conversation has no computer-use grant; nothing was sent. {ask}"), "request_grant"),
         Denial::Waiting(id) => (crate::trf!("申请 {id} 还在等本人批准，请求未发送。等待，不要重复申请", "Request {id} is still waiting for the person; nothing was sent. Wait; do not ask again"), "wait_for_approval"),
         Denial::Missing => (crate::trf!("没有有效的授权（申请被拒绝、被替换或已过期），请求未发送。{ask}", "No valid grant (the request was turned down, replaced or expired); nothing was sent. {ask}"), "request_grant"),
-        Denial::Relaunched => (crate::trf!("本人批准的授权已随这个对话上一次启动结束：对话之后被重新启动过（重启、恢复，或睡着后被叫醒），授权只属于当时那次启动。请求未发送。请重新申请：{ask}",
-            "The approval the person gave ended with this conversation's earlier launch: the conversation was relaunched since (a restart, a resume, or a wake from sleep), and an approval belongs to the launch it was given to. Nothing was sent. Ask again: {ask}"), "request_grant"),
+        Denial::Relaunched => (crate::trf!("本人给这个对话名批准的授权已随它上一次启动结束：对话之后被重新启动过（重启、恢复，或睡着后被叫醒），或关掉后又用同一个名字开了新的；授权只属于当时那次启动。请求未发送。请重新申请：{ask}",
+            "The approval the person gave under this conversation's name ended with its earlier launch: the conversation was relaunched since (a restart, a resume, or a wake from sleep), or closed and started again under the same name, and an approval belongs to the launch it was given to. Nothing was sent. Ask again: {ask}"), "request_grant"),
         Denial::Expired => (crate::trf!("授权已到期，请求未发送。还需要的话重新申请：{ask}", "The grant has expired; nothing was sent. If you still need it, ask again: {ask}"), "request_grant"),
         Denial::Revoked => (crate::lang::tr("本人已收回授权（撤销或停止），请求未发送。不要绕过；告诉本人，只有本人希望继续时才重新申请", "The person took the grant back (revoked, or Stop); nothing was sent. Do not get around it; tell the person, and ask again only if they want you to continue").to_string(), "stop"),
     };
