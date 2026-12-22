@@ -11,9 +11,6 @@ when something fails. The scripts are the source of truth: `.github/workflows/re
    rebuild the site (`python3 site/tools/build.py`), fold `changelog.d/*.md` into `docs/UPDATES.md` (each note's
    English line in the English half at the top, its Chinese line under `## 中文`).
    `python3 scripts/release/check-docs.py --tag <tag>` must print `ok`.
-   If publishing is then held after the release pull request merges (Eddie holds it, or a check fails), a pull
-   request that points those links and `RELEASE` back at the last published release opens within the hour, and
-   the links move forward again when the release is published.
    Then run the [real-agent smoke test](#real-agent-smoke-test) on the release commit and put its summary on the
    release pull request.
 2. Push a tag `remote-v<version>-preview.<n>`. The `release` workflow (macOS runner) then:

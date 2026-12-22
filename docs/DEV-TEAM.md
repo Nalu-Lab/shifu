@@ -174,28 +174,29 @@ kept here.
     - A cut or an ask: the Lead comments on the pull request, starting `Scope cut:` or `Asked Eddie:`, when it
       happens, so the three-hour exception can be checked.
 - **Eval 4 (December 22, 2026): fast work, slow pickup.** Both reads are on #454. Over the 7 pull requests merged
-  from December 19 to 22, goals 2 to 5 were met (0.14 blocked reviews per merge, CI at most 5.7 minutes, Builders
-  ready in 27 and 35 minutes, the package check in 7.5 minutes) and nothing reached users. The time went before work
-  started: P2 #499 waited 43.6 hours to be claimed while the Lead waited on a stuck background eval, and #509, opened
-  on Eddie's direct ask by another conversation, waited 50 hours for its review. A P1 found from use (#511, idle
-  sleep cancels computer-use approvals) came from a health check of the installed app, not from the team's own
-  checks. Changes:
-  - The standing loop's sweep (step 1): ready pull requests without a review at their head, and unclaimed P1 and P2
-    issues, at every check.
-  - At each eval and after each release, the Lead reads the installed app's health scorecard (sleep, grants,
-    refusals, CPU, failed commands, from Shifu's own logs; kept outside this repository by the Commander
-    conversation) and files what it finds, ranked like any other bug.
-  - A release held after its pull request merges takes its link edits back within the hour (docs/RELEASING.md), so
-    the public links never point at an unpublished download (they did for 15.5 hours, until #510).
-  - Questions to Eddie go in one batch, and a question that gets settled another way is withdrawn (#518), not left
-    in his queue.
-  - A seventh goal: no P1 or P2 waits over 4 hours to be claimed, and no ready pull request waits over 4 hours for
-    its independent review [#499: 43.6 h; #509: 50 h].
-  - How the new goal and goal 4 are read: a claim is a `Taking this` line anywhere in a Lead comment on the issue
-    (Eval 4's first count missed one that ended a longer comment); pickup is the issue's opening to that claim, and
-    review wait is the ready-for-review event to the first independent review.
+  from December 19 to 22, goals 2, 3 and 4 and the package-check half of goal 5 were met (0.14 blocked reviews per
+  merge, CI at most 5.7 minutes, Builders ready in 27 and 35 minutes, the package check in 7.5 minutes); how soon
+  the release was offered in the app could not be measured, because Eddie held it; nothing reached users. The time
+  went before work started: P2 #499 waited 43.6 hours to be claimed while the Lead waited on a stuck background eval,
+  and #509, opened on Eddie's direct ask by another conversation, waited 50 hours for its review. A P1 found from use
+  (#511, idle sleep cancels computer-use approvals) came from a health check of the installed app, not from the
+  team's own checks. The two changes picked:
+  - **Pickup.** The standing loop's sweep (step 1): ready pull requests without a review at their head, and unclaimed
+    P1 and P2 issues, at every check. Measured by a seventh goal: no P1 or P2 waits over 4 hours to be claimed, and
+    no ready pull request waits over 4 hours for its independent review [#499: 43.6 h; #509: 50 h].
+  - **Usage health.** At each eval and after each release, the Lead reads the installed app's health scorecard
+    (sleep, grants, refusals, CPU, failed commands, from Shifu's own logs; kept outside this repository by the
+    Commander conversation) and files what it finds, ranked like any other bug.
+  - How the seventh goal and goal 4 are read: a claim is a `Taking this` line anywhere in a Lead comment on the issue
+    (Eval 4's first count missed one that ended a longer comment); pickup is the issue's opening to that claim; review
+    wait is the ready-for-review event (or the pull request's opening, when it was opened ready) to the first
+    independent review. An issue still unclaimed, or a pull request still waiting, at the eval counts up to the eval.
+  - Candidates for Eval 5, not adopted now: a release held after its pull request merges takes its link edits back
+    through a reviewed pull request with the site rebuilt (the links pointed at the unpublished 0.4.33 download for
+    15.5 hours, until #510); withdrawing settled questions to Eddie, once #518 exists; counting Builder self-review
+    runs apart from independent reviews (#505 recorded two).
   - Kept: independent review, smallest design first, the cut at the first block, one Builder `codex review` (too
-    few pull requests to judge it yet; Eval 5 looks again).
+    few pull requests to judge it yet).
 
 ## What every role keeps to
 
