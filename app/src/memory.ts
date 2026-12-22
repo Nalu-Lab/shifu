@@ -408,8 +408,8 @@ export class MemoryBar {
     const text = document.createElement("span");
     text.textContent = tr("等你回复的对话，闲置多久后睡着", "Sleep conversations waiting on you after");
     box.title = tr(
-      "答完一轮、在等你回复、存下了会话编号、没开在屏幕上的对话，等到这个时间就会被关掉以省内存，显示「睡着」。点开它，或别的对话给它发消息，就会接回原来的对话。它启动的程序在监听端口（比如开发服务器），或者 Claude 说还有后台任务在跑、排了定时唤醒时，不会睡；过一小时再试，`shifu status` 会写出它为什么没睡。",
-      "A conversation that finished a turn, waits on your reply, has a saved session id and is not on screen is closed after this long to save memory, and shows as Asleep. Opening it, or a message from another conversation, brings back the same conversation. One whose programs listen on a port (a dev server, say), or whose Claude says background tasks are still running or wakeups are scheduled, stays awake; Shifu tries again an hour later, and `shifu status` says why it stayed awake.",
+      "答完一轮、在等你回复、存下了会话编号、没开在屏幕上的对话，等到这个时间就会被关掉以省内存，显示「睡着」。点开它，或别的对话给它发消息，就会接回原来的对话。它启动的程序在监听端口（比如开发服务器），或者 Claude 说还有后台任务在跑、排了定时唤醒时，不会睡。Shifu 试过但没能让它睡的，过一小时再试，`shifu status` 会写出原因。",
+      "A conversation that finished a turn, waits on your reply, has a saved session id and is not on screen is closed after this long to save memory, and shows as Asleep. Opening it, or a message from another conversation, brings back the same conversation. One whose programs listen on a port (a dev server, say), or whose Claude says background tasks are still running or wakeups are scheduled, stays awake. One Shifu tried to put to sleep and could not is tried again an hour later, and `shifu status` says why.",
     );
     const select = document.createElement("select");
     select.className = "membar-sleep-after";
