@@ -527,3 +527,135 @@ fn only_the_turn_that_asked_and_an_open_question_give_a_silent_stop_its_wait() {
     assert_eq!(asked_this_turn(&home, "demo", Some(CODEX_SESSION)).as_deref(), Some("Which\u{FFFD}]52;c;x\u{FFFD} color?"));
     std::fs::remove_dir_all(&home).unwrap();
 }
+
+#[test]
+fn the_asker_can_withdraw_its_question_and_then_nobody_can_answer_it() {
+    let home = fresh_home("withdraw");
+    let dir = home.join("asks");
+    let mut a = running();
+    store(&home, &a);
+    let id = asked(&home, &a);
+    assert_eq!(asked_this_turn(&home, "demo", Some("s")).as_deref(), Some("Merge PR 12?"));
+    // Refused, with nothing recorded: another conversation, an unknown or malformed id, a reason a terminal could act on.
+    let mut other = a.clone();
+    other.name = "other".into();
+    assert!(withdraw(&home, &other, &id, None).unwrap_err().contains(&id));
+    // Nor a later conversation that was given the asker's name once the asker was gone; another session of the asker
+    // itself may.
+    let mut namesake = a.clone();
+    namesake.created_at = now_secs() + 1;
+    assert!(withdraw(&home, &namesake, &id, None).is_err());
+    let mut resumed = a.clone();
+    resumed.session_id = Some("s2".into());
+    assert!(withdraw(&home, &a, "ask-you-1-2", None).is_err());
+    assert!(!dir.join("ask-you-1-2.lock").exists(), "an unknown id leaves nothing behind");
+    for bad in ["../ask-you-1", "ask-you-1/../x", "tell-1"] {
+        assert!(withdraw(&home, &a, bad, None).is_err(), "{bad}");
+    }
+    let long = "x".repeat(MAX_REASON + 1);
+    for reason in ["two\nlines", "a\u{1b}[2Jb", "a\u{202E}b", long.as_str()] {
+        assert!(withdraw(&home, &a, &id, Some(reason)).is_err(), "{reason:?}");
+    }
+    assert!(!withdrawn(&dir, &id));
+    assert_eq!(open_asks(&home).len(), 1);
+    // The asker takes it back, here in the turn that asked: the Stop hook no longer takes it for what the turn waits on.
+    withdraw(&home, &resumed, &id, Some("Settled in #510")).unwrap();
+    assert!(open_asks(&home).is_empty());
+    assert_eq!(asked_this_turn(&home, "demo", Some("s")), None);
+    ends_turn(&home, &mut a, "A");
+    assert_eq!(current(&home, &open_asks(&home), &a, Status::NeedsReply), None);
+    assert_eq!(OpenAsks::load(&home).of(&a, Status::NeedsReply), None);
+    // `shifu reply` is told it was withdrawn and why, and the buttons find nothing to answer; nothing is claimed or queued.
+    let refused = reply(&home, &id, "Yes, merge", &a).unwrap_err();
+    assert!(refused.contains(&id) && refused.contains("Settled in #510"), "{refused}");
+    assert_eq!(refuse_withdrawn(&dir, &id).unwrap_err(), refused);
+    assert_eq!(answer_shown(&home, &id, "Yes, merge", &a, shown("A"), None).unwrap_err(), "stale_wait");
+    assert!(!dir.join(format!("{id}.reply")).exists() && !dir.join(format!("{id}.delivery")).exists());
+    assert!(queued(&home).is_empty());
+    // Once is enough.
+    assert!(withdraw(&home, &a, &id, None).is_err());
+    std::fs::remove_dir_all(&home).unwrap();
+}
+
+#[test]
+fn an_answered_question_cannot_be_withdrawn_but_one_whose_answer_never_went_in_can() {
+    let home = fresh_home("withdraw-answered");
+    let dir = home.join("asks");
+    let mut a = running();
+    store(&home, &a);
+    let id = asked(&home, &a);
+    ends_turn(&home, &mut a, "A");
+    let first = reply(&home, &id, "Yes, merge", &a).unwrap();
+    assert!(withdraw(&home, &a, &id, Some("too late")).is_err());
+    assert!(!withdrawn(&dir, &id) && answered(&home, &dir, &id));
+    // The guard cancels that answer (the wait changed before it went in): open again, so the asker may take it back.
+    let mut changed = a.clone();
+    changed.wait.current.as_mut().unwrap().id = "A2".into();
+    store(&home, &changed);
+    inbox::pump_one(&home, std::slice::from_ref(&a), &crate::tmux::Tmux::from_env()).unwrap();
+    assert_eq!(inbox::receipt(&home, "demo", &first.id).unwrap().phase, Phase::Cancelled);
+    withdraw(&home, &a, &id, None).unwrap();
+    assert!(open_asks(&home).is_empty());
+    let refused = reply(&home, &id, "Not yet", &changed).unwrap_err();
+    assert!(refused.contains(&id), "{refused}");
+    assert_eq!(std::fs::read_to_string(dir.join(format!("{id}.reply"))).unwrap(), "Yes, merge", "the cancelled answer is left as it was");
+    std::fs::remove_dir_all(&home).unwrap();
+}
+
+#[test]
+fn an_answer_and_a_withdrawal_at_the_same_time_never_both_win() {
+    for n in 0..8 {
+        let home = fresh_home(&format!("withdraw-race-{n}"));
+        let dir = home.join("asks");
+        let mut a = running();
+        store(&home, &a);
+        let id = asked(&home, &a);
+        ends_turn(&home, &mut a, "A");
+        let (answer_won, withdrawal_won) = std::thread::scope(|s| {
+            let one = s.spawn(|| reply(&home, &id, "Yes, merge", &a).is_ok());
+            let two = s.spawn(|| withdraw(&home, &a, &id, None).is_ok());
+            (one.join().unwrap(), two.join().unwrap())
+        });
+        assert!(answer_won != withdrawal_won, "answer {answer_won}, withdrawal {withdrawal_won}");
+        assert_eq!((answered(&home, &dir, &id), withdrawn(&dir, &id)), (answer_won, withdrawal_won));
+        assert_eq!(queued(&home).len(), usize::from(answer_won));
+        std::fs::remove_dir_all(&home).unwrap();
+    }
+}
+
+#[test]
+fn the_record_shows_a_withdrawal_by_its_asker_with_the_reason_or_else_the_question() {
+    let home = fresh_home("withdraw-record");
+    let a = running();
+    store(&home, &a);
+    let id = asked(&home, &a);
+    withdraw(&home, &a, &id, Some("Settled in #510")).unwrap();
+    let other = record(&home, &a, "Demo", vec![], "Ship 0.4.33?").unwrap();
+    withdraw(&home, &a, &other, None).unwrap();
+    let events = crate::record::events(&home, "t-1", &["demo".to_string()]).unwrap();
+    let got: Vec<_> = events.iter().map(|e| (e.kind, e.from.as_deref(), e.to.as_deref(), e.text.as_str())).collect();
+    assert_eq!(got.len(), 4, "{got:?}");
+    for want in [
+        (crate::record::Kind::Asked, Some("demo"), None, "Merge PR 12?"),
+        (crate::record::Kind::Withdrawn, Some("demo"), None, "Settled in #510"),
+        (crate::record::Kind::Asked, Some("demo"), None, "Ship 0.4.33?"),
+        (crate::record::Kind::Withdrawn, Some("demo"), None, "Ship 0.4.33?"),
+    ] {
+        assert!(got.contains(&want), "{want:?} in {got:?}");
+    }
+    // The app reads the kind by this name.
+    assert_eq!(serde_json::to_value(crate::record::Kind::Withdrawn).unwrap(), serde_json::json!("withdrawn"));
+    std::fs::remove_dir_all(&home).unwrap();
+}
+
+#[test]
+fn withdraw_takes_an_id_and_the_rest_as_its_reason() {
+    let args = |words: &[&str]| words.iter().map(|w| w.to_string()).collect::<Vec<_>>();
+    assert_eq!(parse_withdraw(&args(&["--you", "--withdraw", "ask-you-1", "Settled", "in", "#510"])).unwrap(),
+        ("ask-you-1".to_string(), Some("Settled in #510".to_string())));
+    assert_eq!(parse_withdraw(&args(&["--withdraw", "ask-you-1", "--you"])).unwrap(), ("ask-you-1".to_string(), None));
+    assert!(parse_withdraw(&args(&["--you", "--withdraw"])).is_err());
+    assert!(parse_withdraw(&args(&["--you", "--option", "Yes", "--withdraw", "ask-you-1"])).is_err());
+    // A question whose option or text says `--withdraw` is still a question.
+    assert_eq!(parse(&args(&["--you", "--option", "--withdraw", "Which", "flag?"])).unwrap(), (vec!["--withdraw".to_string()], "Which flag?".to_string()));
+}

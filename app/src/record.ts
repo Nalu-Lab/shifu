@@ -28,6 +28,8 @@ export function recordHead(e: RecordEvent): string {
     case "told": return `${from} → ${to}`;
     case "asked": return tr(`${from} 问 ${e.to ? to : you}`, `${from} asked ${e.to ? to : you}`);
     case "answered": return tr(`${e.from ? from : you} 回答 ${to}`, `${e.from ? from : you} answered ${to}`);
+    // The asker took its question to the person back (`shifu ask --you --withdraw`, #518).
+    case "withdrawn": return tr(`${from} 撤回问${you}的问题`, `${from} withdrew its question to ${you}`);
     case "reported": return tr(`${from} 向 ${to} 汇报`, `${from} reported to ${to}`);
     case "signed": return tr(`✓ ${from} 签字`, `✓ ${from} signed`);
     case "sent_back": return tr(`✗ ${from} 打回`, `✗ ${from} sent back`);

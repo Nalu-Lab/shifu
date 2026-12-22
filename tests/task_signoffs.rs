@@ -264,7 +264,8 @@ fn publish(path: &Path, text: &str) {
 /// Runs inside a pane, once each time the test asks:
 /// - `sign`: a conversation's sign-off, with an environment that proves nothing;
 /// - `master <home>`: a master sign-off typed at the pane's terminal, naming `home` and hiding `SHIFU_ID`;
-/// - `orphan <home>`: the same from a child left in the background, which pid 1 adopts.
+/// - `orphan <home>`: the same from a child left in the background, which pid 1 adopts;
+/// - `withdraw <id>`: `shifu ask --you --withdraw <id>` as `claude-same`, with no `SHIFU_HOME` (#518).
 ///
 /// Its home is the fake user's folder, and its orders are in the folder `steps-<label>` there, `<label>` being
 /// `SHIFU_TEST_SIGN_STEPS`. No master sign-off here can put a dialog on screen: `SHIFU_SIGN_NO_PROMPT` fails it where
@@ -316,6 +317,19 @@ fn sign_when_asked() {
                 assert!(master.args(["-c", script, binary]).arg(&said).status().unwrap().success());
                 let said = wait_for(&said).unwrap_or_default();
                 format!("{} {said}", said.contains("status=0"))
+            }
+            "withdraw" => {
+                // The rest of the order is the question's id. No SHIFU_HOME: the CLI picks the app's home.
+                let out = Command::new(binary)
+                    .args(["ask", "--you", "--withdraw", home, "Settled", "in", "#510"])
+                    .env_remove("SHIFU_HOME")
+                    .env("HOME", &user)
+                    .env("SHIFU_TMUX", "/does/not/exist")
+                    .env("SHIFU_SOCKET", "unrelated")
+                    .env("SHIFU_ID", "claude-same")
+                    .output()
+                    .unwrap();
+                format!("{} {}", out.status.success(), String::from_utf8_lossy(&out.stderr))
             }
             other => panic!("unknown order {other}"),
         };
@@ -390,6 +404,63 @@ fn a_conversation_still_signs_after_its_pane_moves_to_another_page_and_nobody_el
     assert_eq!(report.matches("worker").count(), 3, "{report}");
     assert!(["Step 1", "Step 2", "Step 3"].iter().all(|step| report.contains(step)), "{report}");
     assert!(!report.contains("From outside"), "{report}");
+}
+
+/// `shifu ask --you --withdraw` is told who runs it the way a conversation's sign-off is (#518). Two homes, as Shifu
+/// has them once the desktop app is installed: the terminal workbench's `~/.shifu` and the app's `~/.shifu/app`, each
+/// with a conversation named `claude-same`, and the app's has asked a question. Neither a process outside every pane
+/// that calls itself `claude-same` nor the workbench's `claude-same`, from the pane its own home records for it, can
+/// withdraw the question: with no SHIFU_HOME the CLI picks the app's home, where that pane is not the asker's. The
+/// asker can, from its own pane. Both homes record this test's one server; real homes have one each, which only puts
+/// the workbench's pane further from the app's home.
+#[test]
+fn only_the_askers_own_pane_withdraws_its_question_not_a_namesake_of_the_other_home() {
+    let tmux = PrivateTmux::new("withdraw-homes");
+    let user = tmux.user.path();
+    let workbench = user.join(".shifu");
+    let app = workbench.join("app");
+    let (desk, work) = (user.join("steps-desk"), user.join("steps-work"));
+    for dir in [&workbench.join("agents"), &app.join("agents"), &desk, &work] {
+        fs::create_dir_all(dir).unwrap();
+    }
+    let text = |args: Vec<String>| tmux.run(&args.iter().map(String::as_str).collect::<Vec<_>>());
+    let mut start = vec!["new-session".to_owned(), "-d".into()];
+    start.extend(tmux.worker("sign_when_asked", "desk", Some("claude-same")));
+    let ids = text(start);
+    let (desk_pane, desk_page) = ids.split_once(' ').unwrap();
+    let mut other = vec!["new-window".to_owned(), "-d".into()];
+    other.extend(tmux.worker("sign_when_asked", "work", Some("claude-same")));
+    let ids = text(other);
+    let (work_pane, work_page) = ids.split_once(' ').unwrap();
+    for (home, pane, page) in [(&app, desk_pane, desk_page), (&workbench, work_pane, work_page)] {
+        fs::write(home.join("tmux-origin.json"), serde_json::to_vec(&(&tmux.bin, &tmux.socket)).unwrap()).unwrap();
+        fs::write(home.join("agents/claude-same.json"), serde_json::json!({
+            "name":"claude-same","kind":"claude","command":"claude","cwd":"/tmp","created_at":1,"status":"needs_reply",
+            "status_since":1,"pane_id":pane,"window_id":page,"session_id":"s"
+        }).to_string()).unwrap();
+    }
+    let shifu = |args: &[&str]| {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_shifu"));
+        cmd.args(args).env("HOME", user).env("SHIFU_ID", "claude-same").env("SHIFU_TMUX", "/does/not/exist")
+            .env("SHIFU_SOCKET", "unrelated").stdin(Stdio::null());
+        cmd
+    };
+    // The app's conversation asks.
+    let asked = shifu(&["ask", "--you", "Merge PR 12?"]).env("SHIFU_HOME", &app).output().unwrap();
+    assert!(asked.status.success(), "{}", child::report(&asked));
+    let id = fs::read_dir(app.join("asks")).unwrap().flatten()
+        .find_map(|e| e.file_name().to_str()?.strip_suffix(".json").map(str::to_owned)).unwrap();
+    let withdrawn = app.join("asks").join(format!("{id}.withdrawn"));
+    let outside = shifu(&["ask", "--you", "--withdraw", &id]).env_remove("SHIFU_HOME").output().unwrap();
+    assert!(!outside.status.success(), "a process outside every pane withdrew it: {}", child::report(&outside));
+    let namesake = ask(&work, 1, &format!("withdraw {id}"));
+    assert!(namesake.starts_with("false "), "the other home's namesake withdrew it: {namesake}");
+    assert!(!withdrawn.exists());
+    let own = ask(&desk, 1, &format!("withdraw {id}"));
+    assert!(own.starts_with("true "), "the asker could not withdraw it from its own pane: {own}");
+    let saved: serde_json::Value = serde_json::from_slice(&fs::read(&withdrawn).unwrap()).unwrap();
+    assert_eq!(saved["reason"], "Settled in #510");
+    assert!(!workbench.join("asks").exists(), "nothing was written in the workbench's home");
 }
 
 #[test]

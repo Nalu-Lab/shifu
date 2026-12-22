@@ -24,6 +24,8 @@ const USAGE: &str = "shifu — 多 agent 终端工作台
                                问另一个对话并等它用 shifu reply 回答；等不到时答复自动送回你的对话
   shifu ask --you [--option 答案]... <问题>
                                Agent 问你本人一个封闭问题：记下问题和选项、打印编号，不等答复（问完结束这一轮）
+  shifu ask --you --withdraw <编号> [原因]
+                               提问的对话撤回还没答的问题：不再在「在等你」里等你，记录里记下撤回和原因
   shifu reply <提问编号> <答复>   回答别的对话用 shifu ask 问你的问题；问你本人的（ask-you-…）只能由你回答，
                                答复经排队消息送回，它已不在等这个问题时不收
   shifu read <对话> [行数]       看另一个对话最近显示的内容，不用去屏幕上打开它
@@ -70,6 +72,8 @@ usage:
                                ask another conversation and wait for its shifu reply; if it comes late, the answer is sent to your conversation
   shifu ask --you [--option ANSWER]... <question>
                                for an agent to ask the person a closed question: records it with its options, prints the id, does not wait (end your turn after)
+  shifu ask --you --withdraw <id> [reason]
+                               for the conversation that asked to take back an unanswered question: it leaves Waiting for you, and the record keeps why
   shifu reply <question id> <answer>
                                answer a question another conversation asked you with shifu ask; one asked of the person (ask-you-…)
                                is answered only by the person, and goes back through the checked queue only while it still waits on it
@@ -115,7 +119,7 @@ fn subcommand_usage(cmd: &str) -> Option<&'static str> {
         "act" => shifu::lang::tr("用法: shifu act jump|right|below|own|even|finder|resume|close <名字> [页]", "usage: shifu act jump|right|below|own|even|finder|resume|close <name> [page]"),
         "sign" | "signs" => shifu::sign::usage(),
         "status" => shifu::lang::tr("用法: shifu status [--json]", "usage: shifu status [--json]"),
-        "ask" => shifu::lang::tr("用法: shifu ask <对话> [--wait 秒] <问题>\n      shifu ask --you [--option 答案]... <问题>", "usage: shifu ask <conversation> [--wait seconds] <question>\n       shifu ask --you [--option ANSWER]... <question>"),
+        "ask" => shifu::lang::tr("用法: shifu ask <对话> [--wait 秒] <问题>\n      shifu ask --you [--option 答案]... <问题>\n      shifu ask --you --withdraw <编号> [原因]", "usage: shifu ask <conversation> [--wait seconds] <question>\n       shifu ask --you [--option ANSWER]... <question>\n       shifu ask --you --withdraw <id> [reason]"),
         "reply" => shifu::lang::tr("用法: shifu reply <提问编号> <答复>", "usage: shifu reply <question id> <answer>"),
         "read" => shifu::lang::tr("用法: shifu read <对话> [行数]", "usage: shifu read <conversation> [lines]"),
         "record" => shifu::record::usage(),

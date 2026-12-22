@@ -13,6 +13,8 @@ pub enum Kind {
     Told,
     Asked,
     Answered,
+    /// A question to the person that the conversation which asked it took back (`shifu ask --you --withdraw`, #518).
+    Withdrawn,
     /// A conversation's result going back, by itself, to the one that handed it the work (#366).
     Reported,
     Signed,
@@ -238,15 +240,17 @@ pub struct Unread {
     pub events: Vec<Event>,
 }
 
-/// Where a piece of work ended comes first: sent back, reported, signed, answered; then questions and the rest.
+/// Where a piece of work ended comes first: sent back, reported, signed, answered, withdrawn; then questions and the
+/// rest.
 fn weight(kind: Kind) -> u8 {
     match kind {
         Kind::SentBack => 0,
         Kind::Reported => 1,
         Kind::Signed => 2,
         Kind::Answered => 3,
-        Kind::Asked => 4,
-        Kind::Told => 5,
+        Kind::Withdrawn => 4,
+        Kind::Asked => 5,
+        Kind::Told => 6,
     }
 }
 
@@ -389,9 +393,9 @@ fn name_of(asker: &str) -> String {
 }
 
 /// Answers given with `shifu reply`, dated when the answer was saved, and the questions asked of the person
-/// (`shifu ask --you`), dated when asked. The person is neither a conversation nor named: `to` of such a question and
-/// `from` of its answer are none. An answer to the person's question whose delivery was cancelled does not count
-/// (`ask_you::answered`).
+/// (`shifu ask --you`), dated when asked, and withdrawn, dated when withdrawn. The person is neither a conversation nor
+/// named: `to` of such a question and of its withdrawal, and `from` of its answer, are none. An answer to the person's
+/// question whose delivery was cancelled does not count (`ask_you::answered`).
 fn answers(home: &Path, after: u64) -> Res<Vec<Event>> {
     // Questions first: a question and its answer in the same second keep that order (the sort is stable).
     let (mut out, mut answers) = (Vec::new(), Vec::new());
@@ -407,6 +411,17 @@ fn answers(home: &Path, after: u64) -> Res<Vec<Event>> {
             let Ok(ask) = serde_json::from_str::<AskFile>(&ask) else { continue };
             if !ask.you { continue; }
             out.push(Event { at: ask.at, kind: Kind::Asked, from: ask.asker, to: None, text: crate::ask_you::printable(&shorten(&ask.question)), commit: None });
+            continue;
+        }
+        if ext == Some("withdrawn") && id.starts_with(crate::ask_you::PREFIX) {
+            if file.metadata().is_ok_and(|m| written(&m) <= after) { continue; }
+            let Some(withdrawal) = crate::ask_you::withdrawal(&dir, id) else { continue };
+            let Ok(ask) = std::fs::read_to_string(path.with_extension("json")) else { continue };
+            let Ok(ask) = serde_json::from_str::<AskFile>(&ask) else { continue };
+            if !ask.you { continue; }
+            // Why it was taken back, else which question it was.
+            let text = withdrawal.reason.filter(|r| !r.trim().is_empty()).unwrap_or(ask.question);
+            answers.push(Event { at: withdrawal.at, kind: Kind::Withdrawn, from: ask.asker, to: None, text: crate::ask_you::printable(&shorten(&text)), commit: None });
             continue;
         }
         if ext != Some("reply") { continue; }
@@ -443,10 +458,11 @@ fn line(e: &Event) -> String {
     let who = |n: &Option<String>| n.clone().unwrap_or_else(|| crate::lang::tr("（未注明）", "(unnamed)").to_string());
     let when = crate::find::local_time(e.at as i64);
     let (mut from, mut to) = (who(&e.from), who(&e.to));
-    // Only a question to the person has no one it went to, and only its answer has no one it came from.
+    // Only a question to the person (and its withdrawal) has no one it went to, and only its answer has no one it came
+    // from.
     let you = || crate::lang::tr("你", "you").to_string();
     match e.kind {
-        Kind::Asked if e.to.is_none() => to = you(),
+        Kind::Asked | Kind::Withdrawn if e.to.is_none() => to = you(),
         Kind::Answered if e.from.is_none() => from = you(),
         _ => {}
     }
@@ -454,6 +470,7 @@ fn line(e: &Event) -> String {
         Kind::Told => crate::trf!("{when}  {from} → {to}：{}", "{when}  {from} → {to}: {}", e.text),
         Kind::Asked => crate::trf!("{when}  {from} 问 {to}：{}", "{when}  {from} asked {to}: {}", e.text),
         Kind::Answered => crate::trf!("{when}  {from} 回答 {to}：{}", "{when}  {from} answered {to}: {}", e.text),
+        Kind::Withdrawn => crate::trf!("{when}  {from} 撤回问{to}的问题：{}", "{when}  {from} withdrew its question to {to}: {}", e.text),
         Kind::Reported => crate::trf!("{when}  {from} 向 {to} 汇报：{}", "{when}  {from} reported to {to}: {}", e.text),
         Kind::Signed | Kind::SentBack => {
             let commit = e.commit.as_deref().map(|c| format!(" @{c}")).unwrap_or_default();
@@ -743,6 +760,15 @@ mod tests {
         let after = new_counts(&home, &since).unwrap();
         assert_eq!(after, expect([42, 35, 34, 28, 22, 19, 13, 9]));
         let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn a_withdrawn_question_reads_as_taken_back_from_the_person() {
+        let e = Event { at: 0, kind: Kind::Withdrawn, from: Some("claude-b".into()), to: None, text: "Settled in #510".into(), commit: None };
+        let shown = line(&e);
+        assert!(shown.contains("claude-b") && shown.contains("Settled in #510")
+            && (shown.contains("withdrew its question to you") || shown.contains("撤回问你的问题")), "{shown}");
+        assert!(weight(Kind::Answered) < weight(Kind::Withdrawn) && weight(Kind::Withdrawn) < weight(Kind::Asked));
     }
 
     #[test]

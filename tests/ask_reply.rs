@@ -438,3 +438,47 @@ fn a_question_to_the_person_is_shown_in_status_and_cannot_be_answered_from_a_con
     }
     assert!(!queued() && home.typed().is_empty());
 }
+
+/// `shifu ask --you --withdraw` through the real CLI (#518), from outside every Shifu pane: refused whatever `SHIFU_ID`
+/// says, the asker's own name included, and nothing is written. The asker withdrawing from its own pane is in
+/// `tests/task_signoffs.rs`, which runs real panes.
+#[test]
+fn a_withdrawal_from_outside_the_askers_pane_is_refused_whatever_its_shifu_id_says() {
+    let home = Home::new("dq3-withdraw");
+    output("ask --you", home.cli(&["ask", "--you", "--option", "Yes, merge", "Merge PR 12?"]).env("SHIFU_ID", "claude-asker").spawn().unwrap());
+    let id = home.asked_id();
+    // The asking turn ends, as in the test above: it waits on the person.
+    let mut asker: serde_json::Value = serde_json::from_slice(&fs::read(home.root.join("agents/claude-asker.json")).unwrap()).unwrap();
+    asker["status"] = json!("needs_reply");
+    asker["waiting_for"] = json!("Merge PR 12?");
+    asker["wait"] = json!({"epoch": "e", "seq": 1, "current": {"id": "w-e-1", "kind": "turn_question", "event": "Stop", "key": "k"}});
+    fs::write(home.root.join("agents/claude-asker.json"), asker.to_string()).unwrap();
+    fs::create_dir_all(home.root.join("inbox/claude-asker")).unwrap();
+    fs::write(home.root.join("inbox/claude-asker/.stopped"), json!({"session-claude-asker": {"turns": 1}}).to_string()).unwrap();
+    let shown = || {
+        let status: serde_json::Value = serde_json::from_str(&output("status", home.cli(&["status", "--json"]).spawn().unwrap())).unwrap();
+        status.as_array().unwrap().iter().find(|r| r["name"] == "claude-asker").unwrap()["ask"].clone()
+    };
+    assert_eq!(shown()["id"], json!(id));
+    let refused: [(Option<&str>, Vec<&str>); 5] = [
+        (None, vec!["ask", "--you", "--withdraw", &id]),
+        (Some("claude-target"), vec!["ask", "--you", "--withdraw", &id]),
+        (Some("claude-asker"), vec!["ask", "--you", "--withdraw", &id, "Settled"]),
+        (Some("claude-asker"), vec!["ask", "--you", "--withdraw"]),
+        (Some("claude-asker"), vec!["ask", "--you", "--withdraw", "ask-you-0-0"]),
+    ];
+    for (caller, args) in refused {
+        let mut cmd = home.cli(&args);
+        if let Some(caller) = caller { cmd.env("SHIFU_ID", caller); }
+        let out = cmd.output().unwrap();
+        assert!(!out.status.success(), "{caller:?} {args:?}: {}", String::from_utf8_lossy(&out.stdout));
+    }
+    assert_eq!(shown()["id"], json!(id));
+    assert!(!home.root.join(format!("asks/{id}.withdrawn")).exists() && !home.root.join("asks/ask-you-0-0.lock").exists());
+    let queued = home.root.join("inbox/claude-asker").read_dir().unwrap().flatten().any(|e| e.path().extension().is_some_and(|x| x == "json"));
+    assert!(!queued && home.typed().is_empty() && !home.reply_path(&id).exists());
+    // `--withdraw` as an option's value is still a question.
+    let asked = output("ask --you --option --withdraw", home.cli(&["ask", "--you", "--option", "--withdraw", "Which flag?"])
+        .env("SHIFU_ID", "claude-asker").spawn().unwrap());
+    assert!(asked.contains("ask-you-"), "{asked}");
+}
