@@ -96,7 +96,8 @@ pub struct Agent {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub asleep: bool,
     /// Raised by every save of the record (`save`), so anyone holding an older copy can tell it changed since, even
-    /// within the same second. Records from before it start at 0.
+    /// within the same second. A hook whose event changes nothing saves nothing and leaves it as it was (#516).
+    /// Records from before it start at 0.
     #[serde(default)]
     pub rev: u64,
     /// The wait it is in now, with an id of its own, and the last id handed out (decision queue step 1). Set by the

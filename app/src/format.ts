@@ -50,7 +50,8 @@ export interface AgentView {
   session_id?: string | null;
   /** Its last report was a finished turn (`Agent::turn_done`); absent in records from before the marker. */
   turn_done?: boolean;
-  /** The record's revision, raised by every save (`Agent::rev`). */
+  /** The record's revision, raised by every save (`Agent::rev`). Current where the page closes by it (a conversation
+   *  waiting on a reply to a finished turn); elsewhere it can lag until the next list (agents.rs `same_for_page`). */
   rev?: number;
   exited: boolean;
   /** Ended because Shifu put it to sleep to free memory (#361); opening it or a message wakes it. */

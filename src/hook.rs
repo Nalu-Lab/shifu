@@ -471,7 +471,11 @@ fn handle(kind: &str, event: &str) -> Res<()> {
     if foreign_thread(kind, &agent.cwd, &input) { return Ok(()); }
     input.asked_you = turn_question(&agent, &input, asked);
     let updated = apply_event(&agent, event, &input, now_secs());
-    agent::save(&updated)?;
+    // An event that changes nothing (most tool calls of a running turn) writes nothing: the record keeps its revision,
+    // so the app has no new list to send to its page (#516).
+    if updated != agent {
+        agent::save(&updated)?;
+    }
     drop(lock);
     if event == "UserPromptSubmit" && !input.from_sub_agent {
         // A new turn, counted before anything else here can fail: a question an earlier turn asked is not its own.

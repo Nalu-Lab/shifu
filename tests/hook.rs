@@ -110,6 +110,40 @@ fn full_event_sequence_through_processes() {
     }
 }
 
+/// #516: a turn's tool calls each start a hook, and one that changes nothing writes nothing, so the record's revision
+/// (and with it the app's list for its page) moves only with what changed: the prompt, an approval asked and given,
+/// the end of the turn. Before, all 44 events saved.
+#[test]
+fn a_turn_of_tool_calls_saves_the_record_only_when_it_changes() {
+    let home = temp_home("burst");
+    write_agent(&home, "claude-p", "idle");
+    let record = home.join("agents").join("claude-p.json");
+    let tool = r#"{"tool_name":"Bash","tool_input":{"command":"ls"},"session_id":"s-1"}"#;
+    let asked = r#"{"tool_name":"Bash","tool_input":{"command":"rm x"},"session_id":"s-1"}"#;
+    let mut steps = vec![("UserPromptSubmit", r#"{"session_id":"s-1"}"#, "running")];
+    let calls = |steps: &mut Vec<_>| for _ in 0..10 { steps.extend([("PreToolUse", tool, "running"), ("PostToolUse", tool, "running")]) };
+    calls(&mut steps);
+    steps.extend([("PermissionRequest", asked, "needs_approval"), ("PostToolUse", asked, "running")]);
+    calls(&mut steps);
+    steps.push(("Stop", r#"{"last_assistant_message":"Done.","session_id":"s-1"}"#, "needs_reply"));
+    let mut saves = Vec::new();
+    for (event, stdin, want) in &steps {
+        let before = fs::read(&record).unwrap();
+        let (code, stdout, _) = run_hook(&home, Some("claude-p"), event, stdin);
+        assert_eq!((code, stdout.is_empty()), (0, true));
+        let a = read_agent(&home, "claude-p");
+        assert_eq!(a["status"], *want, "after {event}");
+        if fs::read(&record).unwrap() != before {
+            saves.push(*event);
+            assert_eq!(a["rev"].as_u64(), Some(saves.len() as u64), "each save raises the revision once");
+        }
+    }
+    assert_eq!(steps.len(), 44);
+    assert_eq!(saves, ["UserPromptSubmit", "PermissionRequest", "PostToolUse", "Stop"], "only the events that changed the record saved it");
+    let a = read_agent(&home, "claude-p");
+    assert_eq!((a["session_id"].as_str(), a["last_message"].as_str(), a["prompted"].as_bool()), (Some("s-1"), Some("Done."), Some(true)));
+}
+
 #[test]
 fn without_shifu_id_nothing_changes() {
     let home = temp_home("noid");

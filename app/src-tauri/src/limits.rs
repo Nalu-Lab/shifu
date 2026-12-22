@@ -135,6 +135,8 @@ pub(crate) fn secs(t: SystemTime) -> u64 {
 /// The last `size` bytes as text, without the line that the cut may have split.
 fn read_tail(path: &Path, size: u64) -> Result<(String, bool), String> {
     let mut file = std::fs::File::open(path).map_err(|e| format!("open {} failed: {e}", path.display()))?;
+    #[cfg(test)]
+    codex_io::count(0, 0, 1);
     let len = file.metadata().map_err(|e| format!("stat {} failed: {e}", path.display()))?.len();
     let start = len.saturating_sub(size);
     file.seek(SeekFrom::Start(start)).map_err(|e| format!("seek {} failed: {e}", path.display()))?;
@@ -145,22 +147,33 @@ fn read_tail(path: &Path, size: u64) -> Result<(String, bool), String> {
     Ok((text.to_string(), start == 0))
 }
 
-/// Rollout files under `sessions` (any depth), newest modification time first. Long conversations keep writing to
-/// a file in an old date folder, so the folder names say nothing.
+/// Rollout files under `sessions` (any depth), newest modification time first. Long and resumed conversations keep
+/// writing to their file in its old date folder, so the folder names say nothing and every folder is listed. Only a
+/// rollout file is looked up (a `stat`): whether an entry is a folder comes with the listing, so the compressed
+/// `.jsonl.zst` files beside them, half of the folder's entries, cost nothing (#516).
 fn rollouts_newest_first(sessions: &Path) -> Vec<(PathBuf, SystemTime, u64)> {
     let mut found = Vec::new();
     let mut dirs = vec![sessions.to_path_buf()];
     while let Some(dir) = dirs.pop() {
         let Ok(entries) = std::fs::read_dir(&dir) else { continue };
+        #[cfg(test)]
+        codex_io::count(1, 0, 0);
         for entry in entries.flatten() {
-            let path = entry.path();
-            let Ok(meta) = entry.metadata() else { continue };
-            if meta.is_dir() {
-                dirs.push(path);
-            } else if path.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.starts_with("rollout-") && n.ends_with(".jsonl"))
+            // Not followed through a link, as the `stat` (`DirEntry::metadata`) is not either.
+            let Ok(kind) = entry.file_type() else { continue };
+            if kind.is_dir() {
+                dirs.push(entry.path());
+                continue;
+            }
+            if !entry.file_name().to_str().is_some_and(|n| n.starts_with("rollout-") && n.ends_with(".jsonl")) {
+                continue;
+            }
+            #[cfg(test)]
+            codex_io::count(0, 1, 0);
+            if let Ok(meta) = entry.metadata()
                 && let Ok(modified) = meta.modified()
             {
-                found.push((path, modified, meta.len()));
+                found.push((entry.path(), modified, meta.len()));
             }
         }
     }
@@ -182,16 +195,56 @@ fn codex_from_file(path: &Path) -> Result<Option<VendorLimits>, String> {
     Ok(None)
 }
 
+/// What the Codex reader did on this thread, in test builds: folders listed, entries looked up (a `stat` each) and
+/// files opened. Per thread, so tests running side by side count only their own reads.
+#[cfg(test)]
+pub(crate) mod codex_io {
+    use std::cell::Cell;
+    thread_local! {
+        static IO: Cell<(u64, u64, u64)> = const { Cell::new((0, 0, 0)) };
+    }
+    pub fn count(dirs: u64, stats: u64, opens: u64) {
+        IO.with(|io| {
+            let (d, s, o) = io.get();
+            io.set((d + dirs, s + stats, o + opens));
+        });
+    }
+    /// What was counted since the last call, and starts again from zero.
+    pub fn take() -> (u64, u64, u64) {
+        IO.with(|io| io.replace((0, 0, 0)))
+    }
+}
+
 /// What the last read of the newest rollout file produced; the key says whether it is still current.
 #[derive(Default)]
 pub struct CodexCache {
     key: Option<(PathBuf, SystemTime, u64)>,
     value: Option<VendorLimits>,
+    /// When the sessions folder was last walked (`CODEX_EVERY`).
+    walked_at: Option<Instant>,
 }
 
+/// How long the Codex reader answers with its last look before it walks the sessions folder again. The limits watcher
+/// asks every `POLL` and the page with `limits_get`; this bounds the walks, and the reads of the newest file's tail
+/// while Codex writes to it, to one per 15 s (#516).
+const CODEX_EVERY: Duration = Duration::from_secs(15);
+
 pub fn read_codex(sessions: &Path, cache: &mut CodexCache) -> Option<VendorLimits> {
+    read_codex_at(sessions, cache, Instant::now())
+}
+
+/// `read_codex` at `now`: the last look's numbers until `CODEX_EVERY` has passed since it, then a new look.
+fn read_codex_at(sessions: &Path, cache: &mut CodexCache, now: Instant) -> Option<VendorLimits> {
+    if cache.walked_at.is_some_and(|at| now.saturating_duration_since(at) < CODEX_EVERY) {
+        return cache.value.clone();
+    }
+    cache.walked_at = Some(now);
     let files = rollouts_newest_first(sessions);
-    let newest = files.first()?;
+    let Some(newest) = files.first() else {
+        // No rollout file: no numbers, until a later look finds one and reads it.
+        (cache.key, cache.value) = (None, None);
+        return None;
+    };
     if cache.key.as_ref() == Some(newest) {
         return cache.value.clone();
     }
@@ -894,6 +947,100 @@ mod tests {
         std::fs::remove_dir_all(&root).unwrap();
     }
 
+    /// Measures the Codex reader's file work per minute at the shown pace (#516): one read every `POLL`, as the limits
+    /// watcher makes it, over a sessions folder shaped like a real one (768 rollouts and 800 compressed `.jsonl.zst`
+    /// in 32 day folders), first with nothing written, then with one conversation in an old day folder writing a
+    /// line every second. `CODEX_TICKS` reads per scene (20, a minute):
+    /// `scripts/dev/isolated-test.sh cargo test --locked --manifest-path app/src-tauri/Cargo.toml idle_cpu_codex_reader -- --ignored --nocapture`
+    #[test]
+    #[ignore = "measurement; runs for two minutes"]
+    fn idle_cpu_codex_reader() {
+        let ticks: u64 = std::env::var("CODEX_TICKS").ok().and_then(|t| t.parse().ok()).unwrap_or(20);
+        let root = crate::test_dir::root().join(format!("shifu-limits-measure-{}", std::process::id()));
+        std::fs::create_dir(&root).expect("a folder of this run's own");
+        for day in 0..32u32 {
+            let (month, date) = if day < 10 { (11, 21 + day) } else { (12, day - 9) };
+            let folder = root.join(format!("2026/{month:02}/{date:02}"));
+            std::fs::create_dir_all(&folder).unwrap();
+            for n in 0..25 {
+                std::fs::write(folder.join(format!("rollout-2026-{month:02}-{date:02}T00-00-{n:02}-z.jsonl.zst")), "z").unwrap();
+                if n < 24 { std::fs::write(folder.join(format!("rollout-2026-{month:02}-{date:02}T00-00-{n:02}.jsonl")), format!("{REAL}\n")).unwrap(); }
+            }
+        }
+        let active = root.join("2026/12/19/rollout-2026-12-19T00-00-00.jsonl");
+        let mut report = Vec::new();
+        for writing in [false, true] {
+            let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let writer = writing.then(|| {
+                let (stop, active) = (stop.clone(), active.clone());
+                std::thread::spawn(move || while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                    let mut file = std::fs::OpenOptions::new().append(true).open(&active).unwrap();
+                    writeln!(file, "{REAL}").unwrap();
+                    std::thread::sleep(Duration::from_secs(1));
+                })
+            });
+            let mut cache = CodexCache::default();
+            codex_io::take();
+            let started = Instant::now();
+            for tick in 0..ticks {
+                assert!(read_codex(&root, &mut cache).is_some());
+                if tick + 1 < ticks { std::thread::sleep(POLL); }
+            }
+            let seconds = started.elapsed().as_secs_f64().max(1.0);
+            let (dirs, stats, opens) = codex_io::take();
+            stop.store(true, std::sync::atomic::Ordering::Relaxed);
+            if let Some(writer) = writer { writer.join().unwrap(); }
+            let per_minute = |n: u64| n as f64 * 60.0 / seconds;
+            report.push(format!("{:<28} {ticks} reads in {seconds:.0} s: per minute {:>6.0} folders listed, {:>7.0} entries looked up, {:>4.0} files opened",
+                if writing { "one conversation writing:" } else { "nothing written:" }, per_minute(dirs), per_minute(stats), per_minute(opens)));
+        }
+        std::fs::remove_dir_all(&root).unwrap();
+        println!("\n{}", report.join("\n"));
+    }
+
+    /// #516: between two looks 15 s apart the reader answers from its last one and touches no file, and a look lists
+    /// every day folder but looks up only the rollout files in them.
+    #[test]
+    fn the_codex_reader_looks_again_only_after_15_seconds_and_looks_up_only_rollout_files() {
+        let root = crate::test_dir::root().join(format!("shifu-limits-paced-{}", std::process::id()));
+        std::fs::create_dir(&root).expect("a folder of this test's own");
+        let (old_day, new_day) = (root.join("2026/12/19"), root.join("2026/12/22"));
+        std::fs::create_dir_all(&old_day).unwrap();
+        std::fs::create_dir_all(&new_day).unwrap();
+        let (old_file, new_file) = (old_day.join("rollout-a.jsonl"), new_day.join("rollout-b.jsonl"));
+        std::fs::write(&old_file, format!("{}\n", REAL.replace("100.0", "40.0"))).unwrap();
+        std::fs::write(&new_file, format!("{}\n", REAL.replace("100.0", "1.0"))).unwrap();
+        for (path, hours) in [(&old_file, 2), (&new_file, 1)] {
+            std::fs::File::options().write(true).open(path).unwrap().set_modified(SystemTime::now() - Duration::from_secs(hours * 3600)).unwrap();
+        }
+        for day in [&old_day, &new_day] {
+            std::fs::write(day.join("rollout-old.jsonl.zst"), "z").unwrap();
+            std::fs::write(day.join("notes.txt"), "ignored").unwrap();
+        }
+        let start = Instant::now();
+        let mut cache = CodexCache::default();
+        codex_io::take();
+        let first = read_codex_at(&root, &mut cache, start).unwrap();
+        assert_eq!(first.windows[0].used_percent, 1.0, "the newest file");
+        let (dirs, stats, opens) = codex_io::take();
+        assert_eq!((dirs, stats, opens), (5, 2, 1), "every folder listed, only the two rollouts looked up, the newest read");
+        // A resumed conversation writes newer numbers into its file in the old day's folder.
+        writeln!(std::fs::OpenOptions::new().append(true).open(&old_file).unwrap(), "{}", REAL.replace("100.0", "55.0")).unwrap();
+        for seconds in [3, 6, 14] {
+            assert_eq!(read_codex_at(&root, &mut cache, start + Duration::from_secs(seconds)), Some(first.clone()), "{seconds} s");
+        }
+        assert_eq!(codex_io::take(), (0, 0, 0), "nothing touched before 15 s");
+        let later = read_codex_at(&root, &mut cache, start + CODEX_EVERY).unwrap();
+        assert_eq!(later.windows[0].used_percent, 55.0, "found in the old day's folder");
+        assert_eq!(codex_io::take(), (5, 2, 1));
+        // With no rollout file left, a look finds no numbers, as before.
+        std::fs::remove_file(&old_file).unwrap();
+        std::fs::remove_file(&new_file).unwrap();
+        assert_eq!(read_codex_at(&root, &mut cache, start + CODEX_EVERY * 2), None);
+        assert_eq!(read_codex_at(&root, &mut cache, start + CODEX_EVERY * 2 + Duration::from_secs(3)), None);
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
     #[test]
     fn a_just_opened_file_without_a_record_falls_back_to_the_next_newest() {
         let root = temp_dir("fallback");
@@ -901,10 +1048,13 @@ mod tests {
         std::thread::sleep(Duration::from_millis(1100));
         std::fs::write(root.join("rollout-new.jsonl"), "{\"type\":\"session_meta\"}\n").unwrap();
         let mut cache = CodexCache::default();
-        assert_eq!(read_codex(&root, &mut cache).unwrap().windows[0].resets_at, 1794201111);
-        // Unchanged files are not read again: the cached value comes back even if the old file vanishes.
+        let start = Instant::now();
+        assert_eq!(read_codex_at(&root, &mut cache, start).unwrap().windows[0].resets_at, 1794201111);
+        // Unchanged files are not read again at the next look: the cached value comes back even if the old file vanishes.
         std::fs::remove_file(root.join("rollout-old.jsonl")).unwrap();
-        assert!(read_codex(&root, &mut cache).is_some());
+        codex_io::take();
+        assert!(read_codex_at(&root, &mut cache, start + CODEX_EVERY).is_some());
+        assert_eq!(codex_io::take(), (1, 1, 0), "the folder looked at again, no file opened");
         std::fs::remove_dir_all(&root).unwrap();
     }
 
