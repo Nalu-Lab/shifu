@@ -13,7 +13,7 @@ use std::process::Command;
 pub const SESSION: &str = "shifu";
 pub const SIDEBAR_WIDTH: &str = "32";
 
-#[derive(Default)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct PaneSnapshot {
     pub panes: HashMap<String, PaneInfo>,
     pub titles: HashMap<String, String>,
@@ -225,12 +225,26 @@ impl Tmux {
 
     /// Read liveness and titles from the same tmux observation when conversations have panes.
     pub fn pane_snapshot(&self, agents: &[Agent]) -> PaneSnapshot {
+        self.known_pane_snapshot(agents).unwrap_or_default()
+    }
+
+    /// `pane_snapshot`, or an error when tmux could not say (as `known_panes`): empty only when no conversation has a
+    /// pane, the query listed none, or no server runs on this socket.
+    pub fn known_pane_snapshot(&self, agents: &[Agent]) -> Res<PaneSnapshot> {
         if agents.iter().all(|agent| agent.pane_id.is_none()) {
-            return PaneSnapshot::default();
+            return Ok(PaneSnapshot::default());
         }
         let format = "#{pane_id} #{pane_dead} #{window_id} #{pane_index} #{pane_pid}\t#{pane_title}";
-        let out = self.run(["list-panes", "-a", "-F", format]).unwrap_or_default();
-        parse_snapshot(&out)
+        match self.run(["list-panes", "-a", "-F", format]) {
+            Ok(out) => Ok(parse_snapshot(&out)),
+            Err(e) if reports_no_server(&e) => Ok(PaneSnapshot::default()),
+            Err(e) => Err(format!("tmux could not list panes: {e}")),
+        }
+    }
+
+    /// The stamp of this server's socket, `None` while there is none: a server started again has a new one.
+    pub fn socket_stamp(&self) -> Option<crate::app_session::FileStamp> {
+        crate::app_session::FileStamp::read(&socket_path(&self.socket)).ok()
     }
 
     /// Ensure the CLI workbench exists, starting tmux if needed. The caller holds `start_lock`.
