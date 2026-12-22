@@ -303,7 +303,10 @@ const MCP_NOTE: &str = "这是 shifu computer 的 MCP 入口。工具对应同�
 const MCP_NOTE_EN: &str = "This is the MCP entry to shifu computer. Each tool is the subcommand of the same name (get_window_state is get-app-state), and its arguments are the options without -- and with underscores (--window-id is window_id). A screenshot comes back as an image with the result, and result.screenshot.path is still the saved file; when no image is attached, result.screenshot.inline says why, and you can open the path yourself. An action by element index needs snapshot_id: the result.snapshot.id of the reply the index was read from. This connection uses its own session: ";
 
 /// The CLI guide's screenshot lines and what replaces them here, where the image comes with the result.
-const GUIDE_FOR_MCP: [(&str, &str); 6] = [
+const GUIDE_FOR_MCP: [(&str, &str); 8] = [
+    // `request --wait` is the command line's: request_access answers at once.
+    ("要一次等到答复，申请时加 --wait：本人批准后才返回（state: approved，直接运行原来的命令），拒绝时返回 grant_denied（停下，告诉本人）；默认最多等 30m（--timeout 可改，最长 24h；命令工具会更早结束命令时，设得比它的上限短），到时返回 grant_wait_timeout，申请仍然有效。", ""),
+    (" To wait for the answer in one call, add --wait to the request: it returns once the person approves (state: approved; run your command) or denies it (grant_denied: stop and tell the person). It waits 30m at most by default (--timeout changes it, up to 24h; if your command tool ends commands sooner, give a shorter one), then returns grant_wait_timeout with the request still open.", ""),
     ("  shifu computer request --app com.apple.TextEdit[,com.apple.finder] --reason \"<为什么要操作这些应用>\" [--foreground] [--for 2h]",
      "  request_access（app: \"com.apple.TextEdit[,com.apple.finder]\"，reason: \"<为什么要操作这些应用>\"，可选 foreground: true、for: \"2h\"）；授权属于这个 MCP 连接"),
     ("  shifu computer request --app com.apple.TextEdit[,com.apple.finder] --reason \"<why you need these apps>\" [--foreground] [--for 2h]",
@@ -2716,6 +2719,7 @@ mod tests {
                 if source.contains(cli) { assert!(guide.contains(mcp) && !guide.contains(cli), "{cli}"); }
             }
             assert!(!guide.contains("必须用自己的图片读取工具") && !guide.contains("must open that path"));
+            assert!(!guide.contains("grant_wait_timeout"), "request_access has no --wait");
         }
         for (cli, _) in GUIDE_FOR_MCP {
             assert!(super::super::guide::GUIDE.contains(cli) || super::super::guide::GUIDE_EN.contains(cli), "guide changed: {cli}");

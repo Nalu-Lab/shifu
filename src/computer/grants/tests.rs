@@ -484,3 +484,144 @@ fn a_live_grant_is_held_by_the_present_launch_of_its_conversation_only() {
     revoke(&dir, Which::Token(&sha256_hex(&tk("a4"))), noon()).unwrap();
     assert!(!holds("claude-a", noon()));
 }
+
+#[test]
+fn wait_and_its_timeout_are_options_of_the_request_alone() {
+    let words = |w: &[&str]| w.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+    let wait = |w: &[&str]| parse_request(&words(w)).map(|(_, _, wait)| wait);
+    assert_eq!(wait(&["--app", "a.b", "--reason", "x"]).unwrap(), None, "no --wait, no wait");
+    assert_eq!(wait(&["--app", "a.b", "--reason", "x", "--wait"]).unwrap(), Some(DEFAULT_WAIT));
+    assert_eq!(wait(&["--wait", "--timeout", "2h", "--app", "a.b", "--reason", "x"]).unwrap(), Some(Duration::from_secs(7200)));
+    // A reason that reads like the option is the reason.
+    assert_eq!(wait(&["--app", "a.b", "--reason", "--wait"]).unwrap(), None);
+    // What is asked is the same with or without waiting for the answer.
+    assert_eq!(parse_ask(&words(&["--app", "a.b", "--reason", "x", "--wait", "--timeout", "5m"])).unwrap(), parse_ask(&words(&["--app", "a.b", "--reason", "x"])).unwrap());
+    for bad in [
+        vec!["--app", "a.b", "--reason", "x", "--timeout", "5m"],
+        vec!["--app", "a.b", "--reason", "x", "--wait", "--timeout", "25h"],
+        vec!["--app", "a.b", "--reason", "x", "--wait", "--timeout", "0m"],
+        vec!["--app", "a.b", "--reason", "x", "--wait", "--timeout", "30s"],
+        vec!["--app", "a.b", "--reason", "x", "--wait", "--timeout"],
+        vec!["--app", "a.b", "--reason", "x", "--wait", "--timeout", "5m", "--timeout", "6m"],
+    ] { assert!(parse_request(&words(&bad)).is_err(), "{bad:?}"); }
+    assert!(parse_request(&words(&["--app", "a.b", "--reason", "x", "--wait", "--timeout", "25h"])).unwrap_err().contains("--timeout"), "the error names the option");
+}
+
+#[test]
+fn a_waited_request_is_answered_by_its_own_approval_only() {
+    let dir = temp("answer");
+    let token = tk("a");
+    register_launch(&dir, &token, &dir.join("home"), "a", None, noon()).unwrap();
+    // An earlier grant of the same token, still live, is not the answer to a new request.
+    approve(&dir, &id_of(&request(&dir, &me("a"), &token, None, &ask(&["com.apple.TextEdit"], false), noon()).unwrap()), noon()).unwrap();
+    let since = noon() + Duration::from_secs(10);
+    let wider = id_of(&request(&dir, &me("a"), &token, None, &ask(&["com.apple.TextEdit"], true), since).unwrap());
+    assert_eq!(answer(&dir, &wider, &token, since, since + Duration::from_secs(1)), None, "still waiting");
+    // Approved: the grant, as the request's answer.
+    let approved_at = since + Duration::from_secs(5);
+    approve(&dir, &wider, approved_at).unwrap();
+    let answered = answer(&dir, &wider, &token, since, approved_at).unwrap();
+    assert_eq!(answered["ok"], true, "{answered}");
+    assert_eq!((&answered["result"]["state"], &answered["result"]["requestId"], &answered["result"]["foreground"], &answered["result"]["apps"]),
+        (&json!("approved"), &json!(wider), &json!(true), &json!(["com.apple.TextEdit"])));
+    assert_eq!(answered["result"]["expiresAt"], record::iso_time(approved_at + DEFAULT_DURATION));
+    // Turned down: the earlier grant still works, but the request was not approved.
+    let since = approved_at + Duration::from_secs(10);
+    let more = id_of(&request(&dir, &me("a"), &token, None, &ask(&["com.apple.Notes"], false), since).unwrap());
+    deny(&dir, &more).unwrap();
+    let denied = answer(&dir, &more, &token, since, since).unwrap();
+    assert_eq!((&denied["ok"], &denied["error"]["code"], &denied["result"]["requestId"], &denied["result"]["recovery"]["nextStep"]),
+        (&json!(false), &json!("grant_denied"), &json!(more), &json!("stop")));
+    assert!(find(&dir, &[token.clone()], 0, since).is_ok(), "a denial takes nothing back");
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_waited_request_replaced_lapsed_or_taken_back_says_which() {
+    let dir = temp("answer-states");
+    let token = tk("a");
+    let home = dir.join("home");
+    fs::create_dir_all(&home).unwrap();
+    register_launch(&dir, &token, &home, "a", None, noon()).unwrap();
+    // Replaced by a newer request of the same token.
+    let first = id_of(&request(&dir, &me("a"), &token, None, &ask(&["com.apple.TextEdit"], false), noon()).unwrap());
+    let second = id_of(&request(&dir, &me("a"), &token, None, &ask(&["com.apple.Notes"], false), noon()).unwrap());
+    assert_eq!(answer(&dir, &first, &token, noon(), noon()).unwrap()["error"]["code"], "grant_request_replaced");
+    // Another holder's request is no answer to this one.
+    request(&dir, &me("b"), &tk("b"), None, &ask(&["com.apple.Notes"], false), noon()).unwrap();
+    assert_eq!(answer(&dir, &second, &token, noon(), noon()), None);
+    // Unanswered for a day: lapsed, whether or not it has been cleared away yet.
+    let late = noon() + REQUEST_LIFETIME + Duration::from_secs(1);
+    assert_eq!(answer(&dir, &second, &token, noon(), late).unwrap()["error"]["code"], "grant_request_expired");
+    request(&dir, &me("c"), &tk("c"), None, &ask(&["com.apple.Notes"], false), late).unwrap();
+    assert!(!dir.join(REQUESTS).join(format!("{second}.json")).exists(), "cleared away by the next request");
+    assert_eq!(answer(&dir, &second, &token, noon(), late).unwrap()["error"]["code"], "grant_request_expired");
+    // Approved, then Stop before the answer was read: the approval no longer holds.
+    let third = id_of(&request(&dir, &me("a"), &token, None, &ask(&["com.apple.Notes"], false), noon()).unwrap());
+    approve(&dir, &third, noon()).unwrap();
+    record::stop_all(&dir, noon()).unwrap();
+    let code = |answered: Option<Value>| { let answered = answered.unwrap(); assert_eq!(answered["result"]["requestId"], third.as_str(), "{answered}"); answered["error"]["code"].clone() };
+    assert_eq!(code(answer(&dir, &third, &token, noon(), noon())), "grant_revoked");
+    // A switch that cannot be read counts as stopped.
+    fs::write(dir.join(record::CONTROL_FILE), "{ broken").unwrap();
+    assert_eq!(code(answer(&dir, &third, &token, noon(), noon())), "computer_stopped");
+    fs::remove_file(dir.join(record::CONTROL_FILE)).unwrap();
+    // Approved for a task the conversation has left meanwhile: what its next command would hear.
+    let fourth = id_of(&request(&dir, &me("a"), &token, None, &ask(&["com.apple.Notes"], false), noon()).unwrap());
+    fs::write(home.join("tasks.json"), r#"{"tasks":[{"id":"t-2","name":"Two","agents":["a"]}]}"#).unwrap();
+    approve(&dir, &fourth, noon()).unwrap();
+    let moved = answer(&dir, &fourth, &token, noon(), noon()).unwrap();
+    assert_eq!((&moved["error"]["code"], &moved["result"]["requestId"]), (&json!("grant_scope"), &json!(fourth)), "{moved}");
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_request_withdrawn_for_a_newer_one_is_not_read_as_denied_in_between() {
+    let dir = temp("answer-between");
+    let token = tk("a");
+    let id = id_of(&request(&dir, &me("a"), &token, None, &ask(&["com.apple.TextEdit"], false), noon()).unwrap());
+    let path = dir.join(REQUESTS).join(format!("{id}.json"));
+    let stored = fs::read_to_string(&path).unwrap();
+    // A newer request of the same token, as `request_with` makes it under the lock: this one withdrawn first, the
+    // new one filed after a moment.
+    let (withdrawn, told) = std::sync::mpsc::channel();
+    let newer = {
+        let (dir, id, path) = (dir.clone(), id.clone(), path.clone());
+        std::thread::spawn(move || {
+            let _lock = record::lock_control(&dir).unwrap();
+            fs::remove_file(&path).unwrap();
+            withdrawn.send(()).unwrap();
+            std::thread::sleep(Duration::from_millis(200));
+            let next = format!("{}-0000beef", &id[..13]);
+            fs::write(dir.join(REQUESTS).join(format!("{next}.json")), stored.replace(&id, &next)).unwrap();
+        })
+    };
+    told.recv().unwrap();
+    assert_eq!(answer(&dir, &id, &token, noon(), noon()).unwrap()["error"]["code"], "grant_request_replaced");
+    newer.join().unwrap();
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn waiting_ends_with_the_answer_or_the_timeout_and_leaves_the_request_open() {
+    let dir = temp("wait");
+    let token = tk("a");
+    let since = SystemTime::now();
+    register_launch(&dir, &token, &dir.join("home"), "a", None, since).unwrap();
+    let id = id_of(&request(&dir, &me("a"), &token, None, &ask(&["com.apple.TextEdit"], false), since).unwrap());
+    let timed_out = wait_for_answer(&dir, &id, &token, since, Duration::from_millis(60), Duration::from_millis(10));
+    assert_eq!((&timed_out["error"]["code"], &timed_out["result"]["requestId"], &timed_out["result"]["recovery"]["nextStep"]),
+        (&json!("grant_wait_timeout"), &json!(id), &json!("wait_for_approval")));
+    assert_eq!(list_requests(&dir, SystemTime::now()).len(), 1, "the request stays open");
+    // The person approves while it waits.
+    let approver = {
+        let (dir, id) = (dir.clone(), id.clone());
+        std::thread::spawn(move || { std::thread::sleep(Duration::from_millis(80)); approve(&dir, &id, SystemTime::now()).unwrap(); })
+    };
+    let started = std::time::Instant::now();
+    let approved = wait_for_answer(&dir, &id, &token, since, Duration::from_secs(20), Duration::from_millis(10));
+    approver.join().unwrap();
+    assert_eq!(approved["result"]["state"], "approved", "{approved}");
+    assert!(started.elapsed() < Duration::from_secs(10), "it returned at the approval, not the timeout");
+    let _ = fs::remove_dir_all(&dir);
+}
