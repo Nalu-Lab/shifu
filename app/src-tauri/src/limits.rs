@@ -1048,10 +1048,13 @@ mod tests {
         std::thread::sleep(Duration::from_millis(1100));
         std::fs::write(root.join("rollout-new.jsonl"), "{\"type\":\"session_meta\"}\n").unwrap();
         let mut cache = CodexCache::default();
-        assert_eq!(read_codex(&root, &mut cache).unwrap().windows[0].resets_at, 1794201111);
-        // Unchanged files are not read again: the cached value comes back even if the old file vanishes.
+        let start = Instant::now();
+        assert_eq!(read_codex_at(&root, &mut cache, start).unwrap().windows[0].resets_at, 1794201111);
+        // Unchanged files are not read again at the next look: the cached value comes back even if the old file vanishes.
         std::fs::remove_file(root.join("rollout-old.jsonl")).unwrap();
-        assert!(read_codex(&root, &mut cache).is_some());
+        codex_io::take();
+        assert!(read_codex_at(&root, &mut cache, start + CODEX_EVERY).is_some());
+        assert_eq!(codex_io::take(), (1, 1, 0), "the folder looked at again, no file opened");
         std::fs::remove_dir_all(&root).unwrap();
     }
 
