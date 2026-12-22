@@ -1,2 +1,0 @@
-- 在终端对话里撤回提问时，和提问同一秒启动的 shell 不再被当作提问的那个 shell。
-- Withdrawing a question from a terminal conversation no longer takes a shell that started in the same second as the question for the one that asked.
