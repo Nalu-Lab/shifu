@@ -483,4 +483,8 @@ fn only_the_asker_withdraws_its_question_to_the_person_and_status_stops_showing_
     assert!(!again.status.success());
     let queued = home.root.join("inbox/claude-asker").read_dir().unwrap().flatten().any(|e| e.path().extension().is_some_and(|x| x == "json"));
     assert!(!queued && home.typed().is_empty() && !home.reply_path(&id).exists());
+    // `--withdraw` as an option's value is still a question.
+    let asked = output("ask --you --option --withdraw", home.cli(&["ask", "--you", "--option", "--withdraw", "Which flag?"])
+        .env("SHIFU_ID", "claude-asker").spawn().unwrap());
+    assert!(asked.contains("ask-you-"), "{asked}");
 }

@@ -142,7 +142,8 @@ pub(crate) fn record(home: &Path, asker: &Agent, asker_title: &str, options: Vec
 
 /// `shifu ask --you [--option TEXT]... QUESTION`, run by an agent inside a Shifu conversation.
 pub(crate) fn cmd_ask(args: &[String]) -> Res<()> {
-    if args.iter().any(|a| a == "--withdraw") {
+    // Only in the command's place, so `--option --withdraw` stays an option of a question.
+    if args.iter().find(|a| *a != "--you").is_some_and(|a| a == "--withdraw") {
         return cmd_withdraw(args);
     }
     let (options, question) = parse(args)?;
@@ -162,7 +163,7 @@ pub(crate) fn cmd_ask(args: &[String]) -> Res<()> {
     Ok(())
 }
 
-/// `--withdraw <id> [reason]`, with `--you` anywhere: the id, and the reason when one was given.
+/// `--withdraw <id> [reason]`, with `--you` anywhere as `parse` takes it: the id, and the reason when one was given.
 fn parse_withdraw(args: &[String]) -> Res<(String, Option<String>)> {
     let mut words = args.iter().filter(|a| *a != "--you");
     if words.next().map(String::as_str) != Some("--withdraw") {
@@ -191,15 +192,17 @@ fn cmd_withdraw(args: &[String]) -> Res<()> {
         crate::lang::tr("shifu ask --you --withdraw 是提问的对话撤回自己的问题用的；这里不是 Shifu 对话",
             "shifu ask --you --withdraw is for the conversation that asked to take its question back; this is not a Shifu conversation")
     })?;
+    let caller = agent::load(&caller)?.ok_or("conversation disappeared")?;
     withdraw(&shifu_home(), &caller, &id, reason.as_deref())?;
     println!("{}", crate::trf!("已撤回问题 {id}，它不再等本人回答。", "Withdrew question {id}; it no longer waits for the person."));
     Ok(())
 }
 
 /// Withdraw question `id` of `home` for `caller`, the conversation running the command: only the conversation that
-/// asked it, and only while it has no answer that counts. Decided under the question's lock, the one `answer` claims
-/// under, so an answer and a withdrawal never both win.
-pub(crate) fn withdraw(home: &Path, caller: &str, id: &str, reason: Option<&str>) -> Res<()> {
+/// asked it (its name, and made by the time it asked: a name goes to a new conversation once the old one is gone), in
+/// any of its sessions, and only while the question has no answer that counts. Decided under the question's lock, the
+/// one `answer` claims under, so an answer and a withdrawal never both win.
+pub(crate) fn withdraw(home: &Path, caller: &Agent, id: &str, reason: Option<&str>) -> Res<()> {
     if !id.starts_with("ask-") || !id.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-') {
         return Err(crate::trf!("不是提问编号：{id}", "Not a question id: {id}"));
     }
@@ -220,7 +223,8 @@ pub(crate) fn withdraw(home: &Path, caller: &str, id: &str, reason: Option<&str>
     if !ask.you || ask.id != id {
         return Err(crate::trf!("编号 {id} 不是问你本人的问题", "Question {id} was not asked of the person"));
     }
-    if ask.asker.as_deref() != Some(caller) {
+    // A record from before `at` was kept (0) says only the name.
+    if ask.asker.as_deref() != Some(caller.name.as_str()) || ask.at != 0 && caller.created_at > ask.at {
         return Err(crate::trf!("问题 {id} 是别的对话问的；只有提问的对话能撤回", "Question {id} was asked by another conversation; only the one that asked can withdraw it"));
     }
     if withdrawn(&dir, id) {
