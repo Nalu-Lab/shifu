@@ -78,6 +78,51 @@ async function openBar(answers: Resources[]) {
   return { root: bar.element as unknown as Element, dom, tick };
 }
 
+/** A bar under a clock the test moves (#524): the window shown or hidden, the list folded or unfolded. Counts the
+ *  backend calls its page makes from the moment the scene is set. */
+function timedBar() {
+  vi.useFakeTimers();
+  const visibility: (() => void)[] = [];
+  const dom = {
+    activeElement: null as Element | null,
+    hidden: false,
+    createElement: () => new Element(),
+    addEventListener: (type: string, f: () => void) => { if (type === "visibilitychange") visibility.push(f); },
+  };
+  vi.stubGlobal("document", dom);
+  vi.stubGlobal("window", { addEventListener: () => {}, setInterval: (f: () => void, ms: number) => setInterval(f, ms) });
+  vi.mocked(resourcesGet).mockReset().mockImplementation(async () => res());
+  const bar = new MemoryBar({ focusAgent: () => {}, openAgent: () => {}, notify: () => {}, visibleAgents: () => [] });
+  return {
+    root: bar.element as unknown as Element,
+    hide(hidden: boolean) { dom.hidden = hidden; visibility.forEach((f) => f()); },
+    /** The backend calls made from `scene` on (the bar's first fetch is not counted) for `ms`: full scans
+     *  (`resources_get`). */
+    async calls(ms: number, scene: () => void = () => {}) {
+      vi.mocked(resourcesGet).mockClear();
+      scene();
+      await vi.advanceTimersByTimeAsync(ms);
+      return { scans: vi.mocked(resourcesGet).mock.calls.length };
+    },
+  };
+}
+
+describe("memory bar's backend calls a minute", () => {
+  afterEach(() => {
+    vi.useRealTimers();
+    vi.unstubAllGlobals();
+  });
+
+  it("scans every 5 s while the window is shown, folded or unfolded, and once a minute while hidden", async () => {
+    const folded = timedBar();
+    expect(await folded.calls(60_000)).toEqual({ scans: 12 });
+    const unfolded = timedBar();
+    expect(await unfolded.calls(60_000, () => unfolded.root.find("membar-line")[0].click())).toEqual({ scans: 12 });
+    const hidden = timedBar();
+    expect(await hidden.calls(60_000, () => hidden.hide(true))).toEqual({ scans: 1 });
+  });
+});
+
 describe("memory bar", () => {
   afterEach(() => {
     vi.unstubAllGlobals();
