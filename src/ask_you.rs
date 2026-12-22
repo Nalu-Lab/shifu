@@ -8,6 +8,10 @@
 //! First answer wins: `<id>.reply` is made once. Next to it `<id>.delivery` names the queued message that carries it;
 //! when that message is cancelled (the guard found the wait gone) or was never queued, the answer counts as not given
 //! and the question can be answered again.
+//!
+//! The conversation that asked can take the question back while it has no answer that counts (#518): `shifu ask --you
+//! --withdraw <id> [reason]` makes `<id>.withdrawn`, under the lock an answer is claimed under. A withdrawn question is
+//! no longer open (`open_asks`), the record shows it as withdrawn, and an answer to it is refused.
 
 use crate::agent::{self, Agent, Res, now_secs, shifu_home};
 use crate::app_session::FileStamp;
@@ -22,6 +26,7 @@ pub const PREFIX: &str = "ask-you-";
 const MAX_QUESTION: usize = 2000;
 const MAX_OPTIONS: usize = 9;
 const MAX_OPTION: usize = 200;
+const MAX_REASON: usize = 500;
 
 /// The question a conversation waits on the person for, as `shifu status` shows it.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -38,10 +43,19 @@ struct Delivery {
     input: String,
 }
 
+/// A question its asker took back (`<id>.withdrawn`): when, and why if it said.
+#[derive(Debug, Serialize, Deserialize)]
+pub(crate) struct Withdrawal {
+    /// Unix seconds.
+    pub(crate) at: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) reason: Option<String>,
+}
+
 fn usage() -> &'static str {
     crate::lang::tr(
-        "用法: shifu ask --you [--option 答案]... <问题>",
-        "usage: shifu ask --you [--option ANSWER]... <question>",
+        "用法: shifu ask --you [--option 答案]... <问题>\n      shifu ask --you --withdraw <编号> [原因]",
+        "usage: shifu ask --you [--option ANSWER]... <question>\n       shifu ask --you --withdraw <id> [reason]",
     )
 }
 
@@ -128,6 +142,9 @@ pub(crate) fn record(home: &Path, asker: &Agent, asker_title: &str, options: Vec
 
 /// `shifu ask --you [--option TEXT]... QUESTION`, run by an agent inside a Shifu conversation.
 pub(crate) fn cmd_ask(args: &[String]) -> Res<()> {
+    if args.iter().any(|a| a == "--withdraw") {
+        return cmd_withdraw(args);
+    }
     let (options, question) = parse(args)?;
     check(&options, &question)?;
     let rows = crate::bridge::rows();
@@ -143,6 +160,105 @@ pub(crate) fn cmd_ask(args: &[String]) -> Res<()> {
         "Asked the person (id {id}). End your turn now, without waiting; the answer comes in as a new message: Answer to {id}: <answer>"
     ));
     Ok(())
+}
+
+/// `--withdraw <id> [reason]`, with `--you` anywhere: the id, and the reason when one was given.
+fn parse_withdraw(args: &[String]) -> Res<(String, Option<String>)> {
+    let mut words = args.iter().filter(|a| *a != "--you");
+    if words.next().map(String::as_str) != Some("--withdraw") {
+        return Err(usage().into());
+    }
+    let id = words.next().ok_or_else(usage)?.trim().to_string();
+    let reason = words.map(String::as_str).collect::<Vec<_>>().join(" ").trim().to_string();
+    Ok((id, (!reason.is_empty()).then_some(reason)))
+}
+
+/// A reason is printed in `shifu reply` and `shifu record`, in the person's terminal, so it is checked as an option is.
+fn check_reason(reason: &str) -> Res<()> {
+    if !one_line(reason) || reason.chars().any(unsafe_char) || reason.chars().count() > MAX_REASON {
+        return Err(crate::trf!("原因要是一行、最多 {MAX_REASON} 字，不能有终端控制字符",
+            "The reason is one line of at most {MAX_REASON} characters, with no terminal control characters"));
+    }
+    Ok(())
+}
+
+/// `shifu ask --you --withdraw <id> [reason]`, run by the conversation that asked.
+fn cmd_withdraw(args: &[String]) -> Res<()> {
+    let (id, reason) = parse_withdraw(args)?;
+    let rows = crate::bridge::rows();
+    // The caller is told as `cmd_ask` tells the asker it records.
+    let caller = std::env::var("SHIFU_ID").ok().filter(|n| rows.iter().any(|r| r.name == *n)).ok_or_else(|| {
+        crate::lang::tr("shifu ask --you --withdraw 是提问的对话撤回自己的问题用的；这里不是 Shifu 对话",
+            "shifu ask --you --withdraw is for the conversation that asked to take its question back; this is not a Shifu conversation")
+    })?;
+    withdraw(&shifu_home(), &caller, &id, reason.as_deref())?;
+    println!("{}", crate::trf!("已撤回问题 {id}，它不再等本人回答。", "Withdrew question {id}; it no longer waits for the person."));
+    Ok(())
+}
+
+/// Withdraw question `id` of `home` for `caller`, the conversation running the command: only the conversation that
+/// asked it, and only while it has no answer that counts. Decided under the question's lock, the one `answer` claims
+/// under, so an answer and a withdrawal never both win.
+pub(crate) fn withdraw(home: &Path, caller: &str, id: &str, reason: Option<&str>) -> Res<()> {
+    if !id.starts_with("ask-") || !id.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-') {
+        return Err(crate::trf!("不是提问编号：{id}", "Not a question id: {id}"));
+    }
+    if let Some(reason) = reason {
+        check_reason(reason)?;
+    }
+    let dir = asks_dir_in(home)?;
+    let record = files(&dir, id).0;
+    // Looked for before the lock file is made, so an unknown id leaves nothing behind.
+    if !record.exists() {
+        return Err(crate::trf!("没有编号 {id} 的提问", "No question with id {id}"));
+    }
+    let lock = std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(dir.join(format!("{id}.lock")))
+        .map_err(|e| e.to_string())?;
+    lock.lock().map_err(|e| e.to_string())?;
+    let ask: Ask = serde_json::from_str(&std::fs::read_to_string(&record).map_err(|_| crate::trf!("没有编号 {id} 的提问", "No question with id {id}"))?)
+        .map_err(|e| e.to_string())?;
+    if !ask.you || ask.id != id {
+        return Err(crate::trf!("编号 {id} 不是问你本人的问题", "Question {id} was not asked of the person"));
+    }
+    if ask.asker.as_deref() != Some(caller) {
+        return Err(crate::trf!("问题 {id} 是别的对话问的；只有提问的对话能撤回", "Question {id} was asked by another conversation; only the one that asked can withdraw it"));
+    }
+    if withdrawn(&dir, id) {
+        return Err(crate::trf!("问题 {id} 已经撤回了", "Question {id} was already withdrawn"));
+    }
+    if answered(home, &dir, id) {
+        return Err(crate::trf!("问题 {id} 已经有答复了，不能再撤回", "Question {id} was already answered; it can no longer be withdrawn"));
+    }
+    let withdrawal = Withdrawal { at: now_secs(), reason: reason.map(str::to_string) };
+    crate::app_session::write_atomic(&withdrawn_file(&dir, id), &serde_json::to_string(&withdrawal).map_err(|e| e.to_string())?)
+}
+
+fn withdrawn_file(dir: &Path, id: &str) -> PathBuf {
+    dir.join(format!("{id}.withdrawn"))
+}
+
+/// Whether the conversation that asked question `id` (in `dir`, the home's `asks/`) withdrew it. The file counts even
+/// when it cannot be read.
+pub(crate) fn withdrawn(dir: &Path, id: &str) -> bool {
+    withdrawn_file(dir, id).symlink_metadata().is_ok()
+}
+
+/// The withdrawal of question `id`, as its file says; none when it was not withdrawn or the file cannot be read.
+pub(crate) fn withdrawal(dir: &Path, id: &str) -> Option<Withdrawal> {
+    serde_json::from_str(&std::fs::read_to_string(withdrawn_file(dir, id)).ok()?).ok()
+}
+
+/// Refuses an answer to question `id` (in `dir`) once it was withdrawn, saying why if its asker said.
+fn refuse_withdrawn(dir: &Path, id: &str) -> Res<()> {
+    if !withdrawn(dir, id) {
+        return Ok(());
+    }
+    Err(match withdrawal(dir, id).and_then(|w| w.reason).map(|reason| printable(&reason)) {
+        Some(reason) => crate::trf!("问题 {id} 已被提问的对话撤回（{reason}），不用再答；答复没有送出",
+            "Question {id} was withdrawn by the conversation that asked it ({reason}); no answer is needed, and none was sent"),
+        None => crate::trf!("问题 {id} 已被提问的对话撤回，不用再答；答复没有送出",
+            "Question {id} was withdrawn by the conversation that asked it; no answer is needed, and none was sent"),
+    })
 }
 
 fn files(dir: &Path, id: &str) -> (PathBuf, PathBuf, PathBuf) {
@@ -165,14 +281,14 @@ pub(crate) fn answered(home: &Path, dir: &Path, id: &str) -> bool {
     files(dir, id).1.exists() && !released(home, dir, id)
 }
 
-/// Every question to the person in `home` that has no answer yet.
+/// Every question to the person in `home` that has no answer yet and was not withdrawn.
 pub(crate) fn open_asks(home: &Path) -> Vec<Ask> {
     let dir = home.join("asks");
     let Ok(entries) = std::fs::read_dir(&dir) else { return Vec::new() };
     entries.flatten().filter_map(|e| {
         let name = e.file_name();
         let id = name.to_str()?.strip_suffix(".json")?;
-        if !id.starts_with(PREFIX) || answered(home, &dir, id) { return None; }
+        if !id.starts_with(PREFIX) || withdrawn(&dir, id) || answered(home, &dir, id) { return None; }
         serde_json::from_str::<Ask>(&std::fs::read_to_string(e.path()).ok()?).ok().filter(|a| a.you && a.id == id)
     }).collect()
 }
@@ -284,6 +400,7 @@ pub(crate) fn answer(home: &Path, id: &str, answer: &str, asker: &Agent, asleep:
     if !ask.you || ask.id != id {
         return Err(crate::trf!("编号 {id} 不是问你本人的问题", "Question {id} was not asked of the person"));
     }
+    refuse_withdrawn(&dir, id)?;
     if reply.exists() {
         if !released(home, &dir, id) {
             return Err(crate::trf!("编号 {id} 已经回复过了", "Question {id} was already answered"));
@@ -384,6 +501,9 @@ pub(crate) fn cmd_reply(ask: &Ask, text: &str) -> Res<()> {
     // Only the person answers: never an agent in a Shifu conversation, judged as a master sign-off is.
     crate::sign::refuse_conversation()?;
     let home = shifu_home();
+    // Said before the asker is looked for: a withdrawn question needs no answer, even once its asker is gone.
+    // `answer` checks again under the lock.
+    refuse_withdrawn(&home.join("asks"), &ask.id)?;
     let name = ask.asker.clone().ok_or("the question has no asker")?;
     let rows = crate::bridge::rows();
     let row = rows.iter().find(|r| r.name == name)

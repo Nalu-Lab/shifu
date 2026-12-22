@@ -438,3 +438,49 @@ fn a_question_to_the_person_is_shown_in_status_and_cannot_be_answered_from_a_con
     }
     assert!(!queued() && home.typed().is_empty());
 }
+
+/// `shifu ask --you --withdraw` through the real CLI (#518): only the conversation that asked takes its question back,
+/// and `shifu status` then stops showing it. Nothing is sent anywhere.
+#[test]
+fn only_the_asker_withdraws_its_question_to_the_person_and_status_stops_showing_it() {
+    let home = Home::new("dq3-withdraw");
+    output("ask --you", home.cli(&["ask", "--you", "--option", "Yes, merge", "Merge PR 12?"]).env("SHIFU_ID", "claude-asker").spawn().unwrap());
+    let id = home.asked_id();
+    // The asking turn ends, as in the test above: it waits on the person.
+    let mut asker: serde_json::Value = serde_json::from_slice(&fs::read(home.root.join("agents/claude-asker.json")).unwrap()).unwrap();
+    asker["status"] = json!("needs_reply");
+    asker["waiting_for"] = json!("Merge PR 12?");
+    asker["wait"] = json!({"epoch": "e", "seq": 1, "current": {"id": "w-e-1", "kind": "turn_question", "event": "Stop", "key": "k"}});
+    fs::write(home.root.join("agents/claude-asker.json"), asker.to_string()).unwrap();
+    fs::create_dir_all(home.root.join("inbox/claude-asker")).unwrap();
+    fs::write(home.root.join("inbox/claude-asker/.stopped"), json!({"session-claude-asker": {"turns": 1}}).to_string()).unwrap();
+    let shown = || {
+        let status: serde_json::Value = serde_json::from_str(&output("status", home.cli(&["status", "--json"]).spawn().unwrap())).unwrap();
+        status.as_array().unwrap().iter().find(|r| r["name"] == "claude-asker").unwrap()["ask"].clone()
+    };
+    assert_eq!(shown()["id"], json!(id));
+    // Refused: from outside a conversation, from another conversation, with no id, with an id nobody asked.
+    let refused: [(Option<&str>, Vec<&str>); 4] = [
+        (None, vec!["ask", "--you", "--withdraw", &id]),
+        (Some("claude-target"), vec!["ask", "--you", "--withdraw", &id]),
+        (Some("claude-asker"), vec!["ask", "--you", "--withdraw"]),
+        (Some("claude-asker"), vec!["ask", "--you", "--withdraw", "ask-you-0-0"]),
+    ];
+    for (caller, args) in refused {
+        let mut cmd = home.cli(&args);
+        if let Some(caller) = caller { cmd.env("SHIFU_ID", caller); }
+        let out = cmd.output().unwrap();
+        assert!(!out.status.success(), "{caller:?} {args:?}: {}", String::from_utf8_lossy(&out.stdout));
+    }
+    assert_eq!(shown()["id"], json!(id));
+    let withdrew = output("withdraw", home.cli(&["ask", "--you", "--withdraw", &id, "Settled", "in", "#510"]).env("SHIFU_ID", "claude-asker").spawn().unwrap());
+    assert!(withdrew.contains(&id), "{withdrew}");
+    assert!(shown().is_null());
+    let saved: serde_json::Value = serde_json::from_slice(&fs::read(home.root.join(format!("asks/{id}.withdrawn"))).unwrap()).unwrap();
+    assert_eq!(saved["reason"], json!("Settled in #510"));
+    // Twice is refused; nothing was typed, pasted or queued anywhere.
+    let again = home.cli(&["ask", "--you", "--withdraw", &id]).env("SHIFU_ID", "claude-asker").output().unwrap();
+    assert!(!again.status.success());
+    let queued = home.root.join("inbox/claude-asker").read_dir().unwrap().flatten().any(|e| e.path().extension().is_some_and(|x| x == "json"));
+    assert!(!queued && home.typed().is_empty() && !home.reply_path(&id).exists());
+}

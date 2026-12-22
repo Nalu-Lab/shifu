@@ -141,7 +141,7 @@ export const taskReorder = (project: string, ids: string[]) => invoke<TaskFile>(
 /** One line of a task's record (#359), as `shifu::record::Event`. */
 export interface RecordEvent {
   at: number;
-  kind: "told" | "asked" | "answered" | "reported" | "signed" | "sent_back";
+  kind: "told" | "asked" | "answered" | "withdrawn" | "reported" | "signed" | "sent_back";
   from: string | null;
   to: string | null;
   text: string;
