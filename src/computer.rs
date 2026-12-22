@@ -185,7 +185,8 @@ pub const HELP: &str = "shifu computer — 操作本机窗口，不依赖 Orca
 
 先申请授权：没有本人批准的授权时，除 guide、capabilities、doctor、stop-all、resume、request、revoke 外一律拒绝（grant_required），
 连应用列表也看不到；授权只覆盖申请的应用，--foreground 才能占用前台。停止（Stop）会收回所有授权，恢复后要重新申请。
-所有操作返回 JSON；截图保存为本地文件。先读窗口再使用返回的控件索引。
+所有操作返回 JSON；截图保存为本地文件。先读窗口再使用返回的控件索引。子命令后加 --help 只看它的用法。
+屏幕锁着时，除 capabilities 和 stop 外一律返回 screen_locked，什么都不读、不发；等本人解锁。
 --snapshot-id 把控件索引绑定到读出它的那次快照（result.snapshot.id）；辅助程序手里的已不是那次快照时拒绝（observe_first）。
 --text-stdin / --value-stdin 从标准输入读文字。--session 指定独立操作上下文。
 --full-tree 要求动作返回完整控件树；默认可返回基于上次完整快照的变化。
@@ -244,7 +245,8 @@ pub const HELP_EN: &str = "shifu computer — operate windows on this Mac, witho
 Ask first: without a grant the person approved, everything but guide, capabilities, doctor, stop-all, resume, request and revoke
 is refused (grant_required), the app list included; a grant covers only the apps asked for, and the foreground only with --foreground.
 Stop takes every grant back; after Resume, ask again.
-Every action returns JSON; screenshots are saved as local files. Read the window first, then use the element indexes it returns.
+Every action returns JSON; screenshots are saved as local files. Read the window first, then use the element indexes it returns. Add --help to a subcommand for its usage alone.
+While the screen is locked, everything but capabilities and stop returns screen_locked, and nothing is read or sent; wait for the person to unlock it.
 --snapshot-id binds element indexes to the snapshot they were read from (result.snapshot.id); the helper refuses (observe_first) once it no longer holds that snapshot.
 --text-stdin / --value-stdin read the text from standard input. --session picks a separate operation context.
 --full-tree makes an action return the full element tree; by default it may return the changes since the last full snapshot.

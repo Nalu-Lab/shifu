@@ -177,10 +177,10 @@ Shifu's rule is "files are the interface". All of these live at the fixed place 
   `O_APPEND` under an exclusive `flock` on `actions.lock`, so lines from several relays never mix or get lost): the
   relay appends one line per request that changes the screen (and per refusal):
   `{"v":1,"id","at","conversation","task","app","bundleId","windowId","kind","summary","ok","verification",
-  "point":{"x","y","display"}|null,"before","after","error"}`. `before` and `after` are screenshot file names in
-  `actions/shots/`, or null (always null for refusals and text entry). `verification` and `error` are copied
-  through an allowlist (status, scope, error code); never the expected or read-back values, previews or messages
-  that can quote them. `summary` is short text for people (`click "Save"`), never typed text: `type-text`
+  "verificationReason","point":{"x","y","display"}|null,"before","after","error"}`. `before` and `after` are
+  screenshot file names in `actions/shots/`, or null (always null for refusals and text entry). `verification`,
+  `verificationReason` and `error` are copied through an allowlist (status, the helper's reason code, error code);
+  never the expected or read-back values, previews or messages that can quote them. `summary` is short text for people (`click "Save"`), never typed text: `type-text`
   records only the length. Reads are not recorded. Files older than 14 days are deleted by the relay.
 - `control.json`, `grants/`, `grant-requests/` and `actions/` live at one fixed place, `~/.shifu/computer/` under the user's home
   directory as the system reports it (not `$HOME`, not `SHIFU_COMPUTER_HOME`), so every relay driving the real Mac
