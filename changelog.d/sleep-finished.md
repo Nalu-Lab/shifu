@@ -1,0 +1,2 @@
+- 答完一轮的 Codex 对话现在能按时睡着了：Codex 自己带起来的帮手程序（ChatGPT App 里的 `codex-code-mode-host` 和 `node_repl`）不再被当成还在跑的任务，以前它们让每个 Codex 对话一直醒着。帮手自己再启动的程序、监听端口的程序，以及别的 `node` 进程（比如插件的服务），照旧让对话保持醒着。
+- Finished Codex conversations can now go to sleep on time. The helpers Codex starts for itself from the ChatGPT app (`codex-code-mode-host` and `node_repl`) no longer count as work still running; before, they kept every Codex conversation awake. Anything a helper starts, anything listening on a port, and other `node` processes (a plugin's server, say) still keep the conversation awake.
