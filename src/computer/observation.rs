@@ -909,7 +909,8 @@ mod tests {
     fn an_action_waits_before_it_is_sent_while_the_person_types_then_goes_once() {
         // A real half-second wait before the click (typing 2.5 s ago), with only 200 ms to see its result after.
         let gate = foreground::Gate { mode: foreground::Mode::WhenIdle, idle_seconds: foreground::DEFAULT_IDLE_SECONDS,
-            person_idle: Box::new(|| Some(100.0)), sleep: Box::new(std::thread::sleep), clock: None, stop: Box::new(|| false), typing_wait: true };
+            person_idle: Box::new(|| Some(100.0)), sleep: Box::new(std::thread::sleep), clock: None, stop: Box::new(|| false), typing_wait: true,
+            screen_locked: Box::new(|| None) };
         let mut methods = Vec::new();
         let r = execute_gated(request("click", json!({"elementIndex":1,"idleWaitMs":5000,"waitFor":"Ready","timeoutMs":200})), &gate, |q, _| {
             let method = q["method"].as_str().unwrap().to_owned();

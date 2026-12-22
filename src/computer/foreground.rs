@@ -35,6 +35,9 @@ pub struct Gate {
     /// Whether an action first asks the helper if the person is typing in its app (`wait_while_typing`). Always on
     /// outside tests; `test_gate` leaves it off for fake helpers that do not answer the question.
     pub typing_wait: bool,
+    /// Whether this Mac's screen is locked (`screen_locked`); `None` when macOS cannot be asked. Locked, reads and
+    /// actions are refused before anything is sent (`computer::dispatch`).
+    pub screen_locked: Box<dyn Fn() -> Option<bool>>,
 }
 
 /// Foreground clicks and keys are posted at the HID tap, so the input clock counts them as the person's.
@@ -70,7 +73,8 @@ impl Gate {
             &settings,
         )?;
         Ok(Gate { mode, idle_seconds, person_idle: Box::new(seconds_since_person_input), sleep: Box::new(std::thread::sleep),
-            clock: Some(computer_home.join("foreground-input.json")), stop: Box::new(|| false), typing_wait: true })
+            clock: Some(computer_home.join("foreground-input.json")), stop: Box::new(|| false), typing_wait: true,
+            screen_locked: Box::new(screen_locked) })
     }
 
     fn own_input(&self) -> Option<OwnInput> {
@@ -241,6 +245,55 @@ pub fn seconds_since_person_input() -> Option<f64> {
 #[cfg(not(target_os = "macos"))]
 pub fn seconds_since_person_input() -> Option<f64> { None }
 
+/// Whether this Mac's screen is locked: `CGSSessionScreenIsLocked` in this login session's dictionary, which macOS
+/// sets while the lock screen is up and removes once the person unlocks. `None` when this process is in no window
+/// server session to ask (started over SSH, for one). One call, no process started, no prompt.
+#[cfg(target_os = "macos")]
+pub fn screen_locked() -> Option<bool> {
+    use std::ffi::c_void;
+    #[link(name = "CoreGraphics", kind = "framework")]
+    unsafe extern "C" {
+        fn CGSessionCopyCurrentDictionary() -> *const c_void;
+    }
+    #[link(name = "CoreFoundation", kind = "framework")]
+    unsafe extern "C" {
+        fn CFStringCreateWithBytes(alloc: *const c_void, bytes: *const u8, length: isize, encoding: u32, external: u8) -> *const c_void;
+        fn CFDictionaryGetValue(dictionary: *const c_void, key: *const c_void) -> *const c_void;
+        fn CFGetTypeID(value: *const c_void) -> usize;
+        fn CFBooleanGetTypeID() -> usize;
+        fn CFBooleanGetValue(boolean: *const c_void) -> u8;
+        fn CFRelease(value: *const c_void);
+    }
+    const UTF8: u32 = 0x0800_0100;
+    const KEY: &[u8] = b"CGSSessionScreenIsLocked";
+    // SAFETY: both objects are created here (Copy, Create) and released once; the value is borrowed from the
+    // dictionary (Get) and read before the dictionary is released.
+    unsafe {
+        let session = CGSessionCopyCurrentDictionary();
+        if session.is_null() { return None; }
+        let key = CFStringCreateWithBytes(std::ptr::null(), KEY.as_ptr(), KEY.len() as isize, UTF8, 0);
+        if key.is_null() { CFRelease(session); return None; }
+        let value = CFDictionaryGetValue(session, key);
+        // Present means locked, unless it is a boolean that says no.
+        let locked = !value.is_null() && (CFGetTypeID(value) != CFBooleanGetTypeID() || CFBooleanGetValue(value) != 0);
+        CFRelease(key);
+        CFRelease(session);
+        Some(locked)
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn screen_locked() -> Option<bool> { None }
+
+/// What a read or an action gets while the screen is locked: nothing was read or sent, and the next step is the
+/// person's (unlocking), so the agent waits instead of reading "window not found" into it.
+pub fn screen_locked_refusal() -> Value {
+    let message = crate::lang::tr("这台 Mac 的屏幕已锁定，什么都没有读取或发出。等本人解锁后再试；不要反复重试，也不要尝试解锁",
+        "This Mac's screen is locked, so nothing was read or sent. Try again once the person has unlocked it; do not retry over and over or try to unlock it");
+    json!({"ok":false,"error":{"code":"screen_locked","message":message},
+        "result":{"notSent":true,"recovery":{"automaticRetry":false,"actionReported":false,"nextStep":"wait","message":message}}})
+}
+
 #[cfg(test)]
 pub fn test_gate(mode: Mode, idle: Vec<f64>) -> Gate {
     let samples = std::cell::RefCell::new(idle.into_iter());
@@ -252,6 +305,7 @@ pub fn test_gate(mode: Mode, idle: Vec<f64>) -> Gate {
         clock: None,
         stop: Box::new(|| false),
         typing_wait: false,
+        screen_locked: Box::new(|| None),
     }
 }
 
@@ -296,7 +350,8 @@ mod tests {
         let sleeps = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
         let log = sleeps.clone();
         let gate = Gate { mode: Mode::WhenIdle, idle_seconds: DEFAULT_IDLE_SECONDS, person_idle: Box::new(|| Some(100.0)),
-            sleep: Box::new(move |d| log.borrow_mut().push(d)), clock: None, stop: Box::new(|| false), typing_wait: true };
+            sleep: Box::new(move |d| log.borrow_mut().push(d)), clock: None, stop: Box::new(|| false), typing_wait: true,
+            screen_locked: Box::new(|| None) };
         // They stop after two answers: go ahead, having waited.
         let mut answers = vec![typing(), typing(), stopped()].into_iter();
         let waited = wait_while_typing(&gate, Duration::from_secs(90), || answers.next().unwrap()).unwrap().unwrap();
