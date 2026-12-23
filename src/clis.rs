@@ -130,6 +130,38 @@ pub fn find_program(path: &str, names: &[&str]) -> Option<PathBuf> {
     names.iter().find_map(|name| path.split(':').filter(|d| !d.is_empty()).map(|d| Path::new(d).join(name)).find(|p| is_executable(p)))
 }
 
+/// The version of the Claude Code a conversation would start, the first `claude` on the agents' PATH, read from where
+/// its installers put it, without running it. `None` for any other layout: Shifu then takes it for one that knows no
+/// newer hook (`launch::claude_hooks_json`).
+pub fn claude_version() -> Option<(u32, u32, u32)> {
+    let path = agent_path().or_else(|| std::env::var("PATH").ok())?;
+    claude_version_of(find_program(&path, &["claude"])?)
+}
+
+/// `program`'s links are followed one at a time, up to the first place that says it: the native installer's
+/// `…/claude/versions/2.1.357` is where `claude` leads, and is a link itself in newer versions.
+fn claude_version_of(mut program: PathBuf) -> Option<(u32, u32, u32)> {
+    for _ in 0..8 {
+        if let Some(version) = claude_version_in(&program) {
+            return crate::node_runtime::parse_version(&format!("v{version}"));
+        }
+        program = program.parent()?.join(std::fs::read_link(&program).ok()?);
+    }
+    None
+}
+
+/// The version `program`'s own path says: npm has it in the package's `package.json` (a Node version earlier in that
+/// path is not Claude's), the native installer and Homebrew in the name of a folder or file.
+fn claude_version_in(program: &Path) -> Option<String> {
+    if let Some(package) = program.ancestors().find(|p| p.ends_with("node_modules/@anthropic-ai/claude-code")) {
+        let text = std::fs::read_to_string(package.join("package.json")).ok()?;
+        return serde_json::from_str::<serde_json::Value>(&text).ok()?["version"].as_str().map(str::to_string);
+    }
+    let parts: Vec<&str> = program.iter().map(|p| p.to_str().unwrap_or("")).collect();
+    let place = |w: &&[&str]| matches!(w[..2], ["claude", "versions"] | ["Caskroom", "claude-code" | "claude-code@latest"]);
+    parts.windows(3).find(place).map(|w| w[2].to_string())
+}
+
 /// The `shifu` CLI the app's agents, hooks and 项目经理 call, as a path that runs. Tried in order: `explicit`
 /// (`SHIFU_APP_SHIFU`; a bare name is looked up in `path`), `bundled` (the copy inside Shifu.app, or for the CLI
 /// itself its own executable), `~/.cargo/bin/shifu` (where a separately installed CLI goes), then `shifu` in `path`.
@@ -423,6 +455,38 @@ pub fn agent_path() -> Option<String> {
 mod tests {
     use super::*;
     use std::time::Instant;
+
+    #[test]
+    fn claude_s_version_is_read_from_where_its_installers_put_it() {
+        use std::os::unix::fs::symlink;
+        let home = crate::test_common::test_dir::root().join(format!("shifu-claude-version-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&home);
+        let of = |program: &str| claude_version_of(home.join(program));
+        for dir in ["bin", "share/claude/versions/bundles/2.1.357@72a7/claude.app/Contents/MacOS", "node/22.11.0/bin", "node/22.11.0/lib/node_modules/@anthropic-ai/claude-code/bin"] {
+            std::fs::create_dir_all(home.join(dir)).unwrap();
+        }
+        // The native installer, as 2.1.357 left it on a Mac: a link to the version, itself a link to the app.
+        symlink(home.join("share/claude/versions/2.1.357"), home.join("bin/claude")).unwrap();
+        symlink("bundles/2.1.357@72a7/claude.app/Contents/MacOS/claude", home.join("share/claude/versions/2.1.357")).unwrap();
+        assert_eq!(of("bin/claude"), Some((2, 1, 357)));
+        // Up to 2.1.349 the version was the program.
+        assert_eq!(of("share/claude/versions/2.1.349"), Some((2, 1, 349)));
+        assert_eq!(of("Caskroom/claude-code/2.1.78/claude"), Some((2, 1, 78)));
+        assert_eq!(of("Caskroom/claude-code@latest/2.1.78/claude"), Some((2, 1, 78)));
+        // npm: from the package, whatever numbers the folders above it carry (here Node's own version).
+        symlink("../lib/node_modules/@anthropic-ai/claude-code/bin/claude.exe", home.join("node/22.11.0/bin/claude")).unwrap();
+        assert_eq!(of("node/22.11.0/bin/claude"), None, "no package.json to say it");
+        for (text, want) in [(r#"{"version": "2.1.77"}"#, Some((2, 1, 77))), (r#"{"version": "2.1.78-beta.1"}"#, None), ("{", None)] {
+            std::fs::write(home.join("node/22.11.0/lib/node_modules/@anthropic-ai/claude-code/package.json"), text).unwrap();
+            assert_eq!(of("node/22.11.0/bin/claude"), want, "{text}");
+        }
+        // Any other place says nothing, not even with a number in it; nor does a link that leads back to itself.
+        symlink("round", home.join("bin/round")).unwrap();
+        for elsewhere in ["bin/round", "bin/none", "node/22.11.0/bin/other", "claude/2.1.357/claude", "share/claude/versions/latest"] {
+            assert_eq!(of(elsewhere), None, "{elsewhere}");
+        }
+        std::fs::remove_dir_all(&home).unwrap();
+    }
 
     #[test]
     fn sign_in_is_read_only_from_the_files_each_cli_keeps() {
