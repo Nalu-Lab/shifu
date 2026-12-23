@@ -1,9 +1,17 @@
 //! `shifu ask --you`: a closed question an agent asks the person (decision queue step 3,
 //! docs/design/decision-queue.md). It is kept in `asks/` like any `shifu ask`, under an id that starts `ask-you-`, and
 //! nothing waits for it: the agent ends its turn, `shifu status` shows the question on its row, and the person answers
-//! with `shifu reply <id> <answer>`. The answer reaches the agent through the inbox as `Answer to <id>: <answer>`,
-//! bound to the wait the question left on screen (`inbox::enqueue_reply`, the guard of #448), or, when Shifu put the
-//! conversation to sleep meanwhile (#361), once it has been woken.
+//! with `shifu reply <id> <answer>`. The answer reaches the agent through the inbox as `Answer to <id>: <answer>`.
+//!
+//! A question stays until the person answers it, they write something in that conversation themselves, its asker takes
+//! it back, or the same conversation asks a newer one (#563). What else begins a turn meanwhile (a background task that
+//! finished, another conversation's message, a compaction) does not matter: `Ask::person` counts the person's own
+//! prompts only (`hook::by_person`), and `still_open` compares it.
+//!
+//! So the answer goes in the way the conversation allows by then: bound to the wait on screen (`inbox::enqueue_reply`,
+//! the guard of #448); as an ordinary queued message when there is no such wait, or it is over before the answer goes
+//! in, since the answer names its question; or, when Shifu put the conversation to sleep meanwhile (#361), once it has
+//! been woken.
 //!
 //! First answer wins: `<id>.reply` is made once. Next to it `<id>.delivery` names the queued message that carries it;
 //! when that message is cancelled (the guard found the wait gone) or was never queued, the answer counts as not given
@@ -13,13 +21,14 @@
 //! --withdraw <id> [reason]`, run in its own pane (verified as a conversation's sign-off is, and in a terminal
 //! conversation's shell pane by the pane's record, `sign::withdrawer`), makes `<id>.withdrawn`,
 //! under the lock an answer is claimed under. A withdrawn question is
-//! no longer open (`open_asks`), the record shows it as withdrawn, and an answer to it is refused.
+//! no longer open (`open_asks`), the record shows it as withdrawn, and an answer to it is refused. A newer question of
+//! the same conversation takes the older one back the same way (`replace_older`).
 
 use crate::agent::{self, Agent, Res, now_secs, shifu_home};
 use crate::app_session::FileStamp;
 use crate::bridge::{Ask, asks_dir_in};
 use crate::inbox::{self, Input, Phase};
-use crate::status::Status;
+use crate::status::{Status, WaitKind};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
@@ -132,11 +141,14 @@ pub(crate) fn record(home: &Path, asker: &Agent, asker_title: &str, options: Vec
     let id = crate::bridge::new_id(PREFIX.trim_end_matches('-'));
     let dir = asks_dir_in(home)?;
     let session = asker.session_id.clone().filter(|s| !s.is_empty());
+    let started = inbox::turns_started(home, &asker.name, session.as_deref());
     let ask = Ask {
         id: id.clone(), asker: Some(asker.name.clone()), asker_title: asker_title.to_string(), target: None,
         target_title: crate::lang::tr("你", "you").into(), question: question.to_string(), pid: std::process::id(),
-        you: true, options, turns: inbox::turns_ended(home, &asker.name, session.as_deref()),
-        started: inbox::turns_started(home, &asker.name, session.as_deref()), session, at: now_secs(),
+        you: true, options, turns: inbox::turns_ended(home, &asker.name, session.as_deref()), started,
+        // Only where the hooks report the prompts that begin a turn: elsewhere nothing the person writes would close it.
+        person: started.filter(|&n| n > 0).and_then(|_| inbox::person_prompts(home, &asker.name, session.as_deref())),
+        session, at: now_secs(),
     };
     crate::app_session::write_atomic(&dir.join(format!("{id}.json")), &serde_json::to_string(&ask).map_err(|e| e.to_string())?)?;
     Ok(id)
@@ -162,7 +174,32 @@ pub(crate) fn cmd_ask(args: &[String]) -> Res<()> {
         "已问本人（编号 {id}）。现在结束这一轮，别等；答复会作为新消息进来：Answer to {id}: <答复>",
         "Asked the person (id {id}). End your turn now, without waiting; the answer comes in as a new message: Answer to {id}: <answer>"
     ));
+    let replaced = replace_older(&shifu_home(), &agent, &id);
+    if !replaced.is_empty() {
+        println!("{}", crate::trf!(
+            "它换掉了你之前问的、还没有答复的 {}：本人不会再看到那个问题。还需要那个答复的话，把两个合成一个问题再问一次。",
+            "It replaces {}, which had no answer yet: the person no longer sees that question. If you still need its answer, ask both in one question.",
+            replaced.join(", ")));
+    }
     Ok(())
+}
+
+/// When `ask` was asked, to tell the older of two asked in the same second: its id ends in nanoseconds
+/// (`bridge::new_id`).
+fn asked_order(ask: &Ask) -> (u64, u128) {
+    (ask.at, ask.id.rsplit('-').next().and_then(|nanos| nanos.parse().ok()).unwrap_or(0))
+}
+
+/// Takes back the questions `asker` asked before `id` that are still open: one question per conversation is shown, the
+/// newest, and an older one must not come back once that one is answered. Returns their ids, the oldest first.
+fn replace_older(home: &Path, asker: &Agent, id: &str) -> Vec<String> {
+    let open = open_asks(home);
+    let Some(newer) = open.iter().find(|a| a.id == id).map(asked_order) else { return Vec::new() };
+    let mut older: Vec<&Ask> = open.iter().filter(|a| asked_order(a) < newer && still_open(home, a, asker)).collect();
+    older.sort_by_key(|a| asked_order(a));
+    let reason = crate::trf!("换成了 {id}", "replaced by {id}");
+    // One the person answers in this moment is not taken back: `withdraw` decides that under the question's lock.
+    older.into_iter().filter(|a| withdraw(home, asker, None, &a.id, Some(&reason)).is_ok()).map(|a| a.id.clone()).collect()
 }
 
 /// `--withdraw <id> [reason]`, with `--you` anywhere as `parse` takes it: the id, and the reason when one was given.
@@ -198,7 +235,31 @@ fn cmd_withdraw(args: &[String]) -> Res<()> {
     let caller = agent::load(&caller)?.ok_or("conversation disappeared")?;
     withdraw(&home, &caller, shell_started, &id, reason.as_deref())?;
     println!("{}", crate::trf!("已撤回问题 {id}，它不再等本人回答。", "Withdrew question {id}; it no longer waits for the person."));
-    Ok(())
+    let ask = load(&home.join("asks"), &id).ok_or("the question's record disappeared")?;
+    let _lock = agent::lock()?;
+    match agent::load(&caller.name)?.and_then(|now| asks_nothing(&now, &ask.question)) {
+        Some(settled) => agent::save(&settled),
+        None => Ok(()),
+    }
+}
+
+/// `agent` after it took back `question` outside a turn, when its last turn ended on that question without a word of
+/// its own (`asked_this_turn`), so that its record took the question for what it waits on: a finished turn that asks
+/// nothing, with no quick replies on its row. It is the same wait, so a row that was read stays read. None when its
+/// record does not say the question.
+fn asks_nothing(agent: &Agent, question: &str) -> Option<Agent> {
+    let on_question = agent.status == Status::NeedsReply && agent.waiting_for.is_some()
+        && agent.waiting_for == crate::hook::asked_line(&printable(question));
+    let wait = agent.wait.current.as_ref().filter(|wait| on_question && wait.event == "Stop")?;
+    let mut settled = agent.clone();
+    settled.waiting_for = None;
+    settled.wait.current = Some(agent::Wait { kind: WaitKind::TurnDone, ..wait.clone() });
+    Some(settled)
+}
+
+/// The record of question `id` in `dir`, the home's `asks/`.
+fn load(dir: &Path, id: &str) -> Option<Ask> {
+    serde_json::from_str(&std::fs::read_to_string(files(dir, id).0).ok()?).ok()
 }
 
 /// Withdraw question `id` of `home` for `caller`, the conversation running the command as its pane tells
@@ -326,18 +387,48 @@ pub(crate) fn asked_this_turn(home: &Path, name: &str, session: Option<&str>) ->
         .map(|a| printable(&a.question))
 }
 
-/// Whether `ask` is still the question `agent` waits on: same session, and no turn but the one that asked has ended
-/// since (another turn means the person answered some other way, or the agent moved on). Without turn counts, a
-/// question asked before its current wait began.
+/// Whether `ask` is still a question `agent` has for the person: same session, and the person wrote nothing in it since
+/// it asked (they answered some other way, or moved on). What the agent did meanwhile does not matter (#563).
+///
+/// A record without that count (`Ask::person`) is read as it always was: no turn but the one that asked has ended since,
+/// and none has started. Without turn counts either, a question asked before its current wait began.
 fn still_open(home: &Path, ask: &Ask, agent: &Agent) -> bool {
     let session = agent.session_id.clone().filter(|s| !s.is_empty());
-    if ask.asker.as_deref() != Some(agent.name.as_str()) || ask.session != session || started_since(home, ask) {
+    if ask.asker.as_deref() != Some(agent.name.as_str()) || ask.session != session {
+        return false;
+    }
+    if let Some(asked) = ask.person {
+        return inbox::person_prompts(home, &agent.name, session.as_deref()).is_none_or(|now| now <= asked);
+    }
+    if started_since(home, ask) {
         return false;
     }
     match (ask.turns, inbox::turns_ended(home, &agent.name, session.as_deref())) {
         (Some(asked), Some(now)) => now == asked + 1,
         _ => ask.at <= agent.status_since,
     }
+}
+
+/// Whether the turn that asked `ask` has ended: until then its conversation is at work on it.
+fn asking_turn_over(home: &Path, ask: &Ask, agent: &Agent) -> bool {
+    match (ask.turns, inbox::turns_ended(home, &agent.name, ask.session.as_deref())) {
+        (Some(asked), Some(now)) => now > asked,
+        _ => ask.at <= agent.status_since,
+    }
+}
+
+/// Whether question `id`, which `agent` was given an answer to, still stands though the wait that answer was queued for
+/// is over: the answer then goes in without that wait (`inbox::answer_stands`). Never for a record without
+/// `Ask::person`.
+pub(crate) fn stands(home: &Path, id: &str, agent: &Agent) -> bool {
+    load(&home.join("asks"), id).is_some_and(|ask| ask.person.is_some() && still_open(home, &ask, agent))
+}
+
+/// The question that the queued message `input_id` carries the answer to (`answer`). Only an answer has such an id
+/// and says no kind of message.
+pub(crate) fn question_of(input_id: &str, sent_as: Option<inbox::SentAs>) -> Option<&str> {
+    let (question, _) = input_id.strip_prefix("answer-").filter(|_| sent_as.is_none())?.rsplit_once('-')?;
+    question.starts_with(PREFIX).then_some(question)
 }
 
 /// Whether a turn of the asking session has started since `ask` was asked: then the turn that asked is over, even if
@@ -347,14 +438,18 @@ fn started_since(home: &Path, ask: &Ask) -> bool {
     matches!((ask.started, inbox::turns_started(home, name, ask.session.as_deref())), (Some(asked), Some(now)) if now != asked)
 }
 
-/// The question `agent` waits on the person for, when it waits (its turn ended, or it was put to sleep since): the
-/// newest of `open` that is still open.
+/// The question `agent` has for the person, from the end of the turn that asked it: the newest of `open` that is still
+/// open, whatever the agent does since (#563). None once it has ended, unless Shifu put it to sleep. A record without
+/// `Ask::person` is shown only while the agent waits, as it always was.
 pub(crate) fn current(home: &Path, open: &[Ask], agent: &Agent, status: Status) -> Option<Pending> {
     let asleep = agent.asleep && status == Status::Exited;
-    if status != Status::NeedsReply && !asleep {
+    if status == Status::Exited && !asleep {
         return None;
     }
-    open.iter().filter(|a| still_open(home, a, agent)).max_by_key(|a| (a.at, a.id.clone()))
+    let waits = status == Status::NeedsReply || asleep;
+    open.iter()
+        .filter(|a| (waits || a.person.is_some()) && still_open(home, a, agent) && asking_turn_over(home, a, agent))
+        .max_by_key(|a| (a.at, a.id.clone()))
         .map(|a| Pending { id: a.id.clone(), question: a.question.clone(), options: a.options.clone() })
 }
 
@@ -370,13 +465,13 @@ impl OpenAsks {
         Self { home: home.to_path_buf(), open: open_asks(home) }
     }
 
-    /// The question `agent` waits on, as `shifu status` shows it (`current`).
+    /// The question `agent` has for the person, as `shifu status` shows it (`current`).
     pub fn of(&self, agent: &Agent, status: Status) -> Option<Pending> {
         current(&self.home, &self.open, agent, status)
     }
 }
 
-/// The lines `shifu status` shows under a conversation that waits on a question to the person.
+/// The lines `shifu status` shows under a conversation that has a question for the person.
 pub(crate) fn status_lines(ask: &Pending) -> String {
     let question = printable(&ask.question).split_whitespace().collect::<Vec<_>>().join(" ");
     let question = if question.chars().count() > 140 { format!("{}…", question.chars().take(140).collect::<String>()) } else { question };
@@ -395,7 +490,8 @@ pub fn answer_text(id: &str, answer: &str) -> String {
 
 /// Answer question `id` of `home` with `answer`, for `asker`, the conversation that asked, read just now with its
 /// status as shown (`asleep` when Shifu put it to sleep). The answer is claimed first (first answer wins), then
-/// queued: to the wait now on screen, through the inbox's guard, or, asleep, once `wake` has woken it. If it cannot
+/// queued: to the wait now on screen, through the inbox's guard; without one, when there is no such wait, as an ordinary
+/// message, which is held until the conversation takes one; or, asleep, once `wake` has woken it. If it cannot
 /// be queued, the claim is given up, so the question can be answered again. `codex_log` is a Codex asker's transcript
 /// as it stands (`inbox::codex_reply_log`).
 pub(crate) fn answer(home: &Path, id: &str, answer: &str, asker: &Agent, asleep: bool, codex_log: Option<(PathBuf, FileStamp)>,
@@ -434,11 +530,15 @@ pub(crate) fn answer(home: &Path, id: &str, answer: &str, asker: &Agent, asleep:
         return Err(crate::trf!("Shifu 只能把答复安全送进 Claude、Codex 对话；请到「{who}」自己的终端里回答",
             "Shifu delivers answers safely only to Claude and Codex conversations; answer \"{who}\" in its own terminal"));
     }
+    if ask.person.is_some() && !still_open(home, &ask, asker) {
+        return Err(crate::trf!("它问完之后，你自己已经在「{who}」里说过话了，这个问题不再等你回答；答复没有送出",
+            "You have written in \"{who}\" yourself since it asked; the question no longer waits for you, and no answer was sent"));
+    }
     if let (Some(asked), Some(now)) = (ask.turns, inbox::turns_ended(home, &asker.name, ask.session.as_deref())) {
         if now <= asked {
             return Err(crate::trf!("「{who}」还没结束提问的那一轮；等它停下来再回答", "\"{who}\" has not ended the turn it asked in; answer once it has stopped"));
         }
-        if now > asked + 1 || started_since(home, &ask) {
+        if ask.person.is_none() && (now > asked + 1 || started_since(home, &ask)) {
             return Err(crate::trf!("「{who}」问完之后已经又做了别的，这个问题不再等你回答", "\"{who}\" has moved on since it asked; the question no longer waits for you"));
         }
     }
@@ -455,13 +555,19 @@ pub(crate) fn answer(home: &Path, id: &str, answer: &str, asker: &Agent, asleep:
     let queued = if asleep {
         wake().and_then(|woke| inbox::enqueue_from(home, &woke, &input_id, &text, None, None, None))
     } else {
-        match asker.wait.current.as_ref().filter(|wait| inbox::active_reply(asker, &wait.id)) {
+        let guarded = match asker.wait.current.as_ref().filter(|wait| inbox::active_reply(asker, &wait.id)) {
             Some(wait) => match (asker.session_id.as_deref(), asker.pane_id.as_deref()) {
                 (Some(session_id), Some(pane)) => inbox::enqueue_reply(home, asker, &input_id, &text,
                     inbox::ReplyTarget { session_id, pane, wait_id: &wait.id, codex_log }),
                 _ => Err("stale_wait".into()),
             },
             None => Err("stale_wait".into()),
+        };
+        match guarded {
+            // At work, at an approval, or its last turn ended without a word: the question stands all the same.
+            Err(e) if e == "stale_wait" && ask.person.is_some() && asker.status != Status::Exited =>
+                inbox::enqueue_from(home, asker, &input_id, &text, None, None, None),
+            queued => queued,
         }
     };
     match queued {
@@ -479,29 +585,33 @@ pub(crate) fn answer(home: &Path, id: &str, answer: &str, asker: &Agent, asleep:
     }
 }
 
-/// The wait a button in the app was pressed on (decision queue step 4): the asking conversation's session, pane and
-/// wait id as the row showed them when the press began.
+/// What a button in the app was pressed on (decision queue step 4): the asking conversation's session, pane and
+/// wait id as the row showed them when the press began. The pane and the wait decide only for a record without
+/// `Ask::person`; a conversation at work shows none.
 pub struct ShownWait<'a> {
     pub session_id: &'a str,
     pub pane: &'a str,
     pub wait_id: &'a str,
 }
 
-/// Answer question `id` from a button or the free-text field in the app, for the wait `shown` the row showed when
-/// the press began. The same path as `shifu reply` (`answer`), with the press bound first: `already_answered` when
-/// the question has an answer that counts, `stale_wait` when `asker` (read just now) no longer waits on this question
-/// with that wait. Either way nothing is claimed or sent. An asleep conversation is not answered from a button: its
-/// row offers Open, which wakes it. `codex_log` as for `answer`.
+/// Answer question `id` from a button or the free-text field in the app, for the row `shown` when the press began. The
+/// same path as `shifu reply` (`answer`), with the press bound first: `already_answered` when the question has an
+/// answer that counts, `stale_wait` when it is no longer the question `asker` (read just now) has for the person in
+/// that session. Either way nothing is claimed or sent. The wait on the row may have changed since: the answer names
+/// its question. An asleep conversation is not answered from a button: its row offers Open, which wakes it.
+/// `codex_log` as for `answer`.
 pub fn answer_shown(home: &Path, id: &str, text: &str, asker: &Agent, shown: ShownWait<'_>,
                     codex_log: Option<(PathBuf, FileStamp)>) -> Res<Input> {
     let dir = asks_dir_in(home)?;
     if answered(home, &dir, id) {
         return Err("already_answered".into());
     }
-    let same_wait = asker.session_id.as_deref() == Some(shown.session_id) && asker.pane_id.as_deref() == Some(shown.pane)
-        && inbox::active_reply(asker, shown.wait_id);
     let open = open_asks(home);
-    if !same_wait || current(home, &open, asker, Status::NeedsReply).is_none_or(|ask| ask.id != id) {
+    let outlives_wait = open.iter().any(|ask| ask.id == id && ask.person.is_some());
+    let same_wait = || asker.pane_id.as_deref() == Some(shown.pane) && inbox::active_reply(asker, shown.wait_id);
+    let takes = asker.status != Status::Exited && crate::bridge::queue_takes(asker.kind.as_str())
+        && asker.session_id.as_deref() == Some(shown.session_id) && (outlives_wait || same_wait());
+    if !takes || current(home, &open, asker, asker.status).is_none_or(|ask| ask.id != id) {
         return Err("stale_wait".into());
     }
     answer(home, id, text, asker, false, codex_log, || Err("stale_wait".into())).map_err(|e| {

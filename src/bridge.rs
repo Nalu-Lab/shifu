@@ -320,7 +320,7 @@ fn rows_of(agents: Vec<agent::Agent>, include_queue: bool) -> Vec<Row> {
             let rested = marked && ask.is_none();
             let shown = if rested { Status::Idle } else { status };
             let (wait_kind, wait_id) = a.wait_shown(shown);
-            let snoozed_until = snoozes.of(&a, shown, now);
+            let snoozed_until = snoozes.of(&a, shown, ask.as_ref().map(|ask| ask.id.as_str()), now);
             let queue = if include_queue { crate::inbox::queued(&home, &a, pane_pid) } else { Ok(None) };
             let ask = ask.filter(|_| include_queue);
             Row {
@@ -397,8 +397,9 @@ pub fn status_text(rows: &[Row], now: u64) -> String {
     if rows.is_empty() {
         return crate::lang::tr("Shifu 里没有对话。", "No conversations in Shifu.").to_string();
     }
-    // A snoozed wait ("Not now", `snooze`) is listed on its own after the waits on the person, soonest back first.
-    let snoozed = |r: &&Row| r.snoozed_until.is_some_and(|until| until > now);
+    // A snoozed wait ("Not now", `snooze`) is listed on its own after the waits on the person, soonest back first. A
+    // conversation at work stays under Working, though the question it has for the person is put aside.
+    let snoozed = |r: &&Row| r.snoozed_until.is_some_and(|until| until > now) && (r.status.is_waiting() || r.asleep);
     let mut groups: Vec<(&str, Vec<&Row>)> = Vec::new();
     for (status, zh, en) in GROUPS {
         let mut group: Vec<&Row> = rows.iter().filter(|r| r.status == status && !snoozed(r)).collect();
@@ -759,8 +760,8 @@ pub(crate) struct Ask {
     /// The asker's session when it asked: an answer goes only to that conversation.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) session: Option<String>,
-    /// How many turns of that session had ended when it asked (`inbox::turns_ended`): the question is open while
-    /// only the turn that asked has ended since.
+    /// How many turns of that session had ended when it asked (`inbox::turns_ended`): the question is shown once the
+    /// turn that asked has ended too.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) turns: Option<u64>,
     /// How many turns of that session had started when it asked (`inbox::turns_started`): with `turns`, tells the
@@ -768,6 +769,11 @@ pub(crate) struct Ask {
     /// written before it was kept.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) started: Option<u64>,
+    /// How many prompts of that session the person had written when it asked (`inbox::person_prompts`): the question is
+    /// open until they write another (`ask_you::still_open`, #563). Absent in records written before it was kept, and
+    /// where turn starts are not reported: the question is then open only until any other turn starts or ends.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) person: Option<u64>,
     /// When it was asked (Unix seconds); 0 in records written before it was kept.
     #[serde(default)]
     pub(crate) at: u64,
@@ -843,7 +849,7 @@ pub fn cmd_ask(args: &[String]) -> Res<()> {
     waiting.lock().map_err(|e| e.to_string())?;
     let ask = Ask { id: id.clone(), asker, asker_title: asker_title.clone(), target: Some(row.name.clone()), target_title: row.title.clone(),
         question: question.chars().take(80).collect(), pid: std::process::id(), you: false, options: Vec::new(),
-        session: None, turns: None, started: None, at: now_secs() };
+        session: None, turns: None, started: None, person: None, at: now_secs() };
     crate::app_session::write_atomic(&record, &serde_json::to_string(&ask).map_err(|e| e.to_string())?)?;
     let text = question_text(&asker_title, &id, &question);
     if let Some(pane) = direct {

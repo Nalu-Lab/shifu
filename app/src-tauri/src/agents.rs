@@ -85,8 +85,9 @@ pub struct AgentView {
     /// Messages from other conversations queued for it for over a minute (`HeldMessages`).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub held: Option<HeldView>,
-    /// The question it asked the person with `shifu ask --you` and waits on, as `shifu status` shows it. A plain
-    /// one-tap answer would not answer it, so the page offers none.
+    /// The question it asked the person with `shifu ask --you` and has no answer to yet, as `shifu status` shows it:
+    /// also while it works on something else or waits for an approval (#563). A plain one-tap answer would not answer
+    /// it, so the page offers none.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub ask: Option<shifu::ask_you::Pending>,
 }
@@ -176,8 +177,9 @@ pub fn build_view(
     }
 }
 
-/// Fills `snoozed_until` on the views of `agents` (whose `status` is already the effective one) and removes the snoozes
-/// that are stale: their wait ended or was replaced, or their time came (`shifu::snooze::prune`).
+/// Fills `snoozed_until` on the views of `agents` (whose `status` is already the effective one), after `attach_asks`: a
+/// question put aside stays so through later turns. Removes the snoozes that are stale: their wait ended or was
+/// replaced, or their time came (`shifu::snooze::prune`).
 /// `complete` says every record could be read: only then is a snooze whose wait no record is in stale, as a record that
 /// could not be read this time may still be in it.
 fn apply_snoozes(views: &mut [AgentView], agents: &[Agent], complete: bool, home: &Path, now: u64) {
@@ -185,7 +187,7 @@ fn apply_snoozes(views: &mut [AgentView], agents: &[Agent], complete: bool, home
     if snoozes.is_empty() { return; }
     for view in views.iter_mut() {
         let Some(agent) = agents.iter().find(|a| a.name == view.name) else { continue };
-        view.snoozed_until = snoozes.time_of(agent, agent.status);
+        view.snoozed_until = snoozes.time_of(agent, agent.status, view.ask.as_ref().map(|ask| ask.id.as_str()));
     }
     if complete && !agents.is_empty() {
         shifu::snooze::prune(home, &snoozes, agents, now);
@@ -211,12 +213,12 @@ fn let_rest(home: &Path, record: &Agent, wait_id: &str) -> bool {
     record.wait_shown(record.status).1.as_deref() == Some(wait_id) && shifu::rest::Rests::of(home).has(record, record.status)
 }
 
-/// Fills `ask` on the views of conversations that wait on the person (a finished turn, or asleep since); `open`
-/// reads the asks folder, and only when one of them does.
+/// Fills `ask` on the views of conversations that have a question for the person, whatever they do meanwhile; `open`
+/// reads the asks folder, and only when some conversation has not ended (asleep is not ended).
 fn attach_asks(views: &mut [AgentView], agents: &[Agent], open: impl FnOnce() -> shifu::ask_you::OpenAsks) {
     let mut open = Some(open);
     let mut asks = None;
-    for view in views.iter_mut().filter(|v| v.status == Status::NeedsReply || v.asleep) {
+    for view in views.iter_mut().filter(|v| v.status != Status::Exited || v.asleep) {
         let Some(agent) = agents.iter().find(|a| a.name == view.name) else { continue };
         let asks = asks.get_or_insert_with(|| (open.take().expect("read once"))());
         view.ask = asks.of(agent, view.status);
@@ -252,7 +254,8 @@ pub struct AskAnswer {
 }
 
 /// Answers question `ask_id` from a button or the free-text field (decision queue step 4), through `shifu reply`'s
-/// path, bound to the wait the row showed when the press began. One literal line, as a typed reply.
+/// path, bound to the row as it was when the press began (`shifu::ask_you::answer_shown`). One literal line, as a typed
+/// reply.
 pub fn answer_ask(home: &Path, record: &Agent, ask_id: &str, session_id: &str, pane_id: &str, wait_id: &str,
                   text: &str) -> Result<AskAnswer, String> {
     if !ask_id.starts_with(shifu::ask_you::PREFIX) || text.trim().is_empty() || text.chars().count() > 200
@@ -555,8 +558,8 @@ fn collect(branches: &Branches, pending: &PendingQuestions, held: &HeldMessages,
         agent.status = status;
     }
     views.sort_by(|a, b| a.name.cmp(&b.name));
-    apply_snoozes(&mut views, &agents, problems.is_empty(), &agent::shifu_home(), agent::now_secs());
     attach_asks(&mut views, &agents, || shifu::ask_you::OpenAsks::load(&agent::shifu_home()));
+    apply_snoozes(&mut views, &agents, problems.is_empty(), &agent::shifu_home(), agent::now_secs());
     apply_rests(&mut views, &agents, problems.is_empty(), &agent::shifu_home(), agent::now_secs());
     pending.apply(&mut views);
     held.apply(&mut views, agent::now_secs(), !crate::ui_chinese());
@@ -1380,14 +1383,14 @@ mod tests {
     }
 
     #[test]
-    fn a_shifu_ask_you_question_reaches_the_page_and_the_asks_folder_is_read_only_when_someone_waits() {
-        let records = [agent("a", Status::NeedsReply, Some("%1")), agent("b", Status::Running, Some("%2"))];
+    fn a_shifu_ask_you_question_reaches_the_page_and_the_asks_folder_is_read_once_and_only_when_someone_could_ask() {
+        let records = [agent("a", Status::NeedsReply, Some("%1")), agent("b", Status::Running, Some("%2")), agent("c", Status::Exited, Some("%3"))];
         let table = panes(&[("%1", false), ("%2", false)]);
         let mut views: Vec<AgentView> = records.iter().map(|r| build_view(r, &table, None, None)).collect();
-        // Nobody waits: the folder is not read.
-        let mut running = vec![views[1].clone()];
-        attach_asks(&mut running, &records, || panic!("read with nobody waiting"));
-        // Someone waits: read once for the whole list. This empty folder holds no question, so none is shown.
+        // Everyone has ended: the folder is not read.
+        let mut ended = vec![views[2].clone()];
+        attach_asks(&mut ended, &records, || panic!("read with every conversation ended"));
+        // Someone has not: read once for the whole list. This empty folder holds no question, so none is shown.
         let home = crate::test_dir::root().join(format!("dq2-view-ask-{}-{}", std::process::id(), agent::now_secs()));
         std::fs::create_dir(&home).unwrap();
         let mut reads = 0;

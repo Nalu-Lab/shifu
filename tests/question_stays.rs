@@ -1,0 +1,209 @@
+//! A question an agent asks the person (`shifu ask --you`) stays until they answer it or write something there
+//! themselves (#563), through the real CLI, hooks and queue. Only the terminal is replaced: a fake tmux with a Claude
+//! conversation in pane %1 and another in %2. The hooks are given what Claude Code sends.
+mod common;
+
+use serde_json::{Value, json};
+use shifu::agent::Agent;
+use shifu::ask_you::{ShownWait, answer_shown};
+use shifu::inbox::{self, Phase};
+use shifu::tmux::Tmux;
+use std::fs;
+use std::io::Write;
+use std::path::PathBuf;
+use std::process::{Command, Stdio};
+use std::sync::{Mutex, MutexGuard};
+
+const ME: &str = "claude-asker";
+
+/// The text box is empty until something is pasted, and again after Enter.
+const TMUX: &str = r#"#!/bin/sh
+cd "$(dirname "$0")" || exit 1
+case " $* " in
+  *" list-panes "*) printf '%%1 0 @1 0\n%%2 0 @2 0\n' ;;
+  *" #{pane_in_mode} "*) echo 0 ;;
+  *" capture-pane "*) printf '────────\n❯ %s\n────────\n  bypass permissions on\n' "$(cat box 2>/dev/null)" ;;
+  *" set-buffer "*) for last; do :; done; printf '%s' "$last" > buffer ;;
+  *" paste-buffer "*) cp buffer box; cat buffer >> typed; echo >> typed ;;
+  *" send-keys "*) rm -f box; echo '<Enter>' >> typed ;;
+esac
+"#;
+
+/// One test at a time: the queue's own calls find the home through this process's environment.
+static TURN: Mutex<()> = Mutex::new(());
+
+struct Home {
+    root: PathBuf,
+    _turn: MutexGuard<'static, ()>,
+}
+
+impl Drop for Home {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.root);
+    }
+}
+
+impl Home {
+    /// Two idle conversations; `ME` is then given a prompt by the person, asks `question` and ends its turn.
+    fn asking(case: &str, question: &str) -> (Home, String) {
+        let _turn = TURN.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let root = common::test_dir::root().join(format!("stays-{case}"));
+        fs::create_dir(&root).unwrap();
+        fs::create_dir(root.join("agents")).unwrap();
+        fs::write(root.join("system-language"), "en-US").unwrap();
+        common::write_script(&root.join("tmux"), TMUX);
+        for (name, pane, window) in [(ME, "%1", "@1"), ("claude-other", "%2", "@2")] {
+            let record = json!({"name": name, "kind": "claude", "command": "claude", "cwd": "/test/work", "created_at": 100,
+                "status": "idle", "status_since": 100, "window_id": window, "pane_id": pane, "session_id": format!("s-{name}")});
+            fs::write(root.join(format!("agents/{name}.json")), record.to_string()).unwrap();
+        }
+        // SAFETY: the tests of this binary take turns, and none of them reads the environment on another thread.
+        unsafe {
+            std::env::set_var("SHIFU_HOME", &root);
+            std::env::set_var("SHIFU_SOCKET", "question-stays-test");
+            std::env::set_var("SHIFU_TMUX", root.join("tmux"));
+        }
+        let home = Home { root, _turn };
+        home.prompt(json!({"prompt": "get PR 12 ready", "source": "user"}));
+        let (id, _) = home.ask(question);
+        assert_eq!(home.row()["ask"], Value::Null, "the turn that asked is still at work");
+        home.stop("I asked you about it.");
+        assert_eq!(home.row()["ask"]["id"], json!(id));
+        (home, id)
+    }
+
+    fn run(&self, who: Option<&str>, args: &[&str], stdin: &str) -> String {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_shifu"));
+        cmd.args(args).env_remove("SHIFU_ID").env_remove("TMUX").env_remove("TMUX_PANE")
+            .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
+        if let Some(who) = who { cmd.env("SHIFU_ID", who); }
+        let mut child = cmd.spawn().unwrap();
+        // A command that reads no input may be gone already.
+        let _ = child.stdin.take().unwrap().write_all(stdin.as_bytes());
+        let out = child.wait_with_output().unwrap();
+        assert!(out.status.success() && out.stderr.is_empty(), "{args:?}: {}", String::from_utf8_lossy(&out.stderr));
+        String::from_utf8(out.stdout).unwrap()
+    }
+
+    fn hook(&self, event: &str, mut input: Value) {
+        input["session_id"] = json!(format!("s-{ME}"));
+        self.run(Some(ME), &["hook", "claude", event], &input.to_string());
+        let errors = fs::read_to_string(self.root.join("hook-errors.log")).unwrap_or_default();
+        assert!(errors.is_empty(), "{errors}");
+    }
+
+    fn prompt(&self, input: Value) {
+        self.hook("UserPromptSubmit", input);
+        assert_eq!(self.row()["status"], "running");
+    }
+
+    fn stop(&self, closing: &str) {
+        self.hook("Stop", json!({"last_assistant_message": closing}));
+        assert_eq!(self.row()["status"], "needs_reply");
+    }
+
+    /// `ME` asks the person: the question's id, and what the command printed.
+    fn ask(&self, question: &str) -> (String, String) {
+        let said = self.run(Some(ME), &["ask", "--you", "--option", "Yes", "--option", "Not yet", question], "");
+        let id = said.split_once("(id ").and_then(|(_, rest)| rest.split_once(')')).unwrap().0.to_string();
+        (id, said)
+    }
+
+    /// The row of `ME` in `shifu status`.
+    fn row(&self) -> Value {
+        let rows: Value = serde_json::from_str(&self.run(None, &["status", "--json"], "")).unwrap();
+        rows.as_array().unwrap().iter().find(|r| r["name"] == ME).unwrap().clone()
+    }
+
+    fn agent(&self) -> Agent {
+        serde_json::from_slice(&fs::read(self.root.join(format!("agents/{ME}.json"))).unwrap()).unwrap()
+    }
+
+    /// The person presses "Yes" on question `id` in the window.
+    fn press_yes(&self, id: &str) -> Result<inbox::Input, String> {
+        answer_shown(&self.root, id, "Yes", &self.agent(), ShownWait { session_id: &format!("s-{ME}"), pane: "%1", wait_id: "" }, None)
+    }
+
+    /// One pass of the desktop's delivery, then all that was ever typed into the pane.
+    fn deliver(&self) -> String {
+        inbox::pump_one(&self.root, &[self.agent()], &Tmux::from_env()).unwrap();
+        fs::read_to_string(self.root.join("typed")).unwrap_or_default()
+    }
+}
+
+#[test]
+fn a_question_stays_through_every_turn_the_person_did_not_begin_and_its_answer_goes_in_once() {
+    let (home, id) = Home::asking("machine", "Merge PR 12?");
+    // Another conversation's message, typed in by Shifu: to Claude Code it looks like the person's.
+    home.run(Some("claude-other"), &["tell", ME, "--queue", "--id", "from-other", "PR 13 is ready too"], "");
+    let told = home.deliver();
+    let told = told.strip_suffix("\n<Enter>\n").unwrap();
+    assert!(told.contains("PR 13 is ready too"), "{told}");
+    // A compaction, after which the conversation goes on by itself.
+    home.hook("SessionStart", json!({"source": "compact"}));
+    for (what, prompt) in [
+        ("a message", json!({"prompt": told, "source": "user"})),
+        ("a background task", json!({"prompt": "<task-notification>\n<task-id>b1</task-id>", "source": "system"})),
+        ("a background task, from a build that names no source", json!({"prompt": "<task-notification>\n<task-id>b2</task-id>"})),
+        ("going on after a compaction", json!({"prompt": "Continue from where you left off.", "source": "system"})),
+        ("a wakeup it scheduled", json!({"prompt": "check the build", "source": "schedule_wakeup"})),
+    ] {
+        home.prompt(prompt);
+        let at_work = home.row();
+        assert_eq!(at_work["ask"], json!({"id": id, "question": "Merge PR 12?", "options": ["Yes", "Not yet"]}), "{what}");
+        home.stop("Done with that.");
+        assert_eq!(home.row()["ask"], at_work["ask"], "{what}, over");
+    }
+    // The text lists a conversation at work under Working, its question with it.
+    home.prompt(json!({"prompt": "<task-notification>\n<task-id>b3</task-id>", "source": "system"}));
+    let text = home.run(None, &["status"], "");
+    let (_, working) = text.split_once("Working (1)").unwrap_or_else(|| panic!("{text}"));
+    assert!(working.contains(&format!("Asks you ({id}): Merge PR 12?")) && working.contains("Options: Yes / Not yet"), "{text}");
+
+    // Answered while it works: queued, typed in once, and gone from the row.
+    let before = home.deliver();
+    let input = home.press_yes(&id).unwrap();
+    assert_eq!((&input.phase, &input.wait_id), (&Phase::Queued, &None));
+    assert_eq!(home.row()["ask"], Value::Null);
+    assert_eq!(home.press_yes(&id).unwrap_err(), "already_answered");
+    let answer = format!("Answer to {id}: Yes");
+    assert_eq!(home.deliver(), format!("{before}{answer}\n<Enter>\n"));
+    home.stop("Now for your answer.");
+    home.prompt(json!({"prompt": answer, "source": "user"}));
+    assert_eq!(inbox::receipt(&home.root, ME, &input.id).unwrap().phase, Phase::Received);
+    home.stop("Merged.");
+    assert_eq!(home.deliver(), format!("{before}{answer}\n<Enter>\n"), "never a second time");
+    assert_eq!(home.row()["ask"], Value::Null);
+}
+
+#[test]
+fn what_the_person_writes_there_closes_the_question() {
+    let (home, id) = Home::asking("typed", "Merge PR 12?");
+    // Through a turn of the agent's own, so that only the person's prompt can be what closes it.
+    home.prompt(json!({"prompt": "<task-notification>\n<task-id>b1</task-id>", "source": "system"}));
+    home.stop("Noted.");
+    assert_eq!(home.row()["ask"]["id"], json!(id));
+    home.prompt(json!({"prompt": "leave PR 12, look at issue 7 first", "source": "user"}));
+    assert_eq!(home.row()["ask"], Value::Null);
+    home.stop("Looked at it.");
+    assert_eq!(home.row()["ask"], Value::Null);
+    assert_eq!(home.press_yes(&id).unwrap_err(), "stale_wait");
+    assert!(home.deliver().is_empty());
+}
+
+#[test]
+fn a_newer_question_replaces_the_older_one_and_its_asker_is_told() {
+    let (home, first) = Home::asking("newer", "Merge PR 12?");
+    home.prompt(json!({"prompt": "<task-notification>\n<task-id>b1</task-id>", "source": "system"}));
+    let (second, said) = home.ask("Close issue 7?");
+    assert!(said.contains(&format!("It replaces {first}, which had no answer yet")), "{said}");
+    home.stop("I asked you about issue 7.");
+    assert_eq!(home.row()["ask"]["id"], json!(second));
+    assert_eq!(home.press_yes(&first).unwrap_err(), "stale_wait");
+    home.press_yes(&second).unwrap();
+    assert_eq!(home.row()["ask"], Value::Null, "the older one does not come back");
+    // The first question of a conversation replaces nothing, and nor does one asked after an answered one.
+    home.prompt(json!({"prompt": "<task-notification>\n<task-id>b2</task-id>", "source": "system"}));
+    let (_, said) = home.ask("Ship it?");
+    assert!(!said.contains("It replaces"), "{said}");
+}

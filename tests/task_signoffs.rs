@@ -442,11 +442,18 @@ fn only_the_askers_own_pane_withdraws_its_question_not_a_namesake_of_the_other_h
     let (work_pane, work_page) = ids.split_once(' ').unwrap();
     for (home, pane, page) in [(&app, desk_pane, desk_page), (&workbench, work_pane, work_page)] {
         fs::write(home.join("tmux-origin.json"), serde_json::to_vec(&(&tmux.bin, &tmux.socket)).unwrap()).unwrap();
+        // As after a turn that ended on the question without a word of its own (#459): the row says the question.
         fs::write(home.join("agents/claude-same.json"), serde_json::json!({
             "name":"claude-same","kind":"claude","command":"claude","cwd":"/tmp","created_at":1,"status":"needs_reply",
-            "status_since":1,"pane_id":pane,"window_id":page,"session_id":"s"
+            "status_since":1,"pane_id":pane,"window_id":page,"session_id":"s","turn_done":true,"waiting_for":"Merge PR 12?",
+            "wait":{"epoch":"e","seq":1,"current":{"id":"w-e-1","kind":"turn_question","event":"Stop","key":"k"}}
         }).to_string()).unwrap();
     }
+    let row = |home: &Path| {
+        let record: serde_json::Value = serde_json::from_slice(&fs::read(home.join("agents/claude-same.json")).unwrap()).unwrap();
+        let wait = &record["wait"]["current"];
+        (record["waiting_for"].clone(), wait["id"].as_str().unwrap().to_owned(), wait["kind"].as_str().unwrap().to_owned())
+    };
     let shifu = |args: &[&str]| {
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_shifu"));
         cmd.args(args).env("HOME", user).env("SHIFU_ID", "claude-same").env("SHIFU_TMUX", "/does/not/exist")
@@ -464,11 +471,15 @@ fn only_the_askers_own_pane_withdraws_its_question_not_a_namesake_of_the_other_h
     let namesake = ask(&work, 1, &format!("withdraw {id}"));
     assert!(namesake.starts_with("false "), "the other home's namesake withdrew it: {namesake}");
     assert!(!withdrawn.exists());
+    let on_question = ("Merge PR 12?".into(), "w-e-1".to_owned(), "turn_question".to_owned());
+    assert_eq!(row(&app), on_question);
     let own = ask(&desk, 1, &format!("withdraw {id}"));
     assert!(own.starts_with("true "), "the asker could not withdraw it from its own pane: {own}");
     let saved: serde_json::Value = serde_json::from_slice(&fs::read(&withdrawn).unwrap()).unwrap();
     assert_eq!(saved["reason"], "Settled in #510");
-    assert!(!workbench.join("asks").exists(), "nothing was written in the workbench's home");
+    // Its row no longer waits on the question (#563): a finished turn that asks nothing, the same wait as before.
+    assert_eq!(row(&app), (serde_json::Value::Null, "w-e-1".to_owned(), "turn_done".to_owned()));
+    assert!(!workbench.join("asks").exists() && row(&workbench) == on_question, "nothing was written in the workbench's home");
 }
 
 /// Whether this Mac keeps the environment of its own binaries to itself: with System Integrity Protection on, as Macs
